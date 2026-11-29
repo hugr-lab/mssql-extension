@@ -1,4 +1,4 @@
-# Spec 096: targeted, parallel reads of a backup's containers
+# Spec 097: targeted, parallel reads of a backup's containers
 
 Status: **draft**, 2026-11-29. Amends spec 085 (DQ-41, D4a) and spec 087 (the encrypted forms). Depends on
 PR #688 (containers in any BLOCKSIZE, their SFMBs located from the file). Markers as in 085.
