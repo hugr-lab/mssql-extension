@@ -467,8 +467,9 @@ not fixed there.
 - **Between the join and the Get** only operators that commute with a filter: projections and filters.
   No LIMIT / TOP_N, aggregate or window.
 - Not taken:
-  - rewriting the join into range joins on extent columns (option A): one box only, and it needs virtual
-    extent columns and functions core lacks;
+  - rewriting the join into range joins on extent columns (option A): it needs virtual extent columns
+    and functions core lacks, and it has no path to several boxes, where the dynamic filter can later
+    carry an OR of them;
   - an in-out table function staging the build in `#stage` (option C): the right shape for many boxes or
     exact matches, later, as tier 1 of the keys;
   - several boxes in P3: they would travel as one `ExpressionFilter`, an OR of N `st_intersects_extent`

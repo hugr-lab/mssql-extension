@@ -102,8 +102,8 @@ that is not persisted, and read as one (owner, 2026-11-24: decision A).
 - **The vector:** taken from the last variable column (before a forwarded record's back pointer) when
   the layout has a sparse column (live or dropped) and that column is complex and starts with `0x0005`.
   Whatever the null bitmap says (an empty regular column and a uniquifier of 0 are not stored): a regular
-  column's complex form starts with kind 2 or 4, and a text / ntext / image root pointer with its blob id,
-  whose low 16 bits were 0 in every value (E21). Past every regular column, the last one must be the vector.
+  column's complex form starts with kind 2 or 4, and a 16-byte LOB root pointer (text / ntext / image, or a MAX type
+  or xml stored out of row, E21) with its blob id, whose low 16 bits were 0 in every value (E21). Past every regular column, the last one must be the vector.
   Every part is checked: n, the ids ascending, the ends ascending and within the vector. Where the bitmap says
   the regular column at that index holds a value, the vector must also have every id a sparse column's of the
   layout (live or dropped) and its last value end at its end; a tagged column that fails is that column only when it
