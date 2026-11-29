@@ -57,6 +57,9 @@ Thumbs.db
 !test/data/backup/tail_window/*.bak
 !test/data/backup/variant/*.bak
 !test/data/backup/encryption/*.bak
+!test/data/backup/encryption/blocksize/*.bak
+!test/data/backup/blocksize/*.bak
+!test/data/backup/blocksize/*.trn
 
 # Environment
 .env

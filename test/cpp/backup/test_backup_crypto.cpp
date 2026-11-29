@@ -125,11 +125,11 @@ int main() {
 			ContainerKeys keys;
 			keys.backup = std::make_shared<ContentKey>(
 				UnwrapContentKey(enc_key, header.wrapped_key.data(), header.wrapped_key.size(), "enc_sample"));
-			BlockChain chain = WalkChain(file, ChainStart(header));
+			BlockChain chain = WalkChain(file, LocateFilemarks(file, 4096));
 			ContainerStream stream(file, chain, header.compressed ? xpress : BlockDecoder(), keys);
 			uint8_t magic[4];
 			stream.ReadAt(0, magic, 4);
-			const BackupSetHeader set = ReadBackupSet(stream, WalkMtfDataSet(stream));
+			const BackupSetHeader set = ReadBackupSet(stream, WalkMtfDataSet(stream, 4096));
 			Check(std::memcmp(magic, "SSET", 4) == 0 && !set.database_name.empty(),
 				  std::string("enc_sample: ") + KeyAlgorithmName(keys.backup->algorithm) + ", " +
 					  std::to_string(chain.block_count) + " blocks decrypted, the data set's SSET names " +
@@ -253,9 +253,9 @@ int main() {
 			ContainerKeys keys;
 			keys.dek = std::make_shared<ContentKey>(
 				UnwrapContentKey(tde_key, header.wrapped_dek.data(), header.wrapped_dek.size(), "tde_sample_xpress"));
-			BlockChain chain = WalkChain(file, ChainStart(header));
+			BlockChain chain = WalkChain(file, LocateFilemarks(file, 4096));
 			ContainerStream stream(file, chain, xpress, keys);
-			const BackupSetHeader set = ReadBackupSet(stream, WalkMtfDataSet(stream));
+			const BackupSetHeader set = ReadBackupSet(stream, WalkMtfDataSet(stream, 4096));
 			Check(!set.database_name.empty(),
 				  "tde_sample_xpress: its blocks decrypt under the DEK, the SSET names " + set.database_name);
 		}
@@ -325,19 +325,19 @@ int main() {
 							  what + "flags 0x87: encrypted, ZSTD; key unwrapped");
 						continue;
 					}
-					BlockChain chain = WalkChain(file, ChainStart(header));
+					BlockChain chain = WalkChain(file, LocateFilemarks(file, 4096));
 					ContainerKeys keys;
 					keys.backup = content;
 					ContainerStream stream(file, chain, header.compressed ? xpress : BlockDecoder(), keys);
 					uint8_t magic[4];
 					stream.ReadAt(0, magic, 4);
-					const MtfLayout layout = WalkMtfDataSet(stream);
+					const MtfLayout layout = WalkMtfDataSet(stream, 4096);
 					const BackupSetHeader set = ReadBackupSet(stream, layout);
 					auto tape = ReadContainerTape(file, header.compressed ? xpress : BlockDecoder(), keys);
 					const bool ok = std::memcmp(magic, "SSET", 4) == 0 && set.database_name == "bak_enc" &&
 									chain.block_count > 50 && std::memcmp(tape.data(), "TAPE", 4) == 0;
 					Check(ok, what + std::to_string(chain.block_count) + " blocks from 0x" +
-								  (ChainStart(header) == 0x3000 ? std::string("3000") : std::string("2000")) +
+								  (chain.start == 0x3000 ? std::string("3000") : std::string("2000")) +
 								  ", the data set's SSET names " + set.database_name + ", the media label decrypts");
 					read += ok;
 				}
@@ -454,14 +454,14 @@ int main() {
 			}
 			o->keys.dek = std::make_shared<ContentKey>(UnwrapContentKey(
 				key_of(o->header.tde_thumbprint), o->header.wrapped_dek.data(), o->header.wrapped_dek.size(), name));
-			o->from_tail = OpenChainFromTail(*o->file, o->chain, o->seek, ChainStart(o->header));
+			o->from_tail = OpenChainFromTail(*o->file, LocateFilemarks(*o->file, 4096), o->chain, o->seek);
 			if (!o->from_tail) {
-				o->chain = WalkChain(*o->file, ChainStart(o->header));
+				o->chain = WalkChain(*o->file, LocateFilemarks(*o->file, 4096));
 				o->seek = ReadSeekIndex(*o->file, o->chain);
 			}
 			const BlockDecoder &decoder = o->header.algorithm == CompressionAlgorithm::Zstd ? zstd : xpress;
 			o->stream.reset(new ContainerStream(*o->file, o->chain, decoder, o->keys));
-			o->layout = WalkMtfDataSet(*o->stream);
+			o->layout = WalkMtfDataSet(*o->stream, 4096);
 			o->index.reset(new PageIndex(BuildPageIndex(*o->stream, o->layout, true)));
 			o->family.file = o->file.get();
 			o->family.stream = o->stream.get();
@@ -613,8 +613,8 @@ int main() {
 				ContainerKeys keys;
 				keys.backup = std::make_shared<ContentKey>(
 					UnwrapContentKey(enc_key, header.wrapped_key.data(), header.wrapped_key.size(), e.name));
-				ContainerStream stream(file, WalkChain(file, ChainStart(header)), BlockDecoder(), keys);
-				const BackupSetHeader set = ReadBackupSet(stream, WalkMtfDataSet(stream));
+				ContainerStream stream(file, WalkChain(file, LocateFilemarks(file, 4096)), BlockDecoder(), keys);
+				const BackupSetHeader set = ReadBackupSet(stream, WalkMtfDataSet(stream, 4096));
 				bool any = false;
 				for (const auto &f : set.files) {
 					any = any || f.tde;
@@ -639,6 +639,35 @@ int main() {
 														 "…) with a 384-byte wrapped DEK; the log "
 														 "file's names none");
 		}
+	}
+	{
+		// An encrypted, stored container (test/data/backup/encryption/blocksize, 16 KB blocks): its head SFMB two
+		// blocks in, its tail named by the last SFMB, so the chain is located from its tail -- a few small reads, not
+		// the file (its stored ESET spans blocks, where the tail used to be looked for three blocks from the end).
+		const auto bytes = Load("test/data/backup/encryption/blocksize/eb_enc_stored_16k.bak");
+		MemoryAccess file("eb_enc_stored_16k", bytes.data(), bytes.size());
+		struct Counting : public RandomAccess {
+			const RandomAccess &inner;
+			mutable uint64_t bytes_read = 0;
+			explicit Counting(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				bytes_read += count;
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+		} counting(file);
+		const auto marks = LocateFilemarks(counting, 16384);
+		BlockChain chain;
+		std::vector<SeekEntry> seek;
+		const bool located = OpenChainFromTail(counting, marks, chain, seek);
+		Check(marks.head == 2 * 16384 && located && chain.start == 3 * 16384 && counting.bytes_read < 64 * 1024,
+			  "an encrypted, stored container at 16 KB: head SFMB two blocks in, the chain from its tail (" +
+				  std::to_string(counting.bytes_read) + " bytes read of " + std::to_string(bytes.size()) + ")");
 	}
 	if (failures != 0) {
 		std::cout << failures << " check(s) FAILED" << std::endl;

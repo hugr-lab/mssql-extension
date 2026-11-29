@@ -55,6 +55,8 @@ struct OpenedFamily {
 	std::unique_ptr<BoundFile> access;
 	bool container = false;
 	ContainerHeader container_header;
+	//! A container's media label (ReadContainerTape): read at the open, for its block size and its media fields.
+	std::vector<uint8_t> tape;
 	BlockChain chain;
 	std::vector<SeekEntry> seek;
 	BlockDecoder decoder;
