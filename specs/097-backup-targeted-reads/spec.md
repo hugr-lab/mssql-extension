@@ -1,7 +1,9 @@
 # Spec 097: targeted, parallel reads of a backup's containers
 
-Status: **draft**, 2026-11-29. Amends spec 085 (DQ-41, D4a) and spec 087 (the encrypted forms). Depends on
-PR #688 (containers in any BLOCKSIZE, their SFMBs located from the file). Markers as in 085.
+Status: **draft**, 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security, § Risks; marked there) and,
+once #670 lands, spec 087's container forms. Depends on PR #688 (containers in any BLOCKSIZE, their SFMBs located from
+the file) and, for the encrypted and TDE forms, on #670 (spec 087: E4c's block kinds `0x31` / `0x33` / `0x61` /
+`0x71`). Markers as in 085.
 
 ## Problem
 
@@ -60,16 +62,19 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - DQ-41's concern stays true but is now opt-in. A compressed block without encryption can carry row bytes
     verbatim, so someone who writes rows into the source database could plant a chain of fake headers and fake
     pages that a probe takes for real ones.
-  - Encrypted and TDE blocks hold ciphertext, which no row data can forge.
+  - Encrypted and compressed-TDE blocks hold ciphertext (087 E4c, #670: every block of a compressed TDE backup is
+    `0x61`, or `0x71` with the backup's key outside), which no row data can forge. An uncompressed TDE backup is
+    no container (plain MTF, its pages encrypted one by one, their headers in clear) and is not this spec's
+    subject.
 
 - **D2 — strict layout, opt-in.** `strict_layout` (BOOLEAN, default false) restores DQ-41's walk: the chain walked
-  from its start or a seek index entry, no resync. It is accepted in four places:
+  from its start or a seek index entry, no resync. It is accepted in three places:
   - an ATTACH option;
   - a parameter of every backup file function (`strict_layout := true`);
-  - the setting `mssql_backup_strict_layout`;
-  - an overlay's differential, which follows its full.
+  - the setting `mssql_backup_strict_layout`.
 
-  The call's value wins, then the ATTACH option, then the setting. It is for a backup whose row data is not trusted
+  The call's value wins, then the ATTACH option, then the setting. An overlay's differential follows its full's
+  value. 085's documented `trust_layout` option (its option table) is withdrawn in favour of this one. It is for a backup whose row data is not trusted
   (an importer that needs the guarantee). The internal `trust_layout` becomes `!strict_layout`.
 
 - **D3 — arithmetic addressing for stored encrypted containers (`0x33`).** A pass's block *k* is at the pass's first
@@ -83,10 +88,11 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - A probe is a small targeted request: a window of about 64–128 KB, enough for four headers in a row.
   - On R2 a request costs about 30 ms almost whatever its size up to hundreds of KB, so smaller windows only add
     requests.
-  - The window size is measured as part of the gate. The probes of
-  the search are independent between extents and passes, and between the catalog's pages at the open. They are
-  issued in batches through `ByteSource::FetchNow` (085 D3a's coalescing; a bounded number in flight). A bisection's
-  steps stay sequential within one target; targets run together.
+  - The window size is measured as part of the gate.
+
+  The probes of the search are independent between extents and passes, and between the catalog's pages at the open.
+  They are issued in batches through `ByteSource::FetchNow` (085 D3a's coalescing; a bounded number in flight). A
+  bisection's steps stay sequential within one target; targets run together.
 
 - **D5 — a table's blocks fetched in parallel, and nothing else.** A table's extents come in runs (its IAM / GAM say
   which, with no data read). Inside a pass a run of extents is a run of adjacent blocks, so a run is placed by two
@@ -113,7 +119,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
     - the requested columns' segments of one rowgroup are found, fetched and decoded together;
     - rowgroups are the scan's units, claimed by DuckDB's tasks as rowstore units are.
   - **Batched probes.** The segments' probes go in D4's batches.
-  - Recorded in 088 as a requirement.
+  - A requirement for 088's scan: to be added to spec 088 (draft PR #680) and to its implementation's tasks.
   - Rowstore already skips the off-row values of columns not requested (`RecordStager` stages only the projection's
     columns).
 

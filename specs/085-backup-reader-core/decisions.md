@@ -698,17 +698,22 @@ search on, for backups whose row data is trusted. A striped set of plain files i
 groups are at computed offsets).
 
 The order is checked by every probe; a pass whose order breaks falls back to its header scan.
-
-**Amended again (owner, 2026-11-29), spec 097 D1-D2:** resync is the default for every container, plain compressed
-included ("в основном сценарии этот риск не будет"); measured over R2 a table of 1M rows read 3.5-7x faster and
-7-9x fewer bytes. The chain walk is opt-in, `strict_layout := true` (ATTACH option, function parameter, setting
-`mssql_backup_strict_layout`), for a backup whose row data is not trusted. Encrypted and TDE blocks hold ciphertext,
-which row data cannot forge.
 Pass 2 and a differential's pass stay header-scanned (small; a differential's yields DQ-40's
 `(AU, page)` pairs). The chain walk stays for that fallback and `verify`.
 
 **Affects** 085 D4a, stage 2, the block index (now samples), § Rules (MSSQLBAK), § Resources,
 acceptance 12, task 7a, § Risks.
+
+**Amended again (owner, 2026-11-29), spec 097 D1-D2:** resync is the default for every container, plain compressed
+included ("в основном сценарии этот риск не будет"); measured over R2, a table of 1M rows read 3.3-7x faster and
+with 6.3-9x fewer bytes. The chain walk is opt-in, `strict_layout := true` (ATTACH option, function parameter,
+setting `mssql_backup_strict_layout`), for a backup whose row data is not trusted; 085's documented `trust_layout`
+option is withdrawn in its favour. Encrypted and compressed-TDE blocks hold ciphertext (087 E4c), which row data
+cannot forge. Under the new default the header-scan fallback of a pass whose order breaks and `verify` still walk the
+chain.
+
+**Affects** (once spec 097 lands) 085 D4a, the option table (`trust_layout`), § Security ("Does not let row data
+steer the block chain"), § Risks; 087 (its container forms, after #670); 088's scan (D7).
 
 ### DQ-42 — Does "no refusals after PR 3" cover storage formats? — **DECIDED** (owner, 2026-11-13)
 
