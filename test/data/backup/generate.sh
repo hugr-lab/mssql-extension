@@ -37,6 +37,10 @@ OUT="${HERE}/tail_window" VERSION="${VERSION}" FIXTURES=tail_window TAIL_WINDOW_
 	"${HERE}/../../backup/gen/generate.sh"
 # sql_variant of every base type in every storage form, a full and a differential (spec 093 T8b).
 OUT="${HERE}/variant" VERSION="${VERSION}" FIXTURES=variant "${HERE}/../../backup/gen/generate.sh"
+# datetime2(7) at TIMESTAMP_NS's edges and datetime2's, a temporal table, a full and a differential (spec 093 T8c).
+OUT="${HERE}/datetime2" VERSION="${VERSION}" FIXTURES=datetime2 "${HERE}/../../backup/gen/generate.sh"
+# SQL Server 2025's vector, float32 and float16, in every storage form, a full and a differential (spec 093 T8d).
+OUT="${HERE}/vector" VERSION="${VERSION}" FIXTURES=vector "${HERE}/../../backup/gen/generate.sh"
 # Spec 087 task 9: an encrypted backup and a TDE database's backups (uncompressed, compressed, and encrypted
 # too), by test-only certificates committed with their keys (encryption_samples.sql names their password).
 OUT="${HERE}/encryption" VERSION="${VERSION}" FIXTURES=encryption_samples "${HERE}/../../backup/gen/generate.sh"

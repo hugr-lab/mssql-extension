@@ -671,6 +671,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_ddl_translator.cpp \
     test/cpp/test_ctas_type_mapping.cpp \
     test/cpp/test_login_retry.cpp \
+    test/cpp/codec/test_type_converter_fallback.cpp \
     test/cpp/backup/test_backup_allocation.cpp \
     test/cpp/backup/test_backup_boot.cpp \
     test/cpp/backup/test_backup_bytes.cpp \
@@ -727,6 +728,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_pool_creation_failure.cpp \
     test/cpp/test_ddl_detect.cpp \
     test/cpp/test_pool_prewarm.cpp \
+    test/cpp/test_result_stream_drain.cpp \
     test/cpp/test_pool_acquire_limit.cpp \
     test/cpp/test_token_parser_tokens.cpp \
     test/cpp/test_udt_variant_wire.cpp \
@@ -1482,6 +1484,8 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/tail_window
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/variant
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/sparse
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/datetime2
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/vector
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/encryption
 # Spec 085 PR 2a: the release build the backup oracle lane tests with -- httpfs linked in
 # statically (test/backup/httpfs_extension_config.cmake, at the duckdb pin's own httpfs commit), so

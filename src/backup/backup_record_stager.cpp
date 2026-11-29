@@ -41,6 +41,11 @@ tds::ColumnMetadata MetadataOf(const CatalogColumn &c, const TypeForms &forms) {
 		DescribeSqlVariant(m);
 		return m;
 	}
+	std::string vector_why;
+	if (IsVectorColumn(c) && VectorDeclaration(c, vector_why) != 0) {
+		DescribeVector(c, m);
+		return m;
+	}
 	m.type_id = c.system_type_id;
 	if (c.system_type_id == XTYPE_BIT) {
 		m.type_id = tds::TDS_TYPE_BIT;
@@ -285,6 +290,8 @@ RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const
 	type = reading.type;
 	col.meta = reading.raw ? RawMetadataOf(c) : MetadataOf(c, forms);
 	col.ops = codec::staging::ResolveColumnOps(col.meta, type);
+	col.counts_out_of_range = col.ops.kernel == FinalizeKernel::Datetime &&
+							  col.meta.type_id == tds::TDS_TYPE_DATETIME2 && type.id() == LogicalTypeId::TIMESTAMP_NS;
 	col.binary_kernel = col.ops.kernel == FinalizeKernel::Binary && col.meta.type_id != tds::TDS_TYPE_BIGCHAR;
 	col.utf16_kernel = col.ops.kernel == FinalizeKernel::String && col.meta.type_id != tds::TDS_TYPE_NCHAR;
 	col.code_page_kernel = col.ops.kernel == FinalizeKernel::CodePage && col.meta.code_page != nullptr &&
@@ -509,6 +516,13 @@ OffRowNeed RecordStager::PrepareRow(const RowRecord &row) {
 		// malformed, as SplitDiskVariant says of one in row: NULL and counted when staged, nothing read or
 		// reserved for it -- a value past the budget would otherwise be refused, and its row with it.
 		if (c.meta.variant_disk_form && p.length > tds::SQL_VARIANT_MAX_BYTES) {
+			p.oversized = true;
+			continue;
+		}
+		// So is a vector of another length than its declared shape's (spec 093 T8d): the kernel would answer
+		// WrongLength after the tree was walked and reserved for.
+		if (c.meta.IsVectorWire() &&
+			p.length != codec::sql_vector::ValueBytes(c.meta.VectorDimensions(), c.meta.vector_element_type)) {
 			p.oversized = true;
 			continue;
 		}
@@ -834,7 +848,11 @@ void RecordStager::Append(const RowRecord &row) {
 								  " is a fixed-width column whose value is marked as stored off row");
 			}
 			if (prepared_[i].oversized) {
-				if (c.variant_notes.malformed++ == 0) {
+				if (c.meta.IsVectorWire()) {
+					if (c.vector_notes.malformed++ == 0) {
+						c.vector_notes.first_malformed = codec::sql_vector::VectorStatus::WrongLength;
+					}
+				} else if (c.variant_notes.malformed++ == 0) {
 					c.variant_notes.first_malformed = "a sql_variant value of " + std::to_string(prepared_[i].length) +
 													  " bytes stored off row, longer than any (" +
 													  std::to_string(tds::SQL_VARIANT_MAX_BYTES) + ")";
@@ -868,10 +886,15 @@ std::vector<RecordStager::TypeNote> RecordStager::TypeNotes() const {
 	for (const auto &col : columns_) {
 		const auto &v = col.variant_notes;
 		if (col.spatial_notes.not_geometry + col.spatial_notes.malformed + col.hierarchyid_notes.malformed +
-				v.malformed + v.unknown_collation + v.invalid_utf8 >
+				v.malformed + v.unknown_collation + v.invalid_utf8 + col.vector_notes.malformed + col.out_of_range >
 			0) {
-			const std::string type = col.meta.variant_disk_form ? "sql_variant" : col.meta.udt_type_name;
-			notes.push_back(TypeNote{col.name, type, col.spatial_notes, col.hierarchyid_notes, v});
+			const std::string type = col.meta.variant_disk_form ? "sql_variant"
+									 : col.meta.IsVectorWire()	? "vector"
+									 : col.counts_out_of_range	? "datetime2(7)"
+																: col.meta.udt_type_name;
+			TypeNote note{col.name, type, col.spatial_notes, col.hierarchyid_notes, v, col.vector_notes};
+			note.out_of_range = col.out_of_range;
+			notes.push_back(std::move(note));
 		}
 	}
 	return notes;
@@ -890,11 +913,19 @@ void RecordStager::FinalizeChunk() {
 	begun_ = false;
 	for (size_t i = 0; i < columns_.size(); i++) {
 		const ColumnStaging &st = arena_.Column(i);
-		// A spatial, hierarchyid or sql_variant column's notes kept across chunks (spec 093 T8: a value the
-		// kernel cannot read is NULL, its row read).
+		// A spatial, hierarchyid, sql_variant or vector column's notes kept across chunks (spec 093 T8: a
+		// value the kernel cannot read is NULL, its row read).
 		codec::staging::FinalizeStagedColumn(columns_[i].ops.kernel, st, count_, columns_[i].meta, *targets_[i],
 											 &columns_[i].variant_notes, &columns_[i].spatial_notes,
-											 &columns_[i].hierarchyid_notes);
+											 &columns_[i].hierarchyid_notes, &columns_[i].vector_notes);
+		if (columns_[i].counts_out_of_range) {
+			// Spec 093 T8c, as RowStager counts D8's: the kernel's NULLs are in the mask before the staged
+			// validity is ANDed in, so its NULLs now are exactly the values that did not fit TIMESTAMP_NS.
+			const ValidityMask &kernel_nulls = FlatVector::Validity(*targets_[i]);
+			if (!kernel_nulls.CannotHaveNull()) {
+				columns_[i].out_of_range += count_ - kernel_nulls.CountValid(count_);
+			}
+		}
 		codec::staging::PublishStagedValidity(st, count_, *targets_[i]);
 	}
 	// The values written straight into their vectors, over their placeholders.
