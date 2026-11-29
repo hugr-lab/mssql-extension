@@ -229,6 +229,38 @@ void TestRefusals() {
 	U32(fork, 2);
 	U32(fork, 2);
 	Check(Refused(Doc(fork, 2), "shared or cyclic"), "a node named by two slots of its own refused at once");
+	// M slots naming one object of K deleted members: M + 1 values, M x K slots (review of PR 6, finding 1: 65 s
+	// for 2 MiB before slots were counted). Refused by the slots' budget, at once.
+	{
+		const uint32_t K = 200, M = 200;
+		Bytes body;
+		body.insert(body.end(), {0x07, 0x03, 'k'});	 // offset 2: key "k"
+		const uint32_t object_at = 2 + static_cast<uint32_t>(body.size());
+		body.push_back(0x01);
+		U16(body, static_cast<uint16_t>(K));
+		body.push_back(0);
+		for (uint32_t i = 0; i < K; i++) {
+			U16(body, 0x8000);	// deleted, key 0
+		}
+		for (uint32_t i = 0; i < K; i++) {
+			U32(body, INT(1));
+		}
+		const uint32_t keys_at = 2 + static_cast<uint32_t>(body.size());
+		body.push_back(0x06);
+		U16(body, 1);
+		body.push_back(0);
+		U32(body, 0x11111111);
+		U32(body, 2);
+		const uint32_t array_at = 2 + static_cast<uint32_t>(body.size());
+		body.push_back(0x02);
+		U16(body, static_cast<uint16_t>(M));
+		body.push_back(0);
+		for (uint32_t i = 0; i < M; i++) {
+			U32(body, object_at);
+		}
+		Check(Refused(Doc(body, array_at, keys_at), "shared or cyclic"),
+			  "slots naming one object of deleted members refused by the slots' budget");
+	}
 	// Nesting: 128 levels read, 129 refused.
 	auto nested = [](uint32_t levels) {
 		Bytes body;
@@ -250,6 +282,45 @@ void TestRefusals() {
 	U16(no_keys, 0);
 	U32(no_keys, INT(1));
 	Check(Refused(Doc(no_keys, 2), "no key table"), "an object's member with no key table");
+}
+
+//! {"<key>":1}: one object member, its key stored as `key` (one-byte length).
+Bytes OneKeyObject(const std::string &key) {
+	Bytes body;
+	body.push_back(0x07);
+	body.push_back(static_cast<uint8_t>((key.size() << 1) | 1));
+	body.insert(body.end(), key.begin(), key.end());
+	const uint32_t object_at = 2 + static_cast<uint32_t>(body.size());
+	body.push_back(0x01);
+	U16(body, 1);
+	body.push_back(0);
+	U16(body, 0);
+	U32(body, INT(1));
+	const uint32_t keys_at = 2 + static_cast<uint32_t>(body.size());
+	body.push_back(0x06);
+	U16(body, 1);
+	body.push_back(0);
+	U32(body, 0x11111111);
+	U32(body, 2);
+	return Doc(body, object_at, keys_at);
+}
+
+void TestKeyText() {
+	std::cout << "[5] a stored key is JSON text in both forms (review of PR 6, finding 2)" << std::endl;
+	auto checked = [](const Bytes &doc, std::string &out) {
+		std::string why;
+		return RenderJsonText(doc.data(), doc.size(), out, why, true);
+	};
+	std::string out;
+	Check(Text(OneKeyObject("ok\\n")) == "{\"ok\\n\":1}", "a key with an escape read as stored");
+	Check(Refused(OneKeyObject("a\"b"), "not JSON text"), "a raw quote in a key refused (JSON form)");
+	Check(!checked(OneKeyObject("a\"b"), out), "a raw quote in a key refused (VARIANT form)");
+	Check(Refused(OneKeyObject(std::string("a\nb\x01", 4)), "not JSON text"), "control bytes in a key refused");
+	Check(Refused(OneKeyObject("a\\"), "not JSON text"), "a trailing backslash in a key refused (JSON form)");
+	Check(Refused(OneKeyObject("\\x"), "not JSON text"), "an unknown escape in a key refused (JSON form)");
+	Check(Refused(OneKeyObject("\\u12"), "not JSON text"), "a short \\u escape refused (JSON form)");
+	Check(Text(OneKeyObject("\\uD83D")) == "{\"\\uD83D\":1}", "a lone surrogate kept in the JSON form (E9b)");
+	Check(!checked(OneKeyObject("\\uD83D"), out), "a lone surrogate refused in the VARIANT form");
 }
 
 void TestKeys() {
@@ -275,6 +346,7 @@ int main() {
 	TestNumbers();
 	TestRefusals();
 	TestKeys();
+	TestKeyText();
 	if (failures != 0) {
 		std::cout << failures << " check(s) FAILED" << std::endl;
 		return 1;

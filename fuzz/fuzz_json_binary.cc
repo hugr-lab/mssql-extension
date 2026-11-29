@@ -1,9 +1,10 @@
 // Fuzz harness: SQL Server 2025's stored json value (spec 086 PR 6, E9 / E9b) rendered as the server's text,
 // DuckDB-free (codec/json/json_binary). The input is one value's bytes, as a record or its off-row tree
 // assembles them. Checked beyond "no crash": a document rendered is text that begins with '{' or '[' (the
-// root is a container), the walk is bounded (depth 128, and at most size / 4 + 1 values: a cycle or a node two slots
-// name is refused, not followed), and rendering is a function of the bytes alone (twice the same text). Every key the
-// document holds unescapes or is refused. Seeds: documents of the json fixture's corpora (fuzz/corpus/json_binary).
+// root is a container), the walk is bounded (depth 128, and at most size / 4 + 1 values and as many slots, deleted ones
+// counted: a cycle or a node two slots name is refused, not followed), and rendering is a function of the bytes alone
+// (twice the same text). Every key the document holds unescapes or is refused, and the VARIANT form's check
+// (`check_keys`) runs too. Seeds: documents of the json fixture's corpora (fuzz/corpus/json_binary).
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	Require(!text.empty() && (text[0] == '{' || text[0] == '['));
 	std::string again, why_again;
 	Require(RenderJsonText(data, size, again, why_again) && again == text);
+	// The VARIANT form's precondition (every key unescaping, a lone surrogate refused): it refuses no more than
+	// keys, so a document it takes renders the same text (review of PR 6).
+	std::string checked, why_checked;
+	if (RenderJsonText(data, size, checked, why_checked, true)) {
+		Require(checked == text);
+	} else {
+		Require(!why_checked.empty());
+	}
 	// Every member's key, through the document's walk.
 	JsonDocument doc;
 	Require(doc.Open(data, size, why));

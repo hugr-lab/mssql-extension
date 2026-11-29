@@ -423,11 +423,58 @@ void AppendEscaped(const uint8_t *bytes, uint32_t length, std::string &out) {
 //! The walk's bounds: every value of a well-formed document fills a 4-byte slot of its own (the root, a
 //! container's value slots), so a walk visits at most size / 4 + 1 values; one that visits more follows a
 //! shared or cyclic node (two slots naming one container would render it twice, 2^128 times at depth 128).
+//! Slots are counted too, deleted ones included (review of PR 6: a deleted member costs no value, so M slots naming
+//! one object of K deleted members read M x K slots on M + 1 values -- 65 s for a 2 MiB value); a well-formed
+//! document's slots number at most size / 4 as well.
 struct WalkBudget {
 	uint64_t values_left;
+	uint64_t slots_left;
 	bool check_keys;
 	std::string unescaped;	// a checked key's, reused
 };
+
+int HexDigit(uint8_t c);
+
+//! True when a stored key is JSON text between its quotes, as the server keeps it (E9b): no raw quote, no byte
+//! below 0x20, every escape well-formed (\" \\ \/ \b \f \n \r \t \uXXXX). A lone surrogate escape is the server's
+//! own text and stays (the VARIANT form, which unescapes, refuses it: UnescapeJsonKey). Review of PR 6: a key was
+//! copied unchecked, so a stored raw quote made a JSON value that is no JSON.
+bool KeyIsJsonText(const uint8_t *key, uint32_t length) {
+	for (uint32_t i = 0; i < length; i++) {
+		const uint8_t c = key[i];
+		if (c == '"' || c < 0x20) {
+			return false;
+		}
+		if (c != '\\') {
+			continue;
+		}
+		if (++i >= length) {
+			return false;
+		}
+		switch (key[i]) {
+		case '"':
+		case '\\':
+		case '/':
+		case 'b':
+		case 'f':
+		case 'n':
+		case 'r':
+		case 't':
+			break;
+		case 'u':
+			for (uint32_t k = 1; k <= 4; k++) {
+				if (i + k >= length || HexDigit(key[i + k]) < 0) {
+					return false;
+				}
+			}
+			i += 4;
+			break;
+		default:
+			return false;
+		}
+	}
+	return true;
+}
 
 bool AppendValue(const JsonDocument &doc, uint32_t value, uint32_t depth, WalkBudget &budget, std::string &out,
 				 std::string &why) {
@@ -488,6 +535,11 @@ bool AppendValue(const JsonDocument &doc, uint32_t value, uint32_t depth, WalkBu
 		out.push_back(c.object ? '{' : '[');
 		bool first = true;
 		for (uint32_t i = 0; i < c.count; i++) {
+			if (budget.slots_left == 0) {
+				why = "a json document whose nodes are shared or cyclic";
+				return false;
+			}
+			budget.slots_left--;
 			bool deleted = false;
 			const uint8_t *key = nullptr;
 			uint32_t key_length = 0;
@@ -503,7 +555,11 @@ bool AppendValue(const JsonDocument &doc, uint32_t value, uint32_t depth, WalkBu
 			}
 			first = false;
 			if (c.object) {
-				// A key as stored: its escapes as written (E9b).
+				// A key as stored: its escapes as written (E9b), checked to be JSON text in both forms.
+				if (!KeyIsJsonText(key, key_length)) {
+					why = "a json key that is not JSON text (a raw quote, a control byte or a malformed escape)";
+					return false;
+				}
 				if (budget.check_keys && std::memchr(key, '\\', key_length) != nullptr &&
 					!UnescapeJsonKey(key, key_length, budget.unescaped)) {
 					why = "a json key whose escapes are not valid";
@@ -561,7 +617,7 @@ bool RenderJsonText(const uint8_t *data, size_t size, std::string &out, std::str
 		return false;
 	}
 	out.clear();
-	WalkBudget budget{size / 4 + 1, check_keys, std::string()};
+	WalkBudget budget{size / 4 + 1, size / 4 + 1, check_keys, std::string()};
 	if (!AppendValue(doc, doc.Root(), 0, budget, out, why)) {
 		return false;
 	}

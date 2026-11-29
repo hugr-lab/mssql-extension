@@ -5,7 +5,8 @@
 //
 // Spec 086 PR 6: a json column in its stored binary form (ColumnMetadata::json_disk_form: a backup's record;
 // the server sends the text over the wire, J1) into the vector it is read as -- JSON, the server's own text
-// (json_binary's RenderJsonText), or a VARIANT built in one pass the way DuckDB's JSON -> VARIANT builds it
+// (json_binary's RenderJsonText), or a VARIANT built from the stored form (its text rendered first, to check it) the
+// way DuckDB's JSON -> VARIANT builds it
 // from that text (its number types, its sorted, unescaped keys), so the two paths give one VARIANT. The
 // staged kernel (FinalizeKernel::Json, a chunk's column) and the per-value form, as every family's. A value
 // that is no json document is NULL, counted for the caller's WARNING -- never an error. [DuckDB]
