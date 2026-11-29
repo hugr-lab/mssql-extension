@@ -171,7 +171,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - a synthetic database of 10–20 thousand tables of mixed sizes (small ones in mixed extents), over R2:
     - open and listing time independent of a table's scan;
     - one table's scan;
-    - an import of every table, targeted reads against the sweep: the threshold of D4 / *Many tables* chosen here.
+    - an import of every table, targeted reads against the sweep: the sweep's threshold (*Many tables*) chosen here.
 - **Time gates** against main, interleaved A/B, R2: t1m open + scan at least 3× faster for every container form; the
   open no slower than the walk's.
 - **Strictness.** A synthetic container with a planted chain of fake headers in a stored block:
@@ -207,5 +207,6 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
 
 ## References
 
-- 085 DQ-41, D3a, D4a; E13 (`design/001-mssql-backup-reader/experiments/E13`).
+- 085 DQ-41, D3a, D4a; E13 ([`E13-ordered-passes-search.md`](../085-backup-reader-core/research/experiments/E13-ordered-passes-search.md);
+  its probe scripts stay in the local research folder, `design/001-mssql-backup-reader/experiments/E13`, git-ignored).
 - 087's benchmark (`bench_encryption`, the job's `bench087b.py` / `bench_bs.py` / `bench_r2.py`); PR #688.
