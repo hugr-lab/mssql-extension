@@ -178,6 +178,7 @@ set(EXTENSION_SOURCES
     src/codec/json/json_codec.cpp
     src/codec/clr/ssclrt_wkb.cpp
     src/codec/clr/ssclrt_write.cpp
+    src/codec/clr/spatial_validate.cpp
     src/codec/clr/spatial_codec.cpp
     src/codec/clr/hierarchyid.cpp
     src/codec/clr/hierarchyid_codec.cpp

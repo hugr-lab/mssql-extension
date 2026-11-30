@@ -9,6 +9,13 @@
 #include "tds/tds_types.hpp"
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 class ClientContext;
 
@@ -173,6 +180,8 @@ struct BCPColumnMetadata {
 	SpatialKind spatial = SpatialKind::None;
 	uint32_t srid = 0;
 	bool spatial_native = false;
+	//! spatial_validate (DQ-51): the spatial extension's ST_IsValid, ANDed into each value's V; null when off.
+	shared_ptr<codec::spatial::SpatialValidator> validator;
 	bool IsSpatial() const {
 		return spatial != SpatialKind::None;
 	}

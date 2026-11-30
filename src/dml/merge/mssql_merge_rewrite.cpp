@@ -1,4 +1,5 @@
 #include "dml/merge/mssql_merge_rewrite.hpp"
+#include "codec/clr/spatial_validate.hpp"
 
 #include <algorithm>
 
@@ -207,6 +208,7 @@ private:
 	column_binding_set_t source_bindings_;
 	TableIndex src_index_;
 	vector<SrcColumn> src_;
+	shared_ptr<mssql::codec::spatial::SpatialValidator> spatial_validator_;
 
 	vector<column_t> no_ids_;
 	vector<string> no_names_;
@@ -729,6 +731,14 @@ void MergeRewriter::TypeSrcColumns(MSSQLStagedMergeTarget &target, string &selec
 				Refuse("a value of type " + column.type.ToString() + " cannot be staged in #src");
 			}
 			target.src_columns.push_back(std::move(metadata[0]));
+			if (target.src_columns.back().IsSpatial()) {
+				// Spec 093 T6: spatial_validate's validator (bound now: a missing spatial extension refuses the MERGE).
+				if (!spatial_validator_) {
+					spatial_validator_ =
+						mssql::codec::spatial::ValidatorFor(context_, catalog_.SpatialValidateOption());
+				}
+				target.src_columns.back().validator = spatial_validator_;
+			}
 		}
 		select_list += (n ? ", " : "") + item + " AS " + QuoteIdentifier(name);
 	}

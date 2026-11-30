@@ -78,7 +78,7 @@ vector<string> MSSQLBatchBuilder::SerializeRow(DataChunk &chunk, idx_t row_index
 		// the bulk wire sends, so a row is stored alike on either side of the threshold.
 		if (MSSQLColumnInfo::IsSpatialType(col.mssql_type)) {
 			literal = MSSQLValueSerializer::SpatialLiteral(vector.GetValue(row_index), col.mssql_type, col.srid,
-														   col.spatial_native, col.name);
+														   col.spatial_native, col.name, col.validator);
 		}
 
 		// XML columns: reject if serialized literal exceeds SQL Server's TDS buffer limit

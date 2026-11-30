@@ -1,6 +1,7 @@
 #include "tds/encoding/bcp_row_encoder.hpp"
 
 #include "codec/clr/spatial_codec.hpp"
+#include "codec/clr/spatial_validate.hpp"
 #include "codec/datetime_codec.hpp"
 #include "codec/decimal_codec.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
@@ -834,6 +835,10 @@ bool TryEncodeChunkColumnar(vector<uint8_t> &buffer, idx_t row_count, const vect
 											  columns[c].spatial == mssql::BCPColumnMetadata::SpatialKind::Geography,
 											  columns[c].spatial_native, columns[c].ReportedName(), *states[c].spatial,
 											  plans[c].wire);
+			if (columns[c].validator) {
+				mssql::codec::spatial::ValidateColumn(*columns[c].validator, *states[c].vec, row_count,
+													  *states[c].spatial);
+			}
 			has_variable = true;
 			widths[c] = 0;
 			stride += 2;

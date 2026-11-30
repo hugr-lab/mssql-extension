@@ -31,6 +31,13 @@
 #include <functional>
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 class ClientContext;
 class MSSQLCatalog;
@@ -67,6 +74,8 @@ struct MSSQLStagedDmlTarget {
 	vector<idx_t> set_chunk_index;
 	//! Spec 093 T6: a spatial SET column's SRID (from the source's CRS; geography 4326), by SET column.
 	vector<uint32_t> set_srids;
+	//! spatial_validate's validator for the spatial SET columns; null when off.
+	shared_ptr<mssql::codec::spatial::SpatialValidator> spatial_validator;
 	//! `IS NOT DISTINCT FROM` for a nullable key column (D0), else the
 	//! `EXISTS (… INTERSECT …)` form over the nullable ones.
 	bool null_safe_operator = false;

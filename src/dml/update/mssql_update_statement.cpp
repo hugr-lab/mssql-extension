@@ -63,9 +63,9 @@ MSSQLDMLBatch MSSQLUpdateStatement::Build(const vector<vector<Value>> &pk_values
 			// Spec 093 T6: as the INSERT path's, inside the VALUES-derived table; the SET clause stays a plain
 			// column reference.
 			if (MSSQLColumnInfo::IsSpatialType(update_column.mssql_type)) {
-				literal = MSSQLValueSerializer::SpatialLiteral(update_values[row_idx][col_idx],
-															   update_column.mssql_type, update_column.srid,
-															   update_column.spatial_native, update_column.name);
+				literal = MSSQLValueSerializer::SpatialLiteral(
+					update_values[row_idx][col_idx], update_column.mssql_type, update_column.srid,
+					update_column.spatial_native, update_column.name, update_column.validator);
 			}
 
 			// XML columns: reject if serialized literal exceeds SQL Server's TDS buffer limit

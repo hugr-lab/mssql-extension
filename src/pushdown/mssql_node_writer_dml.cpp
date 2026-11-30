@@ -17,6 +17,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "codec/clr/spatial_codec.hpp"
+#include "codec/clr/spatial_validate.hpp"
 #include "dml/insert/mssql_value_serializer.hpp"
 #include "duckdb/common/types/geometry_crs.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -272,6 +273,15 @@ bool NodeWriter::WriteSpatialConstant(const ParsedExpression &expr, const MSSQLC
 	const Value value = crs.empty() ? Value::GEOMETRY(reinterpret_cast<const_data_ptr_t>(wkb.data()), wkb.size())
 									: Value::GEOMETRY(reinterpret_cast<const_data_ptr_t>(wkb.data()), wkb.size(),
 													  CoordinateReferenceSystem("EPSG:" + std::to_string(srid)));
+	if (options_.context) {
+		// spatial_validate: GEOS's verdict goes into the value's V, which a UDT parameter cannot carry -- the
+		// kernel's bytes as a literal then.
+		auto validator = codec::spatial::ValidatorFor(*options_.context, options_.spatial_validate);
+		if (validator) {
+			sql = MSSQLValueSerializer::SpatialLiteral(value, type, srid, false, column.name, validator);
+			return true;
+		}
+	}
 	const string cast_literal = MSSQLValueSerializer::SpatialLiteral(value, type, srid, false, column.name);
 	if (!options_.parameterize || params_->params.size() >= SqlParamSet::MAX_PARAMS) {
 		sql = cast_literal;

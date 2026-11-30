@@ -6,6 +6,13 @@
 #include "duckdb/common/types/vector.hpp"
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 //===----------------------------------------------------------------------===//
 // MSSQLValueSerializer - Thin wrapper around the codec literal layer
@@ -58,7 +65,8 @@ public:
 	// stores the same bytes the bulk wire would. NULL for a NULL. Until #515 moves row DML to RPC parameters, where
 	// a UDT-typed parameter takes the bytes with no cast. A value the kernel refuses throws, naming `column`.
 	static string SpatialLiteral(const Value &value, const string &mssql_type, uint32_t srid, bool native,
-								 const string &column);
+								 const string &column,
+								 const shared_ptr<mssql::codec::spatial::SpatialValidator> &validator = nullptr);
 
 	//===----------------------------------------------------------------------===//
 	// Identifier Escaping

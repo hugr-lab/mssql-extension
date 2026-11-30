@@ -4,6 +4,13 @@
 #include "duckdb/common/types.hpp"
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 //===----------------------------------------------------------------------===//
 // MSSQLUpdateColumn - Metadata for a column being updated
@@ -39,6 +46,8 @@ struct MSSQLUpdateColumn {
 	// INSERT column's.
 	uint32_t srid = 0;
 	bool spatial_native = false;
+	//! spatial_validate (DQ-51): ST_IsValid ANDed into the value's V; null when off.
+	shared_ptr<mssql::codec::spatial::SpatialValidator> validator;
 
 	// Position in input DataChunk (after rowid)
 	// rowid is at index 0, first update column is at index 1

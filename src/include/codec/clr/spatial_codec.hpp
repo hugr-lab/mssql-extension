@@ -37,6 +37,8 @@ struct ColumnStaging;
 }
 namespace spatial {
 
+class SpatialValidator;
+
 //! The values of a column the kernel read as NULL, for the stream's WARNINGs.
 struct SpatialColumnNotes {
 	//! A curve, a FullGlobe or collections nested past 15, into a GEOMETRY.
@@ -73,6 +75,9 @@ SridAnswer SridOfCrs(const std::string &definition, uint32_t &srid);
 struct SpatialColumnPlan {
 	ssclrt::SsclrtEncoder encoder;
 	std::vector<ssclrt::SsclrtEncoder::Record> records;
+	//! spatial_validate's verdict by row (empty when off).
+	std::vector<bool> verdicts;
+	Vector verdict_vector{LogicalType::BOOLEAN};
 	bool geography = false;
 	bool native = false;
 	uint32_t srid = 0;
@@ -82,6 +87,9 @@ struct SpatialColumnPlan {
 //! throws, naming `column`.
 void PlanColumn(const UnifiedVectorFormat &fmt, idx_t count, const LogicalType &source, uint32_t srid, bool geography,
 				bool native, const std::string &column, SpatialColumnPlan &plan, duckdb::vector<uint32_t> &wire);
+//! spatial_validate: `validator`'s verdict for each of the column's `count` values (a GEOMETRY source; a BLOB of
+//! WKB or of stored bytes is not checked), kept in `plan` for the scatter.
+void ValidateColumn(const SpatialValidator &validator, Vector &source, idx_t count, SpatialColumnPlan &plan);
 //! Rows [r0, rend) at their cursors: the PLP frame and the bytes, written in place.
 void ScatterBlock(uint8_t *dst, size_t *cursor, idx_t r0, idx_t rend, const UnifiedVectorFormat &fmt,
 				  const SpatialColumnPlan &plan, const duckdb::vector<uint32_t> &wire, const std::string &column);

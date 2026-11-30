@@ -104,7 +104,8 @@ string MSSQLValueSerializer::Serialize(const Value &value, const LogicalType &ta
 }
 
 string MSSQLValueSerializer::SpatialLiteral(const Value &value, const string &mssql_type, uint32_t srid, bool native,
-											const string &column) {
+											const string &column,
+											const shared_ptr<mssql::codec::spatial::SpatialValidator> &validator) {
 	if (value.IsNull()) {
 		return "NULL";
 	}
@@ -116,6 +117,7 @@ string MSSQLValueSerializer::SpatialLiteral(const Value &value, const string &ms
 	mssql::BCPColumnMetadata col = mssql::BCPColumnMetadata::FromServerColumn(column, mssql_type, -1, 0, 0, true, "");
 	col.srid = srid;
 	col.spatial_native = native;
+	col.validator = validator;
 	duckdb::vector<uint8_t> framed;
 	mssql::codec::spatial::EncodeToBcp(source, fmt, 0, col, framed);  // the PLP frame, then the bytes
 	static const char *digits = "0123456789ABCDEF";

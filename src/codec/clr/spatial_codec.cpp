@@ -2,6 +2,7 @@
 
 #include "codec/clr/spatial_codec.hpp"
 
+#include "codec/clr/spatial_validate.hpp"
 #include "codec/clr/ssclrt_wkb.hpp"
 #include "codec/clr/ssclrt_write.hpp"
 #include "codec/staging/column_staging.hpp"
@@ -158,6 +159,7 @@ void PlanColumn(const UnifiedVectorFormat &fmt, idx_t count, const LogicalType &
 	plan.native = native;
 	plan.srid = srid;
 	plan.encoder.Clear(geography);
+	plan.verdicts.clear();
 	plan.records.resize(count);
 	wire.resize(count);
 	const auto *values = UnifiedVectorFormat::GetData<string_t>(fmt);
@@ -181,6 +183,21 @@ void PlanColumn(const UnifiedVectorFormat &fmt, idx_t count, const LogicalType &
 	}
 }
 
+void ValidateColumn(const SpatialValidator &validator, Vector &source, idx_t count, SpatialColumnPlan &plan) {
+	if (source.GetType().id() != LogicalTypeId::GEOMETRY) {
+		return;	 // a BLOB: WKB under geometry_as 'wkb', the server's own bytes under 'native'
+	}
+	validator.Validate(source, count, plan.verdict_vector);
+	UnifiedVectorFormat verdicts;
+	plan.verdict_vector.ToUnifiedFormat(count, verdicts);
+	const auto *answers = UnifiedVectorFormat::GetData<bool>(verdicts);
+	plan.verdicts.resize(count);
+	for (idx_t row = 0; row < count; row++) {
+		const idx_t at = verdicts.sel->get_index(row);
+		plan.verdicts[row] = !verdicts.validity.RowIsValid(at) || answers[at];
+	}
+}
+
 void ScatterBlock(uint8_t *dst, size_t *cursor, idx_t r0, idx_t rend, const UnifiedVectorFormat &fmt,
 				  const SpatialColumnPlan &plan, const duckdb::vector<uint32_t> &wire, const std::string &column) {
 	const auto *values = UnifiedVectorFormat::GetData<string_t>(fmt);
@@ -198,7 +215,8 @@ void ScatterBlock(uint8_t *dst, size_t *cursor, idx_t r0, idx_t rend, const Unif
 			std::memcpy(out + 12, values[at].GetData(), size);
 		} else {
 			const auto &record = plan.records[r];
-			const auto status = plan.encoder.Write(record, out + 12, plan.srid, true);
+			const bool verdict = plan.verdicts.empty() || plan.verdicts[r];
+			const auto status = plan.encoder.Write(record, out + 12, plan.srid, verdict);
 			if (status != ssclrt::EncodeStatus::Ok) {
 				RefuseValue(column, plan.geography, status);
 			}
@@ -230,7 +248,9 @@ void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const ms
 		const auto size = static_cast<uint32_t>(encoder.Size());
 		buf.resize(start + PLP_FRAME + size);
 		PutPlpFrame(buf.data() + start, size);
-		status = encoder.Write(buf.data() + start + 12, col.srid);
+		const bool verdict =
+			!col.validator || in.GetType().id() != LogicalTypeId::GEOMETRY || col.validator->IsValid(in.GetValue(row));
+		status = encoder.Write(buf.data() + start + 12, col.srid, verdict);
 	}
 	if (status != ssclrt::EncodeStatus::Ok) {
 		buf.resize(start);

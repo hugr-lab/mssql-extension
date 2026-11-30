@@ -2,6 +2,7 @@
 #include "catalog/mssql_catalog.hpp"
 #include "catalog/mssql_ddl_translator.hpp"
 #include "codec/clr/spatial_codec.hpp"
+#include "codec/clr/spatial_validate.hpp"
 #include "connection/mssql_connection_provider.hpp"
 #include "connection/mssql_login_retry.hpp"
 #include "copy/bcp_config.hpp"
@@ -168,6 +169,9 @@ void CTASExecutionState::ExecuteDDL(ClientContext &context) {
 			insert_target.identity_column_index = 0;
 			insert_target.columns.clear();
 			insert_target.insert_column_indices.clear();
+			// Spec 093 T6: spatial_validate's validator, bound with the first geometry column (none: null).
+			shared_ptr<codec::spatial::SpatialValidator> spatial_validator;
+			bool spatial_validator_bound = false;
 
 			for (idx_t i = 0; i < columns.size(); i++) {
 				MSSQLInsertColumn col;
@@ -184,6 +188,11 @@ void CTASExecutionState::ExecuteDDL(ClientContext &context) {
 													columns[i].name, crs);
 					}
 					col.srid = srid;
+					if (!spatial_validator_bound) {
+						spatial_validator = codec::spatial::ValidatorFor(context, catalog->SpatialValidateOption());
+						spatial_validator_bound = true;
+					}
+					col.validator = spatial_validator;
 				}
 				col.is_identity = false;
 				col.is_nullable = columns[i].nullable;
@@ -602,6 +611,17 @@ void CTASExecutionState::InitializeBCP(ClientContext &context) {
 	bcp_columns = TargetResolver::GenerateColumnMetadata(
 		source_types, source_names, config.wire_varchar_collation, config.text_type == CTASTextType::VARCHAR,
 		Catalog::GetCatalog(context, Identifier(target.catalog_name)).Cast<MSSQLCatalog>().GetDatabaseCollation());
+
+	// Spec 093 T6: spatial_validate's validator for the geometry columns (bound now: nothing sent without it).
+	shared_ptr<codec::spatial::SpatialValidator> validator;
+	for (auto &col : bcp_columns) {
+		if (col.IsSpatial()) {
+			if (!validator) {
+				validator = codec::spatial::ValidatorFor(context, catalog->SpatialValidateOption());
+			}
+			col.validator = validator;
+		}
+	}
 
 	DebugLog(2, "BCP columns initialized: %llu columns", (unsigned long long)bcp_columns.size());
 }

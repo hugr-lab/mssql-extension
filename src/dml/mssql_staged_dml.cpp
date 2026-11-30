@@ -293,6 +293,7 @@ void MSSQLStagedDml::Start(ClientContext &context) {
 			if (i < target_.set_srids.size()) {
 				columns.back().srid = target_.set_srids[i];
 			}
+			columns.back().validator = target_.spatial_validator;
 			columns.back().spatial_native =
 				target_.set_columns[i].duckdb_type.id() == LogicalTypeId::BLOB &&
 				Catalog::GetCatalog(context, Identifier(target_.catalog_name)).Cast<MSSQLCatalog>().GeometryAs() ==

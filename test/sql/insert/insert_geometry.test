@@ -262,6 +262,48 @@ SELECT * FROM mssql_scan('geoi', 'SELECT id, g.STSrid, g.STAsText() FROM dbo.Geo
 statement ok
 SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoSrid; DROP TABLE dbo.GeoSridCtas');
 
+# Spec 093 T6: spatial_validate asks the spatial extension's ST_IsValid, refused by name while spatial is not loaded
+# (the development pin has no spatial build: GEOS's verdict itself is test_spatial_validate's, with a stand-in);
+# the COPY option wins over the ATTACH option, which wins over the setting.
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE IF EXISTS dbo.GeoValidate; CREATE TABLE dbo.GeoValidate (id int PRIMARY KEY, g geometry)');
+
+statement ok
+SET mssql_spatial_validate = true;
+
+statement error
+INSERT INTO geoi.dbo.GeoValidate VALUES (1, 'POINT(1 2)'::GEOMETRY);
+----
+spatial_validate checks each geometry / geography value written with the spatial extension's ST_IsValid
+
+statement error
+COPY (SELECT 2 AS id, 'POINT(1 2)'::GEOMETRY AS g) TO 'geoi.dbo.GeoValidate' (FORMAT bcp, CREATE_TABLE false);
+----
+LOAD spatial
+
+statement ok
+COPY (SELECT 3 AS id, 'POINT(1 2)'::GEOMETRY AS g) TO 'geoi.dbo.GeoValidate' (FORMAT bcp, CREATE_TABLE false, SPATIAL_VALIDATE false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS geoi_nv (TYPE mssql, spatial_validate false);
+
+statement ok
+INSERT INTO geoi_nv.dbo.GeoValidate VALUES (4, 'POINT(1 2)'::GEOMETRY);
+
+statement ok
+DETACH geoi_nv;
+
+statement ok
+RESET mssql_spatial_validate;
+
+query I
+SELECT * FROM mssql_scan('geoi', 'SELECT COUNT(*) FROM dbo.GeoValidate');
+----
+2
+
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoValidate');
+
 statement ok
 RESET mssql_insert_bcp_threshold;
 

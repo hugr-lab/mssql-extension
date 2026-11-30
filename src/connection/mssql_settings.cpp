@@ -632,6 +632,15 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "(default: true)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
+	// mssql_spatial_validate - Spec 093 T6 (DQ-51): the V (valid) bit of a geometry / geography value written to
+	// SQL Server is the write kernel's simple checks, as GDAL's driver sets it without GEOS; on, the spatial
+	// extension's ST_IsValid decides it too (refused while spatial is not loaded). The COPY / ATTACH option
+	// spatial_validate wins.
+	config.AddExtensionOption("mssql_spatial_validate",
+							  "Check each geometry / geography value written with the spatial extension's ST_IsValid "
+							  "(GEOS) for its valid flag; needs LOAD spatial (default false: simple checks)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(false));
+
 	// mssql_backup_fuzzy - Spec 085 D11 (task 27): what a backup function does with a table the backup's
 	// log tail says is not consistent (a transaction open at its end changed it, or one finished after
 	// its pages were copied): 'warn' (read it, one WARNING per table in duckdb_logs), 'error' (refuse it
