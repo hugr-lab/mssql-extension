@@ -708,12 +708,12 @@ acceptance 12, task 7a, § Risks.
 included ("в основном сценарии этот риск не будет"); measured over R2, a table of 1M rows read 3.3-7x faster and
 with 6.3-9x fewer bytes. The chain walk is opt-in, `strict_layout := true` (ATTACH option, function parameter,
 setting `mssql_backup_strict_layout`), for a backup whose row data is not trusted; 085's documented `trust_layout`
-option is withdrawn in its favour. Encrypted and compressed-TDE blocks hold ciphertext (087 E4c), which row data
+option is withdrawn in its favour. Encrypted and compressed-TDE blocks hold ciphertext (087 E4c, in #670, not yet on main), which row data
 cannot forge. Under the new default the header-scan fallback of a pass whose order breaks and `verify` still walk the
 chain.
 
 **Affects** (once spec 097 lands) 085 D4a, the option table (`trust_layout`), § Security ("Does not let row data
-steer the block chain"), § Risks; 087 (its container forms, after #670); 088's scan (D7).
+steer the block chain"); 087 (its container forms, after #670); 088's scan (D7).
 
 ### DQ-42 — Does "no refusals after PR 3" cover storage formats? — **DECIDED** (owner, 2026-11-13)
 

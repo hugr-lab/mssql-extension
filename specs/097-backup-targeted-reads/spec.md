@@ -1,6 +1,6 @@
 # Spec 097: targeted, parallel reads of a backup's containers
 
-Status: **draft**, 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security, § Risks; marked there) and,
+Status: **draft**, 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security; marked there) and,
 once #670 lands, spec 087's container forms. Depends on PR #688 (containers in any BLOCKSIZE, their SFMBs located from
 the file) and, for the encrypted and TDE forms, on #670 (spec 087: E4c's block kinds `0x31` / `0x33` / `0x61` /
 `0x71`). Markers as in 085.
@@ -183,11 +183,18 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
 
 1. D2: the parameter, the ATTACH option and the setting; the cache key; docs (backups.md: what strict means and when
    an importer wants it).
-2. D1: the default flipped; every test run under both layouts (a test matrix knob).
-3. D4: batched probes at the open; then in the scan.
-4. D5: coalesced parallel fetch of placed runs.
-5. D3: arithmetic addressing, after #670 (encrypted containers on main).
-6. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
+2. D4 at the open: the catalog's probes batched. It lands with task 3 or before it: resync's serial open is slower
+   than the walk's (0.8 -> 3 s on R2), and the gate wants it no slower.
+3. D1: the default flipped; every test run under both layouts (a test matrix knob); the strictness fixture (a stored
+   block with a planted chain of fake headers); the fuzz harness under both layouts.
+4. D4 in the scan, and D5: batched probes and coalesced parallel fetch of placed runs.
+5. *Many tables*:
+   - the placed blocks kept as bounded, sparse checkpoints, found by binary search;
+   - the decoded-block cache for mixed extents;
+   - the parallel sweep and its threshold;
+   - the synthetic database of 10–20 thousand tables, and the import gate (≤ 1.1× the file).
+6. D3: arithmetic addressing, after #670 (encrypted containers on main).
+7. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
 
 ## Risks
 

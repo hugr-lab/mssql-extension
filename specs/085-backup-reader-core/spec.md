@@ -500,7 +500,7 @@ Common named parameters of every function, and ATTACH options of the same names:
 | `unsupported_version` | false | D14 |
 | `verify` | false | also cross-check every table's pages against its IAM chain and the positional rule (§ Rules, page index) |
 | `reread` | false | a prepared statement reads the file again on every EXECUTE (the default keeps what its PREPARE read: a backup is opened to be read, and a file being rewritten is invalid while it is) |
-| `trust_layout` | false | *Withdrawn by spec 097 D2 once it lands, for `strict_layout` (default false, the chain walk).* DQ-41: in a compressed backup, find blocks by resync from any offset (E13), so the open and a first scan read little of the file; only for a backup whose row data is trusted (§ Security: rows can forge a block chain). Off, a container's blocks are reached only by walking its chain from its start or a seek index entry |
+| `trust_layout` | false | *Withdrawn by spec 097 D2 once it lands, for `strict_layout`: default false (resync); true walks the chain.* DQ-41: in a compressed backup, find blocks by resync from any offset (E13), so the open and a first scan read little of the file; only for a backup whose row data is trusted (§ Security: rows can forge a block chain). Off, a container's blocks are reached only by walking its chain from its start or a seek index entry |
 
 `mssql_backup_info(path)` returns one row per backup set:
 
