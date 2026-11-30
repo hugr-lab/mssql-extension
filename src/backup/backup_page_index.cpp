@@ -1759,7 +1759,30 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 			PassSearch::Strategy::Gallop));
 	}
 	by_block = true;
-	return std::unique_ptr<PassSearch>(new PassSearch(std::move(medium)));
+	std::unique_ptr<PassSearch> search(new PassSearch(std::move(medium)));
+	// Spec 097: the search primed with the pass's head -- an open's catalog pages, in the low extents, then need no
+	// probe (measured on R2: an open of 9 probes in a row, each a 2 MiB cache block, 4.5 s against the walk's 1.7 s;
+	// running them in parallel did not help, each a block of its own). The head runs to the end of the 2 MiB block
+	// the pass's start lies in (a remote file's cache block: the headers' read has fetched it; measured: a fixed
+	// 4 MiB head cost two GETs more than the walk's open, which reads only that block and the tail). A head out of
+	// order primes nothing (Prime): the search's own reads meet the break and give up there.
+	constexpr uint64_t CACHE_BLOCK = 2ULL << 20;
+	constexpr uint64_t HEAD_GROUPS = 64;
+	const auto &container = static_cast<const ContainerPassMedium &>(search->Medium());
+	const uint64_t begin = container.Begin();
+	uint64_t head_end = (begin / CACHE_BLOCK + 1) * CACHE_BLOCK;
+	// At least 64 groups: a container stored without compression (64 KiB a block, an encrypted one) holds ~30 in
+	// the first 2 MiB, and its catalog lies past them (measured: 14 GETs of bisection against the walk's 3).
+	head_end = std::max(head_end, begin + HEAD_GROUPS * container.FirstBlockBytes());
+	// The window reads its last block whole, up to a block past its limit: kept inside the cache block.
+	const uint64_t span = head_end - begin > ContainerPassMedium::MAX_BLOCK_BYTES
+							  ? head_end - begin - ContainerPassMedium::MAX_BLOCK_BYTES
+							  : head_end - begin;
+	try {
+		search->Prime(span);
+	} catch (OrderBroken &) {
+	}
+	return search;
 }
 
 //! The data stream of an MSDA block (MQDA, with bytes), or null when it has none: an encrypted one, or

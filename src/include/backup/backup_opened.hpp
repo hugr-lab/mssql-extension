@@ -201,8 +201,14 @@ private:
 class OpenedBackup : public ObjectCacheEntry {
 public:
 	//! `base`: a differential's full (task 24, D12), whose stages this one's pages lie over; its chain is
-	//! checked by the caller (CheckDifferentialBase).
-	explicit OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base = nullptr);
+	//! checked by the caller (CheckDifferentialBase). `strict_layout` (spec 097 D2): a container's passes found
+	//! by DQ-41's walk, not by resync; an overlay's is its full's.
+	explicit OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base = nullptr,
+						  bool strict_layout = false);
+	//! Spec 097 D2: how its containers' passes are found (part of its ObjectCache key).
+	bool StrictLayout() const {
+		return strict_layout_;
+	}
 
 	const OpenedHeaders &Headers() const {
 		return *headers_;
@@ -271,6 +277,7 @@ public:
 private:
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;
+	bool strict_layout_ = false;
 	std::mutex lock_;
 	std::condition_variable built_;
 	bool building_ = false;
@@ -350,19 +357,28 @@ struct AttachedBackup {
 //! query over an attached backup is bound (PinAttachedVersion), names the version AT named then by its
 //! backups and files (the catalog's StateKey), and wins: a plan run or deserialized after a refresh reads
 //! that version, whatever its number now (owner, 2026-11-19).
+//! Spec 097 D2: the call's `strict_layout :=` rides along, how the files it names are to be opened: -1 not given
+//! (the ATTACH option, then the setting mssql_backup_strict_layout), else 0 / 1.
 struct BackupAt {
 	std::string unit;
 	Value value;
 	std::string key;
+	int8_t strict_layout = -1;
 	bool IsSet() const {
 		return !unit.empty();
 	}
 	//! The same version named: a bind data's Equals (two scans of two versions are never one, whatever
 	//! DuckDB's plan dedup sees).
 	bool Same(const BackupAt &other) const {
-		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key;
+		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key &&
+			   strict_layout == other.strict_layout;
 	}
 };
+
+//! Spec 097 D2: whether the files a call opens are read under DQ-41's strict layout -- the call's
+//! `strict_layout :=` when given, else the setting mssql_backup_strict_layout (default false: resync, D1). An
+//! attached backup's is its ATTACH's (OpenAttachedBackup).
+bool StrictLayoutOf(ClientContext &context, const BackupAt &at);
 
 //! The version `at` names in `history` (the latest when none). A BinderException naming `what` when
 //! there is none: a number out of range, a time before the first version finished, another unit.
@@ -377,10 +393,12 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 					   const std::string &name, bool attached);
 
 //! The file functions' `version :=` (ANY: a whole number, checked by ResolveVersion) / `as_of :=` (an attached backup's
-//! or a set of files' version).
+//! or a set of files' version), and `strict_layout :=` (spec 097 D2).
 BackupAt BackupAtOf(const named_argument_map_t &named, const char *function);
 //! Those keyword parameters, on a function's signature.
 void AddVersionParameters(TableFunction &function);
+//! `strict_layout :=` alone (spec 097 D2), for a function that opens files but takes no version.
+void AddLayoutParameter(TableFunction &function);
 
 //! The backup attached as `name` (a catalog of TYPE mssql_backup), or none: its version `at` names (by its
 //! key when pinned), its default version when none. [the catalog layer]
@@ -406,7 +424,7 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff = std::vector<std::string>());
+	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false);
 
 //! The backup on `paths` (paths or globs: the families of one media set): its files opened for this
 //! statement and its headers taken from the DuckDB instance's ObjectCache when `mssql_backup_cache`
@@ -457,6 +475,9 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 												 const BackupAt &at = BackupAt());
 //! The catalog of `attached` for one statement: its files opened again and checked, its model.
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached);
+//! Spec 097 D2: an attached backup is read under its ATTACH's layout; a call naming it (`at`, its strict_layout :=)
+//! asks for no other, else refused by name.
+void RequireAttachedLayout(const AttachedBackup &attached, const BackupAt &at);
 //! The model of every object of `catalog` (opened for the statement), whatever an ATTACH's filters keep:
 //! what a rowset's owner is found in (review of #580). `what` names the backup in a FormatError.
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what);

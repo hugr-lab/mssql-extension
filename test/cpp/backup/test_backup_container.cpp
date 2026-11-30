@@ -20,6 +20,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_container.hpp"
 #include "backup/backup_mtf.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_set.hpp"
 #include "mtf_builder.hpp"
 
@@ -684,6 +685,76 @@ int main() {
 		MemoryAccess nf("none.bak", none.data(), none.size());
 		Check(ErrorOf([&]() { LocateFilemarks(nf, 16384); }).find("no SFMB one or two blocks in") != std::string::npos,
 			  "no SFMB one or two blocks in: refused by name");
+	}
+
+	{
+		// Spec 097 D1 / D2, the strictness fixture: a chain of fake block headers planted in stored blocks' payload
+		// (row bytes a writer to the source database chose: a stored block carries them verbatim). Each fake header
+		// sits D bytes into a real block's payload, so the fakes chain with the real stride, each fake group's pages
+		// in the real pages' bodies. A probe from inside the planted blocks (resync, the default) takes the fake
+		// chain -- documented; the chain walked (strict_layout) reads the real data set, the planted bytes as data.
+		constexpr size_t D = 100;
+		constexpr size_t PLANTED = 6;
+		Bytes data = DataSet();
+		data.resize((data.size() + 65535) / 65536 * 65536, 0);
+		const size_t first_planted = data.size() / 65536;
+		for (size_t k = 0; k < PLANTED + 1; k++) {
+			Bytes group(65536, 0);
+			for (uint32_t u = 0; u < 8; u++) {
+				uint8_t *real = group.data() + u * 8192;
+				real[0] = 1;
+				real[1] = 1;
+				const uint32_t page_id = static_cast<uint32_t>((2000 + k) * 8 + u);
+				const uint16_t file_id = 1;
+				std::memcpy(real + 32, &page_id, 4);
+				std::memcpy(real + 36, &file_id, 2);
+			}
+			if (k < PLANTED) {
+				uint8_t *fake = group.data() + D;
+				fake[0] = 0x23;
+				fake[1] = 128;
+				for (uint32_t u = 0; u < 8; u++) {
+					uint8_t *page = fake + 28 + u * 8192;
+					page[0] = 1;
+					page[1] = 1;
+					const uint32_t page_id = static_cast<uint32_t>((1000 + k) * 8 + u);
+					const uint16_t file_id = 7;
+					std::memcpy(page + 32, &page_id, 4);
+					std::memcpy(page + 36, &file_id, 2);
+				}
+			}
+			data.insert(data.end(), group.begin(), group.end());
+		}
+		auto planted = Pack(data, 128, {});
+		MemoryAccess pf("planted.bak", planted.file.data(), planted.file.size());
+		auto chain = WalkChain(pf, LocateFilemarks(pf, 4096));
+		ContainerStream walked(pf, chain, BlockDecoder());
+		Bytes read(data.size());
+		walked.ReadAt(0, read.data(), read.size());
+		Check(read == data, "planted headers, the chain walked (strict_layout): the real data set, fakes as data");
+
+		size_t block = 0;
+		while (block < planted.block_logical.size() && planted.block_logical[block] != first_planted * 65536) {
+			block++;
+		}
+		if (block + 3 >= planted.block_physical.size()) {
+			Check(false, "planted headers: the planted blocks where Pack put them");
+			return 1;
+		}
+		const uint64_t real_header = planted.block_physical[block];
+		ContainerPassMedium medium(pf, real_header, chain.end, chain.end, BlockDecoder());
+		PassSample fake;
+		uint64_t resumed = 0;
+		// A probe's block is the fourth of four chained headers: the fourth fake, in the fourth planted block.
+		const bool took = medium.Probe(real_header + 28 + 1, chain.end, fake, resumed);
+		Check(took && fake.position == planted.block_physical[block + 3] + 28 + D && fake.extent.file == 7 &&
+				  fake.extent.extent == 1003,
+			  "planted headers, a probe from inside the planted block (resync): the fake chain taken (documented)");
+		PassSample real;
+		Check(medium.Probe(real_header, chain.end, real, resumed) &&
+				  real.position == planted.block_physical[block + 3] && real.extent.file == 1 &&
+				  real.extent.extent == 2003,
+			  "planted headers, a probe from a real header: the real block");
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;

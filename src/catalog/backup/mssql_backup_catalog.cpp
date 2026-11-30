@@ -715,6 +715,7 @@ struct BackupAttachOptions {
 	mssql::backup::TypeFormOptions form_options;  // spec 093 T8 / T8c: "" = the default
 	bool history_mode = false;
 	mssql::backup::BackupAt default_at;
+	int8_t strict_layout = -1;	// spec 097 D2: -1 = the setting mssql_backup_strict_layout, read at ATTACH
 };
 
 typedef std::function<bool(const std::string &)> WantsSchema;
@@ -806,6 +807,9 @@ bool TakeOption(const string &name, const std::string &key, const Value &value, 
 			value.IsNull() ? std::string()
 						   : mssql::backup::Datetime2AsGiven(
 								 value.ToString(), ("ATTACH " + name + " (TYPE mssql_backup): datetime2_7_as").c_str());
+	} else if (key == "strict_layout") {
+		// Spec 097 D2: DQ-41's walk for this catalog's containers, not resync. A string too (issue #325).
+		o.strict_layout = value.IsNull() ? -1 : (value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() ? 1 : 0);
 	} else if (key == "diff") {
 		TakeDiff(value, o);
 	} else if (IsFilterOption(key)) {
@@ -882,14 +886,15 @@ std::shared_ptr<BackupHistory> ReadAttachHistory(ClientContext &context, const s
 }
 
 MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const WantsSchema &wants_schema,
-									const WantsObject &wants_object) {
-	return [catalog_name, wants_schema, wants_object](ClientContext &c, const BackupHistory &versions,
-													  const mssql::backup::HistoryVersion &version) {
+									const WantsObject &wants_object, bool strict_layout) {
+	return [catalog_name, wants_schema, wants_object, strict_layout](ClientContext &c, const BackupHistory &versions,
+																	 const mssql::backup::HistoryVersion &version) {
 		const auto &full = versions.backups[version.full].paths;
 		const std::vector<std::string> over =
 			version.IsDifferential() ? versions.backups[version.diff].paths : std::vector<std::string>();
 		try {
-			auto opened = mssql::backup::OpenAttachedBackup(c, catalog_name, full, wants_schema, wants_object, over);
+			auto opened = mssql::backup::OpenAttachedBackup(c, catalog_name, full, wants_schema, wants_object, over,
+															strict_layout);
 			// The files as the history read them (PR 4b's promise, from the ATTACH or the refresh, not
 			// from the version's open).
 			mssql::backup::CheckVersionFiles(*opened->backup, versions, version, catalog_name, true);
@@ -941,17 +946,21 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			name);
 	}
 	const std::string catalog_name = name;
+	// Spec 097 D2: the option, else the setting at the ATTACH; every version and refresh of the catalog keeps it.
+	mssql::backup::BackupAt layout;
+	layout.strict_layout = o.strict_layout;
+	const bool strict_layout = mssql::backup::StrictLayoutOf(context, layout);
 	try {
 		std::shared_ptr<BackupHistory> history;
 		std::shared_ptr<const AttachedBackup> attached;
 		if (o.history_mode) {
 			history = ReadAttachHistory(context, name, info.path);
 		} else {
-			attached =
-				mssql::backup::OpenAttachedBackup(context, name, {info.path}, wants_schema, wants_object, o.diff);
+			attached = mssql::backup::OpenAttachedBackup(context, name, {info.path}, wants_schema, wants_object, o.diff,
+														 strict_layout);
 			history = HistoryOfAttached(*attached);
 		}
-		MSSQLBackupCatalog::Opener opener = OpenerOf(catalog_name, wants_schema, wants_object);
+		MSSQLBackupCatalog::Opener opener = OpenerOf(catalog_name, wants_schema, wants_object, strict_layout);
 		const uint64_t default_version =
 			mssql::backup::ResolveVersion(*history, context, o.default_at, "ATTACH " + name + " (TYPE mssql_backup)");
 		// The backup opened is the default version's only when their files say so (review of #579: under a
