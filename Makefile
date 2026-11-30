@@ -1491,9 +1491,9 @@ fuzz-encode-replay: release
 # fuzz/build.sh asks pkg-config.
 FUZZ_OPENSSL_PREFIX ?= $(patsubst %/lib/libcrypto.a,%,$(firstword $(wildcard $(PROJ_DIR)build/release/vcpkg_installed/*/lib/libcrypto.a)))
 fuzz-backup-replay:
-	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) OPENSSL_PREFIX="$(FUZZ_OPENSSL_PREFIX)" TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml binxml" \
+	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) OPENSSL_PREFIX="$(FUZZ_OPENSSL_PREFIX)" TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml" \
 	    $(PROJ_DIR)fuzz/build.sh
-	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml binxml; do \
+	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml; do \
 	    $(PROJ_DIR)fuzz/out/fuzz_$$t $(PROJ_DIR)fuzz/corpus/$$t || exit 1; \
 	done
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE

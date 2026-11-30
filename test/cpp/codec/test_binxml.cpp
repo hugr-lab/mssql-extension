@@ -4,6 +4,7 @@
 // fixtures did not show, the limits).
 #include "codec/xml/binxml.hpp"
 
+#include <clocale>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -270,6 +271,35 @@ int main() {
 		Check(Render(Element(Double(1.23456789012345E-5))) == "<a>0.0000123456789012345</a>",
 			  Render(Element(Double(1.23456789012345E-5))));
 		Check(Render(Element(Double(0.000099999999999999999))) == "<a>0.0001</a>", "rounded to 15 digits first");
+	}
+
+	std::cout << "[9] review of #693: a double's text whatever the process's locale" << std::endl;
+	{
+		const char *comma = nullptr;
+		for (const char *name : {"de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "ru_RU.UTF-8"}) {
+			if (setlocale(LC_NUMERIC, name)) {
+				comma = name;
+				break;
+			}
+		}
+		auto Double = [](double v) {
+			Bytes b{0x04};
+			uint64_t bits;
+			std::memcpy(&bits, &v, 8);
+			for (int i = 0; i < 8; i++) {
+				b.push_back(static_cast<uint8_t>(bits >> (8 * i)));
+			}
+			return b;
+		};
+		if (!comma) {
+			std::cout << "  skip no comma-decimal locale installed" << std::endl;
+		} else {
+			Check(Render(Element(Double(1.5))) == "<a>1.5</a>" && Render(Element(Double(1e300))) == "<a>1.0E300</a>" &&
+					  Render(Element(Double(1.23456789012345E-5))) == "<a>0.0000123456789012345</a>",
+				  std::string("under ") + comma + ": " + Render(Element(Double(1.5))) + " " +
+					  Render(Element(Double(1e300))));
+			setlocale(LC_NUMERIC, "C");
+		}
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << std::endl;

@@ -67,6 +67,10 @@ src/
                         # and json_codec (FinalizeKernel::Json: the server's text into JSON, or a
                         # VARIANT as DuckDB's JSON -> VARIANT builds it; ColumnMetadata::json_disk_form,
                         # set by the backup reader -- over the wire the server sends text, J1).
+                        # xml/ (spec 086 PR 4): an xml value's stored MS-BINXML -- binxml (DuckDB-free:
+                        # RenderBinXml, the server's text in UTF-16, fuzz_binxml) and xml_codec
+                        # (FinalizeKernel::Xml into VARCHAR; ColumnMetadata::xml_disk_form, set by the
+                        # backup reader -- over the wire the server sends text).
   connection/           # Connection pooling, provider, settings
   dml/                  # DML operations
     insert/             # INSERT (batched VALUES, OUTPUT INSERTED for RETURNING)

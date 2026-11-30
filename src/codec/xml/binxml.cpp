@@ -1,6 +1,7 @@
 #include "codec/xml/binxml.hpp"
 
 #include <algorithm>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -300,8 +301,25 @@ std::string DecimalText(Reader &r) {
 	return text;
 }
 
+//! `buf` as C writes numbers whatever the process's locale: its decimal separator (LC_NUMERIC: ',' under de_DE) made a
+//! '.' (review of #693). %e / %f write no grouping separator.
+std::string CNumber(const char *buf) {
+	std::string t = buf;
+	const char *point = localeconv()->decimal_point;
+	const size_t width = point ? strlen(point) : 0;
+	if (width > 0 && !(width == 1 && point[0] == '.')) {
+		const size_t at = t.find(point);
+		if (at != std::string::npos) {
+			t.replace(at, width, ".");
+		}
+	}
+	return t;
+}
+
 //! A double / float as the server writes it (XQuery's cast to string): between 1e-6 and 1e6 as a decimal of the
 //! type's digits (15 / 7), trailing zeros dropped; else a mantissa with at least one fractional digit and E (0.0E0).
+//! The range is decided on the value rounded to the type's digits (measured: a float 1e-6, 9.99999997e-7 held, is
+//! 0.000001): the exponent %e writes, its mantissa normalised. Independent of the process's locale (review of #693).
 std::string FloatText(double x, int digits) {
 	if (std::isinf(x)) {
 		return x > 0 ? "INF" : "-INF";
@@ -309,16 +327,18 @@ std::string FloatText(double x, int digits) {
 	if (std::isnan(x)) {
 		throw Malformed("a NaN, which the server's xs:double does not take");
 	}
+	if (x == 0) {
+		return std::signbit(x) ? "-0.0E0" : "0.0E0";
+	}
 	char buf[64];
-	// The range is decided on the value rounded to the type's digits (measured: a float 1e-6, 9.99999997e-7 held,
-	// is 0.000001).
 	snprintf(buf, sizeof(buf), "%.*e", digits - 1, x);
-	const double a = std::fabs(strtod(buf, nullptr));
-	if (a >= 1e-6 && a < 1e6) {
+	const std::string scientific = CNumber(buf);
+	const size_t e = scientific.find('e');
+	const int exponent = atoi(scientific.c_str() + e + 1);
+	if (exponent >= -6 && exponent <= 5) {
 		// The type's significant digits, in fixed form (measured: 1.23456789012345E-5 is 0.0000123456789012345).
-		const int exponent = atoi(strchr(buf, 'e') + 1);
 		snprintf(buf, sizeof(buf), "%.*f", std::max(0, digits - 1 - exponent), x);
-		std::string t = buf;
+		std::string t = CNumber(buf);
 		if (t.find('.') != std::string::npos) {
 			while (t.back() == '0') {
 				t.pop_back();
@@ -329,14 +349,7 @@ std::string FloatText(double x, int digits) {
 		}
 		return t;
 	}
-	if (x == 0) {
-		return std::signbit(x) ? "-0.0E0" : "0.0E0";
-	}
-	snprintf(buf, sizeof(buf), "%.*e", digits - 1, x);
-	std::string t = buf;
-	const size_t e = t.find('e');
-	std::string mantissa = t.substr(0, e);
-	const int exponent = atoi(t.c_str() + e + 1);
+	std::string mantissa = scientific.substr(0, e);
 	if (mantissa.find('.') != std::string::npos) {
 		while (mantissa.back() == '0') {
 			mantissa.pop_back();

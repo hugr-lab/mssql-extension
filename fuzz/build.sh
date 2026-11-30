@@ -463,7 +463,7 @@ fi
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
 	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci \
-	backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml binxml; do
+	backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue
 	if [[ -d "${HERE}/corpus/${t}" ]]; then
