@@ -40,7 +40,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-04 | minimum SQL Server version | 2017 | 085 PR 1 |
 | DQ-05 | phase-A lakes have no LOB maps | move the plain `_mssql_lob` output into 085 PR 3 | 022 phase A |
 | DQ-06 | a stale page the next file neither carries nor frees | a named error | 023 I4, 090 |
-| DQ-07 | a columnstore table whose loaded tail recovery cannot cover | refuse the file | 023 I5, 088, 090 |
+| DQ-07 | a columnstore table whose loaded tail recovery cannot cover | **superseded 2026-11-28**: no refusal; read and flag it like any table | 023 I5, 088, 090 |
 | DQ-08 | users' writes to imported tables | refuse the import by default | 023 |
 | DQ-09 | where pending page images (uncommitted rows) live | in the lake, `__mssql_sys.pending_pages` | 022 D11, 023 I4 |
 | DQ-10 | partition values, file layout and SWITCH in the lake | **decided** (owner, 2026-11-05): follow DuckLake's rules | — |
@@ -71,7 +71,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-35 | the helper naming family | keep as drafted | 022–024 |
 | DQ-36 | committed samples or a release asset | committed, ≤ 16 MB in all; **decided** (owner, 2026-11-10): three samples over 2 MB accepted (a plain full 4.4 MB, a plain stripe 2 × 2.2 MB: a database's system tables alone are ~3 MB), 12.9 MB in all, ~3 MB in git | — |
 | DQ-37 | `backup_<component>.cpp` source names | yes | 085 PR 1 |
-| DQ-41 | how a striped or compressed pass is indexed | **decided** (owner, 2026-11-09): searched, not read (E13: every pass ascending, a container's block = one extent group); samples kept; the header scan only for pass 2, a differential's pass and a pass whose order breaks -- **revisited** (owner, 2026-11-19: a large database's differential is not small, and over object storage its header scan read the whole file -- 8.3 s / 1.5 GB of 1.5 GB to open one): a differential's pass 1 carries exactly the extents its DCM marks that are allocated or hold an allocation page, within the file's size (measured on 15 differentials, 2022: plain, compressed, striped, of three files, of one filegroup, after a shrink, under load), so one plain family's is ranked from its own GAM and DCM pages as a full's is (0.4 s / 79 MB to open over S3), checked also where the database changed while the backup ran (owner: a differential under load is the usual case, not a rare one -- the extents its later passes copy again and the GAM / DCM bits that moved, each at its rank), a compressed one's too, through its container's stream (the chain walked from known blocks, only the groups read decoded: 1.5 s -> 0.03 s to open a 2.2 GB one), a striped one's families searched as a full's, the DCM set of its data files saying which extents they carry together (`StripedDcmBuilder`, checked by the families' group count, samples and the extents changed while the backup ran); a container is walked from known blocks by default (rows can forge a resync), resync search under `trust_layout := true` (085 D4a, task 7a) | — |
+| DQ-41 | how a striped or compressed pass is indexed | **decided** (owner, 2026-11-09): searched, not read (E13: every pass ascending, a container's block = one extent group); samples kept; the header scan only for pass 2, a differential's pass and a pass whose order breaks -- **revisited** (owner, 2026-11-19: a large database's differential is not small, and over object storage its header scan read the whole file -- 8.3 s / 1.5 GB of 1.5 GB to open one): a differential's pass 1 carries exactly the extents its DCM marks that are allocated or hold an allocation page, within the file's size (measured on 15 differentials, 2022: plain, compressed, striped, of three files, of one filegroup, after a shrink, under load), so one plain family's is ranked from its own GAM and DCM pages as a full's is (0.4 s / 79 MB to open over S3), checked also where the database changed while the backup ran (owner: a differential under load is the usual case, not a rare one -- the extents its later passes copy again and the GAM / DCM bits that moved, each at its rank), a compressed one's too, through its container's stream (the chain walked from known blocks, only the groups read decoded: 1.5 s -> 0.03 s to open a 2.2 GB one), a striped one's families searched as a full's, the DCM set of its data files saying which extents they carry together (`StripedDcmBuilder`, checked by the families' group count, samples and the extents changed while the backup ran); a container is walked from known blocks by default (rows can forge a resync), resync search under `trust_layout := true` (085 D4a, task 7a); **revisited again** (owner, 2026-11-29, spec 097): resync by default for every container, the chain walk opt-in (`strict_layout := true`) | — |
 | DQ-40 | which pages are a table's | **decided** (owner, 2026-11-09): its AU's IAM chain, walked at the table's first scan through the page store; the page header checked at read; a differential's own pages by their header AU; an ATTACH reads the headers, allocation and catalog pages only (085 D4, D4a) | — |
 | DQ-39 | what an opened backup keeps in memory | **decided** (owner, 2026-11-09): at most 0.4 MB resident per GB of backup (4 GB for 10 TB); extent bitmaps with ranks, block checkpoints, the catalog model resident; the AU index buffer-managed (replaced by DQ-40's IAM chain); page bytes not kept; a slow open is acceptable; a saved index later, as an option (085 D4a) | — |
 | DQ-38 | how the reader does I/O | **decided** (owner, 2026-11-09): coalesced ranges, fetched asynchronously and in parallel through DuckDB's I/O pool and `CachingFileSystem`, as the Parquet reader does (085 D3a) | — |
@@ -232,6 +232,24 @@ segments), recovery cannot cover it until 090's columnstore guard extension exis
 dirt-free only if no open transaction touched the table and the tuple mover's state is not torn (a
 rowgroup compressed while its delta store still holds the rows would show them twice). Neither is
 measured (E5 §6.6), and the owner allows no dirt.
+
+**Superseded (owner, 2026-11-28; PR #680).** The owner's words: "прочитать максимально что можем прочитать из
+бекапа, включая те что под нагрузкой, а согласованность и правила импорта будут там". That is, read the
+utmost a backup holds, under load too; consistency and the rules of import belong to the importer, and that
+covers broken and partial backups as well. So:
+
+- the reader reads a columnstore table under load and reports it, D11's `dirty` / `stale`, as it does any
+  table;
+- 090 recovers what it covers of a CCI as of any table, with no columnstore-specific refusal: delta stores and
+  the delete bitmap are rowstore records, and the tuple mover's records are redone if the tail carries their
+  pages (088 task 9 measures it);
+- what stays uncovered falls under 090 D7's rule, the same for every table, and the importer's policy decides.
+  Since the same day (owner: "не отказывал во всем файле, возможно режим strict когда отказываем") that policy
+  never refuses the file by default. Its options are `unrecoverable := 'skip'` (default: the table is not
+  advanced by the file and is reported), `'as_read'` and `'strict'` (refuse the file).
+
+E11 measured what the recommendation lacked: a TOMBSTONE keeps its delta store, so the tuple mover's rows
+are in the backup twice until a REORGANIZE, and only the rowgroup state tells which to read.
 
 ### DQ-08 — What if users write to imported tables?
 
@@ -703,6 +721,17 @@ Pass 2 and a differential's pass stay header-scanned (small; a differential's yi
 
 **Affects** 085 D4a, stage 2, the block index (now samples), § Rules (MSSQLBAK), § Resources,
 acceptance 12, task 7a, § Risks.
+
+**Amended again (owner, 2026-11-29), spec 097 D1-D2:** resync is the default for every container, plain compressed
+included ("в основном сценарии этот риск не будет"); measured over R2, a table of 1M rows read 3.3-7x faster and
+with 6.3-9x fewer bytes. The chain walk is opt-in, `strict_layout := true` (ATTACH option, function parameter,
+setting `mssql_backup_strict_layout`), for a backup whose row data is not trusted; 085's documented `trust_layout`
+option is withdrawn in its favour. Encrypted and compressed-TDE blocks hold ciphertext (087 E4c, in #670, not yet on main), which row data
+cannot forge. Under the new default the header-scan fallback of a pass whose order breaks and `verify` still walk the
+chain.
+
+**Affects** (once spec 097 lands) 085 D4a, the option table (`trust_layout`), § Security ("Does not let row data
+steer the block chain"); 087 (its container forms, after #670); 088's scan (D7).
 
 ### DQ-42 — Does "no refusals after PR 3" cover storage formats? — **DECIDED** (owner, 2026-11-13)
 

@@ -80,6 +80,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0x99, "LOP_END_CKPT"},
 	{0x9a, "LOP_BUF_WRITE"},  // met on 2019 / 2022 (fn_dump_dblog of the load fixture's log)
 	{0xb0, "LOP_CREATE_ALLOCCHAIN"},
+	{0xd3, "LOP_SHRINK_NOOP"},			// met on 2017 - 2025 (backup_options: the first log backup of a new database)
 	{0xd6, "LOP_BULK_EXT_ALLOCATION"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0xdd, "LOP_INVALIDATE_CACHE"},		// met on 2025 (tail_window: DDL)
 };
@@ -238,7 +239,8 @@ public:
 			// says why (review of #621; spec 093 T8b, T8d).
 			if (Unreadable() != unread) {
 				reason =
-					"a geometry, geography, hierarchyid, sql_variant or vector value whose stored bytes cannot be read "
+					"a geometry, geography, hierarchyid, sql_variant, vector or json value whose stored bytes cannot "
+					"be read "
 					"as its type, or a datetime2(7) outside TIMESTAMP_NS's range (datetime2_7_as 'timestamp' "
 					"as an ATTACH option, or SET mssql_datetime2_7_as = 'timestamp' before the ATTACH or before a "
 					"call over files, reads it)";

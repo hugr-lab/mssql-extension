@@ -753,6 +753,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/codec/test_ssclrt.cpp \
     test/cpp/codec/test_hierarchyid.cpp \
     test/cpp/codec/test_vector_codec.cpp \
+    test/cpp/codec/test_json_binary.cpp \
     test/cpp/codec/test_vector_scatter.cpp \
     test/cpp/codec/test_variant_write.cpp
 
@@ -994,6 +995,32 @@ BENCH_MAT_SOURCES := $(wildcard src/codec/*.cpp) $(wildcard src/codec/code_page/
     src/tds/encoding/datetime_encoding.cpp \
     src/tds/encoding/decimal_encoding.cpp \
     src/tds/encoding/guid_encoding.cpp
+
+# VARIANT writer microbenchmark (review of #628): EncodeToBcp per value over VARIANT vectors of one type each.
+# VARIANT_WRITE_SRC picks the variant_write.cpp it is built against (default the tree's), BENCH_VW_OUT the binary,
+# so two versions are compared by test/cpp/bench_variant_write_ab.sh (interleaved, the order alternating). The
+# explicit object wins over the archive's copy at link time. Linked against the RELEASE vcpkg libraries (the debug
+# simdutf would skew the string types), like bench-materialize; needs an existing release build.
+VARIANT_WRITE_SRC ?= src/codec/variant/variant_write.cpp
+BENCH_VW_OUT ?= build/test/bench_variant_write
+BENCH_VW_VCPKG_LIB := $(BENCH_UTF16_VCPKG_INSTALLED)/$(BENCH_UTF16_VCPKG_TRIPLET)/lib
+BENCH_VW_PLATFORM := -Wl,-rpath,$(CURDIR)/build/release/src
+ifeq ($(shell uname -s),Darwin)
+BENCH_VW_PLATFORM += -framework GSS -framework Security -framework CoreFoundation
+endif
+bench-variant-write:
+	@mkdir -p build/test
+	@if [ -z "$(BENCH_UTF16_VCPKG_TRIPLET)" ] || ! ls build/release/src/libduckdb* >/dev/null 2>&1; then \
+		echo "ERROR: no release build found; run 'make release' first." >&2; \
+		exit 1; \
+	fi
+	$(CXX) -std=c++17 -O3 -DNDEBUG -pthread -Wno-deprecated-declarations $(BENCH_UTF16_INCLUDES) \
+	    test/cpp/bench_variant_write.cpp $(VARIANT_WRITE_SRC) \
+	    build/release/extension/mssql/libmssql_extension.a \
+	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
+	    -o $(BENCH_VW_OUT)
 
 # Deliberately NOT dependent on `release`: re-running the release configure
 # here would drop tpch from a `make bench-build` tree (the two targets share
@@ -1459,9 +1486,9 @@ fuzz-encode-replay: release
 # Linux leak-check lane replays the same corpora under ASan + LSan. The corpora are synthetic
 # (fuzz/gen_backup_seeds.cc): no backup of a server whose data is not ours (spec 085 T4).
 fuzz-backup-replay:
-	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt" \
+	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt json_binary" \
 	    $(PROJ_DIR)fuzz/build.sh
-	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt; do \
+	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt json_binary; do \
 	    $(PROJ_DIR)fuzz/out/fuzz_$$t $(PROJ_DIR)fuzz/corpus/$$t || exit 1; \
 	done
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
@@ -1482,6 +1509,8 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/sparse
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/datetime2
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/vector
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/json
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/blocksize
 # Spec 085 PR 2a: the release build the backup oracle lane tests with -- httpfs linked in
 # statically (test/backup/httpfs_extension_config.cmake, at the duckdb pin's own httpfs commit), so
 # the lane reads its backups from R2 through s3://. Like bench-build, a later plain `make`

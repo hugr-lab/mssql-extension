@@ -4,8 +4,9 @@
 // backup/backup_container.hpp
 //
 // Spec 085 task 4: the MSSQLBAK container SQL Server writes for a compressed (or encrypted)
-// backup. A 4 KB header ("MSSQLBAK", version, flags), a plain SFMB at 4 KB, then from 8 KB a
-// chain of blocks back to back -- a 28-byte header (kind, output size in 512-byte units, payload
+// backup, laid out in the backup's blocks (BLOCKSIZE, ContainerBlockSize: 4 KB on a disk of 4 KB sectors, 64 KB
+// for BACKUP TO URL). A header ("MSSQLBAK", version, flags) in the first block, a plain SFMB in the second, then
+// from the third a chain of blocks back to back -- a 28-byte header (kind, output size in 512-byte units, payload
 // length) and its payload -- whose outputs, concatenated, are the MTF data set (SSET .. MSLS) of
 // an uncompressed backup. After the chain a seek index names the blocks that start a few MTF
 // positions (the end of each data pass, the trailer): spec 085 § Rules (MSSQLBAK), task 4.
@@ -76,13 +77,34 @@ struct BlockChain {
 	//! Every block's count after WalkChain; 0 for a chain located from its tail.
 	uint64_t block_count = 0;
 	uint64_t logical_size = 0;
+	//! Where the chain's first block is: one block after the head's SFMB (ContainerFilemarks; two blocks in, three
+	//! for an encrypted, stored container).
+	uint64_t start = 0;
 	uint64_t end = 0;
 };
 
-//! The chain of `file` from 8 KB, walked header by header (the payloads are skipped, not read).
-//! Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against
-//! the file and the 64 KB block limit.
-BlockChain WalkChain(const RandomAccess &file);
+//! The backup's block size, the container's layout unit (BLOCKSIZE: 4 KB on a disk of 4 KB sectors, 64 KB for
+//! BACKUP TO URL): the soft filemark block size of its TAPE (ReadContainerTape), × 512. Refused unless a power of 2
+//! from 512 to 65536, as BACKUP takes it.
+uint32_t ContainerBlockSize(const std::vector<uint8_t> &tape);
+
+//! Where a container's plain SFMBs are (MTF's soft filemarks, each a block long): the head's, the chain starting one
+//! block after it, and the tail's, the tail record just before it. Read from the file: its last block is the last
+//! SFMB, whose entries are the byte offsets of the two (measured on every kind -- compressed, encrypted, TDE -- at
+//! 4 to 64 KB; the head one block in, or two for an encrypted, stored container, whose media label is a block
+//! long). `tail` is 0 when the file has no last SFMB naming them (cut short); then the head is the first SFMB at a
+//! block boundary after the header.
+struct ContainerFilemarks {
+	uint32_t block_size = 0;
+	uint64_t head = 0;
+	uint64_t tail = 0;
+};
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size);
+
+//! The chain of `file`, one block after its head SFMB (`marks`), walked header by header (the payloads are skipped,
+//! not read). Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against the file
+//! and the 64 KB block limit.
+BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks);
 
 //! One entry of the seek index after the chain: a block that starts at `logical`.
 struct SeekEntry {
@@ -98,7 +120,8 @@ struct SeekEntry {
 //! read that walks up to an entry checks it lands there (ContainerStream), the MTF walk of the data
 //! set reads a DBLK at each entry (the pass boundaries) and checks it, and a page read checks the
 //! page's header names it (D4).
-bool OpenChainFromTail(const RandomAccess &file, BlockChain &chain, std::vector<SeekEntry> &seek);
+bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks, BlockChain &chain,
+					   std::vector<SeekEntry> &seek);
 
 //! The block holding logical offset `logical`, found from its checkpoint by walking headers.
 ChainBlock FindBlock(const RandomAccess &file, const BlockChain &chain, uint64_t logical);

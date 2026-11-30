@@ -12,7 +12,6 @@ namespace mssql {
 namespace backup {
 
 static constexpr uint64_t CONTAINER_HEADER = 4096;
-static constexpr uint64_t CHAIN_START = 8192;
 static constexpr size_t BLOCK_HEADER = 28;
 static constexpr uint32_t MAX_BLOCK = 65536;
 static constexpr uint8_t KIND_COMPRESSED = 0x21;
@@ -24,13 +23,16 @@ static constexpr size_t SEEK_ENTRIES_AT = 40;
 static constexpr uint32_t MAX_SEEK_ENTRIES = 1024;		  // 3 to 5 seen
 static constexpr uint32_t SEEK_RECORD_TAG = 44;			  // u32 @0 (its meaning unknown; constant)
 static constexpr uint32_t SEEK_RECORD_KIND = 0x00010001;  // u32 @24 (constant)
-// The container's tail (E13, 16 of 16 containers, 2025): the file is whole 4 KB pages; a 16-byte
-// record at EOF - 12304 (u16 1, u16 1, u32 the seek index's entry count, u32 the distance back
-// from the record to the seek index, less 8, u32 unknown), then a plain SFMB at EOF - 12288, a
-// block at EOF - 8192 (the ESET), and a plain SFMB at EOF - 4096.
-static constexpr uint64_t TAIL_RECORD_FROM_END = 12304;
-static constexpr uint64_t TAIL_SFMB_FROM_END = 12288;
-static constexpr uint64_t TAIL_LAST_SFMB_FROM_END = 4096;
+// The container's tail (E13, 16 of 16 containers, 2025): a 16-byte record just before the tail's SFMB (u16 1, u16 1,
+// u32 the seek index's entry count, u32 the distance back from the record to the seek index, less 8, u32 unknown);
+// after that SFMB the ESET's block, and the last block of the file the last SFMB (ContainerFilemarks).
+static constexpr uint64_t TAIL_RECORD_BYTES = 16;
+// An SFMB (MTF's soft filemark, a DBLK with the common header's checksum): u32 the entries it has room for at +52,
+// u32 those used at +56, u32 where they start at +60 (72), then u64 entries, the byte offsets of the filemarks
+// before it, the latest first (measured on 133 containers of every kind, at 4 to 64 KB, 2022 / 2025, 2026-11-29).
+static constexpr size_t SFMB_USED_AT = 56;
+static constexpr size_t SFMB_ENTRIES_AT = 60;
+static constexpr size_t MTF_HEADER_CHECKSUM_AT = 50;
 // The blocks after the last seek entry (the trailer) that OpenChainFromTail walks to the chain's
 // end: the trailer is a few blocks (2 to 6 seen); a crafted tail must not make it a full walk.
 static constexpr uint32_t MAX_TRAILER_BLOCKS = 4096;
@@ -175,9 +177,98 @@ private:
 	std::vector<uint8_t> bytes_;
 };
 
-BlockChain WalkChain(const RandomAccess &file) {
+uint32_t ContainerBlockSize(const std::vector<uint8_t> &tape) {
+	ByteReader r(tape.data(), tape.size(), "the media label (TAPE)");
+	const uint32_t size = static_cast<uint32_t>(r.U16(64)) * 512;
+	// What BACKUP takes (3253: a power of 2; 512 to 65536; measured 4 KB to 64 KB: a Linux server refuses less than
+	// its 4 KB sector, 3272).
+	if (size < 512 || size > MAX_BLOCK || (size & (size - 1)) != 0) {
+		r.Fail(64, "a block size of " + std::to_string(size) +
+					   " bytes (the soft filemark block size), not a power of 2 from 512 to 65536");
+	}
+	// The label's own block outputs one of the backup's blocks (0x08 / 0x20 / 0x80 units at 4 / 16 / 64 KB): two
+	// fields of the file that must agree (review).
+	if (tape.size() != size) {
+		r.Fail(64, "a block size of " + std::to_string(size) + " bytes, but the media label's block holds " +
+					   std::to_string(tape.size()));
+	}
+	return size;
+}
+
+//! True when `h` (MTF_HEADER_CHECKSUM_AT + 2 bytes or more) is an SFMB DBLK's header: its type and its common header's
+//! checksum (the XOR of the 25 words before it), as every MTF header is checked.
+static bool IsSfmbHeader(const uint8_t *h) {
+	if (std::memcmp(h, "SFMB", 4) != 0) {
+		return false;
+	}
+	uint16_t x = 0;
+	for (size_t i = 0; i < MTF_HEADER_CHECKSUM_AT; i += 2) {
+		x ^= static_cast<uint16_t>(h[i] | (h[i + 1] << 8));
+	}
+	return x == static_cast<uint16_t>(h[MTF_HEADER_CHECKSUM_AT] | (h[MTF_HEADER_CHECKSUM_AT + 1] << 8));
+}
+
+static bool IsSfmb(const RandomAccess &file, uint64_t at) {
+	if (at > file.Size() || file.Size() - at < MTF_HEADER_CHECKSUM_AT + 2) {
+		return false;
+	}
+	uint8_t h[MTF_HEADER_CHECKSUM_AT + 2];
+	file.ReadAt(at, h, sizeof(h));
+	return IsSfmbHeader(h);
+}
+
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size) {
+	ContainerFilemarks marks;
+	marks.block_size = block_size;
+	const uint64_t size = file.Size();
+	// The last block is the last SFMB, whose entries are the tail's SFMB and the head's (the latest first): its header,
+	// counts and entries (at +72, as seen) in one read.
+	static constexpr size_t LAST_SFMB_READ = 88;
+	if (size % block_size == 0 && size >= 4 * static_cast<uint64_t>(block_size)) {
+		const uint64_t last = size - block_size;
+		uint8_t h[LAST_SFMB_READ];
+		file.ReadAt(last, h, sizeof(h));
+		ByteReader c(h, sizeof(h), "the last SFMB", last);
+		const uint64_t used = c.U32(SFMB_USED_AT);
+		const uint64_t entries_at = c.U32(SFMB_ENTRIES_AT);
+		if (IsSfmbHeader(h) && used == 2 && entries_at >= SFMB_ENTRIES_AT + 4 && entries_at + 16 <= block_size) {
+			uint8_t far[16];
+			const uint8_t *e = h + entries_at;
+			if (entries_at + 16 > sizeof(h)) {
+				file.ReadAt(last + entries_at, far, sizeof(far));
+				e = far;
+			}
+			ByteReader r(e, 16, "the last SFMB's entries", last + entries_at);
+			const uint64_t tail = r.U64(0);
+			const uint64_t head = r.U64(8);
+			// The head one block in, or two (an encrypted, stored container's media label is a block long), as
+			// measured; the tail a block boundary between it and the last.
+			if ((head == block_size || head == 2 * static_cast<uint64_t>(block_size)) && tail % block_size == 0 &&
+				head < tail && tail < last && IsSfmb(file, head) && IsSfmb(file, tail)) {
+				marks.head = head;
+				marks.tail = tail;
+				return marks;
+			}
+		}
+	}
+	// No last SFMB naming them (a file cut short): the head's SFMB is the first SFMB at a block boundary after the
+	// header -- one block in for a compressed container, two for an encrypted, stored one.
+	for (uint64_t at = block_size; at <= 2 * static_cast<uint64_t>(block_size); at += block_size) {
+		if (IsSfmb(file, at)) {
+			marks.head = at;
+			return marks;
+		}
+	}
+	throw FormatError(Where(file, block_size) + ": a container with no SFMB one or two blocks in (its block size " +
+					  std::to_string(block_size) + ")");
+}
+
+BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks) {
 	BlockChain chain;
-	uint64_t at = CHAIN_START;
+	const uint32_t block_size = marks.block_size;
+	const uint64_t start = marks.head + block_size;
+	chain.start = start;
+	uint64_t at = start;
 	uint64_t logical = 0;
 	ChainBlock block;
 	uint64_t since = 0;
@@ -195,7 +286,8 @@ BlockChain WalkChain(const RandomAccess &file) {
 		at += BLOCK_HEADER + block.payload;
 	}
 	if (chain.block_count == 0) {
-		throw FormatError(Where(file, CHAIN_START) + ": a container with no block where its chain starts");
+		throw FormatError(Where(file, start) + ": a container with no block where its chain starts (its block size " +
+						  std::to_string(block_size) + ")");
 	}
 	chain.logical_size = logical;
 	chain.end = at;
@@ -244,7 +336,7 @@ ChainBlock FindBlock(const RandomAccess &file, const BlockChain &chain, uint64_t
 //! The seek index's entries at `at` (where the chain ends), or empty when no seek index record is
 //! there. Entries must ascend in both offsets and name a block header between the chain's start
 //! and `at`; whether each starts its logical offset is the caller's to check.
-static std::vector<SeekEntry> ParseSeekIndex(const RandomAccess &file, uint64_t at) {
+static std::vector<SeekEntry> ParseSeekIndex(const RandomAccess &file, uint64_t at, uint64_t chain_start) {
 	std::vector<SeekEntry> entries;
 	if (at > file.Size() || file.Size() - at < SEEK_ENTRIES_AT) {
 		return entries;
@@ -267,7 +359,7 @@ static std::vector<SeekEntry> ParseSeekIndex(const RandomAccess &file, uint64_t 
 		entry.logical = e.U64(16 * i);
 		entry.physical = e.U64(16 * i + 8);
 		if ((i > 0 && (entry.logical <= entries.back().logical || entry.physical <= entries.back().physical)) ||
-			entry.physical < CHAIN_START || entry.physical >= at) {
+			entry.physical < chain_start || entry.physical >= at) {
 			e.Fail(16 * i, "a seek index entry out of order or outside the chain");
 		}
 		entries.push_back(entry);
@@ -276,7 +368,7 @@ static std::vector<SeekEntry> ParseSeekIndex(const RandomAccess &file, uint64_t 
 }
 
 std::vector<SeekEntry> ReadSeekIndex(const RandomAccess &file, const BlockChain &chain) {
-	auto entries = ParseSeekIndex(file, chain.end);
+	auto entries = ParseSeekIndex(file, chain.end, chain.start);
 	for (size_t i = 0; i < entries.size(); i++) {
 		const auto &entry = entries[i];
 		if (entry.logical >= chain.logical_size) {
@@ -293,8 +385,9 @@ std::vector<SeekEntry> ReadSeekIndex(const RandomAccess &file, const BlockChain 
 	return entries;
 }
 
-// The container's own TAPE block (E13 follow-up, 16 of 16 containers, 2025): a chain block at 0x1E0
-// of its header, 4 KB of output, whose bytes are the TAPE DBLK an uncompressed family starts with.
+// The container's own TAPE block (E13 follow-up, 16 of 16 containers, 2025; every block size, 2026-11-29): a chain
+// block at 0x1E0 of its header, one of the backup's blocks of output (4 KB at 4 KB), whose bytes are the TAPE DBLK an
+// uncompressed family starts with.
 static constexpr uint64_t HEADER_TAPE_AT = 0x1E0;
 
 std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder) {
@@ -319,41 +412,39 @@ std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDeco
 	return out;
 }
 
-bool OpenChainFromTail(const RandomAccess &file, BlockChain &chain, std::vector<SeekEntry> &seek) {
-	const uint64_t size = file.Size();
-	if (size % 4096 != 0 || size < CHAIN_START + TAIL_RECORD_FROM_END) {
+bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks, BlockChain &chain,
+					   std::vector<SeekEntry> &seek) {
+	const uint64_t start = marks.head + marks.block_size;
+	if (marks.tail == 0 || marks.tail < start + TAIL_RECORD_BYTES) {
 		return false;
 	}
-	const uint64_t record_at = size - TAIL_RECORD_FROM_END;
+	const uint64_t record_at = marks.tail - TAIL_RECORD_BYTES;
 	auto record = Read(file, record_at, 16, "the container's tail record");
 	ByteReader r(record.data(), record.size(), "the container's tail record", record_at);
-	uint8_t magic[4];
-	file.ReadAt(size - TAIL_SFMB_FROM_END, magic, 4);
-	const bool sfmb = std::memcmp(magic, "SFMB", 4) == 0;
-	file.ReadAt(size - TAIL_LAST_SFMB_FROM_END, magic, 4);
-	if (!sfmb || std::memcmp(magic, "SFMB", 4) != 0 || r.U16(0) != 1 || r.U16(2) != 1) {
+	if (r.U16(0) != 1 || r.U16(2) != 1) {
 		return false;
 	}
 	const uint64_t back = static_cast<uint64_t>(r.U32(8)) + 8;
-	if (back > record_at - CHAIN_START) {
+	if (back > record_at - start) {
 		return false;
 	}
 	const uint64_t end = record_at - back;
-	auto entries = ParseSeekIndex(file, end);
+	auto entries = ParseSeekIndex(file, end, start);
 	if (entries.empty() || entries.size() != r.U32(4)) {
 		return false;
 	}
 	// The checkpoints: the first block (logical 0) and each entry's block, whose headers must be
 	// blocks; the data set's size from walking the trailer, the blocks after the last entry.
 	BlockChain located;
+	located.start = start;
 	ChainBlock block;
-	if (!ReadBlockHeader(file, CHAIN_START, 0, block)) {
+	if (!ReadBlockHeader(file, start, 0, block)) {
 		return false;
 	}
 	located.checkpoints.push_back(block);
 	// A block takes at least a header and a byte of payload and outputs at most 64 KB, so the data
 	// set's offset at a physical offset is bounded: a crafted entry cannot claim more, or wrap.
-	auto max_logical = [](uint64_t physical) { return (physical - CHAIN_START) / (BLOCK_HEADER + 1) * MAX_BLOCK; };
+	auto max_logical = [start](uint64_t physical) { return (physical - start) / (BLOCK_HEADER + 1) * MAX_BLOCK; };
 	for (const auto &entry : entries) {
 		if (entry.logical == 0) {
 			throw FormatError(Where(file, entry.physical) +
