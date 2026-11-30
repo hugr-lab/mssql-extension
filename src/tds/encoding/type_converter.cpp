@@ -18,6 +18,7 @@
 #include "codec/string_codec.hpp"
 #include "codec/uuid_codec.hpp"
 #include "codec/variant/variant_codec.hpp"
+#include "codec/xml/xml_codec.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -369,6 +370,11 @@ void TypeConverter::ConvertValue(const std::vector<uint8_t> &value, bool is_null
 	// completeness, unnoted.
 	if (column.json_disk_form) {
 		mssql::codec::json::DecodeFromTds(value, column, vector, row_idx, nullptr);
+		return;
+	}
+	// Spec 086 PR 4: a backup's stored xml form, as json's (the reader stages every xml column).
+	if (column.xml_disk_form) {
+		mssql::codec::xml::DecodeFromTds(value, column, vector, row_idx, nullptr);
 		return;
 	}
 

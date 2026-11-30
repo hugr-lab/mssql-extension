@@ -35,6 +35,7 @@
 #include "codec/staging/column_ops.hpp"
 #include "codec/staging/column_staging.hpp"
 #include "codec/variant/variant_codec.hpp"
+#include "codec/xml/xml_codec.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "tds/tds_column_metadata.hpp"
 #include "tds/tds_row_reader.hpp"
@@ -104,7 +105,8 @@ void FinalizeStagedColumn(FinalizeKernel kernel, const ColumnStaging &st, idx_t 
 						  Vector &out, variant::VariantColumnNotes *variant_notes,
 						  spatial::SpatialColumnNotes *spatial_notes,
 						  hierarchyid::HierarchyIdColumnNotes *hierarchyid_notes,
-						  sql_vector::VectorColumnNotes *vector_notes, json::JsonColumnNotes *json_notes = nullptr);
+						  sql_vector::VectorColumnNotes *vector_notes, json::JsonColumnNotes *json_notes = nullptr,
+						  xml::XmlColumnNotes *xml_notes = nullptr);
 
 //! AND the staged NULLs of `count` rows into `out`'s mask (a kernel may have set NULLs of its own,
 //! which must stay); nothing when the column staged none.

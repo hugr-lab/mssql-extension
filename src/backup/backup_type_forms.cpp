@@ -120,6 +120,10 @@ bool IsJsonColumn(const CatalogColumn &c) {
 	return StringUtil::CIEquals(c.system_type_name, "json");
 }
 
+bool IsXmlColumn(const CatalogColumn &c) {
+	return c.system_type_id == XTYPE_XML;
+}
+
 std::string JsonAsGiven(const std::string &value, const char *source) {
 	ParseJsonAs(value, source);
 	return value;

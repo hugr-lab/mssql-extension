@@ -157,7 +157,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -228,6 +228,12 @@ fi
 if want hierarchyid; then
 	HID_OBJS="$(compile_objs hid "${REPO}/src/codec/clr/hierarchyid.cpp")"
 	build_harness fuzz_hierarchyid fuzz_hierarchyid.cc ${HID_OBJS}
+fi
+
+# 5b''''''. An xml value's stored MS-BINXML form as its server text (spec 086 PR 4): one source, DuckDB-free.
+if want binxml; then
+	BINXML_OBJS="$(compile_objs binxml "${REPO}/src/codec/xml/binxml.cpp")"
+	build_harness fuzz_binxml fuzz_binxml.cc ${BINXML_OBJS}
 fi
 
 # 5b'''''. SQL Server 2025's stored json value as its server text (spec 086 PR 6): one source, DuckDB-free.
@@ -457,7 +463,7 @@ fi
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
 	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci \
-	backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary; do
+	backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue
 	if [[ -d "${HERE}/corpus/${t}" ]]; then

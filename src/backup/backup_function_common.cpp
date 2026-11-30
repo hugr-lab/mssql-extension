@@ -514,8 +514,6 @@ namespace {
 // a type the reader does not know, or an xtype that is no storage type.
 std::string RawByType(const CatalogColumn &c, const std::string &type) {
 	switch (c.system_type_id) {
-	case XTYPE_XML:
-		return "xml (stored as binary XML) is converted to text later, with the TDS path's";
 	case XTYPE_CLR:
 		// A CLR system type is read by its kernel (TypeReading, before this); a user CLR type is opaque by
 		// design (spec 093 § Scope), its bytes on every path.
@@ -593,6 +591,12 @@ ColumnReading TypeReading(const CatalogColumn &c, const TypeForms &forms) {
 	// mssql reads the column (D7), or under json_as 'variant' a VARIANT.
 	if (IsJsonColumn(c)) {
 		r.type = forms.json_as == JsonAs::Variant ? LogicalType::VARIANT() : LogicalType::JSON();
+		return r;
+	}
+	// Spec 086 PR 4: an xml column's stored MS-BINXML form rendered (codec/xml): VARCHAR, its server's text, as TYPE
+	// mssql reads the column (CAST(x AS nvarchar(max))).
+	if (IsXmlColumn(c)) {
+		r.type = LogicalType::VARCHAR;
 		return r;
 	}
 	const std::string type = c.system_type_name.empty()

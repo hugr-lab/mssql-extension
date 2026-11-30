@@ -252,7 +252,7 @@ The states:
 | state | meaning |
 |---|---|
 | `converted` | read as `duckdb_type` |
-| `stored_bytes` | read as its stored bytes (`BLOB`): a type whose conversion comes later (`xml`), a `vector` declared as no vector is (its reason says how), and a user CLR type, opaque by design |
+| `stored_bytes` | read as its stored bytes (`BLOB`): a `vector` declared as no vector is (its reason says how), and a user CLR type, opaque by design |
 | `not_stored` | a computed column that is not persisted, or a column set: it has no stored value (a column set's sparse columns are read one by one) |
 
 A value stored off row -- `text` / `ntext` / `image`, a MAX type's long value, a value pushed off a
@@ -340,9 +340,11 @@ decoded from the binary form it is stored in: a `JSON` holding the server's own 
 the call or as an ATTACH option) a `VARIANT` -- the one DuckDB's `CAST(text AS JSON)::VARIANT` gives, an
 integer `UBIGINT` / `BIGINT`, any other number `DOUBLE`, its keys sorted (the document is rendered as text first, to
 check it, then built from the stored form); a value
-that is no json document is NULL with one WARNING per column. A type whose
-conversion comes in a later release -- `xml` -- and a user CLR type are returned as their stored
-bytes, a `BLOB`; no column is refused for
+that is no json document is NULL with one WARNING per column. An `xml` column, typed or not, is rendered from
+the binary XML it is stored in to the text the server gives for `CAST(x AS nvarchar(max))`, a `VARCHAR` as
+`TYPE mssql` reads it: `<a/>` for an empty element, the server's escapes, a typed value in its canonical form
+(`1.5`, `1.0E300`, `2024-01-02T03:04:05Z`); a value in a form the reader has not seen measured is NULL with
+one WARNING per column. A user CLR type is returned as its stored bytes, a `BLOB`; no column is refused for
 its type. Sparse columns are read like the others, from the row's sparse vector. A column the scan
 cannot read -- a computed column that is not persisted, or a column set (neither has a stored value; a
 column set's sparse columns are read one by one) -- is left out of `SELECT *`; a query that names it is

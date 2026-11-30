@@ -527,7 +527,6 @@ int main() {
 					  std::string::npos,
 			  "a computed column that is not persisted and a column set are not readable, by name");
 		const std::vector<std::pair<CatalogColumn, std::string>> raws = {
-			{Col(31, "doc", XTYPE_XML, "xml", -1), "binary XML"},
 			{Col(32, "point", XTYPE_CLR, "", 9), "a user CLR type"},
 			{Col(35, "mystery", 250, "", 16), "does not know"}};
 		bool all_raw = true;
@@ -536,7 +535,11 @@ int main() {
 			all_raw = all_raw && reading.readable && reading.raw && reading.type.id() == LogicalTypeId::BLOB &&
 					  reading.note.find(rc.second) != std::string::npos;
 		}
-		Check(all_raw, "xml, a user CLR type and an unknown type: their stored bytes, a BLOB");
+		Check(all_raw, "a user CLR type and an unknown type: their stored bytes, a BLOB");
+		// Spec 086 PR 4: xml rendered from its stored MS-BINXML form -- VARCHAR, its server's text.
+		const CatalogColumn x = Col(31, "doc", XTYPE_XML, "xml", -1);
+		Check(!ReadingOf(x, TypeForms()).raw && ReadingOf(x, TypeForms()).type.id() == LogicalTypeId::VARCHAR,
+			  "xml: VARCHAR, not its stored bytes");
 		// Spec 086 PR 6: json decoded from its stored binary form -- JSON (its server's text) or, under json_as
 		// 'variant', a VARIANT.
 		TypeForms as_variant;
@@ -985,8 +988,8 @@ int main() {
 	}
 
 	// text / ntext / image are read since PR 3: in row with text in row on, behind a 16-byte pointer to a
-	// root record otherwise, a NULL root as NULL (E21). Types still to be converted are read as their
-	// bytes: an unknown fixed-width type at its offset, an xml.
+	// root record otherwise, a NULL root as NULL (E21). A type still to be converted is read as its
+	// bytes: an unknown fixed-width type at its offset; an xml is rendered (spec 086 PR 4).
 	{
 		const auto *latin = mssql::codec::code_page::FindCollationByName("Latin1_General_CI_AS", 20);
 		CatalogTable t;
@@ -1110,16 +1113,16 @@ int main() {
 		}
 		RecordStager stager(t, {1, 4}, TypeForms());
 		stager.UseLayout(layout);
-		Check(stager.Types()[0].id() == LogicalTypeId::BLOB && stager.Types()[1].id() == LogicalTypeId::BLOB,
-			  "an unknown type and xml as BLOB");
+		Check(stager.Types()[0].id() == LogicalTypeId::BLOB && stager.Types()[1].id() == LogicalTypeId::VARCHAR,
+			  "an unknown type as BLOB, xml as VARCHAR (spec 086 PR 4)");
 		DataChunk chunk;
 		chunk.Initialize(Allocator::DefaultAllocator(), stager.Types());
 		stager.BeginChunk(chunk);
 		stager.Append(ReadSlot(page.bytes.data(), PAGE_SIZE, 1, 0, "the test"));
 		stager.FinalizeChunk(chunk);
-		Check(chunk.GetValue(0, 0).ToString() == "\\x01\\x02\\x03\\x04\\x05\\x06" &&
-				  StringValue::Get(chunk.GetValue(1, 0)).size() == 5,
-			  "an unknown fixed type's 6 bytes at its offset, xml's stored bytes");
+		Check(chunk.GetValue(0, 0).ToString() == "\\x01\\x02\\x03\\x04\\x05\\x06" && !chunk.GetValue(1, 0).IsNull() &&
+				  StringValue::Get(chunk.GetValue(1, 0)).empty(),
+			  "an unknown fixed type's 6 bytes at its offset; an xml of a header alone, the empty text");
 		Check(ReadingOf(t.columns[0], TypeForms()).note.find("does not know") != std::string::npos &&
 				  SqlTypeText("", "int", XTYPE_INT, 4, 10, 0, 0) == "int",
 			  "an unknown type says so; a type with no row of its own is named by its system type");

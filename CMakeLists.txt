@@ -171,6 +171,8 @@ set(EXTENSION_SOURCES
     src/codec/variant/variant_codec.cpp
     src/codec/json/json_binary.cpp
     src/codec/json/json_codec.cpp
+    src/codec/xml/binxml.cpp
+    src/codec/xml/xml_codec.cpp
     src/codec/clr/ssclrt_wkb.cpp
     src/codec/clr/spatial_codec.cpp
     src/codec/clr/hierarchyid.cpp
