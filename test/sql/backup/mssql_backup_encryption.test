@@ -205,7 +205,11 @@ endloop
 
 # D3 per certificate (owner, 2026-11-30, review of #670): each certificate's key comes from the longest scope among
 # the secrets holding it. tde_sample_enc needs two -- the backup's and the DEK's: the backup's from a secret scoped to
-# the file, the DEK's from the directory's.
+# the file, the DEK's from the directory's. The opened-file cache off, so each read unwraps its keys anew (D3 through
+# SelectContentKey, not only D4's check of a cached entry).
+statement ok
+SET mssql_backup_cache = false;
+
 statement ok
 CREATE SECRET enc_key_file (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
     PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
@@ -242,6 +246,9 @@ DROP SECRET enc_key_file;
 
 statement ok
 DROP SECRET enc_on_tde;
+
+statement ok
+RESET mssql_backup_cache;
 
 statement ok
 CREATE SECRET enc_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
