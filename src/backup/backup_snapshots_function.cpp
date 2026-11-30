@@ -8,6 +8,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "backup/backup_snapshots_function.hpp"
+#include "backup/backup_key_secret.hpp"
+#include "duckdb/common/error_data.hpp"
 
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_opened.hpp"
@@ -103,6 +105,8 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		history = HistoryOf(context, paths, default_version);
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FUNCTION, e.what());
+	} catch (MissingBackupKey &e) {
+		throw MissingBackupKey(std::string(FUNCTION) + ": " + ErrorData(e).RawMessage());
 	}
 	for (const auto &v : history->versions) {
 		const auto &full = history->backups[v.full];
@@ -213,6 +217,7 @@ std::shared_ptr<const BackupHistory> HistoryOf(ClientContext &context, const std
 		}
 	}
 	auto read = std::make_shared<BackupHistory>(ReadBackupHistory(context, paths));
+	LogHistorySkipped(context, "the backups \"" + paths.front() + "\"", *read);
 	default_version = read->versions.back().number;
 	return read;
 }

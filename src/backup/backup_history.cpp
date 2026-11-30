@@ -199,8 +199,8 @@ BackupHistory BuildHistory(std::vector<HistoryFamily> families) {
 	RequireOneDatabase(history);
 	AddVersions(history);
 	if (history.versions.empty()) {
-		throw FormatError("backup files from \"" + first_path +
-						  "\": no full backup among them, so no state of the database to read");
+		throw NoStateError("backup files from \"" + first_path +
+						   "\": no full backup among them, so no state of the database to read");
 	}
 	OrderVersions(history);
 	return history;

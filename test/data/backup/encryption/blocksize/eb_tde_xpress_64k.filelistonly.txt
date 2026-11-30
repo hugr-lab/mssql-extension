@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_eb_tde|/var/opt/mssql/data/bak_eb_tde.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|2E73B5C4-6BBD-4500-94A4-42E9BC681140|0|0|4325376|4096|1|NULL|45000000016000001|5519DA1C-DDBD-4D2B-8657-DA3688EE55DE|0|1|0x0F77E08D6880342520D92875966594232846F9B6|NULL
+bak_eb_tde_log|/var/opt/mssql/data/bak_eb_tde_log.ldf|L|NULL|8388608|2199023255552|2|0|0|91F439C4-4C8D-4F6C-94B1-795FB98DE978|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
