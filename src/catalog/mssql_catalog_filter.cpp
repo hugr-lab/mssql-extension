@@ -150,8 +150,12 @@ static size_t ConvertDot(const string &pattern, size_t i, string &like_pattern) 
 		like_pattern += "_%";
 		return 2;
 	}
-	// . → _
-	like_pattern += '_';
+	// . → %, not _: the regex's `.` is one BYTE of the UTF-8 name and LIKE's `_` one character, so `a..b`
+	// matches aéb and LIKE 'a__b' does not (roborev 2692). % is wider, and the regex is applied again on
+	// the client. One % for a run of dots.
+	if (like_pattern.empty() || like_pattern.back() != '%') {
+		like_pattern += '%';
+	}
 	return 1;
 }
 
@@ -420,6 +424,14 @@ static string AlternativesToLike(const RegexAlternation &alternation, const stri
 string MSSQLCatalogFilter::TryRegexToSQLLike(const string &pattern, const string &column_expr) {
 	if (pattern.empty()) {
 		return "";
+	}
+	// A non-ASCII pattern is not converted: the literal is written without N, so the server reads it in the
+	// database's code page (a Cyrillic name as '??????' on a Latin1 one) and the name would be lost
+	// (roborev 2692). No server pre-filter then; the regex still filters on the client.
+	for (char c : pattern) {
+		if (static_cast<unsigned char>(c) >= 0x80) {
+			return "";
+		}
 	}
 
 	// Phase 1: Try alternation patterns (e.g. ^(a|b|c)$ or a|b|c)
