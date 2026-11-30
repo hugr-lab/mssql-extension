@@ -1,6 +1,7 @@
 #include "dml/ctas/mssql_ctas_executor.hpp"
 #include "catalog/mssql_catalog.hpp"
 #include "catalog/mssql_ddl_translator.hpp"
+#include "codec/clr/spatial_codec.hpp"
 #include "connection/mssql_connection_provider.hpp"
 #include "connection/mssql_login_retry.hpp"
 #include "copy/bcp_config.hpp"
@@ -173,6 +174,17 @@ void CTASExecutionState::ExecuteDDL(ClientContext &context) {
 				col.name = columns[i].name;
 				col.duckdb_type = columns[i].duckdb_type;
 				col.mssql_type = columns[i].mssql_type;
+				if (columns[i].duckdb_type.id() == LogicalTypeId::GEOMETRY) {
+					// Spec 093 T6: the statement path's literal in the SRID of the source's CRS, as the bulk wire's.
+					uint32_t srid = 0;
+					string crs;
+					if (codec::spatial::SridOfType(columns[i].duckdb_type, srid, crs) ==
+						codec::spatial::SridAnswer::Unknown) {
+						throw InvalidInputException("MSSQL: column \"%s\": the CRS %s names no SRID SQL Server stores",
+													columns[i].name, crs);
+					}
+					col.srid = srid;
+				}
 				col.is_identity = false;
 				col.is_nullable = columns[i].nullable;
 				col.has_default = false;

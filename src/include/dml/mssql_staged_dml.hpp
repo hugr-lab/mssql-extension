@@ -65,6 +65,8 @@ struct MSSQLStagedDmlTarget {
 	//! UPDATE: the SET columns and where each value sits in the chunk.
 	vector<MSSQLColumnInfo> set_columns;
 	vector<idx_t> set_chunk_index;
+	//! Spec 093 T6: a spatial SET column's SRID (from the source's CRS; geography 4326), by SET column.
+	vector<uint32_t> set_srids;
 	//! `IS NOT DISTINCT FROM` for a nullable key column (D0), else the
 	//! `EXISTS (… INTERSECT …)` form over the nullable ones.
 	bool null_safe_operator = false;

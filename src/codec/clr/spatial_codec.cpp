@@ -7,6 +7,8 @@
 #include "codec/staging/column_staging.hpp"
 #include "copy/target_resolver.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/geometry_crs.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "tds/encoding/bcp_row_encoder.hpp"
@@ -100,6 +102,54 @@ inline void PutPlpFrame(uint8_t *out, uint32_t size) {
 }
 
 }  // namespace
+
+SridAnswer SridOfCrs(const std::string &definition, uint32_t &srid) {
+	const std::string text = StringUtil::Upper(StringUtil::Replace(definition, " ", ""));
+	if (text.empty()) {
+		return SridAnswer::NoCrs;
+	}
+	auto digits = [](const std::string &s, uint32_t &out) {
+		if (s.empty() || s.size() > 9 || s.find_first_not_of("0123456789") != std::string::npos) {
+			return false;
+		}
+		out = static_cast<uint32_t>(std::stoul(s));
+		return true;
+	};
+	if (text == "OGC:CRS84") {
+		srid = 4326;
+		return SridAnswer::Known;
+	}
+	if (text == "OGC:CRS83") {
+		srid = 4269;
+		return SridAnswer::Known;
+	}
+	if (text == "OGC:CRS27") {
+		srid = 4267;
+		return SridAnswer::Known;
+	}
+	if (StringUtil::StartsWith(text, "EPSG:") && digits(text.substr(5), srid)) {
+		return SridAnswer::Known;
+	}
+	if (digits(text, srid)) {
+		return SridAnswer::Known;  // an SRID-typed CRS
+	}
+	return SridAnswer::Unknown;
+}
+
+SridAnswer SridOfType(const LogicalType &type, uint32_t &srid, std::string &why) {
+	if (type.id() != LogicalTypeId::GEOMETRY || !GeoType::HasCRS(type)) {
+		return SridAnswer::NoCrs;
+	}
+	const auto &crs = GeoType::GetCRS(type);
+	auto answer = SridOfCrs(crs.GetIdentifier(), srid);
+	if (answer == SridAnswer::Unknown && crs.GetIdentifier() != crs.GetDefinition()) {
+		answer = SridOfCrs(crs.GetDefinition(), srid);
+	}
+	if (answer == SridAnswer::Unknown) {
+		why = crs.GetIdentifier();
+	}
+	return answer;
+}
 
 void PlanColumn(const UnifiedVectorFormat &fmt, idx_t count, const LogicalType &source, uint32_t srid, bool geography,
 				bool native, const std::string &column, SpatialColumnPlan &plan, duckdb::vector<uint32_t> &wire) {

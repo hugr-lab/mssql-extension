@@ -59,6 +59,15 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &meta, Vector &out, idx_t row,
 				   SpatialColumnNotes *notes);
 
+//! Spec 093 T6 (D6 § Write): the SRID SQL Server stores for a value of a GEOMETRY type's CRS -- `EPSG:n` n,
+//! `OGC:CRS84` 4326, `OGC:CRS83` 4269, `OGC:CRS27` 4267, an SRID-typed one its number. NoCrs for a type without
+//! one (the caller's default: 0 for geometry, 4326 for geography); Unknown, with the definition in `why`, for one
+//! that names no EPSG code (a PROJJSON / WKT2 definition): the writer refuses it by name.
+enum class SridAnswer : uint8_t { NoCrs, Known, Unknown };
+SridAnswer SridOfType(const LogicalType &type, uint32_t &srid, std::string &why);
+//! The same for a CRS's definition text (`EPSG:3857`, `OGC:CRS84`, `4326`).
+SridAnswer SridOfCrs(const std::string &definition, uint32_t &srid);
+
 //! Spec 093 T6: a spatial column of the bulk wire planned -- each value parsed once by the write kernel, its record
 //! kept -- and then written by the cursor straight into the wire buffer (as string::PlanColumn / ScatterVarBlock).
 struct SpatialColumnPlan {

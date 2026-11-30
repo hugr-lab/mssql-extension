@@ -1,4 +1,5 @@
 #include "query/mssql_sql_params.hpp"
+#include "codec/clr/spatial_codec.hpp"
 
 #include <cctype>
 #include <map>
@@ -599,6 +600,17 @@ bool AddTypedParam(tds::RpcRequestBuilder &rpc, const SqlParam &param, bool posi
 			return false;
 		}
 		auto col = BCPColumnMetadata::FromServerColumn(name, declared.name, -1, 0, 0, true, "");
+		// The SRID of the value's CRS (D6 § Write): `'POINT(1 2)'::GEOMETRY('EPSG:3857')` is stored in 3857; none,
+		// the column type's default (geometry 0, geography 4326).
+		uint32_t srid = col.srid;
+		std::string unknown;
+		if (codec::spatial::SridOfType(param.value.type(), srid, unknown) == codec::spatial::SridAnswer::Unknown) {
+			throw InvalidInputException(
+				"MSSQL: parameter @%s: the CRS %s names no SRID SQL Server stores; cast the "
+				"value to GEOMETRY('EPSG:<srid>')",
+				param.name, unknown);
+		}
+		col.srid = srid;
 		vector<uint8_t> bytes;
 		bytes.push_back(tds::TDS_TYPE_UDT);
 		auto b_varchar = [&](const std::string &s) {

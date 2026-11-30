@@ -169,6 +169,78 @@ SELECT * FROM mssql_scan('geoi', 'SELECT id, g.STSrid, g.STAsText(), gg.STSrid, 
 statement ok
 SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoNoKey');
 
+# Spec 093 T6 (D6 § Write): every path stores a value in the SRID of its source's CRS -- the CRS under the
+# binder's cast for INSERT / UPDATE, the column type for CTAS / COPY, the constant's for a pushed SET -- and in
+# 0 (geometry) / 4326 (geography) with none.
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE IF EXISTS dbo.GeoSrid; CREATE TABLE dbo.GeoSrid (id int PRIMARY KEY, g geometry, gg geography)');
+
+statement ok
+CREATE TEMP TABLE geo_srid_src AS SELECT i AS id, ST_SetCRS(('POINT(' || i || ' 1)')::GEOMETRY, 'EPSG:3857') AS g FROM range(30) t(i);
+
+# statements (3 rows, under the threshold of 5), then INSERT BULK
+statement ok
+INSERT INTO geoi.dbo.GeoSrid (id, g) SELECT id, g FROM geo_srid_src WHERE id < 3;
+
+statement ok
+INSERT INTO geoi.dbo.GeoSrid (id, g, gg) SELECT id, g, 'POINT(10 50)'::GEOMETRY FROM geo_srid_src WHERE id >= 3;
+
+# the VALUES join (5 rows) and the staged path (past mssql_dml_stage_threshold)
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+UPDATE geoi.dbo.GeoSrid SET g = ST_SetCRS(g, 'EPSG:4269') WHERE id < 5;
+
+statement ok
+SET mssql_dml_stage_threshold = 5;
+
+statement ok
+UPDATE geoi.dbo.GeoSrid SET g = ST_SetCRS(g, 'EPSG:2154') WHERE id >= 20;
+
+statement ok
+RESET mssql_dml_stage_threshold;
+
+statement ok
+RESET mssql_dml_pushdown;
+
+# pushed whole: the constant's CRS
+statement ok
+UPDATE geoi.dbo.GeoSrid SET g = 'POINT(7 7)'::GEOMETRY('EPSG:3035') WHERE id = 10;
+
+query II
+SELECT * FROM mssql_scan('geoi', 'SELECT g.STSrid, COUNT(*) FROM dbo.GeoSrid GROUP BY g.STSrid ORDER BY 1');
+----
+2154	10
+3035	1
+3857	14
+4269	5
+
+query II
+SELECT * FROM mssql_scan('geoi', 'SELECT gg.STSrid, COUNT(*) FROM dbo.GeoSrid WHERE gg IS NOT NULL GROUP BY gg.STSrid');
+----
+4326	27
+
+# CTAS creates geometry columns, each value in its CRS's SRID; COPY into an existing table likewise
+statement ok
+CREATE TABLE geoi.dbo.GeoSridCtas AS SELECT 1 AS id, 'POINT(1 2)'::GEOMETRY AS g, ST_SetCRS('POINT(1 2)'::GEOMETRY, 'OGC:CRS84') AS g84, ST_SetCRS('POINT(3 4)'::GEOMETRY, 'EPSG:3857') AS g3857;
+
+query IIIIII
+SELECT * FROM mssql_scan('geoi', 'SELECT TYPE_NAME(c1.user_type_id), TYPE_NAME(c2.user_type_id), TYPE_NAME(c3.user_type_id), t.g.STSrid, t.g84.STSrid, t.g3857.STSrid FROM dbo.GeoSridCtas t CROSS JOIN sys.columns c1 CROSS JOIN sys.columns c2 CROSS JOIN sys.columns c3 WHERE c1.object_id = OBJECT_ID(''dbo.GeoSridCtas'') AND c1.name = ''g'' AND c2.object_id = c1.object_id AND c2.name = ''g84'' AND c3.object_id = c1.object_id AND c3.name = ''g3857''');
+----
+geometry	geometry	geometry	0	4326	3857
+
+statement ok
+COPY (SELECT 100 AS id, ST_SetCRS('POINT(3 4)'::GEOMETRY, 'EPSG:3857') AS g, 'POINT(10 50)'::GEOMETRY('OGC:CRS84') AS gg) TO 'geoi.dbo.GeoSrid' (FORMAT bcp, CREATE_TABLE false);
+
+query II
+SELECT * FROM mssql_scan('geoi', 'SELECT g.STSrid, gg.STSrid FROM dbo.GeoSrid WHERE id = 100');
+----
+3857	4326
+
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoSrid; DROP TABLE dbo.GeoSridCtas');
+
 statement ok
 RESET mssql_insert_bcp_threshold;
 

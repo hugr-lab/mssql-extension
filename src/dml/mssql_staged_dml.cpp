@@ -287,6 +287,17 @@ void MSSQLStagedDml::Start(ClientContext &context) {
 	}
 	for (idx_t i = 0; i < target_.set_columns.size(); i++) {
 		add_column(target_.set_columns[i], NewValueName(i));
+		if (columns.back().IsSpatial()) {
+			// Spec 093 T6: the stage's value carries the target's SRID (the bytes are copied by the JOIN as they are),
+			// and a catalog read under geometry_as 'native' holds the stored bytes.
+			if (i < target_.set_srids.size()) {
+				columns.back().srid = target_.set_srids[i];
+			}
+			columns.back().spatial_native =
+				target_.set_columns[i].duckdb_type.id() == LogicalTypeId::BLOB &&
+				Catalog::GetCatalog(context, Identifier(target_.catalog_name)).Cast<MSSQLCatalog>().GeometryAs() ==
+					tds::GeometryAs::Native;
+		}
 	}
 	stage_.Open(context, VerbOf(target_), CreateStageSql(target_, stage_name_), stage_name_, std::move(columns),
 				target_.flush_rows, QueryTimeoutMs(target_));

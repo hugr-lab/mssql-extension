@@ -1,6 +1,7 @@
 #include "copy/target_resolver.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_column_names.hpp"
+#include "codec/clr/spatial_codec.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
 #include "codec/variant/variant_write.hpp"
@@ -831,6 +832,20 @@ static bool IsTypeCompatible(const LogicalType &source_type, const string &targe
 	return targets && std::find(targets->begin(), targets->end(), target_lower) != targets->end();
 }
 
+//! Spec 093 T6 (D6 § Write): the SRID a spatial column's values take from a source of `type` -- its CRS's, or
+//! `fallback` for a type with none. A CRS that names no SRID is refused by name, before anything is sent.
+static uint32_t SpatialSridOf(const LogicalType &type, uint32_t fallback, const string &column) {
+	uint32_t srid = fallback;
+	string crs;
+	if (mssql::codec::spatial::SridOfType(type, srid, crs) == mssql::codec::spatial::SridAnswer::Unknown) {
+		throw InvalidInputException(
+			"MSSQL: column \"%s\": the CRS %s names no SRID SQL Server stores; cast the "
+			"column to GEOMETRY('EPSG:<srid>')",
+			column, crs);
+	}
+	return srid;
+}
+
 //===----------------------------------------------------------------------===//
 // TargetResolver::ValidateExistingTableSchema
 //===----------------------------------------------------------------------===//
@@ -893,6 +908,12 @@ vector<BCPColumnMetadata> TargetResolver::ValidateExistingTableSchema(tds::TdsCo
 
 		DebugLog(3, "ValidateExistingTableSchema: column '%s' compatible (source: %s, target: %s)",
 				 source_names[i].c_str(), source_types[i].ToString().c_str(), target_type_name.c_str());
+		// Spec 093 T6 (D6 § Write): a spatial column's values take the SRID of the source's CRS.
+		for (auto &col : columns) {
+			if (col.IsSpatial() && StringUtil::Lower(col.name) == source_name_lower) {
+				col.srid = SpatialSridOf(source_types[i], col.srid, source_names[i]);
+			}
+		}
 	}
 
 	// At least one source column must match a target column
@@ -1072,6 +1093,7 @@ static uint16_t SQLServerTypeMaxLength(const string &type_name, int16_t max_leng
 
 //===----------------------------------------------------------------------===//
 // BCPColumnMetadata::FromServerColumn
+
 namespace {
 
 //! Can the bulk-load wire carry a column of this SQL Server type?
@@ -1372,6 +1394,18 @@ vector<BCPColumnMetadata> TargetResolver::GenerateColumnMetadata(const vector<Lo
 		}
 		col.nullable = true;  // All columns nullable by default for COPY
 
+		// Spec 093 T6: a GEOMETRY creates geometry (DQ-45, any CRS: a geography table is the user's to create),
+		// its values the write kernel's MS-SSCLRT in the SRID of the CRS.
+		if (source_types[i].id() == LogicalTypeId::GEOMETRY) {
+			col.spatial = BCPColumnMetadata::SpatialKind::Geometry;
+			col.srid = SpatialSridOf(source_types[i], 0, source_names[i]);
+			col.tds_type_token = tds::TDS_TYPE_BIGVARBINARY;
+			col.max_length = 0xFFFF;
+			col.server_type_name = "geometry";
+			columns.push_back(std::move(col));
+			continue;
+		}
+
 		// Spec 093 T3: a FLOAT[n] creates vector(n) (FormatDdlTypeName), loaded as its bytes.
 		if (mssql::codec::sql_vector::IsVectorType(source_types[i])) {
 			mssql::codec::sql_vector::FormatDdlTypeName(source_types[i]);  // n within 1..1998
@@ -1522,6 +1556,8 @@ string TargetResolver::GetSQLServerTypeDeclaration(const LogicalType &duckdb_typ
 	}
 
 	switch (duckdb_type.id()) {
+	case LogicalTypeId::GEOMETRY:
+		return "geometry";	// spec 093 T6 (DQ-45): any CRS, the SRID in each value
 	case LogicalTypeId::ARRAY:
 		return codec::sql_vector::FormatDdlTypeName(duckdb_type);  // spec 093 T3: FLOAT[n] -> vector(n)
 	case LogicalTypeId::VARIANT:
