@@ -79,6 +79,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-48 | time travel over backups | **decided** (owner, 2026-11-17): a set of backups attaches as one catalog with a history; `AT (TIMESTAMP / VERSION)` picks a state; `mssql_backup_snapshots` | 085 PR 4c-2 |
 | DQ-49 | tables the lake accumulates while the source purges them | **decided** (owner, 2026-11-17): importer modes `mirror` / `accumulate` / `retain` per table; TRUNCATE and SWITCH OUT named as events, not a reload | 022–024, 085 PR 4c-3 |
 | DQ-50 | the T-SQL of procedures, functions and triggers from a backup | **follow-up** (owner, 2026-11-17): listed with their definitions as views are, their changes in `schema_changes`; together with issue #210 (TYPE mssql) | follow-up, #210 |
+| DQ-51 | how a geometry / geography value is written | **decided** (owner, 2026-11-30, spec 093 G4 / G8): `spatial_write` `'client'` by default (MS-SSCLRT built by a vectorized kernel, sent on the bulk wire like every type, polygons included; V by simple checks and `spatial`'s GEOS when loaded, H 0, geography rings oriented as GDAL does) or `'server'` (`STGeomFromWKB`, a stage per writer); the SRID from the plan's CRS, else 0 | 093 T6 |
 
 ## The questions
 
