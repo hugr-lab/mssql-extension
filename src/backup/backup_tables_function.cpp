@@ -231,7 +231,7 @@ Value ColumnValue(const CatalogColumn &c, const TypeForms &forms) {
 	f.emplace_back("name", Text(c.name));
 	f.emplace_back("duckdb_name", Text(c.DuckDBName()));
 	f.emplace_back("sql_type", Text(SqlTypeText(c.type_name, c.system_type_name, c.system_type_id, c.max_length,
-												c.precision, c.scale)));
+												c.precision, c.scale, c.user_type_id)));
 	f.emplace_back("type_schema", OptionalText(c.type_schema));
 	f.emplace_back("system_type_id", Value::INTEGER(c.system_type_id));
 	f.emplace_back("max_length", Value::INTEGER(c.max_length));
@@ -307,7 +307,7 @@ Value PartitioningValue(const CatalogTable &t) {
 	f.emplace_back("column_id", p.column_id ? Value::INTEGER(p.column_id) : Value(LogicalType::INTEGER));
 	f.emplace_back("parameter_type",
 				   OptionalText(SqlTypeText(p.parameter_type_name, p.parameter_system_type_name, p.parameter_xtype,
-											p.parameter_length, p.parameter_precision, p.parameter_scale)));
+											p.parameter_length, p.parameter_precision, p.parameter_scale, 0)));
 	f.emplace_back("range_right",
 				   p.function_name.empty() ? Value(LogicalType::BOOLEAN) : Value::BOOLEAN(p.range_right));
 	f.emplace_back("boundaries", boundaries);
@@ -450,12 +450,13 @@ std::vector<Value> ColumnRow(const CatalogTable &t, const CatalogColumn &c, cons
 	const ColumnReading reading = ReadingOf(c, forms);
 	const ColumnState state = StateOf(t, c, forms);
 	return {Text(t.schema_name), Text(t.name), Value::INTEGER(c.column_id), Text(c.name), Text(c.DuckDBName()),
-			Text(SqlTypeText(c.type_name, c.system_type_name, c.system_type_id, c.max_length, c.precision, c.scale)),
+			Text(SqlTypeText(c.type_name, c.system_type_name, c.system_type_id, c.max_length, c.precision, c.scale,
+							 c.user_type_id)),
 			OptionalText(c.type_schema),
 			// The system type underneath, declared (an alias type's base: Name -> nvarchar(50)); NULL for a
 			// user-defined CLR type, which has none.
 			OptionalText(SqlTypeText(c.system_type_name, c.system_type_name, c.system_type_id, c.max_length,
-									 c.precision, c.scale)),
+									 c.precision, c.scale, 0)),
 			Value(reading.type.ToString()), Value(state.state), OptionalText(state.reason)};
 }
 
