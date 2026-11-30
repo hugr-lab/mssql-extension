@@ -104,7 +104,8 @@ MtfLayout WalkMtf(const RandomAccess &file);
 
 //! The blocks of a compressed container's logical stream: the MTF data set, SSET first and no
 //! TAPE or SFMB in it (an SFMB in it is refused). The same strict rules otherwise.
-MtfLayout WalkMtfDataSet(const RandomAccess &stream);
+//! `block_size` is the container's (ContainerBlockSize), its layout's soft filemark.
+MtfLayout WalkMtfDataSet(const RandomAccess &stream, uint32_t block_size);
 //! The TAPE block alone at the start of `tape`, its streams to its SPAD: a compressed container
 //! keeps it in its header, outside its data set (E13 follow-up, task 9).
 MtfLayout WalkMtfTape(const RandomAccess &tape);

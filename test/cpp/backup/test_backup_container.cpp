@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -126,15 +128,25 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 	Put32(record, 4, static_cast<uint32_t>(index_blocks.size()));
 	Put32(record, 8, static_cast<uint32_t>(p.file.size() - index_at - 8));
 	p.file.insert(p.file.end(), record.begin(), record.end());
+	const uint64_t tail_at = p.file.size();
 	Bytes page(4096, 0);
 	PutTag(page, 0, "SFMB");
+	Put16(page, 50, Xor16(page, 0, 50));
 	p.file.insert(p.file.end(), page.begin(), page.end());
 	Bytes eset(4096, 0);
 	eset[0] = 0x23;
 	eset[1] = 1;
 	Put16(eset, 2, 512);
 	p.file.insert(p.file.end(), eset.begin(), eset.end());
-	p.file.insert(p.file.end(), page.begin(), page.end());
+	// The last SFMB names the tail's and the head's (u32 used at +56, u32 where the entries start at +60, u64 each,
+	// the latest first).
+	Bytes last = page;
+	Put32(last, 52, 503);
+	Put32(last, 56, 2);
+	Put32(last, 60, 72);
+	Put64(last, 72, tail_at);
+	Put64(last, 80, 4096);
+	p.file.insert(p.file.end(), last.begin(), last.end());
 	return p;
 }
 
@@ -152,7 +164,7 @@ int main() {
 	Check(header.compressed && !header.encrypted && header.algorithm == CompressionAlgorithm::MsXpress,
 		  "flags 0x3: compressed with MS_XPRESS");
 
-	auto chain = WalkChain(file);
+	auto chain = WalkChain(file, LocateFilemarks(file, 4096));
 	Check(chain.block_count == packed.block_physical.size() && chain.logical_size == data.size(),
 		  "the chain walk counts every block and the data set's length");
 	bool spaced = chain.checkpoints.size() >= 2 && chain.checkpoints[0].logical == 0;
@@ -189,7 +201,9 @@ int main() {
 				return inner.Name();
 			}
 		} counting(file);
-		auto counted = WalkChain(counting);
+		const auto counted_marks = LocateFilemarks(counting, 4096);
+		counting.reads = 0;
+		auto counted = WalkChain(counting, counted_marks);
 		Check(file.Size() < (4 << 20) && counted.block_count == chain.block_count && counted.end == chain.end &&
 				  counted.checkpoints.size() == chain.checkpoints.size() && counting.reads == 1,
 			  "the chain walked in 4 MiB windows: " + std::to_string(counting.reads) + " reads for " +
@@ -209,7 +223,7 @@ int main() {
 		const size_t entry = chain.end + 48 + 16;  // the second entry's physical offset
 		Put64(bad.file, entry, packed.block_physical[70] + 1);
 		MemoryAccess f("bad_index.bak", bad.file.data(), bad.file.size());
-		auto c = WalkChain(f);
+		auto c = WalkChain(f, LocateFilemarks(f, 4096));
 		Check(ErrorOf([&]() { ReadSeekIndex(f, c); }).find("names no block") != std::string::npos,
 			  "a seek index entry that names no block is refused");
 	}
@@ -227,7 +241,7 @@ int main() {
 		// Readers on eight threads at once (the scan's tasks, PR 2e): each its own spans, across block
 		// boundaries, every one equal to the data set's bytes. A fresh stream, so its recent blocks
 		// and its chain's checkpoints are built under the readers.
-		ContainerStream shared(file, WalkChain(file), BlockDecoder());
+		ContainerStream shared(file, WalkChain(file, LocateFilemarks(file, 4096)), BlockDecoder());
 		std::atomic<int> wrong{0};
 		std::vector<std::thread> readers;
 		for (int t = 0; t < 8; t++) {
@@ -253,7 +267,7 @@ int main() {
 		Check(wrong == 0, "eight threads reading at once each get the data set's bytes");
 	}
 	{
-		auto layout = WalkMtfDataSet(stream);
+		auto layout = WalkMtfDataSet(stream, 4096);
 		Check(!layout.has_tape && layout.blocks.front().type == "SSET" && layout.blocks.back().type == "MSLS",
 			  "the data set walks from SSET to MSLS");
 		auto set = ReadBackupSet(stream, layout);
@@ -269,8 +283,8 @@ int main() {
 		const Bytes busy = DataSet(6144);
 		auto bp = Pack(busy, 8, {});
 		MemoryAccess bf("busy.bak", bp.file.data(), bp.file.size());
-		ContainerStream bs(bf, WalkChain(bf), BlockDecoder());
-		auto bl = WalkMtfDataSet(bs);
+		ContainerStream bs(bf, WalkChain(bf, LocateFilemarks(bf, 4096)), BlockDecoder());
+		auto bl = WalkMtfDataSet(bs, 4096);
 		auto bset = ReadBackupSet(bs, bl);
 		Check(bl.Find("MSLS")->end - bl.Find("MSLS")->offset == 6144 && bset.backup_size == busy.size() - 2048,
 			  "a 6 KB MSLS: BackupSize is 2 KB short of the data set's length, as HEADERONLY says of E3 r1");
@@ -279,7 +293,7 @@ int main() {
 		auto compressed = packed;
 		compressed.file[packed.block_physical[3]] = 0x21;
 		MemoryAccess f("compressed.bak", compressed.file.data(), compressed.file.size());
-		ContainerStream s(f, WalkChain(f), BlockDecoder());
+		ContainerStream s(f, WalkChain(f, LocateFilemarks(f, 4096)), BlockDecoder());
 		Bytes buf(16);
 		Check(ErrorOf([&]() { s.ReadAt(packed.block_logical[3], buf.data(), buf.size()); }).find("no decoder") !=
 				  std::string::npos,
@@ -316,7 +330,8 @@ int main() {
 		Check(
 			eh.encrypted && eh.compressed && eh.encryptor_thumbprint[0] == 0xA0 && eh.encryptor_thumbprint[19] == 0xB3,
 			"flags 0x7: encrypted and compressed, the thumbprint at 0x18");
-		Check(ReadSeekIndex(z, WalkChain(z)).empty(), "zeros after the chain: no seek index, no error");
+		Check(ReadSeekIndex(z, WalkChain(z, LocateFilemarks(z, 4096))).empty(),
+			  "zeros after the chain: no seek index, no error");
 	}
 	{
 		// The decode path: XOR-"compressed" blocks, and a decoder that fails once.
@@ -334,7 +349,7 @@ int main() {
 				out[i] = in[i] ^ 0x5A;
 			}
 		};
-		ContainerStream xs(xf, WalkChain(xf), decoder);
+		ContainerStream xs(xf, WalkChain(xf, LocateFilemarks(xf, 4096)), decoder);
 		Bytes buf(3000);
 		auto first = ErrorOf([&]() { xs.ReadAt(100, buf.data(), buf.size()); });
 		xs.ReadAt(100, buf.data(), buf.size());
@@ -344,7 +359,7 @@ int main() {
 	{
 		auto big = Pack(data, 128, {});	 // 65536-byte blocks: the length field 0 means 65536
 		MemoryAccess bf("big.bak", big.file.data(), big.file.size());
-		auto bc = WalkChain(bf);
+		auto bc = WalkChain(bf, LocateFilemarks(bf, 4096));
 		ContainerStream bs(bf, bc, BlockDecoder());
 		Bytes all(data.size());
 		bs.ReadAt(0, all.data(), all.size());
@@ -355,7 +370,7 @@ int main() {
 		auto cut = packed;
 		cut.file.resize(packed.block_physical[5] + 40);
 		MemoryAccess f("cut.bak", cut.file.data(), cut.file.size());
-		Check(ErrorOf([&]() { WalkChain(f); }).find("runs past the end") != std::string::npos,
+		Check(ErrorOf([&]() { WalkChain(f, LocateFilemarks(f, 4096)); }).find("runs past the end") != std::string::npos,
 			  "a block whose payload runs past the end of the file is refused");
 	}
 
@@ -365,10 +380,10 @@ int main() {
 		const size_t blocks = packed.block_physical.size();
 		auto tailed = Pack(data, 1, {10, 70, blocks - 3}, 0x3, false, true);
 		MemoryAccess t("tailed.bak", tailed.file.data(), tailed.file.size());
-		auto walked = WalkChain(t);
+		auto walked = WalkChain(t, LocateFilemarks(t, 4096));
 		BlockChain located;
 		std::vector<SeekEntry> seek;
-		const bool found = OpenChainFromTail(t, located, seek);
+		const bool found = OpenChainFromTail(t, LocateFilemarks(t, 4096), located, seek);
 		auto walked_seek = ReadSeekIndex(t, walked);
 		bool same_seek = found && seek.size() == walked_seek.size();
 		for (size_t i = 0; same_seek && i < seek.size(); i++) {
@@ -406,7 +421,7 @@ int main() {
 		}
 		Check(every_block,
 			  "every block located from its span as a full walk finds it, the chain's checkpoints unchanged");
-		auto layout = WalkMtfDataSet(ts);
+		auto layout = WalkMtfDataSet(ts, 4096);
 		Check(layout.Find("SSET") && layout.Find("MSLS"), "the MTF walk of the data set runs on the located chain");
 		{
 			// Reads out of order on a fresh stream (forward, back, across checkpoints, the last block
@@ -475,11 +490,13 @@ int main() {
 				  "a header mid-span that is no block's: refused, again on the next read; the blocks before it read");
 		}
 
-		Check(!OpenChainFromTail(file, located, seek), "a container without the tail: not located (walk it)");
+		Check(!OpenChainFromTail(file, LocateFilemarks(file, 4096), located, seek),
+			  "a container without the tail: not located (walk it)");
 		auto long_trailer = Pack(data, 1, {10, 70, 140}, 0x3, false, true);
 		MemoryAccess lt("long_trailer.bak", long_trailer.file.data(), long_trailer.file.size());
 		bool long_located = true;
-		const auto long_error = ErrorOf([&]() { long_located = OpenChainFromTail(lt, located, seek); });
+		const auto long_error =
+			ErrorOf([&]() { long_located = OpenChainFromTail(lt, LocateFilemarks(lt, 4096), located, seek); });
 		Check(!long_located && long_error.empty(),
 			  "a last entry thousands of blocks before the end: not located (walk the chain), not an error");
 		{
@@ -493,7 +510,8 @@ int main() {
 			MemoryAccess sh("shifted.bak", shifted.data(), shifted.size());
 			BlockChain sc;
 			std::vector<SeekEntry> ss;
-			Check(OpenChainFromTail(sh, sc, ss), "  (the shifted entry is not caught at open)");
+			Check(OpenChainFromTail(sh, LocateFilemarks(sh, 4096), sc, ss),
+				  "  (the shifted entry is not caught at open)");
 			ContainerStream shifted_stream(sh, sc, BlockDecoder());
 			Bytes byte(1);
 			Check(ErrorOf([&]() {
@@ -507,20 +525,23 @@ int main() {
 			auto huge = tailed.file;
 			Put64(huge, static_cast<size_t>(walked.end) + 40 + 32, uint64_t(1) << 62);
 			MemoryAccess hu("huge.bak", huge.data(), huge.size());
-			Check(ErrorOf([&]() { OpenChainFromTail(hu, sc, ss); }).find("more than the blocks before it can hold") !=
-					  std::string::npos,
+			Check(ErrorOf([&]() {
+					  OpenChainFromTail(hu, LocateFilemarks(hu, 4096), sc, ss);
+				  }).find("more than the blocks before it can hold") != std::string::npos,
 				  "a seek entry claiming more data than its blocks can hold is refused");
 		}
 		auto miscount = tailed.file;
 		Put32(miscount, miscount.size() - 12304 + 4, 4);
 		MemoryAccess mc("miscount.bak", miscount.data(), miscount.size());
-		Check(!OpenChainFromTail(mc, located, seek),
+		Check(!OpenChainFromTail(mc, LocateFilemarks(mc, 4096), located, seek),
 			  "a tail record whose count disagrees with the seek index: not located");
 		auto bad_entry = tailed.file;
 		const size_t index_at = static_cast<size_t>(walked.end);
 		Put64(bad_entry, index_at + 48 + 16, tailed.block_physical[70] + 1);  // entry 1: not a block's header
 		MemoryAccess be("bad_entry.bak", bad_entry.data(), bad_entry.size());
-		Check(ErrorOf([&]() { OpenChainFromTail(be, located, seek); }).find("names no block") != std::string::npos,
+		Check(ErrorOf([&]() {
+				  OpenChainFromTail(be, LocateFilemarks(be, 4096), located, seek);
+			  }).find("names no block") != std::string::npos,
 			  "a seek entry that names no block header is refused");
 	}
 
@@ -555,6 +576,76 @@ int main() {
 			  "the media label in the container's header: its TAPE block and RAID stream (family 1 of 2)");
 		Check(ErrorOf([&]() { ReadContainerTape(file, pad); }).find("media label") != std::string::npos,
 			  "a container header without the media label block is refused by name");
+		// The layout unit is the label's soft filemark block size × 512 (BLOCKSIZE, 2026-11-29): 4 KB here; a power
+		// of 2 from 512 to 65536, as BACKUP takes it (3253), else refused by name.
+		Check(ContainerBlockSize(tape) == 4096, "the label's block size: 8 × 512");
+		{
+			auto t = tape;
+			const uint16_t blocks = 128;
+			std::memcpy(t.data() + 64, &blocks, 2);
+			Check(ErrorOf([&]() { ContainerBlockSize(t); }).find("the media label's block holds 4096") !=
+					  std::string::npos,
+				  "a block size the label's own block does not have: refused by name");
+			t.resize(65536);
+			Check(ContainerBlockSize(t) == 65536, "64 KB, the label's block 64 KB too: taken");
+		}
+		for (uint16_t blocks : {uint16_t(0), uint16_t(48), uint16_t(256)}) {
+			auto t = tape;
+			std::memcpy(t.data() + 64, &blocks, 2);
+			Check(ErrorOf([&]() { ContainerBlockSize(t); }).find("not a power of 2 from 512 to 65536") !=
+					  std::string::npos,
+				  "block size " + std::to_string(blocks * 512u) + " refused by name");
+		}
+	}
+
+	{
+		// The committed containers in 4 / 16 / 64 KB blocks (test/data/backup/blocksize, SQL Server 2025): the head's
+		// and the tail's SFMB from the last SFMB's entries, the chain one block after the head, located from its
+		// tail -- no walk -- and the same data set as the walk finds.
+		const char *dir = "test/data/backup/blocksize/";
+		for (const char *name : {"bs_full_4k.bak", "bs_full_16k.bak", "bs_full_64k.bak", "bs_zstd_64k.bak"}) {
+			std::ifstream in(std::string(dir) + name, std::ios::binary);
+			const Bytes bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			if (bytes.empty()) {
+				Check(false, std::string(name) + ": read (run from the repository's root)");
+				continue;
+			}
+			MemoryAccess f(name, bytes.data(), bytes.size());
+			const uint32_t block_size = name[8] == '4' ? 4096 : name[8] == '1' ? 16384 : 65536;
+			const auto marks = LocateFilemarks(f, block_size);
+			BlockChain located;
+			std::vector<SeekEntry> seek;
+			const bool found = OpenChainFromTail(f, marks, located, seek);
+			const auto walked = WalkChain(f, marks);
+			Check(marks.head == block_size && marks.tail > marks.head && found && located.start == 2 * block_size &&
+					  located.logical_size == walked.logical_size && located.end == walked.end,
+				  std::string(name) +
+					  ": head SFMB one block in, the tail named by the last SFMB, the chain located "
+					  "from its tail as the walk finds it");
+		}
+	}
+	{
+		// A last SFMB that names nothing (its list out of the block, a wrapping offset), or no last SFMB: the head
+		// found as the first SFMB one block in, no tail (the chain walked); no SFMB one or two blocks in: refused.
+		const size_t blocks = 200;
+		auto t = Pack(DataSet(), 1, {10, 70, blocks - 3}, 0x3, false, true);
+		Bytes bad = t.file;
+		Put32(bad, bad.size() - 4096 + 60, 0xFFFFFFF8u);
+		MemoryAccess bf("bad_last.bak", bad.data(), bad.size());
+		const auto marks = LocateFilemarks(bf, 4096);
+		Check(marks.head == 4096 && marks.tail == 0, "a last SFMB whose list offset wraps: the head, no tail");
+		Bytes cut(t.file.begin(), t.file.end() - 4096 * 3);
+		MemoryAccess cf("cut.bak", cut.data(), cut.size());
+		const auto cut_marks = LocateFilemarks(cf, 4096);
+		BlockChain c;
+		std::vector<SeekEntry> cs;
+		Check(cut_marks.head == 4096 && cut_marks.tail == 0 && !OpenChainFromTail(cf, cut_marks, c, cs),
+			  "a file cut short: the head, no tail, not located (walked)");
+		Bytes none = t.file;
+		none[4096] = 'X';
+		MemoryAccess nf("none.bak", none.data(), none.size());
+		Check(ErrorOf([&]() { LocateFilemarks(nf, 16384); }).find("no SFMB one or two blocks in") != std::string::npos,
+			  "no SFMB one or two blocks in: refused by name");
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;

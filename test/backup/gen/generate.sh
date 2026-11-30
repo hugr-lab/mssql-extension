@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 json"; json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json"; json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -49,6 +49,10 @@
 # with its RESTORE as compare_rows.sh's FUZZY; committed under test/data/backup/tail_window, made by its
 # generate.sh, which sets TAIL_WINDOW_REQUIRED=1: a backup that missed its window fails, where the lane's
 # only says so);
+# backup_options.sql, the options of BACKUP that may change the file's layout, one at a time (BLOCKSIZE of every
+# size the server takes, MAXTRANSFERSIZE, BUFFERCOUNT, names, NO_CHECKSUM, a stripe, MIRROR TO, a differential and a
+# log in 64 KB blocks, ZSTD's levels on 2025; the sets are msdb's, a refused one in backup_options.refused.txt);
+# blocksize.sql, containers in 4 / 16 / 64 KB blocks (not run by default; committed under test/data/backup/blocksize);
 # bench_changes.sql, a benchmark of 10 million rows and differentials of 10k / 110k / 1.1M changes and an index rebuild
 # (PR 4c-3: bench_full, bench_diff_*, each also compressed as *_x; not run by default). A fixture's backups come with the server's own catalog of them where it holds
 # still (<set>.tables.txt / .columns.txt / .views.txt: catalog_golden.sql, run by golden() below).
@@ -66,7 +70,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector json}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -593,6 +597,36 @@ for fixture in ${FIXTURES}; do
 	clr)
 		# CLR columns of every storage form (a Format.Native user type at a fixed offset, described as binary).
 		sets+=("clr_full|clr_full.bak")
+		;;
+	blocksize)
+		# Containers in 4 / 16 / 64 KB blocks (blocksize.sql; committed under test/data/backup/blocksize, 2025's).
+		sets+=("bs_full_4k|bs_full_4k.bak" "bs_full_16k|bs_full_16k.bak" "bs_full_64k|bs_full_64k.bak"
+			"bs_zstd_64k|bs_zstd_64k.bak" "bs_stripe_64k|bs_stripe_64k_1.bak,bs_stripe_64k_2.bak"
+			"bs_diff_64k|bs_diff_64k.bak" "bs_log_64k|bs_log_64k.trn")
+		overlays+=("bs_over|bs_full_4k|bs_diff_64k")
+		;;
+	backup_options)
+		# The options of BACKUP that may change the file's layout (backup_options.sql), the sets the server took, from
+		# msdb (a refused one is in opt_control.dbo.refused): each set's families, its mirror's copy left out (read
+		# by itself as opt_mirror_x_copy). Beside them what msdb and the server said of each, for the comparison.
+		while IFS='|' read -r name files; do
+			[ -n "${name}" ] && sets+=("${name}|${files}")
+		done < <(sql -h -1 -W -s '|' -Q "SET NOCOUNT ON; SELECT b.name, STRING_AGG(RIGHT(f.physical_device_name,
+			CHARINDEX('/', REVERSE(f.physical_device_name)) - 1), ',') WITHIN GROUP (ORDER BY f.family_sequence_number)
+			FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id AND f.mirror = 0
+			WHERE b.database_name = 'bak_options' GROUP BY b.backup_set_id, b.name ORDER BY b.backup_set_id" | tr -d '\r')
+		if [ -n "$(scalar "SELECT TOP (1) 1 FROM msdb.dbo.backupmediafamily f JOIN msdb.dbo.backupset b ON b.media_set_id = f.media_set_id WHERE b.name = 'opt_mirror_x' AND f.mirror = 1")" ]; then
+			sets+=("opt_mirror_x_copy|opt_mirror_x_copy.bak")
+		fi
+		sql -s '|' -W -Q "SET NOCOUNT ON; SELECT b.name, b.type, b.is_copy_only, b.has_backup_checksums, b.compressed_backup_size,
+			b.backup_size, b.key_algorithm, m.is_compressed, m.mirror_count, m.software_name, m.name AS media_name,
+			m.description AS media_description, f.family_sequence_number, f.mirror, f.physical_block_size,
+			f.physical_device_name FROM msdb.dbo.backupset b JOIN msdb.dbo.backupmediaset m ON m.media_set_id = b.media_set_id
+			JOIN msdb.dbo.backupmediafamily f ON f.media_set_id = b.media_set_id WHERE b.database_name = 'bak_options'
+			ORDER BY b.backup_set_id, f.mirror, f.family_sequence_number" >"${OUT}/backup_options.msdb.txt"
+		sql -s '|' -W -Q "SET NOCOUNT ON; SELECT set_name, number, message FROM opt_control.dbo.refused ORDER BY set_name" \
+			>"${OUT}/backup_options.refused.txt"
+		overlays+=("opt_over|opt_base|opt_diff64k_x")
 		;;
 	bench_changes)
 		# A benchmark (spec 085 PR 4c-3): 10 million rows, then differentials of 10k / 110k / 1.1M changes, and
