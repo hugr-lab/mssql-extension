@@ -239,7 +239,8 @@ public:
 			// says why (review of #621; spec 093 T8b, T8d).
 			if (Unreadable() != unread) {
 				reason =
-					"a geometry, geography, hierarchyid, sql_variant or vector value whose stored bytes cannot be read "
+					"a geometry, geography, hierarchyid, sql_variant, vector or json value whose stored bytes cannot "
+					"be read "
 					"as its type, or a datetime2(7) outside TIMESTAMP_NS's range (datetime2_7_as 'timestamp' "
 					"as an ATTACH option, or SET mssql_datetime2_7_as = 'timestamp' before the ATTACH or before a "
 					"call over files, reads it)";
