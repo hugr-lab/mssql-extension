@@ -208,8 +208,16 @@ struct Source {
 	bool literal;
 };
 
+//! A form's body is inlined into FormOf's switch (review of #628: through a table of pointers, or called out of
+//! line, each value paid 1-3 ns more than one inlined switch -- date +19%, timestamp +13%, measured interleaved).
+#if defined(_MSC_VER)
+#define FORM_INLINE __forceinline
+#else
+#define FORM_INLINE inline __attribute__((always_inline))
+#endif
+
 //! bit
-void FormOfBool(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfBool(const Source &s, WriteForm &w) {
 	const bool value = s.tag == VariantLogicalType::BOOL_TRUE;
 	Fixed(w, tds::TDS_TYPE_BIT, "bit");
 	PutByte(w, value ? 1 : 0);
@@ -219,7 +227,7 @@ void FormOfBool(const Source &s, WriteForm &w) {
 }
 
 //! INT8 / INT16 as smallint (tinyint is 0-255 on the server).
-void FormOfSmallInt(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfSmallInt(const Source &s, WriteForm &w) {
 	const int16_t x = s.tag == VariantLogicalType::INT8 ? Load<int8_t>(s.ptr) : Load<int16_t>(s.ptr);
 	Fixed(w, tds::TDS_TYPE_SMALLINT, "smallint");
 	PutLE<int16_t>(w, x);
@@ -229,7 +237,7 @@ void FormOfSmallInt(const Source &s, WriteForm &w) {
 }
 
 //! UINT8 as tinyint
-void FormOfTinyInt(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfTinyInt(const Source &s, WriteForm &w) {
 	const uint8_t x = Load<uint8_t>(s.ptr);
 	Fixed(w, tds::TDS_TYPE_TINYINT, "tinyint");
 	PutByte(w, x);
@@ -239,7 +247,7 @@ void FormOfTinyInt(const Source &s, WriteForm &w) {
 }
 
 //! INT32 / UINT16 as int
-void FormOfInt(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfInt(const Source &s, WriteForm &w) {
 	const int32_t x = s.tag == VariantLogicalType::INT32 ? Load<int32_t>(s.ptr) : Load<uint16_t>(s.ptr);
 	Fixed(w, tds::TDS_TYPE_INT, "int");
 	PutLE<int32_t>(w, x);
@@ -249,7 +257,7 @@ void FormOfInt(const Source &s, WriteForm &w) {
 }
 
 //! INT64 / UINT32 as bigint
-void FormOfBigInt(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfBigInt(const Source &s, WriteForm &w) {
 	const int64_t x = s.tag == VariantLogicalType::INT64 ? Load<int64_t>(s.ptr) : Load<uint32_t>(s.ptr);
 	Fixed(w, tds::TDS_TYPE_BIGINT, "bigint");
 	PutLE<int64_t>(w, x);
@@ -259,7 +267,7 @@ void FormOfBigInt(const Source &s, WriteForm &w) {
 }
 
 //! UINT64 / INT128 / UINT128 as decimal(38,0), when it fits.
-void FormOfWideInteger(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfWideInteger(const Source &s, WriteForm &w) {
 	if (s.tag == VariantLogicalType::UINT64) {
 		const uint64_t x = Load<uint64_t>(s.ptr);
 		hugeint_t h;  // hugeint_t(uint64_t) would take the int64_t constructor
@@ -285,7 +293,7 @@ void FormOfWideInteger(const Source &s, WriteForm &w) {
 }
 
 //! FLOAT / DOUBLE as real / float
-void FormOfFloat(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfFloat(const Source &s, WriteForm &w) {
 	const bool is_float = s.tag == VariantLogicalType::FLOAT;
 	const double x = is_float ? static_cast<double>(Load<float>(s.ptr)) : Load<double>(s.ptr);
 	if (!std::isfinite(x)) {
@@ -308,7 +316,7 @@ void FormOfFloat(const Source &s, WriteForm &w) {
 }
 
 //! DECIMAL(w,s) as decimal(w,s)
-void FormOfDecimal(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfDecimal(const Source &s, WriteForm &w) {
 	const auto d = VariantUtils::DecodeDecimalData(s.v, s.row, 0);
 	hugeint_t unscaled;
 	switch (d.GetPhysicalType()) {
@@ -336,7 +344,7 @@ void FormOfDecimal(const Source &s, WriteForm &w) {
 }
 
 //! DATE as date
-void FormOfDate(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfDate(const Source &s, WriteForm &w) {
 	const int64_t days = Load<int32_t>(s.ptr);
 	if (days < tds::encoding::BCPRowEncoder::SERVER_MIN_EPOCH_DAY ||
 		days > tds::encoding::BCPRowEncoder::SERVER_MAX_EPOCH_DAY) {
@@ -351,7 +359,7 @@ void FormOfDate(const Source &s, WriteForm &w) {
 }
 
 //! TIME_MICROS / TIME_NANOS as time(6) / time(7)
-void FormOfTime(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfTime(const Source &s, WriteForm &w) {
 	const bool nanos = s.tag == VariantLogicalType::TIME_NANOS;
 	const uint8_t scale = nanos ? 7 : 6;
 	const int64_t raw = nanos ? Load<dtime_ns_t>(s.ptr).value : Load<dtime_t>(s.ptr).value;
@@ -370,7 +378,7 @@ void FormOfTime(const Source &s, WriteForm &w) {
 }
 
 //! The six timestamp tags as datetime2(0 / 3 / 6 / 7), or datetimeoffset(6 / 7) at +00:00 for the _TZ ones.
-void FormOfTimestamp(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfTimestamp(const Source &s, WriteForm &w) {
 	const int64_t ticks = Load<int64_t>(s.ptr);
 	LogicalTypeId unit = LogicalTypeId::TIMESTAMP;
 	uint8_t scale = 6;
@@ -394,7 +402,7 @@ void FormOfTimestamp(const Source &s, WriteForm &w) {
 }
 
 //! UUID as uniqueidentifier
-void FormOfUuid(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfUuid(const Source &s, WriteForm &w) {
 	const hugeint_t x = Load<hugeint_t>(s.ptr);
 	Fixed(w, tds::TDS_TYPE_UNIQUEIDENTIFIER, "uniqueidentifier");
 	// DuckDB's UUID: the canonical big-endian bytes, the top bit flipped. The wire: Data1..Data3
@@ -413,7 +421,7 @@ void FormOfUuid(const Source &s, WriteForm &w) {
 }
 
 //! BLOB as varbinary(n), n <= 8000
-void FormOfBlob(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfBlob(const Source &s, WriteForm &w) {
 	const string_t blob = VariantUtils::DecodeStringData(s.v, s.row, 0);
 	if (blob.GetSize() > MAX_BINARY_BYTES) {
 		Refuse(s.column, s.tag,
@@ -438,7 +446,7 @@ void FormOfBlob(const Source &s, WriteForm &w) {
 }
 
 //! VARCHAR as nvarchar(n) within 4000 UTF-16 units, else as varchar(n) when it is ASCII within 8000.
-void FormOfString(const Source &s, WriteForm &w) {
+FORM_INLINE void FormOfString(const Source &s, WriteForm &w) {
 	const string_t text = VariantUtils::DecodeStringData(s.v, s.row, 0);
 	// Validated once, as the string encoder does: a VARCHAR can hold bytes that are not UTF-8 (a
 	// code-page column read under client_transcode false, #224), and its UTF-16 length is then none.
@@ -482,55 +490,6 @@ void FormOfString(const Source &s, WriteForm &w) {
 	}
 }
 
-//! How a tag's value is put in its write form; null for a tag sql_variant holds no value of.
-using FormFunction = void (*)(const Source &, WriteForm &);
-
-//! D3's write table (the header lists it), by tag.
-struct TagForm {
-	VariantLogicalType tag;
-	FormFunction form;
-};
-constexpr TagForm TAG_FORMS[] = {{VariantLogicalType::BOOL_TRUE, FormOfBool},
-								 {VariantLogicalType::BOOL_FALSE, FormOfBool},
-								 {VariantLogicalType::INT8, FormOfSmallInt},
-								 {VariantLogicalType::INT16, FormOfSmallInt},
-								 {VariantLogicalType::UINT8, FormOfTinyInt},
-								 {VariantLogicalType::INT32, FormOfInt},
-								 {VariantLogicalType::UINT16, FormOfInt},
-								 {VariantLogicalType::INT64, FormOfBigInt},
-								 {VariantLogicalType::UINT32, FormOfBigInt},
-								 {VariantLogicalType::UINT64, FormOfWideInteger},
-								 {VariantLogicalType::INT128, FormOfWideInteger},
-								 {VariantLogicalType::UINT128, FormOfWideInteger},
-								 {VariantLogicalType::FLOAT, FormOfFloat},
-								 {VariantLogicalType::DOUBLE, FormOfFloat},
-								 {VariantLogicalType::DECIMAL, FormOfDecimal},
-								 {VariantLogicalType::DATE, FormOfDate},
-								 {VariantLogicalType::TIME_MICROS, FormOfTime},
-								 {VariantLogicalType::TIME_NANOS, FormOfTime},
-								 {VariantLogicalType::TIMESTAMP_SEC, FormOfTimestamp},
-								 {VariantLogicalType::TIMESTAMP_MILIS, FormOfTimestamp},
-								 {VariantLogicalType::TIMESTAMP_MICROS, FormOfTimestamp},
-								 {VariantLogicalType::TIMESTAMP_NANOS, FormOfTimestamp},
-								 {VariantLogicalType::TIMESTAMP_MICROS_TZ, FormOfTimestamp},
-								 {VariantLogicalType::TIMESTAMP_NANOS_TZ, FormOfTimestamp},
-								 {VariantLogicalType::UUID, FormOfUuid},
-								 {VariantLogicalType::BLOB, FormOfBlob},
-								 {VariantLogicalType::VARCHAR, FormOfString}};
-
-//! TAG_FORMS by the tag's own value, so a value's form is one lookup (a row of a bulk load pays it).
-using FormsByTag = std::array<FormFunction, static_cast<size_t>(VariantLogicalType::ENUM_SIZE)>;
-const FormsByTag &Forms() {
-	static const FormsByTag FORMS = [] {
-		FormsByTag forms{};
-		for (const auto &entry : TAG_FORMS) {
-			forms[static_cast<size_t>(entry.tag)] = entry.form;
-		}
-		return forms;
-	}();
-	return FORMS;
-}
-
 //! The write form of value `values_idx` (the root, 0) of row `row`. False for a NULL (the row's or a
 //! VARIANT NULL). `literal`: fill w.literal too.
 bool FormOf(const UnifiedVariantVectorData &v, idx_t row, const std::string &column,
@@ -543,15 +502,68 @@ bool FormOf(const UnifiedVariantVectorData &v, idx_t row, const std::string &col
 	if (tag == VariantLogicalType::VARIANT_NULL) {
 		return false;
 	}
-	const auto &forms = Forms();
-	const auto index = static_cast<size_t>(tag);
-	const FormFunction form = index < forms.size() ? forms[index] : nullptr;
-	if (!form) {
+	const auto *ptr = const_data_ptr_cast(v.GetData(row).GetData()) + v.GetByteOffset(row, 0);
+	const Source s{v, row, tag, ptr, column, collation, literal};
+	// D3's write table (the header lists it): one switch, each form inlined into its case.
+	switch (tag) {
+	case VariantLogicalType::BOOL_TRUE:
+	case VariantLogicalType::BOOL_FALSE:
+		FormOfBool(s, w);
+		return true;
+	case VariantLogicalType::INT8:
+	case VariantLogicalType::INT16:
+		FormOfSmallInt(s, w);
+		return true;
+	case VariantLogicalType::UINT8:
+		FormOfTinyInt(s, w);
+		return true;
+	case VariantLogicalType::INT32:
+	case VariantLogicalType::UINT16:
+		FormOfInt(s, w);
+		return true;
+	case VariantLogicalType::INT64:
+	case VariantLogicalType::UINT32:
+		FormOfBigInt(s, w);
+		return true;
+	case VariantLogicalType::UINT64:
+	case VariantLogicalType::INT128:
+	case VariantLogicalType::UINT128:
+		FormOfWideInteger(s, w);
+		return true;
+	case VariantLogicalType::FLOAT:
+	case VariantLogicalType::DOUBLE:
+		FormOfFloat(s, w);
+		return true;
+	case VariantLogicalType::DECIMAL:
+		FormOfDecimal(s, w);
+		return true;
+	case VariantLogicalType::DATE:
+		FormOfDate(s, w);
+		return true;
+	case VariantLogicalType::TIME_MICROS:
+	case VariantLogicalType::TIME_NANOS:
+		FormOfTime(s, w);
+		return true;
+	case VariantLogicalType::TIMESTAMP_SEC:
+	case VariantLogicalType::TIMESTAMP_MILIS:
+	case VariantLogicalType::TIMESTAMP_MICROS:
+	case VariantLogicalType::TIMESTAMP_NANOS:
+	case VariantLogicalType::TIMESTAMP_MICROS_TZ:
+	case VariantLogicalType::TIMESTAMP_NANOS_TZ:
+		FormOfTimestamp(s, w);
+		return true;
+	case VariantLogicalType::UUID:
+		FormOfUuid(s, w);
+		return true;
+	case VariantLogicalType::BLOB:
+		FormOfBlob(s, w);
+		return true;
+	case VariantLogicalType::VARCHAR:
+		FormOfString(s, w);
+		return true;
+	default:
 		Refuse(column, tag, "sql_variant holds no value of it");
 	}
-	const auto *ptr = const_data_ptr_cast(v.GetData(row).GetData()) + v.GetByteOffset(row, 0);
-	form(Source{v, row, tag, ptr, column, collation, literal}, w);
-	return true;
 }
 
 void AppendEnvelope(const WriteForm &w, vector<uint8_t> &out) {

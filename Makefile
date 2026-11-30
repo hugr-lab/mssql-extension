@@ -998,6 +998,19 @@ BENCH_MAT_SOURCES := $(wildcard src/codec/*.cpp) $(wildcard src/codec/code_page/
 # Deliberately NOT dependent on `release`: re-running the release configure
 # here would drop tpch from a `make bench-build` tree (the two targets share
 # build/release). Requires an existing release build (either flavor).
+# VARIANT writer microbenchmark (review of #628): EncodeToBcp per value over VARIANT vectors of one type each.
+# VARIANT_WRITE_SRC picks the variant_write.cpp it is built against (default the tree's), BENCH_VW_OUT the binary,
+# so two versions are compared by test/cpp/bench_variant_write_ab.sh (interleaved, the order alternating). The
+# explicit object wins over the archive's copy at link time. Needs a release build.
+VARIANT_WRITE_SRC ?= src/codec/variant/variant_write.cpp
+BENCH_VW_OUT ?= build/test/bench_variant_write
+bench-variant-write:
+	@mkdir -p build/test
+	$(CXX) $(STANDALONE_TEST_FLAGS) -O3 -DNDEBUG $(STANDALONE_TEST_INCLUDES) \
+	    test/cpp/bench_variant_write.cpp $(VARIANT_WRITE_SRC) \
+	    $(subst build/debug,build/release,$(PIN_TEST_LIBS)) \
+	    -o $(BENCH_VW_OUT)
+
 bench-materialize:
 	@echo "Building materialization microbenchmark (spec 054)..."
 	@mkdir -p build/test
