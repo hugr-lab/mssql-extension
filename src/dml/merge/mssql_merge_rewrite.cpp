@@ -457,6 +457,18 @@ void MergeRewriter::FoldOrStage(unique_ptr<Expression> &expr, MergeScope scope) 
 }
 
 void MergeRewriter::Stage(unique_ptr<Expression> &expr, optional_idx like_target) {
+	if (!like_target.IsValid() && BoundCastExpression::IsCast(*expr) &&
+		expr->GetReturnType().id() == LogicalTypeId::GEOMETRY) {
+		// Spec 093 T6: the binder's cast to the column's GEOMETRY drops the source's CRS, which the value's SRID
+		// is taken from (D6 § Write): #src takes the value before it, its type keeping the CRS.
+		auto &cast = expr->Cast<BoundFunctionExpression>();
+		const auto source = BoundCastExpression::SourceType(cast);
+		if (source.id() == LogicalTypeId::GEOMETRY && GeoType::HasCRS(source) &&
+			!BoundCastExpression::IsTryCast(cast)) {
+			auto child = std::move(BoundCastExpression::ChildMutable(cast));
+			expr = std::move(child);
+		}
+	}
 	const auto type = expr->GetReturnType();
 	auto same_target = [&](const optional_idx &other) {
 		return other.IsValid() == like_target.IsValid() &&

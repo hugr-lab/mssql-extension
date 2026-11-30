@@ -238,6 +238,27 @@ SELECT * FROM mssql_scan('geoi', 'SELECT g.STSrid, gg.STSrid FROM dbo.GeoSrid WH
 ----
 3857	4326
 
+# MERGE: staged through #src from a DuckDB source (the CRS kept past the binder's cast), and pushed whole from a
+# source in the catalog (the server copies the column; a constant as a UDT parameter).
+statement ok
+MERGE INTO geoi.dbo.GeoSrid t USING (SELECT id + 200 AS id, g FROM geo_srid_src WHERE id < 3) s ON t.id = s.id
+WHEN NOT MATCHED THEN INSERT (id, g) VALUES (s.id, s.g);
+
+statement ok
+MERGE INTO geoi.dbo.GeoSrid t USING geoi.dbo.GeoSridCtas s ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g3857;
+
+statement ok
+MERGE INTO geoi.dbo.GeoSrid t USING geoi.dbo.GeoSridCtas s ON t.id = s.id + 1 WHEN MATCHED THEN UPDATE SET g = 'POINT(9 9)'::GEOMETRY('EPSG:3035');
+
+query IIT
+SELECT * FROM mssql_scan('geoi', 'SELECT id, g.STSrid, g.STAsText() FROM dbo.GeoSrid WHERE id IN (1, 2, 200, 201, 202) ORDER BY id');
+----
+1	3857	POINT (3 4)
+2	3035	POINT (9 9)
+200	3857	POINT (0 1)
+201	3857	POINT (1 1)
+202	3857	POINT (2 1)
+
 statement ok
 SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoSrid; DROP TABLE dbo.GeoSridCtas');
 
