@@ -44,10 +44,10 @@ void RegisterBackupKeySecret(ExtensionLoader &loader);
 
 //! D3 / D4, on every call: the content key of the encrypted backup file `path` -- or of a TDE database, its
 //! DEK (`what` names which in errors) -- whose wrapped key `wrapped` the certificate `thumbprint` names: the
-//! `mssql_backup_key` secrets whose scope matches the path, the longest scope's, the one among them whose
-//! thumbprint is the backup's; its private key unwraps the key. A file no such secret holds the key of is
-//! refused by name (the path, the thumbprint, how many secrets matched the path), never a fall-through to a
-//! secret outside the matching scopes.
+//! `mssql_backup_key` secrets whose scope matches the path and whose certificate is that thumbprint's, the
+//! longest scope's (per certificate: a file needing two takes each from its own scope; owner, 2026-11-30); its
+//! private key unwraps the key. A file no such secret holds the key of is refused by name (the path, the
+//! thumbprint, the secrets that matched the path), never a secret outside the matching scopes.
 //! D10: whether D3 selects a secret for `path` and `thumbprint` (a probe: never unwraps, never throws for none).
 bool HasBackupKeySecret(ClientContext &context, const std::string &path, const Thumbprint &thumbprint);
 //! D4: the secret D3 selects for `path` still holds the certificate `thumbprint` names, else D10's refusal (the

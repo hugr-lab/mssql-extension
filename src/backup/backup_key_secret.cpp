@@ -167,10 +167,12 @@ void RegisterBackupKeySecret(ExtensionLoader &loader) {
 	loader.RegisterFunction(std::move(create));
 }
 
-//! D3 over the `mssql_backup_key` secrets: those whose scope matches `path`, the longest scope's kept in
-//! `candidates`; `matching` counts every one that matched; `names` lists them all (name and thumbprint).
-static void FindCandidates(ClientContext &context, const std::string &path, std::vector<Candidate> &candidates,
-						   size_t &matching, std::string &names) {
+//! D3 over the `mssql_backup_key` secrets: those whose scope matches `path` and whose certificate is `wanted`,
+//! the longest scope's kept in `candidates` (owner, 2026-11-30, review of #670: the longest scope among the secrets
+//! holding that certificate, so a file needing two -- a TDE database's encrypted or compressed backup -- takes each
+//! from its own scope); `matching` counts every one whose scope matched; `names` lists them (name and thumbprint).
+static void FindCandidates(ClientContext &context, const std::string &path, const std::string &wanted,
+						   std::vector<Candidate> &candidates, size_t &matching, std::string &names) {
 	auto &manager = SecretManager::Get(context);
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	int64_t best = NumericLimits<int64_t>::Minimum();
@@ -187,7 +189,7 @@ static void FindCandidates(ClientContext &context, const std::string &path, std:
 		const auto &kv = dynamic_cast<const KeyValueSecret &>(*entry.secret);
 		const std::string thumbprint = kv.TryGetValue(THUMBPRINT).ToString();
 		names += (names.empty() ? "" : ", ") + entry.secret->GetName().GetIdentifierName() + " (" + thumbprint + ")";
-		if (score < best) {
+		if (thumbprint != wanted || score < best) {
 			continue;
 		}
 		if (score > best) {
@@ -203,30 +205,23 @@ static void FindCandidates(ClientContext &context, const std::string &path, std:
 	}
 }
 
-//! D3 2 / 3: among the longest scope's, the one whose thumbprint is the backup's.
-static const Candidate *Chosen(const std::vector<Candidate> &candidates, const std::string &wanted) {
-	for (const auto &c : candidates) {
-		if (c.thumbprint == wanted) {
-			return &c;
-		}
-	}
-	return nullptr;
+//! D3 3: the first of the longest scope's holding the certificate -- DuckDB's storage order (temporary first) for a
+//! duplicate -- or none.
+static const Candidate *Chosen(const std::vector<Candidate> &candidates) {
+	return candidates.empty() ? nullptr : &candidates.front();
 }
 
 //! D10 (owner, 2026-11-27): reading the data needs the key -- named before any row: the thumbprint, the secrets of
 //! the type that match the path, and the form of the secret that would read it.
 [[noreturn]] static void RefuseNoKey(const std::string &path, const std::string &what, const std::string &wanted,
-									 const std::vector<Candidate> &candidates, size_t matching,
-									 const std::string &names) {
+									 size_t matching, const std::string &names) {
 	throw MissingBackupKey(StringUtil::Format(
 		"mssql backup: \"%s\" is %s encrypted by the certificate with thumbprint %s, and no %s secret whose "
 		"scope matches the path holds its key (%s): CREATE SECRET (TYPE %s, CERTIFICATE '<that certificate, "
 		".cer>', PRIVATE_KEY '<its key, .pvk / .pfx / .pem>', PASSWORD '...', SCOPE '<a prefix of the path>'); "
 		"mssql_backup_info reads what the file says in clear without it",
 		path, what, wanted, TYPE,
-		matching == 0 ? std::string("none matches")
-					  : std::to_string(matching) + " match: " + names +
-							(candidates.empty() ? "" : "; D3 takes the longest scope's, none of which is it"),
+		matching == 0 ? std::string("none matches") : std::to_string(matching) + " match, none holding it: " + names,
 		TYPE));
 }
 
@@ -236,9 +231,9 @@ void RequireBackupKeySecret(ClientContext &context, const std::string &path, con
 	std::vector<Candidate> candidates;
 	size_t matching = 0;
 	std::string names;
-	FindCandidates(context, path, candidates, matching, names);
-	if (!Chosen(candidates, wanted)) {
-		RefuseNoKey(path, what, wanted, candidates, matching, names);
+	FindCandidates(context, path, wanted, candidates, matching, names);
+	if (!Chosen(candidates)) {
+		RefuseNoKey(path, what, wanted, matching, names);
 	}
 }
 
@@ -246,8 +241,8 @@ bool HasBackupKeySecret(ClientContext &context, const std::string &path, const T
 	std::vector<Candidate> candidates;
 	size_t matching = 0;
 	std::string names;
-	FindCandidates(context, path, candidates, matching, names);
-	return Chosen(candidates, ThumbprintHex(thumbprint)) != nullptr;
+	FindCandidates(context, path, ThumbprintHex(thumbprint), candidates, matching, names);
+	return Chosen(candidates) != nullptr;
 }
 
 std::shared_ptr<const ContentKey> SelectContentKey(ClientContext &context, const std::string &path,
@@ -257,10 +252,10 @@ std::shared_ptr<const ContentKey> SelectContentKey(ClientContext &context, const
 	std::vector<Candidate> candidates;
 	size_t matching = 0;
 	std::string names;
-	FindCandidates(context, path, candidates, matching, names);
-	const Candidate *chosen = Chosen(candidates, wanted);
+	FindCandidates(context, path, wanted, candidates, matching, names);
+	const Candidate *chosen = Chosen(candidates);
 	if (!chosen) {
-		RefuseNoKey(path, what, wanted, candidates, matching, names);
+		RefuseNoKey(path, what, wanted, matching, names);
 	}
 	// The chosen secret alone, from its own storage (one name may be in two), its values read where the secret
 	// keeps them: no Value or string copy of ours but the two wiped below (the SecretEntry the lookup returns is

@@ -12,7 +12,7 @@ container. No key byte or password is printed by any probe.
 | `tde_small_xpress` | same | MS_XPRESS | |
 | `tde_small_zstd` | same | ZSTD | |
 | `tde256_full_xpress` | `bak_tde256`, AES_256 | MS_XPRESS | CHECKSUM |
-| `tde256_full_xpress_nock` | same | MS_XPRESS | NO_CHECKSUM |
+| `tde256_full_xpress_nock` | same, DEK under `tde_cert2` (after the rotation) | MS_XPRESS | NO_CHECKSUM |
 | `tde256_full_zstd` | same, DEK under `tde_cert2` (after the rotation) | ZSTD | CHECKSUM |
 | `tde128_full_xpress` | `bak_tde128`, AES_128 | MS_XPRESS | |
 | `tde256_diff_xpress` | `bak_tde256`, DEK under `tde_cert2` | MS_XPRESS | a differential after a change |
@@ -31,8 +31,10 @@ container. No key byte or password is printed by any probe.
   `0xAF` (ZSTD, encrypted, TDE) was not made. It stays refused, and the refusal names the word.
 - **The header keeps the DEK wrapped at 0x214**, in the boot page's form: u32 20, then the TDE
   certificate's SHA-1 thumbprint at 0x218, then u32 384 at 0x22C, then the RSA-wrapped DEK from 0x230. It is
-  the same blob that `FCBFileDEK` holds and it unwraps the same way. This held in 7 of 7 files, and after the
-  rotation it names `tde_cert2`.
+  the same blob that `FCBFileDEK` holds and it unwraps the same way. This held in all eight containers (every
+  file of the table but `tde_small_plain`, which is plain MTF and has no container header; re-checked
+  2026-11-30, review of #670: the draft said 7 of 7), and after the rotation it names `tde_cert2`
+  (`_nock`, `_zstd`, the differential).
   - In `0x2F`, the backup's own encryptor header is at 0x14 too (the 0x7 form: thumbprint at 0x18, the key at
     0x30). The two blobs are independent.
 - **The media label** is a chain block at **0x438**, not 0x1E0, because the DEK's blob takes the space up
@@ -46,7 +48,7 @@ container. No key byte or password is printed by any probe.
   | `[1]` | units of 512 bytes (the output) |
   | `[2:4]` | the compressed length, the decoder's input (0 = 65536) |
   | `[4:20]` | the IV |
-  | `[20:24]` | the payload's length on disk, which is the compressed length rounded up to 16 (checked on every block of the nine files) |
+  | `[20:24]` | the payload's length on disk, which is the compressed length rounded up to 16 (checked on every block of the eight containers, 534 chain blocks and the eight media labels; `tde_small_plain` has none) |
   | `[24:28]` | not named; it differs per block |
 
   - In 0x61 the IV is not random. It is a small counter at `[4:8]`, zero at `[8:12]`, a per-run word at
@@ -121,9 +123,11 @@ container. No key byte or password is printed by any probe.
   likely, but none of CRC-32 / XXH32 over the plaintext or ciphertext was tried. The reader does not check it.
 - **`0xAF`** (ZSTD with `WITH ENCRYPTION` on a TDE database) was not produced. It stays a refusal that
   names the word. If the server makes it, the bits say 0x71 blocks and ZSTD, but that has not been seen.
-- **The overlay of `tde256_diff_xpress` over its full.** This is 085's path: `OpenOverlay`, and the
-  differential's DCM pages through the DEK. It was not run here, because it needs the DuckDB build and the
-  secret. It should be checked with `mssql_backup_scan(…, diff :=)` on the main session's server.
+- **The overlay of `tde256_diff_xpress` over its full** was not run by this probe (085's path: the
+  differential's DCM pages through the DEK; it needs the DuckDB build and the secret). Since read: the spec's
+  § Risks records the `encrypted` matrix on 2019 and 2022 with its differentials, the rotated DEK's included,
+  read over their fulls; in the committed set, `mssql_backup_encryption_blocksize.test` reads an encrypted
+  (not TDE) differential over its full. No TDE differential is committed.
 - **`mssql_backup_info` without a key (D10).** A compressed TDE backup's SSET is inside the DEK's ciphertext,
   so only the container header is in clear: the flags and the DEK's thumbprint. The owner decided on
   2026-11-27 that info shows those fields and NULL for the rest, with a WARNING (spec D10).

@@ -324,7 +324,11 @@ std::vector<Value> ClearRow(const ClearFileHeader &file) {
 		row[ColumnIndex("encryptor_thumbprint")] =
 			Value::BLOB(h.encryptor_thumbprint.data(), h.encryptor_thumbprint.size());
 	}
-	row[ColumnIndex("tde")] = Value::BOOLEAN(h.tde);
+	// An encrypted container stored uncompressed keeps no DEK in its header even for a TDE database (flags 0x5,
+	// measured): whether the database is TDE is in its encrypted data files, so unknown here -- NULL, never false
+	// (review of #670). A compressed one carries the DEK in clear when there is one (E4c), so its false is known.
+	const bool tde_unknown = h.encrypted && !h.tde && h.algorithm == CompressionAlgorithm::None;
+	row[ColumnIndex("tde")] = tde_unknown ? Value(LogicalType::BOOLEAN) : Value::BOOLEAN(h.tde);
 	if (h.tde) {
 		row[ColumnIndex("tde_thumbprint")] = Value::BLOB(h.tde_thumbprint.data(), h.tde_thumbprint.size());
 	}

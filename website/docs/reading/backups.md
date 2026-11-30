@@ -70,7 +70,7 @@ Each of these is refused by name, before any value is returned:
 - **Files of different backups**, or a compressed file mixed with an uncompressed one.
 - **An encrypted or TDE backup whose key no secret holds**, for reading (see
   [Encrypted and TDE backups](#encrypted-and-tde-backups)); `mssql_backup_info` describes it from what it
-  says in clear.
+  says in clear, and a history leaves it out with a WARNING.
 - **A file holding more than one backup set** (appended with `NOINIT`), even with `position = 1`;
   and any `position` other than `1`.
 - **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
@@ -145,10 +145,13 @@ SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'dbo', 'orders');
   password and matched to the certificate. A wrong password or another certificate's key fails at
   `CREATE SECRET`, before any backup is touched. A PFX carries its certificate, so `certificate` may be
   left out.
-- **Chosen per file**: among the `mssql_backup_key` secrets whose scope matches the file's path, those of
-  the longest scope; among them, the one whose certificate is the file's (by its thumbprint). A file none
-  of them holds the key of is refused by name — the thumbprint it needs, the secrets that match its path,
-  and the form of the secret that would read it — never decrypted with a secret of another scope.
+- **Chosen per certificate**: for each certificate a file needs, among the `mssql_backup_key` secrets whose
+  scope matches the file's path and that hold that certificate (by its thumbprint), the one of the longest
+  scope. A file that needs two (a TDE database's backup `WITH ENCRYPTION`) can take each from a secret of
+  its own scope, and a secret holding another certificate never hides one at a shorter scope. A file none of
+  them holds the key of is refused by name — the thumbprint it needs, the secrets that match its path (`N
+  match, none holding it: …`), and the form of the secret that would read it — never decrypted with a secret
+  whose scope does not match.
 - **On every call**: a backup opened before is kept decrypted in DuckDB's cache, and an attached one by its
   catalog, but each statement asks again that a secret of its scope holds the certificate's key, so a
   `DROP SECRET` takes effect at the next statement.
@@ -159,21 +162,33 @@ SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'dbo', 'orders');
 
 Every form measured is read: `WITH ENCRYPTION` under any algorithm, uncompressed or compressed (`MS_XPRESS`,
 `ZSTD`); a TDE database's backup uncompressed (each page decrypted with its database encryption key) or
-compressed; a TDE database's backup `WITH ENCRYPTION` too, under `MS_XPRESS` (two keys: one secret for each
-certificate; the same under `ZSTD` has not been seen and is refused by name); a database encryption key
+compressed; a TDE database's backup `WITH ENCRYPTION` too, under `MS_XPRESS` (two keys: a secret for each
+certificate, at the same scope or each at its own; the same under `ZSTD` has not been seen and is refused by
+name); a database encryption key
 rotated to another certificate (the new certificate's secret reads it). The backup's key is unwrapped with
 RSA-OAEP / SHA-256 (`EncryptorType` `CERTIFICATE_OAEP_256`, SQL Server 2025) or PKCS#1 v1.5 (`CERTIFICATE`,
 2019 and 2022, a TDE database's key too), the latter only under OpenSSL's implicit rejection, so that a crafted
 backup learns nothing from the error. Measured on SQL Server 2019, 2022 and 2025; 2017 is not measured. A TDE
-page is checked against its checksum once decrypted: a page that does not verify (under another key, or damaged)
-is not read, with a WARNING, and the table's other pages are.
+page that carries a checksum is checked against it once decrypted: a page that does not verify (under another
+key, or damaged) is not read, with a WARNING, and the table's other pages are (`fuzzy := 'error'` refuses it);
+a value stored off row on it is NULL, with a WARNING of its own. A page of a database under `PAGE_VERIFY NONE`
+or `TORN_PAGE_DETECTION` has no checksum, so nothing verifies it.
 
 **Without the key**, `mssql_backup_info` still answers, with what the file says in clear: for an encrypted
 or a compressed TDE backup, `compressed`, `compression_algorithm`, `encrypted`, `encryptor_thumbprint`,
 `tde` and `tde_thumbprint`, every other column NULL, and a WARNING in `duckdb_logs` naming the certificate
-whose key would read the rest. An uncompressed TDE backup's headers are not encrypted, so it is described
-whole. Reading its data — `mssql_backup_scan`, `mssql_backup_catalog`, the listings, `ATTACH` — needs the
-key.
+whose key would read the rest. Such a row has `backup_type` NULL, which a row read with its keys never has
+(and its `tde` is the container header's: NULL for a stored, uncompressed backup `WITH ENCRYPTION`, whose
+header names no database encryption key even for a TDE database, so it is not known without the key).
+An uncompressed TDE backup's headers are not encrypted, so it is described whole (`tde` true,
+`compression_algorithm` NULL) whether or not a secret holds its key; the row does not say which. Reading
+its data — `mssql_backup_scan`, `mssql_backup_catalog`, the listings, `ATTACH` — needs the key.
+
+**In a history** (`ATTACH … (history true)`, `mssql_backup_refresh`, `mssql_backup_snapshots` over files, and
+`version :=` / `as_of :=` over files), an encrypted file whose key no secret holds is left out, as a log
+backup is, and named in a WARNING in `duckdb_logs` once per query; the versions are those of the files that
+remain, so their numbers depend on which secrets exist. When no full backup is left because the fulls need a
+key, the error names the first one and its certificate. A refresh after `CREATE SECRET` takes them in.
 
 **A TDE database's log** is encrypted in its backup, and not decrypted yet: such a backup's tables report
 `fuzzy_status = 'unknown'` (read with a WARNING; `fuzzy := 'error'` refuses them), `mssql_backup_info`'s
@@ -644,8 +659,9 @@ else until a version is read. Log backups are left out with a WARNING in `duckdb
 differential whose full is not among the files, a striped backup missing a file, a copy of a file
 beside it (the same backup, read once), and a file, filegroup or partial backup (it is no state of the
 whole database; the WARNING names its files). A backup left out because files of it are missing joins
-the history at the refresh that finds them. Files of two databases (another name and family GUID), a file that is not a
-backup, and one the reader refuses (encrypted, appended sets) refuse the whole `ATTACH`; a database
+the history at the refresh that finds them, and so does an encrypted backup left out for want of its key
+once a secret holds it. Files of two databases (another name and family GUID), a file that is not a
+backup, and one the reader refuses (appended sets) refuse the whole `ATTACH`; a database
 recreated under its name is one history, with `history_break` where it was. A file that changed since
 the `ATTACH` is refused when its version is read, until a refresh reads it again. New backups are
 taken in by `CALL b.refresh()` (`mssql_backup_refresh('b')`): the glob is expanded again and the headers

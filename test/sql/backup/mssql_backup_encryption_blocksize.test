@@ -9,6 +9,15 @@
 
 require mssql
 
+# Without a key (D10): an encrypted container stored uncompressed keeps no DEK in its header, so whether its database
+# is TDE is unknown -- NULL, not false; a compressed one says it in clear (review of #670).
+query III
+SELECT (SELECT tde IS NULL FROM mssql_backup_info('test/data/backup/encryption/blocksize/eb_enc_stored_16k.bak')),
+	(SELECT tde FROM mssql_backup_info('test/data/backup/encryption/blocksize/eb_enc_xpress_64k.bak')),
+	(SELECT tde FROM mssql_backup_info('test/data/backup/encryption/blocksize/eb_tde_enc_64k.bak'));
+----
+true	false	true
+
 statement ok
 CREATE SECRET eb_enc (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
     PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',

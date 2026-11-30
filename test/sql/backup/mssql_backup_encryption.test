@@ -138,7 +138,7 @@ CREATE SECRET enc_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encr
 statement error
 SELECT * FROM mssql_backup_scan('test/data/backup/encryption/tde_sample.bak', 'dbo', 't');
 ----
-1 match: enc_key
+1 match, none holding it: enc_key
 
 statement ok
 CREATE SECRET tde_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
@@ -202,6 +202,51 @@ SELECT count(*), min(name), max(id) FROM mssql_backup_scan('test/data/backup/enc
 2000	row 1	2000
 
 endloop
+
+# D3 per certificate (owner, 2026-11-30, review of #670): each certificate's key comes from the longest scope among
+# the secrets holding it. tde_sample_enc needs two -- the backup's and the DEK's: the backup's from a secret scoped to
+# the file, the DEK's from the directory's.
+statement ok
+CREATE SECRET enc_key_file (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/encryption/tde_sample_enc.bak');
+
+statement ok
+DROP SECRET enc_key;
+
+query I
+SELECT string_agg(v, ',' ORDER BY id) FROM mssql_backup_scan('test/data/backup/encryption/tde_sample_enc.bak', 'dbo', 't', fuzzy := 'ignore');
+----
+one,two,three
+
+# A longer scope holding another certificate hides nothing: tde_sample's DEK still comes from the directory's secret.
+statement ok
+CREATE SECRET enc_on_tde (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/encryption/tde_sample.bak');
+
+query I
+SELECT string_agg(v, ',' ORDER BY id) FROM mssql_backup_scan('test/data/backup/encryption/tde_sample.bak', 'dbo', 't', fuzzy := 'ignore');
+----
+one,two,three
+
+# With no secret holding the backup's certificate for its path, the refusal names those that match and hold another
+# (the two scoped to other files match nothing here).
+statement error
+SELECT * FROM mssql_backup_scan('test/data/backup/encryption/enc_sample.bak', 'dbo', 't');
+----
+1 match, none holding it: tde_key
+
+statement ok
+DROP SECRET enc_key_file;
+
+statement ok
+DROP SECRET enc_on_tde;
+
+statement ok
+CREATE SECRET enc_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/encryption/');
 
 # The catalog: ATTACH reads the same.
 statement ok
