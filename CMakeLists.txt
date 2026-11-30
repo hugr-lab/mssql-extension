@@ -14,7 +14,12 @@ project(${TARGET_NAME})
 # Note: Do NOT set CMAKE_CXX_STANDARD here - DuckDB's build system handles this.
 # Using CACHE FORCE would override DuckDB's settings and cause ODR issues.
 
-include_directories(src/include src/include/tds/tls src/include/catalog src/include/table_scan src/include/dml src/include/dml/insert src/include/dml/update src/include/dml/delete src/include/copy src/include/azure)
+# duckdb-ext-common (a submodule): its contracts directory alone on the include path, not the repository's root
+# (review of #692); a clone without the submodule fails here, by name, not at a missing header.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/duckdb-ext-common/contracts/secret_compute.hpp)
+  message(FATAL_ERROR "duckdb-ext-common is not checked out: git submodule update --init duckdb-ext-common")
+endif()
+include_directories(src/include src/include/tds/tls src/include/catalog src/include/table_scan src/include/dml src/include/dml/insert src/include/dml/update src/include/dml/delete src/include/copy src/include/azure duckdb-ext-common/contracts)
 
 # Get DuckDB commit hash for version tracking
 execute_process(

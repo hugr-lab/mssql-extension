@@ -402,6 +402,80 @@ Rules:
   non-ASCII password fallback (§ Security); `encryptor_type` (dropped from the surface). The committed samples
   are made (task 9).
 
+## Follow-up: keys a secret's storage computes (2026-11-28)
+
+The owner's rules, 2026-11-28:
+- The private key of a certificate may stay in a secrets service; the backup's key is unwrapped there.
+- mssql talks only to DuckDB's secret manager and knows nothing of the service.
+
+The contract is store-neutral: duckdb-ext-common spec 020, `contracts/secret_compute.hpp`. Its first provider is
+tresor (tresor spec 048 / tresor-server).
+
+- **D11 -- a computed secret.**
+  - A `mssql_backup_key` whose `private_key` is the storage's reference to the key, `'mint+unwrap://…'` (owner,
+    2026-11-28: a value is computed when it references an operation, `mint+<operation>://`, and the consumer asks
+    for the one it expects; duckdb-ext-common's `secret_compute::IsComputed(value, "unwrap")`; there is no `unwrap`
+    param), and its certificates, with no password. Mode B's `private_key` is the key itself.
+  - A service's secret covers a key's versions: `thumbprints` / `certificates` lists, so rotation needs nothing
+    from the client. A service lists them with no params (owner, 2026-11-28); D3 fetches them by name, scope by
+    scope from the longest and in the listing's order within one, until one holds the backup's thumbprint (D3 per
+    certificate, 2026-11-30: a longer scope holding another key does not stop the search).
+  - An asymmetric key in an EKM provider (`SERVER ASYMMETRIC KEY`, SQL Server Connector for Azure Key Vault;
+    measured on SQL Server 2022 CU25): the header holds the key's thumbprint where a certificate's would be, equal
+    to `sys.asymmetric_keys.thumbprint` and not derivable from the public key; the wrap is RSA-OAEP with SHA-1 and
+    the same PLAINTEXTKEYBLOB. Its secret holds `thumbprints` alone (as given, 40 hex digits) and its
+    `mint+unwrap://azkv/…` reference: the key never leaves the vault.
+  - D3 takes, among the longest matching scope, the first secret (in the listing's order) whose thumbprints hold
+    the backup's certificate. A service lists no params (owner, 2026-11-28), so each candidate is fetched by name
+    until one holds it.
+- **D12 -- the call.**
+  - `SecretCompute::Compute` with the chosen entry's storage, the secret's name, param `private_key`, the wrapped
+    blob as stored, and `context["thumbprint"]` from the backup's header.
+  - One call per wrapped key: the backup's key and a TDE DEK separately.
+  - The answer is the PLAINTEXTKEYBLOB, read as D7 reads a local unwrap.
+  - It fails closed. With no contract, no provider, or an error, the read is refused by name, never answered by
+    another secret.
+- **D13 -- caching (owner, 2026-11-28: no TTL).**
+  - An unwrapped key lives as long as the opened backup holds it: an ATTACH, or the opened-file cache's entry.
+  - Every statement still asks that the secret is listed (D4, RequireKeysHeld): selection by the descriptors, a
+    service's fetched by name once a statement whatever the families and keys (review of #692; their certificates
+    only kept, never their material). The key is reused under the secret that unwrapped it while it is among the
+    holders of the scope D3 takes; one no longer selected (renamed, moved, outranked) makes an entry opened over
+    files a miss -- opened again through the secret selected now -- and an attached backup refuse by name
+    (review of #692).
+  - A fetch passes a secret over only when the caller may not have it (a denial, or a storage that does not serve
+    it); any other failure fails the statement, never letting D3 take another secret (review of #692).
+  - A service's refusal of the wrapped key and an answer that is no key blob are one message, without the service's
+    words: told apart they are a padding oracle where the service decrypts PKCS#1 v1.5 without implicit rejection
+    (review of #692). A provider doing v1.5 must use implicit rejection, or check the PLAINTEXTKEYBLOB's shape before
+    it answers.
+  - So a revoked grant stops the next statement once the storage's listing no longer shows the secret. tresor
+    caches its listing for 30 s. Nothing else re-asks the service.
+  - The check is the caller's own: the secret manager's listing in the statement's context, which tresor answers
+    with that caller's view (an acl session's grants, else the node's). D3 reads the matching secrets by name, longest scope first
+    (owner, 2026-11-28: a service lists no public params; a caller who may fetch a secret may see it) and selects
+    by the certificates they hold, which come only with `use`. So a caller who sees the thumbprint could have computed the key, and
+    reusing it grants nothing new.
+  - What remains is accepted by the owner (2026-11-28, no bound): a revocation is seen within the listing's
+    30 s, and not at all while the service is unreachable. tresor keeps its last listing then, and an opened
+    backup keeps reading with its key; a backup not yet opened cannot be.
+- **Created only in an external storage (review).** `CREATE SECRET … IN <storage>` with `private_key` the storage's
+  reference (stored as given: tresor writes `mint+unwrap://key/<name>`) and `certificates` / `certificate`; in
+  DuckDB's memory / local_file storage it is refused, since nothing there unwraps it. A kept key is reused only
+  under the secret that unwrapped it (its storage and name, checked by D4 in the caller's view), or under a local
+  secret holding the key itself (D2): a secret that merely lists the thumbprint never reuses one.
+- **Known costs, not changed:** a history read (`history true`, `mssql_backup_refresh`, `mssql_backup_snapshots`)
+  unwraps every new encrypted file's key to read its header, through the service for a computed secret; a refusal
+  of the service's (DENIED, UNAVAILABLE) fails `mssql_backup_info` rather than falling back to the clear header
+  (D10's fallback covers a missing secret only).
+- **D14 -- the type's own class.**
+  - `BackupKeySecret`, with its deserializer, so a storage that builds served secrets through it hands mssql an
+    object of its own image.
+  - A secret another image built is read through serialization into that class, the buffer wiped, never cast to
+    a class of another image (ext-common R2).
+  - Material, when a chosen secret is listed without it, comes from its own storage:
+    `GetSecretByName(name, storage)`.
+
 ## Testing and acceptance
 
 Fixtures:

@@ -133,7 +133,7 @@ The key reaches the reader only through a DuckDB secret of the type `mssql_backu
 CREATE SECRET backup_key (
     TYPE mssql_backup_key,
     CERTIFICATE '/keys/backup_cert.cer',
-    PRIVATE_KEY '/keys/backup_cert.pvk',  -- a PVK; or a PFX (.pfx, PKCS#12) or a PEM private key
+    PRIVATE_KEY '/keys/backup_cert.pvk',  -- a PVK; or a PFX (PKCS#12), a PEM, or a PKCS#8 DER private key
     PASSWORD '…',
     SCOPE '/backups/'                       -- the backups it is for: a path or URL prefix (end it with /)
 );
@@ -159,6 +159,42 @@ SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'dbo', 'orders');
   `/backups_old/`); a relative path and an absolute one are different prefixes.
 - The password and the key are redacted in `duckdb_secrets()`; the thumbprint is shown. A `PERSISTENT`
   secret keeps them on disk, unencrypted, as DuckDB stores every persistent secret.
+
+### Keys kept in a secrets service
+
+A secret can live in a secrets service's storage instead (`CREATE SECRET … IN corp`), so that no certificate or
+key file sits beside DuckDB. [tresor](https://hugr-lab.com/docs/tresor/) serves such storages. Two forms, chosen
+by what the secret holds:
+
+- **The service unwraps the key** (the key never reaches DuckDB). The secret holds the certificates (one per
+  version of the key: `certificate`, or `certificates` as a list of base64 DER) and, as its `PRIVATE_KEY`, the
+  service's reference to the key, `'mint+unwrap://…'`. For each backup the reader sends the service the backup's wrapped
+  key and the certificate's thumbprint, and gets the unwrapped key back. A secret whose private key is a reference is refused in
+  DuckDB's own storages (memory, local file): only a service can compute it.
+- **A key in an EKM provider** (`BACKUP … WITH ENCRYPTION (… SERVER ASYMMETRIC KEY = k)`, or a TDE key encrypted
+  by one, with SQL Server Connector for Azure Key Vault) is read the first way, its key never leaving the vault.
+  It has no certificate: its secret holds `THUMBPRINTS ['<the key's thumbprint>']`, as
+  `SELECT name, thumbprint FROM sys.asymmetric_keys` gives it, and the service's reference to the vault key.
+- **The service delivers the key** and the reader unwraps it itself. The service keeps the certificate and its
+  private key in a store of its own (sealed there: a key a vault or KMS holds non-exportable can be used only the
+  first way), and serves them as the secret's `certificate`,
+  `private_key` (a PVK, PFX, PEM or PKCS#8 DER container, base64) and `password`. The key then reaches DuckDB's
+  memory while the backup is opened, and the secret is read from the service once a statement while its reads ask
+  for it. It is checked against the secret's certificate for the backup, so a key that is
+  not that certificate's, or one served without its certificate, is refused by name.
+
+The reader chooses as for any secret: among the secrets whose scope matches the path and that hold the backup's
+certificate, the one of the longest scope. A service's listing names its secrets without their params, so its
+secrets are read from it by name and judged by the certificates they hold (a caller who may read a secret may see
+it): scope by scope from the longest, and none once one holding the certificate is found.
+- **Kept while open.** The unwrapped key is kept while the backup is open (attached, or in the opened-file
+  cache). Every statement asks again that its secret is still listed, so a revoked grant stops the next
+  statement once the service's listing no longer shows it.
+- **One request per key.** A backup asks once for each key it needs: the backup's key, and a TDE database's
+  key when it has one. The families of a striped set, which carry the same wrapped key, ask once together.
+- **Which backups a service can serve** depends on the key's source. A SQL Server 2019 or 2022 backup is wrapped
+  under PKCS#1 v1.5 (2017 is not measured, and is expected to be the same) and a 2025 backup under RSA-OAEP, and a source that decrypts only one of the two serves
+  only those backups. The service's documentation says which.
 
 Every form measured is read: `WITH ENCRYPTION` under any algorithm, uncompressed or compressed (`MS_XPRESS`,
 `ZSTD`); a TDE database's backup uncompressed (each page decrypted with its database encryption key) or
@@ -196,7 +232,8 @@ key, the error names the first one and its certificate. A refresh after `CREATE 
 
 A PFX protected by RC2 / RC4 (an old Windows export) is refused at `CREATE SECRET`: export it again with AES
 (`openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC`). A backup encrypted by an asymmetric key
-held in an EKM provider has no exportable key, so no secret reads it.
+held in an EKM provider has no exportable key: only a secrets service that reaches the provider's vault reads it
+(see *Keys kept in a secrets service*).
 
 ## Tables and views
 

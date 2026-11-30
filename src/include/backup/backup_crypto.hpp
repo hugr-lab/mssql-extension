@@ -98,6 +98,12 @@ const char *KeyAlgorithmName(KeyAlgorithm algorithm);
 struct ContentKey {
 	KeyAlgorithm algorithm = KeyAlgorithm::Aes256;
 	SecretBytes key;
+	//! Spec 087 D13: the secret that unwrapped it (its storage and name), and whether that secret's storage
+	//! computed it -- what a later statement may reuse it under (RequireBackupKeySecret). Empty for a key no
+	//! secret gave (a test's).
+	std::string origin_storage;
+	std::string origin_name;
+	bool computed = false;
 	//! The cipher's block: 16 for AES, 8 for 3DES.
 	size_t BlockSize() const {
 		return algorithm == KeyAlgorithm::TripleDes ? 8 : 16;
@@ -140,9 +146,10 @@ struct Certificate {
 Certificate ReadCertificate(const std::vector<uint8_t> &bytes, const std::string &what);
 
 //! A private key from its container: a Microsoft PVK (magic 0xB0B5F11E; encrypted with RC4 under
-//! SHA1(salt || password)[:16], E4§2; or not encrypted), a PFX / PKCS#12, or a PEM (PKCS#8, encrypted or
-//! not). `password` may be empty for an unencrypted one. Throws a FormatError naming `what` and why (never
-//! the password). A PFX also gives its certificate into `pfx_certificate` when that is not null.
+//! SHA1(salt || password)[:16], E4§2; or not encrypted), a PFX / PKCS#12, a PEM (PKCS#8, encrypted or
+//! not, or PKCS#1), or a bare PKCS#8 DER (encrypted or not: a key a secrets service keeps normalised so and
+//! delivers). An RSA key only. `password` may be empty for an unencrypted one. Throws a FormatError naming `what` and
+//! why (never the password). A PFX also gives its certificate into `pfx_certificate` when that is not null.
 PrivateKey ReadPrivateKey(const std::vector<uint8_t> &bytes, const std::string &password, const std::string &what,
 						  std::vector<uint8_t> *pfx_certificate = nullptr);
 
