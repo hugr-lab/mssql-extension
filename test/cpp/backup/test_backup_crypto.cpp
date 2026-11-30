@@ -112,6 +112,16 @@ int main() {
 		PrivateKey tde_key = ReadPrivateKey(Load(dir + "/sample_tde_cert.pvk"), password, "sample_tde_cert.pvk");
 		Check(enc_key.Matches(enc_cert.der) && tde_key.Matches(tde_cert.der) && !enc_key.Matches(tde_cert.der),
 			  "the samples' PVKs open and match their certificates");
+		// A bare PKCS#8 DER (tresor-server keeps a key normalised so and may deliver it so): encrypted under the
+		// samples' password, and plain; a DER that is no PKCS#12 is read as PKCS#8, an RSA key only.
+		PrivateKey p8 = ReadPrivateKey(Load(dir + "/sample_enc_cert.p8"), password, "sample_enc_cert.p8");
+		PrivateKey p8_plain = ReadPrivateKey(Load(dir + "/sample_enc_cert_plain.p8"), "", "sample_enc_cert_plain.p8");
+		Check(p8.Matches(enc_cert.der) && p8_plain.Matches(enc_cert.der),
+			  "a PKCS#8 DER key opens, encrypted and plain, and matches its certificate");
+		Check(ErrorOf([&]() {
+				  ReadPrivateKey(Load(dir + "/sample_enc_cert.p8"), password + "x", "x");
+			  }).find("wrong password") != std::string::npos,
+			  "an encrypted PKCS#8 DER under a wrong password is named");
 		const BlockDecoder xpress = [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
 			XpressHuffmanDecode(in, in_size, out, out_size);
 		};

@@ -1,0 +1,576 @@
+// Spec 087 D11-D14: a backup read through a `mssql_backup_key` whose storage computes the unwrap
+// (duckdb-ext-common's secret_compute, spec 020; tresor spec 048 its first provider). A test secret storage stands for
+// a tresor service as tresor serves one: its listing carries no params (the owner's call of 2026-11-28: no public
+// params), a secret by name its material -- its certificates, `private_key` its reference (mint+unwrap://…) --, each
+// as a class of the test's own (so mssql reads them through serialization, never a cast). A test provider registered
+// for it unwraps with the committed sample's test-only PVK (through mssql's own crypto), rebuilds the PLAINTEXTKEYBLOB,
+// and records every request. No SQL Server.
+//
+// Checked: a secret written IN the service (its reference in `private_key`, a certificate by path, a `certificates`
+// list);
+// each request's storage, secret, param, input (the wrapped blob as stored) and context["thumbprint"]; the backup
+// read; the key kept while the opened backup lives (a second statement asks nothing, D13); the TDE DEK and the backup
+// key asked separately; an uncompressed TDE backup; a local secret with a reference refused at CREATE; a secret of
+// another storage listing the same public thumbprint never reusing the kept key (D13, review); DENIED / UNAVAILABLE /
+// INVALID_INPUT worded; a dropped secret refused (D4); a storage with no provider refused by name.
+
+#include "backup/backup_bytes.hpp"
+#include "backup/backup_container.hpp"
+#include "backup/backup_crypto.hpp"
+#include "backup/backup_key_secret.hpp"
+#include "contracts/secret_compute.hpp"
+#include "duckdb.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/secret/secret_storage.hpp"
+#include "duckdb/storage/object_cache.hpp"
+#include "mssql_extension.hpp"
+
+#include <atomic>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using namespace duckdb;
+using namespace duckdb::secret_compute;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const std::string &what) {
+	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
+	if (!ok) {
+		failures++;
+	}
+}
+
+const std::string DIR = "test/data/backup/encryption/";
+
+std::vector<uint8_t> File(const std::string &path) {
+	std::ifstream in(path, std::ios::binary);
+	return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::string Password() {
+	std::ifstream in(DIR + "pvk_password");
+	std::string line;
+	std::getline(in, line);
+	return line;
+}
+
+std::string ThumbprintOf(const std::string &cer) {
+	return mssql::backup::ThumbprintHex(mssql::backup::ReadCertificate(File(DIR + cer), cer).thumbprint);
+}
+
+//! A class of this image, standing for another extension's (tresor's) secret class.
+class ServedSecret : public KeyValueSecret {
+public:
+	using KeyValueSecret::KeyValueSecret;
+	unique_ptr<const BaseSecret> Clone() const override {
+		return make_uniq<ServedSecret>(*this);
+	}
+};
+
+//! A storage served as tresor serves one (spec 048, 050): what a CREATE SECRET … IN it stores is kept whole; its
+//! listing has no params, a lookup by name the material (counted per name) as written.
+class ServiceStorage : public SecretStorage {
+public:
+	//! `delivers`: mode B of the tresor plan -- the service keeps the certificate and its key and hands the secret's
+	//! material back as its params (mssql unwraps locally), never a reference.
+	ServiceStorage(const string &name, int64_t tie_break, bool delivers_ = false)
+		: SecretStorage(name, tie_break), delivers(delivers_) {
+		persistent = true;
+	}
+	//! A test's own change to a stored secret's param: a key the service keeps that is not its certificate's.
+	void Tamper(const string &name, const string &key, const Value &value) {
+		std::lock_guard<std::mutex> guard(lock);
+		auto copy = stored[name]->Clone();
+		auto *kv = const_cast<KeyValueSecret *>(&copy->Cast<KeyValueSecret>());
+		kv->secret_map[Identifier(key)] = value;
+		stored[name] = std::move(copy);
+	}
+
+	unique_ptr<SecretEntry> StoreSecret(unique_ptr<const BaseSecret> secret, OnCreateConflict,
+										optional_ptr<CatalogTransaction>) override {
+		std::lock_guard<std::mutex> guard(lock);
+		const string name = secret->GetName().GetIdentifierName();
+		stored[name] = secret->Clone();
+		return Entry(Served(*stored[name], false));
+	}
+	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction>) override {
+		std::lock_guard<std::mutex> guard(lock);
+		vector<SecretEntry> out;
+		for (auto &kv : stored) {
+			out.push_back(*Entry(Served(*kv.second, false)));
+		}
+		return out;
+	}
+	void DropSecretByName(const Identifier &name, OnEntryNotFound, optional_ptr<CatalogTransaction>) override {
+		std::lock_guard<std::mutex> guard(lock);
+		stored.erase(name.GetIdentifierName());
+	}
+	SecretMatch LookupSecret(const string &, const string &, optional_ptr<CatalogTransaction>) override {
+		return SecretMatch();
+	}
+	unique_ptr<SecretEntry> GetSecretByName(const string &name, optional_ptr<CatalogTransaction>) override {
+		std::lock_guard<std::mutex> guard(lock);
+		auto it = stored.find(name);
+		fetched[name]++;
+		return it == stored.end() ? nullptr : Entry(Served(*it->second, true));
+	}
+	int Fetched(const string &name) {
+		std::lock_guard<std::mutex> guard(lock);
+		return fetched[name];
+	}
+
+private:
+	std::map<string, int> fetched;
+	bool delivers = false;
+	std::mutex lock;
+	std::map<string, unique_ptr<const BaseSecret>> stored;
+
+	unique_ptr<SecretEntry> Entry(unique_ptr<const BaseSecret> secret) {
+		auto entry = make_uniq<SecretEntry>(std::move(secret));
+		entry->storage_mode = storage_name;
+		entry->persist_type = SecretPersistType::PERSISTENT;
+		return entry;
+	}
+	//! The listing's descriptor (no params) or the material (as written), as a class of this image.
+	unique_ptr<const BaseSecret> Served(const BaseSecret &secret, bool material) const {
+		const auto &kv = secret.Cast<KeyValueSecret>();
+		auto out = make_uniq<ServedSecret>(secret.GetScope(), secret.GetType(), secret.GetProvider(), secret.GetName());
+		Value v;
+		if (material && delivers) {
+			// The delivered material whole, its thumbprints with it.
+			for (const char *param :
+				 {"thumbprints", "thumbprint", "certificate", "certificates", "private_key", "password"}) {
+				if (kv.TryGetValue(param, v)) {
+					out->secret_map[param] = v;
+				}
+			}
+			out->redact_keys.insert("private_key");
+			out->redact_keys.insert("password");
+		} else if (material) {
+			// The certificates alone, no thumbprint: mssql chooses by the certificates' own.
+			for (const char *param : {"certificate", "certificates"}) {
+				if (kv.TryGetValue(param, v)) {
+					out->secret_map[param] = v;
+				}
+			}
+			if (kv.TryGetValue("private_key", v)) {
+				out->secret_map["private_key"] = v;	 // the reference as written: its mint+unwrap:// computes
+			}
+			Value certs;
+			if (!kv.TryGetValue("certificates", certs) || ListValue::GetChildren(certs).empty()) {
+				if (kv.TryGetValue("thumbprints", v)) {
+					out->secret_map["thumbprints"] = v;	 // an EKM key's: no certificate to derive it from
+				}
+			}
+		}
+		return std::move(out);
+	}
+};
+
+enum class Mode { Unwrap, Deny, Unavailable, Invalid };
+
+//! The service: unwraps with the sample certificates' test-only keys, by the request's thumbprint.
+class TestProvider : public SecretComputeProvider {
+public:
+	std::mutex lock;
+	std::vector<ComputeRequest> seen;
+	std::atomic<int> calls{0};
+	Mode mode = Mode::Unwrap;
+
+	bool Compute(ClientContext &, const ComputeRequest &request, ComputedValue &out,
+				 ComputeError &error) noexcept override {
+		calls++;
+		{
+			std::lock_guard<std::mutex> guard(lock);
+			seen.push_back(request);
+		}
+		if (mode == Mode::Deny) {
+			error.Set(ComputeErrorKind::DENIED, "no use grant on it");
+			return false;
+		}
+		if (mode == Mode::Unavailable) {
+			error.Set(ComputeErrorKind::UNAVAILABLE, "the service is down");
+			return false;
+		}
+		if (mode == Mode::Invalid) {
+			error.Set(ComputeErrorKind::INVALID_INPUT, "the input does not compute");
+			return false;
+		}
+		try {
+			auto it = request.context.find("thumbprint");
+			const std::string cert = it == request.context.end()						 ? ""
+									 : it->second == ThumbprintOf("sample_enc_cert.cer") ? "sample_enc_cert"
+									 : it->second == ThumbprintOf("sample_tde_cert.cer") ? "sample_tde_cert"
+																						 : "";
+			if (cert.empty()) {
+				error.Set(ComputeErrorKind::INVALID_INPUT, "the input does not compute");
+				return false;
+			}
+			auto key = mssql::backup::ReadPrivateKey(File(DIR + cert + ".pvk"), Password(), cert);
+			auto content = mssql::backup::UnwrapContentKey(key, reinterpret_cast<const uint8_t *>(request.input.data()),
+														   request.input.size(), cert);
+			// The PLAINTEXTKEYBLOB the service answers: bType 8, version 2, aiKeyAlg, the length, the key, zeros to 44.
+			const uint32_t alg = content.algorithm == mssql::backup::KeyAlgorithm::Aes128	? 0x660E
+								 : content.algorithm == mssql::backup::KeyAlgorithm::Aes192 ? 0x660F
+								 : content.algorithm == mssql::backup::KeyAlgorithm::Aes256 ? 0x6610
+																							: 0x6603;
+			uint8_t blob[44] = {8, 2, 0, 0};
+			std::memcpy(blob + 4, &alg, 4);
+			const uint32_t n = static_cast<uint32_t>(content.key.size());
+			std::memcpy(blob + 8, &n, 4);
+			std::memcpy(blob + 12, content.key.data(), n);
+			const bool set = out.Set(blob, sizeof(blob));
+			mssql::backup::Wipe(blob, sizeof(blob));
+			return set;
+		} catch (...) {
+			error.Set(ComputeErrorKind::FAILED, "the test provider failed");
+			return false;
+		}
+	}
+};
+
+std::string ErrorOf(Connection &conn, const std::string &sql) {
+	auto result = conn.Query(sql);
+	return result->HasError() ? result->GetError() : std::string();
+}
+
+bool Ok(Connection &conn, const std::string &sql) {
+	const std::string error = ErrorOf(conn, sql);
+	if (!error.empty()) {
+		std::cout << "    " << error << std::endl;
+	}
+	return error.empty();
+}
+
+std::string Count(Connection &conn, const std::string &sql) {
+	auto result = conn.Query(sql);
+	if (result->HasError()) {
+		return "error: " + result->GetError();
+	}
+	auto chunk = result->Fetch();
+	return chunk && chunk->size() ? chunk->GetValue(0, 0).ToString() : std::string("(no row)");
+}
+
+//! The two secrets, as an admin writes them through a service: the storage's reference in `private_key`, the backup
+//! key's certificate by path, the TDE certificate as a `certificates` list (base64 DER).
+std::string Secrets() {
+	const auto der = File(DIR + "sample_tde_cert.cer");
+	const std::string b64 =
+		Blob::ToBase64(string_t(reinterpret_cast<const char *>(der.data()), static_cast<uint32_t>(der.size())));
+	return "CREATE PERSISTENT SECRET ck_enc IN testsvc (TYPE mssql_backup_key, CERTIFICATE "
+		   "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', SCOPE "
+		   "'test/data/backup/encryption/');"
+		   "CREATE PERSISTENT SECRET ck_tde IN testsvc (TYPE mssql_backup_key, CERTIFICATES ['" +
+		   b64 + "'], PRIVATE_KEY 'mint+unwrap://key/tde', SCOPE 'test/data/backup/encryption/');";
+}
+
+const char *ENC_SCAN =
+	"SELECT count(*) FROM mssql_backup_scan('test/data/backup/encryption/enc_sample.bak', 'dbo', 't')";
+
+//! The delivering and the computing storage of the last Instance() (the secret manager keeps its storages private).
+ServiceStorage *delivering = nullptr;
+ServiceStorage *computing = nullptr;
+
+//! A DuckDB with mssql and the test storages (testsvc, othersvc, deliversvc), loaded before the secret manager is
+//! used.
+unique_ptr<DuckDB> Instance() {
+	auto db = make_uniq<DuckDB>(nullptr);
+	db->LoadStaticExtension<MssqlExtension>();
+	auto &manager = SecretManager::Get(*db->instance);
+	auto service = make_uniq<ServiceStorage>("testsvc", 30);
+	computing = service.get();
+	manager.LoadSecretStorage(std::move(service));
+	manager.LoadSecretStorage(make_uniq<ServiceStorage>("othersvc", 31));
+	auto storage = make_uniq<ServiceStorage>("deliversvc", 32, true);
+	delivering = storage.get();
+	manager.LoadSecretStorage(std::move(storage));
+	return db;
+}
+
+//! The test provider, for testsvc only (othersvc computes nothing).
+shared_ptr<TestProvider> Provided(DuckDB &db) {
+	std::string why;
+	auto registry = SecretCompute::Reach(db.instance->GetObjectCache(), why);
+	auto provider = make_shared_ptr<TestProvider>();
+	Check(registry && registry->Provide("testsvc", provider), "the test provider registered for storage 'testsvc'");
+	return provider;
+}
+
+}  // namespace
+
+int main() {
+	const std::string enc_tp = ThumbprintOf("sample_enc_cert.cer");
+	const std::string tde_tp = ThumbprintOf("sample_tde_cert.cer");
+
+	std::cout << "[1] a backup read through a computed key" << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Check(Ok(conn, Secrets()), "two secrets written IN the service: a reference, no private key, no password");
+		const std::string first = Count(conn, ENC_SCAN);
+		Check(first != "0" && first.rfind("error", 0) != 0 && first != "(no row)",
+			  "enc_sample read through its storage's unwrap: " + first);
+		Check(provider->calls == 1, "one request for the backup's key");
+		Check(computing->Fetched("ck_enc") >= 1 && computing->Fetched("ck_tde") == 0,
+			  "two secrets of one scope, listed with no params: fetched by name in order, none after the first "
+			  "holding the backup's certificate");
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			const auto &r = provider->seen.front();
+			auto it = r.context.find("thumbprint");
+			Check(r.storage == "testsvc" && r.secret == "ck_enc" && r.param == "private_key" && r.operation == "unwrap",
+				  "routed to storage 'testsvc', secret ck_enc, param private_key, operation unwrap: chosen by the "
+				  "certificates of "
+				  "its material, fetched by name, and its reference read from it");
+			Check(r.input.size() == 384, "input: the wrapped blob as stored (384 bytes, RSA 3072)");
+			Check(it != r.context.end() && it->second == enc_tp, "context thumbprint: the backup's certificate");
+		}
+		Check(Count(conn, ENC_SCAN) == first && provider->calls == 1,
+			  "a second statement reads with the key kept (D13): no second request");
+
+		std::cout << "[2] a TDE backup encrypted too: its DEK and its key asked separately" << std::endl;
+		const std::string tde =
+			Count(conn,
+				  "SELECT count(*) FROM mssql_backup_scan('test/data/backup/encryption/tde_sample_enc.bak', "
+				  "'dbo', 't', fuzzy := 'ignore')");
+		Check(tde != "0" && tde.rfind("error", 0) != 0, "tde_sample_enc read: " + tde);
+		Check(computing->Fetched("ck_tde") >= 1, "the DEK's secret fetched by name too, the same scope's");
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			bool enc = false, dek = false;
+			for (size_t i = 1; i < provider->seen.size(); i++) {
+				auto it = provider->seen[i].context.find("thumbprint");
+				enc = enc || (it != provider->seen[i].context.end() && it->second == enc_tp &&
+							  provider->seen[i].secret == "ck_enc");
+				dek = dek || (it != provider->seen[i].context.end() && it->second == tde_tp &&
+							  provider->seen[i].secret == "ck_tde");
+			}
+			Check(enc && dek,
+				  "one request with the backup key's certificate (ck_enc), one with the DEK's (ck_tde, "
+				  "its certificate given as a certificates list)");
+		}
+		const int before = provider->calls;
+		const std::string plain_tde =
+			Count(conn,
+				  "SELECT count(*) FROM mssql_backup_scan('test/data/backup/encryption/tde_sample.bak', 'dbo', "
+				  "'t', fuzzy := 'ignore')");
+		Check(plain_tde != "0" && plain_tde.rfind("error", 0) != 0 && provider->calls == before + 1,
+			  "an uncompressed TDE backup (its DEK from its SFIN, before the index): one request, read: " + plain_tde);
+
+		std::cout << "[2b] D13 (review): a kept key is reused only under the secret that unwrapped it" << std::endl;
+		Check(ErrorOf(conn,
+					  "CREATE SECRET fake (TYPE mssql_backup_key, CERTIFICATE "
+					  "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/x', SCOPE "
+					  "'test/data/backup/encryption/enc_sample.bak')")
+					  .find("create the secret IN that service's storage") != std::string::npos,
+			  "a local secret whose private_key is a reference: refused at CREATE (nothing in DuckDB's own storage "
+			  "unwraps)");
+		Check(Ok(conn,
+				 "CREATE PERSISTENT SECRET lookalike IN othersvc (TYPE mssql_backup_key, CERTIFICATE "
+				 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', SCOPE "
+				 "'test/data/backup/encryption/enc_sample.bak')"),
+			  "a secret of another storage listing the same public thumbprint, at a longer scope");
+		Check(ErrorOf(conn, ENC_SCAN)
+					  .find("its key was unwrapped by the mssql_backup_key secret ck_enc of storage "
+							"testsvc, which the path no longer selects") != std::string::npos,
+			  "the kept key not reused under it: refused by name");
+		Check(Ok(conn, "DROP PERSISTENT SECRET lookalike FROM othersvc"), "the lookalike dropped");
+		Check(Count(conn, ENC_SCAN) == first, "read again under ck_enc");
+
+		std::cout << "[3] D4: a dropped secret refused, the key kept" << std::endl;
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_enc FROM testsvc"), "DROP SECRET ck_enc");
+		Check(ErrorOf(conn, ENC_SCAN).find("no mssql_backup_key secret whose scope matches the path holds its key") !=
+				  std::string::npos,
+			  "the next statement refused, by name");
+	}
+
+	std::cout << "[4] the provider's errors, worded by mssql" << std::endl;
+	for (auto mode : {Mode::Deny, Mode::Unavailable, Mode::Invalid}) {
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		provider->mode = mode;
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		const char *want = mode == Mode::Deny ? "its storage refused to compute the key: no use grant on it"
+						   : mode == Mode::Unavailable
+							   ? "its storage cannot compute the key now: the service is down"
+							   : "its storage did not compute the key: the input does not compute";
+		Check(error.find(want) != std::string::npos &&
+				  error.find("secret ck_enc of storage testsvc") != std::string::npos,
+			  std::string("refused: ") + want);
+	}
+
+	std::cout << "[5] a storage with no provider: refused by name" << std::endl;
+	{
+		auto instance = Instance();
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		Check(ErrorOf(conn, ENC_SCAN).find("its storage computes no key for it") != std::string::npos,
+			  "a storage that computes nothing: refused, never another secret");
+	}
+
+	std::cout << "[5b] EKM: an asymmetric key's thumbprint alone; a shorter scope never fetched; mint+ required"
+			  << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Check(ErrorOf(conn,
+					  "CREATE PERSISTENT SECRET noprefix IN testsvc (TYPE mssql_backup_key, CERTIFICATE "
+					  "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+login://key/enc', SCOPE "
+					  "'test/data/backup/encryption/')")
+					  .find("references another operation than mint+unwrap://") != std::string::npos,
+			  "a private_key referencing another operation (mint+login://): refused at CREATE");
+		Check(ErrorOf(conn,
+					  "CREATE PERSISTENT SECRET withpw IN testsvc (TYPE mssql_backup_key, CERTIFICATE "
+					  "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', "
+					  "PASSWORD 'x', SCOPE 'test/data/backup/encryption/')")
+					  .find("takes no private_key_data or password") != std::string::npos,
+			  "a password beside a reference: refused at CREATE");
+		Check(ErrorOf(conn,
+					  "CREATE PERSISTENT SECRET badtp IN testsvc (TYPE mssql_backup_key, THUMBPRINTS ['xyz'], "
+					  "PRIVATE_KEY 'mint+unwrap://azkv/v/k', SCOPE 'test/data/backup/encryption/')")
+					  .find("not a thumbprint") != std::string::npos,
+			  "a thumbprint that is not 40 hex digits: refused at CREATE");
+		Check(Ok(conn, "CREATE PERSISTENT SECRET ekm IN testsvc (TYPE mssql_backup_key, THUMBPRINTS ['" + enc_tp +
+						   "'], PRIVATE_KEY 'mint+unwrap://azkv/vault/key', SCOPE 'test/data/backup/encryption/')"),
+			  "an EKM-style secret: thumbprints only, no certificate");
+		Check(Ok(conn, "CREATE PERSISTENT SECRET wide IN testsvc (TYPE mssql_backup_key, THUMBPRINTS ['" + enc_tp +
+						   "'], PRIVATE_KEY 'mint+unwrap://azkv/vault/other', SCOPE 'test/data/')"),
+			  "a secret of a shorter scope holding the same thumbprint");
+		const std::string rows = Count(conn, ENC_SCAN);
+		Check(rows != "0" && rows.rfind("error", 0) != 0 && provider->calls == 1,
+			  "enc_sample read through the thumbprint-only secret: " + rows);
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			Check(!provider->seen.empty() && provider->seen.back().secret == "ekm", "the request routed to ekm");
+		}
+		Check(computing->Fetched("wide") == 0 && computing->Fetched("ekm") >= 1,
+			  "the shorter scope's secret never fetched (D3), the longest scope's fetched");
+		const int fetched = computing->Fetched("ekm");
+		Count(conn, ENC_SCAN);
+		Check(computing->Fetched("ekm") - fetched >= 1 && computing->Fetched("ekm") - fetched <= 3,
+			  "a second statement fetches the secret again (D4), at most three times: " +
+				  std::to_string(computing->Fetched("ekm") - fetched));
+	}
+
+	std::cout << "[5c] D3 per certificate (owner, 2026-11-30): a longer scope holding another key hides nothing"
+			  << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Check(Ok(conn, "CREATE PERSISTENT SECRET other_key IN testsvc (TYPE mssql_backup_key, THUMBPRINTS ['" + tde_tp +
+						   "'], PRIVATE_KEY 'mint+unwrap://azkv/vault/tde', SCOPE "
+						   "'test/data/backup/encryption/enc_sample.bak')"),
+			  "the file's own scope: a secret holding another key");
+		Check(Ok(conn, "CREATE PERSISTENT SECRET dir_key IN testsvc (TYPE mssql_backup_key, THUMBPRINTS ['" + enc_tp +
+						   "'], PRIVATE_KEY 'mint+unwrap://azkv/vault/enc', SCOPE 'test/data/backup/encryption/')"),
+			  "the directory's scope: the secret holding the backup's key");
+		const std::string rows = Count(conn, ENC_SCAN);
+		Check(rows != "0" && rows.rfind("error", 0) != 0,
+			  "enc_sample read through the shorter scope's holder: " + rows);
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			Check(!provider->seen.empty() && provider->seen.back().secret == "dir_key",
+				  "the request routed to dir_key");
+		}
+		Check(computing->Fetched("other_key") >= 1 && computing->Fetched("dir_key") >= 1,
+			  "both fetched, the longer scope's first: it holds another key");
+		Check(Ok(conn, "CREATE PERSISTENT SECRET dir_key_2 IN testsvc (TYPE mssql_backup_key, THUMBPRINTS ['" + enc_tp +
+						   "'], PRIVATE_KEY 'mint+unwrap://azkv/vault/enc2', SCOPE 'test/data/backup/encryption/')"),
+			  "a second holder in the same scope, listed after the first");
+		Count(conn, ENC_SCAN);
+		Check(computing->Fetched("dir_key_2") == 0, "a scope's secrets after its first holder are not fetched: " +
+														std::to_string(computing->Fetched("dir_key_2")));
+	}
+
+	std::cout << "[6] mode B: the certificate and its key delivered by the service, unwrapped locally" << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Check(Ok(conn,
+				 "CREATE PERSISTENT SECRET dk_enc IN deliversvc (TYPE mssql_backup_key, CERTIFICATE "
+				 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY "
+				 "'test/data/backup/encryption/sample_enc_cert.p8', PASSWORD '" +
+					 Password() + "', SCOPE 'test/data/backup/encryption/')"),
+			  "a material secret written IN the delivering service (a PKCS#8 DER key)");
+		const std::string rows = Count(conn, ENC_SCAN);
+		Check(rows != "0" && rows.rfind("error", 0) != 0 && provider->calls == 0,
+			  "enc_sample read with the delivered key, no request to compute: " + rows);
+		const std::string text = Count(conn, "SELECT secret_string FROM duckdb_secrets() WHERE name = 'dk_enc'");
+		// The listing carries the public params only; were the material in it, it would show redacted.
+		const bool key_hidden =
+			text.find("private_key=") == std::string::npos || text.find("private_key=redacted") != std::string::npos;
+		const bool password_hidden =
+			text.find("password=") == std::string::npos || text.find("password=redacted") != std::string::npos;
+		Check(
+			text.rfind("error", 0) != 0 && key_hidden && password_hidden && text.find(Password()) == std::string::npos,
+			"duckdb_secrets() shows neither the delivered private key nor its password");
+	}
+	{
+		// The service keeps another certificate's key under it (a secret made server-side, never checked by CREATE):
+		// a fresh instance, so no opened backup holds the good key.
+		auto instance = Instance();
+		Connection conn(*instance);
+		Ok(conn,
+		   "CREATE PERSISTENT SECRET dk_enc IN deliversvc (TYPE mssql_backup_key, CERTIFICATE "
+		   "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY "
+		   "'test/data/backup/encryption/sample_enc_cert.p8', PASSWORD '" +
+			   Password() + "', SCOPE 'test/data/backup/encryption/')");
+		auto &storage = *delivering;
+		const auto pvk = File(DIR + "sample_tde_cert.pvk");
+		storage.Tamper("dk_enc", "private_key",
+					   Value(Blob::ToBase64(
+						   string_t(reinterpret_cast<const char *>(pvk.data()), static_cast<uint32_t>(pvk.size())))));
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		Check(error.find("holds a private key that is not its certificate") != std::string::npos,
+			  "a delivered key that is not its certificate's: refused by name, not a bare \"does not unwrap\"");
+	}
+
+	std::cout << "[7] one unwrap per (secret, certificate, blob) in an open" << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		const auto bytes = File(DIR + "enc_sample.bak");
+		mssql::backup::MemoryAccess file("enc_sample", bytes.data(), bytes.size());
+		const auto header = mssql::backup::ReadContainerHeader(file);
+		const std::string path = DIR + "enc_sample.bak";
+		int with_cache = -1;
+		int without = -1;
+		conn.context->RunFunctionInTransaction([&]() {
+			mssql::backup::UnwrapCache cache;
+			const int before = provider->calls;
+			for (int family = 0; family < 3; family++) {  // three stripes carrying one wrapped key
+				mssql::backup::SelectContentKey(*conn.context, path, header.encryptor_thumbprint, header.wrapped_key,
+												"a backup", &cache);
+			}
+			with_cache = provider->calls - before;
+			const int again = provider->calls;
+			mssql::backup::SelectContentKey(*conn.context, path, header.encryptor_thumbprint, header.wrapped_key,
+											"a backup");
+			without = provider->calls - again;
+		});
+		Check(with_cache == 1,
+			  "three families of one open, one wrapped key: one request (" + std::to_string(with_cache) + ")");
+		Check(without == 1, "without the open's cache every unwrap asks again (" + std::to_string(without) + ")");
+	}
+
+	std::cout << (failures ? "FAILED (" + std::to_string(failures) + " failure(s))" : "PASSED") << std::endl;
+	return failures ? 1 : 0;
+}

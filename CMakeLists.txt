@@ -14,7 +14,7 @@ project(${TARGET_NAME})
 # Note: Do NOT set CMAKE_CXX_STANDARD here - DuckDB's build system handles this.
 # Using CACHE FORCE would override DuckDB's settings and cause ODR issues.
 
-include_directories(src/include src/include/tds/tls src/include/catalog src/include/table_scan src/include/dml src/include/dml/insert src/include/dml/update src/include/dml/delete src/include/copy src/include/azure)
+include_directories(src/include src/include/tds/tls src/include/catalog src/include/table_scan src/include/dml src/include/dml/insert src/include/dml/update src/include/dml/delete src/include/copy src/include/azure duckdb-ext-common)
 
 # Get DuckDB commit hash for version tracking
 execute_process(

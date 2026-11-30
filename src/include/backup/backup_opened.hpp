@@ -293,6 +293,7 @@ private:
 	//! The certificate that wraps an uncompressed TDE backup's DEK, set by the build that unwrapped it (before
 	//! tde_dek_held_, released; read after it, acquired).
 	Thumbprint tde_dek_thumbprint_{};
+	std::shared_ptr<const ContentKey> tde_dek_key_;	 // and the key, whose origin D13 checks
 	std::atomic<bool> tde_dek_held_{false};
 };
 

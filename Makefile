@@ -35,7 +35,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # Custom targets (preserved from original Makefile)
 #
 
-.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden backup-oracle-build check-credential-logging leak-check help
+.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden backup-oracle-build check-credential-logging leak-check help
 
 # Bootstrap vcpkg if not present.
 # Spec 052 PR #127 CI fix: check for the toolchain file specifically, not just
@@ -1307,6 +1307,17 @@ test-dml-vehicle: $(PIN_TEST_BUILD)
 	@echo ""
 	@echo "Running the mssql_dml vehicle test..."
 	$(PIN_TEST_RPATH) build/test/test_dml_vehicle
+
+# Spec 087 D11-D13: a backup read through a key its secret's storage computes (duckdb-ext-common's
+# secret_compute): a test provider registered for a test storage (testsvc). No SQL Server. Built like the
+# vehicle test.
+test-backup-computed-key: $(PIN_TEST_BUILD)
+	@mkdir -p build/test
+	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include -I duckdb-ext-common $(SPEC047_TEST_INCLUDES) \
+	    test/cpp/backup/test_backup_computed_key.cpp \
+	    $(PIN_TEST_LIBS) \
+	    -o build/test/test_backup_computed_key
+	$(PIN_TEST_RPATH) build/test/test_backup_computed_key
 
 # Issue #456: a pushed DML whose connection dies mid-statement fails within
 # seconds instead of spinning. The catalog is attached through a loopback TCP

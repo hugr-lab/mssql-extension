@@ -65,7 +65,9 @@ static uint64_t NextBackupId() {
 	return next.fetch_add(1);
 }
 
-static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const OpenedHeaders &headers, size_t file) {
+//! `cache`: the unwraps of this open, so a striped set's families (one wrapped key) cost one unwrap a layer.
+static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const OpenedHeaders &headers, size_t file,
+												UnwrapCache *cache) {
 	std::unique_ptr<OpenedFamily> f(new OpenedFamily());
 	f->file = file;
 	const auto &key = headers.files[file];
@@ -78,12 +80,13 @@ static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const Op
 			// Spec 087 D3: the secret whose scope and thumbprint select it; its private key unwraps the
 			// backup's key (a named error when none does).
 			f->keys.backup = SelectContentKey(context, key.path, f->container_header.encryptor_thumbprint,
-											  f->container_header.wrapped_key, "a backup");
+											  f->container_header.wrapped_key, "a backup", cache);
 		}
 		if (f->container_header.tde) {
 			// E4c: a TDE database's compressed backup -- its blocks under the DEK the header keeps wrapped.
-			f->keys.dek = SelectContentKey(context, key.path, f->container_header.tde_thumbprint,
-										   f->container_header.wrapped_dek, "a backup of a TDE database, its DEK");
+			f->keys.dek =
+				SelectContentKey(context, key.path, f->container_header.tde_thumbprint, f->container_header.wrapped_dek,
+								 "a backup of a TDE database, its DEK", cache);
 		}
 		f->decoder = DecoderFor(f->container_header.algorithm);
 		// The container's layout is in the backup's blocks, which its media label names (BLOCKSIZE: 64 KB for a
@@ -152,9 +155,10 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files) {
 	}
 	const FileBinding binding = IdentityBinding(*opened, files);
 	BindFiles bound(binding);
+	UnwrapCache unwrapped;
 	for (size_t i = 0; i < opened->files.size(); i++) {
 		try {
-			opened->families.push_back(OpenFamily(files.Context(), *opened, i));
+			opened->families.push_back(OpenFamily(files.Context(), *opened, i, &unwrapped));
 		} catch (FormatError &e) {
 			// Name the file where the parser below could not (a ByteReader knows offsets only).
 			const std::string &path = opened->Path(i);
@@ -250,6 +254,7 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	const auto expanded = ByteSource::Expand(context, vector<std::string>(paths.begin(), paths.end()));
 	std::vector<HistoryFamily> families;
 	std::vector<HistorySkipped> keyless;
+	UnwrapCache unwrapped;	// one unwrap per (secret, certificate, blob) for the whole history
 	for (size_t from = 0; from < expanded.size(); from += BATCH) {
 		const vector<std::string> batch(expanded.begin() + from,
 										expanded.begin() + std::min(expanded.size(), from + BATCH));
@@ -278,7 +283,7 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				family.path = opened.Path(i);
 				family.size = opened.files[i].size;
 				family.version_tag = opened.files[i].version;
-				family.set = OpenFamily(context, opened, i)->set;
+				family.set = OpenFamily(context, opened, i, &unwrapped)->set;
 				families.push_back(std::move(family));
 			} catch (MissingBackupKey &e) {
 				// An encrypted file no secret holds the key of is left out, as a log is, and named (review of #670,
@@ -632,6 +637,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		options.tde_key = [this, &context, path](const Thumbprint &thumbprint, const std::vector<uint8_t> &wrapped) {
 			auto key = SelectContentKey(context, path, thumbprint, wrapped, "a backup of a TDE database, its DEK");
 			tde_dek_thumbprint_ = thumbprint;
+			tde_dek_key_ = key;
 			tde_dek_held_.store(true, std::memory_order_release);
 			return key;
 		};
@@ -1161,17 +1167,17 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	const OpenedHeaders &headers = *headers_;
 	for (const auto &f : headers.families) {
 		if (f->keys.backup) {
-			RequireBackupKeySecret(context, headers.Path(f->file), f->container_header.encryptor_thumbprint,
-								   "a backup");
+			RequireBackupKeySecret(context, headers.Path(f->file), f->container_header.encryptor_thumbprint, "a backup",
+								   f->keys.backup.get());
 		}
 		if (f->keys.dek) {
 			RequireBackupKeySecret(context, headers.Path(f->file), f->container_header.tde_thumbprint,
-								   "a backup of a TDE database, its DEK");
+								   "a backup of a TDE database, its DEK", f->keys.dek.get());
 		}
 	}
 	if (tde_dek_held_.load(std::memory_order_acquire)) {
 		RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), tde_dek_thumbprint_,
-							   "a backup of a TDE database, its DEK");
+							   "a backup of a TDE database, its DEK", tde_dek_key_.get());
 	}
 }
 

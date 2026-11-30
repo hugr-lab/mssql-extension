@@ -269,6 +269,11 @@ jobs:
       - name: Run the mssql_dml vehicle test (spec 080)
         run: make test-dml-vehicle
 
+      # Spec 087 D11-D14: a backup read through a key its secret's storage computes (duckdb-ext-common's
+      # secret_compute): a tresor-like test storage and provider; no SQL Server.
+      - name: Computed backup key
+        run: make test-backup-computed-key
+
       # Issue #456: a pushed DML whose connection dies mid-statement fails in
       # seconds, over TLS and plain TCP (a loopback proxy cut mid-WAITFOR).
       - name: Run the dead-connection test (issue #456)

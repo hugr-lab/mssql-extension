@@ -50,7 +50,7 @@ no mssql_backup_key secret whose scope matches the path holds its key (none matc
 statement error
 SELECT * FROM mssql_backup_tables('test/data/backup/encryption/tde_sample_xpress.bak');
 ----
-is a backup of a TDE database, its DEK encrypted by the certificate with thumbprint
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
 
 # The uncompressed TDE form: its headers read, its pages need the DEK.
 statement error
@@ -162,6 +162,33 @@ true
 
 statement ok
 DROP SECRET pem_key;
+
+# A bare PKCS#8 DER, encrypted and plain (a key a secrets service keeps normalised so, mode B of the tresor plan).
+statement ok
+CREATE SECRET p8_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.p8', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/encryption/enc_sample.bak');
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_scan('test/data/backup/encryption/enc_sample.bak', 'dbo', 't');
+----
+true
+
+statement ok
+DROP SECRET p8_key;
+
+statement ok
+CREATE SECRET p8_plain (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert_plain.p8',
+    SCOPE 'test/data/backup/encryption/enc_sample.bak');
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_scan('test/data/backup/encryption/enc_sample.bak', 'dbo', 't');
+----
+true
+
+statement ok
+DROP SECRET p8_plain;
 
 statement error
 CREATE SECRET rc2_key (TYPE mssql_backup_key, PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert_rc2.pfx',
@@ -320,12 +347,12 @@ DROP SECRET tde_key;
 statement error
 SELECT count(*) FROM mssql_backup_scan('test/data/backup/encryption/tde_sample.bak', 'dbo', 't', fuzzy := 'ignore');
 ----
-is a backup of a TDE database, its DEK encrypted by the certificate with thumbprint
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
 
 statement error
 SELECT count(*) FROM tde_d4.dbo.t;
 ----
-is a backup of a TDE database, its DEK encrypted by the certificate with thumbprint
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
 
 statement ok
 DETACH tde_d4;

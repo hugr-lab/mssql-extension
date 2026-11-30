@@ -241,6 +241,39 @@ PrivateKey ReadPem(const std::vector<uint8_t> &bytes, const std::string &passwor
 	return key;
 }
 
+//! A bare PKCS#8 DER private key (review of the tresor acceptance plan, 2026-11-28: tresor-server keeps a key
+//! normalised so and may deliver it so): PrivateKeyInfo, or EncryptedPrivateKeyInfo under `password`. Tried
+//! after PKCS#12, the other DER SEQUENCE a container can be; an RSA key only, as every other form.
+PrivateKey ReadPkcs8Der(const std::vector<uint8_t> &bytes, const std::string &password, const std::string &what) {
+	EVP_PKEY *pkey = nullptr;
+	if (!password.empty()) {
+		BIO *bio = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+		std::string pw = password;
+		pkey = bio ? d2i_PKCS8PrivateKey_bio(bio, nullptr, PemPassword, &pw) : nullptr;
+		BIO_free(bio);
+		OPENSSL_cleanse(&pw[0], pw.size());
+	}
+	if (!pkey) {
+		DropErrors();
+		const unsigned char *p = bytes.data();
+		pkey = d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(bytes.size()));
+	}
+	if (!pkey) {
+		DropErrors();
+		throw FormatError(what +
+						  ": not a private key container this reader knows (PVK, PFX, PEM or PKCS#8 DER), or "
+						  "a wrong password");
+	}
+	DropErrors();
+	if (EVP_PKEY_get_base_id(pkey) != EVP_PKEY_RSA) {
+		EVP_PKEY_free(pkey);
+		throw FormatError(what + ": the PKCS#8 key is not an RSA key");
+	}
+	PrivateKey key;
+	key.Reset(pkey);
+	return key;
+}
+
 bool StartsWith(const std::vector<uint8_t> &bytes, const char *text) {
 	const size_t n = std::strlen(text);
 	return bytes.size() >= n && std::memcmp(bytes.data(), text, n) == 0;
@@ -402,10 +435,17 @@ PrivateKey ReadPrivateKey(const std::vector<uint8_t> &bytes, const std::string &
 	if (HoldsText(bytes, "-----BEGIN")) {
 		return ReadPem(bytes, password, what);
 	}
-	if (StartsWith(bytes, "\x30")) {  // a DER SEQUENCE: PKCS#12
-		return ReadPfx(bytes, password, what, pfx_certificate);
+	if (StartsWith(bytes, "\x30")) {  // a DER SEQUENCE: PKCS#12, else a bare PKCS#8
+		const unsigned char *p = bytes.data();
+		PKCS12 *p12 = d2i_PKCS12(nullptr, &p, static_cast<long>(bytes.size()));
+		if (p12) {
+			PKCS12_free(p12);
+			return ReadPfx(bytes, password, what, pfx_certificate);
+		}
+		DropErrors();
+		return ReadPkcs8Der(bytes, password, what);
 	}
-	throw FormatError(what + ": not a private key container this reader knows (PVK, PFX or PEM)");
+	throw FormatError(what + ": not a private key container this reader knows (PVK, PFX, PEM or PKCS#8 DER)");
 }
 
 void Rc4(const uint8_t *key, size_t key_size, uint8_t *data, size_t size) {
