@@ -18,13 +18,13 @@
 #include "backup/backup_container.hpp"
 #include "backup/backup_crypto.hpp"
 #include "backup/backup_key_secret.hpp"
-#include "contracts/secret_compute.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/secret/secret_storage.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "mssql_extension.hpp"
+#include "secret_compute.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -122,12 +122,24 @@ public:
 		std::lock_guard<std::mutex> guard(lock);
 		auto it = stored.find(name);
 		fetched[name]++;
+		if (throws == "io") {
+			throw IOException("the service timed out");
+		}
+		if (throws == "permission") {
+			throw PermissionException("no grant on it");
+		}
+		if (throws == "std") {
+			throw std::runtime_error("the storage's own failure");
+		}
 		return it == stored.end() ? nullptr : Entry(Served(*it->second, true));
 	}
 	int Fetched(const string &name) {
 		std::lock_guard<std::mutex> guard(lock);
 		return fetched[name];
 	}
+
+	//! A fetch's failure, for the tests of D3's rule (review of #692): "", "io" or "permission".
+	std::string throws;
 
 private:
 	std::map<string, int> fetched;
@@ -177,7 +189,7 @@ private:
 	}
 };
 
-enum class Mode { Unwrap, Deny, Unavailable, Invalid };
+enum class Mode { Unwrap, Deny, Unavailable, Invalid, Garbage };
 
 //! The service: unwraps with the sample certificates' test-only keys, by the request's thumbprint.
 class TestProvider : public SecretComputeProvider {
@@ -205,6 +217,14 @@ public:
 		if (mode == Mode::Invalid) {
 			error.Set(ComputeErrorKind::INVALID_INPUT, "the input does not compute");
 			return false;
+		}
+		if (mode == Mode::Garbage) {
+			// A decrypt that succeeded on a wrong padding (no implicit rejection): 44 bytes that are no key blob.
+			uint8_t junk[44];
+			for (int i = 0; i < 44; i++) {
+				junk[i] = static_cast<uint8_t>(0xA5 ^ i);
+			}
+			return out.Set(junk, sizeof(junk));
 		}
 		try {
 			auto it = request.context.find("thumbprint");
@@ -280,6 +300,7 @@ const char *ENC_SCAN =
 //! The delivering and the computing storage of the last Instance() (the secret manager keeps its storages private).
 ServiceStorage *delivering = nullptr;
 ServiceStorage *computing = nullptr;
+ServiceStorage *other = nullptr;
 
 //! A DuckDB with mssql and the test storages (testsvc, othersvc, deliversvc), loaded before the secret manager is
 //! used.
@@ -290,7 +311,9 @@ unique_ptr<DuckDB> Instance() {
 	auto service = make_uniq<ServiceStorage>("testsvc", 30);
 	computing = service.get();
 	manager.LoadSecretStorage(std::move(service));
-	manager.LoadSecretStorage(make_uniq<ServiceStorage>("othersvc", 31));
+	auto second = make_uniq<ServiceStorage>("othersvc", 31);
+	other = second.get();
+	manager.LoadSecretStorage(std::move(second));
 	auto storage = make_uniq<ServiceStorage>("deliversvc", 32, true);
 	delivering = storage.get();
 	manager.LoadSecretStorage(std::move(storage));
@@ -376,17 +399,50 @@ int main() {
 					  .find("create the secret IN that service's storage") != std::string::npos,
 			  "a local secret whose private_key is a reference: refused at CREATE (nothing in DuckDB's own storage "
 			  "unwraps)");
+		Check(Ok(conn, "ATTACH 'test/data/backup/encryption/enc_sample.bak' AS es_held (TYPE mssql_backup)"),
+			  "attached while ck_enc is the one D3 selects");
 		Check(Ok(conn,
 				 "CREATE PERSISTENT SECRET lookalike IN othersvc (TYPE mssql_backup_key, CERTIFICATE "
 				 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', SCOPE "
 				 "'test/data/backup/encryption/enc_sample.bak')"),
 			  "a secret of another storage listing the same public thumbprint, at a longer scope");
-		Check(ErrorOf(conn, ENC_SCAN)
+		const std::string moved = ErrorOf(conn, ENC_SCAN);
+		Check(moved.find("which the path no longer selects") == std::string::npos &&
+				  moved.find("secret lookalike of storage othersvc") != std::string::npos,
+			  "a read over files: the kept key not reused, the backup opened again through the secret D3 selects "
+			  "now (review of #692), which fails by name: " +
+				  moved.substr(0, 160));
+		Check(ErrorOf(conn, "SELECT count(*) FROM es_held.dbo.t")
 					  .find("its key was unwrapped by the mssql_backup_key secret ck_enc of storage "
 							"testsvc, which the path no longer selects") != std::string::npos,
-			  "the kept key not reused under it: refused by name");
+			  "an attached backup: the kept key not reused under it, refused by name (DETACH / ATTACH)");
+		Check(Ok(conn, "DETACH es_held"), "detached");
 		Check(Ok(conn, "DROP PERSISTENT SECRET lookalike FROM othersvc"), "the lookalike dropped");
 		Check(Count(conn, ENC_SCAN) == first, "read again under ck_enc");
+		const int requests = provider->calls;
+		Check(Ok(conn,
+				 "CREATE PERSISTENT SECRET ck_enc_file IN testsvc (TYPE mssql_backup_key, CERTIFICATE "
+				 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', SCOPE "
+				 "'test/data/backup/encryption/enc_sample.bak')"),
+			  "a second holder at a longer scope (a secret moved, or a narrower one added)");
+		Check(Count(conn, ENC_SCAN) == first && provider->calls == requests + 1,
+			  "read through it: the cached entry a miss, its key unwrapped again (review of #692)");
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			Check(provider->seen.back().secret == "ck_enc_file", "the request routed to ck_enc_file");
+		}
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_enc_file FROM testsvc"), "ck_enc_file dropped");
+		Check(Count(conn, ENC_SCAN) == first, "read under ck_enc again");
+		const int kept = provider->calls;
+		Check(Ok(conn,
+				 "CREATE PERSISTENT SECRET ck_a_first IN testsvc (TYPE mssql_backup_key, CERTIFICATE "
+				 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', SCOPE "
+				 "'test/data/backup/encryption/')"),
+			  "a second holder in ck_enc's scope, listed before it");
+		Check(Count(conn, ENC_SCAN) == first && provider->calls == kept,
+			  "the key kept: ck_enc still a holder of the scope D3 takes, though listed after the first (review of "
+			  "#692)");
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_a_first FROM testsvc"), "ck_a_first dropped");
 
 		std::cout << "[3] D4: a dropped secret refused, the key kept" << std::endl;
 		Check(Ok(conn, "DROP PERSISTENT SECRET ck_enc FROM testsvc"), "DROP SECRET ck_enc");
@@ -396,21 +452,28 @@ int main() {
 	}
 
 	std::cout << "[4] the provider's errors, worded by mssql" << std::endl;
-	for (auto mode : {Mode::Deny, Mode::Unavailable, Mode::Invalid}) {
+	std::string invalid_error, garbage_error;
+	for (auto mode : {Mode::Deny, Mode::Unavailable, Mode::Invalid, Mode::Garbage}) {
 		auto instance = Instance();
 		auto provider = Provided(*instance);
 		provider->mode = mode;
 		Connection conn(*instance);
 		Ok(conn, Secrets());
 		const std::string error = ErrorOf(conn, ENC_SCAN);
-		const char *want = mode == Mode::Deny ? "its storage refused to compute the key: no use grant on it"
-						   : mode == Mode::Unavailable
-							   ? "its storage cannot compute the key now: the service is down"
-							   : "its storage did not compute the key: the input does not compute";
+		const char *want = mode == Mode::Deny		   ? "its storage refused to compute the key: no use grant on it"
+						   : mode == Mode::Unavailable ? "its storage cannot compute the key now: the service is down"
+													   : "the key does not unwrap with the secret's key";
 		Check(error.find(want) != std::string::npos &&
 				  error.find("secret ck_enc of storage testsvc") != std::string::npos,
 			  std::string("refused: ") + want);
+		(mode == Mode::Invalid ? invalid_error : garbage_error) =
+			mode == Mode::Invalid || mode == Mode::Garbage ? error
+														   : (mode == Mode::Invalid ? invalid_error : garbage_error);
 	}
+	Check(!invalid_error.empty() && invalid_error == garbage_error &&
+			  invalid_error.find("the input does not compute") == std::string::npos,
+		  "the input refused and an answer that is no key blob: one message, without the service's words (review of "
+		  "#692: no padding oracle)");
 
 	std::cout << "[5] a storage with no provider: refused by name" << std::endl;
 	{
@@ -461,8 +524,8 @@ int main() {
 			  "the shorter scope's secret never fetched (D3), the longest scope's fetched");
 		const int fetched = computing->Fetched("ekm");
 		Count(conn, ENC_SCAN);
-		Check(computing->Fetched("ekm") - fetched >= 1 && computing->Fetched("ekm") - fetched <= 3,
-			  "a second statement fetches the secret again (D4), at most three times: " +
+		Check(computing->Fetched("ekm") - fetched == 1,
+			  "a second statement fetches the secret again (D4), once (review of #692: once a statement): " +
 				  std::to_string(computing->Fetched("ekm") - fetched));
 	}
 
@@ -569,6 +632,32 @@ int main() {
 		Check(with_cache == 1,
 			  "three families of one open, one wrapped key: one request (" + std::to_string(with_cache) + ")");
 		Check(without == 1, "without the open's cache every unwrap asks again (" + std::to_string(without) + ")");
+	}
+
+	std::cout << "[10] D3 and a fetch that fails (review of #692): a denial passes the secret over, any other failure "
+				 "is the statement's"
+			  << std::endl;
+	for (const std::string kind : {"io", "permission", "std"}) {
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		Check(Ok(conn, "CREATE PERSISTENT SECRET flaky IN othersvc (TYPE mssql_backup_key, THUMBPRINTS ['" + enc_tp +
+						   "'], PRIVATE_KEY 'mint+unwrap://azkv/vault/flaky', SCOPE "
+						   "'test/data/backup/encryption/enc_sample.bak')"),
+			  "a longer scope's secret in a service whose fetch fails");
+		other->throws = kind;
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		if (kind == "io" || kind == "std") {
+			Check(error.find(kind == "io" ? "the service timed out" : "the storage's own failure") != std::string::npos,
+				  "an outage or a storage's own exception (" + kind +
+					  "): the statement fails with it, no shorter scope's secret taken");
+		} else {
+			Check(error.empty() && provider->calls == 1,
+				  "a denial: the secret passed over, the shorter scope's holder read" +
+					  (error.empty() ? std::string() : ": " + error.substr(0, 160)));
+		}
+		other->throws.clear();
 	}
 
 	std::cout << (failures ? "FAILED (" + std::to_string(failures) + " failure(s))" : "PASSED") << std::endl;

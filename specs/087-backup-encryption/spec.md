@@ -437,8 +437,18 @@ tresor (tresor spec 048 / tresor-server).
     another secret.
 - **D13 -- caching (owner, 2026-11-28: no TTL).**
   - An unwrapped key lives as long as the opened backup holds it: an ATTACH, or the opened-file cache's entry.
-  - Every statement still asks that the secret is listed (D4, RequireKeysHeld: selection by the descriptor, no
-    call to the service).
+  - Every statement still asks that the secret is listed (D4, RequireKeysHeld): selection by the descriptors, a
+    service's fetched by name once a statement whatever the families and keys (review of #692; their certificates
+    only kept, never their material). The key is reused under the secret that unwrapped it while it is among the
+    holders of the scope D3 takes; one no longer selected (renamed, moved, outranked) makes an entry opened over
+    files a miss -- opened again through the secret selected now -- and an attached backup refuse by name
+    (review of #692).
+  - A fetch passes a secret over only when the caller may not have it (a denial, or a storage that does not serve
+    it); any other failure fails the statement, never letting D3 take another secret (review of #692).
+  - A service's refusal of the wrapped key and an answer that is no key blob are one message, without the service's
+    words: told apart they are a padding oracle where the service decrypts PKCS#1 v1.5 without implicit rejection
+    (review of #692). A provider doing v1.5 must use implicit rejection, or check the PLAINTEXTKEYBLOB's shape before
+    it answers.
   - So a revoked grant stops the next statement once the storage's listing no longer shows the secret. tresor
     caches its listing for 30 s. Nothing else re-asks the service.
   - The check is the caller's own: the secret manager's listing in the statement's context, which tresor answers

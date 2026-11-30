@@ -43,6 +43,11 @@ on:
       - 'src/catalog/mssql_transaction.cpp'
       - 'src/include/catalog/mssql_transaction.hpp'
       - '.github/workflows/concurrency-tests.yml'
+      # Spec 087 D11-D14: the computed-key test (test-backup-computed-key) runs in this workflow (review of #692).
+      - 'src/backup/**'
+      - 'src/include/backup/**'
+      - 'test/cpp/backup/test_backup_computed_key.cpp'
+      - 'duckdb-ext-common'
       # Issue #369: the rowid copy lives in the scan, and its assertion only
       # fires under this job's debug build.
       - 'src/table_scan/**'

@@ -1313,7 +1313,7 @@ test-dml-vehicle: $(PIN_TEST_BUILD)
 # vehicle test.
 test-backup-computed-key: $(PIN_TEST_BUILD)
 	@mkdir -p build/test
-	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include -I duckdb-ext-common $(SPEC047_TEST_INCLUDES) \
+	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include -I duckdb-ext-common/contracts $(SPEC047_TEST_INCLUDES) \
 	    test/cpp/backup/test_backup_computed_key.cpp \
 	    $(PIN_TEST_LIBS) \
 	    -o build/test/test_backup_computed_key

@@ -5,7 +5,6 @@
 #include "duckdb/common/string_util.hpp"
 
 #include "backup/backup_bytes.hpp"
-#include "contracts/secret_compute.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -14,13 +13,17 @@
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/types/blob.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "secret_compute.hpp"
 
 #include <algorithm>
 #include <functional>
+#include <map>
+#include <mutex>
 
 namespace duckdb {
 namespace mssql {
@@ -133,7 +136,15 @@ public:
 //! thumbprint proves no key, D13). The storage serves the secret back as written: the reference's mint+unwrap:// is
 //! what computes (secret_compute's rule).
 unique_ptr<BaseSecret> CreateComputedKeySecret(ClientContext &context, CreateSecretInput &input) {
-	const std::string storage = input.storage_type.GetIdentifierName();
+	std::string storage = input.storage_type.GetIdentifierName();
+	if (storage.empty()) {
+		// No IN: a PERSISTENT secret goes to default_secret_storage (review of #692: refused although it went there).
+		Value value;
+		if (input.persist_type == SecretPersistType::PERSISTENT &&
+			context.TryGetCurrentSetting("default_secret_storage", value) && !value.IsNull()) {
+			storage = value.ToString();
+		}
+	}
 	if (storage.empty() || StringUtil::CIEquals(storage, "memory") || StringUtil::CIEquals(storage, "local_file")) {
 		throw InvalidInputException(
 			"CREATE SECRET (TYPE %s): a private_key mint+unwrap:// names a key a secrets service holds: create the "
@@ -305,7 +316,9 @@ std::unique_ptr<const BackupKeySecret> ParamsOf(const BaseSecret &secret) {
 	if (auto own = dynamic_cast<const BackupKeySecret *>(&secret)) {
 		return make_uniq<BackupKeySecret>(*own);
 	}
-	MemoryStream stream(1 << 16);
+	// Sized past any secret this type holds, so the stream is never reallocated: a buffer left behind by a growth
+	// would not be wiped (review of #692).
+	MemoryStream stream(1 << 20);
 	struct WipeStream {
 		MemoryStream &stream;
 		~WipeStream() {
@@ -440,8 +453,8 @@ struct Candidate {
 //! A candidate's public facts, read without copying the secret where it is this extension's own class (a local
 //! storage's: its material stays where DuckDB keeps it); one another image built goes through ParamsOf, whose
 //! buffer is wiped.
-void PublicFacts(const BaseSecret &secret, std::vector<std::string> &thumbprints, std::string &unwrap,
-				 bool &holds_key) {
+void PublicFacts(const BaseSecret &secret, const std::string &storage, std::vector<std::string> &thumbprints,
+				 std::string &unwrap, bool &holds_key) {
 	std::unique_ptr<const BackupKeySecret> read;
 	const BackupKeySecret *params = dynamic_cast<const BackupKeySecret *>(&secret);
 	if (!params) {
@@ -451,7 +464,9 @@ void PublicFacts(const BaseSecret &secret, std::vector<std::string> &thumbprints
 	thumbprints = HeldThumbprints(*params);
 	const std::string key = TextOf(*params, PRIVATE_KEY);
 	unwrap = IsComputed(key) ? key : std::string();
-	holds_key = !key.empty() && !IsComputed(key);
+	// Only DuckDB's own storages' keys went through this type's CREATE check (D2, D13; review of #692).
+	holds_key = !key.empty() && !IsComputed(key) &&
+				(StringUtil::CIEquals(storage, "memory") || StringUtil::CIEquals(storage, "local_file"));
 }
 
 }  // namespace
@@ -486,7 +501,49 @@ static std::string BriefError(const std::string &message) {
 //! A service's descriptor's certificates, from the secret fetched by name (its material dropped here, fetched again
 //! by the unwrap: review of #670, a candidate holds no material; `holds_key` stays the listing's -- a fetched key
 //! never went through CREATE's check, D13). `note` says why it holds none, or why it could not be fetched.
-static void FetchThumbprints(SecretManager &manager, CatalogTransaction &transaction, Candidate &c, std::string &note) {
+//! The descriptors fetched in the statement running (D4, review of #692): each fetched once a statement, its
+//! certificates kept (public facts only, never its material), however many families, keys and checks ask.
+class FetchedDescriptors : public ClientContextState {
+public:
+	void QueryBegin(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		known.clear();
+	}
+	void QueryEnd(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		known.clear();
+	}
+	struct Known {
+		std::vector<std::string> thumbprints;
+		std::string note;
+	};
+	std::mutex lock;
+	std::map<std::string, Known> known;	 // storage \x1f name
+};
+
+static void FetchThumbprintsOnce(SecretManager &manager, CatalogTransaction &transaction, Candidate &c,
+								 std::string &note);
+
+static void FetchThumbprints(ClientContext &context, SecretManager &manager, CatalogTransaction &transaction,
+							 Candidate &c, std::string &note) {
+	auto &memo = *context.registered_state->GetOrCreate<FetchedDescriptors>("mssql_backup_key_fetched");
+	const std::string key = c.storage + '\x1f' + c.name;
+	{
+		std::lock_guard<std::mutex> guard(memo.lock);
+		auto it = memo.known.find(key);
+		if (it != memo.known.end()) {
+			c.thumbprints = it->second.thumbprints;
+			note = it->second.note;
+			return;
+		}
+	}
+	FetchThumbprintsOnce(manager, transaction, c, note);  // what throws is the statement's: nothing kept
+	std::lock_guard<std::mutex> guard(memo.lock);
+	memo.known[key] = FetchedDescriptors::Known{c.thumbprints, note};
+}
+
+static void FetchThumbprintsOnce(SecretManager &manager, CatalogTransaction &transaction, Candidate &c,
+								 std::string &note) {
 	try {
 		auto entry = manager.GetSecretByName(transaction, c.name, c.storage);
 		if (!entry || !entry->secret) {
@@ -507,15 +564,14 @@ static void FetchThumbprints(SecretManager &manager, CatalogTransaction &transac
 		}
 	} catch (std::exception &e) {
 		ErrorData error(e);
-		// Ctrl-C, an internal failure and a service that cannot be reached are the statement's, never a candidate's:
-		// a network blip must not let D3 choose another secret, or refuse as if none held the key (review).
-		const auto type = error.Type();
-		if (type == ExceptionType::INTERRUPT || type == ExceptionType::FATAL || type == ExceptionType::INTERNAL ||
-			type == ExceptionType::IO || type == ExceptionType::HTTP || type == ExceptionType::CONNECTION ||
-			type == ExceptionType::OUT_OF_MEMORY) {
+		// Only "this caller may not have this one" passes a secret over (a denial; one not served, above). Any other
+		// failure -- Ctrl-C, a timeout or outage of any type, a storage's own exception -- is the statement's, never a
+		// candidate's: it must not let D3 choose another secret, or refuse as if none held the key (review of #692:
+		// it was an allow-list of types to rethrow).
+		if (error.Type() != ExceptionType::PERMISSION) {
 			throw;
 		}
-		note = "not fetched: " + BriefError(error.RawMessage());
+		note = "not permitted: " + BriefError(error.RawMessage());
 	}
 }
 
@@ -554,7 +610,8 @@ static void FindCandidates(ClientContext &context, const std::string &path, cons
 		// its scope unreadable) is passed over, named. Per certificate (D3), a shorter scope's holder can then be
 		// taken: any secret holding the backup's certificate unwraps the same key.
 		try {
-			PublicFacts(*entry.secret, l.candidate.thumbprints, l.candidate.unwrap, l.candidate.holds_key);
+			PublicFacts(*entry.secret, entry.storage_mode, l.candidate.thumbprints, l.candidate.unwrap,
+						l.candidate.holds_key);
 		} catch (std::exception &) {
 			l.note = "unreadable";
 		}
@@ -583,7 +640,7 @@ static void FindCandidates(ClientContext &context, const std::string &path, cons
 					l.note = "not fetched: an earlier one holds it";
 					continue;
 				}
-				FetchThumbprints(manager, transaction, l.candidate, l.note);
+				FetchThumbprints(context, manager, transaction, l.candidate, l.note);
 			}
 			if (l.note.empty() && holds(c)) {
 				found = true;
@@ -637,8 +694,15 @@ static std::shared_ptr<const ContentKey> ComputedContentKey(ClientContext &conte
 	request.context["thumbprint"] = ThumbprintHex(thumbprint);
 	ComputedValue out;
 	ComputeError error;
+	// A refusal of the input and an answer that is no key blob are one message, without the service's words (review
+	// of #692): under PKCS#1 v1.5 without implicit rejection their difference is a padding oracle on the user's key,
+	// as the local unwrap's one message avoids (backup_crypto). What does not depend on the ciphertext -- a denial,
+	// an outage, a reference that computes nothing -- is told apart.
+	const std::string does_not_unwrap = where +
+										": the key does not unwrap with the secret's key (not the certificate "
+										"the backup was encrypted with), or its storage failed to unwrap it";
 	if (!compute->Compute(context, request, out, error)) {
-		const std::string message = error.Message();
+		const std::string message = BriefError(error.Message());
 		switch (error.kind) {
 		case ComputeErrorKind::DENIED:
 			throw PermissionException("%s: its storage refused to compute the key: %s", where, message);
@@ -647,7 +711,7 @@ static std::shared_ptr<const ContentKey> ComputedContentKey(ClientContext &conte
 		case ComputeErrorKind::NOT_COMPUTED:
 			throw InvalidInputException("%s: its storage computes no key for it: %s", where, message);
 		default:
-			throw InvalidInputException("%s: its storage did not compute the key: %s", where, message);
+			throw InvalidInputException(does_not_unwrap);
 		}
 	}
 	try {
@@ -656,8 +720,8 @@ static std::shared_ptr<const ContentKey> ComputedContentKey(ClientContext &conte
 		key.origin_name = chosen.name;
 		key.computed = true;
 		return std::make_shared<const ContentKey>(std::move(key));
-	} catch (FormatError &e) {
-		throw InvalidInputException("%s", e.what());
+	} catch (FormatError &) {
+		throw InvalidInputException(does_not_unwrap);
 	}
 }
 
@@ -706,9 +770,42 @@ void RequireBackupKeySecret(ClientContext &context, const std::string &path, con
 	// local `private_key 'mint+unwrap://…'` made from the .cer would. A held key is reused under the secret that
 	// unwrapped it (the same storage and name, the caller's view still listing it), or under a secret that holds the
 	// key itself, checked when it was created (D2: its material in the listing, a local storage's).
-	const bool same = StringUtil::CIEquals(chosen->storage, held->origin_storage) && chosen->name == held->origin_name;
+	// The secret that unwrapped it, still among the holders of the scope D3 takes (a second holder listed before it
+	// changes nothing: review of #692), or a secret holding the key itself.
+	bool same = false;
+	for (const auto &c : candidates) {
+		same = same || (StringUtil::CIEquals(c.storage, held->origin_storage) && c.name == held->origin_name);
+	}
 	if (!same && !chosen->holds_key) {
-		throw MissingBackupKey(StringUtil::Format(
+		// D3 stops at a scope's first holder, so the origin listed after it was not fetched: asked here, by name, while
+		// its scope is the one D3 takes (review of #692).
+		auto &manager = SecretManager::Get(context);
+		auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
+		for (auto &entry : manager.AllSecrets(transaction)) {
+			if (!entry.secret || entry.secret->GetType().GetIdentifierName() != TYPE ||
+				!StringUtil::CIEquals(entry.storage_mode, held->origin_storage) ||
+				entry.secret->GetName().GetIdentifierName() != held->origin_name ||
+				entry.secret->MatchScore(path) != chosen->score) {
+				continue;
+			}
+			Candidate origin;
+			origin.name = held->origin_name;
+			origin.storage = entry.storage_mode;
+			std::string note;
+			try {
+				PublicFacts(*entry.secret, entry.storage_mode, origin.thumbprints, origin.unwrap, origin.holds_key);
+			} catch (std::exception &) {
+				note = "unreadable";
+			}
+			if (note.empty() && origin.thumbprints.empty()) {
+				FetchThumbprints(context, manager, transaction, origin, note);
+			}
+			same = note.empty() &&
+				   std::find(origin.thumbprints.begin(), origin.thumbprints.end(), wanted) != origin.thumbprints.end();
+		}
+	}
+	if (!same && !chosen->holds_key) {
+		throw HeldKeyMovedError(StringUtil::Format(
 			"mssql backup: \"%s\" (%s): its key was unwrapped by the %s secret %s of storage %s, which the path no "
 			"longer selects (D3 takes %s of storage %s, which holds no key of its own): drop that secret, or open the "
 			"backup again (DETACH / ATTACH) to unwrap the key through it",
@@ -761,8 +858,9 @@ static std::shared_ptr<const ContentKey> UnwrapChosen(ClientContext &context, co
 	if (IsComputed(TextOf(*params, PRIVATE_KEY))) {
 		return ComputedContentKey(context, *chosen, thumbprint, wrapped, path, what);
 	}
-	// The values read where the secret keeps them: no Value or string copy of ours but the two wiped below (the
-	// SecretEntry the lookup returns is DuckDB's own copy, as AllSecrets' are).
+	// The values read where the secret keeps them: for this type's own class no Value or string copy of ours but the
+	// two wiped below (the SecretEntry the lookup returns is DuckDB's own copy, as AllSecrets' are). Another image's
+	// class (a service's) is read back through ParamsOf: its stream is wiped, the Values it builds are not.
 	auto container_value = params->secret_map.find(PRIVATE_KEY);
 	auto password_value = params->secret_map.find(PASSWORD);
 	if (container_value == params->secret_map.end() || container_value->second.IsNull() ||

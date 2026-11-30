@@ -179,7 +179,8 @@ by what the secret holds:
   private key in a store of its own (sealed there: a key a vault or KMS holds non-exportable can be used only the
   first way), and serves them as the secret's `certificate`,
   `private_key` (a PVK, PFX, PEM or PKCS#8 DER container, base64) and `password`. The key then reaches DuckDB's
-  memory while the backup is opened. It is checked against the secret's certificate for the backup, so a key that is
+  memory while the backup is opened, and the secret is read from the service once a statement while its reads ask
+  for it. It is checked against the secret's certificate for the backup, so a key that is
   not that certificate's, or one served without its certificate, is refused by name.
 
 The reader chooses as for any secret: among the secrets whose scope matches the path and that hold the backup's

@@ -34,6 +34,14 @@ public:
 	explicit MissingBackupKey(const std::string &message) : InvalidInputException(message) {}
 };
 
+//! D13: a key kept by an opened backup whose secret D3 no longer selects (a secret renamed or moved, a longer scope's
+//! added). A backup opened over files treats it as a miss and opens again through the secret selected now (review of
+//! #692); an attached one refuses with it.
+class HeldKeyMovedError : public MissingBackupKey {
+public:
+	explicit HeldKeyMovedError(const std::string &message) : MissingBackupKey(message) {}
+};
+
 //! The secret type `mssql_backup_key` (provider `config`): `certificate` / `certificate_data`, `private_key`
 //! / `private_key_data`, `password` (redacted), and the secret's scope. D2: the files are read and checked
 //! at CREATE SECRET -- the certificate parsed, its thumbprint computed, the private key opened with the

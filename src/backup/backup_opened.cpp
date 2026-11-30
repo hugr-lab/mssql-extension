@@ -626,6 +626,8 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 	guard.unlock();
 	std::unique_ptr<OpenedPages> pages;
 	std::unique_ptr<BootstrapTables> tables(new BootstrapTables());
+	Thumbprint dek_thumbprint{};
+	std::shared_ptr<const ContentKey> dek_key;
 	try {
 		OpenPagesOptions options;
 		if (base_) {
@@ -634,11 +636,13 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 			options.base = &base_->Pages().index;
 		}
 		const std::string path = headers_->Path(headers_->families.front()->file);
-		options.tde_key = [this, &context, path](const Thumbprint &thumbprint, const std::vector<uint8_t> &wrapped) {
+		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
+		// failed after the unwrap left its origin behind, and a rebuild freed the key a concurrent check read).
+		options.tde_key = [&context, path, &dek_thumbprint, &dek_key](const Thumbprint &thumbprint,
+																	  const std::vector<uint8_t> &wrapped) {
 			auto key = SelectContentKey(context, path, thumbprint, wrapped, "a backup of a TDE database, its DEK");
-			tde_dek_thumbprint_ = thumbprint;
-			tde_dek_key_ = key;
-			tde_dek_held_.store(true, std::memory_order_release);
+			dek_thumbprint = thumbprint;
+			dek_key = key;
 			return key;
 		};
 		pages = OpenBackupPages(*headers_, options);
@@ -659,6 +663,11 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		throw;
 	}
 	guard.lock();
+	if (dek_key && !tde_dek_held_.load(std::memory_order_acquire)) {
+		tde_dek_thumbprint_ = dek_thumbprint;
+		tde_dek_key_ = std::move(dek_key);
+		tde_dek_held_.store(true, std::memory_order_release);
+	}
 	pages_ = std::move(pages);
 	tables_ = std::move(tables);
 	building_ = false;
@@ -1164,6 +1173,10 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 }
 
 void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
+	// An overlay reads through its full's keys too: a moved one there is the overlay's miss as well (review of #692).
+	if (base_) {
+		base_->RequireKeysHeld(context);
+	}
 	const OpenedHeaders &headers = *headers_;
 	for (const auto &f : headers.families) {
 		if (f->keys.backup) {
@@ -1181,6 +1194,21 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	}
 }
 
+//! D4 / D13 on a cached entry of files opened by path: its keys still held by the secrets D3 selects (D4's refusal
+//! when none does), true. A key unwrapped under a secret D3 no longer selects (renamed, moved, outranked) is a miss
+//! here, not a refusal (review of #692: there is nothing to DETACH): the entry dropped, false, so the files are opened
+//! again through the secret selected now. An attached backup refuses instead (OpenHeld).
+static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std::string &key,
+						  const OpenedBackup &backup) {
+	try {
+		backup.RequireKeysHeld(context);
+		return true;
+	} catch (HeldKeyMovedError &) {
+		cache.Delete(key);
+		return false;
+	}
+}
+
 //! The differential on `diff` over `full` (opened for the statement): its own files, its entry in the
 //! ObjectCache keyed by both backups' files (the full's stages its base), its chain checked.
 static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement full,
@@ -1193,8 +1221,8 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 	if (!full.cache_key.empty() && !diff_key.empty()) {
 		opened.cache_key = "mssql_backup_overlay:" + full.cache_key + '\x1d' + diff_key;
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
-		if (opened.backup) {
-			opened.backup->RequireKeysHeld(context);
+		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
+			opened.backup = nullptr;
 		}
 	}
 	if (opened.backup && opened.backup->Base() != full.backup) {
@@ -1239,8 +1267,8 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 	if (BackupCacheOn(context)) {
 		opened.cache_key = CacheKey(*opened.files);
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
-		if (opened.backup) {
-			opened.backup->RequireKeysHeld(context);
+		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
+			opened.backup = nullptr;
 		}
 	}
 	if (!opened.backup) {
