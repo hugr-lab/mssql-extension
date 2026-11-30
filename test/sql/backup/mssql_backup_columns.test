@@ -3,7 +3,7 @@
 # group: [mssql]
 #
 # The samples are synthetic (test/backup/gen/samples.sql): every column of dbo.items and dbo.events is
-# converted. The other states (stored_bytes, not_stored, storage_format) are tested on
+# converted. The other states (stored_bytes, not_stored) are tested on
 # the catalog model's synthetic columns (test_backup_catalog_model.cpp: StateOf); the oracle lane
 # compares the columns, sql_type, type_schema and system_type with the server's catalog
 # (compare_catalog.py: the catalog fixture's alias type dbo.code_t over varchar(12) among them).
@@ -27,12 +27,11 @@ dbo	items	6	flag	flag	bit	sys	bit	BOOLEAN	converted	NULL
 dbo	items	7	blob	blob	varbinary(64)	sys	varbinary(64)	BLOB	converted	NULL
 
 # The tables of schema sys are listed too, read as any table: every column converted, a sql_variant one as
-# its stored bytes (spec 093 T1's VARIANT for a backup is still to come).
+# VARIANT (spec 093 T8b).
 query TI
 SELECT state, count(*) FROM mssql_backup_columns('test/data/backup/full.bak', 'sys') GROUP BY ALL ORDER BY ALL;
 ----
-converted	1265
-stored_bytes	4
+converted	1269
 
 # One schema's, one table's; every family of a striped set, a compressed one.
 query I

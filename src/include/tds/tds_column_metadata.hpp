@@ -57,6 +57,9 @@ struct ColumnMetadata {
 	// column by whoever reads its COLMETADATA for a catalog (the stream, the describe, the RETURNING
 	// parser), before its type is asked. The parser leaves the default.
 	GeometryAs geometry_as = GeometryAs::Geometry;
+	// A sql_variant column's values as a record stores them (a backup's, spec 093 T8b: SplitDiskVariant),
+	// not a TDS row's envelope. Set by the backup reader only.
+	bool variant_disk_form = false;
 
 	//! COLMETADATA's UserType (4 bytes), kept since spec 093 T3: VECTOR_USER_TYPE marks a vector column
 	//! in every form it streams, the JSON text included (measured V1).
@@ -74,7 +77,7 @@ struct ColumnMetadata {
 	bool IsVectorText() const {
 		return user_type == VECTOR_USER_TYPE && (type_id == TDS_TYPE_BIGVARCHAR || type_id == TDS_TYPE_NVARCHAR);
 	}
-	//! The dimensions of a VECTORTYPE column (ParseTypeInfo checked them).
+	//! The dimensions of a VECTORTYPE column (the COLMETADATA parse checked them: CheckVector).
 	uint16_t VectorDimensions() const {
 		return static_cast<uint16_t>((max_length - VECTOR_HEADER_BYTES) / VectorElementBytes(vector_element_type));
 	}
@@ -171,26 +174,16 @@ public:
 	// Returns true if parsing succeeded, false if more data needed
 	// Throws on parse error
 	static bool Parse(const uint8_t *data, size_t length, size_t &bytes_consumed, std::vector<ColumnMetadata> &columns);
-
-private:
-	// Parse a single column definition
-	static bool ParseColumn(const uint8_t *data, size_t length, size_t &offset, ColumnMetadata &column);
-
-	// Parse type-specific metadata (length, precision, scale, collation)
-	static bool ParseTypeInfo(const uint8_t *data, size_t length, size_t &offset, ColumnMetadata &column);
-
-	// Parse B_VARCHAR column name
-	static bool ParseColumnName(const uint8_t *data, size_t length, size_t &offset, std::string &name);
 };
 
 // Spec 058 D1-alt. The skip walk's job per value is tiny — read a length
-// prefix, bounds-check, advance — but SkipValue selects it with a ~30-case
-// switch on type_id PER VALUE. The wire has only four framing shapes, and
-// which one a column uses is fixed at COLMETADATA, so the parser resolves each
-// column to a form ONCE and the walk dispatches on a 2-bit form from a
-// contiguous array instead. Measured before the change: the whole walk is
-// 1.7–2.1 ns/value, ~13% of the entire client-side read of a cheap type
-// (spec 058 §3a/T0e).
+// prefix, bounds-check, advance — but SkipValue selects it by type_id PER
+// VALUE (a ~30-case switch when this was measured, a table now). The wire has
+// only four framing shapes, and which one a column uses is fixed at
+// COLMETADATA, so the parser resolves each column to a form ONCE and the walk
+// dispatches on a 2-bit form from a contiguous array instead. Measured before
+// the change: the whole walk is 1.7–2.1 ns/value, ~13% of the entire
+// client-side read of a cheap type (spec 058 §3a/T0e).
 //
 // SLOW keeps the legacy SkipValue/SkipValueNBC as the one implementation of
 // the hard forms: PLP chunk lists, the TEXT/NTEXT/IMAGE text-pointer form and
@@ -204,7 +197,7 @@ struct SkipDesc {
 	uint8_t width;	// FIXED: payload bytes; other forms: unused
 };
 
-//! Defined in tds_row_reader.cpp beside the switch it mirrors.
+//! Defined in tds_row_reader.cpp beside the legacy walk's framing table, which it mirrors.
 SkipDesc ResolveSkipForm(const ColumnMetadata &col);
 
 }  // namespace tds

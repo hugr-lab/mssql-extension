@@ -26,5 +26,20 @@ OUT="${HERE}/open_tail" VERSION="${VERSION}" FIXTURES=open_tail "${HERE}/../../b
 OUT="${HERE}/history_break" VERSION="${VERSION}" FIXTURES=history_break "${HERE}/../../backup/gen/generate.sh"
 # CLR columns of every storage form: a Format.Native user type stored at a fixed offset as binary (spec 093).
 OUT="${HERE}/clr" VERSION="${VERSION}" FIXTURES=clr "${HERE}/../../backup/gen/generate.sh"
+# The CLR system types in every storage form, read by the TDS path's kernels (spec 093 T8).
+OUT="${HERE}/clr_types" VERSION="${VERSION}" FIXTURES=clr_types "${HERE}/../../backup/gen/generate.sh"
+# Sparse columns: the record's sparse vector, every type, ALTER ... ADD / DROP SPARSE, a column set (spec 086 PR 3).
+OUT="${HERE}/sparse" VERSION="${VERSION}" FIXTURES=sparse "${HERE}/../../backup/gen/generate.sh"
+# Changes at known points of a backup's copy, the backup written into a FIFO (review of #591: D11's status).
+# Committed, so it must have caught its window (the lane's, regenerated, is compared as fuzzy whatever it
+# caught): generate.sh fails rather than write one that did not.
+OUT="${HERE}/tail_window" VERSION="${VERSION}" FIXTURES=tail_window TAIL_WINDOW_REQUIRED=1 \
+	"${HERE}/../../backup/gen/generate.sh"
+# sql_variant of every base type in every storage form, a full and a differential (spec 093 T8b).
+OUT="${HERE}/variant" VERSION="${VERSION}" FIXTURES=variant "${HERE}/../../backup/gen/generate.sh"
+# datetime2(7) at TIMESTAMP_NS's edges and datetime2's, a temporal table, a full and a differential (spec 093 T8c).
+OUT="${HERE}/datetime2" VERSION="${VERSION}" FIXTURES=datetime2 "${HERE}/../../backup/gen/generate.sh"
+# SQL Server 2025's vector, float32 and float16, in every storage form, a full and a differential (spec 093 T8d).
+OUT="${HERE}/vector" VERSION="${VERSION}" FIXTURES=vector "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

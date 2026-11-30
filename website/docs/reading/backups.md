@@ -139,7 +139,7 @@ SELECT schema_name, view_name, definition FROM mssql_backup_views('/backups/sale
 | `created`, `modified` | `TIMESTAMP` | `sys.tables.create_date` / `modify_date` |
 | `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (a clustered columnstore, for now; ROW and PAGE compression are read) |
 | `fuzzy_status`, `open_transactions`, `stale_transactions` | `VARCHAR`, `INTEGER`, `INTEGER` | `consistent`, `stale`, `dirty` or `stale+dirty` (see [A backup taken under writes](#a-backup-taken-under-writes)); the transactions whose open changes the table's page copies hold, and those whose finished changes they lack |
-| `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, or for now `BLOB`, its stored bytes, for `sql_variant`, `xml`, `geometry` / `geography`, `hierarchyid`, `vector` and `json`, which a later release converts), `decodable` (false only for a column the scan cannot read: a computed one not persisted, a sparse one), `reason` (why a column is not converted or not readable) |
+| `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, or for now `BLOB`, its stored bytes, for `xml`, `vector` and `json`, which a later release converts, and for a user CLR type), `decodable` (false only for a column the scan cannot read: a computed one not persisted, and a sparse table's column set, `COLUMN_SET FOR ALL_SPARSE_COLUMNS`, whose sparse columns are read one by one), `reason` (why a column is not converted or not readable) |
 | `allocation_units` | `LIST(STRUCT(…))` | the table's allocation units: `au_id`, `type` (`IN_ROW_DATA`, `LOB_DATA`, `ROW_OVERFLOW_DATA`), `rowset_id`, `index_id`, `partition_number`, `compression`, `filegroup_id`, `first_page`, `root_page`, `first_iam_page`, `live_pages` (NULL for now) |
 | `partitioning` | `STRUCT(…)` | for a partitioned table (NULL on a filegroup): `function_name`, `scheme_name`, `column_name`, `column_id`, `parameter_type`, `range_right`, `boundaries` (a list of `VARIANT`s in the parameter's type, in boundary order; a NULL boundary is a NULL element), `destinations` (the filegroup of each partition), `next_used`, and `reason` when the reader cannot give it exactly (the boundaries are then NULL, never a partial list; the destinations and `next_used` are still given when only a boundary's value could not be read). The table's rows are read either way |
 | `partitions` | `LIST(STRUCT(…))` | every partition: `partition_number`, `rows`, `compression`, `filegroup` |
@@ -159,9 +159,8 @@ The states:
 | state | meaning |
 |---|---|
 | `converted` | read as `duckdb_type` |
-| `stored_bytes` | read as its stored bytes (`BLOB`) until its type's conversion comes: `sql_variant`, `xml`, `geometry` / `geography`, `hierarchyid`, `vector`, `json` |
-| `not_stored` | a computed column that is not persisted: it has no stored value |
-| `storage_format` | a sparse column or a column set: its value is in the row's sparse vector, read in a later release |
+| `stored_bytes` | read as its stored bytes (`BLOB`): a type whose conversion comes later (`xml`, `vector`, `json`), and a user CLR type, opaque by design |
+| `not_stored` | a computed column that is not persisted, or a column set: it has no stored value (a column set's sparse columns are read one by one) |
 
 A value stored off row -- `text` / `ntext` / `image`, a MAX type's long value, a value pushed off a
 row past 8,060 bytes -- is read like one in row, so it has no state of its own. The `schema` and
@@ -228,11 +227,25 @@ resource database's tables (`sys.trace_xe_event_map`, ...) are listed by the dat
 schema `sys` included --, typed as
 `TYPE mssql` reads them over a connection (`mssql_catalog_native_types` off: a plain `VARCHAR` for a
 string). Every collation is converted, the double-byte code pages (Japanese, Chinese, Korean)
-included. A type whose conversion comes in a later release -- `sql_variant`, `xml`, `geometry` /
-`geography`, `hierarchyid`, `vector`, `json` -- is returned as its stored bytes, a `BLOB`; no column
-is refused for its type. A column the scan cannot read -- a computed column that is not persisted (no
-stored value) or a sparse column -- is left out of `SELECT *`; a query that names it is refused,
-with the reason (`mssql_backup_tables.columns`).
+included. `geometry`, `geography` and `hierarchyid` are decoded by the same code `TYPE mssql` uses:
+`geometry` as `GEOMETRY`, `geography` as `GEOMETRY('OGC:CRS84')` (longitude first), Z / M kept,
+`hierarchyid` as its `ToString()` text (`/1/2/`). A curve or FullGlobe, which a `GEOMETRY` cannot hold,
+is NULL with one WARNING per column; `geometry_as := 'wkb'` (ISO WKB, the curves included) or
+`'native'` (the stored bytes), on the call or as an ATTACH option, reads them, as `TYPE mssql`'s ATTACH
+option does. A value whose stored bytes cannot be read as its type (a damaged page) is NULL with one
+WARNING per column too, its row read; `mssql_backup_transaction_records` keeps such a row image as its
+bytes. A `sql_variant` is a `VARIANT`, each value in its own base type, as `TYPE mssql` reads it (a
+string under a collation with no code page here, its bytes, with one WARNING per column). A `datetime2(7)`
+is a `TIMESTAMP_NS`, as `TYPE mssql` reads it by default: a value outside 1677–2262 (a temporal table's
+period end, 9999-12-31, say) is NULL with one WARNING per column, its row read; `datetime2_7_as :=
+'timestamp'`, on the call, as an ATTACH option or as the `mssql_datetime2_7_as` setting, reads the column
+as a `TIMESTAMP` over 0001–9999, the 100 ns digit truncated. A type whose
+conversion comes in a later release -- `xml`, `vector`,
+`json` -- and a user CLR type are returned as their stored bytes, a `BLOB`; no column is refused for
+its type. Sparse columns are read like the others, from the row's sparse vector. A column the scan
+cannot read -- a computed column that is not persisted, or a column set (neither has a stored value; a
+column set's sparse columns are read one by one) -- is left out of `SELECT *`; a query that names it is
+refused, with the reason (`mssql_backup_tables.columns`).
 
 Values stored off row are read like the others: `text` / `ntext` / `image`, a `varchar(max)` /
 `nvarchar(max)` / `varbinary(max)` / `xml` value too long for its row, and a value a row past 8,060
@@ -313,9 +326,15 @@ restored database holds it in its rows' changes; one it names may differ in the 
 changed. (The query above keeps a NULL status: the tail could not be read, so nothing is known.)
 
 The status counts the log's row changes -- inserts, deletes and updates of rows, a rollback's undo
-included. What the log records otherwise is not counted yet: a bulk load logged as pages rather than
-rows, a `TRUNCATE TABLE`, a partition switch and other DDL run while the backup ran leave the tables
-they touched `consistent` (for now), though `RESTORE` would give them as those left them.
+included --, a bulk load logged as page images (`INSERT … WITH (TABLOCK)` into a heap) and extents freed
+from a table (a small table's `TRUNCATE TABLE`), each also when a transaction rolled back after the copy
+undid it (a bulk load's pages freed, a `TRUNCATE`'s extents given back), or is still open (a `TRUNCATE` the
+`RESTORE` undoes: the table reads `dirty`). An index rebuilt while the backup ran frees its old
+extents the same way, so its table reads `stale` though its rows are the ones `RESTORE` gives. What the
+log records otherwise is not counted yet: a large table's `TRUNCATE` (its extents freed later, in the
+background), a partition switch and other DDL leave the tables they touched `consistent` (for now),
+though `RESTORE` would give them as those left them. A log whose blocks do not follow one another is not
+read, as one that ends short of the backup's end.
 
 What a function that reads a table's rows does with one that is not consistent is its `fuzzy :=`
 parameter, else the `fuzzy` option of `ATTACH … (TYPE mssql_backup)`, else the `mssql_backup_fuzzy`
@@ -384,7 +403,7 @@ record before it), `operation` and `context` (`fn_dblog`'s names, `LOP_INSERT_RO
 
 | operation | `contents` |
 |---|---|
-| `LOP_INSERT_ROWS` | `{rows: [...]}`: the rows inserted (a page split moves many in one record), each a struct of the table's columns as `mssql_backup_scan` reads them |
+| `LOP_INSERT_ROWS` | `{rows: [...]}`: the rows inserted (a page split moves many in one record), each a struct of the table's columns as `mssql_backup_scan` reads them -- but a `geometry` / `geography` value as its ISO WKB (a `BLOB`, the curves included: the records have no WARNING to say a NULL) |
 | `LOP_DELETE_ROWS` | `{row: {...}}`: the row deleted, as it was (NULL when the record logs none) |
 | `LOP_MODIFY_ROW` | `{offset, size, before, after}`: the bytes changed in the row |
 | `LOP_MODIFY_COLUMNS` | `{ranges: [{offset, before, after}, ...]}` |
@@ -460,6 +479,8 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `diff` | A differential backup to read over the attached full ([above](#a-differential-over-its-full)) |
 | `history`, `snapshot_version`, `snapshot_time` | A history of backups ([below](#a-history-of-backups)) |
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
+| `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
+| `datetime2_7_as` | What its `datetime2(7)` columns are read as: `'timestamp_ns'` or `'timestamp'`, as `TYPE mssql`'s option ([above](#rows)); unset, the `mssql_datetime2_7_as` setting at ATTACH; a call's `datetime2_7_as :=` wins over it |
 
 The filters work as `TYPE mssql`'s. An object is kept when it passes the filter -- it matches it, or
 no filter is given -- and does not match the exclusion, so an exclusion alone keeps everything else:

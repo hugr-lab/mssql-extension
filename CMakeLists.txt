@@ -133,6 +133,9 @@ endif()
 set(EXTENSION_SOURCES
     src/mssql_extension.cpp
     src/mssql_secret.cpp
+    src/mssql_connection_error.cpp
+    src/mssql_connection_info.cpp
+    src/mssql_connection_string.cpp
     src/mssql_storage.cpp
     src/mssql_functions.cpp
     src/mssql_function_docs.cpp
@@ -183,6 +186,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_collation.cpp
     src/backup/backup_container.cpp
     src/backup/backup_function_common.cpp
+    src/backup/backup_type_forms.cpp
     src/backup/backup_history.cpp
     src/backup/backup_iam.cpp
     src/backup/backup_lob.cpp

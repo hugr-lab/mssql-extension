@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page names diffs"): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2"): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -16,7 +16,8 @@
 # 530000 by default); rows.sql, the record forms of user tables (E20: version tags, forwarding, the
 # uniquifier, ghosts, row-overflow, added columns of a partitioned table); dbcs.sql, varchar under the
 # double-byte code pages (PR 2d); lob.sql, values stored off row in every form (PR 3: lob_full plain,
-# lob_xpress compressed); cd.sql, ROW-compressed tables (spec 086 PR 1: cd_full plain, cd_xpress compressed); page.sql, PAGE-compressed ones (spec 086 PR 2: page_full, page_xpress); names.sql, a
+# lob_xpress compressed); cd.sql, ROW-compressed tables (spec 086 PR 1: cd_full plain, cd_xpress compressed); page.sql, PAGE-compressed ones (spec 086 PR 2: page_full, page_xpress); sparse.sql, sparse columns (spec 086 PR 3, E24: sparse_full, then sparse_changes.sql's sparse_diff, both
+# compressed, paired as sparse_over; also committed under test/data/backup/sparse, made by its generate.sh); names.sql, a
 # case-sensitive database whose tables differ only in case, and names with spaces, quotes, ] and dots (spec 085 PR 4b);
 # fuzzy.sql, E3's controls under load (spec 085 PR 5: fuzzy_base, then fuzzy_full, fuzzy_xpress and fuzzy_diff
 # taken while three sessions commit and one transaction stays open; fuzzy_over pairs the last with the first);
@@ -31,7 +32,23 @@
 # not run by default; committed under test/data/backup/history_break, made by its generate.sh);
 # clr.sql, CLR columns of every storage form: a Format.Native user type (test/clr's assembly) stored at a fixed
 # offset as binary, a user type past 8000 bytes, hierarchyid and geometry, uncompressed, ROW, PAGE and a heap
-# (clr_full; not run by default; committed under test/data/backup/clr, made by its generate.sh);
+# (clr_full; not run by default; committed under test/data/backup/clr, made by its generate.sh); clr_types.sql,
+# the CLR system types -- every geometry / geography form T5 reads, hierarchyid's -- in every storage form and
+# off row (spec 093 T8: clr_types_full, then clr_types_changes.sql's clr_types_diff, paired as clr_types_over;
+# 2025's committed under test/data/backup/clr_types); variant.sql,
+# sql_variant of every base type in every storage form and off row, then variant_changes.sql's changes and a
+# differential (spec 093 T8b: variant_full, variant_diff, paired as variant_over; 2025's committed under
+# test/data/backup/variant); datetime2.sql, datetime2(7) at TIMESTAMP_NS's edges and datetime2's in every
+# storage form, a temporal table, then datetime2_changes.sql's changes and a differential (spec 093 T8c:
+# datetime2_full, datetime2_diff, paired as datetime2_over; 2025's committed under test/data/backup/datetime2); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
+# dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
+# (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
+# committed under test/data/backup/vector);
+# tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
+# script reads, held in its first data pass and inside its second (review of #591: tail_window_full, compared
+# with its RESTORE as compare_rows.sh's FUZZY; committed under test/data/backup/tail_window, made by its
+# generate.sh, which sets TAIL_WINDOW_REQUIRED=1: a backup that missed its window fails, where the lane's
+# only says so);
 # bench_changes.sql, a benchmark of 10 million rows and differentials of 10k / 110k / 1.1M changes and an index rebuild
 # (PR 4c-3: bench_full, bench_diff_*, each also compressed as *_x; not run by default). A fixture's backups come with the server's own catalog of them where it holds
 # still (<set>.tables.txt / .columns.txt / .views.txt: catalog_golden.sql, run by golden() below).
@@ -49,7 +66,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page names diffs}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -181,6 +198,10 @@ for fixture in ${FIXTURES}; do
 		hex="$(tr -d ' \n' <"${HERE}/../../data/clr/mssql_test_udt.dll.hex")"
 		printf "DECLARE @b varbinary(max) = 0x%s;\nDECLARE @h varbinary(64) = HASHBYTES('SHA2_512', @b);\nIF NOT EXISTS (SELECT 1 FROM sys.trusted_assemblies WHERE hash = @h) EXEC sys.sp_add_trusted_assembly @h, N'mssql_test_udt';\nCREATE ASSEMBLY MssqlTestUdt FROM @b WITH PERMISSION_SET = SAFE;\n" \
 			"${hex}" | docker exec -i -u 0 "${CONTAINER}" sh -c 'cat >/tmp/gen/clr_assembly.sql && chmod 644 /tmp/gen/clr_assembly.sql'
+	fi
+	if [ "${fixture}" = vector ] && [ "${major}" -lt 17 ]; then
+		echo ">> skipping vector.sql: SQL Server ${major} has no vector type (2025 on)"
+		continue
 	fi
 	echo ">> running ${fixture}.sql"
 	run_sql "${fixture}.sql"
@@ -351,6 +372,14 @@ for fixture in ${FIXTURES}; do
 		sets+=("page_full|page_full.bak" "page_xpress|page_xpress.bak" "page_diff|page_diff.bak")
 		overlays+=("page_over|page_full|page_diff")
 		;;
+	sparse)
+		# Sparse columns (spec 086 PR 3: the record's sparse vector, E24), compressed; then sparse_changes.sql's
+		# changes and differential, as page's.
+		golden bak_sparse sparse_full
+		run_sql sparse_changes.sql
+		sets+=("sparse_full|sparse_full.bak" "sparse_diff|sparse_diff.bak")
+		overlays+=("sparse_over|sparse_full|sparse_diff")
+		;;
 	names)
 		# Names DuckDB holds otherwise (spec 085 PR 4b): a case-sensitive database, spaces, quotes.
 		golden bak_names names_full
@@ -383,6 +412,170 @@ for fixture in ${FIXTURES}; do
 	switch_in)
 		# A partition switched in with no shrink after it (spec 085 PR 4c-3): only the catalog tells.
 		sets+=("switch_full|switch_full.bak" "switch_diff|switch_diff.bak")
+		;;
+	clr_types)
+		# Then clr_types_changes.sql's changes and differential (review of #621: the change listing on two states).
+		run_sql clr_types_changes.sql
+		sets+=("clr_types_full|clr_types_full.bak" "clr_types_diff|clr_types_diff.bak")
+		overlays+=("clr_types_over|clr_types_full|clr_types_diff")
+		;;
+	variant)
+		# sql_variant (spec 093 T8b), compressed; then variant_changes.sql's changes and differential.
+		golden bak_variant variant_full
+		run_sql variant_changes.sql
+		sets+=("variant_full|variant_full.bak" "variant_diff|variant_diff.bak")
+		overlays+=("variant_over|variant_full|variant_diff")
+		;;
+	vector)
+		# vector (spec 093 T8d), compressed; then vector_changes.sql's changes and differential. 2025 on.
+		golden bak_vector vector_full
+		run_sql vector_changes.sql
+		sets+=("vector_full|vector_full.bak" "vector_diff|vector_diff.bak")
+		overlays+=("vector_over|vector_full|vector_diff")
+		;;
+	datetime2)
+		# datetime2(7) at TIMESTAMP_NS's edges and datetime2's (spec 093 T8c), compressed; then
+		# datetime2_changes.sql's changes and differential.
+		golden bak_datetime2 datetime2_full
+		run_sql datetime2_changes.sql
+		sets+=("datetime2_full|datetime2_full.bak" "datetime2_diff|datetime2_diff.bak")
+		overlays+=("datetime2_over|datetime2_full|datetime2_diff")
+		;;
+	tail_window)
+		# Changes at known points of a backup's data copy (spec 085 D11, review of #591; run by default, so the
+		# lane checks it on every version; 2025's committed under test/data/backup/tail_window by its
+		# generate.sh). The two open transactions first, in the background; their output to logs in /tmp,
+		# which the server's user can write.
+		for s in open parallel; do
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/tail_window_'"${s}"'.log 2>&1' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/tail_window_${s}.sql"
+		done
+		tw_failed() {	# $1 = what went wrong
+			echo "ERROR: the tail_window fixture $1; its logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/tail_window_*.log 2>/dev/null' >&2 || true
+			exit 1
+		}
+		tw_wait() {	# $1 = a query answering 1 when what is waited for holds
+			local _
+			for _ in $(seq 1 300); do
+				[ "$(scalar "$1" || true)" = 1 ] && return 0
+				sleep 0.2
+			done
+			return 1
+		}
+		tw_lsn() {	# the log's end, in RESTORE HEADERONLY's numeric form (VLF * 10^15 + offset * 10^5 + slot):
+			# sys.dm_db_log_stats takes no lock (fn_dblog in the database waited out its lock timeout, 1222,
+			# beside the open transactions)
+			scalar "SELECT CAST(CONVERT(bigint, CONVERT(varbinary(4), LEFT(l, 8), 2)) AS decimal(25, 0))
+				* 1000000000000000 + CONVERT(bigint, CONVERT(varbinary(4), SUBSTRING(l, 10, 8), 2)) * 100000
+				+ CONVERT(int, CONVERT(varbinary(2), RIGHT(l, 4), 2))
+				FROM (SELECT log_end_lsn AS l FROM sys.dm_db_log_stats(DB_ID(N'bak_tail_window'))) d"
+		}
+		lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
+			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
+		}
+		tw_wait "SELECT CASE WHEN (SELECT COUNT(*) FROM bak_tail_window.dbo.rollback_insert WITH (READUNCOMMITTED)) = 150
+			AND (SELECT COUNT(*) FROM bak_tail_window.dbo.rollback_delete WITH (READUNCOMMITTED)) = 50
+			AND (SELECT n FROM tw_control.dbo.opened WITH (READUNCOMMITTED)) = 1
+			AND (SELECT COUNT(*) FROM bak_tail_window.dbo.parallel_open WITH (READUNCOMMITTED)) = 2000 THEN 1 ELSE 0 END" ||
+			tw_failed "open transactions did not make their changes in 60 s"
+		# A trial backup of the same layout: where its second data pass starts is where the real one's does (a
+		# stream header, so at a multiple of 512 -- an MSDA of the filler's random bytes is not), and where its
+		# log (MQTL) does.
+		tw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'tail_window_full'"
+		sql -Q "BACKUP DATABASE bak_tail_window TO DISK = '${DIR}/tail_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${tw_with}" >/dev/null
+		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/tail_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/tail_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+		docker exec "${CONTAINER}" rm -f "${DIR}/tail_window_trial.bak" "${DIR}/tail_window_chain.bak" "${DIR}/tail_window_chain.trn"
+		# The reader holds twice. With a second data pass (2019 on): 512 KiB in (within the first pass), then
+		# 256 KiB or more past the second pass's start (tail_window_pass1.sql at the first, pass2.sql at the
+		# second). SQL Server 2017 copies the data once (its pages changed meanwhile are in the log only: the
+		# lane's 2017 backups): one hold, 512 KiB before its log -- inside the filler, the file's last extents,
+		# past the other tables' pages -- for pass2.sql, the first hold's script skipped. The holds place the
+		# scripts only roughly: the server reads ahead of its writes by more than its buffers (measured on 2019,
+		# #631's lane: a run held at 512 KiB had already copied the filler, megabytes on; another started its
+		# second pass after every change of pass2.sql). So what the copy caught is checked below, from the
+		# server's own answer, not assumed; the lane compares the set as fuzzy whatever it caught.
+		if [ -n "${pass2}" ]; then
+			hold1=8
+			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+			first_script=tail_window_pass1.sql
+			[ "${hold2}" -gt 0 ] || tw_failed "second data pass at ${pass2}, before the first hold"
+			echo ">> tail_window: the second data pass at ${pass2}; the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+		else
+			[ -n "${log_at}" ] || tw_failed "trial backup has neither a second data pass nor a log stream"
+			hold1=$(((log_at - 524288) / 65536))
+			hold2=0
+			first_script=""
+			[ "${hold1}" -gt 8 ] || tw_failed "log stream at ${log_at}, too close to the data's start"
+			echo ">> tail_window: one data pass, its log at ${log_at}; the reader holds at ${hold1} blocks of 64 KiB"
+		fi
+		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/tw.fifo ${DIR}/tw.h1 ${DIR}/tw.g1 ${DIR}/tw.h2 ${DIR}/tw.g2 && mkfifo ${DIR}/tw.fifo"
+		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/tw.h1;
+			while [ ! -e ${DIR}/tw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+			touch ${DIR}/tw.h2; while [ ! -e ${DIR}/tw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/tw.fifo >${DIR}/tail_window_full.bak"
+		# The backup through the FIFO. It writes every block, then fails to set the file's size (error 31 in
+		# DiskChangeFileSize, 3013; measured on 2022 and 2025): a FIFO has none. The file is whole -- RESTORE
+		# VERIFYONLY below. A version that sets no size ends it with its success line, also taken.
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/tail_window_backup.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_tail_window TO DISK = '${DIR}/tw.fifo' WITH FORMAT, INIT, ${tw_with}"
+		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+		for hold in 1 2; do
+			for _ in $(seq 1 300); do
+				docker exec "${CONTAINER}" test -e "${DIR}/tw.h${hold}" && break
+				sleep 0.2
+			done
+			docker exec "${CONTAINER}" test -e "${DIR}/tw.h${hold}" || tw_failed "reader did not reach hold ${hold} in 60 s"
+			[ "$(scalar "${backing_up}" || true)" = 1 ] || tw_failed "backup was not running at hold ${hold}"
+			echo ">> tail_window: held $(scalar "SELECT CAST(percent_complete AS int) FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%'")% into the backup"
+			if [ "${hold}" = 2 ]; then
+				tw_before_pass2="$(tw_lsn)" || tw_failed "could not read the log's end before pass2.sql"
+				run_sql tail_window_pass2.sql
+			elif [ -n "${first_script}" ]; then
+				run_sql "${first_script}"
+				tw_after_pass1="$(tw_lsn)" || tw_failed "could not read the log's end after ${first_script}"
+			fi
+			docker exec "${CONTAINER}" touch "${DIR}/tw.g${hold}"
+		done
+		tw_wait "SELECT 1 - (${backing_up#SELECT })" || tw_failed "backup did not end 60 s after the reader went on"
+		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/tail_window_backup.log; then
+			tw_failed "backup said more than its FIFO's size error"
+		fi
+		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/tail_window_full.bak'" >/dev/null || tw_failed "backup does not verify"
+		# The window, from the server's answer: a full backup checkpoints where its last data pass starts
+		# (CheckpointLSN; the second pass's, measured: #631's lane). pass2.sql's changes must come after it,
+		# else they are in the copy and its tables read consistent; with a second pass, pass1.sql's before it,
+		# else the filler is stale. A necessary condition only (where the last pass was when pass2.sql ran is
+		# not in the header): the committed set's scenarios are checked by mssql_backup_tail_window.test.
+		# Whether log_end_lsn is the last record's LSN or the next one's, a checkpoint equal to it was written
+		# after every record before it, so it holds on both sides: a miss is CheckpointLSN > the log's end
+		# before pass2.sql, or < the log's end after pass1.sql.
+		tw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/tail_window_full.bak'" -s '|' -W |
+			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+		for v in "${tw_checkpoint}" "${tw_before_pass2}" ${first_script:+"${tw_after_pass1}"}; do
+			[[ "${v}" =~ ^[0-9]+$ ]] || tw_failed "an LSN of its window check is not a number: '${v}'"
+		done
+		tw_missed=""
+		if ! lsn_le "${tw_checkpoint}" "${tw_before_pass2}"; then
+			tw_missed="its last data pass checkpointed at ${tw_checkpoint}, after pass2.sql began (${tw_before_pass2})"
+		elif [ -n "${first_script}" ] && ! lsn_le "${tw_after_pass1}" "${tw_checkpoint}"; then
+			tw_missed="its second data pass checkpointed at ${tw_checkpoint}, before pass1.sql ended (${tw_after_pass1})"
+		fi
+		if [ -z "${tw_missed}" ]; then
+			echo ">> tail_window: the window held (CheckpointLSN ${tw_checkpoint})"
+		elif [ "${TAIL_WINDOW_REQUIRED:-0}" = 1 ]; then
+			tw_failed "missed its window: ${tw_missed}; generate it again"
+		else
+			echo ">> tail_window: WARNING: missed its window: ${tw_missed} (compared as fuzzy all the same)"
+			# On the run's summary too: a lane that misses it every time no longer exercises the dirty cases.
+			[ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::tail_window missed its window: ${tw_missed}"
+		fi
+		sql -Q "UPDATE tw_control.dbo.phase SET n = 3" >/dev/null
+		tw_wait "SELECT CASE WHEN (SELECT COUNT(*) FROM bak_tail_window.dbo.parallel_open WITH (READUNCOMMITTED)) = 0 THEN 1 ELSE 0 END" ||
+			tw_failed "open transaction did not end 60 s after it was asked to"
+		docker exec "${CONTAINER}" rm -f "${DIR}/tw.fifo" "${DIR}/tw.h1" "${DIR}/tw.g1" "${DIR}/tw.h2" "${DIR}/tw.g2"
+		run_sql tail_window_report.sql
+		sets+=("tail_window_full|tail_window_full.bak")
 		;;
 	history_break)
 		# A full restored over its database between two fulls (review of #612): a new recovery fork.

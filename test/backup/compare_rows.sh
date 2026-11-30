@@ -16,11 +16,20 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DIR="$(cd "${1:?usage: compare_rows.sh DIR}" && pwd)"
 : "${VERSION:?set VERSION (2017, 2019, 2022 or 2025)}"
 DUCKDB="${DUCKDB:-build/release/duckdb}"
-QUIET="${QUIET:-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress names_full diffs_full}"
+QUIET="${QUIET:-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full vector_full}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
-OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over}"
+OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over}"
+OVERLAYS_2025="${OVERLAYS_2025-vector_over}"
+if [ "${VERSION}" = 2025 ]; then
+	OVERLAYS="${OVERLAYS} ${OVERLAYS_2025}"
+fi
+# The quiet sets also compared with geometry_as 'native' on both sides (spec 093 T8).
+GEOMETRY_NATIVE="${GEOMETRY_NATIVE-clr_types_full}"
+# The quiet sets also compared with datetime2_7_as 'timestamp' on both sides (spec 093 T8c).
+DATETIME2_TIMESTAMP="${DATETIME2_TIMESTAMP-datetime2_full}"
+DATETIME2_TIMESTAMP_OVER="${DATETIME2_TIMESTAMP_OVER-datetime2_over}"  # and these pairs of overlays.txt
 IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/gen/images.txt")"
 [ -n "${IMAGE}" ] || { echo "ERROR: no image for VERSION=${VERSION} in images.txt" >&2; exit 1; }
 CONTAINER="${CONTAINER:-mssql-bak-rows}"
@@ -88,6 +97,31 @@ while IFS='|' read -r name files; do
 	else
 		failed=$((failed + 1))
 	fi
+	# Spec 093 T8 (review of #621): the spatial columns compared again as their stored bytes on both sides, so
+	# a curve's or FullGlobe's bytes -- NULL on both under the default -- are the server's own, not only what
+	# the shared kernel makes of them.
+	case " ${GEOMETRY_NATIVE} " in
+	*" ${name} "*)
+		echo ">> ${name} (geometry_as 'native')"
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --geometry-as native "${local_files}"; then
+			compared=$((compared + 1))
+		else
+			failed=$((failed + 1))
+		fi
+		;;
+	esac
+	# Spec 093 T8c: datetime2(7) compared again as TIMESTAMP on both sides, so the values TIMESTAMP_NS cannot
+	# hold -- NULL on both under the default -- are the server's own.
+	case " ${DATETIME2_TIMESTAMP} " in
+	*" ${name} "*)
+		echo ">> ${name} (datetime2_7_as 'timestamp')"
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --datetime2-7-as timestamp "${local_files}"; then
+			compared=$((compared + 1))
+		else
+			failed=$((failed + 1))
+		fi
+		;;
+	esac
 	sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 done <"${DIR}/sets.txt"
@@ -112,7 +146,7 @@ stage_set() {
 # Every pair asked for must be there: a diffs fixture that failed to generate is a failure, not a skip.
 for want in ${OVERLAYS}; do
 	if [ ! -f "${DIR}/overlays.txt" ] || ! awk -F'|' -v n="${want}" '$1 == n { found = 1 } END { exit !found }' "${DIR}/overlays.txt"; then
-		echo "ERROR: ${want} is not in ${DIR}/overlays.txt (OVERLAYS='' compares no pair)" >&2
+		echo "ERROR: ${want} is not in ${DIR}/overlays.txt (OVERLAYS='' OVERLAYS_2025='' compares no pair)" >&2
 		failed=$((failed + 1))
 	fi
 done
@@ -145,6 +179,17 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		else
 			failed=$((failed + 1))
 		fi
+		case " ${DATETIME2_TIMESTAMP_OVER} " in
+		*" ${name} "*)
+			echo ">> ${name} (datetime2_7_as 'timestamp')"
+			if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --datetime2-7-as timestamp --diff "${diff_files}" \
+				"${full_files}"; then
+				compared=$((compared + 1))
+			else
+				failed=$((failed + 1))
+			fi
+			;;
+		esac
 		sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 	done <"${DIR}/overlays.txt"
@@ -154,12 +199,21 @@ fi
 # overlays.txt among them (FUZZY_OVERLAYS), restored -- RESTORE recovers them: the tail redone, its open
 # transactions undone -- and compared with --fuzzy: each table's fuzzy_status against whether it differs.
 # Every one asked for must be there.
-FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress}"
+# tail_window (changes made while its backup copies, review of #591) among them, checked the same way: what
+# the copy caught is the server's timing, so no table is required to differ (its scenarios are checked on the
+# committed test/data/backup/tail_window). Per set (set=schema.table,...): FUZZY_FLAGGED_EQUAL the tables that
+# may read stale while equal (an index rebuilt in the tail).
+FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full}"
 FUZZY_OVERLAYS="${FUZZY_OVERLAYS-fuzzy_over}"
+FUZZY_FLAGGED_EQUAL="${FUZZY_FLAGGED_EQUAL-tail_window_full=dbo.rebuilt}"
+of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
+	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
+}
 fuzzy_compare() {	# $1 = what, then compare_rows.py's arguments
 	local what="$1"
 	shift
-	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --fuzzy "$@"; then
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --fuzzy \
+		--flagged-equal "$(of_set "${what}" "${FUZZY_FLAGGED_EQUAL}")" "$@"; then
 		compared=$((compared + 1))
 	else
 		echo "ERROR: ${what}: a fuzzy_status disagrees with the RESTORE" >&2

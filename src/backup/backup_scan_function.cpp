@@ -27,6 +27,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "codec/clr/ssclrt_wkb.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -73,7 +74,7 @@ const column_t PAGE_LSN_COLUMN = VIRTUAL_COLUMN_START + 2;
 //! PR 3 (task 20, DQ-46): the row's values stored off row and their trees (backup_lob_map), NULL when
 //! it has none.
 const column_t LOB_COLUMN = VIRTUAL_COLUMN_START + 3;
-//! The columns the scan cannot read (no stored value, a sparse one) are
+//! The columns the scan cannot read (no stored value: a computed one not persisted, a column set) are
 //! virtual from here on: `SELECT *` leaves them out, and naming one refuses the query by name, with
 //! its reason (owner, review of #552).
 const column_t UNREAD_COLUMN_START = VIRTUAL_COLUMN_START + 16;
@@ -133,7 +134,7 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 		throw InvalidInputException("%s: %s.%s is not read: %s", data.function.c_str(), data.schema, data.table,
 									data.entry->reason);
 	}
-	ScanColumns columns = ScanColumnsOf(*data.entry);
+	ScanColumns columns = ScanColumnsOf(*data.entry, data.Forms());
 	data.column_ids = std::move(columns.column_ids);
 	data.types = std::move(columns.types);
 	data.names = std::move(columns.names);
@@ -169,6 +170,10 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 		// Over an attached name, the ATTACH's fuzzy option before the setting, as its tables' scans take it.
 		data->fuzzy = AttachedFuzzy(context, data->paths.front());
 	}
+	// Spec 093 T8 / T8c: the call's geometry_as and datetime2_7_as, else the ATTACH's, else (datetime2_7_as)
+	// the setting; checked now.
+	data->form_options = TypeFormOptionsOf(context, input.named_parameters, data->paths, function);
+	data->Forms();
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "max_threads" && !kv.second.IsNull()) {
 			if (kv.second.GetValue<int64_t>() < 1) {
@@ -256,6 +261,8 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	serializer.WritePropertyWithDefault<std::string>(111, "at_key", data.at.key);
 	serializer.WritePropertyWithDefault<std::string>(112, "fuzzy", data.fuzzy);
 	serializer.WritePropertyWithDefault<std::string>(113, "function", data.function, FUNCTION);
+	serializer.WritePropertyWithDefault<std::string>(114, "geometry_as", data.form_options.geometry_as);
+	serializer.WritePropertyWithDefault<std::string>(115, "datetime2_7_as", data.form_options.datetime2_7_as);
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -274,6 +281,8 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->at.key = deserializer.ReadPropertyWithDefault<std::string>(111, "at_key");
 	data->fuzzy = deserializer.ReadPropertyWithDefault<std::string>(112, "fuzzy");
 	data->function = deserializer.ReadPropertyWithExplicitDefault<std::string>(113, "function", FUNCTION);
+	data->form_options.geometry_as = deserializer.ReadPropertyWithDefault<std::string>(114, "geometry_as");
+	data->form_options.datetime2_7_as = deserializer.ReadPropertyWithDefault<std::string>(115, "datetime2_7_as");
 	BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);
 	// The plan's column positions and vectors are those it was bound with: a file at the same path that
 	// reads otherwise now (a nightly backup replaced: a column added, dropped, renamed or retyped) is
@@ -330,6 +339,7 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	idx_t lsn_output = DConstants::INVALID_INDEX;
 	idx_t lob_output = DConstants::INVALID_INDEX;
 	std::vector<idx_t> empty_outputs;  // COLUMN_IDENTIFIER_EMPTY (count(*)): a constant NULL
+	TypeWarnings type_warnings;		   // spec 093 T8
 
 	std::mutex claim;
 	std::shared_ptr<const PartitionCursor> cutting;	 // the partition units are being cut from
@@ -549,7 +559,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	// twice a row's variable values (buffers grow by doubling) -- and the virtual values, for a vector of
 	// the widest rows, or CHUNK_RESERVATION_BYTES with the chunk closing on what it staged; never past
 	// the budget unless one row is (then refused by name at the first chunk).
-	RecordStager probe(*data.entry, state->staged);
+	RecordStager probe(*data.entry, state->staged, data.Forms());
 	const uint64_t fixed = probe.FixedStagingBytes();
 	const uint64_t virtual_row = VirtualRowBytes(*state);
 	const uint64_t row = 2 * probe.VarRowBytes() + virtual_row;
@@ -582,7 +592,7 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	const auto &global = global_state->Cast<ScanGlobalState>();
 	auto local = make_uniq<ScanLocalState>();
 	local->pending_warned = &global.pending_warned;
-	local->stager = make_uniq<RecordStager>(*data.entry, global.staged);
+	local->stager = make_uniq<RecordStager>(*data.entry, global.staged, data.Forms());
 	local->stager->LimitBytes(global.chunk_allowance, global.virtual_row);
 	const PageStore &store = *data.catalog->pages->store;
 	const std::string fragment = "a fragment of a value of " + data.schema + "." + data.table + " stored off row";
@@ -987,7 +997,7 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 		if (fixed.Type() == RECORD_FORWARDED) {
 			at = ForwardedFrom(fixed, layout.table);
 		}
-		row = RowRecord::Fixed(fixed, RowVarCount(fixed, layout.table));
+		row = RowRecord::Fixed(fixed, layout);
 		record_end = fixed.End();
 	}
 	if (static_cast<uint32_t>(local.offsets[slot]) + record_end > local.bounds[slot]) {
@@ -1148,6 +1158,7 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 		global.rows_read += count;
 		WarnPendingValues(context, data, global, local);
 		local.stager->FinalizeChunk();
+		global.type_warnings.Say(context, data.function.c_str(), local.stager->TypeNotes());
 		WriteVirtual(global, local, output, count);
 		for (idx_t c : global.empty_outputs) {
 			output.data[c].SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -1181,6 +1192,10 @@ TableFunction MakeScanFunction(const LogicalType &path, bool catalog = false) {
 	f.GetSignature().AddKeywordOnly("max_memory", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	AddDiffParameter(f);
 	AddFuzzyParameter(f);
+	// Spec 093 T8: TYPE mssql's geometry_as; NULL (the default): the ATTACH's, else 'geometry'.
+	f.GetSignature().AddKeywordOnly("geometry_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	// Spec 093 T8c: TYPE mssql's datetime2_7_as; NULL (the default): the ATTACH's, else the setting.
+	f.GetSignature().AddKeywordOnly("datetime2_7_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	AddVersionParameters(f);
 	f.projection_pushdown = true;
 	f.get_partition_data = PartitionData;
@@ -1194,11 +1209,76 @@ TableFunction MakeScanFunction(const LogicalType &path, bool catalog = false) {
 
 }  // namespace
 
-ScanColumns ScanColumnsOf(const CatalogTable &table) {
+void TypeWarnings::Say(ClientContext &context, const char *function, const std::vector<RecordStager::TypeNote> &notes) {
+	for (const auto &n : notes) {
+		std::lock_guard<std::mutex> guard(lock_);
+		if (n.spatial.not_geometry > 0 && said_.insert(n.name + "|curve").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (%s) holds values a GEOMETRY cannot hold (a CircularString, "
+							   "CompoundCurve, CurvePolygon or FullGlobe, or collections nested deeper than 15), "
+							   "read as NULL, their rows read; geometry_as 'wkb' (ISO WKB, the curves included) or "
+							   "'native' (the stored bytes), on the call or as an ATTACH option, reads them",
+							   function, n.name.c_str(), n.type.c_str());
+		}
+		if (n.spatial.malformed > 0 && said_.insert(n.name + "|malformed").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (%s) holds values whose stored bytes cannot be read as %s (the "
+							   "first: %s), read as NULL, their rows read; geometry_as 'native' reads the stored "
+							   "bytes",
+							   function, n.name.c_str(), n.type.c_str(), n.type.c_str(),
+							   codec::ssclrt::DescribeStatus(n.spatial.first_malformed));
+		}
+		// Spec 093 T8c: a datetime2(7) outside TIMESTAMP_NS's range, NULL, as TYPE mssql says it (D8).
+		if (n.out_of_range > 0 && said_.insert(n.name + "|datetime2").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (datetime2(7)) holds values outside 1677-09-21 .. 2262-04-11, which "
+							   "TIMESTAMP_NS cannot hold, read as NULL, their rows read; datetime2_7_as 'timestamp' "
+							   "(TIMESTAMP over 0001-9999, the 100 ns digit truncated) reads them: as an ATTACH "
+							   "option, on the call, or SET mssql_datetime2_7_as = 'timestamp' before the ATTACH (or "
+							   "before a call over files)",
+							   function, n.name.c_str());
+		}
+		if (n.hierarchyid.malformed > 0 && said_.insert(n.name + "|hierarchyid").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (hierarchyid) holds values whose stored bytes cannot be read as a "
+							   "hierarchyid (the first: %s), read as NULL, their rows read",
+							   function, n.name.c_str(),
+							   codec::hierarchyid::DescribeStatus(n.hierarchyid.first_malformed));
+		}
+		// Spec 093 T8d: a vector's stored value that is no vector of the column's shape, NULL.
+		if (n.vector.malformed > 0 && said_.insert(n.name + "|vector").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (vector) holds values whose stored bytes are no vector of its "
+							   "declared shape (the first: %s), read as NULL, their rows read",
+							   function, n.name.c_str(), codec::sql_vector::DescribeStatus(n.vector.first_malformed));
+		}
+		// Spec 093 T8b: a sql_variant's value that is not one, NULL; a string the VARIANT cannot hold as
+		// text (TYPE mssql's rule, LogVariantNotes), its bytes.
+		if (n.variant.malformed > 0 && said_.insert(n.name + "|variant").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (sql_variant) holds values whose stored bytes cannot be read as a "
+							   "sql_variant (the first: %s), read as NULL, their rows read",
+							   function, n.name.c_str(), n.variant.first_malformed.c_str());
+		}
+		if (n.variant.unknown_collation + n.variant.invalid_utf8 > 0 && said_.insert(n.name + "|variant_text").second) {
+			const char *why = n.variant.unknown_collation && n.variant.invalid_utf8
+								  ? "under a collation this build has no code page for, or under a UTF-8 collation "
+									"with bytes that are not UTF-8"
+							  : n.variant.unknown_collation ? "under a collation this build has no code page for"
+															: "under a UTF-8 collation with bytes that are not UTF-8";
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (sql_variant) holds char / varchar values %s, read as their bytes (a "
+							   "BLOB inside the VARIANT)",
+							   function, n.name.c_str(), why);
+		}
+	}
+}
+
+ScanColumns ScanColumnsOf(const CatalogTable &table, const TypeForms &forms) {
 	ScanColumns result;
 	std::vector<UnreadColumn> unread;
 	for (const auto &c : table.columns) {
-		const ColumnReading reading = ReadingOf(c);
+		const ColumnReading reading = ReadingOf(c, forms);
 		if (!reading.readable) {
 			unread.push_back(UnreadColumn{c.DuckDBName(), reading.type, reading.note});
 			continue;
@@ -1247,7 +1327,7 @@ virtual_column_map_t ScanVirtualColumns(const std::vector<UnreadColumn> &unread)
 TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &entry,
 								   std::shared_ptr<const AttachedBackup> attached, const std::string &key,
 								   const std::string &schema, const std::string &table, const std::string &fuzzy,
-								   unique_ptr<FunctionData> &bind_data) {
+								   const TypeFormOptions &form_options, unique_ptr<FunctionData> &bind_data) {
 	auto data = make_uniq<ScanBindData>();
 	data->paths = {attached->name};
 	// A plan deserialized finds the version again by its backups and files, not its number.
@@ -1256,6 +1336,7 @@ TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &en
 	data->table = table;
 	data->table_entry = &entry;
 	data->fuzzy = fuzzy;
+	data->form_options = form_options;
 	data->attached = std::move(attached);
 	BindTable(context, *data, nullptr);
 	bind_data = std::move(data);

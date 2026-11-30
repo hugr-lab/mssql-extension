@@ -63,7 +63,7 @@ public:
 	MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 					   std::shared_ptr<const mssql::backup::BackupHistory> history, mssql::backup::BackupAt default_at,
 					   uint64_t default_version, std::shared_ptr<const mssql::backup::AttachedBackup> default_backup,
-					   Opener opener, Reader reader);
+					   Opener opener, Reader reader, mssql::backup::TypeFormOptions form_options);
 	~MSSQLBackupCatalog() override;
 
 	void Initialize(bool load_builtin) override;
@@ -108,6 +108,13 @@ public:
 	}
 	const std::string &Fuzzy() const {
 		return fuzzy_;
+	}
+	//! Spec 093 T8 / T8c: the `geometry_as` and `datetime2_7_as` ATTACH options (the latter with the setting
+	//! folded in at ATTACH), how its tables' geometry / geography and datetime2(7) columns are read; "" =
+	//! the default. Checked at ATTACH (TypeFormsOf), given to the constructor: its first state's tables are
+	//! built there.
+	const mssql::backup::TypeFormOptions &FormOptions() const {
+		return form_options_;
 	}
 
 	//! The versions now. A version named by number or time is resolved against them when a query is bound and
@@ -174,6 +181,7 @@ private:
 
 	std::string name_;
 	std::string fuzzy_;
+	mssql::backup::TypeFormOptions form_options_;
 	//! The version snapshot_version / snapshot_time chose at ATTACH, by its backups; empty: the latest.
 	std::string pinned_;
 	Opener opener_;

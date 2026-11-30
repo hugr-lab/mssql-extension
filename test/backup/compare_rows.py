@@ -24,7 +24,12 @@ does not) a table may differ, and its fuzzy_status (mssql_backup_tables) is chec
 a table that differs from the restored one must not be 'consistent', and one that does not differ must be
 (acceptance 6: every differing table flagged, no consistent table flagged). Only the rows are compared
 there: a fuzzy backup may hold a row twice (a split torn by the backup, E3§3), so _mssql_rid and
-_mssql_lob are not.
+_mssql_lob are not. A table differs too when a column's system type is not the restored one's (an ALTER
+COLUMN in the tail: the values may compare equal across the two types). --flagged-equal names the tables
+(schema.table, comma-separated) that may read 'stale' while equal: the status's known price (an index
+rebuilt in the tail frees its old extents as a TRUNCATE does, backup_fuzzy). Which tables differ is the
+server's timing (how far its copy was when a change was made: tail_window's holds do not decide it), so no
+table is required to differ: the scenarios are checked on the committed tail_window backup.
 """
 import argparse
 import json
@@ -47,13 +52,17 @@ def tsql_ident(s):
 
 
 class Session:
-    def __init__(self, binary, port, password, database):
+    def __init__(self, binary, port, password, database, geometry_as="", datetime2_7_as=""):
         self.binary = binary
         self.password = password
         dsn = (f"Server=localhost,{port};Database={database};User Id=sa;Password={password};"
                "Encrypt=yes;TrustServerCertificate=yes")
+        # No log on the console: a WARNING (a curve read as NULL, spec 093 T8) would be printed into the JSON.
         self.preamble = (".output /dev/null\n"
-                         f"ATTACH {sql_string(dsn)} AS srv (TYPE mssql, native_types false);\n"
+                         "SET enable_logging = false;\n"
+                         f"ATTACH {sql_string(dsn)} AS srv (TYPE mssql, native_types false"
+                         f"{', geometry_as ' + sql_string(geometry_as) if geometry_as else ''}"
+                         f"{', datetime2_7_as ' + sql_string(datetime2_7_as) if datetime2_7_as else ''});\n"
                          ".output\n")
 
     def mask(self, text):
@@ -159,12 +168,20 @@ def main():
     parser.add_argument("--diff", default="", help="a differential to lay over the backup: its stripes comma-separated")
     parser.add_argument("--log", default="",
                         help="compare the backup's log with fn_dump_dblog over these server paths (comma-separated)")
+    parser.add_argument("--geometry-as", default="",
+                        help="read geometry / geography as this on both sides (spec 093 T8: 'native' compares the "
+                             "stored bytes, the curves included, with the server's own)")
+    parser.add_argument("--datetime2-7-as", default="",
+                        help="read datetime2(7) as this on both sides (spec 093 T8c: 'timestamp' compares the values "
+                             "TIMESTAMP_NS cannot hold, NULL on both under the default)")
     parser.add_argument("--fuzzy", action="store_true",
                         help="a backup taken under load: check each table's fuzzy_status against whether it differs")
+    parser.add_argument("--flagged-equal", default="",
+                        help="with --fuzzy: tables (schema.table, comma-separated) that may read 'stale' while equal")
     args = parser.parse_args()
     try:
         session = Session(args.duckdb, os.environ["MSSQL_ROWS_PORT"], os.environ["MSSQL_ROWS_PASSWORD"],
-                          os.environ["MSSQL_ROWS_DATABASE"])
+                          os.environ["MSSQL_ROWS_DATABASE"], args.geometry_as, args.datetime2_7_as)
     except KeyError as e:
         sys.exit(f"compare_rows: set {e.args[0]}")
     files = [f for f in args.backup.split(",") if f]
@@ -174,13 +191,18 @@ def main():
     opts = (", diff := [" + ", ".join(sql_string(f) for f in diff) + "]") if diff else ""
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
+    if args.geometry_as:
+        scan_opts += f", geometry_as := {sql_string(args.geometry_as)}"
+    if args.datetime2_7_as:
+        scan_opts += f", datetime2_7_as := {sql_string(args.datetime2_7_as)}"
 
     if args.log:
         sys.exit(compare_log(session, args, paths))
 
     ok, tables = session.query(
         f"SELECT schema_name, table_name, shape, decodable, reason, fuzzy_status, open_transactions, stale_transactions, "
-        f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason}} FOR c IN columns]) AS columns "
+        f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id}} "
+        f"FOR c IN columns]) AS columns "
         # The user tables, which the RESTOREd database gives through TYPE mssql (a system or internal table is
         # read through the DAC only); compare_catalog.py reads every other table whole.
         f"FROM mssql_backup_tables({paths}{opts}) WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
@@ -228,17 +250,33 @@ def main():
             if args.fuzzy:
                 fuzzy = t["fuzzy_status"]
                 statuses[fuzzy] = statuses.get(fuzzy, 0) + 1
+                # The columns' system types against the restored table's.
+                object_name = (tsql_ident(schema) + "." + tsql_ident(table)).replace("'", "''")
+                types_sql = ("SELECT name, CAST(system_type_id AS int) AS system_type_id FROM sys.columns "
+                             f"WHERE object_id = OBJECT_ID(N'{object_name}')")
+                ok, server_types = session.query(f"SELECT * FROM mssql_scan('srv', {sql_string(types_sql)})")
+                if not ok:
+                    failures.append(f"{where}: its columns on the server: {server_types.splitlines()[0] if server_types else 'failed'}")
+                    break
+                backup_typed = sorted((c["name"], int(c["system_type_id"])) for c in columns)
+                server_typed = sorted((c["name"], int(c["system_type_id"])) for c in server_types)
+                retyped = backup_typed != server_typed
+                differs = differs or retyped
                 verdict = "ok"
+                allowed = where in [n for n in args.flagged_equal.split(",") if n]
                 if differs and fuzzy == "consistent":
                     verdict = "MISSED"
                     failures.append(f"{where}: differs from the restored table ({only_backup} rows only in the backup, "
                                     f"{only_server} only on the server) but its fuzzy_status is 'consistent'")
+                elif not differs and fuzzy == "stale" and allowed:
+                    verdict = "known"
                 elif not differs and fuzzy != "consistent":
                     verdict = "FLAGGED"
                     failures.append(f"{where}: equal to the restored table but its fuzzy_status is '{fuzzy}' "
                                     f"({t['open_transactions']} open, {t['stale_transactions']} stale transactions)")
                 print(f"  {verdict:7} {where}: {fuzzy} ({t['open_transactions']} open, {t['stale_transactions']} stale), "
-                      f"{'differs' if differs else 'equal'}: {only_backup} rows only in the backup, {only_server} only "
+                      f"{'differs' if differs else 'equal'}{' (its columns retyped)' if retyped else ''}: "
+                      f"{only_backup} rows only in the backup, {only_server} only "
                       f"on the server, {backup_rows} against {server_rows} rows")
                 compared += 1
                 rows_total += backup_rows

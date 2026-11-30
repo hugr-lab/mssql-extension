@@ -28,9 +28,24 @@ namespace {
 // A column's TDS form as the codec resolves it: the system type (its xtype is the TDS type id but
 // for bit, whose bare TDS type is 0x32, and timestamp, which travels as binary(8)), the declared
 // length (MAX as the PLP marker), precision, scale and, for a single-byte text, its code page.
-tds::ColumnMetadata MetadataOf(const CatalogColumn &c) {
+tds::ColumnMetadata MetadataOf(const CatalogColumn &c, const TypeForms &forms) {
 	tds::ColumnMetadata m{};
 	m.name = c.name;
+	m.flags = tds::COL_FLAG_NULLABLE;
+	// Spec 093 T8 (D9): a type the TDS path's kernels read, described as that path's column of it.
+	if (IsClrSystemType(c)) {
+		DescribeClrSystemType(c, forms, m);
+		return m;
+	}
+	if (c.system_type_id == XTYPE_SQL_VARIANT) {
+		DescribeSqlVariant(m);
+		return m;
+	}
+	std::string vector_why;
+	if (IsVectorColumn(c) && VectorDeclaration(c, vector_why) != 0) {
+		DescribeVector(c, m);
+		return m;
+	}
 	m.type_id = c.system_type_id;
 	if (c.system_type_id == XTYPE_BIT) {
 		m.type_id = tds::TDS_TYPE_BIT;
@@ -40,7 +55,6 @@ tds::ColumnMetadata MetadataOf(const CatalogColumn &c) {
 	m.max_length = c.max_length < 0 ? 0xFFFF : static_cast<uint16_t>(c.max_length);
 	m.precision = c.precision;
 	m.scale = c.scale;
-	m.flags = tds::COL_FLAG_NULLABLE;
 	if (c.system_type_id == XTYPE_VARCHAR || c.system_type_id == XTYPE_CHAR || c.system_type_id == XTYPE_TEXT) {
 		// A UTF-8 collation's bytes are UTF-8 already (no table); every other page has one, double-byte
 		// ones included (spec 091), which the code-page kernel decodes on the client: a backup has no
@@ -260,7 +274,8 @@ void RecordStager::CheckArm(const Column &col, const CatalogColumn &c) {
 
 //! Column `c` of `table` resolved to its staging, the type it is read as into `type`: an
 //! InvalidInputException naming it when the reader has no way to read it.
-RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const CatalogColumn &c, LogicalType &type) {
+RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const CatalogColumn &c,
+												 const TypeForms &forms, LogicalType &type) {
 	Column col;
 	col.column_id = c.column_id;
 	col.name = table + "." + c.name;
@@ -268,13 +283,15 @@ RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const
 	const bool legacy_lob =
 		c.system_type_id == XTYPE_TEXT || c.system_type_id == XTYPE_NTEXT || c.system_type_id == XTYPE_IMAGE;
 	col.declared_bytes = c.max_length < 0 || legacy_lob ? IN_ROW_BYTES : static_cast<uint32_t>(c.max_length);
-	const ColumnReading reading = ReadingOf(c);
+	const ColumnReading reading = ReadingOf(c, forms);
 	if (!reading.readable) {
 		throw InvalidInputException("backup: %s: %s", col.name, reading.note);
 	}
 	type = reading.type;
-	col.meta = reading.raw ? RawMetadataOf(c) : MetadataOf(c);
+	col.meta = reading.raw ? RawMetadataOf(c) : MetadataOf(c, forms);
 	col.ops = codec::staging::ResolveColumnOps(col.meta, type);
+	col.counts_out_of_range = col.ops.kernel == FinalizeKernel::Datetime &&
+							  col.meta.type_id == tds::TDS_TYPE_DATETIME2 && type.id() == LogicalTypeId::TIMESTAMP_NS;
 	col.binary_kernel = col.ops.kernel == FinalizeKernel::Binary && col.meta.type_id != tds::TDS_TYPE_BIGCHAR;
 	col.utf16_kernel = col.ops.kernel == FinalizeKernel::String && col.meta.type_id != tds::TDS_TYPE_NCHAR;
 	col.code_page_kernel = col.ops.kernel == FinalizeKernel::CodePage && col.meta.code_page != nullptr &&
@@ -324,7 +341,7 @@ void RecordStager::MeasureStaging() {
 	var_row_ = std::min<uint64_t>(declared, IN_ROW_BYTES) + delimiters;
 }
 
-RecordStager::RecordStager(const CatalogTable &table, const std::vector<int32_t> &column_ids)
+RecordStager::RecordStager(const CatalogTable &table, const std::vector<int32_t> &column_ids, const TypeForms &forms)
 	: table_(table.schema_name + "." + table.name) {
 	for (int32_t id : column_ids) {
 		const CatalogColumn *found = nullptr;
@@ -337,7 +354,7 @@ RecordStager::RecordStager(const CatalogTable &table, const std::vector<int32_t>
 			throw InvalidInputException("backup: %s has no column %d", table_, id);
 		}
 		LogicalType type;
-		columns_.push_back(ResolveColumn(table_, *found, type));
+		columns_.push_back(ResolveColumn(table_, *found, forms, type));
 		types_.push_back(type);
 	}
 	prepared_.assign(columns_.size(), PreparedValue());
@@ -369,8 +386,15 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 		// fixed one of that width, and a default given for it the same width, so no value needs a test.
 		const uint32_t width = col.arm == StageArm::Bit ? 1u : col.ops.stride;
 		// A ROW-compressed rowset's values are put in that width as they are read (CdRow), whatever
-		// their CD index.
-		if (fixed_arm && layout.compression == 0 && (p.offset <= 0 || p.FixedLength(layout.table) != width)) {
+		// their CD index; a sparse column's entry is checked to be its type's width as it is located (LocateValue),
+		// which must be the arm's.
+		if (fixed_arm && layout.compression == 0 && p.Sparse() && p.FixedLength(layout.table) != width) {
+			throw FormatError("backup: " + col.name + " is a sparse column of " +
+							  std::to_string(p.FixedLength(layout.table)) + " bytes, where its type takes " +
+							  std::to_string(width) + " fixed bytes");
+		}
+		if (fixed_arm && layout.compression == 0 && !p.Sparse() &&
+			(p.offset <= 0 || p.FixedLength(layout.table) != width)) {
 			throw FormatError("backup: " + col.name + " is stored " +
 							  (p.offset <= 0 ? std::string("as a variable column")
 											 : std::to_string(p.FixedLength(layout.table)) + " bytes wide") +
@@ -386,11 +410,14 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 		columns_[i].layout_index = places[i].first;
 		columns_[i].bit_position = places[i].second;
 	}
-	// The map's columns: every variable column of the rowset, projected or not (DQ-46), by catalog id.
+	// The map's columns: every variable column of the rowset, projected or not (DQ-46), by catalog id; a
+	// sparse one of any type not fixed too, whose entry can be off row (E24), as LocateValue reads it (review of
+	// #626: a type of neither list was left out).
 	map_columns_.clear();
 	for (size_t k = 0; k < layout.columns.size(); k++) {
 		const PhysicalColumn &p = layout.columns[k];
-		if (p.offset < 0 && !p.Dropped() && !p.Uniquifier()) {
+		const bool variable = p.offset < 0 || (p.Sparse() && !KnownFixedXtype(p.xtype));
+		if (variable && !p.Dropped() && !p.Uniquifier()) {
 			map_columns_.push_back(MapColumn{k, p.rscolid, table_ + "." + p.name});
 		}
 	}
@@ -420,7 +447,7 @@ OffRowNeed RecordStager::PrepareRow(const RecordView &record) {
 	if (!layout_) {
 		throw InternalException("backup: RecordStager::PrepareRow with no layout");
 	}
-	return PrepareRow(RowRecord::Fixed(record, RowVarCount(record, layout_->table)));
+	return PrepareRow(RowRecord::Fixed(record, *layout_));
 }
 
 template <class WALK>
@@ -481,6 +508,20 @@ OffRowNeed RecordStager::PrepareRow(const RowRecord &row) {
 		if (p.is_null) {
 			continue;
 		}
+		// A sql_variant longer than any (review of #631: a pointer to a long tree in a crafted record) is
+		// malformed, as SplitDiskVariant says of one in row: NULL and counted when staged, nothing read or
+		// reserved for it -- a value past the budget would otherwise be refused, and its row with it.
+		if (c.meta.variant_disk_form && p.length > tds::SQL_VARIANT_MAX_BYTES) {
+			p.oversized = true;
+			continue;
+		}
+		// So is a vector of another length than its declared shape's (spec 093 T8d): the kernel would answer
+		// WrongLength after the tree was walked and reserved for.
+		if (c.meta.IsVectorWire() &&
+			p.length != codec::sql_vector::ValueBytes(c.meta.VectorDimensions(), c.meta.vector_element_type)) {
+			p.oversized = true;
+			continue;
+		}
 		// A long value goes to its vector by the shortest way: its bytes (a BLOB, a UTF-8 text), or decoded
 		// block by block into room for its longest UTF-8 (3 bytes a UTF-16 unit or a code-page byte); a short
 		// one, and any other, is staged for its column's batch kernel.
@@ -517,7 +558,7 @@ std::string RecordStager::DescribePrepared() const {
 	std::string out;
 	for (size_t i : var_columns_) {
 		const PreparedValue &p = prepared_[i];
-		if (p.off_row && !p.is_null) {
+		if (p.off_row && !p.is_null && !p.oversized) {	// an oversized sql_variant: nothing reserved
 			out += (out.empty() ? "" : ", ") + columns_[i].name + " (" +
 				   StringUtil::BytesToHumanReadableString(p.length) + ")";
 		}
@@ -770,7 +811,7 @@ void RecordStager::Append(const RecordView &record) {
 	if (!layout_) {
 		throw InternalException("backup: RecordStager::Append with no layout");
 	}
-	Append(RowRecord::Fixed(record, RowVarCount(record, layout_->table)));
+	Append(RowRecord::Fixed(record, *layout_));
 }
 
 void RecordStager::Append(const RowRecord &row) {
@@ -802,7 +843,18 @@ void RecordStager::Append(const RowRecord &row) {
 				throw FormatError("backup: " + c.name +
 								  " is a fixed-width column whose value is marked as stored off row");
 			}
-			if (prepared_[i].direct) {
+			if (prepared_[i].oversized) {
+				if (c.meta.IsVectorWire()) {
+					if (c.vector_notes.malformed++ == 0) {
+						c.vector_notes.first_malformed = codec::sql_vector::VectorStatus::WrongLength;
+					}
+				} else if (c.variant_notes.malformed++ == 0) {
+					c.variant_notes.first_malformed = "a sql_variant value of " + std::to_string(prepared_[i].length) +
+													  " bytes stored off row, longer than any (" +
+													  std::to_string(tds::SQL_VARIANT_MAX_BYTES) + ")";
+				}
+				st.AppendNull();
+			} else if (prepared_[i].direct) {
 				AppendDirect(i, c, st, prepared_[i]);
 			} else if (prepared_[i].stream) {
 				AppendStream(i, c, st, prepared_[i]);
@@ -825,6 +877,25 @@ void RecordStager::Append(const RowRecord &row) {
 	count_++;
 }
 
+std::vector<RecordStager::TypeNote> RecordStager::TypeNotes() const {
+	std::vector<TypeNote> notes;
+	for (const auto &col : columns_) {
+		const auto &v = col.variant_notes;
+		if (col.spatial_notes.not_geometry + col.spatial_notes.malformed + col.hierarchyid_notes.malformed +
+				v.malformed + v.unknown_collation + v.invalid_utf8 + col.vector_notes.malformed + col.out_of_range >
+			0) {
+			const std::string type = col.meta.variant_disk_form ? "sql_variant"
+									 : col.meta.IsVectorWire()	? "vector"
+									 : col.counts_out_of_range	? "datetime2(7)"
+																: col.meta.udt_type_name;
+			TypeNote note{col.name, type, col.spatial_notes, col.hierarchyid_notes, v, col.vector_notes};
+			note.out_of_range = col.out_of_range;
+			notes.push_back(std::move(note));
+		}
+	}
+	return notes;
+}
+
 void RecordStager::FinalizeChunk(DataChunk &out) {
 	FinalizeChunk();
 	out.SetChildCardinality(count_);
@@ -838,10 +909,19 @@ void RecordStager::FinalizeChunk() {
 	begun_ = false;
 	for (size_t i = 0; i < columns_.size(); i++) {
 		const ColumnStaging &st = arena_.Column(i);
-		// No notes: the backup reads a sql_variant and a spatial value as their stored bytes until spec 093 T8,
-		// so its kernels are never Variant or Spatial.
+		// A spatial, hierarchyid, sql_variant or vector column's notes kept across chunks (spec 093 T8: a
+		// value the kernel cannot read is NULL, its row read).
 		codec::staging::FinalizeStagedColumn(columns_[i].ops.kernel, st, count_, columns_[i].meta, *targets_[i],
-											 nullptr, nullptr);
+											 &columns_[i].variant_notes, &columns_[i].spatial_notes,
+											 &columns_[i].hierarchyid_notes, &columns_[i].vector_notes);
+		if (columns_[i].counts_out_of_range) {
+			// Spec 093 T8c, as RowStager counts D8's: the kernel's NULLs are in the mask before the staged
+			// validity is ANDed in, so its NULLs now are exactly the values that did not fit TIMESTAMP_NS.
+			const ValidityMask &kernel_nulls = FlatVector::Validity(*targets_[i]);
+			if (!kernel_nulls.CannotHaveNull()) {
+				columns_[i].out_of_range += count_ - kernel_nulls.CountValid(count_);
+			}
+		}
 		codec::staging::PublishStagedValidity(st, count_, *targets_[i]);
 	}
 	// The values written straight into their vectors, over their placeholders.
