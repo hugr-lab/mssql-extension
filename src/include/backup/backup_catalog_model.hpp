@@ -286,9 +286,11 @@ struct CatalogModel {
 };
 
 //! A type as T-SQL declares it: a system type with its length, precision or scale (nchar / nvarchar
-//! counted in characters); an alias or a CLR type by its own name.
+//! counted in characters); an alias or a CLR type by its own name. `user_type_id` tells SQL Server 2025's
+//! vector (255), written `vector(n)`, from an alias type that is only named vector (review of #652): no
+//! default, so a caller says which type it describes (0: a system type, or a type that cannot be a vector).
 std::string SqlTypeText(const std::string &type_name, const std::string &system_type_name, uint8_t system_type_id,
-						int16_t max_length, uint8_t precision, uint8_t scale);
+						int16_t max_length, uint8_t precision, uint8_t scale, int32_t user_type_id);
 
 //! The most bytes of one module's text the catalog reads (a view's definition is nvarchar(max)).
 static constexpr uint64_t MAX_MODULE_TEXT_BYTES = 64ull << 20;

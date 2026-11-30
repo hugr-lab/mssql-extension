@@ -651,6 +651,14 @@ int main() {
 					  !ReadingOf(vector_col(43, 1, 8000), TypeForms()).raw,
 				  "an element type 2, a length of no whole element, 1999 float32 dimensions: their bytes; 3996 "
 				  "float16: a vector");
+			// The type as it is listed (review of #652): `vector(n)` for the vector itself; an alias type that is
+			// only named vector (another user type id) by its name, as every alias; so a declaration no vector has.
+			Check(SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 20, 0, 0, 255) == "vector(3)" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 14, 0, 1, 255) == "vector(3, float16)" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 20, 0, 0, 257) == "vector" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 21, 0, 0, 255) == "vector" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 8004, 0, 0, 255) == "vector",
+				  "a vector lists as vector(n); an alias named vector, and a length no vector has, by the name");
 			RowsetLayout vector_layout = layout;
 			vector_layout.columns.push_back(Phys(38, XTYPE_VARBINARY, -2, 19));
 			vector_layout.columns.push_back(Phys(39, XTYPE_VARBINARY, -3, 20));
@@ -685,6 +693,39 @@ int main() {
 					  (vector_notes.empty() ? std::string()
 											: " " + vector_notes[0].type + " " + vector_notes[0].name + " " +
 												  std::to_string(vector_notes[0].vector.malformed)));
+			// One stored off row at another length than its declared shape's (review of #652): NULL and noted
+			// as the vector kernel's WrongLength, not as a sql_variant's; its fragment never read (the fetch
+			// would throw) and nothing reserved for it.
+			{
+				std::vector<uint8_t> long_vector = {0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+				Put(long_vector, 9000, 4);	// the value's length: a vector(3) is 20 bytes
+				Put(long_vector, 78, 4);	// its DATA fragment: page 78, file 1, slot 0
+				Put(long_vector, 1, 2);
+				Put(long_vector, 0, 2);
+				const Page long_page = PageOf({Record(fixed, 20, 0, {note, long_vector, v16}, 2)});
+				LobPageFetch fetch = [&](const PagePointer &, Page &) {
+					throw FormatError("the long vector's fragment was read");
+				};
+				LobUnits units;
+				units.row_overflow = static_cast<uint64_t>(9) << 16;
+				RecordStager reads(with_vector, {38, 39}, TypeForms());
+				reads.UseLayout(vector_layout);
+				reads.UseOffRow(&fetch, units);
+				DataChunk one;
+				one.Initialize(Allocator::DefaultAllocator(), reads.Types());
+				const auto row = ReadSlot(long_page.bytes.data(), PAGE_SIZE, 1, 0, "the test");
+				reads.BeginChunk(one);
+				const OffRowNeed need = reads.PrepareRow(row);
+				reads.Append(row);
+				reads.FinalizeChunk(one);
+				const auto notes = reads.TypeNotes();
+				Check(need.Total() == 0 && one.size() == 1 && one.GetValue(0, 0).IsNull() &&
+						  one.GetValue(1, 0).ToString() == "[1.0, 2.0, 3.0]" && notes.size() == 1 &&
+						  notes[0].type == "vector" && notes[0].vector.malformed == 1 &&
+						  notes[0].vector.first_malformed == mssql::codec::sql_vector::VectorStatus::WrongLength &&
+						  notes[0].variant.malformed == 0,
+					  "a 9000-byte vector(3) off row: NULL and noted as a vector, nothing read or reserved");
+			}
 		}
 		Check(ErrorOf([&]() { RecordStager(t, {99}, TypeForms()); }).find("has no column 99") != std::string::npos,
 			  "a column the table does not have");
@@ -1080,7 +1121,7 @@ int main() {
 				  StringValue::Get(chunk.GetValue(1, 0)).size() == 5,
 			  "an unknown fixed type's 6 bytes at its offset, xml's stored bytes");
 		Check(ReadingOf(t.columns[0], TypeForms()).note.find("does not know") != std::string::npos &&
-				  SqlTypeText("", "int", XTYPE_INT, 4, 10, 0) == "int",
+				  SqlTypeText("", "int", XTYPE_INT, 4, 10, 0, 0) == "int",
 			  "an unknown type says so; a type with no row of its own is named by its system type");
 		// The stager's own order: an Append before a BeginChunk, and vectors of another type, are refused.
 		RecordStager unbegun(t, {1}, TypeForms());
