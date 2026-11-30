@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
 		}
 		std::printf("%s|%.2f\n", c.name, best);
 		if (sink == 0) {
-			std::printf("(empty)\n");
+			std::fprintf(stderr, "%s: encoded nothing\n", c.name);
 		}
 	}
 	return 0;

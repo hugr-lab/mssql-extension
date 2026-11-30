@@ -566,6 +566,8 @@ bool FormOf(const UnifiedVariantVectorData &v, idx_t row, const std::string &col
 	}
 }
 
+#undef FORM_INLINE
+
 void AppendEnvelope(const WriteForm &w, vector<uint8_t> &out) {
 	const size_t value_bytes = w.fixed_size + (w.utf16 ? 2 * w.units : w.str.GetSize());
 	const uint32_t total = static_cast<uint32_t>(2 + w.property_bytes + value_bytes);

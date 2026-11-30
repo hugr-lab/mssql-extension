@@ -5,6 +5,7 @@
 #
 #   test/cpp/bench_variant_write_ab.sh [BASE=origin/main] [PAIRS=6] [VALUES=2000000]
 set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
 BASE="${1:-origin/main}"
 PAIRS="${2:-6}"
 VALUES="${3:-2000000}"
