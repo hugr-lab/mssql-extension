@@ -1010,6 +1010,17 @@ BENCH_VW_PLATFORM := -Wl,-rpath,$(CURDIR)/build/release/src
 ifeq ($(shell uname -s),Darwin)
 BENCH_VW_PLATFORM += -framework GSS -framework Security -framework CoreFoundation
 endif
+# Spec 093 T6: the spatial write's client cost on the bulk wire, geometry against varbinary(max), no server.
+bench-spatial-write:
+	@mkdir -p build/test
+	$(CXX) -std=c++17 -O3 -DNDEBUG -pthread -Wno-deprecated-declarations $(BENCH_UTF16_INCLUDES) \
+	    test/cpp/bench_spatial_write.cpp \
+	    build/release/extension/mssql/libmssql_extension.a \
+	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
+	    -o build/test/bench_spatial_write
+
 bench-variant-write:
 	@mkdir -p build/test
 	@if [ -z "$(BENCH_UTF16_VCPKG_TRIPLET)" ] || ! ls build/release/src/libduckdb* >/dev/null 2>&1; then \

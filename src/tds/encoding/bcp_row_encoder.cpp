@@ -1,5 +1,6 @@
 #include "tds/encoding/bcp_row_encoder.hpp"
 
+#include "codec/clr/spatial_codec.hpp"
 #include "codec/datetime_codec.hpp"
 #include "codec/decimal_codec.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
@@ -8,6 +9,7 @@
 #include "codec/variant/variant_write.hpp"
 #include "codec/write_column_ops.hpp"
 #include "duckdb/common/vector/array_vector.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
 #include "mssql_counters.hpp"
 
 #include "tds/tds_types.hpp"
@@ -88,6 +90,9 @@ enum class NullWireKind : uint8_t { Plp, VariableUShort, Fixed, Long };
 
 // W2: resolve the family encoder once per column (was a 9-way switch per row).
 EncodeFn ResolveEncoder(const mssql::BCPColumnMetadata &col) {
+	if (col.IsSpatial()) {
+		return mssql::codec::spatial::EncodeToBcp;	// spec 093 T6: the write kernel, varbinary(max)
+	}
 	if (col.IsVector()) {
 		return mssql::codec::sql_vector::EncodeToBcp;  // spec 093 T3: header + elements as varbinary
 	}
@@ -139,6 +144,7 @@ struct ColumnEncodeState {
 	EncodeFn encode = nullptr;
 	NullWireKind null_kind = NullWireKind::Fixed;
 	unique_ptr<VariantSource> variant;	// a sql_variant column fed by a VARIANT: encoded by codec::variant
+	mssql::codec::spatial::SpatialColumnPlan *spatial = nullptr;  // spec 093 T6: the column's planned values
 };
 
 void EncodeNullOfKind(vector<uint8_t> &buffer, NullWireKind kind) {
@@ -702,6 +708,11 @@ inline void ScatterBlockCursor(uint8_t *dst, size_t *cursor, idx_t r0, idx_t ren
 							   const vector<mssql::codec::string::StringColumnPlan> &plans) {
 	for (idx_t c = 0; c < ncols; c++) {
 		auto &st = states[c];
+		if (ops[c].arm == mssql::codec::ScatterArm::Spatial) {
+			mssql::codec::spatial::ScatterBlock(dst, cursor, r0, rend, st.fmt, *st.spatial, plans[c].wire,
+												columns[c].ReportedName());
+			continue;
+		}
 		if (ops[c].IsVariable()) {
 			mssql::codec::string::ScatterVarBlock(dst, cursor, r0, rend, st.fmt, columns[c], plans[c]);
 			continue;
@@ -806,6 +817,27 @@ bool TryEncodeChunkColumnar(vector<uint8_t> &buffer, idx_t row_count, const vect
 				pc.last_fallback_arm.store(static_cast<uint64_t>(ops[c].arm), std::memory_order_relaxed);
 			}
 			return false;
+		}
+		if (ops[c].arm == mssql::codec::ScatterArm::Spatial) {
+			// Spec 093 T6: each value parsed once by the write kernel, its record kept for the scatter, its wire
+			// bytes (PLP framing included) in the plan's `wire` as a string column's.
+			// One plan per column and thread, reused chunk after chunk: its arrays keep their capacity.
+			static thread_local vector<unique_ptr<mssql::codec::spatial::SpatialColumnPlan>> spatial_plans;
+			if (spatial_plans.size() <= c) {
+				spatial_plans.resize(c + 1);
+			}
+			if (!spatial_plans[c]) {
+				spatial_plans[c] = make_uniq<mssql::codec::spatial::SpatialColumnPlan>();
+			}
+			states[c].spatial = spatial_plans[c].get();
+			mssql::codec::spatial::PlanColumn(states[c].fmt, row_count, states[c].vec->GetType(), columns[c].srid,
+											  columns[c].spatial == mssql::BCPColumnMetadata::SpatialKind::Geography,
+											  columns[c].spatial_native, columns[c].ReportedName(), *states[c].spatial,
+											  plans[c].wire);
+			has_variable = true;
+			widths[c] = 0;
+			stride += 2;
+			continue;
 		}
 		if (ops[c].IsVariable()) {
 			// Measure it now: PlanColumn walks the column once and keeps the
@@ -1062,6 +1094,15 @@ void BCPRowEncoder::EncodeValue(vector<uint8_t> &buffer, const Value &value, con
 	}
 	if (col.IsSqlVariant()) {
 		mssql::codec::variant::EncodeValueToBcp(value, col, buffer);  // its NULL included
+		return;
+	}
+	if (col.IsSpatial()) {
+		// Spec 093 T6: one value through the column's row encoder (the write kernel), its NULL included.
+		Vector source(value.type(), 1);
+		source.SetValue(0, value);
+		UnifiedVectorFormat fmt;
+		source.ToUnifiedFormat(1, fmt);
+		mssql::codec::spatial::EncodeToBcp(source, fmt, 0, col, buffer);
 		return;
 	}
 	if (value.IsNull()) {

@@ -58,9 +58,16 @@ std::vector<uint8_t> Encode(SsclrtEncoder &e, const std::vector<uint8_t> &wkb, b
 	std::vector<uint8_t> out;
 	if (status == EncodeStatus::Ok) {
 		out.resize(e.Size());
-		e.Write(out.data(), srid, e.Valid());
+		status = e.Write(out.data(), srid);
 	}
 	return out;
+}
+
+//! Read, then Write: what only the coordinates show is found on the write.
+EncodeStatus StatusOf(SsclrtEncoder &e, const std::vector<uint8_t> &wkb, bool geography) {
+	EncodeStatus status;
+	Encode(e, wkb, geography, geography ? 4326 : 0, status);
+	return status;
 }
 
 // WKB builders: little-endian ISO.
@@ -105,8 +112,9 @@ struct Wkb {
 
 bool LineValid(const std::vector<double> &xy) {
 	SsclrtEncoder e;
-	auto w = Wkb().Line(xy).b;
-	return e.Read(w.data(), w.size(), false) == EncodeStatus::Ok && e.Valid();
+	EncodeStatus status;
+	Encode(e, Wkb().Line(xy).b, false, 0, status);
+	return status == EncodeStatus::Ok && e.Valid();
 }
 
 bool MultiLineValid(const std::vector<std::vector<double>> &lines) {
@@ -116,7 +124,9 @@ bool MultiLineValid(const std::vector<std::vector<double>> &lines) {
 		w.Line(l);
 	}
 	SsclrtEncoder e;
-	return e.Read(w.b.data(), w.b.size(), false) == EncodeStatus::Ok && e.Valid();
+	EncodeStatus status;
+	Encode(e, w.b, false, 0, status);
+	return status == EncodeStatus::Ok && e.Valid();
 }
 
 }  // namespace
@@ -173,18 +183,22 @@ int main() {
 	{
 		SsclrtEncoder e;
 		auto zline = Wkb().Head(1002).U32(2).F64(0).F64(0).F64(1).F64(0).F64(0).F64(2).b;
-		Check(e.Read(zline.data(), zline.size(), false) == EncodeStatus::Ok && !e.Valid(),
+		Check(StatusOf(e, zline, false) == EncodeStatus::Ok && !e.Valid(),
 			  "LINESTRING (0 0 1, 0 0 2): not valid (Z does not count)");
 	}
 	{
 		SsclrtEncoder e;
 		auto w = Wkb().Head(1).F64(1).F64(2).b;
-		Check(e.Read(w.data(), w.size(), false) == EncodeStatus::Ok && e.Valid() && !e.HoldsLinework(),
+		Check(StatusOf(e, w, false) == EncodeStatus::Ok && e.Valid() && !e.HoldsLinework(),
 			  "a point: valid, no linework for spatial_validate");
 		auto mp = Wkb().Head(4).U32(2).Head(1).F64(1).F64(2).Head(1).F64(1).F64(2).b;
-		Check(e.Read(mp.data(), mp.size(), false) == EncodeStatus::Ok && e.Valid(), "MULTIPOINT with a repeat: valid");
+		Check(StatusOf(e, mp, false) == EncodeStatus::Ok && e.Valid(), "MULTIPOINT with a repeat: valid");
 		auto inf = Wkb().Head(1).F64(INFINITY).F64(2).b;
-		Check(e.Read(inf.data(), inf.size(), false) == EncodeStatus::NotFinite, "an infinite X: refused");
+		Check(StatusOf(e, inf, false) == EncodeStatus::NotFinite, "an infinite X: refused");
+		auto nan_line = Wkb().Line({0, 0, NAN, 1}).b;
+		Check(StatusOf(e, nan_line, false) == EncodeStatus::NotFinite, "a NaN in a line: refused");
+		auto inf_geog = Wkb().Line({0, 0, INFINITY, 1}).b;
+		Check(StatusOf(e, inf_geog, true) == EncodeStatus::NotFinite, "an infinity in a geography line: refused");
 	}
 
 	std::cout << "Polygons: the simple checks" << std::endl;
@@ -192,18 +206,18 @@ int main() {
 		auto poly = [](const std::vector<double> &ring) { return Wkb().Head(3).U32(1).Ring(ring).b; };
 		SsclrtEncoder e;
 		auto ok = poly({0, 0, 1, 0, 1, 1, 0, 0});
-		Check(e.Read(ok.data(), ok.size(), false) == EncodeStatus::Ok && e.Valid() && e.HoldsLinework(),
+		Check(StatusOf(e, ok, false) == EncodeStatus::Ok && e.Valid() && e.HoldsLinework(),
 			  "a closed ring of four points with area: V 1");
 		auto open = poly({0, 0, 1, 0, 1, 1, 0, 1});
-		Check(e.Read(open.data(), open.size(), false) == EncodeStatus::OpenRing, "an open ring: refused");
+		Check(StatusOf(e, open, false) == EncodeStatus::OpenRing, "an open ring: refused");
 		auto three = poly({0, 0, 1, 0, 0, 0});
 		Check(e.Read(three.data(), three.size(), false) == EncodeStatus::ShortRing, "three points: refused");
 		auto flat = poly({0, 0, 1, 0, 1, 0, 0, 0});
-		Check(e.Read(flat.data(), flat.size(), false) == EncodeStatus::Ok && !e.Valid(), "two distinct points: V 0");
+		Check(StatusOf(e, flat, false) == EncodeStatus::Ok && !e.Valid(), "two distinct points: V 0");
 		auto line = poly({0, 0, 1, 0, 2, 0, 0, 0});
-		Check(e.Read(line.data(), line.size(), false) == EncodeStatus::Ok && !e.Valid(), "all collinear: V 0");
+		Check(StatusOf(e, line, false) == EncodeStatus::Ok && !e.Valid(), "all collinear: V 0");
 		auto bowtie = poly({0, 0, 10, 10, 10, 0, 0, 10, 0, 0});
-		Check(e.Read(bowtie.data(), bowtie.size(), false) == EncodeStatus::Ok && e.Valid(),
+		Check(StatusOf(e, bowtie, false) == EncodeStatus::Ok && e.Valid(),
 			  "a bowtie: V 1 (not seen by the simple checks; ST_MakeValid or spatial_validate)");
 	}
 
@@ -211,14 +225,14 @@ int main() {
 	{
 		SsclrtEncoder e;
 		auto anti = Wkb().Line({0, 0, 180, 0}).b;
-		Check(e.Read(anti.data(), anti.size(), true) == EncodeStatus::Antipodal, "(0 0, 180 0): antipodal, refused");
+		Check(StatusOf(e, anti, true) == EncodeStatus::Antipodal, "(0 0, 180 0): antipodal, refused");
 		auto poles = Wkb().Line({0, -90, 0, 90}).b;
-		Check(e.Read(poles.data(), poles.size(), true) == EncodeStatus::Antipodal, "pole to pole: refused");
+		Check(StatusOf(e, poles, true) == EncodeStatus::Antipodal, "pole to pole: refused");
 		auto far = Wkb().Line({-170, 0, 170, 0}).b;
-		Check(e.Read(far.data(), far.size(), true) == EncodeStatus::Ok, "(-170 0, 170 0): taken");
+		Check(StatusOf(e, far, true) == EncodeStatus::Ok, "(-170 0, 170 0): taken");
 		auto lat = Wkb().Head(1).F64(10).F64(91).b;
-		Check(e.Read(lat.data(), lat.size(), true) == EncodeStatus::LatitudeOutOfRange, "latitude 91: refused");
-		Check(e.Read(lat.data(), lat.size(), false) == EncodeStatus::Ok, "the same as geometry: taken");
+		Check(StatusOf(e, lat, true) == EncodeStatus::LatitudeOutOfRange, "latitude 91: refused");
+		Check(StatusOf(e, lat, false) == EncodeStatus::Ok, "the same as geometry: taken");
 		// A clockwise exterior ring is written counterclockwise: the server's g_poly bytes.
 		auto cw = Wkb().Head(3).U32(1).Ring({0, 0, 0, 10, 10, 10, 10, 0, 0, 0}).b;
 		EncodeStatus status;

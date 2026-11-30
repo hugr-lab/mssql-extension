@@ -62,57 +62,101 @@ const char *DescribeEncodeStatus(EncodeStatus status);
 //! Collections nest no deeper than this in a value the encoder takes (DuckDB's GEOMETRY reads 15).
 constexpr uint32_t MAX_WRITE_DEPTH = 64;
 
-//! One value at a time, for a column's kernel: Read parses a value's WKB and decides its V, Size says its
-//! bytes, Write puts them where the caller says. The arrays are kept from one value to the next (cleared, their
-//! capacity kept), so a column allocates nothing per value once it has met its widest.
+//! A column's values, for the bulk wire's two passes (as a string column's plan and scatter): Add parses a value's
+//! WKB -- its structure, and V's checks, which stop at the first point that decides them -- into a record and the
+//! column's shared figure and shape arrays; Write copies a record's coordinates straight from the WKB into the output
+//! (no array between: a 2D geometry figure is one pass over its doubles, -0 made 0 and the finiteness checked on the
+//! way), and its figures and shapes after them. The WKB must outlive Write. Clear keeps the arrays' capacity, so a
+//! column allocates nothing per value once it has met its widest chunk. Read / Size / Valid / Write are the one-value
+//! form (the per-value path, the tests).
 class SsclrtEncoder {
 public:
-	//! Parse the WKB (borrowed only for the call). `geography`: latitude first, rings oriented, the geography
-	//! checks.
-	EncodeStatus Read(const uint8_t *wkb, size_t size, bool geography);
-	//! The bytes of the value Read last answered Ok for.
-	size_t Size() const;
-	//! V by the encoder's checks.
-	bool Valid() const {
-		return valid_;
-	}
-	//! Holds a line or a polygon: what spatial_validate asks GEOS about (DQ-51).
-	bool HoldsLinework() const {
-		return linework_;
-	}
-	//! Its bytes, Size() of them at `dst`, with `srid` and V = `valid`.
-	void Write(uint8_t *dst, uint32_t srid, bool valid) const;
-
-private:
 	struct Figure {
 		uint8_t attribute;
 		uint32_t first_point;
+		//! The figure's first point in the WKB, its point count, its byte order, and whether it is written
+		//! backwards (a geography ring oriented).
+		const uint8_t *source;
+		uint32_t count;
+		bool little;
+		//! A point's (0), a line's (1) or a ring's (2): which of V's checks the write runs over it.
+		uint8_t kind;
 	};
 	struct Shape {
 		int32_t parent;
 		int32_t first_figure;
 		uint8_t type;
 	};
-	EncodeStatus ReadGeometry(const uint8_t *&p, const uint8_t *end, int32_t parent, uint32_t depth,
+	//! One value parsed: its figures and shapes in the column's arrays, what Write needs besides.
+	struct Record {
+		uint32_t figure_begin = 0;
+		uint32_t figure_count = 0;
+		uint32_t shape_begin = 0;
+		uint32_t shape_count = 0;
+		uint32_t point_count = 0;
+		uint32_t size = 0;
+		uint8_t dims = 2;
+		bool z = false;
+		bool m = false;
+		bool linework = false;
+		//! A lone non-empty POINT (P) or a lone LINESTRING of two points (L): its one figure here, not in the arrays.
+		bool single_point = false;
+		bool single_line = false;
+		Figure single = {};
+	};
+
+	//! Start a column-chunk: `geography` for every value of it.
+	void Clear(bool geography);
+	//! Parse one more value; `record` is valid until the next Clear.
+	EncodeStatus Add(const uint8_t *wkb, size_t size, Record &record);
+	//! A record's bytes, record.size of them at `dst`, with `srid`; V is `verdict` (spatial_validate's, else true)
+	//! and the encoder's own checks. Everything the coordinates decide is decided here, as they stream past once
+	//! (Add reads the structure alone, so the plan touches a value's first bytes only): V's checks, a ring's closure
+	//! (OpenRing), a non-finite coordinate (NotFinite), a geography latitude past 90 or an antipodal edge, a
+	//! geography ring's orientation. On a status other than Ok `dst` is partly written, and the caller refuses the
+	//! value.
+	EncodeStatus Write(const Record &record, uint8_t *dst, uint32_t srid, bool verdict) const;
+
+	//! The one-value form.
+	EncodeStatus Read(const uint8_t *wkb, size_t size, bool geography) {
+		Clear(geography);
+		return Add(wkb, size, one_);
+	}
+	size_t Size() const {
+		return one_.size;
+	}
+	//! V as the last Write set it.
+	bool Valid() const {
+		return last_valid_;
+	}
+	//! Holds a line or a polygon: what spatial_validate asks GEOS about (DQ-51).
+	bool HoldsLinework() const {
+		return one_.linework;
+	}
+	EncodeStatus Write(uint8_t *dst, uint32_t srid, bool verdict = true) const {
+		return Write(one_, dst, srid, verdict);
+	}
+
+private:
+	EncodeStatus ReadGeometry(Record &r, const uint8_t *&p, const uint8_t *end, int32_t parent, uint32_t depth,
 							  uint8_t expected_type);
-	EncodeStatus ReadPoints(const uint8_t *&p, const uint8_t *end, bool little, uint32_t count);
-	EncodeStatus Ring(uint32_t first, uint32_t count, bool exterior);
-	void Line(uint32_t first, uint32_t count);
-	EncodeStatus CheckGeography() const;
-	void Reverse(uint32_t first, uint32_t count);
+	//! A figure of `count` points at `p`, bounds-checked; `p` moves past them.
+	EncodeStatus TakeFigure(Record &r, const uint8_t *&p, const uint8_t *end, bool little, uint32_t count,
+							uint8_t attribute, uint8_t kind);
+	//! V's checks of a line (two points differing in X / Y) and of a ring (closed, three distinct points not all
+	//! collinear), stopping at the point that decides them; a ring's closure refuses (OpenRing).
+	static bool LineHolds(const Figure &figure, uint32_t dims);
+	static EncodeStatus RingHolds(const Figure &figure, uint32_t dims, bool &holds);
+	//! Whether a geography ring is written backwards: GDAL's orientation, by its signed area.
+	static bool Reversed(const Figure &figure, uint32_t dims);
+	bool ReadSingle(Record &r, const uint8_t *wkb, size_t size) const;
+	static double Coordinate(const Figure &figure, uint32_t dims, uint32_t point, uint32_t ordinate);
 
 	bool geography_ = false;
-	bool z_ = false;
-	bool m_ = false;
-	uint32_t dims_ = 2;
-	bool valid_ = true;
-	bool linework_ = false;
-	//! A lone non-empty POINT (P) or a lone LINESTRING of two points (L).
-	bool single_point_ = false;
-	bool single_line_ = false;
-	std::vector<double> x_, y_, z_values_, m_values_;
 	std::vector<Figure> figures_;
 	std::vector<Shape> shapes_;
+	Record one_;
+	mutable bool last_valid_ = true;
 };
 
 //! The orientation of c against the line a -> b, exactly: > 0 counterclockwise, < 0 clockwise, 0 collinear

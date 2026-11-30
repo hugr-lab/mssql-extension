@@ -116,9 +116,10 @@ Out:
   - full support, both paths ("Если можем то и геометрию сделать", 2026-11-12).
 - **One decoder per type for both paths** (086 D8a, owner 2026-11-11). Restated here because this
   spec carries it out.
-- **DQ-51: the spatial write** (owner, 2026-11-30, after G4 and G8): the statement path through `STGeomFromWKB`
-  (the server's flags); the bulk wire with MS-SSCLRT built on the client by a vectorized kernel, polygons
-  included, as GDAL's driver does -- V by simple checks, H 0 with geography rings oriented to the smaller polygon;
+- **DQ-51: the spatial write** (owner, 2026-11-30, after G4 and G8): MS-SSCLRT built on the client by a
+  vectorized kernel on every path, polygons included, as GDAL's driver does -- the bulk wire as varbinary(max),
+  the statement path as `CAST(0x… AS geometry)` until #515's RPC parameters (a UDT parameter, no cast); V by
+  simple checks, H 0 with geography rings oriented to the smaller polygon;
   `spatial_validate` adds the `spatial` extension's GEOS `ST_IsValid` to V, and is refused while `spatial` is not
   loaded. The SRID from the plan's CRS, else 0 (`geography` 4326). D6 § Write.
 
@@ -447,7 +448,8 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
 - **What DuckDB takes.** `GEOMETRY('OGC:CRS84')` needs no extension, and DuckDB takes ISO Z / M / ZM
   and MULTIPOINT EMPTY. It refuses the curve codes and 126, as this section says. A POINT EMPTY of its
   own is a point of NaN coordinates (K1).
-- **The write.** `STGeomFromWKB` takes ISO Z / M / ZM, so the write keeps them. The server refuses a
+- **The write** (as T5 left it; T6 replaces it, § Write below: the client's MS-SSCLRT on every path).
+  `STGeomFromWKB` takes ISO Z / M / ZM, so the write keeps them. The server refuses a
   NaN point, which is DuckDB's POINT EMPTY: the writer sends `POINT EMPTY` (G7).
   A NaN in Z is taken: a value with Z on some points only (read with NaN for the missing ones)
   writes back as the stored value, byte for byte, its NaNs the server's NULL (measured 2026-11-23 on
@@ -464,22 +466,22 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
   `MakeValid()`; a missing H makes a geography that answers for two shapes. GDAL's MSSQLSpatial driver builds the
   bytes on the client: V set outright for a point or one segment, by `OGRGeometry::IsValid` (GEOS) for the rest,
   H never, the rings of a geography reoriented.
-- **Two paths, by what each can send** (owner, 2026-11-30):
+- **One encoding on every path** (owner, 2026-11-30): the value's MS-SSCLRT bytes built on the client by the kernel
+  (below), so a value is stored alike whichever path its statement takes. No server conversion anywhere, no
+  `STGeomFromWKB`.
+  - **The bulk wire, `geometry` and `geography` alike** (BCP only on the wire, no staging through temporary
+    tables for a load): COPY, CTAS and an INSERT past the threshold load the bytes straight into the target table,
+    with the parallel writers, TABLOCK and minimal logging every other type has. COLMETADATA declares the column
+    `varbinary(max)` under the INSERT BULK's declared `geometry` / `geography`: the server refuses the UDT itself
+    there in every form, its own COLMETADATA bytes for the column replayed verbatim included, and a
+    `varbinary(8000)` (G4), so each value carries the PLP frame. The staged UPDATE / DELETE and the staged MERGE
+    keep spec 080's own `#stage` / `#src` (a DML's rows joined to its target, whatever their types): their spatial
+    columns are filled by the same bytes on the same wire.
   - **The statement path** (INSERT … VALUES below `mssql_insert_bcp_threshold`, the UPDATE VALUES join,
-    RETURNING): `geometry::STGeomFromWKB(0x<wkb>, srid)` / `geography::…`, the server computing V and H; a value
-    holding a POINT EMPTY anywhere as `STGeomFromText(N'<text>', srid)` (the server refuses a NaN point, 24126;
-    its text form stores the EMPTY as the server does, G7: `MULTIPOINT ((1 2), EMPTY)` keeps the member). The text
-    comes from a DuckDB-free WKB → server-WKT writer (`codec/clr`; no Z / M / ZM tags, refused, 24142; Z the third
-    coordinate, an M alone as `x y NULL m`, a NaN Z / M as NULL; 17 significant digits whatever the locale). A
-    `geography` value's rings are oriented first, by the kernel's rule below, so both paths store one polygon:
-    `STGeomFromWKB` alone reads a clockwise exterior ring as the complement.
-  - **The bulk wire, `geometry` and `geography` alike** (owner, 2026-11-30: BCP only on the wire, no staging
-    through temporary tables for a load): COPY, CTAS and an INSERT past the threshold load the MS-SSCLRT bytes
-    built on the client by a column kernel (below) straight into the target table, as the column's value, with
-    the parallel writers, TABLOCK and minimal logging every other type has. No conversion on the server, no
-    `STGeomFromWKB`. The staged UPDATE / DELETE and the staged MERGE keep spec 080's own `#stage` / `#src` (a
-    DML's rows joined to its target, whatever their types): their spatial columns are filled by the same bytes on
-    the same wire.
+    RETURNING): the bytes as a literal, `CAST(0x<bytes> AS geometry | geography)` -- the server takes its own form
+    so (G7), checking the structure as on the bulk wire. Until row DML moves to RPC parameters (#515; owner,
+    2026-11-30): an RPC parameter typed as the UDT itself (0xF0, UDT_INFO_IN_RPC) is taken with no cast,
+    `INSERT … VALUES (@g)` (measured, G4), and replaces the literal then.
 - **The kernel** (owner 2026-11-20: vectorized, a chunk's column at a time, no allocation per value, as T5's read
   kernel): ISO WKB → MS-SSCLRT version 1, the inverse of T5's `ToWkb`, DuckDB-free (`codec/clr/ssclrt_write`),
   its arrays reused across the column, writing into the BCP buffer. G1: its bytes equal the server's for every
@@ -518,8 +520,8 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
     run once per chunk on the column's values that hold a line or a polygon. Set while `spatial` is not loaded,
     the write is refused by name at planning (`LOAD spatial`). GEOS's rules are not the server's (G8): a value it
     calls invalid is stored with V 0 and fails the server's methods until `MakeValid()`; that is what the setting
-    asks for. GEOS is not linked into the extension (LGPL; `spatial` carries it). The statement path ignores it:
-    the server computes V there.
+    asks for. GEOS is not linked into the extension (LGPL; `spatial` carries it). Every path applies it, the
+    statement path's literal included.
 - **SRID.** SQL Server keeps one per value (a column declares none; one column held 0 and 4326, and an
   operation between two SRIDs is NULL); DuckDB keeps a CRS per column type. A `geography` target is 4326: the
   binder's cast to `GEOMETRY('OGC:CRS84')` refuses any other CRS before the sink. A `geometry` target takes the

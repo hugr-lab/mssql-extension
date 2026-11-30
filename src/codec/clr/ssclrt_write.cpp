@@ -70,7 +70,7 @@ void PutF64(uint8_t *&d, double v) {
 
 //! -0 as 0, as the server stores it (G1 neg_zero).
 double Positive(double v) {
-	return v == 0 ? 0.0 : v;
+	return v + 0.0;
 }
 
 // Shewchuk's adaptive orient2d ("Adaptive Precision Floating-Point Arithmetic and Fast Robust Geometric
@@ -290,53 +290,102 @@ const char *DescribeEncodeStatus(EncodeStatus status) {
 	return "unknown";
 }
 
-EncodeStatus SsclrtEncoder::Read(const uint8_t *wkb, size_t size, bool geography) {
+void SsclrtEncoder::Clear(bool geography) {
 	geography_ = geography;
-	valid_ = true;
-	linework_ = false;
-	single_point_ = false;
-	single_line_ = false;
-	x_.clear();
-	y_.clear();
-	z_values_.clear();
-	m_values_.clear();
 	figures_.clear();
 	shapes_.clear();
+}
+
+EncodeStatus SsclrtEncoder::Add(const uint8_t *wkb, size_t size, Record &r) {
+	r = Record();
+	if (ReadSingle(r, wkb, size)) {
+		r.size = static_cast<uint32_t>(6 + static_cast<size_t>(r.point_count) * 8 * r.dims);
+		return EncodeStatus::Ok;
+	}
+	r.figure_begin = static_cast<uint32_t>(figures_.size());
+	r.shape_begin = static_cast<uint32_t>(shapes_.size());
 	const uint8_t *p = wkb;
 	const uint8_t *end = wkb + size;
-	const auto status = ReadGeometry(p, end, -1, 0, 0);
+	auto status = ReadGeometry(r, p, end, -1, 0, 0);
+	if (status == EncodeStatus::Ok && p != end) {
+		status = EncodeStatus::Malformed;
+	}
+	r.figure_count = static_cast<uint32_t>(figures_.size()) - r.figure_begin;
+	r.shape_count = static_cast<uint32_t>(shapes_.size()) - r.shape_begin;
 	if (status != EncodeStatus::Ok) {
+		figures_.resize(r.figure_begin);  // a refused value leaves nothing behind
+		shapes_.resize(r.shape_begin);
 		return status;
 	}
-	if (p != end) {
-		return EncodeStatus::Malformed;
-	}
-	if (geography_) {
-		const auto checked = CheckGeography();
-		if (checked != EncodeStatus::Ok) {
-			return checked;
-		}
-	}
-	if (shapes_.size() == 1 && shapes_[0].type == T_POINT && shapes_[0].first_figure == 0) {
-		single_point_ = true;
-	} else if (shapes_.size() == 1 && shapes_[0].type == T_LINESTRING && x_.size() == 2) {
-		single_line_ = true;
-	}
-	if (Size() > MAX_VALUE_BYTES) {
+	const uint64_t bytes = 6 + 4 + static_cast<uint64_t>(r.point_count) * 8 * r.dims + 4 + 5ull * r.figure_count + 4 +
+						   9ull * r.shape_count;
+	if (bytes > MAX_VALUE_BYTES) {
 		return EncodeStatus::TooLarge;
 	}
+	r.size = static_cast<uint32_t>(bytes);
 	return EncodeStatus::Ok;
 }
 
-EncodeStatus SsclrtEncoder::ReadGeometry(const uint8_t *&p, const uint8_t *end, int32_t parent, uint32_t depth,
-										 uint8_t expected_type) {
+bool SsclrtEncoder::ReadSingle(Record &r, const uint8_t *wkb, size_t size) const {
+	if (size < 5 || wkb[0] > 1) {
+		return false;
+	}
+	const bool little = wkb[0] == 1;
+	const uint8_t *p = wkb + 1;
+	uint32_t type;
+	ReadU32(p, wkb + size, little, type);
+	const uint32_t base = type % 1000;
+	const uint32_t dimension = type / 1000;
+	if (type >= 4000 || (base != T_POINT && base != T_LINESTRING)) {
+		return false;
+	}
+	const uint32_t dims = 2 + (dimension == 1 || dimension == 3 ? 1 : 0) + (dimension == 2 || dimension == 3 ? 1 : 0);
+	uint32_t count = 1;
+	if (base == T_LINESTRING && (!ReadU32(p, wkb + size, little, count) || count != 2)) {
+		return false;
+	}
+	if (static_cast<size_t>(wkb + size - p) != 8u * dims * count) {
+		return false;  // short or long: the general path says which
+	}
+	if (base == T_POINT && std::isnan(ReadF64(p, little)) && std::isnan(ReadF64(p + 8, little))) {
+		return false;  // POINT EMPTY: a shape with no figure
+	}
+	r.z = dimension == 1 || dimension == 3;
+	r.m = dimension == 2 || dimension == 3;
+	r.dims = static_cast<uint8_t>(dims);
+	r.single = Figure{1, 0, p, count, little, static_cast<uint8_t>(base == T_POINT ? 0 : 1)};
+	r.point_count = count;
+	r.single_point = base == T_POINT;
+	r.single_line = base == T_LINESTRING;
+	r.linework = r.single_line;
+	return true;
+}
+
+double SsclrtEncoder::Coordinate(const Figure &figure, uint32_t dims, uint32_t point, uint32_t ordinate) {
+	return ReadF64(figure.source + (static_cast<size_t>(point) * dims + ordinate) * 8, figure.little);
+}
+
+EncodeStatus SsclrtEncoder::TakeFigure(Record &r, const uint8_t *&p, const uint8_t *end, bool little, uint32_t count,
+									   uint8_t attribute, uint8_t kind) {
+	const size_t stride = 8u * r.dims;
+	if (static_cast<size_t>(end - p) / stride < count) {
+		return EncodeStatus::Malformed;
+	}
+	if (static_cast<uint64_t>(r.point_count) + count > std::numeric_limits<uint32_t>::max()) {
+		return EncodeStatus::TooLarge;
+	}
+	figures_.push_back(Figure{attribute, r.point_count, p, count, little, kind});
+	r.point_count += count;
+	p += stride * count;
+	return EncodeStatus::Ok;
+}
+
+EncodeStatus SsclrtEncoder::ReadGeometry(Record &r, const uint8_t *&p, const uint8_t *end, int32_t parent,
+										 uint32_t depth, uint8_t expected_type) {
 	if (depth > MAX_WRITE_DEPTH) {
 		return EncodeStatus::TooDeep;
 	}
-	if (end - p < 5) {
-		return EncodeStatus::Malformed;
-	}
-	if (p[0] > 1) {
+	if (end - p < 5 || p[0] > 1) {
 		return EncodeStatus::Malformed;
 	}
 	const bool little = p[0] == 1;
@@ -351,31 +400,30 @@ EncodeStatus SsclrtEncoder::ReadGeometry(const uint8_t *&p, const uint8_t *end, 
 	const bool z = dimension == 1 || dimension == 3;
 	const bool m = dimension == 2 || dimension == 3;
 	if (parent < 0) {
-		z_ = z;
-		m_ = m;
-		dims_ = 2 + (z ? 1 : 0) + (m ? 1 : 0);
-	} else if (z != z_ || m != m_ || (expected_type != 0 && base != expected_type)) {
+		r.z = z;
+		r.m = m;
+		r.dims = static_cast<uint8_t>(2 + (z ? 1 : 0) + (m ? 1 : 0));
+	} else if (z != r.z || m != r.m || (expected_type != 0 && base != expected_type)) {
 		return EncodeStatus::BadMember;
 	}
-	if (shapes_.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+	if (shapes_.size() - r.shape_begin >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
 		return EncodeStatus::TooLarge;
 	}
-	const auto shape = static_cast<int32_t>(shapes_.size());
+	const auto shape = shapes_.size();
+	const auto local_shape = static_cast<int32_t>(shape - r.shape_begin);
 	shapes_.push_back(Shape{parent, -1, static_cast<uint8_t>(base)});
+	const auto local_figures = [&]() { return static_cast<int32_t>(figures_.size() - r.figure_begin); };
 	switch (base) {
 	case T_POINT: {
-		if (static_cast<size_t>(end - p) < 8u * dims_) {
+		if (static_cast<size_t>(end - p) < 8u * r.dims) {
 			return EncodeStatus::Malformed;
 		}
-		const double x = ReadF64(p, little);
-		const double y = ReadF64(p + 8, little);
-		if (std::isnan(x) && std::isnan(y)) {
-			p += 8u * dims_;  // DuckDB's POINT EMPTY (K1): a shape with no figure, as the server stores one
+		if (std::isnan(ReadF64(p, little)) && std::isnan(ReadF64(p + 8, little))) {
+			p += 8u * r.dims;  // DuckDB's POINT EMPTY (K1): a shape with no figure, as the server stores one
 			return EncodeStatus::Ok;
 		}
-		shapes_[shape].first_figure = static_cast<int32_t>(figures_.size());
-		figures_.push_back(Figure{1, static_cast<uint32_t>(x_.size())});
-		return ReadPoints(p, end, little, 1);
+		shapes_[shape].first_figure = local_figures();
+		return TakeFigure(r, p, end, little, 1, 1, 0);
 	}
 	case T_LINESTRING: {
 		uint32_t count;
@@ -385,15 +433,9 @@ EncodeStatus SsclrtEncoder::ReadGeometry(const uint8_t *&p, const uint8_t *end, 
 		if (count == 0) {
 			return EncodeStatus::Ok;
 		}
-		shapes_[shape].first_figure = static_cast<int32_t>(figures_.size());
-		const auto first = static_cast<uint32_t>(x_.size());
-		figures_.push_back(Figure{1, first});
-		const auto read = ReadPoints(p, end, little, count);
-		if (read != EncodeStatus::Ok) {
-			return read;
-		}
-		Line(first, count);
-		return EncodeStatus::Ok;
+		shapes_[shape].first_figure = local_figures();
+		r.linework = true;
+		return TakeFigure(r, p, end, little, count, 1, 1);
 	}
 	case T_POLYGON: {
 		uint32_t rings;
@@ -403,8 +445,8 @@ EncodeStatus SsclrtEncoder::ReadGeometry(const uint8_t *&p, const uint8_t *end, 
 		if (rings == 0) {
 			return EncodeStatus::Ok;
 		}
-		shapes_[shape].first_figure = static_cast<int32_t>(figures_.size());
-		for (uint32_t r = 0; r < rings; r++) {
+		shapes_[shape].first_figure = local_figures();
+		for (uint32_t ring = 0; ring < rings; ring++) {
 			uint32_t count;
 			if (!ReadU32(p, end, little, count)) {
 				return EncodeStatus::Malformed;
@@ -412,15 +454,13 @@ EncodeStatus SsclrtEncoder::ReadGeometry(const uint8_t *&p, const uint8_t *end, 
 			if (count == 0) {
 				return EncodeStatus::BadMember;
 			}
-			const auto first = static_cast<uint32_t>(x_.size());
-			figures_.push_back(Figure{static_cast<uint8_t>(r == 0 ? 2 : 0), first});
-			const auto read = ReadPoints(p, end, little, count);
-			if (read != EncodeStatus::Ok) {
-				return read;
+			if (count < 4) {
+				return EncodeStatus::ShortRing;	 // STGeomFromWKB refuses it (24118)
 			}
-			const auto ring = Ring(first, count, r == 0);
-			if (ring != EncodeStatus::Ok) {
-				return ring;
+			r.linework = true;
+			const auto taken = TakeFigure(r, p, end, little, count, static_cast<uint8_t>(ring == 0 ? 2 : 0), 2);
+			if (taken != EncodeStatus::Ok) {
+				return taken;
 			}
 		}
 		return EncodeStatus::Ok;
@@ -434,186 +474,211 @@ EncodeStatus SsclrtEncoder::ReadGeometry(const uint8_t *&p, const uint8_t *end, 
 							   : base == T_MULTILINESTRING ? T_LINESTRING
 							   : base == T_MULTIPOLYGON	   ? T_POLYGON
 														   : 0;
-		const auto first_figure = figures_.size();
+		const auto first_figure = local_figures();
 		for (uint32_t i = 0; i < count; i++) {
-			const auto read = ReadGeometry(p, end, shape, depth + 1, member);
+			const auto read = ReadGeometry(r, p, end, local_shape, depth + 1, member);
 			if (read != EncodeStatus::Ok) {
 				return read;
 			}
 		}
-		if (figures_.size() > first_figure) {
-			shapes_[shape].first_figure = static_cast<int32_t>(first_figure);
+		if (local_figures() > first_figure) {
+			shapes_[shape].first_figure = first_figure;
 		}
 		return EncodeStatus::Ok;
 	}
 	}
 }
 
-EncodeStatus SsclrtEncoder::ReadPoints(const uint8_t *&p, const uint8_t *end, bool little, uint32_t count) {
-	const size_t stride = 8u * dims_;
-	if (static_cast<size_t>(end - p) / stride < count) {
-		return EncodeStatus::Malformed;
-	}
-	if (x_.size() + count > std::numeric_limits<uint32_t>::max()) {
-		return EncodeStatus::TooLarge;
-	}
-	for (uint32_t i = 0; i < count; i++, p += stride) {
-		const double x = ReadF64(p, little);
-		const double y = ReadF64(p + 8, little);
-		if (!std::isfinite(x) || !std::isfinite(y)) {
-			return EncodeStatus::NotFinite;
-		}
-		x_.push_back(Positive(x));
-		y_.push_back(Positive(y));
-		size_t at = 16;
-		if (z_) {
-			const double z = ReadF64(p + at, little);
-			if (std::isinf(z)) {
-				return EncodeStatus::NotFinite;
-			}
-			z_values_.push_back(Positive(z));
-			at += 8;
-		}
-		if (m_) {
-			const double m = ReadF64(p + at, little);
-			if (std::isinf(m)) {
-				return EncodeStatus::NotFinite;
-			}
-			m_values_.push_back(Positive(m));
-		}
-	}
-	return EncodeStatus::Ok;
-}
-
-void SsclrtEncoder::Line(uint32_t first, uint32_t count) {
+bool SsclrtEncoder::LineHolds(const Figure &figure, uint32_t dims) {
 	// G8: V 0 when fewer than two points differ in X / Y (Z does not count) -- the one line rule the server agrees
 	// with on every line of the oracle; its own (a snapped grid, a tolerance) is not reproduced.
-	linework_ = true;
-	for (uint32_t i = first + 1; i < first + count; i++) {
-		if (x_[i] != x_[first] || y_[i] != y_[first]) {
-			return;
+	const double x0 = Coordinate(figure, dims, 0, 0);
+	const double y0 = Coordinate(figure, dims, 0, 1);
+	for (uint32_t i = 1; i < figure.count; i++) {
+		if (Coordinate(figure, dims, i, 0) != x0 || Coordinate(figure, dims, i, 1) != y0) {
+			return true;
 		}
 	}
-	valid_ = false;
+	return false;
 }
 
-EncodeStatus SsclrtEncoder::Ring(uint32_t first, uint32_t count, bool exterior) {
-	linework_ = true;
-	const uint32_t last = first + count - 1;
-	if (count < 4) {
-		return EncodeStatus::ShortRing;
+EncodeStatus SsclrtEncoder::RingHolds(const Figure &figure, uint32_t dims, bool &holds) {
+	const uint32_t last = figure.count - 1;
+	const double x0 = Coordinate(figure, dims, 0, 0);
+	const double y0 = Coordinate(figure, dims, 0, 1);
+	const double xl = Coordinate(figure, dims, last, 0);
+	const double yl = Coordinate(figure, dims, last, 1);
+	if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(xl) || !std::isfinite(yl)) {
+		return EncodeStatus::NotFinite;
 	}
-	if (x_[first] != x_[last] || y_[first] != y_[last]) {
-		return EncodeStatus::OpenRing;
+	if (x0 != xl || y0 != yl) {
+		return EncodeStatus::OpenRing;	// the bulk load would fail on it (6522)
 	}
 	// G8: fewer than three distinct points, or all of them collinear: V 0, the server's answer. A point off the
 	// line through the first two distinct ones, decided exactly.
-	uint32_t second = first;
-	for (uint32_t i = first + 1; i <= last && second == first; i++) {
-		if (x_[i] != x_[first] || y_[i] != y_[first]) {
+	uint32_t second = 0;
+	for (uint32_t i = 1; i <= last && second == 0; i++) {
+		if (Coordinate(figure, dims, i, 0) != x0 || Coordinate(figure, dims, i, 1) != y0) {
 			second = i;
 		}
 	}
-	bool area = false;
-	for (uint32_t i = second + 1; second != first && i <= last && !area; i++) {
-		area = Orient2D(x_[first], y_[first], x_[second], y_[second], x_[i], y_[i]) != 0;
-	}
-	if (!area) {
-		valid_ = false;
-	}
-	if (geography_) {
-		// GDAL's orientation: the polygon is the smaller part of the sphere (H 0); by the ring's signed area in
-		// longitude / latitude.
-		double signed_area = 0;
-		for (uint32_t i = first; i < last; i++) {
-			signed_area += x_[i] * y_[i + 1] - x_[i + 1] * y_[i];
-		}
-		if (exterior ? signed_area < 0 : signed_area > 0) {
-			Reverse(first, count);
+	holds = false;
+	if (second != 0) {
+		const double x1 = Coordinate(figure, dims, second, 0);
+		const double y1 = Coordinate(figure, dims, second, 1);
+		for (uint32_t i = second + 1; i <= last && !holds; i++) {
+			holds = Orient2D(x0, y0, x1, y1, Coordinate(figure, dims, i, 0), Coordinate(figure, dims, i, 1)) != 0;
 		}
 	}
 	return EncodeStatus::Ok;
 }
 
-void SsclrtEncoder::Reverse(uint32_t first, uint32_t count) {
-	std::reverse(x_.begin() + first, x_.begin() + first + count);
-	std::reverse(y_.begin() + first, y_.begin() + first + count);
-	if (z_) {
-		std::reverse(z_values_.begin() + first, z_values_.begin() + first + count);
+bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims) {
+	// GDAL's orientation: the polygon is the smaller part of the sphere (H 0) -- an exterior ring (attribute 2)
+	// counterclockwise, a hole clockwise -- by the ring's signed area in longitude / latitude.
+	double signed_area = 0;
+	double x = Coordinate(figure, dims, 0, 0);
+	double y = Coordinate(figure, dims, 0, 1);
+	for (uint32_t i = 1; i < figure.count; i++) {
+		const double nx = Coordinate(figure, dims, i, 0);
+		const double ny = Coordinate(figure, dims, i, 1);
+		signed_area += x * ny - nx * y;
+		x = nx;
+		y = ny;
 	}
-	if (m_) {
-		std::reverse(m_values_.begin() + first, m_values_.begin() + first + count);
-	}
+	return figure.attribute == 2 ? signed_area < 0 : signed_area > 0;
 }
 
-EncodeStatus SsclrtEncoder::CheckGeography() const {
-	for (size_t i = 0; i < y_.size(); i++) {
-		if (y_[i] < -90 || y_[i] > 90) {
-			return EncodeStatus::LatitudeOutOfRange;
-		}
-	}
-	// G8: an edge between antipodal points is refused by the server; each figure's consecutive points.
-	for (size_t f = 0; f < figures_.size(); f++) {
-		const uint32_t first = figures_[f].first_point;
-		const uint32_t end = f + 1 < figures_.size() ? figures_[f + 1].first_point : static_cast<uint32_t>(x_.size());
-		for (uint32_t i = first; i + 1 < end; i++) {
-			if (y_[i] != -y_[i + 1]) {
-				continue;
-			}
-			const bool poles = std::fabs(y_[i]) == 90;
-			const double turn = std::fmod(std::fabs(x_[i] - x_[i + 1]), 360.0);
-			if (poles || turn == 180) {
-				return EncodeStatus::Antipodal;
-			}
-		}
-	}
-	return EncodeStatus::Ok;
+namespace {
+
+inline void PutDouble(uint8_t *d, double v) {
+	std::memcpy(d, &v, 8);
 }
 
-size_t SsclrtEncoder::Size() const {
-	const size_t points = x_.size();
-	const size_t per_point = 16 + (z_ ? 8 : 0) + (m_ ? 8 : 0);
-	if (single_point_ || single_line_) {
-		return 6 + points * per_point;
-	}
-	return 6 + 4 + points * per_point + 4 + 5 * figures_.size() + 4 + 9 * shapes_.size();
+bool HostIsLittle() {
+	const uint16_t one = 1;
+	uint8_t b;
+	std::memcpy(&b, &one, 1);
+	return b == 1;
 }
 
-void SsclrtEncoder::Write(uint8_t *dst, uint32_t srid, bool valid) const {
+//! A geometry figure's X / Y as stored: the WKB's own pairs, -0 made 0, in one pass the compiler vectorizes.
+//! False when a coordinate is not finite.
+bool CopyPlanar(const uint8_t *source, uint32_t count, uint8_t *d) {
+	// A non-finite double has every exponent bit set: ORed over the figure as integers (a reduction the compiler
+	// vectorizes, where a floating-point sum is one it may not reorder), tested once at the end.
+	uint64_t nonfinite = 0;
+	const size_t n = static_cast<size_t>(count) * 2;
+	for (size_t i = 0; i < n; i++) {
+		uint64_t bits;
+		std::memcpy(&bits, source + 8 * i, 8);
+		nonfinite |= (((bits >> 52) & 0x7FF) + 1) >> 11;
+		double v;
+		std::memcpy(&v, &bits, 8);
+		v += 0.0;  // -0 as 0 (G1 neg_zero)
+		std::memcpy(d + 8 * i, &v, 8);
+	}
+	return nonfinite == 0;
+}
+
+}  // namespace
+
+EncodeStatus SsclrtEncoder::Write(const Record &r, uint8_t *dst, uint32_t srid, bool verdict) const {
 	uint8_t *d = dst;
 	PutU32(d, srid);
 	*d++ = 1;
-	*d++ = static_cast<uint8_t>((z_ ? 0x01 : 0) | (m_ ? 0x02 : 0) | (valid ? 0x04 : 0) | (single_point_ ? 0x08 : 0) |
-								(single_line_ ? 0x10 : 0));
-	const bool single = single_point_ || single_line_;
+	uint8_t *properties = d;  // V set at the end, once the coordinates have decided it
+	*d++ = static_cast<uint8_t>((r.z ? 0x01 : 0) | (r.m ? 0x02 : 0) | (r.single_point ? 0x08 : 0) |
+								(r.single_line ? 0x10 : 0));
+	bool valid = verdict;
+	const bool single = r.single_point || r.single_line;
 	if (!single) {
-		PutU32(d, static_cast<uint32_t>(x_.size()));
+		PutU32(d, r.point_count);
 	}
-	for (size_t i = 0; i < x_.size(); i++) {
-		// G3: geography stores latitude first.
-		PutF64(d, geography_ ? y_[i] : x_[i]);
-		PutF64(d, geography_ ? x_[i] : y_[i]);
+	const uint32_t dims = r.dims;
+	const Figure *figures = single ? &r.single : figures_.data() + r.figure_begin;
+	const size_t figure_count = single ? 1 : r.figure_count;
+	for (size_t fi = 0; fi < figure_count; fi++) {
+		const auto &f = figures[fi];
+		// V's checks, stopping at the point that decides them; the figure is in cache for the copy that follows.
+		if (f.kind == 1) {
+			valid = valid && LineHolds(f, dims);
+		} else if (f.kind == 2) {
+			bool holds;
+			const auto ring = RingHolds(f, dims, holds);
+			if (ring != EncodeStatus::Ok) {
+				return ring;
+			}
+			valid = valid && holds;
+		}
+		const bool reverse = geography_ && f.kind == 2 && Reversed(f, dims);
+		if (!geography_ && dims == 2 && f.little && HostIsLittle()) {
+			if (!CopyPlanar(f.source, f.count, d)) {
+				return EncodeStatus::NotFinite;
+			}
+			d += static_cast<size_t>(f.count) * 16;
+			continue;
+		}
+		double px = 0, py = 0;
+		for (uint32_t i = 0; i < f.count; i++) {
+			const uint32_t at = reverse ? f.count - 1 - i : i;
+			const double x = Coordinate(f, dims, at, 0);
+			const double y = Coordinate(f, dims, at, 1);
+			if (!std::isfinite(x) || !std::isfinite(y)) {
+				return EncodeStatus::NotFinite;
+			}
+			if (geography_) {
+				if (y < -90 || y > 90) {
+					return EncodeStatus::LatitudeOutOfRange;
+				}
+				// G8: the server refuses an edge between antipodal points.
+				if (i > 0 && y == -py && (std::fabs(y) == 90 || std::fmod(std::fabs(x - px), 360.0) == 180)) {
+					return EncodeStatus::Antipodal;
+				}
+				px = x;
+				py = y;
+				PutDouble(d, y + 0.0);	// G3: latitude first
+				PutDouble(d + 8, x + 0.0);
+			} else {
+				PutDouble(d, x + 0.0);
+				PutDouble(d + 8, y + 0.0);
+			}
+			d += 16;
+		}
 	}
-	for (size_t i = 0; z_ && i < z_values_.size(); i++) {
-		PutF64(d, z_values_[i]);
+	for (uint32_t ordinate = 2; ordinate < dims; ordinate++) {	// Z, then M
+		for (size_t fi = 0; fi < figure_count; fi++) {
+			const auto &f = figures[fi];
+			for (uint32_t i = 0; i < f.count; i++) {
+				const double v =
+					Coordinate(f, dims, geography_ && f.kind == 2 && Reversed(f, dims) ? f.count - 1 - i : i, ordinate);
+				if (std::isinf(v)) {
+					return EncodeStatus::NotFinite;
+				}
+				PutF64(d, Positive(v));	 // a NaN as the server's (a missing Z / M)
+			}
+		}
 	}
-	for (size_t i = 0; m_ && i < m_values_.size(); i++) {
-		PutF64(d, m_values_[i]);
+	if (valid) {
+		*properties |= 0x04;
 	}
+	last_valid_ = valid;
 	if (single) {
-		return;
+		return EncodeStatus::Ok;
 	}
-	PutU32(d, static_cast<uint32_t>(figures_.size()));
-	for (const auto &f : figures_) {
-		*d++ = f.attribute;
-		PutU32(d, f.first_point);
+	PutU32(d, r.figure_count);
+	for (size_t fi = 0; fi < figure_count; fi++) {
+		*d++ = figures[fi].attribute;
+		PutU32(d, figures[fi].first_point);
 	}
-	PutU32(d, static_cast<uint32_t>(shapes_.size()));
-	for (const auto &s : shapes_) {
-		PutU32(d, static_cast<uint32_t>(s.parent));
-		PutU32(d, static_cast<uint32_t>(s.first_figure));
-		*d++ = s.type;
+	PutU32(d, r.shape_count);
+	const Shape *shapes = shapes_.data() + r.shape_begin;
+	for (uint32_t si = 0; si < r.shape_count; si++) {
+		PutU32(d, static_cast<uint32_t>(shapes[si].parent));
+		PutU32(d, static_cast<uint32_t>(shapes[si].first_figure));
+		*d++ = shapes[si].type;
 	}
+	return EncodeStatus::Ok;
 }
 
 }  // namespace ssclrt

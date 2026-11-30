@@ -165,6 +165,18 @@ struct BCPColumnMetadata {
 		return vector_dims > 0;
 	}
 
+	//! A geometry / geography target (spec 093 T6, DQ-51): the value's MS-SSCLRT bytes, built on the client by the
+	//! write kernel (codec::spatial::PlanColumn / ScatterBlock), sent as varbinary(max) under a declared geometry /
+	//! geography in INSERT BULK. `srid` is every value's (D6 § Write: from the source's CRS; geography 4326);
+	//! `spatial_native`: the source is a BLOB of stored bytes (geometry_as 'native'), sent as they are.
+	enum class SpatialKind : uint8_t { None, Geometry, Geography };
+	SpatialKind spatial = SpatialKind::None;
+	uint32_t srid = 0;
+	bool spatial_native = false;
+	bool IsSpatial() const {
+		return spatial != SpatialKind::None;
+	}
+
 	// Default constructor
 	BCPColumnMetadata() = default;
 

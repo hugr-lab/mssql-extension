@@ -151,6 +151,9 @@ string BCPColumnMetadata::GetSQLServerTypeDeclaration() const {
 	if (IsVector()) {
 		return "vector(" + std::to_string(vector_dims) + (vector_element_type == 1 ? ", float16)" : ")");
 	}
+	if (IsSpatial()) {
+		return spatial == SpatialKind::Geography ? "geography" : "geometry";  // spec 093 T6
+	}
 	switch (tds_type_token) {
 	case tds::TDS_TYPE_BITN:
 		return "bit";
@@ -741,6 +744,9 @@ static const vector<CompatibleTargets> &CompatibleTargetTable() {
 	static const vector<string> decimals = {"decimal", "numeric", "money", "smallmoney"};
 	static const vector<string> floats = {"real", "float"};
 	static const vector<string> binaries = {"varbinary", "binary", "image"};
+	// Spec 093 T6: a GEOMETRY (or a BLOB of WKB, or of stored bytes under geometry_as 'native') into a spatial
+	// column, as MS-SSCLRT built on the client.
+	static const vector<string> spatial_or_binaries = {"varbinary", "binary", "image", "geometry", "geography"};
 	static const vector<string> timestamps = {"datetime2", "datetime", "smalldatetime"};
 	static const vector<CompatibleTargets> table = {
 		{LogicalTypeId::BOOLEAN, {"bit"}},
@@ -777,12 +783,12 @@ static const vector<CompatibleTargets> &CompatibleTargetTable() {
 		// an INSERT into the same column worked, which is the kind of split
 		// nobody can guess (issue #296 self-review).
 		{LogicalTypeId::VARCHAR, {"varchar", "nvarchar", "char", "nchar", "text", "ntext", "xml", "json"}},
-		{LogicalTypeId::BLOB, binaries},
+		{LogicalTypeId::BLOB, spatial_or_binaries},
 		// A GEOMETRY vector's payload is standard WKB (verified byte-identical to
 		// ST_AsWKB output), and it landed in varbinary through the VarString arm
 		// long before this table refused the unknown. Refusing it here was a spec
 		// 064 review-caught regression, not a cleanup.
-		{LogicalTypeId::GEOMETRY, binaries},
+		{LogicalTypeId::GEOMETRY, spatial_or_binaries},
 		{LogicalTypeId::UUID, {"uniqueidentifier"}},
 		// Spec 093 T3: a FLOAT[n] into a vector column; the dimensions are the encoder's to check (the
 		// target's are not in its name). Only a FLOAT[n]: IsTypeCompatible asks the child type.
@@ -1104,7 +1110,7 @@ namespace {
 //! for these types.
 bool BulkWireCanCarry(const string &type_name) {
 	if (MSSQLColumnInfo::IsSpatialType(type_name)) {
-		return false;
+		return true;  // spec 093 T6: MS-SSCLRT built on the client, varbinary(max) under a declared geometry
 	}
 	const string lower = StringUtil::Lower(type_name);
 	if (lower == "timestamp" || lower == "rowversion") {
@@ -1196,6 +1202,23 @@ BCPColumnMetadata BCPColumnMetadata::FromServerColumn(const string &name, const 
 		col.max_length = static_cast<uint16_t>(max_length);
 		col.scale = 0;
 		col.duckdb_type = mssql::codec::sql_vector::FloatArrayType(col.vector_dims);
+	} else if (type_lower == "geometry" || type_lower == "geography") {
+		// Spec 093 T6 (DQ-51): the value's MS-SSCLRT bytes, built on the client, as varbinary(max) under the
+		// declared type (G4: INSERT BULK takes them, checking their structure). SRID: geometry 0, geography
+		// 4326, until the caller sets the source's (D6 § Write).
+		const bool geography = type_lower == "geography";
+		col.spatial = geography ? BCPColumnMetadata::SpatialKind::Geography : BCPColumnMetadata::SpatialKind::Geometry;
+		col.srid = geography ? 4326 : 0;
+		// varbinary(max) in COLMETADATA, the one form the server takes for a UDT column: it refuses a client's
+		// UDT (0xF0) there in each of UDT_INFO's forms tried (the server's own, without the assembly name, the
+		// RPC form, the assembly name alone; with and without the database's name) and a varbinary(8000), all
+		// with "Invalid column type from bcp client" (measured 2026-11-30, G4). SqlBulkCopy sends a UDT column
+		// as varbinary too.
+		col.tds_type_token = tds::TDS_TYPE_BIGVARBINARY;
+		col.max_length = 0xFFFF;  // and max: varbinary(8000) is refused alike for a UDT column
+		col.precision = 0;
+		col.scale = 0;
+		col.duckdb_type = geography ? LogicalType::GEOMETRY("OGC:CRS84") : LogicalType::GEOMETRY();
 	} else if (type_lower == "sql_variant") {
 		// Spec 093 T2 (D3): a VARIANT, written as SSVARIANT envelopes (S2: INSERT BULK takes them). A
 		// string base value carries `collation_name`'s collation -- the callers give the database's

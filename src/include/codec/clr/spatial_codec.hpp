@@ -19,12 +19,16 @@
 #include <vector>
 
 #include "codec/clr/ssclrt_wkb.hpp"
+#include "codec/clr/ssclrt_write.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/vector.hpp"
 
 namespace duckdb {
 namespace tds {
 struct ColumnMetadata;
+}
+namespace mssql {
+struct BCPColumnMetadata;
 }
 namespace mssql {
 namespace codec {
@@ -54,6 +58,27 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 //! as above.
 void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &meta, Vector &out, idx_t row,
 				   SpatialColumnNotes *notes);
+
+//! Spec 093 T6: a spatial column of the bulk wire planned -- each value parsed once by the write kernel, its record
+//! kept -- and then written by the cursor straight into the wire buffer (as string::PlanColumn / ScatterVarBlock).
+struct SpatialColumnPlan {
+	ssclrt::SsclrtEncoder encoder;
+	std::vector<ssclrt::SsclrtEncoder::Record> records;
+	bool geography = false;
+	bool native = false;
+	uint32_t srid = 0;
+};
+//! Parse rows [0, count) of `fmt` (a GEOMETRY, or a BLOB of WKB; with `native`, a BLOB of stored bytes, taken as
+//! they are) into `plan`, and each row's wire bytes, PLP framing included, into `wire`. A value the encoder refuses
+//! throws, naming `column`.
+void PlanColumn(const UnifiedVectorFormat &fmt, idx_t count, const LogicalType &source, uint32_t srid, bool geography,
+				bool native, const std::string &column, SpatialColumnPlan &plan, duckdb::vector<uint32_t> &wire);
+//! Rows [r0, rend) at their cursors: the PLP frame and the bytes, written in place.
+void ScatterBlock(uint8_t *dst, size_t *cursor, idx_t r0, idx_t rend, const UnifiedVectorFormat &fmt,
+				  const SpatialColumnPlan &plan, const duckdb::vector<uint32_t> &wire, const std::string &column);
+//! One row, for the row path (the chunk went row-major for another column's sake).
+void EncodeToBcp(Vector &in, const UnifiedVectorFormat &fmt, idx_t row, const mssql::BCPColumnMetadata &col,
+				 duckdb::vector<uint8_t> &buf);
 
 }  // namespace spatial
 }  // namespace codec
