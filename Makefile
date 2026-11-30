@@ -752,6 +752,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/codec/test_code_page.cpp \
     test/cpp/codec/test_variant_envelope.cpp \
     test/cpp/codec/test_ssclrt.cpp \
+    test/cpp/codec/test_ssclrt_write.cpp \
     test/cpp/codec/test_hierarchyid.cpp \
     test/cpp/codec/test_vector_codec.cpp \
     test/cpp/codec/test_json_binary.cpp \

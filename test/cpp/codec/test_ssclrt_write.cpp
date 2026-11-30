@@ -1,0 +1,271 @@
+// Spec 093 T6 (D6 § Write, DQ-51): a DuckDB GEOMETRY's ISO WKB as the MS-SSCLRT bytes the server stores.
+//
+// The encoder (codec/clr/ssclrt_write.cpp) against the server's own bytes (G1: every value DuckDB's GEOMETRY
+// holds, geometry and geography, Z / M / ZM, a missing Z, EMPTY of each and as a member), byte for byte, V
+// included; G1's exceptions named: the bowtie (the server's V is 0; simple checks cannot see a self-crossing ring,
+// DQ-51), and the geography polygons stored larger than a hemisphere (written as the smaller one). Then G8's V
+// rules (a line 0 only when degenerate; a ring's refusals, its V 0 when it has no area), the exact orientation
+// predicate, geography's refusals and ring orientation, and every prefix of every value refused. No SQL Server;
+// the server's check is G8's oracle (spec 093 acceptance).
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "codec/clr/ssclrt_write.hpp"
+#include "ssclrt_g1_vectors.hpp"
+
+using duckdb::mssql::codec::ssclrt::DescribeEncodeStatus;
+using duckdb::mssql::codec::ssclrt::EncodeStatus;
+using duckdb::mssql::codec::ssclrt::Orient2D;
+using duckdb::mssql::codec::ssclrt::SsclrtEncoder;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const std::string &what) {
+	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
+	if (!ok) {
+		failures++;
+	}
+}
+
+std::vector<uint8_t> FromHex(const std::string &h) {
+	std::vector<uint8_t> out;
+	for (size_t i = 0; i + 1 < h.size(); i += 2) {
+		out.push_back(static_cast<uint8_t>(std::stoul(h.substr(i, 2), nullptr, 16)));
+	}
+	return out;
+}
+
+std::string Hex(const std::vector<uint8_t> &b) {
+	static const char *digits = "0123456789ABCDEF";
+	std::string s;
+	for (auto c : b) {
+		s += digits[c >> 4];
+		s += digits[c & 15];
+	}
+	return s;
+}
+
+std::vector<uint8_t> Encode(SsclrtEncoder &e, const std::vector<uint8_t> &wkb, bool geography, uint32_t srid,
+							EncodeStatus &status) {
+	status = e.Read(wkb.data(), wkb.size(), geography);
+	std::vector<uint8_t> out;
+	if (status == EncodeStatus::Ok) {
+		out.resize(e.Size());
+		e.Write(out.data(), srid, e.Valid());
+	}
+	return out;
+}
+
+// WKB builders: little-endian ISO.
+struct Wkb {
+	std::vector<uint8_t> b;
+	Wkb &U8(uint8_t v) {
+		b.push_back(v);
+		return *this;
+	}
+	Wkb &U32(uint32_t v) {
+		for (int i = 0; i < 4; i++) {
+			b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+		}
+		return *this;
+	}
+	Wkb &F64(double v) {
+		uint64_t bits;
+		std::memcpy(&bits, &v, 8);
+		for (int i = 0; i < 8; i++) {
+			b.push_back(static_cast<uint8_t>(bits >> (8 * i)));
+		}
+		return *this;
+	}
+	Wkb &Head(uint32_t type) {
+		return U8(1).U32(type);
+	}
+	Wkb &Line(const std::vector<double> &xy) {
+		Head(2).U32(static_cast<uint32_t>(xy.size() / 2));
+		for (auto v : xy) {
+			F64(v);
+		}
+		return *this;
+	}
+	Wkb &Ring(const std::vector<double> &xy) {
+		U32(static_cast<uint32_t>(xy.size() / 2));
+		for (auto v : xy) {
+			F64(v);
+		}
+		return *this;
+	}
+};
+
+bool LineValid(const std::vector<double> &xy) {
+	SsclrtEncoder e;
+	auto w = Wkb().Line(xy).b;
+	return e.Read(w.data(), w.size(), false) == EncodeStatus::Ok && e.Valid();
+}
+
+bool MultiLineValid(const std::vector<std::vector<double>> &lines) {
+	Wkb w;
+	w.Head(5).U32(static_cast<uint32_t>(lines.size()));
+	for (const auto &l : lines) {
+		w.Line(l);
+	}
+	SsclrtEncoder e;
+	return e.Read(w.b.data(), w.b.size(), false) == EncodeStatus::Ok && e.Valid();
+}
+
+}  // namespace
+
+int main() {
+	std::cout << "G1: the encoder's bytes against the server's" << std::endl;
+	SsclrtEncoder encoder;
+	int compared = 0;
+	for (const auto &v : ssclrt_g1::G1) {
+		if (v.curve) {
+			continue;  // a DuckDB GEOMETRY holds no curve: nothing to write
+		}
+		const std::string name = v.name;
+		const auto stored = FromHex(v.stored);
+		const uint32_t srid =
+			uint32_t(stored[0]) | uint32_t(stored[1]) << 8 | uint32_t(stored[2]) << 16 | uint32_t(stored[3]) << 24;
+		EncodeStatus status;
+		auto bytes = Encode(encoder, FromHex(v.wkb), v.geography, srid, status);
+		if (status != EncodeStatus::Ok) {
+			Check(false, name + ": " + DescribeEncodeStatus(status));
+			continue;
+		}
+		if (name == "bowtie_invalid") {
+			// The server's V is 0; the simple checks cannot see a self-crossing ring (DQ-51: spatial_validate can).
+			auto expected = stored;
+			Check(encoder.HoldsLinework() && bytes.size() == expected.size() && (bytes[5] & 0x04) &&
+					  !(expected[5] & 0x04),
+				  name + ": V 1 by the simple checks, the server's 0");
+			bytes[5] &= static_cast<uint8_t>(~0x04);
+			Check(bytes == expected, name + ": the rest byte for byte");
+			continue;
+		}
+		if (name == "g_poly_big" || name == "g_mpoly_big") {
+			// Stored larger than a hemisphere (version 2, H); 'client' writes the smaller polygon (DQ-51).
+			Check(bytes[4] == 1 && !(bytes[5] & 0x20), name + ": version 1, no H (the smaller polygon)");
+			continue;
+		}
+		compared++;
+		Check(bytes == stored, name + (bytes == stored ? "" : ": " + Hex(bytes) + " vs " + v.stored));
+	}
+	std::cout << "  " << compared << " values compared byte for byte" << std::endl;
+
+	std::cout << "G8: V for lines -- 0 only when fewer than two points differ in X / Y" << std::endl;
+	Check(LineValid({0, 0, 1, 1}), "LINESTRING (0 0, 1 1): valid");
+	Check(!LineValid({0, 0, 0, 0}), "LINESTRING (0 0, 0 0): not valid");
+	Check(!LineValid({0, 0, 0, 0, 0, 0}), "LINESTRING (0 0, 0 0, 0 0): not valid");
+	Check(LineValid({0, 0, 0, 0, 1, 1}), "LINESTRING (0 0, 0 0, 1 1): valid");
+	Check(LineValid({0, 0, 1e-20, 0}), "LINESTRING (0 0, 1e-20 0): valid (exact)");
+	Check(LineValid({0, 0, 2, 0, 1, 0}),
+		  "LINESTRING (0 0, 2 0, 1 0): V 1 (the server's 0 is its own rule, not claimed: G8's oracle)");
+	Check(LineValid({0, 0, 2, 2, 2, 0, 0, 2}), "LINESTRING (0 0, 2 2, 2 0, 0 2): valid (crossing)");
+	Check(MultiLineValid({{0, 0, 1, 1}, {0, 1, 1, 0}}), "MULTILINESTRING crossing: valid");
+	Check(!MultiLineValid({{0, 0, 1, 1}, {0, 0, 0, 0}}), "MULTILINESTRING with a degenerate member: not valid");
+	{
+		SsclrtEncoder e;
+		auto zline = Wkb().Head(1002).U32(2).F64(0).F64(0).F64(1).F64(0).F64(0).F64(2).b;
+		Check(e.Read(zline.data(), zline.size(), false) == EncodeStatus::Ok && !e.Valid(),
+			  "LINESTRING (0 0 1, 0 0 2): not valid (Z does not count)");
+	}
+	{
+		SsclrtEncoder e;
+		auto w = Wkb().Head(1).F64(1).F64(2).b;
+		Check(e.Read(w.data(), w.size(), false) == EncodeStatus::Ok && e.Valid() && !e.HoldsLinework(),
+			  "a point: valid, no linework for spatial_validate");
+		auto mp = Wkb().Head(4).U32(2).Head(1).F64(1).F64(2).Head(1).F64(1).F64(2).b;
+		Check(e.Read(mp.data(), mp.size(), false) == EncodeStatus::Ok && e.Valid(), "MULTIPOINT with a repeat: valid");
+		auto inf = Wkb().Head(1).F64(INFINITY).F64(2).b;
+		Check(e.Read(inf.data(), inf.size(), false) == EncodeStatus::NotFinite, "an infinite X: refused");
+	}
+
+	std::cout << "Polygons: the simple checks" << std::endl;
+	{
+		auto poly = [](const std::vector<double> &ring) { return Wkb().Head(3).U32(1).Ring(ring).b; };
+		SsclrtEncoder e;
+		auto ok = poly({0, 0, 1, 0, 1, 1, 0, 0});
+		Check(e.Read(ok.data(), ok.size(), false) == EncodeStatus::Ok && e.Valid() && e.HoldsLinework(),
+			  "a closed ring of four points with area: V 1");
+		auto open = poly({0, 0, 1, 0, 1, 1, 0, 1});
+		Check(e.Read(open.data(), open.size(), false) == EncodeStatus::OpenRing, "an open ring: refused");
+		auto three = poly({0, 0, 1, 0, 0, 0});
+		Check(e.Read(three.data(), three.size(), false) == EncodeStatus::ShortRing, "three points: refused");
+		auto flat = poly({0, 0, 1, 0, 1, 0, 0, 0});
+		Check(e.Read(flat.data(), flat.size(), false) == EncodeStatus::Ok && !e.Valid(), "two distinct points: V 0");
+		auto line = poly({0, 0, 1, 0, 2, 0, 0, 0});
+		Check(e.Read(line.data(), line.size(), false) == EncodeStatus::Ok && !e.Valid(), "all collinear: V 0");
+		auto bowtie = poly({0, 0, 10, 10, 10, 0, 0, 10, 0, 0});
+		Check(e.Read(bowtie.data(), bowtie.size(), false) == EncodeStatus::Ok && e.Valid(),
+			  "a bowtie: V 1 (not seen by the simple checks; ST_MakeValid or spatial_validate)");
+	}
+
+	std::cout << "Geography" << std::endl;
+	{
+		SsclrtEncoder e;
+		auto anti = Wkb().Line({0, 0, 180, 0}).b;
+		Check(e.Read(anti.data(), anti.size(), true) == EncodeStatus::Antipodal, "(0 0, 180 0): antipodal, refused");
+		auto poles = Wkb().Line({0, -90, 0, 90}).b;
+		Check(e.Read(poles.data(), poles.size(), true) == EncodeStatus::Antipodal, "pole to pole: refused");
+		auto far = Wkb().Line({-170, 0, 170, 0}).b;
+		Check(e.Read(far.data(), far.size(), true) == EncodeStatus::Ok, "(-170 0, 170 0): taken");
+		auto lat = Wkb().Head(1).F64(10).F64(91).b;
+		Check(e.Read(lat.data(), lat.size(), true) == EncodeStatus::LatitudeOutOfRange, "latitude 91: refused");
+		Check(e.Read(lat.data(), lat.size(), false) == EncodeStatus::Ok, "the same as geometry: taken");
+		// A clockwise exterior ring is written counterclockwise: the server's g_poly bytes.
+		auto cw = Wkb().Head(3).U32(1).Ring({0, 0, 0, 10, 10, 10, 10, 0, 0, 0}).b;
+		EncodeStatus status;
+		auto bytes = Encode(e, cw, true, 4326, status);
+		std::string g_poly;
+		for (const auto &v : ssclrt_g1::G1) {
+			if (std::string(v.name) == "g_poly") {
+				g_poly = v.stored;
+			}
+		}
+		Check(status == EncodeStatus::Ok && Hex(bytes) == g_poly, "a clockwise geography ring: the server's g_poly");
+		auto geometry_cw = Encode(e, cw, false, 0, status);
+		Check(status == EncodeStatus::Ok && geometry_cw[10 + 16] == 0 && geometry_cw[10 + 16 + 8 + 7] == 0x40,
+			  "the same ring as geometry: kept as given");
+	}
+
+	std::cout << "Orient2D: exact" << std::endl;
+	Check(Orient2D(0.5, 0.5, 12, 12, 24, 24) == 0, "(0.5 0.5) (12 12) (24 24): collinear");
+	Check(Orient2D(0, 0, 1, 1, 1, 1 + 1e-15) > 0, "a point 1e-15 above: left");
+	Check(Orient2D(0.1, 0.1, 0.2, 0.2, 0.3, 0.3) == 0, "three points on y = x: collinear whatever their doubles");
+	Check(Orient2D(0, 0, 3, 1, 6, 2) == 0, "(0 0) (3 1) (6 2): collinear");
+	Check(Orient2D(0, 0, 3, 1, 6, std::nextafter(2.0, 3.0)) > 0, "(6, 2 + 1 ulp): left, where the naive sum is 0");
+	Check(Orient2D(0.5, 0.5, 12, 12, 24, 24 + std::ldexp(1.0, -48)) > 0,
+		  "Shewchuk's case: (24, 24 + 2^-48) left of (0.5 0.5)-(12 12)");
+
+	std::cout << "Every prefix refused" << std::endl;
+	{
+		int refused = 0, total = 0;
+		for (const auto &v : ssclrt_g1::G1) {
+			if (v.curve) {
+				continue;
+			}
+			const auto wkb = FromHex(v.wkb);
+			for (size_t n = 0; n < wkb.size(); n++) {
+				total++;
+				refused += encoder.Read(wkb.data(), n, v.geography) != EncodeStatus::Ok ? 1 : 0;
+			}
+			auto longer = wkb;
+			longer.push_back(0);
+			total++;
+			refused += encoder.Read(longer.data(), longer.size(), v.geography) == EncodeStatus::Malformed ? 1 : 0;
+		}
+		Check(refused == total, std::to_string(refused) + " of " + std::to_string(total) + " prefixes / longer values");
+		auto ewkb = FromHex("0101000020E6100000000000000000F03F0000000000000040");
+		Check(encoder.Read(ewkb.data(), ewkb.size(), false) == EncodeStatus::UnknownType, "EWKB with an SRID: refused");
+	}
+
+	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("PASSED")) << std::endl;
+	return failures ? 1 : 0;
+}
