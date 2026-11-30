@@ -2,10 +2,12 @@
 #include <algorithm>
 #include <cctype>
 #include "catalog/mssql_column_info.hpp"
+#include "codec/clr/spatial_codec.hpp"
 #include "codec/literal_format.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
 #include "codec/string_codec.hpp"
 #include "codec/variant/variant_write.hpp"
+#include "copy/target_resolver.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "query/mssql_identifier.hpp"
@@ -101,26 +103,31 @@ string MSSQLValueSerializer::Serialize(const Value &value, const LogicalType &ta
 	}
 }
 
-string MSSQLValueSerializer::WrapSpatialLiteral(const string &literal, const string &mssql_type) {
-	// NULL needs no reader: STGeomFromWKB(NULL, …) does return NULL, but the
-	// call would be noise in every generated statement that has one.
-	if (literal == "NULL") {
-		return literal;
+string MSSQLValueSerializer::SpatialLiteral(const Value &value, const string &mssql_type, uint32_t srid, bool native,
+											const string &column) {
+	if (value.IsNull()) {
+		return "NULL";
 	}
-	// The membership test is MSSQLColumnInfo's, so this cannot drift from
-	// BulkWireTakesType, which decides an INSERT's path. Only the choice between
-	// the two T-SQL type names lives here, because only the renderer needs it.
-	if (!MSSQLColumnInfo::IsSpatialType(mssql_type)) {
-		return literal;
+	const bool geography = StringUtil::Lower(mssql_type) == "geography";
+	Vector source(value.type(), 1);
+	source.SetValue(0, value);
+	UnifiedVectorFormat fmt;
+	source.ToUnifiedFormat(1, fmt);
+	mssql::BCPColumnMetadata col = mssql::BCPColumnMetadata::FromServerColumn(column, mssql_type, -1, 0, 0, true, "");
+	col.srid = srid;
+	col.spatial_native = native;
+	duckdb::vector<uint8_t> framed;
+	mssql::codec::spatial::EncodeToBcp(source, fmt, 0, col, framed);  // the PLP frame, then the bytes
+	static const char *digits = "0123456789ABCDEF";
+	const size_t size = framed.size() - 16;
+	string literal = "CAST(0x";
+	literal.reserve(literal.size() + 2 * size + 20);
+	for (size_t i = 12; i < 12 + size; i++) {
+		literal += digits[framed[i] >> 4];
+		literal += digits[framed[i] & 15];
 	}
-	string lower_type = mssql_type;
-	std::transform(lower_type.begin(), lower_type.end(), lower_type.begin(),
-				   [](unsigned char c) { return std::tolower(c); });
-	if (lower_type == "geography") {
-		// 4326 because geography refuses SRID 0 outright — see the header.
-		return "geography::STGeomFromWKB(" + literal + ", 4326)";
-	}
-	return "geometry::STGeomFromWKB(" + literal + ", 0)";
+	literal += geography ? " AS geography)" : " AS geometry)";
+	return literal;
 }
 
 string MSSQLValueSerializer::SerializeFromVector(Vector &vector, idx_t index, const LogicalType &target_type,

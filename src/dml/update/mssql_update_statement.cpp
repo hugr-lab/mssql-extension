@@ -1,4 +1,5 @@
 #include "dml/update/mssql_update_statement.hpp"
+#include "catalog/mssql_column_info.hpp"
 #include "dml/insert/mssql_value_serializer.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -24,13 +25,13 @@ MSSQLDMLBatch MSSQLUpdateStatement::Build(const vector<vector<Value>> &pk_values
 
 	// Build SQL statement using inline literals (not parameters)
 	// UPDATE t
-	// SET t.[col1] = v.[col1], t.[col2] = v.[col2]
+	// SET t.[col1] = mssql_v.[col1], t.[col2] = mssql_v.[col2]
 	// FROM [schema].[table] AS t
 	// JOIN (VALUES
 	//   (1, 'value1', 100),
 	//   (2, 'value2', 200)
-	// ) AS v([pk1], [col1], [col2])
-	// ON t.[pk1] = v.[pk1]
+	// ) AS mssql_v([pk1], [col1], [col2])
+	// ON t.[pk1] = mssql_v.[pk1]
 
 	string sql = "UPDATE t\n";
 	sql += GenerateSetClause();
@@ -59,10 +60,13 @@ MSSQLDMLBatch MSSQLUpdateStatement::Build(const vector<vector<Value>> &pk_values
 			auto literal = MSSQLValueSerializer::Serialize(update_values[row_idx][col_idx], update_column.duckdb_type,
 														   update_column.name);
 
-			// Same spatial wrapper as the INSERT path: the call sits inside the
-			// VALUES-derived table, which SQL Server accepts, so the SET clause
-			// stays a plain column reference.
-			literal = MSSQLValueSerializer::WrapSpatialLiteral(literal, target_.update_columns[col_idx].mssql_type);
+			// Spec 093 T6: as the INSERT path's, inside the VALUES-derived table; the SET clause stays a plain
+			// column reference.
+			if (MSSQLColumnInfo::IsSpatialType(update_column.mssql_type)) {
+				literal = MSSQLValueSerializer::SpatialLiteral(update_values[row_idx][col_idx],
+															   update_column.mssql_type, update_column.srid,
+															   update_column.spatial_native, update_column.name);
+			}
 
 			// XML columns: reject if serialized literal exceeds SQL Server's TDS buffer limit
 			if (target_.update_columns[col_idx].mssql_type == "xml" && literal.size() > 4096) {
@@ -78,7 +82,9 @@ MSSQLDMLBatch MSSQLUpdateStatement::Build(const vector<vector<Value>> &pk_values
 		sql += ")";
 	}
 
-	sql += "\n) AS v(" + GenerateValuesColumnList() + ")\n";
+	// Spec 093 T6: not `v` -- a CLR column named v (geometry, geography) reads `v.[v]` as its own member as well as
+	// the derived table's column, and the server refuses it as ambiguous (measured).
+	sql += "\n) AS mssql_v(" + GenerateValuesColumnList() + ")\n";
 	sql += GenerateOnClause();
 
 	batch.sql = std::move(sql);
@@ -92,7 +98,7 @@ string MSSQLUpdateStatement::GenerateSetClause() const {
 			result += ", ";
 		}
 		string col_name = mssql::QuoteIdentifier(target_.update_columns[i].name);
-		result += "t." + col_name + " = v." + col_name;
+		result += "t." + col_name + " = mssql_v." + col_name;
 	}
 	return result;
 }
@@ -123,7 +129,7 @@ string MSSQLUpdateStatement::GenerateOnClause() const {
 			result += " AND ";
 		}
 		string col_name = mssql::QuoteIdentifier(target_.pk_info.columns[i].name);
-		result += "t." + col_name + " = " + target_.pk_info.columns[i].KeyComparand("v." + col_name);
+		result += "t." + col_name + " = " + target_.pk_info.columns[i].KeyComparand("mssql_v." + col_name);
 	}
 	return result;
 }

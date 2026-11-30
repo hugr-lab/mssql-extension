@@ -16,7 +16,10 @@
 // pushed: T-SQL updates key columns, only the fallback needs the key fixed.
 //===----------------------------------------------------------------------===//
 
+#include "dml/insert/mssql_value_serializer.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "pushdown/mssql_node_writer.hpp"
+#include "query/mssql_sql_params.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -163,6 +166,69 @@ bool NodeWriter::WriteDmlFrom(const TableRef &target, const std::vector<const Ta
 	return true;
 }
 
+bool NodeWriter::WriteSpatialConstant(const ParsedExpression &expr, const MSSQLColumnInfo &column, std::string &sql) {
+	if (column.duckdb_type.id() != LogicalTypeId::GEOMETRY) {
+		// geometry_as 'wkb' / 'native': the column is a BLOB, which DuckDB takes a string constant into as its
+		// bytes, not as WKT.
+		return Veto("a constant SET into the BLOB-read spatial column " + column.name);
+	}
+	// The value: WKT -- a string constant, or one cast to GEOMETRY (any CRS; geography's is the binder's to check,
+	// and it refuses another before this statement runs) --, or the rewriter's folded form of a GEOMETRY constant,
+	// st_geomfromwkb(X'<wkb>'), whose bytes the kernel takes as they are.
+	const ParsedExpression *literal = &expr;
+	if (expr.GetExpressionClass() == ExpressionClass::CAST) {
+		auto &cast = expr.Cast<CastExpression>();
+		if (cast.IsTryCast()) {
+			return Veto("a TRY_CAST constant into " + column.name);
+		}
+		literal = &cast.Child();
+	}
+	if (literal->GetExpressionClass() == ExpressionClass::FUNCTION) {
+		auto &fn = literal->Cast<FunctionExpression>();
+		const string name = StringUtil::Lower(fn.FunctionName().GetIdentifierName());
+		const ParsedExpression *argument = nullptr;
+		idx_t arguments = 0;
+		for (auto &child : fn.Children()) {
+			argument = &child;
+			arguments++;
+		}
+		if (name != "st_geomfromwkb" || arguments != 1) {
+			return Veto("a constant SET into " + column.name + " through " + name);
+		}
+		literal = argument;
+	}
+	if (literal->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return Veto("a constant SET into " + column.sql_type_name + " column " + column.name +
+					" that is not WKT / WKB");
+	}
+	auto &text = literal->Cast<ConstantExpression>().GetLiteral();
+	Value value;
+	bool have = false;
+	if (text.kind == LiteralKind::HEX) {
+		value = text.ToValue();	 // a BLOB of WKB
+		have = true;
+	} else if (text.kind == LiteralKind::STRING) {
+		auto parsed = Value(text.text).DefaultTryCastAs(LogicalType::GEOMETRY(), nullptr, true);
+		if (parsed) {
+			value = std::move(*parsed);
+			have = true;
+		}
+	}
+	if (!have || value.IsNull()) {
+		return Veto("a constant SET into " + column.name + " that is not a geometry");
+	}
+	const string type = StringUtil::Lower(column.sql_type_name);
+	const uint32_t srid = type == "geography" ? 4326 : 0;
+	const string cast_literal = MSSQLValueSerializer::SpatialLiteral(value, type, srid, false, column.name);
+	if (!options_.parameterize || params_->params.size() >= SqlParamSet::MAX_PARAMS) {
+		sql = cast_literal;
+		return true;
+	}
+	sql = "@" + params_->Add(type, cast_literal, value);
+	param_values_->push_back(value);
+	return true;
+}
+
 bool NodeWriter::WriteSetValue(const ParsedExpression &expr, idx_t index, std::string &sql) {
 	auto &column = columns_[index];
 	if (expr.GetExpressionClass() == ExpressionClass::DEFAULT) {
@@ -177,6 +243,22 @@ bool NodeWriter::WriteSetValue(const ParsedExpression &expr, idx_t index, std::s
 	if (HoldsAggregateOrWindow(expr)) {
 		return Veto("an aggregate or a window function in SET");
 	}
+	if (column.IsSpatial() &&
+		(expr.GetExpressionClass() == ExpressionClass::CONSTANT || expr.GetExpressionClass() == ExpressionClass::CAST ||
+		 expr.GetExpressionClass() == ExpressionClass::FUNCTION)) {
+		// Spec 093 T6: a constant (the rewriter folds one into st_geomfromwkb(X'...')); a column declared alike
+		// takes the general path below.
+		std::string written;
+		const std::string before = why_;
+		if (WriteSpatialConstant(expr, column, written)) {
+			sql = written;
+			return true;
+		}
+		if (expr.GetExpressionClass() != ExpressionClass::CAST) {
+			return false;
+		}
+		why_ = before;	// a cast of a column: the general path decides
+	}
 	Operand value;
 	if (!WriteValue(expr, value)) {
 		return false;
@@ -187,6 +269,9 @@ bool NodeWriter::WriteSetValue(const ParsedExpression &expr, idx_t index, std::s
 	peer.kind = KindOf(column);
 	peer.column = &column;
 	if (value.constant) {
+		if (column.IsSpatial()) {
+			return WriteSpatialConstant(*value.constant, column, sql);
+		}
 		if (peer.kind == ComparableKind::None) {
 			return Veto("a constant SET into " + column.sql_type_name + " column " + column.name);
 		}

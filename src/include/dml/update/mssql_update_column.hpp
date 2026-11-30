@@ -35,6 +35,11 @@ struct MSSQLUpdateColumn {
 	// Allow NULL values
 	bool is_nullable = true;
 
+	// Spec 093 T6: a geometry / geography column's SRID (geography 4326) and geometry_as 'native', as an
+	// INSERT column's.
+	uint32_t srid = 0;
+	bool spatial_native = false;
+
 	// Position in input DataChunk (after rowid)
 	// rowid is at index 0, first update column is at index 1
 	idx_t chunk_index = 0;

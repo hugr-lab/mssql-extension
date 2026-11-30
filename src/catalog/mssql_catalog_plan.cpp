@@ -30,22 +30,10 @@
 
 namespace duckdb {
 
-//! Spec 093 T5: under geometry_as 'native' a geometry / geography column is read as its stored MS-SSCLRT
-//! bytes, and a value written into it would go as `STGeomFromWKB(<those bytes>, srid)`, which takes WKB and
-//! fails with an opaque 24xxx error. Refused by name at planning, nothing sent. An INSERT ... SELECT or an
-//! UPDATE pushed to the server whole copies the column on the server and never comes here.
-static void RefuseNativeSpatialWrite(const MSSQLCatalog &catalog, MSSQLTableEntry &table, const MSSQLColumnInfo &col,
-									 const char *verb) {
-	if (!col.IsSpatial() || catalog.GeometryAs() != tds::GeometryAs::Native) {
-		return;
-	}
-	throw NotImplementedException(
-		"MSSQL: %s of column '%s' of '%s.%s' (%s) is refused: the catalog is attached with geometry_as 'native', so "
-		"its values are the stored MS-SSCLRT bytes, which the write path does not send. Write it through a catalog "
-		"attached with geometry_as 'geometry' (or 'wkb'), or with mssql_exec (CAST(0x... AS %s) takes the stored "
-		"bytes); a native write comes with spec 093 T6",
-		verb, col.name, table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName(),
-		col.sql_type_name, col.sql_type_name);
+//! Spec 093 T6: a spatial column's write: geography's SRID 4326, geometry's 0 (the source's CRS, when the plan
+//! shows one, is the caller's), and whether its values are the stored bytes (geometry_as 'native').
+static uint32_t DefaultSrid(const string &sql_type_name) {
+	return StringUtil::Lower(sql_type_name) == "geography" ? 4326 : 0;
 }
 
 //===----------------------------------------------------------------------===//
@@ -111,10 +99,6 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 		}
 	}
 
-	for (auto col_idx : insert_col_indices) {
-		RefuseNativeSpatialWrite(*this, table_entry, mssql_columns[col_idx], "INSERT");
-	}
-
 	// Build column metadata for insert target
 	target.has_identity_column = false;
 	target.identity_column_index = 0;
@@ -134,6 +118,8 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 		insert_col.duckdb_type = entry_columns.GetColumn(LogicalIndex(i)).Type();
 		insert_col.mssql_type = col.sql_type_name;
 		insert_col.max_length = col.max_length;
+		insert_col.srid = DefaultSrid(col.sql_type_name);
+		insert_col.spatial_native = col.IsSpatial() && GeometryAs() == tds::GeometryAs::Native;
 		insert_col.is_identity = col.is_identity;  // spec 062 W4: from sys.columns, via the cache
 		if (col.is_identity) {
 			target.has_identity_column = true;
@@ -238,6 +224,7 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 			bulk.columns.push_back(mssql::BCPColumnMetadata::FromServerColumn(
 				col.name, col.sql_type_name, col.max_length, col.precision, col.scale, col.is_nullable,
 				col.BulkCollationName(GetDatabaseCollation())));
+			bulk.columns.back().spatial_native = col.IsSpatial() && GeometryAs() == tds::GeometryAs::Native;
 			// The 2.0 insert child is full-width in table order, so the chunk
 			// column of a table column IS its ordinal.
 			bulk.column_mapping.push_back(static_cast<int32_t>(col_idx));
@@ -732,11 +719,6 @@ PhysicalOperator &MSSQLCatalog::PlanUpdate(ClientContext &context, PhysicalPlanG
 
 	// Get MSSQL column info
 	auto &mssql_columns = table_entry.GetMSSQLColumns();
-	for (idx_t i = 0; i < op.columns.size(); i++) {
-		if (op.columns[i].index < mssql_columns.size()) {
-			RefuseNativeSpatialWrite(*this, table_entry, mssql_columns[op.columns[i].index], "UPDATE");
-		}
-	}
 
 	// Rung 1-2: the rowid key (loaded with its metadata, spec 084 D5); rung 3,
 	// a table with none: keyed by every column through #stage (spec 080 D3).
@@ -793,6 +775,8 @@ PhysicalOperator &MSSQLCatalog::PlanUpdate(ClientContext &context, PhysicalPlanG
 		update_col.column_index = physical_idx;
 		update_col.duckdb_type = col.duckdb_type;
 		update_col.mssql_type = col.sql_type_name;
+		update_col.srid = DefaultSrid(col.sql_type_name);
+		update_col.spatial_native = col.IsSpatial() && GeometryAs() == tds::GeometryAs::Native;
 		update_col.collation = col.collation_name;
 		update_col.precision = col.precision;
 		update_col.scale = col.scale;

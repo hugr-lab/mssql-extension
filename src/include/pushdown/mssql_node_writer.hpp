@@ -314,6 +314,10 @@ private:
 	//! The FROM of the SQL Server form: the target as [r1], then the sources.
 	bool WriteDmlFrom(const TableRef &target, const std::vector<const TableRef *> &sources, std::string &sql);
 	//! A SET value: computed and typed as DuckDB writes it into the column.
+	//! Spec 093 T6: a constant into a geometry / geography column -- a WKT string, or one cast to GEOMETRY -- as
+	//! a parameter declared as the column's type (an RPC parameter of the UDT, the write kernel's bytes: no cast),
+	//! or, unparameterized, the kernel's bytes as CAST(0x... AS geometry).
+	bool WriteSpatialConstant(const ParsedExpression &expr, const MSSQLColumnInfo &column, std::string &sql);
 	bool WriteSetValue(const ParsedExpression &expr, idx_t column, std::string &sql);
 	//! The WHERE of an UPDATE / DELETE; empty when it has none.
 	bool WriteDmlWhere(const ParsedExpression *condition, std::string &sql);

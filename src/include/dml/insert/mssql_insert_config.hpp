@@ -135,6 +135,11 @@ struct MSSQLInsertColumn {
 	uint8_t precision;
 	uint8_t scale;
 
+	// Spec 093 T6: a geometry / geography column's SRID for every value (from the source's CRS; geography 4326),
+	// and whether its values are the server's stored bytes (geometry_as 'native'), sent as they are.
+	uint32_t srid = 0;
+	bool spatial_native = false;
+
 	// Default constructor
 	MSSQLInsertColumn()
 		: max_length(0), is_identity(false), is_nullable(true), has_default(false), precision(0), scale(0) {}

@@ -1049,12 +1049,14 @@ static void TestD2AnswersAreSeparate() {
 	for (const char *t : {"int", "nvarchar", "datetime2", "datetimeoffset", "uniqueidentifier", "xml"}) {
 		ASSERT_TRUE(!MSSQLColumnInfo::ComparisonDiffersFor(t));
 	}
-	for (const char *t : {"hierarchyid", "geometry", "geography", "my_clr_type"}) {
+	for (const char *t : {"hierarchyid", "my_clr_type"}) {
 		ASSERT_TRUE(!MSSQLColumnInfo::BulkWireTakesType(t));
 	}
-	// vector and sql_variant joined the bulk wire in their own write PRs (spec 093 T3: its bytes as
-	// varbinary, V6; T2: SSVARIANT envelopes, S2), and stay out of comparisons (above).
-	for (const char *t : {"int", "nvarchar", "datetime2", "rowversion", "json", "xml", "vector", "sql_variant"}) {
+	// vector, sql_variant and the spatial types joined the bulk wire in their own write PRs (spec 093 T3: its
+	// bytes as varbinary, V6; T2: SSVARIANT envelopes, S2; T6: the write kernel's MS-SSCLRT as varbinary(max), G4),
+	// and stay out of comparisons (above).
+	for (const char *t : {"int", "nvarchar", "datetime2", "rowversion", "json", "xml", "vector", "sql_variant",
+						  "geometry", "geography"}) {
 		ASSERT_TRUE(MSSQLColumnInfo::BulkWireTakesType(t));
 	}
 	// T4: hierarchyid read bare (decoded on the client) and still compared unlike its text; a user CLR

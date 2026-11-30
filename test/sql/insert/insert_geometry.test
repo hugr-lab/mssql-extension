@@ -108,11 +108,10 @@ SELECT mssql_exec('geoi', 'TRUNCATE TABLE dbo.GeoInsDst');
 # The statement-path fallback above the bcp threshold.
 # =============================================================================
 #
-# INSERT BULK would declare a geometry column as nvarchar and send the WKB as
-# text, so spec 062 keeps an INSERT that names one on the statement path. The
-# lever below only exists in the statement path's response loops, so an INSERT
-# that FAILS with it set went as statements, and one that succeeds went through
-# INSERT BULK.
+# Spec 093 T6: an INSERT naming a geometry column takes INSERT BULK past the threshold -- the write kernel's
+# MS-SSCLRT as varbinary(max) under the declared geometry -- and statements (CAST of the same bytes) below it.
+# The lever below only exists in the statement path's response loops, so an INSERT that FAILS with it set went
+# as statements, and one that succeeds went through INSERT BULK.
 
 statement ok
 SET mssql_insert_bcp_threshold = 5;
@@ -120,40 +119,55 @@ SET mssql_insert_bcp_threshold = 5;
 statement ok
 SET mssql_test_fail_parse_after_tokens = 1;
 
-# --- 20 rows naming the geometry column: statements, despite being four times
-# the threshold.
-statement error
-INSERT INTO geoi.dbo.GeoInsDst (id, g, n) SELECT i, (SELECT g FROM geoi.dbo.GeoInsSrc WHERE id = 1), i FROM range(1, 21) s(i);
-----
-TDS parse error
+# --- 20 rows naming the geometry column, four times the threshold: bulk, so the lever never fires.
+statement ok
+INSERT INTO geoi.dbo.GeoInsDst (id, g, n) SELECT i, (SELECT g FROM geoi.dbo.GeoInsSrc WHERE id = 3), i FROM range(1, 21) s(i);
 
-# --- the same 20 rows without naming it: bulk, so the lever never fires.
+# --- the same 20 rows without naming it: bulk too.
 statement ok
 INSERT INTO geoi.dbo.GeoInsDst (id, n) SELECT i, i FROM range(100, 120) s(i);
+
+# --- 3 rows naming it, under the threshold: statements, which the lever fails.
+statement error
+INSERT INTO geoi.dbo.GeoInsDst (id, g, n) SELECT i, (SELECT g FROM geoi.dbo.GeoInsSrc WHERE id = 3), i FROM range(200, 203) s(i);
+----
+TDS parse error
 
 statement ok
 SET mssql_test_fail_parse_after_tokens = 0;
 
-query I
-SELECT count(*) FROM geoi.dbo.GeoInsDst;
-----
-20
-
-# --- and with the lever off the geometry rows do land, through statements.
+# --- and with the lever off they land, through statements.
 statement ok
-INSERT INTO geoi.dbo.GeoInsDst (id, g, n) SELECT i, (SELECT g FROM geoi.dbo.GeoInsSrc WHERE id = 3), i FROM range(1, 21) s(i);
+INSERT INTO geoi.dbo.GeoInsDst (id, g, n) SELECT i, (SELECT g FROM geoi.dbo.GeoInsSrc WHERE id = 3), i FROM range(200, 203) s(i);
 
-# The two loads use disjoint ranges for `n` -- 100..119 through the bulk path
-# and 1..20 through statements -- so all forty values are distinct.
 query II
 SELECT count(*), count(DISTINCT n) FROM geoi.dbo.GeoInsDst;
 ----
-40	40
+43	43
 
-query I
-SELECT count(*) FROM mssql_scan('geoi', 'SELECT id FROM dbo.GeoInsDst WHERE g IS NOT NULL AND g.STAsText() = ''POLYGON ((0 0, 0 3, 3 3, 3 0, 0 0))''');
+# Both paths stored the same value, valid, in SRID 0.
+query III
+SELECT * FROM mssql_scan('geoi', 'SELECT COUNT(*), MIN(g.STSrid), MIN(CAST(g.STIsValid() AS int)) FROM dbo.GeoInsDst WHERE g IS NOT NULL AND g.STAsText() = ''POLYGON ((0 0, 0 3, 3 3, 3 0, 0 0))''');
 ----
-20
+23	0	1
+
+# Spec 093 T6: an UPDATE setting a spatial constant goes to the server whole (mssql_dml), the constant an RPC
+# parameter of the UDT itself (the write kernel's bytes, no cast), so a table with no key -- which the row path
+# refuses, geometry identifying no row -- is updated; a geography ring is written as the smaller polygon.
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE IF EXISTS dbo.GeoNoKey; CREATE TABLE dbo.GeoNoKey (id int, g geometry, gg geography); INSERT INTO dbo.GeoNoKey VALUES (1, NULL, NULL), (2, NULL, NULL)');
+
+statement ok
+UPDATE geoi.dbo.GeoNoKey SET g = 'LINESTRING(0 0, 5 5)'::GEOMETRY, gg = 'POLYGON((0 0, 0 2, 2 2, 2 0, 0 0))'::GEOMETRY WHERE id = 1;
+
+query IIIII
+SELECT * FROM mssql_scan('geoi', 'SELECT id, g.STSrid, g.STAsText(), gg.STSrid, gg.STAsText() FROM dbo.GeoNoKey ORDER BY id');
+----
+1	0	LINESTRING (0 0, 5 5)	4326	POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))
+2	NULL	NULL	NULL	NULL
+
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoNoKey');
 
 statement ok
 RESET mssql_insert_bcp_threshold;

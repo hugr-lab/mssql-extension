@@ -1,4 +1,5 @@
 #include "dml/insert/mssql_batch_builder.hpp"
+#include "catalog/mssql_column_info.hpp"
 #include "dml/insert/mssql_insert_statement.hpp"
 #include "dml/insert/mssql_value_serializer.hpp"
 #include "duckdb/common/exception.hpp"
@@ -73,11 +74,12 @@ vector<string> MSSQLBatchBuilder::SerializeRow(DataChunk &chunk, idx_t row_index
 		auto &vector = chunk.data[col_idx];
 		auto literal = MSSQLValueSerializer::SerializeFromVector(vector, row_index, col.duckdb_type, col.name);
 
-		// A spatial target needs the server's WKB reader around the literal:
-		// a bare 0x value is read as SQL Server's own Spatial Type Binary
-		// Format, not as the OGC WKB a DuckDB GEOMETRY carries. Returns the
-		// literal untouched for every other column type.
-		literal = MSSQLValueSerializer::WrapSpatialLiteral(literal, col.mssql_type);
+		// Spec 093 T6: a spatial target takes the write kernel's bytes, CAST to the column's type -- the same bytes
+		// the bulk wire sends, so a row is stored alike on either side of the threshold.
+		if (MSSQLColumnInfo::IsSpatialType(col.mssql_type)) {
+			literal = MSSQLValueSerializer::SpatialLiteral(vector.GetValue(row_index), col.mssql_type, col.srid,
+														   col.spatial_native, col.name);
+		}
 
 		// XML columns: reject if serialized literal exceeds SQL Server's TDS buffer limit
 		if (col.mssql_type == "xml" && literal.size() > 4096) {
