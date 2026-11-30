@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "backup/backup_bytes.hpp"
 #include "backup/backup_set.hpp"
 
 #include <cstdint>
@@ -79,10 +80,17 @@ struct BackupHistory {
 	const HistoryVersion *FinishedBy(const MtfDate &when) const;
 };
 
+//! The FormatError of a history that holds no full backup (BuildHistory): ReadBackupHistory tells it from
+//! its other refusals, so that files left out for want of a key are named as the cause (review of #670).
+class NoStateError : public FormatError {
+public:
+	explicit NoStateError(const std::string &message) : FormatError(message) {}
+};
+
 //! `families` (each file's header, any order) as a history: grouped by backup set, ordered by finish
 //! (then checkpoint LSN), numbered. A second file of one backup set and family (a copy) is left out. A
 //! FormatError naming the files when they are of two databases (another name and family GUID; one
-//! name with another family GUID is the database recreated: a break) or hold no full backup.
+//! name with another family GUID is the database recreated: a break); a NoStateError when they hold no full backup.
 BackupHistory BuildHistory(std::vector<HistoryFamily> families);
 
 //! The order of two dates, year to second: negative, 0, positive.

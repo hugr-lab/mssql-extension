@@ -8,6 +8,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "catalog/backup/mssql_backup_catalog.hpp"
+#include "backup/backup_key_secret.hpp"
+#include "duckdb/common/error_data.hpp"
 
 #include "backup/backup_function_common.hpp"
 
@@ -869,10 +871,7 @@ std::shared_ptr<BackupHistory> HistoryOfAttached(const AttachedBackup &attached)
 
 std::shared_ptr<BackupHistory> ReadAttachHistory(ClientContext &context, const string &name, const string &path) {
 	auto history = std::make_shared<BackupHistory>(mssql::backup::ReadBackupHistory(context, {path}));
-	for (const auto &skipped : history->skipped) {
-		DUCKDB_LOG_WARNING(context, "ATTACH %s (TYPE mssql_backup): \"%s\" is left out of the history: %s", name,
-						   skipped.path, skipped.reason);
-	}
+	mssql::backup::LogHistorySkipped(context, "ATTACH " + name + " (TYPE mssql_backup)", *history);
 	return history;
 }
 
@@ -902,13 +901,13 @@ MSSQLBackupCatalog::Reader ReaderOf(const std::string &catalog_name, const std::
 	return [paths, catalog_name](ClientContext &c, const BackupHistory &previous) {
 		try {
 			auto read = std::make_shared<BackupHistory>(mssql::backup::ReadBackupHistory(c, paths, &previous));
-			for (const auto &skipped : read->skipped) {
-				DUCKDB_LOG_WARNING(c, "%s (TYPE mssql_backup): \"%s\" is left out of the history: %s", catalog_name,
-								   skipped.path, skipped.reason);
-			}
+			mssql::backup::LogHistorySkipped(c, catalog_name + " (TYPE mssql_backup)", *read);
 			return std::shared_ptr<const BackupHistory>(std::move(read));
 		} catch (mssql::backup::FormatError &e) {
 			throw InvalidInputException("mssql_backup_refresh: %s: %s", catalog_name, e.what());
+		} catch (mssql::backup::MissingBackupKey &e) {
+			throw mssql::backup::MissingBackupKey("mssql_backup_refresh: " + catalog_name + ": " +
+												  ErrorData(e).RawMessage());
 		}
 	};
 }
@@ -966,6 +965,8 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 		return std::move(catalog);
 	} catch (mssql::backup::FormatError &e) {
 		throw InvalidInputException("ATTACH %s (TYPE mssql_backup): %s", name, e.what());
+	} catch (mssql::backup::MissingBackupKey &e) {
+		throw mssql::backup::MissingBackupKey("ATTACH " + name + " (TYPE mssql_backup): " + ErrorData(e).RawMessage());
 	}
 }
 

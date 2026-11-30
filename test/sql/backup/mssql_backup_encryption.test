@@ -65,10 +65,32 @@ no mssql_backup_key secret
 
 # A history over files some of which no secret holds the key of: those are left out, as a log is, and the rest
 # is read (review of #670; owner 2026-11-28: read the utmost). Here only tde_sample.bak, whose headers are in clear.
+statement ok
+SET enable_logging = true;
+
+statement ok
+SET logging_level = 'WARNING';
+
 query II
 SELECT count(*), list(backup_type) FROM mssql_backup_snapshots('test/data/backup/encryption/*.bak');
 ----
 1	[full]
+
+# Each file left out is named in a WARNING on the file-based paths too, not only by ATTACH (review of #670): a
+# version picked over these files would otherwise depend on which secrets exist with nothing said.
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%enc_sample.bak" is left out of the history: %no mssql_backup_key secret%';
+----
+true
+
+statement ok
+SET enable_logging = false;
+
+# Every full left out for want of a key: the missing key is named, not "no full backup" (review of #670).
+statement error
+SELECT * FROM mssql_backup_snapshots('test/data/backup/encryption/enc_*.bak');
+----
+no full backup among them can be read: 1 encrypted file(s) left out, "test/data/backup/encryption/enc_sample.bak": mssql backup: "test/data/backup/encryption/enc_sample.bak" is a backup encrypted by the certificate
 
 # --- the secret (D1 / D2) --------------------------------------------------------------------------------
 

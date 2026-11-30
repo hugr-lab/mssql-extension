@@ -1608,7 +1608,7 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	out.resize(PAGE_SIZE);
 	if (at.block == PageLocation::NO_BLOCK) {
 		families_[at.family].stream->ReadAt(at.offset, out.data(), PAGE_SIZE);
-		DecryptPage(out);
+		DecryptPage(out, file, page);
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
@@ -1625,11 +1625,11 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	std::vector<uint8_t> group;
 	static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, group);
 	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
-	DecryptPage(out);
+	DecryptPage(out, file, page);
 	return true;
 }
 
-void PageIndex::DecryptPage(std::vector<uint8_t> &page) const {
+void PageIndex::DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t id) const {
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
 	// (version 0) is no page.
 	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {
@@ -1661,12 +1661,19 @@ void PageIndex::DecryptPage(std::vector<uint8_t> &page) const {
 		const uint32_t stored = static_cast<uint32_t>(page[60]) | static_cast<uint32_t>(page[61]) << 8 |
 								static_cast<uint32_t>(page[62]) << 16 | static_cast<uint32_t>(page[63]) << 24;
 		if (PageChecksum(page.data()) != stored) {
-			const uint32_t id = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |
-								static_cast<uint32_t>(page[34]) << 16 | static_cast<uint32_t>(page[35]) << 24;
-			const uint16_t file = static_cast<uint16_t>(page[36] | page[37] << 8);
+			// Named as it was asked for: the header's own id is in the bytes that just failed (review of #670),
+			// added when it says otherwise.
+			const uint32_t claimed = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |
+									 static_cast<uint32_t>(page[34]) << 16 | static_cast<uint32_t>(page[35]) << 24;
+			const uint16_t claimed_file = static_cast<uint16_t>(page[36] | page[37] << 8);
+			const std::string claim =
+				claimed == id && claimed_file == file
+					? std::string()
+					: ", its header claiming (" + std::to_string(claimed_file) + ":" + std::to_string(claimed) + ")";
 			throw PageVerifyError("backup: page (" + std::to_string(file) + ":" + std::to_string(id) +
 									  ") is encrypted (TDE) and does not decrypt under the backup's DEK: its "
-									  "checksum is not the decrypted page's (a page under another DEK, or damaged)",
+									  "checksum is not the decrypted page's (a page under another DEK, or damaged)" +
+									  claim,
 								  file, id);
 		}
 	}

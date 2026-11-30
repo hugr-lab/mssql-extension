@@ -472,8 +472,14 @@ FileBinding BindingFor(const OpenedHeaders &headers, const StatementFiles &files
 //! backup this reader takes (encrypted, appended sets, …), or files of two databases.
 //! `previous` (a refresh): a file it read, at the same path, size and version tag, is taken from it
 //! unread.
+//! Every file of `paths` an encrypted backup no mssql_backup_key secret holds the key of is left out (in
+//! `skipped`), unless no full is left: then a MissingBackupKey naming the first such file.
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
 								const BackupHistory *previous = nullptr);
+//! One WARNING per file `history` left out (`skipped`: a log, an orphan differential, a copy, an encrypted
+//! file with no key), as `reader` names the history: every reader of one logs them (review of #670), each
+//! message once in a query.
+void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history);
 
 //! A backup opened for one call (the tests, and nothing cached): ReadBackupHeaders over files opened
 //! from `paths`, which the headers keep (own_files) and read through on any thread.

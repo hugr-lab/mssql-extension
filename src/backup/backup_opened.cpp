@@ -14,6 +14,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <algorithm>
@@ -21,6 +22,8 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <set>
 
 namespace duckdb {
 namespace mssql {
@@ -276,7 +279,7 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				// An encrypted file no secret holds the key of is left out, as a log is, and named (review of #670,
 				// owner 2026-11-28: read the utmost -- the rest of the history is read). A refresh that finds the
 				// secret created since takes it: a file is read again unless it was read whole before.
-				keyless.push_back({opened.Path(i), e.what()});
+				keyless.push_back({opened.Path(i), ErrorData(e).RawMessage()});
 			} catch (FormatError &e) {
 				const std::string &path = opened.Path(i);
 				if (std::string(e.what()).find(path) != std::string::npos) {
@@ -286,9 +289,54 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 			}
 		}
 	}
-	BackupHistory history = BuildHistory(std::move(families));
+	BackupHistory history;
+	try {
+		history = BuildHistory(std::move(families));
+	} catch (NoStateError &) {
+		if (keyless.empty()) {
+			throw;
+		}
+		// Every full left out for want of a key: that is the cause, not "no full backup" (review of #670).
+		throw MissingBackupKey("backup files \"" + paths.front() + "\": no full backup among them can be read: " +
+							   std::to_string(keyless.size()) + " encrypted file(s) left out, \"" +
+							   keyless.front().path + "\": " + keyless.front().reason);
+	}
 	history.skipped.insert(history.skipped.end(), keyless.begin(), keyless.end());
 	return history;
+}
+
+//! The WARNINGs LogHistorySkipped gave in the query running: a statement that reads one history twice -- a
+//! bind and its init (mssql_backup_info), the records and then their catalog (mssql_backup_transactions) --
+//! says each once.
+class HistoryWarningsGiven : public ClientContextState {
+public:
+	void QueryBegin(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		given.clear();
+	}
+	void QueryEnd(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		given.clear();
+	}
+	std::mutex lock;
+	std::set<std::string> given;
+};
+
+void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history) {
+	if (history.skipped.empty()) {
+		return;
+	}
+	auto &state = *context.registered_state->GetOrCreate<HistoryWarningsGiven>("mssql_backup_history_warnings");
+	for (const auto &skipped : history.skipped) {
+		const std::string message = reader + ": \"" + skipped.path + "\" is left out of the history: " + skipped.reason;
+		{
+			std::lock_guard<std::mutex> guard(state.lock);
+			if (!state.given.insert(message).second) {
+				continue;
+			}
+		}
+		DUCKDB_LOG_WARNING(context, "%s", message);
+	}
 }
 
 bool OpenedHeaders::Tde(Thumbprint *thumbprint) const {
@@ -1070,6 +1118,7 @@ static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::str
 	ChosenVersion chosen;
 	chosen.name = "the backups \"" + paths.front() + "\"";
 	chosen.history = ReadBackupHistory(context, paths);
+	LogHistorySkipped(context, chosen.name, chosen.history);
 	const auto number = ResolveVersion(chosen.history, context, at, chosen.name);
 	chosen.version = chosen.history.versions[number - 1];
 	paths = chosen.history.backups[chosen.version.full].paths;

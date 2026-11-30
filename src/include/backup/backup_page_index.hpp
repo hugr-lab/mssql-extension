@@ -447,8 +447,9 @@ private:
 	mutable std::vector<IndexedPass> passes_;
 	mutable std::unique_ptr<std::mutex> fallback_lock_;
 	//! `page` decrypted in place when the database is TDE (SetPageKey) and the page says it is encrypted,
-	//! its header then the server's for a page in clear (E4c).
-	void DecryptPage(std::vector<uint8_t> &page) const;
+	//! its header then the server's for a page in clear (E4c). A PageVerifyError names (`file`:`id`), the page
+	//! asked for, not the header's claim in the bytes that failed.
+	void DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t id) const;
 	std::shared_ptr<const ContentKey> page_key_;
 	const PageIndex *base_ = nullptr;
 };
