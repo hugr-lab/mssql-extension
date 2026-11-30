@@ -58,6 +58,8 @@ Thumbs.db
 !test/data/backup/variant/*.bak
 !test/data/backup/datetime2/*.bak
 !test/data/backup/vector/*.bak
+!test/data/backup/blocksize/*.bak
+!test/data/backup/blocksize/*.trn
 
 # Environment
 .env

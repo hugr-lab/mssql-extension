@@ -47,8 +47,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	} catch (FormatError &) {
 		return 0;
 	}
+	uint32_t block_size = 4096;
 	try {
 		auto tape = ReadContainerTape(file, decoder);
+		try {
+			block_size = ContainerBlockSize(tape);
+		} catch (FormatError &) {
+		}
 		MemoryAccess label("label", tape.data(), tape.size());
 		BackupSetHeader set;
 		ReadMediaFields(label, WalkMtfTape(label), set);
@@ -60,11 +65,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			BlockChain chain;
 			std::vector<SeekEntry> seek;
 			if (located) {
-				if (!OpenChainFromTail(file, chain, seek)) {
+				if (!OpenChainFromTail(file, LocateFilemarks(file, block_size), chain, seek)) {
 					continue;
 				}
 			} else {
-				chain = WalkChain(file);
+				chain = WalkChain(file, LocateFilemarks(file, block_size));
 				seek = ReadSeekIndex(file, chain);
 			}
 			ContainerStream stream(file, chain, decoder);
@@ -76,7 +81,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				g_sink += bytes[0];
 			}
 			try {
-				auto layout = WalkMtfDataSet(stream);
+				auto layout = WalkMtfDataSet(stream, block_size);
 				auto set = ReadBackupSet(stream, layout);
 				g_sink += set.files.size();
 				// The page index both ways (DQ-41): through the chain walked from known blocks

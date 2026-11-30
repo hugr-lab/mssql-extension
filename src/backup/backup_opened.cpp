@@ -66,15 +66,21 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 			throw FormatError("backup file \"" + access.Name() +
 							  "\" is an encrypted backup: reading one is spec 087's, not supported yet");
 		}
+		f->decoder = DecoderFor(f->container_header.algorithm);
+		// The container's layout is in the backup's blocks, which its media label names (BLOCKSIZE: 64 KB for a
+		// BACKUP TO URL, 2026-11-29): read before the chain.
+		auto tape = ReadContainerTape(access, f->decoder);
+		const uint32_t block_size = ContainerBlockSize(tape);
+		const auto marks = LocateFilemarks(access, block_size);
 		// DQ-41: the chain located from the file's tail, walked only where it is read; a tail of
 		// another layout is walked whole.
-		if (!OpenChainFromTail(access, f->chain, f->seek)) {
-			f->chain = WalkChain(access);
+		if (!OpenChainFromTail(access, marks, f->chain, f->seek)) {
+			f->chain = WalkChain(access, marks);
 			f->seek = ReadSeekIndex(access, f->chain);
 		}
-		f->decoder = DecoderFor(f->container_header.algorithm);
+		f->tape = std::move(tape);
 		f->data_set.reset(new ContainerStream(access, f->chain, f->decoder));
-		f->layout = WalkMtfDataSet(*f->data_set);
+		f->layout = WalkMtfDataSet(*f->data_set, block_size);
 	} else {
 		f->layout = WalkMtf(access);
 	}
@@ -86,8 +92,8 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 	}
 	f->set = ReadBackupSet(stream, f->layout);
 	if (f->container) {
-		// The container keeps its media label in its header, outside its data set.
-		auto tape = ReadContainerTape(access, f->decoder);
+		// The container keeps its media label in its header, outside its data set (read at the open, above).
+		const auto &tape = f->tape;
 		MemoryAccess label(access.Name() + " (media label)", tape.data(), tape.size());
 		ReadMediaFields(label, WalkMtfTape(label), f->set);
 	}
