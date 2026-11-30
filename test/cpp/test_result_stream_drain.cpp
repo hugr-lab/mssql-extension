@@ -231,9 +231,9 @@ std::shared_ptr<tds::TdsConnection> IdleConnection(uint16_t port) {
 }
 
 // Runs a stream over `response` up to its first FillChunk, then ends it by `cancel_first` or by its
-// destructor alone. Returns what FillChunk threw ("" when it returned).
-std::string RunStream(const std::vector<uint8_t> &response, bool cancel_first,
-					  std::shared_ptr<tds::TdsConnection> &connection_out) {
+// destructor alone. Returns what FillChunk threw ("" when it returned); `state_after` is the connection's
+// state once the stream is gone, before this fixture closes it.
+std::string RunStream(const std::vector<uint8_t> &response, bool cancel_first, tds::ConnectionState &state_after) {
 	Listener listener;
 	std::thread server(Serve, listener.fd, response);
 	auto connection = IdleConnection(listener.port);
@@ -254,7 +254,7 @@ std::string RunStream(const std::vector<uint8_t> &response, bool cancel_first,
 		}
 		// The destructor runs here. Before the fix it ended the process.
 	}
-	connection_out = connection;
+	state_after = connection->GetState();
 	connection->Close();
 	server.join();
 	return thrown;
@@ -264,37 +264,39 @@ const std::vector<uint8_t> MALFORMED = Response(8010, std::vector<uint8_t>(16, 0
 
 void TestMalformedVariantLengthThenDestroy() {
 	std::cout << "Test: a sql_variant value declaring 8010 bytes, the stream destroyed\n";
-	std::shared_ptr<tds::TdsConnection> connection;
-	const std::string thrown = RunStream(MALFORMED, /*cancel_first*/ false, connection);
+	tds::ConnectionState state = tds::ConnectionState::Idle;
+	const std::string thrown = RunStream(MALFORMED, /*cancel_first*/ false, state);
 	CHECK(thrown.find("sql_variant value declares 8010 bytes") != std::string::npos);
 	// A connection whose stream could not be parsed is not reusable.
-	CHECK(connection->GetState() != tds::ConnectionState::Idle);
+	CHECK(state == tds::ConnectionState::Disconnected);
 }
 
 void TestMalformedVariantLengthThenCancel() {
 	std::cout << "Test: a sql_variant value declaring 8010 bytes, the stream cancelled\n";
-	std::shared_ptr<tds::TdsConnection> connection;
-	const std::string thrown = RunStream(MALFORMED, /*cancel_first*/ true, connection);
+	tds::ConnectionState state = tds::ConnectionState::Idle;
+	const std::string thrown = RunStream(MALFORMED, /*cancel_first*/ true, state);
 	CHECK(thrown.find("sql_variant value declares 8010 bytes") != std::string::npos);
-	CHECK(connection->GetState() != tds::ConnectionState::Idle);
+	CHECK(state == tds::ConnectionState::Disconnected);
 }
 
 // The other drain: a second result set is refused by name, and the drain that follows meets the
 // malformed row. The refusal is still what the caller hears.
 void TestMalformedRowInARefusedSecondResultSet() {
 	std::cout << "Test: a malformed row in a second result set, which is refused\n";
-	std::shared_ptr<tds::TdsConnection> connection;
-	const std::string thrown = RunStream(TwoResultSets(), /*cancel_first*/ false, connection);
+	tds::ConnectionState state = tds::ConnectionState::Idle;
+	const std::string thrown = RunStream(TwoResultSets(), /*cancel_first*/ false, state);
 	CHECK(thrown.find("multiple result sets") != std::string::npos);
-	CHECK(connection->GetState() != tds::ConnectionState::Idle);
+	CHECK(state == tds::ConnectionState::Disconnected);
 }
 
 // The control: a well-formed value reads, and the stream ends without an exception.
 void TestWellFormedVariantReads() {
 	std::cout << "Test: a well-formed sql_variant value reads\n";
-	std::shared_ptr<tds::TdsConnection> connection;
-	const std::string thrown = RunStream(Response(6, INT_42), /*cancel_first*/ false, connection);
+	tds::ConnectionState after = tds::ConnectionState::Disconnected;
+	const std::string thrown = RunStream(Response(6, INT_42), /*cancel_first*/ false, after);
 	CHECK(thrown.empty());
+	// A stream read to its end leaves the connection reusable: the fixture can tell the two apart.
+	CHECK(after == tds::ConnectionState::Idle);
 }
 
 }  // namespace
