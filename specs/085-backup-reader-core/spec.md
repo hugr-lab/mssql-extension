@@ -790,15 +790,24 @@ offsets above are in its fixed part.
   and compressed. Read as bits 0x2 compressed, 0x4 encrypted, 0x80 ZSTD (inferred from four values);
   an unknown combination is refused naming the word. The first block's payload starting `28 b5 2f fd`
   confirms ZSTD.
-- Compressed: a plain SFMB @0x1000, the block chain @0x2000. A block is a 28-byte header (u8 kind,
+- Compressed: laid out in the backup's blocks (BLOCKSIZE: the container's media label, its TAPE at 0x1E0 of the
+  header, gives it as `soft_filemark_block_size` × 512; 4 KB on a 4 KB-sector disk, 64 KB for a BACKUP TO URL --
+  measured 4 to 64 KB on 2022 / 2025, 2026-11-29). Three plain SFMBs, each a block (MTF's soft filemarks, a DBLK
+  with the common header's checksum): the head's one block in (0x1000 at 4 KB; two for an encrypted, stored
+  container, whose media label is a block long), the chain one block after it (0x2000); the tail's, with the tail
+  record just before it and the ESET's block after; and the last, the file's last block, whose body lists the byte
+  offsets of the two before it, the latest first (u32 room at +52, u32 used at +56 = 2, u32 the list's offset at +60
+  = 72, then u64 each). Measured on 133 containers of every kind (compressed MS_XPRESS / ZSTD, encrypted, TDE, both)
+  and block size: the reader takes the head and the tail from that list (a file with no last SFMB naming them: the
+  head the first SFMB at a block boundary after the header, the chain walked). A block is a 28-byte header (u8 kind,
   u8 unit = output size / 512, u16 payload length with 0 = 65,536, u64, u64, u32 0, u32 checksum) and
   its payload, back to back, unaligned. Kind 0x21 = compressed, 0x23 = stored (0x24, also read as
   stored by W§3's Internals Viewer and accepted by E4's script, was never observed here). The chain ends at the first header whose kind is none of these; after it come a seek
   index, an SFMB, one compressed block with ESET / OTCP / TSMP, and an SFMB (X§5).
 - The concatenated block outputs are the MTF data set, byte-identical in layout to an uncompressed
   backup (1,403 of 1,419 units identical to one taken minutes earlier, X§5): it starts at SSET, with
-  no TAPE or SFMB in it. HEADERONLY's `BackupSize` is the MSLS block's offset in it plus 4 KB (the
-  container's soft filemark: its plain SFMB at 0x1000 runs to the chain at 0x2000), the family
+  no TAPE or SFMB in it. HEADERONLY's `BackupSize` is the MSLS block's offset in it plus one block (the
+  container's soft filemark: its plain SFMB one block in runs to the chain at two), the family
   file's rule (MSLS − SSET + filemark) again; not the data set's length, which a busy backup's
   longer MSLS block exceeds (E3 r1: a 6 KB MSLS, 2,048 bytes more; task 6, on the probe samples and
   E3's ZSTD backups).
@@ -819,8 +828,8 @@ offsets above are in its fixed part.
 - A block is found from any offset (E13, DQ-41): scan forward to the first offset whose header and
   the three headers its chain leads to are plausible (kind 0x21 / 0x23, 1–128 units, a stored
   block's length its output, inside the chain), and take the fourth. Inside a data pass every
-  block outputs exactly 64 KB from a unit boundary; the first block (8 KB) and the 4 KB ones at the
-  pass boundaries and the trailer are the only others, and the seek index names those boundaries.
+  block outputs exactly 64 KB from a unit boundary; the first block (8 KB) and the ones of a backup block (4 KB at
+  4 KB) at the pass boundaries and the trailer are the only others, and the seek index names those boundaries.
   The full chain walk (`WalkChain`, its checkpoint every 64 blocks and at most one per MiB) serves
   the fallback and `verify`. A compressed container's data set has no TAPE, so its media fields (family count and
   sequence, media set GUID) are not located yet and reported NULL. A block header's checksum (u32 @24) is not validated: its algorithm is unknown (the

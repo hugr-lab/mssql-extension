@@ -30,6 +30,10 @@ FROM mssql_backup_info('/backups/sales_full.bak');
 
 - **Full, differential and log backups** (`.bak`, `.trn`), copy-only or not.
 - **Compressed backups**, `MS_XPRESS` (the default `WITH COMPRESSION`) and `ZSTD` (SQL Server 2025).
+- **Any `BLOCKSIZE` from 4 KB to 64 KB** (measured; smaller ones, which a Windows server on 512-byte-sector disks can
+  write, are read by the same rule but not measured): a `BACKUP … TO URL` (Azure Blob, S3) uses 64 KB blocks, a disk
+  backup the disk's sector size. `MAXTRANSFERSIZE`, `BUFFERCOUNT` and `MIRROR TO` copies
+  read alike.
 - **Striped backups** (`BACKUP … TO DISK = 'a.bak', DISK = 'b.bak'`): pass every file of the set,
   as a list or a glob, in any order.
 - **Encrypted backups** (`BACKUP … WITH ENCRYPTION`, AES 128 / 192 / 256 and `TRIPLE_DES_3KEY`) and

@@ -194,13 +194,25 @@ static Bytes Container(const std::vector<uint32_t> &extents, bool tde_pages = fa
 	Put32(record, 4, static_cast<uint32_t>(entries.size()));
 	Put32(record, 8, static_cast<uint32_t>(file.size() - index_at - 8));
 	file.insert(file.end(), record.begin(), record.end());
+	const uint64_t tail_at = file.size();
 	Bytes sfmb(4096, 0);
 	PutTag(sfmb, 0, "SFMB");
+	Put16(sfmb, 50, Xor16(sfmb, 0, 50));
 	file.insert(file.end(), sfmb.begin(), sfmb.end());
 	Bytes eset(4096, 0);
 	Header(eset, 0, 0x23, 512, 512);
 	file.insert(file.end(), eset.begin(), eset.end());
-	file.insert(file.end(), sfmb.begin(), sfmb.end());
+	// The last SFMB names the tail's and the head's (u32 room at +52, used at +56, the entries' offset at +60, u64
+	// each, the latest first), as every container's does.
+	Bytes last = sfmb;
+	Put32(last, 52, 503);
+	Put32(last, 56, 2);
+	Put32(last, 60, 72);
+	for (int i = 0; i < 8; i++) {
+		last[72 + i] = static_cast<uint8_t>(tail_at >> (8 * i));
+		last[80 + i] = static_cast<uint8_t>(uint64_t(4096) >> (8 * i));
+	}
+	file.insert(file.end(), last.begin(), last.end());
 	return file;
 }
 

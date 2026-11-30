@@ -59,6 +59,9 @@ Thumbs.db
 !test/data/backup/datetime2/*.bak
 !test/data/backup/vector/*.bak
 !test/data/backup/encryption/*.bak
+!test/data/backup/encryption/blocksize/*.bak
+!test/data/backup/blocksize/*.bak
+!test/data/backup/blocksize/*.trn
 
 # Environment
 .env

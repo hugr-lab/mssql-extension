@@ -1,0 +1,53 @@
+# name: test/sql/backup/mssql_backup_encryption_blocksize.test
+# description: Encrypted and TDE containers in the backup's blocks (BLOCKSIZE): test/data/backup/encryption/blocksize
+#              (encrypted_blocksize.sql, SQL Server 2025, under the committed TEST-ONLY sample certificates). An encrypted,
+#              stored one at 16 KB (its media label a block long, its head SFMB two blocks in), MS_XPRESS at 4 and 64 KB,
+#              ZSTD at 64 KB, a differential at 64 KB over the 4 KB full, a TDE database's compressed backup and its
+#              encrypted one at 64 KB (its seek index naming offsets inside blocks). Every one reads the same rows.
+#              No SQL Server.
+# group: [sql]
+
+require mssql
+
+statement ok
+CREATE SECRET eb_enc (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_enc_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/encryption/blocksize/');
+
+statement ok
+CREATE SECRET eb_tde (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encryption/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/encryption/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/encryption/blocksize/');
+
+query II
+SELECT (SELECT count(*) || '/' || sum(hash(id, name)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_enc_stored_16k.bak', 'dbo', 'big')),
+	(SELECT count(*) || '/' || sum(hash(id, body)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_enc_stored_16k.bak', 'dbo', 'lob'));
+----
+3000/27962944615527683176002	1/11949595766580708510
+
+query II
+SELECT (SELECT count(*) || '/' || sum(hash(id, name)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_enc_xpress_4k.bak', 'dbo', 'big')),
+	(SELECT count(*) || '/' || sum(hash(id, name)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_enc_xpress_64k.bak', 'dbo', 'big'));
+----
+3000/27962944615527683176002	3000/27962944615527683176002
+
+query II
+SELECT (SELECT count(*) || '/' || sum(hash(id, name)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_enc_zstd_64k.bak', 'dbo', 'big')),
+	(SELECT count(*) || '/' || sum(hash(id, body)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_enc_zstd_64k.bak', 'dbo', 'lob'));
+----
+3000/27962944615527683176002	1/11949595766580708510
+
+# TDE, compressed and encrypted, at 64 KB.
+query II
+SELECT (SELECT count(*) || '/' || sum(hash(id, name)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_tde_xpress_64k.bak', 'dbo', 'big', fuzzy := 'ignore')),
+	(SELECT count(*) || '/' || sum(hash(id, name)) FROM mssql_backup_scan('test/data/backup/encryption/blocksize/eb_tde_enc_64k.bak', 'dbo', 'big', fuzzy := 'ignore'));
+----
+3000/27962944615527683176002	3000/27962944615527683176002
+
+# The differential at 64 KB over the 4 KB full: 300 names changed.
+query II
+SELECT count(*), count(*) FILTER (WHERE name LIKE '%changed') FROM mssql_backup_scan(
+	'test/data/backup/encryption/blocksize/eb_enc_xpress_4k.bak', 'dbo', 'big',
+	diff := 'test/data/backup/encryption/blocksize/eb_enc_diff_64k.bak');
+----
+3000	300
