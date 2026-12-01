@@ -132,6 +132,11 @@ public:
 	}
 	//! The 64 KB group of the block whose header is at `position`, decoded into `out`.
 	void DecodeGroup(uint64_t position, std::vector<uint8_t> &out) const;
+	//! The most bytes a block takes: a window reads its last block whole, so it reads up to this past its limit.
+	static constexpr uint64_t MAX_BLOCK_BYTES = 28 + 65536;
+	//! The bytes the pass's first block takes, its header's (spec 097 D4: how far a head of so many groups runs);
+	//! 0 when its header is not a block's.
+	uint64_t FirstBlockBytes() const;
 
 private:
 	bool ProbeChecked(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const;
@@ -194,6 +199,10 @@ public:
 	const PassMedium &Medium() const {
 		return *medium_;
 	}
+	//! Spec 097 D4: the pass's head, its first `span` positions (a container's bytes), read as one window and its
+	//! groups kept as samples -- what an open's catalog pages lie in (the low extents), so they are found with no
+	//! probe, as the chain walked from its start found them. OrderBroken as a window's.
+	void Prime(uint64_t span);
 	size_t SampleCount() const;
 	//! The samples' and empty spans' memory, roughly (map nodes).
 	size_t MemoryBytes() const;

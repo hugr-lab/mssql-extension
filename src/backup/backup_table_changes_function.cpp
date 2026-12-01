@@ -116,6 +116,7 @@ struct TableChangesLocal : public LocalTableFunctionState {
 void ReadChangesArguments(ClientContext &context, TableChangesBindData &data, TableFunctionBindInput &input) {
 	data.paths = PathsOf(input.inputs[0], data.function);
 	data.diff = DiffPathsOf(input.named_parameters, data.function);
+	data.strict_layout = BackupAtOf(input.named_parameters, data.function).strict_layout;
 	if (input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
 		throw InvalidInputException("%s: the schema and the table must not be NULL", data.function);
 	}
@@ -199,7 +200,7 @@ void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 	try {
 		data.states = OpenTwoStates(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
 									std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start, data.end,
-									data.function, true);
+									data.function, true, data.strict_layout);
 		FindNewTable(data);
 		if (!data.states.same) {
 			FindOldTable(data);
@@ -790,6 +791,7 @@ TableFunction MakeTableChangesFunction(const char *name, const LogicalType &path
 	f.GetSignature().AddKeywordOnly("start_version", LogicalType::ANY, Value());
 	f.GetSignature().AddKeywordOnly("end_version", LogicalType::ANY, Value());
 	AddDiffParameter(f);
+	AddLayoutParameter(f);
 	AddFuzzyParameter(f);
 	// Spec 093 T8 / T8c: as mssql_backup_scan's.
 	f.GetSignature().AddKeywordOnly("geometry_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
