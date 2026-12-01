@@ -171,6 +171,13 @@ public:
 	PageState Fetch(uint16_t file, uint32_t page, Page &out) const;
 	//! Read, with a page that is not live a FormatError too, naming `what` (the reader that needed it).
 	void ReadLive(uint16_t file, uint32_t page, Page &out, const char *what) const;
+	//! Spec 097 D8: the extent holding page `page` of `file`, read once (PageIndex::ReadExtent) into `out` when the
+	//! page is live; false, nothing read and `out` as it was, when it is not (it answers NotLive).
+	bool LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const;
+	//! Fetch and Read of page `page` of the extent `extent` holds (LoadExtent): the same checks, the same answers,
+	//! with no read.
+	PageState FetchIn(const ExtentCopy &extent, uint32_t page, Page &out) const;
+	bool ReadIn(const ExtentCopy &extent, uint32_t page, Page &out) const;
 	//! The most pages the backup carries (PageIndex::PageCapacity).
 	uint64_t PageCapacity() const {
 		return index_.PageCapacity();
@@ -185,6 +192,8 @@ private:
 	//! A version-0 copy of live page `want` that is Pending: the backup has a pass after the first,
 	//! and the copy is all zeros or names `want`.
 	bool IsPendingCopy(const PagePointer &want, const Page &copy) const;
+	//! Fetch's checks of live page `want`'s copy (`copied`: whether the backup carries one), its bytes in `out`.
+	PageState CheckCopy(const PagePointer &want, bool copied, Page &out) const;
 
 	const PageIndex &index_;
 	const AllocationMap &allocation_;

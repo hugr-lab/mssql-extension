@@ -24,6 +24,9 @@ namespace backup {
 //! Decodes `input` into exactly `output_size` bytes at `output`, or throws FormatError.
 //! `output_size` is at least 1: a chain block's output is checked to be 1..65536 bytes.
 void XpressHuffmanDecode(const uint8_t *input, size_t input_size, uint8_t *output, size_t output_size);
+//! Spec 097 D8: the first `prefix` bytes of the block `input` decodes to, decoding no further (a match that runs past
+//! them is cut there); the input past what they need is not checked. A FormatError as XpressHuffmanDecode's.
+void XpressHuffmanDecodePrefix(const uint8_t *input, size_t input_size, uint8_t *output, size_t prefix);
 
 }  // namespace backup
 }  // namespace mssql

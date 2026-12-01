@@ -200,8 +200,25 @@ void PageRows(const Page &page, const RowsetLayout &layout, const std::function<
 void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std::string &table,
 					 const std::function<void(const Page &)> &page_fn) {
 	Page page;
+	// Spec 097 D8: an extent read once while its pages follow one another (the chain lists an extent's pages
+	// together), its pages taken from it: a container block decoded once, not per page. The chain's order kept.
+	ExtentCopy extent;
+	bool have_extent = false;
 	for (const PagePointer &at : UnitPages(store, unit)) {
-		if (ReadUnitDataPage(store, unit, at, table, page)) {
+		const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+		if (!have_extent || extent.file != at.file || extent.first != first) {
+			have_extent = false;
+			try {
+				if (!store.LoadExtent(at.file, at.page, extent)) {
+					continue;  // not live
+				}
+			} catch (FormatError &e) {
+				e.AddContext(" (reading " + table + ")");
+				throw;
+			}
+			have_extent = true;
+		}
+		if (ReadUnitDataPageIn(store, extent, unit, at, table, page)) {
 			page_fn(page);
 		}
 	}
@@ -978,6 +995,30 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 	return out;
 }
 
+namespace {
+
+// ReadUnitDataPage's checks of page `out` of `unit`, read.
+bool IsUnitDataPage(const SysAllocUnit &unit, const std::string &table, const Page &out);
+
+}  // namespace
+
+bool ReadUnitDataPageIn(const PageStore &store, const ExtentCopy &extent, const SysAllocUnit &unit,
+						const PagePointer &at, const std::string &table, Page &out) {
+	if (at.file != extent.file) {
+		throw FormatError("backup: page " + at.ToString() + " read from an extent of file " +
+						  std::to_string(extent.file) + " (reading " + table + ")");
+	}
+	try {
+		if (!store.ReadIn(extent, at.page, out)) {
+			return false;  // in one of the unit's extents, and not in use
+		}
+	} catch (FormatError &e) {
+		e.AddContext(" (reading " + table + ")");
+		throw;
+	}
+	return IsUnitDataPage(unit, table, out);
+}
+
 bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const PagePointer &at, const std::string &table,
 					  Page &out) {
 	try {
@@ -990,6 +1031,12 @@ bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const Pa
 		e.AddContext(" (reading " + table + ")");
 		throw;
 	}
+	return IsUnitDataPage(unit, table, out);
+}
+
+namespace {
+
+bool IsUnitDataPage(const SysAllocUnit &unit, const std::string &table, const Page &out) {
 	if (out.header.type != static_cast<uint8_t>(PageType::Data) || out.header.level != 0) {
 		return false;  // its IAM pages, a clustered index's upper levels
 	}
@@ -1000,6 +1047,8 @@ bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const Pa
 	}
 	return true;
 }
+
+}  // namespace
 
 void ForEachPageRow(const Page &page, const RowsetLayout &layout, const std::function<void(const SystemRow &)> &row) {
 	if (layout.columns.size() > MAX_SYSTEM_TABLE_COLUMNS) {

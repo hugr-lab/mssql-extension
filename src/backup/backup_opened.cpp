@@ -60,6 +60,20 @@ static BlockDecoder DecoderFor(CompressionAlgorithm algorithm) {
 	}
 }
 
+// Spec 097 D8: a block's first `out_size` bytes only (a search reads a block's extent from its first page's header).
+// MS_XPRESS only: zstd decodes a 64 KB frame's one block whole whatever is asked of it (measured: no gain), so a
+// ZSTD block is decoded whole, its frame checked as ZstdDecode checks it.
+static BlockDecoder PrefixDecoderFor(CompressionAlgorithm algorithm) {
+	switch (algorithm) {
+	case CompressionAlgorithm::MsXpress:
+		return [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
+			XpressHuffmanDecodePrefix(in, in_size, out, out_size);
+		};
+	default:
+		return BlockDecoder();
+	}
+}
+
 static uint64_t NextBackupId() {
 	static std::atomic<uint64_t> next{1};
 	return next.fetch_add(1);
@@ -89,6 +103,7 @@ static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const Op
 								 "a backup of a TDE database, its DEK", cache);
 		}
 		f->decoder = DecoderFor(f->container_header.algorithm);
+		f->prefix_decoder = PrefixDecoderFor(f->container_header.algorithm);
 		// The container's layout is in the backup's blocks, which its media label names (BLOCKSIZE: 64 KB for a
 		// BACKUP TO URL, 2026-11-29): read before the chain.
 		auto tape = ReadContainerTape(access, f->decoder, f->keys, f->container_header.tde);
@@ -520,6 +535,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			c.seek = &f.seek;
 			c.chain_end = f.chain.end;
 			c.decoder = f.decoder;
+			c.prefix_decoder = f.prefix_decoder;
 			c.keys = f.keys;
 			s.container = &c;
 		}

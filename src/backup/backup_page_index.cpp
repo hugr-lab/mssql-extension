@@ -1613,9 +1613,9 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		// decryption's output -- is checked; a plain family's bytes are the server's copy verbatim, read as the
 		// default reads them.
 		if (verify_checksums_ && families_[at.family].container) {
-			VerifyChecksum(out, file, page, at.family);
+			VerifyChecksum(out.data(), file, page, at.family);
 		}
-		DecryptPage(out, file, page);
+		DecryptPage(out.data(), file, page);
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
@@ -1632,11 +1632,11 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	std::vector<uint8_t> group;
 	static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, group);
 	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
-	DecryptPage(out, file, page);
+	DecryptPage(out.data(), file, page);
 	return true;
 }
 
-void PageIndex::VerifyChecksum(const std::vector<uint8_t> &page, uint16_t file, uint32_t id, uint32_t family) const {
+void PageIndex::VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const {
 	// A zero unit, a pad (never read further, § Rules) and a page written with no checksum (PAGE_VERIFY NONE, or
 	// TORN_PAGE_DETECTION's flag 0x0100) have nothing to check. A TDE page's checksum @60 is of the page as stored.
 	if (page[0] != PAGE_HEADER_VERSION || page[1] == PAGE_TYPE_PAD ||
@@ -1644,8 +1644,8 @@ void PageIndex::VerifyChecksum(const std::vector<uint8_t> &page, uint16_t file, 
 		return;
 	}
 	uint32_t stored;
-	std::memcpy(&stored, page.data() + PAGE_CHECKSUM_AT, 4);
-	const uint32_t computed = PageChecksum(page.data());
+	std::memcpy(&stored, page + PAGE_CHECKSUM_AT, 4);
+	const uint32_t computed = PageChecksum(page);
 	if (computed != stored) {
 		char numbers[64];
 		snprintf(numbers, sizeof(numbers), "0x%08X, its bytes' 0x%08X", stored, computed);
@@ -1656,7 +1656,160 @@ void PageIndex::VerifyChecksum(const std::vector<uint8_t> &page, uint16_t file, 
 	}
 }
 
-void PageIndex::DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t id) const {
+namespace {
+
+//! Whether the decoded group `units` is extent `first` of `file`: a unit that is a page (version 1, not a pad) names
+//! it at its place, and none names another. False when none is a page (nothing to tell it by).
+bool GroupNames(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
+	bool named = false;
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		if (unit[0] != PAGE_HEADER_VERSION || unit[1] == PAGE_TYPE_PAD) {
+			continue;
+		}
+		const uint32_t id = static_cast<uint32_t>(unit[32]) | static_cast<uint32_t>(unit[33]) << 8 |
+							static_cast<uint32_t>(unit[34]) << 16 | static_cast<uint32_t>(unit[35]) << 24;
+		const uint16_t id_file = static_cast<uint16_t>(unit[36] | unit[37] << 8);
+		if (id != first + k || id_file != file) {
+			return false;
+		}
+		named = true;
+	}
+	return named;
+}
+
+}  // namespace
+
+bool PageIndex::ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const {
+	// The block after the last one this copy read, tried before a search (spec 097 D8): a scan reads a table's
+	// extents in order, and a pass carries them in order, block after block where nothing lies between. Only where
+	// that block is the extent's latest copy for sure: the index's one family, and no later pass carrying the extent.
+	// Its group must name the extent; a block of another (a gap: other objects' extents between) or none answers
+	// false, and the search finds it (the block decoded once more then).
+	if (out.index != id_ || out.next_block == ExtentCopy::NO_NEXT || out.file != file || first <= out.first ||
+		families_.size() != 1 || out.pass >= passes_.size()) {
+		return false;
+	}
+	const IndexedPass &pass = passes_[out.pass];
+	ExtentId extent;
+	extent.file = file;
+	extent.extent = first / PAGES_PER_EXTENT;
+	for (size_t j = out.pass + 1; j < passes_.size(); j++) {
+		if (passes_[j].number <= pass.number) {
+			continue;
+		}
+		// A later pass holds the newer copy where it carries the extent. One mapped by its headers (a full's later
+		// passes) answers at once; a searched one would search: the search decides then.
+		if (passes_[j].Searched()) {
+			return false;
+		}
+		uint64_t position = 0;
+		bool by_block = false;
+		if (FindIn(j, extent, position, by_block)) {
+			return false;
+		}
+	}
+	if (!pass.Searched() || !pass.by_block) {
+		return false;
+	}
+	const auto &medium = static_cast<const ContainerPassMedium &>(pass.search->Medium());
+	if (out.next_block >= medium.End()) {
+		return false;
+	}
+	uint64_t next = ExtentCopy::NO_NEXT;
+	try {
+		// A block of another extent (a gap) is told by its first page's header, its 64 KB not decoded.
+		if (!medium.DecodeGroupNaming(out.next_block, extent, out.units, &next)) {
+			return false;
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return false;  // no 64 KB block there (a pass's boundary): the search decides
+	}
+	if (!GroupNames(out.units, file, first)) {
+		return false;
+	}
+	out.file = file;
+	out.first = first;
+	out.next_block = next;
+	out.by_next_block = true;
+	return true;
+}
+
+bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected) const {
+	const uint32_t first = page - page % PAGES_PER_EXTENT;
+	out.copied = false;	 // until its units are whole: a throw below leaves no extent taken for read
+	out.by_next_block = false;
+	if (ReadNextBlock(file, first, out)) {
+		DecryptUnits(out);
+		out.copied = true;
+		return true;
+	}
+	out.file = file;
+	out.first = first;
+	out.index = id_;
+	out.next_block = ExtentCopy::NO_NEXT;
+	PageLocation at;
+	if (base_ && !LocateOnce(file, first, at)) {
+		return base_->ReadExtent(file, first, out, expected);
+	}
+	if (!base_ && !Locate(file, first, at, expected)) {
+		return false;
+	}
+	out.units.resize(static_cast<size_t>(PAGES_PER_EXTENT) * PAGE_SIZE);
+	if (at.block == PageLocation::NO_BLOCK) {
+		// One read of the group's eight units (a family file's 64 KB, a container's data set through its chain).
+		families_[at.family].stream->ReadAt(at.offset, out.units.data(), out.units.size());
+	} else {
+		// A block a resync found: its group decoded once for every page of the extent (D8; ReadPage decodes it for
+		// the one page it reads).
+		const IndexedPass *pass = nullptr;
+		size_t pass_index = 0;
+		for (size_t i = 0; i < passes_.size(); i++) {
+			if (passes_[i].number == at.pass && passes_[i].family == at.family) {
+				pass = &passes_[i];
+				pass_index = i;
+			}
+		}
+		if (!pass || !pass->search || !pass->by_block) {
+			throw FormatError("backup: extent of page " + std::to_string(file) + ":" + std::to_string(first) +
+							  " located in a block of a pass that is not searched by block");
+		}
+		uint64_t next = ExtentCopy::NO_NEXT;
+		static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, out.units, &next);
+		out.pass = pass_index;
+		out.next_block = next;
+		if (out.units.size() != static_cast<size_t>(PAGES_PER_EXTENT) * PAGE_SIZE) {
+			throw FormatError("backup: the block holding the extent of page " + std::to_string(file) + ":" +
+							  std::to_string(first) + " decodes to " + std::to_string(out.units.size()) +
+							  " bytes, not an extent's group");
+		}
+	}
+	DecryptUnits(out);
+	out.copied = true;
+	return true;
+}
+
+void PageIndex::DecryptUnits(ExtentCopy &out) const {
+	// Each unit decrypted as ReadPage decrypts its page; one that fails is said for that page alone, when it is read
+	// (a page that is not live never is, as ReadPage never decrypted one): a PageVerifyError as an unreadable page,
+	// any other (a page encrypted and no DEK found) as the FormatError it is.
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		out.failed[k].clear();
+		out.unreadable[k] = false;
+		try {
+			DecryptPage(out.units.data() + static_cast<size_t>(k) * PAGE_SIZE, out.file, out.first + k);
+		} catch (PageVerifyError &e) {
+			out.failed[k] = e.what();
+			out.unreadable[k] = true;
+		} catch (FormatError &e) {
+			out.failed[k] = e.what();
+		}
+	}
+}
+
+void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
 	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
 	// (version 0) is no page.
 	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {
@@ -1673,21 +1826,21 @@ void PageIndex::DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t 
 						  "backup: neither its data files' SFIN nor its boot page names one in a form it knows");
 	}
 	uint8_t iv[16] = {};
-	std::memcpy(iv, page.data() + 32, 4);	   // m_pageId's page number
-	std::memcpy(iv + 4, page.data() + 36, 2);  // and its file id
-	DecryptCbc(*page_key_, iv, page.data() + PAGE_CLEAR_HEADER, PAGE_SIZE - PAGE_CLEAR_HEADER);
+	std::memcpy(iv, page + 32, 4);		// m_pageId's page number
+	std::memcpy(iv + 4, page + 36, 2);	// and its file id
+	DecryptCbc(*page_key_, iv, page + PAGE_CLEAR_HEADER, PAGE_SIZE - PAGE_CLEAR_HEADER);
 	// Then the header as the server writes a page it decrypted (E4c): so a page reads the same from either
 	// form of backup.
 	page[PAGE_FLAG_BITS_HIGH] &= static_cast<uint8_t>(~PAGE_FLAG_ENCRYPTED_HIGH);
-	std::memcpy(page.data() + PAGE_CHECKSUM_AT, page.data() + PAGE_CLEAR_CHECKSUM_AT, 4);
-	std::memset(page.data() + PAGE_CLEAR_CHECKSUM_AT, 0, 4);
+	std::memcpy(page + PAGE_CHECKSUM_AT, page + PAGE_CLEAR_CHECKSUM_AT, 4);
+	std::memset(page + PAGE_CLEAR_CHECKSUM_AT, 0, 4);
 	// CBC under no padding takes any key: a page under another DEK decrypts to bytes all the same. Its checksum
 	// tells (review of #670, D7: a wrong key is never garbage pages). A page with no checksum (PAGE_VERIFY NONE
 	// or TORN_PAGE_DETECTION) is taken as decrypted: nothing in it to check.
 	if (page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_CHECKSUM_HIGH) {
 		const uint32_t stored = static_cast<uint32_t>(page[60]) | static_cast<uint32_t>(page[61]) << 8 |
 								static_cast<uint32_t>(page[62]) << 16 | static_cast<uint32_t>(page[63]) << 24;
-		if (PageChecksum(page.data()) != stored) {
+		if (PageChecksum(page) != stored) {
 			// Named as it was asked for: the header's own id is in the bytes that just failed (review of #670),
 			// added when it says otherwise.
 			const uint32_t claimed = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |
@@ -1778,7 +1931,8 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 	}
 	std::unique_ptr<PassMedium> medium;
 	try {
-		medium.reset(new ContainerPassMedium(*c.file, first.physical, end_physical, c.chain_end, c.decoder, c.keys));
+		medium.reset(new ContainerPassMedium(*c.file, first.physical, end_physical, c.chain_end, c.decoder, c.keys,
+											 c.prefix_decoder));
 	} catch (FormatError &) {
 		// A seek entry that does not bound the pass's blocks: not E13's layout, walk the chain.
 		return std::unique_ptr<PassSearch>(new PassSearch(

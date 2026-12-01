@@ -257,6 +257,26 @@ public:
 	uint32_t page;
 };
 
+//! The eight units of an extent as one read of its copy gave them (PageIndex::ReadExtent): page `first + k` at
+//! `units` + k × 8 KB, decrypted as ReadPage decrypts it; `failed[k]` why unit k's decryption failed, said for that
+//! page alone when it is read -- `unreadable[k]` when it did not verify (a PageVerifyError), else a FormatError.
+struct ExtentCopy {
+	uint16_t file = 0;
+	uint32_t first = 0;
+	bool copied = false;  // a pass carries the extent
+	std::vector<uint8_t> units;
+	std::string failed[8];
+	bool unreadable[8] = {};
+	//! The copy came from the chain's next block, with no search (ReadNextBlock): for the tests and counters.
+	bool by_next_block = false;
+	//! Where its copy was a searched container pass's block (spec 097 D8): the index and pass that read it, and the
+	//! chain's next block, which a reader of the next extent tries before a search. NO_NEXT otherwise.
+	static constexpr uint64_t NO_NEXT = ~uint64_t(0);
+	uint64_t index = 0;
+	size_t pass = 0;
+	uint64_t next_block = NO_NEXT;
+};
+
 //! Where a page's latest copy lies.
 struct PageLocation {
 	static constexpr uint64_t NO_BLOCK = ~uint64_t(0);
@@ -280,6 +300,8 @@ struct ContainerFamily {
 	const std::vector<SeekEntry> *seek = nullptr;
 	uint64_t chain_end = 0;
 	std::function<void(const uint8_t *, size_t, uint8_t *, size_t)> decoder;
+	//! Spec 097 D8: a block's first bytes only (ContainerPassMedium's search); empty: the whole block is decoded.
+	std::function<void(const uint8_t *, size_t, uint8_t *, size_t)> prefix_decoder;
 	//! Spec 087: an encrypted container's content keys (its blocks decrypted before they are decoded).
 	ContainerKeys keys;
 };
@@ -387,6 +409,11 @@ public:
 	//! The 8 KB at `page`'s location into `out`: false when no pass carries it (`expected` as for
 	//! Locate). Its header is the caller's to check (a ranked pass may locate a zero unit, E12).
 	bool ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected = false) const;
+	//! Spec 097 D8: the extent holding `page`, its eight units from one read of its copy (a family file's 64 KB, a
+	//! container block's group decoded once, a strict stream's 64 KB) into `out`; false when no pass carries it
+	//! (`expected` as for Locate). Each unit is the bytes ReadPage gives its page (one group per extent in every
+	//! pass, E12), checked by the caller (PageStore).
+	bool ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected = false) const;
 	//! Spec 087 (TDE): the database's DEK; ReadPage then decrypts this backup's own pages (not the base's,
 	//! which has its own): AES-CBC over bytes [96:8192], IV = u32 page id || u16 file id || 10 zero bytes (E4),
 	//! every page but the boot page (13) and the file header (15), which TDE leaves in clear, and a zero unit.
@@ -442,6 +469,11 @@ private:
 	//! Pass `i` mapped by its headers, its search given up (under fallback_lock_ inside).
 	void FallBack(size_t i) const;
 	bool LocateOnce(uint16_t file, uint32_t page, PageLocation &location) const;
+	//! ReadExtent's first try (spec 097 D8): extent `first` of `file` from the chain's block after the one `out` last
+	//! read, when that is sure to be its latest copy and its group names it.
+	bool ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const;
+	//! ReadExtent's decryption of `out`'s units (TDE), each unit's failure kept for its page.
+	void DecryptUnits(ExtentCopy &out) const;
 
 	std::vector<FamilyStream> families_;
 	//! PageIndexOptions::mapper, for FallBack.
@@ -453,11 +485,11 @@ private:
 	//! `page` decrypted in place when the database is TDE (SetPageKey) and the page says it is encrypted,
 	//! its header then the server's for a page in clear (E4c). A PageVerifyError names (`file`:`id`), the page
 	//! asked for, not the header's claim in the bytes that failed.
-	void DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t id) const;
-	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for), read from family `family`, checked against
-	//! its checksum when it is a page that says it has one (not a pad); a FormatError naming it when it does not
-	//! verify.
-	void VerifyChecksum(const std::vector<uint8_t> &page, uint16_t file, uint32_t id, uint32_t family) const;
+	void DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const;
+	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for, PAGE_SIZE bytes), read from family `family`,
+	//! checked against its checksum when it is a page that says it has one (not a pad); a FormatError naming it when
+	//! it does not verify.
+	void VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const;
 	std::shared_ptr<const ContentKey> page_key_;
 	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;

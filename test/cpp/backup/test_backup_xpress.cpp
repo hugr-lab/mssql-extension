@@ -11,6 +11,7 @@
 // the declared size, and a stream cut short (its zeros decoded as bits). The real blocks are
 // checked on the samples: the MS_XPRESS probe decodes byte-for-byte as the Python prototype does.
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -277,6 +278,17 @@ int main() {
 		auto b = Build(code, items);
 		Check(b.expected.size() > 3 * 65536 && Decode(b.stream, b.expected.size()) == b.expected,
 			  "five chunks, offsets of 1..15 bits across chunks, a 32-bit long length, no padding at the end");
+		// Spec 097 D8: a prefix of any length is the output's first bytes, a match running past it cut there.
+		bool prefixes = true;
+		for (size_t prefix : {size_t(1), size_t(40), size_t(1001), size_t(1003), size_t(65536), size_t(65537),
+							  size_t(200000), b.expected.size()}) {
+			Bytes out(prefix);
+			XpressHuffmanDecodePrefix(b.stream.data(), b.stream.size(), out.data(), prefix);
+			prefixes = prefixes && std::equal(out.begin(), out.end(), b.expected.begin());
+		}
+		Check(prefixes,
+			  "XpressHuffmanDecodePrefix: prefixes of 1 .. the whole output, inside a match and across "
+			  "chunks, are the output's first bytes");
 	}
 	{
 		std::vector<Item> items = {{'x', 0, 0}, {0, 5, 4}};

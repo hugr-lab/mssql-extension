@@ -60,6 +60,8 @@ struct OpenedFamily {
 	BlockChain chain;
 	std::vector<SeekEntry> seek;
 	BlockDecoder decoder;
+	//! Spec 097 D8: the first bytes of a block's output only, for a search that reads a block's extent.
+	BlockDecoder prefix_decoder;
 	//! Spec 087: an encrypted container's content keys -- the backup's, and a TDE database's DEK when its backup
 	//! is compressed (E4c) -- unwrapped by the secrets D3 selected; zeroised with the family (the opened-file
 	//! cache's entry), D4 selecting again before a cached entry is used.

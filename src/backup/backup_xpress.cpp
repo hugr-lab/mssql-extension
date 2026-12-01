@@ -124,7 +124,7 @@ static inline void CopyMatch(uint8_t *to, size_t distance, size_t length) {
 	}
 }
 
-void XpressHuffmanDecode(const uint8_t *input, size_t input_size, uint8_t *output, size_t output_size) {
+static void XpressDecode(const uint8_t *input, size_t input_size, uint8_t *output, size_t output_size, bool prefix) {
 	size_t pos = 0;
 	size_t produced = 0;
 	// A 16-bit word at `at`, zero past the end (the bit window reads up to two words ahead of what
@@ -232,11 +232,18 @@ void XpressHuffmanDecode(const uint8_t *input, size_t input_size, uint8_t *outpu
 			// a declared size is a whole number of 512-byte units, and none of the sample's 181 blocks
 			// has a match past it.
 			if (length > output_size - produced) {
-				Fail("a match of " + std::to_string(length) + " bytes past the block's declared size", pos, produced);
+				if (!prefix) {
+					Fail("a match of " + std::to_string(length) + " bytes past the block's declared size", pos,
+						 produced);
+				}
+				length = output_size - produced;  // a prefix ends inside the match
 			}
 			CopyMatch(output + produced, distance, length);
 			produced += length;
 		}
+	}
+	if (prefix) {
+		return;	 // the stream goes on past the prefix
 	}
 	// The window holds 16 + extra bits it has not consumed, the tail of its loaded words; every bit
 	// it did consume, and every long-length byte, must be in the input. A stream cut short would
@@ -246,6 +253,14 @@ void XpressHuffmanDecode(const uint8_t *input, size_t input_size, uint8_t *outpu
 	if (consumed_end > input_size) {
 		Fail("the input ends before the bits the output needs", pos, produced);
 	}
+}
+
+void XpressHuffmanDecode(const uint8_t *input, size_t input_size, uint8_t *output, size_t output_size) {
+	XpressDecode(input, input_size, output, output_size, false);
+}
+
+void XpressHuffmanDecodePrefix(const uint8_t *input, size_t input_size, uint8_t *output, size_t prefix) {
+	XpressDecode(input, input_size, output, prefix, true);
 }
 
 }  // namespace backup

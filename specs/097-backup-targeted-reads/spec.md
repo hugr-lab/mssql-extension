@@ -354,6 +354,48 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
 - **`verify`** (the review's question): 085's option table documents a `verify` parameter that was never built;
   marked there.
 
+## Task 4, part 1 (2026-12-01): an extent read once, the chain's next block, the search's prefix
+
+A rowstore's scan under resync was slower than the walk on a local file (t10m MS_XPRESS: 1.06 against 0.21 s,
+review of PR 1). Profiled: `ReadPage` decoded a page's whole group for every page it read, eight times an extent,
+and the search behind each extent (`PassSearch::Find`) decoded every block of its window whole to read the extent
+each names -- 80 % of the scan's reading time. Built (D8, the owner's read plan: each block decoded once, by the
+task that read it, no cache):
+- **An extent read once.** `PageIndex::ReadExtent` reads an extent's eight units at once -- a family file's 64 KB,
+  a searched container block's group decoded once, a strict stream's 64 KB -- with each unit's TDE decryption and
+  its failure kept for that page alone. `PageStore::LoadExtent` reads it for a live page; `FetchIn` / `ReadIn`
+  answer each page of it as `Fetch` / `Read` do, with the same checks (`CheckCopy`, shared). The scan and the
+  system tables' reader (`ForEachDataPage`) keep a task's current extent.
+- **The chain's next block before a search.** A pass carries a table's extents in order, block after block where
+  nothing lies between: `ReadNextBlock` tries the block after the one the task last read (`DecodeGroup` gives its
+  position), its first page's header checked first (a block of another extent, a gap, is not decoded), its group
+  checked to name the extent, only where that block is the extent's latest copy for sure -- the index's one
+  family, no later pass carrying the extent (a header-mapped pass asked; a searched one declines). Anything else is
+  searched as before.
+- **Pieces of 32 extents.** The scan's units are 256 pages (`UNIT_PAGES`), D8's piece: one search a piece.
+- **The search's samples from a block's first bytes.** `ContainerPassMedium::GroupOf` takes a block's extent from
+  its first page's header, its first 40 bytes decoded (`XpressHuffmanDecodePrefix`: the stream decoded no further,
+  a match past the prefix cut), the block decoded whole only when its first unit names no extent. MS_XPRESS only:
+  zstd decodes a 64 KB frame's one block whole whatever is asked of it (measured: no gain).
+- **Tests.** `test_backup_extent_reads`: every page of every allocation unit of the plain sample, the containers in
+  4 / 16 / 64 KB blocks and a differential over its full, read alone and from its extent alike (state, bytes,
+  error), under resync and strict, the chain's next block taken under resync; `test_backup_xpress`: a prefix of any
+  length is the output's first bytes.
+- **Measured** (local files of the 087 benchmark, 8 threads, median of 3, `bench4a.py`; every result equal):
+
+  | form | t1m resync, before -> after | t1m strict | t10m resync, before -> after | t10m strict |
+  |---|---|---|---|---|
+  | MS_XPRESS | 0.136 -> 0.033 s | 0.061 s | 1.076 -> 0.210 s | 0.215 s |
+  | ZSTD | 0.058 -> 0.031 s | 0.044 s | 0.436 -> 0.183 s | 0.158 s |
+  | encrypted, MS_XPRESS | 0.050 -> 0.026 s | 0.084 s | 0.348 -> 0.156 s | 0.179 s |
+  | TDE, MS_XPRESS | 0.146 -> 0.038 s | 0.066 s | 1.106 -> 0.222 s | 0.222 s |
+  | plain | 0.017 -> 0.017 s | 0.018 s | 0.122 -> 0.126 s | 0.126 s |
+
+  Resync now reads a large table as fast as the walk and a small one faster; strict and plain are unchanged.
+
+  Left for the rest of task 4: the probes batched on DuckDB's ASYNC pool for a remote file (measured on R2), and
+  values stored off row by tree levels per chunk.
+
 ## Testing and acceptance
 
 - **Equality.**

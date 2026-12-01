@@ -22,6 +22,11 @@ static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
 // A resync takes the fourth of four chained plausible headers: a false start meets the true chain
 // within a header or two, and the fourth was a true block in 3.6 M probes (E13).
 static constexpr int RESYNC_HEADERS = 4;
+// Spec 097 D8: the bytes of a block's output a sample reads its extent from (the first page's header: version @0,
+// m_type @1, m_pageId @32, m_fileId @36), and the values it checks.
+static constexpr size_t PROBE_PREFIX = 40;
+static constexpr uint8_t PAGE_VERSION = 1;
+static constexpr uint8_t PAGE_PAD = 101;
 // What a probe reads at once: the bytes up to the fourth header past a resync (each block at most
 // 64 KB + its header) and the block it then decodes.
 static constexpr uint64_t PROBE_BYTES = (RESYNC_HEADERS + 1) * (BLOCK_OUTPUT + BLOCK_HEADER) + BLOCK_OUTPUT;
@@ -95,12 +100,13 @@ void FilePassMedium::Window(uint64_t from, uint64_t limit, uint64_t max_groups, 
 //===--------------------------------------------------------------------===//
 
 ContainerPassMedium::ContainerPassMedium(const RandomAccess &file, uint64_t begin, uint64_t end, uint64_t chain_end,
-										 BlockDecoder decoder, ContainerKeys keys)
+										 BlockDecoder decoder, ContainerKeys keys, BlockDecoder prefix_decoder)
 	: file_(file),
 	  begin_(begin),
 	  end_(end),
 	  chain_end_(chain_end),
 	  decoder_(std::move(decoder)),
+	  prefix_decoder_(std::move(prefix_decoder)),
 	  keys_(std::move(keys)) {
 	if (begin > end || end > chain_end || chain_end > file.Size()) {
 		throw FormatError(WhereIn(file.Name(), begin) + ": a data pass that does not fit the container's chain");
@@ -184,16 +190,65 @@ ContainerPassMedium::Block ContainerPassMedium::BlockAt(const std::vector<uint8_
 	return block;
 }
 
-void ContainerPassMedium::DecodeGroup(uint64_t position, std::vector<uint8_t> &out) const {
+// The extent a group's first unit names, from its first PROBE_PREFIX bytes: when it is a page (version 1, not a pad)
+// whose id is its extent's first; false when it tells nothing (a zero unit, a pad, an id not an extent's first).
+static bool FirstUnitNames(const uint8_t *head, ExtentId &extent) {
+	if (head[0] != PAGE_VERSION || head[1] == PAGE_PAD) {
+		return false;
+	}
+	const uint32_t id = static_cast<uint32_t>(head[32]) | static_cast<uint32_t>(head[33]) << 8 |
+						static_cast<uint32_t>(head[34]) << 16 | static_cast<uint32_t>(head[35]) << 24;
+	if (id % PAGES_PER_EXTENT != 0) {
+		return false;
+	}
+	extent.file = static_cast<uint16_t>(head[36] | head[37] << 8);
+	extent.extent = id / PAGES_PER_EXTENT;
+	return true;
+}
+
+void ContainerPassMedium::DecodeGroup(uint64_t position, std::vector<uint8_t> &out, uint64_t *next) const {
+	Decode(position, nullptr, out, next);
+}
+
+bool ContainerPassMedium::DecodeGroupNaming(uint64_t position, const ExtentId &want, std::vector<uint8_t> &out,
+											uint64_t *next) const {
+	return Decode(position, &want, out, next);
+}
+
+bool ContainerPassMedium::Decode(uint64_t position, const ExtentId *want, std::vector<uint8_t> &out,
+								 uint64_t *next) const {
 	std::vector<uint8_t> none;
 	auto block = BlockAt(none, 0, position);
+	if (next) {
+		*next = position + BLOCK_HEADER + block.payload;  // the chain's next header (spec 097 D8)
+	}
 	auto payload = ReadSpan(position + BLOCK_HEADER, block.payload);
 	if (payload.size() != block.payload) {
 		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
 	}
-	out.resize(BLOCK_OUTPUT);
 	std::vector<uint8_t> scratch;
 	const uint8_t *plain = Plaintext(block, payload.data(), position, scratch);
+	if (want) {
+		// A block of another extent is told by its first page's header before its 64 KB are decoded (spec 097 D8):
+		// a stored block's at once, a compressed one's through the prefix decoder when the container has one.
+		ExtentId named;
+		bool told = false;
+		if (block.Stored()) {
+			told = FirstUnitNames(plain, named);
+		} else if (prefix_decoder_) {
+			uint8_t head[PROBE_PREFIX];
+			try {
+				prefix_decoder_(plain, block.plain, head, PROBE_PREFIX);
+				told = FirstUnitNames(head, named);
+			} catch (FormatError &) {
+				told = false;  // decoded whole below, which says what is wrong
+			}
+		}
+		if (told && !(named == *want)) {
+			return false;
+		}
+	}
+	out.resize(BLOCK_OUTPUT);
 	if (block.Stored()) {
 		std::memcpy(out.data(), plain, BLOCK_OUTPUT);
 	} else if (!decoder_) {
@@ -201,6 +256,7 @@ void ContainerPassMedium::DecodeGroup(uint64_t position, std::vector<uint8_t> &o
 	} else {
 		decoder_(plain, block.plain, out.data(), BLOCK_OUTPUT);
 	}
+	return true;
 }
 
 const uint8_t *ContainerPassMedium::Plaintext(const Block &block, const uint8_t *data, uint64_t position,
@@ -243,6 +299,23 @@ bool ContainerPassMedium::GroupOf(const std::vector<uint8_t> &bytes, uint64_t ba
 	static thread_local std::vector<uint8_t> scratch;
 	group.resize(BLOCK_OUTPUT);
 	const uint8_t *plain = Plaintext(block, data, position, scratch);
+	sample.position = position;
+	sample.next = position + BLOCK_HEADER + block.payload;
+	if (!block.Stored() && prefix_decoder_) {
+		// Spec 097 D8: a sample needs the block's extent, which its first unit names when it is a page: its header's
+		// first bytes decoded, not the block's 64 KB. Its units are checked whole where the block is read (ReadExtent,
+		// then each page by PageStore). A first unit that is no page (a zero unit, a pad) decodes the block whole.
+		uint8_t head[PROBE_PREFIX];
+		bool decoded = true;
+		try {
+			prefix_decoder_(plain, block.plain, head, PROBE_PREFIX);
+		} catch (FormatError &) {
+			decoded = false;  // decoded whole below, which says what is wrong
+		}
+		if (decoded && FirstUnitNames(head, sample.extent)) {
+			return true;
+		}
+	}
 	if (block.Stored()) {
 		std::memcpy(group.data(), plain, BLOCK_OUTPUT);
 	} else if (!decoder_) {
@@ -253,8 +326,6 @@ bool ContainerPassMedium::GroupOf(const std::vector<uint8_t> &bytes, uint64_t ba
 	std::vector<GroupHeader> header;
 	// The units' "offsets" in errors are the block's file offset: their data-set offset is unknown.
 	PassHeaderScan::ScanGroups(Name(), position, group.data(), 1, header);
-	sample.position = position;
-	sample.next = position + BLOCK_HEADER + block.payload;
 	if (!header[0].found) {
 		return false;
 	}

@@ -117,8 +117,11 @@ public:
 	//! The pass whose blocks start at physical `begin` (a block's header) and end before `end`;
 	//! `chain_end` bounds the headers a resync may read.
 	//! `keys` (spec 087): an encrypted container's content keys.
+	//! `prefix_decoder` (spec 097 D8): a block's first bytes only, for GroupOf to read a block's extent from its first
+	//! page's header without decoding the block whole; empty: the whole block.
 	ContainerPassMedium(const RandomAccess &file, uint64_t begin, uint64_t end, uint64_t chain_end,
-						BlockDecoder decoder, ContainerKeys keys = ContainerKeys());
+						BlockDecoder decoder, ContainerKeys keys = ContainerKeys(),
+						BlockDecoder prefix_decoder = BlockDecoder());
 	uint64_t Begin() const override {
 		return begin_;
 	}
@@ -132,7 +135,14 @@ public:
 		return file_.Name();
 	}
 	//! The 64 KB group of the block whose header is at `position`, decoded into `out`.
-	void DecodeGroup(uint64_t position, std::vector<uint8_t> &out) const;
+	//! `next`, when given: where the chain's next block's header is (this block's header and payload past
+	//! `position`), for a reader that walks the pass block after block (spec 097 D8).
+	void DecodeGroup(uint64_t position, std::vector<uint8_t> &out, uint64_t *next = nullptr) const;
+	//! DecodeGroup of a block expected to hold extent `want` (spec 097 D8, the chain's next block): false, its 64 KB
+	//! not decoded, when its first page's header names another extent (a stored block's at once, a compressed one's
+	//! through the prefix decoder); one that tells nothing is decoded and its caller checks the group.
+	bool DecodeGroupNaming(uint64_t position, const ExtentId &want, std::vector<uint8_t> &out,
+						   uint64_t *next = nullptr) const;
 	//! The most bytes a block takes: a window reads its last block whole, so it reads up to this past its limit.
 	static constexpr uint64_t MAX_BLOCK_BYTES = 28 + 65536;
 	//! The bytes the pass's first block takes, its header's (spec 097 D4: how far a head of so many groups runs);
@@ -141,6 +151,8 @@ public:
 
 private:
 	bool ProbeChecked(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const;
+	//! DecodeGroup's body; with `want`, DecodeGroupNaming's early refusal.
+	bool Decode(uint64_t position, const ExtentId *want, std::vector<uint8_t> &out, uint64_t *next) const;
 	void WindowChecked(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const;
 	struct Block {
 		uint8_t kind = 0;
@@ -174,6 +186,7 @@ private:
 	uint64_t end_;
 	uint64_t chain_end_;
 	BlockDecoder decoder_;
+	BlockDecoder prefix_decoder_;
 	ContainerKeys keys_;
 };
 

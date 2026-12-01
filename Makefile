@@ -692,6 +692,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
     test/cpp/backup/test_backup_container.cpp \
+    test/cpp/backup/test_backup_extent_reads.cpp \
     test/cpp/backup/test_backup_crypto.cpp \
     test/cpp/backup/test_backup_hash.cpp \
     test/cpp/backup/test_backup_history.cpp \
