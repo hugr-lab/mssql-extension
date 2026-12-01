@@ -44,9 +44,10 @@ class MSSQLBackupSchemaEntry;
 class MSSQLBackupCatalog : public Catalog {
 public:
 	static constexpr const char *TYPE = "mssql_backup";
-	//! How a version's backup is opened for the catalog (the ATTACH's name and filters).
+	//! How a version's backup is opened for the catalog (the ATTACH's name and filters). The last argument is the
+	//! strict_layout := of the call that opens it (-1 none; spec 097 D2), checked against the catalog's layout first.
 	using Opener = std::function<std::shared_ptr<const mssql::backup::AttachedBackup>(
-		ClientContext &, const mssql::backup::BackupHistory &, const mssql::backup::HistoryVersion &)>;
+		ClientContext &, const mssql::backup::BackupHistory &, const mssql::backup::HistoryVersion &, int8_t)>;
 	//! How the history is read again (mssql_backup_refresh), from the one read last; none for a backup
 	//! attached without `history`.
 	using Reader = std::function<std::shared_ptr<const mssql::backup::BackupHistory>(
@@ -108,6 +109,18 @@ public:
 	}
 	const std::string &Fuzzy() const {
 		return fuzzy_;
+	}
+	//! Spec 097 D2: how every version of the backup is opened (`strict`, the ATTACH's resolved layout), and whether
+	//! its ATTACH named it (`given`) or took the setting mssql_backup_strict_layout at the ATTACH.
+	void SetLayout(bool strict, bool given) {
+		strict_layout_ = strict;
+		layout_given_ = given;
+	}
+	bool StrictLayout() const {
+		return strict_layout_;
+	}
+	bool LayoutGiven() const {
+		return layout_given_;
 	}
 	//! Spec 093 T8 / T8c: the `geometry_as` and `datetime2_7_as` ATTACH options (the latter with the setting
 	//! folded in at ATTACH), how its tables' geometry / geography and datetime2(7) columns are read; "" =
@@ -172,8 +185,10 @@ private:
 	//! The entries of `version` of `versions`: the ones `context`'s query read, else the catalog's, else
 	//! built now -- opened outside the lock (two lookups may open one version together; the first kept). A
 	//! query keeps what it reads to its end (MSSQLBackupQueryStates), so the entries its plan holds outlive
-	//! a refresh that drops them from the catalog (review of #579).
-	std::shared_ptr<State> StateOf(optional_ptr<ClientContext> context, const Versions &versions, uint64_t version);
+	//! a refresh that drops them from the catalog (review of #579). `call_layout`: the strict_layout := of the call
+	//! that asks (-1 none), for the Opener.
+	std::shared_ptr<State> StateOf(optional_ptr<ClientContext> context, const Versions &versions, uint64_t version,
+								   int8_t call_layout = -1);
 	unique_ptr<State> MakeState(std::shared_ptr<const mssql::backup::AttachedBackup> backup);
 	//! The default version's entries, held by the caller while it reads them: a refresh may drop them from
 	//! the catalog meanwhile (review of #579).
@@ -181,6 +196,8 @@ private:
 
 	std::string name_;
 	std::string fuzzy_;
+	bool strict_layout_ = false;
+	bool layout_given_ = false;
 	mssql::backup::TypeFormOptions form_options_;
 	//! The version snapshot_version / snapshot_time chose at ATTACH, by its backups; empty: the latest.
 	std::string pinned_;

@@ -7,6 +7,7 @@
 #include "backup/backup_bytes.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -1608,6 +1609,12 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	out.resize(PAGE_SIZE);
 	if (at.block == PageLocation::NO_BLOCK) {
 		families_[at.family].stream->ReadAt(at.offset, out.data(), PAGE_SIZE);
+		// Spec 097 (owner, 2026-12-01): under strict_layout a page out of a container's data set -- our decoder's or
+		// decryption's output -- is checked; a plain family's bytes are the server's copy verbatim, read as the
+		// default reads them.
+		if (verify_checksums_ && families_[at.family].container) {
+			VerifyChecksum(out, file, page, at.family);
+		}
 		DecryptPage(out, file, page);
 		return true;
 	}
@@ -1627,6 +1634,26 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
 	DecryptPage(out, file, page);
 	return true;
+}
+
+void PageIndex::VerifyChecksum(const std::vector<uint8_t> &page, uint16_t file, uint32_t id, uint32_t family) const {
+	// A zero unit, a pad (never read further, § Rules) and a page written with no checksum (PAGE_VERIFY NONE, or
+	// TORN_PAGE_DETECTION's flag 0x0100) have nothing to check. A TDE page's checksum @60 is of the page as stored.
+	if (page[0] != PAGE_HEADER_VERSION || page[1] == PAGE_TYPE_PAD ||
+		!(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_CHECKSUM_HIGH)) {
+		return;
+	}
+	uint32_t stored;
+	std::memcpy(&stored, page.data() + PAGE_CHECKSUM_AT, 4);
+	const uint32_t computed = PageChecksum(page.data());
+	if (computed != stored) {
+		char numbers[64];
+		snprintf(numbers, sizeof(numbers), "0x%08X, its bytes' 0x%08X", stored, computed);
+		throw FormatError("backup file \"" + families_[family].stream->Name() + "\": page " + std::to_string(file) +
+						  ":" + std::to_string(id) + " does not verify against its checksum (stored " + numbers +
+						  "): a damaged backup, or bytes that are not the page (strict_layout checks every page "
+						  "read through a compressed or encrypted container)");
+	}
 }
 
 void PageIndex::DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t id) const {
@@ -1768,6 +1795,11 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 	// order primes nothing (Prime): the search's own reads meet the break and give up there.
 	constexpr uint64_t CACHE_BLOCK = 2ULL << 20;
 	constexpr uint64_t HEAD_GROUPS = 64;
+	// At most 1024 groups (the database's first 64 MiB), each decoded here: in a pass that compresses well the 2 MiB
+	// hold thousands (review of PR 1, measured on SQL Server's own backups of a database of 20000 one-row tables and of
+	// one of 150000 pages of blanks: 2042-4659 groups, 17-73 ms of the open; 5-24 ms under the cap, the open no slower:
+	// a catalog page past it is found by a probe inside the cache block already fetched).
+	constexpr uint64_t HEAD_GROUPS_MAX = 1024;
 	const auto &container = static_cast<const ContainerPassMedium &>(search->Medium());
 	const uint64_t begin = container.Begin();
 	uint64_t head_end = (begin / CACHE_BLOCK + 1) * CACHE_BLOCK;
@@ -1779,7 +1811,7 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 							  ? head_end - begin - ContainerPassMedium::MAX_BLOCK_BYTES
 							  : head_end - begin;
 	try {
-		search->Prime(span);
+		search->Prime(span, HEAD_GROUPS_MAX);
 	} catch (OrderBroken &) {
 	}
 	return search;
@@ -1925,6 +1957,7 @@ PageIndex BuildPageIndex(const std::vector<FamilyStream> &families, const PageIn
 	index.families_ = families;
 	index.mapper_ = options.mapper;
 	index.page_key_ = options.page_key;
+	index.verify_checksums_ = options.verify_checksums;
 	for (uint32_t f = 0; f < families.size(); f++) {
 		AddFamilyPasses(families[f], f, families.size() == 1, options, index.passes_);
 	}

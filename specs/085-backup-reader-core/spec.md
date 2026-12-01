@@ -218,8 +218,10 @@ a type whose conversion is still to come is read as its stored bytes (below).
     over groups). Probes are kept as samples; measured on the samples: 6–8 requests a cold lookup,
     0.4–1.9 warm. A probe that meets a key out of order refuses the search for that pass, which falls
     back to its header scan (a loss of speed, never of correctness).
-  - **A container is searched safely by default** (owner, 2026-11-09, DQ-41; *superseded by spec 097 D1-D2 once it
-    lands*: resync becomes the default, the chain walk opt-in as `strict_layout := true`): a block found from an
+  - **A container is searched safely by default** (owner, 2026-11-09, DQ-41; *superseded by spec 097 D1-D2, landed
+    in its PR 1: resync is the default, and the chain walk below is what `strict_layout` -- a call's
+    `strict_layout := true`, an ATTACH option, the setting `mssql_backup_strict_layout` -- restores; the internal
+    `trust_layout` is its negation*): a block found from an
     arbitrary offset can be forged by row data (§ Security), so by default a container's group *g*
     is read at its data-set offset through the chain walked from its start or a seek index entry,
     lazily, a mark kept every 256 KiB of the file walked (the stream located from its tail, task 7a
@@ -229,9 +231,9 @@ a type whose conversion is still to come is read as its stored bytes (below).
     ATTACH for a container: the GAM of an interval is read when a page of it is first located
     (D4a's allocation tier), and the catalog, at the start of pass 1, costs a short walk. A first
     scan of a table deep in the file walks the chain to it (on object storage, reads the file up to
-    it). `trust_layout := true` uses E13's resync instead (a probe at any offset finds a block by the
-    next four plausible headers, the fourth always a true block in 3.6 M probes): the open and a
-    first scan then read little of the file, and the trust in the rows is the caller's.
+    it). Resync (`trust_layout`, the default since spec 097) uses E13's search instead (a probe at any offset
+    finds a block by the next four plausible headers, the fourth always a true block in 3.6 M probes): the open
+    and a first scan then read little of the file, and the trust in the rows is the caller's.
   - **A saved index is a later option**, not part of 085: written to a path the user names
     (`temp_directory` does not outlive the process), keyed by `BackupSetGUID`, the families' sizes and
     version tags.
@@ -498,7 +500,7 @@ Common named parameters of every function, and ATTACH options of the same names:
 | `diff` | none | a differential to overlay (D12) |
 | `fuzzy` | setting `mssql_backup_fuzzy` = `'warn'` | D11 |
 | `unsupported_version` | false | D14 |
-| `verify` | false | also cross-check every table's pages against its IAM chain and the positional rule (§ Rules, page index) |
+| `verify` | false | *Not built (review of 097 PR 1: no such parameter exists). The positional rule is checked wherever a group's headers are scanned (`ScanGroup`), and a page read checks its own id (`PageStore::Fetch`); the cross-check of a table's pages against its IAM chain is left to spec 089.* Also cross-check every table's pages against its IAM chain and the positional rule (§ Rules, page index) |
 | `reread` | false | a prepared statement reads the file again on every EXECUTE (the default keeps what its PREPARE read: a backup is opened to be read, and a file being rewritten is invalid while it is) |
 | `trust_layout` | false | *Withdrawn by spec 097 D2 (PR 1) for `strict_layout`: default false (resync); true walks the chain.* DQ-41: in a compressed backup, find blocks by resync from any offset (E13), so the open and a first scan read little of the file; only for a backup whose row data is trusted (§ Security: rows can forge a block chain). Off, a container's blocks are reached only by walking its chain from its start or a seek index entry |
 
@@ -1201,13 +1203,21 @@ A backup file is untrusted input (R§9). Every parser:
   Huffman table (lengths ≤ 15, a complete prefix code); a match before the block start or past its end
   is an error. ZSTD frames are decoded into a buffer of the declared size and refused if the frame
   claims more.
-- **Does not let row data steer the block chain** (DQ-41; *by default no longer, once spec 097 lands: the resync search
-  is the default, and `strict_layout := true` restores this guarantee*): a compressed backup's stored blocks
+- **Does not let row data steer the block chain, under `strict_layout`** (DQ-41; *by default no longer since spec
+  097 PR 1: the resync search is the default, and `strict_layout` -- the call's `strict_layout := true`, the ATTACH
+  option, the setting `mssql_backup_strict_layout` -- restores this guarantee*): a compressed backup's stored blocks
   carry row bytes verbatim, so a database user can place forged block headers in a row, and a resync
-  from an arbitrary offset (E13) can take them for blocks whose "pages" name any page id and AU.
-  By default a container's blocks are reached only by walking the chain from a block known to be
-  one (its first block, a seek index entry, a block reached that way); the resync search runs only
-  under `trust_layout := true`.
+  from an arbitrary offset (E13) can take them for blocks whose "pages" name any page id and AU. A fake
+  compressed block takes a few bytes and its payload decodes to a whole group the writer chose, so one large
+  value that does not compress holds a chain in every page (097's review, `test_backup_container`'s fixtures).
+  Under the default such a page passes every later check (its page id, its AU; its checksum is the forger's to
+  compute), the system tables' pages past the pass's head included (the head is read from the pass's first
+  block, by the chain), and a forged block a probe found is kept with the opened backup (D9's cache): the owner's
+  accepted risk of the default (review of #694). Under
+  `strict_layout` a container's blocks are reached only by walking the chain from a block known to be
+  one (its first block, a seek index entry, a block reached that way), the resync search never runs, and every
+  page read out of a container's data set is checked against its checksum where its header has one, a mismatch the
+  backup's named error (owner, 2026-12-01; spec 097's review section).
 - **Treats pads as sensitive** (E2§7: in 26 of 35 files the pad bodies carried row data of the
   database, in three of them rows on no live page of that file). Pads are skipped by type at index
   time, and their bodies are never read further. The same holds for non-live pages and ghost records,

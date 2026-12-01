@@ -80,8 +80,11 @@ bool FilePassMedium::Probe(uint64_t at, uint64_t limit, PassSample &sample, uint
 	return false;
 }
 
-void FilePassMedium::Window(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const {
+void FilePassMedium::Window(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const {
 	limit = std::min(limit, groups_);
+	if (from < limit && limit - from > max_groups) {
+		limit = from + max_groups;
+	}
 	if (from < limit) {
 		ReadGroups(from, limit - from, out);
 	}
@@ -277,8 +280,9 @@ bool ContainerPassMedium::Probe(uint64_t at, uint64_t limit, PassSample &sample,
 	return GiveUpOnFormat([&]() { return ProbeChecked(at, limit, sample, resumed); });
 }
 
-void ContainerPassMedium::Window(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const {
-	GiveUpOnFormat([&]() { WindowChecked(from, limit, out); });
+void ContainerPassMedium::Window(uint64_t from, uint64_t limit, uint64_t max_groups,
+								 std::vector<PassSample> &out) const {
+	GiveUpOnFormat([&]() { WindowChecked(from, limit, max_groups, out); });
 }
 
 bool ContainerPassMedium::ProbeChecked(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const {
@@ -326,14 +330,16 @@ bool ContainerPassMedium::ProbeChecked(uint64_t at, uint64_t limit, PassSample &
 	return false;
 }
 
-void ContainerPassMedium::WindowChecked(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const {
+void ContainerPassMedium::WindowChecked(uint64_t from, uint64_t limit, uint64_t max_groups,
+										std::vector<PassSample> &out) const {
 	limit = std::min(limit, end_);
 	if (from >= limit) {
 		return;
 	}
 	// One read: the blocks that start before `limit`, the last one whole.
 	auto bytes = ReadSpan(from, limit - from + BLOCK_HEADER + BLOCK_OUTPUT);
-	for (uint64_t position = from; position < limit;) {
+	uint64_t groups = 0;
+	for (uint64_t position = from; position < limit && groups < max_groups; groups++) {
 		PassSample sample;
 		if (GroupOf(bytes, from, position, sample)) {
 			out.push_back(sample);
@@ -537,7 +543,7 @@ bool PassSearch::Guess(const ExtentId &extent, const PassSample &below, Search &
 
 bool PassSearch::ReadWindow(const ExtentId &extent, const Search &search, uint64_t &position) {
 	std::vector<PassSample> window;
-	medium_->Window(search.from, search.to, window);
+	medium_->Window(search.from, search.to, UINT64_MAX, window);
 	CountRead();
 	// The window read every group of [from, to): the groups between those that name an extent
 	// are empty, so each sample's `next` (and that of the sample ending at `from`) skips them,
@@ -557,14 +563,14 @@ bool PassSearch::ReadWindow(const ExtentId &extent, const Search &search, uint64
 	return found;
 }
 
-void PassSearch::Prime(uint64_t span) {
+void PassSearch::Prime(uint64_t span, uint64_t max_groups) {
 	const uint64_t from = medium_->Begin();
 	const uint64_t to = medium_->End() - from > span ? from + span : medium_->End();
 	if (to <= from) {
 		return;
 	}
 	std::vector<PassSample> window;
-	medium_->Window(from, to, window);
+	medium_->Window(from, to, max_groups, window);
 	CountRead();
 	// Not ReadWindow's: its window ends at a known group, a head at any byte. The groups between two read are empty;
 	// the last keeps its own end (the window read it whole), so nothing past it is taken for empty.

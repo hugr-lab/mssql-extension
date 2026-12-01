@@ -58,8 +58,9 @@ public:
 	//! when no group named an extent, so the search can narrow to it.
 	virtual bool Probe(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const = 0;
 	//! Every group from `from` (a group's position) to before `limit`, read at once: each that names
-	//! an extent goes to `out`, in order.
-	virtual void Window(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const = 0;
+	//! an extent goes to `out`, in order. At most `max_groups` groups are decoded (spec 097, Prime's head):
+	//! the window then ends after the last one, whose sample keeps its own end.
+	virtual void Window(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const = 0;
 	//! The span of positions read as one window rather than bisected.
 	virtual uint64_t WindowSpan() const = 0;
 	//! Positions are group indexes, one group a position: the search may then guess a group from
@@ -88,7 +89,7 @@ public:
 		return groups_;
 	}
 	bool Probe(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const override;
-	void Window(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const override;
+	void Window(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const override;
 	uint64_t WindowSpan() const override;
 	bool GroupPositions() const override {
 		return true;
@@ -125,7 +126,7 @@ public:
 		return end_;
 	}
 	bool Probe(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const override;
-	void Window(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const override;
+	void Window(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const override;
 	uint64_t WindowSpan() const override;
 	const std::string &Name() const override {
 		return file_.Name();
@@ -140,7 +141,7 @@ public:
 
 private:
 	bool ProbeChecked(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const;
-	void WindowChecked(uint64_t from, uint64_t limit, std::vector<PassSample> &out) const;
+	void WindowChecked(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const;
 	struct Block {
 		uint8_t kind = 0;
 		uint32_t payload = 0;  // on disk
@@ -199,10 +200,11 @@ public:
 	const PassMedium &Medium() const {
 		return *medium_;
 	}
-	//! Spec 097 D4: the pass's head, its first `span` positions (a container's bytes), read as one window and its
-	//! groups kept as samples -- what an open's catalog pages lie in (the low extents), so they are found with no
-	//! probe, as the chain walked from its start found them. OrderBroken as a window's.
-	void Prime(uint64_t span);
+	//! Spec 097 D4: the pass's head, its first `span` positions (a container's bytes) and at most `max_groups` of its
+	//! groups, read as one window and its groups kept as samples -- what an open's catalog pages lie in (the low
+	//! extents), so they are found with no probe, as the chain walked from its start found them. OrderBroken as a
+	//! window's.
+	void Prime(uint64_t span, uint64_t max_groups);
 	size_t SampleCount() const;
 	//! The samples' and empty spans' memory, roughly (map nodes).
 	size_t MemoryBytes() const;

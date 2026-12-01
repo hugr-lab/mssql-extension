@@ -873,7 +873,9 @@ jobs:
         run: make test-backup-golden
 
       # Spec 097 task 3: every backup SQL test again with strict_layout the default (the chain walked); the
-      # build's own test run took the default (resync).
+      # integration job's run of test/sql takes the default (resync). Selected by name and counted by
+      # scripts/ci/run_sql_suite.sh, as that job's are: a path glob matched none of the names this build
+      # registers and the step passed having run nothing (review of #694, issue #212).
       - name: Backup SQL tests under strict_layout (make test-backup-strict-layout)
         run: make test-backup-strict-layout
 
