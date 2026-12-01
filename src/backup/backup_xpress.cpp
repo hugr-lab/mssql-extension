@@ -242,12 +242,11 @@ static void XpressDecode(const uint8_t *input, size_t input_size, uint8_t *outpu
 			produced += length;
 		}
 	}
-	if (prefix) {
-		return;	 // the stream goes on past the prefix
-	}
 	// The window holds 16 + extra bits it has not consumed, the tail of its loaded words; every bit
 	// it did consume, and every long-length byte, must be in the input. A stream cut short would
-	// otherwise decode the zeros the window was filled with past the end: refused here.
+	// otherwise decode the zeros the window was filled with past the end: refused here -- a prefix too,
+	// whose stream goes on past it (review of #702: a prefix decoded 40 bytes out of 32 bits' worth of
+	// input, the zero-filled lookahead, where the whole decode refused the same input).
 	const size_t unconsumed_bytes = static_cast<size_t>(16 + extra) / 8;
 	const size_t consumed_end = window_end - unconsumed_bytes > bytes_end ? window_end - unconsumed_bytes : bytes_end;
 	if (consumed_end > input_size) {

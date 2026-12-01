@@ -39,8 +39,18 @@ if [[ -z "$UNITTEST_BIN" ]] || [[ -z "$SUITE_DIR" ]] || [[ -z "$MIN_TEST_CASES" 
     echo "Usage: $0 <unittest_binary> <suite_dir> <min_cases> [label]" >&2
     exit 1
 fi
+# A floor that is not a number would make both floor tests below fail as `[` errors, which `if` does not stop at:
+# the suite would pass whatever ran (review of #699).
+if [[ ! "$MIN_TEST_CASES" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: min_cases must be a whole number, not '$MIN_TEST_CASES'" >&2
+    exit 1
+fi
 # The runner's path as given, from the caller's directory; the files are the repository's.
-UNITTEST_BIN="$(cd "$(dirname "$UNITTEST_BIN")" && pwd)/$(basename "$UNITTEST_BIN")"
+UNITTEST_DIR="$(cd "$(dirname "$UNITTEST_BIN")" && pwd)" || {
+    echo "ERROR: no directory for the unittest binary: $UNITTEST_BIN" >&2
+    exit 1
+}
+UNITTEST_BIN="$UNITTEST_DIR/$(basename "$UNITTEST_BIN")"
 if [[ ! -x "$UNITTEST_BIN" ]]; then
     echo "ERROR: unittest binary not found or not executable: $UNITTEST_BIN" >&2
     exit 1
@@ -76,12 +86,23 @@ find "$SUITE_DIR" -name '*.test' \
     | grep -v -e '^test/sql/azure/' -e '^test/sql/fabric/' \
     | sort > "$WORK/our_files.txt" || true
 : > "$WORK/selected.txt"
+# Each file by its own name, not a substring of another's: the runner lists ours by their absolute path, and a
+# build that also registers DuckDB's suite lists files of the same relative path (test/sql/attach/... in both;
+# review of #699). Ours first, else the exact relative name.
 while read -r f; do
-    grep -F -m1 "$f" "$WORK/all_tests.txt" | cut -f1 >> "$WORK/selected.txt" || true
+    awk -F'\t' -v ours="$REPO_ROOT/$f" -v rel="$f" '
+        $1 == ours { print $1; found = 1; exit }
+        $1 == rel && first == "" { first = $1 }
+        END { if (!found && first != "") print first }' "$WORK/all_tests.txt" >> "$WORK/selected.txt"
 done < "$WORK/our_files.txt"
 
 owned=$(grep -c . "$WORK/our_files.txt" || true)
 selected=$(grep -c . "$WORK/selected.txt" || true)
+distinct=$(sort -u "$WORK/selected.txt" | grep -c . || true)
+if [ "$distinct" -ne "$selected" ]; then
+    echo "=== two .test files under $SUITE_DIR selected one registered test ===" >&2
+    exit 1
+fi
 echo "Suite $SUITE_DIR: $owned .test files in the repo, $selected registered in the runner"
 
 # An empty selection never runs: `-f` with an empty file filters nothing, so the runner would run DuckDB's

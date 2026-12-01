@@ -1552,7 +1552,7 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 		PageLocation location;
 	};
 	static thread_local LastLocated last;
-	if (last.index == id_ && last.extent == extent) {
+	if (last.index == id_ && last.extent == extent && !BlockOfFallenPass(last.location)) {
 		location = last.location;  // its offset the extent's first page's
 		if (location.block == PageLocation::NO_BLOCK) {
 			location.offset += static_cast<uint64_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE;
@@ -1598,6 +1598,18 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 	return false;
 }
 
+bool PageIndex::BlockOfFallenPass(const PageLocation &location) const {
+	if (location.block == PageLocation::NO_BLOCK) {
+		return false;
+	}
+	for (const auto &pass : passes_) {
+		if (pass.number == location.pass && pass.family == location.family) {
+			return pass.fell_back.load(std::memory_order_acquire);
+		}
+	}
+	return false;
+}
+
 bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected) const {
 	PageLocation at;
 	if (base_ && !LocateOnce(file, page, at)) {
@@ -1619,18 +1631,11 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
-	const IndexedPass *pass = nullptr;
-	for (const auto &p : passes_) {
-		if (p.number == at.pass && p.family == at.family) {
-			pass = &p;
-		}
-	}
-	if (!pass || !pass->search || !pass->by_block) {
-		throw FormatError("backup: page " + std::to_string(file) + ":" + std::to_string(page) +
-						  " located in a block of a pass that is not searched by block");
-	}
 	std::vector<uint8_t> group;
-	static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, group);
+	size_t pass_index = 0;
+	if (!DecodeLocatedGroup(at, file, page - page % PAGES_PER_EXTENT, group, nullptr, pass_index)) {
+		return ReadPage(file, page, out, expected);	 // the pass mapped by its headers: located again from the map
+	}
 	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
 	DecryptPage(out.data(), file, page);
 	return true;
@@ -1649,21 +1654,27 @@ void PageIndex::VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, 
 	if (computed != stored) {
 		char numbers[64];
 		snprintf(numbers, sizeof(numbers), "0x%08X, its bytes' 0x%08X", stored, computed);
-		throw FormatError("backup file \"" + families_[family].stream->Name() + "\": page " + std::to_string(file) +
-						  ":" + std::to_string(id) + " does not verify against its checksum (stored " + numbers +
-						  "): a damaged backup, or bytes that are not the page (strict_layout checks every page "
-						  "read through a compressed or encrypted container)");
+		throw PageVerifyError("backup file \"" + families_[family].stream->Name() + "\": page " + std::to_string(file) +
+								  ":" + std::to_string(id) + " does not verify against its checksum (stored " +
+								  numbers +
+								  "): a damaged backup, or bytes that are not the page (strict_layout checks every "
+								  "page read through a compressed or encrypted container)",
+							  file, id);
 	}
 }
 
 namespace {
 
 //! Whether the decoded group `units` is extent `first` of `file`: a unit that is a page (version 1, not a pad) names
-//! it at its place, and none names another. False when none is a page (nothing to tell it by).
+//! it at its place, and none names another, and none is of a version a group does not hold (ScanGroup refuses it).
+//! False when none is a page (nothing to tell it by).
 bool GroupNames(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
 	bool named = false;
 	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
 		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		if (unit[0] != 0 && unit[0] != PAGE_HEADER_VERSION) {
+			return false;
+		}
 		if (unit[0] != PAGE_HEADER_VERSION || unit[1] == PAGE_TYPE_PAD) {
 			continue;
 		}
@@ -1678,7 +1689,60 @@ bool GroupNames(const std::vector<uint8_t> &units, uint16_t file, uint32_t first
 	return named;
 }
 
+//! Whether the decoded group `units` contradicts its being extent `first` of `file`: a page of it names another
+//! place, or a unit is of a version a group does not hold. A group of no page (zero units) contradicts nothing.
+bool GroupContradicts(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		if (unit[0] != 0 && unit[0] != PAGE_HEADER_VERSION) {
+			return true;
+		}
+		if (unit[0] != PAGE_HEADER_VERSION || unit[1] == PAGE_TYPE_PAD) {
+			continue;
+		}
+		const uint32_t id = static_cast<uint32_t>(unit[32]) | static_cast<uint32_t>(unit[33]) << 8 |
+							static_cast<uint32_t>(unit[34]) << 16 | static_cast<uint32_t>(unit[35]) << 24;
+		const uint16_t id_file = static_cast<uint16_t>(unit[36] | unit[37] << 8);
+		if (id != first + k || id_file != file) {
+			return true;
+		}
+	}
+	return false;
+}
+
 }  // namespace
+
+bool PageIndex::DecodeLocatedGroup(const PageLocation &at, uint16_t file, uint32_t first, std::vector<uint8_t> &units,
+								   uint64_t *next, size_t &pass_index) const {
+	const IndexedPass *pass = nullptr;
+	for (size_t i = 0; i < passes_.size(); i++) {
+		if (passes_[i].number == at.pass && passes_[i].family == at.family) {
+			pass = &passes_[i];
+			pass_index = i;
+		}
+	}
+	if (!pass || !pass->search || !pass->by_block) {
+		throw FormatError("backup: extent of page " + std::to_string(file) + ":" + std::to_string(first) +
+						  " located in a block of a pass that is not searched by block");
+	}
+	// A block a resync placed by its first bytes (the prefix decoder; review of #702): its whole decode can refuse it,
+	// or its pages name another place. Either gives the pass up to its headers, as a probe meeting it did when probes
+	// decoded the block whole: the caller locates again, from the map.
+	bool usable = true;
+	try {
+		static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, units, next);
+		usable =
+			units.size() == static_cast<size_t>(PAGES_PER_EXTENT) * PAGE_SIZE && !GroupContradicts(units, file, first);
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		usable = false;
+	}
+	if (!usable) {
+		FallBack(pass_index);
+	}
+	return usable;
+}
 
 bool PageIndex::ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const {
 	// The block after the last one this copy read, tried before a search (spec 097 D8): a scan reads a table's
@@ -1730,6 +1794,18 @@ bool PageIndex::ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) co
 	if (!GroupNames(out.units, file, first)) {
 		return false;
 	}
+	// Kept as a probe's sample is (review of #702): a block a planted chain leads to, or an extent the pass carries
+	// twice, does not fit the samples' order -- the pass is then mapped by its headers, and the search decides.
+	PassSample sample;
+	sample.position = out.next_block;
+	sample.next = next;
+	sample.extent = extent;
+	try {
+		pass.search->Place(sample);
+	} catch (OrderBroken &) {
+		FallBack(out.pass);
+		return false;
+	}
 	out.file = file;
 	out.first = first;
 	out.next_block = next;
@@ -1742,18 +1818,20 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	out.copied = false;	 // until its units are whole: a throw below leaves no extent taken for read
 	out.by_next_block = false;
 	if (ReadNextBlock(file, first, out)) {
-		DecryptUnits(out);
+		DecryptUnits(out, false, 0);  // a block a resync found: never under strict_layout
 		out.copied = true;
 		return true;
+	}
+	PageLocation at;
+	if (base_ && !LocateOnce(file, first, at)) {
+		// The base's copy, the differential carrying none: `out` as it is, so the base takes the next extent of the
+		// chain it read the last from (review of #702: cleared here first, a scan of a differential took none).
+		return base_->ReadExtent(file, first, out, expected);
 	}
 	out.file = file;
 	out.first = first;
 	out.index = id_;
 	out.next_block = ExtentCopy::NO_NEXT;
-	PageLocation at;
-	if (base_ && !LocateOnce(file, first, at)) {
-		return base_->ReadExtent(file, first, out, expected);
-	}
 	if (!base_ && !Locate(file, first, at, expected)) {
 		return false;
 	}
@@ -1764,34 +1842,24 @@ bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool e
 	} else {
 		// A block a resync found: its group decoded once for every page of the extent (D8; ReadPage decodes it for
 		// the one page it reads).
-		const IndexedPass *pass = nullptr;
 		size_t pass_index = 0;
-		for (size_t i = 0; i < passes_.size(); i++) {
-			if (passes_[i].number == at.pass && passes_[i].family == at.family) {
-				pass = &passes_[i];
-				pass_index = i;
-			}
-		}
-		if (!pass || !pass->search || !pass->by_block) {
-			throw FormatError("backup: extent of page " + std::to_string(file) + ":" + std::to_string(first) +
-							  " located in a block of a pass that is not searched by block");
-		}
 		uint64_t next = ExtentCopy::NO_NEXT;
-		static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, out.units, &next);
+		if (!DecodeLocatedGroup(at, file, first, out.units, &next, pass_index)) {
+			out.next_block = ExtentCopy::NO_NEXT;
+			return ReadExtent(file, page, out, expected);  // the pass mapped by its headers: located again from the map
+		}
 		out.pass = pass_index;
 		out.next_block = next;
-		if (out.units.size() != static_cast<size_t>(PAGES_PER_EXTENT) * PAGE_SIZE) {
-			throw FormatError("backup: the block holding the extent of page " + std::to_string(file) + ":" +
-							  std::to_string(first) + " decodes to " + std::to_string(out.units.size()) +
-							  " bytes, not an extent's group");
-		}
 	}
-	DecryptUnits(out);
+	// Under strict_layout a container's units are checked as ReadPage checks a page read through it (the walked
+	// branch: a resync's block is never read under strict_layout); a plain family's are the server's bytes verbatim.
+	DecryptUnits(out, at.block == PageLocation::NO_BLOCK && verify_checksums_ && families_[at.family].container,
+				 at.family);
 	out.copied = true;
 	return true;
 }
 
-void PageIndex::DecryptUnits(ExtentCopy &out) const {
+void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) const {
 	// Each unit decrypted as ReadPage decrypts its page; one that fails is said for that page alone, when it is read
 	// (a page that is not live never is, as ReadPage never decrypted one): a PageVerifyError as an unreadable page,
 	// any other (a page encrypted and no DEK found) as the FormatError it is.
@@ -1799,7 +1867,11 @@ void PageIndex::DecryptUnits(ExtentCopy &out) const {
 		out.failed[k].clear();
 		out.unreadable[k] = false;
 		try {
-			DecryptPage(out.units.data() + static_cast<size_t>(k) * PAGE_SIZE, out.file, out.first + k);
+			uint8_t *unit = out.units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+			if (verify) {
+				VerifyChecksum(unit, out.file, out.first + k, family);
+			}
+			DecryptPage(unit, out.file, out.first + k);
 		} catch (PageVerifyError &e) {
 			out.failed[k] = e.what();
 			out.unreadable[k] = true;

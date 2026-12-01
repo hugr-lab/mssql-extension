@@ -472,8 +472,18 @@ private:
 	//! ReadExtent's first try (spec 097 D8): extent `first` of `file` from the chain's block after the one `out` last
 	//! read, when that is sure to be its latest copy and its group names it.
 	bool ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const;
-	//! ReadExtent's decryption of `out`'s units (TDE), each unit's failure kept for its page.
-	void DecryptUnits(ExtentCopy &out) const;
+	//! The group of the block a resync located `at` (extent `first` of `file`) into `units` (`next` its chain's next
+	//! block), its pass's index in `pass_index`; false when its whole decode refuses it or its pages contradict it --
+	//! the pass then mapped by its headers (FallBack), so locating the extent again reads it from the map.
+	bool DecodeLocatedGroup(const PageLocation &at, uint16_t file, uint32_t first, std::vector<uint8_t> &units,
+							uint64_t *next, size_t &pass_index) const;
+	//! Whether `location` is a block of a pass mapped by its headers since: a thread's last location of an extent
+	//! (LocateOnce) is then stale.
+	bool BlockOfFallenPass(const PageLocation &location) const;
+	//! ReadExtent's decryption of `out`'s units (TDE), each unit's failure kept for its page; with `verify`, each unit
+	//! first checked against its checksum as ReadPage checks a page read through a container under strict_layout
+	//! (review of #699: the scan reads through ReadExtent).
+	void DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) const;
 
 	std::vector<FamilyStream> families_;
 	//! PageIndexOptions::mapper, for FallBack.
@@ -487,8 +497,9 @@ private:
 	//! asked for, not the header's claim in the bytes that failed.
 	void DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const;
 	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for, PAGE_SIZE bytes), read from family `family`,
-	//! checked against its checksum when it is a page that says it has one (not a pad); a FormatError naming it when
-	//! it does not verify.
+	//! checked against its checksum when it is a page that says it has one (not a pad); a PageVerifyError naming it
+	//! when it does not verify -- an unreadable page, passed over with a WARNING as a TDE page that does not decrypt
+	//! is, refused under fuzzy := 'error' (owner, 2026-12-01; review of #699).
 	void VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const;
 	std::shared_ptr<const ContentKey> page_key_;
 	bool verify_checksums_ = false;

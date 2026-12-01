@@ -830,8 +830,11 @@ the same MS_XPRESS backup takes 1.0 s by resync against 0.2 s by the walk, which
 `strict_layout` walks the chain from its start or from an entry of its seek index instead, so a table deep in the
 file reads every byte before it. Both read the same rows. Under `strict_layout` every page read through such a
 container is also checked against its checksum, where its header says it has one (`PAGE_VERIFY CHECKSUM`, the
-default): a page that does not verify is the backup's error, which names it, and nothing is read in its place. The
-check costs nothing measurable (a 10M-row table: 0.208 s against 0.209 s). A plain backup's pages are read as the
+default; the GAM and DCM pages the open ranks a pass by are read before it and are not): a page that does not verify
+is not read, as a TDE page that does not decrypt is not -- its rows, or a value stored off row on it (NULL), with one
+WARNING a scan and the table's other pages read; `fuzzy := 'error'` refuses the read instead, naming the page. A page
+of the catalog the open needs fails the open, named. The check costs nothing measurable (a 10M-row table: 0.208 s
+against 0.209 s). A plain backup's pages are read as the
 default reads them: they are the server's own copy, and `strict_layout` changes nothing else for such a backup. Where
 it is set:
 

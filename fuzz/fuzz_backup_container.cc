@@ -36,6 +36,7 @@ static void Copy(const uint8_t *in, size_t n, uint8_t *out, size_t m) {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	MemoryAccess file("fuzz_comp.bak", data, size);
 	BlockDecoder decoder = Copy;
+	BlockDecoder prefix_decoder;
 	try {
 		if (!IsContainer(file)) {
 			return 0;
@@ -43,6 +44,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		auto header = ReadContainerHeader(file);
 		if (header.algorithm == CompressionAlgorithm::MsXpress) {
 			decoder = [](const uint8_t *in, size_t n, uint8_t *out, size_t m) { XpressHuffmanDecode(in, n, out, m); };
+			prefix_decoder = [](const uint8_t *in, size_t n, uint8_t *out, size_t m) {
+				XpressHuffmanDecodePrefix(in, n, out, m);
+			};
 		}
 	} catch (FormatError &) {
 		return 0;
@@ -92,6 +96,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				container.seek = &seek;
 				container.chain_end = chain.end;
 				container.decoder = decoder;
+				container.prefix_decoder = prefix_decoder;	// the search's prefix probes (spec 097 D8)
 				FamilyStream family;
 				family.stream = &stream;
 				family.layout = &layout;
@@ -106,6 +111,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 						for (uint32_t p = 0; p < 64; p += 5) {
 							try {
 								g_sink += index.ReadPage(1, p, page, true) ? page[1] : 0;
+							} catch (FormatError &) {
+							}
+						}
+						// Spec 097 D8 (review of #702): the extents in ascending order through one copy, as a scan
+						// reads them (the chain's next block under trust_layout, the fallback to the headers).
+						// Exercised for the sanitizers, not compared with ReadPage: a crafted file can place an extent
+						// twice where both placements fit the order, and the default accepts that (spec 085 §
+						// Security).
+						ExtentCopy extent;
+						for (uint32_t first = 0; first < 64; first += 8) {
+							try {
+								if (index.ReadExtent(1, first, extent, true)) {
+									g_sink += extent.units[1] + (extent.failed[0].empty() ? 0 : 1);
+								}
 							} catch (FormatError &) {
 							}
 						}

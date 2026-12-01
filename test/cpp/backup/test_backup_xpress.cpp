@@ -291,6 +291,18 @@ int main() {
 			  "chunks, are the output's first bytes");
 	}
 	{
+		// Review of #702 (CodeRabbit): 260 zero bytes but byte 32 0x10 -- a table whose codes need more bits than the
+		// stream holds. The whole decode refuses it; the prefix decoder took 40 bytes out of the zero-filled lookahead.
+		Bytes s(260, 0);
+		s[32] = 0x10;
+		Bytes head(40);
+		const std::string whole = ErrorOf([&]() { Decode(s, 64); });
+		const std::string prefix =
+			ErrorOf([&]() { XpressHuffmanDecodePrefix(s.data(), s.size(), head.data(), head.size()); });
+		Check(!whole.empty() && !prefix.empty(),
+			  "a stream cut short: refused whole and as a 40-byte prefix (" + prefix + ")");
+	}
+	{
 		std::vector<Item> items = {{'x', 0, 0}, {0, 5, 4}};
 		auto b = Build(code, items);
 		Check(ErrorOf([&]() { Decode(b.stream, 6); }).find("before the block's start") != std::string::npos,

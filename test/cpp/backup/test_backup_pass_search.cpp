@@ -299,6 +299,111 @@ int main() {
 			  "a block of a pass that is not 64 KB: OrderBroken");
 	}
 
+	{
+		// Spec 097 task 4: a container's probe aimed by interpolation. 2,000 extents of one file in 64 KB blocks: a
+		// cold lookup reads the pass's tail (a probe and a window: the extents at its end) and then lands where the
+		// extent lies between the samples -- a probe or two, where bisecting 125 MiB to its 1 MiB window took seven.
+		// And where the groups do not lie alike (a run of 3,000 zero groups between two halves) every extent is still
+		// found.
+		auto container_of = [](const std::vector<ExtentId> &layout, Bytes &file, std::vector<uint64_t> &starts,
+							   uint64_t &pass_end, uint64_t &chain_end) {
+			file.assign(8192, 0);
+			AppendBlock(file, Bytes(8192, 0));
+			for (const auto &g : layout) {
+				AppendBlock(file, Group(g), &starts);
+			}
+			pass_end = file.size();
+			for (int i = 0; i < 5; i++) {
+				AppendBlock(file, Bytes(4096, 0));
+			}
+			chain_end = file.size();
+			file.insert(file.end(), 4096, 0);
+		};
+		// Misses' absent extents are present here: each carried one at its block, past the last and another file not.
+		auto misses_of = [](PassSearch &search, const std::vector<ExtentId> &layout,
+							const std::vector<uint64_t> &positions, uint32_t past, const std::vector<uint32_t> &holes) {
+			size_t misses = 0;
+			for (size_t g = 0; g < layout.size(); g++) {
+				uint64_t at = 0;
+				if (layout[g].file != 0 && (!search.Find(layout[g], at) || at != positions[g])) {
+					misses++;
+				}
+			}
+			for (const auto &absent : {E(1, past), E(1, past + 1000), E(2, 5), E(3, 0)}) {
+				uint64_t at = 0;
+				misses += search.Find(absent, at) ? 1 : 0;
+			}
+			for (uint32_t hole : holes) {
+				uint64_t at = 0;
+				misses += search.Find(E(1, hole), at) ? 1 : 0;
+			}
+			return misses;
+		};
+		std::vector<ExtentId> uniform;
+		for (uint32_t e = 0; e < 2000; e++) {
+			uniform.push_back(E(1, e));
+		}
+		Bytes file;
+		std::vector<uint64_t> starts;
+		uint64_t pass_end = 0;
+		uint64_t chain_end = 0;
+		container_of(uniform, file, starts, pass_end, chain_end);
+		MemoryAccess access("uniform.bak", file.data(), file.size());
+		PassSearch one(std::unique_ptr<PassMedium>(
+			new ContainerPassMedium(access, starts.front(), pass_end, chain_end, BlockDecoder())));
+		uint64_t at = 0;
+		const bool found = one.Find(E(1, 1234), at) && at == starts[1234];
+		// Bytes too (review): a probe aimed at the extent's own group settles three past it, and the interval then
+		// ended within a probe's reach -- the search read [from, to) whole, 15.7 MB of it. Bisecting: 8 reads, 3.7 MB.
+		Check(found && one.Reads() <= 5 && one.BytesRead() <= (2800ULL << 10),
+			  "an interpolated probe: a cold lookup of 2,000 alike extents in " + std::to_string(one.Reads()) +
+				  " reads and " + std::to_string(one.BytesRead() >> 10) +
+				  " KB, the tail's 1.4 MB among them (bisecting: 8 reads, 3.7 MB)");
+		PassSearch all(std::unique_ptr<PassMedium>(
+			new ContainerPassMedium(access, starts.front(), pass_end, chain_end, BlockDecoder())));
+		Check(misses_of(all, uniform, starts, 2000, {}) == 0, "an interpolated probe: every extent of the 2,000 found");
+
+		// Extents 1500-1599 not in the pass (no group of theirs): absent between the samples that bound them, and the
+		// estimates across them off by a hundred extents.
+		std::vector<ExtentId> holed;
+		for (uint32_t e = 0; e < 2100; e++) {
+			if (e < 1500 || e >= 1600) {
+				holed.push_back(E(1, e));
+			}
+		}
+		Bytes holed_file;
+		std::vector<uint64_t> holed_starts;
+		container_of(holed, holed_file, holed_starts, pass_end, chain_end);
+		MemoryAccess holed_access("holed.bak", holed_file.data(), holed_file.size());
+		PassSearch holed_all(std::unique_ptr<PassMedium>(
+			new ContainerPassMedium(holed_access, holed_starts.front(), pass_end, chain_end, BlockDecoder())));
+		Check(misses_of(holed_all, holed, holed_starts, 2100, {1500, 1550, 1599}) == 0,
+			  "an interpolated probe over a hole in the extents: every one found, the 100 the pass lacks not");
+
+		std::vector<ExtentId> skewed;
+		for (uint32_t e = 0; e < 400; e++) {
+			skewed.push_back(E(1, e));
+		}
+		skewed.insert(skewed.end(), 3000, NO_EXTENT);
+		for (uint32_t e = 400; e < 800; e++) {
+			skewed.push_back(E(1, e));
+		}
+		Bytes skewed_file;
+		std::vector<uint64_t> skewed_starts;
+		container_of(skewed, skewed_file, skewed_starts, pass_end, chain_end);
+		MemoryAccess skewed_access("skewed.bak", skewed_file.data(), skewed_file.size());
+		PassSearch skewed_one(std::unique_ptr<PassMedium>(
+			new ContainerPassMedium(skewed_access, skewed_starts.front(), pass_end, chain_end, BlockDecoder())));
+		const bool skewed_found = skewed_one.Find(E(1, 200), at) && at == skewed_starts[200];
+		Check(skewed_found && skewed_one.Reads() <= 2 * 9 + 2,
+			  "an interpolated probe where the groups do not lie alike: found in " +
+				  std::to_string(skewed_one.Reads()) + " reads, within twice the bisection's");
+		PassSearch skewed_all(std::unique_ptr<PassMedium>(
+			new ContainerPassMedium(skewed_access, skewed_starts.front(), pass_end, chain_end, BlockDecoder())));
+		Check(misses_of(skewed_all, skewed, skewed_starts, 800, {}) == 0,
+			  "an interpolated probe where the groups do not lie alike: every extent found, the zero groups none");
+	}
+
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;
 }

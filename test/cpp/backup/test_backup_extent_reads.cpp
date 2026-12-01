@@ -120,7 +120,8 @@ int main() {
 	const std::vector<Sample> samples = {{"full.bak", "", false},
 										 {"blocksize/bs_full_4k.bak", "", true},
 										 {"blocksize/bs_full_16k.bak", "", true},
-										 {"blocksize/bs_full_64k.bak", "blocksize/bs_diff_64k.bak", true}};
+										 {"blocksize/bs_full_64k.bak", "", true},
+										 {"blocksize/bs_full_4k.bak", "blocksize/bs_diff_64k.bak", true}};
 	for (const auto &sample : samples) {
 		for (bool resync : {true, false}) {
 			const std::string mode = resync ? "resync" : "strict";
@@ -136,7 +137,9 @@ int main() {
 				const BootstrapTables tables = ReadBootstrapTables(*pages->store, ReadBootPage(boot));
 				Compare(*pages->store, tables, tally);
 				if (!sample.diff.empty()) {
-					// The differential's pages over the full's: its own passes win, the rest the base's.
+					// The differential's pages over the full's (blocksize/overlays.txt: bs_diff_64k is bs_full_4k's):
+					// its own passes win, the rest the base's -- read from the chain's next block too (review of
+					// #702: the cursor was cleared before the base read, so none was).
 					auto diff_headers = OpenBackupHeaders(context, std::vector<std::string>{dir + sample.diff});
 					OpenPagesOptions over = options;
 					over.base = &pages->index;
@@ -145,7 +148,19 @@ int main() {
 					diff_pages->store->ReadLive(1, 9, diff_boot, "the test");
 					const BootstrapTables diff_tables =
 						ReadBootstrapTables(*diff_pages->store, ReadBootPage(diff_boot));
-					Compare(*diff_pages->store, diff_tables, tally);
+					Tally diff_tally;
+					Compare(*diff_pages->store, diff_tables, diff_tally);
+					tally.pages += diff_tally.pages;
+					tally.unequal += diff_tally.unequal;
+					tally.extents += diff_tally.extents;
+					if (tally.first.empty()) {
+						tally.first = diff_tally.first;
+					}
+					if (resync && diff_tally.next_block == 0) {
+						tally.unequal++;
+						tally.first += " no extent of the differential's read from the chain's next block";
+					}
+					tally.next_block += diff_tally.next_block;
 				}
 			} catch (std::exception &e) {
 				error = e.what();

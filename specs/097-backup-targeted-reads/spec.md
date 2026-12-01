@@ -330,8 +330,11 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   Under strict every page `ReadPage` takes from a container's data set -- a compressed or encrypted backup's,
   our decoder's or decryption's output -- is checked against its checksum when its header says it has one
   (m_flagBits 0x0200; a pad, a zero unit, PAGE_VERIFY NONE and TORN_PAGE_DETECTION's 0x0100 have none); a
-  mismatch is the backup's error, a FormatError naming the file and the page, no fallback
-  (`PageIndexOptions::verify_checksums`, `PageIndex::VerifyChecksum`, `test_backup_container`). The default
+  mismatch is a `PageVerifyError` naming the file and the page, no fallback (`PageIndexOptions::verify_checksums`,
+  `PageIndex::VerifyChecksum`, `test_backup_container`). Since the review of #699 (owner, 2026-12-01) it is an
+  unreadable page, as a TDE page that does not decrypt: a scan passes it over with one WARNING, `fuzzy := 'error'`
+  refuses the read, a catalog page the open needs fails the open; and the scan's extent read (`ReadExtent`, task 4)
+  checks its units alike. The GAM and DCM pages the index build reads to rank a pass are not checked. The default
   (resync) checks nothing: a checksum stops no forger, who computes it. **A plain backup is not checked under
   strict**: its pages are the server's copy verbatim, read the same under both layouts -- `strict_layout` changes
   nothing else for it --, so checking them would make strict a different reader of a plain backup and refuse a
@@ -399,12 +402,80 @@ task that read it, no cache):
 
   Over R2 (t1m, 16 threads, one run, `bench_097.py`; walk = strict): the scan is bound by its GETs, not its
   decoding. MS_XPRESS resync 8.25 -> 8.23 s (26 MB, 13 GETs, 1.6 in flight on average); encrypted stored resync
-  19.3 -> 16.2 s (76 MB, 38 GETs, 3.8 in flight); the walk 46 / 39 s and 180 / 175 s (150 / 694 MB). Neighbouring
-  pieces lie in one 2 MB block of DuckDB's remote cache, so the tasks wait on one GET at a time: task 4's next part
-  reads ahead along the plan (the blocks of the pieces after a task's, fetched on DuckDB's ASYNC pool).
+  19.3 -> 16.2 s (76 MB, 38 GETs, 3.8 in flight); the walk 46 / 39 s and 180 / 175 s (150 / 694 MB).
 
-  Left for the rest of task 4: the probes batched on DuckDB's ASYNC pool for a remote file (measured on R2), and
-  values stored off row by tree levels per chunk.
+- **The probe aimed by interpolation.** Where the 13 GETs went (DuckDB's HTTP log, MS_XPRESS t1m): a bisection of
+  the 161 MB file, 76 -> 114 -> 134 -> 144 -> 138 -> 136 -> 142 -> 146 MiB, one probe after another -- and every task
+  waiting on it: the first pages of all 16 units lie in one PFS interval, and the allocation map reads that PFS page
+  (extent 24264) for each, all searching for one extent at once. A search of a container's bytes (`PassSearch`,
+  resync) now:
+  - estimates where its extent lies between the groups bounding the interval, as though the extents between were
+    stored alike (`Interpolate`), and probes a probe's reach below that (`ProbeAt`, `PassMedium::ProbeReach`: a resync
+    settles up to four blocks past where it lands -- aimed at the extent's own group it returned the third after it,
+    and aimed into the interval's last blocks it settled past its end, so the search read the interval whole: 15.7 MB
+    in one buffer in the unit test, caught by review);
+  - reads the groups from the interval's start to a little past the estimate at once once the extent is expected
+    within half a window (`ReadAhead`; never twice in a row);
+  - bisects after an interpolated probe that left more than half (groups not stored alike: at most twice the
+    bisection's probes);
+  - with no group above its extent, reads the pass's last window once (`PrimeTail`, under a mutex: `std::call_once`
+    can stay stuck after a throw on some libstdc++ targets, GCC PR 66146);
+  - takes, each step, what other tasks' reads have found (`NarrowLocked`).
+
+  A cold lookup of 2,000 extents stored alike: 5 reads and 2.4 MB (the tail's 1.4 MB among them) where bisecting took
+  8 and 3.7 MB (`test_backup_pass_search`). Measured, t1m / t10m, 16 threads, #702's head against this:
+
+  | link | set | before | after |
+  |---|---|---|---|
+  | R2 (this machine's: bandwidth-bound, ~3.5 MB/s) | MS_XPRESS t1m | 6.07 / 7.07 s, 26 MB, 13 GETs | **4.07 / 5.70 s**, 14 MB, 7 GETs |
+  | R2 | encrypted stored t1m | 17.3 / 20.1 s, 76 MB | **14.6 / 17.3 s**, 70 MB |
+  | MinIO + 20 ms each way (a cloud region) | MS_XPRESS t1m / t10m | 0.50 / 2.61 s | **0.33 / 1.61 s** |
+  | same | encrypted stored t1m | 0.95 s | **0.65 s** |
+  | MinIO + 100 ms each way | MS_XPRESS t1m / t10m | 1.98 / 10.1 s | **1.30 / 5.96 s** |
+
+  The lab is a local MinIO behind a proxy that delays every byte by a fixed time each way, with no cap on its
+  throughput (a cloud runner's link: latency-bound); medians of 3, interleaved.
+
+  Batched probes (16 at once, their bytes fetched side by side on DuckDB's ASYNC pool, a k-ary search) were measured
+  and left out of this step: over R2 here, bandwidth-bound, they made the scan 3x slower (17 GETs side by side took
+  6.5-10 s each, 34 MB in 10 s; 13 s against 4); in the lab they won only where the latency is high and the table
+  large (100 ms, t10m: 4.4 s against the interpolation's 6.2 before its fix), at the cost of the blocks a k-ary
+  search reads and the scan does not need. What is left at a cloud's latency is each unit's own search, one or two
+  round trips a unit, serial within a task (t10m: 21 units a task): the next part reads ahead along the plan -- the
+  next units' first extents located and their blocks fetched while the current units decode, bytes the scan reads
+  anyway -- measured in the lab and over R2 (no byte more).
+
+- **Review of #702** (D8's "every placement checked", in code):
+  - **The chain's next block is kept as a sample** (`PassSearch::Place`), as a probe's is: a block a planted chain
+    leads to, or an extent the pass carries twice, does not fit the samples' order -- the pass is then mapped by its
+    headers (`FallBack`) and the search decides. Before, a task that once landed on a planted chain followed it for the
+    rest of its scan.
+  - **A located block that does not decode, or whose pages name another place, gives its pass up**
+    (`PageIndex::DecodeLocatedGroup`, for `ReadPage` and `ReadExtent`): the extent located again from the headers'
+    map. A probe takes a block's extent from its first 40 bytes, so a block whose whole decode fails was a sample;
+    main's whole-block probe had given the pass up there, and the statement now failed instead. A thread's last
+    location (`LocateOnce`) is dropped once its pass falls back (`BlockOfFallenPass`).
+  - **The prefix decoder checks the bits it consumed** as the whole decode does: 40 bytes out of a stream holding 32
+    bits' worth decoded the zero-filled lookahead (CodeRabbit's case, `test_backup_xpress`).
+  - **A miss reads only the block's first bytes**: `Decode` (the next block's test) and `GroupOf` (a probe's sample)
+    take a block's extent from 48 bytes of a stored block or 1 KB of a compressed one's stream, an encrypted one's
+    decrypted only that far (CBC decrypts a prefix from the prefix) -- not the whole payload, read and decrypted.
+  - **A differential's scan takes the chain's next block** of its full: `ReadExtent` kept the cursor cleared before
+    handing the extent to the base. `test_backup_extent_reads`' overlay is now the pair `blocksize/overlays.txt`
+    names (`bs_diff_64k` over `bs_full_4k`) and requires it: 22 of the differential's extents by the next block.
+  - **Fuzzed**: `fuzz_backup_xpress` checks the prefix against the whole decode (equal where the whole succeeds, of
+    the whole stream and of its first 1 KB); `fuzz_backup_container` sets the prefix decoder and reads ascending
+    extents through one `ExtentCopy` (for the sanitizers: a crafted file may place an extent twice, both fitting).
+  - **Strict's checksums in the extent read** (review of #699, landed here as the PR merged second): `ReadExtent`
+    checks each unit of a container read under strict as `ReadPage` checks a page; a page that does not verify is an
+    unreadable page (`PageVerifyError`), as a TDE page that does not decrypt -- passed over with a WARNING, refused
+    under `fuzzy := 'error'` (owner, 2026-12-01).
+  - Answers: `GroupNames` now refuses a unit of a version a group does not hold, as `ScanGroup` does; the next block
+    is tried for any later extent of the file (only its cost: a gap's block is told by its first bytes and declined);
+    `ExtentCopy` (64 KB a task) stays outside D17's reservation, as a task's page buffer does; the change listing's
+    units stay 64 pages (`backup_change_collector`: a unit there is pairing work, not reads).
+
+  Left for the rest of task 4: values stored off row by tree levels per chunk.
 
 ## Testing and acceptance
 
