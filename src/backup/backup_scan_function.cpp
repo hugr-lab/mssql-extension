@@ -392,6 +392,7 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	std::unique_ptr<ReservationGate> gate;
 	uint64_t chunk_bytes = 0;
 	uint64_t chunk_allowance = 0;  // RecordStager::LimitBytes: 0 when a vector of the widest rows fits
+	size_t off_row_slots = 0;	   // ScanLocalState::OffRowExtents' slots, reserved with the chunk
 	uint64_t virtual_row = 0;
 	idx_t max_memory = 0;  // the call's, clamped: for the refusal's words
 
@@ -415,6 +416,21 @@ struct ScanLocalState : public LocalTableFunctionState {
 	std::unique_ptr<RecordStager> stager;
 	const RowsetLayout *layout = nullptr;  // the stager's (UseLayout), to switch only between partitions
 	LobPageFetch off_row_fetch;			   // the stager's pages for values stored off row (live ones only)
+	//! Spec 097 D8 (values off row): the extents their pages lie in, each read and decoded once while the chunk
+	//! needs it -- a tree's pages, and the next rows', lie in few extents -- and dropped with the chunk (no cache).
+	struct OffRowExtents {
+		static constexpr size_t SLOTS = 8;	// 512 KB a task at most
+		ExtentCopy slots[SLOTS];
+		uint64_t used[SLOTS] = {};
+		uint64_t clock = 0;
+		size_t count = SLOTS;  // the slots the budget leaves room for (ScanGlobalState::off_row_slots); 0: none
+		void Clear() {
+			for (auto &slot : slots) {
+				slot.copied = false;
+			}
+		}
+	};
+	std::shared_ptr<OffRowExtents> off_row_extents = std::make_shared<OffRowExtents>();
 
 	std::atomic<bool> *pending_warned = nullptr;	 // the scan's: a Pending page said once (ScanGlobalState)
 	std::atomic<bool> *unreadable_warned = nullptr;	 // and a page that did not decrypt
@@ -749,8 +765,22 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const uint64_t vector = fixed + STANDARD_VECTOR_SIZE * row;
 	uint64_t chunk = std::min(vector, std::max(CHUNK_RESERVATION_BYTES, fixed + row));
 	chunk = std::min(chunk, std::max(budget, fixed + row));
-	state->chunk_bytes = chunk;
-	state->chunk_allowance = chunk < vector ? chunk - fixed : 0;
+	// Spec 097 D8: the extents a chunk's values stored off row are read from (ScanLocalState::OffRowExtents),
+	// reserved with the chunk where the table has units such values lie in -- the reservation is of the blocks.
+	bool off_row_units = false;
+	for (const auto &u : data.entry->units) {
+		off_row_units = off_row_units || u.unit.type == 2 || u.unit.type == 3;
+	}
+	// As many as half the budget past the chunk leaves room for (the rest for the values themselves), up to SLOTS;
+	// none under a budget a chunk fills: each page then read alone, as before.
+	constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+	const uint64_t room = budget > chunk ? (budget - chunk) / 2 : 0;
+	state->off_row_slots =
+		off_row_units
+			? static_cast<size_t>(std::min<uint64_t>(ScanLocalState::OffRowExtents::SLOTS, room / EXTENT_BYTES))
+			: 0;
+	state->chunk_bytes = chunk + state->off_row_slots * EXTENT_BYTES;
+	state->chunk_allowance = chunk < vector ? chunk - fixed : 0;  // the staging's, the extents apart
 	state->virtual_row = virtual_row;
 	BufferManager *manager = &buffers;
 	state->gate = make_uniq<ReservationGate>(
@@ -784,12 +814,42 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	ClientContext *context = &execution.client;
 	auto fetched = std::make_shared<uint32_t>(0);
 	const ScanBindData *bound = &data;
-	local->off_row_fetch = [&store, fragment, context, fetched, bound](const PagePointer &at, Page &out) {
+	auto extents = local->off_row_extents;
+	extents->count = global.off_row_slots;
+	local->off_row_fetch = [&store, fragment, context, fetched, bound, extents](const PagePointer &at, Page &out) {
 		if ((++*fetched & 255) == 0 && context->IsInterrupted()) {
 			throw InterruptException();
 		}
 		try {
-			store.ReadLive(at.file, at.page, out, fragment.c_str());
+			// The page's extent, read once while the chunk needs it (ReadIn answers as ReadLive does, but a page
+			// that is not live, ReadLive's own refusal below).
+			auto &e = *extents;
+			if (e.count == 0) {
+				store.ReadLive(at.file, at.page, out, fragment.c_str());  // no room reserved: the page alone
+				return;
+			}
+			const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+			size_t pick = 0;
+			bool held = false;
+			for (size_t i = 0; i < e.count; i++) {
+				if (e.slots[i].copied && e.slots[i].file == at.file && e.slots[i].first == first) {
+					pick = i;
+					held = true;
+					break;
+				}
+				if (!e.slots[i].copied || e.used[i] < e.used[pick]) {
+					pick = i;
+				}
+			}
+			e.used[pick] = ++e.clock;
+			if (!held && !store.LoadExtent(at.file, at.page, e.slots[pick])) {
+				e.slots[pick].copied = false;
+				store.ReadLive(at.file, at.page, out, fragment.c_str());  // not live: its refusal, named
+				return;
+			}
+			if (!store.ReadIn(e.slots[pick], at.page, out)) {
+				store.ReadLive(at.file, at.page, out, fragment.c_str());
+			}
 		} catch (ZeroCopyError &e) {
 			ThrowPendingOrFormat(*context, bound->catalog->opened, e);
 		}
@@ -1620,6 +1680,7 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			// its staging's capacity, at most about its reservation (buffers keep capacity across chunks).
 			CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
 			held.Acquire(global.chunk_bytes, global.chunk_bytes);
+			local.off_row_extents->Clear();	 // the chunk's own: decoded blocks live for the chunk only (D8)
 			std::vector<Vector *> targets;
 			for (idx_t c : global.stager_outputs) {
 				targets.push_back(&output.data[c]);
