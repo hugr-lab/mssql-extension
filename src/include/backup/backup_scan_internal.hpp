@@ -102,6 +102,9 @@ struct PartitionCursor {
 	const RowsetLayout *layout = nullptr;  // the partition's (CatalogTable::Layout), or the delta store's
 	const SysAllocUnit *unit = nullptr;
 	LobUnits off_row;  // its LOB_DATA and ROW_OVERFLOW_DATA units, 0 where it has none
+	//! The pages those units' IAM chains list (spec 097 D8: a unit of the scan is sized by its work, the values
+	//! stored off row included); 0 when none, or when a chain cannot be read (the values' walks say why).
+	uint64_t off_row_pages = 0;
 	//! In page order, each once; an attached backup's kept list (task 23), else this scan's.
 	std::shared_ptr<const std::vector<PagePointer>> pages;
 	std::vector<size_t> key;  // layout indexes of the clustered key, in ordkey order

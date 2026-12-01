@@ -18,6 +18,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "backup/backup_scan_function.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_scan_internal.hpp"
 
 #include "backup/backup_changes_function.hpp"
@@ -502,10 +503,18 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 		}
 		if (u.unit.type == 1) {
 			cursor.unit = &u.unit;
-		} else if (u.unit.type == 2) {
-			cursor.off_row.lob = u.unit.auid;
 		} else {
-			cursor.off_row.row_overflow = u.unit.auid;
+			if (u.unit.type == 2) {
+				cursor.off_row.lob = u.unit.auid;
+			} else {
+				cursor.off_row.row_overflow = u.unit.auid;
+			}
+			// Their size, for the units' (UnitPagesOf): the chain's IAM pages read, its extents counted, nothing
+			// listed. An estimate: a chain that cannot be read counts nothing here.
+			try {
+				cursor.off_row_pages += ReadIamChain(store, u.unit.first_iam, u.unit.auid).PageCount();
+			} catch (FormatError &) {
+			}
 		}
 	}
 	if (!cursor.unit) {
@@ -742,11 +751,19 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	if (data.max_threads != 0) {
 		threads = std::min(threads, data.max_threads);
 	}
+	bool off_row_units = false;
+	for (const auto &u : data.entry->units) {
+		off_row_units = off_row_units || u.unit.type == 2 || u.unit.type == 3;
+	}
 	if (data.entry->row_count_known && data.entry->row_count >= 0) {
 		state->row_count = data.entry->row_count;
 		const idx_t units = static_cast<idx_t>(data.entry->row_count) / STANDARD_VECTOR_SIZE + 1 +
 							static_cast<idx_t>(data.entry->partitions.size());
-		threads = std::min(threads, units);
+		// Not where values lie off row: its units are a task's share of its pages (UnitPagesOf), a vector's rows can be
+		// gigabytes (measured: 10,000 rows of 24 KB values held to 6 tasks of 16).
+		if (!off_row_units) {
+			threads = std::min(threads, units);
+		}
 	}
 	state->max_threads = std::max<idx_t>(1, threads);
 	// D17: the call's max_memory, DuckDB's memory_limit at most; half of it for the reservations.
@@ -767,10 +784,6 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	chunk = std::min(chunk, std::max(budget, fixed + row));
 	// Spec 097 D8: the extents a chunk's values stored off row are read from (ScanLocalState::OffRowExtents),
 	// reserved with the chunk where the table has units such values lie in -- the reservation is of the blocks.
-	bool off_row_units = false;
-	for (const auto &u : data.entry->units) {
-		off_row_units = off_row_units || u.unit.type == 2 || u.unit.type == 3;
-	}
 	// As many as half the budget past the chunk leaves room for (the rest for the values themselves), up to SLOTS;
 	// none under a budget a chunk fills: each page then read alone, as before.
 	constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
@@ -869,6 +882,15 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 size_t UnitPagesOf(const PartitionCursor &cursor, idx_t threads) {
 	const int64_t rows = cursor.partition->rows;
 	const size_t pages = cursor.pages->size();
+	// Values stored off row: a unit is a task's share of the in-row pages (one unit a task, UNIT_PAGES at most) --
+	// no vector's floor: a chunk of heavy rows closes on its bytes. Measured: a table of 81 in-row pages and 30,000
+	// LOB pages was 5 units by its rows, 5 tasks of 16 reading the values one GET after another (7.5 s through a
+	// 100 ms lab link; 3.1 s in shares). Finer units, by the LOB pages' count, measured slower on a small
+	// compressible table (its values a few cache blocks: more units, more searches, no more GETs in flight).
+	if (pages > 0 && cursor.off_row_pages >= pages) {
+		const uint64_t share = (pages + std::max<idx_t>(threads, 1) - 1) / std::max<idx_t>(threads, 1);
+		return static_cast<size_t>(std::max<uint64_t>(1, std::min<uint64_t>(UNIT_PAGES, share)));
+	}
 	uint64_t base = UNIT_PAGES;
 	uint64_t share_pages = UINT64_MAX;	// a task's share, whole extents: no unit larger, so no task is left idle
 	if (pages > 0 && threads > 1) {
