@@ -807,10 +807,11 @@ endif
 # subset, so tests added here did not gate a PR.
 test-cpp: release test-cpp-run
 
-# The tests load what they use themselves (LoadStaticExtension<MssqlExtension>), so they link DuckDB's dummy
-# static-extension loader, not the generated one: that one registers every extension the build links statically,
-# and a build with the spatial extension (MSSQL_TEST_SPATIAL=ON, ci.yml's build job) would pull spatial and its
-# PROJ / SQLite / GDAL into every test -- an SQL test's business, never a C++ one's.
+# The tests load what they use themselves (LoadStaticExtension<MssqlExtension>), so they link no other extension's
+# archive and not the generated loader, which registers every extension the build links statically (DuckDB 2.0's
+# registry, in libduckdb_static, needs neither). With the spatial extension in the build (MSSQL_TEST_SPATIAL=ON,
+# ci.yml's build job) GNU ld took a member of spatial's archive for a symbol it happens to define, and its PROJ /
+# SQLite references were then unresolved -- spatial is an SQL test's business, never a C++ one's.
 test-cpp-run:
 	@echo "Building standalone C++ unit tests..."
 	@mkdir -p build/test
@@ -820,7 +821,7 @@ test-cpp-run:
 	fi
 	@fail=0; \
 	libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
-	      $$(find build/release/extension build/release/third_party -name '*.a' 2>/dev/null | grep -v -e mssql -e generated_extension_loader | tr '\n' ' ') \
+	      $$(find build/release/third_party -name '*.a' 2>/dev/null | tr '\n' ' ') \
 	      build/release/src/libduckdb_static.a \
 	      $(STANDALONE_TEST_VCPKG_LIB)/libssl.a $(STANDALONE_TEST_VCPKG_LIB)/libcrypto.a $(STANDALONE_TEST_VCPKG_LIB)/libsimdutf.a $(STANDALONE_TEST_VCPKG_LIB)/libzstd.a"; \
 	for f in $(STANDALONE_TEST_SOURCES); do \
