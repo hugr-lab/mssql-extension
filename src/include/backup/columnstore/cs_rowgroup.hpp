@@ -27,6 +27,7 @@
 #include "backup/backup_system_tables.hpp"
 #include "backup/backup_type_forms.hpp"
 #include "backup/columnstore/cs_catalog.hpp"
+#include "backup/columnstore/cs_container.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 
 #include <functional>
@@ -75,9 +76,11 @@ public:
 	//! dictionaries read: ColumnstoreMetadata::Read's `segments`), its columns `column_ids` in that order read as
 	//! `forms` reads them (the rowstore's types: ReadingOf); `bitmap` its partition's (null: none). Its projected
 	//! columns' blobs are read here.
+	//! `fetch` (spec 088 task 7b) its blobs' pages: the scan's, each extent read once a chunk; null: the store's.
 	RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 				   const ColumnstorePartition &partition, const Rowgroup &rowgroup, std::vector<int32_t> column_ids,
-				   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap);
+				   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap,
+				   BlobPageFetch fetch = BlobPageFetch());
 	~RowgroupReader();
 
 	const vector<LogicalType> &Types() const {
@@ -126,6 +129,7 @@ private:
 	void Fail(Column &k, const std::string &why);
 
 	const PageStore &store_;
+	BlobPageFetch fetch_;  // its blobs' pages (the constructor's, else the store's)
 	const CatalogTable &table_;
 	std::vector<int32_t> column_ids_;
 	vector<LogicalType> types_;

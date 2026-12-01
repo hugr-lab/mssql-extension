@@ -873,6 +873,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	return std::move(state);
 }
 
+void ReadThroughExtents(const PageStore &store, ScanLocalState::OffRowExtents &e, const PagePointer &at, Page &out,
+						const char *what);
+
 unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, TableFunctionInitInput &input,
 											  GlobalTableFunctionState *global_state) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
@@ -896,35 +899,7 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 			throw InterruptException();
 		}
 		try {
-			// The page's extent, read once while the chunk needs it (ReadIn answers as ReadLive does, but a page
-			// that is not live, ReadLive's own refusal below).
-			auto &e = *extents;
-			if (e.count == 0) {
-				store.ReadLive(at.file, at.page, out, fragment.c_str());  // no room reserved: the page alone
-				return;
-			}
-			const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
-			size_t pick = 0;
-			bool held = false;
-			for (size_t i = 0; i < e.count; i++) {
-				if (e.slots[i].copied && e.slots[i].file == at.file && e.slots[i].first == first) {
-					pick = i;
-					held = true;
-					break;
-				}
-				if (!e.slots[i].copied || e.used[i] < e.used[pick]) {
-					pick = i;
-				}
-			}
-			e.used[pick] = ++e.clock;
-			if (!held && !store.LoadExtent(at.file, at.page, e.slots[pick])) {
-				// Not live: LoadExtent left the slot as it was, still valid (review of #711).
-				store.ReadLive(at.file, at.page, out, fragment.c_str());  // its refusal, named
-				return;
-			}
-			if (!store.ReadIn(e.slots[pick], at.page, out)) {
-				store.ReadLive(at.file, at.page, out, fragment.c_str());
-			}
+			ReadThroughExtents(store, *extents, at, out, fragment.c_str());
 		} catch (ZeroCopyError &e) {
 			ThrowPendingOrFormat(*context, bound->catalog->opened, e);
 		}
@@ -935,6 +910,39 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	local->stager->PendingValuesAsNull(FuzzyModeOf(execution.client, data.fuzzy, data.function.c_str()) !=
 									   FuzzyMode::Error);
 	return std::move(local);
+}
+
+// Page `at` through the task's extents (ScanLocalState::OffRowExtents): its extent read once while the chunk needs
+// it (ReadIn answers as ReadLive does; a page that is not live, ReadLive's own refusal naming `what`). With no room
+// reserved for them, the page alone.
+void ReadThroughExtents(const PageStore &store, ScanLocalState::OffRowExtents &e, const PagePointer &at, Page &out,
+						const char *what) {
+	if (e.count == 0) {
+		store.ReadLive(at.file, at.page, out, what);
+		return;
+	}
+	const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+	size_t pick = 0;
+	bool held = false;
+	for (size_t i = 0; i < e.count; i++) {
+		if (e.slots[i].copied && e.slots[i].file == at.file && e.slots[i].first == first) {
+			pick = i;
+			held = true;
+			break;
+		}
+		if (!e.slots[i].copied || e.used[i] < e.used[pick]) {
+			pick = i;
+		}
+	}
+	e.used[pick] = ++e.clock;
+	if (!held && !store.LoadExtent(at.file, at.page, e.slots[pick])) {
+		// Not live: LoadExtent left the slot as it was, still valid (review of #711).
+		store.ReadLive(at.file, at.page, out, what);  // its refusal, named
+		return;
+	}
+	if (!store.ReadIn(e.slots[pick], at.page, out)) {
+		store.ReadLive(at.file, at.page, out, what);
+	}
 }
 
 // The next unit into `local`; false when every partition is cut. Cut under the claim lock, in
@@ -1625,9 +1633,17 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 								StringUtil::BytesToHumanReadableString(stored) + " stored),";
 				reserving.bytes = global.chunk_bytes + stored;
 				held.Acquire(reserving.bytes, reserving.bytes);
+				// Its blobs' pages through the task's extents (spec 088 task 7b, as values off row: each block of a
+				// compressed or encrypted backup decoded once, not once a page).
+				const PageStore &store = *data.catalog->pages->store;
+				auto extents = local.off_row_extents;
+				columnstore::BlobPageFetch fetch = [&store, extents](const PagePointer &at, Page &out,
+																	 const std::string &name) {
+					ReadThroughExtents(store, *extents, at, out, name.c_str());
+				};
 				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
 																	 *data.entry, ip, g, global.staged, data.Forms(),
-																	 local.bitmap));
+																	 local.bitmap, std::move(fetch)));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).

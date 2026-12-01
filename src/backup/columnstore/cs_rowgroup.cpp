@@ -33,9 +33,9 @@ const SysRowset &RowsetOf(const BootstrapTables &tables, int32_t object_id, uint
 }
 
 //! A blob of the columnstore, unwrapped when its version says it is wrapped.
-std::string ReadUnwrapped(const PageStore &store, uint64_t lob_unit, const std::string &data_ptr, int64_t size,
+std::string ReadUnwrapped(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &data_ptr, int64_t size,
 						  uint32_t version, const std::string &what) {
-	std::string stored = ReadBlob(store, lob_unit, data_ptr, size, what);
+	std::string stored = ReadBlob(fetch, lob_unit, data_ptr, size, what);
 	if (!(version & BLOB_WRAPPED)) {
 		return stored;
 	}
@@ -153,8 +153,9 @@ uint64_t RowgroupReader::StoredBytes(const ColumnstorePartition &partition, cons
 
 RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 							   const ColumnstorePartition &p, const Rowgroup &g, std::vector<int32_t> column_ids,
-							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap)
+							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap, BlobPageFetch fetch)
 	: store_(store),
+	  fetch_(fetch ? std::move(fetch) : StorePageFetch(store)),
 	  table_(table),
 	  column_ids_(std::move(column_ids)),
 	  bitmap_(std::move(bitmap)),
@@ -202,14 +203,14 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 			k.max_column = col->max_length == -1 || IsJsonColumn(*col);
 			const RecordForm form = RecordForm::Of(col->system_type_id, col->precision, col->scale);
 			try {
-				k.segment = ReadUnwrapped(store_, p.lob_unit, s->data_ptr, s->on_disk_size, s->version, k.what);
+				k.segment = ReadUnwrapped(fetch_, p.lob_unit, s->data_ptr, s->on_disk_size, s->version, k.what);
 				blobs_read++;
 				held_bytes_ += k.segment.size();
 				const uint8_t *bytes = reinterpret_cast<const uint8_t *>(k.segment.data());
 				auto dictionary_blob = [&](int32_t id, std::string &blob) -> const Dictionary * {
 					const Dictionary *d = id >= 0 ? p.FindDictionary(s->hbcolid, id) : nullptr;
 					if (d) {
-						blob = ReadUnwrapped(store_, p.lob_unit, d->data_ptr, d->on_disk_size, d->version,
+						blob = ReadUnwrapped(fetch_, p.lob_unit, d->data_ptr, d->on_disk_size, d->version,
 											 k.what + " dictionary " + std::to_string(id));
 						blobs_read++;
 						held_bytes_ += blob.size();	 // the dictionary keeps its entries, about as many bytes
@@ -455,7 +456,7 @@ bool RowgroupReader::Next(DataChunk &out) {
 							}
 							const MaxEntry &e = k.entries[at + r];
 							if (e.off_row) {
-								resolved.push_back(ReadOffRowEntry(store_, lob_unit_, e.pointer, e.length, k.what));
+								resolved.push_back(ReadOffRowEntry(fetch_, lob_unit_, e.pointer, e.length, k.what));
 								data[r] = reinterpret_cast<const uint8_t *>(resolved.back().data());
 								sizes[r] = e.length;
 							} else {
