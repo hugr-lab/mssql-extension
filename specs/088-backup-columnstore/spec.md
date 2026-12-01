@@ -133,7 +133,8 @@ u32 count N`, then N entries in hash order; entry k ↔ data id k + 3. String (t
 segment), B
 bookmarks, R narrow RLE entries; `VLD Header (u32 8, u32 S strings, u32 8192)`; `Page Size Array
 Header (u32 1, u32 4, u32 P)`, P sizes; pages `u32 9, u8 compression, u8 0, u16 common size, u32
-count`: compression 0 raw, 1 `u16 (size − 1)` + MS-XCA. Uncompressed page: fixed width
+count`: compression (low nibble) 0 raw, 1 `u16 (size − 1)` + MS-XCA; bit 0x10 canonical values (task 5: a
+decimal(19)'s, twice the unscaled integer, 8 bytes two's complement; 2022). Uncompressed page: fixed width
 (`count × common`) or, with common = 0xFFFF, the strings then `count × u16` start offsets **in reverse
 order**; 0xFFFE = NULL. RLE value: bits 31..30 kind (2 = consecutive strings from the addressed one,
 across pages; 1 = repeat the addressed string), bits 29..15 index in page, bits 14..0 page.
@@ -493,7 +494,32 @@ Costs follow E5§7, without its NCCI share.
    16 values off row; 1,364 empty strings). `test_backup_cs_dictionary`: ten of E5's dictionaries (`blobs/dictionaries`,
    2025) decode to the entries E5's decoder gives, and the refusals. `fuzz_backup_cs_dictionary` (seeds: E5's and the
    fixture's dictionaries): 256 k inputs under ASan + UBSan, nothing found.
-5. VLD (encoding 5) — 3 d
+5. VLD (encoding 5) — 3 d. **Built** (2026-12-01): `columnstore/cs_vld` (DuckDB-free) -- `VldReader` parses the head
+   (header, bookmarks, RLE runs, the VLD header, the page sizes) and every page's header, each run checked within
+   its page and the values (kind 1 a value repeated, 2 consecutive values across pages; invariant 1 on the rows),
+   then reads a chunk at a time: a page decoded on demand (raw, or MS-XCA by its u16 size - 1; fixed width, or the
+   values and their reverse u16 offsets, 0xFFFE a NULL, the offsets checked in order), at most two held, a chunk's
+   values copied into its own arena; its pages come from a `VldPageSource` (the segment held whole here; task 7's
+   from the LOB, as `WordSource`). A value is its column's row bytes, so `RecordStager::StageColumnBytes` stages it
+   and the kernels convert it. Found building it, on 2022 (`cs_canon` probes on a throwaway server): a page whose
+   compression byte has bit 0x10 holds CANONICAL values -- a decimal(19)'s, each twice the unscaled integer, 8
+   bytes two's complement (-0.0001 as -2, 0.0003 as 6) --, the low nibble still the compression; a column whose
+   doubled values do not all fit 64 bits keeps its row bytes (decimal(19) at int64's edges, decimal(28) / (38)
+   always). `VldReader` halves such a value into the column's record form (`RecordForm::Pack`, decimal now of every
+   storage width: 5 / 9 / 13 / 17 bytes; `SegmentValues` still refuses a decimal past 18 digits under encodings 1 /
+   2 / 4); a canonical page of another type or of a decimal under 10 digits, or an odd value, is a FormatError (D5).
+   A page holds at most 65,536 values (bounded at the parse, before its arrays); four decoded pages are kept and a
+   repeated run's value read once, so a run costs a page's decode at most.
+   Fixture: `cs_vld` -- decimal(38) / numeric(28) / decimal(19) (canonical: d19, odd; row bytes: edge),
+   datetimeoffset(3) / (7), uniqueidentifier, binary(16), char(20), NULL on every 11th row -- beside `cs_vld_rows`;
+   the generator now holds the background tuple mover (trace flag 634, released after the goldens) so a TOMBSTONE is
+   in the backup and its goldens alike; 3.1 MB. `test_backup_cs_vld`: every row equals the heap's (10 columns, 10 variable pages, 2
+   canonical), two of E5's segments (`blobs/vld`, 2025: a vector column on five fixed-width and one variable-width
+   compressed pages, a NULL among them; 8-byte fixed-width compressed pages) equal E5's decoder's whole, at random chunk sizes and page by page
+   through a source copying just the page asked for; the refusals. `fuzz_backup_cs_vld` (seeds: E5's and the
+   fixture's segments): 952 k inputs under ASan + UBSan, nothing found. Not in a fixture: a (max) / json value under
+   encoding 5 (the server kept a dictionary for every string at 3,000 rows; its 0x21 / 0x11 forms are
+   `ParseMaxEntry`'s, read as task 4's) and a string's VLD page (E5's vector one stands for it).
 6. Row assembly: states, delete bitmap, delta stores, partitions — 4 d
 7. Scan integration: rowgroup units, projection, locators; measure rowgroup elimination with filter
    pushdown and decide — 4 d. Settled (owner, 2026-12-01), as DuckDB's Parquet reader scans: no spill of a segment

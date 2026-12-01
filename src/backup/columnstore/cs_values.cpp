@@ -33,14 +33,96 @@ uint64_t Pow10(int n) {
 	return v;
 }
 
-//! The low `n` bytes of `v`, little-endian.
+//! The low `n` bytes of `v`, little-endian; bytes past its 8 are 0 (a decimal of 13 or 17 bytes).
 inline void PutLow(uint8_t *out, uint64_t v, uint32_t n) {
 	for (uint32_t i = 0; i < n; i++) {
-		out[i] = static_cast<uint8_t>(v >> (8 * i));
+		out[i] = i < 8 ? static_cast<uint8_t>(v >> (8 * i)) : 0;
 	}
 }
 
 }  // namespace
+
+//! A canonical value `c` (a float's bits) in the record form of `form`; `divisor` the time's (TimeDivisor).
+template <RecordKind KIND>
+inline void PackAs(const RecordForm &form, uint64_t divisor, uint64_t c, uint8_t *out) {
+	const uint32_t width = form.width;
+	switch (KIND) {
+	case RecordKind::Integer:
+	case RecordKind::Date:
+		PutLow(out, c, width);
+		break;
+	case RecordKind::Bit:
+		out[0] = c != 0 ? 1 : 0;
+		break;
+	case RecordKind::Decimal: {
+		const bool negative = static_cast<int64_t>(c) < 0;
+		out[0] = negative ? 0 : 1;
+		PutLow(out + 1, negative ? 0 - c : c, width - 1);
+		break;
+	}
+	case RecordKind::Float:
+		std::memcpy(out, &c, 8);  // the double's bits
+		break;
+	case RecordKind::Real: {
+		// A real's canonical value is the float widened; a double past float's range (only a corrupt one) is the
+		// infinity of its sign, not a narrowing the language leaves undefined.
+		double d;
+		std::memcpy(&d, &c, 8);
+		const float f =
+			std::fabs(d) <= std::numeric_limits<float>::max() || std::isnan(d)
+				? static_cast<float>(d)
+				: (d > 0 ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity());
+		std::memcpy(out, &f, 4);
+		break;
+	}
+	case RecordKind::Time:
+		PutLow(out, c / divisor, width);
+		break;
+	case RecordKind::Datetime2:
+		PutLow(out, (c & 0xFFFFFFFFFFull) / divisor, width - 3);
+		PutLow(out + width - 3, c >> 40, 3);
+		break;
+	case RecordKind::DatetimeOffset:
+		PutLow(out, (c & 0xFFFFFFull) / divisor, 3);
+		PutLow(out + 3, c >> 24, 3);
+		PutLow(out + 6, c >> 48, 2);
+		break;
+	default:
+		break;
+	}
+}
+
+uint64_t RecordForm::TimeDivisor() const {
+	return kind == RecordKind::Time || kind == RecordKind::Datetime2 ? Pow10(7 - scale)
+		   : kind == RecordKind::DatetimeOffset						 ? Pow10(2 - scale)
+																	 : 1;
+}
+
+void RecordForm::Pack(int64_t canonical, uint8_t *out) const {
+	const uint64_t c = static_cast<uint64_t>(canonical), divisor = TimeDivisor();
+	switch (kind) {
+	case RecordKind::Integer:
+		return PackAs<RecordKind::Integer>(*this, divisor, c, out);
+	case RecordKind::Bit:
+		return PackAs<RecordKind::Bit>(*this, divisor, c, out);
+	case RecordKind::Decimal:
+		return PackAs<RecordKind::Decimal>(*this, divisor, c, out);
+	case RecordKind::Float:
+		return PackAs<RecordKind::Float>(*this, divisor, c, out);
+	case RecordKind::Real:
+		return PackAs<RecordKind::Real>(*this, divisor, c, out);
+	case RecordKind::Date:
+		return PackAs<RecordKind::Date>(*this, divisor, c, out);
+	case RecordKind::Time:
+		return PackAs<RecordKind::Time>(*this, divisor, c, out);
+	case RecordKind::Datetime2:
+		return PackAs<RecordKind::Datetime2>(*this, divisor, c, out);
+	case RecordKind::DatetimeOffset:
+		return PackAs<RecordKind::DatetimeOffset>(*this, divisor, c, out);
+	case RecordKind::None:
+		break;
+	}
+}
 
 RecordForm RecordForm::Of(uint8_t system_type_id, uint8_t precision, uint8_t scale) {
 	RecordForm f;
@@ -71,9 +153,12 @@ RecordForm RecordForm::Of(uint8_t system_type_id, uint8_t precision, uint8_t sca
 		break;
 	case XTYPE_DECIMAL:
 	case XTYPE_NUMERIC:
-		if (precision >= 1 && precision <= 18) {
+		// SQL Server's storage: a sign byte and 4, 8, 12 or 16 bytes of magnitude by precision. A canonical value is
+		// an int64 (encodings 1 / 2 / 4 up to precision 18; encoding 5's canonical pages, task 5: precision 19 seen).
+		if (precision >= 1 && precision <= 38) {
 			f.kind = RecordKind::Decimal;
-			f.width = precision <= 9 ? 5 : 9;
+			f.precision = precision;
+			f.width = precision <= 9 ? 5 : precision <= 19 ? 9 : precision <= 28 ? 13 : 17;
 		}
 		break;
 	case XTYPE_FLOAT:
@@ -156,7 +241,8 @@ SegmentValues::SegmentValues(const Segment &segment, const RecordForm &form, con
 	  secondary_(secondary),
 	  what_(what) {
 	auto refuse = [&](const std::string &why) { throw FormatError("backup: " + what + ": " + why); };
-	if (form.kind == RecordKind::None) {
+	// A decimal past 18 digits is no canonical int64's: encoding 5 holds it (E5§3.3), never 1, 2 or 4.
+	if (form.kind == RecordKind::None || (form.kind == RecordKind::Decimal && form.precision > 18)) {
 		refuse("a column of a type encodings 1, 2 and 4 do not hold");
 	}
 	if (encoding_ != 1 && encoding_ != 2 && encoding_ != 4) {
@@ -179,11 +265,7 @@ SegmentValues::SegmentValues(const Segment &segment, const RecordForm &form, con
 		}
 		magnitude_ = static_cast<int64_t>(m);
 	}
-	if (form.kind == RecordKind::Time || form.kind == RecordKind::Datetime2) {
-		time_divisor_ = Pow10(7 - form.scale);
-	} else if (form.kind == RecordKind::DatetimeOffset) {
-		time_divisor_ = Pow10(2 - form.scale);
-	}
+	time_divisor_ = form.TimeDivisor();
 }
 
 // An entry index, in unsigned arithmetic: an id below 3 (or below the primary's last) wraps past every dictionary,
@@ -211,51 +293,7 @@ int64_t SegmentValues::Entry(int64_t id) const {
 
 template <RecordKind KIND>
 void SegmentValues::Pack(uint64_t c, uint8_t *out) const {
-	const uint32_t width = form_.width;
-	switch (KIND) {
-	case RecordKind::Integer:
-	case RecordKind::Date:
-		PutLow(out, c, width);
-		break;
-	case RecordKind::Bit:
-		out[0] = c != 0 ? 1 : 0;
-		break;
-	case RecordKind::Decimal: {
-		const bool negative = static_cast<int64_t>(c) < 0;
-		out[0] = negative ? 0 : 1;
-		PutLow(out + 1, negative ? 0 - c : c, width - 1);
-		break;
-	}
-	case RecordKind::Float:
-		std::memcpy(out, &c, 8);  // the double's bits
-		break;
-	case RecordKind::Real: {
-		// A real's canonical value is the float widened; a double past float's range (only a corrupt one) is the
-		// infinity of its sign, not a narrowing the language leaves undefined.
-		double d;
-		std::memcpy(&d, &c, 8);
-		const float f =
-			std::fabs(d) <= std::numeric_limits<float>::max() || std::isnan(d)
-				? static_cast<float>(d)
-				: (d > 0 ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity());
-		std::memcpy(out, &f, 4);
-		break;
-	}
-	case RecordKind::Time:
-		PutLow(out, c / time_divisor_, width);
-		break;
-	case RecordKind::Datetime2:
-		PutLow(out, (c & 0xFFFFFFFFFFull) / time_divisor_, width - 3);
-		PutLow(out + width - 3, c >> 40, 3);
-		break;
-	case RecordKind::DatetimeOffset:
-		PutLow(out, (c & 0xFFFFFFull) / time_divisor_, 3);
-		PutLow(out + 3, c >> 24, 3);
-		PutLow(out + 6, c >> 48, 2);
-		break;
-	default:
-		break;
-	}
+	PackAs<KIND>(form_, time_divisor_, c, out);
 }
 
 template <int ENCODING, RecordKind KIND>

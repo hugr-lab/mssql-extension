@@ -33,3 +33,7 @@ JOIN sys.columns c ON c.object_id = p.object_id AND c.column_id = d.column_id
 WHERE OBJECTPROPERTY(p.object_id, 'IsMSShipped') = 0
 ORDER BY table_name, p.partition_number, c.name, d.dictionary_id;
 GO
+-- columnstore.sql held the background tuple mover for the backup and these lists (trace flag 634, global): let go
+-- of it now, so a later fixture of the same run is not held.
+DBCC TRACEOFF (634, -1) WITH NO_INFOMSGS;
+GO

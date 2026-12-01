@@ -1,0 +1,5 @@
+# Spec 088 task 5: E5's segments of encoding 5 (2025), unwrapped, with their rows' values as E5's clean-room decoder
+# (design/001-mssql-backup-reader/experiments/E5/cs_decode.py, decode_by_value_strings) gives them: name|rows|
+# FNV-1a 64 over each row as 0xFF for a NULL, else 0x00 + u32 length (little-endian) + its bytes|first value hex|last value hex
+cs_misc.1_c12_s0_e5.seg|20000|ef6590a3abb0cadc|NULL|a901030000000000000a9c460000003f000080bf
+cs_misc.1_c8_s0_e5.seg|20000|47e120593916ccc5|0000000000000004|0000000000004e05

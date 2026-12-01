@@ -8,8 +8,12 @@
 -- delta store in each partition. Rowgroups are compressed by REORGANIZE ... COMPRESS_ALL_ROW_GROUPS or REBUILD, so
 -- a few thousand rows make them (a bulk load compresses only from 102,400). Every insert MAXDOP 1 (spec 088:
 -- a parallel insert splits its rows between delta stores). GENERATE_SERIES: 2022 on (generate.sh skips it before).
--- Synthetic rows only (T4).
+-- Synthetic rows only (T4). Trace flag 634 holds the background tuple mover for the run (a throwaway server), so the
+-- TOMBSTONE a REORGANIZE leaves is still there when the backup and columnstore_golden.sql read it: without it, the
+-- mover's cleanup could fall between the two and the goldens disagree with the backup. columnstore_golden.sql turns
+-- it off after its lists.
 SET NOCOUNT ON;
+DBCC TRACEON (634, -1) WITH NO_INFOMSGS;
 GO
 IF DB_ID('bak_columnstore') IS NOT NULL DROP DATABASE bak_columnstore;
 GO
@@ -240,6 +244,42 @@ INSERT INTO dbo.cs_str_local SELECT * FROM dbo.cs_str OPTION (MAXDOP 1);
 GO
 ALTER INDEX cci ON dbo.cs_str_local REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 SELECT * INTO dbo.cs_str_rows FROM dbo.cs_str;
+GO
+-- 6. Encoding 5 (VLD, task 5): the types the server stores by value -- decimal / numeric of a precision past 18,
+-- datetimeoffset of a scale past 2, and at 3,000 distinct values uniqueidentifier, binary(16) and char(20) (measured
+-- on 2022; the variable-length strings keep a dictionary at this size) --, NULL on every 11th row, beside their rows
+-- as a heap, cs_vld_rows (test_backup_cs_vld). A decimal(19)'s page holds canonical values, each twice the unscaled
+-- integer (d19, and odd: odd unscaled values of both signs), unless a doubled value does not fit 64 bits (edge, at
+-- int64's edges and past them: its row bytes).
+CREATE TABLE dbo.cs_vld (id int NOT NULL,
+	d38 decimal(38, 10) NULL, d28 numeric(28, 0) NULL, d19 decimal(19, 4) NULL,
+	o3 datetimeoffset(3) NULL, o7 datetimeoffset(7) NULL,
+	g uniqueidentifier NULL, b16 binary(16) NULL, c20 char(20) NULL, odd decimal(19, 4) NULL, edge decimal(19, 0) NULL,
+	INDEX cci CLUSTERED COLUMNSTORE);
+GO
+INSERT INTO dbo.cs_vld
+SELECT i,
+	CAST(i AS decimal(38, 10)) * 12345678901234567.0123456789 * CASE WHEN i % 2 = 0 THEN 1 ELSE -1 END,
+	CAST(i AS numeric(28, 0)) * 1000000000000000000000 * CASE WHEN i % 3 = 0 THEN -1 ELSE 1 END,
+	CAST(i AS decimal(19, 4)) * 123456789012.3456,
+	TODATETIMEOFFSET(DATEADD(millisecond, i * 7919, CAST('2023-05-05T01:02:03.004' AS datetime2(3))), (i % 1681) - 840),
+	TODATETIMEOFFSET(DATEADD(nanosecond, (i % 9999999) * 100, DATEADD(second, i * 31,
+		CAST('1999-12-31T23:59:59' AS datetime2(7)))), (i % 61) * 15 - 450),
+	CAST(HASHBYTES('MD5', CAST(i AS varchar(10))) AS uniqueidentifier),
+	CAST(HASHBYTES('MD5', 'b' + CAST(i AS varchar(10))) AS binary(16)),
+	CONVERT(char(20), HASHBYTES('MD5', CAST(i AS varchar(10))), 2),
+	CAST(2 * i - 1 AS decimal(19, 4)) / 10000 * CASE WHEN i % 2 = 0 THEN 1 ELSE -1 END,
+	CASE i WHEN 1 THEN 9223372036854775807 WHEN 2 THEN -9223372036854775807 WHEN 3 THEN 4611686018427387904
+		WHEN 4 THEN 9999999999999999999 ELSE i END
+FROM (SELECT value AS i FROM GENERATE_SERIES(1, 3000)) n
+OPTION (MAXDOP 1);
+GO
+DECLARE @set nvarchar(max) = (SELECT STRING_AGG(QUOTENAME(name) + N' = NULL', N', ') FROM sys.columns
+	WHERE object_id = OBJECT_ID(N'dbo.cs_vld') AND name <> 'id');
+EXEC (N'UPDATE dbo.cs_vld SET ' + @set + N' WHERE id % 11 = 0 OPTION (MAXDOP 1);');
+GO
+ALTER INDEX cci ON dbo.cs_vld REBUILD WITH (MAXDOP = 1);
+SELECT * INTO dbo.cs_vld_rows FROM dbo.cs_vld;
 GO
 CHECKPOINT;
 GO

@@ -20,7 +20,9 @@
 //   tinyint .. bigint, money, smallmoney   its low 1 / 2 / 4 / 8 bytes (two's complement; money in 1/10000)
 //   datetime, smalldatetime                its low 8 / 4 bytes: ticks u32 + days i32 / minutes u16 + days u16
 //   bit                                    one byte, 0 or 1
-//   decimal / numeric, precision <= 18     the unscaled integer as a sign byte (1 positive) + magnitude, 4 or 8 bytes
+//   decimal / numeric                      the unscaled integer as a sign byte (1 positive) + magnitude, 4 / 8 / 12 /
+//                                          16 bytes by precision (encodings 1 / 2 / 4 up to 18; encoding 5's canonical
+//                                          pages, 19 seen)
 //   float / real                           the double / the float (a real's canonical value is widened to double)
 //   date                                   3 bytes, days since 0001-01-01
 //   time(p)                                the time in 100 ns / 10^(7 - p), in 3 to 5 bytes
@@ -28,7 +30,7 @@
 //   datetimeoffset(p <= 2)                 offset << 48 | UTC days << 24 | UTC time in 10 ms: the time in 10 ms /
 //                                          10^(2 - p) in 3 bytes, 3 bytes of days, i16 offset minutes
 // A type with no canonical form here is RecordKind::None: strings, binaries and uniqueidentifier (encodings 3 / 5,
-// tasks 4-5), decimal(p > 18) and datetimeoffset(p > 2) (encoding 5 only). DuckDB-free (085 D15).
+// tasks 4-5) and datetimeoffset(p > 2) (encoding 5 only, its row bytes). DuckDB-free (085 D15).
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -50,11 +52,17 @@ enum class RecordKind : uint8_t { None, Integer, Bit, Decimal, Float, Real, Date
 //! How a column's canonical values are put in its record form.
 struct RecordForm {
 	RecordKind kind = RecordKind::None;
-	uint32_t width = 0;	 // the record's bytes of a value
-	uint8_t scale = 0;	 // time / datetime2 / datetimeoffset: the column's
+	uint32_t width = 0;		// the record's bytes of a value
+	uint8_t scale = 0;		// time / datetime2 / datetimeoffset: the column's
+	uint8_t precision = 0;	// a decimal's
 
 	//! The form of a column of system type `system_type_id` (XTYPE_*), `precision`, `scale`.
 	static RecordForm Of(uint8_t system_type_id, uint8_t precision, uint8_t scale);
+	//! A canonical value (a float's bits) put in this form at `out` (`width` bytes): one value, where SegmentValues
+	//! puts a run (encoding 5's canonical pages, task 5).
+	void Pack(int64_t canonical, uint8_t *out) const;
+	//! What a time's 100 ns (datetimeoffset's 10 ms) are divided by for the column's scale.
+	uint64_t TimeDivisor() const;
 	bool Floating() const {
 		return kind == RecordKind::Float || kind == RecordKind::Real;
 	}

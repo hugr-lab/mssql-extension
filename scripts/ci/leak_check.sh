@@ -59,11 +59,11 @@ cd "$HERE"
 
 # The DuckDB-free targets: the TDS layer's five, the backup reader's (spec 085 tasks 10 and 18, PR 3, PR 5's
 # log tail; spec 086 PR 1's CD records and PR 2's PAGE compression; spec 087's keys and encryption chain; spec
-# 088's columnstore segments), spec 093 T1's variant envelope, T3's vector, T4's hierarchyid, T5's and T6's
-# MS-SSCLRT kernels, and spec 086 PR 6's binary json.
+# 088's columnstore segments, dictionaries and encoding 5), spec 093 T1's variant envelope, T3's vector, T4's
+# hierarchyid, T5's and T6's MS-SSCLRT kernels, and spec 086 PR 6's binary json.
 # Deliberately NOT row_stager or bcp_encode: both link libduckdb and need the suppression file that
 # does not exist yet.
-TARGETS=(browser_response tds_tokens utf16 envchange_txn login_response backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml)
+TARGETS=(browser_response tds_tokens utf16 envchange_txn login_response backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml)
 
 if [ "$(uname -s)" != "Linux" ]; then
 	echo "SKIP: LeakSanitizer is not supported on $(uname -s) — Apple's toolchain ships no LSan."

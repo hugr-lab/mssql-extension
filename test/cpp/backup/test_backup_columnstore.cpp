@@ -181,7 +181,7 @@ int main() {
 			names.push_back(t.name);
 		}
 	}
-	Check(names.size() == 8, std::to_string(names.size()) + " columnstore tables in the fixture");
+	Check(names.size() == 9, std::to_string(names.size()) + " columnstore tables in the fixture");
 	for (const auto &name_string : names) {
 		const char *name = name_string.c_str();
 		const CatalogTable *t = model.FindTable("dbo", name);
