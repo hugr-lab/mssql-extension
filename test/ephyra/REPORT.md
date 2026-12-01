@@ -126,7 +126,9 @@ SQL Server stores", "Bytes equal the server's own".
 
 Minor, not failed: for a valid geography spanning more than a hemisphere (a long line, a wide polygon) the
 server writes version 2 with flag 0x20, the client version 1 without it. Every method tried agrees except
-`EnvelopeCenter()`. The docs name two byte exceptions; this is a third.
+`EnvelopeCenter()`. The docs name two byte exceptions; this is a third. A value with no points written with a
+Z / M tag keeps the tag as flags (`HasZ` / `HasM` answer 1), which the server's own values never carry. Both
+filed as #707.
 
 Geometry: no difference from the server's bytes in about 1,900 cases beyond the documented valid-bit cases.
 

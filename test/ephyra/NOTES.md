@@ -144,14 +144,15 @@ target columns) and has its own signature in qdiff (`rows:<variant>:like_nchar`)
   Whether it is a bug or a limit to document is the maintainers' call; the stored value is wrong either way.
   Masked in the property (`crosses_antimeridian`: neighbours more than 180 degrees of longitude apart).
 - `spatial:*:bytes:geog:line` / `:polygon` with the reference in version 2 and flag 0x20: **minor, undocumented
-  exception**. For a valid geography spanning more than a hemisphere (LINESTRING (10 10, 10 45, 170 10); a
+  exception** (#707). For a valid geography spanning more than a hemisphere (LINESTRING (10 10, 10 45, 170 10); a
   polygon of 16 % of the globe) the server writes version 2 with 0x20 set, the client version 1 without.
   STEquals is true, area / length / distance / STContains / STBuffer agree; `EnvelopeCenter()` answers
   POINT (0 90) for the server's bytes and the real centre for the client's. The docs list two byte exceptions;
   this is a third. Not failed.
 - `spatial:gs:bytes:multiline` `MULTILINESTRING ZM (EMPTY)`: a value with no point and a Z / M tag is stored
-  with the Z / M flags set (0x07), where the server's text for it gives 0x04. Not judged (the server's WKT
-  cannot say "ZM" without a point); not generated.
+  with the Z / M flags set (0x07), where the server's text for it gives 0x04 (#707). Checked by hand on
+  2026-12-02: HasZ / HasM answer 1 where the server's own value answers 0; STIsValid, STIsEmpty, STEquals,
+  STAsBinary agree, and DuckDB reads the tag back. Not generated.
 - `LINESTRING (2 89)`: the server refuses the text (24117), the client stores it marked invalid: **intended**
   (docs: a line with fewer than two distinct points is invalid).
 - `POLYGON ((170 1, 170 45, 170 0, 170 1))` as geography: the client marks it invalid (docs: an all-collinear
