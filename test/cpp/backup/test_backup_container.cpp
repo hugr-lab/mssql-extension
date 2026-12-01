@@ -757,6 +757,212 @@ int main() {
 			  "planted headers, a probe from a real header: the real block");
 	}
 
+	{
+		// Spec 097 D1, the review of PR 1 (finding 2): what a scan gets, at PassSearch::Find's level, from a chain
+		// planted with COMPRESSED fake blocks (0x21: any length, so four chained fake headers and a payload that
+		// decodes to a whole group take 130 bytes of a row). 401 stored groups name extents 1:1000 .. 1:1400; groups
+		// 192 .. 223 are an attacker's value (pages of their own extents, a stored block's bytes verbatim) whose every
+		// page body holds the plant: three 4-byte fake blocks, then one whose 6 bytes name the victim, 1:1350. The
+		// decoder stands in for MS_XPRESS / ZSTD: a 6-byte payload is a group of 8 pages of the extent it names, each
+		// body "FORGED" (the real blocks are stored: nothing else reaches it). The search's first probe lands inside
+		// the value (bisection: the middle of block 200), so the default (resync) answers with the forged group, which
+		// passes what a page read checks later (page ids, file); the walk (strict_layout) reads the real one. What the
+		// default reads here is the owner's accepted risk of D1 (review of #694), documented in backups.md.
+		constexpr uint32_t FIRST = 1000;
+		constexpr uint32_t GROUPS = 401;
+		constexpr uint32_t VALUE_FROM = 192;
+		constexpr uint32_t VALUE_TO = 224;
+		constexpr uint32_t VICTIM = 1350;
+		auto page_named = [](uint8_t *page, uint16_t file, uint32_t id, const char *body) {
+			page[0] = 1;
+			page[1] = 1;
+			std::memcpy(page + 32, &id, 4);
+			std::memcpy(page + 36, &file, 2);
+			std::memcpy(page + 96, body, std::strlen(body));
+		};
+		Bytes data = DataSet();
+		data.resize((data.size() + 65535) / 65536 * 65536, 0);
+		const size_t units_offset = data.size();
+		for (uint32_t g = 0; g < GROUPS; g++) {
+			Bytes group(65536, 0);
+			for (uint32_t u = 0; u < 8; u++) {
+				uint8_t *page = group.data() + u * 8192;
+				page_named(page, 1, (FIRST + g) * 8 + u, "REAL");
+				if (g < VALUE_FROM || g >= VALUE_TO) {
+					continue;
+				}
+				uint8_t *at = page + 104;
+				for (int k = 0; k < 3; k++, at += 32) {
+					at[0] = 0x21;  // compressed, 1 unit, a 4-byte payload
+					at[1] = 1;
+					at[2] = 4;
+				}
+				at[0] = 0x21;  // compressed, 128 units (one group), a 6-byte payload
+				at[1] = 128;
+				at[2] = 6;
+				const uint16_t file = 1;
+				const uint32_t extent = VICTIM;
+				std::memcpy(at + 28, &file, 2);
+				std::memcpy(at + 30, &extent, 4);
+			}
+			data.insert(data.end(), group.begin(), group.end());
+		}
+		BlockDecoder forger = [&](const uint8_t *in, size_t n, uint8_t *out, size_t m) {
+			if (n != 6 || m != 65536) {
+				throw FormatError("the toy decoder: not a forged group");
+			}
+			uint16_t file;
+			uint32_t extent;
+			std::memcpy(&file, in, 2);
+			std::memcpy(&extent, in + 2, 4);
+			std::memset(out, 0, m);
+			for (uint32_t u = 0; u < 8; u++) {
+				page_named(out + u * 8192, file, extent * 8 + u, "FORGED");
+			}
+		};
+		auto packed_value = Pack(data, 128, {});
+		MemoryAccess vf("forged.bak", packed_value.file.data(), packed_value.file.size());
+		const auto chain = WalkChain(vf, LocateFilemarks(vf, 4096));
+		size_t first_block = 0;
+		while (first_block < packed_value.block_logical.size() &&
+			   packed_value.block_logical[first_block] != units_offset) {
+			first_block++;
+		}
+		if (first_block + GROUPS != packed_value.block_physical.size()) {
+			Check(false, "forged compressed blocks: one stored block a group, where Pack put them");
+			return 1;
+		}
+		ExtentId victim;
+		victim.file = 1;
+		victim.extent = VICTIM;
+		auto names = [](const std::vector<uint8_t> &group, uint32_t extent, const char *body) {
+			bool all = true;
+			for (uint32_t u = 0; u < 8; u++) {
+				const uint8_t *page = group.data() + u * 8192;
+				uint32_t id;
+				std::memcpy(&id, page + 32, 4);
+				all = all && id == extent * 8 + u && std::memcmp(page + 96, body, std::strlen(body)) == 0;
+			}
+			return all;
+		};
+
+		// The default: the pass searched by resync, as PageIndex::FindIn and ReadPage use it.
+		PassSearch resync(std::unique_ptr<PassMedium>(
+			new ContainerPassMedium(vf, packed_value.block_physical[first_block], chain.end, chain.end, forger)));
+		uint64_t position = 0;
+		const bool found = resync.Find(victim, position);
+		const uint64_t value_begin = packed_value.block_physical[first_block + VALUE_FROM];
+		const uint64_t value_end = packed_value.block_physical[first_block + VALUE_TO];
+		std::vector<uint8_t> group;
+		if (found) {
+			static_cast<const ContainerPassMedium &>(resync.Medium()).DecodeGroup(position, group);
+		}
+		Check(found && position > value_begin && position < value_end && names(group, VICTIM, "FORGED"),
+			  "forged compressed blocks, resync (the default): the victim's group found inside the attacker's value, "
+			  "its pages forged under the victim's page ids (documented)");
+		const uint64_t reads = resync.Reads();
+		uint64_t again = 0;
+		Check(
+			resync.Find(victim, again) && again == position && resync.Reads() == reads,
+			"forged compressed blocks, resync: the forged sample kept, the next search answered with it, nothing read");
+
+		// strict_layout: the pass's groups read through the chain walked (SearchFor's FilePassMedium, galloping).
+		ContainerStream walked(vf, chain, forger);
+		PassSearch strict(std::unique_ptr<PassMedium>(new FilePassMedium(walked, units_offset, GROUPS)),
+						  PassSearch::Strategy::Gallop);
+		uint64_t index = 0;
+		const bool found_strict = strict.Find(victim, index);
+		std::vector<uint8_t> real_group(65536);
+		if (found_strict) {
+			walked.ReadAt(units_offset + index * 65536, real_group.data(), real_group.size());
+		}
+		Check(found_strict && index == VICTIM - FIRST && names(real_group, VICTIM, "REAL"),
+			  "forged compressed blocks, strict_layout (the chain walked): the victim's real group, the plant read as "
+			  "row bytes");
+	}
+
+	{
+		// Spec 097 (owner, 2026-12-01): under strict_layout (PageIndexOptions::verify_checksums) every page read
+		// through a container is checked against its checksum when its header says it has one (m_flagBits 0x0200). Two
+		// extent groups of file 1, pages 8 .. 23 with a checksum each, but for page 11 (PAGE_VERIFY NONE: no flag) and
+		// page 12 (TORN_PAGE_DETECTION's 0x0100); page 17's body damaged after its checksum was taken. Its read is the
+		// backup's error, named; the other pages read. Unchecked (the default) and in a plain family (the server's
+		// bytes verbatim, read as the default reads them), page 17 reads too.
+		Bytes mqda(2, 0);  // the MQDA stream's lead-in
+		for (uint32_t u = 0; u < 16; u++) {
+			Bytes page(8192, 0);
+			const uint32_t id = 8 + u;
+			const uint16_t file = 1;
+			page[0] = 1;
+			page[1] = 1;
+			std::memcpy(page.data() + 32, &id, 4);
+			std::memcpy(page.data() + 36, &file, 2);
+			for (size_t i = 96; i < page.size(); i++) {
+				page[i] = static_cast<uint8_t>(i * 7 + u);
+			}
+			if (id == 12) {
+				page[5] |= 0x01;  // torn-page bits, no checksum
+			} else if (id != 11) {
+				page[5] |= 0x02;
+				const uint32_t sum = PageChecksum(page.data());
+				std::memcpy(page.data() + 60, &sum, 4);
+			}
+			if (id == 17) {
+				page[200] ^= 0xFF;
+			}
+			mqda.insert(mqda.end(), page.begin(), page.end());
+		}
+		Options o;
+		o.align_blocks = true;
+		o.mqda_content = mqda;
+		const Bytes image = BuildImage(o);
+		MemoryAccess image_file("checksums_plain.bak", image.data(), image.size());
+		const auto image_layout = WalkMtf(image_file);
+		const Bytes data_set(image.begin() + image_layout.Find("SSET")->offset,
+							 image.begin() + image_layout.Find("MSLS")->end);
+		auto packed_pages = Pack(data_set, 16, {});
+		MemoryAccess pf("checksums.bak", packed_pages.file.data(), packed_pages.file.size());
+		const auto chain = WalkChain(pf, LocateFilemarks(pf, 4096));
+		ContainerStream stream(pf, chain, BlockDecoder());
+		const auto layout = WalkMtfDataSet(stream, 4096);
+		std::vector<SeekEntry> no_seek;
+		ContainerFamily container;
+		container.file = &pf;
+		container.stream = &stream;
+		container.seek = &no_seek;
+		container.chain_end = chain.end;
+		FamilyStream family;
+		family.stream = &stream;
+		family.layout = &layout;
+		family.container = &container;
+		PageIndexOptions strict;
+		strict.verify_checksums = true;
+		const PageIndex checked = BuildPageIndex({family}, strict);
+		const PageIndex unchecked = BuildPageIndex({family}, PageIndexOptions());
+		std::vector<uint8_t> out;
+		bool rest = true;
+		for (uint32_t id = 8; id < 24; id++) {
+			if (id != 17) {
+				rest = rest && checked.ReadPage(1, id, out, true) && out[200] == static_cast<uint8_t>(200 * 7 + id - 8);
+			}
+		}
+		Check(rest,
+			  "page checksums under strict_layout: every page that verifies, and pages 11 (no checksum) and 12 "
+			  "(torn-page bits), read through the container");
+		const std::string refused = ErrorOf([&]() { checked.ReadPage(1, 17, out, true); });
+		Check(refused.find("page 1:17 does not verify against its checksum") != std::string::npos &&
+				  refused.find("checksums.bak") != std::string::npos,
+			  "page checksums under strict_layout: the damaged page 1:17 refused by name (" + refused + ")");
+		Check(unchecked.ReadPage(1, 17, out, true) && out[200] == static_cast<uint8_t>((200 * 7 + 9) ^ 0xFF),
+			  "page checksums, unchecked (the default): the damaged page read as it is");
+		FamilyStream plain;
+		plain.stream = &image_file;
+		plain.layout = &image_layout;
+		const PageIndex plain_checked = BuildPageIndex({plain}, strict);
+		Check(plain_checked.ReadPage(1, 17, out, true),
+			  "page checksums under strict_layout, a plain family: the damaged page read as the default reads it");
+	}
+
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;
 }

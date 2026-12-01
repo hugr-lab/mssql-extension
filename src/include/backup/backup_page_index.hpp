@@ -328,6 +328,10 @@ struct PageIndexOptions {
 	//! DEK when known before the build (its data files' SFIN, D10), is the index's from the start.
 	bool encrypted_pages = false;
 	std::shared_ptr<const ContentKey> page_key;
+	//! Spec 097 (owner, 2026-12-01): every page ReadPage takes from a container's data set (a compressed or
+	//! encrypted backup's) is checked against its checksum when its header says it has one, a mismatch the backup's
+	//! error, named (no fallback). Set under strict_layout, the importer's mode; a plain family's pages are not.
+	bool verify_checksums = false;
 };
 
 //! One pass of the index: mapped (ranked or by headers) or searched.
@@ -450,7 +454,12 @@ private:
 	//! its header then the server's for a page in clear (E4c). A PageVerifyError names (`file`:`id`), the page
 	//! asked for, not the header's claim in the bytes that failed.
 	void DecryptPage(std::vector<uint8_t> &page, uint16_t file, uint32_t id) const;
+	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for), read from family `family`, checked against
+	//! its checksum when it is a page that says it has one (not a pad); a FormatError naming it when it does not
+	//! verify.
+	void VerifyChecksum(const std::vector<uint8_t> &page, uint16_t file, uint32_t id, uint32_t family) const;
 	std::shared_ptr<const ContentKey> page_key_;
+	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;
 };
 
