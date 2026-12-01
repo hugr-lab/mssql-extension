@@ -372,7 +372,11 @@ task that read it, no cache):
   checked to name the extent, only where that block is the extent's latest copy for sure -- the index's one
   family, no later pass carrying the extent (a header-mapped pass asked; a searched one declines). Anything else is
   searched as before.
-- **Pieces of 32 extents.** The scan's units are 256 pages (`UNIT_PAGES`), D8's piece: one search a piece.
+- **Pieces of 32 extents.** The scan's units are 256 pages (`UNIT_PAGES`), D8's piece: one search a piece --
+  shorter, an extent at least, where a partition has too few pages to give each of the scan's tasks one
+  (`UnitPagesOf`). A table of few in-row pages whose values lie off row is mostly its values' work: in one unit it
+  was read by one task, 2.4x slower (measured on a synthetic table of 50,000 `nvarchar(max)` values of 9 KB, about
+  200 in-row pages: MS_XPRESS under resync 0.26 s before, 0.64 s at a fixed 256, 0.22 s sized by the threads).
 - **The search's samples from a block's first bytes.** `ContainerPassMedium::GroupOf` takes a block's extent from
   its first page's header, its first 40 bytes decoded (`XpressHuffmanDecodePrefix`: the stream decoded no further,
   a match past the prefix cut), the block decoded whole only when its first unit names no extent. MS_XPRESS only:
@@ -392,6 +396,12 @@ task that read it, no cache):
   | plain | 0.017 -> 0.017 s | 0.018 s | 0.122 -> 0.126 s | 0.126 s |
 
   Resync now reads a large table as fast as the walk and a small one faster; strict and plain are unchanged.
+
+  Over R2 (t1m, 16 threads, one run, `bench_097.py`; walk = strict): the scan is bound by its GETs, not its
+  decoding. MS_XPRESS resync 8.25 -> 8.23 s (26 MB, 13 GETs, 1.6 in flight on average); encrypted stored resync
+  19.3 -> 16.2 s (76 MB, 38 GETs, 3.8 in flight); the walk 46 / 39 s and 180 / 175 s (150 / 694 MB). Neighbouring
+  pieces lie in one 2 MB block of DuckDB's remote cache, so the tasks wait on one GET at a time: task 4's next part
+  reads ahead along the plan (the blocks of the pieces after a task's, fetched on DuckDB's ASYNC pool).
 
   Left for the rest of task 4: the probes batched on DuckDB's ASYNC pool for a remote file (measured on R2), and
   values stored off row by tree levels per chunk.
