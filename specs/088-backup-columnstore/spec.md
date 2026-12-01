@@ -586,9 +586,17 @@ Costs follow E5§7, without its NCCI share.
    twin both ways, the locators, an attached backup's `cs_bk.dbo.cs_basic`; `test_backup_cs_rows` reads through the
    scan on DuckDB's tasks and on one.
 
-   Left for 7b / 7c: the `syscs*` metadata read once as an `OpenedBackup` stage (7a reads it at each scan's init), the
-   leaf map with file addresses and a segment read a window at a time, dictionaries in buffer-managed blocks; rowgroup
-   elimination with filter pushdown, measured.
+   Left for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
+   - the `syscs*` metadata read once per opened backup, a cached stage (7a reads it at each scan's init);
+   - a unit's segments and dictionaries mapped by tree levels, one batch a level, their leaf maps kept in the opened
+     backup's cache;
+   - a segment's head read at the unit's open; its words or VLD pages through a window per column, its current
+     decoded block (an ARCHIVE value's current MS-XCA frame, by a frame index), each block decoded once, every
+     column's next blocks a chunk needs one batch;
+   - a global dictionary decoded once per statement, shared by the tasks, in buffer-managed blocks pinned by the
+     vectors that reference it;
+   - (max) values off row batched per chunk;
+   - 7c: rowgroup elimination with filter pushdown, measured.
 
 8. Oracle matrix (E5's scripts) and the five fuzz harnesses — 6 d
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
