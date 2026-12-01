@@ -24,4 +24,18 @@ if(MSSQL_TEST_SPATIAL)
         APPLY_PATCHES
     )
     duckdb_extension_statically_link(spatial)
+    # spatial returns a unique_ptr<Derived> as a unique_ptr<Base> by an implicit move that GCC before 13 makes only
+    # under C++20 (P1825; measured: GCC 11 and 12 refuse it under C++17, 13 takes it, clang does): there its targets
+    # alone build as C++20 -- the CI build job's GCC 11.4 --, everything else as DuckDB's C++17. They are created
+    # after this file, so the property is set at the end of the top directory's configure.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
+        function(mssql_spatial_cxx20)
+            foreach(target spatial_extension spatial_loadable_extension)
+                if(TARGET ${target})
+                    set_target_properties(${target} PROPERTIES CXX_STANDARD 20)
+                endif()
+            endforeach()
+        endfunction()
+        cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL mssql_spatial_cxx20)
+    endif()
 endif()
