@@ -6,8 +6,10 @@
 
 #include <clocale>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -292,7 +294,13 @@ int main() {
 			return b;
 		};
 		if (!comma) {
-			std::cout << "  skip no comma-decimal locale installed" << std::endl;
+			// CI installs one and sets the variable (review of #693): a skip there is a failure, not a line of output.
+			const char *required = std::getenv("MSSQL_TEST_REQUIRE_COMMA_LOCALE");
+			if (required && *required) {
+				Check(false, "no comma-decimal locale installed, and MSSQL_TEST_REQUIRE_COMMA_LOCALE asks for one");
+			} else {
+				std::cout << "  skip no comma-decimal locale installed" << std::endl;
+			}
 		} else {
 			Check(Render(Element(Double(1.5))) == "<a>1.5</a>" && Render(Element(Double(1e300))) == "<a>1.0E300</a>" &&
 					  Render(Element(Double(1.23456789012345E-5))) == "<a>0.0000123456789012345</a>",
@@ -300,6 +308,36 @@ int main() {
 					  Render(Element(Double(1e300))));
 			setlocale(LC_NUMERIC, "C");
 		}
+	}
+
+	std::cout << "[10] review of #693: a non-finite xs:double / xs:float as the server writes it" << std::endl;
+	{
+		// Measured on 2022: typed xml takes INF and -INF for both and writes them so; NaN it refuses (6926).
+		auto Double = [](double v) {
+			Bytes b{0x04};
+			uint64_t bits;
+			std::memcpy(&bits, &v, 8);
+			for (int i = 0; i < 8; i++) {
+				b.push_back(static_cast<uint8_t>(bits >> (8 * i)));
+			}
+			return b;
+		};
+		auto Float = [](float v) {
+			Bytes b{0x03};
+			uint32_t bits;
+			std::memcpy(&bits, &v, 4);
+			for (int i = 0; i < 4; i++) {
+				b.push_back(static_cast<uint8_t>(bits >> (8 * i)));
+			}
+			return b;
+		};
+		const double inf = std::numeric_limits<double>::infinity();
+		Check(Render(Element(Double(inf))) == "<a>INF</a>", Render(Element(Double(inf))));
+		Check(Render(Element(Double(-inf))) == "<a>-INF</a>", Render(Element(Double(-inf))));
+		Check(Render(Element(Float(static_cast<float>(inf)))) == "<a>INF</a>",
+			  Render(Element(Float(static_cast<float>(inf)))));
+		Check(Render(Element(Float(static_cast<float>(-inf)))) == "<a>-INF</a>",
+			  Render(Element(Float(static_cast<float>(-inf)))));
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << std::endl;

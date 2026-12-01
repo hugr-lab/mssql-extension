@@ -834,6 +834,15 @@ jobs:
           fi
           echo "OK: no gssapi/krb5 in DT_NEEDED — extension loads without the Kerberos runtime installed."
 
+      # test_binxml's [9] renders a double under a comma-decimal locale; the Linux runner has none, and the test's
+      # skip printed only into build/test/*.out (review of #693). One is generated here, and the variable makes a
+      # skip a failure. The macOS runner carries de_DE.
+      - name: A comma-decimal locale for test_binxml (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y locales
+          sudo locale-gen de_DE.UTF-8
+
       # The SAME list `make test-cpp` runs locally — STANDALONE_TEST_SOURCES —
       # rather than a hand-enumerated subset (job 1217). The lightweight "C++
       # Unit Tests" job earlier in this workflow compiles a handful of
@@ -843,6 +852,8 @@ jobs:
       # step existed. `test-cpp-run` skips the `release` prerequisite because the
       # archives were just built above.
       - name: Standalone C++ unit tests (make test-cpp-run)
+        env:
+          MSSQL_TEST_REQUIRE_COMMA_LOCALE: "1"
         run: |
           # The Makefile `include`s extension-ci-tools/makefiles/…, and this
           # workflow only checks out the `duckdb` submodule — so `make` cannot

@@ -321,6 +321,8 @@ std::string CNumber(const char *buf) {
 //! The range is decided on the value rounded to the type's digits (measured: a float 1e-6, 9.99999997e-7 held, is
 //! 0.000001): the exponent %e writes, its mantissa normalised. Independent of the process's locale (review of #693).
 std::string FloatText(double x, int digits) {
+	// Measured on 2022 (review of #693): typed xml takes INF and -INF for xs:double and xs:float and writes them so;
+	// NaN it refuses (6926), so a stored one is not the server's. Both before %e, which writes inf / nan unlike these.
 	if (std::isinf(x)) {
 		return x > 0 ? "INF" : "-INF";
 	}
