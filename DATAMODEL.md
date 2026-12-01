@@ -1727,10 +1727,11 @@ flowchart LR
 - **How a column is read** (`ReadingOf`, PR 2d): never refused for its type (owner, 2026-11-11). A type
   the reader converts takes D6's DuckDB type -- every collation, the double-byte code pages included,
   through spec 091's kernels on the client --, the CLR system types and `sql_variant` the TDS path's
-  kernels (spec 093 T8a / T8b, `backup_type_forms`); one whose conversion is still to come (`xml`, a user
-  CLR type, a type the reader does not know) is its stored bytes, a `BLOB` (a `vector` is `FLOAT[n]`, spec 093 T8d); a `json` column
+  kernels (spec 093 T8a / T8b, `backup_type_forms`); one whose conversion is still to come (a user CLR type,
+  a type the reader does not know) is its stored bytes, a `BLOB` (a `vector` is `FLOAT[n]`, spec 093 T8d); a `json` column
   (SQL Server 2025) is decoded from its stored binary form by the codec's Json kernel (spec 086 PR 6:
-  `JSON`, or a `VARIANT` under `json_as 'variant'`).
+  `JSON`, or a `VARIANT` under `json_as 'variant'`); an `xml` column, typed or not, is rendered from its stored
+  MS-BINXML form to the server's text by the codec's Xml kernel (spec 086 PR 4, `codec/xml`: a `VARCHAR`).
   Not readable, named: a computed column not persisted (no stored value), a column set (computed from
   the sparse columns, not stored). The scan registers the columns that are not readable as virtual columns, so
   `SELECT *` leaves them out and naming one is refused with its reason. A sparse column is read from the record's sparse vector (spec 086 PR 3,

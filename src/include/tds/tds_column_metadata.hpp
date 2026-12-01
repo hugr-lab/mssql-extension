@@ -64,6 +64,9 @@ struct ColumnMetadata {
 	// server sends a json column as varchar(max) text, JSONSUPPORT granted or not (J1). Set by the backup
 	// reader only, on a BIGVARBINARY PLP column whose target is JSON or VARIANT.
 	bool json_disk_form = false;
+	//! Spec 086 PR 4: an xml column's stored MS-BINXML form (a backup's record), decoded by the Xml kernel into the
+	//! server's text.
+	bool xml_disk_form = false;
 
 	//! COLMETADATA's UserType (4 bytes), kept since spec 093 T3: VECTOR_USER_TYPE marks a vector column
 	//! in every form it streams, the JSON text included (measured V1).

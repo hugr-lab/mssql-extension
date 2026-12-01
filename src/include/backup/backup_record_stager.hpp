@@ -29,6 +29,7 @@
 #include "codec/staging/column_ops.hpp"
 #include "codec/staging/column_staging.hpp"
 #include "codec/variant/variant_codec.hpp"
+#include "codec/xml/xml_codec.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "tds/tds_column_metadata.hpp"
 
@@ -207,9 +208,12 @@ public:
 		idx_t out_of_range = 0;
 		//! Spec 086 PR 6: json values whose stored bytes are no json document, read as NULL.
 		codec::json::JsonColumnNotes json;
+		//! Spec 086 PR 4: xml values whose stored bytes are no MS-BINXML the reader takes, read as NULL.
+		codec::xml::XmlColumnNotes xml;
 		//! Values the column's kernel read as NULL, its rows read.
 		idx_t Unreadable() const {
-			return spatial.malformed + hierarchyid.malformed + variant.malformed + vector.malformed + json.malformed;
+			return spatial.malformed + hierarchyid.malformed + variant.malformed + vector.malformed + json.malformed +
+				   xml.malformed;
 		}
 	};
 	std::vector<TypeNote> TypeNotes() const;
@@ -239,6 +243,10 @@ private:
 		//! kernel's notes across chunks.
 		bool json = false;
 		codec::json::JsonColumnNotes json_notes;
+		//! Spec 086 PR 4: an xml column (its stored MS-BINXML form, decoded by the codec's Xml kernel), and the
+		//! kernel's notes across chunks.
+		bool xml = false;
+		codec::xml::XmlColumnNotes xml_notes;
 	};
 
 	//! The constructor's steps: a projected column resolved to its staging (its arm chosen by ArmOf and

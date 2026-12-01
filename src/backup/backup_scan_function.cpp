@@ -1262,6 +1262,13 @@ void TypeWarnings::Say(ClientContext &context, const char *function, const std::
 							   "(the first: %s), read as NULL, their rows read",
 							   function, n.name.c_str(), n.json.first_malformed.c_str());
 		}
+		// Spec 086 PR 4: an xml value whose stored bytes are no MS-BINXML the reader takes, NULL.
+		if (n.xml.malformed > 0 && said_.insert(n.name + "|xml").second) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: column %s (xml) holds values whose stored bytes cannot be read as binary XML "
+							   "(the first: %s), read as NULL, their rows read",
+							   function, n.name.c_str(), n.xml.first_malformed.c_str());
+		}
 		// Spec 093 T8c: a datetime2(7) outside TIMESTAMP_NS's range, NULL, as TYPE mssql says it (D8).
 		if (n.out_of_range > 0 && said_.insert(n.name + "|datetime2").second) {
 			DUCKDB_LOG_WARNING(context,
