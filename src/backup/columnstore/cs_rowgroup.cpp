@@ -153,7 +153,8 @@ uint64_t RowgroupReader::StoredBytes(const ColumnstorePartition &partition, cons
 
 RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 							   const ColumnstorePartition &p, const Rowgroup &g, std::vector<int32_t> column_ids,
-							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap, BlobPageFetch fetch)
+							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap, BlobPageFetch fetch,
+							   BlobReadRunner run)
 	: store_(store),
 	  fetch_(fetch ? std::move(fetch) : StorePageFetch(store)),
 	  table_(table),
@@ -181,6 +182,71 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 								", past its " + std::to_string(rows_) + " rows (ignored)");
 	}
 	const std::map<int32_t, int32_t> hbcolid = HbColIds(tables, table_.object_id, p.columnstore);
+	// Spec 088 task 7b: the projected columns' blobs -- each segment and its dictionaries -- read side by side first
+	// (`run`), each read whole as it would be one after another; decoded below, in column order, from what was read.
+	// A blob whose read failed is read again below, where its error is raised as it is (a pending page, a changed
+	// file: the scan's policy). Measured: a rowgroup's 5 columns read one after another were its task's time over a
+	// lab link of 20-100 ms.
+	struct Prefetched {
+		std::string data_ptr;
+		int64_t size = 0;
+		uint32_t version = 0;
+		std::string what;
+		std::string bytes;
+		bool done = false;
+	};
+	std::vector<Prefetched> prefetched;
+	if (run) {
+		for (size_t i = 0; i < column_ids_.size(); i++) {
+			const CatalogColumn *col = nullptr;
+			for (const auto &x : table_.columns) {
+				col = x.column_id == column_ids_[i] ? &x : col;
+			}
+			auto h = hbcolid.find(column_ids_[i]);
+			const Segment *s = col && h != hbcolid.end() ? p.FindSegment(g.id, h->second) : nullptr;
+			if (!s || s->row_count != g.row_count) {
+				continue;
+			}
+			const std::string what = where + " column " + col->name;
+			prefetched.push_back(Prefetched{s->data_ptr, s->on_disk_size, s->version, what});
+			for (int32_t id : {s->primary_dictionary, s->secondary_dictionary}) {
+				const Dictionary *d = id >= 0 ? p.FindDictionary(s->hbcolid, id) : nullptr;
+				if (d) {
+					prefetched.push_back(Prefetched{d->data_ptr, d->on_disk_size, d->version,
+													what + " dictionary " + std::to_string(id)});
+				}
+			}
+		}
+		if (prefetched.size() > 1) {
+			std::vector<std::function<void(const BlobPageFetch &)>> jobs;
+			const uint64_t lob_unit = p.lob_unit;
+			for (auto &w : prefetched) {
+				Prefetched *want = &w;
+				jobs.push_back([want, lob_unit](const BlobPageFetch &job_fetch) {
+					try {
+						want->bytes =
+							ReadUnwrapped(job_fetch, lob_unit, want->data_ptr, want->size, want->version, want->what);
+						want->done = true;
+					} catch (std::exception &) {
+						want->bytes.clear();  // read again below, its error raised there as it is
+					}
+				});
+			}
+			run(jobs);
+		} else {
+			prefetched.clear();	 // one blob: nothing to read side by side
+		}
+	}
+	// A blob read side by side (moved out: each is taken once), else read now.
+	auto read_blob = [&](const std::string &data_ptr, int64_t size, uint32_t version, const std::string &what) {
+		for (auto &w : prefetched) {
+			if (w.done && w.data_ptr == data_ptr) {
+				w.done = false;
+				return std::move(w.bytes);
+			}
+		}
+		return ReadUnwrapped(fetch_, p.lob_unit, data_ptr, size, version, what);
+	};
 	std::vector<int32_t> staged_ids;
 	for (size_t i = 0; i < column_ids_.size(); i++) {
 		const CatalogColumn *col = nullptr;
@@ -203,15 +269,15 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 			k.max_column = col->max_length == -1 || IsJsonColumn(*col);
 			const RecordForm form = RecordForm::Of(col->system_type_id, col->precision, col->scale);
 			try {
-				k.segment = ReadUnwrapped(fetch_, p.lob_unit, s->data_ptr, s->on_disk_size, s->version, k.what);
+				k.segment = read_blob(s->data_ptr, s->on_disk_size, s->version, k.what);
 				blobs_read++;
 				held_bytes_ += k.segment.size();
 				const uint8_t *bytes = reinterpret_cast<const uint8_t *>(k.segment.data());
 				auto dictionary_blob = [&](int32_t id, std::string &blob) -> const Dictionary * {
 					const Dictionary *d = id >= 0 ? p.FindDictionary(s->hbcolid, id) : nullptr;
 					if (d) {
-						blob = ReadUnwrapped(fetch_, p.lob_unit, d->data_ptr, d->on_disk_size, d->version,
-											 k.what + " dictionary " + std::to_string(id));
+						blob = read_blob(d->data_ptr, d->on_disk_size, d->version,
+										 k.what + " dictionary " + std::to_string(id));
 						blobs_read++;
 						held_bytes_ += blob.size();	 // the dictionary keeps its entries, about as many bytes
 					}

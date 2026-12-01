@@ -70,6 +70,10 @@ struct RowgroupNote {
 	std::string text;
 };
 
+//! Runs every job, side by side, each with a page source of its own, and returns when all are done (the scan's:
+//! DuckDB's ASYNC pool, each job's thread bound to the statement's files). A job keeps its own errors.
+typedef std::function<void(std::vector<std::function<void(const BlobPageFetch &)>> &jobs)> BlobReadRunner;
+
 class RowgroupReader {
 public:
 	//! COMPRESSED rowgroup `rowgroup` of `partition` (a partition of `table`'s columnstore, its segments and
@@ -77,10 +81,11 @@ public:
 	//! `forms` reads them (the rowstore's types: ReadingOf); `bitmap` its partition's (null: none). Its projected
 	//! columns' blobs are read here.
 	//! `fetch` (spec 088 task 7b) its blobs' pages: the scan's, each extent read once a chunk; null: the store's.
+	//! `run` (7b) its projected columns' blobs read side by side before they are decoded; null: one after another.
 	RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 				   const ColumnstorePartition &partition, const Rowgroup &rowgroup, std::vector<int32_t> column_ids,
 				   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap,
-				   BlobPageFetch fetch = BlobPageFetch());
+				   BlobPageFetch fetch = BlobPageFetch(), BlobReadRunner run = BlobReadRunner());
 	~RowgroupReader();
 
 	const vector<LogicalType> &Types() const {

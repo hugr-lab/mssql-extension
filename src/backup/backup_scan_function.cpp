@@ -20,6 +20,8 @@
 #include "backup/backup_scan_function.hpp"
 #include "backup/backup_iam.hpp"
 #include "backup/backup_scan_internal.hpp"
+#include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/callback_async_task.hpp"
 
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
@@ -1641,9 +1643,32 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 																	 const std::string &name) {
 					ReadThroughExtents(store, *extents, at, out, name.c_str());
 				};
+				// Its columns' blobs read side by side on DuckDB's ASYNC pool (7b): each job's thread bound to the
+				// statement's files, each with extents of its own (two: a blob's pages follow one another).
+				ClientContext *ctx = &context;
+				const FileBinding *binding = &data.catalog->Binding();
+				columnstore::BlobReadRunner run =
+					[ctx, binding, &store](std::vector<std::function<void(const columnstore::BlobPageFetch &)>> &jobs) {
+						vector<unique_ptr<AsyncTask>> tasks;
+						for (auto &job : jobs) {
+							auto *one = &job;
+							tasks.push_back(make_uniq<CallbackAsyncTask>([one, binding, &store]() {
+								BindFiles bound(*binding);
+								auto own = std::make_shared<ScanLocalState::OffRowExtents>();
+								own->count = 2;
+								columnstore::BlobPageFetch job_fetch = [&store, own](const PagePointer &at, Page &out,
+																					 const std::string &name) {
+									ReadThroughExtents(store, *own, at, out, name.c_str());
+								};
+								(*one)(job_fetch);
+							}));
+						}
+						auto result = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
+						result.ExecuteTasksSynchronously(*ctx);
+					};
 				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
 																	 *data.entry, ip, g, global.staged, data.Forms(),
-																	 local.bitmap, std::move(fetch)));
+																	 local.bitmap, std::move(fetch), std::move(run)));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).
