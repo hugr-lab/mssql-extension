@@ -17,6 +17,8 @@ shift 2
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work="${root}/build/extension_configuration"
 
+# duckdb's merge_vcpkg_deps.py writes into this directory and does not create it (extension-ci-tools' Makefile does).
+mkdir -p "${root}/duckdb/build/extension_configuration"
 cmake -DEXTENSION_CONFIG_BUILD=TRUE -DVCPKG_BUILD=1 -DDUCKDB_EXTENSION_CONFIGS="${configs}" "$@" \
 	-DCMAKE_BUILD_TYPE=Debug -S "${root}/duckdb" -B "${work}"
 cmake --build "${work}"
