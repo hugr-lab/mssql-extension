@@ -72,6 +72,26 @@ const Dictionary *ColumnstorePartition::FindDictionary(int32_t hbcolid, int32_t 
 	return nullptr;
 }
 
+size_t ColumnstoreMetadata::MemoryBytes() const {
+	size_t bytes = sizeof(*this);
+	for (const auto &r : rowgroups_) {
+		bytes += 64 + r.second.capacity() * sizeof(Rowgroup);
+	}
+	for (const auto &s : segments_) {
+		bytes += 64 + s.second.capacity() * sizeof(Segment);
+		for (const auto &x : s.second) {
+			bytes += x.data_ptr.capacity() > 15 ? x.data_ptr.capacity() : 0;
+		}
+	}
+	for (const auto &d : dictionaries_) {
+		bytes += 64 + d.second.capacity() * sizeof(Dictionary);
+		for (const auto &x : d.second) {
+			bytes += x.data_ptr.capacity() > 15 ? x.data_ptr.capacity() : 0;
+		}
+	}
+	return bytes;
+}
+
 ColumnstoreMetadata ColumnstoreMetadata::Read(const PageStore &store, const BootstrapTables &tables, bool segments) {
 	ColumnstoreMetadata m;
 	{

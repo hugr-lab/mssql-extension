@@ -688,13 +688,13 @@ uint64_t VirtualRowBytes(const ScanGlobalState &global) {
 //! units of pages; TOMBSTONE and INVISIBLE ones skipped (their rows are in the rowgroups that replaced them).
 void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
 	BindFiles bound(data.catalog->Binding());
-	const PageStore &store = *data.catalog->pages->store;
 	const BootstrapTables &tables = *data.catalog->tables;
 	const std::string name = data.schema + "." + data.table;
 	try {
-		const columnstore::ColumnstoreMetadata metadata = columnstore::ColumnstoreMetadata::Read(store, tables, true);
+		// Read once an opened backup, and kept (spec 088 task 7b; its memory reserved with DuckDB).
+		const auto metadata = StatementColumnstore(context, data.catalog->opened);
 		global.columnstore_index.reset(
-			new columnstore::ColumnstoreIndex(metadata.IndexOf(tables, data.entry->object_id, name)));
+			new columnstore::ColumnstoreIndex(metadata->IndexOf(tables, data.entry->object_id, name)));
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s: its columnstore metadata: %s", data.function.c_str(), name, e.what());
 	}
