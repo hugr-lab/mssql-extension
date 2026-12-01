@@ -19,7 +19,8 @@ fn cases() -> impl Gen<Value = Case> {
     (|g: &mut Source| case(g)).with_shrink(shrink_case)
 }
 
-const VARIANTS: [(&str, &str); 4] = [("l", "l."), ("a", "a.dbo."), ("b", "b.dbo."), ("o", "o.dbo.")];
+/// `n`: the catalog scan with its filter constants as literals (`mssql_scan_parameterize_filters = false`).
+const VARIANTS: [(&str, &str); 5] = [("l", "l."), ("a", "a.dbo."), ("b", "b.dbo."), ("o", "o.dbo."), ("n", "b.dbo.")];
 
 fn fail(sig: String, detail: String) -> ! {
     ephyra::signature(sig.clone());
@@ -49,9 +50,15 @@ fn check_case(c: &Case) {
     for q in &c.queries {
         plans.push(s.section(&format!("EXPLAIN {}", q.sql("a.dbo."))));
         let mut v = Vec::new();
-        for (_, prefix) in VARIANTS {
+        for (name, prefix) in VARIANTS {
             let sql = q.sql(prefix);
+            if name == "n" {
+                s.stmt("SET mssql_scan_parameterize_filters = false");
+            }
             v.push((s.section(&format!("DESCRIBE {sql}")), s.section(&sql)));
+            if name == "n" {
+                s.stmt("RESET mssql_scan_parameterize_filters");
+            }
         }
         idx.push(v);
     }
@@ -110,6 +117,9 @@ fn check_case(c: &Case) {
                     ":uuid"
                 } else if sql.contains("::BLOB") {
                     ":blob"
+                } else if sql.contains("LIKE") && c.tables.iter().any(|t| t.cols.iter().any(|c| c.ty == Ty::NChar)) {
+                    // #653: LIKE on nchar(n) matches the padded value (open on aac76d55)
+                    ":like_nchar"
                 } else {
                     ""
                 };

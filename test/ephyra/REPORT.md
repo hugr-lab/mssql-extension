@@ -96,3 +96,54 @@ Three more, each with a reproducer in `repro/` that fails on 6ddbcea5 and behave
    where the same sum as a result column works.
 
 No issue was found or filed for these three.
+
+## Update, 2026-12-01: rerun on main aac76d55, and a new property for spatial writes
+
+Build: `main` at aac76d55 (release), SQL Server 2022 container.
+
+Status of the earlier bugs: #635, #636 and #637 are fixed (their reproducers pass). The three of #653 --
+`char_padded_after_pushed_update`, `like_on_nchar_padding`, `smallmoney_sum_in_filter` -- still fail.
+
+New property `spatial` (`tests/spatial.rs`), for spec 093 T6 (#698, merged the same day): a generated
+geometry or geography (points, lines, polygons with holes, multi-types, nested collections, empties, Z / M)
+is written through DuckDB on six paths -- INSERT VALUES as statements, INSERT BULK a row at a time, INSERT
+BULK of one chunk, CTAS, an UPDATE pushed whole, an UPDATE through the VALUES join -- and the stored bytes
+are compared with what the server's own `STGeomFromText` stores for the same text; the bulk-written table is
+then read back and compared with the text written. Expectation: docs/type-mapping.md, "written as the bytes
+SQL Server stores", "Bytes equal the server's own".
+
+`qdiff` gained a variant with `mssql_scan_parameterize_filters = false`; `dmldiff` generates #636's shape again.
+
+### Found
+
+7. **A geography polygon across the antimeridian is written as the rest of the globe**
+   (`repro/geography_polygon_across_antimeridian.test`, fails on aac76d55). `POLYGON ((179 0, -179 0, -179 1,
+   179 1, 179 0))`, read from one table and inserted into another through DuckDB, is stored with its ring
+   reversed: area 5.1e14 m2 instead of 24 619 km2, valid, the larger-than-a-hemisphere flag clear, and it no
+   longer holds (180, 0.5). Statement and bulk paths alike. The user documentation says every polygon is
+   written as the smaller part of the sphere; specs/093 records the cause as a choice ("oriented by its
+   planar area, as GDAL does: documented"), but nothing a user reads mentions it. No issue exists for it;
+   none was filed.
+
+Minor, not failed: for a valid geography spanning more than a hemisphere (a long line, a wide polygon) the
+server writes version 2 with flag 0x20, the client version 1 without it. Every method tried agrees except
+`EnvelopeCenter()`. The docs name two byte exceptions; this is a third.
+
+Geometry: no difference from the server's bytes in about 1,900 cases beyond the documented valid-bit cases.
+
+### Runs
+
+| Property | Cases | Result |
+|---|---|---|
+| `spatial` | about 1,900 | finding 7; clean (700 cases) with it masked |
+| `qdiff` | 1,600 | #653 only |
+| `roundtrip` | 600 | clean |
+| `dmldiff` | 1,900 | #653 and model limits (NOTES.md) |
+
+### Limits
+
+- `spatial` does not cover COPY, a staged MERGE / `#stage`, `geometry_as 'wkb'` / `'native'`,
+  `spatial_validate`, SRIDs other than 0 / 4326, or `-0` and non-finite coordinates. Geography rings across
+  the antimeridian are not compared (finding 7), so another fault there would be hidden.
+- `qdiff` still pushes only 18 % of its queries whole.
+- Not covered: the backup reader, sql_variant / vector / hierarchyid reads.

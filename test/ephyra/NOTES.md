@@ -100,3 +100,83 @@ Runs (shrink steps capped, `EPHYRA_SHRINK_MAX_STEPS=300`): qdiff 1500, roundtrip
   to TIMESTAMP_NS depends on the plan; a local table errors too. Masked.
 - A 500-case qdiff run spun for 25 hours inside ephyra's runner with no property call (CPU-bound, during
   shrinking). Not reproduced; runs since cap the shrink steps.
+
+## 2026-12-01: rerun on main aac76d55; property 5 (spatial writes)
+
+5. **spatial** (`tests/spatial.rs`) — a GEOMETRY written through DuckDB into a `geometry` / `geography` column
+   is stored as the bytes the server's own `STGeomFromText` stores for the same text, on six write paths
+   (INSERT VALUES as statements, INSERT BULK a row at a time, INSERT BULK of one chunk, CTAS, UPDATE pushed
+   whole, UPDATE through the VALUES join), and the bulk-written table reads back as the text written.
+   Source: docs/type-mapping.md, "Writing geometry / geography (spec 093 T6)": "written as the bytes SQL
+   Server stores, MS-SSCLRT, built on the client", "Bytes equal the server's own (`STGeomFromWKB`) for every
+   value of the G1 corpus a `GEOMETRY` holds, but two". Documented and not failed: the valid bit set where
+   the server clears it (a line's rule "is not reproduced", a polygon "anything else is marked valid"); an
+   invalid geography "the server writes in version 2"; a geography polygon is "the smaller part of the
+   sphere" (the reference is reoriented when its EnvelopeAngle is past 90).
+   A write refused where the server reads the text, and a value stored where the server refuses the text,
+   are failures to triage.
+
+qdiff has a fifth variant `n`: the catalog scan with `mssql_scan_parameterize_filters = false`
+(CLAUDE.md: "`false` restores literals" — the same rows either way).
+dmldiff generates a boolean expression into a bit column of a MERGE again (#636 fixed in 8ca12f7b).
+
+Build: main aac76d55 (release, DuckDB v2.0.0-dev1 label, extension 0.3.0), SQL Server 2022 container.
+
+Reproducers on aac76d55: `merge_set_bit_boolean_expression` (#636), `filter_two_collations` (#635),
+`order_pushdown_duplicate_key` (#637) pass. `char_padded_after_pushed_update`, `like_on_nchar_padding`,
+`smallmoney_sum_in_filter` (all #653, open) still fail. #653 is masked in dmldiff (no `char(5)` / `nchar(5)`
+target columns) and has its own signature in qdiff (`rows:<variant>:like_nchar`).
+
+### Triage, spatial
+
+- First run: 13 signatures in 60 cases. **Test bugs**, all of them but one:
+  `SET mssql_insert_bcp_threshold = 0` is refused (minimum 1), so the "bulk" path was the statement path
+  (now threshold 1 and a NULL row riding along); CTAS creates `geometry`, compared with a geography reference
+  (not compared for geography now); the reference turned every wide geography with `ReorientObject()`, which
+  also drops Z / M and turns lines (now `dbo.eph_pick`: per polygon, the rings as written or reversed, by
+  `STArea()` against half the globe -- `EnvelopeAngle() > 90` was wrong for a thin triangle 179 degrees wide).
+- **FINDING 7** `spatial:*:bytes:geog:polygon` (hand-reproduced, `repro/geography_polygon_across_antimeridian.test`):
+  a geography polygon whose ring crosses the antimeridian is written with the ring reversed: the whole globe
+  but the polygon (area 5.1e14 m2 for a 2 x 1 degree polygon), valid, flag 0x20 clear. Statement and bulk
+  paths alike; a value read from the server and written back is turned too. The user documentation says
+  "every polygon is written as the smaller part of the sphere"; specs/093 knows the cause ("A ring across the
+  antimeridian is oriented by its planar area, as GDAL does: documented") but no user document mentions it.
+  Whether it is a bug or a limit to document is the maintainers' call; the stored value is wrong either way.
+  Masked in the property (`crosses_antimeridian`: neighbours more than 180 degrees of longitude apart).
+- `spatial:*:bytes:geog:line` / `:polygon` with the reference in version 2 and flag 0x20: **minor, undocumented
+  exception**. For a valid geography spanning more than a hemisphere (LINESTRING (10 10, 10 45, 170 10); a
+  polygon of 16 % of the globe) the server writes version 2 with 0x20 set, the client version 1 without.
+  STEquals is true, area / length / distance / STContains / STBuffer agree; `EnvelopeCenter()` answers
+  POINT (0 90) for the server's bytes and the real centre for the client's. The docs list two byte exceptions;
+  this is a third. Not failed.
+- `spatial:gs:bytes:multiline` `MULTILINESTRING ZM (EMPTY)`: a value with no point and a Z / M tag is stored
+  with the Z / M flags set (0x07), where the server's text for it gives 0x04. Not judged (the server's WKT
+  cannot say "ZM" without a point); not generated.
+- `LINESTRING (2 89)`: the server refuses the text (24117), the client stores it marked invalid: **intended**
+  (docs: a line with fewer than two distinct points is invalid).
+- `POLYGON ((170 1, 170 45, 170 0, 170 1))` as geography: the client marks it invalid (docs: an all-collinear
+  ring), the server calls it valid with the globe's area: **intended** (documented rule; the server's answer
+  is its own).
+- Geometry: no byte difference in any run beyond the documented valid-bit cases.
+
+### Triage, the other properties
+
+- qdiff 400 + 1200 with the new `n` variant: only `rows:a:like_nchar` (#653).
+- roundtrip 600: clean.
+- dmldiff 400 + 1500: `dml:update:v2:rows` was #653's LIKE on nchar (then masked);
+  `dml:update:*:server_error` (`money + k` at the type's maximum) and `dml:txn:server_error` (`smallmoney +
+  smallmoney` into a smallmoney column): **model limit** (a local DECIMAL holds the sum);
+  `dml:merge:*:missing_error:type_int…` (`WHEN MATCHED AND NULL THEN UPDATE SET intcol = bigcol`): **test** --
+  DuckDB casts for a branch no row takes.
+
+### Runs (aac76d55)
+
+| property | cases | result |
+|---|---|---|
+| spatial | 60 + 150 + 400 + 600 + 700 | finding 7; the last run clean with it masked |
+| qdiff | 400 + 1200 | #653 only |
+| roundtrip | 600 | clean |
+| dmldiff | 400 + 1500 | #653, model limits |
+
+Reach: qdiff pushed whole 18 % of its queries (label "pushed whole"), still the weak spot. Spatial: about
+15 values in 16 per case compared byte for byte on six paths; 14-17 % of cases held an antimeridian ring.

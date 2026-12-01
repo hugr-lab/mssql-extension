@@ -102,7 +102,9 @@ fn dml_table(g: &mut Source) -> Table {
     // `datetime` holds 1/300 s: a local TIMESTAMP column is no model for it
     for ci in 1..t.cols.len() {
         // binary(4) pads what is assigned: a local BLOB column is no model for it
-        if matches!(t.cols[ci].ty, Ty::DateTime | Ty::Time7 | Ty::Dto7 | Ty::SmallDateTime | Ty::Binary) {
+        // Ty::Char, Ty::NChar: #653 (a UTF-8 char(n) read padded after a pushed UPDATE; LIKE on nchar(n) matching the
+        // padding) is open on aac76d55; masked here
+        if matches!(t.cols[ci].ty, Ty::DateTime | Ty::Time7 | Ty::Dto7 | Ty::SmallDateTime | Ty::Binary | Ty::Char | Ty::NChar) {
             t.cols[ci].ty = Ty::Int;
             for r in &mut t.rows {
                 r[ci] = None;
@@ -139,7 +141,9 @@ fn assignments_with(g: &mut Source, sc: &mut Scope, target: &Table, merge: bool)
     let mut out = Vec::new();
     for _ in 0..n {
         let c = cols.remove(g.index(cols.len()));
-        let e = if merge && target.cols[c].ty == Ty::Bit { expr(g, sc, Class::Bool, 0) } else { col_expr(g, sc, &target.cols[c].ty) };
+        // #636 (a boolean expression into a bit column of a MERGE) is fixed since 8ca12f7b: generated again
+        let _ = merge;
+        let e = col_expr(g, sc, &target.cols[c].ty);
         out.push((target.cols[c].name.clone(), e));
     }
     out
