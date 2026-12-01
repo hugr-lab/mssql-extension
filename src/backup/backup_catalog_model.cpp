@@ -383,8 +383,11 @@ bool PartitionLayout(const BootstrapTables &tables, const AddedDefaults &default
 	// ROW compression (spec 086 PR 1, E22): every column a CD index, whatever its type (a decimal's precision
 	// without its 0x80: LayoutOf). PAGE compression's records are CD records too (spec 086 PR 2, E23).
 	const bool cd = rowset.compression == 1 || rowset.compression == 2;
+	// A columnstore's delta store (spec 088 task 6): its columns syscolpars does not name -- its hidden key, a column
+	// dropped since that its sysrscols did not mark -- are no column of the table, read by no one (LayoutOf).
+	auto own = [&rowset](const PhysicalColumn &physical) { return rowset.owner_type == 3 && physical.name.empty(); };
 	for (auto &physical : layout.columns) {
-		if (physical.Dropped() || physical.Uniquifier()) {
+		if (physical.Dropped() || physical.Uniquifier() || own(physical)) {
 			continue;
 		}
 		if (!CheckLiveColumn(by_id, t, cd, physical, why)) {
@@ -392,7 +395,7 @@ bool PartitionLayout(const BootstrapTables &tables, const AddedDefaults &default
 		}
 	}
 	for (auto &physical : layout.columns) {
-		if (physical.Dropped() || physical.Uniquifier() || !physical.HasDefaultStatus()) {
+		if (physical.Dropped() || physical.Uniquifier() || own(physical) || !physical.HasDefaultStatus()) {
 			continue;
 		}
 		if (!FillAddedDefault(defaults, by_id, layout, physical, why)) {
@@ -1108,6 +1111,8 @@ private:
 	void AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary &summary) const;
 	//! A clustered columnstore's rowgroups onto its partitions (spec 088), the base tables read at the first.
 	void DescribeColumnstore(CatalogTable &t);
+	//! Each OPEN / CLOSED rowgroup's delta store layout, by PartitionLayout (CatalogRowgroup::layout).
+	void DeltaStoreLayouts(CatalogTable &t);
 	CatalogTable Describe(const SysObject &o, const std::string &schema_name, const std::string &schema_reason);
 	CatalogView DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const;
 
@@ -1339,10 +1344,12 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 						r.id = g.id;
 						r.state = static_cast<uint8_t>(g.status & 0xFF);
 						r.rows = g.row_count;
+						r.delta_store = g.delta_store;
 						p.rowgroups.push_back(r);
 					}
 				}
 			}
+			DeltaStoreLayouts(t);
 			return;
 		}
 	} catch (PendingPageError &) {
@@ -1360,6 +1367,41 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 		}
 	}
 	t.reason += std::string(t.reason.empty() ? "" : "; ") + "the columnstore metadata: " + columnstore_error_;
+}
+
+void ModelBuilder::DeltaStoreLayouts(CatalogTable &t) {
+	std::map<int32_t, const CatalogColumn *> by_id;
+	for (const auto &c : t.columns) {
+		by_id[c.column_id] = &c;
+	}
+	std::unordered_map<uint64_t, const SysRowset *> rowsets;
+	for (const SysRowset *r : tables_.RowsetsOf(t.object_id)) {
+		rowsets[r->rowset_id] = r;
+	}
+	for (auto &p : t.partitions) {
+		for (auto &g : p.rowgroups) {
+			const auto state = static_cast<columnstore::RowgroupState>(g.state);
+			if (g.delta_store == 0 ||
+				(state != columnstore::RowgroupState::Open && state != columnstore::RowgroupState::Closed)) {
+				continue;
+			}
+			std::string why;
+			auto rowset = rowsets.find(g.delta_store);
+			RowsetLayout layout;
+			if (rowset == rowsets.end()) {
+				why = "its rowset " + std::to_string(g.delta_store) + " is not in sysrowsets";
+			} else if (PartitionLayout(tables_, defaults_, by_id, t, *rowset->second, layout, why)) {
+				layout.rowset_id = 0;  // shared, as a partition's
+				if (t.layouts.empty() || !SameLayout(t.layouts.back(), layout)) {
+					t.layouts.push_back(std::move(layout));
+				}
+				g.layout = t.layouts.size() - 1;
+				continue;
+			}
+			t.reason += std::string(t.reason.empty() ? "" : "; ") + "partition " + std::to_string(p.partition_number) +
+						" rowgroup " + std::to_string(g.id) + "'s delta store: " + why;
+		}
+	}
 }
 
 CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const {

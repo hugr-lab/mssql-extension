@@ -99,6 +99,49 @@ uint16_t SlotOffset(const Page &page, uint16_t slot) {
 	return static_cast<uint16_t>(page.bytes[at] | (page.bytes[at + 1] << 8));
 }
 
+// CheckedSlotOffsets' body.
+std::vector<uint16_t> SlotOffsets(const Page &page, const std::string &what, bool cd_records) {
+	if (page.bytes.size() != PAGE_SIZE) {
+		throw FormatError("backup: " + what + " holds " + std::to_string(page.bytes.size()) + " bytes, not a page's " +
+						  std::to_string(PAGE_SIZE));
+	}
+	if (static_cast<size_t>(page.header.slot_count) * 2 + PAGE_HEADER_SIZE > PAGE_SIZE) {
+		throw FormatError("backup: " + what + " has " + std::to_string(page.header.slot_count) +
+						  " slots, more than an 8 KB page holds");
+	}
+	std::vector<uint16_t> by_slot(page.header.slot_count, 0);
+	std::vector<uint16_t> live;
+	live.reserve(page.header.slot_count);
+	for (uint16_t s = 0; s < page.header.slot_count; s++) {
+		const uint16_t offset = SlotOffset(page, s);
+		if (offset >= PAGE_HEADER_SIZE) {
+			by_slot[s] = offset;
+			live.push_back(offset);
+		}
+	}
+	// Two slots at one record would hand it out twice (and a crafted page could alias every slot).
+	std::sort(live.begin(), live.end());
+	if (std::adjacent_find(live.begin(), live.end()) != live.end()) {
+		throw FormatError("backup: " + what + " has two slots pointing to one record");
+	}
+	if (cd_records) {
+		return by_slot;	 // a CD record's end is checked as it is read (CompressedPageRows, the scan)
+	}
+	// Records lie apart: a FixedVar record ends at or before the next record's start (its variable
+	// columns are bounded by the slot array alone otherwise, so one could take the next record's bytes
+	// as its own value; review of #549).
+	for (size_t i = 0; i + 1 < live.size(); i++) {
+		const RecordView record =
+			ReadRecord(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count, live[i], what.c_str());
+		const uint32_t end = static_cast<uint32_t>(live[i]) + record.End();
+		if (record.End() != 0 && end > live[i + 1]) {
+			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(live[i]) +
+							  " that runs past the next record's start (" + std::to_string(live[i + 1]) + ")");
+		}
+	}
+	return by_slot;
+}
+
 //! The rows of a ROW- or PAGE-compressed rowset's page (spec 086): CD records, each value put in its uncompressed
 //! form by CdRow -- the scan's reading -- a PAGE page's symbols and prefixes through its compression information
 //! (header flag 0x80). Ghosts and stubs skipped, as the FixedVar path skips them; `offsets` the live records'
@@ -143,46 +186,22 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 // rowset's CD ones (CompressedPageRows).
 void PageRows(const Page &page, const RowsetLayout &layout, const std::function<void(const SystemRow &)> &row) {
 	const std::string what = layout.table + " page " + page.header.page_id.ToString();
-	if (page.bytes.size() != PAGE_SIZE) {
-		throw FormatError("backup: " + what + " holds " + std::to_string(page.bytes.size()) + " bytes, not a page's " +
-						  std::to_string(PAGE_SIZE));
-	}
-	if (static_cast<size_t>(page.header.slot_count) * 2 + PAGE_HEADER_SIZE > PAGE_SIZE) {
-		throw FormatError("backup: " + what + " has " + std::to_string(page.header.slot_count) +
-						  " slots, more than an 8 KB page holds");
-	}
-	std::vector<uint16_t> offsets;
-	offsets.reserve(page.header.slot_count);
-	for (uint16_t s = 0; s < page.header.slot_count; s++) {
-		const uint16_t offset = SlotOffset(page, s);
-		if (offset >= PAGE_HEADER_SIZE) {
-			offsets.push_back(offset);
+	const bool cd = layout.compression == 1 || layout.compression == 2;
+	const std::vector<uint16_t> by_slot = SlotOffsets(page, what, cd);
+	if (cd) {
+		std::vector<uint16_t> offsets;
+		for (uint16_t offset : by_slot) {
+			if (offset != 0) {
+				offsets.push_back(offset);
+			}
 		}
-	}
-	// Two slots at one record would hand it out twice (and a crafted page could alias every slot).
-	std::sort(offsets.begin(), offsets.end());
-	if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
-		throw FormatError("backup: " + what + " has two slots pointing to one record");
-	}
-	if (layout.compression == 1 || layout.compression == 2) {
+		std::sort(offsets.begin(), offsets.end());
 		CompressedPageRows(page, layout, offsets, what, row);
 		return;
 	}
-	// Records lie apart: a FixedVar record ends at or before the next record's start (its variable
-	// columns are bounded by the slot array alone otherwise, so one could take the next record's bytes
-	// as its own value; review of #549).
-	for (size_t i = 0; i + 1 < offsets.size(); i++) {
-		const RecordView record =
-			ReadRecord(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count, offsets[i], what.c_str());
-		const uint32_t end = static_cast<uint32_t>(offsets[i]) + record.End();
-		if (record.End() != 0 && end > offsets[i + 1]) {
-			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(offsets[i]) +
-							  " that runs past the next record's start (" + std::to_string(offsets[i + 1]) + ")");
-		}
-	}
 	SystemRow out;
 	for (uint16_t s = 0; s < page.header.slot_count; s++) {
-		if (SlotOffset(page, s) < PAGE_HEADER_SIZE) {
+		if (by_slot[s] == 0) {
 			continue;  // a freed slot
 		}
 		const RecordView record = ReadSlot(page.bytes.data(), PAGE_SIZE, page.header.slot_count, s, what.c_str());
@@ -311,6 +330,10 @@ uint16_t DecimalBytes(const PhysicalColumn &c, const std::string &table) {
 }
 
 }  // namespace
+
+std::vector<uint16_t> CheckedSlotOffsets(const Page &page, const std::string &what, bool cd_records) {
+	return SlotOffsets(page, what, cd_records);
+}
 
 uint16_t PhysicalColumn::FixedLength(const std::string &table) const {
 	const FixedWidth width = FixedWidthOf(xtype);
@@ -954,8 +977,16 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 		// A sparse bit is a byte of its own in its entry (E24: bitpos 0 measured): no position to shift by.
 		c.bit_position = (r.status & 0x100) ? 0 : r.bit_position;
 		c.ordkey = r.ordkey;
-		if (!c.Dropped() && !c.Uniquifier()) {
+		// A columnstore's own rowsets (spec 088 task 6): a delete bitmap's (ownertype 2) columns are its
+		// (rowgroup, tuple), no column of the table; a delta store's (ownertype 3) rscolid 0 is its hidden key, its
+		// others the table's columns by colid -- a TOMBSTONE's kept as it was, a column dropped since not marked
+		// (measured: cs_basic's gone): unnamed, which no reader of the table's columns takes.
+		if (!c.Dropped() && !c.Uniquifier() && base.owner_type != 2) {
 			auto named = column_index_.find(std::make_pair(object_id, r.rscolid));
+			if (named == column_index_.end() && base.owner_type == 3) {
+				layout.columns.push_back(std::move(c));
+				continue;
+			}
 			if (named == column_index_.end()) {
 				throw FormatError("backup: " + name + "'s physical column " + std::to_string(r.rscolid) +
 								  " has no column in syscolpars");

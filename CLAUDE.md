@@ -52,7 +52,9 @@ src/
                         # VLD pages a chunk at a time, a decimal(19)'s canonical pages -- twice the value -- into its
                         # record form) and cs_vectors
                         # [DuckDB] (a dictionary decoded once through the column's kernels into a DuckDB dictionary
-                        # vector: encoding 2's values, encoding 3's strings, (max) off row via ReadOffRowEntry).
+                        # vector: encoding 2's values, encoding 3's strings, (max) off row via ReadOffRowEntry), cs_rowgroup
+                        # [DuckDB] (task 6: ColumnstoreRows -- a COMPRESSED rowgroup's columns less its DeleteBitmap's
+                        # tuples, an OPEN / CLOSED one's delta store by RecordStager with UseValuePrefix, TOMBSTONE skipped).
                         # DuckDB-free except
                         # the files whose header says [DuckDB] (D15)
   catalog/              # DuckDB catalog integration + transaction manager

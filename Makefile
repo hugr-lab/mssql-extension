@@ -695,6 +695,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_cs_dictionary.cpp \
     test/cpp/backup/test_backup_cs_strings.cpp \
     test/cpp/backup/test_backup_cs_vld.cpp \
+    test/cpp/backup/test_backup_cs_rows.cpp \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
     test/cpp/backup/test_backup_container.cpp \

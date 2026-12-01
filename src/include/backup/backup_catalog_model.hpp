@@ -150,9 +150,15 @@ struct CatalogColumn {
 
 //! A clustered columnstore's rowgroup (spec 088: syscsrowgroups, columnstore/cs_catalog).
 struct CatalogRowgroup {
+	static constexpr size_t NO_LAYOUT = static_cast<size_t>(-1);
 	int32_t id = 0;
-	uint8_t state = 0;	// status & 0xFF: 0 invisible, 1 open, 2 closed, 3 compressed, 4 tombstone
-	int64_t rows = 0;	// a compressed one's rows, its delta store's rcrows for one that has one
+	uint8_t state = 0;		   // status & 0xFF: 0 invisible, 1 open, 2 closed, 3 compressed, 4 tombstone
+	int64_t rows = 0;		   // a compressed one's rows, its delta store's rcrows for one that has one
+	uint64_t delta_store = 0;  // ds_hobtid: an OPEN / CLOSED / TOMBSTONE one's delta store rowset, 0 none
+	//! An OPEN / CLOSED one's delta store layout (spec 088 task 6), an index into CatalogTable::layouts, checked as a
+	//! partition's is (declared types, unpadded columns, added columns' defaults); NO_LAYOUT for any other, and for
+	//! one whose layout failed its checks (the table's reason says why).
+	size_t layout = NO_LAYOUT;
 };
 
 struct CatalogPartition {

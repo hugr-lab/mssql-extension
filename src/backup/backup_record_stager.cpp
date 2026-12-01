@@ -83,6 +83,36 @@ public:
 	}
 };
 
+// E5§3.5: a columnstore's (max) / json value inline, after this byte.
+constexpr uint8_t VALUE_PREFIX_INLINE = 0x21;
+
+// A delta store's (max) / json value stored off row (UseValuePrefix): its tree's first byte is the prefix 0x21,
+// checked and dropped, the rest handed to `inner`.
+class PrefixSink : public LobSink {
+public:
+	PrefixSink(LobSink &inner_p, const std::string &what_p) : inner(inner_p), what(what_p) {}
+	LobSink &inner;
+	const std::string &what;
+	bool seen = false;
+	void Data(const uint8_t *data, size_t size) override {
+		if (!seen && size > 0) {
+			if (data[0] != VALUE_PREFIX_INLINE) {
+				throw FormatError("backup: " + what + "'s value stored off row begins with byte " +
+								  std::to_string(data[0]) + ", not a columnstore value's prefix 0x21");
+			}
+			seen = true;
+			data++;
+			size--;
+		}
+		if (size > 0) {
+			inner.Data(data, size);
+		}
+	}
+	void Node(const LobNode &node) override {
+		inner.Node(node);
+	}
+};
+
 // Where a value written straight into an output vector goes: its string_t's bytes, never past the
 // length its pointer (or root record) said.
 class DirectSink : public LobSink {
@@ -290,6 +320,7 @@ RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const
 	type = reading.type;
 	col.json = !reading.raw && IsJsonColumn(c);
 	col.xml = !reading.raw && IsXmlColumn(c);
+	col.max_column = c.max_length == -1 || IsJsonColumn(c);
 	if (col.json) {
 		// Spec 086 PR 6: its stored binary form, staged as bytes for the codec's Json kernel.
 		col.meta = RawMetadataOf(c);
@@ -438,6 +469,12 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 	layout_ = &layout;
 }
 
+void RecordStager::UseValuePrefix() {
+	for (auto &c : columns_) {
+		c.value_prefix = c.max_column;
+	}
+}
+
 void RecordStager::UseOffRow(const LobPageFetch *fetch, const LobUnits &units) {
 	fetch_ = fetch;
 	units_ = units;
@@ -524,6 +561,14 @@ OffRowNeed RecordStager::PrepareRow(const RowRecord &row) {
 		if (p.is_null) {
 			continue;
 		}
+		if (c.value_prefix) {
+			// UseValuePrefix: the tree's first byte is the prefix, not the value's.
+			if (p.length == 0) {
+				throw FormatError("backup: " + c.name + "'s value stored off row is empty, with no columnstore prefix");
+			}
+			p.length--;
+			p.prefixed = true;
+		}
 		// A sql_variant longer than any (review of #631: a pointer to a long tree in a crafted record) is
 		// malformed, as SplitDiskVariant says of one in row: NULL and counted when staged, nothing read or
 		// reserved for it -- a value past the budget would otherwise be refused, and its row with it.
@@ -591,8 +636,10 @@ void RecordStager::AppendDirect(size_t column, Column &c, ColumnStaging &st, con
 								   c.name, StringUtil::BytesToHumanReadableString(p.length), e.what());
 	}
 	DirectSink sink(value.GetDataWriteable(), p.length, c.name);
+	PrefixSink prefix(sink, c.name);
+	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
 	if (!UnlessPending(
-			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, sink); })) {
+			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk); })) {
 		st.AppendNull();  // its room in the vector's heap stays unused
 		return;
 	}
@@ -624,8 +671,10 @@ void RecordStager::AppendStream(size_t column, Column &c, ColumnStaging &st, con
 	}
 	StreamSink sink(stream_block_, value.GetDataWriteable(), c.code_page_kernel ? c.meta.code_page : nullptr,
 					st.replaced_units);
+	PrefixSink prefix(sink, c.name);
+	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
 	if (!UnlessPending(
-			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, sink); })) {
+			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk); })) {
 		st.AppendNull();
 		return;
 	}
@@ -658,10 +707,12 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 		large_staged_ = true;
 	}
 	StagingSink sink(st);
+	PrefixSink prefix(sink, c.name);
+	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
 	const idx_t staged_before = st.payload_used;
 	LobValue value;
 	if (!UnlessPending([&]() {
-			value = WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, sink);
+			value = WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk);
 		})) {
 		st.payload_used = staged_before;  // the fragments staged before the Pending page, given back
 		st.AppendNull();
@@ -670,6 +721,9 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 	if (value.is_null) {
 		st.AppendNull();
 		return;
+	}
+	if (p.prefixed) {
+		value.length = p.length;  // the tree's, less its prefix byte
 	}
 	if (!sink.begun) {
 		st.BeginVar();	// an empty value
@@ -889,6 +943,26 @@ void RecordStager::StageColumnBytes(size_t column, const uint8_t *const *data, c
 	}
 	Column &c = columns_[column];
 	const uint32_t width = StageWidth(column);
+	// From the file, not the caller: a value no value of the column is is the file's error, named -- every value
+	// checked before any is staged, so a refused round leaves the column as it was and the caller can stage it
+	// again (its NULLs: spec 088 D5).
+	for (idx_t k = 0; k < count; k++) {
+		if (nulls[k]) {
+			continue;
+		}
+		if (width != 0 && sizes[k] != width) {
+			throw FormatError("backup: " + c.name + " is " + std::to_string(width) + " bytes wide, a value " +
+							  std::to_string(sizes[k]));
+		}
+		if (sizes[k] > codec::staging::MAX_STAGING_PAYLOAD_BYTES) {
+			throw FormatError("backup: " + c.name + " holds a value of " + std::to_string(sizes[k]) +
+							  " bytes, past the most a staging holds");
+		}
+		if (c.arm == StageArm::Utf16 && (sizes[k] & 1)) {
+			throw FormatError("backup: " + c.name + " holds " + std::to_string(sizes[k]) +
+							  " bytes, not a whole number of UTF-16 units");
+		}
+	}
 	spoiled_ = true;
 	ColumnStaging &st = arena_.Column(column);
 	ValueRef v;
@@ -897,15 +971,6 @@ void RecordStager::StageColumnBytes(size_t column, const uint8_t *const *data, c
 		if (nulls[k]) {
 			st.AppendNull();
 			continue;
-		}
-		// From the file, not the caller: a value no value of the column is is the file's error, named.
-		if (width != 0 && sizes[k] != width) {
-			throw FormatError("backup: " + c.name + " is " + std::to_string(width) + " bytes wide, a value " +
-							  std::to_string(sizes[k]));
-		}
-		if (sizes[k] > codec::staging::MAX_STAGING_PAYLOAD_BYTES) {
-			throw FormatError("backup: " + c.name + " holds a value of " + std::to_string(sizes[k]) +
-							  " bytes, past the most a staging holds");
 		}
 		v.data = data[k];
 		v.size = sizes[k];
@@ -970,6 +1035,20 @@ void RecordStager::Append(const RowRecord &row) {
 			st.AppendNull();
 			break;
 		case ValueState::Inline:
+			if (c.value_prefix) {
+				// UseValuePrefix: the prefix, then the value.
+				if (v.size == 0 || v.data[0] != VALUE_PREFIX_INLINE) {
+					throw FormatError(
+						"backup: " + c.name + "'s value in the row " +
+						(v.size == 0 ? std::string("is empty") : "begins with byte " + std::to_string(v.data[0])) +
+						", not a columnstore value's prefix 0x21");
+				}
+				ValueRef value = v;
+				value.data++;
+				value.size--;
+				AppendValue(c, st, value);
+				break;
+			}
 			AppendValue(c, st, v);
 			break;
 		case ValueState::OffRow:

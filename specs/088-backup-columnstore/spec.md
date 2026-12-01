@@ -143,7 +143,9 @@ across pages; 1 = repeat the addressed string), bits 29..15 index in page, bits 
 1. COMPRESSED: tuple t = position t in every segment (VertiPaq reorders rows within a rowgroup, the
    same way in every column); drop t if `(rowgroup, t)` is in the delete bitmap.
 2. OPEN / CLOSED: the delta store `ds_hobtid` as a rowstore B-tree; live leaf records, ghosts skipped
-   (085's record walk). Deletes there are physical.
+   (085's record walk). Deletes there are physical. Its `(max)` / `json` values carry §3.5's prefix too (measured,
+   task 6): `0x21` then the value in the row, and as the first byte of a value stored off row through an ordinary
+   in-row root (kind 4) in the delta store's own LOB unit.
 3. TOMBSTONE: skipped (its rows are in the rowgroup that replaced it); INVISIBLE (0): skipped
    (presumed, not seen).
 4. Delete-bitmap records are CD records: `01`, column count `02`, two CD nibbles, the short data;
@@ -520,7 +522,35 @@ Costs follow E5§7, without its NCCI share.
    fixture's segments): 952 k inputs under ASan + UBSan, nothing found. Not in a fixture: a (max) / json value under
    encoding 5 (the server kept a dictionary for every string at 3,000 rows; its 0x21 / 0x11 forms are
    `ParseMaxEntry`'s, read as task 4's) and a string's VLD page (E5's vector one stands for it).
-6. Row assembly: states, delete bitmap, delta stores, partitions — 4 d
+6. Row assembly: states, delete bitmap, delta stores, partitions — 4 d. **Built** (2026-12-01): `columnstore/cs_rowgroup`
+   [DuckDB] (`ColumnstoreRows`: each partition's rowgroups in id order, a chunk at a time -- a COMPRESSED one's columns
+   by tasks 2-5 (encodings 1 / 4 staged through the columnar input, 2 / 3 as dictionary vectors, 5 by value, a (max)
+   value's prefix resolved), its delete bitmap's tuples dropped by a selection, a chunk cut where its encoding-5
+   values pass half the codec's payload budget (the rest of the values read ahead kept for the next chunk); an OPEN /
+   CLOSED one's delta store through `RecordStager::Append` on the layout the catalog model checked as a partition's
+   (`CatalogRowgroup::layout`, `PartitionLayout`: declared types, unpadded columns, added columns' defaults), its slot
+   array by `CheckedSlotOffsets` (shared with the system tables' `PageRows`); TOMBSTONE and INVISIBLE skipped; what
+   cannot be read NULL from the chunk where it failed, said in `Notes()` (D5: no segment, another encoding, a segment
+   of another row count -- invariant 2 --, a bitmap tuple past the rows -- invariant 4 --, a segment failing its
+   checks; `StageColumnBytes` checks a round's every value before staging any, so a refused column is staged again as
+   NULLs); a page that fails its checks the backup's error, as a rowstore page's, the reader done after it; the
+   kernels' notes kept per rowgroup, `TypeNotes()`) and `DeleteBitmap` (the bitmap rowset read as a system table is,
+   `ForEachRowsetRow`: CD records through 086's `CdRow`, PAGE information where a page has it). Found building it:
+   - a delta store's `(max)` / `json` values carry the prefix (rule 2 above): `RecordStager::UseValuePrefix` drops it
+     in the row and off row (`PrefixSink`; direct, streamed and staged values alike); an empty value is a lone `21`,
+     varbinary(max)'s too (measured on a scratch CCI, 2022);
+   - a delta store's `sysrscols` name the table's columns by colid, rscolid 0 its hidden key, and a TOMBSTONE's keep
+     a column dropped after it was made unmarked (`cs_basic.gone`): `BootstrapTables::LayoutOf` leaves a delta store's
+     unnamed columns unnamed (no reader of the table's columns takes them) and a delete bitmap's two unnamed;
+   - an OPEN delta store's dropped column is renumbered (rscolid 67108865, status 0x2), the live ones keep their colid.
+
+   `test_backup_cs_rows`: the six CCIs with heap twins equal them row for row (cs_str_local a TOMBSTONE beside its
+   compressed rowgroup); cs_basic 2,969 compressed rows less 31 deleted plus 37 from its OPEN delta store, by the
+   fixture's formulas; cs_part's two partitions (1,980 less 20 plus 2); cs_arch; the TOMBSTONE's delta store read
+   through `UseValuePrefix`, a value in the row and two off row; a refused `StageColumnBytes` round leaving its column
+   to be staged as NULLs. Not in a fixture: a chunk cut by its encoding-5 bytes (the server kept dictionaries for the
+   fixture's (max) columns), a CLOSED delta store. Memory, units and DuckDB's tasks are task 7's: a rowgroup's blobs
+   are read whole here.
 7. Scan integration: rowgroup units, projection, locators; measure rowgroup elimination with filter
    pushdown and decide — 4 d. Settled (owner, 2026-12-01), as DuckDB's Parquet reader scans: no spill of a segment
    -- its bytes are in the backup; spill is for an operator's own state --, a segment read a chunk at a time:
