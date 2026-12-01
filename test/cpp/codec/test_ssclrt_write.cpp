@@ -15,13 +15,16 @@
 #include <string>
 #include <vector>
 
+#include "codec/clr/ssclrt_wkb.hpp"
 #include "codec/clr/ssclrt_write.hpp"
 #include "ssclrt_g1_vectors.hpp"
 
 using duckdb::mssql::codec::ssclrt::DescribeEncodeStatus;
 using duckdb::mssql::codec::ssclrt::EncodeStatus;
 using duckdb::mssql::codec::ssclrt::Orient2D;
+using duckdb::mssql::codec::ssclrt::SpatialStatus;
 using duckdb::mssql::codec::ssclrt::SsclrtEncoder;
+using duckdb::mssql::codec::ssclrt::WkbDecoder;
 
 namespace {
 
@@ -247,6 +250,54 @@ int main() {
 		auto geometry_cw = Encode(e, cw, false, 0, status);
 		Check(status == EncodeStatus::Ok && geometry_cw[10 + 16] == 0 && geometry_cw[10 + 16 + 8 + 7] == 0x40,
 			  "the same ring as geometry: kept as given");
+	}
+
+	std::cout << "Geography: a ring and its reverse are written alike (the fixed point of write, read, write)"
+			  << std::endl;
+	{
+		// A ring written backwards and read back must be written again as it was: its V and its orientation are the
+		// points', not their order's (fuzz_ssclrt_write: an exterior ring of near-subnormal coordinates read as
+		// collinear in one order, its orient2d products underflowing, and not in the other).
+		auto reversed = [](std::vector<double> xy) {
+			std::vector<double> back;
+			for (size_t i = xy.size(); i >= 2; i -= 2) {
+				back.push_back(xy[i - 2]);
+				back.push_back(xy[i - 1]);
+			}
+			return back;
+		};
+		struct Case {
+			const char *what;
+			std::vector<double> ring;
+		};
+		const double t = 2.7516420536595187e-135;
+		const std::vector<Case> cases = {
+			{"a square", {0, 0, 10, 0, 10, 10, 0, 10, 0, 0}},
+			{"near-subnormal coordinates", {0, 0, 0, 1.79570413737339e-307, t, t, t, 3.16e-322, 0, 0}},
+			{"touching itself at its lowest vertex (the exact area decides)",
+			 {0, 0, 2, 1, 1, 2, 0, 0, -1, 2, -2, 1, 0, 0}},
+			{"its lowest vertex's turn straight (the exact area decides)", {0, 0, 1, 0, 2, 0, 1, 5, 0, 0}},
+			{"a bowtie", {0, 0, 10, 10, 10, 0, 0, 10, 0, 0}},
+		};
+		SsclrtEncoder e;
+		for (const auto &c : cases) {
+			EncodeStatus a_status, b_status;
+			auto a = Encode(e, Wkb().Head(3).U32(1).Ring(c.ring).b, true, 4326, a_status);
+			auto b = Encode(e, Wkb().Head(3).U32(1).Ring(reversed(c.ring)).b, true, 4326, b_status);
+			Check(a_status == EncodeStatus::Ok && b_status == EncodeStatus::Ok && a == b,
+				  std::string(c.what) + ": one set of bytes");
+		}
+		// No area, no orientation: each direction kept as given, and written back alike.
+		const std::vector<double> flat = {0, 0, 1, 1, 2, 2, 0, 0};
+		EncodeStatus status;
+		auto once = Encode(e, Wkb().Head(3).U32(1).Ring(flat).b, true, 4326, status);
+		WkbDecoder decoder;
+		Check(status == EncodeStatus::Ok && decoder.Read(once.data(), once.size(), true, false) == SpatialStatus::Ok,
+			  "all collinear: written and read");
+		std::vector<char> wkb(decoder.Size());
+		decoder.Write(wkb.data());
+		auto twice = Encode(e, std::vector<uint8_t>(wkb.begin(), wkb.end()), true, 4326, status);
+		Check(status == EncodeStatus::Ok && twice == once && !e.Valid(), "all collinear: kept as given, V 0");
 	}
 
 	std::cout << "Orient2D: exact" << std::endl;

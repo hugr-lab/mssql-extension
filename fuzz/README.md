@@ -62,6 +62,7 @@ Three modes:
 | `fuzz_variant_envelope` | a sql_variant value's TDS envelope as a DuckDB VARIANT payload (spec 093 T1): `SplitTdsVariant`, `EncodeVariant` -- a value split is encoded or refused with a reason, its payload well-formed for its tag, a VARCHAR valid UTF-8. Seeds: experiment S1's values | `src/codec/variant/` | ✅ |
 | `fuzz_hierarchyid` | a hierarchyid's MS-SSCLRT 2.2.2 bit string as its `ToString()` text (spec 093 T4, D5): `Decode` -- a value decoded is a path of integer labels, and `Encode` of that text gives back exactly the input (one encoding per value, padding included); past 892 bytes refused. Seeds: G2's server bytes and H1's shapes | `src/codec/clr/hierarchyid.cpp` | ✅ |
 | `fuzz_ssclrt` | a geometry / geography value's MS-SSCLRT bytes as ISO WKB (spec 093 T5, D6): `ToWkb`, as geometry and as geography, with and without curves -- a refusal writes nothing; WKB written is read to its last byte by an ISO WKB walker (little-endian, one Z / M flag, each MULTI* its own member type, the curves and 126 only when asked for, collections within DuckDB's depth otherwise); the GEOMETRY form, when written, is the WKB form's bytes; the output within 16 bytes an input byte. Seeds: G1's stored values | `src/codec/clr/ssclrt_wkb.cpp` | ✅ |
+| `fuzz_ssclrt_write` | a DuckDB GEOMETRY's ISO WKB as the MS-SSCLRT bytes SQL Server stores (spec 093 T6): `SsclrtEncoder`, as geometry and as geography (the input's first byte) -- a refusal on read writes nothing; a value is written into exactly `Size()` bytes, within a bound of the input; what it writes the read kernel takes as a GEOMETRY, and reading it back and writing it again gives the same bytes; an encoder kept across inputs answers as a fresh one. Seeds: G1's values' WKB and the fuzzer's regressions (`fuzz/corpus/ssclrt_write`); a column's records, the input among other values, are the values' own bytes | `src/codec/clr/ssclrt_write.cpp` | ✅ |
 | `fuzz_backup_record` | a user table's records through a layout the input gives (types, `sysrscols.ti`, offsets, null bits, bit positions, dropped / uniquifier / added-with-default flags) over one page: `ReadSlot`, `RowVarCount`, `ForwardedFrom`, `LocateValue` (every byte it names read, and required to lie in the page or the default), `FindSparseVector` (a sparse column's value inside the record's sparse vector, spec 086 PR 3), `DecodeRecord`, `FixedLength`, `KnownFixedXtype` | `src/backup/` (spec 085 PR 2d) | ✅ |
 
 `fuzz_code_page` (spec 091) is in the default `TARGETS`, so it shares the per-PR
@@ -108,7 +109,7 @@ instance) beside a built LOB tree, and for `backup_lob` every off-row form over 
 (`scripts/ci/leak_check.sh`) replays them under ASan + LSan; the weekly ClusterFuzzLite UBSan run
 (`ubsan-weekly` in `cflite-pr.yml`) fuzzes them beside the default targets, which it adds through
 `.clusterfuzzlite/extra_targets` (read by `.clusterfuzzlite/build.sh` as `TARGETS_EXTRA`); local
-discovery is `fuzz/run.sh <target>`, which builds a backup target, `variant_envelope`, `hierarchyid` or `ssclrt` on its own (`fuzz/run.sh backup_lob 600 6`).
+discovery is `fuzz/run.sh <target>`, which builds a backup target, `variant_envelope`, `hierarchyid`, `ssclrt` or `ssclrt_write` on its own (`fuzz/run.sh backup_lob 600 6`).
 On macOS, where ASan hangs at the process's start, replay with `make fuzz-backup-replay FUZZ_REPLAY_SANITIZE=0`.
 
 ### `fuzz_bcp_encode`'s three oracles
@@ -194,7 +195,7 @@ docker build -t mssql-fuzz -f fuzz/Dockerfile .
 
 # Run a campaign (CmpLog + dict + all cores). Findings persist on the host.
 docker run --rm -it -v "$PWD/fuzz/findings:/repo/fuzz/findings" mssql-fuzz \
-    fuzz/run.sh tds_tokens          # or: browser_response | utf16 | envchange_txn | login_response | code_page | backup_* | variant_envelope | hierarchyid | ssclrt
+    fuzz/run.sh tds_tokens          # or: browser_response | utf16 | envchange_txn | login_response | code_page | backup_* | variant_envelope | hierarchyid | ssclrt | ssclrt_write
 #   fuzz/run.sh tds_tokens 600 4    # 600s/core, 4 cores
 ```
 

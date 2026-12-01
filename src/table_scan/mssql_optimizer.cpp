@@ -22,15 +22,18 @@
 #include "dml/merge/mssql_merge_rewrite.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
@@ -1056,8 +1059,126 @@ static void RewriteMerges(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 	}
 }
 
+//! The binder's cast that drops a CRS (GEOMETRY(crs) to a bare GEOMETRY), and the type before it.
+static bool DropsCrs(const Expression &expr, LogicalType &source) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundCastExpression::IsCast(expr)) {
+		return false;
+	}
+	const auto &target = expr.GetReturnType();
+	if (target.id() != LogicalTypeId::GEOMETRY || GeoType::HasCRS(target)) {
+		return false;
+	}
+	auto &cast = expr.Cast<BoundFunctionExpression>();
+	source = BoundCastExpression::SourceType(cast);
+	return source.id() == LogicalTypeId::GEOMETRY && GeoType::HasCRS(source) && !BoundCastExpression::IsTryCast(cast);
+}
+
+static void StripCast(unique_ptr<Expression> &expr) {
+	auto child = std::move(BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>()));
+	expr = std::move(child);
+}
+
+//! How `expr` reads column `column` of `table`: 0 not at all, 1 as the whole expression, 2 inside another.
+static int ReadsColumn(Expression &expr, TableIndex table, idx_t column, bool top = true) {
+	int reads = 0;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Binding().table_index == table && ref.Binding().column_index.GetIndex() == column) {
+			reads = top && ref.Depth() == 0 ? 1 : 2;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(
+		expr, [&](Expression &child) { reads = MaxValue(reads, ReadsColumn(child, table, column, false)); });
+	return reads;
+}
+
+//! A VALUES list's column whose every row the binder cast from one GEOMETRY(crs): the casts left out, the column
+//! typed by the CRS. False (nothing changed) otherwise.
+static bool KeepValuesCrs(LogicalExpressionGet &get, idx_t column, LogicalType &source) {
+	if (get.expressions.empty()) {
+		return false;
+	}
+	for (auto &row : get.expressions) {
+		LogicalType row_source;
+		if (column >= row.size() || !DropsCrs(*row[column], row_source) ||
+			(!source.IsValid() ? false : !(row_source == source))) {
+			return false;
+		}
+		source = row_source;
+	}
+	for (auto &row : get.expressions) {
+		StripCast(row[column]);
+	}
+	get.expr_types[column] = source;
+	return true;
+}
+
+//! Spec 093 T6 (D6 § Write): a written geometry takes the SRID of its source's CRS, which the binder's cast to
+//! the column's GEOMETRY drops -- and once the optimizer folds that cast into a constant (a VALUES list, a constant
+//! SET), the plan no longer shows it. So under an INSERT / UPDATE of a catalog table the projection feeding it (and
+//! a VALUES list under that projection) keeps the value before that cast, and every reference to it is retyped: the
+//! column's type carries the CRS through folding to the sink (`SourceSrid`), which reads the same string either
+//! way. Only a cast that drops a CRS; a geography column's GEOMETRY('OGC:CRS84') keeps its own.
+static void KeepSpatialCrsUnderDml(unique_ptr<LogicalOperator> &op) {
+	const bool insert = op->type == LogicalOperatorType::LOGICAL_INSERT &&
+						op->Cast<LogicalInsert>().table.ParentCatalog().GetCatalogType() == "mssql";
+	const bool update = op->type == LogicalOperatorType::LOGICAL_UPDATE &&
+						op->Cast<LogicalUpdate>().table.ParentCatalog().GetCatalogType() == "mssql";
+	if ((insert || update) && !op->children.empty() &&
+		op->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op->children[0]->Cast<LogicalProjection>();
+		optional_ptr<LogicalExpressionGet> values;
+		if (!projection.children.empty() &&
+			projection.children[0]->type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+			values = projection.children[0]->Cast<LogicalExpressionGet>();
+		}
+		bool changed = false;
+		for (idx_t j = 0; j < projection.expressions.size(); j++) {
+			auto &expr = projection.expressions[j];
+			LogicalType source;
+			bool kept = false;
+			if (DropsCrs(*expr, source)) {
+				StripCast(expr);
+				kept = true;
+			} else if (values && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = expr->Cast<BoundColumnRefExpression>();
+				const idx_t column = ref.Binding().column_index.GetIndex();
+				// Only a column the projection reads whole, once: anything over it was bound to the bare type.
+				int readers = 0;
+				bool whole = ref.Binding().table_index == values->table_index && ref.Depth() == 0;
+				for (auto &other : projection.expressions) {
+					const int reads = ReadsColumn(*other, values->table_index, column);
+					readers += reads != 0;
+					whole = whole && reads != 2;
+				}
+				if (whole && readers == 1 && KeepValuesCrs(*values, column, source)) {
+					ref.SetReturnType(source);
+					values->ResolveOperatorTypes();
+					kept = true;
+				}
+			}
+			changed = changed || kept;
+			if (kept && update) {
+				// The UPDATE reads the projection's columns by bare references, bound to the bare type.
+				for (auto &read : op->expressions) {
+					if (ReadsColumn(*read, projection.table_index, j) == 1) {
+						read->SetReturnType(source);
+					}
+				}
+			}
+		}
+		if (changed) {
+			projection.ResolveOperatorTypes();
+		}
+	}
+	for (auto &child : op->children) {
+		KeepSpatialCrsUnderDml(child);
+	}
+}
+
 void MSSQLOptimizer::PreOptimizeRoot(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	RewriteMerges(input, plan);
+	KeepSpatialCrsUnderDml(plan);
 }
 
 void MSSQLOptimizer::OptimizeRoot(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {

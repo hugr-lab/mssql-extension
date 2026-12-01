@@ -17,8 +17,9 @@
 // X / Y, or a polygon ring with fewer than three distinct points or all of them collinear (an exact orientation
 // predicate) -- the server's own answer for those --, else 1; a ring not closed or of fewer than four points is
 // refused (the bulk load would fail on it). H never: a geography's rings are oriented so the polygon is the
-// smaller one (an exterior ring counterclockwise, a hole clockwise, by signed area in longitude / latitude, as
-// GDAL does). spatial_validate adds GEOS's verdict to V for the values that hold a line or a polygon (DQ-51).
+// smaller one (an exterior ring counterclockwise, a hole clockwise, in longitude / latitude, decided as GDAL's
+// isClockwise decides it: the turn at the lowest-rightmost vertex, else the signed area). spatial_validate adds GEOS's
+// verdict to V for the values that hold a line or a polygon (DQ-51).
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -146,9 +147,24 @@ private:
 	//! V's checks of a line (two points differing in X / Y) and of a ring (closed, three distinct points not all
 	//! collinear), stopping at the point that decides them; a ring's closure refuses (OpenRing).
 	static bool LineHolds(const Figure &figure, uint32_t dims);
-	static EncodeStatus RingHolds(const Figure &figure, uint32_t dims, bool &holds);
-	//! Whether a geography ring is written backwards: GDAL's orientation, by its signed area.
-	static bool Reversed(const Figure &figure, uint32_t dims);
+	struct RingExtremes {
+		uint32_t low = 0;			// lowest Y, then highest X: GDAL's pivot, a vertex of the hull
+		uint32_t high = 0;			// highest Y, then lowest X
+		bool low_repeated = false;	// its point occurs twice (the closing point aside)
+	};
+	//! A ring's extreme vertices, by value, over its points but the closing one.
+	static RingExtremes Extremes(const Figure &figure, uint32_t dims);
+	//! `extremes` given (a geography ring, which the kernel may reverse): collinearity decided against the ring's
+	//! two extreme vertices, so the verdict is the points' and not their order's (an orientation predicate whose
+	//! products underflow answers by its arguments). Else against the first two distinct points, stopping early.
+	static EncodeStatus RingHolds(const Figure &figure, uint32_t dims, const RingExtremes *extremes, bool &holds);
+	//! Whether a geography ring is written backwards: GDAL's orientation (isClockwise) -- the turn at its
+	//! lowest-rightmost vertex, else its signed area, both decided from the points by value -- so the reversed
+	//! ring's answer is the exact opposite and a ring written and read back is written again alike.
+	static bool Reversed(const Figure &figure, uint32_t dims, const RingExtremes &extremes);
+	//! The sign of a ring's signed area, as an exact expansion of the products (a product past the smallest double
+	//! rounded, alike for the ring and its reverse).
+	static int AreaSign(const Figure &figure, uint32_t dims);
 	bool ReadSingle(Record &r, const uint8_t *wkb, size_t size) const;
 	static double Coordinate(const Figure &figure, uint32_t dims, uint32_t point, uint32_t ordinate);
 

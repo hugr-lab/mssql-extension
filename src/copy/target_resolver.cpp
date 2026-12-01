@@ -835,15 +835,7 @@ static bool IsTypeCompatible(const LogicalType &source_type, const string &targe
 //! Spec 093 T6 (D6 § Write): the SRID a spatial column's values take from a source of `type` -- its CRS's, or
 //! `fallback` for a type with none. A CRS that names no SRID is refused by name, before anything is sent.
 static uint32_t SpatialSridOf(const LogicalType &type, uint32_t fallback, const string &column) {
-	uint32_t srid = fallback;
-	string crs;
-	if (mssql::codec::spatial::SridOfType(type, srid, crs) == mssql::codec::spatial::SridAnswer::Unknown) {
-		throw InvalidInputException(
-			"MSSQL: column \"%s\": the CRS %s names no SRID SQL Server stores; cast the "
-			"column to GEOMETRY('EPSG:<srid>')",
-			column, crs);
-	}
-	return srid;
+	return mssql::codec::spatial::ColumnSridOf(type, fallback, column);
 }
 
 //===----------------------------------------------------------------------===//
@@ -908,12 +900,6 @@ vector<BCPColumnMetadata> TargetResolver::ValidateExistingTableSchema(tds::TdsCo
 
 		DebugLog(3, "ValidateExistingTableSchema: column '%s' compatible (source: %s, target: %s)",
 				 source_names[i].c_str(), source_types[i].ToString().c_str(), target_type_name.c_str());
-		// Spec 093 T6 (D6 § Write): a spatial column's values take the SRID of the source's CRS.
-		for (auto &col : columns) {
-			if (col.IsSpatial() && StringUtil::Lower(col.name) == source_name_lower) {
-				col.srid = SpatialSridOf(source_types[i], col.srid, source_names[i]);
-			}
-		}
 	}
 
 	// At least one source column must match a target column

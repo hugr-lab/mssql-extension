@@ -18,6 +18,7 @@
 #include "dml/mssql_physical_staged_dml.hpp"
 #include "dml/update/mssql_physical_update.hpp"
 #include "dml/update/mssql_update_target.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -40,13 +41,23 @@ static uint32_t DefaultSrid(const string &sql_type_name) {
 	return StringUtil::Lower(sql_type_name) == "geography" ? 4326 : 0;
 }
 
-//! Spec 093 T6 (D6 § Write): the SRID a spatial column's values take -- the CRS of the value under the binder's
-//! cast to the column's GEOMETRY, where the child is a projection holding it (INSERT ... SELECT, UPDATE ... SET;
-//! owner, 2026-11-30: from the plan, else the default). A VALUES list's constants are folded before the plan, and
-//! their CRS with them: the default then. A CRS that names no SRID is refused by name.
+//! Spec 093 T6 (D6 § Write): the SRID a spatial column's values take -- the CRS of the value the binder cast to
+//! the column's GEOMETRY (owner, 2026-11-30: from the plan, else the default). MSSQLOptimizer's pre-optimize hook
+//! (`KeepSpatialCrsUnderDml`) leaves that cast out, so the child's type carries the CRS, a folded constant's too (a
+//! VALUES list, a constant SET); with the optimizer off the cast is still in the projection, and read there. A CRS
+//! that names no SRID is refused by name.
 static uint32_t SourceSrid(optional_ptr<PhysicalOperator> plan, idx_t chunk_column, const MSSQLColumnInfo &col) {
 	uint32_t srid = DefaultSrid(col.sql_type_name);
-	if (!col.IsSpatial() || !plan || plan->type != PhysicalOperatorType::PROJECTION) {
+	if (!col.IsSpatial() || !plan) {
+		return srid;
+	}
+	if (chunk_column < plan->types.size()) {
+		const auto &type = plan->types[chunk_column];
+		if (type.id() == LogicalTypeId::GEOMETRY && GeoType::HasCRS(type)) {
+			return mssql::codec::spatial::ColumnSridOf(type, srid, col.name);
+		}
+	}
+	if (plan->type != PhysicalOperatorType::PROJECTION) {
 		return srid;
 	}
 	auto &list = plan->Cast<PhysicalProjection>().select_list;
@@ -54,14 +65,7 @@ static uint32_t SourceSrid(optional_ptr<PhysicalOperator> plan, idx_t chunk_colu
 		return srid;
 	}
 	const auto source = BoundCastExpression::SourceType(list[chunk_column]->Cast<BoundFunctionExpression>());
-	string crs;
-	if (mssql::codec::spatial::SridOfType(source, srid, crs) == mssql::codec::spatial::SridAnswer::Unknown) {
-		throw InvalidInputException(
-			"MSSQL: column '%s': the CRS %s names no SRID SQL Server stores; cast the value "
-			"to GEOMETRY('EPSG:<srid>')",
-			col.name, crs);
-	}
-	return srid;
+	return mssql::codec::spatial::ColumnSridOf(source, srid, col.name);
 }
 
 //! Spec 093 T6: spatial_validate's validator for a statement writing `columns` of this catalog -- null when none is

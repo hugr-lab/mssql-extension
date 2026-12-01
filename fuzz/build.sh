@@ -157,7 +157,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -222,6 +222,11 @@ fi
 if want ssclrt; then
 	SSCLRT_OBJS="$(compile_objs ssclrt "${REPO}/src/codec/clr/ssclrt_wkb.cpp")"
 	build_harness fuzz_ssclrt fuzz_ssclrt.cc ${SSCLRT_OBJS}
+fi
+if want ssclrt_write; then
+	# Spec 093 T6: the write kernel, checked against the read kernel it must feed.
+	SSCLRT_WRITE_OBJS="$(compile_objs ssclrt_write "${REPO}/src/codec/clr/ssclrt_write.cpp" "${REPO}/src/codec/clr/ssclrt_wkb.cpp")"
+	build_harness fuzz_ssclrt_write fuzz_ssclrt_write.cc ${SSCLRT_WRITE_OBJS}
 fi
 # 5b'''. A hierarchyid's bit string as its ToString() text (spec 093 T4, D5): one source, DuckDB-free.
 #       Not a default target either; the weekly run fuzzes it through .clusterfuzzlite/extra_targets.
@@ -457,7 +462,7 @@ fi
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
 	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci \
-	backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary; do
+	backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue
 	if [[ -d "${HERE}/corpus/${t}" ]]; then

@@ -502,7 +502,7 @@ bool SsclrtEncoder::LineHolds(const Figure &figure, uint32_t dims) {
 	return false;
 }
 
-EncodeStatus SsclrtEncoder::RingHolds(const Figure &figure, uint32_t dims, bool &holds) {
+EncodeStatus SsclrtEncoder::RingHolds(const Figure &figure, uint32_t dims, const RingExtremes *extremes, bool &holds) {
 	const uint32_t last = figure.count - 1;
 	const double x0 = Coordinate(figure, dims, 0, 0);
 	const double y0 = Coordinate(figure, dims, 0, 1);
@@ -515,14 +515,28 @@ EncodeStatus SsclrtEncoder::RingHolds(const Figure &figure, uint32_t dims, bool 
 		return EncodeStatus::OpenRing;	// the bulk load would fail on it (6522)
 	}
 	// G8: fewer than three distinct points, or all of them collinear: V 0, the server's answer. A point off the
-	// line through the first two distinct ones, decided exactly.
+	// line through two distinct ones, decided exactly (Shewchuk's orient2d) but for an underflow: a product below
+	// the smallest double loses its tail, so a ring of near-subnormal coordinates can read as collinear.
+	holds = false;
+	if (extremes) {
+		const double lx = Coordinate(figure, dims, extremes->low, 0);
+		const double ly = Coordinate(figure, dims, extremes->low, 1);
+		const double hx = Coordinate(figure, dims, extremes->high, 0);
+		const double hy = Coordinate(figure, dims, extremes->high, 1);
+		if (lx == hx && ly == hy) {
+			return EncodeStatus::Ok;  // one point
+		}
+		for (uint32_t i = 0; i < last && !holds; i++) {
+			holds = Orient2D(lx, ly, hx, hy, Coordinate(figure, dims, i, 0), Coordinate(figure, dims, i, 1)) != 0;
+		}
+		return EncodeStatus::Ok;
+	}
 	uint32_t second = 0;
 	for (uint32_t i = 1; i <= last && second == 0; i++) {
 		if (Coordinate(figure, dims, i, 0) != x0 || Coordinate(figure, dims, i, 1) != y0) {
 			second = i;
 		}
 	}
-	holds = false;
 	if (second != 0) {
 		const double x1 = Coordinate(figure, dims, second, 0);
 		const double y1 = Coordinate(figure, dims, second, 1);
@@ -533,20 +547,89 @@ EncodeStatus SsclrtEncoder::RingHolds(const Figure &figure, uint32_t dims, bool 
 	return EncodeStatus::Ok;
 }
 
-bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims) {
-	// GDAL's orientation: the polygon is the smaller part of the sphere (H 0) -- an exterior ring (attribute 2)
-	// counterclockwise, a hole clockwise -- by the ring's signed area in longitude / latitude.
-	double signed_area = 0;
-	double x = Coordinate(figure, dims, 0, 0);
-	double y = Coordinate(figure, dims, 0, 1);
-	for (uint32_t i = 1; i < figure.count; i++) {
-		const double nx = Coordinate(figure, dims, i, 0);
-		const double ny = Coordinate(figure, dims, i, 1);
-		signed_area += x * ny - nx * y;
-		x = nx;
-		y = ny;
+namespace {
+
+//! a before b: by X, then by Y (an order of the points by value, for a predicate's arguments).
+inline bool Before(double ax, double ay, double bx, double by) {
+	return ax < bx || (ax == bx && ay < by);
+}
+
+//! The sign of orient2d(a, b, c) for a and c in either order: computed with them by value, so the two orders
+//! answer exactly opposite signs.
+int OrientSign(double ax, double ay, double bx, double by, double cx, double cy) {
+	if (Before(cx, cy, ax, ay)) {
+		return -OrientSign(cx, cy, bx, by, ax, ay);
 	}
-	return figure.attribute == 2 ? signed_area < 0 : signed_area > 0;
+	const double det = Orient2D(ax, ay, bx, by, cx, cy);
+	return det > 0 ? 1 : (det < 0 ? -1 : 0);
+}
+
+}  // namespace
+
+SsclrtEncoder::RingExtremes SsclrtEncoder::Extremes(const Figure &figure, uint32_t dims) {
+	// Over the ring's points but its closing one: the lowest-rightmost (GDAL's pivot) and the highest-leftmost.
+	RingExtremes e;
+	double lx = Coordinate(figure, dims, 0, 0), ly = Coordinate(figure, dims, 0, 1);
+	double hx = lx, hy = ly;
+	for (uint32_t i = 1; i + 1 < figure.count; i++) {
+		const double x = Coordinate(figure, dims, i, 0);
+		const double y = Coordinate(figure, dims, i, 1);
+		if (y < ly || (y == ly && x > lx)) {
+			lx = x;
+			ly = y;
+			e.low = i;
+			e.low_repeated = false;
+		} else if (y == ly && x == lx) {
+			e.low_repeated = true;
+		}
+		if (y > hy || (y == hy && x < hx)) {
+			hx = x;
+			hy = y;
+			e.high = i;
+		}
+	}
+	return e;
+}
+
+bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtremes &e) {
+	// GDAL's orientation: the polygon is the smaller part of the sphere (H 0) -- an exterior ring (attribute 2)
+	// counterclockwise, a hole clockwise -- decided in longitude / latitude as OGRLinearRing::isClockwise decides
+	// it: the turn at the lowest-rightmost vertex, a vertex of the hull, else (the vertex repeated, a neighbour on
+	// it, or the turn straight) the signed area. Each computed from the points by value, so the reversed ring gets
+	// exactly the opposite answer (exact, but for a product past the smallest double, rounded alike both ways).
+	const uint32_t n = figure.count - 1;  // the closing point is the first; a ring has four points at least
+	int sign = 0;
+	if (!e.low_repeated) {
+		const uint32_t prev = e.low == 0 ? n - 1 : e.low - 1;
+		const uint32_t next = e.low + 1 == n ? 0 : e.low + 1;
+		sign = OrientSign(Coordinate(figure, dims, prev, 0), Coordinate(figure, dims, prev, 1),
+						  Coordinate(figure, dims, e.low, 0), Coordinate(figure, dims, e.low, 1),
+						  Coordinate(figure, dims, next, 0), Coordinate(figure, dims, next, 1));
+	}
+	if (sign == 0) {
+		sign = AreaSign(figure, dims);
+	}
+	return figure.attribute == 2 ? sign < 0 : sign > 0;
+}
+
+int SsclrtEncoder::AreaSign(const Figure &figure, uint32_t dims) {
+	// Twice the signed area, sum of x_i * y_(i+1) - x_(i+1) * y_i, as an exact expansion: each product split by
+	// TwoProduct, so an edge walked backwards gives exactly the opposite components and the sum, in any order,
+	// the opposite sign. Only for a degenerate turn: a ring's every edge costs an expansion sum.
+	std::vector<double> sum(1, 0.0), next;
+	double term[4];
+	for (uint32_t i = 0; i + 1 < figure.count; i++) {
+		double p1, p0, q1, q0;
+		TwoProduct(Coordinate(figure, dims, i, 0), Coordinate(figure, dims, i + 1, 1), p1, p0);
+		TwoProduct(Coordinate(figure, dims, i + 1, 0), Coordinate(figure, dims, i, 1), q1, q0);
+		TwoTwoDiff(p1, p0, q1, q0, term);
+		next.resize(sum.size() + 4);
+		const int length = FastExpansionSumZeroElim(static_cast<int>(sum.size()), sum.data(), 4, term, next.data());
+		next.resize(static_cast<size_t>(length));
+		sum.swap(next);
+	}
+	const double top = sum.back();	// the largest component carries the sign
+	return top > 0 ? 1 : (top < 0 ? -1 : 0);
 }
 
 namespace {
@@ -598,20 +681,46 @@ EncodeStatus SsclrtEncoder::Write(const Record &r, uint8_t *dst, uint32_t srid, 
 	const uint32_t dims = r.dims;
 	const Figure *figures = single ? &r.single : figures_.data() + r.figure_begin;
 	const size_t figure_count = single ? 1 : r.figure_count;
+	// The Z block, then the M block, after the points: a figure's own run of each written with its points, so its
+	// orientation is decided once.
+	const size_t block = static_cast<size_t>(r.point_count) * 8;
+	uint8_t *const extra = d + 2 * block;
+	size_t at_point = 0;
 	for (size_t fi = 0; fi < figure_count; fi++) {
 		const auto &f = figures[fi];
 		// V's checks, stopping at the point that decides them; the figure is in cache for the copy that follows.
+		bool reverse = false;
 		if (f.kind == 1) {
 			valid = valid && LineHolds(f, dims);
 		} else if (f.kind == 2) {
 			bool holds;
-			const auto ring = RingHolds(f, dims, holds);
-			if (ring != EncodeStatus::Ok) {
-				return ring;
+			if (geography_) {
+				// A ring the kernel may reverse: both decisions the points', not their order's (one scan for both).
+				const auto extremes = Extremes(f, dims);
+				const auto ring = RingHolds(f, dims, &extremes, holds);
+				if (ring != EncodeStatus::Ok) {
+					return ring;
+				}
+				reverse = Reversed(f, dims, extremes);
+			} else {
+				const auto ring = RingHolds(f, dims, nullptr, holds);
+				if (ring != EncodeStatus::Ok) {
+					return ring;
+				}
 			}
 			valid = valid && holds;
 		}
-		const bool reverse = geography_ && f.kind == 2 && Reversed(f, dims);
+		for (uint32_t ordinate = 2; ordinate < dims; ordinate++) {	// Z, then M
+			uint8_t *o = extra + (ordinate - 2) * block + at_point * 8;
+			for (uint32_t i = 0; i < f.count; i++) {
+				const double v = Coordinate(f, dims, reverse ? f.count - 1 - i : i, ordinate);
+				if (std::isinf(v)) {
+					return EncodeStatus::NotFinite;
+				}
+				PutF64(o, Positive(v));	 // a NaN as the server's (a missing Z / M)
+			}
+		}
+		at_point += f.count;
 		if (!geography_ && dims == 2 && f.little && HostIsLittle()) {
 			if (!CopyPlanar(f.source, f.count, d)) {
 				return EncodeStatus::NotFinite;
@@ -646,19 +755,7 @@ EncodeStatus SsclrtEncoder::Write(const Record &r, uint8_t *dst, uint32_t srid, 
 			d += 16;
 		}
 	}
-	for (uint32_t ordinate = 2; ordinate < dims; ordinate++) {	// Z, then M
-		for (size_t fi = 0; fi < figure_count; fi++) {
-			const auto &f = figures[fi];
-			for (uint32_t i = 0; i < f.count; i++) {
-				const double v =
-					Coordinate(f, dims, geography_ && f.kind == 2 && Reversed(f, dims) ? f.count - 1 - i : i, ordinate);
-				if (std::isinf(v)) {
-					return EncodeStatus::NotFinite;
-				}
-				PutF64(d, Positive(v));	 // a NaN as the server's (a missing Z / M)
-			}
-		}
-	}
+	d = extra + static_cast<size_t>(dims - 2) * block;
 	if (valid) {
 		*properties |= 0x04;
 	}

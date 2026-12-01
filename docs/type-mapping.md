@@ -211,15 +211,69 @@ scan refused them.
   - `'geometry'` (the default): the types above;
   - `'wkb'`: `BLOB`, the ISO WKB, the curves in their ISO forms (8 CircularString, 9 CompoundCurve, 10
     CurvePolygon) and FullGlobe as type 126, as `AsBinaryZM()` writes them;
-  - `'native'`: `BLOB`, the stored MS-SSCLRT bytes (they load back by `CAST(… AS geometry)`). An
-    `INSERT` or `UPDATE` of such a column through the catalog is refused by name: the write path sends
-    WKB, and these bytes are not WKB. An `INSERT … SELECT` pushed to the server whole copies the column
-    there, and is not affected.
+  - `'native'`: `BLOB`, the stored MS-SSCLRT bytes. Written back as they are, on every path (see the
+    write below): bytes read from the server carry its own flags; a BLOB made elsewhere is the writer's to
+    vouch for.
 - Filters, ORDER BY and keys on a spatial column are never pushed to the server (it has no comparison of
   them a filter could use); `IS NULL` / `IS NOT NULL` and `count(g)` are, in every `geometry_as`.
-- Writes are unchanged by T5 (spec 093 T6 takes the SRID from the CRS): the statement path sends
-  `STGeomFromWKB(0x…, 0)` (`geography`: 4326), which takes ISO Z / M (G7). The server refuses a NaN
-  point, so a POINT EMPTY read this way does not write back until T6.
+
+#### Writing geometry / geography (spec 093 T6)
+
+A `GEOMETRY` (or a `BLOB` of WKB under `geometry_as 'wkb'`) is written as the bytes SQL Server stores,
+MS-SSCLRT, built on the client by a vectorized kernel (`src/codec/clr/ssclrt_write.cpp`), as GDAL's
+MSSQLSpatial driver builds them. The server converts nothing:
+
+| path | how the value travels |
+|---|---|
+| COPY, CTAS, an INSERT past `mssql_insert_bcp_threshold` | INSERT BULK straight into the target, the column declared `varbinary(max)` in the bulk metadata under the statement's declared `geometry` / `geography` (the server refuses the UDT itself there); parallel writers, TABLOCK and minimal logging as for any type |
+| a staged UPDATE / DELETE, a staged MERGE | the same bytes into `#stage` / `#src`, on the same wire |
+| INSERT … VALUES below the threshold, the UPDATE VALUES join | `CAST(0x<bytes> AS geometry)` (`geography`), until row DML moves to RPC parameters (#515) |
+| a DML pushed to the server whole | a constant as a `geometry` / `geography` RPC parameter; a column copied on the server |
+
+- **SRID**: SQL Server keeps one per value, DuckDB a CRS per column type. A `geography` target is 4326
+  (DuckDB's binder refuses another CRS for `GEOMETRY('OGC:CRS84')`). A `geometry` target takes the source's
+  CRS where the plan shows it: `EPSG:n` is n, `OGC:CRS84` 4326, `OGC:CRS83` 4269, `OGC:CRS27` 4267, else
+  the EPSG code DuckDB identifies; no CRS is 0. A CRS that names no EPSG code is refused by name before
+  anything is sent:
+
+  ```
+  MSSQL: column "g": the CRS ... names no SRID SQL Server stores; cast the value to GEOMETRY('EPSG:<srid>')
+  ```
+
+- **The valid flag (V)**: the server takes it as given on client bytes and never recomputes it. A value
+  marked valid that is not answers wrongly (a bowtie has area 0); one marked invalid fails every method
+  until `MakeValid()`. The kernel sets it by simple checks, as GDAL does without GEOS:
+  - a point or a multipoint: valid (a non-finite X / Y other than POINT EMPTY's NaN is refused by name);
+  - a line: invalid only when it has fewer than two points differing in X / Y (the server agrees on every
+    such line; its own rule runs on a snapped grid and is not reproduced);
+  - a polygon: a ring not closed in X / Y, or of fewer than four points, is **refused by name**; a ring with
+    fewer than three distinct points, or all collinear, makes it invalid; anything else is marked valid.
+    **A self-intersecting polygon (a bowtie, a hole outside its shell) is stored as valid and answers
+    wrongly on the server.** Run `ST_MakeValid` in DuckDB before the write, or set `spatial_validate`.
+- **`spatial_validate`** (the setting `mssql_spatial_validate`, default false; the ATTACH option
+  `spatial_validate` over it; COPY's `SPATIAL_VALIDATE` over both): the valid flag is also the `spatial`
+  extension's `ST_IsValid` (GEOS), once per chunk's column, on every path. Set while `spatial` is not
+  loaded, a write of a spatial column is refused before anything is sent:
+
+  ```
+  MSSQL: spatial_validate checks each geometry / geography value written with the spatial extension's
+  ST_IsValid, which is not loaded: INSTALL spatial; LOAD spatial -- or SET mssql_spatial_validate = false
+  (the ATTACH / COPY option spatial_validate likewise)
+  ```
+
+  A `BLOB` source (`geometry_as 'wkb'` / `'native'`) is not checked: `ST_IsValid` takes a `GEOMETRY`.
+- **`geography`**: every polygon is written as the smaller part of the sphere -- an exterior ring turned
+  counterclockwise, a hole clockwise, in longitude / latitude, as GDAL's `isClockwise` decides it (the turn
+  at the ring's lowest-rightmost vertex; its signed area where that turn is straight or the vertex repeats;
+  both exact) -- so a polygon larger than a hemisphere cannot be written, and the larger-than-a-hemisphere
+  flag is never set. A ring with no area keeps its direction.
+  An edge between antipodal points and a latitude beyond ±90 are refused by name (the server refuses them).
+- **POINT EMPTY** is written as the server stores it (a point shape with no figure), the value or a member.
+- **CTAS and COPY create `geometry`** from a `GEOMETRY` source of any CRS (a `geography` table is created
+  first by the user).
+- Bytes equal the server's own (`STGeomFromWKB`) for every value of the G1 corpus a `GEOMETRY` holds, but
+  two: a `geography` polygon larger than a hemisphere, and an invalid `geography` line, which the server
+  writes in version 2 (the kernel writes version 1, which the server takes).
 
 ### HIERARCHYID and user CLR types
 

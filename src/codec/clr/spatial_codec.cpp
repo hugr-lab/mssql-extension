@@ -104,6 +104,18 @@ inline void PutPlpFrame(uint8_t *out, uint32_t size) {
 
 }  // namespace
 
+uint32_t ColumnSridOf(const LogicalType &type, uint32_t fallback, const std::string &column) {
+	uint32_t srid = fallback;
+	std::string crs;
+	if (SridOfType(type, srid, crs) == SridAnswer::Unknown) {
+		throw InvalidInputException(
+			"MSSQL: column \"%s\": the CRS %s names no SRID SQL Server stores; cast the "
+			"value to GEOMETRY('EPSG:<srid>')",
+			column, crs);
+	}
+	return srid;
+}
+
 SridAnswer SridOfCrs(const std::string &definition, uint32_t &srid) {
 	const std::string text = StringUtil::Upper(StringUtil::Replace(definition, " ", ""));
 	if (text.empty()) {

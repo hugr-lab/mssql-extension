@@ -97,6 +97,14 @@ void CTASExecutionState::Initialize(MSSQLCatalog &catalog_ref, CTASTarget target
 	phase = CTASPhase::PENDING;
 	start_time = std::chrono::steady_clock::now();
 
+	// Spec 093 T6: a geometry column's CRS that names no SRID is refused here, before the CREATE (the load takes
+	// each column's SRID again, from the same type).
+	for (const auto &column : columns) {
+		if (column.duckdb_type.id() == LogicalTypeId::GEOMETRY) {
+			codec::spatial::ColumnSridOf(column.duckdb_type, 0, column.name);
+		}
+	}
+
 	// Generate DDL SQL
 	ddl_sql = MSSQLDDLTranslator::TranslateCreateTableFromSchema(target.schema_name, target.table_name, columns);
 	// Spec 060 D5/D9: DATA_COMPRESSION rides inside the CREATE; a clustered index
@@ -180,14 +188,7 @@ void CTASExecutionState::ExecuteDDL(ClientContext &context) {
 				col.mssql_type = columns[i].mssql_type;
 				if (columns[i].duckdb_type.id() == LogicalTypeId::GEOMETRY) {
 					// Spec 093 T6: the statement path's literal in the SRID of the source's CRS, as the bulk wire's.
-					uint32_t srid = 0;
-					string crs;
-					if (codec::spatial::SridOfType(columns[i].duckdb_type, srid, crs) ==
-						codec::spatial::SridAnswer::Unknown) {
-						throw InvalidInputException("MSSQL: column \"%s\": the CRS %s names no SRID SQL Server stores",
-													columns[i].name, crs);
-					}
-					col.srid = srid;
+					col.srid = codec::spatial::ColumnSridOf(columns[i].duckdb_type, 0, columns[i].name);
 					if (!spatial_validator_bound) {
 						spatial_validator = codec::spatial::ValidatorFor(context, catalog->SpatialValidateOption());
 						spatial_validator_bound = true;

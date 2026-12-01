@@ -12,8 +12,10 @@
 # as its OWN Spatial Type Binary Format, so it failed with
 #   [6522] … 24210: Geometry type with an unexpected version of 0 received.
 # The heads of the two encodings differ — WKB `0x01 01000000 <coords>` against
-# internal `0xe6100000 01 0c <the same coords>` — so no cast could bridge them;
-# `STGeomFromWKB` is the server-side reader for the form we have.
+# internal `0xe6100000 01 0c <the same coords>` — so no cast could bridge them.
+# Since spec 093 T6 the client builds the internal form itself (ssclrt_write) on
+# every path: the bulk wire, `CAST(0x… AS geometry)` on the statement path, a
+# UDT parameter for a pushed constant; the SRID is the source's CRS.
 #
 # Nothing here needs the DuckDB `spatial` extension: the values come from SQL
 # Server and go back to SQL Server.
@@ -261,6 +263,98 @@ SELECT * FROM mssql_scan('geoi', 'SELECT id, g.STSrid, g.STAsText() FROM dbo.Geo
 
 statement ok
 SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoSrid; DROP TABLE dbo.GeoSridCtas');
+
+# Spec 093 T6: the SRID of a constant. The optimizer folds the binder's cast to the column's GEOMETRY into a VALUES
+# list's constants and a constant SET, CRS and all, so the plan no longer showed it and they were written with SRID
+# 0; MSSQLOptimizer's pre-optimize hook keeps the value before that cast (KeepSpatialCrsUnderDml). One CRS for a
+# VALUES list's column: mixed with a value of none, the list is a bare GEOMETRY, SRID 0.
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE IF EXISTS dbo.GeoConstSrid; CREATE TABLE dbo.GeoConstSrid (id int PRIMARY KEY, g geometry)');
+
+statement ok
+INSERT INTO geoi.dbo.GeoConstSrid VALUES (1, ST_SetCRS('POINT(1 2)'::GEOMETRY, 'EPSG:3857')), (2, ST_SetCRS('POINT(3 2)'::GEOMETRY, 'EPSG:3857'));
+
+statement ok
+INSERT INTO geoi.dbo.GeoConstSrid (g, id) VALUES (ST_SetCRS('POINT(1 2)'::GEOMETRY, 'EPSG:4269'), 3);
+
+statement ok
+INSERT INTO geoi.dbo.GeoConstSrid VALUES (4, ST_SetCRS('POINT(1 2)'::GEOMETRY, 'EPSG:3857')), (5, 'POINT(3 2)'::GEOMETRY);
+
+statement ok
+INSERT INTO geoi.dbo.GeoConstSrid VALUES (6, 'POINT(1 1)'::GEOMETRY('OGC:CRS84'));
+
+# A constant SET on the row path (not pushed): the VALUES join and the staged join.
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+UPDATE geoi.dbo.GeoConstSrid SET g = ST_SetCRS('POINT(5 5)'::GEOMETRY, 'EPSG:32633') WHERE id = 2;
+
+statement ok
+SET mssql_dml_stage_threshold = 0;
+
+statement ok
+UPDATE geoi.dbo.GeoConstSrid SET g = ST_SetCRS('POINT(6 6)'::GEOMETRY, 'EPSG:31467') WHERE id = 3;
+
+statement ok
+RESET mssql_dml_stage_threshold;
+
+statement ok
+RESET mssql_dml_pushdown;
+
+query III
+SELECT * FROM mssql_scan('geoi', 'SELECT id, g.STSrid, g.STAsText() FROM dbo.GeoConstSrid ORDER BY id');
+----
+1	3857	POINT (1 2)
+2	32633	POINT (5 5)
+3	31467	POINT (6 6)
+4	0	POINT (1 2)
+5	0	POINT (3 2)
+6	4326	POINT (1 1)
+
+# A CRS that names no SRID (a full WKT2 definition DuckDB takes, with no identifier) is refused by name before
+# anything is sent, on every path: no row, no table.
+statement error
+INSERT INTO geoi.dbo.GeoConstSrid VALUES (10, 'POINT(1 2)'::GEOMETRY('GEOGCRS["custom",DATUM["d",ELLIPSOID["e",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["lat",north],AXIS["lon",east],ANGLEUNIT["degree",0.0174532925199433]]'));
+----
+the CRS custom names no SRID SQL Server stores
+
+statement error
+INSERT INTO geoi.dbo.GeoConstSrid SELECT i, 'POINT(1 2)'::GEOMETRY('GEOGCRS["custom",DATUM["d",ELLIPSOID["e",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["lat",north],AXIS["lon",east],ANGLEUNIT["degree",0.0174532925199433]]') FROM range(100, 1600) t(i);
+----
+the CRS custom names no SRID SQL Server stores
+
+statement error
+UPDATE geoi.dbo.GeoConstSrid SET g = 'POINT(1 2)'::GEOMETRY('GEOGCRS["custom",DATUM["d",ELLIPSOID["e",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["lat",north],AXIS["lon",east],ANGLEUNIT["degree",0.0174532925199433]]') WHERE id = 1;
+----
+the CRS custom names no SRID SQL Server stores
+
+statement error
+COPY (SELECT 1 AS id, 'POINT(1 2)'::GEOMETRY('GEOGCRS["custom",DATUM["d",ELLIPSOID["e",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["lat",north],AXIS["lon",east],ANGLEUNIT["degree",0.0174532925199433]]') AS g) TO 'geoi.dbo.GeoCrsCopy' (FORMAT bcp);
+----
+the CRS custom names no SRID SQL Server stores
+
+statement error
+CREATE TABLE geoi.dbo.GeoCrsCtas AS SELECT 'POINT(1 2)'::GEOMETRY('GEOGCRS["custom",DATUM["d",ELLIPSOID["e",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["lat",north],AXIS["lon",east],ANGLEUNIT["degree",0.0174532925199433]]') AS g;
+----
+the CRS custom names no SRID SQL Server stores
+
+query III
+SELECT * FROM mssql_scan('geoi', 'SELECT (SELECT COUNT(*) FROM dbo.GeoConstSrid), OBJECT_ID(''dbo.GeoCrsCopy''), OBJECT_ID(''dbo.GeoCrsCtas'')');
+----
+6	NULL	NULL
+
+# A COPY that creates its table takes the SRID too (the load columns are then the new table's, which carry none).
+statement ok
+COPY (SELECT 1 AS id, ST_SetCRS('POINT(1 2)'::GEOMETRY, 'EPSG:3857') AS g) TO 'geoi.dbo.GeoCopyNew' (FORMAT bcp);
+
+query I
+SELECT * FROM mssql_scan('geoi', 'SELECT g.STSrid FROM dbo.GeoCopyNew');
+----
+3857
+
+statement ok
+SELECT mssql_exec('geoi', 'DROP TABLE dbo.GeoConstSrid; DROP TABLE dbo.GeoCopyNew');
 
 # Spec 093 T6: spatial_validate asks the spatial extension's ST_IsValid, refused by name while spatial is not loaded
 # (the development pin has no spatial build: GEOS's verdict itself is test_spatial_validate's, with a stand-in);

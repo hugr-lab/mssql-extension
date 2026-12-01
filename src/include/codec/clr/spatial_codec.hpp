@@ -67,6 +67,9 @@ void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata 
 //! that names no EPSG code (a PROJJSON / WKT2 definition): the writer refuses it by name.
 enum class SridAnswer : uint8_t { NoCrs, Known, Unknown };
 SridAnswer SridOfType(const LogicalType &type, uint32_t &srid, std::string &why);
+//! A column's SRID from its type's CRS, `fallback` for a type with none; a CRS that names no SRID refused by name
+//! (the one wording for every path).
+uint32_t ColumnSridOf(const LogicalType &type, uint32_t fallback, const std::string &column);
 //! The same for a CRS's definition text (`EPSG:3857`, `OGC:CRS84`, `4326`).
 SridAnswer SridOfCrs(const std::string &definition, uint32_t &srid);
 

@@ -492,8 +492,12 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
     server sets L on a degenerate one too, G8); V by the checks below; H never.
   - Figures and shapes as the server writes them (G1's forms: ring attributes 2 exterior / 0 interior, 1 a line
     or a point; a POINT EMPTY a POINT shape with no figure); no curves (a DuckDB GEOMETRY holds none).
-  - **`geography` rings, as GDAL orients them:** an exterior ring counterclockwise and a hole clockwise (by the
-    ring's signed area in longitude / latitude), so every polygon is the smaller part of the sphere and H is 0.
+  - **`geography` rings, as GDAL orients them:** an exterior ring counterclockwise and a hole clockwise, in
+    longitude / latitude, decided as `OGRLinearRing::isClockwise` decides it -- the turn at the ring's
+    lowest-rightmost vertex (a vertex of its hull), else, the vertex repeated or the turn straight, its signed area
+    -- both exact here (Shewchuk's `orient2d`, the area an exact expansion), and the reversed ring's answer the
+    exact opposite: a ring written backwards and read back is written again alike (`fuzz_ssclrt_write`). A ring
+    with no area keeps its direction. So every polygon is the smaller part of the sphere and H is 0.
     DuckDB has no geography type and its sources (GeoParquet, GeoPackage) carry no larger-than-a-hemisphere
     meaning. A polygon meant to be larger than a hemisphere cannot be written (documented; G1's `g_poly_big` /
     `g_mpoly_big` are the kernel's two exceptions). A ring across the antimeridian is oriented by its planar area,
@@ -515,10 +519,12 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
       wrongly on the server: the docs say so beside the ways out -- `ST_MakeValid` in DuckDB before the write,
       or `spatial_validate`.
   - **`spatial_validate`** (BOOLEAN, default false; the setting `mssql_spatial_validate`, the ATTACH option
-    `spatial_validate` over it, COPY's option over both; owner, 2026-11-30): on the bulk wire, V is the simple
-    checks AND the `spatial` extension's `ST_IsValid` (GEOS), as GDAL sets it -- looked up in DuckDB's catalog and
-    run once per chunk on the column's values that hold a line or a polygon. Set while `spatial` is not loaded,
-    the write is refused by name at planning (`LOAD spatial`). GEOS's rules are not the server's (G8): a value it
+    `spatial_validate` over it, COPY's option over both; owner, 2026-11-30): V is the simple checks AND the
+    `spatial` extension's `ST_IsValid` (GEOS), as GDAL sets it -- bound from DuckDB's catalog when a statement
+    writing a spatial column is planned and run once per chunk on the column (a `BLOB` source -- `geometry_as
+    'wkb'` / `'native'` -- is not checked: `ST_IsValid` takes a `GEOMETRY`). Set while `spatial` is not loaded,
+    the write is refused by name at planning (`LOAD spatial`; a pushed constant, whose UDT parameter carries no
+    verdict, goes as the literal). GEOS's rules are not the server's (G8): a value it
     calls invalid is stored with V 0 and fails the server's methods until `MakeValid()`; that is what the setting
     asks for. GEOS is not linked into the extension (LGPL; `spatial` carries it). Every path applies it, the
     statement path's literal included.
@@ -610,6 +616,62 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
   server: every value against `AsBinaryZM()` / `CAST(g AS varbinary(max))`, the curves NULL with the
   warning, the raw scan in its three binds, the 079 vehicle, RETURNING, a Z / M value written back);
   `fuzz_ssclrt`, seeded from G1's stored bytes.
+
+**T6 as built** (2026-12-01).
+- **The kernel**: `codec/clr/ssclrt_write.{hpp,cpp}` (`SsclrtEncoder`), DuckDB-free. Two passes per column, as
+  the string kernels: `Add` reads a value's structure only (types, counts, figures and shapes, the size it will
+  take; a lone point or line of two points by a path with no arrays), `Write` copies the coordinates from the
+  WKB straight into the wire buffer (a little-endian 2D geometry figure by `CopyPlanar`, a loop the compiler
+  vectorizes, finiteness ORed over the exponent bits) and makes every check that needs them on the way: V's,
+  finiteness, latitude, antipodal edges, the ring's closure. V is patched into the properties byte at the end.
+  Orientation and collinearity are exact (`Orient2D`, Shewchuk's adaptive predicate; the fallback area an exact
+  expansion). G1's bytes equal the server's but for the two named (`test_ssclrt_write`). Measured on the M-series
+  laptop (`make bench-spatial-write`, plan + scatter): a point 14.6 ns (a varbinary of the same bytes 7.5), a line
+  of 10 points 28, a polygon of 5 points 30, of 100 points 115 (varbinary 47).
+- **The column**: `codec/clr/spatial_codec` -- `PlanColumn` (the column's records and wire lengths, a `thread_local`
+  plan per column kept across chunks), `ScatterBlock` (the PLP frame, the record written in place, its verdict),
+  `EncodeToBcp` (the row path), `SpatialLiteral` (`MSSQLValueSerializer`, the statement path's `CAST(0x… AS …)`).
+  The BCP column is `BIGVARBINARY` 0xFFFF in COLMETADATA (`BCPColumnMetadata::FromServerColumn`) and `geometry` /
+  `geography` in INSERT BULK's declaration; `BulkWireTakesType` takes them, so an INSERT past the threshold, a
+  staged UPDATE / DELETE's `#stage` and a staged MERGE's `#src` load them like any type. `geometry_as 'native'`'s
+  BLOB is copied as it is (`SpatialColumnPlan::native`); `RefuseNativeSpatialWrite` is gone.
+- **SRID**: `SridOfType` / `SridOfCrs` (`spatial_codec`): the column's DuckDB type's CRS, `ColumnSridOf` the one
+  refusal of a CRS naming no SRID (at COPY's bind, before a CTAS's CREATE, at an INSERT's / UPDATE's planning).
+  The binder's cast to the column's bare GEOMETRY drops the CRS, and the optimizer folds it into a VALUES list's
+  constants and a constant SET, so the plan no longer showed it (they were written with SRID 0): MSSQLOptimizer's
+  pre-optimize hook (`KeepSpatialCrsUnderDml`) leaves that cast out under an INSERT / UPDATE of a catalog table --
+  in the projection feeding it, and in a VALUES list under it when every row's cast drops one CRS -- and retypes
+  the references to it, so the column's type carries the CRS to the sink; `SourceSrid` (`mssql_catalog_plan`) reads
+  the plan's type, else (the optimizer off) the cast in the projection. COPY takes each spatial load column's SRID
+  from the source column of its name, whichever way its load columns came (a table it created had them from the
+  new table, SRID 0: found writing the tests); CTAS from the source column's type. A staged MERGE strips a GEOMETRY cast over a source with a CRS when it stages
+  (`mssql_merge_rewrite`), so `#src` keeps the CRS. An RPC parameter's from the value's type
+  (`mssql_sql_params`, a UDT parameter: 0xF0, UDT_INFO_IN_RPC `sys.geometry` / `sys.geography`).
+- **A DML pushed whole** (`mssql_node_writer_dml`): a spatial constant -- a GEOMETRY constant, a cast of a string /
+  BLOB constant, `st_geomfromwkb(X'…')` / `st_setcrs(…)`, whatever the rewriter folded it to -- is read into a
+  GEOMETRY value (`ReadSpatialConstant`) and sent as a UDT parameter (`WriteSpatialConstant`), or as the literal
+  under `spatial_validate`; a constant in a CRS that names no SRID, or a `geography` one not 4326, is vetoed (the
+  binder would refuse it unpushed). So an UPDATE of a table with no usable key goes to the server whole.
+- **`spatial_validate`**: `codec/clr/spatial_validate.{hpp,cpp}` (`SpatialValidator`: `st_isvalid(GEOMETRY)` bound
+  through `FunctionBinder`, DuckDB's catalog error for a missing function turned into ours; `Validate` one
+  `ExpressionExecutor` call per chunk's column; `ValidatorFor`: COPY's option, then the ATTACH option, then the
+  setting). Held on `BCPColumnMetadata::validator`, `MSSQLInsertColumn` / `MSSQLUpdateColumn::validator`,
+  `MSSQLStagedDml::spatial_validator`; `SpatialColumnPlan::verdicts` ANDed into V by `ScatterBlock`.
+- **Found building it**: the UPDATE VALUES join's alias `v` was ambiguous beside a CLR-typed column named `v`,
+  whose `v.[v]` the server also reads as the column's member (now `mssql_v`); `fuzz_ssclrt_write` found that the ring checks answered by the points' order (an exterior ring of
+  near-subnormal coordinates read as collinear one way, its orient2d products underflowing, and not the other
+  -- a geography ring the kernel reverses was then written with another V when read back and written again):
+  geography's collinearity is decided against the ring's extreme vertices and its orientation by an exact
+  predicate whose reversed answer is the exact opposite; the Z / M block asked a ring's orientation once per
+  point (now written with each figure's points, the orientation decided once); a VALUES list's constants and a COPY
+  into a table it created were written with SRID 0, and a CRS naming no SRID passed there (and a CTAS refused it
+  after its CREATE): the SRID bullet above.
+- **Tests**: `test/cpp/codec/test_ssclrt_write.cpp` (G1 byte for byte, G8's line rule, the polygon checks,
+  geography's refusals and orientation, a ring and its reverse written alike, every prefix refused),
+  `test_spatial_validate.cpp` (a stand-in `st_isvalid`: the spatial extension has no build for the development
+  pin), `test/sql/insert/insert_geometry.test` (every path on a server, SRIDs, refusals, `spatial_validate`'s
+  refusal and precedence), `fuzz_ssclrt_write` (G1's WKB and the two regressions; checked against the read
+  kernel: what it writes reads back and writes again alike).
 
 ### D7: `json` → `JSON`
 
@@ -821,7 +883,7 @@ it carries DQ-44, decided after the split.
 | **T3** | `vector(n)` as `FLOAT[n]` (D4): the `0xF5` TYPE_INFO and row framing (moved from T0: the server sends it only under VECTORSUPPORT), VECTORSUPPORT, `mssql_vector_support`, the kernel, the JSON fallback (float16 under version 1, every vector without the feature), writes (the bytes as `varbinary` on the bulk path), CTAS / COPY; V1–V6 (measured); the 2025 CI job; `fuzz_vector` | 4.5–5.5 |
 | **T4** | `hierarchyid` on the client (D5); H1; `fuzz_hierarchyid`; a user CLR type read as `BLOB` in a raw scan (moved from T0: testing how the describe reports one needs a CLR assembly, built in a .NET SDK container) | 2–3 |
 | **T5** | spatial read (D6): the MS-SSCLRT kernel, bare read, `GEOMETRY('OGC:CRS84')`, curves and malformed values NULL with a WARNING, `geometry_as`; G1, G3, G6, K1; `fuzz_ssclrt` | 5–7 |
-| **T6** | spatial write (D6, DQ-51): the client kernel (WKB → MS-SSCLRT, V's simple checks, geography rings) on the bulk wire; `STGeomFromWKB` on the statement path (rings oriented, POINT EMPTY as text); `spatial_validate` (`spatial`'s `ST_IsValid`); SRID from the plan's CRS; CTAS / COPY create `geometry`; native writes; G4, G7, G8; `fuzz_ssclrt_write` | 7–9 |
+| **T6** | spatial write (D6, DQ-51): the client kernel (WKB → MS-SSCLRT, V's simple checks, geography rings) on the bulk wire; `CAST(0x… AS geometry)` on the statement path, a UDT parameter for a pushed constant; `spatial_validate` (`spatial`'s `ST_IsValid`); SRID from the plan's CRS; CTAS / COPY create `geometry`; native writes; G4, G7, G8; `fuzz_ssclrt_write` | 7–9 |
 | **T7** | `json` as `JSON` (D7) | 0.5 |
 | **T8** | the backup hookup (D9): `backup_type_forms.cpp`, the vector detection fixed, fixtures per type on 2017–2025; C1. Split (owner, 2026-11-24) into **T8a** the CLR system types (hierarchyid, geometry / geography, `geometry_as` as an ATTACH option and a call parameter; fixture `clr_types`), **T8b** `sql_variant` (its disk form measured, `measured/S1d.md`: `SplitDiskVariant` puts it in the TDS form, T1's `EncodeVariant` reads it; fixture `variant`), **T8c** `datetime2_7_as`, **T8d** `vector` (V4 first). C1 was measured in #616 (fixture `clr`) | 2–3 |
 | **T9** | `datetime2(7)` (D8): the warning, `mssql_datetime2_7_as` and its ATTACH option, the read type through the key / filter / writer checks, the rewritten filters | 3–4 |
