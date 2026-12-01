@@ -1,7 +1,7 @@
 # mssql-extension: extension settings (`SET` in DuckDB)
 
-The reference for every `mssql_*` setting: its default, what it does, and why it is as it is (the issue,
-spec or measurement behind it). It was a section of `CLAUDE.md` and is kept apart so that it is read
+The reference for the `mssql_*` settings: each one's default, what it does, and why it is as it is (the
+issue, spec or measurement behind it). It was a section of `CLAUDE.md` and is kept apart so that it is read
 when needed, not loaded into every session.
 
 **When to read it:**
@@ -10,8 +10,14 @@ when needed, not loaded into every session.
 - when a bug report, a test or a benchmark depends on what a setting does;
 - when you write user documentation for one.
 
-**When to change it:** in the same PR that adds or changes a setting. Every registered setting has a row
-here, test-only ones included. ATTACH options and secret parameters are in `CLAUDE.md`.
+**When to change it:** in the same PR that adds or changes a setting, test-only ones included. ATTACH
+options and secret parameters are in `CLAUDE.md`.
+
+**It is not complete.** The registrations in `src/connection/mssql_settings.cpp` (`AddExtensionOption`)
+are what exists; a setting with no row here is still a setting. Registered with no row, as of the move
+out of `CLAUDE.md`: `mssql_query_timeout`, `mssql_order_pushdown`, `mssql_ctas_text_type`,
+`mssql_ctas_drop_on_failure`, `mssql_statistics_level`, `mssql_statistics_use_dbcc`. Give one its row
+when you next touch it.
 
 | Setting | Default | Description |
 |---------|---------|-------------|

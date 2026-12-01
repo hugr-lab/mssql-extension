@@ -268,8 +268,9 @@ duckdb --unsigned -c "INSTALL mssql FROM local_build_debug; LOAD mssql;"
 
 ## Extension Settings (SET in DuckDB)
 
-Every `mssql_*` setting, with its default, its behaviour and the reason for it, is in
-**`CLAUDE_SETTINGS.md`**. It is not loaded into a session. Read it:
+The `mssql_*` settings, each with its default, its behaviour and the reason for it, are in
+**`CLAUDE_SETTINGS.md`**. It is not loaded into a session, and it is not complete: a setting with no row
+there is still registered in `src/connection/mssql_settings.cpp`. Read it:
 - before you add, rename or remove a setting, or change a default;
 - before you change code that reads a setting, or code whose behaviour a setting switches;
 - when a bug report, a test or a benchmark depends on what a setting does.
@@ -302,9 +303,9 @@ Available in: ATTACH options, ADO.NET connection strings (`SchemaFilter`/`TableF
 
 ## Extension Functions
 
-Every scalar and table function, and `ATTACH … (TYPE mssql_backup)`, with its signature, its behaviour
-and the reason for it, is in **`CLAUDE_FUNCTIONS.md`**. It is not loaded into a session.
-Read it:
+The scalar and table functions, and `ATTACH … (TYPE mssql_backup)`, each with its signature, its
+behaviour and the reason for it, are in **`CLAUDE_FUNCTIONS.md`**. It is not loaded into a session, and
+it is not complete: `duckdb_functions()` lists what is registered. Read it:
 - before you add a function, or change one's parameters, result or behaviour;
 - before you change code a function runs through (`mssql_scan*`, `mssql_dml`, the backup functions);
 - when a bug report or a test depends on what a function does.

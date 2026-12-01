@@ -1,7 +1,7 @@
 # mssql-extension: extension functions
 
-The reference for every scalar and table function the extension registers, and for `ATTACH … (TYPE
-mssql_backup)`: its signature, what it does, and the spec, issue or measurement behind it. It was a
+The reference for the scalar and table functions the extension registers, and for `ATTACH … (TYPE
+mssql_backup)`: each one's signature, what it does, and the spec, issue or measurement behind it. It was a
 section of `CLAUDE.md` and is kept apart so that it is read when needed, not loaded into every session.
 
 **When to read it:**
@@ -12,6 +12,11 @@ section of `CLAUDE.md` and is kept apart so that it is read when needed, not loa
 
 **When to change it:** in the same PR that adds or changes a function. How functions are registered and
 documented (`RegisterDocumentedFunction`, parameter names as API) is in `CLAUDE.md`.
+
+**It is not complete.** What is registered is what exists (`duckdb_functions()` lists it, and
+`test/sql/mssql_function_docs.test` fails a function registered without documentation). Registered with
+no row of their own, as of the move out of `CLAUDE.md`: `mssql_version`, `mssql_backup_refresh`
+(described inside the ATTACH row) and the internal `mssql_catalog_scan`.
 
 | Function | Type | Description |
 |----------|------|-------------|
