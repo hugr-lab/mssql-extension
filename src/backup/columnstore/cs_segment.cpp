@@ -80,10 +80,32 @@ bool KnownBitWidth(uint32_t width) {
 	}
 }
 
+uint64_t SegmentReader::HeadBytes(const uint8_t *data, size_t size) {
+	if (size < SEGMENT_HEADER_SIZE) {
+		return 0;
+	}
+	return SEGMENT_HEADER_SIZE + 8 * (static_cast<uint64_t>(U32(data + 20)) + U32(data + 28));
+}
+
+SegmentReader::SegmentReader(const uint8_t *head, size_t head_size, uint64_t segment_size, bool wide,
+							 uint64_t row_count, WordSource &words, const std::string &what)
+	: words_(&words), row_count_(row_count) {
+	Parse(head, head_size, segment_size, wide, what);
+}
+
 SegmentReader::SegmentReader(const uint8_t *data, size_t size, bool wide, uint64_t row_count, const std::string &what)
 	: row_count_(row_count) {
+	// The words follow the head; a size off its header is refused by the parse before any is read.
+	const uint64_t head = HeadBytes(data, size);
+	own_words_.reset(new SpanWords(data + std::min<uint64_t>(head, size)));
+	words_ = own_words_.get();
+	Parse(data, size, size, wide, what);
+}
+
+void SegmentReader::Parse(const uint8_t *data, size_t head_size, uint64_t segment_size, bool wide,
+						  const std::string &what) {
 	auto refuse = [&](const std::string &why) { throw FormatError("backup: " + what + " (a segment): " + why); };
-	if (size < SEGMENT_HEADER_SIZE) {
+	if (head_size < SEGMENT_HEADER_SIZE) {
 		refuse("shorter than its header");
 	}
 	if (U32(data + 16) != SEGMENT_LOB_TYPE) {
@@ -92,9 +114,13 @@ SegmentReader::SegmentReader(const uint8_t *data, size_t size, bool wide, uint64
 	const uint64_t bookmarks = U32(data + 20), units = U32(data + 28), words = U32(data + 36);
 	width_ = U16(data + 34);
 	min_id_ = static_cast<int64_t>(U64(data + 40));
-	if (SEGMENT_HEADER_SIZE + 8 * (bookmarks + units + words) != size) {
+	if (SEGMENT_HEADER_SIZE + 8 * (bookmarks + units + words) != segment_size) {
 		refuse("48 + 8(B + R + U) = " + std::to_string(SEGMENT_HEADER_SIZE + 8 * (bookmarks + units + words)) +
-			   " bytes, its size " + std::to_string(size));
+			   " bytes, its size " + std::to_string(segment_size));
+	}
+	if (head_size < SEGMENT_HEADER_SIZE + 8 * (bookmarks + units)) {
+		refuse("its head of " + std::to_string(head_size) + " bytes, its header's 48 + 8(B + R) " +
+			   std::to_string(SEGMENT_HEADER_SIZE + 8 * (bookmarks + units)));
 	}
 	if (wide && units % 2 != 0) {
 		refuse("a wide RLE array of " + std::to_string(units) + " units");
@@ -102,10 +128,9 @@ SegmentReader::SegmentReader(const uint8_t *data, size_t size, bool wide, uint64
 	if (width_ != 0 && !KnownBitWidth(width_)) {
 		refuse("bit-pack width " + std::to_string(width_) + ", not one of the 15");
 	}
-	const uint64_t per = width_ == 0 ? 0 : 64 / width_;
-	const uint64_t capacity = words * per;	// the bit-pack array's values
+	per_ = width_ == 0 ? 0 : 64 / width_;
+	const uint64_t capacity = words * per_;	 // the bit-pack array's values
 	const uint8_t *rle = data + SEGMENT_HEADER_SIZE + 8 * bookmarks;
-	words_ = rle + 8 * units;
 	const size_t entries = static_cast<size_t>(wide ? units / 2 : units);
 	runs_.reserve(entries);
 	uint64_t rows = 0, packed_next = 0;
@@ -135,8 +160,8 @@ SegmentReader::SegmentReader(const uint8_t *data, size_t size, bool wide, uint64
 		if (flag > 1) {
 			refuse("a wide RLE entry flagged " + std::to_string(flag) + ", not 0 or 1");
 		}
-		if (r.rows > row_count - rows) {
-			refuse("its runs hold more than its " + std::to_string(row_count) + " rows");
+		if (r.rows > row_count_ - rows) {
+			refuse("its runs hold more than its " + std::to_string(row_count_) + " rows");
 		}
 		if (r.packed) {
 			if (width_ == 0) {
@@ -152,8 +177,8 @@ SegmentReader::SegmentReader(const uint8_t *data, size_t size, bool wide, uint64
 		rows += r.rows;
 		runs_.push_back(r);
 	}
-	if (rows != row_count) {
-		refuse("its runs hold " + std::to_string(rows) + " rows, its row_count " + std::to_string(row_count));
+	if (rows != row_count_) {
+		refuse("its runs hold " + std::to_string(rows) + " rows, its row_count " + std::to_string(row_count_));
 	}
 	switch (width_) {
 	case 1:
@@ -212,7 +237,11 @@ void SegmentReader::Next(int64_t *out, size_t n) {
 		const SegmentRun &r = runs_[run_];
 		const size_t take = static_cast<size_t>(std::min<uint64_t>(r.rows - in_run_, n - done));
 		if (r.packed) {
-			unpack_(words_, r.packed_at + in_run_, take, min_id_, out + done);
+			// The words this piece of the run uses, from the source; the kernel indexes from the first.
+			const uint64_t index = r.packed_at + in_run_;
+			const uint64_t first = index / per_, last = (index + take - 1) / per_;
+			const uint8_t *words = words_->Words(first, last - first + 1);
+			unpack_(words, index - first * per_, take, min_id_, out + done);
 		} else {
 			std::fill(out + done, out + done + take, r.value);
 		}

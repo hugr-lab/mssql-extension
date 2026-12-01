@@ -5,6 +5,9 @@ cs_arch|1|0|3|2500
 cs_basic|1|0|4|3000
 cs_basic|1|1|3|3000
 cs_basic|1|2|1|37
+cs_enc_dense|1|0|3|3000
+cs_enc_few|1|0|3|3000
+cs_enc_wide|1|0|3|3000
 cs_part|1|0|3|999
 cs_part|1|1|1|1
 cs_part|2|0|3|1001

@@ -4,7 +4,8 @@
 #
 # The fixture (test/backup/gen/columnstore.sql): cs_basic with a TOMBSTONE (the delta store a REORGANIZE compressed),
 # a COMPRESSED rowgroup and an OPEN delta store; cs_arch COLUMNSTORE_ARCHIVE; cs_part two partitions, each a
-# compressed rowgroup and an open delta store. A rowgroup's rows: a compressed one's syscsrowgroups.row_count, an
+# compressed rowgroup and an open delta store; cs_enc_dense / _few / _wide, every non-string type under encodings
+# 1, 2 and 4 (task 3), each beside its rows as a heap (*_rows). A rowgroup's rows: a compressed one's syscsrowgroups.row_count, an
 # open / tombstone one's its delta store's rcrows (sys.column_store_row_groups.total_rows). Not read yet: the scan
 # is task 7, and the table says so. No SQL Server.
 
@@ -16,6 +17,12 @@ FROM mssql_backup_tables('test/data/backup/columnstore/columnstore_full.bak') WH
 ----
 cs_arch	columnstore	columnstore_archive	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
 cs_basic	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
+cs_enc_dense	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
+cs_enc_dense_rows	heap	none	NULL
+cs_enc_few	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
+cs_enc_few_rows	heap	none	NULL
+cs_enc_wide	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
+cs_enc_wide_rows	heap	none	NULL
 cs_part	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
 
 query TIIII
@@ -28,6 +35,9 @@ cs_arch	1	0	compressed	2500
 cs_basic	1	0	tombstone	3000
 cs_basic	1	1	compressed	3000
 cs_basic	1	2	open	37
+cs_enc_dense	1	0	compressed	3000
+cs_enc_few	1	0	compressed	3000
+cs_enc_wide	1	0	compressed	3000
 cs_part	1	0	compressed	999
 cs_part	1	1	open	1
 cs_part	2	0	compressed	1001

@@ -691,6 +691,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_catalog_model.cpp \
     test/cpp/backup/test_backup_columnstore.cpp \
     test/cpp/backup/test_backup_cs_segment.cpp \
+    test/cpp/backup/test_backup_cs_values.cpp \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
     test/cpp/backup/test_backup_container.cpp \

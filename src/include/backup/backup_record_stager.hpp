@@ -158,6 +158,18 @@ public:
 	idx_t Count() const {
 		return count_;
 	}
+	//! Spec 088 (columnstore), the columnar input: `count` values of column `column` (Types() order) at once -- a
+	//! segment's, each in its record form at `values + k * StageWidth(column)`, NULL where `nulls[k]` -- staged
+	//! through the column's arm as Append stages a row's, so the same kernels convert them. Every column is given
+	//! `count` values, then CommitColumns(count) makes them the chunk's next rows; until then the chunk holds part of
+	//! its rows (FinalizeChunk refuses it), and a chunk an Append left part of a row in is refused (InternalException).
+	//! A bit is a byte, 0 or 1. A variable-width column (strings, binaries:
+	//! tasks 4-5) is not staged this way yet: an InternalException.
+	void StageColumn(size_t column, const uint8_t *values, const bool *nulls, idx_t count);
+	//! The bytes of a value of `column` StageColumn reads (a fixed-width column's record form); 0 for a variable one.
+	uint32_t StageWidth(size_t column) const;
+	//! The `count` values StageColumn gave every column become the chunk's next rows.
+	void CommitColumns(idx_t count);
 	//! No row may be appended to the chunk: STANDARD_VECTOR_SIZE rows, or the staged payload of its
 	//! MAX columns past the codec's per-chunk budget (STAGING_CHUNK_PAYLOAD_BUDGET_BYTES), weighed as
 	//! RowStager weighs it (a code-page column twice: its output heap is accounted at 3 bytes a
@@ -330,6 +342,8 @@ private:
 	std::string first_unreadable_;
 	//! BeginChunk ran and FinalizeChunk has not: Append and FinalizeChunk need it.
 	bool begun_ = false;
+	//! StageColumn's values per column since the last CommitColumns.
+	std::vector<idx_t> column_staged_;
 };
 
 }  // namespace backup

@@ -233,6 +233,8 @@ set(EXTENSION_SOURCES
     src/backup/columnstore/cs_catalog.cpp
     src/backup/columnstore/cs_container.cpp
     src/backup/columnstore/cs_segment.cpp
+    src/backup/columnstore/cs_values.cpp
+    src/backup/columnstore/cs_vectors.cpp
     src/backup/backup_zstd.cpp
     src/catalog/backup/mssql_backup_catalog.cpp
     src/backup/backup_source.cpp

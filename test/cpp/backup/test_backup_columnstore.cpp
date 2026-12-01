@@ -174,7 +174,16 @@ int main() {
 	std::vector<std::string> rowgroups, segments, dictionaries;
 	size_t unmapped = 0;  // segments and dictionaries of no live column
 	std::map<std::string, ColumnstoreIndex> indexes;
-	for (const char *name : {"cs_arch", "cs_basic", "cs_part"}) {
+	// Every clustered columnstore of the fixture (cs_*; the *_rows heaps beside cs_enc_* are rowstore).
+	std::vector<std::string> names;
+	for (const auto &t : model.tables) {
+		if (t.schema_name == "dbo" && t.name.compare(0, 3, "cs_") == 0 && t.name.find("_rows") == std::string::npos) {
+			names.push_back(t.name);
+		}
+	}
+	Check(names.size() == 6, std::to_string(names.size()) + " columnstore tables in the fixture");
+	for (const auto &name_string : names) {
+		const char *name = name_string.c_str();
 		const CatalogTable *t = model.FindTable("dbo", name);
 		Check(t && t->shape == TableShape::Columnstore, std::string(name) + ": a columnstore in the model");
 		if (!t) {
@@ -316,10 +325,20 @@ int main() {
 				}
 			}
 		}
-		Check(first_error.empty() && blobs == 29, std::to_string(blobs) + " blobs read to their on_disk_size, " +
-													  std::to_string(wrapped) + " of them unwrapped " + first_error);
-		Check(sized == 21 && sized == sized_ok, std::to_string(sized_ok) + " of " + std::to_string(sized) +
-													" segments of encodings 1-4: 48 + 8(B + R + U) = their size");
+		// The server's own counts (the goldens): every segment and dictionary a blob, those of encodings 1-4 sized.
+		const auto golden_segments = Golden("columnstore_full.segments.txt");
+		size_t golden_sized = 0;
+		for (const auto &row : golden_segments) {
+			golden_sized += (row.size() > 5 && row[5] >= "1" && row[5] <= "4") ? 1 : 0;
+		}
+		const size_t golden_blobs = golden_segments.size() + Golden("columnstore_full.dictionaries.txt").size();
+		Check(first_error.empty() && blobs == golden_blobs,
+			  std::to_string(blobs) + " of the server's " + std::to_string(golden_blobs) +
+				  " blobs read to their on_disk_size, " + std::to_string(wrapped) + " of them unwrapped " +
+				  first_error);
+		Check(sized == golden_sized && sized == sized_ok,
+			  std::to_string(sized_ok) + " of " + std::to_string(sized) + " (the server's " +
+				  std::to_string(golden_sized) + ") segments of encodings 1-4: 48 + 8(B + R + U) = their size");
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << std::endl;

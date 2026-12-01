@@ -45,7 +45,8 @@
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
 # committed under test/data/backup/vector);
 # columnstore.sql, clustered columnstore tables (spec 088: OPEN / COMPRESSED / TOMBSTONE rowgroups, a delete bitmap, a
-# dropped column, a (max) column, COLUMNSTORE_ARCHIVE, two partitions; columnstore_full, compressed, with the server's
+# dropped column, a (max) column, COLUMNSTORE_ARCHIVE, two partitions, every non-string type under encodings 1 / 2 / 4
+# beside its rows as a heap (cs_enc_*, spec 088 task 3); columnstore_full, compressed, with the server's
 # rowgroups, segments and dictionaries from columnstore_golden.sql; 2022 on (GENERATE_SERIES); not run by default;
 # committed under test/data/backup/columnstore);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
@@ -417,7 +418,7 @@ for fixture in ${FIXTURES}; do
 		;;
 	columnstore)
 		# Clustered columnstore tables (spec 088): OPEN / COMPRESSED / TOMBSTONE rowgroups, a delete bitmap, a dropped column, a
-		# (max) column, ARCHIVE, partitions; compressed. The server's rowgroups, segments and dictionaries right
+		# (max) column, ARCHIVE, partitions, every non-string type under encodings 1 / 2 / 4 beside its heap; compressed. The server's rowgroups, segments and dictionaries right
 		# after its backup (columnstore_golden.sql, through one -v variable as golden()'s).
 		golden bak_columnstore columnstore_full
 		sql -d bak_columnstore -v OUTPREFIX="${DIR}/columnstore_full" -s '|' -W -i /tmp/gen/columnstore_golden.sql

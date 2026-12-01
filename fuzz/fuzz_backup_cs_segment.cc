@@ -5,7 +5,9 @@
 // ones contiguous from 0), summing to the row count; its ids (read in chunks, capped at 2^20 rows: one entry can
 // claim 2^32) are the runs' -- a bit-packed run's by a value-at-a-time reading of the same words. A refusal is a
 // FormatError. The segment sits in a buffer of its own size, so ASan sees a read past it. Seeds: E5's segments and
-// the fixture's (fuzz/corpus/backup_cs_segment).
+// the fixture's (fuzz/corpus/backup_cs_segment). And read again from its head alone, a chunk of 2048 at a time,
+// its words through a source that copies just what a chunk asks for into a buffer of their size (a read past them
+// is ASan's): the same ids.
 
 #include <algorithm>
 #include <cstddef>
@@ -23,6 +25,19 @@ static void Require(bool ok) {
 		__builtin_trap();
 	}
 }
+
+class CopyingWords : public WordSource {
+public:
+	explicit CopyingWords(const uint8_t *words) : words_(words) {}
+	const uint8_t *Words(uint64_t first, uint64_t count) override {
+		window_.assign(words_ + 8 * first, words_ + 8 * (first + count));
+		return window_.data();
+	}
+
+private:
+	const uint8_t *words_;
+	std::vector<uint8_t> window_;
+};
 
 static uint64_t Le(const uint8_t *p, int n) {
 	uint64_t v = 0;
@@ -94,6 +109,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				}
 				Require(ids[static_cast<size_t>(row)] == want);
 			}
+		}
+		{
+			const uint64_t head_bytes = SegmentReader::HeadBytes(segment.data(), segment.size());
+			const std::vector<uint8_t> head(segment.begin(), segment.begin() + static_cast<std::ptrdiff_t>(head_bytes));
+			CopyingWords source(segment.data() + head_bytes);
+			SegmentReader chunked(head.data(), head.size(), segment.size(), wide, rows, source, "the input");
+			std::vector<int64_t> again(static_cast<size_t>(cap));
+			for (uint64_t at = 0; at < cap; at += 2048) {
+				chunked.Next(again.data() + at, static_cast<size_t>(std::min<uint64_t>(2048, cap - at)));
+			}
+			Require(again == ids);
 		}
 	} catch (FormatError &) {
 	}

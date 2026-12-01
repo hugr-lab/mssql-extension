@@ -1,9 +1,11 @@
 // Spec 088 task 2: a columnstore segment of encodings 1-4 read into its data ids (cs_segment). Three sources:
 //  - segments built here for each of the 15 bit-pack widths, narrow and wide, repeated and bit-packed runs of
 //    random lengths (a run starting inside a word), read in chunks of random sizes: equal to a value-at-a-time
-//    reading of what was built;
+//    reading of what was built; and read a chunk at a time from the head alone, the words through a source that
+//    copies just what a chunk asks for (ASan sees a read past it): no request past ceil(chunk / floor(64 / W)) + 1
+//    words;
 //  - E5's segments (test/data/backup/columnstore/blobs/segments, 2025): their ids' count, FNV-1a and ends equal
-//    E5's clean-room decoder's (expected.txt);
+//    E5's clean-room decoder's (expected.txt), read whole and by DuckDB's chunk of 2048;
 //  - every segment of encodings 1-4 of test/data/backup/columnstore (2022): it parses (invariant 1), and its ids'
 //    extremes, NULLs aside, mapped into the value domain, equal min_data_id / max_data_id (encoding 2: within its
 //    dictionary's ids, the values being task 4's).
@@ -56,6 +58,7 @@ std::string ErrorOf(const std::function<void()> &f) {
 }
 
 const std::string DIR = "test/data/backup/columnstore/";
+const size_t STANDARD_VECTOR_SIZE_TEST = 2048;	// DuckDB's chunk
 
 std::string ReadFile(const std::string &path) {
 	std::ifstream in(path, std::ios::binary);
@@ -165,6 +168,46 @@ std::vector<int64_t> ReadAll(SegmentReader &reader, std::mt19937_64 &rng) {
 	return out;
 }
 
+//! The words a reader asks for, copied into a buffer of exactly their size (a read past them is outside it, which
+//! ASan sees), with the most one request asked for -- what a chunk holds of the bit-pack array.
+class CopyingWords : public WordSource {
+public:
+	explicit CopyingWords(const uint8_t *words) : words_(words) {}
+	const uint8_t *Words(uint64_t first, uint64_t count) override {
+		window_.assign(words_ + 8 * first, words_ + 8 * (first + count));
+		most = std::max(most, count);
+		requests++;
+		return window_.data();
+	}
+	uint64_t most = 0, requests = 0;
+
+private:
+	const uint8_t *words_;
+	std::vector<uint8_t> window_;
+};
+
+//! `segment` read a chunk of `chunk` rows at a time from its head alone (a copy of HeadBytes) and a copying source:
+//! equal to `expected`, and no request past ceil(chunk / floor(64 / W)) + 1 words.
+bool ReadsByChunk(const std::vector<uint8_t> &segment, bool wide, const std::vector<int64_t> &expected, size_t chunk,
+				  std::string &why) {
+	const uint64_t head_bytes = SegmentReader::HeadBytes(segment.data(), segment.size());
+	const std::vector<uint8_t> head(segment.begin(), segment.begin() + static_cast<std::ptrdiff_t>(head_bytes));
+	CopyingWords words(segment.data() + head_bytes);
+	SegmentReader reader(head.data(), head.size(), segment.size(), wide, expected.size(), words, "chunked");
+	std::vector<int64_t> ids(expected.size());
+	for (size_t at = 0; at < ids.size(); at += chunk) {
+		reader.Next(ids.data() + at, std::min(chunk, ids.size() - at));
+	}
+	const uint64_t per = reader.Width() == 0 ? 1 : 64 / reader.Width();
+	const uint64_t bound = reader.Width() == 0 ? 0 : (chunk + per - 1) / per + 1;
+	if (ids != expected || words.most > bound) {
+		why = "chunks of " + std::to_string(chunk) + ": " + (ids != expected ? "other ids" : "") + " a request of " +
+			  std::to_string(words.most) + " words, the bound " + std::to_string(bound);
+		return false;
+	}
+	return true;
+}
+
 uint64_t Fnv(const std::vector<int64_t> &ids) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (int64_t v : ids) {
@@ -193,7 +236,13 @@ int main() {
 				segments++;
 				const std::string e = ErrorOf([&]() {
 					SegmentReader reader(b.bytes.data(), b.bytes.size(), wide, b.ids.size(), "built");
-					equal += ReadAll(reader, rng) == b.ids ? 1 : 0;
+					std::string why;
+					const bool chunked = ReadsByChunk(b.bytes, wide, b.ids, 1 + rng() % 2048, why) &&
+										 ReadsByChunk(b.bytes, wide, b.ids, STANDARD_VECTOR_SIZE_TEST, why);
+					equal += ReadAll(reader, rng) == b.ids && chunked ? 1 : 0;
+					if (!chunked && error.empty()) {
+						error = why;
+					}
 				});
 				if (!e.empty() && error.empty()) {
 					error = e;
@@ -235,7 +284,10 @@ int main() {
 			});
 			char hash[17];
 			std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(Fnv(ids)));
-			const bool ok = error.empty() && !ids.empty() && std::to_string(width) == f[2] && ids.size() == rows &&
+			std::string why;
+			const bool chunked = error.empty() && ReadsByChunk(std::vector<uint8_t>(raw.begin(), raw.end()), wide, ids,
+															   STANDARD_VECTOR_SIZE_TEST, why);
+			const bool ok = chunked && !ids.empty() && std::to_string(width) == f[2] && ids.size() == rows &&
 							hash == f[5] && std::to_string(ids.front()) == f[6] && std::to_string(ids.back()) == f[7];
 			Check(ok, f[0] + ": width " + f[2] + ", " + f[4] + " ids as E5's " + error);
 			blobs++;
@@ -258,8 +310,12 @@ int main() {
 		const ColumnstoreMetadata metadata = ColumnstoreMetadata::Read(*pages->store, bootstrap, true);
 		size_t read = 0, matched = 0, ids = 0;
 		std::string first_error, first_mismatch;
-		for (const char *name : {"cs_arch", "cs_basic", "cs_part"}) {
-			const CatalogTable *t = model.FindTable("dbo", name);
+		for (const auto &table : model.tables) {
+			if (table.shape != TableShape::Columnstore) {
+				continue;
+			}
+			const char *name = table.name.c_str();
+			const CatalogTable *t = &table;
 			const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, name);
 			for (const auto &p : index.partitions) {
 				std::map<int32_t, uint8_t> xtype_of;  // hbcolid -> the column's system type
@@ -277,6 +333,7 @@ int main() {
 					const std::string what =
 						std::string(name) + " segment " + std::to_string(s.hbcolid) + "/" + std::to_string(s.rowgroup);
 					const bool floating = xtype_of[s.hbcolid] == 62 || xtype_of[s.hbcolid] == 59;  // float, real
+					const bool offset = xtype_of[s.hbcolid] == 43;								   // datetimeoffset
 					const std::string e = ErrorOf([&]() {
 						const std::string stored =
 							ReadBlob(*pages->store, p.lob_unit, s.data_ptr, s.on_disk_size, what);
@@ -290,11 +347,27 @@ int main() {
 						// The ids' extremes, NULLs aside, mapped into the domain min_data_id / max_data_id are in
 						// (measured on the fixture): encoding 1 (id + base) x magnitude, a float's IEEE bits of
 						// (id + base) / magnitude; 4 id + base; 3 the ids; 2 (values in the dictionary, task 4)
-						// the ids within its dictionary's [3, last_id].
+						// the ids within its dictionary's [3, last_id]. Ordered as the values are: a float's bits as
+						// the double, a datetimeoffset's by its UTC instant (the low 48 bits, its offset above).
+						auto less = [&](int64_t a, int64_t b) {
+							if (floating) {
+								double x, y;
+								std::memcpy(&x, &a, 8);
+								std::memcpy(&y, &b, 8);
+								return x < y;
+							}
+							if (offset) {
+								return (a & 0xFFFFFFFFFFFFll) < (b & 0xFFFFFFFFFFFFll);
+							}
+							return a < b;
+						};
 						int64_t lo = 0, hi = 0;
 						bool any = false;
 						for (int64_t id : all) {
-							if (s.has_nulls && id == s.null_value) {
+							// NULL: null_value is an id under encodings 1-3, a value (id + base_id) under 4 (measured:
+							// cs_enc_wide's i, base -2146345036, null_value -2146345036, its NULLs id 0).
+							const int64_t null_key = s.encoding == 4 ? id + s.base_id : id;
+							if (s.has_nulls && null_key == s.null_value) {
 								continue;
 							}
 							int64_t v = id;
@@ -308,8 +381,8 @@ int main() {
 							} else if (s.encoding == 4) {
 								v = id + s.base_id;
 							}
-							lo = any ? std::min(lo, v) : v;
-							hi = any ? std::max(hi, v) : v;
+							lo = !any || less(v, lo) ? v : lo;
+							hi = !any || less(hi, v) ? v : hi;
 							any = true;
 						}
 						bool ok;
@@ -336,8 +409,24 @@ int main() {
 				}
 			}
 		}
-		Check(first_error.empty() && read == 21,
-			  std::to_string(read) + " segments parsed (invariant 1) " + first_error);
+		// The server's segments of encodings 1-4 (its view, columnstore_full.segments.txt: encoding_type is field 6).
+		size_t golden = 0;
+		{
+			std::istringstream g(ReadFile(DIR + "columnstore_full.segments.txt"));
+			std::string row;
+			while (std::getline(g, row)) {
+				std::vector<std::string> f;
+				std::stringstream s(row);
+				std::string x;
+				while (std::getline(s, x, '|')) {
+					f.push_back(x);
+				}
+				golden += (f.size() > 5 && f[5].size() == 1 && f[5][0] >= '1' && f[5][0] <= '4') ? 1 : 0;
+			}
+		}
+		Check(first_error.empty() && read == golden, std::to_string(read) + " of the server's " +
+														 std::to_string(golden) + " segments parsed (invariant 1) " +
+														 first_error);
 		Check(matched == read, std::to_string(matched) + " of " + std::to_string(read) + " segments' " +
 								   std::to_string(ids) + " ids: their extremes, mapped, are the segment's min / max " +
 								   first_mismatch);

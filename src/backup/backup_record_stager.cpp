@@ -753,6 +753,7 @@ void RecordStager::BeginChunk(const std::vector<Vector *> &targets) {
 		arena_.Column(i).BeginChunk(direct);
 	}
 	count_ = 0;
+	column_staged_.assign(columns_.size(), 0);
 	payload_bytes_ = 0;
 	staged_bytes_ = 0;
 	direct_values_.clear();
@@ -811,6 +812,78 @@ void RecordStager::AppendValue(Column &c, ColumnStaging &st, const ValueRef &v) 
 		staged_bytes_ += v.size;
 		return;
 	}
+}
+
+uint32_t RecordStager::StageWidth(size_t column) const {
+	const Column &c = columns_.at(column);
+	switch (c.arm) {
+	case StageArm::Bit:
+		return 1;
+	case StageArm::Direct:
+	case StageArm::Fixed:
+	case StageArm::SwapHalves:
+		return c.ops.stride;
+	default:
+		return 0;
+	}
+}
+
+void RecordStager::StageColumn(size_t column, const uint8_t *values, const bool *nulls, idx_t count) {
+	if (!begun_ || column >= columns_.size() || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::StageColumn on a chunk that is %s", !begun_ ? "not begun"
+																						   : column >= columns_.size()
+																							   ? "of fewer columns"
+																							   : "full");
+	}
+	column_staged_.resize(columns_.size(), 0);
+	if (column_staged_[column] != 0) {
+		throw InternalException("backup: RecordStager::StageColumn: %s staged twice", columns_[column].name);
+	}
+	// The column holds exactly the chunk's committed rows: an Append that threw part-way left some columns a row
+	// ahead (spoiled), which no columnar round may hide.
+	if (arena_.Column(column).count != count_) {
+		throw InternalException(
+			"backup: RecordStager::StageColumn: %s holds %d rows of a chunk of %d (spoiled by an "
+			"error)",
+			columns_[column].name, static_cast<int>(arena_.Column(column).count), static_cast<int>(count_));
+	}
+	Column &c = columns_[column];
+	const uint32_t width = StageWidth(column);
+	if (width == 0) {
+		throw InternalException("backup: RecordStager::StageColumn: %s is not of a fixed width", c.name);
+	}
+	// Part of the chunk's rows until CommitColumns: a throw below leaves the chunk spoiled, never a row shifted.
+	spoiled_ = true;
+	ColumnStaging &st = arena_.Column(column);
+	ValueRef v;
+	v.state = ValueState::Default;	// a value of its own (the Bit arm reads its byte, not a record's bit)
+	v.size = width;
+	for (idx_t k = 0; k < count; k++) {
+		if (nulls[k]) {
+			st.AppendNull();
+		} else {
+			v.data = values + k * width;
+			AppendValue(c, st, v);
+		}
+	}
+	column_staged_[column] = count;
+}
+
+void RecordStager::CommitColumns(idx_t count) {
+	if (!begun_ || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::CommitColumns on a chunk that is %s",
+								!begun_ ? "not begun" : "full");
+	}
+	column_staged_.resize(columns_.size(), 0);
+	for (size_t i = 0; i < columns_.size(); i++) {
+		if (column_staged_[i] != count || arena_.Column(i).count != count_ + count) {
+			throw InternalException("backup: RecordStager::CommitColumns(%d): %s was given %d values",
+									static_cast<int>(count), columns_[i].name, static_cast<int>(column_staged_[i]));
+		}
+		column_staged_[i] = 0;
+	}
+	count_ += count;
+	spoiled_ = false;
 }
 
 void RecordStager::MarkNeeded(std::vector<bool> &needed) const {

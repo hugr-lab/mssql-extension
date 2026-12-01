@@ -23,13 +23,21 @@
 // Invariant 1 (spec 088 § Design) is checked at the parse: the size, and the runs covering exactly the
 // segment's row_count. A segment that fails it, or holds another lob type or width, is a FormatError naming it --
 // its column's NULLs in its rowgroup for the scan (D5), never a wrong value. The ids are unpacked a run at a time
-// by a kernel per width over whole words (D2). DuckDB-free (085 D15).
+// by a kernel per width over whole words (D2).
+//
+// Read a chunk at a time: the reader holds the head (header, bookmarks, RLE array: 48 + 8(B + R) bytes) and asks a
+// WordSource for the bit-pack words each chunk's runs use -- bit-packed runs consume the array in row order, so a
+// chunk of n rows needs at most ceil(n / floor(64 / W)) + 1 words (16 KB for 2048 rows at W 64), never the
+// whole array. The
+// scan's source reads them from the segment's LOB pages (task 7), as DuckDB's Parquet reader decodes a column chunk
+// page by page; a segment held whole is read in place (SpanWords). DuckDB-free (085 D15).
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -45,6 +53,28 @@ static constexpr uint32_t SEGMENT_LOB_TYPE = 3;
 //! One of the 15 bit-pack widths a segment holds.
 bool KnownBitWidth(uint32_t width);
 
+//! Where a segment's bit-pack words come from.
+class WordSource {
+public:
+	virtual ~WordSource() = default;
+	//! Words [first, first + count) of the bit-pack array, at a pointer valid until the next call. The reader asks
+	//! only for words its runs use, which the parse checked are within the array's U.
+	virtual const uint8_t *Words(uint64_t first, uint64_t count) = 0;
+};
+
+//! The words of a segment held in memory whole, in place.
+class SpanWords : public WordSource {
+public:
+	explicit SpanWords(const uint8_t *words) : words_(words) {}
+	const uint8_t *Words(uint64_t first, uint64_t count) override {
+		(void)count;
+		return words_ + 8 * first;
+	}
+
+private:
+	const uint8_t *words_;
+};
+
 //! A run of a segment's RLE array.
 struct SegmentRun {
 	uint64_t rows = 0;
@@ -56,11 +86,18 @@ struct SegmentRun {
 //! A segment of encodings 1-4, parsed and checked, read in row order.
 class SegmentReader {
 public:
-	//! Parses the `size` bytes at `data` (unwrapped; they must outlive the reader), `wide` for encoding 4. A
-	//! FormatError naming `what` for another lob type, a size other than 48 + 8(B + R + U), a wide array of an odd
-	//! unit count or an entry flagged other than 0 / 1, an unknown width (or 0 under a bit-packed run), runs that do
-	//! not cover exactly `row_count` rows, or a bit-packed run out of order or past the array's U x floor(64 / W)
+	//! The head's bytes, 48 + 8(B + R), from the segment's first `size` bytes; 0 when fewer than 48.
+	static uint64_t HeadBytes(const uint8_t *data, size_t size);
+
+	//! Parses the head of a segment of `segment_size` bytes (unwrapped): `head`, at least HeadBytes of it, not kept;
+	//! `wide` for encoding 4; its words from `words`, which must outlive the reader. A FormatError naming `what` for
+	//! a head shorter than its header says, another lob type, a size other than 48 + 8(B + R + U), a wide array of an
+	//! odd unit count or an entry flagged other than 0 / 1, an unknown width (or 0 under a bit-packed run), runs that
+	//! do not cover exactly `row_count` rows, or a bit-packed run out of order or past the array's U x floor(64 / W)
 	//! values.
+	SegmentReader(const uint8_t *head, size_t head_size, uint64_t segment_size, bool wide, uint64_t row_count,
+				  WordSource &words, const std::string &what);
+	//! A segment held whole: the `size` bytes at `data`, which must outlive the reader; its words read in place.
 	SegmentReader(const uint8_t *data, size_t size, bool wide, uint64_t row_count, const std::string &what);
 
 	uint32_t Width() const {
@@ -86,8 +123,12 @@ public:
 private:
 	typedef void (*Unpack)(const uint8_t *words, uint64_t index, size_t count, int64_t min_id, int64_t *out);
 
-	const uint8_t *words_ = nullptr;  // the bit-pack array
+	void Parse(const uint8_t *head, size_t head_size, uint64_t segment_size, bool wide, const std::string &what);
+
+	std::unique_ptr<SpanWords> own_words_;	// a segment held whole
+	WordSource *words_ = nullptr;
 	uint32_t width_ = 0;
+	uint64_t per_ = 0;	// values a word: floor(64 / W)
 	int64_t min_id_ = 0;
 	uint64_t row_count_ = 0;
 	std::vector<SegmentRun> runs_;
