@@ -125,6 +125,76 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - Rowstore already skips the off-row values of columns not requested (`RecordStager` stages only the projection's
     columns).
 
+- **D8 — the read plan (owner, 2026-12-01).** Every reader of a backup's pages works the same way:
+  1. a plan of what it needs;
+  2. the groups (blocks) holding it, numbered by arithmetic;
+  3. their physical places;
+  4. exact byte ranges read through the file layer;
+  5. each block decoded once, by the task that read it;
+  6. the pages handed to the consumer.
+
+  It refines D4 and D5. Neither a cache of decoded groups (owner: not needed) nor a window size is part of it.
+  - **The numbers are arithmetic in every form.**
+    - Pass 1 carries one group per extent the GAM allocates (and the allocation pages' extents), ascending by
+      (file, extent), so an extent's group is its GAM rank, and a container's block *k* outputs group *k* (E13).
+    - The physical place is arithmetic for a plain backup and for `0x33` (D3). For any other container it is found
+      by a probe (the default) or by the chain (strict).
+  - **Reads are the exact ranges needed.** Buffering, read-ahead and caching are the file layer's: httpfs and
+    CachingFileSystem for a remote file (owner: "это дело httpfs").
+    - Parallelism comes from many tasks reading at once and from probes batched as AsyncTasks (D4).
+    - The 2–8 MB pieces of D5 are dropped.
+  - **A heap's (or any rowstore's) scan.**
+    1. The plan is built at a partition's first claim, with no data read: its IAM's extents; for each extent, the
+       pass with its latest copy and its block; runs of consecutive blocks per family and pass.
+    2. Runs closer than `max_gap` are coalesced. A gap's blocks are read for their headers only, never decoded.
+    3. The runs are cut into **pieces of 32 blocks** (256 pages). A piece is a scan unit and its batch index; the
+       pieces' order is the pages'.
+    4. A piece's first block is placed by the arithmetic above, or by a probe of its own. Under the default every
+       piece is probed independently, in batches, so a long run is read by several tasks at once. Under strict it
+       is placed by the chain only.
+    5. A task reads its piece header by header (28 bytes, payload, next header) and decodes the table's blocks once
+       each, eight pages a block, into the stager.
+    6. A mixed extent's single pages are a block of the plan like any other: only the table's pages are taken.
+    7. A plain backup follows the same plan with no probes. This replaces `ReadPage`'s group decoded per page read
+       (a local resync scan's 1.03 vs 0.21 s, review of PR 1).
+  - **Values stored off row, per chunk, by tree levels.**
+    1. A chunk's rows are staged without their off-row values.
+    2. The roots of every value of the chunk become one batch: their pages, then their blocks, read and decoded once.
+       That gives each value's length and its reservation (085 D17).
+    3. Each further level is one batch the same way: the internal nodes, then the leaves. A tree is 2–4 levels deep.
+    4. `WalkLob` is reused unchanged over a page source fed by the chunk's decoded blocks. A page it lacks stops that
+       value's walk and is ordered; the batch is fetched and the walks run again.
+    5. The decoded blocks live for the chunk only, bounded by its reserved off-row bytes. A block two chunks need is
+       decoded twice; there is no cache.
+    6. A value of 1 MiB or more is written straight into its vector, its leaves' runs read as a stream.
+  - **A columnstore (spec 088 task 7b).**
+    1. Its `syscs*` metadata is read once per opened backup, a cached stage.
+    2. At a unit's (rowgroup's) open, the projected columns' segments and dictionaries are mapped by levels, one
+       batch per level, as values off row are. Their **leaf maps** (page, record, length per offset) are kept in
+       the opened backup's cache, as the IAM page lists are.
+    3. A segment's head (header, RLE directory) is read at the open and reserved.
+    4. Its words or VLD pages come through a **window per column**: its current decoded block (an ARCHIVE value's
+       current MS-XCA frame, through a frame index built at the open), advancing with the column's chunks, each
+       block decoded once.
+    5. The next blocks of every column's window that a chunk needs are one batch.
+    6. A local dictionary is decoded at the unit's open. A global one is decoded once per statement and shared by
+       the tasks, in buffer-managed blocks (it may spill), pinned by the vectors that reference it
+       (`ManagedVectorBuffer`) while DuckDB reads the chunk.
+    7. (max) values stored off row are batched per chunk, as values off row are.
+  - **The open, by levels, each level one batch.**
+    1. Every family's headers.
+    2. The GAM groups: arithmetic for a plain backup. In a container interval *i*'s GAM rank is the count of
+       allocated extents before it, so the GAMs are read in turn (one per 4 GB of file).
+    3. The catalog in rounds: the boot page, then the IAMs of the tables needed, then their pages, then the next
+       tables. Each round is pages, then blocks, then probes batched, then each block decoded once. Prime's head is
+       the first round.
+    4. Stages 1–4 stay cached as today.
+  - **The log tail.** It is one contiguous range: in a container, the chain's tail, whose start the seek index names.
+    - Tasks read and decode its pieces in parallel (under the default a probe places a piece's start) into a queue
+      ordered by piece number.
+    - One consumer parses them in order: records and transactions cross the pieces.
+    - The queue is bounded by reservations (085 D17).
+
 ## Design
 
 - **The default.** `OpenPagesOptions::trust_layout` is set from the resolved `strict_layout` (D2), threaded from the
@@ -217,14 +287,24 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
    than the walk's (0.8 -> 3 s on R2), and the gate wants it no slower.
 3. D1: the default flipped; every test run under both layouts (a test matrix knob); the strictness fixture (a stored
    block with a planted chain of fake headers); the fuzz harness under both layouts.
-4. D4 in the scan, and D5: batched probes and coalesced parallel fetch of placed runs.
-5. *Many tables*:
+4. D8 for a rowstore's scan and its values off row (the next PR):
+   - the plan;
+   - pieces of 32 blocks;
+   - probes batched, one per piece under the default;
+   - each block decoded once;
+   - LOB trees by levels per chunk.
+
+   Its gate, local and on R2: t1m / t10m, the forms, bytes, GETs in flight and time against today's; the piece size
+   and `max_gap` swept.
+5. D8 for the open and the log tail: the catalog by rounds; the tail's pieces decoded in parallel and parsed in order.
+6. *Many tables*:
    - the placed blocks kept as bounded, sparse checkpoints, found by binary search;
-   - the decoded-block cache for mixed extents;
+   - mixed extents as blocks of the plan (D8: decoded once a piece, no cache);
    - the parallel sweep and its threshold;
    - the synthetic database of 10–20 thousand tables, and the import gate (≤ 1.1× the file).
-6. D3: arithmetic addressing, after #670 (encrypted containers on main).
-7. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
+7. D8 for a columnstore: spec 088 task 7b, on task 4's plan.
+8. D3: arithmetic addressing, after #670 (encrypted containers on main).
+9. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
 
 ## Risks
 
