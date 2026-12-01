@@ -122,8 +122,7 @@ SQL Server stores", "Bytes equal the server's own".
    reversed: area 5.1e14 m2 instead of 24 619 km2, valid, the larger-than-a-hemisphere flag clear, and it no
    longer holds (180, 0.5). Statement and bulk paths alike. The user documentation says every polygon is
    written as the smaller part of the sphere; specs/093 records the cause as a choice ("oriented by its
-   planar area, as GDAL does: documented"), but nothing a user reads mentions it. No issue exists for it;
-   none was filed.
+   planar area, as GDAL does: documented"), but nothing a user reads mentions it. Filed as #706.
 
 Minor, not failed: for a valid geography spanning more than a hemisphere (a long line, a wide polygon) the
 server writes version 2 with flag 0x20, the client version 1 without it. Every method tried agrees except

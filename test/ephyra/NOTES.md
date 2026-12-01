@@ -135,7 +135,7 @@ target columns) and has its own signature in qdiff (`rows:<variant>:like_nchar`)
   (not compared for geography now); the reference turned every wide geography with `ReorientObject()`, which
   also drops Z / M and turns lines (now `dbo.eph_pick`: per polygon, the rings as written or reversed, by
   `STArea()` against half the globe -- `EnvelopeAngle() > 90` was wrong for a thin triangle 179 degrees wide).
-- **FINDING 7** `spatial:*:bytes:geog:polygon` (hand-reproduced, `repro/geography_polygon_across_antimeridian.test`):
+- **FINDING 7** (#706) `spatial:*:bytes:geog:polygon` (hand-reproduced, `repro/geography_polygon_across_antimeridian.test`):
   a geography polygon whose ring crosses the antimeridian is written with the ring reversed: the whole globe
   but the polygon (area 5.1e14 m2 for a 2 x 1 degree polygon), valid, flag 0x20 clear. Statement and bulk
   paths alike; a value read from the server and written back is turned too. The user documentation says
