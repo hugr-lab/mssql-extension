@@ -992,6 +992,56 @@ int main() {
 			  "page checksums under strict_layout, a plain family: the damaged page read as the default reads it");
 	}
 
+	{
+		// Spec 097 D3: stored blocks of one size placed by arithmetic. The blocks from block 2 to the seek index entry
+		// at block 40 are 64 KB each; their sums prove it, and every read lands where the walk would.
+		constexpr size_t FROM = 2, TO = 40;
+		auto packed = Pack(data, 128, {TO}, 0x3, false, true);
+		MemoryAccess file("stride.bak", packed.file.data(), packed.file.size());
+		auto open = [&](const MemoryAccess &f, BlockDecoder decoder) {
+			BlockChain chain;
+			std::vector<SeekEntry> seek;
+			if (!OpenChainFromTail(f, LocateFilemarks(f, 4096), chain, seek)) {
+				throw FormatError("the stride container's chain is not located from its tail");
+			}
+			return std::unique_ptr<ContainerStream>(new ContainerStream(f, chain, std::move(decoder)));
+		};
+		const uint64_t from = packed.block_logical[FROM], to = packed.block_logical[TO];
+		auto stream = open(file, BlockDecoder());
+		Check(stream->PlaceByStride(from, to), "stride: the blocks from block 2 to the entry at block 40 placed");
+		Bytes read(static_cast<size_t>(to - from));
+		stream->ReadAt(from, read.data(), read.size());
+		Check(read == Bytes(data.begin() + from, data.begin() + to) && stream->PlacedReads() == TO - FROM,
+			  "stride: the run read where the arithmetic puts it, each block once, the walk's bytes");
+		Bytes before(512);
+		stream->ReadAt(packed.block_logical[1], before.data(), before.size());
+		Check(stream->PlacedReads() == TO - FROM &&
+				  Bytes(data.begin() + packed.block_logical[1], data.begin() + packed.block_logical[1] + 512) == before,
+			  "stride: a block before the run walked to");
+		Check(!stream->PlaceByStride(from, to + 65536) && !stream->PlaceByStride(from + 512, to) &&
+				  !open(file, [](const uint8_t *, size_t, uint8_t *, size_t) {})->PlaceByStride(from, to),
+			  "stride: refused at a data-set offset that is no checkpoint, inside a block, and for a container "
+			  "with compression (its blocks' sums prove nothing)");
+
+		// A header the run does not expect (its kind byte unknown) where the arithmetic puts block 20: the run is given
+		// up there, and the read says what the walk says; the blocks before it read placed, the ones after it walked.
+		Bytes damaged_bytes = packed.file;
+		damaged_bytes[packed.block_physical[20]] = 0x22;
+		MemoryAccess damaged_file("stride_damaged.bak", damaged_bytes.data(), damaged_bytes.size());
+		auto damaged = open(damaged_file, BlockDecoder());
+		Check(damaged->PlaceByStride(from, to), "stride, a damaged header: the sums still hold, the run placed");
+		Bytes one(512);
+		damaged->ReadAt(packed.block_logical[19], one.data(), one.size());
+		const std::string placed_error = ErrorOf([&]() { damaged->ReadAt(packed.block_logical[20], one.data(), 512); });
+		const std::string walked_error =
+			ErrorOf([&]() { open(damaged_file, BlockDecoder())->ReadAt(packed.block_logical[20], one.data(), 512); });
+		Check(damaged->PlacedReads() == 1 && !placed_error.empty() && placed_error == walked_error,
+			  "stride, a damaged header: block 19 placed, block 20 the walk's error (" + placed_error + ")");
+		const std::string after = ErrorOf([&]() { damaged->ReadAt(packed.block_logical[21], one.data(), 512); });
+		Check(damaged->PlacedReads() == 1 && !after.empty(),
+			  "stride, a damaged header: the run given up, a later block walked to (and the walk stops there)");
+	}
+
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;
 }

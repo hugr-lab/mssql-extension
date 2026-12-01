@@ -2113,18 +2113,34 @@ static PassMap MapByHeaders(const PageIndexOptions &options, const RandomAccess 
 
 //! How `pass` finds its extents: ranked from its allocation pages, searched, or mapped by its headers.
 //! Returns whether it was ranked or is searched (false: mapped by its headers).
+//! Spec 097 D3: a container's pass whose blocks the arithmetic places (ContainerStream::PlaceByStride: a container
+//! stored with no compression, an encrypted one's 0x33 blocks), its groups then read where they are with no search,
+//! as a plain family's: from the pass's units to the seek index entry at its end (E13). Not under strict_layout,
+//! whose reads walk the chain.
+static bool PlacedByStride(const FamilyStream &family_stream, const PassHeaderScan &bounds,
+						   const PageIndexOptions &options) {
+	const ContainerFamily *c = family_stream.container;
+	if (!c || !c->stream || !options.trust_layout || bounds.GroupCount() == 0) {
+		return false;
+	}
+	const uint64_t units = bounds.GroupOffset(0);
+	return c->stream->PlaceByStride(units, units + bounds.GroupCount() * GROUP_BYTES);
+}
+
 static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &data, const PassHeaderScan &bounds,
 							bool single_family, const PageIndexOptions &options, IndexedPass &pass) {
 	const RandomAccess &stream = *family_stream.stream;
 	const uint32_t number = pass.number;
 	const bool first_of_full = number == 0 && options.full_backup;
 	bool mapped = false;
-	if (first_of_full && single_family && !family_stream.container && !options.encrypted_pages) {
-		// One plain family: its pass 1 from its allocation pages (E12); a rank that fails is
-		// searched instead.
+	if (first_of_full && single_family && !options.encrypted_pages &&
+		(!family_stream.container || PlacedByStride(family_stream, bounds, options))) {
+		// One plain family, or a container whose blocks the arithmetic places (D3): its pass 1 from its allocation
+		// pages (E12); a rank that fails is searched instead.
 		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map);
 	}
 	if (number == 0 && !options.full_backup && single_family && !options.encrypted_pages) {
+		PlacedByStride(family_stream, bounds, options);	 // its groups' reads placed, not walked to (D3)
 		// A differential's pass 1, one family: from its own allocation and DCM pages, ranked as a full's
 		// (DQ-41 revisited: a large differential is not read through to map it; its "absent" as sure as the
 		// full's ranks, checked the same way); a rank that fails maps it by its headers. A compressed one's

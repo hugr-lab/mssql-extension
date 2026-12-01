@@ -678,6 +678,60 @@ int main() {
 		Check(marks.head == 2 * 16384 && located && chain.start == 3 * 16384 && counting.bytes_read < 64 * 1024,
 			  "an encrypted, stored container at 16 KB: head SFMB two blocks in, the chain from its tail (" +
 				  std::to_string(counting.bytes_read) + " bytes read of " + std::to_string(bytes.size()) + ")");
+
+		// Spec 097 D3: its pass 1 ranked from its allocation pages as a plain backup's, its blocks placed by
+		// arithmetic (0x33, 28 + 65536 bytes each), every page as the chain walked reads it (strict_layout).
+		const std::string dir = "test/data/backup/encryption";
+		const auto password_bytes = Load(dir + "/pvk_password");
+		const PrivateKey enc_key =
+			ReadPrivateKey(Load(dir + "/sample_enc_cert.pvk"),
+						   Trim(std::string(password_bytes.begin(), password_bytes.end())), "sample_enc_cert.pvk");
+		const ContainerHeader header = ReadContainerHeader(file);
+		ContainerKeys keys;
+		keys.backup = std::make_shared<ContentKey>(
+			UnwrapContentKey(enc_key, header.wrapped_key.data(), header.wrapped_key.size(), "eb_enc_stored_16k"));
+		struct Layout {
+			std::unique_ptr<ContainerStream> stream;
+			MtfLayout layout;
+			ContainerFamily family;
+			std::unique_ptr<PageIndex> index;
+		};
+		auto open = [&](bool trust) {
+			std::unique_ptr<Layout> l(new Layout());
+			l->stream.reset(new ContainerStream(file, chain, BlockDecoder(), keys));
+			l->layout = WalkMtfDataSet(*l->stream, 16384);
+			l->family.file = &file;
+			l->family.stream = l->stream.get();
+			l->family.seek = &seek;
+			l->family.chain_end = chain.end;
+			l->family.keys = keys;
+			FamilyStream f;
+			f.stream = l->stream.get();
+			f.layout = &l->layout;
+			f.container = &l->family;
+			PageIndexOptions options;
+			options.full_backup = true;
+			options.trust_layout = trust;
+			options.data_files = {1};
+			l->index.reset(new PageIndex(BuildPageIndex({f}, options)));
+			return l;
+		};
+		auto placed = open(true);
+		auto walked = open(false);
+		size_t same = 0, present = 0;
+		for (uint32_t page = 0; page < 2048; page++) {
+			std::vector<uint8_t> a, b;
+			const bool in_placed = placed->index->ReadPage(1, page, a);
+			const bool in_walked = walked->index->ReadPage(1, page, b);
+			same += in_placed == in_walked && a == b;
+			present += in_placed;
+		}
+		Check(placed->index->Pass(0).map.Ranked() && !placed->index->Pass(0).Searched() &&
+				  placed->stream->PlacedReads() > 0 && walked->stream->PlacedReads() == 0 && same == 2048 &&
+				  present > 100,
+			  "an encrypted, stored container (D3): pass 1 ranked, its blocks placed by arithmetic (" +
+				  std::to_string(placed->stream->PlacedReads()) + " reads), pages 0..2047 (" + std::to_string(present) +
+				  " present) as the chain walked reads them");
 	}
 	if (failures != 0) {
 		std::cout << failures << " check(s) FAILED" << std::endl;
