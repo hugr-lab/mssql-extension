@@ -90,6 +90,8 @@ test/
     attach/             # ATTACH/DETACH tests
     azure/              # Azure AD authentication tests (no SQL Server required)
     backup/             # mssql_backup_info / _tables / _views / _columns / _catalog / _scan over test/data/backup (no SQL Server required)
+    spatial/            # Spec 093 T6: writes against the spatial extension's GEOS (`require spatial`: linked in by
+                        # extension_config.cmake under MSSQL_TEST_SPATIAL -- ci.yml's build, `make MSSQL_TEST_SPATIAL=1`)
     types/              # Spec 093 types on any server: hierarchyid (H1 vs ToString()); a user CLR type
                         # (MSSQL_TEST_CLR=1; assembly from test/clr/build.sh, a .NET SDK container)
     catalog/            # Catalog, DDL, filter pushdown, statistics

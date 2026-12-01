@@ -16,6 +16,18 @@ ifneq ($(wildcard $(VCPKG_TOOLCHAIN)),)
     EXT_FLAGS := -DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)" -DVCPKG_MANIFEST_DIR="$(PROJ_DIR)"
 endif
 
+# Spec 093 T6: `make MSSQL_TEST_SPATIAL=1` links the spatial extension in for test/sql/spatial (extension_config.cmake),
+# its GDAL / PROJ / GEOS through the vcpkg manifest merged with ours (extension-ci-tools: a configuration step writes
+# build/extension_configuration/vcpkg.json, each build's later -DVCPKG_MANIFEST_DIR; delete that directory when
+# switching). Opt-in: the distribution pipeline (community) runs this Makefile and extension_config.cmake on every
+# platform, and builds no spatial. Passed either way: CMake would keep an earlier ON in its cache.
+ifeq ($(MSSQL_TEST_SPATIAL),1)
+    EXT_FLAGS += -DMSSQL_TEST_SPATIAL=ON
+    USE_MERGED_VCPKG_MANIFEST := 1
+else
+    EXT_FLAGS += -DMSSQL_TEST_SPATIAL=OFF
+endif
+
 # Build a DuckDB release pin AS that release. DuckDB 2.0's CMake labels every
 # build v<X.Y>.0-dev<N> unless told otherwise, the release tag's commit
 # included. A -dev build looks for extensions under its source id, where DuckDB
