@@ -633,6 +633,14 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "(default: true)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
+	// mssql_spatial_validate - Spec 093 T6 (DQ-51): the V (valid) bit of a geometry / geography value written to
+	// SQL Server is the write kernel's simple checks, as GDAL's driver sets it without GEOS; on, the spatial
+	// extension's ST_IsValid decides it too (refused while spatial is not loaded). The COPY / ATTACH option
+	// spatial_validate wins.
+	config.AddExtensionOption("mssql_spatial_validate",
+							  "Check each geometry / geography value written with the spatial extension's ST_IsValid "
+							  "(GEOS) for its valid flag; needs LOAD spatial (default false: simple checks)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	// mssql_backup_strict_layout - Spec 097 D2: a compressed or encrypted backup's container passes found by DQ-41's
 	// walk (from the chain's start or a seek index entry) instead of resync (D1, the default). Resync reads only the
 	// blocks a table's pages are in; a compressed block without encryption can carry row bytes verbatim, so a

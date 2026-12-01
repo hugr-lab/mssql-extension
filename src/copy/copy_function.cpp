@@ -1,5 +1,7 @@
 #include "copy/copy_function.hpp"
 #include "catalog/mssql_column_names.hpp"
+#include "codec/clr/spatial_codec.hpp"
+#include "codec/clr/spatial_validate.hpp"
 #include "connection/mssql_login_retry.hpp"
 
 #include <mutex>
@@ -92,6 +94,9 @@ static void BCPListCopyOptions(ClientContext &context, CopyOptionsInput &input) 
 	// TRUNCATE: empty an existing target before loading, keeping its definition
 	// (default: false). Spec 060 D7.
 	copy_options["truncate"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
+	// SPATIAL_VALIDATE: the spatial extension's ST_IsValid decides a geometry / geography value's valid flag
+	// too, over the ATTACH option and mssql_spatial_validate. Spec 093 T6.
+	copy_options["spatial_validate"] = CopyOption(LogicalType::BOOLEAN, CopyOptionMode::WRITE_ONLY);
 }
 
 void RegisterMSSQLCopyFunctions(ExtensionLoader &loader) {
@@ -225,6 +230,8 @@ static void ApplyCopyOption(BCPCopyConfig &config, const string &loption, const 
 		config.tablock_choice = BooleanValue::Get(values[0]) ? MSSQLTablockChoice::ON : MSSQLTablockChoice::OFF;
 	} else if (loption == "truncate") {
 		config.truncate = BooleanValue::Get(values[0]);
+	} else if (loption == "spatial_validate") {
+		config.spatial_validate = BooleanValue::Get(values[0]) ? 1 : 0;
 	} else if (loption == "table_kind") {
 		config.table_options.ApplyOption("table_kind", values[0].ToString());
 	} else if (loption == "string_length") {
@@ -242,6 +249,13 @@ unique_ptr<FunctionData> BCPCopyBind(ClientContext &context, CopyFunctionBindInp
 	bind_data->source_names.reserve(names.size());
 	for (auto &n : names) {
 		bind_data->source_names.push_back(n.GetIdentifierName());
+	}
+	// Spec 093 T6: a geometry column's CRS that names no SRID is refused here, before anything is sent (a table
+	// COPY creates included).
+	for (idx_t i = 0; i < sql_types.size(); i++) {
+		if (sql_types[i].id() == LogicalTypeId::GEOMETRY) {
+			mssql::codec::spatial::ColumnSridOf(sql_types[i], 0, bind_data->source_names[i]);
+		}
 	}
 
 	// Get the file path (which is actually our target URL or catalog path for MSSQL)
@@ -702,6 +716,25 @@ static void PrepareLoad(ClientContext &context, MSSQLCatalog &mssql_catalog, MSS
 
 	RefuseUnsupportedColumns(gstate.columns, bdata.target);
 	RefuseNothingToLoad(target_metadata_used, gstate.columns, dropped_null_only, bdata.target);
+	// Spec 093 T6: a spatial column's SRID is its source column's CRS (D6 § Write) -- whichever way the load columns
+	// came (an existing table's, a table this COPY created, the source's own) -- and spatial_validate's validator
+	// (bound now: a missing spatial extension refuses the COPY before INSERT BULK).
+	shared_ptr<mssql::codec::spatial::SpatialValidator> validator;
+	for (auto &col : gstate.columns) {
+		if (col.IsSpatial()) {
+			for (idx_t i = 0; i < bdata.source_names.size(); i++) {
+				if (StringUtil::CIEquals(bdata.source_names[i], col.name)) {
+					col.srid = mssql::codec::spatial::ColumnSridOf(bdata.source_types[i], col.srid, col.name);
+					break;
+				}
+			}
+			if (!validator) {
+				validator = mssql::codec::spatial::ValidatorFor(context, mssql_catalog.SpatialValidateOption(),
+																bdata.config.spatial_validate);
+			}
+			col.validator = validator;
+		}
+	}
 
 	ResolveTablock(bdata.config);
 

@@ -16,6 +16,18 @@ ifneq ($(wildcard $(VCPKG_TOOLCHAIN)),)
     EXT_FLAGS := -DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)" -DVCPKG_MANIFEST_DIR="$(PROJ_DIR)"
 endif
 
+# Spec 093 T6: `make MSSQL_TEST_SPATIAL=1` links the spatial extension in for test/sql/spatial (extension_config.cmake),
+# its GDAL / PROJ / GEOS through the vcpkg manifest merged with ours (extension-ci-tools: a configuration step writes
+# build/extension_configuration/vcpkg.json, each build's later -DVCPKG_MANIFEST_DIR; delete that directory when
+# switching). Opt-in: the distribution pipeline (community) runs this Makefile and extension_config.cmake on every
+# platform, and builds no spatial. Passed either way: CMake would keep an earlier ON in its cache.
+ifeq ($(MSSQL_TEST_SPATIAL),1)
+    EXT_FLAGS += -DMSSQL_TEST_SPATIAL=ON
+    USE_MERGED_VCPKG_MANIFEST := 1
+else
+    EXT_FLAGS += -DMSSQL_TEST_SPATIAL=OFF
+endif
+
 # Build a DuckDB release pin AS that release. DuckDB 2.0's CMake labels every
 # build v<X.Y>.0-dev<N> unless told otherwise, the release tag's commit
 # included. A -dev build looks for extensions under its source id, where DuckDB
@@ -752,6 +764,8 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/codec/test_code_page.cpp \
     test/cpp/codec/test_variant_envelope.cpp \
     test/cpp/codec/test_ssclrt.cpp \
+    test/cpp/codec/test_ssclrt_write.cpp \
+    test/cpp/codec/test_spatial_validate.cpp \
     test/cpp/codec/test_hierarchyid.cpp \
     test/cpp/codec/test_vector_codec.cpp \
     test/cpp/codec/test_json_binary.cpp \
@@ -793,6 +807,11 @@ endif
 # subset, so tests added here did not gate a PR.
 test-cpp: release test-cpp-run
 
+# The tests load what they use themselves (LoadStaticExtension<MssqlExtension>), so they link no other extension's
+# archive and not the generated loader, which registers every extension the build links statically (DuckDB 2.0's
+# registry, in libduckdb_static, needs neither). With the spatial extension in the build (MSSQL_TEST_SPATIAL=ON,
+# ci.yml's build job) GNU ld took a member of spatial's archive for a symbol it happens to define, and its PROJ /
+# SQLite references were then unresolved -- spatial is an SQL test's business, never a C++ one's.
 test-cpp-run:
 	@echo "Building standalone C++ unit tests..."
 	@mkdir -p build/test
@@ -802,7 +821,7 @@ test-cpp-run:
 	fi
 	@fail=0; \
 	libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
-	      $$(find build/release/extension build/release/third_party -name '*.a' 2>/dev/null | grep -v mssql | tr '\n' ' ') \
+	      $$(find build/release/third_party -name '*.a' 2>/dev/null | tr '\n' ' ') \
 	      build/release/src/libduckdb_static.a \
 	      $(STANDALONE_TEST_VCPKG_LIB)/libssl.a $(STANDALONE_TEST_VCPKG_LIB)/libcrypto.a $(STANDALONE_TEST_VCPKG_LIB)/libsimdutf.a $(STANDALONE_TEST_VCPKG_LIB)/libzstd.a"; \
 	for f in $(STANDALONE_TEST_SOURCES); do \
@@ -1010,6 +1029,17 @@ BENCH_VW_PLATFORM := -Wl,-rpath,$(CURDIR)/build/release/src
 ifeq ($(shell uname -s),Darwin)
 BENCH_VW_PLATFORM += -framework GSS -framework Security -framework CoreFoundation
 endif
+# Spec 093 T6: the spatial write's client cost on the bulk wire, geometry against varbinary(max), no server.
+bench-spatial-write:
+	@mkdir -p build/test
+	$(CXX) -std=c++17 -O3 -DNDEBUG -pthread -Wno-deprecated-declarations $(BENCH_UTF16_INCLUDES) \
+	    test/cpp/bench_spatial_write.cpp \
+	    build/release/extension/mssql/libmssql_extension.a \
+	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
+	    -o build/test/bench_spatial_write
+
 bench-variant-write:
 	@mkdir -p build/test
 	@if [ -z "$(BENCH_UTF16_VCPKG_TRIPLET)" ] || ! ls build/release/src/libduckdb* >/dev/null 2>&1; then \
@@ -1502,9 +1532,9 @@ fuzz-encode-replay: release
 # fuzz/build.sh asks pkg-config.
 FUZZ_OPENSSL_PREFIX ?= $(patsubst %/lib/libcrypto.a,%,$(firstword $(wildcard $(PROJ_DIR)build/release/vcpkg_installed/*/lib/libcrypto.a)))
 fuzz-backup-replay:
-	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) OPENSSL_PREFIX="$(FUZZ_OPENSSL_PREFIX)" TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml" \
+	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) OPENSSL_PREFIX="$(FUZZ_OPENSSL_PREFIX)" TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml" \
 	    $(PROJ_DIR)fuzz/build.sh
-	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt json_binary binxml; do \
+	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do \
 	    $(PROJ_DIR)fuzz/out/fuzz_$$t $(PROJ_DIR)fuzz/corpus/$$t || exit 1; \
 	done
 # Spec 097 task 3: the backup SQL tests with strict_layout the default (the chain walked), as CI runs them beside

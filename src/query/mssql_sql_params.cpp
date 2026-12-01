@@ -1,4 +1,5 @@
 #include "query/mssql_sql_params.hpp"
+#include "codec/clr/spatial_codec.hpp"
 
 #include <cctype>
 #include <map>
@@ -483,6 +484,8 @@ bool ParseDeclaredType(const std::string &declaration, DeclaredType &result) {
 		ok = args.size() <= 1;
 	} else if (n == "text" || n == "ntext" || n == "image" || n == "xml" || n == "sysname") {
 		ok = args.empty();
+	} else if (n == "geometry" || n == "geography") {
+		ok = args.empty();	// spec 093 T6: a UDT parameter, the value's MS-SSCLRT bytes
 	} else {
 		return false;
 	}
@@ -587,6 +590,40 @@ bool AddTypedParam(tds::RpcRequestBuilder &rpc, const SqlParam &param, bool posi
 		AppendTypedValue(
 			rpc, BCPColumnMetadata::FromServerColumn(name, "varbinary", bytes > 8000 ? -1 : 8000, 0, 0, true, ""),
 			blob);
+		return true;
+	}
+	if (declared.name == "geometry" || declared.name == "geography") {
+		// Spec 093 T6: TYPE_INFO 0xF0 with UDT_INFO_IN_RPC (MS-TDS 2.2.5.5.2: DB_NAME, SCHEMA_NAME, TYPE_NAME as
+		// B_VARCHAR), the value the write kernel's bytes, PLP -- the server's own type, no conversion.
+		const auto value_id = param.value.type().id();
+		if (!param.value.IsNull() && value_id != LogicalTypeId::GEOMETRY && value_id != LogicalTypeId::BLOB) {
+			return false;
+		}
+		auto col = BCPColumnMetadata::FromServerColumn(name, declared.name, -1, 0, 0, true, "");
+		// The SRID of the value's CRS (D6 § Write): `'POINT(1 2)'::GEOMETRY('EPSG:3857')` is stored in 3857; none,
+		// the column type's default (geometry 0, geography 4326).
+		uint32_t srid = col.srid;
+		std::string unknown;
+		if (codec::spatial::SridOfType(param.value.type(), srid, unknown) == codec::spatial::SridAnswer::Unknown) {
+			throw InvalidInputException(
+				"MSSQL: parameter @%s: the CRS %s names no SRID SQL Server stores; cast the "
+				"value to GEOMETRY('EPSG:<srid>')",
+				param.name, unknown);
+		}
+		col.srid = srid;
+		vector<uint8_t> bytes;
+		bytes.push_back(tds::TDS_TYPE_UDT);
+		auto b_varchar = [&](const std::string &s) {
+			const auto u = tds::encoding::Utf16LEEncode(s);
+			bytes.push_back(static_cast<uint8_t>(u.size() / 2));
+			bytes.insert(bytes.end(), u.begin(), u.end());
+		};
+		b_varchar("");
+		b_varchar("sys");
+		b_varchar(declared.name);
+		tds::encoding::BCPRowEncoder::EncodeValue(bytes, param.value, col);
+		rpc.BeginParam(name);
+		rpc.Append(bytes.data(), bytes.size());
 		return true;
 	}
 	auto col = BCPColumnMetadata::FromServerColumn(name, declared.name, declared.max_length, declared.precision,

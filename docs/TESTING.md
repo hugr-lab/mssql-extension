@@ -509,6 +509,7 @@ for every occurrence — use the brace-only form in new tests.
 | `[xml]` | XML data type tests | Yes |
 | `[azure]` | Azure AD authentication tests (`make azure-test`) | No (requires Azure credentials) |
 | `[fabric]` | Microsoft Fabric warehouse tests (`make azure-test`) | No (requires a Fabric warehouse + token) |
+| `[spatial]` | Writes checked against the spatial extension's GEOS (spec 093 T6). Runs in a build with spatial linked in: CI's build job, or locally `make MSSQL_TEST_SPATIAL=1` (a cold vcpkg cache builds GDAL / PROJ / GEOS first); elsewhere `require spatial` skips it | Yes |
 
 ---
 

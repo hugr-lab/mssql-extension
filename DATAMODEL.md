@@ -790,6 +790,26 @@ out of pushed comparisons, ORDER BY and keys (`comparison_differs`, `IsSpatial()
 `COUNT(col)` are pushed, so they answer by the server's values (a curve, NULL here under `'geometry'`, is
 not NULL there: a `DELETE … WHERE g IS NULL` leaves it).
 
+**`geometry` / `geography` are written as the bytes the server stores (spec 093 T6, DQ-51).** No path
+converts on the server: a DuckDB-free kernel (`codec/clr/ssclrt_write`, `SsclrtEncoder`) turns each value's ISO
+WKB into MS-SSCLRT version 1 in two passes, as the string kernels do -- `PlanColumn` reads the column's structure
+and sizes each value, `ScatterBlock` copies the coordinates from the WKB straight into the wire buffer and makes
+the checks on the way (V's simple checks, finiteness, latitude, antipodal edges; a `geography` exterior ring
+oriented counterclockwise and a hole clockwise, decided from the points by value). The server takes V and H as given (G4), so V is the kernel's, ANDed with the
+`spatial` extension's `ST_IsValid` under `spatial_validate` (`SpatialValidator`, bound at planning, one call per
+chunk's column). The SRID comes from the source's CRS in the plan (`SridOfType`; `geography` 4326, no CRS 0).
+
+```mermaid
+flowchart LR
+    G["GEOMETRY / WKB BLOB<br/>(a chunk's column)"] --> K["SsclrtEncoder<br/>plan + scatter"]
+    V["SpatialValidator<br/>(spatial_validate)"] -. "V AND" .-> K
+    K -->|"varbinary(max) PLP under<br/>INSERT BULK's geometry"| B["bulk wire: COPY, CTAS,<br/>INSERT past threshold,<br/>#stage, #src"]
+    K -->|"CAST(0x… AS geometry)"| L["statement path:<br/>INSERT VALUES,<br/>UPDATE VALUES join"]
+    K -->|"UDT RPC parameter"| P["pushed DML's constant"]
+```
+
+`geometry_as 'native'`'s `BLOB` (the server's own bytes) is copied as it is on every path.
+
 **A `hierarchyid` is decoded on the client (spec 093 T4).** The column is read bare -- a UDT (`0xF0`)
 whose UDT_INFO names `sys.hierarchyid`, always PLP (G2) -- and its MS-SSCLRT 2.2.2 bit string is
 written as its `ToString()` text: the stager keeps the assembled bytes on the PLP binary arm and the

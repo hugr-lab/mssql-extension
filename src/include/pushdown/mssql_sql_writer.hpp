@@ -134,6 +134,10 @@ struct SQLWriterOptions {
 	bool client_transcode = true;
 	//! mssql_scan_parameterize_filters: constants as @pN, or literals.
 	bool parameterize = true;
+	//! Spec 093 T6: the session (for spatial_validate's validator, bound only when a spatial constant is written)
+	//! and the catalog's spatial_validate ATTACH option (-1 unset).
+	ClientContext *context = nullptr;  // the resolved tables' context, alive for the rewrite
+	int8_t spatial_validate = -1;
 	//! DuckDB's (deprecated) error_on_division_by_zero: false makes `x % 0`
 	//! NULL here where the server raises 8134, so `%` is then not pushed.
 	bool division_by_zero_errors = true;

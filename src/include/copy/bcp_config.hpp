@@ -83,6 +83,9 @@ struct BCPCopyConfig {
 	// Create table if it doesn't exist
 	bool create_table = true;
 
+	// Spec 093 T6: the COPY option spatial_validate (1 / 0), -1 when not given.
+	int8_t spatial_validate = -1;
+
 	// Drop and recreate table if it exists
 	bool overwrite = false;
 

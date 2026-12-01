@@ -250,6 +250,8 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 	// The session's settings are the context's: RemoteExecute's own, or, for
 	// the context-free hooks, the one that resolved the tables.
 	auto options = mssql::SQLWriterOptions::FromContext(*resolved[0].context);
+	options.context = resolved[0].context;
+	options.spatial_validate = SpatialValidateOption();
 	options.utf8_on_wire = UTF8SupportObserved() == Utf8Support::Granted;
 	options.client_transcode = ClientTranscode();
 	if (dml) {

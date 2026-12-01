@@ -448,6 +448,10 @@ string MSSQLDDLTranslator::MapLogicalTypeToCTAS(const LogicalType &type, const m
 	case LogicalTypeId::VARIANT:
 		// Spec 093 T2 (D3): each value's base type is its own, in the envelope.
 		return "sql_variant";
+	case LogicalTypeId::GEOMETRY:
+		// Spec 093 T6 (DQ-45): geometry, any CRS -- the SRID in each value; a geography table is the user's to
+		// create.
+		return "geometry";
 	default:
 		break;
 	}

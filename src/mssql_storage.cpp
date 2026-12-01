@@ -133,6 +133,7 @@ struct MSSQLAttachOptions {
 	int8_t remote_pushdown = -1;   // Spec 079 PR E2: mssql_remote_pushdown per catalog
 	int8_t native_types = -1;	   // mssql_catalog_native_types per catalog
 	int8_t client_transcode = -1;  // Spec 092: mssql_client_transcode per catalog
+	int8_t spatial_validate = -1;  // Spec 093 T6: mssql_spatial_validate per catalog
 	bool lazy_validation = false;  // Spec 047 (US2): opt out of eager creds check
 	bool preload = false;		   // Issue #324: preload the catalog at ATTACH
 	int64_t min_connections = -1;  // Issue #324: ATTACH-level mssql_min_connections
@@ -207,6 +208,9 @@ static bool TakeSwitchOption(const string &lower_name, const string &name, const
 							 MSSQLAttachOptions &out) {
 	if (lower_name == "order_pushdown") {
 		out.order_pushdown = BooleanAttachOption(name, value) ? 1 : 0;
+	} else if (lower_name == "spatial_validate") {
+		// Spec 093 T6: mssql_spatial_validate for this catalog's writes, over the setting.
+		out.spatial_validate = BooleanAttachOption(name, value) ? 1 : 0;
 	} else if (lower_name == "remote_pushdown") {
 		// Spec 079 PR E2: the catalog's own answer to the rewriter, over
 		// mssql_remote_pushdown -- what DuckLake's METADATA_PARAMETERS can
@@ -542,6 +546,7 @@ static MSSQLCatalogStartup BuildCatalogStartup(ClientContext &context, const MSS
 								  !remote_pushdown.IsNull() && remote_pushdown.GetValue<bool>();
 	}
 	startup.native_types = attach.native_types;
+	startup.spatial_validate = attach.spatial_validate;
 	if (attach.client_transcode >= 0) {
 		startup.client_transcode = attach.client_transcode == 1;
 	} else {
