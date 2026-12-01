@@ -1,5 +1,7 @@
 #include "backup/backup_files.hpp"
 
+#include <algorithm>
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
@@ -13,6 +15,35 @@ StatementFiles::StatementFiles(ClientContext &context, std::unique_ptr<ByteSourc
 	: context_(context), source_(std::move(source)) {
 	for (size_t i = 0; i < source_->FileCount(); i++) {
 		accesses_.emplace_back(new SourceAccess(*source_, i));
+	}
+	// Spec 097 task 5: a remote file's head and tail -- what every open reads first, the media header and the end
+	// (a container's chain end and seek index) -- fetched side by side, into the file layer's cache: one round trip
+	// where they took two, one after the other (measured: an open at 100 ms each way, HEAD + head + tail 0.65 s). A
+	// statement whose files are cached already fetches nothing. A failed fetch is the reads' to say.
+	constexpr uint64_t EDGE = 4096;
+	std::vector<ByteRange> edges;
+	for (size_t i = 0; i < source_->FileCount(); i++) {
+		const uint64_t size = source_->FileSize(i);
+		if (!source_->IsRemote(i) || size == 0) {
+			continue;
+		}
+		ByteRange head;
+		head.family = static_cast<uint32_t>(i);
+		head.offset = 0;
+		head.length = std::min(size, EDGE);
+		edges.push_back(head);
+		if (size > EDGE) {
+			ByteRange tail = head;
+			tail.offset = size - EDGE;
+			tail.length = EDGE;
+			edges.push_back(tail);
+		}
+	}
+	if (edges.size() > 1) {
+		CoalescePolicy policy;
+		policy.max_gap = 0;
+		auto batch = make_shared_ptr<FetchBatch>(Coalesce(edges, policy));
+		source_->FetchNow(context, batch);
 	}
 }
 

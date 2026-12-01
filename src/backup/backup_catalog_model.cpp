@@ -1491,7 +1491,37 @@ CatalogModel ModelBuilder::Build() {
 			views.push_back(&o);
 		}
 	}
-	ReadTexts();
+	// The modules' texts (sysobjvalues) only where the scope has a use for them: a view's definition, a computed
+	// column's (spec 097 task 5: their pages often lie deep in the file, a search of their own -- 1.55 s of a 2.7 s
+	// open at 100 ms, for a database with neither).
+	bool texts_needed = false;
+	for (const SysObject *o : views) {
+		std::string reason;
+		if (scope_.WantsView(SchemaOf(*o, reason), o->name)) {
+			texts_needed = true;
+			break;
+		}
+	}
+	for (size_t i = 0; !texts_needed && i < table_objects.size(); i++) {
+		const SysObject *o = table_objects[i];
+		std::string reason;
+		if (!scope_.WantsTable(SchemaOf(*o, reason), o->name)) {
+			continue;
+		}
+		auto columns = columns_of_.find(o->id);
+		if (columns == columns_of_.end()) {
+			continue;
+		}
+		for (const SysColumn *c : columns->second) {
+			if (c->status & COLUMN_COMPUTED) {
+				texts_needed = true;
+				break;
+			}
+		}
+	}
+	if (texts_needed) {
+		ReadTexts();
+	}
 	partition_catalog_ = ReadPartitionCatalog(store_, tables_, classes);
 	ReadDefaults();
 	for (const SysObject *o : table_objects) {
