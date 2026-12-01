@@ -90,7 +90,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - A probe is a small targeted request: a window of about 64–128 KB, enough for four headers in a row.
   - On R2 a request costs about 30 ms almost whatever its size up to hundreds of KB, so smaller windows only add
     requests.
-  - The window size is measured as part of the gate.
+  - The window size is measured as part of the gate. (Superseded by D8: a probe reads what a resync needs; no window
+    size is tuned.)
 
   The probes of the search are independent between extents and passes, and between the catalog's pages at the open.
   They are issued in batches through `ByteSource::FetchNow` (085 D3a's coalescing; a bounded number in flight). A
@@ -100,7 +101,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   which, with no data read). Inside a pass a run of extents is a run of adjacent blocks, so a run is placed by two
   probes, its first block and its last.
   - Its bytes are one range, `[first block, end of last)`, whose headers arrive with it.
-  - That range is read in 2–8 MB pieces, several in flight.
+  - That range is read in 2–8 MB pieces, several in flight. (Superseded by D8: exact ranges, pieces of 32 blocks.)
   - Nothing between the runs is read.
   - Runs separated by less than `max_gap` are read as one range (D3a's `CoalescePolicy`): reading the gap costs
     less than the probes. The gap is tuned on R2.
@@ -133,22 +134,46 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   5. each block decoded once, by the task that read it;
   6. the pages handed to the consumer.
 
-  It refines D4 and D5. Neither a cache of decoded groups (owner: not needed) nor a window size is part of it.
-  - **The numbers are arithmetic in every form.**
-    - Pass 1 carries one group per extent the GAM allocates (and the allocation pages' extents), ascending by
-      (file, extent), so an extent's group is its GAM rank, and a container's block *k* outputs group *k* (E13).
+  It refines D4 and D5. Neither a cache of decoded groups (owner: not needed) nor a window size is part of it. The
+  strict walk keeps its own (`ContainerStream`'s recent blocks, a block per thread): it is the walk's, not the plan's,
+  and stays. Not yet measured: the piece size beyond the thread rule, `max_gap`, the LOB trees' depth on real
+  databases, the open's GAMs on a file of terabytes (task 4's and task 9's gates).
+  - **The numbers are arithmetic where the pass is ranked.**
+    - A full's pass 1 carries one group per extent the GAM allocates (and the allocation pages' extents), ascending
+      by (file, extent), so an extent's group is its GAM rank, and within a pass a container's block *k* outputs
+      group *k* (E13: 11281 of 11285 blocks; not across a pass's boundary).
+    - The exceptions, as main has them: a **striped** set's family holds a share of the groups, not its GAM rank's
+      (searched, not ranked: `MapOrSearchPass` ranks one plain family only); a **differential**'s pass 1 is ranked
+      over the extents its DCM marks (`BuildRankedPassMap(…, differential)`); **passes 2 and later** are mapped by
+      their headers; a database **changing under the backup** can make the rank wrong, so a ranked place is checked
+      where it is read (`CheckRankAt`, the 2017 pad case in `CheckCopy`) and falls back to the headers; a pass whose
+      **order breaks** falls back too (D4a).
     - The physical place is arithmetic for a plain backup and for `0x33` (D3). For any other container it is found
       by a probe (the default) or by the chain (strict).
-  - **Reads are the exact ranges needed.** Buffering, read-ahead and caching are the file layer's: httpfs and
-    CachingFileSystem for a remote file (owner: "это дело httpfs").
-    - Parallelism comes from many tasks reading at once and from probes batched as AsyncTasks (D4).
+  - **Every placement is checked (review of #700).** A block placed by a probe, by the chain's next block or by
+    arithmetic is kept as a sample of its pass's search and must fit their order by position (`PassSearch::Keep`); a
+    decoded block's page units must name the extent planned for it at their places. Where two pieces abut in one
+    run, the header walk of piece *i* must end on the probed start of piece *i + 1*: a block planted inside a payload
+    is never where a header walk from a real block ends, so this catches a planted chain for any run longer than one
+    piece. A mismatch maps the pass by its headers (the fallback of D4a), never a refusal: the default reads what the
+    walk reads.
+  - **Reads are the exact ranges needed.** Buffering and caching are the file layer's: httpfs and
+    CachingFileSystem for a remote file (owner: "это дело httpfs"), which turns a small read into its 2 MiB block.
+    - Parallelism comes from many tasks reading at once.
+    - The reader reads ahead along its plan, not the file layer: a piece's successors are placed and their first
+      blocks fetched while it decodes -- bytes the scan reads anyway. Measured (#702): over R2 from a desk, a link
+      bound by its bandwidth (~3.5 MB/s whatever is in flight), only bytes count, and probes batched as a k-ary
+      search cost the blocks they read and the scan does not need (3x slower); at a cloud region's latency (a
+      local MinIO behind 20-100 ms each way) what is left after the interpolated probe is each unit's own search,
+      serial within a task. So: read-ahead of the plan's own blocks, yes; probes beyond the plan's, no.
     - The 2–8 MB pieces of D5 are dropped.
   - **A heap's (or any rowstore's) scan.**
     1. The plan is built at a partition's first claim, with no data read: its IAM's extents; for each extent, the
        pass with its latest copy and its block; runs of consecutive blocks per family and pass.
     2. Runs closer than `max_gap` are coalesced. A gap's blocks are read for their headers only, never decoded.
-    3. The runs are cut into **pieces of 32 blocks** (256 pages). A piece is a scan unit and its batch index; the
-       pieces' order is the pages'.
+    3. The runs are cut into **pieces of 32 blocks** (256 pages), shorter -- an extent at least -- where a partition
+       has too few pages to give each task one (#702: a table of ~200 in-row pages whose values lie off row read
+       2.4x slower as one piece). A piece is a scan unit and its batch index; the pieces' order is the pages'.
     4. A piece's first block is placed by the arithmetic above, or by a probe of its own. Under the default every
        piece is probed independently, in batches, so a long run is read by several tasks at once. Under strict it
        is placed by the chain only.
@@ -162,10 +187,13 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
     2. The roots of every value of the chunk become one batch: their pages, then their blocks, read and decoded once.
        That gives each value's length and its reservation (085 D17).
     3. Each further level is one batch the same way: the internal nodes, then the leaves. A tree is 2–4 levels deep.
-    4. `WalkLob` is reused unchanged over a page source fed by the chunk's decoded blocks. A page it lacks stops that
-       value's walk and is ordered; the batch is fetched and the walks run again.
-    5. The decoded blocks live for the chunk only, bounded by its reserved off-row bytes. A block two chunks need is
-       decoded twice; there is no cache.
+    4. A level is collected whole before it is fetched (review of #700): every known node of the level above is
+       read for its child pointers, so all the level's missing pages -- of every value of the chunk -- are one
+       batch. `WalkLob` then runs over a page source fed by the chunk's decoded blocks; a walk that still meets a
+       missing page (a tree deeper than its siblings) orders it into the next level's batch, not a batch of its own.
+    5. The decoded blocks live for the chunk only, and the reservation is of the blocks (a 64 KB block per 8 KB page
+       at worst, eight times the value's bytes), not of the values. A block two chunks need is decoded twice; there
+       is no cache.
     6. A value of 1 MiB or more is written straight into its vector, its leaves' runs read as a stream.
   - **A columnstore (spec 088 task 7b).**
     1. Its `syscs*` metadata is read once per opened backup, a cached stage.
@@ -184,7 +212,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - **The open, by levels, each level one batch.**
     1. Every family's headers.
     2. The GAM groups: arithmetic for a plain backup. In a container interval *i*'s GAM rank is the count of
-       allocated extents before it, so the GAMs are read in turn (one per 4 GB of file).
+       allocated extents before it, so the GAMs are read in turn (one per 4 GB of file): at the open today; for a
+       file of terabytes, lazily up to the interval a read needs (open question, measured in task 9).
     3. The catalog in rounds: the boot page, then the IAMs of the tables needed, then their pages, then the next
        tables. Each round is pages, then blocks, then probes batched, then each block decoded once. Prime's head is
        the first round.
@@ -209,6 +238,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - the blocks not yet placed are searched in batches as at the open;
   - the placed runs are fetched as coalesced ranges, N in flight, the bound shared with the scan's read-ahead;
   - `ContainerStream` keeps the placed blocks as checkpoints, so later reads need no probe.
+  (Superseded by D8: the placed blocks are the search's samples; no shared read-ahead bound.)
 - **Arithmetic (D3).** `ContainerStream` learns a pass's stride from its first two blocks and its seek entries;
   `BlockOf(logical)` computes it, and the block's own header is checked when it is read.
 
@@ -221,6 +251,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
     - For scale: 10 TB is about 160 M blocks, about 2.5 GB as a full map.
   - **Mixed extents.** A table under 8 pages lives in mixed extents, so one block holds pages of several tables.
     Decoded blocks are kept in a bounded cache, so a neighbouring table's scan does not decode the block again.
+    (Superseded by D8: no cache; a mixed extent's block is decoded once by each reader of it.)
   - **Reading everything.** When a session reads all the tables, or most of a pass, thousands of separate probes lose
     to one parallel sweep: the pass read as parallel ranges once, every block placed, every scan served from that
     map. Two ways into the sweep:
@@ -254,7 +285,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   | encrypted, stored | 1.59 s | 2.45 s | 3 / 4 | 168 s | 20.0 s | 694 / 76 |
 
   The encrypted, stored form's open still costs one GET more than the walk's (its catalog past the primed head is
-  found by one probe): D3's arithmetic addressing (task 6) removes it. Before priming: 9 / 11 GETs, 4.5 / 6.2 s.
+  found by one probe): D3's arithmetic addressing (task 8) removes it. Before priming: 9 / 11 GETs, 4.5 / 6.2 s.
 
 ## Testing and acceptance
 
@@ -266,7 +297,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - a t1m scan reads ≤ 1.5× the table's own bytes plus the probes;
   - the open reads no more than the walk's;
   - the GETs in flight are > 1 wherever more than one target or run is pending;
-  - the probe window (64 / 128 / 256 KB) and `max_gap` are swept on R2, and the chosen values recorded;
+  - `max_gap` is swept on R2, and the chosen value recorded (the probe window is no longer a parameter: D8);
   - an import of every table of the benchmark reads ≤ 1.1× the file;
   - a synthetic database of 10–20 thousand tables of mixed sizes (small ones in mixed extents), over R2:
     - open and listing time independent of a table's scan;
@@ -296,6 +327,12 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
 
    Its gate, local and on R2: t1m / t10m, the forms, bytes, GETs in flight and time against today's; the piece size
    and `max_gap` swept.
+
+   Part 1 (#702) ships without the plan object: units are cut from the IAM page list (pieces of 32 extents, sized by
+   the threads), a piece's start is found by the search (an interpolated probe), its next extents by the chain's
+   next block, each block decoded once by its task, and the checks above (samples kept, a group naming its extent).
+   The plan itself -- runs, gaps read for their headers only, a piece's successors read ahead -- and values off row
+   by levels are the next parts.
 5. D8 for the open and the log tail: the catalog by rounds; the tail's pieces decoded in parallel and parsed in order.
 6. *Many tables*:
    - the placed blocks kept as bounded, sparse checkpoints, found by binary search;
