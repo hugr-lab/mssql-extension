@@ -311,7 +311,8 @@ BACKUP_SRCS=(
 )
 # The catalog reader (PR 2b): pages, records, IAM chains, the boot page (its collation lookup takes
 # spec 091's generated tables), the system base tables, sql_variant, LOB trees, the model; and the CD
-# records (spec 086), which the system-table reader takes as the scan does (a compressed system table).
+# records (spec 086), which the system-table reader takes as the scan does (a compressed system table); and a
+# clustered columnstore's catalog (spec 088), which the model describes a CCI's rowgroups by.
 BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_cd_record.cpp"
 	"${BACKUP}/backup_page.cpp"
@@ -323,6 +324,7 @@ BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_sql_variant.cpp"
 	"${BACKUP}/backup_lob.cpp"
 	"${BACKUP}/backup_catalog_model.cpp"
+	"${BACKUP}/columnstore/cs_catalog.cpp"
 )
 # Values stored off row (PR 3): the walker above and the `_mssql_lob` map.
 BACKUP_LOB_SRCS=("${BACKUP}/backup_lob_map.cpp")
