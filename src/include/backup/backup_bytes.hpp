@@ -13,8 +13,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 namespace mssql {
@@ -136,6 +138,14 @@ private:
 //! fixed-width, NUL-padded field) or kept (a column's value, whose every unit is data); an unpaired
 //! surrogate becomes U+FFFD (the strings read this way are names and paths, never row data).
 std::string Utf16LeToUtf8(const uint8_t *data, size_t bytes, bool drop_trailing_nuls = true);
+
+//! Spec 097 D8: runs every job of `jobs` and returns when all have run -- side by side where the DuckDB layer has
+//! registered a runner (SetSideBySideRunner: DuckDB's ASYNC pool, each job's thread bound to the calling thread's
+//! statement files), else one after another. A job keeps its own errors (an exception_ptr of its own): none
+//! escapes the run.
+void RunSideBySide(std::vector<std::function<void()>> &jobs);
+typedef void (*SideBySideRunner)(std::vector<std::function<void()>> &jobs);
+void SetSideBySideRunner(SideBySideRunner runner);
 
 }  // namespace backup
 }  // namespace mssql

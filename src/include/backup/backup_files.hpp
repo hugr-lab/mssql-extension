@@ -68,6 +68,8 @@ class BindFiles {
 public:
 	explicit BindFiles(const FileBinding &binding);
 	~BindFiles();
+	//! The bindings in scope on this thread, outermost first (RunOnAsyncPool binds them again on its threads).
+	static std::vector<const FileBinding *> Current();
 	BindFiles(const BindFiles &) = delete;
 	BindFiles &operator=(const BindFiles &) = delete;
 
@@ -76,6 +78,11 @@ private:
 	const BindFiles *previous_;
 	friend class BoundFile;
 };
+
+//! Spec 097 D8: RunSideBySide's runner (registered at load): `jobs` as AsyncTasks on DuckDB's ASYNC pool, run side
+//! by side with the calling thread (ExecuteTasksSynchronously, the innermost binding's statement's context), each
+//! job's thread bound to the calling thread's files (BindFiles::Current). With no files bound: one after another.
+void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
 
 //! One file of an opened backup, as its long-lived objects read it: through the binding of its backup
 //! on the reading thread, else through `own` (a backup opened for one call keeps its statement's

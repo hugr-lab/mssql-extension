@@ -57,6 +57,22 @@ std::string Utf16LeToUtf8(const uint8_t *data, size_t bytes, bool drop_trailing_
 	return out;
 }
 
+static SideBySideRunner side_by_side = nullptr;
+
+void SetSideBySideRunner(SideBySideRunner runner) {
+	side_by_side = runner;
+}
+
+void RunSideBySide(std::vector<std::function<void()>> &jobs) {
+	if (side_by_side && jobs.size() > 1) {
+		side_by_side(jobs);
+		return;
+	}
+	for (auto &job : jobs) {
+		job();
+	}
+}
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb
