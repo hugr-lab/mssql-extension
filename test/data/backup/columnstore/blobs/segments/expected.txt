@@ -1,0 +1,12 @@
+# Spec 088 task 2: E5's segments of encodings 1-4, unwrapped (2025), with their data ids as E5's clean-room decoder
+# (design/001-mssql-backup-reader/experiments/E5/cs_decode.py, Segment.data_ids) gives them: name|encoding|bit width|bytes|rows|
+# FNV-1a 64 of the ids as little-endian int64|first id|last id
+cs_misc.1_c6_s0_e2.seg|2|2|952|20000|7e5cdb93b781a805|4|4
+cs_int.1_c3_s0_e2.seg|2|3|4888|50000|935cbfaec44c9bc4|7|5
+cs_str_tm.1_c12_s0_e3.seg|3|4|8592|30000|6076601af62930aa|2|3
+cs_num.1_c5_s0_e2.seg|2|7|9592|50000|b0a3e1ef771ebfc5|40|25
+cs_str.1_c17_s0_e3.seg|3|8|2512|50000|a9e60743eaa5716f|2|117
+cs_tomb.1_c2_s1_e1.seg|1|12|5240|3000|6f919415f07b6050|3|2994
+cs_num.1_c19_s0_e2.seg|2|16|17656|50000|45eb4f46a7442ae3|7361|7449
+cs_tomb.1_c3_s1_e3.seg|3|4|520|3000|a07cee9298889c25|4|14
+cs_num.1_c18_s0_e4.seg|4|64|343744|50000|329e0c8a6b5cd082|4607182418800017407|4642059513689075809

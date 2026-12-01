@@ -415,7 +415,20 @@ Costs follow E5§7, without its NCCI share.
    is not live), reads all 29 blobs to their `on_disk_size` (7 unwrapped), and all 21 segments of encodings 1-4 then
    satisfy 48 + 8(B + R + U); E5's wrapped blobs (three, under `blobs/`) unwrap to their raw bytes. The fixture holds
    no CLOSED rowgroup (trace flag 634, E11's `t_closed`: task 8's oracle sets).
-2. Segment decoder: header, narrow / wide RLE, bit-unpack kernels for the 15 widths, invariant 1 — 3 d
+2. Segment decoder: header, narrow / wide RLE, bit-unpack kernels for the 15 widths, invariant 1 — 3 d. **Built**
+   (2026-12-01): `columnstore/cs_segment` (`SegmentReader`: the header and invariant 1 at the parse -- the size, the
+   runs covering exactly `row_count`, bit-packed runs contiguous from 0 and within U × floor(64 / W), a width one of
+   the 15, a wide entry flagged 0 or 1 --, then `Next` a chunk of data ids at a time, a kernel per width over whole words, `UnpackWidth<W>`;
+   zero-count entries carry nothing). Found building it: `min_data_id` / `max_data_id` are in the VALUE domain, not
+   the ids' -- encoding 1 (id + base_id) × magnitude (a float's IEEE bits of (id + base) / magnitude), 4 id + base,
+   3 the ids, 2 the dictionary's values --, and a segment with no primary dictionary (`primary_dictionary_id` -1)
+   indexes its secondary. Tests (`test_backup_cs_segment`): segments built for every width, narrow and wide, read in
+   chunks of random sizes, equal to a value-at-a-time reading; nine of E5's segments (`blobs/segments`: widths 2-16
+   narrow, and a wide one of width 64 holding a repeated run of a raw 64-bit id) equal E5's decoder's ids; the
+   fixture's 21 segments of encodings 1-4 parse, and their ids' extremes, mapped, equal the segment's min / max
+   (the one of encoding 2 within its dictionary's ids: the values are task 4's); a width-0 segment; the refusals.
+   `fuzz_backup_cs_segment` (seeds: E5's and the fixture's segments) re-reads the RLE array from the bytes and the
+   bit-packed values a value at a time: 7 M inputs under ASan + UBSan, nothing found.
 3. Values for encodings 1 / 2 / 4, ~25 types, dictionary vectors — 5 d
 4. Dictionaries: non-string; string plain and Huffman (blob types 1 / 2), length prefix, `(max)`
    prefix, off-row values — 5 d

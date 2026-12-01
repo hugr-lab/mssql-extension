@@ -43,7 +43,8 @@ src/
                         # the scan's (schema sys).
                         # columnstore/ (spec 088): cs_catalog (a CCI's rowsets by role, syscsrowgroups /
                         # syscscolsegments / syscsdictionaries by hobt id, the columns on hbcolids) and
-                        # cs_container (a blob through data_ptr, the container's MS-XCA frames unwrapped).
+                        # cs_container (a blob through data_ptr, the container's MS-XCA frames unwrapped), cs_segment
+                        # (a segment of encodings 1-4 into data ids: RLE, a bit-unpack kernel per width).
                         # DuckDB-free except
                         # the files whose header says [DuckDB] (D15)
   catalog/              # DuckDB catalog integration + transaction manager
@@ -166,7 +167,7 @@ make test-backup-golden # mssql_backup_info vs the samples' golden RESTORE outpu
 make backup-oracle-build # Release build with httpfs linked in statically, for the backup oracle lane
                         # (.github/workflows/backup-oracle.yml: backups of 2017-2025 in R2, read via s3://)
 make fuzz-backup-replay # Replay the backup reader's fuzz corpora (mtf, container, xpress, page, catalog, record, lob,
-                        # cd, log, page_ci; variant_envelope, vector, hierarchyid, ssclrt, ssclrt_write, json_binary), DuckDB-free, under sanitizers
+                        # cd, log, page_ci, cs_segment; variant_envelope, vector, hierarchyid, ssclrt, ssclrt_write, json_binary), DuckDB-free, under sanitizers
 
 # Docker
 make docker-up          # Start SQL Server test container
