@@ -1,7 +1,7 @@
-// Spec 088 task 6: a clustered columnstore's rows (cs_rowgroup), from the fixture's backup (2022). No SQL Server.
+// Spec 088 tasks 6-7: a clustered columnstore's rows, from the fixture's backup (2022). No SQL Server.
 //  - every CCI with a heap twin (cs_enc_dense / _few / _wide, cs_str, cs_str_local -- a TOMBSTONE beside the rowgroup
-//    that replaced it --, cs_vld): ColumnstoreRows' rows equal the twin's as mssql_backup_scan reads it, row for row by
-//    id, every column;
+//    that replaced it --, cs_vld): mssql_backup_scan's rows (its units on DuckDB's tasks, and on one) equal the twin's,
+//    row for row by id, every column;
 //  - cs_basic: a TOMBSTONE (skipped), a COMPRESSED rowgroup less its delete bitmap's 31 tuples (id % 97 = 5), an OPEN
 //    delta store of 37 rows (10004-10040), a dropped column; the values are the fixture's formulas;
 //  - cs_part: two partitions, each a COMPRESSED rowgroup less its deletes (id % 97 = 0) and a delta store of one row;
@@ -9,7 +9,10 @@
 //  - DeleteBitmap on cs_basic's bitmap rowset: rowgroup 1, the 31 tuples, ascending;
 //  - cs_basic's TOMBSTONE's delta store (kept until a REORGANIZE's cleanup, its sysrscols not told of the dropped
 //    column) read through RecordStager::UseValuePrefix: its (max) values' prefix 0x21 in row (id 7) and as the first
-//    byte of a value stored off row (id 500, 7,991 bytes in the delta store's LOB unit).
+//    byte of a value stored off row (id 500, 7,991 bytes in the delta store's LOB unit);
+//  - RowgroupReader on cs_basic's compressed rowgroup with every column, one and none: the same rows, each tuple once,
+//    and only the projected columns' blobs read (acceptance 3, counted);
+//  - StageColumnBytes refusing a round before staging any of it.
 
 #include <algorithm>
 #include <cstdint>
@@ -59,49 +62,33 @@ const std::string PATH = "test/data/backup/columnstore/columnstore_full.bak";
 
 typedef std::map<int32_t, std::vector<Value>> Rows;
 
-//! A CCI's rows through ColumnstoreRows, by id (column 0), every column; a second row of one id is a failure.
+//! A table's rows through mssql_backup_scan (the CCI's units: its rowgroups by RowgroupReader, its delta stores by the
+//! rowstore scan), by id (column 0), every column; a second row of one id counted.
 struct Read {
 	Rows rows;
 	size_t duplicates = 0;
-	uint64_t compressed = 0, deleted = 0, delta = 0;
-	std::vector<std::string> notes;
 	std::string error;
-	bool emptied = false;  // `out` held no row once Next said there were none left
 };
 
-Read ReadColumnstore(const PageStore &store, const BootstrapTables &bootstrap, const CatalogModel &model,
-					 const ColumnstoreMetadata &metadata, const std::string &name) {
+Read ReadScan(Connection &con, const std::string &name, const std::string &options = "") {
 	Read out;
 	out.error = ErrorOf([&]() {
-		const CatalogTable *t = model.FindTable("dbo", name);
-		if (!t) {
-			throw std::runtime_error("no table " + name);
+		auto result =
+			con.Query("SELECT * FROM mssql_backup_scan('" + PATH + "', 'dbo', '" + name + "'" + options + ")");
+		if (result->HasError()) {
+			throw std::runtime_error(result->GetError());
 		}
-		const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, name);
-		std::vector<int32_t> column_ids;
-		for (const auto &c : t->columns) {
-			column_ids.push_back(c.column_id);
-		}
-		ColumnstoreRows rows(store, bootstrap, *t, index, column_ids, TypeForms());
-		DataChunk chunk;
-		chunk.Initialize(Allocator::DefaultAllocator(), rows.Types());
-		chunk.SetChildCardinality(1);  // a stale row Next must clear when it has none left
-		while (rows.Next(chunk)) {
-			for (idx_t r = 0; r < chunk.size(); r++) {
+		while (auto chunk = result->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); r++) {
 				std::vector<Value> row;
-				for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
-					row.push_back(chunk.GetValue(c, r));
+				for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+					row.push_back(chunk->GetValue(c, r));
 				}
 				const int32_t id = row[0].GetValue<int32_t>();
 				out.duplicates += out.rows.count(id);
 				out.rows[id] = std::move(row);
 			}
 		}
-		out.emptied = chunk.size() == 0;
-		out.compressed = rows.compressed_rows;
-		out.deleted = rows.deleted_rows;
-		out.delta = rows.delta_rows;
-		out.notes = rows.Notes();
 	});
 	return out;
 }
@@ -144,14 +131,6 @@ std::string Difference(const Rows &mine, const Rows &want) {
 	return std::string();
 }
 
-std::string Joined(const std::vector<std::string> &notes) {
-	std::string s;
-	for (const auto &n : notes) {
-		s += (s.empty() ? "" : "; ") + n;
-	}
-	return s;
-}
-
 }  // namespace
 
 int main() {
@@ -174,20 +153,22 @@ int main() {
 		{"cs_enc_wide", "cs_enc_wide_rows"},   {"cs_str", "cs_str_rows"},
 		{"cs_str_local", "cs_str_rows"},	   {"cs_vld", "cs_vld_rows"}};
 	for (const auto &twin : twins) {
-		const Read mine = ReadColumnstore(store, bootstrap, model, metadata, twin.first);
+		// Its units read by DuckDB's tasks, and by one (max_threads := 1): the same rows.
+		const Read mine = ReadScan(con, twin.first);
+		const Read single = ReadScan(con, twin.first, ", max_threads := 1");
 		Rows heap;
 		const std::string heap_error = ErrorOf([&]() { heap = ReadHeap(con, twin.second); });
-		const std::string difference = Difference(mine.rows, heap);
-		Check(mine.error.empty() && heap_error.empty() && mine.duplicates == 0 && difference.empty() &&
-				  mine.notes.empty() && !heap.empty() && mine.emptied,
-			  twin.first + ": " + std::to_string(mine.rows.size()) + " rows (" + std::to_string(mine.compressed) +
-				  " compressed, " + std::to_string(mine.delta) + " from delta stores) equal " + twin.second + "'s " +
-				  std::to_string(heap.size()) + " " + mine.error + heap_error + difference + Joined(mine.notes));
+		const std::string difference = Difference(mine.rows, heap) + Difference(single.rows, heap);
+		Check(mine.error.empty() && single.error.empty() && heap_error.empty() && mine.duplicates == 0 &&
+				  single.duplicates == 0 && difference.empty() && !heap.empty(),
+			  twin.first + ": " + std::to_string(mine.rows.size()) + " rows equal " + twin.second + "'s " +
+				  std::to_string(heap.size()) + ", on DuckDB's tasks and on one " + mine.error + single.error +
+				  heap_error + difference);
 	}
 
 	std::cout << "cs_basic: a TOMBSTONE, deletes, an OPEN delta store, a dropped column" << std::endl;
 	{
-		const Read mine = ReadColumnstore(store, bootstrap, model, metadata, "cs_basic");
+		const Read mine = ReadScan(con, "cs_basic");
 		std::set<int32_t> want;
 		for (int32_t id = 1; id <= 3000; id++) {
 			if (id % 97 != 5) {
@@ -201,11 +182,11 @@ int main() {
 		for (const auto &r : mine.rows) {
 			ids.insert(r.first);
 		}
-		Check(mine.error.empty() && mine.duplicates == 0 && ids == want && mine.compressed == 2969 &&
-				  mine.deleted == 31 && mine.delta == 37 && mine.notes.empty(),
-			  "cs_basic: " + std::to_string(mine.rows.size()) + " rows, " + std::to_string(mine.compressed) +
-				  " compressed less " + std::to_string(mine.deleted) + " deleted, " + std::to_string(mine.delta) +
-				  " from the OPEN delta store (want 2969 / 31 / 37) " + mine.error + Joined(mine.notes));
+		Check(mine.error.empty() && mine.duplicates == 0 && ids == want,
+			  "cs_basic: " + std::to_string(mine.rows.size()) +
+				  " rows, the compressed rowgroup's less id % 97 = 5 and "
+				  "the OPEN delta store's 10004-10040 " +
+				  mine.error);
 		const CatalogTable *t = model.FindTable("dbo", "cs_basic");
 		std::map<std::string, size_t> at;
 		for (size_t c = 0; c < t->columns.size(); c++) {
@@ -334,7 +315,8 @@ int main() {
 
 	std::cout << "cs_part: two partitions, each with deletes and a delta store" << std::endl;
 	{
-		const Read mine = ReadColumnstore(store, bootstrap, model, metadata, "cs_part");
+		// On one task the units come in order, a partition's rowgroup before its delta store.
+		const Read mine = ReadScan(con, "cs_part", ", max_threads := 1");
 		std::map<int32_t, std::string> want;
 		for (int32_t id = 1; id <= 2000; id++) {
 			if (id % 97 != 0) {
@@ -350,16 +332,16 @@ int main() {
 		auto t5 = mine.rows.find(5), t1500 = mine.rows.find(1500);
 		const bool trickled = t5 != mine.rows.end() && t5->second[1] == Value("trickle5") && t1500 != mine.rows.end() &&
 							  t1500->second[1] == Value("trickle1500");
-		Check(mine.error.empty() && mine.compressed == 1980 && mine.deleted == 20 && mine.delta == 2 &&
-				  mine.duplicates == 2 && unequal == 2 && trickled && mine.notes.empty(),
-			  "cs_part: " + std::to_string(mine.compressed) + " compressed less " + std::to_string(mine.deleted) +
-				  " deleted, " + std::to_string(mine.delta) + " from delta stores (want 1980 / 20 / 2), the values " +
-				  "the fixture's " + mine.error + Joined(mine.notes));
+		Check(mine.error.empty() && mine.rows.size() + mine.duplicates == 1982 && mine.duplicates == 2 &&
+				  unequal == 2 && trickled,
+			  "cs_part: " + std::to_string(mine.rows.size() + mine.duplicates) +
+				  " rows of two partitions (want 1980 compressed and 2 from delta stores), the values the fixture's " +
+				  mine.error);
 	}
 
 	std::cout << "cs_arch: COLUMNSTORE_ARCHIVE" << std::endl;
 	{
-		const Read mine = ReadColumnstore(store, bootstrap, model, metadata, "cs_arch");
+		const Read mine = ReadScan(con, "cs_arch");
 		size_t unequal = 0;
 		for (int32_t id = 1; id <= 2500; id++) {
 			auto r = mine.rows.find(id);
@@ -368,10 +350,131 @@ int main() {
 							   r->second[3] == Value::DOUBLE(id * 0.5);
 			unequal += equal ? 0 : 1;
 		}
-		Check(mine.error.empty() && mine.rows.size() == 2500 && mine.compressed == 2500 && unequal == 0 &&
-				  mine.notes.empty(),
+		Check(mine.error.empty() && mine.rows.size() == 2500 && unequal == 0,
 			  "cs_arch: " + std::to_string(mine.rows.size()) + " rows, the fixture's (" + std::to_string(unequal) +
-				  " unequal) " + mine.error + Joined(mine.notes));
+				  " unequal) " + mine.error);
+	}
+
+	std::cout << "RowgroupReader: projection (D4) and the delete bitmap" << std::endl;
+	{
+		// cs_basic's COMPRESSED rowgroup 1: read with every column, with id alone, and with none (count(*)).
+		const CatalogTable *t = model.FindTable("dbo", "cs_basic");
+		const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, "cs_basic");
+		const ColumnstorePartition &p = index.partitions.at(0);
+		const Rowgroup *g = nullptr;
+		for (const auto &x : p.rowgroups) {
+			g = x.State() == RowgroupState::Compressed ? &x : g;
+		}
+		auto bitmap = std::make_shared<const DeleteBitmap>(
+			DeleteBitmap::Read(store, bootstrap, t->object_id, p.delete_bitmap, "cs_basic"));
+		struct Pass {
+			uint64_t returned = 0, deleted = 0, blobs = 0, held = 0, stored = 0;
+			bool tuples_kept = true;  // every tuple returned once, ascending, none deleted
+			std::string error;
+		};
+		auto pass = [&](const std::vector<int32_t> &ids) {
+			Pass out;
+			out.error = ErrorOf([&]() {
+				RowgroupReader reader(store, bootstrap, *t, p, *g, ids, TypeForms(), bitmap);
+				const std::map<int32_t, int32_t> hb = HbColIds(bootstrap, t->object_id, p.columnstore);
+				std::vector<int32_t> hbcolids;
+				for (int32_t id : ids) {
+					hbcolids.push_back(hb.at(id));
+				}
+				out.stored = RowgroupReader::StoredBytes(p, *g, hbcolids);
+				DataChunk chunk;
+				chunk.Initialize(Allocator::DefaultAllocator(), reader.Types());
+				int64_t last = -1;
+				const auto &deleted = bitmap->Of(g->id);
+				while (reader.Next(chunk)) {
+					for (uint32_t tuple : reader.Tuples()) {
+						out.tuples_kept = out.tuples_kept && static_cast<int64_t>(tuple) > last &&
+										  !std::binary_search(deleted.begin(), deleted.end(), tuple);
+						last = tuple;
+					}
+					out.tuples_kept = out.tuples_kept && reader.Tuples().size() == chunk.size();
+				}
+				out.returned = reader.returned_rows;
+				out.deleted = reader.deleted_rows;
+				out.blobs = reader.blobs_read;
+				out.held = reader.HeldBytes();
+			});
+			return out;
+		};
+		std::vector<int32_t> every;
+		int32_t id_column = 0;
+		for (const auto &c : t->columns) {
+			every.push_back(c.column_id);
+			id_column = c.name == "id" ? c.column_id : id_column;
+		}
+		const Pass all = pass(every), one = pass({id_column}), none = pass({});
+		Check(all.error.empty() && one.error.empty() && none.error.empty() && all.returned == 2969 &&
+				  all.deleted == 31 && one.returned == 2969 && none.returned == 2969 && all.tuples_kept &&
+				  one.tuples_kept && none.tuples_kept,
+			  "rowgroup 1: 2969 rows returned and 31 deleted with 13, 1 and no columns, each tuple once, ascending (" +
+				  std::to_string(all.returned) + " / " + std::to_string(all.deleted) + ") " + all.error + one.error +
+				  none.error);
+		Check(one.blobs == 1 && none.blobs == 0 && all.blobs > 13 && one.held >= one.stored && all.held >= all.stored &&
+				  all.stored > one.stored && none.held == 0,
+			  "projection reads only its columns' blobs: " + std::to_string(all.blobs) +
+				  " for every column (segments "
+				  "and dictionaries), " +
+				  std::to_string(one.blobs) + " for id, " + std::to_string(none.blobs) + " for none; held " +
+				  std::to_string(all.held) + " / " + std::to_string(one.held) + " bytes");
+	}
+
+	std::cout << "RowgroupReader: chunks cut by their encoding-5 bytes" << std::endl;
+	{
+		// cs_vld's ten columns by value, read with a limit of 1,000 bytes a chunk (a few rows each): the windows read
+		// ahead carried into the next chunks, the rows the same as one read with the default.
+		const CatalogTable *t = model.FindTable("dbo", "cs_vld");
+		const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, "cs_vld");
+		const ColumnstorePartition &p = index.partitions.at(0);
+		std::vector<int32_t> ids;
+		for (const auto &c : t->columns) {
+			ids.push_back(c.column_id);
+		}
+		auto read = [&](uint64_t limit, size_t &chunks, uint64_t &peeked, bool &bounded) {
+			Rows rows;
+			RowgroupReader reader(store, bootstrap, *t, p, p.rowgroups.at(0), ids, TypeForms(), nullptr);
+			if (limit) {
+				reader.LimitBytes(limit);
+			}
+			DataChunk chunk;
+			chunk.Initialize(Allocator::DefaultAllocator(), reader.Types());
+			while (true) {
+				const uint64_t bytes = reader.PeekChunkBytes();
+				if (!reader.Next(chunk)) {
+					break;
+				}
+				chunks++;
+				peeked += bytes;
+				// A chunk past the limit holds one row (one row at least).
+				bounded = bounded && (limit == 0 || bytes <= limit || chunk.size() == 1);
+				for (idx_t r = 0; r < chunk.size(); r++) {
+					std::vector<Value> row;
+					for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+						row.push_back(chunk.GetValue(c, r));
+					}
+					rows[row[0].GetValue<int32_t>()] = std::move(row);
+				}
+			}
+			return rows;
+		};
+		size_t whole_chunks = 0, cut_chunks = 0;
+		uint64_t whole_bytes = 0, cut_bytes = 0;
+		bool whole_bounded = true, cut_bounded = true;
+		Rows whole, cut;
+		const std::string error = ErrorOf([&]() {
+			whole = read(0, whole_chunks, whole_bytes, whole_bounded);
+			cut = read(1000, cut_chunks, cut_bytes, cut_bounded);
+		});
+		const std::string difference = Difference(cut, whole);
+		Check(error.empty() && whole.size() == 3000 && difference.empty() && whole_chunks == 2 && cut_chunks > 100 &&
+				  cut_bounded && whole_bytes == cut_bytes && whole_bytes > 0,
+			  "3000 rows in " + std::to_string(whole_chunks) + " chunks and in " + std::to_string(cut_chunks) +
+				  " cut at 1,000 bytes, the same rows; " + std::to_string(whole_bytes) + " / " +
+				  std::to_string(cut_bytes) + " bytes peeked " + error + difference);
 	}
 
 	std::cout << "RecordStager::StageColumnBytes refuses a round before staging any of it" << std::endl;

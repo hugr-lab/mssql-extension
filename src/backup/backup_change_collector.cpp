@@ -512,7 +512,7 @@ void ReadPageRows(const ScanBindData &data, const PartitionCursor &cursor, const
 				  const OffRowCheck *check = nullptr, int32_t only_slot = -1, const std::vector<bool> *skip = nullptr,
 				  const ValueForm *form = nullptr) {
 	out.clear();
-	const RowsetLayout &layout = data.entry->Layout(*cursor.partition);
+	const RowsetLayout &layout = *cursor.layout;
 	const uint16_t slots = page.header.slot_count;
 	if (static_cast<size_t>(slots) * 2 + PAGE_HEADER_SIZE > PAGE_SIZE) {
 		throw FormatError("backup: page " + page.header.page_id.ToString() + " has " + std::to_string(slots) +
@@ -1087,7 +1087,7 @@ public:
 		form_.older_columns = &older_columns_;
 		for (const ChangeSide *side : {&now, before}) {
 			for (const auto &cursor : side->cursors) {
-				const RowsetLayout &layout = side->data.entry->Layout(*cursor.partition);
+				const RowsetLayout &layout = *cursor.layout;
 				form_.by_value = form_.by_value || layout.compression == 2 || layout.sparse;
 			}
 		}

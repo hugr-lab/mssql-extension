@@ -174,7 +174,9 @@ struct CatalogPartition {
 	int16_t filegroup_id = 0;  // its in-row unit's (= the scheme's destination, E7)
 	std::string filegroup;	   // its name (sysclsobjs class 31), "" when not listed
 	//! Its layout, an index into CatalogTable::layouts (CatalogTable::Layout); only when the table is
-	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH).
+	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH). A clustered
+	//! columnstore's partition has none (its rowset is no rowstore: CatalogTable::Layout refuses it), its delta
+	//! stores theirs (CatalogRowgroup::layout).
 	size_t layout = 0;
 	//! A clustered columnstore's rowgroups, by id (spec 088); empty for any other table.
 	std::vector<CatalogRowgroup> rowgroups;

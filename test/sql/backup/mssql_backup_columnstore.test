@@ -7,29 +7,29 @@
 # compressed rowgroup and an open delta store; cs_enc_dense / _few / _wide, every non-string type under encodings
 # 1, 2 and 4 (task 3), each beside its rows as a heap (*_rows); cs_str / cs_str_local, strings under encoding 3
 # (task 4), global and rowgroups' own dictionaries, beside cs_str_rows; cs_vld, encoding 5 (task 5), beside cs_vld_rows. A rowgroup's rows: a compressed one's syscsrowgroups.row_count, an
-# open / tombstone one's its delta store's rcrows (sys.column_store_row_groups.total_rows). Not read yet: the scan
-# is task 7, and the table says so. No SQL Server.
+# open / tombstone one's its delta store's rcrows (sys.column_store_row_groups.total_rows). Read (task 7:
+# mssql_backup_columnstore_scan.test). No SQL Server.
 
 require mssql
 
-query TTTT
-SELECT table_name, shape, compression, CAST(decodable AS VARCHAR) || ': ' || reason
+query TTTTT
+SELECT table_name, shape, compression, decodable, reason
 FROM mssql_backup_tables('test/data/backup/columnstore/columnstore_full.bak') WHERE schema_name = 'dbo' ORDER BY 1;
 ----
-cs_arch	columnstore	columnstore_archive	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_basic	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_enc_dense	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_enc_dense_rows	heap	none	NULL
-cs_enc_few	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_enc_few_rows	heap	none	NULL
-cs_enc_wide	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_enc_wide_rows	heap	none	NULL
-cs_part	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_str	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_str_local	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_str_rows	heap	none	NULL
-cs_vld	columnstore	columnstore	false: a clustered columnstore index's rows are not read yet (spec 088: its scan)
-cs_vld_rows	heap	none	NULL
+cs_arch	columnstore	columnstore_archive	true	NULL
+cs_basic	columnstore	columnstore	true	NULL
+cs_enc_dense	columnstore	columnstore	true	NULL
+cs_enc_dense_rows	heap	none	true	NULL
+cs_enc_few	columnstore	columnstore	true	NULL
+cs_enc_few_rows	heap	none	true	NULL
+cs_enc_wide	columnstore	columnstore	true	NULL
+cs_enc_wide_rows	heap	none	true	NULL
+cs_part	columnstore	columnstore	true	NULL
+cs_str	columnstore	columnstore	true	NULL
+cs_str_local	columnstore	columnstore	true	NULL
+cs_str_rows	heap	none	true	NULL
+cs_vld	columnstore	columnstore	true	NULL
+cs_vld_rows	heap	none	true	NULL
 
 query TIIII
 SELECT table_name, p.partition_number, g.rowgroup_id, g.state, g.rows

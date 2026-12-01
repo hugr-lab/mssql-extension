@@ -563,6 +563,33 @@ Costs follow E5§7, without its NCCI share.
      DuckDB's tasks claim units (no threads of its own); a dictionary decoded whole (random access) and reserved,
      a global one kept in buffer-managed blocks for the statement, pinned while a unit decodes against it (D4);
    - a rowgroup of a million rows is 512 chunks in one task: split by bookmarks only where measured.
+   **7a built** (2026-12-01): a clustered columnstore is decodable (the catalog model: unless its metadata or a delta
+   store's checked layout fails) and read by `mssql_backup_scan`, `mssql_backup_catalog` and as an attached backup's
+   table. Its units (D4), claimed by DuckDB's tasks in partition then rowgroup order, each its batch index: a
+   COMPRESSED rowgroup is one (`RowgroupReader`, `columnstore/cs_rowgroup`: the projected columns' segments and
+   dictionaries only -- counted, acceptance 3 --, its partition's delete bitmap read once by the task that claims the
+   partition's first rowgroup); an OPEN / CLOSED rowgroup's delta store is a rowstore cut into units of pages and read
+   by 085's scan (`BuildDeltaCursor`: its in-row and LOB units, the layout the model checked, its values' prefix
+   through `UseValuePrefix`), so its values stored off row are reserved, its pending pages and `_mssql_lob` are the
+   rowstore's. D3's locators: `_mssql_page` the rowgroup key (`02` + rowset + rowgroup) or the delta page (`01`),
+   `_mssql_rid` `0x02 ‖ rowset ‖ rowgroup ‖ tuple` or `0x03 ‖ rowset ‖ rowgroup ‖` the hidden key; a compressed row's
+   `_mssql_page_lsn` and `_mssql_lob` NULL. D5's notes are one WARNING per column per scan, and a partition the
+   metadata and the catalog do not both list is said. A page taken into use while the backup ran (or one that did not
+   decrypt, a zero copy through the tail) is the scan's fuzzy policy, as a rowstore page's: refused under
+   `fuzzy := 'error'`, else the rest of its rowgroup -- or that page of a delete bitmap -- passed over, said once; a
+   changed file is an error. D17, for the call only as every reservation of the scan (a task between calls holds
+   none): a rowgroup's reader's blobs and decoded dictionaries (their stored sizes while it opens), the chunk's
+   staging, and twice its encoding-5 values' bytes (`PeekChunkBytes`: a chunk is planned before it is read, cut at
+   half the scan's chunk allowance where a vector of the widest rows passes it, a value stored off row counted by its
+   length), in one wait; the blobs held between calls are 7b's to bound (windows). A columnstore's row changes (D7) are refused by name by the change listing, its row images
+   in `mssql_backup_transaction_records` stay bytes. `mssql_backup_columnstore_scan.test`: every CCI equals its heap
+   twin both ways, the locators, an attached backup's `cs_bk.dbo.cs_basic`; `test_backup_cs_rows` reads through the
+   scan on DuckDB's tasks and on one.
+
+   Left for 7b / 7c: the `syscs*` metadata read once as an `OpenedBackup` stage (7a reads it at each scan's init), the
+   leaf map with file addresses and a segment read a window at a time, dictionaries in buffer-managed blocks; rowgroup
+   elimination with filter pushdown, measured.
+
 8. Oracle matrix (E5's scripts) and the five fuzz harnesses — 6 d
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
    - a tail holding only a REORGANIZE: `stale`, counted through the FORMAT_PAGE images (D6);

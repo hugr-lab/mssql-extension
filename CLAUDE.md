@@ -53,8 +53,9 @@ src/
                         # record form) and cs_vectors
                         # [DuckDB] (a dictionary decoded once through the column's kernels into a DuckDB dictionary
                         # vector: encoding 2's values, encoding 3's strings, (max) off row via ReadOffRowEntry), cs_rowgroup
-                        # [DuckDB] (task 6: ColumnstoreRows -- a COMPRESSED rowgroup's columns less its DeleteBitmap's
-                        # tuples, an OPEN / CLOSED one's delta store by RecordStager with UseValuePrefix, TOMBSTONE skipped).
+                        # [DuckDB] (tasks 6-7: RowgroupReader -- a COMPRESSED rowgroup's projected columns less its
+                        # DeleteBitmap's tuples, a unit of mssql_backup_scan; an OPEN / CLOSED rowgroup's delta store is
+                        # the scan's rowstore unit, BuildDeltaCursor, its values' prefix by UseValuePrefix; TOMBSTONE skipped).
                         # DuckDB-free except
                         # the files whose header says [DuckDB] (D15)
   catalog/              # DuckDB catalog integration + transaction manager

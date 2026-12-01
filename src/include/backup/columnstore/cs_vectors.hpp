@@ -99,6 +99,11 @@ public:
 	idx_t NullSlot() const {
 		return null_slot_;
 	}
+	//! The bytes its decoded entries take: a slot's width each, and a string's bytes past what a slot holds inline
+	//! (D17: a rowgroup's reader holds it).
+	uint64_t DecodedBytes() const {
+		return bytes_;
+	}
 	//! What the column's kernel noted decoding the entries (a datetime2(7) outside TIMESTAMP_NS's range read as
 	//! NULL, D8; a code page's ...), for the scan's WARNING as RecordStager's -- counted by entry, not by row.
 	const std::vector<RecordStager::TypeNote> &TypeNotes() const {
@@ -112,6 +117,7 @@ private:
 	buffer_ptr<DictionaryEntry> entry_;
 	idx_t size_ = 0;
 	idx_t null_slot_ = 0;
+	uint64_t bytes_ = 0;
 	std::vector<RecordStager::TypeNote> notes_;
 };
 

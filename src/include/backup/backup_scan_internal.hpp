@@ -95,9 +95,11 @@ struct ScanBindData : public TableFunctionData {
 	}
 };
 
-// One partition's place in the scan: its layout, in-row unit, IAM-listed pages, and the rid's parts.
+// One partition's place in the scan: its layout, in-row unit, IAM-listed pages, and the rid's parts. Spec 088: or a
+// clustered columnstore's delta store, a rowstore read the same way (D4), its rows' _mssql_rid D3's 0x03 form.
 struct PartitionCursor {
 	const CatalogPartition *partition = nullptr;
+	const RowsetLayout *layout = nullptr;  // the partition's (CatalogTable::Layout), or the delta store's
 	const SysAllocUnit *unit = nullptr;
 	LobUnits off_row;  // its LOB_DATA and ROW_OVERFLOW_DATA units, 0 where it has none
 	//! In page order, each once; an attached backup's kept list (task 23), else this scan's.
@@ -105,6 +107,12 @@ struct PartitionCursor {
 	std::vector<size_t> key;  // layout indexes of the clustered key, in ordkey order
 	bool has_uniquifier = false;
 	size_t uniquifier = 0;
+	//! Spec 088 D3: a delta store's rows -- _mssql_rid 0x03 ‖ u64 columnstore rowset ‖ u32 rowgroup ‖ its hidden key
+	//! (the layout column `hidden_key`, rscolid 0), and its (max) / json values' prefix (RecordStager::UseValuePrefix).
+	bool delta_store = false;
+	uint64_t columnstore_rowset = 0;
+	int32_t rowgroup = 0;
+	size_t hidden_key = 0;
 };
 
 //! What a chunk's reservation is held to (D17) when a vector of the table's widest declared rows would
@@ -115,6 +123,16 @@ constexpr uint64_t CHUNK_RESERVATION_BYTES = 8ull << 20;
 //! Partition `p`'s cursor: its in-row unit, the pages its IAM chain lists (in page order, each once), and
 //! the parts of its rows' _mssql_rid.
 PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition &p);
+
+//! The pages the IAM chain of `unit` lists, in page order, each once (an attached backup's kept list, else this
+//! scan's).
+std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData &data, const SysAllocUnit &unit);
+
+//! Spec 088: the cursor of rowgroup `g`'s delta store (OPEN / CLOSED) of clustered columnstore partition `p`, whose
+//! columnstore rowset is `columnstore_rowset`: its in-row unit, pages, the layout the catalog model checked, and D3's
+//! _mssql_rid parts.
+PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartition &p, const CatalogRowgroup &g,
+								 uint64_t columnstore_rowset);
 
 //! A row's _mssql_rid (D8).
 std::string RowId(const ScanBindData &data, const PartitionCursor &cursor, const RowRecord &row, const RowLocation &at);

@@ -469,9 +469,9 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 	layout_ = &layout;
 }
 
-void RecordStager::UseValuePrefix() {
+void RecordStager::UseValuePrefix(bool on) {
 	for (auto &c : columns_) {
-		c.value_prefix = c.max_column;
+		c.value_prefix = on && c.max_column;
 	}
 }
 

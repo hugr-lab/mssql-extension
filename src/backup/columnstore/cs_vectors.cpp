@@ -125,6 +125,13 @@ void DictionaryColumn::Decode(const CatalogTable &table, int32_t column_id, cons
 	FlatVector::SetSize(dictionary, null_slot_ + 1);
 	FlatVector::SetNull(dictionary, null_slot_, true);
 	notes_ = stager.TypeNotes();
+	bytes_ = (null_slot_ + 1) * GetTypeIdSize(type.InternalType());
+	if (type.InternalType() == PhysicalType::VARCHAR) {
+		const auto *values = FlatVector::GetData<string_t>(dictionary);
+		for (idx_t i = 0; i < null_slot_; i++) {
+			bytes_ += values[i].IsInlined() ? 0 : values[i].GetSize();
+		}
+	}
 }
 
 void DictionaryColumn::Slice(const uint32_t *slots, idx_t count, Vector &out) const {

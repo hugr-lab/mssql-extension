@@ -3,30 +3,25 @@
 //
 // backup/columnstore/cs_rowgroup.hpp
 //
-// Spec 088 task 6 [DuckDB]: a clustered columnstore's rows (E5§3.7), a chunk at a time. Each partition's rowgroups
-// in id order:
-//   COMPRESSED   tuple t is position t of every segment, less the (rowgroup, t) its partition's delete bitmap holds;
-//                its columns read as tasks 2-5 do -- encodings 1 / 4 staged through RecordStager's columnar input,
-//                2 and 3 as dictionary vectors (DictionaryColumn), 5 by value (VldReader, a (max) value resolved);
-//   OPEN, CLOSED its delta store, a rowstore B-tree of the table's columns (rscolid k the column of colid k, rscolid 0
-//                a hidden key), read as a rowstore table is (RecordStager::Append over the layout the catalog model
-//                checked, CatalogRowgroup::layout; its slot array by CheckedSlotOffsets; its (max) / json values'
-//                prefix byte dropped, UseValuePrefix); deletes there are physical;
-//   TOMBSTONE    skipped: its rows are in the rowgroup that replaced it (E11: kept until a REORGANIZE's cleanup).
-// The delete bitmap (ownertype 2, PAGE compressed) holds CD records of two int columns, (rowgroup, tuple).
+// Spec 088 tasks 6-7 [DuckDB]: a clustered columnstore's COMPRESSED rowgroup read a chunk at a time (E5§3.7): tuple t
+// is position t of every segment, less the (rowgroup, t) its partition's delete bitmap holds. Its columns are read as
+// tasks 2-5 do -- encodings 1 / 4 staged through RecordStager's columnar input, 2 and 3 as dictionary vectors
+// (DictionaryColumn), 5 by value (VldReader, a (max) value resolved) -- only those asked for (D4: projection). The
+// delete bitmap (ownertype 2, PAGE compressed) holds CD records of two int columns, (rowgroup, tuple).
+//
+// The other states are the scan's (D4): an OPEN / CLOSED rowgroup's delta store is a rowstore unit, read by 085's
+// scan on the layout the catalog model checked (CatalogRowgroup::layout); TOMBSTONE and INVISIBLE are skipped.
 //
 // What the decoder cannot read is NULL, never the table refused (D5): a column with no segment in a rowgroup, a
 // segment of another encoding or one that fails its checks (invariants 1-3) is NULL in that rowgroup from the chunk
-// where it failed, said once in Notes() for the scan's WARNING. A page that fails its checks -- a delete bitmap's, a
-// delta store's -- is the backup's error, as a rowstore page's is (FormatError); the reader is then done.
-// A chunk of a compressed rowgroup is a vector's rows, fewer where its encoding-5 values would pass half the codec's
-// payload budget (one row at least). Memory and DuckDB's tasks are task 7's (units, reservations, a segment read a
-// chunk at a time from its pages); here a rowgroup's blobs are read whole.
+// where it failed, said in Notes() for the scan's WARNING (one per column per scan). A page that fails its checks --
+// a delete bitmap's -- is the backup's error, as a rowstore page's is (FormatError).
+// A chunk is a vector's rows, fewer where its encoding-5 values would pass half the codec's payload budget (one row
+// at least). A rowgroup's blobs are read whole when it opens (HeldBytes); task 7b reads them a window at a time.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
-#include "backup/backup_lob.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_system_tables.hpp"
@@ -34,6 +29,7 @@
 #include "backup/columnstore/cs_catalog.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -47,10 +43,14 @@ namespace columnstore {
 //! A partition's delete bitmap: its deleted tuples, by rowgroup.
 class DeleteBitmap {
 public:
-	//! Rowset `rowset_id` of object `object_id` (ownertype 2), read whole; 0 an empty bitmap. A FormatError naming
-	//! `what` for a record not of two int columns or of a tuple below 0.
+	//! How a page of the bitmap's unit is read into `out`: false passes it over (a page that is not live, or one the
+	//! scan's fuzzy policy passes over). Empty: ReadUnitDataPage.
+	typedef std::function<bool(const SysAllocUnit &unit, const PagePointer &at, Page &out)> PageReader;
+	//! Rowset `rowset_id` of object `object_id` (ownertype 2), read whole, each page's rows as a system table's are
+	//! (ForEachPageRow); 0 an empty bitmap. A FormatError naming `what` for a record not of two int columns or of a
+	//! tuple below 0.
 	static DeleteBitmap Read(const PageStore &store, const BootstrapTables &tables, int32_t object_id,
-							 uint64_t rowset_id, const std::string &what);
+							 uint64_t rowset_id, const std::string &what, const PageReader &read_page = nullptr);
 	//! The deleted tuples of rowgroup `rowgroup`, ascending, each once.
 	const std::vector<uint32_t> &Of(int32_t rowgroup) const;
 	size_t Count() const {
@@ -62,63 +62,96 @@ private:
 	size_t count_ = 0;
 };
 
-class ColumnstoreRows {
+//! What a rowgroup's reader could not read (D5): `column` the column's name, empty for the rowgroup's own (a bitmap
+//! tuple past its rows); `text` the case, naming the rowgroup.
+struct RowgroupNote {
+	std::string column;
+	std::string text;
+};
+
+class RowgroupReader {
 public:
-	//! The rows of columnstore `index` of `table`, its columns `column_ids` in that order, read as `forms` reads
-	//! them (the rowstore's types: ReadingOf).
-	ColumnstoreRows(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
-					const ColumnstoreIndex &index, std::vector<int32_t> column_ids, const TypeForms &forms);
-	~ColumnstoreRows();
+	//! COMPRESSED rowgroup `rowgroup` of `partition` (a partition of `table`'s columnstore, its segments and
+	//! dictionaries read: ColumnstoreMetadata::Read's `segments`), its columns `column_ids` in that order read as
+	//! `forms` reads them (the rowstore's types: ReadingOf); `bitmap` its partition's (null: none). Its projected
+	//! columns' blobs are read here.
+	RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
+				   const ColumnstorePartition &partition, const Rowgroup &rowgroup, std::vector<int32_t> column_ids,
+				   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap);
+	~RowgroupReader();
 
 	const vector<LogicalType> &Types() const {
 		return types_;
 	}
-	//! The next chunk of rows into `out` (initialized with Types()); false, `out` empty, when none is left. After it
-	//! has thrown, a call is a FormatError: a unit read part-way is not resumed (its rest would be lost, silently).
+	//! The next chunk of rows into `out` (initialized with Types()); false, `out` empty, when the rowgroup is read. A
+	//! chunk whose every row was deleted is empty (true, no rows). A page the backup took into use while it ran, a
+	//! zero copy, a changed file (PendingPageError, ZeroCopyError, FileChangedError) are thrown on: the scan's policy.
 	bool Next(DataChunk &out);
-	//! What was read as NULL for what the decoder could not read (D5), once per column and rowgroup.
-	const std::vector<std::string> &Notes() const {
+	//! The bytes of the encoding-5 values the next chunk stages (their stored lengths, a (max) value's off row
+	//! included): what the scan reserves before Next (D17); 0 when none is left. Reads the next window of values when
+	//! the last is used up -- pointers into the segments held, no copy.
+	uint64_t PeekChunkBytes();
+	//! Where a chunk is cut by its encoding-5 values' bytes (one row at least); by default half the codec's per-chunk
+	//! payload budget, the scan's chunk allowance where a vector of the table's widest rows passes it.
+	void LimitBytes(uint64_t bytes) {
+		limit_ = bytes;
+	}
+	//! The tuple of each row of the last chunk (for _mssql_rid, D3).
+	const std::vector<uint32_t> &Tuples() const {
+		return tuples_;
+	}
+	//! The bytes of the blobs and dictionaries the reader holds (D17: reserved by the scan).
+	uint64_t HeldBytes() const {
+		return held_bytes_;
+	}
+	//! What opening the rowgroup holds at least: the stored sizes of its segments and dictionaries of columns
+	//! `hbcolids` (an ARCHIVE blob unwraps to more: HeldBytes once open).
+	static uint64_t StoredBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
+								const std::vector<int32_t> &hbcolids);
+	//! What it could not read (D5), each once.
+	const std::vector<RowgroupNote> &Notes() const {
 		return notes_;
 	}
-	//! The kernels' notes (RecordStager::TypeNotes, DictionaryColumn::TypeNotes) of every rowgroup read so far, one
-	//! entry per rowgroup and column that noted something; the scan's TypeWarnings says each once.
-	const std::vector<RecordStager::TypeNote> &TypeNotes() const {
-		return type_notes_;
-	}
-	//! Rows so far: compressed ones returned, compressed ones dropped as deleted, delta store ones returned.
-	uint64_t compressed_rows = 0, deleted_rows = 0, delta_rows = 0;
+	//! The kernels' notes (the stager's and the dictionaries', DictionaryColumn::TypeNotes).
+	std::vector<RecordStager::TypeNote> TypeNotes() const;
+	//! Rows so far: returned, and dropped as deleted; blobs read (segments and dictionaries: D4's projection).
+	uint64_t returned_rows = 0, deleted_rows = 0, blobs_read = 0;
 
 private:
-	struct Unit {
-		size_t partition;
-		size_t rowgroup;
-	};
-	struct Compressed;
-	struct Delta;
-	bool Open();
-	void Close();
-	bool NextCompressed(DataChunk &out);
-	bool NextDelta(DataChunk &out);
-	void Note(const std::string &what);
+	struct Column;
+	void Note(const std::string &column, const std::string &text);
+	//! The next chunk's rows and bytes decided (planned_), reading a window of encoding-5 values when needed.
+	void Plan();
+	void ReadWindow();
+	void Fail(Column &k, const std::string &why);
 
 	const PageStore &store_;
-	const BootstrapTables &tables_;
 	const CatalogTable &table_;
-	const ColumnstoreIndex &index_;
 	std::vector<int32_t> column_ids_;
-	TypeForms forms_;
 	vector<LogicalType> types_;
-	std::vector<Unit> units_;
-	size_t next_unit_ = 0;
-	std::map<size_t, DeleteBitmap> bitmaps_;  // by partition, read at its first compressed rowgroup
-	std::unique_ptr<Compressed> compressed_;
-	std::unique_ptr<Delta> delta_;
-	std::vector<std::string> notes_;
-	std::vector<RecordStager::TypeNote> type_notes_;
-	bool failed_ = false;
-	std::string failed_why_;
-	LobPageFetch fetch_;
+	std::shared_ptr<const DeleteBitmap> bitmap_;
+	const std::vector<uint32_t> *deleted_ = nullptr;
+	size_t next_deleted_ = 0;
+	int32_t rowgroup_ = 0;
+	uint64_t lob_unit_ = 0;
+	uint64_t rows_ = 0;
+	uint64_t position_ = 0;
+	//! Rows of the encoding-5 columns read ahead of the chunks: a chunk is cut by their bytes, and the next one begins
+	//! with the rest of the window, read once.
+	idx_t window_at_ = 0, window_end_ = 0;
+	uint64_t limit_;
+	bool planned_ = false;
+	idx_t planned_rows_ = 0;
+	uint64_t planned_bytes_ = 0;
+	std::vector<std::unique_ptr<Column>> columns_;
+	std::unique_ptr<RecordStager> stager_;
+	std::vector<uint32_t> tuples_;
+	std::vector<RowgroupNote> notes_;
+	uint64_t held_bytes_ = 0;
 };
+
+//! The hbcolid each column id of `columnstore` (a partition's columnstore rowset) is stored under.
+std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t object_id, uint64_t columnstore);
 
 }  // namespace columnstore
 }  // namespace backup

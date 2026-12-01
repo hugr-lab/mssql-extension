@@ -155,6 +155,14 @@ void FindNewTable(TableChangesBindData &data) {
 		throw InvalidInputException("%s: %s.%s is not read: %s", data.function, data.schema, data.table,
 									data.new_table->reason);
 	}
+	if (data.new_table->shape == TableShape::Columnstore) {
+		// Spec 088 D7: a columnstore's changes are rowgroups that appeared, disappeared or became TOMBSTONE, delete
+		// bitmap entries and delta-store rows; not listed yet (mssql_backup_scan reads either state whole).
+		throw InvalidInputException(
+			"%s: %s.%s is a clustered columnstore, whose row changes are not listed yet "
+			"(spec 088 D7); mssql_backup_scan reads each state",
+			data.function, data.schema, data.table);
+	}
 }
 
 //! The older state's table: by object id (a rename is a rename), by name across a break.
@@ -192,6 +200,12 @@ void FindOldTable(TableChangesBindData &data) {
 	if (!reload && !data.old_table->decodable) {
 		throw InvalidInputException("%s: %s.%s is not read in the older state: %s", data.function, data.schema,
 									data.table, data.old_table->reason);
+	}
+	if (!reload && data.old_table->shape == TableShape::Columnstore) {
+		throw InvalidInputException(
+			"%s: %s.%s is a clustered columnstore in the older state, whose row changes are "
+			"not listed yet (spec 088 D7); mssql_backup_scan reads each state",
+			data.function, data.schema, data.table);
 	}
 }
 
@@ -715,7 +729,7 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	const ChangeSide &side = old_side ? *global.old_side : *global.new_side;
 	const PartitionCursor &cursor = side.cursors[first.partition];
 	RecordStager &stager = old_side ? *local.old_stager : *local.new_stager;
-	const RowsetLayout &layout = side.data.entry->Layout(*cursor.partition);
+	const RowsetLayout &layout = *cursor.layout;
 	stager.UseLayout(layout);
 	stager.UseOffRow(old_side ? &local.old_fetch : &local.new_fetch, cursor.off_row);
 	stager.BeginChunk(ChangeTargets(data, local, output, old_side));

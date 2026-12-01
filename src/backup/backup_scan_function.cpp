@@ -27,6 +27,8 @@
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
+#include "backup/columnstore/cs_rowgroup.hpp"
 #include "codec/clr/ssclrt_wkb.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
@@ -359,6 +361,25 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	std::vector<idx_t> empty_outputs;  // COLUMN_IDENTIFIER_EMPTY (count(*)): a constant NULL
 	TypeWarnings type_warnings;		   // spec 093 T8
 
+	//! Spec 088 (D4): a clustered columnstore's units, in partition then rowgroup order -- a COMPRESSED rowgroup
+	//! (one unit, RowgroupReader), or an OPEN / CLOSED rowgroup's delta store (a rowstore, cut into units of pages
+	//! as a partition is). Its metadata read at init, with its segments and dictionaries; its partitions' delete
+	//! bitmaps when their first rowgroup is claimed.
+	struct ColumnstorePiece {
+		size_t partition = 0;					 // in data.entry->partitions
+		size_t index_partition = 0;				 // in columnstore->partitions
+		size_t rowgroup = 0;					 // in its rowgroups
+		const CatalogRowgroup *delta = nullptr;	 // a delta store's, with its checked layout; null: compressed
+	};
+	bool columnstore = false;
+	std::unique_ptr<columnstore::ColumnstoreIndex> columnstore_index;
+	std::vector<ColumnstorePiece> pieces;
+	size_t next_piece = 0;
+	std::map<size_t, std::shared_ptr<const columnstore::DeleteBitmap>> bitmaps;	 // by index partition, under claim
+	//! D5: a column (or a rowgroup's own case) said once a scan.
+	std::mutex noted_lock;
+	std::set<std::string> noted;
+
 	std::mutex claim;
 	std::shared_ptr<const PartitionCursor> cutting;	 // the partition units are being cut from
 	size_t cut_page = 0;
@@ -420,6 +441,15 @@ struct ScanLocalState : public LocalTableFunctionState {
 	std::vector<uint16_t> offsets;	// the current page's slot offsets, a freed slot as 0
 	std::vector<uint16_t> bounds;	// where each slot's record must end (the next record's start)
 
+	// Spec 088: the unit claimed is a columnstore's COMPRESSED rowgroup (global.pieces[piece]), read by `rowgroup`,
+	// opened at the first call that reads it, its chunk in `rowgroup_chunk`; its notes said up to `notes_said`.
+	bool compressed = false;
+	size_t piece = 0;
+	std::shared_ptr<const columnstore::DeleteBitmap> bitmap;
+	std::unique_ptr<columnstore::RowgroupReader> rowgroup;
+	DataChunk rowgroup_chunk;
+	size_t notes_said = 0;
+
 	// The chunk's virtual values, row by row (only those projected are filled).
 	std::vector<std::string> page_keys;
 	std::vector<std::string> rids;
@@ -467,6 +497,7 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 						  std::to_string(p.partition_number) + " has no in-row allocation unit");
 	}
 	const RowsetLayout &layout = data.entry->Layout(p);
+	cursor.layout = &layout;
 	std::vector<std::pair<int16_t, size_t>> key;
 	for (size_t i = 0; i < layout.columns.size(); i++) {
 		const PhysicalColumn &c = layout.columns[i];
@@ -481,7 +512,12 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 	for (const auto &k : key) {
 		cursor.key.push_back(k.second);
 	}
-	const SysAllocUnit &unit = *cursor.unit;
+	cursor.pages = ListUnitPages(data, *cursor.unit);
+	return cursor;
+}
+
+std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData &data, const SysAllocUnit &unit) {
+	const PageStore &store = *data.catalog->pages->store;
 	auto list = [&store, &unit]() {
 		// Page order (§ Scan): the IAM chain lists its single pages before its extents, so its order is
 		// not the pages'; a page's rows stay together either way.
@@ -498,8 +534,43 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 					pages.end());
 		return pages;
 	};
-	cursor.pages = data.catalog->unit_pages ? data.catalog->unit_pages->Get(unit.auid, list)
-											: std::make_shared<const std::vector<PagePointer>>(list());
+	return data.catalog->unit_pages ? data.catalog->unit_pages->Get(unit.auid, list)
+									: std::make_shared<const std::vector<PagePointer>>(list());
+}
+
+PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartition &p, const CatalogRowgroup &g,
+								 uint64_t columnstore_rowset) {
+	const BootstrapTables &tables = *data.catalog->tables;
+	const std::string what = data.schema + "." + data.table + " partition " + std::to_string(p.partition_number) +
+							 " rowgroup " + std::to_string(g.id) + "'s delta store";
+	PartitionCursor cursor;
+	cursor.partition = &p;
+	if (g.layout == CatalogRowgroup::NO_LAYOUT || g.layout >= data.entry->layouts.size()) {
+		throw FormatError("backup: " + what + " has no layout the catalog could check");
+	}
+	cursor.layout = &data.entry->layouts[g.layout];
+	cursor.unit = &tables.InRowUnit(g.delta_store, what);
+	for (const SysAllocUnit *u : tables.UnitsOf(g.delta_store)) {
+		if (u->type == 2) {
+			cursor.off_row.lob = u->auid;
+		} else if (u->type == 3) {
+			cursor.off_row.row_overflow = u->auid;
+		}
+	}
+	cursor.delta_store = true;
+	cursor.columnstore_rowset = columnstore_rowset;
+	cursor.rowgroup = g.id;
+	bool found = false;
+	for (size_t k = 0; k < cursor.layout->columns.size(); k++) {
+		if (cursor.layout->columns[k].rscolid == 0 && !cursor.layout->columns[k].Dropped()) {
+			cursor.hidden_key = k;
+			found = true;
+		}
+	}
+	if (!found) {
+		throw FormatError("backup: " + what + " has no hidden key (rscolid 0)");
+	}
+	cursor.pages = ListUnitPages(data, *cursor.unit);
 	return cursor;
 }
 
@@ -526,6 +597,76 @@ uint64_t VirtualRowBytes(const ScanGlobalState &global) {
 		bytes += sizeof(std::string) + 256;
 	}
 	return bytes;
+}
+
+//! Spec 088 (D4): a clustered columnstore's units into `global`: its metadata read (segments and dictionaries), each
+//! partition's rowgroups in id order, a COMPRESSED one a unit, an OPEN / CLOSED one's delta store a rowstore cut into
+//! units of pages; TOMBSTONE and INVISIBLE ones skipped (their rows are in the rowgroups that replaced them).
+void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
+	BindFiles bound(data.catalog->Binding());
+	const PageStore &store = *data.catalog->pages->store;
+	const BootstrapTables &tables = *data.catalog->tables;
+	const std::string name = data.schema + "." + data.table;
+	try {
+		const columnstore::ColumnstoreMetadata metadata = columnstore::ColumnstoreMetadata::Read(store, tables, true);
+		global.columnstore_index.reset(
+			new columnstore::ColumnstoreIndex(metadata.IndexOf(tables, data.entry->object_id, name)));
+	} catch (FormatError &e) {
+		throw InvalidInputException("%s: %s: its columnstore metadata: %s", data.function.c_str(), name, e.what());
+	}
+	global.columnstore = true;
+	const auto &index = *global.columnstore_index;
+	std::vector<bool> listed(index.partitions.size(), false);
+	for (size_t p = 0; p < data.entry->partitions.size(); p++) {
+		const CatalogPartition &cp = data.entry->partitions[p];
+		bool found = false;
+		for (size_t ip = 0; ip < index.partitions.size(); ip++) {
+			if (index.partitions[ip].partition_number != cp.partition_number) {
+				continue;
+			}
+			found = true;
+			listed[ip] = true;
+			const auto &rowgroups = index.partitions[ip].rowgroups;
+			for (size_t g = 0; g < rowgroups.size(); g++) {
+				const columnstore::RowgroupState state = rowgroups[g].State();
+				ScanGlobalState::ColumnstorePiece piece;
+				piece.partition = p;
+				piece.index_partition = ip;
+				piece.rowgroup = g;
+				if (state == columnstore::RowgroupState::Compressed) {
+					global.pieces.push_back(piece);
+					continue;
+				}
+				if ((state != columnstore::RowgroupState::Open && state != columnstore::RowgroupState::Closed) ||
+					rowgroups[g].delta_store == 0) {
+					continue;
+				}
+				for (const auto &cg : cp.rowgroups) {
+					piece.delta = cg.id == rowgroups[g].id ? &cg : piece.delta;
+				}
+				if (!piece.delta) {
+					throw InvalidInputException("%s: %s partition %d rowgroup %d: the catalog does not list it",
+												data.function.c_str(), name, cp.partition_number, rowgroups[g].id);
+				}
+				global.pieces.push_back(piece);
+			}
+		}
+		if (!found) {
+			// D5: what cannot be read is said; a partition the columnstore metadata does not describe has no rowgroup
+			// to read.
+			DUCKDB_LOG_WARNING(context,
+							   "%s: %s: partition %d has no rowgroups in the columnstore metadata: none is read",
+							   data.function.c_str(), name, cp.partition_number);
+		}
+	}
+	for (size_t ip = 0; ip < index.partitions.size(); ip++) {
+		if (!listed[ip]) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: %s: the columnstore metadata's partition %d is none of the table's: its rowgroups "
+							   "are not read",
+							   data.function.c_str(), name, index.partitions[ip].partition_number);
+		}
+	}
 }
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
@@ -561,6 +702,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			throw InternalException("%s: column id %llu is none of the scan's", data.function.c_str(),
 									static_cast<unsigned long long>(id));
 		}
+	}
+	if (data.entry->shape == TableShape::Columnstore) {
+		ListColumnstorePieces(context, data, *state);
 	}
 	// D17: DuckDB's threads, or fewer when the call asks for fewer. The units are cut as they are claimed,
 	// so their count is estimated from the catalog: a unit holds a vector's rows or more but for the
@@ -681,10 +825,91 @@ size_t UnitPagesOf(const PartitionCursor &cursor, idx_t threads) {
 // would be walked by each of them, or they would wait on a "being listed" mark instead -- the same
 // wait. Tasks holding a unit keep decoding meanwhile; they take the lock only when it is read
 // (review of #553).
-bool ClaimUnit(const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local) {
+//! A page taken into use while the backup ran (or one that did not decrypt) met by a columnstore's read, by the
+//! scan's policy as a rowstore page is (NextPage): refused under fuzzy := 'error'; else what holds it -- `passed`, a
+//! rowgroup's rest or a delete bitmap's page -- passed over, said once a scan (under 'warn'; a page that did not
+//! decrypt under any policy).
+void PassOverPending(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
+					 PendingPageError &e, const std::string &passed) {
+	const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
+	if (mode == FuzzyMode::Error) {
+		throw InvalidInputException(
+			"%s: %s.%s: %s (fuzzy := 'error'; under 'warn' the table's other rowgroups are read)",
+			data.function.c_str(), data.schema, data.table, e.what());
+	}
+	if (dynamic_cast<UnreadablePageError *>(&e)) {
+		if (!global.unreadable_warned.exchange(true)) {
+			DUCKDB_LOG_WARNING(context,
+							   "%s: %s.%s: %s; %s is not read, the table's others are (any further such page of the "
+							   "table is passed over without another WARNING)",
+							   data.function.c_str(), data.schema, data.table, e.what(), passed);
+		}
+		return;
+	}
+	if (mode == FuzzyMode::Warn && !global.pending_warned.exchange(true)) {
+		DUCKDB_LOG_WARNING(context,
+						   "%s: %s.%s: %s; %s is not read, the rest of the table is (a fuzzy backup: spec 090 replays "
+						   "the tail; any further such page of the table is passed over without another WARNING)",
+						   data.function.c_str(), data.schema, data.table, e.what(), passed);
+	}
+}
+
+bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local) {
 	std::lock_guard<std::mutex> guard(global.claim);
+	local.compressed = false;
+	local.rowgroup.reset();
+	local.bitmap.reset();
 	while (!global.cutting || global.cut_page >= global.cutting->pages->size()) {
 		global.cutting.reset();
+		if (global.columnstore) {
+			// Spec 088 (D4): the next piece, a COMPRESSED rowgroup (a unit of its own) or a delta store (cut below).
+			if (global.next_piece >= global.pieces.size()) {
+				return false;
+			}
+			const size_t at = global.next_piece++;
+			const ScanGlobalState::ColumnstorePiece &piece = global.pieces[at];
+			const auto &ip = global.columnstore_index->partitions[piece.index_partition];
+			if (piece.delta) {
+				global.cutting = std::make_shared<const PartitionCursor>(
+					BuildDeltaCursor(data, data.entry->partitions[piece.partition], *piece.delta, ip.columnstore));
+				global.cut_page = 0;
+				global.unit_pages = UNIT_PAGES;
+				continue;
+			}
+			// Its partition's delete bitmap, read by the task that claims the partition's first rowgroup: I/O under
+			// the shared lock, once a partition, as a partition's IAM walk is (every waiting task needs it too).
+			auto &bitmap = global.bitmaps[piece.index_partition];
+			if (!bitmap) {
+				const PageStore &store = *data.catalog->pages->store;
+				const std::string what = data.schema + "." + data.table + "'s delete bitmap";
+				// Its pages by the scan's policy: one taken into use while the backup ran holds deletes the copy has
+				// not (the tail has them): passed over under 'warn' / 'ignore', the rows read as of the copy.
+				columnstore::DeleteBitmap::PageReader read = [&](const SysAllocUnit &unit, const PagePointer &at,
+																 Page &out) {
+					try {
+						try {
+							return ReadUnitDataPage(store, unit, at, what, out);
+						} catch (ZeroCopyError &e) {
+							ThrowPendingOrFormat(context, data.catalog->opened, e);
+						}
+					} catch (PendingPageError &e) {
+						PassOverPending(context, data, global, e, "a page of its delete bitmap");
+					}
+					return false;
+				};
+				bitmap = std::make_shared<const columnstore::DeleteBitmap>(
+					columnstore::DeleteBitmap::Read(store, *data.catalog->tables, data.entry->object_id,
+													ip.delete_bitmap, data.schema + "." + data.table, read));
+			}
+			local.compressed = true;
+			local.piece = at;
+			local.bitmap = bitmap;
+			local.notes_said = 0;
+			local.cursor.reset();
+			local.batch = global.next_batch++;
+			local.have_unit = true;
+			return true;
+		}
 		if (global.next_partition >= data.entry->partitions.size()) {
 			return false;
 		}
@@ -700,7 +925,7 @@ bool ClaimUnit(const ScanBindData &data, ScanGlobalState &global, ScanLocalState
 	global.cut_page = local.end_page;
 	local.have_page = false;
 	local.have_unit = true;
-	const RowsetLayout &layout = data.entry->Layout(*local.cursor->partition);
+	const RowsetLayout &layout = *local.cursor->layout;
 	if (local.layout != &layout) {
 		local.stager->UseLayout(layout);
 		local.layout = &layout;
@@ -714,8 +939,10 @@ bool ClaimUnit(const ScanBindData &data, ScanGlobalState &global, ScanLocalState
 			local.cd_needed[local.cursor->uniquifier] = true;
 		}
 	}
-	// Every claim: partitions sharing a layout have units of their own.
+	// Every claim: partitions sharing a layout have units of their own; a columnstore's delta store's values carry
+	// a prefix (spec 088).
 	local.stager->UseOffRow(&local.off_row_fetch, local.cursor->off_row);
+	local.stager->UseValuePrefix(local.cursor->delta_store);
 	return true;
 }
 
@@ -756,6 +983,12 @@ void PutU32(std::string &out, uint32_t v) {
 	}
 }
 
+void PutU64(std::string &out, uint64_t v) {
+	for (int i = 0; i < 8; i++) {
+		out.push_back(static_cast<char>((v >> (8 * i)) & 0xFF));
+	}
+}
+
 }  // namespace
 
 // _mssql_rid (D8): a heap row's place before it moved (its own, or a forwarded record's back pointer),
@@ -768,7 +1001,20 @@ void PutU32(std::string &out, uint32_t v) {
 std::string RowId(const ScanBindData &data, const PartitionCursor &cursor, const RowRecord &row,
 				  const RowLocation &at) {
 	std::string rid;
-	const RowsetLayout &layout = data.entry->Layout(*cursor.partition);
+	const RowsetLayout &layout = *cursor.layout;
+	if (cursor.delta_store) {
+		// Spec 088 D3: a columnstore's delta-store row, 0x03 ‖ u64 columnstore rowset ‖ u32 rowgroup ‖ its hidden key's
+		// stored bytes (rscolid 0, the B-tree's key).
+		const ValueRef key = row.Locate(layout, cursor.hidden_key);
+		if (key.state != ValueState::Inline) {
+			throw FormatError("backup: " + layout.table + "'s delta store row has no hidden key in the row");
+		}
+		rid.push_back('\x03');
+		PutU64(rid, cursor.columnstore_rowset);
+		PutU32(rid, static_cast<uint32_t>(cursor.rowgroup));
+		rid.append(reinterpret_cast<const char *>(key.data), key.size);
+		return rid;
+	}
 	if (data.entry->shape == TableShape::Heap) {
 		rid.push_back('\x00');
 		PutU32(rid, at.page.page);
@@ -927,7 +1173,7 @@ bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &
 		// PAGE compression (spec 086 PR 2): a page with header flag 0x80 holds its compression information at
 		// offset 96, which every record follows; a page without it is a ROW page of the rowset.
 		local.page_ci.present = false;
-		if (data.entry->Layout(*local.cursor->partition).compression == 2 && (local.page.header.type_flags & 0x80)) {
+		if (local.cursor->layout->compression == 2 && (local.page.header.type_flags & 0x80)) {
 			ReadPageCompression(local.page.bytes.data(), PAGE_SIZE, slot_array, data.table.c_str(), local.page_ci);
 			if (!live.empty() && live.front() < local.page_ci.end) {
 				throw FormatError("backup: page " + at.ToString() + " has a record at offset " +
@@ -1014,8 +1260,8 @@ SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalSt
 	if (!local.have_unit) {
 		// A chunk holds one unit's rows: its batch index is the unit's. The next unit is claimed
 		// by the next call, after DuckDB has taken this chunk's index.
-		if (local.stager->Count() > 0 || !ClaimUnit(data, global, local)) {
-			return SlotStep::Stop;
+		if (local.stager->Count() > 0 || !ClaimUnit(context, data, global, local) || local.compressed) {
+			return SlotStep::Stop;	// a columnstore's COMPRESSED rowgroup is Execute's to read
 		}
 	}
 	if (!local.have_page && !NextPage(context, data, local)) {
@@ -1132,7 +1378,7 @@ void StageRows(ClientContext &context, const ScanBindData &data, ScanGlobalState
 		if (step == SlotStep::Again) {
 			continue;
 		}
-		const RowsetLayout &layout = data.entry->Layout(*local.cursor->partition);
+		const RowsetLayout &layout = *local.cursor->layout;
 		RowLocation at;
 		RecordView fixed;
 		RowRecord row;
@@ -1195,6 +1441,141 @@ void WarnPendingValues(ClientContext &context, const ScanBindData &data, ScanGlo
 		e.duckdb_reason);
 }
 
+//! D5: what the task's rowgroup reader could not read, one WARNING a column (or a rowgroup's own case) a scan; and its
+//! kernels' notes, as the stager's (TypeWarnings).
+void SayRowgroupNotes(ClientContext &context, const ScanBindData &data, ScanGlobalState &global,
+					  ScanLocalState &local) {
+	const columnstore::RowgroupReader &reader = *local.rowgroup;
+	const auto &notes = reader.Notes();
+	for (; local.notes_said < notes.size(); local.notes_said++) {
+		const columnstore::RowgroupNote &n = notes[local.notes_said];
+		bool first = false;
+		{
+			std::lock_guard<std::mutex> guard(global.noted_lock);
+			first = global.noted.insert(n.column.empty() ? "\x01" + n.text : n.column).second;
+		}
+		if (first) {
+			DUCKDB_LOG_WARNING(context, "%s: %s (%s)", data.function.c_str(), n.text,
+							   n.column.empty() ? "further such cases of the table say nothing more"
+												: "further such cases of the column are NULL without another WARNING");
+		}
+	}
+	global.type_warnings.Say(context, data.function.c_str(), reader.TypeNotes());
+}
+
+//! Spec 088: the next chunk of the COMPRESSED rowgroup the task holds into `output`; false when it is read (or passed
+//! over: a page of it taken into use while the backup ran, under fuzzy := 'warn' / 'ignore'). D17, for the call only as
+//! every reservation of the scan (a task between calls holds none): its reader's blobs and decoded dictionaries
+//! (their stored sizes while it opens, what it holds once open), the chunk's staging, and twice the bytes of the
+//! chunk's encoding-5 values (PeekChunkBytes: a value stored off row is resolved, then staged), reserved in one wait
+//! before the chunk is read.
+bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local,
+					   DataChunk &output, Reserving &reserving) {
+	const ScanGlobalState::ColumnstorePiece &piece = global.pieces[local.piece];
+	const auto &ip = global.columnstore_index->partitions[piece.index_partition];
+	const auto &g = ip.rowgroups[piece.rowgroup];
+	const std::string rowgroup =
+		"rowgroup " + std::to_string(g.id) + " of partition " + std::to_string(ip.partition_number);
+	CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
+	try {
+		try {
+			if (!local.rowgroup) {
+				const std::map<int32_t, int32_t> hbcolid =
+					columnstore::HbColIds(*data.catalog->tables, data.entry->object_id, ip.columnstore);
+				std::vector<int32_t> hbcolids;
+				for (int32_t id : global.staged) {
+					auto h = hbcolid.find(id);
+					if (h != hbcolid.end()) {
+						hbcolids.push_back(h->second);
+					}
+				}
+				const uint64_t stored = columnstore::RowgroupReader::StoredBytes(ip, g, hbcolids);
+				reserving.row = rowgroup + ", its projected columns' blobs (" +
+								StringUtil::BytesToHumanReadableString(stored) + " stored),";
+				reserving.bytes = global.chunk_bytes + stored;
+				held.Acquire(reserving.bytes, reserving.bytes);
+				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
+																	 *data.entry, ip, g, global.staged, data.Forms(),
+																	 local.bitmap));
+				if (global.chunk_allowance != 0) {
+					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
+					// the chunk at half the allowance (resolved, then staged).
+					local.rowgroup->LimitBytes(std::max<uint64_t>(1, global.chunk_allowance / 2));
+				}
+				local.rowgroup_chunk.Destroy();
+				local.rowgroup_chunk.Initialize(Allocator::Get(context), local.rowgroup->Types());
+				held.ReleaseAll();
+			}
+			columnstore::RowgroupReader &reader = *local.rowgroup;
+			bool more = true;
+			do {
+				// Each chunk reserved anew (one whose rows were all deleted is empty: the next is read in this call).
+				held.ReleaseAll();
+				const uint64_t values = reader.PeekChunkBytes();
+				reserving.row = rowgroup + ", its blobs and dictionaries (" +
+								StringUtil::BytesToHumanReadableString(reader.HeldBytes()) + ") and a chunk of " +
+								StringUtil::BytesToHumanReadableString(values) + " of values,";
+				reserving.bytes = global.chunk_bytes + reader.HeldBytes() + 2 * values;
+				held.Acquire(reserving.bytes, reserving.bytes);
+				more = reader.Next(local.rowgroup_chunk);
+			} while (more && local.rowgroup_chunk.size() == 0);
+			SayRowgroupNotes(context, data, global, local);
+			if (!more) {
+				return false;
+			}
+		} catch (ZeroCopyError &e) {
+			ThrowPendingOrFormat(context, data.catalog->opened, e);
+		}
+	} catch (PendingPageError &e) {
+		PassOverPending(context, data, global, e, "the rest of " + rowgroup);
+		if (local.rowgroup) {
+			SayRowgroupNotes(context, data, global, local);
+		}
+		return false;
+	}
+	reserving.row.clear();
+	columnstore::RowgroupReader &reader = *local.rowgroup;
+	const idx_t count = local.rowgroup_chunk.size();
+	for (idx_t i = 0; i < global.stager_outputs.size(); i++) {
+		output.data[global.stager_outputs[i]].Reference(local.rowgroup_chunk.data[i]);
+	}
+	// D3: a compressed row's _mssql_page is its rowgroup key, 02 ‖ 16 hex digits of the columnstore rowset ‖ 8 of
+	// the rowgroup; its _mssql_rid 0x02 ‖ u64 rowset ‖ u32 rowgroup ‖ u32 tuple. It has no page LSN and no value in
+	// a rowstore LOB tree: NULL.
+	if (global.page_output != DConstants::INVALID_INDEX) {
+		char key[32];
+		snprintf(key, sizeof(key), "02%016llX%08X", static_cast<unsigned long long>(ip.columnstore),
+				 static_cast<unsigned>(g.id));
+		output.data[global.page_output].Reference(Value(key), count_t(count));
+	}
+	if (global.rid_output != DConstants::INVALID_INDEX) {
+		Vector &v = output.data[global.rid_output];
+		auto *out = FlatVector::GetDataMutable<string_t>(v);
+		std::string rid;
+		for (idx_t r = 0; r < count; r++) {
+			rid.clear();
+			rid.push_back('\x02');
+			PutU64(rid, ip.columnstore);
+			PutU32(rid, static_cast<uint32_t>(g.id));
+			PutU32(rid, reader.Tuples()[r]);
+			out[r] = StringVector::AddStringOrBlob(v, rid);
+		}
+	}
+	for (idx_t c : {global.lsn_output, global.lob_output}) {
+		if (c != DConstants::INVALID_INDEX) {
+			output.data[c].SetVectorType(VectorType::CONSTANT_VECTOR);
+			ConstantVector::SetNull(output.data[c], true);
+		}
+	}
+	for (idx_t c : global.empty_outputs) {
+		output.data[c].SetVectorType(VectorType::CONSTANT_VECTOR);
+		ConstantVector::SetNull(output.data[c], true);
+	}
+	output.SetChildCardinality(count);
+	global.rows_read += count;
+	return true;
+}
+
 void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	auto &global = input.global_state->Cast<ScanGlobalState>();
@@ -1204,38 +1585,55 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 	Reserving reserving;
 	reserving.bytes = global.chunk_bytes;
 	try {
-		// A unit first: the call that finds none left returns no rows and reserves nothing.
-		if (!local.have_unit && !ClaimUnit(data, global, local)) {
-			output.SetChildCardinality(0);
+		// Until a chunk has rows or no unit is left: a call that returns none ends the task's scan.
+		while (true) {
+			// A unit first: the call that finds none left returns no rows and reserves nothing.
+			if (!local.have_unit && !ClaimUnit(context, data, global, local)) {
+				output.SetChildCardinality(0);
+				return;
+			}
+			if (local.compressed) {
+				// Spec 088: a columnstore's COMPRESSED rowgroup, a unit of its own.
+				if (ReadRowgroupChunk(context, data, global, local, output, reserving)) {
+					return;
+				}
+				local.have_unit = false;
+				local.compressed = false;
+				local.rowgroup.reset();
+				continue;
+			}
+			// The chunk's decoding reserved for this call only: a task between calls holds no reservation,
+			// so one blocked in DuckDB's pipeline (an order-keeping sink waiting for an earlier batch) never
+			// keeps one the task reading that batch waits for. What it keeps unaccounted between calls is
+			// its staging's capacity, at most about its reservation (buffers keep capacity across chunks).
+			CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
+			held.Acquire(global.chunk_bytes, global.chunk_bytes);
+			std::vector<Vector *> targets;
+			for (idx_t c : global.stager_outputs) {
+				targets.push_back(&output.data[c]);
+			}
+			local.stager->BeginChunk(targets);
+			local.page_keys.clear();
+			local.rids.clear();
+			local.lsns.clear();
+			local.lob_maps.clear();
+			StageRows(context, data, global, local, held, reserving);
+			const idx_t count = local.stager->Count();
+			global.rows_read += count;
+			WarnPendingValues(context, data, global, local);
+			local.stager->FinalizeChunk();
+			global.type_warnings.Say(context, data.function.c_str(), local.stager->TypeNotes());
+			if (count == 0 && local.compressed) {
+				continue;  // a columnstore's delta store read, its next unit a COMPRESSED rowgroup (NextSlot)
+			}
+			WriteVirtual(global, local, output, count);
+			for (idx_t c : global.empty_outputs) {
+				output.data[c].SetVectorType(VectorType::CONSTANT_VECTOR);
+				ConstantVector::SetNull(output.data[c], true);
+			}
+			output.SetChildCardinality(count);
 			return;
 		}
-		// The chunk's decoding reserved for this call only: a task between calls holds no reservation,
-		// so one blocked in DuckDB's pipeline (an order-keeping sink waiting for an earlier batch) never
-		// keeps one the task reading that batch waits for. What it keeps unaccounted between calls is
-		// its staging's capacity, at most about its reservation (buffers keep capacity across chunks).
-		CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
-		held.Acquire(global.chunk_bytes, global.chunk_bytes);
-		std::vector<Vector *> targets;
-		for (idx_t c : global.stager_outputs) {
-			targets.push_back(&output.data[c]);
-		}
-		local.stager->BeginChunk(targets);
-		local.page_keys.clear();
-		local.rids.clear();
-		local.lsns.clear();
-		local.lob_maps.clear();
-		StageRows(context, data, global, local, held, reserving);
-		const idx_t count = local.stager->Count();
-		global.rows_read += count;
-		WarnPendingValues(context, data, global, local);
-		local.stager->FinalizeChunk();
-		global.type_warnings.Say(context, data.function.c_str(), local.stager->TypeNotes());
-		WriteVirtual(global, local, output, count);
-		for (idx_t c : global.empty_outputs) {
-			output.data[c].SetVectorType(VectorType::CONSTANT_VECTOR);
-			ConstantVector::SetNull(output.data[c], true);
-		}
-		output.SetChildCardinality(count);
 	} catch (PendingValueError &e) {
 		// A value stored off row on a Pending page under fuzzy := 'error' (the stager reads it as NULL
 		// otherwise). Any other Pending page met here (an IAM page) is the FormatError below.

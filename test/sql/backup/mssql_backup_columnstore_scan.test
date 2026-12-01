@@ -1,0 +1,114 @@
+# name: test/sql/backup/mssql_backup_columnstore_scan.test
+# description: spec 088 task 7 -- a clustered columnstore index read by mssql_backup_scan and as an attached backup's table, on test/data/backup/columnstore (2022)
+# group: [backup]
+#
+# Its units (D4): each COMPRESSED rowgroup (its projected columns' segments and dictionaries, less its delete bitmap's
+# tuples) and each OPEN / CLOSED rowgroup's delta store (a rowstore); TOMBSTONE skipped. Every CCI of the fixture
+# equals its rows as a heap (*_rows), both ways. D3's locators: a compressed row's _mssql_page its rowgroup key
+# (02 + rowset + rowgroup, 26 characters), _mssql_rid 0x02 + rowset + rowgroup + tuple; a delta-store row's
+# _mssql_page its page (01 form), _mssql_rid 0x03 + rowset + rowgroup + its hidden key. No SQL Server.
+
+require mssql
+
+statement ok
+SET VARIABLE b = 'test/data/backup/columnstore/columnstore_full.bak';
+
+# Every CCI against its heap twin, both ways (encodings 1-5, global and local dictionaries, a TOMBSTONE beside the
+# rowgroup that replaced it).
+foreach t cs_enc_dense cs_enc_few cs_enc_wide cs_str cs_vld
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}_rows'))),
+	(SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}_rows')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')));
+----
+0	0
+
+endloop
+
+query III
+SELECT (SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_str_local')),
+	(SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_str_local')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_str_rows'))),
+	(SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_str_rows')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_str_local')));
+----
+3000	0	0
+
+# cs_basic: the compressed rowgroup less id % 97 = 5 (31 tuples), the OPEN delta store's 37 rows, the TOMBSTONE skipped.
+query IIIII
+SELECT count(*), count(DISTINCT _mssql_rid), count(*) FILTER (id % 97 = 5 AND id <= 3000),
+	count(*) FILTER (id > 10000), sum(id)
+FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic');
+----
+3006	3006	0	37	4827054
+
+# D3's locators: a compressed row's and a delta-store row's.
+query TIIIIII
+SELECT substr(hex(_mssql_rid), 1, 2) AS kind, count(*), min(length(_mssql_page)), max(octet_length(_mssql_rid)),
+	count(DISTINCT _mssql_page), count(_mssql_page_lsn), count(_mssql_lob)
+FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic') GROUP BY ALL ORDER BY 1;
+----
+02	2969	26	17	1	0	0
+03	37	14	17	1	37	0
+
+query T
+SELECT DISTINCT _mssql_page FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic') WHERE _mssql_page LIKE '02%';
+----
+02010000000078000000000001
+
+# Values through every path: a (max) value stored off row in a dictionary, a delta store's prefixed (max) value.
+query IIT
+SELECT count(*) FILTER (note = repeat('длинное значение ', 235)), count(*) FILTER (note = 'open'),
+	min(name) FILTER (id = 10010)
+FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic');
+----
+6	37	trickle
+
+# Projection: one column beside count(*).
+query II
+SELECT count(*), sum(big) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic');
+----
+3006	4456253739534
+
+# cs_part: two partitions, each a compressed rowgroup less its deletes and a delta store of one row; rids unique
+# across them.
+query IIII
+SELECT count(*), count(DISTINCT _mssql_rid), sum(id), count(*) FILTER (s LIKE 'trickle%')
+FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part');
+----
+1982	1982	1982135	2
+
+# cs_arch: COLUMNSTORE_ARCHIVE, on one task and on DuckDB's.
+query III
+SELECT count(*), sum(v) = 7 * sum(id), count(DISTINCT s) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_arch', max_threads := 1);
+----
+2500	true	41
+
+query II
+SELECT count(*), sum(v) = 7 * sum(id) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_arch');
+----
+2500	true
+
+# An attached backup's CCI reads through FROM bk.<schema>.<table> (acceptance 7), as mssql_backup_scan does.
+statement ok
+ATTACH 'test/data/backup/columnstore/columnstore_full.bak' AS cs_bk (TYPE mssql_backup);
+
+query IIII
+SELECT (SELECT count(*) FROM cs_bk.dbo.cs_part), (SELECT count(*) FROM cs_bk.dbo.cs_basic),
+	(SELECT count(*) FROM (SELECT *, _mssql_rid FROM cs_bk.dbo.cs_basic
+	EXCEPT ALL SELECT *, _mssql_rid FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic'))),
+	(SELECT count(*) FROM (SELECT *, _mssql_rid FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_basic')
+	EXCEPT ALL SELECT *, _mssql_rid FROM cs_bk.dbo.cs_basic));
+----
+1982	3006	0	0
+
+statement ok
+DETACH cs_bk;
+
+# A columnstore's row changes are not listed yet (D7): refused by name.
+statement error
+SELECT * FROM mssql_backup_table_changes(getvariable('b'), 'dbo', 'cs_basic');
+----
+is a clustered columnstore, whose row changes are not listed yet

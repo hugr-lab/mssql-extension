@@ -94,8 +94,8 @@ public:
 	//! value a pointer stores off row (measured, fixture columnstore: an ordinary in-row root, kind 4, in the delta
 	//! store's own LOB unit). Stripped as the value is staged; another first byte, or none, is a FormatError naming
 	//! the column (E5's other form, 0x11 and a pointer into the columnstore's LOB unit, is a dictionary's and
-	//! encoding 5's, not seen in a delta store).
-	void UseValuePrefix();
+	//! encoding 5's, not seen in a delta store). `on` false: records of a rowset with no prefix again.
+	void UseValuePrefix(bool on = true);
 	//! Build each row's `_mssql_lob` map (LastRowLobMap): every value of the row stored off row,
 	//! projected or not. Off: no map is built.
 	void MapOffRow(bool on);

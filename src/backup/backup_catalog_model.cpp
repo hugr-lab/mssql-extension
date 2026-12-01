@@ -431,7 +431,9 @@ void DecideDecodable(const BootstrapTables &tables, const AddedDefaults &default
 		return;
 	}
 	if (t.shape == TableShape::Columnstore) {
-		t.reason = "a clustered columnstore index's rows are not read yet (spec 088: its scan)";
+		// Spec 088: its rows are its rowgroups' (columnstore/cs_rowgroup) and its delta stores' (the rowstore
+		// scan): decodable unless its columnstore metadata or a delta store's layout fails (DescribeColumnstore).
+		t.decodable = true;
 		return;
 	}
 	for (const auto &p : t.partitions) {
@@ -1319,6 +1321,8 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 	DecideDecodable(tables_, defaults_, summary.rowset_of, t);
 	if (t.shape == TableShape::Columnstore) {
 		DescribeColumnstore(t);
+		// What DescribeColumnstore could not describe (its metadata, a delta store's layout) is in the reason.
+		t.decodable = t.decodable && t.reason.empty();
 	}
 	return t;
 }
@@ -1379,6 +1383,7 @@ void ModelBuilder::DeltaStoreLayouts(CatalogTable &t) {
 		rowsets[r->rowset_id] = r;
 	}
 	for (auto &p : t.partitions) {
+		p.layout = CatalogRowgroup::NO_LAYOUT;	// its rowset is no rowstore: CatalogTable::Layout refuses it
 		for (auto &g : p.rowgroups) {
 			const auto state = static_cast<columnstore::RowgroupState>(g.state);
 			if (g.delta_store == 0 ||
