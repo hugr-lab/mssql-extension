@@ -381,6 +381,14 @@ static void TestSQLLikeNeverNarrower() {
 	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^(a|b|)", "c"), "");
 	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^(a|b||c)$", "c"), "");
 
+	// A `.` is one byte of the name to the regex and `_` one character to LIKE: a dot is %, never _.
+	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^a..b$", "c"), "c LIKE 'a%b'");
+	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^a.+b$", "c"), "c LIKE 'a_%b'");
+
+	// A non-ASCII pattern is not converted: its literal would be read in the database's code page.
+	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^(\xD0\xB7\xD0\xB0\xD0\xBA|orders)$", "c"), "");
+	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^caf\xC3\xA9", "c"), "");
+
 	// An anchor inside an alternative is an anchor, not text for the IN list.
 	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^(a$|b)$", "c"), "(c LIKE 'a' OR c LIKE 'b')");
 	ASSERT_EQ(MSSQLCatalogFilter::TryRegexToSQLLike("^(a|^b)$", "c"), "(c LIKE 'a' OR c LIKE 'b')");
@@ -441,8 +449,13 @@ bool LikeMatches(const std::string &pattern, size_t i, const std::string &name, 
 		if (pattern[i] != '_' && LowerAscii(pattern[i]) != LowerAscii(name[j])) {
 			return false;
 		}
+		const bool any_character = pattern[i] == '_';
 		i++;
 		j++;
+		// LIKE's _ is one CHARACTER: the continuation bytes of a UTF-8 one go with it.
+		while (any_character && j < name.size() && (static_cast<unsigned char>(name[j]) & 0xC0) == 0x80) {
+			j++;
+		}
 	}
 	return j == name.size();
 }
@@ -513,7 +526,11 @@ std::vector<std::string> AllStrings(const std::string &alphabet, size_t max_leng
 static void TestSQLLikeAcceptsWhatTheRegexAccepts() {
 	std::cout << "  TestSQLLikeAcceptsWhatTheRegexAccepts..." << std::endl;
 
-	const std::vector<std::string> names = AllStrings("ab$^%_(", 3);
+	std::vector<std::string> names = AllStrings("ab$^%_(", 3);
+	// Names with a two-byte character: the regex sees its bytes, LIKE one character.
+	names.push_back("a\xC3\xA9" "b");
+	names.push_back("\xC3\xA9");
+	names.push_back("a\xC3\xA9");
 	size_t converted = 0;
 	for (const auto &pattern : AllStrings("ab^$|().*\\%", 4)) {
 		std::regex regex;

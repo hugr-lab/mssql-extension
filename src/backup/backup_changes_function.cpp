@@ -255,10 +255,13 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		uint64_t default_version = 0;
 		bool attached = false;
 		const auto history = HistoryOf(context, paths, default_version, &attached);
-		if (attached) {
+		bool strict = false;
+		bool given = false;
+		if (attached && AttachedLayout(context, paths.front(), strict, given)) {
 			// Spec 097 D2 (review of PR 1): the attached backup's layout, whatever states the bounds pick -- none
-			// opened for one state. The ATTACH's, the same for every version.
-			RequireAttachedLayout(*FindAttachedBackup(context, paths.front(), BackupAt()), layout);
+			// opened for one state. The ATTACH's, the same for every version: asked of the catalog the name finds
+			// now, as HistoryOf found it; each version opened below is checked by its own layout too.
+			RequireLayout(context, paths.front(), strict, given, layout);
 		}
 		const std::string what = std::string(function) + ": " + paths.front();
 		const BackupAt end_at = BoundOf(end_value);
@@ -291,7 +294,14 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				// By its key in the history read above, not its number: a refresh meanwhile renumbers them.
 				BackupAt at = Version(number);
 				at.key = AttachedStateKey(*history, number);
+				at.strict_layout = layout.strict_layout;  // the call's, for a version opened now (the catalog's Opener)
 				const auto backup = FindAttachedBackup(context, paths.front(), at);
+				if (!backup) {
+					// Detached since HistoryOf read its versions (review of 097 PR 1).
+					throw InvalidInputException("%s: %s is no longer attached: run the statement again", function,
+												paths.front());
+				}
+				RequireAttachedLayout(context, *backup, paths.front(), layout);
 				std::shared_ptr<OpenedCatalog> catalog(OpenAttachedCatalog(context, *backup).release());
 				// Every object's model: what rowset owners are found in, between two states only.
 				if (backup->objects && start != end) {

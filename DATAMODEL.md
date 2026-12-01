@@ -1702,10 +1702,14 @@ flowchart LR
   keeps its last decoded blocks, so a page read after the search that found it decodes nothing again. A tail of another layout makes the open walk the chain whole (`WalkChain`). Since spec 097
   (PR 1) a pass's blocks are found by resync from an arbitrary offset by default (`PassSearch`, E13: the fourth
   of four chained headers), the open priming its search with the pass's head -- the rest of the 2 MiB block a
-  remote file's cache has fetched, at least 64 groups (`PassSearch::Prime`); row data can forge a block chain in a
-  stored block (spec 085 § Security), so `strict_layout` (a call's, an ATTACH's, `mssql_backup_strict_layout`)
-  walks the chain instead, the internal `trust_layout` its negation; an opened backup is cached per layout
-  (`mssql_backup_strict:` key prefix).
+  remote file's cache has fetched, at least 64 groups and at most 1024 (`PassSearch::Prime`); row data can forge a
+  block chain in a stored block (spec 085 § Security), so `strict_layout` (a call's, an ATTACH's,
+  `mssql_backup_strict_layout`) walks the chain instead, the internal `trust_layout` its negation; an opened backup
+  is cached per layout (`mssql_backup_strict:` key prefix). An attached backup's layout is its ATTACH's, held by the
+  attached backup (`AttachedBackup::layout_given`); one whose ATTACH took the setting's false is refused by name once the
+  setting is true (`RequireAttachedLayout`, and the catalog's Opener before a version is read). Under `strict_layout`
+  every page read out of a container's data set is checked against its checksum where it has one (a mismatch the
+  backup's named error, `PageIndex::VerifyChecksum`); a plain family's pages are not.
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

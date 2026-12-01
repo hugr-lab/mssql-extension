@@ -1538,9 +1538,12 @@ fuzz-backup-replay:
 	    $(PROJ_DIR)fuzz/out/fuzz_$$t $(PROJ_DIR)fuzz/corpus/$$t || exit 1; \
 	done
 # Spec 097 task 3: the backup SQL tests with strict_layout the default (the chain walked), as CI runs them beside
-# the default run (resync).
+# the default run (resync). Selected by name through scripts/ci/run_sql_suite.sh, as the integration lane selects its
+# suite: the runner's names are compiled in with the build's prefix, so a path glob matched nothing in CI and the step
+# passed having run no test (issue #212; review of #694). Every file of test/sql/backup must be registered and run.
 test-backup-strict-layout:
-	MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 build/release/test/unittest "test/sql/backup/*"
+	MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests under strict_layout"
 
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).

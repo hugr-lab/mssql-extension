@@ -53,7 +53,8 @@ SELECT count(*) >= 0 FROM mssql_backup_schema_changes('test/data/backup/blocksiz
 ----
 true
 
-# The setting, and the call over it.
+# The setting, and the call over it (a smoke test: over files the layout that ran is not observable from SQL, the
+# rows being equal; the precedence is observed below, through the refusals over attached names).
 statement ok
 SET mssql_backup_strict_layout = true;
 
@@ -61,6 +62,251 @@ query I
 SELECT count(*) > 0 FROM mssql_backup_scan('test/data/backup/full_zstd.bak', 'dbo', 'events', strict_layout := false);
 ----
 true
+
+# The setting reaches an ATTACH that names no strict_layout ...
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_set (TYPE mssql_backup);
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('bk_set', strict_layout := false);
+----
+bk_set is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+# ... and an ATTACH's own option wins over it, at the ATTACH and after it.
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_opt (TYPE mssql_backup, strict_layout false);
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('bk_opt', strict_layout := true);
+----
+bk_opt is an attached backup read with strict_layout false: give strict_layout to its ATTACH
+
+query I
+SELECT count(*) > 0 FROM bk_opt.dbo.events;
+----
+true
+
+statement ok
+DETACH bk_set;
+
+statement ok
+DETACH bk_opt;
+
+# The setting turned on after an ATTACH that took its false (review of PR 1): refused by name -- the catalog's table,
+# the file functions and the change listing over its name alike --, not read on by resync. A call that names false
+# reads it; so does every read once the setting is off again.
+statement ok
+SET mssql_backup_strict_layout = false;
+
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_late (TYPE mssql_backup);
+
+statement ok
+SET mssql_backup_strict_layout = true;
+
+statement error
+SELECT count(*) FROM bk_late.dbo.events;
+----
+bk_late is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now: DETACH bk_late and ATTACH it again, or give strict_layout to its ATTACH
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('bk_late', 'dbo', 'events');
+----
+bk_late is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('bk_late');
+----
+bk_late is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now
+
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('bk_late', 'dbo', 'events');
+----
+bk_late is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_tables('bk_late', strict_layout := false);
+----
+true
+
+statement ok
+SET mssql_backup_strict_layout = false;
+
+query I
+SELECT count(*) > 0 FROM bk_late.dbo.events;
+----
+true
+
+statement ok
+DETACH bk_late;
+
+# The safe direction stays silent: attached strict under the setting, read on (strict) once it is off.
+statement ok
+SET mssql_backup_strict_layout = true;
+
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_early (TYPE mssql_backup);
+
+statement ok
+SET mssql_backup_strict_layout = false;
+
+query I
+SELECT count(*) > 0 FROM bk_early.dbo.events;
+----
+true
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('bk_early', strict_layout := false);
+----
+bk_early is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+statement ok
+DETACH bk_early;
+
+# A history: every version under its ATTACH's layout, both layouts reading the same rows, the default version and one
+# named by AT; a call or a change listing over it asking for the other layout refused by name.
+statement ok
+ATTACH 'test/data/backup/blocksize/bs_*.bak' AS h_strict (TYPE mssql_backup, history true, strict_layout true);
+
+statement ok
+ATTACH 'test/data/backup/blocksize/bs_*.bak' AS h_resync (TYPE mssql_backup, history true);
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM h_strict.dbo.heap t) = (SELECT count(*) || '/' || sum(hash(t)) FROM h_resync.dbo.heap t);
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM (FROM h_strict.dbo.lobs AT (VERSION => 1)) t) = (SELECT count(*) || '/' || sum(hash(t)) FROM (FROM h_resync.dbo.lobs AT (VERSION => 1)) t);
+----
+true
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('h_strict', 'dbo', 'lobs', version := 2, strict_layout := false);
+----
+h_strict is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('h_strict', 'dbo', 'heap', start_version := 1, strict_layout := false);
+----
+h_strict is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+# A version not opened yet, of a history attached under the setting's false, once the setting is true: refused before a
+# page of it is read.
+statement ok
+SET mssql_backup_strict_layout = true;
+
+statement error
+SELECT count(*) FROM h_resync.dbo.lobs AT (VERSION => 3);
+----
+h_resync is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now
+
+# A call's own strict_layout := false reads it, a version it opens now included (the catalog's Opener takes the call's
+# value; review of the PR 1 fixes): the scan of version 4 and the change listing between versions 2 and 3, none of them
+# opened before.
+query I
+SELECT count(*) > 0 FROM mssql_backup_scan('h_resync', 'dbo', 'lobs', version := 4, strict_layout := false);
+----
+true
+
+query I
+SELECT count(*) >= 0 FROM mssql_backup_table_changes('h_resync', 'dbo', 'heap', start_version := 2, end_version := 3, strict_layout := false);
+----
+true
+
+statement ok
+SET mssql_backup_strict_layout = false;
+
+statement ok
+DETACH h_strict;
+
+statement ok
+DETACH h_resync;
+
+# An ATTACH with diff: the differential under its full's layout, the same rows either way.
+statement ok
+ATTACH 'test/data/backup/blocksize/bs_full_4k.bak' AS d_strict (TYPE mssql_backup, diff 'test/data/backup/blocksize/bs_diff_64k.bak', strict_layout true);
+
+statement ok
+ATTACH 'test/data/backup/blocksize/bs_full_4k.bak' AS d_resync (TYPE mssql_backup, diff 'test/data/backup/blocksize/bs_diff_64k.bak');
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM d_strict.dbo.heap t) = (SELECT count(*) || '/' || sum(hash(t)) FROM d_resync.dbo.heap t);
+----
+true
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('d_strict', strict_layout := false);
+----
+d_strict is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('d_resync', strict_layout := true);
+----
+d_resync is an attached backup read with strict_layout false: give strict_layout to its ATTACH
+
+statement ok
+DETACH d_strict;
+
+statement ok
+DETACH d_resync;
+
+# A renamed attached backup keeps its own layout (review of the PR 1 fixes: the check looked the catalog up again by
+# its ATTACH name, and after a rename found none, or another backup attached under that name since).
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_ren (TYPE mssql_backup, strict_layout true);
+
+statement ok
+ALTER DATABASE bk_ren SET ALIAS TO bk_ren2;
+
+statement ok
+ATTACH 'test/data/backup/full_zstd.bak' AS bk_ren (TYPE mssql_backup);
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('bk_ren2', strict_layout := false);
+----
+bk_ren2 is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('bk_ren2', 'dbo', 'events', strict_layout := false);
+----
+bk_ren2 is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_tables('bk_ren', strict_layout := false);
+----
+true
+
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_late_ren (TYPE mssql_backup);
+
+statement ok
+ALTER DATABASE bk_late_ren SET ALIAS TO bk_late_ren2;
+
+statement ok
+SET mssql_backup_strict_layout = true;
+
+statement error
+SELECT count(*) FROM bk_late_ren2.dbo.events;
+----
+bk_late_ren2 is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('bk_late_ren2', 'dbo', 'events');
+----
+bk_late_ren2 is an attached backup read with strict_layout false (the setting mssql_backup_strict_layout at its ATTACH), and the setting is true now
+
+statement ok
+SET mssql_backup_strict_layout = false;
+
+statement ok
+DETACH bk_ren;
+
+statement ok
+DETACH bk_ren2;
+
+statement ok
+DETACH bk_late_ren2;
 
 statement ok
 RESET mssql_backup_strict_layout;

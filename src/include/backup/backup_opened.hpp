@@ -136,6 +136,8 @@ struct OpenedPages {
 struct OpenPagesOptions {
 	//! DQ-41: a container's pass searched by resync from any offset (trusted row data only).
 	bool trust_layout = false;
+	//! Spec 097 (owner, 2026-12-01): PageIndexOptions::verify_checksums, set under strict_layout.
+	bool verify_checksums = false;
 	//! Task 24 (D12): a differential's pages over these, its full's (chain checked by the caller):
 	//! its own passes win, liveness from the overlaid allocation pages. Must outlive the pages.
 	const PageIndex *base = nullptr;
@@ -343,6 +345,9 @@ struct AttachedBackup {
 	std::function<bool(const std::string &schema)> wants_schema;
 	//! Its table_filter and table_exclude too (the model was built for them); none: every object.
 	std::shared_ptr<const std::function<bool(const std::string &schema, const std::string &object)>> objects;
+	//! Spec 097 D2: its ATTACH named strict_layout (its layout is `backup->StrictLayout()`); else it took the setting
+	//! mssql_backup_strict_layout at the ATTACH.
+	bool layout_given = false;
 
 	bool WantsSchema(const std::string &schema) const {
 		return !wants_schema || wants_schema(schema);
@@ -408,6 +413,10 @@ std::shared_ptr<const AttachedBackup> FindAttachedBackup(ClientContext &context,
 //! catalog): what a file function named by it does with a table that is not consistent, after its own
 //! fuzzy := and before the setting (review of #591). [the catalog layer]
 std::string AttachedFuzzy(ClientContext &context, const std::string &name);
+//! Spec 097 D2: when `name` is an attached backup, its layout -- `strict` (its every version opened under the chain
+//! walk) and `given` (its ATTACH named strict_layout; else it took the setting at the ATTACH) -- and true; false when
+//! it is none. Asks the catalog alone, by the name the call wrote: no version is opened. [the catalog layer]
+bool AttachedLayout(ClientContext &context, const std::string &name, bool &strict, bool &given);
 //! The key a version of an attached backup's history is pinned by (BackupAt::key): its backups and their
 //! files. A caller that resolved numbers in one `history` (the catalog's versions it read) opens them by
 //! these keys, so a refresh between two opens cannot renumber one of them (review of #580's merge).
@@ -424,7 +433,8 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false);
+	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
+	bool layout_given = false);
 
 //! The backup on `paths` (paths or globs: the families of one media set): its files opened for this
 //! statement and its headers taken from the DuckDB instance's ObjectCache when `mssql_backup_cache`
@@ -475,9 +485,21 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 												 const BackupAt &at = BackupAt());
 //! The catalog of `attached` for one statement: its files opened again and checked, its model.
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached);
-//! Spec 097 D2: an attached backup is read under its ATTACH's layout; a call naming it (`at`, its strict_layout :=)
-//! asks for no other, else refused by name.
-void RequireAttachedLayout(const AttachedBackup &attached, const BackupAt &at);
+//! Spec 097 D2: an attached backup -- `name` as the call names it -- whose layout is `strict` (`given`: its ATTACH
+//! named strict_layout, else it took the setting then), read by a call `at`: a call's strict_layout := asking for the
+//! other layout is refused by name; with none asked, a backup whose ATTACH took the setting's false is refused by name
+//! while the setting is true now (review of PR 1: the unsafe direction is never silent). One attached strict reads on,
+//! as does one whose ATTACH said false (the ATTACH's option wins over the setting, D2), and a call's own
+//! strict_layout := false reads it. Also asked by the catalog before it opens a version (its Opener).
+void RequireLayout(ClientContext &context, const std::string &name, bool strict, bool given, const BackupAt &at);
+//! RequireLayout of `attached` by its own layout -- never looked up again by name, which a rename, a DETACH or an
+//! ATTACH OR REPLACE since may have given to another catalog or to none (review of the PR 1 fixes).
+void RequireAttachedLayout(ClientContext &context, const AttachedBackup &attached, const std::string &name,
+						   const BackupAt &at);
+//! Spec 097 D2 (review of PR 1): `at`'s strict_layout resolved now -- the setting's value when the call gave none --
+//! for files a plan serializes, so a plan deserialized elsewhere reads them as it was bound (fail-safe). Left unset
+//! for an attached name, whose layout is its ATTACH's.
+void ResolveLayout(ClientContext &context, const vector<std::string> &paths, BackupAt &at);
 //! The model of every object of `catalog` (opened for the statement), whatever an ATTACH's filters keep:
 //! what a rowset's owner is found in (review of #580). `what` names the backup in a FormatError.
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what);

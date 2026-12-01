@@ -238,21 +238,7 @@ The codec validates the input first and falls back to a slower scalar implementa
 
 ### Known Issues
 
-- Catalog scans auto-CAST server-specific types (`SQL_VARIANT`, `hierarchyid`, CLR UDTs) to `NVARCHAR(MAX)`, so three-part-name queries succeed; raw `mssql_scan()` needs an explicit CAST for such columns
-- **A `SQL_VARIANT` column loses data when read, without a warning** ([#354](https://github.com/hugr-lab/mssql-extension/issues/354)). The auto-CAST to `NVARCHAR(MAX)` uses conversion style 0: a `datetime2` / `datetime` / `date` / `time` value loses its seconds and fractions (`Sep 16 2026 10:11AM`), and a `varbinary` value arrives as its bytes read as UTF-16. No single style serves every base type a variant column can hold. Read such a column through `mssql_scan()` with a conversion per base type:
-
-  ```sql
-  SELECT * FROM mssql_scan('db', 'SELECT id,
-      CASE WHEN CAST(SQL_VARIANT_PROPERTY(v, ''BaseType'') AS sysname)
-                IN (''datetime2'', ''datetime'', ''smalldatetime'', ''date'', ''time'', ''datetimeoffset'')
-           THEN CONVERT(nvarchar(max), v, 126)
-           WHEN CAST(SQL_VARIANT_PROPERTY(v, ''BaseType'') AS sysname) IN (''binary'', ''varbinary'')
-           THEN CONVERT(nvarchar(max), CAST(v AS varbinary(max)), 1)
-           ELSE CAST(v AS nvarchar(max)) END AS v
-    FROM dbo.t');
-  ```
-
-  It returns `2026-09-16T10:11:12.1234567`, `10:11:12`, `0x0102`, `2026-09-16` where the auto-CAST lost them. Reading the column as DuckDB's own `VARIANT` is planned after 0.3.0.
+- Catalog scans read a user CLR type through a cast to `NVARCHAR(MAX)` (its `ToString()` text); `sql_variant`, `hierarchyid`, `geometry` and `geography` are decoded on the client (see [Reading / Types](../reading/types.md)). A raw `mssql_scan()` reads a user CLR type as a `BLOB` of its bytes
 - **A serverless Azure SQL database that is resuming** answers a login with error 40613 ("not available yet ... retry shortly") until it is up, typically 20 to 60 s. The extension tries the login again, as it does for 40197, 40143, 40501, 49918 and 42109 (a Synapse / Fabric pool warming up; not 42108, a paused pool, which nothing resumes while the login waits) ([#481](https://github.com/hugr-lab/mssql-extension/issues/481)): the pause starts at 1 s and doubles to 10 s, within `mssql_connection_timeout` (for the ATTACH, `mssql_attach_validation_timeout` when set), each attempt an INFO line in `duckdb_logs`, and Ctrl-C ends it. An extra parallel bulk-load writer makes one attempt; the connections `min_connections` opens at ATTACH retry but cannot be interrupted. The 30 s default can be short for a resume: raise the timeout (`SET mssql_connection_timeout = 90`) if the ATTACH still fails with `tried N time(s)`.
 - Under `client_transcode false`, raw `mssql_scan()` returns non-Unicode `CHAR`/`VARCHAR`/`TEXT` bytes in the column's code page without transcoding them; see [When code-page bytes reach you unconverted](#when-code-page-bytes-reach-you-unconverted)
 - The DuckDB UI cannot render a result with an `MSSQL_VARCHAR(n)` / `MSSQL_NVARCHAR(n)` column (`Expected field id 65535 but got 103`) — set `mssql_catalog_native_types = false` and invalidate the cache. See [DuckDB UI](#duckdb-ui-expected-field-id-65535-but-got-103)
