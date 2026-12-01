@@ -118,6 +118,15 @@ std::vector<uint8_t> ContainerPassMedium::ReadSpan(uint64_t at, uint64_t count) 
 	return bytes;
 }
 
+uint64_t ContainerPassMedium::FirstBlockBytes() const {
+	const auto bytes = ReadSpan(begin_, BLOCK_HEADER);
+	Block block;
+	if (bytes.size() < BLOCK_HEADER || !Plausible(bytes.data(), begin_, begin_, block)) {
+		return 0;
+	}
+	return BLOCK_HEADER + block.payload;
+}
+
 bool ContainerPassMedium::Plausible(const uint8_t *bytes, uint64_t base, uint64_t at, Block &block) const {
 	if (at + BLOCK_HEADER > chain_end_) {
 		return false;
@@ -546,6 +555,33 @@ bool PassSearch::ReadWindow(const ExtentId &extent, const Search &search, uint64
 	}
 	KeepEmpty(search.from, window.empty() ? search.to : window.front().position);
 	return found;
+}
+
+void PassSearch::Prime(uint64_t span) {
+	const uint64_t from = medium_->Begin();
+	const uint64_t to = medium_->End() - from > span ? from + span : medium_->End();
+	if (to <= from) {
+		return;
+	}
+	std::vector<PassSample> window;
+	medium_->Window(from, to, window);
+	CountRead();
+	// Not ReadWindow's: its window ends at a known group, a head at any byte. The groups between two read are empty;
+	// the last keeps its own end (the window read it whole), so nothing past it is taken for empty.
+	for (size_t i = 0; i + 1 < window.size(); i++) {
+		window[i].next = window[i + 1].position;
+		if (!(window[i].extent < window[i + 1].extent)) {
+			// A head out of order is kept by none of its samples (review: one kept below a break would confine a
+			// later search away from the group past it); the search's own reads meet the break and give up there.
+			return;
+		}
+	}
+	for (const auto &sample : window) {
+		Keep(sample);
+	}
+	if (!window.empty()) {
+		KeepEmpty(from, window.front().position);
+	}
 }
 
 bool PassSearch::ProbeOnce(const ExtentId &extent, Search &search, uint64_t &position) {

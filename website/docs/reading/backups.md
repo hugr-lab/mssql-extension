@@ -621,6 +621,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
+| `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout |
 | `datetime2_7_as` | What its `datetime2(7)` columns are read as: `'timestamp_ns'` or `'timestamp'`, as `TYPE mssql`'s option ([above](#rows)); unset, the `mssql_datetime2_7_as` setting at ATTACH; a call's `datetime2_7_as :=` wins over it |
 
 The filters work as `TYPE mssql`'s. An object is kept when it passes the filter -- it matches it, or
@@ -813,6 +814,31 @@ The digests are XXH64 with the length by default: an accidental collision is out
 go unseen) are not. `SET mssql_backup_change_hash = 'sha256'` makes them SHA-256, a few per cent slower
 on DuckDB's threads (about 15 % on one).
 
+## Finding blocks in a compressed backup
+
+A compressed or encrypted backup (`WITH COMPRESSION`, `WITH ENCRYPTION`, a TDE database's compressed backup) is a
+chain of blocks, each header followed by its payload, so the place of a block is known only from the one before it.
+By default a table's blocks are found by **resync**: a probe at any offset of the file takes the first of four
+block headers that follow one another, and a search over the probes finds the block holding an extent. The open
+reads the head of the file and the blocks of the catalog, and a scan reads the blocks of its own table. On object
+storage that is most of the gain: a table of 1M rows of a 150 MB backup read over R2 in 6 s and 20 MB instead of
+23 s and the whole file.
+
+`strict_layout := true` (also an `ATTACH` option and the setting `mssql_backup_strict_layout`; the call's value
+wins, then the `ATTACH`'s, then the setting) walks the chain from its start or from an entry of its seek index
+instead, so a table deep in the file reads every byte before it. Both read the same rows.
+
+The reason it exists: a block of a compressed backup that does not compress is stored as it is, and row data of
+the database is in it verbatim. Someone who can write rows into the source database could plant a chain of
+fake block headers and fake pages there, which a probe that lands inside that block takes for real ones. The walk
+never does. Encrypted blocks hold ciphertext that no row can forge, but the walk applies to them alike. An importer
+that does not trust the rows of the backup it reads passes `strict_layout := true`.
+
+```sql
+SELECT count(*) FROM mssql_backup_scan('s3://backups/sales_full.bak', 'dbo', 'orders', strict_layout := true);
+ATTACH 's3://backups/sales_full.bak' AS sales (TYPE mssql_backup, strict_layout true);
+```
+
 ## Opening a backup once
 
 A backup is opened once per DuckDB instance: what a call read to open it -- the headers, where
@@ -825,7 +851,8 @@ whose modification time then reads as before -- set back with `touch -r`, or wit
 FAT, 1 s over HTTP without an ETag). It is taken for the cached one, and its pages are looked for where
 the old one had them. Turn the cache off for such files. What is kept
 is evicted under memory pressure, like DuckDB's other caches, and another DuckDB instance in the
-same process keeps its own. `SET mssql_backup_cache = false` opens the backup anew on every call.
+same process keeps its own. `SET mssql_backup_cache = false` opens the backup anew on every call. A backup
+opened under both layouts ([above](#finding-blocks-in-a-compressed-backup)) is kept once for each.
 
 ## Prepared statements
 

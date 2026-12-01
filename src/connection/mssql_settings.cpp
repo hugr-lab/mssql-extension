@@ -1,4 +1,5 @@
 #include "connection/mssql_settings.hpp"
+#include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
 #include "copy/bcp_config.hpp"
 #include "dml/ctas/mssql_ctas_config.hpp"
@@ -640,6 +641,19 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "Check each geometry / geography value written with the spatial extension's ST_IsValid "
 							  "(GEOS) for its valid flag; needs LOAD spatial (default false: simple checks)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	// mssql_backup_strict_layout - Spec 097 D2: a compressed or encrypted backup's container passes found by DQ-41's
+	// walk (from the chain's start or a seek index entry) instead of resync (D1, the default). Resync reads only the
+	// blocks a table's pages are in; a compressed block without encryption can carry row bytes verbatim, so a
+	// writer to the source database could plant headers a probe takes for real ones: an importer that does not
+	// trust the source's row data sets this. The call's strict_layout := wins, then an ATTACH's. Its default is true
+	// under MSSQL_TEST_BACKUP_STRICT_LAYOUT=1, the test matrix's knob: CI runs the backup tests under both layouts.
+	const char *strict_env = std::getenv("MSSQL_TEST_BACKUP_STRICT_LAYOUT");
+	const bool strict_default = strict_env && std::string(strict_env) == "1";
+	config.AddExtensionOption("mssql_backup_strict_layout",
+							  "Find a compressed or encrypted backup's blocks by walking its chain (reads every byte "
+							  "before a table's) instead of resync (default false: only the blocks a scan needs; "
+							  "true for a backup whose row data is not trusted)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(strict_default));
 
 	// mssql_backup_fuzzy - Spec 085 D11 (task 27): what a backup function does with a table the backup's
 	// log tail says is not consistent (a transaction open at its end changed it, or one finished after

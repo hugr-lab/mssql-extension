@@ -80,6 +80,7 @@ struct ChangesBindData : public TableFunctionData {
 	vector<std::string> paths;
 	vector<std::string> diff;
 	Value start, end;
+	int8_t strict_layout = -1;	// spec 097 D2
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<ChangesBindData>();
@@ -87,6 +88,7 @@ struct ChangesBindData : public TableFunctionData {
 		copy->diff = diff;
 		copy->start = start;
 		copy->end = end;
+		copy->strict_layout = strict_layout;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -95,7 +97,8 @@ struct ChangesBindData : public TableFunctionData {
 		auto same = [](const Value &a, const Value &b) {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
-		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end);
+		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
+			   strict_layout == other.strict_layout;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -113,6 +116,7 @@ unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input, ve
 	auto data = make_uniq<ChangesBindData>();
 	data->paths = PathsOf(input.inputs[0], FUNCTION);
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
+	data->strict_layout = BackupAtOf(input.named_parameters, FUNCTION).strict_layout;
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -151,7 +155,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
 		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									data.start, data.end, FUNCTION, false);
+									data.start, data.end, FUNCTION, false, data.strict_layout);
 		if (states.same) {
 			return std::move(state);  // one state: no change (DQ-47: an empty set, not an error)
 		}
@@ -237,18 +241,25 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
-						const char *function, bool open_same) {
+						const char *function, bool open_same, int8_t strict_layout) {
 	TwoStates states;
+	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
+	layout.strict_layout = strict_layout;
 	if (!diff_paths.empty()) {
 		// The full, and the full with the differential.
-		states.old_catalog = OpenBackupCatalog(context, paths);
-		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths);
+		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout);
+		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout);
 	} else {
 		// The history read once: its versions are opened by their files, checked against this read
 		// (review: three reads of every header, which could disagree).
 		uint64_t default_version = 0;
 		bool attached = false;
 		const auto history = HistoryOf(context, paths, default_version, &attached);
+		if (attached) {
+			// Spec 097 D2 (review of PR 1): the attached backup's layout, whatever states the bounds pick -- none
+			// opened for one state. The ATTACH's, the same for every version.
+			RequireAttachedLayout(*FindAttachedBackup(context, paths.front(), BackupAt()), layout);
+		}
 		const std::string what = std::string(function) + ": " + paths.front();
 		const BackupAt end_at = BoundOf(end_value);
 		const uint64_t end =
@@ -296,7 +307,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				diff = history->backups[v.diff].paths;
 			}
 			std::shared_ptr<OpenedCatalog> catalog(
-				OpenBackupCatalog(context, full, true, CatalogScope(), diff).release());
+				OpenBackupCatalog(context, full, true, CatalogScope(), diff, layout).release());
 			CheckVersionFiles(*catalog->opened.backup, *history, v, "the backups \"" + paths.front() + "\"", false);
 			return catalog;
 		};
@@ -331,6 +342,7 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		f.GetSignature().AddKeywordOnly("start_version", LogicalType::ANY, Value());
 		f.GetSignature().AddKeywordOnly("end_version", LogicalType::ANY, Value());
 		AddDiffParameter(f);
+		AddLayoutParameter(f);
 		set.AddFunction(f);
 	}
 	mssql::RegisterDocumentedFunction(

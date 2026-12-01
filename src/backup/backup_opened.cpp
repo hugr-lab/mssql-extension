@@ -607,8 +607,8 @@ static std::string WithoutPrefix(const FormatError &e) {
 	return why;
 }
 
-OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base)
-	: headers_(std::move(headers)), base_(std::move(base)) {}
+OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base, bool strict_layout)
+	: headers_(std::move(headers)), base_(std::move(base)), strict_layout_(strict_layout) {}
 
 bool OpenedBackup::EnsureTables(ClientContext &context) {
 	std::unique_lock<std::mutex> guard(lock_);
@@ -630,6 +630,8 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 	std::shared_ptr<const ContentKey> dek_key;
 	try {
 		OpenPagesOptions options;
+		// Spec 097 D1 / D2: a container's passes searched by resync unless the backup was opened strict.
+		options.trust_layout = !strict_layout_;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context);
@@ -865,7 +867,7 @@ bool OpenedBackup::Reweigh() {
 //! Every file's path, size and version tag, in path order: the same files, unchanged, whatever order
 //! or glob named them. Empty when a file has no version tag: an overwrite of the same size could not
 //! be told from it, so such a backup is not cached.
-static std::string CacheKey(const StatementFiles &files) {
+static std::string CacheKey(const StatementFiles &files, bool strict_layout) {
 	std::vector<std::string> parts;
 	const auto &source = files.Source();
 	for (size_t i = 0; i < source.FileCount(); i++) {
@@ -876,7 +878,8 @@ static std::string CacheKey(const StatementFiles &files) {
 		parts.push_back(source.Path(i) + '\x1f' + std::to_string(source.FileSize(i)) + '\x1f' + version);
 	}
 	std::sort(parts.begin(), parts.end());
-	std::string key = "mssql_backup:";
+	// Spec 097 D2: the two layouts index the same files differently.
+	std::string key = strict_layout ? "mssql_backup_strict:" : "mssql_backup:";
 	for (const auto &part : parts) {
 		key += part;
 		key += '\x1e';
@@ -991,7 +994,7 @@ static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBac
 }
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
-										  const std::vector<std::string> &diff);
+										  const std::vector<std::string> &diff, bool strict_layout);
 
 void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history, const HistoryVersion &version,
 					   const std::string &name, bool attached) {
@@ -1101,6 +1104,10 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 
 BackupAt BackupAtOf(const named_argument_map_t &named, const char *function) {
 	BackupAt at;
+	auto strict = named.find("strict_layout");
+	if (strict != named.end() && !strict->second.IsNull()) {
+		at.strict_layout = BooleanValue::Get(strict->second) ? 1 : 0;
+	}
 	for (const auto &kv : named) {
 		if ((kv.first != "version" && kv.first != "as_of") || kv.second.IsNull()) {
 			continue;
@@ -1118,6 +1125,29 @@ void AddVersionParameters(TableFunction &function) {
 	// ANY, so the value reaches ResolveVersion as given (a BIGINT parameter would round 1.6 to 2 first).
 	function.GetSignature().AddKeywordOnly("version", LogicalType::ANY, Value());
 	function.GetSignature().AddKeywordOnly("as_of", LogicalType::TIMESTAMP, Value(LogicalType::TIMESTAMP));
+	AddLayoutParameter(function);
+}
+
+void AddLayoutParameter(TableFunction &function) {
+	function.GetSignature().AddKeywordOnly("strict_layout", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+}
+
+bool StrictLayoutOf(ClientContext &context, const BackupAt &at) {
+	if (at.strict_layout >= 0) {
+		return at.strict_layout == 1;
+	}
+	Value value;
+	return context.TryGetCurrentSetting("mssql_backup_strict_layout", value) && !value.IsNull() &&
+		   BooleanValue::Get(value);
+}
+
+void RequireAttachedLayout(const AttachedBackup &attached, const BackupAt &at) {
+	if (at.strict_layout >= 0 && (at.strict_layout == 1) != attached.backup->StrictLayout()) {
+		throw InvalidInputException(
+			"mssql backup: %s is an attached backup read with strict_layout %s: give "
+			"strict_layout to its ATTACH",
+			attached.name, attached.backup->StrictLayout() ? "true" : "false");
+	}
 }
 
 //! The version `at` names in the history of the files on `paths`: its full and differential paths into
@@ -1159,17 +1189,18 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 				throw InvalidInputException("mssql backup: %s is an attached backup: give diff := to its ATTACH",
 											attached->name);
 			}
+			RequireAttachedLayout(*attached, at);
 			return OpenAttached(context, *attached);
 		}
 	}
 	if (at.IsSet()) {
 		// The files opened must be the ones the history chose (review of #579: one replaced meanwhile).
 		const auto chosen = PathsOfVersion(context, paths, diff, at);
-		auto opened = OpenBackupFiles(context, paths, diff);
+		auto opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
 		CheckVersionFiles(*opened.backup, chosen.history, chosen.version, chosen.name, false);
 		return opened;
 	}
-	return OpenBackupFiles(context, paths, diff);
+	return OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
 }
 
 void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
@@ -1213,11 +1244,13 @@ static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std:
 //! ObjectCache keyed by both backups' files (the full's stages its base), its chain checked.
 static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement full,
 									  const std::vector<std::string> &diff) {
+	// An overlay's differential follows its full's layout (spec 097 D2).
+	const bool strict = full.backup->StrictLayout();
 	OpenedForStatement opened;
 	opened.files.reset(
 		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(diff.begin(), diff.end()))));
 	auto &cache = ObjectCache::GetObjectCache(context);
-	const std::string diff_key = CacheKey(*opened.files);
+	const std::string diff_key = CacheKey(*opened.files, strict);
 	if (!full.cache_key.empty() && !diff_key.empty()) {
 		opened.cache_key = "mssql_backup_overlay:" + full.cache_key + '\x1d' + diff_key;
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
@@ -1240,7 +1273,7 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 	if (!opened.backup) {
 		auto headers = ReadBackupHeaders(*opened.files);
 		CheckDifferentialBase(full.backup->Headers(), *headers);
-		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), full.backup);
+		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), full.backup, strict);
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);
@@ -1253,9 +1286,9 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 }
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
-										  const std::vector<std::string> &diff) {
+										  const std::vector<std::string> &diff, bool strict_layout) {
 	if (!diff.empty()) {
-		return OpenOverlay(context, OpenBackupFiles(context, paths, std::vector<std::string>()), diff);
+		return OpenOverlay(context, OpenBackupFiles(context, paths, std::vector<std::string>(), strict_layout), diff);
 	}
 	OpenedForStatement opened;
 	opened.files.reset(
@@ -1265,14 +1298,14 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 	// hit: a file rewritten in place at the same size whose modification time reads as before is taken for
 	// the cached one (owner, review of #567; documented, `mssql_backup_cache = false` the way out).
 	if (BackupCacheOn(context)) {
-		opened.cache_key = CacheKey(*opened.files);
+		opened.cache_key = CacheKey(*opened.files, strict_layout);
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
 		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
 			opened.backup = nullptr;
 		}
 	}
 	if (!opened.backup) {
-		opened.backup = make_shared_ptr<OpenedBackup>(ReadBackupHeaders(*opened.files));
+		opened.backup = make_shared_ptr<OpenedBackup>(ReadBackupHeaders(*opened.files), nullptr, strict_layout);
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);
@@ -1336,16 +1369,17 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 				throw InvalidInputException("mssql backup: %s is an attached backup: give diff := to its ATTACH",
 											attached->name);
 			}
+			RequireAttachedLayout(*attached, at);
 			return OpenAttachedCatalog(context, *attached);
 		}
 	}
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
 	if (at.IsSet()) {
 		const auto chosen = PathsOfVersion(context, paths, diff, at);
-		catalog->opened = OpenBackupFiles(context, paths, diff);
+		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
 		CheckVersionFiles(*catalog->opened.backup, chosen.history, chosen.version, chosen.name, false);
 	} else {
-		catalog->opened = OpenBackupFiles(context, paths, diff);
+		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
 	}
 	TakeStages(context, *catalog);
 	auto model = std::make_shared<CatalogModel>();
@@ -1371,11 +1405,11 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff) {
+	const std::vector<std::string> &diff, bool strict_layout) {
 	auto attached = std::make_shared<AttachedBackup>();
 	attached->name = name;
 	attached->wants_schema = std::move(wants_schema);
-	OpenedForStatement opened = OpenBackupFiles(context, paths, diff);
+	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout);
 	BindFiles bound(opened.binding);
 	opened.backup->EnsureTables(context);
 	if (!opened.cache_key.empty() && opened.backup->Reweigh()) {

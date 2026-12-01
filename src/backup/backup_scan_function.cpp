@@ -264,6 +264,7 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	serializer.WritePropertyWithDefault<std::string>(114, "geometry_as", data.form_options.geometry_as);
 	serializer.WritePropertyWithDefault<std::string>(115, "datetime2_7_as", data.form_options.datetime2_7_as);
 	serializer.WritePropertyWithDefault<std::string>(116, "json_as", data.form_options.json_as);
+	serializer.WritePropertyWithDefault<int8_t>(117, "strict_layout", data.at.strict_layout, int8_t(-1));
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -285,6 +286,7 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->form_options.geometry_as = deserializer.ReadPropertyWithDefault<std::string>(114, "geometry_as");
 	data->form_options.datetime2_7_as = deserializer.ReadPropertyWithDefault<std::string>(115, "datetime2_7_as");
 	data->form_options.json_as = deserializer.ReadPropertyWithDefault<std::string>(116, "json_as");
+	data->at.strict_layout = deserializer.ReadPropertyWithExplicitDefault<int8_t>(117, "strict_layout", int8_t(-1));
 	BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);
 	// The plan's column positions and vectors are those it was bound with: a file at the same path that
 	// reads otherwise now (a nightly backup replaced: a column added, dropped, renamed or retyped) is

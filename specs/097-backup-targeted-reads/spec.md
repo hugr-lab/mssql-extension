@@ -1,6 +1,7 @@
 # Spec 097: targeted, parallel reads of a backup's containers
 
-Status: **draft**, 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security; marked there) and,
+Status: **PR 1 implemented**, 2026-11-30 (D1, D2, D4 at the open by priming, task 3; § PR 1 below). Draft since
+2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security; marked there) and,
 once #670 lands, spec 087's container forms. Depends on PR #688 (containers in any BLOCKSIZE, their SFMBs located from
 the file) and, for the encrypted and TDE forms, on #670 (spec 087: E4c's block kinds `0x31` / `0x33` / `0x61` /
 `0x71`). Markers as in 085.
@@ -74,7 +75,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - the setting `mssql_backup_strict_layout`.
 
   The call's value wins, then the ATTACH option, then the setting. An overlay's differential follows its full's
-  value. 085's documented `trust_layout` option (its option table) is withdrawn in favour of this one. It is for a backup whose row data is not trusted
+  value. A call over an attached backup's name that asks for the other layout is refused by name: the attached
+  backup is opened once, under its ATTACH's layout. 085's documented `trust_layout` option (its option table) is withdrawn in favour of this one. It is for a backup whose row data is not trusted
   (an importer that needs the guarantee). The internal `trust_layout` becomes `!strict_layout`.
 
 - **D3 — arithmetic addressing for stored encrypted containers (`0x33`).** A pass's block *k* is at the pass's first
@@ -155,6 +157,34 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
     - automatically, once the probes spent, or the share of the pass wanted, passes a threshold measured on R2;
     - explicitly, for an importer.
   - An import of every table reads about the file in total, as parallel ranges rather than one stream.
+
+## PR 1 (2026-11-30)
+
+- **D1 / D2.** `strict_layout` as specified; the default resync (`trust_layout = !strict_layout`), the
+  opened-file cache keyed by layout. Every committed fixture reads equal rows under both
+  (`mssql_backup_strict_layout.test`, and the whole backup suite under `MSSQL_TEST_BACKUP_STRICT_LAYOUT=1`:
+  `make test-backup-strict-layout`, a CI step). The strictness fixture is in `test_backup_container`: fake headers
+  planted D bytes into six stored blocks chain with the real stride; a probe from inside them takes the fourth
+  fake, the chain walked reads the real data set. The fuzz harness already ran both layouts.
+- **D4 at the open, as priming rather than parallel probes.** Measured on R2: the open's probes, batched and run in
+  parallel (`PageIndex::Prefetch`), did not cut its GETs: each serial probe fetched a 2 MiB block of DuckDB's
+  remote cache (`CachingFileSystem`), and the probes landed in different blocks. What cut them is priming the
+  search with the pass's head (`PassSearch::Prime`): one window from the pass's start to the end of the 2 MiB
+  block its first bytes lie in (which the headers' read fetched), and at least 64 groups (a stored, encrypted
+  container holds ~30 in 2 MiB and its catalog lies past them), the window kept a block short of that end (a
+  window reads its last block whole). The samples between are taken as the search's, the gap after the last not
+  taken for empty (a first cut that did broke the encrypted container's open into a header scan of the file).
+  The parallel probes are left out of PR 1 (raw threads beside DuckDB's scheduler, for no gain at the open); the
+  scan's (task 4) run on DuckDB's tasks.
+- **Measured** (R2, t1m, `bench_097.py`, one run each; the open's GETs from DuckDB's HTTP log; walk = strict):
+
+  | form | open, walk | open, resync | GETs, walk / resync | scan, walk | scan, resync | MB, walk / resync |
+  |---|---|---|---|---|---|---|
+  | MS_XPRESS, BLOCKSIZE 4 KB | 1.18 s | 1.03 s | 2 / 2 | 35.8 s | 5.9 s | 150 / 26 |
+  | encrypted, stored | 1.59 s | 2.45 s | 3 / 4 | 168 s | 20.0 s | 694 / 76 |
+
+  The encrypted, stored form's open still costs one GET more than the walk's (its catalog past the primed head is
+  found by one probe): D3's arithmetic addressing (task 6) removes it. Before priming: 9 / 11 GETs, 4.5 / 6.2 s.
 
 ## Testing and acceptance
 

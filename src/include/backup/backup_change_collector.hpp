@@ -58,8 +58,9 @@ struct TableChangesBindData : public TableFunctionData {
 	vector<std::string> paths, diff;
 	std::string schema, table;
 	Value start, end;
-	std::string fuzzy;	// D11: fuzzy := as given, else the ATTACH's option; "" = the setting
-	TypeForms forms;	// spec 093 T8: geometry_as := as given, else the ATTACH's option
+	int8_t strict_layout = -1;	// spec 097 D2: strict_layout := as given
+	std::string fuzzy;			// D11: fuzzy := as given, else the ATTACH's option; "" = the setting
+	TypeForms forms;			// spec 093 T8: geometry_as := as given, else the ATTACH's option
 	ChangeListing listing = ChangeListing::All;
 	const char *function = CHANGES_FUNCTION;  // ChangesFunction(listing)
 	TwoStates states;
@@ -78,6 +79,7 @@ struct TableChangesBindData : public TableFunctionData {
 		copy->table = table;
 		copy->start = start;
 		copy->end = end;
+		copy->strict_layout = strict_layout;
 		copy->fuzzy = fuzzy;
 		copy->forms = forms;
 		copy->listing = listing;
@@ -97,8 +99,8 @@ struct TableChangesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && schema == other.schema && table == other.table &&
-			   same(start, other.start) && same(end, other.end) && fuzzy == other.fuzzy && forms == other.forms &&
-			   listing == other.listing;
+			   same(start, other.start) && same(end, other.end) && strict_layout == other.strict_layout &&
+			   fuzzy == other.fuzzy && forms == other.forms && listing == other.listing;
 	}
 	//! Every EXECUTE binds again: the files are read at bind.
 	bool SupportStatementCache() const override {

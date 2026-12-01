@@ -1,0 +1,116 @@
+# name: test/sql/backup/mssql_backup_strict_layout.test
+# description: Spec 097 D1 / D2: a compressed backup's container passes are found by resync by default; strict_layout
+#              (the call's strict_layout :=, the ATTACH option, the setting mssql_backup_strict_layout) walks the
+#              chain instead (DQ-41). Both read the same rows from every container form: MS_XPRESS, ZSTD, a stripe,
+#              blocks of 4 / 16 / 64 KB, a differential over its full. No SQL Server.
+# group: [sql]
+
+require mssql
+
+# The same rows under both layouts, each file once per layout (the opened-file cache keys the two apart). Both
+# named, so the lane that makes strict the default (MSSQL_TEST_BACKUP_STRICT_LAYOUT=1) compares them too.
+foreach file full_xpress full_zstd
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/${file}.bak', 'dbo', 'events', strict_layout := false) t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/${file}.bak', 'dbo', 'events', strict_layout := true) t);
+----
+true
+
+endloop
+
+foreach file bs_full_4k bs_full_16k bs_full_64k bs_zstd_64k
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/${file}.bak', 'dbo', 'lobs', strict_layout := false) t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/${file}.bak', 'dbo', 'lobs', strict_layout := true) t);
+----
+true
+
+endloop
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan(['test/data/backup/stripe_zstd_1.bak', 'test/data/backup/stripe_zstd_2.bak'], 'dbo', 'events', strict_layout := false) t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan(['test/data/backup/stripe_zstd_1.bak', 'test/data/backup/stripe_zstd_2.bak'], 'dbo', 'events', strict_layout := true) t);
+----
+true
+
+# A differential over its full follows the full's layout.
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'heap', diff := 'test/data/backup/blocksize/bs_diff_64k.bak', strict_layout := false) t)
+	= (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'heap', diff := 'test/data/backup/blocksize/bs_diff_64k.bak', strict_layout := true) t);
+----
+true
+
+# The listings and the change functions take it too.
+query I
+SELECT count(*) > 0 FROM mssql_backup_tables('test/data/backup/full_xpress.bak', strict_layout := true);
+----
+true
+
+query I
+SELECT count(*) >= 0 FROM mssql_backup_schema_changes('test/data/backup/blocksize/bs_full_4k.bak', diff := 'test/data/backup/blocksize/bs_diff_64k.bak', strict_layout := true);
+----
+true
+
+# The setting, and the call over it.
+statement ok
+SET mssql_backup_strict_layout = true;
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_scan('test/data/backup/full_zstd.bak', 'dbo', 'events', strict_layout := false);
+----
+true
+
+statement ok
+RESET mssql_backup_strict_layout;
+
+# An ATTACH's option; a call naming the attached backup asks for no other layout.
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS bk_strict (TYPE mssql_backup, strict_layout true);
+
+query I
+SELECT count(*) > 0 FROM bk_strict.dbo.events;
+----
+true
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_tables('bk_strict', strict_layout := true);
+----
+true
+
+statement error
+SELECT count(*) FROM mssql_backup_tables('bk_strict', strict_layout := false);
+----
+bk_strict is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+# The change listing over the attached name, likewise (review of 097 PR 1).
+statement error
+SELECT count(*) FROM mssql_backup_schema_changes('bk_strict', strict_layout := false);
+----
+bk_strict is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('bk_strict', 'dbo', 'events', strict_layout := false);
+----
+bk_strict is an attached backup read with strict_layout true: give strict_layout to its ATTACH
+
+query I
+SELECT count(*) >= 0 FROM mssql_backup_table_changes('bk_strict', 'dbo', 'events', strict_layout := true);
+----
+true
+
+statement ok
+DETACH bk_strict;
+
+# A string, as the other boolean ATTACH options take one (issue #325).
+statement ok
+ATTACH 'test/data/backup/full_zstd.bak' AS bk_strict_s (TYPE mssql_backup, strict_layout 'false');
+
+query I
+SELECT count(*) > 0 FROM bk_strict_s.dbo.events;
+----
+true
+
+statement ok
+DETACH bk_strict_s;
