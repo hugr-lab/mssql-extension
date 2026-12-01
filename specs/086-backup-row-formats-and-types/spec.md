@@ -414,10 +414,21 @@ the first fixture's: the review of #626 added 46 rows (4 in `types_sparse`, 40 i
 review fix regenerated it once more on 2025: 13 tables, 0 failures against RESTORE (commit `cad9e6e2`). The row
 counts of the two later runs were not recorded.
 
-**PR 4 — `xml`**
+**PR 4 — `xml`** (built 2026-11-30: `src/codec/xml/binxml`, the Xml kernel; fixture `test/backup/gen/xml.sql`)
 
-13. MS-BINXML reader and text renderer, typed values — 5 d
-14. `fuzz_backup_binxml`; fixtures — 1 d
+13. MS-BINXML reader and text renderer, typed values — 5 d. **Done.** [MS-BINXML] 9.0 for the grammar; the
+    server's text measured on SQL Server 2022 against `CAST(x AS nvarchar(max))` of the restored fixture, every
+    value equal (6516, a differential's too). Measured: an untyped column stores every value as text
+    (`SQL-NVARCHAR`), whatever made it (FOR XML … TYPE over every SQL type, `sql:variable` / `sql:column`,
+    `.modify()`, `xs:` constructors); a typed one stores `XSD-DECIMAL` (every integer and decimal type), `SQL-FLOAT`
+    / `SQL-REAL`, `XSD-BOOLEAN`, `XSD-BASE64` / `XSD-BINHEX` and version 2's dates (`0x7A`-`0x7F`, the time stored
+    in UTC: a date with an offset keeps it, [MS-BINXML] 2.4.3 notwithstanding). Forms: `<a/>`; text escapes
+    `&amp; &lt; &gt; &#x0D;`, attribute escapes also `&quot; &#x09; &#x0A;`; a whitespace-only text node's last
+    character a reference; a PI written `<?t data?>` even with no data; a double / float as XQuery casts it
+    (between 1e-6 and 1e6 a decimal of 15 / 7 digits, else `m.mE±x`, `0.0E0`), the range decided on the value
+    rounded to those digits; an empty string leaves its element empty, an empty base64 does not. Every other
+    token of the grammar (the SQL-typed ones, DOCTYPE) is refused as a form not seen: NULL with a WARNING.
+14. `fuzz_backup_binxml`; fixtures — 1 d. **Done** as `fuzz_binxml` (DuckDB-free), `test/data/backup/xml`.
 
 **PR 5 — spatial** (moved to spec 093 T5 / T8, 2026-11-13)
 

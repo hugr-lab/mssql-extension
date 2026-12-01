@@ -57,6 +57,8 @@ struct TypeFormOptions {
 
 //! Whether `c` is of SQL Server 2025's json type (spec 086 PR 6), read by backup_json's decoder.
 bool IsJsonColumn(const CatalogColumn &c);
+//! Spec 086 PR 4: an xml column (typed or untyped: its stored MS-BINXML form is rendered alike).
+bool IsXmlColumn(const CatalogColumn &c);
 //! A `json_as` the call or the ATTACH gives (not NULL): 'json' or 'variant', any case, trimmed; returned as
 //! given. Refused otherwise, naming `source`.
 std::string JsonAsGiven(const std::string &value, const char *source);

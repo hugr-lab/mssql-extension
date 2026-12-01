@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json"; json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml"; json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -80,7 +80,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -466,6 +466,13 @@ for fixture in ${FIXTURES}; do
 		run_sql datetime2_changes.sql
 		sets+=("datetime2_full|datetime2_full.bak" "datetime2_diff|datetime2_diff.bak")
 		overlays+=("datetime2_over|datetime2_full|datetime2_diff")
+		;;
+	xml)
+		# xml in a backup (spec 086 PR 4, MS-BINXML), compressed; then xml_changes.sql's changes and differential.
+		golden bak_xml xml_full
+		run_sql xml_changes.sql
+		sets+=("xml_full|xml_full.bak" "xml_diff|xml_diff.bak")
+		overlays+=("xml_over|xml_full|xml_diff")
 		;;
 	json)
 		# SQL Server 2025's json type (spec 086 PR 6, E9 / E9b), compressed; then json_changes.sql's changes and

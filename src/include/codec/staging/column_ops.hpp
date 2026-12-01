@@ -135,12 +135,15 @@ enum class FinalizeKernel : uint8_t {
 	Vector,
 	//! Spec 086 PR 6: a json column in its stored binary form (a backup's) into
 	//! JSON or VARIANT (`src/codec/json/json_codec.cpp`).
-	Json
+	Json,
+	//! Spec 086 PR 4: an xml column in its stored MS-BINXML form (a backup's) into
+	//! a VARCHAR of the server's text (`src/codec/xml/xml_codec.cpp`).
+	Xml
 };
 
 //! Number of FinalizeKernel values, for counter arrays.
-static const uint8_t FINALIZE_KERNEL_COUNT = 14;
-static_assert(FINALIZE_KERNEL_COUNT == static_cast<uint8_t>(FinalizeKernel::Json) + 1,
+static const uint8_t FINALIZE_KERNEL_COUNT = 15;
+static_assert(FINALIZE_KERNEL_COUNT == static_cast<uint8_t>(FinalizeKernel::Xml) + 1,
 			  "a new kernel must not index past the counter arrays");
 
 //! Short lowercase name, for the debug counters.

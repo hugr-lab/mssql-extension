@@ -308,7 +308,8 @@ void FinalizeStagedColumn(FinalizeKernel kernel, const ColumnStaging &st, idx_t 
 						  Vector &out, variant::VariantColumnNotes *variant_notes,
 						  spatial::SpatialColumnNotes *spatial_notes,
 						  hierarchyid::HierarchyIdColumnNotes *hierarchyid_notes,
-						  sql_vector::VectorColumnNotes *vector_notes, json::JsonColumnNotes *json_notes) {
+						  sql_vector::VectorColumnNotes *vector_notes, json::JsonColumnNotes *json_notes,
+						  xml::XmlColumnNotes *xml_notes) {
 	switch (kernel) {
 	case FinalizeKernel::None:
 		break;
@@ -344,6 +345,9 @@ void FinalizeStagedColumn(FinalizeKernel kernel, const ColumnStaging &st, idx_t 
 		break;
 	case FinalizeKernel::Json:
 		json::DecodeChunkFromStaging(st, count, meta, out, json_notes);
+		break;
+	case FinalizeKernel::Xml:
+		xml::DecodeChunkFromStaging(st, count, meta, out, xml_notes);
 		break;
 	case FinalizeKernel::HierarchyId:
 		hierarchyid::DecodeChunkFromStaging(st, count, meta, out, hierarchyid_notes);
@@ -812,9 +816,10 @@ bool RowStager::TryEmitConstant(idx_t c, const ColumnStaging &st, const tds::Col
 	}
 	Vector &out = *targets_[c];
 	if (ops_[c].kernel == FinalizeKernel::Variant || ops_[c].kernel == FinalizeKernel::Vector ||
-		ops_[c].kernel == FinalizeKernel::Json) {
+		ops_[c].kernel == FinalizeKernel::Json || ops_[c].kernel == FinalizeKernel::Xml) {
 		// A VARIANT vector is lists and a blob, a FLOAT[n] an array: their kernels build them whole, NULLs
-		// included (spec 093 T1, T3); a json column's kernel builds a JSON or a VARIANT (spec 086 PR 6).
+		// included (spec 093 T1, T3); a json column's kernel builds a JSON or a VARIANT (spec 086 PR 6), an xml
+		// column's renders each value and counts the malformed ones (spec 086 PR 4).
 		return false;
 	}
 
@@ -915,6 +920,7 @@ void RowStager::DecodeFirstValue(idx_t c, const ColumnStaging &st, const tds::Co
 	case FinalizeKernel::Variant:  // never constant (TryEmitConstant)
 	case FinalizeKernel::Vector:
 	case FinalizeKernel::Json:
+	case FinalizeKernel::Xml:
 	case FinalizeKernel::None:
 	case FinalizeKernel::Text:
 		break;

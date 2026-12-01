@@ -47,5 +47,8 @@ OUT="${HERE}/encryption" VERSION="${VERSION}" FIXTURES=encryption_samples "${HER
 # SQL Server 2025's json type: the E9 corpora in every storage form, changed in place, a full and a differential
 # (spec 086 PR 6).
 OUT="${HERE}/json" VERSION="${VERSION}" FIXTURES=json "${HERE}/../../backup/gen/generate.sh"
+# xml in its stored MS-BINXML form: untyped and typed (a schema collection), every storage form, changed in place, a
+# full and a differential (spec 086 PR 4).
+OUT="${HERE}/xml" VERSION="${VERSION}" FIXTURES=xml "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

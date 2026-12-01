@@ -206,6 +206,10 @@ bool IsSupportedRetarget(const tds::ColumnMetadata &column, const LogicalType &t
 	if (column.json_disk_form) {
 		return target_type.id() == LogicalTypeId::VARCHAR || target_type.id() == LogicalTypeId::VARIANT;
 	}
+	// Spec 086 PR 4: an xml column's stored MS-BINXML form (a backup's) into VARCHAR, by the Xml kernel.
+	if (column.xml_disk_form) {
+		return target_type.id() == LogicalTypeId::VARCHAR;
+	}
 	switch (column.type_id) {
 	case tds::TDS_TYPE_DATETIME2:
 		// The kernel converts into the target's own unit, so every TIMESTAMP
@@ -254,6 +258,10 @@ FinalizeKernel BinaryArmKernel(const tds::ColumnMetadata &column, const LogicalT
 	// Spec 086 PR 6: a json column's stored binary form (a backup's) decoded into JSON or VARIANT.
 	if (column.json_disk_form) {
 		return FinalizeKernel::Json;
+	}
+	// Spec 086 PR 4: an xml column's stored MS-BINXML form (a backup's) rendered to the server's text.
+	if (column.xml_disk_form) {
+		return FinalizeKernel::Xml;
 	}
 	// Spec 093 T5: a geometry / geography UDT stages its bytes on the PLP binary
 	// arm and is decoded into WKB -- always into a GEOMETRY, into a BLOB unless
@@ -585,11 +593,20 @@ bool StageJsonDiskForm(const tds::ColumnMetadata &column, const LogicalType &tar
 	return ClaimVar(ops, AppendArm::PlpStageBinary);
 }
 
+//! An xml column in its stored MS-BINXML form (spec 086 PR 4, a backup's: ColumnMetadata::xml_disk_form), its
+//! assembled bytes staged for the Xml kernel, into VARCHAR.
+bool StageXmlDiskForm(const tds::ColumnMetadata &column, const LogicalType &target_type, ColumnOps &ops) {
+	if (!column.xml_disk_form || target_type.id() != LogicalTypeId::VARCHAR) {
+		return false;
+	}
+	return ClaimVar(ops, AppendArm::PlpStageBinary);
+}
+
 //! A column whose values vary in length.
 bool StageVariableWidth(const tds::ColumnMetadata &column, const LogicalType &target_type, ColumnOps &ops) {
-	return StageJsonDiskForm(column, target_type, ops) || StageVariant(column, target_type, ops) ||
-		   StageClr(column, target_type, ops) || StageLegacyLob(column, ops) || StageUtf16(column, ops) ||
-		   StageBytes(column, ops);
+	return StageJsonDiskForm(column, target_type, ops) || StageXmlDiskForm(column, target_type, ops) ||
+		   StageVariant(column, target_type, ops) || StageClr(column, target_type, ops) ||
+		   StageLegacyLob(column, ops) || StageUtf16(column, ops) || StageBytes(column, ops);
 }
 
 //! The arm/kind/stride half of the resolution; ResolveColumnOps adds the kernel.
@@ -642,6 +659,8 @@ const char *FinalizeKernelName(FinalizeKernel kernel) {
 		return "vector";
 	case FinalizeKernel::Json:
 		return "json";
+	case FinalizeKernel::Xml:
+		return "xml";
 	}
 	return "?";
 }
