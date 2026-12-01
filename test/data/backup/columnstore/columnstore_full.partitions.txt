@@ -10,3 +10,6 @@ dbo|cs_enc_wide|1|PRIMARY|3000|COLUMNSTORE
 dbo|cs_enc_wide_rows|1|PRIMARY|3000|NONE
 dbo|cs_part|1|PRIMARY|990|COLUMNSTORE
 dbo|cs_part|2|PRIMARY|992|COLUMNSTORE
+dbo|cs_str|1|PRIMARY|3000|COLUMNSTORE
+dbo|cs_str_local|1|PRIMARY|3000|COLUMNSTORE
+dbo|cs_str_rows|1|PRIMARY|3000|NONE

@@ -465,7 +465,34 @@ Costs follow E5§7, without its NCCI share.
    types never 4) --, and each encoding 2 chunk again as a dictionary vector equals the flat values. A dictionary's
    D8 notes (`DictionaryColumn::TypeNotes`) count its entries, not the rows that use them.
 4. Dictionaries: string plain and Huffman (blob types 1 / 2), length prefix, `(max)` prefix, off-row values,
-   encoding 3's dictionary vectors through the string kernels (task 3's `DictionaryColumn`) — 5 d
+   encoding 3's dictionary vectors through the string kernels (task 3's `DictionaryColumn`) — 5 d. **Built**
+   (2026-12-01): `columnstore/cs_dictionary` (DuckDB-free) -- `StringDictionary` decodes every entry, plain pages and
+   Huffman ones (a canonical code from the 4-bit lengths, refused unless its Kraft sum is exactly 1 -- or one symbol
+   alone, deflate's one-code case --, decoded by length with no 2^max table: O(256) a page, so a dictionary of many
+   pages costs what its bytes do; the bit stream as 16-bit little-endian words, most significant bit first, bounded
+   by the page's bit count; blob type 1's characters given the page's high byte), each count and length bounded by
+   its page before it is read; `ParseMaxEntry` a
+   (max) / json entry's two forms; `StringSlots` encoding 3's ids. An entry is the value as a row stores it, so the
+   string kernels convert it: `DictionaryColumn` now takes any `DictionaryEntries` -- task 3's `ValueEntries`,
+   `StringEntries` (a (max) entry inline, or off row through `ReadOffRowEntry`, `cs_container`: the LOB tree at the
+   pointer, at most 2^31 - 1 bytes, its content the blob container -- taken as the value as it is only when it is
+   none and already the value's length, E5's reading) -- with an empty slot (id 3) beside the NULL one, staged
+   through `RecordStager::StageColumnBytes` (the columnar input for values of their own lengths; a value no value of
+   the column is, a FormatError) in pieces under the codec's payload budget: the entries' source stops at the
+   budget before it reads a value off row. The dictionary's memory is DuckDB's to account in task 7 (the unit's
+   reservation, D4). Found building it:
+   - REBUILD gave the (max) columns a primary AND a secondary dictionary (2022): the secondary's own ids start over
+     past the primary's last, entry k at `last_id + 4 + k` (as E5's decoder and its 10 MB dictionary had it);
+   - an UPDATE after compression leaves the old versions in their rowgroup under the delete bitmap (task 6), so the
+     fixture's tuple-mover table is filled from the updated rows.
+   Fixture: `cs_str` (REBUILD: primary dictionaries) and `cs_str_local` (the tuple mover: a rowgroup's own) of every
+   string, binary and uniqueidentifier form -- a code page's varchar, nvarchar, char / nchar, UTF-8, Cyrillic_General,
+   the empty string, case and trailing-space variants, binary / varbinary, (max) inline and off row -- beside
+   `cs_str_rows`; 2.5 MB. `test_backup_cs_strings`: every row of both, read a chunk at a time as dictionary vectors,
+   equals the heap's (23 plain, 2 Huffman blob type 1, 16 blob type 2 pages; 22 secondaries, 3 beside a primary;
+   16 values off row; 1,364 empty strings). `test_backup_cs_dictionary`: ten of E5's dictionaries (`blobs/dictionaries`,
+   2025) decode to the entries E5's decoder gives, and the refusals. `fuzz_backup_cs_dictionary` (seeds: E5's and the
+   fixture's dictionaries): 256 k inputs under ASan + UBSan, nothing found.
 5. VLD (encoding 5) — 3 d
 6. Row assembly: states, delete bitmap, delta stores, partitions — 4 d
 7. Scan integration: rowgroup units, projection, locators; measure rowgroup elimination with filter

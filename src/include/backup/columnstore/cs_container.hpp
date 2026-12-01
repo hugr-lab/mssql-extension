@@ -42,6 +42,13 @@ std::string ReadBlob(const PageStore &store, uint64_t lob_unit, const std::strin
 //! `max_bytes`, or a frame whose bytes do not decode to exactly its size.
 std::string UnwrapBlob(const uint8_t *data, size_t size, uint64_t max_bytes, const std::string &what);
 
+//! A (max) / json value a dictionary or encoding 5 stores off row (spec 088 task 4, E5§3.5): the LOB tree at
+//! `pointer` (data_ptr's 16-byte form) in `lob_unit`, `length` bytes once its content -- the blob container -- is
+//! unwrapped (a content already `length` bytes long is the value as it is, E5's reading). A FormatError naming
+//! `what` for a tree past the container's bound or a value of another length.
+std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
+							const std::string &what);
+
 }  // namespace columnstore
 }  // namespace backup
 }  // namespace mssql

@@ -46,7 +46,8 @@
 # committed under test/data/backup/vector);
 # columnstore.sql, clustered columnstore tables (spec 088: OPEN / COMPRESSED / TOMBSTONE rowgroups, a delete bitmap, a
 # dropped column, a (max) column, COLUMNSTORE_ARCHIVE, two partitions, every non-string type under encodings 1 / 2 / 4
-# beside its rows as a heap (cs_enc_*, spec 088 task 3); columnstore_full, compressed, with the server's
+# beside its rows as a heap (cs_enc_*, spec 088 task 3), every string form under encoding 3 (cs_str, cs_str_local,
+# beside cs_str_rows, task 4); columnstore_full, compressed, with the server's
 # rowgroups, segments and dictionaries from columnstore_golden.sql; 2022 on (GENERATE_SERIES); not run by default;
 # committed under test/data/backup/columnstore);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this

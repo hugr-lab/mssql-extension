@@ -185,6 +185,62 @@ SELECT * INTO dbo.cs_enc_dense_rows FROM dbo.cs_enc_dense;
 SELECT * INTO dbo.cs_enc_few_rows FROM dbo.cs_enc_few;
 SELECT * INTO dbo.cs_enc_wide_rows FROM dbo.cs_enc_wide;
 GO
+-- 5. Strings under encoding 3 (task 4): every string, binary and uniqueidentifier form a CCI takes -- a code page's
+-- varchar, nvarchar, char / nchar padded, UTF-8, Cyrillic_General's code page, the empty string (id 3), case and
+-- trailing-space variants, binary(n) / varbinary, (max) inline and off row (past 8,000 bytes) --, NULL on every
+-- 11th row. cs_str by REBUILD: global primary dictionaries, the (max) columns a primary AND a secondary (measured on
+-- 2022); cs_str_local the same rows through the tuple mover: its rowgroup's own (secondary) dictionaries. Their rows
+-- as a heap, cs_str_rows: what both must equal (test_backup_cs_strings).
+CREATE TABLE dbo.cs_str (id int NOT NULL,
+	c_few varchar(20) NULL, c_many varchar(40) NULL, c_nfew nvarchar(30) NULL, c_nmany nvarchar(60) NULL,
+	c_long varchar(3000) NULL, c_nlong nvarchar(2000) NULL, c_char char(10) NULL, c_nchar nchar(6) NULL,
+	c_utf8 varchar(40) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL, c_empty varchar(20) NULL,
+	c_case varchar(10) NULL, c_trail varchar(10) NULL, c_cp1251 varchar(20) COLLATE Cyrillic_General_CI_AS NULL,
+	c_bin binary(6) NULL, c_vbin varbinary(20) NULL, c_guid uniqueidentifier NULL,
+	c_vmax varchar(max) NULL, c_nvmax nvarchar(max) NULL, c_bmax varbinary(max) NULL,
+	INDEX cci CLUSTERED COLUMNSTORE);
+GO
+INSERT INTO dbo.cs_str
+SELECT i,
+	'cat_' + CHAR(65 + i % 7),
+	'v' + CAST(i AS varchar(10)) + '_' + CAST(i * 31 % 1000 AS varchar(10)),
+	N'Привет_' + NCHAR(0x0410 + i % 5),
+	N'ключ_' + CAST(i AS nvarchar(10)) + N'_€',
+	REPLICATE(CAST(CHAR(65 + i % 26) AS varchar(max)), 10 + i % 60) + CAST(i % 500 AS varchar(10)),
+	REPLICATE(CAST(NCHAR(0x3042 + i % 50) AS nvarchar(max)), 20 + i % 40),
+	'ch' + CAST(i % 50 AS varchar(10)),
+	NCHAR(0x0430 + i % 32) + N'я',
+	N'Grüße €' + CAST(i % 100 AS nvarchar(10)),
+	CASE i % 4 WHEN 1 THEN '' ELSE 'n' + CAST(i % 13 AS varchar(10)) END,
+	CHOOSE(i % 4 + 1, 'abc', 'ABC', 'Abc', 'abC'),
+	CHOOSE(i % 3 + 1, 'a', 'a ', 'a  '),
+	CHOOSE(i % 3 + 1, N'Привет', N'мир', N'abc'),
+	CAST(i % 40 AS binary(6)),
+	CAST(CAST(i % 60 AS varchar(10)) + 'b' AS varbinary(20)),
+	CAST(HASHBYTES('MD5', CAST(i % 30 AS varchar(10))) AS uniqueidentifier),
+	CASE WHEN i % 1000 = 0 THEN REPLICATE(CAST('L' AS varchar(max)), 9000) + CAST(i AS varchar(10))
+		ELSE 'short_' + CAST(i % 300 AS varchar(10)) END,
+	CASE WHEN i % 997 = 0 THEN REPLICATE(CAST(N'Ж' AS nvarchar(max)), 5000) ELSE N'nv_' + CAST(i % 77 AS nvarchar(10)) END,
+	CASE WHEN i % 1500 = 0 THEN CAST(REPLICATE(CAST('B' AS varchar(max)), 9500) AS varbinary(max))
+		ELSE CAST('bm' + CAST(i % 40 AS varchar(10)) AS varbinary(max)) END
+FROM (SELECT value AS i FROM GENERATE_SERIES(1, 3000)) n
+OPTION (MAXDOP 1);
+GO
+DECLARE @set nvarchar(max) = (SELECT STRING_AGG(QUOTENAME(name) + N' = NULL', N', ') FROM sys.columns
+	WHERE object_id = OBJECT_ID(N'dbo.cs_str') AND name <> 'id');
+EXEC (N'UPDATE dbo.cs_str SET ' + @set + N' WHERE id % 11 = 0 OPTION (MAXDOP 1);');
+GO
+ALTER INDEX cci ON dbo.cs_str REBUILD WITH (MAXDOP = 1);
+GO
+-- The rows as they now are (no deleted version left in a rowgroup: the delete bitmap is task 6's).
+SELECT TOP (0) * INTO dbo.cs_str_local FROM dbo.cs_str;
+CREATE CLUSTERED COLUMNSTORE INDEX cci ON dbo.cs_str_local;
+GO
+INSERT INTO dbo.cs_str_local SELECT * FROM dbo.cs_str OPTION (MAXDOP 1);
+GO
+ALTER INDEX cci ON dbo.cs_str_local REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+SELECT * INTO dbo.cs_str_rows FROM dbo.cs_str;
+GO
 CHECKPOINT;
 GO
 -- Compressed: committed under test/data/backup/columnstore, it stays small; columnstore_golden.sql lists the

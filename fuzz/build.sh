@@ -157,7 +157,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -220,6 +220,11 @@ if want backup_cs_segment; then
 	# Spec 088 task 2: a columnstore segment's RLE and bit-pack kernels (DuckDB-free).
 	CS_SEGMENT_OBJS="$(compile_objs backup_cs_segment "${REPO}/src/backup/columnstore/cs_segment.cpp" "${REPO}/src/backup/backup_bytes.cpp")"
 	build_harness fuzz_backup_cs_segment fuzz_backup_cs_segment.cc ${CS_SEGMENT_OBJS}
+fi
+if want backup_cs_dictionary; then
+	# Spec 088 task 4: a columnstore's string dictionaries -- plain and Huffman pages (DuckDB-free).
+	CS_DICTIONARY_OBJS="$(compile_objs backup_cs_dictionary "${REPO}/src/backup/columnstore/cs_dictionary.cpp" "${REPO}/src/backup/backup_bytes.cpp")"
+	build_harness fuzz_backup_cs_dictionary fuzz_backup_cs_dictionary.cc ${CS_DICTIONARY_OBJS}
 fi
 # 5b''. A geometry / geography value's MS-SSCLRT bytes as ISO WKB (spec 093 T5, D6): one source,
 #       DuckDB-free. Not a default target either; the weekly run fuzzes it through
@@ -473,7 +478,7 @@ fi
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
 	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci \
-	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
+	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue
 	if [[ -d "${HERE}/corpus/${t}" ]]; then

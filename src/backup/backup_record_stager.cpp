@@ -869,6 +869,51 @@ void RecordStager::StageColumn(size_t column, const uint8_t *values, const bool 
 	column_staged_[column] = count;
 }
 
+void RecordStager::StageColumnBytes(size_t column, const uint8_t *const *data, const uint32_t *sizes, const bool *nulls,
+									idx_t count) {
+	if (!begun_ || column >= columns_.size() || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::StageColumnBytes on a chunk that is %s",
+								!begun_						? "not begun"
+								: column >= columns_.size() ? "of fewer columns"
+															: "full");
+	}
+	column_staged_.resize(columns_.size(), 0);
+	if (column_staged_[column] != 0) {
+		throw InternalException("backup: RecordStager::StageColumnBytes: %s staged twice", columns_[column].name);
+	}
+	if (arena_.Column(column).count != count_) {
+		throw InternalException(
+			"backup: RecordStager::StageColumnBytes: %s holds %d rows of a chunk of %d (spoiled by "
+			"an error)",
+			columns_[column].name, static_cast<int>(arena_.Column(column).count), static_cast<int>(count_));
+	}
+	Column &c = columns_[column];
+	const uint32_t width = StageWidth(column);
+	spoiled_ = true;
+	ColumnStaging &st = arena_.Column(column);
+	ValueRef v;
+	v.state = ValueState::Default;	// a value of its own (the Bit arm reads its byte, not a record's bit)
+	for (idx_t k = 0; k < count; k++) {
+		if (nulls[k]) {
+			st.AppendNull();
+			continue;
+		}
+		// From the file, not the caller: a value no value of the column is is the file's error, named.
+		if (width != 0 && sizes[k] != width) {
+			throw FormatError("backup: " + c.name + " is " + std::to_string(width) + " bytes wide, a value " +
+							  std::to_string(sizes[k]));
+		}
+		if (sizes[k] > codec::staging::MAX_STAGING_PAYLOAD_BYTES) {
+			throw FormatError("backup: " + c.name + " holds a value of " + std::to_string(sizes[k]) +
+							  " bytes, past the most a staging holds");
+		}
+		v.data = data[k];
+		v.size = sizes[k];
+		AppendValue(c, st, v);
+	}
+	column_staged_[column] = count;
+}
+
 void RecordStager::CommitColumns(idx_t count) {
 	if (!begun_ || count_ + count > STANDARD_VECTOR_SIZE) {
 		throw InternalException("backup: RecordStager::CommitColumns on a chunk that is %s",

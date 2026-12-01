@@ -166,6 +166,13 @@ public:
 	//! A bit is a byte, 0 or 1. A variable-width column (strings, binaries:
 	//! tasks 4-5) is not staged this way yet: an InternalException.
 	void StageColumn(size_t column, const uint8_t *values, const bool *nulls, idx_t count);
+	//! StageColumn for values of their own lengths (task 4: strings, binaries, a dictionary's entries): value k is
+	//! the `sizes[k]` bytes at `data[k]` in its record form. A value read from the file that is no value of the
+	//! column -- a fixed-width column's not StageWidth(column) bytes, a UTF-16 one's of an odd count, one past what a
+	//! staging holds (codec::staging::MAX_STAGING_PAYLOAD_BYTES) -- is a FormatError naming the column. The caller
+	//! keeps a round under the codec's per-chunk payload budget (DictionaryColumn cuts its pieces by bytes).
+	void StageColumnBytes(size_t column, const uint8_t *const *data, const uint32_t *sizes, const bool *nulls,
+						  idx_t count);
 	//! The bytes of a value of `column` StageColumn reads (a fixed-width column's record form); 0 for a variable one.
 	uint32_t StageWidth(size_t column) const;
 	//! The `count` values StageColumn gave every column become the chunk's next rows.

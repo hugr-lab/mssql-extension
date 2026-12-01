@@ -1,4 +1,4 @@
 LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
 -----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
-bak_columnstore|/var/opt/mssql/data/bak_columnstore.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|AB11C065-4519-4254-BAEF-96B9AFBC1892|0|0|8585216|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
-bak_columnstore_log|/var/opt/mssql/data/bak_columnstore_log.ldf|L|NULL|75497472|2199023255552|2|0|0|09ED1D64-CB1F-40E2-B4B5-1E9D405F3BD9|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_columnstore|/var/opt/mssql/data/bak_columnstore.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|7A42915B-E815-41C8-BDFA-58B2E856EADC|0|0|11862016|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_columnstore_log|/var/opt/mssql/data/bak_columnstore_log.ldf|L|NULL|75497472|2199023255552|2|0|0|6420856C-9746-4CBC-B89F-7953DA9CE394|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

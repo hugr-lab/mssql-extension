@@ -12,3 +12,5 @@ cs_part|1|0|3|999
 cs_part|1|1|1|1
 cs_part|2|0|3|1001
 cs_part|2|1|1|1
+cs_str|1|0|3|3000
+cs_str_local|1|0|3|3000

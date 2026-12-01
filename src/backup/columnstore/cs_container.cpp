@@ -92,6 +92,53 @@ std::string UnwrapBlob(const uint8_t *data, size_t size, uint64_t max_bytes, con
 	return out;
 }
 
+std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
+							const std::string &what) {
+	// A LOB value's most (2^31 - 1, the rowstore's MAX_OFF_ROW_BYTES): a longer claim is no value's.
+	if (length > 0x7FFFFFFFu) {
+		throw FormatError("backup: " + what + " claims " + std::to_string(length) + " bytes, past a LOB's 2^31 - 1");
+	}
+	const OffRowPointer root =
+		ParseOffRowPointer(reinterpret_cast<const uint8_t *>(pointer.data()), pointer.size(), what);
+	if (root.form != OffRowForm::RootPointer) {
+		throw FormatError("backup: " + what + "'s pointer is not a 16-byte root pointer");
+	}
+	// The container's most: its first word, a frame header a 64 KB frame, the value stored as it is.
+	const uint64_t bound = 4 + 8 * (static_cast<uint64_t>(length) / CONTAINER_FRAME_MAX + 1) + length;
+	const std::string name = "a LOB fragment of " + what;
+	BlobSink sink(static_cast<size_t>(std::min<uint64_t>(bound, 1 << 20)));
+	LobUnits units;
+	units.lob = lob_unit;
+	WalkLob([&](const PagePointer &at, Page &out) { store.ReadLive(at.file, at.page, out, name.c_str()); }, root, units,
+			LobWalk::Assemble, bound, what, sink);
+	// The content is the blob container (E5§3.5): a first word 0 and frames that unwrap to exactly `length`. Only
+	// content that is not one, already `length` bytes, is the value as it is (E5's reading) -- tried second, so a
+	// container whose frames happen to total `length` bytes is never taken for the value.
+	const uint8_t *content = reinterpret_cast<const uint8_t *>(sink.out.data());
+	const bool raw_length = sink.out.size() == length;
+	if (sink.out.size() >= 4 && content[0] == 0 && content[1] == 0 && content[2] == 0 && content[3] == 0) {
+		std::string value;
+		std::string error;
+		try {
+			value = UnwrapBlob(content, sink.out.size(), length, what);
+		} catch (FormatError &e) {
+			error = e.what();
+		}
+		if (error.empty() && value.size() == length) {
+			return value;
+		}
+		if (!raw_length) {
+			throw FormatError(error.empty() ? "backup: " + what + " is " + std::to_string(value.size()) +
+												  " bytes, its pointer says " + std::to_string(length)
+											: error);
+		}
+	} else if (!raw_length) {
+		throw FormatError("backup: " + what + " is " + std::to_string(sink.out.size()) +
+						  " bytes and no blob container, its pointer says " + std::to_string(length));
+	}
+	return std::move(sink.out);
+}
+
 }  // namespace columnstore
 }  // namespace backup
 }  // namespace mssql
