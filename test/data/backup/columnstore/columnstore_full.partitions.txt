@@ -1,0 +1,6 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|cs_arch|1|PRIMARY|2500|COLUMNSTORE_ARCHIVE
+dbo|cs_basic|1|PRIMARY|6006|COLUMNSTORE
+dbo|cs_part|1|PRIMARY|990|COLUMNSTORE
+dbo|cs_part|2|PRIMARY|992|COLUMNSTORE

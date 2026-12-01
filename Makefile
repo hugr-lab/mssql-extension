@@ -689,6 +689,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_bytes.cpp \
     test/cpp/backup/test_backup_cache.cpp \
     test/cpp/backup/test_backup_catalog_model.cpp \
+    test/cpp/backup/test_backup_columnstore.cpp \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
     test/cpp/backup/test_backup_container.cpp \
@@ -1559,6 +1560,7 @@ test-backup-golden:
 	@if [ ! -x build/release/duckdb ]; then echo "test-backup-golden: run 'make' first." >&2; exit 1; fi
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --expect-major 17 $(PROJ_DIR)test/data/backup
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/switch_in
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/columnstore
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/lob_changes
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/open_tail
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/history_break

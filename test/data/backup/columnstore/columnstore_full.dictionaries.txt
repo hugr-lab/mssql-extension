@@ -1,0 +1,10 @@
+table_name|partition_number|column_name|dictionary_id|version|type|last_id|entry_count|on_disk_size
+----------|----------------|-----------|-------------|-------|----|-------|-----------|------------
+cs_arch|1|s|0|-2147483647|3|44|41|475
+cs_basic|1|code|2|1|3|29|26|446
+cs_basic|1|flag|2|1|1|4|2|64
+cs_basic|1|name|2|1|3|100|97|1370
+cs_basic|1|note|2|-2147483647|3|2998|2995|12783
+cs_basic|1|uname|2|1|3|92|89|1428
+cs_part|1|s|0|1|3|26|23|374
+cs_part|2|s|0|1|3|26|23|374

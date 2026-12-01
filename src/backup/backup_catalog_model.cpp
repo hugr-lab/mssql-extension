@@ -1,12 +1,15 @@
 #include "backup/backup_catalog_model.hpp"
 
 #include "backup/backup_lob.hpp"
+#include "backup/backup_page.hpp"
 #include "backup/backup_sql_variant.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
 #include "tds/tds_types.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_map>
 
@@ -425,7 +428,7 @@ void DecideDecodable(const BootstrapTables &tables, const AddedDefaults &default
 		return;
 	}
 	if (t.shape == TableShape::Columnstore) {
-		t.reason = "a clustered columnstore index is not read (spec 088)";
+		t.reason = "a clustered columnstore index's rows are not read yet (spec 088: its scan)";
 		return;
 	}
 	for (const auto &p : t.partitions) {
@@ -1103,6 +1106,8 @@ private:
 	std::string SchemaOf(const SysObject &o, std::string &reason) const;
 	CatalogColumn DescribeColumn(const SysObject &o, const SysColumn &c);
 	void AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary &summary) const;
+	//! A clustered columnstore's rowgroups onto its partitions (spec 088), the base tables read at the first.
+	void DescribeColumnstore(CatalogTable &t);
 	CatalogTable Describe(const SysObject &o, const std::string &schema_name, const std::string &schema_reason);
 	CatalogView DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const;
 
@@ -1121,6 +1126,9 @@ private:
 	std::string texts_pending_;
 	PartitionCatalog partition_catalog_;
 	AddedDefaults defaults_;
+	//! syscsrowgroups, read when the first columnstore is described; a failure kept (every columnstore says it).
+	std::unique_ptr<columnstore::ColumnstoreMetadata> columnstore_;
+	std::string columnstore_error_;
 };
 
 void ModelBuilder::ReadSchemas(const SystemTable &classes) {
@@ -1304,7 +1312,54 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 	t.shape = summary.columnstore ? TableShape::Columnstore : summary.heap ? TableShape::Heap : TableShape::Clustered;
 	DescribePartitioning(partition_catalog_, type_names_, summary.heap ? 0 : 1, check_, t);
 	DecideDecodable(tables_, defaults_, summary.rowset_of, t);
+	if (t.shape == TableShape::Columnstore) {
+		DescribeColumnstore(t);
+	}
 	return t;
+}
+
+void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
+	// The listing's, not the read's: a columnstore the metadata cannot describe keeps its partitions, its reason
+	// saying why it has no rowgroups. A page's own error (pending, changed, zero-copy) is the read's: thrown on.
+	try {
+		if (!columnstore_ && columnstore_error_.empty()) {
+			columnstore_.reset(
+				new columnstore::ColumnstoreMetadata(columnstore::ColumnstoreMetadata::Read(store_, tables_, false)));
+		}
+		if (columnstore_) {
+			const columnstore::ColumnstoreIndex index =
+				columnstore_->IndexOf(tables_, t.object_id, t.schema_name + "." + t.name);
+			for (auto &p : t.partitions) {
+				for (const auto &ip : index.partitions) {
+					if (ip.partition_number != p.partition_number) {
+						continue;
+					}
+					for (const auto &g : ip.rowgroups) {
+						CatalogRowgroup r;
+						r.id = g.id;
+						r.state = static_cast<uint8_t>(g.status & 0xFF);
+						r.rows = g.row_count;
+						p.rowgroups.push_back(r);
+					}
+				}
+			}
+			return;
+		}
+	} catch (PendingPageError &) {
+		throw;
+	} catch (FileChangedError &) {
+		throw;
+	} catch (ZeroCopyError &) {
+		throw;
+	} catch (FormatError &e) {
+		if (!columnstore_) {
+			columnstore_error_ = e.what();
+		} else {
+			t.reason += std::string(t.reason.empty() ? "" : "; ") + "its columnstore metadata: " + e.what();
+			return;
+		}
+	}
+	t.reason += std::string(t.reason.empty() ? "" : "; ") + "the columnstore metadata: " + columnstore_error_;
 }
 
 CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const {

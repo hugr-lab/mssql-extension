@@ -1,0 +1,327 @@
+// Spec 088 task 1: a clustered columnstore index's catalog (cs_catalog) and its blobs (cs_container), on
+// test/data/backup/columnstore (2022: OPEN, COMPRESSED and TOMBSTONE rowgroups, a delete bitmap, a dropped column,
+// a (max) column, COLUMNSTORE_ARCHIVE, two partitions). The rowgroups, segments and dictionaries the reader finds equal
+// the server's views right after the backup (columnstore_golden.sql); every blob reads to its on_disk_size, a wrapped
+// one unwraps, and a segment of encodings 1-4 then satisfies its header's size (invariant 1's first half: 48 +
+// 8(B + R + U)). E5's wrapped blobs unwrap to their raw bytes. No SQL Server.
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "backup/backup_boot.hpp"
+#include "backup/backup_bytes.hpp"
+#include "backup/backup_catalog_model.hpp"
+#include "backup/backup_function_common.hpp"
+#include "backup/backup_opened.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
+#include "backup/columnstore/cs_container.hpp"
+#include "duckdb.hpp"
+
+using namespace duckdb;
+using namespace duckdb::mssql::backup;
+using namespace duckdb::mssql::backup::columnstore;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const std::string &what) {
+	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
+	if (!ok) {
+		failures++;
+	}
+}
+
+std::string ErrorOf(const std::function<void()> &f) {
+	try {
+		f();
+	} catch (std::exception &e) {
+		return e.what();
+	}
+	return std::string();
+}
+
+const std::string DIR = "test/data/backup/columnstore/";
+
+std::string ReadFile(const std::string &path) {
+	std::ifstream in(path, std::ios::binary);
+	std::stringstream s;
+	s << in.rdbuf();
+	return s.str();
+}
+
+//! A golden file's rows (sqlcmd -s '|' -W): its header, the dashes and an informational line left out.
+std::vector<std::vector<std::string>> Golden(const std::string &name) {
+	std::vector<std::vector<std::string>> rows;
+	std::istringstream in(ReadFile(DIR + name));
+	std::string line;
+	bool header = true;
+	while (std::getline(in, line)) {
+		if (!line.empty() && line.back() == '\r') {
+			line.pop_back();
+		}
+		if (line.empty() || line.find('|') == std::string::npos || line.rfind("Warning", 0) == 0 || line[0] == '-') {
+			continue;
+		}
+		if (header) {
+			header = false;
+			continue;
+		}
+		std::vector<std::string> fields;
+		std::stringstream s(line);
+		std::string f;
+		while (std::getline(s, f, '|')) {
+			fields.push_back(f);
+		}
+		rows.push_back(fields);
+	}
+	return rows;
+}
+
+std::string Join(const std::vector<std::string> &fields) {
+	std::string out;
+	for (size_t i = 0; i < fields.size(); i++) {
+		out += (i ? "|" : "") + fields[i];
+	}
+	return out;
+}
+
+uint32_t U32(const std::string &b, size_t at) {
+	uint32_t v;
+	std::memcpy(&v, b.data() + at, 4);
+	return v;
+}
+
+}  // namespace
+
+int main() {
+	std::cout << "Columnstore catalog and blobs (spec 088 task 1)" << std::endl;
+	DuckDB db(nullptr);
+	Connection con(db);
+	auto &context = *con.context;
+
+	std::cout << "E5's wrapped blobs" << std::endl;
+	for (const char *name : {"cs_arch.1_c4_s0_e3.seg", "cs_arch.1_c4_d0.dict", "cs_str.1_c18_d0.dict"}) {
+		const std::string wrapped = ReadFile(DIR + "blobs/" + name);
+		const std::string raw = ReadFile(DIR + "blobs/" + name + ".raw");
+		std::string got;
+		const std::string error = ErrorOf([&]() {
+			got = UnwrapBlob(reinterpret_cast<const uint8_t *>(wrapped.data()), wrapped.size(), 1 << 26, name);
+		});
+		Check(error.empty() && got == raw,
+			  std::string(name) + ": unwrapped to its " + std::to_string(raw.size()) + " raw bytes " + error);
+	}
+
+	std::cout << "A container that is not one" << std::endl;
+	{
+		const std::string wrapped = ReadFile(DIR + "blobs/cs_arch.1_c4_s0_e3.seg");
+		auto unwrap = [](const std::string &b) {
+			return ErrorOf(
+				[&]() { UnwrapBlob(reinterpret_cast<const uint8_t *>(b.data()), b.size(), 1 << 26, "the test"); });
+		};
+		std::string bad = wrapped;
+		bad[0] = 1;
+		Check(unwrap(bad).find("first word is not 0") != std::string::npos, "a first word other than 0: refused");
+		Check(unwrap(wrapped.substr(0, 10)).find("inside a frame header") != std::string::npos,
+			  "cut inside a frame header: refused");
+		Check(unwrap(wrapped.substr(0, wrapped.size() - 1)).find("left") != std::string::npos,
+			  "a frame longer than the bytes left: refused");
+		bad = wrapped;
+		std::memset(&bad[4], 0, 4);
+		Check(unwrap(bad).find("frame of 0 bytes") != std::string::npos, "a frame of 0 bytes: refused");
+		bad = wrapped;
+		const uint32_t big = CONTAINER_FRAME_MAX + 1;
+		std::memcpy(&bad[4], &big, 4);
+		Check(!unwrap(bad).empty(), "a frame past 65,536 bytes: refused");
+		bad = wrapped;
+		bad[20] ^= 0x5A;
+		bad[40] ^= 0x5A;
+		Check(!unwrap(bad).empty(), "corrupt MS-XCA bytes: refused, not read");
+		std::string stored = std::string(4, '\0');
+		const uint32_t n = 5;
+		stored.append(reinterpret_cast<const char *>(&n), 4);
+		stored.append(reinterpret_cast<const char *>(&n), 4);
+		stored += "abcde";
+		std::string got;
+		const std::string error = ErrorOf(
+			[&]() { got = UnwrapBlob(reinterpret_cast<const uint8_t *>(stored.data()), stored.size(), 1 << 26, "t"); });
+		Check(error.empty() && got == "abcde", "a frame of compressed = uncompressed: taken as it is");
+		Check(ErrorOf([&]() {
+				  UnwrapBlob(reinterpret_cast<const uint8_t *>(wrapped.data()), wrapped.size(), 1000, "the test");
+			  }).find("more than 1000 bytes") != std::string::npos,
+			  "a total past the caller's bound: refused before it is decoded");
+	}
+
+	std::cout << "The catalog against the server's views" << std::endl;
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{DIR + "columnstore_full.bak"});
+	auto pages = OpenBackupPages(context, *headers);
+	Page boot;
+	pages->store->ReadLive(1, 9, boot, "the test");
+	const BootstrapTables bootstrap = ReadBootstrapTables(*pages->store, ReadBootPage(boot));
+	const CatalogModel model = BuildCatalogModel(*pages->store, bootstrap);
+	ColumnstoreMetadata metadata;
+	std::string error = ErrorOf([&]() { metadata = ColumnstoreMetadata::Read(*pages->store, bootstrap, true); });
+	Check(error.empty(), "syscsrowgroups, syscscolsegments, syscsdictionaries read " + error);
+
+	std::vector<std::string> rowgroups, segments, dictionaries;
+	size_t unmapped = 0;  // segments and dictionaries of no live column
+	std::map<std::string, ColumnstoreIndex> indexes;
+	for (const char *name : {"cs_arch", "cs_basic", "cs_part"}) {
+		const CatalogTable *t = model.FindTable("dbo", name);
+		Check(t && t->shape == TableShape::Columnstore, std::string(name) + ": a columnstore in the model");
+		if (!t) {
+			continue;
+		}
+		ColumnstoreIndex index;
+		error = ErrorOf([&]() { index = metadata.IndexOf(bootstrap, t->object_id, name); });
+		Check(error.empty(), std::string(name) + ": its index " + error);
+		for (const auto &p : index.partitions) {
+			std::map<int32_t, std::string> column_of;
+			for (const auto &c : ColumnsOf(bootstrap, t->object_id, p.columnstore)) {
+				column_of[c.hbcolid] = c.name;
+			}
+			const std::string at = std::string(name) + "|" + std::to_string(p.partition_number) + "|";
+			for (const auto &g : p.rowgroups) {
+				rowgroups.push_back(at + std::to_string(g.id) + "|" + std::to_string(static_cast<int>(g.State())) +
+									"|" + std::to_string(g.row_count));
+			}
+			for (const auto &s : p.segments) {
+				auto c = column_of.find(s.hbcolid);
+				if (c == column_of.end()) {
+					unmapped++;	 // none: the server deletes a dropped column's segments
+					continue;
+				}
+				char magnitude[32];
+				std::snprintf(magnitude, sizeof(magnitude), "%.1f", s.magnitude);
+				segments.push_back(at + c->second + "|" + std::to_string(s.rowgroup) + "|" +
+								   std::to_string(static_cast<int32_t>(s.version)) + "|" + std::to_string(s.encoding) +
+								   "|" + std::to_string(s.row_count) + "|" + (s.has_nulls ? "1" : "0") + "|" +
+								   std::to_string(s.base_id) + "|" + magnitude + "|" +
+								   std::to_string(s.primary_dictionary) + "|" + std::to_string(s.secondary_dictionary) +
+								   "|" + std::to_string(s.min_data_id) + "|" + std::to_string(s.max_data_id) + "|" +
+								   std::to_string(s.null_value) + "|" + std::to_string(s.on_disk_size));
+			}
+			for (const auto &d : p.dictionaries) {
+				auto c = column_of.find(d.hbcolid);
+				if (c == column_of.end()) {
+					unmapped++;
+					continue;
+				}
+				dictionaries.push_back(at + c->second + "|" + std::to_string(d.id) + "|" +
+									   std::to_string(static_cast<int32_t>(d.version)) + "|" + std::to_string(d.type) +
+									   "|" + std::to_string(d.last_id) + "|" + std::to_string(d.entry_count) + "|" +
+									   std::to_string(d.on_disk_size));
+			}
+		}
+		indexes[name] = index;
+	}
+	auto compare = [](const char *what, const std::vector<std::vector<std::string>> &golden,
+					  std::vector<std::string> got) {
+		std::vector<std::string> want;
+		for (const auto &row : golden) {
+			want.push_back(Join(row));
+		}
+		std::sort(want.begin(), want.end());
+		std::sort(got.begin(), got.end());
+		size_t first = 0;
+		while (first < want.size() && first < got.size() && want[first] == got[first]) {
+			first++;
+		}
+		Check(!want.empty() && want == got,
+			  std::string(what) + ": " + std::to_string(got.size()) + " equal the server's " +
+				  std::to_string(want.size()) +
+				  (want == got ? std::string()
+							   : " (first difference: want '" + (first < want.size() ? want[first] : "") + "', got '" +
+									 (first < got.size() ? got[first] : "") + "')"));
+	};
+	compare("rowgroups", Golden("columnstore_full.rowgroups.txt"), rowgroups);
+	compare("segments", Golden("columnstore_full.segments.txt"), segments);
+	compare("dictionaries", Golden("columnstore_full.dictionaries.txt"), dictionaries);
+	Check(unmapped == 0, "no segment or dictionary of a column that is not live (cs_basic's dropped one has none)");
+
+	std::cout << "Rowsets by role, the column mapping" << std::endl;
+	{
+		const ColumnstoreIndex &basic = indexes["cs_basic"];
+		const ColumnstoreIndex &part = indexes["cs_part"];
+		const ColumnstoreIndex &arch = indexes["cs_arch"];
+		Check(basic.partitions.size() == 1 && basic.partitions[0].delete_bitmap != 0 &&
+				  basic.partitions[0].delta_stores.size() == 2 && basic.partitions[0].lob_unit != 0 &&
+				  basic.partitions[0].compression == 3,
+			  "cs_basic: one partition, a delete bitmap, two delta stores (OPEN, TOMBSTONE), a LOB unit, COLUMNSTORE");
+		Check(part.partitions.size() == 2 && part.partitions[0].partition_number == 1 &&
+				  part.partitions[1].partition_number == 2 && part.partitions[0].delta_stores.size() == 1 &&
+				  part.partitions[1].delta_stores.size() == 1 &&
+				  part.partitions[0].columnstore != part.partitions[1].columnstore,
+			  "cs_part: two partitions, each its own columnstore and delta store");
+		Check(arch.partitions.size() == 1 && arch.partitions[0].compression == 4, "cs_arch: COLUMNSTORE_ARCHIVE");
+		const auto columns = ColumnsOf(bootstrap, basic.object_id, basic.partitions[0].columnstore);
+		bool gap = columns.size() == 13;
+		for (const auto &c : columns) {
+			gap = gap && c.name != "gone" && c.hbcolid == c.column_id + 1;
+		}
+		Check(gap, "cs_basic: 13 stored columns, the dropped one not, each hbcolid its column id + 1");
+		const auto part1 = ColumnsOf(bootstrap, part.object_id, part.partitions[0].columnstore);
+		const auto part2 = ColumnsOf(bootstrap, part.object_id, part.partitions[1].columnstore);
+		bool same = part1.size() == 2 && part2.size() == 2;
+		for (size_t i = 0; same && i < part1.size(); i++) {
+			same = part1[i].hbcolid == part2[i].hbcolid && part1[i].name == part2[i].name;
+		}
+		Check(same, "cs_part: each partition's rowset maps the same two columns");
+	}
+
+	std::cout << "Every blob" << std::endl;
+	{
+		size_t blobs = 0, wrapped = 0, sized = 0, sized_ok = 0;
+		std::string first_error;
+		for (const auto &entry : indexes) {
+			for (const auto &p : entry.second.partitions) {
+				auto read = [&](const std::string &data_ptr, int64_t on_disk_size, uint32_t version,
+								const std::string &what) {
+					std::string content;
+					const std::string e = ErrorOf([&]() {
+						const std::string stored = ReadBlob(*pages->store, p.lob_unit, data_ptr, on_disk_size, what);
+						content = (version & BLOB_WRAPPED)
+									  ? UnwrapBlob(reinterpret_cast<const uint8_t *>(stored.data()), stored.size(),
+												   1 << 26, what)
+									  : stored;
+					});
+					if (!e.empty() && first_error.empty()) {
+						first_error = e;
+					}
+					blobs++;
+					wrapped += (version & BLOB_WRAPPED) ? 1 : 0;
+					return content;
+				};
+				for (const auto &s : p.segments) {
+					const std::string what =
+						entry.first + " segment " + std::to_string(s.hbcolid) + "/" + std::to_string(s.rowgroup);
+					const std::string content = read(s.data_ptr, s.on_disk_size, s.version, what);
+					if (s.encoding >= 1 && s.encoding <= 4 && content.size() >= 48 && U32(content, 16) == 3) {
+						const uint64_t b = U32(content, 20), r = U32(content, 28), u = U32(content, 36);
+						sized++;
+						sized_ok += 48 + 8 * (b + r + u) == content.size() ? 1 : 0;
+					}
+				}
+				for (const auto &d : p.dictionaries) {
+					read(d.data_ptr, d.on_disk_size, d.version,
+						 entry.first + " dictionary " + std::to_string(d.hbcolid) + "/" + std::to_string(d.id));
+				}
+			}
+		}
+		Check(first_error.empty() && blobs == 29, std::to_string(blobs) + " blobs read to their on_disk_size, " +
+													  std::to_string(wrapped) + " of them unwrapped " + first_error);
+		Check(sized == 21 && sized == sized_ok, std::to_string(sized_ok) + " of " + std::to_string(sized) +
+													" segments of encodings 1-4: 48 + 8(B + R + U) = their size");
+	}
+
+	std::cout << (failures ? "FAILED" : "PASSED") << std::endl;
+	return failures ? 1 : 0;
+}

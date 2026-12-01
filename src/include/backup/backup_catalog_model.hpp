@@ -148,6 +148,13 @@ struct CatalogColumn {
 	ModuleDefinition definition;
 };
 
+//! A clustered columnstore's rowgroup (spec 088: syscsrowgroups, columnstore/cs_catalog).
+struct CatalogRowgroup {
+	int32_t id = 0;
+	uint8_t state = 0;	// status & 0xFF: 0 invisible, 1 open, 2 closed, 3 compressed, 4 tombstone
+	int64_t rows = 0;	// a compressed one's rows, its delta store's rcrows for one that has one
+};
+
 struct CatalogPartition {
 	uint64_t rowset_id = 0;
 	int32_t partition_number = 0;
@@ -163,6 +170,8 @@ struct CatalogPartition {
 	//! Its layout, an index into CatalogTable::layouts (CatalogTable::Layout); only when the table is
 	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH).
 	size_t layout = 0;
+	//! A clustered columnstore's rowgroups, by id (spec 088); empty for any other table.
+	std::vector<CatalogRowgroup> rowgroups;
 };
 
 //! A partition function's boundary as sysobjvalues holds it: a sql_variant, or NULL (a legal

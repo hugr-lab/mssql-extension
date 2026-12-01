@@ -99,13 +99,41 @@ LogicalType PartitioningType() {
 	return LogicalType::STRUCT(std::move(f));
 }
 
+//! A clustered columnstore's rowgroup (spec 088).
+LogicalType RowgroupStructType() {
+	child_list_t<LogicalType> f;
+	f.emplace_back("rowgroup_id", LogicalType::INTEGER);
+	f.emplace_back("state", LogicalType::VARCHAR);
+	f.emplace_back("rows", LogicalType::BIGINT);
+	return LogicalType::STRUCT(std::move(f));
+}
+
 LogicalType PartitionStructType() {
 	child_list_t<LogicalType> f;
 	f.emplace_back("partition_number", LogicalType::INTEGER);
 	f.emplace_back("rows", LogicalType::BIGINT);
 	f.emplace_back("compression", LogicalType::VARCHAR);
 	f.emplace_back("filegroup", LogicalType::VARCHAR);
+	f.emplace_back("rowgroups", LogicalType::LIST(RowgroupStructType()));
 	return LogicalType::STRUCT(std::move(f));
+}
+
+//! sys.column_store_row_groups.state_desc, lower case; a state no version has shown by its number.
+std::string RowgroupStateName(uint8_t state) {
+	switch (state) {
+	case 0:
+		return "invisible";
+	case 1:
+		return "open";
+	case 2:
+		return "closed";
+	case 3:
+		return "compressed";
+	case 4:
+		return "tombstone";
+	default:
+		return "state " + std::to_string(state);
+	}
 }
 
 std::vector<Column> TableColumns() {
@@ -376,6 +404,15 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 		f.emplace_back("rows", p.rows < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(p.rows));
 		f.emplace_back("compression", Text(CompressionName(p.compression)));
 		f.emplace_back("filegroup", OptionalText(p.filegroup));
+		vector<Value> rowgroups;
+		for (const auto &g : p.rowgroups) {
+			child_list_t<Value> r;
+			r.emplace_back("rowgroup_id", Value::INTEGER(g.id));
+			r.emplace_back("state", Text(RowgroupStateName(g.state)));
+			r.emplace_back("rows", g.rows < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(g.rows));
+			rowgroups.push_back(Value::STRUCT(std::move(r)));
+		}
+		f.emplace_back("rowgroups", Value::LIST(RowgroupStructType(), std::move(rowgroups)));
 		partitions.push_back(Value::STRUCT(std::move(f)));
 	}
 	row.push_back(Value::LIST(PartitionStructType(), std::move(partitions)));

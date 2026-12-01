@@ -230,6 +230,8 @@ set(EXTENSION_SOURCES
     src/backup/backup_tables_function.cpp
     src/backup/backup_transactions_function.cpp
     src/backup/backup_xpress.cpp
+    src/backup/columnstore/cs_catalog.cpp
+    src/backup/columnstore/cs_container.cpp
     src/backup/backup_zstd.cpp
     src/catalog/backup/mssql_backup_catalog.cpp
     src/backup/backup_source.cpp

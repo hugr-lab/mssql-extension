@@ -1,7 +1,8 @@
 # Spec 088: columnstore tables
 
 Status: **draft**, 2026-11-05; revised 2026-11-28 after E5b (the format on 2019 and 2022) and E11 (columnstore
-in differentials and fuzzy backups). Not started. Order (owner, 2026-11-19): after 087, before 089 and 090.
+in differentials and fuzzy backups). In progress: task 1 built (2026-12-01). Order (owner, 2026-11-19): after 087,
+before 089 and 090.
 Depends on spec 085 (pages, LOB reader, the MS-XCA decoder, the differential overlay) and on 086 PR 1's CD
 records (merged). Series overview: `../README.md`. Markers and source abbreviations as in 085.
 
@@ -396,7 +397,24 @@ Acceptance:
 
 Costs follow E5§7, without its NCCI share.
 
-1. System tables, rowset roles, column mapping, partitions, blob container — 3 d
+1. System tables, rowset roles, column mapping, partitions, blob container — 3 d. **Built** (2026-12-01):
+   `columnstore/cs_catalog` (`ColumnstoreMetadata::Read` reads the three base tables through their own
+   description, the optional fields by `RowsetLayout::Find`; `IndexOf` a CCI's partitions -- rowsets by ownertype,
+   the columnstore rowset's LOB unit --, rowgroups, segments, dictionaries, the columns on hbcolids from
+   `sysrscols`) and `columnstore/cs_container` (`ReadBlob`: data_ptr is 085's 16-byte root-pointer form, walked by
+   `WalkLob`, exactly `on_disk_size`; `UnwrapBlob`: the frames through `XpressHuffmanDecode`). The model lists each
+   partition's rowgroups (`mssql_backup_tables.partitions[].rowgroups`). Found building it:
+   - `syscsrowgroups.row_count` is 0 for an OPEN / TOMBSTONE rowgroup: its rows are its delta store's `rcrows`,
+     what `sys.column_store_row_groups.total_rows` says;
+   - a column dropped after compression keeps its `sysrscols` row (status 0x2, its hbcolid) and loses its
+     segments: the server deletes them. `ColumnsOf` maps a partition's stored columns from `sysrscols` (rscolid =
+     colid, hbcolid = colid + 1 on the fixture), per partition, a computed column that is not persisted not listed;
+   - the listing reads `syscsrowgroups` only (`Read(…, false)`); the scan will read the segments and dictionaries.
+   Fixture `test/data/backup/columnstore` (2022, compressed, 790 KB; `columnstore.sql`, `columnstore_golden.sql`):
+   `test_backup_columnstore` equals the server's 8 rowgroups, 21 segments and 8 dictionaries (none of a column that
+   is not live), reads all 29 blobs to their `on_disk_size` (7 unwrapped), and all 21 segments of encodings 1-4 then
+   satisfy 48 + 8(B + R + U); E5's wrapped blobs (three, under `blobs/`) unwrap to their raw bytes. The fixture holds
+   no CLOSED rowgroup (trace flag 634, E11's `t_closed`: task 8's oracle sets).
 2. Segment decoder: header, narrow / wide RLE, bit-unpack kernels for the 15 widths, invariant 1 — 3 d
 3. Values for encodings 1 / 2 / 4, ~25 types, dictionary vectors — 5 d
 4. Dictionaries: non-string; string plain and Huffman (blob types 1 / 2), length prefix, `(max)`
