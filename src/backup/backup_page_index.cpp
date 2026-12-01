@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -637,8 +639,8 @@ private:
 	bool IsNextInterval(uint16_t file, uint32_t next_extent, const uint8_t *gam, const uint8_t *dcm,
 						uint32_t &interval) const;
 	bool CheckLastExtent(uint16_t file, const ExtentBitmap &bitmap, uint64_t count);
-	bool CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count);
-	bool VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank);
+	bool CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) const;
+	bool VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank, uint64_t &reads) const;
 
 	const RandomAccess &stream_;
 	PassMap &result_;
@@ -801,8 +803,12 @@ bool RankedPassBuilder::CheckLastExtent(uint16_t file, const ExtentBitmap &bitma
 	return !g_.is_pad && g_.has_extent && g_.extent.file == file && g_.extent.extent == last;
 }
 
-//! Check groups spread over the file: each names the extent its rank gives.
-bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) {
+//! Check groups spread over the file: each names the extent its rank gives. The checks are read side by side
+//! (RunSideBySide, spec 097 task 5: over a remote file each one a fetch, 16 of them in a row the most of a plain
+//! backup's open -- 3.3 s of 4.4 at 100 ms each way) and decided in order, as one after another would: the first
+//! that throws or fails decides.
+bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) const {
+	std::vector<uint64_t> ranks;
 	for (uint32_t c = 1; c <= RANK_CHECKS_PER_FILE && c < count; c++) {
 		uint64_t rank = (count - 1) * c / RANK_CHECKS_PER_FILE;
 		// The last checkpoints start early enough to have all their steps: a file's last
@@ -810,7 +816,28 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 		if (count > RANK_CHECK_STEPS) {
 			rank = std::min<uint64_t>(rank, count - RANK_CHECK_STEPS);
 		}
-		if (!VerifyRank(file, bitmap, count, rank)) {
+		ranks.push_back(rank);
+	}
+	std::vector<char> verified(ranks.size(), 0);
+	std::vector<uint64_t> reads(ranks.size(), 0);
+	std::vector<std::exception_ptr> errors(ranks.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < ranks.size(); i++) {
+		jobs.push_back([&, i]() {
+			try {
+				verified[i] = VerifyRank(file, bitmap, count, ranks[i], reads[i]) ? 1 : 0;
+			} catch (...) {
+				errors[i] = std::current_exception();
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	for (size_t i = 0; i < ranks.size(); i++) {
+		reads_ += reads[i];
+		if (errors[i]) {
+			std::rethrow_exception(errors[i]);
+		}
+		if (!verified[i]) {
 			return false;
 		}
 	}
@@ -819,18 +846,22 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 
 //! One check, from `rank` on: the first group of its steps that holds an extent names the one its
 //! rank gives. A check that read only zero-unit groups proved nothing: the rule is not trusted
-//! (the pass is searched or mapped by its headers instead).
-bool RankedPassBuilder::VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank) {
+//! (the pass is searched or mapped by its headers instead). `reads` counts its groups read.
+bool RankedPassBuilder::VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank,
+								   uint64_t &reads) const {
+	ReadGroup g;
 	bool verified = false;
 	for (uint32_t step = 0; step < RANK_CHECK_STEPS && rank < count && !verified; step++, rank++) {
 		uint32_t expected = 0;
-		if (!bitmap.Select(rank, expected) || !Read(file_group_ + rank, g_)) {
+		if (!bitmap.Select(rank, expected) ||
+			!ReadPassGroup(stream_, result_.units_offset, result_.groups_, file_group_ + rank, g)) {
 			return false;
 		}
-		if (g_.is_pad || (g_.has_extent && (g_.extent.file != file || g_.extent.extent != expected))) {
+		reads++;
+		if (g.is_pad || (g.has_extent && (g.extent.file != file || g.extent.extent != expected))) {
 			return false;
 		}
-		verified = g_.has_extent;
+		verified = g.has_extent;
 	}
 	return verified;
 }
