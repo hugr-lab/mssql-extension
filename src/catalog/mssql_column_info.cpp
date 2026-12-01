@@ -177,6 +177,8 @@ bool MSSQLColumnInfo::BulkWireTakesType(const string &sql_type_name) {
 		"smallmoney", "char", "varchar", "text", "nchar", "nvarchar", "ntext", "date", "time", "datetime", "datetime2",
 		"smalldatetime", "datetimeoffset", "binary", "varbinary", "image", "uniqueidentifier", "timestamp",
 		"rowversion", "json", "xml",
+		// Spec 093 T6: MS-SSCLRT built on the client by the write kernel, varbinary(max) under the declared type.
+		"geometry", "geography",
 		// Spec 093 T2: SSVARIANT envelopes (S2: INSERT BULK takes them, base type and value kept).
 		"sql_variant"};
 	return IsOneOf(StringUtil::Lower(sql_type_name), BULK_WIRE_TYPES);

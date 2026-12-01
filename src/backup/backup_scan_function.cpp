@@ -28,6 +28,7 @@
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
 #include "codec/clr/ssclrt_wkb.hpp"
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -94,6 +95,14 @@ CatalogScope TableScope(const std::string &schema, const std::string &table) {
 
 // The backup on `paths` opened and `schema`.`table` found; its columns into `data`.
 void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *names) {
+	if (data.attached) {
+		// An attached backup's table (bk.dbo.t): read under its ATTACH's layout, unless the setting turned strict
+		// since (spec 097 D2); named as its catalog is now (a rename since).
+		RequireAttachedLayout(
+			context, *data.attached,
+			data.table_entry ? data.table_entry->ParentCatalog().GetName().GetIdentifierName() : data.attached->name,
+			data.at);
+	}
 	try {
 		data.catalog = std::shared_ptr<OpenedCatalog>(
 			data.attached ? OpenAttachedCatalog(context, *data.attached).release()
@@ -160,6 +169,9 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 		// Over an attached backup, the version pinned now by its files (task 24b, owner 2026-11-19).
 		PinAttachedVersion(context, data->paths.front(), data->at);
 	}
+	// Spec 097 D2: the layout serialized with the plan is the one bound (review of PR 1: not the setting where it is
+	// deserialized).
+	ResolveLayout(context, data->paths, data->at);
 	if (schema.IsNull() || table.IsNull()) {
 		throw InvalidInputException("%s: the schema and the table must not be NULL", function);
 	}

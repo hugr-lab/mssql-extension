@@ -96,6 +96,11 @@ enum class ScatterArm : uint8_t {
 	//! and elements -- one width for every non-NULL row (`wire_width`, the bytes after the length), so it
 	//! takes the strided path when the chunk has no NULL and the cursor otherwise; 0xFFFF for a NULL.
 	Vector,
+	//! A geometry / geography target (spec 093 T6): the value's MS-SSCLRT bytes, built by the write kernel from
+	//! the GEOMETRY (or WKB BLOB) source, as varbinary(max) PLP. Planned per column first (each value parsed once,
+	//! its record kept: codec::spatial::PlanColumn) and then written by the cursor straight into the wire buffer,
+	//! as VarString is.
+	Spatial,
 	//! Resolvable, but not by a scatter. Distinct from Unsupported: this pair IS
 	//! encodable, just not columnar, so it must not be read as an
 	//! incompatibility.
@@ -139,7 +144,7 @@ struct WriteColumnOps {
 	//! every row in the chunk a different length, so the constant-stride path is
 	//! unavailable for ALL columns, NULLs or not.
 	bool IsVariable() const {
-		return arm == ScatterArm::VarString;
+		return arm == ScatterArm::VarString || arm == ScatterArm::Spatial;
 	}
 
 	//! Can this column take the columnar scatter?

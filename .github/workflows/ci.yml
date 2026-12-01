@@ -673,13 +673,19 @@ jobs:
           # -- returning unique_ptr<MockHTTPParams> where unique_ptr<HTTPParams>
           # is declared, which GCC rejects -- failed Build (linux_amd64) on a PR
           # that touched none of it.
+          # Spec 093 T6: spatial linked in for test/sql/spatial, which the integration jobs run from this build's
+          # artifacts (MSSQL_TEST_SPATIAL, opt-in: not the distribution pipeline's); its GDAL / PROJ / GEOS through
+          # our vcpkg manifest merged with spatial's, as `make MSSQL_TEST_SPATIAL=1` merges it.
+          ../../scripts/ci/merged_vcpkg_manifest.sh "$(pwd)/../vcpkg-merged" "$(pwd)/../../extension_config.cmake" \
+            -DMSSQL_TEST_SPATIAL=ON
           cmake -G "Ninja" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_TOOLCHAIN_FILE="$(pwd)/../../vcpkg/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="$(pwd)/../.." \
+            -DVCPKG_MANIFEST_DIR="$(pwd)/../vcpkg-merged" \
             -DDUCKDB_EXTENSION_CONFIGS="$(pwd)/../../extension_config.cmake" \
+            -DMSSQL_TEST_SPATIAL=ON \
             -DENABLE_UNITTEST_CPP_TESTS=FALSE \
             ../../duckdb
           cmake --build . --config Release
@@ -873,7 +879,9 @@ jobs:
         run: make test-backup-golden
 
       # Spec 097 task 3: every backup SQL test again with strict_layout the default (the chain walked); the
-      # build's own test run took the default (resync).
+      # integration job's run of test/sql takes the default (resync). Selected by name and counted by
+      # scripts/ci/run_sql_suite.sh, as that job's are: a path glob matched none of the names this build
+      # registers and the step passed having run nothing (review of #694, issue #212).
       - name: Backup SQL tests under strict_layout (make test-backup-strict-layout)
         run: make test-backup-strict-layout
 

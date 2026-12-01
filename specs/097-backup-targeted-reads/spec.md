@@ -264,9 +264,16 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
 - **D1 / D2.** `strict_layout` as specified; the default resync (`trust_layout = !strict_layout`), the
   opened-file cache keyed by layout. Every committed fixture reads equal rows under both
   (`mssql_backup_strict_layout.test`, and the whole backup suite under `MSSQL_TEST_BACKUP_STRICT_LAYOUT=1`:
-  `make test-backup-strict-layout`, a CI step). The strictness fixture is in `test_backup_container`: fake headers
-  planted D bytes into six stored blocks chain with the real stride; a probe from inside them takes the fourth
-  fake, the chain walked reads the real data set. The fuzz harness already ran both layouts.
+  `make test-backup-strict-layout`, a CI step, its files selected by name and counted through
+  `scripts/ci/run_sql_suite.sh` -- the first cut's path glob matched none of the names CI's build registers, and
+  the step passed having run nothing; review of #694, issue #212). The strictness fixtures are in
+  `test_backup_container`: fake stored headers planted D bytes into six stored blocks chain with the real stride,
+  a probe from inside them takes the fourth fake, the chain walked reads the real data set; and, at
+  `PassSearch::Find`'s level (review of #694), fake COMPRESSED blocks (`0x21`, any length: three of 4 bytes and one
+  whose 6 bytes decode to a whole group, 130 bytes in every page of an attacker's value): the search's first probe
+  lands in the value and answers with the forged group, which `DecodeGroup` gives a page read under the victim's
+  page ids, and keeps it as a sample (the next search reads nothing); the chain walked finds the real group. The
+  fuzz harness already ran both layouts.
 - **D4 at the open, as priming rather than parallel probes.** Measured on R2: the open's probes, batched and run in
   parallel (`PageIndex::Prefetch`), did not cut its GETs: each serial probe fetched a 2 MiB block of DuckDB's
   remote cache (`CachingFileSystem`), and the probes landed in different blocks. What cut them is priming the
@@ -277,15 +284,75 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   taken for empty (a first cut that did broke the encrypted container's open into a header scan of the file).
   The parallel probes are left out of PR 1 (raw threads beside DuckDB's scheduler, for no gain at the open); the
   scan's (task 4) run on DuckDB's tasks.
-- **Measured** (R2, t1m, `bench_097.py`, one run each; the open's GETs from DuckDB's HTTP log; walk = strict):
+- **Measured** (R2, t1m, median of 3, re-measured 2026-12-01 on the review's build; `test/bench/bench_backup_layout.py`,
+  which `bench_097.py` became; the open's GETs from DuckDB's HTTP log; walk = strict; one digest per form):
 
   | form | open, walk | open, resync | GETs, walk / resync | scan, walk | scan, resync | MB, walk / resync |
   |---|---|---|---|---|---|---|
-  | MS_XPRESS, BLOCKSIZE 4 KB | 1.18 s | 1.03 s | 2 / 2 | 35.8 s | 5.9 s | 150 / 26 |
-  | encrypted, stored | 1.59 s | 2.45 s | 3 / 4 | 168 s | 20.0 s | 694 / 76 |
+  | MS_XPRESS, BLOCKSIZE 4 KB | 1.20 s | 1.12 s | 2 / 2 | 39.5 s | 6.4 s | 150 / 26 |
+  | encrypted, stored | 1.62 s | 2.34 s | 3 / 4 | 176 s | 17.5 s | 694 / 76 |
 
-  The encrypted, stored form's open still costs one GET more than the walk's (its catalog past the primed head is
-  found by one probe): D3's arithmetic addressing (task 8) removes it. Before priming: 9 / 11 GETs, 4.5 / 6.2 s.
+  PR 1's own run (one each, 2026-11-30): 35.8 / 5.9 s and 168 / 20.0 s, the same bytes. The motivation's table above
+  (23.4 -> 6.1 s, 20 MB) is open + scan of the 2026-11-29 experiment build, before priming. The encrypted, stored
+  form's open still costs one GET more than the walk's (its catalog past the primed head is found by one probe): D3's
+  arithmetic addressing (task 8) removes it. Before priming: 9 / 11 GETs, 4.5 / 6.2 s.
+
+### Review of PR 1 (#694)
+
+- **The strict CI lane ran nothing** (finding 1): `make test-backup-strict-layout` passed `"test/sql/backup/*"`
+  to the runner, whose names CI's build registers under another prefix: "No test cases matched", the step green.
+  The selection is now `scripts/ci/run_sql_suite.sh`, the integration lane's own (moved out of
+  `integration_test.sh`, which calls it): files matched by name suffix from `--list-tests`, passed by
+  `--input-file`, every file of `test/sql/backup` registered and run (the floor is their count). Locally 28 of 28 under
+  strict, 3084 assertions; a runner that registers none, or runs none, and an empty selection whatever the floor
+  (`-f` with an empty file filters nothing), fail the step.
+- **The setting after an ATTACH** (finding 3): a backup attached while `mssql_backup_strict_layout` was false is
+  refused by name once it is true, at every read -- its tables, the file functions and the change listing over its
+  name (`RequireAttachedLayout`), and a history's version opened later (the catalog's Opener, before a page is
+  read). An attached backup carries its layout and whether its ATTACH named it (`AttachedBackup::layout_given`), and
+  is checked by them, never looked up again by its ATTACH name: a renamed one (`ALTER DATABASE … SET ALIAS TO`)
+  kept its check, which a first cut lost, and another backup attached under the old name is not the one asked. An
+  ATTACH's own `strict_layout false` keeps D2's order (owner, 2026-12-01: the ATTACH wins over the setting), and the
+  safe direction stays silent. A call's `strict_layout := false` over such a backup reads it, a version it opens now
+  included (the Opener takes the call's value).
+- **The serialized layout** (the review's note): the scan resolves the layout at bind (`ResolveLayout`), so a plan
+  bound under `SET … = true` and deserialized elsewhere still walks; an attached name keeps its ATTACH's.
+- **`OpenTwoStates`** (finding 7): the layout is asked of the catalog, no version opened for it; a version detached
+  meanwhile is refused by name, not dereferenced.
+- **Prime's head is capped at 1024 groups** (finding 8) beside its bytes. Measured (local files, 8 threads) on SQL
+  Server's own compressed backups of a database of 20000 one-row tables (2022 MS_XPRESS, 2025 ZSTD) and of one of
+  150000 pages of blanks: 2042-4659 groups in the 2 MiB, 17-73 ms of decoding at the open (6-23 µs a group); under
+  the cap 5-24 ms, the open no slower (a catalog page past the cap is found by a probe inside the cache block
+  already fetched). The benchmark's forms never reach the cap (63-147 groups). Seen on the way, for task 4 and
+  *Many tables*: the open of the 20000-table database is 0.88 s by resync against 0.31 s by the walk on a local
+  file (its catalog past the head found by serial probes); a small one's 0.03 against 0.01 s.
+- **Page checksums under `strict_layout`** (finding 2's suggestion; owner, 2026-12-01: "verify them under strict").
+  Under strict every page `ReadPage` takes from a container's data set -- a compressed or encrypted backup's,
+  our decoder's or decryption's output -- is checked against its checksum when its header says it has one
+  (m_flagBits 0x0200; a pad, a zero unit, PAGE_VERIFY NONE and TORN_PAGE_DETECTION's 0x0100 have none); a
+  mismatch is the backup's error, a FormatError naming the file and the page, no fallback
+  (`PageIndexOptions::verify_checksums`, `PageIndex::VerifyChecksum`, `test_backup_container`). The default
+  (resync) checks nothing: a checksum stops no forger, who computes it. **A plain backup is not checked under
+  strict**: its pages are the server's copy verbatim, read the same under both layouts -- `strict_layout` changes
+  nothing else for it --, so checking them would make strict a different reader of a plain backup and refuse a
+  page the default reads, against D11's read-the-maximum (a damaged plain page is the importer's to judge); a
+  container's pages are what the reader itself decoded, which strict vouches for. Measured: every committed
+  fixture's pages verify under both choices (the backup suite under strict, all families checked: 28 of 28), so
+  checking plain families too is one condition, the owner's call. Cost (local, t10m, median of 5 on 8 threads /
+  3 on one, strict vs strict + checksums): MS_XPRESS 0.208 / 0.209 s, ZSTD 0.153 / 0.157 s, encrypted stored
+  0.168 / 0.171 s, TDE MS_XPRESS 0.209 / 0.209 s, encrypted ZSTD 0.160 / 0.160 s; one thread MS_XPRESS 1.431 /
+  1.442 s, ZSTD 1.038 / 1.033 s, encrypted 0.993 / 0.974 s -- within noise. Under resync (measured for the
+  review, not built) the same: 1.170 / 1.162 s, 0.512 / 0.513 s on 8 threads.
+- **Seen on the way, for task 4**: on a local file a scan by resync is slower than the walk -- t1m 0.11 against
+  0.05 s, t10m 1.03 against 0.21 s (MS_XPRESS, 8 threads) -- because `ReadPage` decodes a page's whole group
+  for each page it reads by block (`DecodeGroup`, eight decodes an extent), where the walk's `ContainerStream`
+  keeps each thread's last block. Over R2 the bytes dominate and resync wins (above). The fix goes with the
+  pipelined read of the next PR (each block decoded once, by the reader that fetched it; owner, 2026-12-01), not
+  with a cache of decoded groups.
+- **The accepted risk** (finding 2): the owner's (D1). `test_backup_container` records it down to
+  `PassSearch::Find` (a fake compressed block, 130 bytes a page), and backups.md says what the default reads.
+- **`verify`** (the review's question): 085's option table documents a `verify` parameter that was never built;
+  marked there.
 
 ## Testing and acceptance
 
@@ -349,8 +416,11 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   under load (the `load` / `fuzzy` fixtures) before the default flips.
 - **More, smaller requests on a fast local disk.** Resync's probes cost little locally. The walk's single stream
   reads in 4 MB windows, so a local A/B is part of the gate.
-- **The forgery (D1).** It is documented. An importer that cannot trust the source's row data passes
-  `strict_layout := true`.
+- **The forgery (D1).** The owner's accepted risk of the default (review of #694, finding 2): a fake compressed
+  block in one large value is enough, its pages pass the page-id and AU checks, the catalog's pages past the head
+  included, and a forged sample is kept with the opened backup. Documented (backups.md, spec 085 § Security) and
+  recorded by `test_backup_container`'s fixtures. An importer that cannot trust the source's row data sets
+  `strict_layout` (the setting before its ATTACH, or the call's).
 
 ## Later
 

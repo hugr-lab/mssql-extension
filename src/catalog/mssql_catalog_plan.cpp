@@ -3,6 +3,8 @@
 #include "catalog/mssql_keyless_key.hpp"
 #include "catalog/mssql_table_entry.hpp"
 #include "catalog/mssql_transaction.hpp"
+#include "codec/clr/spatial_codec.hpp"
+#include "codec/clr/spatial_validate.hpp"
 #include "connection/mssql_settings.hpp"
 #include "copy/bcp_config.hpp"
 #include "dml/ctas/mssql_ctas_planner.hpp"
@@ -16,9 +18,12 @@
 #include "dml/mssql_physical_staged_dml.hpp"
 #include "dml/update/mssql_physical_update.hpp"
 #include "dml/update/mssql_update_target.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
@@ -30,22 +35,50 @@
 
 namespace duckdb {
 
-//! Spec 093 T5: under geometry_as 'native' a geometry / geography column is read as its stored MS-SSCLRT
-//! bytes, and a value written into it would go as `STGeomFromWKB(<those bytes>, srid)`, which takes WKB and
-//! fails with an opaque 24xxx error. Refused by name at planning, nothing sent. An INSERT ... SELECT or an
-//! UPDATE pushed to the server whole copies the column on the server and never comes here.
-static void RefuseNativeSpatialWrite(const MSSQLCatalog &catalog, MSSQLTableEntry &table, const MSSQLColumnInfo &col,
-									 const char *verb) {
-	if (!col.IsSpatial() || catalog.GeometryAs() != tds::GeometryAs::Native) {
-		return;
+//! Spec 093 T6: a spatial column's write: geography's SRID 4326, geometry's 0 (the source's CRS, when the plan
+//! shows one, is the caller's), and whether its values are the stored bytes (geometry_as 'native').
+static uint32_t DefaultSrid(const string &sql_type_name) {
+	return StringUtil::Lower(sql_type_name) == "geography" ? 4326 : 0;
+}
+
+//! Spec 093 T6 (D6 § Write): the SRID a spatial column's values take -- the CRS of the value the binder cast to
+//! the column's GEOMETRY (owner, 2026-11-30: from the plan, else the default). MSSQLOptimizer's pre-optimize hook
+//! (`KeepSpatialCrsUnderDml`) leaves that cast out, so the child's type carries the CRS, a folded constant's too (a
+//! VALUES list, a constant SET); with the optimizer off the cast is still in the projection, and read there. A CRS
+//! that names no SRID is refused by name.
+static uint32_t SourceSrid(optional_ptr<PhysicalOperator> plan, idx_t chunk_column, const MSSQLColumnInfo &col) {
+	uint32_t srid = DefaultSrid(col.sql_type_name);
+	if (!col.IsSpatial() || !plan) {
+		return srid;
 	}
-	throw NotImplementedException(
-		"MSSQL: %s of column '%s' of '%s.%s' (%s) is refused: the catalog is attached with geometry_as 'native', so "
-		"its values are the stored MS-SSCLRT bytes, which the write path does not send. Write it through a catalog "
-		"attached with geometry_as 'geometry' (or 'wkb'), or with mssql_exec (CAST(0x... AS %s) takes the stored "
-		"bytes); a native write comes with spec 093 T6",
-		verb, col.name, table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName(),
-		col.sql_type_name, col.sql_type_name);
+	if (chunk_column < plan->types.size()) {
+		const auto &type = plan->types[chunk_column];
+		if (type.id() == LogicalTypeId::GEOMETRY && GeoType::HasCRS(type)) {
+			return mssql::codec::spatial::ColumnSridOf(type, srid, col.name);
+		}
+	}
+	if (plan->type != PhysicalOperatorType::PROJECTION) {
+		return srid;
+	}
+	auto &list = plan->Cast<PhysicalProjection>().select_list;
+	if (chunk_column >= list.size() || !BoundCastExpression::IsCast(*list[chunk_column])) {
+		return srid;
+	}
+	const auto source = BoundCastExpression::SourceType(list[chunk_column]->Cast<BoundFunctionExpression>());
+	return mssql::codec::spatial::ColumnSridOf(source, srid, col.name);
+}
+
+//! Spec 093 T6: spatial_validate's validator for a statement writing `columns` of this catalog -- null when none is
+//! spatial or the option is off (bound here, so a missing spatial extension fails the plan, nothing sent).
+static shared_ptr<mssql::codec::spatial::SpatialValidator> ValidatorForColumns(ClientContext &context,
+																			   const MSSQLCatalog &catalog,
+																			   const vector<MSSQLColumnInfo> &columns) {
+	for (auto &col : columns) {
+		if (col.IsSpatial()) {
+			return mssql::codec::spatial::ValidatorFor(context, catalog.SpatialValidateOption());
+		}
+	}
+	return nullptr;
 }
 
 //===----------------------------------------------------------------------===//
@@ -111,10 +144,6 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 		}
 	}
 
-	for (auto col_idx : insert_col_indices) {
-		RefuseNativeSpatialWrite(*this, table_entry, mssql_columns[col_idx], "INSERT");
-	}
-
 	// Build column metadata for insert target
 	target.has_identity_column = false;
 	target.identity_column_index = 0;
@@ -126,6 +155,11 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 	// (issue #415), not mssql_catalog_native_types read again: after a SET the
 	// cached entry keeps the types it was built with until it is invalidated.
 	const auto &entry_columns = table_entry.GetColumns();
+	vector<MSSQLColumnInfo> written;
+	for (auto col_idx : insert_col_indices) {
+		written.push_back(mssql_columns[col_idx]);
+	}
+	const auto validator = ValidatorForColumns(context, *this, written);
 
 	for (idx_t i = 0; i < mssql_columns.size(); i++) {
 		auto &col = mssql_columns[i];
@@ -134,6 +168,9 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 		insert_col.duckdb_type = entry_columns.GetColumn(LogicalIndex(i)).Type();
 		insert_col.mssql_type = col.sql_type_name;
 		insert_col.max_length = col.max_length;
+		insert_col.srid = SourceSrid(plan, i, col);
+		insert_col.validator = col.IsSpatial() ? validator : nullptr;
+		insert_col.spatial_native = col.IsSpatial() && GeometryAs() == tds::GeometryAs::Native;
 		insert_col.is_identity = col.is_identity;  // spec 062 W4: from sys.columns, via the cache
 		if (col.is_identity) {
 			target.has_identity_column = true;
@@ -238,6 +275,9 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 			bulk.columns.push_back(mssql::BCPColumnMetadata::FromServerColumn(
 				col.name, col.sql_type_name, col.max_length, col.precision, col.scale, col.is_nullable,
 				col.BulkCollationName(GetDatabaseCollation())));
+			bulk.columns.back().spatial_native = col.IsSpatial() && GeometryAs() == tds::GeometryAs::Native;
+			bulk.columns.back().srid = SourceSrid(plan, col_idx, col);
+			bulk.columns.back().validator = col.IsSpatial() ? validator : nullptr;
 			// The 2.0 insert child is full-width in table order, so the chunk
 			// column of a table column IS its ordinal.
 			bulk.column_mapping.push_back(static_cast<int32_t>(col_idx));
@@ -732,11 +772,13 @@ PhysicalOperator &MSSQLCatalog::PlanUpdate(ClientContext &context, PhysicalPlanG
 
 	// Get MSSQL column info
 	auto &mssql_columns = table_entry.GetMSSQLColumns();
-	for (idx_t i = 0; i < op.columns.size(); i++) {
-		if (op.columns[i].index < mssql_columns.size()) {
-			RefuseNativeSpatialWrite(*this, table_entry, mssql_columns[op.columns[i].index], "UPDATE");
+	vector<MSSQLColumnInfo> set;
+	for (auto &column : op.columns) {
+		if (column.index < mssql_columns.size()) {
+			set.push_back(mssql_columns[column.index]);
 		}
 	}
+	const auto validator = ValidatorForColumns(context, *this, set);
 
 	// Rung 1-2: the rowid key (loaded with its metadata, spec 084 D5); rung 3,
 	// a table with none: keyed by every column through #stage (spec 080 D3).
@@ -753,6 +795,8 @@ PhysicalOperator &MSSQLCatalog::PlanUpdate(ClientContext &context, PhysicalPlanG
 			}
 			staged.set_columns.push_back(mssql_columns[physical_idx]);
 			staged.set_chunk_index.push_back(i);
+			staged.set_srids.push_back(SourceSrid(&plan, i, mssql_columns[physical_idx]));
+			staged.spatial_validator = validator;
 		}
 		return PlanKeylessDml(context, planner, *this, table_entry, std::move(staged), plan, op.estimated_cardinality,
 							  op.return_chunk ? &op.types : nullptr);
@@ -793,6 +837,9 @@ PhysicalOperator &MSSQLCatalog::PlanUpdate(ClientContext &context, PhysicalPlanG
 		update_col.column_index = physical_idx;
 		update_col.duckdb_type = col.duckdb_type;
 		update_col.mssql_type = col.sql_type_name;
+		update_col.srid = SourceSrid(&plan, i, col);
+		update_col.validator = col.IsSpatial() ? validator : nullptr;
+		update_col.spatial_native = col.IsSpatial() && GeometryAs() == tds::GeometryAs::Native;
 		update_col.collation = col.collation_name;
 		update_col.precision = col.precision;
 		update_col.scale = col.scale;
@@ -823,6 +870,8 @@ PhysicalOperator &MSSQLCatalog::PlanUpdate(ClientContext &context, PhysicalPlanG
 		for (idx_t i = 0; i < op.columns.size(); i++) {
 			staged.set_columns.push_back(mssql_columns[op.columns[i].index]);
 			staged.set_chunk_index.push_back(i);
+			staged.set_srids.push_back(SourceSrid(&plan, i, mssql_columns[op.columns[i].index]));
+			staged.spatial_validator = validator;
 		}
 		stage_update = StageCanCarry(staged.set_columns, staged.join_by_subquery);
 	}

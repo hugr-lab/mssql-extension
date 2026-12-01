@@ -9,6 +9,13 @@
 #include "tds/tds_types.hpp"
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 class ClientContext;
 
@@ -163,6 +170,20 @@ struct BCPColumnMetadata {
 	uint8_t vector_element_type = 0;
 	bool IsVector() const {
 		return vector_dims > 0;
+	}
+
+	//! A geometry / geography target (spec 093 T6, DQ-51): the value's MS-SSCLRT bytes, built on the client by the
+	//! write kernel (codec::spatial::PlanColumn / ScatterBlock), sent as varbinary(max) under a declared geometry /
+	//! geography in INSERT BULK. `srid` is every value's (D6 § Write: from the source's CRS; geography 4326);
+	//! `spatial_native`: the source is a BLOB of stored bytes (geometry_as 'native'), sent as they are.
+	enum class SpatialKind : uint8_t { None, Geometry, Geography };
+	SpatialKind spatial = SpatialKind::None;
+	uint32_t srid = 0;
+	bool spatial_native = false;
+	//! spatial_validate (DQ-51): the spatial extension's ST_IsValid, ANDed into each value's V; null when off.
+	shared_ptr<codec::spatial::SpatialValidator> validator;
+	bool IsSpatial() const {
+		return spatial != SpatialKind::None;
 	}
 
 	// Default constructor

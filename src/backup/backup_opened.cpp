@@ -530,6 +530,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	// extents the DCM set of its data files --, its later passes mapped by their headers (D4a).
 	index_options.full_backup = !options.base;
 	index_options.trust_layout = options.trust_layout;
+	index_options.verify_checksums = options.verify_checksums;
 	index_options.mapper = BoundPassMapper();
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
@@ -632,6 +633,8 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		OpenPagesOptions options;
 		// Spec 097 D1 / D2: a container's passes searched by resync unless the backup was opened strict.
 		options.trust_layout = !strict_layout_;
+		// Spec 097 (owner, 2026-12-01): and under strict_layout every page read through a container verified.
+		options.verify_checksums = strict_layout_;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context);
@@ -1141,13 +1144,41 @@ bool StrictLayoutOf(ClientContext &context, const BackupAt &at) {
 		   BooleanValue::Get(value);
 }
 
-void RequireAttachedLayout(const AttachedBackup &attached, const BackupAt &at) {
-	if (at.strict_layout >= 0 && (at.strict_layout == 1) != attached.backup->StrictLayout()) {
-		throw InvalidInputException(
-			"mssql backup: %s is an attached backup read with strict_layout %s: give "
-			"strict_layout to its ATTACH",
-			attached.name, attached.backup->StrictLayout() ? "true" : "false");
+void RequireLayout(ClientContext &context, const std::string &name, bool strict, bool given, const BackupAt &at) {
+	if (at.strict_layout >= 0) {
+		if ((at.strict_layout == 1) != strict) {
+			throw InvalidInputException(
+				"mssql backup: %s is an attached backup read with strict_layout %s: give "
+				"strict_layout to its ATTACH",
+				name, strict ? "true" : "false");
+		}
+		return;
 	}
+	Value value;
+	if (!strict && !given && context.TryGetCurrentSetting("mssql_backup_strict_layout", value) && !value.IsNull() &&
+		BooleanValue::Get(value)) {
+		// Review of PR 1: the setting turned on after the ATTACH took its false. Read on by resync, the session's
+		// hardening would be a silent no-op for this catalog.
+		throw InvalidInputException(
+			"mssql backup: %s is an attached backup read with strict_layout false (the setting "
+			"mssql_backup_strict_layout at its ATTACH), and the setting is true now: DETACH %s and ATTACH it again, "
+			"or give strict_layout to its ATTACH",
+			name, name);
+	}
+}
+
+void RequireAttachedLayout(ClientContext &context, const AttachedBackup &attached, const std::string &name,
+						   const BackupAt &at) {
+	RequireLayout(context, name, attached.backup->StrictLayout(), attached.layout_given, at);
+}
+
+void ResolveLayout(ClientContext &context, const vector<std::string> &paths, BackupAt &at) {
+	bool strict = false;
+	bool given = false;
+	if (at.strict_layout >= 0 || (paths.size() == 1 && AttachedLayout(context, paths.front(), strict, given))) {
+		return;
+	}
+	at.strict_layout = StrictLayoutOf(context, at) ? 1 : 0;
 }
 
 //! The version `at` names in the history of the files on `paths`: its full and differential paths into
@@ -1189,7 +1220,7 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 				throw InvalidInputException("mssql backup: %s is an attached backup: give diff := to its ATTACH",
 											attached->name);
 			}
-			RequireAttachedLayout(*attached, at);
+			RequireAttachedLayout(context, *attached, paths.front(), at);
 			return OpenAttached(context, *attached);
 		}
 	}
@@ -1369,7 +1400,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 				throw InvalidInputException("mssql backup: %s is an attached backup: give diff := to its ATTACH",
 											attached->name);
 			}
-			RequireAttachedLayout(*attached, at);
+			RequireAttachedLayout(context, *attached, paths.front(), at);
 			return OpenAttachedCatalog(context, *attached);
 		}
 	}
@@ -1405,9 +1436,10 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff, bool strict_layout) {
+	const std::vector<std::string> &diff, bool strict_layout, bool layout_given) {
 	auto attached = std::make_shared<AttachedBackup>();
 	attached->name = name;
+	attached->layout_given = layout_given;
 	attached->wants_schema = std::move(wants_schema);
 	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout);
 	BindFiles bound(opened.binding);

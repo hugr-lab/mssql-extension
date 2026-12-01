@@ -87,6 +87,8 @@ struct MSSQLCatalogStartup {
 	//! settings, and the setting is GLOBAL: turning it off for a metadata
 	//! catalog must not change the user's own catalogs.
 	int8_t native_types = -1;
+	//! Spec 093 T6: the spatial_validate ATTACH option, 1 / 0 over mssql_spatial_validate, -1 unset.
+	int8_t spatial_validate = -1;
 	//! TEST ONLY (spec 080): mssql_test_dml_platform as it stood at ATTACH --
 	//! "fabric" / "synapse" / "sqlserver" make GetDmlCapabilities answer for
 	//! that platform, so its DML forms run against a SQL Server; empty = the
@@ -393,6 +395,10 @@ public:
 		return startup_.datetime2_read;
 	}
 	//! What this catalog reads geometry / geography as (spec 093 T5). Fixed at ATTACH.
+	//! Spec 093 T6: the spatial_validate ATTACH option (1 / 0), -1 when unset (the setting decides).
+	int8_t SpatialValidateOption() const {
+		return startup_.spatial_validate;
+	}
 	tds::GeometryAs GeometryAs() const {
 		return startup_.geometry_as;
 	}

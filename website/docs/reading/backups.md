@@ -621,7 +621,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
-| `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout |
+| `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |
 | `datetime2_7_as` | What its `datetime2(7)` columns are read as: `'timestamp_ns'` or `'timestamp'`, as `TYPE mssql`'s option ([above](#rows)); unset, the `mssql_datetime2_7_as` setting at ATTACH; a call's `datetime2_7_as :=` wins over it |
 
 The filters work as `TYPE mssql`'s. An object is kept when it passes the filter -- it matches it, or
@@ -818,24 +818,50 @@ on DuckDB's threads (about 15 % on one).
 
 A compressed or encrypted backup (`WITH COMPRESSION`, `WITH ENCRYPTION`, a TDE database's compressed backup) is a
 chain of blocks, each header followed by its payload, so the place of a block is known only from the one before it.
-By default a table's blocks are found by **resync**: a probe at any offset of the file takes the first of four
+By default a table's blocks are found by **resync**: a probe at any offset of the file takes the fourth of four
 block headers that follow one another, and a search over the probes finds the block holding an extent. The open
 reads the head of the file and the blocks of the catalog, and a scan reads the blocks of its own table. On object
-storage that is most of the gain: a table of 1M rows of a 150 MB backup read over R2 in 6 s and 20 MB instead of
-23 s and the whole file.
+storage that is most of the gain: a table of 1M rows of a 150 MB backup (MS_XPRESS) scanned over R2 in 6.4 s and
+26 MB instead of 40 s and the whole file, its open 1.1 s against 1.2 s; an encrypted backup stored uncompressed
+scans in 17.5 s and 76 MB instead of 176 s and 694 MB, its open 2.3 s against 1.6 s (its catalog past the head of
+the file costs one more request). Medians of 3. On a local disk the walk can be the faster: a large table's scan of
+the same MS_XPRESS backup takes 1.0 s by resync against 0.2 s by the walk, which decodes each block once.
 
-`strict_layout := true` (also an `ATTACH` option and the setting `mssql_backup_strict_layout`; the call's value
-wins, then the `ATTACH`'s, then the setting) walks the chain from its start or from an entry of its seek index
-instead, so a table deep in the file reads every byte before it. Both read the same rows.
+`strict_layout` walks the chain from its start or from an entry of its seek index instead, so a table deep in the
+file reads every byte before it. Both read the same rows. Under `strict_layout` every page read through such a
+container is also checked against its checksum, where its header says it has one (`PAGE_VERIFY CHECKSUM`, the
+default): a page that does not verify is the backup's error, which names it, and nothing is read in its place. The
+check costs nothing measurable (a 10M-row table: 0.208 s against 0.209 s). A plain backup's pages are read as the
+default reads them: they are the server's own copy, and `strict_layout` changes nothing else for such a backup. Where
+it is set:
 
-The reason it exists: a block of a compressed backup that does not compress is stored as it is, and row data of
-the database is in it verbatim. Someone who can write rows into the source database could plant a chain of
-fake block headers and fake pages there, which a probe that lands inside that block takes for real ones. The walk
-never does. Encrypted blocks hold ciphertext that no row can forge, but the walk applies to them alike. An importer
-that does not trust the rows of the backup it reads passes `strict_layout := true`.
+- Over files, a call's `strict_layout :=` wins, then the setting `mssql_backup_strict_layout`.
+- An attached backup's layout is fixed at its `ATTACH`, for every version of a history and every refresh: its
+  `strict_layout` option, else the setting at that moment. A call naming the attached backup with the other value
+  is refused by name. A backup attached while the setting was false is refused by name once the setting is true
+  (`DETACH` it and `ATTACH` it again), so a session that turns strict on is never read by resync behind its back;
+  one whose `ATTACH` said `strict_layout false` keeps its own choice, and one attached strict stays strict.
+
+The reason it exists: a block of a compressed backup that does not compress is stored as it is, and the row data
+of the database is in it verbatim. Someone who can write rows into the source database -- one large value that does
+not compress is enough -- could plant a chain of fake block headers there. A fake compressed block takes a few
+bytes, and what it decompresses to is a whole group of pages of the writer's choosing. A probe that lands inside
+that value takes the plant for real blocks, and nothing read after it tells: a forged page carries the page id and
+the allocation unit the reader looks for, and a page checksum is the forger's to compute. Such a page can stand in
+for another table's pages, or for the system tables' (the catalog) where they lie past the head of the file, which
+the open reads from its first block. A forged block found once is kept with the opened backup
+([below](#opening-a-backup-once)), so whether a later query meets it depends on what earlier searches found. This
+is a known risk of the default, accepted for the speed it buys. The walk never takes a planted header: it reaches a
+block only from the one before it. Encrypted blocks hold ciphertext that no row can forge, but the walk applies to
+them alike. An importer that does not trust the rows of the backup it reads sets `strict_layout`, for the session
+before its `ATTACH` and its calls, or per call:
 
 ```sql
+-- the session: every call, and every ATTACH, after it
+SET mssql_backup_strict_layout = true;
+-- one call
 SELECT count(*) FROM mssql_backup_scan('s3://backups/sales_full.bak', 'dbo', 'orders', strict_layout := true);
+-- one attached backup
 ATTACH 's3://backups/sales_full.bak' AS sales (TYPE mssql_backup, strict_layout true);
 ```
 
