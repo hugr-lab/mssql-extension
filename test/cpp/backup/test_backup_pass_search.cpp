@@ -402,6 +402,76 @@ int main() {
 			new ContainerPassMedium(skewed_access, skewed_starts.front(), pass_end, chain_end, BlockDecoder())));
 		Check(misses_of(skewed_all, skewed, skewed_starts, 800, {}) == 0,
 			  "an interpolated probe where the groups do not lie alike: every extent found, the zero groups none");
+
+		// Review of #702, finding 1: a sample far above whose extent lies few extents up -- what a probe keeps from a
+		// planted chain's block. The read-ahead toward an extent just past the one below is at most a window, not the
+		// distance to that sample (124 MB here; the review's demonstration read 185 MB in one buffer).
+		{
+			Bytes planted_file;
+			std::vector<uint64_t> planted_starts;
+			uint64_t planted_end = 0;
+			uint64_t planted_chain_end = 0;
+			container_of(uniform, planted_file, planted_starts, planted_end, planted_chain_end);
+			MemoryAccess planted_access("planted.bak", planted_file.data(), planted_file.size());
+			const std::vector<uint64_t> &starts = planted_starts;
+			PassSearch planted(std::unique_ptr<PassMedium>(new ContainerPassMedium(
+				planted_access, planted_starts.front(), planted_end, planted_chain_end, BlockDecoder())));
+			PassSample low;
+			low.position = starts[10];
+			low.next = starts[11];
+			low.extent = E(1, 10);
+			PassSample far;
+			far.position = starts[1900];
+			far.next = starts[1901];
+			far.extent = E(1, 12);
+			planted.Place(low);
+			planted.Place(far);
+			uint64_t found_at = 0;
+			bool found = false;
+			const std::string error = ErrorOf([&]() { found = planted.Find(E(1, 11), found_at); });
+			Check(planted.BytesRead() <= PassSearch::WINDOW_BYTES + 2 * ContainerPassMedium::MAX_BLOCK_BYTES &&
+					  ((found && found_at == starts[11]) || error.find("OrderBroken") == 0),
+				  "a planted far sample: the read-ahead one window (" + std::to_string(planted.BytesRead() >> 10) +
+					  " KB read), then " + (error.empty() ? std::string("found") : error.substr(0, 60)));
+			// Keep's order check through Place (the chain's next block, review of #702): a block naming an extent
+			// below one kept at a lower position is OrderBroken, which the index answers by mapping the pass.
+			PassSample back;
+			back.position = starts[30];
+			back.next = starts[31];
+			back.extent = E(1, 5);
+			Check(ErrorOf([&]() { planted.Place(back); }).find("OrderBroken") == 0,
+				  "a placed block out of the samples' order: OrderBroken");
+		}
+
+		// Review of #702, finding 3: extent numbers not spread evenly (each group's about 0.85 % past the one before):
+		// every extent found, a cold lookup within twice the bisection's reads.
+		{
+			std::vector<ExtentId> geometric;
+			double x = 10;
+			for (uint32_t g = 0; g < 2000; g++) {
+				geometric.push_back(E(1, g + static_cast<uint32_t>(x)));
+				x *= 1.0085;  // the last near 2.2e8: a page id (extent x 8) fits 32 bits
+			}
+			Bytes geometric_file;
+			std::vector<uint64_t> geometric_starts;
+			container_of(geometric, geometric_file, geometric_starts, pass_end, chain_end);
+			MemoryAccess geometric_access("geometric.bak", geometric_file.data(), geometric_file.size());
+			uint64_t worst = 0;
+			bool cold_found = true;
+			for (uint32_t g = 7; g < 2000; g += 61) {
+				PassSearch cold(std::unique_ptr<PassMedium>(new ContainerPassMedium(
+					geometric_access, geometric_starts.front(), pass_end, chain_end, BlockDecoder())));
+				uint64_t got = 0;
+				cold_found = cold_found && cold.Find(geometric[g], got) && got == geometric_starts[g];
+				worst = std::max<uint64_t>(worst, cold.Reads());
+			}
+			PassSearch geometric_all(std::unique_ptr<PassMedium>(new ContainerPassMedium(
+				geometric_access, geometric_starts.front(), pass_end, chain_end, BlockDecoder())));
+			Check(cold_found && worst <= 2 * 9 + 2 &&
+					  misses_of(geometric_all, geometric, geometric_starts, geometric.back().extent + 1, {}) == 0,
+				  "extent numbers spread geometrically: every one found, a cold lookup in at most " +
+					  std::to_string(worst) + " reads (bisecting: 9)");
+		}
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;

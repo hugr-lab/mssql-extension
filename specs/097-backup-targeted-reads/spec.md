@@ -475,6 +475,35 @@ task that read it, no cache):
     `ExtentCopy` (64 KB a task) stays outside D17's reservation, as a task's page buffer does; the change listing's
     units stay 64 pages (`backup_change_collector`: a unit there is pairing work, not reads).
 
+- **The second review of #702** (cc27c5a7):
+  - **The read-ahead is at most a window.** `per_extent` is the bounding samples' bytes over their extent numbers, so a
+    sample far above whose extent lies a few extents up -- what a probe keeps from a planted chain's block -- made it
+    the whole distance: one read, one buffer, of 185 MB in the review's demonstration (tens of GB on a large backup).
+    `limit` is now `from + min(ahead, span, WindowSpan())`, a window that falls short followed by a probe
+    (`test_backup_pass_search`: such a sample costs 1.1 MB, then `OrderBroken`, where it cost the interval).
+  - **One rule for a group's units**: `GroupNames` / `GroupContradicts` (a located group) count a unit as
+    `ScanGroup` does (the header scan) -- an all-zero unit and a pad name nothing, a version-0 unit with bytes in it
+    (a page caught while it was formatted) names its place like a page and is checked (`KindOf`).
+  - **The XPRESS input's end in whole words**: a word's bits are taken from its high byte first, so a word the window
+    took a bit of needs both bytes; counted in bytes, a 257-byte stream's first bit came from the missing high byte of
+    its word at 256-257 (`test_backup_xpress`; the reference decoder of `test_backup_xpress_diff` takes the same rule).
+  - **A probe reads a block's prefix only, not its payload**: `GroupOf` decoded only the prefix but read the whole
+    payload when the probe's buffer did not hold it; it now reads `PrefixInput` bytes, the rest only for a block
+    decoded whole (prefix decoding and prefix I/O alike).
+  - **`PrimeTail` only for an interval past a window**: a lookup a local window answers no longer waits on the pass's
+    tail.
+  - **A unit is at most a task's share** (`UnitPagesOf`): 200 pages of 1000 rows on two tasks wanted 410 pages a unit
+    (a vector's rows), the whole partition one task's.
+  - **Interpolation where extent numbers are not spread evenly** costs more reads than bisection, within twice its:
+    extents each about 0.85 % past the one before, a cold lookup in at most 15 reads against bisection's 9
+    (`test_backup_pass_search`; the review measured 17 at 0.95 %, 0 wrong answers anywhere). The mean is better on
+    uniform data.
+  - Answers: a window that finds nothing is not kept as empty past its last group -- an empty span must end where a
+    group starts, and a window ends past its `limit` inside a block it does not name (tried: the next search started
+    inside a block); `test_backup_xpress` ran past its own expected output for "a match before the block's start"
+    (the test's builder, not the decoder), fixed; a next block's three reads (header, prefix, payload) fall in the
+    file layer's 2 MiB cache blocks: one GET, two where the block crosses a cache block's end.
+
   Left for the rest of task 4: values stored off row by tree levels per chunk.
 
 ## Testing and acceptance

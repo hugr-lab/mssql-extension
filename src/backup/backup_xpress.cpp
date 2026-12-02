@@ -247,7 +247,9 @@ static void XpressDecode(const uint8_t *input, size_t input_size, uint8_t *outpu
 	// otherwise decode the zeros the window was filled with past the end: refused here -- a prefix too,
 	// whose stream goes on past it (review of #702: a prefix decoded 40 bytes out of 32 bits' worth of
 	// input, the zero-filled lookahead, where the whole decode refused the same input).
-	const size_t unconsumed_bytes = static_cast<size_t>(16 + extra) / 8;
+	// Counted in whole 16-bit words (review of #702): a word's bits are taken from its high byte first, so a word the
+	// window took one bit of needs both its bytes, the high one the later in the input.
+	const size_t unconsumed_bytes = static_cast<size_t>(16 + extra) / 16 * 2;
 	const size_t consumed_end = window_end - unconsumed_bytes > bytes_end ? window_end - unconsumed_bytes : bytes_end;
 	if (consumed_end > input_size) {
 		Fail("the input ends before the bits the output needs", pos, produced);

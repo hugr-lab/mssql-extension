@@ -1665,45 +1665,56 @@ void PageIndex::VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, 
 
 namespace {
 
-//! Whether the decoded group `units` is extent `first` of `file`: a unit that is a page (version 1, not a pad) names
-//! it at its place, and none names another, and none is of a version a group does not hold (ScanGroup refuses it).
-//! False when none is a page (nothing to tell it by).
+//! How a unit of a decoded group counts, by ScanGroup's rule (review of #702: one rule for the header scan and the
+//! located groups): none (an all-zero unit, a pad), a page naming its place (version 1, or version 0 with bytes in it
+//! -- a page caught while it was formatted names its extent like a page), or a unit a group does not hold.
+enum class UnitKind { None, Page, Foreign };
+
+UnitKind KindOf(const uint8_t *unit) {
+	if (unit[0] == 0) {
+		for (size_t i = 1; i < PAGE_SIZE; i++) {
+			if (unit[i] != 0) {
+				return UnitKind::Page;
+			}
+		}
+		return UnitKind::None;
+	}
+	if (unit[0] != PAGE_HEADER_VERSION) {
+		return UnitKind::Foreign;
+	}
+	return unit[1] == PAGE_TYPE_PAD ? UnitKind::None : UnitKind::Page;
+}
+
+//! Whether page unit `unit` names place `k` of extent `first` of `file`.
+bool NamesPlace(const uint8_t *unit, uint16_t file, uint32_t first, uint32_t k) {
+	const uint32_t id = static_cast<uint32_t>(unit[32]) | static_cast<uint32_t>(unit[33]) << 8 |
+						static_cast<uint32_t>(unit[34]) << 16 | static_cast<uint32_t>(unit[35]) << 24;
+	const uint16_t id_file = static_cast<uint16_t>(unit[36] | unit[37] << 8);
+	return id == first + k && id_file == file;
+}
+
+//! Whether the decoded group `units` is extent `first` of `file`: every unit that is a page (KindOf) names it at its
+//! place, and none is a unit a group does not hold. False when none is a page (nothing to tell it by).
 bool GroupNames(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
 	bool named = false;
 	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
 		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
-		if (unit[0] != 0 && unit[0] != PAGE_HEADER_VERSION) {
+		const UnitKind kind = KindOf(unit);
+		if (kind == UnitKind::Foreign || (kind == UnitKind::Page && !NamesPlace(unit, file, first, k))) {
 			return false;
 		}
-		if (unit[0] != PAGE_HEADER_VERSION || unit[1] == PAGE_TYPE_PAD) {
-			continue;
-		}
-		const uint32_t id = static_cast<uint32_t>(unit[32]) | static_cast<uint32_t>(unit[33]) << 8 |
-							static_cast<uint32_t>(unit[34]) << 16 | static_cast<uint32_t>(unit[35]) << 24;
-		const uint16_t id_file = static_cast<uint16_t>(unit[36] | unit[37] << 8);
-		if (id != first + k || id_file != file) {
-			return false;
-		}
-		named = true;
+		named = named || kind == UnitKind::Page;
 	}
 	return named;
 }
 
-//! Whether the decoded group `units` contradicts its being extent `first` of `file`: a page of it names another
-//! place, or a unit is of a version a group does not hold. A group of no page (zero units) contradicts nothing.
+//! Whether the decoded group `units` contradicts its being extent `first` of `file`: a page of it (KindOf) names
+//! another place, or a unit is one a group does not hold. A group of no page (zero units, pads) contradicts nothing.
 bool GroupContradicts(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
 	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
 		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
-		if (unit[0] != 0 && unit[0] != PAGE_HEADER_VERSION) {
-			return true;
-		}
-		if (unit[0] != PAGE_HEADER_VERSION || unit[1] == PAGE_TYPE_PAD) {
-			continue;
-		}
-		const uint32_t id = static_cast<uint32_t>(unit[32]) | static_cast<uint32_t>(unit[33]) << 8 |
-							static_cast<uint32_t>(unit[34]) << 16 | static_cast<uint32_t>(unit[35]) << 24;
-		const uint16_t id_file = static_cast<uint16_t>(unit[36] | unit[37] << 8);
-		if (id != first + k || id_file != file) {
+		const UnitKind kind = KindOf(unit);
+		if (kind == UnitKind::Foreign || (kind == UnitKind::Page && !NamesPlace(unit, file, first, k))) {
 			return true;
 		}
 	}
