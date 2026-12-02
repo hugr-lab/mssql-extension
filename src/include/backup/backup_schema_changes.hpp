@@ -47,9 +47,10 @@ struct SchemaChange {
 	bool has_definition = false, has_old_definition = false;
 	std::string definition, old_definition;
 	std::string reason;	 // table_reload's, and a definition that could not be read
-	//! table_truncated's / partition_switched_out's partitions (by number); a table_reload's when it reloads only
-	//! these, a clustered columnstore's partitions a REBUILD gave rowsets of their own (spec 088 acceptance 8; empty:
-	//! the whole table); empty otherwise.
+	//! table_truncated's / partition_switched_out's partitions (by number: the older state's for a switch out); a
+	//! table_reload's of a clustered columnstore REBUILD (spec 088 acceptance 8): the newer state's numbers of the
+	//! partitions whose rows got new keys -- advisory, since the row changes read any reload's newer state whole
+	//! (IsReload); empty (the function's NULL) for a reload of the whole table and every other event.
 	std::vector<int32_t> partitions;
 };
 
@@ -60,9 +61,10 @@ using ViewDefinition = std::function<std::string(bool old_state, const CatalogVi
 //! reloads and drops, then each kept table's rename, reload, truncation, switch out and columns (renames,
 //! drops, additions, type and nullability changes), then the tables created; the views after the tables.
 //! Not events: a column's collation, identity, computed definition, sparseness or alias type schema
-//! alone; a table recreated under another case of its name (names compare as bytes). A clustered columnstore's
-//! partitions whose rows moved to rowsets of their own (a REBUILD; spec 088 acceptance 8) are a `table_reload` of those
-//! partitions, and a table made a clustered columnstore or no longer one a `table_reload` of the whole table.
+//! alone; a table recreated under another case of its name (names compare as bytes). A clustered columnstore whose
+//! rows moved to rowsets of their own (a REBUILD; spec 088 acceptance 8) is a `table_reload` naming the partitions
+//! (`partitions`, advisory) where the numbers pair, of the whole table where they do not; a table made a clustered
+//! columnstore or no longer one is a `table_reload` of the whole table.
 //! `history_break`: the two states are of a database restored or recreated between them -- object ids compare as
 //! nothing, so every table of the new state is a `table_reload` and one the old state alone has is dropped, by name.
 //! `old_owners` / `new_owners`: the models a rowset's owner is found in, every object's where the models compared are

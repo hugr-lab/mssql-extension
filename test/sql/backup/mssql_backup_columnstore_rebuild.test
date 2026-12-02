@@ -3,10 +3,12 @@
 # group: [backup]
 #
 # The fixture (test/backup/gen/columnstore_rebuild.sql, then columnstore_rebuild_changes.sql's differential): a REBUILD
-# gives a columnstore new rowsets (E11), and a compressed row's key holds its rowset (D3), so it is a table_reload of the
-# partitions rebuilt; a heap made a columnstore and a columnstore made a heap are a table_reload of the whole table. A
-# TRUNCATE keeps the rowset: table_truncated. No event for a sliding window over empty partitions (a switch out to a
-# table since dropped, a MERGE, a SPLIT), a REORGANIZE, a rowstore's REBUILD. No SQL Server.
+# gives a columnstore new rowsets (E11), and a compressed row's key holds its rowset (D3), so it is a table_reload naming
+# the partitions rebuilt (the newer state's numbers, advisory: the row changes read any reload whole); a REBUILD whose
+# partition a MERGE renumbered in the same window (cs_slide), a heap made a columnstore, a columnstore made a heap, an
+# empty one too (cs_empty), are a table_reload of the whole table, `partitions` NULL. A TRUNCATE keeps the rowset:
+# table_truncated. No event for a sliding window over empty partitions (a switch out to a table since dropped, a MERGE,
+# a SPLIT), a REORGANIZE, a rowstore's REBUILD. The pair is the oracle lane's columnstore_rebuild_over. No SQL Server.
 
 require mssql
 
@@ -20,11 +22,20 @@ query TTTT
 SELECT change_type, name, partitions, reason
 FROM mssql_backup_schema_changes(getvariable('f'), diff := getvariable('d')) WHERE NOT is_ms_shipped ORDER BY name;
 ----
+table_reload	cs_empty	NULL	no longer a clustered columnstore: its rows are keyed by page since, not by rowgroup
 table_reload	cs_from_heap	NULL	made a clustered columnstore: its rows are keyed by rowgroup since, not by page
-table_reload	cs_part	[2]	partition 2: its rows moved to a rowset of their own (a REBUILD), and a clustered columnstore's row is keyed by its rowset, so every key there changed
+table_reload	cs_part	[2]	partition 2: its rows moved to a rowset of their own (a REBUILD, or a switch out and a load), and a clustered columnstore's row is keyed by its rowset, so every key there changed
+table_reload	cs_slide	NULL	rows of the clustered columnstore left rowsets no table keeps and arrived in rowsets of their own under other partition numbers (2 in the newer state: a REBUILD beside a MERGE or SPLIT, the index made on another scheme, a switch out beside a switch in), so the keys that changed cannot be told by partition
 table_reload	cs_to_heap	NULL	no longer a clustered columnstore: its rows are keyed by page since, not by rowgroup
 table_truncated	cs_trunc	[1]	NULL
-table_reload	cs_whole	[1]	partition 1: its rows moved to a rowset of their own (a REBUILD), and a clustered columnstore's row is keyed by its rowset, so every key there changed
+table_reload	cs_whole	[1]	partition 1: its rows moved to a rowset of their own (a REBUILD, or a switch out and a load), and a clustered columnstore's row is keyed by its rowset, so every key there changed
+
+# No event of an internal table (IT) or a system one: a columnstore's delta stores and delete bitmap are rowsets of the
+# table itself (measured on 2022 and 2025, the same events).
+query I
+SELECT count(*) FROM mssql_backup_schema_changes(getvariable('f'), diff := getvariable('d')) WHERE is_ms_shipped;
+----
+0
 
 # The states the events are between: the full's partitions, and the overlay's rows.
 query TTIII
@@ -32,12 +43,17 @@ SELECT table_name, shape, p.partition_number, len(p.rowgroups), p.rows
 FROM (SELECT table_name, shape, unnest(partitions) AS p FROM mssql_backup_tables(getvariable('f')) WHERE schema_name = 'dbo')
 ORDER BY 1, 3;
 ----
+cs_empty	columnstore	1	0	0
 cs_from_heap	heap	1	0	500
 cs_part	columnstore	1	1	999
 cs_part	columnstore	2	1	1000
 cs_part	columnstore	3	1	1000
 cs_part	columnstore	4	0	0
 cs_reorg	columnstore	1	1	1000
+cs_slide	columnstore	1	1	999
+cs_slide	columnstore	2	0	0
+cs_slide	columnstore	3	1	1000
+cs_slide	columnstore	4	1	500
 cs_to_heap	columnstore	1	1	400
 cs_trunc	columnstore	1	1	1000
 cs_whole	columnstore	1	1	3000
@@ -54,12 +70,14 @@ SELECT t, count(*), sum(id) FROM (
 	UNION ALL SELECT 'cs_from_heap', id FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_from_heap', diff := getvariable('d'))
 	UNION ALL SELECT 'cs_trunc', id FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_trunc', diff := getvariable('d'))
 	UNION ALL SELECT 'cs_window', id FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_window', diff := getvariable('d'))
-	UNION ALL SELECT 'cs_reorg', id FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_reorg', diff := getvariable('d')))
+	UNION ALL SELECT 'cs_reorg', id FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_reorg', diff := getvariable('d'))
+	UNION ALL SELECT 'cs_slide', id FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_slide', diff := getvariable('d')))
 GROUP BY t ORDER BY t;
 ----
 cs_from_heap	500	125250
 cs_part	2999	4498500
 cs_reorg	1000	500500
+cs_slide	1500	4124250
 cs_trunc	10	55
 cs_whole	3000	4501500
 cs_window	1000	2499500
@@ -76,3 +94,9 @@ SELECT change_type, count(*), sum(id) FROM mssql_backup_table_changes(getvariabl
 GROUP BY ALL;
 ----
 insert	400	80200
+
+# An empty one made an empty heap: listed, no rows (review of #717: it was refused for its older state's columnstore).
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_empty', diff := getvariable('d'));
+----
+0

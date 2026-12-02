@@ -18,6 +18,8 @@ CREATE PARTITION FUNCTION pf_rb (int) AS RANGE RIGHT FOR VALUES (1000, 2000, 300
 CREATE PARTITION SCHEME ps_rb AS PARTITION pf_rb ALL TO ([PRIMARY]);
 CREATE PARTITION FUNCTION pf_win (int) AS RANGE RIGHT FOR VALUES (1000, 2000, 3000);
 CREATE PARTITION SCHEME ps_win AS PARTITION pf_win ALL TO ([PRIMARY]);
+CREATE PARTITION FUNCTION pf_slide (int) AS RANGE RIGHT FOR VALUES (1000, 2000, 3000);
+CREATE PARTITION SCHEME ps_slide AS PARTITION pf_slide ALL TO ([PRIMARY]);
 GO
 -- Partitions 1-3 hold rows, 4 none; the changes rebuild partition 2.
 CREATE TABLE dbo.cs_part (id int NOT NULL, v int NULL, INDEX cci CLUSTERED COLUMNSTORE) ON ps_rb (id);
@@ -45,6 +47,15 @@ CREATE TABLE dbo.cs_window (id int NOT NULL, v int NULL, INDEX cci CLUSTERED COL
 INSERT INTO dbo.cs_window SELECT value, value FROM GENERATE_SERIES(1, 999);
 INSERT INTO dbo.cs_window SELECT value, value FROM GENERATE_SERIES(2000, 2999);
 ALTER INDEX cci ON dbo.cs_window REBUILD WITH (MAXDOP = 1);
+-- A slide and a REBUILD in one window (review of #717): rows in partitions 1, 3 and 4; partition 1 switched out to a
+-- table since dropped, the empty 1 and 2 merged, then the old partition 3 -- now 2 -- rebuilt. Its rows arrive under
+-- another number than they left: the table's reload.
+CREATE TABLE dbo.cs_slide (id int NOT NULL, v int NULL, INDEX cci CLUSTERED COLUMNSTORE) ON ps_slide (id);
+INSERT INTO dbo.cs_slide SELECT value, value FROM GENERATE_SERIES(1, 999);
+INSERT INTO dbo.cs_slide SELECT value, value FROM GENERATE_SERIES(2000, 3499);
+ALTER INDEX cci ON dbo.cs_slide REBUILD WITH (MAXDOP = 1);
+-- An empty clustered columnstore, made an empty heap: a change of shape with no rows.
+CREATE TABLE dbo.cs_empty (id int NOT NULL, INDEX cci CLUSTERED COLUMNSTORE);
 -- A delta store, compressed by a REORGANIZE.
 CREATE TABLE dbo.cs_reorg (id int NOT NULL, INDEX cci CLUSTERED COLUMNSTORE);
 INSERT INTO dbo.cs_reorg SELECT value FROM GENERATE_SERIES(1, 1000);
