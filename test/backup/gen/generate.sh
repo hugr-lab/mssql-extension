@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml"; json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -49,8 +49,12 @@
 # beside its rows as a heap (cs_enc_*, spec 088 task 3), every string form under encoding 3 (cs_str, cs_str_local,
 # beside cs_str_rows, task 4), encoding 5 (cs_vld beside cs_vld_rows, task 5); the background tuple mover held (trace
 # flag 634); columnstore_full, compressed, with the server's
-# rowgroups, segments and dictionaries from columnstore_golden.sql; 2022 on (GENERATE_SERIES); not run by default;
-# committed under test/data/backup/columnstore);
+# rowgroups, segments and dictionaries from columnstore_golden.sql; 2022 on (GENERATE_SERIES); run by default since
+# spec 088 task 8, compared in the oracle lane; committed under test/data/backup/columnstore);
+# columnstore_more.sql, spec 088 task 8's cases (the review of #705): columns added after compression, a CCI beside
+# B-tree indexes, incompressible (max) values past 64 KB, each beside its heap, then columnstore_more_changes.sql's
+# differential (columnstore_more_full, columnstore_more_diff, paired as columnstore_more_over); 2022 on; committed under
+# test/data/backup/columnstore);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
 # script reads, held in its first data pass and inside its second (review of #591: tail_window_full, compared
 # with its RESTORE as compare_rows.sh's FUZZY; committed under test/data/backup/tail_window, made by its
@@ -87,7 +91,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -230,7 +234,7 @@ for fixture in ${FIXTURES}; do
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
 		continue
 	fi
-	if [ "${major}" -lt 16 ] && [ "${fixture}" = columnstore ]; then
+	if [ "${major}" -lt 16 ] && { [ "${fixture}" = columnstore ] || [ "${fixture}" = columnstore_more ]; }; then
 		# GENERATE_SERIES is 2022's; the oracle matrix's columnstore sets on 2017 / 2019 are spec 088 task 8's.
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no GENERATE_SERIES (2022 on)"
 		continue
@@ -426,6 +430,17 @@ for fixture in ${FIXTURES}; do
 		sql -d bak_columnstore -v OUTPREFIX="${DIR}/columnstore_full" -s '|' -W -i /tmp/gen/columnstore_golden.sql
 		for kind in rowgroups segments dictionaries; do extras+=("columnstore_full.${kind}.txt"); done
 		sets+=("columnstore_full|columnstore_full.bak")
+		;;
+	columnstore_more)
+		# Spec 088 task 8 (the review of #705): columns added after compression, a CCI with a nonclustered primary key,
+		# incompressible (max) values past 64 KB, each beside its heap; the server's rowgroups, segments and dictionaries
+		# right after the full backup; then a differential over it (columnstore_more_changes.sql), paired as an overlay.
+		golden bak_cs_more columnstore_more_full
+		sql -d bak_cs_more -v OUTPREFIX="${DIR}/columnstore_more_full" -s '|' -W -i /tmp/gen/columnstore_golden.sql
+		for kind in rowgroups segments dictionaries; do extras+=("columnstore_more_full.${kind}.txt"); done
+		run_sql columnstore_more_changes.sql
+		sets+=("columnstore_more_full|columnstore_more_full.bak" "columnstore_more_diff|columnstore_more_diff.bak")
+		overlays+=("columnstore_more_over|columnstore_more_full|columnstore_more_diff")
 		;;
 	names)
 		# Names DuckDB holds otherwise (spec 085 PR 4b): a case-sensitive database, spaces, quotes.

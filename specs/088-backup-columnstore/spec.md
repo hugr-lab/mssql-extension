@@ -600,6 +600,37 @@ Costs follow E5§7, without its NCCI share.
    - 7c: rowgroup elimination with filter pushdown, measured.
 
 8. Oracle matrix (E5's scripts) and the five fuzz harnesses — 6 d
+
+   **Built (2026-12-02), the review of #705's A1, A2, A4, A5, B5:**
+   - **A1.** `columnstore` and `columnstore_more` run by default (2022 on: GENERATE_SERIES) and their full sets, and
+     the overlay `columnstore_more_over`, are compared with the server in the oracle lane (`compare_rows.sh`'s and
+     `backup-oracle.yml`'s QUIET / OVERLAYS): a compressed rowgroup's rows against the restored database's.
+   - **`columnstore_more`** (a database of its own, so `columnstore_full`'s ids and pages stay as its tests know them),
+     every CCI beside its heap, equal both ways in the full and through its differential
+     (`mssql_backup_columnstore_more.test`); its catalog equals the server's views (`test_backup_columnstore`):
+     - **A2, measured on 2022:** columns added after compression get a segment in the old rowgroup from the server --
+       a nullable one encoding 2 of its NULLs, `NOT NULL DEFAULT 42` encoding 2 of 42, a string default encoding 3, a
+       (max) one its NULLs -- so the reader reads them as the server does; the "no segment: NULL" path stays for what a
+       fixture has not shown (D5).
+     - **A4:** a CCI beside a nonclustered primary key and a second B-tree index records its deletes and updates in the
+       delete bitmap alone (equal to its twin after both). It holds a hidden column, the row locator the B-tree
+       indexes map to: the server lists its segments under `column_id` 65535 (no `sys.columns` row), the reader finds
+       it past the table's hbcolids, and the scan never projects it. Uses left for later, not needed to read: an index
+       seek through the B-tree for a key filter (backup pushdown, its own spec), and a row identity that survives the
+       tuple mover for 089's changes of a CCI with B-tree indexes (the locator's meaning to be measured first).
+     - **B5:** incompressible `varbinary(max)` values past 64 KB keep a dictionary (encoding 3), whether three values
+       repeat or each row has its own; each value past 8,000 bytes is an entry of its own row's, not shared (273
+       entries for 3 distinct values over 300 rows: the fixture keeps 12 and 8 rows). Their blobs' frames read whole.
+     - **A5:** a differential over it -- deletes, updates, a trickle insert, a REORGANIZE, a column added after the
+       full -- read through `diff :=` equal to its twins.
+
+   - **B4:** `fuzz_backup_cs_container` fuzzes `UnwrapBlob` (the first parser of every ARCHIVE blob and every (max)
+     dictionary), seeded with the fixture's wrapped blobs: an unwrapped blob no larger than its bound or than its
+     frames can make, the same twice, refused under a smaller bound. A delete bitmap has no harness of its own: its
+     records are CD records read by the record reader (`ForEachPageRow`), which `fuzz_backup_cd` and
+     `fuzz_backup_record` fuzz; `DeleteBitmap::Read` adds only the tuple checks over a whole backup.
+
+   Left of task 8: the oracle matrix on 2017 / 2019 (GENERATE_SERIES to be replaced in both scripts).
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
    - a tail holding only a REORGANIZE: `stale`, counted through the FORMAT_PAGE images (D6);
    - three held placements, each a consistent copy (D6);
@@ -633,10 +664,7 @@ Fixed in the PR:
 - Docs: backups.md no longer says a CCI is refused, documents `partitions[].rowgroups` and that `max_memory` does not
   bound a CCI scan yet; CLAUDE_FUNCTIONS.md; this spec's nits.
 
-Task 8 (fixtures and the server's comparison): A1 (`columnstore` in the default fixtures from 2022 and the oracle
-lane's lists), A2 (ADD COLUMN after compression, nullable and NOT NULL with a default), A4 (a CCI with a nonclustered
-B-tree primary key, its deletes), A5 (`diff :=` over a CCI), B5 (an incompressible `varbinary(max)` past 64 KB under
-encodings 3 and 5). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes). B4:
+Task 8 (fixtures and the server's comparison): A1, A2, A4, A5 and B5 built (task 8 above). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes). B4:
 `fuzz_backup_cs_container` and `fuzz_backup_cs_delete_bitmap`, with task 8.
 
 ## Risks
