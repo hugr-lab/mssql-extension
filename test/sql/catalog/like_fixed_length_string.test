@@ -1,0 +1,71 @@
+# name: test/sql/catalog/like_fixed_length_string.test
+# description: LIKE on a char(n) / nchar(n) column is decided on the value as read, its padding trimmed (#653)
+# group: [catalog]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# A fixed-length column is stored blank-padded and read trimmed. The server matched LIKE against the padded value:
+# 'ab   ' failed LIKE '%b' and passed LIKE 'ab_%', where DuckDB's 'ab' does the opposite. Both writers now send
+# RTRIM(column) LIKE …, for the LIKE operator and the prefix / suffix / contains functions alike. Found by #633's
+# property tests.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS lfl (TYPE mssql);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS lfls (TYPE mssql, remote_pushdown false);
+
+statement ok
+SELECT mssql_exec('lfl', 'DROP TABLE IF EXISTS dbo.c653_nc; CREATE TABLE dbo.c653_nc (k int NOT NULL PRIMARY KEY,
+	nc nchar(5) COLLATE Latin1_General_100_BIN2 NULL, c char(5) COLLATE Latin1_General_100_BIN2 NULL);
+	INSERT INTO dbo.c653_nc VALUES (0, N''ab'', ''ab''), (1, N''a'', ''a'')');
+
+foreach db lfl lfls
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE nc LIKE '%b';
+----
+0
+
+# 'ab' is two characters: 'a_' matches it, 'ab___' and 'ab_%' do not.
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE nc LIKE 'a_';
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE nc LIKE 'ab___';
+----
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE nc LIKE 'ab_%';
+----
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE c LIKE '%b';
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE suffix(c, 'b');
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE contains(nc, 'b ');
+----
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE nc NOT LIKE '%b' ORDER BY k;
+----
+1
+
+endloop
+
+statement ok
+SELECT mssql_exec('lfl', 'DROP TABLE dbo.c653_nc');

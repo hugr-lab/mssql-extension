@@ -1222,6 +1222,14 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 			MSSQL_FILTER_DEBUG_LOG(1, "EncodeFunctionExpression: argument encoding failed for %s", func_name.c_str());
 			return {"", false};
 		}
+		if (func_name == "+" || func_name == "-" || func_name == "*" || func_name == "/") {
+			// A money column computed in the DECIMAL DuckDB reads it as, not in money (#653).
+			const auto *column = ColumnInfoOf(*arg, ctx);
+			if (column) {
+				result.sql =
+					ExpressionVocabulary::ArithmeticOperand(result.sql, arg->GetReturnType(), column->sql_type_name);
+			}
+		}
 		encoded_args.push_back(result.sql);
 	}
 
@@ -1802,9 +1810,9 @@ ExpressionEncodeResult FilterEncoder::EncodeLikePattern(const std::string &funct
 	// Spec 076: the pattern is compared with the column, so it is declared from
 	// it (a varchar column keeps a seekable prefix pattern); without a sink this
 	// is the N'...' literal it always was.
-	std::string like_pattern =
-		EncodeConstantValue(Value(pattern_text), LogicalType::VARCHAR, child_ctx, ColumnInfoOf(column_expr, ctx));
-	std::string sql = ExpressionVocabulary::Like(column_result.sql, like_pattern);
+	const auto *column = ColumnInfoOf(column_expr, ctx);
+	std::string like_pattern = EncodeConstantValue(Value(pattern_text), LogicalType::VARCHAR, child_ctx, column);
+	std::string sql = ExpressionVocabulary::Like(column_result.sql, like_pattern, column && column->IsBlankPadded());
 
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeLikePattern: encoded -> %s", sql.c_str());
 	return {sql, true};

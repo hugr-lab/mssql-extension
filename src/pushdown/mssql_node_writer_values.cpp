@@ -704,7 +704,10 @@ bool NodeWriter::WriteNegation(const FunctionExpression &fn, const Operand &oper
 	if (!mapping) {
 		return Veto(why);
 	}
-	out.sql = ExpressionVocabulary::ApplyFunction(*mapping, {operand.sql});
+	out.sql = ExpressionVocabulary::ApplyFunction(
+		*mapping, {operand.column ? ExpressionVocabulary::ArithmeticOperand(operand.sql, operand.type,
+																			operand.column->sql_type_name)
+								  : operand.sql});
 	out.type = operand.type;
 	out.kind = operand.kind;
 	out.type_uncertain = operand.type_uncertain;
@@ -797,7 +800,11 @@ bool NodeWriter::WriteBinaryArithmetic(const FunctionExpression &fn, Operand &le
 	if (!mapping) {
 		return Veto(why);
 	}
-	out.sql = ExpressionVocabulary::ApplyFunction(*mapping, {left.sql, right.sql});
+	// A money column computed in the DECIMAL DuckDB reads it as, not in money (#653).
+	auto operand = [](const Operand &o) {
+		return o.column ? ExpressionVocabulary::ArithmeticOperand(o.sql, o.type, o.column->sql_type_name) : o.sql;
+	};
+	out.sql = ExpressionVocabulary::ApplyFunction(*mapping, {operand(left), operand(right)});
 	out.kind = ComparableKind::ExactNumeric;
 	if (left.type.id() != LogicalTypeId::DECIMAL) {
 		out.type = left.type;
@@ -962,7 +969,8 @@ bool NodeWriter::WriteLike(const FunctionExpression &fn, std::string &sql) {
 		// A LIKE pattern is limited to 8000 bytes on the server.
 		return Veto("a LIKE pattern past 4000 characters");
 	}
-	const std::string like = ExpressionVocabulary::Like(value.sql, Parameter(value.column, Value(text)));
+	const std::string like = ExpressionVocabulary::Like(value.sql, Parameter(value.column, Value(text)),
+														value.column && value.column->IsBlankPadded());
 	sql = name == "!~~" ? ExpressionVocabulary::Not(like) : like;
 	return true;
 }

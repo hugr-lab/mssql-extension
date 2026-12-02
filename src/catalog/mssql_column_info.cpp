@@ -535,6 +535,10 @@ bool MSSQLColumnInfo::OrdersLikeDuckDBAsBytes() const {
 	return lower_type == "varchar";
 }
 
+bool MSSQLColumnInfo::IsBlankPadded() const {
+	return StringUtil::CIEquals(sql_type_name, "char") || StringUtil::CIEquals(sql_type_name, "nchar");
+}
+
 bool MSSQLColumnInfo::IsSpatialType(const string &sql_type_name) {
 	string lower_type = sql_type_name;
 	std::transform(lower_type.begin(), lower_type.end(), lower_type.begin(),

@@ -1,0 +1,62 @@
+# name: test/sql/catalog/money_arithmetic_filter.test
+# description: Arithmetic over a money / smallmoney column in a filter is computed in the DECIMAL DuckDB reads it as (#653)
+# group: [catalog]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# DuckDB reads smallmoney as DECIMAL(10,4) and money as DECIMAL(19,4), and adds them in a wider DECIMAL. The server's
+# smallmoney + smallmoney stays smallmoney (money + money money), so a pushed filter failed with 8115 where DuckDB's
+# sum fits. Both writers now cast such a column to its DECIMAL when it is an operand of + - * / or a negation.
+# Found by #633's property tests.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS maf (TYPE mssql);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mafs (TYPE mssql, remote_pushdown false);
+
+statement ok
+SELECT mssql_exec('maf', 'DROP TABLE IF EXISTS dbo.c653_sm; CREATE TABLE dbo.c653_sm (k int NOT NULL PRIMARY KEY,
+	sm smallmoney NULL, m money NULL);
+	INSERT INTO dbo.c653_sm VALUES (0, 214748.3647, 922337203685477.5807), (1, 1, 1)');
+
+foreach db maf mafs
+
+query IT
+SELECT k, (sm + sm)::VARCHAR FROM {db}.dbo.c653_sm ORDER BY k;
+----
+0	429496.7294
+1	2.0000
+
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE (sm + sm) >= 300000;
+----
+0
+
+# money's maximum doubled: past money, within DuckDB's DECIMAL(20,4).
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE (m + m) > 0 ORDER BY k;
+----
+0
+1
+
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE sm * 3 > 600000;
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE -sm < 0 ORDER BY k;
+----
+0
+1
+
+endloop
+
+statement ok
+SELECT mssql_exec('maf', 'DROP TABLE dbo.c653_sm');

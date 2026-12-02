@@ -67,11 +67,21 @@ std::string HexRender(const uint8_t *data, size_t length) {
 
 }  // namespace
 
-void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata & /*col*/, Vector &out, idx_t row) {
+void DecodeFromTds(const std::vector<uint8_t> &bytes, const tds::ColumnMetadata &col, Vector &out, idx_t row) {
 	// AddStringOrBlob copies the raw bytes into the vector's string heap.
 	// Works for BLOB, GEOMETRY, and the VARCHAR fallback case (issue #89).
+	// A fixed-length CHAR this kernel publishes (a UTF-8 one: no code page to decode through) loses its padding here
+	// as DecodeChunkFromStaging takes it off: the staging's constant path decodes a chunk of one repeated value
+	// through this one value, and kept 'b    ' where every other chunk read 'b' (#653). 0x20 is never a UTF-8
+	// continuation byte, so the trim is the same on the bytes as on the text.
+	size_t length = bytes.size();
+	if (col.type_id == tds::TDS_TYPE_BIGCHAR) {
+		while (length > 0 && bytes[length - 1] == 0x20) {
+			length--;
+		}
+	}
 	FlatVector::GetDataMutableUnsafe<string_t>(out)[row] =
-		StringVector::AddStringOrBlob(out, reinterpret_cast<const char *>(bytes.data()), bytes.size());
+		StringVector::AddStringOrBlob(out, reinterpret_cast<const char *>(bytes.data()), length);
 }
 
 //! Length of `data[0..len)` with trailing 0x20 bytes removed.

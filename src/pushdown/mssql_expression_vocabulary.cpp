@@ -786,8 +786,21 @@ std::string ExpressionVocabulary::LikePattern(const std::string &duckdb_pattern)
 	return pattern;
 }
 
-std::string ExpressionVocabulary::Like(const std::string &value, const std::string &pattern) {
-	return "(" + value + " LIKE " + pattern + ")";
+std::string ExpressionVocabulary::ArithmeticOperand(const std::string &sql, const LogicalType &type,
+													const std::string &sql_type_name) {
+	if (type.id() != LogicalTypeId::DECIMAL ||
+		!(StringUtil::CIEquals(sql_type_name, "money") || StringUtil::CIEquals(sql_type_name, "smallmoney"))) {
+		return sql;
+	}
+	return "CAST(" + sql + " AS DECIMAL(" + std::to_string(DecimalType::GetWidth(type)) + ", " +
+		   std::to_string(DecimalType::GetScale(type)) + "))";
+}
+
+std::string ExpressionVocabulary::Like(const std::string &value, const std::string &pattern, bool blank_padded) {
+	// A fixed-length column is matched as DuckDB reads it, its padding trimmed: the server matches the stored value,
+	// so 'ab   ' failed LIKE '%b' and passed LIKE 'ab_%' where DuckDB's 'ab' does the opposite (#653). RTRIM takes off
+	// the spaces the read trims (0x20 only, as it does). The column is then no longer sargable for a prefix.
+	return "(" + (blank_padded ? "RTRIM(" + value + ")" : value) + " LIKE " + pattern + ")";
 }
 
 }  // namespace mssql

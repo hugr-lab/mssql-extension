@@ -150,7 +150,13 @@ public:
 	//! case-insensitive one it matches case variants, as `=` does (spec 079 D4:
 	//! string sets are the server's). No case-insensitive form: the server's
 	//! LOWER is not DuckDB's lower (#392).
-	static std::string Like(const std::string &value, const std::string &pattern);
+	//! An operand of + - * / or a negation as DuckDB computes with it: a money / smallmoney column (`sql_type_name`)
+	//! cast to the DECIMAL DuckDB has for it (`type`). The server's money arithmetic stays money, and a smallmoney sum
+	//! overflowed it (8115) where DuckDB's decimal sum did not (#653). Anything else as it is.
+	static std::string ArithmeticOperand(const std::string &sql, const LogicalType &type,
+										 const std::string &sql_type_name);
+	//! `blank_padded`: the value is a char(n) / nchar(n) column, matched with its padding trimmed (#653).
+	static std::string Like(const std::string &value, const std::string &pattern, bool blank_padded = false);
 	//! A DuckDB LIKE pattern as T-SQL reads it: `%` and `_` mean the same on
 	//! both sides and neither has a default escape, but `[` opens a character
 	//! class in T-SQL only, so it is taken literally as `[[]`.
