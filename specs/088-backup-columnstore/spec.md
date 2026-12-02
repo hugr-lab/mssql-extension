@@ -587,7 +587,34 @@ Costs follow E5§7, without its NCCI share.
    twin both ways, the locators, an attached backup's `cs_bk.dbo.cs_basic`; `test_backup_cs_rows` reads through the
    scan on DuckDB's tasks and on one.
 
-   Left for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
+   **7b, built (2026-12-02):**
+   - a rowgroup's blobs are read through the task's extents (`BlobPageFetch` over the scan's `OffRowExtents`, spec 097
+     task 4 part 3): a container block decoded once a task, where 7a decoded it for every page of a blob;
+   - a rowgroup's column blobs are read side by side on DuckDB's ASYNC pool (`BlobReadRunner`: `CallbackAsyncTask`s run
+     with the calling thread), a failed one read again in column order, so an error is the one the columns' order
+     meets first;
+   - the `syscs*` metadata is a lazy stage of the opened backup (`OpenedBackup::Columnstore`), read once and kept in
+     the opened-file cache, its memory reserved from DuckDB's pool (owner, 2026-12-01: refused by name when the pool
+     cannot give it, no custom threshold, no spill) and counted in the entry's estimate;
+   - a system table's extents are read a window of 32 at a time side by side, and the three `syscs*` tables side by
+     side (`RunSideBySide`, a DuckDB-free hook the extension points at `RunOnAsyncPool`).
+
+   Measured, a CCI of 10M rows (`SELECT count(*), sum(…)` of one column), 16 threads, main against this, medians of 3;
+   20 / 100 ms each way through spec 097's latency lab:
+
+   | form | local | 20 ms | 100 ms |
+   |---|---|---|---|
+   | plain | 0.039 / 0.044 s | 0.88 / 0.83 s | 2.50 / 1.81 s |
+   | MS_XPRESS | 0.399 / **0.082 s** | 1.50 / **0.86 s** | 4.55 / **2.30 s** |
+   | encrypted | 0.117 / **0.053 s** | 1.38 / **0.95 s** | 3.91 / **2.08 s** |
+   | encrypted + MS_XPRESS | 0.407 / **0.087 s** | 1.21 / **0.67 s** | 3.24 / **1.62 s** |
+
+   The same rows either way. A plain backup's rowgroup was read through its file already: locally the same.
+
+   Left of the plan below: a segment's windows and ARCHIVE frame index, a global dictionary decoded once a statement
+   and shared, and C of #705's review (a reader's blobs held between calls).
+
+   The plan for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
    - the `syscs*` metadata read once per opened backup, a cached stage (7a reads it at each scan's init);
    - a unit's segments and dictionaries mapped by tree levels, one batch a level, their leaf maps kept in the opened
      backup's cache;
