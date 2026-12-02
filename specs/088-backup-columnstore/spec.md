@@ -621,11 +621,17 @@ Costs follow E5§7, without its NCCI share.
      - **B5:** incompressible `varbinary(max)` values past 64 KB keep a dictionary (encoding 3), whether three values
        repeat or each row has its own; each value past 8,000 bytes is an entry of its own row's, not shared (273
        entries for 3 distinct values over 300 rows: the fixture keeps 12 and 8 rows). Their blobs' frames read whole.
+       The review asked for them "under encodings 3 and 5": encoding 5 is not dropped but not producible here -- the
+       server (2022) gave every `varbinary(max)` column a dictionary, the incompressible ones too, as E5§5 found for
+       every `(max)` column; encoding 5's values are `cs_vld`'s (task 5). A server that puts a `(max)` value under
+       encoding 5 reads through the same `UnwrapBlob` (the blob) and `cs_vld` (the pages).
      - **A5:** a differential over it -- deletes, updates, a trickle insert, a REORGANIZE, a column added after the
        full -- read through `diff :=` equal to its twins.
 
    - **B4:** `fuzz_backup_cs_container` fuzzes `UnwrapBlob` (the first parser of every ARCHIVE blob and every (max)
-     dictionary), seeded with the fixture's wrapped blobs: an unwrapped blob no larger than its bound or than its
+     dictionary), seeded with the fixture's wrapped blobs and `stored_two_frames` (two frames stored as
+     they are: B5's incompressible values, which the fixture's small blobs never reach; review of #712): an unwrapped
+     blob no larger than its bound or than its
      frames can make, the same twice, refused under a smaller bound. A delete bitmap has no harness of its own: its
      records are CD records read by the record reader (`ForEachPageRow`), which `fuzz_backup_cd` and
      `fuzz_backup_record` fuzz; `DeleteBitmap::Read` adds only the tuple checks over a whole backup.

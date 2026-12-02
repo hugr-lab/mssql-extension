@@ -235,7 +235,8 @@ for fixture in ${FIXTURES}; do
 		continue
 	fi
 	if [ "${major}" -lt 16 ] && { [ "${fixture}" = columnstore ] || [ "${fixture}" = columnstore_more ]; }; then
-		# GENERATE_SERIES is 2022's; the oracle matrix's columnstore sets on 2017 / 2019 are spec 088 task 8's.
+		# GENERATE_SERIES is 2022's: no columnstore sets on 2017 / 2019 (compare_rows.sh's QUIET_2022 / OVERLAYS_2022
+		# expect them from 2022 on).
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no GENERATE_SERIES (2022 on)"
 		continue
 	fi

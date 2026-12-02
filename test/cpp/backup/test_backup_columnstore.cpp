@@ -12,6 +12,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -178,6 +179,7 @@ int main() {
 							  std::map<std::string, ColumnstoreIndex> &indexes) {
 		std::vector<std::string> rowgroups, segments, dictionaries;
 		std::string unmapped_what;
+		std::set<std::string> locators;	 // tables with a segment past their live columns: a B-tree's row locator
 		std::string error;
 		// Every clustered columnstore of the fixture (cs_*; the *_rows heaps beside cs_enc_* are rowstore).
 		std::vector<std::string> names;
@@ -211,9 +213,14 @@ int main() {
 				for (const auto &s : p.segments) {
 					auto c = column_of.find(s.hbcolid);
 					if (c == column_of.end()) {
-						// none: the server deletes a dropped column's segments
-						unmapped_what += " " + std::string(name) + ":segment:hbcolid " + std::to_string(s.hbcolid) +
-										 ":encoding " + std::to_string(s.encoding);
+						// none: the server deletes a dropped column's segments; but the row locator a B-tree maps
+						// to, a hidden column past the live ones
+						if (!column_of.empty() && s.hbcolid > column_of.rbegin()->first) {
+							locators.insert(name);
+						} else {
+							unmapped_what += " " + std::string(name) + ":segment:hbcolid " + std::to_string(s.hbcolid) +
+											 ":encoding " + std::to_string(s.encoding);
+						}
 						continue;
 					}
 					char magnitude[32];
@@ -266,10 +273,11 @@ int main() {
 		// A CCI beside B-tree indexes (cs_pk) holds a hidden column, the row locator they map to: the server lists its
 		// segments under column_id 65535, no column of sys.columns (measured on 2022), so its goldens have none; the
 		// scan never projects it. Anything else of no live column is a fault (a dropped column's segments are deleted).
-		const std::string hidden = set == "columnstore_more_full" ? " cs_pk:segment:hbcolid 5:encoding 1" : "";
-		Check(unmapped_what == hidden,
-			  set + ": no segment or dictionary of a column that is not live, but a B-tree's row locator" +
-				  unmapped_what);
+		const std::set<std::string> with_btree =
+			set == "columnstore_more_full" ? std::set<std::string>({"cs_pk"}) : std::set<std::string>();
+		Check(unmapped_what.empty() && locators == with_btree,
+			  set + ": no segment or dictionary of a column that is not live, but a B-tree's row locator (" +
+				  std::to_string(locators.size()) + " tables)" + unmapped_what);
 	};
 	std::map<std::string, ColumnstoreIndex> indexes;
 	against_server("columnstore_full", model, bootstrap, metadata, 9, indexes);
