@@ -159,11 +159,16 @@ fn fail(sig: String, detail: String) -> ! {
 }
 
 fn check(c: &Rt) {
+    // no server, no run: exit, since a panic here poisons the Once and every later case fails on that
     INIT.call_once(|| {
         let mut s = Script::new();
         s.stmt(&format!("ATTACH {} AS m (TYPE mssql)", lit(&dsn("master"))));
         s.stmt(&format!("SELECT mssql_exec('m', 'IF DB_ID(''{0}'') IS NULL CREATE DATABASE {0}')", db()));
-        s.run();
+        let out = s.run();
+        if !out.pre.errs.is_empty() {
+            eprintln!("cannot create the test database: {:?}", out.pre.errs);
+            std::process::exit(2);
+        }
     });
     let cols: Vec<String> = c.types.iter().enumerate().map(|(i, t)| format!("c{i} {t}")).collect();
     let ddl = format!("(k INTEGER, {})", cols.join(", "));
@@ -209,6 +214,10 @@ fn check(c: &Rt) {
     let out = s.run();
     if let Some(sig) = crash(&out) {
         fail(sig, format!("{:#?}\n{}", out.pre.errs, out.script));
+    }
+    // an ATTACH or a DROP that failed: without this every write below "refuses" and the case passes
+    if !out.pre.errs.is_empty() {
+        fail(format!("setup:{}", words(&out.pre.errs[0].1, 6)), format!("{:?}\n{}", out.pre.errs, out.script));
     }
     if let Some(f) = fill {
         if !out.sections[f].errs.is_empty() {

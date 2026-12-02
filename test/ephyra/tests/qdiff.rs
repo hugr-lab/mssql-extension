@@ -11,7 +11,11 @@ fn init() {
         s.stmt(&format!("ATTACH {} AS m (TYPE mssql)", lit(&dsn("master"))));
         s.stmt(&format!("SELECT mssql_exec('m', 'IF DB_ID(''{0}'') IS NULL CREATE DATABASE {0}')", db()));
         let out = s.run();
-        assert!(out.pre.errs.is_empty(), "cannot create the test database: {:?}", out.pre.errs);
+        // exit, not panic: a panic here poisons the Once, every later case fails on that, and the runner spins
+        if !out.pre.errs.is_empty() {
+            eprintln!("cannot create the test database: {:?}", out.pre.errs);
+            std::process::exit(2);
+        }
     });
 }
 
@@ -30,6 +34,58 @@ fn fail(sig: String, detail: String) -> ! {
     let name: String = sig.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(120).collect();
     let _ = std::fs::write(dir.join(format!("{name}.txt")), format!("{sig}\n{detail}"));
     panic!("{sig}");
+}
+
+fn q_exprs(q: &Q) -> Vec<&E> {
+    q.items.iter().chain(&q.wher).chain(&q.having).chain(q.from.iter().filter_map(|f| f.on.as_ref())).collect()
+}
+
+/// Every expression node of a query, its subqueries' included, each with the query it belongs to.
+fn visit<'a>(e: &'a E, f: &mut dyn FnMut(&'a E)) {
+    f(e);
+    for k in e.kids() {
+        visit(k, f);
+    }
+    if let E::Sub(_, _, q) = e {
+        for e in q_exprs(q) {
+            visit(e, f);
+        }
+    }
+}
+
+/// The query has a LIKE / NOT LIKE whose left operand reads an `nchar(n)` column (#653).
+fn like_on_nchar(q: &Q, tables: &[Table]) -> bool {
+    // alias -> table, over the query and its subqueries (alias numbers are unique in a query)
+    let mut alias = std::collections::HashMap::new();
+    let mut from = |q: &Q| {
+        for (i, f) in q.from.iter().enumerate() {
+            alias.insert(format!("x{}", q.base + i), f.table);
+        }
+    };
+    from(q);
+    for e in q_exprs(q) {
+        visit(e, &mut |n| {
+            if let E::Sub(_, _, sub) = n {
+                from(sub);
+            }
+        });
+    }
+    let nchar = |name: &str| {
+        name.split_once('.').is_some_and(|(a, col)| {
+            alias.get(a).is_some_and(|t| tables[*t].cols.iter().any(|c| c.name == col && c.ty == Ty::NChar))
+        })
+    };
+    let mut found = false;
+    for e in q_exprs(q) {
+        visit(e, &mut |n| {
+            if let E::Bin(op, l, _) = n {
+                if op.ends_with("LIKE") {
+                    visit(l, &mut |m| found |= matches!(m, E::Col(name) if nchar(name)));
+                }
+            }
+        });
+    }
+    found
 }
 
 fn check_case(c: &Case) {
@@ -117,7 +173,7 @@ fn check_case(c: &Case) {
                     ":uuid"
                 } else if sql.contains("::BLOB") {
                     ":blob"
-                } else if sql.contains("LIKE") && c.tables.iter().any(|t| t.cols.iter().any(|c| c.ty == Ty::NChar)) {
+                } else if like_on_nchar(q, &c.tables) {
                     // #653: LIKE on nchar(n) matches the padded value (open on aac76d55)
                     ":like_nchar"
                 } else {

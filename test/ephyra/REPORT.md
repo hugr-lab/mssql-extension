@@ -2,7 +2,7 @@
 
 Tested: `main` at 4128e1ac (release build of 2026-11-20, DuckDB `v2.0.0-dev89484`,
 extension 0.3.0) against the repo's docker SQL Server 2022 (`make docker-up`).
-Not re-run on later commits.
+Reruns on later commits are in the update sections at the end (6ddbcea5, aac76d55).
 
 ## What this is
 
@@ -21,7 +21,8 @@ variants are compared.
 | `qdiff` | `tests/qdiff.rs` | A SELECT over catalog tables returns the same rows and column types with remote pushdown on, with it off (filter pushdown only), with ORDER BY pushdown on, and when DuckDB runs it on a local copy of the tables. |
 | `roundtrip` | `tests/roundtrip.rs` | Values written through DuckDB (CTAS and INSERT, bulk and statement paths) read back equal, or the write is refused by name. |
 | `dmldiff` | `tests/dmldiff.rs` | A sequence of UPDATE / DELETE / INSERT / MERGE leaves a catalog table and a local DuckDB table with the same rows, under four setting variants and inside a transaction. |
-| crash | all three | No INTERNAL / FATAL error, no signal, no hang. |
+| `spatial` | `tests/spatial.rs` | Added 2026-12-01 (see the last update): a geometry / geography written through DuckDB is stored as the server's own bytes. |
+| crash | all four | No INTERNAL / FATAL error, no signal, no hang. |
 
 `NOTES.md` has the source of each expectation, the full triage log and the run commands.
 
@@ -70,8 +71,8 @@ No existing issue was found for any of them. None was filed.
 - `qdiff` is weaker than its case count suggests: in the last measured run about
   36 of 525 generated queries were pushed whole to the server; the rest were
   vetoed and ran through the catalog scan. Raising that share is the next step.
-- Bug 1 is still generated, so `qdiff` and `dmldiff` find it again until it is
-  fixed or masked. Bug 2 is masked in the MERGE generator.
+- (As of 4128e1ac.) Bug 1 was still generated and bug 2 masked in the MERGE generator. Both are
+  fixed since (#635, #636) and generated; see the updates below for what is masked now.
 - Not covered yet: COPY, larger row counts, window functions and set operations
   under pushdown, the backup reader.
 - Ephyra is a git dependency with no pinned revision beyond `Cargo.lock`, and
@@ -126,11 +127,14 @@ SQL Server stores", "Bytes equal the server's own".
 
 Minor, not failed: for a valid geography spanning more than a hemisphere (a long line, a wide polygon) the
 server writes version 2 with flag 0x20, the client version 1 without it. Every method tried agrees except
-`EnvelopeCenter()`. The docs name two byte exceptions; this is a third. A value with no points written with a
-Z / M tag keeps the tag as flags (`HasZ` / `HasM` answer 1), which the server's own values never carry. Both
-filed as #707.
+`EnvelopeCenter()`. The docs name two byte exceptions; this is a third.
 
-Geometry: no difference from the server's bytes in about 1,900 cases beyond the documented valid-bit cases.
+A geometry byte difference, failed once and then left out of the generator: a value with no points written
+with a Z / M tag keeps the tag as flags (`HasZ` / `HasM` answer 1), which the server's own values never carry.
+Both filed as #707.
+
+Geometry (about 1,200 of the 1,900 cases; the rest are geography): no other difference from the server's
+bytes beyond the documented valid-bit cases.
 
 ### Runs
 
@@ -145,6 +149,9 @@ Geometry: no difference from the server's bytes in about 1,900 cases beyond the 
 
 - `spatial` does not cover COPY, a staged MERGE / `#stage`, `geometry_as 'wkb'` / `'native'`,
   `spatial_validate`, SRIDs other than 0 / 4326, or `-0` and non-finite coordinates. Geography rings across
-  the antimeridian are not compared (finding 7), so another fault there would be hidden.
+  the antimeridian are not compared (finding 7), so another fault there would be hidden. A value with no
+  point is always written without a Z / M tag (#707).
+- `dmldiff` no longer has `char(5)` / `nchar(5)` target columns (#653); `qdiff` files #653's LIKE under its
+  own signature. Bugs 4-6 (#653) are otherwise still generated.
 - `qdiff` still pushes only 18 % of its queries whole.
 - Not covered: the backup reader, sql_variant / vector / hierarchyid reads.

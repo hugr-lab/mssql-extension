@@ -129,20 +129,15 @@ fn col_expr(g: &mut Source, sc: &mut Scope, ty: &Ty) -> E {
     expr(g, sc, c, depth)
 }
 
-fn assignments(g: &mut Source, sc: &mut Scope, target: &Table) -> Vec<(String, E)> {
-    assignments_with(g, sc, target, false)
-}
 
-/// `merge`: a boolean expression assigned to a bit column in a MERGE is BUG 1 (NOTES.md): the
-/// statement fails with a server syntax error. Only a column or a constant is generated there.
-fn assignments_with(g: &mut Source, sc: &mut Scope, target: &Table, merge: bool) -> Vec<(String, E)> {
+/// Since #636 is fixed (8ca12f7b) a MERGE gets the same assignments as an UPDATE, a boolean
+/// expression into a bit column included.
+fn assignments(g: &mut Source, sc: &mut Scope, target: &Table) -> Vec<(String, E)> {
     let n = g.int(1usize..=2.min(target.cols.len() - 1));
     let mut cols: Vec<usize> = (1..target.cols.len()).collect();
     let mut out = Vec::new();
     for _ in 0..n {
         let c = cols.remove(g.index(cols.len()));
-        // #636 (a boolean expression into a bit column of a MERGE) is fixed since 8ca12f7b: generated again
-        let _ = merge;
         let e = col_expr(g, sc, &target.cols[c].ty);
         out.push((target.cols[c].name.clone(), e));
     }
@@ -194,7 +189,7 @@ fn dml(g: &mut Source, tables: &[Table], i: usize) -> Dml {
         _ => {
             let mut sc = scope(&two, false);
             let c = cond(g, &mut sc, 0.4);
-            let update = if g.bool_with(0.6) { Some(assignments_with(g, &mut sc, target, true)) } else { None };
+            let update = if g.bool_with(0.6) { Some(assignments(g, &mut sc, target)) } else { None };
             let delete = update.is_none() || (c.is_some() && g.bool_with(0.3));
             let insert = if g.bool_with(0.6) {
                 // the source side only
@@ -392,9 +387,14 @@ fn check(c: &DCase) {
     // per side, per statement: (statement section, snapshot section)
     let mut idx: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut txn_errs = None;
+    let mut initial = None;
     for p in ["l.", "a.dbo."] {
         let mut v = Vec::new();
         let txn = c.txn && p != "l.";
+        if p != "l." {
+            // what a failed or refused first statement must leave
+            initial = Some(s.section(&format!("SELECT * FROM {p}t0")));
+        }
         if txn {
             s.stmt("BEGIN");
         }
@@ -439,7 +439,7 @@ fn check(c: &DCase) {
         r.sort();
         r
     };
-    let mut prev_a: Option<Vec<String>> = None;
+    let mut prev_a: Option<Vec<String>> = initial.map(sorted);
     for step in 0..idx[1].len() {
         let (ls, lsnap) = idx[0][step.min(idx[0].len() - 1)];
         let (as_, asnap) = idx[1][step];

@@ -398,7 +398,11 @@ fn init() {
         s.stmt(&format!("ATTACH {} AS m (TYPE mssql)", lit(&dsn("master"))));
         s.stmt(&format!("SELECT mssql_exec('m', 'IF DB_ID(''{0}'') IS NULL CREATE DATABASE {0}')", db()));
         let out = s.run();
-        assert!(out.pre.errs.is_empty(), "cannot create the test database: {:?}", out.pre.errs);
+        // exit, not panic: a panic here poisons the Once, every later case fails on that, and the runner spins
+        if !out.pre.errs.is_empty() {
+            eprintln!("cannot create the test database: {:?}", out.pre.errs);
+            std::process::exit(2);
+        }
     });
 }
 
@@ -416,6 +420,9 @@ const PATHS: [&str; 6] = ["gs", "gb", "gm", "gc", "gu", "gv"];
 
 fn check(c: &SCase) {
     init();
+    // a value with no point has no dimension the server's text can say (NOTES.md, #707): the shrinker
+    // must not bring back what the generator leaves out
+    let c = &SCase { geog: c.geog, vals: c.vals.iter().map(|(d, g)| (if has_points(g) { *d } else { Dim::XY }, g.clone())).collect() };
     let (ty, ctor, srid, cast) =
         if c.geog { ("geography", "geography", 4326, "GEOMETRY('OGC:CRS84')") } else { ("geometry", "geometry", 0, "GEOMETRY") };
     let mut s = Script::new();
@@ -512,6 +519,12 @@ fn check(c: &SCase) {
         fail(format!("read:{}", words(msg, 6)), format!("{msg}\n{}", out.script));
     }
     let kind_of = |i: usize| format!("{}{}", if c.geog { "geog:" } else { "" }, c.vals[i].1.kind());
+    // a value DuckDB takes and the server or the row-at-a-time bulk write refuses: it takes a whole
+    // statement (gm, gc) with it
+    let some_refused = (0..n).any(|j| {
+        out.sections[local[j]].errs.is_empty()
+            && (stored.get(&("gref".to_string(), j)).cloned().flatten().is_none() || stored.get(&("gb".to_string(), j)).cloned().flatten().is_none())
+    });
     for i in 0..n {
         let wkt = c.vals[i].1.wkt(c.vals[i].0, false);
         if !out.sections[local[i]].errs.is_empty() {
@@ -546,7 +559,7 @@ fn check(c: &SCase) {
             }
             match (&reference, &got) {
                 (None, None) => ephyra::classify(true, "both refuse"),
-                (Some(_), None) if whole => ephyra::classify(true, "whole statement refused"),
+                (Some(_), None) if whole && err.is_some() && some_refused => ephyra::classify(true, "whole statement refused"),
                 (Some(_), None) => {
                     let e = err.clone().unwrap_or_default();
                     let _ = std::fs::create_dir_all(".ephyra/refusals");

@@ -2,7 +2,9 @@
 
 Driver: each case is one script fed to the built `build/release/duckdb -unsigned`
 (a fresh process: a crash or hang kills only it), against the docker SQL Server
-(`make docker-up`, port from `.env`). Database `EPH_DB` (default `ephyra0`).
+(`make docker-up`). The driver reads `MSSQL_TEST_HOST` / `_PORT` / `_USER` / `_PASS` from the process
+environment, not from `.env`; its port default is 14330, the repo's is 1433 (see "How to run").
+Database `EPH_DB` (default `ephyra0`).
 
 ## Properties and where "correct" comes from
 
@@ -14,15 +16,18 @@ Driver: each case is one script fed to the built `build/release/duckdb -unsigned
    filter pushdown: a filter the server would answer differently "is never pushed".
    Documented exception (not generated or masked): D4 for sets — GROUP BY / DISTINCT /
    join keys on strings follow the column collation with pushdown on.
-2. **crash** — no INTERNAL / FATAL error, no signal, no hang (> 60 s) on valid input.
+2. **crash** — no INTERNAL / FATAL error, no signal, no hang (> 90 s, `EPH_TIMEOUT_S`) on valid input.
 3. **roundtrip** — values written through DuckDB (INSERT statements, INSERT BULK,
-   CTAS, COPY) read back equal. Source: spec 045 "round-trip losslessly", the type map.
+   CTAS; not COPY) read back equal. Source: spec 045 "round-trip losslessly", the type map.
 4. **dmldiff** — a sequence of UPDATE / DELETE / INSERT / MERGE applied to a catalog
    table and to a local DuckDB table leaves the same rows, on every path
    (`mssql_dml_pushdown` on/off, `mssql_dml_stage_threshold` 0). Source: CLAUDE.md DML
    section (vetoes "keep the shipped path"; nothing may change the answer).
 
 ## Triage log
+
+BUG n below is this file's order of discovery; REPORT.md numbers the first two the other way round. By
+issue: BUG 1 = #636 (MERGE bit), BUG 2 = #635 (collation filter), BUG 3 = #637, BUG 4-6 = #653.
 
 - `rows:a` `c3 <> 'a '` (seed 16233672520444968484:11): **intended**. README "A note on string
   comparisons" / #272: a pushed predicate follows the column's collation and padding. Excluded by
@@ -67,9 +72,11 @@ Push rate of qdiff's queries: 9 of ~525 pushed whole before the pushable mode, 3
 
     make docker-up                       # repo root
     cd test/ephyra
+    export MSSQL_TEST_PORT=1433          # the port `make docker-up` publishes (the driver's default is 14330)
     EPH_DB=ephyra0 cargo test --test qdiff -- --test-threads=1
     EPH_DB=ephyra1 cargo test --test roundtrip -- --test-threads=1
     EPH_DB=ephyra2 cargo test --test dmldiff -- --test-threads=1
+    EPH_DB=ephyra5 cargo test --test spatial -- --test-threads=1
     # EPHYRA_TESTS / EPHYRA_SEED / EPHYRA_REPLAY as in ephyra's README; details of each
     # failure land in .ephyra/findings/<signature>.txt, refused writes in .ephyra/refusals/
 
@@ -158,7 +165,8 @@ target columns) and has its own signature in qdiff (`rows:<variant>:like_nchar`)
 - `POLYGON ((170 1, 170 45, 170 0, 170 1))` as geography: the client marks it invalid (docs: an all-collinear
   ring), the server calls it valid with the globe's area: **intended** (documented rule; the server's answer
   is its own).
-- Geometry: no byte difference in any run beyond the documented valid-bit cases.
+- Geometry: no byte difference in any run beyond the documented valid-bit cases and the Z / M tag on a value
+  with no point above (#707), which is no longer generated. About 65 % of the spatial cases are geometry.
 
 ### Triage, the other properties
 
@@ -181,3 +189,21 @@ target columns) and has its own signature in qdiff (`rows:<variant>:like_nchar`)
 
 Reach: qdiff pushed whole 18 % of its queries (label "pushed whole"), still the weak spot. Spatial: about
 15 values in 16 per case compared byte for byte on six paths; 14-17 % of cases held an antimeridian ring.
+
+## 2026-12-02: review fixes; one more finding on aac76d55
+
+Harness fixes after review: roundtrip fails on a setup error instead of calling every write a refusal (and a
+missing server ends qdiff / roundtrip / spatial at once: a panic inside the `Once` poisoned it, every later
+case failed on that and the runner spun -- the likely cause of the 25-hour run above); dmldiff checks that a
+failed first statement leaves the table as it was; spatial accepts a missing row on the whole-statement paths
+(gm, gc) only beside an error and a value refused elsewhere; `rows:<variant>:like_nchar` is decided from the
+query's own LIKE operands; the spatial shrinker cannot bring back a Z / M tag on a value with no point.
+
+Rerun after them: qdiff 300, roundtrip 400 (clean), dmldiff 400 (the three known model / test signatures),
+spatial 250 (clean).
+
+- **BUG 8** `err:a:only:…order_by` (hand-reproduced, default settings): `SELECT DISTINCT dense_rank() OVER
+  (ORDER BY v) AS c0 FROM db.dbo.t ORDER BY 1` fails with SQL Server error 145 when pushed whole; the pushed
+  ORDER BY repeats the window function, which the server does not take for the select-list item. Works without
+  DISTINCT, without ORDER BY, and with `remote_pushdown false`. `repro/distinct_window_order_by.test`.
+  Not filed yet.

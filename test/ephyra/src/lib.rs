@@ -19,7 +19,7 @@ pub enum Ty {
     Date,
     DateTime2,
     DateTime,
-    /// true: Latin1_General_100_BIN2_UTF8; false: the database default (CI_AS, CP1252)
+    /// true: Latin1_General_100_BIN2_UTF8; false: Latin1_General_100_BIN2 (code page 1252)
     VarChar(bool),
     NVarChar,
     Uuid,
@@ -803,7 +803,7 @@ pub fn case(g: &mut Source) -> Case {
 // ---------------------------------------------------------------- shrink
 
 impl E {
-    fn kids(&self) -> Vec<&E> {
+    pub fn kids(&self) -> Vec<&E> {
         match self {
             E::Col(_) | E::Lit(_) => vec![],
             E::Un(_, a) | E::IsNull(a, _) => vec![a],
