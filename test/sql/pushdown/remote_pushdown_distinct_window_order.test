@@ -1,0 +1,63 @@
+# name: test/sql/pushdown/remote_pushdown_distinct_window_order.test
+# description: SELECT DISTINCT of a window function ordered by it, pushed whole: the ORDER BY names the result column (#710)
+# group: [pushdown]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# Under DISTINCT an ORDER BY key must be a select-list item, and the server does not take a window function written
+# again for one (145, whatever is inside it): the pushed statement repeated it. A computed key under DISTINCT is now
+# the result column's alias. Found by #633's property tests (qdiff); the answers are DuckDB's over the same rows, and
+# the statements' with remote_pushdown false.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rpdw (TYPE mssql);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rpdws (TYPE mssql, remote_pushdown false);
+
+statement ok
+SELECT mssql_exec('rpdw', 'DROP TABLE IF EXISTS dbo.rpdw_t; CREATE TABLE dbo.rpdw_t (k int NOT NULL PRIMARY KEY, v int);
+	INSERT INTO dbo.rpdw_t VALUES (1, 10), (2, 10), (3, 20)');
+
+foreach db rpdw rpdws
+
+query I
+SELECT DISTINCT dense_rank() OVER (ORDER BY v) AS c0 FROM {db}.dbo.rpdw_t ORDER BY 1;
+----
+1
+2
+
+query I
+SELECT DISTINCT row_number() OVER (PARTITION BY v ORDER BY k) AS c0 FROM {db}.dbo.rpdw_t ORDER BY c0 DESC;
+----
+2
+1
+
+query II
+SELECT DISTINCT v, sum(k) OVER (PARTITION BY v) AS s FROM {db}.dbo.rpdw_t ORDER BY s DESC, v;
+----
+10	3
+20	3
+
+# A computed key that is no window function, named the same way.
+query I
+SELECT DISTINCT v + 1 AS w FROM {db}.dbo.rpdw_t ORDER BY w DESC;
+----
+21
+11
+
+endloop
+
+# The statement pushed whole, its ORDER BY the alias.
+query II
+EXPLAIN SELECT DISTINCT dense_rank() OVER (ORDER BY v) AS c0 FROM rpdw.dbo.rpdw_t ORDER BY 1;
+----
+physical_plan	<REGEX>:.*ORDER BY \[c0\].*
+
+statement ok
+SELECT mssql_exec('rpdw', 'DROP TABLE dbo.rpdw_t');

@@ -4,6 +4,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "pushdown/mssql_order_term.hpp"
+#include "query/mssql_identifier.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -192,8 +193,19 @@ bool NodeWriter::WriteOrder(const OrderModifier &order, bool limited, std::strin
 		if (SeenBefore(keys, index != DConstants::INVALID_INDEX ? OrderColumnSql(index) : computed.sql)) {
 			continue;
 		}
+		// Under DISTINCT a computed key is the result column's alias, not its expression written again: the server
+		// does not take a window function repeated for its select-list item (145, whatever is inside it; #710).
+		Operand named = computed;
+		if (distinct_ && index == DConstants::INVALID_INDEX) {
+			for (auto &output : outputs_) {
+				if (output.column_index == DConstants::INVALID_INDEX && output.value.sql == computed.sql) {
+					named.sql = QuoteIdentifier(output.name);
+					break;
+				}
+			}
+		}
 		std::string term;
-		if (!WriteOrderTerm(node, index, computed, limited, is_last_key, term)) {
+		if (!WriteOrderTerm(node, index, named, limited, is_last_key, term)) {
 			return false;
 		}
 		sql += (sql.empty() ? "" : ", ") + term;

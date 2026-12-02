@@ -232,7 +232,9 @@ server's describe (`column_types` '').
   replace it).
 - *DISTINCT* as `SELECT DISTINCT`; under it an ORDER BY term must be the
   result column itself (145): no NULL-placing CASE, no varbinary key, no
-  column read through a CAST.
+  column read through a CAST. A computed key is the result column's alias,
+  not its expression again: the server does not take a window function
+  repeated for its select-list item (#710).
 - *Joins.* Every relation of a join is aliased by the statement (`[r1]`,
   `[r2]`, ...) and every column qualified by it, so no user alias or table
   name shadows another. Left-deep INNER / LEFT / RIGHT / FULL / CROSS joins
