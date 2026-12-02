@@ -58,6 +58,10 @@ SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27Big; CREATE TABLE dbo.D
 statement ok
 SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27Comp; CREATE TABLE dbo.Dt27Comp (k datetime2(7) NOT NULL, i int NOT NULL, v int NULL, PRIMARY KEY (k, i)); INSERT INTO dbo.Dt27Comp VALUES (''9999-12-31 23:59:59.9999999'', 1, 1), (''2026-01-01 10:00:00.1234567'', 2, 2)');
 
+# TIMESTAMP_NS's edges, a tick inside and outside each (#654)
+statement ok
+SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27Edge; CREATE TABLE dbo.Dt27Edge (id int PRIMARY KEY, d7 datetime2(7) NULL); INSERT INTO dbo.Dt27Edge VALUES (1, ''1677-09-20 23:59:59.9999999''), (2, ''1677-09-21 00:12:43.1452241''), (3, ''1677-09-21 00:12:43.1452242''), (4, ''1677-09-21 23:59:59.9999999''), (5, ''2262-04-11 23:47:16.8547758''), (6, ''2262-04-11 23:47:16.8547759'')');
+
 statement ok
 SELECT mssql_invalidate_cache('dt27n');
 
@@ -90,6 +94,28 @@ SELECT id, d7 FROM dt27n.dbo.Dt27 WHERE id IN (2, 5, 6) ORDER BY id;
 2	2026-01-01 10:00:00.1234561
 5	NULL
 6	NULL
+
+# TIMESTAMP_NS's edges, cut to the tick at both (#654: all of 1677-09-21 read NULL, its lower edge checked by whole
+# days); an aggregate and a filter on the server see the value read
+query IT
+SELECT id, d7::VARCHAR FROM dt27n.dbo.Dt27Edge ORDER BY id;
+----
+1	NULL
+2	NULL
+3	1677-09-21 00:12:43.1452242
+4	1677-09-21 23:59:59.9999999
+5	2262-04-11 23:47:16.8547758
+6	NULL
+
+query TT
+SELECT min(d7)::VARCHAR, max(d7)::VARCHAR FROM dt27n.dbo.Dt27Edge;
+----
+1677-09-21 00:12:43.1452242	2262-04-11 23:47:16.8547758
+
+query I
+SELECT id FROM dt27n.dbo.Dt27Edge WHERE d7 = TIMESTAMP_NS '1677-09-21 00:12:43.1452242';
+----
+3
 
 # TIMESTAMP: the whole range, the seventh digit dropped
 query IT
@@ -536,7 +562,7 @@ DROP SECRET dt27_secret;
 # =============================================================================
 
 statement ok
-SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27; DROP TABLE IF EXISTS dbo.Dt27Key; DROP TABLE IF EXISTS dbo.Dt27Uq; DROP TABLE IF EXISTS dbo.Dt27Heap; DROP TABLE IF EXISTS dbo.Dt27Same; DROP TABLE IF EXISTS dbo.Dt27Null; DROP TABLE IF EXISTS dbo.Dt27Comp; DROP TABLE IF EXISTS dbo.Dt27Big');
+SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27; DROP TABLE IF EXISTS dbo.Dt27Key; DROP TABLE IF EXISTS dbo.Dt27Uq; DROP TABLE IF EXISTS dbo.Dt27Heap; DROP TABLE IF EXISTS dbo.Dt27Same; DROP TABLE IF EXISTS dbo.Dt27Null; DROP TABLE IF EXISTS dbo.Dt27Comp; DROP TABLE IF EXISTS dbo.Dt27Big; DROP TABLE IF EXISTS dbo.Dt27Edge');
 
 statement ok
 DETACH dt27cu;

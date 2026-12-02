@@ -299,6 +299,20 @@ int main() {
 				  }).find("more than 2 digits") != std::string::npos &&
 				  text({0x6a, 0x01, 0x02, 0x00, 0x01, 0x63, 0, 0, 0}).ToString() == "99",
 			  "a datetime2(7) at 9999-12-31 or 0001-01-01 and a decimal(2, 0) of 100 are refused; 99 is not");
+		// TIMESTAMP_NS's edges, a tick inside and outside each, cut to the tick as the column read cuts them (#654:
+		// the boundary's check by whole days refused both edge days).
+		Check(show(text({0x2a, 0x01, 0x07, 0x52, 0xb8, 0xde, 0xc6, 0x01, 0x3a, 0x58, 0x09})) ==
+					  "TIMESTAMP_NS 1677-09-21 00:12:43.1452242" &&
+				  ErrorOf([&]() {
+					  text({0x2a, 0x01, 0x07, 0x51, 0xb8, 0xde, 0xc6, 0x01, 0x3a, 0x58, 0x09});
+				  }).find("1677-2262") != std::string::npos &&
+				  show(text({0x2a, 0x01, 0x07, 0xae, 0x07, 0x8b, 0x63, 0xc7, 0x39, 0x9a, 0x0c})) ==
+					  "TIMESTAMP_NS 2262-04-11 23:47:16.8547758" &&
+				  ErrorOf([&]() {
+					  text({0x2a, 0x01, 0x07, 0xaf, 0x07, 0x8b, 0x63, 0xc7, 0x39, 0x9a, 0x0c});
+				  }).find("1677-2262") != std::string::npos,
+			  "a datetime2(7) boundary at 1677-09-21 00:12:43.1452242 and 2262-04-11 23:47:16.8547758 is read, a tick "
+			  "past either refused");
 		Check(ErrorOf([&]() {
 				  text({0xa7, 0x01, 0x01, 0x00, 0x05, 0x00, 0x00, 0x7f, 0x47});
 			  }).find("does not know") != std::string::npos,

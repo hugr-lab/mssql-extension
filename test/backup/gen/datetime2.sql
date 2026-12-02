@@ -17,9 +17,9 @@ GO
 USE bak_datetime2;
 GO
 -- 1. The edges. TIMESTAMP_NS holds int64 nanoseconds from 1970: 1677-09-21 00:12:43.145224192 to
--- 2262-04-11 23:47:16.854775807. Each edge with a value just inside and just outside (a 100 ns step). (The
--- TDS path's kernel, which both paths share, checks the lower edge by whole days: all of 1677-09-21 reads NULL,
--- its inside value too; the upper edge to the tick.)
+-- 2262-04-11 23:47:16.854775807. Each edge with a value just inside and just outside (a 100 ns step), cut to the
+-- tick by the TDS path's kernel, which both paths share. (Until #654 it checked the lower edge by whole days: all
+-- of 1677-09-21 read NULL, its inside value too.)
 CREATE TABLE dbo.d_edges (id int PRIMARY KEY, d7 datetime2(7) NULL, d3 datetime2(3) NULL, d0 datetime2(0) NULL);
 INSERT INTO dbo.d_edges VALUES
 	(1, '0001-01-01 00:00:00.0000000', '0001-01-01 00:00:00.000', '0001-01-01 00:00:00'),

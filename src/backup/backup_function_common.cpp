@@ -5,6 +5,7 @@
 #include "backup/backup_files.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
+#include "codec/day_ticks.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -381,9 +382,12 @@ Value VariantDatetime2(const SqlVariant &v, const std::string &what) {
 							  " is a datetimeoffset(7) with a 100 ns digit, which a TIMESTAMP_TZ cannot hold");
 		}
 	}
-	// TIMESTAMP_NS holds about 1677-2262 (int64 nanoseconds): a datetime2(7) value past it -- a
-	// 9999-12-31 sentinel, 0001-01-01 -- is refused by name (D13), where TYPE mssql's read gives NULL.
-	if (v.xtype == 42 && v.scale == 7 && (days > 106750 || days < -106751)) {
+	// TIMESTAMP_NS holds 1677-09-21 00:12:43.145224194 .. 2262-04-11 23:47:16.854775806 (int64 nanoseconds): a
+	// datetime2(7) value past it -- a 9999-12-31 sentinel, 0001-01-01 -- is refused by name (D13), where TYPE mssql's
+	// read gives NULL. The column read's check, cut to the tick (#654: whole days refused both edge days).
+	int64_t nanos = 0;
+	if (v.xtype == 42 && v.scale == 7 &&
+		!codec::DayTicksToFinite(days, units * 100, SECONDS_PER_DAY * 1000000000, nanos)) {
 		throw FormatError("backup: " + what +
 						  " is a datetime2(7) outside 1677-2262, which a TIMESTAMP_NS "
 						  "cannot hold");
@@ -401,7 +405,7 @@ Value VariantDatetime2(const SqlVariant &v, const std::string &what) {
 	if (v.scale <= 6) {
 		return Value::TIMESTAMP(timestamp_t(days * SECONDS_PER_DAY * 1000000 + micros_of_day));
 	}
-	return Value::TIMESTAMPNS(timestamp_ns_t(days * SECONDS_PER_DAY * 1000000000 + units * 100));
+	return Value::TIMESTAMPNS(timestamp_ns_t(nanos));
 }
 
 //! datetime and smalldatetime, both in record form.

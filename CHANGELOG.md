@@ -90,6 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`datetime2(7)` read as `TIMESTAMP_NS` lost all of 1677-09-21 (#654).** The lower edge of `TIMESTAMP_NS` was checked by whole days, so every value of that day was NULL, though its time from 00:12:43.145224194 on fits; the upper edge was cut to the tick. Both edges are now cut to the tick, over a connection, in a backup, inside a `sql_variant` and in a backup's `datetime2(7)` partition boundary, which refused both edge days whole (`codec::DayTicksToFinite`, the one check of all four).
+
 - **An UPDATE of a table with a CLR-typed column named `v` (`geometry`, `geography`, `hierarchyid`, a user type) failed on the row-by-row path** with `Ambiguous column name 'v'`: the VALUES join's derived table was aliased `v`, and the server read `v.[v]` as the column's own member too. It is aliased `mssql_v`.
 - **An alias type named `vector` is listed by its name in a backup's listings** (review of #652). `mssql_backup_columns`, `mssql_backup_tables` and `mssql_backup_schema_changes` wrote any `varbinary` column whose type is called `vector` as `vector(n)`, so a column of an alias type `dbo.vector` over `varbinary(20)` (the name is free before SQL Server 2025) was listed as `vector(3)` while the scan read it, rightly, as a `BLOB`. Only the vector itself (user type 255) is written `vector(n)` now, and one declared at a length no vector has is listed as `vector`, as the scan reads it: its stored bytes.
 

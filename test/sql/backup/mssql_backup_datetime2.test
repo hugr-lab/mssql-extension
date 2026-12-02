@@ -34,8 +34,9 @@ d_row	d7	TIMESTAMP_NS
 d_temporal	valid_to	TIMESTAMP_NS
 d_temporal_history	valid_to	TIMESTAMP_NS
 
-# A value outside 1677-2262 is NULL, its row read, and a WARNING names the column once a scan. The kernel
-# checks the lower edge by whole days (row 4's 1677-09-21 00:12:43.1452242 too), the upper to the tick.
+# A value outside 1677-2262 is NULL, its row read, and a WARNING names the column once a scan. Both edges are cut
+# to the tick: row 4's 1677-09-21 00:12:43.1452242 is read, row 3's a tick before is not (#654: the lower edge was
+# checked by whole days, all of 1677-09-21 NULL).
 statement ok
 SET enable_logging = true;
 
@@ -48,7 +49,7 @@ SELECT id, d7::VARCHAR, d3::VARCHAR, d0::VARCHAR FROM mssql_backup_scan(getvaria
 1	NULL	0001-01-01 00:00:00	0001-01-01 00:00:00
 2	NULL	0001-01-01 00:00:00.001	0001-01-01 00:00:01
 3	NULL	1677-09-21 00:12:43.145	1677-09-21 00:12:43
-4	NULL	1677-09-21 00:12:43.146	1677-09-21 00:12:44
+4	1677-09-21 00:12:43.1452242	1677-09-21 00:12:43.146	1677-09-21 00:12:44
 5	1969-12-31 23:59:59.9999999	1969-12-31 23:59:59.999	1969-12-31 23:59:59
 6	1970-01-01 00:00:00	1970-01-01 00:00:00	1970-01-01 00:00:00
 7	2000-02-29 12:34:56.1234567	2000-02-29 12:34:56.123	2000-02-29 12:34:56
@@ -122,9 +123,9 @@ UNION ALL SELECT 'key', count(*), count(k) FROM mssql_backup_scan(getvariable('f
 mixed	3000	159
 mixed timestamp	3000	2728
 heap	1000	159
-row	1513	163
-page	2013	671
-key	6	1
+row	1513	164
+page	2013	672
+key	6	2
 
 query T
 SELECT list(k::VARCHAR ORDER BY n) FROM mssql_backup_scan(getvariable('f'), 'dbo', 'd_key', datetime2_7_as := 'timestamp');

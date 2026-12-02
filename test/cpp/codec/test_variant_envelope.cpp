@@ -287,6 +287,22 @@ int main() {
 				  ToHex(blob) == "0902" + LeHex(static_cast<uint32_t>(-123456789), 4),
 			  "decimal(9,2) with a 4-byte mantissa");
 	}
+	// datetime2(7) at TIMESTAMP_NS's lower edge, as the column reads it (#654): 1677-09-21 00:12:43.1452242 is
+	// INT64_MIN + 8 ns, nanoseconds; a tick before is outside, microseconds. The column's check by whole days read
+	// all of that day otherwise.
+	{
+		std::string blob, why;
+		VariantTag tag;
+		EncodeNote note;
+		Check(Encode(Envelope(0x2A, "07", "52b8dec6013a5809"), blob, tag, note, why) &&
+				  tag == VariantTag::TIMESTAMP_NANOS && ToHex(blob) == LeHex(0x8000000000000008ULL, 8),
+			  "datetime2(7) 1677-09-21 00:12:43.1452242: nanoseconds");
+		blob.clear();
+		Check(Encode(Envelope(0x2A, "07", "51b8dec6013a5809"), blob, tag, note, why) &&
+				  tag == VariantTag::TIMESTAMP_MICROS &&
+				  ToHex(blob) == LeHex(static_cast<uint64_t>(-9223372036854776LL), 8),
+			  "datetime2(7) 1677-09-21 00:12:43.1452241: microseconds");
+	}
 	// An unpaired surrogate reads as U+FFFD, as the column kernel reads it.
 	{
 		std::string blob, why;
