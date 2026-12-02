@@ -154,6 +154,13 @@ jobs:
 
       - name: Configure ccache
         run: |
+          # ccache 4 keeps its files under ~/.cache/ccache (~/Library/Caches/ccache on macOS) unless told
+          # otherwise, so the ~/.ccache this job caches never existed: actions/cache saved nothing ("Path
+          # Validation Error ... no cache is being saved") and every build was cold (measured: 8 hits of 971).
+          # Set before --set-config, which writes into the cache directory, and exported for the later steps.
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
           ccache --set-config=max_size=500M
           ccache --set-config=compression=true
           ccache -z

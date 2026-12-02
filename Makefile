@@ -815,6 +815,13 @@ endif
 # subset, so tests added here did not gate a PR.
 test-cpp: release test-cpp-run
 
+# Each test is one compile and one static link against libduckdb_static, and they were built and run one
+# after another: 7.5 minutes of CI's build job for about 90 of them. They are independent, so they go
+# STANDALONE_TEST_JOBS at a time (the machine's cores, at most 8: a link holds the archive in memory);
+# each leaves its outcome in build/test/<name>.status and the results are reported in the list's order.
+# A test with no status (its shell was killed) counts as failed. STANDALONE_TEST_JOBS=1 is the old order.
+STANDALONE_TEST_JOBS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); [ "$$n" -gt 8 ] && n=8; echo $$n)
+
 # The tests load what they use themselves (LoadStaticExtension<MssqlExtension>), so they link no other extension's
 # archive and not the generated loader, which registers every extension the build links statically (DuckDB 2.0's
 # registry, in libduckdb_static, needs neither). With the spatial extension in the build (MSSQL_TEST_SPATIAL=ON,
@@ -827,18 +834,27 @@ test-cpp-run:
 		echo "ERROR: build/release/extension/mssql/libmssql_extension.a missing; run 'make' first." >&2; \
 		exit 1; \
 	fi
-	@fail=0; \
-	libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
+	@libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
 	      $$(find build/release/third_party -name '*.a' 2>/dev/null | tr '\n' ' ') \
 	      build/release/src/libduckdb_static.a \
 	      $(STANDALONE_TEST_VCPKG_LIB)/libssl.a $(STANDALONE_TEST_VCPKG_LIB)/libcrypto.a $(STANDALONE_TEST_VCPKG_LIB)/libsimdutf.a $(STANDALONE_TEST_VCPKG_LIB)/libzstd.a"; \
+	export libs; \
+	for f in $(STANDALONE_TEST_SOURCES); do rm -f build/test/$$(basename $$f .cpp).status; done; \
+	printf '%s\n' $(STANDALONE_TEST_SOURCES) | xargs -P $(STANDALONE_TEST_JOBS) -n 1 sh -c ' \
+		f=$$1; n=$$(basename $$f .cpp); \
+		if ! $(CXX) $(STANDALONE_TEST_FLAGS) $(STANDALONE_TEST_INCLUDES) $$f \
+		    $(STANDALONE_TEST_GROUP_START) $$libs $(STANDALONE_TEST_GROUP_END) $(STANDALONE_TEST_PLATFORM_LIBS) \
+		    -o build/test/$$n 2>build/test/$$n.log; then echo build >build/test/$$n.status; \
+		elif build/test/$$n >build/test/$$n.out 2>&1; then echo pass >build/test/$$n.status; \
+		else echo fail >build/test/$$n.status; fi' sh; \
+	fail=0; \
 	for f in $(STANDALONE_TEST_SOURCES); do \
 		n=$$(basename $$f .cpp); \
-		$(CXX) $(STANDALONE_TEST_FLAGS) $(STANDALONE_TEST_INCLUDES) $$f \
-		    $(STANDALONE_TEST_GROUP_START) $$libs $(STANDALONE_TEST_GROUP_END) $(STANDALONE_TEST_PLATFORM_LIBS) \
-		    -o build/test/$$n 2>build/test/$$n.log || { echo "  BUILD FAIL $$n:"; tail -20 build/test/$$n.log; fail=1; continue; }; \
-		if build/test/$$n >build/test/$$n.out 2>&1; then echo "  PASS $$n"; \
-		else echo "  FAIL $$n"; tail -5 build/test/$$n.out; fail=1; fi; \
+		case "$$(cat build/test/$$n.status 2>/dev/null)" in \
+			pass) echo "  PASS $$n";; \
+			build) echo "  BUILD FAIL $$n:"; tail -20 build/test/$$n.log; fail=1;; \
+			*) echo "  FAIL $$n"; tail -5 build/test/$$n.out 2>/dev/null; fail=1;; \
+		esac; \
 	done; \
 	exit $$fail
 
