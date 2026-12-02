@@ -201,6 +201,11 @@ int main() {
 		std::vector<uint8_t> bad = good;
 		Put32(bad, 4, 2);
 		Check(refused(bad, "not 3"), "a non-string dictionary");
+		// Review of #705 (B1): a handle naming the entry before it again -- many such made a dictionary decode to
+		// thousands of times its bytes.
+		bad = good;
+		Put32(bad, 0x50 + 8, 0);
+		Check(refused(bad, "before the end of the entry before it"), "two handles naming one entry");
 		bad = good;
 		Put32(bad, 0x40, 1000);
 		Check(refused(bad, "past its"), "handles past its bytes");

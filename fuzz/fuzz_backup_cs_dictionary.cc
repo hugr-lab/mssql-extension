@@ -29,6 +29,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	try {
 		StringDictionary d(input.data(), input.size(), bound, "the input");
 		Require(d.Bytes() <= bound);
+		// Review of #705: entries do not overlap on their page, so they decode to at most a page's data -- a plain
+		// one's bytes, a Huffman one's bits (UTF-16: two bytes a symbol of at least a bit): 16 times the input at most.
+		Require(d.Bytes() <= 16 * static_cast<uint64_t>(input.size()));
 		uint64_t total = 0;
 		for (size_t k = 0; k < d.Size(); k++) {
 			Require(d.Data(k) >= d.Data(0) && d.Length(k) <= d.Bytes());

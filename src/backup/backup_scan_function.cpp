@@ -637,8 +637,20 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 					global.pieces.push_back(piece);
 					continue;
 				}
+				if (state == columnstore::RowgroupState::Invisible || state == columnstore::RowgroupState::Tombstone) {
+					continue;  // being built, or compressed into another: no rows of its own to read
+				}
 				if ((state != columnstore::RowgroupState::Open && state != columnstore::RowgroupState::Closed) ||
 					rowgroups[g].delta_store == 0) {
+					// D5 (review of #705): a state the reader does not know, or a delta rowgroup with no delta store,
+					// is said, not passed over in silence.
+					const bool delta =
+						state == columnstore::RowgroupState::Open || state == columnstore::RowgroupState::Closed;
+					const std::string why = delta ? std::string("a delta rowgroup with no delta store")
+												  : "rowgroup state " + std::to_string(static_cast<int>(state)) +
+														", which the reader does not know";
+					DUCKDB_LOG_WARNING(context, "%s: %s partition %d rowgroup %d: %s: its rows are not read",
+									   data.function.c_str(), name, cp.partition_number, rowgroups[g].id, why.c_str());
 					continue;
 				}
 				for (const auto &cg : cp.rowgroups) {

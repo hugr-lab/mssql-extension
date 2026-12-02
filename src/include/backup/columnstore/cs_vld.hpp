@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -141,6 +142,8 @@ private:
 	Decoded cache_[CACHED_PAGES];
 	int next_slot_ = 0;
 	std::vector<uint8_t> arena_;
+	//! The chunk's values read into the arena, by value index: the row whose place a later read of one shares.
+	std::unordered_map<uint64_t, size_t> read_;
 	// The cursor.
 	size_t run_ = 0;
 	uint64_t in_run_ = 0;

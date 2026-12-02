@@ -423,6 +423,22 @@ int main() {
 		});
 		Check(e.empty() && got == std::vector<std::string>({"ab", "ab", "ab", "NULL", "cde"}),
 			  "a repeated run and a consecutive one, a NULL among them " + e);
+		// Review of #705 (B2): 2048 repeat runs of one row each, of one value: the chunk holds the value once.
+		{
+			const std::vector<std::pair<uint32_t, uint32_t>> runs(2048, std::make_pair(Address(1, 0, 0), 1u));
+			const std::vector<uint8_t> repeated = Built(runs);
+			VldReader r(repeated.data(), repeated.size(), 2048, RecordForm(), "built");
+			std::vector<const uint8_t *> data(2048);
+			std::vector<uint32_t> sizes(2048);
+			std::unique_ptr<bool[]> nulls(new bool[2048]);
+			r.Next(2048, data.data(), sizes.data(), nulls.get());
+			bool shared = true;
+			for (size_t k = 0; k < 2048; k++) {
+				shared = shared && !nulls[k] && sizes[k] == 2 && data[k] == data[0];
+			}
+			Check(shared && std::string(reinterpret_cast<const char *>(data[0]), 2) == "ab",
+				  "2048 repeat runs of one value: its one place in the chunk");
+		}
 		auto refused = [&](std::vector<uint8_t> bytes, uint64_t rows, const char *expect,
 						   const RecordForm &form = RecordForm()) {
 			const std::string error = ErrorOf([&]() {

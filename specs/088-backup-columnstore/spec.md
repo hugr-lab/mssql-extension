@@ -1,7 +1,7 @@
 # Spec 088: columnstore tables
 
 Status: **draft**, 2026-11-05; revised 2026-11-28 after E5b (the format on 2019 and 2022) and E11 (columnstore
-in differentials and fuzzy backups). In progress: task 1 built (2026-12-01). Order (owner, 2026-11-19): after 087,
+in differentials and fuzzy backups). In progress: tasks 1-7a built (#705, 2026-12-01; its review below). Order (owner, 2026-11-19): after 087,
 before 089 and 090.
 Depends on spec 085 (pages, LOB reader, the MS-XCA decoder, the differential overlay) and on 086 PR 1's CD
 records (merged). Series overview: `../README.md`. Markers and source abbreviations as in 085.
@@ -85,7 +85,7 @@ unchanged: a CCI stores the same binary (E5§6.2).
 - Bit-pack: `floor(64 / W)` values per little-endian u64, least significant first, never straddling
   a word; data id = `M + raw` (int64 wrap). W ∈ {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21, 32, 64}
   (all 15 seen and decoded).
-- Data id → value; NULL ⇔ has NULLs and `id == null_value`:
+- Data id → value; NULL ⇔ has NULLs and `id == null_value` (encoding 4: `id + base_id == null_value`):
 
   | encoding | value |
   |---|---|
@@ -147,7 +147,8 @@ across pages; 1 = repeat the addressed string), bits 29..15 index in page, bits 
    task 6): `0x21` then the value in the row, and as the first byte of a value stored off row through an ordinary
    in-row root (kind 4) in the delta store's own LOB unit.
 3. TOMBSTONE: skipped (its rows are in the rowgroup that replaced it); INVISIBLE (0): skipped
-   (presumed, not seen).
+   (presumed, not seen). A state past 4, or an OPEN / CLOSED rowgroup with no delta store, is said with a
+   WARNING and not read (review of #705, D5).
 4. Delete-bitmap records are CD records: `01`, column count `02`, two CD nibbles, the short data;
    integers big-endian sign-flipped; 4 trailing bytes unexplained and ignored; no page carried a
    compression-info record, even at 226 pages and 120,300 entries.
@@ -158,8 +159,8 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
 ## Decisions
 
 - **D1 — clean room, with E5's provenance kept.** The C++ follows E5§3 and its PROVENANCE table
-  (E5§8); no columnstore decoder source is opened (Internals Viewer is GPL, R§7). The provenance moves
-  next to the code as `src/backup/columnstore/PROVENANCE.md`.
+  (E5§8); no columnstore decoder source is opened (Internals Viewer is GPL, R§7). E5§8 is the provenance's
+  record (review of #705: the copy next to the code this said was never made; the research note is the one kept).
 
 - **D2 — decode into DuckDB vectors per segment, not per value.** Bit-unpacking is a per-width kernel
   over whole words (vectorised); encodings 2 and 3 produce DuckDB dictionary vectors over the decoded
@@ -205,7 +206,8 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
   it pays most.
 
   Resources (085 D17): a unit holds the segment and dictionary buffers of its own rowgroup's projected
-  columns only, reserved before they are read (a segment is at most its `on_disk_size`, a dictionary
+  columns only, reserved before they are read (a segment's stored size, its `on_disk_size`; an ARCHIVE or wrapped
+  blob unwraps larger, and a decoded dictionary or a VLD chunk is not reserved yet -- review of #705, 7b's; a dictionary
   up to ~10 MB seen) and freed when the unit ends; a global dictionary that several rowgroups share is
   kept in buffer-managed blocks, pinned while a unit decodes against it. So at most `MaxThreads()`
   (≤ `max_threads`) rowgroups' buffers are held at once, and a unit whose reservation would pass the
@@ -300,7 +302,6 @@ src/backup/columnstore/        namespace duckdb::mssql::backup::columnstore; Duc
   cs_dictionary.cpp            string dictionaries, plain and Huffman pages
   cs_vld.cpp                   encoding 5 pages and addressing
   cs_rowgroup.cpp              row assembly: states, delete bitmap, delta stores
-  PROVENANCE.md
 ```
 
 The columnstore path plugs into 085's scan as another unit kind; `mssql_backup_tables` reports
@@ -544,8 +545,8 @@ Costs follow E5§7, without its NCCI share.
      unnamed columns unnamed (no reader of the table's columns takes them) and a delete bitmap's two unnamed;
    - an OPEN delta store's dropped column is renumbered (rscolid 67108865, status 0x2), the live ones keep their colid.
 
-   `test_backup_cs_rows`: the six CCIs with heap twins equal them row for row (cs_str_local a TOMBSTONE beside its
-   compressed rowgroup); cs_basic 2,969 compressed rows less 31 deleted plus 37 from its OPEN delta store, by the
+   `test_backup_cs_rows`: the six CCIs with heap twins equal them row for row (cs_str_local one compressed rowgroup
+   with rowgroup dictionaries of its own; only cs_basic has a TOMBSTONE); cs_basic 2,969 compressed rows less 31 deleted plus 37 from its OPEN delta store, by the
    fixture's formulas; cs_part's two partitions (1,980 less 20 plus 2); cs_arch; the TOMBSTONE's delta store read
    through `UseValuePrefix`, a value in the row and two off row; a refused `StageColumnBytes` round leaving its column
    to be staged as NULLs. Not in a fixture: a chunk cut by its encoding-5 bytes (the server kept dictionaries for the
@@ -612,12 +613,39 @@ Costs follow E5§7, without its NCCI share.
 **Total ≈ 34 days, 6–8 weeks** (E5§7: ≈ 34 days, 5–8 weeks; plus E11's remainder, minus the NCCI work). R§8
 phase 3 gave 5–8 weeks at medium risk after E5.
 
+## The review of #705 (2026-12-01)
+
+Fixed in the PR:
+
+- **A string dictionary's entries do not overlap on their page** (B1): handles naming one entry again made a 553 KB
+  dictionary 2.1 GB of entries; an entry now starts at or past the end of the one before it on its page (the
+  server's lie one after another in all 50 committed dictionaries), so the entries are bounded by their pages' data.
+- **A VLD chunk holds a value once** (B2): 2048 repeat runs of one row each, of one 64 KB value, made an 82 KB segment
+  a 134 MB chunk; a value the chunk read already shares its place in the arena.
+- **A rowgroup holds at most 2^20 rows** (B3): `syscsrowgroups`' count is refused by name past it.
+- **A floating column's dictionary of 4-byte entries is refused** (B6), and a canonical value out of its column's width
+  (an integer, a date, a decimal; a corrupt id or base) is NULL with one WARNING a column, not a narrower width's bytes
+  of it (D5); a dictionary entry so is the column's error, its rowgroup's values NULL.
+- **A rowgroup of a state the reader does not know, or OPEN / CLOSED with no delta store, is a WARNING** (A3).
+- **A clustered columnstore's `row_count` is its rowgroups' rows** (A6): the compressed ones' less their delete
+  bitmaps' tuples (the bitmap rowset's rcrows), and the open / closed delta stores'; the fixture's seven CCIs equal
+  their scans' counts (cs_basic 3006, where the rowsets' sum was 6037).
+- Docs: backups.md no longer says a CCI is refused, documents `partitions[].rowgroups` and that `max_memory` does not
+  bound a CCI scan yet; CLAUDE_FUNCTIONS.md; this spec's nits.
+
+Task 8 (fixtures and the server's comparison): A1 (`columnstore` in the default fixtures from 2022 and the oracle
+lane's lists), A2 (ADD COLUMN after compression, nullable and NOT NULL with a default), A4 (a CCI with a nonclustered
+B-tree primary key, its deletes), A5 (`diff :=` over a CCI), B5 (an incompressible `varbinary(max)` past 64 KB under
+encodings 3 and 5). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes). B4:
+`fuzz_backup_cs_container` and `fuzz_backup_cs_delete_bitmap`, with task 8.
+
 ## Risks
 
 - **Version drift**: 2019 and 2022 measured (E5b), same as 2025 but for D5's two cases; 2017 only in the
   oracle lane. An unknown version is NULL + WARNING (D5), never a refusal.
 - **Unobserved states** (E5§6.4, after E11, which produced CLOSED):
-  - INVISIBLE rowgroups;
+  - INVISIBLE rowgroups (skipped, as a rowgroup being built has no rows to read; a state the reader does not know is
+    a WARNING);
   - raw container frames;
   - VLD compression other than 0 / 1;
   - Huffman blob types other than 1 / 2;

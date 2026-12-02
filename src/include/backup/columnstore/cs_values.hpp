@@ -78,12 +78,17 @@ public:
 	size_t Size() const {
 		return entries_.size();
 	}
+	//! Its entries' size: 4 or 8 bytes.
+	uint32_t EntryBytes() const {
+		return entry_bytes_;
+	}
 	int64_t At(size_t k) const {
 		return entries_[k];
 	}
 
 private:
 	std::vector<int64_t> entries_;
+	uint32_t entry_bytes_ = 8;
 };
 
 //! A segment of encoding 1, 2 or 4 of a column of `form`, its data ids read as record forms.
@@ -98,6 +103,13 @@ public:
 	//! The values of `count` data ids: each at `out + k * Form().width`, `nulls[k]` set for a NULL (its bytes left as
 	//! they were). An id of encoding 2 outside its dictionaries is a FormatError naming it (invariant 3).
 	void Records(const int64_t *ids, size_t count, uint8_t *out, bool *nulls) const;
+	//! How many values Records read as NULL since it was last asked, being out of the column's range: a corrupt id or
+	//! base (review of #705, D5: never a wrong value, as a narrower width's bytes of it would be).
+	uint64_t TakeOutOfRange() const {
+		const uint64_t n = out_of_range_;
+		out_of_range_ = 0;
+		return n;
+	}
 
 	const RecordForm &Form() const {
 		return form_;
@@ -118,11 +130,16 @@ private:
 	void PackEntries(size_t first, size_t count, uint8_t *out) const;
 	template <int ENCODING, RecordKind KIND>
 	void Run(const int64_t *ids, size_t count, uint8_t *out, bool *nulls) const;
+	//! Whether canonical `c` is a value of the column's record form (Run, PackEntries).
+	template <RecordKind KIND>
+	bool Fits(uint64_t c) const;
 	template <int ENCODING>
 	void ByKind(const int64_t *ids, size_t count, uint8_t *out, bool *nulls) const;
 	int64_t Entry(int64_t id) const;
 
 	RecordForm form_;
+	//! Records' values out of the column's range since TakeOutOfRange, read as NULL (one reader a column: no lock).
+	mutable uint64_t out_of_range_ = 0;
 	int encoding_ = 0;
 	bool has_nulls_ = false;
 	int64_t null_value_ = 0;

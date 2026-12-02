@@ -218,6 +218,7 @@ ValueDictionary::ValueDictionary(const uint8_t *data, size_t size, const std::st
 		throw FormatError("backup: " + what + " claims " + std::to_string(count) + " entries of " +
 						  std::to_string(entry) + " bytes in " + std::to_string(size - 56));
 	}
+	entry_bytes_ = entry;
 	entries_.resize(static_cast<size_t>(count));
 	const uint8_t *p = data + 56;
 	for (size_t k = 0; k < entries_.size(); k++, p += entry) {
@@ -250,6 +251,11 @@ SegmentValues::SegmentValues(const Segment &segment, const RecordForm &form, con
 	}
 	if (encoding_ == 2 && !primary && !secondary) {
 		refuse("encoding 2 with no dictionary");
+	}
+	if (encoding_ == 2 && form.Floating() &&
+		((primary && primary->EntryBytes() != 8) || (secondary && secondary->EntryBytes() != 8))) {
+		// A floating column's entries are a double's bits (a real's widened): 4 bytes would be read as other bits.
+		refuse("a dictionary of 4-byte entries for a floating column, whose values take 8");
 	}
 	if (encoding_ == 1 && form.Floating()) {
 		if (!(segment.magnitude > 0) || !std::isfinite(segment.magnitude)) {
@@ -296,6 +302,34 @@ void SegmentValues::Pack(uint64_t c, uint8_t *out) const {
 	PackAs<KIND>(form_, time_divisor_, c, out);
 }
 
+// An integer within its width's bytes (a tinyint unsigned; a 2- or 4-byte one signed or unsigned, as smalldatetime's
+// minutes and days are), a date's day count within its three bytes, a decimal's magnitude within its bytes: packed into
+// fewer bytes, a wider value would be another, defined one.
+template <RecordKind KIND>
+bool SegmentValues::Fits(uint64_t c) const {
+	const uint32_t w = form_.width;
+	switch (KIND) {
+	case RecordKind::Integer: {
+		if (w >= 8) {
+			return true;
+		}
+		if (w == 1) {
+			return c <= 0xFF;
+		}
+		const int64_t v = static_cast<int64_t>(c);
+		return v >= -(static_cast<int64_t>(1) << (8 * w - 1)) && v < (static_cast<int64_t>(1) << (8 * w));
+	}
+	case RecordKind::Date:
+		return w >= 8 || c < (static_cast<uint64_t>(1) << (8 * w));
+	case RecordKind::Decimal: {
+		const uint64_t m = static_cast<int64_t>(c) < 0 ? 0 - c : c;
+		return w - 1 >= 8 || m < (static_cast<uint64_t>(1) << (8 * (w - 1)));
+	}
+	default:
+		return true;
+	}
+}
+
 template <int ENCODING, RecordKind KIND>
 void SegmentValues::Run(const int64_t *ids, size_t count, uint8_t *out, bool *nulls) const {
 	const uint32_t width = form_.width;
@@ -318,6 +352,11 @@ void SegmentValues::Run(const int64_t *ids, size_t count, uint8_t *out, bool *nu
 		} else {
 			c = static_cast<uint64_t>(value) * static_cast<uint64_t>(magnitude_);
 		}
+		if (!Fits<KIND>(c)) {
+			nulls[k] = true;
+			out_of_range_++;
+			continue;
+		}
 		Pack<KIND>(c, out);
 	}
 }
@@ -327,6 +366,10 @@ void SegmentValues::PackEntries(size_t first, size_t count, uint8_t *out) const 
 	const size_t primary = primary_ ? primary_->Size() : 0;
 	for (size_t k = first; k < first + count; k++, out += form_.width) {
 		const int64_t c = k < primary ? primary_->At(k) : secondary_->At(k - primary);
+		if (!Fits<KIND>(static_cast<uint64_t>(c))) {
+			throw FormatError("backup: " + what_ + ": dictionary entry " + std::to_string(k) +
+							  " out of the column's range");
+		}
 		Pack<KIND>(static_cast<uint64_t>(c), out);
 	}
 }

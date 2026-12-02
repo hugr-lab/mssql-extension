@@ -268,16 +268,31 @@ void VldReader::ReadValue(uint64_t value, size_t row, uint32_t *sizes, bool *nul
 }
 
 void VldReader::Next(size_t n, const uint8_t **data, uint32_t *sizes, bool *nulls) {
-	// The chunk's values copied into its arena, their pointers set once it is whole (it may grow).
+	// The chunk's values copied into its arena, their pointers set once it is whole (it may grow). A value the chunk
+	// read already shares its place (review of #705: 2048 repeat runs of one row each, of one 64 KB value, made an
+	// 82 KB segment a 134 MB chunk): the arena holds each value of the chunk once, no more than its pages hold.
 	arena_.clear();
+	read_.clear();
+	read_.reserve(n);
 	std::vector<uint64_t> at(n);
+	auto read_value = [&](uint64_t value, size_t row) {
+		auto seen = read_.find(value);
+		if (seen != read_.end()) {
+			nulls[row] = nulls[seen->second];
+			sizes[row] = sizes[seen->second];
+			at[row] = at[seen->second];
+			return;
+		}
+		ReadValue(value, row, sizes, nulls, at);
+		read_.emplace(value, row);
+	};
 	for (size_t done = 0; done < n;) {
 		const Run &r = runs_[run_];
 		const size_t take = static_cast<size_t>(std::min<uint64_t>(r.rows - in_run_, n - done));
 		if (r.repeat) {
 			// One value for every row of the run: read (and its page decoded) once, its place shared.
 			const size_t first = done;
-			ReadValue(r.first, first, sizes, nulls, at);
+			read_value(r.first, first);
 			for (size_t k = 1; k < take; k++) {
 				nulls[first + k] = nulls[first];
 				sizes[first + k] = sizes[first];
@@ -292,7 +307,7 @@ void VldReader::Next(size_t n, const uint8_t **data, uint32_t *sizes, bool *null
 			continue;
 		}
 		for (size_t k = 0; k < take; k++) {
-			ReadValue(r.first + in_run_ + k, done + k, sizes, nulls, at);
+			read_value(r.first + in_run_ + k, done + k);
 		}
 		done += take;
 		in_run_ += take;

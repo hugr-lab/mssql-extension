@@ -416,6 +416,25 @@ int main() {
 		Check(ErrorOf([&]() { ValueDictionary x(d.data(), d.size(), "d"); }).find("claims 3 entries") !=
 				  std::string::npos,
 			  "entries past its size");
+		// Review of #705 (B6): a float column's dictionary of 4-byte entries would be read as other bits.
+		d[52] = 2;
+		ValueDictionary narrow(d.data(), d.size(), "d");
+		Check(ErrorOf([&]() {
+				  SegmentValues f(s, RecordForm::Of(62, 53, 0), &narrow, 4, nullptr, "t");
+			  }).find("4-byte entries") != std::string::npos,
+			  "a float column's dictionary of 4-byte entries");
+		// And a canonical value past its column's width (a corrupt base): NULL, counted, not a narrower width's bytes.
+		Segment wide;
+		wide.encoding = 4;
+		wide.base_id = 1 << 20;
+		SegmentValues small(wide, RecordForm::Of(52, 5, 0), nullptr, 0, nullptr, "t");	// smallint
+		const int64_t small_ids[] = {0, -(1 << 20) + 7};
+		uint8_t small_out[4];
+		bool small_nulls[2];
+		small.Records(small_ids, 2, small_out, small_nulls);
+		Check(small_nulls[0] && !small_nulls[1] && small_out[2] == 7 && small.TakeOutOfRange() == 1 &&
+				  small.TakeOutOfRange() == 0,
+			  "a smallint's value past its two bytes: NULL and counted, one within them read");
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << std::endl;

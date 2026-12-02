@@ -1115,6 +1115,8 @@ private:
 	void DescribeColumnstore(CatalogTable &t);
 	//! Each OPEN / CLOSED rowgroup's delta store layout, by PartitionLayout (CatalogRowgroup::layout).
 	void DeltaStoreLayouts(CatalogTable &t);
+	//! A clustered columnstore's row count from its rowgroups (DescribeColumnstore).
+	void ColumnstoreRowCount(CatalogTable &t, const columnstore::ColumnstoreIndex &index) const;
 	CatalogTable Describe(const SysObject &o, const std::string &schema_name, const std::string &schema_reason);
 	CatalogView DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const;
 
@@ -1353,6 +1355,7 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 					}
 				}
 			}
+			ColumnstoreRowCount(t, index);
 			DeltaStoreLayouts(t);
 			return;
 		}
@@ -1371,6 +1374,41 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 		}
 	}
 	t.reason += std::string(t.reason.empty() ? "" : "; ") + "the columnstore metadata: " + columnstore_error_;
+}
+
+void ModelBuilder::ColumnstoreRowCount(CatalogTable &t, const columnstore::ColumnstoreIndex &index) const {
+	// Its rows (review of #705: the rowsets' counts summed every delta store, a REORGANIZE's tombstones included, and
+	// the rows its delete bitmap deletes -- 6037 for a table of 3006): its COMPRESSED rowgroups' rows less its delete
+	// bitmaps' tuples (their rowsets' rcrows), and its OPEN / CLOSED delta stores' rows. Unknown where one is.
+	std::unordered_map<uint64_t, int64_t> rcrows;
+	for (const SysRowset *r : tables_.RowsetsOf(t.object_id)) {
+		rcrows[r->rowset_id] = r->rows;
+	}
+	int64_t rows = 0;
+	bool known = true;
+	auto add = [&](int64_t n, int sign) {
+		if (n < 0 || n > (int64_t(1) << 50)) {
+			known = false;
+		} else {
+			rows += sign * n;
+		}
+	};
+	for (const auto &ip : index.partitions) {
+		for (const auto &g : ip.rowgroups) {
+			const auto state = g.State();
+			if (state == columnstore::RowgroupState::Compressed ||
+				((state == columnstore::RowgroupState::Open || state == columnstore::RowgroupState::Closed) &&
+				 g.delta_store != 0)) {
+				add(g.row_count, 1);
+			}
+		}
+		if (ip.delete_bitmap != 0) {
+			auto deleted = rcrows.find(ip.delete_bitmap);
+			add(deleted == rcrows.end() ? -1 : deleted->second, -1);
+		}
+	}
+	t.row_count_known = known && rows >= 0;
+	t.row_count = t.row_count_known ? rows : 0;
 }
 
 void ModelBuilder::DeltaStoreLayouts(CatalogTable &t) {

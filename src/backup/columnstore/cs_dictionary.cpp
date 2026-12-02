@@ -151,6 +151,10 @@ StringDictionary::StringDictionary(const uint8_t *data, size_t size, uint64_t ma
 	// Each page's decoder, built at its first handle.
 	std::vector<std::unique_ptr<Huffman>> huffman(page.size());
 	std::vector<bool> counted(page.size(), false);
+	// Where each page's last entry ended (a byte of a plain page, a bit of a Huffman one): an entry starts at or past
+	// it (review of #705: handles naming one entry again made a 553 KB dictionary 2.1 GB of entries; the server's lie
+	// one after another, every committed dictionary's), so the entries are no more than their pages' data decodes to.
+	std::vector<uint64_t> page_end(page.size(), 0);
 	offsets_.reserve(static_cast<size_t>(count) + 1);
 	offsets_.push_back(0);
 	for (uint64_t k = 0; k < count; k++) {
@@ -162,6 +166,10 @@ StringDictionary::StringDictionary(const uint8_t *data, size_t size, uint64_t ma
 		const PageView &pv = page[p];
 		if (pv.size < PLAIN_DATA_AT) {
 			refuse("page " + std::to_string(p) + " shorter than its header");
+		}
+		if (offset < page_end[p]) {
+			refuse(entry + " at " + std::to_string(offset) + " of page " + std::to_string(p) +
+				   ", before the end of the entry before it there (" + std::to_string(page_end[p]) + ")");
 		}
 		const uint32_t kind = U32(pv.at);
 		if (!counted[p] && (kind == 5 || kind == 6)) {
@@ -193,6 +201,7 @@ StringDictionary::StringDictionary(const uint8_t *data, size_t size, uint64_t ma
 				refuse("entries past " + std::to_string(max_bytes) + " bytes");
 			}
 			bytes_.insert(bytes_.end(), strings + pos, strings + pos + length);
+			page_end[p] = pos + length;
 		} else if (kind == 6) {
 			if (pv.size < HUFFMAN_DATA_AT) {
 				refuse("page " + std::to_string(p) + " shorter than its Huffman header");
@@ -251,6 +260,7 @@ StringDictionary::StringDictionary(const uint8_t *data, size_t size, uint64_t ma
 					out[i + 1] = high;
 				}
 			}
+			page_end[p] = pos;
 		} else {
 			refuse("page " + std::to_string(p) + " of sub-lob type " + std::to_string(kind) + ", not 5 or 6");
 		}

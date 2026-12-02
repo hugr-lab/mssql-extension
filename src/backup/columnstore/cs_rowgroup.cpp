@@ -165,6 +165,13 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 	rowgroup_ = g.id;
 	lob_unit_ = p.lob_unit;
 	rows_ = static_cast<uint64_t>(std::max<int64_t>(g.row_count, 0));
+	// A rowgroup holds at most 2^20 rows (the format's; review of #705: syscsrowgroups' count was taken as it was, and
+	// a crafted 56-byte segment then gave 2^32 rows, its tuple ids wrapping in _mssql_rid).
+	constexpr uint64_t MAX_ROWGROUP_ROWS = 1ULL << 20;
+	if (rows_ > MAX_ROWGROUP_ROWS) {
+		throw FormatError("backup: " + where + ": " + std::to_string(rows_) + " rows, past a rowgroup's " +
+						  std::to_string(MAX_ROWGROUP_ROWS));
+	}
 	static const std::vector<uint32_t> none;
 	deleted_ = bitmap_ ? &bitmap_->Of(g.id) : &none;
 	if (!deleted_->empty() && deleted_->back() >= rows_) {
@@ -429,6 +436,11 @@ bool RowgroupReader::Next(DataChunk &out) {
 					k.reader->Next(ids.data(), n);
 					records.resize(static_cast<size_t>(n) * k.values->Form().width);
 					k.values->Records(ids.data(), n, records.data(), nulls.get());
+					if (k.values->TakeOutOfRange() > 0) {
+						Note(k.name, k.what +
+										 ": values out of the column's range (a corrupt data id or base), read as "
+										 "NULL");
+					}
 					stager_->StageColumn(k.stager_index, records.data(), nulls.get(), n);
 					break;
 				case Column::Kind::Vld: {

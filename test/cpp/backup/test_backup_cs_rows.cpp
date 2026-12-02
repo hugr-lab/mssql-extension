@@ -1,6 +1,6 @@
 // Spec 088 tasks 6-7: a clustered columnstore's rows, from the fixture's backup (2022). No SQL Server.
-//  - every CCI with a heap twin (cs_enc_dense / _few / _wide, cs_str, cs_str_local -- a TOMBSTONE beside the rowgroup
-//    that replaced it --, cs_vld): mssql_backup_scan's rows (its units on DuckDB's tasks, and on one) equal the twin's,
+//  - every CCI with a heap twin (cs_enc_dense / _few / _wide, cs_str, cs_str_local -- its rowgroup's own
+//    dictionaries --, cs_vld): mssql_backup_scan's rows (its units on DuckDB's tasks, and on one) equal the twin's,
 //    row for row by id, every column;
 //  - cs_basic: a TOMBSTONE (skipped), a COMPRESSED rowgroup less its delete bitmap's 31 tuples (id % 97 = 5), an OPEN
 //    delta store of 37 rows (10004-10040), a dropped column; the values are the fixture's formulas;
