@@ -12,6 +12,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -171,90 +172,128 @@ int main() {
 	std::string error = ErrorOf([&]() { metadata = ColumnstoreMetadata::Read(*pages->store, bootstrap, true); });
 	Check(error.empty(), "syscsrowgroups, syscscolsegments, syscsdictionaries read " + error);
 
-	std::vector<std::string> rowgroups, segments, dictionaries;
-	size_t unmapped = 0;  // segments and dictionaries of no live column
-	std::map<std::string, ColumnstoreIndex> indexes;
-	// Every clustered columnstore of the fixture (cs_*; the *_rows heaps beside cs_enc_* are rowstore).
-	std::vector<std::string> names;
-	for (const auto &t : model.tables) {
-		if (t.schema_name == "dbo" && t.name.compare(0, 3, "cs_") == 0 && t.name.find("_rows") == std::string::npos) {
-			names.push_back(t.name);
-		}
-	}
-	Check(names.size() == 9, std::to_string(names.size()) + " columnstore tables in the fixture");
-	for (const auto &name_string : names) {
-		const char *name = name_string.c_str();
-		const CatalogTable *t = model.FindTable("dbo", name);
-		Check(t && t->shape == TableShape::Columnstore, std::string(name) + ": a columnstore in the model");
-		if (!t) {
-			continue;
-		}
-		ColumnstoreIndex index;
-		error = ErrorOf([&]() { index = metadata.IndexOf(bootstrap, t->object_id, name); });
-		Check(error.empty(), std::string(name) + ": its index " + error);
-		for (const auto &p : index.partitions) {
-			std::map<int32_t, std::string> column_of;
-			for (const auto &c : ColumnsOf(bootstrap, t->object_id, p.columnstore)) {
-				column_of[c.hbcolid] = c.name;
+	// The reader's catalog of set `set`'s every clustered columnstore against the server's views of it, right after its
+	// backup.
+	auto against_server = [&](const std::string &set, const CatalogModel &model, const BootstrapTables &bootstrap,
+							  const ColumnstoreMetadata &metadata, size_t expected,
+							  std::map<std::string, ColumnstoreIndex> &indexes) {
+		std::vector<std::string> rowgroups, segments, dictionaries;
+		std::string unmapped_what;
+		std::set<std::string> locators;	 // tables with a segment past their live columns: a B-tree's row locator
+		std::string error;
+		// Every clustered columnstore of the fixture (cs_*; the *_rows heaps beside cs_enc_* are rowstore).
+		std::vector<std::string> names;
+		for (const auto &t : model.tables) {
+			if (t.schema_name == "dbo" && t.name.compare(0, 3, "cs_") == 0 &&
+				t.name.find("_rows") == std::string::npos) {
+				names.push_back(t.name);
 			}
-			const std::string at = std::string(name) + "|" + std::to_string(p.partition_number) + "|";
-			for (const auto &g : p.rowgroups) {
-				rowgroups.push_back(at + std::to_string(g.id) + "|" + std::to_string(static_cast<int>(g.State())) +
-									"|" + std::to_string(g.row_count));
+		}
+		Check(names.size() == expected, set + ": " + std::to_string(names.size()) + " columnstore tables");
+		for (const auto &name_string : names) {
+			const char *name = name_string.c_str();
+			const CatalogTable *t = model.FindTable("dbo", name);
+			Check(t && t->shape == TableShape::Columnstore, std::string(name) + ": a columnstore in the model");
+			if (!t) {
+				continue;
 			}
-			for (const auto &s : p.segments) {
-				auto c = column_of.find(s.hbcolid);
-				if (c == column_of.end()) {
-					unmapped++;	 // none: the server deletes a dropped column's segments
-					continue;
+			ColumnstoreIndex index;
+			error = ErrorOf([&]() { index = metadata.IndexOf(bootstrap, t->object_id, name); });
+			Check(error.empty(), std::string(name) + ": its index " + error);
+			for (const auto &p : index.partitions) {
+				std::map<int32_t, std::string> column_of;
+				for (const auto &c : ColumnsOf(bootstrap, t->object_id, p.columnstore)) {
+					column_of[c.hbcolid] = c.name;
 				}
-				char magnitude[32];
-				std::snprintf(magnitude, sizeof(magnitude), "%.1f", s.magnitude);
-				segments.push_back(at + c->second + "|" + std::to_string(s.rowgroup) + "|" +
-								   std::to_string(static_cast<int32_t>(s.version)) + "|" + std::to_string(s.encoding) +
-								   "|" + std::to_string(s.row_count) + "|" + (s.has_nulls ? "1" : "0") + "|" +
-								   std::to_string(s.base_id) + "|" + magnitude + "|" +
-								   std::to_string(s.primary_dictionary) + "|" + std::to_string(s.secondary_dictionary) +
-								   "|" + std::to_string(s.min_data_id) + "|" + std::to_string(s.max_data_id) + "|" +
-								   std::to_string(s.null_value) + "|" + std::to_string(s.on_disk_size));
-			}
-			for (const auto &d : p.dictionaries) {
-				auto c = column_of.find(d.hbcolid);
-				if (c == column_of.end()) {
-					unmapped++;
-					continue;
+				const std::string at = std::string(name) + "|" + std::to_string(p.partition_number) + "|";
+				for (const auto &g : p.rowgroups) {
+					rowgroups.push_back(at + std::to_string(g.id) + "|" + std::to_string(static_cast<int>(g.State())) +
+										"|" + std::to_string(g.row_count));
 				}
-				dictionaries.push_back(at + c->second + "|" + std::to_string(d.id) + "|" +
-									   std::to_string(static_cast<int32_t>(d.version)) + "|" + std::to_string(d.type) +
-									   "|" + std::to_string(d.last_id) + "|" + std::to_string(d.entry_count) + "|" +
-									   std::to_string(d.on_disk_size));
+				for (const auto &s : p.segments) {
+					auto c = column_of.find(s.hbcolid);
+					if (c == column_of.end()) {
+						// none: the server deletes a dropped column's segments; but the row locator a B-tree maps
+						// to, a hidden column past the live ones
+						if (!column_of.empty() && s.hbcolid > column_of.rbegin()->first) {
+							locators.insert(name);
+						} else {
+							unmapped_what += " " + std::string(name) + ":segment:hbcolid " + std::to_string(s.hbcolid) +
+											 ":encoding " + std::to_string(s.encoding);
+						}
+						continue;
+					}
+					char magnitude[32];
+					std::snprintf(magnitude, sizeof(magnitude), "%.1f", s.magnitude);
+					segments.push_back(at + c->second + "|" + std::to_string(s.rowgroup) + "|" +
+									   std::to_string(static_cast<int32_t>(s.version)) + "|" +
+									   std::to_string(s.encoding) + "|" + std::to_string(s.row_count) + "|" +
+									   (s.has_nulls ? "1" : "0") + "|" + std::to_string(s.base_id) + "|" + magnitude +
+									   "|" + std::to_string(s.primary_dictionary) + "|" +
+									   std::to_string(s.secondary_dictionary) + "|" + std::to_string(s.min_data_id) +
+									   "|" + std::to_string(s.max_data_id) + "|" + std::to_string(s.null_value) + "|" +
+									   std::to_string(s.on_disk_size));
+				}
+				for (const auto &d : p.dictionaries) {
+					auto c = column_of.find(d.hbcolid);
+					if (c == column_of.end()) {
+						unmapped_what += " " + std::string(name) + ":dictionary:hbcolid " + std::to_string(d.hbcolid);
+						continue;
+					}
+					dictionaries.push_back(at + c->second + "|" + std::to_string(d.id) + "|" +
+										   std::to_string(static_cast<int32_t>(d.version)) + "|" +
+										   std::to_string(d.type) + "|" + std::to_string(d.last_id) + "|" +
+										   std::to_string(d.entry_count) + "|" + std::to_string(d.on_disk_size));
+				}
 			}
+			indexes[name] = index;
 		}
-		indexes[name] = index;
-	}
-	auto compare = [](const char *what, const std::vector<std::vector<std::string>> &golden,
-					  std::vector<std::string> got) {
-		std::vector<std::string> want;
-		for (const auto &row : golden) {
-			want.push_back(Join(row));
-		}
-		std::sort(want.begin(), want.end());
-		std::sort(got.begin(), got.end());
-		size_t first = 0;
-		while (first < want.size() && first < got.size() && want[first] == got[first]) {
-			first++;
-		}
-		Check(!want.empty() && want == got,
-			  std::string(what) + ": " + std::to_string(got.size()) + " equal the server's " +
-				  std::to_string(want.size()) +
-				  (want == got ? std::string()
-							   : " (first difference: want '" + (first < want.size() ? want[first] : "") + "', got '" +
-									 (first < got.size() ? got[first] : "") + "')"));
+		auto compare = [](const char *what, const std::vector<std::vector<std::string>> &golden,
+						  std::vector<std::string> got) {
+			std::vector<std::string> want;
+			for (const auto &row : golden) {
+				want.push_back(Join(row));
+			}
+			std::sort(want.begin(), want.end());
+			std::sort(got.begin(), got.end());
+			size_t first = 0;
+			while (first < want.size() && first < got.size() && want[first] == got[first]) {
+				first++;
+			}
+			Check(!want.empty() && want == got,
+				  std::string(what) + ": " + std::to_string(got.size()) + " equal the server's " +
+					  std::to_string(want.size()) +
+					  (want == got ? std::string()
+								   : " (first difference: want '" + (first < want.size() ? want[first] : "") +
+										 "', got '" + (first < got.size() ? got[first] : "") + "')"));
+		};
+		compare((set + " rowgroups").c_str(), Golden(set + ".rowgroups.txt"), rowgroups);
+		compare((set + " segments").c_str(), Golden(set + ".segments.txt"), segments);
+		compare((set + " dictionaries").c_str(), Golden(set + ".dictionaries.txt"), dictionaries);
+		// A CCI beside B-tree indexes (cs_pk) holds a hidden column, the row locator they map to: the server lists its
+		// segments under column_id 65535, no column of sys.columns (measured on 2022), so its goldens have none; the
+		// scan never projects it. Anything else of no live column is a fault (a dropped column's segments are deleted).
+		const std::set<std::string> with_btree =
+			set == "columnstore_more_full" ? std::set<std::string>({"cs_pk"}) : std::set<std::string>();
+		Check(unmapped_what.empty() && locators == with_btree,
+			  set + ": no segment or dictionary of a column that is not live, but a B-tree's row locator (" +
+				  std::to_string(locators.size()) + " tables)" + unmapped_what);
 	};
-	compare("rowgroups", Golden("columnstore_full.rowgroups.txt"), rowgroups);
-	compare("segments", Golden("columnstore_full.segments.txt"), segments);
-	compare("dictionaries", Golden("columnstore_full.dictionaries.txt"), dictionaries);
-	Check(unmapped == 0, "no segment or dictionary of a column that is not live (cs_basic's dropped one has none)");
+	std::map<std::string, ColumnstoreIndex> indexes;
+	against_server("columnstore_full", model, bootstrap, metadata, 9, indexes);
+	{
+		// Spec 088 task 8: columns added after compression (their segments in the old rowgroup), a CCI beside B-tree
+		// indexes, incompressible (max) values past 64 KB in their dictionaries.
+		auto more_headers = OpenBackupHeaders(context, std::vector<std::string>{DIR + "columnstore_more_full.bak"});
+		auto more_pages = OpenBackupPages(context, *more_headers);
+		Page more_boot;
+		more_pages->store->ReadLive(1, 9, more_boot, "the test");
+		const BootstrapTables more_bootstrap = ReadBootstrapTables(*more_pages->store, ReadBootPage(more_boot));
+		const CatalogModel more_model = BuildCatalogModel(*more_pages->store, more_bootstrap);
+		const ColumnstoreMetadata more_metadata = ColumnstoreMetadata::Read(*more_pages->store, more_bootstrap, true);
+		std::map<std::string, ColumnstoreIndex> more_indexes;
+		against_server("columnstore_more_full", more_model, more_bootstrap, more_metadata, 4, more_indexes);
+	}
 
 	std::cout << "Rowsets by role, the column mapping" << std::endl;
 	{

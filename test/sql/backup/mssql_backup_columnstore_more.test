@@ -1,0 +1,56 @@
+# name: test/sql/backup/mssql_backup_columnstore_more.test
+# description: spec 088 task 8 -- the clustered columnstore cases the review of #705 asked for, on test/data/backup/columnstore's columnstore_more (2022)
+# group: [backup]
+#
+# Each CCI equals its rows as a heap (*_rows), both ways, in the full backup and through its differential (diff :=):
+#   A2: cs_addcol, columns added after compression -- the old rowgroup's segments of them (its NULLs, its defaults);
+#   A4: cs_pk, a nonclustered primary key and a second B-tree index beside the columnstore, compressed rows deleted
+#       and updated (the delete bitmap alone records them);
+#   B5: cs_rand_few / cs_rand_each, incompressible varbinary(max) values past 64 KB (their blobs' frames);
+#   A5: the differential -- deletes, updates, a trickle insert, a REORGANIZE (cs_pk) and a column added (cs_addcol).
+# No SQL Server.
+
+require mssql
+
+statement ok
+SET VARIABLE b = 'test/data/backup/columnstore/columnstore_more_full.bak';
+
+statement ok
+SET VARIABLE d = 'test/data/backup/columnstore/columnstore_more_diff.bak';
+
+foreach t cs_addcol cs_pk cs_rand_few cs_rand_each
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}_rows'))),
+	(SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}_rows')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')));
+----
+0	0
+
+query II
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}', diff := getvariable('d'))
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}_rows', diff := getvariable('d')))),
+	(SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}_rows', diff := getvariable('d'))
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}', diff := getvariable('d'))));
+----
+0	0
+
+endloop
+
+# A2 by value: the 3,000 compressed rows read their added columns' defaults (d 42, s 'x') and NULLs (n, u); the 40
+# rows inserted after carry their own.
+query IIIIII
+SELECT count(*), sum(d::BIGINT), count(*) FILTER (WHERE s = 'x'), count(n), count(u), max(id)
+FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_addcol');
+----
+3040	326820	3000	40	40	5040
+
+# B5: the values are whole -- 80,000 / 70,000 bytes, NULL on the rows that hold none.
+query IIII
+SELECT (SELECT count(*) FILTER (WHERE octet_length(b) = 80000) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_rand_few')),
+	(SELECT count(*) FILTER (WHERE b IS NULL) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_rand_few')),
+	(SELECT count(*) FILTER (WHERE octet_length(b) = 70000) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_rand_each')),
+	(SELECT count(*) FILTER (WHERE b IS NULL) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_rand_each'));
+----
+11	1	7	1
