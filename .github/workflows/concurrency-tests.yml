@@ -275,15 +275,22 @@ jobs:
           path: ~/.ccache
           key: ccache-concurrency-${{ github.sha }}
 
-      # One entry for main: the previous ones deleted once this one is saved.
+      # One entry for main: the previous ones deleted once this one is listed. actions/cache/save reports a save it
+      # could not make (the key not reserved, an upload error) as a warning and succeeds, so the step deletes nothing
+      # unless the entry it keeps is there (review of #713: else main was left with none).
       - name: Keep one main ccache
         if: always() && steps.save_ccache.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           KEEP: ccache-concurrency-${{ github.sha }}
         run: |
-          gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache-concurrency- --limit 100 \
-            --json id,key --jq '.[] | select(.key != env.KEEP) | .id' |
+          listed="$(gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache-concurrency- \
+            --limit 100 --json id,key)"
+          if ! jq -e '.[] | select(.key == env.KEEP)' <<<"$listed" >/dev/null; then
+            echo "::warning::$KEEP is not in main's cache list (not saved): no entry deleted"
+            exit 0
+          fi
+          jq -r '.[] | select(.key != env.KEEP) | .id' <<<"$listed" |
             while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
 
       # See ci.yml's build job for why the binary cache needs pruning.
