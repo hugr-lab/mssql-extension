@@ -102,6 +102,9 @@ struct PartitionCursor {
 	const RowsetLayout *layout = nullptr;  // the partition's (CatalogTable::Layout), or the delta store's
 	const SysAllocUnit *unit = nullptr;
 	LobUnits off_row;  // its LOB_DATA and ROW_OVERFLOW_DATA units, 0 where it has none
+	//! Those units (spec 097 D8: a unit of the scan is sized by its work, the values stored off row included): their
+	//! pages counted by the scan alone, when it cuts the partition (OffRowPages), not by every BuildPartition.
+	std::vector<const SysAllocUnit *> off_row_units;
 	//! In page order, each once; an attached backup's kept list (task 23), else this scan's.
 	std::shared_ptr<const std::vector<PagePointer>> pages;
 	std::vector<size_t> key;  // layout indexes of the clustered key, in ordkey order
@@ -123,6 +126,9 @@ constexpr uint64_t CHUNK_RESERVATION_BYTES = 8ull << 20;
 //! Partition `p`'s cursor: its in-row unit, the pages its IAM chain lists (in page order, each once), and
 //! the parts of its rows' _mssql_rid.
 PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition &p);
+//! Spec 097 D8: how many pages a unit of a partition takes -- its catalog `rows`, its in-row `pages`, the pages its
+//! values stored off row lie on (`off_row_pages`), the scan's `threads`. A pure function (review of #711: tested).
+size_t UnitPagesOf(int64_t rows, size_t pages, uint64_t off_row_pages, idx_t threads);
 
 //! The pages the IAM chain of `unit` lists, in page order, each once (an attached backup's kept list, else this
 //! scan's).
