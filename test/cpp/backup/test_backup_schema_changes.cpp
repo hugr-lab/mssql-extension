@@ -277,6 +277,101 @@ int main() {
 		}
 	}
 	{
+		// Spec 088 acceptance 8: a clustered columnstore's rows are keyed by their rowset (D3), so a REBUILD -- new
+		// rowsets, the old ones dropped (E11) -- is a reload of the partitions it rebuilt, paired by number; a table
+		// made a columnstore or no longer one a reload of the whole table; rowsets that come and go with no rows
+		// moved are no event.
+		struct Part {
+			int32_t number;
+			uint64_t rowset;
+			int64_t rows;  // in one COMPRESSED rowgroup; 0: none; -1: an OPEN one of unknown rows
+		};
+		auto columnstore = [](int32_t id, const std::string &name, std::vector<Part> parts) {
+			CatalogTable t = Table(id, "dbo", name, parts.front().rowset, {Column(1, "id", "int", 56, false)});
+			t.shape = TableShape::Columnstore;
+			t.decodable = true;	 // its rowgroups described: an empty partition holds none (undescribed counts as rows)
+			t.partitions.clear();
+			t.units.clear();
+			for (const auto &p : parts) {
+				CatalogPartition partition;
+				partition.partition_number = p.number;
+				partition.rowset_id = p.rowset;
+				if (p.rows) {
+					CatalogRowgroup g;
+					g.state = p.rows < 0 ? 1 : 3;
+					g.rows = p.rows;
+					partition.rowgroups.push_back(g);
+				}
+				t.partitions.push_back(partition);
+				CatalogUnit u;
+				u.unit.auid = p.rowset * 10 + 2;
+				u.unit.owner_id = p.rowset;
+				u.unit.type = 2;
+				u.unit.first_iam.file = 1;
+				u.unit.first_iam.page = static_cast<uint32_t>(p.rowset);
+				u.unit.first_page.file = 1;
+				u.unit.first_page.page = static_cast<uint32_t>(p.rowset) + 1;
+				t.units.push_back(u);
+			}
+			return t;
+		};
+		CatalogModel old_model, new_model;
+		// REBUILD PARTITION = 2; and a whole table's REBUILD.
+		old_model.tables.push_back(columnstore(30, "cs_part", {{1, 301, 100}, {2, 302, 100}, {3, 303, 100}}));
+		new_model.tables.push_back(columnstore(30, "cs_part", {{1, 301, 100}, {2, 312, 100}, {3, 303, 100}}));
+		old_model.tables.push_back(columnstore(31, "cs_whole", {{1, 401, 100}}));
+		new_model.tables.push_back(columnstore(31, "cs_whole", {{1, 411, 50}}));
+		// A sliding window: partition 1 switched out to a table since dropped, a MERGE and a SPLIT of empty
+		// partitions -- rowsets gone and new, no rows moved.
+		old_model.tables.push_back(columnstore(32, "cs_window", {{1, 501, 100}, {2, 502, 100}, {3, 503, 0}}));
+		new_model.tables.push_back(columnstore(32, "cs_window", {{1, 502, 100}, {2, 503, 0}, {3, 505, 0}}));
+		// The same window and a switch in from a table since created, into the partition the SPLIT made.
+		old_model.tables.push_back(columnstore(33, "cs_window_in", {{1, 521, 100}, {2, 522, 100}, {3, 523, 0}}));
+		new_model.tables.push_back(columnstore(33, "cs_window_in", {{1, 522, 100}, {2, 523, 0}, {3, 526, 100}}));
+		// A switch in from a table since created, into an empty partition, whose rowset that table holds now.
+		old_model.tables.push_back(columnstore(34, "cs_in", {{1, 601, 100}, {2, 602, 0}}));
+		new_model.tables.push_back(columnstore(34, "cs_in", {{1, 601, 100}, {2, 606, 100}}));
+		new_model.tables.push_back(columnstore(35, "cs_in_staging", {{1, 602, 0}}));
+		// A heap made a clustered columnstore, and a clustered columnstore made a heap: every key changes form.
+		old_model.tables.push_back(Table(36, "dbo", "cs_from_heap", 701, {Column(1, "id", "int", 56, false)}));
+		new_model.tables.push_back(columnstore(36, "cs_from_heap", {{1, 711, 10}}));
+		old_model.tables.push_back(columnstore(38, "cs_to_heap", {{1, 901, 10}}));
+		new_model.tables.push_back(Table(38, "dbo", "cs_to_heap", 911, {Column(1, "id", "int", 56, false)}));
+		// A REBUILD of a table whose rows were all deleted before it: nothing moved.
+		old_model.tables.push_back(columnstore(37, "cs_emptied", {{1, 801, 100}}));
+		new_model.tables.push_back(columnstore(37, "cs_emptied", {{1, 811, 0}}));
+		// A rotating window: partition 2 switched out to a table since dropped, rows loaded into it again -- read as
+		// a rebuild, and a reload of the partition is what it needs.
+		old_model.tables.push_back(columnstore(39, "cs_rotate", {{1, 1001, 100}, {2, 1002, 100}}));
+		new_model.tables.push_back(columnstore(39, "cs_rotate", {{1, 1001, 100}, {2, 1012, 100}}));
+		// A delta store of unknown rows (not listed in sysrowsets) counts as rows.
+		old_model.tables.push_back(columnstore(40, "cs_unknown", {{1, 1101, -1}}));
+		new_model.tables.push_back(columnstore(40, "cs_unknown", {{1, 1111, 5}}));
+		const auto changes = CompareCatalogs(old_model, new_model, false, DEFINITION);
+		const std::vector<std::string> want = {"table_reload:cs_part",		   "table_reload:cs_whole",
+											   "partition_switched_out:cs_in", "table_reload:cs_from_heap",
+											   "table_reload:cs_to_heap",	   "table_reload:cs_rotate",
+											   "table_reload:cs_unknown",	   "table_created:cs_in_staging"};
+		Check(Types(changes) == want,
+			  "a columnstore's REBUILD (a partition, the table), a rotating window, a delta store of unknown rows: "
+			  "reloads of their partitions; a heap made a columnstore and back: reloads; a sliding window, with or "
+			  "without a switch in, a switch in from a table since created and a REBUILD of no rows: none");
+		if (Types(changes) != want) {
+			Print(changes);
+		} else {
+			Check(changes[0].partitions == std::vector<int32_t>({2}) && changes[0].reason.find("partition 2:") == 0 &&
+					  changes[0].reason.find("REBUILD") != std::string::npos,
+				  "the rebuild's reload is of the partition rebuilt (" + changes[0].reason + ")");
+			Check(changes[1].partitions == std::vector<int32_t>({1}), "a whole table's REBUILD: its one partition");
+			Check(changes[3].partitions.empty() && changes[3].reason.find("made a clustered columnstore") == 0 &&
+					  changes[4].partitions.empty() && changes[4].reason.find("no longer a clustered columnstore") == 0,
+				  "a change of shape reloads the whole table and says which way");
+			Check(changes[5].partitions == std::vector<int32_t>({2}) &&
+					  changes[6].partitions == std::vector<int32_t>({1}),
+				  "the rotating window and the unknown delta store: their partitions");
+		}
+	}
+	{
 		// Across a history break object ids compare as nothing: every table a reload, by name.
 		CatalogModel old_model, new_model;
 		old_model.tables.push_back(Table(10, "dbo", "t", 100, {Column(1, "id", "int", 56, false)}));

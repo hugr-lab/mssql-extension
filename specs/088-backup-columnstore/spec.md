@@ -397,7 +397,8 @@ Acceptance:
 7. A CCI table of an attached backup reads through `FROM bk.<schema>.<table>`, and its rows equal those of
    `mssql_backup_scan`.
 8. `mssql_backup_schema_changes` reports `table_reload` for a CCI partition whose columnstore rowset a REBUILD
-   replaced, and `table_truncated` for a TRUNCATE (E11's steps); 089's tests apply them before the rows.
+   replaced, and `table_truncated` for a TRUNCATE (E11's steps); 089's tests apply them before the rows. **Done
+   (2026-12-02, task 9's REBUILD event)**; 089's half is 089's.
 
 ## Tasks
 
@@ -645,6 +646,22 @@ Costs follow E5§7, without its NCCI share.
 
    Left for the build, not the spike: the REBUILD event (acceptance 8), and a 2017 fixture for a torn copy
    (D6).
+
+   The REBUILD event, built (2026-12-02): `CompareCatalogs` reports a `table_reload` with `partitions` for a
+   clustered columnstore's partitions whose rows moved to rowsets of their own -- per partition number, which a REBUILD
+   keeps: its rowset holding rows left for no table, and its rowset now holds rows and was no table's (`Rebuilt`,
+   `backup_schema_changes.cpp`; a delta store of unknown rows, or rowgroups not described, count as rows). Not one: a
+   rowset gone with no rows put in its place (a switch out to a table since dropped, a MERGE or SPLIT of empty
+   partitions), rows in a new rowset where none left (a switch in from a table since created, rows loaded into a
+   partition a SPLIT made), a REORGANIZE (the same rowset), a rowstore's REBUILD. A switch out to a table since dropped
+   and rows loaded into the partition again (a rotating window) reads as one, and reading the partition again is what
+   it needs. A REBUILD in the window of a MERGE or SPLIT that renumbers its partition is missed; its rowgroups' changes
+   (D7) still say it. A table made a columnstore, or no longer one, is a `table_reload` of the whole table (`partitions`
+   empty; `ShapeChanged`): every key changes form. The row changes (`IsReload`) read any reload's newer state whole, so
+   a columnstore made a heap lists every row of the heap inserted, where its older state's columnstore was refused.
+   Fixture `columnstore_rebuild` (2022, committed under test/data/backup/columnstore):
+   `mssql_backup_columnstore_rebuild.test`; the cases beside it (a rotating window, a sliding window with a switch in,
+   an unknown delta store) over synthetic models in `test_backup_schema_changes`.
 10. Docs (README, `DATAMODEL.md` columnstore layer, CLAUDE.md, CHANGELOG) — 1 d
 
 **Total ≈ 34 days, 6–8 weeks** (E5§7: ≈ 34 days, 5–8 weeks; plus E11's remainder, minus the NCCI work). R§8
