@@ -94,7 +94,9 @@ Supported filter operations for pushdown:
     `name LIKE '%abc%'` also returns `'ABC'`, where DuckDB alone would not.
     A `char(n)` / `nchar(n)` column is matched as it is read, its padding
     trimmed (`RTRIM(col) LIKE …`; the server would match the stored, padded
-    value), so such a filter no longer seeks an index by its prefix.
+    value), so such a filter no longer seeks an index by its prefix. A `LIKE`
+    over a value computed from such a column (a `CASE` over it) is evaluated
+    by DuckDB: the server's value keeps the padding there.
     `ILIKE` is not pushed: the server's `LOWER` does not fold case as DuckDB's
     `lower` does (`LOWER(N'ẞ')` stays `ẞ`), so DuckDB evaluates it
 - Rowid equality (expands to the primary-key columns)

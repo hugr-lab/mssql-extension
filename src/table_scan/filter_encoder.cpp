@@ -255,6 +255,20 @@ std::string FilterEncoder::EncodeConstantValue(const Value &value, const Logical
 	return sql;
 }
 
+static const MSSQLColumnInfo *ColumnInfoOf(const Expression &expr_in, const ExpressionEncodeContext &ctx);
+
+// Whether an expression reads a char(n) / nchar(n) column anywhere in it (a CASE's branch, a COALESCE's argument).
+static bool HoldsBlankPaddedColumn(const Expression &expr, const ExpressionEncodeContext &ctx) {
+	const auto *column = ColumnInfoOf(expr, ctx);
+	if (column) {
+		return column->IsBlankPadded();
+	}
+	bool holds = false;
+	ExpressionIterator::EnumerateChildren(
+		expr, [&](const Expression &child) { holds = holds || HoldsBlankPaddedColumn(child, ctx); });
+	return holds;
+}
+
 // The SQL Server column an expression IS, when it is a plain reference to
 // one: the peer a constant compared with it is declared from.
 static const MSSQLColumnInfo *ColumnInfoOf(const Expression &expr_in, const ExpressionEncodeContext &ctx) {
@@ -1222,8 +1236,8 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 			MSSQL_FILTER_DEBUG_LOG(1, "EncodeFunctionExpression: argument encoding failed for %s", func_name.c_str());
 			return {"", false};
 		}
-		if (func_name == "+" || func_name == "-" || func_name == "*" || func_name == "/") {
-			// A money column computed in the DECIMAL DuckDB reads it as, not in money (#653).
+		if (func_name == "+" || func_name == "-" || func_name == "*") {
+			// A money column computed in the DECIMAL DuckDB reads it as, not in money (#653; `/` is not mapped).
 			const auto *column = ColumnInfoOf(*arg, ctx);
 			if (column) {
 				result.sql =
@@ -1811,6 +1825,14 @@ ExpressionEncodeResult FilterEncoder::EncodeLikePattern(const std::string &funct
 	// it (a varchar column keeps a seekable prefix pattern); without a sink this
 	// is the N'...' literal it always was.
 	const auto *column = ColumnInfoOf(column_expr, ctx);
+	// A value computed from a char(n) / nchar(n) column -- a CASE over it -- keeps the padding on the server, whatever
+	// type the server's precedence gives it, and DuckDB's value has none; a bare column's is trimmed (RTRIM below), a
+	// computed one's cannot be, since its other branches may end in blanks of their own (review of #714; NodeWriter
+	// vetoes it too, CheckStringBranch).
+	if (!column && HoldsBlankPaddedColumn(column_expr, ctx)) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeLikePattern: a value computed from a char(n) / nchar(n) column");
+		return {"", false};
+	}
 	std::string like_pattern = EncodeConstantValue(Value(pattern_text), LogicalType::VARCHAR, child_ctx, column);
 	std::string sql = ExpressionVocabulary::Like(column_result.sql, like_pattern, column && column->IsBlankPadded());
 

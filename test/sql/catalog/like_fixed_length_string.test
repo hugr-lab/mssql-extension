@@ -8,7 +8,9 @@
 # A fixed-length column is stored blank-padded and read trimmed. The server matched LIKE against the padded value:
 # 'ab   ' failed LIKE '%b' and passed LIKE 'ab_%', where DuckDB's 'ab' does the opposite. Both writers now send
 # RTRIM(column) LIKE …, for the LIKE operator and the prefix / suffix / contains functions alike. Found by #633's
-# property tests.
+# property tests. The scan's filters map prefix / suffix / contains, not a LIKE with `_`, which reaches the server
+# only in a statement pushed whole (ORDER BY: the remote-pushdown writer); lfls has that writer off. A LIKE over a
+# value computed from a char(n) column (a CASE) keeps the padding on the server and runs in DuckDB (review of #714).
 
 require mssql
 
@@ -65,7 +67,37 @@ SELECT k FROM {db}.dbo.c653_nc WHERE nc NOT LIKE '%b' ORDER BY k;
 ----
 1
 
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE nc LIKE 'ab_%' ORDER BY k;
+----
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE c LIKE 'a_' ORDER BY k;
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE c LIKE '%b' ORDER BY k;
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE suffix(CASE WHEN k >= 0 THEN c ELSE c END, 'b');
+----
+0
+
+query I
+SELECT k FROM {db}.dbo.c653_nc WHERE suffix(CASE WHEN k >= 0 THEN c ELSE c END, 'b') ORDER BY k;
+----
+0
+
 endloop
+
+# The statement pushed whole, its LIKE over the trimmed column.
+query II
+EXPLAIN SELECT k FROM lfl.dbo.c653_nc WHERE nc LIKE 'ab_%' ORDER BY k;
+----
+physical_plan	<REGEX>:.*RTRIM\(\[nc\]\) LIKE.*
 
 statement ok
 SELECT mssql_exec('lfl', 'DROP TABLE dbo.c653_nc');

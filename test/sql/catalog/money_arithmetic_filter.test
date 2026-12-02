@@ -7,8 +7,10 @@
 #
 # DuckDB reads smallmoney as DECIMAL(10,4) and money as DECIMAL(19,4), and adds them in a wider DECIMAL. The server's
 # smallmoney + smallmoney stays smallmoney (money + money money), so a pushed filter failed with 8115 where DuckDB's
-# sum fits. Both writers now cast such a column to its DECIMAL when it is an operand of + - * / or a negation.
-# Found by #633's property tests.
+# sum fits. The scan's filters now cast such a column to its DECIMAL when it is an operand of + - * (the
+# remote-pushdown writer takes no money operand, and neither pushes a negation or a decimal product). A constant the
+# column's type cannot hold (sm > 250000) failed with 8114, declared smallmoney: it is declared as its own decimal
+# (review of #714). Found by #633's property tests.
 
 require mssql
 
@@ -23,7 +25,7 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS mafs (TYPE mssql, remote_pushdown false);
 statement ok
 SELECT mssql_exec('maf', 'DROP TABLE IF EXISTS dbo.c653_sm; CREATE TABLE dbo.c653_sm (k int NOT NULL PRIMARY KEY,
 	sm smallmoney NULL, m money NULL);
-	INSERT INTO dbo.c653_sm VALUES (0, 214748.3647, 922337203685477.5807), (1, 1, 1)');
+	INSERT INTO dbo.c653_sm VALUES (0, 214748.3647, 922337203685477.5807), (1, 1, 1), (2, -214748.3648, -922337203685477.5808)');
 
 foreach db maf mafs
 
@@ -32,13 +34,19 @@ SELECT k, (sm + sm)::VARCHAR FROM {db}.dbo.c653_sm ORDER BY k;
 ----
 0	429496.7294
 1	2.0000
+2	-429496.7296
 
 query I
 SELECT k FROM {db}.dbo.c653_sm WHERE (sm + sm) >= 300000;
 ----
 0
 
-# money's maximum doubled: past money, within DuckDB's DECIMAL(20,4).
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE (sm + sm) <= -300000;
+----
+2
+
+# money's maximum and minimum doubled: past money, within DuckDB's DECIMAL(20,4).
 query I
 SELECT k FROM {db}.dbo.c653_sm WHERE (m + m) > 0 ORDER BY k;
 ----
@@ -46,14 +54,33 @@ SELECT k FROM {db}.dbo.c653_sm WHERE (m + m) > 0 ORDER BY k;
 1
 
 query I
-SELECT k FROM {db}.dbo.c653_sm WHERE sm * 3 > 600000;
+SELECT k FROM {db}.dbo.c653_sm WHERE (m + m) < 0;
 ----
-0
+2
+
+# Constants past the column's type: no row, every row.
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE sm > 250000;
+----
 
 query I
-SELECT k FROM {db}.dbo.c653_sm WHERE -sm < 0 ORDER BY k;
+SELECT k FROM {db}.dbo.c653_sm WHERE sm >= -250000 ORDER BY k;
 ----
 0
+1
+2
+
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE m < 1000000000000000 ORDER BY k;
+----
+0
+1
+2
+
+# One the type holds keeps its declaration (and its seek).
+query I
+SELECT k FROM {db}.dbo.c653_sm WHERE sm = 1;
+----
 1
 
 endloop

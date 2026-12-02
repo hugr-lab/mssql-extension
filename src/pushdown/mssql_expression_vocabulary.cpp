@@ -11,6 +11,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/function_mapping.hpp"
 
@@ -269,12 +270,51 @@ bool DeclareDecimal(const ColumnConstant &c, std::string &out) {
 	return true;
 }
 
+//! Whether a DECIMAL constant is a value of money (`small`: smallmoney): at most 4 decimals, and within its range --
+//! the type is a count of 1/10000 in an int64 (an int32). DuckDB reads money as DECIMAL(19,4) and smallmoney as
+//! DECIMAL(10,4), which hold more: `sm > 250000` compares in DECIMAL(10,4), and a smallmoney parameter could not hold
+//! the constant (8114; review of #714).
+bool IsMoneyValue(const Value &value, bool small) {
+	const auto &type = value.type();
+	const uint8_t scale = DecimalType::GetScale(type);
+	if (scale > 4) {
+		return false;
+	}
+	hugeint_t units;
+	switch (type.InternalType()) {
+	case PhysicalType::INT16:
+		units = hugeint_t(value.GetValueUnsafe<int16_t>());
+		break;
+	case PhysicalType::INT32:
+		units = hugeint_t(value.GetValueUnsafe<int32_t>());
+		break;
+	case PhysicalType::INT64:
+		units = hugeint_t(value.GetValueUnsafe<int64_t>());
+		break;
+	default:
+		units = value.GetValueUnsafe<hugeint_t>();
+		break;
+	}
+	for (uint8_t s = scale; s < 4; s++) {
+		if (!Hugeint::TryMultiply(units, hugeint_t(10), units)) {
+			return false;
+		}
+	}
+	const hugeint_t low =
+		small ? hugeint_t(NumericLimits<int32_t>::Minimum()) : hugeint_t(NumericLimits<int64_t>::Minimum());
+	const hugeint_t high =
+		small ? hugeint_t(NumericLimits<int32_t>::Maximum()) : hugeint_t(NumericLimits<int64_t>::Maximum());
+	return units >= low && units <= high;
+}
+
 //! money / smallmoney, and the types declared from the constant alone: float / real (declaring a
 //! DOUBLE constant as real would round it and turn a DuckDB "not equal" into an "equal") and
 //! datetime / smalldatetime (as the literal form, a CAST to datetime2, always was).
 bool DeclareMoneyOrByValue(const ColumnConstant &c, std::string &out) {
 	if (c.TypeIs({"money", "smallmoney"})) {
-		out = c.type.id() == LogicalTypeId::DECIMAL ? c.t : c.OfValue();
+		// The column's type, which keeps the comparison sargable, when it holds the constant; else the constant's own
+		// decimal, the column then compared as a decimal on the server -- as DuckDB compares it.
+		out = c.type.id() == LogicalTypeId::DECIMAL && IsMoneyValue(c.value, c.t == "smallmoney") ? c.t : c.OfValue();
 		return true;
 	}
 	if (c.TypeIs({"float", "real", "datetime", "smalldatetime"})) {
