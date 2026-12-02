@@ -1718,7 +1718,9 @@ flowchart LR
   fewer where a task's share of the partition is smaller) and
   the search reads a block's extent from its first page's 40 bytes (`XpressHuffmanDecodePrefix`). Values stored off row
   (task 4 part 3): a chunk reads the extents its values' pages lie in once each (`ScanLocalState::OffRowExtents`, slots
-  from the chunk's budget), and a table whose LOB pages outnumber its in-row pages is cut into a task's share each.
+  from the chunk's budget), and a table whose values lie off row on at least as many pages as its rows' own
+  (`UnitPagesOf`'s `>=`; the off-row units' IAM chains counted when the scan cuts the partition, kept with an attached
+  backup) is cut into a task's share each.
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

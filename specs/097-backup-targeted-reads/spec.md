@@ -510,9 +510,18 @@ task that read it, no cache):
     (slots from the chunk's budget: half of what the decode budget leaves past the chunk, at most 8 x 64 KB), each read
     and decoded once, cleared with the chunk.
   - **A table whose values lie off row is read by every task**: its units are a task's share of the in-row pages
-    (`UnitPagesOf`, when the LOB pages are at least as many: `PartitionCursor::off_row_pages`, from the units' IAM
-    chains at the partition's listing), and the scan's rows-based cap on its tasks does not apply -- a table of 81 in-row
-    pages and 30,000 LOB pages was 5 units by its rows, 5 tasks of 16 reading values one fetch after another.
+    (`UnitPagesOf`, when the LOB pages are at least as many: `OffRowPages`, the units' IAM chains counted when the scan
+    cuts the partition, kept with an attached backup, `UnitPageCache::PageCount`), and the scan's units-based cap on
+    its tasks gives way to its rows (a unit holds a page, a page a row) -- a table of 81 in-row pages and 30,000 LOB
+    pages was 5 units by its rows, 5 tasks of 16 reading values one fetch after another.
+  - The review of #711: the chains were walked by every `BuildPartition` (the change listing's too, for both states,
+    never used there) and for an attached backup at every scan; a table with an empty LOB unit (values all in row)
+    lost its cap; a lone row's reservation counted the extent slots, so a value that fitted the budget without them was
+    refused (it now gives them up for its chunk, its values read page by page); a `FileChangedError` met counting a
+    chain was swallowed; a slot `LoadExtent` left valid was marked empty. `UnitPagesOf` is a pure function, tested
+    (`test_backup_unit_pages`). Not changed: a share's units are not whole extents (81 pages over 16 tasks: units of 6,
+    two tasks reading one in-row extent each), not measured apart -- the values' pages are the work there (30,000
+    against 81).
   - Not kept: the values' tree levels prefetched a chunk at a time (built, measured: nothing gained once the tasks
     read side by side), and units by the LOB pages' count (slower on a small compressible table: more units, more
     searches, no more fetches in flight).

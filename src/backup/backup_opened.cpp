@@ -930,9 +930,22 @@ std::shared_ptr<const std::vector<PagePointer>> UnitPageCache::Get(
 	return units_.emplace(auid, std::move(built)).first->second;
 }
 
+uint64_t UnitPageCache::PageCount(uint64_t auid, const std::function<uint64_t()> &count) {
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		auto found = counts_.find(auid);
+		if (found != counts_.end()) {
+			return found->second;
+		}
+	}
+	const uint64_t counted = count();  // outside the lock, as Get builds
+	std::lock_guard<std::mutex> guard(lock_);
+	return counts_.emplace(auid, counted).first->second;
+}
+
 size_t UnitPageCache::MemoryBytes() {
 	std::lock_guard<std::mutex> guard(lock_);
-	size_t bytes = 0;
+	size_t bytes = counts_.size() * (sizeof(uint64_t) * 2 + sizeof(void *));
 	for (const auto &unit : units_) {
 		bytes += sizeof(unit) + unit.second->capacity() * sizeof(PagePointer);
 	}

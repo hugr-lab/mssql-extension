@@ -167,11 +167,15 @@ public:
 	//! The unit's list, `build`'s answer the first time it is asked for.
 	std::shared_ptr<const std::vector<PagePointer>> Get(uint64_t auid,
 														const std::function<std::vector<PagePointer>()> &build);
+	//! The pages a unit's IAM chain lists, counted (`count`'s answer the first time): an off-row unit's size, which
+	//! sizes the scan's units (spec 097 D8, UnitPagesOf) with no list kept and no chain walked again (review of #711).
+	uint64_t PageCount(uint64_t auid, const std::function<uint64_t()> &count);
 	size_t MemoryBytes();
 
 private:
 	std::mutex lock_;
 	std::unordered_map<uint64_t, std::shared_ptr<const std::vector<PagePointer>>> units_;
+	std::unordered_map<uint64_t, uint64_t> counts_;
 };
 
 //! Memory the reader allocates itself -- the log tail's summary, the chunk its cursor reads (D17) -- held
