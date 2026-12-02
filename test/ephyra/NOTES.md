@@ -202,8 +202,9 @@ query's own LIKE operands; the spatial shrinker cannot bring back a Z / M tag on
 Rerun after them: qdiff 300, roundtrip 400 (clean), dmldiff 400 (the three known model / test signatures),
 spatial 250 (clean).
 
-- **BUG 8** `err:a:only:…order_by` (hand-reproduced, default settings): `SELECT DISTINCT dense_rank() OVER
+- **BUG 8** (#710) `err:a:only:…order_by` (hand-reproduced, default settings): `SELECT DISTINCT dense_rank() OVER
   (ORDER BY v) AS c0 FROM db.dbo.t ORDER BY 1` fails with SQL Server error 145 when pushed whole; the pushed
   ORDER BY repeats the window function, which the server does not take for the select-list item. Works without
   DISTINCT, without ORDER BY, and with `remote_pushdown false`. `repro/distinct_window_order_by.test`.
-  Not filed yet.
+  Sent directly, any window function repeated in the ORDER BY of a DISTINCT fails with 145; `ORDER BY c0` (the
+  alias) works.

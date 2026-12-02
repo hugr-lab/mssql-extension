@@ -155,3 +155,13 @@ bytes beyond the documented valid-bit cases.
   own signature. Bugs 4-6 (#653) are otherwise still generated.
 - `qdiff` still pushes only 18 % of its queries whole.
 - Not covered: the backup reader, sql_variant / vector / hierarchyid reads.
+
+## Update, 2026-12-02: one more on aac76d55
+
+8. **`SELECT DISTINCT` of a window function with `ORDER BY` on it fails with SQL Server error 145**
+   (`repro/distinct_window_order_by.test`), on default settings: `SELECT DISTINCT dense_rank() OVER (ORDER BY v)
+   AS c0 FROM db.dbo.t ORDER BY 1`. The pushed statement repeats the window function as the ORDER BY key, which
+   the server does not take for the select-list item under DISTINCT. Filed as #710.
+
+It came out of a 300-case `qdiff` rerun after harness fixes made in review (NOTES.md); `roundtrip` (400) and
+`spatial` (250) were clean, `dmldiff` (400) showed only its known model limits.
