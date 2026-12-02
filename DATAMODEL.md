@@ -1725,7 +1725,13 @@ flowchart LR
   side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side
   (`RunSideBySide`: a DuckDB-free hook, `RunOnAsyncPool` behind it, the calling thread's file bindings bound again on
-  each task's thread).
+  each task's thread). The open (spec 097 task 5) reads in rounds: a remote file's head and tail together
+  (`StatementFiles`), a ranked pass's rank checks side by side, the catalog's tables warmed in one round
+  (`WarmUnits`: IAM chains with each unit's first and root pages, then their first extents). An encrypted container
+  stored without compression has its pass's blocks placed by arithmetic (`ContainerStream::PlaceByStride`, D3: the
+  span's sums prove them one size; a placed block's header checked as it is read) and its pass 1 ranked as a plain
+  backup's. A pass's search keeps the blocks it places as samples, at most 1/64 of DuckDB's memory limit an opened
+  backup, thinned past it (`PassSearch::ThinLocked`).
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

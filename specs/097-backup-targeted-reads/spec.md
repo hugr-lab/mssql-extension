@@ -83,6 +83,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   block + *k* × (28 + its payload). Each address is checked where it is read: a header of the expected kind and
   lengths, its output one group. A stride that breaks (a seek index entry inside the pass, a short block) falls back
   to the search from there. No probes, no walk. Lands after spec 087 (#670): main reads no encrypted container yet.
+  Built as task 8 (2026-12-02, below): the sums of a pass's span prove its blocks one size, and its pass 1 is then
+  ranked from its allocation pages as a plain backup's.
 
 - **D4 — parallel probes, at the open and in the scan (owner, 2026-11-29: in the first iteration).** The chain itself
   cannot be walked in parallel: a header's place is known only from the one before it. Probes can, because a probe
@@ -239,8 +241,9 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - the placed runs are fetched as coalesced ranges, N in flight, the bound shared with the scan's read-ahead;
   - `ContainerStream` keeps the placed blocks as checkpoints, so later reads need no probe.
   (Superseded by D8: the placed blocks are the search's samples; no shared read-ahead bound.)
-- **Arithmetic (D3).** `ContainerStream` learns a pass's stride from its first two blocks and its seek entries;
-  `BlockOf(logical)` computes it, and the block's own header is checked when it is read.
+- **Arithmetic (D3).** `ContainerStream::PlaceByStride` places a pass's blocks from its first one to the seek index
+  entry at its end when their sums prove them one size; `ReadAt` reads a placed block where the arithmetic puts it,
+  checking its header (task 8, below).
 
 - **Many tables: tens of thousands (owner, 2026-11-29).**
   - **The open does not grow with them.** The open and an ATTACH probe for the catalog's pages only, once; a table's
@@ -531,6 +534,58 @@ task that read it, no cache):
 
   Left for the rest of task 4: reading ahead along the plan (part 2).
 
+## Task 5 and task 8 (2026-12-02): the open by rounds; D3
+
+The open over a remote file, traced at 100 ms each way (DuckDB's HTTP log), was a chain of fetches: HEAD, the head,
+the tail, then 16 rank checks one after another (a plain backup), then each catalog table past the file's head a
+search or a fetch of its own, each table's IAM page a round before its pages.
+
+- **Step 1.** The modules' texts (`sysobjvalues`) are read only where the model's scope has a use for them (a view, a
+  computed column): their pages lie deep in the file, 1.55 s of an encrypted CCI's 2.7 s open. A remote file's head and
+  tail are fetched side by side as the statement's files open (`StatementFiles`, `FetchNow`).
+- **Step 2.** A ranked pass map's 16 rank checks are read side by side (`RankedPassBuilder::CheckRanks`,
+  `RunSideBySide`), decided in their order: 3.3 s of a plain backup's 4.4 s open were those checks.
+- **Task 8 (D3).** A container with no compression (`BACKUP … WITH ENCRYPTION, NO_COMPRESSION`, 0x33 blocks) stores a
+  pass's groups in blocks of one size, 28 + 65536 bytes. Measured on SQL Server 2022 under `BLOCKSIZE` 4 / 64 KB,
+  `MAXTRANSFERSIZE` 64 KB / 1 MB / 4 MB and `BUFFERCOUNT` 2: `MAXTRANSFERSIZE` changes how many blocks a pass has
+  (693 / 773), not their size; `BLOCKSIZE` only where the chain starts; the other blocks are the 4 - 16 KB ones at the
+  passes' bounds, which the seek index names (3 entries in every form). A compressed block's payload ranges from 309 to
+  48,144 bytes there, and its header's bytes 4-20 are `0xFF` (an encrypted one's IV): nothing in the file places a
+  compressed pass's blocks but their chain. `ContainerStream::PlaceByStride` places a pass's blocks from its first one
+  (walked to) to the seek index entry at its end where the sums prove them one size: no compression (a stored block is
+  never shorter than its output), the first block a full 64 KB, the span a whole number of its size whose outputs reach
+  the entry -- n blocks of at most that size and output fill n of its sizes and outputs only when each is it. A placed
+  block is read alone, its header checked to be the run's; one that is not gives the run up, and the chain is walked
+  from there. Not under `strict_layout`. Such a pass 1 is then ranked from its allocation pages as a plain backup's
+  (E12), its groups read where the arithmetic puts them, no search.
+- **Step 3.** The catalog's tables are warmed in one round (`WarmUnits`): their IAM chains with each unit's first and
+  root pages' extents (`sysallocunits` names them), then the first 32 extents of each, read side by side into the file
+  layer's cache. The bootstrap reads `sysrowsets` first (in the head), then warms the other three bootstrap tables with
+  the model's `sysseobjvalues`, `syscsrowgroups`, `sysscalartypes`, `sysclsobjs` -- by their ids on 2022 and 2025 (9, 35,
+  50, 64), their units through `sysrowsets` (`syscsrowgroups`' unit is an ordinary one, not `(index << 48) | (id << 16)`
+  as the older tables' are). A wrong id warms at most 32 extents the model does not read; the model finds its tables by
+  name.
+- **Step 4 (owner, 2026-12-02: lazy, bounded, nothing beside the file).** A pass's search keeps the blocks it places
+  as its samples, lazily, one a block; at its cap they are thinned (a spacing that leaves half the cap over the pass,
+  and from then nothing nearer a kept one), where they stopped at 256 K. The cap is 1/64 of DuckDB's memory limit an
+  opened backup, split between its families (at least 4 K); their memory counts in the cache entry's estimate.
+
+Measured, the open (`mssql_backup_tables`) of the latency lab's backups (a CCI's database, 210 MB), main against
+this, medians of 3:
+
+| backup | 100 ms each way | 20 ms each way | local |
+|---|---|---|---|
+| plain | 4.95 -> **1.20 s** | 1.20 -> **0.39 s** | 9 / 9 ms |
+| encrypted (0x33) | 3.22 -> **1.02 s** | 0.78 -> **0.35 s** | 17 / 13 ms |
+| encrypted + MS_XPRESS | 3.05 -> **1.32 s** | | |
+| MS_XPRESS | 1.13 / 1.13 s | 0.28 / 0.29 s | 30 / 16 ms |
+| MS_XPRESS, no columnstore (`eb_xpress`) | 0.68 -> **0.44 s** | 0.19 -> **0.12 s** | |
+
+What is left of an open at 100 ms is HEAD, the head and tail, the rank checks and the catalog's round -- and for a
+compressed container its probes, which only a block map would spare (owner: built lazily, bounded, kept with the
+opened backup; it is step 4's samples). A CCI's first scan at 100 ms, 7b against this: an encrypted one 2.02 -> 1.93 s,
+a plain one 1.86 / 1.97 s (within the lab's spread).
+
 ## Testing and acceptance
 
 - **Equality.**
@@ -578,13 +633,16 @@ task that read it, no cache):
    The plan itself -- runs, gaps read for their headers only, a piece's successors read ahead -- and values off row
    by levels are the next parts.
 5. D8 for the open and the log tail: the catalog by rounds; the tail's pieces decoded in parallel and parsed in order.
+   Built (2026-12-02, below): the open's rounds (steps 1-3) and the samples bounded (step 4, item 6's first). Left:
+   the tail's pieces in parallel.
 6. *Many tables*:
-   - the placed blocks kept as bounded, sparse checkpoints, found by binary search;
+   - the placed blocks kept as bounded, sparse checkpoints, found by binary search (built as task 5 step 4: the
+     search's samples, thinned at a cap that is a share of DuckDB's memory);
    - mixed extents as blocks of the plan (D8: decoded once a piece, no cache);
    - the parallel sweep and its threshold;
    - the synthetic database of 10–20 thousand tables, and the import gate (≤ 1.1× the file).
 7. D8 for a columnstore: spec 088 task 7b, on task 4's plan.
-8. D3: arithmetic addressing, after #670 (encrypted containers on main).
+8. D3: arithmetic addressing, after #670 (encrypted containers on main). Built (2026-12-02, below).
 9. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
 
 ## Risks
