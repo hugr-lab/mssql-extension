@@ -354,6 +354,8 @@ struct PageIndexOptions {
 	//! encrypted backup's) is checked against its checksum when its header says it has one, a mismatch the backup's
 	//! error, named (no fallback). Set under strict_layout, the importer's mode; a plain family's pages are not.
 	bool verify_checksums = false;
+	//! Spec 097 task 5: the samples each pass's search keeps at most (PassSearch::SetMaxSamples); 0: its default.
+	size_t search_samples = 0;
 };
 
 //! One pass of the index: mapped (ranked or by headers) or searched.

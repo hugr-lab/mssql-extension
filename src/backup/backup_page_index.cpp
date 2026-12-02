@@ -2177,6 +2177,9 @@ static IndexedPass IndexPass(const FamilyStream &family_stream, uint32_t family,
 	pass.units_offset = bounds.GroupOffset(0);
 	pass.groups = bounds.GroupCount();
 	const bool mapped = MapOrSearchPass(family_stream, data, bounds, single_family, options, pass);
+	if (pass.search && options.search_samples) {
+		pass.search->SetMaxSamples(options.search_samples);
+	}
 	pass.from_dcm = number == 0 && !options.full_backup && mapped && pass.map.Ranked();
 	pass.map.number = number;
 	pass.map.family = family;

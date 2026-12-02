@@ -240,6 +240,13 @@ public:
 	size_t SampleCount() const;
 	//! The samples' and empty spans' memory, roughly (map nodes).
 	size_t MemoryBytes() const;
+	//! A sample's memory, as MemoryBytes counts it (its node in each map).
+	static size_t SampleBytes();
+	//! Spec 097 task 5: at most `samples` kept (at least MIN_SAMPLES; MAX_SAMPLES until set): the DuckDB layer's share
+	//! of its memory limit. Past it the samples are thinned, not stopped (Keep).
+	void SetMaxSamples(size_t samples);
+	//! The least distance between two samples' positions since the samples were first thinned; 0 before.
+	uint64_t Spacing() const;
 	//! The medium calls made (probes and windows), for the counters and the tests.
 	uint64_t Reads() const;
 	uint64_t BytesRead() const {
@@ -298,16 +305,23 @@ private:
 	//! when none).
 	bool Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, uint64_t &position, PassSample *below = nullptr,
 				PassSample *above = nullptr) const;
-	//! Keeps `sample` (up to MAX_SAMPLES), checking it against its neighbours: OrderBroken when the
-	//! extents do not ascend with the positions.
+	//! Keeps `sample`, checking it against its neighbours: OrderBroken when the extents do not ascend with the
+	//! positions. At the samples' cap they are thinned (ThinLocked): one kept a spacing apart over the whole pass, and
+	//! from then on a sample nearer a kept one than that not kept -- the samples stay spread over the pass, where
+	//! stopping at the cap left the pass past the first reads with none (a 64 KB block a sample: 16 GB at 256 K).
 	void Keep(const PassSample &sample);
+	//! The samples one `spacing_` (doubled, or set from the pass's span and the cap) apart; the lock is held.
+	void ThinLocked();
+	//! Whether a sample at `position` lies nearer a kept one than `spacing_`; the lock is held.
+	bool TooCloseLocked(uint64_t position) const;
 	//! Records that no group in [from, to) names an extent (merged with the spans it touches), so a
 	//! later search narrows past it without reading it again.
 	void KeepEmpty(uint64_t from, uint64_t to);
 	//! [from, to) narrowed by the known-empty spans at its ends; the lock is held.
 	void SkipEmptyLocked(uint64_t &from, uint64_t &to) const;
 
-	static constexpr size_t MAX_SAMPLES = 1 << 18;	// 256 K samples, ~24 MB at most
+	static constexpr size_t MAX_SAMPLES = 1 << 18;	// 256 K samples, ~24 MB: the cap until SetMaxSamples
+	static constexpr size_t MIN_SAMPLES = 1 << 12;
 
 	std::unique_ptr<PassMedium> medium_;
 	Strategy strategy_;
@@ -317,6 +331,8 @@ private:
 	std::map<uint64_t, PassSample> by_position_;
 	std::map<ExtentId, uint64_t> by_extent_;
 	std::map<uint64_t, uint64_t> empty_;  // start -> end of spans known to name no extent
+	size_t max_samples_ = MAX_SAMPLES;
+	uint64_t spacing_ = 0;	// 0 until the samples are first thinned
 	uint64_t reads_ = 0;
 	std::mutex tail_lock_;	  // PrimeTail: one thread reads the tail, the others wait for it
 	bool tail_done_ = false;  // read (or found to hold nothing to keep); not after a read that threw

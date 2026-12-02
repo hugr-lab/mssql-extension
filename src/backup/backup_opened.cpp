@@ -5,6 +5,7 @@
 #include "backup/backup_boot.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_iam.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_xpress.hpp"
 #include "backup/backup_zstd.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -548,6 +549,11 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	index_options.full_backup = !options.base;
 	index_options.trust_layout = options.trust_layout;
 	index_options.verify_checksums = options.verify_checksums;
+	if (options.search_memory) {
+		// A family's pass 1 is the one searched (D4a): the share split between the families.
+		index_options.search_samples =
+			static_cast<size_t>(options.search_memory / headers.families.size() / PassSearch::SampleBytes());
+	}
 	index_options.mapper = BoundPassMapper();
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
@@ -652,6 +658,11 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		options.trust_layout = !strict_layout_;
 		// Spec 097 (owner, 2026-12-01): and under strict_layout every page read through a container verified.
 		options.verify_checksums = strict_layout_;
+		// Spec 097 task 5 (owner, 2026-12-02): the blocks the searches place are kept lazily as their samples, as many
+		// as 1/64 of DuckDB's memory limit holds (16 MB of 1 GB: ~140 K blocks, 9 GB of a pass at one a block), thinned
+		// over the pass past it; the entry's estimate counts them, so the buffer pool evicts the entry when it needs
+		// the memory.
+		options.search_memory = BufferManager::GetBufferManager(context).GetMaxMemory() / 64;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context);

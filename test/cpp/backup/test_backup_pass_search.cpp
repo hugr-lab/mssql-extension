@@ -123,6 +123,52 @@ size_t Misses(PassSearch &search, const std::vector<ExtentId> &groups, const std
 	return misses;
 }
 
+//! A pass of `n` groups read from no bytes, group g naming extent (1, 2g): every other extent carried, the ones between
+//! absent. A probe answers the group it lands on, a window every group of its span.
+class CountedMedium : public PassMedium {
+public:
+	explicit CountedMedium(uint64_t n) : n_(n), name_("counted") {}
+	uint64_t Begin() const override {
+		return 0;
+	}
+	uint64_t End() const override {
+		return n_;
+	}
+	bool Probe(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const override {
+		resumed = at;
+		if (at >= limit || at >= n_) {
+			return false;
+		}
+		sample = Of(at);
+		return true;
+	}
+	void Window(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const override {
+		for (uint64_t g = from; g < std::min(limit, n_) && g - from < max_groups; g++) {
+			out.push_back(Of(g));
+		}
+	}
+	uint64_t WindowSpan() const override {
+		return 16;
+	}
+	bool GroupPositions() const override {
+		return true;
+	}
+	const std::string &Name() const override {
+		return name_;
+	}
+
+private:
+	static PassSample Of(uint64_t g) {
+		PassSample s;
+		s.position = g;
+		s.next = g + 1;
+		s.extent = E(1, static_cast<uint32_t>(2 * g));
+		return s;
+	}
+	uint64_t n_;
+	std::string name_;
+};
+
 }  // namespace
 
 int main() {
@@ -472,6 +518,44 @@ int main() {
 				  "extent numbers spread geometrically: every one found, a cold lookup in at most " +
 					  std::to_string(worst) + " reads (bisecting: 9)");
 		}
+	}
+
+	{
+		// Spec 097 task 5: the samples thinned at their cap, not stopped. A pass of a million groups searched for 20000
+		// extents spread over it, then for 2000 more past them: at most the cap kept, one a spacing apart, and every
+		// extent still found where it is, the absent ones not.
+		const uint64_t n = 1000000;
+		PassSearch search(std::unique_ptr<PassMedium>(new CountedMedium(n)));
+		search.SetMaxSamples(1);  // raised to the least cap
+		uint64_t state = 12345;
+		auto next = [&]() {
+			state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+			return state >> 33;
+		};
+		size_t wrong = 0;
+		for (int i = 0; i < 20000; i++) {
+			const uint64_t g = next() % n;
+			uint64_t at = 0;
+			wrong += !(search.Find(E(1, static_cast<uint32_t>(2 * g)), at) && at == g);
+			wrong += search.Find(E(1, static_cast<uint32_t>(2 * g + 1)), at) ? 1 : 0;
+		}
+		const size_t after_first = search.SampleCount();
+		const uint64_t spacing = search.Spacing();
+		for (uint64_t g = n - 2000; g < n; g++) {
+			uint64_t at = 0;
+			wrong += !(search.Find(E(1, static_cast<uint32_t>(2 * g)), at) && at == g);
+		}
+		Check(wrong == 0 && spacing > 0 && after_first <= 4096 && search.SampleCount() <= 4096,
+			  "samples thinned at their cap (4096): " + std::to_string(after_first) + " then " +
+				  std::to_string(search.SampleCount()) + " kept, one each " + std::to_string(spacing) +
+				  " groups, every extent found where it is");
+		PassSearch untouched(std::unique_ptr<PassMedium>(new CountedMedium(n)));
+		uint64_t at = 0;
+		for (uint64_t g = 0; g < 3000; g++) {
+			untouched.Find(E(1, static_cast<uint32_t>(2 * g * 300)), at);
+		}
+		Check(untouched.Spacing() == 0 && untouched.SampleCount() > 3000,
+			  "samples under the default cap (256 K) not thinned (" + std::to_string(untouched.SampleCount()) + ")");
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
