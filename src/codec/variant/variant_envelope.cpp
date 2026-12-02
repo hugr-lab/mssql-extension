@@ -1,6 +1,7 @@
 #include "codec/variant/variant_envelope.hpp"
 
 #include "codec/code_page/code_page.hpp"
+#include "codec/day_ticks.hpp"
 #include "simdutf.h"
 #include "tds/tds_types.hpp"
 
@@ -147,14 +148,13 @@ int64_t UnixDays(const uint8_t *value) {
 //! scale: seconds (0), milliseconds (1-3), microseconds (4-6), nanoseconds (7) when they fit int64
 //! (1677-2262), else microseconds with the 100 ns digit dropped (DQ-44).
 void EncodeInstant(int64_t days, int64_t nanos, uint8_t scale, bool tz, std::string &blob, VariantTag &tag) {
-	// int64 nanoseconds, checked as the column read checks it (Datetime2WireToNativeUnit): about
-	// 1677-09-21 .. 2262-04-11, so a value reads as TIMESTAMP_NANOS here exactly when its column would.
+	// int64 nanoseconds, checked by the column read's check (DayTicksToFinite): 1677-09-21 00:12:43.145224194 ..
+	// 2262-04-11 23:47:16.854775806, so a value reads as TIMESTAMP_NANOS here exactly when its column would.
 	constexpr int64_t NANOS_PER_DAY = SECONDS_PER_DAY * 1000000000;
-	if (scale == 7 && days <= std::numeric_limits<int64_t>::max() / NANOS_PER_DAY &&
-		days >= std::numeric_limits<int64_t>::min() / NANOS_PER_DAY &&
-		days * NANOS_PER_DAY <= std::numeric_limits<int64_t>::max() - nanos) {
+	int64_t instant;
+	if (scale == 7 && DayTicksToFinite(days, nanos, NANOS_PER_DAY, instant)) {
 		tag = tz ? VariantTag::TIMESTAMP_NANOS_TZ : VariantTag::TIMESTAMP_NANOS;
-		Put<int64_t>(blob, days * NANOS_PER_DAY + nanos);
+		Put<int64_t>(blob, instant);
 		return;
 	}
 	if (tz || scale >= 4) {

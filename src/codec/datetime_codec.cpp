@@ -51,6 +51,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "codec/datetime_codec.hpp"
+#include "codec/day_ticks.hpp"
 #include "codec/literal_format.hpp"
 #include "duckdb/common/error_data.hpp"
 
@@ -715,22 +716,11 @@ bool Datetime2WireToNativeUnit(const uint8_t *data, size_t time_len, uint8_t wir
 		sub_day_ticks = time_ticks / (wire_per_sec / target_per_sec);
 	}
 
-	// Overflow-checked: out_native = unix_days * SECONDS_PER_DAY * target_per_sec + sub_day_ticks.
-	// ticks_per_day is at most 86400 * 1e9 ≈ 8.64e13 (fits int64); the unbounded
-	// factor is unix_days (±~2.9M over the full [0001,9999] datetime2 domain),
-	// which overflows int64 only for TIMESTAMP_NS outside ~[1677,2262].
-	int64_t ticks_per_day = SECONDS_PER_DAY * target_per_sec;
-	if (unix_days > std::numeric_limits<int64_t>::max() / ticks_per_day ||
-		unix_days < std::numeric_limits<int64_t>::min() / ticks_per_day) {
-		return false;
-	}
-	int64_t days_ticks = static_cast<int64_t>(unix_days) * ticks_per_day;
-	// sub_day_ticks is always >= 0, so only positive-direction add overflow is possible.
-	if (days_ticks > std::numeric_limits<int64_t>::max() - sub_day_ticks) {
-		return false;
-	}
-	out_native = days_ticks + sub_day_ticks;
-	return true;
+	// out_native = unix_days * SECONDS_PER_DAY * target_per_sec + sub_day_ticks, a finite DuckDB timestamp, or false:
+	// ticks_per_day is at most 86400 * 1e9 ≈ 8.64e13 (fits int64); the unbounded factor is unix_days (±~2.9M over the
+	// full [0001,9999] datetime2 domain), which overflows int64 only for TIMESTAMP_NS outside ~[1677,2262], cut to the
+	// tick at both edges (#654).
+	return DayTicksToFinite(unix_days, sub_day_ticks, SECONDS_PER_DAY * target_per_sec, out_native);
 }
 
 size_t Datetime2TimeByteLen(uint8_t scale) {

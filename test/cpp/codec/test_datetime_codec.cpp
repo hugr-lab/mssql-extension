@@ -362,6 +362,43 @@ void TestDecodeDatetime2FarFutureNull() {
 	CHECK_TRUE(duckdb::FlatVector::IsNull(vec, 0));
 }
 
+void TestDecodeDatetime2NsEdges() {
+	std::cout << "Test: DecodeFromTds — DATETIME2(7) as TIMESTAMP_NS at both edges, a tick inside and outside (#654)\n";
+	// TIMESTAMP_NS: int64 ns from 1970, finite inside (-INT64_MAX, INT64_MAX): from 1677-09-21 00:12:43.145224194 to
+	// 2262-04-11 23:47:16.854775806. The lower edge was checked by whole days: all of 1677-09-21 read NULL.
+	auto decode = [](int y, int m, int d, int64_t time_ticks, bool &is_null) {
+		const auto date = duckdb::Date::FromDate(y, m, d);
+		const int32_t days_from_0001 = date.days + DAYS_0001_TO_EPOCH;
+		std::vector<uint8_t> wire(8);
+		for (int i = 0; i < 5; i++) {
+			wire[i] = static_cast<uint8_t>((time_ticks >> (i * 8)) & 0xFF);
+		}
+		wire[5] = static_cast<uint8_t>(days_from_0001 & 0xFF);
+		wire[6] = static_cast<uint8_t>((days_from_0001 >> 8) & 0xFF);
+		wire[7] = static_cast<uint8_t>((days_from_0001 >> 16) & 0xFF);
+		duckdb::Vector vec(LogicalType::TIMESTAMP_NS, 1);
+		auto col = MakeTdsColumn(duckdb::tds::TDS_TYPE_DATETIME2, 7);
+		duckdb::mssql::codec::datetime::DecodeFromTds(wire, col, vec, 0);
+		is_null = duckdb::FlatVector::IsNull(vec, 0);
+		return duckdb::FlatVector::GetDataMutable<timestamp_t>(vec)[0].value;
+	};
+	const int64_t low = (12LL * 60 + 43) * 10000000LL + 1452242;				 // 00:12:43.1452242
+	const int64_t high = ((23LL * 3600 + 47 * 60 + 16) * 10000000LL) + 8547758;	 // 23:47:16.8547758
+	bool is_null = false;
+	int64_t v = decode(1677, 9, 21, low, is_null);
+	CHECK_TRUE(!is_null);
+	CHECK_EQ(v, static_cast<int64_t>(-9223372036854775807LL - 1 + 8));	// INT64_MIN + 8 ns
+	decode(1677, 9, 21, low - 1, is_null);
+	CHECK_TRUE(is_null);  // 00:12:43.1452241: 92 ns before INT64_MIN
+	v = decode(2262, 4, 11, high, is_null);
+	CHECK_TRUE(!is_null);
+	CHECK_EQ(v, static_cast<int64_t>(9223372036854775800LL));
+	decode(2262, 4, 11, high + 1, is_null);
+	CHECK_TRUE(is_null);  // .8547759: past INT64_MAX
+	decode(1677, 9, 20, low, is_null);
+	CHECK_TRUE(is_null);  // the day before: none of it fits
+}
+
 void TestDecodeDatetimeOffset() {
 	std::cout << "Test: DecodeFromTds — DATETIMEOFFSET(7) reads UTC time directly\n";
 	// 14:30:00 UTC encoded as 100-ns ticks.
@@ -851,6 +888,7 @@ int main() {
 	TestDecodeDatetime2Scale6();
 	TestDecodeDatetime2Scale7NsInRange();
 	TestDecodeDatetime2FarFutureNull();
+	TestDecodeDatetime2NsEdges();
 	TestDecodeDatetimeOffset();
 
 	TestEncodeDateVector();
