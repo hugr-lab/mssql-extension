@@ -82,13 +82,21 @@ Supported filter operations for pushdown:
     overflows before the server would; a `decimal` result whose server
     precision passes 38 digits (the server rounds the scale, DuckDB keeps it
     exact); and `%` under `SET error_on_division_by_zero = false` (DuckDB
-    answers `NULL` for `x % 0`, the server raises 8134)
+    answers `NULL` for `x % 0`, the server raises 8134). A `money` / `smallmoney`
+    operand is sent as the `DECIMAL(19,4)` / `DECIMAL(10,4)` DuckDB reads it as:
+    the server's `money` arithmetic stays `money` and overflows where DuckDB's
+    decimal does not
   - substring matching: a simple `LIKE` or `GLOB` (which DuckDB rewrites into
     `prefix`/`suffix`/`contains`) translates to T-SQL `LIKE` with a constant
     pattern, including leading-wildcard forms. SQL Server evaluates it under
     the **column's collation**, exactly as it does `=`: on a case-insensitive
     collation (the installation default `SQL_Latin1_General_CP1_CI_AS`)
     `name LIKE '%abc%'` also returns `'ABC'`, where DuckDB alone would not.
+    A `char(n)` / `nchar(n)` column is matched as it is read, its padding
+    trimmed (`RTRIM(col) LIKE …`; the server would match the stored, padded
+    value), so such a filter no longer seeks an index by its prefix. A `LIKE`
+    over a value computed from such a column (a `CASE` over it) is evaluated
+    by DuckDB: the server's value keeps the padding there.
     `ILIKE` is not pushed: the server's `LOWER` does not fold case as DuckDB's
     `lower` does (`LOWER(N'ẞ')` stays `ẞ`), so DuckDB evaluates it
 - Rowid equality (expands to the primary-key columns)

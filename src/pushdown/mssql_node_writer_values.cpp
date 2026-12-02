@@ -962,7 +962,8 @@ bool NodeWriter::WriteLike(const FunctionExpression &fn, std::string &sql) {
 		// A LIKE pattern is limited to 8000 bytes on the server.
 		return Veto("a LIKE pattern past 4000 characters");
 	}
-	const std::string like = ExpressionVocabulary::Like(value.sql, Parameter(value.column, Value(text)));
+	const std::string like = ExpressionVocabulary::Like(value.sql, Parameter(value.column, Value(text)),
+														value.column && value.column->IsBlankPadded());
 	sql = name == "!~~" ? ExpressionVocabulary::Not(like) : like;
 	return true;
 }
