@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <exception>
 #include <initializer_list>
+#include <map>
 #include <set>
 
 namespace duckdb {
@@ -1059,6 +1060,93 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 	return layout;
 }
 
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units) {
+	// As many extents of a table as ForEachDataPage reads in a window: a larger table's later windows are read side by
+	// side as its pages are read.
+	constexpr size_t WARM_EXTENTS = 32;
+	std::vector<std::vector<PagePointer>> pages(units.size());
+	std::vector<std::function<void()>> jobs;
+	// With the IAM chains, the extents of each unit's first and root pages (sysallocunits names them): a small table's
+	// pages, which its IAM page would name a round of fetches later.
+	std::set<std::pair<uint16_t, uint32_t>> named;
+	for (size_t i = 0; i < units.size(); i++) {
+		if (units[i]) {
+			jobs.push_back([&, i]() {
+				try {
+					pages[i] = UnitPages(store, *units[i]);
+				} catch (...) {
+					// The table's own read says it.
+				}
+			});
+			for (const PagePointer *p : {&units[i]->first_page, &units[i]->root_page}) {
+				if (!p->IsNull() &&
+					named.insert(std::make_pair(p->file, p->page - p->page % PAGES_PER_EXTENT)).second) {
+					const PagePointer at = *p;
+					jobs.push_back([&store, at]() {
+						ExtentCopy copy;
+						try {
+							store.LoadExtent(at.file, at.page, copy);
+						} catch (...) {
+							// The table's own read says it.
+						}
+					});
+				}
+			}
+		}
+	}
+	RunSideBySide(jobs);
+	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it.
+	std::map<std::pair<uint16_t, uint32_t>, std::vector<PagePointer>> extents;
+	for (const auto &unit_pages : pages) {
+		size_t taken = 0;
+		for (const auto &p : unit_pages) {
+			auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+			auto it = extents.find(key);
+			if (it == extents.end()) {
+				if (taken == WARM_EXTENTS) {
+					continue;
+				}
+				taken++;
+				it = extents.emplace(key, std::vector<PagePointer>()).first;
+			}
+			it->second.push_back(p);
+		}
+	}
+	jobs.clear();
+	for (const auto &e : extents) {
+		const std::vector<PagePointer> *listed = &e.second;
+		jobs.push_back([&store, listed]() {
+			ExtentCopy copy;
+			for (const auto &p : *listed) {
+				try {
+					if (store.LoadExtent(p.file, p.page, copy)) {
+						return;
+					}
+				} catch (...) {
+					return;	 // the table's own read says it
+				}
+			}
+		});
+	}
+	RunSideBySide(jobs);
+}
+
+void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names) {
+	std::vector<const SysAllocUnit *> units;
+	for (const auto &name : names) {
+		const SysObject *object = tables.SystemObject(name);
+		if (!object) {
+			continue;
+		}
+		try {
+			units.push_back(tables.FindInRowUnit(tables.BaseLayout(object->id).rowset_id));
+		} catch (FormatError &) {
+			// Its description is the table's own read's to refuse.
+		}
+	}
+	WarmUnits(store, units);
+}
+
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
 	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid);
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
@@ -1364,6 +1452,23 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 						 [&](const SystemRow &r) { AddBootstrapRow(out, name, r); });
 	};
 	read("sysrowsets", AU_SYSROWSETS);
+	// Spec 097 task 5: the other three warmed side by side, and with them the base tables a catalog model reads next
+	// -- sysseobjvalues, syscsrowgroups, sysscalartypes, sysclsobjs, by their ids on 2022 and 2025 (9, 35, 50, 64),
+	// their units through sysrowsets (syscsrowgroups' is not (index << 48) | (id << 16), as the old tables' are): over
+	// a remote file one round of fetches where the bootstrap's tables took one and the model's another, a table's
+	// extents read past the file's head. An id that is another table's warms what the model does not read (at most
+	// WarmUnits' extents of it); the model finds its tables by name (ModelBuilder::Build warms them again).
+	out.BuildIndexes();
+	std::vector<const SysAllocUnit *> warm = {out.AllocationUnit(AU_SYSSCHOBJS), out.AllocationUnit(AU_SYSCOLPARS),
+											  out.AllocationUnit(AU_SYSRSCOLS)};
+	for (const int32_t id : {9, 35, 50, 64}) {
+		for (const SysRowset *r : out.RowsetsOf(id)) {
+			if (r->index_id <= 1) {
+				warm.push_back(out.FindInRowUnit(r->rowset_id));
+			}
+		}
+	}
+	WarmUnits(store, warm);
 	read("sysschobjs", AU_SYSSCHOBJS);
 	read("syscolpars", AU_SYSCOLPARS);
 	read("sysrscols", AU_SYSRSCOLS);

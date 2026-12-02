@@ -1473,6 +1473,10 @@ CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_na
 }
 
 CatalogModel ModelBuilder::Build() {
+	// The base tables every model reads, and syscsrowgroups (empty in a database with no columnstore), warmed side by
+	// side (spec 097 task 5); sysobjvalues is read only where the scope has a use for it, and the partitioning tables
+	// only for a database with a partition scheme.
+	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues", "syscsrowgroups"});
 	const SystemTable classes = ReadSystemTable(store_, tables_, "sysclsobjs");
 	ReadSchemas(classes);
 	ReadTypes();
