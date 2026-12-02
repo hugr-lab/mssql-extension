@@ -108,13 +108,18 @@ on:
 
 concurrency:
   group: concurrency-tests-${{ github.ref }}
-  # A pull request's newer push replaces its run; main's runs each go to the end, so the build's ccache is saved.
+  # A pull request's newer push replaces its run. On main a running run goes to the end, so its build's ccache is
+  # saved; of several merges queued behind it GitHub keeps the last (one pending run a group), which saves it too.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   concurrency-tests:
     name: Concurrency stress
     runs-on: ubuntu-latest
+    # actions: write -- main's run deletes its previous ccache entry after saving its own (Keep one main ccache).
+    permissions:
+      contents: read
+      actions: write
     # A cold debug build (no ccache hit: a new DuckDB pin, or a change to a
     # widely included header) takes 36-46 min on its own; the tests after it
     # ~20-30. At 45 the job timed out building the transaction-pin test
@@ -211,7 +216,8 @@ jobs:
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
           # 2G (was 500M): the debug build's objects (ASan / UBSan) overflowed 500M and evicted themselves -- a warm
-          # re-run of #709 hit 67 of 971 (6.9 %) from a 502 MB cache, where the release builds' 2G hit 99 %.
+          # re-run of #709 hit 67 of 971 (6.9 %) from a 502 MB cache, where the release builds' 2G hit 99 %. One cold
+          # build writes 1.2 GB (measured by #715 under an 8G cap).
           ccache --set-config=max_size=2G
           ccache --set-config=compression=true
           ccache -z
@@ -258,12 +264,27 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: make debug
 
+      # Saved on main only (review of #713): an entry is ~1.2 GB and the repository's Actions cache is about full, so
+      # one a commit would evict the vcpkg archives, the release ccaches and CodeQL's. A pull request restores main's
+      # (restore-keys above) and builds its own changes on each push.
       - name: Save ccache
-        if: always()
+        id: save_ccache
+        if: always() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v6
         with:
           path: ~/.ccache
           key: ccache-concurrency-${{ github.sha }}
+
+      # One entry for main: the previous ones deleted once this one is saved.
+      - name: Keep one main ccache
+        if: always() && steps.save_ccache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ccache-concurrency-${{ github.sha }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache-concurrency- --limit 100 \
+            --json id,key --jq '.[] | select(.key != env.KEEP) | .id' |
+            while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
 
       # See ci.yml's build job for why the binary cache needs pruning.
       - name: Prune stale vcpkg binary archives
