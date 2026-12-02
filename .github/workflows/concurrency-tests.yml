@@ -161,7 +161,11 @@ jobs:
           export CCACHE_DIR="$HOME/.ccache"
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
-          ccache --set-config=max_size=500M
+          # MEASURING RUN (review of #709): 500M was smaller than one debug + sanitizer build, so ccache
+          # evicted most of it while it was still compiling (0.6 / 0.5 GB, 801 cleanups, 67 hits of 971 on
+          # the next run). 8G is not the value to keep: it is high enough that nothing is evicted, so
+          # `ccache -s` after the build shows what one build writes. The cap is set from that number.
+          ccache --set-config=max_size=8G
           ccache --set-config=compression=true
           ccache -z
 
