@@ -1708,8 +1708,15 @@ flowchart LR
   is cached per layout (`mssql_backup_strict:` key prefix). An attached backup's layout is its ATTACH's, held by the
   attached backup (`AttachedBackup::layout_given`); one whose ATTACH took the setting's false is refused by name once the
   setting is true (`RequireAttachedLayout`, and the catalog's Opener before a version is read). Under `strict_layout`
-  every page read out of a container's data set is checked against its checksum where it has one (a mismatch the
-  backup's named error, `PageIndex::VerifyChecksum`); a plain family's pages are not.
+  every page read out of a container's data set (`ReadPage`, and `ReadExtent`'s units) is checked against its
+  checksum where it has one (`PageIndex::VerifyChecksum`; not the GAM / DCM pages the index build reads): a mismatch
+  is a `PageVerifyError`, an unreadable page as a TDE page that does not decrypt -- passed over with one WARNING,
+  refused under `fuzzy := 'error'` (review of #699); a plain family's pages are not checked. Since spec 097 task 4 (D8, each
+  block decoded once by the task that read it) a scan reads a page's extent once (`PageIndex::ReadExtent` /
+  `PageStore::LoadExtent`, its pages checked as `Fetch` checks one), takes a table's next extent from the chain's next
+  block where that is its latest copy (`ReadNextBlock`), claims units of up to 256 pages (32 extents, one search each;
+  fewer where a task's share of the partition is smaller) and
+  the search reads a block's extent from its first page's 40 bytes (`XpressHuffmanDecodePrefix`).
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

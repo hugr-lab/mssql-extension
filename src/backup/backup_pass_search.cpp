@@ -22,6 +22,14 @@ static constexpr uint8_t KIND_TDE_ENCRYPTED_COMPRESSED = 0x71;
 // A resync takes the fourth of four chained plausible headers: a false start meets the true chain
 // within a header or two, and the fourth was a true block in 3.6 M probes (E13).
 static constexpr int RESYNC_HEADERS = 4;
+// Spec 097 D8: the bytes of a block's output a sample reads its extent from (the first page's header: version @0,
+// m_type @1, m_pageId @32, m_fileId @36), and the values it checks.
+static constexpr size_t PROBE_PREFIX = 40;
+// A compressed block's stream bytes enough for PROBE_PREFIX bytes of output: its 256-byte Huffman table, its first
+// word, and 40 symbols' codes with a long match's length bytes, well inside 1 KB.
+static constexpr size_t PREFIX_STREAM_BYTES = 1024;
+static constexpr uint8_t PAGE_VERSION = 1;
+static constexpr uint8_t PAGE_PAD = 101;
 // What a probe reads at once: the bytes up to the fourth header past a resync (each block at most
 // 64 KB + its header) and the block it then decodes.
 static constexpr uint64_t PROBE_BYTES = (RESYNC_HEADERS + 1) * (BLOCK_OUTPUT + BLOCK_HEADER) + BLOCK_OUTPUT;
@@ -95,12 +103,13 @@ void FilePassMedium::Window(uint64_t from, uint64_t limit, uint64_t max_groups, 
 //===--------------------------------------------------------------------===//
 
 ContainerPassMedium::ContainerPassMedium(const RandomAccess &file, uint64_t begin, uint64_t end, uint64_t chain_end,
-										 BlockDecoder decoder, ContainerKeys keys)
+										 BlockDecoder decoder, ContainerKeys keys, BlockDecoder prefix_decoder)
 	: file_(file),
 	  begin_(begin),
 	  end_(end),
 	  chain_end_(chain_end),
 	  decoder_(std::move(decoder)),
+	  prefix_decoder_(std::move(prefix_decoder)),
 	  keys_(std::move(keys)) {
 	if (begin > end || end > chain_end || chain_end > file.Size()) {
 		throw FormatError(WhereIn(file.Name(), begin) + ": a data pass that does not fit the container's chain");
@@ -109,6 +118,10 @@ ContainerPassMedium::ContainerPassMedium(const RandomAccess &file, uint64_t begi
 
 uint64_t ContainerPassMedium::WindowSpan() const {
 	return PassSearch::WINDOW_BYTES;
+}
+
+uint64_t ContainerPassMedium::ProbeReach() const {
+	return RESYNC_HEADERS * MAX_BLOCK_BYTES;
 }
 
 std::vector<uint8_t> ContainerPassMedium::ReadSpan(uint64_t at, uint64_t count) const {
@@ -184,16 +197,72 @@ ContainerPassMedium::Block ContainerPassMedium::BlockAt(const std::vector<uint8_
 	return block;
 }
 
-void ContainerPassMedium::DecodeGroup(uint64_t position, std::vector<uint8_t> &out) const {
+// The extent a group's first unit names, from its first PROBE_PREFIX bytes: when it is a page (version 1, not a pad)
+// whose id is its extent's first; false when it tells nothing (a zero unit, a pad, an id not an extent's first).
+static bool FirstUnitNames(const uint8_t *head, ExtentId &extent) {
+	if (head[0] != PAGE_VERSION || head[1] == PAGE_PAD) {
+		return false;
+	}
+	const uint32_t id = static_cast<uint32_t>(head[32]) | static_cast<uint32_t>(head[33]) << 8 |
+						static_cast<uint32_t>(head[34]) << 16 | static_cast<uint32_t>(head[35]) << 24;
+	if (id % PAGES_PER_EXTENT != 0) {
+		return false;
+	}
+	extent.file = static_cast<uint16_t>(head[36] | head[37] << 8);
+	extent.extent = id / PAGES_PER_EXTENT;
+	return true;
+}
+
+void ContainerPassMedium::DecodeGroup(uint64_t position, std::vector<uint8_t> &out, uint64_t *next) const {
+	Decode(position, nullptr, out, next);
+}
+
+bool ContainerPassMedium::DecodeGroupNaming(uint64_t position, const ExtentId &want, std::vector<uint8_t> &out,
+											uint64_t *next) const {
+	return Decode(position, &want, out, next);
+}
+
+bool ContainerPassMedium::Decode(uint64_t position, const ExtentId *want, std::vector<uint8_t> &out,
+								 uint64_t *next) const {
 	std::vector<uint8_t> none;
 	auto block = BlockAt(none, 0, position);
+	if (next) {
+		*next = position + BLOCK_HEADER + block.payload;  // the chain's next header (spec 097 D8)
+	}
+	std::vector<uint8_t> scratch;
+	if (want && (block.Stored() || prefix_decoder_)) {
+		// A block of another extent is told by its first page's header before its 64 KB are read and decoded (spec 097
+		// D8): from its payload's first bytes (review of #702: a miss read and decrypted the whole payload first), a
+		// stored block's at once, a compressed one's through the prefix decoder.
+		const size_t count = PrefixInput(block);
+		auto head_bytes = ReadSpan(position + BLOCK_HEADER, count);
+		if (head_bytes.size() != count) {
+			throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
+		}
+		const uint8_t *head_plain = PlaintextPrefix(block, head_bytes.data(), count, position, scratch);
+		ExtentId named;
+		bool told = false;
+		if (block.Stored()) {
+			told = FirstUnitNames(head_plain, named);
+		} else {
+			uint8_t head[PROBE_PREFIX];
+			try {
+				prefix_decoder_(head_plain, std::min<size_t>(block.plain, count), head, PROBE_PREFIX);
+				told = FirstUnitNames(head, named);
+			} catch (FormatError &) {
+				told = false;  // decoded whole below, which says what is wrong
+			}
+		}
+		if (told && !(named == *want)) {
+			return false;
+		}
+	}
 	auto payload = ReadSpan(position + BLOCK_HEADER, block.payload);
 	if (payload.size() != block.payload) {
 		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
 	}
-	out.resize(BLOCK_OUTPUT);
-	std::vector<uint8_t> scratch;
 	const uint8_t *plain = Plaintext(block, payload.data(), position, scratch);
+	out.resize(BLOCK_OUTPUT);
 	if (block.Stored()) {
 		std::memcpy(out.data(), plain, BLOCK_OUTPUT);
 	} else if (!decoder_) {
@@ -201,10 +270,21 @@ void ContainerPassMedium::DecodeGroup(uint64_t position, std::vector<uint8_t> &o
 	} else {
 		decoder_(plain, block.plain, out.data(), BLOCK_OUTPUT);
 	}
+	return true;
+}
+
+size_t ContainerPassMedium::PrefixInput(const Block &block) {
+	const size_t want = block.Stored() ? 48 : PREFIX_STREAM_BYTES;	// 48: PROBE_PREFIX in whole cipher blocks
+	return std::min<size_t>(want, block.payload);
 }
 
 const uint8_t *ContainerPassMedium::Plaintext(const Block &block, const uint8_t *data, uint64_t position,
 											  std::vector<uint8_t> &scratch) const {
+	return PlaintextPrefix(block, data, block.payload, position, scratch);
+}
+
+const uint8_t *ContainerPassMedium::PlaintextPrefix(const Block &block, const uint8_t *data, size_t count,
+													uint64_t position, std::vector<uint8_t> &scratch) const {
 	if (!block.Encrypted()) {
 		return data;
 	}
@@ -213,7 +293,7 @@ const uint8_t *ContainerPassMedium::Plaintext(const Block &block, const uint8_t 
 	if ((backup_layer && !keys_.backup) || (dek_layer && !keys_.dek)) {
 		throw FormatError(WhereIn(Name(), position) + ": an encrypted block, and no key to decrypt it");
 	}
-	scratch.assign(data, data + block.payload);
+	scratch.assign(data, data + count);
 	// The backup's layer outside, then the DEK's (E4c), each with the header's IV.
 	if (backup_layer) {
 		DecryptCbc(*keys_.backup, block.iv, scratch.data(), scratch.size());
@@ -230,18 +310,52 @@ bool ContainerPassMedium::GroupOf(const std::vector<uint8_t> &bytes, uint64_t ba
 	std::vector<uint8_t> payload;
 	const uint8_t *data = nullptr;
 	const uint64_t at = position + BLOCK_HEADER;
-	if (at >= base && at - base + block.payload <= bytes.size()) {
-		data = bytes.data() + (at - base);
-	} else {
-		payload = ReadSpan(at, block.payload);
-		if (payload.size() != block.payload) {
+	// The payload's bytes, from the probe's buffer when it holds them, else read: its first PrefixInput bytes where
+	// the prefix tells the extent (review of #702: a probe read the whole payload it then did not decode), the rest
+	// only when the block is decoded whole.
+	auto read_payload = [&](size_t count) {
+		payload = ReadSpan(at, count);
+		if (payload.size() != count) {
 			throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
 		}
 		data = payload.data();
+	};
+	const bool held = at >= base && at - base + block.payload <= bytes.size();
+	if (held) {
+		data = bytes.data() + (at - base);
+	} else {
+		read_payload((block.Stored() || prefix_decoder_) ? PrefixInput(block) : block.payload);
 	}
 	static thread_local std::vector<uint8_t> group;
 	static thread_local std::vector<uint8_t> scratch;
 	group.resize(BLOCK_OUTPUT);
+	sample.position = position;
+	sample.next = position + BLOCK_HEADER + block.payload;
+	if (block.Stored() || prefix_decoder_) {
+		// Spec 097 D8: a sample needs the block's extent, which its first unit names when it is a page: its header's
+		// first bytes, not the block's 64 KB -- of an encrypted block only those decrypted (review of #702), of a
+		// compressed one through the prefix decoder. Its units are checked whole where the block is read (ReadExtent,
+		// then each page by PageStore). A first unit that is no page (a zero unit, a pad) decodes the block whole.
+		const size_t count = PrefixInput(block);
+		const uint8_t *head_plain = PlaintextPrefix(block, data, count, position, scratch);
+		uint8_t head[PROBE_PREFIX];
+		bool decoded = true;
+		if (block.Stored()) {
+			std::memcpy(head, head_plain, PROBE_PREFIX);
+		} else {
+			try {
+				prefix_decoder_(head_plain, std::min<size_t>(block.plain, count), head, PROBE_PREFIX);
+			} catch (FormatError &) {
+				decoded = false;  // decoded whole below, which says what is wrong
+			}
+		}
+		if (decoded && FirstUnitNames(head, sample.extent)) {
+			return true;
+		}
+	}
+	if (!held && payload.size() < block.payload) {
+		read_payload(block.payload);
+	}
 	const uint8_t *plain = Plaintext(block, data, position, scratch);
 	if (block.Stored()) {
 		std::memcpy(group.data(), plain, BLOCK_OUTPUT);
@@ -253,8 +367,6 @@ bool ContainerPassMedium::GroupOf(const std::vector<uint8_t> &bytes, uint64_t ba
 	std::vector<GroupHeader> header;
 	// The units' "offsets" in errors are the block's file offset: their data-set offset is unknown.
 	PassHeaderScan::ScanGroups(Name(), position, group.data(), 1, header);
-	sample.position = position;
-	sample.next = position + BLOCK_HEADER + block.payload;
 	if (!header[0].found) {
 		return false;
 	}
@@ -383,16 +495,22 @@ uint64_t PassSearch::Reads() const {
 	return reads_;
 }
 
-bool PassSearch::Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, uint64_t &position,
-						PassSample *below) const {
+bool PassSearch::Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, uint64_t &position, PassSample *below,
+						PassSample *above_sample) const {
 	if (below) {
 		below->position = UINT64_MAX;
+	}
+	if (above_sample) {
+		above_sample->position = UINT64_MAX;
 	}
 	from = medium_->Begin();
 	to = medium_->End();
 	auto above = by_extent_.upper_bound(extent);
 	if (above != by_extent_.end()) {
 		to = above->second;
+		if (above_sample) {
+			*above_sample = by_position_.at(above->second);
+		}
 	}
 	if (above != by_extent_.begin()) {
 		auto at_or_below = std::prev(above);
@@ -590,8 +708,67 @@ void PassSearch::Prime(uint64_t span, uint64_t max_groups) {
 	}
 }
 
+bool PassSearch::Interpolate(const ExtentId &extent, const Search &search, double &estimate, double &per_extent) const {
+	const bool bounded = search.lo.file == extent.file && search.hi.file == extent.file &&
+						 search.lo.extent < extent.extent && extent.extent < search.hi.extent;
+	if (!bounded || medium_->GroupPositions() || strategy_ != Strategy::Bisect || search.to <= search.from) {
+		return false;
+	}
+	// The extents strictly between the bounding groups share [from, to); `extent` is the k-th of them, about k / n of
+	// the way in, as though they were stored alike (a table's extents, loaded together, nearly are). Doubles: k * span
+	// can pass 2^64 for a file of terabytes, and the answer need not be exact.
+	const double k = static_cast<double>(extent.extent - search.lo.extent - 1);
+	const double n = static_cast<double>(search.hi.extent - search.lo.extent - 1);
+	per_extent = static_cast<double>(search.to - search.from) / n;
+	estimate = per_extent * k;
+	return true;
+}
+
+uint64_t PassSearch::ProbeAt(const ExtentId &extent, const Search &search, bool &interpolated) const {
+	const uint64_t span = search.to - search.from;
+	const uint64_t reach = medium_->ProbeReach();
+	double estimate = 0;
+	double per_extent = 0;
+	interpolated = !search.bisect_next && span > 2 * reach && Interpolate(extent, search, estimate, per_extent);
+	if (!interpolated) {
+		return search.from + span / 2;
+	}
+	// Aimed `reach` below the estimate, and never within `reach` of `to`: a probe settles up to `reach` past where it
+	// lands, so aimed at the extent's group it returned the third group after it, and aimed into the interval's last
+	// blocks it settled past `to` -- and the search then read [from, to) whole (review: 15.7 MB in one buffer). It
+	// lands at or below the extent; ReadAhead takes it from there.
+	const uint64_t at = static_cast<uint64_t>(std::min(estimate, static_cast<double>(span)));
+	const uint64_t into = at > reach ? at - reach : 0;
+	return search.from + std::min<uint64_t>(into, span - reach);
+}
+
+bool PassSearch::ReadAhead(const ExtentId &extent, const Search &search, uint64_t limit, uint64_t &position) {
+	std::vector<PassSample> window;
+	medium_->Window(search.from, limit, UINT64_MAX, window);
+	CountRead();
+	// The groups between two read are empty; the last keeps the end its group has (not `limit`, which may lie inside
+	// a block: a later search starts at a group).
+	for (size_t i = 0; i + 1 < window.size(); i++) {
+		window[i].next = window[i + 1].position;
+	}
+	bool found = false;
+	for (const auto &sample : window) {
+		Keep(sample);
+		if (sample.extent == extent) {
+			position = sample.position;
+			found = true;
+		}
+	}
+	if (!window.empty()) {
+		KeepEmpty(search.from, window.front().position);
+	}
+	return found;
+}
+
 bool PassSearch::ProbeOnce(const ExtentId &extent, Search &search, uint64_t &position) {
-	uint64_t mid = search.from + (search.to - search.from) / 2;
+	const uint64_t span = search.to - search.from;
+	bool interpolated = false;
+	uint64_t mid = ProbeAt(extent, search, interpolated);
 	if (search.galloping) {
 		mid = search.from + std::min(search.step, (search.to - search.from) / 2);
 		search.step = search.step > UINT64_MAX / 2 ? search.step : search.step * 2;
@@ -600,11 +777,16 @@ bool PassSearch::ProbeOnce(const ExtentId &extent, Search &search, uint64_t &pos
 	uint64_t resumed = 0;
 	const bool got = medium_->Probe(mid, search.to, sample, resumed);
 	CountRead();
+	// After an interpolated probe that left more than half the interval, the next one bisects.
+	auto settle = [&](bool found) {
+		search.bisect_next = interpolated && search.to - search.from > span / 2;
+		return found;
+	};
 	if (!got && resumed >= search.to) {
 		// The probe settled past the interval (fewer than four blocks start in [mid, to)): read
 		// what is left at once.
 		search.window_rest = true;
-		return false;
+		return settle(false);
 	}
 	if (!got) {
 		search.galloping = false;
@@ -612,7 +794,7 @@ bool PassSearch::ProbeOnce(const ExtentId &extent, Search &search, uint64_t &pos
 		// the blocks it passed over, which stay in the interval) to `to` names an extent.
 		KeepEmpty(resumed, search.to);
 		search.to = resumed;
-		return false;
+		return settle(false);
 	}
 	// The groups between where the probe settled and the one it found name no extent.
 	KeepEmpty(resumed, sample.position);
@@ -623,21 +805,107 @@ bool PassSearch::ProbeOnce(const ExtentId &extent, Search &search, uint64_t &pos
 	}
 	if (sample.extent < extent) {
 		search.from = sample.next;
+		search.lo = sample.extent;
 	} else {
 		search.galloping = false;
 		search.to = resumed;
+		search.hi = sample.extent;
+	}
+	return settle(false);
+}
+
+bool PassSearch::NarrowLocked(const ExtentId &extent, Search &search, uint64_t &position) const {
+	uint64_t from = 0;
+	uint64_t to = 0;
+	PassSample below;
+	PassSample above;
+	if (Bounds(extent, from, to, position, &below, &above)) {
+		return true;
+	}
+	if (from > search.from && from < search.to) {
+		search.from = from;
+		search.lo = below.extent;
+	}
+	if (to < search.to && to > search.from) {
+		search.to = to;
+		search.hi = above.extent;
 	}
 	return false;
+}
+
+void PassSearch::PrimeTail() {
+	// Not std::call_once: a callable that throws (a remote read failing) can leave its flag stuck on some libstdc++
+	// targets (GCC PR 66146), and the cached search would then wait forever; a read that threw is tried again.
+	std::lock_guard<std::mutex> guard(tail_lock_);
+	if (tail_done_) {
+		return;
+	}
+	auto read = [this]() {
+		const uint64_t begin = medium_->Begin();
+		const uint64_t end = medium_->End();
+		for (uint64_t span = medium_->WindowSpan(); span > 0; span *= 2) {
+			const uint64_t from = end - begin > span ? end - span : begin;
+			PassSample first;
+			uint64_t resumed = 0;
+			const bool got = medium_->Probe(from, end, first, resumed);
+			CountRead();
+			if (!got) {
+				if (from == begin || span >= 4 * medium_->WindowSpan()) {
+					return;	 // no group names an extent near the end: the searches bisect
+				}
+				continue;
+			}
+			std::vector<PassSample> window;
+			medium_->Window(first.position, end, UINT64_MAX, window);
+			CountRead();
+			// The window read every group to the pass's end: the groups between two read, and past the last, are
+			// empty. Out of order, it keeps nothing (as Prime's head): the searches meet the break themselves.
+			for (size_t i = 0; i < window.size(); i++) {
+				window[i].next = i + 1 < window.size() ? window[i + 1].position : end;
+				if (i + 1 < window.size() && !(window[i].extent < window[i + 1].extent)) {
+					return;
+				}
+			}
+			try {
+				for (const auto &sample : window) {
+					Keep(sample);
+				}
+			} catch (OrderBroken &) {
+				return;	 // against the samples kept: the searches meet it themselves
+			}
+			return;
+		}
+	};
+	read();
+	tail_done_ = true;
 }
 
 bool PassSearch::FindLocked(const ExtentId &extent, uint64_t &position) {
 	Search search;
 	PassSample below;
+	PassSample above;
 	{
 		std::lock_guard<std::mutex> guard(lock_);
-		if (Bounds(extent, search.from, search.to, position, &below)) {
+		if (Bounds(extent, search.from, search.to, position, &below, &above)) {
 			return true;
 		}
+	}
+	if (!medium_->GroupPositions() && strategy_ == Strategy::Bisect &&
+		(above.position == UINT64_MAX || above.extent.file != extent.file) &&
+		search.to - search.from > medium_->WindowSpan()) {
+		// Nothing above `extent` in its file to interpolate towards: the pass's end, read once (PrimeTail). Not for an
+		// interval one window reads (review of #702: a lookup a local window answers waited on a pass-wide read).
+		PrimeTail();
+		std::lock_guard<std::mutex> guard(lock_);
+		if (Bounds(extent, search.from, search.to, position, &below, &above)) {
+			return true;
+		}
+	}
+	if (below.position != UINT64_MAX) {
+		search.lo = below.extent;
+	}
+	if (above.position != UINT64_MAX) {
+		search.hi = above.extent;
 	}
 	// A guess first, where positions are groups: a pass's groups name ascending extents, so with no
 	// group between them that names none (zero units, pads), `extent`'s group lies as many groups past
@@ -654,6 +922,10 @@ bool PassSearch::FindLocked(const ExtentId &extent, uint64_t &position) {
 	for (;;) {
 		{
 			std::lock_guard<std::mutex> guard(lock_);
+			// What other threads' reads found since: a narrower interval, or the extent itself.
+			if (NarrowLocked(extent, search, position)) {
+				return true;
+			}
 			SkipEmptyLocked(search.from, search.to);
 		}
 		if (search.from >= search.to) {
@@ -662,6 +934,28 @@ bool PassSearch::FindLocked(const ExtentId &extent, uint64_t &position) {
 		if (search.window_rest || search.to - search.from <= medium_->WindowSpan()) {
 			return ReadWindow(extent, search, position);
 		}
+		// The extent expected within half a window of `from` (an interpolated probe landed just below it): the groups
+		// up to a little past where it should be, read at once, where a probe would settle past it. Never twice in a
+		// row: a window that did not reach it (groups stored less alike than the estimate took) is followed by a probe.
+		double estimate = 0;
+		double per_extent = 0;
+		if (!search.after_window && Interpolate(extent, search, estimate, per_extent) &&
+			estimate <= static_cast<double>(medium_->WindowSpan() / 2)) {
+			search.after_window = true;
+			const double ahead = estimate + 2 * per_extent + static_cast<double>(medium_->ProbeReach());
+			const uint64_t span = search.to - search.from;
+			// At most a window (review of #702): `per_extent` is the bounding samples' bytes over their extents, so a
+			// sample far above whose extent lies few extents up -- a probe that kept a planted chain's block -- made it
+			// the whole distance, one read and one buffer of it. A window that falls short is followed by a probe.
+			const uint64_t limit =
+				search.from +
+				std::min<uint64_t>(std::min<uint64_t>(static_cast<uint64_t>(ahead), span), medium_->WindowSpan());
+			if (ReadAhead(extent, search, limit, position)) {
+				return true;
+			}
+			continue;
+		}
+		search.after_window = false;
 		if (ProbeOnce(extent, search, position)) {
 			return true;
 		}

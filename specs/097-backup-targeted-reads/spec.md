@@ -330,8 +330,11 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   Under strict every page `ReadPage` takes from a container's data set -- a compressed or encrypted backup's,
   our decoder's or decryption's output -- is checked against its checksum when its header says it has one
   (m_flagBits 0x0200; a pad, a zero unit, PAGE_VERIFY NONE and TORN_PAGE_DETECTION's 0x0100 have none); a
-  mismatch is the backup's error, a FormatError naming the file and the page, no fallback
-  (`PageIndexOptions::verify_checksums`, `PageIndex::VerifyChecksum`, `test_backup_container`). The default
+  mismatch is a `PageVerifyError` naming the file and the page, no fallback (`PageIndexOptions::verify_checksums`,
+  `PageIndex::VerifyChecksum`, `test_backup_container`). Since the review of #699 (owner, 2026-12-01) it is an
+  unreadable page, as a TDE page that does not decrypt: a scan passes it over with one WARNING, `fuzzy := 'error'`
+  refuses the read, a catalog page the open needs fails the open; and the scan's extent read (`ReadExtent`, task 4)
+  checks its units alike. The GAM and DCM pages the index build reads to rank a pass are not checked. The default
   (resync) checks nothing: a checksum stops no forger, who computes it. **A plain backup is not checked under
   strict**: its pages are the server's copy verbatim, read the same under both layouts -- `strict_layout` changes
   nothing else for it --, so checking them would make strict a different reader of a plain backup and refuse a
@@ -353,6 +356,155 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   `PassSearch::Find` (a fake compressed block, 130 bytes a page), and backups.md says what the default reads.
 - **`verify`** (the review's question): 085's option table documents a `verify` parameter that was never built;
   marked there.
+
+## Task 4, part 1 (2026-12-01): an extent read once, the chain's next block, the search's prefix
+
+A rowstore's scan under resync was slower than the walk on a local file (t10m MS_XPRESS: 1.06 against 0.21 s,
+review of PR 1). Profiled: `ReadPage` decoded a page's whole group for every page it read, eight times an extent,
+and the search behind each extent (`PassSearch::Find`) decoded every block of its window whole to read the extent
+each names -- 80 % of the scan's reading time. Built (D8, the owner's read plan: each block decoded once, by the
+task that read it, no cache):
+- **An extent read once.** `PageIndex::ReadExtent` reads an extent's eight units at once -- a family file's 64 KB,
+  a searched container block's group decoded once, a strict stream's 64 KB -- with each unit's TDE decryption and
+  its failure kept for that page alone. `PageStore::LoadExtent` reads it for a live page; `FetchIn` / `ReadIn`
+  answer each page of it as `Fetch` / `Read` do, with the same checks (`CheckCopy`, shared). The scan and the
+  system tables' reader (`ForEachDataPage`) keep a task's current extent.
+- **The chain's next block before a search.** A pass carries a table's extents in order, block after block where
+  nothing lies between: `ReadNextBlock` tries the block after the one the task last read (`DecodeGroup` gives its
+  position), its first page's header checked first (a block of another extent, a gap, is not decoded), its group
+  checked to name the extent, only where that block is the extent's latest copy for sure -- the index's one
+  family, no later pass carrying the extent (a header-mapped pass asked; a searched one declines). Anything else is
+  searched as before.
+- **Pieces of 32 extents.** The scan's units are 256 pages (`UNIT_PAGES`), D8's piece: one search a piece --
+  shorter, an extent at least, where a partition has too few pages to give each of the scan's tasks one
+  (`UnitPagesOf`). A table of few in-row pages whose values lie off row is mostly its values' work: in one unit it
+  was read by one task, 2.4x slower (measured on a synthetic table of 50,000 `nvarchar(max)` values of 9 KB, about
+  200 in-row pages: MS_XPRESS under resync 0.26 s before, 0.64 s at a fixed 256, 0.22 s sized by the threads).
+- **The search's samples from a block's first bytes.** `ContainerPassMedium::GroupOf` takes a block's extent from
+  its first page's header, its first 40 bytes decoded (`XpressHuffmanDecodePrefix`: the stream decoded no further,
+  a match past the prefix cut), the block decoded whole only when its first unit names no extent. MS_XPRESS only:
+  zstd decodes a 64 KB frame's one block whole whatever is asked of it (measured: no gain).
+- **Tests.** `test_backup_extent_reads`: every page of every allocation unit of the plain sample, the containers in
+  4 / 16 / 64 KB blocks and a differential over its full, read alone and from its extent alike (state, bytes,
+  error), under resync and strict, the chain's next block taken under resync; `test_backup_xpress`: a prefix of any
+  length is the output's first bytes.
+- **Measured** (local files of the 087 benchmark, 8 threads, median of 3, `bench4a.py`; every result equal):
+
+  | form | t1m resync, before -> after | t1m strict | t10m resync, before -> after | t10m strict |
+  |---|---|---|---|---|
+  | MS_XPRESS | 0.136 -> 0.033 s | 0.061 s | 1.076 -> 0.210 s | 0.215 s |
+  | ZSTD | 0.058 -> 0.031 s | 0.044 s | 0.436 -> 0.183 s | 0.158 s |
+  | encrypted, MS_XPRESS | 0.050 -> 0.026 s | 0.084 s | 0.348 -> 0.156 s | 0.179 s |
+  | TDE, MS_XPRESS | 0.146 -> 0.038 s | 0.066 s | 1.106 -> 0.222 s | 0.222 s |
+  | plain | 0.017 -> 0.017 s | 0.018 s | 0.122 -> 0.126 s | 0.126 s |
+
+  Resync now reads a large table as fast as the walk and a small one faster; strict and plain are unchanged.
+
+  Over R2 (t1m, 16 threads, one run, `bench_097.py`; walk = strict): the scan is bound by its GETs, not its
+  decoding. MS_XPRESS resync 8.25 -> 8.23 s (26 MB, 13 GETs, 1.6 in flight on average); encrypted stored resync
+  19.3 -> 16.2 s (76 MB, 38 GETs, 3.8 in flight); the walk 46 / 39 s and 180 / 175 s (150 / 694 MB).
+
+- **The probe aimed by interpolation.** Where the 13 GETs went (DuckDB's HTTP log, MS_XPRESS t1m): a bisection of
+  the 161 MB file, 76 -> 114 -> 134 -> 144 -> 138 -> 136 -> 142 -> 146 MiB, one probe after another -- and every task
+  waiting on it: the first pages of all 16 units lie in one PFS interval, and the allocation map reads that PFS page
+  (extent 24264) for each, all searching for one extent at once. A search of a container's bytes (`PassSearch`,
+  resync) now:
+  - estimates where its extent lies between the groups bounding the interval, as though the extents between were
+    stored alike (`Interpolate`), and probes a probe's reach below that (`ProbeAt`, `PassMedium::ProbeReach`: a resync
+    settles up to four blocks past where it lands -- aimed at the extent's own group it returned the third after it,
+    and aimed into the interval's last blocks it settled past its end, so the search read the interval whole: 15.7 MB
+    in one buffer in the unit test, caught by review);
+  - reads the groups from the interval's start to a little past the estimate at once once the extent is expected
+    within half a window (`ReadAhead`; never twice in a row);
+  - bisects after an interpolated probe that left more than half (groups not stored alike: at most twice the
+    bisection's probes);
+  - with no group above its extent, reads the pass's last window once (`PrimeTail`, under a mutex: `std::call_once`
+    can stay stuck after a throw on some libstdc++ targets, GCC PR 66146);
+  - takes, each step, what other tasks' reads have found (`NarrowLocked`).
+
+  A cold lookup of 2,000 extents stored alike: 5 reads and 2.4 MB (the tail's 1.4 MB among them) where bisecting took
+  8 and 3.7 MB (`test_backup_pass_search`). Measured, t1m / t10m, 16 threads, #702's head against this:
+
+  | link | set | before | after |
+  |---|---|---|---|
+  | R2 (this machine's: bandwidth-bound, ~3.5 MB/s) | MS_XPRESS t1m | 6.07 / 7.07 s, 26 MB, 13 GETs | **4.07 / 5.70 s**, 14 MB, 7 GETs |
+  | R2 | encrypted stored t1m | 17.3 / 20.1 s, 76 MB | **14.6 / 17.3 s**, 70 MB |
+  | MinIO + 20 ms each way (a cloud region) | MS_XPRESS t1m / t10m | 0.50 / 2.61 s | **0.33 / 1.61 s** |
+  | same | encrypted stored t1m | 0.95 s | **0.65 s** |
+  | MinIO + 100 ms each way | MS_XPRESS t1m / t10m | 1.98 / 10.1 s | **1.30 / 5.96 s** |
+
+  The lab is a local MinIO behind a proxy that delays every byte by a fixed time each way, with no cap on its
+  throughput (a cloud runner's link: latency-bound); medians of 3, interleaved.
+
+  Batched probes (16 at once, their bytes fetched side by side on DuckDB's ASYNC pool, a k-ary search) were measured
+  and left out of this step: over R2 here, bandwidth-bound, they made the scan 3x slower (17 GETs side by side took
+  6.5-10 s each, 34 MB in 10 s; 13 s against 4); in the lab they won only where the latency is high and the table
+  large (100 ms, t10m: 4.4 s against the interpolation's 6.2 before its fix), at the cost of the blocks a k-ary
+  search reads and the scan does not need. What is left at a cloud's latency is each unit's own search, one or two
+  round trips a unit, serial within a task (t10m: 21 units a task): the next part reads ahead along the plan -- the
+  next units' first extents located and their blocks fetched while the current units decode, bytes the scan reads
+  anyway -- measured in the lab and over R2 (no byte more).
+
+- **Review of #702** (D8's "every placement checked", in code):
+  - **The chain's next block is kept as a sample** (`PassSearch::Place`), as a probe's is: a block a planted chain
+    leads to, or an extent the pass carries twice, does not fit the samples' order -- the pass is then mapped by its
+    headers (`FallBack`) and the search decides. Before, a task that once landed on a planted chain followed it for the
+    rest of its scan.
+  - **A located block that does not decode, or whose pages name another place, gives its pass up**
+    (`PageIndex::DecodeLocatedGroup`, for `ReadPage` and `ReadExtent`): the extent located again from the headers'
+    map. A probe takes a block's extent from its first 40 bytes, so a block whose whole decode fails was a sample;
+    main's whole-block probe had given the pass up there, and the statement now failed instead. A thread's last
+    location (`LocateOnce`) is dropped once its pass falls back (`BlockOfFallenPass`).
+  - **The prefix decoder checks the bits it consumed** as the whole decode does: 40 bytes out of a stream holding 32
+    bits' worth decoded the zero-filled lookahead (CodeRabbit's case, `test_backup_xpress`).
+  - **A miss reads only the block's first bytes**: `Decode` (the next block's test) and `GroupOf` (a probe's sample)
+    take a block's extent from 48 bytes of a stored block or 1 KB of a compressed one's stream, an encrypted one's
+    decrypted only that far (CBC decrypts a prefix from the prefix) -- not the whole payload, read and decrypted.
+  - **A differential's scan takes the chain's next block** of its full: `ReadExtent` kept the cursor cleared before
+    handing the extent to the base. `test_backup_extent_reads`' overlay is now the pair `blocksize/overlays.txt`
+    names (`bs_diff_64k` over `bs_full_4k`) and requires it: 22 of the differential's extents by the next block.
+  - **Fuzzed**: `fuzz_backup_xpress` checks the prefix against the whole decode (equal where the whole succeeds, of
+    the whole stream and of its first 1 KB); `fuzz_backup_container` sets the prefix decoder and reads ascending
+    extents through one `ExtentCopy` (for the sanitizers: a crafted file may place an extent twice, both fitting).
+  - **Strict's checksums in the extent read** (review of #699, landed here as the PR merged second): `ReadExtent`
+    checks each unit of a container read under strict as `ReadPage` checks a page; a page that does not verify is an
+    unreadable page (`PageVerifyError`), as a TDE page that does not decrypt -- passed over with a WARNING, refused
+    under `fuzzy := 'error'` (owner, 2026-12-01).
+  - Answers: `GroupNames` now refuses a unit of a version a group does not hold, as `ScanGroup` does; the next block
+    is tried for any later extent of the file (only its cost: a gap's block is told by its first bytes and declined);
+    `ExtentCopy` (64 KB a task) stays outside D17's reservation, as a task's page buffer does; the change listing's
+    units stay 64 pages (`backup_change_collector`: a unit there is pairing work, not reads).
+
+- **The second review of #702** (cc27c5a7):
+  - **The read-ahead is at most a window.** `per_extent` is the bounding samples' bytes over their extent numbers, so a
+    sample far above whose extent lies a few extents up -- what a probe keeps from a planted chain's block -- made it
+    the whole distance: one read, one buffer, of 185 MB in the review's demonstration (tens of GB on a large backup).
+    `limit` is now `from + min(ahead, span, WindowSpan())`, a window that falls short followed by a probe
+    (`test_backup_pass_search`: such a sample costs 1.1 MB, then `OrderBroken`, where it cost the interval).
+  - **One rule for a group's units**: `GroupNames` / `GroupContradicts` (a located group) count a unit as
+    `ScanGroup` does (the header scan) -- an all-zero unit and a pad name nothing, a version-0 unit with bytes in it
+    (a page caught while it was formatted) names its place like a page and is checked (`KindOf`).
+  - **The XPRESS input's end in whole words**: a word's bits are taken from its high byte first, so a word the window
+    took a bit of needs both bytes; counted in bytes, a 257-byte stream's first bit came from the missing high byte of
+    its word at 256-257 (`test_backup_xpress`; the reference decoder of `test_backup_xpress_diff` takes the same rule).
+  - **A probe reads a block's prefix only, not its payload**: `GroupOf` decoded only the prefix but read the whole
+    payload when the probe's buffer did not hold it; it now reads `PrefixInput` bytes, the rest only for a block
+    decoded whole (prefix decoding and prefix I/O alike).
+  - **`PrimeTail` only for an interval past a window**: a lookup a local window answers no longer waits on the pass's
+    tail.
+  - **A unit is at most a task's share** (`UnitPagesOf`): 200 pages of 1000 rows on two tasks wanted 410 pages a unit
+    (a vector's rows), the whole partition one task's.
+  - **Interpolation where extent numbers are not spread evenly** costs more reads than bisection, within twice its:
+    extents each about 0.85 % past the one before, a cold lookup in at most 15 reads against bisection's 9
+    (`test_backup_pass_search`; the review measured 17 at 0.95 %, 0 wrong answers anywhere). The mean is better on
+    uniform data.
+  - Answers: a window that finds nothing is not kept as empty past its last group -- an empty span must end where a
+    group starts, and a window ends past its `limit` inside a block it does not name (tried: the next search started
+    inside a block); `test_backup_xpress` ran past its own expected output for "a match before the block's start"
+    (the test's builder, not the decoder), fixed; a next block's three reads (header, prefix, payload) fall in the
+    file layer's 2 MiB cache blocks: one GET, two where the block crosses a cache block's end.
+
+  Left for the rest of task 4: values stored off row by tree levels per chunk.
 
 ## Testing and acceptance
 

@@ -143,6 +143,62 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 	} catch (PageVerifyError &e) {
 		throw UnreadablePageError(e.what(), this);
 	}
+	return CheckCopy(want, copied, out);
+}
+
+bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const {
+	if (!allocation_.IsLive(file, page)) {
+		// Read only for a live page, as Fetch reads a page: another object's live pages in the extent (a mixed
+		// extent) never make a reader of this one read it, nor search for it.
+		return false;
+	}
+	// `out` still names the extent it held: ReadExtent tries the chain's next block after it first (spec 097 D8).
+	index_.ReadExtent(file, page, out, true);
+	return true;
+}
+
+PageState PageStore::FetchIn(const ExtentCopy &extent, uint32_t page, Page &out) const {
+	if (page - page % PAGES_PER_EXTENT != extent.first) {
+		throw FormatError("backup: page " + std::to_string(extent.file) + ":" + std::to_string(page) +
+						  " is not of the extent read (" + std::to_string(extent.file) + ":" +
+						  std::to_string(extent.first) + ")");
+	}
+	if (!allocation_.IsLive(extent.file, page)) {
+		return PageState::NotLive;
+	}
+	PagePointer want;
+	want.file = extent.file;
+	want.page = page;
+	const uint32_t k = page - extent.first;
+	if (extent.copied) {
+		if (!extent.failed[k].empty()) {
+			if (extent.unreadable[k]) {
+				throw UnreadablePageError(extent.failed[k], this);
+			}
+			throw FormatError(extent.failed[k]);
+		}
+		const auto *unit = extent.units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		out.bytes.assign(unit, unit + PAGE_SIZE);
+	}
+	return CheckCopy(want, extent.copied, out);
+}
+
+bool PageStore::ReadIn(const ExtentCopy &extent, uint32_t page, Page &out) const {
+	const PageState state = FetchIn(extent, page, out);
+	if (state == PageState::Pending) {
+		PagePointer p;
+		p.file = extent.file;
+		p.page = page;
+		throw PendingPageError(
+			"backup: page " + p.ToString() +
+				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
+				"backup), which is not replayed yet",
+			this);
+	}
+	return state == PageState::Present;
+}
+
+PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) const {
 	if (!copied) {
 		ThrowUncopied(want, "backup: page " + want.ToString() + " is live, and the backup carries no copy of it");
 	}

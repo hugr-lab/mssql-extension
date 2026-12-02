@@ -134,7 +134,7 @@ mssql_backup_scan:
 
 # max_threads (D17, PR 2e): the same rows on one task as on DuckDB's threads; a value above DuckDB's
 # threads is clamped (a WARNING in duckdb_logs); NULL is the default; below 1 refused by name. The
-# samples' tables are one unit each (under 64 pages): units of several are compared in the oracle lane.
+# samples' tables are one unit each (under 256 pages): units of several are compared in the oracle lane.
 query III
 SELECT count(*), sum(event_id), (SELECT count(*) FROM (
         SELECT *, _mssql_rid FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'events', max_threads := 1)

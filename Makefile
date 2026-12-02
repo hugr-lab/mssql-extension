@@ -692,6 +692,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
     test/cpp/backup/test_backup_container.cpp \
+    test/cpp/backup/test_backup_extent_reads.cpp \
     test/cpp/backup/test_backup_crypto.cpp \
     test/cpp/backup/test_backup_hash.cpp \
     test/cpp/backup/test_backup_history.cpp \
@@ -1541,7 +1542,12 @@ fuzz-backup-replay:
 # the default run (resync). Selected by name through scripts/ci/run_sql_suite.sh, as the integration lane selects its
 # suite: the runner's names are compiled in with the build's prefix, so a path glob matched nothing in CI and the step
 # passed having run no test (issue #212; review of #694). Every file of test/sql/backup must be registered and run.
+# The lane differs from the default run by one environment variable only: it is checked to take effect first (review
+# of #699), or a renamed variable would make the lane a second default run, green.
 test-backup-strict-layout:
+	@test "$$(MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 build/release/duckdb -unsigned -csv -noheader \
+		-c "SELECT current_setting('mssql_backup_strict_layout')")" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 did not make mssql_backup_strict_layout's default true" >&2; exit 1; }
 	MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
 		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests under strict_layout"
 

@@ -1216,8 +1216,9 @@ A backup file is untrusted input (R§9). Every parser:
   accepted risk of the default (review of #694). Under
   `strict_layout` a container's blocks are reached only by walking the chain from a block known to be
   one (its first block, a seek index entry, a block reached that way), the resync search never runs, and every
-  page read out of a container's data set is checked against its checksum where its header has one, a mismatch the
-  backup's named error (owner, 2026-12-01; spec 097's review section).
+  page read out of a container's data set is checked against its checksum where its header has one, a mismatch an
+  unreadable page as a TDE page that does not decrypt -- passed over with a WARNING, refused under `fuzzy :=
+  'error'` (owner, 2026-12-01; spec 097's review section and the review of #699).
 - **Treats pads as sensitive** (E2§7: in 26 of 35 files the pad bodies carried row data of the
   database, in three of them rows on no live page of that file). Pads are skipped by type at index
   time, and their bodies are never read further. The same holds for non-live pages and ghost records,

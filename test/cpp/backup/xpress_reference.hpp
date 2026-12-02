@@ -193,7 +193,9 @@ inline void Decode(const uint8_t *input, size_t input_size, uint8_t *output, siz
 	// The window holds 16 + extra bits it has not consumed, the tail of its loaded words; every bit
 	// it did consume, and every long-length byte, must be in the input. A stream cut short would
 	// otherwise decode the zeros the window was filled with past the end: refused here.
-	const size_t unconsumed_bytes = static_cast<size_t>(16 + extra) / 8;
+	// In whole 16-bit words (review of #702): a word's bits are taken from its high byte first, so a word the window
+	// took one bit of needs both its bytes.
+	const size_t unconsumed_bytes = static_cast<size_t>(16 + extra) / 16 * 2;
 	const size_t consumed_end = window_end - unconsumed_bytes > bytes_end ? window_end - unconsumed_bytes : bytes_end;
 	if (consumed_end > input_size) {
 		Fail("the input ends before the bits the output needs", pos, produced);

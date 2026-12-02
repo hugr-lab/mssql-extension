@@ -802,7 +802,7 @@ compared by their digests. A created table, or one to reload (see `schema_change
 inserts. A column whose type changed takes the older rows' values through DuckDB's cast, not the
 server's conversion; a value the cast refuses is NULL, with a `WARNING` in `duckdb_logs`.
 
-The pages are read on DuckDB's threads, a unit of 64 at a time per task, as a scan reads them, and
+The pages are read on DuckDB's threads, a unit of pages at a time per task, as a scan cuts them, and
 each unit's changes are returned as it is done. A row that moved to another page (a page split, a
 shrink, an index rebuild moves every row) cannot be paired on its page: it is kept by its place and
 digests -- about a hundred bytes and its key, not the row -- in partitions by `_mssql_rid` that DuckDB
@@ -830,8 +830,14 @@ the same MS_XPRESS backup takes 1.0 s by resync against 0.2 s by the walk, which
 `strict_layout` walks the chain from its start or from an entry of its seek index instead, so a table deep in the
 file reads every byte before it. Both read the same rows. Under `strict_layout` every page read through such a
 container is also checked against its checksum, where its header says it has one (`PAGE_VERIFY CHECKSUM`, the
-default): a page that does not verify is the backup's error, which names it, and nothing is read in its place. The
-check costs nothing measurable (a 10M-row table: 0.208 s against 0.209 s). A plain backup's pages are read as the
+default; the GAM and DCM pages the open ranks a pass by are read before it and are not): a page that does not verify
+is not read, as a TDE page that does not decrypt is not -- its rows, or a value stored off row on it (NULL), with one
+WARNING a scan and the table's other pages read; `fuzzy := 'error'` refuses the read instead, naming the page. A page
+of the catalog the open needs fails the open, named. The check costs nothing measurable (a 10M-row table: 0.208 s
+against 0.209 s). An importer that must not lose rows sets `fuzzy := 'error'` with it: by default a damaged page's rows
+are passed over with the WARNING. The checksum is the page's own (an XOR of its words), so it does not catch every
+damage of a compressed block: a flipped literal that matches copy twice into the same alignment cancels out (1 of 80
+single-bit flips of a sample, review of #702). A plain backup's pages are read as the
 default reads them: they are the server's own copy, and `strict_layout` changes nothing else for such a backup. Where
 it is set:
 

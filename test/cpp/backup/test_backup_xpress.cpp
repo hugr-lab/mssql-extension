@@ -11,6 +11,7 @@
 // the declared size, and a stream cut short (its zeros decoded as bits). The real blocks are
 // checked on the samples: the MS_XPRESS probe decodes byte-for-byte as the Python prototype does.
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <string>
@@ -194,7 +195,9 @@ Block Build(const Code &code, const std::vector<Item> &items) {
 									   static_cast<int>(offset_bits)});
 			}
 			for (size_t i = 0; i < it.length; i++) {
-				b.expected.push_back(b.expected[b.expected.size() - it.distance]);
+				// A match before the output's start (a refusal's input): its bytes are never compared.
+				b.expected.push_back(it.distance <= b.expected.size() ? b.expected[b.expected.size() - it.distance]
+																	  : 0);
 			}
 		}
 		const bool more = n + 1 < items.size();
@@ -277,6 +280,46 @@ int main() {
 		auto b = Build(code, items);
 		Check(b.expected.size() > 3 * 65536 && Decode(b.stream, b.expected.size()) == b.expected,
 			  "five chunks, offsets of 1..15 bits across chunks, a 32-bit long length, no padding at the end");
+		// Spec 097 D8: a prefix of any length is the output's first bytes, a match running past it cut there.
+		bool prefixes = true;
+		for (size_t prefix : {size_t(1), size_t(40), size_t(1001), size_t(1003), size_t(65536), size_t(65537),
+							  size_t(200000), b.expected.size()}) {
+			Bytes out(prefix);
+			XpressHuffmanDecodePrefix(b.stream.data(), b.stream.size(), out.data(), prefix);
+			prefixes = prefixes && std::equal(out.begin(), out.end(), b.expected.begin());
+		}
+		Check(prefixes,
+			  "XpressHuffmanDecodePrefix: prefixes of 1 .. the whole output, inside a match and across "
+			  "chunks, are the output's first bytes");
+	}
+	{
+		// Review of #702 (CodeRabbit): 260 zero bytes but byte 32 0x10 -- a table whose codes need more bits than the
+		// stream holds. The whole decode refuses it; the prefix decoder took 40 bytes out of the zero-filled lookahead.
+		Bytes s(260, 0);
+		s[32] = 0x10;
+		Bytes head(40);
+		const std::string whole = ErrorOf([&]() { Decode(s, 64); });
+		const std::string prefix =
+			ErrorOf([&]() { XpressHuffmanDecodePrefix(s.data(), s.size(), head.data(), head.size()); });
+		Check(!whole.empty() && !prefix.empty(),
+			  "a stream cut short: refused whole and as a 40-byte prefix (" + prefix + ")");
+	}
+	{
+		// Review of #702 (CodeRabbit): 'a' and 'b' the only symbols, a bit each, and the stream one byte past its
+		// table. The first bit is taken from the high byte of the word at 256-257, which the input does not hold:
+		// refused, whole and as a prefix; with that byte the same bit decodes 'a'.
+		Bytes s(257, 0);
+		s[48] = 0x10;  // 'a' (97): the high nibble of byte 48, a 1-bit code
+		s[49] = 0x01;  // 'b' (98): the low nibble of byte 49
+		Bytes one(1);
+		const std::string whole = ErrorOf([&]() { Decode(s, 1); });
+		const std::string prefix = ErrorOf([&]() { XpressHuffmanDecodePrefix(s.data(), s.size(), one.data(), 1); });
+		s.push_back(0);
+		Bytes held(1);
+		XpressHuffmanDecodePrefix(s.data(), s.size(), held.data(), 1);
+		Check(!whole.empty() && !prefix.empty() && Decode(s, 1) == Bytes{'a'} && held[0] == 'a',
+			  "a bit from a word's missing high byte: refused whole and as a prefix (" + prefix +
+				  "); with the byte, 'a'");
 	}
 	{
 		std::vector<Item> items = {{'x', 0, 0}, {0, 5, 4}};

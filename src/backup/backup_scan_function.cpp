@@ -337,9 +337,11 @@ virtual_column_map_t VirtualColumns(ClientContext &, optional_ptr<FunctionData> 
 //! The pages of a unit (§ Scan): what a task claims at once, and what one batch index covers. Cut from
 //! the IAM chain's list, so a unit's pages may include some with no row of the table (not live, an IAM
 //! page, an upper index level), skipped as the unit is read. A chunk holds one unit's rows, so where the
-//! catalog's rows per page are too few for 64 pages to fill a vector (wide rows: one a page), a unit is
-//! cut longer, up to MAX_UNIT_PAGES (review: 64-row chunks otherwise).
-constexpr size_t UNIT_PAGES = 64;
+//! catalog's rows per page are too few for UNIT_PAGES pages to fill a vector (wide rows: one a page), a unit is
+//! cut longer, up to MAX_UNIT_PAGES (review: 64-row chunks otherwise). 256 pages, 32 extents: spec 097 D8's piece,
+//! read block after block through a container with one search (measured, t10m MS_XPRESS on 8 threads: 1.06 s at 64
+//! pages, 0.22 s at 256 with the chain's next block and the search's prefix decode).
+constexpr size_t UNIT_PAGES = 256;
 constexpr size_t MAX_UNIT_PAGES = 2048;
 
 // What every task shares: the projection (built at init, then only read), and where the next unit is
@@ -402,6 +404,10 @@ struct ScanLocalState : public LocalTableFunctionState {
 	size_t end_page = 0;
 	Page page;
 	bool have_page = false;
+	//! Spec 097 D8: the extent of the page being read, read once (PageStore::LoadExtent): its other pages come
+	//! from it, with no read and, in a container, no second decode of its block (64 KB a task).
+	ExtentCopy extent;
+	bool have_extent = false;
 	uint16_t next_slot = 0;
 	//! The stager's PendingValues as of its last appended row: a row prepared and then left for the next
 	//! chunk (no reservation) is not one the WARNING may name (review of #591).
@@ -640,18 +646,30 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	return std::move(local);
 }
 
-// How many pages a unit of `cursor` takes: UNIT_PAGES, or more where its partition's rows per page
-// (the catalog's rows over the pages its IAM chain lists) would leave 64 pages short of a vector.
-size_t UnitPagesOf(const PartitionCursor &cursor) {
+// How many pages a unit of `cursor` takes: UNIT_PAGES (spec 097 D8's piece), shorter -- an extent at least -- where
+// the partition has too few pages to give each of the scan's `threads` tasks one (a table of few in-row pages whose
+// values lie off row is mostly its values' work: read by one task it was 2.4x slower, measured); more where its rows
+// per page (the catalog's rows over the pages its IAM chain lists) would leave a unit short of a vector.
+size_t UnitPagesOf(const PartitionCursor &cursor, idx_t threads) {
 	const int64_t rows = cursor.partition->rows;
 	const size_t pages = cursor.pages->size();
-	if (rows <= 0 || pages == 0) {
-		return UNIT_PAGES;	// unknown or empty: nothing to size by
+	uint64_t base = UNIT_PAGES;
+	uint64_t share_pages = UINT64_MAX;	// a task's share, whole extents: no unit larger, so no task is left idle
+	if (pages > 0 && threads > 1) {
+		const uint64_t share = (pages + threads - 1) / threads;
+		const uint64_t extents = (share + PAGES_PER_EXTENT - 1) / PAGES_PER_EXTENT;
+		share_pages = std::max<uint64_t>(1, extents) * PAGES_PER_EXTENT;
+		base = std::min<uint64_t>(UNIT_PAGES, share_pages);
 	}
-	// ceil(vector * pages / rows) pages hold about a vector's rows.
+	if (rows <= 0 || pages == 0) {
+		return static_cast<size_t>(base);  // unknown or empty: nothing more to size by
+	}
+	// ceil(vector * pages / rows) pages hold about a vector's rows -- at most a task's share (review of #702: 200 pages
+	// of 1000 rows on two tasks wanted 410, one unit the whole partition, a task idle).
 	const uint64_t want = (static_cast<uint64_t>(STANDARD_VECTOR_SIZE) * pages + static_cast<uint64_t>(rows) - 1) /
 						  static_cast<uint64_t>(rows);
-	return static_cast<size_t>(std::max<uint64_t>(UNIT_PAGES, std::min<uint64_t>(MAX_UNIT_PAGES, want)));
+	return static_cast<size_t>(
+		std::max<uint64_t>(base, std::min<uint64_t>(std::min<uint64_t>(MAX_UNIT_PAGES, want), share_pages)));
 }
 
 // The next unit into `local`; false when every partition is cut. Cut under the claim lock, in
@@ -673,7 +691,7 @@ bool ClaimUnit(const ScanBindData &data, ScanGlobalState &global, ScanLocalState
 		const CatalogPartition &p = data.entry->partitions[global.next_partition++];
 		global.cutting = std::make_shared<const PartitionCursor>(BuildPartition(data, p));
 		global.cut_page = 0;
-		global.unit_pages = UnitPagesOf(*global.cutting);
+		global.unit_pages = UnitPagesOf(*global.cutting, global.max_threads);
 	}
 	local.cursor = global.cutting;
 	local.batch = global.next_batch++;
@@ -823,7 +841,21 @@ bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &
 		const PagePointer at = (*local.cursor->pages)[local.next_page++];
 		try {
 			try {
-				if (!ReadUnitDataPage(store, *local.cursor->unit, at, data.schema + "." + data.table, local.page)) {
+				const std::string table = data.schema + "." + data.table;
+				const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+				if (!local.have_extent || local.extent.file != at.file || local.extent.first != first) {
+					local.have_extent = false;
+					try {
+						if (!store.LoadExtent(at.file, at.page, local.extent)) {
+							continue;  // not live: in one of the unit's extents, not in use
+						}
+					} catch (FormatError &e) {
+						e.AddContext(" (reading " + table + ")");
+						throw;
+					}
+					local.have_extent = true;
+				}
+				if (!ReadUnitDataPageIn(store, local.extent, *local.cursor->unit, at, table, local.page)) {
 					continue;
 				}
 			} catch (ZeroCopyError &e) {

@@ -949,10 +949,39 @@ int main() {
 		Check(rest,
 			  "page checksums under strict_layout: every page that verifies, and pages 11 (no checksum) and 12 "
 			  "(torn-page bits), read through the container");
-		const std::string refused = ErrorOf([&]() { checked.ReadPage(1, 17, out, true); });
-		Check(refused.find("page 1:17 does not verify against its checksum") != std::string::npos &&
-				  refused.find("checksums.bak") != std::string::npos,
-			  "page checksums under strict_layout: the damaged page 1:17 refused by name (" + refused + ")");
+		std::string refused;
+		bool unreadable = false;
+		try {
+			checked.ReadPage(1, 17, out, true);
+		} catch (PageVerifyError &e) {
+			// An unreadable page (owner, 2026-12-01; review of #699): passed over with a WARNING as a TDE page that
+			// does not decrypt is, refused under fuzzy := 'error' -- PageStore makes it an UnreadablePageError.
+			refused = e.what();
+			unreadable = e.file == 1 && e.page == 17;
+		} catch (FormatError &e) {
+			refused = e.what();
+		}
+		Check(
+			unreadable && refused.find("page 1:17 does not verify against its checksum") != std::string::npos &&
+				refused.find("checksums.bak") != std::string::npos,
+			"page checksums under strict_layout: the damaged page 1:17 an unreadable page, by name (" + refused + ")");
+		// The scan's read (spec 097 D8, PageIndex::ReadExtent): the extent's units checked alike -- page 17 kept as
+		// unreadable for its own read, the extent's seven other pages read (review of #699).
+		ExtentCopy extent;
+		const bool read = checked.ReadExtent(1, 17, extent, true);
+		bool others = read && extent.copied;
+		for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+			if (k != 1) {
+				others = others && extent.failed[k].empty() &&
+						 extent.units[k * 8192 + 200] == static_cast<uint8_t>(200 * 7 + 16 + k - 8);
+			}
+		}
+		Check(others && extent.unreadable[1] &&
+				  extent.failed[1].find("page 1:17 does not verify against its checksum") != std::string::npos,
+			  "page checksums under strict_layout, an extent read once: page 1:17 unreadable, its seven others read");
+		ExtentCopy unchecked_extent;
+		Check(unchecked.ReadExtent(1, 17, unchecked_extent, true) && unchecked_extent.failed[1].empty(),
+			  "page checksums, unchecked, an extent read once: page 1:17 read as it is");
 		Check(unchecked.ReadPage(1, 17, out, true) && out[200] == static_cast<uint8_t>((200 * 7 + 9) ^ 0xFF),
 			  "page checksums, unchecked (the default): the damaged page read as it is");
 		FamilyStream plain;

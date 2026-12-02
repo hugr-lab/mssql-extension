@@ -68,6 +68,11 @@ public:
 	virtual bool GroupPositions() const {
 		return false;
 	}
+	//! How far past where it lands a probe may settle before the group it returns (a container's resync takes the
+	//! fourth of four chained headers: up to four blocks); 0 where a probe reads the group it lands on.
+	virtual uint64_t ProbeReach() const {
+		return 0;
+	}
 	virtual const std::string &Name() const = 0;
 	//! The file bytes its reads have asked for, for the counters and the tests.
 	uint64_t BytesRead() const {
@@ -117,8 +122,11 @@ public:
 	//! The pass whose blocks start at physical `begin` (a block's header) and end before `end`;
 	//! `chain_end` bounds the headers a resync may read.
 	//! `keys` (spec 087): an encrypted container's content keys.
+	//! `prefix_decoder` (spec 097 D8): a block's first bytes only, for GroupOf to read a block's extent from its first
+	//! page's header without decoding the block whole; empty: the whole block.
 	ContainerPassMedium(const RandomAccess &file, uint64_t begin, uint64_t end, uint64_t chain_end,
-						BlockDecoder decoder, ContainerKeys keys = ContainerKeys());
+						BlockDecoder decoder, ContainerKeys keys = ContainerKeys(),
+						BlockDecoder prefix_decoder = BlockDecoder());
 	uint64_t Begin() const override {
 		return begin_;
 	}
@@ -128,11 +136,19 @@ public:
 	bool Probe(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const override;
 	void Window(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const override;
 	uint64_t WindowSpan() const override;
+	uint64_t ProbeReach() const override;
 	const std::string &Name() const override {
 		return file_.Name();
 	}
 	//! The 64 KB group of the block whose header is at `position`, decoded into `out`.
-	void DecodeGroup(uint64_t position, std::vector<uint8_t> &out) const;
+	//! `next`, when given: where the chain's next block's header is (this block's header and payload past
+	//! `position`), for a reader that walks the pass block after block (spec 097 D8).
+	void DecodeGroup(uint64_t position, std::vector<uint8_t> &out, uint64_t *next = nullptr) const;
+	//! DecodeGroup of a block expected to hold extent `want` (spec 097 D8, the chain's next block): false, its 64 KB
+	//! not decoded, when its first page's header names another extent (a stored block's at once, a compressed one's
+	//! through the prefix decoder); one that tells nothing is decoded and its caller checks the group.
+	bool DecodeGroupNaming(uint64_t position, const ExtentId &want, std::vector<uint8_t> &out,
+						   uint64_t *next = nullptr) const;
 	//! The most bytes a block takes: a window reads its last block whole, so it reads up to this past its limit.
 	static constexpr uint64_t MAX_BLOCK_BYTES = 28 + 65536;
 	//! The bytes the pass's first block takes, its header's (spec 097 D4: how far a head of so many groups runs);
@@ -141,6 +157,8 @@ public:
 
 private:
 	bool ProbeChecked(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const;
+	//! DecodeGroup's body; with `want`, DecodeGroupNaming's early refusal.
+	bool Decode(uint64_t position, const ExtentId *want, std::vector<uint8_t> &out, uint64_t *next) const;
 	void WindowChecked(uint64_t from, uint64_t limit, uint64_t max_groups, std::vector<PassSample> &out) const;
 	struct Block {
 		uint8_t kind = 0;
@@ -157,6 +175,13 @@ private:
 	//! `block`'s payload `data` as plaintext: decrypted into `scratch` when it is encrypted.
 	const uint8_t *Plaintext(const Block &block, const uint8_t *data, uint64_t position,
 							 std::vector<uint8_t> &scratch) const;
+	//! The first `count` bytes of it so (`count` a whole number of cipher blocks, or the payload's length): CBC
+	//! decrypts a prefix from the prefix alone.
+	const uint8_t *PlaintextPrefix(const Block &block, const uint8_t *data, size_t count, uint64_t position,
+								   std::vector<uint8_t> &scratch) const;
+	//! How many payload bytes tell a block's extent (FirstUnitNames, after the prefix decoder for a compressed one):
+	//! 48 of a stored block, up to 1 KB of a compressed one's stream (its Huffman table and 40 bytes' codes).
+	static size_t PrefixInput(const Block &block);
 	//! The header at `at` of the bytes `bytes` (file offset `base`) if it is a plausible block
 	//! header whose payload ends inside the chain.
 	bool Plausible(const uint8_t *bytes, uint64_t base, uint64_t at, Block &block) const;
@@ -174,6 +199,7 @@ private:
 	uint64_t end_;
 	uint64_t chain_end_;
 	BlockDecoder decoder_;
+	BlockDecoder prefix_decoder_;
 	ContainerKeys keys_;
 };
 
@@ -200,6 +226,12 @@ public:
 	const PassMedium &Medium() const {
 		return *medium_;
 	}
+	//! Spec 097 D8 (review of #702): a group read by a path that is not this search's (the chain's next block,
+	//! PageIndex::ReadNextBlock) kept as a sample, as a probe's is: OrderBroken when it does not fit the samples'
+	//! order (a planted chain followed, an extent carried twice), and the caller maps the pass by its headers.
+	void Place(const PassSample &sample) {
+		Keep(sample);
+	}
 	//! Spec 097 D4: the pass's head, its first `span` positions (a container's bytes) and at most `max_groups` of its
 	//! groups, read as one window and its groups kept as samples -- what an open's catalog pages lie in (the low
 	//! extents), so they are found with no probe, as the chain walked from its start found them. OrderBroken as a
@@ -224,6 +256,12 @@ private:
 		bool window_rest = false;  // a probe settled past the interval: what is left is read at once
 		bool galloping = false;
 		uint64_t step = 1;
+		//! Spec 097 task 4: the extents of the groups that bound the interval (`lo` just below `from`, `hi` at `to`),
+		//! file 0 when none is known, for the interpolated probe of a container's bytes (ProbeOnce).
+		ExtentId lo = {0, 0};
+		ExtentId hi = {0, 0};
+		bool bisect_next = false;	// the last interpolated probe left more than half: the next one bisects
+		bool after_window = false;	// the last step read ahead of `from` (ReadAhead): the next one probes
 	};
 	//! The group `extent` would be in were the groups past `below` its extents' (one read): true when it
 	//! is; else the interval narrowed where the read allows.
@@ -232,13 +270,34 @@ private:
 	bool ReadWindow(const ExtentId &extent, const Search &search, uint64_t &position);
 	//! One probe of the interval: true when it found `extent`; else the interval narrowed.
 	bool ProbeOnce(const ExtentId &extent, Search &search, uint64_t &position);
+	//! Where ProbeOnce probes a container's bytes for `extent`: as far into the interval as `extent` lies between the
+	//! groups that bound it, less the medium's ProbeReach (spec 097 task 4: a bisection of a 161 MB file took 9
+	//! probes in a row, each a GET over R2), else its middle -- the middle again after an interpolated probe that
+	//! left more than half, so a pass whose groups do not compress alike costs at most twice the bisection's probes.
+	//! `interpolated` says which.
+	uint64_t ProbeAt(const ExtentId &extent, const Search &search, bool &interpolated) const;
+	//! Where `extent` lies past `from` were the extents between the groups bounding the interval stored alike
+	//! (`estimate`, in bytes), and the interval's bytes per extent (`per_extent`); false where the search cannot say
+	//! (no bounding groups of its file, or a medium whose positions are groups, or a gallop).
+	bool Interpolate(const ExtentId &extent, const Search &search, double &estimate, double &per_extent) const;
+	//! Spec 097 task 4: the groups from `from` to `limit` read at once, every one kept (the last with its own end:
+	//! `limit` may lie inside a block): true when one is `extent`. For an extent expected within half a window of
+	//! `from`, where a probe would settle past it.
+	bool ReadAhead(const ExtentId &extent, const Search &search, uint64_t limit, uint64_t &position);
+	//! Spec 097 task 4: the pass's last groups kept as samples, once, when a search of a container's bytes finds no
+	//! group above its extent (the pass's end then bounds it, an extent the interpolation has none for). Read where
+	//! the pass ends: its last window, the tail an open has usually fetched. A tail out of order keeps nothing.
+	void PrimeTail();
+	//! The search's interval and bounding extents for `extent` from the samples, narrower than `search`'s where
+	//! another thread's reads have narrowed it; true with its position when a sample is it. The lock is held.
+	bool NarrowLocked(const ExtentId &extent, Search &search, uint64_t &position) const;
 	bool KnownEmpty(uint64_t position);
 	void CountRead();
 	//! The narrowest [from, to) the samples leave for `extent`, or true with its position when a
 	//! sample is it. `below`, when given, is the nearest sample below `extent` (position UINT64_MAX
 	//! when none).
-	bool Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, uint64_t &position,
-				PassSample *below = nullptr) const;
+	bool Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, uint64_t &position, PassSample *below = nullptr,
+				PassSample *above = nullptr) const;
 	//! Keeps `sample` (up to MAX_SAMPLES), checking it against its neighbours: OrderBroken when the
 	//! extents do not ascend with the positions.
 	void Keep(const PassSample &sample);
@@ -259,6 +318,8 @@ private:
 	std::map<ExtentId, uint64_t> by_extent_;
 	std::map<uint64_t, uint64_t> empty_;  // start -> end of spans known to name no extent
 	uint64_t reads_ = 0;
+	std::mutex tail_lock_;	  // PrimeTail: one thread reads the tail, the others wait for it
+	bool tail_done_ = false;  // read (or found to hold nothing to keep); not after a read that threw
 };
 
 }  // namespace backup

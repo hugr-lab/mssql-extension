@@ -437,6 +437,9 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 //! than `unit` is a FormatError naming `table`, as is a page the store refuses.
 bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const PagePointer &at, const std::string &table,
 					  Page &out);
+//! ReadUnitDataPage of page `at` from `extent`, the copy of its extent read once (PageStore::LoadExtent, spec 097 D8).
+bool ReadUnitDataPageIn(const PageStore &store, const ExtentCopy &extent, const SysAllocUnit &unit,
+						const PagePointer &at, const std::string &table, Page &out);
 //! The records of types 0 and 1 of `page` through `layout`, each handed to `row` (ForEachRowsetRow's
 //! rules for one page: freed slots, ghosts, stubs and index records skipped; two slots at one record
 //! and a layout past MAX_SYSTEM_TABLE_COLUMNS refused).

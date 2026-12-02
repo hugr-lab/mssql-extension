@@ -26,12 +26,15 @@ BASE = os.environ["MSSQL_BENCH_BACKUP_BASE"].rstrip("/")
 SETUP = os.environ.get("MSSQL_BENCH_SETUP_SQL")
 DUCKDB = os.environ.get("DUCKDB_BIN", "build/release/duckdb")
 WORK = tempfile.mkdtemp(prefix="bench_backup_layout_")
+RUN_NUMBER = [0]
 
 
 def one(name, mode):
     path = f"{BASE}/{name}.bak"
-    gets_csv = f"{WORK}/http.csv"
-    open_csv = f"{WORK}/open_gets.csv"
+    # Each run its own CSVs, so a run whose COPY failed never reads the run before's (review of #699).
+    RUN_NUMBER[0] += 1
+    gets_csv = f"{WORK}/http_{RUN_NUMBER[0]}.csv"
+    open_csv = f"{WORK}/open_gets_{RUN_NUMBER[0]}.csv"
     q = (f"SELECT count(*), sum(a), sum(length(b)), max(c), sum(d) FROM mssql_backup_scan('{path}', 'dbo', '{TABLE}', "
          f"fuzzy := 'ignore')")
     strict = "true" if mode == "walk" else "false"
@@ -54,6 +57,8 @@ def one(name, mode):
     if len(times) < 2 or not res:
         err = [l for l in out.splitlines() if "Error" in l]
         return None, (err[:1] or ["?"])[0].replace(BASE, "<base>")[:120]
+    if not (os.path.exists(gets_csv) and os.path.exists(open_csv)):
+        return None, "the HTTP log was not written (a COPY failed)"
     rows = list(csv.DictReader(open(gets_csv)))
     events, total = [], 0
     for r in rows:
