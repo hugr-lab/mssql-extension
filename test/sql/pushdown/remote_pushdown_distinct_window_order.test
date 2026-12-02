@@ -6,9 +6,11 @@
 #   MSSQL_TESTDB_DSN - Connection string to test database
 #
 # Under DISTINCT an ORDER BY key must be a select-list item, and the server does not take a window function written
-# again for one (145, whatever is inside it): the pushed statement repeated it. A computed key under DISTINCT is now
-# the result column's alias. Found by #633's property tests (qdiff); the answers are DuckDB's over the same rows, and
-# the statements' with remote_pushdown false.
+# again for one (145, whatever is inside it): the pushed statement repeated it. A window key under DISTINCT is now
+# the result column's alias; another computed key (an aggregate) keeps its expression, which the server matches
+# (review of #718: an alias could be ambiguous under the database's collation). v is NOT NULL so that every shape here
+# is pushed whole: a nullable key's NULL placement under DISTINCT is DuckDB's. Found by #633's property tests (qdiff);
+# the answers are DuckDB's over the same rows, and the statements' with remote_pushdown false.
 
 require mssql
 
@@ -21,7 +23,7 @@ statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS rpdws (TYPE mssql, remote_pushdown false);
 
 statement ok
-SELECT mssql_exec('rpdw', 'DROP TABLE IF EXISTS dbo.rpdw_t; CREATE TABLE dbo.rpdw_t (k int NOT NULL PRIMARY KEY, v int);
+SELECT mssql_exec('rpdw', 'DROP TABLE IF EXISTS dbo.rpdw_t; CREATE TABLE dbo.rpdw_t (k int NOT NULL PRIMARY KEY, v int NOT NULL);
 	INSERT INTO dbo.rpdw_t VALUES (1, 10), (2, 10), (3, 20)');
 
 foreach db rpdw rpdws
@@ -44,20 +46,35 @@ SELECT DISTINCT v, sum(k) OVER (PARTITION BY v) AS s FROM {db}.dbo.rpdw_t ORDER 
 10	3
 20	3
 
-# A computed key that is no window function, named the same way.
+# An aggregate key: its expression, as before.
 query I
-SELECT DISTINCT v + 1 AS w FROM {db}.dbo.rpdw_t ORDER BY w DESC;
+SELECT DISTINCT count(*) AS c FROM {db}.dbo.rpdw_t GROUP BY v ORDER BY c;
 ----
-21
-11
+1
+2
 
 endloop
 
-# The statement pushed whole, its ORDER BY the alias.
+# Each statement pushed whole: a window key by its alias, an aggregate key by its expression.
 query II
 EXPLAIN SELECT DISTINCT dense_rank() OVER (ORDER BY v) AS c0 FROM rpdw.dbo.rpdw_t ORDER BY 1;
 ----
-physical_plan	<REGEX>:.*ORDER BY \[c0\].*
+physical_plan	<REGEX>:.*ORDER BY \[c0\] ASC.*
+
+query II
+EXPLAIN SELECT DISTINCT row_number() OVER (PARTITION BY v ORDER BY k) AS c0 FROM rpdw.dbo.rpdw_t ORDER BY c0 DESC;
+----
+physical_plan	<REGEX>:.*ORDER BY \[c0\] DESC.*
+
+query II
+EXPLAIN SELECT DISTINCT v, sum(k) OVER (PARTITION BY v) AS s FROM rpdw.dbo.rpdw_t ORDER BY s DESC, v;
+----
+physical_plan	<REGEX>:.*ORDER BY \[s\] DESC, .*
+
+query II
+EXPLAIN SELECT DISTINCT count(*) AS c FROM rpdw.dbo.rpdw_t GROUP BY v ORDER BY c;
+----
+physical_plan	<REGEX>:.*ORDER BY COUNT_BIG\(\*\) ASC.*
 
 statement ok
 SELECT mssql_exec('rpdw', 'DROP TABLE dbo.rpdw_t');

@@ -93,6 +93,9 @@ struct Operand {
 	bool orderable = false;
 	//! Never NULL (COUNT): no NULL placement to emulate when ordered.
 	bool not_null = false;
+	//! A window function's value (WriteWindow): under DISTINCT an ORDER BY names it by its alias, since the server
+	//! does not take it written again for its select-list item (145, #710).
+	bool window = false;
 	//! The DuckDB type of the value as a result column, when the writer knows
 	//! it (an aggregate); INVALID leaves it to the server's describe.
 	LogicalType result_type;

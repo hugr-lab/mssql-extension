@@ -211,7 +211,11 @@ bool NodeWriter::WriteWindow(const WindowExpression &window, Operand &out) {
 	}
 	const auto type = window.GetExpressionType();
 	if (type == ExpressionType::WINDOW_AGGREGATE) {
-		return WriteWindowAggregate(window, over, out);
+		if (!WriteWindowAggregate(window, over, out)) {
+			return false;
+		}
+		out.window = true;
+		return true;
 	}
 	// The functions below need an ORDER BY there (4112) and take no frame
 	// (10752) -- but FIRST_VALUE / LAST_VALUE, which take one.
@@ -220,20 +224,25 @@ bool NodeWriter::WriteWindow(const WindowExpression &window, Operand &out) {
 		return Veto("window " + window.ToString());
 	}
 	out = Operand();
+	bool written;
 	switch (type) {
 	case ExpressionType::WINDOW_ROW_NUMBER:
 	case ExpressionType::WINDOW_RANK:
 	case ExpressionType::WINDOW_RANK_DENSE:
 	case ExpressionType::WINDOW_NTILE:
-		return WriteRankingWindow(window, over, out);
+		written = WriteRankingWindow(window, over, out);
+		break;
 	case ExpressionType::WINDOW_LAG:
 	case ExpressionType::WINDOW_LEAD:
 	case ExpressionType::WINDOW_FIRST_VALUE:
 	case ExpressionType::WINDOW_LAST_VALUE:
-		return WriteValueWindow(window, over, out);
+		written = WriteValueWindow(window, over, out);
+		break;
 	default:
 		return Veto("window " + window.ToString());
 	}
+	out.window = written;
+	return written;
 }
 
 //! One bound of a frame. `rows`: set when the bound is a ROWS one.
