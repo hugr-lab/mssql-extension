@@ -265,14 +265,14 @@ SELECT schema_name, view_name, definition FROM mssql_backup_views('/backups/sale
 | `parent_object_id` | `INTEGER` | an internal table's parent (a queue, the table of an XML index), else NULL |
 | `shape` | `VARCHAR` | `heap`, `clustered` or `columnstore` |
 | `compression` | `VARCHAR` | `none`, `row`, `page`, `columnstore`, `columnstore_archive` (`level n` for a level the reader does not name); `mixed` when partitions differ |
-| `partition_count`, `row_count` | `INTEGER`, `BIGINT` | the row count the catalog keeps (`sys.partitions.rows`); NULL when a partition's count is negative (an upgraded database can hold one until `DBCC UPDATEUSAGE`). For a clustered columnstore it includes the delta stores the tuple mover has not dropped yet, as SQL Server 2022 counts them (2025 does not); exact once columnstores are read |
+| `partition_count`, `row_count` | `INTEGER`, `BIGINT` | the row count the catalog keeps (`sys.partitions.rows`); NULL when a partition's count is negative (an upgraded database can hold one until `DBCC UPDATEUSAGE`). For a clustered columnstore it is its rowgroups' rows: the compressed rowgroups' less the rows their delete bitmaps delete, and the open and closed delta stores' (not the tombstones a REORGANIZE leaves until the tuple mover drops them, which `sys.partitions.rows` counts on SQL Server 2022) |
 | `created`, `modified` | `TIMESTAMP` | `sys.tables.create_date` / `modify_date` |
-| `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (a clustered columnstore, for now; ROW and PAGE compression are read) |
+| `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (ROW and PAGE compression and clustered columnstores are read) |
 | `fuzzy_status`, `open_transactions`, `stale_transactions` | `VARCHAR`, `INTEGER`, `INTEGER` | `consistent`, `stale`, `dirty` or `stale+dirty` (see [A backup taken under writes](#a-backup-taken-under-writes)); the transactions whose open changes the table's page copies hold, and those whose finished changes they lack |
 | `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, a `FLOAT[n]` for a `vector(n)`, or for now `BLOB`, its stored bytes, for `xml`, which a later release converts, and for a user CLR type), `decodable` (false only for a column the scan cannot read: a computed one not persisted, and a sparse table's column set, `COLUMN_SET FOR ALL_SPARSE_COLUMNS`, whose sparse columns are read one by one), `reason` (why a column is not converted or not readable) |
 | `allocation_units` | `LIST(STRUCT(…))` | the table's allocation units: `au_id`, `type` (`IN_ROW_DATA`, `LOB_DATA`, `ROW_OVERFLOW_DATA`), `rowset_id`, `index_id`, `partition_number`, `compression`, `filegroup_id`, `first_page`, `root_page`, `first_iam_page`, `live_pages` (NULL for now) |
 | `partitioning` | `STRUCT(…)` | for a partitioned table (NULL on a filegroup): `function_name`, `scheme_name`, `column_name`, `column_id`, `parameter_type`, `range_right`, `boundaries` (a list of `VARIANT`s in the parameter's type, in boundary order; a NULL boundary is a NULL element), `destinations` (the filegroup of each partition), `next_used`, and `reason` when the reader cannot give it exactly (the boundaries are then NULL, never a partial list; the destinations and `next_used` are still given when only a boundary's value could not be read). The table's rows are read either way |
-| `partitions` | `LIST(STRUCT(…))` | every partition: `partition_number`, `rows`, `compression`, `filegroup` |
+| `partitions` | `LIST(STRUCT(…))` | every partition: `partition_number`, `rows`, `compression`, `filegroup`, and a clustered columnstore's `rowgroups` (each `rowgroup_id`, `state` -- `invisible`, `open`, `closed`, `compressed`, `tombstone` --, `rows`, and `delta_store`, an open, closed or tombstone rowgroup's delta store rowset); empty for any other table |
 
 `mssql_backup_schemas(path)` lists the database's schemas as `sys.schemas` does (the system schemas
 and the roles' included): `schema_id`, `schema_name`, and the `table_count` and `view_count` of the
@@ -294,8 +294,7 @@ The states:
 
 A value stored off row -- `text` / `ntext` / `image`, a MAX type's long value, a value pushed off a
 row past 8,060 bytes -- is read like one in row, so it has no state of its own. The `schema` and
-`table` arguments are matched as stored (a name that is not there lists nothing). A column's state is its own: a table that `mssql_backup_tables` says is not read (a
-columnstore, for now) keeps its columns' states and says so in each
+`table` arguments are matched as stored (a name that is not there lists nothing). A column's state is its own: a table that `mssql_backup_tables` says is not read keeps its columns' states and says so in each
 `reason`, so a query for what will not be read asks for both:
 
 ```sql
@@ -428,9 +427,11 @@ Four virtual columns, which `SELECT *` leaves out:
 A ROW- or PAGE-compressed table, or partition, is read like an uncompressed one: the same values, the
 same `_mssql_rid`; a PAGE page's values are rebuilt from its anchor record and dictionary, so a row reads
 alike on any page, and its changes between two backups (`mssql_backup_table_changes`) are compared by
-value, not by its compressed bytes -- a table rebuilt whole is no change. Refused by name, for now: a
-table with a clustered columnstore index
-(see `mssql_backup_tables.reason`); a column the scan cannot read, when it is named (above); a
+value, not by its compressed bytes -- a table rebuilt whole is no change. A table with a clustered columnstore index
+is read too (its compressed rowgroups column by column, its delta stores as rowstore, its delete bitmaps applied;
+`mssql_backup_table_changes` refuses it by name, for now), and `max_memory` does not bound its scan yet: a task holds
+a rowgroup's projected segments and dictionaries while it reads the rowgroup. Refused by name: a column the scan
+cannot read, when it is named (above); a
 value stored off row that cannot fit in half of `max_memory` even with nothing else of the scan
 held, or in DuckDB's memory (named by its row's `_mssql_rid`, its page and slot, and its columns and
 sizes), or whose stored pieces do not form its tree. A backup taken under writes is read as its data pages hold it, which may differ

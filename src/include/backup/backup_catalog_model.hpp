@@ -148,6 +148,19 @@ struct CatalogColumn {
 	ModuleDefinition definition;
 };
 
+//! A clustered columnstore's rowgroup (spec 088: syscsrowgroups, columnstore/cs_catalog).
+struct CatalogRowgroup {
+	static constexpr size_t NO_LAYOUT = static_cast<size_t>(-1);
+	int32_t id = 0;
+	uint8_t state = 0;		   // status & 0xFF: 0 invisible, 1 open, 2 closed, 3 compressed, 4 tombstone
+	int64_t rows = 0;		   // a compressed one's rows, its delta store's rcrows for one that has one
+	uint64_t delta_store = 0;  // ds_hobtid: an OPEN / CLOSED / TOMBSTONE one's delta store rowset, 0 none
+	//! An OPEN / CLOSED one's delta store layout (spec 088 task 6), an index into CatalogTable::layouts, checked as a
+	//! partition's is (declared types, unpadded columns, added columns' defaults); NO_LAYOUT for any other, and for
+	//! one whose layout failed its checks (the table's reason says why).
+	size_t layout = NO_LAYOUT;
+};
+
 struct CatalogPartition {
 	uint64_t rowset_id = 0;
 	int32_t partition_number = 0;
@@ -161,8 +174,12 @@ struct CatalogPartition {
 	int16_t filegroup_id = 0;  // its in-row unit's (= the scheme's destination, E7)
 	std::string filegroup;	   // its name (sysclsobjs class 31), "" when not listed
 	//! Its layout, an index into CatalogTable::layouts (CatalogTable::Layout); only when the table is
-	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH).
+	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH). A clustered
+	//! columnstore's partition has none (its rowset is no rowstore: CatalogTable::Layout refuses it), its delta
+	//! stores theirs (CatalogRowgroup::layout).
 	size_t layout = 0;
+	//! A clustered columnstore's rowgroups, by id (spec 088); empty for any other table.
+	std::vector<CatalogRowgroup> rowgroups;
 };
 
 //! A partition function's boundary as sysobjvalues holds it: a sql_variant, or NULL (a legal

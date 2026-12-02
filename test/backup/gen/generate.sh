@@ -44,6 +44,13 @@
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
 # committed under test/data/backup/vector);
+# columnstore.sql, clustered columnstore tables (spec 088: OPEN / COMPRESSED / TOMBSTONE rowgroups, a delete bitmap, a
+# dropped column, a (max) column, COLUMNSTORE_ARCHIVE, two partitions, every non-string type under encodings 1 / 2 / 4
+# beside its rows as a heap (cs_enc_*, spec 088 task 3), every string form under encoding 3 (cs_str, cs_str_local,
+# beside cs_str_rows, task 4), encoding 5 (cs_vld beside cs_vld_rows, task 5); the background tuple mover held (trace
+# flag 634); columnstore_full, compressed, with the server's
+# rowgroups, segments and dictionaries from columnstore_golden.sql; 2022 on (GENERATE_SERIES); not run by default;
+# committed under test/data/backup/columnstore);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
 # script reads, held in its first data pass and inside its second (review of #591: tail_window_full, compared
 # with its RESTORE as compare_rows.sh's FUZZY; committed under test/data/backup/tail_window, made by its
@@ -221,6 +228,11 @@ for fixture in ${FIXTURES}; do
 	if [ "${major}" -lt 17 ] && { [ "${fixture}" = vector ] || [ "${fixture}" = json ]; }; then
 		# SQL Server 2025's vector (spec 093 T8d) and json (spec 086 PR 6) types: an older server has none.
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
+		continue
+	fi
+	if [ "${major}" -lt 16 ] && [ "${fixture}" = columnstore ]; then
+		# GENERATE_SERIES is 2022's; the oracle matrix's columnstore sets on 2017 / 2019 are spec 088 task 8's.
+		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no GENERATE_SERIES (2022 on)"
 		continue
 	fi
 	if [ "${fixture}" = encrypted_blocksize ]; then
@@ -405,6 +417,15 @@ for fixture in ${FIXTURES}; do
 		run_sql sparse_changes.sql
 		sets+=("sparse_full|sparse_full.bak" "sparse_diff|sparse_diff.bak")
 		overlays+=("sparse_over|sparse_full|sparse_diff")
+		;;
+	columnstore)
+		# Clustered columnstore tables (spec 088): OPEN / COMPRESSED / TOMBSTONE rowgroups, a delete bitmap, a dropped column, a
+		# (max) column, ARCHIVE, partitions, every non-string type under encodings 1 / 2 / 4 beside its heap; compressed. The server's rowgroups, segments and dictionaries right
+		# after its backup (columnstore_golden.sql, through one -v variable as golden()'s).
+		golden bak_columnstore columnstore_full
+		sql -d bak_columnstore -v OUTPREFIX="${DIR}/columnstore_full" -s '|' -W -i /tmp/gen/columnstore_golden.sql
+		for kind in rowgroups segments dictionaries; do extras+=("columnstore_full.${kind}.txt"); done
+		sets+=("columnstore_full|columnstore_full.bak")
 		;;
 	names)
 		# Names DuckDB holds otherwise (spec 085 PR 4b): a case-sensitive database, spaces, quotes.

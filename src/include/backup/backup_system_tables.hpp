@@ -370,7 +370,9 @@ struct BootstrapTables {
 	//! columnstore: the model takes each partition's rowset with LayoutOf), a physical column syscolpars does not name,
 	//! or more physical columns than a null bit can number.
 	RowsetLayout BaseLayout(int32_t object_id) const;
-	//! The layout of rowset `rowset` of object `object_id` (BaseLayout's, for any rowset of it).
+	//! The layout of rowset `rowset` of object `object_id` (BaseLayout's, for any rowset of it). A columnstore's
+	//! delete bitmap's columns (ownertype 2) and a delta store's (ownertype 3) columns syscolpars does not name -- its
+	//! hidden key (rscolid 0), a TOMBSTONE's column dropped since -- are unnamed: no column of the table.
 	RowsetLayout LayoutOf(int32_t object_id, const SysRowset &rowset) const;
 	//! Every sysrowsets row of object `object_id`, in sysrowsets' order.
 	std::vector<const SysRowset *> RowsetsOf(int32_t object_id) const;
@@ -444,6 +446,11 @@ bool ReadUnitDataPageIn(const PageStore &store, const ExtentCopy &extent, const 
 //! rules for one page: freed slots, ghosts, stubs and index records skipped; two slots at one record
 //! and a layout past MAX_SYSTEM_TABLE_COLUMNS refused).
 void ForEachPageRow(const Page &page, const RowsetLayout &layout, const std::function<void(const SystemRow &)> &row);
+//! The record offsets of `page`'s slots, by slot (0 for a freed one), checked as every reader of a page's records
+//! checks them: the page whole, its slot array within it, no two slots at one record, and -- for FixedVar records
+//! (`cd_records` false; a CD record's end is checked as it is read) -- no record running past the next one's start.
+//! A FormatError naming `what`.
+std::vector<uint16_t> CheckedSlotOffsets(const Page &page, const std::string &what, bool cd_records);
 //! ForEachRowsetRow's rows, kept.
 std::vector<SystemRow> ReadRowsetRows(const PageStore &store, const SysAllocUnit &unit, const RowsetLayout &layout);
 

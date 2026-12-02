@@ -1,0 +1,60 @@
+# name: test/sql/backup/mssql_backup_columnstore.test
+# description: spec 088 task 1 -- a clustered columnstore index's rowgroups listed from its catalog (syscsrowgroups), on test/data/backup/columnstore (2022)
+# group: [backup]
+#
+# The fixture (test/backup/gen/columnstore.sql): cs_basic with a TOMBSTONE (the delta store a REORGANIZE compressed),
+# a COMPRESSED rowgroup and an OPEN delta store; cs_arch COLUMNSTORE_ARCHIVE; cs_part two partitions, each a
+# compressed rowgroup and an open delta store; cs_enc_dense / _few / _wide, every non-string type under encodings
+# 1, 2 and 4 (task 3), each beside its rows as a heap (*_rows); cs_str / cs_str_local, strings under encoding 3
+# (task 4), global and rowgroups' own dictionaries, beside cs_str_rows; cs_vld, encoding 5 (task 5), beside cs_vld_rows. A rowgroup's rows: a compressed one's syscsrowgroups.row_count, an
+# open / tombstone one's its delta store's rcrows (sys.column_store_row_groups.total_rows). Read (task 7:
+# mssql_backup_columnstore_scan.test). No SQL Server.
+
+require mssql
+
+query TTTTT
+SELECT table_name, shape, compression, decodable, reason
+FROM mssql_backup_tables('test/data/backup/columnstore/columnstore_full.bak') WHERE schema_name = 'dbo' ORDER BY 1;
+----
+cs_arch	columnstore	columnstore_archive	true	NULL
+cs_basic	columnstore	columnstore	true	NULL
+cs_enc_dense	columnstore	columnstore	true	NULL
+cs_enc_dense_rows	heap	none	true	NULL
+cs_enc_few	columnstore	columnstore	true	NULL
+cs_enc_few_rows	heap	none	true	NULL
+cs_enc_wide	columnstore	columnstore	true	NULL
+cs_enc_wide_rows	heap	none	true	NULL
+cs_part	columnstore	columnstore	true	NULL
+cs_str	columnstore	columnstore	true	NULL
+cs_str_local	columnstore	columnstore	true	NULL
+cs_str_rows	heap	none	true	NULL
+cs_vld	columnstore	columnstore	true	NULL
+cs_vld_rows	heap	none	true	NULL
+
+query TIIII
+SELECT table_name, p.partition_number, g.rowgroup_id, g.state, g.rows
+FROM (SELECT table_name, unnest(partitions) AS p FROM mssql_backup_tables('test/data/backup/columnstore/columnstore_full.bak')
+	WHERE schema_name = 'dbo'), LATERAL (SELECT unnest(p.rowgroups) AS g)
+ORDER BY 1, 2, 3;
+----
+cs_arch	1	0	compressed	2500
+cs_basic	1	0	tombstone	3000
+cs_basic	1	1	compressed	3000
+cs_basic	1	2	open	37
+cs_enc_dense	1	0	compressed	3000
+cs_enc_few	1	0	compressed	3000
+cs_enc_wide	1	0	compressed	3000
+cs_part	1	0	compressed	999
+cs_part	1	1	open	1
+cs_part	2	0	compressed	1001
+cs_part	2	1	open	1
+cs_str	1	0	compressed	3000
+cs_str_local	1	0	compressed	3000
+cs_vld	1	0	compressed	3000
+
+# A rowstore table lists no rowgroups.
+query I
+SELECT count(*) FROM (SELECT unnest(partitions) AS p FROM mssql_backup_tables('test/data/backup/full.bak'))
+WHERE len(p.rowgroups) > 0;
+----
+0

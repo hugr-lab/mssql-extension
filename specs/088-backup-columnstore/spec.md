@@ -1,7 +1,8 @@
 # Spec 088: columnstore tables
 
 Status: **draft**, 2026-11-05; revised 2026-11-28 after E5b (the format on 2019 and 2022) and E11 (columnstore
-in differentials and fuzzy backups). Not started. Order (owner, 2026-11-19): after 087, before 089 and 090.
+in differentials and fuzzy backups). In progress: tasks 1-7a built (#705, 2026-12-01; its review below). Order (owner, 2026-11-19): after 087,
+before 089 and 090.
 Depends on spec 085 (pages, LOB reader, the MS-XCA decoder, the differential overlay) and on 086 PR 1's CD
 records (merged). Series overview: `../README.md`. Markers and source abbreviations as in 085.
 
@@ -84,7 +85,7 @@ unchanged: a CCI stores the same binary (E5§6.2).
 - Bit-pack: `floor(64 / W)` values per little-endian u64, least significant first, never straddling
   a word; data id = `M + raw` (int64 wrap). W ∈ {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 21, 32, 64}
   (all 15 seen and decoded).
-- Data id → value; NULL ⇔ has NULLs and `id == null_value`:
+- Data id → value; NULL ⇔ has NULLs and `id == null_value` (encoding 4: `id + base_id == null_value`):
 
   | encoding | value |
   |---|---|
@@ -132,7 +133,8 @@ u32 count N`, then N entries in hash order; entry k ↔ data id k + 3. String (t
 segment), B
 bookmarks, R narrow RLE entries; `VLD Header (u32 8, u32 S strings, u32 8192)`; `Page Size Array
 Header (u32 1, u32 4, u32 P)`, P sizes; pages `u32 9, u8 compression, u8 0, u16 common size, u32
-count`: compression 0 raw, 1 `u16 (size − 1)` + MS-XCA. Uncompressed page: fixed width
+count`: compression (low nibble) 0 raw, 1 `u16 (size − 1)` + MS-XCA; bit 0x10 canonical values (task 5: a
+decimal(19)'s, twice the unscaled integer, 8 bytes two's complement; 2022). Uncompressed page: fixed width
 (`count × common`) or, with common = 0xFFFF, the strings then `count × u16` start offsets **in reverse
 order**; 0xFFFE = NULL. RLE value: bits 31..30 kind (2 = consecutive strings from the addressed one,
 across pages; 1 = repeat the addressed string), bits 29..15 index in page, bits 14..0 page.
@@ -141,9 +143,12 @@ across pages; 1 = repeat the addressed string), bits 29..15 index in page, bits 
 1. COMPRESSED: tuple t = position t in every segment (VertiPaq reorders rows within a rowgroup, the
    same way in every column); drop t if `(rowgroup, t)` is in the delete bitmap.
 2. OPEN / CLOSED: the delta store `ds_hobtid` as a rowstore B-tree; live leaf records, ghosts skipped
-   (085's record walk). Deletes there are physical.
+   (085's record walk). Deletes there are physical. Its `(max)` / `json` values carry §3.5's prefix too (measured,
+   task 6): `0x21` then the value in the row, and as the first byte of a value stored off row through an ordinary
+   in-row root (kind 4) in the delta store's own LOB unit.
 3. TOMBSTONE: skipped (its rows are in the rowgroup that replaced it); INVISIBLE (0): skipped
-   (presumed, not seen).
+   (presumed, not seen). A state past 4, or an OPEN / CLOSED rowgroup with no delta store, is said with a
+   WARNING and not read (review of #705, D5).
 4. Delete-bitmap records are CD records: `01`, column count `02`, two CD nibbles, the short data;
    integers big-endian sign-flipped; 4 trailing bytes unexplained and ignored; no page carried a
    compression-info record, even at 226 pages and 120,300 entries.
@@ -154,8 +159,8 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
 ## Decisions
 
 - **D1 — clean room, with E5's provenance kept.** The C++ follows E5§3 and its PROVENANCE table
-  (E5§8); no columnstore decoder source is opened (Internals Viewer is GPL, R§7). The provenance moves
-  next to the code as `src/backup/columnstore/PROVENANCE.md`.
+  (E5§8); no columnstore decoder source is opened (Internals Viewer is GPL, R§7). E5§8 is the provenance's
+  record (review of #705: the copy next to the code this said was never made; the research note is the one kept).
 
 - **D2 — decode into DuckDB vectors per segment, not per value.** Bit-unpacking is a per-width kernel
   over whole words (vectorised); encodings 2 and 3 produce DuckDB dictionary vectors over the decoded
@@ -201,7 +206,8 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
   it pays most.
 
   Resources (085 D17): a unit holds the segment and dictionary buffers of its own rowgroup's projected
-  columns only, reserved before they are read (a segment is at most its `on_disk_size`, a dictionary
+  columns only, reserved before they are read (a segment's stored size, its `on_disk_size`; an ARCHIVE or wrapped
+  blob unwraps larger, and a decoded dictionary or a VLD chunk is not reserved yet -- review of #705, 7b's; a dictionary
   up to ~10 MB seen) and freed when the unit ends; a global dictionary that several rowgroups share is
   kept in buffer-managed blocks, pinned while a unit decodes against it. So at most `MaxThreads()`
   (≤ `max_threads`) rowgroups' buffers are held at once, and a unit whose reservation would pass the
@@ -290,12 +296,12 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
 src/backup/columnstore/        namespace duckdb::mssql::backup::columnstore; DuckDB-free unless noted
   cs_catalog.cpp               rowset roles, rowgroups, segments, dictionaries, column mapping
   cs_container.cpp             the blob container (version bit 31, Xpress frames)
-  cs_segment.cpp               segment header, narrow / wide RLE, bit-unpack kernels (15 widths)
-  cs_dictionary.cpp            non-string and string dictionaries, plain and Huffman pages
+  cs_segment.cpp               segment header, narrow / wide RLE, bit-unpack kernels (15 widths), a WordSource
+  cs_values.cpp                data id → canonical value → its column's record form; non-string dictionaries
+  cs_vectors.cpp               encoding 2 / 3's dictionary vectors through the column's kernels    [DuckDB]
+  cs_dictionary.cpp            string dictionaries, plain and Huffman pages
   cs_vld.cpp                   encoding 5 pages and addressing
-  cs_values.cpp                data id → DuckDB values per type; dictionary vectors        [DuckDB]
   cs_rowgroup.cpp              row assembly: states, delete bitmap, delta stores
-  PROVENANCE.md
 ```
 
 The columnstore path plugs into 085's scan as another unit kind; `mssql_backup_tables` reports
@@ -315,11 +321,12 @@ owner and `numpart` with the columnstore and delete-bitmap ones, and no page of 
 delta-store row keeps its `01` page and moves by its rowset, which the `03` key names. No lake row is on a
 delete-bitmap page.
 
-Values go through the reader's codec where the stored form is row bytes: a delta store's records, and
-encoding 5's strings and decimals. That is `RecordStager` / `FinalizeStagedColumn`, with 093's kernels and
-086 PR 6's / 095's `json`. Encodings 1, 2 and 4 produce the DuckDB value from the data id per type (E5§3.3), in
-the column's DuckDB type as `mssql_backup_columns.duckdb_type` reports it (085 D6), the same type a rowstore
-table of those columns reads as.
+Every value goes through the reader's codec (owner, 2026-12-01: the codecs are shared): `RecordStager` /
+`FinalizeStagedColumn`, with 093's kernels and 086 PR 6's / 095's `json`. A delta store's records and encoding 5's
+strings and decimals are row bytes already; encodings 1, 2 and 4 put each data id's canonical value (E5§3.3) in its
+column's record form (`cs_values`) and stage it through the columnar input (`RecordStager::StageColumn`). So a
+value is in the column's DuckDB type as `mssql_backup_columns.duckdb_type` reports it (085 D6), the same a rowstore
+table of those columns reads as, by the same kernel.
 
 Invariants:
 1. Every decoded segment satisfies `48 + 8(B + R + U) = on_disk_size` (unwrapped), and its RLE plus
@@ -396,15 +403,202 @@ Acceptance:
 
 Costs follow E5§7, without its NCCI share.
 
-1. System tables, rowset roles, column mapping, partitions, blob container — 3 d
-2. Segment decoder: header, narrow / wide RLE, bit-unpack kernels for the 15 widths, invariant 1 — 3 d
-3. Values for encodings 1 / 2 / 4, ~25 types, dictionary vectors — 5 d
-4. Dictionaries: non-string; string plain and Huffman (blob types 1 / 2), length prefix, `(max)`
-   prefix, off-row values — 5 d
-5. VLD (encoding 5) — 3 d
-6. Row assembly: states, delete bitmap, delta stores, partitions — 4 d
+1. System tables, rowset roles, column mapping, partitions, blob container — 3 d. **Built** (2026-12-01):
+   `columnstore/cs_catalog` (`ColumnstoreMetadata::Read` reads the three base tables through their own
+   description, the optional fields by `RowsetLayout::Find`; `IndexOf` a CCI's partitions -- rowsets by ownertype,
+   the columnstore rowset's LOB unit --, rowgroups, segments, dictionaries, the columns on hbcolids from
+   `sysrscols`) and `columnstore/cs_container` (`ReadBlob`: data_ptr is 085's 16-byte root-pointer form, walked by
+   `WalkLob`, exactly `on_disk_size`; `UnwrapBlob`: the frames through `XpressHuffmanDecode`). The model lists each
+   partition's rowgroups (`mssql_backup_tables.partitions[].rowgroups`). Found building it:
+   - `syscsrowgroups.row_count` is 0 for an OPEN / TOMBSTONE rowgroup: its rows are its delta store's `rcrows`,
+     what `sys.column_store_row_groups.total_rows` says;
+   - a column dropped after compression keeps its `sysrscols` row (status 0x2, its hbcolid) and loses its
+     segments: the server deletes them. `ColumnsOf` maps a partition's stored columns from `sysrscols` (rscolid =
+     colid, hbcolid = colid + 1 on the fixture), per partition, a computed column that is not persisted not listed;
+   - the listing reads `syscsrowgroups` only (`Read(…, false)`); the scan will read the segments and dictionaries.
+   Fixture `test/data/backup/columnstore` (2022, compressed; `columnstore.sql`, `columnstore_golden.sql`):
+   `test_backup_columnstore` equals the server's 8 rowgroups, 21 segments and 8 dictionaries (none of a column that
+   is not live), reads all 29 blobs to their `on_disk_size` (7 unwrapped), and all 21 segments of encodings 1-4 then
+   satisfy 48 + 8(B + R + U); E5's wrapped blobs (three, under `blobs/`) unwrap to their raw bytes. The fixture holds
+   no CLOSED rowgroup (trace flag 634, E11's `t_closed`: task 8's oracle sets).
+2. Segment decoder: header, narrow / wide RLE, bit-unpack kernels for the 15 widths, invariant 1 — 3 d. **Built**
+   (2026-12-01): `columnstore/cs_segment` (`SegmentReader`: the header and invariant 1 at the parse -- the size, the
+   runs covering exactly `row_count`, bit-packed runs contiguous from 0 and within U × floor(64 / W), a width one of
+   the 15, a wide entry flagged 0 or 1 --, then `Next` a chunk of data ids at a time, a kernel per width over whole words, `UnpackWidth<W>`;
+   zero-count entries carry nothing). Found building it: `min_data_id` / `max_data_id` are in the VALUE domain, not
+   the ids' -- encoding 1 (id + base_id) × magnitude (a float's IEEE bits of (id + base) / magnitude), 4 id + base,
+   3 the ids, 2 the dictionary's values --, and a segment with no primary dictionary (`primary_dictionary_id` -1)
+   indexes its secondary. Tests (`test_backup_cs_segment`): segments built for every width, narrow and wide, read in
+   chunks of random sizes, equal to a value-at-a-time reading; nine of E5's segments (`blobs/segments`: widths 2-16
+   narrow, and a wide one of width 64 holding a repeated run of a raw 64-bit id) equal E5's decoder's ids; the
+   fixture's 21 segments of encodings 1-4 parse, and their ids' extremes, mapped, equal the segment's min / max
+   (the one of encoding 2 within its dictionary's ids: the values are task 4's); a width-0 segment; the refusals.
+   `fuzz_backup_cs_segment` (seeds: E5's and the fixture's segments) re-reads the RLE array from the bytes and the
+   bit-packed values a value at a time: 7 M inputs under ASan + UBSan, nothing found.
+3. Values for encodings 1 / 2 / 4, ~25 types, dictionary vectors — 5 d. **Built** (2026-12-01). The owner's rule
+   (2026-12-01): the codecs are shared -- a columnstore value goes through the rowstore's kernels, not a decoder of
+   its own. So `columnstore/cs_values` (DuckDB-free) turns a data id into its canonical value (encoding 1 (id +
+   base_id) × magnitude, a float's (id + base_id) / magnitude; 2 the dictionary's entry; 4 id + base_id) and that
+   into the **record form** of the column's type -- what a delta store's rows hold: for most types the canonical
+   value's low bytes (integers, money, smallmoney, date, datetime / smalldatetime, whose canonical value is their
+   disk form), a decimal's sign byte and magnitude, a double / a float, and a time / datetime2 / datetimeoffset's
+   time divided down to the column's scale. `RecordStager::StageColumn` / `CommitColumns`, its columnar input,
+   stages a column's values of a chunk through the column's arm (Direct, Fixed, SwapHalves, Bit) as `Append` does a
+   row's, and `FinalizeStagedColumn` runs one kernel a column a chunk -- D8's datetime2(7) NULLs and their count
+   included. `ValueDictionary` reads a non-string dictionary (task 4's non-string half: E5§3.4, kind 2, entries of 4
+   or 8 bytes). D2's dictionary vector (`columnstore/cs_vectors`, [DuckDB], `DictionaryColumn`): an encoding 2
+   segment's dictionaries (primary then secondary) decoded once through a one-column `RecordStager` into a
+   `DictionaryVector::CreateReusableDictionary` vector, its last slot NULL; a chunk is `Vector::Dictionary` over its
+   ids' slots (`SegmentValues::Slots`). `SegmentReader` reads a chunk at a time: it parses the head (header,
+   bookmarks, RLE array) and asks a `WordSource` for the words a chunk's runs use, at most ceil(n / floor(64 / W)) +
+   1 (D2, task 7's source). Found building it:
+   - under encoding 4 `null_value` is a VALUE (id + base_id), not an id as under 1-3 (`cs_enc_wide.i`: base_id
+     -2146345036 = null_value, its NULLs id 0);
+   - `min_data_id` / `max_data_id` order as the values do: a float's bits as the double, a datetimeoffset by its UTC
+     instant (the low 48 bits), so they are not the ids' int64 extremes;
+   - a float column whose values times 10^k are not exactly whole goes by value (encoding 4), not encoding 1
+     (`f10` / `r10`, `v * 0.1e0`, `v * 0.3e0` as real): encoding 1's (id + base_id) / magnitude only meets values
+     the division gives back exactly;
+   - a secondary dictionary alone (a rowgroup's own, the primary -1) is read on `cs_basic.flag` (id % 2, its 3,000
+     rows). A non-string primary with a secondary is not in a fixture (the server made none, E5§5): its secondary's
+     entry `id - primary.last_id - 3` is E5's decoder's, unverified.
+   Fixture: `columnstore.sql` adds `cs_enc_dense` / `cs_enc_few` / `cs_enc_wide` (24 types, NULL on every 11th row,
+   one rowgroup each by REBUILD) beside their rows as heaps (`*_rows`); 1.9 MB. `test_backup_cs_values`: every row of
+   the three, read a chunk at a time, equals its heap row as `mssql_backup_scan` reads it, under both
+   `datetime2_7_as` forms -- 58 type × encoding cells (bit only 2; datetime2(0) / (7), time(7) never 1; the narrow
+   types never 4) --, and each encoding 2 chunk again as a dictionary vector equals the flat values. A dictionary's
+   D8 notes (`DictionaryColumn::TypeNotes`) count its entries, not the rows that use them.
+4. Dictionaries: string plain and Huffman (blob types 1 / 2), length prefix, `(max)` prefix, off-row values,
+   encoding 3's dictionary vectors through the string kernels (task 3's `DictionaryColumn`) — 5 d. **Built**
+   (2026-12-01): `columnstore/cs_dictionary` (DuckDB-free) -- `StringDictionary` decodes every entry, plain pages and
+   Huffman ones (a canonical code from the 4-bit lengths, refused unless its Kraft sum is exactly 1 -- or one symbol
+   alone, deflate's one-code case --, decoded by length with no 2^max table: O(256) a page, so a dictionary of many
+   pages costs what its bytes do; the bit stream as 16-bit little-endian words, most significant bit first, bounded
+   by the page's bit count; blob type 1's characters given the page's high byte), each count and length bounded by
+   its page before it is read; `ParseMaxEntry` a
+   (max) / json entry's two forms; `StringSlots` encoding 3's ids. An entry is the value as a row stores it, so the
+   string kernels convert it: `DictionaryColumn` now takes any `DictionaryEntries` -- task 3's `ValueEntries`,
+   `StringEntries` (a (max) entry inline, or off row through `ReadOffRowEntry`, `cs_container`: the LOB tree at the
+   pointer, at most 2^31 - 1 bytes, its content the blob container -- taken as the value as it is only when it is
+   none and already the value's length, E5's reading) -- with an empty slot (id 3) beside the NULL one, staged
+   through `RecordStager::StageColumnBytes` (the columnar input for values of their own lengths; a value no value of
+   the column is, a FormatError) in pieces under the codec's payload budget: the entries' source stops at the
+   budget before it reads a value off row. The dictionary's memory is DuckDB's to account in task 7 (the unit's
+   reservation, D4). Found building it:
+   - REBUILD gave the (max) columns a primary AND a secondary dictionary (2022): the secondary's own ids start over
+     past the primary's last, entry k at `last_id + 4 + k` (as E5's decoder and its 10 MB dictionary had it);
+   - an UPDATE after compression leaves the old versions in their rowgroup under the delete bitmap (task 6), so the
+     fixture's tuple-mover table is filled from the updated rows.
+   Fixture: `cs_str` (REBUILD: primary dictionaries) and `cs_str_local` (the tuple mover: a rowgroup's own) of every
+   string, binary and uniqueidentifier form -- a code page's varchar, nvarchar, char / nchar, UTF-8, Cyrillic_General,
+   the empty string, case and trailing-space variants, binary / varbinary, (max) inline and off row -- beside
+   `cs_str_rows`; 2.5 MB. `test_backup_cs_strings`: every row of both, read a chunk at a time as dictionary vectors,
+   equals the heap's (23 plain, 2 Huffman blob type 1, 16 blob type 2 pages; 22 secondaries, 3 beside a primary;
+   16 values off row; 1,364 empty strings). `test_backup_cs_dictionary`: ten of E5's dictionaries (`blobs/dictionaries`,
+   2025) decode to the entries E5's decoder gives, and the refusals. `fuzz_backup_cs_dictionary` (seeds: E5's and the
+   fixture's dictionaries): 256 k inputs under ASan + UBSan, nothing found.
+5. VLD (encoding 5) — 3 d. **Built** (2026-12-01): `columnstore/cs_vld` (DuckDB-free) -- `VldReader` parses the head
+   (header, bookmarks, RLE runs, the VLD header, the page sizes) and every page's header, each run checked within
+   its page and the values (kind 1 a value repeated, 2 consecutive values across pages; invariant 1 on the rows),
+   then reads a chunk at a time: a page decoded on demand (raw, or MS-XCA by its u16 size - 1; fixed width, or the
+   values and their reverse u16 offsets, 0xFFFE a NULL, the offsets checked in order), at most two held, a chunk's
+   values copied into its own arena; its pages come from a `VldPageSource` (the segment held whole here; task 7's
+   from the LOB, as `WordSource`). A value is its column's row bytes, so `RecordStager::StageColumnBytes` stages it
+   and the kernels convert it. Found building it, on 2022 (`cs_canon` probes on a throwaway server): a page whose
+   compression byte has bit 0x10 holds CANONICAL values -- a decimal(19)'s, each twice the unscaled integer, 8
+   bytes two's complement (-0.0001 as -2, 0.0003 as 6) --, the low nibble still the compression; a column whose
+   doubled values do not all fit 64 bits keeps its row bytes (decimal(19) at int64's edges, decimal(28) / (38)
+   always). `VldReader` halves such a value into the column's record form (`RecordForm::Pack`, decimal now of every
+   storage width: 5 / 9 / 13 / 17 bytes; `SegmentValues` still refuses a decimal past 18 digits under encodings 1 /
+   2 / 4); a canonical page of another type or of a decimal under 10 digits, or an odd value, is a FormatError (D5).
+   A page holds at most 65,536 values (bounded at the parse, before its arrays); four decoded pages are kept and a
+   repeated run's value read once, so a run costs a page's decode at most.
+   Fixture: `cs_vld` -- decimal(38) / numeric(28) / decimal(19) (canonical: d19, odd; row bytes: edge),
+   datetimeoffset(3) / (7), uniqueidentifier, binary(16), char(20), NULL on every 11th row -- beside `cs_vld_rows`;
+   the generator now holds the background tuple mover (trace flag 634, released after the goldens) so a TOMBSTONE is
+   in the backup and its goldens alike; 3.1 MB. `test_backup_cs_vld`: every row equals the heap's (10 columns, 10 variable pages, 2
+   canonical), two of E5's segments (`blobs/vld`, 2025: a vector column on five fixed-width and one variable-width
+   compressed pages, a NULL among them; 8-byte fixed-width compressed pages) equal E5's decoder's whole, at random chunk sizes and page by page
+   through a source copying just the page asked for; the refusals. `fuzz_backup_cs_vld` (seeds: E5's and the
+   fixture's segments): 952 k inputs under ASan + UBSan, nothing found. Not in a fixture: a (max) / json value under
+   encoding 5 (the server kept a dictionary for every string at 3,000 rows; its 0x21 / 0x11 forms are
+   `ParseMaxEntry`'s, read as task 4's) and a string's VLD page (E5's vector one stands for it).
+6. Row assembly: states, delete bitmap, delta stores, partitions — 4 d. **Built** (2026-12-01): `columnstore/cs_rowgroup`
+   [DuckDB] (`ColumnstoreRows`: each partition's rowgroups in id order, a chunk at a time -- a COMPRESSED one's columns
+   by tasks 2-5 (encodings 1 / 4 staged through the columnar input, 2 / 3 as dictionary vectors, 5 by value, a (max)
+   value's prefix resolved), its delete bitmap's tuples dropped by a selection, a chunk cut where its encoding-5
+   values pass half the codec's payload budget (the rest of the values read ahead kept for the next chunk); an OPEN /
+   CLOSED one's delta store through `RecordStager::Append` on the layout the catalog model checked as a partition's
+   (`CatalogRowgroup::layout`, `PartitionLayout`: declared types, unpadded columns, added columns' defaults), its slot
+   array by `CheckedSlotOffsets` (shared with the system tables' `PageRows`); TOMBSTONE and INVISIBLE skipped; what
+   cannot be read NULL from the chunk where it failed, said in `Notes()` (D5: no segment, another encoding, a segment
+   of another row count -- invariant 2 --, a bitmap tuple past the rows -- invariant 4 --, a segment failing its
+   checks; `StageColumnBytes` checks a round's every value before staging any, so a refused column is staged again as
+   NULLs); a page that fails its checks the backup's error, as a rowstore page's, the reader done after it; the
+   kernels' notes kept per rowgroup, `TypeNotes()`) and `DeleteBitmap` (the bitmap rowset read as a system table is,
+   `ForEachRowsetRow`: CD records through 086's `CdRow`, PAGE information where a page has it). Found building it:
+   - a delta store's `(max)` / `json` values carry the prefix (rule 2 above): `RecordStager::UseValuePrefix` drops it
+     in the row and off row (`PrefixSink`; direct, streamed and staged values alike); an empty value is a lone `21`,
+     varbinary(max)'s too (measured on a scratch CCI, 2022);
+   - a delta store's `sysrscols` name the table's columns by colid, rscolid 0 its hidden key, and a TOMBSTONE's keep
+     a column dropped after it was made unmarked (`cs_basic.gone`): `BootstrapTables::LayoutOf` leaves a delta store's
+     unnamed columns unnamed (no reader of the table's columns takes them) and a delete bitmap's two unnamed;
+   - an OPEN delta store's dropped column is renumbered (rscolid 67108865, status 0x2), the live ones keep their colid.
+
+   `test_backup_cs_rows`: the six CCIs with heap twins equal them row for row (cs_str_local one compressed rowgroup
+   with rowgroup dictionaries of its own; only cs_basic has a TOMBSTONE); cs_basic 2,969 compressed rows less 31 deleted plus 37 from its OPEN delta store, by the
+   fixture's formulas; cs_part's two partitions (1,980 less 20 plus 2); cs_arch; the TOMBSTONE's delta store read
+   through `UseValuePrefix`, a value in the row and two off row; a refused `StageColumnBytes` round leaving its column
+   to be staged as NULLs. Not in a fixture: a chunk cut by its encoding-5 bytes (the server kept dictionaries for the
+   fixture's (max) columns), a CLOSED delta store. Memory, units and DuckDB's tasks are task 7's: a rowgroup's blobs
+   are read whole here.
 7. Scan integration: rowgroup units, projection, locators; measure rowgroup elimination with filter
-   pushdown and decide — 4 d
+   pushdown and decide — 4 d. Settled (owner, 2026-12-01), as DuckDB's Parquet reader scans: no spill of a segment
+   -- its bytes are in the backup; spill is for an operator's own state --, a segment read a chunk at a time:
+   - the `syscs*` metadata read once, an `OpenedBackup` stage (D9's cache), as `UnitPageCache`;
+   - a segment's leaves mapped once (`WalkLob`'s `MapOnly`), each leaf with its place in the FILE -- family, the
+     container block's offset, kind and lengths, the page's offset in the block -- so a chunk's words go to their
+     block with no search again (097's pass search, resync, D3) and a compressed or encrypted block is decoded once
+     while a column's chunks run through it (a window of whole blocks a column);
+   - a unit (a rowgroup) reserves its columns' heads, windows and chunk buffers before it starts (085 D17), and
+     DuckDB's tasks claim units (no threads of its own); a dictionary decoded whole (random access) and reserved,
+     a global one kept in buffer-managed blocks for the statement, pinned while a unit decodes against it (D4);
+   - a rowgroup of a million rows is 512 chunks in one task: split by bookmarks only where measured.
+   **7a built** (2026-12-01): a clustered columnstore is decodable (the catalog model: unless its metadata or a delta
+   store's checked layout fails) and read by `mssql_backup_scan`, `mssql_backup_catalog` and as an attached backup's
+   table. Its units (D4), claimed by DuckDB's tasks in partition then rowgroup order, each its batch index: a
+   COMPRESSED rowgroup is one (`RowgroupReader`, `columnstore/cs_rowgroup`: the projected columns' segments and
+   dictionaries only -- counted, acceptance 3 --, its partition's delete bitmap read once by the task that claims the
+   partition's first rowgroup); an OPEN / CLOSED rowgroup's delta store is a rowstore cut into units of pages and read
+   by 085's scan (`BuildDeltaCursor`: its in-row and LOB units, the layout the model checked, its values' prefix
+   through `UseValuePrefix`), so its values stored off row are reserved, its pending pages and `_mssql_lob` are the
+   rowstore's. D3's locators: `_mssql_page` the rowgroup key (`02` + rowset + rowgroup) or the delta page (`01`),
+   `_mssql_rid` `0x02 ‖ rowset ‖ rowgroup ‖ tuple` or `0x03 ‖ rowset ‖ rowgroup ‖` the hidden key; a compressed row's
+   `_mssql_page_lsn` and `_mssql_lob` NULL. D5's notes are one WARNING per column per scan, and a partition the
+   metadata and the catalog do not both list is said. A page taken into use while the backup ran (or one that did not
+   decrypt, a zero copy through the tail) is the scan's fuzzy policy, as a rowstore page's: refused under
+   `fuzzy := 'error'`, else the rest of its rowgroup -- or that page of a delete bitmap -- passed over, said once; a
+   changed file is an error. D17, for the call only as every reservation of the scan (a task between calls holds
+   none): a rowgroup's reader's blobs and decoded dictionaries (their stored sizes while it opens), the chunk's
+   staging, and twice its encoding-5 values' bytes (`PeekChunkBytes`: a chunk is planned before it is read, cut at
+   half the scan's chunk allowance where a vector of the widest rows passes it, a value stored off row counted by its
+   length), in one wait; the blobs held between calls are 7b's to bound (windows). A columnstore's row changes (D7) are refused by name by the change listing, its row images
+   in `mssql_backup_transaction_records` stay bytes. `mssql_backup_columnstore_scan.test`: every CCI equals its heap
+   twin both ways, the locators, an attached backup's `cs_bk.dbo.cs_basic`; `test_backup_cs_rows` reads through the
+   scan on DuckDB's tasks and on one.
+
+   Left for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
+   - the `syscs*` metadata read once per opened backup, a cached stage (7a reads it at each scan's init);
+   - a unit's segments and dictionaries mapped by tree levels, one batch a level, their leaf maps kept in the opened
+     backup's cache;
+   - a segment's head read at the unit's open; its words or VLD pages through a window per column, its current
+     decoded block (an ARCHIVE value's current MS-XCA frame, by a frame index), each block decoded once, every
+     column's next blocks a chunk needs one batch;
+   - a global dictionary decoded once per statement, shared by the tasks, in buffer-managed blocks pinned by the
+     vectors that reference it;
+   - (max) values off row batched per chunk;
+   - 7c: rowgroup elimination with filter pushdown, measured.
+
 8. Oracle matrix (E5's scripts) and the five fuzz harnesses — 6 d
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
    - a tail holding only a REORGANIZE: `stale`, counted through the FORMAT_PAGE images (D6);
@@ -419,12 +613,39 @@ Costs follow E5§7, without its NCCI share.
 **Total ≈ 34 days, 6–8 weeks** (E5§7: ≈ 34 days, 5–8 weeks; plus E11's remainder, minus the NCCI work). R§8
 phase 3 gave 5–8 weeks at medium risk after E5.
 
+## The review of #705 (2026-12-01)
+
+Fixed in the PR:
+
+- **A string dictionary's entries do not overlap on their page** (B1): handles naming one entry again made a 553 KB
+  dictionary 2.1 GB of entries; an entry now starts at or past the end of the one before it on its page (the
+  server's lie one after another in all 50 committed dictionaries), so the entries are bounded by their pages' data.
+- **A VLD chunk holds a value once** (B2): 2048 repeat runs of one row each, of one 64 KB value, made an 82 KB segment
+  a 134 MB chunk; a value the chunk read already shares its place in the arena.
+- **A rowgroup holds at most 2^20 rows** (B3): `syscsrowgroups`' count is refused by name past it.
+- **A floating column's dictionary of 4-byte entries is refused** (B6), and a canonical value out of its column's width
+  (an integer, a date, a decimal; a corrupt id or base) is NULL with one WARNING a column, not a narrower width's bytes
+  of it (D5); a dictionary entry so is the column's error, its rowgroup's values NULL.
+- **A rowgroup of a state the reader does not know, or OPEN / CLOSED with no delta store, is a WARNING** (A3).
+- **A clustered columnstore's `row_count` is its rowgroups' rows** (A6): the compressed ones' less their delete
+  bitmaps' tuples (the bitmap rowset's rcrows), and the open / closed delta stores'; the fixture's seven CCIs equal
+  their scans' counts (cs_basic 3006, where the rowsets' sum was 6037).
+- Docs: backups.md no longer says a CCI is refused, documents `partitions[].rowgroups` and that `max_memory` does not
+  bound a CCI scan yet; CLAUDE_FUNCTIONS.md; this spec's nits.
+
+Task 8 (fixtures and the server's comparison): A1 (`columnstore` in the default fixtures from 2022 and the oracle
+lane's lists), A2 (ADD COLUMN after compression, nullable and NOT NULL with a default), A4 (a CCI with a nonclustered
+B-tree primary key, its deletes), A5 (`diff :=` over a CCI), B5 (an incompressible `varbinary(max)` past 64 KB under
+encodings 3 and 5). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes). B4:
+`fuzz_backup_cs_container` and `fuzz_backup_cs_delete_bitmap`, with task 8.
+
 ## Risks
 
 - **Version drift**: 2019 and 2022 measured (E5b), same as 2025 but for D5's two cases; 2017 only in the
   oracle lane. An unknown version is NULL + WARNING (D5), never a refusal.
 - **Unobserved states** (E5§6.4, after E11, which produced CLOSED):
-  - INVISIBLE rowgroups;
+  - INVISIBLE rowgroups (skipped, as a rowgroup being built has no rows to read; a state the reader does not know is
+    a WARNING);
   - raw container frames;
   - VLD compression other than 0 / 1;
   - Huffman blob types other than 1 / 2;

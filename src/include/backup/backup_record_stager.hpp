@@ -89,6 +89,13 @@ public:
 	//! outlive the stager's use of it), on the units of the partition whose records are appended from
 	//! now on -- set for every partition, since partitions sharing a layout have units of their own.
 	void UseOffRow(const LobPageFetch *fetch, const LobUnits &units);
+	//! Spec 088 task 6: the records appended from now on are a clustered columnstore's delta store's, whose (max) and
+	//! json values carry E5§3.5's prefix byte, 0x21, before the value -- in the row, and as the first byte of the
+	//! value a pointer stores off row (measured, fixture columnstore: an ordinary in-row root, kind 4, in the delta
+	//! store's own LOB unit). Stripped as the value is staged; another first byte, or none, is a FormatError naming
+	//! the column (E5's other form, 0x11 and a pointer into the columnstore's LOB unit, is a dictionary's and
+	//! encoding 5's, not seen in a delta store). `on` false: records of a rowset with no prefix again.
+	void UseValuePrefix(bool on = true);
 	//! Build each row's `_mssql_lob` map (LastRowLobMap): every value of the row stored off row,
 	//! projected or not. Off: no map is built.
 	void MapOffRow(bool on);
@@ -158,6 +165,26 @@ public:
 	idx_t Count() const {
 		return count_;
 	}
+	//! Spec 088 (columnstore), the columnar input: `count` values of column `column` (Types() order) at once -- a
+	//! segment's, each in its record form at `values + k * StageWidth(column)`, NULL where `nulls[k]` -- staged
+	//! through the column's arm as Append stages a row's, so the same kernels convert them. Every column is given
+	//! `count` values, then CommitColumns(count) makes them the chunk's next rows; until then the chunk holds part of
+	//! its rows (FinalizeChunk refuses it), and a chunk an Append left part of a row in is refused (InternalException).
+	//! A bit is a byte, 0 or 1. A variable-width column (strings, binaries:
+	//! tasks 4-5) is not staged this way yet: an InternalException.
+	void StageColumn(size_t column, const uint8_t *values, const bool *nulls, idx_t count);
+	//! StageColumn for values of their own lengths (task 4: strings, binaries, a dictionary's entries): value k is
+	//! the `sizes[k]` bytes at `data[k]` in its record form. A value read from the file that is no value of the
+	//! column -- a fixed-width column's not StageWidth(column) bytes, a UTF-16 one's of an odd count, one past what a
+	//! staging holds (codec::staging::MAX_STAGING_PAYLOAD_BYTES) -- is a FormatError naming the column, thrown before
+	//! any value is staged (the column stays as it was: the caller may stage it again, as NULLs). The caller
+	//! keeps a round under the codec's per-chunk payload budget (DictionaryColumn cuts its pieces by bytes).
+	void StageColumnBytes(size_t column, const uint8_t *const *data, const uint32_t *sizes, const bool *nulls,
+						  idx_t count);
+	//! The bytes of a value of `column` StageColumn reads (a fixed-width column's record form); 0 for a variable one.
+	uint32_t StageWidth(size_t column) const;
+	//! The `count` values StageColumn gave every column become the chunk's next rows.
+	void CommitColumns(idx_t count);
 	//! No row may be appended to the chunk: STANDARD_VECTOR_SIZE rows, or the staged payload of its
 	//! MAX columns past the codec's per-chunk budget (STAGING_CHUNK_PAYLOAD_BUDGET_BYTES), weighed as
 	//! RowStager weighs it (a code-page column twice: its output heap is accounted at 3 bytes a
@@ -247,6 +274,9 @@ private:
 		//! kernel's notes across chunks.
 		bool xml = false;
 		codec::xml::XmlColumnNotes xml_notes;
+		//! A (max) / json column whose values carry a prefix byte (UseValuePrefix).
+		bool max_column = false;
+		bool value_prefix = false;
 	};
 
 	//! The constructor's steps: a projected column resolved to its staging (its arm chosen by ArmOf and
@@ -269,6 +299,7 @@ private:
 		uint64_t output = 0;	 // what a direct or streamed value allocates in the vector's heap
 		bool oversized = false;	 // a sql_variant longer than any, a vector not its shape's length: NULL and
 								 // counted, its tree not read
+		bool prefixed = false;	 // its tree's first byte is UseValuePrefix's, not the value's (`length` without it)
 	};
 	void AppendOffRow(Column &c, codec::staging::ColumnStaging &st, const PreparedValue &p);
 	void AppendDirect(size_t column, Column &c, codec::staging::ColumnStaging &st, const PreparedValue &p);
@@ -330,6 +361,8 @@ private:
 	std::string first_unreadable_;
 	//! BeginChunk ran and FinalizeChunk has not: Append and FinalizeChunk need it.
 	bool begun_ = false;
+	//! StageColumn's values per column since the last CommitColumns.
+	std::vector<idx_t> column_staged_;
 };
 
 }  // namespace backup

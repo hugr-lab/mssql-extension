@@ -566,8 +566,10 @@ Value RowValue(LogState &state, const UnitOwner *owner, const LogRecord &r, cons
 	if (image.length == 0) {
 		return Value(LogicalType::BLOB);  // no image logged (a delete that logs none)
 	}
+	// A clustered columnstore's row images (its delta stores') stay bytes: its partitions have no rowstore layout.
 	if (!owner || !owner->table || !owner->partition || owner->index_id > 1 || owner->type != 1 ||
-		!owner->table->decodable || (r.context != 0x01 && r.context != 0x02 && r.context != 0x13)) {
+		!owner->table->decodable || owner->table->shape == TableShape::Columnstore ||
+		(r.context != 0x01 && r.context != 0x02 && r.context != 0x13)) {
 		return Blob(image);	 // not a base table's row (an index's, a LOB fragment, an unknown unit)
 	}
 	auto &decoder = state.decoders[owner->table];

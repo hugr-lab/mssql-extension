@@ -41,6 +41,21 @@ src/
                         # _mssql_lob format, PR 3) / _record_stager (rows into the codec's kernels),
                         # backup_info_function / _tables_function (+ _function_common); mssql_backup_catalog is
                         # the scan's (schema sys).
+                        # columnstore/ (spec 088): cs_catalog (a CCI's rowsets by role, syscsrowgroups /
+                        # syscscolsegments / syscsdictionaries by hobt id, the columns on hbcolids) and
+                        # cs_container (a blob through data_ptr, the container's MS-XCA frames unwrapped), cs_segment
+                        # (a segment of encodings 1-4 into data ids, a chunk at a time: RLE, a bit-unpack kernel per
+                        # width, the words through a WordSource), cs_values (encodings 1 / 2 / 4: a data id's
+                        # canonical value in its column's record form, for RecordStager::StageColumn -- the
+                        # columnar input -- and the codec's kernels: no decoder of its own), cs_dictionary (string
+                        # dictionaries: plain and Huffman pages, (max) entries, encoding 3's slots), cs_vld (encoding 5:
+                        # VLD pages a chunk at a time, a decimal(19)'s canonical pages -- twice the value -- into its
+                        # record form) and cs_vectors
+                        # [DuckDB] (a dictionary decoded once through the column's kernels into a DuckDB dictionary
+                        # vector: encoding 2's values, encoding 3's strings, (max) off row via ReadOffRowEntry), cs_rowgroup
+                        # [DuckDB] (tasks 6-7: RowgroupReader -- a COMPRESSED rowgroup's projected columns less its
+                        # DeleteBitmap's tuples, a unit of mssql_backup_scan; an OPEN / CLOSED rowgroup's delta store is
+                        # the scan's rowstore unit, BuildDeltaCursor, its values' prefix by UseValuePrefix; TOMBSTONE skipped).
                         # DuckDB-free except
                         # the files whose header says [DuckDB] (D15)
   catalog/              # DuckDB catalog integration + transaction manager
@@ -112,7 +127,7 @@ test/
   backup/               # Spec 085 PR 2a/2b/2c: gen/ (generate.sh; fixtures samples / catalog / partition
                         # (partitioned tables of every boundary type) / files (two files, a file
                         # removed) / load (backups under a workload) / fuzzy (E3's controls under load, PR 5) / open_tail (one transaction left open, committed under test/data/backup/open_tail) / large (data past a GAM interval) / rows (record
-                        # forms, E20) / dbcs (double-byte code pages) / lob (every off-row form, PR 3) / cd (ROW) / page (PAGE, spec 086 PR 2) / schema_changes (truncates, a shrink, a sliding window, PR 4c-3; not run by default) / history_break (a full restored over its database between two fulls, committed under test/data/backup/history_break) / clr_types (the CLR system types geometry / geography / hierarchyid in every storage form and off row, read by the TDS kernels: spec 093 T8, run by default, committed under test/data/backup/clr_types) / variant (sql_variant of every base type in every storage form, a full and a differential: spec 093 T8b, run by default, committed under test/data/backup/variant) / datetime2 (datetime2(7) at TIMESTAMP_NS's edges and datetime2's in every storage form, a temporal table, a full and a differential: spec 093 T8c, run by default, committed under test/data/backup/datetime2) / vector (SQL Server 2025's vector, float32 and float16 at their edges and dimension limits, in every storage form and off row, a full and a differential: spec 093 T8d, run by default on 2025 only, committed under test/data/backup/vector) / json (SQL Server 2025's json: E9's corpora in every storage form, changed in place, grown, a defaulted column, a full and a differential: spec 086 PR 6, run on 2025 only (generate.sh skips it below major 17; compare_rows' OVERLAYS_2025), committed under test/data/backup/json) / xml (xml in its stored MS-BINXML form, untyped and typed under a schema collection, every storage form, .modify(), a full and a differential: spec 086 PR 4, run by default, committed under test/data/backup/xml) / clr (CLR columns of every storage form, a Format.Native user type stored as binary at a fixed offset, committed under test/data/backup/clr) / sparse (sparse columns: every type, ALTER ... ADD / DROP SPARSE, a column set, a differential; spec 086 PR 3, run by default, committed under test/data/backup/sparse) / tail_window (changes at known points of a backup's copy: the backup written into a FIFO, held in its two data passes; committed under test/data/backup/tail_window); catalog_golden.sql, run by generate.sh with ONE -v path
+                        # forms, E20) / dbcs (double-byte code pages) / lob (every off-row form, PR 3) / cd (ROW) / page (PAGE, spec 086 PR 2) / schema_changes (truncates, a shrink, a sliding window, PR 4c-3; not run by default) / history_break (a full restored over its database between two fulls, committed under test/data/backup/history_break) / clr_types (the CLR system types geometry / geography / hierarchyid in every storage form and off row, read by the TDS kernels: spec 093 T8, run by default, committed under test/data/backup/clr_types) / variant (sql_variant of every base type in every storage form, a full and a differential: spec 093 T8b, run by default, committed under test/data/backup/variant) / datetime2 (datetime2(7) at TIMESTAMP_NS's edges and datetime2's in every storage form, a temporal table, a full and a differential: spec 093 T8c, run by default, committed under test/data/backup/datetime2) / columnstore (clustered columnstore: OPEN / COMPRESSED / TOMBSTONE rowgroups, a delete bitmap, a dropped column, ARCHIVE, partitions, every non-string type under encodings 1 / 2 / 4 beside its rows as a heap (cs_enc_*, task 3), every string form under encoding 3, global and rowgroup dictionaries (cs_str, cs_str_local beside cs_str_rows, task 4), encoding 5 (cs_vld beside cs_vld_rows, task 5), with the server's rowgroups / segments / dictionaries; spec 088, 2022 on, not run by default, committed under test/data/backup/columnstore) / vector (SQL Server 2025's vector, float32 and float16 at their edges and dimension limits, in every storage form and off row, a full and a differential: spec 093 T8d, run by default on 2025 only, committed under test/data/backup/vector) / json (SQL Server 2025's json: E9's corpora in every storage form, changed in place, grown, a defaulted column, a full and a differential: spec 086 PR 6, run on 2025 only (generate.sh skips it below major 17; compare_rows' OVERLAYS_2025), committed under test/data/backup/json) / xml (xml in its stored MS-BINXML form, untyped and typed under a schema collection, every storage form, .modify(), a full and a differential: spec 086 PR 4, run by default, committed under test/data/backup/xml) / clr (CLR columns of every storage form, a Format.Native user type stored as binary at a fixed offset, committed under test/data/backup/clr) / sparse (sparse columns: every type, ALTER ... ADD / DROP SPARSE, a column set, a differential; spec 086 PR 3, run by default, committed under test/data/backup/sparse) / tail_window (changes at known points of a backup's copy: the backup written into a FIFO, held in its two data passes; committed under test/data/backup/tail_window); catalog_golden.sql, run by generate.sh with ONE -v path
                         # variable (sqlcmd substitutes no :setvar and only the first -v in :OUT); images.txt pinning each
                         # SQL Server image by digest), compare_catalog.py (mssql_backup_tables / _views vs the
                         # server's catalog), compare_info.py (mssql_backup_info vs RESTORE,
@@ -122,7 +137,7 @@ test/
   data/backup/          # Synthetic backup samples + golden RESTORE HEADERONLY/LABELONLY/FILELISTONLY,
                         # made by generate.sh on a throwaway container. Never commit a backup of
                         # any other instance (spec 085 T4); .gitignore admits only this directory's .bak and its switch_in/, lob_changes/,
-                        # open_tail/, history_break/, clr/, clr_types/, sparse/, tail_window/, variant/, datetime2/, vector/, json/, xml/ and encryption/ (databases of their own;
+                        # open_tail/, history_break/, clr/, clr_types/, sparse/, tail_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/ and encryption/ (databases of their own;
                         # encryption/ holds spec 087's test-only certificates, their PVKs and their public password)
 docs/                   # Architecture documentation (see docs/architecture.md)
 docker/                 # SQL Server container and Linux CI build
@@ -163,7 +178,7 @@ make test-backup-golden # mssql_backup_info vs the samples' golden RESTORE outpu
 make backup-oracle-build # Release build with httpfs linked in statically, for the backup oracle lane
                         # (.github/workflows/backup-oracle.yml: backups of 2017-2025 in R2, read via s3://)
 make fuzz-backup-replay # Replay the backup reader's fuzz corpora (mtf, container, xpress, page, catalog, record, lob,
-                        # cd, log, page_ci; variant_envelope, vector, hierarchyid, ssclrt, ssclrt_write, json_binary), DuckDB-free, under sanitizers
+                        # cd, log, page_ci, cs_segment, cs_dictionary, cs_vld; variant_envelope, vector, hierarchyid, ssclrt, ssclrt_write, json_binary), DuckDB-free, under sanitizers
 
 # Docker
 make docker-up          # Start SQL Server test container

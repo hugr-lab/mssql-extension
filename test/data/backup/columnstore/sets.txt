@@ -1,0 +1,1 @@
+columnstore_full|columnstore_full.bak
