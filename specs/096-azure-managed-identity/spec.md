@@ -1,6 +1,6 @@
 # Spec 096: Azure AD tokens from a managed identity and from a workload identity
 
-Status: **draft**, 2026-12-01, ninth revision. Nothing here is decided by the owner yet; § Questions for
+Status: **draft**, 2026-12-02, tenth revision. Nothing here is decided by the owner yet; § Questions for
 the owner lists what the first PRs wait on. Tracked in #515 (§ Azure AD authentication, next release); the
 report behind it is #656. Line references were taken at main `adee0c29` (the files cited are unchanged at
 `b8694d7f`). The second revision added § D0 (token sources) and answered the design review of the first
@@ -10,8 +10,8 @@ This one is a rework, not a patch: after the review of the fifth (job 2745) the 
 and the shared cache goes (§ D0b). The seventh answered the design review of that rework (job 2747) and
 added `mssql_azure_renew_token`; this one answers the review of the seventh (job 2756), all of it about
 that function, and gave it a section and a PR of its own (§ D0c). The ninth answers the owner's three
-reviews of the sixth, seventh and eighth on #678, which the earlier revisions had not read. § Revisions
-lists what moved.
+reviews of the sixth, seventh and eighth on #678, which the earlier revisions had not read. The tenth
+answers an independent read of the ninth (no finding above medium). § Revisions lists what moved.
 
 Markers: **[doc]** Microsoft Learn product documentation, linked under § Sources; **[measure]** to be
 measured on a real Azure resource or against duckdb-azure before the PR that depends on it (§ Measurements);
@@ -242,10 +242,12 @@ sharing goes.
 - **Its life is the catalog's.** ATTACH creates it, makes the first acquisition through it with a
   `ClientContext` (the interrupt; ATTACH and a renewal, § D0c, are the two moments `interactive` can
   prompt), and hands it to the
-  catalog's constructor. The pool factory holds it and asks it for a token at every login. It dies with
-  the catalog; nothing has to be invalidated at DETACH.
+  catalog's constructor. The pool factory holds it and asks it for a token at every login. Nothing has to
+  be invalidated at DETACH. It is shared-owned (`shared_ptr`) by the catalog, the pool factory and every
+  call in flight, because an acquisition runs with the mutex released and a renewal can take minutes: a
+  DETACH meanwhile drops the catalog's reference, and the object goes when the last call returns.
 - **ATTACH acquires once.** `BuildFedAuthToken` makes the one acquisition, under `lazy_validation` as
-  well (as today: `mssql_storage.cpp:493-496`), and its token is what `BuildFedAuthExtension` encodes,
+  well (as today: `mssql_storage.cpp:488-498`), and its token is what `BuildFedAuthExtension` encodes,
   with no second call. Today the three calls of § Problem are one acquisition only because of the cache.
 - **`lazy_validation` and an identity endpoint that is not up yet** (question Q11). `lazy_validation`
   exists so that an ATTACH at container or machine start does not fail on a server that is not reachable
@@ -254,19 +256,37 @@ sharing goes.
   the ATTACH that `lazy_validation` should keep alive fails on the token. This spec keeps today's
   behaviour in PR 1b and puts the alternative to the owner: under `lazy_validation` the first acquisition
   waits for the first login, which sets the binding then.
-- **`Get(request)`** returns the held token while it is outside its margin -- five minutes, as today, or
-  § D4's shorter one for a token that arrived nearly expired -- and otherwise acquires: calling the
-  callable and running the loop, with the mutex released while it does.
+- **`Get(request)`,** by how long the held token has left:
+
+  | The held token | `Get` |
+  |---|---|
+  | outside its margin (five minutes, as today) | returns it |
+  | inside the margin, more than a minute from expiry | acquires; on a token, stores and returns it; on a failure, returns the held token |
+  | within its last minute, expired, or none held | acquires; a failure is the login's failure |
+
+  - **A failed refresh does not fail a login beside a token that still works.** The margin exists to
+    absorb a throttled endpoint or an Azure AD that is briefly unreachable. Today such a failure fails the
+    login four minutes before the token would. The failure is logged as a WARNING, once per failed
+    acquisition. Two failures are never absorbed, because the held token is then the wrong one to go on
+    with: a principal mismatch and a changed secret (§ D6).
+  - **§ D4's token that arrived nearly expired** is the second row with one change: its source is asked no
+    more often than once in 30 s, and between askings `Get` returns the held token. In its last minute
+    the 30 s rule does not hold `Get` back.
+  - An acquisition calls the callable and runs the loop with the mutex released.
+  - The second row's absorbing comes with `CatalogToken` in PR 1b. § D4's rule and the two fields it
+    needs come in PR 2, with the first source whose endpoint keeps a cache of its own, if M4 finds it does.
 - **One refill acquisition at a time, and everyone waiting gets its result.** A login that finds the
   token past the margin while another login of the same catalog is acquiring waits and takes what that
-  one got: the token, or its failure with its reason. Before it reports a failure, the leader and each
-  waiter look at the held token once more and take it if it is now outside its margin: a renewal (§ D0c)
-  may have stored a good one while the refill was failing, and a login must not fail beside a good token. This is sound here, where it was not across
+  one got: the token, or its failure with its reason, each by the table above (so a failure beside a held
+  token with more than a minute left is that token, for the leader and the waiters alike, and they look at
+  the held token again at that moment: a renewal, § D0c, may have stored a fresh one meanwhile). This is
+  sound here, where it was not across
   catalogs, because the waiters are all the same request: the same catalog's pool refills, with the same
   budget, no interrupt, and `allow_interactive = false`. ATTACH's own acquisition has no waiters; the
   pool does not exist yet. So eight bulk writers past the margin make one metadata request, not eight,
   and the 429 that § D1 retries is not self-inflicted. A waiter is later by no more than the acquisition
-  it waited for.
+  it waited for, which the budget bounds for every source but `cli`: a stuck `az` holds its login today,
+  and here it holds the logins waiting behind it as well (§ D1).
 - **The process-wide `TokenCache` is removed** with its three other users (§ D7). It was the last state
   shared between catalogs.
 - **What it costs,** all of it (question Q9):
@@ -309,12 +329,21 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   - **A second renewal of a catalog while one is running, from another statement,** is refused by name.
     It does not queue behind a sign-in.
   - **One statement renews a catalog once.** The function is VOLATILE, so `SELECT
-    mssql_azure_renew_token('db') FROM range(10)` calls it ten times, on several threads. The first call
-    of a statement for a catalog renews; every other call of that statement for that catalog waits for it
-    and returns its result, or throws its error. So one statement is one sign-in, never ten prompts and
-    never a refusal of itself.
-  - **When both lanes return a token,** each has passed the binding's check, and the held token becomes
-    the one that expires later, with its own margin and last-asked time (§ D0b).
+    mssql_azure_renew_token('db') FROM range(10)` calls it ten times, one after another on one thread or
+    spread over several. Waiting for a call in flight would not be enough: on one thread the first call
+    has returned before the second starts. So `CatalogToken::Renew(request, statement)` takes the
+    statement's identity -- DuckDB's active query id, so each EXECUTE of a prepared statement is a new
+    one -- and keeps the last renewal's statement and outcome:
+    - a call with the same statement returns that outcome, waiting for it if it is still running, or
+      throws its error;
+    - a call with another statement while one is running is refused by name;
+    - a call with another statement afterwards renews, and its outcome replaces the kept one.
+
+    So one statement is one sign-in, never ten prompts and never a refusal of itself.
+  - **The later expiry is kept, whenever a token is stored.** A token from either lane has passed the
+    binding's check. It replaces the held one only if it expires later, and it brings its own margin and
+    last-asked time (§ D0b). The rule does not look at whether the two acquisitions overlapped, so the
+    same tokens leave the same one held in either order.
   - **When a renewal ends without a token,** nothing happens in the refill lane: no refill was waiting on
     it.
 
@@ -362,6 +391,11 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   loop sets a deadline of now plus the budget when it starts, hands every source that same deadline in
   its `SourceCall`, and each source gives every HTTP call what is left of it. A source that finds none
   left answers `Failed`, naming itself and the timeout. So a chain of N steps takes one budget, not N.
+- **The budget has a floor of 10 s (proposed; question Q6).** A user lowers `mssql_connection_timeout`
+  to 3 for a slow dial to SQL Server. Without a floor, a service principal's DNS lookup, TLS handshake
+  and request to Azure AD would share those 3 s at ATTACH and at every refill, where each HTTP phase has
+  30 s today, and § D1's backoff would have no room. It is the argument that keeps the device code's
+  calls at 30 s, applied to the other HTTP sources.
 - **The token has a budget of its own (derived; question Q6).** The budget is
   `mssql_connection_timeout` at a pool refill, in `mssql_azure_auth_test` and in a renewal (§ D0c); at
   ATTACH it is
@@ -373,7 +407,8 @@ form of what the shared cache did by accident (§ Problem), and a PR of its own 
   today the token's part has no bound of this setting at all. A true shared deadline is Q6.
 - **The interrupt.** `AcquireRequest::interrupted` is `ClientContext::IsInterrupted` where a context
   exists (ATTACH, `mssql_azure_auth_test`, a renewal), asked between retries, between a chain's steps and between
-  the device code's polls. A pool refill has none and is bounded by the budget alone.
+  the device code's polls. A pool refill has none and is bounded by the budget alone, except behind
+  `cli`, which is outside the budget (below) and which nothing bounds, today or here.
 - **Two sources are outside the budget,** by one rule, stated here once: a source whose `OutsideBudget()`
   is true is called with a deadline that never comes (the clock's maximum), whatever it returns is taken, and when it returns the loop sets the deadline anew, to that
   moment plus the whole budget, for the chain's later steps. It is a fresh budget, not the remainder of
@@ -422,6 +457,17 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
 | 6 | none of the above, and `AZURE_FEDERATED_TOKEN_FILE` set | an AKS pod with workload identity | refused by name: "this pod has a workload identity; use `workload_identity`" (the step, or the provider M1 finds) |
 | 7 | none of these variables | VM / VMSS | GET `http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=…`, header `Metadata: true` [doc] |
 
+- **An empty variable counts as not set,** as today's `env` code reads it (`azure_token.cpp:245`).
+- **Inside a chain still choosing its step, a platform this spec does not support is `Unavailable`, not
+  `Failed`.** Rules 1, 4 and 5, and the "not yet" forms of 2 and 3, mean this source has nothing to try
+  here; the chain's error lists the reason, and the chain goes on. Otherwise the default chain would stop
+  at `managed_identity` on Cloud Shell, on an Azure ML compute or on a Service Fabric node, and on an
+  Arc-enabled server while Arc is not supported, and never reach a logged-in `az` (which platforms set
+  which variable is from recollection; M5, M8 and M10 confirm). Asked for outright, `PROVIDER
+  managed_identity`, each is the error it was. Rule 6 is `Failed` in both: there the refusal is the point.
+- **Rule 6 does not apply when `AZURE_POD_IDENTITY_AUTHORITY_HOST` is set.** A cluster moving from pod
+  identity to workload identity can have both, and the override names an endpoint that is the pod's by
+  configuration (to confirm with M6).
 - **Rule 6 exists because rule 7 would answer, wrongly.** A pod reaches its node's metadata endpoint, and
   that endpoint hands out an identity assigned to the node, not the pod's (the owner's review; M6 records
   what it answers from a pod). Without rule 6, `PROVIDER
@@ -463,7 +509,9 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
   a dropped id would authenticate as another identity than the one asked for.
 - **`AZURE_CLIENT_ID` is not read for a managed identity** (derived). The secret says which identity; an
   environment variable changing it silently is the kind of surprise #656's reporter could not debug. § D5
-  reads it, where it is the platform's own contract.
+  reads it, where it is the platform's own contract. When it is set and not read, an INFO line says so:
+  the azure extension's own chain is believed to read it, so one `credential_chain` secret could
+  otherwise be one principal for storage and another for SQL Server with nothing to show why.
 - **Inside a chain** (question Q7). If M1 finds that a `credential_chain` secret cannot carry the id keys,
   as it cannot carry `TENANT_ID`, the chain's `managed_identity` step asks for the system-assigned
   identity only, says so in `AZURE.md`, and a user-assigned identity is asked for with `PROVIDER
@@ -540,7 +588,7 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
   |---|---|---|
   | `env` | `AZURE_CLIENT_SECRET` is not set, whatever else is: a host with a user-assigned identity often has `AZURE_CLIENT_ID` alone, which the Azure SDKs read to choose that identity, and the chain must get past it to `managed_identity` | `AZURE_CLIENT_SECRET` is set and the tenant or the client id is missing (today's error, `azure_token.cpp:264-289`); a complete form refused |
   | `workload_identity` | `AZURE_FEDERATED_TOKEN_FILE` is not set | the file cannot be read; the tenant or the client id is missing; the exchange is refused |
-  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the VM endpoint says this machine has no identity to give when none was named (M2 fixes how that answer is told from others) | a refusal of § D2; a named identity refused; any other answer after the retries |
+  | `managed_identity` | no rule of § D2 but the VM's matches and its address does not answer the probe, or answers as something that is not Azure's metadata service (another cloud's: M3); the VM endpoint says this machine has no identity to give when none was named (M2 fixes how that answer is told from others) | § D2's rule 6; a named identity refused; any other answer after the retries. (§ D2's other refusals are `Unavailable` in a chain still choosing: § D2) |
   | `cli` | `az` is not installed; `az` is installed and not logged in (M9 fixes how that is recognised) | `az` is logged in and the token is refused |
   | `interactive` | never | reached from a pool refill: today's refusal (`azure_token.cpp:477-486`), which from PR 1c names `mssql_azure_renew_token`; the device code refused or expired; interrupted |
 
@@ -564,7 +612,10 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
     by name and is not kept. That covers a `cli` whose `az` was logged in as another account, and a
     secret replaced with another client id or managed identity: each would otherwise put a second
     principal into a pool beside the first. A secret replaced with new credentials for the same
-    principal -- a rotated client secret -- passes. A token that does not parse as a JWT skips the check.
+    principal -- a rotated client secret -- passes. The check is by claim: a claim ATTACH's token carried
+    must be there and equal in every later token; a claim it did not carry (`jwt_parser.cpp:203-206`
+    treats both as optional) is not checked later; and where ATTACH's token did not parse as a JWT there
+    is no principal in the binding and no check.
 
   So every connection of a pool logs in as the principal ATTACH found, for the catalog's life. With
   `CHAIN 'cli;managed_identity'` and an `az` login that lapses, new pool connections fail by name; they do
@@ -607,7 +658,9 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
   - `DATAMODEL.md:23, 385-391, 452, 1835` (the diagram, the class, "the only remaining process-wide
     static", the spec-047 row) and `docs/architecture.md:592, 650`;
   - `AZURE.md:168-169` ("the tenant is part of the token cache key");
-  - `CLAUDE.md`'s `azure_tenant_id` row ("part of the `TokenCache` key"). `CLAUDE_HISTORY.md`, where the
+  - `Makefile:38, 1389-1403`: the `test-token-cache-isolation` target, which goes with its test;
+  - `CLAUDE.md`'s `azure_tenant_id` row ("part of the `TokenCache` key"). `CHANGELOG.md`'s entries that
+    mention the cache are history and stay. `CLAUDE_HISTORY.md`, where the
     dated lists of past specs moved in #703, says what those specs did and stays.
 - **Documents the new function reaches, in PR 1c:** `AZURE.md`'s troubleshooting (`AZURE.md:386-402`,
   the quoted refusal and the advice) and its website copy; `CLAUDE_FUNCTIONS.md` (the functions table
@@ -641,7 +694,10 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
   variables give its refusal; rule 2's pair with `MSI_ENDPOINT` gives App Service.
 - **Workload identity.** The request is built by a function tested on its own (file read at each call,
   the form's fields); `AZURE_AUTHORITY_HOST` parsed (a trailing slash, a port, `http` refused, a path
-  refused); the HTTPS exchange itself is the live lane's.
+  refused). The HTTPS exchange is the live lane's, unless PR 4 can run it on a pull request: with the
+  origin § D1 gives `HttpPost`, a loopback TLS server of the kind `test/cpp/test_tls_verification.cpp`
+  already runs could answer it, if the test can hand the client its certificate authority. PR 4 tries
+  that first, since Q3 may yield no live lane.
 - **The chain,** with stub sources: order as written; fall-through on `Unavailable`; stop on `Failed`;
   every row of § D6's table, `AZURE_CLIENT_ID` set alone among them (the chain reaches
   `managed_identity`); the error listing every step.
@@ -666,6 +722,14 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
     every bound one and at a renewal;
   - a token that arrives inside the margin is handed out until a minute before its expiry, and its
     source is asked no more than once in 30 s.
+- **`Get`'s table** (`CatalogToken` alone): each row; a refresh that fails with four minutes left returns
+  the held token to the leader and to eight waiters and logs one WARNING; the same with thirty seconds
+  left fails them; a principal mismatch or a changed secret is never absorbed.
+- **The principal check by claim:** ATTACH's token with an `oid` and a later one without, or with
+  another, fails; ATTACH's without and a later one with passes; a non-JWT at ATTACH then a JWT passes.
+- **§ D2 in a chain:** rules 1, 4, 5 and the "not yet" forms of 2 and 3 make `managed_identity`
+  `Unavailable` in a chain still choosing, the chain reaching a stub `cli`; rule 6 ends it; each is an
+  error under `PROVIDER managed_identity`.
 - **Two catalogs on one secret,** in place of `test_token_cache_isolation`:
   - (ATTACH's token step) each ATTACH reaches the source once (not three times), under
     `lazy_validation` too, and the second ATTACH reaches it again;
@@ -689,11 +753,16 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
   - (SQL, Azure) one successful renewal: the STRUCT's fields, and no part of the token in it;
   - (`CatalogToken` alone) a refill that fails after a renewal stored a token: its leader and its
     waiters take the held token and no login fails; the kept token carries its own margin;
-  - (`CatalogToken` alone) ten calls of one statement on several threads reach the source once and all
-    return its result; a call of another statement meanwhile is refused by name;
+  - (`CatalogToken` alone) ten calls of one statement reach the source once and all return its result,
+    one after another on one thread and spread over several; a call of another statement meanwhile is
+    refused by name; a call of another statement afterwards renews;
+  - (`CatalogToken` alone) two tokens stored in either order, overlapping or not, leave the later-expiring
+    one held;
   - (`CatalogToken` alone) a `PROVIDER access_token` secret replaced with a new token of the same
     principal is picked up by a renewal; one of another principal is refused;
-  - a replaced or destroyed token's bytes are zeroed (the buffer checked after the call);
+  - a token's bytes are zeroed when it is let go: the token is held in a small owned buffer type whose
+    wipe is tested on a live buffer, and a hook that sees the bytes before they are released asserts the
+    wipe on replacement and on destruction (reading a freed buffer would be undefined, and ASan says so);
   - the refill's refusal names the function; `test/sql/mssql_function_docs.test` covers it, as it does
     every function.
 - **The clock:** a source that sleeps past the deadline fails by name; a chain of three slow steps ends
@@ -725,13 +794,13 @@ recollection of the Azure SDKs and are confirmed by M5, M8 and M10 before the PR
 | PR | Contents | Closes |
 |---|---|---|
 | 0 | § D0: the five existing sources behind `TokenSource`, the factory and the loop; the `src/tds/auth` path settled (§ D7). The shared cache stays. No change of behaviour | |
-| 1a | § D1: the budget and the interrupt through `AcquireToken`, every call site and the existing sources | |
+| 1a | § D1: the budget, its floor and the interrupt through `AcquireToken`, every call site and the existing sources; `HttpPost`'s deadline | |
 | 1b | § D0b: `CatalogToken`, ATTACH acquiring once, one refill acquisition per catalog, the principal check, the shared cache removed; every document that describes the cache (§ D7). Waits on Q9 and Q10 | |
 | 1c | § D0c: `mssql_azure_renew_token`, the renewal's lane, the refill's refusal naming it; its documents (§ D7). Same release as PR 1b | |
 | 2 | § D1's `HttpGet`, the plain-HTTP rule, retries and the mock server, with their first caller: § D2 whole (App Service and Arc as "not yet" refusals), § D3 / D4 for the VM endpoint; the secret's id keys (M1); `PROVIDER managed_identity` | #656, if its reporter is on a VM |
 | 3 | App Service, Functions, Container Apps | #656 otherwise |
-| 4 | § D5: workload identity. Where it goes depends on M1: if the azure extension's secret has a provider for it, here, with that provider as its caller; if not, after PR 5, adding the `workload_identity` step to the chain. Either way its first PR has a caller and a run in the live lane | |
-| 5 | § D6: the chain in the order written, fall-through, the binding's step, `managed_identity` as a step with its probe, the factory's and the callable's `mode`; `AZURE.md`'s "Chain Priority"; `DATAMODEL.md`'s acquisition flow. Waits on Q1, and through PR 1b on Q9 and Q10 | |
+| 4 | § D5: workload identity, with `HttpPost`'s origin (its first user: the authority's port). Where it goes depends on M1. If the azure extension's secret has a provider for it: here, with that provider as its caller, and PR 5 then adds the `workload_identity` step. If not: after PR 5, adding the step and putting it into the default chain, which until then is `env;managed_identity;cli`. Either way its first PR has a caller | |
+| 5 | § D6: the chain in the order written, fall-through, the binding's step, `managed_identity` as a step with its probe (and `workload_identity` as a step if PR 4 has landed), the factory's and the callable's `mode`; `AZURE.md`'s "Chain Priority"; `DATAMODEL.md`'s acquisition flow. Waits on Q1, and through PR 1b on Q9 and Q10 | |
 | 6 | Azure Arc | |
 
 Each PR updates `AZURE.md` and the CHANGELOG for what it ships, and `DATAMODEL.md` where it changes a
@@ -740,7 +809,8 @@ component, a lifetime or the acquisition flow (PR 1b, PR 5).
 - **PR 1a** changes two things: a token request over HTTP (a service principal, the environment's) now
   ends within `mssql_connection_timeout` where it had a fixed 30 s per HTTP phase, and a device-code
   sign-in can be interrupted. The CLI's and the device code's own requests are as they were.
-- **PR 1b** changes what § D0b lists as its cost, and holds a catalog to its principal (§ D6): a catalog
+- **PR 1b** absorbs a failed refresh while the held token has more than a minute left (§ D0b), changes
+  what § D0b lists as its cost, and holds a catalog to its principal (§ D6): a catalog
   whose `az` is logged in as another account, or whose secret is replaced with another identity, fails by
   name where today it would log new connections in as the other principal. Both are the owner's to accept
   first (Q9, Q10).
@@ -767,13 +837,23 @@ what closes #656: PR 2 for a VM, PR 6 for Arc, which Q5 would otherwise defer.
   - no `CHAIN` runs `env;workload_identity;managed_identity;cli` and falls through (today: env only, and
     its failure is final);
   - an unknown step is refused at ATTACH (today it is ignored beside a known one; `default` is mapped if
-    M1 finds it in use).
+    M1 finds it in use);
+  - **an unattended job can end at a sign-in prompt.** `CHAIN 'cli;interactive'` runs `cli` alone today
+    and its failure is final. With fall-through, an `az` that is installed and no longer logged in is
+    `Unavailable`, so a cron or CI job whose login lapsed prints a device code and waits up to 900 s
+    where it failed at once with "run az login". The same for `env;interactive` with no client secret;
+  - **a chain can change principal.** `CHAIN 'managed_identity;cli'` runs `cli` today, because
+    `managed_identity` is ignored. On an Azure VM with an identity it would log in as the VM's identity:
+    another principal for an unchanged secret.
 
-  As proposed, with a CHANGELOG entry under Changed, or keep the fixed priority and add the new steps to
-  it?
+  As proposed, with a CHANGELOG entry under Changed that names all five, or keep the fixed priority and
+  add the new steps to it? And for the fourth: should `interactive` reached by fall-through, not written
+  first, be refused where no one can answer it?
 - **Q2: fall-through.** On `Unavailable` only, with § D6's table (proposed), or on any failure? The table
   counts as unavailable what the owner's review asked about: the VM endpoint's "no identity" when none was
-  named, `az` installed and not logged in, and `env` without a client secret.
+  named, `az` installed and not logged in, and `env` without a client secret. It also counts a platform
+  this spec does not support as unavailable inside a chain (§ D2), so the default chain reaches `cli`
+  there.
 - **Q3: the live lane.** Which subscription, and who creates the VM, the Container App and the AKS
   cluster? Without them PR 2 to PR 5 ship on the mock and the measurements alone.
 - **Q4: withdrawn.** It asked whether the identity joins the cache key. There is no shared key now
@@ -783,6 +863,8 @@ what closes #656: PR 2 for a VM, PR 6 for Arc, which Q5 would otherwise defer.
 - **Q6: the budget.** The token gets `mssql_connection_timeout` of its own and the login keeps today's
   (proposed: nothing in the login path changes). Or one deadline for both, which means `Connect` and the
   login reads take a deadline: a change under `src/tds`, a PR of its own before PR 1a.
+  Either way, should the token's budget have a floor (10 s proposed, § D1), so that a connection timeout
+  lowered for a slow dial does not starve the request to Azure AD?
 - **Q7: a user-assigned identity inside a chain,** if the azure secret cannot carry it there: system-
   assigned only with `PROVIDER managed_identity` as the way to name one (proposed), or an MSSQL-side
   parameter beside `azure_tenant_id`?
@@ -795,7 +877,8 @@ what closes #656: PR 2 for a VM, PR 6 for Arc, which Q5 would otherwise defer.
   now does on request. Or keep the shared cache, which means going back to a key and a binding that five revisions
   did not get right.
 - **Q10: the binding.** A catalog stays with the step and the principal its ATTACH found (proposed,
-  § D6). It means a catalog whose step stops working, whose `az` is logged in as another account, or whose
+  § D6). It means a catalog whose step stops working, whose `az` is logged in as another account or set
+  to a subscription in another tenant, or whose
   secret is replaced with another identity fails until DETACH and ATTACH; a rotated secret for the same
   principal keeps working. Or let a catalog follow its secret and its chain, and accept that one pool can
   then hold connections of two principals.
@@ -804,11 +887,30 @@ what closes #656: PR 2 for a VM, PR 6 for Arc, which Q5 would otherwise defer.
   under `lazy_validation` too (§ D0b). With a managed identity, an identity endpoint that is not ready at
   boot then fails the ATTACH the option exists to keep alive. Keep it (proposed for PR 1b: no change of
   behaviour, and the failure is named), or let the first acquisition wait for the first login under
-  `lazy_validation`, which sets the binding then and cannot prompt?
+  `lazy_validation`, which sets the binding then and cannot prompt? The alternative has a cost of its
+  own: an `interactive` catalog attached that way could sign in only through a renewal, and § D0c's
+  renewal is bound, so it would have to be allowed to make a catalog's first acquisition.
 
 ## Revisions
 
-**Ninth (this one).** From the owner's reviews of the sixth, seventh and eighth revisions on #678
+**Tenth (this one).** From an independent read of the ninth revision, which found every code claim it
+checked correct and nothing above medium:
+- "one statement renews a catalog once" could not work by waiting for a call in flight: on one thread
+  the first call is over before the second starts. The renewal takes the statement's identity and
+  `CatalogToken` keeps the last renewal's outcome (§ D0c);
+- a platform this spec does not support is `Unavailable` inside a chain still choosing, so the default
+  chain reaches `cli` on Cloud Shell, Azure ML, Service Fabric and an unsupported Arc (§ D2, § D6, Q2);
+- `Get` is a table over the held token's remaining life, and a failed refresh no longer fails a login
+  beside a token with more than a minute left (§ D0b);
+- Q1 names two more changes for existing chains: an unattended job ending at a sign-in prompt, and a
+  chain changing principal;
+- the token's budget has a floor of 10 s (§ D1, Q6);
+- smaller: the principal check by claim; the later expiry kept whatever the order; `CatalogToken`
+  shared-owned across a DETACH; a `cli` refill's missing bound stated; the zeroing test on a live
+  buffer; the PR that adds the `workload_identity` step and `HttpPost`'s origin; rule 6 beside the
+  pod-identity override; an empty variable; the Makefile target that goes with the cache's test.
+
+**Ninth.** From the owner's reviews of the sixth, seventh and eighth revisions on #678
 (2026-11-29 and 11-30), which the seventh and eighth revisions answered roborev without reading:
 - **§ D2 rule 6:** in an AKS workload-identity pod, `managed_identity` named outright fell to the VM
   endpoint and got the node's identity, silently, and the binding held it. It is refused by name;
