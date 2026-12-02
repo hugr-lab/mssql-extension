@@ -276,6 +276,9 @@ bool DeclareDecimal(const ColumnConstant &c, std::string &out) {
 //! the constant (8114; review of #714).
 bool IsMoneyValue(const Value &value, bool small) {
 	const auto &type = value.type();
+	if (type.id() != LogicalTypeId::DECIMAL) {
+		return false;  // its own type decides (review of #714: the caller's guard reads the type passed beside it)
+	}
 	const uint8_t scale = DecimalType::GetScale(type);
 	if (scale > 4) {
 		return false;
@@ -314,7 +317,7 @@ bool DeclareMoneyOrByValue(const ColumnConstant &c, std::string &out) {
 	if (c.TypeIs({"money", "smallmoney"})) {
 		// The column's type, which keeps the comparison sargable, when it holds the constant; else the constant's own
 		// decimal, the column then compared as a decimal on the server -- as DuckDB compares it.
-		out = c.type.id() == LogicalTypeId::DECIMAL && IsMoneyValue(c.value, c.t == "smallmoney") ? c.t : c.OfValue();
+		out = IsMoneyValue(c.value, c.t == "smallmoney") ? c.t : c.OfValue();
 		return true;
 	}
 	if (c.TypeIs({"float", "real", "datetime", "smalldatetime"})) {
