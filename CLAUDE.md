@@ -30,7 +30,10 @@ src/
                         # key through duckdb-ext-common's secret_compute, D11-D14),
                         # backup_log_tail (the MQTL tail's blocks and records, PR 5) + backup_fuzzy (D11's
                         # status: FuzzySummary, TableFuzziness) + backup_transactions_function (the log's
-                        # transactions and records),
+                        # transactions and records), backup_recovery (spec 090 PR 1, restore mode: RecoveredPage --
+                        # D8's page model --, RecoverTail -- the tail redone, the transactions open at LastLSN undone --,
+                        # PlanRecovery's units and guards, DDL in the tail among them; the RecoveredPages overlay a
+                        # second PageStore reads first),
                         # backup_scan_function / _table_changes_function (the scan; a table's row changes,
                         # PR 4c-3) sharing backup_scan_internal.hpp, the changes' collector in
                         # backup_change_collector (ChangeCollector, LoneRows, PlacedChanges),

@@ -1589,6 +1589,10 @@ flowchart BT
   tail --> scan
   tail --> log["mssql_backup_transactions<br/>mssql_backup_transaction_records"]
   store --> tail
+  tail --> rec090["restore mode (spec 090 PR 1)<br/>backup_recovery: RecoverTail -- redo, then undo<br/>of the open transactions; RecoveredPages overlay"]
+  model --> rec090
+  rec090 --> store2["a second PageStore over the same PageIndex:<br/>recovered pages first, the tail's PFS bytes<br/>(recovery := true, ScanBindData::Store)"]
+  store2 --> scan
 ```
 
 - **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads family
@@ -1609,6 +1613,39 @@ flowchart BT
   its own tail). `mssql_backup_transaction_records` walks the tail again through a cursor -- the summary read
   only when `transaction_status` is selected --, a row image laid on a page of its own and staged by `RecordStager` into the
   table's columns, built into a VARIANT.
+
+- **Restore mode** (spec 090 PR 1, `recovery := true`, the ATTACH's `recovery`): `OpenedBackup::Recovered`, a stage
+  beside the fuzzy summary (built once per opened backup, at a scan's init under the statement's bound files; waits in
+  100 ms slices for another statement building it; a `FormatError` kept as its error, a file change or a pending page
+  not; reserved by `ReservedBytes` as it grows and handed to the opened-file cache's estimate, `StatementRecovered`),
+  runs `RecoverTail` (`backup_recovery`, DuckDB-free) with the plan `PlanRecovery` makes of the whole model.
+  ```mermaid
+  flowchart LR
+    plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE, columnstore, layout<br/>defining: the catalog rows a DDL changes"] --> run
+    cursor["LogTailCursor<br/>records before LastLSN"] --> run["Recovery::Run"]
+    run --> redo["redo: a row record newer than its page's state<br/>(the copy, else FORMAT_PAGE: empty or its image);<br/>PFS: every record's after image"]
+    run --> guard["NoteDefining: a catalog row changed →<br/>its table unrecoverable (DDL in the tail)"]
+    run --> held["records of transactions begun in the tail,<br/>dropped at their COMMIT / ABORT"]
+    held --> undo["undo the transactions open at LastLSN,<br/>newest first: heap / LOB physically,<br/>clustered by key (per-unit key index), PFS"]
+    redo --> state["RecoveredState: pages (D8 model: header + slots),<br/>allocated, formatted by unit, unrecoverable"]
+    undo --> state
+    guard --> state
+    state --> overlay["RecoveredPages: rendered pages + PFS overrides"]
+  ```
+  A page under recovery is its 96-byte header and its slots' records (`RecoveredPage`, D8: an empty string an empty
+  slot; records need not fit while recovery runs, the rendered page must, or its unit is unrecoverable). Redo takes a
+  page's state from its copy when the copy is older than the record (a page with no base is judged at the end by its
+  allocation); `RedoRowRecord` / `UndoRowRecord` are the per-record steps (`fuzz_backup_recovery`). The rendered pages
+  and the PFS bytes the tail set form a `RecoveredPages` overlay that a second `PageStore` reads before the copies
+  (`PageStore::FromRecovered`, `IsLive`), so every reader above the store -- records, LOB trees, the stager -- reads
+  recovered pages without knowing it (D8). A unit's pages are its IAM chain as copied (no IAM record is redone, D2)
+  plus the pages the tail laid out for it, less those the tail freed or gave to another unit (`ListUnitPages`, by
+  `RecoveredPages::owner`: the last FORMAT_PAGE's unit). Undo walks the open transactions' records newest first and
+  passes over a compensation record and what it already undid (ARIES: `LogRecord::COMPENSATION`, its undo-next LSN).
+  A table any of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one
+  recovery does not cover (guarded, system, internal) is read from them with D11's status. Not yet:
+  a differential's tail, the catalog itself (DDL in the tail is the guard; owner, 2026-12-03: recover it and give the
+  table in its committed schema, its schema change visible to the importer), lake mode (pending images).
 
 - **Encrypted and TDE backups** (spec 087): key material only through an `mssql_backup_key` secret
   (`backup_key_secret` [DuckDB]: checked at CREATE SECRET; `SelectContentKey` chooses one per file by D3 --
@@ -1902,6 +1939,7 @@ flowchart LR
 | 060 | `codec/target_string_type` — a string column's stated SQL Server type on the `LogicalType` (layer 5), read by both DDL translators and the BCP metadata builders. **Layer 3 now reports it**: `MSSQLTableEntry` hands DuckDB `MSSQLColumnInfo::NativeDuckDBType()` rather than a bare VARCHAR, gated by `mssql_catalog_native_types` — which is why the filter encoder had to learn to see through the no-op cast DuckDB inserts. `MSSQLCatalog` gains the collation rules (`ResolveVarcharCollation`, `WireVarcharCollation`) and the endpoint guarantees (`RequiresSingleByteText`, `ValidateStringTargets`, `ValidateTableOptions`) so CREATE TABLE, CTAS and COPY cannot drift apart on them |
 | 079 | The remote-pushdown path (above): `pushdown/` — the thread-local table resolution, the T-SQL writer (the one list of what pushes), `mssql::OrderTerm` / `OrderKeyFragment` shared with `MSSQLOptimizer`; `mssql_scan` / `mssql_scan_params` gain `column_types` and an EXPLAIN rendering |
 | 085 | The backup reader above (`src/backup/`, no TDS, no catalog): `ByteSource` over DuckDB's file system, the MTF walk, the MSSQLBAK container with XPRESS / ZSTD, the backup set's headers, `OpenedHeaders`, `PageIndex` / `PassSearch` / `AllocationMap`; `mssql_backup_info` |
+| 090 | Restore mode above (PR 1): `backup_recovery` -- `RecoveredPage` (D8's page model), `RecoverTail` (redo, then undo of the transactions open at LastLSN), `PlanRecovery` (units, guards, the catalog rows a DDL changes) -- and the `RecoveredPages` overlay a second `PageStore` reads first; `OpenedBackup::Recovered`, a cached stage beside the fuzzy summary |
 | 057 | The write path above. `codec::ResolveWriteColumnOps` resolves a `ScatterArm` per column so the encode loop carries no type test, and one `RowFallback` takes the whole chunk row-major. Both sinks become `ParallelSink`, with writers claimed per thread against a `parallel_writer_limit` (spec 070 W2 makes that claim a per-chunk retry behind a columnstore warm-up gate). CTAS stops using the transaction's pinned connection entirely — its DDL and its rows both go to pool connections, so `ROLLBACK` undoes neither and the compensation is `mssql_ctas_drop_on_failure`'s DROP, wired to `~CTASExecutionState` as well as to the sink's catch blocks. `LogicalTypeId::UTINYINT` becomes the resolved type of a SQL Server `tinyint` column (one unsigned byte), leaving `TINYINT` to mean a signed source that travels as a smallint |
 
 ## Where to read the code

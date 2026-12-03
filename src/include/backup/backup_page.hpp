@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -152,10 +153,25 @@ public:
 	const PageStore *store;
 };
 
+//! Spec 090 restore mode: the pages recovery rebuilt (8 KB each) and the allocation its PFS bytes changed, by page
+//! (file << 32 | page). A page store given them answers from them before the copies (D8: rebuilt pages are page
+//! sources like any other).
+struct RecoveredPages {
+	std::unordered_map<uint64_t, std::vector<uint8_t>> pages;
+	std::unordered_map<uint64_t, bool> allocated;
+	//! The unit each page the tail laid out or recovery changed belongs to at LastLSN (RecoveredState::owner).
+	std::unordered_map<uint64_t, uint64_t> owner;
+
+	static uint64_t Key(uint16_t file, uint32_t page) {
+		return (static_cast<uint64_t>(file) << 32) | page;
+	}
+};
+
 class PageStore {
 public:
-	//! Pages located by `index`, alive as `allocation` says; both are kept by reference.
-	PageStore(const PageIndex &index, const AllocationMap &allocation);
+	//! Pages located by `index`, alive as `allocation` says; both are kept by reference. With `recovered` (kept by
+	//! reference too), a page it rebuilt is read from it and a page whose PFS byte it changed is live as it says.
+	PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered = nullptr);
 	PageStore(PageIndex &&, const AllocationMap &) = delete;
 	PageStore(const PageIndex &, AllocationMap &&) = delete;
 
@@ -195,8 +211,14 @@ private:
 	//! Fetch's checks of live page `want`'s copy (`copied`: whether the backup carries one), its bytes in `out`.
 	PageState CheckCopy(const PagePointer &want, bool copied, Page &out) const;
 
+	//! Live as the recovered PFS bytes say, else as the allocation map does.
+	bool IsLive(uint16_t file, uint32_t page) const;
+	//! The recovered page `file`:`page` into `out` (its header read); false when recovery did not rebuild it.
+	bool FromRecovered(uint16_t file, uint32_t page, Page &out) const;
+
 	const PageIndex &index_;
 	const AllocationMap &allocation_;
+	const RecoveredPages *recovered_;
 };
 
 }  // namespace backup

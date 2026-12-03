@@ -81,8 +81,14 @@ struct LogRecord {
 	//! (48 bytes or more).
 	bool has_allocation_unit = false;
 	uint64_t allocation_unit = 0;
-	//! The previous record of its transaction (@4), zero for the first.
+	//! The previous record of its transaction (@4), zero for the first; a compensation record's (COMPENSATION) the
+	//! record its rollback undoes next -- ARIES's undo-next LSN (measured on 2025: never the transaction's previous
+	//! record).
 	Lsn previous;
+	//! The header's flag bits (@14). COMPENSATION: a compensation record, a rollback's (measured on 2025: every record
+	//! of a rolled-back transaction's undo, and a ROLLBACK TO a savepoint's in a committed one).
+	uint16_t flags = 0;
+	static constexpr uint16_t COMPENSATION = 0x0001;
 	//! The record's bytes, its header first, up to the next record (or the slot array): valid only while
 	//! the record is visited (ForEach) or until the cursor's next record (LogTailCursor::Next).
 	const uint8_t *bytes = nullptr;

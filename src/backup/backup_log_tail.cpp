@@ -153,6 +153,7 @@ void ParseLogBlock(const uint8_t *block, size_t size, size_t header_bytes, const
 		record.previous.vlf = U32(r + 4);
 		record.previous.block = U32(r + 8);
 		record.previous.slot = U16(r + 12);
+		record.flags = U16(r + 14);
 		record.lsn.slot = static_cast<uint16_t>(i + 1u);
 		record.transaction = (static_cast<uint64_t>(U16(r + 20)) << 32) | U32(r + 16);
 		record.op = r[22];

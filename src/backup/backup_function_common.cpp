@@ -98,7 +98,7 @@ std::string FuzzyParameterOf(const named_argument_map_t &named, const char *func
 
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo) {
+							   const char *function, FuzzinessMemo *memo, const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return TableFuzziness();
 	}
@@ -109,20 +109,22 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 	const std::string what = StringUtil::Format(
 		"%s is %s in this backup: %u transaction(s) open at its LastLSN changed it (their changes may show), "
 		"%u finished transaction(s) changed pages after their copy (those changes are missing); its rows are "
-		"each page's as the backup copied it",
-		name, fuzzy.Status(), fuzzy.open_transactions, fuzzy.stale_transactions);
+		"each page's as the backup copied it%s",
+		name, fuzzy.Status(), fuzzy.open_transactions, fuzzy.stale_transactions,
+		not_recovered.empty() ? std::string() : " (not recovered: " + not_recovered + ")");
 	if (mode == FuzzyMode::Error) {
 		throw InvalidInputException(
 			"%s: %s. Refused (fuzzy := 'error'); fuzzy := 'warn' reads it anyway, as SQL Server would before "
-			"recovery (spec 090 replays the tail)",
-			function, what);
+			"recovery%s",
+			function, what, not_recovered.empty() ? "; recovery := true reads it as RESTORE gives it" : "");
 	}
 	DUCKDB_LOG_WARNING(context, "%s: %s (fuzzy := 'error' refuses it)", function, what);
 	return fuzzy;
 }
 
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
-						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function) {
+						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
+						 const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return;
 	}
@@ -143,7 +145,7 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	}
 	if (tail) {
 		CheckFuzzyUnits(context, *tail, *catalog.pages->store, units, name, mode, function,
-						&catalog.opened.backup->Fuzziness());
+						&catalog.opened.backup->Fuzziness(), not_recovered);
 	}
 }
 
@@ -164,7 +166,7 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 	throw PendingPageError(
 		"backup: page " + e.page.ToString() +
 			" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-			"backup), which is not replayed yet (no copy of its own -- a zero unit, a pad or none -- in a "
+			"backup), replayed only under recovery := true (no copy of its own -- a zero unit, a pad or none -- in a "
 			"backup of one data pass, the page formatted in its tail)",
 		e.store);
 }

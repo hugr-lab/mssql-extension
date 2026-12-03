@@ -157,7 +157,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -332,8 +332,8 @@ BACKUP_LOB_SRCS=("${BACKUP}/backup_lob_map.cpp")
 BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_fuzzy.cpp")
 BACKUP_OBJS=""
 if want backup_mtf || want backup_container || want backup_xpress || want backup_page || want backup_catalog ||
-	want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci ||
-	want backup_pvk || want backup_keyblob || want backup_enc_chain || want backup_cs_container; then
+	want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_recovery ||
+	want backup_page_ci || want backup_pvk || want backup_keyblob || want backup_enc_chain || want backup_cs_container; then
 	ensure_openssl
 	BACKUP_OBJS="$(compile_objs backup "${BACKUP_SRCS[@]}")"
 fi
@@ -347,7 +347,7 @@ want backup_pvk && build_harness fuzz_backup_pvk fuzz_backup_pvk.cc ${BACKUP_OBJ
 want backup_keyblob && build_harness fuzz_backup_keyblob fuzz_backup_keyblob.cc ${BACKUP_OBJS}
 want backup_enc_chain && build_harness fuzz_backup_enc_chain fuzz_backup_enc_chain.cc ${BACKUP_OBJS}
 if want backup_catalog || want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci ||
-	want backup_cs_container; then
+	want backup_cs_container || want backup_recovery; then
 	BACKUP_CATALOG_OBJS="$(compile_objs backup_catalog "${BACKUP_CATALOG_SRCS[@]}")"
 fi
 want backup_catalog && build_harness fuzz_backup_catalog fuzz_backup_catalog.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
@@ -369,9 +369,16 @@ fi
 want backup_cd && build_harness fuzz_backup_cd fuzz_backup_cd.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
 # The log tail (spec 085 PR 5): ParseLogBlock, RestoreSectorParity, RowLogElements, LogTailCursor,
 # SummarizeLogTail.
-if want backup_log; then
+if want backup_log || want backup_recovery; then
 	BACKUP_LOG_OBJS="$(compile_objs backup_log "${BACKUP_LOG_SRCS[@]}")"
-	build_harness fuzz_backup_log fuzz_backup_log.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOG_OBJS}
+fi
+want backup_log && build_harness fuzz_backup_log fuzz_backup_log.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOG_OBJS}
+# Spec 090's restore mode: RecoveredPage (FromCopy, Render, StoredRecordLength) and one row record redone or undone
+# over it (RedoRowRecord, UndoRowRecord).
+if want backup_recovery; then
+	BACKUP_RECOVERY_OBJS="$(compile_objs backup_recovery "${BACKUP}/backup_recovery.cpp")"
+	build_harness fuzz_backup_recovery fuzz_backup_recovery.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOG_OBJS} \
+		${BACKUP_RECOVERY_OBJS}
 fi
 
 # PAGE compression (spec 086 PR 2): ReadPageCompression, and CdRow::Read with a page's compression information.
@@ -491,7 +498,7 @@ fi
 
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
-	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci \
+	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci \
 	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue

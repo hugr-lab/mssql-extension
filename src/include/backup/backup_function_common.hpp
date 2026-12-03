@@ -50,15 +50,19 @@ std::string FuzzyParameterOf(const named_argument_map_t &named, const char *func
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by
 //! name (error). `name` ("dbo.t") is what it is called there, `function` the caller; `memo`, when given,
 //! keeps the units' answers (the backup's FuzzinessMemo, whose tail and pages these are). Returns the status.
+//! `not_recovered`: why a scan asked for restore mode reads the table as copied (spec 090: a guarded table, a system
+//! table), said in place of the advice to ask for it.
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo = nullptr);
+							   const char *function, FuzzinessMemo *memo = nullptr,
+							   const std::string &not_recovered = std::string());
 //! CheckFuzzyUnits with the tail of `catalog`'s backup read for the statement (stage 5), through its files:
 //! what every function that reads a table's pages does before it reads them. A tail that cannot be read
 //! leaves the status unknown: refused under 'error', said under 'warn' (naming `given`, the table as the
 //! call named it).
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
-						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function);
+						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
+						 const std::string &not_recovered = std::string());
 //! A zero copy beside one data pass (2017): a PendingPageError when the backup's tail formats the page
 //! (taken into use while the backup ran), else the FormatError it is, saying why. In-row and off-row
 //! pages alike.

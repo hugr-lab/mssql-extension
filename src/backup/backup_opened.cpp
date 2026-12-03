@@ -774,8 +774,144 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 }
 
 bool OpenedBackup::HoldsTailReservation() const {
-	std::lock_guard<std::mutex> guard(fuzzy_lock_);
-	return fuzzy_memory_ != nullptr;
+	{
+		std::lock_guard<std::mutex> guard(fuzzy_lock_);
+		if (fuzzy_memory_) {
+			return true;
+		}
+	}
+	std::lock_guard<std::mutex> guard(recovery_lock_);
+	return recovery_memory_ != nullptr;
+}
+
+uint64_t RecoveredBackup::MemoryBytes() const {
+	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
+					 pages.owner.size() * 40 + units.size() * 32;
+	for (const auto &f : formatted) {
+		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
+	}
+	for (const auto &u : unrecoverable) {
+		bytes += 64 + u.second.capacity();
+	}
+	for (const auto &u : guarded) {
+		bytes += 64 + u.second.capacity();
+	}
+	return bytes;
+}
+
+std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &context, const CatalogModel &model,
+															   bool *built) const {
+	if (built) {
+		*built = false;
+	}
+	std::unique_lock<std::mutex> guard(recovery_lock_);
+	while (recovery_building_) {
+		// Another statement recovers it: wait for it in slices, so an interrupt still ends this one.
+		recovery_built_.wait_for(guard, std::chrono::milliseconds(100));
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	}
+	if (recovered_) {
+		return recovered_;
+	}
+	if (!recovery_error_.empty()) {
+		throw FormatError(recovery_error_);
+	}
+	const auto &set = headers_->Set();
+	const auto &family = *headers_->families.front();
+	const std::string path = headers_->Path(family.file);
+	if (set.kind != BackupKind::Full) {
+		recovery_error_ = "backup file \"" + path + "\": restore mode recovers a full backup's own tail; " +
+						  (set.kind == BackupKind::Log ? "a log backup is not a state of the database"
+													   : "a differential's is not built yet (spec 090)");
+		throw FormatError(recovery_error_);
+	}
+	const std::string tde = headers_->TdeLogRefusal();
+	if (!tde.empty()) {
+		recovery_error_ = tde + ": its tail cannot be recovered";
+		throw FormatError(recovery_error_);
+	}
+	if (!pages_ || !tables_) {
+		throw InternalException("backup: recovery asked of an entry with no pages (EnsureTables)");
+	}
+	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
+	std::unique_ptr<ReservedBytes> memory(
+		new ReservedBytes(BufferManager::GetBufferManager(context), "backup file \"" + path + "\": its recovery"));
+	auto out = std::make_shared<RecoveredBackup>();
+	recovery_building_ = true;
+	guard.unlock();
+	try {
+		try {
+			RecoveryPlan plan = PlanRecovery(model);
+			LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(set.software_major));
+			LogTailCursor cursor(tail);
+			memory->Hold(LOG_CURSOR_BYTES);
+			const PageStore &store = *pages_->store;
+			const BootstrapTables &tables = *tables_;
+			UnitPageLister list = [&store, &tables](uint64_t auid) {
+				for (const auto &u : tables.allocation_units) {
+					if (u.auid == auid) {
+						return backup::UnitPages(store, u);	 // the free function, not the entry's cache
+					}
+				}
+				return std::vector<PagePointer>();
+			};
+			TailBounds bounds;
+			bounds.first = set.first_lsn;
+			bounds.last = set.last_lsn;
+			bounds.checkpoint = set.checkpoint_lsn;
+			RecoveredState state = RecoverTail(store, cursor, bounds, plan, list, [&context, &memory](uint64_t bytes) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				memory->Hold(LOG_CURSOR_BYTES + bytes);
+			});
+			std::vector<uint8_t> rendered;
+			for (const auto &p : state.pages) {
+				if (p.second.Render(rendered)) {  // the ones that do not fit were made unrecoverable by RecoverTail
+					out->pages.pages[p.first] = rendered;
+				}
+			}
+			out->pages.allocated = std::move(state.allocated);
+			out->pages.owner = std::move(state.owner);
+			out->formatted = std::move(state.formatted);
+			out->unrecoverable = std::move(state.unrecoverable);
+			out->guarded = std::move(plan.guarded);
+			for (const auto &u : plan.units) {
+				out->units.insert(u.first);
+			}
+			out->redone = state.redone;
+			out->undone = state.undone;
+			out->open_transactions = state.open_transactions;
+			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+		} catch (FileChangedError &e) {
+			throw FileChangedError("backup file \"" + path + "\": its log tail: " + WithoutPrefix(e));
+		} catch (FormatError &e) {
+			// The tail and the copies do not change while the files do not: kept, not read again (a page with no copy
+			// of its own is no error here, RecoverTail's CopyOf).
+			const std::string why = "backup file \"" + path + "\": its recovery: " + WithoutPrefix(e);
+			guard.lock();
+			recovery_error_ = why;
+			guard.unlock();
+			throw FormatError(why);
+		}
+		memory->Hold(out->MemoryBytes());  // the cursor gone
+	} catch (...) {
+		guard.lock();
+		recovery_building_ = false;
+		recovery_built_.notify_all();
+		throw;
+	}
+	guard.lock();
+	recovered_ = out;
+	recovery_memory_ = std::move(memory);
+	recovery_building_ = false;
+	recovery_built_.notify_all();
+	if (built) {
+		*built = true;
+	}
+	return recovered_;
 }
 
 void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<OpenedBackup> &backup) {
@@ -793,10 +929,14 @@ void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<Ope
 }
 
 void OpenedBackup::ReleaseTailReservation() const {
-	std::unique_ptr<ReservedBytes> memory;
+	std::unique_ptr<ReservedBytes> memory, recovery;
 	{
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
 		memory = std::move(fuzzy_memory_);
+	}
+	{
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		recovery = std::move(recovery_memory_);
 	}
 	// Given back outside the lock (FreeReservedMemory only adjusts a counter).
 }
@@ -833,6 +973,16 @@ const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStateme
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
 	return tail;
+}
+
+std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
+														  const CatalogModel &model) {
+	bool built = false;
+	auto recovered = opened.backup->Recovered(context, model, &built);
+	if (built && !opened.cache_key.empty()) {
+		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
+	}
+	return recovered;
 }
 
 const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement &opened, const char *function) {
@@ -877,6 +1027,12 @@ bool OpenedBackup::Reweigh() {
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
 		if (fuzzy_) {
 			bytes += fuzzy_->MemoryBytes();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		if (recovered_) {
+			bytes += recovered_->MemoryBytes();
 		}
 	}
 	bytes += fuzziness_.MemoryBytes();

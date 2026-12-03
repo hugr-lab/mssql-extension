@@ -1,6 +1,6 @@
 # Spec 090: redo and undo of a backup's own log tail
 
-Status: **draft**, 2026-11-05. Not started. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
+Status: **PR 1 (restore mode for a full) in review**, 2026-12-03 (§ PR plan below); draft of 2026-11-05. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
 mode, `base`, the changed set). Series overview: `../README.md`. Markers and source abbreviations as
 in 085; the owner's decisions as DQ-nn ([decisions.md](../085-backup-reader-core/decisions.md)).
 
@@ -114,6 +114,55 @@ log backups (R§8 phase 4 stays out).
   table under recovery, the pages it holds and the setting: never a crash. The recovered state kept in
   the `OpenedBackup` (§ Surface) counts in that cache entry's estimated memory and is evicted with it;
   an evicted state costs a second recovery, never a wrong answer.
+
+- **D10 — DDL in the tail is recovered, in the committed schema (owner, 2026-12-03).** A table whose schema
+  changed while the backup ran is recovered too: in the schema it has at `LastLSN` when the DDL transaction
+  committed, in its old one when it rolled back or stayed open. Recovery first decides which DDL committed in the
+  tail and so which catalog form each table takes, then recovers its rows in that form. The schema changes it finds
+  are visible in a table function of their own (what changed in each table's schema: a `recovery :=` form of
+  `mssql_backup_schema_changes`, the copy's catalog against the recovered one, or a sibling), so that the importer
+  applies them before it loads the rows. The owner's words: "нужно восстанавливать таблицы схема которых была
+  изменена … в итоговой схеме если транзакция изменения схемы была закомичена", and "изменения должны появится в
+  отдельном представлении (табличной функции) что бы понять как изменилась схема таблицы и применить ее перед
+  загрузкой данных в ducklake". Until it is built, D7's guard stands (PR 1): such a table is `unrecoverable`.
+
+## PR plan
+
+- **PR 1 -- restore mode for a full** (tasks 1-5 for a full, less D9's spill; 8, 9 in part, 10 in part, 11, 12):
+  - `backup_recovery` (DuckDB-free): `RecoveredPage` (D8's model: the 96-byte header and the slots' records,
+    `StoredRecordLength`, `Render`); `RecoverTail` -- redo of the seven row operations on the user tables' base
+    rowsets (heap, clustered, LOB), FORMAT_PAGE laid out empty or from its logged image (whole, or the page's head
+    and its slot array: the last page of a bulk load, measured), every PFS record's after image (one byte or a run
+    of eight: an extent; taken whatever the PFS page's copy holds, since a page's liveness reads its GAM page too,
+    which may be copied before the extent was taken: fixture `load_full`, 106 rows), then undo of the transactions
+    open at `LastLSN` newest first (heap / LOB physically, clustered by key through a per-unit key index, their PFS
+    bytes); `PlanRecovery` (units, D7's guards, and the catalog rows a DDL changes: sysallocunits, sysrowsets,
+    sysrscols, sysschobjs, syscolpars, sysidxstats / sysiscols at index id <= 1, counters and the modify date
+    aside -- a row the tail changes names its table by its key, a compensation by its transaction's changes, and
+    makes it `unrecoverable`, D10's floor). A compensation record (header flag 0x0001 @14, measured: every record of a
+    rollback's undo, a savepoint's too) is redone and never undone; undo passes over the records of its transaction
+    after its undo-next LSN (@4). A tail not read whole is refused, as D11's summary refuses it. A page with no copy of
+    its own (a zero or pad copy, one that does not verify) is a page with no base. The guards apply "with tail
+    records": a guarded table is read as copied, D11's status deciding.
+  - The overlay: `RecoveredPages` (rendered pages, PFS overrides) read first by a second `PageStore`; a unit's pages
+    its IAM chain as copied plus the pages the tail laid out for it, less those it freed or gave to another unit.
+  - `OpenedBackup::Recovered`: built once per opened backup, reserved (`ReservedBytes`, counted against
+    `memory_limit`, refused by name past it) and handed to the opened-file cache's estimate; its error kept.
+  - Surface: `mssql_backup_scan(…, recovery := true)` and the ATTACH option `recovery`, **off by default** (owner,
+    2026-12-03: D3's default is taken once spec 090 is done, "включить можно будет после того как доделаем 90"). An unrecoverable
+    table follows `fuzzy :=` (D7). A differential is refused, TDE refused.
+  - Tests: `compare_rows.sh RECOVERY` / `compare_rows.py --recovery` (every recovered table equal to RESTORE,
+    `_mssql_rid` = `%%physloc%%` for a heap), `test_backup_recovery`, `mssql_backup_recovery.test`,
+    `fuzz_backup_recovery`. Measured on 2025: `fuzzy_full`, `fuzzy_xpress` (589k rows, 8 tables), `load_full`,
+    `load_xpress`, `tail_window_full` (11 tables recovered, the 6 with DDL in the tail unrecoverable) and
+    `open_tail_full` equal RESTORE; the same on 2022.
+- **PR 2 -- DDL in the tail (D10)**: the catalog base tables recovered first, with the IAM / GAM / SGAM records and
+  the page images of an index build, the model built from them; the tables in their committed schema; the schema
+  changes as a table function.
+- **PR 3 -- a full with its differential** (task 5's second half), and D9's buffer-managed state (spill, acceptance
+  8).
+- **PR 4 -- the guards' extensions**: ROW / PAGE records, a columnstore's delta stores and delete bitmaps.
+- Then chain mode (DQ-52).
 
 ## Rules
 

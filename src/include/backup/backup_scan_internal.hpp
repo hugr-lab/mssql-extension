@@ -49,6 +49,15 @@ struct ScanBindData : public TableFunctionData {
 	idx_t max_memory = 0;
 	//! D11's `fuzzy` as the call (or the attached catalog) gave it; "" = the setting mssql_backup_fuzzy.
 	std::string fuzzy;
+	//! Spec 090 restore mode (`recovery := true`): the table read as RESTORE ... WITH RECOVERY leaves it.
+	bool recovery = false;
+	//! Set at init when `recovery` holds and the table is recovered (OpenedBackup::Recovered): its pages are read
+	//! through its store. Null otherwise, or for a table recovery could not make exact (read as copied, D7).
+	mutable std::shared_ptr<const RecoveredBackup> recovered;
+	//! The pages the scan reads: the recovered state's when recovered, else the backup's copies.
+	const PageStore &Store() const {
+		return recovered ? *recovered->store : *catalog->pages->store;
+	}
 	//! Spec 093 T8: `geometry_as` and (T8c) `datetime2_7_as` as the call (or the attached catalog, or for
 	//! the latter the setting, read at bind) gave them; "" = the default.
 	TypeFormOptions form_options;
@@ -72,6 +81,8 @@ struct ScanBindData : public TableFunctionData {
 		copy->max_threads = max_threads;
 		copy->max_memory = max_memory;
 		copy->fuzzy = fuzzy;
+		copy->recovery = recovery;
+		copy->recovered = recovered;
 		copy->form_options = form_options;
 		copy->catalog = catalog;
 		copy->entry = entry;
@@ -87,7 +98,7 @@ struct ScanBindData : public TableFunctionData {
 		const auto &other = other_p.Cast<ScanBindData>();
 		return paths == other.paths && diff == other.diff && at.Same(other.at) && schema == other.schema &&
 			   table == other.table && max_threads == other.max_threads && max_memory == other.max_memory &&
-			   fuzzy == other.fuzzy && Forms() == other.Forms();
+			   fuzzy == other.fuzzy && recovery == other.recovery && Forms() == other.Forms();
 	}
 	//! Every EXECUTE binds again: the file is read at bind.
 	bool SupportStatementCache() const override {

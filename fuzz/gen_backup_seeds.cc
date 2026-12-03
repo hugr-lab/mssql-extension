@@ -30,6 +30,9 @@
 // pages (flag 0x0800, [96:8192] under the DEK). backup_keyblob: a PLAINTEXTKEYBLOB of each algorithm.
 // backup_pvk: a 1024-bit RSA key generated here as a PVK (after its magic, which the harness writes), not
 // encrypted and encrypted under "password" -- a new key on every run of this program.
+// Spec 090 PR 1: backup_recovery (fuzz_backup_recovery's format: options, a page's head and slot array, row log
+// records) -- a heap's redo, a clustered page's (an insert, a ghost and its re-insert, modifies by key, a split's
+// delete, an expunge), a page laid out from its image, a LOB page's, and a heap's physical undo.
 
 #include <array>
 #include <cstdint>
@@ -704,8 +707,135 @@ static void LobSeeds() {
 	Write("backup_lob", "map", map);
 }
 
+// ---------------------------------------------------------------- backup_recovery (spec 090 PR 1)
+//! A FixedVar record of one int column: status A 0x10 (a null bitmap), its fixed part's end, the int, its column
+//! count and null bitmap.
+static Bytes IntRow(uint32_t v) {
+	Bytes r = {0x10, 0x00, 0x08, 0x00, 0, 0, 0, 0, 0x01, 0x00, 0x00};
+	Put32(r, 4, v);
+	return r;
+}
+
+//! A row log record as fuzz_backup_recovery takes it: a u16 length, then op, context, u16 slot, u16 fixed-part
+//! length, the fixed part (MODIFY_ROW's offset @56 and size @58, DELETE_SPLIT's row count @54) and its elements
+//! (a u16 count, the u16 lengths, each element 4-aligned).
+static Bytes RowLog(uint8_t op, uint8_t context, uint16_t slot, const std::vector<Bytes> &elements, uint16_t offset = 0,
+					uint16_t size = 0, uint16_t split_rows = 0) {
+	const uint16_t fixed = 62;
+	Bytes rec(fixed, 0);
+	Put16(rec, 54, split_rows);
+	Put16(rec, 56, offset);
+	Put16(rec, 58, size);
+	Bytes counts(2 + 2 * elements.size(), 0);
+	Put16(counts, 0, static_cast<uint16_t>(elements.size()));
+	for (size_t i = 0; i < elements.size(); i++) {
+		Put16(counts, 2 + 2 * i, static_cast<uint16_t>(elements[i].size()));
+	}
+	rec.insert(rec.end(), counts.begin(), counts.end());
+	while (rec.size() % 4) {
+		rec.push_back(0);
+	}
+	for (const auto &e : elements) {
+		rec.insert(rec.end(), e.begin(), e.end());
+		while (rec.size() % 4) {
+			rec.push_back(0);
+		}
+	}
+	Bytes out(8, 0);
+	Put16(out, 0, static_cast<uint16_t>(6 + rec.size()));
+	out[2] = op;
+	out[3] = context;
+	Put16(out, 4, slot);
+	Put16(out, 6, fixed);
+	out.insert(out.end(), rec.begin(), rec.end());
+	return out;
+}
+
+//! fuzz_backup_recovery's input: options, the page as its head (header and records) and its slot array, records.
+static Bytes RecoveryInput(uint8_t options, const Bytes &page, const std::vector<Bytes> &records) {
+	const uint16_t slots = static_cast<uint16_t>(page[22] | (page[23] << 8));
+	size_t head = 96;
+	for (uint16_t s = 0; s < slots; s++) {
+		const size_t at = static_cast<size_t>(page[8190 - 2 * s] | (page[8191 - 2 * s] << 8));
+		head = std::max<size_t>(head, at + 64);	 // past each record (the seeds' records are short)
+	}
+	head = std::min<size_t>(head, 8192 - 2 * slots);
+	Bytes out = {options};
+	Bytes h(2, 0);
+	Put16(h, 0, static_cast<uint16_t>(head));
+	out.insert(out.end(), h.begin(), h.end());
+	out.insert(out.end(), page.begin(), page.begin() + static_cast<std::ptrdiff_t>(head));
+	Put16(h, 0, static_cast<uint16_t>(2 * slots));
+	out.insert(out.end(), h.begin(), h.end());
+	out.insert(out.end(), page.end() - 2 * slots, page.end());
+	for (const auto &r : records) {
+		out.insert(out.end(), r.begin(), r.end());
+	}
+	return out;
+}
+
+static void RecoverySeeds() {
+	const uint8_t FORMAT = 0x01, INSERT = 0x02, DELETE = 0x03, MODIFY = 0x04, COLUMNS = 0x06, SPLIT = 0x0b,
+				  EXPUNGE = 0x0d;
+	const uint8_t HEAP = 0x01, CLUSTERED = 0x02, TEXT_MIX = 0x05, GHOST = 0x13;
+	const Bytes lock = {0, 0, 0, 0};
+	auto four = [](uint32_t v) {
+		Bytes b(4, 0);
+		Put32(b, 0, v);
+		return b;
+	};
+	auto key = [&](uint32_t v) {
+		Bytes k = {0x16};
+		const Bytes f = four(v);
+		k.insert(k.end(), f.begin(), f.end());
+		k.push_back(0x01);
+		k.push_back(0x00);
+		k.push_back(0x00);
+		return k;
+	};
+	// Redo on a heap: rows inserted into an empty page, one modified, one deleted.
+	Write("backup_recovery", "heap_redo",
+		  RecoveryInput(0, RecordPage({}),
+						{RowLog(INSERT, HEAP, 0, {IntRow(1)}), RowLog(INSERT, HEAP, 1, {IntRow(2)}),
+						 RowLog(MODIFY, HEAP, 0, {four(1), four(7)}, 4, 4), RowLog(DELETE, HEAP, 1, {IntRow(2)})}));
+	// Redo on a clustered page keyed by the int: an insert between two rows, a delete ghosting a row, the row
+	// re-inserted over its own ghost, a modify by key, a MODIFY_COLUMNS, a split's delete and an expunge.
+	Bytes offsets(4, 0);
+	Put16(offsets, 0, 4);
+	Put16(offsets, 2, 4);
+	Bytes lengths(2, 0);
+	Put16(lengths, 0, 4);
+	Write(
+		"backup_recovery", "clustered_redo",
+		RecoveryInput(1, RecordPage({IntRow(1), IntRow(3)}),
+					  {RowLog(INSERT, CLUSTERED, 1, {IntRow(2), Bytes(), lock}), RowLog(DELETE, GHOST, 0, {IntRow(1)}),
+					   RowLog(INSERT, CLUSTERED, 0, {IntRow(1), Bytes(), lock}),
+					   RowLog(MODIFY, CLUSTERED, 2, {four(3), four(3), key(3)}, 4, 4),
+					   RowLog(COLUMNS, CLUSTERED, 1, {offsets, lengths, key(2), Bytes(), four(2), four(2)}),
+					   RowLog(SPLIT, CLUSTERED, 2, {}, 0, 0, 1), RowLog(EXPUNGE, CLUSTERED, 0, {})}));
+	// A page laid out by FORMAT_PAGE from its image: its head and its slot array (the last page of a bulk load).
+	Bytes image = RecordPage({IntRow(5)});
+	Bytes image_head(image.begin(), image.begin() + 96 + 11);
+	Bytes image_slots(image.end() - 2, image.end());
+	Write(
+		"backup_recovery", "format_image",
+		RecoveryInput(0, RecordPage({}),
+					  {RowLog(FORMAT, HEAP, 0xFFFF, {image_head, image_slots}), RowLog(INSERT, HEAP, 1, {IntRow(6)})}));
+	// A LOB page laid out empty, a fragment inserted and rewritten in place.
+	Write("backup_recovery", "lob_redo",
+		  RecoveryInput(2, TextPage(100, {}),
+						{RowLog(FORMAT, TEXT_MIX, 0xFFFF, {}), RowLog(INSERT, TEXT_MIX, 0, {Fragment(3, HELLO)}),
+						 RowLog(MODIFY, TEXT_MIX, 0, {Bytes(HELLO.begin(), HELLO.begin() + 3), ABC}, 14, 3)}));
+	// Physical undo on a heap: an insert taken back, a delete put back, a modify reverted.
+	Write("backup_recovery", "heap_undo",
+		  RecoveryInput(4, RecordPage({IntRow(1), IntRow(9)}),
+						{RowLog(INSERT, HEAP, 1, {IntRow(9)}), RowLog(DELETE, HEAP, 2, {IntRow(4)}),
+						 RowLog(MODIFY, HEAP, 0, {four(0), four(1)}, 4, 4)}));
+}
+
 int main(int argc, char **argv) {
 	out_dir = argc > 1 ? argv[1] : "fuzz/corpus";
+	RecoverySeeds();
 	Options full;
 	Write("backup_mtf", "full.mtf", BuildImage(full));
 	Options log;

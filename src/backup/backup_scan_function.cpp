@@ -189,6 +189,13 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 	// the setting; checked now.
 	data->form_options = TypeFormOptionsOf(context, input.named_parameters, data->paths, function);
 	data->Forms();
+	// Spec 090: the call's recovery :=, else (over an attached name) the ATTACH's.
+	auto recovery = input.named_parameters.find("recovery");
+	if (recovery != input.named_parameters.end() && !recovery->second.IsNull()) {
+		data->recovery = recovery->second.GetValue<bool>();
+	} else if (data->paths.size() == 1) {
+		data->recovery = AttachedRecovery(context, data->paths.front());
+	}
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "max_threads" && !kv.second.IsNull()) {
 			if (kv.second.GetValue<int64_t>() < 1) {
@@ -280,6 +287,7 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	serializer.WritePropertyWithDefault<std::string>(115, "datetime2_7_as", data.form_options.datetime2_7_as);
 	serializer.WritePropertyWithDefault<std::string>(116, "json_as", data.form_options.json_as);
 	serializer.WritePropertyWithDefault<int8_t>(117, "strict_layout", data.at.strict_layout, int8_t(-1));
+	serializer.WritePropertyWithDefault<bool>(118, "recovery", data.recovery, false);
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -302,6 +310,7 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->form_options.datetime2_7_as = deserializer.ReadPropertyWithDefault<std::string>(115, "datetime2_7_as");
 	data->form_options.json_as = deserializer.ReadPropertyWithDefault<std::string>(116, "json_as");
 	data->at.strict_layout = deserializer.ReadPropertyWithExplicitDefault<int8_t>(117, "strict_layout", int8_t(-1));
+	data->recovery = deserializer.ReadPropertyWithExplicitDefault<bool>(118, "recovery", false);
 	BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);
 	// The plan's column positions and vectors are those it was bound with: a file at the same path that
 	// reads otherwise now (a nightly backup replaced: a column added, dropped, renamed or retyped) is
@@ -481,7 +490,7 @@ struct ScanLocalState : public LocalTableFunctionState {
 // Partition `p`'s cursor: its in-row unit, the pages its IAM chain lists (in page order, each once),
 // and the layout indexes of its clustered key.
 PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition &p) {
-	const PageStore &store = *data.catalog->pages->store;
+	const PageStore &store = data.Store();
 	PartitionCursor cursor;
 	cursor.partition = &p;
 	for (const auto &u : data.entry->units) {
@@ -539,6 +548,8 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 }
 
 std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData &data, const SysAllocUnit &unit) {
+	// The IAM chain as copied, whatever the mode: the cached list is shared by the scans of both (review: a recovered
+	// scan filling it first would have given the other its liveness).
 	const PageStore &store = *data.catalog->pages->store;
 	auto list = [&store, &unit]() {
 		// Page order (§ Scan): the IAM chain lists its single pages before its extents, so its order is
@@ -556,8 +567,44 @@ std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData
 					pages.end());
 		return pages;
 	};
-	return data.catalog->unit_pages ? data.catalog->unit_pages->Get(unit.auid, list)
-									: std::make_shared<const std::vector<PagePointer>>(list());
+	auto pages = data.catalog->unit_pages ? data.catalog->unit_pages->Get(unit.auid, list)
+										  : std::make_shared<const std::vector<PagePointer>>(list());
+	if (data.recovered) {
+		// Spec 090: D2 redoes no IAM record, so the unit's IAM chain as copied can lag the recovered pages. Its pages
+		// are the chain's and the ones the tail laid out for it, less those the tail freed (their PFS byte) or gave to
+		// another unit (the last FORMAT_PAGE's unit, any unit's: a page freed and formatted again, fixture tail_window,
+		// loaded), in page order, each once. The kept list is the copies', shared.
+		const RecoveredPages &recovered = data.recovered->pages;
+		auto formatted = data.recovered->formatted.find(unit.auid);
+		const bool formats = formatted != data.recovered->formatted.end() && !formatted->second.empty();
+		auto gone = [&recovered, &unit](const PagePointer &p) {
+			const uint64_t key = RecoveredPages::Key(p.file, p.page);
+			auto a = recovered.allocated.find(key);
+			if (a != recovered.allocated.end() && !a->second) {
+				return true;
+			}
+			auto it = recovered.owner.find(key);
+			return it != recovered.owner.end() && it->second != unit.auid;
+		};
+		if (formats || std::any_of(pages->begin(), pages->end(), gone)) {
+			std::vector<PagePointer> all(pages->begin(), pages->end());
+			if (formats) {
+				all.insert(all.end(), formatted->second.begin(), formatted->second.end());
+			}
+			all.erase(std::remove_if(all.begin(), all.end(), gone), all.end());
+			auto before = [](const PagePointer &x, const PagePointer &y) {
+				return x.file != y.file ? x.file < y.file : x.page < y.page;
+			};
+			std::sort(all.begin(), all.end(), before);
+			all.erase(std::unique(all.begin(), all.end(),
+								  [](const PagePointer &x, const PagePointer &y) {
+									  return x.file == y.file && x.page == y.page;
+								  }),
+					  all.end());
+			pages = std::make_shared<const std::vector<PagePointer>>(std::move(all));
+		}
+	}
+	return pages;
 }
 
 PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartition &p, const CatalogRowgroup &g,
@@ -638,7 +685,7 @@ namespace {
 // a chain that cannot be read counts nothing here (the values' walks say why), but a file changed under the scan is
 // said now.
 uint64_t OffRowPages(const ScanBindData &data, const PartitionCursor &cursor) {
-	const PageStore &store = *data.catalog->pages->store;
+	const PageStore &store = data.Store();
 	uint64_t pages = 0;
 	for (const auto *unit : cursor.off_row_units) {
 		if (unit->first_iam.IsNull()) {
@@ -686,7 +733,7 @@ uint64_t VirtualRowBytes(const ScanGlobalState &global) {
 //! units of pages; TOMBSTONE and INVISIBLE ones skipped (their rows are in the rowgroups that replaced them).
 void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
 	BindFiles bound(data.catalog->Binding());
-	const PageStore &store = *data.catalog->pages->store;
+	const PageStore &store = data.Store();
 	const BootstrapTables &tables = *data.catalog->tables;
 	const std::string name = data.schema + "." + data.table;
 	try {
@@ -765,12 +812,65 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
+	// Spec 090 restore mode, at init as D11's status: a DESCRIBE or an EXPLAIN reads no tail.
+	data.recovered = nullptr;
+	std::string not_recovered;
+	if (data.recovery) {
+		BindFiles bound(data.catalog->Binding());  // the tail and the pages, through the statement's files
+		std::shared_ptr<const RecoveredBackup> recovered;
+		try {
+			recovered = StatementRecovered(context, data.catalog->opened, *WholeModel(*data.catalog, data.function));
+		} catch (FormatError &e) {
+			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
+		}
+		// Recovered when every base unit of the table is (D7: one that recovery could not make exact makes it
+		// unrecoverable); one recovery does not cover -- a guarded table, a system or an internal one -- is read as
+		// copied, D11's status deciding (the guards apply "with tail records": such a table untouched by the tail is
+		// exact as copied).
+		std::string why;
+		bool covered = true;
+		for (uint64_t unit : BaseUnitsOf(*data.entry)) {
+			auto u = recovered->unrecoverable.find(unit);
+			if (u != recovered->unrecoverable.end()) {
+				why = why.empty() ? u->second : why;
+				continue;
+			}
+			auto g = recovered->guarded.find(unit);
+			if (g != recovered->guarded.end()) {
+				not_recovered = not_recovered.empty() ? g->second : not_recovered;
+				covered = false;
+			} else if (!recovered->units.count(unit)) {
+				covered = false;
+			}
+		}
+		const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
+		if (!why.empty()) {
+			if (mode == FuzzyMode::Error) {
+				throw InvalidInputException(
+					"%s: %s.%s is unrecoverable: %s (fuzzy := 'error'; under 'warn' it is read as "
+					"the backup copied it)",
+					data.function, data.schema, data.table, why);
+			}
+			if (mode == FuzzyMode::Warn) {
+				DUCKDB_LOG_WARNING(context, "%s: %s.%s is unrecoverable, read as the backup copied it: %s",
+								   data.function.c_str(), data.schema.c_str(), data.table.c_str(), why.c_str());
+			}
+		} else if (covered) {
+			data.recovered = recovered;
+		} else if (not_recovered.empty()) {
+			not_recovered = "restore mode recovers the user tables and indexed views";
+		}
+	}
 	// D11 (task 27): the table's status from the backup's log tail, acted on as fuzzy := says -- at init, not
 	// bind: a DESCRIBE or an EXPLAIN reads no tail, and each EXECUTE says it once (review of #591: a PREPARE
-	// and two EXECUTEs logged three WARNINGs).
-	CheckStatementFuzzy(context, *data.catalog, BaseUnitsOf(*data.entry),
-						data.entry->schema_name + "." + data.entry->name, data.schema + "." + data.table,
-						FuzzyModeOf(context, data.fuzzy, data.function.c_str()), data.function.c_str());
+	// and two EXECUTEs logged three WARNINGs). A recovered table is what RESTORE gives: no status to act on. An
+	// unrecoverable one was said above.
+	if (!data.recovered && (!data.recovery || !not_recovered.empty())) {
+		CheckStatementFuzzy(context, *data.catalog, BaseUnitsOf(*data.entry),
+							data.entry->schema_name + "." + data.entry->name, data.schema + "." + data.table,
+							FuzzyModeOf(context, data.fuzzy, data.function.c_str()), data.function.c_str(),
+							not_recovered);
+	}
 	auto state = make_uniq<ScanGlobalState>();
 	std::vector<int32_t> &staged = state->staged;
 	for (idx_t c = 0; c < input.column_ids.size(); c++) {
@@ -882,7 +982,7 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	local->unreadable_warned = &global.unreadable_warned;
 	local->stager = make_uniq<RecordStager>(*data.entry, global.staged, data.Forms());
 	local->stager->LimitBytes(global.chunk_allowance, global.virtual_row);
-	const PageStore &store = *data.catalog->pages->store;
+	const PageStore &store = data.Store();
 	const std::string fragment = "a fragment of a value of " + data.schema + "." + data.table + " stored off row";
 	// A value's walk asks for interruption every 256 fragments: one 2 GiB value is about 267,000 of
 	// them, read between two of the scan's own checks (NextPage's, per in-row page; review of S3).
@@ -968,10 +1068,11 @@ void PassOverPending(ClientContext &context, const ScanBindData &data, const Sca
 		return;
 	}
 	if (mode == FuzzyMode::Warn && !global.pending_warned.exchange(true)) {
-		DUCKDB_LOG_WARNING(context,
-						   "%s: %s.%s: %s; %s is not read, the rest of the table is (a fuzzy backup: spec 090 replays "
-						   "the tail; any further such page of the table is passed over without another WARNING)",
-						   data.function.c_str(), data.schema, data.table, e.what(), passed);
+		DUCKDB_LOG_WARNING(
+			context,
+			"%s: %s.%s: %s; %s is not read, the rest of the table is (a fuzzy backup: recovery := true replays "
+			"the tail; any further such page of the table is passed over without another WARNING)",
+			data.function.c_str(), data.schema, data.table, e.what(), passed);
 	}
 }
 
@@ -1001,7 +1102,7 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 			// the shared lock, once a partition, as a partition's IAM walk is (every waiting task needs it too).
 			auto &bitmap = global.bitmaps[piece.index_partition];
 			if (!bitmap) {
-				const PageStore &store = *data.catalog->pages->store;
+				const PageStore &store = data.Store();
 				const std::string what = data.schema + "." + data.table + "'s delete bitmap";
 				// Its pages by the scan's policy: one taken into use while the backup ran holds deletes the copy has
 				// not (the tail has them): passed over under 'warn' / 'ignore', the rows read as of the copy.
@@ -1199,7 +1300,7 @@ namespace {
 
 // The next live data page of the unit into local.page; false when the unit has no more.
 bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &local) {
-	const PageStore &store = *data.catalog->pages->store;
+	const PageStore &store = data.Store();
 	while (local.next_page < local.end_page) {
 		// A unit of pages with no live row (ghosts, freed pages) is walked here without a row to return:
 		// Ctrl-C is asked page by page.
@@ -1255,7 +1356,7 @@ bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &
 			if (mode == FuzzyMode::Warn && local.pending_warned && !local.pending_warned->exchange(true)) {
 				DUCKDB_LOG_WARNING(context,
 								   "%s: %s.%s: %s; its rows are not read, the table's other pages are (a fuzzy "
-								   "backup: spec 090 replays the tail; any further such page of the table is "
+								   "backup: recovery := true replays the tail; any further such page of the table is "
 								   "passed over without another WARNING)",
 								   data.function.c_str(), data.schema, data.table, e.what());
 			}
@@ -1540,11 +1641,12 @@ void WarnPendingValues(ClientContext &context, const ScanBindData &data, ScanGlo
 	if (local.pending_appended > 0 && !global.pending_values_warned.load() &&
 		FuzzyModeOf(context, data.fuzzy, data.function.c_str()) == FuzzyMode::Warn &&
 		!global.pending_values_warned.exchange(true)) {
-		DUCKDB_LOG_WARNING(context,
-						   "%s: %s.%s: a value stored off row is read as NULL, its row read: %s (a fuzzy backup: "
-						   "spec 090 replays the tail; further such values of the table are NULL without another "
-						   "WARNING; fuzzy := 'error' refuses the table)",
-						   data.function.c_str(), data.schema, data.table, local.stager->FirstPending().c_str());
+		DUCKDB_LOG_WARNING(
+			context,
+			"%s: %s.%s: a value stored off row is read as NULL, its row read: %s (a fuzzy backup: "
+			"recovery := true replays the tail; further such values of the table are NULL without another "
+			"WARNING; fuzzy := 'error' refuses the table)",
+			data.function.c_str(), data.schema, data.table, local.stager->FirstPending().c_str());
 	}
 }
 
@@ -1625,9 +1727,8 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 								StringUtil::BytesToHumanReadableString(stored) + " stored),";
 				reserving.bytes = global.chunk_bytes + stored;
 				held.Acquire(reserving.bytes, reserving.bytes);
-				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
-																	 *data.entry, ip, g, global.staged, data.Forms(),
-																	 local.bitmap));
+				local.rowgroup.reset(new columnstore::RowgroupReader(data.Store(), *data.catalog->tables, *data.entry,
+																	 ip, g, global.staged, data.Forms(), local.bitmap));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).
@@ -1792,6 +1893,8 @@ TableFunction MakeScanFunction(const LogicalType &path, bool catalog = false) {
 	f.GetSignature().AddKeywordOnly("max_threads", LogicalType::BIGINT, Value(LogicalType::BIGINT));
 	// NULL (the default): DuckDB's memory_limit. A size as memory_limit takes it ('2GB').
 	f.GetSignature().AddKeywordOnly("max_memory", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	// Spec 090 restore mode; NULL (the default): off, the pages as copied with D11's status.
+	f.GetSignature().AddKeywordOnly("recovery", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 	AddDiffParameter(f);
 	AddFuzzyParameter(f);
 	// Spec 093 T8: TYPE mssql's geometry_as; NULL (the default): the ATTACH's, else 'geometry'.
@@ -1945,7 +2048,8 @@ virtual_column_map_t ScanVirtualColumns(const std::vector<UnreadColumn> &unread)
 TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &entry,
 								   std::shared_ptr<const AttachedBackup> attached, const std::string &key,
 								   const std::string &schema, const std::string &table, const std::string &fuzzy,
-								   const TypeFormOptions &form_options, unique_ptr<FunctionData> &bind_data) {
+								   bool recovery, const TypeFormOptions &form_options,
+								   unique_ptr<FunctionData> &bind_data) {
 	auto data = make_uniq<ScanBindData>();
 	data->paths = {attached->name};
 	// A plan deserialized finds the version again by its backups and files, not its number.
@@ -1954,6 +2058,7 @@ TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &en
 	data->table = table;
 	data->table_entry = &entry;
 	data->fuzzy = fuzzy;
+	data->recovery = recovery;
 	data->form_options = form_options;
 	data->attached = std::move(attached);
 	BindTable(context, *data, nullptr);
