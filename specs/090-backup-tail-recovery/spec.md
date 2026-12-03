@@ -1,6 +1,6 @@
 # Spec 090: redo and undo of a backup's own log tail
 
-Status: **draft**, 2026-11-05. Not started. Depends on 085 (page store, log-tail reader) and 089 (lake
+Status: **draft**, 2026-11-05. Not started. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
 mode, `base`, the changed set). Series overview: `../README.md`. Markers and source abbreviations as
 in 085; the owner's decisions as DQ-nn ([decisions.md](../085-backup-reader-core/decisions.md)).
 
