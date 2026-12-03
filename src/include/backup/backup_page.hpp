@@ -164,6 +164,11 @@ struct RecoveredPages {
 	std::unordered_map<uint64_t, uint64_t> owner;
 	//! The pages the tail laid out for no rows (RecoveredState::rowless).
 	std::unordered_set<uint64_t> rowless;
+	//! The pages the tail laid out for each recovered unit's rows, by allocation unit (RecoveredState::formatted).
+	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
+	//! The IAM pages the tail laid out after their copies (RecoveredState::laid_out_iam): Pending, their copies
+	//! another page's.
+	std::unordered_set<uint64_t> laid_out;
 
 	static uint64_t Key(uint16_t file, uint32_t page) {
 		return (static_cast<uint64_t>(file) << 32) | page;
@@ -188,6 +193,10 @@ public:
 	//! Read, with a Pending page (live, its copy a zero unit) answered as such instead of refused. `out` is
 	//! written only for Present and Pending: a page that is not live leaves it as it was.
 	PageState Fetch(uint16_t file, uint32_t page, Page &out) const;
+	//! Spec 090: Fetch whatever the page's allocation as copied -- the copy of a page the tail frees and its open or
+	//! rolled-back transaction gives back (an open TRUNCATE's IAM page), which recovery redoes and undoes over. A page
+	//! the backup carries no copy of its own of is as Fetch answers it.
+	PageState FetchAsCopied(uint16_t file, uint32_t page, Page &out) const;
 	//! Read, with a page that is not live a FormatError too, naming `what` (the reader that needed it).
 	void ReadLive(uint16_t file, uint32_t page, Page &out, const char *what) const;
 	//! Spec 097 D8: the extent holding page `page` of `file`, read once (PageIndex::ReadExtent) into `out` when the
@@ -204,6 +213,11 @@ public:
 	//! The most pages the backup carries (PageIndex::PageCapacity).
 	uint64_t PageCapacity() const {
 		return index_.PageCapacity();
+	}
+
+	//! Spec 090: the recovered pages this store reads first (null for a backup's copies as they are).
+	const RecoveredPages *Recovered() const {
+		return recovered_;
 	}
 
 private:

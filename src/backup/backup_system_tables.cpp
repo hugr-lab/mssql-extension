@@ -242,6 +242,24 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 			runs.back().to = i + 1;
 		}
 	}
+	// Spec 090 over recovered pages: a page the tail laid out that recovery holds no state of had no row of the unit
+	// changed there -- an index's page a split laid out (the oracle's ddl_window: a catalog table's) --, so it holds
+	// none of its rows: passed over, as a recovered table's scan passes it. A page that does not decrypt is no such
+	// page.
+	auto read_in = [&](const ExtentCopy &extent, const PagePointer &at, Page &out) {
+		if (!store.Recovered()) {
+			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
+		}
+		try {
+			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
+		} catch (UnreadablePageError &) {
+			throw;
+		} catch (PendingPageError &) {
+			return false;
+		} catch (ZeroCopyError &) {
+			return false;
+		}
+	};
 	constexpr size_t WINDOW = 32;  // extents: 2 MB of pages held at once
 	Page page;
 	for (size_t w = 0; w < runs.size(); w += WINDOW) {
@@ -273,7 +291,7 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 			}
 			if (live[k]) {
 				for (size_t i = r.from; i < r.to; i++) {
-					if (ReadUnitDataPageIn(store, copies[k], unit, pages[i], table, page)) {
+					if (read_in(copies[k], pages[i], page)) {
 						page_fn(page);
 					}
 				}
@@ -294,7 +312,7 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 					}
 					have_extent = true;
 				}
-				if (ReadUnitDataPageIn(store, extent, unit, pages[i], table, page)) {
+				if (read_in(extent, pages[i], page)) {
 					page_fn(page);
 				}
 			}
@@ -1185,7 +1203,8 @@ void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, con
 }
 
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
-	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid);
+	const RecoveredPages *recovered = store.Recovered();
+	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
 	// carries (review of #549), and the list is built once at its size.
 	if (pages.PageCount() > store.PageCapacity()) {
@@ -1205,6 +1224,34 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 			}
 		}
 	}
+	if (!recovered) {
+		return out;
+	}
+	// Spec 090: no IAM page the tail laid out is redone (D2), so a recovered unit's pages are its chain's, up to such a
+	// page, with the pages the tail laid out for it, less those it freed (their PFS byte) or gave to another unit (the
+	// last FORMAT_PAGE's), in page order, each once. A unit made in the tail (a REBUILD, a table created) has all its
+	// pages laid out there.
+	auto formatted = recovered->formatted.find(unit.auid);
+	if (formatted != recovered->formatted.end()) {
+		out.insert(out.end(), formatted->second.begin(), formatted->second.end());
+	}
+	auto gone = [recovered, &unit](const PagePointer &p) {
+		const uint64_t key = RecoveredPages::Key(p.file, p.page);
+		auto a = recovered->allocated.find(key);
+		if (a != recovered->allocated.end() && !a->second) {
+			return true;
+		}
+		auto o = recovered->owner.find(key);
+		return o != recovered->owner.end() && o->second != unit.auid;
+	};
+	out.erase(std::remove_if(out.begin(), out.end(), gone), out.end());
+	std::sort(out.begin(), out.end(), [](const PagePointer &x, const PagePointer &y) {
+		return x.file != y.file ? x.file < y.file : x.page < y.page;
+	});
+	out.erase(
+		std::unique(out.begin(), out.end(),
+					[](const PagePointer &x, const PagePointer &y) { return x.file == y.file && x.page == y.page; }),
+		out.end());
 	return out;
 }
 
@@ -1469,10 +1516,31 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 	}
 	{
 		std::set<std::pair<uint16_t, uint32_t>> by_iam;
+		std::vector<Page> iam_pages;
 		ForEachDataPage(store, *self, "sysallocunits", [&](const Page &page) {
 			by_iam.insert(std::make_pair(page.header.page_id.file, page.header.page_id.page));
+			if (store.Recovered()) {
+				iam_pages.push_back(page);
+			}
 		});
-		if (by_iam != chain) {
+		if (store.Recovered() && by_iam != chain &&
+			std::includes(by_iam.begin(), by_iam.end(), chain.begin(), chain.end())) {
+			// Spec 090 PR 2, over recovered pages: a page split of sysallocunits in the tail laid out a leaf the chain
+			// does not reach (recovery redoes the rows, not the pages' links). Its rows read by the IAM, as a recovered
+			// table's are.
+			out.allocation_units.clear();
+			const RowsetLayout &l = BootstrapLayout("sysallocunits");
+			auto add = [&](const SystemRow &r) { AddBootstrapRow(out, "sysallocunits", r); };
+			for (const auto &page : iam_pages) {
+				PageRows(page, l, add);
+			}
+			out.BuildIndexes();
+			self = out.AllocationUnit(self_au);
+			if (!self) {
+				throw FormatError("backup: sysallocunits has no row for its own allocation unit " +
+								  std::to_string(self_au));
+			}
+		} else if (by_iam != chain) {
 			throw FormatError("backup: the IAM chain of sysallocunits lists " + std::to_string(by_iam.size()) +
 							  " level-0 data pages, its leaf chain " + std::to_string(chain.size()) +
 							  ", and the two sets differ");

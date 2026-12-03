@@ -356,7 +356,7 @@ std::string CompressionOf(const CatalogTable &t) {
 }
 
 std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, const PageStore &pages,
-							FuzzinessMemo &memo, const TypeForms &forms, bool tde) {
+							FuzzinessMemo &memo, const TypeForms &forms, bool tde, const RecoveredBackup *stage) {
 	const std::string compression = CompressionOf(t);
 	vector<Value> columns, units;
 	for (const auto &c : t.columns) {
@@ -382,7 +382,13 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	row.push_back(RecordDatetimeValue(t.modified));
 	row.push_back(Value::BOOLEAN(t.decodable));
 	row.push_back(OptionalText(t.reason));
-	if (tail) {
+	const std::string recovered = stage ? RecoveryStatus(*stage, t) : std::string();
+	if (!recovered.empty()) {
+		// Spec 090 under recovery: the table read as RESTORE gives it, or unrecoverable (D7); no open or stale changes.
+		row.push_back(Text(recovered));
+		row.push_back(Value::INTEGER(0));
+		row.push_back(Value::INTEGER(0));
+	} else if (tail) {
 		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages);	 // D11 (task 27), kept per unit
 		row.push_back(Text(fuzzy.Status()));
 		row.push_back(Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions)));
@@ -515,10 +521,13 @@ struct CatalogListBindData : public TableFunctionData {
 	//! Spec 093 T8 / T8c: how a kernel's type and a datetime2(7) are listed as read -- an attached name's
 	//! geometry_as / datetime2_7_as, else the defaults (datetime2_7_as: the setting).
 	TypeForms forms;
+	//! Spec 090 PR 2 (D10): the final catalog's objects listed -- the call's recovery :=, else an attached name's.
+	bool recovery = false;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<CatalogListBindData>();
 		copy->forms = forms;
+		copy->recovery = recovery;
 		copy->paths = paths;
 		copy->diff = diff;
 		copy->at = at;
@@ -540,7 +549,7 @@ struct CatalogListBindData : public TableFunctionData {
 		const auto &other = other_p.Cast<CatalogListBindData>();
 		return paths == other.paths && diff == other.diff && at.Same(other.at) && listing == other.listing &&
 			   by_schema == other.by_schema && by_table == other.by_table && schema == other.schema &&
-			   table == other.table && scope == other.scope && forms == other.forms;
+			   table == other.table && scope == other.scope && forms == other.forms && recovery == other.recovery;
 	}
 	bool Wants(const CatalogTable &t) const {
 		return (!by_schema || t.schema_name == schema) && (!by_table || t.name == table);
@@ -549,6 +558,7 @@ struct CatalogListBindData : public TableFunctionData {
 
 struct CatalogListState : public GlobalTableFunctionState {
 	std::unique_ptr<OpenedCatalog> catalog;
+	std::shared_ptr<const RecoveredBackup> stage;  // spec 090: recovery's, whose catalog `catalog` lists
 	size_t next = 0;
 	size_t next_column = 0;				  // mssql_backup_columns: the next column of table `next`
 	uint64_t off_row_bytes = 0;			  // the views' off-row definitions read so far
@@ -586,6 +596,8 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	// As a scan of the same name or files reads them: the ATTACH's forms, else (datetime2_7_as) the setting.
 	data->forms =
 		TypeFormsOf(TypeFormOptionsOf(context, input.named_parameters, data->paths, FunctionName(L)), FunctionName(L));
+	data->recovery = RecoveryParameterOf(context, input.named_parameters,
+										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	if (L == Listing::Columns && input.inputs.size() > 1) {
 		data->by_schema = true;
 		data->schema = NameArgument(input.inputs[1], "schema");
@@ -769,6 +781,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		state->catalog =
 			OpenBackupCatalog(context, std::vector<std::string>(data.paths.begin(), data.paths.end()), true, data.scope,
 							  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.at);
+		if (data.recovery) {
+			// Spec 090 PR 2 (D10): the final catalog's objects -- a table created in the tail listed, one dropped not.
+			state->stage = RecoverCatalog(context, *state->catalog, FunctionName(data.listing));
+		}
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
 	}
@@ -818,9 +834,11 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			data.listing == Listing::Tables
 				? TableRow(model.tables[state.next], Fuzzy(context, data, state), *state.catalog->pages->store,
 						   state.catalog->opened.backup->Fuzziness(), data.forms,
-						   state.catalog->opened.backup->Headers().Tde())
+						   state.catalog->opened.backup->Headers().Tde(), state.stage.get())
 			: data.listing == Listing::Views
-				? ViewRow(*state.catalog->pages->store, model, model.views[state.next], state.off_row_bytes)
+				// Under recovery a view's definition is the final catalog's, read through the recovered pages.
+				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,
+						  model.views[state.next], state.off_row_bytes)
 				: SchemaRow(model, model.schemas[state.next]);
 		for (idx_t c = 0; c < row.size(); c++) {
 			output.data[c].SetValue(count, row[c]);
@@ -839,6 +857,7 @@ void Register(ExtensionLoader &loader, const char *description, std::vector<std:
 		TableFunction f(FunctionName(L), std::move(args), Execute, Bind<L>, Init);
 		AddDiffParameter(f);
 		AddVersionParameters(f);
+		AddRecoveryParameter(f);
 		f.pushdown_complex_filter = PushdownNames<L>;
 		f.to_string = ScopeToString;
 		set.AddFunction(std::move(f));

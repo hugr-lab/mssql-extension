@@ -953,9 +953,19 @@ void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<Ope
 
 uint64_t RecoveredBackup::MemoryBytes() const {
 	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
-					 pages.owner.size() * 40 + pages.rowless.size() * 32 + units.size() * 32;
-	for (const auto &f : formatted) {
+					 pages.owner.size() * 40 + pages.rowless.size() * 32 + pages.laid_out.size() * 24 +
+					 units.size() * 32;
+	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
+	}
+	if (tables) {
+		// As the entry's estimate counts the copies' (Reweigh), and a table's description in the model.
+		bytes += (tables->allocation_units.size() + tables->rowsets.size() + tables->objects.size() +
+				  tables->columns.size() + tables->rscols.size()) *
+				 256;
+	}
+	if (model) {
+		bytes += (model->tables.size() + model->indexed_views.size()) * 4096;
 	}
 	for (const auto &u : unrecoverable) {
 		bytes += 64 + u.second.capacity();
@@ -1010,51 +1020,102 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 	guard.unlock();
 	try {
 		try {
-			RecoveryPlan plan = PlanRecovery(model);
+			// Spec 090 PR 2 (D10): two passes over the tail. Pass 1 recovers the catalog's base tables and the IAM
+			// pages' bits; the final catalog is read over them; pass 2 recovers the rows of the tables it describes.
 			LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(set.software_major));
-			LogTailCursor cursor(tail);
 			memory->Hold(LOG_CURSOR_BYTES);
 			const PageStore &store = *pages_->store;
-			const BootstrapTables &tables = *tables_;
-			UnitPageLister list = [&store, &tables](uint64_t auid) {
-				for (const auto &u : tables.allocation_units) {
-					if (u.auid == auid) {
-						return backup::UnitPages(store, u);	 // the free function, not the entry's cache
-					}
-				}
-				return std::vector<PagePointer>();
-			};
 			TailBounds bounds;
 			bounds.first = set.first_lsn;
 			bounds.last = set.last_lsn;
 			bounds.checkpoint = set.checkpoint_lsn;
-			RecoveredState state = RecoverTail(store, cursor, bounds, plan, list, [&context, &memory](uint64_t bytes) {
+			uint64_t held = 0;	// what pass 1 left, beside pass 2's own
+			auto grow = [&context, &memory, &held](uint64_t bytes) {
 				if (context.IsInterrupted()) {
 					throw InterruptException();
 				}
-				memory->Hold(LOG_CURSOR_BYTES + bytes);
-			});
-			// Each page's state given back as it is rendered; while it runs both forms are reserved for (the state
-			// as it was, the rendered pages as they will be), the estimate taken back to the result's after it.
-			memory->Hold(LOG_CURSOR_BYTES + state.MemoryBytes() + state.pages.size() * (PAGE_SIZE + 64));
-			std::vector<uint8_t> rendered;
-			for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
-				if (it->second.Render(rendered)) {	// the ones that do not fit were made unrecoverable by RecoverTail
-					out->pages.pages[it->first] = rendered;
+				memory->Hold(LOG_CURSOR_BYTES + held + bytes);
+			};
+			auto lister = [](const PageStore &over, const BootstrapTables &with) {
+				return UnitPageLister([&over, &with](uint64_t auid) {
+					for (const auto &u : with.allocation_units) {
+						if (u.auid == auid) {
+							return backup::UnitPages(over, u);	// the free function, not the entry's cache
+						}
+					}
+					return std::vector<PagePointer>();
+				});
+			};
+			// Each page's state given back as it is rendered; while it runs both forms are reserved for (the state as
+			// it was, the rendered pages as they will be), the estimate taken back to the result's after it.
+			auto render = [&memory, &held](RecoveredState &state, RecoveredPages &into) {
+				memory->Hold(LOG_CURSOR_BYTES + held + state.MemoryBytes() + state.pages.size() * (PAGE_SIZE + 64));
+				std::vector<uint8_t> rendered;
+				for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
+					if (it->second.Render(
+							rendered)) {  // the ones that do not fit were made unrecoverable by RecoverTail
+						into.pages[it->first] = rendered;
+					}
 				}
+				for (auto &f : state.formatted) {
+					auto &to = into.formatted[f.first];
+					to.insert(to.end(), f.second.begin(), f.second.end());
+				}
+				for (const auto &o : state.owner) {
+					into.owner[o.first] = o.second;
+				}
+				into.laid_out.insert(state.laid_out_iam.begin(), state.laid_out_iam.end());
+				into.rowless.insert(state.rowless.begin(), state.rowless.end());
+				into.allocated = std::move(state.allocated);
+			};
+			// Pass 1: the catalog and the allocation, over the copies.
+			RecoveryPlan catalog_plan = PlanCatalogRecovery(model);
+			LogTailCursor catalog_cursor(tail);
+			RecoveredState catalog =
+				RecoverTail(store, catalog_cursor, bounds, catalog_plan, lister(store, *tables_), grow);
+			render(catalog, out->pages);  // pass 1's parsed pages given back as rendered, before pass 2 grows
+			held = out->pages.pages.size() * (PAGE_SIZE + 64) + out->pages.owner.size() * 40;
+			memory->Hold(LOG_CURSOR_BYTES + held);
+			// The final catalog, read through the recovered pages.
+			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
+			Page boot_page;
+			over_catalog.ReadLive(1, 9, boot_page, "the boot page");
+			out->tables.reset(new BootstrapTables(ReadBootstrapTables(over_catalog, ReadBootPage(boot_page))));
+			auto final_model = std::make_shared<CatalogModel>(BuildCatalogModel(
+				over_catalog, *out->tables,
+				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope()));
+			out->model = final_model;
+			held = out->MemoryBytes();	// the rendered pages and the final catalog, its tables and model
+			memory->Hold(LOG_CURSOR_BYTES + held);
+			// Pass 2: the rows of the final catalog's tables. A catalog unit pass 1 could not recover keeps D10's
+			// floor: a change of its rows names the tables it describes unrecoverable (NoteDefining).
+			RecoveryPlan plan = PlanRecovery(*final_model);
+			for (auto it = plan.defining.begin(); it != plan.defining.end();) {
+				const bool kept = catalog.unrecoverable.count(it->first) || catalog_plan.guarded.count(it->first);
+				it = kept ? std::next(it) : plan.defining.erase(it);
 			}
-			out->pages.allocated = std::move(state.allocated);
-			out->pages.owner = std::move(state.owner);
-			out->pages.rowless = std::move(state.rowless);
-			out->formatted = std::move(state.formatted);
-			out->unrecoverable = std::move(state.unrecoverable);
+			LogTailCursor rows_cursor(tail);
+			RecoveredState rows =
+				RecoverTail(store, rows_cursor, bounds, plan, lister(over_catalog, *out->tables), grow);
+			out->pages.allocated.clear();
+			render(rows, out->pages);
+			out->unrecoverable = std::move(rows.unrecoverable);
+			for (auto &u : catalog.unrecoverable) {
+				out->unrecoverable.emplace(u.first, std::move(u.second));  // an IAM's unit, a catalog table
+			}
 			out->guarded = std::move(plan.guarded);
+			for (auto &g : catalog_plan.guarded) {
+				out->guarded.emplace(g.first, std::move(g.second));
+			}
 			for (const auto &u : plan.units) {
 				out->units.insert(u.first);
 			}
-			out->redone = state.redone;
-			out->undone = state.undone;
-			out->open_transactions = state.open_transactions;
+			for (const auto &u : catalog_plan.units) {
+				out->units.insert(u.first);	 // the catalog's own tables, recovered by pass 1
+			}
+			out->redone = catalog.redone + rows.redone;
+			out->undone = catalog.undone + rows.undone;
+			out->open_transactions = rows.open_transactions;
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
 		} catch (FileChangedError &e) {
 			throw FileChangedError("backup file \"" + path + "\": its log tail: " + WithoutPrefix(e));
@@ -1741,8 +1802,32 @@ std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
 	catalog->opened = OpenAttached(context, attached);
 	TakeStages(context, *catalog);
-	catalog->model = attached.model;
+	// The copy's model, as the copy's tables TakeStages gave; RecoverCatalog turns to the final one.
+	catalog->model = attached.copied_model ? attached.copied_model : attached.model;
+	catalog->attached_final = attached.copied_model ? attached.model : nullptr;
+	catalog->wants_schema = attached.wants_schema;
+	catalog->objects = attached.objects;
 	return catalog;
+}
+
+void FilterModel(CatalogModel &model,
+				 const std::shared_ptr<const std::function<bool(const std::string &, const std::string &)>> &objects,
+				 const std::function<bool(const std::string &)> &wants_schema) {
+	if (objects) {
+		const auto &wants = *objects;
+		auto out_t = [&](const CatalogTable &t) { return !wants(t.schema_name, t.name); };
+		model.tables.erase(std::remove_if(model.tables.begin(), model.tables.end(), out_t), model.tables.end());
+		model.indexed_views.erase(std::remove_if(model.indexed_views.begin(), model.indexed_views.end(), out_t),
+								  model.indexed_views.end());
+		model.views.erase(std::remove_if(model.views.begin(), model.views.end(),
+										 [&](const CatalogView &v) { return !wants(v.schema_name, v.name); }),
+						  model.views.end());
+	}
+	if (wants_schema) {
+		model.schemas.erase(std::remove_if(model.schemas.begin(), model.schemas.end(),
+										   [&](const CatalogSchema &s) { return !wants_schema(s.name); }),
+							model.schemas.end());
+	}
 }
 
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what) {
@@ -1806,7 +1891,7 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff, bool strict_layout, bool layout_given) {
+	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery) {
 	auto attached = std::make_shared<AttachedBackup>();
 	attached->name = name;
 	attached->layout_given = layout_given;
@@ -1824,18 +1909,29 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	}
 	auto model = std::make_shared<CatalogModel>();
 	try {
-		*model = BuildCatalogModel(
-			*opened.backup->Pages().store, opened.backup->Tables(),
-			[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, scope);
+		const BoundaryCheck check = [](const SqlVariant &v, const std::string &what) {
+			(void)SqlVariantValue(v, what);
+		};
+		if (recovery) {
+			// Spec 090 PR 2: the final catalog (recovered over the copies' whole model), less what the filters leave
+			// out -- the objects the ATTACH keeps, as a model built for its scope holds them; the copy's beside it, for
+			// a call's recovery := false.
+			auto whole = std::make_shared<CatalogModel>(
+				BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, CatalogScope()));
+			*model = *StatementRecovered(context, opened, *whole)->model;
+			FilterModel(*model, scope.objects, nullptr);
+			FilterModel(*whole, scope.objects, attached->wants_schema);
+			attached->copied_model = std::move(whole);
+		} else {
+			*model = BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, scope);
+		}
 	} catch (FormatError &e) {
 		throw FormatError("backup file \"" + paths.front() + "\"" +
 						  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") + ": " +
 						  WithoutPrefix(e));
 	}
 	// The schemas a listing of the attached backup shows are the filter's too.
-	model->schemas.erase(std::remove_if(model->schemas.begin(), model->schemas.end(),
-										[&](const CatalogSchema &s) { return !attached->WantsSchema(s.name); }),
-						 model->schemas.end());
+	FilterModel(*model, nullptr, attached->wants_schema);
 	attached->backup = opened.backup;
 	attached->cache_key = opened.cache_key;
 	attached->objects = scope.objects;

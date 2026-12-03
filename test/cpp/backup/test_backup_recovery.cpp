@@ -430,7 +430,7 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 		r.length = static_cast<uint16_t>(b.bytes.size());
 		return true;
 	};
-	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out) {
+	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out, bool) {
 		auto it = copies.find(RecoveredState::PageKey(file, page));
 		if (it == copies.end()) {
 			return PageState::NotLive;

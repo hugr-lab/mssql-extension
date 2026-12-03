@@ -45,6 +45,21 @@ FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const ch
 //! The `fuzzy :=` keyword parameter (VARCHAR), on a function's signature; its value as given, "" when absent.
 void AddFuzzyParameter(TableFunction &function);
 std::string FuzzyParameterOf(const named_argument_map_t &named, const char *function);
+//! Spec 090: `recovery := BOOLEAN` on a function that reads a backup's catalog or rows.
+void AddRecoveryParameter(TableFunction &function);
+//! The call's `recovery :=`, else -- the call naming one attached backup -- its ATTACH's `recovery` (owner,
+//! 2026-12-03: a catalog function over an attached name follows its ATTACH), else false.
+bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &named,
+						 const std::vector<std::string> &paths);
+//! Spec 090 PR 2 (D10): `catalog` made the final catalog's -- the backup's restore-mode state read (once per opened
+//! backup, through the statement's files: StatementRecovered over the copies' whole model), its base tables and model
+//! put in place of the copies' -- and the state returned. A FormatError names why it could not be read.
+std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
+													  const std::string &what);
+//! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
+//! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
+//! its D11 status says).
+std::string RecoveryStatus(const RecoveredBackup &stage, const CatalogTable &t);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by

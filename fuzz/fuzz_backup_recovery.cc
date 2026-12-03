@@ -100,7 +100,7 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 		r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
 		return true;
 	};
-	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out) {
+	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out, bool) {
 		if (file != 1 || page != 100) {
 			return PageState::NotLive;
 		}

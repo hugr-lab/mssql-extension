@@ -83,26 +83,82 @@ SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'static', recov
 ----
 100
 
-# DDL in the tail (D7): unrecoverable, with why; under 'warn' read as the backup copied it.
-statement error
+# DDL in the tail (spec 090 PR 2, D10): the catalog recovered first, each table read in its final schema. A TRUNCATE
+# committed (no rows), left open or rolled back (its rows back), an index rebuilt (a new allocation unit), an ALTER
+# COLUMN int -> bigint (every row rewritten): each as RESTORE has it.
+query I
 SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', recovery := true, fuzzy := 'error')
 ----
-dbo.truncated is unrecoverable: dbo.truncated: its row of sysallocunits changed by the log tail
+0
 
 query I
-SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', recovery := true, fuzzy := 'warn')
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', fuzzy := 'ignore')
 ----
 100
 
-statement error
-SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened', recovery := true, fuzzy := 'error')
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'open_truncated', recovery := true, fuzzy := 'error')
 ----
-dbo.widened is unrecoverable: dbo.widened: its row of sysrscols changed by the log tail
+100	0
 
-statement error
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'open_truncated', fuzzy := 'ignore')
+----
+0
+
+query I
 SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_truncated', recovery := true, fuzzy := 'error')
 ----
-DDL in the tail
+100
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'open_grown', recovery := true, fuzzy := 'error')
+----
+100
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rebuilt', recovery := true, fuzzy := 'error')
+----
+100
+
+# The final schema at bind: v is bigint after the ALTER COLUMN, int in the copy.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened', recovery := true)) ORDER BY 1
+----
+id	INTEGER
+v	BIGINT
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened')) ORDER BY 1
+----
+id	INTEGER
+v	INTEGER
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened', recovery := true, fuzzy := 'error')
+----
+100	5050
+
+# What the tail's committed DDL changed: the copy's catalog against the final one (owner, 2026-12-03). A rowstore's
+# rebuild is no event (as between two backups); a TRUNCATE left open or rolled back changes nothing.
+query TTT
+SELECT change_type, name, column_name FROM mssql_backup_schema_changes(getvariable('tw'), recovery := true) WHERE NOT is_ms_shipped ORDER BY name
+----
+table_truncated	truncated	NULL
+column_type_changed	widened	v
+
+query I
+SELECT count(*) FROM mssql_backup_schema_changes(getvariable('tw')) WHERE NOT is_ms_shipped
+----
+0
+
+# The listing in restore mode: each table recovered.
+query TT
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('tw'), recovery := true) WHERE table_name IN ('truncated', 'widened', 'parallel_open') ORDER BY 1
+----
+parallel_open	recovered
+truncated	recovered
+widened	recovered
 
 # One transaction held open across the full (open_tail_open.sql: ten rows updated, three deleted, three inserted into
 # a clustered table): undone by key, the copy's dirty rows gone.
@@ -154,6 +210,80 @@ query I
 SELECT count(*) FROM tw_str.dbo.rollback_loaded
 ----
 0
+
+# The catalog functions over the attached name follow its recovery option (owner, 2026-12-03), and its tables are the
+# final catalog's.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE tw_rec.dbo.widened) ORDER BY 1
+----
+id	INTEGER
+v	BIGINT
+
+query TT
+SELECT change_type, name FROM tw_rec.schema_changes() WHERE NOT is_ms_shipped ORDER BY name
+----
+table_truncated	truncated
+column_type_changed	widened
+
+query T
+SELECT fuzzy_status FROM tw_rec.tables() WHERE table_name = 'open_truncated'
+----
+recovered
+
+query I
+SELECT count(*) FROM mssql_backup_schema_changes('tw_rec', recovery := false) WHERE NOT is_ms_shipped
+----
+0
+
+# A call's recovery := false over it reads the copy's catalog: v is int there, as the copy's records hold it.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan('tw_rec', 'dbo', 'widened', recovery := false)) ORDER BY 1
+----
+id	INTEGER
+v	INTEGER
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tw_rec', 'dbo', 'widened', recovery := false, fuzzy := 'ignore')
+----
+100
+
+# An ATTACH's filters hold under recovery, the ATTACH's or the call's.
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_flt (TYPE mssql_backup, table_filter '^stale')
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('tw_flt', 'dbo', 'widened', recovery := true)
+----
+has no table or indexed view dbo.widened that its filters keep
+
+query T
+SELECT list(table_name ORDER BY table_name) FROM mssql_backup_tables('tw_flt', recovery := true) WHERE schema_name = 'dbo'
+----
+[stale_update]
+
+query I
+SELECT sum(v) FROM mssql_backup_scan('tw_flt', 'dbo', 'stale_update', recovery := true)
+----
+10
+
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_rflt (TYPE mssql_backup, recovery true, table_filter '^stale')
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('tw_rflt', 'dbo', 'widened', recovery := false)
+----
+has no table or indexed view dbo.widened that its filters keep
+
+query T
+SELECT list(table_name ORDER BY table_name) FROM tw_rflt.tables() WHERE schema_name = 'dbo'
+----
+[stale_update]
+
+statement ok
+DETACH tw_flt
+
+statement ok
+DETACH tw_rflt
 
 statement ok
 DETACH tw_rec
