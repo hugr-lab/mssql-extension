@@ -56,16 +56,70 @@ on:
       # The debug lane's catalog files (ROWID_DEBUG_TESTS in the Makefile).
       - 'test/sql/catalog/bulk_load_keys.test'
       - 'test/sql/catalog/native_types_setting_change.test'
+  # Also on a push to main, with the same paths (owner, 2026-12-02): its ccache and vcpkg archives are then saved on
+  # the default branch, which every pull request may restore -- a cache saved by a pull request is that pull
+  # request's alone, so each one's first run built cold (measured on #709: a cold debug build 31-38 min). It also
+  # runs the stress suite on main after a merge. Its paths are pull_request's: keep the two lists equal.
+  push:
+    branches: [main]
+    paths:
+      - 'src/catalog/**'
+      - 'src/include/catalog/**'
+      - 'src/mssql_functions.cpp'
+      - 'src/include/mssql_functions.hpp'
+      - 'src/mssql_storage.cpp'
+      - 'src/include/mssql_storage.hpp'
+      - 'CMakeLists.txt'
+      - 'Makefile'
+      - 'test/cpp/test_concurrent_reads.cpp'
+      - 'test/cpp/test_transaction_pin.cpp'
+      # Spec 080 PR 3b: the mssql_dml vehicle test runs here, the one job with a
+      # build tree to link a live C++ test against.
+      - 'test/cpp/test_dml_vehicle.cpp'
+      # Issue #456: the dead-connection test runs the TDS / TLS read path.
+      - 'test/cpp/test_dead_connection.cpp'
+      - 'test/cpp/test_metadata_interrupt.cpp'
+      - 'src/tds/**'
+      - 'src/include/tds/**'
+      - 'src/query/mssql_simple_query.cpp'
+      - 'src/query/mssql_result_stream.cpp'
+      - 'src/dml/**'
+      - 'src/include/dml/**'
+      # The gate checks DuckDB's behaviour: a pin bump runs it too.
+      - 'duckdb'
+      - 'src/connection/mssql_connection_provider.cpp'
+      - 'src/catalog/mssql_transaction.cpp'
+      - 'src/include/catalog/mssql_transaction.hpp'
+      - '.github/workflows/concurrency-tests.yml'
+      # Spec 087 D11-D14: the computed-key test (test-backup-computed-key) runs in this workflow (review of #692).
+      - 'src/backup/**'
+      - 'src/include/backup/**'
+      - 'test/cpp/backup/test_backup_computed_key.cpp'
+      - 'duckdb-ext-common'
+      # Issue #369: the rowid copy lives in the scan, and its assertion only
+      # fires under this job's debug build.
+      - 'src/table_scan/**'
+      - 'src/include/table_scan/**'
+      - 'test/sql/rowid/**'
+      # The debug lane's catalog files (ROWID_DEBUG_TESTS in the Makefile).
+      - 'test/sql/catalog/bulk_load_keys.test'
+      - 'test/sql/catalog/native_types_setting_change.test'
   workflow_dispatch:
 
 concurrency:
   group: concurrency-tests-${{ github.ref }}
-  cancel-in-progress: true
+  # A pull request's newer push replaces its run. On main a running run goes to the end, so its build's ccache is
+  # saved; of several merges queued behind it GitHub keeps the last (one pending run a group), which saves it too.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   concurrency-tests:
     name: Concurrency stress
     runs-on: ubuntu-latest
+    # actions: write -- main's run deletes its previous ccache entry after saving its own (Keep one main ccache).
+    permissions:
+      contents: read
+      actions: write
     # A cold debug build (no ccache hit: a new DuckDB pin, or a change to a
     # widely included header) takes 36-46 min on its own; the tests after it
     # ~20-30. At 45 the job timed out building the transaction-pin test
@@ -161,7 +215,10 @@ jobs:
           export CCACHE_DIR="$HOME/.ccache"
           mkdir -p "$CCACHE_DIR"
           echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
-          ccache --set-config=max_size=500M
+          # 2G (was 500M): the debug build's objects (ASan / UBSan) overflowed 500M and evicted themselves -- a warm
+          # re-run of #709 hit 67 of 971 (6.9 %) from a 502 MB cache, where the release builds' 2G hit 99 %. One cold
+          # build writes 1.2 GB (measured by #715 under an 8G cap).
+          ccache --set-config=max_size=2G
           ccache --set-config=compression=true
           ccache -z
 
@@ -169,12 +226,11 @@ jobs:
       # ci.yml for why the old vcpkg/installed + vcpkg/packages +
       # vcpkg/buildtrees paths restored cleanly and rebuilt anyway.
       # Reads the triplet namespace (x64-linux) shared with ci.yml/codeql.yml
-      # rather than one scoped to this workflow. This workflow only ever runs on
-      # pull_request + workflow_dispatch, so it never writes a cache on the
-      # default branch -- and a cache written from refs/pull/N/merge can only
-      # be restored by re-runs of that same PR. A fully workflow-private
-      # namespace would therefore be cold on the first run of every PR, forever.
-      # Reading the triplet namespace lets codeql.yml's push-to-main run seed it.
+      # rather than one scoped to this workflow. A cache written from
+      # refs/pull/N/merge can only be restored by re-runs of that same PR; since
+      # 2026-12-02 this workflow also runs on a push to main, which writes this
+      # namespace on the default branch for every PR to restore. Reading the
+      # triplet namespace as well lets codeql.yml's push-to-main run seed it.
       #
       # This job runs on ubuntu-latest while ci.yml/codeql.yml pin ubuntu-22.04,
       # so its compiler differs and the archives it builds carry a different
@@ -208,12 +264,34 @@ jobs:
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
         run: make debug
 
+      # Saved on main only (review of #713): an entry is ~1.2 GB and the repository's Actions cache is about full, so
+      # one a commit would evict the vcpkg archives, the release ccaches and CodeQL's. A pull request restores main's
+      # (restore-keys above) and builds its own changes on each push.
       - name: Save ccache
-        if: always()
+        id: save_ccache
+        if: always() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@v6
         with:
           path: ~/.ccache
           key: ccache-concurrency-${{ github.sha }}
+
+      # One entry for main: the previous ones deleted once this one is listed. actions/cache/save reports a save it
+      # could not make (the key not reserved, an upload error) as a warning and succeeds, so the step deletes nothing
+      # unless the entry it keeps is there (review of #713: else main was left with none).
+      - name: Keep one main ccache
+        if: always() && steps.save_ccache.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ccache-concurrency-${{ github.sha }}
+        run: |
+          listed="$(gh cache list --repo "$GITHUB_REPOSITORY" --ref refs/heads/main --key ccache-concurrency- \
+            --limit 100 --json id,key)"
+          if ! jq -e '.[] | select(.key == env.KEEP)' <<<"$listed" >/dev/null; then
+            echo "::warning::$KEEP is not in main's cache list (not saved): no entry deleted"
+            exit 0
+          fi
+          jq -r '.[] | select(.key != env.KEEP) | .id' <<<"$listed" |
+            while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
 
       # See ci.yml's build job for why the binary cache needs pruning.
       - name: Prune stale vcpkg binary archives
