@@ -19,6 +19,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "backup/backup_page.hpp"
+
+#include <functional>
 #include <string>
 
 namespace duckdb {
@@ -31,8 +34,16 @@ namespace columnstore {
 //! The largest frame's uncompressed size.
 static constexpr uint32_t CONTAINER_FRAME_MAX = 65536;
 
+//! Hands page `at` over into `out`, a page not live refused naming `name` (PageStore::ReadLive's contract): the
+//! scan's reads each extent once a chunk (spec 097 D8, spec 088 task 7b); a store's own reads it a page at a time.
+typedef std::function<void(const PagePointer &at, Page &out, const std::string &name)> BlobPageFetch;
+//! PageStore::ReadLive's.
+BlobPageFetch StorePageFetch(const PageStore &store);
+
 //! The stored bytes of the blob `data_ptr` names, its tree on pages of `lob_unit`: exactly `on_disk_size` of them,
 //! else a FormatError naming `what` (a tree of another length, a pointer of another form, 085's walk's errors).
+std::string ReadBlob(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &data_ptr, int64_t on_disk_size,
+					 const std::string &what);
 std::string ReadBlob(const PageStore &store, uint64_t lob_unit, const std::string &data_ptr, int64_t on_disk_size,
 					 const std::string &what);
 
@@ -46,6 +57,8 @@ std::string UnwrapBlob(const uint8_t *data, size_t size, uint64_t max_bytes, con
 //! `pointer` (data_ptr's 16-byte form) in `lob_unit`, `length` bytes once its content -- the blob container -- is
 //! unwrapped (a content already `length` bytes long is the value as it is, E5's reading). A FormatError naming
 //! `what` for a tree past the container's bound or a value of another length.
+std::string ReadOffRowEntry(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &pointer, uint32_t length,
+							const std::string &what);
 std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
 							const std::string &what);
 

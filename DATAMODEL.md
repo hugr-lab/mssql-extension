@@ -1760,6 +1760,11 @@ flowchart LR
   from the chunk's budget), and a table whose values lie off row on at least as many pages as its rows' own
   (`UnitPagesOf`'s `>=`; the off-row units' IAM chains counted when the scan cuts the partition, kept with an attached
   backup) is cut into a task's share each.
+  A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
+  side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
+  (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side
+  (`RunSideBySide`: a DuckDB-free hook, `RunOnAsyncPool` behind it, the calling thread's file bindings bound again on
+  each task's thread).
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

@@ -15,12 +15,14 @@
 //  - StageColumnBytes refusing a round before staging any of it.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "backup/backup_boot.hpp"
@@ -421,6 +423,90 @@ int main() {
 				  "and dictionaries), " +
 				  std::to_string(one.blobs) + " for id, " + std::to_string(none.blobs) + " for none; held " +
 				  std::to_string(all.held) + " / " + std::to_string(one.held) + " bytes");
+	}
+
+	std::cout << "RowgroupReader: blobs read side by side (spec 088 task 7b), and reads that fail among them"
+			  << std::endl;
+	{
+		// The scan's runner is DuckDB's ASYNC pool; here threads of the test's own, every job at once, so the jobs run
+		// as they would there, concurrently, each with a page source of its own (the review of #719: no test ran
+		// them on more than one thread, nor a failing read among them).
+		const CatalogTable *t = model.FindTable("dbo", "cs_basic");
+		const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, "cs_basic");
+		const ColumnstorePartition &p = index.partitions.at(0);
+		const Rowgroup *g = nullptr;
+		for (const auto &x : p.rowgroups) {
+			g = x.State() == RowgroupState::Compressed ? &x : g;
+		}
+		auto bitmap = std::make_shared<const DeleteBitmap>(
+			DeleteBitmap::Read(store, bootstrap, t->object_id, p.delete_bitmap, "cs_basic"));
+		std::vector<int32_t> every;
+		for (const auto &c : t->columns) {
+			every.push_back(c.column_id);
+		}
+		const BlobPageFetch plain = StorePageFetch(store);
+		// Fails for every page (its name is the blob's: "a LOB fragment of <table> ... column <name>").
+		const BlobPageFetch no_pages = [](const PagePointer &, Page &, const std::string &name) {
+			throw FormatError("injected failure: " + name);
+		};
+		auto threads_with = [](const BlobPageFetch &fetch, std::atomic<int> &ran) -> BlobReadRunner {
+			return [fetch, &ran](std::vector<std::function<void(const BlobPageFetch &)>> &jobs) {
+				std::vector<std::thread> pool;
+				for (auto &job : jobs) {
+					pool.emplace_back([&job, &fetch, &ran]() {
+						job(fetch);
+						ran++;
+					});
+				}
+				for (auto &thread : pool) {
+					thread.join();
+				}
+			};
+		};
+		std::string notes;
+		auto read = [&](const BlobPageFetch &fetch, const BlobReadRunner &run, std::string &rows) {
+			notes.clear();
+			return ErrorOf([&]() {
+				RowgroupReader reader(store, bootstrap, *t, p, *g, every, TypeForms(), bitmap, fetch, run);
+				DataChunk chunk;
+				chunk.Initialize(Allocator::DefaultAllocator(), reader.Types());
+				while (reader.Next(chunk)) {
+					rows += chunk.ToString();
+				}
+				for (const auto &note : reader.Notes()) {
+					notes += note.text + "\n";
+				}
+			});
+		};
+		// The reader's own fetch, counted: what the jobs read is what the columns decode, nothing read again.
+		std::atomic<int> own_pages{0};
+		const BlobPageFetch counted = [&plain, &own_pages](const PagePointer &at, Page &out, const std::string &name) {
+			own_pages++;
+			plain(at, out, name);
+		};
+		std::atomic<int> ran_side{0}, ran_failing{0}, ran_both{0};
+		std::string serial, side, failing, both;
+		const std::string serial_error = read(counted, nullptr, serial);
+		const int serial_pages = own_pages.exchange(0);
+		const std::string side_error = read(counted, threads_with(plain, ran_side), side);
+		const int side_pages = own_pages.exchange(0);
+		Check(serial_error.empty() && side_error.empty() && !serial.empty() && side == serial && ran_side.load() > 1 &&
+				  serial_pages > 0 && side_pages == 0,
+			  "side by side on " + std::to_string(ran_side.load()) + " threads: the rows read one after another, " +
+				  std::to_string(serial_pages) + " pages through the reader's own fetch then, none now " +
+				  serial_error + side_error);
+		// Every read fails side by side: each blob read again one after another, the rows the same.
+		const std::string failing_error = read(nullptr, threads_with(no_pages, ran_failing), failing);
+		Check(failing_error.empty() && failing == serial && ran_failing.load() > 1,
+			  "reads that fail side by side are read again: the same rows " + failing_error);
+		const std::string clean_notes = notes;
+		// They fail again, one after another: what the reader could not read is said by column (D5), the column read
+		// as NULL, as it is without the reads side by side.
+		const std::string both_error = read(no_pages, threads_with(no_pages, ran_both), both);
+		Check(both_error.empty() &&
+				  notes.find("injected failure: a LOB fragment of dbo.cs_basic") != std::string::npos &&
+				  both != serial && clean_notes.empty(),
+			  "a read that fails again: said by column, read as NULL (" + both_error + notes.substr(0, 200) + ")");
 	}
 
 	std::cout << "RowgroupReader: chunks cut by their encoding-5 bytes" << std::endl;

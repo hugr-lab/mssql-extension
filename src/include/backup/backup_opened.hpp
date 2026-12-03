@@ -27,6 +27,7 @@
 #include "backup/backup_set.hpp"
 #include "backup/backup_source.hpp"
 #include "backup/backup_system_tables.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -285,22 +286,33 @@ public:
 	//! interrupt, or memory DuckDB cannot give, keeps nothing. Meaningful for a data backup (a log backup's
 	//! records are its whole content, not a tail). `built`: whether this call read it.
 	//! The summary's memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and
-	//! held by the entry (ReleaseTailReservation).
+	//! held by the entry (ReleaseReservations).
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
-	//! Gives back what the summary holds reserved: once the opened-file cache holds the entry, whose estimate
-	//! counts the summary (Reweigh), it is the cache's reservation. An entry not cached keeps it for its life.
-	void ReleaseTailReservation() const;
-	//! Whether the entry still holds its summary's memory reserved (ReleaseTailReservation not yet called).
-	bool HoldsTailReservation() const;
+	//! Spec 088 task 7b: a clustered columnstore's metadata -- syscsrowgroups, syscscolsegments, syscsdictionaries
+	//! -- read at the first scan of one, through the statement's files, and kept for the entry's life (the files do
+	//! not change under it). Its memory is reserved with DuckDB before it is read, by a bound from the three tables'
+	//! IAM chains, then at the size kept (D17, ReservedBytes): memory the pool cannot give refuses the scan by name.
+	//! A FormatError of the metadata is kept and thrown again; a pending or zero-copied page and a changed file are
+	//! not (the scan's policy decides, statement by statement). A second statement waits for the first's read in
+	//! 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
+	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context,
+																		bool *built = nullptr) const;
 	//! Spec 090 restore mode (D1): the backup's own tail redone over its pages and its open transactions undone,
 	//! read at the first scan that asks, through the statement's files bound to the thread, and kept (the tail does
 	//! not change under the entry). `model` is the backup's whole catalog model: the units recovered are its user
 	//! tables' (RecoveryUnits). A full backup's only (a differential's restore mode is the next step: refused by
 	//! name). As Fuzzy: one read at a time, the others waiting in 100 ms slices that ask for an interrupt; a
 	//! FormatError kept and thrown again, a pending or zero-copied page and a changed file not; its memory reserved
-	//! as it grows (D17) and given back with the summary's (ReleaseTailReservation).
+	//! as it grows (D17) and given back with the other stages' (ReleaseReservations).
 	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
 													 bool *built = nullptr) const;
+	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata, the recovered state):
+	//! once the opened-file
+	//! cache holds the entry, whose estimate counts them (Reweigh), it is the cache's reservation. An entry not
+	//! cached keeps them for its life.
+	void ReleaseReservations() const;
+	//! Whether the entry still holds a stage's memory reserved (ReleaseReservations not yet called).
+	bool HoldsReservations() const;
 	//! The tables' D11 status over this backup's tail and its own pages, kept per unit (FuzzinessMemo).
 	FuzzinessMemo &Fuzziness() const {
 		return fuzziness_;
@@ -333,8 +345,15 @@ private:
 	mutable std::unique_ptr<FuzzySummary> fuzzy_;
 	//! Why the tail was not read, when it could not be (a FormatError's text): thrown again.
 	mutable std::string fuzzy_error_;
-	//! The summary's memory reserved with DuckDB, until ReleaseTailReservation (fuzzy_lock_).
+	//! The summary's memory reserved with DuckDB, until ReleaseReservations (fuzzy_lock_).
 	mutable std::unique_ptr<ReservedBytes> fuzzy_memory_;
+	mutable std::mutex columnstore_lock_;
+	mutable std::condition_variable columnstore_built_;
+	mutable bool columnstore_building_ = false;
+	mutable std::shared_ptr<const columnstore::ColumnstoreMetadata> columnstore_;
+	mutable std::string columnstore_error_;	 // why it was not read (a FormatError's text): thrown again
+	//! Its memory reserved with DuckDB, until ReleaseReservations (columnstore_lock_).
+	mutable std::unique_ptr<ReservedBytes> columnstore_memory_;
 	mutable std::mutex recovery_lock_;
 	mutable std::condition_variable recovery_built_;
 	mutable bool recovery_building_ = false;
@@ -383,6 +402,10 @@ const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement 
 //! `opened`'s log tail (OpenedBackup::Fuzzy); a summary just read is weighed into its cache entry (put
 //! again when its measure changed), as the other stages are.
 const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStatement &opened);
+//! `opened`'s columnstore metadata (OpenedBackup::Columnstore), weighed into its cache entry when just read, as the
+//! tail's summary is (StatementTail).
+std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
+																			 const OpenedForStatement &opened);
 
 //! A backup attached as a catalog (ATTACH … (TYPE mssql_backup), task 23): what its ATTACH opened, held
 //! for its life -- the opened backup (the ObjectCache's entry, which stays alive while attached even if

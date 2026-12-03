@@ -20,6 +20,9 @@
 #include "backup/backup_scan_function.hpp"
 #include "backup/backup_iam.hpp"
 #include "backup/backup_scan_internal.hpp"
+#include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
@@ -733,13 +736,15 @@ uint64_t VirtualRowBytes(const ScanGlobalState &global) {
 //! units of pages; TOMBSTONE and INVISIBLE ones skipped (their rows are in the rowgroups that replaced them).
 void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
 	BindFiles bound(data.catalog->Binding());
-	const PageStore &store = data.Store();
 	const BootstrapTables &tables = *data.catalog->tables;
 	const std::string name = data.schema + "." + data.table;
 	try {
-		const columnstore::ColumnstoreMetadata metadata = columnstore::ColumnstoreMetadata::Read(store, tables, true);
+		// Read once an opened backup, and kept (spec 088 task 7b; its memory reserved with DuckDB); one read after
+		// another under max_threads := 1, as its blobs are.
+		SerialSideBySide serial(data.max_threads == 1);
+		const auto metadata = StatementColumnstore(context, data.catalog->opened);
 		global.columnstore_index.reset(
-			new columnstore::ColumnstoreIndex(metadata.IndexOf(tables, data.entry->object_id, name)));
+			new columnstore::ColumnstoreIndex(metadata->IndexOf(tables, data.entry->object_id, name)));
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s: its columnstore metadata: %s", data.function.c_str(), name, e.what());
 	}
@@ -973,6 +978,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	return std::move(state);
 }
 
+void ReadThroughExtents(const PageStore &store, ScanLocalState::OffRowExtents &e, const PagePointer &at, Page &out,
+						const char *what);
+
 unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, TableFunctionInitInput &input,
 											  GlobalTableFunctionState *global_state) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
@@ -996,35 +1004,7 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 			throw InterruptException();
 		}
 		try {
-			// The page's extent, read once while the chunk needs it (ReadIn answers as ReadLive does, but a page
-			// that is not live, ReadLive's own refusal below).
-			auto &e = *extents;
-			if (e.count == 0) {
-				store.ReadLive(at.file, at.page, out, fragment.c_str());  // no room reserved: the page alone
-				return;
-			}
-			const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
-			size_t pick = 0;
-			bool held = false;
-			for (size_t i = 0; i < e.count; i++) {
-				if (e.slots[i].copied && e.slots[i].file == at.file && e.slots[i].first == first) {
-					pick = i;
-					held = true;
-					break;
-				}
-				if (!e.slots[i].copied || e.used[i] < e.used[pick]) {
-					pick = i;
-				}
-			}
-			e.used[pick] = ++e.clock;
-			if (!held && !store.LoadExtent(at.file, at.page, e.slots[pick])) {
-				// Not live: LoadExtent left the slot as it was, still valid (review of #711).
-				store.ReadLive(at.file, at.page, out, fragment.c_str());  // its refusal, named
-				return;
-			}
-			if (!store.ReadIn(e.slots[pick], at.page, out)) {
-				store.ReadLive(at.file, at.page, out, fragment.c_str());
-			}
+			ReadThroughExtents(store, *extents, at, out, fragment.c_str());
 		} catch (ZeroCopyError &e) {
 			ThrowPendingOrFormat(*context, bound->catalog->opened, e);
 		}
@@ -1035,6 +1015,39 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	local->stager->PendingValuesAsNull(FuzzyModeOf(execution.client, data.fuzzy, data.function.c_str()) !=
 									   FuzzyMode::Error);
 	return std::move(local);
+}
+
+// Page `at` through the task's extents (ScanLocalState::OffRowExtents): its extent read once while the chunk needs
+// it (ReadIn answers as ReadLive does; a page that is not live, ReadLive's own refusal naming `what`). With no room
+// reserved for them, the page alone.
+void ReadThroughExtents(const PageStore &store, ScanLocalState::OffRowExtents &e, const PagePointer &at, Page &out,
+						const char *what) {
+	if (e.count == 0) {
+		store.ReadLive(at.file, at.page, out, what);
+		return;
+	}
+	const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+	size_t pick = 0;
+	bool held = false;
+	for (size_t i = 0; i < e.count; i++) {
+		if (e.slots[i].copied && e.slots[i].file == at.file && e.slots[i].first == first) {
+			pick = i;
+			held = true;
+			break;
+		}
+		if (!e.slots[i].copied || e.used[i] < e.used[pick]) {
+			pick = i;
+		}
+	}
+	e.used[pick] = ++e.clock;
+	if (!held && !store.LoadExtent(at.file, at.page, e.slots[pick])) {
+		// Not live: LoadExtent left the slot as it was, still valid (review of #711).
+		store.ReadLive(at.file, at.page, out, what);  // its refusal, named
+		return;
+	}
+	if (!store.ReadIn(e.slots[pick], at.page, out)) {
+		store.ReadLive(at.file, at.page, out, what);
+	}
 }
 
 // The next unit into `local`; false when every partition is cut. Cut under the claim lock, in
@@ -1731,13 +1744,73 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 						hbcolids.push_back(h->second);
 					}
 				}
-				const uint64_t stored = columnstore::RowgroupReader::StoredBytes(ip, g, hbcolids);
+				size_t blobs = 0;
+				const uint64_t stored = columnstore::RowgroupReader::StoredBytes(ip, g, hbcolids, &blobs);
 				reserving.row = rowgroup + ", its projected columns' blobs (" +
 								StringUtil::BytesToHumanReadableString(stored) + " stored),";
 				reserving.bytes = global.chunk_bytes + stored;
 				held.Acquire(reserving.bytes, reserving.bytes);
-				local.rowgroup.reset(new columnstore::RowgroupReader(data.Store(), *data.catalog->tables, *data.entry,
-																	 ip, g, global.staged, data.Forms(), local.bitmap));
+				// Its blobs read side by side (7b) only with room for what that holds beyond one at a time (the review
+				// of #719): every blob waiting for its column's decoding while each running read holds a stored copy
+				// beside the unwrapped one -- another `stored` at most -- and each of the reads' two extents. One after
+				// another when DuckDB's threads, or the call's max_threads, are 1; at most max_threads (clamped to
+				// DuckDB's threads) at once when the call gives it; else every blob at once, the ASYNC pool's threads
+				// bounding the reads, which wait on the source, not the CPU. With no room, one after another as before.
+				constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+				const idx_t threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
+				const idx_t limit = data.max_threads != 0 ? std::min<idx_t>(data.max_threads, threads) : threads;
+				const size_t parallel =
+					limit <= 1 ? 1 : static_cast<size_t>(data.max_threads != 0 ? std::min<idx_t>(blobs, limit) : blobs);
+				bool side_by_side = parallel > 1;
+				if (side_by_side) {
+					const uint64_t extra = stored + parallel * 2 * EXTENT_BYTES;
+					try {
+						side_by_side = held.TryAcquire(extra, extra);
+					} catch (ReservationRefused &) {
+						side_by_side = false;  // past the whole budget: one after another
+					}
+				}
+				// Its blobs' pages through the task's extents (spec 088 task 7b, as values off row: each block of a
+				// compressed or encrypted backup decoded once, not once a page).
+				const PageStore &store = *data.catalog->pages->store;
+				auto extents = local.off_row_extents;
+				columnstore::BlobPageFetch fetch = [&store, extents](const PagePointer &at, Page &out,
+																	 const std::string &name) {
+					ReadThroughExtents(store, *extents, at, out, name.c_str());
+				};
+				// Its columns' blobs read side by side on DuckDB's ASYNC pool (7b): `parallel` tasks, each taking every
+				// parallel-th blob, its thread bound to the statement's files, with extents of its own (two: a blob's
+				// pages follow one another).
+				ClientContext *ctx = &context;
+				const FileBinding *binding = &data.catalog->Binding();
+				columnstore::BlobReadRunner run = nullptr;
+				if (side_by_side) {
+					run = [ctx, binding, &store,
+						   parallel](std::vector<std::function<void(const columnstore::BlobPageFetch &)>> &jobs) {
+						vector<unique_ptr<AsyncTask>> tasks;
+						const size_t count = std::min(parallel, jobs.size());
+						auto *all = &jobs;
+						for (size_t t = 0; t < count; t++) {
+							tasks.push_back(make_uniq<CallbackAsyncTask>([t, count, all, binding, &store]() {
+								BindFiles bound(*binding);
+								auto own = std::make_shared<ScanLocalState::OffRowExtents>();
+								own->count = 2;
+								columnstore::BlobPageFetch job_fetch = [&store, own](const PagePointer &at, Page &out,
+																					 const std::string &name) {
+									ReadThroughExtents(store, *own, at, out, name.c_str());
+								};
+								for (size_t j = t; j < all->size(); j += count) {
+									(*all)[j](job_fetch);  // each job catches its own errors (RowgroupReader)
+								}
+							}));
+						}
+						auto result = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
+						result.ExecuteTasksSynchronously(*ctx);
+					};
+				}
+				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
+																	 *data.entry, ip, g, global.staged, data.Forms(),
+																	 local.bitmap, std::move(fetch), std::move(run)));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).
@@ -1835,7 +1908,10 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			}
 			if (local.compressed) {
 				// Spec 088: a columnstore's COMPRESSED rowgroup, a unit of its own.
-				if (ReadRowgroupChunk(context, data, global, local, output, reserving)) {
+				const bool rows = ReadRowgroupChunk(context, data, global, local, output, reserving);
+				local.off_row_extents->Clear();	 // the chunk's own, as below (D8; the review of #719)
+				local.off_row_extents->count = global.off_row_slots;  // a lone row's chunk may have given them up
+				if (rows) {
 					return;
 				}
 				local.have_unit = false;

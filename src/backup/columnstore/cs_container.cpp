@@ -33,7 +33,23 @@ uint32_t U32(const uint8_t *p) {
 
 }  // namespace
 
+BlobPageFetch StorePageFetch(const PageStore &store) {
+	return [&store](const PagePointer &at, Page &out, const std::string &name) {
+		store.ReadLive(at.file, at.page, out, name.c_str());
+	};
+}
+
 std::string ReadBlob(const PageStore &store, uint64_t lob_unit, const std::string &data_ptr, int64_t on_disk_size,
+					 const std::string &what) {
+	return ReadBlob(StorePageFetch(store), lob_unit, data_ptr, on_disk_size, what);
+}
+
+std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
+							const std::string &what) {
+	return ReadOffRowEntry(StorePageFetch(store), lob_unit, pointer, length, what);
+}
+
+std::string ReadBlob(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &data_ptr, int64_t on_disk_size,
 					 const std::string &what) {
 	if (on_disk_size < 0 || static_cast<uint64_t>(on_disk_size) > 0x7FFFFFFFull) {
 		throw FormatError("backup: " + what + " claims " + std::to_string(on_disk_size) + " bytes");
@@ -48,8 +64,8 @@ std::string ReadBlob(const PageStore &store, uint64_t lob_unit, const std::strin
 	BlobSink sink(static_cast<size_t>(std::min<int64_t>(on_disk_size, 1 << 20)));
 	LobUnits units;
 	units.lob = lob_unit;
-	WalkLob([&](const PagePointer &at, Page &out) { store.ReadLive(at.file, at.page, out, name.c_str()); }, pointer,
-			units, LobWalk::Assemble, static_cast<uint64_t>(on_disk_size), what, sink);
+	WalkLob([&](const PagePointer &at, Page &out) { fetch(at, out, name); }, pointer, units, LobWalk::Assemble,
+			static_cast<uint64_t>(on_disk_size), what, sink);
 	if (sink.out.size() != static_cast<size_t>(on_disk_size)) {
 		throw FormatError("backup: " + what + " is " + std::to_string(sink.out.size()) + " bytes, its on_disk_size " +
 						  std::to_string(on_disk_size));
@@ -92,7 +108,7 @@ std::string UnwrapBlob(const uint8_t *data, size_t size, uint64_t max_bytes, con
 	return out;
 }
 
-std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
+std::string ReadOffRowEntry(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &pointer, uint32_t length,
 							const std::string &what) {
 	// A LOB value's most (2^31 - 1, the rowstore's MAX_OFF_ROW_BYTES): a longer claim is no value's.
 	if (length > 0x7FFFFFFFu) {
@@ -109,8 +125,8 @@ std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std
 	BlobSink sink(static_cast<size_t>(std::min<uint64_t>(bound, 1 << 20)));
 	LobUnits units;
 	units.lob = lob_unit;
-	WalkLob([&](const PagePointer &at, Page &out) { store.ReadLive(at.file, at.page, out, name.c_str()); }, root, units,
-			LobWalk::Assemble, bound, what, sink);
+	WalkLob([&](const PagePointer &at, Page &out) { fetch(at, out, name); }, root, units, LobWalk::Assemble, bound,
+			what, sink);
 	// The content is the blob container (E5§3.5): a first word 0 and frames that unwrap to exactly `length`. Only
 	// content that is not one, already `length` bytes, is the value as it is (E5's reading) -- tried second, so a
 	// container whose frames happen to total `length` bytes is never taken for the value.

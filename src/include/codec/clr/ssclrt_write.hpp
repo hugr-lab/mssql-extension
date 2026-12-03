@@ -18,7 +18,10 @@
 // predicate) -- the server's own answer for those --, else 1; a ring not closed or of fewer than four points is
 // refused (the bulk load would fail on it). H never: a geography's rings are oriented so the polygon is the
 // smaller one (an exterior ring counterclockwise, a hole clockwise, in longitude / latitude, decided as GDAL's
-// isClockwise decides it: the turn at the lowest-rightmost vertex, else the signed area). spatial_validate adds GEOS's
+// isClockwise decides it: the turn at the lowest-rightmost vertex, else the signed area; a ring across the antimeridian
+// with its longitudes unwrapped, each edge the short way round, #706; a ring round a pole once or on a pole by its
+// smaller side on the sphere, the review of #720). A value with no point carries no Z / M flag, as
+// the server stores it (#707). spatial_validate adds GEOS's
 // verdict to V for the values that hold a line or a polygon (DQ-51).
 //===----------------------------------------------------------------------===//
 
@@ -151,6 +154,11 @@ private:
 		uint32_t low = 0;			// lowest Y, then highest X: GDAL's pivot, a vertex of the hull
 		uint32_t high = 0;			// highest Y, then lowest X
 		bool low_repeated = false;	// its point occurs twice (the closing point aside)
+		//! An edge 180 degrees of longitude long or more: the ring crosses the antimeridian (#706), or runs over a
+		//! pole.
+		bool crosses = false;
+		//! A vertex on a pole, where its longitude means nothing (the review of #720).
+		bool pole = false;
 	};
 	//! A ring's extreme vertices, by value, over its points but the closing one.
 	static RingExtremes Extremes(const Figure &figure, uint32_t dims);
@@ -161,7 +169,25 @@ private:
 	//! Whether a geography ring is written backwards: GDAL's orientation (isClockwise) -- the turn at its
 	//! lowest-rightmost vertex, else its signed area, both decided from the points by value -- so the reversed
 	//! ring's answer is the exact opposite and a ring written and read back is written again alike.
-	static bool Reversed(const Figure &figure, uint32_t dims, const RingExtremes &extremes);
+	//! A ring across the antimeridian (`extremes.crosses`) is decided with its longitudes unwrapped -- each edge the
+	//! short way round, as the server draws it -- where the unwrapped ring closes (#706); a ring round a pole once, or
+	//! on a pole, on the sphere (SphereSign; the review of #720). `on_sphere`: +1 when decided there and bounding an
+	//! area (it holds, whatever the plane says), -1 when it winds round a pole more than once (it crosses itself), else
+	//! 0 (the plane's V stands).
+	bool Reversed(const Figure &figure, uint32_t dims, const RingExtremes &extremes, int &on_sphere) const;
+	//! How UnwrappedSign decided: in the plane of unwrapped longitudes (`sign` set), or the ring is the sphere's to
+	//! decide (round a pole once, an edge of exactly 180 degrees), or the plane of the stored longitudes' (a
+	//! coordinate not finite: the write refuses it), or the ring winds round a pole more than once (Twice: it crosses
+	//! itself, the plane's direction, V 0).
+	enum class Unwrap : uint8_t { Decided, Sphere, Plane, Twice };
+	//! The orientation sign of a ring across the antimeridian, its longitudes unwrapped from its first point.
+	Unwrap UnwrappedSign(const Figure &figure, uint32_t dims, int &sign) const;
+	//! +1 when the ring's smaller side on the sphere is on its left, -1 on its right, 0 at a hemisphere's area (or a
+	//! coordinate not finite); exactly the opposite for the ring reversed. `bounds_area`: its smaller side is more than
+	//! the computation's error (a spike through a pole is not).
+	int SphereSign(const Figure &figure, uint32_t dims, bool &bounds_area) const;
+	//! UnwrappedSign's / SphereSign's scratch given back past a bound (the largest ring would otherwise be held).
+	void TrimScratch() const;
 	//! The sign of a ring's signed area, as an exact expansion of the products (a product past the smallest double
 	//! rounded, alike for the ring and its reverse).
 	static int AreaSign(const Figure &figure, uint32_t dims);
@@ -173,6 +199,9 @@ private:
 	std::vector<Shape> shapes_;
 	Record one_;
 	mutable bool last_valid_ = true;
+	//! A ring's longitudes unwrapped across the antimeridian (UnwrappedSign), or its points as unit vectors
+	//! (SphereSign), kept between values up to a bound.
+	mutable std::vector<double> unwrapped_;
 };
 
 //! The orientation of c against the line a -> b, exactly: > 0 counterclockwise, < 0 clockwise, 0 collinear

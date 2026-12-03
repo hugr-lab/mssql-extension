@@ -1,6 +1,9 @@
 #include "backup/backup_files.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/parallel/async_result.hpp"
+#include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -31,6 +34,85 @@ BindFiles::BindFiles(const FileBinding &binding) : binding_(binding), previous_(
 
 BindFiles::~BindFiles() {
 	innermost = previous_;
+}
+
+std::vector<const FileBinding *> BindFiles::Current() {
+	std::vector<const FileBinding *> out;
+	for (const BindFiles *scope = innermost; scope; scope = scope->previous_) {
+		out.insert(out.begin(), &scope->binding_);
+	}
+	return out;
+}
+
+namespace {
+
+//! The calling thread's bindings bound on a pool thread, outermost first so the innermost wins as it does there, and
+//! ended innermost first however the scope is left (the review of #719: a vector's destructor ends them front first,
+//! which would leave the thread's innermost pointing at a scope already gone).
+class BoundScopes {
+public:
+	explicit BoundScopes(const std::vector<const FileBinding *> &bindings) {
+		scopes_.reserve(bindings.size());
+		try {
+			for (const FileBinding *b : bindings) {
+				std::unique_ptr<BindFiles> scope(new BindFiles(*b));
+				scopes_.push_back(std::move(scope));  // reserved: no throw
+			}
+		} catch (...) {
+			Unwind();  // a bad_alloc part way: those made ended innermost first, as the destructor ends them
+			throw;
+		}
+	}
+	~BoundScopes() {
+		Unwind();
+	}
+	BoundScopes(const BoundScopes &) = delete;
+	BoundScopes &operator=(const BoundScopes &) = delete;
+
+private:
+	void Unwind() {
+		while (!scopes_.empty()) {
+			scopes_.pop_back();
+		}
+	}
+
+	std::vector<std::unique_ptr<BindFiles>> scopes_;
+};
+
+}  // namespace
+
+void RunOnAsyncPool(std::vector<std::function<void()>> &jobs) {
+	const std::vector<const FileBinding *> bindings = BindFiles::Current();
+	if (bindings.empty() || !bindings.back()->files) {
+		for (auto &job : jobs) {
+			job();
+		}
+		return;
+	}
+	ClientContext &context = bindings.back()->files->Context();
+	// One after another on the calling thread when DuckDB's threads are 1 (the review of #719: SET threads = 1 read
+	// side by side all the same); else a task a job, the ASYNC pool's threads bounding the reads, which wait on the
+	// source, not the CPU.
+	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	const size_t count = threads <= 1 ? 1 : jobs.size();
+	if (count <= 1) {
+		for (auto &job : jobs) {
+			job();
+		}
+		return;
+	}
+	vector<unique_ptr<AsyncTask>> tasks;
+	auto *all = &jobs;
+	for (size_t t = 0; t < count; t++) {
+		tasks.push_back(make_uniq<CallbackAsyncTask>([t, count, all, bindings]() {
+			BoundScopes scopes(bindings);
+			for (size_t j = t; j < all->size(); j += count) {
+				(*all)[j]();
+			}
+		}));
+	}
+	auto result = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
+	result.ExecuteTasksSynchronously(context);
 }
 
 BoundFile::BoundFile(uint64_t backup, size_t number, std::string path, uint64_t size, const FileBinding *own)
