@@ -1,0 +1,60 @@
+# name: test/sql/backup/mssql_backup_bulk_logged.test
+# description: a log backup whose log holds bulk-logged changes is a log backup (E25)
+# group: [mssql]
+#
+# test/data/backup/bulk_logged (test/backup/gen/bulk_logged.sql): a full, then under BULK_LOGGED a SELECT … INTO
+# and an INSERT … WITH (TABLOCK) into an empty heap, both minimally logged; a copy-only log backup of that window
+# (taken under BULK_LOGGED, compressed), the log backup of it (under FULL again), and a log backup after it. The first two carry the extents the
+# loads changed as a data stream (HEADERONLY HasBulkLoggedData), and the reader took a file with a data stream for
+# a full: mssql_backup_info said 'full', a history counted it as one, and the log functions failed ("page 1:9 is
+# live, and the backup carries no copy of it"). The kind comes from the trailer's SCIN record now, msdb's letter.
+# No SQL Server is needed.
+
+require mssql
+
+query TTTT
+SELECT f, backup_type, is_copy_only::VARCHAR, recovery_model FROM (
+	SELECT 'bl_full.bak' AS f, * FROM mssql_backup_info('test/data/backup/bulk_logged/bl_full.bak')
+	UNION ALL SELECT 'bl_log_bulk_copy.trn', * FROM mssql_backup_info('test/data/backup/bulk_logged/bl_log_bulk_copy.trn')
+	UNION ALL SELECT 'bl_log_bulk.trn', * FROM mssql_backup_info('test/data/backup/bulk_logged/bl_log_bulk.trn')
+	UNION ALL SELECT 'bl_log.trn', * FROM mssql_backup_info('test/data/backup/bulk_logged/bl_log.trn')
+) ORDER BY f;
+----
+bl_full.bak	full	false	FULL
+bl_log.trn	log	false	FULL
+bl_log_bulk.trn	log	false	FULL
+bl_log_bulk_copy.trn	log	true	BULK_LOGGED
+
+# A log backup has no status of a tail: its records are its content (a full's would be consistent, 0 open).
+query TTI
+SELECT backup_type, consistent, open_transactions FROM mssql_backup_info('test/data/backup/bulk_logged/bl_log_bulk.trn');
+----
+log	NULL	NULL
+
+# Its records are read as a log backup's, compressed or not.
+query I
+SELECT count(*) > 0 FROM mssql_backup_transaction_records('test/data/backup/bulk_logged/bl_log_bulk.trn');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transaction_records('test/data/backup/bulk_logged/bl_log_bulk_copy.trn');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transactions('test/data/backup/bulk_logged/bl_log_bulk.trn');
+----
+true
+
+# The extents it carries are no database: reading a table is refused as for any log backup.
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/bulk_logged/bl_log_bulk.trn', 'dbo', 'loaded');
+----
+is a log backup: it holds no data pages to read
+
+# A history leaves the log backups out: one version, the full.
+query IT
+SELECT snapshot_id, backup_type FROM mssql_backup_snapshots('test/data/backup/bulk_logged/*.[bt][ar][kn]');
+----
+1	full
