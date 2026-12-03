@@ -500,8 +500,36 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
     with no area keeps its direction. So every polygon is the smaller part of the sphere and H is 0.
     DuckDB has no geography type and its sources (GeoParquet, GeoPackage) carry no larger-than-a-hemisphere
     meaning. A polygon meant to be larger than a hemisphere cannot be written (documented; G1's `g_poly_big` /
-    `g_mpoly_big` are the kernel's two exceptions). A ring across the antimeridian is oriented by its planar area,
-    as GDAL does: documented.
+    `g_mpoly_big` are the kernel's two exceptions). A ring across the antimeridian (an edge more than 180 degrees of
+    longitude long, or exactly 180: over a pole) is decided with its longitudes unwrapped from its first point, each edge the short way round as
+    the server draws it (#706: oriented by its planar area, as GDAL does, the 24,619 km2 strip
+    `POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))` was written as the rest of the globe). A ring round a pole once,
+    or on one (a vertex on it, an edge of exactly 180 degrees), is decided on the sphere (the review of #720: a north
+    cap of 0.25 % was written as 99.75 % both ways round, and a wedge to the pole by its pole vertex's longitude): the
+    solid angles of the triangles its great-circle edges make with a point c (Van Oosterom and Strackee), summed
+    exactly, are the area on its left when -c is on its right, else minus the area on its right, so the smaller side is
+    on its left when the sum is in (0, 2 pi) or below -2 pi. Each angle is computed with its edge's ends in one order by
+    value and negated for the other, so the reversed ring gets exactly the opposite answer whatever point it starts at
+    and however products are fused into multiply-adds (arm64 builds contract them); c is the one of four fixed points
+    whose antipode, where the formula is singular, is farthest from the ring; a vertex on a pole is the pole. Decided so
+    with a smaller side above the sum's error, the ring holds (V) though its points line up in the plane (`STIsValid` 1
+    for (0 80, 120 80, -120 80); a V 0 made the server refuse `STArea`); a spike through a pole does not, and a ring round
+    a pole twice crosses itself: both keep the plane's V. Longitudes are reduced by `remainder(x, 360)` and steps are
+    `remainder(difference, 360)`, so a longitude past a turn is taken the short way, as the server does, and the whole
+    turns stay exact for any stored longitude. A ring that neither crosses nor touches a pole keeps GDAL's decision in the plane: its side on the sphere can be the
+    larger when its great-circle edges bulge past its other vertices (`POLYGON ((0 0, 170 10, 85 30, 0 0))` is kept, the
+    server reading 490,881,194 km2), and one that lines up in the plane keeps V 0 and its direction, though `STIsValid`
+    answers 1 for (0 0, 1 1, 2 2). Deciding every ring on the sphere costs about ten times the orientation step (26 ms
+    against 2.2 ms for a ring of a million points): a documented limit, by the owner's decision (2026-12-03), though
+    not a rare shape (the review of #720: `POLYGON ((0 60, 90 60, 45 65, 0 60))`, a 90-degree edge at 60 N, is written
+    as 99.86 % of the sphere; 237 of 3,000 random rings at high latitude); a polygon that needs the sphere is built on
+    the server (`geography::STGeomFromText` through `mssql_exec`, the text from the spatial extension). A ring of
+    exactly a hemisphere's area (the angles' sum 2 pi, a ring on the equator) keeps its direction and holds (V); a
+    ring round a pole more than once crosses itself, V 0 at any latitudes. Detected beside the extremes (the longest
+    longitude step, a max a point: +7 % on the geography encoder, nothing measurable on a bulk insert of 100,000
+    polygons), unwrapped only for such a ring. A value with no point carries no Z / M flag, as `STGeomFromWKB` stores
+    the same WKB (#707), and a valid geography whose envelope the server finds wider than a hemisphere is the third
+    byte exception (the server's version 2 with 0x20; `EnvelopeCenter()` alone differs; documented, #707).
   - **V: simple checks, as GDAL's driver sets it without GEOS** (owner, 2026-11-30; G8's oracle and polygon
     loads):
     - POINT, MULTIPOINT: 1 (duplicates, EMPTY members and 1e308 are valid; a non-finite X / Y other than an

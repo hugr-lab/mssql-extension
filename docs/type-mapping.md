@@ -266,14 +266,45 @@ MSSQLSpatial driver builds them. The server converts nothing:
   counterclockwise, a hole clockwise, in longitude / latitude, as GDAL's `isClockwise` decides it (the turn
   at the ring's lowest-rightmost vertex; its signed area where that turn is straight or the vertex repeats;
   both exact) -- so a polygon larger than a hemisphere cannot be written, and the larger-than-a-hemisphere
-  flag is never set. A ring with no area keeps its direction.
+  flag is never set. A ring with no area keeps its direction. A ring across the antimeridian (an edge more
+  than 180 degrees of longitude long) is decided with each edge taken the short way round, as the server
+  draws it: `POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))` is the 24,619 km2 strip it reads as, not the
+  rest of the globe (#706). A ring round a pole once, or on a pole (a vertex on it, whose longitude means
+  nothing there, or an edge of exactly 180 degrees, which runs over the pole its latitudes lean to), is decided
+  on the sphere: the side of smaller area, from the great-circle edges as the server draws them --
+  `POLYGON ((0 80, 90 85, 180 80, -90 85, 0 80))` is the 1,251,381 km2 cap whichever way it runs, and
+  `POLYGON ((0 90, 0 -80, 120 -80, -120 -80, 0 90))` the third of the globe on its right. Such a ring is valid
+  though its points line up in longitude / latitude (`STIsValid` answers 1 for
+  `POLYGON ((0 80, 120 80, -120 80, 0 80))`); a ring round a pole more than once crosses itself and is not, nor is
+  a spike through a pole. A ring of about a hemisphere's area (one round the equator) may be written either way
+  round, and one of exactly a hemisphere's keeps the direction it was given; it is valid either way. A longitude
+  past a turn is taken the short way, as the server draws it (0 to 600 is the edge 0 to -120). The
+  larger-than-a-hemisphere flag is still never set: the server reads such a ring's bytes as it reads its own,
+  which carry the flag (`STEquals` 1).
+- **A limit, by decision:** a `geography` ring that neither crosses the antimeridian nor touches a pole is decided
+  in longitude / latitude, as GDAL decides it. Where a great-circle edge bulges toward the pole past the ring's
+  other vertices, that is the larger side, written silently. This is not a rare shape: at high latitudes a 60
+  degree edge is enough. `POLYGON ((0 60, 90 60, 45 65, 0 60))` is written as 99.86 % of the sphere, either way
+  round (the edge from `0 60` to `90 60` passes latitude 67.8 at its middle, north of `45 65`), and
+  `POLYGON ((0 0, 170 10, 85 30, 0 0))` as 490,881,194 km2. Deciding every ring on the sphere would cost about ten
+  times the orientation step. For such a polygon, build the value on the server, where the ring's direction is
+  taken as given (the left-hand rule): `geography::STGeomFromText(…)` through `mssql_exec`, with the text from
+  the spatial extension's `ST_AsText`.
   An edge between antipodal points and a latitude beyond ±90 are refused by name (the server refuses them).
 - **POINT EMPTY** is written as the server stores it (a point shape with no figure), the value or a member.
+- **A value with no point carries no Z / M flag**, as the server stores the same WKB (`STGeomFromWKB` of a
+  `MULTILINESTRING ZM EMPTY` keeps none): `HasZ` / `HasM` answer 0, and the value reads back untagged
+  (`MULTILINESTRING EMPTY`), as one the server wrote does (#707).
 - **CTAS and COPY create `geometry`** from a `GEOMETRY` source of any CRS (a `geography` table is created
   first by the user).
 - Bytes equal the server's own (`STGeomFromWKB`) for every value of the G1 corpus a `GEOMETRY` holds, but
-  two: a `geography` polygon larger than a hemisphere, and an invalid `geography` line, which the server
-  writes in version 2 (the kernel writes version 1, which the server takes).
+  three: a `geography` polygon larger than a hemisphere, an invalid `geography` line, and a valid `geography`
+  whose envelope the server finds larger than a hemisphere (a wide line, or a wide polygon that is still the
+  smaller part: `LINESTRING (10 10, 10 45, 170 10)`), all of which the server writes in version 2 -- the last
+  with its larger-than-a-hemisphere flag (0x20). The kernel writes version 1 without the flag, which the
+  server takes: the value equals the server's (`STEquals`, `STArea`, `STLength`, `STDistance`, the
+  relations, the set operations), but `EnvelopeCenter()` answers differently (the server's envelope
+  rule is not reproduced; #707).
 
 ### HIERARCHYID and user CLR types
 
