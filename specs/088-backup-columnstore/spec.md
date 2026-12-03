@@ -598,6 +598,19 @@ Costs follow E5§7, without its NCCI share.
      cannot give it, no custom threshold, no spill) and counted in the entry's estimate;
    - a system table's extents are read a window of 32 at a time side by side, and the three `syscs*` tables side by
      side (`RunSideBySide`, a DuckDB-free hook the extension points at `RunOnAsyncPool`).
+   - Memory and threads (the review of #719):
+     - **What reading side by side holds is reserved before it.** A rowgroup's open reserves the chunk and its blobs'
+       stored bytes, as one blob at a time did. The reads side by side also reserve another `stored` (each running
+       read holds a stored copy beside the unwrapped one) and two extents a read. Without room for that, the blobs
+       are read one after another.
+     - **The metadata's memory is reserved before it is read.** The bound comes from the three tables' IAM chains:
+       rows at the record's least size, their pages, a window of at most 32 extents. Then it is held at its size.
+       Measured on the columnstore fixture: 1.9 MB bound, 0.44 MB in use while read, 39 KB kept.
+     - **Threads.** With DuckDB's threads, or the call's `max_threads`, at 1, everything is read one after another
+       on the calling thread. With `max_threads` given, at most that many blobs (clamped to the threads) at once.
+       Otherwise a task a read: the ASYNC pool's threads bound reads that wait on the source, not the CPU, so the
+       measurements below stand.
+     - **Errors.** A zero-copied page of the metadata, like a pending one, is not kept with the entry.
 
    Measured, a CCI of 10M rows (`SELECT count(*), sum(…)` of one column), 16 threads, main against this, medians of 3;
    20 / 100 ms each way through spec 097's latency lab:

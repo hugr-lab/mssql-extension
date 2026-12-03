@@ -81,7 +81,8 @@ private:
 
 //! Spec 097 D8: RunSideBySide's runner (registered at load): `jobs` as AsyncTasks on DuckDB's ASYNC pool, run side
 //! by side with the calling thread (ExecuteTasksSynchronously, the innermost binding's statement's context), each
-//! job's thread bound to the calling thread's files (BindFiles::Current). With no files bound: one after another.
+//! job's thread bound to the calling thread's files (BindFiles::Current), the bindings ended innermost first. With
+//! no files bound, or DuckDB's threads 1: one after another on the calling thread.
 void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
 
 //! One file of an opened backup, as its long-lived objects read it: through the binding of its backup

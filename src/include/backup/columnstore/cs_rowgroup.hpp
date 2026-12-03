@@ -113,9 +113,9 @@ public:
 		return held_bytes_;
 	}
 	//! What opening the rowgroup holds at least: the stored sizes of its segments and dictionaries of columns
-	//! `hbcolids` (an ARCHIVE blob unwraps to more: HeldBytes once open).
+	//! `hbcolids` (an ARCHIVE blob unwraps to more: HeldBytes once open); `blobs`, when given, their number.
 	static uint64_t StoredBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
-								const std::vector<int32_t> &hbcolids);
+								const std::vector<int32_t> &hbcolids, size_t *blobs = nullptr);
 	//! What it could not read (D5), each once.
 	const std::vector<RowgroupNote> &Notes() const {
 		return notes_;

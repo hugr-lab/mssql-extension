@@ -22,6 +22,7 @@
 #include "backup/backup_scan_internal.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
@@ -1630,11 +1631,32 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 						hbcolids.push_back(h->second);
 					}
 				}
-				const uint64_t stored = columnstore::RowgroupReader::StoredBytes(ip, g, hbcolids);
+				size_t blobs = 0;
+				const uint64_t stored = columnstore::RowgroupReader::StoredBytes(ip, g, hbcolids, &blobs);
 				reserving.row = rowgroup + ", its projected columns' blobs (" +
 								StringUtil::BytesToHumanReadableString(stored) + " stored),";
 				reserving.bytes = global.chunk_bytes + stored;
 				held.Acquire(reserving.bytes, reserving.bytes);
+				// Its blobs read side by side (7b) only with room for what that holds beyond one at a time (the review
+				// of #719): every blob waiting for its column's decoding while each running read holds a stored copy
+				// beside the unwrapped one -- another `stored` at most -- and each of the reads' two extents. One after
+				// another when DuckDB's threads, or the call's max_threads, are 1; at most max_threads (clamped to
+				// DuckDB's threads) at once when the call gives it; else every blob at once, the ASYNC pool's threads
+				// bounding the reads, which wait on the source, not the CPU. With no room, one after another as before.
+				constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+				const idx_t threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
+				const idx_t limit = data.max_threads != 0 ? std::min<idx_t>(data.max_threads, threads) : threads;
+				const size_t parallel =
+					limit <= 1 ? 1 : static_cast<size_t>(data.max_threads != 0 ? std::min<idx_t>(blobs, limit) : blobs);
+				bool side_by_side = parallel > 1;
+				if (side_by_side) {
+					const uint64_t extra = stored + parallel * 2 * EXTENT_BYTES;
+					try {
+						side_by_side = held.TryAcquire(extra, extra);
+					} catch (ReservationRefused &) {
+						side_by_side = false;  // past the whole budget: one after another
+					}
+				}
 				// Its blobs' pages through the task's extents (spec 088 task 7b, as values off row: each block of a
 				// compressed or encrypted backup decoded once, not once a page).
 				const PageStore &store = *data.catalog->pages->store;
@@ -1643,16 +1665,20 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 																	 const std::string &name) {
 					ReadThroughExtents(store, *extents, at, out, name.c_str());
 				};
-				// Its columns' blobs read side by side on DuckDB's ASYNC pool (7b): each job's thread bound to the
-				// statement's files, each with extents of its own (two: a blob's pages follow one another).
+				// Its columns' blobs read side by side on DuckDB's ASYNC pool (7b): `parallel` tasks, each taking every
+				// parallel-th blob, its thread bound to the statement's files, with extents of its own (two: a blob's
+				// pages follow one another).
 				ClientContext *ctx = &context;
 				const FileBinding *binding = &data.catalog->Binding();
-				columnstore::BlobReadRunner run =
-					[ctx, binding, &store](std::vector<std::function<void(const columnstore::BlobPageFetch &)>> &jobs) {
+				columnstore::BlobReadRunner run = nullptr;
+				if (side_by_side) {
+					run = [ctx, binding, &store,
+						   parallel](std::vector<std::function<void(const columnstore::BlobPageFetch &)>> &jobs) {
 						vector<unique_ptr<AsyncTask>> tasks;
-						for (auto &job : jobs) {
-							auto *one = &job;
-							tasks.push_back(make_uniq<CallbackAsyncTask>([one, binding, &store]() {
+						const size_t count = std::min(parallel, jobs.size());
+						auto *all = &jobs;
+						for (size_t t = 0; t < count; t++) {
+							tasks.push_back(make_uniq<CallbackAsyncTask>([t, count, all, binding, &store]() {
 								BindFiles bound(*binding);
 								auto own = std::make_shared<ScanLocalState::OffRowExtents>();
 								own->count = 2;
@@ -1660,12 +1686,15 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 																					 const std::string &name) {
 									ReadThroughExtents(store, *own, at, out, name.c_str());
 								};
-								(*one)(job_fetch);
+								for (size_t j = t; j < all->size(); j += count) {
+									(*all)[j](job_fetch);  // each job catches its own errors (RowgroupReader)
+								}
 							}));
 						}
 						auto result = AsyncResult::FromTasks(std::move(tasks), TaskSchedulerType::ASYNC);
 						result.ExecuteTasksSynchronously(*ctx);
 					};
+				}
 				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
 																	 *data.entry, ip, g, global.staged, data.Forms(),
 																	 local.bitmap, std::move(fetch), std::move(run)));
@@ -1766,7 +1795,10 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			}
 			if (local.compressed) {
 				// Spec 088: a columnstore's COMPRESSED rowgroup, a unit of its own.
-				if (ReadRowgroupChunk(context, data, global, local, output, reserving)) {
+				const bool rows = ReadRowgroupChunk(context, data, global, local, output, reserving);
+				local.off_row_extents->Clear();	 // the chunk's own, as below (D8; the review of #719)
+				local.off_row_extents->count = global.off_row_slots;  // a lone row's chunk may have given them up
+				if (rows) {
 					return;
 				}
 				local.have_unit = false;

@@ -260,13 +260,15 @@ public:
 	//! interrupt, or memory DuckDB cannot give, keeps nothing. Meaningful for a data backup (a log backup's
 	//! records are its whole content, not a tail). `built`: whether this call read it.
 	//! The summary's memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and
-	//! held by the entry (ReleaseTailReservation).
+	//! held by the entry (ReleaseReservations).
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
 	//! Spec 088 task 7b: a clustered columnstore's metadata -- syscsrowgroups, syscscolsegments, syscsdictionaries
 	//! -- read at the first scan of one, through the statement's files, and kept for the entry's life (the files do
-	//! not change under it). Its memory is reserved with DuckDB as it is kept (D17, ReservedBytes): memory the pool
-	//! cannot give refuses the scan by name. A FormatError is kept and thrown again. A second statement waits for
-	//! the first's read in 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
+	//! not change under it). Its memory is reserved with DuckDB before it is read, by a bound from the three tables'
+	//! IAM chains, then at the size kept (D17, ReservedBytes): memory the pool cannot give refuses the scan by name.
+	//! A FormatError of the metadata is kept and thrown again; a pending or zero-copied page and a changed file are
+	//! not (the scan's policy decides, statement by statement). A second statement waits for the first's read in
+	//! 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context,
 																		bool *built = nullptr) const;
 	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata): once the opened-file

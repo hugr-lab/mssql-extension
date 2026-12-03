@@ -135,18 +135,24 @@ std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t objec
 }
 
 uint64_t RowgroupReader::StoredBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
-									 const std::vector<int32_t> &hbcolids) {
+									 const std::vector<int32_t> &hbcolids, size_t *blobs) {
 	uint64_t bytes = 0;
+	size_t count = 0;
 	for (int32_t h : hbcolids) {
 		const Segment *s = partition.FindSegment(rowgroup.id, h);
 		if (!s) {
 			continue;
 		}
 		bytes += static_cast<uint64_t>(std::max<int64_t>(s->on_disk_size, 0));
+		count++;
 		for (int32_t id : {s->primary_dictionary, s->secondary_dictionary}) {
 			const Dictionary *d = id >= 0 ? partition.FindDictionary(h, id) : nullptr;
 			bytes += d ? static_cast<uint64_t>(std::max<int64_t>(d->on_disk_size, 0)) : 0;
+			count += d ? 1 : 0;
 		}
+	}
+	if (blobs) {
+		*blobs = count;
 	}
 	return bytes;
 }
