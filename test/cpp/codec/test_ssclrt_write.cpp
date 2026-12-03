@@ -284,20 +284,139 @@ int main() {
 		std::memcpy(&hole_second_lon, holed.data() + 10 + 16 * 5 + 16 + 8, 8);	// latitude first
 		Check(status == EncodeStatus::Ok && hole_second_lon == 179,
 			  "a hole across it written clockwise on the sphere (its second point 179 1)");
-		// A ring round a pole does not close unwrapped: the planar decision, still the same for the ring reversed.
-		auto pole =
-			Encode(e, Wkb().Head(3).U32(1).Ring({0, 80, 90, 85, 180, 80, -90, 85, 0, 80}).b, true, 4326, status);
-		Check(status == EncodeStatus::Ok, "a ring round the north pole: taken");
-		auto pole_back =
-			Encode(e, Wkb().Head(3).U32(1).Ring({0, 80, -90, 85, 180, 80, 90, 85, 0, 80}).b, true, 4326, status);
-		Check(status == EncodeStatus::Ok && Hex(pole) == Hex(pole_back),
-			  "round the pole: the ring and its reverse alike");
 		// As geometry the ring is planar and kept as given.
 		auto planar =
 			Encode(e, Wkb().Head(3).U32(1).Ring({179, 0, -179, 0, -179, 1, 179, 1, 179, 0}).b, false, 0, status);
 		double second_x;
 		std::memcpy(&second_x, planar.data() + 10 + 16, 8);
 		Check(status == EncodeStatus::Ok && second_x == -179, "the same ring as geometry: kept as given");
+	}
+
+	std::cout
+		<< "Geography: a ring round a pole or on one, decided on the sphere by its smaller side (the review of #720)"
+		<< std::endl;
+	{
+		SsclrtEncoder e;
+		EncodeStatus status;
+		// The point k's latitude and longitude as stored (latitude first, after the 10-byte head); V is 0x04 at 5.
+		const auto lat = [](const std::vector<uint8_t> &b, size_t k) {
+			double v;
+			std::memcpy(&v, b.data() + 10 + 16 * k, 8);
+			return v;
+		};
+		const auto lon = [](const std::vector<uint8_t> &b, size_t k) {
+			double v;
+			std::memcpy(&v, b.data() + 10 + 16 * k + 8, 8);
+			return v;
+		};
+		const auto valid = [](const std::vector<uint8_t> &b) { return (b[5] & 0x04) != 0; };
+		const auto ring = [&](const std::vector<double> &points) {
+			return Encode(e, Wkb().Head(3).U32(1).Ring(points).b, true, 4326, status);
+		};
+		const auto backwards = [](std::vector<double> xy) {
+			std::vector<double> r;
+			for (size_t k = xy.size(); k >= 2; k -= 2) {
+				r.push_back(xy[k - 2]);
+				r.push_back(xy[k - 1]);
+			}
+			return r;
+		};
+		// Written either way round, the same bytes; read back and written again, the same bytes (the fixed point).
+		const auto settled = [&](const std::vector<double> &points, const std::string &what) {
+			EncodeStatus a_status, b_status, c_status;
+			auto a = Encode(e, Wkb().Head(3).U32(1).Ring(points).b, true, 4326, a_status);
+			auto b = Encode(e, Wkb().Head(3).U32(1).Ring(backwards(points)).b, true, 4326, b_status);
+			WkbDecoder decoder;
+			const bool read =
+				a_status == EncodeStatus::Ok && decoder.Read(a.data(), a.size(), true, false) == SpatialStatus::Ok;
+			std::vector<char> wkb(read ? decoder.Size() : 0);
+			if (read) {
+				decoder.Write(wkb.data());
+			}
+			auto c = Encode(e, std::vector<uint8_t>(wkb.begin(), wkb.end()), true, 4326, c_status);
+			Check(read && b_status == EncodeStatus::Ok && c_status == EncodeStatus::Ok && a == b && a == c,
+				  what + ": both ways round alike, and written again alike");
+			return a;
+		};
+		// A north cap of 0.25 % of the sphere: eastward round the pole, the cap on its left (STArea 1,251,381 km2 as
+		// stored). Was written as the rest of the globe both ways round.
+		auto north = settled({0, 80, 90, 85, 180, 80, -90, 85, 0, 80}, "a north cap");
+		Check(lon(north, 1) == 90 && valid(north), "a north cap: eastward, valid");
+		// A south cap: westward round its pole.
+		auto south = settled({0, -80, 90, -85, 180, -80, -90, -85, 0, -80}, "a south cap");
+		Check(lon(south, 1) == -90, "a south cap: westward");
+		// One latitude, no area in the plane: valid on the sphere, as STIsValid answers.
+		auto flat = settled({0, 80, 120, 80, -120, 80, 0, 80}, "a cap of one latitude");
+		Check(lon(flat, 1) == 120 && valid(flat), "a cap of one latitude: eastward, valid");
+		// Longitudes past a turn (0 -> 600 is the edge 0 -> -120 the short way): the same cap, valid.
+		auto far = ring({0, 80, 120, 80, 600, 80, 0, 80});
+		Check(status == EncodeStatus::Ok && lon(far, 1) == 120 && lon(far, 2) == 600 && valid(far),
+			  "a longitude past 540: the short way, the cap eastward, valid");
+		// Round the pole twice: the ring crosses itself, not valid (STIsValid 0).
+		auto twice = ring({0, 80, 120, 80, -120, 80, 0, 80, 120, 80, -120, 80, 0, 80});
+		Check(status == EncodeStatus::Ok && !valid(twice), "round the pole twice: not valid");
+		// A 20-degree wedge across the antimeridian to the pole (212,858 km2): that vertex's longitude means nothing,
+		// so 0 90 and 180 90 decide alike (0 90 stored the rest of the globe).
+		auto wedge0 = settled({-170, 80, 170, 80, 0, 90, -170, 80}, "a wedge to the pole at 0 90");
+		Check(lat(wedge0, 1) == 90 && lon(wedge0, 2) == 170, "the wedge at 0 90: counterclockwise");
+		auto wedge180 = settled({-170, 80, 170, 80, 180, 90, -170, 80}, "the wedge at 180 90");
+		Check(lat(wedge180, 1) == 90 && lon(wedge180, 2) == 170, "the wedge at 180 90: the same decision");
+		// The pole first, and two vertices on it.
+		auto first = settled({0, 90, -170, 80, 170, 80, 0, 90}, "the wedge starting at the pole");
+		Check(lon(first, 1) == 170, "the wedge starting at the pole: counterclockwise");
+		settled({-170, 80, 170, 80, 10, 90, 50, 90, -170, 80}, "the wedge with two vertices on the pole");
+		// A ring through the pole round the other one: 0.6645 of the globe as given, so turned (0.3355).
+		auto through = settled({0, 90, 0, -80, 120, -80, -120, -80, 0, 90}, "a ring from the pole round the other");
+		Check(lon(through, 1) == -120, "a ring from the pole round the other: turned, the smaller side");
+		// An edge of exactly 180 degrees runs over the pole its latitudes lean to (1,253,709 km2 as given).
+		auto over = settled({0, 80, 90, 80, -90, 80, 0, 80}, "an edge over the pole");
+		Check(lon(over, 1) == 90 && valid(over), "an edge over the pole: kept as given, valid");
+		// Edges of 179 degrees bulge far from their end points' latitudes: 0.3327 of the globe as given (an
+		// approximation by the end points' latitudes turned it).
+		// 0 1, 179 1, then 180, -179, ..., -1 at -2, then back to 0 1.
+		std::vector<double> bulge = {0, 1, 179, 1, 180, -2};
+		for (int x = -179; x <= -1; x++) {
+			bulge.push_back(x);
+			bulge.push_back(-2);
+		}
+		bulge.push_back(0);
+		bulge.push_back(1);
+		auto bulged = settled(bulge, "a ring of 179-degree edges");
+		Check(lon(bulged, 1) == 179, "a ring of 179-degree edges: kept as given, the smaller side");
+		// The fuzzer's: the pole first, the ring otherwise across the antimeridian (its reverse picked another start).
+		settled({0, 90, -90, 10, 6e-14, -20, 0, -30, 1.17e-13, -10, 90, 10, 170, 10, -170, 10, 0, 90},
+				"the pole first, a start of the review's");
+		// The second review's: a longitude of 2^53 degrees or more (its whole turns rounded differently each way), an
+		// equator ring at irregular longitudes (a fused multiply-add rounded the edge walked back differently), an edge
+		// whose numerator is zero with a negative denominator (atan2 answered pi both ways).
+		settled({-6748624.0753688309, 57.939448261907899, 1.2970366926827028e+19, -32.31785408562537,
+				 3.3204139332677193e+21, 70.856554165026665, -6748624.0753688309, 57.939448261907899},
+				"huge longitudes");
+		settled({-141, 0, 13, 0, 18, 0, 170, 0, -141, 0}, "an equator ring at irregular longitudes");
+		settled({54.947654566057679, 90, -116.56505117707799, -77.219046334345791, -116.56505117707799,
+				 -82.419852361102755, 54.947654566057679, 90},
+				"an edge along the meridian of c's antipode");
+		// A spike through a pole bounds no area: V stays the plane's (STIsValid 0); a ring from the pole whose points
+		// line up in the plane does (STIsValid 1, 216,034 km2).
+		auto spike = ring({-2.93, -90, -2.93, -74.27, -2.93, 50.18, -2.93, -90});
+		Check(status == EncodeStatus::Ok && !valid(spike), "a spike through a pole: not valid");
+		auto fan = ring({0, 90, 10, 80, 20, 70, 0, 90});
+		Check(status == EncodeStatus::Ok && valid(fan),
+			  "a ring from the pole, its points in a line of the plane: valid");
+		// A coordinate not finite in a ring on a pole: refused, at once.
+		auto nan = ring({0, 90, std::nan(""), 80, 20, 70, 0, 90});
+		Check(status == EncodeStatus::NotFinite, "a NaN in a ring on a pole: refused");
+		// A hole round a pole is the other way round: the hole's smaller side on its right.
+		auto holed = Encode(e,
+							Wkb()
+								.Head(3)
+								.U32(2)
+								.Ring({0, 70, 90, 70, 180, 70, -90, 70, 0, 70})
+								.Ring({0, 85, 90, 85, 180, 85, -90, 85, 0, 85})
+								.b,
+							true, 4326, status);
+		Check(status == EncodeStatus::Ok && lon(holed, 1) == 90 && lon(holed, 6) == -90,
+			  "a band round the pole: its outer ring eastward, its hole westward");
 	}
 
 	std::cout << "A value with no point: no Z / M flag, as the server stores it (#707)" << std::endl;
@@ -312,6 +431,11 @@ int main() {
 		auto poly = Encode(e, Wkb().Head(1003).U32(0).b, false, 0, status);
 		Check(status == EncodeStatus::Ok && Hex(poly) == "000000000104000000000000000001000000FFFFFFFFFFFFFFFF03",
 			  "POLYGON Z EMPTY: the server's bytes");
+		// As geography too (measured on 2022: the same properties, HasZ 0).
+		auto geography_poly = Encode(e, Wkb().Head(1003).U32(0).b, true, 4326, status);
+		Check(status == EncodeStatus::Ok &&
+				  Hex(geography_poly) == "E61000000104000000000000000001000000FFFFFFFFFFFFFFFF03",
+			  "POLYGON Z EMPTY as geography: the server's bytes");
 		// A value with points keeps its flags.
 		auto z = Encode(e, Wkb().Head(1002).U32(2).F64(0).F64(0).F64(1).F64(1).F64(1).F64(2).b, false, 0, status);
 		Check(status == EncodeStatus::Ok && (z[5] & 0x01) != 0, "a LINESTRING Z with points: Z kept");

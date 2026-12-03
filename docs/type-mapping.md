@@ -269,8 +269,20 @@ MSSQLSpatial driver builds them. The server converts nothing:
   flag is never set. A ring with no area keeps its direction. A ring across the antimeridian (an edge more
   than 180 degrees of longitude long) is decided with each edge taken the short way round, as the server
   draws it: `POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))` is the 24,619 km2 strip it reads as, not the
-  rest of the globe (#706). A ring that winds round a pole cannot be unwrapped and keeps the
-  longitude / latitude decision.
+  rest of the globe (#706). A ring round a pole once, or on a pole (a vertex on it, whose longitude means
+  nothing there, or an edge of exactly 180 degrees, which runs over the pole its latitudes lean to), is decided
+  on the sphere: the side of smaller area, from the great-circle edges as the server draws them --
+  `POLYGON ((0 80, 90 85, 180 80, -90 85, 0 80))` is the 1,251,381 km2 cap whichever way it runs, and
+  `POLYGON ((0 90, 0 -80, 120 -80, -120 -80, 0 90))` the third of the globe on its right. Such a ring is valid
+  though its points line up in longitude / latitude (`STIsValid` answers 1 for
+  `POLYGON ((0 80, 120 80, -120 80, 0 80))`); a ring round a pole twice crosses itself and is not, nor is a spike
+  through a pole. A ring of about a hemisphere's area (one round the equator) may be written either way round,
+  but the same whichever way it was given. A longitude past a turn is taken the short way, as the server draws
+  it (0 to 600 is the edge 0 to -120). The larger-than-a-hemisphere flag is still never set: the server reads
+  such a ring's bytes as it reads its own, which carry the flag (`STEquals` 1). A ring that neither crosses the
+  antimeridian nor touches a pole is decided in longitude / latitude, as GDAL decides it: where its great-circle
+  edges bulge past its other vertices (long edges, a thin ring) that can be the larger side --
+  `POLYGON ((0 0, 170 10, 85 30, 0 0))` is written as the server reads it given, 490,881,194 km2.
   An edge between antipodal points and a latitude beyond ±90 are refused by name (the server refuses them).
 - **POINT EMPTY** is written as the server stores it (a point shape with no figure), the value or a member.
 - **A value with no point carries no Z / M flag**, as the server stores the same WKB (`STGeomFromWKB` of a
