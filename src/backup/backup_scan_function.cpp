@@ -240,7 +240,12 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 			}
 		}
 	}
-	BindTable(context, *data, &names);
+	{
+		// Under max_threads := 1 the open's reads one after another too (its rank checks, its catalog's warm-up and
+		// extent windows), as the scan's and its columnstore metadata's are (the review of #719).
+		SerialSideBySide serial(data->max_threads == 1);
+		BindTable(context, *data, &names);
+	}
 	return_types = data->types;
 	return std::move(data);
 }

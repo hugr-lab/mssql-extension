@@ -1729,11 +1729,11 @@ flowchart LR
   headers are read (`StatementFiles::FetchEdges`), a ranked pass's rank checks side by side, the catalog's tables
   warmed (`WarmUnits`: IAM chains with each unit's first and root pages, then their first extents) -- the bootstrap's
   and the base tables every model reads once an opened backup, the modules' texts and the columnstore metadata by the
-  model whose scope needs them. An encrypted container stored without compression has its pass's blocks placed by
-  arithmetic (`ContainerStream::PlaceByStride`, D3: the span's sums prove them one size; a placed block's header
-  checked as it is read) and its pass 1 ranked as a plain backup's. A pass's search keeps the blocks it places as
-  samples, as many as 1/64 of DuckDB's memory limit an opened backup holds (at least 4 K a family; its known-empty
-  spans counted), thinned past it (`PassSearch::ThinLocked`).
+  model whose scope needs them. An encrypted container of one file stored without compression has its pass's blocks
+  placed by arithmetic (`ContainerStream::PlaceByStride`, D3: the span's sums prove them one size; a placed block's
+  header checked as it is read) and its pass 1 ranked as a plain backup's. A pass's search keeps the blocks it places
+  as samples, as many as 1/64 of DuckDB's memory limit an opened backup holds (at least 4 K a family, 256 K with no
+  limit; its known-empty spans counted), thinned past it (`PassSearch::ThinLocked`).
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

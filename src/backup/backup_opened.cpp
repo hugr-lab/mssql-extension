@@ -678,9 +678,11 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		options.verify_checksums = strict_layout_;
 		// Spec 097 task 5 (owner, 2026-12-02): the blocks the searches place are kept lazily as their samples, as many
 		// as 1/64 of DuckDB's memory limit holds (16 MB of 1 GB: ~100 K blocks, 6.5 GB of a pass at one a block),
-		// thinned over the pass past it; the entry's estimate counts them, so the buffer pool evicts the entry when it
-		// needs the memory.
-		options.search_memory = BufferManager::GetBufferManager(context).GetMaxMemory() / 64;
+		// thinned over the pass past it; the entry's estimate counts them as the next statement opens it (Reweigh), so
+		// the buffer pool can evict the entry. With no limit (memory_limit -1) the search's own cap (PassSearch's
+		// MAX_SAMPLES): a share of no limit is none.
+		const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+		options.search_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 64;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context);

@@ -142,7 +142,8 @@ struct OpenPagesOptions {
 	//! Spec 097 (owner, 2026-12-01): PageIndexOptions::verify_checksums, set under strict_layout.
 	bool verify_checksums = false;
 	//! Spec 097 task 5: the bytes the searches' samples may take, all passes together (0: PassSearch's default cap);
-	//! a share of DuckDB's memory limit. Their memory counts in the cache entry's estimate as it grows.
+	//! a share of DuckDB's memory limit. Their memory counts in the cache entry's estimate (Reweigh, as a statement
+	//! opens it).
 	uint64_t search_memory = 0;
 	//! Task 24 (D12): a differential's pages over these, its full's (chain checked by the caller):
 	//! its own passes win, liveness from the overlaid allocation pages. Must outlive the pages.

@@ -559,8 +559,10 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   the entry -- n blocks of at most that size and output fill n of its sizes and outputs only when each is it. A placed
   block is read alone, its header checked to be the run's kind and lengths; one that is not gives the run up, and the
   chain is walked to it from the walk's last mark (the pass's start, when nothing was walked: placed reads leave no
-  marks), as under `strict_layout`. Not under `strict_layout`. Such a pass 1 is then ranked from its allocation pages as a plain backup's
-  (E12), its groups read where the arithmetic puts them, no search.
+  marks). Not under `strict_layout`, which walks the chain. A backup of one file (as a plain backup's ranking wants:
+  a striped set's family holds a share of the groups) then has such a pass 1 ranked from its allocation pages as a
+  plain backup's (E12), its groups read where the arithmetic puts them, no search; a striped one is searched, as
+  before.
 - **Step 3.** The catalog's tables are warmed in a warm-up of two rounds (`WarmUnits`): their IAM chains with each
   unit's first and root pages' extents (`sysallocunits` names them), then the first 32 other extents of each, read side
   by side into the file layer's cache. The bootstrap reads `sysrowsets` first (in the head), then warms the other three
@@ -571,13 +573,14 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   its unit an ordinary one, not `(index << 48) | (id << 16)` as the older tables' are) are warmed together, one warm-up,
   by the model whose scope needs them: a view or a computed column, a columnstore (a heap's or clustered index's rowset
   in columnstore compression, as the table's shape is decided).
-- **Step 4 (owner, 2026-12-02: lazy, bounded, nothing beside the file).** A pass's search keeps the blocks it places
-  as its samples, lazily, one a block; at its cap they are thinned (a spacing that leaves half the cap over the pass,
-  and from then nothing nearer a kept one), where they stopped at 256 K. The cap is 1/64 of DuckDB's memory limit an
-  opened backup, split between its families (at least 4 K), and bounds the known-empty spans too (capped as the samples
-  are); their memory counts in the cache entry's estimate. Thinned samples narrow what the order check of a new sample
-  sees (`PassSearch::Keep`: its neighbours, an extent carried twice) -- a planted block a dropped sample would have
-  contradicted may be kept: within the default's accepted risk (D1), not under `strict_layout`, which does not search.
+- **Step 4 (owner, 2026-12-02: lazy, bounded, nothing beside the file).** A pass's search keeps the blocks it places as
+  its samples, lazily, one a block; at its cap they are thinned (a spacing that leaves half the cap over the pass, and
+  from then nothing nearer a kept one), where they stopped at 256 K. The cap is 1/64 of DuckDB's memory limit an opened
+  backup, split between its families (at least 4 K), and bounds the known-empty spans too (capped as the samples are),
+  and is the search's own 256 K under no memory limit; their memory counts in the cache entry's estimate as a statement
+  opens it (`Reweigh`). Thinned samples narrow what the order check of a new sample sees (`PassSearch::Keep`: its
+  neighbours, an extent carried twice) -- a planted block a dropped sample would have contradicted may be kept: within
+  the default's accepted risk (D1), not under `strict_layout`, which does not search.
 
 Measured, the open (`mssql_backup_tables`) of the latency lab's backups (a CCI's database, 210 MB), main against
 this, interleaved in one session, medians of 3 (local: of 5); re-measured 2026-12-03 against main after spec 088 task
@@ -608,12 +611,15 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
   read); the columnstore metadata warmed for every scope (above); the model's warm-up repeated the bootstrap's every
   statement (skipped by id) and the chains' extents read twice; the run list published before it was owned (a
   `push_back` that throws left a freed list); a memory share that holds no sample left the largest cap, not the least;
-  the cap did not bound the known-empty spans; the rank checks after the deciding one read but not counted. Tests
-  added for each of D3's sums alone (a span over two half blocks, whose outputs are whole blocks; a run from a half
-  block whose sums hold; seek entries one block and 512 bytes past their block) and for a placed block whose header
-  parses but is not the run's (every read the walk's) -- each fails with the check it covers removed. Not changed: the fuzz harness does not compare placed reads with walked ones (a lying seek entry
-  makes them differ by design: the default trusts the layout, D1); a placed block's 64 KB thread buffer, as the
-  decoder's own.
+  the cap did not bound the known-empty spans; the rank checks after the deciding one read but not counted. Tests added
+  for each of D3's sums alone (a span over two half blocks, whose outputs are whole blocks; a run from a half block
+  whose sums hold; seek entries one block and 512 bytes past their block) and for a placed block whose header parses but
+  is not the run's (every read the walk's) -- each fails with the check it covers removed. Not changed: the fuzz harness
+  does not compare placed reads with walked ones (a lying seek entry makes them differ by design: the default trusts the
+  layout, D1); a placed block's 64 KB thread buffer, as the decoder's own. A final review of the whole branch: under no
+  memory limit the cap was none (a share of no limit), now the search's own 256 K; under `max_threads := 1` the open's
+  new side-by-side reads went to the pool, now one after another as the scan's (the review of #719); D3 places a backup
+  of one file only (the docs said so of any).
 
 ## Testing and acceptance
 
