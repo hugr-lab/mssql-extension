@@ -436,7 +436,9 @@ void ForEachRowsetRow(const PageStore &store, const SysAllocUnit &unit, const Ro
 //! their IAM chains with the extents of each unit's first and root pages, then the first WARM_EXTENTS other extents of
 //! each, read side by side (RunSideBySide) and dropped -- what stays is the file layer's cache, where the reads that
 //! follow find them (over a remote file two rounds of fetches where each table took its own, measured 0.22 s each at
-//! 100 ms). A null unit is skipped. Nothing fails here: a read's failure is left to the read that follows.
+//! 100 ms). Only where that pays (WarmUpsPay: side by side, and a cache keeping the reads); else nothing is read. A
+//! null unit is skipped. Nothing fails here: every range read here the reads that follow read again (a wrong id's
+//! aside, which none needs), and an error is theirs to raise.
 void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units);
 //! WarmUnits of the system base tables `names`: a name the database has no table of skipped, and one the bootstrap
 //! warmed already by its object id (once an opened backup; the model that calls this is built every statement).

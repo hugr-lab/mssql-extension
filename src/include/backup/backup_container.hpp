@@ -210,10 +210,14 @@ public:
 	//! output starts at `to` (a seek index entry's block: a pass ends there, E13) placed by arithmetic -- block k at
 	//! the first's offset + k × its size -- where the sums prove them one size: a container with no compression
 	//! (every block stored, its payload no shorter than its output), the first block a full 64 KB, the span a
-	//! whole number of its size whose outputs reach `to` exactly. Then n blocks of at most that size and output
-	//! fill n of its sizes and outputs only when each is it. Each is still checked where it is read (its header
-	//! the first's kind and lengths); one that is not stops the arithmetic, and the chain is walked (Locate). False
-	//! when the sums do not hold; `from` is located by the walk (a pass's first block: the data set's head).
+	//! whole number of its size whose outputs reach `to` exactly. Then n stored blocks of at most that size and
+	//! output fill n of its sizes and outputs only when each is it. The sums prove it of stored blocks only: a block
+	//! of another kind in the span (one a container with no compression is not written with) is not excluded by
+	//! them, and a placed read inside one whose bytes parse as a header of the run's kind and lengths is served --
+	//! within D1's default trust in the layout, as a seek entry that lies is; strict_layout walks (the review of
+	//! #725). Each is still checked where it is read (its header the first's kind and lengths); one that is not stops
+	//! the arithmetic, and the chain is walked (Locate). False when the sums do not hold; `from` is located by the
+	//! walk (a pass's first block: the data set's head).
 	bool PlaceByStride(uint64_t from, uint64_t to) const;
 	//! The blocks read where the arithmetic put them (for the tests and the counters).
 	uint64_t PlacedReads() const {

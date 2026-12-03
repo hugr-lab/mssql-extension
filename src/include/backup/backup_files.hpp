@@ -48,11 +48,19 @@ public:
 	//! first, the media header and the end (a container's chain end and seek index) -- fetched side by side into the
 	//! file layer's cache: one round trip where they took two, one after the other (an open at 100 ms each way:
 	//! HEAD + head + tail 0.65 s). Called where the headers are about to be read (FillHeaders, a history's files),
-	//! not for a statement over an opened backup it finds cached, which reads neither. A failed fetch is the reads'
-	//! to say.
+	//! not for a statement over an opened backup it finds cached, which reads neither. Not one after another (under
+	//! max_threads 1, DuckDB's threads 1: the header reads fetch them in turn) nor for a file whose reads nothing
+	//! keeps (KeepsReads: the review of #725). A failed fetch is the reads' to say.
 	void FetchEdges(const std::vector<size_t> &files) const;
+	//! Whether what these files read is kept for the reads that follow: a local file's by the OS's page cache (a
+	//! mounted share's too), a remote one's by DuckDB's external file cache -- on, and the file with a version to
+	//! validate it by.
+	bool KeepsReads() const;
 
 private:
+	//! KeepsReads of file `file` of the source.
+	bool Kept(size_t file) const;
+
 	ClientContext &context_;
 	std::unique_ptr<ByteSource> source_;
 	std::vector<std::unique_ptr<SourceAccess>> accesses_;
@@ -91,6 +99,9 @@ private:
 //! job's thread bound to the calling thread's files (BindFiles::Current), the bindings ended innermost first. With
 //! no files bound, or DuckDB's threads 1: one after another on the calling thread.
 void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
+//! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
+//! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
+bool StatementWarmUpsPay();
 
 //! One file of an opened backup, as its long-lived objects read it: through the binding of its backup
 //! on the reading thread, else through `own` (a backup opened for one call keeps its statement's

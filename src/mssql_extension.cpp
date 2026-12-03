@@ -216,7 +216,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// Spec 085: the backup reader's functions (mssql_backup_info).
 	// Spec 097 D8: the reader's side-by-side reads (a system table's extents) on DuckDB's ASYNC pool.
 	mssql::backup::SetSideBySideRunner(&mssql::backup::RunOnAsyncPool);
-	mssql::backup::RegisterBackupKeySecret(loader);	 // spec 087: key material only through a secret
+	mssql::backup::SetWarmUpGate(&mssql::backup::StatementWarmUpsPay);	// spec 097 task 5: warm-ups where they pay
+	mssql::backup::RegisterBackupKeySecret(loader);						// spec 087: key material only through a secret
 	mssql::backup::RegisterBackupInfoFunction(loader);
 	mssql::backup::RegisterBackupSnapshotsFunction(loader);
 	mssql::backup::RegisterBackupTransactionsFunctions(loader);

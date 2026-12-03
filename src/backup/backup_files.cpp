@@ -6,6 +6,7 @@
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -18,12 +19,39 @@ StatementFiles::StatementFiles(ClientContext &context, std::unique_ptr<ByteSourc
 	}
 }
 
+bool StatementFiles::Kept(size_t file) const {
+	// A local file's reads the OS's page cache keeps -- a mounted share's too, whose latency a warm-up hides; a remote
+	// one's DuckDB's external file cache, when on and the file has a version to validate it by (an ETag or a
+	// last-modified time: CachingFileHandle::CanUseCache).
+	return !source_->IsRemote(file) ||
+		   (ExternalFileCache::Get(context_).IsEnabled() && !source_->VersionTag(file).empty());
+}
+
+bool StatementFiles::KeepsReads() const {
+	for (size_t i = 0; i < source_->FileCount(); i++) {
+		if (!Kept(i)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! DuckDB's threads: RunOnAsyncPool reads one after another under 1.
+static bool OneThread(ClientContext &context) {
+	return TaskScheduler::GetScheduler(context).NumberOfThreads() <= 1;
+}
+
 void StatementFiles::FetchEdges(const std::vector<size_t> &files) const {
+	// One after another (max_threads 1, DuckDB's threads 1) the header reads fetch them in turn; a file whose reads
+	// nothing keeps they would fetch again (the review of #725).
+	if (IsSerialSideBySide() || OneThread(context_)) {
+		return;
+	}
 	constexpr uint64_t EDGE = 4096;
 	std::vector<ByteRange> edges;
 	for (const size_t i : files) {
 		const uint64_t size = source_->FileSize(i);
-		if (!source_->IsRemote(i) || size == 0) {
+		if (!source_->IsRemote(i) || size == 0 || !Kept(i)) {
 			continue;
 		}
 		ByteRange head;
@@ -111,6 +139,26 @@ private:
 
 }  // namespace
 
+bool StatementWarmUpsPay() {
+	const std::vector<const FileBinding *> bindings = BindFiles::Current();
+	if (bindings.empty() || !bindings.back()->files) {
+		return false;  // RunOnAsyncPool's jobs one after another: a warm-up only reads ahead of the reads
+	}
+	if (OneThread(bindings.back()->files->Context())) {
+		return false;
+	}
+	// Every binding in scope (a differential's names its full's, `also`; a change listing binds two backups): the
+	// pages warmed may be any of theirs.
+	for (const FileBinding *b : bindings) {
+		for (const FileBinding *f = b; f; f = f->also) {
+			if (f->files && !f->files->KeepsReads()) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 void RunOnAsyncPool(std::vector<std::function<void()>> &jobs) {
 	const std::vector<const FileBinding *> bindings = BindFiles::Current();
 	if (bindings.empty() || !bindings.back()->files) {
@@ -123,8 +171,7 @@ void RunOnAsyncPool(std::vector<std::function<void()>> &jobs) {
 	// One after another on the calling thread when DuckDB's threads are 1 (the review of #719: SET threads = 1 read
 	// side by side all the same); else a task a job, the ASYNC pool's threads bounding the reads, which wait on the
 	// source, not the CPU.
-	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	const size_t count = threads <= 1 ? 1 : jobs.size();
+	const size_t count = OneThread(context) ? 1 : jobs.size();
 	if (count <= 1) {
 		for (auto &job : jobs) {
 			job();

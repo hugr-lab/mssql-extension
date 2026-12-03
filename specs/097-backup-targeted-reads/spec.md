@@ -544,7 +544,8 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   computed column): their pages lie deep in the file, 1.55 s of an encrypted CCI's 2.7 s open. So a damaged
   `sysobjvalues` fails only the calls that need it. A remote file's head and tail are fetched side by side where its
   headers are about to be read (`StatementFiles::FetchEdges`: `FillHeaders`, and a history's files that a refresh
-  reads again), not for a statement over an opened backup it finds cached, which reads neither.
+  reads again), not for a statement over an opened backup it finds cached, which reads neither, nor one after another
+  (`max_threads := 1`, DuckDB's threads 1) or where nothing keeps them (DuckDB's external file cache off).
 - **Step 2.** A ranked pass map's 16 rank checks are read side by side (`RankedPassBuilder::CheckRanks`,
   `RunSideBySide`), decided in their order: 3.3 s of a plain backup's 4.4 s open were those checks.
 - **Task 8 (D3).** A container with no compression (`BACKUP … WITH ENCRYPTION, NO_COMPRESSION`, 0x33 blocks) stores a
@@ -556,7 +557,10 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   compressed pass's blocks but their chain. `ContainerStream::PlaceByStride` places a pass's blocks from its first one
   (walked to) to the seek index entry at its end where the sums prove them one size: no compression (a stored block is
   never shorter than its output), the first block a full 64 KB, the span a whole number of its size whose outputs reach
-  the entry -- n blocks of at most that size and output fill n of its sizes and outputs only when each is it. A placed
+  the entry -- n stored blocks of at most that size and output fill n of its sizes and outputs only when each is it.
+  The sums prove it of stored blocks only: a block of another kind in the span (which such a container is not written
+  with) is not excluded by them, and a placed read inside one whose bytes parse as a header of the run's kind and
+  lengths is served -- D1's trust in the layout, as a seek entry that lies; `strict_layout` walks. A placed
   block is read alone, its header checked to be the run's kind and lengths; one that is not gives the run up, and the
   chain is walked to it from the walk's last mark (the pass's start, when nothing was walked: placed reads leave no
   marks). Not under `strict_layout`, which walks the chain. A backup of one file (as a plain backup's ranking wants:
@@ -572,7 +576,15 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   name and warms only those whose ids are none of these. `sysobjvalues` and `syscsrowgroups` (the columnstore metadata,
   its unit an ordinary one, not `(index << 48) | (id << 16)` as the older tables' are) are warmed together, one warm-up,
   by the model whose scope needs them: a view or a computed column, a columnstore (a heap's or clustered index's rowset
-  in columnstore compression, as the table's shape is decided).
+  in columnstore compression, as the table's shape is decided). A warm-up runs only where it pays: its reads side by
+  side (not under `max_threads := 1` or DuckDB's threads 1) and kept for the reads that follow (`WarmUpsPay`,
+  `StatementFiles::KeepsReads`) -- a remote file's by DuckDB's external file cache (on, the file with an ETag or a
+  last-modified time to validate it by), a local file's by the OS's page cache. With the cache off a remote warm-up
+  fetched each range twice. A local file is warmed still: a backup on an SMB or NFS share is a local path to DuckDB,
+  whose latency the warm-up hides, and on a local disk it costs a copy and a decode (the open 9 / 13 / 18 / 17 ms with
+  it, 9 / 12 / 17 / 16 without, the plain / encrypted / encrypted MS_XPRESS / MS_XPRESS CCI's). Nothing a warm-up
+  meets fails it: every range it reads the reads that follow read again (a wrong id's aside, which none needs), and
+  raise what matters there -- a fetch that failed once would otherwise fail an open whose own read succeeds.
 - **Step 4 (owner, 2026-12-02: lazy, bounded, nothing beside the file).** A pass's search keeps the blocks it places as
   its samples, lazily, one a block; at its cap they are thinned (a spacing that leaves half the cap over the pass, and
   from then nothing nearer a kept one), where they stopped at 256 K. The cap is 1/64 of DuckDB's memory limit an opened
@@ -620,6 +632,21 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
   memory limit the cap was none (a share of no limit), now the search's own 256 K; under `max_threads := 1` the open's
   new side-by-side reads went to the pool, now one after another as the scan's (the review of #719); D3 places a backup
   of one file only (the docs said so of any).
+- **Review of #725 (2026-12-03).** Fixed: under `max_threads := 1` a plan's deserialized open and the head and tail's
+  fetch still read side by side (the serial scope now wraps `Deserialize`'s bind, and `FetchEdges` fetches nothing one
+  after another); a warm-up of a remote file fetched each range twice with DuckDB's external file cache off (now only
+  where its reads are kept, above). Measured at 100 ms, the open's GETs and time with the cache off, before / after /
+  main: plain 105 / 73 / 85 GETs, 7.6 / 6.8 / 10.5 s; MS_XPRESS 123 / 86 / 94, 10.9 / 9.5 / 9.9 s (its counts vary run to
+  run with its search's probes); encrypted (0x33) 74 / 68 / 140, 7.2 / 8.6 / 16.0 s -- there the container's 64 decoded blocks had kept part of the warm-up. With the
+  cache on nothing changes (plain 20 GETs, 39 MB, 1.41 / 1.40 s). The bootstrap indexed `sysrowsets` before
+  the other three were read, raising its "listed twice" earlier than before (the rowsets are looked through as read);
+  D3's comment said more than the sums prove (above). Kept: a warm-up raises nothing (above), and warms a local file.
+  Answered: the samples' cap is per opened backup and fixed at its search, as intended (a full and its differential
+  are two entries, each counted in its own estimate); a broken run walks from the span's last mark, as every read of
+  such a pass did before D3. An encrypted backup stored without compression of a TDE database (`tde256_enc_stored`, its
+  pages in clear in the container) is placed and ranked now; it is not in the oracle lane (no key leg yet: spec 087's
+  "Not yet"), so measured once on 2022: every table of it, and of `tde256_full`, `tde256_enc_full` and two encrypted
+  stored backups, equal under the default and `strict_layout`, on main and on this branch.
 
 ## Testing and acceptance
 
