@@ -55,7 +55,10 @@ log backups (R§8 phase 4 stays out).
   NC-index and interior pages, MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, IAM / GAM / DCM records and the
   delta records are ignored.
 
-- **D3 — recovery is on by default.** `mssql_backup_scan(…, recovery := true)` returns what RESTORE
+- **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
+  refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
+  under `fuzzy`, as a guarded table does, so that no backup readable today stops being read by default: review of
+  #724). `mssql_backup_scan(…, recovery := true)` returns what RESTORE
   returns; `recovery := false` returns 085's page state with its fuzzy status. A table recovery cannot
   cover (D7, the guards) falls back to 085's page state under the `fuzzy` policy: rows and a warning
   under `'warn'`, refused under `'error'`. The importer passes `'error'`, so that such a table comes back
@@ -125,6 +128,12 @@ log backups (R§8 phase 4 stays out).
   изменена … в итоговой схеме если транзакция изменения схемы была закомичена", and "изменения должны появится в
   отдельном представлении (табличной функции) что бы понять как изменилась схема таблицы и применить ее перед
   загрузкой данных в ducklake". Until it is built, D7's guard stands (PR 1): such a table is `unrecoverable`.
+  *What the schema changes compare* (owner, 2026-12-03, review of #724): one backup's `schema_changes(…, recovery :=
+  true)` is its copy's catalog against the recovered one -- what its tail's committed DDL changed, a view of that tail,
+  not a state the importer holds (the copy's catalog is no state of the database: its pages were copied at different
+  LSNs). The importer compares states: two backups' recovered catalogs (the previous one the lake was loaded from
+  against this one), the two-state form, each state recovered; acceptance: PR 2's `ddl_window` listing against the
+  server's catalog before and after.
 
 ## PR plan
 
@@ -144,6 +153,30 @@ log backups (R§8 phase 4 stays out).
     after its undo-next LSN (@4). A tail not read whole is refused, as D11's summary refuses it. A page with no copy of
     its own (a zero or pad copy, one that does not verify) is a page with no base. The guards apply "with tail
     records": a guarded table is read as copied, D11's status deciding.
+  - *Review of #724* (oluies, roborev): a unit is `unrecoverable`, never silently short, when the tail holds an
+    operation of unknown effect on its rows (one beside the seven and D2's ignored list -- MODIFY_HEADER, SET_BITS,
+    SET_FREE_SPACE, COUNT_DELTA, ROOT_CHANGE, INSYSXACT, HOBT_DELTA, measured on 2019-2025 over every fixture -- or
+    a row operation in a context beside its rows', its index's interior and nonclustered leaf pages, its IAM page,
+    the allocation pages, a bulk load's pages and its schema version), a page split under way at `LastLSN` (its
+    DELETE_SPLIT is not undone), a change by a transaction with no BEGIN in the tail and no end, a FORMAT_PAGE image
+    of a form not known, a record grown past a page, a copied record that does not read, or a PFS record off a PFS
+    page or past its interval. Undo reserves as it grows (bounded by the records' images) and asks for an interrupt.
+    A transaction named SplitPage passes the DDL guard only for a split's moves. The tests drive `Run` whole through
+    `RecoverRecords` (built records and pages: the LSN rule, undo, the compensation records' skip, undo by key,
+    EXPUNGE, MODIFY_COLUMNS, the PFS bytes, the guards); `fuzz_backup_recovery` runs tails through it and holds the
+    redo-then-undo property for a heap's records.
+  - *Undo coverage by key shape*: a clustered row is found by its key when every key column is of a fixed length and
+    there is no uniquifier, and a row re-inserted where its ghost is gone is placed in key order for tinyint /
+    smallint / int / bigint / binary keys. Any other shape -- a uniquifier (a non-unique clustered index), a
+    variable-length key (varchar, nvarchar), another fixed type (datetime, uniqueidentifier, char, decimal) for the
+    re-insert -- makes the unit `unrecoverable` when an open transaction changed its rows; the rest of the table's
+    tail is redone as any other. PR 4 owns those shapes.
+  - *Not in PR 1, by name*: D3's default (off until spec 090 is done); the status columns of task 8
+    (`mssql_backup_tables.fuzzy_status` = recovered / unrecoverable: PR 2; `raw_status`,
+    `mssql_backup_info.recovered_consistent`: PR 3); acceptance 4 (a differential) and 7 (D9's spill): PR 3; TDE:
+    refused (087's E10 first); the guards of ADR, RCSI and snapshot isolation (version tags): PR 4, with a fixture
+    taken under each -- until then a database with them on is read as any other, its version tags unmeasured (said in
+    the user docs); 2017: the oracle lane's leg (its image does not start under emulation).
   - The overlay: `RecoveredPages` (rendered pages, PFS overrides) read first by a second `PageStore`; a unit's pages
     its IAM chain as copied plus the pages the tail laid out for it, less those it freed or gave to another unit.
   - `OpenedBackup::Recovered`: built once per opened backup, reserved (`ReservedBytes`, counted against
@@ -153,15 +186,20 @@ log backups (R§8 phase 4 stays out).
     table follows `fuzzy :=` (D7). A differential is refused, TDE refused.
   - Tests: `compare_rows.sh RECOVERY` / `compare_rows.py --recovery` (every recovered table equal to RESTORE,
     `_mssql_rid` = `%%physloc%%` for a heap), `test_backup_recovery`, `mssql_backup_recovery.test`,
-    `fuzz_backup_recovery`. Measured on 2025: `fuzzy_full`, `fuzzy_xpress` (589k rows, 8 tables), `load_full`,
-    `load_xpress`, `tail_window_full` (11 tables recovered, the 6 with DDL in the tail unrecoverable) and
-    `open_tail_full` equal RESTORE; the same on 2022.
-- **PR 2 -- DDL in the tail (D10)**: the catalog base tables recovered first, with the IAM / GAM / SGAM records and
-  the page images of an index build, the model built from them; the tables in their committed schema; the schema
-  changes as a table function.
+    `fuzz_backup_recovery`. Measured equal to RESTORE on 2019, 2022 and 2025 locally (`fuzzy_full`, `fuzzy_xpress`:
+    594k rows, 9 tables; `load_full`, `load_xpress`, `tail_window_full`: 11 tables recovered, the 6 with DDL in the
+    tail unrecoverable, pinned by `RECOVERY_UNRECOVERABLE`; `open_tail_full`), and in the oracle lane on 2017-2025.
+- **PR 2 -- DDL in the tail (D10)**: the catalog base tables recovered first -- redone and, for a DDL left open or
+  rolled back, undone as PR 1 undoes a user table's rows --, with the IAM records (D2 amended: their bits redone and
+  undone, so a unit's page list follows them) and the page images of an index build, the model built from them; the
+  tables in their committed schema; the schema changes through `schema_changes(…, recovery := true)`. Reviewed in
+  steps, each with an oracle check of its own: the catalog's redo and undo, the allocation and the DDL tables
+  against RESTORE, the schema change listing.
 - **PR 3 -- a full with its differential** (task 5's second half), and D9's buffer-managed state (spill, acceptance
   8).
-- **PR 4 -- the guards' extensions**: ROW / PAGE records, a columnstore's delta stores and delete bitmaps.
+- **PR 4 -- the guards' extensions**: ROW / PAGE records, a columnstore's delta stores and delete bitmaps, undo by
+  key for every key shape (a uniquifier, a variable-length key, the other fixed types' order), and the guards of
+  ADR, RCSI and snapshot isolation (version tags), each measured on a fixture of its own.
 - Then chain mode (DQ-52).
 
 ## Rules
@@ -341,9 +379,12 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
   lengths, xids; a malformed image is a named error, never applied.
 - Undo by key searches only the logged page and the AU's own pages through the key index; no unbounded
   scans.
-- Fuzz harnesses: `fuzz_backup_log_contents` (elements and op fields), `fuzz_backup_redo` (synthetic
-  page states and records, with an oracle: a synthetic transaction redone then undone returns the
-  original page), `fuzz_backup_pending_image` (the serialisation). DuckDB-free.
+- Fuzz harness (DuckDB-free): `fuzz_backup_recovery` -- one page and its records redone or undone
+  (RedoRowRecord / UndoRowRecord, the page rendered and read back), whole tails through `RecoverRecords` (redo,
+  undo, the compensation records, the PFS bytes, the guards), and the oracle: a heap's records made consistent with
+  the page, one transaction open at `LastLSN`, redone then undone, must give back the page as copied (PR 1, review of
+  #724). The log contents' own parser is `fuzz_backup_log`'s; no image is serialised (the recovered pages are kept in
+  memory, rendered), so there is no `fuzz_backup_pending_image`.
 
 ## Testing and acceptance
 

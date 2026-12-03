@@ -752,6 +752,25 @@ static Bytes RowLog(uint8_t op, uint8_t context, uint16_t slot, const std::vecto
 }
 
 //! fuzz_backup_recovery's input: options, the page as its head (header and records) and its slot array, records.
+// fuzz_backup_recovery's tail mode (options bit 3): a record led by its transaction and flags.
+static Bytes TailLog(uint8_t op, uint8_t context, uint16_t slot, uint8_t transaction, uint8_t flags,
+					 const std::vector<Bytes> &elements, uint16_t offset = 0, uint16_t size = 0) {
+	Bytes row = RowLog(op, context, slot, elements, offset, size);	// u16 n, op, context, slot, fixed, bytes
+	Bytes out(row.begin(), row.begin() + 8);
+	Put16(out, 0, static_cast<uint16_t>(row.size()));  // n: the 8 bytes after it and the record
+	out.push_back(transaction);
+	out.push_back(flags);
+	out.insert(out.end(), row.begin() + 8, row.end());
+	return out;
+}
+
+// Its property mode (bit 4): a descriptor -- kind (0 insert, 1 delete, 2 modify), slot, offset, then its bytes.
+static Bytes Descriptor(uint8_t kind, uint8_t slot, uint8_t offset, const Bytes &bytes) {
+	Bytes out = {kind, slot, offset, static_cast<uint8_t>(bytes.size())};
+	out.insert(out.end(), bytes.begin(), bytes.end());
+	return out;
+}
+
 static Bytes RecoveryInput(uint8_t options, const Bytes &page, const std::vector<Bytes> &records) {
 	const uint16_t slots = static_cast<uint16_t>(page[22] | (page[23] << 8));
 	size_t head = 96;
@@ -831,6 +850,30 @@ static void RecoverySeeds() {
 		  RecoveryInput(4, RecordPage({IntRow(1), IntRow(9)}),
 						{RowLog(INSERT, HEAP, 1, {IntRow(9)}), RowLog(DELETE, HEAP, 2, {IntRow(4)}),
 						 RowLog(MODIFY, HEAP, 0, {four(0), four(1)}, 4, 4)}));
+	// Review of #724: whole tails through RecoverRecords. A heap: a committed insert, an open one, a PFS byte each.
+	const uint8_t BEGIN = 0x80, COMMIT = 0x81, PFS = 0x0b;
+	Write("backup_recovery", "tail_heap",
+		  RecoveryInput(
+			  0x08, RecordPage({IntRow(1)}),
+			  {TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(INSERT, HEAP, 1, 1, 0, {IntRow(2)}),
+			   TailLog(MODIFY, PFS, 1, 1, 2, {Bytes(1, 0), Bytes(1, 0x40)}, 104, 1), TailLog(COMMIT, 0, 0, 1, 0, {}),
+			   TailLog(BEGIN, 0, 0, 2, 0, {}), TailLog(INSERT, HEAP, 2, 2, 0, {IntRow(3)}),
+			   TailLog(MODIFY, PFS, 1, 2, 2, {Bytes(1, 0), Bytes(1, 0x40)}, 105, 1)}));
+	// A clustered index: an open delete ghosting a row, a rollback under way (an insert and its compensation), a
+	// split under way, and a catalog row naming the unit changed.
+	Bytes au_key = {0x16, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x01};
+	Write("backup_recovery", "tail_clustered",
+		  RecoveryInput(0x09, RecordPage({IntRow(1), IntRow(3)}),
+						{TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(DELETE, GHOST, 1, 1, 0, {IntRow(3)}),
+						 TailLog(INSERT, CLUSTERED, 2, 1, 0, {IntRow(5), Bytes(), lock}),
+						 TailLog(DELETE, CLUSTERED, 2, 1, 0x11, {IntRow(5)}), TailLog(BEGIN, 0, 0, 2, 0, {}),
+						 TailLog(SPLIT, CLUSTERED, 1, 2, 0, {}), TailLog(BEGIN, 0, 0, 3, 0, {}),
+						 TailLog(MODIFY, CLUSTERED, 0, 3, 4, {four(0), four(1), au_key}, 20, 4),
+						 TailLog(COMMIT, 0, 0, 3, 0, {})}));
+	// The redo-then-undo property on a heap: an insert, a modify of a row, a delete of another.
+	Write("backup_recovery", "property_heap",
+		  RecoveryInput(0x10, RecordPage({IntRow(1), IntRow(2)}),
+						{Descriptor(0, 2, 0, IntRow(3)), Descriptor(2, 0, 4, four(7)), Descriptor(1, 1, 0, {})}));
 }
 
 int main(int argc, char **argv) {

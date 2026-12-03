@@ -174,6 +174,10 @@ def main():
     parser.add_argument("--datetime2-7-as", default="",
                         help="read datetime2(7) as this on both sides (spec 093 T8c: 'timestamp' compares the values "
                              "TIMESTAMP_NS cannot hold, NULL on both under the default)")
+    parser.add_argument("--unrecoverable", default="",
+                        help="under --recovery: the tables (schema.table, comma-separated) the set's restore mode is "
+                             "allowed to name unrecoverable; any other, or one of these recovered, fails (review of "
+                             "#724: the lane must not go green comparing less)")
     parser.add_argument("--recovery", action="store_true",
                         help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
                              "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
@@ -464,6 +468,12 @@ def main():
     if args.recovery:
         print(f"compare_rows: recovered (restore mode); unrecoverable, not compared: "
               f"{', '.join(unrecoverable) or 'none'}")
+        allowed = {t for t in args.unrecoverable.split(",") if t}
+        named = set(unrecoverable)
+        for t in sorted(named - allowed):
+            failures.append(f"{t}: unrecoverable, and the set's expected list does not name it")
+        for t in sorted(allowed - named):
+            failures.append(f"{t}: the set's expected list names it unrecoverable, and it was recovered (update the list)")
     print(f"compare_rows: {args.backup}: {compared} tables and indexed views, {rows_total} rows compared, "
           f"{len(failures)} failures")
     for f in failures:

@@ -538,17 +538,31 @@ not recovered: the scan is refused, naming it.
 
 A table recovery cannot make exact is *unrecoverable*, with the reason, and the other tables are recovered; under
 `fuzzy := 'error'` a scan of it is refused by name, under `'warn'` it is read as the backup copied it, with a
-WARNING. For now that is a table whose catalog rows the tail changed -- a `TRUNCATE TABLE`, an index rebuild, an
-`ALTER TABLE` while the backup ran, committed, rolled back or open (the reader's catalog is the one the backup copied;
-recovering the catalog itself, and giving such a table in its new schema, is to come).
+WARNING. That is a table:
+
+- whose catalog rows the tail changed -- a `TRUNCATE TABLE`, an index rebuild, an `ALTER TABLE` while the backup ran,
+  committed, rolled back or open (the reader's catalog is the one the backup copied; recovering the catalog itself,
+  and giving such a table in its new schema, is to come);
+- with a clustered key undo cannot find a row by -- a non-unique clustered index (its uniquifier), a variable-length
+  key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when a
+  transaction still open at the backup's end changed its rows;
+- whose tail holds what recovery cannot apply or undo exactly: an operation of unknown effect on its rows, a page
+  split under way at the backup's end, a record that does not fit its page, a changed page the backup holds no copy
+  of, a copied record that does not read.
+
+A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` or snapshot isolation on writes version
+tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
+`RESTORE` before relying on it.
 
 A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore, a system table -- is
 read as the backup copied it, which is exact when the tail did not change it: its status above decides, as without
 `recovery`, and a refusal under `fuzzy := 'error'` says why it was not recovered.
 
-Only a full backup's own tail is recovered: a differential (`diff :=`) is refused under `recovery := true`. The tail is
-read and recovered once per backup while the backup stays open (the opened-file cache or an `ATTACH`), at the first
-recovered scan, and what it changed counts against `memory_limit`.
+Only a full backup's own tail is recovered: a differential (`diff :=`, or a history's version that is one) is refused
+under `recovery := true`, at each scan. The tail is read and recovered once per backup while the backup stays open (the
+opened-file cache or an `ATTACH`), at the first recovered scan, and what it changed counts against `memory_limit`.
+Under an `ATTACH … (recovery true)` the scans read recovered pages; the listings (`bk.tables()` and its `fuzzy_status`),
+the change listing and the log listing read the backup's copies.
 
 ### The log a backup carries
 
@@ -656,7 +670,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `diff` | A differential backup to read over the attached full ([above](#a-differential-over-its-full)) |
 | `history`, `snapshot_version`, `snapshot_time` | A history of backups ([below](#a-history-of-backups)) |
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
-| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them ([above](#reading-a-table-as-restore-gives-it)); a `mssql_backup_scan` over its name too, unless the call's `recovery :=` says otherwise. Default false |
+| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them ([above](#reading-a-table-as-restore-gives-it)); a `mssql_backup_scan` over its name too, unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
 | `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |

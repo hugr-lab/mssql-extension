@@ -688,7 +688,9 @@ namespace {
 // a chain that cannot be read counts nothing here (the values' walks say why), but a file changed under the scan is
 // said now.
 uint64_t OffRowPages(const ScanBindData &data, const PartitionCursor &cursor) {
-	const PageStore &store = data.Store();
+	// The copies' IAM chains, as the shared count holds them for every scan (an estimate: a recovered scan's off-row
+	// units may have grown in the tail; review of #724).
+	const PageStore &store = *data.catalog->pages->store;
 	uint64_t pages = 0;
 	for (const auto *unit : cursor.off_row_units) {
 		if (unit->first_iam.IsNull()) {
@@ -824,7 +826,12 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		BindFiles bound(data.catalog->Binding());  // the tail and the pages, through the statement's files
 		std::shared_ptr<const RecoveredBackup> recovered;
 		try {
-			recovered = StatementRecovered(context, data.catalog->opened, *WholeModel(*data.catalog, data.function));
+			// The whole model only for a build: a stage already kept is taken as it is (a 10-table join builds none).
+			recovered = data.catalog->opened.backup->RecoveredIfBuilt();
+			if (!recovered) {
+				recovered =
+					StatementRecovered(context, data.catalog->opened, *WholeModel(*data.catalog, data.function));
+			}
 		} catch (FormatError &e) {
 			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
 		}

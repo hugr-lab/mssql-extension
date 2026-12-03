@@ -306,6 +306,12 @@ public:
 	//! as it grows (D17) and given back with the other stages' (ReleaseReservations).
 	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
 													 bool *built = nullptr) const;
+	//! The recovered state a statement already built; null when none did (or its recovery failed: Recovered says why).
+	//! Lets a scan skip the whole catalog model that only a build needs (review of #724).
+	std::shared_ptr<const RecoveredBackup> RecoveredIfBuilt() const {
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		return recovered_;	// set only once built
+	}
 	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata, the recovered state):
 	//! once the opened-file
 	//! cache holds the entry, whose estimate counts them (Reweigh), it is the cache's reservation. An entry not

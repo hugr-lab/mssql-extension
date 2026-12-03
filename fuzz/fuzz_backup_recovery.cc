@@ -3,7 +3,14 @@
 // A .bak is untrusted input (spec 085 § Security): its page copies and its log tail's records both. The input:
 //   byte 0      options: bits 0-1 the unit's kind (0 a heap, 1 a clustered index keyed by an int at 4, 2 a LOB
 //               unit, 3 a clustered index with no key undo reads), bit 2 the records undone (a heap's or a LOB
-//               unit's, physically) instead of redone;
+//               unit's, physically) instead of redone; bit 3 the records run as a tail through RecoverRecords (Run:
+//               redo, the undo of the open transactions with their compensation records, the PFS bytes, the
+//               guards), each record's bytes then led by its transaction (u8) and flags (u8: bit 0 a compensation
+//               record, its undo-next the record (flags >> 4) + 1 before; bit 1 on the PFS page 1; bit 2 of a catalog
+//               unit that defines the unit; bit 3 on another page, which the backup holds no copy of); bit 4 the
+//               redo-then-undo property instead (review of #724): the input's descriptors (u8 kind -- insert,
+//               delete, modify --, u8 slot, u8 offset, u8 n, n bytes) become a heap's records consistent with the
+//               page, run as one transaction open at LastLSN, and the page recovered must be the page copied;
 //   u16 H, then H bytes   the page's head (its header and records), at its start;
 //   u16 S, then S bytes   its slot array, at its end (the page between them zeros);
 //   records     each a u16 n, then n bytes: op, context, u16 slot, u16 fixed-part length, and the record's bytes
@@ -35,6 +42,176 @@ static uint16_t Take16(const uint8_t *&p, const uint8_t *end) {
 	const uint16_t v = static_cast<uint16_t>(p[0] | (p[1] << 8));
 	p += 2;
 	return v;
+}
+
+static constexpr uint64_t UNIT = 0x0100000000640000ull;
+static constexpr uint64_t CATALOG_UNIT = 0x0100000000070000ull;
+
+static Lsn At(uint32_t block) {
+	Lsn l;
+	l.vlf = 1;
+	l.block = block;
+	l.slot = 1;
+	return l;
+}
+
+// A row record's bytes as the tail holds them: a fixed part of 62 bytes (MODIFY_ROW's offset @56, size @58), then its
+// elements (a u16 count, the u16 lengths, each element 4-aligned).
+static std::vector<uint8_t> RowBytes(const std::vector<std::vector<uint8_t>> &elements, uint16_t offset = 0,
+									 uint16_t size = 0) {
+	std::vector<uint8_t> b(62, 0);
+	b[56] = static_cast<uint8_t>(offset);
+	b[57] = static_cast<uint8_t>(offset >> 8);
+	b[58] = static_cast<uint8_t>(size);
+	b[59] = static_cast<uint8_t>(size >> 8);
+	b.push_back(static_cast<uint8_t>(elements.size()));
+	b.push_back(0);
+	for (const auto &e : elements) {
+		b.push_back(static_cast<uint8_t>(e.size()));
+		b.push_back(static_cast<uint8_t>(e.size() >> 8));
+	}
+	while (b.size() % 4) {
+		b.push_back(0);
+	}
+	for (const auto &e : elements) {
+		b.insert(b.end(), e.begin(), e.end());
+		while (b.size() % 4) {
+			b.push_back(0);
+		}
+	}
+	return b;
+}
+
+struct Built {
+	std::vector<uint8_t> bytes;
+	LogRecord record;
+};
+
+static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const RecoveryPlan &plan) {
+	size_t i = 0;
+	const LogRecordSource next = [&](LogRecord &r) {
+		if (i == tail.size()) {
+			return false;
+		}
+		Built &b = tail[i++];
+		r = b.record;
+		r.bytes = b.bytes.data();
+		r.length = static_cast<uint16_t>(b.bytes.size());
+		r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
+		return true;
+	};
+	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out) {
+		if (file != 1 || page != 100) {
+			return PageState::NotLive;
+		}
+		out = copy;
+		return PageState::Present;
+	};
+	const UnitPageLister list = [](uint64_t) { return std::vector<PagePointer>{PagePointer{100, 1}}; };
+	const std::function<void(uint64_t)> grow = [](uint64_t bytes) {
+		if (bytes > (256ull << 20)) {
+			throw FormatError("past the harness's memory");
+		}
+	};
+	TailBounds bounds;
+	bounds.first = bounds.last = At(1000000);
+	return RecoverRecords(next, fetch, bounds, plan, list, grow);
+}
+
+static bool SameRows(std::vector<std::string> a, std::vector<std::string> b) {
+	while (!a.empty() && a.back().empty()) {
+		a.pop_back();
+	}
+	while (!b.empty() && b.back().empty()) {
+		b.pop_back();
+	}
+	return a == b;
+}
+
+// Bit 4: a heap's records made consistent with the page (each applied to a scratch model first), one transaction open
+// at LastLSN: redo then undo must give back the page as copied.
+static void RedoUndoProperty(const Page &copy, const uint8_t *p, const uint8_t *end) {
+	RecoveredPage original;
+	try {
+		original = RecoveredPage::FromCopy(copy);
+	} catch (FormatError &) {
+		return;
+	}
+	RecoveredPage scratch = original;
+	RecoveryPlan plan;
+	plan.units[UNIT].kind = RecoveryUnit::Kind::Heap;
+	std::vector<Built> tail;
+	auto add = [&](uint8_t op, uint16_t slot, std::vector<uint8_t> bytes) {
+		Built b;
+		b.bytes = std::move(bytes);
+		LogRecord &r = b.record;
+		r.lsn = At(static_cast<uint32_t>(tail.size() + 1));
+		r.op = op;
+		r.transaction = 1;
+		r.fixed_length = 62;
+		if (op < 0x80) {
+			r.context = 0x01;
+			r.has_page = r.has_slot = r.has_allocation_unit = true;
+			r.file = 1;
+			r.page = 100;
+			r.slot = slot;
+			r.allocation_unit = UNIT;
+		}
+		tail.push_back(std::move(b));
+		return &tail.back().record;
+	};
+	add(0x80, 0, RowBytes({}));
+	for (uint32_t i = 0; i < 64 && end - p >= 4; i++) {
+		const uint8_t kind = p[0] % 3, slot = p[1], offset = p[2];
+		const size_t n = std::min<size_t>(p[3], static_cast<size_t>(end - p - 4));
+		const std::vector<uint8_t> data(p + 4, p + 4 + n);
+		p += 4 + n;
+		std::vector<uint8_t> bytes;
+		uint8_t op = 0;
+		if (kind == 0) {
+			if ((slot < scratch.slots.size() && !scratch.slots[slot].empty()) || data.empty()) {
+				continue;
+			}
+			op = 0x02;
+			bytes = RowBytes({data});
+		} else if (slot >= scratch.slots.size() || scratch.slots[slot].empty()) {
+			continue;
+		} else if (kind == 1) {
+			const std::string &rec = scratch.slots[slot];
+			op = 0x03;
+			bytes = RowBytes({std::vector<uint8_t>(rec.begin(), rec.end())});
+		} else {
+			const std::string &rec = scratch.slots[slot];
+			const size_t at = offset % (rec.size() + 1);
+			const size_t replaced = std::min<size_t>(n, rec.size() - at);
+			op = 0x04;
+			bytes = RowBytes({std::vector<uint8_t>(rec.begin() + at, rec.begin() + at + replaced), data},
+							 static_cast<uint16_t>(at), static_cast<uint16_t>(replaced));
+		}
+		LogRecord *r = add(op, slot, bytes);
+		r->bytes = tail.back().bytes.data();
+		r->length = static_cast<uint16_t>(tail.back().bytes.size());
+		try {
+			RedoRowRecord(scratch, *r, plan.units[UNIT]);
+		} catch (FormatError &) {
+			tail.pop_back();  // not consistent with the page: left out
+		}
+	}
+	Page base = copy;
+	base.header.lsn = Lsn();  // every record redone
+	RecoveredState state;
+	try {
+		state = Recover(tail, base, plan);
+	} catch (FormatError &) {
+		return;
+	}
+	if (!state.unrecoverable.empty()) {
+		return;
+	}
+	auto it = state.pages.find(RecoveredState::PageKey(1, 100));
+	if (it != state.pages.end() && !SameRows(it->second.slots, original.slots)) {
+		__builtin_trap();  // redo then undo did not give back the page as copied
+	}
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -75,8 +252,61 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		break;
 	}
 	const bool undo = (options & 4) != 0;
+	if (options & 0x10) {
+		RedoUndoProperty(copy, p, end);
+		return 0;
+	}
+	if (options & 0x08) {
+		// The records as a tail through RecoverRecords: a catalog unit defining the unit, the unit itself.
+		RecoveryPlan plan;
+		plan.units[UNIT] = unit;
+		plan.defining[CATALOG_UNIT].id = (options & 0x20) ? DefiningUnit::Id::Rowset : DefiningUnit::Id::AllocationUnit;
+		plan.defining[CATALOG_UNIT].table = "sysallocunits";
+		std::vector<Built> tail;
+		for (uint32_t i = 0; i < 256 && p < end; i++) {
+			const size_t n = std::min<size_t>(Take16(p, end), static_cast<size_t>(end - p));
+			if (n < 8) {
+				break;
+			}
+			const uint8_t *r = p;
+			p += n;
+			Built b;
+			b.bytes.assign(r + 8, r + n);
+			LogRecord &record = b.record;
+			record.lsn = At(i + 1);
+			record.op = r[0];
+			record.context = r[1];
+			record.transaction = r[6];
+			const uint8_t flags = r[7];
+			record.flags = (flags & 1) ? LogRecord::COMPENSATION : 0;
+			record.previous = At(i > (flags >> 4) ? i - (flags >> 4) : 0);
+			record.has_page = record.has_slot = true;
+			record.file = 1;
+			record.page = (flags & 2) ? 1 : (flags & 8) ? 101 : 100;
+			record.slot = static_cast<uint16_t>(r[2] | (r[3] << 8));
+			record.has_allocation_unit = true;
+			record.allocation_unit = (flags & 4) ? CATALOG_UNIT : UNIT;
+			record.fixed_length = static_cast<uint16_t>(r[4] | (r[5] << 8));
+			tail.push_back(std::move(b));
+		}
+		try {
+			RecoveredState state = Recover(tail, copy, plan);
+			std::vector<uint8_t> rendered;
+			for (const auto &pg : state.pages) {
+				g_sink += pg.second.Render(rendered) ? rendered.size() : 1;
+			}
+			g_sink += state.allocated.size() + state.owner.size() + state.unrecoverable.size();
+		} catch (FormatError &) {
+		}
+		return 0;
+	}
 
-	RecoveredPage page = RecoveredPage::FromCopy(copy);
+	RecoveredPage page;
+	try {
+		page = RecoveredPage::FromCopy(copy);
+	} catch (FormatError &) {
+		return 0;  // a slot pointing at a record that does not read: refused
+	}
 	for (uint32_t i = 0; i < 256 && p < end; i++) {
 		const size_t n = std::min<size_t>(Take16(p, end), static_cast<size_t>(end - p));
 		if (n < 6) {
@@ -116,8 +346,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		Page back;
 		back.bytes = rendered;
 		back.header = ReadPageHeader(back.bytes.data());
-		const RecoveredPage again = RecoveredPage::FromCopy(back);
-		g_sink += again.slots.size() + again.MemoryBytes();
+		try {
+			const RecoveredPage again = RecoveredPage::FromCopy(back);
+			g_sink += again.slots.size() + again.MemoryBytes();
+		} catch (FormatError &) {
+			// a record the records applied made that does not read back: refused on the way in, not a crash
+		}
 		for (uint16_t s = 0; s < back.header.slot_count; s++) {
 			const size_t at = PAGE_SIZE - 2 - 2 * static_cast<size_t>(s);
 			g_sink += StoredRecordLength(rendered.data(), back.header.slot_count,

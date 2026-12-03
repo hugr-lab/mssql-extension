@@ -811,8 +811,16 @@ bool TakeOption(const string &name, const std::string &key, const Value &value, 
 	} else if (key == "fuzzy") {
 		TakeFuzzy(name, value, o);
 	} else if (key == "recovery") {
-		// Spec 090: the tables read as RESTORE ... WITH RECOVERY gives them. A string too (issue #325).
-		o.recovery = !value.IsNull() && value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		// Spec 090: the tables read as RESTORE ... WITH RECOVERY gives them. A string too (issue #325); one that is no
+		// boolean refused by name (review of #724: DuckDB's cast error named no option).
+		if (!value.IsNull()) {
+			const auto as_bool = value.DefaultTryCastAs(LogicalType::BOOLEAN);
+			if (!as_bool) {
+				throw InvalidInputException("ATTACH TYPE mssql_backup: recovery '%s' is not a boolean (true / false)",
+											value.ToString());
+			}
+			o.recovery = as_bool->GetValue<bool>();
+		}
 	} else if (key == "geometry_as") {
 		// Spec 093 T8: TYPE mssql's option, checked now.
 		o.form_options.geometry_as =

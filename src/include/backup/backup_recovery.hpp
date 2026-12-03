@@ -168,6 +168,16 @@ RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const 
 						   const RecoveryPlan &plan, const UnitPageLister &list_pages,
 						   const std::function<void(uint64_t)> &grow);
 
+//! The records of a tail one at a time, false after the last (a LogTailCursor's Next; a test's own).
+typedef std::function<bool(LogRecord &record)> LogRecordSource;
+//! A page's copy as a PageStore's Fetch gives it (a test's own): a FormatError is taken as a page with no copy.
+typedef std::function<PageState(uint16_t file, uint32_t page, Page &out)> PageFetch;
+//! RecoverTail over any source of records and pages: what it runs, and what the unit tests and
+//! fuzz_backup_recovery drive with built records and pages (review of #724: Run, the undo, the guards).
+RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
+							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
+							  const std::function<void(uint64_t)> &grow);
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

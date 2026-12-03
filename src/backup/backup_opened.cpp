@@ -1003,10 +1003,13 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				}
 				memory->Hold(LOG_CURSOR_BYTES + bytes);
 			});
+			// Each page's state given back as it is rendered; while it runs both forms are reserved for (the state
+			// as it was, the rendered pages as they will be), the estimate taken back to the result's after it.
+			memory->Hold(LOG_CURSOR_BYTES + state.MemoryBytes() + state.pages.size() * (PAGE_SIZE + 64));
 			std::vector<uint8_t> rendered;
-			for (const auto &p : state.pages) {
-				if (p.second.Render(rendered)) {  // the ones that do not fit were made unrecoverable by RecoverTail
-					out->pages.pages[p.first] = rendered;
+			for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
+				if (it->second.Render(rendered)) {	// the ones that do not fit were made unrecoverable by RecoverTail
+					out->pages.pages[it->first] = rendered;
 				}
 			}
 			out->pages.allocated = std::move(state.allocated);
@@ -1024,8 +1027,13 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 		} catch (FileChangedError &e) {
 			throw FileChangedError("backup file \"" + path + "\": its log tail: " + WithoutPrefix(e));
 		} catch (FormatError &e) {
-			// The tail and the copies do not change while the files do not: kept, not read again (a page with no copy
-			// of its own is no error here, RecoverTail's CopyOf).
+			// The tail and the copies do not change while the files do not: kept, not read again. A page with no copy
+			// of its own, or one that does not verify or decrypt, is not kept (as Columnstore() keeps none):
+			// RecoverTail's CopyOf takes them as pages with no base, so one reaching here is thrown as it is, the next
+			// statement trying again.
+			if (dynamic_cast<PendingPageError *>(&e) || dynamic_cast<ZeroCopyError *>(&e)) {
+				throw;
+			}
 			const std::string why = "backup file \"" + path + "\": its recovery: " + WithoutPrefix(e);
 			guard.lock();
 			recovery_error_ = why;
