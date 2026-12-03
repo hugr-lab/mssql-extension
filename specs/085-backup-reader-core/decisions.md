@@ -80,6 +80,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-49 | tables the lake accumulates while the source purges them | **decided** (owner, 2026-11-17): importer modes `mirror` / `accumulate` / `retain` per table; TRUNCATE and SWITCH OUT named as events, not a reload | 022–024, 085 PR 4c-3 |
 | DQ-50 | the T-SQL of procedures, functions and triggers from a backup | **follow-up** (owner, 2026-11-17): listed with their definitions as views are, their changes in `schema_changes`; together with issue #210 (TYPE mssql) | follow-up, #210 |
 | DQ-51 | how a geometry / geography value is written | **decided** (owner, 2026-11-30, spec 093 G4 / G8): MS-SSCLRT built on the client by a vectorized kernel on every path, polygons included, as GDAL's driver does -- the bulk wire as varbinary(max) (the server refuses the UDT in COLMETADATA), the statement path as `CAST(0x… AS geometry)` until #515's RPC parameters (a UDT parameter, no cast); V by simple checks, H 0, geography rings oriented to the smaller polygon; `spatial_validate` adds `spatial`'s GEOS `ST_IsValid`, refused while `spatial` is not loaded; the SRID from the plan's CRS, else 0 | 093 T6 |
+| DQ-52 | the import of a log chain: what is the base | **decided in principle** (owner, 2026-12-03): the importer keeps the chain from the last full to the last log backup; one lake snapshot per applied file; an import is the row changes between two chain points, both recovered from the files (090's restore mode over the chain); supersedes R§6.2's lake-as-base for the import and 089 / 090's lake modes; E25; open: the delete path, the retention handshake, pruning defaults | 089, 090, 022–024 |
 
 ## The questions
 
@@ -1018,6 +1019,37 @@ shows what changed in them as well as in the data.** A lake keeps the text thoug
 
 **Affects** a follow-up spec (with #210); 085 PR 4c-3 leaves room for the module events in
 `schema_changes`.
+
+### DQ-52 — The import of a log chain: what is the base? — **DECIDED IN PRINCIPLE** (owner, 2026-12-03)
+
+**DECIDED: the files are the base, not the lake.** The importer can rely on the chain from the last
+full to the last log backup being kept. Each applied file (full, differential or log backup) is one
+lake snapshot, holding what `RESTORE … WITH RECOVERY` gives at its end. An import is the row changes
+between the lake's chain point P and the new file's Q, both states recovered from the files: 090's
+restore mode, run over a chain of log backups. This supersedes R§6.2's "the lake is the base state,
+earlier files are never read" for the import. It retires 089's and 090's lake modes: stale and
+pending pages, base files, allocation images and the catalog mirror in the lake, LOBs rebuilt from
+the lake's bytes. A log backup no longer waits for phase 4 (R§8).
+
+- E25 (`research/experiments/E25-log-chain.md`):
+  - the log chain runs straight across a new full, and log backups are ordered by continuity, not by
+    CheckpointLSN;
+  - the page rule is exact between quiescent fulls and differentials;
+  - P's side must come from the files, because the lake's row locations go stale on every move
+    (22,000 rows of a rebuild, thousands from page splits);
+  - a transaction open at P moves P's watermark back to its first LSN;
+  - DDL is rows of the catalog's base tables;
+  - a BULK_LOGGED load's pages are only in the log backup's data section.
+- The design, the chain's cases (holes, a new full, a copy-only full, a history break), the lake side
+  (a snapshot per file, the imports table, pruning) and the spec changes:
+  `../090-backup-tail-recovery/files-as-base.md`.
+- **Open** (the owner's): the delete path in the lake (by key or `_mssql_rid`, not `_mssql_page`),
+  who keeps the old chain until the lake stands on a new full, pruning defaults, and points finer
+  than a file.
+
+**Affects** 089 (PR 1's lake-mode reader dropped; the chain check given a rule for log backups; the export re-cut), 090 (restore
+mode first, then chain mode; lake mode dropped), 085 (the backup kind from SCIN, E25 §6), mssql-ducklake
+022–024.
 
 ## Settled during the consistency pass (no question)
 
