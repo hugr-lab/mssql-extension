@@ -67,3 +67,17 @@ Not measured here: the TDS exchange after the handshake (PRELOGIN, LOGIN7 at ver
 
 `test/cpp/test_tds_socket.cpp`, `TestEnableTls`: the extension's `TdsSocket` against an in-process OpenSSL
 server through the PRELOGIN wrapping. TLS 1.3: `X25519MLKEM768`. TLS 1.2: `x25519`.
+
+## 4. A group list alone is no policy (review finding 2806-1)
+
+`openssl s_server -tls1_2` (OpenSSL 3.5.10, an RSA certificate) against
+`openssl s_client -groups X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024`: the handshake completes,
+TLS 1.2, `DHE-RSA-AES256-GCM-SHA384`, "Peer Temp Key: DH, 2048 bits". A client restricted to post-quantum
+groups still agrees on a finite-field key exchange under TLS 1.2, which names no group. Hence D6's minimum
+of TLS 1.3 and its assertion on the negotiated group.
+
+## 5. `SSL_get0_group_name` and OpenSSL 3.0 (review finding 2805-1)
+
+`ubuntu:24.04`, `libssl-dev` 3.0.13: `ssl.h` does not declare `SSL_get0_group_name`.
+`SSL_group_to_name(ssl, NID_X25519)` there gives `x25519`, `NID_X9_62_prime256v1` gives `secp256r1`; the
+group's TLS number (29) gives NULL, so the fallback passes what `SSL_get_negotiated_group` returns, a NID.

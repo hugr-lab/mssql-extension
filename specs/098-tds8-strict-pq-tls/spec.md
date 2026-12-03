@@ -1,6 +1,7 @@
 # Spec 098: TDS 8.0 strict encryption, and a post-quantum key exchange where the server has one
 
-Status: **draft**, 2026-12-03. Written on the maintainer's request of the same day ("do we support the
+Status: **draft**, 2026-12-03, revised the same day on roborev's design review (job 2806, posted on #726)
+and its review of the commit (job 2805); § Review record lists what each finding changed. Written on the maintainer's request of the same day ("do we support the
 correct pq algorithms", then "create a spec as plan 98"). Line references were taken at main `c2eb4fc0`.
 
 Markers: **[spec]** a Microsoft open specification (MS-TDS); **[doc]** Microsoft Learn or OpenSSL
@@ -73,7 +74,7 @@ and stays TDS 7.4. What a version can reach beyond it:
 |---|---|---|---|
 | 2017 | TLS 1.2 [measured] | never: the server has no TDS 8.0 and answers a ClientHello with silence [measured] | never |
 | 2019 | TLS 1.2 [measured] | never, the same [measured] | never |
-| 2022 | TLS 1.2 [measured] | yes [doc]; on Linux refused so far for its certificate [measured], E2 | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]; not on Linux, whose 2022 cannot allow TLS 1.3 [measured] |
+| 2022 | TLS 1.2 [measured] | yes [doc]; on Linux refused so far for its certificate [measured], E2 | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]. On Linux [measure: E2]: no strict handshake has completed there, so its TLS version under strict is unknown. (`mssql-conf` on 2022 rejects `network.tlsprotocols 1.3` [measured], but 2025 reached TLS 1.3 TLS-first with that setting unset, so the setting is not shown to decide it.) |
 | 2025 | TLS 1.2 [measured] | TLS 1.3 [measured, transport only] | yes, as soon as the server's TLS library has ML-KEM [measured with OpenSSL 3.5] |
 | Azure SQL Database, Managed Instance, Fabric | [measure: E4] | [doc] yes; [measure: E4] | [measure: E4] |
 
@@ -85,11 +86,19 @@ Two rules follow for the client:
 
 - **No fallback from strict.** `Encrypt=Strict` against 2017 / 2019 fails; it does not try TDS 7.4. A
   fallback is a downgrade anyone on the path can force by dropping the first packets.
-- **The failure names the cause.** The server sends nothing, so the handshake ends on its deadline
-  (`mssql_connection_timeout`, as every login read since issue #302). A strict handshake that read zero
-  bytes says: "the server did not answer a TLS handshake; `Encrypt=Strict` needs SQL Server 2022 or later
-  (TDS 8.0)". It costs the whole timeout, once per attempt; nothing shorter tells a slow server from an
-  old one.
+- **The failure names the cause.** A strict handshake fails in two measured ways before any TLS byte comes
+  back, and each gets its own wording:
+  - *The deadline passes with zero bytes read* (2017, 2019: the server takes the hello for a TDS header and
+    waits): "the server did not answer a TLS handshake; `Encrypt=Strict` needs SQL Server 2022 or later
+    (TDS 8.0)". It costs the whole `mssql_connection_timeout` (as every login read since issue #302), once
+    per attempt; nothing shorter tells a slow server from an old one.
+  - *The peer closes with zero bytes read* (2022, 2025 on the certificate they generate at startup; errorlog
+    17821): "the server closed the connection before a TLS handshake; under `Encrypt=Strict` SQL Server
+    needs a certificate configured for it (`network.tlscert` / `network.tlskey` on Linux, a certificate in
+    the computer's store on Windows; its errorlog says 17821)".
+  - Any other handshake failure keeps OpenSSL's reason, as today.
+
+  Both shapes are rows of the in-process server's table in PR 1.
 
 ## Scope
 
@@ -100,7 +109,8 @@ In scope:
   exchange group.
 - **R3:** a policy option that refuses a connection whose key exchange is not post-quantum.
 - **R4:** an escape hatch for the group list, for a network device that drops a large ClientHello.
-- **R5:** the same policy for the extension's other TLS client, the Azure AD token requests.
+- **R5:** what the extension's other TLS client, the Azure AD token requests, negotiates is measured and
+  documented (E5, § D8). R3's policy covers the SQL session only and does not apply to them.
 
 Out of scope:
 - **Post-quantum authentication.** The server proves its identity with an RSA or ECDSA certificate. That is
@@ -118,18 +128,35 @@ Out of scope:
 
 ### D1. `Encrypt` takes three values
 
-`Encrypt` becomes an enum, `tds::EncryptMode { Optional, Mandatory, Strict }`, with the drivers' spellings:
+`Encrypt` becomes an enum, `tds::EncryptMode { Off, Mandatory, Strict }`:
 
 | Value | Meaning | Today |
 |---|---|---|
-| `false` / `no` / `optional` | No TLS unless the server requires it. Today a server answering `ENCRYPT_REQ` is refused (`tds_connection.cpp:302`); that stays. | `use_encrypt = false` |
+| `false` / `no` | No TLS at all: the client sends `ENCRYPT_NOT_SUP` (`tds_protocol.cpp:135`), the login is cleartext, and a server that requires encryption is refused (`tds_connection.cpp:302`). Unchanged. | `use_encrypt = false` |
 | `true` / `yes` / `mandatory` | TDS 7.4, TLS inside PRELOGIN packets. The default. | `use_encrypt = true` |
 | `strict` | TDS 8.0. | refused |
 
+The drivers' third spelling, `optional`, is **not** accepted. Their `Optional` sends `ENCRYPT_OFF`: the
+login is still encrypted, and the session too when the server requires it. The extension's `false` is not
+that, and a spelling that promised it would mislead. Adopting the drivers' semantics is a change of
+behaviour and a decision of its own, not part of this spec; § D7 says the difference to the user.
+
+`DecideEncryption(EncryptMode, EncryptionOption)`, in full. The first two blocks are today's code, row for
+row (PR 0b changes no behaviour):
+
+| Mode | Client sends | Server answers | Decision |
+|---|---|---|---|
+| Off | `ENCRYPT_NOT_SUP` | `ENCRYPT_OFF`, `ENCRYPT_NOT_SUP`, `ENCRYPT_ON` | Plain |
+| Off | | `ENCRYPT_REQ` | Refuse: "Server requires encryption (ENCRYPT_REQ) but use_encrypt=false" |
+| Mandatory | `ENCRYPT_ON` | `ENCRYPT_ON`, `ENCRYPT_REQ` | StartTls |
+| Mandatory | | `ENCRYPT_OFF` | Refuse: "TLS requested but server declined encryption (ENCRYPT_OFF)" |
+| Mandatory | | `ENCRYPT_NOT_SUP` | Refuse: "TLS requested but server does not support encryption (ENCRYPT_NOT_SUP)" |
+| Strict | [measure: E2] | any | Proceed: TLS is already on; the answer is logged and not acted on [spec] |
+
 The secret's `use_encrypt` (BOOLEAN) stays and a secret parameter `encrypt` (VARCHAR) is added beside it;
-giving both with contradicting values is an error. The URI's `encrypt` takes the same three spellings.
-`MSSQLConnectionInfo::use_encrypt` and the `bool use_encrypt` parameters down to
-`TdsProtocol::BuildPrelogin` become the enum, so a new caller cannot pass a boolean by habit.
+giving both with contradicting values is an error. The URI's `encrypt` takes the same spellings.
+`MSSQLConnectionInfo::use_encrypt` becomes the enum, and the `bool use_encrypt` parameters below it are
+removed, not retyped: the mode travels as § D2a says, by one setter.
 
 The default stays `mandatory` **(proposed)**. A strict connection to a server older than 2022 fails, and
 E1 shows that strict alone buys no post-quantum key exchange on today's servers.
@@ -141,7 +168,12 @@ E1 shows that strict alone buys no post-quantum key exchange on today's servers.
    already does direct socket I/O when no BIO callbacks are set (`test_tls_verification.cpp` drives it so),
    so this is `WrapSocket` + `Handshake` with no `SetBioCallbacks`. SQL Server 2025 selects `tds/8.0`
    when offered, completes the handshake when no ALPN is offered and refuses another protocol
-   [measured]. The extension always offers it and refuses a server that does not select it, by name.
+   [measured]. The extension always offers it. A server that selects another protocol is refused, by
+   name, unconditionally. A server that completes the handshake and selects none: [measure: E2 / E4] and
+   [spec: the MS-TDS section to be cited in PR 1]. ALPN was measured on 2025 only; 2022 completed no strict
+   handshake and Azure's gateways are E4, so the rule is not fixed here. If MS-TDS requires the server to
+   select it, a missing selection is refused; if not, it is accepted and logged. PR 1 ships whichever the
+   text and E2 give, and E4 is run before PR 1 merges if the Azure lane's credentials allow.
    A server before 2022 answers nothing [measured]; § What each server version can have.
 3. PRELOGIN and its response inside TLS. The ENCRYPTION option is sent as the drivers send it and the
    server's answer is not acted on [spec] [measure: E2].
@@ -149,7 +181,8 @@ E1 shows that strict alone buys no post-quantum key exchange on today's servers.
 5. Everything after is TDS 7.4's token stream [spec]. No codec, parser or request path changes.
 
 One function decides the order, so `DoPrelogin` and `DoPreloginWithFedAuth` do not each grow a strict arm:
-`TdsConnection::EstablishTransport(EncryptMode)` returns with the socket ready for LOGIN7 in either order.
+`TdsConnection::EstablishSession(const PreloginRequest &)` (§ D2a) returns with the socket ready for LOGIN7
+in either order.
 
 ### D2a. One path, two orders
 
@@ -160,24 +193,46 @@ to one path and not to three.
 
 | Difference | Where it lives | What is shared |
 |---|---|---|
-| The mode | `TlsOptions::encrypt` (`EncryptMode`), beside `verify_certificate` and `expected_host`, set once through `TdsConnection::SetTlsOptions`. The `bool use_encrypt` parameters (62 mentions in 18 files, on all three `Authenticate*` signatures and every pool factory) go: one value, one setter, as spec 074 did for the certificate options. | every caller |
-| The order | `TdsConnection::EstablishSession(const PreloginRequest &)`: strict is `StartTls(Direct)` then `ExchangePrelogin`; otherwise `ExchangePrelogin` then, if the answer says so, `StartTls(PreloginWrapped)`. Called from the one place all three authentications already share, the attempt inside `RunWithRoutingHops`, so a routing hop gets the same order. | routing, SNI, the deadline |
+| The mode | `tds::ConnectionSecurity { EncryptMode encrypt; TlsOptions tls; }` on the connection, set once by `TdsConnection::SetSecurity` (today's `SetTlsOptions`, widened). The mode is the connection's, not the TLS layer's: `TlsOptions` is what `TlsImpl::Initialize` acts on, and `Off` means "do not use me". The `bool use_encrypt` parameters (62 mentions in 18 files, on all three `Authenticate*` signatures and every pool factory) go: one value, one setter, as spec 074 did for the certificate options. | every caller |
+| The order | `TdsConnection::EstablishSession(const PreloginRequest &)`, the mode read from the connection's `ConnectionSecurity`: strict is `StartTls(Direct)` then `ExchangePrelogin`; otherwise `ExchangePrelogin` then, if `DecideEncryption` says so, `StartTls(PreloginWrapped)`. There are three attempt lambdas, one per authentication (`tds_connection.cpp:232`, `:501`, `:827`), each handed to `RunWithRoutingHops`; each calls `EstablishSession` where it calls its PRELOGIN function today. It is not moved into `RunWithRoutingHops`: the integrated lambda builds its authenticator first and reports that failure before anything is sent (`:831-852`), and that order stays. A routing hop runs the lambda again, so it gets the same order. | routing, SNI, the deadline |
 | PRELOGIN | `DoPrelogin` and `DoPreloginWithFedAuth` (`tds_connection.cpp:253`, `:522`) are copies but for `FEDAUTHREQUIRED`, the SNI override and their wording; so are `BuildPrelogin` and `BuildPreloginWithFedAuth`. They become `ExchangePrelogin(PreloginRequest {fedauth_required, sni_hostname})` and `BuildPrelogin(PreloginOptions)`. | send, receive, parse, log |
 | The answer to ENCRYPTION | a pure function, `DecideEncryption(EncryptMode, EncryptionOption) -> {StartTls, Plain, Refuse(reason)}`, DuckDB-free and socket-free, tested as a table. The four `if`s of today's two copies are its rows; strict's row is "ignore the answer". | |
 | The framing | `TdsSocket::EnableTls` takes `TlsFraming { PreloginWrapped, Direct }`. Its body (context, `WrapSocket`, handshake, error wording, the success log) is shared; only the block that installs `TlsHandshakeTransport` and flushes it is under `PreloginWrapped` (`tds_socket.cpp:733-768`). | everything else in `EnableTls` |
-| ALPN and groups | plain data on `TlsOptions` (`alpn`, `groups`), applied in `TlsImpl::Initialize` when not empty and, for ALPN, checked after the handshake. The TLS layer learns no TDS version and no policy name: `pq` is a constant group string chosen where the connection string is parsed. | `TlsImpl` |
+| ALPN, groups, minimum version | plain data on `TlsOptions` (`alpn`, `groups`, `min_version`, `required_groups`), applied in `TlsImpl::Initialize` and checked in `TlsImpl::Handshake` before it reports success (§ D6). The TLS layer learns no TDS version and no policy name: `pq` is three values chosen where the connection string is parsed. | `TlsImpl` |
 | LOGIN7's version | `TdsVersionFor(EncryptMode)`, written by one `AppendLogin7Header` that the four builders call in place of their own copy of the fixed header (`tds_protocol.cpp:318, 573, 1855, 2059`). | the 94-byte header |
 
 Tests follow the same rule:
 
 - `ServeTls` in `test_tds_socket.cpp` takes the framing as a parameter and the `Shape` table gains rows;
   there is no second in-process server.
-- No `.test` file is copied for strict. The suite takes its DSN from the environment already, so the strict
-  lane is the same files under another DSN (acceptance 6).
+- No `.test` file is copied for strict; the strict lane (below) runs the existing files.
 - `DecideEncryption` and the PRELOGIN builder are tested without a socket.
 
-The refactoring (PRELOGIN merged, `use_encrypt` into `TlsOptions`, the LOGIN7 header shared) changes no
-behaviour and goes first, as its own PR, so the strict PR is small enough to review against MS-TDS.
+The refactoring (PRELOGIN merged, `use_encrypt` into `ConnectionSecurity`, the LOGIN7 header shared)
+changes no behaviour and goes first, as its own PR, so the strict PR is small enough to review against
+MS-TDS.
+
+#### The strict lane
+
+"The same files under another DSN" is not enough as the tests stand: by grep at `c2eb4fc0`, 23 files
+under `test/sql` spell `TrustServerCertificate` / `trust_server_certificate` themselves (an ATTACH error
+under strict, § D3), 14 spell `Encrypt=` / `use_encrypt`, and 16 build a connection from
+`MSSQL_TEST_HOST` / `MSSQL_TEST_URI` pieces. So the lane is defined:
+
+- **Server:** SQL Server 2025, the digest `ci.yml` already pins for its 2025 job, with a CA-signed
+  certificate (§ D3) and **Force Strict Encryption on** [doc: the `mssql.conf` key, to be confirmed in E2].
+  With it on the server takes no TDS 7.4 connection, so a file that passes has connected strict: that is
+  the lane's proof, per file, with no check added to any test.
+- **Variables:** `MSSQL_TEST_DSN`, `MSSQL_TESTDB_DSN` and `MSSQL_TEST_URI` carry `Encrypt=Strict` and no
+  `TrustServerCertificate` (the Makefile and `scripts/ci/integration_test.sh` both set them: both change);
+  `SSL_CERT_FILE` names the lane's CA; a new `MSSQL_TEST_ENCRYPT` carries the mode to files that build a
+  secret or a string from pieces.
+- **Exclusions:** `test/strict_lane_exclusions.txt`, one path and one reason a line: the files that pin
+  `Encrypt` or `TrustServerCertificate` by design (the TLS option tests), and any file not yet moved to the
+  variables. On the forced-strict server an unlisted file that still connects TDS 7.4 fails, so the list
+  cannot be silently incomplete.
+- **Counting:** through `scripts/ci/run_sql_suite.sh`, every file counted and a run of zero files a
+  failure (issue #212).
 
 ### D3. The certificate under strict
 
@@ -207,7 +262,10 @@ Two things follow:
 ### D5. What was negotiated is reported
 
 PR 0 (this spec's first step, done with the measurement): `TdsSocket::GetTlsKeyExchangeGroup()` and the
-group in the `MSSQL_DEBUG=1` handshake line, `SSL_get0_group_name`.
+group in the `MSSQL_DEBUG=1` handshake line. `SSL_get0_group_name` is OpenSSL 3.2's; the Kerberos test image
+(`ubuntu:24.04`, OpenSSL 3.0.13) and the Linux unit-test lane compile `tds_tls_impl.cpp` against the
+distribution's OpenSSL, so `NegotiatedGroupName` falls back to `SSL_group_to_name(SSL_get_negotiated_group())`
+below 3.2 (roborev 2805; checked on 24.04: the header lacks the function, the fallback gives `x25519`).
 
 For a user, `mssql_pool_stats` gains three columns, of the pool's most recent login **(proposed)**:
 `tls_version`, `tls_cipher`, `tls_key_exchange`; NULL under `Encrypt=false`. A pool's connections share one
@@ -219,21 +277,32 @@ needed for the question "is this catalog's traffic post-quantum".
 Connection-string key `TlsKeyExchange` (secret `tls_key_exchange`, URI `tlskeyexchange`) **(proposed)**:
 
 - `any` (default): what the server and OpenSSL's defaults agree on.
-- `pq`: the handshake is refused unless the negotiated group is one of the hybrid or pure ML-KEM groups
-  (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024`). Implemented by
-  offering only those groups (`SSL_set1_groups_list`), so a server without them fails the handshake before
-  any credential is sent, and the error names the option and the server's lack. Not by checking after the
-  handshake: by then the LOGIN7 is the next packet, and a policy that fails after the fact invites a bug
-  that sends it.
-- a group list in OpenSSL's syntax (`x25519:secp384r1`): R4's escape hatch. A hybrid key share makes the
+- `pq`: the connection is refused unless its key exchange used one of the hybrid or pure ML-KEM groups
+  (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024`). Three things, all
+  of them, each plain data on `TlsOptions`:
+  1. `min_version = TLS 1.3` (`SSL_set_min_proto_version`). Offering only those groups is **not** enough:
+     a group list does not bind a TLS 1.2 key exchange that uses no named group. Measured (review finding
+     1): `openssl s_client -groups X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024` against a TLS 1.2
+     server completed the handshake on `DHE-RSA-AES256-GCM-SHA384`, a key exchange weaker than today's.
+  2. `groups` = that list (`SSL_set1_groups_list`), so a TLS 1.3 server without them fails the handshake.
+  3. `required_groups` = the same list, asserted in `TlsImpl::Handshake` before it reports success: the
+     negotiated group must be in it, and no group at all fails. The check is inside the TLS step, so
+     `EnableTls` cannot return true past it and no caller can send LOGIN7 after a handshake that did not
+     meet the policy. The error names the option, what was negotiated and the server's lack.
+- a group list in OpenSSL's syntax (`x25519:secp384r1`): R4's escape hatch, `groups` only. It is not a
+  security policy: it raises no minimum version and asserts nothing. A hybrid key share makes the
   ClientHello about 1,200 bytes larger, past one TCP segment, and some inspection devices drop it. Under
   TDS 7.4 the hello is inside TDS packets and such a device sees no TLS at all; under strict it does.
 
-`pq` requires TLS 1.3, so on SQL Server it requires `Encrypt=Strict` wherever E1's finding holds; the two
-together given against a server that cannot do it fail with one message that says which half is missing.
+Refused when the connection string is parsed, nothing sent:
+- `pq` with `Encrypt=false`: there is no key exchange to be post-quantum.
+- `pq` without `Encrypt=Strict` **(proposed)**: every measured server answers TDS 7.4 with TLS 1.2 and
+  drops a client that insists on 1.3 (E1), so it could only fail at the handshake, later and less clearly.
+  The message says `pq` needs `Encrypt=Strict`. If E4 finds a server that gives TDS 7.4 TLS 1.3, this
+  becomes a handshake failure there.
 
-`TlsMinVersion` (`go-mssqldb`'s `tlsmin`) is not added: the minimum is 1.2, and `pq` is the only reason to
-ask for more.
+`TlsMinVersion` (`go-mssqldb`'s `tlsmin`) is not added as a key: the minimum is 1.2, and `pq` is the only
+reason to ask for more.
 
 ### D7. Documentation
 
@@ -242,7 +311,12 @@ a certificate the client trusts), and for a post-quantum key exchange what the s
 -- on Windows, Schannel's ML-KEM groups (Windows Server 2025 / Windows 11 24H2 with the 2026 updates,
 `Enable-TlsEccCurve -Name "X25519_MLKEM768" -Position 0`) [doc]; on Linux, the OpenSSL the host provides: 3.5 or later [measured], which no SQL Server
 image ships today (2025's is 3.0.13). It says plainly that the client-side Schannel setting does nothing for this extension, which
-brings its own OpenSSL on every platform.
+brings its own OpenSSL on every platform; that `TlsKeyExchange=pq` covers the SQL session only and not the
+Azure AD token requests (§ D8); and that `Encrypt=false` is not the drivers' `Optional` (§ D1).
+
+The part about `Encrypt=Strict` ships with PR 1, the part about `TlsKeyExchange` with its PR. The
+connection-string keys get their rows in `CLAUDE.md`'s ATTACH / secret table, and the `mssql_pool_stats`
+columns theirs in `CLAUDE_FUNCTIONS.md`, each in the PR that adds it.
 
 ### D8. The Azure AD token requests
 
@@ -257,7 +331,7 @@ recording is worth.
 | Id | Question | State |
 |---|---|---|
 | E1 | What do SQL Server 2022 and 2025 negotiate with the extension today, under TDS 7.4? | [measured] |
-| E2 | Strict against 2022 / 2025: the PRELOGIN ENCRYPTION byte the server expects, the LOGINACK's version, and what certificate 2022 on Linux accepts for strict (a configured self-signed one was refused, 17821). [measured]: ALPN is optional, `tds/8.0` selected when offered, another protocol refused; 2017 and 2019 answer a ClientHello with nothing | rest [measure], before PR 1 |
+| E2 | Strict against 2022 / 2025: the PRELOGIN ENCRYPTION byte the server expects, the LOGINACK's version, and what certificate 2022 on Linux accepts for strict (a configured self-signed one was refused, 17821). [measured]: ALPN is optional, `tds/8.0` selected when offered, another protocol refused; 2017 and 2019 answer a ClientHello with nothing | rest [measure], **before PR 1's code**, with instruments that need no TDS 8.0 client of ours: a script (Python's `ssl` with ALPN: PRELOGIN bytes in, the answer's bytes out) for the PRELOGIN questions, and `go-sqlcmd -N strict` as the control that a real driver logs in and for the LOGINACK (its debug trace). If 2022 on Linux cannot be made to accept strict, that is recorded and § Acceptance 1 holds for it by a manual run on Windows |
 | E3 | Does a SQL Server agree on `X25519MLKEM768` when its TLS library has it? | Linux with OpenSSL 3.5 [measured]: yes. Windows Server 2025 with the Schannel groups enabled [measure] |
 | E4 | Azure SQL Database and Fabric: TLS version and group under TDS 7.4 and under strict; strict across the redirect | [measure], needs the Azure lane's credentials |
 | E5 | `login.microsoftonline.com`: the group agreed with OpenSSL 3.6's defaults | [measure] |
@@ -268,28 +342,64 @@ recording is worth.
 | PR | Content |
 |---|---|
 | 0 | The key exchange group in the debug log and on `TdsSocket`; `TestEnableTls` asserts `X25519MLKEM768` against an in-process OpenSSL server under TLS 1.3 and a classical group under 1.2. E1. |
-| 0b | D2a's refactoring with no change of behaviour: one PRELOGIN exchange and builder, `DecideEncryption`, `EncryptMode` on `TlsOptions` in place of `use_encrypt`, one LOGIN7 header. |
-| 1 | D1, D2, D3 (without `ServerCertificate`), D4. The strict lane: a CA-signed server in docker, `test/sql/tds_connection/strict_*.test`, an in-process TDS 8.0 server in `test_tds_socket.cpp` (ALPN refused, ALPN missing, LOGINACK of another version). E2, E6. |
-| 2 | D5's columns, D6, `ServerCertificate`, D7. E3 on Windows, E5. |
-| 3 | E4 and whatever Azure's gateway needs. |
+| 0b | D2a's refactoring with no change of behaviour: one PRELOGIN exchange and builder, `DecideEncryption`, `ConnectionSecurity` in place of the `use_encrypt` parameters, one LOGIN7 header. |
+| 1 | E2 first. Then D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
+| 2 | D5: the `mssql_pool_stats` columns. |
+| 3 | D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. E3 on Windows, E5. |
+| 4 | `ServerCertificate`. |
+| 5 | E4 and whatever Azure's gateway needs. |
 
 ## Acceptance
 
-1. `Encrypt=Strict` attaches to SQL Server 2022 and 2025 with a CA-signed certificate; the first byte on
-   the wire is a TLS record (asserted by the in-process server).
+1. `Encrypt=Strict` attaches to SQL Server 2025 with a CA-signed certificate, in CI on the strict lane;
+   the first byte on the wire is a TLS record (asserted by the in-process server). For 2022: in CI too if
+   E2 makes 2022 on Linux accept strict, else one manual run against 2022 on Windows, recorded under
+   `measured/`.
 2. A server with Force Strict Encryption on is reachable; today it is not.
 3. `Encrypt=Strict;TrustServerCertificate=true` is an ATTACH error naming both keys. `Encrypt=Strict`
    against SQL Server 2017 and 2019 fails within `mssql_connection_timeout`, naming TDS 8.0 and 2022, and
    `Encrypt=true` against 2017 to 2025 behaves as before (the existing suite).
 4. `TlsKeyExchange=pq` against a server without a post-quantum group fails before LOGIN7 is sent (asserted
-   by the in-process server: no application data received).
+   by the in-process server: no application data received). So does it against a TLS 1.2 server that offers
+   only RSA key transport or DHE suites. `pq` with `Encrypt=false`, and without `Encrypt=Strict`, are
+   refused when the string is parsed.
 5. `mssql_pool_stats` reports the version, cipher and group of an encrypted catalog.
-6. The full `.test` suite passes under `Encrypt=Strict` on the strict lane.
-7. `DATAMODEL.md`'s TDS layer shows both connection orders.
+6. On the strict lane every `.test` file not named in `test/strict_lane_exclusions.txt` passes against a
+   server with Force Strict Encryption on, counted per file (issue #212).
+7. `DATAMODEL.md`'s TDS layer shows both connection orders (PR 1).
 
 ## Open questions for the owner
 
-1. D1: keep `mandatory` as the default, or move to `strict` with a fallback? (The drivers keep `mandatory`.)
+1. D1: keep `mandatory` as the default (the drivers do), or make `strict` the default with no fallback?
+   The second breaks every ATTACH to 2017 / 2019 and to any server without a configured certificate until
+   the user writes `Encrypt=true`. A default that falls back is not offered: it is the downgrade the
+   no-fallback rule exists to prevent, and against 2017 / 2019 it would cost the whole connection timeout
+   first.
 2. D3: refuse `Strict` + `TrustServerCertificate=true`, or ignore the latter as ODBC does?
 3. D5: columns on `mssql_pool_stats`, or a function of its own?
 4. D6: is `pq` wanted as a hard refusal, or is reporting (D5) enough until servers have the groups?
+5. D6: `pq` without `Encrypt=Strict` refused at parse, or left to fail at the handshake?
+6. D1: should `Encrypt=false` move to the drivers' `Optional` (login encrypted, `ENCRYPT_OFF`)? Not part of
+   this spec either way.
+
+## Review record
+
+roborev design review, job 2806 (posted on #726), and review of the commit, job 2805. Each finding was
+checked before it changed anything.
+
+| Finding | Checked how | Change |
+|---|---|---|
+| 2806-1 high: `pq` by a group list alone passes a TLS 1.2 key exchange with no group | reproduced: `s_client` restricted to the ML-KEM groups completed on `DHE-RSA-AES256-GCM-SHA384` against a TLS 1.2 server | D6: minimum TLS 1.3, the list, and an assertion inside the handshake step; parse-time refusals; acceptance 4 and PR 3's rows |
+| 2806-2: `EstablishTransport` vs `EstablishSession`; "one shared place" is three lambdas | `tds_connection.cpp:232, 501, 827` | D2 / D2a: one name and signature, called from each lambda, the integrated order kept |
+| 2806-3: R5 in scope, D8 against | spec | R5 reworded to D8; D7 says `pq` is the SQL session's |
+| 2806-4: the strict lane does not work as "another DSN" | grep: 23 / 14 files as reported; 16 (the review said 42) build from `MSSQL_TEST_HOST` / `MSSQL_TEST_URI` | § The strict lane; acceptance 6 |
+| 2806-5: `optional` contradicts itself and is not the drivers' | `tds_protocol.cpp:135` | D1: `Off`, the spelling dropped, `DecideEncryption` in full; open question 6 |
+| 2806-6: 2022 in acceptance against a lane that cannot do it; E2's timing | `ci.yml:1009, 1130` | the lane is 2025 by digest; acceptance 1; E2 before PR 1 with named instruments |
+| 2806-7: a default "with a fallback" against the no-fallback rule | spec | open question 1 |
+| 2806-8: "2022 on Linux cannot allow TLS 1.3" overclaimed | the measurement shows only `mssql-conf`'s refusal | the matrix cell is [measure: E2] |
+| 2806-9: no wording for the certificate refusal | E1's record | two failure messages, both in PR 1's table |
+| 2806-10: PR 2 bundles four things; docs and `DATAMODEL.md` late | spec | the plan is PRs 1 to 5; D7 split; the `CLAUDE_*.md` rows named |
+| 2806-11: ALPN refusal decided on 2025 alone | E1's record | D2 step 2: another protocol refused, a missing selection left to MS-TDS's text and E2 / E4 |
+| 2806-12: `EncryptMode` on `TlsOptions` against the layering claim | spec | `ConnectionSecurity` on the connection; `TlsOptions` keeps what the TLS layer acts on |
+| 2805-1: `SSL_get0_group_name` is OpenSSL 3.2's; two lanes build on 3.0 | `ubuntu:24.04`'s `ssl.h` has no such function; the fallback compiled there and gave `x25519` | `NegotiatedGroupName` with the 3.0 fallback; the test's ML-KEM assertion only from 3.5 |
+| 2805-2: D1 / D2 against D2a | spec | as 2806-2 |

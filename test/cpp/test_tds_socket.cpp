@@ -669,7 +669,12 @@ void TestEnableTls(const ServerIdentity &identity) {
 		const std::string group = pair.socket.GetTlsKeyExchangeGroup();
 		Note("key exchange group, " + label, group);
 		if (shape.version == TLS1_3_VERSION) {
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
 			Check(group == "X25519MLKEM768", "TLS 1.3 agrees on X25519MLKEM768 by default");
+#else
+			// An OpenSSL before 3.5 (a distribution's, never the pinned one) has no ML-KEM.
+			Check(!group.empty(), "TLS 1.3 agrees on a group");
+#endif
 		} else {
 			Check(!group.empty() && group.find("MLKEM") == std::string::npos, "TLS 1.2 agrees on a classical group");
 		}
