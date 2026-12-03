@@ -67,9 +67,19 @@ void SetSideBySideRunner(SideBySideRunner runner) {
 	side_by_side.store(runner);
 }
 
+static thread_local bool serial_side_by_side = false;
+
+SerialSideBySide::SerialSideBySide(bool serial) : previous_(serial_side_by_side) {
+	serial_side_by_side = previous_ || serial;
+}
+
+SerialSideBySide::~SerialSideBySide() {
+	serial_side_by_side = previous_;
+}
+
 void RunSideBySide(std::vector<std::function<void()>> &jobs) {
 	const SideBySideRunner runner = side_by_side.load();
-	if (runner && jobs.size() > 1) {
+	if (runner && jobs.size() > 1 && !serial_side_by_side) {
 		runner(jobs);
 		return;
 	}

@@ -147,6 +147,20 @@ void RunSideBySide(std::vector<std::function<void()>> &jobs);
 typedef void (*SideBySideRunner)(std::vector<std::function<void()>> &jobs);
 void SetSideBySideRunner(SideBySideRunner runner);
 
+//! While one lives with `serial`, RunSideBySide on this thread runs its jobs one after another, whatever the runner: a
+//! call whose max_threads is 1 reads its metadata so too, as it reads its blobs (the review of #719: under threads 16
+//! its columnstore metadata's tables and extent windows still went to the pool). Nested scopes keep the outer one's.
+class SerialSideBySide {
+public:
+	explicit SerialSideBySide(bool serial);
+	~SerialSideBySide();
+	SerialSideBySide(const SerialSideBySide &) = delete;
+	SerialSideBySide &operator=(const SerialSideBySide &) = delete;
+
+private:
+	bool previous_;
+};
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

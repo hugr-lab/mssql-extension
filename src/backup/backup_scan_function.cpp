@@ -692,7 +692,9 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	const BootstrapTables &tables = *data.catalog->tables;
 	const std::string name = data.schema + "." + data.table;
 	try {
-		// Read once an opened backup, and kept (spec 088 task 7b; its memory reserved with DuckDB).
+		// Read once an opened backup, and kept (spec 088 task 7b; its memory reserved with DuckDB); one read after
+		// another under max_threads := 1, as its blobs are.
+		SerialSideBySide serial(data.max_threads == 1);
 		const auto metadata = StatementColumnstore(context, data.catalog->opened);
 		global.columnstore_index.reset(
 			new columnstore::ColumnstoreIndex(metadata->IndexOf(tables, data.entry->object_id, name)));

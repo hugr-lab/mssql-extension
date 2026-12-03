@@ -188,7 +188,8 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
     state's rows (acceptance 8).
   - **A REBUILD replaces the rowsets, and 085 reports nothing for it** (no schema change: a rebuild keeps a
     rowstore's rows). Every key of the rebuilt partitions changes, so this spec reports a CCI whose columnstore
-    rowset was replaced as a `table_reload` of the partition (acceptance 8).
+    rowset was replaced as a `table_reload` (acceptance 8): naming the partition when it kept its number, of the
+    whole table when a MERGE / SPLIT renumbered it in the same window (task 9's REBUILD event).
 
   Reason for the keys:
   R§5's "(rowgroup, tuple), only within a rowgroup — the tuple mover renumbers; handle per rowgroup",
@@ -397,7 +398,9 @@ Acceptance:
 7. A CCI table of an attached backup reads through `FROM bk.<schema>.<table>`, and its rows equal those of
    `mssql_backup_scan`.
 8. `mssql_backup_schema_changes` reports `table_reload` for a CCI partition whose columnstore rowset a REBUILD
-   replaced, and `table_truncated` for a TRUNCATE (E11's steps); 089's tests apply them before the rows.
+   replaced, and `table_truncated` for a TRUNCATE (E11's steps); 089's tests apply them before the rows. **Done
+   (2026-12-02, task 9's REBUILD event)**: a REBUILD whose partition kept its number names it; one renumbered in the
+   same window (a MERGE / SPLIT, another scheme) is a reload of the whole table. 089's half is 089's.
 
 ## Tasks
 
@@ -606,23 +609,27 @@ Costs follow E5§7, without its NCCI share.
      - **The metadata's memory is reserved before it is read.** The bound comes from the three tables' IAM chains:
        rows at the record's least size, their pages, a window of at most 32 extents. Then it is held at its size.
        Measured on the columnstore fixture: 1.9 MB bound, 0.44 MB in use while read, 39 KB kept.
-     - **Threads.** With DuckDB's threads, or the call's `max_threads`, at 1, everything is read one after another
-       on the calling thread. With `max_threads` given, at most that many blobs (clamped to the threads) at once.
-       Otherwise a task a read: the ASYNC pool's threads bound reads that wait on the source, not the CPU, so the
-       measurements below stand.
+     - **Threads.** With DuckDB's threads at 1, everything is read one after another on the calling thread. With the
+       call's `max_threads` at 1, its blobs and its columnstore metadata are (`SerialSideBySide`, review of #719: the
+       metadata went to the pool all the same); the backup's open, shared by every statement through the opened-file
+       cache, follows DuckDB's threads. With `max_threads` given, at most that many blobs (clamped to the threads) at
+       once. Otherwise a task a read: the ASYNC pool's threads bound reads that wait on the source, not the CPU.
      - **Errors.** A zero-copied page of the metadata, like a pending one, is not kept with the entry.
 
-   Measured, a CCI of 10M rows (`SELECT count(*), sum(…)` of one column), 16 threads, main against this, medians of 3;
-   20 / 100 ms each way through spec 097's latency lab:
+   Measured, a CCI of 10M rows (`SELECT count(*), sum(…)` of one column), 16 threads, main (before 7b) against this,
+   interleaved, medians of 3; 20 / 100 ms each way through spec 097's latency lab. Taken again after the review's
+   follow-up (reservations first, `max_threads`), with main merged (2026-12-03):
 
    | form | local | 20 ms | 100 ms |
    |---|---|---|---|
-   | plain | 0.039 / 0.044 s | 0.88 / 0.83 s | 2.50 / 1.81 s |
-   | MS_XPRESS | 0.399 / **0.082 s** | 1.50 / **0.86 s** | 4.55 / **2.30 s** |
-   | encrypted | 0.117 / **0.053 s** | 1.38 / **0.95 s** | 3.91 / **2.08 s** |
-   | encrypted + MS_XPRESS | 0.407 / **0.087 s** | 1.21 / **0.67 s** | 3.24 / **1.62 s** |
+   | plain | 0.041 / 0.051 s | 0.88 / 0.91 s | 2.63 / **1.92 s** |
+   | MS_XPRESS | 0.438 / **0.095 s** | 1.53 / **0.87 s** | 4.56 / **2.34 s** |
+   | encrypted | 0.164 / **0.067 s** | 1.36 / **1.00 s** | 3.90 / **2.11 s** |
+   | encrypted + MS_XPRESS | 0.453 / **0.109 s** | 1.25 / **0.72 s** | 3.33 / **1.64 s** |
 
-   The same rows either way. A plain backup's rowgroup was read through its file already: locally the same.
+   The same rows either way. A plain backup's rowgroup was read through its file already: locally it pays about 10 ms
+   for the reads side by side and their reservations (0.039 / 0.044 s before the follow-up). The first run, before the
+   follow-up: local 0.399 / 0.082, 0.117 / 0.053, 0.407 / 0.087 s; 100 ms 4.55 / 2.30, 3.91 / 2.08, 3.24 / 1.62 s.
 
    Left of the plan below: a segment's windows and ARCHIVE frame index, a global dictionary decoded once a statement
    and shared, and C of #705's review (a reader's blobs held between calls).
@@ -685,6 +692,37 @@ Costs follow E5§7, without its NCCI share.
 
    Left for the build, not the spike: the REBUILD event (acceptance 8), and a 2017 fixture for a torn copy
    (D6).
+
+   The REBUILD event, built (2026-12-02; the review of #717 the same day): `CompareCatalogs` reports a `table_reload`
+   for a clustered columnstore whose rows moved to rowsets of their own (`Rebuilt`, `backup_schema_changes.cpp`), read
+   from the rowsets: the partitions whose row-holding rowset left for no table (`left`, the older state's numbers) and
+   those whose row-holding rowset came from no table (`arrived`, the newer state's); a delta store of unknown rows, or
+   rowgroups not described, count as rows.
+   - Both, the same numbers (a REBUILD keeps them): a reload with `partitions` = those numbers, the newer state's.
+   - Both, other numbers -- a REBUILD in the window of a MERGE or SPLIT that renumbered its partition, the index made
+     anew on another scheme or unpartitioned, a switch out beside a switch in --: a reload of the whole table,
+     `partitions` NULL (the review: such a REBUILD was missed; the safe side).
+   - Only one, or neither, is no event: a rowset gone with no rows put in its place (a switch out to a table since
+     dropped, a MERGE or SPLIT of empty partitions), rows in a new rowset where none left (a switch in from a table
+     since created, rows loaded into a partition a SPLIT made); a REORGANIZE (the same rowset); a rowstore's REBUILD.
+     A switch out to a table since dropped and rows loaded into the same partition (a rotating window) reads as a
+     rebuild of it, which is what it needs.
+   - A table made a columnstore, or no longer one, rows or none, is a reload of the whole table (`ShapeChanged`; the
+     review: an empty one made an empty heap had no event, and the change listing refused it).
+   - **The contract**: a reload's `partitions` is advisory. The row changes (`IsReload`) read any reload's newer
+     state whole -- a columnstore made a heap lists every row of the heap inserted, where its older state's columnstore
+     was refused; a reload with `partitions` tells an importer that keys rows by rowset which partitions' keys changed.
+     `partitions` is NULL for every event that names none (the function's form of an empty list).
+   - No internal-table event: a columnstore's delta stores and delete bitmap are rowsets of the table itself (2022 and
+     2025 measured on the fixture, the same events on both).
+
+   Fixture `columnstore_rebuild` (2022, committed under test/data/backup/columnstore; run by default from 2022 on and
+   compared with its RESTORE in the oracle lane as `columnstore_rebuild_over`): a REBUILD of a partition and of a
+   table, a slide with a REBUILD of a renumbered partition, a heap made a columnstore and the reverse, an empty one
+   made a heap, a TRUNCATE, and the controls (a sliding window, a REORGANIZE, a rowstore's REBUILD);
+   `mssql_backup_columnstore_rebuild.test`. Synthetic cases in `test_backup_schema_changes` (a rotating window, a
+   sliding window with a switch in, another scheme, two partitions, a switch in beside a REBUILD, an unknown delta
+   store).
 10. Docs (README, `DATAMODEL.md` columnstore layer, CLAUDE.md, CHANGELOG) — 1 d
 
 **Total ≈ 34 days, 6–8 weeks** (E5§7: ≈ 34 days, 5–8 weeks; plus E11's remainder, minus the NCCI work). R§8

@@ -1,6 +1,6 @@
 # Spec 089: what an incremental importer needs from the reader
 
-Status: **draft**, 2026-11-05. Not started. Depends on spec 085; uses 086–088 where a table needs
+Status: **draft**, 2026-11-05. Not started. **Revised by DQ-52** (2026-12-03, [files-as-base.md](../090-backup-tail-recovery/files-as-base.md)): the lake-mode reader (PR 1 tasks 1–7, needs 3–4 and 6–10 in their lake form) is no longer the import's path; the chain check stays with a rule for log backups, the export is re-cut over versions, task 9's lane becomes 090's chain mode's. Depends on spec 085; uses 086–088 where a table needs
 them. Series overview: `../README.md`. Markers and source abbreviations as in 085 (DuckLake as
 `DL/`, DuckDB as `DD/`); the owner's decisions as DQ-nn
 ([decisions.md](../085-backup-reader-core/decisions.md)).

@@ -93,6 +93,7 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x04, "LCX_INDEX_INTERIOR"},
 	{0x05, "LCX_TEXT_MIX"},
 	{0x06, "LCX_TEXT_TREE"},
+	{0x07, "LCX_DIAGNOSTICS"},	// met on 2025 (bulk_logged: fn_dump_dblog names it)
 	{0x08, "LCX_GAM"},
 	{0x09, "LCX_SGAM"},	 // met on 2022 (fixture tail_window)
 	{0x0a, "LCX_IAM"},
@@ -101,8 +102,10 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x11, "LCX_FILE_HEADER"},
 	{0x12, "LCX_SCHEMA_VERSION"},
 	{0x13, "LCX_MARK_AS_GHOST"},
+	{0x14, "LCX_BOOT_PAGE"},  // met on 2025 (bulk_logged: fn_dump_dblog names it)
 	{0x17, "LCX_BOOT_PAGE_CKPT"},
 	{0x18, "LCX_DIFF_MAP"},
+	{0x19, "LCX_ML_MAP"},				// met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
 	{0x1d, "LCX_BULK_OPERATION_PAGE"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
 };
 

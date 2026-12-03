@@ -102,6 +102,7 @@ struct BackupSetHeader {
 
 	// SSET.
 	uint32_t sset_attributes = 0;
+	// From the SSET attributes and the streams first, then the trailer SCIN's type letter (ReadTrailer).
 	BackupKind kind = BackupKind::Full;
 	bool is_copy_only = false;
 	uint16_t position = 0;

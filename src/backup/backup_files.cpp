@@ -53,19 +53,29 @@ class BoundScopes {
 public:
 	explicit BoundScopes(const std::vector<const FileBinding *> &bindings) {
 		scopes_.reserve(bindings.size());
-		for (const FileBinding *b : bindings) {
-			scopes_.emplace_back(new BindFiles(*b));
+		try {
+			for (const FileBinding *b : bindings) {
+				std::unique_ptr<BindFiles> scope(new BindFiles(*b));
+				scopes_.push_back(std::move(scope));  // reserved: no throw
+			}
+		} catch (...) {
+			Unwind();  // a bad_alloc part way: those made ended innermost first, as the destructor ends them
+			throw;
 		}
 	}
 	~BoundScopes() {
-		while (!scopes_.empty()) {
-			scopes_.pop_back();
-		}
+		Unwind();
 	}
 	BoundScopes(const BoundScopes &) = delete;
 	BoundScopes &operator=(const BoundScopes &) = delete;
 
 private:
+	void Unwind() {
+		while (!scopes_.empty()) {
+			scopes_.pop_back();
+		}
+	}
+
 	std::vector<std::unique_ptr<BindFiles>> scopes_;
 };
 

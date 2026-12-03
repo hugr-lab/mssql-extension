@@ -509,7 +509,7 @@ Common named parameters of every function, and ATTACH options of the same names:
 | column | type | source |
 |---|---|---|
 | `position` | `INTEGER` | SSET data set number |
-| `backup_type` | `VARCHAR` | `'full'` / `'differential'` / `'log'`: SSET attribute 0x8 differential (E1§3); a full and a log backup both carry 0x4 (task 3), and a log backup is the one with no MSDA block (X§3) |
+| `backup_type` | `VARCHAR` | `'full'` / `'differential'` / `'log'`: the trailer SCIN's type letter at +87 (msdb `backupset.type`: `D` / `F` / `P` full, `I` / `G` / `Q` differential, `L` log; E25: a log backup whose log holds bulk-logged changes carries their extents as an MSDA block). An unknown letter leaves the streams' answer: SSET attribute 0x8 differential (E1§3); a full and a log backup both carry 0x4 (task 3), and a log backup is the one with no MSDA block (X§3) |
 | `is_copy_only` | `BOOLEAN` | SSET attribute 0x2 (E2: 0x6 = copy-only full, over 37 files) |
 | `backup_set_guid` | `UUID` | SSET +100 (E1§3) |
 | `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` | `DECIMAL(25,0)` | trailer SCIN (MSLS / MQCI) +32 / +42 / +52 / +62, 10 bytes each (E1§3) |
@@ -734,13 +734,13 @@ names SCIN's fields; it describes the record as it was before backup compression
 | offset | field | evidence |
 |---|---|---|
 | +0 / +4 | tag `SCIN`, u32 record length | pinned |
-| +8 | u32 Flags: 16 HasBackupChecksums, 1024 IsCopyOnly, 2048 seen on the differential, 512 on every backup | pinned (4 values); bits from the boolean columns |
+| +8 | u32 Flags: 1 HasBulkLoggedData, 16 HasBackupChecksums, 1024 IsCopyOnly, 2048 seen on the differential, 512 on every backup | pinned (5 values: 529 / 1553 a log backup with bulk-logged data, `bulk_logged`); bits from the boolean columns |
 | +12 / +16 / +20 | u32 data file count, log file count, "next id" | `tape.bt`; 1 / 2 / 3 data files on E2 / its fg2 set |
 | +24 | u32 server version: major << 24, minor << 16, build (17.0.4075) | `tape.bt`; HEADERONLY's SoftwareVersion* (one server) |
 | +28 | u32 processor architecture (9 = AMD64) | `tape.bt` |
 | +32 / +42 / +52 / +62 | FirstLSN, LastLSN, CheckpointLSN, DatabaseBackupLSN (10-byte LSNs: u32 VLF, u32 block, u16 slot) | pinned |
 | +72 / +77 / +82 | DatabaseCreationDate, BackupStartDate, BackupFinishDate (MTF dates) | pinned |
-| +87 | u8 backup type: `D` full, `I` differential, `L` log (msdb `backupset.type`) | `tape.bt`; every sample |
+| +87 | u8 backup type, msdb `backupset.type`'s letter: `D` full, `I` differential, `L` log (`F` / `G` file and `P` / `Q` partial as msdb documents them, not met) | pinned: E25 (2022), `bulk_logged` (every version the oracle lane runs); `backup_type` reads it |
 | +88 / +89 / +90 | u8 SortOrder, sort-order status, code page | +88 pinned against SortOrder (E15) |
 | +91 | u8 CompatibilityLevel | pinned (E15: 120 … 170) |
 | +92 | u16 database id | `tape.bt`; 5 / 11 / 20 / 25 / 26 |

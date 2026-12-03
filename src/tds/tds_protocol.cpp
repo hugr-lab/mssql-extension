@@ -719,6 +719,13 @@ static uint32_t ReadU32LE(const uint8_t *p) {
 		   (static_cast<uint32_t>(p[3]) << 24);
 }
 
+//! Whether `n` bytes from `p` lie before `limit` (`p` at most `limit`): the bytes left compared with the length, never
+//! `p + n` formed -- a pointer past the buffer's end (plus one) is undefined behaviour even when only compared, and
+//! `n` is the server's claim (#646).
+static bool Fits(const uint8_t *p, const uint8_t *limit, size_t n) {
+	return static_cast<size_t>(limit - p) >= n;
+}
+
 //! What reading one token of a LOGIN response decided.
 enum class LoginTokenStep : uint8_t {
 	//! Read or skipped: go on with the next token.
@@ -740,12 +747,12 @@ struct TdsProtocol::LoginTokens {
 	//! A token's USHORT length with its whole body in the stream, `ptr` at the body; false when the
 	//! stream ends in either.
 	bool ReadBody(uint16_t &len) {
-		if (ptr + 2 > end) {
+		if (!Fits(ptr, end, 2)) {
 			return false;
 		}
 		len = ReadU16LE(ptr);
 		ptr += 2;
-		return ptr + len <= end;
+		return Fits(ptr, end, len);
 	}
 
 	LoginTokenStep ReadToken(uint8_t token_type);
@@ -792,7 +799,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadLoginAck() {
 		// that follow the LOGINACK (issue #183; same class as the ERROR
 		// msg_len clamp below).
 		uint8_t name_len = *ptr++;
-		if (ptr + static_cast<size_t>(name_len) * 2 <= loginack_end) {
+		if (Fits(ptr, loginack_end, static_cast<size_t>(name_len) * 2)) {
 			response.server_name = ReadUTF16LE(ptr, name_len);
 		}
 	}
@@ -828,7 +835,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadError() {
 	uint16_t msg_len = ReadU16LE(ptr);
 	ptr += 2;
 
-	if (ptr + static_cast<size_t>(msg_len) * 2 <= token_end) {
+	if (Fits(ptr, token_end, static_cast<size_t>(msg_len) * 2)) {
 		response.error_message = ReadUTF16LE(ptr, msg_len);
 	}
 
@@ -844,7 +851,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadDone() {
 	// (regular SQL Server sends LOGINACK first), fatal on Synapse
 	// Serverless, which runs internal procs during login and fronts the
 	// LOGINACK with a run of DONEINPROC tokens (issues #88, #164).
-	if (ptr + 12 > end) {
+	if (!Fits(ptr, end, 12)) {
 		return LoginTokenStep::STOP;
 	}
 	ptr += 12;
@@ -922,7 +929,7 @@ void TdsProtocol::LoginTokens::ApplyRouting(const uint8_t *env_data, uint16_t le
 	const uint8_t *routing_ptr = env_data + 1;
 	const uint8_t *routing_end = env_data + len;
 
-	if (routing_ptr + 2 > routing_end) {
+	if (!Fits(routing_ptr, routing_end, 2)) {
 		MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: truncated at value_len");
 		return;
 	}
@@ -931,7 +938,7 @@ void TdsProtocol::LoginTokens::ApplyRouting(const uint8_t *env_data, uint16_t le
 	routing_ptr += 2;
 	MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: value_len=%d", value_len);
 
-	if (routing_ptr + 1 > routing_end) {
+	if (!Fits(routing_ptr, routing_end, 1)) {
 		MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: truncated at protocol");
 		return;
 	}
@@ -942,7 +949,7 @@ void TdsProtocol::LoginTokens::ApplyRouting(const uint8_t *env_data, uint16_t le
 		return;
 	}
 
-	if (routing_ptr + 2 > routing_end) {
+	if (!Fits(routing_ptr, routing_end, 2)) {
 		MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: truncated at port");
 		return;
 	}
@@ -950,7 +957,7 @@ void TdsProtocol::LoginTokens::ApplyRouting(const uint8_t *env_data, uint16_t le
 	routing_ptr += 2;
 	MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: port=%d", response.routed_port);
 
-	if (routing_ptr + 2 > routing_end) {
+	if (!Fits(routing_ptr, routing_end, 2)) {
 		MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: truncated at server_len");
 		return;
 	}
@@ -958,7 +965,7 @@ void TdsProtocol::LoginTokens::ApplyRouting(const uint8_t *env_data, uint16_t le
 	routing_ptr += 2;
 	MSSQL_PROTO_DEBUG_LOG(2, "ROUTING: server_len_chars=%d", server_len_chars);
 
-	if (routing_ptr + server_len_chars * 2 <= routing_end && server_len_chars > 0) {
+	if (server_len_chars > 0 && Fits(routing_ptr, routing_end, static_cast<size_t>(server_len_chars) * 2)) {
 		response.routed_server = ReadUTF16LE(routing_ptr, server_len_chars);
 		response.has_routing = true;
 		MSSQL_PROTO_DEBUG_LOG(1, "ROUTING: parsed server=%s:%d", response.routed_server.c_str(), response.routed_port);
@@ -984,7 +991,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadFedAuthInfo() {
 	//   CountOfInfoIDs (4 bytes, DWORD, LE)
 	//   InfoIDs[]: FedAuthInfoID (1 byte) + DataLength (4 bytes) + DataOffset (4 bytes)
 	//   Data: UTF-16LE strings at offsets specified in InfoIDs
-	if (ptr + 4 > end) {
+	if (!Fits(ptr, end, 4)) {
 		return LoginTokenStep::STOP;
 	}
 
@@ -992,7 +999,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadFedAuthInfo() {
 	ptr += 4;
 	MSSQL_PROTO_DEBUG_LOG(1, "FEDAUTHINFO: token_len=%u", token_len);
 
-	if (ptr + token_len > end || token_len < 4) {
+	if (!Fits(ptr, end, token_len) || token_len < 4) {
 		return LoginTokenStep::STOP;
 	}
 
@@ -1005,7 +1012,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadFedAuthInfo() {
 	MSSQL_PROTO_DEBUG_LOG(2, "FEDAUTHINFO: count=%u", count);
 
 	// Read InfoID entries
-	for (uint32_t i = 0; i < count && info_ptr + 9 <= token_end; i++) {
+	for (uint32_t i = 0; i < count && Fits(info_ptr, token_end, 9); i++) {
 		ApplyFedAuthOption(token_start, token_len, info_ptr);
 		info_ptr += 9;
 	}
@@ -1049,12 +1056,12 @@ void TdsProtocol::LoginTokens::ApplyFedAuthOption(const uint8_t *token_start, ui
 LoginTokenStep TdsProtocol::LoginTokens::ReadSspi() {
 	// SSPI token (0xED) -- Integrated Auth continuation, Spec 042
 	// [MS-TDS] 2.2.7.21: TokenType(1) + USHORT length(2) + Data(variable)
-	if (ptr + 2 > end) {
+	if (!Fits(ptr, end, 2)) {
 		return LoginTokenStep::STOP;
 	}
 	uint16_t blob_len = ReadU16LE(ptr);
 	ptr += 2;
-	if (ptr + blob_len > end) {
+	if (!Fits(ptr, end, blob_len)) {
 		MSSQL_PROTO_DEBUG_LOG(1, "SSPI token truncated: claim=%u, available=%zu", blob_len,
 							  static_cast<size_t>(end - ptr));
 		return LoginTokenStep::STOP;
@@ -1092,7 +1099,7 @@ LoginTokenStep TdsProtocol::LoginTokens::ReadFeatureExtAck() {
 
 //! One feature's acknowledgement, `ptr` at its length; false when the stream ends inside it.
 bool TdsProtocol::LoginTokens::ReadFeatureAck(uint8_t feature_id) {
-	if (ptr + 4 > end) {
+	if (!Fits(ptr, end, 4)) {
 		MSSQL_PROTO_DEBUG_LOG(1, "FEATUREEXTACK truncated in length of feature 0x%02X", feature_id);
 		return false;
 	}
@@ -1117,16 +1124,18 @@ bool TdsProtocol::LoginTokens::ReadFeatureAck(uint8_t feature_id) {
 }
 
 LoginTokenStep TdsProtocol::LoginTokens::SkipUnknown() {
-	// Unknown token - try to skip by reading length if available
-	// Most tokens have 2-byte length after token type
-	if (ptr + 2 > end) {
+	// An unknown token, skipped by the USHORT length most tokens carry. One whose length runs past the end is a
+	// malformed stream: stop there, as a truncated known token does -- reading its body as tokens could apply a
+	// LOGINACK or an ENVCHANGE it holds (#646).
+	if (!Fits(ptr, end, 2)) {
 		return LoginTokenStep::STOP;
 	}
 	uint16_t len = ReadU16LE(ptr);
 	ptr += 2;
-	if (len > 0 && ptr + len <= end) {
-		ptr += len;
+	if (!Fits(ptr, end, len)) {
+		return LoginTokenStep::STOP;
 	}
+	ptr += len;
 	return LoginTokenStep::NEXT;
 }
 
@@ -1488,7 +1497,7 @@ bool TdsProtocol::ParseDoneForAttentionAck(const std::vector<uint8_t> &data) {
 			token == static_cast<uint8_t>(TokenType::DONEINPROC)) {
 			// Status(2) + CurCmd(2) + DoneRowCount(8): 12 bytes in TDS 7.2+
 			// (same layout note as ParseLoginResponse).
-			if (ptr + 12 <= end) {
+			if (Fits(ptr, end, 12)) {
 				// Status (2 bytes, LE)
 				uint16_t status = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 				if (status & static_cast<uint16_t>(DoneStatus::DONE_ATTN)) {
@@ -1500,10 +1509,10 @@ bool TdsProtocol::ParseDoneForAttentionAck(const std::vector<uint8_t> &data) {
 			}
 		} else {
 			// Skip other tokens
-			if (ptr + 2 <= end) {
+			if (Fits(ptr, end, 2)) {
 				uint16_t len = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 				ptr += 2;
-				if (ptr + len <= end) {
+				if (Fits(ptr, end, len)) {
 					ptr += len;
 				} else {
 					break;
@@ -1534,7 +1543,7 @@ bool TdsProtocol::IsSuccessResponse(const std::vector<uint8_t> &data) {
 
 		if (token == static_cast<uint8_t>(TokenType::DONE) || token == static_cast<uint8_t>(TokenType::DONEPROC) ||
 			token == static_cast<uint8_t>(TokenType::DONEINPROC)) {
-			if (ptr + 2 <= end) {
+			if (Fits(ptr, end, 2)) {
 				uint16_t status = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 				if (status & static_cast<uint16_t>(DoneStatus::DONE_ERROR)) {
 					return false;
@@ -1544,10 +1553,10 @@ bool TdsProtocol::IsSuccessResponse(const std::vector<uint8_t> &data) {
 		}
 
 		// Skip other tokens
-		if (ptr + 2 <= end) {
+		if (Fits(ptr, end, 2)) {
 			uint16_t len = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 			ptr += 2;
-			if (ptr + len <= end) {
+			if (Fits(ptr, end, len)) {
 				ptr += len;
 			} else {
 				break;
@@ -1568,13 +1577,13 @@ std::string TdsProtocol::ExtractErrorMessage(const std::vector<uint8_t> &data) {
 		uint8_t token = *ptr++;
 
 		if (token == static_cast<uint8_t>(TokenType::ERROR_TOKEN)) {
-			if (ptr + 2 > end)
+			if (!Fits(ptr, end, 2))
 				break;
 
 			uint16_t len = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 			ptr += 2;
 
-			if (ptr + len > end || len < 10)
+			if (!Fits(ptr, end, len) || len < 10)
 				break;
 
 			// Skip error number (4), state (1), class (1)
@@ -1584,17 +1593,17 @@ std::string TdsProtocol::ExtractErrorMessage(const std::vector<uint8_t> &data) {
 			uint16_t msg_len = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 			ptr += 2;
 
-			if (ptr + msg_len * 2 <= end) {
+			if (Fits(ptr, end, static_cast<size_t>(msg_len) * 2)) {
 				return ReadUTF16LE(ptr, msg_len);
 			}
 			break;
 		}
 
 		// Skip other tokens
-		if (ptr + 2 <= end) {
+		if (Fits(ptr, end, 2)) {
 			uint16_t len = ptr[0] | (static_cast<uint16_t>(ptr[1]) << 8);
 			ptr += 2;
-			if (ptr + len <= end) {
+			if (Fits(ptr, end, len)) {
 				ptr += len;
 			} else {
 				break;
