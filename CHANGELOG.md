@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SELECT DISTINCT` of a window function ordered by it failed when pushed whole** (#710): `SELECT DISTINCT dense_rank() OVER (ORDER BY v) AS c0 … ORDER BY 1` sent the window function again as its `ORDER BY` key, which SQL Server refuses for a select-list item under `DISTINCT` (145). A window function's key under `DISTINCT` is now written as its result column's alias. Found by #633's property tests.
 - **`datetime2(7)` read as `TIMESTAMP_NS` lost all of 1677-09-21 (#654).** The lower edge of `TIMESTAMP_NS` was checked by whole days, so every value of that day was NULL, though its time from 00:12:43.145224194 on fits; the upper edge was cut to the tick. Both edges are now cut to the tick, over a connection, in a backup, inside a `sql_variant` and in a backup's `datetime2(7)` partition boundary, which refused both edge days whole (`codec::DayTicksToFinite`, the one check of all four).
 - **Three wrong answers found by #633's property tests (#653).**
   - A `char(n)` column under a UTF-8 collation read padded (`'b    '`) in any chunk where every row held one value -- after an `UPDATE` of every row, or a table of one value: the constant path decoded the chunk's one value without the trim the chunk's decode applies.
