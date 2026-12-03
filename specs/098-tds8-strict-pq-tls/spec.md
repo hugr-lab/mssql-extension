@@ -60,7 +60,12 @@ Three findings carry the spec:
    3.5 under it, SQL Server 2025 chose `X25519MLKEM768` with no SQL Server setting.
 3. **A strict connection needs a certificate configured on the server.** With the self-generated one the
    server closes the connection (errorlog 17821). On 2022 on Linux a configured self-signed certificate was
-   refused the same way; what it wants is E2's.
+   refused the same way, and so was a CA-signed one in four more variants (E2): 2022 on Linux took no
+   strict connection at all.
+
+E2 (`measured/E2-strict.md`) then made a whole strict login by hand against 2025: PRELOGIN is answered
+`ENCRYPT_NOT_SUP` whatever the client sends, the LOGINACK says `0x08000000`, and a server with Force Strict
+Encryption on closes every TDS 7.4 client at its PRELOGIN.
 
 So TDS 8.0 is the whole distance between the extension and a post-quantum key exchange: R1 is the work,
 and the rest of the spec is policy and reporting around it.
@@ -74,7 +79,7 @@ and stays TDS 7.4. What a version can reach beyond it:
 |---|---|---|---|
 | 2017 | TLS 1.2 [measured] | never: the server has no TDS 8.0 and answers a ClientHello with silence [measured] | never |
 | 2019 | TLS 1.2 [measured] | never, the same [measured] | never |
-| 2022 | TLS 1.2 [measured] | yes [doc]; on Linux refused so far for its certificate [measured], E2 | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]. On Linux [measure: E2]: no strict handshake has completed there, so its TLS version under strict is unknown. (`mssql-conf` on 2022 rejects `network.tlsprotocols 1.3` [measured], but 2025 reached TLS 1.3 TLS-first with that setting unset, so the setting is not shown to decide it.) |
+| 2022 | TLS 1.2 [measured] | yes [doc]; on Linux **not reached**: refused with 17821 in five certificate and configuration variants [measured: E2]. Windows [measure] | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]. On Linux unknown: no strict handshake completed there in E2, so its TLS version under strict is not measured. (`mssql-conf` on 2022 rejects `network.tlsprotocols 1.3` [measured], but 2025 reached TLS 1.3 TLS-first with that setting unset, so the setting is not shown to decide it.) |
 | 2025 | TLS 1.2 [measured] | TLS 1.3 [measured, transport only] | yes, as soon as the server's TLS library has ML-KEM [measured with OpenSSL 3.5] |
 | Azure SQL Database, Managed Instance, Fabric | [measure: E4] | [doc] yes; [measure: E4] | [measure: E4] |
 
@@ -97,6 +102,10 @@ Two rules follow for the client:
     needs a certificate configured for it (`network.tlscert` / `network.tlskey` on Linux, a certificate in
     the computer's store on Windows; its errorlog says 17821)".
   - Any other handshake failure keeps OpenSSL's reason, as today.
+
+  And one for today's client, in PR 1 as well: a TDS 7.4 connection to a server with Force Strict
+  Encryption on ends as "Failed to receive PRELOGIN response: Connection closed by server" [measured: E2].
+  A close in answer to the first PRELOGIN gains the hint "the server may accept only `Encrypt=Strict`".
 
   Both shapes are rows of the in-process server's table in PR 1.
 
@@ -151,7 +160,7 @@ row (PR 0b changes no behaviour):
 | Mandatory | `ENCRYPT_ON` | `ENCRYPT_ON`, `ENCRYPT_REQ` | StartTls |
 | Mandatory | | `ENCRYPT_OFF` | Refuse: "TLS requested but server declined encryption (ENCRYPT_OFF)" |
 | Mandatory | | `ENCRYPT_NOT_SUP` | Refuse: "TLS requested but server does not support encryption (ENCRYPT_NOT_SUP)" |
-| Strict | [measure: E2] | any | Proceed: TLS is already on; the answer is logged and not acted on [spec] |
+| Strict | `ENCRYPT_ON` | any | Proceed: TLS is already on; the answer is logged and not acted on. 2025 answers `ENCRYPT_NOT_SUP` whatever is sent [measured: E2], which Mandatory's rows would refuse: strict must not pass through them |
 
 The secret's `use_encrypt` (BOOLEAN) stays and a secret parameter `encrypt` (VARCHAR) is added beside it;
 giving both with contradicting values is an error. The URI's `encrypt` takes the same spellings.
@@ -169,15 +178,21 @@ E1 shows that strict alone buys no post-quantum key exchange on today's servers.
    so this is `WrapSocket` + `Handshake` with no `SetBioCallbacks`. SQL Server 2025 selects `tds/8.0`
    when offered, completes the handshake when no ALPN is offered and refuses another protocol
    [measured]. The extension always offers it. A server that selects another protocol is refused, by
-   name, unconditionally. A server that completes the handshake and selects none: [measure: E2 / E4] and
-   [spec: the MS-TDS section to be cited in PR 1]. ALPN was measured on 2025 only; 2022 completed no strict
-   handshake and Azure's gateways are E4, so the rule is not fixed here. If MS-TDS requires the server to
+   name, unconditionally. A server that completes the handshake and selects none: [measure: E4] and
+   [spec: the MS-TDS section to be cited in PR 1]. ALPN is measured on 2025 only (E1, E2: selected when
+   offered); 2022 on Linux completed no strict handshake and Azure's gateways are E4, so the rule is not
+   fixed here. If MS-TDS requires the server to
    select it, a missing selection is refused; if not, it is accepted and logged. PR 1 ships whichever the
-   text and E2 give, and E4 is run before PR 1 merges if the Azure lane's credentials allow.
+   text gives, and E4 is run before PR 1 merges if the Azure lane's credentials allow.
+   Strict is not TLS 1.3: 2025 takes a strict connection on TLS 1.2 when the client allows no more
+   [measured: E2]. The extension's minimum stays 1.2 under strict; only `TlsKeyExchange=pq` raises it (§ D6).
    A server before 2022 answers nothing [measured]; § What each server version can have.
-3. PRELOGIN and its response inside TLS. The ENCRYPTION option is sent as the drivers send it and the
-   server's answer is not acted on [spec] [measure: E2].
-4. LOGIN7 with TDS version `0x08000000` [spec]; the LOGINACK's version checked against it.
+3. PRELOGIN and its response inside TLS. The server's ENCRYPTION answer is `ENCRYPT_NOT_SUP` whatever the
+   client sends [measured: E2] and is not acted on.
+4. LOGIN7 with TDS version `0x08000000`; the LOGINACK answers `0x08000000` [measured: E2], and that is
+   checked. The check proves less than it looks: the server echoes the LOGIN7's version and accepts a 7.4
+   login inside a TLS-first connection, so the LOGINACK shows what the client sent, not that the transport
+   is strict. What makes a connection strict is the order, which the client controls.
 5. Everything after is TDS 7.4's token stream [spec]. No codec, parser or request path changes.
 
 One function decides the order, so `DoPrelogin` and `DoPreloginWithFedAuth` do not each grow a strict arm:
@@ -220,9 +235,10 @@ under strict, § D3), 14 spell `Encrypt=` / `use_encrypt`, and 16 build a connec
 `MSSQL_TEST_HOST` / `MSSQL_TEST_URI` pieces. So the lane is defined:
 
 - **Server:** SQL Server 2025, the digest `ci.yml` already pins for its 2025 job, with a CA-signed
-  certificate (§ D3) and **Force Strict Encryption on** [doc: the `mssql.conf` key, to be confirmed in E2].
-  With it on the server takes no TDS 7.4 connection, so a file that passes has connected strict: that is
-  the lane's proof, per file, with no check added to any test.
+  certificate (§ D3) and **Force Strict Encryption on** (`network.forcestrict = 1`; 2025's `mssql-conf` has
+  the key, 2022's does not). With it on the server closes a TDS 7.4 connection at its PRELOGIN, with and
+  without `Encrypt` [measured: E2], so a file that passes has connected strict: that is the lane's proof,
+  per file, with no check added to any test.
 - **Variables:** `MSSQL_TEST_DSN`, `MSSQL_TESTDB_DSN` and `MSSQL_TEST_URI` carry `Encrypt=Strict` and no
   `TrustServerCertificate` (the Makefile and `scripts/ci/integration_test.sh` both set them: both change);
   `SSL_CERT_FILE` names the lane's CA; a new `MSSQL_TEST_ENCRYPT` carries the mode to files that build a
@@ -331,7 +347,7 @@ recording is worth.
 | Id | Question | State |
 |---|---|---|
 | E1 | What do SQL Server 2022 and 2025 negotiate with the extension today, under TDS 7.4? | [measured] |
-| E2 | Strict against 2022 / 2025: the PRELOGIN ENCRYPTION byte the server expects, the LOGINACK's version, and what certificate 2022 on Linux accepts for strict (a configured self-signed one was refused, 17821). [measured]: ALPN is optional, `tds/8.0` selected when offered, another protocol refused; 2017 and 2019 answer a ClientHello with nothing | rest [measure], **before PR 1's code**, with instruments that need no TDS 8.0 client of ours: a script (Python's `ssl` with ALPN: PRELOGIN bytes in, the answer's bytes out) for the PRELOGIN questions, and `go-sqlcmd -N strict` as the control that a real driver logs in and for the LOGINACK (its debug trace). If 2022 on Linux cannot be made to accept strict, that is recorded and § Acceptance 1 holds for it by a manual run on Windows |
+| E2 | Strict against 2022 / 2025: the PRELOGIN ENCRYPTION byte, the LOGINACK's version, ALPN, Force Strict Encryption, and what certificate 2022 on Linux accepts | [measured] on 2025, `measured/E2-strict.md`: PRELOGIN answers `ENCRYPT_NOT_SUP` always; LOGINACK echoes `0x08000000`; ALPN optional; strict also on TLS 1.2; `network.forcestrict` closes TDS 7.4 clients; ODBC 18 strict as control. 2022 on Linux: refused (17821) in five variants, unresolved. 2022 on Windows [measure] |
 | E3 | Does a SQL Server agree on `X25519MLKEM768` when its TLS library has it? | Linux with OpenSSL 3.5 [measured]: yes. Windows Server 2025 with the Schannel groups enabled [measure] |
 | E4 | Azure SQL Database and Fabric: TLS version and group under TDS 7.4 and under strict; strict across the redirect | [measure], needs the Azure lane's credentials |
 | E5 | `login.microsoftonline.com`: the group agreed with OpenSSL 3.6's defaults | [measure] |
@@ -343,7 +359,7 @@ recording is worth.
 |---|---|
 | 0 | The key exchange group in the debug log and on `TdsSocket`; `TestEnableTls` asserts `X25519MLKEM768` against an in-process OpenSSL server under TLS 1.3 and a classical group under 1.2. E1. |
 | 0b | D2a's refactoring with no change of behaviour: one PRELOGIN exchange and builder, `DecideEncryption`, `ConnectionSecurity` in place of the `use_encrypt` parameters, one LOGIN7 header. |
-| 1 | E2 first. Then D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
+| 1 | D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
 | 2 | D5: the `mssql_pool_stats` columns. |
 | 3 | D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. E3 on Windows, E5. |
 | 4 | `ServerCertificate`. |
@@ -352,9 +368,9 @@ recording is worth.
 ## Acceptance
 
 1. `Encrypt=Strict` attaches to SQL Server 2025 with a CA-signed certificate, in CI on the strict lane;
-   the first byte on the wire is a TLS record (asserted by the in-process server). For 2022: in CI too if
-   E2 makes 2022 on Linux accept strict, else one manual run against 2022 on Windows, recorded under
-   `measured/`.
+   the first byte on the wire is a TLS record (asserted by the in-process server). For 2022: one manual
+   run against 2022 on Windows, recorded under `measured/`; 2022 on Linux took no strict connection in E2
+   and is not in CI.
 2. A server with Force Strict Encryption on is reachable; today it is not.
 3. `Encrypt=Strict;TrustServerCertificate=true` is an ATTACH error naming both keys. `Encrypt=Strict`
    against SQL Server 2017 and 2019 fails within `mssql_connection_timeout`, naming TDS 8.0 and 2022, and
