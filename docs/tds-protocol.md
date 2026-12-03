@@ -11,7 +11,7 @@ Disconnected
     │ Connect(host, port, timeout)
     ▼
 Authenticating
-    │ DoPrelogin() → DoLogin7()
+    │ EstablishSession() → DoLogin7()
     │   ├─ PRELOGIN exchange
     │   ├─ [Optional] TLS handshake via EnableTls()
     │   └─ LOGIN7 exchange

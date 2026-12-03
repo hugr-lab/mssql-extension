@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include "tds_encryption.hpp"
 #include "tds_packet.hpp"
 #include "tds_types.hpp"
 
@@ -80,18 +81,12 @@ struct Login7Features {
 // Implements PRELOGIN, LOGIN7, and basic response handling
 class TdsProtocol {
 public:
-	// Build PRELOGIN packet
-	// Negotiates TDS version and encryption
-	// Parameters:
-	//   use_encrypt - if true, requests ENCRYPT_ON from server
-	//                 if false, sends ENCRYPT_NOT_SUP (no encryption)
-	static TdsPacket BuildPrelogin(bool use_encrypt = false);
-
-	// Build PRELOGIN packet with FEDAUTHREQUIRED option for Azure AD authentication
-	// Parameters:
-	//   use_encrypt - if true, requests ENCRYPT_ON from server
-	//   fedauth_required - if true, includes FEDAUTHREQUIRED option (0x06)
-	static TdsPacket BuildPreloginWithFedAuth(bool use_encrypt, bool fedauth_required);
+	// Build the PRELOGIN packet (spec 098 D2a: one builder).
+	//   encryption - the ENCRYPTION byte to send (EncryptionToSend(mode))
+	//   request    - fedauth_required selects the layout the Azure AD path has always sent (go-mssqldb's
+	//                options, FEDAUTHREQUIRED included); otherwise VERSION and ENCRYPTION alone. The two
+	//                layouts are kept byte for byte: what each path sends has not changed.
+	static TdsPacket BuildPrelogin(EncryptionOption encryption, const PreloginRequest &request = PreloginRequest());
 
 	// Parse PRELOGIN response
 	static PreloginResponse ParsePreloginResponse(const std::vector<uint8_t> &data);
