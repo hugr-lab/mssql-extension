@@ -1,0 +1,95 @@
+# name: test/sql/insert/insert_geography_antimeridian.test
+# description: a geography polygon across the antimeridian keeps its side of the sphere on a write; a value with no point carries no Z / M flag (#706, #707)
+# group: [insert]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# The client orients a geography ring so the polygon is the smaller part of the sphere. It decided the direction in
+# the longitude / latitude plane, where a ring across the antimeridian runs the long way round: the 24,619 km2 polygon
+# POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0)) was copied as the rest of the globe (5.1e14 m2), silently, on the
+# statement path and the bulk path. Its edges are now taken the short way round (#706). And a value with no point
+# carries no Z / M flag, as the server stores it (HasZ / HasM 0; #707). Found by #633's property tests. No `spatial`
+# extension needed: the values come from SQL Server and go back.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS geoam (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('geoam', 'DROP TABLE IF EXISTS dbo.GeoAmSrc; DROP TABLE IF EXISTS dbo.GeoAmDst;
+	CREATE TABLE dbo.GeoAmSrc (id int NOT NULL PRIMARY KEY, g geography NULL);
+	CREATE TABLE dbo.GeoAmDst (id int NOT NULL PRIMARY KEY, g geography NULL);
+	INSERT INTO dbo.GeoAmSrc VALUES
+		(1, geography::STGeomFromText(''POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))'', 4326)),
+		(2, geography::STGeomFromText(''POLYGON ((170 -10, -170 -10, -170 10, 170 10, 170 -10), (179 -1, 179 1, -179 1, -179 -1, 179 -1))'', 4326)),
+		(3, geography::STGeomFromText(''POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'', 4326))');
+
+# The statement path (pushdown off: the value read and written by the extension).
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+INSERT INTO geoam.dbo.GeoAmDst SELECT id, g FROM geoam.dbo.GeoAmSrc;
+
+query IIII
+SELECT * FROM mssql_scan('geoam', 'SELECT s.id, CAST(ROUND(d.g.STArea() / 1000000, 0) AS bigint) AS km2,
+	CAST(d.g.STEquals(s.g) AS int) AS equal, CAST(d.g.STContains(geography::Point(0.5, 180, 4326)) AS int) AS holds_180
+	FROM dbo.GeoAmSrc s JOIN dbo.GeoAmDst d ON d.id = s.id ORDER BY s.id');
+----
+1	24619	1	1
+2	4898919	1	0
+3	1227857	1	0
+
+# The bulk path.
+statement ok
+SELECT mssql_exec('geoam', 'TRUNCATE TABLE dbo.GeoAmDst');
+
+statement ok
+SET mssql_insert_bcp_threshold = 1;
+
+statement ok
+INSERT INTO geoam.dbo.GeoAmDst SELECT id, g FROM geoam.dbo.GeoAmSrc;
+
+statement ok
+RESET mssql_insert_bcp_threshold;
+
+query IIII
+SELECT * FROM mssql_scan('geoam', 'SELECT s.id, CAST(ROUND(d.g.STArea() / 1000000, 0) AS bigint) AS km2,
+	CAST(d.g.STEquals(s.g) AS int) AS equal, CAST(d.g.STContains(geography::Point(0.5, 180, 4326)) AS int) AS holds_180
+	FROM dbo.GeoAmSrc s JOIN dbo.GeoAmDst d ON d.id = s.id ORDER BY s.id');
+----
+1	24619	1	1
+2	4898919	1	0
+3	1227857	1	0
+
+# The bytes are the server's own.
+query I
+SELECT * FROM mssql_scan('geoam', 'SELECT count(*) FROM dbo.GeoAmSrc s JOIN dbo.GeoAmDst d ON d.id = s.id
+	WHERE CAST(d.g AS varbinary(max)) = CAST(s.g AS varbinary(max))');
+----
+3
+
+# A value with no point: no Z / M flag, as the server's own; read back untagged.
+statement ok
+SELECT mssql_exec('geoam', 'DROP TABLE IF EXISTS dbo.GeoAmEmpty; CREATE TABLE dbo.GeoAmEmpty (id int NOT NULL PRIMARY KEY, g geometry NULL)');
+
+statement ok
+INSERT INTO geoam.dbo.GeoAmEmpty VALUES (1, 'MULTILINESTRING ZM EMPTY'::GEOMETRY), (2, 'POLYGON Z EMPTY'::GEOMETRY),
+	(3, 'LINESTRING Z (0 0 1, 1 1 2)'::GEOMETRY);
+
+query IIIT
+SELECT * FROM mssql_scan('geoam', 'SELECT id, CAST(g.HasZ AS int) AS z, CAST(g.HasM AS int) AS m, g.AsTextZM() AS t FROM dbo.GeoAmEmpty ORDER BY id');
+----
+1	0	0	MULTILINESTRING EMPTY
+2	0	0	POLYGON EMPTY
+3	1	0	LINESTRING (0 0 1, 1 1 2)
+
+statement ok
+RESET mssql_dml_pushdown;
+
+statement ok
+SELECT mssql_exec('geoam', 'DROP TABLE dbo.GeoAmSrc; DROP TABLE dbo.GeoAmDst; DROP TABLE dbo.GeoAmEmpty');

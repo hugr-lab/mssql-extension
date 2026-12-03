@@ -571,9 +571,15 @@ SsclrtEncoder::RingExtremes SsclrtEncoder::Extremes(const Figure &figure, uint32
 	RingExtremes e;
 	double lx = Coordinate(figure, dims, 0, 0), ly = Coordinate(figure, dims, 0, 1);
 	double hx = lx, hy = ly;
+	// The longest edge in longitude, kept branch-free beside the extremes (one more max a point): longer than 180
+	// degrees, the ring crosses the antimeridian.
+	double px = lx;
+	double longest = 0;
 	for (uint32_t i = 1; i + 1 < figure.count; i++) {
 		const double x = Coordinate(figure, dims, i, 0);
 		const double y = Coordinate(figure, dims, i, 1);
+		longest = std::max(longest, std::fabs(x - px));
+		px = x;
 		if (y < ly || (y == ly && x > lx)) {
 			lx = x;
 			ly = y;
@@ -588,10 +594,78 @@ SsclrtEncoder::RingExtremes SsclrtEncoder::Extremes(const Figure &figure, uint32
 			e.high = i;
 		}
 	}
+	longest = std::max(longest, std::fabs(Coordinate(figure, dims, 0, 0) - px));  // the closing edge
+	e.crosses = longest > 180;
 	return e;
 }
 
-bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtremes &e) {
+bool SsclrtEncoder::UnwrappedSign(const Figure &figure, uint32_t dims, int &sign) const {
+	// Each edge the short way round (the server's: an edge is the shorter great-circle arc), its longitudes shifted by
+	// whole turns from the first point's, in one pass that also finds GDAL's pivot (the lowest, then rightmost, point).
+	// The same shifts for the ring walked backwards (it closes: the turns sum to zero), so the reversed ring's answer
+	// is the exact opposite, as the planar one's is. Only for a ring that crosses (Extremes).
+	const uint32_t n = figure.count - 1;
+	unwrapped_.resize(n);
+	double *xs = unwrapped_.data();
+	double offset = 0;
+	double previous = Coordinate(figure, dims, 0, 0);
+	xs[0] = previous;
+	uint32_t low = 0;
+	double lx = previous, ly = Coordinate(figure, dims, 0, 1);
+	bool repeated = false;
+	for (uint32_t i = 1; i <= n; i++) {
+		const double x = Coordinate(figure, dims, i, 0);  // the closing point last: it says whether the ring closes
+		const double step = x - previous;
+		offset += step > 180 ? -360 : (step < -180 ? 360 : 0);
+		previous = x;
+		if (i == n) {
+			break;
+		}
+		const double ux = x + offset;
+		const double y = Coordinate(figure, dims, i, 1);
+		xs[i] = ux;
+		if (y < ly || (y == ly && ux > lx)) {
+			low = i;
+			lx = ux;
+			ly = y;
+			repeated = false;
+		} else if (y == ly && ux == lx) {
+			repeated = true;
+		}
+	}
+	if (offset != 0) {
+		return false;  // round a pole: the unwrapped ring does not close
+	}
+	const auto y_at = [&](uint32_t i) { return Coordinate(figure, dims, i, 1); };
+	sign = 0;
+	if (!repeated) {
+		const uint32_t prev = low == 0 ? n - 1 : low - 1;
+		const uint32_t next = low + 1 == n ? 0 : low + 1;
+		sign = OrientSign(xs[prev], y_at(prev), xs[low], ly, xs[next], y_at(next));
+	}
+	if (sign == 0) {
+		// The signed area, as AreaSign computes it, over the unwrapped longitudes (a degenerate turn only).
+		std::vector<double> sum(1, 0.0), next_sum;
+		double term[4];
+		for (uint32_t i = 0; i < n; i++) {
+			const uint32_t j = i + 1 == n ? 0 : i + 1;
+			double p1, p0, q1, q0;
+			TwoProduct(xs[i], y_at(j), p1, p0);
+			TwoProduct(xs[j], y_at(i), q1, q0);
+			TwoTwoDiff(p1, p0, q1, q0, term);
+			next_sum.resize(sum.size() + 4);
+			const int length =
+				FastExpansionSumZeroElim(static_cast<int>(sum.size()), sum.data(), 4, term, next_sum.data());
+			next_sum.resize(static_cast<size_t>(length));
+			sum.swap(next_sum);
+		}
+		const double top = sum.back();
+		sign = top > 0 ? 1 : (top < 0 ? -1 : 0);
+	}
+	return true;
+}
+
+bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtremes &e) const {
 	// GDAL's orientation: the polygon is the smaller part of the sphere (H 0) -- an exterior ring (attribute 2)
 	// counterclockwise, a hole clockwise -- decided in longitude / latitude as OGRLinearRing::isClockwise decides
 	// it: the turn at the lowest-rightmost vertex, a vertex of the hull, else (the vertex repeated, a neighbour on
@@ -599,6 +673,9 @@ bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtr
 	// exactly the opposite answer (exact, but for a product past the smallest double, rounded alike both ways).
 	const uint32_t n = figure.count - 1;  // the closing point is the first; a ring has four points at least
 	int sign = 0;
+	if (e.crosses && UnwrappedSign(figure, dims, sign)) {
+		return figure.attribute == 2 ? sign < 0 : sign > 0;
+	}
 	if (!e.low_repeated) {
 		const uint32_t prev = e.low == 0 ? n - 1 : e.low - 1;
 		const uint32_t next = e.low + 1 == n ? 0 : e.low + 1;
@@ -671,8 +748,11 @@ EncodeStatus SsclrtEncoder::Write(const Record &r, uint8_t *dst, uint32_t srid, 
 	PutU32(d, srid);
 	*d++ = 1;
 	uint8_t *properties = d;  // V set at the end, once the coordinates have decided it
-	*d++ = static_cast<uint8_t>((r.z ? 0x01 : 0) | (r.m ? 0x02 : 0) | (r.single_point ? 0x08 : 0) |
-								(r.single_line ? 0x10 : 0));
+	// A value with no point carries no Z / M flag: the server's own (STGeomFromWKB of a MULTILINESTRING ZM EMPTY stores
+	// 04, measured on 2022), so HasZ / HasM answer 0 and the value reads back untagged, as the server's does (#707).
+	const bool has_points = r.point_count > 0 || r.single_point || r.single_line;
+	*d++ = static_cast<uint8_t>((r.z && has_points ? 0x01 : 0) | (r.m && has_points ? 0x02 : 0) |
+								(r.single_point ? 0x08 : 0) | (r.single_line ? 0x10 : 0));
 	bool valid = verdict;
 	const bool single = r.single_point || r.single_line;
 	if (!single) {

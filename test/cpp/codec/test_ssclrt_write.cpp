@@ -252,6 +252,71 @@ int main() {
 			  "the same ring as geometry: kept as given");
 	}
 
+	std::cout << "Geography: a ring across the antimeridian, its edges the short way round (#706)" << std::endl;
+	{
+		// POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0)): counterclockwise on the sphere, 24,619 km2, clockwise in the
+		// longitude / latitude plane, where its edge from 179 to -179 runs the long way round. The server's own bytes
+		// (geography::STGeomFromText, 2022): kept as given, version 1, V 1. Written as given either way round.
+		const std::string server =
+			"E6100000010405000000000000000000000000000000006066400000000000000000000000000060"
+			"66C0000000000000F03F00000000006066C0000000000000F03F000000000060664000000000000000"
+			"0000000000006066400100000002000000000100000"
+			"0FFFFFFFF0000000003";
+		SsclrtEncoder e;
+		EncodeStatus status;
+		auto ccw =
+			Encode(e, Wkb().Head(3).U32(1).Ring({179, 0, -179, 0, -179, 1, 179, 1, 179, 0}).b, true, 4326, status);
+		Check(status == EncodeStatus::Ok && Hex(ccw) == server,
+			  "counterclockwise on the sphere: kept as given, the server's bytes (" + Hex(ccw) + ")");
+		auto cw =
+			Encode(e, Wkb().Head(3).U32(1).Ring({179, 0, 179, 1, -179, 1, -179, 0, 179, 0}).b, true, 4326, status);
+		Check(status == EncodeStatus::Ok && Hex(cw) == server, "clockwise on the sphere: turned, the same bytes");
+		// A hole across it: clockwise, so the counterclockwise one is turned.
+		auto holed = Encode(e,
+							Wkb()
+								.Head(3)
+								.U32(2)
+								.Ring({170, -10, -170, -10, -170, 10, 170, 10, 170, -10})
+								.Ring({179, -1, -179, -1, -179, 1, 179, 1, 179, -1})
+								.b,
+							true, 4326, status);
+		double hole_second_lon;
+		std::memcpy(&hole_second_lon, holed.data() + 10 + 16 * 5 + 16 + 8, 8);	// latitude first
+		Check(status == EncodeStatus::Ok && hole_second_lon == 179,
+			  "a hole across it written clockwise on the sphere (its second point 179 1)");
+		// A ring round a pole does not close unwrapped: the planar decision, still the same for the ring reversed.
+		auto pole =
+			Encode(e, Wkb().Head(3).U32(1).Ring({0, 80, 90, 85, 180, 80, -90, 85, 0, 80}).b, true, 4326, status);
+		Check(status == EncodeStatus::Ok, "a ring round the north pole: taken");
+		auto pole_back =
+			Encode(e, Wkb().Head(3).U32(1).Ring({0, 80, -90, 85, 180, 80, 90, 85, 0, 80}).b, true, 4326, status);
+		Check(status == EncodeStatus::Ok && Hex(pole) == Hex(pole_back),
+			  "round the pole: the ring and its reverse alike");
+		// As geometry the ring is planar and kept as given.
+		auto planar =
+			Encode(e, Wkb().Head(3).U32(1).Ring({179, 0, -179, 0, -179, 1, 179, 1, 179, 0}).b, false, 0, status);
+		double second_x;
+		std::memcpy(&second_x, planar.data() + 10 + 16, 8);
+		Check(status == EncodeStatus::Ok && second_x == -179, "the same ring as geometry: kept as given");
+	}
+
+	std::cout << "A value with no point: no Z / M flag, as the server stores it (#707)" << std::endl;
+	{
+		// STGeomFromWKB of MULTILINESTRING ZM EMPTY (3005) and POLYGON Z EMPTY (1003) on 2022: properties 04, as the
+		// untagged values.
+		SsclrtEncoder e;
+		EncodeStatus status;
+		auto mls = Encode(e, Wkb().Head(3005).U32(0).b, false, 0, status);
+		Check(status == EncodeStatus::Ok && Hex(mls) == "000000000104000000000000000001000000FFFFFFFFFFFFFFFF05",
+			  "MULTILINESTRING ZM EMPTY: the server's bytes (" + Hex(mls) + ")");
+		auto poly = Encode(e, Wkb().Head(1003).U32(0).b, false, 0, status);
+		Check(status == EncodeStatus::Ok && Hex(poly) == "000000000104000000000000000001000000FFFFFFFFFFFFFFFF03",
+			  "POLYGON Z EMPTY: the server's bytes");
+		// A value with points keeps its flags.
+		auto z = Encode(e, Wkb().Head(1002).U32(2).F64(0).F64(0).F64(1).F64(1).F64(1).F64(2).b, false, 0, status);
+		Check(status == EncodeStatus::Ok && (z[5] & 0x01) != 0, "a LINESTRING Z with points: Z kept");
+	}
+
 	std::cout << "Geography: a ring and its reverse are written alike (the fixed point of write, read, write)"
 			  << std::endl;
 	{

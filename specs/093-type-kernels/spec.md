@@ -500,8 +500,15 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
     with no area keeps its direction. So every polygon is the smaller part of the sphere and H is 0.
     DuckDB has no geography type and its sources (GeoParquet, GeoPackage) carry no larger-than-a-hemisphere
     meaning. A polygon meant to be larger than a hemisphere cannot be written (documented; G1's `g_poly_big` /
-    `g_mpoly_big` are the kernel's two exceptions). A ring across the antimeridian is oriented by its planar area,
-    as GDAL does: documented.
+    `g_mpoly_big` are the kernel's two exceptions). A ring across the antimeridian (an edge more than 180 degrees of
+    longitude long) is decided with its longitudes unwrapped from its first point, each edge the short way round as
+    the server draws it (#706: oriented by its planar area, as GDAL does, the 24,619 km2 strip
+    `POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))` was written as the rest of the globe); one that winds round a
+    pole does not close unwrapped and keeps the planar decision. Detected beside the extremes (the longest
+    longitude step, a max a point: +7 % on the geography encoder, nothing measurable on a bulk insert of 100,000
+    polygons), unwrapped only for such a ring. A value with no point carries no Z / M flag, as `STGeomFromWKB` stores
+    the same WKB (#707), and a valid geography whose envelope the server finds wider than a hemisphere is the third
+    byte exception (the server's version 2 with 0x20; `EnvelopeCenter()` alone differs; documented, #707).
   - **V: simple checks, as GDAL's driver sets it without GEOS** (owner, 2026-11-30; G8's oracle and polygon
     loads):
     - POINT, MULTIPOINT: 1 (duplicates, EMPTY members and 1e308 are valid; a non-finite X / Y other than an

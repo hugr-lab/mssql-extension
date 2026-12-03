@@ -266,14 +266,26 @@ MSSQLSpatial driver builds them. The server converts nothing:
   counterclockwise, a hole clockwise, in longitude / latitude, as GDAL's `isClockwise` decides it (the turn
   at the ring's lowest-rightmost vertex; its signed area where that turn is straight or the vertex repeats;
   both exact) -- so a polygon larger than a hemisphere cannot be written, and the larger-than-a-hemisphere
-  flag is never set. A ring with no area keeps its direction.
+  flag is never set. A ring with no area keeps its direction. A ring across the antimeridian (an edge more
+  than 180 degrees of longitude long) is decided with each edge taken the short way round, as the server
+  draws it: `POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))` is the 24,619 km2 strip it reads as, not the
+  rest of the globe (#706). A ring that winds round a pole cannot be unwrapped and keeps the
+  longitude / latitude decision.
   An edge between antipodal points and a latitude beyond ±90 are refused by name (the server refuses them).
 - **POINT EMPTY** is written as the server stores it (a point shape with no figure), the value or a member.
+- **A value with no point carries no Z / M flag**, as the server stores the same WKB (`STGeomFromWKB` of a
+  `MULTILINESTRING ZM EMPTY` keeps none): `HasZ` / `HasM` answer 0, and the value reads back untagged
+  (`MULTILINESTRING EMPTY`), as one the server wrote does (#707).
 - **CTAS and COPY create `geometry`** from a `GEOMETRY` source of any CRS (a `geography` table is created
   first by the user).
 - Bytes equal the server's own (`STGeomFromWKB`) for every value of the G1 corpus a `GEOMETRY` holds, but
-  two: a `geography` polygon larger than a hemisphere, and an invalid `geography` line, which the server
-  writes in version 2 (the kernel writes version 1, which the server takes).
+  three: a `geography` polygon larger than a hemisphere, an invalid `geography` line, and a valid `geography`
+  whose envelope the server finds larger than a hemisphere (a wide line, or a wide polygon that is still the
+  smaller part: `LINESTRING (10 10, 10 45, 170 10)`), all of which the server writes in version 2 -- the last
+  with its larger-than-a-hemisphere flag (0x20). The kernel writes version 1 without the flag, which the
+  server takes: the value equals the server's (`STEquals`, `STArea`, `STLength`, `STDistance`, the
+  relations, the set operations), but `EnvelopeCenter()` answers differently (the server's envelope
+  rule is not reproduced; #707).
 
 ### HIERARCHYID and user CLR types
 
