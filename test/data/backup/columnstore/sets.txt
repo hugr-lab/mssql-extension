@@ -1,3 +1,5 @@
 columnstore_full|columnstore_full.bak
 columnstore_more_full|columnstore_more_full.bak
 columnstore_more_diff|columnstore_more_diff.bak
+columnstore_rebuild_full|columnstore_rebuild_full.bak
+columnstore_rebuild_diff|columnstore_rebuild_diff.bak

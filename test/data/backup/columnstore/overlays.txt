@@ -1,1 +1,2 @@
 columnstore_more_over|columnstore_more_full|columnstore_more_diff
+columnstore_rebuild_over|columnstore_rebuild_full|columnstore_rebuild_diff

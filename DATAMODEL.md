@@ -1726,8 +1726,9 @@ flowchart LR
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's
   `BackupSize` (SCIN +96, the set's) equal to the sum the families' layout gives. A container's
   data set has no TAPE block: its media label is the chain block at 0x1E0 (`ReadContainerTape`).
-- **The trailer is the source of the database fields.** SCIN (in MSLS's MQCI) carries the LSNs,
-  dates, version, compatibility level, collation (its TDS form, named through spec 091's collation
+- **The trailer is the source of the database fields.** SCIN (in MSLS's MQCI) carries the backup's
+  kind (msdb's type letter, +87: the streams cannot tell a log backup that carries bulk-logged
+  extents from a full), the LSNs, dates, version, compatibility level, collation (its TDS form, named through spec 091's collation
   table), fork ids, recovery model, `BackupSize` and `CompressedBackupSize` (+344); its offsets are
   spec 085 § Rules. The boot page cross-checks them once the page store exists (task 11).
 - **Pages (built for PR 2).** `PageIndex` maps where each page's latest copy lies: a pass ranked

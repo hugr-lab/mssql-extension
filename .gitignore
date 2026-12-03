@@ -44,13 +44,14 @@ Thumbs.db
 *.log
 *.bak
 # The committed backup samples (spec 085 task 10): synthetic, made on a clean instance by
-# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, clr/, clr_types/, sparse/, tail_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/ and encryption/ too, databases of their own). No other .bak
+# test/data/backup/generate.sh (switch_in/, lob_changes/, open_tail/, history_break/, bulk_logged/, clr/, clr_types/, sparse/, tail_window/, variant/, datetime2/, vector/, json/, xml/, columnstore/ and encryption/ too, databases of their own). No other .bak
 # is ever committed (spec 085 T4).
 !test/data/backup/*.bak
 !test/data/backup/switch_in/*.bak
 !test/data/backup/lob_changes/*.bak
 !test/data/backup/open_tail/*.bak
 !test/data/backup/history_break/*.bak
+!test/data/backup/bulk_logged/*.bak
 !test/data/backup/clr/*.bak
 !test/data/backup/clr_types/*.bak
 !test/data/backup/sparse/*.bak

@@ -571,6 +571,36 @@ void TestRoutingBehindDoneInProcRun() {
 	std::cout << "  [ok] ROUTING behind a DONEINPROC run still parsed (composition with #254)" << std::endl;
 }
 
+// #646: an unknown token whose USHORT length runs past the end is a malformed stream. The parser used to leave `ptr`
+// at its body and read it as tokens, so a LOGINACK held there was applied: it stops now, as at a truncated known token.
+std::vector<uint8_t> UnknownTokenHolding(uint16_t len, const std::vector<uint8_t> &body) {
+	std::vector<uint8_t> stream = {0x99};  // a token type the parser does not know
+	AppendU16LE(stream, len);
+	stream.insert(stream.end(), body.begin(), body.end());
+	return stream;
+}
+
+void TestUnknownTokenOverrunStops() {
+	std::vector<uint8_t> ack;
+	AppendLoginAckToken(ack);
+	// Claims 256 bytes, holds only the LOGINACK's 14.
+	LoginResponse resp = TdsProtocol::ParseLoginResponse(UnknownTokenHolding(256, ack));
+	CHECK(resp.success == false);  // the LOGINACK inside the truncated token is not applied
+	std::cout << "  [ok] an unknown token past the end stops the parse; the LOGINACK in its body is not applied"
+			  << std::endl;
+}
+
+void TestUnknownTokenSkippedWhole() {
+	std::vector<uint8_t> stream = UnknownTokenHolding(3, {0x01, 0x02, 0x03});
+	AppendLoginAckToken(stream);
+	LoginResponse resp = TdsProtocol::ParseLoginResponse(stream);
+	CHECK(resp.success == true);  // skipped by its length, the LOGINACK after it read
+	std::vector<uint8_t> empty = UnknownTokenHolding(0, {});
+	AppendLoginAckToken(empty);
+	CHECK(TdsProtocol::ParseLoginResponse(empty).success == true);
+	std::cout << "  [ok] an unknown token within the stream (or empty) is skipped, the next token read" << std::endl;
+}
+
 int main() {
 	std::cout << "test_login_error_state (issue #164: capture 18456 State byte)" << std::endl;
 
@@ -594,6 +624,8 @@ int main() {
 	TestRoutingWithoutLoginAck();
 	TestRoutedTargetWithInstanceAndPortSurvivesDecode();
 	TestRoutingBehindDoneInProcRun();
+	TestUnknownTokenOverrunStops();
+	TestUnknownTokenSkippedWhole();
 
 	std::cout << "All " << g_checks << " checks passed." << std::endl;
 	return 0;

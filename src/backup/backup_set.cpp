@@ -17,6 +17,9 @@ static constexpr size_t MAX_RAID_STREAM = 4096;
 static constexpr size_t SCIN_MIN = 270;
 // CompressedBackupSize, a u64 past the fixed part (444-byte SCIN records in 2025; a shorter one has none).
 static constexpr size_t SCIN_COMPRESSED_SIZE_AT = 344;
+// The backup's type as msdb.backupset.type's letter (spec 085 § Rules, SCIN +87; E25: D full, I differential, L log;
+// F / G file and P / Q partial as msdb documents them).
+static constexpr size_t SCIN_TYPE_AT = 87;
 // An SFIN's fixed part ends at +202 (UniqueId).
 static constexpr size_t SFIN_MIN = 202;
 static constexpr uint32_t SFIN_REMOVED = 0x20;
@@ -262,6 +265,26 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 				set.compressed_backup_size = record.U64(SCIN_COMPRESSED_SIZE_AT);
 				set.has_compressed_backup_size = true;
 			}
+			// The kind as the server records it. The streams tell it apart only while a log backup has no data
+			// stream, and one whose log holds bulk-logged changes carries their extents as one (E25: it read as a
+			// full). An unknown letter leaves the streams' kind.
+			switch (record.U8(SCIN_TYPE_AT)) {
+			case 'D':
+			case 'F':
+			case 'P':
+				set.kind = BackupKind::Full;
+				break;
+			case 'I':
+			case 'G':
+			case 'Q':
+				set.kind = BackupKind::Differential;
+				break;
+			case 'L':
+				set.kind = BackupKind::Log;
+				break;
+			default:
+				break;
+			}
 			set.server_version = record.U32(24);
 			set.compatibility_level = record.U8(91);
 			set.database_version = record.U16(94);
@@ -371,7 +394,8 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 	ByteReader s(sset.header.data(), sset.header.size(), "the SSET block", sset.offset);
 	set.sset_attributes = s.U32(52);
 	// 0x8 marks a differential; a full and a log backup both carry 0x4, and a log backup is the one
-	// with no data stream (no MSDA block, spec 085 § Rules, MTF).
+	// with no data stream (no MSDA block, spec 085 § Rules, MTF) -- unless its log holds bulk-logged
+	// changes, whose extents it carries as one. The trailer's SCIN letter settles it (ReadTrailer).
 	bool has_log_stream = false;
 	for (const auto &block : layout.blocks) {
 		has_log_stream = has_log_stream || block.Stream("MQTL") != nullptr;

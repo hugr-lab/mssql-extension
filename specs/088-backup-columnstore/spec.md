@@ -188,7 +188,8 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
     state's rows (acceptance 8).
   - **A REBUILD replaces the rowsets, and 085 reports nothing for it** (no schema change: a rebuild keeps a
     rowstore's rows). Every key of the rebuilt partitions changes, so this spec reports a CCI whose columnstore
-    rowset was replaced as a `table_reload` of the partition (acceptance 8).
+    rowset was replaced as a `table_reload` (acceptance 8): naming the partition when it kept its number, of the
+    whole table when a MERGE / SPLIT renumbered it in the same window (task 9's REBUILD event).
 
   Reason for the keys:
   R§5's "(rowgroup, tuple), only within a rowgroup — the tuple mover renumbers; handle per rowgroup",
@@ -397,7 +398,9 @@ Acceptance:
 7. A CCI table of an attached backup reads through `FROM bk.<schema>.<table>`, and its rows equal those of
    `mssql_backup_scan`.
 8. `mssql_backup_schema_changes` reports `table_reload` for a CCI partition whose columnstore rowset a REBUILD
-   replaced, and `table_truncated` for a TRUNCATE (E11's steps); 089's tests apply them before the rows.
+   replaced, and `table_truncated` for a TRUNCATE (E11's steps); 089's tests apply them before the rows. **Done
+   (2026-12-02, task 9's REBUILD event)**: a REBUILD whose partition kept its number names it; one renumbered in the
+   same window (a MERGE / SPLIT, another scheme) is a reload of the whole table. 089's half is 089's.
 
 ## Tasks
 
@@ -645,6 +648,37 @@ Costs follow E5§7, without its NCCI share.
 
    Left for the build, not the spike: the REBUILD event (acceptance 8), and a 2017 fixture for a torn copy
    (D6).
+
+   The REBUILD event, built (2026-12-02; the review of #717 the same day): `CompareCatalogs` reports a `table_reload`
+   for a clustered columnstore whose rows moved to rowsets of their own (`Rebuilt`, `backup_schema_changes.cpp`), read
+   from the rowsets: the partitions whose row-holding rowset left for no table (`left`, the older state's numbers) and
+   those whose row-holding rowset came from no table (`arrived`, the newer state's); a delta store of unknown rows, or
+   rowgroups not described, count as rows.
+   - Both, the same numbers (a REBUILD keeps them): a reload with `partitions` = those numbers, the newer state's.
+   - Both, other numbers -- a REBUILD in the window of a MERGE or SPLIT that renumbered its partition, the index made
+     anew on another scheme or unpartitioned, a switch out beside a switch in --: a reload of the whole table,
+     `partitions` NULL (the review: such a REBUILD was missed; the safe side).
+   - Only one, or neither, is no event: a rowset gone with no rows put in its place (a switch out to a table since
+     dropped, a MERGE or SPLIT of empty partitions), rows in a new rowset where none left (a switch in from a table
+     since created, rows loaded into a partition a SPLIT made); a REORGANIZE (the same rowset); a rowstore's REBUILD.
+     A switch out to a table since dropped and rows loaded into the same partition (a rotating window) reads as a
+     rebuild of it, which is what it needs.
+   - A table made a columnstore, or no longer one, rows or none, is a reload of the whole table (`ShapeChanged`; the
+     review: an empty one made an empty heap had no event, and the change listing refused it).
+   - **The contract**: a reload's `partitions` is advisory. The row changes (`IsReload`) read any reload's newer
+     state whole -- a columnstore made a heap lists every row of the heap inserted, where its older state's columnstore
+     was refused; a reload with `partitions` tells an importer that keys rows by rowset which partitions' keys changed.
+     `partitions` is NULL for every event that names none (the function's form of an empty list).
+   - No internal-table event: a columnstore's delta stores and delete bitmap are rowsets of the table itself (2022 and
+     2025 measured on the fixture, the same events on both).
+
+   Fixture `columnstore_rebuild` (2022, committed under test/data/backup/columnstore; run by default from 2022 on and
+   compared with its RESTORE in the oracle lane as `columnstore_rebuild_over`): a REBUILD of a partition and of a
+   table, a slide with a REBUILD of a renumbered partition, a heap made a columnstore and the reverse, an empty one
+   made a heap, a TRUNCATE, and the controls (a sliding window, a REORGANIZE, a rowstore's REBUILD);
+   `mssql_backup_columnstore_rebuild.test`. Synthetic cases in `test_backup_schema_changes` (a rotating window, a
+   sliding window with a switch in, another scheme, two partitions, a switch in beside a REBUILD, an unknown delta
+   store).
 10. Docs (README, `DATAMODEL.md` columnstore layer, CLAUDE.md, CHANGELOG) — 1 d
 
 **Total ≈ 34 days, 6–8 weeks** (E5§7: ≈ 34 days, 5–8 weeks; plus E11's remainder, minus the NCCI work). R§8
