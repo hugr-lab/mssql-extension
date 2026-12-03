@@ -1642,8 +1642,10 @@ flowchart BT
   plus the pages the tail laid out for it, less those the tail freed or gave to another unit (`ListUnitPages`, by
   `RecoveredPages::owner`: the last FORMAT_PAGE's unit). Undo walks the open transactions' records newest first and
   passes over a compensation record and what it already undid (ARIES: `LogRecord::COMPENSATION`, its undo-next LSN).
-  A table any of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one
-  recovery does not cover (guarded, system, internal) is read from them with D11's status. Not yet:
+  A recovered table's scan passes over a page taken into use while the backup ran that recovery holds no state of:
+  none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
+  of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
+  not cover (guarded, system, internal) is read from them with D11's status. Not yet:
   a differential's tail, the catalog itself (DDL in the tail is the guard; owner, 2026-12-03: recover it and give the
   table in its committed schema, its schema change visible to the importer), lake mode (pending images).
 

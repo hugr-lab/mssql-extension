@@ -1331,6 +1331,15 @@ bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &
 				ThrowPendingOrFormat(context, data.catalog->opened, e);
 			}
 		} catch (PendingPageError &e) {
+			// Spec 090: a recovered table's row pages are all among the recovered pages -- redo lays out every page
+			// the tail puts its rows on, or makes the table unrecoverable --, so a page taken into use while the
+			// backup ran that recovery holds no state of had none of its rows changed in the tail: an index's
+			// interior page a split laid out (no row record; D2 redoes none of those), or an empty page. Passed over
+			// (fixture load_full on 2022, the oracle lane: a scan with fuzzy := 'error' was refused on one). A page
+			// that does not decrypt is no such page.
+			if (data.recovered && !dynamic_cast<UnreadablePageError *>(&e)) {
+				continue;
+			}
 			// A page that became live while the backup ran: its rows are in the log tail only (spec 090
 			// replays it). Until then the table's other pages are read as of the copy, as every fuzzy table
 			// is -- what was committed when the backup began is in them -- and the page is named: refused
