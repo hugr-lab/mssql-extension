@@ -85,6 +85,30 @@ fi
 find "$SUITE_DIR" -name '*.test' \
     | grep -v -e '^test/sql/azure/' -e '^test/sql/fabric/' \
     | sort > "$WORK/our_files.txt" || true
+
+# Spec 098, the strict lane: files a lane cannot run, named with their reason in a list
+# (MSSQL_TEST_EXCLUDE_FILE: one path a line, then whitespace and the reason; # starts a comment). They are
+# taken out here, before the counting, and each is printed, so what a lane does not run is in its log.
+# A listed path that is not a file under the suite fails the run: a stale list hides nothing.
+excluded=0
+if [[ -n "${MSSQL_TEST_EXCLUDE_FILE:-}" ]]; then
+    if [[ ! -f "$MSSQL_TEST_EXCLUDE_FILE" ]]; then
+        echo "ERROR: MSSQL_TEST_EXCLUDE_FILE is not a file: $MSSQL_TEST_EXCLUDE_FILE" >&2
+        exit 1
+    fi
+    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$MSSQL_TEST_EXCLUDE_FILE" | awk '{print $1}' | sort -u > "$WORK/excluded.txt"
+    stale=$(comm -23 "$WORK/excluded.txt" "$WORK/our_files.txt")
+    if [[ -n "$stale" ]]; then
+        echo "=== $MSSQL_TEST_EXCLUDE_FILE names files that are not under $SUITE_DIR ===" >&2
+        echo "$stale" | sed 's/^/      /' >&2
+        exit 1
+    fi
+    comm -23 "$WORK/our_files.txt" "$WORK/excluded.txt" > "$WORK/kept.txt"
+    excluded=$(grep -c . "$WORK/excluded.txt" || true)
+    mv "$WORK/kept.txt" "$WORK/our_files.txt"
+    echo "Excluded by $MSSQL_TEST_EXCLUDE_FILE ($excluded files):"
+    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$MSSQL_TEST_EXCLUDE_FILE" | sed 's/^/  /'
+fi
 : > "$WORK/selected.txt"
 # Each file by its own name, not a substring of another's: the runner lists ours by their absolute path, and a
 # build that also registers DuckDB's suite lists files of the same relative path (test/sql/attach/... in both;

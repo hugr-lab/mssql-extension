@@ -1,0 +1,28 @@
+# The .test files the strict lane does not run (spec 098; ci.yml's integration-test-strict), one path a
+# line, then the reason. The lane's server has Force Strict Encryption on and closes every TDS 7.x
+# connection at its PRELOGIN, so a file that is NOT here and still connects the old way FAILS on the lane:
+# this list cannot be silently short. scripts/ci/run_sql_suite.sh fails on a path here that is not a file.
+#
+# Two reasons only. To take a file off the list, make its connection come from the lane's variables
+# (MSSQL_TEST_DSN, MSSQL_TESTDB_DSN, MSSQL_TEST_URI, MSSQL_TESTDB_URI, MSSQL_TEST_DSN_TLS ...).
+
+# Tests the certificate policy itself (TrustServerCertificate, HostNameInCertificate), which Encrypt=Strict fixes.
+test/sql/integration/tls_server_certificate.test  pins the TLS options by design
+
+# Builds its connection from MSSQL_TEST_HOST / _PORT / _USER / _PASS (a secret, or a string of its own) with
+# TrustServerCertificate, so it connects TDS 7.4 whatever the lane's variables say.
+test/sql/attach/application_name.test  builds its own connection, TDS 7.4
+test/sql/attach/attach_validates_credentials.test  builds its own connection, TDS 7.4
+test/sql/catalog/case_only_column_names.test  builds its own connection, TDS 7.4
+test/sql/catalog/catalog_filter_sources.test  builds its own connection, TDS 7.4
+test/sql/catalog/datetime2_7_as.test  builds its own connection, TDS 7.4
+test/sql/catalog/default_schema_option.test  builds its own connection, TDS 7.4
+test/sql/catalog/sql_variant_write_collation.test  builds its own connection, TDS 7.4
+test/sql/copy/copy_varchar_collation.test  builds its own connection, TDS 7.4
+test/sql/dml/dml_vehicle.test  builds its own connection, TDS 7.4
+test/sql/integration/non_ascii_connection_formats.test  builds its own connection, TDS 7.4
+test/sql/integration/non_ascii_password.test  builds its own connection, TDS 7.4
+test/sql/mssql_attach.test  builds its own connection, TDS 7.4
+test/sql/tds_connection/pool_stats_no_credentials.test  builds its own connection, TDS 7.4
+test/sql/transaction/metadata_load_no_lock_wait.test  builds its own connection, TDS 7.4
+test/sql/transaction/transaction_isolation.test  builds its own connection, TDS 7.4

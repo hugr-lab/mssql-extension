@@ -1,0 +1,104 @@
+#!/bin/bash
+# strict_server.sh - make a running SQL Server 2025 container the strict lane's server (spec 098).
+#
+# Usage: strict_server.sh <step> <container> [ca_out]
+#   certificate  Make a CA and a server certificate for `localhost` inside the container, configure them
+#                (network.tlscert / network.tlskey) and restart. The CA's certificate is written to
+#                <ca_out> on the host: the client names it in SSL_CERT_FILE.
+#   force        Turn Force Strict Encryption on (network.forcestrict = 1) and restart. After this the
+#                server closes every TDS 7.x connection at its PRELOGIN, so a test that passes has
+#                connected with Encrypt=Strict: that is the lane's proof, per file.
+#
+# Seed the databases between the two steps: sqlcmd in the container reaches the server with -C until
+# `force`, and not after (it would need -Ns and the CA in the container's trust store).
+#
+# Why not the service container's own certificate: SQL Server refuses a strict connection on the
+# certificate it generates at startup (errorlog 17821), and Encrypt=Strict always verifies.
+#
+# CONTAINER_CLI (default docker) names the CLI; Apple's `container` takes the same subcommands used here.
+# SQL Server 2022 has no network.forcestrict and took no strict connection in E2: this is for 2025 on.
+
+set -euo pipefail
+
+STEP="${1:-}"
+NAME="${2:-}"
+CA_OUT="${3:-}"
+CLI="${CONTAINER_CLI:-docker}"
+SA_PASSWORD="${MSSQL_TEST_PASS:-TestPassword1}"
+CONF=/opt/mssql/bin/mssql-conf
+
+if [[ -z "$STEP" ]] || [[ -z "$NAME" ]]; then
+    echo "Usage: $0 <certificate|force> <container> [ca_out]" >&2
+    exit 1
+fi
+
+# The server is back when a login works again, counted from the restart: the port alone answers earlier.
+restart_and_wait() {
+    local probe="$1"
+    "$CLI" stop "$NAME" > /dev/null
+    "$CLI" start "$NAME" > /dev/null
+    for _ in $(seq 1 60); do
+        if eval "$probe" > /dev/null 2>&1; then
+            return 0
+        fi
+        sleep 3
+    done
+    echo "ERROR: SQL Server in $NAME did not come back after the restart" >&2
+    "$CLI" logs "$NAME" 2>&1 | tail -20 >&2
+    exit 1
+}
+
+case "$STEP" in
+certificate)
+    if [[ -z "$CA_OUT" ]]; then
+        echo "ERROR: certificate needs <ca_out>, the host path for the CA's certificate" >&2
+        exit 1
+    fi
+    # Generated in the container, as the mssql user: the key is then its own, mode 400, as SQL Server wants.
+    "$CLI" exec "$NAME" sh -c '
+        set -e
+        cd /var/opt/mssql
+        openssl req -x509 -nodes -newkey rsa:2048 -subj "/CN=mssql-extension strict lane CA" \
+            -keyout ca.key -out ca.pem -days 7 \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2> /dev/null
+        openssl req -nodes -newkey rsa:2048 -subj "/CN=localhost" -keyout strict.key -out strict.csr 2> /dev/null
+        printf "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n" > strict.ext
+        openssl x509 -req -in strict.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out strict.pem -days 7 \
+            -extfile strict.ext 2> /dev/null
+        chmod 400 strict.key
+        rm -f ca.key strict.csr strict.ext'
+    "$CLI" exec "$NAME" "$CONF" set network.tlscert /var/opt/mssql/strict.pem > /dev/null
+    "$CLI" exec "$NAME" "$CONF" set network.tlskey /var/opt/mssql/strict.key > /dev/null
+    "$CLI" exec "$NAME" cat /var/opt/mssql/ca.pem > "$CA_OUT"
+    if ! grep -q "BEGIN CERTIFICATE" "$CA_OUT"; then
+        echo "ERROR: no CA certificate came out of $NAME" >&2
+        exit 1
+    fi
+    restart_and_wait "\"$CLI\" exec \"$NAME\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$SA_PASSWORD\" -C -Q 'SELECT 1'"
+    # Into a variable first: under pipefail `logs | grep -q` fails when grep leaves before logs has finished.
+    server_log=$("$CLI" logs "$NAME" 2>&1 || true)
+    if ! grep -q "strict.pem.*was successfully loaded for encryption" <<< "$server_log"; then
+        echo "ERROR: SQL Server did not load the lane's certificate" >&2
+        "$CLI" logs "$NAME" 2>&1 | grep -i certificate | tail -5 >&2
+        exit 1
+    fi
+    echo "Certificate configured; CA written to $CA_OUT."
+    ;;
+force)
+    if ! "$CLI" exec "$NAME" "$CONF" set network.forcestrict 1 > /dev/null; then
+        echo "ERROR: this server has no network.forcestrict (SQL Server 2025 or later is needed)" >&2
+        exit 1
+    fi
+    # sqlcmd -C cannot get in any more. The probe is a TLS-first handshake from inside the container,
+    # verified against the lane's CA: it succeeds only when the server is up AND takes strict connections.
+    # (Not the log's "ready" line counted across the restart: docker keeps a container's log over a
+    # restart and Apple's `container` starts it again.)
+    restart_and_wait "\"$CLI\" exec \"$NAME\" sh -c 'echo | openssl s_client -connect localhost:1433 -alpn tds/8.0 -CAfile /var/opt/mssql/ca.pem -verify_return_error 2>&1 | grep -q \"Verification: OK\\|Verify return code: 0\"'"
+    sleep 5
+    echo "Force Strict Encryption is on."
+    ;;
+*)
+    echo "ERROR: unknown step '$STEP'" >&2
+    exit 1
+    ;;
+esac
