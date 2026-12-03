@@ -657,7 +657,7 @@ SSCLRT_COLD SsclrtEncoder::Unwrap SsclrtEncoder::UnwrappedSign(const Figure &fig
 	}
 	if (offset != 0) {
 		// Round a pole: once, the sphere decides; more often, the ring crosses itself (STIsValid 0).
-		return std::fabs(offset) == 360 ? Unwrap::Sphere : Unwrap::Plane;
+		return std::fabs(offset) == 360 ? Unwrap::Sphere : Unwrap::Twice;
 	}
 	const auto y_at = [&](uint32_t i) { return Coordinate(figure, dims, i, 1); };
 	sign = 0;
@@ -802,7 +802,7 @@ SSCLRT_COLD void SsclrtEncoder::TrimScratch() const {
 	}
 }
 
-bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtremes &e, bool &on_sphere) const {
+bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtremes &e, int &on_sphere) const {
 	// GDAL's orientation: the polygon is the smaller part of the sphere (H 0) -- an exterior ring (attribute 2)
 	// counterclockwise, a hole clockwise -- decided in longitude / latitude as OGRLinearRing::isClockwise decides
 	// it: the turn at the lowest-rightmost vertex, a vertex of the hull, else (the vertex repeated, a neighbour on
@@ -810,16 +810,20 @@ bool SsclrtEncoder::Reversed(const Figure &figure, uint32_t dims, const RingExtr
 	// exactly the opposite answer (exact, but for a product past the smallest double, rounded alike both ways).
 	const uint32_t n = figure.count - 1;  // the closing point is the first; a ring has four points at least
 	int sign = 0;
-	on_sphere = false;
+	on_sphere = 0;
 	if (e.crosses || e.pole) {
 		const auto how = e.pole ? Unwrap::Sphere : UnwrappedSign(figure, dims, sign);
 		if (how == Unwrap::Sphere) {
 			bool bounds_area;
 			sign = SphereSign(figure, dims, bounds_area);
-			on_sphere = sign != 0 && bounds_area;
+			// An area whatever the sign: one of exactly a hemisphere's (a ring on the equator, the sum 2 pi) keeps its
+			// direction and holds (the review of #720: its V fell back to the plane's 0).
+			on_sphere = bounds_area ? 1 : 0;
+		} else if (how == Unwrap::Twice) {
+			on_sphere = -1;	 // round a pole more than once: it crosses itself (STIsValid 0)
 		}
 		TrimScratch();
-		if (how != Unwrap::Plane) {
+		if (how == Unwrap::Decided || how == Unwrap::Sphere) {
 			return figure.attribute == 2 ? sign < 0 : sign > 0;
 		}
 	}
@@ -934,12 +938,13 @@ EncodeStatus SsclrtEncoder::Write(const Record &r, uint8_t *dst, uint32_t srid, 
 				if (ring != EncodeStatus::Ok) {
 					return ring;
 				}
-				bool on_sphere;
+				int on_sphere;
 				reverse = Reversed(f, dims, extremes, on_sphere);
 				// A ring with an area on the sphere -- round a pole once, on a pole -- holds though its points line up
 				// in the plane (0 80, 120 80, -120 80): STIsValid answers 1 for it, and a V 0 made the server refuse
-				// STArea (measured on 2022, the review of #720).
-				holds = holds || on_sphere;
+				// STArea (measured on 2022, the review of #720). One round a pole more than once crosses itself, at
+				// any latitudes: it does not.
+				holds = on_sphere > 0 ? true : (on_sphere < 0 ? false : holds);
 			} else {
 				const auto ring = RingHolds(f, dims, nullptr, holds);
 				if (ring != EncodeStatus::Ok) {

@@ -520,7 +520,12 @@ A raw `mssql_scan` takes the type from UDT_INFO's type name (geometry, geography
     larger when its great-circle edges bulge past its other vertices (`POLYGON ((0 0, 170 10, 85 30, 0 0))` is kept, the
     server reading 490,881,194 km2), and one that lines up in the plane keeps V 0 and its direction, though `STIsValid`
     answers 1 for (0 0, 1 1, 2 2). Deciding every ring on the sphere costs about ten times the orientation step (26 ms
-    against 2.2 ms for a ring of a million points): open, the owner's. Detected beside the extremes (the longest
+    against 2.2 ms for a ring of a million points): a documented limit, by the owner's decision (2026-12-03), though
+    not a rare shape (the review of #720: `POLYGON ((0 60, 90 60, 45 65, 0 60))`, a 90-degree edge at 60 N, is written
+    as 99.86 % of the sphere; 237 of 3,000 random rings at high latitude); a polygon that needs the sphere is built on
+    the server (`geography::STGeomFromText` through `mssql_exec`, the text from the spatial extension). A ring of
+    exactly a hemisphere's area (the angles' sum 2 pi, a ring on the equator) keeps its direction and holds (V); a
+    ring round a pole more than once crosses itself, V 0 at any latitudes. Detected beside the extremes (the longest
     longitude step, a max a point: +7 % on the geography encoder, nothing measurable on a bulk insert of 100,000
     polygons), unwrapped only for such a ring. A value with no point carries no Z / M flag, as `STGeomFromWKB` stores
     the same WKB (#707), and a valid geography whose envelope the server finds wider than a hemisphere is the third

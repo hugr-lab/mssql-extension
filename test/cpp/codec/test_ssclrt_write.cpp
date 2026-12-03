@@ -355,6 +355,27 @@ int main() {
 		// Round the pole twice: the ring crosses itself, not valid (STIsValid 0).
 		auto twice = ring({0, 80, 120, 80, -120, 80, 0, 80, 120, 80, -120, 80, 0, 80});
 		Check(status == EncodeStatus::Ok && !valid(twice), "round the pole twice: not valid");
+		// At two latitudes too (the plane's V said 1: not collinear), as the server's STIsValid says (the review of
+		// #720).
+		auto twice_apart = ring({0, 80, 120, 80, -120, 80, 0, 70, 120, 70, -120, 70, 0, 80});
+		Check(status == EncodeStatus::Ok && !valid(twice_apart), "round the pole twice at two latitudes: not valid");
+		// A ring on the equator whose angles sum to 2 pi exactly (at -O1 and up): a hemisphere, valid either way round
+		// (its V fell back to the plane's 0), and written again alike.
+		const std::vector<double> equator = {163.03300831413981, 0, -128.17033367941062, 0, -42.757973543238961, 0,
+											 43.367227712963768, 0, 163.03300831413981,	 0};
+		for (const auto &points : {equator, backwards(equator)}) {
+			auto once = ring(points);
+			WkbDecoder decoder;
+			const bool read =
+				status == EncodeStatus::Ok && decoder.Read(once.data(), once.size(), true, false) == SpatialStatus::Ok;
+			std::vector<char> wkb(read ? decoder.Size() : 0);
+			if (read) {
+				decoder.Write(wkb.data());
+			}
+			auto again = Encode(e, std::vector<uint8_t>(wkb.begin(), wkb.end()), true, 4326, status);
+			Check(read && status == EncodeStatus::Ok && valid(once) && again == once,
+				  "a hemisphere on the equator: valid, written again alike");
+		}
 		// A 20-degree wedge across the antimeridian to the pole (212,858 km2): that vertex's longitude means nothing,
 		// so 0 90 and 180 90 decide alike (0 90 stored the rest of the globe).
 		auto wedge0 = settled({-170, 80, 170, 80, 0, 90, -170, 80}, "a wedge to the pole at 0 90");

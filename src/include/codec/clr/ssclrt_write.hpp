@@ -171,13 +171,15 @@ private:
 	//! ring's answer is the exact opposite and a ring written and read back is written again alike.
 	//! A ring across the antimeridian (`extremes.crosses`) is decided with its longitudes unwrapped -- each edge the
 	//! short way round, as the server draws it -- where the unwrapped ring closes (#706); a ring round a pole once, or
-	//! on a pole, on the sphere (SphereSign; the review of #720). `on_sphere`: decided there with a non-zero sign, so
-	//! the ring bounds an area whatever the plane says.
-	bool Reversed(const Figure &figure, uint32_t dims, const RingExtremes &extremes, bool &on_sphere) const;
+	//! on a pole, on the sphere (SphereSign; the review of #720). `on_sphere`: +1 when decided there and bounding an
+	//! area (it holds, whatever the plane says), -1 when it winds round a pole more than once (it crosses itself), else
+	//! 0 (the plane's V stands).
+	bool Reversed(const Figure &figure, uint32_t dims, const RingExtremes &extremes, int &on_sphere) const;
 	//! How UnwrappedSign decided: in the plane of unwrapped longitudes (`sign` set), or the ring is the sphere's to
-	//! decide (round a pole once, an edge of exactly 180 degrees), or the plane of the stored longitudes' (round a
-	//! pole more than once, a coordinate not finite: the write refuses or V says so).
-	enum class Unwrap : uint8_t { Decided, Sphere, Plane };
+	//! decide (round a pole once, an edge of exactly 180 degrees), or the plane of the stored longitudes' (a
+	//! coordinate not finite: the write refuses it), or the ring winds round a pole more than once (Twice: it crosses
+	//! itself, the plane's direction, V 0).
+	enum class Unwrap : uint8_t { Decided, Sphere, Plane, Twice };
 	//! The orientation sign of a ring across the antimeridian, its longitudes unwrapped from its first point.
 	Unwrap UnwrappedSign(const Figure &figure, uint32_t dims, int &sign) const;
 	//! +1 when the ring's smaller side on the sphere is on its left, -1 on its right, 0 at a hemisphere's area (or a
