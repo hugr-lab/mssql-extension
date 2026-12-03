@@ -2,6 +2,7 @@
 #include "azure/azure_secret_reader.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/secret/secret.hpp"
+#include "mssql_storage.hpp"
 
 namespace duckdb {
 
@@ -189,6 +190,31 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 		result->secret_map[MSSQL_SECRET_USE_ENCRYPT] = Value::BOOLEAN(true);
 	}
 
+	// Spec 098 D1: `encrypt` ('false' / 'true' / 'strict') beside the boolean use_encrypt. Both given and
+	// contradicting each other is an error here, where what the user wrote is still known (use_encrypt is
+	// always present in the stored secret, by its default).
+	auto encrypt_it = input.options.find(MSSQL_SECRET_ENCRYPT);
+	if (encrypt_it != input.options.end()) {
+		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
+		const string encrypt_error = MSSQLParseEncryptMode(encrypt_it->second.ToString(), mode);
+		if (!encrypt_error.empty()) {
+			throw InvalidInputException("MSSQL Error: %s", encrypt_error);
+		}
+		if (use_ssl_it != input.options.end() &&
+			use_ssl_it->second.GetValue<bool>() != (mode != tds::EncryptMode::Off)) {
+			throw InvalidInputException(
+				"MSSQL Error: the secret's 'encrypt' (%s) and 'use_encrypt' (%s) contradict "
+				"each other. Give one of them.",
+				encrypt_it->second.ToString(), use_ssl_it->second.ToString());
+		}
+		result->TrySetValue(MSSQL_SECRET_ENCRYPT, input);
+		auto trust_it = input.options.find(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE);
+		if (mode == tds::EncryptMode::Strict && trust_it != input.options.end() && !trust_it->second.IsNull() &&
+			trust_it->second.GetValue<bool>()) {
+			throw InvalidInputException("MSSQL Error: %s", MSSQLStrictWithTrustError());
+		}
+	}
+
 	// Spec 074: optional certificate policy. Absent means verify the server's
 	// certificate against the platform store and the host dialled.
 	result->TrySetValue(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE, input);
@@ -255,6 +281,7 @@ void RegisterMSSQLSecretType(ExtensionLoader &loader) {
 	create_func.named_parameters[MSSQL_SECRET_USER] = LogicalType::VARCHAR;
 	create_func.named_parameters[MSSQL_SECRET_PASSWORD] = LogicalType::VARCHAR;
 	create_func.named_parameters[MSSQL_SECRET_USE_ENCRYPT] = LogicalType::BOOLEAN;				 // Optional
+	create_func.named_parameters[MSSQL_SECRET_ENCRYPT] = LogicalType::VARCHAR;					 // Optional, spec 098
 	create_func.named_parameters[MSSQL_SECRET_TRUST_SERVER_CERTIFICATE] = LogicalType::BOOLEAN;	 // Optional, spec 074
 	create_func.named_parameters[MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE] = LogicalType::VARCHAR;	 // Optional, spec 074
 	create_func.named_parameters[MSSQL_SECRET_CATALOG] = LogicalType::BOOLEAN;		 // Optional, defaults to true

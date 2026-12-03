@@ -55,6 +55,12 @@ const char *TlsErrorCodeToString(TlsErrorCode code) {
 		return "TLS not available";
 	case TlsErrorCode::CERT_VERIFY_FAILED:
 		return "Server certificate verification failed";
+	case TlsErrorCode::NO_ANSWER:
+		return "No answer to the TLS handshake";
+	case TlsErrorCode::CLOSED_BEFORE_ANSWER:
+		return "Connection closed before the TLS handshake was answered";
+	case TlsErrorCode::ALPN_MISMATCH:
+		return "Server selected another ALPN protocol";
 	default:
 		return "Unknown TLS error";
 	}
@@ -219,6 +225,10 @@ std::string TlsTdsContext::GetTlsVersion() const {
 
 std::string TlsTdsContext::GetKeyExchangeGroup() const {
 	return impl_->tls ? impl_->tls->GetKeyExchangeGroup() : "";
+}
+
+std::string TlsTdsContext::GetAlpnSelected() const {
+	return impl_->tls ? impl_->tls->GetAlpnSelected() : "";
 }
 
 }  // namespace tds

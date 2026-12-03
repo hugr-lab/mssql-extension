@@ -318,7 +318,7 @@ TdsPacket TdsProtocol::BuildLogin7(const std::string &host, const std::string &u
 	packet.AppendUInt32LE(total_length);
 
 	// Offset 4: TDSVersion (4 bytes, LE)
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 
 	// Offset 8: PacketSize (4 bytes, LE)
 	packet.AppendUInt32LE(packet_size);
@@ -573,7 +573,7 @@ TdsPacket TdsProtocol::BuildLogin7WithSSPI(const std::string &client_hostname, c
 	// Length (4 bytes)
 	packet.AppendUInt32LE(total_length);
 	// TDSVersion
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 	// PacketSize
 	packet.AppendUInt32LE(packet_size);
 	// ClientProgVer
@@ -1851,7 +1851,7 @@ TdsPacket TdsProtocol::BuildLogin7WithFedAuth(const std::string &client_hostname
 	packet.AppendUInt32LE(total_length);
 
 	// Offset 4: TDSVersion (4 bytes, LE)
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 
 	// Offset 8: PacketSize (4 bytes, LE)
 	packet.AppendUInt32LE(packet_size);
@@ -2055,7 +2055,7 @@ TdsPacket TdsProtocol::BuildLogin7WithADAL(const std::string &client_hostname, c
 	packet.AppendUInt32LE(total_length);
 
 	// Offset 4: TDSVersion (4 bytes, LE)
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 
 	// Offset 8: PacketSize (4 bytes, LE)
 	packet.AppendUInt32LE(packet_size);

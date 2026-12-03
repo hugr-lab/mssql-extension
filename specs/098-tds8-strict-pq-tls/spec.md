@@ -93,14 +93,17 @@ Two rules follow for the client:
   fallback is a downgrade anyone on the path can force by dropping the first packets.
 - **The failure names the cause.** A strict handshake fails in two measured ways before any TLS byte comes
   back, and each gets its own wording:
-  - *The deadline passes with zero bytes read* (2017, 2019: the server takes the hello for a TDS header and
-    waits): "the server did not answer a TLS handshake; `Encrypt=Strict` needs SQL Server 2022 or later
+  - *The deadline passes with zero bytes read* (2017, 2019 with `openssl s_client`'s hello: the server
+    takes it for a TDS header and waits): "the server did not answer a TLS handshake; `Encrypt=Strict` needs SQL Server 2022 or later
     (TDS 8.0)". It costs the whole `mssql_connection_timeout` (as every login read since issue #302), once
     per attempt; nothing shorter tells a slow server from an old one.
-  - *The peer closes with zero bytes read* (2022, 2025 on the certificate they generate at startup; errorlog
-    17821): "the server closed the connection before a TLS handshake; under `Encrypt=Strict` SQL Server
-    needs a certificate configured for it (`network.tlscert` / `network.tlskey` on Linux, a certificate in
-    the computer's store on Windows; its errorlog says 17821)".
+  - *The peer closes with zero bytes read*: 2022, 2025 on the certificate they generate at startup
+    (errorlog 17821), **and 2019 with the extension's own hello** (found in PR 1: it closed at once, where
+    it waited on `s_client`'s; which of the two an old server does depends on the hello's bytes, read as a
+    TDS header). So this message names both causes: a server before 2022, or no certificate configured
+    for strict (`network.tlscert` / `network.tlskey` on Linux, the computer's store on Windows).
+  - *The certificate does not verify*: OpenSSL's reason, with `SSL_CERT_FILE` and `HostNameInCertificate`
+    as the ways out, never `TrustServerCertificate` (refused under strict).
   - Any other handshake failure keeps OpenSSL's reason, as today.
 
   And one for today's client, in PR 1 as well: a TDS 7.4 connection to a server with Force Strict
@@ -359,11 +362,34 @@ recording is worth.
 |---|---|
 | 0 | The key exchange group in the debug log and on `TdsSocket`; `TestEnableTls` asserts `X25519MLKEM768` against an in-process OpenSSL server under TLS 1.3 and a classical group under 1.2. E1. |
 | 0b | D2a's refactoring: one PRELOGIN exchange (`EstablishSession`, `ExchangePrelogin`) and one builder entry, `DecideEncryption` (`tds/tds_encryption.hpp`), `ConnectionSecurity` and `SetSecurity` in place of the `use_encrypt` parameters. Nothing changes on the wire (the PRELOGIN bytes are pinned); the one visible change is the Azure AD path's refusal wording. LOGIN7's version moves to PR 1. |
-| 1 | D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
+| 1 | **Done but for the strict lane** (see below). D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
 | 2 | D5: the `mssql_pool_stats` columns. |
 | 3 | D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. E3 on Windows, E5. |
 | 4 | `ServerCertificate`. |
 | 5 | E4 and whatever Azure's gateway needs. |
+
+### PR 1 as built
+
+- `TlsFraming::Direct` in `TdsSocket::EnableTls`; ALPN as plain data on `TlsOptions`, set by
+  `EstablishSession` (the TLS layer learns no TDS version). LOGIN7's version rides `Login7Features`, which
+  every builder already takes; `AcceptAcknowledgedVersion` checks the LOGINACK at the three login sites.
+- `MSSQLConnectionInfo::encrypt` is the enum (`UsesTls()` for the readers of the old boolean); one parser,
+  `MSSQLParseEncryptMode`, for the string, the URI and CREATE SECRET.
+- The in-process strict server is a function of its own (`ServeStrict`), not a parameter of `ServeTls`:
+  strict has no TDS packets around its handshake, so nothing of `ServeTls`'s body is shared.
+- **A bug the silent-server test found:** the socket is a blocking one, and the direct handshake's `recv`
+  waited for the server to hang up whatever the timeout said (the wrapped framing reads through a transport
+  with its own deadline). The BIO's direct read now waits for the socket up to the handshake's deadline.
+- Live, SQL Server 2025 on Apple `container`, CA-signed certificate, the CA in `SSL_CERT_FILE`: ATTACH by
+  connection string, URI and secret; TLS 1.3, ALPN `tds/8.0` selected, `protocol_version = 0x08000000` on
+  every pooled session; a 300,000-row CTAS through the bulk load, scans, INSERT / UPDATE / DELETE, a rolled
+  back transaction. With `network.forcestrict = 1`: strict connects, `Encrypt=true` / `false` get the hint.
+  2019: the close message, at once.
+- **Not in this PR: the strict lane in CI** (acceptance 6) and acceptance 1's CI half. It is a CI change
+  of its own (a CA-signed 2025 service container, the three DSN variables, the exclusion list) and goes
+  as PR 1b, before any release that documents strict. Not measured: Azure SQL Database, Fabric, Windows,
+  Kerberos / SSPI and FEDAUTH logins under strict (the paths call the same `EstablishSession`; only SQL
+  authentication was run against a server).
 
 ## Acceptance
 

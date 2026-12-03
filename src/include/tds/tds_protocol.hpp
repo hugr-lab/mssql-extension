@@ -72,6 +72,9 @@ struct Login7Features {
 	bool utf8_support;
 	//! VECTORSUPPORT (0x0E, spec 093 D4): the version to request, 0 for none.
 	uint8_t vector_version;
+	//! LOGIN7's TDSVersion (spec 098): TDS_VERSION_8_0 on a strict connection. Not a feature extension; it
+	//! rides here because every LOGIN7 builder already takes this struct.
+	uint32_t tds_version = TDS_VERSION_7_4;
 	bool Any() const {
 		return utf8_support || vector_version > 0;
 	}

@@ -98,6 +98,15 @@ struct TlsImplContext {
 	bool verify_certificate;
 	std::string expected_host;
 
+	// Spec 098: the ALPN protocol offered ("" for none).
+	std::string alpn;
+
+	// Spec 098: set while Handshake runs on the socket itself (no callbacks: TDS 8.0's framing). The socket
+	// is a blocking one, so the BIO's read waits for it to be readable up to this deadline first; without
+	// that a server that never answers held recv() until it hung up, whatever the handshake's timeout said.
+	bool direct_handshake = false;
+	std::chrono::steady_clock::time_point handshake_deadline;
+
 	TlsImplContext()
 		: ssl_ctx(nullptr),
 		  ssl(nullptr),
@@ -201,6 +210,33 @@ static int CustomBioRead(BIO *bio, char *buf, int len) {
 	// Direct socket I/O
 	int fd = impl->socket_fd;
 	MSSQL_TLS_DEBUG_LOG(3, "CustomBioRead: direct socket fd=%d, len=%d", fd, len);
+
+	if (impl->direct_handshake) {
+		const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(impl->handshake_deadline -
+																				std::chrono::steady_clock::now())
+							  .count();
+		const int wait_ms = left > 0 ? static_cast<int>(left) : 0;
+#ifdef _WIN32
+		fd_set fds;
+		FD_ZERO(&fds);
+		FD_SET(fd, &fds);
+		struct timeval tv;
+		tv.tv_sec = wait_ms / 1000;
+		tv.tv_usec = (wait_ms % 1000) * 1000;
+		const int ready = select(fd + 1, &fds, nullptr, nullptr, &tv);
+#else
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		const int ready = poll(&pfd, 1, wait_ms);
+#endif
+		if (ready <= 0) {
+			// Not readable by the deadline (or the wait was cut short): Handshake's loop looks at the clock.
+			BIO_set_retry_read(bio);
+			return -1;
+		}
+	}
 
 #ifdef _WIN32
 	int ret = recv(fd, buf, len, 0);
@@ -468,6 +504,22 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 		return false;
 	}
 
+	// Spec 098: ALPN, for TDS 8.0's "tds/8.0". The wire form is a length byte before each protocol name.
+	ctx_->alpn = options.alpn;
+	if (!ctx_->alpn.empty()) {
+		std::string wire(1, static_cast<char>(ctx_->alpn.size()));
+		wire += ctx_->alpn;
+		// 0 is success here, unlike most of OpenSSL.
+		if (ctx_->alpn.size() > 255 ||
+			SSL_set_alpn_protos(ctx_->ssl, reinterpret_cast<const unsigned char *>(wire.data()),
+								static_cast<unsigned int>(wire.size())) != 0) {
+			ctx_->last_error_code = 1;	// INIT_FAILED
+			ctx_->last_error = "Failed to set ALPN '" + ctx_->alpn + "': " + FormatOpenSSLError();
+			MSSQL_TLS_DEBUG_LOG(1, "Initialize: FAILED - %s", ctx_->last_error.c_str());
+			return false;
+		}
+	}
+
 	// Create custom BIO and attach to SSL
 	BIO_METHOD *bio_method = GetCustomBioMethod();
 	if (!bio_method) {
@@ -571,6 +623,15 @@ bool TlsImpl::Handshake(int timeout_ms) {
 
 	// Store timeout for BIO callbacks to use
 	ctx_->current_timeout_ms = timeout_ms;
+	ctx_->direct_handshake = !ctx_->send_callback && !ctx_->recv_callback;
+	ctx_->handshake_deadline = start + std::chrono::milliseconds(timeout_ms);
+	// Cleared on every way out of this function.
+	struct DirectHandshakeScope {
+		bool &flag;
+		~DirectHandshakeScope() {
+			flag = false;
+		}
+	} direct_scope{ctx_->direct_handshake};
 
 	// Set SSL to client mode
 	SSL_set_connect_state(ctx_->ssl);
@@ -584,7 +645,10 @@ bool TlsImpl::Handshake(int timeout_ms) {
 			auto elapsed =
 				std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 			if (elapsed >= timeout_ms) {
-				ctx_->last_error_code = 3;	// HANDSHAKE_TIMEOUT
+				// Spec 098: nothing read at all is its own code (a server before 2022 answers a TLS-first
+				// hello with silence); the wording stays, for the callers that do not tell them apart.
+				ctx_->last_error_code =
+					BIO_number_read(ctx_->bio) == 0 ? 11 /* NO_ANSWER */ : 3 /* HANDSHAKE_TIMEOUT */;
 				ctx_->last_error = "Timeout after " + std::to_string(elapsed) + "ms";
 				MSSQL_TLS_DEBUG_LOG(1, "Handshake: TIMEOUT");
 				return false;
@@ -631,11 +695,33 @@ bool TlsImpl::Handshake(int timeout_ms) {
 			}
 		}
 
-		// Other error
-		ctx_->last_error_code = 2;	// HANDSHAKE_FAILED
+		// Other error. Spec 098: the peer closing before one byte of the handshake is its own code (SQL
+		// Server closes a TLS-first connection when it has no certificate configured for strict).
+		const bool closed_unanswered =
+			BIO_number_read(ctx_->bio) == 0 &&
+			(ssl_error == SSL_ERROR_SYSCALL || ssl_error == SSL_ERROR_ZERO_RETURN || ctx_->peer_eof);
+		ctx_->last_error_code = closed_unanswered ? 12 /* CLOSED_BEFORE_ANSWER */ : 2 /* HANDSHAKE_FAILED */;
 		ctx_->last_error = "Handshake failed: " + FormatOpenSSLError();
 		MSSQL_TLS_DEBUG_LOG(1, "Handshake: FAILED - %s (ssl_error=%d)", ctx_->last_error.c_str(), ssl_error);
 		return false;
+	}
+
+	// Spec 098: a server that selected a protocol we did not offer is not the server we are talking TDS to.
+	// (OpenSSL's client refuses that itself; this is the same rule kept where it can be read.) One that
+	// selected none is accepted: SQL Server 2025 completes a strict handshake without ALPN (measured, E2).
+	if (!ctx_->alpn.empty()) {
+		const unsigned char *selected = nullptr;
+		unsigned int selected_len = 0;
+		SSL_get0_alpn_selected(ctx_->ssl, &selected, &selected_len);
+		const std::string chosen = selected ? std::string(reinterpret_cast<const char *>(selected), selected_len) : "";
+		if (!chosen.empty() && chosen != ctx_->alpn) {
+			ctx_->last_error_code = 13;	 // ALPN_MISMATCH
+			ctx_->last_error = "the server selected ALPN protocol '" + chosen + "', not '" + ctx_->alpn + "'";
+			MSSQL_TLS_DEBUG_LOG(1, "Handshake: FAILED - %s", ctx_->last_error.c_str());
+			return false;
+		}
+		MSSQL_TLS_DEBUG_LOG(1, "Handshake: ALPN offered '%s', server selected '%s'", ctx_->alpn.c_str(),
+							chosen.empty() ? "(none)" : chosen.c_str());
 	}
 
 	ctx_->handshake_complete = true;
@@ -879,6 +965,16 @@ std::string TlsImpl::GetTlsVersion() const {
 	}
 	const char *version = SSL_get_version(ctx_->ssl);
 	return version ? version : "";
+}
+
+std::string TlsImpl::GetAlpnSelected() const {
+	if (!ctx_->handshake_complete || !ctx_->ssl) {
+		return "";
+	}
+	const unsigned char *selected = nullptr;
+	unsigned int selected_len = 0;
+	SSL_get0_alpn_selected(ctx_->ssl, &selected, &selected_len);
+	return selected ? std::string(reinterpret_cast<const char *>(selected), selected_len) : "";
 }
 
 std::string TlsImpl::GetKeyExchangeGroup() const {
