@@ -4,6 +4,7 @@
 
 #include "backup/backup_boot.hpp"
 #include "backup/backup_function_common.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_xpress.hpp"
 #include "backup/backup_zstd.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -773,32 +774,158 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	return *fuzzy_;
 }
 
-bool OpenedBackup::HoldsTailReservation() const {
-	std::lock_guard<std::mutex> guard(fuzzy_lock_);
-	return fuzzy_memory_ != nullptr;
+bool OpenedBackup::HoldsReservations() const {
+	{
+		std::lock_guard<std::mutex> guard(fuzzy_lock_);
+		if (fuzzy_memory_) {
+			return true;
+		}
+	}
+	std::lock_guard<std::mutex> guard(columnstore_lock_);
+	return columnstore_memory_ != nullptr;
+}
+
+//! An upper bound of what reading a clustered columnstore's metadata holds at once (D17: reserved before it is read,
+//! the review of #719): its three base tables read side by side, each as decoded rows -- a value per column of every
+//! record its pages can hold, at the record's least size (its header, fixed part, column count and null bitmap) --
+//! with their pages' bytes for the values' heap, and the window of extents its read holds (32 at most). The pages are
+//! counted from the tables' IAM chains (their IAM pages only), walked side by side. A table the bootstrap tables
+//! cannot place, or whose chain lists more pages than the backup carries, counts nothing: its read throws, named.
+static uint64_t ColumnstoreReadBound(const PageStore &store, const BootstrapTables &tables) {
+	constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+	const char *const names[] = {"syscsrowgroups", "syscscolsegments", "syscsdictionaries"};
+	uint64_t bounds[3] = {0, 0, 0};
+	std::vector<std::function<void()>> jobs;
+	for (size_t k = 0; k < 3; k++) {
+		jobs.push_back([&, k]() {
+			try {
+				const SysObject *object = tables.SystemObject(names[k]);
+				if (!object) {
+					return;
+				}
+				const RowsetLayout layout = tables.BaseLayout(object->id);
+				const SysAllocUnit *unit = tables.FindInRowUnit(layout.rowset_id);
+				if (!unit) {
+					return;
+				}
+				const AuPages chain = ReadIamChain(store, unit->first_iam, unit->auid);
+				const uint64_t pages = chain.PageCount();
+				if (pages > store.PageCapacity()) {
+					return;	 // the read refuses it by name (UnitPages)
+				}
+				uint64_t fixed_end = 4;
+				for (const auto &c : layout.columns) {
+					fixed_end = std::max<uint64_t>(fixed_end, c.offset > 0 ? static_cast<uint64_t>(c.offset) + 1 : 0);
+				}
+				const uint64_t least = fixed_end + 2 + (layout.columns.size() + 7) / 8;
+				const uint64_t rows = pages * (PAGE_SIZE / least + 1);
+				uint64_t extents = chain.single_pages.empty() ? 0 : 1;
+				for (const auto &run : chain.extents) {
+					extents += run.count;
+				}
+				bounds[k] = pages * PAGE_SIZE +
+							rows * (sizeof(SystemRow) + layout.columns.size() * sizeof(SystemValue)) +
+							std::min<uint64_t>(32, extents) * EXTENT_BYTES;
+			} catch (FormatError &) {
+				return;	 // raised by the read itself, named
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	return bounds[0] + bounds[1] + bounds[2];
+}
+
+std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstore(ClientContext &context,
+																				  bool *built) const {
+	if (built) {
+		*built = false;
+	}
+	std::unique_lock<std::mutex> guard(columnstore_lock_);
+	while (columnstore_building_) {
+		// Another statement reads it: wait for it in slices, so an interrupt still ends this one.
+		columnstore_built_.wait_for(guard, std::chrono::milliseconds(100));
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	}
+	if (columnstore_) {
+		return columnstore_;
+	}
+	if (!columnstore_error_.empty()) {
+		throw FormatError(columnstore_error_);
+	}
+	if (!pages_ || !tables_) {
+		throw InternalException("backup: the columnstore metadata asked of an entry with no pages (EnsureTables)");
+	}
+	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
+	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(
+		BufferManager::GetBufferManager(context),
+		"backup file \"" + headers_->Path(headers_->families.front()->file) + "\": its columnstore metadata"));
+	std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+	columnstore_building_ = true;
+	guard.unlock();
+	try {
+		try {
+			// Reserved before it is read (D17): a bound from the tables' page counts, then what is kept.
+			memory->Hold(ColumnstoreReadBound(*pages_->store, *tables_));
+			metadata = std::make_shared<const columnstore::ColumnstoreMetadata>(
+				columnstore::ColumnstoreMetadata::Read(*pages_->store, *tables_, true));
+		} catch (FileChangedError &) {
+			throw;	// the file changed under the statement, which may not hold for the next one: not kept
+		} catch (PendingPageError &) {
+			throw;	// the scan's policy decides, statement by statement: not kept
+		} catch (ZeroCopyError &) {
+			throw;	// likewise (the review of #719: a FormatError, so it was kept for the entry's life)
+		} catch (FormatError &e) {
+			guard.lock();
+			columnstore_error_ = e.what();	// the metadata does not change under the entry: told again, not read
+			guard.unlock();
+			throw;
+		}
+		memory->Hold(metadata->MemoryBytes());	// memory the pool cannot give: refused by name, nothing kept
+	} catch (...) {
+		guard.lock();
+		columnstore_building_ = false;
+		columnstore_built_.notify_all();
+		throw;
+	}
+	guard.lock();
+	columnstore_ = std::move(metadata);
+	columnstore_memory_ = std::move(memory);
+	columnstore_building_ = false;
+	columnstore_built_.notify_all();
+	if (built) {
+		*built = true;
+	}
+	return columnstore_;
 }
 
 void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<OpenedBackup> &backup) {
 	// A summary the entry still holds reserved is weighed in first, so the cache's reservation counts it, and
 	// given back after (review: an entry put by a later statement, an attached one with the setting turned
 	// back on, was charged twice).
-	const bool holds = backup->HoldsTailReservation();
+	const bool holds = backup->HoldsReservations();
 	if (holds) {
 		backup->Reweigh();
 	}
 	cache.Put(key, backup);
 	if (holds) {
-		backup->ReleaseTailReservation();
+		backup->ReleaseReservations();
 	}
 }
 
-void OpenedBackup::ReleaseTailReservation() const {
-	std::unique_ptr<ReservedBytes> memory;
+void OpenedBackup::ReleaseReservations() const {
+	std::unique_ptr<ReservedBytes> tail;
+	std::unique_ptr<ReservedBytes> columnstore;
 	{
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
-		memory = std::move(fuzzy_memory_);
+		tail = std::move(fuzzy_memory_);
 	}
-	// Given back outside the lock (FreeReservedMemory only adjusts a counter).
+	{
+		std::lock_guard<std::mutex> guard(columnstore_lock_);
+		columnstore = std::move(columnstore_memory_);
+	}
+	// Given back outside the locks (FreeReservedMemory only adjusts a counter).
 }
 
 ReservedBytes::~ReservedBytes() {
@@ -833,6 +960,17 @@ const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStateme
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
 	return tail;
+}
+
+std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
+																			 const OpenedForStatement &opened) {
+	bool built = false;
+	auto metadata = opened.backup->Columnstore(context, &built);
+	if (built && !opened.cache_key.empty()) {
+		// As the tail's summary: the cache's reservation counts it from here, not held twice.
+		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
+	}
+	return metadata;
 }
 
 const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement &opened, const char *function) {
@@ -877,6 +1015,12 @@ bool OpenedBackup::Reweigh() {
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
 		if (fuzzy_) {
 			bytes += fuzzy_->MemoryBytes();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(columnstore_lock_);
+		if (columnstore_) {
+			bytes += columnstore_->MemoryBytes();
 		}
 	}
 	bytes += fuzziness_.MemoryBytes();

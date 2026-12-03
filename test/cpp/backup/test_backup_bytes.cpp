@@ -5,6 +5,7 @@
 // SIZE_MAX would hit.
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -35,9 +36,51 @@ std::string ErrorOf(F f) {
 	return "";
 }
 
+int runner_calls = 0;
+
+void CountingRunner(std::vector<std::function<void()>> &jobs) {
+	runner_calls++;
+	for (auto &job : jobs) {
+		job();
+	}
+}
+
+// Spec 088 7b (review of #719): RunSideBySide hands its jobs to the registered runner, unless a SerialSideBySide on
+// this thread asks for them one after another (a call whose max_threads is 1); nested scopes keep the outer one's.
+void SideBySideChecks() {
+	SetSideBySideRunner(&CountingRunner);
+	std::vector<int> order;
+	std::vector<std::function<void()>> jobs;
+	for (int i = 0; i < 3; i++) {
+		jobs.push_back([&order, i]() { order.push_back(i); });
+	}
+	RunSideBySide(jobs);
+	Check(runner_calls == 1 && order.size() == 3, "jobs go to the registered runner");
+	order.clear();
+	{
+		SerialSideBySide serial(true);
+		RunSideBySide(jobs);
+		{
+			SerialSideBySide inner(false);	// an inner scope that does not ask keeps the outer one's
+			RunSideBySide(jobs);
+		}
+	}
+	Check(runner_calls == 1 && order == std::vector<int>({0, 1, 2, 0, 1, 2}),
+		  "under SerialSideBySide(true) the jobs run in order on this thread, nested scopes too");
+	RunSideBySide(jobs);
+	Check(runner_calls == 2, "the scope gone, the runner takes them again");
+	{
+		SerialSideBySide not_serial(false);
+		RunSideBySide(jobs);
+	}
+	Check(runner_calls == 3, "SerialSideBySide(false) changes nothing");
+	SetSideBySideRunner(nullptr);
+}
+
 }  // namespace
 
 int main() {
+	SideBySideChecks();
 	std::cout << "ByteReader (spec 085 task 1)" << std::endl;
 
 	const std::vector<uint8_t> bytes = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x88, 0xFF, 0xFE};

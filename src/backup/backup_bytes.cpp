@@ -1,5 +1,7 @@
 #include "backup/backup_bytes.hpp"
 
+#include <atomic>
+
 namespace duckdb {
 namespace mssql {
 namespace backup {
@@ -55,6 +57,35 @@ std::string Utf16LeToUtf8(const uint8_t *data, size_t bytes, bool drop_trailing_
 		AppendUtf8(out, (u >= 0xD800 && u <= 0xDFFF) ? 0xFFFD : u);
 	}
 	return out;
+}
+
+// Set at every load of the extension, by any instance, to the same runner: atomic, so two loading at once do not race
+// (the review of #719).
+static std::atomic<SideBySideRunner> side_by_side{nullptr};
+
+void SetSideBySideRunner(SideBySideRunner runner) {
+	side_by_side.store(runner);
+}
+
+static thread_local bool serial_side_by_side = false;
+
+SerialSideBySide::SerialSideBySide(bool serial) : previous_(serial_side_by_side) {
+	serial_side_by_side = previous_ || serial;
+}
+
+SerialSideBySide::~SerialSideBySide() {
+	serial_side_by_side = previous_;
+}
+
+void RunSideBySide(std::vector<std::function<void()>> &jobs) {
+	const SideBySideRunner runner = side_by_side.load();
+	if (runner && jobs.size() > 1 && !serial_side_by_side) {
+		runner(jobs);
+		return;
+	}
+	for (auto &job : jobs) {
+		job();
+	}
 }
 
 }  // namespace backup

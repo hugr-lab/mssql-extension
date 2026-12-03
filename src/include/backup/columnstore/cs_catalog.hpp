@@ -152,6 +152,8 @@ public:
 	//! and their segments and dictionaries when read. A FormatError naming the table when it has no columnstore
 	//! rowset, or two in one partition.
 	ColumnstoreIndex IndexOf(const BootstrapTables &tables, int32_t object_id, const std::string &table) const;
+	//! What it holds, roughly (spec 088 task 7b: kept by the opened backup, reserved with DuckDB, weighed).
+	size_t MemoryBytes() const;
 
 private:
 	std::unordered_map<uint64_t, std::vector<Rowgroup>> rowgroups_;

@@ -4,6 +4,7 @@
 #include "backup/backup_iam.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <initializer_list>
 #include <set>
 
@@ -218,27 +219,83 @@ void PageRows(const Page &page, const RowsetLayout &layout, const std::function<
 // The live level-0 data pages of `unit`'s IAM chain, each handed to `page_fn`; `table` names it.
 void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std::string &table,
 					 const std::function<void(const Page &)> &page_fn) {
-	Page page;
-	// Spec 097 D8: an extent read once while its pages follow one another (the chain lists an extent's pages
-	// together), its pages taken from it: a container block decoded once, not per page. The chain's order kept.
-	ExtentCopy extent;
-	bool have_extent = false;
-	for (const PagePointer &at : UnitPages(store, unit)) {
-		const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
-		if (!have_extent || extent.file != at.file || extent.first != first) {
-			have_extent = false;
-			try {
-				if (!store.LoadExtent(at.file, at.page, extent)) {
-					continue;  // not live
-				}
-			} catch (FormatError &e) {
-				e.AddContext(" (reading " + table + ")");
-				throw;
-			}
-			have_extent = true;
+	const std::vector<PagePointer> pages = UnitPages(store, unit);
+	// Spec 097 D8: an extent read once (the chain lists an extent's pages together), its pages taken from it -- a
+	// container block decoded once, not per page --, the extents read side by side a window at a time (RunSideBySide:
+	// DuckDB's ASYNC pool; over a remote file each its own fetch, where they followed one another: the open's and a
+	// columnstore's metadata 0.2 s a page at 100 ms), then handed over in the chain's order. An extent's error is
+	// raised where its pages come, as the read one after another raised it.
+	struct Run {
+		uint16_t file;
+		uint32_t first;
+		size_t from;
+		size_t to;	// its pages in `pages`: [from, to)
+	};
+	std::vector<Run> runs;
+	for (size_t i = 0; i < pages.size(); i++) {
+		const uint32_t first = pages[i].page - pages[i].page % PAGES_PER_EXTENT;
+		if (runs.empty() || runs.back().file != pages[i].file || runs.back().first != first) {
+			runs.push_back(Run{pages[i].file, first, i, i + 1});
+		} else {
+			runs.back().to = i + 1;
 		}
-		if (ReadUnitDataPageIn(store, extent, unit, at, table, page)) {
-			page_fn(page);
+	}
+	constexpr size_t WINDOW = 32;  // extents: 2 MB of pages held at once
+	Page page;
+	for (size_t w = 0; w < runs.size(); w += WINDOW) {
+		const size_t n = std::min(WINDOW, runs.size() - w);
+		std::vector<ExtentCopy> copies(n);
+		std::vector<char> live(n, 0);
+		std::vector<std::exception_ptr> errors(n);
+		std::vector<std::function<void()>> jobs;
+		for (size_t k = 0; k < n; k++) {
+			jobs.push_back([&, k]() {
+				const Run &r = runs[w + k];
+				try {
+					live[k] = store.LoadExtent(r.file, pages[r.from].page, copies[k]) ? 1 : 0;
+				} catch (...) {
+					errors[k] = std::current_exception();
+				}
+			});
+		}
+		RunSideBySide(jobs);
+		for (size_t k = 0; k < n; k++) {
+			const Run &r = runs[w + k];
+			if (errors[k]) {
+				try {
+					std::rethrow_exception(errors[k]);
+				} catch (FormatError &e) {
+					e.AddContext(" (reading " + table + ")");
+					throw;
+				}
+			}
+			if (live[k]) {
+				for (size_t i = r.from; i < r.to; i++) {
+					if (ReadUnitDataPageIn(store, copies[k], unit, pages[i], table, page)) {
+						page_fn(page);
+					}
+				}
+				continue;
+			}
+			// Its first listed page not live: the rest of its pages one at a time, as before.
+			ExtentCopy extent;
+			bool have_extent = false;
+			for (size_t i = r.from + 1; i < r.to; i++) {
+				if (!have_extent) {
+					try {
+						if (!store.LoadExtent(pages[i].file, pages[i].page, extent)) {
+							continue;  // not live
+						}
+					} catch (FormatError &e) {
+						e.AddContext(" (reading " + table + ")");
+						throw;
+					}
+					have_extent = true;
+				}
+				if (ReadUnitDataPageIn(store, extent, unit, pages[i], table, page)) {
+					page_fn(page);
+				}
+			}
 		}
 	}
 }

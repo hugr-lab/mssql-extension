@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 
@@ -72,10 +74,54 @@ const Dictionary *ColumnstorePartition::FindDictionary(int32_t hbcolid, int32_t 
 	return nullptr;
 }
 
+size_t ColumnstoreMetadata::MemoryBytes() const {
+	size_t bytes = sizeof(*this);
+	for (const auto &r : rowgroups_) {
+		bytes += 64 + r.second.capacity() * sizeof(Rowgroup);
+	}
+	for (const auto &s : segments_) {
+		bytes += 64 + s.second.capacity() * sizeof(Segment);
+		for (const auto &x : s.second) {
+			bytes += x.data_ptr.capacity() > 15 ? x.data_ptr.capacity() : 0;
+		}
+	}
+	for (const auto &d : dictionaries_) {
+		bytes += 64 + d.second.capacity() * sizeof(Dictionary);
+		for (const auto &x : d.second) {
+			bytes += x.data_ptr.capacity() > 15 ? x.data_ptr.capacity() : 0;
+		}
+	}
+	return bytes;
+}
+
 ColumnstoreMetadata ColumnstoreMetadata::Read(const PageStore &store, const BootstrapTables &tables, bool segments) {
 	ColumnstoreMetadata m;
+	// The base tables read side by side (RunSideBySide, spec 097 D8: over a remote file each one's pages a chain of
+	// fetches), their errors raised in the order they are read below.
+	const std::vector<std::string> names =
+		segments ? std::vector<std::string>{"syscsrowgroups", "syscscolsegments", "syscsdictionaries"}
+				 : std::vector<std::string>{"syscsrowgroups"};
+	std::vector<SystemTable> read(names.size());
+	std::vector<std::exception_ptr> errors(names.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < names.size(); i++) {
+		jobs.push_back([&, i]() {
+			try {
+				read[i] = ReadSystemTable(store, tables, names[i]);
+			} catch (...) {
+				errors[i] = std::current_exception();
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	auto take = [&](size_t i) -> SystemTable {
+		if (errors[i]) {
+			std::rethrow_exception(errors[i]);
+		}
+		return std::move(read[i]);
+	};
 	{
-		const SystemTable t = ReadSystemTable(store, tables, "syscsrowgroups");
+		const SystemTable t = take(0);
 		const Fields f{t};
 		const size_t hobt = f.Need("hobt_id"), id = f.Need("segment_id"), version = f.Optional("version"),
 					 ds = f.Need("ds_hobtid"), rows = f.Need("row_count"), status = f.Need("status"),
@@ -95,7 +141,7 @@ ColumnstoreMetadata ColumnstoreMetadata::Read(const PageStore &store, const Boot
 		return m;
 	}
 	{
-		const SystemTable t = ReadSystemTable(store, tables, "syscscolsegments");
+		const SystemTable t = take(1);
 		const Fields f{t};
 		const size_t hobt = f.Need("hobt_id"), column = f.Need("column_id"), id = f.Need("segment_id"),
 					 version = f.Need("version"), encoding = f.Need("encoding_type"), rows = f.Need("row_count"),
@@ -128,7 +174,7 @@ ColumnstoreMetadata ColumnstoreMetadata::Read(const PageStore &store, const Boot
 		}
 	}
 	{
-		const SystemTable t = ReadSystemTable(store, tables, "syscsdictionaries");
+		const SystemTable t = take(2);
 		const Fields f{t};
 		const size_t hobt = f.Need("hobt_id"), column = f.Need("column_id"), id = f.Need("dictionary_id"),
 					 version = f.Need("version"), type = f.Need("type"), flags = f.Optional("flags"),

@@ -590,7 +590,51 @@ Costs follow E5§7, without its NCCI share.
    twin both ways, the locators, an attached backup's `cs_bk.dbo.cs_basic`; `test_backup_cs_rows` reads through the
    scan on DuckDB's tasks and on one.
 
-   Left for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
+   **7b, built (2026-12-02):**
+   - a rowgroup's blobs are read through the task's extents (`BlobPageFetch` over the scan's `OffRowExtents`, spec 097
+     task 4 part 3): a container block decoded once a task, where 7a decoded it for every page of a blob;
+   - a rowgroup's column blobs are read side by side on DuckDB's ASYNC pool (`BlobReadRunner`: `CallbackAsyncTask`s run
+     with the calling thread), a failed one read again in column order, so an error is the one the columns' order
+     meets first;
+   - the `syscs*` metadata is a lazy stage of the opened backup (`OpenedBackup::Columnstore`), read once and kept in
+     the opened-file cache, its memory reserved from DuckDB's pool (owner, 2026-12-01: refused by name when the pool
+     cannot give it, no custom threshold, no spill) and counted in the entry's estimate;
+   - a system table's extents are read a window of 32 at a time side by side, and the three `syscs*` tables side by
+     side (`RunSideBySide`, a DuckDB-free hook the extension points at `RunOnAsyncPool`).
+   - Memory and threads (the review of #719):
+     - **What reading side by side holds is reserved before it.** A rowgroup's open reserves the chunk and its blobs'
+       stored bytes, as one blob at a time did. The reads side by side also reserve another `stored` (each running
+       read holds a stored copy beside the unwrapped one) and two extents a read. Without room for that, the blobs
+       are read one after another.
+     - **The metadata's memory is reserved before it is read.** The bound comes from the three tables' IAM chains:
+       rows at the record's least size, their pages, a window of at most 32 extents. Then it is held at its size.
+       Measured on the columnstore fixture: 1.9 MB bound, 0.44 MB in use while read, 39 KB kept.
+     - **Threads.** With DuckDB's threads at 1, everything is read one after another on the calling thread. With the
+       call's `max_threads` at 1, its blobs and its columnstore metadata are (`SerialSideBySide`, review of #719: the
+       metadata went to the pool all the same); the backup's open, shared by every statement through the opened-file
+       cache, follows DuckDB's threads. With `max_threads` given, at most that many blobs (clamped to the threads) at
+       once. Otherwise a task a read: the ASYNC pool's threads bound reads that wait on the source, not the CPU.
+     - **Errors.** A zero-copied page of the metadata, like a pending one, is not kept with the entry.
+
+   Measured, a CCI of 10M rows (`SELECT count(*), sum(…)` of one column), 16 threads, main (before 7b) against this,
+   interleaved, medians of 3; 20 / 100 ms each way through spec 097's latency lab. Taken again after the review's
+   follow-up (reservations first, `max_threads`), with main merged (2026-12-03):
+
+   | form | local | 20 ms | 100 ms |
+   |---|---|---|---|
+   | plain | 0.041 / 0.051 s | 0.88 / 0.91 s | 2.63 / **1.92 s** |
+   | MS_XPRESS | 0.438 / **0.095 s** | 1.53 / **0.87 s** | 4.56 / **2.34 s** |
+   | encrypted | 0.164 / **0.067 s** | 1.36 / **1.00 s** | 3.90 / **2.11 s** |
+   | encrypted + MS_XPRESS | 0.453 / **0.109 s** | 1.25 / **0.72 s** | 3.33 / **1.64 s** |
+
+   The same rows either way. A plain backup's rowgroup was read through its file already: locally it pays about 10 ms
+   for the reads side by side and their reservations (0.039 / 0.044 s before the follow-up). The first run, before the
+   follow-up: local 0.399 / 0.082, 0.117 / 0.053, 0.407 / 0.087 s; 100 ms 4.55 / 2.30, 3.91 / 2.08, 3.24 / 1.62 s.
+
+   Left of the plan below: a segment's windows and ARCHIVE frame index, a global dictionary decoded once a statement
+   and shared, and C of #705's review (a reader's blobs held between calls).
+
+   The plan for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
    - the `syscs*` metadata read once per opened backup, a cached stage (7a reads it at each scan's init);
    - a unit's segments and dictionaries mapped by tree levels, one batch a level, their leaf maps kept in the opened
      backup's cache;
