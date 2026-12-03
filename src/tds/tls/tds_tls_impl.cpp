@@ -630,8 +630,11 @@ bool TlsImpl::Handshake(int timeout_ms) {
 
 	const char *cipher = SSL_get_cipher(ctx_->ssl);
 	const char *version = SSL_get_version(ctx_->ssl);
-	MSSQL_TLS_DEBUG_LOG(1, "Handshake: SUCCESS - %s, %s, peer certificate %s", version ? version : "unknown",
-						cipher ? cipher : "unknown",
+	// The key exchange group is what decides whether the session's keys are safe from a recording decrypted
+	// later (spec 098): a hybrid post-quantum group (X25519MLKEM768) exists under TLS 1.3 only.
+	const char *group = SSL_get0_group_name(ctx_->ssl);
+	MSSQL_TLS_DEBUG_LOG(1, "Handshake: SUCCESS - %s, %s, key exchange %s, peer certificate %s",
+						version ? version : "unknown", cipher ? cipher : "unknown", group ? group : "unknown",
 						ctx_->verify_certificate ? "verified" : "not verified (TrustServerCertificate)");
 
 	return true;
@@ -864,6 +867,15 @@ std::string TlsImpl::GetTlsVersion() const {
 	}
 	const char *version = SSL_get_version(ctx_->ssl);
 	return version ? version : "";
+}
+
+std::string TlsImpl::GetKeyExchangeGroup() const {
+	if (!ctx_->handshake_complete || !ctx_->ssl) {
+		return "";
+	}
+	// NULL when the key exchange used no group (RSA key transport, a resumed TLS 1.2 session).
+	const char *group = SSL_get0_group_name(ctx_->ssl);
+	return group ? group : "";
 }
 
 }  // namespace tds

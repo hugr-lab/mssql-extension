@@ -664,6 +664,15 @@ void TestEnableTls(const ServerIdentity &identity) {
 		Note("tls version, " + label, pair.socket.GetTlsVersion());
 		Check(pair.socket.GetTlsVersion() == shape.name && !pair.socket.GetTlsCipherSuite().empty(),
 			  std::string("as ") + shape.name + " with a cipher suite");
+		// Spec 098: the client restricts no group, so against a server of the same OpenSSL defaults TLS 1.3
+		// agrees on the hybrid post-quantum group, and TLS 1.2 (which has none) on a classical curve.
+		const std::string group = pair.socket.GetTlsKeyExchangeGroup();
+		Note("key exchange group, " + label, group);
+		if (shape.version == TLS1_3_VERSION) {
+			Check(group == "X25519MLKEM768", "TLS 1.3 agrees on X25519MLKEM768 by default");
+		} else {
+			Check(!group.empty() && group.find("MLKEM") == std::string::npos, "TLS 1.2 agrees on a classical group");
+		}
 		uint8_t unused = 0;
 		Check(!pair.socket.EnableTls(unused, 100, "", trust) && pair.socket.GetLastError() == "TLS is already enabled",
 			  "TLS cannot be enabled twice");
@@ -836,8 +845,8 @@ void TestTheRest(const ServerIdentity &identity) {
 	{
 		Pair pair;
 		Check(pair.socket.GetTlsVersion().empty() && pair.socket.GetTlsCipherSuite().empty() &&
-				  !pair.socket.IsTlsEnabled(),
-			  "a plain connection reports no TLS version or cipher");
+				  pair.socket.GetTlsKeyExchangeGroup().empty() && !pair.socket.IsTlsEnabled(),
+			  "a plain connection reports no TLS version, cipher or key exchange group");
 
 		// SendPacket writes the packet's header and payload.
 		TdsPacket packet(duckdb::tds::PacketType::SQL_BATCH);
