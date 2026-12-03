@@ -140,10 +140,9 @@ older files.
 ## What changes in the specs
 
 - **085 (fixes first):**
-  - the backup kind from SCIN offset 87; a log backup with bulk-logged data is read as a full today
-    (E25 §6);
-  - a page and an allocation unit only on records that change a page, and names for contexts 0x07,
-    0x14 and 0x19;
+  - the backup kind from SCIN offset 87, since a log backup with bulk-logged data was read as a full
+    (E25 §6), and names for contexts 0x07, 0x14 and 0x19: #723;
+  - a page and an allocation unit only on records that change a page;
   - `table_changes` compares by values where the record layouts differ. Today a REBUILD after an
     `ALTER COLUMN` lists every row (E25 §2).
 - **090:**

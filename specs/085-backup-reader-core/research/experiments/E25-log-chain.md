@@ -157,7 +157,10 @@ What does such a chain look like over a long window?
    - **Allocation:**
      - `SET_BITS` on PFS / GAM / SGAM / IAM / DIFF_MAP, `SET_FREE_SPACE`, PFS `MODIFY_ROW`, IAM
        `FORMAT_PAGE`, `CLEAR_GAM_BITS`, `BULK_EXT_ALLOCATION`, `CREATE_ALLOCCHAIN`;
-     - TRUNCATE and DROP TABLE are deallocations only (79 `SET_BITS` under context 0x19 in t3).
+     - TRUNCATE and DROP TABLE are deallocations only: allocation records, no row operation;
+     - the bulk loads mark their extents in the bulk-changed map: 79 `SET_BITS` under `LCX_ML_MAP`
+       (context 0x19) in t3, and one `CLEAR_GAM_BITS` under it in t4. That map is how a log backup
+       knows which extents to carry, and a redo of the data needs nothing from it.
    - **DDL is rows of the catalog's base tables**, changed through the same row operations on their
      pages, `ROOT_CHANGE` among them:
      - `sysschobjs`, `syscolpars`, `sysrscols`, `sysrowsets`, `sysallocunits`, `sysidxstats`;
@@ -199,7 +202,8 @@ What does such a chain look like over a long window?
    - **Page and allocation unit on records that change no page.**
      `mssql_backup_transaction_records` reports both anyway, for example `LOP_COMMIT_XACT` at
      "page 46357:9242316" (`analysis_page_on_commit.txt`).
-   - Contexts 0x07, 0x14 and 0x19 have no name.
+   - Contexts 0x07, 0x14 and 0x19 have no name. `fn_dump_dblog` calls them `LCX_DIAGNOSTICS`,
+     `LCX_BOOT_PAGE` and `LCX_ML_MAP` (named by #723, which fixes the kind too).
 
 **Consequences** (DQ-52 and `specs/090-backup-tail-recovery/files-as-base.md`):
 - **The import's P side comes from the files**, not the lake (3). The change listing between two
