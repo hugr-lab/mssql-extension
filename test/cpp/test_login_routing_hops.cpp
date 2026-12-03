@@ -505,6 +505,22 @@ std::vector<uint8_t> RouteWithoutLoginAckStream(uint16_t port) {
 // assert the factory was re-invoked per hop and the previous context freed.
 //===----------------------------------------------------------------------===//
 
+// The fake server speaks no TLS: every login here runs with Encrypt off, set as the pool factories set it
+// (spec 098 D2a: the mode is the connection's, not an Authenticate parameter).
+bool PlainAuthenticate(TdsConnection &conn) {
+	ConnectionSecurity security;
+	security.encrypt = EncryptMode::Off;
+	conn.SetSecurity(security);
+	return conn.Authenticate("sa", "pw", "TestDB");
+}
+
+bool PlainAuthenticateIntegrated(TdsConnection &conn, AuthenticatorFactory factory) {
+	ConnectionSecurity security;
+	security.encrypt = EncryptMode::Off;
+	conn.SetSecurity(security);
+	return conn.AuthenticateIntegrated("TestDB", std::move(factory));
+}
+
 struct AuthTrace {
 	std::vector<std::pair<std::string, uint16_t>> factory_calls;
 	int frees = 0;
@@ -539,7 +555,7 @@ void TestZeroHopLoginUnchanged() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", server.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 
 	CHECK(conn.GetState() == ConnectionState::Idle);
 	CHECK(conn.GetPort() == server.GetPort());
@@ -561,7 +577,7 @@ void TestSqlAuthSingleHopWithLoginAck() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 
 	CHECK(conn.GetState() == ConnectionState::Idle);
 	CHECK(conn.GetPort() == target_port);  // we ended up on the ROUTED server
@@ -583,7 +599,7 @@ void TestRouteWithoutLoginAckFollowsHop() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 
 	CHECK(conn.GetState() == ConnectionState::Idle);
 	CHECK(conn.GetPort() == target_port);
@@ -602,7 +618,7 @@ void TestPerHopPacketIdReset() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 
 	CHECK(target.FirstPacketIds().size() == 1);
 	CHECK(target.FirstPacketIds()[0] == 1);	 // the HOP's first packet, not 3 or 4
@@ -626,7 +642,7 @@ void TestHopLimitAborts() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", server.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false) == false);
+	CHECK(PlainAuthenticate(conn) == false);
 
 	CHECK(conn.GetState() == ConnectionState::Disconnected);
 	// ...and the connection is not "in" any database: GetDatabase() means the
@@ -652,7 +668,7 @@ void TestReusedConnectionRestartsPacketSequence() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", server.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 	CHECK(conn.GetDatabase() == "TestDB");
 	conn.Close();
 	// The other exit from "logged in": a normal close must leave the accessor
@@ -661,7 +677,7 @@ void TestReusedConnectionRestartsPacketSequence() {
 
 	// Same object, second login: PRELOGIN must be packet id 1 again.
 	CHECK(conn.Connect("127.0.0.1", server.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 
 	const std::vector<int> ids = server.FirstPacketIds();
 	CHECK(ids.size() == 2);
@@ -699,7 +715,7 @@ void TestRoutedTargetWithInstanceAndPortSuffix() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false));
+	CHECK(PlainAuthenticate(conn));
 
 	CHECK(conn.GetState() == ConnectionState::Idle);
 	CHECK(conn.GetPort() == target_port);  // rule 1: suffix beat the ENVCHANGE port
@@ -767,7 +783,7 @@ void TestUnreachableRoutedTargetFails() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false) == false);
+	CHECK(PlainAuthenticate(conn) == false);
 
 	CHECK(conn.GetState() == ConnectionState::Disconnected);
 	CHECK(conn.GetDatabase().empty());
@@ -800,7 +816,7 @@ void TestHopHonoursCallerConnectTimeout() {
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), /*timeout_seconds=*/2));
 	const auto started = std::chrono::steady_clock::now();
-	CHECK(conn.Authenticate("sa", "pw", "TestDB", /*use_encrypt=*/false) == false);
+	CHECK(PlainAuthenticate(conn) == false);
 	const auto elapsed = std::chrono::steady_clock::now() - started;
 
 	CHECK(conn.GetLastError().find("Failed to connect to routed server") != std::string::npos);
@@ -831,7 +847,7 @@ void TestIntegratedAuthFactoryRebuiltPerHop() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.AuthenticateIntegrated("TestDB", factory, /*use_encrypt=*/false));
+	CHECK(PlainAuthenticateIntegrated(conn, factory));
 
 	CHECK(conn.GetState() == ConnectionState::Idle);
 	CHECK(trace.factory_calls.size() == 2);						// gateway, then routed server
@@ -867,7 +883,7 @@ void TestIntegratedAuthFactoryNullOnHopNamesRoutedHost() {
 
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", gateway.GetPort(), 5));
-	CHECK(conn.AuthenticateIntegrated("TestDB", factory, /*use_encrypt=*/false) == false);
+	CHECK(PlainAuthenticateIntegrated(conn, factory) == false);
 
 	const std::string err = conn.GetLastError();
 	CHECK(err.find("routed server") != std::string::npos);
@@ -888,7 +904,7 @@ void TestIntegratedAuthNullFactoryFirstAttemptKeepsWording() {
 	TdsConnection conn;
 	CHECK(conn.Connect("127.0.0.1", server.GetPort(), 5));
 	auto factory = [](const std::string &, uint16_t) -> std::shared_ptr<IAuthenticator> { return nullptr; };
-	CHECK(conn.AuthenticateIntegrated("TestDB", factory, /*use_encrypt=*/false) == false);
+	CHECK(PlainAuthenticateIntegrated(conn, factory) == false);
 
 	CHECK(conn.GetLastError().find("compiled without Kerberos / SSPI support") != std::string::npos);
 	CHECK(conn.GetState() == ConnectionState::Disconnected);

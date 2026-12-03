@@ -16,7 +16,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
-#include "tds/tls/tds_tls_options.hpp"
+#include "tds/tds_encryption.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -76,6 +76,14 @@ struct MSSQLConnectionInfo {
 		options.verify_certificate = !trust_server_certificate;
 		options.expected_host = host_name_in_certificate;
 		return options;
+	}
+	// How every TdsConnection this info opens secures its transport (spec 098 D2a): the mode and the
+	// TLS layer's options, handed over together by TdsConnection::SetSecurity.
+	tds::ConnectionSecurity GetSecurity() const {
+		tds::ConnectionSecurity security;
+		security.encrypt = use_encrypt ? tds::EncryptMode::Mandatory : tds::EncryptMode::Off;
+		security.tls = GetTlsOptions();
+		return security;
 	}
 	bool connected = false;
 	bool catalog_enabled = true;  // Enable DuckDB catalog integration (false = raw query mode only)

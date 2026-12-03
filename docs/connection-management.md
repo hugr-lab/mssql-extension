@@ -133,7 +133,7 @@ Global singleton registry managing one pool per attached database context.
 `GetOrCreatePool()` creates a connection factory lambda that captures host, port, credentials, and TLS settings. The factory:
 1. Creates a `TdsConnection`
 2. Calls `Connect(host, port)` for TCP
-3. Calls `Authenticate(user, pass, db, use_encrypt)` for PRELOGIN + LOGIN7
+3. Calls `SetSecurity(…)` (the encryption mode and the TLS options, spec 098), then `Authenticate(user, pass, db)` for PRELOGIN + LOGIN7
 4. Returns the authenticated connection (or nullptr on failure)
 
 ## ConnectionProvider
