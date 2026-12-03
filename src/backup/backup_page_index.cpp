@@ -833,7 +833,9 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 	}
 	RunSideBySide(jobs);
 	for (size_t i = 0; i < ranks.size(); i++) {
-		reads_ += reads[i];
+		reads_ += reads[i];	 // every check was read, the ones after the deciding one too
+	}
+	for (size_t i = 0; i < ranks.size(); i++) {
 		if (errors[i]) {
 			std::rethrow_exception(errors[i]);
 		}

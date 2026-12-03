@@ -432,13 +432,14 @@ static constexpr size_t MAX_SYSTEM_TABLE_COLUMNS = 1024;
 //! MAX_SYSTEM_TABLE_COLUMNS columns is a FormatError (a damaged description).
 void ForEachRowsetRow(const PageStore &store, const SysAllocUnit &unit, const RowsetLayout &layout,
 					  const std::function<void(const SystemRow &)> &row);
-//! Spec 097 task 5: the system tables `units` (an open about to read them one after another) warmed: their IAM chains,
-//! then the first WARM_EXTENTS extents of each, read side by side (RunSideBySide) and dropped -- what stays is the file
-//! layer's cache, where the reads that follow find them (over a remote file one round of fetches where each table took
-//! its own, measured 0.22 s each at 100 ms). A null unit is skipped. Nothing fails here: a read's failure is left to
-//! the read that follows.
+//! Spec 097 task 5: the system tables `units` (an open about to read them one after another) warmed in two rounds:
+//! their IAM chains with the extents of each unit's first and root pages, then the first WARM_EXTENTS other extents of
+//! each, read side by side (RunSideBySide) and dropped -- what stays is the file layer's cache, where the reads that
+//! follow find them (over a remote file two rounds of fetches where each table took its own, measured 0.22 s each at
+//! 100 ms). A null unit is skipped. Nothing fails here: a read's failure is left to the read that follows.
 void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units);
-//! WarmUnits of the system base tables `names` (a name the database has no table of skipped).
+//! WarmUnits of the system base tables `names`: a name the database has no table of skipped, and one the bootstrap
+//! warmed already by its object id (once an opened backup; the model that calls this is built every statement).
 void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names);
 //! The pages the IAM chain of `unit` lists, in chain order (its single pages, then every page of its
 //! extents): each may hold none of the unit's rows (not live, an IAM page, an upper index level).

@@ -240,7 +240,8 @@ public:
 	size_t SampleCount() const;
 	//! The samples' and empty spans' memory, roughly (map nodes).
 	size_t MemoryBytes() const;
-	//! A sample's memory, as MemoryBytes counts it (its node in each map).
+	//! A sample's memory and an empty span's, as MemoryBytes counts them (a node in each map): the cap times it bounds
+	//! MemoryBytes, the spans being capped as the samples are.
 	static size_t SampleBytes();
 	//! Spec 097 task 5: at most `samples` kept (at least MIN_SAMPLES; MAX_SAMPLES until set): the DuckDB layer's share
 	//! of its memory limit. Past it the samples are thinned, not stopped (Keep).

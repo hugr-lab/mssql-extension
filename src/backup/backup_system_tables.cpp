@@ -1060,6 +1060,20 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 	return layout;
 }
 
+//! The model's base tables the bootstrap warms by their object ids, as they are on 2019, 2022 and 2025 (sysseobjvalues,
+//! sysscalartypes, sysclsobjs), the ones every model reads: once an opened backup, where the model is built every
+//! statement.
+static const int32_t BOOTSTRAP_WARMED_IDS[] = {9, 50, 64};
+
+static bool WarmedWithBootstrap(int32_t object_id) {
+	for (const int32_t id : BOOTSTRAP_WARMED_IDS) {
+		if (id == object_id) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units) {
 	// As many extents of a table as ForEachDataPage reads in a window: a larger table's later windows are read side by
 	// side as its pages are read.
@@ -1095,12 +1109,16 @@ void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &
 		}
 	}
 	RunSideBySide(jobs);
-	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it.
+	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it. The extents
+	// read with the chains are not read again.
 	std::map<std::pair<uint16_t, uint32_t>, std::vector<PagePointer>> extents;
 	for (const auto &unit_pages : pages) {
 		size_t taken = 0;
 		for (const auto &p : unit_pages) {
 			auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+			if (named.count(key)) {
+				continue;
+			}
 			auto it = extents.find(key);
 			if (it == extents.end()) {
 				if (taken == WARM_EXTENTS) {
@@ -1135,7 +1153,7 @@ void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, con
 	std::vector<const SysAllocUnit *> units;
 	for (const auto &name : names) {
 		const SysObject *object = tables.SystemObject(name);
-		if (!object) {
+		if (!object || WarmedWithBootstrap(object->id)) {
 			continue;
 		}
 		try {
@@ -1452,16 +1470,16 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 						 [&](const SystemRow &r) { AddBootstrapRow(out, name, r); });
 	};
 	read("sysrowsets", AU_SYSROWSETS);
-	// Spec 097 task 5: the other three warmed side by side, and with them the base tables a catalog model reads next
-	// -- sysseobjvalues, syscsrowgroups, sysscalartypes, sysclsobjs, by their ids on 2022 and 2025 (9, 35, 50, 64),
-	// their units through sysrowsets (syscsrowgroups' is not (index << 48) | (id << 16), as the old tables' are): over
-	// a remote file one round of fetches where the bootstrap's tables took one and the model's another, a table's
-	// extents read past the file's head. An id that is another table's warms what the model does not read (at most
-	// WarmUnits' extents of it); the model finds its tables by name (ModelBuilder::Build warms them again).
+	// Spec 097 task 5: the other three warmed side by side, and with them the base tables every catalog model reads
+	// next -- sysseobjvalues, sysscalartypes, sysclsobjs, by their ids on 2019, 2022 and 2025 (BOOTSTRAP_WARMED_IDS),
+	// their units through sysrowsets: over a remote file one warm-up where the bootstrap's tables took one and the
+	// model's another, a table's extents read past the file's head. An id that is another table's warms what the model
+	// does not read (its IAM chain, at most WarmUnits' extents of it); the model finds its tables by name and warms
+	// those whose id is none of these (WarmSystemTables).
 	out.BuildIndexes();
 	std::vector<const SysAllocUnit *> warm = {out.AllocationUnit(AU_SYSSCHOBJS), out.AllocationUnit(AU_SYSCOLPARS),
 											  out.AllocationUnit(AU_SYSRSCOLS)};
-	for (const int32_t id : {9, 35, 50, 64}) {
+	for (const int32_t id : BOOTSTRAP_WARMED_IDS) {
 		for (const SysRowset *r : out.RowsetsOf(id)) {
 			if (r->index_id <= 1) {
 				warm.push_back(out.FindInRowUnit(r->rowset_id));

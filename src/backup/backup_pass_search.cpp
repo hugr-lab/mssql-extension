@@ -601,7 +601,9 @@ uint64_t PassSearch::Spacing() const {
 
 size_t PassSearch::SampleBytes() {
 	const size_t node = 4 * sizeof(void *);	 // as MemoryBytes counts a map node
-	return (sizeof(PassSample) + sizeof(uint64_t) + node) + (sizeof(ExtentId) + sizeof(uint64_t) + node);
+	// A sample's node in each map, and an empty span's: the cap bounds the spans too (KeepEmpty).
+	return (sizeof(PassSample) + sizeof(uint64_t) + node) + (sizeof(ExtentId) + sizeof(uint64_t) + node) +
+		   (2 * sizeof(uint64_t) + node);
 }
 
 void PassSearch::KeepEmpty(uint64_t from, uint64_t to) {

@@ -16,13 +16,12 @@ StatementFiles::StatementFiles(ClientContext &context, std::unique_ptr<ByteSourc
 	for (size_t i = 0; i < source_->FileCount(); i++) {
 		accesses_.emplace_back(new SourceAccess(*source_, i));
 	}
-	// Spec 097 task 5: a remote file's head and tail -- what every open reads first, the media header and the end
-	// (a container's chain end and seek index) -- fetched side by side, into the file layer's cache: one round trip
-	// where they took two, one after the other (measured: an open at 100 ms each way, HEAD + head + tail 0.65 s). A
-	// statement whose files are cached already fetches nothing. A failed fetch is the reads' to say.
+}
+
+void StatementFiles::FetchEdges(const std::vector<size_t> &files) const {
 	constexpr uint64_t EDGE = 4096;
 	std::vector<ByteRange> edges;
-	for (size_t i = 0; i < source_->FileCount(); i++) {
+	for (const size_t i : files) {
 		const uint64_t size = source_->FileSize(i);
 		if (!source_->IsRemote(i) || size == 0) {
 			continue;
@@ -43,7 +42,7 @@ StatementFiles::StatementFiles(ClientContext &context, std::unique_ptr<ByteSourc
 		CoalescePolicy policy;
 		policy.max_gap = 0;
 		auto batch = make_shared_ptr<FetchBatch>(Coalesce(edges, policy));
-		source_->FetchNow(context, batch);
+		source_->FetchNow(context_, batch);
 	}
 }
 

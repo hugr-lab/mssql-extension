@@ -1473,10 +1473,10 @@ CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_na
 }
 
 CatalogModel ModelBuilder::Build() {
-	// The base tables every model reads, and syscsrowgroups (empty in a database with no columnstore), warmed side by
-	// side (spec 097 task 5); sysobjvalues is read only where the scope has a use for it, and the partitioning tables
-	// only for a database with a partition scheme.
-	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues", "syscsrowgroups"});
+	// The base tables every model reads warmed side by side (spec 097 task 5) where the bootstrap did not warm them by
+	// their ids (a version whose ids differ); sysobjvalues and syscsrowgroups only where the scope has a use for them
+	// (below), and the partitioning tables only for a database with a partition scheme.
+	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues"});
 	const SystemTable classes = ReadSystemTable(store_, tables_, "sysclsobjs");
 	ReadSchemas(classes);
 	ReadTypes();
@@ -1523,6 +1523,33 @@ CatalogModel ModelBuilder::Build() {
 			}
 		}
 	}
+	// The columnstore metadata (syscsrowgroups) only where the scope describes a columnstore (its pages lie deep in
+	// the file too: a search of its own, 0.7 s of a views listing at 100 ms on a compressed container where it was
+	// warmed for every scope), warmed with the texts: one round where the two took one each.
+	bool columnstore_needed = false;
+	for (size_t i = 0; !columnstore_needed && i < table_objects.size() + views.size(); i++) {
+		const SysObject *o = i < table_objects.size() ? table_objects[i] : views[i - table_objects.size()];
+		std::string reason;
+		const std::string schema = SchemaOf(*o, reason);
+		if (i < table_objects.size() ? !scope_.WantsTable(schema, o->name) : !scope_.WantsView(schema, o->name)) {
+			continue;
+		}
+		for (const SysRowset *r : tables_.RowsetsOf(o->id)) {
+			// As AddRowset decides a table's shape: a heap's or clustered index's rowset in columnstore compression.
+			if (r->index_id <= 1 && r->compression >= 3 && tables_.FindInRowUnit(r->rowset_id)) {
+				columnstore_needed = true;
+				break;
+			}
+		}
+	}
+	std::vector<std::string> warm;
+	if (texts_needed) {
+		warm.push_back("sysobjvalues");
+	}
+	if (columnstore_needed) {
+		warm.push_back("syscsrowgroups");
+	}
+	WarmSystemTables(store_, tables_, warm);
 	if (texts_needed) {
 		ReadTexts();
 	}

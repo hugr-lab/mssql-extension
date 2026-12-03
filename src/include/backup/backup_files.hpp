@@ -44,6 +44,13 @@ public:
 	}
 	//! The source's file whose path is `path`, or FileCount() when none is.
 	size_t FileOf(const std::string &path) const;
+	//! Spec 097 task 5: the head and tail of each remote file of `files` -- what reading a file's headers reads
+	//! first, the media header and the end (a container's chain end and seek index) -- fetched side by side into the
+	//! file layer's cache: one round trip where they took two, one after the other (an open at 100 ms each way:
+	//! HEAD + head + tail 0.65 s). Called where the headers are about to be read (FillHeaders, a history's files),
+	//! not for a statement over an opened backup it finds cached, which reads neither. A failed fetch is the reads'
+	//! to say.
+	void FetchEdges(const std::vector<size_t> &files) const;
 
 private:
 	ClientContext &context_;

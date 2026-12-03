@@ -850,8 +850,10 @@ bool ContainerStream::PlaceByStride(uint64_t from, uint64_t to) const {
 	run->first = first;
 	run->count = count;
 	next->push_back(std::move(run));
-	runs_.store(next.get(), std::memory_order_release);
+	// Owned before it is published: a push_back that throws must not leave runs_ naming a freed list.
+	const RunList *published = next.get();
 	run_lists_.push_back(std::move(next));
+	runs_.store(published, std::memory_order_release);
 	return true;
 }
 
