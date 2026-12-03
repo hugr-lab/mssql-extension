@@ -77,9 +77,34 @@ void TestTrustServerCertificate() {
 	}
 	Check(threw, "FromConnectionString refuses it as ValidateConnectionString words it");
 	// Encrypt keeps its reading: an unknown word leaves the session encrypted.
-	Check(Parse(BASE + ";Encrypt=off")->use_encrypt && Parse(BASE + ";Encrypt=strict")->use_encrypt &&
-			  !Parse(BASE + ";Encrypt=no")->use_encrypt && !Parse(BASE + ";Encrypt=false")->use_encrypt,
+	Check(Parse(BASE + ";Encrypt=off")->UsesTls() && Parse(BASE + ";Encrypt=strict")->UsesTls() &&
+			  !Parse(BASE + ";Encrypt=no")->UsesTls() && !Parse(BASE + ";Encrypt=false")->UsesTls(),
 		  "Encrypt: no / false turn it off, any other word keeps it on");
+	// Spec 098 D1: the three modes, and the two refusals.
+	Check(Parse(BASE + ";Encrypt=Strict")->encrypt == tds::EncryptMode::Strict &&
+			  Parse(BASE + ";Encrypt=true")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt=mandatory")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt=off")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt=no")->encrypt == tds::EncryptMode::Off &&
+			  Parse(BASE)->encrypt == tds::EncryptMode::Mandatory,
+		  "Encrypt: strict is TDS 8.0, no is off, the default and every other word mandatory");
+	Check(Parse(BASE + ";Encrypt=Strict")->GetSecurity().encrypt == tds::EncryptMode::Strict &&
+			  Parse(BASE + ";Encrypt=Strict")->GetSecurity().tls.verify_certificate,
+		  "a strict connection's security: the mode, the certificate verified");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=Optional", false)
+				  .find("Encrypt=Optional is not supported") == 0,
+		  "Encrypt=Optional is refused: it is not the drivers' Optional");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=Strict;TrustServerCertificate=yes", false)
+					  .find("cannot be combined with TrustServerCertificate=true") != std::string::npos &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TrustServerCertificate=true;Encrypt=strict", false)
+					  .find("cannot be combined") != std::string::npos,
+		  "Encrypt=Strict with TrustServerCertificate=true is refused, in either order");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=Strict;TrustServerCertificate=no", false)
+				  .empty() &&
+			  MSSQLConnectionInfo::ValidateConnectionString(
+				  BASE + ";Encrypt=Strict;HostNameInCertificate=sql.example.com", false)
+				  .empty(),
+		  "Encrypt=Strict with TrustServerCertificate=no, or with HostNameInCertificate, is taken");
 }
 
 void TestPort() {
@@ -159,7 +184,7 @@ void TestForms() {
 	auto uri = Parse(
 		"mssql://us%40er:p%3Aw@host%5CINST:1500/my%20db?encrypt=false&applicationname=a%20b&schema_filter=%5Edbo");
 	Check(uri->user == "us@er" && uri->password == "p:w" && uri->host == "host" && uri->instance_name == "INST" &&
-			  uri->port == 1500 && uri->database == "my db" && !uri->use_encrypt && uri->application_name == "a b" &&
+			  uri->port == 1500 && uri->database == "my db" && !uri->UsesTls() && uri->application_name == "a b" &&
 			  uri->schema_filter == "^dbo",
 		  "a URI's parts are URL-decoded and its parameters read");
 	Check(Parse("mssql://u:p@ss@h/d")->password == "p@ss", "a URI's password may hold an unencoded '@'");

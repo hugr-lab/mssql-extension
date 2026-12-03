@@ -167,7 +167,7 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 
 | ADO.NET key / URI parameter / secret field | Default | Meaning |
 |---|---|---|
-| `Encrypt` / `encrypt` / `use_encrypt` | `true` | Encrypt the session. `false` sends no TLS at all, the login packet included, and the two options below are ignored. |
+| `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. |
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
 | `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. |
 
@@ -200,6 +200,60 @@ Add `TrustServerCertificate=yes`, which is what `sqlcmd -C` does. The reason in
 the message is OpenSSL's own (`self-signed certificate`, `unable to get local
 issuer certificate`, `hostname mismatch`, `certificate has expired`), so it can
 be searched for.
+
+#### Strict encryption (TDS 8.0)
+
+`Encrypt=Strict` starts TLS before any other byte is sent, as HTTPS does, where `Encrypt=true` first
+exchanges a cleartext PRELOGIN and then runs the TLS handshake inside TDS packets. It needs SQL Server 2022
+or later (Azure SQL Database, Azure SQL Managed Instance), and it is the only way to reach a server set to
+**Force Strict Encryption**.
+
+```sql
+ATTACH 'Server=sql.example.com,1433;Database=Sales;User Id=app;Password=...;Encrypt=Strict' AS db (TYPE mssql);
+ATTACH 'mssql://app:...@sql.example.com:1433/Sales?encrypt=strict' AS db (TYPE mssql);
+CREATE SECRET prod (TYPE mssql, host 'sql.example.com', port 1433, database 'Sales', user 'app', password '...',
+                    encrypt 'strict');
+```
+
+What it asks of the server and of you:
+
+- **A certificate configured on the server.** SQL Server refuses a strict connection on the certificate it
+  generates at startup (its errorlog says 17821). On Linux set `network.tlscert` and `network.tlskey` in
+  `mssql.conf`; on Windows install a certificate in the computer's store.
+- **The certificate is always verified.** `TrustServerCertificate=true` beside `Encrypt=Strict` is an
+  error. For a private CA, put it in the system's trust store or name it in `SSL_CERT_FILE`;
+  `HostNameInCertificate` works as above.
+- **No fallback.** A strict connection that fails is not retried with `Encrypt=true`: anyone on the
+  network path could force that retry.
+
+What you see when it cannot work:
+
+| Message | Cause |
+|---|---|
+| `the server did not answer a TLS handshake … needs SQL Server 2022 or later` | An older server takes the TLS hello for a TDS packet and waits. The attempt costs the whole connection timeout. |
+| `the server closed the connection before a TLS handshake` | Either an older server, or a 2022+ server with no certificate configured for strict connections. |
+| `Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict` | You used `Encrypt=true` or `false` against a server with Force Strict Encryption on. |
+
+Which servers: SQL Server 2025 on Linux is tested. SQL Server 2022 on Linux did not accept a strict
+connection in any configuration we tried; 2022 on Windows, Azure SQL Database and Fabric are not yet
+tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
+
+Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. With `MSSQL_DEBUG=1` the handshake
+line shows the version, the cipher, the key exchange group and the ALPN protocol the server selected.
+
+#### Post-quantum key exchange
+
+The extension brings its own OpenSSL (3.5 or later) on every platform and offers the hybrid group
+`X25519MLKEM768` in every TLS 1.3 handshake. Whether a connection uses it is the server's side:
+
+- Under `Encrypt=true` SQL Server answers with TLS 1.2, which has no post-quantum group. This is so for
+  2017 to 2025, whatever the server allows.
+- Under `Encrypt=Strict` SQL Server 2025 reaches TLS 1.3, and agrees on `X25519MLKEM768` once the TLS
+  library under it has ML-KEM: on Linux OpenSSL 3.5 or later (no SQL Server image ships it today; 2025's
+  has 3.0), on Windows Schannel with the ML-KEM groups enabled (Windows Server 2025 with the 2026 updates).
+- The Schannel settings on the **client** machine (`Enable-TlsEccCurve`) do nothing for this extension.
+- For a server that cannot do this (2017, 2019), the traffic can only be protected from outside TDS: a
+  tunnel whose own key exchange is post-quantum, or an upgrade.
 
 #### Where the trusted roots come from
 

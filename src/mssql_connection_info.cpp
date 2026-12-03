@@ -165,6 +165,35 @@ static void SecretString(const KeyValueSecret &secret, const char *key, string &
 	}
 }
 
+//! Encrypt's value (spec 098 D1), shared by the connection string, the URI and the secret's `encrypt`.
+//! "no" / "false" / "0": off. "strict": TDS 8.0. "optional" is refused: the Microsoft drivers' Optional
+//! still encrypts the login, this extension's `false` sends no TLS at all, and a spelling that promised
+//! theirs would mislead. Any other word keeps the session encrypted under TDS 7.4, the safe side, as before.
+string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out) {
+	auto value = StringUtil::Lower(raw);
+	StringUtil::Trim(value);
+	if (value == "optional") {
+		return "Encrypt=Optional is not supported. This extension's Encrypt=false sends no TLS at all, which is "
+			   "not the Microsoft drivers' Optional (an encrypted login). Use Encrypt=false, Encrypt=true or "
+			   "Encrypt=Strict.";
+	}
+	if (value == "no" || value == "false" || value == "0") {
+		out = tds::EncryptMode::Off;
+	} else if (value == "strict") {
+		out = tds::EncryptMode::Strict;
+	} else {
+		out = tds::EncryptMode::Mandatory;
+	}
+	return "";
+}
+
+string MSSQLStrictWithTrustError() {
+	return "Encrypt=Strict always verifies the server's certificate and cannot be combined with "
+		   "TrustServerCertificate=true. Remove TrustServerCertificate; if the certificate is issued for another "
+		   "name use HostNameInCertificate, and if its CA is not in the system's trust store name it in "
+		   "SSL_CERT_FILE.";
+}
+
 static void SecretBool(const KeyValueSecret &secret, const char *key, bool &out) {
 	auto value = secret.TryGetValue(key);
 	if (!value.IsNull()) {
@@ -173,7 +202,7 @@ static void SecretBool(const KeyValueSecret &secret, const char *key, bool &out)
 }
 
 //! Where to connect and as whom, and the TLS and catalog switches. Absent switches keep the struct's
-//! defaults: use_encrypt true, the certificate verified against the host dialled (spec 074), the catalog on.
+//! defaults: Encrypt mandatory, the certificate verified against the host dialled (spec 074), the catalog on.
 static void ReadSecretEndpoint(const KeyValueSecret &kv_secret, MSSQLConnectionInfo &result) {
 	result.host = kv_secret.TryGetValue("host").ToString();
 	auto port_val = kv_secret.TryGetValue("port");
@@ -187,8 +216,22 @@ static void ReadSecretEndpoint(const KeyValueSecret &kv_secret, MSSQLConnectionI
 	result.user = kv_secret.TryGetValue("user").ToString();
 	result.password = kv_secret.TryGetValue("password").ToString();
 
-	SecretBool(kv_secret, "use_encrypt", result.use_encrypt);
+	bool use_encrypt = true;
+	SecretBool(kv_secret, "use_encrypt", use_encrypt);
+	result.encrypt = use_encrypt ? tds::EncryptMode::Mandatory : tds::EncryptMode::Off;
+	// Spec 098: `encrypt`, when given, decides (CREATE SECRET has refused a contradiction and a bad word).
+	string encrypt_word;
+	SecretString(kv_secret, "encrypt", encrypt_word);
+	if (!encrypt_word.empty()) {
+		const string encrypt_error = MSSQLParseEncryptMode(encrypt_word, result.encrypt);
+		if (!encrypt_error.empty()) {
+			throw InvalidInputException("MSSQL Error: %s", encrypt_error);
+		}
+	}
 	SecretBool(kv_secret, "trust_server_certificate", result.trust_server_certificate);
+	if (result.encrypt == tds::EncryptMode::Strict && result.trust_server_certificate) {
+		throw InvalidInputException("MSSQL Error: %s", MSSQLStrictWithTrustError());
+	}
 	SecretString(kv_secret, "host_name_in_certificate", result.host_name_in_certificate);
 	// When false, catalog integration is disabled (raw query mode only)
 	SecretBool(kv_secret, "catalog", result.catalog_enabled);
@@ -515,6 +558,8 @@ static string ValidateServerPort(const string &server) {
 	return "";
 }
 
+static bool FlagValue(const string &raw);
+
 string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_string, bool azure_auth) {
 	if (connection_string.empty()) {
 		return "Connection string cannot be empty.";
@@ -565,6 +610,19 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 		return "TrustServerCertificate must be yes or no (also true / false, 1 / 0).";
 	}
 
+	// Spec 098 D1 / D3: Encrypt's words, and strict with an unverified certificate.
+	auto encrypt = params.find("encrypt");
+	if (encrypt != params.end()) {
+		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
+		const string encrypt_error = MSSQLParseEncryptMode(encrypt->second, mode);
+		if (!encrypt_error.empty()) {
+			return encrypt_error;
+		}
+		if (mode == tds::EncryptMode::Strict && trust != params.end() && FlagValue(trust->second)) {
+			return MSSQLStrictWithTrustError();
+		}
+	}
+
 	return "";	// Valid
 }
 
@@ -582,9 +640,8 @@ static void TakeParam(const case_insensitive_map_t<string> &params, const char *
 	}
 }
 
-//! "no" / "false" / "0" clear a flag; anything else sets it. Encrypt is read so (an unknown word keeps the
-//! session encrypted, which is the safe side); TrustServerCertificate only after ValidateConnectionString
-//! has refused every word but yes and no.
+//! "no" / "false" / "0" clear a flag; anything else sets it. TrustServerCertificate is read so, only after
+//! ValidateConnectionString has refused every word but yes and no.
 static bool FlagValue(const string &raw) {
 	auto value = StringUtil::Lower(raw);
 	return !(value == "no" || value == "false" || value == "0");
@@ -639,7 +696,10 @@ shared_ptr<MSSQLConnectionInfo> MSSQLConnectionInfo::FromConnectionString(const 
 	// independent: `Encrypt=true;TrustServerCertificate=false` is the canonical
 	// secure string. Under Encrypt=false there is no certificate and the other
 	// two are ignored. Absent keys keep the struct defaults.
-	TakeFlag(params, "encrypt", result->use_encrypt);
+	auto encrypt = params.find("encrypt");
+	if (encrypt != params.end()) {
+		MSSQLParseEncryptMode(encrypt->second, result->encrypt);  // its words were validated above
+	}
 	TakeFlag(params, "trustservercertificate", result->trust_server_certificate);
 	TakeParam(params, "hostnameincertificate", result->host_name_in_certificate);
 

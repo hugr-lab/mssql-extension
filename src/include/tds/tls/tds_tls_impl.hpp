@@ -98,6 +98,9 @@ public:
 	// Get the negotiated key exchange group ("X25519MLKEM768", "x25519", "secp384r1"; "" when there is none)
 	std::string GetKeyExchangeGroup() const;
 
+	// The ALPN protocol the server selected, "" when it selected none
+	std::string GetAlpnSelected() const;
+
 private:
 	std::unique_ptr<TlsImplContext> ctx_;
 };

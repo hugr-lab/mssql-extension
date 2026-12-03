@@ -1,0 +1,97 @@
+# name: test/sql/attach/attach_encrypt_strict.test
+# description: spec 098 -- Encrypt=Strict (TDS 8.0) is parsed in every form; its refused combinations are refused before anything is dialled
+# group: [attach]
+
+require mssql
+
+# No server here: the host does not resolve. An ATTACH that reaches "MSSQL connection validation failed"
+# was parsed and tried; one refused for its options never got that far.
+
+# Strict is taken in a connection string, in a URI, with TrustServerCertificate=no and with HostNameInCertificate.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict' AS strict_a (TYPE mssql);
+----
+MSSQL connection validation failed
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=strict;TrustServerCertificate=no;HostNameInCertificate=sql.example.com' AS strict_b (TYPE mssql);
+----
+MSSQL connection validation failed
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strict' AS strict_c (TYPE mssql);
+----
+MSSQL connection validation failed
+
+# Strict always verifies the certificate: TrustServerCertificate=true beside it is refused, in either order
+# and in a URI (spec 098 D3).
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;TrustServerCertificate=yes' AS strict_d (TYPE mssql);
+----
+Encrypt=Strict always verifies the server's certificate and cannot be combined with TrustServerCertificate=true
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;TrustServerCertificate=true;Encrypt=strict' AS strict_e (TYPE mssql);
+----
+cannot be combined with TrustServerCertificate=true
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strict&trustservercertificate=true' AS strict_f (TYPE mssql);
+----
+cannot be combined with TrustServerCertificate=true
+
+# The Microsoft drivers' Optional (an encrypted login) is not this extension's Encrypt=false (no TLS at all),
+# so the spelling is refused, not read as either (spec 098 D1).
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Optional' AS strict_g (TYPE mssql);
+----
+Encrypt=Optional is not supported
+
+# Every other word keeps its reading: the session encrypted under TDS 7.4.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=mandatory;TrustServerCertificate=yes' AS strict_h (TYPE mssql);
+----
+MSSQL connection validation failed
+
+# The secret: `encrypt` beside the boolean `use_encrypt`.
+statement ok
+CREATE SECRET strict_secret (TYPE mssql, host 'nonexistent.invalid.host', port 1433, database 'master', user 'sa', password 'test', encrypt 'strict');
+
+statement error
+ATTACH '' AS strict_i (TYPE mssql, SECRET strict_secret);
+----
+MSSQL connection validation failed
+
+statement ok
+DROP SECRET strict_secret;
+
+statement ok
+CREATE SECRET strict_agree (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'false', use_encrypt false);
+
+statement ok
+DROP SECRET strict_agree;
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', use_encrypt false);
+----
+contradict each other
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', trust_server_certificate true);
+----
+cannot be combined with TrustServerCertificate=true
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'optional');
+----
+Encrypt=Optional is not supported
+
+query I
+SELECT COUNT(*) FROM duckdb_databases() WHERE database_name LIKE 'strict_%';
+----
+0
+
+query I
+SELECT COUNT(*) FROM duckdb_secrets() WHERE name LIKE 'strict_%';
+----
+0

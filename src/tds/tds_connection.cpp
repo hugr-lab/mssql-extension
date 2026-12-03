@@ -254,9 +254,19 @@ bool TdsConnection::Authenticate(const std::string &username, const std::string 
 // socket ready for LOGIN7. Each authentication's attempt calls it (and a routing hop runs the attempt again).
 bool TdsConnection::EstablishSession(const PreloginRequest &request) {
 	if (security_.encrypt == EncryptMode::Strict) {
-		// TDS 8.0, TLS before any TDS byte: spec 098 PR 1.
-		last_error_ = "Encrypt=Strict (TDS 8.0) is not supported";
-		return false;
+		// TDS 8.0: TLS on the socket before any TDS byte, offering ALPN "tds/8.0"; PRELOGIN goes inside it.
+		// There is no fallback to TDS 7.4 from here: one would be a downgrade anyone on the path could
+		// force by dropping this handshake.
+		TlsOptions tls = security_.tls;
+		tls.alpn = TDS_8_ALPN;
+		if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, request.sni_hostname, tls,
+								TlsFraming::Direct)) {
+			last_error_ = socket_->GetLastError();	// worded by the socket, strict's causes named
+			return false;
+		}
+		tls_enabled_ = true;
+		MSSQL_CONN_DEBUG_LOG(1, "EstablishSession: strict (TDS 8.0), TLS on before PRELOGIN, ALPN selected '%s'",
+							 socket_->GetTlsAlpnSelected().c_str());
 	}
 
 	EncryptionOption answer = EncryptionOption::ENCRYPT_NOT_SUP;
@@ -281,12 +291,26 @@ bool TdsConnection::EstablishSession(const PreloginRequest &request) {
 		MSSQL_CONN_DEBUG_LOG(1, "EstablishSession: TLS enabled%s",
 							 request.sni_hostname.empty() ? "" : " (SNI override)");
 		return true;
-	case EncryptionAction::Plain:
 	case EncryptionAction::AlreadyEncrypted:
+		return true;  // strict: tls_enabled_ was set with the handshake above
+	case EncryptionAction::Plain:
 	default:
 		tls_enabled_ = false;
 		return true;
 	}
+}
+
+bool TdsConnection::AcceptAcknowledgedVersion(uint32_t acknowledged) {
+	if (security_.encrypt != EncryptMode::Strict || acknowledged == TDS_VERSION_8_0) {
+		return true;
+	}
+	// The server echoes the LOGIN7's version (measured, E2), so this only catches a server that does not
+	// speak 8.0 at all; what makes the connection strict is the order above.
+	char version[16];
+	snprintf(version, sizeof(version), "0x%08X", static_cast<unsigned>(acknowledged));
+	last_error_ =
+		std::string("Encrypt=Strict: the server acknowledged TDS version ") + version + ", not TDS 8.0 (0x08000000)";
+	return false;
 }
 
 // One PRELOGIN round trip: send, receive, parse. `answer` is the server's ENCRYPTION option.
@@ -317,6 +341,10 @@ bool TdsConnection::ExchangePrelogin(const PreloginRequest &request, EncryptionO
 	std::vector<uint8_t> response;
 	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
 		last_error_ = "Failed to receive PRELOGIN response: " + socket_->GetLastError();
+		if (security_.encrypt != EncryptMode::Strict && last_error_.find("closed") != std::string::npos) {
+			// A server with Force Strict Encryption on closes a TDS 7.x client here (measured, E2).
+			last_error_ += ". If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict";
+		}
 		return false;
 	}
 
@@ -728,6 +756,9 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 		return LoginAttemptOutcome::Failure;
 	}
 
+	if (!AcceptAcknowledgedVersion(login_response.tds_version)) {
+		return LoginAttemptOutcome::Failure;
+	}
 	spid_ = login_response.spid;
 	negotiated_packet_size_ = login_response.negotiated_packet_size;
 	ApplyNegotiatedFraming();
@@ -893,6 +924,10 @@ bool TdsConnection::AuthenticateIntegrated(const std::string &database, Authenti
 			}
 
 			if (login_response.success) {
+				if (!AcceptAcknowledgedVersion(login_response.tds_version)) {
+					authenticator->Free();
+					return LoginAttemptOutcome::Failure;
+				}
 				spid_ = login_response.spid;
 				negotiated_packet_size_ = login_response.negotiated_packet_size;
 				ApplyNegotiatedFraming();
@@ -1057,6 +1092,9 @@ LoginAttemptOutcome TdsConnection::DoLogin7(const std::string &username, const s
 		return LoginAttemptOutcome::Failure;
 	}
 
+	if (!AcceptAcknowledgedVersion(login_response.tds_version)) {
+		return LoginAttemptOutcome::Failure;
+	}
 	spid_ = login_response.spid;
 	// Use server-negotiated packet size from ENVCHANGE, or keep default if not received
 	negotiated_packet_size_ = login_response.negotiated_packet_size;

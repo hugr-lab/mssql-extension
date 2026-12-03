@@ -8,6 +8,9 @@ namespace tds {
 
 // TDS Protocol Version (TDS 7.4 for SQL Server 2019+)
 constexpr uint32_t TDS_VERSION_7_4 = 0x74000004;
+// TDS 8.0 (SQL Server 2022+, Encrypt=Strict): TLS before any TDS byte, ALPN "tds/8.0" (spec 098).
+constexpr uint32_t TDS_VERSION_8_0 = 0x08000000;
+constexpr const char *TDS_8_ALPN = "tds/8.0";
 
 // TDS Packet Types
 enum class PacketType : uint8_t {

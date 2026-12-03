@@ -19,7 +19,9 @@ constexpr const char *MSSQL_SECRET_PORT = "port";
 constexpr const char *MSSQL_SECRET_DATABASE = "database";
 constexpr const char *MSSQL_SECRET_USER = "user";
 constexpr const char *MSSQL_SECRET_PASSWORD = "password";
-constexpr const char *MSSQL_SECRET_USE_ENCRYPT = "use_encrypt";							   // Optional, defaults to true
+constexpr const char *MSSQL_SECRET_USE_ENCRYPT = "use_encrypt";	 // Optional, defaults to true
+// Spec 098 D1: 'false' / 'true' / 'strict'. Beside use_encrypt, which stays; given, it decides.
+constexpr const char *MSSQL_SECRET_ENCRYPT = "encrypt";
 constexpr const char *MSSQL_SECRET_TRUST_SERVER_CERTIFICATE = "trust_server_certificate";  // Optional, spec 074
 constexpr const char *MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE = "host_name_in_certificate";  // Optional, spec 074
 constexpr const char *MSSQL_SECRET_CATALOG = "catalog";									   // Optional, defaults to true

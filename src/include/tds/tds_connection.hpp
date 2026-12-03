@@ -339,7 +339,9 @@ private:
 
 	// The features this connection's LOGIN7 asks for.
 	Login7Features RequestedFeatures() const {
-		return Login7Features(request_utf8_support_, request_vector_support_ ? VECTOR_SUPPORT_REQUESTED_VERSION : 0);
+		Login7Features features(request_utf8_support_, request_vector_support_ ? VECTOR_SUPPORT_REQUESTED_VERSION : 0);
+		features.tds_version = security_.encrypt == EncryptMode::Strict ? TDS_VERSION_8_0 : TDS_VERSION_7_4;
+		return features;
 	}
 
 	// Size the socket's receive staging from the frame size the server confirmed
@@ -467,6 +469,8 @@ private:
 	// Spec 098 D2a: PRELOGIN and TLS in the order the mode asks for; the socket is ready for LOGIN7 after.
 	bool EstablishSession(const PreloginRequest &request);
 	bool ExchangePrelogin(const PreloginRequest &request, EncryptionOption &answer);
+	// Spec 098: under Encrypt=Strict the LOGINACK must acknowledge TDS 8.0. False (last_error_ set) otherwise.
+	bool AcceptAcknowledgedVersion(uint32_t acknowledged);
 	LoginAttemptOutcome DoLogin7(const std::string &username, const std::string &password, const std::string &database,
 								 const std::string &app_name);
 

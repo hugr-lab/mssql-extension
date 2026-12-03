@@ -50,8 +50,10 @@ int main() {
 #include "tds/tds_tls_handshake_transport.hpp"
 #endif
 
+using duckdb::tds::TDS_8_ALPN;
 using duckdb::tds::TdsPacket;
 using duckdb::tds::TdsSocket;
+using duckdb::tds::TlsFraming;
 using duckdb::tds::TlsOptions;
 
 namespace {
@@ -824,6 +826,223 @@ void TestEnableTls(const ServerIdentity &identity) {
 //------------------------------------------------------------------------------
 // What the cases above leave: moves, SendPacket, the framing's bounds, failures after the dial
 //------------------------------------------------------------------------------
+//! Spec 098: the server's side of a strict (TDS 8.0) connection -- TLS on the socket from its first byte,
+//! no TDS packet around the handshake. `alpn` is what it selects: "" for nothing, else that protocol whether
+//! the client offered it or not.
+enum class StrictFault { None, Silent, CloseOnHello };
+
+struct StrictSeen {
+	int first_byte = -1;  // of the connection: 0x16 is a TLS handshake record
+	bool handshake_done = false;
+	std::string offered;  // the client's ALPN list, wire form
+	Bytes application;
+};
+
+struct StrictAlpn {
+	std::string select;
+	StrictSeen *seen;
+};
+
+int SelectAlpn(SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen,
+			   void *arg) {
+	auto &alpn = *static_cast<StrictAlpn *>(arg);
+	alpn.seen->offered.assign(reinterpret_cast<const char *>(in), inlen);
+	if (alpn.select.empty()) {
+		return SSL_TLSEXT_ERR_NOACK;
+	}
+	*out = reinterpret_cast<const unsigned char *>(alpn.select.data());
+	*outlen = static_cast<unsigned char>(alpn.select.size());
+	return SSL_TLSEXT_ERR_OK;
+}
+
+void ServeStrict(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSeen &seen) {
+	uint8_t first = 0;
+	if (::recv(fd, &first, 1, MSG_PEEK) == 1) {
+		seen.first_byte = first;
+	}
+	if (fault == StrictFault::Silent) {
+		// What SQL Server 2017 / 2019 do with a hello they take for a TDS header: wait for the rest.
+		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+		::close(fd);
+		return;
+	}
+	if (fault == StrictFault::CloseOnHello) {
+		// What SQL Server 2022+ does with no certificate configured for strict (errorlog 17821).
+		::close(fd);
+		return;
+	}
+	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+	SSL_CTX_use_certificate(ctx, identity.cert);
+	SSL_CTX_use_PrivateKey(ctx, identity.key);
+	SSL_CTX_set_num_tickets(ctx, 0);
+	StrictAlpn alpn{std::move(select), &seen};
+	SSL_CTX_set_alpn_select_cb(ctx, SelectAlpn, &alpn);
+	SSL *ssl = SSL_new(ctx);
+	SSL_set_fd(ssl, fd);
+	seen.handshake_done = SSL_accept(ssl) == 1;
+	uint8_t buffer[4096];
+	while (seen.handshake_done) {
+		const int n = SSL_read(ssl, buffer, sizeof(buffer));
+		if (n <= 0) {
+			break;
+		}
+		seen.application.insert(seen.application.end(), buffer, buffer + n);
+		for (int i = 0; i < n; i++) {
+			buffer[i]++;
+		}
+		if (SSL_write(ssl, buffer, n) != n) {
+			break;
+		}
+	}
+	SSL_free(ssl);
+	SSL_CTX_free(ctx);
+	::close(fd);
+}
+
+void TestStrictTls(const ServerIdentity &identity) {
+	std::cout << "EnableTls, TlsFraming::Direct (TDS 8.0)" << std::endl;
+	TlsOptions strict;
+	strict.verify_certificate = false;	// the certificate policy is test_tls_verification's; one case below
+	strict.alpn = TDS_8_ALPN;
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 5;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		Check(enabled && pair.socket.IsTlsEnabled(), "the handshake completes (" + pair.socket.GetLastError() + ")");
+		Check(packet_id == 5, "and uses no TDS packet: the packet id is untouched");
+		Check(pair.socket.GetTlsVersion() == "TLSv1.3", "as TLS 1.3 (" + pair.socket.GetTlsVersion() + ")");
+		Check(pair.socket.GetTlsAlpnSelected() == "tds/8.0", "the server's ALPN selection is reported");
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+		Check(pair.socket.GetTlsKeyExchangeGroup() == "X25519MLKEM768",
+			  "on X25519MLKEM768 (" + pair.socket.GetTlsKeyExchangeGroup() + ")");
+#endif
+		const Bytes out = Pattern(20000, 7);
+		const bool sent = pair.socket.Send(out);
+		Bytes back;
+		uint8_t buffer[8192];
+		while (sent && back.size() < out.size()) {
+			const ssize_t n = pair.socket.Receive(buffer, sizeof(buffer), 5000);
+			if (n <= 0) {
+				break;
+			}
+			back.insert(back.end(), buffer, buffer + n);
+		}
+		Bytes expected = out;
+		for (auto &b : expected) {
+			b++;
+		}
+		pair.socket.Close();
+		server.join();
+		Check(back == expected && seen.application == out, "application bytes go through it both ways");
+		Check(seen.first_byte == 0x16, "the first byte on the wire is a TLS handshake record, not a TDS packet");
+		Check(seen.offered == std::string("\x07tds/8.0", 8), "the client offered ALPN tds/8.0 and nothing else");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		const std::string selected = pair.socket.GetTlsAlpnSelected();
+		pair.socket.Close();
+		server.join();
+		Check(enabled && selected.empty(), "a server that selects no ALPN protocol is accepted, as SQL Server 2025 is");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("http/1.1"),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && !pair.socket.IsTlsEnabled(),
+			  "a server that selects another protocol is refused (" + error + ")");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::Silent, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const auto start = std::chrono::steady_clock::now();
+		const bool enabled = pair.socket.EnableTls(packet_id, 300, "", strict, TlsFraming::Direct);
+		const auto took =
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && took >= 250 && took < 1400, "a server that never answers fails at the deadline");
+		Check(error.find("did not answer a TLS handshake") != std::string::npos &&
+				  error.find("SQL Server 2022 or later") != std::string::npos,
+			  "and the error names the cause: no TDS 8.0 before 2022 (" + error + ")");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::CloseOnHello, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && error.find("closed the connection before a TLS handshake") != std::string::npos &&
+				  error.find("17821") != std::string::npos &&
+				  error.find("older than SQL Server 2022") != std::string::npos,
+			  "a server that closes on the hello: both causes named (" + error + ")");
+	}
+	{
+		// The certificate is self-signed for another name: verification fails, and the advice must not be
+		// TrustServerCertificate, which Encrypt=Strict refuses.
+		TlsOptions verify = strict;
+		verify.verify_certificate = true;
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "sql.test.invalid", verify, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && error.find("certificate verification failed") != std::string::npos &&
+				  error.find("SSL_CERT_FILE") != std::string::npos &&
+				  error.find("TrustServerCertificate") == std::string::npos,
+			  "an unverifiable certificate: SSL_CERT_FILE advised, never TrustServerCertificate (" + error + ")");
+	}
+	{
+		// The wrapped framing's wording is untouched by the new error codes.
+		Pair pair;
+		ServerSeen seen;
+		std::thread server(ServeTls, pair.peer, std::cref(identity), ServerFault::Silent, size_t(1), TLS1_2_VERSION,
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		TlsOptions trust;
+		trust.verify_certificate = false;
+		const bool enabled = pair.socket.EnableTls(packet_id, 300, "", trust);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(
+			!enabled && error.find("TLS handshake failed: ") == 0 && error.find("Encrypt=Strict") == std::string::npos,
+			"TDS 7.x framing keeps its wording for a silent server (" + error + ")");
+	}
+}
+
 void TestTheRest(const ServerIdentity &identity) {
 	std::cout << "Moves, SendPacket, failures after the dial" << std::endl;
 	{
@@ -1203,6 +1422,7 @@ int main() {
 	TestPlainIo();
 	TestFraming();
 	TestEnableTls(identity);
+	TestStrictTls(identity);
 	TestTheRest(identity);
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
 	TestTransport();

@@ -674,8 +674,79 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError();
 }
 
+// Spec 098: a TLS-first (Encrypt=Strict) handshake fails in two measured ways before the server has sent one
+// byte of it, and each has one cause worth naming. Anything else keeps HandshakeError's wording.
+static std::string StrictHandshakeError(const TlsTdsContext &tls) {
+	if (tls.GetLastErrorCode() == TlsErrorCode::NO_ANSWER) {
+		// SQL Server 2017 / 2019 take the ClientHello for a TDS packet header and wait for the rest.
+		return "TLS handshake failed: the server did not answer a TLS handshake (" + tls.GetLastError() +
+			   "). Encrypt=Strict needs SQL Server 2022 or later (TDS 8.0); use Encrypt=true for an older server";
+	}
+	if (tls.GetLastErrorCode() == TlsErrorCode::CLOSED_BEFORE_ANSWER) {
+		// Two causes look the same from here (both measured): SQL Server 2022+ closes it, logging 17821, when
+		// it has only the certificate it generated at startup; and a server before 2022 may close on a hello
+		// it took for a malformed TDS packet (2019 did so with this client's hello, and waited on another's).
+		return "TLS handshake failed: the server closed the connection before a TLS handshake. Under "
+			   "Encrypt=Strict that means one of two things. The server is older than SQL Server 2022 and has "
+			   "no TDS 8.0: use Encrypt=true. Or it has no certificate configured for strict connections "
+			   "(network.tlscert / network.tlskey on Linux, a certificate in the computer's store on Windows; "
+			   "its errorlog then says 17821)";
+	}
+	if (tls.GetLastErrorCode() == TlsErrorCode::CERT_VERIFY_FAILED) {
+		// Not HandshakeError's advice: TrustServerCertificate is refused under strict (spec 098 D3).
+		return tls.GetLastError() +
+			   ". Encrypt=Strict always verifies the certificate: name its CA in SSL_CERT_FILE if the system's "
+			   "trust store does not have it, or set HostNameInCertificate=<name> if the certificate is valid "
+			   "but issued for a different name";
+	}
+	return HandshakeError(tls);
+}
+
+// TDS 7.x: the handshake's bytes travel inside TDS packets of type PRELOGIN.
+bool TdsSocket::HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms) {
+	// Set up TDS-wrapped I/O callbacks for the TLS handshake
+	// The TLS data must be sent inside TDS PRELOGIN packets (type 0x12)
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: setting up TDS-wrapped TLS I/O...");
+	auto transport = std::make_shared<TlsHandshakeTransport>(fd_, packet_id);
+	if (timeout_ms >= 0) {
+		// One deadline for the whole handshake, not a timeout per read (review of #617).
+		transport->SetDeadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+	}
+	TlsSendCallback send_cb = [transport](const uint8_t *data, size_t len) -> int {
+		return transport->Buffer(data, len);
+	};
+	TlsRecvCallback recv_cb = [transport](uint8_t *buf, size_t len, int timeout_ms) -> int {
+		return transport->Receive(buf, len, timeout_ms);
+	};
+
+	// Set the callbacks
+	tls_context_->SetBioCallbacks(std::move(send_cb), std::move(recv_cb));
+
+	// Perform TLS handshake (will use our TDS-wrapped callbacks)
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TDS-wrapped TLS handshake...");
+	if (!tls_context_->Handshake(timeout_ms)) {
+		last_error_ = HandshakeError(*tls_context_);
+		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
+		tls_context_->ClearBioCallbacks();
+		tls_context_.reset();
+		return false;
+	}
+
+	// What the handshake wrote last and nothing was read after: in TLS 1.3 the client's Finished. Kept bytes
+	// go out when the next read asks, and after the handshake no read comes through here -- it stayed in
+	// the buffer, TLS "enabled" and the server still waiting. (TLS 1.2 ends on a read: nothing is kept.)
+	if (!transport->Flush()) {
+		last_error_ = "TLS handshake failed: its last message could not be sent";
+		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - %s", last_error_.c_str());
+		tls_context_->ClearBioCallbacks();
+		tls_context_.reset();
+		return false;
+	}
+	return true;
+}
+
 bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string &sni_hostname,
-						  const TlsOptions &tls_options) {
+						  const TlsOptions &tls_options, TlsFraming framing) {
 	// For TDS 7.x, TLS handshake data must be wrapped in TDS PRELOGIN packets
 	// See MS-TDS spec: "If encryption was negotiated in TDS 7.x, the TDS client MUST
 	// initiate a TLS/SSL handshake, send to the server a TLS/SSL message obtained from
@@ -728,42 +799,17 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 		return false;
 	}
 
-	// Set up TDS-wrapped I/O callbacks for the TLS handshake
-	// The TLS data must be sent inside TDS PRELOGIN packets (type 0x12)
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: setting up TDS-wrapped TLS I/O...");
-	auto transport = std::make_shared<TlsHandshakeTransport>(fd_, packet_id);
-	if (timeout_ms >= 0) {
-		// One deadline for the whole handshake, not a timeout per read (review of #617).
-		transport->SetDeadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
-	}
-	TlsSendCallback send_cb = [transport](const uint8_t *data, size_t len) -> int {
-		return transport->Buffer(data, len);
-	};
-	TlsRecvCallback recv_cb = [transport](uint8_t *buf, size_t len, int timeout_ms) -> int {
-		return transport->Receive(buf, len, timeout_ms);
-	};
-
-	// Set the callbacks
-	tls_context_->SetBioCallbacks(std::move(send_cb), std::move(recv_cb));
-
-	// Perform TLS handshake (will use our TDS-wrapped callbacks)
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TDS-wrapped TLS handshake...");
-	if (!tls_context_->Handshake(timeout_ms)) {
-		last_error_ = HandshakeError(*tls_context_);
-		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
-		tls_context_->ClearBioCallbacks();
-		tls_context_.reset();
-		return false;
-	}
-
-	// What the handshake wrote last and nothing was read after: in TLS 1.3 the client's Finished. Kept bytes
-	// go out when the next read asks, and after the handshake no read comes through here -- it stayed in
-	// the buffer, TLS "enabled" and the server still waiting. (TLS 1.2 ends on a read: nothing is kept.)
-	if (!transport->Flush()) {
-		last_error_ = "TLS handshake failed: its last message could not be sent";
-		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - %s", last_error_.c_str());
-		tls_context_->ClearBioCallbacks();
-		tls_context_.reset();
+	if (framing == TlsFraming::Direct) {
+		// TDS 8.0: the handshake is on the socket itself (TlsImpl does direct socket I/O with no callbacks
+		// set), under the one deadline it is given.
+		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TLS handshake on the socket (TDS 8.0)...");
+		if (!tls_context_->Handshake(timeout_ms)) {
+			last_error_ = StrictHandshakeError(*tls_context_);
+			MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
+			tls_context_.reset();
+			return false;
+		}
+	} else if (!HandshakeInPreloginPackets(packet_id, timeout_ms)) {
 		return false;
 	}
 
@@ -772,9 +818,9 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 	// (the TLS layer is now established, further TDS packets go through it)
 	tls_context_->ClearBioCallbacks();
 
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: SUCCESS - cipher=%s, version=%s, key_exchange=%s",
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: SUCCESS - cipher=%s, version=%s, key_exchange=%s, alpn=%s",
 						   tls_context_->GetCipherSuite().c_str(), tls_context_->GetTlsVersion().c_str(),
-						   tls_context_->GetKeyExchangeGroup().c_str());
+						   tls_context_->GetKeyExchangeGroup().c_str(), tls_context_->GetAlpnSelected().c_str());
 	return true;
 }
 
@@ -794,6 +840,13 @@ std::string TdsSocket::GetTlsVersion() const {
 		return "";
 	}
 	return tls_context_->GetTlsVersion();
+}
+
+std::string TdsSocket::GetTlsAlpnSelected() const {
+	if (!tls_context_) {
+		return "";
+	}
+	return tls_context_->GetAlpnSelected();
 }
 
 std::string TdsSocket::GetTlsKeyExchangeGroup() const {

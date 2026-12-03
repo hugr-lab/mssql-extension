@@ -61,12 +61,17 @@ struct MSSQLConnectionInfo {
 	string database;
 	string user;
 	string password;
-	bool use_encrypt = true;  // Enable TLS encryption (default: true for security)
+	// Encrypt (spec 098 D1): Off (`false` / `no`: no TLS at all), Mandatory (the default: TDS 7.4 with TLS)
+	// or Strict (TDS 8.0, TLS before any TDS byte).
+	tds::EncryptMode encrypt = tds::EncryptMode::Mandatory;
+	bool UsesTls() const {
+		return encrypt != tds::EncryptMode::Off;
+	}
 	// Spec 074: the other two TLS options, as the Microsoft drivers define them.
 	// TrustServerCertificate (default false): skip verifying the server's
 	// certificate chain and name. HostNameInCertificate (default empty = the
 	// host dialled): the name the certificate must carry. Both ignored when
-	// use_encrypt is false -- there is no certificate then.
+	// Encrypt is off -- there is no certificate then.
 	bool trust_server_certificate = false;
 	string host_name_in_certificate;
 
@@ -81,7 +86,7 @@ struct MSSQLConnectionInfo {
 	// TLS layer's options, handed over together by TdsConnection::SetSecurity.
 	tds::ConnectionSecurity GetSecurity() const {
 		tds::ConnectionSecurity security;
-		security.encrypt = use_encrypt ? tds::EncryptMode::Mandatory : tds::EncryptMode::Off;
+		security.encrypt = encrypt;
 		security.tls = GetTlsOptions();
 		return security;
 	}
@@ -310,6 +315,12 @@ string MSSQLTranslateConnectionError(const string &error, const string &host, ui
 									 const string &database, uint32_t server_error = 0, uint8_t server_state = 0);
 
 string ResolveAppName(const MSSQLConnectionInfo &info);
+
+// Spec 098 D1: Encrypt's value into its mode ("" on success, else the refusal's text -- `optional`), and
+// the refusal of Encrypt=Strict beside TrustServerCertificate=true (D3). Shared by the connection string,
+// the URI and CREATE SECRET.
+string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out);
+string MSSQLStrictWithTrustError();
 
 //===----------------------------------------------------------------------===//
 // MSSQLStorageExtensionInfo - Shared state for storage extension
