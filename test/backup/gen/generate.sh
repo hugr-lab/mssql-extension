@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more bulk_logged"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -57,6 +57,10 @@
 # columnstore_more.sql, spec 088 task 8's cases (the review of #705): columns added after compression, a CCI beside
 # B-tree indexes, incompressible (max) values past 64 KB, each beside its heap, then columnstore_more_changes.sql's
 # differential (columnstore_more_full, columnstore_more_diff, paired as columnstore_more_over); 2022 on; committed under
+# test/data/backup/columnstore); columnstore_rebuild.sql, a clustered columnstore's schema events (spec 088 acceptance
+# 8: a REBUILD of a partition and of a table, a heap made a columnstore and one made a heap, a TRUNCATE; none for a
+# sliding window, a REORGANIZE, a rowstore's REBUILD), then columnstore_rebuild_changes.sql's differential
+# (columnstore_rebuild_full, columnstore_rebuild_diff, paired as columnstore_rebuild_over); 2022 on; committed under
 # test/data/backup/columnstore);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
 # script reads, held in its first data pass and inside its second (review of #591: tail_window_full, compared
@@ -94,7 +98,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more bulk_logged}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -237,7 +241,8 @@ for fixture in ${FIXTURES}; do
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
 		continue
 	fi
-	if [ "${major}" -lt 16 ] && { [ "${fixture}" = columnstore ] || [ "${fixture}" = columnstore_more ]; }; then
+	if [ "${major}" -lt 16 ] && { [ "${fixture}" = columnstore ] || [ "${fixture}" = columnstore_more ] ||
+		[ "${fixture}" = columnstore_rebuild ]; }; then
 		# GENERATE_SERIES is 2022's: no columnstore sets on 2017 / 2019 (compare_rows.sh's QUIET_2022 / OVERLAYS_2022
 		# expect them from 2022 on).
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no GENERATE_SERIES (2022 on)"
@@ -445,6 +450,14 @@ for fixture in ${FIXTURES}; do
 		run_sql columnstore_more_changes.sql
 		sets+=("columnstore_more_full|columnstore_more_full.bak" "columnstore_more_diff|columnstore_more_diff.bak")
 		overlays+=("columnstore_more_over|columnstore_more_full|columnstore_more_diff")
+		;;
+	columnstore_rebuild)
+		# A clustered columnstore's schema events (spec 088 acceptance 8): REBUILDs, a heap made one and one made a heap,
+		# a TRUNCATE, and what is none -- a sliding window, a REORGANIZE, a rowstore's REBUILD; then the changes and a
+		# differential, paired as an overlay (review of #717: compared with its RESTORE).
+		run_sql columnstore_rebuild_changes.sql
+		sets+=("columnstore_rebuild_full|columnstore_rebuild_full.bak" "columnstore_rebuild_diff|columnstore_rebuild_diff.bak")
+		overlays+=("columnstore_rebuild_over|columnstore_rebuild_full|columnstore_rebuild_diff")
 		;;
 	names)
 		# Names DuckDB holds otherwise (spec 085 PR 4b): a case-sensitive database, spaces, quotes.

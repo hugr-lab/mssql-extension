@@ -25,9 +25,9 @@ OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over sparse_over clr_type
 # vector (spec 093 T8d) and json (spec 086 PR 6) are 2025's, columnstore and columnstore_more (spec 088, GENERATE_SERIES)
 # 2022's on (review of #712: the lane wanted the pair on 2017, where it is never made, and a columnstore set
 # that stopped being made would have gone uncompared). Not added to a QUIET='' / OVERLAYS='' (nothing compared).
-QUIET_2022="${QUIET_2022-columnstore_full columnstore_more_full}"
+QUIET_2022="${QUIET_2022-columnstore_full columnstore_more_full columnstore_rebuild_full}"
 QUIET_2025="${QUIET_2025-vector_full json_full}"
-OVERLAYS_2022="${OVERLAYS_2022-columnstore_more_over}"
+OVERLAYS_2022="${OVERLAYS_2022-columnstore_more_over columnstore_rebuild_over}"
 OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over}"
 QUIET_REQUIRED=""
 if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
