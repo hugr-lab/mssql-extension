@@ -10,6 +10,7 @@
 
 #include "backup/backup_bytes.hpp"
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -103,11 +104,85 @@ bool Truncated(const CatalogTable &old_table, const CatalogTable &new_table, uin
 //! - an old rowset that is another table's now: switched out, reported by its old partition number;
 //! - a new rowset otherwise (a rebuild, a split, the empty partition a switch leaves), or an old one gone
 //!   (rebuilt, merged, or switched out to a table since dropped): written pages, which the row changes
-//!   see -- no event.
+//!   see -- no event;
+//! - but a clustered columnstore's partition whose rows moved to a rowset no table had from one no table keeps:
+//!   `rebuilt` (Rebuilt).
 struct PartitionEvents {
-	std::vector<int32_t> truncated, switched_out;
+	std::vector<int32_t> truncated, switched_out, rebuilt;
+	bool rebuilt_whole = false;	   // rows moved between partitions of other numbers: the table's reload
 	std::string switched_in_from;  // a reload's reasons, empty when none
 };
+
+//! Whether a partition holds rows, or may: a clustered columnstore's live rowgroups (OPEN, CLOSED, COMPRESSED; a
+//! TOMBSTONE's rows are another's too) -- a count unknown (-1: a delta store not listed), or rowgroups that could not
+//! be described (a table not decodable, none listed), counted as rows --, a rowstore's count (unknown counted as rows).
+bool HoldsRows(const CatalogTable &table, const CatalogPartition &p) {
+	if (table.shape != TableShape::Columnstore) {
+		return p.rows != 0;
+	}
+	if (p.rowgroups.empty() && !table.decodable) {
+		return true;
+	}
+	for (const auto &g : p.rowgroups) {
+		if (g.rows != 0 && g.state >= 1 && g.state <= 3) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! A table made a clustered columnstore, or one no longer (CREATE CLUSTERED COLUMNSTORE INDEX, its DROP): every row's
+//! key changes form, a page's for a rowgroup's or back (spec 088 D3) -- a reload of the whole table, rows or none
+//! (review of #717: an empty columnstore made an empty heap had no event, and the change listing then refused its older
+//! state).
+bool ShapeChanged(const CatalogTable &old_table, const CatalogTable &new_table) {
+	return (old_table.shape == TableShape::Columnstore) != (new_table.shape == TableShape::Columnstore);
+}
+
+//! Spec 088 acceptance 8: a clustered columnstore's rows are keyed by their rowset (D3: `02 ‖ rowset ‖ rowgroup`), so
+//! a REBUILD -- new rowsets, the old ones dropped (E11) -- gives every row of the partitions it rebuilt a new key,
+//! where a rowstore's rebuild only writes the rows' pages anew, which the row changes see. Read from the rowsets: the
+//! partitions whose rowset holding rows left for no table (`left`, the older state's numbers) and those whose rowset
+//! holding rows came from no table (`arrived`, the newer state's). Neither, or only one of them, is no event: a rowset
+//! gone with no rows put in its place (a switch out to a table since dropped, a MERGE or SPLIT of empty partitions),
+//! or rows in a new rowset where none left (a switch in from a table since created, rows loaded into a partition a
+//! SPLIT made) -- the row changes see those. Both, of the same numbers (a REBUILD keeps them): the partitions rebuilt,
+//! `whole` false. Both, of other numbers -- a REBUILD in the window of a MERGE or SPLIT that renumbered it, the index
+//! made anew on another partition scheme, a switch out beside a switch in --: rows moved where the numbers cannot say
+//! which, `whole` true, a reload of the table (review of #717: such a REBUILD was not reported; the safe side). A
+//! switch out to a table since dropped and rows loaded into the same partition (a rotating window) reads as a rebuild
+//! of it, which is what it needs.
+std::vector<int32_t> Rebuilt(const CatalogTable &old_table, const CatalogTable &new_table,
+							 const std::map<uint64_t, const CatalogPartition *> &new_by_rowset,
+							 const std::map<uint64_t, int32_t> &old_owners,
+							 const std::map<uint64_t, int32_t> &new_owners, bool &whole) {
+	whole = false;
+	std::vector<int32_t> rebuilt;
+	if (old_table.shape != TableShape::Columnstore || new_table.shape != TableShape::Columnstore) {
+		return rebuilt;
+	}
+	std::set<int32_t> left, arrived;
+	for (const auto &o : old_table.partitions) {
+		if (!new_by_rowset.count(o.rowset_id) && !new_owners.count(o.rowset_id) && HoldsRows(old_table, o)) {
+			left.insert(o.partition_number);
+		}
+	}
+	std::set<uint64_t> old_rowsets;
+	for (const auto &o : old_table.partitions) {
+		old_rowsets.insert(o.rowset_id);
+	}
+	for (const auto &n : new_table.partitions) {
+		if (!old_rowsets.count(n.rowset_id) && !old_owners.count(n.rowset_id) && HoldsRows(new_table, n)) {
+			arrived.insert(n.partition_number);
+		}
+	}
+	if (left.empty() || arrived.empty()) {
+		return rebuilt;
+	}
+	whole = left != arrived;
+	rebuilt.assign(arrived.begin(), arrived.end());
+	return rebuilt;
+}
 
 PartitionEvents ComparePartitions(const CatalogTable &old_table, const CatalogTable &new_table,
 								  const std::map<uint64_t, int32_t> &old_owners,
@@ -148,6 +223,7 @@ PartitionEvents ComparePartitions(const CatalogTable &old_table, const CatalogTa
 			events.switched_out.push_back(o.second->partition_number);
 		}
 	}
+	events.rebuilt = Rebuilt(old_table, new_table, new_by_rowset, old_owners, new_owners, events.rebuilt_whole);
 	return events;
 }
 
@@ -287,9 +363,38 @@ void CompareKeptTable(const CatalogTable &old_table, const CatalogTable &new_tab
 		out.push_back(TableChange("table_renamed", &new_table, &old_table));
 	}
 	const auto events = ComparePartitions(old_table, new_table, old_owners, new_owners);
-	if (!events.switched_in_from.empty()) {
+	// One reload a table: of the whole table for a switch in, a change of shape or rows moved between partitions of
+	// other numbers, else of the partitions rebuilt (their numbers the newer state's).
+	std::string reload = events.switched_in_from;
+	const auto append = [&reload](const std::string &why) { reload += (reload.empty() ? "" : "; ") + why; };
+	if (ShapeChanged(old_table, new_table)) {
+		append(new_table.shape == TableShape::Columnstore
+				   ? "made a clustered columnstore: its rows are keyed by rowgroup since, not by page"
+				   : "no longer a clustered columnstore: its rows are keyed by page since, not by rowgroup");
+	}
+	const bool whole = !reload.empty() || events.rebuilt_whole;
+	if (!events.rebuilt.empty()) {
+		std::string which;
+		for (const auto p : events.rebuilt) {
+			which += (which.empty() ? "" : ", ") + std::to_string(p);
+		}
+		append(
+			events.rebuilt_whole
+				? "rows of the clustered columnstore left rowsets no table keeps and arrived in rowsets of their own "
+				  "under other partition numbers (" +
+					  which +
+					  " in the newer state: a REBUILD beside a MERGE or SPLIT, the index made on another scheme, a "
+					  "switch out beside a switch in), so the keys that changed cannot be told by partition"
+				: (events.rebuilt.size() == 1 ? "partition " : "partitions ") + which +
+					  ": its rows moved to a rowset of their own (a REBUILD, or a switch out and a load), and a "
+					  "clustered columnstore's row is keyed by its rowset, so every key there changed");
+	}
+	if (!reload.empty()) {
 		auto c = TableChange("table_reload", &new_table, &old_table);
-		c.reason = events.switched_in_from;
+		c.reason = reload;
+		if (!whole) {
+			c.partitions = events.rebuilt;
+		}
 		out.push_back(std::move(c));
 	}
 	if (!events.truncated.empty()) {

@@ -758,7 +758,7 @@ FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sa
 | `table_created`, `table_dropped`, `table_renamed` | as they say |
 | `table_truncated` | `TRUNCATE` (the partition's pages all freed: its allocation starts anew, or not at all; a `DELETE` of every row or a shrink is no truncation), with the `partitions` concerned |
 | `partition_switched_out` | a partition's rows moved to another table that the newer state still has (a sliding window's `SWITCH OUT`), by its old partition number |
-| `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), or the database restored or recreated between the two states (`reason` says which) |
+| `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
 | `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability |
 | `view_created`, `view_dropped`, `view_renamed`, `view_definition_changed`, `view_indexed`, `view_unindexed` | with the old and new T-SQL, which the lake keeps though it cannot run it |
 
@@ -768,8 +768,19 @@ then the tables created, then the views. `start_version` / `end_version` take a 
 time; with neither, the default version against its full alone. One state gives no rows, not an error,
 so an importer can ask on every backup. An index rebuild, a partition `MERGE` or `SPLIT` and a switch to
 a table since dropped are no event: their pages are written anew, or their rows are gone, and the row
-changes see them. Partitions are matched by their data (rowset), not their number, which a `MERGE` or
-`SPLIT` moves. A table recreated under a new object id is a reload with no column events: compare its
+changes see them. A clustered columnstore's rebuild is the exception: its rows have no pages, they are
+keyed by their rowgroup in their rowset, so a `REBUILD` (of the index or of a partition) gives every row
+of the partitions it rebuilt a new key -- a `table_reload`. It is read from the rowsets: rows that left
+rowsets no table keeps and arrived in rowsets no table had. When they left and arrived under the same
+partition numbers, `partitions` names them (the newer state's numbers); when the numbers differ -- a
+`REBUILD` in the window of a `MERGE` or `SPLIT` that renumbered its partition, the index made anew on
+another scheme, a switch out beside a switch in -- `partitions` is NULL, the whole table. A partition
+switched out to a table since dropped and loaded again reads as a rebuild of it. Either way `partitions`
+is advisory: `mssql_backup_table_changes` reads any reload's newer state whole. A table made a clustered
+columnstore, or one no longer (with rows or without), is a `table_reload` of the whole table: every key
+changes form. A columnstore's internal rowsets (delta stores, the delete bitmap) are the table's own: a
+`REBUILD` gives no event of an internal table. `partitions` is NULL for every event that names none.
+Partitions are matched by their data (rowset), not their number, which a `MERGE` or `SPLIT` moves. A table recreated under a new object id is a reload with no column events: compare its
 columns to know whether the lake's table still fits. Not events: a column's collation, identity,
 computed definition or sparseness alone.
 
