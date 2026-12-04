@@ -174,6 +174,13 @@ def main():
     parser.add_argument("--datetime2-7-as", default="",
                         help="read datetime2(7) as this on both sides (spec 093 T8c: 'timestamp' compares the values "
                              "TIMESTAMP_NS cannot hold, NULL on both under the default)")
+    parser.add_argument("--unrecoverable", default="",
+                        help="under --recovery: the tables (schema.table, comma-separated) the set's restore mode is "
+                             "allowed to name unrecoverable; any other, or one of these recovered, fails (review of "
+                             "#724: the lane must not go green comparing less)")
+    parser.add_argument("--recovery", action="store_true",
+                        help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
+                             "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
     parser.add_argument("--fuzzy", action="store_true",
                         help="a backup taken under load: check each table's fuzzy_status against whether it differs")
     parser.add_argument("--flagged-equal", default="",
@@ -191,6 +198,9 @@ def main():
     opts = (", diff := [" + ", ".join(sql_string(f) for f in diff) + "]") if diff else ""
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
+    if args.recovery:
+        scan_opts = opts + ", recovery := true, fuzzy := 'error'"
+    unrecoverable = []
     if args.geometry_as:
         scan_opts += f", geometry_as := {sql_string(args.geometry_as)}"
     if args.datetime2_7_as:
@@ -241,6 +251,12 @@ def main():
                 f"SELECT {select} FROM {scan})) AS only_server, (SELECT count(*) FROM {scan}) AS backup_rows, "
                 f"(SELECT count(*) FROM {server}) AS server_rows")
             if not ok:
+                # Restore mode names a table it cannot make exact (unrecoverable), or one it does not cover that is
+                # not consistent as copied (not recovered: a guarded table, D11's status refusing it).
+                if args.recovery and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                    unrecoverable.append(where)
+                    print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                    break
                 failures.append(f"{where}: {result.splitlines()[0] if result else 'failed'}")
                 break
             r = result[0]
@@ -449,6 +465,15 @@ def main():
     if args.fuzzy:
         print(f"compare_rows: fuzzy_status of the tables compared: "
               f"{', '.join(f'{n} {k}' for k, n in sorted(statuses.items())) or 'none'}")
+    if args.recovery:
+        print(f"compare_rows: recovered (restore mode); unrecoverable, not compared: "
+              f"{', '.join(unrecoverable) or 'none'}")
+        allowed = {t for t in args.unrecoverable.split(",") if t}
+        named = set(unrecoverable)
+        for t in sorted(named - allowed):
+            failures.append(f"{t}: unrecoverable, and the set's expected list does not name it")
+        for t in sorted(allowed - named):
+            failures.append(f"{t}: the set's expected list names it unrecoverable, and it was recovered (update the list)")
     print(f"compare_rows: {args.backup}: {compared} tables and indexed views, {rows_total} rows compared, "
           f"{len(failures)} failures")
     for f in failures:

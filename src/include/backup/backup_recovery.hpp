@@ -1,0 +1,196 @@
+//===----------------------------------------------------------------------===//
+//                         mssql extension
+//
+// backup/backup_recovery.hpp
+//
+// Spec 090 restore mode: a backup's own log tail redone over its page copies, then the transactions open at its
+// LastLSN undone (D1), so the pages are what RESTORE ... WITH RECOVERY gives. E6's prototype (wal.py) ported: the
+// page-state model (D8), redo of the seven row operations and the PFS byte on user tables' base rowsets (D2), undo
+// of heap and LOB pages physically and of clustered pages by key (§ Rules). DuckDB-free: the opened backup runs it
+// and reserves what it holds (D17).
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "backup/backup_catalog_model.hpp"
+#include "backup/backup_log_tail.hpp"
+#include "backup/backup_lsn.hpp"
+#include "backup/backup_page.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+constexpr size_t RECOVERED_HEADER_BYTES = 96;
+//! The most slots a page's slot array holds (two bytes each after the header): a record naming a slot past it is
+//! refused, so a damaged tail cannot make a page of 65,536 slots.
+constexpr size_t RECOVERED_MAX_SLOTS = (8192 - 96) / 2;
+
+//! Spec 090 D8: a page under recovery -- its 96-byte header and its slots' records, an empty string an empty slot
+//! (no record is empty). Records need not fit the page while recovery runs (a split's insert lands before its
+//! delete); the page rendered at the end must.
+struct RecoveredPage {
+	PagePointer id;
+	std::array<uint8_t, RECOVERED_HEADER_BYTES> header{};
+	std::vector<std::string> slots;
+	Lsn lsn;
+	uint64_t allocation_unit = 0;
+	//! Laid out by a FORMAT_PAGE of the tail (not a copy's page).
+	bool formatted = false;
+
+	//! The page as `copy` holds it: each slot's record cut at its stored length (StoredRecordLength); a freed slot
+	//! or one whose record cannot be read an empty slot.
+	static RecoveredPage FromCopy(const Page &copy);
+	//! An empty page of `unit` as FORMAT_PAGE lays it out: `type` 1 data, 3 TEXT_MIX, 4 TEXT_TREE.
+	static RecoveredPage Formatted(const PagePointer &id, uint64_t unit, uint8_t type, const Lsn &lsn);
+	//! The 8 KB page (PAGE_SIZE bytes into `out`): the header with its slot count, free counts and LSN set, the
+	//! records packed after it in slot order, the slot array at the end. False when the records do not fit.
+	bool Render(std::vector<uint8_t> &out) const;
+	//! The bytes it holds (for the reservation).
+	uint64_t MemoryBytes() const;
+};
+
+//! The length of the record at `offset` of the 8 KB page `page` (`slot_count` slots), as stored: 9 for a forwarding
+//! stub, a blob fragment's own u16 at +2, a FixedVar record's end (its version tag included); 0 when it cannot be
+//! read.
+uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset);
+
+//! What recovery knows of an allocation unit of a user table's base rowset (spec 090 D2): its kind and, clustered,
+//! its key as undo matches it.
+struct RecoveryUnit {
+	enum class Kind : uint8_t { Heap, Clustered, Lob };
+	Kind kind = Kind::Heap;
+	//! The clustering key's columns as byte ranges of a record (offset, length), in key order: undo finds a row by
+	//! them. Empty when the key has a column of no fixed offset (a variable-length or uniquifier column): undo by
+	//! key is then not done, and an open transaction that changed the unit's rows makes it unrecoverable.
+	std::vector<std::pair<uint16_t, uint16_t>> key;
+	//! False when a key column is nullable: the key still tells redo a row re-inserted over its own ghost at the same
+	//! slot, but undo does not look rows up by it (a NULL's bytes are a value's too; review of #724).
+	bool undo_by_key = true;
+	//! Each key column's kind for ordering a row re-inserted where its ghost is gone: 's' a signed little-endian
+	//! integer, 'u' an unsigned one, 'b' bytes compared as they are, '?' not ordered (the re-insert refused).
+	std::string key_order;
+	//! For errors and the unrecoverable reasons: schema.table.
+	std::string table;
+	//! Its table's object id and its rowset's id: what a catalog row the tail changes names it by (DefiningUnit).
+	int32_t object_id = 0;
+	uint64_t rowset_id = 0;
+};
+
+//! A unit of a catalog base table whose rows say how a user table is stored (spec 090's guard "DDL in the tail": a
+//! TRUNCATE, an index rebuild or an ALTER changes them, and redo of the catalog is not built). Which id its clustered
+//! key leads with, and the bytes of its rows that a tail of plain DML may still change (counters, a modify date).
+struct DefiningUnit {
+	//! AllocationUnit: sysallocunits' auid; Rowset: sysrowsets' rowsetid, sysrscols' rsid; Object: sysschobjs' and
+	//! syscolpars' id; ObjectIndex: sysidxstats' and sysiscols' id and index id (an index id above 1 names a
+	//! nonclustered index or statistics, which the reader does not read).
+	enum class Id : uint8_t { AllocationUnit, Rowset, Object, ObjectIndex };
+	Id id = Id::Object;
+	std::string table;
+	//! A MODIFY_ROW whose bytes lie in [ignored_from, ignored_to) of the record changes nothing the reader reads.
+	uint16_t ignored_from = 0;
+	uint16_t ignored_to = 0;
+	//! A row the tail inserts whose key names no unit of the plan (a rowset or a unit made in the tail) names its
+	//! table by its owner (review of #724: a partition function's SPLIT, measured on 2025, inserts a sysrowsets and a
+	//! sysallocunits row and changes no row of an existing id): the owner's offset in the row, 0 for none --
+	//! sysrowsets' idmajor (an object id, idminor the index id after it), sysallocunits' ownerid (a rowset id).
+	uint16_t owner_at = 0;
+	Id owner = Id::Object;
+};
+
+//! What restore mode recovers of a backup's catalog model (spec 090 D2), and what it guards.
+struct RecoveryPlan {
+	//! Every base-rowset unit -- in-row, LOB, row-overflow -- of the user tables and indexed views a rowstore holds
+	//! uncompressed, a clustered one's key read from its partition's layout.
+	std::map<uint64_t, RecoveryUnit> units;
+	//! The catalog base tables' units whose rows a DDL changes, by auid.
+	std::map<uint64_t, DefiningUnit> defining;
+	//! The units of the other tables, each with why its table is not recovered (D7's guards: ROW / PAGE compression,
+	//! a clustered columnstore, a layout the reader cannot decode).
+	std::map<uint64_t, std::string> guarded;
+};
+
+//! What recovering a backup's own tail produced (restore mode).
+struct RecoveredState {
+	//! The pages redo or undo changed, by PageKey.
+	std::unordered_map<uint64_t, RecoveredPage> pages;
+	//! The PFS allocation bit (0x40) of each page whose PFS byte the tail changed, by PageKey.
+	std::unordered_map<uint64_t, bool> allocated;
+	//! The pages FORMAT_PAGE laid out in the tail for a recovered unit's rows, by allocation unit, whether the copy
+	//! already holds them or not: they need not be on the unit's IAM chain as the copy holds it (IAM records are not
+	//! redone, D2).
+	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
+	//! The unit each page FORMAT_PAGE laid out in the tail belongs to at LastLSN (the last one's), any unit's: a page
+	//! a unit's IAM chain as copied lists that the tail gave to another is not that unit's any more.
+	std::unordered_map<uint64_t, uint64_t> owner;
+	//! The pages whose last FORMAT_PAGE laid them out for no rows -- an index's interior or nonclustered leaf page, an
+	//! IAM page --, by PageKey: a recovered table's scan passes over such a page it has no state of (review of #724).
+	std::unordered_set<uint64_t> rowless;
+	//! The units recovery could not make exact, each with why: their tables are `unrecoverable` (D7).
+	std::map<uint64_t, std::string> unrecoverable;
+	uint64_t redone = 0;
+	uint64_t undone = 0;
+	size_t open_transactions = 0;
+
+	static uint64_t PageKey(uint16_t file, uint32_t page) {
+		return (static_cast<uint64_t>(file) << 32) | page;
+	}
+	uint64_t MemoryBytes() const;
+};
+
+//! The plan of restore mode for the backup whose catalog `model` is.
+RecoveryPlan PlanRecovery(const CatalogModel &model);
+
+//! Redo of one row record of a tail over the page under recovery `page` of `unit` (spec 090 D2), as RecoverTail
+//! applies it: a FORMAT_PAGE (the page laid out empty, or from the image it carries), INSERT_ROWS, DELETE_ROWS,
+//! MODIFY_ROW, MODIFY_COLUMNS, DELETE_SPLIT, EXPUNGE_ROWS. A FormatError when it cannot be applied. The record's page,
+//! unit and LSN are not checked here (RecoverTail's part). For tests and fuzz_backup_recovery.
+void RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit);
+//! Undo of one row record of a heap's or a LOB unit's page from its logged images (spec 090 § Rules: physical), as
+//! RecoverTail undoes an open transaction's. A FormatError when it cannot be applied.
+void UndoRowRecord(RecoveredPage &page, const LogRecord &r);
+
+//! The pages of an allocation unit as its IAM chain lists them (for undo's key index); empty when it has none.
+typedef std::function<std::vector<PagePointer>(uint64_t unit)> UnitPageLister;
+
+//! The backup's LSNs its tail is read between (its BackupSetHeader's): FirstLSN, LastLSN, CheckpointLSN.
+struct TailBounds {
+	Lsn first;
+	Lsn last;
+	Lsn checkpoint;
+};
+
+//! Restore mode (spec 090 D1): every record of the tail before `bounds.last` that changes a row of a unit of
+//! `plan.units` redone over the page copies `store` holds (one at most as new as the copy is passed over), then the
+//! row operations of the transactions open at LastLSN undone newest first, those a compensation record already undid
+//! passed over (ARIES). A record that cannot be applied makes its unit unrecoverable, with why, and so does a row of
+//! `plan.defining` the tail changes that names the unit's table (DDL in the tail); recovery of the others goes on. A
+//! tail not read whole -- with no record at its CheckpointLSN, or ending short of the record LastLSN follows, as
+//! SummarizeLogTail refuses it -- is a FormatError. `grow` is called with the bytes the state holds as it grows (the
+//! caller reserves them, and may throw to end it).
+RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const TailBounds &bounds,
+						   const RecoveryPlan &plan, const UnitPageLister &list_pages,
+						   const std::function<void(uint64_t)> &grow);
+
+//! The records of a tail one at a time, false after the last (a LogTailCursor's Next; a test's own).
+typedef std::function<bool(LogRecord &record)> LogRecordSource;
+//! A page's copy as a PageStore's Fetch gives it (a test's own): a FormatError is taken as a page with no copy.
+typedef std::function<PageState(uint16_t file, uint32_t page, Page &out)> PageFetch;
+//! RecoverTail over any source of records and pages: what it runs, and what the unit tests and
+//! fuzz_backup_recovery drive with built records and pages (review of #724: Run, the undo, the guards).
+RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
+							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
+							  const std::function<void(uint64_t)> &grow);
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

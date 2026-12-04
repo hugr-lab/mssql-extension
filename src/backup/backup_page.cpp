@@ -73,8 +73,31 @@ static std::string DescribeCopy(const PageIndex &index, const Page &copy) {
 		   bytes;
 }
 
-PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation)
-	: index_(index), allocation_(allocation) {}
+PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered)
+	: index_(index), allocation_(allocation), recovered_(recovered) {}
+
+bool PageStore::IsLive(uint16_t file, uint32_t page) const {
+	if (recovered_) {
+		auto a = recovered_->allocated.find(RecoveredPages::Key(file, page));
+		if (a != recovered_->allocated.end()) {
+			return a->second || AllocationMap::IsAllocationPage(file, page);
+		}
+	}
+	return allocation_.IsLive(file, page);
+}
+
+bool PageStore::FromRecovered(uint16_t file, uint32_t page, Page &out) const {
+	if (!recovered_) {
+		return false;
+	}
+	auto p = recovered_->pages.find(RecoveredPages::Key(file, page));
+	if (p == recovered_->pages.end()) {
+		return false;
+	}
+	out.bytes = p->second;
+	out.header = ReadPageHeader(out.bytes.data());
+	return true;
+}
 
 bool PageStore::Read(uint16_t file, uint32_t page, Page &out) const {
 	const PageState state = Fetch(file, page, out);
@@ -85,7 +108,7 @@ bool PageStore::Read(uint16_t file, uint32_t page, Page &out) const {
 		throw PendingPageError(
 			"backup: page " + p.ToString() +
 				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-				"backup), which is not replayed yet",
+				"backup), replayed only under recovery := true",
 			this);
 	}
 	return state == PageState::Present;
@@ -127,8 +150,11 @@ void PageStore::ThrowUncopied(const PagePointer &want, const std::string &messag
 }
 
 PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
-	if (!allocation_.IsLive(file, page)) {
+	if (!IsLive(file, page)) {
 		return PageState::NotLive;
+	}
+	if (FromRecovered(file, page, out)) {
+		return PageState::Present;
 	}
 	PagePointer want;
 	want.file = file;
@@ -147,7 +173,7 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 }
 
 bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const {
-	if (!allocation_.IsLive(file, page)) {
+	if (!IsLive(file, page)) {
 		// Read only for a live page, as Fetch reads a page: another object's live pages in the extent (a mixed
 		// extent) never make a reader of this one read it, nor search for it.
 		return false;
@@ -163,8 +189,11 @@ PageState PageStore::FetchIn(const ExtentCopy &extent, uint32_t page, Page &out)
 						  " is not of the extent read (" + std::to_string(extent.file) + ":" +
 						  std::to_string(extent.first) + ")");
 	}
-	if (!allocation_.IsLive(extent.file, page)) {
+	if (!IsLive(extent.file, page)) {
 		return PageState::NotLive;
+	}
+	if (FromRecovered(extent.file, page, out)) {
+		return PageState::Present;
 	}
 	PagePointer want;
 	want.file = extent.file;
@@ -192,7 +221,7 @@ bool PageStore::ReadIn(const ExtentCopy &extent, uint32_t page, Page &out) const
 		throw PendingPageError(
 			"backup: page " + p.ToString() +
 				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-				"backup), which is not replayed yet",
+				"backup), replayed only under recovery := true",
 			this);
 	}
 	return state == PageState::Present;

@@ -110,6 +110,14 @@ public:
 	const std::string &Fuzzy() const {
 		return fuzzy_;
 	}
+	//! Spec 090's `recovery` ATTACH option: its tables read in restore mode (the backup's own log tail redone and
+	//! its open transactions undone), as a scan's recovery := true.
+	void SetRecovery(bool recovery) {
+		recovery_ = recovery;
+	}
+	bool Recovery() const {
+		return recovery_;
+	}
 	//! Spec 097 D2: how every version of the backup is opened (`strict`, the ATTACH's resolved layout), and whether
 	//! its ATTACH named it (`given`) or took the setting mssql_backup_strict_layout at the ATTACH.
 	void SetLayout(bool strict, bool given) {
@@ -196,6 +204,7 @@ private:
 
 	std::string name_;
 	std::string fuzzy_;
+	bool recovery_ = false;
 	bool strict_layout_ = false;
 	bool layout_given_ = false;
 	mssql::backup::TypeFormOptions form_options_;

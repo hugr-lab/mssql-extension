@@ -445,8 +445,8 @@ rows with `mssql_backup_scan`'s, both ways, through `TYPE mssql`.
 A backup of a database that was being written holds each page as it was when the backup copied it,
 written by transactions finished or not, and the log from its checkpoint to its end (its *tail*). `RESTORE … WITH RECOVERY`
 replays that log: it redoes what was committed after the pages were copied and undoes what was still
-open. This reader does not replay it (yet). It reads the tail and says, table by table, where its rows
-can differ from the restored database's:
+open. By default this reader does not replay it: it reads the tail and says, table by table, where its rows
+can differ from the restored database's (`recovery := true` replays it: [below](#reading-a-table-as-restore-gives-it)):
 
 - `dirty`: a transaction still open at the backup's end changed the table, and the copies of its
   pages hold that change (`RESTORE` undoes it);
@@ -504,15 +504,73 @@ A scan's WARNING is logged once each time the statement runs. The summary of the
 the next statement is given the same reason (unless the file changed under the read).
 
 A page the database took into use while the backup ran has no copy in the data the backup carries: its
-content is only in the backup's log tail, which the reader does not replay yet. Its table is never
+content is only in the backup's log tail, which a scan replays only under `recovery := true`. Its table is never
 `consistent`. Its other pages are read as for any table that is not -- what was committed when the
 backup began is in them -- and the page is passed over: with a WARNING naming it under `'warn'`,
 silently under `'ignore'`; `'error'` refuses the table by name. A value stored off row (a `varchar(max)`
 past the row, say) on such a page is read as NULL and its row read, with a WARNING of its own under
-`'warn'`. `RESTORE` holds its rows and values, and so will the reader once it replays the tail.
+`'warn'`. `RESTORE` holds its rows and values, and so does a scan with `recovery := true`.
 `mssql_backup_catalog` passes such a page over in the same way. The change listing does not, whatever
 `fuzzy` says: a row moved onto a page it skipped would read as deleted, so it refuses the table and
 names the page.
+
+### Reading a table as RESTORE gives it
+
+`recovery := true` (or the `recovery` option of `ATTACH … (TYPE mssql_backup)`) reads a full backup's tables as
+`RESTORE … WITH RECOVERY` gives them: the backup's own log tail is redone over its page copies -- every change made
+after a page was copied, by transactions committed, rolled back or still open -- and then the transactions still open
+at the backup's end are undone. A bulk load logged as page images, pages taken into use or freed while the backup ran,
+a rollback's undo and an open transaction's rows are all given as `RESTORE` gives them. A recovered table has no
+fuzzy status to act on: `fuzzy :=` applies only to a table recovery cannot make exact.
+
+```sql
+SELECT count(*) FROM mssql_backup_scan('/backups/busy.bak', 'dbo', 'orders', recovery := true, fuzzy := 'error');
+
+ATTACH '/backups/busy.bak' AS busy (TYPE mssql_backup, recovery true);
+SELECT count(*) FROM busy.dbo.orders;
+```
+
+The oracle lane compares every recovered table with a `RESTORE` of the same backup, row for row and with each heap
+row's `_mssql_rid` equal to its `%%physloc%%`: backups taken while three sessions committed, one transaction stayed
+open (a savepoint's changes rolled back inside it) and rows were bulk loaded, rolled back, truncated and rebuilt. A
+log tail that was not read whole -- one with no record at its checkpoint, or ending short of the backup's end -- is
+not recovered: the scan is refused, naming it.
+
+A table recovery cannot make exact is *unrecoverable*, with the reason, and the other tables are recovered; under
+`fuzzy := 'error'` a scan of it is refused by name, under `'warn'` it is read as the backup copied it, with a
+WARNING. That is a table:
+
+- whose catalog rows the tail changed -- a `TRUNCATE TABLE`, an index rebuild, an `ALTER TABLE`, a partition
+  function's `SPLIT` that gives it a new partition, while the backup ran, committed, rolled back or open (the reader's catalog is the one the backup copied; recovering the catalog itself,
+  and giving such a table in its new schema, is to come);
+- with a clustered key undo cannot find a row by -- a non-unique clustered index (its uniquifier), a variable-length
+  or nullable key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when
+  a transaction still open at the backup's end changed its rows;
+- whose tail holds what recovery cannot apply or undo exactly: an operation of unknown effect on its rows, a page
+  split under way at the backup's end, a record that does not fit its page, a changed page the backup holds no copy
+  of, a copied record that does not read, a PFS record outside its page's interval, or a change by a transaction with
+  no `BEGIN` in the tail and no end.
+
+Under `fuzzy := 'ignore'` an unrecoverable table is read as copied with no WARNING: `'ignore'` asks not to be told.
+
+A table created and committed while the backup ran is not in the catalog the reader holds when the catalog's pages
+were copied before the `CREATE`: under `recovery` it is absent, as it is without -- although `RESTORE` has it -- and
+nothing says so (one dropped in the tail is still there: unrecoverable when recovery covers it, else read as copied). Recovering the catalog itself, so that the
+tables are those `RESTORE` gives, is to come.
+
+A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` or snapshot isolation on writes version
+tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
+`RESTORE` before relying on it.
+
+A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore, a system table -- is
+read as the backup copied it, which is exact when the tail did not change it: its status above decides, as without
+`recovery`, and a refusal under `fuzzy := 'error'` says why it was not recovered.
+
+Only a full backup's own tail is recovered: a differential (`diff :=`, or a history's version that is one) is refused
+under `recovery := true`, at each scan. The tail is read and recovered once per backup while the backup stays open (the
+opened-file cache or an `ATTACH`), at the first recovered scan, and what it changed counts against `memory_limit`.
+Under an `ATTACH … (recovery true)` the scans read recovered pages; the listings (`bk.tables()` and its `fuzzy_status`),
+the change listing and the log listing read the backup's copies.
 
 ### The log a backup carries
 
@@ -620,6 +678,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `diff` | A differential backup to read over the attached full ([above](#a-differential-over-its-full)) |
 | `history`, `snapshot_version`, `snapshot_time` | A history of backups ([below](#a-history-of-backups)) |
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
+| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them ([above](#reading-a-table-as-restore-gives-it)); a `mssql_backup_scan` over its name too, unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
 | `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |

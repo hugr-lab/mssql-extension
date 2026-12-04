@@ -1,0 +1,171 @@
+# name: test/sql/backup/mssql_backup_recovery.test
+# description: Spec 090 restore mode -- recovery := true reads a full backup's tables as RESTORE ... WITH RECOVERY gives them
+# group: [mssql]
+#
+# A full backup's own log tail redone over its page copies, then the transactions open at its LastLSN undone. Every
+# number below is a RESTORE's of the same backup on SQL Server 2025 (the oracle lane compares each table row for row,
+# _mssql_rid included: compare_rows.sh RECOVERY). A table whose catalog rows the tail changed (a TRUNCATE, an index
+# rebuild, an ALTER) is unrecoverable (D7): refused under fuzzy := 'error', read as the backup copied it under 'warn'.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET VARIABLE tw = 'test/data/backup/tail_window/tail_window_full.bak';
+
+statement ok
+SET VARIABLE ot = 'test/data/backup/open_tail/open_tail_full.bak';
+
+# An UPDATE committed while the backup ran, after its page's copy: the copy lacks it, recovery redoes it.
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true)
+----
+100	10
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', fuzzy := 'ignore')
+----
+100	0
+
+# Rolled back in the tail: the copy holds rows a RESTORE does not, and lacks rows it does.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_insert', recovery := true)
+----
+100
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_delete', recovery := true)
+----
+100
+
+# The same transaction's INSERT ... WITH (TABLOCK) into a heap: logged as page images, undone with its extents.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_loaded', recovery := true)
+----
+0
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'savepoint', recovery := true)
+----
+110	10
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_grown', recovery := true)
+----
+0
+
+# A parallel INSERT ... WITH (TABLOCK) open at LastLSN: the copy holds its 2000 rows, a RESTORE undoes them.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'parallel_open', recovery := true)
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'parallel_open', fuzzy := 'ignore')
+----
+2000
+
+# An INSERT ... WITH (TABLOCK) into an empty heap in the second data pass: full page images and, for its last page,
+# the page's head and its slot array; its first page freed and taken by another table.
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'loaded', recovery := true)
+----
+1000	47025
+
+# A heap recovered keeps its rows' places: _mssql_rid one per row.
+query I
+SELECT count(*) = count(DISTINCT _mssql_rid) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'loaded', recovery := true)
+----
+true
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'static', recovery := true)
+----
+100
+
+# DDL in the tail (D7): unrecoverable, with why; under 'warn' read as the backup copied it.
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', recovery := true, fuzzy := 'error')
+----
+dbo.truncated is unrecoverable: dbo.truncated: its row of sysallocunits changed by the log tail
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', recovery := true, fuzzy := 'warn')
+----
+100
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened', recovery := true, fuzzy := 'error')
+----
+dbo.widened is unrecoverable: dbo.widened: its row of sysrscols changed by the log tail
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_truncated', recovery := true, fuzzy := 'error')
+----
+DDL in the tail
+
+# One transaction held open across the full (open_tail_open.sql: ten rows updated, three deleted, three inserted into
+# a clustered table): undone by key, the copy's dirty rows gone.
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan(getvariable('ot'), 'dbo', 'changed', recovery := true)
+----
+100	5050	100
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan(getvariable('ot'), 'dbo', 'changed', fuzzy := 'ignore')
+----
+100	15503	97
+
+# A differential's tail is not recovered yet; a log backup holds no pages to read.
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'events', diff := 'test/data/backup/diff.bak', recovery := true)
+----
+restore mode recovers a full backup's own tail; a differential's is not built yet
+
+# The ATTACH option: every table of the catalog read in restore mode, and a file function named by the catalog takes
+# it unless its own recovery := says.
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_rec (TYPE mssql_backup, recovery true)
+
+query I
+SELECT count(*) FROM tw_rec.dbo.parallel_open
+----
+0
+
+query I
+SELECT sum(v) FROM tw_rec.dbo.stale_update
+----
+10
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tw_rec', 'dbo', 'parallel_open')
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tw_rec', 'dbo', 'parallel_open', recovery := false, fuzzy := 'ignore')
+----
+2000
+
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_str (TYPE mssql_backup, recovery 'yes')
+
+query I
+SELECT count(*) FROM tw_str.dbo.rollback_loaded
+----
+0
+
+statement ok
+DETACH tw_rec
+
+statement ok
+DETACH tw_str
+
+# A prepared statement keeps the parameter (serialized with the bind data).
+statement ok
+PREPARE rec AS SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'parallel_open', recovery := true)
+
+query I
+EXECUTE rec
+----
+0

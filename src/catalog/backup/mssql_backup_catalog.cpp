@@ -612,10 +612,10 @@ unique_ptr<BaseStatistics> MSSQLBackupTableEntry::GetStatistics(ClientContext &,
 TableFunction MSSQLBackupTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	const auto &backup = schema.Cast<MSSQLBackupSchemaEntry>().Backup();
 	// The version by its key: a plan run or deserialized after a refresh reads this one.
-	return mssql::backup::AttachedScanFunction(context, *this, backup, MSSQLBackupCatalog::StateKey(*backup),
-											   schema_name_, table_name_,
-											   ParentCatalog().Cast<MSSQLBackupCatalog>().Fuzzy(),
-											   ParentCatalog().Cast<MSSQLBackupCatalog>().FormOptions(), bind_data);
+	return mssql::backup::AttachedScanFunction(
+		context, *this, backup, MSSQLBackupCatalog::StateKey(*backup), schema_name_, table_name_,
+		ParentCatalog().Cast<MSSQLBackupCatalog>().Fuzzy(), ParentCatalog().Cast<MSSQLBackupCatalog>().Recovery(),
+		ParentCatalog().Cast<MSSQLBackupCatalog>().FormOptions(), bind_data);
 }
 
 TableStorageInfo MSSQLBackupTableEntry::GetStorageInfo(ClientContext &) {
@@ -683,6 +683,14 @@ mssql::backup::TypeFormOptions mssql::backup::AttachedTypeFormOptions(ClientCont
 	return db->GetCatalog().Cast<MSSQLBackupCatalog>().FormOptions();
 }
 
+bool mssql::backup::AttachedRecovery(ClientContext &context, const std::string &name) {
+	auto db = DatabaseManager::Get(context).GetDatabase(Identifier(name));
+	if (!db || db->GetCatalog().GetCatalogType() != MSSQLBackupCatalog::TYPE) {
+		return false;
+	}
+	return db->GetCatalog().Cast<MSSQLBackupCatalog>().Recovery();
+}
+
 std::string mssql::backup::AttachedFuzzy(ClientContext &context, const std::string &name) {
 	auto db = DatabaseManager::Get(context).GetDatabase(Identifier(name));
 	if (!db || db->GetCatalog().GetCatalogType() != MSSQLBackupCatalog::TYPE) {
@@ -728,6 +736,7 @@ struct BackupAttachOptions {
 	bool history_mode = false;
 	mssql::backup::BackupAt default_at;
 	int8_t strict_layout = -1;	// spec 097 D2: -1 = the setting mssql_backup_strict_layout, read at ATTACH
+	bool recovery = false;		// spec 090: its tables read in restore mode
 };
 
 typedef std::function<bool(const std::string &)> WantsSchema;
@@ -801,6 +810,17 @@ bool TakeOption(const string &name, const std::string &key, const Value &value, 
 		TakeDefaultVersion(name, key, value, o);
 	} else if (key == "fuzzy") {
 		TakeFuzzy(name, value, o);
+	} else if (key == "recovery") {
+		// Spec 090: the tables read as RESTORE ... WITH RECOVERY gives them. A string too (issue #325); one that is no
+		// boolean refused by name (review of #724: DuckDB's cast error named no option).
+		if (!value.IsNull()) {
+			const auto as_bool = value.DefaultTryCastAs(LogicalType::BOOLEAN);
+			if (!as_bool) {
+				throw InvalidInputException("ATTACH TYPE mssql_backup: recovery '%s' is not a boolean (true / false)",
+											value.ToString());
+			}
+			o.recovery = as_bool->GetValue<bool>();
+		}
 	} else if (key == "geometry_as") {
 		// Spec 093 T8: TYPE mssql's option, checked now.
 		o.form_options.geometry_as =
@@ -847,7 +867,7 @@ BackupAttachOptions ReadAttachOptions(const string &name, AttachOptions &options
 		throw InvalidInputException(
 			"ATTACH %s (TYPE mssql_backup): '%s' is not an option of an attached backup "
 			"(schema_filter, table_filter, schema_exclude, table_exclude, diff, history, snapshot_version, "
-			"snapshot_time, fuzzy, geometry_as, datetime2_7_as, json_as)",
+			"snapshot_time, fuzzy, recovery, geometry_as, datetime2_7_as, json_as, strict_layout)",
 			name, option.first);
 	}
 	return o;
@@ -998,6 +1018,7 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			make_uniq<MSSQLBackupCatalog>(db, catalog_name, std::move(history), o.default_at, default_version,
 										  std::move(attached), std::move(opener), std::move(reader), o.form_options);
 		catalog->SetFuzzy(o.fuzzy);
+		catalog->SetRecovery(o.recovery);
 		catalog->SetLayout(strict_layout, o.strict_layout >= 0);
 		return std::move(catalog);
 	} catch (mssql::backup::FormatError &e) {

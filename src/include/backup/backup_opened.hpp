@@ -23,6 +23,7 @@
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_page.hpp"
+#include "backup/backup_recovery.hpp"
 #include "backup/backup_set.hpp"
 #include "backup/backup_source.hpp"
 #include "backup/backup_system_tables.hpp"
@@ -34,10 +35,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -206,6 +209,29 @@ private:
 	uint64_t reserved_ = 0;
 };
 
+//! Spec 090 restore mode: what recovering a full backup's own tail gave (OpenedBackup::Recovered) -- its pages as
+//! RESTORE ... WITH RECOVERY leaves them, read through `store` (the entry's index and allocation, with `pages`
+//! before the copies), the pages the tail laid out by allocation unit (not on the units' IAM chains as copied: D2
+//! redoes no IAM record), and the units it could not make exact (D7), each with why.
+struct RecoveredBackup {
+	RecoveredPages pages;
+	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
+	//! The units recovered (RecoveryPlan::units): a table any of whose base units is not among them -- a system or an
+	//! internal table, a guarded one -- is read as the backup copied it, with D11's status.
+	std::unordered_set<uint64_t> units;
+	//! The units recovery could not make exact, each with why (D7).
+	std::map<uint64_t, std::string> unrecoverable;
+	//! The units of the tables recovery does not cover (RecoveryPlan::guarded: ROW / PAGE, a columnstore, a layout),
+	//! each with why: read as copied, D11's status deciding (spec 090's guards apply "with tail records").
+	std::map<uint64_t, std::string> guarded;
+	uint64_t redone = 0;
+	uint64_t undone = 0;
+	size_t open_transactions = 0;
+	std::unique_ptr<PageStore> store;
+
+	uint64_t MemoryBytes() const;
+};
+
 //! Stages 1-4 but the model, held for every statement that opens the same files (spec 085 D9, task
 //! 22): the DuckDB instance's ObjectCache entry, keyed by every file's path, size and version tag,
 //! evictable by its memory. Stages 2-4 (the pages, the boot page checked against the trailer, the
@@ -275,7 +301,26 @@ public:
 	//! 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context,
 																		bool *built = nullptr) const;
-	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata): once the opened-file
+	//! Spec 090 restore mode (D1): the backup's own tail redone over its pages and its open transactions undone,
+	//! read at the first scan that asks, through the statement's files bound to the thread, and kept (the tail does
+	//! not change under the entry). `model` is the backup's whole catalog model: the units recovered are its user
+	//! tables' (RecoveryUnits). A full backup's only (a differential's restore mode is the next step: refused by
+	//! name). As Fuzzy: one read at a time, the others waiting in 100 ms slices that ask for an interrupt; a
+	//! FormatError kept and thrown again, a pending or zero-copied page and a changed file not; its memory reserved
+	//! as it grows (D17) and given back with the other stages' (ReleaseReservations).
+	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
+													 bool *built = nullptr) const;
+	//! The recovered state a statement already built; null when none did. A recovery that failed throws its kept error
+	//! here, so a scan does not build the whole catalog model that only a build needs to hear it (review of #724).
+	std::shared_ptr<const RecoveredBackup> RecoveredIfBuilt() const {
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		if (!recovery_error_.empty()) {
+			throw FormatError(recovery_error_);
+		}
+		return recovered_;	// set only once built
+	}
+	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata, the recovered state):
+	//! once the opened-file
 	//! cache holds the entry, whose estimate counts them (Reweigh), it is the cache's reservation. An entry not
 	//! cached keeps them for its life.
 	void ReleaseReservations() const;
@@ -322,6 +367,12 @@ private:
 	mutable std::string columnstore_error_;	 // why it was not read (a FormatError's text): thrown again
 	//! Its memory reserved with DuckDB, until ReleaseReservations (columnstore_lock_).
 	mutable std::unique_ptr<ReservedBytes> columnstore_memory_;
+	mutable std::mutex recovery_lock_;
+	mutable std::condition_variable recovery_built_;
+	mutable bool recovery_building_ = false;
+	mutable std::shared_ptr<const RecoveredBackup> recovered_;
+	mutable std::string recovery_error_;
+	mutable std::unique_ptr<ReservedBytes> recovery_memory_;
 	mutable FuzzinessMemo fuzziness_;
 	//! Held from a Reweigh's measure to its publication (review of #591: two at once could publish the
 	//! older, smaller measure last, the entry charged for less than it held).
@@ -351,6 +402,11 @@ struct OpenedForStatement {
 	//! with no version tag).
 	std::string cache_key;
 };
+
+//! OpenedBackup::Recovered of the statement's backup, put back in the opened-file cache when this call built it: the
+//! cache's reservation counts it from there (as StatementTail does the summary's).
+std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
+														  const CatalogModel &model);
 
 //! `backup`'s log tail (stage 5, OpenedBackup::Fuzzy), read through the statement's files bound to the
 //! thread; when it cannot be read, none, and one WARNING in duckdb_logs naming `function` and why: a
@@ -445,6 +501,9 @@ std::shared_ptr<const AttachedBackup> FindAttachedBackup(ClientContext &context,
 //! catalog): what a file function named by it does with a table that is not consistent, after its own
 //! fuzzy := and before the setting (review of #591). [the catalog layer]
 std::string AttachedFuzzy(ClientContext &context, const std::string &name);
+//! Spec 090: the `recovery` ATTACH option of the backup attached as `name` (false when none, or `name` is no such
+//! catalog): a scan named by it reads in restore mode unless its own recovery := says. [the catalog layer]
+bool AttachedRecovery(ClientContext &context, const std::string &name);
 //! Spec 097 D2: when `name` is an attached backup, its layout -- `strict` (its every version opened under the chain
 //! walk) and `given` (its ATTACH named strict_layout; else it took the setting at the ATTACH) -- and true; false when
 //! it is none. Asks the catalog alone, by the name the call wrote: no version is opened. [the catalog layer]
