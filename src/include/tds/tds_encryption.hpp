@@ -74,6 +74,23 @@ inline EncryptionDecision DecideEncryption(EncryptMode mode, EncryptionOption an
 	}
 }
 
+// Whether the TDS version a LOGINACK acknowledges is acceptable. Under Encrypt=Strict it must be TDS 8.0.
+// SQL Server echoes the LOGIN7's version (measured, E2), so this catches only a server that does not speak
+// 8.0 at all; what makes a connection strict is the order of TLS and PRELOGIN, which the client controls.
+inline bool AcknowledgedVersionAccepted(EncryptMode mode, uint32_t acknowledged) {
+	return mode != EncryptMode::Strict || acknowledged == TDS_VERSION_8_0;
+}
+
+// The refusal's text, for a version AcknowledgedVersionAccepted turned down.
+inline std::string AcknowledgedVersionError(uint32_t acknowledged) {
+	static const char *const digits = "0123456789ABCDEF";
+	std::string version = "0x";
+	for (int shift = 28; shift >= 0; shift -= 4) {
+		version += digits[(acknowledged >> shift) & 0xF];
+	}
+	return "Encrypt=Strict: the server acknowledged TDS version " + version + ", not TDS 8.0 (0x08000000)";
+}
+
 // What one PRELOGIN exchange asks for.
 struct PreloginRequest {
 	// Azure AD: send FEDAUTHREQUIRED and keep the server's echo for LOGIN7. Also selects the option layout

@@ -96,7 +96,10 @@ if [[ -n "${MSSQL_TEST_EXCLUDE_FILE:-}" ]]; then
         echo "ERROR: MSSQL_TEST_EXCLUDE_FILE is not a file: $MSSQL_TEST_EXCLUDE_FILE" >&2
         exit 1
     fi
-    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$MSSQL_TEST_EXCLUDE_FILE" | awk '{print $1}' | sort -u > "$WORK/excluded.txt"
+    # One awk for the filtering: `grep -v` exits 1 when a list holds only comments, which under
+    # `set -e -o pipefail` ended the run with no message. A list with no entries excludes nothing.
+    awk '!/^[[:space:]]*(#|$)/' "$MSSQL_TEST_EXCLUDE_FILE" > "$WORK/excluded_lines.txt"
+    awk '{print $1}' "$WORK/excluded_lines.txt" | sort -u > "$WORK/excluded.txt"
     stale=$(comm -23 "$WORK/excluded.txt" "$WORK/our_files.txt")
     if [[ -n "$stale" ]]; then
         echo "=== $MSSQL_TEST_EXCLUDE_FILE names files that are not under $SUITE_DIR ===" >&2
@@ -107,7 +110,7 @@ if [[ -n "${MSSQL_TEST_EXCLUDE_FILE:-}" ]]; then
     excluded=$(grep -c . "$WORK/excluded.txt" || true)
     mv "$WORK/kept.txt" "$WORK/our_files.txt"
     echo "Excluded by $MSSQL_TEST_EXCLUDE_FILE ($excluded files):"
-    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$MSSQL_TEST_EXCLUDE_FILE" | sed 's/^/  /'
+    sed 's/^/  /' "$WORK/excluded_lines.txt"
 fi
 : > "$WORK/selected.txt"
 # Each file by its own name, not a substring of another's: the runner lists ours by their absolute path, and a

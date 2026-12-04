@@ -300,16 +300,23 @@ bool TdsConnection::EstablishSession(const PreloginRequest &request) {
 	}
 }
 
+TlsSessionInfo TdsConnection::GetTlsSessionInfo() const {
+	TlsSessionInfo info;
+	if (!tls_enabled_ || !socket_ || !socket_->IsTlsEnabled()) {
+		return info;
+	}
+	info.encrypted = true;
+	info.version = socket_->GetTlsVersion();
+	info.cipher = socket_->GetTlsCipherSuite();
+	info.key_exchange = socket_->GetTlsKeyExchangeGroup();
+	return info;
+}
+
 bool TdsConnection::AcceptAcknowledgedVersion(uint32_t acknowledged) {
-	if (security_.encrypt != EncryptMode::Strict || acknowledged == TDS_VERSION_8_0) {
+	if (AcknowledgedVersionAccepted(security_.encrypt, acknowledged)) {
 		return true;
 	}
-	// The server echoes the LOGIN7's version (measured, E2), so this only catches a server that does not
-	// speak 8.0 at all; what makes the connection strict is the order above.
-	char version[16];
-	snprintf(version, sizeof(version), "0x%08X", static_cast<unsigned>(acknowledged));
-	last_error_ =
-		std::string("Encrypt=Strict: the server acknowledged TDS version ") + version + ", not TDS 8.0 (0x08000000)";
+	last_error_ = AcknowledgedVersionError(acknowledged);
 	return false;
 }
 

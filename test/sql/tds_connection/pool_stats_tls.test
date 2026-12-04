@@ -1,0 +1,63 @@
+# name: test/sql/tds_connection/pool_stats_tls.test
+# description: spec 098 D5 -- mssql_pool_stats reports what the pool's most recent login negotiated: TLS version, cipher suite, key exchange group
+# group: [tds_connection]
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+# A pool that has not logged in yet has nothing to report: lazy validation dials nothing at ATTACH.
+statement ok
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=x' AS pst_lazy (TYPE mssql, lazy_validation true);
+
+query IIII
+SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats('pst_lazy');
+----
+pst_lazy	NULL	NULL	NULL
+
+statement ok
+DETACH pst_lazy;
+
+# The lane's connection is encrypted on both lanes (TDS 7.4 with TLS; Encrypt=Strict on the strict lane), so
+# after ATTACH's login the three columns hold what its handshake agreed on. Which version and group that is
+# belongs to the server and the lane (TLS 1.2 and x25519 under TDS 7.4; TLS 1.3 under strict), so the test
+# pins their shape, not their values.
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS pst (TYPE mssql);
+
+query IIII
+SELECT tls_version IN ('TLSv1.2', 'TLSv1.3'), length(tls_cipher) > 0, length(tls_key_exchange) > 0, connections_created >= 1
+FROM mssql_pool_stats('pst');
+----
+true	true	true	true
+
+# A post-quantum group exists under TLS 1.3 only: whatever the lane, the two columns agree with each other.
+query I
+SELECT tls_version = 'TLSv1.3' OR tls_key_exchange NOT LIKE '%MLKEM%' FROM mssql_pool_stats('pst');
+----
+true
+
+# The columns are the last three, after the ones that were there.
+query I
+SELECT list(column_name)[-3:] FROM (DESCRIBE SELECT * FROM mssql_pool_stats());
+----
+[tls_version, tls_cipher, tls_key_exchange]
+
+statement ok
+DETACH pst;
+
+# The pre-warm path records it too. min_connections opens its connections at ATTACH through Prewarm, which has
+# its own order to keep -- the login's TLS parameters are read BEFORE the pool takes the connection, or closes
+# one it finds not reusable -- and records last, over what the validation login recorded. A Prewarm that
+# recorded nothing would show NULL here, with the columns above still right.
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS pst_warm (TYPE mssql, min_connections 3);
+
+query IIII
+SELECT connections_created >= 3, tls_version IN ('TLSv1.2', 'TLSv1.3'), length(tls_cipher) > 0, length(tls_key_exchange) > 0
+FROM mssql_pool_stats('pst_warm');
+----
+true	true	true	true
+
+statement ok
+DETACH pst_warm;

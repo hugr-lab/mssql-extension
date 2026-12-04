@@ -200,22 +200,33 @@ void TestServerPhraseWithoutNumber() {
 }
 
 // The heuristic branches (no server error number) used to return a canned
-// sentence and DISCARD the original text. These are the three messages
-// AuthenticateWithFedAuth actually sets, and the reason it mattered: two of
-// them describe a failure BEFORE any handshake, so "TLS handshake failed" was
-// not merely lossy but wrong.
+// sentence and DISCARD the original text. These are the messages a login
+// actually sets, and the reason it mattered: two of them describe a failure
+// BEFORE any handshake, so "TLS handshake failed" was not merely lossy but
+// wrong. Since spec 098 PR 0b the two are tds::DecideEncryption's, the same
+// for every authentication (the Azure AD path used to word its own: "TLS
+// required for Azure AD but ..."); the strings below are that function's.
 //
 // Note the shape of the old assertion this replaces: checking for "TLS
 // handshake failed" passed both before and after the fix, because the canned
 // string contained it. These assert on the part that was being thrown away.
 void TestPreHandshakeAzureFailuresKeepTheirText() {
-	const string not_sup = MSSQLTranslateConnectionError(
-		"TLS required for Azure AD but server does not support encryption", "az.database.windows.net", 1433, "", "db");
-	CHECK(Contains(not_sup, "does not support encryption"));
+	const tds::EncryptionDecision refused_not_sup =
+		tds::DecideEncryption(tds::EncryptMode::Mandatory, tds::EncryptionOption::ENCRYPT_NOT_SUP);
+	const tds::EncryptionDecision refused_off =
+		tds::DecideEncryption(tds::EncryptMode::Mandatory, tds::EncryptionOption::ENCRYPT_OFF);
+	CHECK(refused_not_sup.action == tds::EncryptionAction::Refuse && refused_not_sup.reason);
+	CHECK(refused_off.action == tds::EncryptionAction::Refuse && refused_off.reason);
 
-	const string declined = MSSQLTranslateConnectionError("TLS required for Azure AD but server declined encryption",
-														  "az.database.windows.net", 1433, "", "db");
+	const string not_sup =
+		MSSQLTranslateConnectionError(refused_not_sup.reason, "az.database.windows.net", 1433, "", "db");
+	CHECK(Contains(not_sup, "does not support encryption"));
+	CHECK(Contains(not_sup, "ENCRYPT_NOT_SUP"));
+
+	const string declined =
+		MSSQLTranslateConnectionError(refused_off.reason, "az.database.windows.net", 1433, "", "db");
 	CHECK(Contains(declined, "declined encryption"));
+	CHECK(Contains(declined, "ENCRYPT_OFF"));
 
 	// A real handshake failure must keep the OpenSSL reason, which is the only
 	// part that says what to change.

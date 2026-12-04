@@ -159,8 +159,8 @@ MSSQL_TEST_EXCLUDE_FILE=test/strict_lane_exclusions.txt \
   A file that spells `TrustServerCertificate` itself fails on the strict lane ("Connection closed by server
   … use Encrypt=Strict").
 - `test/strict_lane_exclusions.txt` names the files the lane does not run, each with its reason. Only a
-  file whose subject is a TLS option the lane fixes belongs there: today the test of the certificate
-  options and the two that test `Encrypt=true` against `Encrypt=false`.
+  file whose subject is a TLS option the lane fixes belongs there. The file itself is the list; it is
+  not repeated here, where it would go stale.
 - SQL Server 2022 cannot be this server: it has no `network.forcestrict`, and on Linux it took no strict
   connection at all (`specs/098-tds8-strict-pq-tls/measured/E2-strict.md`).
 
@@ -195,6 +195,9 @@ Tests require these environment variables (automatically set by `make integratio
 | `MSSQL_TESTDB_DSN` | (computed) | ADO.NET connection string for TestDB |
 | `MSSQL_TESTDB_URI` | (computed) | URI connection string for TestDB |
 | `MSSQL_TEST_DSN_TLS` | (computed) | TLS URI string. Exported since 2026-08-14 — it was assigned but never exported before, so the four `tls_*.test` files skipped on every run |
+| `MSSQL_TEST_TLS_ADO` | `TrustServerCertificate=yes` | Spec 098. The TLS options of a connection a test builds ITSELF, connection-string form: `...;{MSSQL_TEST_TLS_ADO}`. `Encrypt=Strict` on the strict lane. 13 files gate on these three: without them they SKIP, they do not fail |
+| `MSSQL_TEST_TLS_URI` | `trustservercertificate=true` | The same for a URI: `...?{MSSQL_TEST_TLS_URI}`. `encrypt=strict` on the strict lane |
+| `MSSQL_TEST_TLS_SECRET` | `trust_server_certificate true` | The same for a secret's parameter list. `encrypt 'strict'` on the strict lane |
 
 **Azure AD Test Environment Variables:**
 
@@ -259,6 +262,10 @@ export MSSQL_TEST_USER=sa
 export MSSQL_TEST_PASS=TestPassword1
 export MSSQL_TEST_DSN="Server=localhost,1433;Database=master;User Id=sa;Password=TestPassword1;TrustServerCertificate=yes"
 export MSSQL_TESTDB_DSN="Server=localhost,1433;Database=TestDB;User Id=sa;Password=TestPassword1;TrustServerCertificate=yes"
+# Spec 098: the files that build a connection of their own gate on these (a miss is a silent SKIP).
+export MSSQL_TEST_TLS_ADO="TrustServerCertificate=yes"
+export MSSQL_TEST_TLS_URI="trustservercertificate=true"
+export MSSQL_TEST_TLS_SECRET="trust_server_certificate true"
 
 build/release/test/unittest "[sql]" --force-reload
 ```
@@ -1242,6 +1249,10 @@ echo $MSSQL_TESTDB_DSN
 
 # Set manually if needed
 export MSSQL_TESTDB_DSN="Server=localhost,1433;Database=TestDB;User Id=sa;Password=TestPassword1;TrustServerCertificate=yes"
+# Spec 098: the files that build a connection of their own gate on these (a miss is a silent SKIP).
+export MSSQL_TEST_TLS_ADO="TrustServerCertificate=yes"
+export MSSQL_TEST_TLS_URI="trustservercertificate=true"
+export MSSQL_TEST_TLS_SECRET="trust_server_certificate true"
 ```
 
 #### 6. UPDATE/DELETE fails with "Table has no primary key"

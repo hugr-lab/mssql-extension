@@ -54,7 +54,7 @@ Recognized query parameters:
 
 | Parameter | Values | Description |
 |---|---|---|
-| `encrypt` | `true`/`false` | TLS (default: true) |
+| `encrypt` | `true`/`false`/`strict` | TLS (default: true). `strict` is TDS 8.0, see [Strict encryption](#strict-encryption-tds-80) |
 | `trustservercertificate` | `true`/`false` | Accept the server certificate without verifying it (default: `false`, verify) |
 | `hostnameincertificate` | host name | Name the certificate must carry, when it differs from the host connected to |
 | `catalog` | `true`/`false` | Catalog integration (default: true) |
@@ -88,6 +88,7 @@ CREATE SECRET secret_name (
 | `user`        | VARCHAR | Yes\*    | SQL Server username (\*not required for `authenticator='krb5'` ccache mode or Azure AD) |
 | `password`    | VARCHAR | Yes\*    | Password (hidden in `duckdb_secrets()`; required only for SQL auth + Kerberos raw mode) |
 | `use_encrypt` | BOOLEAN | No       | Enable TLS encryption (default: true) |
+| `encrypt`     | VARCHAR | No       | `'false'`, `'true'` or `'strict'` (TDS 8.0, see [Strict encryption](#strict-encryption-tds-80)). The only way to ask for strict from a secret. Decides over `use_encrypt` when given; the two contradicting each other is refused at `CREATE SECRET` |
 | `trust_server_certificate` | BOOLEAN | No | Accept the server certificate without verifying it (default: false, verify) |
 | `host_name_in_certificate` | VARCHAR | No | Name the certificate must carry, when it differs from `host` |
 | `catalog`     | BOOLEAN | No       | Enable catalog integration (default: true). Set to false for serverless/restricted databases that don't support catalog queries |
@@ -238,8 +239,9 @@ Which servers: SQL Server 2025 on Linux is tested. SQL Server 2022 on Linux did 
 connection in any configuration we tried; 2022 on Windows, Azure SQL Database and Fabric are not yet
 tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
 
-Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. With `MSSQL_DEBUG=1` the handshake
-line shows the version, the cipher, the key exchange group and the ALPN protocol the server selected.
+Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. `mssql_pool_stats()`
+shows what a catalog's connections negotiated (`tls_version`, `tls_cipher`, `tls_key_exchange`), and with
+`MSSQL_DEBUG=1` the handshake line also shows the ALPN protocol the server selected.
 
 #### Post-quantum key exchange
 

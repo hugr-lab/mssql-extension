@@ -89,12 +89,23 @@ force)
         echo "ERROR: this server has no network.forcestrict (SQL Server 2025 or later is needed)" >&2
         exit 1
     fi
-    # sqlcmd -C cannot get in any more. The probe is a TLS-first handshake from inside the container,
-    # verified against the lane's CA: it succeeds only when the server is up AND takes strict connections.
-    # (Not the log's "ready" line counted across the restart: docker keeps a container's log over a
+    # sqlcmd -C cannot get in any more, so the probe is a TLS-first handshake from inside the container. It
+    # counts only when the handshake COMPLETED and verified against the lane's CA: the server selected ALPN
+    # tds/8.0 and the chain checked out. "Verify return code: 0" alone is not that -- s_client prints it for
+    # a peer that closed before sending any certificate (measured on a 2025 server refusing strict: the
+    # first form of this probe passed there; review 2815).
+    # (Not the log's "ready" line counted across the restart either: docker keeps a container's log over a
     # restart and Apple's `container` starts it again.)
-    restart_and_wait "\"$CLI\" exec \"$NAME\" sh -c 'echo | openssl s_client -connect localhost:1433 -alpn tds/8.0 -CAfile /var/opt/mssql/ca.pem -verify_return_error 2>&1 | grep -q \"Verification: OK\\|Verify return code: 0\"'"
+    restart_and_wait "\"$CLI\" exec \"$NAME\" sh -c 'out=\$(echo | openssl s_client -connect localhost:1433 -alpn tds/8.0 -CAfile /var/opt/mssql/ca.pem -verify_return_error 2>&1); echo \"\$out\" | grep -q \"ALPN protocol: tds/8.0\" && echo \"\$out\" | grep -q \"Verify return code: 0 (ok)\"'"
     sleep 5
+    # The lane's proof is that this server takes no TDS 7.x connection, and SQL Server 2025 completes the
+    # handshake above with the setting OFF too. So assert the refusal itself: the login that seeded the
+    # database a moment ago (sqlcmd -C, TDS 7.4) must fail now. If it still gets in, the setting did not
+    # take, and a green lane would prove nothing.
+    if "$CLI" exec "$NAME" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -C -l 10 -Q 'SELECT 1' > /dev/null 2>&1; then
+        echo "ERROR: a TDS 7.4 login still succeeds: Force Strict Encryption is NOT in effect on $NAME" >&2
+        exit 1
+    fi
     echo "Force Strict Encryption is on."
     ;;
 *)

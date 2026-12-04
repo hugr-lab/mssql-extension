@@ -15,3 +15,6 @@ test/sql/integration/tls_server_certificate.test  pins the certificate options b
 # forced-strict server takes neither, and the secret's use_encrypt false beside encrypt 'strict' is refused.
 test/sql/integration/non_ascii_connection_formats.test  pins Encrypt=true / Encrypt=false by design
 test/sql/integration/non_ascii_password.test  pins use_encrypt true / false by design
+
+# Tests that Encrypt=false reports no TLS session in mssql_pool_stats; the forced-strict server takes no such connection.
+test/sql/tds_connection/pool_stats_tls_off.test  pins Encrypt=false by design

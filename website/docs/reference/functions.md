@@ -174,6 +174,14 @@ SELECT * FROM mssql_pool_stats('sqlserver');
 | `creation_failures`     | BIGINT | Times the pool tried to open a connection and could not (issue #302) |
 | `last_create_error`     | VARCHAR | What the last failed attempt said; cleared by a creation success, never by a reuse |
 | `last_create_error_age_ms` | BIGINT | How long ago that error was recorded; NULL when there is none. A pool at its limit recovers by reuse, so the error can outlive the failure — the age is how you tell |
+| `tls_version`           | VARCHAR | TLS version the pool's most recent login negotiated (`TLSv1.2`, `TLSv1.3`); NULL under `Encrypt=false` and before the first login |
+| `tls_cipher`            | VARCHAR | Its cipher suite (OpenSSL's name); NULL as above |
+| `tls_key_exchange`      | VARCHAR | Its key exchange group (`x25519`, `X25519MLKEM768`; empty when the key exchange used none); NULL as above. A post-quantum group (`…MLKEM…`) is possible only under `Encrypt=Strict`, see [Post-quantum key exchange](../connection/index.md#post-quantum-key-exchange) |
+
+```sql
+-- Is this catalog's traffic TLS 1.3, and on a post-quantum key exchange?
+SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats('db');
+```
 
 ### mssql_refresh_cache()
 
