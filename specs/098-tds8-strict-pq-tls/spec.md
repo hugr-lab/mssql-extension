@@ -286,7 +286,8 @@ group in the `MSSQL_DEBUG=1` handshake line. `SSL_get0_group_name` is OpenSSL 3.
 distribution's OpenSSL, so `NegotiatedGroupName` falls back to `SSL_group_to_name(SSL_get_negotiated_group())`
 below 3.2 (roborev 2805; checked on 24.04: the header lacks the function, the fallback gives `x25519`).
 
-For a user, `mssql_pool_stats` gains three columns, of the pool's most recent login **(proposed)**:
+For a user, `mssql_pool_stats` gains three columns, of the pool's most recent login (built in PR 2; the
+latest login's and not the first's, since a server's TLS setup can change under a long-lived pool):
 `tls_version`, `tls_cipher`, `tls_key_exchange`; NULL under `Encrypt=false`. A pool's connections share one
 configuration and one server, so one answer describes them. A function over live connections is not
 needed for the question "is this catalog's traffic post-quantum".
@@ -363,7 +364,7 @@ recording is worth.
 | 0 | The key exchange group in the debug log and on `TdsSocket`; `TestEnableTls` asserts `X25519MLKEM768` against an in-process OpenSSL server under TLS 1.3 and a classical group under 1.2. E1. |
 | 0b | D2a's refactoring: one PRELOGIN exchange (`EstablishSession`, `ExchangePrelogin`) and one builder entry, `DecideEncryption` (`tds/tds_encryption.hpp`), `ConnectionSecurity` and `SetSecurity` in place of the `use_encrypt` parameters. Nothing changes on the wire (the PRELOGIN bytes are pinned); the one visible change is the Azure AD path's refusal wording. LOGIN7's version moves to PR 1. |
 | 1 | **Done but for the strict lane** (see below). D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
-| 2 | D5: the `mssql_pool_stats` columns. |
+| 2 | **Done.** D5: the `mssql_pool_stats` columns `tls_version`, `tls_cipher`, `tls_key_exchange`, the pool's most recent successful login's (Acquire's creation and Prewarm alike), NULL under `Encrypt=false` and before a first login. `pool_stats_tls.test` runs on both lanes; `pool_stats_tls_off.test` (Encrypt=false) is the strict lane's fourth exclusion. Measured on 2022, TDS 7.4: `TLSv1.2`, `ECDHE-RSA-AES128-GCM-SHA256`, `x25519`. |
 | 3 | D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. E3 on Windows, E5. |
 | 4 | `ServerCertificate`. |
 | 5 | E4 and whatever Azure's gateway needs. |

@@ -300,6 +300,18 @@ bool TdsConnection::EstablishSession(const PreloginRequest &request) {
 	}
 }
 
+TlsSessionInfo TdsConnection::GetTlsSessionInfo() const {
+	TlsSessionInfo info;
+	if (!tls_enabled_ || !socket_ || !socket_->IsTlsEnabled()) {
+		return info;
+	}
+	info.encrypted = true;
+	info.version = socket_->GetTlsVersion();
+	info.cipher = socket_->GetTlsCipherSuite();
+	info.key_exchange = socket_->GetTlsKeyExchangeGroup();
+	return info;
+}
+
 bool TdsConnection::AcceptAcknowledgedVersion(uint32_t acknowledged) {
 	if (security_.encrypt != EncryptMode::Strict || acknowledged == TDS_VERSION_8_0) {
 		return true;

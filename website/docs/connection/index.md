@@ -238,8 +238,9 @@ Which servers: SQL Server 2025 on Linux is tested. SQL Server 2022 on Linux did 
 connection in any configuration we tried; 2022 on Windows, Azure SQL Database and Fabric are not yet
 tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
 
-Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. With `MSSQL_DEBUG=1` the handshake
-line shows the version, the cipher, the key exchange group and the ALPN protocol the server selected.
+Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. `mssql_pool_stats()`
+shows what a catalog's connections negotiated (`tls_version`, `tls_cipher`, `tls_key_exchange`), and with
+`MSSQL_DEBUG=1` the handshake line also shows the ALPN protocol the server selected.
 
 #### Post-quantum key exchange
 

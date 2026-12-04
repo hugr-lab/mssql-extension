@@ -41,5 +41,16 @@ struct TlsOptions {
 	std::string alpn;
 };
 
+// What a connection's TLS handshake agreed on (spec 098 D5), for reporting: mssql_pool_stats shows the pool's
+// most recent login's. `encrypted` false means the session runs without TLS (Encrypt=false) and the rest
+// is empty. `key_exchange` is the group's name ("x25519", "X25519MLKEM768"), empty when the key exchange
+// used none.
+struct TlsSessionInfo {
+	bool encrypted = false;
+	std::string version;
+	std::string cipher;
+	std::string key_exchange;
+};
+
 }  // namespace tds
 }  // namespace duckdb

@@ -222,6 +222,8 @@ public:
 	bool IsTlsEnabled() const {
 		return tls_enabled_;
 	}
+	// Spec 098 D5: what this connection's TLS handshake agreed on; `encrypted` false without TLS.
+	TlsSessionInfo GetTlsSessionInfo() const;
 
 	// Transaction descriptor management (for SQL_BATCH ALL_HEADERS)
 	// Set the transaction descriptor (8 bytes) from ENVCHANGE BEGIN_TRANS response

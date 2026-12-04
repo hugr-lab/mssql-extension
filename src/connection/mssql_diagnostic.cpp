@@ -81,6 +81,14 @@ unique_ptr<FunctionData> MSSQLPoolStatsFunction::Bind(ClientContext &context, Ta
 	// NULL when there is no recorded error.
 	names.emplace_back("last_create_error_age_ms");
 	return_types.emplace_back(LogicalType::BIGINT);
+	// Spec 098 D5: what the pool's most recent login negotiated -- the answer to "is this catalog's traffic
+	// TLS 1.3, and on a post-quantum key exchange". NULL under Encrypt=false and before the first login.
+	names.emplace_back("tls_version");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("tls_cipher");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("tls_key_exchange");
+	return_types.emplace_back(LogicalType::VARCHAR);
 
 	return std::move(bind_data);
 }
@@ -153,6 +161,11 @@ void MSSQLPoolStatsFunction::Execute(ClientContext &context, TableFunctionInput 
 			output.data[10].SetValue(count, Value(pool.GetLastCreateError()));
 			const int64_t age_ms = pool.GetLastCreateErrorAgeMs();
 			output.data[11].SetValue(count, age_ms < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(age_ms));
+			tds::TlsSessionInfo tls;
+			const bool encrypted = pool.GetLastLoginTls(tls) && tls.encrypted;
+			output.data[12].SetValue(count, encrypted ? Value(tls.version) : Value(LogicalType::VARCHAR));
+			output.data[13].SetValue(count, encrypted ? Value(tls.cipher) : Value(LogicalType::VARCHAR));
+			output.data[14].SetValue(count, encrypted ? Value(tls.key_exchange) : Value(LogicalType::VARCHAR));
 
 			count++;
 		} catch (...) {
