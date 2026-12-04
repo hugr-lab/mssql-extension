@@ -1475,7 +1475,9 @@ CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_na
 CatalogModel ModelBuilder::Build() {
 	// The base tables every model reads warmed side by side (spec 097 task 5) where the bootstrap did not warm them by
 	// their ids (a version whose ids differ); sysobjvalues and syscsrowgroups only where the scope has a use for them
-	// (below), and the partitioning tables only for a database with a partition scheme.
+	// (below). A database with a partition scheme reads its partitioning tables whatever the scope, unwarmed, and
+	// sysobjvalues whole with them for its boundary values, warmed only where the scope needs the texts
+	// (ReadPartitionCatalog).
 	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues"});
 	const SystemTable classes = ReadSystemTable(store_, tables_, "sysclsobjs");
 	ReadSchemas(classes);

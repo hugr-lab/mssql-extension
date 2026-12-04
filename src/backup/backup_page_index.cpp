@@ -2113,12 +2113,10 @@ static PassMap MapByHeaders(const PageIndexOptions &options, const RandomAccess 
 						  : BuildPassMap(stream, offset, length, number);
 }
 
-//! How `pass` finds its extents: ranked from its allocation pages, searched, or mapped by its headers.
-//! Returns whether it was ranked or is searched (false: mapped by its headers).
-//! Spec 097 D3: a container's pass whose blocks the arithmetic places (ContainerStream::PlaceByStride: a container
-//! stored with no compression, an encrypted one's 0x33 blocks), its groups then read where they are with no search,
-//! as a plain family's: from the pass's units to the seek index entry at its end (E13). Not under strict_layout,
-//! whose reads walk the chain.
+//! Spec 097 D3: a container's pass whose blocks the arithmetic places (ContainerStream::PlaceByStride: the stored
+//! blocks, 0x23 or 0x33, of a container with no compression -- SQL Server writes one only as an encrypted backup
+//! without compression, 0x33), its groups then read where they are with no search, as a plain family's: from the
+//! pass's units to the seek index entry at its end (E13). Not under strict_layout, whose reads walk the chain.
 static bool PlacedByStride(const FamilyStream &family_stream, const PassHeaderScan &bounds,
 						   const PageIndexOptions &options) {
 	const ContainerFamily *c = family_stream.container;
@@ -2129,6 +2127,8 @@ static bool PlacedByStride(const FamilyStream &family_stream, const PassHeaderSc
 	return c->stream->PlaceByStride(units, units + bounds.GroupCount() * GROUP_BYTES);
 }
 
+//! How `pass` finds its extents: ranked from its allocation pages, searched, or mapped by its headers.
+//! Returns whether it was ranked or is searched (false: mapped by its headers).
 static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &data, const PassHeaderScan &bounds,
 							bool single_family, const PageIndexOptions &options, IndexedPass &pass) {
 	const RandomAccess &stream = *family_stream.stream;

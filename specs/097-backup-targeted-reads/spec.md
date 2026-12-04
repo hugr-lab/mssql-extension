@@ -79,12 +79,17 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   backup is opened once, under its ATTACH's layout. 085's documented `trust_layout` option (its option table) is withdrawn in favour of this one. It is for a backup whose row data is not trusted
   (an importer that needs the guarantee). The internal `trust_layout` becomes `!strict_layout`.
 
-- **D3 — arithmetic addressing for stored encrypted containers (`0x33`).** A pass's block *k* is at the pass's first
+- **D3 — arithmetic addressing for stored containers (`0x23` / `0x33`).** A pass's block *k* is at the pass's first
   block + *k* × (28 + its payload). Each address is checked where it is read: a header of the expected kind and
-  lengths, its output one group. A stride that breaks (a seek index entry inside the pass, a short block) falls back
-  to the search from there. No probes, no walk. Lands after spec 087 (#670): main reads no encrypted container yet.
-  Built as task 8 (2026-12-02, below): the sums of a pass's span prove its blocks one size, and its pass 1 is then
-  ranked from its allocation pages as a plain backup's.
+  lengths, its output one group. A pass whose span's sums do not prove its blocks one size (a short block inside it)
+  is not placed: it is found as any container's pass is. A placed block that is not the run's where the arithmetic
+  puts it gives the run up, and the chain is walked to it as to any block (`Locate`: on from the walk's frontier, or
+  from the nearest mark before it). No probes. Landed after spec 087 (#670). Built as task 8 (2026-12-02, below): the
+  sums of a pass's span prove its blocks one size, and its pass 1 is then ranked from its allocation pages as a plain
+  backup's. It places a run of either stored kind (`(kind & 0x0F) == 3`: `0x23`, `0x33`) in a container with no
+  compression, in pass 1 of a backup of one file (task 8); the one SQL Server writes is an encrypted backup without
+  compression (`0x33`). The container tests build `0x23` runs; the encryption fixture's are `0x33` (the second review
+  of #725).
 
 - **D4 — parallel probes, at the open and in the scan (owner, 2026-11-29: in the first iteration).** The chain itself
   cannot be walked in parallel: a header's place is known only from the one before it. Probes can, because a probe
@@ -150,8 +155,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
       their headers; a database **changing under the backup** can make the rank wrong, so a ranked place is checked
       where it is read (`CheckRankAt`, the 2017 pad case in `CheckCopy`) and falls back to the headers; a pass whose
       **order breaks** falls back too (D4a).
-    - The physical place is arithmetic for a plain backup and for `0x33` (D3). For any other container it is found
-      by a probe (the default) or by the chain (strict).
+    - The physical place is arithmetic for a plain backup and for a container with no compression (D3: `0x33`, an
+      encrypted one). For any other container it is found by a probe (the default) or by the chain (strict).
   - **Every placement is checked (review of #700).** A block placed by a probe, by the chain's next block or by
     arithmetic is kept as a sample of its pass's search and must fit their order by position (`PassSearch::Keep`); a
     decoded block's page units must name the extent planned for it at their places. Where two pieces abut in one
@@ -542,10 +547,15 @@ search or a fetch of its own, each table's IAM page a round before its pages.
 
 - **Step 1.** The modules' texts (`sysobjvalues`) are read only where the model's scope has a use for them (a view, a
   computed column): their pages lie deep in the file, 1.55 s of an encrypted CCI's 2.7 s open. So a damaged
-  `sysobjvalues` fails only the calls that need it. A remote file's head and tail are fetched side by side where its
-  headers are about to be read (`StatementFiles::FetchEdges`: `FillHeaders`, and a history's files that a refresh
-  reads again), not for a statement over an opened backup it finds cached, which reads neither, nor one after another
-  (`max_threads := 1`, DuckDB's threads 1) or where nothing keeps them (DuckDB's external file cache off).
+  `sysobjvalues` fails only the calls that need it. The exception is a database with a partition scheme: its partition
+  functions' boundary values are `sysobjvalues` rows (valclass 30), so there it is read whole whatever the scope
+  (`ReadBoundaryValues`; damaged, it leaves only the partitioned tables' partitioning undescribed), unwarmed unless the
+  scope needs the texts, as the other partitioning tables (`systypedsubobjs`, `syssingleobjrefs`, `sysiscols`) always
+  are: rounds of their own, an IAM page and then its pages (the second review of #725; left below). A remote file's
+  head and tail are fetched side by side where its headers are about to be read (`StatementFiles::FetchEdges`:
+  `FillHeaders`, and a history's files that a refresh reads again), not for a statement over an opened backup it finds
+  cached, which reads neither, nor one after another (`max_threads := 1`, DuckDB's threads 1) or where nothing keeps
+  them (DuckDB's external file cache off).
 - **Step 2.** A ranked pass map's 16 rank checks are read side by side (`RankedPassBuilder::CheckRanks`,
   `RunSideBySide`), decided in their order: 3.3 s of a plain backup's 4.4 s open were those checks.
 - **Task 8 (D3).** A container with no compression (`BACKUP … WITH ENCRYPTION, NO_COMPRESSION`, 0x33 blocks) stores a
@@ -647,6 +657,17 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
   pages in clear in the container) is placed and ranked now; it is not in the oracle lane (no key leg yet: spec 087's
   "Not yet"), so measured once on 2022: every table of it, and of `tde256_full`, `tde256_enc_full` and two encrypted
   stored backups, equal under the default and `strict_layout`, on main and on this branch.
+- **Second review of #725 (2026-12-04).** Approved. Corrected here: D3's fallback (a pass the sums do not prove is not
+  placed; a broken run walks the chain), D3's scope (a run of either stored kind, `0x23` too, in a container with no
+  compression), and step 1's claim, which a database with a partition scheme breaks. Left for a follow-up:
+  - the partitioning tables warmed where `ReadDataSpaces` finds a scheme;
+  - a pass mapped by its headers (pass 2 on, a failed rank) fetched one range at a time under `max_threads := 1`
+    (`BuildPassMapInRanges` keeps up to 16 in flight, two at least unless the memory limit is small);
+  - `KeepsReads` as DuckDB decides it: `CanUseCache` answers by `cache_valid_until` where the file system gives one,
+    whatever the ETag, and under `NO_VALIDATION` caches a file with neither (`IsCacheReuseProhibited` can be asked);
+  - a log line for an error a warm-up swallows that is not I/O (`BoundFile::Binding`'s, on a pool thread);
+  - tests of `KeepsReads` (remote / local, the cache off, no version tag, the `also` chain), of `FetchEdges` and
+    `Deserialize` under the serial scope, and of `WarmUnits` reading nothing where the gate says no.
 
 ## Testing and acceptance
 
