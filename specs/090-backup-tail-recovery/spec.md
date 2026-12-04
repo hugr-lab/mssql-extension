@@ -171,6 +171,10 @@ log backups (R§8 phase 4 stays out).
     variable-length key (varchar, nvarchar), another fixed type (datetime, uniqueidentifier, char, decimal) for the
     re-insert -- makes the unit `unrecoverable` when an open transaction changed its rows; the rest of the table's
     tail is redone as any other. PR 4 owns those shapes.
+  - *A table created in the tail* (review of #724): PR 1 reads the copy's catalog, so a table created and committed
+    in the tail after the catalog's pages were copied is absent under `recovery`, silently -- RESTORE has it. Said in
+    backups.md; PR 2 recovers the catalog (the table is then there), and a signal for the database
+    (`recovered_consistent`, PR 3) and a CREATE / DROP in a held fixture (PR 2's `ddl_window`) come with them.
   - *Not in PR 1, by name*: D3's default (off until spec 090 is done); the status columns of task 8
     (`mssql_backup_tables.fuzzy_status` = recovered / unrecoverable: PR 2; `raw_status`,
     `mssql_backup_info.recovered_consistent`: PR 3); acceptance 4 (a differential) and 7 (D9's spill): PR 3; TDE:

@@ -548,7 +548,15 @@ WARNING. That is a table:
   transaction still open at the backup's end changed its rows;
 - whose tail holds what recovery cannot apply or undo exactly: an operation of unknown effect on its rows, a page
   split under way at the backup's end, a record that does not fit its page, a changed page the backup holds no copy
-  of, a copied record that does not read.
+  of, a copied record that does not read, a PFS record outside its page's interval, or a change by a transaction with
+  no `BEGIN` in the tail and no end.
+
+Under `fuzzy := 'ignore'` an unrecoverable table is read as copied with no WARNING: `'ignore'` asks not to be told.
+
+A table created and committed while the backup ran is not in the catalog the reader holds when the catalog's pages
+were copied before the `CREATE`: under `recovery` it is absent, as it is without -- although `RESTORE` has it -- and
+nothing says so (one dropped in the tail is still there: unrecoverable when recovery covers it, else read as copied). Recovering the catalog itself, so that the
+tables are those `RESTORE` gives, is to come.
 
 A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` or snapshot isolation on writes version
 tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a

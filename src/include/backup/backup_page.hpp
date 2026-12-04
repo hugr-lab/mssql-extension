@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -161,6 +162,8 @@ struct RecoveredPages {
 	std::unordered_map<uint64_t, bool> allocated;
 	//! The unit each page the tail laid out or recovery changed belongs to at LastLSN (RecoveredState::owner).
 	std::unordered_map<uint64_t, uint64_t> owner;
+	//! The pages the tail laid out for no rows (RecoveredState::rowless).
+	std::unordered_set<uint64_t> rowless;
 
 	static uint64_t Key(uint16_t file, uint32_t page) {
 		return (static_cast<uint64_t>(file) << 32) | page;

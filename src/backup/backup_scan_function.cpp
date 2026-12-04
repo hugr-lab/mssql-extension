@@ -1355,9 +1355,12 @@ bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &
 			// the tail puts its rows on, or makes the table unrecoverable --, so a page taken into use while the
 			// backup ran that recovery holds no state of had none of its rows changed in the tail: an index's
 			// interior page a split laid out (no row record; D2 redoes none of those), or an empty page. Passed over
-			// (fixture load_full on 2022, the oracle lane: a scan with fuzzy := 'error' was refused on one). A page
-			// that does not decrypt is no such page.
-			if (data.recovered && !dynamic_cast<UnreadablePageError *>(&e)) {
+			// (fixture load_full on 2022, the oracle lane: a scan with fuzzy := 'error' was refused on one). Only a
+			// page the tail last laid out for no rows (RecoveredPages::rowless: an index's interior or nonclustered
+			// leaf page, an IAM page); a bulk operation's page, or one that does not decrypt, is no such page (review
+			// of #724).
+			if (data.recovered && !dynamic_cast<UnreadablePageError *>(&e) &&
+				data.recovered->pages.rowless.count(RecoveredPages::Key(at.file, at.page))) {
 				continue;
 			}
 			// A page that became live while the backup ran: its rows are in the log tail only (spec 090

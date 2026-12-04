@@ -922,7 +922,7 @@ void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<Ope
 
 uint64_t RecoveredBackup::MemoryBytes() const {
 	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
-					 pages.owner.size() * 40 + units.size() * 32;
+					 pages.owner.size() * 40 + pages.rowless.size() * 32 + units.size() * 32;
 	for (const auto &f : formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1014,6 +1014,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			}
 			out->pages.allocated = std::move(state.allocated);
 			out->pages.owner = std::move(state.owner);
+			out->pages.rowless = std::move(state.rowless);
 			out->formatted = std::move(state.formatted);
 			out->unrecoverable = std::move(state.unrecoverable);
 			out->guarded = std::move(plan.guarded);

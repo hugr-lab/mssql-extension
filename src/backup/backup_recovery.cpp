@@ -137,6 +137,9 @@ struct HeldRecord {
 		r.bytes = reinterpret_cast<const uint8_t *>(bytes.data());
 		r.length = static_cast<uint16_t>(bytes.size());
 		r.fixed_length = fixed_length;
+		r.transaction = transaction;
+		r.flags = compensation ? LogRecord::COMPENSATION : 0;
+		r.previous = undo_next;
 		return r;
 	}
 };
@@ -169,7 +172,13 @@ public:
 			reached_block_size = r.block_size;
 			saw_checkpoint = saw_checkpoint || (r.lsn <= bounds.checkpoint && bounds.checkpoint <= r.lsn);
 			if (r.op == log_op::FORMAT_PAGE && r.has_page && r.has_allocation_unit) {
-				state_.owner[RecoveredState::PageKey(r.file, r.page)] = r.allocation_unit;
+				const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+				state_.owner[key] = r.allocation_unit;
+				if (r.context == 0x03 || r.context == 0x04 || r.context == 0x0a) {
+					state_.rowless.insert(key);	 // an index's interior or nonclustered leaf page, an IAM page
+				} else {
+					state_.rowless.erase(key);
+				}
 			}
 			Track(r);
 			if (IsUndone(r.op) && (r.context == CONTEXT_CLUSTERED || r.context == CONTEXT_MARK_AS_GHOST) &&
@@ -179,7 +188,12 @@ public:
 					// A split's move (its INSERT_ROWS, then its DELETE_SPLIT: measured) is judged once the transaction
 					// shows it is one: a DELETE_SPLIT of it drops it, its end without one judges it (a transaction a
 					// user named SplitPage).
-					split_moves_[r.transaction].push_back(Hold(r));
+					// Judged now or dropped as a move: a compensation of the transaction that names no row undoes a
+					// change accounted for either way (review of #724: a rolled-back SplitPage failed every table).
+					judged_.insert(r.transaction);
+					HeldRecord h = Hold(r);
+					held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+					split_moves_[r.transaction].push_back(std::move(h));
 				} else if (d != defining_.end()) {
 					NoteDefining(r, d->second);
 				}
@@ -228,6 +242,7 @@ public:
 		// A SplitPage transaction open at LastLSN with no DELETE_SPLIT: its inserts judged as any other's.
 		for (const auto &t : split_moves_) {
 			JudgeMoves(t.second);
+			held_bytes_ -= HeldBytes(t.second);
 		}
 		split_moves_.clear();
 		// A transaction that changed a unit with no BEGIN in the tail and no end: the tail starts at the oldest open
@@ -282,7 +297,10 @@ public:
 								  ? a->second
 								  : CopyOf(static_cast<uint16_t>(u.first >> 32), static_cast<uint32_t>(u.first),
 										   copy) != PageState::NotLive;
-			if (live && !state_.pages.count(u.first)) {
+			// A page another unit laid out since is that unit's: this one's change of it is not its row any more.
+			auto o = state_.owner.find(u.first);
+			const bool retaken = o != state_.owner.end() && o->second != u.second;
+			if (live && !retaken && !state_.pages.count(u.first)) {
 				Fail(u.second,
 					 "page " +
 						 PagePointer{static_cast<uint32_t>(u.first), static_cast<uint16_t>(u.first >> 32)}.ToString() +
@@ -337,6 +355,7 @@ private:
 			auto moves = split_moves_.find(r.transaction);
 			if (moves != split_moves_.end()) {
 				JudgeMoves(moves->second);	// ended with no DELETE_SPLIT: no split's move
+				held_bytes_ -= HeldBytes(moves->second);
 				split_moves_.erase(moves);
 			}
 			begun_.erase(r.transaction);
@@ -350,7 +369,24 @@ private:
 				held_.erase(h);
 			}
 		} else if (r.op == log_op::DELETE_SPLIT) {
-			split_moves_.erase(r.transaction);	// the inserts before it were the split's move
+			// The inserts into the same unit before it were the split's move (measured: INSERT_ROWS, then the
+			// DELETE_SPLIT off the old page, in the clustered context; any of the deferral's contexts taken); those
+			// into another unit wait still.
+			auto moves = split_moves_.find(r.transaction);
+			if (moves != split_moves_.end() && IsDataContext(r.context) && r.has_allocation_unit) {
+				auto &v = moves->second;
+				for (auto it = v.begin(); it != v.end();) {
+					if (it->unit == r.allocation_unit) {
+						held_bytes_ -= it->bytes.size() + sizeof(HeldRecord);
+						it = v.erase(it);
+					} else {
+						++it;
+					}
+				}
+				if (v.empty()) {
+					split_moves_.erase(moves);
+				}
+			}
 			if (IsDataContext(r.context) && r.has_allocation_unit && units_.count(r.allocation_unit) &&
 				begun_.count(r.transaction)) {
 				unundoable_[r.transaction].emplace(r.allocation_unit, r.lsn);
@@ -393,9 +429,11 @@ private:
 		if (grow_) {
 			// The page maps beside the pages: a crafted PFS after image names thousands of pages (review of #724).
 			const uint64_t maps =
-				(state_.allocated.size() + unbased_.size() + begun_.size() + splits_.size() + judged_.size()) * 32 +
+				(state_.allocated.size() + unbased_.size() + begun_.size() + splits_.size() + judged_.size() +
+				 state_.rowless.size()) *
+					32 +
 				state_.owner.size() * 40 + state_.formatted.size() * 64 + formatted_entries_ * sizeof(PagePointer) +
-				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96;
+				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96;	// split moves' bytes: held_bytes_
 			grow_(pages_bytes_ + held_bytes_ + index_bytes_ + maps);
 		}
 	}
@@ -1124,7 +1162,7 @@ private:
 			break;
 		}
 		case log_op::DELETE_ROWS: {
-			if (els.empty()) {
+			if (els.empty() || els[0].length > MAX_RECORD_BYTES) {
 				throw FormatError("a delete without its before image");
 			}
 			const std::string before = Bytes(els[0]);
@@ -1378,7 +1416,8 @@ RecoveredPage RecoveredPage::FromCopy(const Page &copy) {
 	p.allocation_unit = copy.header.AllocationUnit();
 	const uint16_t count = copy.header.slot_count;
 	if (2 * static_cast<size_t>(count) + PAGE_HEADER_SIZE > PAGE_SIZE) {
-		return p;
+		// As the scan refuses it: taken as no slot, its rows would go missing (review of #724).
+		throw FormatError("page " + p.id.ToString() + " has " + std::to_string(count) + " slots, past a page");
 	}
 	p.slots.resize(count);
 	for (uint16_t i = 0; i < count; i++) {
@@ -1464,7 +1503,7 @@ uint64_t RecoveredState::MemoryBytes() const {
 	for (const auto &p : pages) {
 		bytes += 32 + p.second.MemoryBytes();
 	}
-	bytes += allocated.size() * 32 + owner.size() * 40;
+	bytes += allocated.size() * 32 + owner.size() * 40 + rowless.size() * 32;
 	for (const auto &f : formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}

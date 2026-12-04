@@ -306,10 +306,13 @@ public:
 	//! as it grows (D17) and given back with the other stages' (ReleaseReservations).
 	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
 													 bool *built = nullptr) const;
-	//! The recovered state a statement already built; null when none did (or its recovery failed: Recovered says why).
-	//! Lets a scan skip the whole catalog model that only a build needs (review of #724).
+	//! The recovered state a statement already built; null when none did. A recovery that failed throws its kept error
+	//! here, so a scan does not build the whole catalog model that only a build needs to hear it (review of #724).
 	std::shared_ptr<const RecoveredBackup> RecoveredIfBuilt() const {
 		std::lock_guard<std::mutex> guard(recovery_lock_);
+		if (!recovery_error_.empty()) {
+			throw FormatError(recovery_error_);
+		}
 		return recovered_;	// set only once built
 	}
 	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata, the recovered state):

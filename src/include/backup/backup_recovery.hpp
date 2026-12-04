@@ -23,6 +23,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -122,6 +123,9 @@ struct RecoveredState {
 	//! The unit each page FORMAT_PAGE laid out in the tail belongs to at LastLSN (the last one's), any unit's: a page
 	//! a unit's IAM chain as copied lists that the tail gave to another is not that unit's any more.
 	std::unordered_map<uint64_t, uint64_t> owner;
+	//! The pages whose last FORMAT_PAGE laid them out for no rows -- an index's interior or nonclustered leaf page, an
+	//! IAM page --, by PageKey: a recovered table's scan passes over such a page it has no state of (review of #724).
+	std::unordered_set<uint64_t> rowless;
 	//! The units recovery could not make exact, each with why: their tables are `unrecoverable` (D7).
 	std::map<uint64_t, std::string> unrecoverable;
 	uint64_t redone = 0;
