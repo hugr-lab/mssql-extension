@@ -385,11 +385,52 @@ recording is worth.
   every pooled session; a 300,000-row CTAS through the bulk load, scans, INSERT / UPDATE / DELETE, a rolled
   back transaction. With `network.forcestrict = 1`: strict connects, `Encrypt=true` / `false` get the hint.
   2019: the close message, at once.
-- **Not in this PR: the strict lane in CI** (acceptance 6) and acceptance 1's CI half. It is a CI change
-  of its own (a CA-signed 2025 service container, the three DSN variables, the exclusion list) and goes
-  as PR 1b, before any release that documents strict. Not measured: Azure SQL Database, Fabric, Windows,
+- **Not in this PR: the strict lane in CI** (acceptance 6) and acceptance 1's CI half; they are PR 1b,
+  below. Not measured: Azure SQL Database, Fabric, Windows,
   Kerberos / SSPI and FEDAUTH logins under strict (the paths call the same `EstablishSession`; only SQL
   authentication was run against a server).
+
+### PR 1b: the strict lane, as built
+
+`integration-test-strict` in `ci.yml`: the 2025 image by the digest the 2025 job pins;
+`scripts/ci/strict_server.sh certificate` (a CA and a certificate for `localhost` made in the container, the
+CA written out for `SSL_CERT_FILE`), the seed, then `strict_server.sh force` (`network.forcestrict = 1`);
+`integration_test.sh` under `MSSQL_TEST_STRICT=1` (every exported connection variable strict, no
+`TrustServerCertificate`; the smoke test, whose secret trusts the certificate, is not run);
+`run_sql_suite.sh` takes `MSSQL_TEST_EXCLUDE_FILE`, prints what it leaves out and fails on a listed path
+that is not a file.
+
+Measured on Apple `container`, SQL Server 2025 (17.0.5065), this branch's release build:
+
+| Run | Files | Result |
+|---|---|---|
+| baseline, TDS 7.4, no forced strict | 349 | all pass, 342 cases (7 skipped for their own `require-env`) |
+| strict, forced strict, no exclusions | 349 | 333 pass, 16 fail |
+| strict, forced strict, with the list | 333 | all pass, 326 cases |
+
+The 16 are what § The strict lane predicted and nothing else: `tls_server_certificate.test` (tests the
+certificate options) and 15 files that build a connection of their own from `MSSQL_TEST_HOST` / `_PORT` /
+`_USER` / `_PASS`. Every one of the 15 failed with "Connection closed by server. If the server accepts only
+strict connections (TDS 8.0), use Encrypt=Strict": the forced-strict server refusing TDS 7.4, which is the
+lane's proof working. `MSSQL_TEST_ENCRYPT` was not used for the switch: `.env.example` already has a
+variable of that name with another meaning; the lane's is `MSSQL_TEST_STRICT`.
+
+**The 15 converted (same PR).** Three more variables, exported by the Makefile and by
+`integration_test.sh`, carry the TLS options of a connection a file builds itself, one spelling per form:
+`MSSQL_TEST_TLS_ADO` (`TrustServerCertificate=yes` / `Encrypt=Strict`), `MSSQL_TEST_TLS_URI`
+(`trustservercertificate=true` / `encrypt=strict`) and `MSSQL_TEST_TLS_SECRET`
+(`trust_server_certificate true` / `encrypt 'strict'`). 13 of the 15 files now write those. Two cannot
+run on a forced-strict server by their subject and stay listed: `non_ascii_connection_formats.test` and
+`non_ascii_password.test` test `Encrypt=true` against `Encrypt=false` (spec 043 FR-023).
+
+| Run, after the conversion | Files | Result |
+|---|---|---|
+| TDS 7.4, no forced strict | 349 | all pass, 342 cases, as before |
+| strict, forced strict, the list of 3 | 346 | all pass, 339 cases |
+
+So acceptance 6 holds for 346 of 349 files, the three left out each testing a TLS option the lane fixes,
+and the bulk load, DML, transactions, pushdown and the catalog all run under TDS 8.0 as they do under
+7.4. The job's floor is 335 cases.
 
 ## Acceptance
 

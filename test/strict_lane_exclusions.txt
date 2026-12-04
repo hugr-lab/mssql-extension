@@ -1,0 +1,17 @@
+# The .test files the strict lane does not run (spec 098; ci.yml's integration-test-strict), one path a
+# line, then the reason. The lane's server has Force Strict Encryption on and closes every TDS 7.x
+# connection at its PRELOGIN, so a file that is NOT here and still connects the old way FAILS on the lane:
+# this list cannot be silently short. scripts/ci/run_sql_suite.sh fails on a path here that is not a file.
+#
+# Only a file whose SUBJECT is a TLS option the lane fixes belongs here. A file that builds a connection
+# of its own (another database, another login, a secret) is not one: it writes its TLS options as
+# {MSSQL_TEST_TLS_ADO}, {MSSQL_TEST_TLS_URI} or {MSSQL_TEST_TLS_SECRET} (the Makefile and
+# scripts/ci/integration_test.sh export them) and runs on both lanes.
+
+# Tests the certificate policy itself (TrustServerCertificate, HostNameInCertificate), which Encrypt=Strict fixes.
+test/sql/integration/tls_server_certificate.test  pins the certificate options by design
+
+# Test Encrypt=true AND Encrypt=false (spec 043 FR-023: a non-ASCII password over TLS and in the clear). The
+# forced-strict server takes neither, and the secret's use_encrypt false beside encrypt 'strict' is refused.
+test/sql/integration/non_ascii_connection_formats.test  pins Encrypt=true / Encrypt=false by design
+test/sql/integration/non_ascii_password.test  pins use_encrypt true / false by design

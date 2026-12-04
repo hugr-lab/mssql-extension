@@ -120,6 +120,50 @@ This runs two test suites:
 1. `[integration]` - Tests in `test/sql/integration/` folder
 2. `[sql]` - Tests with `# group: [sql]` tag (includes catalog tests)
 
+### The strict lane (`Encrypt=Strict`, TDS 8.0)
+
+CI's `integration-test-strict` job runs the SQL suite a second time with every connection strict (spec 098),
+against a SQL Server 2025 with **Force Strict Encryption** on. That server closes every TDS 7.x connection
+at its PRELOGIN, so a file that passes there has connected strict; nothing in a test checks it.
+
+To run it locally (docker, or Apple's `container` with `CONTAINER_CLI=container`):
+
+```bash
+docker run -d --name strict -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=TestPassword1 -p 14433:1433 \
+    mcr.microsoft.com/mssql/server:2025-latest
+scripts/ci/strict_server.sh certificate strict /tmp/strict-ca.pem   # a CA-signed certificate; the CA comes out
+docker cp docker/init/init.sql strict:/tmp/init.sql                 # seed BEFORE the next step
+docker exec strict /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P TestPassword1 -C -i /tmp/init.sql
+scripts/ci/strict_server.sh force strict                            # Force Strict Encryption on
+
+SSL_CERT_FILE=/tmp/strict-ca.pem MSSQL_TEST_STRICT=1 MSSQL_TEST_PORT=14433 MSSQL_TEST_SQLSERVER_2025=1 \
+MSSQL_TEST_EXCLUDE_FILE=test/strict_lane_exclusions.txt \
+    scripts/ci/integration_test.sh build/release/duckdb \
+    build/release/extension/mssql/mssql.duckdb_extension build/release/test/unittest
+```
+
+- `MSSQL_TEST_STRICT=1` makes every connection variable the script exports `Encrypt=Strict` with no
+  `TrustServerCertificate` (strict always verifies; `SSL_CERT_FILE` names the server's CA).
+- **A new test that takes its connection from `MSSQL_TESTDB_DSN` / `MSSQL_TEST_DSN` runs on the lane with
+  no change.** One that builds a connection of its own (another database, another login, a secret) writes
+  its TLS options through the lane's three variables, never as `TrustServerCertificate` itself, and then
+  runs on both lanes:
+
+  ```text
+  require-env MSSQL_TEST_TLS_ADO
+  ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=Other;User Id=...;Password=...;{MSSQL_TEST_TLS_ADO}' AS x (TYPE mssql);
+  ATTACH 'mssql://...@{MSSQL_TEST_HOST}:{MSSQL_TEST_PORT}/Other?{MSSQL_TEST_TLS_URI}' AS y (TYPE mssql);
+  CREATE SECRET s (TYPE mssql, host '{MSSQL_TEST_HOST}', {MSSQL_TEST_TLS_SECRET}, port {MSSQL_TEST_PORT}, ...);
+  ```
+
+  A file that spells `TrustServerCertificate` itself fails on the strict lane ("Connection closed by server
+  … use Encrypt=Strict").
+- `test/strict_lane_exclusions.txt` names the files the lane does not run, each with its reason. Only a
+  file whose subject is a TLS option the lane fixes belongs there: today the test of the certificate
+  options and the two that test `Encrypt=true` against `Encrypt=false`.
+- SQL Server 2022 cannot be this server: it has no `network.forcestrict`, and on Linux it took no strict
+  connection at all (`specs/098-tds8-strict-pq-tls/measured/E2-strict.md`).
+
 ### Running Specific Tests
 
 Run tests matching a pattern:
