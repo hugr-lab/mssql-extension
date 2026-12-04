@@ -362,7 +362,7 @@ static std::string Sha256Hex(const std::string &bytes) {
 	return hex;
 }
 
-// Whether `group` is one of the colon-separated names in `list`, ignoring case (spec 098 D6).
+// Whether two group names are the same, ignoring ASCII case.
 static bool SameNameIgnoreCase(const std::string &a, const std::string &b) {
 	if (a.size() != b.size()) {
 		return false;
@@ -375,6 +375,7 @@ static bool SameNameIgnoreCase(const std::string &a, const std::string &b) {
 	return true;
 }
 
+// Whether `group` is one of the colon-separated names in `list`, ignoring case (spec 098 D6).
 static bool GroupIsOneOf(const std::string &group, const std::string &list) {
 	if (group.empty()) {
 		return false;  // no named group is in no list, an empty entry of it included

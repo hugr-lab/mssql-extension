@@ -731,8 +731,6 @@ static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 	return HandshakeError(tls);
 }
 
-// The text of a failed handshake. A key exchange policy's failures come first: a bare "handshake failure"
-// alert says nothing about the option that caused it.
 // Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
 static std::string PinMismatchError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError() +
@@ -758,6 +756,8 @@ static bool HasKeyExchangePolicy(const TlsOptions &options) {
 	return !options.groups.empty() || !options.required_groups.empty();
 }
 
+// The text of a failed handshake. A key exchange policy's failures come first: a bare "handshake failure"
+// alert says nothing about the option that caused it.
 static std::string HandshakeFailureText(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
 	const TlsErrorCode code = tls.GetLastErrorCode();
 	if (code == TlsErrorCode::CERT_PIN_MISMATCH) {

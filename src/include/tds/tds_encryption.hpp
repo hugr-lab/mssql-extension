@@ -50,7 +50,7 @@ struct EncryptionDecision {
 	const char *reason;	 // for Refuse, else nullptr
 };
 
-// What the client does with the server's ENCRYPTION answer. Spec 098 D1's table, row for row.
+// TDS 7.4 with TLS asked for: the server must agree to it.
 inline EncryptionDecision DecideMandatory(EncryptionOption answer) {
 	if (answer == EncryptionOption::ENCRYPT_NOT_SUP) {
 		return {EncryptionAction::Refuse, "TLS requested but server does not support encryption (ENCRYPT_NOT_SUP)"};
@@ -61,6 +61,7 @@ inline EncryptionDecision DecideMandatory(EncryptionOption answer) {
 	return {EncryptionAction::StartTls, nullptr};
 }
 
+// No TLS asked for: a server that requires it is refused.
 inline EncryptionDecision DecideOff(EncryptionOption answer) {
 	if (answer == EncryptionOption::ENCRYPT_REQ) {
 		return {EncryptionAction::Refuse, "Server requires encryption (ENCRYPT_REQ) but use_encrypt=false"};
@@ -68,6 +69,7 @@ inline EncryptionDecision DecideOff(EncryptionOption answer) {
 	return {EncryptionAction::Plain, nullptr};
 }
 
+// What the client does with the server's ENCRYPTION answer. Spec 098 D1's table, row for row.
 inline EncryptionDecision DecideEncryption(EncryptMode mode, EncryptionOption answer) {
 	if (mode == EncryptMode::Strict) {
 		// SQL Server 2025 answers ENCRYPT_NOT_SUP under strict whatever the client sent (measured, E2);

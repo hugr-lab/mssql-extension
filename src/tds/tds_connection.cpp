@@ -330,7 +330,6 @@ bool TdsConnection::AcceptAcknowledgedVersion(uint32_t acknowledged) {
 	return false;
 }
 
-// One PRELOGIN round trip: send, receive, parse. `answer` is the server's ENCRYPTION option.
 // MSSQL_DEBUG >= 2: the PRELOGIN's bytes.
 static void LogPreloginPayload(const TdsPacket &prelogin) {
 	if (GetMssqlDebugLevel() < 2) {
@@ -368,6 +367,7 @@ bool TdsConnection::ReceivePreloginResponse(std::vector<uint8_t> &response) {
 	return false;
 }
 
+// One PRELOGIN round trip: send, receive, parse. `answer` is the server's ENCRYPTION option.
 bool TdsConnection::ExchangePrelogin(const PreloginRequest &request, EncryptionOption &answer) {
 	MSSQL_CONN_DEBUG_LOG(1, "ExchangePrelogin: sending PRELOGIN%s", DescribePreloginRequest(request).c_str());
 
