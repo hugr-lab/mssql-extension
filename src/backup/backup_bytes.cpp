@@ -77,6 +77,24 @@ SerialSideBySide::~SerialSideBySide() {
 	serial_side_by_side = previous_;
 }
 
+bool IsSerialSideBySide() {
+	return serial_side_by_side;
+}
+
+static std::atomic<WarmUpGate> warm_up_gate{nullptr};
+
+void SetWarmUpGate(WarmUpGate gate) {
+	warm_up_gate.store(gate);
+}
+
+bool WarmUpsPay() {
+	if (serial_side_by_side) {
+		return false;
+	}
+	const WarmUpGate gate = warm_up_gate.load();
+	return !gate || gate();
+}
+
 void RunSideBySide(std::vector<std::function<void()>> &jobs) {
 	const SideBySideRunner runner = side_by_side.load();
 	if (runner && jobs.size() > 1 && !serial_side_by_side) {

@@ -5,6 +5,7 @@
 #include "backup/backup_boot.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_iam.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_xpress.hpp"
 #include "backup/backup_zstd.hpp"
 #include "duckdb/common/error_data.hpp"
@@ -172,6 +173,11 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files) {
 	const FileBinding binding = IdentityBinding(*opened, files);
 	BindFiles bound(binding);
 	UnwrapCache unwrapped;
+	std::vector<size_t> all(opened->files.size());
+	for (size_t i = 0; i < all.size(); i++) {
+		all[i] = i;
+	}
+	files.FetchEdges(all);
 	for (size_t i = 0; i < opened->files.size(); i++) {
 		try {
 			opened->families.push_back(OpenFamily(files.Context(), *opened, i, &unwrapped));
@@ -287,11 +293,23 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 			opened.files.push_back(std::move(key));
 		}
 		*opened.own_binding = IdentityBinding(opened, *opened.own_files);
+		// A refresh takes a file read before as it was when its size and version tag are (nothing of it read).
+		std::vector<const HistoryFamily *> kept(opened.files.size(), nullptr);
+		std::vector<size_t> read;
 		for (size_t i = 0; i < opened.files.size(); i++) {
 			auto was = known.find(opened.Path(i));
 			if (was != known.end() && was->second->size == opened.files[i].size &&
 				was->second->version_tag == opened.files[i].version && !opened.files[i].version.empty()) {
-				families.push_back(*was->second);
+				kept[i] = was->second;
+			} else {
+				read.push_back(i);
+			}
+		}
+		// The batch's files to read, their heads and tails one round (spec 097 task 5).
+		opened.own_files->FetchEdges(read);
+		for (size_t i = 0; i < opened.files.size(); i++) {
+			if (kept[i]) {
+				families.push_back(*kept[i]);
 				continue;
 			}
 			try {
@@ -548,6 +566,12 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	index_options.full_backup = !options.base;
 	index_options.trust_layout = options.trust_layout;
 	index_options.verify_checksums = options.verify_checksums;
+	if (options.search_memory) {
+		// A family's pass 1 is the one searched (D4a): the share split between the families; a share that holds no
+		// sample is the least cap (SetMaxSamples), not none -- 0 would leave the default, the largest.
+		index_options.search_samples = std::max<size_t>(
+			1, static_cast<size_t>(options.search_memory / headers.families.size() / PassSearch::SampleBytes()));
+	}
 	index_options.mapper = BoundPassMapper();
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
@@ -652,6 +676,13 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		options.trust_layout = !strict_layout_;
 		// Spec 097 (owner, 2026-12-01): and under strict_layout every page read through a container verified.
 		options.verify_checksums = strict_layout_;
+		// Spec 097 task 5 (owner, 2026-12-02): the blocks the searches place are kept lazily as their samples, as many
+		// as 1/64 of DuckDB's memory limit holds (16 MB of 1 GB: ~100 K blocks, 6.5 GB of a pass at one a block),
+		// thinned over the pass past it; the entry's estimate counts them as the next statement opens it (Reweigh), so
+		// the buffer pool can evict the entry. With no limit (memory_limit -1) the search's own cap (PassSearch's
+		// MAX_SAMPLES): a share of no limit is none.
+		const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+		options.search_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 64;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context);

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,12 +67,13 @@ struct Packed {
 	Bytes file;
 	std::vector<uint64_t> block_physical;
 	std::vector<uint64_t> block_logical;
+	uint64_t index_at = 0;	// the seek index's offset (0: none)
 };
 
-//! The data set in a container of stored blocks of `units` × 512 bytes each (the last shorter),
-//! with a seek index naming `index_blocks`.
+//! The data set in a container of stored blocks of `units` × 512 bytes each (the last shorter, and
+//! the blocks of `block_units` of their own sizes), with a seek index naming `index_blocks`.
 Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_blocks, uint32_t flags = 0x3,
-			bool xor_compress = false, bool tail = false) {
+			bool xor_compress = false, bool tail = false, const std::map<size_t, uint8_t> &block_units = {}) {
 	Packed p;
 	p.file.assign(8192, 0);
 	std::memcpy(&p.file[0], "MSSQLBAK", 8);
@@ -89,7 +91,9 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 	Put16(p.file, 4096 + 50, Xor16(p.file, 4096, 50));
 	size_t logical = 0;
 	while (logical < data.size()) {
-		size_t out = std::min<size_t>(static_cast<size_t>(units) * 512, data.size() - logical);
+		const auto own = block_units.find(p.block_physical.size());
+		const size_t block_units_here = own == block_units.end() ? units : own->second;
+		size_t out = std::min<size_t>(block_units_here * 512, data.size() - logical);
 		Bytes header(28, 0);
 		// "Compressed" blocks here are the bytes XOR 0x5A, which the test's decoder reverses.
 		header[0] = xor_compress ? 0x21 : 0x23;
@@ -117,6 +121,7 @@ Packed Pack(const Bytes &data, uint8_t units, const std::vector<size_t> &index_b
 		Put64(index, 48 + 16 * i, p.block_physical[index_blocks[i]]);
 	}
 	const uint64_t index_at = p.file.size();
+	p.index_at = index_at;
 	p.file.insert(p.file.end(), index.begin(), index.end());
 	if (!tail) {
 		p.file.insert(p.file.end(), 4096, 0);
@@ -990,6 +995,141 @@ int main() {
 		const PageIndex plain_checked = BuildPageIndex({plain}, strict);
 		Check(plain_checked.ReadPage(1, 17, out, true),
 			  "page checksums under strict_layout, a plain family: the damaged page read as the default reads it");
+	}
+
+	{
+		// Spec 097 D3: stored blocks of one size placed by arithmetic. The blocks from block 2 to the seek index entry
+		// at block 40 are 64 KB each; their sums prove it, and every read lands where the walk would.
+		constexpr size_t FROM = 2, TO = 40;
+		auto packed = Pack(data, 128, {TO}, 0x3, false, true);
+		MemoryAccess file("stride.bak", packed.file.data(), packed.file.size());
+		auto open = [&](const MemoryAccess &f, BlockDecoder decoder) {
+			BlockChain chain;
+			std::vector<SeekEntry> seek;
+			if (!OpenChainFromTail(f, LocateFilemarks(f, 4096), chain, seek)) {
+				throw FormatError("the stride container's chain is not located from its tail");
+			}
+			return std::unique_ptr<ContainerStream>(new ContainerStream(f, chain, std::move(decoder)));
+		};
+		const uint64_t from = packed.block_logical[FROM], to = packed.block_logical[TO];
+		auto stream = open(file, BlockDecoder());
+		Check(stream->PlaceByStride(from, to), "stride: the blocks from block 2 to the entry at block 40 placed");
+		Bytes read(static_cast<size_t>(to - from));
+		stream->ReadAt(from, read.data(), read.size());
+		Check(read == Bytes(data.begin() + from, data.begin() + to) && stream->PlacedReads() == TO - FROM,
+			  "stride: the run read where the arithmetic puts it, each block once, the walk's bytes");
+		Bytes before(512);
+		stream->ReadAt(packed.block_logical[1], before.data(), before.size());
+		Check(stream->PlacedReads() == TO - FROM &&
+				  Bytes(data.begin() + packed.block_logical[1], data.begin() + packed.block_logical[1] + 512) == before,
+			  "stride: a block before the run walked to");
+		Check(!stream->PlaceByStride(from, to + 65536) && !stream->PlaceByStride(from + 512, to) &&
+				  !open(file, [](const uint8_t *, size_t, uint8_t *, size_t) {})->PlaceByStride(from, to),
+			  "stride: refused at a data-set offset that is no checkpoint, inside a block, and for a container "
+			  "with compression (its blocks' sums prove nothing)");
+
+		// A header the run does not expect (its kind byte unknown) where the arithmetic puts block 20: the run is given
+		// up there, and the read says what the walk says; the blocks before it read placed, the ones after it walked.
+		Bytes damaged_bytes = packed.file;
+		damaged_bytes[packed.block_physical[20]] = 0x22;
+		MemoryAccess damaged_file("stride_damaged.bak", damaged_bytes.data(), damaged_bytes.size());
+		auto damaged = open(damaged_file, BlockDecoder());
+		Check(damaged->PlaceByStride(from, to), "stride, a damaged header: the sums still hold, the run placed");
+		Bytes one(512);
+		damaged->ReadAt(packed.block_logical[19], one.data(), one.size());
+		const std::string placed_error = ErrorOf([&]() { damaged->ReadAt(packed.block_logical[20], one.data(), 512); });
+		const std::string walked_error =
+			ErrorOf([&]() { open(damaged_file, BlockDecoder())->ReadAt(packed.block_logical[20], one.data(), 512); });
+		Check(damaged->PlacedReads() == 1 && !placed_error.empty() && placed_error == walked_error,
+			  "stride, a damaged header: block 19 placed, block 20 the walk's error (" + placed_error + ")");
+		const std::string after = ErrorOf([&]() { damaged->ReadAt(packed.block_logical[21], one.data(), 512); });
+		Check(damaged->PlacedReads() == 1 && !after.empty(),
+			  "stride, a damaged header: the run given up, a later block walked to (and the walk stops there)");
+
+		// A header the parser takes but the run does not (review: the kind and lengths compared, not only parsed):
+		// block 20 says it is a stored block of 32 KB. The run is given up there and every read is the walk's, bytes
+		// or error, as a stream that never placed reads it.
+		Bytes other_bytes = packed.file;
+		other_bytes[packed.block_physical[20] + 1] = 64;
+		other_bytes[packed.block_physical[20] + 2] = 0x00;
+		other_bytes[packed.block_physical[20] + 3] = 0x80;
+		MemoryAccess other_file("stride_other.bak", other_bytes.data(), other_bytes.size());
+		auto other = open(other_file, BlockDecoder());
+		Check(other->PlaceByStride(from, to), "stride, another block's header: the sums still hold, the run placed");
+		auto read_or_error = [](const ContainerStream &s, uint64_t at) {
+			Bytes b(512);
+			const std::string e = ErrorOf([&]() { s.ReadAt(at, b.data(), b.size()); });
+			return e.empty() ? std::string(b.begin(), b.end()) : "error: " + e;
+		};
+		const std::string at19 = read_or_error(*other, packed.block_logical[19]);
+		const std::string at20 = read_or_error(*other, packed.block_logical[20]);
+		const std::string at21 = read_or_error(*other, packed.block_logical[21]);
+		auto walked = open(other_file, BlockDecoder());
+		Check(other->PlacedReads() == 1 && at19 == read_or_error(*walked, packed.block_logical[19]) &&
+				  at20 == read_or_error(*walked, packed.block_logical[20]) &&
+				  at21 == read_or_error(*walked, packed.block_logical[21]) && walked->PlacedReads() == 0,
+			  "stride, another block's header: block 19 placed, block 20 on the walk's, a later block the walk's "
+			  "(" +
+				  at21.substr(0, 60) + ")");
+	}
+
+	{
+		// Spec 097 D3, the sums (review), each check alone. Blocks 10 and 20 of 32 KB: their outputs make whole 64 KB
+		// blocks, the span's bytes do not (two headers more), so only the physical span refuses it; the full blocks
+		// after them are placed.
+		constexpr size_t TO = 40;
+		auto packed = Pack(data, 128, {TO}, 0x3, false, true, {{10, 64}, {20, 64}});
+		MemoryAccess file("stride_half.bak", packed.file.data(), packed.file.size());
+		BlockChain chain;
+		std::vector<SeekEntry> seek;
+		Check(OpenChainFromTail(file, LocateFilemarks(file, 4096), chain, seek), "stride, half blocks: chain located");
+		ContainerStream stream(file, chain, BlockDecoder());
+		const uint64_t to = packed.block_logical[TO];
+		Check((to - packed.block_logical[2]) % 65536 == 0 && !stream.PlaceByStride(packed.block_logical[2], to),
+			  "stride, half blocks: a span over two, its outputs whole 64 KB blocks, not placed (its bytes are not)");
+		Check(stream.PlaceByStride(packed.block_logical[21], to),
+			  "stride, half blocks: the full blocks after them placed");
+		Bytes read(static_cast<size_t>(to - packed.block_logical[21]));
+		stream.ReadAt(packed.block_logical[21], read.data(), read.size());
+		Check(read == Bytes(data.begin() + packed.block_logical[21], data.begin() + to) &&
+				  stream.PlacedReads() == TO - 21,
+			  "stride, half blocks: the full blocks after them read where the arithmetic puts them, the walk's bytes");
+
+		// Blocks of 32, 64, 16 and 16 KB from block 10 to an entry at block 14: four of the first one's size and output
+		// in bytes and in outputs, but not each of them -- only a first block of a full 64 KB proves them one size.
+		auto mixed = Pack(data, 128, {14, TO}, 0x3, false, true, {{10, 64}, {12, 32}, {13, 32}});
+		MemoryAccess mixed_file("stride_mixed.bak", mixed.file.data(), mixed.file.size());
+		BlockChain mixed_chain;
+		Check(OpenChainFromTail(mixed_file, LocateFilemarks(mixed_file, 4096), mixed_chain, seek),
+			  "stride, mixed blocks: chain located");
+		ContainerStream mixed_stream(mixed_file, mixed_chain, BlockDecoder());
+		Check(mixed.block_physical[14] - mixed.block_physical[10] == 4 * (28 + 32768) &&
+				  mixed.block_logical[14] - mixed.block_logical[10] == 4 * 32768 &&
+				  !mixed_stream.PlaceByStride(mixed.block_logical[10], mixed.block_logical[14]),
+			  "stride, mixed blocks: a run whose first block is not a full 64 KB not placed, its sums holding");
+
+		// A seek index entry whose physical offset is its block's but whose data-set offset is one block more: the
+		// physical span is a whole number of blocks, its outputs one block short of the entry -- not placed.
+		auto lying = Pack(data, 128, {TO}, 0x3, false, true);
+		Put64(lying.file, lying.index_at + 40, lying.block_logical[TO] + 65536);
+		MemoryAccess lying_file("stride_lying.bak", lying.file.data(), lying.file.size());
+		BlockChain lying_chain;
+		Check(OpenChainFromTail(lying_file, LocateFilemarks(lying_file, 4096), lying_chain, seek),
+			  "stride, a lying seek entry: chain located (the entry taken as a checkpoint)");
+		ContainerStream lied(lying_file, lying_chain, BlockDecoder());
+		Check(!lied.PlaceByStride(lying.block_logical[2], lying.block_logical[TO] + 65536),
+			  "stride, a lying seek entry: the outputs do not reach it, nothing placed");
+		// One 512 bytes past its block (inside no block the seek index can tell): the outputs reach it but for 512
+		// bytes, a whole count of blocks by division -- not placed.
+		auto off = Pack(data, 128, {TO}, 0x3, false, true);
+		Put64(off.file, off.index_at + 40, off.block_logical[TO] + 512);
+		MemoryAccess off_file("stride_off.bak", off.file.data(), off.file.size());
+		BlockChain off_chain;
+		Check(OpenChainFromTail(off_file, LocateFilemarks(off_file, 4096), off_chain, seek),
+			  "stride, a seek entry 512 bytes off: chain located (the entry taken as a checkpoint)");
+		ContainerStream off_stream(off_file, off_chain, BlockDecoder());
+		Check(!off_stream.PlaceByStride(off.block_logical[2], off.block_logical[TO] + 512),
+			  "stride, a seek entry 512 bytes off: the outputs not a whole number of blocks, nothing placed");
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;

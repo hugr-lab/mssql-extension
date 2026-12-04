@@ -1473,6 +1473,12 @@ CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_na
 }
 
 CatalogModel ModelBuilder::Build() {
+	// The base tables every model reads warmed side by side (spec 097 task 5) where the bootstrap did not warm them by
+	// their ids (a version whose ids differ); sysobjvalues and syscsrowgroups only where the scope has a use for them
+	// (below). A database with a partition scheme reads its partitioning tables whatever the scope, unwarmed, and
+	// sysobjvalues whole with them for its boundary values, warmed only where the scope needs the texts
+	// (ReadPartitionCatalog).
+	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues"});
 	const SystemTable classes = ReadSystemTable(store_, tables_, "sysclsobjs");
 	ReadSchemas(classes);
 	ReadTypes();
@@ -1491,7 +1497,64 @@ CatalogModel ModelBuilder::Build() {
 			views.push_back(&o);
 		}
 	}
-	ReadTexts();
+	// The modules' texts (sysobjvalues) only where the scope has a use for them: a view's definition, a computed
+	// column's (spec 097 task 5: their pages often lie deep in the file, a search of their own -- 1.55 s of a 2.7 s
+	// open at 100 ms, for a database with neither).
+	bool texts_needed = false;
+	for (const SysObject *o : views) {
+		std::string reason;
+		if (scope_.WantsView(SchemaOf(*o, reason), o->name)) {
+			texts_needed = true;
+			break;
+		}
+	}
+	for (size_t i = 0; !texts_needed && i < table_objects.size(); i++) {
+		const SysObject *o = table_objects[i];
+		std::string reason;
+		if (!scope_.WantsTable(SchemaOf(*o, reason), o->name)) {
+			continue;
+		}
+		auto columns = columns_of_.find(o->id);
+		if (columns == columns_of_.end()) {
+			continue;
+		}
+		for (const SysColumn *c : columns->second) {
+			if (c->status & COLUMN_COMPUTED) {
+				texts_needed = true;
+				break;
+			}
+		}
+	}
+	// The columnstore metadata (syscsrowgroups) only where the scope describes a columnstore (its pages lie deep in
+	// the file too: a search of its own, 0.7 s of a views listing at 100 ms on a compressed container where it was
+	// warmed for every scope), warmed with the texts: one round where the two took one each.
+	bool columnstore_needed = false;
+	for (size_t i = 0; !columnstore_needed && i < table_objects.size() + views.size(); i++) {
+		const SysObject *o = i < table_objects.size() ? table_objects[i] : views[i - table_objects.size()];
+		std::string reason;
+		const std::string schema = SchemaOf(*o, reason);
+		if (i < table_objects.size() ? !scope_.WantsTable(schema, o->name) : !scope_.WantsView(schema, o->name)) {
+			continue;
+		}
+		for (const SysRowset *r : tables_.RowsetsOf(o->id)) {
+			// As AddRowset decides a table's shape: a heap's or clustered index's rowset in columnstore compression.
+			if (r->index_id <= 1 && r->compression >= 3 && tables_.FindInRowUnit(r->rowset_id)) {
+				columnstore_needed = true;
+				break;
+			}
+		}
+	}
+	std::vector<std::string> warm;
+	if (texts_needed) {
+		warm.push_back("sysobjvalues");
+	}
+	if (columnstore_needed) {
+		warm.push_back("syscsrowgroups");
+	}
+	WarmSystemTables(store_, tables_, warm);
+	if (texts_needed) {
+		ReadTexts();
+	}
 	partition_catalog_ = ReadPartitionCatalog(store_, tables_, classes);
 	ReadDefaults();
 	for (const SysObject *o : table_objects) {

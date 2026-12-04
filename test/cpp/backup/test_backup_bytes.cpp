@@ -77,10 +77,38 @@ void SideBySideChecks() {
 	SetSideBySideRunner(nullptr);
 }
 
+bool gate_answer = false;
+int gate_calls = 0;
+
+bool CountingGate() {
+	gate_calls++;
+	return gate_answer;
+}
+
+// Spec 097 task 5 (review of #725): a warm-up runs with no gate (a DuckDB-free caller), as the gate answers where one
+// is set, and never under SerialSideBySide(true) -- the gate not even asked.
+void WarmUpChecks() {
+	Check(WarmUpsPay() && !IsSerialSideBySide(), "no gate: a warm-up runs");
+	SetWarmUpGate(&CountingGate);
+	gate_answer = false;
+	Check(!WarmUpsPay() && gate_calls == 1, "the gate's no");
+	gate_answer = true;
+	Check(WarmUpsPay() && gate_calls == 2, "the gate's yes");
+	{
+		SerialSideBySide serial(true);
+		Check(IsSerialSideBySide() && !WarmUpsPay() && gate_calls == 2,
+			  "under SerialSideBySide(true) no warm-up, the gate not asked");
+	}
+	Check(!IsSerialSideBySide() && WarmUpsPay() && gate_calls == 3, "the scope gone, the gate decides again");
+	SetWarmUpGate(nullptr);
+	Check(WarmUpsPay(), "the gate taken away: a warm-up runs");
+}
+
 }  // namespace
 
 int main() {
 	SideBySideChecks();
+	WarmUpChecks();
 	std::cout << "ByteReader (spec 085 task 1)" << std::endl;
 
 	const std::vector<uint8_t> bytes = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x88, 0xFF, 0xFE};

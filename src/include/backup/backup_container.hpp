@@ -206,6 +206,23 @@ public:
 	BlockChain Chain() const {
 		return chain_;
 	}
+	//! Spec 097 D3: the blocks from the one whose output starts at data-set offset `from` to the checkpoint whose
+	//! output starts at `to` (a seek index entry's block: a pass ends there, E13) placed by arithmetic -- block k at
+	//! the first's offset + k × its size -- where the sums prove them one size: a container with no compression
+	//! (every block stored, its payload no shorter than its output), the first block a full 64 KB, the span a
+	//! whole number of its size whose outputs reach `to` exactly. Then n stored blocks of at most that size and
+	//! output fill n of its sizes and outputs only when each is it. The sums prove it of stored blocks only: a block
+	//! of another kind in the span (one a container with no compression is not written with) is not excluded by
+	//! them, and a placed read inside one whose bytes parse as a header of the run's kind and lengths is served --
+	//! within D1's default trust in the layout, as a seek entry that lies is; strict_layout walks (the review of
+	//! #725). Each is still checked where it is read (its header the first's kind and lengths); one that is not stops
+	//! the arithmetic, and the chain is walked (Locate). False when the sums do not hold; `from` is located by the
+	//! walk (a pass's first block: the data set's head).
+	bool PlaceByStride(uint64_t from, uint64_t to) const;
+	//! The blocks read where the arithmetic put them (for the tests and the counters).
+	uint64_t PlacedReads() const {
+		return placed_reads_.load();
+	}
 	//! The marks kept, every span's (for the tests: what the reads walked, D4a's bound).
 	uint64_t MarkCount() const;
 	//! The file bytes walked so far, every span's (for the tests: a read walks only up to its block).
@@ -241,6 +258,19 @@ private:
 	static constexpr uint64_t NEAR_OUTPUT = 64 << 10;
 	//! `block` read and decoded; touches no member but the file and the decoder (no lock).
 	Shared Decode(const ChainBlock &block) const;
+	//! `block` decoded from its bytes (its header's, then its payload's).
+	Shared DecodeBytes(const ChainBlock &block, const uint8_t *bytes) const;
+	//! Spec 097 D3: blocks of one size, PlaceByStride's: `first` and the `count` blocks from it (it included).
+	struct StrideRun {
+		ChainBlock first;
+		uint64_t count = 0;
+		mutable std::atomic<bool> broken{false};
+	};
+	using RunList = std::vector<std::shared_ptr<const StrideRun>>;
+	//! The block of a run that holds data-set offset `logical`, where a run not broken holds it.
+	bool Placed(uint64_t logical, ChainBlock &block, const StrideRun *&run) const;
+	//! `block` (Placed's) read and decoded, its header checked to be the run's; null, the run broken, when it is not.
+	Shared DecodePlaced(const ChainBlock &block, const StrideRun &run) const;
 	//! `decoded` into the oldest slot, unless a reader kept the same block meanwhile; the lock is held.
 	void KeepLocked(Shared decoded) const;
 	//! The recent block holding data-set offset `logical`, or null; the lock is held.
@@ -280,6 +310,12 @@ private:
 	static constexpr size_t RECENT_BLOCKS = 64;
 	mutable std::vector<Shared> recent_ = std::vector<Shared>(RECENT_BLOCKS);
 	mutable size_t next_slot_ = 0;
+	//! Spec 097 D3's runs, published whole: a reader loads the list with no lock; PlaceByStride makes a new one
+	//! under `runs_lock_`, keeping every list made until the stream goes (a reader may still hold an older one).
+	mutable std::atomic<const RunList *> runs_{nullptr};
+	mutable std::mutex runs_lock_;
+	mutable std::vector<std::unique_ptr<RunList>> run_lists_;
+	mutable std::atomic<uint64_t> placed_reads_{0};
 };
 
 }  // namespace backup

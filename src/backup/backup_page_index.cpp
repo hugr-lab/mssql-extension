@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -637,8 +639,8 @@ private:
 	bool IsNextInterval(uint16_t file, uint32_t next_extent, const uint8_t *gam, const uint8_t *dcm,
 						uint32_t &interval) const;
 	bool CheckLastExtent(uint16_t file, const ExtentBitmap &bitmap, uint64_t count);
-	bool CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count);
-	bool VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank);
+	bool CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) const;
+	bool VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank, uint64_t &reads) const;
 
 	const RandomAccess &stream_;
 	PassMap &result_;
@@ -801,8 +803,12 @@ bool RankedPassBuilder::CheckLastExtent(uint16_t file, const ExtentBitmap &bitma
 	return !g_.is_pad && g_.has_extent && g_.extent.file == file && g_.extent.extent == last;
 }
 
-//! Check groups spread over the file: each names the extent its rank gives.
-bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) {
+//! Check groups spread over the file: each names the extent its rank gives. The checks are read side by side
+//! (RunSideBySide, spec 097 task 5: over a remote file each one a fetch, 16 of them in a row the most of a plain
+//! backup's open -- 3.3 s of 4.4 at 100 ms each way) and decided in order, as one after another would: the first
+//! that throws or fails decides.
+bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) const {
+	std::vector<uint64_t> ranks;
 	for (uint32_t c = 1; c <= RANK_CHECKS_PER_FILE && c < count; c++) {
 		uint64_t rank = (count - 1) * c / RANK_CHECKS_PER_FILE;
 		// The last checkpoints start early enough to have all their steps: a file's last
@@ -810,7 +816,30 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 		if (count > RANK_CHECK_STEPS) {
 			rank = std::min<uint64_t>(rank, count - RANK_CHECK_STEPS);
 		}
-		if (!VerifyRank(file, bitmap, count, rank)) {
+		ranks.push_back(rank);
+	}
+	std::vector<char> verified(ranks.size(), 0);
+	std::vector<uint64_t> reads(ranks.size(), 0);
+	std::vector<std::exception_ptr> errors(ranks.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < ranks.size(); i++) {
+		jobs.push_back([&, i]() {
+			try {
+				verified[i] = VerifyRank(file, bitmap, count, ranks[i], reads[i]) ? 1 : 0;
+			} catch (...) {
+				errors[i] = std::current_exception();
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	for (size_t i = 0; i < ranks.size(); i++) {
+		reads_ += reads[i];	 // every check was read, the ones after the deciding one too
+	}
+	for (size_t i = 0; i < ranks.size(); i++) {
+		if (errors[i]) {
+			std::rethrow_exception(errors[i]);
+		}
+		if (!verified[i]) {
 			return false;
 		}
 	}
@@ -819,18 +848,22 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 
 //! One check, from `rank` on: the first group of its steps that holds an extent names the one its
 //! rank gives. A check that read only zero-unit groups proved nothing: the rule is not trusted
-//! (the pass is searched or mapped by its headers instead).
-bool RankedPassBuilder::VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank) {
+//! (the pass is searched or mapped by its headers instead). `reads` counts its groups read.
+bool RankedPassBuilder::VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank,
+								   uint64_t &reads) const {
+	ReadGroup g;
 	bool verified = false;
 	for (uint32_t step = 0; step < RANK_CHECK_STEPS && rank < count && !verified; step++, rank++) {
 		uint32_t expected = 0;
-		if (!bitmap.Select(rank, expected) || !Read(file_group_ + rank, g_)) {
+		if (!bitmap.Select(rank, expected) ||
+			!ReadPassGroup(stream_, result_.units_offset, result_.groups_, file_group_ + rank, g)) {
 			return false;
 		}
-		if (g_.is_pad || (g_.has_extent && (g_.extent.file != file || g_.extent.extent != expected))) {
+		reads++;
+		if (g.is_pad || (g.has_extent && (g.extent.file != file || g.extent.extent != expected))) {
 			return false;
 		}
-		verified = g_.has_extent;
+		verified = g.has_extent;
 	}
 	return verified;
 }
@@ -2080,6 +2113,20 @@ static PassMap MapByHeaders(const PageIndexOptions &options, const RandomAccess 
 						  : BuildPassMap(stream, offset, length, number);
 }
 
+//! Spec 097 D3: a container's pass whose blocks the arithmetic places (ContainerStream::PlaceByStride: the stored
+//! blocks, 0x23 or 0x33, of a container with no compression -- SQL Server writes one only as an encrypted backup
+//! without compression, 0x33), its groups then read where they are with no search, as a plain family's: from the
+//! pass's units to the seek index entry at its end (E13). Not under strict_layout, whose reads walk the chain.
+static bool PlacedByStride(const FamilyStream &family_stream, const PassHeaderScan &bounds,
+						   const PageIndexOptions &options) {
+	const ContainerFamily *c = family_stream.container;
+	if (!c || !c->stream || !options.trust_layout || bounds.GroupCount() == 0) {
+		return false;
+	}
+	const uint64_t units = bounds.GroupOffset(0);
+	return c->stream->PlaceByStride(units, units + bounds.GroupCount() * GROUP_BYTES);
+}
+
 //! How `pass` finds its extents: ranked from its allocation pages, searched, or mapped by its headers.
 //! Returns whether it was ranked or is searched (false: mapped by its headers).
 static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &data, const PassHeaderScan &bounds,
@@ -2088,12 +2135,14 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 	const uint32_t number = pass.number;
 	const bool first_of_full = number == 0 && options.full_backup;
 	bool mapped = false;
-	if (first_of_full && single_family && !family_stream.container && !options.encrypted_pages) {
-		// One plain family: its pass 1 from its allocation pages (E12); a rank that fails is
-		// searched instead.
+	if (first_of_full && single_family && !options.encrypted_pages &&
+		(!family_stream.container || PlacedByStride(family_stream, bounds, options))) {
+		// One plain family, or a container whose blocks the arithmetic places (D3): its pass 1 from its allocation
+		// pages (E12); a rank that fails is searched instead.
 		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map);
 	}
 	if (number == 0 && !options.full_backup && single_family && !options.encrypted_pages) {
+		PlacedByStride(family_stream, bounds, options);	 // its groups' reads placed, not walked to (D3)
 		// A differential's pass 1, one family: from its own allocation and DCM pages, ranked as a full's
 		// (DQ-41 revisited: a large differential is not read through to map it; its "absent" as sure as the
 		// full's ranks, checked the same way); a rank that fails maps it by its headers. A compressed one's
@@ -2130,6 +2179,9 @@ static IndexedPass IndexPass(const FamilyStream &family_stream, uint32_t family,
 	pass.units_offset = bounds.GroupOffset(0);
 	pass.groups = bounds.GroupCount();
 	const bool mapped = MapOrSearchPass(family_stream, data, bounds, single_family, options, pass);
+	if (pass.search && options.search_samples) {
+		pass.search->SetMaxSamples(options.search_samples);
+	}
 	pass.from_dcm = number == 0 && !options.full_backup && mapped && pass.map.Ranked();
 	pass.map.number = number;
 	pass.map.family = family;

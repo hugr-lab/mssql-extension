@@ -240,7 +240,12 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 			}
 		}
 	}
-	BindTable(context, *data, &names);
+	{
+		// Under max_threads := 1 the open's reads one after another too (its rank checks, its catalog's warm-up and
+		// extent windows), as the scan's and its columnstore metadata's are (the review of #719).
+		SerialSideBySide serial(data->max_threads == 1);
+		BindTable(context, *data, &names);
+	}
 	return_types = data->types;
 	return std::move(data);
 }
@@ -305,7 +310,10 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->form_options.datetime2_7_as = deserializer.ReadPropertyWithDefault<std::string>(115, "datetime2_7_as");
 	data->form_options.json_as = deserializer.ReadPropertyWithDefault<std::string>(116, "json_as");
 	data->at.strict_layout = deserializer.ReadPropertyWithExplicitDefault<int8_t>(117, "strict_layout", int8_t(-1));
-	BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);
+	{
+		SerialSideBySide serial(data->max_threads == 1);  // as BindScan opens it (the review of #725)
+		BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);
+	}
 	// The plan's column positions and vectors are those it was bound with: a file at the same path that
 	// reads otherwise now (a nightly backup replaced: a column added, dropped, renamed or retyped) is
 	// refused, never read into positions or vectors of other columns.

@@ -160,6 +160,17 @@ public:
 private:
 	bool previous_;
 };
+//! True while a SerialSideBySide(true) lives on this thread.
+bool IsSerialSideBySide();
+
+//! Spec 097 task 5: whether a warm-up (WarmUnits) pays -- its reads side by side and kept for the reads that follow
+//! it. Not under SerialSideBySide; else the DuckDB layer's answer for the calling thread's statement files
+//! (SetWarmUpGate: files bound, DuckDB's threads more than 1, each file's reads kept -- StatementFiles::KeepsReads).
+//! With no gate (a DuckDB-free test, a fuzz harness) a warm-up runs. Nothing keeping its reads, a warm-up fetched each
+//! range twice (the review of #725: a remote file under enable_external_file_cache = false).
+bool WarmUpsPay();
+typedef bool (*WarmUpGate)();
+void SetWarmUpGate(WarmUpGate gate);
 
 }  // namespace backup
 }  // namespace mssql

@@ -664,8 +664,11 @@ ContainerStream::Shared ContainerStream::RecentLocked(uint64_t logical) const {
 }
 
 ContainerStream::Shared ContainerStream::Decode(const ChainBlock &block) const {
+	return DecodeBytes(block, Window(block.physical, BLOCK_HEADER + block.payload));
+}
+
+ContainerStream::Shared ContainerStream::DecodeBytes(const ChainBlock &block, const uint8_t *bytes) const {
 	auto d = std::make_shared<DecodedBlock>();
-	const uint8_t *bytes = Window(block.physical, BLOCK_HEADER + block.payload);
 	// An encrypted block's plaintext in a buffer of the thread's own (the window's bytes are kept for the
 	// next read and must stay the file's).
 	static thread_local std::vector<uint8_t> scratch;
@@ -804,6 +807,103 @@ ChainBlock ContainerStream::Locate(uint64_t logical) const {
 	}
 }
 
+bool ContainerStream::PlaceByStride(uint64_t from, uint64_t to) const {
+	if (decoder_ || to <= from) {
+		// A compressed container's blocks may be shorter than their output: their sums prove nothing.
+		return false;
+	}
+	const ChainBlock *end = nullptr;
+	for (const auto &checkpoint : chain_.checkpoints) {
+		if (checkpoint.logical == to) {
+			end = &checkpoint;
+		}
+	}
+	if (!end) {
+		return false;
+	}
+	ChainBlock first;
+	try {
+		first = Locate(from);
+	} catch (FormatError &) {
+		return false;  // the reads that need it say why
+	}
+	if (first.logical != from || !first.Stored() || first.output != MAX_BLOCK || first.physical >= end->physical) {
+		return false;
+	}
+	const uint64_t size = BLOCK_HEADER + first.payload;
+	if ((end->physical - first.physical) % size != 0) {
+		return false;
+	}
+	const uint64_t count = (end->physical - first.physical) / size;
+	if ((to - from) / first.output != count || (to - from) % first.output != 0) {
+		return false;
+	}
+	std::lock_guard<std::mutex> guard(runs_lock_);
+	const RunList *current = runs_.load(std::memory_order_acquire);
+	std::unique_ptr<RunList> next(current ? new RunList(*current) : new RunList());
+	for (const auto &run : *next) {
+		if (run->first.physical == first.physical) {
+			return true;  // placed already
+		}
+	}
+	auto run = std::make_shared<StrideRun>();
+	run->first = first;
+	run->count = count;
+	next->push_back(std::move(run));
+	// Owned before it is published: a push_back that throws must not leave runs_ naming a freed list.
+	const RunList *published = next.get();
+	run_lists_.push_back(std::move(next));
+	runs_.store(published, std::memory_order_release);
+	return true;
+}
+
+bool ContainerStream::Placed(uint64_t logical, ChainBlock &block, const StrideRun *&run) const {
+	const RunList *runs = runs_.load(std::memory_order_acquire);
+	if (!runs) {
+		return false;
+	}
+	for (const auto &r : *runs) {
+		const ChainBlock &first = r->first;
+		if (logical < first.logical || (logical - first.logical) / first.output >= r->count ||
+			r->broken.load(std::memory_order_relaxed)) {
+			continue;
+		}
+		const uint64_t k = (logical - first.logical) / first.output;
+		block = first;
+		block.physical = first.physical + k * (BLOCK_HEADER + first.payload);
+		block.logical = first.logical + k * first.output;
+		run = r.get();
+		return true;
+	}
+	return false;
+}
+
+ContainerStream::Shared ContainerStream::DecodePlaced(const ChainBlock &block, const StrideRun &run) const {
+	// Its own bytes, not the thread's window: a block placed by arithmetic is read where it is wanted, as a plain
+	// backup's group is (a window is 256 KB: four blocks fetched for one over a remote file).
+	static thread_local std::vector<uint8_t> bytes;
+	const uint64_t n = BLOCK_HEADER + block.payload;
+	ChainBlock read;
+	bool same = false;
+	if (block.physical <= file_.Size() && n <= file_.Size() - block.physical) {
+		bytes.resize(static_cast<size_t>(n));
+		file_.ReadAt(block.physical, bytes.data(), bytes.size());
+		try {
+			same = ParseBlockHeader(file_, bytes.data(), block.physical, block.logical, read) &&
+				   read.kind == block.kind && read.payload == block.payload && read.output == block.output;
+		} catch (FormatError &) {
+			same = false;
+		}
+	}
+	if (!same) {
+		// Not the run's block where the arithmetic put it: the run is given up, the chain walked from here on.
+		run.broken.store(true, std::memory_order_relaxed);
+		return nullptr;
+	}
+	placed_reads_.fetch_add(1, std::memory_order_relaxed);
+	return DecodeBytes(read, bytes.data());
+}
+
 uint64_t ContainerStream::MarkCount() const {
 	uint64_t n = 0;
 	for (const auto &span : spans_) {
@@ -849,8 +949,16 @@ void ContainerStream::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const
 				d = RecentLocked(offset);
 			}
 			if (!d) {
-				// Located (its span's lock held only to look a mark up or walk on), read and decoded with no lock.
-				d = Decode(Locate(offset));
+				// Placed by arithmetic (D3), else located (its span's lock held only to look a mark up or walk on),
+				// read and decoded with no lock.
+				ChainBlock placed;
+				const StrideRun *run = nullptr;
+				if (Placed(offset, placed, run)) {
+					d = DecodePlaced(placed, *run);
+				}
+				if (!d) {
+					d = Decode(Locate(offset));
+				}
 				std::lock_guard<std::mutex> guard(lock_);
 				KeepLocked(d);
 			}
