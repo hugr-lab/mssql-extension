@@ -195,6 +195,14 @@ it): scope by scope from the longest, and none once one holding the certificate 
 - **Which backups a service can serve** depends on the key's source. A SQL Server 2019 or 2022 backup is wrapped
   under PKCS#1 v1.5 (2017 is not measured, and is expected to be the same) and a 2025 backup under RSA-OAEP, and a source that decrypts only one of the two serves
   only those backups. The service's documentation says which.
+- How the service's answers read: a refusal (no grant, a login that is over) as a permission error, an outage as
+  an IO error worth trying again, a secret whose reference now computes nothing as an invalid input, and an
+  interrupt -- Ctrl-C while the service waits, on a pending login or a grant, as it lists its secrets, fetches one or
+  computes the key -- as DuckDB's interrupt. A refused input
+  and an answer that is no key read as one message, without the service's words. What tresor answers, and when, is
+  in [its reference for an extension](https://hugr-lab.com/docs/tresor/next/reference#for-an-extension) (tresor's
+  next release; its 0.2.0 answers a login that is over at the material fetch as a failure, read here as the one
+  "does not unwrap" message).
 
 Every form measured is read: `WITH ENCRYPTION` under any algorithm, uncompressed or compressed (`MS_XPRESS`,
 `ZSTD`); a TDE database's backup uncompressed (each page decrypted with its database encryption key) or
