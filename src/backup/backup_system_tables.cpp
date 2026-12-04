@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <exception>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -1138,13 +1139,25 @@ static void RunWarmUp(std::vector<std::function<void()>> &jobs) {
 	ReportWarmUpErrors(errors);
 }
 
-void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units) {
+//! The extents `pages` lie in, ascending, each once.
+static std::vector<ExtentId> ExtentsOf(const std::vector<PagePointer> &pages) {
+	std::vector<ExtentId> out;
+	out.reserve(pages.size());
+	for (const auto &p : pages) {
+		ExtentId e;
+		e.file = p.file;
+		e.extent = p.page / PAGES_PER_EXTENT;
+		out.push_back(e);
+	}
+	std::sort(out.begin(), out.end());
+	out.erase(std::unique(out.begin(), out.end()), out.end());
+	return out;
+}
+
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units, size_t max_extents) {
 	if (!WarmUpsPay()) {
 		return;	 // read one after another, or kept by nothing: the tables' own reads read them once
 	}
-	// As many extents of a table as ForEachDataPage reads in a window: a larger table's later windows are read side by
-	// side as its pages are read.
-	constexpr size_t WARM_EXTENTS = 32;
 	std::vector<std::vector<PagePointer>> pages(units.size());
 	std::vector<std::function<void()>> jobs;
 	// With the IAM chains, the extents of each unit's first and root pages (sysallocunits names them): a small table's
@@ -1166,6 +1179,23 @@ void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &
 		}
 	}
 	RunWarmUp(jobs);
+	// Spec 097 task 6: every extent the chains list, asked of the index -- spread over half the pass's cache blocks
+	// with what was read, the pass is swept, and what the chains list there is then placed and fetched. The second
+	// round below runs all the same (the review of #736): the extents in a pass no sweep read -- a stripe's other
+	// family under the half, a differential's full, a pass mapped by its headers -- are warmed as with none, and a
+	// swept pass's are decoded from the cache, or fetched side by side again where the cache let them go (a pass
+	// swept explicitly, larger than the cache).
+	std::vector<PagePointer> listed;
+	for (const auto &unit_pages : pages) {
+		listed.insert(listed.end(), unit_pages.begin(), unit_pages.end());
+	}
+	const std::vector<ExtentId> wanted = ExtentsOf(listed);
+	// Nothing escapes the sweeper but an interrupt (SweepSearchedPasses, PassSweeper's contract), which ends the open:
+	// were it caught here, the reads that follow, which ask for none, would read on one round trip at a time (the
+	// second review of #736).
+	if (!wanted.empty()) {
+		SweepWhenWanted(store.Index(), wanted);
+	}
 	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it. The extents
 	// read with the chains are not read again.
 	std::map<std::pair<uint16_t, uint32_t>, std::vector<PagePointer>> extents;
@@ -1178,7 +1208,7 @@ void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &
 			}
 			auto it = extents.find(key);
 			if (it == extents.end()) {
-				if (taken == WARM_EXTENTS) {
+				if (taken == max_extents) {
 					continue;
 				}
 				taken++;
@@ -1542,7 +1572,32 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 					"backup: page " + at.ToString() + " of the leaf chain of sysallocunits names allocation unit " +
 					std::to_string(page.header.AllocationUnit()) + ", its first page " + std::to_string(self_au));
 			}
+			const size_t before = out.allocation_units.size();
 			PageRows(page, l, add);
+			if (chain.size() == 1 && WarmUpsPay()) {
+				// Spec 097 task 6: its own row, on its first page (the units by id, its own among the first), names its
+				// IAM chain: where its extents lie spread over the file's cache blocks -- a catalog grown with its
+				// data: 266 pages of 20000 tables walked in 78 rounds of fetches, 17 of the open's 21 s at 100 ms --
+				// they are warmed side by side (WarmUnits, which may sweep the pass). Not where they lie together: the
+				// walk reads them in a few rounds, and searches side by side read up to two cache blocks more (measured
+				// on one whose catalog lies at the file's head: 4 MB, 0.6 s of a 2.8 s open over R2).
+				constexpr uint64_t SPREAD_REGIONS = 8;
+				for (size_t i = before; i < out.allocation_units.size(); i++) {
+					if (out.allocation_units[i].auid == self_au && !out.allocation_units[i].first_iam.IsNull()) {
+						const SysAllocUnit self = out.allocation_units[i];
+						bool spread = false;
+						try {
+							// Its IAM chain, read here rather than by the check below, which says what fails.
+							spread = store.Index().RegionsUnread(ExtentsOf(UnitPages(store, self))) >= SPREAD_REGIONS;
+						} catch (...) {
+						}
+						if (spread) {
+							WarmUnits(store, {&self}, std::numeric_limits<size_t>::max());
+						}
+						break;
+					}
+				}
+			}
 			at = page.header.next;
 		}
 		if (chain.empty()) {

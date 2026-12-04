@@ -633,6 +633,17 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "(default: true)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
+	// mssql_backup_sweep - Spec 097 task 6 (*Many tables*): a backup's searched data passes (a compressed container's,
+	// under the default layout) read whole as parallel ranges when it is opened, every block placed: for an importer
+	// reading every table. A call's backup only where the opened-file cache keeps it. Without it a remote pass is swept
+	// once its readers want half of its cache blocks. An ATTACH's sweep option wins, and the setting at the ATTACH
+	// holds for the attached backup.
+	config.AddExtensionOption("mssql_backup_sweep",
+							  "Read a backup's searched data passes whole as parallel ranges when a call opens it (one "
+							  "the opened-file cache keeps), every block placed: for reading every table (default: "
+							  "false; an ATTACH's sweep option wins)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(false));
+
 	// mssql_spatial_validate - Spec 093 T6 (DQ-51): the V (valid) bit of a geometry / geography value written to
 	// SQL Server is the write kernel's simple checks, as GDAL's driver sets it without GEOS; on, the spatial
 	// extension's ST_IsValid decides it too (refused while spatial is not loaded). The COPY / ATTACH option

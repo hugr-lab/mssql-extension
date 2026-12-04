@@ -187,6 +187,10 @@ public:
 	//! Pages located by `index`, alive as `allocation` says; both are kept by reference. With `recovered` (kept by
 	//! reference too), a page it rebuilt is read from it and a page whose PFS byte it changed is live as it says.
 	PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered = nullptr);
+	//! Where its pages are located (spec 097 task 6: a reader of many tables asks whether to sweep it).
+	const PageIndex &Index() const {
+		return index_;
+	}
 	PageStore(PageIndex &&, const AllocationMap &) = delete;
 	PageStore(const PageIndex &, AllocationMap &&) = delete;
 

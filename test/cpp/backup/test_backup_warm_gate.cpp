@@ -9,6 +9,10 @@
 // - a pass mapped by its headers is read one range at a time under max_threads 1 or DuckDB's threads 1, and through
 //   DuckDB's cache one request at a time (a range ends at its cache block);
 // - the model warms the partitioning tables where sysclsobjs lists a partition scheme, not where it lists none;
+// - a sweep (spec 097 task 6) under max_threads 1 fetches one cache block at a time;
+// - WarmUnits' second round runs after a sweep (the review of #736); the automatic sweep end to end -- the extension's
+//   sweeper at the open and at a later statement, the rows the local file's --, an interrupt it raises ending the open,
+//   and no explicit sweep of a remote file whose reads nothing keeps (the second review of #736);
 // - WarmSystemTables reads nothing where the gate says no, and none of its errors escapes: the first that is no
 //   format error, I/O or interrupt is logged (RunWarmUp -> ReportWarmUpErrors -> LogWarmUpError);
 // - a plan's deserialized open reads one range at a time under max_threads := 1;
@@ -32,6 +36,7 @@
 #include "backup/backup_files.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_opened.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -183,6 +188,39 @@ bool ThrowingSink(std::exception_ptr) {
 }
 bool GateYes() {
 	return true;
+}
+
+// Sweepers for WarmUnits' second round (the review of #736), each counting the reads from where it is asked: what
+// the second round reads.
+ClientContext *sweep_context = nullptr;
+RemoteState *sweep_state = nullptr;
+int64_t reads_at_sweep = -1;
+bool DeclineSweep(const PageIndex &, const std::vector<ExtentId> &) {
+	reads_at_sweep = sweep_state->reads.load();
+	return false;
+}
+//! A sweep said to have taken place, none of the index's passes swept: as where only another's was (a stripe's other
+//! family under the half, a differential's own pass over its full).
+bool SweepElsewhere(const PageIndex &, const std::vector<ExtentId> &) {
+	reads_at_sweep = sweep_state->reads.load();
+	return true;
+}
+//! Every searched pass swept.
+bool SweepAll(const PageIndex &index, const std::vector<ExtentId> &) {
+	const bool swept = SweepSearchedPasses(*sweep_context, index);
+	reads_at_sweep = sweep_state->reads.load();
+	return swept;
+}
+
+//! The extension's sweeper, noting an interrupt raised inside it (the second review of #736).
+bool interrupt_in_sweeper = false;
+bool WatchedWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted) {
+	try {
+		return SweepWherePays(index, wanted);
+	} catch (InterruptException &) {
+		interrupt_in_sweeper = true;
+		throw;
+	}
 }
 
 // A pass of 64 KB groups of 8 KB units after a prefix, as test_backup_open_pass builds them.
@@ -448,6 +486,65 @@ int main() {
 		std::remove(larger_path.c_str());
 	}
 
+	// Spec 097 task 6: a sweep under max_threads 1 fetches its wave's cache blocks one after another (the review of
+	// #733). A compressed sample in cache blocks of 256 KiB, so its pass takes a dozen: opened first and kept, the
+	// file's cache then cleared, opened again under the setting -- the reads are the sweep's own. It sweeps all the
+	// same.
+	{
+		Run(con, "SET external_file_cache_remote_max_block_size = 262144");
+		ClearCache(con);
+		const std::string json = TAGGED + DIR + "json/json_full.bak";
+		{
+			SerialSideBySide scope(true);  // no warm-up, no automatic sweep: the pass left unswept
+			OpenBackupCatalog(context, {json});
+		}
+		ClearCache(con);
+		Run(con, "SET mssql_backup_sweep = true");
+		auto sweep_reads = [&](bool serial) {
+			std::unique_ptr<OpenedCatalog> opened;
+			state.delay_ms = 30;
+			state.Reset();
+			{
+				SerialSideBySide scope(serial);
+				opened = OpenBackupCatalog(context, {json});
+			}
+			state.delay_ms = 0;
+			bool any = false;
+			bool all = true;
+			const PageIndex &index = opened->pages->index;
+			for (size_t i = 0; i < index.PassCount(); i++) {
+				if (index.Pass(i).Searched() && index.Pass(i).by_block) {
+					any = true;
+					all = all && index.Pass(i).search->Swept();
+				}
+			}
+			return any && all;
+		};
+		const bool swept = sweep_reads(true);
+		Check(swept && state.most == 1 && state.reads > 2, "a sweep under max_threads 1: its passes swept, " +
+															   std::to_string(state.most.load()) + " read at once (" +
+															   std::to_string(state.reads.load()) + " reads)");
+		// The control: the same file under another key (the fake file system strips the "./"), kept unswept, then swept
+		// by threads 4 -- its pieces side by side.
+		const std::string control = TAGGED + "./" + DIR + "json/json_full.bak";
+		Run(con, "SET mssql_backup_sweep = false");
+		{
+			SerialSideBySide scope(true);
+			OpenBackupCatalog(context, {control});
+		}
+		ClearCache(con);
+		Run(con, "SET mssql_backup_sweep = true");
+		state.delay_ms = 30;
+		state.Reset();
+		OpenBackupCatalog(context, {control});
+		state.delay_ms = 0;
+		Check(state.most > 1, "the control, by threads 4: " + std::to_string(state.most.load()) + " at once (" +
+								  std::to_string(state.reads.load()) + " reads)");
+		Run(con, "SET mssql_backup_sweep = false");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
+		ClearCache(con);
+	}
+
 	// The model warms the partitioning tables where sysclsobjs lists a partition scheme (the second review of #725),
 	// not where it lists none (the review of #733): the committed columnstore sample has one, full.bak none.
 	{
@@ -530,6 +627,192 @@ int main() {
 		ClearCache(con);
 		Run(con, "SET enable_logging = false");
 		SetWarmUpGate(&StatementWarmUpsPay);
+	}
+
+	// WarmUnits' second round once a sweep took place (the review of #736): the extents in a pass no sweep read are
+	// warmed as with none; a swept pass's come from DuckDB's file cache, nothing fetched. A compressed sample under the
+	// default layout (its pass searched by the container's blocks), opened anew each time.
+	{
+		sweep_context = &context;
+		sweep_state = &state;
+		const std::string sample = TAGGED + DIR + "json/json_full.bak";
+		const std::vector<std::string> names = {"sysschobjs",	"syscolpars",	 "sysidxstats",		 "sysiscols",
+												"sysobjvalues", "sysrowsets",	 "syssingleobjrefs", "systypedsubobjs",
+												"sysclsobjs",	"sysscalartypes"};
+		// The reads after the sweep was asked (the second round's), and whether every searched pass was swept.
+		auto second_round = [&](PassSweeper sweeper, bool &all_swept) {
+			auto headers = OpenBackupHeaders(context, {sample});
+			OpenPagesOptions options;
+			options.trust_layout = true;  // the default layout's search, by the container's blocks
+			auto pages = OpenBackupPages(context, *headers, options);
+			const BootstrapTables tables = Bootstrap(*pages);
+			SetWarmUpGate(&GateYes);
+			SetPassSweeper(sweeper);
+			reads_at_sweep = -1;
+			state.Reset();
+			WarmSystemTables(*pages->store, tables, names);
+			const int64_t reads = reads_at_sweep < 0 ? -1 : state.reads.load() - reads_at_sweep;
+			SetPassSweeper(&SweepWherePays);
+			SetWarmUpGate(&StatementWarmUpsPay);
+			all_swept = true;
+			bool any = false;
+			const PageIndex &index = pages->index;
+			for (size_t i = 0; i < index.PassCount(); i++) {
+				if (index.Pass(i).Searched() && index.Pass(i).by_block) {
+					any = true;
+					all_swept = all_swept && index.Pass(i).search->Swept();
+				}
+			}
+			all_swept = all_swept && any;
+			return reads;
+		};
+		// The file's cache off: every read the second round makes reaches the file system.
+		Run(con, "SET enable_external_file_cache = false");
+		bool swept = false;
+		const int64_t none = second_round(&DeclineSweep, swept);
+		const int64_t elsewhere = second_round(&SweepElsewhere, swept);
+		Check(none > 0 && elsewhere > 0, "a sweep elsewhere: the second round still warms this pass's extents (" +
+											 std::to_string(elsewhere) + " reads; " + std::to_string(none) +
+											 " with no sweep)");
+		Run(con, "SET enable_external_file_cache = true");
+		ClearCache(con);
+		const int64_t all = second_round(&SweepAll, swept);
+		Check(swept && all == 0, "every pass swept: the second round fetches nothing, its extents in the cache (" +
+									 std::to_string(all) + " reads)");
+		ClearCache(con);
+	}
+
+	// Spec 097 task 6's automatic sweep end to end (the second review of #736): the extension's own sweeper and gate
+	// (SweepWherePays, StatementWarmUpsPay) asked by WarmUnits at a remote open of a compressed sample, and by a later
+	// statement (SweepBuilt), the rows compared with the local file's; an interrupt it raises; an explicit sweep of a
+	// remote file nothing keeps. The committed samples' catalogs fill most of their passes: the half is met at every
+	// open (its gate is test_backup_sweep's).
+	{
+		const std::string json = DIR + "json/json_full.bak";
+		// The searched passes of `index` swept, and how many there are.
+		auto swept_of = [](const PageIndex &index, size_t &searched) {
+			size_t swept = 0;
+			searched = 0;
+			for (size_t i = 0; i < index.PassCount(); i++) {
+				if (index.Pass(i).Searched() && index.Pass(i).by_block) {
+					searched++;
+					swept += index.Pass(i).search->Swept() ? 1 : 0;
+				}
+			}
+			return swept;
+		};
+		// Every user table's rows through mssql_backup_scan: its count and the sum of its rows' hashes.
+		auto digest = [&](const std::string &path) {
+			std::string out;
+			for (const char *table : {"j_added", "j_corpus", "j_mod", "j_page", "j_row", "j_rows"}) {
+				auto result = con.Query("SELECT * FROM mssql_backup_scan('" + path + "', 'dbo', '" + table + "')");
+				if (result->HasError()) {
+					out += std::string(table) + "=error " + result->GetError() + ";";
+					continue;
+				}
+				uint64_t rows = 0;
+				uint64_t sum = 0;
+				while (auto chunk = result->Fetch()) {
+					for (idx_t r = 0; r < chunk->size(); r++) {
+						rows++;
+						std::string row;
+						for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+							row += chunk->GetValue(c, r).ToString() + '\x1f';
+						}
+						sum += std::hash<std::string>()(row);
+					}
+				}
+				out += std::string(table) + "=" + std::to_string(rows) + "/" + std::to_string(sum) + ";";
+			}
+			return out;
+		};
+		const std::string expected = digest(json);
+		size_t searched = 0;
+
+		// The open sweeps by itself: the catalog's extents over half the pass's cache blocks (2 MiB, the default).
+		Run(con, "SET mssql_backup_cache = false");	 // each open anew, so each sweeps
+		ClearCache(con);
+		auto opened = OpenBackupCatalog(context, {TAGGED + json});
+		const size_t at_open = swept_of(opened->pages->index, searched);
+		Check(searched > 0 && at_open == searched, "a remote open sweeps a compressed pass by itself (" +
+													   std::to_string(at_open) + " of " + std::to_string(searched) +
+													   " searched passes)");
+		const std::string remote_rows = digest(TAGGED + json);
+		Check(remote_rows == expected && expected.find("error") == std::string::npos,
+			  "and every table's rows after it are the local file's (" + remote_rows + ")");
+
+		// A later statement sweeps by what the statements before read (SweepBuilt): the open left unswept under
+		// max_threads 1 (no warm-up, no automatic sweep), kept by the opened-file cache; the later one builds no model,
+		// whose warm-ups could ask too. The pass lies in two cache blocks, so the head's read covers half: this is the
+		// wiring, the share's threshold test_backup_sweep's.
+		Run(con, "SET mssql_backup_cache = true");
+		ClearCache(con);
+		const std::string kept = TAGGED + "././" + json;  // a key of its own in the opened-file cache
+		std::unique_ptr<OpenedCatalog> first;
+		{
+			SerialSideBySide scope(true);
+			first = OpenBackupCatalog(context, {kept});
+		}
+		const size_t first_swept = swept_of(first->pages->index, searched);
+		auto later = OpenBackupCatalog(context, {kept}, false);
+		const size_t later_swept = swept_of(later->pages->index, searched);
+		Check(searched > 0 && first_swept == 0 && later_swept == searched,
+			  "an open under max_threads 1 sweeps nothing (" + std::to_string(first_swept) +
+				  "), the next statement's open sweeps it by what was read (" + std::to_string(later_swept) + " of " +
+				  std::to_string(searched) + ")");
+		Check(digest(kept) == expected, "and the rows after that sweep are the local file's");
+
+		// An interrupt the automatic sweep raises ends the open: caught, the open went on reading as with no sweep.
+		Run(con, "SET mssql_backup_cache = false");
+		ClearCache(con);
+		std::string other;
+		bool interrupted = false;
+		SetPassSweeper(&WatchedWherePays);
+		interrupt_in_sweeper = false;
+		context.Interrupt();
+		try {
+			OpenBackupCatalog(context, {TAGGED + json});
+		} catch (InterruptException &) {
+			interrupted = true;
+		} catch (std::exception &e) {
+			other = e.what();
+		}
+		context.ClearInterrupt();
+		SetPassSweeper(&SweepWherePays);
+		Check(interrupted && interrupt_in_sweeper, "an interrupt raised by the automatic sweep ends the open" +
+													   (other.empty() ? std::string() : ": " + other));
+
+		// An explicit sweep of a remote file whose reads nothing keeps is not run (it would read the pass whole, the
+		// bytes kept by nothing), said once as a WARNING where the log takes it -- with logging off at the first open,
+		// by the next statement once it is on --, not again after; a local file's still is.
+		Run(con, "SET mssql_backup_cache = true");
+		Run(con, "SET enable_external_file_cache = false");
+		Run(con, "SET mssql_backup_sweep = true");
+		const std::string uncached_path = TAGGED + "./././" + json;
+		auto uncached = OpenBackupCatalog(context, {uncached_path});
+		const size_t uncached_swept = swept_of(uncached->pages->index, searched);
+		Check(searched > 0 && uncached_swept == 0,
+			  "the setting, a remote file DuckDB's file cache does not keep: not swept (" +
+				  std::to_string(uncached_swept) + " of " + std::to_string(searched) + ")");
+		Run(con, "SET enable_logging = true");
+		Run(con, "SET logging_level = 'WARNING'");
+		auto again = OpenBackupCatalog(context, {uncached_path});
+		auto third = OpenBackupCatalog(context, {uncached_path});
+		const int64_t skip_logged = ScalarInt(con,
+											  "SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND "
+											  "message LIKE '%not swept: DuckDB''s external file cache%'");
+		Check(skip_logged == 1 && again->opened.backup.get() == uncached->opened.backup.get() &&
+				  third->opened.backup.get() == uncached->opened.backup.get(),
+			  "said once as a WARNING, by the first statement with logging on, not by the next (" +
+				  std::to_string(skip_logged) + ")");
+		Run(con, "SET enable_logging = false");
+		auto local_open = OpenBackupCatalog(context, {json});
+		const size_t local_swept = swept_of(local_open->pages->index, searched);
+		Check(searched > 0 && local_swept == searched, "the setting, a local file: swept all the same");
+		Run(con, "SET mssql_backup_sweep = false");
+		Run(con, "SET enable_external_file_cache = true");
+
+		ClearCache(con);
 	}
 
 	// A plan's deserialized open (debug_verify_serializer reopens it; mssql_backup_cache off, so it reads) is one

@@ -711,6 +711,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
 | `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |
 | `datetime2_7_as` | What its `datetime2(7)` columns are read as: `'timestamp_ns'` or `'timestamp'`, as `TYPE mssql`'s option ([above](#rows)); unset, the `mssql_datetime2_7_as` setting at ATTACH; a call's `datetime2_7_as :=` wins over it |
+| `sweep` | Read the backup's compressed data whole as parallel ranges when it is opened, every block placed: for reading every table ([below](#reading-every-table)); unset, the `mssql_backup_sweep` setting at ATTACH, for every version of a history |
 
 The filters work as `TYPE mssql`'s. An object is kept when it passes the filter -- it matches it, or
 no filter is given -- and does not match the exclusion, so an exclusion alone keeps everything else:
@@ -970,6 +971,61 @@ SELECT count(*) FROM mssql_backup_scan('s3://backups/sales_full.bak', 'dbo', 'or
 ATTACH 's3://backups/sales_full.bak' AS sales (TYPE mssql_backup, strict_layout true);
 ```
 
+### Reading every table
+
+A probe finds a block cheaply when a query wants a few tables. A reader of every table -- an import -- wants most of
+the file, and thousands of probes, each a request over object storage, cost more than reading the file once.
+**Sweeping** reads the data of a compressed backup whole, as ranges of 8 MiB fetched side by side, and places every
+block on the way, so no table needs a probe after it. (An encrypted backup's too; one stored without compression, in
+one file, has its blocks placed by arithmetic and needs none.)
+
+A backup is swept:
+
+- when a call opens it under `SET mssql_backup_sweep = true` and the opened-file cache keeps it
+  ([below](#opening-a-backup-once)): a backup opened anew by each call would be read whole by each;
+- when it is attached with `sweep true` (unset, the setting at `ATTACH`, for every version of a history);
+- by itself, when what its readers want covers half of the file's 2 MiB blocks (DuckDB's external file cache reads
+  a remote file in blocks of that size, `external_file_cache_remote_max_block_size`). At the open, that is the
+  catalog's pages: a database whose catalog grew with its data has its catalog spread over the whole file. Between
+  statements, it is what the statements before have read. Sweeping then reads the rest. The bytes read stay within
+  twice what was wanted, and the parallel ranges are faster than the probes.
+
+The automatic sweep needs a remote file whose reads DuckDB keeps (its external file cache, on by default, and a file
+with an ETag or a modification time), and more than one thread. It is not tried where the file's groups outnumber
+what a search keeps (1/64 of `memory_limit`), and a striped set's family counts every table wanted as its own, so it
+is swept sooner. The setting and the option sweep a local file too, but not a remote file whose reads DuckDB does not
+keep (its external file cache off, or a file it does not cache, such as one with neither an ETag nor a modification
+time under the default validation): its data would be read whole and nothing kept. DuckDB's log says so once, as a
+WARNING (with logging on: turned on later, the next query says it). A backup the opened-file cache lets go (under a tight `memory_limit`) is swept again by the next
+call that opens it, from DuckDB's file cache while that still holds the file. A sweep holds at most an eighth of `memory_limit`
+at a time. One that fails is not tried again, and a query does not wait for another's. Under `strict_layout` the
+chain is walked from its start and nothing is swept. A plain backup's pages are found by arithmetic and need no
+sweep.
+
+Measured with a synthetic database of 20,000 tables (a 328 MB MS_XPRESS backup) in object storage behind 20 and
+100 ms each way. The four sizes of table:
+
+| share of tables | size | where they lie |
+|---|---|---|
+| 80% | one page | mixed extents |
+| 15% | up to six pages | mixed extents |
+| 4% | 1,000–10,000 rows | |
+| 1% | 10,000–70,000 rows | |
+
+| | 20 ms | 100 ms |
+|---|---|---|
+| Open, tables created between loads (the catalog spread over the file) | 5.8 → 2.1 s | 20.9 → 4.7 s |
+| Open, the same with `sweep` | 1.8 s | 2.6 s |
+| Every table read, the catalog at the head (one query per table) | 11.6 → 7.2 s | 37.4 → 19.9 s |
+| The same with `sweep`: the open, then every table | 1.8 + 2.0 s | 2.7 + 2.1 s |
+
+Each import read the file once (0.96–1.0× its bytes). Over R2 from a desk, a link bound by its bandwidth, the open
+of the spread catalog took 58 s instead of 77, and an import with `sweep` 61 s instead of 78. An importer sets the option:
+
+```sql
+ATTACH 's3://backups/sales_full.bak' AS sales (TYPE mssql_backup, sweep true);
+```
+
 ## Opening a backup once
 
 A backup is opened once per DuckDB instance: what a call read to open it -- the headers, where
@@ -984,6 +1040,17 @@ the old one had them. Turn the cache off for such files. What is kept
 is evicted under memory pressure, like DuckDB's other caches, and another DuckDB instance in the
 same process keeps its own. `SET mssql_backup_cache = false` opens the backup anew on every call. A backup
 opened under both layouts ([above](#finding-blocks-in-a-compressed-backup)) is kept once for each.
+
+Opening the files again costs a request on object storage: DuckDB's `httpfs` asks for a file's size and ETag (an HTTP
+`HEAD`) whenever a statement opens it. An importer that runs a query per table pays it per table: 46 ms a table at
+20 ms each way, 15 minutes for 20,000 tables. DuckDB's own setting keeps the answer for the instance:
+
+```sql
+SET enable_http_metadata_cache = true;
+```
+
+With it, 1000 tables read in 0.14 s instead of 46 s. A file replaced in place is then taken for the one read
+before until the instance ends, as for any file `httpfs` reads with this setting.
 
 ## Prepared statements
 

@@ -1523,6 +1523,45 @@ bool PageIndex::FindIn(size_t i, const ExtentId &extent, uint64_t &position, boo
 	return pass.map.Find(extent, position);
 }
 
+std::vector<const IndexedPass *> PageIndex::SweepablePasses() const {
+	std::vector<const IndexedPass *> out;
+	for (const PageIndex *index = this; index; index = index->base_) {
+		for (const auto &pass : index->passes_) {
+			if (pass.Searched() && pass.by_block && !pass.search->Swept() && !pass.search->SweepGivenUp()) {
+				out.push_back(&pass);
+			}
+		}
+	}
+	return out;
+}
+
+bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted) {
+	// Half (owner, 2026-12-04): the sweep reads the rest of the pass, so the bytes read stay within twice what was
+	// wanted, and an open or an import that wants most of the pass reads it as parallel ranges, not probe by probe. A
+	// pass of more groups than its samples can hold would be read whole and placed in part: not swept by itself.
+	constexpr double SWEEP_SHARE = 0.5;
+	return pass.groups <= pass.search->MaxSamples() && pass.search->CoveredShare(wanted) >= SWEEP_SHARE;
+}
+
+uint64_t PageIndex::RegionsUnread(const std::vector<ExtentId> &wanted) const {
+	uint64_t regions = 0;
+	for (const IndexedPass *pass : SweepablePasses()) {
+		regions += pass->search->RegionsUnread(wanted);
+	}
+	return regions;
+}
+
+static std::atomic<PassSweeper> pass_sweeper{nullptr};
+
+void SetPassSweeper(PassSweeper sweeper) {
+	pass_sweeper.store(sweeper);
+}
+
+bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted) {
+	const PassSweeper sweeper = pass_sweeper.load();
+	return sweeper && sweeper(index, wanted);
+}
+
 void PageIndex::FallBack(size_t i) const {
 	auto &pass = passes_[i];
 	// The map is published by `fell_back` after it is built; the search object stays, for readers
@@ -2262,6 +2301,9 @@ static IndexedPass IndexPass(const FamilyStream &family_stream, uint32_t family,
 	const bool mapped = MapOrSearchPass(family_stream, data, bounds, single_family, options, pass);
 	if (pass.search && options.search_samples) {
 		pass.search->SetMaxSamples(options.search_samples);
+	}
+	if (pass.search && options.region_bytes) {
+		pass.search->SetRegionBytes(options.region_bytes);
 	}
 	pass.from_dcm = number == 0 && !options.full_backup && mapped && pass.map.Ranked();
 	pass.map.number = number;

@@ -572,6 +572,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 		index_options.search_samples = std::max<size_t>(
 			1, static_cast<size_t>(options.search_memory / headers.families.size() / PassSearch::SampleBytes()));
 	}
+	index_options.region_bytes = options.region_bytes;
 	index_options.mapper = BoundPassMapper();
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
@@ -652,7 +653,32 @@ static std::string WithoutPrefix(const FormatError &e) {
 OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base, bool strict_layout)
 	: headers_(std::move(headers)), base_(std::move(base)), strict_layout_(strict_layout) {}
 
-bool OpenedBackup::EnsureTables(ClientContext &context) {
+bool SweepSetting(ClientContext &context) {
+	Value value;
+	return context.TryGetCurrentSetting("mssql_backup_sweep", value) && !value.IsNull() && value.GetValue<bool>();
+}
+
+//! Spec 097 task 6: a remote file's cache block as DuckDB's external file cache fetches it (its setting), by which a
+//! searched pass counts what its reads touched.
+static uint64_t RegionBytes(ClientContext &context) {
+	Value value;
+	if (context.TryGetCurrentSetting("external_file_cache_remote_max_block_size", value) && !value.IsNull()) {
+		return value.GetValue<uint64_t>();
+	}
+	return 0;
+}
+
+void OpenedBackup::SweepBuilt(ClientContext &context, bool sweep) {
+	// Its passes and its full's (SweepablePasses).
+	if (sweep) {
+		SweepSearchedPasses(context, pages_->index);
+	} else {
+		// Between statements: what the statements before read, half a pass's cache blocks, sweeps the rest.
+		SweepWhenWanted(pages_->index, std::vector<ExtentId>());
+	}
+}
+
+bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 	std::unique_lock<std::mutex> guard(lock_);
 	while (building_) {
 		// Another statement builds them: wait for it in slices, so an interrupt still ends this one.
@@ -662,6 +688,8 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		}
 	}
 	if (tables_) {
+		guard.unlock();
+		SweepBuilt(context, sweep);
 		return false;
 	}
 	building_ = true;
@@ -685,7 +713,7 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		options.search_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 64;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
-			base_->EnsureTables(context);
+			base_->EnsureTables(context, sweep);
 			options.base = &base_->Pages().index;
 		}
 		const std::string path = headers_->Path(headers_->families.front()->file);
@@ -698,7 +726,12 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 			dek_key = key;
 			return key;
 		};
+		options.region_bytes = RegionBytes(context);
 		pages = OpenBackupPages(*headers_, options);
+		if (sweep) {
+			// Before the boot page: the catalog's reads then find every block placed, and fetched.
+			SweepSearchedPasses(context, pages->index);
+		}
 		try {
 			Page boot_page;
 			pages->store->ReadLive(1, 9, boot_page, "the boot page");
@@ -1468,7 +1501,9 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 
 //! The attached backup's files opened for this statement, each checked to be as its ATTACH opened it.
 static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBackup &attached) {
-	return OpenHeld(context, attached.backup, attached.cache_key, attached.name);
+	OpenedForStatement opened = OpenHeld(context, attached.backup, attached.cache_key, attached.name);
+	opened.sweep = attached.sweep ? 1 : 0;	// its ATTACH's, not the setting now
+	return opened;
 }
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
@@ -1825,7 +1860,10 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	auto &opened = catalog.opened;
 	BindFiles bound(opened.binding);
-	opened.backup->EnsureTables(context);
+	// Spec 097 task 6: an attached backup as its ATTACH said; a call's under the setting, where the opened-file cache
+	// keeps what the sweep placed (a backup opened anew each call would be read whole each call).
+	opened.backup->EnsureTables(
+		context, opened.sweep >= 0 ? opened.sweep > 0 : !opened.cache_key.empty() && SweepSetting(context));
 	// What it holds grows as statements read it (the stages just built, the searches' samples, GAM
 	// intervals, the units' page lists): measured at every open, outside the cache's lock, and put
 	// again when it changed, the reservation being taken at a Put.
@@ -1935,14 +1973,15 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery) {
+	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery, bool sweep) {
 	auto attached = std::make_shared<AttachedBackup>();
 	attached->name = name;
 	attached->layout_given = layout_given;
+	attached->sweep = sweep;
 	attached->wants_schema = std::move(wants_schema);
 	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout);
 	BindFiles bound(opened.binding);
-	opened.backup->EnsureTables(context);
+	opened.backup->EnsureTables(context, sweep);
 	if (!opened.cache_key.empty() && opened.backup->Reweigh()) {
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}

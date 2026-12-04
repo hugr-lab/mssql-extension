@@ -366,6 +366,9 @@ struct PageIndexOptions {
 	bool verify_checksums = false;
 	//! Spec 097 task 5: the samples each pass's search keeps at most (PassSearch::SetMaxSamples); 0: its default.
 	size_t search_samples = 0;
+	//! Spec 097 task 6: a remote file's cache block, by which a searched container pass counts what its reads touched
+	//! (PassSearch::SetRegionBytes); 0: none counted.
+	uint64_t region_bytes = 0;
 };
 
 //! One pass of the index: mapped (ranked or by headers) or searched.
@@ -480,6 +483,18 @@ public:
 		return families_.size();
 	}
 	size_t MemoryBytes() const;
+	//! Spec 097 task 6 (*Many tables*): the searched passes of a container that a sweep may read (PassSearch::Sweep):
+	//! this index's and its base's (a differential's full), not swept and not given up.
+	std::vector<const IndexedPass *> SweepablePasses() const;
+	//! Spec 097 task 6: whether `pass` (one of SweepablePasses) is wanted swept: half of its cache blocks hold what its
+	//! reads have touched and the groups of extents `wanted` (PassSearch::CoveredShare) -- read whole as parallel
+	//! ranges, it then costs at most twice what its readers want, and spares their probes --, and its groups fit the
+	//! samples' cap, so a sweep places every one. May read the pass's tail (CoveredShare).
+	static bool SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted);
+	//! Spec 097 task 6: the cache blocks the groups of `wanted` lie in that no read of a sweepable pass has touched
+	//! (PassSearch::RegionsUnread): what reading them one after another costs in rounds of fetches. May read a pass's
+	//! tail.
+	uint64_t RegionsUnread(const std::vector<ExtentId> &wanted) const;
 
 private:
 	friend PageIndex BuildPageIndex(const std::vector<FamilyStream> &, const PageIndexOptions &);
@@ -532,6 +547,15 @@ private:
 	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;
 };
+
+//! Spec 097 task 6: the DuckDB layer's automatic sweep of `index`'s sweepable passes that SweepWanted(`wanted`), where
+//! it pays (warm-ups pay, the file is remote): true when it swept one. Set once at load. It raises nothing but an
+//! interrupt, which its callers let through (WarmUnits: the second review of #736).
+typedef bool (*PassSweeper)(const PageIndex &index, const std::vector<ExtentId> &wanted);
+void SetPassSweeper(PassSweeper sweeper);
+//! The sweeper set (none: nothing swept) asked for `index` and `wanted`: a reader about to fetch the groups of `wanted`
+//! -- the open's catalog tables --, or, with none, a statement opening an index read before. True when it swept.
+bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted);
 
 //! Every data pass of every family (each MSDA block's MQDA stream), ordered by pass number: a full
 //! backup's pass 1 ranked or searched, as `options` and the families say; every other pass by its
