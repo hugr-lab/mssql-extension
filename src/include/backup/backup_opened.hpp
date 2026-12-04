@@ -142,6 +142,8 @@ struct OpenedPages {
 struct OpenPagesOptions {
 	//! DQ-41: a container's pass searched by resync from any offset (trusted row data only).
 	bool trust_layout = false;
+	//! Spec 097 task 6: PageIndexOptions::region_bytes (a remote file's cache block); 0: none counted.
+	uint64_t region_bytes = 0;
 	//! Spec 097 (owner, 2026-12-01): PageIndexOptions::verify_checksums, set under strict_layout.
 	bool verify_checksums = false;
 	//! Spec 097 task 5: the bytes the searches' samples may take, all passes together (0: PassSearch's default cap);
@@ -255,7 +257,10 @@ public:
 	//! Stages 2-4, built now when they are not; true when this call built them. A second statement
 	//! waits for the first's build, asking `context` for an interrupt meanwhile. FormatError naming the
 	//! backup when they cannot be (a log backup, a differential); asked again, they are tried again.
-	bool EnsureTables(ClientContext &context);
+	//! Spec 097 task 6: `sweep` (mssql_backup_sweep, an ATTACH's sweep): its searched passes -- and its full's --
+	//! swept (SweepSearchedPasses) before the bootstrap tables are read, or now when they were. Without it, stages
+	//! built before are swept where their reads cover half a pass and the sweep pays (SweepWhenWanted).
+	bool EnsureTables(ClientContext &context, bool sweep = false);
 	//! Measures what the entry holds now (the searches' samples, the GAM intervals and PFS pages grow
 	//! as statements read) and keeps it for GetEstimatedCacheMemory; true when it changed. Never called
 	//! under the ObjectCache's lock: the measures take the index's and the searches' locks, and a
@@ -343,6 +348,9 @@ public:
 	}
 
 private:
+	//! Spec 097 task 6: built stages swept as EnsureTables says, its full's first.
+	void SweepBuilt(ClientContext &context, bool sweep);
+
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;
 	bool strict_layout_ = false;
@@ -401,6 +409,9 @@ struct OpenedForStatement {
 	//! The ObjectCache key of the backup, empty when it is not cached (mssql_backup_cache off, or a file
 	//! with no version tag).
 	std::string cache_key;
+	//! Spec 097 task 6: an attached backup's sweep (its ATTACH's); -1: the setting mssql_backup_sweep, read by the
+	//! statement.
+	int8_t sweep = -1;
 };
 
 //! OpenedBackup::Recovered of the statement's backup, put back in the opened-file cache when this call built it: the
@@ -436,6 +447,9 @@ struct AttachedBackup {
 	//! Spec 097 D2: its ATTACH named strict_layout (its layout is `backup->StrictLayout()`); else it took the setting
 	//! mssql_backup_strict_layout at the ATTACH.
 	bool layout_given = false;
+	//! Spec 097 task 6: its ATTACH's sweep, else the setting mssql_backup_sweep at the ATTACH: the backup's searched
+	//! passes read whole when it is opened (the ATTACH's, a version's of a history).
+	bool sweep = false;
 
 	bool WantsSchema(const std::string &schema) const {
 		return !wants_schema || wants_schema(schema);
@@ -525,7 +539,9 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
-	bool layout_given = false);
+	bool layout_given = false, bool sweep = false);
+//! Spec 097 task 6: the setting mssql_backup_sweep.
+bool SweepSetting(ClientContext &context);
 
 //! The backup on `paths` (paths or globs: the families of one media set): its files opened for this
 //! statement and its headers taken from the DuckDB instance's ObjectCache when `mssql_backup_cache`

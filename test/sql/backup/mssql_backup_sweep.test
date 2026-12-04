@@ -1,0 +1,97 @@
+# name: test/sql/backup/mssql_backup_sweep.test
+# description: Spec 097 task 6 (*Many tables*): mssql_backup_sweep and the ATTACH option sweep read a backup's searched
+#              container passes whole when it is opened, every block placed. The rows are the same as without it, from
+#              every container form: MS_XPRESS, ZSTD, a stripe, blocks of 4 / 16 / 64 KB, a differential over its full.
+#              No SQL Server.
+# group: [sql]
+
+require mssql
+
+# Each statement opens the files anew, so each reads them as its setting says.
+statement ok
+SET mssql_backup_cache = false;
+
+statement ok
+CREATE TABLE plain AS
+SELECT 'full_xpress' AS f, (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/full_xpress.bak', 'dbo', 'events') t) AS v
+UNION ALL SELECT 'full_zstd', (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/full_zstd.bak', 'dbo', 'events') t)
+UNION ALL SELECT 'stripe', (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan(['test/data/backup/stripe_zstd_1.bak', 'test/data/backup/stripe_zstd_2.bak'], 'dbo', 'events') t)
+UNION ALL SELECT 'bs_full_4k', (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'lobs') t)
+UNION ALL SELECT 'bs_zstd_64k', (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_zstd_64k.bak', 'dbo', 'lobs') t)
+UNION ALL SELECT 'diff', (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'heap', diff := 'test/data/backup/blocksize/bs_diff_64k.bak') t)
+UNION ALL SELECT 'tables', (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_tables('test/data/backup/full_xpress.bak') t);
+
+statement ok
+SET mssql_backup_sweep = true;
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/full_xpress.bak', 'dbo', 'events') t) = (SELECT v FROM plain WHERE f = 'full_xpress');
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/full_zstd.bak', 'dbo', 'events') t) = (SELECT v FROM plain WHERE f = 'full_zstd');
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan(['test/data/backup/stripe_zstd_1.bak', 'test/data/backup/stripe_zstd_2.bak'], 'dbo', 'events') t) = (SELECT v FROM plain WHERE f = 'stripe');
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'lobs') t) = (SELECT v FROM plain WHERE f = 'bs_full_4k');
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_zstd_64k.bak', 'dbo', 'lobs') t) = (SELECT v FROM plain WHERE f = 'bs_zstd_64k');
+----
+true
+
+# A differential over its full: the full's pass swept.
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'heap', diff := 'test/data/backup/blocksize/bs_diff_64k.bak') t) = (SELECT v FROM plain WHERE f = 'diff');
+----
+true
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM mssql_backup_tables('test/data/backup/full_xpress.bak') t) = (SELECT v FROM plain WHERE f = 'tables');
+----
+true
+
+# The ATTACH option, a string too (DuckLake's METADATA_PARAMETERS), over the setting off.
+statement ok
+SET mssql_backup_sweep = false;
+
+statement ok
+ATTACH 'test/data/backup/full_zstd.bak' AS sw (TYPE mssql_backup, sweep 'yes');
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM sw.dbo.events t) = (SELECT v FROM plain WHERE f = 'full_zstd');
+----
+true
+
+statement ok
+DETACH sw;
+
+statement ok
+ATTACH 'test/data/backup/full_xpress.bak' AS sw (TYPE mssql_backup, sweep false);
+
+query I
+SELECT (SELECT count(*) || '/' || sum(hash(t)) FROM sw.dbo.events t) = (SELECT v FROM plain WHERE f = 'full_xpress');
+----
+true
+
+statement ok
+DETACH sw;
+
+statement error
+ATTACH 'test/data/backup/full_xpress.bak' AS sw (TYPE mssql_backup, sweep 'maybe');
+----
+maybe
+
+statement error
+ATTACH 'test/data/backup/full_xpress.bak' AS sw (TYPE mssql_backup, sweeep true);
+----
+strict_layout, sweep)

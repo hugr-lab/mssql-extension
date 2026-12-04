@@ -1777,6 +1777,25 @@ flowchart LR
   as it is read) and its pass 1 ranked as a plain backup's. A pass's search keeps the blocks it places as samples, as
   many as 1/64 of DuckDB's memory limit an opened backup holds (at least 4 K a family, 256 K with no limit; its
   known-empty spans counted), thinned past it (`PassSearch::ThinLocked`).
+  *Many tables* (spec 097 task 6): sysallocunits' extents are warmed from its own row on its first page, before its
+  leaf chain is walked, where they lie spread over eight cache blocks or more no read has touched
+  (`PageIndex::RegionsUnread`: side by side, the searches read up to two blocks more than the walk). A searched
+  container pass can be **swept** (`PassSearch::Sweep`): read whole as 8 MiB ranges, a wave of them fetched as one span
+  in pieces of one cache block each, held as the cache's blocks while its ranges are walked (`SweepSearchedPasses`, at
+  most an eighth of `memory_limit`), each range walked from a resync on the ASYNC pool (`ContainerPassMedium::Walk`);
+  under `max_threads := 1` or DuckDB's threads 1 one range a wave, its pieces fetched one after another and walked on
+  the calling thread (one request at a time, #733's rule).
+  Every group is kept as a sample, and the spans between them as empty. A range's resync must be a block the walk
+  before it reached (a planted chain breaks the order: OrderBroken, the sweep given up, the pass left to its searches);
+  a sweep that fails otherwise is given up too (`GiveUpSweep`), and one in progress is not waited for (`try_lock`). A
+  pass counts the regions -- remote cache blocks, `region_bytes` -- its kept groups and empty spans lie in
+  (`PassSearch::CoveredShare`). Its passes and its full's (`PageIndex::SweepablePasses`) are swept:
+  - under `mssql_backup_sweep` (a call's backup the opened-file cache keeps) or an ATTACH's `sweep`, before the
+    bootstrap is read (`EnsureTables(context, sweep)`, `AttachedBackup::sweep`, `OpenedForStatement::sweep`);
+  - by itself (`SweepWhenWanted` -> the DuckDB layer's `SweepWherePays`: warm-ups pay and the file is remote), each
+    pass once half its regions are covered and its groups fit the samples' cap (`PageIndex::SweepWanted`): at the
+    open, `WarmUnits` asks with the extents the catalog's IAM chains list; between statements, `EnsureTables` asks
+    with what was read. Asking never fails a read (it may read a pass's tail).
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

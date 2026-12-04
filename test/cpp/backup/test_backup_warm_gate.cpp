@@ -9,6 +9,7 @@
 // - a pass mapped by its headers is read one range at a time under max_threads 1 or DuckDB's threads 1, and through
 //   DuckDB's cache one request at a time (a range ends at its cache block);
 // - the model warms the partitioning tables where sysclsobjs lists a partition scheme, not where it lists none;
+// - a sweep (spec 097 task 6) under max_threads 1 fetches one cache block at a time;
 // - WarmSystemTables reads nothing where the gate says no, and none of its errors escapes: the first that is no
 //   format error, I/O or interrupt is logged (RunWarmUp -> ReportWarmUpErrors -> LogWarmUpError);
 // - a plan's deserialized open reads one range at a time under max_threads := 1;
@@ -32,6 +33,7 @@
 #include "backup/backup_files.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_opened.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -446,6 +448,65 @@ int main() {
 		state.delay_ms = 0;
 		std::remove(path.c_str());
 		std::remove(larger_path.c_str());
+	}
+
+	// Spec 097 task 6: a sweep under max_threads 1 fetches its wave's cache blocks one after another (the review of
+	// #733). A compressed sample in cache blocks of 256 KiB, so its pass takes a dozen: opened first and kept, the
+	// file's cache then cleared, opened again under the setting -- the reads are the sweep's own. It sweeps all the
+	// same.
+	{
+		Run(con, "SET external_file_cache_remote_max_block_size = 262144");
+		ClearCache(con);
+		const std::string json = TAGGED + DIR + "json/json_full.bak";
+		{
+			SerialSideBySide scope(true);  // no warm-up, no automatic sweep: the pass left unswept
+			OpenBackupCatalog(context, {json});
+		}
+		ClearCache(con);
+		Run(con, "SET mssql_backup_sweep = true");
+		auto sweep_reads = [&](bool serial) {
+			std::unique_ptr<OpenedCatalog> opened;
+			state.delay_ms = 30;
+			state.Reset();
+			{
+				SerialSideBySide scope(serial);
+				opened = OpenBackupCatalog(context, {json});
+			}
+			state.delay_ms = 0;
+			bool any = false;
+			bool all = true;
+			const PageIndex &index = opened->pages->index;
+			for (size_t i = 0; i < index.PassCount(); i++) {
+				if (index.Pass(i).Searched() && index.Pass(i).by_block) {
+					any = true;
+					all = all && index.Pass(i).search->Swept();
+				}
+			}
+			return any && all;
+		};
+		const bool swept = sweep_reads(true);
+		Check(swept && state.most == 1 && state.reads > 2, "a sweep under max_threads 1: its passes swept, " +
+															   std::to_string(state.most.load()) + " read at once (" +
+															   std::to_string(state.reads.load()) + " reads)");
+		// The control: the same file under another key (the fake file system strips the "./"), kept unswept, then swept
+		// by threads 4 -- its pieces side by side.
+		const std::string control = TAGGED + "./" + DIR + "json/json_full.bak";
+		Run(con, "SET mssql_backup_sweep = false");
+		{
+			SerialSideBySide scope(true);
+			OpenBackupCatalog(context, {control});
+		}
+		ClearCache(con);
+		Run(con, "SET mssql_backup_sweep = true");
+		state.delay_ms = 30;
+		state.Reset();
+		OpenBackupCatalog(context, {control});
+		state.delay_ms = 0;
+		Check(state.most > 1, "the control, by threads 4: " + std::to_string(state.most.load()) + " at once (" +
+								  std::to_string(state.reads.load()) + " reads)");
+		Run(con, "SET mssql_backup_sweep = false");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
+		ClearCache(con);
 	}
 
 	// The model warms the partitioning tables where sysclsobjs lists a partition scheme (the second review of #725),

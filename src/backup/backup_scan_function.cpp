@@ -897,6 +897,10 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
+	// One read at a time under max_threads := 1, as the bind's open (the review of #725): restore mode's whole model --
+	// its warm-ups, an automatic sweep among them (spec 097 task 6) -- and its tail, D11's tail and pages (the review
+	// of #736's rebase).
+	SerialSideBySide serial(data.max_threads == 1);
 	// Spec 090 restore mode, at init as D11's status: a DESCRIBE or an EXPLAIN reads no tail.
 	data.recovered = nullptr;
 	std::string not_recovered;

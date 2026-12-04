@@ -439,7 +439,13 @@ void ForEachRowsetRow(const PageStore &store, const SysAllocUnit &unit, const Ro
 //! 100 ms). Only where that pays (WarmUpsPay: side by side, and a cache keeping the reads); else nothing is read. A
 //! null unit is skipped. Nothing fails here: every range read here the reads that follow read again (a wrong id's
 //! aside, which none needs), and an error is theirs to raise.
-void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units);
+//! Spec 097 task 6: between the rounds, the extents the chains list asked of the index (SweepWhenWanted): where they
+//! and what was read cover half a searched pass's cache blocks -- a catalog that grew with its data, spread over the
+//! file --, the pass is swept instead, and the second round not read. `max_extents`: of each unit, the extents warmed
+//! (WARM_EXTENTS: ForEachDataPage's window; a table read along its leaf chain wants them all).
+static constexpr size_t WARM_EXTENTS = 32;
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units,
+			   size_t max_extents = WARM_EXTENTS);
 //! WarmUnits of the system base tables `names`: a name the database has no table of skipped, and one the bootstrap
 //! warmed already by its object id (once an opened backup; the model that calls this is built every statement).
 void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names);
