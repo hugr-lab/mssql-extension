@@ -105,6 +105,31 @@ void TestTrustServerCertificate() {
 				  BASE + ";Encrypt=Strict;HostNameInCertificate=sql.example.com", false)
 				  .empty(),
 		  "Encrypt=Strict with TrustServerCertificate=no, or with HostNameInCertificate, is taken");
+	// Spec 098 D6: TlsKeyExchange, beside the Encrypt it is given with.
+	Check(Parse(BASE + ";Encrypt=Strict;TlsKeyExchange=pq")->tls_key_exchange == "pq" &&
+			  Parse(BASE + ";Encrypt=Strict;TlsKeyExchange=pq")->GetTlsOptions().require_tls13 &&
+			  Parse(BASE + ";Encrypt=Strict;TlsKeyExchange=pq")->GetTlsOptions().required_groups ==
+				  tds::PQ_KEY_EXCHANGE_GROUPS,
+		  "TlsKeyExchange=pq with Encrypt=Strict: TLS 1.3 at least and the ML-KEM groups required");
+	Check(!Parse(BASE)->GetTlsOptions().require_tls13 && Parse(BASE)->GetTlsOptions().groups.empty() &&
+			  !Parse(BASE + ";TlsKeyExchange=any")->GetTlsOptions().require_tls13,
+		  "unset and 'any' leave the TLS options as they were");
+	Check(Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().groups == "x25519:secp384r1" &&
+			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups.empty(),
+		  "a group list is offered as given, with Encrypt=true too, and requires nothing");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=pq", false)
+					  .find("needs Encrypt=Strict") != std::string::npos &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=true;TlsKeyExchange=pq", false)
+					  .find("needs Encrypt=Strict") != std::string::npos,
+		  "TlsKeyExchange=pq without Encrypt=Strict is refused when parsed");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=false;TlsKeyExchange=pq", false)
+					  .find("needs TLS") != std::string::npos &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519;Encrypt=no", false)
+					  .find("needs TLS") != std::string::npos,
+		  "any TlsKeyExchange with Encrypt=false is refused, in either order");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519,secp384r1", false)
+				  .find("must be 'any', 'pq' or a colon-separated list") != std::string::npos,
+		  "a value that is no word and no group list is refused");
 }
 
 void TestPort() {

@@ -44,6 +44,7 @@ int main() {
 #include <thread>
 #include <vector>
 
+#include "tds/tds_encryption.hpp"
 #include "tds/tds_packet.hpp"
 #include "tds/tds_socket.hpp"
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
@@ -462,8 +463,9 @@ struct ServerIdentity {
 	EVP_PKEY *key = nullptr;
 	X509 *cert = nullptr;
 
-	ServerIdentity() {
-		key = EVP_EC_gen("P-256");
+	//! `rsa`: an RSA key, for the TLS 1.2 suites an EC certificate cannot serve (RSA key transport, DHE-RSA).
+	explicit ServerIdentity(bool rsa = false) {
+		key = rsa ? EVP_RSA_gen(2048) : EVP_EC_gen("P-256");
 		cert = X509_new();
 		X509_set_version(cert, 2);
 		ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
@@ -855,7 +857,22 @@ int SelectAlpn(SSL *, const unsigned char **out, unsigned char *outlen, const un
 	return SSL_TLSEXT_ERR_OK;
 }
 
+//! What a strict test server allows, for the key exchange policy's cases (spec 098 D6). Zero / null = OpenSSL's.
+struct StrictSetup {
+	int max_version = 0;
+	const char *groups = nullptr;
+	const char *ciphers = nullptr;	// TLS 1.2 cipher list
+};
+
+void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSetup setup,
+					 StrictSeen &seen);
+
 void ServeStrict(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSeen &seen) {
+	ServeStrictWith(fd, identity, fault, std::move(select), StrictSetup(), seen);
+}
+
+void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSetup setup,
+					 StrictSeen &seen) {
 	uint8_t first = 0;
 	if (::recv(fd, &first, 1, MSG_PEEK) == 1) {
 		seen.first_byte = first;
@@ -875,6 +892,16 @@ void ServeStrict(int fd, const ServerIdentity &identity, StrictFault fault, std:
 	SSL_CTX_use_certificate(ctx, identity.cert);
 	SSL_CTX_use_PrivateKey(ctx, identity.key);
 	SSL_CTX_set_num_tickets(ctx, 0);
+	if (setup.max_version) {
+		SSL_CTX_set_max_proto_version(ctx, setup.max_version);
+	}
+	if (setup.groups) {
+		SSL_CTX_set1_groups_list(ctx, setup.groups);
+	}
+	if (setup.ciphers) {
+		SSL_CTX_set_cipher_list(ctx, setup.ciphers);
+		SSL_CTX_set_dh_auto(ctx, 1);  // finite-field DHE needs parameters
+	}
 	StrictAlpn alpn{std::move(select), &seen};
 	SSL_CTX_set_alpn_select_cb(ctx, SelectAlpn, &alpn);
 	SSL *ssl = SSL_new(ctx);
@@ -1041,6 +1068,168 @@ void TestStrictTls(const ServerIdentity &identity) {
 			!enabled && error.find("TLS handshake failed: ") == 0 && error.find("Encrypt=Strict") == std::string::npos,
 			"TDS 7.x framing keeps its wording for a silent server (" + error + ")");
 	}
+}
+
+//! Spec 098 D6: TlsKeyExchange. The policy is three plain values on TlsOptions (a minimum of TLS 1.3, the groups
+//! offered, the groups the negotiated one must be among); each case names which of them stops the handshake.
+void TestKeyExchangePolicy() {
+	std::cout << "TlsKeyExchange (TlsOptions::require_tls13 / groups / required_groups)" << std::endl;
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+	const char *const pq_groups = duckdb::tds::PQ_KEY_EXCHANGE_GROUPS;
+	TlsOptions pq;
+	pq.verify_certificate = false;
+	pq.alpn = TDS_8_ALPN;
+	pq.require_tls13 = true;
+	pq.groups = pq_groups;
+	pq.required_groups = pq_groups;
+
+	struct Run {
+		bool enabled;
+		std::string error, group, version;
+		StrictSeen seen;
+	};
+	// The TLS 1.2 suites with no named group need an RSA certificate; every case uses it.
+	const ServerIdentity rsa_identity(true);
+	auto run = [&rsa_identity](const TlsOptions &options, StrictSetup setup) {
+		Run result;
+		Pair pair;
+		std::thread server(ServeStrictWith, pair.peer, std::cref(rsa_identity), StrictFault::None,
+						   std::string("tds/8.0"), setup, std::ref(result.seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		result.enabled = pair.socket.EnableTls(packet_id, 5000, "", options, TlsFraming::Direct);
+		result.error = pair.socket.GetLastError();
+		result.group = pair.socket.GetTlsKeyExchangeGroup();
+		result.version = pair.socket.GetTlsVersion();
+		if (result.enabled) {
+			// What a login would be: it must reach the server only on a connection the policy allowed.
+			const Bytes login = Pattern(64, 3);
+			pair.socket.Send(login);
+			uint8_t buffer[128];
+			pair.socket.Receive(buffer, sizeof(buffer), 2000);
+		}
+		pair.socket.Close();
+		server.join();
+		return result;
+	};
+
+	{
+		const Run r = run(pq, StrictSetup());
+		Check(r.enabled && r.version == "TLSv1.3" && r.group == "X25519MLKEM768",
+			  "pq against a server with ML-KEM: connected on " + r.version + ", " + r.group + " (" + r.error + ")");
+		Check(!r.seen.application.empty(), "and the client's bytes arrive");
+	}
+	{
+		StrictSetup classical;
+		classical.groups = "x25519:secp256r1:secp384r1";
+		const Run r = run(pq, classical);
+		Check(!r.enabled && r.seen.application.empty() && !r.seen.handshake_done,
+			  "pq against a TLS 1.3 server with classical groups only: no handshake, nothing sent after it");
+		Check(r.error.find("TlsKeyExchange=pq") != std::string::npos &&
+				  r.error.find("no post-quantum key exchange") != std::string::npos &&
+				  r.error.find("ML-KEM") != std::string::npos,
+			  "and the error names the option and the server's lack (" + r.error + ")");
+	}
+	// A TLS 1.2 key exchange names no group, so a group list does not bind it (review 2806-1; measured with
+	// OpenSSL 3.5.10's s_client and s_server: a client offering only the ML-KEM groups completed a TLS 1.2
+	// handshake on DHE-RSA). Hence the minimum of TLS 1.3, which is what stops these two servers.
+	StrictSetup dhe;
+	dhe.max_version = TLS1_2_VERSION;
+	dhe.ciphers = "DHE-RSA-AES256-GCM-SHA384";
+	StrictSetup rsa;
+	rsa.max_version = TLS1_2_VERSION;
+	rsa.ciphers = "AES256-GCM-SHA384";
+	for (const auto &old_server : {dhe, rsa}) {
+		const std::string what = std::string("a TLS 1.2 server offering only ") + old_server.ciphers;
+		const Run r = run(pq, old_server);
+		Check(!r.enabled && r.seen.application.empty() && !r.seen.handshake_done,
+			  "pq against " + what + ": refused by the minimum of TLS 1.3 (" + r.error + ")");
+
+		// The hole itself: with only the ML-KEM groups offered and neither the minimum nor the check, the
+		// connection is made, on TLS 1.2 and a key exchange that is not post-quantum at all.
+		TlsOptions groups_only = pq;
+		groups_only.require_tls13 = false;
+		groups_only.required_groups.clear();
+		const Run hole = run(groups_only, old_server);
+		Check(hole.enabled && hole.version == "TLSv1.2" && hole.group.find("MLKEM") == std::string::npos,
+			  "the hole: offering only the ML-KEM groups, " + what + " still connects, on " + hole.version +
+				  " with group '" + hole.group + "' (" + hole.error + ")");
+
+		// The check on the negotiated group, alone, on a handshake that DOES complete without a group the policy
+		// allows: the client offers its defaults, nothing raises the minimum, and only required_groups stands
+		// between the completed TLS 1.2 handshake and the login.
+		TlsOptions check_only;
+		check_only.verify_certificate = false;
+		check_only.alpn = TDS_8_ALPN;
+		check_only.required_groups = pq_groups;
+		const Run checked = run(check_only, old_server);
+		Check(!checked.enabled && checked.seen.application.empty(),
+			  "the check on the negotiated group refuses a completed handshake with " + what +
+				  ", before anything is sent");
+		Check(checked.seen.handshake_done, "(the TLS handshake itself had completed: the check is what refused)");
+		Check(checked.error.find("TlsKeyExchange=pq") != std::string::npos &&
+				  checked.error.find("TLSv1.2") != std::string::npos &&
+				  checked.error.find("key exchange used") != std::string::npos,
+			  "naming what was negotiated (" + checked.error + ")");
+	}
+	{
+		// SQL Server 2025 answers a hello that shares no group with it by closing, with no alert (measured). The
+		// error must then be the policy's, not the one a close means without a policy (an old server, no
+		// certificate), and must say how to tell them apart.
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(rsa_identity), StrictFault::CloseOnHello, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", pq, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && error.find("TLS handshake failed under TlsKeyExchange=pq") == 0 &&
+				  error.find("no post-quantum key exchange") != std::string::npos &&
+				  error.find("also fails without TlsKeyExchange") != std::string::npos,
+			  "pq against a server that closes on the hello: the policy's wording, and the way to rule it out (" +
+				  error + ")");
+	}
+	{
+		// The same check under TLS 1.3: a classical group negotiated where the policy wants a post-quantum one.
+		TlsOptions classical_offer;
+		classical_offer.verify_certificate = false;
+		classical_offer.alpn = TDS_8_ALPN;
+		classical_offer.groups = "x25519";
+		classical_offer.required_groups = pq_groups;
+		const Run r = run(classical_offer, StrictSetup());
+		Check(!r.enabled && r.seen.application.empty() && r.error.find("'x25519'") != std::string::npos &&
+				  r.error.find("TLSv1.3") != std::string::npos,
+			  "a TLS 1.3 handshake on x25519 is refused by the check (" + r.error + ")");
+	}
+	{
+		// A group list of the user's: offered as given, nothing raised, nothing checked.
+		TlsOptions listed;
+		listed.verify_certificate = false;
+		listed.alpn = TDS_8_ALPN;
+		listed.groups = "secp384r1";
+		const Run r = run(listed, StrictSetup());
+		Check(r.enabled && r.group == "secp384r1", "a group list is offered as given: connected on " + r.group);
+
+		StrictSetup other;
+		other.groups = "x25519";
+		const Run none = run(listed, other);
+		Check(!none.enabled && none.error.find("TlsKeyExchange=secp384r1") != std::string::npos,
+			  "and a server sharing none of them fails under the option's name (" + none.error + ")");
+
+		listed.groups = "not-a-group";
+		Pair pair;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 1000, "", listed, TlsFraming::Direct);
+		Check(!enabled &&
+				  pair.socket.GetLastError().find("were not accepted by this build's OpenSSL") != std::string::npos,
+			  "a name OpenSSL does not know fails before anything is dialled (" + pair.socket.GetLastError() + ")");
+	}
+#else
+	std::cout << "  (skipped: this OpenSSL has no ML-KEM; the pinned one is 3.5 or later)" << std::endl;
+#endif
 }
 
 void TestTheRest(const ServerIdentity &identity) {
@@ -1423,6 +1612,7 @@ int main() {
 	TestFraming();
 	TestEnableTls(identity);
 	TestStrictTls(identity);
+	TestKeyExchangePolicy();
 	TestTheRest(identity);
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
 	TestTransport();

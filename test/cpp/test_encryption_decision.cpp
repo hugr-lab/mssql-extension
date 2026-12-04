@@ -99,6 +99,42 @@ void TestAcknowledgedVersion() {
 	Check(AcknowledgedVersionError(0x0000000F).find("0x0000000F") != std::string::npos, "padded to eight digits");
 }
 
+void TestKeyExchangePolicy() {
+	std::cout << "TlsKeyExchange: what is taken beside which Encrypt, and what it becomes" << std::endl;
+	Check(ValidateKeyExchangePolicy("", EncryptMode::Off).empty() &&
+			  ValidateKeyExchangePolicy("any", EncryptMode::Mandatory).empty() &&
+			  ValidateKeyExchangePolicy(" Any ", EncryptMode::Strict).empty(),
+		  "unset and 'any' are taken with every mode");
+	Check(ValidateKeyExchangePolicy("pq", EncryptMode::Strict).empty() &&
+			  ValidateKeyExchangePolicy("PQ", EncryptMode::Strict).empty(),
+		  "pq is taken with Encrypt=Strict");
+	Check(ValidateKeyExchangePolicy("pq", EncryptMode::Mandatory).find("needs Encrypt=Strict") != std::string::npos,
+		  "pq with Encrypt=true is refused: TDS 7.4 is TLS 1.2");
+	Check(ValidateKeyExchangePolicy("pq", EncryptMode::Off).find("needs TLS") != std::string::npos &&
+			  ValidateKeyExchangePolicy("x25519", EncryptMode::Off).find("needs TLS") != std::string::npos,
+		  "any policy with Encrypt=false is refused: there is no key exchange");
+	Check(ValidateKeyExchangePolicy("x25519:secp384r1", EncryptMode::Mandatory).empty() &&
+			  ValidateKeyExchangePolicy("X25519MLKEM768", EncryptMode::Strict).empty(),
+		  "a group list is taken with either TLS mode");
+	Check(!ValidateKeyExchangePolicy("x25519;Password=p", EncryptMode::Mandatory).empty() &&
+			  !ValidateKeyExchangePolicy("x25519,secp384r1", EncryptMode::Mandatory).empty() &&
+			  !ValidateKeyExchangePolicy("?x25519", EncryptMode::Mandatory).empty(),
+		  "anything but names and colons is refused");
+
+	TlsOptions none;
+	ApplyKeyExchangePolicy("any", none);
+	Check(!none.require_tls13 && none.groups.empty() && none.required_groups.empty(), "'any' changes nothing");
+	TlsOptions pq;
+	ApplyKeyExchangePolicy("pq", pq);
+	Check(pq.require_tls13 && pq.groups == PQ_KEY_EXCHANGE_GROUPS && pq.required_groups == PQ_KEY_EXCHANGE_GROUPS,
+		  "pq is three things: TLS 1.3 at least, only the ML-KEM groups offered, the negotiated one checked");
+	Check(std::string(PQ_KEY_EXCHANGE_GROUPS).find("X25519MLKEM768") == 0, "X25519MLKEM768 leads the list");
+	TlsOptions listed;
+	ApplyKeyExchangePolicy(" X25519 : SecP384r1MLKEM1024 ", listed);
+	Check(!listed.require_tls13 && listed.groups == "X25519:SecP384r1MLKEM1024" && listed.required_groups.empty(),
+		  "a group list is offered as given and is no policy: no minimum raised, nothing checked");
+}
+
 void TestPreloginBytes() {
 	std::cout << "BuildPrelogin, byte for byte as before the merge" << std::endl;
 	PreloginRequest fedauth;
@@ -122,6 +158,7 @@ void TestPreloginBytes() {
 int main() {
 	TestDecision();
 	TestAcknowledgedVersion();
+	TestKeyExchangePolicy();
 	TestPreloginBytes();
 	if (failures) {
 		std::cout << failures << " check(s) failed" << std::endl;

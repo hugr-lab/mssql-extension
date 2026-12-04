@@ -17,6 +17,7 @@
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -100,6 +101,9 @@ struct TlsImplContext {
 
 	// Spec 098: the ALPN protocol offered ("" for none).
 	std::string alpn;
+
+	// Spec 098 D6: the groups the negotiated key exchange must be one of, colon-separated ("" for any).
+	std::string required_groups;
 
 	// Spec 098: set while Handshake runs on the socket itself (no callbacks: TDS 8.0's framing). The socket
 	// is a blocking one, so the BIO's read waits for it to be readable up to this deadline first; without
@@ -335,6 +339,32 @@ static const char *NegotiatedGroupName(SSL *ssl) {
 #endif
 }
 
+// Whether `group` is one of the colon-separated names in `list`, ignoring case (spec 098 D6).
+static bool GroupIsOneOf(const std::string &group, const std::string &list) {
+	if (group.empty()) {
+		return false;
+	}
+	size_t start = 0;
+	while (start <= list.size()) {
+		size_t end = list.find(':', start);
+		if (end == std::string::npos) {
+			end = list.size();
+		}
+		if (end - start == group.size()) {
+			bool same = true;
+			for (size_t i = 0; i < group.size() && same; i++) {
+				same = std::tolower(static_cast<unsigned char>(group[i])) ==
+					   std::tolower(static_cast<unsigned char>(list[start + i]));
+			}
+			if (same) {
+				return true;
+			}
+		}
+		start = end + 1;
+	}
+	return false;
+}
+
 // Helper to format OpenSSL error
 static std::string FormatOpenSSLError() {
 	unsigned long err = ERR_get_error();
@@ -481,8 +511,8 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 		return false;
 	}
 
-	// Set minimum TLS version (1.2 for SQL Server)
-	SSL_CTX_set_min_proto_version(ctx_->ssl_ctx, TLS1_2_VERSION);
+	// Set minimum TLS version (1.2 for SQL Server; 1.3 when the key exchange policy asks, spec 098 D6)
+	SSL_CTX_set_min_proto_version(ctx_->ssl_ctx, options.require_tls13 ? TLS1_3_VERSION : TLS1_2_VERSION);
 
 	// Spec 074 D2: TrustServerCertificate=false verifies the chain against the
 	// platform store and (in WrapSocket) the name; =true accepts any certificate.
@@ -500,6 +530,19 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 	if (!ctx_->ssl) {
 		ctx_->last_error_code = 1;	// INIT_FAILED
 		ctx_->last_error = "SSL_new failed: " + FormatOpenSSLError();
+		MSSQL_TLS_DEBUG_LOG(1, "Initialize: FAILED - %s", ctx_->last_error.c_str());
+		return false;
+	}
+
+	// Spec 098 D6: the key exchange groups to offer. A name this OpenSSL does not know fails here, before
+	// anything is dialled -- which is also what a build against an OpenSSL without ML-KEM (below 3.5) answers
+	// to TlsKeyExchange=pq.
+	ctx_->required_groups = options.required_groups;
+	if (!options.groups.empty() && SSL_set1_groups_list(ctx_->ssl, options.groups.c_str()) != 1) {
+		ctx_->last_error_code = 1;	// INIT_FAILED
+		ctx_->last_error =
+			"the key exchange groups '" + options.groups +
+			"' were not accepted by this build's OpenSSL (" OPENSSL_VERSION_TEXT "): " + FormatOpenSSLError();
 		MSSQL_TLS_DEBUG_LOG(1, "Initialize: FAILED - %s", ctx_->last_error.c_str());
 		return false;
 	}
@@ -722,6 +765,22 @@ bool TlsImpl::Handshake(int timeout_ms) {
 		}
 		MSSQL_TLS_DEBUG_LOG(1, "Handshake: ALPN offered '%s', server selected '%s'", ctx_->alpn.c_str(),
 							chosen.empty() ? "(none)" : chosen.c_str());
+	}
+
+	// Spec 098 D6: the key exchange policy, checked HERE so the handshake is not reported complete -- and no
+	// LOGIN7 can follow -- on a key exchange the policy does not allow. Offering only the allowed groups
+	// already makes a TLS 1.3 server without them fail the handshake; this is the rule itself, for anything
+	// that got through (and no named group at all fails it).
+	if (!ctx_->required_groups.empty()) {
+		const char *negotiated = NegotiatedGroupName(ctx_->ssl);
+		if (!GroupIsOneOf(negotiated ? negotiated : "", ctx_->required_groups)) {
+			ctx_->last_error_code = 14;	 // KEY_EXCHANGE_REFUSED
+			ctx_->last_error = std::string("the handshake's key exchange used ") +
+							   (negotiated && *negotiated ? std::string("'") + negotiated + "'" : "no named group") +
+							   " (" + SSL_get_version(ctx_->ssl) + "), which is not one of " + ctx_->required_groups;
+			MSSQL_TLS_DEBUG_LOG(1, "Handshake: FAILED - %s", ctx_->last_error.c_str());
+			return false;
+		}
 	}
 
 	ctx_->handshake_complete = true;

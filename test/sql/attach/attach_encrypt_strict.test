@@ -113,6 +113,64 @@ CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u
 ----
 Encrypt=Optional is not supported
 
+# Spec 098 D6: TlsKeyExchange. `pq` is a post-quantum key exchange or no connection, and needs Encrypt=Strict
+# (TDS 7.4 is TLS 1.2, which has no such group); refused before anything is dialled otherwise.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;TlsKeyExchange=pq' AS strict_k1 (TYPE mssql);
+----
+MSSQL connection validation failed
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strict&tlskeyexchange=pq' AS strict_k2 (TYPE mssql);
+----
+MSSQL connection validation failed
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;TrustServerCertificate=yes;TlsKeyExchange=x25519:secp384r1' AS strict_k3 (TYPE mssql);
+----
+MSSQL connection validation failed
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;TlsKeyExchange=pq' AS strict_k4 (TYPE mssql);
+----
+TlsKeyExchange=pq needs Encrypt=Strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=true&tlskeyexchange=pq' AS strict_k5 (TYPE mssql);
+----
+TlsKeyExchange=pq needs Encrypt=Strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=false;TlsKeyExchange=x25519' AS strict_k6 (TYPE mssql);
+----
+TlsKeyExchange needs TLS
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;TlsKeyExchange=best' AS strict_k7 (TYPE mssql);
+----
+MSSQL connection validation failed
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;TlsKeyExchange=x25519,secp384r1' AS strict_k8 (TYPE mssql);
+----
+TlsKeyExchange must be 'any', 'pq' or a colon-separated list
+
+statement ok
+CREATE SECRET strict_kx (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', tls_key_exchange 'pq');
+
+statement ok
+DROP SECRET strict_kx;
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', tls_key_exchange 'pq');
+----
+TlsKeyExchange=pq needs Encrypt=Strict
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt false, tls_key_exchange 'x25519');
+----
+TlsKeyExchange needs TLS
+
 query I
 SELECT COUNT(*) FROM duckdb_databases() WHERE database_name LIKE 'strict_%';
 ----

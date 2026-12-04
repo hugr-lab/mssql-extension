@@ -40,7 +40,9 @@ enum class TlsErrorCode {
 	// Encrypt=Strict each has a known cause (TdsSocket::EnableTls words them).
 	NO_ANSWER,			   // the deadline passed with nothing read
 	CLOSED_BEFORE_ANSWER,  // the peer closed with nothing read
-	ALPN_MISMATCH		   // the server selected an ALPN protocol that was not offered
+	ALPN_MISMATCH,		   // the server selected an ALPN protocol that was not offered
+	// Spec 098 D6: the handshake completed on a key exchange TlsOptions::required_groups does not allow.
+	KEY_EXCHANGE_REFUSED
 };
 
 // Convert TLS error code to string

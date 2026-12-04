@@ -23,6 +23,8 @@ constexpr const char *MSSQL_SECRET_USE_ENCRYPT = "use_encrypt";	 // Optional, de
 // Spec 098 D1: 'false' / 'true' / 'strict'. Beside use_encrypt, which stays; given, it decides.
 constexpr const char *MSSQL_SECRET_ENCRYPT = "encrypt";
 constexpr const char *MSSQL_SECRET_TRUST_SERVER_CERTIFICATE = "trust_server_certificate";  // Optional, spec 074
+// Spec 098 D6: 'any' / 'pq' / a key exchange group list.
+constexpr const char *MSSQL_SECRET_TLS_KEY_EXCHANGE = "tls_key_exchange";
 constexpr const char *MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE = "host_name_in_certificate";  // Optional, spec 074
 constexpr const char *MSSQL_SECRET_CATALOG = "catalog";									   // Optional, defaults to true
 constexpr const char *MSSQL_SECRET_AZURE_SECRET = "azure_secret";		 // Optional, for Azure AD auth

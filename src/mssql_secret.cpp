@@ -226,6 +226,23 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 	result->TrySetValue(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE, input);
 	result->TrySetValue(MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE, input);
 
+	// Spec 098 D6: the key exchange policy, refused here against the secret's own Encrypt so that a secret
+	// that could never connect is not created (`pq` needs encrypt 'strict').
+	auto key_exchange_it = input.options.find(MSSQL_SECRET_TLS_KEY_EXCHANGE);
+	if (key_exchange_it != input.options.end() && !key_exchange_it->second.IsNull()) {
+		tds::EncryptMode secret_mode = tds::EncryptMode::Mandatory;
+		if (encrypt_it != input.options.end()) {
+			MSSQLParseEncryptMode(encrypt_it->second.ToString(), secret_mode);	// checked above
+		} else if (use_ssl_it != input.options.end() && !use_ssl_it->second.GetValue<bool>()) {
+			secret_mode = tds::EncryptMode::Off;
+		}
+		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange_it->second.ToString(), secret_mode);
+		if (!policy_error.empty()) {
+			throw InvalidInputException("MSSQL Error: %s", policy_error);
+		}
+		result->TrySetValue(MSSQL_SECRET_TLS_KEY_EXCHANGE, input);
+	}
+
 	// Handle optional catalog parameter (defaults to true if not provided)
 	// When false, catalog integration is disabled (raw query mode only)
 	auto catalog_it = input.options.find(MSSQL_SECRET_CATALOG);
@@ -290,6 +307,7 @@ void RegisterMSSQLSecretType(ExtensionLoader &loader) {
 	create_func.named_parameters[MSSQL_SECRET_ENCRYPT] = LogicalType::VARCHAR;					 // Optional, spec 098
 	create_func.named_parameters[MSSQL_SECRET_TRUST_SERVER_CERTIFICATE] = LogicalType::BOOLEAN;	 // Optional, spec 074
 	create_func.named_parameters[MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE] = LogicalType::VARCHAR;	 // Optional, spec 074
+	create_func.named_parameters[MSSQL_SECRET_TLS_KEY_EXCHANGE] = LogicalType::VARCHAR;			 // Optional, spec 098
 	create_func.named_parameters[MSSQL_SECRET_CATALOG] = LogicalType::BOOLEAN;		 // Optional, defaults to true
 	create_func.named_parameters[MSSQL_SECRET_AZURE_SECRET] = LogicalType::VARCHAR;	 // Optional, for Azure AD auth
 	create_func.named_parameters[MSSQL_SECRET_AZURE_TENANT_ID] =

@@ -233,6 +233,11 @@ static void ReadSecretEndpoint(const KeyValueSecret &kv_secret, MSSQLConnectionI
 		throw InvalidInputException("MSSQL Error: %s", MSSQLStrictWithTrustError());
 	}
 	SecretString(kv_secret, "host_name_in_certificate", result.host_name_in_certificate);
+	SecretString(kv_secret, "tls_key_exchange", result.tls_key_exchange);
+	const string policy_error = tds::ValidateKeyExchangePolicy(result.tls_key_exchange, result.encrypt);
+	if (!policy_error.empty()) {
+		throw InvalidInputException("MSSQL Error: %s", policy_error);
+	}
 	// When false, catalog integration is disabled (raw query mode only)
 	SecretBool(kv_secret, "catalog", result.catalog_enabled);
 }
@@ -623,6 +628,19 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 		}
 	}
 
+	// Spec 098 D6: TlsKeyExchange against the mode it is given beside (Encrypt absent = mandatory).
+	auto key_exchange = params.find("tlskeyexchange");
+	if (key_exchange != params.end()) {
+		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
+		if (encrypt != params.end()) {
+			MSSQLParseEncryptMode(encrypt->second, mode);  // its words were checked just above
+		}
+		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange->second, mode);
+		if (!policy_error.empty()) {
+			return policy_error;
+		}
+	}
+
 	return "";	// Valid
 }
 
@@ -702,6 +720,7 @@ shared_ptr<MSSQLConnectionInfo> MSSQLConnectionInfo::FromConnectionString(const 
 	}
 	TakeFlag(params, "trustservercertificate", result->trust_server_certificate);
 	TakeParam(params, "hostnameincertificate", result->host_name_in_certificate);
+	TakeParam(params, "tlskeyexchange", result->tls_key_exchange);
 
 	// Parse optional Catalog parameter (defaults to true)
 	// When false, catalog integration is disabled (raw query mode only)

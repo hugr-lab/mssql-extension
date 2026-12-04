@@ -61,6 +61,8 @@ const char *TlsErrorCodeToString(TlsErrorCode code) {
 		return "Connection closed before the TLS handshake was answered";
 	case TlsErrorCode::ALPN_MISMATCH:
 		return "Server selected another ALPN protocol";
+	case TlsErrorCode::KEY_EXCHANGE_REFUSED:
+		return "Key exchange not allowed by the connection's policy";
 	default:
 		return "Unknown TLS error";
 	}

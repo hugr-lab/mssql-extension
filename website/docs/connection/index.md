@@ -91,6 +91,7 @@ CREATE SECRET secret_name (
 | `encrypt`     | VARCHAR | No       | `'false'`, `'true'` or `'strict'` (TDS 8.0, see [Strict encryption](#strict-encryption-tds-80)). The only way to ask for strict from a secret. Decides over `use_encrypt` when given; the two contradicting each other is refused at `CREATE SECRET` |
 | `trust_server_certificate` | BOOLEAN | No | Accept the server certificate without verifying it (default: false, verify) |
 | `host_name_in_certificate` | VARCHAR | No | Name the certificate must carry, when it differs from `host` |
+| `tls_key_exchange` | VARCHAR | No | `'any'` (default), `'pq'` (needs `encrypt 'strict'`) or a key exchange group list; see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog`     | BOOLEAN | No       | Enable catalog integration (default: true). Set to false for serverless/restricted databases that don't support catalog queries |
 | `schema_filter` | VARCHAR | No     | Regex pattern to filter visible schemas (case-insensitive partial match) |
 | `table_filter`  | VARCHAR | No     | Regex pattern to filter visible tables/views (case-insensitive partial match) |
@@ -170,6 +171,7 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 |---|---|---|
 | `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. |
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
+| `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): offered as given, for a network device that drops a large TLS hello; not a security policy. Refused with `Encrypt=false`. |
 | `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. |
 
 ```sql
@@ -256,6 +258,31 @@ The extension brings its own OpenSSL (3.5 or later) on every platform and offers
 - The Schannel settings on the **client** machine (`Enable-TlsEccCurve`) do nothing for this extension.
 - For a server that cannot do this (2017, 2019), the traffic can only be protected from outside TDS: a
   tunnel whose own key exchange is post-quantum, or an upgrade.
+
+**Requiring it.** By default a connection uses the best key exchange the server has, which today is
+usually a classical one. `TlsKeyExchange=pq` turns that into a rule: the connection is made on a
+post-quantum key exchange or not at all.
+
+```sql
+ATTACH 'Server=sql.example.com,1433;Database=Sales;User Id=app;Password=...;Encrypt=Strict;TlsKeyExchange=pq' AS db (TYPE mssql);
+CREATE SECRET prod (TYPE mssql, host 'sql.example.com', port 1433, database 'Sales', user 'app', password '...',
+                    encrypt 'strict', tls_key_exchange 'pq');
+
+SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db');   -- TLSv1.3, X25519MLKEM768
+```
+
+- It offers only the hybrid and pure ML-KEM groups (`X25519MLKEM768`, `SecP256r1MLKEM768`,
+  `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024`), accepts nothing below TLS 1.3, and checks the group the
+  handshake agreed on before the login is sent. All three matter: offering only those groups does not by
+  itself stop a TLS 1.2 handshake, which can use a key exchange that names no group.
+- It needs `Encrypt=Strict` and is refused without it when the options are read, because SQL Server answers
+  `Encrypt=true` with TLS 1.2.
+- Against a server without such a group the handshake fails, before any credential is sent, with
+  `TLS handshake failed under TlsKeyExchange=pq: … The server agreed to no post-quantum key exchange`.
+- It covers the SQL session. The Azure AD token request is a separate HTTPS connection to Microsoft's
+  endpoint and is not subject to it.
+- A build of the extension against an OpenSSL older than 3.5 (not the released binaries) has no ML-KEM
+  and refuses `pq` with `were not accepted by this build's OpenSSL`.
 
 #### Where the trusted roots come from
 
