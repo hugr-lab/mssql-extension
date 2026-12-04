@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -171,6 +172,17 @@ bool IsSerialSideBySide();
 bool WarmUpsPay();
 typedef bool (*WarmUpGate)();
 void SetWarmUpGate(WarmUpGate gate);
+
+//! A warm-up raises none of its errors: the reads that follow read every range again and raise what matters there.
+//! One those reads would not meet again -- an internal error only the warm-up's path can raise (BoundFile::Binding's
+//! "read outside the statement" on a pool thread), a refused reservation -- would leave the warm-up doing nothing
+//! unseen, so its errors that are no format error are handed to the DuckDB layer (SetWarmUpErrorSink), on the calling
+//! thread, in turn until the sink logs one (it returns whether it did: an I/O error or an interrupt it does not, so a
+//! failed fetch does not hide the error after it). Nothing the sink throws escapes: a warm-up fails nothing. Unset (a
+//! DuckDB-free test, a fuzz harness): dropped. The second review of #725.
+typedef bool (*WarmUpErrorSink)(std::exception_ptr error);
+void SetWarmUpErrorSink(WarmUpErrorSink sink);
+void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors);
 
 }  // namespace backup
 }  // namespace mssql

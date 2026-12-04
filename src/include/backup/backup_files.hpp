@@ -52,13 +52,12 @@ public:
 	//! max_threads 1, DuckDB's threads 1: the header reads fetch them in turn) nor for a file whose reads nothing
 	//! keeps (KeepsReads: the review of #725). A failed fetch is the reads' to say.
 	void FetchEdges(const std::vector<size_t> &files) const;
-	//! Whether what these files read is kept for the reads that follow: a local file's by the OS's page cache (a
-	//! mounted share's too), a remote one's by DuckDB's external file cache -- on, and the file with a version to
-	//! validate it by.
+	//! Whether what these files read is kept for the reads that follow: every file's, as ByteSource::KeepsReads
+	//! decides (a local file's by the OS's page cache, a remote one's where DuckDB's external file cache serves it).
 	bool KeepsReads() const;
 
 private:
-	//! KeepsReads of file `file` of the source.
+	//! ByteSource::KeepsReads of file `file` of the source.
 	bool Kept(size_t file) const;
 
 	ClientContext &context_;
@@ -102,6 +101,9 @@ void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();
+//! SetWarmUpErrorSink's sink: a warm-up's error that is neither I/O (DuckDB's IO / HTTP) nor an interrupt, logged as
+//! a WARNING through the calling thread's statement files' context; whether it was (the second review of #725).
+bool LogWarmUpError(std::exception_ptr error);
 
 //! One file of an opened backup, as its long-lived objects read it: through the binding of its backup
 //! on the reading thread, else through `own` (a backup opened for one call keeps its statement's

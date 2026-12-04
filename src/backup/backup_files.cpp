@@ -2,11 +2,12 @@
 
 #include <algorithm>
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
-#include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -20,11 +21,7 @@ StatementFiles::StatementFiles(ClientContext &context, std::unique_ptr<ByteSourc
 }
 
 bool StatementFiles::Kept(size_t file) const {
-	// A local file's reads the OS's page cache keeps -- a mounted share's too, whose latency a warm-up hides; a remote
-	// one's DuckDB's external file cache, when on and the file has a version to validate it by (an ETag or a
-	// last-modified time: CachingFileHandle::CanUseCache).
-	return !source_->IsRemote(file) ||
-		   (ExternalFileCache::Get(context_).IsEnabled() && !source_->VersionTag(file).empty());
+	return source_->KeepsReads(context_, file);
 }
 
 bool StatementFiles::KeepsReads() const {
@@ -156,6 +153,33 @@ bool StatementWarmUpsPay() {
 			}
 		}
 	}
+	return true;
+}
+
+bool LogWarmUpError(std::exception_ptr error) {
+	const std::vector<const FileBinding *> bindings = BindFiles::Current();
+	if (!error || bindings.empty() || !bindings.back()->files) {
+		return false;
+	}
+	ErrorData data;
+	try {
+		std::rethrow_exception(error);
+	} catch (std::exception &e) {
+		data = ErrorData(e);
+	} catch (...) {
+		data = ErrorData(ExceptionType::UNKNOWN_TYPE, "an error that is no std::exception");
+	}
+	switch (data.Type()) {
+	case ExceptionType::IO:
+	case ExceptionType::HTTP:
+	case ExceptionType::INTERRUPT:
+		return false;  // the reads that follow fetch the range again, or stop
+	default:
+		break;
+	}
+	DUCKDB_LOG_WARNING(bindings.back()->files->Context(),
+					   "mssql backup: a warm-up gave up (its reads are left to the reads that follow): %s",
+					   data.RawMessage());
 	return true;
 }
 

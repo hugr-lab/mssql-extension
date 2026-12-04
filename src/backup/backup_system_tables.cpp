@@ -7,6 +7,7 @@
 #include <exception>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <set>
 
 namespace duckdb {
@@ -1078,19 +1079,26 @@ static bool WarmedWithBootstrap(int32_t object_id) {
 //! Each range a warm-up reads they read too -- but a wrong id's (WarmedWithBootstrap), which no read needs --, so an
 //! error that matters is raised there: a format error named by its table, an interrupt, an internal error, a failed
 //! fetch after the read's own retries. Raised here, a fetch that failed once would fail an open whose read of the
-//! range succeeds, or one that never reads it (the review of #725).
+//! range succeeds, or one that never reads it (the review of #725). Those that are no format error are reported
+//! (ReportWarmUpErrors: the DuckDB layer logs the first that is not I/O, which the reads may not meet again).
 static void RunWarmUp(std::vector<std::function<void()>> &jobs) {
+	std::mutex lock;
+	std::vector<std::exception_ptr> errors;
 	for (auto &job : jobs) {
 		std::function<void()> warm = std::move(job);
-		job = [warm]() {
+		job = [warm, &lock, &errors]() {
 			try {
 				warm();
+			} catch (FormatError &) {
+				// The table's own read names it.
 			} catch (...) {
-				// The reads that follow say it.
+				std::lock_guard<std::mutex> guard(lock);
+				errors.push_back(std::current_exception());
 			}
 		};
 	}
 	RunSideBySide(jobs);
+	ReportWarmUpErrors(errors);
 }
 
 void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units) {

@@ -1,0 +1,622 @@
+// Spec 097 task 5, the second review of #725: where the open's warm-ups and side-by-side reads run.
+//
+// Through a remote file system of the test's own -- s3://fake/<local path> over local files (s3:// makes DuckDB call
+// it remote, so its external file cache serves it), its version tag, last-modified time and freshness deadline set by
+// each case; s3://fake-untagged/ gives neither validator -- counting its reads and the most in flight at once:
+// - ByteSource::KeepsReads answers as DuckDB's CachingFileHandle decides (CanUseCache, private);
+// - StatementWarmUpsPay asks every binding in scope, a differential's full (`also`) too;
+// - FetchEdges fetches nothing one after another or for a file nothing keeps;
+// - a pass mapped by its headers is read one range at a time under max_threads 1 or DuckDB's threads 1, and through
+//   DuckDB's cache one request at a time (a range ends at its cache block);
+// - the model warms the partitioning tables where sysclsobjs lists a partition scheme, not where it lists none;
+// - WarmSystemTables reads nothing where the gate says no, and none of its errors escapes: the first that is no
+//   format error, I/O or interrupt is logged (RunWarmUp -> ReportWarmUpErrors -> LogWarmUpError);
+// - a plan's deserialized open reads one range at a time under max_threads := 1;
+// - LogWarmUpError logs what is neither I/O nor an interrupt.
+
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "backup/backup_bytes.hpp"
+#include "backup/backup_catalog_model.hpp"
+#include "backup/backup_files.hpp"
+#include "backup/backup_open_pass.hpp"
+#include "backup/backup_opened.hpp"
+#include "backup/backup_system_tables.hpp"
+#include "duckdb.hpp"
+#include "duckdb/common/local_file_system.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "mssql_extension.hpp"
+
+using namespace duckdb;
+using namespace duckdb::mssql::backup;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool ok, const std::string &what) {
+	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
+	if (!ok) {
+		failures++;
+	}
+}
+
+const std::string DIR = "test/data/backup/";
+const std::string TAGGED = "s3://fake/";
+const std::string UNTAGGED = "s3://fake-untagged/";
+
+//! What the fake remote file system answers, and what it counts.
+struct RemoteState {
+	std::atomic<bool> etag{true};
+	std::atomic<bool> mtime{false};
+	std::atomic<int> delay_ms{0};
+	//! 1: a read refused (not I/O); 2: an I/O error; 3: the bytes read corrupted (a format error after them).
+	std::atomic<int> fail{0};
+	std::atomic<int64_t> reads{0};
+	std::atomic<int> in_flight{0};
+	std::atomic<int> most{0};
+	std::mutex lock;
+	optional<timestamp_t> valid_until;
+
+	void Reset() {
+		reads = 0;
+		most = 0;
+	}
+	void SetValidUntil(optional<timestamp_t> until) {
+		std::lock_guard<std::mutex> guard(lock);
+		valid_until = until;
+	}
+};
+
+class FakeHandle : public FileHandle {
+public:
+	FakeHandle(FileSystem &fs, const string &path, FileOpenFlags flags, unique_ptr<FileHandle> local_p)
+		: FileHandle(fs, path, flags), local(std::move(local_p)) {}
+	void Close() override {
+		local->Close();
+	}
+	unique_ptr<FileHandle> local;
+};
+
+class FakeRemoteFS : public FileSystem {
+public:
+	explicit FakeRemoteFS(RemoteState &state) : state_(state) {}
+
+	bool CanHandleFile(const string &path) override {
+		return StringUtil::StartsWith(path, TAGGED) || StringUtil::StartsWith(path, UNTAGGED);
+	}
+	std::string GetName() const override {
+		return "FakeRemoteFS";
+	}
+	unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+									optional_ptr<FileOpener> opener = nullptr) override {
+		auto local = local_.OpenFile(Local(path), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS);
+		return make_uniq<FakeHandle>(*this, path, flags, std::move(local));
+	}
+	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override {
+		const int now = ++state_.in_flight;
+		int most = state_.most.load();
+		while (now > most && !state_.most.compare_exchange_weak(most, now)) {
+		}
+		if (state_.delay_ms > 0) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(state_.delay_ms.load()));
+		}
+		state_.reads++;
+		state_.in_flight--;
+		if (state_.fail == 1) {
+			throw InvalidInputException("fake remote: a refused read");
+		}
+		if (state_.fail == 2) {
+			throw IOException("fake remote: an I/O error");
+		}
+		handle.Cast<FakeHandle>().local->Read(buffer, static_cast<idx_t>(nr_bytes), location);
+		if (state_.fail == 3) {
+			std::memset(buffer, 0x5A, static_cast<size_t>(nr_bytes));
+		}
+	}
+	int64_t GetFileSize(FileHandle &handle) override {
+		return static_cast<int64_t>(handle.Cast<FakeHandle>().local->GetFileSize());
+	}
+	timestamp_t GetLastModifiedTime(FileHandle &handle) override {
+		return Tagged(handle) && state_.mtime ? Timestamp::FromEpochSeconds(1700000000) : timestamp_t(0);
+	}
+	string GetVersionTag(FileHandle &handle) override {
+		return Tagged(handle) && state_.etag ? "\"v1\"" : "";
+	}
+	optional<timestamp_t> GetCacheValidUntil(FileHandle &handle) override {
+		std::lock_guard<std::mutex> guard(state_.lock);
+		return Tagged(handle) ? state_.valid_until : optional<timestamp_t>();
+	}
+	bool FileExists(const string &filename, optional_ptr<FileOpener> opener = nullptr) override {
+		return local_.FileExists(Local(filename));
+	}
+	bool OnDiskFile(FileHandle &handle) override {
+		return false;
+	}
+	bool CanSeek() override {
+		return true;
+	}
+
+private:
+	static string Local(const string &path) {
+		return StringUtil::StartsWith(path, TAGGED) ? path.substr(TAGGED.size()) : path.substr(UNTAGGED.size());
+	}
+	static bool Tagged(FileHandle &handle) {
+		return StringUtil::StartsWith(handle.path, TAGGED);
+	}
+
+	RemoteState &state_;
+	LocalFileSystem local_;
+};
+
+void Run(Connection &con, const std::string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		std::cout << "  query failed: " << sql << ": " << result->GetError() << std::endl;
+		failures++;
+	}
+}
+
+//! DuckDB's external file cache emptied: SetEnabled(false) drops every block.
+void ClearCache(Connection &con) {
+	Run(con, "SET enable_external_file_cache = false");
+	Run(con, "SET enable_external_file_cache = true");
+}
+
+bool GateNo() {
+	return false;
+}
+bool ThrowingSink(std::exception_ptr) {
+	throw std::runtime_error("the log failed");
+}
+bool GateYes() {
+	return true;
+}
+
+// A pass of 64 KB groups of 8 KB units after a prefix, as test_backup_open_pass builds them.
+constexpr size_t PREFIX = 1000;
+
+std::vector<uint8_t> PassFile(size_t groups) {
+	std::vector<uint8_t> file(PREFIX, 0xEE);
+	file.push_back(0);
+	file.push_back(0);
+	for (size_t g = 0; g < groups; g++) {
+		for (uint32_t k = 0; k < 8; k++) {
+			std::vector<uint8_t> unit(8192, 0);
+			unit[0] = 1;
+			unit[1] = 1;
+			const uint32_t page = static_cast<uint32_t>(g) * 8 + k;
+			for (int i = 0; i < 4; i++) {
+				unit[32 + i] = (page >> (8 * i)) & 0xFF;
+			}
+			unit[36] = 1;
+			file.insert(file.end(), unit.begin(), unit.end());
+		}
+	}
+	file.insert(file.end(), 300, 0xEE);
+	return file;
+}
+
+BootstrapTables Bootstrap(const OpenedPages &pages) {
+	Page boot;
+	pages.store->ReadLive(1, 9, boot, "the test");
+	return ReadBootstrapTables(*pages.store, ReadBootPage(boot));
+}
+
+int64_t ScalarInt(Connection &con, const std::string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		std::cout << "  query failed: " << result->GetError() << std::endl;
+		return -1;
+	}
+	auto chunk = result->Fetch();
+	return chunk && chunk->size() == 1 ? chunk->GetValue(0, 0).GetValue<int64_t>() : -1;
+}
+
+}  // namespace
+
+int main() {
+	std::cout << "Where the open's warm-ups pay (spec 097 task 5, the second review of #725)" << std::endl;
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<MssqlExtension>();
+	RemoteState state;
+	FileSystem::GetFileSystem(*db.instance).RegisterSubSystem(make_uniq<FakeRemoteFS>(state));
+	Connection con(db);
+	auto &context = *con.context;
+	Run(con, "SET threads = 4");
+	const std::string local = DIR + "full.bak";
+	const std::string remote = TAGGED + local;
+
+	// ByteSource::KeepsReads, as CachingFileHandle::CanUseCache decides.
+	{
+		auto keeps = [&](const std::string &path) {
+			auto source = ByteSource::Open(context, {path});
+			return source->KeepsReads(context, 0);
+		};
+		Check(keeps(local), "a local file's reads are kept (the OS's page cache)");
+		Check(keeps(remote), "a remote file with an ETag: kept by the external file cache");
+		Check(!keeps(UNTAGGED + local), "a remote file with neither an ETag nor a last-modified time: not kept");
+		state.etag = false;
+		state.mtime = true;
+		Check(keeps(remote), "a last-modified time validates it as an ETag does");
+		state.mtime = false;
+		state.SetValidUntil(Timestamp::FromEpochMicroSeconds(
+			Timestamp::GetEpochMicroSeconds(Timestamp::GetCurrentTimestamp()) + Interval::MICROS_PER_HOUR));
+		Check(keeps(remote), "a freshness deadline ahead keeps a file with no validator");
+		state.etag = true;
+		state.SetValidUntil(Timestamp::FromEpochMicroSeconds(
+			Timestamp::GetEpochMicroSeconds(Timestamp::GetCurrentTimestamp()) - Interval::MICROS_PER_SEC));
+		Check(!keeps(remote), "a freshness deadline passed: not kept, its ETag or not (max-age, Expires)");
+		state.SetValidUntil(timestamp_t::ninfinity());
+		Check(!keeps(remote), "reuse prohibited (no-store, private, Vary): not kept");
+		state.SetValidUntil(optional<timestamp_t>());
+		Run(con, "SET enable_external_file_cache = false");
+		Check(!keeps(remote), "the external file cache off: a remote file's reads are not kept");
+		Check(keeps(local), "the external file cache off: a local file's still are");
+		Run(con, "SET enable_external_file_cache = true");
+		Run(con, "SET validate_external_file_cache = 'NO_VALIDATION'");
+		Check(keeps(UNTAGGED + local), "NO_VALIDATION: a file with no validator is served from the cache");
+		Run(con, "SET validate_external_file_cache = 'VALIDATE_ALL'");
+	}
+
+	// StatementWarmUpsPay asks every binding in scope, a differential's full (`also`) included.
+	{
+		StatementFiles kept(context, ByteSource::Open(context, {DIR + "full.bak"}));
+		StatementFiles unkept(context, ByteSource::Open(context, {UNTAGGED + DIR + "diff.bak"}));
+		FileBinding full;
+		full.backup = 1;
+		full.files = &kept;
+		full.file_of = {0};
+		FileBinding diff;
+		diff.backup = 2;
+		diff.files = &unkept;
+		diff.file_of = {0};
+		diff.also = &full;
+		{
+			BindFiles bind(full);
+			Check(StatementWarmUpsPay() && WarmUpsPay(), "a backup whose reads are kept: warm-ups pay");
+			SerialSideBySide serial(true);
+			Check(!WarmUpsPay(), "under max_threads 1 (SerialSideBySide): they do not");
+		}
+		{
+			BindFiles bind(diff);
+			Check(!StatementWarmUpsPay(), "a differential whose file nothing keeps: they do not");
+		}
+		FileBinding kept_diff;
+		kept_diff.backup = 3;
+		kept_diff.files = &kept;
+		kept_diff.file_of = {0};
+		FileBinding unkept_full;
+		unkept_full.backup = 4;
+		unkept_full.files = &unkept;
+		unkept_full.file_of = {0};
+		kept_diff.also = &unkept_full;
+		{
+			BindFiles bind(kept_diff);
+			Check(!StatementWarmUpsPay(), "a differential kept over a full nothing keeps (also): they do not");
+		}
+		{
+			BindFiles outer(unkept_full);
+			BindFiles inner(full);
+			Check(!StatementWarmUpsPay(), "an outer binding nothing keeps (a change listing's two backups): no");
+		}
+		Run(con, "SET threads = 1");
+		{
+			BindFiles bind(full);
+			Check(!StatementWarmUpsPay(), "DuckDB's threads 1: they do not");
+		}
+		Run(con, "SET threads = 4");
+		Check(!StatementWarmUpsPay(), "no files bound: they do not");
+	}
+
+	// FetchEdges: nothing one after another, nothing for a file nothing keeps.
+	{
+		ClearCache(con);
+		StatementFiles files(context, ByteSource::Open(context, {remote}));
+		state.Reset();
+		files.FetchEdges({0});
+		Check(state.reads > 0, "a kept remote file's head and tail fetched side by side (" +
+								   std::to_string(state.reads.load()) + " reads)");
+		ClearCache(con);
+		StatementFiles serial_files(context, ByteSource::Open(context, {remote}));
+		state.Reset();
+		{
+			SerialSideBySide serial(true);
+			serial_files.FetchEdges({0});
+		}
+		Check(state.reads == 0, "under max_threads 1: nothing fetched ahead (the header reads fetch them in turn)");
+		Run(con, "SET threads = 1");
+		ClearCache(con);
+		StatementFiles one_thread(context, ByteSource::Open(context, {remote}));
+		state.Reset();
+		one_thread.FetchEdges({0});
+		Check(state.reads == 0, "DuckDB's threads 1: nothing fetched ahead");
+		Run(con, "SET threads = 4");
+		ClearCache(con);
+		StatementFiles unkept(context, ByteSource::Open(context, {UNTAGGED + local}));
+		state.Reset();
+		unkept.FetchEdges({0});
+		Check(state.reads == 0, "a remote file nothing keeps: nothing fetched ahead (it would be fetched twice)");
+	}
+
+	// A pass mapped by its headers: one range at a time under max_threads 1 or DuckDB's threads 1.
+	{
+		const char *tmp = std::getenv("TMPDIR");
+		std::string dir = tmp ? tmp : "/tmp";
+		while (dir.size() > 1 && dir.back() == '/') {
+			dir.pop_back();
+		}
+		const std::string path = dir + "/mssql_backup_warm_gate_pass_" + std::to_string(getpid()) + ".bak";
+		const size_t groups = 12;
+		const auto bytes = PassFile(groups);
+		{
+			std::ofstream out(path, std::ios::binary);
+			out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+		}
+		const uint64_t length = 2 + groups * 65536;
+		Run(con, "SET enable_external_file_cache = false");	 // each range read through, none served from a block
+		auto source = ByteSource::Open(context, {TAGGED + path});
+		PassScanOptions one_group;
+		one_group.range_bytes = 65536;
+		state.delay_ms = 30;
+		state.Reset();
+		const auto side_by_side = BuildPassMapInRanges(context, *source, 0, PREFIX, length, 1, one_group);
+		Check(state.most > 1,
+			  "by default (threads 4) its ranges read side by side: " + std::to_string(state.most.load()) + " at once");
+		state.Reset();
+		PassMap serial;
+		{
+			SerialSideBySide scope(true);
+			serial = BuildPassMapInRanges(context, *source, 0, PREFIX, length, 1, one_group);
+		}
+		Check(state.most == 1 && state.reads >= static_cast<int64_t>(groups),
+			  "under max_threads 1 one range at a time: " + std::to_string(state.most.load()) + " at once, " +
+				  std::to_string(state.reads.load()) + " reads");
+		Check(serial.GroupCount() == side_by_side.GroupCount() && serial.ExtentCount() == side_by_side.ExtentCount(),
+			  "the same map either way");
+		Run(con, "SET threads = 1");
+		state.Reset();
+		BuildPassMapInRanges(context, *source, 0, PREFIX, length, 1, one_group);
+		Check(state.most == 1, "under DuckDB's threads 1 one range at a time: " + std::to_string(state.most.load()));
+		Run(con, "SET threads = 4");
+		state.delay_ms = 0;
+		Run(con, "SET enable_external_file_cache = true");
+
+		// Through DuckDB's cache, with its default range (8 MiB): the cache fetches a range's blocks side by side, so
+		// under max_threads 1 a range ends at the end of the cache block it starts in -- one request at a time (the
+		// review of #733). A pass of 40 groups, 2.6 MB: two cache blocks.
+		const size_t many = 40;
+		const auto larger = PassFile(many);
+		const std::string larger_path = dir + "/mssql_backup_warm_gate_blocks_" + std::to_string(getpid()) + ".bak";
+		{
+			std::ofstream out(larger_path, std::ios::binary);
+			out.write(reinterpret_cast<const char *>(larger.data()), static_cast<std::streamsize>(larger.size()));
+		}
+		const uint64_t larger_length = 2 + many * 65536;
+		auto cached = ByteSource::Open(context, {TAGGED + larger_path});
+		state.delay_ms = 30;
+		ClearCache(con);
+		state.Reset();
+		const auto by_blocks = BuildPassMapInRanges(context, *cached, 0, PREFIX, larger_length, 1);
+		Check(state.most > 1, "through the cache by default its blocks are read side by side: " +
+								  std::to_string(state.most.load()) + " at once");
+		ClearCache(con);
+		state.Reset();
+		PassMap one_block;
+		{
+			SerialSideBySide scope(true);
+			one_block = BuildPassMapInRanges(context, *cached, 0, PREFIX, larger_length, 1);
+		}
+		Check(state.most == 1 && state.reads >= 2,
+			  "under max_threads 1 a range ends at its cache block: " + std::to_string(state.most.load()) +
+				  " at once, " + std::to_string(state.reads.load()) + " reads");
+		Check(one_block.GroupCount() == by_blocks.GroupCount() && one_block.ExtentCount() == by_blocks.ExtentCount(),
+			  "the same map either way");
+		// DuckDB's threads 1 does not shrink the ASYNC pool the cache fetches its blocks on.
+		Run(con, "SET threads = 1");
+		ClearCache(con);
+		state.Reset();
+		BuildPassMapInRanges(context, *cached, 0, PREFIX, larger_length, 1);
+		Check(state.most == 1, "under DuckDB's threads 1 too: " + std::to_string(state.most.load()) + " at once");
+		Run(con, "SET threads = 4");
+		// The cache off: a read past a block is split alike, so a range is a block's bytes at most.
+		Run(con, "SET enable_external_file_cache = false");
+		auto uncached = ByteSource::Open(context, {TAGGED + larger_path});
+		state.Reset();
+		{
+			SerialSideBySide scope(true);
+			BuildPassMapInRanges(context, *uncached, 0, PREFIX, larger_length, 1);
+		}
+		Check(state.most == 1 && state.reads == 2, "the cache off, under max_threads 1: a block's bytes a range, " +
+													   std::to_string(state.reads.load()) + " reads, " +
+													   std::to_string(state.most.load()) + " at once");
+		Run(con, "SET enable_external_file_cache = true");
+		state.delay_ms = 0;
+		std::remove(path.c_str());
+		std::remove(larger_path.c_str());
+	}
+
+	// The model warms the partitioning tables where sysclsobjs lists a partition scheme (the second review of #725),
+	// not where it lists none (the review of #733): the committed columnstore sample has one, full.bak none.
+	{
+		auto warm_list = [&](const std::string &file, bool texts, bool columnstore) {
+			auto headers = OpenBackupHeaders(context, {file});
+			auto pages = OpenBackupPages(context, *headers);
+			const BootstrapTables tables = Bootstrap(*pages);
+			return ModelWarmTables(ReadSystemTable(*pages->store, tables, "sysclsobjs"), texts, columnstore);
+		};
+		const auto scheme = warm_list(DIR + "columnstore/columnstore_full.bak", false, false);
+		const auto none = warm_list(local, false, false);
+		const auto all = warm_list(DIR + "columnstore/columnstore_full.bak", true, true);
+		auto has = [](const std::vector<std::string> &list, const char *name) {
+			return std::find(list.begin(), list.end(), name) != list.end();
+		};
+		Check(scheme.size() == 4 && has(scheme, "sysobjvalues") && has(scheme, "systypedsubobjs") &&
+				  has(scheme, "syssingleobjrefs") && has(scheme, "sysiscols") && none.empty(),
+			  "a partition scheme: its four tables warmed with the model's (" + std::to_string(scheme.size()) +
+				  "); none: nothing more (" + std::to_string(none.size()) + ")");
+		const std::vector<std::string> expected = {"sysobjvalues", "syscsrowgroups", "systypedsubobjs",
+												   "syssingleobjrefs", "sysiscols"};
+		Check(all == expected, "with the texts and a columnstore too: sysobjvalues once, then the rest");
+	}
+
+	// WarmSystemTables reads nothing where the gate says no.
+	{
+		ClearCache(con);
+		auto headers = OpenBackupHeaders(context, {remote});
+		auto pages = OpenBackupPages(context, *headers);
+		const BootstrapTables tables = Bootstrap(*pages);
+		const std::vector<std::string> names = {"sysobjvalues", "sysiscols", "syssingleobjrefs", "systypedsubobjs"};
+		SetWarmUpGate(&GateNo);
+		ClearCache(con);
+		state.Reset();
+		WarmSystemTables(*pages->store, tables, names);
+		Check(state.reads == 0, "the gate says no: a warm-up reads nothing");
+		SetWarmUpGate(&GateYes);
+		ClearCache(con);
+		state.Reset();
+		WarmSystemTables(*pages->store, tables, names);
+		Check(state.reads > 0,
+			  "the gate says yes: the tables' units are read (" + std::to_string(state.reads.load()) + " reads)");
+
+		// Its errors: none escapes; the first that is neither a format error nor I/O nor an interrupt is logged,
+		// through the bound files' context (a binding of another backup: the store reads through its own files).
+		Run(con, "SET enable_logging = true");
+		Run(con, "SET logging_level = 'WARNING'");
+		StatementFiles bound_files(context, ByteSource::Open(context, {local}));
+		FileBinding other;
+		other.backup = 99;
+		other.files = &bound_files;
+		other.file_of = {0};
+		auto warm_failing = [&](int mode) {
+			ClearCache(con);
+			state.fail = mode;
+			bool escaped = false;
+			try {
+				BindFiles bind(other);
+				WarmSystemTables(*pages->store, tables, names);
+			} catch (...) {
+				escaped = true;
+			}
+			state.fail = 0;
+			return !escaped;
+		};
+		auto logged = [&](const std::string &like) {
+			return ScalarInt(con,
+							 "SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%a "
+							 "warm-up gave up%" +
+								 like + "%'");
+		};
+		Check(warm_failing(1) && logged("a refused read") == 1,
+			  "a read refused under the warm-up: nothing escapes, logged once (" +
+				  std::to_string(logged("a refused read")) + ")");
+		Check(warm_failing(2) && logged("an I/O error") == 0,
+			  "an I/O error under the warm-up: nothing escapes, not logged");
+		const int64_t before = logged("");
+		Check(warm_failing(3) && logged("") == before,
+			  "a format error under the warm-up (its bytes corrupted): nothing escapes, not logged");
+		ClearCache(con);
+		Run(con, "SET enable_logging = false");
+		SetWarmUpGate(&StatementWarmUpsPay);
+	}
+
+	// A plan's deserialized open (debug_verify_serializer reopens it; mssql_backup_cache off, so it reads) is one
+	// read at a time under max_threads := 1, as the bind's is (the review of #725).
+	{
+		Run(con, "SET enable_external_file_cache = false");
+		Run(con, "SET mssql_backup_cache = false");
+		Run(con, "SET debug_verify_serializer = true");
+		state.delay_ms = 20;
+		auto scan = [&](int threads) {
+			state.Reset();
+			return ScalarInt(con, "SELECT count(*) FROM mssql_backup_scan('" + remote +
+									  "', 'dbo', 'items', max_threads := " + std::to_string(threads) + ")");
+		};
+		const int64_t parallel_rows = scan(4);
+		const int parallel_most = state.most;
+		const int64_t serial_rows = scan(1);
+		Check(parallel_most > 1, "max_threads := 4: the call reads side by side (" + std::to_string(parallel_most) +
+									 " at once): the measure sees it");
+		Check(state.most == 1 && serial_rows == parallel_rows && serial_rows > 0,
+			  "max_threads := 1, the plan serialized and deserialized: one read at a time (" +
+				  std::to_string(state.most.load()) + " at once, " + std::to_string(serial_rows) + " rows)");
+		state.delay_ms = 0;
+		Run(con, "SET debug_verify_serializer = false");
+		Run(con, "SET mssql_backup_cache = true");
+		Run(con, "SET enable_external_file_cache = true");
+	}
+
+	// LogWarmUpError: what is neither I/O nor an interrupt is logged, through the bound files' context.
+	{
+		Run(con, "SET enable_logging = true");
+		Run(con, "SET logging_level = 'WARNING'");
+		StatementFiles files(context, ByteSource::Open(context, {local}));
+		FileBinding binding;
+		binding.backup = 9;
+		binding.files = &files;
+		binding.file_of = {0};
+		{
+			BindFiles bind(binding);
+			Check(LogWarmUpError(std::make_exception_ptr(InternalException("warm-up test: an internal error"))) &&
+					  !LogWarmUpError(std::make_exception_ptr(IOException("warm-up test: an I/O error"))) &&
+					  !LogWarmUpError(std::make_exception_ptr(InterruptException())) &&
+					  LogWarmUpError(
+						  std::make_exception_ptr(OutOfMemoryException("warm-up test: a refused reservation"))),
+				  "LogWarmUpError says which it logged");
+			// An I/O error first does not hide the error after it; a sink that throws fails nothing.
+			ReportWarmUpErrors({std::make_exception_ptr(IOException("warm-up test: an I/O error first")),
+								std::make_exception_ptr(InvalidInputException("warm-up test: after an I/O error")),
+								std::make_exception_ptr(InvalidInputException("warm-up test: a third"))});
+			SetWarmUpErrorSink(&ThrowingSink);
+			bool escaped = false;
+			try {
+				ReportWarmUpErrors({std::make_exception_ptr(InvalidInputException("warm-up test: unlogged"))});
+			} catch (...) {
+				escaped = true;
+			}
+			SetWarmUpErrorSink(&LogWarmUpError);
+			Check(!escaped, "a sink that throws: nothing escapes ReportWarmUpErrors");
+		}
+		Check(!LogWarmUpError(std::make_exception_ptr(InternalException("warm-up test: no files bound"))),
+			  "no files bound: nothing logged");
+		const int64_t logged = ScalarInt(con,
+										 "SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message "
+										 "LIKE '%a warm-up gave up%warm-up test%'");
+		const int64_t internal = ScalarInt(con,
+										   "SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave "
+										   "up%an internal error%'");
+		const int64_t memory = ScalarInt(con,
+										 "SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave "
+										 "up%a refused reservation%'");
+		const int64_t after_io = ScalarInt(con,
+										   "SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave "
+										   "up%after an I/O error%'");
+		const int64_t third = ScalarInt(con,
+										"SELECT count(*) FROM duckdb_logs WHERE message LIKE '%a warm-up gave "
+										"up%a third%'");
+		Check(logged == 3 && internal == 1 && memory == 1,
+			  "an internal error and a refused reservation logged, I/O and an interrupt not (" +
+				  std::to_string(logged) + " logged)");
+		Check(after_io == 1 && third == 0, "a warm-up's errors: the first that is not I/O logged, and only it");
+		Run(con, "SET enable_logging = false");
+	}
+
+	if (failures) {
+		std::cout << failures << " FAILED" << std::endl;
+		return 1;
+	}
+	std::cout << "all passed" << std::endl;
+	return 0;
+}

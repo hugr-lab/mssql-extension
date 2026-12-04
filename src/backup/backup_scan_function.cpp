@@ -1791,8 +1791,11 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	auto &global = input.global_state->Cast<ScanGlobalState>();
 	auto &local = input.local_state->Cast<ScanLocalState>();
-	// Every page this call reads, through the statement's files (the backup's state may be cached, D9).
+	// Every page this call reads, through the statement's files (the backup's state may be cached, D9); one read
+	// after another under max_threads := 1, as its open's -- a pass mapped by its headers at a lookup included
+	// (PageIndex::FallBack; the follow-ups of #725).
 	BindFiles bound(data.catalog->Binding());
+	SerialSideBySide serial(data.max_threads == 1);
 	Reserving reserving;
 	reserving.bytes = global.chunk_bytes;
 	try {
