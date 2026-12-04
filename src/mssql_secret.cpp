@@ -208,6 +208,12 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 				encrypt_it->second.ToString(), use_ssl_it->second.ToString());
 		}
 		result->TrySetValue(MSSQL_SECRET_ENCRYPT, input);
+		if (use_ssl_it == input.options.end()) {
+			// use_encrypt was not written: store what `encrypt` means, not the default set above. Left at
+			// true, duckdb_secrets() showed use_encrypt=true for a secret whose login goes out in the clear
+			// -- the contradiction refused just above when the user writes both (review 2815).
+			result->secret_map[MSSQL_SECRET_USE_ENCRYPT] = Value::BOOLEAN(mode != tds::EncryptMode::Off);
+		}
 		auto trust_it = input.options.find(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE);
 		if (mode == tds::EncryptMode::Strict && trust_it != input.options.end() && !trust_it->second.IsNull() &&
 			trust_it->second.GetValue<bool>()) {

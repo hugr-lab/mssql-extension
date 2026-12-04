@@ -81,6 +81,24 @@ void TestDecision() {
 		  "a connection's default: TLS under TDS 7.4, the certificate verified");
 }
 
+void TestAcknowledgedVersion() {
+	std::cout << "the TDS version a LOGINACK acknowledges" << std::endl;
+	Check(AcknowledgedVersionAccepted(EncryptMode::Strict, TDS_VERSION_8_0), "strict takes TDS 8.0");
+	Check(!AcknowledgedVersionAccepted(EncryptMode::Strict, TDS_VERSION_7_4),
+		  "strict refuses a LOGINACK of TDS 7.4: the server does not speak 8.0");
+	Check(!AcknowledgedVersionAccepted(EncryptMode::Strict, 0) &&
+			  !AcknowledgedVersionAccepted(EncryptMode::Strict, 0x08000001),
+		  "and any other version");
+	Check(AcknowledgedVersionAccepted(EncryptMode::Mandatory, TDS_VERSION_7_4) &&
+			  AcknowledgedVersionAccepted(EncryptMode::Off, TDS_VERSION_7_4) &&
+			  AcknowledgedVersionAccepted(EncryptMode::Mandatory, 0x73000003),
+		  "TDS 7.x modes take what the server acknowledges, as before (an older server answers 7.3)");
+	Check(AcknowledgedVersionError(TDS_VERSION_7_4) ==
+			  "Encrypt=Strict: the server acknowledged TDS version 0x74000004, not TDS 8.0 (0x08000000)",
+		  "the refusal names the version it got (" + AcknowledgedVersionError(TDS_VERSION_7_4) + ")");
+	Check(AcknowledgedVersionError(0x0000000F).find("0x0000000F") != std::string::npos, "padded to eight digits");
+}
+
 void TestPreloginBytes() {
 	std::cout << "BuildPrelogin, byte for byte as before the merge" << std::endl;
 	PreloginRequest fedauth;
@@ -103,6 +121,7 @@ void TestPreloginBytes() {
 
 int main() {
 	TestDecision();
+	TestAcknowledgedVersion();
 	TestPreloginBytes();
 	if (failures) {
 		std::cout << failures << " check(s) failed" << std::endl;

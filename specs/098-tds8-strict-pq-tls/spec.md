@@ -80,7 +80,7 @@ and stays TDS 7.4. What a version can reach beyond it:
 | 2017 | TLS 1.2 [measured] | never: the server has no TDS 8.0 and answers a ClientHello with silence [measured] | never |
 | 2019 | TLS 1.2 [measured] | never, the same [measured] | never |
 | 2022 | TLS 1.2 [measured] | yes [doc]; on Linux **not reached**: refused with 17821 in five certificate and configuration variants [measured: E2]. Windows [measure] | where TLS 1.3 and a library with ML-KEM meet: Windows Server 2025 [measure: E3]. On Linux unknown: no strict handshake completed there in E2, so its TLS version under strict is not measured. (`mssql-conf` on 2022 rejects `network.tlsprotocols 1.3` [measured], but 2025 reached TLS 1.3 TLS-first with that setting unset, so the setting is not shown to decide it.) |
-| 2025 | TLS 1.2 [measured] | TLS 1.3 [measured, transport only] | yes, as soon as the server's TLS library has ML-KEM [measured with OpenSSL 3.5] |
+| 2025 | TLS 1.2 [measured] | yes: a whole login measured (E2) and run by the suite (the strict lane). TLS 1.3 when the client offers it, TLS 1.2 when it allows no more [measured] | yes, as soon as the server's TLS library has ML-KEM [measured with OpenSSL 3.5] |
 | Azure SQL Database, Managed Instance, Fabric | [measure: E4] | [doc] yes; [measure: E4] | [measure: E4] |
 
 For 2017 and 2019 no client can do more. Traffic to them is protected against a later decryption only
@@ -268,7 +268,7 @@ Two things follow:
   a CA and a server certificate, mounts them (`network.tlscert` / `network.tlskey` in `mssql.conf`) and
   gives the client the CA through `SSL_CERT_FILE`, which `LoadPlatformTrustStore` already honours.
 - `ServerCertificate` (pinning one certificate file, SqlClient 5.1) is the drivers' answer for a server
-  with no CA. It is a small addition to `TlsOptions` and belongs here **(proposed: PR 2)**.
+  with no CA. It is a small addition to `TlsOptions` and belongs with this spec **(proposed: PR 4)**.
 
 ### D4. Routing, named instances, FEDAUTH
 
@@ -374,6 +374,10 @@ recording is worth.
 - `TlsFraming::Direct` in `TdsSocket::EnableTls`; ALPN as plain data on `TlsOptions`, set by
   `EstablishSession` (the TLS layer learns no TDS version). LOGIN7's version rides `Login7Features`, which
   every builder already takes; `AcceptAcknowledgedVersion` checks the LOGINACK at the three login sites.
+- The LOGINACK check is tested as a function, not through a server: `AcknowledgedVersionAccepted` and
+  `AcknowledgedVersionError` (`tds/tds_encryption.hpp`, `test_encryption_decision.cpp`). The plan's
+  "LOGINACK of another version" row of the in-process server was not built: that server ends at the TLS
+  handshake and speaks no LOGIN7 (review 2815).
 - `MSSQLConnectionInfo::encrypt` is the enum (`UsesTls()` for the readers of the old boolean); one parser,
   `MSSQLParseEncryptMode`, for the string, the URI and CREATE SECRET.
 - The in-process strict server is a function of its own (`ServeStrict`), not a parameter of `ServeTls`:

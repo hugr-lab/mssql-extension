@@ -65,6 +65,33 @@ MSSQL connection validation failed
 statement ok
 DROP SECRET strict_secret;
 
+# `encrypt` given alone decides what the stored secret shows as use_encrypt too: left at its default (true),
+# duckdb_secrets() said use_encrypt=true for a secret whose login goes out in the clear (review 2815).
+statement ok
+CREATE SECRET strict_shows_off (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'false');
+
+statement ok
+CREATE SECRET strict_shows_on (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strict');
+
+statement ok
+CREATE SECRET strict_shows_default (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p');
+
+query II
+SELECT name, regexp_extract(secret_string, 'use_encrypt=(\w+)', 1) FROM duckdb_secrets() WHERE name LIKE 'strict_shows_%' ORDER BY name;
+----
+strict_shows_default	true
+strict_shows_off	false
+strict_shows_on	true
+
+statement ok
+DROP SECRET strict_shows_off;
+
+statement ok
+DROP SECRET strict_shows_on;
+
+statement ok
+DROP SECRET strict_shows_default;
+
 statement ok
 CREATE SECRET strict_agree (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'false', use_encrypt false);
 
