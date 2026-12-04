@@ -677,7 +677,7 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
     of rows, then a partition function, scheme and table, so their rows lie past the data), the open
     (`mssql_backup_tables`) at 100 ms each way 1.66 -> 1.43 s, at 20 ms 0.50 -> 0.45 s, locally 10 / 10 ms; a backup
     with no scheme unchanged (0.453 / 0.459 s at 100 ms). Medians of 3 (20 ms: 5), every result equal.
-  - **A pass mapped by its headers one range at a time** under `max_threads := 1` or DuckDB's threads 1
+  - **A pass mapped by its headers one range -- one request -- at a time** under `max_threads := 1` or DuckDB's threads 1
     (`BuildPassMapInRanges`, which maps pass 2 on and a failed rank, had two or more in flight there) -- a scan's too:
     its `Execute` holds the serial scope under `max_threads := 1`, so a pass mapped at a lookup (`PageIndex::FallBack`,
     on the scan's thread) and every side-by-side read of the scan go one after another.
@@ -704,6 +704,23 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
     could hide the internal error after it; a log that threw would fail the open; a pass mapped at a lookup during a
     scan under `max_threads := 1` kept 8 in flight (the scan had no serial scope); the test's temporary file named the
     same for two runs at once. Documented, not changed: the `NO_VALIDATION` deadline (above).
+  - **The review of #733** (approved, two low points, both taken):
+    - the partitioning tables' warm-up was reached by no test (its predicate always false, every test passed): the
+      model's list is `ModelWarmTables`, and `test_backup_warm_gate` builds it from the `sysclsobjs` of the committed
+      columnstore sample, which has a partition scheme (the four tables), and of `full.bak`, which has none (nothing);
+      with the texts and a columnstore too, `sysobjvalues` once;
+    - under `max_threads := 1` a range was one wave and still several requests: DuckDB's cache fetches a range's
+      cache blocks side by side (`CachingFileHandle::Read`: a task a block on its ASYNC pool, which DuckDB's threads 1
+      does not shrink), and its uncached read splits one past a block alike. So a pass mapped by its headers reads one
+      request at a time there: a remote file's range takes no more than a cache block (`BuildPassMapInRanges`). Where
+      the cache keeps its reads, a range ends at the end of the block it starts in (its last group whole, a group across
+      the block's end the next range's first, its first block held: the wave before is kept until the next is fetched);
+      where it does not, a range is a block's bytes. Other reads under `max_threads := 1` are not bound so: the chain
+      walk's 4 MiB windows, a page across two uncached blocks. Tested through the cache with its default 8 MiB range:
+      two blocks at once by default, one under the serial scope and under DuckDB's threads 1, the same map; the cache
+      off, two reads of a block each, one at a time.
+
+    Each fails with its fix undone.
 
 ## Testing and acceptance
 

@@ -620,6 +620,27 @@ void ReadBoundaryValues(const PageStore &store, const BootstrapTables &tables, P
 
 }  // namespace
 
+std::vector<std::string> ModelWarmTables(const SystemTable &classes, bool texts_needed, bool columnstore_needed) {
+	std::vector<std::string> warm;
+	if (texts_needed) {
+		warm.push_back("sysobjvalues");
+	}
+	if (columnstore_needed) {
+		warm.push_back("syscsrowgroups");
+	}
+	// The partitioning tables in the same round (the second review of #725: a round each, an IAM page and then its
+	// pages, where they were read unwarmed).
+	if (ListsPartitionScheme(classes)) {
+		if (!texts_needed) {
+			warm.push_back("sysobjvalues");
+		}
+		for (const char *name : {"systypedsubobjs", "syssingleobjrefs", "sysiscols"}) {
+			warm.push_back(name);
+		}
+	}
+	return warm;
+}
+
 PartitionCatalog ReadPartitionCatalog(const PageStore &store, const BootstrapTables &tables,
 									  const SystemTable &classes) {
 	PartitionCatalog out;
@@ -1555,24 +1576,7 @@ CatalogModel ModelBuilder::Build() {
 			}
 		}
 	}
-	std::vector<std::string> warm;
-	if (texts_needed) {
-		warm.push_back("sysobjvalues");
-	}
-	if (columnstore_needed) {
-		warm.push_back("syscsrowgroups");
-	}
-	// The partitioning tables in the same round (the second review of #725: a round each, an IAM page and then its
-	// pages, where they were read unwarmed).
-	if (ListsPartitionScheme(classes)) {
-		if (!texts_needed) {
-			warm.push_back("sysobjvalues");
-		}
-		for (const char *name : {"systypedsubobjs", "syssingleobjrefs", "sysiscols"}) {
-			warm.push_back(name);
-		}
-	}
-	WarmSystemTables(store_, tables_, warm);
+	WarmSystemTables(store_, tables_, ModelWarmTables(classes, texts_needed, columnstore_needed));
 	if (texts_needed) {
 		ReadTexts();
 	}

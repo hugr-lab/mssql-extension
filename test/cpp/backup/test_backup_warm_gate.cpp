@@ -6,7 +6,9 @@
 // - ByteSource::KeepsReads answers as DuckDB's CachingFileHandle decides (CanUseCache, private);
 // - StatementWarmUpsPay asks every binding in scope, a differential's full (`also`) too;
 // - FetchEdges fetches nothing one after another or for a file nothing keeps;
-// - a pass mapped by its headers is read one range at a time under max_threads 1 or DuckDB's threads 1;
+// - a pass mapped by its headers is read one range at a time under max_threads 1 or DuckDB's threads 1, and through
+//   DuckDB's cache one request at a time (a range ends at its cache block);
+// - the model warms the partitioning tables where sysclsobjs lists a partition scheme, not where it lists none;
 // - WarmSystemTables reads nothing where the gate says no, and none of its errors escapes: the first that is no
 //   format error, I/O or interrupt is logged (RunWarmUp -> ReportWarmUpErrors -> LogWarmUpError);
 // - a plan's deserialized open reads one range at a time under max_threads := 1;
@@ -26,6 +28,7 @@
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_catalog_model.hpp"
 #include "backup/backup_files.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_opened.hpp"
@@ -390,7 +393,83 @@ int main() {
 		Run(con, "SET threads = 4");
 		state.delay_ms = 0;
 		Run(con, "SET enable_external_file_cache = true");
+
+		// Through DuckDB's cache, with its default range (8 MiB): the cache fetches a range's blocks side by side, so
+		// under max_threads 1 a range ends at the end of the cache block it starts in -- one request at a time (the
+		// review of #733). A pass of 40 groups, 2.6 MB: two cache blocks.
+		const size_t many = 40;
+		const auto larger = PassFile(many);
+		const std::string larger_path = dir + "/mssql_backup_warm_gate_blocks_" + std::to_string(getpid()) + ".bak";
+		{
+			std::ofstream out(larger_path, std::ios::binary);
+			out.write(reinterpret_cast<const char *>(larger.data()), static_cast<std::streamsize>(larger.size()));
+		}
+		const uint64_t larger_length = 2 + many * 65536;
+		auto cached = ByteSource::Open(context, {TAGGED + larger_path});
+		state.delay_ms = 30;
+		ClearCache(con);
+		state.Reset();
+		const auto by_blocks = BuildPassMapInRanges(context, *cached, 0, PREFIX, larger_length, 1);
+		Check(state.most > 1, "through the cache by default its blocks are read side by side: " +
+								  std::to_string(state.most.load()) + " at once");
+		ClearCache(con);
+		state.Reset();
+		PassMap one_block;
+		{
+			SerialSideBySide scope(true);
+			one_block = BuildPassMapInRanges(context, *cached, 0, PREFIX, larger_length, 1);
+		}
+		Check(state.most == 1 && state.reads >= 2,
+			  "under max_threads 1 a range ends at its cache block: " + std::to_string(state.most.load()) +
+				  " at once, " + std::to_string(state.reads.load()) + " reads");
+		Check(one_block.GroupCount() == by_blocks.GroupCount() && one_block.ExtentCount() == by_blocks.ExtentCount(),
+			  "the same map either way");
+		// DuckDB's threads 1 does not shrink the ASYNC pool the cache fetches its blocks on.
+		Run(con, "SET threads = 1");
+		ClearCache(con);
+		state.Reset();
+		BuildPassMapInRanges(context, *cached, 0, PREFIX, larger_length, 1);
+		Check(state.most == 1, "under DuckDB's threads 1 too: " + std::to_string(state.most.load()) + " at once");
+		Run(con, "SET threads = 4");
+		// The cache off: a read past a block is split alike, so a range is a block's bytes at most.
+		Run(con, "SET enable_external_file_cache = false");
+		auto uncached = ByteSource::Open(context, {TAGGED + larger_path});
+		state.Reset();
+		{
+			SerialSideBySide scope(true);
+			BuildPassMapInRanges(context, *uncached, 0, PREFIX, larger_length, 1);
+		}
+		Check(state.most == 1 && state.reads == 2, "the cache off, under max_threads 1: a block's bytes a range, " +
+													   std::to_string(state.reads.load()) + " reads, " +
+													   std::to_string(state.most.load()) + " at once");
+		Run(con, "SET enable_external_file_cache = true");
+		state.delay_ms = 0;
 		std::remove(path.c_str());
+		std::remove(larger_path.c_str());
+	}
+
+	// The model warms the partitioning tables where sysclsobjs lists a partition scheme (the second review of #725),
+	// not where it lists none (the review of #733): the committed columnstore sample has one, full.bak none.
+	{
+		auto warm_list = [&](const std::string &file, bool texts, bool columnstore) {
+			auto headers = OpenBackupHeaders(context, {file});
+			auto pages = OpenBackupPages(context, *headers);
+			const BootstrapTables tables = Bootstrap(*pages);
+			return ModelWarmTables(ReadSystemTable(*pages->store, tables, "sysclsobjs"), texts, columnstore);
+		};
+		const auto scheme = warm_list(DIR + "columnstore/columnstore_full.bak", false, false);
+		const auto none = warm_list(local, false, false);
+		const auto all = warm_list(DIR + "columnstore/columnstore_full.bak", true, true);
+		auto has = [](const std::vector<std::string> &list, const char *name) {
+			return std::find(list.begin(), list.end(), name) != list.end();
+		};
+		Check(scheme.size() == 4 && has(scheme, "sysobjvalues") && has(scheme, "systypedsubobjs") &&
+				  has(scheme, "syssingleobjrefs") && has(scheme, "sysiscols") && none.empty(),
+			  "a partition scheme: its four tables warmed with the model's (" + std::to_string(scheme.size()) +
+				  "); none: nothing more (" + std::to_string(none.size()) + ")");
+		const std::vector<std::string> expected = {"sysobjvalues", "syscsrowgroups", "systypedsubobjs",
+												   "syssingleobjrefs", "sysiscols"};
+		Check(all == expected, "with the texts and a columnstore too: sysobjvalues once, then the rest");
 	}
 
 	// WarmSystemTables reads nothing where the gate says no.
