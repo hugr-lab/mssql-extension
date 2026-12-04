@@ -1227,7 +1227,8 @@ void TestKeyExchangePolicy() {
 		const bool enabled = pair.socket.EnableTls(packet_id, 1000, "", listed, TlsFraming::Direct);
 		Check(!enabled &&
 				  pair.socket.GetLastError().find("were not accepted by this build's OpenSSL") != std::string::npos,
-			  "a name OpenSSL does not know fails before anything is dialled (" + pair.socket.GetLastError() + ")");
+			  "a name OpenSSL does not know fails in Initialize, before any TLS byte (" + pair.socket.GetLastError() +
+				  ")");
 	}
 #else
 	std::cout << "  (skipped: this OpenSSL has no ML-KEM; the pinned one is 3.5 or later)" << std::endl;

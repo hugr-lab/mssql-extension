@@ -194,6 +194,20 @@ string MSSQLStrictWithTrustError() {
 		   "SSL_CERT_FILE.";
 }
 
+string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
+	const string policy_error = tds::ValidateKeyExchangePolicy(value, mode);
+	if (!policy_error.empty()) {
+		return policy_error;
+	}
+	tds::TlsOptions probe;
+	tds::ApplyKeyExchangePolicy(value, probe);
+	std::string groups_error;
+	if (!tds::CheckKeyExchangeGroups(probe.groups, groups_error)) {
+		return "TlsKeyExchange: " + groups_error + ".";
+	}
+	return "";
+}
+
 string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode, bool trust_server_certificate) {
 	if (path.empty()) {
 		return "";
@@ -267,7 +281,7 @@ static void ReadSecretEndpoint(const KeyValueSecret &kv_secret, MSSQLConnectionI
 	}
 	MSSQLLoadServerCertificate(result);
 	SecretString(kv_secret, "tls_key_exchange", result.tls_key_exchange);
-	const string policy_error = tds::ValidateKeyExchangePolicy(result.tls_key_exchange, result.encrypt);
+	const string policy_error = MSSQLValidateTlsKeyExchange(result.tls_key_exchange, result.encrypt);
 	if (!policy_error.empty()) {
 		throw InvalidInputException("MSSQL Error: %s", policy_error);
 	}
@@ -683,7 +697,7 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 		if (encrypt != params.end()) {
 			MSSQLParseEncryptMode(encrypt->second, mode);  // its words were checked just above
 		}
-		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange->second, mode);
+		const string policy_error = MSSQLValidateTlsKeyExchange(key_exchange->second, mode);
 		if (!policy_error.empty()) {
 			return policy_error;
 		}

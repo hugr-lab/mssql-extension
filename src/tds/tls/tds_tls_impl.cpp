@@ -560,9 +560,10 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 		return false;
 	}
 
-	// Spec 098 D6: the key exchange groups to offer. A name this OpenSSL does not know fails here, before
-	// anything is dialled -- which is also what a build against an OpenSSL without ML-KEM (below 3.5) answers
-	// to TlsKeyExchange=pq.
+	// Spec 098 D6: the key exchange groups to offer. A name this OpenSSL does not know fails here: after the
+	// TCP connection (and, under TDS 7.x, the cleartext PRELOGIN), before any TLS byte or credential is sent.
+	// The options' parsing has asked the same question already (CheckKeyExchangeGroups), so this is the
+	// backstop for a TlsOptions built another way.
 	ctx_->required_groups = options.required_groups;
 	if (!options.groups.empty() && SSL_set1_groups_list(ctx_->ssl, options.groups.c_str()) != 1) {
 		ctx_->last_error_code = 1;	// INIT_FAILED
@@ -1096,6 +1097,28 @@ std::string TlsImpl::GetKeyExchangeGroup() const {
 	}
 	const char *group = NegotiatedGroupName(ctx_->ssl);
 	return group ? group : "";
+}
+
+bool CheckKeyExchangeGroups(const std::string &groups, std::string &error) {
+	if (groups.empty()) {
+		return true;
+	}
+	ClearOpenSSLErrors();
+	SSL_CTX *probe = SSL_CTX_new(TLS_client_method());
+	if (!probe) {
+		ClearOpenSSLErrors();
+		error = "OpenSSL could not make a TLS context to check the key exchange groups";
+		return false;
+	}
+	const bool taken = SSL_CTX_set1_groups_list(probe, groups.c_str()) == 1;
+	SSL_CTX_free(probe);
+	ClearOpenSSLErrors();
+	if (!taken) {
+		error = "the key exchange groups '" + groups +
+				"' were not accepted by this build's OpenSSL (" OPENSSL_VERSION_TEXT
+				"): a name in the list is not one it knows";
+	}
+	return taken;
 }
 
 bool LoadCertificateFile(const std::string &path, std::string &der, std::string &sha256, std::string &error) {

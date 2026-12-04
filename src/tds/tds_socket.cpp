@@ -674,8 +674,6 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError();
 }
 
-// Spec 098: a TLS-first (Encrypt=Strict) handshake fails in two measured ways before the server has sent one
-// byte of it, and each has one cause worth naming. Anything else keeps HandshakeError's wording.
 // Spec 098 D6: a handshake that failed under a key exchange policy (TlsKeyExchange). Two shapes: the
 // handshake completed on a group the policy does not allow, or -- the usual one -- the server shared none of
 // the offered groups and aborted it, which OpenSSL reports as a bare handshake failure.
@@ -704,6 +702,8 @@ static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOpt
 	return text;
 }
 
+// Spec 098: a TLS-first (Encrypt=Strict) handshake fails in two measured ways before the server has sent one
+// byte of it, and each has one cause worth naming. Anything else keeps HandshakeError's wording.
 static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 	if (tls.GetLastErrorCode() == TlsErrorCode::NO_ANSWER) {
 		// SQL Server 2017 / 2019 take the ClientHello for a TDS packet header and wait for the rest.

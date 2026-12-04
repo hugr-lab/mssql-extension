@@ -257,7 +257,7 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 		} else if (use_ssl_it != input.options.end() && !use_ssl_it->second.GetValue<bool>()) {
 			policy_mode = tds::EncryptMode::Off;
 		}
-		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange_it->second.ToString(), policy_mode);
+		const string policy_error = MSSQLValidateTlsKeyExchange(key_exchange_it->second.ToString(), policy_mode);
 		if (!policy_error.empty()) {
 			throw InvalidInputException("MSSQL Error: %s", policy_error);
 		}

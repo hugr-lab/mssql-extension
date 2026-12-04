@@ -57,6 +57,8 @@ Recognized query parameters:
 | `encrypt` | `true`/`false`/`strict` | TLS (default: true). `strict` is TDS 8.0, see [Strict encryption](#strict-encryption-tds-80) |
 | `trustservercertificate` | `true`/`false` | Accept the server certificate without verifying it (default: `false`, verify) |
 | `hostnameincertificate` | host name | Name the certificate must carry, when it differs from the host connected to |
+| `servercertificate` | file path | The one certificate the server may present, see [Pinning the server's certificate](#pinning-the-servers-certificate) |
+| `tlskeyexchange` | `any`/`pq`/a colon-separated group list | The TLS key exchange policy, see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog` | `true`/`false` | Catalog integration (default: true) |
 | `schema_filter` / `table_filter` | regex | Limit visible schemas / tables |
 | `datetime2_7_as` | `timestamp_ns`/`timestamp` | The type a `datetime2(7)` column is read as -- see [Types](../reading/types.md#datetime-types) |

@@ -11,6 +11,9 @@
 //
 // Part of STANDALONE_TEST_SOURCES (`make test-cpp`), which CI runs.
 
+#include <unistd.h>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -130,6 +133,10 @@ void TestTrustServerCertificate() {
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519,secp384r1", false)
 				  .find("must be 'any', 'pq' or a colon-separated list") != std::string::npos,
 		  "a value that is no word and no group list is refused");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519:no-such-group", false)
+					  .find("were not accepted by this build's OpenSSL") != std::string::npos &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519:secp384r1", false).empty(),
+		  "a group name OpenSSL does not know is refused when the options are read, a known list taken");
 	// Spec 098 D3: ServerCertificate, beside the options it can and cannot stand with. (The file is read when
 	// the info is built; these are the refusals made before that.)
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=false;ServerCertificate=/tmp/c.pem", false)
@@ -146,6 +153,46 @@ void TestTrustServerCertificate() {
 				  BASE + ";Encrypt=Strict;TlsKeyExchange=pq;ServerCertificate=/tmp/c.pem", false)
 				  .empty(),
 		  "ServerCertificate is taken with Encrypt=Strict, with Encrypt=true, and beside TlsKeyExchange");
+	{
+		// The whole way from the option to what the TLS layer compares: lose the read of the file, or the
+		// two assignments in GetTlsOptions, and a server with a CA-signed certificate would connect with the
+		// pin silently not enforced (review 2832).
+		const char *const pem =
+			"-----BEGIN CERTIFICATE-----\n"
+			"MIIBajCCARCgAwIBAgIUCLt4z7sGth3ZoT25/B8c5OG9kyIwCgYIKoZIzj0EAwIw\n"
+			"GzEZMBcGA1UEAwwQcGluLnRlc3QuaW52YWxpZDAeFw0yNjEyMDQxNzAxMzZaFw0z\n"
+			"NjEyMDExNzAxMzZaMBsxGTAXBgNVBAMMEHBpbi50ZXN0LmludmFsaWQwWTATBgcq\n"
+			"hkjOPQIBBggqhkjOPQMBBwNCAATT00BHSi/NiSdNBlEH3i05Qj5iF02qga01Hd5A\n"
+			"Cq8HsKnEum+ZsR+4pVidRi4xjiwUB19JeNLghZt8DzRr6cbJozIwMDAdBgNVHQ4E\n"
+			"FgQUqI63rUw2HoF1jFB1le0CS92wf30wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO\n"
+			"PQQDAgNIADBFAiBy9sABn+7zfbE8LQNL/5JkzgKgiYulC25rgL0HPNp0NgIhAJLH\n"
+			"qDhCZaJ/M4JLGdLwyC553llpKefl8pL5bXK7j03U\n"
+			"-----END CERTIFICATE-----\n";
+		char path[] = "/tmp/mssql_pin_cs_XXXXXX";
+		const int fd = mkstemp(path);
+		const bool written = fd >= 0 && ::write(fd, pem, std::strlen(pem)) == static_cast<ssize_t>(std::strlen(pem));
+		if (fd >= 0) {
+			::close(fd);
+		}
+		Check(written, "a certificate file for the pin");
+		std::string expected_der, sha, error;
+		Check(tds::LoadCertificateFile(path, expected_der, sha, error) && !expected_der.empty(), "it is a certificate");
+		const std::string file = path;
+		const auto by_string = Parse(BASE + ";Encrypt=Strict;ServerCertificate=" + file);
+		Check(by_string->server_certificate == file &&
+				  by_string->GetTlsOptions().pinned_certificate_der == expected_der &&
+				  by_string->GetTlsOptions().pinned_certificate_source == file,
+			  "ServerCertificate in a connection string reaches the TLS options: the file's certificate, and its path");
+		Check(by_string->GetSecurity().tls.pinned_certificate_der == expected_der &&
+				  by_string->GetSecurity().encrypt == tds::EncryptMode::Strict,
+			  "and the connection's security, which is what the pool factories hand over");
+		const auto by_uri = MSSQLConnectionInfo::FromConnectionString(
+			"mssql://sa:pw@localhost:1433/db?encrypt=strict&servercertificate=" + file);
+		Check(by_uri->GetTlsOptions().pinned_certificate_der == expected_der, "and so does servercertificate in a URI");
+		Check(Parse(BASE)->GetTlsOptions().pinned_certificate_der.empty(),
+			  "with no ServerCertificate nothing is pinned");
+		::unlink(path);
+	}
 	{
 		std::string thrown;
 		try {

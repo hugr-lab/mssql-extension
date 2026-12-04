@@ -414,8 +414,11 @@ recording is worth.
   3.0.13) answers `TlsKeyExchange=pq` by closing the connection before any TLS byte -- the shape that
   without a policy means an old server or no certificate. So a close under a policy is worded as the
   policy's failure, with the way to tell the causes apart (try once without the option).
-- A name this OpenSSL does not know, and `pq` on a build against an OpenSSL below 3.5, fail in
-  `Initialize`, before anything is dialled.
+- A name this OpenSSL does not know, and `pq` on a build against an OpenSSL below 3.5, are refused when the
+  options are parsed (`MSSQLValidateTlsKeyExchange` asks OpenSSL on a throwaway context), so before anything
+  is dialled. As first built they failed only in `TlsImpl::Initialize`, which is after the TCP connection
+  (and under TDS 7.x after the cleartext PRELOGIN): a mistyped name was reported only against a server that
+  could be reached (review 2832). `Initialize` still asks, as a backstop.
 
 Live, Apple `container`, a CA-signed certificate:
 

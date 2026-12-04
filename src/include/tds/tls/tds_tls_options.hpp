@@ -70,6 +70,12 @@ struct TlsOptions {
 // runtime and touches no network.
 bool LoadCertificateFile(const std::string &path, std::string &der, std::string &sha256, std::string &error);
 
+// Whether this build's OpenSSL takes `groups` as a key exchange group list (TlsOptions::groups). Asked when the
+// connection's options are parsed, on a throwaway context and with no socket, so a mistyped name -- and
+// TlsKeyExchange=pq on a build whose OpenSSL has no ML-KEM -- is refused before anything is dialled.
+// TlsImpl::Initialize asks OpenSSL again for the connection itself. An empty list is taken.
+bool CheckKeyExchangeGroups(const std::string &groups, std::string &error);
+
 // What a connection's TLS handshake agreed on (spec 098 D5), for reporting: mssql_pool_stats shows the pool's
 // most recent login's. `encrypted` false means the session runs without TLS (Encrypt=false) and the rest
 // is empty. `key_exchange` is the group's name ("x25519", "X25519MLKEM768"), empty when the key exchange
