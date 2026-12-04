@@ -8,10 +8,14 @@ Database `EPH_DB` (default `ephyra0`).
 
 ## Properties and where "correct" comes from
 
+The definitions below are the current ones. Each property's variants are in "Variants" after the list, and
+what is masked or left out today in "Masks in force"; the dated sections further down are a log, and a
+statement there holds for its date.
+
 1. **qdiff** — a SELECT over catalog tables returns the same rows and column types
-   whether it is pushed whole (`remote_pushdown` on, catalog `a`), read through the
-   catalog scan with filter pushdown (`remote_pushdown false`, catalog `b`), or run
-   by DuckDB on a local copy (`l`). Source: CLAUDE.md, `mssql_remote_pushdown`:
+   on each of five variants (table below): pushed whole, read through the catalog scan
+   with filter pushdown, the same with ORDER BY pushdown, the same with literal filter
+   constants, and run by DuckDB on a local copy. Source: CLAUDE.md, `mssql_remote_pushdown`:
    "a result column has DuckDB's type or is not pushed", every divergence is "a veto";
    filter pushdown: a filter the server would answer differently "is never pushed".
    Documented exception (not generated or masked): D4 for sets — GROUP BY / DISTINCT /
@@ -20,14 +24,60 @@ Database `EPH_DB` (default `ephyra0`).
 3. **roundtrip** — values written through DuckDB (INSERT statements, INSERT BULK,
    CTAS; not COPY) read back equal. Source: spec 045 "round-trip losslessly", the type map.
 4. **dmldiff** — a sequence of UPDATE / DELETE / INSERT / MERGE applied to a catalog
-   table and to a local DuckDB table leaves the same rows, on every path
-   (`mssql_dml_pushdown` on/off, `mssql_dml_stage_threshold` 0). Source: CLAUDE.md DML
-   section (vetoes "keep the shipped path"; nothing may change the answer).
+   table and to a local DuckDB table leaves the same rows, on each of four setting
+   variants and, in a quarter of the cases, inside one transaction (table below).
+   Source: CLAUDE.md DML section (vetoes "keep the shipped path"; nothing may change the answer).
+5. **spatial** — defined under "2026-12-01" below, where it was added.
+
+### Variants
+
+A signature carries its variant: `rows:<letter>` and `err:<letter>:…` for qdiff, `dml:<statement>:v<n>` for
+dmldiff, with `:txn` appended inside a transaction.
+
+| qdiff | Catalog | Set up as | What it isolates |
+|---|---|---|---|
+| `l` | `l` | `ATTACH ':memory:'`, the tables copied | DuckDB's own answer: the reference |
+| `a` | `a` | `ATTACH … (TYPE mssql)` | remote pushdown: the query sent whole where the writer takes it |
+| `b` | `b` | `ATTACH … (TYPE mssql, remote_pushdown false)` | the catalog scan with filter pushdown |
+| `o` | `o` | `ATTACH … (TYPE mssql, remote_pushdown false, order_pushdown true)` | ORDER BY / TOP pushdown |
+| `n` | `b` | `SET mssql_scan_parameterize_filters = false` around the query | the scan's filter constants as literals |
+
+| dmldiff | Settings | What it isolates |
+|---|---|---|
+| `v0` | defaults | a DML pushed whole through `mssql_dml` where the rewriter takes it |
+| `v1` | `mssql_dml_pushdown = false` | the row paths: VALUES joins, the stage past its threshold |
+| `v2` | `v1` and `mssql_dml_stage_threshold = 0` | every UPDATE / DELETE staged |
+| `v3` | `v1` and `mssql_insert_use_bcp = false`, `mssql_dml_batch_size = 2`, `mssql_insert_batch_size = 2` | statements only, in batches of two |
+| `:txn` | any of the four, the statements between `BEGIN` and `COMMIT` | the pinned connection |
+
+### Masks in force (2026-12-04)
+
+What the generators leave out and what the properties accept without failing. Each hides a class of faults,
+named in the last column, until it is lifted. This branch is at aac76d55; the issues marked closed are fixed
+on main since, and their masks can go after a rebase onto a main that has the fix and a rerun.
+
+| Mask | Where | Waits on | Hides |
+|---|---|---|---|
+| Binary collations only, no value with trailing spaces | `src/lib.rs:85-98`, `:308` | nothing: documented behaviour (README, #272) | any fault that needs a linguistic collation or padding in a comparison |
+| No `char(5)` / `nchar(5)` target column in dmldiff | `tests/dmldiff.rs:105` | #653, closed (#714, 3adc91ea) | every DML fault on a fixed-length string column |
+| A LIKE on an `nchar(n)` column filed as `rows:<variant>:like_nchar` | `tests/qdiff.rs:56`, `:177` | #653, closed | another row difference in a query that has such a LIKE |
+| A geography ring across the antimeridian not compared | `tests/spatial.rs:153`, `:556` | #706, closed (#720, f2a08866) | any other fault in such a ring's bytes |
+| A value with no point always written without a Z / M tag | `tests/spatial.rs:285`, `:423` | #707, closed (#720) | a wrong flag on an empty value with a tag |
+| The server's version 2 with flag 0x20 accepted beside the client's version 1 | `tests/spatial.rs:586-589` | #707, closed (#720) | a real difference in a geography wider than a hemisphere |
+| Geography not compared on the CTAS path | `tests/spatial.rs:552` | nothing: CTAS creates `geometry` (docs) | a fault in a geography CTAS |
+| Read-back not compared for a geography value holding a polygon | `tests/spatial.rs:623` | nothing: its rings are turned on the way in | a fault in reading such a value back |
+| An error "Could not convert Timestamp to higher precision" on one variant only | `tests/qdiff.rs:152` | nothing: DuckDB's own, plan-dependent | a missing or extra error of that text |
+| DuckDB's "Division by zero" / "Overflow in" where the server reports none | `tests/dmldiff.rs:469` | nothing: DuckDB evaluates a branch no row takes | a server error of those kinds that is really missing |
+| No subnormal double, no `-0.0`, no ninth digit in a TIMESTAMP_NS | `tests/roundtrip.rs:27-42` | nothing: the server's `float` and `datetime2(7)` | a fault at those values |
+
+Lifted: MERGE bit assignments of a boolean expression are generated again since #636 was fixed (8ca12f7b).
 
 ## Triage log
 
 BUG n below is this file's order of discovery; REPORT.md numbers the first two the other way round. By
 issue: BUG 1 = #636 (MERGE bit), BUG 2 = #635 (collation filter), BUG 3 = #637, BUG 4-6 = #653.
+The reproducers the log names for BUG 1-3 were removed on 2026-12-04: their fixes are on main with tests
+of their own (REPORT.md, "What becomes of a reproducer").
 
 - `rows:a` `c3 <> 'a '` (seed 16233672520444968484:11): **intended**. README "A note on string
   comparisons" / #272: a pushed predicate follows the column's collation and padding. Excluded by
@@ -44,7 +94,7 @@ issue: BUG 1 = #636 (MERGE bit), BUG 2 = #635 (collation filter), BUG 3 = #637, 
   `SQL Server error 102: Incorrect syntax near '>'` — the predicate is written where T-SQL needs a value.
   Pushed (source in the catalog) and staged (`mssql_dml_pushdown = false`, local source) alike; the same
   value in an UPDATE works. Nothing is written. Masked in the generator (MERGE bit assignments: column or
-  constant only) so the search goes on.
+  constant only) so the search goes on. (2026-12-01: fixed as #636, generated again.)
 - `dml:*:missing_error:division_by_zero`: **test** — DuckDB evaluates `x % 0` for rows a false condition
   excludes, the server does not. Masked.
 - `dml:*:txn:*` (first run): **test bug** — the stderr marker is an error and aborted the transaction.
@@ -53,6 +103,7 @@ issue: BUG 1 = #636 (MERGE bit), BUG 2 = #635 (collation filter), BUG 3 = #637, 
 - **BUG 2** `dml:delete:v3:server_error:…collation` (also a plain SELECT, default settings): a WHERE comparing
   two string columns of different collations is pushed by the catalog scan's filter and fails with error 468
   (457 through a CASE). Repro: `repro/filter_two_collations.test`. Still generated: qdiff / dmldiff will find it again.
+  (2026-11-27: fixed as #635.)
 - **BUG 3** `err:o:only:…column_has` : `order_pushdown true` + `ORDER BY k, k` -> error 169.
   Repro: `repro/order_pushdown_duplicate_key.test`.
 - BUG 1 repro: `repro/merge_set_bit_boolean_expression.test`.
@@ -79,6 +130,10 @@ Push rate of qdiff's queries: 9 of ~525 pushed whole before the pushable mode, 3
     EPH_DB=ephyra5 cargo test --test spatial -- --test-threads=1
     # EPHYRA_TESTS / EPHYRA_SEED / EPHYRA_REPLAY as in ephyra's README; details of each
     # failure land in .ephyra/findings/<signature>.txt, refused writes in .ephyra/refusals/
+
+`EPHYRA_SHRINK_MAX_STEPS=300` capped the shrinker in the runs of 2026-11-27 and 2026-12-01, after one run spun
+for 25 hours. The harness fix of 2026-12-02 removed that spin's likely cause (a poisoned `Once`), so the cap is
+not needed for a run to end; set it if a run stops making progress while it shrinks.
 
 ## 2026-11-27: uuid / binary comparisons added; rerun on main 6ddbcea5
 
@@ -119,7 +174,13 @@ Runs (shrink steps capped, `EPHYRA_SHRINK_MAX_STEPS=300`): qdiff 1500, roundtrip
    value of the G1 corpus a `GEOMETRY` holds, but two". Documented and not failed: the valid bit set where
    the server clears it (a line's rule "is not reproduced", a polygon "anything else is marked valid"); an
    invalid geography "the server writes in version 2"; a geography polygon is "the smaller part of the
-   sphere" (the reference is reoriented when its EnvelopeAngle is past 90).
+   sphere". The reference for one is `dbo.eph_pick`: per polygon, of its rings as written and reversed,
+   the direction whose `STArea()` is at most half the globe, with Z / M kept. (The first reference turned a
+   value when its `EnvelopeAngle()` was past 90, which is wrong for a thin triangle 179 degrees wide: see
+   the triage below.)
+   A geography is compared on five of the six paths: CTAS creates `geometry`, so there is no geography
+   reference for it. The read-back is not compared for a geography value holding a polygon, whose rings are
+   turned on the way in.
    A write refused where the server reads the text, and a value stored where the server refuses the text,
    are failures to triage.
 
