@@ -60,6 +60,10 @@ void SourceAccess::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
 		uint64_t used = 0;
 		std::vector<uint8_t> bytes;
 	};
+	if (AreReadsDirect()) {
+		ReadDirect(offset, dest, count);  // the scan's read ahead (spec 097 task 4 part 2): no window of this thread's
+		return;
+	}
 	static thread_local Window windows[WINDOWS];
 	static thread_local uint64_t tick = 0;
 	tick++;

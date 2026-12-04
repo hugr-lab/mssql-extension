@@ -219,6 +219,10 @@ public:
 	//! the arithmetic, and the chain is walked (Locate). False when the sums do not hold; `from` is located by the
 	//! walk (a pass's first block: the data set's head).
 	bool PlaceByStride(uint64_t from, uint64_t to) const;
+	//! Spec 097 task 4 part 2 (the scan's read-ahead): the blocks the arithmetic places (PlaceByStride) for data-set
+	//! bytes [logical, logical + count) read through the file, not decrypted or decoded, so ReadAt reads them from
+	//! the file layer's cache; false, the rest not read, at the first block no run places (the walk's to find).
+	bool PrefetchPlaced(uint64_t logical, uint64_t count) const;
 	//! The blocks read where the arithmetic put them (for the tests and the counters).
 	uint64_t PlacedReads() const {
 		return placed_reads_.load();

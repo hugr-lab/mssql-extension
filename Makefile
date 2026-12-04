@@ -47,7 +47,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # Custom targets (preserved from original Makefile)
 #
 
-.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout backup-oracle-build check-credential-logging leak-check help
+.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout test-backup-read-ahead backup-oracle-build check-credential-logging leak-check help
 
 # Bootstrap vcpkg if not present.
 # Spec 052 PR #127 CI fix: check for the toolchain file specifically, not just
@@ -1576,6 +1576,20 @@ test-backup-strict-layout:
 		{ echo "MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 did not make mssql_backup_strict_layout's default true" >&2; exit 1; }
 	MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
 		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests under strict_layout"
+
+# Spec 097 task 4 part 2: the backup SQL tests through the scan's read-ahead (ScanReadAhead), which runs for a remote
+# file only: MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local file too. As the strict lane, the variable is checked to take
+# effect first -- a scan under it schedules read-ahead jobs (DuckDB's AsyncTaskSchedule log, READ_AHEAD) -- or a
+# renamed variable would make the lane a second default run, green.
+test-backup-read-ahead:
+	@test "$$(MSSQL_TEST_BACKUP_READ_AHEAD=1 build/release/duckdb -unsigned -csv -noheader -c "SET threads = 4; \
+		SET logging_storage = 'memory'; CALL enable_logging(level := 'debug'); \
+		SELECT count(*) FROM mssql_backup_scan('test/data/backup/full_xpress.bak', 'dbo', 'events'); \
+		SELECT count(*) > 0 FROM duckdb_logs WHERE type = 'AsyncTaskSchedule' AND message LIKE '%READ_AHEAD%';" \
+		| tail -1)" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_READ_AHEAD=1 did not make a scan of a local file read ahead" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_READ_AHEAD=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests through the read-ahead"
 
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).

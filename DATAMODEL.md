@@ -1848,7 +1848,11 @@ flowchart LR
   thread keeping its last block, and locates a block from the marks of the span it walked so far (a
   mark per 256 KiB of the file, a span walked only up to the block read), a plain file's pages read in
   order come from the thread's 256 KiB read-ahead, and the pass search guesses an extent's group from the sample below
-  it. It adds the virtual `_mssql_page`, `_mssql_rid` (a heap row's
+  it. Over a remote file a task claims its units through DuckDB's `ScanReadAhead` (spec 097 task 4 part 2): units
+  ahead of the decode have their extents' blocks located and read on the ASYNC pool, not decoded
+  (`PageStore::PrefetchExtent`), into the external file cache, and a task whose unit's reads are not done parks
+  (BLOCKED); how far ahead is DuckDB's `read_ahead_depth` and memory reservation (`ReadAheadPays`: a rowstore's units,
+  a remote file among the backup's, every file's reads kept, not a container under strict_layout). It adds the virtual `_mssql_page`, `_mssql_rid` (a heap row's
   original place = its `%%physloc%%`; a clustered row's key and uniquifier) and `_mssql_page_lsn`.
 - **Values stored off row** (`backup_lob`, PR 2b for view definitions, rows since PR 3; forms
   measured in E21). A complex column's in-row bytes are told apart by their length: 16 a pointer to

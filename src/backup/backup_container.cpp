@@ -881,6 +881,27 @@ bool ContainerStream::Placed(uint64_t logical, ChainBlock &block, const StrideRu
 	return false;
 }
 
+bool ContainerStream::PrefetchPlaced(uint64_t logical, uint64_t count) const {
+	std::vector<uint8_t> bytes;
+	const uint64_t end = logical + count;
+	while (logical < end) {
+		ChainBlock block;
+		const StrideRun *run = nullptr;
+		if (!Placed(logical, block, run)) {
+			return false;
+		}
+		// DecodePlaced's read, the same bytes: its header checked there, where the block is decoded.
+		const uint64_t n = BLOCK_HEADER + block.payload;
+		if (block.physical > file_.Size() || n > file_.Size() - block.physical) {
+			return false;
+		}
+		bytes.resize(static_cast<size_t>(n));
+		file_.ReadAt(block.physical, bytes.data(), bytes.size());
+		logical = block.logical + block.output;
+	}
+	return true;
+}
+
 ContainerStream::Shared ContainerStream::DecodePlaced(const ChainBlock &block, const StrideRun &run) const {
 	// Its own bytes, not the thread's window: a block placed by arithmetic is read where it is wanted, as a plain
 	// backup's group is (a window is 256 KB: four blocks fetched for one over a remote file).

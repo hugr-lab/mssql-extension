@@ -277,6 +277,16 @@ struct ExtentCopy {
 	uint64_t next_block = NO_NEXT;
 };
 
+//! Spec 097 task 4 part 2: where PageIndex::PrefetchExtent read last, as an ExtentCopy keeps it for ReadExtent: the
+//! index and pass whose block it read, the extent, and the chain's next block after it (NO_NEXT: none).
+struct PrefetchCursor {
+	uint64_t index = 0;
+	size_t pass = 0;
+	uint16_t file = 0;
+	uint32_t first = 0;
+	uint64_t next_block = ExtentCopy::NO_NEXT;
+};
+
 //! Where a page's latest copy lies.
 struct PageLocation {
 	static constexpr uint64_t NO_BLOCK = ~uint64_t(0);
@@ -416,6 +426,15 @@ public:
 	//! (`expected` as for Locate). Each unit is the bytes ReadPage gives its page (one group per extent in every
 	//! pass, E12), checked by the caller (PageStore).
 	bool ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected = false) const;
+	//! Spec 097 task 4 part 2 (the scan's read-ahead): the bytes ReadExtent reads for the extent holding `page`, read
+	//! through the file layer and not decoded, so that a ReadExtent of it reads them from the file layer's cache.
+	//! Located as ReadExtent locates it: the chain's block after `cursor`'s when that is sure to be its latest copy and
+	//! its first page's header does not name another extent, else the search (its probes and windows kept as samples,
+	//! so ReadExtent finds it with no read). A family file's 64 KB; a searched container pass's block; nothing for
+	//! extents read through a container's data set (strict_layout, a pass mapped by its headers: the stream's walk
+	//! decodes). Never `expected`: an extent not found is ReadExtent's to look for. A FormatError is the caller's to
+	//! drop -- ReadExtent meets it again and says it.
+	void PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const;
 	//! Spec 087 (TDE): the database's DEK; ReadPage then decrypts this backup's own pages (not the base's,
 	//! which has its own): AES-CBC over bytes [96:8192], IV = u32 page id || u16 file id || 10 zero bytes (E4),
 	//! every page but the boot page (13) and the file header (15), which TDE leaves in clear, and a zero unit.
@@ -474,6 +493,12 @@ private:
 	//! ReadExtent's first try (spec 097 D8): extent `first` of `file` from the chain's block after the one `out` last
 	//! read, when that is sure to be its latest copy and its group names it.
 	bool ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const;
+	//! Whether the block after the one last read in pass `p` (its index in passes_) may be `extent`'s latest copy with
+	//! no search: the index's one family, a searched container pass, no later pass carrying the extent (a later pass
+	//! mapped by its headers answers at once; a searched one would search, so false).
+	bool NextBlockMayHold(size_t p, const ExtentId &extent) const;
+	//! PrefetchExtent's first try, as ReadNextBlock is ReadExtent's.
+	bool PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor &cursor) const;
 	//! The group of the block a resync located `at` (extent `first` of `file`) into `units` (`next` its chain's next
 	//! block), its pass's index in `pass_index`; false when its whole decode refuses it or its pages contradict it --
 	//! the pass then mapped by its headers (FallBack), so locating the extent again reads it from the map.

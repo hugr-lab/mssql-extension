@@ -1794,32 +1794,16 @@ bool PageIndex::ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) co
 	// that block is the extent's latest copy for sure: the index's one family, and no later pass carrying the extent.
 	// Its group must name the extent; a block of another (a gap: other objects' extents between) or none answers
 	// false, and the search finds it (the block decoded once more then).
-	if (out.index != id_ || out.next_block == ExtentCopy::NO_NEXT || out.file != file || first <= out.first ||
-		families_.size() != 1 || out.pass >= passes_.size()) {
+	if (out.index != id_ || out.next_block == ExtentCopy::NO_NEXT || out.file != file || first <= out.first) {
 		return false;
 	}
-	const IndexedPass &pass = passes_[out.pass];
 	ExtentId extent;
 	extent.file = file;
 	extent.extent = first / PAGES_PER_EXTENT;
-	for (size_t j = out.pass + 1; j < passes_.size(); j++) {
-		if (passes_[j].number <= pass.number) {
-			continue;
-		}
-		// A later pass holds the newer copy where it carries the extent. One mapped by its headers (a full's later
-		// passes) answers at once; a searched one would search: the search decides then.
-		if (passes_[j].Searched()) {
-			return false;
-		}
-		uint64_t position = 0;
-		bool by_block = false;
-		if (FindIn(j, extent, position, by_block)) {
-			return false;
-		}
-	}
-	if (!pass.Searched() || !pass.by_block) {
+	if (!NextBlockMayHold(out.pass, extent)) {
 		return false;
 	}
+	const IndexedPass &pass = passes_[out.pass];
 	const auto &medium = static_cast<const ContainerPassMedium &>(pass.search->Medium());
 	if (out.next_block >= medium.End()) {
 		return false;
@@ -1855,6 +1839,103 @@ bool PageIndex::ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) co
 	out.next_block = next;
 	out.by_next_block = true;
 	return true;
+}
+
+bool PageIndex::NextBlockMayHold(size_t p, const ExtentId &extent) const {
+	if (families_.size() != 1 || p >= passes_.size()) {
+		return false;
+	}
+	const IndexedPass &pass = passes_[p];
+	for (size_t j = p + 1; j < passes_.size(); j++) {
+		if (passes_[j].number <= pass.number) {
+			continue;
+		}
+		// A later pass holds the newer copy where it carries the extent. One mapped by its headers (a full's later
+		// passes) answers at once; a searched one would search: the search decides then.
+		if (passes_[j].Searched()) {
+			return false;
+		}
+		uint64_t position = 0;
+		bool by_block = false;
+		if (FindIn(j, extent, position, by_block)) {
+			return false;
+		}
+	}
+	return pass.Searched() && pass.by_block;
+}
+
+bool PageIndex::PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor &cursor) const {
+	if (cursor.index != id_ || cursor.next_block == ExtentCopy::NO_NEXT || cursor.file != file ||
+		first <= cursor.first) {
+		return false;
+	}
+	ExtentId extent;
+	extent.file = file;
+	extent.extent = first / PAGES_PER_EXTENT;
+	if (!NextBlockMayHold(cursor.pass, extent)) {
+		return false;
+	}
+	const auto &medium = static_cast<const ContainerPassMedium &>(passes_[cursor.pass].search->Medium());
+	if (cursor.next_block >= medium.End()) {
+		return false;
+	}
+	uint64_t next = ExtentCopy::NO_NEXT;
+	try {
+		if (!medium.PrefetchBlock(cursor.next_block, &extent, next)) {
+			return false;  // a gap's block, told by its first bytes: the search finds the extent
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return false;  // no 64 KB block there (a pass's boundary): the search decides
+	}
+	// Not kept as a sample: its units are not read here. ReadExtent keeps it when its decode names the extent.
+	cursor.first = first;
+	cursor.next_block = next;
+	return true;
+}
+
+void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
+	const uint32_t first = page - page % PAGES_PER_EXTENT;
+	if (PrefetchNextBlock(file, first, cursor)) {
+		return;
+	}
+	PageLocation at;
+	if (base_ && !LocateOnce(file, first, at)) {
+		base_->PrefetchExtent(file, first, cursor);	 // the base's copy, as ReadExtent reads it
+		return;
+	}
+	cursor.index = id_;
+	cursor.file = file;
+	cursor.first = first;
+	cursor.next_block = ExtentCopy::NO_NEXT;
+	if (!base_ && !Locate(file, first, at, false)) {
+		return;
+	}
+	if (at.block == PageLocation::NO_BLOCK) {
+		const uint64_t bytes = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+		const ContainerFamily *container = families_[at.family].container;
+		if (!container) {
+			// A family file's 64 KB, as ReadExtent reads them.
+			std::vector<uint8_t> group(static_cast<size_t>(bytes));
+			families_[at.family].stream->ReadAt(at.offset, group.data(), group.size());
+		} else if (container->stream) {
+			// A container's data set: the blocks the arithmetic places (D3), not those its walk finds (it decodes).
+			container->stream->PrefetchPlaced(at.offset, bytes);
+		}
+		return;
+	}
+	for (size_t i = 0; i < passes_.size(); i++) {
+		const IndexedPass &pass = passes_[i];
+		if (pass.number != at.pass || pass.family != at.family || !pass.Searched() || !pass.by_block) {
+			continue;
+		}
+		uint64_t next = ExtentCopy::NO_NEXT;
+		static_cast<const ContainerPassMedium &>(pass.search->Medium()).PrefetchBlock(at.block, nullptr, next);
+		cursor.pass = i;
+		cursor.next_block = next;
+		return;
+	}
 }
 
 bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected) const {
