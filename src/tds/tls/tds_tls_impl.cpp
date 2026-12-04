@@ -323,7 +323,6 @@ static BIO_METHOD *GetCustomBioMethod() {
 // Helper functions
 // =============================================================================
 
-// Helper to format OpenSSL error
 // The name of the group the handshake's key exchange used, or nullptr when it used none (RSA key transport, a
 // resumed TLS 1.2 session). SSL_get0_group_name is OpenSSL 3.2's; the Kerberos test image and the Linux unit-test
 // lane compile this file against the distribution's OpenSSL, which may be 3.0 (roborev 2805).
@@ -336,6 +335,7 @@ static const char *NegotiatedGroupName(SSL *ssl) {
 #endif
 }
 
+// Helper to format OpenSSL error
 static std::string FormatOpenSSLError() {
 	unsigned long err = ERR_get_error();
 	if (err == 0) {

@@ -204,6 +204,7 @@ Integrates with DuckDB's secret manager for credential storage.
 | `user` | VARCHAR | Yes | Login username |
 | `password` | VARCHAR | Yes | Redacted in duckdb_secrets() |
 | `use_encrypt` | BOOLEAN | No | TLS encryption (default: true) |
+| `encrypt` | VARCHAR | No | `'false'` / `'true'` / `'strict'` (spec 098: TDS 8.0, TLS before any TDS byte). Decides over `use_encrypt` when given; a contradiction between the two is refused at CREATE SECRET |
 | `catalog` | BOOLEAN | No | Catalog integration (default: true). Set false for serverless/restricted databases |
 
 ### Usage
