@@ -710,7 +710,7 @@ static std::shared_ptr<const ContentKey> ComputedContentKey(ClientContext &conte
 		// A wait the user's interrupt ended inside the service (a pending login, a session's grant) is the interrupt,
 		// whatever kind it answers: tresor's main UNAVAILABLE, its 0.2.0 FAILED or DENIED
 		// (https://hugr-lab.com/docs/tresor/next/reference#for-an-extension). Its lookups are checked the same way
-		// (FindCandidates, UnwrapChosen).
+		// (FindCandidates, UnwrapChosen, RequireBackupKeySecret's second).
 		if (context.IsInterrupted()) {
 			throw InterruptException();
 		}
@@ -820,6 +820,11 @@ void RequireBackupKeySecret(ClientContext &context, const std::string &path, con
 		}
 	}
 	if (!same && !chosen->holds_key) {
+		// The second lookup's wait interrupted lists or fetches nothing: the interrupt, not a key moved -- which would
+		// drop a good opened backup for files opened by path (KeysStillHeld; review of #735).
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		throw HeldKeyMovedError(StringUtil::Format(
 			"mssql backup: \"%s\" (%s): its key was unwrapped by the %s secret %s of storage %s, which the path no "
 			"longer selects (D3 takes %s of storage %s, which holds no key of its own): drop that secret, or open the "
