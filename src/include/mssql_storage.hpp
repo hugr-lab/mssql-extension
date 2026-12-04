@@ -333,13 +333,14 @@ string ResolveAppName(const MSSQLConnectionInfo &info);
 string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out);
 string MSSQLStrictWithTrustError();
 
-// Spec 098 D3, ServerCertificate. The first says whether the option can stand beside the others ("" when it
-// can); the second reads the file into info.server_certificate_der and throws, naming the file, when it
-// cannot be read or holds no certificate. Shared by the connection string, the URI and the secret.
 // Spec 098 D6: TlsKeyExchange against the Encrypt mode it is given beside AND against this build's OpenSSL
 // (a group name it does not know; `pq` where it has no ML-KEM). "" when it can be used. One function for the
 // connection string, the URI and CREATE SECRET, so each is refused before anything is dialled.
 string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode);
+
+// Spec 098 D3, ServerCertificate. The first says whether the option can stand beside the others ("" when it
+// can); the second reads the file into info.server_certificate_der and throws, naming the file, when it
+// cannot be read or holds no certificate. Shared by the connection string, the URI and the secret.
 string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode, bool trust_server_certificate);
 void MSSQLLoadServerCertificate(MSSQLConnectionInfo &info);
 
