@@ -92,6 +92,31 @@ DROP SECRET strict_shows_on;
 statement ok
 DROP SECRET strict_shows_default;
 
+# A NULL use_encrypt is "not given": beside encrypt, server_certificate or tls_key_exchange it must not be read
+# as a boolean (it threw an INTERNAL error; review 2836).
+statement ok
+CREATE SECRET strict_null_a (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, encrypt 'strict');
+
+statement ok
+CREATE SECRET strict_null_b (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, tls_key_exchange 'x25519');
+
+statement ok
+CREATE SECRET strict_null_c (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, server_certificate '/tmp/server.pem');
+
+query II
+SELECT name, regexp_extract(secret_string, 'use_encrypt=(\w+)', 1) FROM duckdb_secrets() WHERE name = 'strict_null_a';
+----
+strict_null_a	true
+
+statement ok
+DROP SECRET strict_null_a;
+
+statement ok
+DROP SECRET strict_null_b;
+
+statement ok
+DROP SECRET strict_null_c;
+
 statement ok
 CREATE SECRET strict_agree (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'false', use_encrypt false);
 

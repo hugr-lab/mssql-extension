@@ -183,6 +183,9 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 
 	// Handle optional use_encrypt parameter (defaults to true for security)
 	auto use_ssl_it = input.options.find(MSSQL_SECRET_USE_ENCRYPT);
+	// A NULL use_encrypt is "not given": it is stored and read as the default, as before spec 098. Reading it
+	// as a boolean threw an InternalException (review 2836).
+	const bool use_encrypt_given = use_ssl_it != input.options.end() && !use_ssl_it->second.IsNull();
 	if (use_ssl_it != input.options.end()) {
 		result->TrySetValue(MSSQL_SECRET_USE_ENCRYPT, input);
 	} else {
@@ -200,15 +203,14 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 		if (!encrypt_error.empty()) {
 			throw InvalidInputException("MSSQL Error: %s", encrypt_error);
 		}
-		if (use_ssl_it != input.options.end() &&
-			use_ssl_it->second.GetValue<bool>() != (mode != tds::EncryptMode::Off)) {
+		if (use_encrypt_given && use_ssl_it->second.GetValue<bool>() != (mode != tds::EncryptMode::Off)) {
 			throw InvalidInputException(
 				"MSSQL Error: the secret's 'encrypt' (%s) and 'use_encrypt' (%s) contradict "
 				"each other. Give one of them.",
 				encrypt_it->second.ToString(), use_ssl_it->second.ToString());
 		}
 		result->TrySetValue(MSSQL_SECRET_ENCRYPT, input);
-		if (use_ssl_it == input.options.end()) {
+		if (!use_encrypt_given) {
 			// use_encrypt was not written: store what `encrypt` means, not the default set above. Left at
 			// true, duckdb_secrets() showed use_encrypt=true for a secret whose login goes out in the clear
 			// -- the contradiction refused just above when the user writes both (review 2815).
@@ -234,7 +236,7 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 		tds::EncryptMode pin_mode = tds::EncryptMode::Mandatory;
 		if (encrypt_it != input.options.end()) {
 			MSSQLParseEncryptMode(encrypt_it->second.ToString(), pin_mode);	 // checked above
-		} else if (use_ssl_it != input.options.end() && !use_ssl_it->second.GetValue<bool>()) {
+		} else if (use_encrypt_given && !use_ssl_it->second.GetValue<bool>()) {
 			pin_mode = tds::EncryptMode::Off;
 		}
 		auto trust_given = input.options.find(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE);
@@ -254,7 +256,7 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 		tds::EncryptMode policy_mode = tds::EncryptMode::Mandatory;
 		if (encrypt_it != input.options.end()) {
 			MSSQLParseEncryptMode(encrypt_it->second.ToString(), policy_mode);	// checked above
-		} else if (use_ssl_it != input.options.end() && !use_ssl_it->second.GetValue<bool>()) {
+		} else if (use_encrypt_given && !use_ssl_it->second.GetValue<bool>()) {
 			policy_mode = tds::EncryptMode::Off;
 		}
 		const string policy_error = MSSQLValidateTlsKeyExchange(key_exchange_it->second.ToString(), policy_mode);
