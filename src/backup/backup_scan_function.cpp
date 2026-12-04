@@ -423,8 +423,12 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	//! pool (ScanReadAhead: its depth DuckDB's read_ahead_depth, its backlog bounded by a memory reservation); null
 	//! where it does not pay (ReadAheadPays).
 	std::unique_ptr<ScanReadAhead> read_ahead;
-	//! Set when the scan ends (a LIMIT met, an error, an interrupt): a unit's reads ahead stop at their next extent, so
-	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2).
+	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
+	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
+	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
+	//! early -- DuckDB tears a parked task down first (Executor::CancelTasks), and its job's drain runs queued reads
+	//! inline until its own are done, this still unset; ~ScanReadAhead cancels the rest. Measured on t10m, no GET and
+	//! no time more (the review of #731, spec 097).
 	std::shared_ptr<std::atomic<bool>> read_ahead_stop = std::make_shared<std::atomic<bool>>(false);
 	//! D17: a chunk's decoding is reserved before it runs (`chunk_bytes`, ChunkBound), against half
 	//! of the call's max_memory and DuckDB's memory (the EXTENSION tag), and released after it.
@@ -1297,7 +1301,8 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 //! Spec 097 task 4 part 2: the blocks of `unit`'s extents read ahead of its decode, on DuckDB's ASYNC pool, into the
 //! file layer's cache (ReadAheadPays: kept there for the decode that follows), located as the decode locates them and
 //! not decoded (PageStore::PrefetchExtent): each extent once, for its first live page the unit lists, as NextPage
-//! reads it.
+//! reads it. Under recovery := true by the copies' allocation (spec 090): a page the tail laid out is read as it is
+//! decoded, one it freed may be read ahead for nothing.
 unique_ptr<AsyncTask> UnitReads(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
 								const UnitAhead &unit) {
 	constexpr idx_t EXTENT_BYTES = static_cast<idx_t>(PAGES_PER_EXTENT) * PAGE_SIZE;

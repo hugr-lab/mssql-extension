@@ -612,6 +612,40 @@ scans (the owner's rule: DuckDB's tasks and reservations, no threads or buffers 
   - Not changed: the next block followed on its first bytes (above); the first rows of a table of many small
     partitions wait for the partitions listed ahead (DuckDB's `AcquireJob` fills its queue first, each new partition's
     IAM chain read under the claim -- the same listings one after another as before, ahead of the decode now).
+- **The review of #731** (approved; one low point, read against the source). On any end of the query but Ctrl-C -- an
+  error, `max_execution_time`, a result closed early -- the reads ahead are not stopped before the parked tasks settle.
+  DuckDB destroys a parked task (`Executor::CancelTasks`) before the scan's global state, and its job's drain (`SettleIO`
+  -> `WaitForIO`) runs queued reads inline, any unit's, until its own are done, while `read_ahead_stop` is still unset.
+  Confirmed against DuckDB's source and a trace: the units' reads went on after the teardown, unstopped. **Not changed
+  (owner, 2026-12-05): measured, it costs nothing.**
+  - A stop set by a task torn down holding its job (`~ScanLocalState`) was built and measured over the lab's MinIO at
+    100 ms each way. t10m was failed by an error at 5 % and at 30 % of its rows (medians of 3, interleaved):
+
+    | backup | without the stop | with the stop |
+    |---|---|---|
+    | MS_XPRESS, error at 5 % | 1.42 s, 23 GETs | 1.43 s, 23 GETs |
+    | MS_XPRESS, error at 30 % | 1.98 s, 35 GETs | 2.24 s, 38 GETs |
+    | plain, error at 30 % | 1.93 s, 134 GETs | 1.95 s, 138 GETs |
+
+  - Why it costs nothing:
+    - A parked task's drain runs queued reads only while its own are in flight, about a unit's.
+    - `~ScanReadAhead` then cancels the rest.
+    - A unit's blocks are asked for at its first extents, so a read in flight has little left past its next extent.
+      Measured on units of `UNIT_PAGES` (one or two 2 MiB cache blocks); units cut longer for wide rows, up to
+      `MAX_UNIT_PAGES` (eight blocks), were not.
+  - Why it is not tested: no check over the committed samples told the two apart. Their largest table is five 64 KB
+    cache blocks, two or three extents a unit. Counting the reads after a failure did not tell them apart, and neither did
+    the stop's own debug log: without the stop, the scan's state goes as the reads in flight end.
+  - `read_ahead_stop`'s comment now says so.
+  - Found as the branch was rebased (a fresh review), documented, not changed:
+    - Under `recovery := true` (spec 090 PR 1, merged after this was built), the read ahead locates a unit's extents by
+      the copies' allocation (`PageStore::PrefetchExtent`, `allocation_.IsLive`), and the decode by the recovered one
+      (`data.Store()`, `IsLive`).
+      - A page the tail laid out is read as it is decoded; one the tail freed may be read ahead for nothing.
+      - No row changes, and it concerns a few pages.
+    - A read ahead's error is dropped (`catch (...)`); the decode meets it again on the scan's thread, in the scan's
+      words. #733 logs a warm-up's errors that are neither I/O nor an interrupt; the read ahead does not. An error only
+      an ASYNC thread could meet (a file binding) would leave it doing nothing, slower and no less correct.
 - **Left.** At 100 ms the t10m scan keeps ~5 GETs in flight of the 57 jobs queued: each job's own search (a probe,
   then its window) is a round trip or two before its blocks are known, and a small table's start -- its partition's
   IAM pages, then its first units' searches -- is serial; the IAM chains could be read ahead too. The open's and the
