@@ -130,6 +130,34 @@ void TestTrustServerCertificate() {
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519,secp384r1", false)
 				  .find("must be 'any', 'pq' or a colon-separated list") != std::string::npos,
 		  "a value that is no word and no group list is refused");
+	// Spec 098 D3: ServerCertificate, beside the options it can and cannot stand with. (The file is read when
+	// the info is built; these are the refusals made before that.)
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=false;ServerCertificate=/tmp/c.pem", false)
+				  .find("ServerCertificate needs TLS") != std::string::npos,
+		  "ServerCertificate with Encrypt=false is refused: there is no certificate");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(
+			  BASE + ";TrustServerCertificate=yes;ServerCertificate=/tmp/c.pem", false)
+				  .find("contradict each other") != std::string::npos,
+		  "ServerCertificate with TrustServerCertificate=true is refused: one certificate, or any");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=Strict;ServerCertificate=/tmp/c.pem", false)
+				  .empty() &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";ServerCertificate=/tmp/c.pem", false).empty() &&
+			  MSSQLConnectionInfo::ValidateConnectionString(
+				  BASE + ";Encrypt=Strict;TlsKeyExchange=pq;ServerCertificate=/tmp/c.pem", false)
+				  .empty(),
+		  "ServerCertificate is taken with Encrypt=Strict, with Encrypt=true, and beside TlsKeyExchange");
+	{
+		std::string thrown;
+		try {
+			MSSQLConnectionInfo::FromConnectionString(BASE + ";ServerCertificate=/nonexistent/dir/server.pem");
+		} catch (std::exception &e) {
+			thrown = e.what();
+		}
+		Check(thrown.find("ServerCertificate") != std::string::npos &&
+				  thrown.find("cannot be opened") != std::string::npos &&
+				  thrown.find("/nonexistent/dir/server.pem") != std::string::npos,
+			  "a certificate file that is not there fails when the options are read, naming it (" + thrown + ")");
+	}
 }
 
 void TestPort() {

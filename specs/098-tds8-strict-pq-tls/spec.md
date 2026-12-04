@@ -268,7 +268,7 @@ Two things follow:
   a CA and a server certificate, mounts them (`network.tlscert` / `network.tlskey` in `mssql.conf`) and
   gives the client the CA through `SSL_CERT_FILE`, which `LoadPlatformTrustStore` already honours.
 - `ServerCertificate` (pinning one certificate file, SqlClient 5.1) is the drivers' answer for a server
-  with no CA. It is a small addition to `TlsOptions` and belongs with this spec **(proposed: PR 4)**.
+  with no CA. Built in PR 4 (§ PR 4 as built).
 
 ### D4. Routing, named instances, FEDAUTH
 
@@ -366,7 +366,7 @@ recording is worth.
 | 1 | **Done but for the strict lane** (see below). D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
 | 2 | **Done.** D5: the `mssql_pool_stats` columns `tls_version`, `tls_cipher`, `tls_key_exchange`, the pool's most recent successful login's (Acquire's creation and Prewarm alike), NULL under `Encrypt=false` and before a first login. `pool_stats_tls.test` runs on both lanes; `pool_stats_tls_off.test` (Encrypt=false) is the strict lane's fourth exclusion. Measured on 2022, TDS 7.4: `TLSv1.2`, `ECDHE-RSA-AES128-GCM-SHA256`, `x25519`. |
 | 3 | **Done** (§ PR 3 as built). D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. Still [measure]: E3 on Windows, E5. |
-| 4 | `ServerCertificate`. |
+| 4 | **Done** (§ PR 4 as built). `ServerCertificate`. |
 | 5 | E4 and whatever Azure's gateway needs. |
 
 ### PR 1 as built
@@ -435,6 +435,34 @@ This is the first post-quantum key exchange the extension itself has made with a
 server is a hand-patched container (not a supported configuration); Windows with Schannel's ML-KEM groups is
 E3's remaining half. The `openssl` command-line tool crashes in that image under Apple `container` (it ran
 under Docker Desktop for E1), so the server's certificate was made in the stock container and copied in.
+
+### PR 4 as built: `ServerCertificate`
+
+- The option names a file (PEM or DER) with the one certificate the server may present. `TlsOptions` carries
+  its DER (`pinned_certificate_der`); `TlsImpl::Initialize` turns the chain and name checks off when it is
+  set, and `TlsImpl::Handshake` compares the peer's certificate with it byte for byte before
+  `handshake_complete` (`CERT_PIN_MISMATCH`), beside the key exchange check and for the same reason.
+- **Decided here:** the pin replaces the chain and the name, it does not add to them (SqlClient's
+  semantics: an exact match). The file is read once, when the connection info is built, not at every login:
+  the pool must not go on reading a path that may since have been replaced, and a database attached before
+  `enable_external_access = false` reads no file afterwards. A secret stores the path. The pin applies to
+  every routing hop, so a redirected login fails it.
+- Refused when parsed: with `Encrypt=false`, with `TrustServerCertificate=true`, and a file that cannot be
+  opened or holds no certificate.
+- Tests: `TestServerCertificatePin` (PEM and DER read as one certificate; the pinned one accepted though
+  self-signed and for another name; another refused with both fingerprints and nothing sent; without the
+  pin the same server refused; both framings); `test_connection_string`, `attach_encrypt_strict.test`.
+
+Live, SQL Server 2025 on Apple `container`, a self-signed certificate (`CN=internal-sql-07`) configured, no CA
+anywhere:
+
+| Options | Result |
+|---|---|
+| `Encrypt=Strict` | refused: "certificate verification failed for localhost: self-signed certificate …" |
+| `Encrypt=Strict;ServerCertificate=<the server's>` | connects: TLSv1.3, `0x08000000`; the debug line says "peer certificate pinned (ServerCertificate)" |
+| `Encrypt=Strict;ServerCertificate=<another, same subject>` | refused: "the server's certificate is not the one in ServerCertificate …" with both fingerprints |
+| `Encrypt=true;ServerCertificate=<the server's>` | connects: TLSv1.2, `0x74000004` |
+| `Encrypt=true;ServerCertificate=<another>` | refused the same way |
 
 ### PR 1b: the strict lane, as built
 

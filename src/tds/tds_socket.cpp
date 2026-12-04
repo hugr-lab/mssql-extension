@@ -724,8 +724,9 @@ static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 		// Not HandshakeError's advice: TrustServerCertificate is refused under strict (spec 098 D3).
 		return tls.GetLastError() +
 			   ". Encrypt=Strict always verifies the certificate: name its CA in SSL_CERT_FILE if the system's "
-			   "trust store does not have it, or set HostNameInCertificate=<name> if the certificate is valid "
-			   "but issued for a different name";
+			   "trust store does not have it, set HostNameInCertificate=<name> if the certificate is valid "
+			   "but issued for a different name, or give the certificate itself in ServerCertificate=<file> "
+			   "if it has no CA";
 	}
 	return HandshakeError(tls);
 }
@@ -734,6 +735,12 @@ static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 // alert says nothing about the option that caused it.
 static std::string HandshakeFailureText(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
 	const TlsErrorCode code = tls.GetLastErrorCode();
+	if (code == TlsErrorCode::CERT_PIN_MISMATCH) {
+		// Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
+		return "TLS handshake failed: " + tls.GetLastError() +
+			   ". If the server's certificate was replaced, put the new one in the file; if not, this is not "
+			   "the server the file was taken from";
+	}
 	const bool has_policy = !options.groups.empty() || !options.required_groups.empty();
 	// CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a hello that shares no group with it by closing the
 	// connection, with no alert (measured: stock 2025 on OpenSSL 3.0 under TlsKeyExchange=pq), which without

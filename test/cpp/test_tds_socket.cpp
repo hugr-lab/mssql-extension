@@ -22,6 +22,7 @@ int main() {
 #include <openssl/bn.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -37,6 +38,7 @@ int main() {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -1232,6 +1234,130 @@ void TestKeyExchangePolicy() {
 #endif
 }
 
+//! Spec 098 D3: ServerCertificate. The server's certificate must be the one in the file, byte for byte, and
+//! that check replaces the chain and the name.
+void TestServerCertificatePin(const ServerIdentity &identity) {
+	std::cout << "ServerCertificate (TlsOptions::pinned_certificate_der)" << std::endl;
+	char directory[] = "/tmp/mssql_pin_XXXXXX";
+	if (!mkdtemp(directory)) {
+		Check(false, "a temporary directory for the certificate files");
+		return;
+	}
+	const std::string dir = directory;
+	const ServerIdentity other;	 // another key, another certificate, the same subject
+	auto write = [](const std::string &path, X509 *certificate, bool pem) {
+		BIO *file = BIO_new_file(path.c_str(), "wb");
+		const int ok = pem ? PEM_write_bio_X509(file, certificate) : i2d_X509_bio(file, certificate);
+		BIO_free(file);
+		return ok == 1;
+	};
+	Check(write(dir + "/server.pem", identity.cert, true) && write(dir + "/server.cer", identity.cert, false) &&
+			  write(dir + "/other.pem", other.cert, true),
+		  "the certificates written as PEM and DER");
+	{
+		std::ofstream garbage(dir + "/garbage.pem");
+		garbage << "this is not a certificate\n";
+	}
+
+	std::string der, der_from_cer, other_der, sha, sha_cer, other_sha, error;
+	Check(duckdb::tds::LoadCertificateFile(dir + "/server.pem", der, sha, error) && !der.empty() && sha.size() == 64,
+		  "a PEM file is read (" + error + ")");
+	Check(duckdb::tds::LoadCertificateFile(dir + "/server.cer", der_from_cer, sha_cer, error) && der_from_cer == der &&
+			  sha_cer == sha,
+		  "a DER file is read, and is the same certificate");
+	Check(duckdb::tds::LoadCertificateFile(dir + "/other.pem", other_der, other_sha, error) && other_der != der &&
+			  other_sha != sha,
+		  "another certificate has another fingerprint");
+	std::string none, none_sha;
+	Check(!duckdb::tds::LoadCertificateFile(dir + "/absent.pem", none, none_sha, error) &&
+			  error.find("cannot be opened") != std::string::npos && none.empty(),
+		  "a file that is not there is refused by name (" + error + ")");
+	Check(!duckdb::tds::LoadCertificateFile(dir + "/garbage.pem", none, none_sha, error) &&
+			  error.find("holds no certificate") != std::string::npos,
+		  "a file with no certificate in it is refused (" + error + ")");
+
+	struct Run {
+		bool enabled;
+		std::string error;
+		StrictSeen seen;
+	};
+	auto strict_run = [&identity](const TlsOptions &options) {
+		Run result;
+		Pair pair;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(result.seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		// The name given is one the certificate does not carry: with a pin, the name is not what is checked.
+		result.enabled = pair.socket.EnableTls(packet_id, 5000, "another.name.invalid", options, TlsFraming::Direct);
+		result.error = pair.socket.GetLastError();
+		if (result.enabled) {
+			const Bytes login = Pattern(64, 5);
+			pair.socket.Send(login);
+			uint8_t buffer[128];
+			pair.socket.Receive(buffer, sizeof(buffer), 2000);
+		}
+		pair.socket.Close();
+		server.join();
+		return result;
+	};
+
+	TlsOptions pinned;
+	pinned.alpn = TDS_8_ALPN;
+	pinned.verify_certificate = true;  // as Encrypt=Strict has it; the pin stands in for the chain and the name
+	pinned.pinned_certificate_der = der;
+	pinned.pinned_certificate_source = dir + "/server.pem";
+	{
+		const Run r = strict_run(pinned);
+		Check(r.enabled && !r.seen.application.empty(),
+			  "the pinned certificate is accepted, self-signed and for another name as it is (" + r.error + ")");
+	}
+	{
+		TlsOptions wrong = pinned;
+		wrong.pinned_certificate_der = other_der;
+		wrong.pinned_certificate_source = dir + "/other.pem";
+		const Run r = strict_run(wrong);
+		Check(!r.enabled && r.seen.application.empty(), "another certificate than the pinned one: nothing is sent");
+		Check(r.error.find("is not the one in ServerCertificate") != std::string::npos &&
+				  r.error.find(sha) != std::string::npos && r.error.find(other_sha) != std::string::npos &&
+				  r.error.find("TrustServerCertificate") == std::string::npos,
+			  "the error gives both fingerprints and does not advise trusting it (" + r.error + ")");
+	}
+	{
+		// Without a pin the same server is refused: the certificate is self-signed. The pin is what let it in.
+		TlsOptions unpinned = pinned;
+		unpinned.pinned_certificate_der.clear();
+		const Run r = strict_run(unpinned);
+		Check(!r.enabled && r.error.find("certificate verification failed") != std::string::npos,
+			  "without the pin the chain is checked, and this certificate fails it");
+	}
+	{
+		// TDS 7.x framing: the same check, the handshake inside PRELOGIN packets.
+		for (const bool right : {true, false}) {
+			TlsOptions options;
+			options.pinned_certificate_der = right ? der : other_der;
+			options.pinned_certificate_source = right ? "server.pem" : "other.pem";
+			Pair pair;
+			ServerSeen seen;
+			std::thread server(ServeTls, pair.peer, std::cref(identity), ServerFault::None, size_t(1), TLS1_2_VERSION,
+							   std::ref(seen));
+			pair.peer = -1;
+			uint8_t packet_id = 1;
+			const bool enabled = pair.socket.EnableTls(packet_id, 5000, "another.name.invalid", options);
+			const std::string error = pair.socket.GetLastError();
+			pair.socket.Close();
+			server.join();
+			Check(enabled == right && (right || error.find("is not the one in ServerCertificate") != std::string::npos),
+				  std::string("TDS 7.x framing: ") +
+					  (right ? "the pinned certificate is accepted" : "another is refused") + " (" + error + ")");
+		}
+	}
+	for (const char *name : {"/server.pem", "/server.cer", "/other.pem", "/garbage.pem"}) {
+		::unlink((dir + name).c_str());
+	}
+	::rmdir(directory);
+}
+
 void TestTheRest(const ServerIdentity &identity) {
 	std::cout << "Moves, SendPacket, failures after the dial" << std::endl;
 	{
@@ -1613,6 +1739,7 @@ int main() {
 	TestEnableTls(identity);
 	TestStrictTls(identity);
 	TestKeyExchangePolicy();
+	TestServerCertificatePin(identity);
 	TestTheRest(identity);
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
 	TestTransport();

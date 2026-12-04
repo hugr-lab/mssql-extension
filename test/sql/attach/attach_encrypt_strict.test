@@ -171,6 +171,50 @@ CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u
 ----
 TlsKeyExchange needs TLS
 
+# Spec 098 D3: ServerCertificate, the file holding the one certificate the server may present. Its refusals
+# are made before anything is dialled, and so is reading the file.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=false;ServerCertificate=/tmp/server.pem' AS strict_p1 (TYPE mssql);
+----
+ServerCertificate needs TLS
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;TrustServerCertificate=yes;ServerCertificate=/tmp/server.pem' AS strict_p2 (TYPE mssql);
+----
+ServerCertificate and TrustServerCertificate=true contradict each other
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;ServerCertificate=/nonexistent/dir/server.pem' AS strict_p3 (TYPE mssql);
+----
+cannot be opened
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strict&servercertificate=/nonexistent/dir/server.pem' AS strict_p4 (TYPE mssql);
+----
+cannot be opened
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt false, server_certificate '/tmp/server.pem');
+----
+ServerCertificate needs TLS
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', trust_server_certificate true, server_certificate '/tmp/server.pem');
+----
+contradict each other
+
+# The secret keeps the path; the file is read at ATTACH, so a secret can be created before the file is there.
+statement ok
+CREATE SECRET strict_pin (TYPE mssql, host 'nonexistent.invalid.host', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', server_certificate '/nonexistent/dir/server.pem');
+
+statement error
+ATTACH '' AS strict_p5 (TYPE mssql, SECRET strict_pin);
+----
+cannot be opened
+
+statement ok
+DROP SECRET strict_pin;
+
 query I
 SELECT COUNT(*) FROM duckdb_databases() WHERE database_name LIKE 'strict_%';
 ----

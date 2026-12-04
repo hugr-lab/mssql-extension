@@ -12,6 +12,8 @@
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -104,6 +106,10 @@ struct TlsImplContext {
 
 	// Spec 098 D6: the groups the negotiated key exchange must be one of, colon-separated ("" for any).
 	std::string required_groups;
+
+	// Spec 098 D3: the pinned certificate (DER) and what the user called it; empty for none.
+	std::string pinned_certificate_der;
+	std::string pinned_certificate_source;
 
 	// Spec 098: set while Handshake runs on the socket itself (no callbacks: TDS 8.0's framing). The socket
 	// is a blocking one, so the BIO's read waits for it to be readable up to this deadline first; without
@@ -339,6 +345,23 @@ static const char *NegotiatedGroupName(SSL *ssl) {
 #endif
 }
 
+// The SHA-256 of `bytes`, in lower-case hex: a certificate's fingerprint as `openssl x509 -fingerprint -sha256`
+// gives it, less the colons.
+static std::string Sha256Hex(const std::string &bytes) {
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int length = 0;
+	if (EVP_Digest(bytes.data(), bytes.size(), digest, &length, EVP_sha256(), nullptr) != 1) {
+		return "(unavailable)";
+	}
+	static const char *const digits = "0123456789abcdef";
+	std::string hex;
+	for (unsigned int i = 0; i < length; i++) {
+		hex += digits[digest[i] >> 4];
+		hex += digits[digest[i] & 0xF];
+	}
+	return hex;
+}
+
 // Whether `group` is one of the colon-separated names in `list`, ignoring case (spec 098 D6).
 static bool GroupIsOneOf(const std::string &group, const std::string &list) {
 	if (group.empty()) {
@@ -516,9 +539,12 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 
 	// Spec 074 D2: TrustServerCertificate=false verifies the chain against the
 	// platform store and (in WrapSocket) the name; =true accepts any certificate.
-	ctx_->verify_certificate = options.verify_certificate;
+	// Spec 098 D3: a pinned certificate replaces both -- the exact match is made in Handshake.
+	ctx_->pinned_certificate_der = options.pinned_certificate_der;
+	ctx_->pinned_certificate_source = options.pinned_certificate_source;
+	ctx_->verify_certificate = options.verify_certificate && options.pinned_certificate_der.empty();
 	ctx_->expected_host = options.expected_host;
-	if (options.verify_certificate) {
+	if (ctx_->verify_certificate) {
 		SSL_CTX_set_verify(ctx_->ssl_ctx, SSL_VERIFY_PEER, nullptr);
 		LoadPlatformTrustStore(ctx_->ssl_ctx);
 	} else {
@@ -767,6 +793,32 @@ bool TlsImpl::Handshake(int timeout_ms) {
 							chosen.empty() ? "(none)" : chosen.c_str());
 	}
 
+	// Spec 098 D3: ServerCertificate. The server's certificate must be the pinned one, byte for byte. Here,
+	// before the handshake is reported complete, for the same reason as the key exchange policy below: no
+	// login may follow a handshake with another server.
+	if (!ctx_->pinned_certificate_der.empty()) {
+		std::string presented;
+		X509 *peer = SSL_get1_peer_certificate(ctx_->ssl);
+		if (peer) {
+			unsigned char *encoded = nullptr;
+			const int length = i2d_X509(peer, &encoded);
+			if (length > 0) {
+				presented.assign(reinterpret_cast<const char *>(encoded), static_cast<size_t>(length));
+			}
+			OPENSSL_free(encoded);
+			X509_free(peer);
+		}
+		if (presented != ctx_->pinned_certificate_der) {
+			ctx_->last_error_code = 15;	 // CERT_PIN_MISMATCH
+			ctx_->last_error = "the server's certificate is not the one in ServerCertificate (" +
+							   ctx_->pinned_certificate_source + "): the server presented " +
+							   (presented.empty() ? std::string("no certificate") : "SHA-256 " + Sha256Hex(presented)) +
+							   ", the file holds SHA-256 " + Sha256Hex(ctx_->pinned_certificate_der);
+			MSSQL_TLS_DEBUG_LOG(1, "Handshake: FAILED - %s", ctx_->last_error.c_str());
+			return false;
+		}
+	}
+
 	// Spec 098 D6: the key exchange policy, checked HERE so the handshake is not reported complete -- and no
 	// LOGIN7 can follow -- on a key exchange the policy does not allow. Offering only the allowed groups
 	// already makes a TLS 1.3 server without them fail the handshake; this is the rule itself, for anything
@@ -792,7 +844,9 @@ bool TlsImpl::Handshake(int timeout_ms) {
 	const char *group = NegotiatedGroupName(ctx_->ssl);
 	MSSQL_TLS_DEBUG_LOG(1, "Handshake: SUCCESS - %s, %s, key exchange %s, peer certificate %s",
 						version ? version : "unknown", cipher ? cipher : "unknown", group ? group : "unknown",
-						ctx_->verify_certificate ? "verified" : "not verified (TrustServerCertificate)");
+						!ctx_->pinned_certificate_der.empty() ? "pinned (ServerCertificate)"
+						: ctx_->verify_certificate			  ? "verified"
+															  : "not verified (TrustServerCertificate)");
 
 	return true;
 }
@@ -1042,6 +1096,45 @@ std::string TlsImpl::GetKeyExchangeGroup() const {
 	}
 	const char *group = NegotiatedGroupName(ctx_->ssl);
 	return group ? group : "";
+}
+
+bool LoadCertificateFile(const std::string &path, std::string &der, std::string &sha256, std::string &error) {
+	der.clear();
+	sha256.clear();
+	ClearOpenSSLErrors();
+	BIO *file = BIO_new_file(path.c_str(), "rb");
+	if (!file) {
+		ClearOpenSSLErrors();
+		error = "the certificate file '" + path + "' cannot be opened";
+		return false;
+	}
+	// PEM first (it is text and unmistakable), then the same bytes as DER, which is what a .cer usually is.
+	X509 *certificate = PEM_read_bio_X509(file, nullptr, nullptr, nullptr);
+	if (!certificate) {
+		ClearOpenSSLErrors();
+		if (BIO_reset(file) == 0) {
+			certificate = d2i_X509_bio(file, nullptr);
+		}
+	}
+	BIO_free(file);
+	if (!certificate) {
+		ClearOpenSSLErrors();
+		error = "the file '" + path + "' holds no certificate (PEM or DER is expected)";
+		return false;
+	}
+	unsigned char *encoded = nullptr;
+	const int length = i2d_X509(certificate, &encoded);
+	X509_free(certificate);
+	if (length <= 0) {
+		OPENSSL_free(encoded);
+		ClearOpenSSLErrors();
+		error = "the certificate in '" + path + "' could not be encoded";
+		return false;
+	}
+	der.assign(reinterpret_cast<const char *>(encoded), static_cast<size_t>(length));
+	OPENSSL_free(encoded);
+	sha256 = Sha256Hex(der);
+	return true;
 }
 
 }  // namespace tds

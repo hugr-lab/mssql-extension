@@ -226,6 +226,27 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 	result->TrySetValue(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE, input);
 	result->TrySetValue(MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE, input);
 
+	// Spec 098 D3: the pinned certificate's PATH. Its combination with the other options is refused here; the
+	// file is read at ATTACH (the secret may be created where the file is not yet in place, and a secret
+	// persisted to disk must not carry a copy of a certificate that is later replaced).
+	auto pin_it = input.options.find(MSSQL_SECRET_SERVER_CERTIFICATE);
+	if (pin_it != input.options.end() && !pin_it->second.IsNull()) {
+		tds::EncryptMode pin_mode = tds::EncryptMode::Mandatory;
+		if (encrypt_it != input.options.end()) {
+			MSSQLParseEncryptMode(encrypt_it->second.ToString(), pin_mode);	 // checked above
+		} else if (use_ssl_it != input.options.end() && !use_ssl_it->second.GetValue<bool>()) {
+			pin_mode = tds::EncryptMode::Off;
+		}
+		auto trust_given = input.options.find(MSSQL_SECRET_TRUST_SERVER_CERTIFICATE);
+		const bool trusts =
+			trust_given != input.options.end() && !trust_given->second.IsNull() && trust_given->second.GetValue<bool>();
+		const string pin_error = MSSQLValidateServerCertificate(pin_it->second.ToString(), pin_mode, trusts);
+		if (!pin_error.empty()) {
+			throw InvalidInputException("MSSQL Error: %s", pin_error);
+		}
+		result->TrySetValue(MSSQL_SECRET_SERVER_CERTIFICATE, input);
+	}
+
 	// Spec 098 D6: the key exchange policy, refused here against the secret's own Encrypt so that a secret
 	// that could never connect is not created (`pq` needs encrypt 'strict').
 	auto key_exchange_it = input.options.find(MSSQL_SECRET_TLS_KEY_EXCHANGE);
@@ -308,6 +329,7 @@ void RegisterMSSQLSecretType(ExtensionLoader &loader) {
 	create_func.named_parameters[MSSQL_SECRET_TRUST_SERVER_CERTIFICATE] = LogicalType::BOOLEAN;	 // Optional, spec 074
 	create_func.named_parameters[MSSQL_SECRET_HOST_NAME_IN_CERTIFICATE] = LogicalType::VARCHAR;	 // Optional, spec 074
 	create_func.named_parameters[MSSQL_SECRET_TLS_KEY_EXCHANGE] = LogicalType::VARCHAR;			 // Optional, spec 098
+	create_func.named_parameters[MSSQL_SECRET_SERVER_CERTIFICATE] = LogicalType::VARCHAR;		 // Optional, spec 098
 	create_func.named_parameters[MSSQL_SECRET_CATALOG] = LogicalType::BOOLEAN;		 // Optional, defaults to true
 	create_func.named_parameters[MSSQL_SECRET_AZURE_SECRET] = LogicalType::VARCHAR;	 // Optional, for Azure AD auth
 	create_func.named_parameters[MSSQL_SECRET_AZURE_TENANT_ID] =
