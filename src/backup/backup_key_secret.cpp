@@ -662,6 +662,11 @@ static void FindCandidates(ClientContext &context, const std::string &path, cons
 			candidates.push_back(std::move(c));
 		}
 	}
+	// A lookup the user's interrupt ended inside a storage (tresor's login or grant wait) lists nothing: the
+	// interrupt, not a missing key (follow-up of #692).
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
 }
 
 //! D12, a computed key: the chosen secret's storage unwraps `wrapped` (duckdb-ext-common's secret_compute, spec 020:
@@ -702,6 +707,13 @@ static std::shared_ptr<const ContentKey> ComputedContentKey(ClientContext &conte
 										": the key does not unwrap with the secret's key (not the certificate "
 										"the backup was encrypted with), or its storage failed to unwrap it";
 	if (!compute->Compute(context, request, out, error)) {
+		// A wait the user's interrupt ended inside the service (a pending login, a session's grant) is the interrupt,
+		// whatever kind it answers: tresor's main UNAVAILABLE, its 0.2.0 FAILED or DENIED
+		// (https://hugr-lab.com/docs/tresor/next/reference#for-an-extension). Its lookups are checked the same way
+		// (FindCandidates, UnwrapChosen).
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
 		const std::string message = BriefError(error.Message());
 		switch (error.kind) {
 		case ComputeErrorKind::DENIED:
@@ -721,6 +733,9 @@ static std::shared_ptr<const ContentKey> ComputedContentKey(ClientContext &conte
 		key.computed = true;
 		return std::make_shared<const ContentKey>(std::move(key));
 	} catch (FormatError &) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();	 // as a refused input does: the two stay one answer
+		}
 		throw InvalidInputException(does_not_unwrap);
 	}
 }
@@ -837,6 +852,9 @@ static std::shared_ptr<const ContentKey> UnwrapChosen(ClientContext &context, co
 	auto transaction = CatalogTransaction::GetSystemCatalogTransaction(context);
 	auto entry = SecretManager::Get(context).GetSecretByName(transaction, chosen->name, chosen->storage);
 	if (!entry || !entry->secret) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();	 // the lookup's wait interrupted, not the secret gone
+		}
 		throw InvalidInputException("mssql backup: the %s secret %s of storage %s is gone", TYPE, chosen->name,
 									chosen->storage);
 	}

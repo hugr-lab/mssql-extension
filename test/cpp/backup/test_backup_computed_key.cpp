@@ -103,9 +103,13 @@ public:
 		stored[name] = secret->Clone();
 		return Entry(Served(*stored[name], false));
 	}
-	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction>) override {
+	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction> transaction) override {
 		std::lock_guard<std::mutex> guard(lock);
 		vector<SecretEntry> out;
+		if (interrupt_lookups && transaction && transaction->context) {
+			transaction->context->Interrupt();
+			return out;
+		}
 		for (auto &kv : stored) {
 			out.push_back(*Entry(Served(*kv.second, false)));
 		}
@@ -140,6 +144,8 @@ public:
 
 	//! A fetch's failure, for the tests of D3's rule (review of #692): "", "io" or "permission".
 	std::string throws;
+	//! Ctrl-C during the storage's own wait (tresor's login or grant) while it lists or fetches: it answers nothing.
+	bool interrupt_lookups = false;
 
 private:
 	std::map<string, int> fetched;
@@ -189,7 +195,7 @@ private:
 	}
 };
 
-enum class Mode { Unwrap, Deny, Unavailable, Invalid, Garbage };
+enum class Mode { Unwrap, Deny, Unavailable, Invalid, Garbage, Interrupted };
 
 //! The service: unwraps with the sample certificates' test-only keys, by the request's thumbprint.
 class TestProvider : public SecretComputeProvider {
@@ -198,8 +204,11 @@ public:
 	std::vector<ComputeRequest> seen;
 	std::atomic<int> calls{0};
 	Mode mode = Mode::Unwrap;
+	//! What Mode::Interrupted answers: tresor's main UNAVAILABLE, its 0.2.0 FAILED (a login wait) or DENIED (a
+	//! grant's).
+	ComputeErrorKind interrupted_kind = ComputeErrorKind::UNAVAILABLE;
 
-	bool Compute(ClientContext &, const ComputeRequest &request, ComputedValue &out,
+	bool Compute(ClientContext &context, const ComputeRequest &request, ComputedValue &out,
 				 ComputeError &error) noexcept override {
 		calls++;
 		{
@@ -212,6 +221,12 @@ public:
 		}
 		if (mode == Mode::Unavailable) {
 			error.Set(ComputeErrorKind::UNAVAILABLE, "the service is down");
+			return false;
+		}
+		if (mode == Mode::Interrupted) {
+			// Ctrl-C while the service waited (a pending login): it answers UNAVAILABLE (tresor #105).
+			context.Interrupt();
+			error.Set(interrupted_kind, "the wait was interrupted");
 			return false;
 		}
 		if (mode == Mode::Invalid) {
@@ -474,7 +489,32 @@ int main() {
 			  invalid_error.find("the input does not compute") == std::string::npos,
 		  "the input refused and an answer that is no key blob: one message, without the service's words (review of "
 		  "#692: no padding oracle)");
-
+	{
+		// Earlier, and likelier: the interrupt ends the storage's wait while it lists its secrets, which then lists
+		// none -- the interrupt, not "no secret holds its key".
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		computing->interrupt_lookups = true;
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		computing->interrupt_lookups = false;
+		Check(error.find("Interrupted") != std::string::npos && error.find("holds its key") == std::string::npos,
+			  "an interrupt that ended the storage's listing is the interrupt, not a missing key: " + error);
+	}
+	for (auto kind : {ComputeErrorKind::UNAVAILABLE, ComputeErrorKind::FAILED, ComputeErrorKind::DENIED}) {
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		provider->mode = Mode::Interrupted;
+		provider->interrupted_kind = kind;
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		Check(error.find("Interrupted") != std::string::npos && error.find("compute the key") == std::string::npos &&
+				  error.find("does not unwrap") == std::string::npos,
+			  "an interrupt that ended the service's wait is the interrupt, whatever it answered (" +
+				  std::to_string(static_cast<int>(kind)) + "): " + error);
+	}
 	std::cout << "[5] a storage with no provider: refused by name" << std::endl;
 	{
 		auto instance = Instance();
