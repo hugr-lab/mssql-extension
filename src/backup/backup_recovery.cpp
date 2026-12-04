@@ -3,6 +3,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_page_index.hpp"
 #include "backup/backup_record.hpp"
+#include "backup/backup_system_tables.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -91,6 +92,11 @@ std::string Ghosted(const std::string &record) {
 	std::string out = record;
 	out[0] = static_cast<char>((static_cast<uint8_t>(out[0]) & ~0x0e) | (RECORD_GHOST_DATA << 1));
 	return out;
+}
+
+// `ghost` is `row` ghosted: the same bytes but the record type.
+bool IsGhostOf(const std::string &ghost, const std::string &row) {
+	return !row.empty() && ghost.size() == row.size() && Ghosted(row) == ghost;
 }
 
 // A LOB fragment rewritten in place keeps its own length at +2 (21 LOB values wrong otherwise, E6§5).
@@ -506,11 +512,24 @@ private:
 			return;
 		}
 		judged_.insert(r.transaction);
-		const uint8_t *k = e->data + at;
+		if (NameBy(d.id, e->data + at, why) == 0 && r.op == log_op::INSERT_ROWS && d.owner_at > 0 &&
+			e->length >= static_cast<size_t>(d.owner_at) + 8) {
+			// A row made in the tail -- a rowset, a unit -- for a table the plan holds: named by its owner.
+			NameBy(d.owner, e->data + d.owner_at, why);
+		}
+	}
+
+	// The units an id of kind `kind` at `k` names -- an allocation unit, a rowset, an object (with its index id after
+	// it for ObjectIndex: one above 1 names nothing read) --, each made unrecoverable with `why`; how many.
+	size_t NameBy(DefiningUnit::Id kind, const uint8_t *k, const std::string &why) {
 		uint64_t id = 0;
-		std::memcpy(&id, k, d.id == DefiningUnit::Id::Object || d.id == DefiningUnit::Id::ObjectIndex ? 4 : 8);
-		auto name = [&](uint64_t unit) { Fail(unit, why); };
-		switch (d.id) {
+		std::memcpy(&id, k, kind == DefiningUnit::Id::Object || kind == DefiningUnit::Id::ObjectIndex ? 4 : 8);
+		size_t named = 0;
+		auto name = [&](uint64_t unit) {
+			Fail(unit, why);
+			named++;
+		};
+		switch (kind) {
 		case DefiningUnit::Id::AllocationUnit:
 			if (units_.count(id)) {
 				name(id);
@@ -536,6 +555,7 @@ private:
 			}
 			break;
 		}
+		return named;
 	}
 
 	// ------------------------------------------------------------------ pages
@@ -798,9 +818,15 @@ private:
 				std::string row = Bytes(els[i]);
 				if (r.context == CONTEXT_CLUSTERED) {
 					const std::string row_key = u.key.empty() ? std::string() : KeyOf(u, row);
-					if (k < p.slots.size() && IsGhost(p.slots[k]) && !row_key.empty() &&
-						KeyOf(u, p.slots[k]) == row_key) {
-						p.slots[k] = std::move(row);  // re-inserted over its own ghost (a ghosting delete compensated)
+					// Re-inserted over its own ghost (a ghosting delete compensated): by the key, or -- a key of no
+					// fixed offset (a uniquifier, a variable-length column) -- a compensation whose row is the ghost's
+					// (review of #724: inserted beside it, every later record of the page landed a slot off).
+					const bool own_ghost =
+						k < p.slots.size() && IsGhost(p.slots[k]) &&
+						(row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row)
+										 : KeyOf(u, p.slots[k]) == row_key);
+					if (own_ghost) {
+						p.slots[k] = std::move(row);
 					} else {
 						need(k <= p.slots.size() && p.slots.size() < RECOVERED_MAX_SLOTS,
 							 "an insert past the page's slots");
@@ -1024,6 +1050,9 @@ private:
 			RecoveredPage loaded;
 			auto s = state_.pages.find(key);
 			if (s != state_.pages.end()) {
+				if (!IsUnits(s->second, key, unit)) {
+					continue;  // another unit's page now (laid out for it in the tail)
+				}
 				p = &s->second;
 			} else {
 				Page copy;
@@ -1032,6 +1061,9 @@ private:
 					continue;
 				}
 				loaded = RecoveredPage::FromCopy(copy);
+				if (!IsUnits(loaded, key, unit)) {
+					continue;  // laid out for another unit in the tail since its copy
+				}
 				p = &loaded;
 			}
 			for (const auto &rec : p->slots) {
@@ -1058,7 +1090,7 @@ private:
 	// there, a row moved off it by a split (200 rows on E6's F) -- the unit's others through its key index, built then.
 	bool Find(uint64_t unit, const RecoveryUnit &u, uint64_t hint, const std::string &key, bool ghost,
 			  RecoveredPage *&page, size_t &slot) {
-		if (FindOn(u, hint, key, ghost, page, slot)) {
+		if (FindOn(unit, u, hint, key, ghost, page, slot)) {
 			return true;
 		}
 		const auto &ix = Index(unit, u);
@@ -1067,19 +1099,18 @@ private:
 			return false;
 		}
 		for (uint64_t k : it->second) {
-			if (k != hint && FindOn(u, k, key, ghost, page, slot)) {
+			if (k != hint && FindOn(unit, u, k, key, ghost, page, slot)) {
 				return true;
 			}
 		}
 		return false;
 	}
 
-	bool FindOn(const RecoveryUnit &u, uint64_t k, const std::string &key, bool ghost, RecoveredPage *&page,
-				size_t &slot) {
-		bool carried = false;
-		RecoveredPage *p = Base(static_cast<uint16_t>(k >> 32), static_cast<uint32_t>(k), &carried);
+	bool FindOn(uint64_t unit, const RecoveryUnit &u, uint64_t k, const std::string &key, bool ghost,
+				RecoveredPage *&page, size_t &slot) {
+		RecoveredPage *p = BaseOf(k, unit);
 		if (!p) {
-			return false;
+			return false;  // another unit's page holds none of this unit's rows (review of #724)
 		}
 		for (size_t i = 0; i < p->slots.size(); i++) {
 			const std::string &rec = p->slots[i];
@@ -1090,6 +1121,34 @@ private:
 			}
 		}
 		return false;
+	}
+
+	// Whether page `key` under recovery is unit `unit`'s: its own allocation unit, and the tail laid it out for no
+	// other since (state_.owner: the last FORMAT_PAGE's).
+	bool IsUnits(const RecoveredPage &p, uint64_t key, uint64_t unit) const {
+		auto o = state_.owner.find(key);
+		return p.allocation_unit == unit && (o == state_.owner.end() || o->second == unit) &&
+			   !state_.rowless.count(key);	// laid out again for no rows (an interior page): none of its rows
+	}
+
+	// Page `key` under recovery when it is unit `unit`'s (IsUnits), its copy taken into the state only then -- so undo
+	// never brings another unit's copy into the recovered pages (review of #724); null otherwise.
+	RecoveredPage *BaseOf(uint64_t key, uint64_t unit) {
+		auto o = state_.owner.find(key);
+		if ((o != state_.owner.end() && o->second != unit) || state_.rowless.count(key)) {
+			return nullptr;
+		}
+		auto it = state_.pages.find(key);
+		if (it != state_.pages.end()) {
+			return IsUnits(it->second, key, unit) ? &it->second : nullptr;
+		}
+		Page copy;
+		if (CopyOf(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), copy) != PageState::Present ||
+			copy.header.AllocationUnit() != unit) {
+			return nullptr;
+		}
+		bool carried = false;
+		return Base(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), &carried);
 	}
 
 	// The key of a row undo looks for: refused when the record is shorter than the key (a damaged tail), so no key is
@@ -1143,8 +1202,8 @@ private:
 	}
 
 	void UndoClustered(const HeldRecord &h, const RecoveryUnit &u, const std::vector<LogElement> &els) {
-		if (u.key.empty()) {
-			throw FormatError("a clustered key undo does not read (a variable-length or uniquifier column)");
+		if (u.key.empty() || !u.undo_by_key) {
+			throw FormatError("a clustered key undo does not read (a variable-length, uniquifier or nullable column)");
 		}
 		const uint64_t hint = RecoveredState::PageKey(h.file, h.page);
 		RecoveredPage *p = nullptr;
@@ -1174,10 +1233,9 @@ private:
 				break;
 			}
 			// The ghost is gone (expunged, or the delete did not ghost): re-inserted on the logged page in key order.
-			bool carried = false;
-			p = Base(h.file, h.page, &carried);
+			p = BaseOf(hint, h.unit);
 			if (!p) {
-				throw FormatError("the deleted row's page is not in the backup");
+				throw FormatError("the deleted row's page is not in the backup, or is another unit's now");
 			}
 			if (p->slots.size() >= RECOVERED_MAX_SLOTS) {
 				throw FormatError("the deleted row's page has no slot left");
@@ -1308,6 +1366,10 @@ void AddUnits(const CatalogTable &t, std::map<uint64_t, RecoveryUnit> &units,
 					} else if (!c.Dropped() && c.ordkey > 0) {
 						key.emplace_back(c.ordkey, &c);
 						fixed = fixed && c.offset > 0 && c.xtype != XTYPE_BIT;
+						// A nullable column's NULL is stored as bytes a value can have too (a unique clustered index
+						// over it holds both): undo looks no row up by it (review of #724; PR 4's, with the other
+						// shapes); redo's same-slot match keeps it.
+						r.undo_by_key = r.undo_by_key && (c.status & 0x80) != 0;
 					}
 				}
 				std::sort(key.begin(), key.end(),
@@ -1372,6 +1434,15 @@ RecoveryPlan PlanRecovery(const CatalogModel &model) {
 					out.table = d.name;
 					out.ignored_from = d.from;
 					out.ignored_to = d.to;
+					// The owner of a row it inserts, at the reader's own literal offsets (BootstrapLayout).
+					const std::string column = t.name == "sysrowsets"	   ? "idmajor"
+											   : t.name == "sysallocunits" ? "ownerid"
+																		   : std::string();
+					if (!column.empty()) {
+						const RowsetLayout &literal = BootstrapLayout(t.name);
+						out.owner_at = static_cast<uint16_t>(literal.columns[literal.IndexOf(column)].offset);
+						out.owner = t.name == "sysrowsets" ? DefiningUnit::Id::ObjectIndex : DefiningUnit::Id::Rowset;
+					}
 				}
 			}
 		}

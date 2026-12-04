@@ -73,6 +73,9 @@ struct RecoveryUnit {
 	//! them. Empty when the key has a column of no fixed offset (a variable-length or uniquifier column): undo by
 	//! key is then not done, and an open transaction that changed the unit's rows makes it unrecoverable.
 	std::vector<std::pair<uint16_t, uint16_t>> key;
+	//! False when a key column is nullable: the key still tells redo a row re-inserted over its own ghost at the same
+	//! slot, but undo does not look rows up by it (a NULL's bytes are a value's too; review of #724).
+	bool undo_by_key = true;
 	//! Each key column's kind for ordering a row re-inserted where its ghost is gone: 's' a signed little-endian
 	//! integer, 'u' an unsigned one, 'b' bytes compared as they are, '?' not ordered (the re-insert refused).
 	std::string key_order;
@@ -96,6 +99,12 @@ struct DefiningUnit {
 	//! A MODIFY_ROW whose bytes lie in [ignored_from, ignored_to) of the record changes nothing the reader reads.
 	uint16_t ignored_from = 0;
 	uint16_t ignored_to = 0;
+	//! A row the tail inserts whose key names no unit of the plan (a rowset or a unit made in the tail) names its
+	//! table by its owner (review of #724: a partition function's SPLIT, measured on 2025, inserts a sysrowsets and a
+	//! sysallocunits row and changes no row of an existing id): the owner's offset in the row, 0 for none --
+	//! sysrowsets' idmajor (an object id, idminor the index id after it), sysallocunits' ownerid (a rowset id).
+	uint16_t owner_at = 0;
+	Id owner = Id::Object;
 };
 
 //! What restore mode recovers of a backup's catalog model (spec 090 D2), and what it guards.

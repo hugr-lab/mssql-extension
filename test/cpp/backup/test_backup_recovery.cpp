@@ -856,6 +856,160 @@ static void RecoveryChecks() {
 			  "an interior page laid out for no rows; a bulk operation's page not");
 	}
 
+	std::cout << "Recovery of a built tail: the third review of #724" << std::endl;
+	{
+		// Undo by key looks on the record's own unit's pages only: a page another planned unit laid out later in the
+		// tail -- its row of the same key there -- is not touched, and the first unit is unrecoverable.
+		RecoveryPlan two_units = clustered_plan;
+		two_units.units[OTHER_UNIT] = two_units.units[UNIT];
+		two_units.units[OTHER_UNIT].table = "dbo.v";
+		std::map<uint64_t, Page> page_of_u = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		BuiltTail retaken_page;
+		retaken_page.Mark(2, log_op::BEGIN_XACT, 60);  // U's transaction, open at LastLSN
+		retaken_page.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(5)), Bytes(), Four(0)}), 60);
+		retaken_page.Mark(4, log_op::BEGIN_XACT, 61);  // V's, committed: the page laid out for V, its row 5
+		BuiltRecord v_format = Row(log_op::FORMAT_PAGE, CLUSTERED, 0xFFFF, {});
+		v_format.record.allocation_unit = OTHER_UNIT;
+		retaken_page.Add(5, std::move(v_format), 61);
+		BuiltRecord v_row = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(5)), Bytes(), Four(0)});
+		v_row.record.allocation_unit = OTHER_UNIT;
+		retaken_page.Add(6, std::move(v_row), 61);
+		retaken_page.Mark(7, log_op::COMMIT_XACT, 61);
+		const RecoveredState rp = RecoverBuilt(retaken_page, page_of_u, two_units);
+		Check(rp.unrecoverable.count(UNIT) == 1 && rp.unrecoverable.count(OTHER_UNIT) == 0 && PageInts(rp) == "5",
+			  "an open insert's undo does not touch another unit's page of the same key: " + PageInts(rp));
+
+		// A nullable key column is no key undo reads (its NULL's bytes are a value's too).
+		auto planned_key = [](uint32_t status) {
+			CatalogModel model;
+			CatalogTable t;
+			t.schema_name = "dbo";
+			t.name = "k";
+			t.shape = TableShape::Clustered;
+			CatalogUnit cu;
+			cu.unit.auid = UNIT;
+			cu.unit.type = 1;
+			cu.unit.owner_id = 0x0100000000640000ull;
+			cu.index_id = 1;
+			t.units.push_back(cu);
+			CatalogPartition part;
+			part.rowset_id = cu.unit.owner_id;
+			part.layout = 0;
+			t.partitions.push_back(part);
+			RowsetLayout layout;
+			layout.table = "dbo.k";
+			PhysicalColumn c;
+			c.name = "id";
+			c.xtype = XTYPE_INT;
+			c.offset = 4;
+			c.ordkey = 1;
+			c.status = status;
+			layout.columns.push_back(c);
+			t.layouts.push_back(layout);
+			model.tables.push_back(t);
+			const RecoveryUnit unit = PlanRecovery(model).units[UNIT];
+			return std::to_string(unit.key.size()) + (unit.undo_by_key ? "+undo" : "");
+		};
+		Check(planned_key(0x80) == "1+undo" && planned_key(0) == "1",
+			  "a NOT NULL int key is read by undo; a nullable one only by redo's same-slot match");
+
+		// The owners' offsets come from the reader's literal layouts.
+		{
+			CatalogModel model;
+			auto system = [&](const std::string &name, uint64_t auid) {
+				CatalogTable t;
+				t.type = "S";
+				t.schema_name = "sys";
+				t.name = name;
+				CatalogUnit cu;
+				cu.unit.auid = auid;
+				cu.unit.type = 1;
+				cu.index_id = 1;
+				t.units.push_back(cu);
+				model.tables.push_back(t);
+			};
+			system("sysrowsets", 0x11);
+			system("sysallocunits", 0x22);
+			const RecoveryPlan plan = PlanRecovery(model);
+			Check(plan.defining.at(0x11).owner_at == 13 &&
+					  plan.defining.at(0x11).owner == DefiningUnit::Id::ObjectIndex &&
+					  plan.defining.at(0x22).owner_at == 13 && plan.defining.at(0x22).owner == DefiningUnit::Id::Rowset,
+				  "sysrowsets' owner is its idmajor, sysallocunits' its ownerid, at offset 13");
+		}
+
+		// A compensation re-inserting a row over its own ghost on a clustered unit whose key undo cannot read (a
+		// uniquifier): the ghost replaced, not shifted -- else every later record of the page lands a slot off.
+		RecoveryPlan keyless = clustered_plan;
+		keyless.units[UNIT].key.clear();
+		keyless.units[UNIT].key_order.clear();
+		std::map<uint64_t, Page> pair = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
+		BuiltTail undone_delete;
+		undone_delete.Mark(2, log_op::BEGIN_XACT, 63);
+		undone_delete.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 63);
+		undone_delete.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(3)), Bytes(), Four(0)}), 63,
+						  LogRecord::COMPENSATION, At(2));
+		undone_delete.Mark(5, log_op::ABORT_XACT, 63);
+		undone_delete.Mark(6, log_op::BEGIN_XACT, 64);
+		undone_delete.Add(7, Row(log_op::MODIFY_ROW, CLUSTERED, 1, {Four(3), Four(7)}, 4, 4), 64);
+		undone_delete.Mark(8, log_op::COMMIT_XACT, 64);
+		const RecoveredState ud = RecoverBuilt(undone_delete, pair, keyless);
+		Check(ud.unrecoverable.empty() && PageInts(ud) == "1,7",
+			  "a rolled-back delete on a keyless clustered unit: its row back in its slot: " + PageInts(ud));
+
+		// The page's copy is another unit's and newer than the open insert (taken before the copy): undo looks no
+		// row up there and leaves no state of it.
+		RecoveredPage v_page = RecoveredPage::Formatted(PagePointer{100, 1}, OTHER_UNIT, 1, Lsn());
+		v_page.slots = {IntRow(5)};
+		std::map<uint64_t, Page> newer = {{key, CopyOf(v_page, 9)}};
+		BuiltTail before_copy;
+		before_copy.Mark(2, log_op::BEGIN_XACT, 65);
+		before_copy.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(5)), Bytes(), Four(0)}), 65);
+		const RecoveredState bc = RecoverBuilt(before_copy, newer, two_units);
+		Check(bc.unrecoverable.count(UNIT) == 1 && !bc.pages.count(key),
+			  "another unit's newer copy is neither searched nor taken into the recovered pages");
+
+		// A catalog row the tail inserts for a rowset or a unit made in the tail names its table by its owner: a
+		// partition function's SPLIT (measured on 2025: a sysrowsets and a sysallocunits row inserted, no row of an
+		// existing id changed).
+		RecoveryPlan owned = clustered_plan;
+		owned.units[UNIT].object_id = 77;
+		owned.units[UNIT].rowset_id = 0x0100000000640000ull;
+		auto inserted = [&](DefiningUnit::Id key_kind, DefiningUnit::Id owner_kind, const std::string &row) {
+			RecoveryPlan p = owned;
+			DefiningUnit &d = p.defining[CATALOG_UNIT];
+			d.id = key_kind;
+			d.table = key_kind == DefiningUnit::Id::Rowset ? "sysrowsets" : "sysallocunits";
+			d.owner_at = 13;
+			d.owner = owner_kind;
+			BuiltTail t;
+			t.Mark(2, log_op::BEGIN_XACT, 62);
+			BuiltRecord ins = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(row)});
+			ins.record.allocation_unit = CATALOG_UNIT;
+			t.Add(3, std::move(ins), 62);
+			t.Mark(4, log_op::COMMIT_XACT, 62);
+			return RecoverBuilt(t, page_of_u, p).unrecoverable.count(UNIT) == 1;
+		};
+		auto le = [](uint64_t v, size_t n) {
+			std::string s;
+			for (size_t i = 0; i < n; i++) {
+				s.push_back(static_cast<char>(v >> (8 * i)));
+			}
+			return s;
+		};
+		const std::string head("\x10\x00\x20\x00", 4);
+		const std::string new_rowset = le(0x0100000000990000ull, 8);
+		Check(inserted(DefiningUnit::Id::Rowset, DefiningUnit::Id::ObjectIndex,
+					   head + new_rowset + std::string(1, '\x01') + le(77, 4) + le(1, 4) + std::string(8, '\0')),
+			  "a sysrowsets row inserted for a new rowset of the table names it (idmajor)");
+		Check(!inserted(DefiningUnit::Id::Rowset, DefiningUnit::Id::ObjectIndex,
+						head + new_rowset + std::string(1, '\x01') + le(77, 4) + le(2, 4) + std::string(8, '\0')),
+			  "one for a nonclustered index (idminor 2) names nothing");
+		Check(inserted(DefiningUnit::Id::AllocationUnit, DefiningUnit::Id::Rowset,
+					   head + le(0x0100000000aa0000ull, 8) + std::string(1, '\x02') + le(0x0100000000640000ull, 8) +
+						   std::string(8, '\0')),
+			  "a sysallocunits row inserted for a unit of an existing rowset names its table (ownerid)");
+	}
+
 	std::cout << "A copy's records" << std::endl;
 	{
 		// A version ghost (a row deleted under row versioning: no fixed part) is no row: an empty slot.

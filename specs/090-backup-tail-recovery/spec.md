@@ -166,11 +166,21 @@ log backups (R§8 phase 4 stays out).
     EXPUNGE, MODIFY_COLUMNS, the PFS bytes, the guards); `fuzz_backup_recovery` runs tails through it and holds the
     redo-then-undo property for a heap's records.
   - *Undo coverage by key shape*: a clustered row is found by its key when every key column is of a fixed length and
-    there is no uniquifier, and a row re-inserted where its ghost is gone is placed in key order for tinyint /
+    there is no uniquifier and no column is nullable (a NULL's bytes are a value's too: review of #724), and a row
+    re-inserted where its ghost is gone is placed in key order for tinyint /
     smallint / int / bigint / binary keys. Any other shape -- a uniquifier (a non-unique clustered index), a
     variable-length key (varchar, nvarchar), another fixed type (datetime, uniqueidentifier, char, decimal) for the
     re-insert -- makes the unit `unrecoverable` when an open transaction changed its rows; the rest of the table's
     tail is redone as any other. PR 4 owns those shapes.
+  - *Third review of #724*: undo by key finds and re-inserts a row only on a page of its own unit (a page the tail
+    laid out for another unit, or for no rows, holds none of its rows; another unit's copy is not taken into the
+    state); a compensation re-inserting a row over its own ghost on a clustered unit with no key of fixed offset (a
+    uniquifier, a variable-length column) replaces the ghost when the row is the ghost's but its type -- inserted
+    beside it, every later record of the page landed a slot off; a catalog row the tail inserts whose key names no unit of the
+    plan names its table by its owner (sysrowsets' idmajor, sysallocunits' ownerid, at the reader's literal offsets) --
+    measured on 2025: a partition function's `SPLIT RANGE` inserts a sysrowsets row for the new partition's rowset (its
+    idmajor the table's id), a sysallocunits row for its unit, two sysrscols rows, and changes no row of an existing id
+    but sysschobjs' modify date (ignored), so the table was read short of its new partition before.
   - *A table created in the tail* (review of #724): PR 1 reads the copy's catalog, so a table created and committed
     in the tail after the catalog's pages were copied is absent under `recovery`, silently -- RESTORE has it. Said in
     backups.md; PR 2 recovers the catalog (the table is then there), and a signal for the database

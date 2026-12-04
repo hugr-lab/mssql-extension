@@ -540,12 +540,12 @@ A table recovery cannot make exact is *unrecoverable*, with the reason, and the 
 `fuzzy := 'error'` a scan of it is refused by name, under `'warn'` it is read as the backup copied it, with a
 WARNING. That is a table:
 
-- whose catalog rows the tail changed -- a `TRUNCATE TABLE`, an index rebuild, an `ALTER TABLE` while the backup ran,
-  committed, rolled back or open (the reader's catalog is the one the backup copied; recovering the catalog itself,
+- whose catalog rows the tail changed -- a `TRUNCATE TABLE`, an index rebuild, an `ALTER TABLE`, a partition
+  function's `SPLIT` that gives it a new partition, while the backup ran, committed, rolled back or open (the reader's catalog is the one the backup copied; recovering the catalog itself,
   and giving such a table in its new schema, is to come);
 - with a clustered key undo cannot find a row by -- a non-unique clustered index (its uniquifier), a variable-length
-  key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when a
-  transaction still open at the backup's end changed its rows;
+  or nullable key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when
+  a transaction still open at the backup's end changed its rows;
 - whose tail holds what recovery cannot apply or undo exactly: an operation of unknown effect on its rows, a page
   split under way at the backup's end, a record that does not fit its page, a changed page the backup holds no copy
   of, a copied record that does not read, a PFS record outside its page's interval, or a change by a transaction with
