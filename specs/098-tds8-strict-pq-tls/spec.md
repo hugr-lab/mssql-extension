@@ -415,9 +415,22 @@ strict connections (TDS 8.0), use Encrypt=Strict": the forced-strict server refu
 lane's proof working. `MSSQL_TEST_ENCRYPT` was not used for the switch: `.env.example` already has a
 variable of that name with another meaning; the lane's is `MSSQL_TEST_STRICT`.
 
-So acceptance 6 holds for 333 of 349 files, and the bulk load, DML, transactions, pushdown and the
-catalog all run under TDS 8.0 as they do under 7.4. Moving the 15 onto the lane's variables is follow-up
-work; none of them tests something strict changes.
+**The 15 converted (same PR).** Three more variables, exported by the Makefile and by
+`integration_test.sh`, carry the TLS options of a connection a file builds itself, one spelling per form:
+`MSSQL_TEST_TLS_ADO` (`TrustServerCertificate=yes` / `Encrypt=Strict`), `MSSQL_TEST_TLS_URI`
+(`trustservercertificate=true` / `encrypt=strict`) and `MSSQL_TEST_TLS_SECRET`
+(`trust_server_certificate true` / `encrypt 'strict'`). 13 of the 15 files now write those. Two cannot
+run on a forced-strict server by their subject and stay listed: `non_ascii_connection_formats.test` and
+`non_ascii_password.test` test `Encrypt=true` against `Encrypt=false` (spec 043 FR-023).
+
+| Run, after the conversion | Files | Result |
+|---|---|---|
+| TDS 7.4, no forced strict | 349 | all pass, 342 cases, as before |
+| strict, forced strict, the list of 3 | 346 | all pass, 339 cases |
+
+So acceptance 6 holds for 346 of 349 files, the three left out each testing a TLS option the lane fixes,
+and the bulk load, DML, transactions, pushdown and the catalog all run under TDS 8.0 as they do under
+7.4. The job's floor is 335 cases.
 
 ## Acceptance
 

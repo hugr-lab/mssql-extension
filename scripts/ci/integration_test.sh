@@ -55,6 +55,9 @@ if [[ "$MSSQL_TEST_STRICT" == "1" ]]; then
     DSN_TLS=";Encrypt=Strict"
     URI_TLS="?encrypt=strict"
     URI_TLS_EXPLICIT="?encrypt=strict"
+    TLS_ADO="Encrypt=Strict"
+    TLS_URI="encrypt=strict"
+    TLS_SECRET="encrypt 'strict'"
 elif [[ -n "$MSSQL_TEST_STRICT" ]]; then
     echo "ERROR: MSSQL_TEST_STRICT must be 1 or unset, not '$MSSQL_TEST_STRICT'" >&2
     exit 1
@@ -62,7 +65,16 @@ else
     DSN_TLS=";TrustServerCertificate=yes"
     URI_TLS="?trustservercertificate=true"
     URI_TLS_EXPLICIT="?encrypt=true&trustservercertificate=true"
+    TLS_ADO="TrustServerCertificate=yes"
+    TLS_URI="trustservercertificate=true"
+    TLS_SECRET="trust_server_certificate true"
 fi
+# The TLS options of a connection a .test file builds itself, one spelling per form (see the Makefile's
+# copy of these three). They follow the lane and take no caller's value: a file that used them to
+# connect another way than the lane's would defeat the strict lane's proof.
+export MSSQL_TEST_TLS_ADO="$TLS_ADO"
+export MSSQL_TEST_TLS_URI="$TLS_URI"
+export MSSQL_TEST_TLS_SECRET="$TLS_SECRET"
 export MSSQL_TEST_DSN="${MSSQL_TEST_DSN:-Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS}${DSN_TLS}}"
 export MSSQL_TEST_URI="${MSSQL_TEST_URI:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${MSSQL_TEST_DB}${URI_TLS}}"
 export MSSQL_TESTDB_DSN="${MSSQL_TESTDB_DSN:-Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS}${DSN_TLS}}"

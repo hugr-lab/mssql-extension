@@ -1311,7 +1311,7 @@ jobs:
           MSSQL_TEST_SQLSERVER_2025: "1"
           MSSQL_TEST_STRICT: "1"
           MSSQL_TEST_EXCLUDE_FILE: test/strict_lane_exclusions.txt
-          MSSQL_MIN_TEST_CASES: "320"
+          MSSQL_MIN_TEST_CASES: "335"
         run: |
           export SSL_CERT_FILE="$RUNNER_TEMP/strict-ca.pem"
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
