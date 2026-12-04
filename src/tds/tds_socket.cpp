@@ -733,20 +733,37 @@ static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 
 // The text of a failed handshake. A key exchange policy's failures come first: a bare "handshake failure"
 // alert says nothing about the option that caused it.
+// Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
+static std::string PinMismatchError(const TlsTdsContext &tls) {
+	return "TLS handshake failed: " + tls.GetLastError() +
+		   ". If the server's certificate was replaced, put the new one in the file; if not, this is not "
+		   "the server the file was taken from";
+}
+
+// The failures a key exchange policy can be the cause of. CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a
+// hello that shares no group with it by closing the connection, with no alert (measured: stock 2025 on OpenSSL
+// 3.0 under TlsKeyExchange=pq), which without a policy is the shape of an old server or a missing certificate.
+static bool CanBeKeyExchangePolicyFailure(TlsErrorCode code) {
+	switch (code) {
+	case TlsErrorCode::HANDSHAKE_FAILED:
+	case TlsErrorCode::KEY_EXCHANGE_REFUSED:
+	case TlsErrorCode::CLOSED_BEFORE_ANSWER:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool HasKeyExchangePolicy(const TlsOptions &options) {
+	return !options.groups.empty() || !options.required_groups.empty();
+}
+
 static std::string HandshakeFailureText(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
 	const TlsErrorCode code = tls.GetLastErrorCode();
 	if (code == TlsErrorCode::CERT_PIN_MISMATCH) {
-		// Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
-		return "TLS handshake failed: " + tls.GetLastError() +
-			   ". If the server's certificate was replaced, put the new one in the file; if not, this is not "
-			   "the server the file was taken from";
+		return PinMismatchError(tls);
 	}
-	const bool has_policy = !options.groups.empty() || !options.required_groups.empty();
-	// CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a hello that shares no group with it by closing the
-	// connection, with no alert (measured: stock 2025 on OpenSSL 3.0 under TlsKeyExchange=pq), which without
-	// a policy is the shape of an old server or a missing certificate.
-	if (has_policy && (code == TlsErrorCode::HANDSHAKE_FAILED || code == TlsErrorCode::KEY_EXCHANGE_REFUSED ||
-					   code == TlsErrorCode::CLOSED_BEFORE_ANSWER)) {
+	if (HasKeyExchangePolicy(options) && CanBeKeyExchangePolicyFailure(code)) {
 		return KeyExchangePolicyError(tls, options);
 	}
 	return strict ? StrictHandshakeError(tls) : HandshakeError(tls);
