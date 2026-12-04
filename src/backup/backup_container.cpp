@@ -285,10 +285,13 @@ ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size
 		const uint64_t entries_at = c.U32(SFMB_ENTRIES_AT);
 		if (IsSfmbHeader(h) && used == 2 && entries_at >= SFMB_ENTRIES_AT + 4 && entries_at + 16 <= block_size) {
 			uint8_t far[16];
-			const uint8_t *e = h + entries_at;
+			// The entries from the read when it holds them, else read: a pointer past `h` is not formed (UBSan, the
+			// container's fuzz harness: `h + entries_at` past the array is undefined, though it was never read).
+			const uint8_t *e = far;
 			if (entries_at + 16 > sizeof(h)) {
 				file.ReadAt(last + entries_at, far, sizeof(far));
-				e = far;
+			} else {
+				e = h + entries_at;
 			}
 			ByteReader r(e, 16, "the last SFMB's entries", last + entries_at);
 			const uint64_t tail = r.U64(0);
