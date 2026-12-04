@@ -45,3 +45,19 @@ SELECT list(column_name)[-3:] FROM (DESCRIBE SELECT * FROM mssql_pool_stats());
 
 statement ok
 DETACH pst;
+
+# The pre-warm path records it too. min_connections opens its connections at ATTACH through Prewarm, which has
+# its own order to keep -- the login's TLS parameters are read BEFORE the pool takes the connection, or closes
+# one it finds not reusable -- and records last, over what the validation login recorded. A Prewarm that
+# recorded nothing would show NULL here, with the columns above still right.
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS pst_warm (TYPE mssql, min_connections 3);
+
+query IIII
+SELECT connections_created >= 3, tls_version IN ('TLSv1.2', 'TLSv1.3'), length(tls_cipher) > 0, length(tls_key_exchange) > 0
+FROM mssql_pool_stats('pst_warm');
+----
+true	true	true	true
+
+statement ok
+DETACH pst_warm;

@@ -159,8 +159,8 @@ MSSQL_TEST_EXCLUDE_FILE=test/strict_lane_exclusions.txt \
   A file that spells `TrustServerCertificate` itself fails on the strict lane ("Connection closed by server
   … use Encrypt=Strict").
 - `test/strict_lane_exclusions.txt` names the files the lane does not run, each with its reason. Only a
-  file whose subject is a TLS option the lane fixes belongs there: today the test of the certificate
-  options and the two that test `Encrypt=true` against `Encrypt=false`.
+  file whose subject is a TLS option the lane fixes belongs there. The file itself is the list; it is
+  not repeated here, where it would go stale.
 - SQL Server 2022 cannot be this server: it has no `network.forcestrict`, and on Linux it took no strict
   connection at all (`specs/098-tds8-strict-pq-tls/measured/E2-strict.md`).
 

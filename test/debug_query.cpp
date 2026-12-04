@@ -18,6 +18,13 @@ int main() {
 	}
 	std::cout << "Connected!" << std::endl;
 
+	// No TLS, as this tool has always connected: until spec 098 PR 0b that was Authenticate's default
+	// (`use_encrypt = false`); the mode is the connection's now, and its default is TLS with the certificate
+	// verified, which the docker server's self-generated one would fail.
+	ConnectionSecurity security;
+	security.encrypt = EncryptMode::Off;
+	conn->SetSecurity(security);
+
 	std::cout << "Authenticating as sa..." << std::endl;
 	if (!conn->Authenticate("sa", "DevPassword123!", "TestDB")) {
 		std::cerr << "Auth failed: " << conn->GetLastError() << std::endl;
