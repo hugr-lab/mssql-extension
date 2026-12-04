@@ -126,7 +126,8 @@ PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t 
 	size_t in_flight = options.ranges_in_flight;
 	if (in_flight == 0) {
 		const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-		in_flight = std::min<size_t>(16, std::max<size_t>(2, threads * 2));
+		// One after another under max_threads 1 or DuckDB's threads 1, as the scan reads (the review of #725).
+		in_flight = IsSerialSideBySide() || threads <= 1 ? 1 : std::min<size_t>(16, threads * 2);
 		// A wave may pin at most an eighth of memory_limit. A range costs up to twice its bytes:
 		// a remote file's cache blocks (2 MiB) never line up with a pass's 2-byte lead-in, so the
 		// range comes back in pieces and is copied while they are still pinned (FetchedRange).

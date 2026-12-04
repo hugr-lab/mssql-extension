@@ -75,7 +75,9 @@ struct PassScanOptions {
 	uint64_t range_bytes = 8 * 1024 * 1024;
 	//! Ranges fetched together in one wave; 0 = twice DuckDB's thread count, between 2 and 16, and
 	//! no more than an eighth of `memory_limit` at twice each range's bytes (a range that alone
-	//! exceeds it is shrunk). A wave waits for its slowest range; a sliding window is a later step.
+	//! exceeds it is shrunk); one under max_threads 1 or DuckDB's threads 1, which read one after
+	//! another (SerialSideBySide; the review of #725). A wave waits for its slowest range; a sliding
+	//! window is a later step.
 	size_t ranges_in_flight = 0;
 };
 

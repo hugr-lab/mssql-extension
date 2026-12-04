@@ -508,6 +508,18 @@ void ReadDataSpaces(const SystemTable &classes, PartitionCatalog &out) {
 	}
 }
 
+// Whether sysclsobjs lists a partition scheme, as ReadPartitionCatalog reads it (false where it cannot say): only then
+// are the partitioning tables read, so only then warmed.
+bool ListsPartitionScheme(const SystemTable &classes) {
+	PartitionCatalog probe;
+	try {
+		ReadDataSpaces(classes, probe);
+	} catch (FormatError &) {
+		return false;
+	}
+	return !probe.schemes.empty();
+}
+
 // Each partition function's parameter (systypedsubobjs class 30, subid 1).
 void ReadFunctionParameters(const PageStore &store, const BootstrapTables &tables, PartitionCatalog &out) {
 	const SystemTable typed = ReadSystemTable(store, tables, "systypedsubobjs");
@@ -1475,9 +1487,8 @@ CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_na
 CatalogModel ModelBuilder::Build() {
 	// The base tables every model reads warmed side by side (spec 097 task 5) where the bootstrap did not warm them by
 	// their ids (a version whose ids differ); sysobjvalues and syscsrowgroups only where the scope has a use for them
-	// (below). A database with a partition scheme reads its partitioning tables whatever the scope, unwarmed, and
-	// sysobjvalues whole with them for its boundary values, warmed only where the scope needs the texts
-	// (ReadPartitionCatalog).
+	// (below), and the partitioning tables (sysobjvalues among them: the boundary values) for a database with a
+	// partition scheme, whose ReadPartitionCatalog reads them whatever the scope.
 	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues"});
 	const SystemTable classes = ReadSystemTable(store_, tables_, "sysclsobjs");
 	ReadSchemas(classes);
@@ -1550,6 +1561,16 @@ CatalogModel ModelBuilder::Build() {
 	}
 	if (columnstore_needed) {
 		warm.push_back("syscsrowgroups");
+	}
+	// The partitioning tables in the same round (the second review of #725: a round each, an IAM page and then its
+	// pages, where they were read unwarmed).
+	if (ListsPartitionScheme(classes)) {
+		if (!texts_needed) {
+			warm.push_back("sysobjvalues");
+		}
+		for (const char *name : {"systypedsubobjs", "syssingleobjrefs", "sysiscols"}) {
+			warm.push_back(name);
+		}
 	}
 	WarmSystemTables(store_, tables_, warm);
 	if (texts_needed) {

@@ -95,6 +95,28 @@ bool WarmUpsPay() {
 	return !gate || gate();
 }
 
+static std::atomic<WarmUpErrorSink> warm_up_error_sink{nullptr};
+
+void SetWarmUpErrorSink(WarmUpErrorSink sink) {
+	warm_up_error_sink.store(sink);
+}
+
+void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors) {
+	const WarmUpErrorSink sink = warm_up_error_sink.load();
+	if (!sink) {
+		return;
+	}
+	for (const auto &error : errors) {
+		try {
+			if (sink(error)) {
+				return;
+			}
+		} catch (...) {
+			return;	 // a log that fails fails no open
+		}
+	}
+}
+
 void RunSideBySide(std::vector<std::function<void()>> &jobs) {
 	const SideBySideRunner runner = side_by_side.load();
 	if (runner && jobs.size() > 1 && !serial_side_by_side) {

@@ -549,9 +549,9 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   computed column): their pages lie deep in the file, 1.55 s of an encrypted CCI's 2.7 s open. So a damaged
   `sysobjvalues` fails only the calls that need it. The exception is a database with a partition scheme: its partition
   functions' boundary values are `sysobjvalues` rows (valclass 30), so there it is read whole whatever the scope
-  (`ReadBoundaryValues`; damaged, it leaves only the partitioned tables' partitioning undescribed), unwarmed unless the
-  scope needs the texts, as the other partitioning tables (`systypedsubobjs`, `syssingleobjrefs`, `sysiscols`) always
-  are: rounds of their own, an IAM page and then its pages (the second review of #725; left below). A remote file's
+  (`ReadBoundaryValues`; damaged, it leaves only the partitioned tables' partitioning undescribed), warmed with the
+  other partitioning tables (`systypedsubobjs`, `syssingleobjrefs`, `sysiscols`) in the model's round -- read unwarmed
+  they were rounds of their own, an IAM page and then its pages (the follow-ups of #725, below). A remote file's
   head and tail are fetched side by side where its headers are about to be read (`StatementFiles::FetchEdges`:
   `FillHeaders`, and a history's files that a refresh reads again), not for a statement over an opened backup it finds
   cached, which reads neither, nor one after another (`max_threads := 1`, DuckDB's threads 1) or where nothing keeps
@@ -586,15 +586,24 @@ search or a fetch of its own, each table's IAM page a round before its pages.
   name and warms only those whose ids are none of these. `sysobjvalues` and `syscsrowgroups` (the columnstore metadata,
   its unit an ordinary one, not `(index << 48) | (id << 16)` as the older tables' are) are warmed together, one warm-up,
   by the model whose scope needs them: a view or a computed column, a columnstore (a heap's or clustered index's rowset
-  in columnstore compression, as the table's shape is decided). A warm-up runs only where it pays: its reads side by
-  side (not under `max_threads := 1` or DuckDB's threads 1) and kept for the reads that follow (`WarmUpsPay`,
-  `StatementFiles::KeepsReads`) -- a remote file's by DuckDB's external file cache (on, the file with an ETag or a
-  last-modified time to validate it by), a local file's by the OS's page cache. With the cache off a remote warm-up
+  in columnstore compression, as the table's shape is decided); with them, for a database with a partition scheme
+  (`ListsPartitionScheme`), the partitioning tables its `ReadPartitionCatalog` reads whatever the scope. A warm-up runs
+  only where it pays: its reads side by side (not under `max_threads := 1` or DuckDB's threads 1) and kept for the
+  reads that follow (`WarmUpsPay`, `StatementFiles::KeepsReads`, `ByteSource::KeepsReads`) -- a remote file's where
+  DuckDB's external file cache serves it, as `CachingFileHandle::CanUseCache` (private) decides: the cache on and for
+  the file, reuse not prohibited (an HTTP `no-store`, `private`, `Vary`), a freshness deadline the file system gives
+  (`Cache-Control`, `Expires`) deciding whatever the validators, else an ETag or a last-modified time, and under
+  `NO_VALIDATION` served (there `CanUseCache` asks the cached entry's deadline, which is not public: a deadline passed
+  under `NO_VALIDATION` is warmed still) -- a local file's by the OS's page cache. With the cache off a remote warm-up
   fetched each range twice. A local file is warmed still: a backup on an SMB or NFS share is a local path to DuckDB,
   whose latency the warm-up hides, and on a local disk it costs a copy and a decode (the open 9 / 13 / 18 / 17 ms with
   it, 9 / 12 / 17 / 16 without, the plain / encrypted / encrypted MS_XPRESS / MS_XPRESS CCI's). Nothing a warm-up
   meets fails it: every range it reads the reads that follow read again (a wrong id's aside, which none needs), and
-  raise what matters there -- a fetch that failed once would otherwise fail an open whose own read succeeds.
+  raise what matters there -- a fetch that failed once would otherwise fail an open whose own read succeeds. Its errors
+  that are no format error are handed to the DuckDB layer in turn (`ReportWarmUpErrors`, `LogWarmUpError`) until one
+  is logged as a WARNING -- an I/O error or an interrupt is not, so a failed fetch hides nothing after it: one the reads
+  may not meet again (an internal error only the warm-up's path raises, a refused reservation) is seen. A log that
+  fails fails nothing.
 - **Step 4 (owner, 2026-12-02: lazy, bounded, nothing beside the file).** A pass's search keeps the blocks it places as
   its samples, lazily, one a block; at its cap they are thinned (a spacing that leaves half the cap over the pass, and
   from then nothing nearer a kept one), where they stopped at 256 K. The cap is 1/64 of DuckDB's memory limit an opened
@@ -659,15 +668,42 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
   stored backups, equal under the default and `strict_layout`, on main and on this branch.
 - **Second review of #725 (2026-12-04).** Approved. Corrected here: D3's fallback (a pass the sums do not prove is not
   placed; a broken run walks the chain), D3's scope (a run of either stored kind, `0x23` too, in a container with no
-  compression), and step 1's claim, which a database with a partition scheme breaks. Left for a follow-up:
-  - the partitioning tables warmed where `ReadDataSpaces` finds a scheme;
-  - a pass mapped by its headers (pass 2 on, a failed rank) fetched one range at a time under `max_threads := 1`
-    (`BuildPassMapInRanges` keeps up to 16 in flight, two at least unless the memory limit is small);
-  - `KeepsReads` as DuckDB decides it: `CanUseCache` answers by `cache_valid_until` where the file system gives one,
-    whatever the ETag, and under `NO_VALIDATION` caches a file with neither (`IsCacheReuseProhibited` can be asked);
-  - a log line for an error a warm-up swallows that is not I/O (`BoundFile::Binding`'s, on a pool thread);
-  - tests of `KeepsReads` (remote / local, the cache off, no version tag, the `also` chain), of `FetchEdges` and
-    `Deserialize` under the serial scope, and of `WarmUnits` reading nothing where the gate says no.
+  compression), and step 1's claim, which a database with a partition scheme breaks. The rest followed in a PR of its
+  own (below).
+- **The follow-ups of #725 (2026-12-04).**
+  - **The partitioning tables warmed.** Where sysclsobjs lists a partition scheme (`ListsPartitionScheme`, as
+    `ReadDataSpaces` reads it), `systypedsubobjs`, `syssingleobjrefs`, `sysiscols` and `sysobjvalues` are warmed in
+    the model's round with the texts and the columnstore metadata. Measured on a synthetic database that grew (194 MB
+    of rows, then a partition function, scheme and table, so their rows lie past the data), the open
+    (`mssql_backup_tables`) at 100 ms each way 1.66 -> 1.43 s, at 20 ms 0.50 -> 0.45 s, locally 10 / 10 ms; a backup
+    with no scheme unchanged (0.453 / 0.459 s at 100 ms). Medians of 3 (20 ms: 5), every result equal.
+  - **A pass mapped by its headers one range at a time** under `max_threads := 1` or DuckDB's threads 1
+    (`BuildPassMapInRanges`, which maps pass 2 on and a failed rank, had two or more in flight there) -- a scan's too:
+    its `Execute` holds the serial scope under `max_threads := 1`, so a pass mapped at a lookup (`PageIndex::FallBack`,
+    on the scan's thread) and every side-by-side read of the scan go one after another.
+  - **`KeepsReads` as DuckDB decides it** (`ByteSource::KeepsReads`, above): httpfs at the pin sets a freshness
+    deadline from `Cache-Control` / `Expires` (`no-cache` and `max-age=0` expire at once, `no-store` / `private` / a
+    `Vary` on a header sent prohibit reuse), which `CanUseCache` follows whatever the ETag -- such a file's ranges were
+    warmed and fetched twice; under `NO_VALIDATION` a file with no validator is cached, and was not warmed. Not matched:
+    a deadline passed under `NO_VALIDATION` (the cached entry's deadline is not public, and the handle need not have
+    opened its file: asking would cost a request).
+  - **A warm-up's lost round seen** (step 3: `ReportWarmUpErrors`, `LogWarmUpError`).
+  - **Tests** (`test_backup_warm_gate`, through a remote file system of the test's own -- `s3://fake/` over local
+    files, its validators and deadline set by each case, its reads and the most in flight counted): `KeepsReads` for a
+    local file, an ETag, a last-modified time, neither, a deadline ahead / passed, reuse prohibited, the cache off,
+    `NO_VALIDATION`; `StatementWarmUpsPay` over a differential's full (`also`), an outer binding, DuckDB's threads 1;
+    `FetchEdges` fetching nothing one after another or for a file nothing keeps; a header-mapped pass one range at a
+    time under `max_threads := 1` and threads 1 (8 at once by default); `WarmSystemTables` reading nothing where the
+    gate says no; a plan deserialized (`debug_verify_serializer`, `mssql_backup_cache` off) reading one range at a
+    time under `max_threads := 1` (16 at once under 4); the warm-up's errors through the fake file system -- a refused
+    read logged once, an I/O error and a format error (its bytes corrupted) not, none escaping -- and
+    `ReportWarmUpErrors` logging the first that is not I/O after an I/O one, a sink that throws failing nothing;
+    `LogWarmUpError` logging an internal error and a refused reservation, not I/O or an interrupt. Each fails with its
+    fix undone.
+  - **Review** (a fresh-context review of the change). Fixed: only the first error was reported, so a failed fetch
+    could hide the internal error after it; a log that threw would fail the open; a pass mapped at a lookup during a
+    scan under `max_threads := 1` kept 8 in flight (the scan had no serial scope); the test's temporary file named the
+    same for two runs at once. Documented, not changed: the `NO_VALIDATION` deadline (above).
 
 ## Testing and acceptance
 
