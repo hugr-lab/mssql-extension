@@ -230,13 +230,13 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 	// that could never connect is not created (`pq` needs encrypt 'strict').
 	auto key_exchange_it = input.options.find(MSSQL_SECRET_TLS_KEY_EXCHANGE);
 	if (key_exchange_it != input.options.end() && !key_exchange_it->second.IsNull()) {
-		tds::EncryptMode secret_mode = tds::EncryptMode::Mandatory;
+		tds::EncryptMode policy_mode = tds::EncryptMode::Mandatory;
 		if (encrypt_it != input.options.end()) {
-			MSSQLParseEncryptMode(encrypt_it->second.ToString(), secret_mode);	// checked above
+			MSSQLParseEncryptMode(encrypt_it->second.ToString(), policy_mode);	// checked above
 		} else if (use_ssl_it != input.options.end() && !use_ssl_it->second.GetValue<bool>()) {
-			secret_mode = tds::EncryptMode::Off;
+			policy_mode = tds::EncryptMode::Off;
 		}
-		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange_it->second.ToString(), secret_mode);
+		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange_it->second.ToString(), policy_mode);
 		if (!policy_error.empty()) {
 			throw InvalidInputException("MSSQL Error: %s", policy_error);
 		}
