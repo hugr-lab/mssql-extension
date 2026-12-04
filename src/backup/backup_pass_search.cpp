@@ -546,11 +546,64 @@ void PassSearch::Keep(const PassSample &sample) {
 						  ":" + std::to_string(sample.extent.extent) +
 						  " out of order in its data pass, which a search cannot use");
 	}
-	if (by_position_.size() >= MAX_SAMPLES) {
+	if (spacing_ > 0 && TooCloseLocked(sample.position)) {
 		return;
+	}
+	if (by_position_.size() >= max_samples_) {
+		ThinLocked();
+		if (TooCloseLocked(sample.position)) {
+			return;
+		}
 	}
 	by_position_.emplace(sample.position, sample);
 	by_extent_.emplace(sample.extent, sample.position);
+}
+
+bool PassSearch::TooCloseLocked(uint64_t position) const {
+	auto after = by_position_.upper_bound(position);
+	if (after != by_position_.end() && after->first - position < spacing_) {
+		return true;
+	}
+	return after != by_position_.begin() && position - std::prev(after)->first < spacing_;
+}
+
+void PassSearch::ThinLocked() {
+	// A spacing that leaves at most half the cap over the pass's span (n samples each at least the spacing past the one
+	// before span at least (n - 1) x it): the cap is then never met again, every later sample kept at least as far.
+	const uint64_t span = medium_->End() - medium_->Begin();
+	spacing_ = std::max<uint64_t>(spacing_ * 2, span / std::max<size_t>(max_samples_ / 2, 1) + 1);
+	bool any = false;
+	uint64_t last = 0;
+	for (auto it = by_position_.begin(); it != by_position_.end();) {
+		if (any && it->first - last < spacing_) {
+			by_extent_.erase(it->second.extent);
+			it = by_position_.erase(it);
+		} else {
+			last = it->first;
+			any = true;
+			++it;
+		}
+	}
+}
+
+void PassSearch::SetMaxSamples(size_t samples) {
+	std::lock_guard<std::mutex> guard(lock_);
+	max_samples_ = std::max<size_t>(samples, MIN_SAMPLES);
+	if (by_position_.size() > max_samples_) {
+		ThinLocked();
+	}
+}
+
+uint64_t PassSearch::Spacing() const {
+	std::lock_guard<std::mutex> guard(lock_);
+	return spacing_;
+}
+
+size_t PassSearch::SampleBytes() {
+	const size_t node = 4 * sizeof(void *);	 // as MemoryBytes counts a map node
+	// A sample's node in each map, and an empty span's: the cap bounds the spans too (KeepEmpty).
+	return (sizeof(PassSample) + sizeof(uint64_t) + node) + (sizeof(ExtentId) + sizeof(uint64_t) + node) +
+		   (2 * sizeof(uint64_t) + node);
 }
 
 void PassSearch::KeepEmpty(uint64_t from, uint64_t to) {
@@ -568,7 +621,7 @@ void PassSearch::KeepEmpty(uint64_t from, uint64_t to) {
 		to = std::max(to, it->second);
 		it = empty_.erase(it);
 	}
-	if (empty_.size() < MAX_SAMPLES) {
+	if (empty_.size() < max_samples_) {
 		empty_.emplace(from, to);
 	}
 }

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <exception>
 #include <initializer_list>
+#include <map>
+#include <mutex>
 #include <set>
 
 namespace duckdb {
@@ -1059,6 +1061,129 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 	return layout;
 }
 
+//! The model's base tables the bootstrap warms by their object ids, as they are on 2019, 2022 and 2025 (sysseobjvalues,
+//! sysscalartypes, sysclsobjs), the ones every model reads: once an opened backup, where the model is built every
+//! statement.
+static const int32_t BOOTSTRAP_WARMED_IDS[] = {9, 50, 64};
+
+static bool WarmedWithBootstrap(int32_t object_id) {
+	for (const int32_t id : BOOTSTRAP_WARMED_IDS) {
+		if (id == object_id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! `jobs` side by side, every error of theirs left to the reads that follow (RunSideBySide lets none escape a job).
+//! Each range a warm-up reads they read too -- but a wrong id's (WarmedWithBootstrap), which no read needs --, so an
+//! error that matters is raised there: a format error named by its table, an interrupt, an internal error, a failed
+//! fetch after the read's own retries. Raised here, a fetch that failed once would fail an open whose read of the
+//! range succeeds, or one that never reads it (the review of #725). Those that are no format error are reported
+//! (ReportWarmUpErrors: the DuckDB layer logs the first that is not I/O, which the reads may not meet again).
+static void RunWarmUp(std::vector<std::function<void()>> &jobs) {
+	std::mutex lock;
+	std::vector<std::exception_ptr> errors;
+	for (auto &job : jobs) {
+		std::function<void()> warm = std::move(job);
+		job = [warm, &lock, &errors]() {
+			try {
+				warm();
+			} catch (FormatError &) {
+				// The table's own read names it.
+			} catch (...) {
+				std::lock_guard<std::mutex> guard(lock);
+				errors.push_back(std::current_exception());
+			}
+		};
+	}
+	RunSideBySide(jobs);
+	ReportWarmUpErrors(errors);
+}
+
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units) {
+	if (!WarmUpsPay()) {
+		return;	 // read one after another, or kept by nothing: the tables' own reads read them once
+	}
+	// As many extents of a table as ForEachDataPage reads in a window: a larger table's later windows are read side by
+	// side as its pages are read.
+	constexpr size_t WARM_EXTENTS = 32;
+	std::vector<std::vector<PagePointer>> pages(units.size());
+	std::vector<std::function<void()>> jobs;
+	// With the IAM chains, the extents of each unit's first and root pages (sysallocunits names them): a small table's
+	// pages, which its IAM page would name a round of fetches later.
+	std::set<std::pair<uint16_t, uint32_t>> named;
+	for (size_t i = 0; i < units.size(); i++) {
+		if (units[i]) {
+			jobs.push_back([&, i]() { pages[i] = UnitPages(store, *units[i]); });
+			for (const PagePointer *p : {&units[i]->first_page, &units[i]->root_page}) {
+				if (!p->IsNull() &&
+					named.insert(std::make_pair(p->file, p->page - p->page % PAGES_PER_EXTENT)).second) {
+					const PagePointer at = *p;
+					jobs.push_back([&store, at]() {
+						ExtentCopy copy;
+						store.LoadExtent(at.file, at.page, copy);
+					});
+				}
+			}
+		}
+	}
+	RunWarmUp(jobs);
+	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it. The extents
+	// read with the chains are not read again.
+	std::map<std::pair<uint16_t, uint32_t>, std::vector<PagePointer>> extents;
+	for (const auto &unit_pages : pages) {
+		size_t taken = 0;
+		for (const auto &p : unit_pages) {
+			auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+			if (named.count(key)) {
+				continue;
+			}
+			auto it = extents.find(key);
+			if (it == extents.end()) {
+				if (taken == WARM_EXTENTS) {
+					continue;
+				}
+				taken++;
+				it = extents.emplace(key, std::vector<PagePointer>()).first;
+			}
+			it->second.push_back(p);
+		}
+	}
+	jobs.clear();
+	for (const auto &e : extents) {
+		const std::vector<PagePointer> *listed = &e.second;
+		jobs.push_back([&store, listed]() {
+			ExtentCopy copy;
+			for (const auto &p : *listed) {
+				if (store.LoadExtent(p.file, p.page, copy)) {
+					return;
+				}
+			}
+		});
+	}
+	RunWarmUp(jobs);
+}
+
+void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names) {
+	if (!WarmUpsPay()) {
+		return;	 // before the layouts are described for it
+	}
+	std::vector<const SysAllocUnit *> units;
+	for (const auto &name : names) {
+		const SysObject *object = tables.SystemObject(name);
+		if (!object || WarmedWithBootstrap(object->id)) {
+			continue;
+		}
+		try {
+			units.push_back(tables.FindInRowUnit(tables.BaseLayout(object->id).rowset_id));
+		} catch (FormatError &) {
+			// Its description is the table's own read's to refuse.
+		}
+	}
+	WarmUnits(store, units);
+}
+
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
 	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid);
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
@@ -1364,6 +1489,22 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 						 [&](const SystemRow &r) { AddBootstrapRow(out, name, r); });
 	};
 	read("sysrowsets", AU_SYSROWSETS);
+	// Spec 097 task 5: the other three warmed side by side, and with them the base tables every catalog model reads
+	// next -- sysseobjvalues, sysscalartypes, sysclsobjs, by their ids on 2019, 2022 and 2025 (BOOTSTRAP_WARMED_IDS),
+	// their units through sysrowsets: over a remote file one warm-up where the bootstrap's tables took one and the
+	// model's another, a table's extents read past the file's head. An id that is another table's warms what the model
+	// does not read (its IAM chain, at most WarmUnits' extents of it); the model finds its tables by name and warms
+	// those whose id is none of these (WarmSystemTables). The rowsets are looked through as read, not indexed: the
+	// index's checks ("listed twice") stay where they were, after the four (the review of #725); the units were
+	// indexed with sysallocunits.
+	std::vector<const SysAllocUnit *> warm = {out.AllocationUnit(AU_SYSSCHOBJS), out.AllocationUnit(AU_SYSCOLPARS),
+											  out.AllocationUnit(AU_SYSRSCOLS)};
+	for (const SysRowset &r : out.rowsets) {
+		if (r.index_id <= 1 && WarmedWithBootstrap(r.object_id)) {
+			warm.push_back(out.FindInRowUnit(r.rowset_id));
+		}
+	}
+	WarmUnits(store, warm);
 	read("sysschobjs", AU_SYSSCHOBJS);
 	read("syscolpars", AU_SYSCOLPARS);
 	read("sysrscols", AU_SYSRSCOLS);

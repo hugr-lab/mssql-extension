@@ -1,6 +1,10 @@
 #include "backup/backup_files.hpp"
 
+#include <algorithm>
+
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
@@ -13,6 +17,57 @@ StatementFiles::StatementFiles(ClientContext &context, std::unique_ptr<ByteSourc
 	: context_(context), source_(std::move(source)) {
 	for (size_t i = 0; i < source_->FileCount(); i++) {
 		accesses_.emplace_back(new SourceAccess(*source_, i));
+	}
+}
+
+bool StatementFiles::Kept(size_t file) const {
+	return source_->KeepsReads(context_, file);
+}
+
+bool StatementFiles::KeepsReads() const {
+	for (size_t i = 0; i < source_->FileCount(); i++) {
+		if (!Kept(i)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+//! DuckDB's threads: RunOnAsyncPool reads one after another under 1.
+static bool OneThread(ClientContext &context) {
+	return TaskScheduler::GetScheduler(context).NumberOfThreads() <= 1;
+}
+
+void StatementFiles::FetchEdges(const std::vector<size_t> &files) const {
+	// One after another (max_threads 1, DuckDB's threads 1) the header reads fetch them in turn; a file whose reads
+	// nothing keeps they would fetch again (the review of #725).
+	if (IsSerialSideBySide() || OneThread(context_)) {
+		return;
+	}
+	constexpr uint64_t EDGE = 4096;
+	std::vector<ByteRange> edges;
+	for (const size_t i : files) {
+		const uint64_t size = source_->FileSize(i);
+		if (!source_->IsRemote(i) || size == 0 || !Kept(i)) {
+			continue;
+		}
+		ByteRange head;
+		head.family = static_cast<uint32_t>(i);
+		head.offset = 0;
+		head.length = std::min(size, EDGE);
+		edges.push_back(head);
+		if (size > EDGE) {
+			ByteRange tail = head;
+			tail.offset = size - EDGE;
+			tail.length = EDGE;
+			edges.push_back(tail);
+		}
+	}
+	if (edges.size() > 1) {
+		CoalescePolicy policy;
+		policy.max_gap = 0;
+		auto batch = make_shared_ptr<FetchBatch>(Coalesce(edges, policy));
+		source_->FetchNow(context_, batch);
 	}
 }
 
@@ -81,6 +136,53 @@ private:
 
 }  // namespace
 
+bool StatementWarmUpsPay() {
+	const std::vector<const FileBinding *> bindings = BindFiles::Current();
+	if (bindings.empty() || !bindings.back()->files) {
+		return false;  // RunOnAsyncPool's jobs one after another: a warm-up only reads ahead of the reads
+	}
+	if (OneThread(bindings.back()->files->Context())) {
+		return false;
+	}
+	// Every binding in scope (a differential's names its full's, `also`; a change listing binds two backups): the
+	// pages warmed may be any of theirs.
+	for (const FileBinding *b : bindings) {
+		for (const FileBinding *f = b; f; f = f->also) {
+			if (f->files && !f->files->KeepsReads()) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool LogWarmUpError(std::exception_ptr error) {
+	const std::vector<const FileBinding *> bindings = BindFiles::Current();
+	if (!error || bindings.empty() || !bindings.back()->files) {
+		return false;
+	}
+	ErrorData data;
+	try {
+		std::rethrow_exception(error);
+	} catch (std::exception &e) {
+		data = ErrorData(e);
+	} catch (...) {
+		data = ErrorData(ExceptionType::UNKNOWN_TYPE, "an error that is no std::exception");
+	}
+	switch (data.Type()) {
+	case ExceptionType::IO:
+	case ExceptionType::HTTP:
+	case ExceptionType::INTERRUPT:
+		return false;  // the reads that follow fetch the range again, or stop
+	default:
+		break;
+	}
+	DUCKDB_LOG_WARNING(bindings.back()->files->Context(),
+					   "mssql backup: a warm-up gave up (its reads are left to the reads that follow): %s",
+					   data.RawMessage());
+	return true;
+}
+
 void RunOnAsyncPool(std::vector<std::function<void()>> &jobs) {
 	const std::vector<const FileBinding *> bindings = BindFiles::Current();
 	if (bindings.empty() || !bindings.back()->files) {
@@ -93,8 +195,7 @@ void RunOnAsyncPool(std::vector<std::function<void()>> &jobs) {
 	// One after another on the calling thread when DuckDB's threads are 1 (the review of #719: SET threads = 1 read
 	// side by side all the same); else a task a job, the ASYNC pool's threads bounding the reads, which wait on the
 	// source, not the CPU.
-	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-	const size_t count = threads <= 1 ? 1 : jobs.size();
+	const size_t count = OneThread(context) ? 1 : jobs.size();
 	if (count <= 1) {
 		for (auto &job : jobs) {
 			job();

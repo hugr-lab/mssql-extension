@@ -6,6 +6,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 
 #include <algorithm>
 #include <set>
@@ -138,6 +139,28 @@ std::string ByteSource::VersionTag(size_t file) const {
 
 bool ByteSource::IsRemote(size_t file) const {
 	return files_.at(file).handle->IsRemoteFile();
+}
+
+bool ByteSource::KeepsReads(ClientContext &context, size_t file) const {
+	const File &f = files_.at(file);
+	CachingFileHandle &handle = *f.handle;
+	if (!handle.IsRemoteFile()) {
+		return true;  // the OS's page cache: a mounted share's latency too, which a warm-up hides
+	}
+	auto &cache = ExternalFileCache::Get(context);
+	if (!cache.IsEnabled() || !cache.ShouldCacheFile(f.path) || handle.IsCacheReuseProhibited()) {
+		return false;
+	}
+	if (!handle.Validate()) {
+		return true;
+	}
+	// A validating handle opened its file when it was made: no request here.
+	auto file_handle = handle.GetFileHandle();
+	const auto until = file_handle->file_system.GetCacheValidUntil(*file_handle);
+	if (until) {
+		return Timestamp::GetCurrentTimestamp() < *until;
+	}
+	return !VersionTag(file).empty();
 }
 
 void ByteSource::Check(const ByteRange &range, const char *what) const {

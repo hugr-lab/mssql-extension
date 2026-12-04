@@ -84,6 +84,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				stream.ReadAt(stream.Size() - bytes.size(), bytes.data(), bytes.size());
 				g_sink += bytes[0];
 			}
+			// Spec 097 D3: blocks placed by arithmetic between the chain's checkpoints, on a stream with no decoder
+			// (the only one it places for), the run's first MiB read where it puts them.
+			{
+				ContainerStream stored(file, chain, BlockDecoder());
+				for (size_t i = 0; i + 1 < chain.checkpoints.size() && i < 4; i++) {
+					const uint64_t from = chain.checkpoints[i].logical + chain.checkpoints[i].output;
+					const uint64_t to = chain.checkpoints[i + 1].logical;
+					try {
+						if (from < to && stored.PlaceByStride(from, to)) {
+							std::vector<uint8_t> run(static_cast<size_t>(std::min<uint64_t>(to - from, 1 << 20)));
+							stored.ReadAt(from, run.data(), run.size());
+							g_sink += run[0] + stored.PlacedReads();
+						}
+					} catch (FormatError &) {
+					}
+				}
+			}
 			try {
 				auto layout = WalkMtfDataSet(stream, block_size);
 				auto set = ReadBackupSet(stream, layout);

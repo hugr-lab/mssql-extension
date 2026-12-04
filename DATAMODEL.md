@@ -1764,7 +1764,19 @@ flowchart LR
   side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side
   (`RunSideBySide`: a DuckDB-free hook, `RunOnAsyncPool` behind it, the calling thread's file bindings bound again on
-  each task's thread).
+  each task's thread). The open (spec 097 task 5) reads in rounds: a remote file's head and tail together where its
+  headers are read (`StatementFiles::FetchEdges`), a ranked pass's rank checks side by side, the catalog's tables
+  warmed (`WarmUnits`: IAM chains with each unit's first and root pages, then their first extents) -- the bootstrap's
+  and the base tables every model reads once an opened backup, the modules' texts and the columnstore metadata by the
+  model whose scope needs them, the partitioning tables for a database with a partition scheme; a warm-up only where
+  it pays (`WarmUpsPay`: side by side, its reads kept -- a remote file's where DuckDB's external file cache serves it,
+  as `CachingFileHandle` decides, its freshness deadline included (`ByteSource::KeepsReads`), a local one's by the
+  OS), its errors left to the reads that follow (the first that is no format error, I/O or interrupt logged). An
+  encrypted container of one file stored without compression has its pass's blocks placed by arithmetic
+  (`ContainerStream::PlaceByStride`, D3: the span's sums prove stored blocks one size; a placed block's header checked
+  as it is read) and its pass 1 ranked as a plain backup's. A pass's search keeps the blocks it places as samples, as
+  many as 1/64 of DuckDB's memory limit an opened backup holds (at least 4 K a family, 256 K with no limit; its
+  known-empty spans counted), thinned past it (`PassSearch::ThinLocked`).
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's

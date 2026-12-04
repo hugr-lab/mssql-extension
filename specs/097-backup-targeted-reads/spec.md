@@ -79,10 +79,17 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   backup is opened once, under its ATTACH's layout. 085's documented `trust_layout` option (its option table) is withdrawn in favour of this one. It is for a backup whose row data is not trusted
   (an importer that needs the guarantee). The internal `trust_layout` becomes `!strict_layout`.
 
-- **D3 — arithmetic addressing for stored encrypted containers (`0x33`).** A pass's block *k* is at the pass's first
+- **D3 — arithmetic addressing for stored containers (`0x23` / `0x33`).** A pass's block *k* is at the pass's first
   block + *k* × (28 + its payload). Each address is checked where it is read: a header of the expected kind and
-  lengths, its output one group. A stride that breaks (a seek index entry inside the pass, a short block) falls back
-  to the search from there. No probes, no walk. Lands after spec 087 (#670): main reads no encrypted container yet.
+  lengths, its output one group. A pass whose span's sums do not prove its blocks one size (a short block inside it)
+  is not placed: it is found as any container's pass is. A placed block that is not the run's where the arithmetic
+  puts it gives the run up, and the chain is walked to it as to any block (`Locate`: on from the walk's frontier, or
+  from the nearest mark before it). No probes. Landed after spec 087 (#670). Built as task 8 (2026-12-02, below): the
+  sums of a pass's span prove its blocks one size, and its pass 1 is then ranked from its allocation pages as a plain
+  backup's. It places a run of either stored kind (`(kind & 0x0F) == 3`: `0x23`, `0x33`) in a container with no
+  compression, in pass 1 of a backup of one file (task 8); the one SQL Server writes is an encrypted backup without
+  compression (`0x33`). The container tests build `0x23` runs; the encryption fixture's are `0x33` (the second review
+  of #725).
 
 - **D4 — parallel probes, at the open and in the scan (owner, 2026-11-29: in the first iteration).** The chain itself
   cannot be walked in parallel: a header's place is known only from the one before it. Probes can, because a probe
@@ -148,8 +155,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
       their headers; a database **changing under the backup** can make the rank wrong, so a ranked place is checked
       where it is read (`CheckRankAt`, the 2017 pad case in `CheckCopy`) and falls back to the headers; a pass whose
       **order breaks** falls back too (D4a).
-    - The physical place is arithmetic for a plain backup and for `0x33` (D3). For any other container it is found
-      by a probe (the default) or by the chain (strict).
+    - The physical place is arithmetic for a plain backup and for a container with no compression (D3: `0x33`, an
+      encrypted one). For any other container it is found by a probe (the default) or by the chain (strict).
   - **Every placement is checked (review of #700).** A block placed by a probe, by the chain's next block or by
     arithmetic is kept as a sample of its pass's search and must fit their order by position (`PassSearch::Keep`); a
     decoded block's page units must name the extent planned for it at their places. Where two pieces abut in one
@@ -239,8 +246,9 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   - the placed runs are fetched as coalesced ranges, N in flight, the bound shared with the scan's read-ahead;
   - `ContainerStream` keeps the placed blocks as checkpoints, so later reads need no probe.
   (Superseded by D8: the placed blocks are the search's samples; no shared read-ahead bound.)
-- **Arithmetic (D3).** `ContainerStream` learns a pass's stride from its first two blocks and its seek entries;
-  `BlockOf(logical)` computes it, and the block's own header is checked when it is read.
+- **Arithmetic (D3).** `ContainerStream::PlaceByStride` places a pass's blocks from its first one to the seek index
+  entry at its end when their sums prove them one size; `ReadAt` reads a placed block where the arithmetic puts it,
+  checking its header (task 8, below).
 
 - **Many tables: tens of thousands (owner, 2026-11-29).**
   - **The open does not grow with them.** The open and an ATTACH probe for the catalog's pages only, once; a table's
@@ -531,6 +539,189 @@ task that read it, no cache):
 
   Left for the rest of task 4: reading ahead along the plan (part 2).
 
+## Task 5 and task 8 (2026-12-02): the open by rounds; D3
+
+The open over a remote file, traced at 100 ms each way (DuckDB's HTTP log), was a chain of fetches: HEAD, the head,
+the tail, then 16 rank checks one after another (a plain backup), then each catalog table past the file's head a
+search or a fetch of its own, each table's IAM page a round before its pages.
+
+- **Step 1.** The modules' texts (`sysobjvalues`) are read only where the model's scope has a use for them (a view, a
+  computed column): their pages lie deep in the file, 1.55 s of an encrypted CCI's 2.7 s open. So a damaged
+  `sysobjvalues` fails only the calls that need it. The exception is a database with a partition scheme: its partition
+  functions' boundary values are `sysobjvalues` rows (valclass 30), so there it is read whole whatever the scope
+  (`ReadBoundaryValues`; damaged, it leaves only the partitioned tables' partitioning undescribed), warmed with the
+  other partitioning tables (`systypedsubobjs`, `syssingleobjrefs`, `sysiscols`) in the model's round -- read unwarmed
+  they were rounds of their own, an IAM page and then its pages (the follow-ups of #725, below). A remote file's
+  head and tail are fetched side by side where its headers are about to be read (`StatementFiles::FetchEdges`:
+  `FillHeaders`, and a history's files that a refresh reads again), not for a statement over an opened backup it finds
+  cached, which reads neither, nor one after another (`max_threads := 1`, DuckDB's threads 1) or where nothing keeps
+  them (DuckDB's external file cache off).
+- **Step 2.** A ranked pass map's 16 rank checks are read side by side (`RankedPassBuilder::CheckRanks`,
+  `RunSideBySide`), decided in their order: 3.3 s of a plain backup's 4.4 s open were those checks.
+- **Task 8 (D3).** A container with no compression (`BACKUP … WITH ENCRYPTION, NO_COMPRESSION`, 0x33 blocks) stores a
+  pass's groups in blocks of one size, 28 + 65536 bytes. Measured on SQL Server 2022 under `BLOCKSIZE` 4 / 64 KB,
+  `MAXTRANSFERSIZE` 64 KB / 1 MB / 4 MB and `BUFFERCOUNT` 2: `MAXTRANSFERSIZE` changes how many blocks a pass has
+  (693 / 773), not their size; `BLOCKSIZE` only where the chain starts; the other blocks are the 4 - 16 KB ones at the
+  passes' bounds, which the seek index names (3 entries in every form). A compressed block's payload ranges from 309 to
+  48,144 bytes there, and its header's bytes 4-20 are `0xFF` (an encrypted one's IV): nothing in the file places a
+  compressed pass's blocks but their chain. `ContainerStream::PlaceByStride` places a pass's blocks from its first one
+  (walked to) to the seek index entry at its end where the sums prove them one size: no compression (a stored block is
+  never shorter than its output), the first block a full 64 KB, the span a whole number of its size whose outputs reach
+  the entry -- n stored blocks of at most that size and output fill n of its sizes and outputs only when each is it.
+  The sums prove it of stored blocks only: a block of another kind in the span (which such a container is not written
+  with) is not excluded by them, and a placed read inside one whose bytes parse as a header of the run's kind and
+  lengths is served -- D1's trust in the layout, as a seek entry that lies; `strict_layout` walks. A placed
+  block is read alone, its header checked to be the run's kind and lengths; one that is not gives the run up, and the
+  chain is walked to it from the walk's last mark (the pass's start, when nothing was walked: placed reads leave no
+  marks). Not under `strict_layout`, which walks the chain. A backup of one file (as a plain backup's ranking wants:
+  a striped set's family holds a share of the groups) then has such a pass 1 ranked from its allocation pages as a
+  plain backup's (E12), its groups read where the arithmetic puts them, no search; a striped one is searched, as
+  before.
+- **Step 3.** The catalog's tables are warmed in a warm-up of two rounds (`WarmUnits`): their IAM chains with each
+  unit's first and root pages' extents (`sysallocunits` names them), then the first 32 other extents of each, read side
+  by side into the file layer's cache. The bootstrap reads `sysrowsets` first (in the head), then warms the other three
+  bootstrap tables with the base tables every model reads, `sysseobjvalues`, `sysscalartypes`, `sysclsobjs` -- by their
+  ids on 2019, 2022 and 2025 (9, 50, 64), their units through `sysrowsets` -- once an opened backup. A wrong id warms
+  its IAM chain and at most 32 extents the model does not read; the model, built every statement, finds its tables by
+  name and warms only those whose ids are none of these. `sysobjvalues` and `syscsrowgroups` (the columnstore metadata,
+  its unit an ordinary one, not `(index << 48) | (id << 16)` as the older tables' are) are warmed together, one warm-up,
+  by the model whose scope needs them: a view or a computed column, a columnstore (a heap's or clustered index's rowset
+  in columnstore compression, as the table's shape is decided); with them, for a database with a partition scheme
+  (`ListsPartitionScheme`), the partitioning tables its `ReadPartitionCatalog` reads whatever the scope. A warm-up runs
+  only where it pays: its reads side by side (not under `max_threads := 1` or DuckDB's threads 1) and kept for the
+  reads that follow (`WarmUpsPay`, `StatementFiles::KeepsReads`, `ByteSource::KeepsReads`) -- a remote file's where
+  DuckDB's external file cache serves it, as `CachingFileHandle::CanUseCache` (private) decides: the cache on and for
+  the file, reuse not prohibited (an HTTP `no-store`, `private`, `Vary`), a freshness deadline the file system gives
+  (`Cache-Control`, `Expires`) deciding whatever the validators, else an ETag or a last-modified time, and under
+  `NO_VALIDATION` served (there `CanUseCache` asks the cached entry's deadline, which is not public: a deadline passed
+  under `NO_VALIDATION` is warmed still) -- a local file's by the OS's page cache. With the cache off a remote warm-up
+  fetched each range twice. A local file is warmed still: a backup on an SMB or NFS share is a local path to DuckDB,
+  whose latency the warm-up hides, and on a local disk it costs a copy and a decode (the open 9 / 13 / 18 / 17 ms with
+  it, 9 / 12 / 17 / 16 without, the plain / encrypted / encrypted MS_XPRESS / MS_XPRESS CCI's). Nothing a warm-up
+  meets fails it: every range it reads the reads that follow read again (a wrong id's aside, which none needs), and
+  raise what matters there -- a fetch that failed once would otherwise fail an open whose own read succeeds. Its errors
+  that are no format error are handed to the DuckDB layer in turn (`ReportWarmUpErrors`, `LogWarmUpError`) until one
+  is logged as a WARNING -- an I/O error or an interrupt is not, so a failed fetch hides nothing after it: one the reads
+  may not meet again (an internal error only the warm-up's path raises, a refused reservation) is seen. A log that
+  fails fails nothing.
+- **Step 4 (owner, 2026-12-02: lazy, bounded, nothing beside the file).** A pass's search keeps the blocks it places as
+  its samples, lazily, one a block; at its cap they are thinned (a spacing that leaves half the cap over the pass, and
+  from then nothing nearer a kept one), where they stopped at 256 K. The cap is 1/64 of DuckDB's memory limit an opened
+  backup, split between its families (at least 4 K), and bounds the known-empty spans too (capped as the samples are),
+  and is the search's own 256 K under no memory limit; their memory counts in the cache entry's estimate as a statement
+  opens it (`Reweigh`). Thinned samples narrow what the order check of a new sample sees (`PassSearch::Keep`: its
+  neighbours, an extent carried twice) -- a planted block a dropped sample would have contradicted may be kept: within
+  the default's accepted risk (D1), not under `strict_layout`, which does not search.
+
+Measured, the open (`mssql_backup_tables`) of the latency lab's backups (a CCI's database, 210 MB), main against
+this, interleaved in one session, medians of 3 (local: of 5); re-measured 2026-12-03 against main after spec 088 task
+7b (#719), with the review's changes:
+
+| backup | 100 ms each way | 20 ms each way | local |
+|---|---|---|---|
+| plain | 5.03 -> **1.45 s** | 1.22 -> **0.48 s** | 9 / 9 ms |
+| encrypted (0x33) | 2.66 -> **1.25 s** | 0.65 -> **0.44 s** | 15 / 13 ms |
+| encrypted + MS_XPRESS | 2.94 -> **1.33 s** | 0.70 -> **0.35 s** | 19 / 18 ms |
+| MS_XPRESS | 1.33 -> **1.12 s** | 0.33 / 0.31 s | 17 / 17 ms |
+| MS_XPRESS, no columnstore (`eb_xpress`) | 0.67 -> **0.45 s** | 0.17 -> **0.12 s** | |
+
+A call whose scope needs no columnstore -- `mssql_backup_views`, a rowstore table's scan -- no longer reads the
+columnstore metadata. The review found it warmed for every scope (by its id, with the bootstrap's tables): a views
+listing of the MS_XPRESS CCI's backup went 0.65 -> 1.10 s at 100 ms, its search the warm-up's longest. Warmed only by
+the scope that needs it, the listing is 0.65 -> **0.44 s** (plain 4.89 -> 1.21 s, encrypted 2.42 -> 1.04 s); the
+whole catalog's open pays for it a round of its own, 0.2 s at 100 ms for a plain or encrypted CCI's (1.23 -> 1.45 s and
+1.06 -> 1.25 s against the warm-up for every scope).
+
+What is left of an open at 100 ms is HEAD, the head and tail, the rank checks and the catalog's rounds -- and for a
+compressed container its probes, which only a block map would spare (owner: built lazily, bounded, kept with the
+opened backup; it is step 4's samples). A CCI's first scan at 100 ms, main against this: a plain one 2.02 / 1.95 s,
+an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
+
+- **Review (2026-12-03).** Two fresh reviews of the rebased branch; fixed: the head and tail were fetched by every
+  statement's files, a cached opened backup's and a refresh's unchanged files too (`FetchEdges`, where headers are
+  read); the columnstore metadata warmed for every scope (above); the model's warm-up repeated the bootstrap's every
+  statement (skipped by id) and the chains' extents read twice; the run list published before it was owned (a
+  `push_back` that throws left a freed list); a memory share that holds no sample left the largest cap, not the least;
+  the cap did not bound the known-empty spans; the rank checks after the deciding one read but not counted. Tests added
+  for each of D3's sums alone (a span over two half blocks, whose outputs are whole blocks; a run from a half block
+  whose sums hold; seek entries one block and 512 bytes past their block) and for a placed block whose header parses but
+  is not the run's (every read the walk's) -- each fails with the check it covers removed. Not changed: the fuzz harness
+  does not compare placed reads with walked ones (a lying seek entry makes them differ by design: the default trusts the
+  layout, D1); a placed block's 64 KB thread buffer, as the decoder's own. A final review of the whole branch: under no
+  memory limit the cap was none (a share of no limit), now the search's own 256 K; under `max_threads := 1` the open's
+  new side-by-side reads went to the pool, now one after another as the scan's (the review of #719); D3 places a backup
+  of one file only (the docs said so of any).
+- **Review of #725 (2026-12-03).** Fixed: under `max_threads := 1` a plan's deserialized open and the head and tail's
+  fetch still read side by side (the serial scope now wraps `Deserialize`'s bind, and `FetchEdges` fetches nothing one
+  after another); a warm-up of a remote file fetched each range twice with DuckDB's external file cache off (now only
+  where its reads are kept, above). Measured at 100 ms, the open's GETs and time with the cache off, before / after /
+  main: plain 105 / 73 / 85 GETs, 7.6 / 6.8 / 10.5 s; MS_XPRESS 123 / 86 / 94, 10.9 / 9.5 / 9.9 s (its counts vary run to
+  run with its search's probes); encrypted (0x33) 74 / 68 / 140, 7.2 / 8.6 / 16.0 s -- there the container's 64 decoded blocks had kept part of the warm-up. With the
+  cache on nothing changes (plain 20 GETs, 39 MB, 1.41 / 1.40 s). The bootstrap indexed `sysrowsets` before
+  the other three were read, raising its "listed twice" earlier than before (the rowsets are looked through as read);
+  D3's comment said more than the sums prove (above). Kept: a warm-up raises nothing (above), and warms a local file.
+  Answered: the samples' cap is per opened backup and fixed at its search, as intended (a full and its differential
+  are two entries, each counted in its own estimate); a broken run walks from the span's last mark, as every read of
+  such a pass did before D3. An encrypted backup stored without compression of a TDE database (`tde256_enc_stored`, its
+  pages in clear in the container) is placed and ranked now; it is not in the oracle lane (no key leg yet: spec 087's
+  "Not yet"), so measured once on 2022: every table of it, and of `tde256_full`, `tde256_enc_full` and two encrypted
+  stored backups, equal under the default and `strict_layout`, on main and on this branch.
+- **Second review of #725 (2026-12-04).** Approved. Corrected here: D3's fallback (a pass the sums do not prove is not
+  placed; a broken run walks the chain), D3's scope (a run of either stored kind, `0x23` too, in a container with no
+  compression), and step 1's claim, which a database with a partition scheme breaks. The rest followed in a PR of its
+  own (below).
+- **The follow-ups of #725 (2026-12-04).**
+  - **The partitioning tables warmed.** Where sysclsobjs lists a partition scheme (`ListsPartitionScheme`, as
+    `ReadDataSpaces` reads it), `systypedsubobjs`, `syssingleobjrefs`, `sysiscols` and `sysobjvalues` are warmed in
+    the model's round with the texts and the columnstore metadata. Measured on a synthetic database that grew (194 MB
+    of rows, then a partition function, scheme and table, so their rows lie past the data), the open
+    (`mssql_backup_tables`) at 100 ms each way 1.66 -> 1.43 s, at 20 ms 0.50 -> 0.45 s, locally 10 / 10 ms; a backup
+    with no scheme unchanged (0.453 / 0.459 s at 100 ms). Medians of 3 (20 ms: 5), every result equal.
+  - **A pass mapped by its headers one range -- one request -- at a time** under `max_threads := 1` or DuckDB's threads 1
+    (`BuildPassMapInRanges`, which maps pass 2 on and a failed rank, had two or more in flight there) -- a scan's too:
+    its `Execute` holds the serial scope under `max_threads := 1`, so a pass mapped at a lookup (`PageIndex::FallBack`,
+    on the scan's thread) and every side-by-side read of the scan go one after another.
+  - **`KeepsReads` as DuckDB decides it** (`ByteSource::KeepsReads`, above): httpfs at the pin sets a freshness
+    deadline from `Cache-Control` / `Expires` (`no-cache` and `max-age=0` expire at once, `no-store` / `private` / a
+    `Vary` on a header sent prohibit reuse), which `CanUseCache` follows whatever the ETag -- such a file's ranges were
+    warmed and fetched twice; under `NO_VALIDATION` a file with no validator is cached, and was not warmed. Not matched:
+    a deadline passed under `NO_VALIDATION` (the cached entry's deadline is not public, and the handle need not have
+    opened its file: asking would cost a request).
+  - **A warm-up's lost round seen** (step 3: `ReportWarmUpErrors`, `LogWarmUpError`).
+  - **Tests** (`test_backup_warm_gate`, through a remote file system of the test's own -- `s3://fake/` over local
+    files, its validators and deadline set by each case, its reads and the most in flight counted): `KeepsReads` for a
+    local file, an ETag, a last-modified time, neither, a deadline ahead / passed, reuse prohibited, the cache off,
+    `NO_VALIDATION`; `StatementWarmUpsPay` over a differential's full (`also`), an outer binding, DuckDB's threads 1;
+    `FetchEdges` fetching nothing one after another or for a file nothing keeps; a header-mapped pass one range at a
+    time under `max_threads := 1` and threads 1 (8 at once by default); `WarmSystemTables` reading nothing where the
+    gate says no; a plan deserialized (`debug_verify_serializer`, `mssql_backup_cache` off) reading one range at a
+    time under `max_threads := 1` (16 at once under 4); the warm-up's errors through the fake file system -- a refused
+    read logged once, an I/O error and a format error (its bytes corrupted) not, none escaping -- and
+    `ReportWarmUpErrors` logging the first that is not I/O after an I/O one, a sink that throws failing nothing;
+    `LogWarmUpError` logging an internal error and a refused reservation, not I/O or an interrupt. Each fails with its
+    fix undone.
+  - **Review** (a fresh-context review of the change). Fixed: only the first error was reported, so a failed fetch
+    could hide the internal error after it; a log that threw would fail the open; a pass mapped at a lookup during a
+    scan under `max_threads := 1` kept 8 in flight (the scan had no serial scope); the test's temporary file named the
+    same for two runs at once. Documented, not changed: the `NO_VALIDATION` deadline (above).
+  - **The review of #733** (approved, two low points, both taken):
+    - the partitioning tables' warm-up was reached by no test (its predicate always false, every test passed): the
+      model's list is `ModelWarmTables`, and `test_backup_warm_gate` builds it from the `sysclsobjs` of the committed
+      columnstore sample, which has a partition scheme (the four tables), and of `full.bak`, which has none (nothing);
+      with the texts and a columnstore too, `sysobjvalues` once;
+    - under `max_threads := 1` a range was one wave and still several requests: DuckDB's cache fetches a range's
+      cache blocks side by side (`CachingFileHandle::Read`: a task a block on its ASYNC pool, which DuckDB's threads 1
+      does not shrink), and its uncached read splits one past a block alike. So a pass mapped by its headers reads one
+      request at a time there: a remote file's range takes no more than a cache block (`BuildPassMapInRanges`). Where
+      the cache keeps its reads, a range ends at the end of the block it starts in (its last group whole, a group across
+      the block's end the next range's first, its first block held: the wave before is kept until the next is fetched);
+      where it does not, a range is a block's bytes. Other reads under `max_threads := 1` are not bound so: the chain
+      walk's 4 MiB windows, a page across two uncached blocks. Tested through the cache with its default 8 MiB range:
+      two blocks at once by default, one under the serial scope and under DuckDB's threads 1, the same map; the cache
+      off, two reads of a block each, one at a time.
+
+    Each fails with its fix undone.
+
 ## Testing and acceptance
 
 - **Equality.**
@@ -578,13 +769,16 @@ task that read it, no cache):
    The plan itself -- runs, gaps read for their headers only, a piece's successors read ahead -- and values off row
    by levels are the next parts.
 5. D8 for the open and the log tail: the catalog by rounds; the tail's pieces decoded in parallel and parsed in order.
+   Built (2026-12-02, below): the open's rounds (steps 1-3) and the samples bounded (step 4, item 6's first). Left:
+   the tail's pieces in parallel.
 6. *Many tables*:
-   - the placed blocks kept as bounded, sparse checkpoints, found by binary search;
+   - the placed blocks kept as bounded, sparse checkpoints, found by binary search (built as task 5 step 4: the
+     search's samples, thinned at a cap that is a share of DuckDB's memory);
    - mixed extents as blocks of the plan (D8: decoded once a piece, no cache);
    - the parallel sweep and its threshold;
    - the synthetic database of 10–20 thousand tables, and the import gate (≤ 1.1× the file).
 7. D8 for a columnstore: spec 088 task 7b, on task 4's plan.
-8. D3: arithmetic addressing, after #670 (encrypted containers on main).
+8. D3: arithmetic addressing, after #670 (encrypted containers on main). Built (2026-12-02, below).
 9. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
 
 ## Risks

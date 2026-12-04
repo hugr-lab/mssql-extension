@@ -402,6 +402,12 @@ struct CatalogScope {
 //! Sets each column's duckdb_name (CatalogColumn), in the table's order.
 void AssignDuckDBNames(std::vector<CatalogColumn> &columns);
 
+//! Spec 097 task 5 (the second review of #725): the base tables the model warms in one round before it reads them --
+//! sysobjvalues where the scope needs the modules' texts, syscsrowgroups where it describes a columnstore, and where
+//! `classes` (sysclsobjs) lists a partition scheme the partitioning tables ReadPartitionCatalog reads then
+//! (sysobjvalues, systypedsubobjs, syssingleobjrefs, sysiscols).
+std::vector<std::string> ModelWarmTables(const SystemTable &classes, bool texts_needed, bool columnstore_needed);
+
 //! The catalog model of the database whose base tables are `tables`, its other system tables read
 //! through `store`. What one object's rows get wrong is named on that object (D13): a table the scan
 //! cannot read -- its schema or a column's type not in the catalog, an added column's default it

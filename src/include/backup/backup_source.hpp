@@ -125,6 +125,15 @@ public:
 	//! the file system gives neither (such a file is never cached).
 	std::string VersionTag(size_t file) const;
 	bool IsRemote(size_t file) const;
+	//! Whether `file`'s reads are kept for the reads that follow (a warm-up pays only then: spec 097 task 5). A local
+	//! file's are, by the OS's page cache. A remote one's are where DuckDB's CachingFileHandle reads through its
+	//! external file cache (its CanUseCache, which is private), asked through what it makes public: the cache on and
+	//! for this file, reuse not prohibited (an HTTP no-store / private / Vary); validated, a freshness deadline the
+	//! file system gives (Cache-Control, Expires) decides whatever the validators, else an ETag or a last-modified
+	//! time. Not validated (NO_VALIDATION), CanUseCache asks the cached entry's deadline, which is not public (nor is
+	//! whether the handle opened its file, which asking would cost a request there): kept, so a file whose deadline
+	//! has passed (a no-cache response) is warmed and its ranges fetched twice. The review of #725.
+	bool KeepsReads(ClientContext &context, size_t file) const;
 
 	//! `range`, fetched now on this thread. A range past the file's end is a FormatError naming
 	//! the file: a structure in the backup pointed outside it.
