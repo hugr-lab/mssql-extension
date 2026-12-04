@@ -39,6 +39,19 @@ struct TlsOptions {
 	// A server that selects another protocol fails the handshake; one that selects none does not (SQL
 	// Server 2025 completes the handshake either way, measured in E2).
 	std::string alpn;
+
+	// Spec 098 D6, TlsKeyExchange. Plain data: the TLS layer knows no policy name.
+	//   require_tls13    refuse anything below TLS 1.3. A group list alone is no post-quantum policy: it does
+	//                    not bind a TLS 1.2 key exchange that names no group (finite-field DHE, RSA key
+	//                    transport), and a client offering only ML-KEM groups completed a TLS 1.2 handshake
+	//                    on DHE-RSA (measured).
+	//   groups           the key exchange groups to offer, OpenSSL's list syntax; empty = OpenSSL's default
+	//   required_groups  colon-separated; when not empty the handshake fails unless the negotiated group is
+	//                    one of them. Checked inside Handshake, before it reports success, so no caller can
+	//                    send a login after a handshake that did not meet the policy.
+	bool require_tls13 = false;
+	std::string groups;
+	std::string required_groups;
 };
 
 // What a connection's TLS handshake agreed on (spec 098 D5), for reporting: mssql_pool_stats shows the pool's

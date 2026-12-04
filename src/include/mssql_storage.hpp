@@ -74,12 +74,16 @@ struct MSSQLConnectionInfo {
 	// Encrypt is off -- there is no certificate then.
 	bool trust_server_certificate = false;
 	string host_name_in_certificate;
+	// TlsKeyExchange (spec 098 D6): '' / 'any', 'pq', or a group list. Validated when parsed
+	// (tds::ValidateKeyExchangePolicy); tds::ApplyKeyExchangePolicy turns it into the TLS layer's options.
+	string tls_key_exchange;
 
 	// What every TdsConnection this info opens hands to the TLS layer.
 	tds::TlsOptions GetTlsOptions() const {
 		tds::TlsOptions options;
 		options.verify_certificate = !trust_server_certificate;
 		options.expected_host = host_name_in_certificate;
+		tds::ApplyKeyExchangePolicy(tls_key_exchange, options);
 		return options;
 	}
 	// How every TdsConnection this info opens secures its transport (spec 098 D2a): the mode and the

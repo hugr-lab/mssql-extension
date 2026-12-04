@@ -115,7 +115,7 @@ public:
 
 private:
 	// TDS 7.x: the TLS handshake inside PRELOGIN packets (EnableTls, TlsFraming::PreloginWrapped).
-	bool HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms);
+	bool HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, const TlsOptions &tls_options);
 
 	int fd_;				  // Socket file descriptor (-1 if closed)
 	std::string host_;		  // Remote hostname

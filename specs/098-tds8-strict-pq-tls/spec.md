@@ -365,7 +365,7 @@ recording is worth.
 | 0b | D2a's refactoring: one PRELOGIN exchange (`EstablishSession`, `ExchangePrelogin`) and one builder entry, `DecideEncryption` (`tds/tds_encryption.hpp`), `ConnectionSecurity` and `SetSecurity` in place of the `use_encrypt` parameters. Nothing changes on the wire (the PRELOGIN bytes are pinned); the one visible change is the Azure AD path's refusal wording. LOGIN7's version moves to PR 1. |
 | 1 | **Done but for the strict lane** (see below). D1, D2, D3 (without `ServerCertificate`), D4; D7's section on `Encrypt=Strict`; `DATAMODEL.md`'s TDS layer with both connection orders. The strict lane (§ D2a). The in-process server's strict rows in `test_tds_socket.cpp`: ALPN of another protocol, ALPN missing, LOGINACK of another version, silence until the deadline, a close before any byte. E6. |
 | 2 | **Done.** D5: the `mssql_pool_stats` columns `tls_version`, `tls_cipher`, `tls_key_exchange`, the pool's most recent successful login's (Acquire's creation and Prewarm alike), NULL under `Encrypt=false` and before a first login. `pool_stats_tls.test` runs on both lanes; `pool_stats_tls_off.test` (Encrypt=false) is the strict lane's fourth exclusion. Measured on 2022, TDS 7.4: `TLSv1.2`, `ECDHE-RSA-AES128-GCM-SHA256`, `x25519`. |
-| 3 | D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. E3 on Windows, E5. |
+| 3 | **Done** (§ PR 3 as built). D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. Still [measure]: E3 on Windows, E5. |
 | 4 | `ServerCertificate`. |
 | 5 | E4 and whatever Azure's gateway needs. |
 
@@ -394,6 +394,47 @@ recording is worth.
   below. Not measured: Azure SQL Database, Fabric, Windows,
   Kerberos / SSPI and FEDAUTH logins under strict (the paths call the same `EstablishSession`; only SQL
   authentication was run against a server).
+
+### PR 3 as built: `TlsKeyExchange`
+
+- `tds/tds_encryption.hpp`: `ValidateKeyExchangePolicy(value, EncryptMode)` (one function for the string, the
+  URI and CREATE SECRET) and `ApplyKeyExchangePolicy`, which turns the value into three plain fields of
+  `TlsOptions`: `require_tls13`, `groups`, `required_groups`. `pq` sets all three; a group list sets
+  `groups` alone. `TlsImpl` sets the minimum version and the group list in `Initialize` and checks the
+  negotiated group in `Handshake` before `handshake_complete` (`KEY_EXCHANGE_REFUSED`).
+- The proposed parse-time refusals are built as proposed: `pq` without `Encrypt=Strict`, and any value with
+  `Encrypt=false`.
+- **The hole of review 2806-1 is reproduced and pinned in-process** (`TestKeyExchangePolicy`, an RSA
+  certificate): a client offering only the ML-KEM groups connects to a TLS 1.2 server on
+  `DHE-RSA-AES256-GCM-SHA384` and on `AES256-GCM-SHA384` (RSA key transport), with no group negotiated. The
+  minimum of TLS 1.3 refuses both; so does the check on the negotiated group by itself, after the TLS
+  handshake has completed and before anything is sent. (A first form of the test used the suite's EC
+  certificate, which serves neither cipher, and looked as if the hole did not open.)
+- **Found live: a SQL Server without a shared group sends no alert, it closes.** Stock 2025 (OpenSSL
+  3.0.13) answers `TlsKeyExchange=pq` by closing the connection before any TLS byte -- the shape that
+  without a policy means an old server or no certificate. So a close under a policy is worded as the
+  policy's failure, with the way to tell the causes apart (try once without the option).
+- A name this OpenSSL does not know, and `pq` on a build against an OpenSSL below 3.5, fail in
+  `Initialize`, before anything is dialled.
+
+Live, Apple `container`, a CA-signed certificate:
+
+| Server | Options | Result |
+|---|---|---|
+| 2025, stock (OpenSSL 3.0.13) | `Encrypt=Strict` | TLSv1.3, TLS_AES_256_GCM_SHA384, x25519 |
+| same | `Encrypt=Strict;TlsKeyExchange=pq` | refused before any credential: "TLS handshake failed under TlsKeyExchange=pq: the server closed the connection before a TLS handshake. The server agreed to no post-quantum key exchange …" |
+| same | `Encrypt=Strict;TlsKeyExchange=secp384r1` | TLSv1.3, secp384r1 |
+| same | `Encrypt=true;TlsKeyExchange=secp384r1` | TLSv1.2, ECDHE-RSA-AES128-GCM-SHA256, secp384r1 |
+| 2025 with OpenSSL 3.5.4 (E1's image) | `Encrypt=Strict` | TLSv1.3, TLS_AES_256_GCM_SHA384, X25519MLKEM768, `protocol_version = 0x08000000` |
+| same | `Encrypt=Strict;TlsKeyExchange=pq` | **connects**: TLSv1.3, X25519MLKEM768, `0x08000000`; a 200,000-row CTAS (bulk load), UPDATE, DELETE and scans over it, both pooled sessions on X25519MLKEM768 |
+| same | `Encrypt=Strict;TlsKeyExchange=x25519` | TLSv1.3, x25519: the escape hatch takes the classical group where the default would be the hybrid |
+| same | `Encrypt=Strict;TlsKeyExchange=SecP384r1MLKEM1024` | refused, the server closing: OpenSSL 3.5's default group list on the server has X25519MLKEM768 and not this one |
+| same | `Encrypt=true` (TDS 7.4) | TLSv1.2, x25519, `0x74000004`, as E1 |
+
+This is the first post-quantum key exchange the extension itself has made with a SQL Server, end to end. The
+server is a hand-patched container (not a supported configuration); Windows with Schannel's ML-KEM groups is
+E3's remaining half. The `openssl` command-line tool crashes in that image under Apple `container` (it ran
+under Docker Desktop for E1), so the server's certificate was made in the stock container and copied in.
 
 ### PR 1b: the strict lane, as built
 
