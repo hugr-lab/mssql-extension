@@ -227,6 +227,19 @@ SELECT count(*), sum(v) FROM oth.dbo.changed AT (VERSION => 2)
 statement ok
 DETACH oth
 
+# Spec 090 PR 3: raw_status keeps D11's status before recovery beside fuzzy_status's after it (equal without recovery).
+query III
+SELECT table_name, fuzzy_status, raw_status FROM mssql_backup_tables('test/data/backup/tail_window/tail_window_full.bak', recovery := true) WHERE table_name IN ('parallel_open', 'stale_update', 'filler') ORDER BY 1
+----
+filler	recovered	consistent
+parallel_open	recovered	dirty
+stale_update	recovered	stale
+
+query II
+SELECT count(*) FILTER (WHERE fuzzy_status IS DISTINCT FROM raw_status), count(*) > 100 FROM mssql_backup_tables('test/data/backup/tail_window/tail_window_full.bak')
+----
+0	true
+
 # The ATTACH option: every table of the catalog read in restore mode, and a file function named by the catalog takes
 # it unless its own recovery := says.
 statement ok

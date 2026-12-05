@@ -154,6 +154,7 @@ std::vector<Column> TableColumns() {
 			{"fuzzy_status", LogicalType::VARCHAR},
 			{"open_transactions", LogicalType::INTEGER},
 			{"stale_transactions", LogicalType::INTEGER},
+			{"raw_status", LogicalType::VARCHAR},
 			{"columns", LogicalType::LIST(ColumnStructType())},
 			{"allocation_units", LogicalType::LIST(UnitStructType())},
 			{"partitioning", PartitioningType()},
@@ -382,24 +383,31 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	row.push_back(RecordDatetimeValue(t.modified));
 	row.push_back(Value::BOOLEAN(t.decodable));
 	row.push_back(OptionalText(t.reason));
+	// D11 (task 27): the table's status from the tail over the copies, kept per unit. The tail not read: TailOrWarn
+	// said why. A TDE database's is never read (spec 087 D9: its log is encrypted, E10): every table's status is
+	// 'unknown', which fuzzy := 'error' refuses.
+	Value raw = tde ? Value("unknown") : Value(LogicalType::VARCHAR);
+	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
+	if (tail) {
+		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages);
+		raw = Text(fuzzy.Status());
+		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));
+		stale = Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions));
+	}
 	const std::string recovered = stage ? RecoveryStatus(*stage, t) : std::string();
 	if (!recovered.empty()) {
 		// Spec 090 under recovery: the table read as RESTORE gives it, or unrecoverable (D7); no open or stale changes.
 		row.push_back(Text(recovered));
 		row.push_back(Value::INTEGER(0));
 		row.push_back(Value::INTEGER(0));
-	} else if (tail) {
-		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages);	 // D11 (task 27), kept per unit
-		row.push_back(Text(fuzzy.Status()));
-		row.push_back(Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions)));
-		row.push_back(Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions)));
 	} else {
-		// The tail not read: TailOrWarn said why. A TDE database's is never read (spec 087 D9: its log is
-		// encrypted, E10): every table's status is 'unknown', which fuzzy := 'error' refuses.
-		row.push_back(tde ? Value("unknown") : Value(LogicalType::VARCHAR));
-		row.push_back(Value(LogicalType::INTEGER));
-		row.push_back(Value(LogicalType::INTEGER));
+		row.push_back(raw);
+		row.push_back(open);
+		row.push_back(stale);
 	}
+	// Spec 090 PR 3: the status before recovery beside it, so a recovered table still says whether the tail changed
+	// it after its copy (`fuzzy_status` without recovery).
+	row.push_back(raw);
 	row.push_back(Value::LIST(ColumnStructType(), std::move(columns)));
 	row.push_back(Value::LIST(UnitStructType(), std::move(units)));
 	row.push_back(PartitioningValue(t));

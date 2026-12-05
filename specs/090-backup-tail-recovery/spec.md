@@ -291,6 +291,10 @@ log backups (R§8 phase 4 stays out).
     changes 341-395 rows after their copies (its tables stale or dirty read alone), and the pair equals RESTORE with
     that redo skipped. Compared in the lane by `compare_rows.sh RECOVERY_OVERLAYS` (load_over, load_live_over and
     open_tail_over new pairs of generate.sh). A log backup is refused (no pages).
+  - *Status columns* (owner 2026-12-05): `mssql_backup_tables.raw_status` added -- D11's status before recovery,
+    beside `fuzzy_status` after it (equal without recovery). `mssql_backup_info.recovered_consistent` is not built:
+    lake mode is out while every source file (fulls, differentials, log backups) is at hand, and the listing's
+    `unrecoverable` tables answer it.
   - *A copy older than its page's layout in the tail* (review of step 1): a page the tail laid out after its copy was
     taken, with no state recovered (an interior page, an extent freed and taken again), was read from that copy -- an
     earlier use's page; under a differential the full's, which the differential does not carry. Such a copy is now
