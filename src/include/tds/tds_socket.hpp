@@ -53,6 +53,7 @@ public:
 	// Get TLS information (only valid when TLS is enabled)
 	std::string GetTlsCipherSuite() const;
 	std::string GetTlsVersion() const;
+	std::string GetTlsKeyExchangeGroup() const;
 
 	// Data transfer
 	bool Send(const uint8_t *data, size_t length);
