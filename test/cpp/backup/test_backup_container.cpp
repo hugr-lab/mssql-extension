@@ -1018,6 +1018,41 @@ int main() {
 		stream->ReadAt(from, read.data(), read.size());
 		Check(read == Bytes(data.begin() + from, data.begin() + to) && stream->PlacedReads() == TO - FROM,
 			  "stride: the run read where the arithmetic puts it, each block once, the walk's bytes");
+		{
+			// Spec 097 task 4 part 2: the scan's read-ahead reads the placed blocks' bytes as ReadAt then reads them --
+			// each block's header and payload, one read a block, nothing decoded -- and stops at a block no run places.
+			struct Recording : public RandomAccess {
+				const RandomAccess &inner;
+				mutable std::vector<std::pair<uint64_t, size_t>> reads;
+				explicit Recording(const RandomAccess &inner_p) : inner(inner_p) {}
+				uint64_t Size() const override {
+					return inner.Size();
+				}
+				void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+					reads.emplace_back(offset, count);
+					inner.ReadAt(offset, dest, count);
+				}
+				const std::string &Name() const override {
+					return inner.Name();
+				}
+			} recording(file);
+			auto ahead = open(file, BlockDecoder());
+			ContainerStream recorded(recording, ahead->Chain(), BlockDecoder());
+			Check(recorded.PlaceByStride(from, to), "stride, read ahead: the run placed");
+			recording.reads.clear();
+			const bool whole = recorded.PrefetchPlaced(from, to - from);
+			const auto read_ahead = recording.reads;
+			recording.reads.clear();
+			Bytes decoded(static_cast<size_t>(to - from));
+			recorded.ReadAt(from, decoded.data(), decoded.size());
+			Check(whole && read_ahead.size() == TO - FROM && read_ahead == recording.reads &&
+					  recorded.PlacedReads() == TO - FROM && decoded == Bytes(data.begin() + from, data.begin() + to),
+				  "stride, read ahead: the " + std::to_string(read_ahead.size()) +
+					  " placed blocks read as ReadAt then reads them, one read a block");
+			recording.reads.clear();
+			Check(!recorded.PrefetchPlaced(packed.block_logical[1], 512) && recording.reads.empty(),
+				  "stride, read ahead: a block before the run not read ahead (the walk's to find)");
+		}
 		Bytes before(512);
 		stream->ReadAt(packed.block_logical[1], before.data(), before.size());
 		Check(stream->PlacedReads() == TO - FROM &&

@@ -164,6 +164,23 @@ private:
 //! True while a SerialSideBySide(true) lives on this thread.
 bool IsSerialSideBySide();
 
+//! Spec 097 task 4 part 2: while one lives, a read of a backup's file on this thread is fetched as asked, and none of
+//! the thread's read-ahead windows (SourceAccess, four of 256 KiB) is filled, used or kept: the scan's read ahead
+//! reads on DuckDB's ASYNC threads for the file layer's cache, not for a later read of the same thread, and a window
+//! kept on each such thread is memory no reservation counts (the review of task 4 part 2). Scopes nest.
+class DirectReads {
+public:
+	DirectReads();
+	~DirectReads();
+	DirectReads(const DirectReads &) = delete;
+	DirectReads &operator=(const DirectReads &) = delete;
+
+private:
+	bool previous_;
+};
+//! True while a DirectReads lives on this thread.
+bool AreReadsDirect();
+
 //! Spec 097 task 5: whether a warm-up (WarmUnits) pays -- its reads side by side and kept for the reads that follow
 //! it. Not under SerialSideBySide; else the DuckDB layer's answer for the calling thread's statement files
 //! (SetWarmUpGate: files bound, DuckDB's threads more than 1, each file's reads kept -- StatementFiles::KeepsReads).

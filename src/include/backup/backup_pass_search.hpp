@@ -149,6 +149,11 @@ public:
 	//! through the prefix decoder); one that tells nothing is decoded and its caller checks the group.
 	bool DecodeGroupNaming(uint64_t position, const ExtentId &want, std::vector<uint8_t> &out,
 						   uint64_t *next = nullptr) const;
+	//! Spec 097 task 4 part 2 (the scan's read-ahead): the block whose header is at `position` read whole through the
+	//! file, not decrypted or decoded, so a decode that follows reads it from the file layer's cache; `next` the
+	//! chain's next block. False, its payload past the first bytes not read, when `want` is given and its first page's
+	//! header names another extent (DecodeGroupNaming's early refusal).
+	bool PrefetchBlock(uint64_t position, const ExtentId *want, uint64_t &next) const;
 	//! The most bytes a block takes: a window reads its last block whole, so it reads up to this past its limit.
 	static constexpr uint64_t MAX_BLOCK_BYTES = 28 + 65536;
 	//! The bytes the pass's first block takes, its header's (spec 097 D4: how far a head of so many groups runs);
@@ -172,6 +177,10 @@ private:
 			return (kind & 0x0F) == 0x03;
 		}
 	};
+	//! The early refusal: whether the first page's header of `block` (at `position`) names an extent other than
+	//! `want`, from its payload's first bytes -- a stored block's at once, a compressed one's through the prefix
+	//! decoder; false where they tell nothing (no prefix decoder, a first unit that is no page).
+	bool NamesOther(uint64_t position, const Block &block, const ExtentId &want) const;
 	//! `block`'s payload `data` as plaintext: decrypted into `scratch` when it is encrypted.
 	const uint8_t *Plaintext(const Block &block, const uint8_t *data, uint64_t position,
 							 std::vector<uint8_t> &scratch) const;

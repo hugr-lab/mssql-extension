@@ -537,7 +537,119 @@ task that read it, no cache):
     locally 1.08 -> **0.09 s**, at 20 ms each way 2.55 -> **1.31 s**, at 100 ms 6.53 -> **3.01 s**; one of 50,000 smaller
     values (`lob`) 0.31 -> 0.21 s and 0.81 -> 0.69 s. The same rows either way.
 
-  Left for the rest of task 4: reading ahead along the plan (part 2).
+  Left for the rest of task 4: reading ahead along the plan (part 2, below).
+
+## Task 4, part 2 (2026-12-04): reading ahead along the plan
+
+A task read its units one after another, each waiting on its own reads: at a cloud region's latency a unit's search
+and blocks took a round trip or two before it decoded, and the 16 tasks, reading neighbouring units, waited on the
+same few 2 MiB blocks of the file layer's cache. At 100 ms each way a t10m MS_XPRESS scan had 2.8 GETs in flight on
+average (69 GETs, 5.95 s). Built on DuckDB's own read-ahead, `ScanReadAhead` -- the driver of its Parquet and table
+scans (the owner's rule: DuckDB's tasks and reservations, no threads or buffers of our own):
+- **A unit is a read-ahead job.** A task takes its next unit through `ScanReadAhead`, which keeps jobs produced ahead
+  of it: the next units cut (`ProduceUnitJob`, batch indexes dense in claim order, as before), each with one read on
+  DuckDB's ASYNC pool (`UnitReads`). The task takes the oldest; one whose reads are not done parks (BLOCKED), its
+  thread free for other work until the last read wakes it. How far ahead is DuckDB's `read_ahead_depth`: -1, the
+  default, as many jobs as a memory reservation allows (16 MB a job at least: 57 in flight on the t10m scan); 0 turns
+  it off.
+- **A unit's read locates its blocks and reads them, nothing decoded** (`PageStore::PrefetchExtent`,
+  `PageIndex::PrefetchExtent`): each extent once, for its first live page, as the decode asks for it, located as
+  `ReadExtent` locates it -- the chain's block after the last when that is sure to be the extent's latest copy and its
+  first page's header names no other extent (`PrefetchNextBlock`; `NextBlockMayHold`, `ReadNextBlock`'s rule, shared),
+  else the search, whose probes and windows are kept as samples, so the decode finds the unit's first extent with no
+  search (it tries its previous unit's next block first: a header and a prefix, read from the cache). The decode also
+  checks the group it decoded (`GroupNames`) and keeps the block as a sample; ahead, only the first bytes are seen, so a
+  block whose first unit names nothing is followed ahead and may be searched past when it is decoded -- a block read
+  for nothing, never a wrong one decoded. A plain family's 64 KB; a searched container pass's block, its header and payload
+  (`ContainerPassMedium::PrefetchBlock`, the early refusal `NamesOther` shared with `Decode`); a pass placed by
+  arithmetic, its blocks (`ContainerStream::PrefetchPlaced`). Not a container's data set read through its walk
+  (strict_layout, a pass mapped by its headers): the walk decodes. A read that fails ahead is dropped -- the decode
+  reads it again and says what it meets there. Its reads are direct (`DirectReads`): none of the thread's read-ahead
+  windows (`SourceAccess`, four of 256 KiB) is filled on an ASYNC thread, where it would stay unaccounted.
+- **Only where it pays** (`ReadAheadPays`): a rowstore's units (a columnstore's rowgroups read their blobs side by
+  side, 088 7b), more than one task, a remote file among the backup's (a local full under a remote differential is
+  read ahead too), every file's reads kept (`StatementWarmUpsPay`, the review of #725: a remote file's by DuckDB's
+  external file cache), and not a container under strict_layout (nothing of it is read ahead). It is bounded by
+  DuckDB's `read_ahead_depth` and its memory reservation, not by the call's `max_threads` / `max_memory`. A local file's read
+  costs what the decode's own does: measured, read ahead locally, a plain t10m 0.045 -> 0.055 s and an encrypted
+  stored one 0.062 -> 0.074 s, the rest alike.
+- **Tests.** `test_backup_extent_reads`: every allocation unit of the plain sample, the containers in 4 / 16 / 64 KB
+  blocks and the differential over its full read ahead, then read -- each extent located alike (the same extents,
+  each block followed by the same next block), the file read ahead; `test_backup_container`: a run placed by
+  arithmetic read ahead as `ReadAt` then reads it, a read a block, and a block before the run not read;
+  `fuzz_backup_container` reads ahead before it reads; `make test-backup-read-ahead`, a CI lane: every backup SQL
+  test through the read-ahead, a local file counted too (`MSSQL_TEST_BACKUP_READ_AHEAD=1`, checked to take effect).
+- **Measured** (#725's head against this; the lab's MinIO behind a proxy delaying each way, 16 threads, medians of 3,
+  interleaved; every result equal, with the same GETs and bytes):
+
+  | set | 20 ms, t1m | 20 ms, t10m | 100 ms, t1m | 100 ms, t10m |
+  |---|---|---|---|---|
+  | MS_XPRESS | 0.34 -> 0.24 s | 1.66 -> 1.19 s | 1.33 -> 0.90 s | 5.64 -> 3.46 s |
+  | ZSTD | 0.35 -> 0.31 s | 1.86 -> 1.28 s | 1.34 -> 1.14 s | 6.63 -> 3.92 s |
+  | TDE, MS_XPRESS | 0.38 -> 0.30 s | 1.72 -> 1.30 s | 1.52 -> 1.11 s | 6.07 -> 3.56 s |
+  | encrypted, stored (0x33, D3) | 0.42 -> 0.37 s | 3.15 -> 2.72 s | 1.14 -> 0.87 s | 7.74 -> 3.88 s |
+  | plain | 0.44 -> 0.37 s | 3.18 -> 2.57 s | 1.27 -> 0.87 s | 7.41 -> 3.86 s |
+
+  With no delay at all (the lab's MinIO direct, medians of 7) the scan is up to 7 % slower -- MS_XPRESS t10m 0.68 ->
+  0.73 s, ZSTD 0.81 -> 0.85 s, as before under `read_ahead_depth = 0` -- the read ahead's own searches and copies; at
+  5 ms each way it is 10-12 % faster (MS_XPRESS t1m 0.136 -> 0.121 s, t10m 0.88 -> 0.77 s, ZSTD 1.04 -> 0.94 s, plain
+  2.61 -> 2.37 s; medians of 5), the latency a nearby region's object storage has. Over R2 from this machine (bound by its
+  bandwidth, ~3.5 MB/s; one or three runs): MS_XPRESS t1m 3.66 -> 3.08 s, t10m 35.6 -> 31.7 s, encrypted stored t1m
+  13.7 -> 13.4 s, the same bytes. The read ahead of a unit, as first built, decoded its blocks too (`LoadExtent` on the
+  ASYNC pool): as fast at 100 ms, slower at 20 ms (t10m 1.85 -> 2.02 s), each block decoded twice -- so it locates and
+  reads only.
+- **Review** (a fresh-context review of the change, before it was committed):
+  - A partition's listing that failed while a job was produced reached the waiting tasks untyped (ScanReadAhead keeps
+    the producer's error as `ErrorData`; a `FormatError` is no DuckDB exception), so the user's words depended on which
+    task threw first: `ProduceUnitJob` throws it as Execute words it.
+  - The read ahead filled the thread's read-ahead windows on every ASYNC thread (unaccounted, kept for the thread's
+    life): its reads are direct (`DirectReads`).
+  - A LIMIT, an interrupt or an error waited for whole units read ahead: each unit's reads stop at their next extent
+    once the scan ends (`read_ahead_stop`, set as the global state goes) or is interrupted.
+  - `test_backup_extent_reads` compared the extents located, not the bytes read: each extent read ahead is now read
+    whole ahead (DuckDB's FileSystem log; a plain family's 64 KB, a block up to the chain's next), checked to fail
+    when either read is removed.
+  - Not changed: the next block followed on its first bytes (above); the first rows of a table of many small
+    partitions wait for the partitions listed ahead (DuckDB's `AcquireJob` fills its queue first, each new partition's
+    IAM chain read under the claim -- the same listings one after another as before, ahead of the decode now).
+- **The review of #731** (approved; one low point, read against the source). On any end of the query but Ctrl-C -- an
+  error, `max_execution_time`, a result closed early -- the reads ahead are not stopped before the parked tasks settle.
+  DuckDB destroys a parked task (`Executor::CancelTasks`) before the scan's global state, and its job's drain (`SettleIO`
+  -> `WaitForIO`) runs queued reads inline, any unit's, until its own are done, while `read_ahead_stop` is still unset.
+  Confirmed against DuckDB's source and a trace: the units' reads went on after the teardown, unstopped. **Not changed
+  (owner, 2026-12-05): measured, it costs nothing.**
+  - A stop set by a task torn down holding its job (`~ScanLocalState`) was built and measured over the lab's MinIO at
+    100 ms each way. t10m was failed by an error at 5 % and at 30 % of its rows (medians of 3, interleaved):
+
+    | backup | without the stop | with the stop |
+    |---|---|---|
+    | MS_XPRESS, error at 5 % | 1.42 s, 23 GETs | 1.43 s, 23 GETs |
+    | MS_XPRESS, error at 30 % | 1.98 s, 35 GETs | 2.24 s, 38 GETs |
+    | plain, error at 30 % | 1.93 s, 134 GETs | 1.95 s, 138 GETs |
+
+  - Why it costs nothing:
+    - A parked task's drain runs queued reads only while its own are in flight, about a unit's.
+    - `~ScanReadAhead` then cancels the rest.
+    - A unit's blocks are asked for at its first extents, so a read in flight has little left past its next extent.
+      Measured on units of `UNIT_PAGES` (one or two 2 MiB cache blocks); units cut longer for wide rows, up to
+      `MAX_UNIT_PAGES` (eight blocks), were not.
+  - Why it is not tested: no check over the committed samples told the two apart. Their largest table is five 64 KB
+    cache blocks, two or three extents a unit. Counting the reads after a failure did not tell them apart, and neither did
+    the stop's own debug log: without the stop, the scan's state goes as the reads in flight end.
+  - `read_ahead_stop`'s comment now says so.
+  - Found as the branch was rebased (a fresh review), documented, not changed:
+    - Under `recovery := true` (spec 090 PR 1, merged after this was built), the read ahead locates a unit's extents by
+      the copies' allocation (`PageStore::PrefetchExtent`, `allocation_.IsLive`), and the decode by the recovered one
+      (`data.Store()`, `IsLive`).
+      - A page the tail laid out is read as it is decoded; one the tail freed may be read ahead for nothing.
+      - No row changes, and it concerns a few pages.
+    - A read ahead's error is dropped (`catch (...)`); the decode meets it again on the scan's thread, in the scan's
+      words. #733 logs a warm-up's errors that are neither I/O nor an interrupt; the read ahead does not. An error only
+      an ASYNC thread could meet (a file binding) would leave it doing nothing, slower and no less correct.
+- **Left.** At 100 ms the t10m scan keeps ~5 GETs in flight of the 57 jobs queued: each job's own search (a probe,
+  then its window) is a round trip or two before its blocks are known, and a small table's start -- its partition's
+  IAM pages, then its first units' searches -- is serial; the IAM chains could be read ahead too. The open's and the
+  log tail's reads are task 5's.
 
 ## Task 5 and task 8 (2026-12-02): the open by rounds; D3
 
@@ -767,7 +879,8 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
    the threads), a piece's start is found by the search (an interpolated probe), its next extents by the chain's
    next block, each block decoded once by its task, and the checks above (samples kept, a group naming its extent).
    The plan itself -- runs, gaps read for their headers only, a piece's successors read ahead -- and values off row
-   by levels are the next parts.
+   by levels are the next parts. Built since: values off row (part 3, 2026-12-02) and the successors read ahead (part
+   2, 2026-12-04: DuckDB's `ScanReadAhead`, each unit's blocks located and read ahead of its decode).
 5. D8 for the open and the log tail: the catalog by rounds; the tail's pieces decoded in parallel and parsed in order.
    Built (2026-12-02, below): the open's rounds (steps 1-3) and the samples bounded (step 4, item 6's first). Left:
    the tail's pieces in parallel.

@@ -892,6 +892,11 @@ jobs:
       - name: Backup SQL tests under strict_layout (make test-backup-strict-layout)
         run: make test-backup-strict-layout
 
+      # Spec 097 task 4 part 2: every backup SQL test again through the scan's read-ahead (DuckDB's ScanReadAhead),
+      # which runs for a remote file only -- the lane counts a local one too. Counted as the lane above.
+      - name: Backup SQL tests through the read-ahead (make test-backup-read-ahead)
+        run: make test-backup-read-ahead
+
       - name: Upload Extension Artifact
         uses: actions/upload-artifact@v7
         with:

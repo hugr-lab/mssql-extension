@@ -229,34 +229,10 @@ bool ContainerPassMedium::Decode(uint64_t position, const ExtentId *want, std::v
 	if (next) {
 		*next = position + BLOCK_HEADER + block.payload;  // the chain's next header (spec 097 D8)
 	}
-	std::vector<uint8_t> scratch;
-	if (want && (block.Stored() || prefix_decoder_)) {
-		// A block of another extent is told by its first page's header before its 64 KB are read and decoded (spec 097
-		// D8): from its payload's first bytes (review of #702: a miss read and decrypted the whole payload first), a
-		// stored block's at once, a compressed one's through the prefix decoder.
-		const size_t count = PrefixInput(block);
-		auto head_bytes = ReadSpan(position + BLOCK_HEADER, count);
-		if (head_bytes.size() != count) {
-			throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
-		}
-		const uint8_t *head_plain = PlaintextPrefix(block, head_bytes.data(), count, position, scratch);
-		ExtentId named;
-		bool told = false;
-		if (block.Stored()) {
-			told = FirstUnitNames(head_plain, named);
-		} else {
-			uint8_t head[PROBE_PREFIX];
-			try {
-				prefix_decoder_(head_plain, std::min<size_t>(block.plain, count), head, PROBE_PREFIX);
-				told = FirstUnitNames(head, named);
-			} catch (FormatError &) {
-				told = false;  // decoded whole below, which says what is wrong
-			}
-		}
-		if (told && !(named == *want)) {
-			return false;
-		}
+	if (want && NamesOther(position, block, *want)) {
+		return false;
 	}
+	std::vector<uint8_t> scratch;
 	auto payload = ReadSpan(position + BLOCK_HEADER, block.payload);
 	if (payload.size() != block.payload) {
 		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
@@ -269,6 +245,49 @@ bool ContainerPassMedium::Decode(uint64_t position, const ExtentId *want, std::v
 		throw FormatError(WhereIn(Name(), position) + ": a compressed block, and no decoder for this container");
 	} else {
 		decoder_(plain, block.plain, out.data(), BLOCK_OUTPUT);
+	}
+	return true;
+}
+
+bool ContainerPassMedium::NamesOther(uint64_t position, const Block &block, const ExtentId &want) const {
+	if (!block.Stored() && !prefix_decoder_) {
+		return false;
+	}
+	// A block of another extent is told by its first page's header before its 64 KB are read and decoded (spec 097
+	// D8): from its payload's first bytes (review of #702: a miss read and decrypted the whole payload first), a
+	// stored block's at once, a compressed one's through the prefix decoder.
+	const size_t count = PrefixInput(block);
+	auto head_bytes = ReadSpan(position + BLOCK_HEADER, count);
+	if (head_bytes.size() != count) {
+		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
+	}
+	std::vector<uint8_t> scratch;
+	const uint8_t *head_plain = PlaintextPrefix(block, head_bytes.data(), count, position, scratch);
+	ExtentId named;
+	bool told = false;
+	if (block.Stored()) {
+		told = FirstUnitNames(head_plain, named);
+	} else {
+		uint8_t head[PROBE_PREFIX];
+		try {
+			prefix_decoder_(head_plain, std::min<size_t>(block.plain, count), head, PROBE_PREFIX);
+			told = FirstUnitNames(head, named);
+		} catch (FormatError &) {
+			told = false;  // decoded whole where it is read, which says what is wrong
+		}
+	}
+	return told && !(named == want);
+}
+
+bool ContainerPassMedium::PrefetchBlock(uint64_t position, const ExtentId *want, uint64_t &next) const {
+	std::vector<uint8_t> none;
+	auto block = BlockAt(none, 0, position);
+	next = position + BLOCK_HEADER + block.payload;
+	if (want && NamesOther(position, block, *want)) {
+		return false;
+	}
+	if (ReadSpan(position + BLOCK_HEADER, block.payload).size() != block.payload) {
+		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
 	}
 	return true;
 }

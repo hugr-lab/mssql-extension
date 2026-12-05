@@ -22,6 +22,7 @@
 #include "backup/backup_scan_internal.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/scan_read_ahead.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "backup/backup_changes_function.hpp"
@@ -54,6 +55,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -367,6 +369,15 @@ virtual_column_map_t VirtualColumns(ClientContext &, optional_ptr<FunctionData> 
 constexpr size_t UNIT_PAGES = 256;
 constexpr size_t MAX_UNIT_PAGES = 2048;
 
+//! Spec 097 task 4 part 2: a unit of pages cut ahead of its decode (ScanReadAhead's job): its partition's cursor and
+//! its pages [next_page, end_page) in the cursor's list.
+struct UnitAhead {
+	std::shared_ptr<const PartitionCursor> cursor;
+	size_t next_page = 0;
+	size_t end_page = 0;
+};
+using UnitJob = ScanReadAheadJobWrapper<UnitAhead>;
+
 // What every task shares: the projection (built at init, then only read), and where the next unit is
 // cut, under `claim`: the partition being cut, its next page and unit length, the next partition to
 // list, and the next batch index. A partition's pages are listed when its first unit is claimed, so
@@ -408,6 +419,17 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	size_t next_partition = 0;
 	idx_t next_batch = 0;
 	idx_t max_threads = 1;
+	//! Spec 097 task 4 part 2: units claimed ahead of their decode and their blocks read meanwhile, on DuckDB's ASYNC
+	//! pool (ScanReadAhead: its depth DuckDB's read_ahead_depth, its backlog bounded by a memory reservation); null
+	//! where it does not pay (ReadAheadPays).
+	std::unique_ptr<ScanReadAhead> read_ahead;
+	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
+	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
+	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
+	//! early -- DuckDB tears a parked task down first (Executor::CancelTasks), and its job's drain runs queued reads
+	//! inline until its own are done, this still unset; ~ScanReadAhead cancels the rest. Measured on t10m, no GET and
+	//! no time more (the review of #731, spec 097).
+	std::shared_ptr<std::atomic<bool>> read_ahead_stop = std::make_shared<std::atomic<bool>>(false);
 	//! D17: a chunk's decoding is reserved before it runs (`chunk_bytes`, ChunkBound), against half
 	//! of the call's max_memory and DuckDB's memory (the EXTENSION tag), and released after it.
 	std::unique_ptr<ReservationGate> gate;
@@ -431,6 +453,11 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 
 	idx_t MaxThreads() const override {
 		return max_threads;
+	}
+
+	~ScanGlobalState() override {
+		read_ahead_stop->store(true);
+		read_ahead.reset();	 // its reads drained while what they read through is still here
 	}
 };
 
@@ -459,6 +486,10 @@ struct ScanLocalState : public LocalTableFunctionState {
 	std::atomic<bool> *unreadable_warned = nullptr;	 // and a page that did not decrypt
 	std::shared_ptr<const PartitionCursor> cursor;	 // of the unit being read
 	idx_t batch = 0;								 // the unit's batch index
+	//! Spec 097 task 4 part 2: the unit claimed whose reads this task waits for (parked: BLOCKED), and the call's
+	//! input (for ScanReadAhead to park the task through), valid while Execute runs.
+	unique_ptr<UnitJob> job;
+	TableFunctionInput *input = nullptr;
 	bool have_unit = false;
 	size_t next_page = 0;
 	size_t end_page = 0;
@@ -825,6 +856,45 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	}
 }
 
+//! Spec 097 task 4 part 2: whether reading a unit's blocks ahead of its decode pays -- a rowstore's units (a
+//! columnstore's rowgroups read their blobs side by side, 088 7b), more than one task, a remote file among the
+//! backup's (a local file's read costs what the decode's own does), and every file's reads kept for the decode that
+//! follows (StatementWarmUpsPay; the review of #725: nothing keeping them, each range was fetched twice). Test-only:
+//! MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local file too, so the backup SQL tests run through the read-ahead
+//! (make test-backup-read-ahead, a CI lane).
+bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
+	if (state.columnstore || state.max_threads <= 1) {
+		return false;
+	}
+	// A container's blocks under strict_layout are read through its chain's walk, which decodes: nothing is read
+	// ahead for them (PageIndex::PrefetchExtent), and a job would cost its scheduling for nothing.
+	const PageIndex &index = data.catalog->pages->index;
+	for (size_t f = 0; data.catalog->opened.backup->StrictLayout() && f < index.FamilyCount(); f++) {
+		if (index.Family(f).container) {
+			return false;
+		}
+	}
+	BindFiles bound(data.catalog->Binding());
+	if (!StatementWarmUpsPay()) {
+		return false;
+	}
+	static const bool local_too = []() {
+		const char *env = std::getenv("MSSQL_TEST_BACKUP_READ_AHEAD");
+		return env && std::string(env) == "1";
+	}();
+	if (local_too) {
+		return true;
+	}
+	for (const FileBinding *b = &data.catalog->Binding(); b; b = b->also) {
+		for (size_t i = 0; b->files && i < b->files->Source().FileCount(); i++) {
+			if (b->files->Source().IsRemote(i)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	// Spec 090 restore mode, at init as D11's status: a DESCRIBE or an EXPLAIN reads no tail.
@@ -946,6 +1016,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 												  : units);
 	}
 	state->max_threads = std::max<idx_t>(1, threads);
+	if (ReadAheadPays(data, *state)) {
+		state->read_ahead = ScanReadAhead::Create(context);	 // null under read_ahead_depth 0, or with no ASYNC threads
+	}
 	// D17: the call's max_memory, DuckDB's memory_limit at most; half of it for the reservations.
 	auto &buffers = BufferManager::GetBufferManager(context);
 	const idx_t limit = buffers.GetMaxMemory();
@@ -1104,7 +1177,62 @@ void PassOverPending(ClientContext &context, const ScanBindData &data, const Sca
 	}
 }
 
+//! Under global.claim: the next partition to cut units from, its pages listed (BuildPartition); false when none is
+//! left.
+bool NextPartitionLocked(const ScanBindData &data, ScanGlobalState &global) {
+	if (global.next_partition >= data.entry->partitions.size()) {
+		return false;
+	}
+	const CatalogPartition &p = data.entry->partitions[global.next_partition++];
+	global.cutting = std::make_shared<const PartitionCursor>(BuildPartition(data, p));
+	global.cut_page = 0;
+	global.unit_pages =
+		UnitPagesOf(p.rows, global.cutting->pages->size(), OffRowPages(data, *global.cutting), global.max_threads);
+	return true;
+}
+
+//! Under global.claim, a partition's pages left to cut: its next unit into `unit`.
+void CutLocked(ScanGlobalState &global, UnitAhead &unit) {
+	unit.cursor = global.cutting;
+	unit.next_page = global.cut_page;
+	unit.end_page = std::min(global.cutting->pages->size(), global.cut_page + global.unit_pages);
+	global.cut_page = unit.end_page;
+}
+
+//! The task reads `unit`, of batch index `batch`, from its first page.
+void TakeUnit(ScanLocalState &local, const UnitAhead &unit, idx_t batch) {
+	local.cursor = unit.cursor;
+	local.batch = batch;
+	local.next_page = unit.next_page;
+	local.end_page = unit.end_page;
+	local.have_page = false;
+	local.have_unit = true;
+	const RowsetLayout &layout = *local.cursor->layout;
+	if (local.layout != &layout) {
+		local.stager->UseLayout(layout);
+		local.layout = &layout;
+		// The columns a compressed row's values are read for: the projected ones and _mssql_rid's (its
+		// key and uniquifier, also named in a refusal's words).
+		local.stager->MarkNeeded(local.cd_needed);
+		for (size_t k : local.cursor->key) {
+			local.cd_needed[k] = true;
+		}
+		if (local.cursor->has_uniquifier) {
+			local.cd_needed[local.cursor->uniquifier] = true;
+		}
+	}
+	// Every claim: partitions sharing a layout have units of their own; a columnstore's delta store's values carry
+	// a prefix (spec 088).
+	local.stager->UseOffRow(&local.off_row_fetch, local.cursor->off_row);
+	local.stager->UseValuePrefix(local.cursor->delta_store);
+}
+
+bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local);
+
 bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local) {
+	if (global.read_ahead) {
+		return ClaimUnitAhead(context, data, global, local);
+	}
 	std::lock_guard<std::mutex> guard(global.claim);
 	local.compressed = false;
 	local.rowgroup.reset();
@@ -1160,40 +1288,107 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 			local.have_unit = true;
 			return true;
 		}
-		if (global.next_partition >= data.entry->partitions.size()) {
+		if (!NextPartitionLocked(data, global)) {
 			return false;
 		}
-		const CatalogPartition &p = data.entry->partitions[global.next_partition++];
-		global.cutting = std::make_shared<const PartitionCursor>(BuildPartition(data, p));
-		global.cut_page = 0;
-		global.unit_pages =
-			UnitPagesOf(p.rows, global.cutting->pages->size(), OffRowPages(data, *global.cutting), global.max_threads);
 	}
-	local.cursor = global.cutting;
-	local.batch = global.next_batch++;
-	local.next_page = global.cut_page;
-	local.end_page = std::min(global.cutting->pages->size(), global.cut_page + global.unit_pages);
-	global.cut_page = local.end_page;
-	local.have_page = false;
-	local.have_unit = true;
-	const RowsetLayout &layout = *local.cursor->layout;
-	if (local.layout != &layout) {
-		local.stager->UseLayout(layout);
-		local.layout = &layout;
-		// The columns a compressed row's values are read for: the projected ones and _mssql_rid's (its
-		// key and uniquifier, also named in a refusal's words).
-		local.stager->MarkNeeded(local.cd_needed);
-		for (size_t k : local.cursor->key) {
-			local.cd_needed[k] = true;
+	UnitAhead unit;
+	CutLocked(global, unit);
+	TakeUnit(local, unit, global.next_batch++);
+	return true;
+}
+
+//! Spec 097 task 4 part 2: the blocks of `unit`'s extents read ahead of its decode, on DuckDB's ASYNC pool, into the
+//! file layer's cache (ReadAheadPays: kept there for the decode that follows), located as the decode locates them and
+//! not decoded (PageStore::PrefetchExtent): each extent once, for its first live page the unit lists, as NextPage
+//! reads it. Under recovery := true by the copies' allocation (spec 090): a page the tail laid out is read as it is
+//! decoded, one it freed may be read ahead for nothing.
+unique_ptr<AsyncTask> UnitReads(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
+								const UnitAhead &unit) {
+	constexpr idx_t EXTENT_BYTES = static_cast<idx_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+	const idx_t bytes = (unit.end_page - unit.next_page + PAGES_PER_EXTENT - 1) / PAGES_PER_EXTENT * EXTENT_BYTES;
+	std::shared_ptr<OpenedCatalog> catalog = data.catalog;
+	std::shared_ptr<std::atomic<bool>> stop = global.read_ahead_stop;
+	ClientContext *asked = &context;  // outlives the reads: the scan's drain waits for them
+	const UnitAhead pages = unit;
+	return make_uniq<CallbackAsyncTask>(
+		[catalog, stop, asked, pages]() {
+			BindFiles bound(catalog->Binding());
+			const PageStore &store = *catalog->pages->store;
+			PrefetchCursor cursor;
+			bool have = false;
+			PagePointer last;
+			for (size_t i = pages.next_page; i < pages.end_page; i++) {
+				const PagePointer &at = (*pages.cursor->pages)[i];
+				if (have && last.file == at.file && last.page / PAGES_PER_EXTENT == at.page / PAGES_PER_EXTENT) {
+					continue;
+				}
+				if (stop->load(std::memory_order_relaxed) || asked->IsInterrupted()) {
+					return;	 // the scan ended or was interrupted: nothing past here is read for it
+				}
+				try {
+					if (store.PrefetchExtent(at.file, at.page, cursor)) {
+						last = at;
+						have = true;
+					}
+				} catch (...) {
+					// The decode reads it again and says what it meets there; not tried again for its other pages.
+					last = at;
+					have = true;
+				}
+			}
+		},
+		bytes);
+}
+
+//! Spec 097 task 4 part 2: the next unit cut as a read-ahead job (ScanReadAhead's producer), its reads scheduled.
+//! A partition's listing that fails (an IAM chain, a unit) is the scan's error as Execute words it: ScanReadAhead keeps
+//! the producer's error and every task waiting on it throws that one, so it is the same, named error for all (the
+//! review of task 4 part 2: a FormatError came back from the others untyped, its words raced).
+unique_ptr<UnitJob> ProduceUnitJob(ClientContext &context, const ScanBindData &data, ScanGlobalState &global,
+								   vector<unique_ptr<AsyncTask>> &reads) {
+	auto job = make_uniq<UnitJob>();
+	try {
+		std::lock_guard<std::mutex> guard(global.claim);
+		while (!global.cutting || global.cut_page >= global.cutting->pages->size()) {
+			global.cutting.reset();
+			if (!NextPartitionLocked(data, global)) {
+				return nullptr;
+			}
 		}
-		if (local.cursor->has_uniquifier) {
-			local.cd_needed[local.cursor->uniquifier] = true;
+		CutLocked(global, *job);
+		job->batch_index = global.next_batch++;	 // dense from 0 in claim order, as ScanReadAhead admits jobs
+	} catch (FormatError &e) {
+		throw InvalidInputException("%s: %s", data.function.c_str(), e.what());
+	}
+	reads.push_back(UnitReads(context, data, global, *job));
+	return job;
+}
+
+//! ClaimUnit through the read-ahead: the next unit whose reads are done; false when none is left, or when the task
+//! parked (local.job, the call BLOCKED) until they are -- the next call takes it.
+bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local) {
+	ScanReadAhead &ahead = *global.read_ahead;
+	if (local.job) {
+		ahead.WaitForJob(*local.job);  // resumed: its reads are done
+	} else {
+		unique_ptr<ScanReadAheadJob> claimed;
+		const ScanReadAheadAcquire got = ahead.AcquireJob(
+			context, *local.input,
+			[&](vector<unique_ptr<AsyncTask>> &reads) -> unique_ptr<ScanReadAheadJob> {
+				return ProduceUnitJob(context, data, global, reads);
+			},
+			claimed);
+		if (got == ScanReadAheadAcquire::EXHAUSTED) {
+			return false;
+		}
+		local.job = unique_ptr_cast<ScanReadAheadJob, UnitJob>(std::move(claimed));
+		if (got == ScanReadAheadAcquire::PARKED) {
+			return false;
 		}
 	}
-	// Every claim: partitions sharing a layout have units of their own; a columnstore's delta store's values carry
-	// a prefix (spec 088).
-	local.stager->UseOffRow(&local.off_row_fetch, local.cursor->off_row);
-	local.stager->UseValuePrefix(local.cursor->delta_store);
+	TakeUnit(local, *local.job, local.job->batch_index);
+	local.job.reset();
 	return true;
 }
 
@@ -1912,6 +2107,7 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	auto &global = input.global_state->Cast<ScanGlobalState>();
 	auto &local = input.local_state->Cast<ScanLocalState>();
+	local.input = &input;
 	// Every page this call reads, through the statement's files (the backup's state may be cached, D9); one read
 	// after another under max_threads := 1, as its open's -- a pass mapped by its headers at a lookup included
 	// (PageIndex::FallBack; the follow-ups of #725).

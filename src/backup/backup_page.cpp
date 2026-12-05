@@ -183,6 +183,15 @@ bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const 
 	return true;
 }
 
+bool PageStore::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
+	DirectReads direct;	 // for the file layer's cache, not for a window of this thread's
+	if (!allocation_.IsLive(file, page)) {
+		return false;  // as LoadExtent: never read for a page that is not live
+	}
+	index_.PrefetchExtent(file, page, cursor);
+	return true;
+}
+
 PageState PageStore::FetchIn(const ExtentCopy &extent, uint32_t page, Page &out) const {
 	if (page - page % PAGES_PER_EXTENT != extent.first) {
 		throw FormatError("backup: page " + std::to_string(extent.file) + ":" + std::to_string(page) +

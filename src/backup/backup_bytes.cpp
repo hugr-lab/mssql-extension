@@ -81,6 +81,20 @@ bool IsSerialSideBySide() {
 	return serial_side_by_side;
 }
 
+static thread_local bool direct_reads = false;
+
+DirectReads::DirectReads() : previous_(direct_reads) {
+	direct_reads = true;
+}
+
+DirectReads::~DirectReads() {
+	direct_reads = previous_;
+}
+
+bool AreReadsDirect() {
+	return direct_reads;
+}
+
 static std::atomic<WarmUpGate> warm_up_gate{nullptr};
 
 void SetWarmUpGate(WarmUpGate gate) {
