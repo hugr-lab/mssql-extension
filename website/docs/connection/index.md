@@ -285,7 +285,10 @@ SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db');   -- TLSv1.3, 
 - Against a server without such a group the handshake fails, before any credential is sent, with
   `TLS handshake failed under TlsKeyExchange=pq: … The server agreed to no post-quantum key exchange`.
 - It covers the SQL session. The Azure AD token request is a separate HTTPS connection to Microsoft's
-  endpoint and is not subject to it.
+  endpoint and is not subject to it; that endpoint agreed on a classical group (`secp384r1`) when measured
+  in December 2026. With a **service principal** that request carries the client secret, a long-lived
+  credential, so `pq` does not protect it against a recording decrypted later: rotate the secret, or use a
+  flow that sends none (Azure CLI, device code).
 - A build of the extension against an OpenSSL older than 3.5 (not the released binaries) has no ML-KEM
   and refuses `pq` with `were not accepted by this build's OpenSSL`.
 
