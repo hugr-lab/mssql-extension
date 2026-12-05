@@ -42,7 +42,9 @@ enum class TlsErrorCode {
 	CLOSED_BEFORE_ANSWER,  // the peer closed with nothing read
 	ALPN_MISMATCH,		   // the server selected an ALPN protocol that was not offered
 	// Spec 098 D6: the handshake completed on a key exchange TlsOptions::required_groups does not allow.
-	KEY_EXCHANGE_REFUSED
+	KEY_EXCHANGE_REFUSED,
+	// Spec 098 D3: the server's certificate is not the one ServerCertificate names.
+	CERT_PIN_MISMATCH
 };
 
 // Convert TLS error code to string

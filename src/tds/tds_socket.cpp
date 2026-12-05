@@ -674,8 +674,6 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError();
 }
 
-// Spec 098: a TLS-first (Encrypt=Strict) handshake fails in two measured ways before the server has sent one
-// byte of it, and each has one cause worth naming. Anything else keeps HandshakeError's wording.
 // Spec 098 D6: a handshake that failed under a key exchange policy (TlsKeyExchange). Two shapes: the
 // handshake completed on a group the policy does not allow, or -- the usual one -- the server shared none of
 // the offered groups and aborted it, which OpenSSL reports as a bare handshake failure.
@@ -704,6 +702,8 @@ static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOpt
 	return text;
 }
 
+// Spec 098: a TLS-first (Encrypt=Strict) handshake fails in two measured ways before the server has sent one
+// byte of it, and each has one cause worth naming. Anything else keeps HandshakeError's wording.
 static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 	if (tls.GetLastErrorCode() == TlsErrorCode::NO_ANSWER) {
 		// SQL Server 2017 / 2019 take the ClientHello for a TDS packet header and wait for the rest.
@@ -724,22 +724,46 @@ static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 		// Not HandshakeError's advice: TrustServerCertificate is refused under strict (spec 098 D3).
 		return tls.GetLastError() +
 			   ". Encrypt=Strict always verifies the certificate: name its CA in SSL_CERT_FILE if the system's "
-			   "trust store does not have it, or set HostNameInCertificate=<name> if the certificate is valid "
-			   "but issued for a different name";
+			   "trust store does not have it, set HostNameInCertificate=<name> if the certificate is valid "
+			   "but issued for a different name, or give the certificate itself in ServerCertificate=<file> "
+			   "if it has no CA";
 	}
 	return HandshakeError(tls);
+}
+
+// Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
+static std::string PinMismatchError(const TlsTdsContext &tls) {
+	return "TLS handshake failed: " + tls.GetLastError() +
+		   ". If the server's certificate was replaced, put the new one in the file and ATTACH again (the "
+		   "file is read once, at ATTACH); if not, this is not the server the file was taken from";
+}
+
+// The failures a key exchange policy can be the cause of. CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a
+// hello that shares no group with it by closing the connection, with no alert (measured: stock 2025 on OpenSSL
+// 3.0 under TlsKeyExchange=pq), which without a policy is the shape of an old server or a missing certificate.
+static bool CanBeKeyExchangePolicyFailure(TlsErrorCode code) {
+	switch (code) {
+	case TlsErrorCode::HANDSHAKE_FAILED:
+	case TlsErrorCode::KEY_EXCHANGE_REFUSED:
+	case TlsErrorCode::CLOSED_BEFORE_ANSWER:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool HasKeyExchangePolicy(const TlsOptions &options) {
+	return !options.groups.empty() || !options.required_groups.empty();
 }
 
 // The text of a failed handshake. A key exchange policy's failures come first: a bare "handshake failure"
 // alert says nothing about the option that caused it.
 static std::string HandshakeFailureText(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
 	const TlsErrorCode code = tls.GetLastErrorCode();
-	const bool has_policy = !options.groups.empty() || !options.required_groups.empty();
-	// CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a hello that shares no group with it by closing the
-	// connection, with no alert (measured: stock 2025 on OpenSSL 3.0 under TlsKeyExchange=pq), which without
-	// a policy is the shape of an old server or a missing certificate.
-	if (has_policy && (code == TlsErrorCode::HANDSHAKE_FAILED || code == TlsErrorCode::KEY_EXCHANGE_REFUSED ||
-					   code == TlsErrorCode::CLOSED_BEFORE_ANSWER)) {
+	if (code == TlsErrorCode::CERT_PIN_MISMATCH) {
+		return PinMismatchError(tls);
+	}
+	if (HasKeyExchangePolicy(options) && CanBeKeyExchangePolicyFailure(code)) {
 		return KeyExchangePolicyError(tls, options);
 	}
 	return strict ? StrictHandshakeError(tls) : HandshakeError(tls);

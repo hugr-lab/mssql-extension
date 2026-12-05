@@ -196,6 +196,7 @@ Tests require these environment variables (automatically set by `make integratio
 | `MSSQL_TESTDB_URI` | (computed) | URI connection string for TestDB |
 | `MSSQL_TEST_DSN_TLS` | (computed) | TLS URI string. Exported since 2026-08-14 — it was assigned but never exported before, so the four `tls_*.test` files skipped on every run |
 | `MSSQL_TEST_TLS_ADO` | `TrustServerCertificate=yes` | Spec 098. The TLS options of a connection a test builds ITSELF, connection-string form: `...;{MSSQL_TEST_TLS_ADO}`. `Encrypt=Strict` on the strict lane. 13 files gate on these three: without them they SKIP, they do not fail |
+| `MSSQL_TEST_SERVER_CERT` | unset | Spec 098. An absolute path to the test server's OWN certificate, for `ServerCertificate` (`attach_server_certificate_live.test`, which skips without it). Set on the strict lane, where `scripts/ci/strict_server.sh certificate <container> <ca_out> <server_out>` writes it |
 | `MSSQL_TEST_TLS_URI` | `trustservercertificate=true` | The same for a URI: `...?{MSSQL_TEST_TLS_URI}`. `encrypt=strict` on the strict lane |
 | `MSSQL_TEST_TLS_SECRET` | `trust_server_certificate true` | The same for a secret's parameter list. `encrypt 'strict'` on the strict lane |
 

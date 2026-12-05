@@ -57,6 +57,8 @@ Recognized query parameters:
 | `encrypt` | `true`/`false`/`strict` | TLS (default: true). `strict` is TDS 8.0, see [Strict encryption](#strict-encryption-tds-80) |
 | `trustservercertificate` | `true`/`false` | Accept the server certificate without verifying it (default: `false`, verify) |
 | `hostnameincertificate` | host name | Name the certificate must carry, when it differs from the host connected to |
+| `servercertificate` | file path | The one certificate the server may present, see [Pinning the server's certificate](#pinning-the-servers-certificate) |
+| `tlskeyexchange` | `any`/`pq`/a colon-separated group list | The TLS key exchange policy, see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog` | `true`/`false` | Catalog integration (default: true) |
 | `schema_filter` / `table_filter` | regex | Limit visible schemas / tables |
 | `datetime2_7_as` | `timestamp_ns`/`timestamp` | The type a `datetime2(7)` column is read as -- see [Types](../reading/types.md#datetime-types) |
@@ -91,6 +93,7 @@ CREATE SECRET secret_name (
 | `encrypt`     | VARCHAR | No       | `'false'`, `'true'` or `'strict'` (TDS 8.0, see [Strict encryption](#strict-encryption-tds-80)). The only way to ask for strict from a secret. Decides over `use_encrypt` when given; the two contradicting each other is refused at `CREATE SECRET` |
 | `trust_server_certificate` | BOOLEAN | No | Accept the server certificate without verifying it (default: false, verify) |
 | `host_name_in_certificate` | VARCHAR | No | Name the certificate must carry, when it differs from `host` |
+| `server_certificate` | VARCHAR | No | Path of a file holding the one certificate the server may present; see [Pinning the server's certificate](#pinning-the-servers-certificate) |
 | `tls_key_exchange` | VARCHAR | No | `'any'` (default), `'pq'` (needs `encrypt 'strict'`) or a key exchange group list; see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog`     | BOOLEAN | No       | Enable catalog integration (default: true). Set to false for serverless/restricted databases that don't support catalog queries |
 | `schema_filter` | VARCHAR | No     | Regex pattern to filter visible schemas (case-insensitive partial match) |
@@ -172,6 +175,7 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 | `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. |
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
 | `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): offered as given, for a network device that drops a large TLS hello; not a security policy. Refused with `Encrypt=false`. |
+| `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
 | `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. |
 
 ```sql
@@ -225,7 +229,8 @@ What it asks of the server and of you:
   `mssql.conf`; on Windows install a certificate in the computer's store.
 - **The certificate is always verified.** `TrustServerCertificate=true` beside `Encrypt=Strict` is an
   error. For a private CA, put it in the system's trust store or name it in `SSL_CERT_FILE`;
-  `HostNameInCertificate` works as above.
+  `HostNameInCertificate` works as above. For a certificate with no CA at all, give the certificate
+  itself in [`ServerCertificate`](#pinning-the-servers-certificate).
 - **No fallback.** A strict connection that fails is not retried with `Encrypt=true`: anyone on the
   network path could force that retry.
 
@@ -283,6 +288,48 @@ SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db');   -- TLSv1.3, 
   endpoint and is not subject to it.
 - A build of the extension against an OpenSSL older than 3.5 (not the released binaries) has no ML-KEM
   and refuses `pq` with `were not accepted by this build's OpenSSL`.
+
+#### Pinning the server's certificate
+
+`ServerCertificate` names a file with the server's own certificate, and the connection is made only if the
+server presents exactly that certificate. It is the way to a server whose certificate has no CA you can
+trust -- a self-signed one on an internal host -- without giving up knowing who is at the other end, which
+`TrustServerCertificate=yes` does. Under `Encrypt=Strict`, where `TrustServerCertificate` is refused, it is
+the only way to such a server.
+
+```sql
+-- Take the certificate from the server once, over a channel you trust (its administrator, the file it was
+-- installed from), then:
+ATTACH 'Server=internal-sql-07,1433;Database=Sales;User Id=app;Password=...;Encrypt=Strict;ServerCertificate=/etc/mssql/internal-sql-07.pem' AS db (TYPE mssql);
+CREATE SECRET internal (TYPE mssql, host 'internal-sql-07', port 1433, database 'Sales', user 'app', password '...',
+                        encrypt 'strict', server_certificate '/etc/mssql/internal-sql-07.pem');
+```
+
+- **What is checked:** the certificate the server sends is compared with the file's, byte for byte, before the
+  login is sent. The chain to a CA and the name in the certificate are not checked, so `HostNameInCertificate`
+  has no effect beside it and the certificate may be issued for any name.
+- **Its dates are not checked either.** A pinned certificate that has expired, or is not valid yet, is
+  accepted: the file says which certificate to accept, and that is the whole check (SqlClient's
+  `ServerCertificate` does the same). Replace the certificate on the server, and the file, before you rely
+  on its dates.
+- **The file:** an absolute path (a relative one, and `~`, are refused: a stored secret is read in every
+  session, from whatever directory that session runs in), holding the server's own certificate alone. A
+  file of several PEM blocks, such as a bundle with the CA first, a chain, or a certificate with its private
+  key, is refused; so is one that cannot be read, with the system's reason.
+- **When the file is read:** once, at `ATTACH`. Later connections of that catalog compare against what was
+  read then; replacing the file takes effect at the next `ATTACH`. A secret stores the path, not the
+  certificate.
+- **When the server's certificate is replaced** every new connection fails until the file holds the new one:
+  `the server's certificate is not the one in ServerCertificate (…): the server presented SHA-256 …, the file
+  holds SHA-256 …`. The two fingerprints are what `openssl x509 -noout -fingerprint -sha256` prints, less
+  the colons.
+  Put the new certificate in the file **and `ATTACH` again**: the file is read once.
+- **Do not pin SQL Server's self-generated certificate.** A server with no certificate configured makes
+  one at every start of the service (the one `Encrypt=true` meets by default), so a pin on it breaks at the
+  next restart. Configure a certificate on the server first, then pin that.
+- **After a login-time redirect** (Azure SQL, Fabric) the routed server must present the same certificate,
+  which it normally does not. Pinning is for a server you connect to directly.
+- It works with `Encrypt=true` as well, and beside `TlsKeyExchange`.
 
 #### Where the trusted roots come from
 

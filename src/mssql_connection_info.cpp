@@ -194,6 +194,64 @@ string MSSQLStrictWithTrustError() {
 		   "SSL_CERT_FILE.";
 }
 
+string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
+	const string policy_error = tds::ValidateKeyExchangePolicy(value, mode);
+	if (!policy_error.empty()) {
+		return policy_error;
+	}
+	tds::TlsOptions probe;
+	tds::ApplyKeyExchangePolicy(value, probe);
+	std::string groups_error;
+	if (!tds::CheckKeyExchangeGroups(probe.groups, groups_error)) {
+		return "TlsKeyExchange: " + groups_error + ".";
+	}
+	return "";
+}
+
+// "/x", "C:\\x" or "C:/x", "\\\\server\\share\\x". The file is opened by the C runtime, against the process's
+// working directory: only an absolute path names the same file in every session (review of #734).
+static bool IsAbsoluteFilePath(const string &path) {
+	if (path.empty()) {
+		return false;
+	}
+	if (path[0] == '/' || path.compare(0, 2, "\\\\") == 0) {
+		return true;
+	}
+	return path.size() >= 3 && isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
+		   (path[2] == '\\' || path[2] == '/');
+}
+
+string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode, bool trust_server_certificate) {
+	if (path.empty()) {
+		return "";
+	}
+	if (mode == tds::EncryptMode::Off) {
+		return "ServerCertificate needs TLS: with Encrypt=false the server presents no certificate.";
+	}
+	if (trust_server_certificate) {
+		return "ServerCertificate and TrustServerCertificate=true contradict each other: one names the only "
+			   "certificate to accept, the other accepts any. Remove one of them.";
+	}
+	if (!IsAbsoluteFilePath(path)) {
+		return "ServerCertificate must be an absolute path, not '" + path +
+			   "': a relative one (and '~', which is not expanded) names another file from another working "
+			   "directory, and a stored secret is read in every session.";
+	}
+	return "";
+}
+
+void MSSQLLoadServerCertificate(MSSQLConnectionInfo &info) {
+	info.server_certificate_der.clear();
+	if (info.server_certificate.empty()) {
+		return;
+	}
+	std::string fingerprint;  // not kept: a mismatch's message computes both sides' from the DER
+	std::string error;
+	if (!tds::LoadCertificateFile(info.server_certificate, info.server_certificate_der, fingerprint, error)) {
+		throw InvalidInputException("MSSQL Error: ServerCertificate: %s", error);
+	}
+}
+
 static void SecretBool(const KeyValueSecret &secret, const char *key, bool &out) {
 	auto value = secret.TryGetValue(key);
 	if (!value.IsNull()) {
@@ -233,8 +291,15 @@ static void ReadSecretEndpoint(const KeyValueSecret &kv_secret, MSSQLConnectionI
 		throw InvalidInputException("MSSQL Error: %s", MSSQLStrictWithTrustError());
 	}
 	SecretString(kv_secret, "host_name_in_certificate", result.host_name_in_certificate);
+	SecretString(kv_secret, "server_certificate", result.server_certificate);
+	const string pin_error =
+		MSSQLValidateServerCertificate(result.server_certificate, result.encrypt, result.trust_server_certificate);
+	if (!pin_error.empty()) {
+		throw InvalidInputException("MSSQL Error: %s", pin_error);
+	}
+	MSSQLLoadServerCertificate(result);
 	SecretString(kv_secret, "tls_key_exchange", result.tls_key_exchange);
-	const string policy_error = tds::ValidateKeyExchangePolicy(result.tls_key_exchange, result.encrypt);
+	const string policy_error = MSSQLValidateTlsKeyExchange(result.tls_key_exchange, result.encrypt);
 	if (!policy_error.empty()) {
 		throw InvalidInputException("MSSQL Error: %s", policy_error);
 	}
@@ -628,6 +693,21 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 		}
 	}
 
+	// Spec 098 D3: ServerCertificate beside Encrypt and TrustServerCertificate. Strict with a pinned
+	// certificate is taken: the pin is how strict reaches a server whose certificate has no CA.
+	auto pinned = params.find("servercertificate");
+	if (pinned != params.end()) {
+		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
+		if (encrypt != params.end()) {
+			MSSQLParseEncryptMode(encrypt->second, mode);  // its words were checked just above
+		}
+		const string pin_error =
+			MSSQLValidateServerCertificate(pinned->second, mode, trust != params.end() && FlagValue(trust->second));
+		if (!pin_error.empty()) {
+			return pin_error;
+		}
+	}
+
 	// Spec 098 D6: TlsKeyExchange against the mode it is given beside (Encrypt absent = mandatory).
 	auto key_exchange = params.find("tlskeyexchange");
 	if (key_exchange != params.end()) {
@@ -635,7 +715,7 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 		if (encrypt != params.end()) {
 			MSSQLParseEncryptMode(encrypt->second, mode);  // its words were checked just above
 		}
-		const string policy_error = tds::ValidateKeyExchangePolicy(key_exchange->second, mode);
+		const string policy_error = MSSQLValidateTlsKeyExchange(key_exchange->second, mode);
 		if (!policy_error.empty()) {
 			return policy_error;
 		}
@@ -721,6 +801,8 @@ shared_ptr<MSSQLConnectionInfo> MSSQLConnectionInfo::FromConnectionString(const 
 	TakeFlag(params, "trustservercertificate", result->trust_server_certificate);
 	TakeParam(params, "hostnameincertificate", result->host_name_in_certificate);
 	TakeParam(params, "tlskeyexchange", result->tls_key_exchange);
+	TakeParam(params, "servercertificate", result->server_certificate);
+	MSSQLLoadServerCertificate(*result);
 
 	// Parse optional Catalog parameter (defaults to true)
 	// When false, catalog integration is disabled (raw query mode only)

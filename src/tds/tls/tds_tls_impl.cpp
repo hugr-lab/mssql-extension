@@ -12,6 +12,8 @@
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
@@ -104,6 +106,10 @@ struct TlsImplContext {
 
 	// Spec 098 D6: the groups the negotiated key exchange must be one of, colon-separated ("" for any).
 	std::string required_groups;
+
+	// Spec 098 D3: the pinned certificate (DER) and what the user called it; empty for none.
+	std::string pinned_certificate_der;
+	std::string pinned_certificate_source;
 
 	// Spec 098: set while Handshake runs on the socket itself (no callbacks: TDS 8.0's framing). The socket
 	// is a blocking one, so the BIO's read waits for it to be readable up to this deadline first; without
@@ -339,26 +345,47 @@ static const char *NegotiatedGroupName(SSL *ssl) {
 #endif
 }
 
+// The SHA-256 of `bytes`, in lower-case hex: a certificate's fingerprint as `openssl x509 -fingerprint -sha256`
+// gives it, less the colons.
+static std::string Sha256Hex(const std::string &bytes) {
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int length = 0;
+	if (EVP_Digest(bytes.data(), bytes.size(), digest, &length, EVP_sha256(), nullptr) != 1) {
+		return "(unavailable)";
+	}
+	static const char *const digits = "0123456789abcdef";
+	std::string hex;
+	for (unsigned int i = 0; i < length; i++) {
+		hex += digits[digest[i] >> 4];
+		hex += digits[digest[i] & 0xF];
+	}
+	return hex;
+}
+
+// Whether two group names are the same, ignoring ASCII case.
+static bool SameNameIgnoreCase(const std::string &a, const std::string &b) {
+	if (a.size() != b.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.size(); i++) {
+		if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // Whether `group` is one of the colon-separated names in `list`, ignoring case (spec 098 D6).
 static bool GroupIsOneOf(const std::string &group, const std::string &list) {
 	if (group.empty()) {
-		return false;
+		return false;  // no named group is in no list, an empty entry of it included
 	}
 	size_t start = 0;
 	while (start <= list.size()) {
-		size_t end = list.find(':', start);
-		if (end == std::string::npos) {
-			end = list.size();
-		}
-		if (end - start == group.size()) {
-			bool same = true;
-			for (size_t i = 0; i < group.size() && same; i++) {
-				same = std::tolower(static_cast<unsigned char>(group[i])) ==
-					   std::tolower(static_cast<unsigned char>(list[start + i]));
-			}
-			if (same) {
-				return true;
-			}
+		const size_t colon = list.find(':', start);
+		const size_t end = colon == std::string::npos ? list.size() : colon;
+		if (SameNameIgnoreCase(group, list.substr(start, end - start))) {
+			return true;
 		}
 		start = end + 1;
 	}
@@ -513,12 +540,18 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 
 	// Set minimum TLS version (1.2 for SQL Server; 1.3 when the key exchange policy asks, spec 098 D6)
 	SSL_CTX_set_min_proto_version(ctx_->ssl_ctx, options.require_tls13 ? TLS1_3_VERSION : TLS1_2_VERSION);
+	// No TLS 1.2 renegotiation: the checks in Handshake (the pinned certificate, the key exchange policy) are
+	// made once, and a renegotiated session would not pass through them again (review of #734; TLS 1.3 has none).
+	SSL_CTX_set_options(ctx_->ssl_ctx, SSL_OP_NO_RENEGOTIATION);
 
 	// Spec 074 D2: TrustServerCertificate=false verifies the chain against the
 	// platform store and (in WrapSocket) the name; =true accepts any certificate.
-	ctx_->verify_certificate = options.verify_certificate;
+	// Spec 098 D3: a pinned certificate replaces both -- the exact match is made in Handshake.
+	ctx_->pinned_certificate_der = options.pinned_certificate_der;
+	ctx_->pinned_certificate_source = options.pinned_certificate_source;
+	ctx_->verify_certificate = options.verify_certificate && options.pinned_certificate_der.empty();
 	ctx_->expected_host = options.expected_host;
-	if (options.verify_certificate) {
+	if (ctx_->verify_certificate) {
 		SSL_CTX_set_verify(ctx_->ssl_ctx, SSL_VERIFY_PEER, nullptr);
 		LoadPlatformTrustStore(ctx_->ssl_ctx);
 	} else {
@@ -534,9 +567,10 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 		return false;
 	}
 
-	// Spec 098 D6: the key exchange groups to offer. A name this OpenSSL does not know fails here, before
-	// anything is dialled -- which is also what a build against an OpenSSL without ML-KEM (below 3.5) answers
-	// to TlsKeyExchange=pq.
+	// Spec 098 D6: the key exchange groups to offer. A name this OpenSSL does not know fails here: after the
+	// TCP connection (and, under TDS 7.x, the cleartext PRELOGIN), before any TLS byte or credential is sent.
+	// The options' parsing has asked the same question already (CheckKeyExchangeGroups), so this is the
+	// backstop for a TlsOptions built another way.
 	ctx_->required_groups = options.required_groups;
 	if (!options.groups.empty() && SSL_set1_groups_list(ctx_->ssl, options.groups.c_str()) != 1) {
 		ctx_->last_error_code = 1;	// INIT_FAILED
@@ -767,6 +801,32 @@ bool TlsImpl::Handshake(int timeout_ms) {
 							chosen.empty() ? "(none)" : chosen.c_str());
 	}
 
+	// Spec 098 D3: ServerCertificate. The server's certificate must be the pinned one, byte for byte. Here,
+	// before the handshake is reported complete, for the same reason as the key exchange policy below: no
+	// login may follow a handshake with another server.
+	if (!ctx_->pinned_certificate_der.empty()) {
+		std::string presented;
+		X509 *peer = SSL_get1_peer_certificate(ctx_->ssl);
+		if (peer) {
+			unsigned char *encoded = nullptr;
+			const int length = i2d_X509(peer, &encoded);
+			if (length > 0) {
+				presented.assign(reinterpret_cast<const char *>(encoded), static_cast<size_t>(length));
+			}
+			OPENSSL_free(encoded);
+			X509_free(peer);
+		}
+		if (presented != ctx_->pinned_certificate_der) {
+			ctx_->last_error_code = 15;	 // CERT_PIN_MISMATCH
+			ctx_->last_error = "the server's certificate is not the one in ServerCertificate (" +
+							   ctx_->pinned_certificate_source + "): the server presented " +
+							   (presented.empty() ? std::string("no certificate") : "SHA-256 " + Sha256Hex(presented)) +
+							   ", the file holds SHA-256 " + Sha256Hex(ctx_->pinned_certificate_der);
+			MSSQL_TLS_DEBUG_LOG(1, "Handshake: FAILED - %s", ctx_->last_error.c_str());
+			return false;
+		}
+	}
+
 	// Spec 098 D6: the key exchange policy, checked HERE so the handshake is not reported complete -- and no
 	// LOGIN7 can follow -- on a key exchange the policy does not allow. Offering only the allowed groups
 	// already makes a TLS 1.3 server without them fail the handshake; this is the rule itself, for anything
@@ -792,7 +852,9 @@ bool TlsImpl::Handshake(int timeout_ms) {
 	const char *group = NegotiatedGroupName(ctx_->ssl);
 	MSSQL_TLS_DEBUG_LOG(1, "Handshake: SUCCESS - %s, %s, key exchange %s, peer certificate %s",
 						version ? version : "unknown", cipher ? cipher : "unknown", group ? group : "unknown",
-						ctx_->verify_certificate ? "verified" : "not verified (TrustServerCertificate)");
+						!ctx_->pinned_certificate_der.empty() ? "pinned (ServerCertificate)"
+						: ctx_->verify_certificate			  ? "verified"
+															  : "not verified (TrustServerCertificate)");
 
 	return true;
 }
@@ -1042,6 +1104,127 @@ std::string TlsImpl::GetKeyExchangeGroup() const {
 	}
 	const char *group = NegotiatedGroupName(ctx_->ssl);
 	return group ? group : "";
+}
+
+bool CheckKeyExchangeGroups(const std::string &groups, std::string &error) {
+	if (groups.empty()) {
+		return true;
+	}
+	ClearOpenSSLErrors();
+	SSL_CTX *probe = SSL_CTX_new(TLS_client_method());
+	if (!probe) {
+		ClearOpenSSLErrors();
+		error = "OpenSSL could not make a TLS context to check the key exchange groups";
+		return false;
+	}
+	const bool taken = SSL_CTX_set1_groups_list(probe, groups.c_str()) == 1;
+	SSL_CTX_free(probe);
+	ClearOpenSSLErrors();
+	if (!taken) {
+		error = "the key exchange groups '" + groups +
+				"' were not accepted by this build's OpenSSL (" OPENSSL_VERSION_TEXT
+				"): a name in the list is not one it knows";
+	}
+	return taken;
+}
+
+// The whole file, through the C runtime. A certificate is a few KiB: past 1 MiB the file is something else.
+// The system's reason is in the message, so a missing file, a directory and a file this user may not read
+// do not read alike (review of #734).
+static bool ReadCertificateBytes(const std::string &path, std::string &bytes, std::string &error) {
+	static constexpr size_t LIMIT = 1024 * 1024;
+	errno = 0;
+	FILE *file = std::fopen(path.c_str(), "rb");
+	if (!file) {
+		error = "the certificate file '" + path + "' cannot be opened: " + std::strerror(errno);
+		return false;
+	}
+	char buffer[4096];
+	size_t got = 0;
+	while (bytes.size() <= LIMIT && (got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+		bytes.append(buffer, got);
+	}
+	const bool failed = std::ferror(file) != 0;
+	const int reason = errno;
+	std::fclose(file);
+	if (failed) {
+		error = "the certificate file '" + path + "' cannot be read: " + std::strerror(reason);
+		return false;
+	}
+	if (bytes.size() > LIMIT) {
+		error = "the file '" + path + "' is larger than 1 MiB: not a certificate file";
+		return false;
+	}
+	return true;
+}
+
+static size_t CountPemBlocks(const std::string &bytes) {
+	static const char MARK[] = "-----BEGIN ";
+	size_t count = 0;
+	for (size_t at = bytes.find(MARK); at != std::string::npos; at = bytes.find(MARK, at + 1)) {
+		count++;
+	}
+	return count;
+}
+
+// The ONE certificate of the file, or null with `error` set. A file of several PEM blocks -- a chain, a
+// bundle, a certificate with its key -- is refused, not read for its first block: with the CA first the pin
+// would be the CA, and every connection refused with a fingerprint the user cannot place (review of #734).
+static X509 *ParseSingleCertificate(const std::string &path, const std::string &bytes, std::string &error) {
+	const size_t blocks = CountPemBlocks(bytes);
+	if (blocks > 1) {
+		error = "the file '" + path + "' holds " + std::to_string(blocks) +
+				" PEM blocks: ServerCertificate takes a file with the server's own certificate alone (no CA, "
+				"no chain, no private key)";
+		return nullptr;
+	}
+	X509 *certificate = nullptr;
+	if (blocks == 1) {
+		BIO *memory = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+		certificate = memory ? PEM_read_bio_X509(memory, nullptr, nullptr, nullptr) : nullptr;
+		BIO_free(memory);
+	} else {
+		// DER, which is what a .cer usually is: the whole file must be the certificate.
+		const unsigned char *at = reinterpret_cast<const unsigned char *>(bytes.data());
+		const unsigned char *end = at + bytes.size();
+		certificate = d2i_X509(nullptr, &at, static_cast<long>(bytes.size()));
+		if (certificate && at != end) {
+			X509_free(certificate);
+			certificate = nullptr;
+		}
+	}
+	ClearOpenSSLErrors();
+	if (!certificate) {
+		error = "the file '" + path + "' holds no certificate (one certificate, PEM or DER, is expected)";
+	}
+	return certificate;
+}
+
+bool LoadCertificateFile(const std::string &path, std::string &der, std::string &sha256, std::string &error) {
+	der.clear();
+	sha256.clear();
+	ClearOpenSSLErrors();
+	std::string bytes;
+	if (!ReadCertificateBytes(path, bytes, error)) {
+		return false;
+	}
+	X509 *certificate = ParseSingleCertificate(path, bytes, error);
+	if (!certificate) {
+		return false;
+	}
+	unsigned char *encoded = nullptr;
+	const int length = i2d_X509(certificate, &encoded);
+	X509_free(certificate);
+	if (length <= 0) {
+		OPENSSL_free(encoded);
+		ClearOpenSSLErrors();
+		error = "the certificate in '" + path + "' could not be encoded";
+		return false;
+	}
+	der.assign(reinterpret_cast<const char *>(encoded), static_cast<size_t>(length));
+	OPENSSL_free(encoded);
+	sha256 = Sha256Hex(der);
+	return true;
 }
 
 }  // namespace tds
