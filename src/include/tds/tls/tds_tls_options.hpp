@@ -65,7 +65,9 @@ struct TlsOptions {
 };
 
 // Read a certificate file -- PEM, or DER (.cer / .der) -- for TlsOptions::pinned_certificate_der. False with
-// `error` set when the file cannot be read or holds no certificate. `sha256` is its fingerprint in hex, for
+// `error` set when the file cannot be read (the system's reason is given) or does not hold exactly one
+// certificate: a file of several PEM blocks (a chain, a bundle, a key beside it) is refused, not read for
+// its first. `sha256` is its fingerprint in hex, for
 // messages. Implemented beside the OpenSSL code (tds_tls_impl.cpp); it reads the local file through the C
 // runtime and touches no network.
 bool LoadCertificateFile(const std::string &path, std::string &der, std::string &sha256, std::string &error);

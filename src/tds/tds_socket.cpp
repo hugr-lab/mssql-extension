@@ -734,8 +734,8 @@ static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 // Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
 static std::string PinMismatchError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError() +
-		   ". If the server's certificate was replaced, put the new one in the file; if not, this is not "
-		   "the server the file was taken from";
+		   ". If the server's certificate was replaced, put the new one in the file and ATTACH again (the "
+		   "file is read once, at ATTACH); if not, this is not the server the file was taken from";
 }
 
 // The failures a key exchange policy can be the cause of. CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a

@@ -1,10 +1,12 @@
 #!/bin/bash
 # strict_server.sh - make a running SQL Server 2025 container the strict lane's server (spec 098).
 #
-# Usage: strict_server.sh <step> <container> [ca_out]
+# Usage: strict_server.sh <step> <container> [ca_out] [server_out]
 #   certificate  Make a CA and a server certificate for `localhost` inside the container, configure them
 #                (network.tlscert / network.tlskey) and restart. The CA's certificate is written to
-#                <ca_out> on the host: the client names it in SSL_CERT_FILE.
+#                <ca_out> on the host: the client names it in SSL_CERT_FILE. With <server_out>, the
+#                server's own certificate is written there too: what ServerCertificate pins
+#                (MSSQL_TEST_SERVER_CERT, attach_server_certificate_live.test).
 #   force        Turn Force Strict Encryption on (network.forcestrict = 1) and restart. After this the
 #                server closes every TDS 7.x connection at its PRELOGIN, so a test that passes has
 #                connected with Encrypt=Strict: that is the lane's proof, per file.
@@ -23,12 +25,13 @@ set -euo pipefail
 STEP="${1:-}"
 NAME="${2:-}"
 CA_OUT="${3:-}"
+SERVER_OUT="${4:-}"
 CLI="${CONTAINER_CLI:-docker}"
 SA_PASSWORD="${MSSQL_TEST_PASS:-TestPassword1}"
 CONF=/opt/mssql/bin/mssql-conf
 
 if [[ -z "$STEP" ]] || [[ -z "$NAME" ]]; then
-    echo "Usage: $0 <certificate|force> <container> [ca_out]" >&2
+    echo "Usage: $0 <certificate|force> <container> [ca_out] [server_out]" >&2
     exit 1
 fi
 
@@ -73,6 +76,13 @@ certificate)
     if ! grep -q "BEGIN CERTIFICATE" "$CA_OUT"; then
         echo "ERROR: no CA certificate came out of $NAME" >&2
         exit 1
+    fi
+    if [[ -n "$SERVER_OUT" ]]; then
+        "$CLI" exec "$NAME" cat /var/opt/mssql/strict.pem > "$SERVER_OUT"
+        if ! grep -q "BEGIN CERTIFICATE" "$SERVER_OUT"; then
+            echo "ERROR: no server certificate came out of $NAME" >&2
+            exit 1
+        fi
     fi
     restart_and_wait "\"$CLI\" exec \"$NAME\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$SA_PASSWORD\" -C -Q 'SELECT 1'"
     # Into a variable first: under pipefail `logs | grep -q` fails when grep leaves before logs has finished.

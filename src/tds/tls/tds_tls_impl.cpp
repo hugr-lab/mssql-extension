@@ -540,6 +540,9 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 
 	// Set minimum TLS version (1.2 for SQL Server; 1.3 when the key exchange policy asks, spec 098 D6)
 	SSL_CTX_set_min_proto_version(ctx_->ssl_ctx, options.require_tls13 ? TLS1_3_VERSION : TLS1_2_VERSION);
+	// No TLS 1.2 renegotiation: the checks in Handshake (the pinned certificate, the key exchange policy) are
+	// made once, and a renegotiated session would not pass through them again (review of #734; TLS 1.3 has none).
+	SSL_CTX_set_options(ctx_->ssl_ctx, SSL_OP_NO_RENEGOTIATION);
 
 	// Spec 074 D2: TrustServerCertificate=false verifies the chain against the
 	// platform store and (in WrapSocket) the name; =true accepts any certificate.
@@ -1125,28 +1128,88 @@ bool CheckKeyExchangeGroups(const std::string &groups, std::string &error) {
 	return taken;
 }
 
+// The whole file, through the C runtime. A certificate is a few KiB: past 1 MiB the file is something else.
+// The system's reason is in the message, so a missing file, a directory and a file this user may not read
+// do not read alike (review of #734).
+static bool ReadCertificateBytes(const std::string &path, std::string &bytes, std::string &error) {
+	static constexpr size_t LIMIT = 1024 * 1024;
+	errno = 0;
+	FILE *file = std::fopen(path.c_str(), "rb");
+	if (!file) {
+		error = "the certificate file '" + path + "' cannot be opened: " + std::strerror(errno);
+		return false;
+	}
+	char buffer[4096];
+	size_t got = 0;
+	while (bytes.size() <= LIMIT && (got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+		bytes.append(buffer, got);
+	}
+	const bool failed = std::ferror(file) != 0;
+	const int reason = errno;
+	std::fclose(file);
+	if (failed) {
+		error = "the certificate file '" + path + "' cannot be read: " + std::strerror(reason);
+		return false;
+	}
+	if (bytes.size() > LIMIT) {
+		error = "the file '" + path + "' is larger than 1 MiB: not a certificate file";
+		return false;
+	}
+	return true;
+}
+
+static size_t CountPemBlocks(const std::string &bytes) {
+	static const char MARK[] = "-----BEGIN ";
+	size_t count = 0;
+	for (size_t at = bytes.find(MARK); at != std::string::npos; at = bytes.find(MARK, at + 1)) {
+		count++;
+	}
+	return count;
+}
+
+// The ONE certificate of the file, or null with `error` set. A file of several PEM blocks -- a chain, a
+// bundle, a certificate with its key -- is refused, not read for its first block: with the CA first the pin
+// would be the CA, and every connection refused with a fingerprint the user cannot place (review of #734).
+static X509 *ParseSingleCertificate(const std::string &path, const std::string &bytes, std::string &error) {
+	const size_t blocks = CountPemBlocks(bytes);
+	if (blocks > 1) {
+		error = "the file '" + path + "' holds " + std::to_string(blocks) +
+				" PEM blocks: ServerCertificate takes a file with the server's own certificate alone (no CA, "
+				"no chain, no private key)";
+		return nullptr;
+	}
+	X509 *certificate = nullptr;
+	if (blocks == 1) {
+		BIO *memory = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));
+		certificate = memory ? PEM_read_bio_X509(memory, nullptr, nullptr, nullptr) : nullptr;
+		BIO_free(memory);
+	} else {
+		// DER, which is what a .cer usually is: the whole file must be the certificate.
+		const unsigned char *at = reinterpret_cast<const unsigned char *>(bytes.data());
+		const unsigned char *end = at + bytes.size();
+		certificate = d2i_X509(nullptr, &at, static_cast<long>(bytes.size()));
+		if (certificate && at != end) {
+			X509_free(certificate);
+			certificate = nullptr;
+		}
+	}
+	ClearOpenSSLErrors();
+	if (!certificate) {
+		error = "the file '" + path + "' holds no certificate (one certificate, PEM or DER, is expected)";
+	}
+	return certificate;
+}
+
 bool LoadCertificateFile(const std::string &path, std::string &der, std::string &sha256, std::string &error) {
 	der.clear();
 	sha256.clear();
 	ClearOpenSSLErrors();
-	BIO *file = BIO_new_file(path.c_str(), "rb");
-	if (!file) {
-		ClearOpenSSLErrors();
-		error = "the certificate file '" + path + "' cannot be opened";
+	std::string bytes;
+	if (!ReadCertificateBytes(path, bytes, error)) {
 		return false;
 	}
-	// PEM first (it is text and unmistakable), then the same bytes as DER, which is what a .cer usually is.
-	X509 *certificate = PEM_read_bio_X509(file, nullptr, nullptr, nullptr);
+	X509 *certificate = ParseSingleCertificate(path, bytes, error);
 	if (!certificate) {
-		ClearOpenSSLErrors();
-		if (BIO_reset(file) == 0) {
-			certificate = d2i_X509_bio(file, nullptr);
-		}
-	}
-	BIO_free(file);
-	if (!certificate) {
-		ClearOpenSSLErrors();
-		error = "the file '" + path + "' holds no certificate (PEM or DER is expected)";
 		return false;
 	}
 	unsigned char *encoded = nullptr;

@@ -191,6 +191,21 @@ void TestTrustServerCertificate() {
 		Check(by_uri->GetTlsOptions().pinned_certificate_der == expected_der, "and so does servercertificate in a URI");
 		Check(Parse(BASE)->GetTlsOptions().pinned_certificate_der.empty(),
 			  "with no ServerCertificate nothing is pinned");
+		// Review of #734: SqlClient's own spellings. An unknown key is kept and ignored, so these dropped the pin
+		// (and the name) without a word.
+		const auto spaced =
+			Parse(BASE + ";Encrypt=Strict;Server Certificate=" + file + ";Host Name In Certificate=n.example.com");
+		Check(spaced->GetTlsOptions().pinned_certificate_der == expected_der &&
+				  spaced->host_name_in_certificate == "n.example.com",
+			  "'Server Certificate' and 'Host Name In Certificate', as SqlClient spells them, are the same options");
+		for (const char *relative : {"server.pem", "./server.pem", "~/server.pem", "certs/server.pem"}) {
+			const auto refusal = Refusal(BASE + ";ServerCertificate=" + relative);
+			Check(refusal.find("ServerCertificate must be an absolute path") == 0,
+				  std::string("a relative path is refused: ") + relative + " (" + refusal + ")");
+		}
+		Check(Refusal("mssql://sa:pw@localhost:1433/db?servercertificate=server.pem")
+					  .find("ServerCertificate must be an absolute path") == 0,
+			  "in a URI too");
 		::unlink(path);
 	}
 	{

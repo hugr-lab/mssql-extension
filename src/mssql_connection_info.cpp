@@ -208,6 +208,19 @@ string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
 	return "";
 }
 
+// "/x", "C:\\x" or "C:/x", "\\\\server\\share\\x". The file is opened by the C runtime, against the process's
+// working directory: only an absolute path names the same file in every session (review of #734).
+static bool IsAbsoluteFilePath(const string &path) {
+	if (path.empty()) {
+		return false;
+	}
+	if (path[0] == '/' || path.compare(0, 2, "\\\\") == 0) {
+		return true;
+	}
+	return path.size() >= 3 && isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
+		   (path[2] == '\\' || path[2] == '/');
+}
+
 string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode, bool trust_server_certificate) {
 	if (path.empty()) {
 		return "";
@@ -219,6 +232,11 @@ string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode,
 		return "ServerCertificate and TrustServerCertificate=true contradict each other: one names the only "
 			   "certificate to accept, the other accepts any. Remove one of them.";
 	}
+	if (!IsAbsoluteFilePath(path)) {
+		return "ServerCertificate must be an absolute path, not '" + path +
+			   "': a relative one (and '~', which is not expanded) names another file from another working "
+			   "directory, and a stored secret is read in every session.";
+	}
 	return "";
 }
 
@@ -227,9 +245,9 @@ void MSSQLLoadServerCertificate(MSSQLConnectionInfo &info) {
 	if (info.server_certificate.empty()) {
 		return;
 	}
-	std::string sha256;
+	std::string fingerprint;  // not kept: a mismatch's message computes both sides' from the DER
 	std::string error;
-	if (!tds::LoadCertificateFile(info.server_certificate, info.server_certificate_der, sha256, error)) {
+	if (!tds::LoadCertificateFile(info.server_certificate, info.server_certificate_der, fingerprint, error)) {
 		throw InvalidInputException("MSSQL Error: ServerCertificate: %s", error);
 	}
 }

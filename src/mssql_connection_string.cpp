@@ -329,6 +329,10 @@ static const KeyAlias CONNECTION_STRING_KEYS[] = {{"server", "server"},
 												  {"hostnameincertificate", "hostnameincertificate"},
 												  {"tlskeyexchange", "tlskeyexchange"},
 												  {"servercertificate", "servercertificate"},
+												  // SqlClient's own spellings (review of #734): an unknown key is kept
+												  // and ignored, so a string copied from it dropped the pin silently.
+												  {"server certificate", "servercertificate"},
+												  {"host name in certificate", "hostnameincertificate"},
 												  {"tls key exchange", "tlskeyexchange"},
 												  {"schemafilter", "schema_filter"},
 												  {"schema_filter", "schema_filter"},

@@ -1,0 +1,51 @@
+# name: test/sql/attach/attach_server_certificate_live.test
+# description: spec 098 D3 -- ServerCertificate against a live server: its own certificate connects, another is refused before the login
+# group: [attach]
+
+# Runs where the server's certificate is at hand: the strict lane (scripts/ci/strict_server.sh writes it,
+# MSSQL_TEST_SERVER_CERT names it; SSL_CERT_FILE is that lane's CA, a certificate that is not the server's).
+# Last key wins in a connection string, so the options follow the lane's DSN.
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+require-env MSSQL_TEST_SERVER_CERT
+
+require-env SSL_CERT_FILE
+
+# The server's own certificate, and a name it does not carry: the pin is what is checked, not the name.
+statement ok
+ATTACH '{MSSQL_TEST_DSN};ServerCertificate={MSSQL_TEST_SERVER_CERT};HostNameInCertificate=another.name.invalid' AS pin_live (TYPE mssql);
+
+query I
+SELECT * FROM mssql_scan('pin_live', 'SELECT 42');
+----
+42
+
+query I
+SELECT tls_version IS NOT NULL FROM mssql_pool_stats('pin_live');
+----
+true
+
+statement ok
+DETACH pin_live;
+
+# SqlClient's spelling of the key is the same option.
+statement ok
+ATTACH '{MSSQL_TEST_DSN};Server Certificate={MSSQL_TEST_SERVER_CERT}' AS pin_live_spaced (TYPE mssql);
+
+statement ok
+DETACH pin_live_spaced;
+
+# Another certificate -- here the CA's, which signed the server's and is not it: nothing is sent, and the
+# message says what to do about a replaced certificate.
+statement error
+ATTACH '{MSSQL_TEST_DSN};ServerCertificate={SSL_CERT_FILE}' AS pin_live_wrong (TYPE mssql);
+----
+is not the one in ServerCertificate
+
+statement error
+ATTACH '{MSSQL_TEST_DSN};ServerCertificate={SSL_CERT_FILE}' AS pin_live_wrong (TYPE mssql);
+----
+ATTACH again

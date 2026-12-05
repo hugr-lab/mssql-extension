@@ -175,7 +175,7 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 | `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. |
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
 | `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): offered as given, for a network device that drops a large TLS hello; not a security policy. Refused with `Encrypt=false`. |
-| `ServerCertificate` / `servercertificate` / `server_certificate` | none | A file (PEM, or DER / `.cer`) holding the one certificate the server may present. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
+| `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
 | `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. |
 
 ```sql
@@ -308,6 +308,14 @@ CREATE SECRET internal (TYPE mssql, host 'internal-sql-07', port 1433, database 
 - **What is checked:** the certificate the server sends is compared with the file's, byte for byte, before the
   login is sent. The chain to a CA and the name in the certificate are not checked, so `HostNameInCertificate`
   has no effect beside it and the certificate may be issued for any name.
+- **Its dates are not checked either.** A pinned certificate that has expired, or is not valid yet, is
+  accepted: the file says which certificate to accept, and that is the whole check (SqlClient's
+  `ServerCertificate` does the same). Replace the certificate on the server, and the file, before you rely
+  on its dates.
+- **The file:** an absolute path (a relative one, and `~`, are refused: a stored secret is read in every
+  session, from whatever directory that session runs in), holding the server's own certificate alone. A
+  file of several PEM blocks, such as a bundle with the CA first, a chain, or a certificate with its private
+  key, is refused; so is one that cannot be read, with the system's reason.
 - **When the file is read:** once, at `ATTACH`. Later connections of that catalog compare against what was
   read then; replacing the file takes effect at the next `ATTACH`. A secret stores the path, not the
   certificate.
@@ -315,6 +323,10 @@ CREATE SECRET internal (TYPE mssql, host 'internal-sql-07', port 1433, database 
   `the server's certificate is not the one in ServerCertificate (…): the server presented SHA-256 …, the file
   holds SHA-256 …`. The two fingerprints are what `openssl x509 -noout -fingerprint -sha256` prints, less
   the colons.
+  Put the new certificate in the file **and `ATTACH` again**: the file is read once.
+- **Do not pin SQL Server's self-generated certificate.** A server with no certificate configured makes
+  one at every start of the service (the one `Encrypt=true` meets by default), so a pin on it breaks at the
+  next restart. Configure a certificate on the server first, then pin that.
 - **After a login-time redirect** (Azure SQL, Fabric) the routed server must present the same certificate,
   which it normally does not. Pinning is for a server you connect to directly.
 - It works with `Encrypt=true` as well, and beside `TlsKeyExchange`.
