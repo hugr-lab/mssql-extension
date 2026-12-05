@@ -8,6 +8,8 @@ GO
 USE bak_ddl_window;
 GO
 EXEC sp_rename 'dbo.renamed', 'renamed2';
+EXEC sp_rename 'dbo.page_renamed', 'page_renamed2';
+ALTER TABLE dbo.page_altered ADD c int NULL;
 EXEC sp_rename 'dbo.col_renamed.w', 'w2', 'COLUMN';
 ALTER TABLE dbo.added_null ADD c int NULL;
 GO

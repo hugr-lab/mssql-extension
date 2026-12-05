@@ -50,8 +50,12 @@ bool IsUndone(uint8_t op) {
 // The operations met on a data or LOB context that change no row (D2's ignored list, measured on 2019 - 2025 over
 // every fixture: MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, COUNT_DELTA, ROOT_CHANGE, INSYSXACT, HOBT_DELTA). Any other
 // beside the seven is an operation of unknown effect: its unit is unrecoverable (the guard of spec 090 § Guards).
+// sysallocunits' ROOT_CHANGE is the exception, applied once pass 1 plans that table (RootChangeAsModify).
+constexpr uint8_t ROOT_CHANGE = 0x13;
+
 bool IsIgnoredOnRows(uint8_t op) {
-	return op == 0x05 || op == log_op::SET_BITS || op == 0x0a || op == 0x12 || op == 0x13 || op == 0x16 || op == 0x8c;
+	return op == 0x05 || op == log_op::SET_BITS || op == 0x0a || op == 0x12 || op == ROOT_CHANGE || op == 0x16 ||
+		   op == 0x8c;
 }
 
 // The contexts a row operation names a recovered unit in besides its rows' (measured as above): its index's interior
@@ -78,6 +82,11 @@ uint16_t U16(const uint8_t *p) {
 void PutU16(uint8_t *p, uint16_t v) {
 	p[0] = static_cast<uint8_t>(v);
 	p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+uint32_t U32(const uint8_t *p) {
+	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+		   (static_cast<uint32_t>(p[3]) << 24);
 }
 
 void PutU32(uint8_t *p, uint32_t v) {
@@ -166,6 +175,7 @@ public:
 		: fetch_(fetch),
 		  units_(plan.units),
 		  defining_(plan.defining),
+		  guarded_(plan.guarded),
 		  allocation_(plan.allocation),
 		  list_pages_(list_pages),
 		  grow_(grow) {
@@ -188,6 +198,12 @@ public:
 			reached = r.lsn;
 			reached_block_size = r.block_size;
 			saw_checkpoint = saw_checkpoint || (r.lsn <= bounds.checkpoint && bounds.checkpoint <= r.lsn);
+			if (r.op == ROOT_CHANGE && r.has_allocation_unit && r.has_page && r.has_slot && IsDataContext(r.context)) {
+				auto u = units_.find(r.allocation_unit);
+				if (u != units_.end() && !RootChangeAsModify(r, u->second)) {
+					Fail(r.allocation_unit, "a ROOT_CHANGE of a layout not known (at " + r.lsn.ToDecimal() + ")");
+				}
+			}
 			if (r.op == log_op::FORMAT_PAGE && r.has_page && r.has_allocation_unit) {
 				const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 				state_.owner[key] = r.allocation_unit;
@@ -219,6 +235,10 @@ public:
 				}
 			}
 			const bool planned = r.has_allocation_unit && units_.count(r.allocation_unit);
+			if (!planned && r.has_allocation_unit && IsRedone(r.op) && IsDataContext(r.context) &&
+				guarded_.count(r.allocation_unit)) {
+				state_.changed_guarded.insert(r.allocation_unit);
+			}
 			if (r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS && r.has_page) {
 				RedoPfs(r);
 			} else if (allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_page &&
@@ -790,6 +810,49 @@ private:
 		return std::string(reinterpret_cast<const char *>(e.data) + 1, n);
 	}
 
+	// LOP_ROOT_CHANGE on sysallocunits' rows, a planned unit of pass 1 (review of PR 2): a hobt's root, first page or
+	// first IAM page set in its row -- a new unit's first pages, a root split --, where no MODIFY_ROW sets them
+	// (measured against RESTORE's sys.system_internals_allocation_units: 4 of ddl_window's 262 units were short of
+	// them without it). Its layout, the same on 2019, 2022 and 2025: @48 u32 the field (0 root, 1 first page, 2 first
+	// IAM), @64 u32 and @68 u16 the row's auid -- its key, as a page header's object and index ids --, @72 the new page
+	// pointer, @80 the old one, @88 u32 the field's offset in the record (33, 27, 39); a compensation the same, its
+	// new pointer the one it gives back. Rewritten into the MODIFY_ROW of six bytes it is -- before, after and the key
+	// element (0x16, the key, its count and null bitmap) -- so redo, undo by key and a rollback take it as one. Any
+	// other unit's is left to the ignored list (measured: none). False for a layout not known.
+	bool RootChangeAsModify(LogRecord &r, const RecoveryUnit &u) {
+		if (u.table != "sys.sysallocunits") {
+			return true;
+		}
+		static const uint16_t FIELD_OFFSETS[] = {33, 27, 39};
+		if (r.fixed_length < 92 || r.length < 92 || u.key.size() != 1 || u.key[0].first != 4 || u.key[0].second != 8) {
+			return false;
+		}
+		const uint32_t field = U32(r.bytes + 48);
+		if (field > 2 || U32(r.bytes + 88) != FIELD_OFFSETS[field]) {
+			return false;
+		}
+		modify_.assign(reinterpret_cast<const char *>(r.bytes), 56);
+		modify_.resize(96, '\0');
+		auto *b = reinterpret_cast<uint8_t *>(&modify_[0]);
+		b[22] = log_op::MODIFY_ROW;
+		PutU16(b + 56, FIELD_OFFSETS[field]);
+		PutU16(b + 58, 6);
+		PutU16(b + 60, 3);	// the row-log contents at the fixed length (60): three elements of 6, 6 and 12 bytes
+		PutU16(b + 62, 6);
+		PutU16(b + 64, 6);
+		PutU16(b + 66, 12);
+		std::memcpy(b + 68, r.bytes + 80, 6);  // before, from the first 4-byte boundary past the lengths
+		std::memcpy(b + 76, r.bytes + 72, 6);  // after
+		b[84] = 0x16;						   // the key: the auid's low 16 bits zero, its object and index ids
+		std::memcpy(b + 87, r.bytes + 64, 6);
+		PutU16(b + 93, 1);
+		r.op = log_op::MODIFY_ROW;
+		r.bytes = b;
+		r.length = 96;
+		r.fixed_length = 60;
+		return true;
+	}
+
 	// Redo of one row record over its page (RedoRowRecord): no state of the recovery read or written.
 	static void Apply(RecoveredPage &p, const LogRecord &r, const RecoveryUnit &u) {
 		// Only the operations that carry row-log elements: what follows a DELETE_SPLIT's fixed part is none (measured
@@ -1259,7 +1322,10 @@ private:
 	// other since (state_.owner: the last FORMAT_PAGE's).
 	bool IsUnits(const RecoveredPage &p, uint64_t key, uint64_t unit) const {
 		auto o = state_.owner.find(key);
-		return p.allocation_unit == unit && (o == state_.owner.end() || o->second == unit) &&
+		const uint8_t type = p.header[1];  // a row's page: data, TEXT_MIX, TEXT_TREE -- not the unit's IAM page, whose
+										   // state pass 1 keeps under the same unit (RedoIam; review of PR 2)
+		return (type == 1 || type == 3 || type == 4) && p.allocation_unit == unit &&
+			   (o == state_.owner.end() || o->second == unit) &&
 			   !state_.rowless.count(key);	// laid out again for no rows (an interior page): none of its rows
 	}
 
@@ -1426,6 +1492,7 @@ private:
 	const PageFetch &fetch_;
 	const std::map<uint64_t, RecoveryUnit> &units_;
 	const std::map<uint64_t, DefiningUnit> &defining_;
+	const std::map<uint64_t, std::string> &guarded_;
 	const bool allocation_;
 	std::unordered_multimap<uint64_t, uint64_t> by_rowset_;
 	std::unordered_multimap<int32_t, uint64_t> by_object_;
@@ -1444,6 +1511,7 @@ private:
 	//! A SplitPage transaction's inserts into a defining unit, until its DELETE_SPLIT shows them a split's move.
 	std::unordered_map<uint64_t, std::vector<HeldRecord>> split_moves_;
 	std::unordered_map<uint64_t, uint64_t> unbased_;  // page -> its unit
+	std::string modify_;							  // the record RootChangeAsModify rewrote, while it is visited
 	std::unordered_map<uint64_t, std::vector<HeldRecord>> held_;
 	std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<uint64_t>>> index_;
 	uint64_t pages_bytes_ = 0;
@@ -1541,8 +1609,8 @@ RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
 	return plan;
 }
 
-RecoveryPlan PlanRecovery(const CatalogModel &model) {
-	RecoveryPlan plan;
+std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model) {
+	std::map<uint64_t, DefiningUnit> defining;
 	// The catalog base tables whose rows say how a table is stored, the id each one's key leads with, and the bytes a
 	// tail of plain DML still changes: sysallocunits' page counters (pcused, pcdata, pcreserved), sysrowsets' rcrows,
 	// sysschobjs' modify date (backup_system_tables' offsets; measured on tail_window, 2025: an ALTER INDEX writes the
@@ -1560,10 +1628,6 @@ RecoveryPlan PlanRecovery(const CatalogModel &model) {
 									  {"sysidxstats", DefiningUnit::Id::ObjectIndex, 0, 0},
 									  {"sysiscols", DefiningUnit::Id::ObjectIndex, 0, 0}};
 	for (const auto &t : model.tables) {
-		if (t.type == "U") {
-			AddUnits(t, plan.units, plan.guarded);
-			continue;
-		}
 		if (t.type != "S") {
 			continue;
 		}
@@ -1573,7 +1637,7 @@ RecoveryPlan PlanRecovery(const CatalogModel &model) {
 			}
 			for (const auto &u : t.units) {
 				if (u.index_id <= 1 && u.unit.type == 1) {
-					DefiningUnit &out = plan.defining[u.unit.auid];
+					DefiningUnit &out = defining[u.unit.auid];
 					out.id = d.id;
 					out.table = d.name;
 					out.ignored_from = d.from;
@@ -1589,6 +1653,17 @@ RecoveryPlan PlanRecovery(const CatalogModel &model) {
 					}
 				}
 			}
+		}
+	}
+	return defining;
+}
+
+RecoveryPlan PlanRecovery(const CatalogModel &model) {
+	RecoveryPlan plan;
+	plan.defining = PlanDefining(model);
+	for (const auto &t : model.tables) {
+		if (t.type == "U") {
+			AddUnits(t, plan.units, plan.guarded);
 		}
 	}
 	for (const auto &t : model.indexed_views) {
@@ -1718,7 +1793,8 @@ uint64_t RecoveredState::MemoryBytes() const {
 	for (const auto &p : pages) {
 		bytes += 32 + p.second.MemoryBytes();
 	}
-	bytes += allocated.size() * 32 + owner.size() * 40 + rowless.size() * 32 + laid_out_iam.size() * 24;
+	bytes += allocated.size() * 32 + owner.size() * 40 + rowless.size() * 32 + laid_out_iam.size() * 24 +
+			 changed_guarded.size() * 24;
 	for (const auto &f : formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}

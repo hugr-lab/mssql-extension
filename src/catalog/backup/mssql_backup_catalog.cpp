@@ -236,7 +236,7 @@ unique_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::MakeState(std::shared_
 	for (const auto &t : model.tables) {
 		auto schema = state->schemas.find(t.schema_name);
 		if (schema != state->schemas.end()) {
-			schema->second->AddTable(t);
+			schema->second->AddTable(state->backup->DescribedAs(t));
 		}
 	}
 	return state;

@@ -438,6 +438,10 @@ struct AttachedBackup {
 	//! Spec 090 PR 2: under its ATTACH's `recovery`, `model` is the final catalog's (its entries are) and this the
 	//! copy's, filtered alike, which a call's `recovery := false` reads; null without it (`model` is the copy's).
 	std::shared_ptr<const CatalogModel> copied_model;
+	//! Under `recovery`: the tables recovery does not cover (unrecoverable, guarded, internal) as the copy describes
+	//! them, under their final names (by object id): such a table is read as copied, in the copy's schema
+	//! (BindCoverage), so its entry's columns are those (review of PR 2: an ALTER in the tail).
+	std::map<int32_t, CatalogTable> read_as_copied;
 	//! The ATTACH's schema_filter and schema_exclude; none: every schema.
 	std::function<bool(const std::string &schema)> wants_schema;
 	//! Its table_filter and table_exclude too (the model was built for them); none: every object.
@@ -448,6 +452,11 @@ struct AttachedBackup {
 
 	bool WantsSchema(const std::string &schema) const {
 		return !wants_schema || wants_schema(schema);
+	}
+	//! What table `t` of `model` is read as: its copy's description where recovery does not cover it.
+	const CatalogTable &DescribedAs(const CatalogTable &t) const {
+		auto c = read_as_copied.find(t.object_id);
+		return c != read_as_copied.end() ? c->second : t;
 	}
 	bool WantsObject(const std::string &schema, const std::string &object) const {
 		return !objects || (*objects)(schema, object);

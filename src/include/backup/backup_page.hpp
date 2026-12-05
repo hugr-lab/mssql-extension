@@ -19,6 +19,7 @@
 #include "backup/backup_page_index.hpp"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -169,6 +170,12 @@ struct RecoveredPages {
 	//! The IAM pages the tail laid out after their copies (RecoveredState::laid_out_iam): Pending, their copies
 	//! another page's.
 	std::unordered_set<uint64_t> laid_out;
+	//! The units of the catalog tables pass 1 could not recover (a unit failed, or a guarded one whose rows the tail
+	//! changed; spec 090 PR 2, review): where the DDL guard covers the table, read as copied (`as_copied`: a page laid
+	//! out after its copy passed over, as the copy's catalog is read); any other refused where the final catalog
+	//! reads it (`unrecovered`, unit -> why), every unit of its table, rather than mixed into it.
+	std::unordered_set<uint64_t> as_copied;
+	std::map<uint64_t, std::string> unrecovered;
 
 	static uint64_t Key(uint16_t file, uint32_t page) {
 		return (static_cast<uint64_t>(file) << 32) | page;

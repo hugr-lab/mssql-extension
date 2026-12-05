@@ -1,6 +1,6 @@
 # Spec 090: redo and undo of a backup's own log tail
 
-Status: **PR 1 (restore mode for a full) in review**, 2026-12-03; PR 2 (DDL in the tail) built on a local branch (§ PR plan below); draft of 2026-11-05. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
+Status: **PR 1 (restore mode for a full) merged** as #724, 2026-12-04; **PR 2 (DDL in the tail) in review**, 2026-12-05 (§ PR plan below); draft of 2026-11-05. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
 mode, `base`, the changed set). Series overview: `../README.md`. Markers and source abbreviations as
 in 085; the owner's decisions as DQ-nn ([decisions.md](../085-backup-reader-core/decisions.md)).
 
@@ -53,7 +53,11 @@ log backups (R§8 phase 4 stays out).
   on TEXT_MIX / TEXT_TREE pages, changed by the same operations; whole-value updates, `.WRITE` and
   appends all redid exactly. Only data and LOB contexts of the user tables' base rowsets are redone;
   NC-index and interior pages, MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, IAM / GAM / DCM records and the
-  delta records are ignored.
+  delta records are ignored. *Amended by PR 2 (D10)*: pass 1 redoes the catalog's base tables the same way, the
+  IAM pages' bits (SET_BITS in LCX_IAM) and sysallocunits' ROOT_CHANGE (a hobt's root, first page or first IAM
+  page, which no MODIFY_ROW sets: 4 of ddl_window's 262 allocation units were short of them against RESTORE's
+  `sys.system_internals_allocation_units`; its layout, the same on 2019, 2022 and 2025: @48 u32 the field, @64
+  u32 + @68 u16 the row's auid, @72 the new page pointer, @80 the old, @88 u32 the field's offset in the record).
 
 - **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
   refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
@@ -240,9 +244,13 @@ log backups (R§8 phase 4 stays out).
     tail_window is (the backup held in a FIFO): CREATE / DROP / sp_rename of tables and columns, ADD COLUMN NULL and
     NOT NULL DEFAULT, DROP COLUMN, ALTER COLUMN, a clustered index created and dropped, a large table's TRUNCATE (a
     deferred drop), a partition switched in and out, each committed, rolled back and left open: every table equal
-    to RESTORE, and the schema change listing equal to the server's catalog before and after. *Measured* (local,
-    not pushed): ddl_window's 24 tables equal RESTORE on 2025 (4227 rows, `_mssql_rid` included), its listing the
-    tail's 13 committed events (a rowstore's heap made clustered and back is no event, as between two backups). The
+    to RESTORE, and the schema change listing equal to the server's catalog before and after. *Measured*:
+    ddl_window's tables equal RESTORE on 2019, 2022 and 2025 (25 compared, 4507 rows, `_mssql_rid` included; with
+    a partition SPLIT and a clustered root split in the tail since the review of #724), but `page_altered` --
+    PAGE-compressed, so read as copied, a column added in the tail -- named unrecoverable (pinned); its recovered
+    sysallocunits' page pointers equal RESTORE's `sys.system_internals_allocation_units` (264, 250, 223 units);
+    its listing the tail's 17 committed events (a rowstore's heap made clustered and back is no event, as between
+    two backups). The
     open transaction is begun after the hold's DDL: an open CREATE / DROP / sp_rename holds metadata locks of the
     whole database that a later DROP TABLE waits for (1222 on 2025), so the fixture cannot hold both across the
     backup at once. Not committed (20 MB: a deferred drop needs a table past 128 extents); compared in the lane.
@@ -251,6 +259,13 @@ log backups (R§8 phase 4 stays out).
     opened backup), so the columns are the final schema's; the catalog functions over an attached name (the
     listings, `schema_changes`, the `bk.*()` macros) take the ATTACH's `recovery` unless the call's `recovery :=`
     says, as the scan does (`AttachedRecovery`).
+  - *Review of the rebased branch* (2026-12-05): sysallocunits' ROOT_CHANGE redone and undone (D2 amended); a
+    catalog table pass 1 could not recover (a unit failed, or a guarded one whose rows the tail changed) read as
+    copied where the DDL guard covers it, else refused with all its units; any other pending page a catalog read
+    meets that is not `rowless` fails the recovery with why (never a catalog short of rows); undo by key on a unit's
+    data / text pages only; a table recovery does not cover is unrecoverable when the tail changed its description,
+    found in the copy by object id when renamed, and described as copied by an attached backup's entry; pass 1's
+    maps given back once merged; built-tail tests and `fuzz_backup_recovery` bit 6 for pass 1.
   - *Estimate*: pass 1 and the model over it 3 d; page lists 1 d; surfaces (bind, listings, ATTACH) 3 d; schema
     changes 1-2 d; ddl_window and the oracle 3 d; tests, docs, reviews 2 d -- about 13-14 d (2.5-3 weeks).
 - **PR 3 -- a full with its differential** (task 5's second half), and D9's buffer-managed state (spill, acceptance

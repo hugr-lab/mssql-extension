@@ -142,6 +142,9 @@ struct RecoveredState {
 	//! of an earlier use -- never redone over; the IAM chain stops before it, its unit's pages there laid out in the
 	//! tail too.
 	std::unordered_set<uint64_t> laid_out_iam;
+	//! The guarded units (RecoveryPlan::guarded) whose rows the tail changed: a catalog table pass 1 does not recover
+	//! is exact as copied only without them (review of PR 2: 2017's syscsrowgroups is compressed).
+	std::unordered_set<uint64_t> changed_guarded;
 	//! The units recovery could not make exact, each with why: their tables are `unrecoverable` (D7).
 	std::map<uint64_t, std::string> unrecoverable;
 	uint64_t redone = 0;
@@ -154,6 +157,9 @@ struct RecoveredState {
 	uint64_t MemoryBytes() const;
 };
 
+//! The units of the catalog base tables whose rows say how a table is stored (RecoveryPlan::defining): the DDL
+//! guard's, PlanRecovery's. A catalog unit pass 1 cannot recover is read as copied only when it is one of them.
+std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model);
 //! The plan of restore mode's rows for the backup whose catalog `model` is (pass 2: `model` the final catalog's).
 RecoveryPlan PlanRecovery(const CatalogModel &model);
 //! Pass 1 of restore mode (spec 090 PR 2, D10): the catalog -- every system base table `model` (the copy's) holds,

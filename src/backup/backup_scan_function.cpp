@@ -116,6 +116,29 @@ const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
 	return nullptr;
 }
 
+// Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
+// precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
+// changed no catalog row of are.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
+	// The units as sets: their order is the catalog rows' as read, which a split of sysallocunits in the tail changes.
+	std::vector<uint64_t> units_a = BaseUnitsOf(a), units_b = BaseUnitsOf(b);
+	std::sort(units_a.begin(), units_a.end());
+	std::sort(units_b.begin(), units_b.end());
+	if (units_a != units_b || a.columns.size() != b.columns.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.columns.size(); i++) {
+		const CatalogColumn &x = a.columns[i], &y = b.columns[i];
+		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
+			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
+			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
+			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // Spec 090 restore mode, decided at bind: recovered when every base unit of the table is (D7: one recovery could not
 // make exact makes it unrecoverable); one recovery does not cover -- a guarded table, an internal one -- is read as
 // copied, D11's status deciding (the guards apply "with tail records": such a table untouched by the tail is exact as
@@ -146,7 +169,23 @@ void BindCoverage(ScanBindData &data, const BootstrapTables *copy_tables,
 	if (data.unrecoverable.empty() && data.not_recovered.empty()) {
 		data.not_recovered = "restore mode does not recover an internal table";
 	}
-	const CatalogTable *copied = FindByObject(*copy_model, data.entry->object_id);
+	std::shared_ptr<const CatalogModel> searched = copy_model;
+	const CatalogTable *copied = FindByObject(*searched, data.entry->object_id);
+	if (!copied) {
+		// The copy's model was built for the name the call gave (TableScope) or an ATTACH's filters: a table renamed
+		// in the tail has another name there. Its whole model searched by object id (review of PR 2).
+		BindFiles bound(data.catalog->Binding());
+		auto whole = std::make_shared<CatalogModel>();
+		try {
+			*whole = BuildCatalogModel(
+				*data.catalog->pages->store, *copy_tables,
+				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope());
+		} catch (FormatError &e) {
+			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
+		}
+		searched = std::move(whole);
+		copied = FindByObject(*searched, data.entry->object_id);
+	}
 	if (!copied) {
 		throw InvalidInputException(
 			"%s: %s.%s was made in the backup's log tail, and recovery does not recover it (%s): "
@@ -154,8 +193,14 @@ void BindCoverage(ScanBindData &data, const BootstrapTables *copy_tables,
 			data.function.c_str(), data.schema, data.table,
 			data.unrecoverable.empty() ? data.not_recovered : data.unrecoverable);
 	}
+	if (data.unrecoverable.empty() && !SameDescription(*copied, *data.entry)) {
+		// The tail changed how the table is described (an ALTER, a TRUNCATE, a REBUILD) and recovery does not cover
+		// its rows: read as copied it is not what RESTORE gives, whatever D11 says of its rows (review of PR 2).
+		data.unrecoverable = data.not_recovered + "; the backup's log tail changed its schema";
+		data.not_recovered.clear();
+	}
 	data.catalog->tables = copy_tables;
-	data.catalog->model = copy_model;
+	data.catalog->model = searched;
 	data.entry = copied;
 }
 
@@ -939,7 +984,7 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
-	// Spec 090 restore mode, at init as D11's status: a DESCRIBE or an EXPLAIN reads no tail.
+	// Spec 090 restore mode: the tail read at bind (BindCoverage), acted on here as D11's status is.
 	data.recovered = nullptr;
 	const std::string &not_recovered = data.not_recovered;
 	if (data.recovery) {
@@ -962,8 +1007,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		}
 	}
 	// D11 (task 27): the table's status from the backup's log tail, acted on as fuzzy := says -- at init, not
-	// bind: a DESCRIBE or an EXPLAIN reads no tail, and each EXECUTE says it once (review of #591: a PREPARE
-	// and two EXECUTEs logged three WARNINGs). A recovered table is what RESTORE gives: no status to act on. An
+	// bind: without recovery a DESCRIBE or an EXPLAIN reads no tail, and each EXECUTE says it once (review of #591: a
+	// PREPARE and two EXECUTEs logged three WARNINGs). A recovered table is what RESTORE gives: no status to act on. An
 	// unrecoverable one was said above.
 	if (!data.recovered && (!data.recovery || !not_recovered.empty())) {
 		CheckStatementFuzzy(context, *data.catalog, BaseUnitsOf(*data.entry),

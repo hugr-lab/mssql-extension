@@ -566,6 +566,7 @@ A table recovery cannot make exact is *unrecoverable*, with the reason, and the 
 the copy holds -- with a WARNING. That is a table:
 
 - whose catalog rows recovery cannot make exact (a catalog table's record it cannot apply, a layout it does not read);
+- that recovery does not cover (below) and whose schema the tail changed: as copied it is not what `RESTORE` gives;
 - with a clustered key undo cannot find a row by -- a non-unique clustered index (its uniquifier), a variable-length
   or nullable key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when
   a transaction still open at the backup's end changed its rows;
@@ -584,13 +585,18 @@ A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` o
 tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
 `RESTORE` before relying on it.
 
-A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore, a system table -- is
-read as the backup copied it, which is exact when the tail did not change it: its status above decides, as without
-`recovery`, and a refusal under `fuzzy := 'error'` says why it was not recovered.
+A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore -- is read as the
+backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
+not change it: its status above decides, as without `recovery`, and a refusal under `fuzzy := 'error'` says why it was
+not recovered. The catalog's own tables are recovered first. One recovery cannot make exact is read as copied when it
+is one of those that say how a table is stored (the tables its changes touch are then unrecoverable, as above); any
+other refuses the whole recovery with why, where the final catalog reads it, rather than mix its copied rows into the
+catalog.
 
 Only a full backup's own tail is recovered: a differential (`diff :=`, or a history's version that is one) is refused
-under `recovery := true`, at each scan. The tail is read and recovered once per backup while the backup stays open (the
-opened-file cache or an `ATTACH`), at the first recovered scan, and what it changed counts against `memory_limit`.
+under `recovery := true`. The tail is read and recovered once per backup while the backup stays open (the opened-file
+cache or an `ATTACH`): when a statement binds, since the final catalog decides the table's columns (a `DESCRIBE` pays
+for it), or at the `ATTACH`; what it changed counts against `memory_limit`.
 Under an `ATTACH … (recovery true)` the scans, the listings (`bk.tables()` and its `fuzzy_status`) and `bk.schema_changes()`
 read the recovered catalog and pages; the row change listing and the log listing read the backup's copies.
 

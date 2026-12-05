@@ -242,22 +242,41 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 			runs.back().to = i + 1;
 		}
 	}
-	// Spec 090 over recovered pages: a page the tail laid out that recovery holds no state of had no row of the unit
-	// changed there -- an index's page a split laid out (the oracle's ddl_window: a catalog table's) --, so it holds
-	// none of its rows: passed over, as a recovered table's scan passes it. A page that does not decrypt is no such
-	// page.
+	// Spec 090 over recovered pages: a page the tail last laid out for no rows -- an index's interior page a split
+	// laid out (the oracle's ddl_window: a catalog table's) -- that recovery holds no state of is passed over, as a
+	// recovered table's scan passes it (RecoveredPages::rowless), and so is any of a catalog table read as copied
+	// (`as_copied`, as the copy's catalog is read). Any other page with no state and no copy of its own is refused:
+	// passed over, its rows would be missing from the final catalog (review of PR 2). A page that does not decrypt is
+	// no such page.
+	const RecoveredPages *recovered = store.Recovered();
+	if (recovered) {
+		auto u = recovered->unrecovered.find(unit.auid);
+		if (u != recovered->unrecovered.end()) {
+			throw FormatError("backup: the catalog table " + table + " could not be recovered (" + u->second +
+							  "): the final catalog would hold its rows as copied beside recovered ones");
+		}
+	}
+	const bool as_copied = recovered && recovered->as_copied.count(unit.auid);
+	// A FormatError, not a pending page's: the recovered pages do not change, so the recovery keeps it.
+	auto passed_over = [&](const PagePointer &at, const FormatError &e) {
+		if (!as_copied && !recovered->rowless.count(RecoveredPages::Key(at.file, at.page))) {
+			throw FormatError("backup: " + table + ": page " + at.ToString() +
+							  " holds rows of it that recovery has no state of (" + e.what() + ")");
+		}
+		return false;
+	};
 	auto read_in = [&](const ExtentCopy &extent, const PagePointer &at, Page &out) {
-		if (!store.Recovered()) {
+		if (!recovered) {
 			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
 		}
 		try {
 			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
 		} catch (UnreadablePageError &) {
 			throw;
-		} catch (PendingPageError &) {
-			return false;
-		} catch (ZeroCopyError &) {
-			return false;
+		} catch (PendingPageError &e) {
+			return passed_over(at, e);
+		} catch (ZeroCopyError &e) {
+			return passed_over(at, e);
 		}
 	};
 	constexpr size_t WINDOW = 32;  // extents: 2 MB of pages held at once
@@ -1227,10 +1246,10 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 	if (!recovered) {
 		return out;
 	}
-	// Spec 090: no IAM page the tail laid out is redone (D2), so a recovered unit's pages are its chain's, up to such a
-	// page, with the pages the tail laid out for it, less those it freed (their PFS byte) or gave to another unit (the
-	// last FORMAT_PAGE's), in page order, each once. A unit made in the tail (a REBUILD, a table created) has all its
-	// pages laid out there.
+	// Spec 090: an IAM page the tail laid out has no copy to redo its bits over (RecoveredPages::laid_out), so a
+	// recovered unit's pages are its chain's, up to such a page, with the pages the tail laid out for it, less those it
+	// freed (their PFS byte) or gave to another unit (the last FORMAT_PAGE's), in page order, each once. A unit made in
+	// the tail (a REBUILD, a table created) has all its pages laid out there.
 	auto formatted = recovered->formatted.find(unit.auid);
 	if (formatted != recovered->formatted.end()) {
 		out.insert(out.end(), formatted->second.begin(), formatted->second.end());

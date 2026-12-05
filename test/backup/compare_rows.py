@@ -253,6 +253,15 @@ def main():
             ok, result = session.query(f"SELECT {ident(unread[0])} FROM {scan_of} LIMIT 1")
             if ok or "is not read" not in str(result):
                 failures.append(f"{where}: naming {unread[0]}, which is not read, was not refused by name")
+        if args.recovery:
+            # A table restore mode does not cover is bound in the copy's schema, which DDL in the tail makes another
+            # than the listing's (the final catalog's): its refusal asked for first, by one row, before its columns.
+            probe = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
+            ok, result = session.query(f"SELECT 1 AS one FROM {probe} LIMIT 1")
+            if not ok and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                unrecoverable.append(where)
+                print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                continue
         left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
         while True:
             if not cols:

@@ -18,6 +18,9 @@
 --   rb_renamed, rb_created (none before)   sp_rename / CREATE TABLE rolled back: as before
 --   op.open_added, op.open_trunc, op.open_renamed, op.open_created, op.open_dropped   the open transaction's ADD COLUMN,
 --                      TRUNCATE, sp_rename, CREATE and DROP TABLE: as before
+--   page_altered       PAGE-compressed (not recovered: read as copied), a column added: unrecoverable, its schema
+--                      changed in the tail (review of PR 2)
+--   page_renamed       PAGE-compressed, sp_rename'd to page_renamed2: read as copied, found by its object id
 --   static             never changed
 -- The signals between generate.sh and the sessions are in database dw_control, not backed up. Synthetic rows only
 -- (T4).
@@ -76,6 +79,8 @@ CREATE TABLE dbo.rb_renamed (id int PRIMARY KEY, v int NOT NULL);
 CREATE TABLE op.open_renamed (id int PRIMARY KEY, v int NOT NULL);
 CREATE TABLE op.open_dropped (id int PRIMARY KEY, v int NOT NULL);
 CREATE TABLE dbo.static (id int PRIMARY KEY, v int NOT NULL);
+CREATE TABLE dbo.page_altered (id int PRIMARY KEY, v int NOT NULL) WITH (DATA_COMPRESSION = PAGE);
+CREATE TABLE dbo.page_renamed (id int PRIMARY KEY, v int NOT NULL) WITH (DATA_COMPRESSION = PAGE);
 CREATE TABLE dbo.root_split (id int PRIMARY KEY, pad char(200) NOT NULL);
 INSERT INTO dbo.renamed SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO dbo.col_renamed SELECT id, v, id FROM dbo.src WHERE id <= 100;
@@ -95,6 +100,8 @@ INSERT INTO dbo.rb_renamed SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO op.open_renamed SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO op.open_dropped SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO dbo.static SELECT id, v FROM dbo.src WHERE id <= 100;
+INSERT INTO dbo.page_altered SELECT id, v FROM dbo.src WHERE id <= 100;
+INSERT INTO dbo.page_renamed SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO dbo.root_split SELECT id, CONCAT('root ', id) FROM dbo.src WHERE id <= 30;	-- one page
 GO
 -- Past 128 extents (8 MB): its TRUNCATE drops the rowset in the background (a deferred drop).
