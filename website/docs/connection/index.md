@@ -125,7 +125,8 @@ ATTACH '' AS context_name (TYPE mssql, SECRET secret_name);
 | `Password`                  | `Pwd`                                |
 | `Encrypt`                   | `Use Encryption for Data`            |
 | `TrustServerCertificate`    | (no alias; see TLS/SSL Configuration) |
-| `HostNameInCertificate`     | `HostnameInCertificate` (ODBC spelling) |
+| `HostNameInCertificate`     | `HostnameInCertificate` (ODBC spelling), `Host Name In Certificate` (SqlClient) |
+| `ServerCertificate`         | `Server Certificate` (SqlClient) |
 | `Trusted_Connection`        | `Trusted Connection`, `TrustedConnection` (yes/true/SSPI/1 -> Kerberos on POSIX, SSPI on Windows; see [Kerberos.md](./kerberos.md)) |
 | `Integrated Security`       | `IntegratedSecurity`, `Integrated_Security` (same resolution as `Trusted_Connection`) |
 | `authenticator`             | `krb5` or `winsspi` (see [Kerberos.md](./kerberos.md)) |
