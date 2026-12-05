@@ -142,6 +142,22 @@ private:
 //! (task 16c), which then runs in whatever statement reads the index.
 PassMapper BoundPassMapper(const PassScanOptions &options = PassScanOptions());
 
+//! Spec 097 task 6 (*Many tables*): the sweepable passes of `index` (PageIndex::SweepablePasses: its own and its
+//! full's) swept (PassSearch::Sweep): read whole as waves of 8 MiB ranges, each wave fetched through the statement's
+//! files and held while its ranges are walked side by side -- in pieces of one cache block each, so each piece is a
+//! cache block held, not a copy -- where DuckDB's external file cache keeps a remote file's reads. A wave holds at most
+//! an eighth of `memory_limit`, as BuildPassMapInRanges' waves do. `wanted` null: every such pass (the setting, the
+//! ATTACH option), a local file's too; else the automatic sweep: a remote file's passes that SweepWanted(`wanted`).
+//! Under max_threads 1 or DuckDB's threads 1 (only an explicit sweep: the automatic one waits for warm-ups that pay) a
+//! wave is one range, its pieces fetched one after another and its walk on the calling thread: one request at a time.
+//! Nothing fails here but an interrupt (asked at each wave, and each piece one after another): a pass whose sweep fails
+//! is given up (GiveUpSweep) and left to its searches, the first error that is neither a format error, I/O nor HTTP
+//! logged as a WARNING. True when a pass was swept.
+bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const std::vector<ExtentId> *wanted = nullptr);
+//! Spec 097 task 6: the PassSweeper (SetPassSweeper) -- the automatic sweep where warm-ups pay (WarmUpsPay: files
+//! bound, side by side and not under a serial scope, every file's reads kept).
+bool SweepWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted);
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

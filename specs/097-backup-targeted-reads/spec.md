@@ -834,6 +834,172 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
 
     Each fails with its fix undone.
 
+## Task 6 (2026-12-04): many tables, the sweep
+
+**The fixtures.** A synthetic database of 20,000 tables (`bench/many_tables_a.sql`, `bench/many_tables_b.sql`, run on
+a throwaway SQL Server 2025; the backups stay in the lab's MinIO and in R2, not committed). Its tables, in twenty
+schemas, `MIXED_PAGE_ALLOCATION ON`:
+
+| share of tables | rows | where they lie |
+|---|---|---|
+| 80% | 1–30 (one page) | a mixed extent |
+| 15% | 60–359 (2–6 pages) | mixed extents |
+| 4% | 1,000–9,999 | |
+| 1% | 10,000–69,999 | |
+
+Half of the tables are heaps and half have a clustered key; some of the larger ones have a second index. In all,
+1.1 GB of rows; backed up WITH COMPRESSION, the MS_XPRESS file is 328 MB and the ZSTD one 312 MB. Two variants:
+- **A.** Each table is created and loaded in turn, so its catalog grows with its data. Its 5,300 catalog pages
+  (`syscolpars` 2,066, `sysschobjs` 1,044, `sysallocunits` 266 ...) lie over the whole file.
+- **B.** Every table is created first and loaded after. Its catalog lies at the file's head.
+
+**Found on main** (the lab's MinIO behind 20 / 100 ms each way, 16 threads):
+- **A's open reads the whole file.** At 20 ms 5.8 s, 165 GETs, 328 MB; at 100 ms 20.9 s; the walk (`strict_layout`)
+  9.7 / 36.4 s. A trace of its GETs showed 78 rounds of one or two GETs, 17 of the 21 s: sysallocunits' leaf chain,
+  walked page by page over extents spread through the file.
+- **B's open reads 9.7 MB** (0.54 / 1.35 s). An import of B -- every table read, one query each -- takes 11.6 / 37.4 s
+  and reads 318 MB in 159 GETs, nearly one after another (each table a small unit, one task).
+- **Each statement opens the files again, and httpfs asks for their size and ETag** (a HEAD): an import at 20 ms paid
+  46 ms a table, 15 minutes for 20,000. DuckDB's `enable_http_metadata_cache` keeps the answer for the instance: 1000
+  tables in 0.14 s instead of 46 s (owner, 2026-12-04: documented for an importer in backups.md; no file handle kept
+  across an ATTACH, so a file replaced in place is still noticed without it).
+- **The cache's request sizing.** DuckDB's Parquet reader sizes its own requests (`RequestSizing::BY_READER`, since
+  2026-09-25); ours are rounded to the cache's 2 MiB blocks (`BY_CACHE`). Under `external_file_cache_request_sizing =
+  'EXACT'` A's open read 186 MB in 580 GETs, twice as slow at 20 and 100 ms (more rounds); over a link bound by its
+  bandwidth (R2 from a desk) it may pay. Recorded, not changed.
+
+**Decisions (owner, 2026-12-04).** A sweep, *Many tables*'s "one parallel sweep", two ways in:
+- explicit: the setting `mssql_backup_sweep` and the ATTACH option `sweep` (the setting at the ATTACH when unset, for
+  every version of a history);
+- automatic: once what a pass's readers want covers half of its 2 MiB cache blocks -- at the open by the catalog's
+  extents, between statements by what was read. The bytes read then stay within twice what was wanted.
+
+**Built.**
+- **The sweep** (`PassSearch::Sweep`, DuckDB-free).
+  - A searched container pass is read as ranges of 8 MiB, a wave of them at a time (twice the threads, up to 16, at
+    most an eighth of `memory_limit`). The DuckDB layer fetches a wave as one span -- its ranges and as far past the
+    last as its walk reads -- in pieces of one remote cache block, each held as the cache's block while the wave is
+    walked (`SweepSearchedPasses`). Under `max_threads := 1` or DuckDB's threads 1 a wave is one range, its pieces
+    fetched one after another (an interrupt asked at each, the rest not fetched after one fails) and its walk on the
+    calling thread: one request at a time, as the review of #733 settled it. A piece across two blocks would come back copied and the
+    blocks let go (`ByteSource::Fetch`). A local file's walks read it themselves.
+  - Each range is walked on the ASYNC pool (`RunSideBySide`) from its resync, reading each block's header and first
+    bytes (`ContainerPassMedium::Walk`). It walks past its end by the resync's reach, so the blocks a resync skips are
+    its predecessor's.
+  - The successor's resync must be a block that walk reached: a range that settles on a planted chain breaks the order
+    (OrderBroken, as D8 checks two pieces that abut).
+  - Every group is kept as a sample, and the spans between them as empty, so no extent needs a probe after it and an
+    absent one no read.
+  - A pass of a family file (a striped plain set's, positions that are groups), a plain backup's (ranked), an
+    uncompressed encrypted one's of one file (placed, D3) and a strict one's (walked) are not swept.
+  - A sweep that fails fails nothing: an interrupt stops it (asked at each wave); otherwise the pass is given up for
+    sweeps (`GiveUpSweep`: a broken order, a failed fetch, memory refused), so no statement reads it to the failure
+    again, and an error that is neither I/O nor HTTP is logged as a WARNING. A statement does not wait for another's
+    sweep (`try_lock`).
+- **Regions.** A pass counts the remote cache blocks (`external_file_cache_remote_max_block_size`, under the default
+  request sizing) its kept groups and empty spans lie in (`PassSearch::CoveredShare`, marked as they are kept, whether
+  or not the cap keeps a sample). It estimates where wanted extents lie by interpolating between the samples around
+  them (the tail read first when none lies above). `PageIndex::SweepWanted` asks it of one pass of
+  `SweepablePasses` (its own and its full's): half covered, and its groups within the samples' cap.
+- **When.**
+  - The setting sweeps a call's backup that the opened-file cache keeps (one opened anew each call would be read whole
+    each call), the ATTACH option an attached one: before the boot page is read (`EnsureTables(context, sweep)`), or
+    at a later statement's open of an entry built without it.
+  - Without them, `WarmUnits` asks with the extents the IAM chains it read list (`SweepWhenWanted`), before it warms
+    them, and `EnsureTables` asks, for an entry built before, with what was read. The DuckDB layer sweeps the passes
+    that are wanted, of a remote file, where warm-ups pay (`SweepWherePays`, `WarmUpsPay`: side by side, no serial
+    scope). Asking fails nothing (it may read a pass's tail).
+- **sysallocunits' extents warmed** where they are spread. Its own row, on its first page, names its IAM chain; where
+  its extents lie in eight cache blocks or more that no read has touched (`PageIndex::RegionsUnread`), they are read
+  side by side (`WarmUnits`, every extent) before its leaf chain is walked, which also lets the open ask for a sweep
+  there. Where they lie together the walk reads them in a few rounds: side by side the searches read up to two cache
+  blocks more (measured on B before the gate: 13.7 against 9.7 MB, 3.4 against 2.8 s over R2).
+
+**Measured** (MS_XPRESS, the lab's MinIO, 16 threads; main, then this change; every result equal, by count and a digest
+of every row's hash):
+
+| | 20 ms | 100 ms |
+|---|---|---|
+| A, the open | 5.8 s -> 2.1 s (swept by itself) | 20.9 s -> 4.7 s |
+| A, the open with `sweep` | 1.8 s | 2.6 s |
+| B, the open | 0.54 s -> 0.55 s (the same 5 GETs, 9.7 MB) | 1.35 s -> 1.37 s |
+| B, an import (`enable_http_metadata_cache`) | 11.6 s -> 7.2 s (swept by itself, halfway) | 37.4 s -> 19.9 s |
+| B, with `sweep`: the open, then the import | 1.8 + 2.0 s | 2.7 + 2.1 s |
+
+- Each import read the file once (0.96–1.0× its bytes): *Testing and acceptance*'s ≤ 1.1×.
+- ZSTD (A, 20 ms): 5.6 s -> 2.1 s.
+- The benchmark's backups (`eb_xpress`, `eb_zstd`, `eb_enc`) open as before: the same GETs and bytes, the same time.
+- Locally (a load of 7-8 on the machine, six interleaved runs) the opens are the same, and an import of A takes a
+  median of 1.97 s on main and 1.91 s with this change.
+- Over R2 from a desk (a link bound by its bandwidth, ~5 MB/s): A's open 77 s -> 58 s, the same 328 MB; B's open
+  2.7-2.8 s -> 2.4-3.0 s, the same 9.7 MB; an import of B 2.8 + 75 s -> 59 + 2.1 s with `sweep`, 75 s by itself (the
+  sweep's ranges no faster than the reads they replace on a link that bandwidth bounds).
+
+**Tests.**
+- `test_backup_sweep` (DuckDB-free, over a container of stored blocks, some naming no extent, the last among them):
+  - Walk's groups and tail;
+  - a sweep's waves fetched as spans over the pass, each past its last range by the walk's reach, each held until
+    walked;
+  - every group kept, every extent then found or found absent with no read, past the last group too;
+  - every region read, those a block only crosses into too (regions smaller than a block);
+  - a second sweep reading nothing, a family file's pass not swept;
+  - a planted chain that rejoins the real one breaking the order, and the sweep given up;
+  - CoveredShare and RegionsUnread: the head's regions, extents spread over the pass more than half and those of its
+    first tenth less, the unread ones with the read ones the whole, everything once swept.
+- `test_backup_sweep` through DuckDB, on the committed compressed samples: the setting sweeps a kept backup at the next
+  call (not without it, nor one opened anew each call), an ATTACH's `sweep 'yes'` does, the automatic sweep is asked at
+  the open and at a later statement's, and the extension's sweeper leaves a local file alone.
+- `mssql_backup_sweep.test`: the rows the same with the setting on, every container form (MS_XPRESS, ZSTD, a stripe,
+  4 / 64 KB blocks, a differential over its full) and the listing; through the ATTACH option, a string; a value that
+  is no boolean and a misspelt option refused.
+- Each fix undone fails its check: the join check, the walk past its range, the empty span past the last group, the
+  empty spans' regions, giving up, the cache condition, the remote condition.
+
+**Review** (a fresh-context review of the change). Fixed:
+- the wave's "pins" were a copy of each unaligned 8 MiB range, the cache blocks let go: now pieces of one cache block,
+  held as the blocks themselves;
+- a failed sweep was tried again by every statement: now given up;
+- the share's tail read could fail an open: asking now fails nothing, and the gate is asked first;
+- a local file's sweep could not be interrupted: asked at each wave;
+- the automatic sweep ran under `max_threads := 1`: `WarmUpsPay`, which knows the serial scope;
+- a second statement waited for another's sweep: `try_lock`;
+- the setting swept a backup opened anew each call: only a kept one;
+- a pass larger than the samples' cap was swept automatically: not now;
+- a differential's full was not swept at the open: its passes are the overlay's sweepable ones too;
+- every family of a striped set was swept when one was wanted: only the wanted ones;
+- a wave's last range read past what was fetched, a resync decoded past its range, the tail was read again after a
+  sweep, an extended sample's regions went unmarked;
+- the docs (the passes swept, "pinned", the count of settings, the speed-up).
+
+Documented, not changed:
+- under `external_file_cache_request_sizing = 'EXACT'` the regions are not the fetches;
+- a striped set's family counts every extent wanted as its own (an estimate by extent), so it is swept sooner;
+- an explicit sweep of a pass larger than the samples' cap keeps its groups thinned.
+
+**Rebased onto #731 and #724 (2026-12-05).**
+- Measured again on main with #731's read ahead (the lab's MinIO, 100 ms, 16 threads, two interleaved runs; every
+  result equal, by count and digest):
+  - A, the open: 21.2 s -> 4.6 s, the same 165 GETs and 328 MB;
+  - B, an import (`enable_http_metadata_cache`, the open not counted): 37.6-37.8 s -> 20.5-20.6 s by itself, the same
+    159 GETs and 318 MB; 1.9-2.4 s and no GET after an open with `sweep`.
+- Fixed (a fresh review of the rebase): the scan's init read side by side under `max_threads := 1`, outside the
+  bind's serial scope. Under `recovery := true` (spec 090 PR 1, #724) it builds the whole model -- its warm-ups, an
+  automatic sweep among them -- and redoes the tail; D11's status (`CheckStatementFuzzy`, the default) reads the tail
+  and may map a pass for a page its search misses. The init now holds `SerialSideBySide` throughout, as the bind's
+  open does (the review of #725). Not tested: no check over the committed samples told the two apart, what the init
+  reads being cached by then (tried: `tail_window` under `recovery := true` and `max_threads := 1`).
+- Found, not changed (on main; #733's places do not reach it): under `max_threads := 1`, a read that spans several of
+  DuckDB's cache blocks is still several requests at once. `CachingFileHandle::Read` fetches the blocks a read misses
+  side by side (`FetchBlockTask`), and with the cache off `ReadUncached` splits a read into `ReadRangeTask`s, whatever
+  the serial scope. #733 split its own reads by DuckDB's block size; others are not, e.g.:
+  - the open's head: sized by a 2 MiB cache block (`CACHE_BLOCK`, in `SearchFor`), so where DuckDB's block is
+    smaller it spans several, 6 at once under a test file system of 256 KiB blocks; and at least 64 stored blocks,
+    so a container stored without compression (64 KiB blocks) spans three 2 MiB ones or four, the first likely
+    cached by the headers' read (not measured);
+  - `PrimeTail`'s windows of up to 4 MiB, and a 1 MiB search window that straddles a block boundary.
+
+  A follow-up: such reads made a block at a time under the serial scope.
+
 ## Testing and acceptance
 
 - **Equality.**
@@ -890,6 +1056,9 @@ an encrypted one 2.08 / 1.97 s, an MS_XPRESS one 2.36 / 2.35 s.
    - mixed extents as blocks of the plan (D8: decoded once a piece, no cache);
    - the parallel sweep and its threshold;
    - the synthetic database of 10–20 thousand tables, and the import gate (≤ 1.1× the file).
+
+   Built (2026-12-04, above): the sweep, its threshold (half a pass's cache blocks, owner), the synthetic databases,
+   the gate met (0.96–1.0×).
 7. D8 for a columnstore: spec 088 task 7b, on task 4's plan.
 8. D3: arithmetic addressing, after #670 (encrypted containers on main). Built (2026-12-02, below).
 9. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec.
