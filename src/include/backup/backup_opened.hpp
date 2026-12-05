@@ -211,13 +211,18 @@ private:
 
 //! Spec 090 restore mode: what recovering a full backup's own tail gave (OpenedBackup::Recovered) -- its pages as
 //! RESTORE ... WITH RECOVERY leaves them, read through `store` (the entry's index and allocation, with `pages`
-//! before the copies), the pages the tail laid out by allocation unit (not on the units' IAM chains as copied: D2
-//! redoes no IAM record), and the units it could not make exact (D7), each with why.
+//! before the copies), the pages the tail laid out by allocation unit (beside the units' IAM chains, which stop at an
+//! IAM page the tail laid out), and the units it could not make exact (D7), each with why.
 struct RecoveredBackup {
+	//! The pages recovered, the allocation the tail set, each laid-out page's unit, the pages laid out by unit.
 	RecoveredPages pages;
-	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
-	//! The units recovered (RecoveryPlan::units): a table any of whose base units is not among them -- a system or an
-	//! internal table, a guarded one -- is read as the backup copied it, with D11's status.
+	//! Spec 090 PR 2 (D10): the catalog as RESTORE gives it -- its base tables read over the pages pass 1 recovered,
+	//! the model built from them: a table created, dropped, renamed or altered by a transaction the tail commits is
+	//! here as it is at LastLSN.
+	std::unique_ptr<BootstrapTables> tables;
+	std::shared_ptr<const CatalogModel> model;
+	//! The units recovered (both passes' RecoveryPlan::units): a table any of whose base units is not among them -- an
+	//! internal table, a guarded one -- is read as the backup copied it, in the copy's catalog, with D11's status.
 	std::unordered_set<uint64_t> units;
 	//! The units recovery could not make exact, each with why (D7).
 	std::map<uint64_t, std::string> unrecoverable;
@@ -303,11 +308,12 @@ public:
 																		bool *built = nullptr) const;
 	//! Spec 090 restore mode (D1): the backup's own tail redone over its pages and its open transactions undone,
 	//! read at the first scan that asks, through the statement's files bound to the thread, and kept (the tail does
-	//! not change under the entry). `model` is the backup's whole catalog model: the units recovered are its user
-	//! tables' (RecoveryUnits). A full backup's only (a differential's restore mode is the next step: refused by
-	//! name). As Fuzzy: one read at a time, the others waiting in 100 ms slices that ask for an interrupt; a
-	//! FormatError kept and thrown again, a pending or zero-copied page and a changed file not; its memory reserved
-	//! as it grows (D17) and given back with the other stages' (ReleaseReservations).
+	//! not change under the entry). `model` is the copy's whole catalog model: pass 1 recovers its catalog tables
+	//! (PlanCatalogRecovery), pass 2 the tables of the final catalog read over them (spec 090 PR 2). A full backup's
+	//! only (a differential's restore mode is the next step: refused by name). As Fuzzy: one read at a time, the others
+	//! waiting in 100 ms slices that ask for an interrupt; a FormatError kept and thrown again, a pending or
+	//! zero-copied page and a changed file not; its memory reserved as it grows (D17) and given back with the other
+	//! stages' (ReleaseReservations).
 	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
 													 bool *built = nullptr) const;
 	//! The recovered state a statement already built; null when none did. A recovery that failed throws its kept error
@@ -429,6 +435,13 @@ struct AttachedBackup {
 	shared_ptr<OpenedBackup> backup;
 	std::string cache_key;	// the ObjectCache's, empty when not cached
 	std::shared_ptr<const CatalogModel> model;
+	//! Spec 090 PR 2: under its ATTACH's `recovery`, `model` is the final catalog's (its entries are) and this the
+	//! copy's, filtered alike, which a call's `recovery := false` reads; null without it (`model` is the copy's).
+	std::shared_ptr<const CatalogModel> copied_model;
+	//! Under `recovery`: the tables recovery does not cover (unrecoverable, guarded, internal) as the copy describes
+	//! them, under their final names (by object id): such a table is read as copied, in the copy's schema
+	//! (BindCoverage), so its entry's columns are those (review of PR 2: an ALTER in the tail).
+	std::map<int32_t, CatalogTable> read_as_copied;
 	//! The ATTACH's schema_filter and schema_exclude; none: every schema.
 	std::function<bool(const std::string &schema)> wants_schema;
 	//! Its table_filter and table_exclude too (the model was built for them); none: every object.
@@ -439,6 +452,11 @@ struct AttachedBackup {
 
 	bool WantsSchema(const std::string &schema) const {
 		return !wants_schema || wants_schema(schema);
+	}
+	//! What table `t` of `model` is read as: its copy's description where recovery does not cover it.
+	const CatalogTable &DescribedAs(const CatalogTable &t) const {
+		auto c = read_as_copied.find(t.object_id);
+		return c != read_as_copied.end() ? c->second : t;
 	}
 	bool WantsObject(const std::string &schema, const std::string &object) const {
 		return !objects || (*objects)(schema, object);
@@ -519,13 +537,15 @@ void PinAttachedVersion(ClientContext &context, const std::string &name, BackupA
 
 //! The backup on `paths` opened for an ATTACH as `name`: OpenBackup's shared stages (the ObjectCache's
 //! entry when there is one, never another attached backup's name) and the model of the tables and views
-//! `wants_object` keeps, built now. FormatError naming the backup when it cannot be read.
+//! `wants_object` keeps, built now. FormatError naming the backup when it cannot be read. `recovery` (spec 090 PR 2,
+//! the ATTACH's option): the model is the final catalog's (OpenedBackup::Recovered, read now), the tables a
+//! RESTORE has at LastLSN.
 std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
-	bool layout_given = false);
+	bool layout_given = false, bool recovery = false);
 
 //! The backup on `paths` (paths or globs: the families of one media set): its files opened for this
 //! statement and its headers taken from the DuckDB instance's ObjectCache when `mssql_backup_cache`
@@ -557,6 +577,11 @@ struct OpenedCatalog {
 	std::shared_ptr<const CatalogModel> model;
 	//! The opened backup's (owned by `opened.backup`).
 	UnitPageCache *unit_pages = nullptr;
+	//! An attached backup's (OpenAttachedCatalog; `model` is then its copy's model): its final model under its
+	//! ATTACH's recovery, and its filters, which RecoverCatalog keeps (spec 090 PR 2).
+	std::shared_ptr<const CatalogModel> attached_final;
+	std::function<bool(const std::string &schema)> wants_schema;
+	std::shared_ptr<const std::function<bool(const std::string &schema, const std::string &object)>> objects;
 	const CatalogModel &Model() const {
 		return *model;
 	}
@@ -591,6 +616,11 @@ void RequireAttachedLayout(ClientContext &context, const AttachedBackup &attache
 //! for files a plan serializes, so a plan deserialized elsewhere reads them as it was bound (fail-safe). Left unset
 //! for an attached name, whose layout is its ATTACH's.
 void ResolveLayout(ClientContext &context, const vector<std::string> &paths, BackupAt &at);
+//! `model` less the objects `objects` leaves out and the schemas `wants_schema` does (an ATTACH's filters; either may
+//! be empty: none).
+void FilterModel(CatalogModel &model,
+				 const std::shared_ptr<const std::function<bool(const std::string &, const std::string &)>> &objects,
+				 const std::function<bool(const std::string &)> &wants_schema);
 //! The model of every object of `catalog` (opened for the statement), whatever an ATTACH's filters keep:
 //! what a rowset's owner is found in (review of #580). `what` names the backup in a FormatError.
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what);

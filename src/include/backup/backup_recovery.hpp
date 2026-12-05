@@ -117,6 +117,8 @@ struct RecoveryPlan {
 	//! The units of the other tables, each with why its table is not recovered (D7's guards: ROW / PAGE compression,
 	//! a clustered columnstore, a layout the reader cannot decode).
 	std::map<uint64_t, std::string> guarded;
+	//! The IAM pages' bits redone and undone too (SET_BITS in LCX_IAM, any unit's): pass 1, the catalog's (PR 2).
+	bool allocation = false;
 };
 
 //! What recovering a backup's own tail produced (restore mode).
@@ -126,8 +128,8 @@ struct RecoveredState {
 	//! The PFS allocation bit (0x40) of each page whose PFS byte the tail changed, by PageKey.
 	std::unordered_map<uint64_t, bool> allocated;
 	//! The pages FORMAT_PAGE laid out in the tail for a recovered unit's rows, by allocation unit, whether the copy
-	//! already holds them or not: they need not be on the unit's IAM chain as the copy holds it (IAM records are not
-	//! redone, D2).
+	//! already holds them or not: they need not be on the unit's IAM chain as read (it stops at an IAM page the tail
+	//! laid out, laid_out_iam).
 	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
 	//! The unit each page FORMAT_PAGE laid out in the tail belongs to at LastLSN (the last one's), any unit's: a page
 	//! a unit's IAM chain as copied lists that the tail gave to another is not that unit's any more.
@@ -135,6 +137,14 @@ struct RecoveredState {
 	//! The pages whose last FORMAT_PAGE laid them out for no rows -- an index's interior or nonclustered leaf page, an
 	//! IAM page --, by PageKey: a recovered table's scan passes over such a page it has no state of (review of #724).
 	std::unordered_set<uint64_t> rowless;
+	//! The IAM pages the tail laid out after their copies, by PageKey (pass 1): a FORMAT_PAGE of an IAM page carries
+	//! no image (the server lays it out from nothing, measured on 2025), so its copy, when there is one, is the page
+	//! of an earlier use -- never redone over; the IAM chain stops before it, its unit's pages there laid out in the
+	//! tail too.
+	std::unordered_set<uint64_t> laid_out_iam;
+	//! The guarded units (RecoveryPlan::guarded) whose rows the tail changed: a catalog table pass 1 does not recover
+	//! is exact as copied only without them (review of PR 2: 2017's syscsrowgroups is compressed).
+	std::unordered_set<uint64_t> changed_guarded;
 	//! The units recovery could not make exact, each with why: their tables are `unrecoverable` (D7).
 	std::map<uint64_t, std::string> unrecoverable;
 	uint64_t redone = 0;
@@ -147,8 +157,14 @@ struct RecoveredState {
 	uint64_t MemoryBytes() const;
 };
 
-//! The plan of restore mode for the backup whose catalog `model` is.
+//! The units of the catalog base tables whose rows say how a table is stored (RecoveryPlan::defining): the DDL
+//! guard's, PlanRecovery's. A catalog unit pass 1 cannot recover is read as copied only when it is one of them.
+std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model);
+//! The plan of restore mode's rows for the backup whose catalog `model` is (pass 2: `model` the final catalog's).
 RecoveryPlan PlanRecovery(const CatalogModel &model);
+//! Pass 1 of restore mode (spec 090 PR 2, D10): the catalog -- every system base table `model` (the copy's) holds,
+//! keyed as a user table is -- and the IAM pages' bits, so the final catalog can be read over what it recovers.
+RecoveryPlan PlanCatalogRecovery(const CatalogModel &model);
 
 //! Redo of one row record of a tail over the page under recovery `page` of `unit` (spec 090 D2), as RecoverTail
 //! applies it: a FORMAT_PAGE (the page laid out empty, or from the image it carries), INSERT_ROWS, DELETE_ROWS,
@@ -183,8 +199,10 @@ RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const 
 
 //! The records of a tail one at a time, false after the last (a LogTailCursor's Next; a test's own).
 typedef std::function<bool(LogRecord &record)> LogRecordSource;
-//! A page's copy as a PageStore's Fetch gives it (a test's own): a FormatError is taken as a page with no copy.
-typedef std::function<PageState(uint16_t file, uint32_t page, Page &out)> PageFetch;
+//! A page's copy as a PageStore's Fetch gives it -- or, `whatever_allocated`, its FetchAsCopied (pass 1's IAM pages: an
+//! IAM page a TRUNCATE frees is given back by its rollback) -- (a test's own): a FormatError is taken as a page with no
+//! copy.
+typedef std::function<PageState(uint16_t file, uint32_t page, Page &out, bool whatever_allocated)> PageFetch;
 //! RecoverTail over any source of records and pages: what it runs, and what the unit tests and
 //! fuzz_backup_recovery drive with built records and pages (review of #724: Run, the undo, the guards).
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,

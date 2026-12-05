@@ -79,6 +79,52 @@ FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const ch
 	return mode;
 }
 
+void AddRecoveryParameter(TableFunction &function) {
+	function.GetSignature().AddKeywordOnly("recovery", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+}
+
+bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &named,
+						 const std::vector<std::string> &paths) {
+	auto it = named.find("recovery");
+	if (it != named.end() && !it->second.IsNull()) {
+		return it->second.GetValue<bool>();
+	}
+	return paths.size() == 1 && AttachedRecovery(context, paths.front());
+}
+
+std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
+													  const std::string &what) {
+	BindFiles bound(catalog.Binding());
+	// Built once per opened backup: the copy's whole model only for the build.
+	auto stage = catalog.opened.backup->RecoveredIfBuilt();
+	if (!stage) {
+		stage = StatementRecovered(context, catalog.opened, *WholeModel(catalog, what));
+	}
+	catalog.tables = stage->tables.get();
+	if (catalog.attached_final) {
+		catalog.model = catalog.attached_final;	 // its ATTACH's, filtered as its entries are
+	} else if (catalog.objects || catalog.wants_schema) {
+		// An attached backup's filters kept over the final catalog (an ATTACH without recovery, a call with it).
+		auto model = std::make_shared<CatalogModel>(*stage->model);
+		FilterModel(*model, catalog.objects, catalog.wants_schema);
+		catalog.model = std::move(model);
+	} else {
+		catalog.model = stage->model;
+	}
+	return stage;
+}
+
+std::string RecoveryStatus(const RecoveredBackup &stage, const CatalogTable &t) {
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		if (stage.unrecoverable.count(unit)) {
+			return "unrecoverable";
+		}
+		covered = covered && stage.units.count(unit) && !stage.guarded.count(unit);
+	}
+	return covered ? "recovered" : std::string();
+}
+
 void AddFuzzyParameter(TableFunction &function) {
 	function.GetSignature().AddKeywordOnly("fuzzy", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 }

@@ -81,9 +81,13 @@ struct ChangesBindData : public TableFunctionData {
 	vector<std::string> diff;
 	Value start, end;
 	int8_t strict_layout = -1;	// spec 097 D2
+	//! Spec 090 PR 2 (D10, owner 2026-12-03): the states as RESTORE gives them -- one state's copy against its final
+	//! catalog (what the tail's committed DDL changed), two states each recovered. The call's, else an attached name's.
+	bool recovery = false;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<ChangesBindData>();
+		copy->recovery = recovery;
 		copy->paths = paths;
 		copy->diff = diff;
 		copy->start = start;
@@ -98,7 +102,7 @@ struct ChangesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
-			   strict_layout == other.strict_layout;
+			   strict_layout == other.strict_layout && recovery == other.recovery;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -111,10 +115,12 @@ struct ChangesState : public GlobalTableFunctionState {
 	idx_t next = 0;
 };
 
-unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
 							  vector<Identifier> &names) {
 	auto data = make_uniq<ChangesBindData>();
 	data->paths = PathsOf(input.inputs[0], FUNCTION);
+	data->recovery = RecoveryParameterOf(context, input.named_parameters,
+										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
 	data->strict_layout = BackupAtOf(input.named_parameters, FUNCTION).strict_layout;
 	for (const auto &kv : input.named_parameters) {
@@ -155,12 +161,33 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
 		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									data.start, data.end, FUNCTION, false, data.strict_layout);
-		if (states.same) {
+									data.start, data.end, FUNCTION, data.recovery, data.strict_layout);
+		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
+		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
+		std::shared_ptr<const CatalogModel> old_model;
+		if (data.recovery) {
+			// Both models whole (RecoverCatalog keeps an attached backup's filters; the rows are filtered below).
+			if (states.same) {
+				// One state: its copy against its final catalog -- what the tail's committed DDL changed. The copy's
+				// whole model, read before RecoverCatalog turns the catalog's tables to the final ones.
+				states.old_catalog = states.new_catalog;
+				old_model = WholeModel(*states.new_catalog, FUNCTION);
+			} else {
+				old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
+				states.old_catalog->model = old_stage->model;
+				states.old_whole = old_stage->model;
+			}
+			new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
+			states.new_catalog->model = new_stage->model;
+			states.new_whole = new_stage->model;
+		} else if (states.same) {
 			return std::move(state);  // one state: no change (DQ-47: an empty set, not an error)
 		}
 		const auto &old_catalog = states.old_catalog;
 		const auto &new_catalog = states.new_catalog;
+		if (!old_model) {
+			old_model = old_catalog->model;
+		}
 		const Value &start_number = states.start;
 		const Value &end_number = states.end;
 		const bool history_break = states.history_break;
@@ -174,16 +201,29 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 								  std::to_string(MAX_CALL_OFF_ROW_BYTES) + " bytes in all");
 			}
 			const auto &catalog = old_state ? *old_catalog : *new_catalog;
+			const auto &stage = old_state ? old_stage : new_stage;
 			BindFiles bound(catalog.Binding());
-			auto text =
-				ReadModuleDefinition(*catalog.pages->store, view.definition, "the definition of view " + view.name);
+			auto text = ReadModuleDefinition(stage ? *stage->store : *catalog.pages->store, view.definition,
+											 "the definition of view " + view.name);
 			if (off_row) {
 				off_row_bytes += text.size();
 			}
 			return text;
 		};
-		for (const auto &c : CompareCatalogs(old_catalog->Model(), new_catalog->Model(), history_break, definition,
+		// Under recovery the two models are whole: an attached backup's filters keep the objects they keep.
+		std::shared_ptr<const std::function<bool(const std::string &, const std::string &)>> wants;
+		if (data.recovery && paths.size() == 1) {
+			const auto attached = FindAttachedBackup(context, paths.front());
+			if (attached) {
+				wants = attached->objects;
+			}
+		}
+		for (const auto &c : CompareCatalogs(*old_model, new_catalog->Model(), history_break, definition,
 											 states.old_whole.get(), states.new_whole.get())) {
+			if (wants && !(*wants)(c.schema_name, c.name) &&
+				(c.old_name.empty() || !(*wants)(c.old_schema_name, c.old_name))) {
+				continue;
+			}
 			vector<Value> row;
 			row.push_back(start_number);
 			row.push_back(end_number);
@@ -353,6 +393,7 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		f.GetSignature().AddKeywordOnly("end_version", LogicalType::ANY, Value());
 		AddDiffParameter(f);
 		AddLayoutParameter(f);
+		AddRecoveryParameter(f);
 		set.AddFunction(f);
 	}
 	mssql::RegisterDocumentedFunction(
