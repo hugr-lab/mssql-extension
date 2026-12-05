@@ -207,6 +207,7 @@ public:
 			if (r.op == log_op::FORMAT_PAGE && r.has_page && r.has_allocation_unit) {
 				const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 				state_.owner[key] = r.allocation_unit;
+				state_.laid_out_at[key] = r.lsn;
 				if (r.context == 0x03 || r.context == 0x04 || r.context == 0x0a) {
 					state_.rowless.insert(key);	 // an index's interior or nonclustered leaf page, an IAM page
 				} else {
@@ -1815,8 +1816,8 @@ uint64_t RecoveredState::MemoryBytes() const {
 	for (const auto &p : pages) {
 		bytes += 32 + p.second.MemoryBytes();
 	}
-	bytes += allocated.size() * 32 + owner.size() * 40 + rowless.size() * 32 + laid_out_iam.size() * 24 +
-			 changed_guarded.size() * 24;
+	bytes += allocated.size() * 32 + owner.size() * 40 + laid_out_at.size() * 48 + rowless.size() * 32 +
+			 laid_out_iam.size() * 24 + changed_guarded.size() * 24;
 	for (const auto &f : formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}

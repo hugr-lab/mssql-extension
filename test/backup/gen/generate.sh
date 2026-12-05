@@ -320,7 +320,12 @@ for fixture in ${FIXTURES}; do
 			sleep 1
 		done
 		[ "${left}" = 0 ] || workload_failed "did not end 60 s after it was asked to stop (${left} session(s) left)"
-		sets+=("load_base|load_base.bak" "load_full|load_full.bak" "load_xpress|load_xpress.bak" "load_diff|load_diff.bak" "load_log|load_log.trn")
+		sets+=("load_base|load_base.bak" "load_full|load_full.bak" "load_xpress|load_xpress.bak" "load_diff|load_diff.bak" "load_log|load_log.trn"
+			"load_live|load_live.bak" "load_live_diff|load_live_diff.bak")
+		# Restore mode over a pair (spec 090 PR 3): the differential taken under the workload over the last full
+		# before it (load_full / _xpress are COPY_ONLY), and over a full taken under it too, whose own tail changes
+		# pages -- the pair that tests that its redo can be skipped.
+		overlays+=("load_over|load_base|load_diff" "load_live_over|load_live|load_live_diff")
 		;;
 	fuzzy)
 		# Spec 085 PR 5: E3's controls under load. The workload in the background (three sessions), then the open transaction
@@ -396,6 +401,7 @@ for fixture in ${FIXTURES}; do
 		done
 		[ "${left}" = 0 ] || open_tail_failed "transaction did not end 60 s after it was asked to"
 		sets+=("open_tail_base|open_tail_base.bak" "open_tail_full|open_tail_full.bak" "open_tail_diff|open_tail_diff.bak")
+		overlays+=("open_tail_over|open_tail_base|open_tail_diff")
 		;;
 	rows)
 		golden bak_rows rows_full

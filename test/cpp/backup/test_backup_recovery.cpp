@@ -333,6 +333,27 @@ static std::string Stats(const Outcome &o) {
 }
 
 static void FixtureChecks(ClientContext &context) {
+	std::cout << "A copy older than the tail's last layout of its page (RecoveredPages::laid_out_at)" << std::endl;
+	{
+		auto headers = OpenBackupHeaders(context, std::vector<std::string>{"test/data/backup/full.bak"});
+		auto pages = OpenBackupPages(context, *headers);
+		Page copy;
+		Check(pages->store->Fetch(1, 9, copy) == PageState::Present, "the boot page is copied");
+		const uint64_t key = RecoveredPages::Key(1, 9);
+		RecoveredPages over;
+		over.owner[key] = 1;
+		Lsn later = copy.header.lsn;
+		later.block++;
+		over.laid_out_at[key] = later;
+		const PageStore laid_out_after(pages->index, *pages->allocation, &over);
+		Page out;
+		Check(laid_out_after.Fetch(1, 9, out) == PageState::Pending,
+			  "laid out in the tail after its copy, with no state: the copy is an earlier use's, Pending");
+		over.laid_out_at[key] = copy.header.lsn;
+		const PageStore laid_out_before(pages->index, *pages->allocation, &over);
+		Check(laid_out_before.Fetch(1, 9, out) == PageState::Present,
+			  "laid out at or before its copy's LSN: the copy holds it");
+	}
 	std::cout << "test/data/backup/open_tail/open_tail_full.bak" << std::endl;
 	{
 		const Outcome o = Recover(context, "test/data/backup/open_tail/open_tail_full.bak");

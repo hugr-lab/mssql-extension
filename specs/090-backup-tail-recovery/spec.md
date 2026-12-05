@@ -281,6 +281,21 @@ log backups (R§8 phase 4 stays out).
     changes 1-2 d; ddl_window and the oracle 3 d; tests, docs, reviews 2 d -- about 13-14 d (2.5-3 weeks).
 - **PR 3 -- a full with its differential** (task 5's second half), and D9's buffer-managed state (spill, acceptance
   8).
+  - *A full with its differential* (step 1, 2026-12-05): the refusal lifted; `OpenedBackup::Recovered` of a
+    differential runs both passes with the differential's tail over its overlay (085 D12), its catalog read through
+    the overlay. The inference of § Two modes **verified** (acceptance 2): equal to RESTORE of the pair -- the full
+    `WITH NORECOVERY`, the differential `WITH RECOVERY` -- on 2019, 2022 and 2025 for `fuzzy_over` (589k rows,
+    three committing sessions), `load_over` (131-135k rows, a workload), `open_tail_over` (a transaction open at the
+    differential's LastLSN, undone) and `load_live_over`: the only pair whose full is taken under the workload, not
+    COPY_ONLY (the other fulls are taken quiet, so their tails have nothing to redo; review of step 1) -- its own tail
+    changes 341-395 rows after their copies (its tables stale or dirty read alone), and the pair equals RESTORE with
+    that redo skipped. Compared in the lane by `compare_rows.sh RECOVERY_OVERLAYS` (load_over, load_live_over and
+    open_tail_over new pairs of generate.sh). A log backup is refused (no pages).
+  - *A copy older than its page's layout in the tail* (review of step 1): a page the tail laid out after its copy was
+    taken, with no state recovered (an interior page, an extent freed and taken again), was read from that copy -- an
+    earlier use's page; under a differential the full's, which the differential does not carry. Such a copy is now
+    Pending (`RecoveredPages::laid_out_at`, the LSN of the page's last FORMAT_PAGE; `PageStore::CheckCopy`), so a
+    stale leaf is never read where an interior page is.
 - **PR 4 -- the guards' extensions**: ROW / PAGE records, a columnstore's delta stores and delete bitmaps, undo by
   key for every key shape (a uniquifier, a variable-length key, the other fixed types' order), and the guards of
   ADR, RCSI and snapshot isolation (version tags), each measured on a fixture of its own.

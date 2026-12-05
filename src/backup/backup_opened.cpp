@@ -986,8 +986,8 @@ void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<Ope
 
 uint64_t RecoveredBackup::MemoryBytes() const {
 	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
-					 pages.owner.size() * 40 + pages.rowless.size() * 32 + pages.laid_out.size() * 24 +
-					 units.size() * 32;
+					 pages.owner.size() * 40 + pages.laid_out_at.size() * 48 + pages.rowless.size() * 32 +
+					 pages.laid_out.size() * 24 + units.size() * 32;
 	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1031,10 +1031,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 	const auto &set = headers_->Set();
 	const auto &family = *headers_->families.front();
 	const std::string path = headers_->Path(family.file);
-	if (set.kind != BackupKind::Full) {
-		recovery_error_ = "backup file \"" + path + "\": restore mode recovers a full backup's own tail; " +
-						  (set.kind == BackupKind::Log ? "a log backup is not a state of the database"
-													   : "a differential's is not built yet (spec 090)");
+	if (set.kind == BackupKind::Log) {
+		recovery_error_ = "backup file \"" + path + "\": restore mode recovers a data backup's own tail; a log " +
+						  "backup is not a state of the database";
 		throw FormatError(recovery_error_);
 	}
 	const std::string tde = headers_->TdeLogRefusal();
@@ -1097,6 +1096,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				for (const auto &o : state.owner) {
 					into.owner[o.first] = o.second;
 				}
+				for (const auto &o : state.laid_out_at) {
+					into.laid_out_at[o.first] = o.second;
+				}
 				into.laid_out.insert(state.laid_out_iam.begin(), state.laid_out_iam.end());
 				into.rowless.insert(state.rowless.begin(), state.rowless.end());
 				into.allocated = std::move(state.allocated);
@@ -1104,6 +1106,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				// counts the merged copies (review of PR 2: a bulk load's FORMAT_PAGEs, tens of MB, unaccounted).
 				decltype(state.formatted)().swap(state.formatted);
 				decltype(state.owner)().swap(state.owner);
+				decltype(state.laid_out_at)().swap(state.laid_out_at);
 				decltype(state.laid_out_iam)().swap(state.laid_out_iam);
 				decltype(state.rowless)().swap(state.rowless);
 				decltype(state.allocated)().swap(state.allocated);
@@ -1152,7 +1155,8 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 					}
 				}
 			}
-			held = out->pages.pages.size() * (PAGE_SIZE + 64) + out->pages.owner.size() * 40;
+			held = out->pages.pages.size() * (PAGE_SIZE + 64) + out->pages.owner.size() * 40 +
+				   out->pages.laid_out_at.size() * 48;
 			memory->Hold(LOG_CURSOR_BYTES + held);
 			// The final catalog, read through the recovered pages.
 			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
@@ -1996,13 +2000,12 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 		const BoundaryCheck check = [](const SqlVariant &v, const std::string &what) {
 			(void)SqlVariantValue(v, what);
 		};
-		// A backup whose tail recovery refuses -- a differential's (not recovered yet, PR 3), a TDE log, a tail not
-		// read whole, a final catalog that does not read -- is described by the copy's catalog, as before PR 2: the
-		// ATTACH succeeds and what reads it under recovery is refused by name, with why (review of #738: the ATTACH
-		// itself failed).
+		// A backup whose tail recovery refuses -- a TDE log, a tail not read whole, a final catalog that does not read
+		// -- is described by the copy's catalog, as before PR 2: the ATTACH succeeds and what reads it under recovery
+		// is refused by name, with why (review of #738: the ATTACH itself failed).
 		std::shared_ptr<CatalogModel> whole;
 		std::shared_ptr<const RecoveredBackup> stage;
-		if (recovery && opened.backup->Headers().Set().kind == BackupKind::Full) {
+		if (recovery) {
 			whole = std::make_shared<CatalogModel>(
 				BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, CatalogScope()));
 			try {

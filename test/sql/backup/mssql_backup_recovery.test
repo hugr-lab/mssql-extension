@@ -172,38 +172,52 @@ SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_ba
 ----
 100	15503	97
 
-# A differential's tail is not recovered yet; a log backup holds no pages to read.
-statement error
-SELECT count(*) FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'events', diff := 'test/data/backup/diff.bak', recovery := true)
+# Spec 090 PR 3: a full with its differential, recovered with the differential's tail over the overlay -- as RESTORE of
+# the pair gives it (the full WITH NORECOVERY, the differential WITH RECOVERY; compare_rows.sh's open_tail_over): the
+# transaction open at the differential's LastLSN undone. The full's own tail is not redone: every page it would change
+# after the full's DCM reset is the differential's copy.
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan('test/data/backup/open_tail/open_tail_base.bak', 'dbo', 'changed', diff := 'test/data/backup/open_tail/open_tail_diff.bak', recovery := true)
 ----
-restore mode recovers a full backup's own tail; a differential's is not built yet
+100	5050	100
 
-# An ATTACH with recovery beside a differential (review of #738: the ATTACH itself failed): attached with the copy's
-# catalog -- a differential's tail is not recovered yet --, its scans under recovery refused by name, recovery := false
-# read; a history whose default version is a differential likewise, its full versions read recovered (AT).
-statement ok
-ATTACH 'test/data/backup/open_tail/open_tail_base.bak' AS otp_d (TYPE mssql_backup, diff 'test/data/backup/open_tail/open_tail_diff.bak', recovery true)
-
-statement error
-SELECT count(*) FROM otp_d.dbo.changed
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan('test/data/backup/open_tail/open_tail_base.bak', 'dbo', 'changed', diff := 'test/data/backup/open_tail/open_tail_diff.bak', fuzzy := 'ignore')
 ----
-a differential's is not built yet
-
-query I
-SELECT count(*) FROM mssql_backup_scan('otp_d', 'dbo', 'changed', recovery := false)
-----
-100
+100	15503	97
 
 statement ok
-DETACH otp_d
+ATTACH 'test/data/backup/open_tail/open_tail_base.bak' AS otp_rec (TYPE mssql_backup, diff 'test/data/backup/open_tail/open_tail_diff.bak', recovery true)
 
+query II
+SELECT count(*), sum(v) FROM otp_rec.dbo.changed
+----
+100	5050
+
+query II
+SELECT table_name, fuzzy_status FROM otp_rec.tables() WHERE table_name IN ('changed', 'control') ORDER BY 1
+----
+changed	recovered
+control	recovered
+
+statement ok
+DETACH otp_rec
+
+# A log backup holds no pages to read.
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/log.trn', 'dbo', 'events', recovery := true)
+----
+is a log backup: it holds no data pages to read
+
+# A history with recovery whose default version is a differential (review of #738: the ATTACH failed while PR 2 did
+# not recover a differential): that version read recovered, as its full versions are (AT).
 statement ok
 ATTACH 'test/data/backup/open_tail/*.bak' AS oth (TYPE mssql_backup, history true, recovery true)
 
-statement error
-SELECT count(*) FROM oth.dbo.changed
+query II
+SELECT count(*), sum(v) FROM oth.dbo.changed
 ----
-a differential's is not built yet
+100	5050
 
 query II
 SELECT count(*), sum(v) FROM oth.dbo.changed AT (VERSION => 2)

@@ -170,6 +170,9 @@ struct RecoveredPages {
 	//! The IAM pages the tail laid out after their copies (RecoveredState::laid_out_iam): Pending, their copies
 	//! another page's.
 	std::unordered_set<uint64_t> laid_out;
+	//! The LSN of each page's last FORMAT_PAGE in the tail (RecoveredState::laid_out_at): a copy older than it is an
+	//! earlier use's page, Pending where no state is recovered (CheckCopy).
+	std::unordered_map<uint64_t, Lsn> laid_out_at;
 	//! The units of the catalog tables pass 1 could not recover (a unit failed, or a guarded one whose rows the tail
 	//! changed; spec 090 PR 2, review): where the DDL guard covers the table, read as copied (`as_copied`: a page laid
 	//! out after its copy passed over, as the copy's catalog is read); any other refused where the final catalog

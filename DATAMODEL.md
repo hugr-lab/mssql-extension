@@ -1661,9 +1661,11 @@ flowchart BT
   A recovered table's scan passes over a page taken into use while the backup ran that recovery holds no state of:
   none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
   of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
-  not cover (guarded, system, internal) is read from them with D11's status. Not yet:
-  a differential's tail, the catalog itself (DDL in the tail is the guard; owner, 2026-12-03: recover it and give the
-  table in its committed schema, its schema change visible to the importer), lake mode (pending images).
+  not cover (guarded, internal) is read from them with D11's status. The catalog is recovered first (PR 2: pass 1,
+  its base tables and the IAM bits; the final catalog read over them; pass 2 the rows), so a table is read in its
+  committed schema. A full with its differential (PR 3) is recovered with the differential's tail over the overlay
+  (085 D12): the full's tail is not redone, every page it would change after the full's DCM reset being the
+  differential's copy (measured equal to RESTORE of the pair). Not: lake mode (dropped, DQ-52).
 
 - **Encrypted and TDE backups** (spec 087): key material only through an `mssql_backup_key` secret
   (`backup_key_secret` [DuckDB]: checked at CREATE SECRET; `SelectContentKey` chooses one per file by D3 --

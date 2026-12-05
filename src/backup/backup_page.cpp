@@ -291,6 +291,15 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		throw FormatError("backup: the copy of page " + want.ToString() + " says it is page " +
 						  out.header.page_id.ToString());
 	}
+	if (laid_out) {
+		// Laid out by the tail after this copy was taken, with no state recovered: the copy is an earlier use's -- an
+		// extent freed and taken again, the copy a full's under a differential that does not carry it -- and holds
+		// none of what the page holds now (review of spec 090 PR 3: a stale leaf read where an interior page is).
+		auto at = recovered_->laid_out_at.find(RecoveredPages::Key(want.file, want.page));
+		if (at != recovered_->laid_out_at.end() && !(at->second <= out.header.lsn)) {
+			return PageState::Pending;
+		}
+	}
 	return PageState::Present;
 }
 
