@@ -612,7 +612,7 @@ static void RecoveryChecks() {
 		RecoveredPage page = RecoveredPage::Formatted(PagePointer{100, 1}, SAU, 1, Lsn());
 		page.slots = {row};
 		const std::map<uint64_t, Page> copies = {{key, CopyOf(page, 1)}};
-		auto root_change = [&](uint32_t field, uint32_t new_page, uint32_t old_page, uint64_t unit = SAU) {
+		auto root_change = [&](uint32_t field, uint32_t new_page, uint32_t old_page) {
 			static const uint32_t OFFSETS[] = {33, 27, 39, 45};
 			BuiltRecord b = Row(0x13, CLUSTERED, 0, {});
 			b.bytes.assign(96, 0);
@@ -626,7 +626,7 @@ static void RecoveryChecks() {
 			Put16(b.bytes, 84, old_page ? 1 : 0);
 			put32(88, OFFSETS[field]);
 			b.record.fixed_length = 96;
-			b.record.allocation_unit = unit;
+			b.record.allocation_unit = SAU;
 			return b;
 		};
 		auto field = [](const RecoveredState &s, size_t at) {
@@ -665,6 +665,40 @@ static void RecoveryChecks() {
 		other.units[SAU].table = "sys.sysrowsets";
 		const RecoveredState o = RecoverBuilt(tail, copies, other);
 		Check(!o.pages.count(key) && o.unrecoverable.empty(), "a ROOT_CHANGE on another unit is passed over");
+	}
+
+	std::cout << "Recovery of a built tail: a changed page with no copy, laid out again for no rows" << std::endl;
+	{
+		// Page 101 has no copy; the tail changes a row of it (no base), takes it (its PFS byte), then -- or not -- lays
+		// it out again as an interior page of the same unit (the oracle lane's 2017 load_xpress: a leaf emptied,
+		// freed, taken again).
+		const std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		auto tail_of = [&](bool interior) {
+			BuiltTail t;
+			t.Mark(2, log_op::BEGIN_XACT, 60);
+			BuiltRecord expunge = Row(log_op::EXPUNGE_ROWS, CLUSTERED, 0, {});
+			expunge.record.page = 101;
+			t.Add(3, std::move(expunge), 60);
+			BuiltRecord pfs = Row(log_op::MODIFY_ROW, PFS, 1, {Bytes(1, 0x00), Bytes(1, 0x40)}, 4 + 101, 1);
+			pfs.record.page = 1;
+			t.Add(4, std::move(pfs), 60);
+			if (interior) {
+				BuiltRecord format = Row(log_op::FORMAT_PAGE, 0x03, 0, {});
+				format.record.page = 101;
+				t.Add(5, std::move(format), 60);
+			}
+			t.Mark(6, log_op::COMMIT_XACT, 60);
+			return t;
+		};
+		BuiltTail changed = tail_of(false);
+		const RecoveredState c = RecoverBuilt(changed, copies, clustered_plan);
+		Check(c.unrecoverable.count(UNIT) && c.unrecoverable.at(UNIT).find("no copy") != std::string::npos,
+			  "a page changed by the tail with no copy, still the unit's row page: unrecoverable");
+		BuiltTail laid_out = tail_of(true);
+		const RecoveredState l = RecoverBuilt(laid_out, copies, clustered_plan);
+		Check(l.unrecoverable.empty(),
+			  "the same page laid out again as an interior page of the unit: none of its rows" +
+				  (l.unrecoverable.empty() ? std::string() : " / " + l.unrecoverable.begin()->second));
 	}
 
 	std::cout << "Recovery of a built tail: a guarded unit's rows changed" << std::endl;

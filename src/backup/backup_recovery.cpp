@@ -340,9 +340,11 @@ public:
 								  ? a->second
 								  : CopyOf(static_cast<uint16_t>(u.first >> 32), static_cast<uint32_t>(u.first),
 										   copy) != PageState::NotLive;
-			// A page another unit laid out since is that unit's: this one's change of it is not its row any more.
+			// A page another unit laid out since is that unit's, and one the tail last laid out for no rows (an
+			// interior page of the same index: the oracle lane's 2017 load_xpress, a leaf emptied, freed and taken
+			// again) holds none: this one's change of it is not its row any more.
 			auto o = state_.owner.find(u.first);
-			const bool retaken = o != state_.owner.end() && o->second != u.second;
+			const bool retaken = (o != state_.owner.end() && o->second != u.second) || state_.rowless.count(u.first);
 			if (live && !retaken && !state_.pages.count(u.first)) {
 				Fail(u.second,
 					 "page " +

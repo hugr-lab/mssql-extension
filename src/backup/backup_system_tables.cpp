@@ -1225,11 +1225,16 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 	const RecoveredPages *recovered = store.Recovered();
 	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
-	// carries (review of #549), and the list is built once at its size.
-	if (pages.PageCount() > store.PageCapacity()) {
-		throw FormatError("backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
-						  std::to_string(pages.PageCount()) + " pages, more than the backup's " +
-						  std::to_string(store.PageCapacity()));
+	// carries (review of #549), and the list is built once at its size. Over recovered pages, its bits redone, a unit
+	// lists the extents the tail took too, each holding a page the tail laid out (the oracle lane's 2017 load_full:
+	// 50,576 pages listed, 44,800 carried by its one data pass).
+	const uint64_t capacity = store.PageCapacity() + (recovered ? 8 * recovered->owner.size() : 0);
+	if (pages.PageCount() > capacity) {
+		throw FormatError(
+			"backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
+			std::to_string(pages.PageCount()) + " pages, more than the backup's " +
+			std::to_string(store.PageCapacity()) +
+			(recovered ? " and the tail's " + std::to_string(8 * recovered->owner.size()) : std::string()));
 	}
 	std::vector<PagePointer> out(pages.single_pages.begin(), pages.single_pages.end());
 	out.reserve(static_cast<size_t>(pages.PageCount()));
