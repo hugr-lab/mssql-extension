@@ -202,6 +202,15 @@ public:
 	ChainBlock BlockOf(uint64_t logical) const {
 		return Locate(logical);
 	}
+	//! Spec 097 task 5: a file offset at or before the block whose output holds data-set offset `logical`, reading
+	//! nothing: the walk's frontier where its span is not walked past `logical`, else the mark before it (at most
+	//! MARK_BYTES of the file and a block before the block). It can be less than for a smaller `logical` asked
+	//! earlier, while the frontier was there (the walk moved on less than a mark since): ReadInOrder keeps the larger.
+	uint64_t FileAtOrBefore(uint64_t logical) const;
+	//! Spec 097 task 5: [from, to) of the data set read in order -- a log tail -- its blocks' bytes read ahead by the
+	//! file (its ReadInOrder), told where the chain's reads start as they move on (FileAtOrBefore); null where the file
+	//! reads nothing ahead.
+	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
 	//! The chain as the stream was made (its checkpoints bound the spans; nothing adds to them).
 	BlockChain Chain() const {
 		return chain_;

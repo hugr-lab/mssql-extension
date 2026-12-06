@@ -98,6 +98,10 @@ private:
 //! job's thread bound to the calling thread's files (BindFiles::Current), the bindings ended innermost first. With
 //! no files bound, or DuckDB's threads 1: one after another on the calling thread.
 void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
+//! Spec 097 task 4 part 2, task 5: test-only, MSSQL_TEST_BACKUP_READ_AHEAD=1 -- a local file read ahead as a remote one
+//! is (the scan's units, a log tail read in order), so the backup SQL tests run through the read-ahead
+//! (make test-backup-read-ahead, a CI lane).
+bool ReadsAheadLocally();
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();
@@ -125,6 +129,18 @@ public:
 	}
 	//! The statement files this file reads through on this thread, and its file there.
 	const StatementFiles &Files(size_t &file) const;
+	//! Spec 097 task 5: [from, to) of the file read in order (a log tail; a container's, the bytes of its chain's tail)
+	//! read ahead of the reads: two waves, each of up to 16 ranges of 8 MiB and at most a sixteenth of memory_limit,
+	//! fetched side by side on DuckDB's ASYNC pool (a TaskExecutor) in pieces of the cache's block and held in DuckDB's
+	//! external file cache until the reads pass them -- the next wave fetched while the reads parse this one, so a tail
+	//! of terabytes holds two waves whatever its length. A read waits only for its own pieces, in the cache (a block
+	//! being fetched is waited for, not fetched again); a wave's failed fetch is dropped, the read meeting it again.
+	//! Where it pays: a remote file (a local one's reads cost what fetching them does; test-only,
+	//! MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local one too) whose reads DuckDB's external file cache keeps
+	//! (KeepsReads: else each range was fetched twice), not one after another (a serial scope, DuckDB's threads 1).
+	//! Else null. Lives in the statement that read it, on the thread whose files are bound; going, it cancels the
+	//! fetches not started and waits for the others (at most one piece a thread of the pool).
+	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
 
 private:
 	const FileBinding &Binding() const;

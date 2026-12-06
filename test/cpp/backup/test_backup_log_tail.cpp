@@ -168,6 +168,130 @@ int main() {
 		}
 		Check(ordered, "in strictly increasing LSN order");
 	}
+	{
+		// Spec 097 task 5: the cursor asks its stream once to read the tail in order, from its first chunk to the last
+		// stream's end, and tells it where before each chunk it reads.
+		struct Told : public InOrderReads {
+			std::vector<std::pair<uint64_t, uint64_t>> &into;
+			explicit Told(std::vector<std::pair<uint64_t, uint64_t>> &into_p) : into(into_p) {}
+			void Before(uint64_t offset, uint64_t count) override {
+				into.emplace_back(offset, count);
+			}
+		};
+		struct Recording : public RandomAccess {
+			const RandomAccess &inner;
+			mutable std::vector<std::pair<uint64_t, uint64_t>> asked;	// ReadInOrder's [from, to)
+			mutable std::vector<std::pair<uint64_t, uint64_t>> events;	// Before's (1) and ReadAt's (2), in turn
+			mutable std::vector<std::pair<uint64_t, uint64_t>> told;
+			mutable std::vector<std::pair<uint64_t, uint64_t>> read;
+			mutable std::vector<int> order;
+			explicit Recording(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				read.emplace_back(offset, count);
+				order.push_back(2);
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+			std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override {
+				asked.emplace_back(from, to);
+				struct Ordered : public Told {
+					std::vector<int> &order;
+					Ordered(std::vector<std::pair<uint64_t, uint64_t>> &into_p, std::vector<int> &order_p)
+						: Told(into_p), order(order_p) {}
+					void Before(uint64_t offset, uint64_t count) override {
+						order.push_back(1);
+						Told::Before(offset, count);
+					}
+				};
+				return std::unique_ptr<InOrderReads>(new Ordered(told, order));
+			}
+		};
+		const auto bytes = ReadAll(DIR + "log.trn");
+		MemoryAccess plain("log.trn", bytes.data(), bytes.size());
+		Recording file(plain);
+		const auto layout = WalkMtf(plain);
+		uint64_t first = 0, last = 0;
+		for (const auto &block : layout.blocks) {
+			for (const auto &s : block.streams) {
+				if (s.id == "MQTL" && s.length > 2) {
+					first = first ? first : s.data_offset + 2;
+					last = s.data_offset + s.length;
+				}
+			}
+		}
+		LogTailReader tail(file, layout, LogBlockHeaderBytes(16));
+		std::vector<LogRecord> told_records;
+		tail.ForEach([&](const LogRecord &r) { told_records.push_back(r); });
+		bool each_told =
+			!file.read.empty() && file.told.size() == file.read.size() && file.order.size() == 2 * file.read.size();
+		for (size_t i = 0; each_told && i < file.read.size(); i++) {
+			each_told = file.order[2 * i] == 1 && file.order[2 * i + 1] == 2 &&
+						file.told[i].first == file.read[i].first && file.told[i].second == file.read[i].second &&
+						(i == 0 || file.told[i].first >= file.told[i - 1].first);
+		}
+		Check(file.asked.size() == 1 && file.asked[0].first == first && file.asked[0].second == last,
+			  "the tail read in order once, from its first stream's log to its last's end");
+		Check(each_told,
+			  "each chunk told before it is read (" + std::to_string(file.read.size()) + "), never going back");
+		const auto records = RecordsOf("log.trn");
+		bool same = told_records.size() == records.size();
+		for (size_t i = 0; same && i < records.size(); i++) {
+			same = LsnOf(told_records[i]) == LsnOf(records[i]) && told_records[i].op == records[i].op;
+		}
+		Check(same, "the same records (" + std::to_string(told_records.size()) + ")");
+		// What the stream holds read ahead is let go at the tail's end, or when a reader that stops early says so.
+		struct Held : public RandomAccess {
+			const RandomAccess &inner;
+			mutable int alive = 0;
+			explicit Held(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+			std::unique_ptr<InOrderReads> ReadInOrder(uint64_t, uint64_t) const override {
+				struct Counted : public InOrderReads {
+					int &alive;
+					explicit Counted(int &alive_p) : alive(alive_p) {
+						alive++;
+					}
+					~Counted() override {
+						alive--;
+					}
+					void Before(uint64_t, uint64_t) override {}
+				};
+				return std::unique_ptr<InOrderReads>(new Counted(alive));
+			}
+		} held(plain);
+		LogTailReader held_tail(held, layout, LogBlockHeaderBytes(16));
+		{
+			LogTailCursor cursor(held_tail);
+			LogRecord r;
+			const bool first = cursor.Next(r);
+			const bool holding = held.alive == 1;
+			while (cursor.Next(r)) {
+			}
+			Check(first && holding && held.alive == 0, "the tail read to its end: its reads ahead let go");
+		}
+		{
+			LogTailCursor cursor(held_tail);
+			LogRecord r;
+			const bool first = cursor.Next(r);
+			const bool holding = held.alive == 1;
+			cursor.StopReadingAhead();
+			Check(first && holding && held.alive == 0,
+				  "a reader that stops early: its reads ahead let go when it says so");
+		}
+	}
 	std::cout << "full.bak (a quiet backup: its checkpoint only)" << std::endl;
 	{
 		const auto records = RecordsOf("full.bak");

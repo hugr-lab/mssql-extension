@@ -1595,6 +1595,18 @@ flowchart BT
   store2 --> scan
 ```
 
+- **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
+  and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
+  it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads
+  of it start at, reading nothing (`ContainerStream::FileAtOrBefore`: the walk's frontier, or the mark before the
+  block). A `BoundFile` keeps two waves ahead of the reads -- each up to 16 ranges of 8 MiB and at most a sixteenth of
+  `memory_limit`, in pieces of the cache's block, fetched on DuckDB's ASYNC pool by a `TaskExecutor` and held in its
+  external file cache until the reads pass them -- so a tail of terabytes holds two waves. A read waits only for its
+  own pieces, in the cache (a block being fetched is waited for there, not fetched again); a wave going cancels the
+  fetches not started; the cursor lets its waves go at the tail's end (or `StopReadingAhead`: restore mode's first
+  pass, stopped at LastLSN). Only a remote file whose reads the cache keeps, not under a serial scope or DuckDB's
+  threads 1.
+  Every reader of the tail goes through the cursor: D11's summary, restore mode's two passes, the record listing.
 - **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads family
   1's MQTL streams once (`LogTailReader` / `LogTailCursor`: 512-byte sectors put back, the slot array,
   each record's header; E3§6, checked against `fn_dump_dblog` record by record) into a `FuzzySummary`,

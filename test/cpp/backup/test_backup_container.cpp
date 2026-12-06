@@ -249,6 +249,78 @@ int main() {
 			  "the stream returns the data set, across block boundaries");
 	}
 	{
+		// Spec 097 task 5: the data set read in order (a log tail), its file read ahead. The file is asked once, from
+		// at or before the first read's block to no farther than the chain's end; before each read it is told where
+		// the read's blocks start (FileAtOrBefore: reading nothing) and a length that reaches past their end, never
+		// going back.
+		struct Told : public InOrderReads {
+			std::vector<std::pair<uint64_t, uint64_t>> &into;
+			explicit Told(std::vector<std::pair<uint64_t, uint64_t>> &into_p) : into(into_p) {}
+			void Before(uint64_t offset, uint64_t count) override {
+				into.emplace_back(offset, count);
+			}
+		};
+		struct Recording : public RandomAccess {
+			const RandomAccess &inner;
+			mutable std::vector<std::pair<uint64_t, uint64_t>> asked;
+			mutable std::vector<std::pair<uint64_t, uint64_t>> told;
+			mutable uint64_t reads = 0;
+			explicit Recording(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				reads++;
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+			std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override {
+				asked.emplace_back(from, to);
+				return std::unique_ptr<InOrderReads>(new Told(told));
+			}
+		} recording(file);
+		ContainerStream fresh(recording, WalkChain(file, LocateFilemarks(file, 4096)), BlockDecoder());
+		Check(fresh.FileAtOrBefore(packed.block_logical[100]) <= packed.block_physical[100] && recording.reads == 0,
+			  "FileAtOrBefore past the walk: the walk's frontier, at or before the block, reading nothing");
+		// From a block's start, in steps of 4 KiB.
+		const size_t first_block = 20;
+		const uint64_t from = packed.block_logical[first_block];
+		const uint64_t to = data.size();
+		auto ahead = fresh.ReadInOrder(from, to);
+		Check(ahead && recording.asked.size() == 1 && recording.asked[0].first <= packed.block_physical[first_block] &&
+				  recording.asked[0].second <= chain.end && recording.asked[0].second > packed.block_physical.back(),
+			  "the file asked once to read in order, from at or before the first block to the chain's end");
+		bool covered = true, ordered = true, same = true;
+		Bytes buffer(4096);
+		for (uint64_t at = from; ahead && at < to; at += buffer.size()) {
+			const size_t n = static_cast<size_t>(std::min<uint64_t>(buffer.size(), to - at));
+			ahead->Before(at, n);
+			const auto &told = recording.told.back();
+			const ChainBlock head = fresh.BlockOf(at);
+			const ChainBlock tail = fresh.BlockOf(at + n - 1);
+			covered =
+				covered && told.first <= head.physical && tail.physical + 28 + tail.payload <= told.first + told.second;
+			ordered =
+				ordered && (recording.told.size() < 2 || told.first >= recording.told[recording.told.size() - 2].first);
+			fresh.ReadAt(at, buffer.data(), n);
+			same = same && std::memcmp(buffer.data(), data.data() + at, n) == 0;
+		}
+		Check(covered,
+			  "each read's blocks inside what the file is told (" + std::to_string(recording.told.size()) + " reads)");
+		Check(ordered && same, "told in order, the data set's bytes read");
+		bool near = true;
+		for (size_t i = 0; i < packed.block_logical.size(); i += 7) {
+			const uint64_t at = fresh.FileAtOrBefore(packed.block_logical[i] + 1);
+			near = near && at <= packed.block_physical[i] && packed.block_physical[i] - at <= (256 << 10) + (64 << 10);
+		}
+		Check(near, "walked: the mark before the block, within 256 KiB and a block of it");
+		MemoryAccess bare("bare.bak", packed.file.data(), packed.file.size());
+		ContainerStream unread(bare, chain, BlockDecoder());
+		Check(!unread.ReadInOrder(from, to), "a file that reads nothing ahead (memory): nothing asked of the stream");
+	}
+	{
 		// Readers on eight threads at once (the scan's tasks, PR 2e): each its own spans, across block
 		// boundaries, every one equal to the data set's bytes. A fresh stream, so its recent blocks
 		// and its chain's checkpoints are built under the readers.
