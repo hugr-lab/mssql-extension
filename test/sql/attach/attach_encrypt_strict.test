@@ -103,6 +103,25 @@ CREATE SECRET strict_null_b (TYPE mssql, host 'h', port 1433, database 'd', user
 statement ok
 CREATE SECRET strict_null_c (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, server_certificate '/tmp/server.pem');
 
+# `encrypt NULL` is "not given" too: its text was parsed as a word (mandatory) and refused beside
+# use_encrypt false as a contradiction (second review of #734).
+statement ok
+CREATE SECRET strict_null_d (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt NULL, use_encrypt false);
+
+query II
+SELECT name, regexp_extract(secret_string, 'use_encrypt=(\w+)', 1) FROM duckdb_secrets() WHERE name = 'strict_null_d';
+----
+strict_null_d	false
+
+statement ok
+CREATE SECRET strict_null_e (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt NULL);
+
+# A relative path in a secret is refused as in a connection string: a stored secret is read in every session.
+statement error
+CREATE SECRET strict_relative (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', server_certificate 'certs/server.pem');
+----
+ServerCertificate must be an absolute path
+
 query II
 SELECT name, regexp_extract(secret_string, 'use_encrypt=(\w+)', 1) FROM duckdb_secrets() WHERE name = 'strict_null_a';
 ----
@@ -116,6 +135,12 @@ DROP SECRET strict_null_b;
 
 statement ok
 DROP SECRET strict_null_c;
+
+statement ok
+DROP SECRET strict_null_d;
+
+statement ok
+DROP SECRET strict_null_e;
 
 statement ok
 CREATE SECRET strict_agree (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'false', use_encrypt false);

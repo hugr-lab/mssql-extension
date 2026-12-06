@@ -1128,27 +1128,39 @@ bool CheckKeyExchangeGroups(const std::string &groups, std::string &error) {
 	return taken;
 }
 
-// The whole file, through the C runtime. A certificate is a few KiB: past 1 MiB the file is something else.
-// The system's reason is in the message, so a missing file, a directory and a file this user may not read
-// do not read alike (review of #734).
+static std::string SystemReason(int code) {
+	return code != 0 ? std::string(std::strerror(code)) : std::string("the system gave no reason");
+}
+
+// The whole file. A certificate is a few KiB: past 1 MiB the file is something else. The system's reason is
+// in the message, so a missing file, a directory and a file this user may not read do not read alike
+// (review of #734). Opened through OpenSSL's file BIO, not std::fopen: on Windows fopen takes the path in
+// the ANSI code page, and the BIO converts UTF-8 and opens it wide, so a path with non-ASCII characters
+// opens there (a first form of this used fopen and lost that; second review of #734). errno is the C
+// runtime's either way: the BIO opens and reads with it.
 static bool ReadCertificateBytes(const std::string &path, std::string &bytes, std::string &error) {
 	static constexpr size_t LIMIT = 1024 * 1024;
 	errno = 0;
-	FILE *file = std::fopen(path.c_str(), "rb");
+	BIO *file = BIO_new_file(path.c_str(), "rb");
 	if (!file) {
-		error = "the certificate file '" + path + "' cannot be opened: " + std::strerror(errno);
+		const int reason = errno;
+		ClearOpenSSLErrors();
+		error = "the certificate file '" + path + "' cannot be opened: " + SystemReason(reason);
 		return false;
 	}
 	char buffer[4096];
-	size_t got = 0;
-	while (bytes.size() <= LIMIT && (got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
-		bytes.append(buffer, got);
+	int got = 0;
+	errno = 0;
+	while (bytes.size() <= LIMIT && (got = BIO_read(file, buffer, static_cast<int>(sizeof(buffer)))) > 0) {
+		bytes.append(buffer, static_cast<size_t>(got));
 	}
-	const bool failed = std::ferror(file) != 0;
+	// 0 is the end of the file; below it the read failed (a directory: EISDIR).
+	const bool failed = got < 0 && !BIO_eof(file);
 	const int reason = errno;
-	std::fclose(file);
+	BIO_free(file);
+	ClearOpenSSLErrors();
 	if (failed) {
-		error = "the certificate file '" + path + "' cannot be read: " + std::strerror(reason);
+		error = "the certificate file '" + path + "' cannot be read: " + SystemReason(reason);
 		return false;
 	}
 	if (bytes.size() > LIMIT) {

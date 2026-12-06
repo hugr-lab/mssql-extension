@@ -14,6 +14,14 @@ require-env MSSQL_TEST_SERVER_CERT
 
 require-env SSL_CERT_FILE
 
+require-env MSSQL_TEST_HOST
+
+require-env MSSQL_TEST_PORT
+
+require-env MSSQL_TEST_USER
+
+require-env MSSQL_TEST_PASS
+
 # The server's own certificate, and a name it does not carry: the pin is what is checked, not the name.
 statement ok
 ATTACH '{MSSQL_TEST_DSN};ServerCertificate={MSSQL_TEST_SERVER_CERT};HostNameInCertificate=another.name.invalid' AS pin_live (TYPE mssql);
@@ -31,12 +39,44 @@ true
 statement ok
 DETACH pin_live;
 
-# SqlClient's spelling of the key is the same option.
+# SqlClient's spelling of the key is the same option. Under a name the certificate does not carry, so that
+# only the pin can let it in: this server's certificate is CA-signed for localhost and the lane trusts the
+# CA, so without the wrong name the ATTACH would pass by ordinary verification with the key ignored.
 statement ok
-ATTACH '{MSSQL_TEST_DSN};Server Certificate={MSSQL_TEST_SERVER_CERT}' AS pin_live_spaced (TYPE mssql);
+ATTACH '{MSSQL_TEST_DSN};Server Certificate={MSSQL_TEST_SERVER_CERT};HostNameInCertificate=another.name.invalid' AS pin_live_spaced (TYPE mssql);
 
 statement ok
 DETACH pin_live_spaced;
+
+# And 'Host Name In Certificate' is HostNameInCertificate: with no pin, the wrong name is refused.
+statement error
+ATTACH '{MSSQL_TEST_DSN};Host Name In Certificate=another.name.invalid' AS pin_live_name (TYPE mssql);
+----
+certificate verification failed
+
+# From a secret: the path stored, the file read at ATTACH, the pin letting the wrong name in.
+statement ok
+CREATE SECRET pin_live_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'master', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', encrypt 'strict', server_certificate '{MSSQL_TEST_SERVER_CERT}', host_name_in_certificate 'another.name.invalid');
+
+statement ok
+ATTACH '' AS pin_live_by_secret (TYPE mssql, SECRET pin_live_secret);
+
+query I
+SELECT * FROM mssql_scan('pin_live_by_secret', 'SELECT 43');
+----
+43
+
+statement ok
+DETACH pin_live_by_secret;
+
+# The same secret without the pin: the wrong name is refused, so the pin above is what connected.
+statement ok
+CREATE SECRET pin_live_secret_unpinned (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'master', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', encrypt 'strict', host_name_in_certificate 'another.name.invalid');
+
+statement error
+ATTACH '' AS pin_live_unpinned (TYPE mssql, SECRET pin_live_secret_unpinned);
+----
+certificate verification failed
 
 # Another certificate -- here the CA's, which signed the server's and is not it: nothing is sent, and the
 # message says what to do about a replaced certificate.

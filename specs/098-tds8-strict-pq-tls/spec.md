@@ -319,6 +319,13 @@ latest login's and not the first's, since a server's TLS setup can change under 
 configuration and one server, so one answer describes them. A function over live connections is not
 needed for the question "is this catalog's traffic post-quantum".
 
+**What the columns are, exactly:** one sample, the last successful login this pool recorded. They do not
+establish what every connection now in the pool negotiated: one opened before a change on the server keeps
+what it agreed on then, and among logins that complete together (Prewarm's, or a Prewarm beside an Acquire)
+the one recorded is not defined (CodeRabbit's review of the stack; left so, the sample is of one
+configuration against one server). Where every connection must meet a bar, the bar is `TlsKeyExchange`
+(§ D6), which is checked in each handshake.
+
 ### D6. A policy for the key exchange
 
 Connection-string key `TlsKeyExchange` (secret `tls_key_exchange`, URI `tlskeyexchange`) **(proposed; built in PR 3)**:
@@ -381,9 +388,10 @@ short-lived", which is true of the token and not of everything the request carri
   an expired access token.
 
 **E5 [measured, 2026-12-05]** (`measured/E5-token-endpoint.md`): `login.microsoftonline.com` agrees on
-TLS 1.3 with `secp384r1`, and completes no handshake with a client offering `X25519MLKEM768` alone. So
-today the token request is classical whatever the client offers, and applying `pq` to it would refuse
-every Azure AD login.
+TLS 1.3 with `secp384r1`, and completes no handshake with a client offering only post-quantum groups (each
+of the five `pq` allows, tried alone and together, 2026-12-06). So on that sample -- one front end, two
+days, one network path -- the token request is classical, and `pq` applied to it would have refused the
+login. Microsoft's edge is not uniform; this is a measurement, not a property.
 
 ## Experiments
 

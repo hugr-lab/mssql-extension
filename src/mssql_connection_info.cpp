@@ -208,17 +208,21 @@ string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
 	return "";
 }
 
-// "/x", "C:\\x" or "C:/x", "\\\\server\\share\\x". The file is opened by the C runtime, against the process's
-// working directory: only an absolute path names the same file in every session (review of #734).
+// The file is opened against the process's working directory: only an absolute path names the same file in
+// every session (review of #734). What is absolute is the platform's own rule (second review of #734):
+// on Windows a drive with a root ("C:\\x", "C:/x") or a UNC name ("\\\\server\\share\\x") -- "/x" there is
+// relative to the current drive, and "C:x" to that drive's current directory; elsewhere a leading "/" and
+// nothing else ("C:/x" and "\\\\x" are relative names on POSIX).
 static bool IsAbsoluteFilePath(const string &path) {
-	if (path.empty()) {
-		return false;
-	}
-	if (path[0] == '/' || path.compare(0, 2, "\\\\") == 0) {
+#ifdef _WIN32
+	auto separator = [](char c) { return c == '\\' || c == '/'; };
+	if (path.size() >= 3 && isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' && separator(path[2])) {
 		return true;
 	}
-	return path.size() >= 3 && isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' &&
-		   (path[2] == '\\' || path[2] == '/');
+	return path.size() >= 3 && separator(path[0]) && separator(path[1]) && !separator(path[2]);
+#else
+	return !path.empty() && path[0] == '/';
+#endif
 }
 
 string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode, bool trust_server_certificate) {

@@ -35,13 +35,25 @@ if [[ -z "$STEP" ]] || [[ -z "$NAME" ]]; then
     exit 1
 fi
 
+# The two probes of restart_and_wait, as functions: the password and the names reach their commands as
+# single arguments. (They were strings run through eval, which parses its text a second time: a password
+# holding a `$` was expanded there. CodeRabbit's review of the stack.)
+probe_login() {
+    "$CLI" exec "$NAME" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -C -Q 'SELECT 1'
+}
+
+# A TLS-first handshake from inside the container that COMPLETED and verified against the lane's CA (see `force`).
+probe_strict() {
+    "$CLI" exec "$NAME" sh -c 'out=$(echo | openssl s_client -connect localhost:1433 -alpn tds/8.0 -CAfile /var/opt/mssql/ca.pem -verify_return_error 2>&1); echo "$out" | grep -q "ALPN protocol: tds/8.0" && echo "$out" | grep -q "Verify return code: 0 (ok)"'
+}
+
 # The server is back when a login works again, counted from the restart: the port alone answers earlier.
 restart_and_wait() {
     local probe="$1"
     "$CLI" stop "$NAME" > /dev/null
     "$CLI" start "$NAME" > /dev/null
     for _ in $(seq 1 60); do
-        if eval "$probe" > /dev/null 2>&1; then
+        if "$probe" > /dev/null 2>&1; then
             return 0
         fi
         sleep 3
@@ -84,7 +96,7 @@ certificate)
             exit 1
         fi
     fi
-    restart_and_wait "\"$CLI\" exec \"$NAME\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$SA_PASSWORD\" -C -Q 'SELECT 1'"
+    restart_and_wait probe_login
     # Into a variable first: under pipefail `logs | grep -q` fails when grep leaves before logs has finished.
     server_log=$("$CLI" logs "$NAME" 2>&1 || true)
     if ! grep -q "strict.pem.*was successfully loaded for encryption" <<< "$server_log"; then
@@ -106,7 +118,7 @@ force)
     # first form of this probe passed there; review 2815).
     # (Not the log's "ready" line counted across the restart either: docker keeps a container's log over a
     # restart and Apple's `container` starts it again.)
-    restart_and_wait "\"$CLI\" exec \"$NAME\" sh -c 'out=\$(echo | openssl s_client -connect localhost:1433 -alpn tds/8.0 -CAfile /var/opt/mssql/ca.pem -verify_return_error 2>&1); echo \"\$out\" | grep -q \"ALPN protocol: tds/8.0\" && echo \"\$out\" | grep -q \"Verify return code: 0 (ok)\"'"
+    restart_and_wait probe_strict
     sleep 5
     # The lane's proof is that this server takes no TDS 7.x connection, and SQL Server 2025 completes the
     # handshake above with the setting OFF too. So assert the refusal itself: the login that seeded the

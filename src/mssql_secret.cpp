@@ -196,7 +196,12 @@ unique_ptr<BaseSecret> CreateMSSQLSecretFromConfig(ClientContext &context, Creat
 	// Spec 098 D1: `encrypt` ('false' / 'true' / 'strict') beside the boolean use_encrypt. Both given and
 	// contradicting each other is an error here, where what the user wrote is still known (use_encrypt is
 	// always present in the stored secret, by its default).
+	// `encrypt NULL` is "not given", as `use_encrypt NULL` is (second review of #734): its text, "NULL", used to
+	// be parsed as a word, read as mandatory, and refused beside `use_encrypt false` as a contradiction.
 	auto encrypt_it = input.options.find(MSSQL_SECRET_ENCRYPT);
+	if (encrypt_it != input.options.end() && encrypt_it->second.IsNull()) {
+		encrypt_it = input.options.end();
+	}
 	if (encrypt_it != input.options.end()) {
 		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
 		const string encrypt_error = MSSQLParseEncryptMode(encrypt_it->second.ToString(), mode);

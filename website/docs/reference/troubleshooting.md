@@ -113,8 +113,9 @@ TLS handshake failed under TlsKeyExchange=pq: the server closed the connection b
 The server shares none of the key exchange groups the option allows. For `pq` its TLS library must have
 ML-KEM: OpenSSL 3.5 or later under SQL Server on Linux, the ML-KEM groups enabled in Schannel on Windows.
 
-- Try once without `TlsKeyExchange`. If that fails too, the option is not the cause (see the strict
-  section above).
+- Try once without `TlsKeyExchange`. If that connects, the option was the cause. If it fails too, there is
+  another problem first (see the strict section above, or a certificate error): fix that one, then try
+  again with the option. The server may still lack the groups.
 - `SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db')` on a connection without the option
   shows what the server agrees on.
 

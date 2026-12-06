@@ -203,6 +203,15 @@ void TestTrustServerCertificate() {
 			Check(refusal.find("ServerCertificate must be an absolute path") == 0,
 				  std::string("a relative path is refused: ") + relative + " (" + refusal + ")");
 		}
+#ifndef _WIN32
+		// What is absolute is the platform's rule: a drive path and a UNC name are relative names here.
+		for (const char *windows_form :
+			 {"C:/certs/server.pem", "C:\\certs\\server.pem", "\\\\host\\share\\server.pem"}) {
+			const auto refusal = Refusal(BASE + ";ServerCertificate={" + windows_form + "}");
+			Check(refusal.find("ServerCertificate must be an absolute path") == 0,
+				  std::string("a Windows form is not absolute on POSIX: ") + windows_form + " (" + refusal + ")");
+		}
+#endif
 		Check(Refusal("mssql://sa:pw@localhost:1433/db?servercertificate=server.pem")
 					  .find("ServerCertificate must be an absolute path") == 0,
 			  "in a URI too");

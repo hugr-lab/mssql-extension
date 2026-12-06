@@ -285,10 +285,10 @@ bool TdsConnection::StartStrictTls(const PreloginRequest &request) {
 // routing hop, the routed host).
 bool TdsConnection::StartWrappedTls(const PreloginRequest &request) {
 	if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, request.sni_hostname, security_.tls)) {
-		// The socket words a failed handshake itself ("TLS handshake failed: ..."); only its other errors
-		// (the context could not be made) get the prefix. It was doubled (review of #734).
+		// The socket words a failed handshake itself ("TLS handshake failed: ..."), and says so; only its other
+		// errors (the context could not be made) get the prefix. It was doubled (review of #734).
 		const std::string reason = socket_->GetLastError();
-		last_error_ = reason.compare(0, 20, "TLS handshake failed") == 0 ? reason : "TLS handshake failed: " + reason;
+		last_error_ = socket_->LastErrorIsHandshakeFailure() ? reason : "TLS handshake failed: " + reason;
 		return false;
 	}
 	tls_enabled_ = true;

@@ -10,7 +10,11 @@ OpenSSL 3.6.0): same library family and defaults, another build; the extension's
 |---|---|
 | OpenSSL 3.5's defaults | TLSv1.3, `TLS_AES_256_GCM_SHA384`, peer temp key ECDH `secp384r1` |
 | `-groups X25519MLKEM768` (nothing else) | no handshake: no cipher, no group negotiated |
+| 2026-12-06, each alone: `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024` | no handshake, each |
+| 2026-12-06, the five of `TlsKeyExchange=pq` together | no handshake |
 
-So the endpoint has no ML-KEM group today: the token request is classical whatever the client offers, and
-`TlsKeyExchange=pq` applied to it would refuse every Azure AD login (spec § D8). One front end, one day, one
-network path; Microsoft's edge is not uniform and this will change without notice.
+What this shows: the front end sampled agreed on a classical group with OpenSSL's defaults and completed no
+handshake with any of the five groups `TlsKeyExchange=pq` allows. So `pq` applied to the token request
+would have refused these logins (spec § D8). What it does not show: every front end of the endpoint, or
+tomorrow. One name, two days, one network path; Microsoft's edge is not uniform and will change without
+notice.

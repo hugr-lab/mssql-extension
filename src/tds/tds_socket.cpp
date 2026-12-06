@@ -109,6 +109,7 @@ TdsSocket::TdsSocket(TdsSocket &&other) noexcept
 	  port_(other.port_),
 	  connected_(other.connected_),
 	  last_error_(std::move(other.last_error_)),
+	  handshake_failure_worded_(other.handshake_failure_worded_),
 	  tls_context_(std::move(other.tls_context_)),
 	  receive_buffer_(std::move(other.receive_buffer_)),
 	  receive_len_(other.receive_len_),
@@ -128,6 +129,7 @@ TdsSocket &TdsSocket::operator=(TdsSocket &&other) noexcept {
 		port_ = other.port_;
 		connected_ = other.connected_;
 		last_error_ = std::move(other.last_error_);
+		handshake_failure_worded_ = other.handshake_failure_worded_;
 		tls_context_ = std::move(other.tls_context_);
 		receive_buffer_ = std::move(other.receive_buffer_);
 		receive_len_ = other.receive_len_;
@@ -793,6 +795,7 @@ bool TdsSocket::HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, c
 	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TDS-wrapped TLS handshake...");
 	if (!tls_context_->Handshake(timeout_ms)) {
 		last_error_ = HandshakeFailureText(*tls_context_, tls_options, false);
+		handshake_failure_worded_ = true;
 		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
 		tls_context_->ClearBioCallbacks();
 		tls_context_.reset();
@@ -804,6 +807,7 @@ bool TdsSocket::HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, c
 	// the buffer, TLS "enabled" and the server still waiting. (TLS 1.2 ends on a read: nothing is kept.)
 	if (!transport->Flush()) {
 		last_error_ = "TLS handshake failed: its last message could not be sent";
+		handshake_failure_worded_ = true;
 		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - %s", last_error_.c_str());
 		tls_context_->ClearBioCallbacks();
 		tls_context_.reset();
@@ -829,6 +833,7 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 	receive_len_ = 0;
 	receive_pos_ = 0;
 
+	handshake_failure_worded_ = false;
 	if (!IsConnected()) {
 		last_error_ = "Cannot enable TLS: not connected";
 		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - not connected");
@@ -872,6 +877,7 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TLS handshake on the socket (TDS 8.0)...");
 		if (!tls_context_->Handshake(timeout_ms)) {
 			last_error_ = HandshakeFailureText(*tls_context_, tls_options, true);
+			handshake_failure_worded_ = true;
 			MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
 			tls_context_.reset();
 			return false;
