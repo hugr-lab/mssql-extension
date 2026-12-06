@@ -2,6 +2,7 @@
 
 #include "backup/backup_bytes.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -21,6 +22,8 @@ uint64_t LogMap::MemoryBytes() const {
 	for (const auto &u : units) {
 		bytes += 64 + u.second.spans.capacity() * sizeof(LogBlockSpan);
 	}
+	bytes += formats.size() * (sizeof(LogFormat) + 40) + formats.bucket_count() * sizeof(void *) +
+			 allocation.capacity() * sizeof(Lsn);
 	return bytes;
 }
 
@@ -65,6 +68,16 @@ void LogMapBuilder::Add(const LogRecord &r) {
 	if (!r.has_allocation_unit || !r.has_page) {
 		return;	 // a record of no page: no unit's to read again (BEGIN, COMMIT, a checkpoint's)
 	}
+	if (r.op == log_op::FORMAT_PAGE) {
+		LogFormat &f = map_.formats[static_cast<uint64_t>(r.file) << 32 | r.page];
+		f.unit = r.allocation_unit;
+		f.lsn = r.lsn;
+		f.rowless = r.context == 0x03 || r.context == 0x04 || r.context == 0x0a;
+	}
+	if ((r.op == log_op::MODIFY_ROW && r.context == 0x0b) ||
+		((r.op == log_op::SET_BITS || r.op == log_op::FORMAT_PAGE) && r.context == 0x0a)) {
+		map_.allocation.push_back(r.lsn);
+	}
 	LogMap::Unit &u = map_.units[r.allocation_unit];
 	u.records++;
 	if (!u.spans.empty()) {
@@ -89,48 +102,196 @@ LogMap LogMapBuilder::Finish(const LogRuns &runs) {
 	return std::move(map_);
 }
 
+namespace {
+
+bool Before(const Lsn &a, const Lsn &b) {
+	return !(b <= a);
+}
+
+bool Same(const Lsn &a, const Lsn &b) {
+	return a.vlf == b.vlf && a.block == b.block && a.slot == b.slot;
+}
+
+}  // namespace
+
+//! One source of a MapRecordCursor: the records of its blocks it keeps, a block at a time.
+struct MapRecordCursor::Source {
+	Source(const RandomAccess &stream_p, const LogMap &map_p, size_t header_p)
+		: stream(stream_p), map(map_p), header(header_p) {}
+	virtual ~Source() = default;
+	//! The next block's records this source gives into `records` (pointing into `block`); false after its last.
+	virtual bool Load() = 0;
+	//! Its next record into `current`; false after its last.
+	bool Advance() {
+		while (next >= records.size()) {
+			records.clear();
+			next = 0;
+			if (!Load()) {
+				has = false;
+				return false;
+			}
+		}
+		current = records[next++];
+		has = true;
+		return true;
+	}
+	//! Block `id` of VLF `vlf` read and parsed, its records `keep` takes given to `records`.
+	void Read(uint32_t vlf, uint32_t id, const std::function<bool(const LogRecord &)> &keep) {
+		if (!ReadLogBlockAt(stream, map.runs, header, vlf, id, block)) {
+			throw FormatError("backup file \"" + stream.Name() + "\": VLF " + std::to_string(vlf) + " block " +
+							  std::to_string(id) + " is in no run of the tail's first read");
+		}
+		ParseLogBlock(
+			block.data(), block.size(), header,
+			"backup file \"" + stream.Name() + "\", VLF " + std::to_string(vlf) + " block " + std::to_string(id),
+			[&](const LogRecord &r) {
+				if (keep(r)) {
+					records.push_back(r);
+				}
+			});
+	}
+
+	const RandomAccess &stream;
+	const LogMap &map;
+	size_t header;
+	std::vector<uint8_t> block;
+	std::vector<LogRecord> records;
+	size_t next = 0;
+	LogRecord current;
+	bool has = false;
+};
+
+namespace {
+
+//! A unit's records along its spans.
+struct UnitSource : public MapRecordCursor::Source {
+	UnitSource(const RandomAccess &stream_p, const LogMap &map_p, size_t header_p, uint64_t unit_p)
+		: Source(stream_p, map_p, header_p), unit(unit_p) {
+		auto u = map.units.find(unit);
+		spans = u == map.units.end() ? nullptr : &u->second.spans;
+	}
+	bool Load() override {
+		if (!spans || span >= spans->size()) {
+			return false;
+		}
+		const LogBlockSpan &s = (*spans)[span];
+		if (!started) {
+			vlf = s.first_vlf;
+			id = s.first_block;
+			started = true;
+		}
+		const LogRun *run = map.runs.Find(vlf, id);
+		Read(vlf, id,
+			 [&](const LogRecord &r) { return r.has_allocation_unit && r.has_page && r.allocation_unit == unit; });
+		if (vlf == s.last_vlf && id == s.last_block) {
+			span++;
+			started = false;
+			return true;
+		}
+		// The next block: in its run, after this one; else the next run's first.
+		const uint64_t following = static_cast<uint64_t>(id) + block.size() / 512;
+		if ((following - run->first) * 512 < run->length) {
+			id = static_cast<uint32_t>(following);
+			return true;
+		}
+		const auto &runs = map.runs.Runs();
+		const size_t at = static_cast<size_t>(run - runs.data()) + 1;
+		if (at >= runs.size()) {
+			throw FormatError("backup file \"" + stream.Name() + "\": allocation unit " + std::to_string(unit) +
+							  "'s records run past the tail's last block");
+		}
+		vlf = runs[at].vlf;
+		id = runs[at].first;
+		return true;
+	}
+
+	uint64_t unit;
+	const std::vector<LogBlockSpan> *spans = nullptr;
+	size_t span = 0;
+	bool started = false;
+	uint32_t vlf = 0, id = 0;
+};
+
+//! The records at a list of LSNs (in log order), a block read once for its records of the list.
+struct LsnSource : public MapRecordCursor::Source {
+	LsnSource(const RandomAccess &stream_p, const LogMap &map_p, size_t header_p, const std::vector<Lsn> &lsns_p)
+		: Source(stream_p, map_p, header_p), lsns(lsns_p) {}
+	bool Load() override {
+		if (at >= lsns.size()) {
+			return false;
+		}
+		const uint32_t vlf = lsns[at].vlf, id = lsns[at].block;
+		size_t end = at;
+		while (end < lsns.size() && lsns[end].vlf == vlf && lsns[end].block == id) {
+			end++;
+		}
+		const size_t from = at;
+		Read(vlf, id, [&](const LogRecord &r) {
+			for (size_t k = from; k < end; k++) {
+				if (lsns[k].slot == r.lsn.slot) {
+					return true;
+				}
+			}
+			return false;
+		});
+		at = end;
+		return true;
+	}
+
+	const std::vector<Lsn> &lsns;
+	size_t at = 0;
+};
+
+}  // namespace
+
+MapRecordCursor::MapRecordCursor(const RandomAccess &stream, const LogMap &map, size_t header_bytes,
+								 std::vector<uint64_t> units, bool allocation) {
+	std::sort(units.begin(), units.end());
+	units.erase(std::unique(units.begin(), units.end()), units.end());
+	for (uint64_t u : units) {
+		sources_.emplace_back(new UnitSource(stream, map, header_bytes, u));
+	}
+	if (allocation) {
+		sources_.emplace_back(new LsnSource(stream, map, header_bytes, map.allocation));
+	}
+	for (auto &s : sources_) {
+		s->Advance();
+	}
+}
+
+MapRecordCursor::~MapRecordCursor() = default;
+
+bool MapRecordCursor::Next(LogRecord &out) {
+	if (last_) {
+		last_->Advance();
+		last_ = nullptr;
+	}
+	Source *first = nullptr;
+	for (auto &s : sources_) {
+		if (s->has && (!first || Before(s->current.lsn, first->current.lsn))) {
+			first = s.get();
+		}
+	}
+	if (!first) {
+		return false;
+	}
+	// A record two sources hold (an IAM page's record of a unit asked for): given once.
+	for (auto &s : sources_) {
+		if (s.get() != first && s->has && Same(s->current.lsn, first->current.lsn)) {
+			s->Advance();
+		}
+	}
+	out = first->current;
+	last_ = first;
+	return true;
+}
+
 void ForEachUnitRecord(const RandomAccess &stream, const LogMap &map, size_t header_bytes, uint64_t unit,
 					   const std::function<void(const LogRecord &)> &visit) {
-	auto u = map.units.find(unit);
-	if (u == map.units.end()) {
-		return;
-	}
-	const auto &runs = map.runs.Runs();
-	std::vector<uint8_t> block;
-	for (const auto &span : u->second.spans) {
-		uint32_t vlf = span.first_vlf, id = span.first_block;
-		while (true) {
-			const LogRun *run = map.runs.Find(vlf, id);
-			if (!run || !ReadLogBlockAt(stream, map.runs, header_bytes, vlf, id, block)) {
-				throw FormatError("backup file \"" + stream.Name() + "\": VLF " + std::to_string(vlf) + " block " +
-								  std::to_string(id) + " of allocation unit " + std::to_string(unit) +
-								  "'s records is in no run of the tail's first read");
-			}
-			ParseLogBlock(
-				block.data(), block.size(), header_bytes,
-				"backup file \"" + stream.Name() + "\", VLF " + std::to_string(vlf) + " block " + std::to_string(id),
-				[&](const LogRecord &r) {
-					if (r.has_allocation_unit && r.has_page && r.allocation_unit == unit) {
-						visit(r);
-					}
-				});
-			if (vlf == span.last_vlf && id == span.last_block) {
-				break;
-			}
-			// The next block: in its run, after this one; else the next run's first.
-			const uint64_t next = static_cast<uint64_t>(id) + block.size() / SECTOR;
-			if ((next - run->first) * SECTOR < run->length) {
-				id = static_cast<uint32_t>(next);
-				continue;
-			}
-			const size_t at = static_cast<size_t>(run - runs.data()) + 1;
-			if (at >= runs.size()) {
-				throw FormatError("backup file \"" + stream.Name() + "\": allocation unit " + std::to_string(unit) +
-								  "'s records run past the tail's last block");
-			}
-			vlf = runs[at].vlf;
-			id = runs[at].first;
-		}
+	MapRecordCursor cursor(stream, map, header_bytes, std::vector<uint64_t>{unit}, false);
+	LogRecord r;
+	while (cursor.Next(r)) {
+		visit(r);
 	}
 }
 

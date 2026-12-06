@@ -171,18 +171,59 @@ class Recovery {
 
 public:
 	Recovery(const PageFetch &fetch, const RecoveryPlan &plan, const UnitPageLister &list_pages,
-			 const std::function<void(uint64_t)> &grow)
+			 const std::function<void(uint64_t)> &grow, const LogMap *map)
 		: fetch_(fetch),
 		  units_(plan.units),
 		  defining_(plan.defining),
 		  guarded_(plan.guarded),
 		  allocation_(plan.allocation),
 		  list_pages_(list_pages),
-		  grow_(grow) {
+		  grow_(grow),
+		  map_(map) {
 		for (const auto &u : units_) {
 			by_rowset_.emplace(u.second.rowset_id, u.first);
 			by_object_.emplace(u.second.object_id, u.first);
 		}
+		if (map_) {
+			// Spec 090 D11: each page's last layout as of LastLSN, every unit's -- the records read are some units'.
+			for (const auto &f : map_->formats) {
+				state_.owner[f.first] = f.second.unit;
+				state_.laid_out_at[f.first] = f.second.lsn;
+				if (f.second.rowless) {
+					state_.rowless.insert(f.first);
+				}
+			}
+		}
+	}
+
+	// Spec 090 D11: a transaction's outcome -- the map's when the records come through one (no BEGIN or COMMIT among
+	// them), else what the records read so far said.
+	const LogTransaction *TransactionOf(uint64_t t) const {
+		auto it = map_->transactions.find(t);
+		return it == map_->transactions.end() ? nullptr : &it->second;
+	}
+	//! Begun in the tail and open (as of the records read so far; with a map, at LastLSN).
+	bool BegunOpen(uint64_t t) const {
+		if (map_) {
+			const LogTransaction *x = TransactionOf(t);
+			return x && !x->begin.IsZero() && x->Open();
+		}
+		return begun_.count(t) != 0;
+	}
+	//! No BEGIN in the tail (so far; with a map, none at all and open at LastLSN -- one that ends is no undo's).
+	bool Unbegun(uint64_t t) const {
+		if (map_) {
+			const LogTransaction *x = TransactionOf(t);
+			return !x || (x->begin.IsZero() && x->Open());
+		}
+		return !begun_.count(t);
+	}
+	bool IsSplitTransaction(uint64_t t) const {
+		if (map_) {
+			const LogTransaction *x = TransactionOf(t);
+			return x && x->split;
+		}
+		return splits_.count(t) != 0;
 	}
 
 	RecoveredState Run(const LogRecordSource &next, const TailBounds &bounds) {
@@ -204,7 +245,7 @@ public:
 					Fail(r.allocation_unit, "a ROOT_CHANGE of a layout not known (at " + r.lsn.ToDecimal() + ")");
 				}
 			}
-			if (r.op == log_op::FORMAT_PAGE && r.has_page && r.has_allocation_unit) {
+			if (!map_ && r.op == log_op::FORMAT_PAGE && r.has_page && r.has_allocation_unit) {
 				const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 				state_.owner[key] = r.allocation_unit;
 				state_.laid_out_at[key] = r.lsn;
@@ -221,7 +262,7 @@ public:
 			if (IsUndone(r.op) && (r.context == CONTEXT_CLUSTERED || r.context == CONTEXT_MARK_AS_GHOST) &&
 				r.has_allocation_unit) {
 				auto d = defining_.find(r.allocation_unit);
-				if (d != defining_.end() && splits_.count(r.transaction) && r.op == log_op::INSERT_ROWS) {
+				if (d != defining_.end() && IsSplitTransaction(r.transaction) && r.op == log_op::INSERT_ROWS) {
 					// A split's move (its INSERT_ROWS, then its DELETE_SPLIT: measured) is judged once the transaction
 					// shows it is one: a DELETE_SPLIT of it drops it, its end without one judges it (a transaction a
 					// user named SplitPage).
@@ -260,13 +301,14 @@ public:
 		}
 		// A tail not read whole would recover a state RESTORE never gives (a transaction committed past where it stops
 		// undone): refused, as SummarizeLogTail refuses it for D11's status (review of #591).
-		if (!bounds.checkpoint.IsZero() && bounds.first <= bounds.checkpoint && !(bounds.last <= bounds.checkpoint) &&
-			!saw_checkpoint) {
+		// Spec 090 D11: through a map, its own pass checked it (SummarizeLogTail).
+		if (!map_ && !bounds.checkpoint.IsZero() && bounds.first <= bounds.checkpoint &&
+			!(bounds.last <= bounds.checkpoint) && !saw_checkpoint) {
 			throw FormatError("backup: the log tail (" + bounds.first.ToDecimal() + " to " + bounds.last.ToDecimal() +
 							  ") holds no record at its CheckpointLSN " + bounds.checkpoint.ToDecimal() +
 							  ": it is not read whole, so it is not recovered");
 		}
-		if (!bounds.last.IsZero() && !(bounds.last <= bounds.first) &&
+		if (!map_ && !bounds.last.IsZero() && !(bounds.last <= bounds.first) &&
 			(reached.IsZero() || !TailReachesLast(reached, reached_block_size, bounds.last))) {
 			throw FormatError("backup: the log tail (" + bounds.first.ToDecimal() + " to " + bounds.last.ToDecimal() +
 							  ") ends at " +
@@ -276,7 +318,7 @@ public:
 		// A page split under way at LastLSN: undo would take the rows it moved off the new page, and its DELETE_SPLIT
 		// is not undone -- the rows on neither page. Its unit is not recovered.
 		for (const auto &t : unundoable_) {
-			if (begun_.count(t.first)) {
+			if (BegunOpen(t.first)) {
 				for (const auto &u : t.second) {
 					Fail(u.first, "a page split under way at LastLSN (its " + OpName(log_op::DELETE_SPLIT) + " at " +
 									  u.second.ToDecimal() + "): the rows it moved would be on neither page");
@@ -301,7 +343,7 @@ public:
 		// tail, which starts at the oldest open transaction's: it ended before).
 		std::vector<const HeldRecord *> undo;
 		for (const auto &t : held_) {
-			if (begun_.count(t.first)) {
+			if (BegunOpen(t.first)) {
 				state_.open_transactions++;
 				for (const auto &h : t.second) {
 					undo.push_back(&h);
@@ -392,12 +434,12 @@ private:
 		if (r.transaction == 0) {
 			return;
 		}
-		if (r.op == log_op::BEGIN_XACT) {
+		if (!map_ && r.op == log_op::BEGIN_XACT) {
 			begun_.insert(r.transaction);
 			if (IsSplit(r)) {
 				splits_.insert(r.transaction);
 			}
-		} else if (r.op == log_op::COMMIT_XACT || r.op == log_op::ABORT_XACT) {
+		} else if (!map_ && (r.op == log_op::COMMIT_XACT || r.op == log_op::ABORT_XACT)) {
 			auto moves = split_moves_.find(r.transaction);
 			if (moves != split_moves_.end()) {
 				JudgeMoves(moves->second);	// ended with no DELETE_SPLIT: no split's move
@@ -434,17 +476,17 @@ private:
 				}
 			}
 			if (IsDataContext(r.context) && r.has_allocation_unit && units_.count(r.allocation_unit) &&
-				begun_.count(r.transaction)) {
+				BegunOpen(r.transaction)) {
 				unundoable_[r.transaction].emplace(r.allocation_unit, r.lsn);
 			}
 		} else if (IsUndone(r.op) && IsDataContext(r.context) && r.has_allocation_unit &&
-				   units_.count(r.allocation_unit) && !begun_.count(r.transaction)) {
+				   units_.count(r.allocation_unit) && Unbegun(r.transaction)) {
 			unbegun_[r.transaction].emplace(r.allocation_unit, r.lsn);
 		} else if (((IsUndone(r.op) && IsDataContext(r.context) && r.has_slot && r.has_allocation_unit &&
 					 units_.count(r.allocation_unit)) ||
 					(r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS) ||
 					(allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_slot)) &&
-				   r.has_page && begun_.count(r.transaction)) {
+				   r.has_page && BegunOpen(r.transaction)) {
 			HeldRecord h = Hold(r);
 			held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
 			held_[r.transaction].push_back(std::move(h));
@@ -1525,6 +1567,7 @@ private:
 	std::unordered_set<uint64_t> splits_;
 	const UnitPageLister &list_pages_;
 	const std::function<void(uint64_t)> &grow_;
+	const LogMap *map_;
 	RecoveredState state_;
 	std::unordered_set<uint64_t> begun_;
 	//! The open transactions' DELETE_SPLITs (unit -> LSN), which undo cannot reverse; the changes of transactions with
@@ -1837,8 +1880,8 @@ void UndoRowRecord(RecoveredPage &page, const LogRecord &r) {
 
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
 							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
-							  const std::function<void(uint64_t)> &grow) {
-	Recovery recovery(fetch, plan, list_pages, grow);
+							  const std::function<void(uint64_t)> &grow, const RecoveryContext *context) {
+	Recovery recovery(fetch, plan, list_pages, grow, context ? context->map : nullptr);
 	return recovery.Run(next, bounds);
 }
 

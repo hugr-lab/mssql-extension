@@ -400,7 +400,105 @@ static void MapChecks(ClientContext &context, const std::string &path) {
 												 std::to_string(summary.open_transactions) + ")");
 }
 
+// Spec 090 D11: a pass of recovery fed through the log map -- its units' records and the allocation records, merged by
+// LSN, the outcomes from the transaction table -- gives what the same pass over the whole tail gives.
+static std::string Differs(const RecoveredState &a, const RecoveredState &b) {
+	if (a.unrecoverable != b.unrecoverable) {
+		return "unrecoverable: " + std::to_string(a.unrecoverable.size()) + " vs " +
+			   std::to_string(b.unrecoverable.size()) +
+			   (a.unrecoverable.empty() ? "" : " (" + a.unrecoverable.begin()->second + ")") +
+			   (b.unrecoverable.empty() ? "" : " (" + b.unrecoverable.begin()->second + ")");
+	}
+	if (a.pages.size() != b.pages.size()) {
+		return "pages: " + std::to_string(a.pages.size()) + " vs " + std::to_string(b.pages.size());
+	}
+	std::vector<uint8_t> x, y;
+	for (const auto &p : a.pages) {
+		auto q = b.pages.find(p.first);
+		if (q == b.pages.end() || p.second.Render(x) != q->second.Render(y) || x != y) {
+			return "page " + std::to_string(p.first >> 32) + ":" + std::to_string(static_cast<uint32_t>(p.first));
+		}
+	}
+	if (a.allocated != b.allocated) {
+		return "allocated";
+	}
+	if (a.owner != b.owner || a.laid_out_at.size() != b.laid_out_at.size() || a.rowless != b.rowless) {
+		return "owner / layouts";
+	}
+	if (a.open_transactions != b.open_transactions || a.laid_out_iam != b.laid_out_iam) {
+		return "open transactions / IAM pages laid out";
+	}
+	return std::string();
+}
+
+static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	auto pages = OpenBackupPages(context, *headers);
+	const PageStore &store = *pages->store;
+	Page boot;
+	store.ReadLive(1, 9, boot, "the test");
+	const BootstrapTables bootstrap = ReadBootstrapTables(store, ReadBootPage(boot));
+	const CatalogModel model = BuildCatalogModel(store, bootstrap);
+	const auto &family = *headers->families.front();
+	const auto &set = headers->Set();
+	const size_t header = LogBlockHeaderBytes(set.software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	LogMap map;
+	(void)SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn, std::function<void(uint64_t)>(),
+						   &map);
+	TailBounds bounds;
+	bounds.first = set.first_lsn;
+	bounds.last = set.last_lsn;
+	bounds.checkpoint = set.checkpoint_lsn;
+	UnitPageLister list = [&](uint64_t auid) {
+		for (const auto &u : bootstrap.allocation_units) {
+			if (u.auid == auid) {
+				return UnitPages(store, u);
+			}
+		}
+		return std::vector<PagePointer>();
+	};
+	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
+	};
+	RecoveryContext ctx;
+	ctx.map = &map;
+	const RecoveryPlan passes[] = {PlanCatalogRecovery(model), PlanRecovery(model)};
+	const char *names[] = {"pass 1 (the catalog, the allocation)", "pass 2 (the rows)"};
+	for (int k = 0; k < 2; k++) {
+		const RecoveryPlan &plan = passes[k];
+		LogTailCursor whole(tail);
+		const RecoveredState a = RecoverTail(store, whole, bounds, plan, list, nullptr);
+		std::vector<uint64_t> units;
+		for (const auto &u : plan.units) {
+			units.push_back(u.first);
+		}
+		for (const auto &d : plan.defining) {
+			units.push_back(d.first);
+		}
+		MapRecordCursor cursor(family.Stream(), map, header, units, true);
+		const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
+		const RecoveredState b = RecoverRecords(next, fetch, bounds, plan, list, nullptr, &ctx);
+		const std::string differs = Differs(a, b);
+		Check(differs.empty(), path + ": " + names[k] + " through the map as over the whole tail (" +
+								   std::to_string(a.pages.size()) + " pages, " +
+								   std::to_string(a.unrecoverable.size()) + " unrecoverable" +
+								   (differs.empty() ? "" : "; differs: " + differs) + ")");
+	}
+}
+
 static void FixtureChecks(ClientContext &context) {
+	std::cout << "Recovery through the log map (spec 090 D11)" << std::endl;
+	for (const char *path :
+		 {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/open_tail/open_tail_full.bak"}) {
+		MapRecoveryChecks(context, path);
+	}
+	{
+		const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+		for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+			MapRecoveryChecks(context, path);
+		}
+	}
 	std::cout << "A tail's log map (spec 090 D11)" << std::endl;
 	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak",
 							 "test/data/backup/open_tail/open_tail_full.bak", "test/data/backup/full_xpress.bak"}) {

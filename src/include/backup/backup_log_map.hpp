@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -52,10 +53,23 @@ struct LogBlockSpan {
 	uint32_t last_block = 0;
 };
 
+//! A page's last FORMAT_PAGE in the tail: the unit it laid the page out for, its LSN, and whether for no rows (an
+//! index's interior or nonclustered leaf page, an IAM page: contexts 0x03, 0x04, 0x0a).
+struct LogFormat {
+	uint64_t unit = 0;
+	Lsn lsn;
+	bool rowless = false;
+};
+
 //! Spec 090 D11: the log map of a tail.
 struct LogMap {
 	LogRuns runs;
 	std::unordered_map<uint64_t, LogTransaction> transactions;
+	//! By page, (file << 32) | page: its last FORMAT_PAGE (whose page it is at LastLSN, whatever unit is read).
+	std::unordered_map<uint64_t, LogFormat> formats;
+	//! The records of the allocation pages recovery redoes beside any unit's rows, in log order: a PFS byte (MODIFY_ROW
+	//! in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) and its layout (FORMAT_PAGE in context 0x0a).
+	std::vector<Lsn> allocation;
 	//! By allocation unit (LogRecord::allocation_unit): the spans of blocks holding its records, in log order, and how
 	//! many records it has.
 	struct Unit {
@@ -86,6 +100,24 @@ private:
 
 //! Whether `r` is the BEGIN_XACT of a page split's system transaction (its name SplitPage, UTF-16).
 bool IsSplitBegin(const LogRecord &r);
+
+//! Spec 090 D11: records read again through a log map, one at a time in log order (a LogRecordSource's Next): the
+//! records of some allocation units through their spans, and, when asked, the allocation records, merged by LSN. A
+//! record's bytes are valid until the next call.
+class MapRecordCursor {
+public:
+	MapRecordCursor(const RandomAccess &stream, const LogMap &map, size_t header_bytes, std::vector<uint64_t> units,
+					bool allocation);
+	~MapRecordCursor();
+	bool Next(LogRecord &out);
+
+	//! One source of records (its units' spans, or the allocation records), a block of them at a time.
+	struct Source;
+
+private:
+	std::vector<std::unique_ptr<Source>> sources_;
+	Source *last_ = nullptr;  // the source whose record Next gave last: advanced at the next call
+};
 
 //! Every record of allocation unit `unit`, read again from `stream` through `map` (its spans' blocks, their other
 //! units' records passed over), in log order. A block the runs do not hold, or that is not where the first pass

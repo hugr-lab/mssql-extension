@@ -13,6 +13,7 @@
 #pragma once
 
 #include "backup/backup_catalog_model.hpp"
+#include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_lsn.hpp"
 #include "backup/backup_page.hpp"
@@ -207,9 +208,15 @@ typedef std::function<bool(LogRecord &record)> LogRecordSource;
 typedef std::function<PageState(uint16_t file, uint32_t page, Page &out, bool whatever_allocated)> PageFetch;
 //! RecoverTail over any source of records and pages: what it runs, and what the unit tests and
 //! fuzz_backup_recovery drive with built records and pages (review of #724: Run, the undo, the guards).
+//! Spec 090 D11: what recovery takes from a tail's log map when the records come through it (MapRecordCursor) rather
+//! than as the whole tail in log order: the transactions' outcomes (no BEGIN or COMMIT among the records read), each
+//! page's last layout (every unit's), and the tail's wholeness, checked by the map's own pass.
+struct RecoveryContext {
+	const LogMap *map = nullptr;
+};
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
 							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
-							  const std::function<void(uint64_t)> &grow);
+							  const std::function<void(uint64_t)> &grow, const RecoveryContext *context = nullptr);
 
 }  // namespace backup
 }  // namespace mssql
