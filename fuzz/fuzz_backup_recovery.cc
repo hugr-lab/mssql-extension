@@ -10,7 +10,9 @@
 //               unit that defines the unit; bit 3 on another page, which the backup holds no copy of); bit 4 the
 //               redo-then-undo property instead (review of #724): the input's descriptors (u8 kind -- insert,
 //               delete, modify --, u8 slot, u8 offset, u8 n, n bytes) become a heap's records consistent with the
-//               page, run as one transaction open at LastLSN, and the page recovered must be the page copied;
+//               page, run as one transaction open at LastLSN, and the page recovered must be the page copied; bit 6
+//               with bit 3, pass 1 (spec 090 PR 2): the IAM pages' bits, the unit keyed as sysallocunits (its
+//               ROOT_CHANGE rewritten into a MODIFY_ROW);
 //   u16 H, then H bytes   the page's head (its header and records), at its start;
 //   u16 S, then S bytes   its slot array, at its end (the page between them zeros);
 //   records     each a u16 n, then n bytes: op, context, u16 slot, u16 fixed-part length, and the record's bytes
@@ -100,7 +102,7 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 		r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
 		return true;
 	};
-	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out) {
+	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out, bool) {
 		if (file != 1 || page != 100) {
 			return PageState::NotLive;
 		}
@@ -262,6 +264,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		plan.units[UNIT] = unit;
 		plan.defining[CATALOG_UNIT].id = (options & 0x20) ? DefiningUnit::Id::Rowset : DefiningUnit::Id::AllocationUnit;
 		plan.defining[CATALOG_UNIT].table = "sysallocunits";
+		if (options & 0x40) {
+			// Pass 1 (spec 090 PR 2): the IAM pages' bits (SET_BITS in context 0x0a) and the unit keyed as
+			// sysallocunits, whose ROOT_CHANGE is rewritten into a MODIFY_ROW.
+			plan.allocation = true;
+			RecoveryUnit &u = plan.units[UNIT];
+			u.kind = RecoveryUnit::Kind::Clustered;
+			u.key.assign(1, std::pair<uint16_t, uint16_t>(4, 8));
+			u.key_order = "s";
+			u.table = "sys.sysallocunits";
+		}
 		std::vector<Built> tail;
 		for (uint32_t i = 0; i < 256 && p < end; i++) {
 			const size_t n = std::min<size_t>(Take16(p, end), static_cast<size_t>(end - p));

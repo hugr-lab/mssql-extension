@@ -101,6 +101,111 @@ CatalogScope TableScope(const std::string &schema, const std::string &table) {
 	return scope;
 }
 
+// The table `id` of `model`, an indexed view's included; null when it has none.
+const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
+	for (const auto &t : model.tables) {
+		if (t.object_id == id) {
+			return &t;
+		}
+	}
+	for (const auto &t : model.indexed_views) {
+		if (t.object_id == id) {
+			return &t;
+		}
+	}
+	return nullptr;
+}
+
+// Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
+// precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
+// changed no catalog row of are.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
+	// The units as sets: their order is the catalog rows' as read, which a split of sysallocunits in the tail changes.
+	std::vector<uint64_t> units_a = BaseUnitsOf(a), units_b = BaseUnitsOf(b);
+	std::sort(units_a.begin(), units_a.end());
+	std::sort(units_b.begin(), units_b.end());
+	if (units_a != units_b || a.columns.size() != b.columns.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.columns.size(); i++) {
+		const CatalogColumn &x = a.columns[i], &y = b.columns[i];
+		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
+			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
+			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
+			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Spec 090 restore mode, decided at bind: recovered when every base unit of the table is (D7: one recovery could not
+// make exact makes it unrecoverable); one recovery does not cover -- a guarded table, an internal one -- is read as
+// copied, D11's status deciding (the guards apply "with tail records": such a table untouched by the tail is exact as
+// copied). A table not recovered is bound against the copy's catalog, its schema as copied: the final catalog's
+// description of a table whose rows recovery did not redo would misread the copy's records (an ALTER in the tail).
+void BindCoverage(ScanBindData &data, const BootstrapTables *copy_tables,
+				  const std::shared_ptr<const CatalogModel> &copy_model) {
+	const RecoveredBackup &stage = *data.stage;
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(*data.entry)) {
+		auto u = stage.unrecoverable.find(unit);
+		if (u != stage.unrecoverable.end()) {
+			data.unrecoverable = data.unrecoverable.empty() ? u->second : data.unrecoverable;
+			covered = false;
+			continue;
+		}
+		auto g = stage.guarded.find(unit);
+		if (g != stage.guarded.end()) {
+			data.not_recovered = data.not_recovered.empty() ? g->second : data.not_recovered;
+			covered = false;
+		} else if (!stage.units.count(unit)) {
+			covered = false;
+		}
+	}
+	if (covered) {
+		return;
+	}
+	if (data.unrecoverable.empty() && data.not_recovered.empty()) {
+		data.not_recovered = "restore mode does not recover an internal table";
+	}
+	std::shared_ptr<const CatalogModel> searched = copy_model;
+	const CatalogTable *copied = FindByObject(*searched, data.entry->object_id);
+	if (!copied) {
+		// The copy's model was built for the name the call gave (TableScope) or an ATTACH's filters: a table renamed
+		// in the tail has another name there. Its whole model searched by object id (review of PR 2).
+		BindFiles bound(data.catalog->Binding());
+		auto whole = std::make_shared<CatalogModel>();
+		try {
+			*whole = BuildCatalogModel(
+				*data.catalog->pages->store, *copy_tables,
+				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope());
+		} catch (FormatError &e) {
+			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
+		}
+		searched = std::move(whole);
+		copied = FindByObject(*searched, data.entry->object_id);
+	}
+	if (!copied) {
+		throw InvalidInputException(
+			"%s: %s.%s was made in the backup's log tail, and recovery does not recover it (%s): "
+			"the backup's copy holds none of it",
+			data.function.c_str(), data.schema, data.table,
+			data.unrecoverable.empty() ? data.not_recovered : data.unrecoverable);
+	}
+	if (data.unrecoverable.empty() && !SameDescription(*copied, *data.entry)) {
+		// The tail changed how the table is described (an ALTER, a REBUILD, a TRUNCATE that gave the table new units)
+		// and recovery does not cover its rows: read as copied it is not what RESTORE gives, whatever D11 says of its
+		// rows (review of PR 2). A small table's TRUNCATE keeps its units and columns: D11's status decides, as in PR 1
+		// (review of #738).
+		data.unrecoverable = data.not_recovered + "; the backup's log tail changed its schema";
+		data.not_recovered.clear();
+	}
+	data.catalog->tables = copy_tables;
+	data.catalog->model = searched;
+	data.entry = copied;
+}
+
 // The backup on `paths` opened and `schema`.`table` found; its columns into `data`.
 void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *names) {
 	if (data.attached) {
@@ -121,11 +226,27 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", data.function.c_str(), e.what());
 	}
+	// The copy's catalog, which a table recovery does not cover is bound against.
+	const BootstrapTables *copy_tables = data.catalog->tables;
+	const std::shared_ptr<const CatalogModel> copy_model = data.catalog->model;
+	if (data.recovery) {
+		// Spec 090 PR 2 (D10): the table as RESTORE gives it, so in the final catalog's terms -- recovered now, at bind
+		// (once per opened backup, owner 2026-12-03), so a DESCRIBE gives the columns it has at LastLSN, a table
+		// created in the tail is found and one dropped is not.
+		try {
+			data.stage = RecoverCatalog(context, *data.catalog, data.function);
+		} catch (FormatError &e) {
+			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
+		}
+	}
 	data.entry = data.catalog->Model().FindTable(data.schema, data.table);
 	if (!data.entry) {
 		// An indexed view's clustered index, read as a clustered table's (task 16f); a view without one
 		// stores no rows.
 		data.entry = data.catalog->Model().FindIndexedView(data.schema, data.table);
+	}
+	if (data.recovery && data.entry) {
+		BindCoverage(data, copy_tables, copy_model);
 	}
 	if (!data.entry && data.catalog->Model().FindView(data.schema, data.table)) {
 		throw InvalidInputException(
@@ -590,8 +711,12 @@ PartitionCursor BuildPartition(const ScanBindData &data, const CatalogPartition 
 }
 
 std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData &data, const SysAllocUnit &unit) {
-	// The IAM chain as copied, whatever the mode: the cached list is shared by the scans of both (review: a recovered
-	// scan filling it first would have given the other its liveness).
+	if (data.recovered) {
+		// Spec 090: the unit's pages through the recovered store -- its IAM chain up to a page the tail laid out, with
+		// the pages the tail laid out for it, less those it freed or gave away (UnitPages), in page order, each once.
+		// Not the copies' cached list: a unit made in the tail (a REBUILD's) has none there.
+		return std::make_shared<const std::vector<PagePointer>>(UnitPages(data.Store(), unit));
+	}
 	const PageStore &store = *data.catalog->pages->store;
 	auto list = [&store, &unit]() {
 		// Page order (§ Scan): the IAM chain lists its single pages before its extents, so its order is
@@ -609,44 +734,8 @@ std::shared_ptr<const std::vector<PagePointer>> ListUnitPages(const ScanBindData
 					pages.end());
 		return pages;
 	};
-	auto pages = data.catalog->unit_pages ? data.catalog->unit_pages->Get(unit.auid, list)
-										  : std::make_shared<const std::vector<PagePointer>>(list());
-	if (data.recovered) {
-		// Spec 090: D2 redoes no IAM record, so the unit's IAM chain as copied can lag the recovered pages. Its pages
-		// are the chain's and the ones the tail laid out for it, less those the tail freed (their PFS byte) or gave to
-		// another unit (the last FORMAT_PAGE's unit, any unit's: a page freed and formatted again, fixture tail_window,
-		// loaded), in page order, each once. The kept list is the copies', shared.
-		const RecoveredPages &recovered = data.recovered->pages;
-		auto formatted = data.recovered->formatted.find(unit.auid);
-		const bool formats = formatted != data.recovered->formatted.end() && !formatted->second.empty();
-		auto gone = [&recovered, &unit](const PagePointer &p) {
-			const uint64_t key = RecoveredPages::Key(p.file, p.page);
-			auto a = recovered.allocated.find(key);
-			if (a != recovered.allocated.end() && !a->second) {
-				return true;
-			}
-			auto it = recovered.owner.find(key);
-			return it != recovered.owner.end() && it->second != unit.auid;
-		};
-		if (formats || std::any_of(pages->begin(), pages->end(), gone)) {
-			std::vector<PagePointer> all(pages->begin(), pages->end());
-			if (formats) {
-				all.insert(all.end(), formatted->second.begin(), formatted->second.end());
-			}
-			all.erase(std::remove_if(all.begin(), all.end(), gone), all.end());
-			auto before = [](const PagePointer &x, const PagePointer &y) {
-				return x.file != y.file ? x.file < y.file : x.page < y.page;
-			};
-			std::sort(all.begin(), all.end(), before);
-			all.erase(std::unique(all.begin(), all.end(),
-								  [](const PagePointer &x, const PagePointer &y) {
-									  return x.file == y.file && x.page == y.page;
-								  }),
-					  all.end());
-			pages = std::make_shared<const std::vector<PagePointer>>(std::move(all));
-		}
-	}
-	return pages;
+	return data.catalog->unit_pages ? data.catalog->unit_pages->Get(unit.auid, list)
+									: std::make_shared<const std::vector<PagePointer>>(list());
 }
 
 PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartition &p, const CatalogRowgroup &g,
@@ -897,42 +986,12 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
-	// Spec 090 restore mode, at init as D11's status: a DESCRIBE or an EXPLAIN reads no tail.
+	// Spec 090 restore mode: the tail read at bind (BindCoverage), acted on here as D11's status is.
 	data.recovered = nullptr;
-	std::string not_recovered;
+	const std::string &not_recovered = data.not_recovered;
 	if (data.recovery) {
-		BindFiles bound(data.catalog->Binding());  // the tail and the pages, through the statement's files
-		std::shared_ptr<const RecoveredBackup> recovered;
-		try {
-			// The whole model only for a build: a stage already kept is taken as it is (a 10-table join builds none).
-			recovered = data.catalog->opened.backup->RecoveredIfBuilt();
-			if (!recovered) {
-				recovered =
-					StatementRecovered(context, data.catalog->opened, *WholeModel(*data.catalog, data.function));
-			}
-		} catch (FormatError &e) {
-			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
-		}
-		// Recovered when every base unit of the table is (D7: one that recovery could not make exact makes it
-		// unrecoverable); one recovery does not cover -- a guarded table, a system or an internal one -- is read as
-		// copied, D11's status deciding (the guards apply "with tail records": such a table untouched by the tail is
-		// exact as copied).
-		std::string why;
-		bool covered = true;
-		for (uint64_t unit : BaseUnitsOf(*data.entry)) {
-			auto u = recovered->unrecoverable.find(unit);
-			if (u != recovered->unrecoverable.end()) {
-				why = why.empty() ? u->second : why;
-				continue;
-			}
-			auto g = recovered->guarded.find(unit);
-			if (g != recovered->guarded.end()) {
-				not_recovered = not_recovered.empty() ? g->second : not_recovered;
-				covered = false;
-			} else if (!recovered->units.count(unit)) {
-				covered = false;
-			}
-		}
+		// Decided at bind (BindCoverage), where a table not recovered was bound against the copy's catalog.
+		const std::string &why = data.unrecoverable;
 		const FuzzyMode mode = FuzzyModeOf(context, data.fuzzy, data.function.c_str());
 		if (!why.empty()) {
 			if (mode == FuzzyMode::Error) {
@@ -945,15 +1004,13 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				DUCKDB_LOG_WARNING(context, "%s: %s.%s is unrecoverable, read as the backup copied it: %s",
 								   data.function.c_str(), data.schema.c_str(), data.table.c_str(), why.c_str());
 			}
-		} else if (covered) {
-			data.recovered = recovered;
 		} else if (not_recovered.empty()) {
-			not_recovered = "restore mode recovers the user tables and indexed views";
+			data.recovered = data.stage;
 		}
 	}
 	// D11 (task 27): the table's status from the backup's log tail, acted on as fuzzy := says -- at init, not
-	// bind: a DESCRIBE or an EXPLAIN reads no tail, and each EXECUTE says it once (review of #591: a PREPARE
-	// and two EXECUTEs logged three WARNINGs). A recovered table is what RESTORE gives: no status to act on. An
+	// bind: without recovery a DESCRIBE or an EXPLAIN reads no tail, and each EXECUTE says it once (review of #591: a
+	// PREPARE and two EXECUTEs logged three WARNINGs). A recovered table is what RESTORE gives: no status to act on. An
 	// unrecoverable one was said above.
 	if (!data.recovered && (!data.recovery || !not_recovered.empty())) {
 		CheckStatementFuzzy(context, *data.catalog, BaseUnitsOf(*data.entry),

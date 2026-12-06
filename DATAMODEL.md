@@ -1618,7 +1618,11 @@ flowchart BT
   beside the fuzzy summary (built once per opened backup, at a scan's init under the statement's bound files; waits in
   100 ms slices for another statement building it; a `FormatError` kept as its error, a file change or a pending page
   not; reserved by `ReservedBytes` as it grows and handed to the opened-file cache's estimate, `StatementRecovered`),
-  runs `RecoverTail` (`backup_recovery`, DuckDB-free) with the plan `PlanRecovery` makes of the whole model.
+  runs `RecoverTail` (`backup_recovery`, DuckDB-free) twice (spec 090 PR 2, D10): pass 1 with `PlanCatalogRecovery`
+  (the catalog's base tables, the IAM pages' bits), the final catalog then read over its pages (`RecoveredBackup::tables`
+  / `model`: a table created, dropped, renamed or altered in the tail as RESTORE has it), pass 2 with the plan
+  `PlanRecovery` makes of that model (the user tables' rows). The scan binds against the final catalog under
+  `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do.
   ```mermaid
   flowchart LR
     plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE, columnstore, layout<br/>defining: the catalog rows a DDL changes"] --> run

@@ -51,8 +51,16 @@ struct ScanBindData : public TableFunctionData {
 	std::string fuzzy;
 	//! Spec 090 restore mode (`recovery := true`): the table read as RESTORE ... WITH RECOVERY leaves it.
 	bool recovery = false;
-	//! Set at init when `recovery` holds and the table is recovered (OpenedBackup::Recovered): its pages are read
-	//! through its store. Null otherwise, or for a table recovery could not make exact (read as copied, D7).
+	//! Spec 090 PR 2: the recovered state, read at bind under `recovery` (OpenedBackup::Recovered), whose final catalog
+	//! the table was bound against (`catalog`'s tables and model are its) when recovery covers it.
+	mutable std::shared_ptr<const RecoveredBackup> stage;
+	//! Under `recovery`, decided at bind: why the table is unrecoverable (D7), or why recovery does not cover it (a
+	//! guard, an internal table); either way it was bound against the copy's catalog, read as copied. Both empty: the
+	//! table is recovered.
+	std::string unrecoverable;
+	std::string not_recovered;
+	//! Set at init when `recovery` holds and the table is recovered: its pages are read through the stage's store.
+	//! Null otherwise, or for a table recovery could not make exact (read as copied, D7).
 	mutable std::shared_ptr<const RecoveredBackup> recovered;
 	//! The pages the scan reads: the recovered state's when recovered, else the backup's copies.
 	const PageStore &Store() const {
@@ -83,6 +91,9 @@ struct ScanBindData : public TableFunctionData {
 		copy->fuzzy = fuzzy;
 		copy->recovery = recovery;
 		copy->recovered = recovered;
+		copy->stage = stage;
+		copy->unrecoverable = unrecoverable;
+		copy->not_recovered = not_recovered;
 		copy->form_options = form_options;
 		copy->catalog = catalog;
 		copy->entry = entry;

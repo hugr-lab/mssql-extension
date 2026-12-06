@@ -153,8 +153,15 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 	if (!IsLive(file, page)) {
 		return PageState::NotLive;
 	}
+	return FetchAsCopied(file, page, out);
+}
+
+PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) const {
 	if (FromRecovered(file, page, out)) {
 		return PageState::Present;
+	}
+	if (recovered_ && recovered_->laid_out.count(RecoveredPages::Key(file, page))) {
+		return PageState::Pending;	// an IAM page the tail laid out after its copy, which is another page's
 	}
 	PagePointer want;
 	want.file = file;
@@ -237,7 +244,14 @@ bool PageStore::ReadIn(const ExtentCopy &extent, uint32_t page, Page &out) const
 }
 
 PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) const {
+	// Spec 090: over recovered pages, a page the tail laid out that recovery holds no state of -- an index's page, no
+	// row of a recovered unit -- has no copy to find (its extent taken after the copy, now on its unit's IAM chain):
+	// Pending, as a page taken into use while the backup ran is (lane 2022, load_full: 1:49196).
+	const bool laid_out = recovered_ && recovered_->owner.count(RecoveredPages::Key(want.file, want.page));
 	if (!copied) {
+		if (laid_out) {
+			return PageState::Pending;
+		}
 		ThrowUncopied(want, "backup: page " + want.ToString() + " is live, and the backup carries no copy of it");
 	}
 	if (out.bytes.size() != PAGE_SIZE) {
@@ -268,6 +282,9 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		// the ranked pass map lays onto those pads (the oracle lane's load_full: extents 5457-5461 past 43,656
 		// pages copied, their pages formatted in the tail). A ZeroCopyError, Pending when the tail formats it;
 		// beside a later pass, which copies such a page, a locator's fault, refused.
+		if (laid_out) {
+			return PageState::Pending;
+		}
 		ThrowUncopied(want, "backup: the copy of page " + want.ToString() + " is a pad unit");
 	}
 	if (!(out.header.page_id == want)) {

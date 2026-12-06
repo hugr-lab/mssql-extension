@@ -544,13 +544,29 @@ open (a savepoint's changes rolled back inside it) and rows were bulk loaded, ro
 log tail that was not read whole -- one with no record at its checkpoint, or ending short of the backup's end -- is
 not recovered: the scan is refused, naming it.
 
-A table recovery cannot make exact is *unrecoverable*, with the reason, and the other tables are recovered; under
-`fuzzy := 'error'` a scan of it is refused by name, under `'warn'` it is read as the backup copied it, with a
-WARNING. That is a table:
+DDL made while the backup ran is recovered too: the catalog is recovered first, so every table is read in the schema
+`RESTORE` gives it -- a table created by a transaction the tail commits is there, one dropped is not, a renamed one has
+its new name, an `ALTER TABLE` its new columns (a `DESCRIBE` shows them), a `TRUNCATE`, an index rebuilt or a partition
+switched as they are at the backup's end; a DDL left open or rolled back is undone. The tail is then read at bind, once
+per opened backup. The listings (`mssql_backup_tables`, `_columns`, `_views`, `_schemas`) take `recovery :=` too and
+list that catalog (`fuzzy_status` is then `recovered` or `unrecoverable` for a table recovery covers), and
+`mssql_backup_schema_changes(path, recovery := true)` lists what the tail's committed DDL changed -- the backup's copy
+against what `RESTORE` gives:
 
-- whose catalog rows the tail changed -- a `TRUNCATE TABLE`, an index rebuild, an `ALTER TABLE`, a partition
-  function's `SPLIT` that gives it a new partition, while the backup ran, committed, rolled back or open (the reader's catalog is the one the backup copied; recovering the catalog itself,
-  and giving such a table in its new schema, is to come);
+```sql
+SELECT change_type, schema_name, name, column_name, sql_type, old_sql_type
+FROM mssql_backup_schema_changes('/backups/busy.bak', recovery := true) WHERE NOT is_ms_shipped;
+```
+
+Over an attached backup's name (`bk.schema_changes()`, `bk.tables()`, `mssql_backup_scan('bk', …)`) every function
+takes the ATTACH's `recovery` unless its own `recovery :=` says otherwise.
+
+A table recovery cannot make exact is *unrecoverable*, with the reason, and the other tables are recovered; under
+`fuzzy := 'error'` a scan of it is refused by name, under `'warn'` it is read as the backup copied it -- in the schema
+the copy holds -- with a WARNING. That is a table:
+
+- whose catalog rows recovery cannot make exact (a catalog table's record it cannot apply, a layout it does not read);
+- that recovery does not cover (below) and whose schema the tail changed: as copied it is not what `RESTORE` gives;
 - with a clustered key undo cannot find a row by -- a non-unique clustered index (its uniquifier), a variable-length
   or nullable key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when
   a transaction still open at the backup's end changed its rows;
@@ -561,24 +577,28 @@ WARNING. That is a table:
 
 Under `fuzzy := 'ignore'` an unrecoverable table is read as copied with no WARNING: `'ignore'` asks not to be told.
 
-A table created and committed while the backup ran is not in the catalog the reader holds when the catalog's pages
-were copied before the `CREATE`: under `recovery` it is absent, as it is without -- although `RESTORE` has it -- and
-nothing says so (one dropped in the tail is still there: unrecoverable when recovery covers it, else read as copied). Recovering the catalog itself, so that the
-tables are those `RESTORE` gives, is to come.
+`ATTACH … (TYPE mssql_backup, recovery true)` recovers the tail at the ATTACH, so a backup whose tail cannot be
+recovered at all (a differential, a log backup, a log that does not read) is refused there, with why; attached without
+`recovery` it is read as copied.
 
 A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` or snapshot isolation on writes version
 tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
 `RESTORE` before relying on it.
 
-A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore, a system table -- is
-read as the backup copied it, which is exact when the tail did not change it: its status above decides, as without
-`recovery`, and a refusal under `fuzzy := 'error'` says why it was not recovered.
+A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore -- is read as the
+backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
+not change it: its status above decides, as without `recovery`, and a refusal under `fuzzy := 'error'` says why it was
+not recovered. The catalog's own tables are recovered first. One recovery cannot make exact is read as copied when it
+is one of those that say how a table is stored (the tables its changes touch are then unrecoverable, as above); any
+other refuses the whole recovery with why, where the final catalog reads it, rather than mix its copied rows into the
+catalog.
 
 Only a full backup's own tail is recovered: a differential (`diff :=`, or a history's version that is one) is refused
-under `recovery := true`, at each scan. The tail is read and recovered once per backup while the backup stays open (the
-opened-file cache or an `ATTACH`), at the first recovered scan, and what it changed counts against `memory_limit`.
-Under an `ATTACH … (recovery true)` the scans read recovered pages; the listings (`bk.tables()` and its `fuzzy_status`),
-the change listing and the log listing read the backup's copies.
+under `recovery := true`. The tail is read and recovered once per backup while the backup stays open (the opened-file
+cache or an `ATTACH`): when a statement binds, since the final catalog decides the table's columns (a `DESCRIBE` pays
+for it), or at the `ATTACH`; what it changed counts against `memory_limit`.
+Under an `ATTACH … (recovery true)` the scans, the listings (`bk.tables()` and its `fuzzy_status`) and `bk.schema_changes()`
+read the recovered catalog and pages; the row change listing and the log listing read the backup's copies.
 
 ### The log a backup carries
 
@@ -686,7 +706,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `diff` | A differential backup to read over the attached full ([above](#a-differential-over-its-full)) |
 | `history`, `snapshot_version`, `snapshot_time` | A history of backups ([below](#a-history-of-backups)) |
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
-| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them ([above](#reading-a-table-as-restore-gives-it)); a `mssql_backup_scan` over its name too, unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
+| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them, in the schema it gives them ([above](#reading-a-table-as-restore-gives-it)); every function over its name too (`mssql_backup_scan`, the listings, `schema_changes`), unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
 | `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |

@@ -215,11 +215,27 @@ def main():
         f"FOR c IN columns]) AS columns "
         # The user tables, which the RESTOREd database gives through TYPE mssql (a system or internal table is
         # read through the DAC only); compare_catalog.py reads every other table whole.
-        f"FROM mssql_backup_tables({paths}{opts}) WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
+        # Restore mode (spec 090 PR 2) lists the final catalog: a table created in the tail is there, one dropped not.
+        f"FROM mssql_backup_tables({paths}{opts}{', recovery := true' if args.recovery else ''}) "
+        f"WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
     if not ok:
         sys.exit(f"compare_rows: mssql_backup_tables failed on {args.backup}:\n{tables}")
 
     compared, failures, rows_total = 0, [], 0
+    if args.recovery:
+        # The final catalog's user tables are the RESTOREd database's, by name (a created, dropped or renamed one).
+        ok, server_tables = session.query(
+            "SELECT schema_name, table_name FROM mssql_scan('srv', 'SELECT SCHEMA_NAME(schema_id) AS schema_name, "
+            "name AS table_name FROM sys.tables WHERE is_ms_shipped = 0')")
+        if not ok:
+            failures.append(f"the RESTOREd database's tables: {server_tables}")
+        else:
+            ours = {(t["schema_name"], t["table_name"]) for t in tables}
+            theirs = {(t["schema_name"], t["table_name"]) for t in server_tables}
+            for s_, t_ in sorted(ours - theirs):
+                failures.append(f"{s_}.{t_}: in the recovered catalog, not in the RESTOREd database")
+            for s_, t_ in sorted(theirs - ours):
+                failures.append(f"{s_}.{t_}: in the RESTOREd database, not in the recovered catalog")
     statuses = {}
     for t in tables:
         schema, table = t["schema_name"], t["table_name"]
@@ -237,6 +253,15 @@ def main():
             ok, result = session.query(f"SELECT {ident(unread[0])} FROM {scan_of} LIMIT 1")
             if ok or "is not read" not in str(result):
                 failures.append(f"{where}: naming {unread[0]}, which is not read, was not refused by name")
+        if args.recovery:
+            # A table restore mode does not cover is bound in the copy's schema, which DDL in the tail makes another
+            # than the listing's (the final catalog's): its refusal asked for first, by one row, before its columns.
+            probe = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
+            ok, result = session.query(f"SELECT 1 AS one FROM {probe} LIMIT 1")
+            if not ok and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                unrecoverable.append(where)
+                print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                continue
         left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
         while True:
             if not cols:

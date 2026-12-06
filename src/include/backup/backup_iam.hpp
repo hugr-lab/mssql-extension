@@ -64,7 +64,9 @@ struct AuPages {
 //! single-page slots on the first page only, each start page the first page of a GAM interval and no
 //! interval mapped twice, no single page twice nor inside one of the AU's extents. FormatError naming
 //! the page otherwise. A null `first_iam` (an AU with no pages) is empty.
-AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au);
+//! `stop_at_laid_out` (spec 090, a recovered store): the chain ends before an IAM page the backup's tail laid out --
+//! one the copies hold no copy of their own of (a pending or zero copy) --, whose unit's pages there the tail lists.
+AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au, bool stop_at_laid_out = false);
 
 }  // namespace backup
 }  // namespace mssql
