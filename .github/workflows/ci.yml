@@ -1283,7 +1283,7 @@ jobs:
         env:
           SQLSERVER_ID: ${{ job.services.sqlserver.id }}
         run: |
-          scripts/ci/strict_server.sh certificate "$SQLSERVER_ID" "$RUNNER_TEMP/strict-ca.pem"
+          scripts/ci/strict_server.sh certificate "$SQLSERVER_ID" "$RUNNER_TEMP/strict-ca.pem" "$RUNNER_TEMP/strict-server.pem"
 
       # The same seed as the other lanes, before Force Strict Encryption: sqlcmd -C gets in until then.
       - name: Seed test database
@@ -1311,9 +1311,11 @@ jobs:
           MSSQL_TEST_SQLSERVER_2025: "1"
           MSSQL_TEST_STRICT: "1"
           MSSQL_TEST_EXCLUDE_FILE: test/strict_lane_exclusions.txt
-          MSSQL_MIN_TEST_CASES: "335"
+          MSSQL_MIN_TEST_CASES: "336"
         run: |
           export SSL_CERT_FILE="$RUNNER_TEMP/strict-ca.pem"
+          # The server's own certificate, for ServerCertificate (attach_server_certificate_live.test).
+          export MSSQL_TEST_SERVER_CERT="$RUNNER_TEMP/strict-server.pem"
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           scripts/ci/integration_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension ./unittest/unittest
 

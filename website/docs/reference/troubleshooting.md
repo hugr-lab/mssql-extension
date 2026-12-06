@@ -76,6 +76,66 @@ Error: TLS handshake failed
 - Set `MSSQL_DEBUG=1` for detailed TLS debugging output
 - Verify server hostname matches certificate
 
+### `Encrypt=Strict` fails before the handshake
+
+```text
+TLS handshake failed: the server did not answer a TLS handshake (...). Encrypt=Strict needs SQL Server 2022 or later (TDS 8.0); use Encrypt=true for an older server
+TLS handshake failed: the server closed the connection before a TLS handshake. Under Encrypt=Strict that means one of two things. ...
+```
+
+`Encrypt=Strict` starts TLS before any TDS byte, which only SQL Server 2022 and later understand, and only
+with a certificate configured on the server.
+
+- SQL Server 2017 / 2019: use `Encrypt=true`. They have no TDS 8.0.
+- SQL Server 2022 or later: configure a certificate (`network.tlscert` / `network.tlskey` on Linux, a
+  certificate in the computer's store on Windows). With only the certificate the server generates at
+  startup it closes strict connections and logs error 17821.
+- A certificate error under strict names `SSL_CERT_FILE`, `HostNameInCertificate` and `ServerCertificate`
+  as the ways out. `TrustServerCertificate=yes` is refused beside `Encrypt=Strict`.
+
+See [Strict encryption](../connection/index.md#strict-encryption-tds-80).
+
+### The server accepts only strict connections
+
+```text
+Failed to receive PRELOGIN response: Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict
+```
+
+The server has Force Strict Encryption on and closes every TDS 7.x connection. Add `Encrypt=Strict`
+(`encrypt 'strict'` in a secret); the client must then trust the server's certificate.
+
+### `TlsKeyExchange` refuses the connection
+
+```text
+TLS handshake failed under TlsKeyExchange=pq: the server closed the connection before a TLS handshake. The server agreed to no post-quantum key exchange (allowed: ..., TLS 1.3 at least). ...
+```
+
+The server shares none of the key exchange groups the option allows. For `pq` its TLS library must have
+ML-KEM: OpenSSL 3.5 or later under SQL Server on Linux, the ML-KEM groups enabled in Schannel on Windows.
+
+- Try once without `TlsKeyExchange`. If that connects, the option was the cause. If it fails too, there is
+  another problem first (see the strict section above, or a certificate error): fix that one, then try
+  again with the option. The server may still lack the groups.
+- `SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db')` on a connection without the option
+  shows what the server agrees on.
+
+See [Post-quantum key exchange](../connection/index.md#post-quantum-key-exchange).
+
+### The server's certificate is not the one in `ServerCertificate`
+
+```text
+TLS handshake failed: the server's certificate is not the one in ServerCertificate (/path/server.pem): the server presented SHA-256 ..., the file holds SHA-256 .... If the server's certificate was replaced, put the new one in the file and ATTACH again ...
+```
+
+- The certificate was replaced on the server: put the new one in the file, then `DETACH` and `ATTACH`
+  again. The file is read once, at `ATTACH`.
+- Compare the fingerprints with `openssl x509 -in server.pem -noout -fingerprint -sha256` (less the colons).
+- If the server has no certificate configured, it makes a new one at every restart: configure one, then pin it.
+- `ServerCertificate must be an absolute path` and `holds N PEM blocks`: the option takes an absolute
+  path to a file with the server's own certificate alone (no CA, no chain, no private key).
+
+See [Pinning the server's certificate](../connection/index.md#pinning-the-servers-certificate).
+
 ### Type Conversion Error
 
 ```text

@@ -63,6 +63,8 @@ const char *TlsErrorCodeToString(TlsErrorCode code) {
 		return "Server selected another ALPN protocol";
 	case TlsErrorCode::KEY_EXCHANGE_REFUSED:
 		return "Key exchange not allowed by the connection's policy";
+	case TlsErrorCode::CERT_PIN_MISMATCH:
+		return "Server certificate is not the pinned one";
 	default:
 		return "Unknown TLS error";
 	}

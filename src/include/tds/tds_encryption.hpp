@@ -50,28 +50,33 @@ struct EncryptionDecision {
 	const char *reason;	 // for Refuse, else nullptr
 };
 
+// TDS 7.4 with TLS asked for: the server must agree to it.
+inline EncryptionDecision DecideMandatory(EncryptionOption answer) {
+	if (answer == EncryptionOption::ENCRYPT_NOT_SUP) {
+		return {EncryptionAction::Refuse, "TLS requested but server does not support encryption (ENCRYPT_NOT_SUP)"};
+	}
+	if (answer == EncryptionOption::ENCRYPT_OFF) {
+		return {EncryptionAction::Refuse, "TLS requested but server declined encryption (ENCRYPT_OFF)"};
+	}
+	return {EncryptionAction::StartTls, nullptr};
+}
+
+// No TLS asked for: a server that requires it is refused.
+inline EncryptionDecision DecideOff(EncryptionOption answer) {
+	if (answer == EncryptionOption::ENCRYPT_REQ) {
+		return {EncryptionAction::Refuse, "Server requires encryption (ENCRYPT_REQ) but use_encrypt=false"};
+	}
+	return {EncryptionAction::Plain, nullptr};
+}
+
 // What the client does with the server's ENCRYPTION answer. Spec 098 D1's table, row for row.
 inline EncryptionDecision DecideEncryption(EncryptMode mode, EncryptionOption answer) {
-	switch (mode) {
-	case EncryptMode::Strict:
+	if (mode == EncryptMode::Strict) {
 		// SQL Server 2025 answers ENCRYPT_NOT_SUP under strict whatever the client sent (measured, E2);
 		// Mandatory's rows would refuse that.
 		return {EncryptionAction::AlreadyEncrypted, nullptr};
-	case EncryptMode::Mandatory:
-		if (answer == EncryptionOption::ENCRYPT_NOT_SUP) {
-			return {EncryptionAction::Refuse, "TLS requested but server does not support encryption (ENCRYPT_NOT_SUP)"};
-		}
-		if (answer == EncryptionOption::ENCRYPT_OFF) {
-			return {EncryptionAction::Refuse, "TLS requested but server declined encryption (ENCRYPT_OFF)"};
-		}
-		return {EncryptionAction::StartTls, nullptr};
-	case EncryptMode::Off:
-	default:
-		if (answer == EncryptionOption::ENCRYPT_REQ) {
-			return {EncryptionAction::Refuse, "Server requires encryption (ENCRYPT_REQ) but use_encrypt=false"};
-		}
-		return {EncryptionAction::Plain, nullptr};
 	}
+	return mode == EncryptMode::Mandatory ? DecideMandatory(answer) : DecideOff(answer);
 }
 
 // Whether the TDS version a LOGINACK acknowledges is acceptable. Under Encrypt=Strict it must be TDS 8.0.
@@ -108,40 +113,55 @@ inline std::string AcknowledgedVersionError(uint32_t acknowledged) {
 // ML-KEM. OpenSSL's names; all exist from OpenSSL 3.5.
 constexpr const char *PQ_KEY_EXCHANGE_GROUPS = "X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024:MLKEM768:MLKEM1024";
 
-inline std::string KeyExchangeWord(const std::string &raw) {
-	std::string word;
+// `raw` less its blanks, its spelling kept: OpenSSL's group names have one of their own (SecP384r1MLKEM1024).
+inline std::string KeyExchangeWithoutBlanks(const std::string &raw) {
+	std::string value;
 	for (char c : raw) {
 		if (c != ' ' && c != '\t') {
-			word += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+			value += c;
 		}
 	}
+	return value;
+}
+
+// The value as a word to compare: no blanks, ASCII lower case.
+inline std::string KeyExchangeWord(const std::string &raw) {
+	std::string word = KeyExchangeWithoutBlanks(raw);
+	for (char &c : word) {
+		c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+	}
 	return word;
+}
+
+// Unset and `any` are the same: no policy.
+inline bool IsNoKeyExchangePolicy(const std::string &word) {
+	return word.empty() || word == "any";
+}
+
+// Whether `word` (lower case already) is made of what a group list is made of: names and colons.
+inline bool IsKeyExchangeGroupList(const std::string &word) {
+	static const std::string allowed = "abcdefghijklmnopqrstuvwxyz0123456789:_-";
+	return word.find_first_not_of(allowed) == std::string::npos;
 }
 
 // "" when the value can be used with this Encrypt mode, else the refusal's text. Refused before anything
 // is dialled, so no credential is sent on a connection that could not have met the policy.
 inline std::string ValidateKeyExchangePolicy(const std::string &raw, EncryptMode mode) {
 	const std::string word = KeyExchangeWord(raw);
-	if (word.empty() || word == "any") {
+	if (IsNoKeyExchangePolicy(word)) {
 		return "";
 	}
 	if (mode == EncryptMode::Off) {
 		return "TlsKeyExchange needs TLS: with Encrypt=false there is no key exchange at all.";
 	}
-	if (word == "pq") {
-		if (mode != EncryptMode::Strict) {
-			return "TlsKeyExchange=pq needs Encrypt=Strict. A post-quantum key exchange exists under TLS 1.3 "
-				   "only, and SQL Server answers Encrypt=true (TDS 7.4) with TLS 1.2 whatever it allows.";
-		}
-		return "";
+	if (word == "pq" && mode != EncryptMode::Strict) {
+		return "TlsKeyExchange=pq needs Encrypt=Strict. A post-quantum key exchange exists under TLS 1.3 "
+			   "only, and SQL Server answers Encrypt=true (TDS 7.4) with TLS 1.2 whatever it allows.";
 	}
-	for (char c : word) {
-		// `word` is lower case already.
-		const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '-';
-		if (!ok) {
-			return "TlsKeyExchange must be 'any', 'pq' or a colon-separated list of key exchange group names "
-				   "(for example x25519:secp384r1).";
-		}
+	// `pq` is made of letters, so it passes here as a list would.
+	if (!IsKeyExchangeGroupList(word)) {
+		return "TlsKeyExchange must be 'any', 'pq' or a colon-separated list of key exchange group names "
+			   "(for example x25519:secp384r1).";
 	}
 	return "";
 }
@@ -149,7 +169,7 @@ inline std::string ValidateKeyExchangePolicy(const std::string &raw, EncryptMode
 // The policy as the TLS layer's plain data. The value has passed ValidateKeyExchangePolicy.
 inline void ApplyKeyExchangePolicy(const std::string &raw, TlsOptions &tls) {
 	const std::string word = KeyExchangeWord(raw);
-	if (word.empty() || word == "any") {
+	if (IsNoKeyExchangePolicy(word)) {
 		return;
 	}
 	if (word == "pq") {
@@ -158,12 +178,7 @@ inline void ApplyKeyExchangePolicy(const std::string &raw, TlsOptions &tls) {
 		tls.required_groups = PQ_KEY_EXCHANGE_GROUPS;
 		return;
 	}
-	// The list as written, less its blanks: OpenSSL's names have a spelling of their own (SecP384r1MLKEM1024).
-	for (char c : raw) {
-		if (c != ' ' && c != '\t') {
-			tls.groups += c;
-		}
-	}
+	tls.groups = KeyExchangeWithoutBlanks(raw);
 }
 
 // What one PRELOGIN exchange asks for.

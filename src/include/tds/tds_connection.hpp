@@ -471,6 +471,12 @@ private:
 	// Spec 098 D2a: PRELOGIN and TLS in the order the mode asks for; the socket is ready for LOGIN7 after.
 	bool EstablishSession(const PreloginRequest &request);
 	bool ExchangePrelogin(const PreloginRequest &request, EncryptionOption &answer);
+	// EstablishSession's parts: TLS first (strict), TLS inside PRELOGIN packets (TDS 7.x), what to do with the
+	// server's ENCRYPTION answer, and the PRELOGIN response's read.
+	bool StartStrictTls(const PreloginRequest &request);
+	bool StartWrappedTls(const PreloginRequest &request);
+	bool ApplyEncryptionDecision(const EncryptionDecision &decision, const PreloginRequest &request);
+	bool ReceivePreloginResponse(std::vector<uint8_t> &response);
 	// Spec 098: under Encrypt=Strict the LOGINACK must acknowledge TDS 8.0. False (last_error_ set) otherwise.
 	bool AcceptAcknowledgedVersion(uint32_t acknowledged);
 	LoginAttemptOutcome DoLogin7(const std::string &username, const std::string &password, const std::string &database,

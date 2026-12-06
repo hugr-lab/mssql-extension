@@ -12,9 +12,14 @@ Disconnected
     ▼
 Authenticating
     │ EstablishSession() → DoLogin7()
-    │   ├─ PRELOGIN exchange
-    │   ├─ [Optional] TLS handshake via EnableTls()
+    │   Encrypt=true / false (TDS 7.4):
+    │   ├─ PRELOGIN exchange (in the clear)
+    │   ├─ TLS handshake via EnableTls(), inside PRELOGIN packets (not under Encrypt=false)
     │   └─ LOGIN7 exchange
+    │   Encrypt=Strict (TDS 8.0, spec 098):
+    │   ├─ TLS handshake via EnableTls() on the socket, before any TDS byte (ALPN tds/8.0)
+    │   ├─ PRELOGIN exchange, inside TLS
+    │   └─ LOGIN7 exchange (version 0x08000000)
     ▼
 Idle (ready for queries)
     │ ExecuteBatch(sql)
