@@ -307,19 +307,11 @@ static Outcome Recover(ClientContext &context, const std::string &path) {
 		const auto &set = headers->Set();
 		LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(set.software_major));
 		LogTailCursor cursor(tail);
-		UnitPageLister list = [&](uint64_t auid) {
-			for (const auto &u : bootstrap.allocation_units) {
-				if (u.auid == auid) {
-					return UnitPages(store, u);
-				}
-			}
-			return std::vector<PagePointer>();
-		};
 		TailBounds bounds;
 		bounds.first = set.first_lsn;
 		bounds.last = set.last_lsn;
 		bounds.checkpoint = set.checkpoint_lsn;
-		out.state = RecoverTail(store, cursor, bounds, plan, list, nullptr);
+		out.state = RecoverTail(store, cursor, bounds, plan, nullptr);
 	} catch (std::exception &e) {
 		out.error = e.what();
 	}
@@ -428,6 +420,9 @@ static std::string Differs(const RecoveredState &a, const RecoveredState &b) {
 	if (a.open_transactions != b.open_transactions || a.laid_out_iam != b.laid_out_iam) {
 		return "open transactions / IAM pages laid out";
 	}
+	if (a.changed_guarded != b.changed_guarded) {
+		return "the guarded units the tail changed";
+	}
 	return std::string();
 }
 
@@ -450,14 +445,6 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 	bounds.first = set.first_lsn;
 	bounds.last = set.last_lsn;
 	bounds.checkpoint = set.checkpoint_lsn;
-	UnitPageLister list = [&](uint64_t auid) {
-		for (const auto &u : bootstrap.allocation_units) {
-			if (u.auid == auid) {
-				return UnitPages(store, u);
-			}
-		}
-		return std::vector<PagePointer>();
-	};
 	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
 		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
 	};
@@ -468,7 +455,7 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 	for (int k = 0; k < 2; k++) {
 		const RecoveryPlan &plan = passes[k];
 		LogTailCursor whole(tail);
-		const RecoveredState a = RecoverTail(store, whole, bounds, plan, list, nullptr);
+		const RecoveredState a = RecoverTail(store, whole, bounds, plan, nullptr);
 		std::vector<uint64_t> units;
 		for (const auto &u : plan.units) {
 			units.push_back(u.first);
@@ -476,9 +463,12 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 		for (const auto &d : plan.defining) {
 			units.push_back(d.first);
 		}
+		for (const auto &g : plan.guarded) {
+			units.push_back(g.first);
+		}
 		MapRecordCursor cursor(family.Stream(), map, header, units, true);
 		const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
-		const RecoveredState b = RecoverRecords(next, fetch, bounds, plan, list, nullptr, &ctx);
+		const RecoveredState b = RecoverRecords(next, fetch, bounds, plan, nullptr, &ctx);
 		const std::string differs = Differs(a, b);
 		Check(differs.empty(), path + ": " + names[k] + " through the map as over the whole tail (" +
 								   std::to_string(a.pages.size()) + " pages, " +
@@ -647,16 +637,9 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 		out = it->second;
 		return PageState::Present;
 	};
-	const UnitPageLister list = [&](uint64_t) {
-		std::vector<PagePointer> pages;
-		for (const auto &c : copies) {
-			pages.push_back(PagePointer{static_cast<uint32_t>(c.first), static_cast<uint16_t>(c.first >> 32)});
-		}
-		return pages;
-	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(100000);  // the whole tail before LastLSN; no checkpoint to find
-	return RecoverRecords(next, fetch, bounds, plan, list, grow);
+	return RecoverRecords(next, fetch, bounds, plan, grow);
 }
 
 static std::string PageInts(const RecoveredState &s, uint32_t page = 100) {
@@ -1116,15 +1099,34 @@ static void RecoveryChecks() {
 			  << std::endl;
 	{
 		const uint64_t other_key = RecoveredState::PageKey(1, 101);
-		// A row moved off its logged page by a split: its ghost found on the unit's other page, through the key index.
+		// A row moved off its logged page by a split after the change: its ghost found where the split's INSERT_ROWS
+		// put it (the moves the tail's splits log: no index of the whole table, owner 2026-12-06).
 		std::map<uint64_t, Page> moved = {{key, CopyOf(DataPage({IntRow(1)}), 9)},
 										  {other_key, CopyOf(DataPage({GhostRow(3)}), 9)}};
+		const std::string split_begin = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
 		BuiltTail away;
 		away.Mark(2, log_op::BEGIN_XACT, 40);
 		away.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 40);	// the copies hold it already
+		away.Add(4, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_begin)}), 41);
+		BuiltRecord split_insert = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(GhostRow(3))});
+		split_insert.record.page = 101;
+		away.Add(5, std::move(split_insert), 41);
+		away.Add(6, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 41);
+		away.Mark(7, log_op::COMMIT_XACT, 41);
 		const RecoveredState a = RecoverBuilt(away, moved, clustered_plan);
 		Check(a.unrecoverable.empty() && PageInts(a, 101) == "3",
-			  "an open delete's ghost found on another page of the unit (Find through Index): " + PageInts(a, 101));
+			  "an open delete's ghost found where a split moved it: " + PageInts(a, 101));
+		// The same ghost on another page with no split's record moving it there: not searched for (the tail would
+		// log the move), the delete not undone -- the unit unrecoverable, never a row put back twice.
+		BuiltTail unlogged;
+		unlogged.Mark(2, log_op::BEGIN_XACT, 42);
+		unlogged.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 42);
+		const RecoveredState u = RecoverBuilt(unlogged, moved, clustered_plan);
+		Check(
+			u.unrecoverable.empty() && PageInts(u, 100) == "1,3",
+			"an open delete's ghost moved by no logged split: not searched for, the row put back on its logged page in "
+			"key order (its ghost elsewhere never read as a row): " +
+				PageInts(u, 100));
 		// Its ghost gone: the row put back on its logged page in key order (CompareKeys).
 		std::map<uint64_t, Page> gone = {{key, CopyOf(DataPage({IntRow(1), IntRow(5)}), 9)}};
 		BuiltTail expunged;

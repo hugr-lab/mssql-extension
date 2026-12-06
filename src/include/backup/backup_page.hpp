@@ -179,9 +179,33 @@ struct RecoveredPages {
 	//! reads it (`unrecovered`, unit -> why), every unit of its table, rather than mixed into it.
 	std::unordered_set<uint64_t> as_copied;
 	std::map<uint64_t, std::string> unrecovered;
+	//! Spec 090 D11: one table's pages lie over the catalog's (`base`, kept alive by its owner): a page and a unit's
+	//! laid-out pages are looked up here first, then there; the allocation, the layouts and the catalog's verdicts are
+	//! the base's (Meta).
+	const RecoveredPages *base = nullptr;
 
 	static uint64_t Key(uint16_t file, uint32_t page) {
 		return (static_cast<uint64_t>(file) << 32) | page;
+	}
+	//! The allocation, the layouts and the catalog's verdicts: the base's when there is one.
+	const RecoveredPages &Meta() const {
+		return base ? *base : *this;
+	}
+	//! Page `key`'s recovered bytes, here or in the base; null when neither holds it.
+	const std::vector<uint8_t> *PageBytes(uint64_t key) const {
+		auto p = pages.find(key);
+		if (p != pages.end()) {
+			return &p->second;
+		}
+		return base ? base->PageBytes(key) : nullptr;
+	}
+	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.
+	const std::vector<PagePointer> *Formatted(uint64_t unit) const {
+		auto f = formatted.find(unit);
+		if (f != formatted.end()) {
+			return &f->second;
+		}
+		return base ? base->Formatted(unit) : nullptr;
 	}
 };
 

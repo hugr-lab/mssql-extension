@@ -244,41 +244,65 @@ struct LsnSource : public MapRecordCursor::Source {
 
 }  // namespace
 
+namespace {
+
+// The heap's order: the source whose record has the greater LSN is "less", so the least LSN is on top.
+struct LaterRecord {
+	bool operator()(const MapRecordCursor::Source *a, const MapRecordCursor::Source *b) const {
+		return Before(b->current.lsn, a->current.lsn);
+	}
+};
+
+}  // namespace
+
 MapRecordCursor::MapRecordCursor(const RandomAccess &stream, const LogMap &map, size_t header_bytes,
 								 std::vector<uint64_t> units, bool allocation) {
 	std::sort(units.begin(), units.end());
 	units.erase(std::unique(units.begin(), units.end()), units.end());
 	for (uint64_t u : units) {
-		sources_.emplace_back(new UnitSource(stream, map, header_bytes, u));
+		if (map.units.count(u)) {
+			sources_.emplace_back(new UnitSource(stream, map, header_bytes, u));
+		}
 	}
 	if (allocation) {
 		sources_.emplace_back(new LsnSource(stream, map, header_bytes, map.allocation));
 	}
 	for (auto &s : sources_) {
-		s->Advance();
+		if (s->Advance()) {
+			heap_.push_back(s.get());
+		}
 	}
+	std::make_heap(heap_.begin(), heap_.end(), LaterRecord());
 }
 
 MapRecordCursor::~MapRecordCursor() = default;
 
+uint64_t MapRecordCursor::MemoryBytes() const {
+	return sources_.size() * (61440 + 64 * sizeof(LogRecord) + sizeof(Source));
+}
+
 bool MapRecordCursor::Next(LogRecord &out) {
 	if (last_) {
-		last_->Advance();
+		if (last_->Advance()) {
+			heap_.push_back(last_);
+			std::push_heap(heap_.begin(), heap_.end(), LaterRecord());
+		}
 		last_ = nullptr;
 	}
-	Source *first = nullptr;
-	for (auto &s : sources_) {
-		if (s->has && (!first || Before(s->current.lsn, first->current.lsn))) {
-			first = s.get();
-		}
-	}
-	if (!first) {
+	if (heap_.empty()) {
 		return false;
 	}
+	std::pop_heap(heap_.begin(), heap_.end(), LaterRecord());
+	Source *first = heap_.back();
+	heap_.pop_back();
 	// A record two sources hold (an IAM page's record of a unit asked for): given once.
-	for (auto &s : sources_) {
-		if (s.get() != first && s->has && Same(s->current.lsn, first->current.lsn)) {
-			s->Advance();
+	while (!heap_.empty() && Same(heap_.front()->current.lsn, first->current.lsn)) {
+		std::pop_heap(heap_.begin(), heap_.end(), LaterRecord());
+		Source *same = heap_.back();
+		heap_.pop_back();
+		if (same->Advance()) {
+			heap_.push_back(same);
+			std::push_heap(heap_.begin(), heap_.end(), LaterRecord());
 		}
 	}
 	out = first->current;

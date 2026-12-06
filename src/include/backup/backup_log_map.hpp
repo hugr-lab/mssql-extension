@@ -110,12 +110,18 @@ public:
 					bool allocation);
 	~MapRecordCursor();
 	bool Next(LogRecord &out);
+	//! What its sources hold at most -- a block each (a log block is 60 KiB at most) and its records -- for the caller
+	//! to reserve (D17).
+	uint64_t MemoryBytes() const;
 
 	//! One source of records (its units' spans, or the allocation records), a block of them at a time.
 	struct Source;
 
 private:
 	std::vector<std::unique_ptr<Source>> sources_;
+	//! The sources with a record, as a heap on their records' LSNs (the least on top): a partitioned table's many units
+	//! merged in O(log n) a record (review).
+	std::vector<Source *> heap_;
 	Source *last_ = nullptr;  // the source whose record Next gave last: advanced at the next call
 };
 

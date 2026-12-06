@@ -202,6 +202,14 @@ log backups (R§8 phase 4 stays out).
   - *Chain mode* (DQ-52) takes the same shape: a log map per log backup, a table's plan across the chain.
   - Measured tails (2026-12-06): fuzzy_full 25,514 records over 658 pages and 15 tables, load_full (2022) 22,308
     over 2,097 pages and 8 tables, ddl_window 1,886 over 160 pages and 19 tables: 11-39 records a touched page.
+  - *Built so far* (PR 3, 2026-12-06): step 1.1, the runs and a record read again at its LSN (every record of tails
+    2017-2025, plain, XPRESS, ZSTD, an encrypted container); 1.2, the log map built by D11's status pass (one read of
+    the tail; fuzzy_full's map 28 KB, 2017's load_xpress 1.1 MB for 105k records); 1.3a, recovery fed through the map
+    -- both passes equal to the passes over the whole tail; 1.3c, the switch: pass 1 through the map, each table
+    recovered alone at its first bind (its pages over the catalog stage's, cached per table), the listings honest, the
+    index of a whole table replaced by the moves the tail's splits log -- equal to RESTORE on every set and pair of
+    2019, 2022 and 2025. Still materialised: a recovered table's pages (step 1.4 keeps positions and redoes at the
+    scan), and no spill yet (1.5).
 
 ## PR plan
 

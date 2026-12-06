@@ -114,13 +114,39 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 	return stage;
 }
 
-std::string RecoveryStatus(const RecoveredBackup &stage, const CatalogTable &t) {
+// Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
+// precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
+// changed no catalog row of are.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
+	// The units as sets: their order is the catalog rows' as read, which a split of sysallocunits in the tail changes.
+	std::vector<uint64_t> units_a = BaseUnitsOf(a), units_b = BaseUnitsOf(b);
+	std::sort(units_a.begin(), units_a.end());
+	std::sort(units_b.begin(), units_b.end());
+	if (units_a != units_b || a.columns.size() != b.columns.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.columns.size(); i++) {
+		const CatalogColumn &x = a.columns[i], &y = b.columns[i];
+		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
+			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
+			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
+			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t) {
+	const RecoveredBackup &s = *stage;
+	const auto table = StatementRecoveredTable(context, opened, stage, t);	// honest: recovered (owner 2026-12-06)
 	bool covered = true;
 	for (uint64_t unit : BaseUnitsOf(t)) {
-		if (stage.unrecoverable.count(unit)) {
+		if (s.unrecoverable.count(unit) || (table && table->unrecoverable.count(unit))) {
 			return "unrecoverable";
 		}
-		covered = covered && stage.units.count(unit) && !stage.guarded.count(unit);
+		covered = covered && s.units.count(unit) && !s.guarded.count(unit);
 	}
 	return covered ? "recovered" : std::string();
 }

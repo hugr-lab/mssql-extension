@@ -59,7 +59,13 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 //! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
 //! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
 //! its D11 status says).
-std::string RecoveryStatus(const RecoveredBackup &stage, const CatalogTable &t);
+//! Whether `a` and `b` describe a table alike for its scan: the same base units (a set) and columns (id, name, type,
+//! length, precision, scale, collation, computed, sparse) -- the copy's and the final catalog's of a table the tail
+//! changed no catalog row of.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b);
+//! Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf), through the statement's files bound to the thread.
+std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by

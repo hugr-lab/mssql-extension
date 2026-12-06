@@ -170,16 +170,16 @@ class Recovery {
 	friend void backup::UndoRowRecord(RecoveredPage &page, const LogRecord &r);
 
 public:
-	Recovery(const PageFetch &fetch, const RecoveryPlan &plan, const UnitPageLister &list_pages,
-			 const std::function<void(uint64_t)> &grow, const LogMap *map)
+	Recovery(const PageFetch &fetch, const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+			 const LogMap *map, const std::unordered_map<uint64_t, bool> *allocated)
 		: fetch_(fetch),
 		  units_(plan.units),
 		  defining_(plan.defining),
 		  guarded_(plan.guarded),
 		  allocation_(plan.allocation),
-		  list_pages_(list_pages),
 		  grow_(grow),
-		  map_(map) {
+		  map_(map),
+		  seed_allocated_(allocated) {
 		for (const auto &u : units_) {
 			by_rowset_.emplace(u.second.rowset_id, u.first);
 			by_object_.emplace(u.second.object_id, u.first);
@@ -259,6 +259,12 @@ public:
 				NoteLaidOutIam(r);
 			}
 			Track(r);
+			// A split's moves matter to undo only after an open transaction's first change of the unit (its record says
+			// where the row was then): noted from there on (review: a split-heavy tail kept every move).
+			if (r.op == log_op::INSERT_ROWS && r.has_page && r.has_allocation_unit &&
+				IsSplitTransaction(r.transaction) && IsDataContext(r.context) && held_units_.count(r.allocation_unit)) {
+				NoteMoves(r);
+			}
 			if (IsUndone(r.op) && (r.context == CONTEXT_CLUSTERED || r.context == CONTEXT_MARK_AS_GHOST) &&
 				r.has_allocation_unit) {
 				auto d = defining_.find(r.allocation_unit);
@@ -377,12 +383,24 @@ public:
 		// A page changed with no base it could be redone over, allocated at the end (by the tail's PFS bytes, else
 		// its copy's): its rows are not known.
 		for (const auto &u : unbased_) {
-			auto a = state_.allocated.find(u.first);
+			// Pass 1's bits first when given (whole, after its undo), a table's own run reading its units' PFS records
+			// only; else the tail's as read here; else the copy's.
+			bool known = false, live = false;
+			if (seed_allocated_) {
+				auto s = seed_allocated_->find(u.first);
+				known = s != seed_allocated_->end();
+				live = known && s->second;
+			}
+			if (!known) {
+				auto a = state_.allocated.find(u.first);
+				known = a != state_.allocated.end();
+				live = known && a->second;
+			}
 			Page copy;
-			const bool live = a != state_.allocated.end()
-								  ? a->second
-								  : CopyOf(static_cast<uint16_t>(u.first >> 32), static_cast<uint32_t>(u.first),
-										   copy) != PageState::NotLive;
+			if (!known) {
+				live = CopyOf(static_cast<uint16_t>(u.first >> 32), static_cast<uint32_t>(u.first), copy) !=
+					   PageState::NotLive;
+			}
 			// A page another unit laid out since is that unit's, and one the tail last laid out for no rows (an
 			// interior page of the same index: the oracle lane's 2017 load_xpress, a leaf emptied, freed and taken
 			// again) holds none: this one's change of it is not its row any more.
@@ -489,6 +507,7 @@ private:
 				   r.has_page && BegunOpen(r.transaction)) {
 			HeldRecord h = Hold(r);
 			held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+			held_units_.insert(h.unit);
 			held_[r.transaction].push_back(std::move(h));
 		}
 	}
@@ -523,7 +542,7 @@ private:
 					32 +
 				state_.owner.size() * 40 + state_.formatted.size() * 64 + formatted_entries_ * sizeof(PagePointer) +
 				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96;	// split moves' bytes: held_bytes_
-			grow_(pages_bytes_ + held_bytes_ + index_bytes_ + maps);
+			grow_(pages_bytes_ + held_bytes_ + moved_bytes_ + maps);
 		}
 	}
 
@@ -1288,82 +1307,60 @@ private:
 		return rec;
 	}
 
-	// The pages holding each key of a unit's rows (its IAM chain's pages, as recovered so far): a row undo looks for
-	// may have moved off its logged page with a split (200 rows on E6's F).
-	const std::unordered_map<std::string, std::vector<uint64_t>> &Index(uint64_t unit, const RecoveryUnit &u) {
-		auto it = index_.find(unit);
-		if (it != index_.end()) {
-			return it->second;
-		}
-		auto &ix = index_[unit];
-		std::set<uint64_t> pages;
-		for (const auto &pp : list_pages_ ? list_pages_(unit) : std::vector<PagePointer>()) {
-			pages.insert(RecoveredState::PageKey(pp.file, pp.page));
-		}
-		for (const auto &p : state_.pages) {
-			if (p.second.allocation_unit == unit) {
-				pages.insert(p.first);
-			}
-		}
-		for (uint64_t key : pages) {
-			const RecoveredPage *p = nullptr;
-			RecoveredPage loaded;
-			auto s = state_.pages.find(key);
-			if (s != state_.pages.end()) {
-				if (!IsUnits(s->second, key, unit)) {
-					continue;  // another unit's page now (laid out for it in the tail)
-				}
-				p = &s->second;
-			} else {
-				Page copy;
-				if (CopyOf(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), copy) != PageState::Present ||
-					copy.header.AllocationUnit() != unit || copy.header.type != 1 || copy.header.level != 0) {
-					continue;
-				}
-				loaded = RecoveredPage::FromCopy(copy);
-				if (!IsUnits(loaded, key, unit)) {
-					continue;  // laid out for another unit in the tail since its copy
-				}
-				p = &loaded;
-			}
-			for (const auto &rec : p->slots) {
-				const std::string k = rec.empty() ? std::string() : KeyOf(u, rec);
-				if (k.empty()) {
-					continue;  // an empty slot, or a record shorter than the key
-				}
-				auto &where = ix[k];
-				if (where.empty()) {
-					// The map's node, the key's string and the vector's first entry.
-					index_bytes_ += 96 + (k.size() > 15 ? k.size() : 0);
-				}
-				if (where.empty() || where.back() != key) {
-					where.push_back(key);
-					index_bytes_ += sizeof(uint64_t);
-				}
-			}
-		}
-		Grow();
-		return ix;
-	}
-
 	// The page and slot of the row of `key` (a ghost when `ghost`): the logged page first, then -- only when it is not
-	// there, a row moved off it by a split (200 rows on E6's F) -- the unit's others through its key index, built then.
+	// there -- the pages a split moved the key to since (moved_, newest first). Only a split moves a row off its page
+	// (200 rows on E6's F), and the tail logs every split's move, so the unit's other pages need no search (owner
+	// 2026-12-06: no index of the whole table).
 	bool Find(uint64_t unit, const RecoveryUnit &u, uint64_t hint, const std::string &key, bool ghost,
 			  RecoveredPage *&page, size_t &slot) {
 		if (FindOn(unit, u, hint, key, ghost, page, slot)) {
 			return true;
 		}
-		const auto &ix = Index(unit, u);
-		auto it = ix.find(key);
-		if (it == ix.end()) {
+		auto m = moved_.find(unit);
+		if (m == moved_.end()) {
 			return false;
 		}
-		for (uint64_t k : it->second) {
-			if (k != hint && FindOn(unit, u, k, key, ghost, page, slot)) {
+		auto it = m->second.find(key);
+		if (it == m->second.end()) {
+			return false;
+		}
+		for (auto k = it->second.rbegin(); k != it->second.rend(); ++k) {
+			if (*k != hint && FindOn(unit, u, *k, key, ghost, page, slot)) {
 				return true;
 			}
 		}
 		return false;
+	}
+
+	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
+	void NoteMoves(const LogRecord &r) {
+		auto u = units_.find(r.allocation_unit);
+		if (u == units_.end() || u->second.kind != RecoveryUnit::Kind::Clustered || u->second.key.empty()) {
+			return;
+		}
+		std::vector<LogElement> els;
+		try {
+			els = RowLogElements(r, "a split's INSERT_ROWS");
+		} catch (FormatError &) {
+			return;	 // redo names it (Fail)
+		}
+		const uint64_t to = RecoveredState::PageKey(r.file, r.page);
+		const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
+		auto &keys = moved_[r.allocation_unit];
+		for (size_t i = 0; i < rows; i++) {
+			const std::string key = KeyOf(u->second, Bytes(els[i]));
+			if (key.size() != KeyWidth(u->second)) {
+				continue;
+			}
+			auto &pages = keys[key];
+			if (pages.empty()) {
+				moved_bytes_ += 96 + (key.size() > 15 ? key.size() : 0);  // the node, the key, the first entry
+			}
+			if (pages.empty() || pages.back() != to) {
+				pages.push_back(to);
+				moved_bytes_ += sizeof(uint64_t);
+			}
+		}
 	}
 
 	bool FindOn(uint64_t unit, const RecoveryUnit &u, uint64_t k, const std::string &key, bool ghost,
@@ -1513,8 +1510,7 @@ private:
 			const uint64_t was = p->MemoryBytes();
 			p->slots.insert(p->slots.begin() + static_cast<std::ptrdiff_t>(at), before);
 			Grew(*p, was);
-			auto &ix = index_[h.unit];
-			ix[key].push_back(hint);
+			moved_[h.unit][key].push_back(hint);  // where a later find of the key looks after its logged page
 			break;
 		}
 		case log_op::MODIFY_ROW:
@@ -1565,9 +1561,9 @@ private:
 	//! records; the page splits' system transactions.
 	std::unordered_set<uint64_t> judged_;
 	std::unordered_set<uint64_t> splits_;
-	const UnitPageLister &list_pages_;
 	const std::function<void(uint64_t)> &grow_;
 	const LogMap *map_;
+	const std::unordered_map<uint64_t, bool> *seed_allocated_;
 	RecoveredState state_;
 	std::unordered_set<uint64_t> begun_;
 	//! The open transactions' DELETE_SPLITs (unit -> LSN), which undo cannot reverse; the changes of transactions with
@@ -1579,12 +1575,15 @@ private:
 	std::unordered_map<uint64_t, uint64_t> unbased_;  // page -> its unit
 	std::string modify_;							  // the record RootChangeAsModify rewrote, while it is visited
 	std::unordered_map<uint64_t, std::vector<HeldRecord>> held_;
-	std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<uint64_t>>> index_;
+	std::unordered_set<uint64_t> held_units_;  // the units an open transaction's record was held for (NoteMoves)
+	//! Where the tail's splits moved each planned clustered unit's rows (unit -> key -> pages, in LSN order): what undo
+	//! looks a row up in when it is not on its logged page (Find).
+	std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<uint64_t>>> moved_;
 	uint64_t pages_bytes_ = 0;
 	uint64_t formatted_entries_ = 0;
 	size_t allocated_at_grow_ = 0;
 	uint64_t held_bytes_ = 0;
-	uint64_t index_bytes_ = 0;
+	uint64_t moved_bytes_ = 0;
 };
 
 }  // namespace
@@ -1879,20 +1878,19 @@ void UndoRowRecord(RecoveredPage &page, const LogRecord &r) {
 }
 
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
-							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
-							  const std::function<void(uint64_t)> &grow, const RecoveryContext *context) {
-	Recovery recovery(fetch, plan, list_pages, grow, context ? context->map : nullptr);
+							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+							  const RecoveryContext *context) {
+	Recovery recovery(fetch, plan, grow, context ? context->map : nullptr, context ? context->allocated : nullptr);
 	return recovery.Run(next, bounds);
 }
 
 RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const TailBounds &bounds,
-						   const RecoveryPlan &plan, const UnitPageLister &list_pages,
-						   const std::function<void(uint64_t)> &grow) {
+						   const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow) {
 	const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
 	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
 		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
 	};
-	return RecoverRecords(next, fetch, bounds, plan, list_pages, grow);
+	return RecoverRecords(next, fetch, bounds, plan, grow);
 }
 
 }  // namespace backup

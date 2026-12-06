@@ -78,8 +78,8 @@ PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation, co
 
 bool PageStore::IsLive(uint16_t file, uint32_t page) const {
 	if (recovered_) {
-		auto a = recovered_->allocated.find(RecoveredPages::Key(file, page));
-		if (a != recovered_->allocated.end()) {
+		auto a = recovered_->Meta().allocated.find(RecoveredPages::Key(file, page));
+		if (a != recovered_->Meta().allocated.end()) {
 			return a->second || AllocationMap::IsAllocationPage(file, page);
 		}
 	}
@@ -90,11 +90,11 @@ bool PageStore::FromRecovered(uint16_t file, uint32_t page, Page &out) const {
 	if (!recovered_) {
 		return false;
 	}
-	auto p = recovered_->pages.find(RecoveredPages::Key(file, page));
-	if (p == recovered_->pages.end()) {
+	const std::vector<uint8_t> *p = recovered_->PageBytes(RecoveredPages::Key(file, page));
+	if (!p) {
 		return false;
 	}
-	out.bytes = p->second;
+	out.bytes = *p;
 	out.header = ReadPageHeader(out.bytes.data());
 	return true;
 }
@@ -160,7 +160,7 @@ PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) cons
 	if (FromRecovered(file, page, out)) {
 		return PageState::Present;
 	}
-	if (recovered_ && recovered_->laid_out.count(RecoveredPages::Key(file, page))) {
+	if (recovered_ && recovered_->Meta().laid_out.count(RecoveredPages::Key(file, page))) {
 		return PageState::Pending;	// an IAM page the tail laid out after its copy, which is another page's
 	}
 	PagePointer want;
@@ -247,7 +247,7 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 	// Spec 090: over recovered pages, a page the tail laid out that recovery holds no state of -- an index's page, no
 	// row of a recovered unit -- has no copy to find (its extent taken after the copy, now on its unit's IAM chain):
 	// Pending, as a page taken into use while the backup ran is (lane 2022, load_full: 1:49196).
-	const bool laid_out = recovered_ && recovered_->owner.count(RecoveredPages::Key(want.file, want.page));
+	const bool laid_out = recovered_ && recovered_->Meta().owner.count(RecoveredPages::Key(want.file, want.page));
 	if (!copied) {
 		if (laid_out) {
 			return PageState::Pending;
@@ -295,8 +295,8 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		// Laid out by the tail after this copy was taken, with no state recovered: the copy is an earlier use's -- an
 		// extent freed and taken again, the copy a full's under a differential that does not carry it -- and holds
 		// none of what the page holds now (review of spec 090 PR 3: a stale leaf read where an interior page is).
-		auto at = recovered_->laid_out_at.find(RecoveredPages::Key(want.file, want.page));
-		if (at != recovered_->laid_out_at.end() && !(at->second <= out.header.lsn)) {
+		auto at = recovered_->Meta().laid_out_at.find(RecoveredPages::Key(want.file, want.page));
+		if (at != recovered_->Meta().laid_out_at.end() && !(at->second <= out.header.lsn)) {
 			return PageState::Pending;
 		}
 	}

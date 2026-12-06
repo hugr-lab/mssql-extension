@@ -109,7 +109,6 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 		out = copy;
 		return PageState::Present;
 	};
-	const UnitPageLister list = [](uint64_t) { return std::vector<PagePointer>{PagePointer{100, 1}}; };
 	const std::function<void(uint64_t)> grow = [](uint64_t bytes) {
 		if (bytes > (256ull << 20)) {
 			throw FormatError("past the harness's memory");
@@ -117,7 +116,7 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(1000000);
-	return RecoverRecords(next, fetch, bounds, plan, list, grow);
+	return RecoverRecords(next, fetch, bounds, plan, grow);
 }
 
 static bool SameRows(std::vector<std::string> a, std::vector<std::string> b) {

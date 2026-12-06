@@ -357,7 +357,7 @@ std::string CompressionOf(const CatalogTable &t) {
 }
 
 std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, const PageStore &pages,
-							FuzzinessMemo &memo, const TypeForms &forms, bool tde, const RecoveredBackup *stage) {
+							FuzzinessMemo &memo, const TypeForms &forms, bool tde, const std::string &recovered) {
 	const std::string compression = CompressionOf(t);
 	vector<Value> columns, units;
 	for (const auto &c : t.columns) {
@@ -394,7 +394,6 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));
 		stale = Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions));
 	}
-	const std::string recovered = stage ? RecoveryStatus(*stage, t) : std::string();
 	if (!recovered.empty()) {
 		// Spec 090 under recovery: the table read as RESTORE gives it, or unrecoverable (D7); no open or stale changes.
 		row.push_back(Text(recovered));
@@ -842,7 +841,10 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			data.listing == Listing::Tables
 				? TableRow(model.tables[state.next], Fuzzy(context, data, state), *state.catalog->pages->store,
 						   state.catalog->opened.backup->Fuzziness(), data.forms,
-						   state.catalog->opened.backup->Headers().Tde(), state.stage.get())
+						   state.catalog->opened.backup->Headers().Tde(),
+						   state.stage
+							   ? RecoveryStatus(context, state.catalog->opened, state.stage, model.tables[state.next])
+							   : std::string())
 			: data.listing == Listing::Views
 				// Under recovery a view's definition is the final catalog's, read through the recovered pages.
 				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,

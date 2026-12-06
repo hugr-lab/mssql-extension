@@ -163,7 +163,8 @@ struct RecoveredState {
 //! The units of the catalog base tables whose rows say how a table is stored (RecoveryPlan::defining): the DDL
 //! guard's, PlanRecovery's. A catalog unit pass 1 cannot recover is read as copied only when it is one of them.
 std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model);
-//! The plan of restore mode's rows for the backup whose catalog `model` is (pass 2: `model` the final catalog's).
+//! The plan of restore mode's rows for the backup whose catalog `model` is (the final catalog's: each table recovered
+//! alone from it, spec 090 D11).
 RecoveryPlan PlanRecovery(const CatalogModel &model);
 //! Pass 1 of restore mode (spec 090 PR 2, D10): the catalog -- every system base table `model` (the copy's) holds,
 //! keyed as a user table is -- and the IAM pages' bits, so the final catalog can be read over what it recovers.
@@ -177,9 +178,6 @@ void RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &
 //! Undo of one row record of a heap's or a LOB unit's page from its logged images (spec 090 § Rules: physical), as
 //! RecoverTail undoes an open transaction's. A FormatError when it cannot be applied.
 void UndoRowRecord(RecoveredPage &page, const LogRecord &r);
-
-//! The pages of an allocation unit as its IAM chain lists them (for undo's key index); empty when it has none.
-typedef std::function<std::vector<PagePointer>(uint64_t unit)> UnitPageLister;
 
 //! The backup's LSNs its tail is read between (its BackupSetHeader's): FirstLSN, LastLSN, CheckpointLSN.
 struct TailBounds {
@@ -197,8 +195,7 @@ struct TailBounds {
 //! SummarizeLogTail refuses it -- is a FormatError. `grow` is called with the bytes the state holds as it grows (the
 //! caller reserves them, and may throw to end it).
 RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const TailBounds &bounds,
-						   const RecoveryPlan &plan, const UnitPageLister &list_pages,
-						   const std::function<void(uint64_t)> &grow);
+						   const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow);
 
 //! The records of a tail one at a time, false after the last (a LogTailCursor's Next; a test's own).
 typedef std::function<bool(LogRecord &record)> LogRecordSource;
@@ -213,10 +210,13 @@ typedef std::function<PageState(uint16_t file, uint32_t page, Page &out, bool wh
 //! page's last layout (every unit's), and the tail's wholeness, checked by the map's own pass.
 struct RecoveryContext {
 	const LogMap *map = nullptr;
+	//! The PFS bits pass 1 recovered, by page, whole and after its undo: what a table's recovery -- which reads only
+	//! its own units' PFS records -- takes a page's allocation at LastLSN from first.
+	const std::unordered_map<uint64_t, bool> *allocated = nullptr;
 };
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
-							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
-							  const std::function<void(uint64_t)> &grow, const RecoveryContext *context = nullptr);
+							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+							  const RecoveryContext *context = nullptr);
 
 }  // namespace backup
 }  // namespace mssql
