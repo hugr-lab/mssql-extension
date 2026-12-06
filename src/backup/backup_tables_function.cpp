@@ -882,8 +882,11 @@ void RegisterBackupTablesFunctions(ExtensionLoader &loader) {
 		"shape (heap / clustered / columnstore), compression, partitions, rows, dates, whether the reader can "
 		"scan it (and why not), and per table its columns (SQL Server types, the DuckDB types TYPE mssql reads them "
 		"as with native types off, collations, flags) and "
-		"allocation units. The path is one file, a glob, or a list: every family (stripe) of one media set.",
+		"allocation units. The path is one file, a glob, or a list: every family (stripe) of one media set. "
+		"Under recovery := true (spec 090) the catalog as RESTORE ... WITH RECOVERY gives it -- a table created in the "
+		"backup's log tail listed, one dropped not --, fuzzy_status recovered or unrecoverable.",
 		{"SELECT schema_name, table_name, row_count FROM mssql_backup_tables('/backups/sales_full.bak')",
+		 "SELECT table_name, fuzzy_status FROM mssql_backup_tables('/backups/sales_full.bak', recovery := true)",
 		 "SELECT c.name, c.sql_type, c.duckdb_type FROM (SELECT unnest(columns) AS c FROM "
 		 "mssql_backup_tables('/backups/sales_full.bak') WHERE table_name = 'orders')"});
 	Register<Listing::Views>(

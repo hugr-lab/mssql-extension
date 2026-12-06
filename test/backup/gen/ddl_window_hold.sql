@@ -22,7 +22,7 @@ INSERT INTO dbo.created SELECT id, v FROM dbo.src WHERE id <= 100;
 DROP TABLE dbo.dropped;
 CREATE CLUSTERED INDEX cix_heap_to_cix ON dbo.heap_to_cix (id);
 ALTER TABLE dbo.cix_to_heap DROP CONSTRAINT pk_cix_to_heap;
-TRUNCATE TABLE dbo.big_trunc;
+IF OBJECT_ID(N'dbo.big_trunc') IS NOT NULL TRUNCATE TABLE dbo.big_trunc;  -- the lane's only (DDL_DEFERRED)
 ALTER TABLE dbo.stage_in SWITCH TO dbo.part PARTITION 2;
 ALTER TABLE dbo.part SWITCH PARTITION 3 TO dbo.part_out;
 GO

@@ -69,8 +69,9 @@
 # only says so);
 # ddl_window.sql, DDL in a backup's tail (spec 090 PR 2) -- held as tail_window's, ddl_window_hold.sql's DDL of each
 # kind committed and rolled back inside the last data pass, ddl_window_open.sql's left open past its end
-# (ddl_window_full, compared in restore mode as compare_rows.sh's RECOVERY; not committed: 20 MB, a TRUNCATE's
-# deferred drop needs a table past 128 extents);
+# (ddl_window_full, compared in restore mode as compare_rows.sh's RECOVERY; a table past 128 extents for a TRUNCATE's
+# deferred drop unless DDL_WINDOW_DEFERRED=0 -- the sqlcmd variable DDL_DEFERRED --, as the committed
+# test/data/backup/ddl_window is made: 20 MB with it);
 # encrypted.sql, spec 087's matrix -- backup encryption of every algorithm, compression and CHECKSUM, striped, a
 # second certificate, a differential; TDE under AES_256 / AES_128, uncompressed and compressed (E4c), an encrypted
 # backup of a TDE database, the DEK rotated; a tiny TDE database three ways -- with the certificates exported
@@ -207,7 +208,7 @@ for f in "${HERE}"/*.sql; do
 	docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
 done
 run_sql() {	# $1 = a script of /tmp/gen
-	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" -s '|' -W -i "/tmp/gen/$1"
+	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" -s '|' -W -i "/tmp/gen/$1"
 }
 # The server's own catalog of database $1 as set $2's backup holds it (run right after that backup,
 # nothing changed since): $2.tables.txt / .columns.txt / .views.txt / .modules.txt, through catalog_golden.sql's

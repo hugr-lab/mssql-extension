@@ -1956,13 +1956,27 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 		const BoundaryCheck check = [](const SqlVariant &v, const std::string &what) {
 			(void)SqlVariantValue(v, what);
 		};
-		if (recovery) {
+		// A backup whose tail recovery refuses -- a differential's (not recovered yet, PR 3), a TDE log, a tail not
+		// read whole, a final catalog that does not read -- is described by the copy's catalog, as before PR 2: the
+		// ATTACH succeeds and what reads it under recovery is refused by name, with why (review of #738: the ATTACH
+		// itself failed).
+		std::shared_ptr<CatalogModel> whole;
+		std::shared_ptr<const RecoveredBackup> stage;
+		if (recovery && opened.backup->Headers().Set().kind == BackupKind::Full) {
+			whole = std::make_shared<CatalogModel>(
+				BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, CatalogScope()));
+			try {
+				stage = StatementRecovered(context, opened, *whole);
+			} catch (FileChangedError &) {
+				throw;
+			} catch (FormatError &) {
+				stage = nullptr;  // kept by the entry, said again where a statement asks for recovery
+			}
+		}
+		if (stage) {
 			// Spec 090 PR 2: the final catalog (recovered over the copies' whole model), less what the filters leave
 			// out -- the objects the ATTACH keeps, as a model built for its scope holds them; the copy's beside it, for
 			// a call's recovery := false.
-			auto whole = std::make_shared<CatalogModel>(
-				BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, CatalogScope()));
-			const auto stage = StatementRecovered(context, opened, *whole);
 			*model = *stage->model;
 			FilterModel(*model, scope.objects, nullptr);
 			std::unordered_map<int32_t, const CatalogTable *> copied;

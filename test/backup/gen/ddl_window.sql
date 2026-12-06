@@ -8,7 +8,8 @@
 --   dropped_col        DROP COLUMN w                               altered       ALTER COLUMN v int -> varchar(30)
 --   created            CREATE TABLE and 100 rows                   dropped       DROP TABLE (gone)
 --   heap_to_cix        a heap given a clustered index              cix_to_heap   its clustered primary key dropped
---   big_trunc          TRUNCATE of a table past 128 extents (a deferred drop)
+--   big_trunc          TRUNCATE of a table past 128 extents (a deferred drop): the lane's only (the committed fixture is
+--                      made without it, DDL_WINDOW_DEFERRED=0: 20 MB with it)
 --   part / stage_in / part_out   a partition switched in (stage_in -> part 2) and out (part 3 -> part_out), then the
 --                      function split at 300 (a new partition, its sysrowsets / sysallocunits rows inserted in the
 --                      tail) and rows inserted into it
@@ -104,10 +105,14 @@ INSERT INTO dbo.page_altered SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO dbo.page_renamed SELECT id, v FROM dbo.src WHERE id <= 100;
 INSERT INTO dbo.root_split SELECT id, CONCAT('root ', id) FROM dbo.src WHERE id <= 30;	-- one page
 GO
--- Past 128 extents (8 MB): its TRUNCATE drops the rowset in the background (a deferred drop).
-CREATE TABLE dbo.big_trunc (id int PRIMARY KEY, pad char(7000) NOT NULL);
-WITH n AS (SELECT TOP (1600) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
-INSERT INTO dbo.big_trunc (id, pad) SELECT i, CONCAT('big ', i) FROM n;
+-- Past 128 extents (8 MB): its TRUNCATE drops the rowset in the background (a deferred drop). The lane's only: the
+-- committed fixture is made with DDL_WINDOW_DEFERRED=0, the sqlcmd variable DDL_DEFERRED 0 (review of #738).
+IF '$(DDL_DEFERRED)' <> '0'
+BEGIN
+	CREATE TABLE dbo.big_trunc (id int PRIMARY KEY, pad char(7000) NOT NULL);
+	WITH n AS (SELECT TOP (1600) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+	INSERT INTO dbo.big_trunc (id, pad) SELECT i, CONCAT('big ', i) FROM n;
+END
 GO
 -- A partitioned table, a partition switched in from stage_in and one switched out to part_out.
 CREATE PARTITION FUNCTION dw_pf (int) AS RANGE RIGHT FOR VALUES (100, 200);

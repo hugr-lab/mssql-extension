@@ -1069,8 +1069,15 @@ private:
 				if (CopyOf(r.file, r.page, copy, true) != PageState::Present || !Less(copy.header.lsn, r.lsn)) {
 					return;	 // laid out in the tail (the chain stops before it), or already in the copy
 				}
+				// Parsed before it is kept: a copy that does not parse leaves no empty page served in its place
+				// (review of #738).
+				RecoveredPage parsed = RecoveredPage::FromCopy(copy);
+				if (parsed.header[1] != 10) {
+					throw FormatError("a SET_BITS in the IAM context on a page that is not an IAM page (type " +
+									  std::to_string(parsed.header[1]) + ")");	// never kept (review of #738)
+				}
 				p = &state_.pages[key];
-				*p = RecoveredPage::FromCopy(copy);
+				*p = std::move(parsed);
 				pages_bytes_ += p->MemoryBytes();
 			}
 			if (!Less(p->lsn, r.lsn)) {
@@ -1101,8 +1108,13 @@ private:
 				if (CopyOf(h.file, h.page, copy, true) != PageState::Present) {
 					return;	 // laid out in the tail: its chain stops before it
 				}
+				RecoveredPage parsed = RecoveredPage::FromCopy(copy);
+				if (parsed.header[1] != 10) {
+					throw FormatError("a SET_BITS in the IAM context on a page that is not an IAM page (type " +
+									  std::to_string(parsed.header[1]) + ")");
+				}
 				p = &state_.pages[key];
-				*p = RecoveredPage::FromCopy(copy);
+				*p = std::move(parsed);
 				pages_bytes_ += p->MemoryBytes();
 			}
 			SetIamBits(*p, r, true);
@@ -1130,6 +1142,14 @@ private:
 
 	// The bits of a SET_BITS (SET_BITS_FIXED's layout) on its record; `undo` sets them to the other value.
 	static void SetIamBits(RecoveredPage &p, const LogRecord &r, bool undo) {
+		// An IAM page's bitmap record (slot 1, measured on every SET_BITS of 2017-2025's tails), never another page's
+		// record (review of #738: the PFS path checks its page too).
+		if (p.header[1] != 10 || r.slot != 1) {
+			throw FormatError(
+				"a SET_BITS in the IAM context on " +
+				std::string(p.header[1] != 10 ? "a page that is not an IAM page" : "a slot that is not the bitmap's") +
+				" (type " + std::to_string(p.header[1]) + ", slot " + std::to_string(r.slot) + ")");
+		}
 		if (r.fixed_length < SET_BITS_FIXED || r.slot >= p.slots.size() || p.slots[r.slot].empty()) {
 			throw FormatError("a SET_BITS on no record of its IAM page");
 		}

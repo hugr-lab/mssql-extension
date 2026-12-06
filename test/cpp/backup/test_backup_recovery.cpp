@@ -590,6 +590,25 @@ static void RecoveryChecks() {
 		const RecoveredState p = RecoverBuilt(past, copies, plan);
 		Check(p.unrecoverable.count(UNIT) && p.unrecoverable.at(UNIT).find("past its record") != std::string::npos,
 			  "a SET_BITS past its record makes the IAM's unit unrecoverable");
+		// A SET_BITS in the IAM context naming a data page, or an IAM page's header record (review of #738): no bit
+		// flipped in another record, the unit unrecoverable.
+		std::map<uint64_t, Page> data_copy = {{RecoveredState::PageKey(1, 200), CopyOf(DataPage({IntRow(1)}), 1)}};
+		BuiltTail on_data;
+		on_data.Mark(2, log_op::BEGIN_XACT, 34);
+		on_data.Add(3, set_bits(200, 32, 1, true), 34);
+		on_data.Mark(4, log_op::COMMIT_XACT, 34);
+		const RecoveredState d = RecoverBuilt(on_data, data_copy, plan);
+		Check(d.unrecoverable.count(UNIT) && d.unrecoverable.at(UNIT).find("not an IAM page") != std::string::npos,
+			  "a SET_BITS on a page that is not an IAM page: unrecoverable, nothing flipped");
+		BuiltTail on_header;
+		on_header.Mark(2, log_op::BEGIN_XACT, 35);
+		BuiltRecord header_bits = set_bits(200, 32, 1, true);
+		header_bits.record.slot = 0;
+		on_header.Add(3, std::move(header_bits), 35);
+		on_header.Mark(4, log_op::COMMIT_XACT, 35);
+		const RecoveredState h0 = RecoverBuilt(on_header, copies, plan);
+		Check(h0.unrecoverable.count(UNIT) && bitmap(h0, 200) == -1,
+			  "a SET_BITS on an IAM page's header record: unrecoverable, its page not kept");
 	}
 
 	std::cout << "Recovery of a built tail: sysallocunits' ROOT_CHANGE (pass 1)" << std::endl;

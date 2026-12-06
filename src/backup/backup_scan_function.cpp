@@ -194,8 +194,10 @@ void BindCoverage(ScanBindData &data, const BootstrapTables *copy_tables,
 			data.unrecoverable.empty() ? data.not_recovered : data.unrecoverable);
 	}
 	if (data.unrecoverable.empty() && !SameDescription(*copied, *data.entry)) {
-		// The tail changed how the table is described (an ALTER, a TRUNCATE, a REBUILD) and recovery does not cover
-		// its rows: read as copied it is not what RESTORE gives, whatever D11 says of its rows (review of PR 2).
+		// The tail changed how the table is described (an ALTER, a REBUILD, a TRUNCATE that gave the table new units)
+		// and recovery does not cover its rows: read as copied it is not what RESTORE gives, whatever D11 says of its
+		// rows (review of PR 2). A small table's TRUNCATE keeps its units and columns: D11's status decides, as in PR 1
+		// (review of #738).
 		data.unrecoverable = data.not_recovered + "; the backup's log tail changed its schema";
 		data.not_recovered.clear();
 	}

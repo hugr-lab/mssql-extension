@@ -76,17 +76,22 @@ AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au,
 		}
 		if (stop_at_laid_out) {
 			// An IAM page the tail laid out (pending, or a zero copy of a page the tail formatted): the chain ends
-			// there. One that does not verify or decrypt, or a copy missing elsewhere, is no such page: thrown.
+			// there. One that does not verify or decrypt, or one with no copy the tail did not lay out -- a damaged or
+			// short backup --, is no such page: thrown, never a chain cut short silently (review of #738).
+			const RecoveredPages *recovered = store.Recovered();
+			const uint64_t key = RecoveredPages::Key(at.file, at.page);
+			const bool laid_out = recovered && (recovered->owner.count(key) || recovered->laid_out.count(key));
 			try {
 				store.ReadLive(at.file, at.page, page, "an IAM chain");
 			} catch (UnreadablePageError &) {
 				throw;
 			} catch (PendingPageError &) {
+				if (!laid_out) {
+					throw;
+				}
 				break;
 			} catch (ZeroCopyError &) {
-				const RecoveredPages *recovered = store.Recovered();
-				const uint64_t key = RecoveredPages::Key(at.file, at.page);
-				if (!recovered || (!recovered->owner.count(key) && !recovered->laid_out.count(key))) {
+				if (!laid_out) {
 					throw;
 				}
 				break;

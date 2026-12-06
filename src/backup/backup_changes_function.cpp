@@ -409,10 +409,12 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		 "The states are versions "
 		 "of an attached history or of the files (start_version / end_version: a number, or a time; by default "
 		 "the default version, and its full alone; NULL for diff :=), or a full and the differential diff := names. "
-		 "One state: no rows.",
+		 "One state: no rows -- but under recovery := true (spec 090) one full backup's copied catalog against the one "
+		 "its log tail's committed DDL leaves.",
 		 {"SELECT change_type, name, column_name FROM mssql_backup_schema_changes('bk', start_version := 3, "
 		  "end_version := 7)",
-		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')"},
+		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')",
+		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', recovery := true)"},
 		 {"backup"}});
 }
 

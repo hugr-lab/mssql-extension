@@ -178,6 +178,41 @@ SELECT count(*) FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'even
 ----
 restore mode recovers a full backup's own tail; a differential's is not built yet
 
+# An ATTACH with recovery beside a differential (review of #738: the ATTACH itself failed): attached with the copy's
+# catalog -- a differential's tail is not recovered yet --, its scans under recovery refused by name, recovery := false
+# read; a history whose default version is a differential likewise, its full versions read recovered (AT).
+statement ok
+ATTACH 'test/data/backup/open_tail/open_tail_base.bak' AS otp_d (TYPE mssql_backup, diff 'test/data/backup/open_tail/open_tail_diff.bak', recovery true)
+
+statement error
+SELECT count(*) FROM otp_d.dbo.changed
+----
+a differential's is not built yet
+
+query I
+SELECT count(*) FROM mssql_backup_scan('otp_d', 'dbo', 'changed', recovery := false)
+----
+100
+
+statement ok
+DETACH otp_d
+
+statement ok
+ATTACH 'test/data/backup/open_tail/*.bak' AS oth (TYPE mssql_backup, history true, recovery true)
+
+statement error
+SELECT count(*) FROM oth.dbo.changed
+----
+a differential's is not built yet
+
+query II
+SELECT count(*), sum(v) FROM oth.dbo.changed AT (VERSION => 2)
+----
+100	5050
+
+statement ok
+DETACH oth
+
 # The ATTACH option: every table of the catalog read in restore mode, and a file function named by the catalog takes
 # it unless its own recovery := says.
 statement ok

@@ -253,7 +253,18 @@ log backups (R§8 phase 4 stays out).
     two backups). The
     open transaction is begun after the hold's DDL: an open CREATE / DROP / sp_rename holds metadata locks of the
     whole database that a later DROP TABLE waits for (1222 on 2025), so the fixture cannot hold both across the
-    backup at once. Not committed (20 MB: a deferred drop needs a table past 128 extents); compared in the lane.
+    backup at once. Committed under test/data/backup/ddl_window without its deferred drop (`DDL_WINDOW_DEFERRED=0`,
+    7 MB; review of #738: the DDL cases tested with no server, mssql_backup_ddl_window.test), the lane's with it
+    (a table past 128 extents: 20 MB).
+  - *Review of #738 (oluies, 2026-12-05)*: an ATTACH with `recovery` whose tail recovery refuses (a differential, a
+    TDE log, a tail not read whole) attaches with the copy's catalog, what reads it under recovery refused by name;
+    under recovery sysallocunits' leaf chain (its links not redone) ends at a leaf that is not its own and its rows
+    are read by the IAM; an IAM page's copy parsed and its type checked before it is kept, a SET_BITS on another page
+    or slot failing its unit; an IAM chain cut at a pending page only where the tail laid it out. An IAM page's
+    single-page slots and its link to the next are not redone -- not measured (2017-2025's tails change IAM pages by
+    SET_BITS and FORMAT_PAGE only; one data file, mixed page allocation off): a unit's pages there come from the pages
+    the tail laid out and the PFS bytes, a stale chain refused where it does not read. ddl_window committed (7 MB,
+    without its deferred drop).
   - *The owner's choices (2026-12-03)*: the schema changes through `mssql_backup_schema_changes(…, recovery :=
     true)`, not a function of their own; the tail read at bind under `recovery := true` (DESCRIBE pays it once per
     opened backup), so the columns are the final schema's; the catalog functions over an attached name (the
