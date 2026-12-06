@@ -139,6 +139,70 @@ log backups (R§8 phase 4 stays out).
   against this one), the two-state form, each state recovered; acceptance: PR 2's `ddl_window` listing against the
   server's catalog before and after.
 
+- **D11 — navigate the log, never copy the backup (owner, 2026-12-06; revises D8's stored page states and D9).**
+  Recovery keeps in memory what tells it where to read, not what the backup already holds: no copy of a page, no
+  recovered page kept for a table nobody reads, no index of a table's rows. Built lazily, buffer-managed, spilling
+  to `temp_directory` (085 D17).
+  - *Positions* (fresh review of the log reader, 2026-12-06, measured): each MQTL stream of a file holds one VLF, its
+    blocks contiguous -- block id k at (k - the stream's first id) x 512 (13 streams, 332 blocks, no exception) --,
+    so a record's position is its LSN (VLF, block, slot) through a run table, one row per stream: VLF, first block
+    id, family, data-set offset, length. A block is self-contained (parity is its own sectors', records never cross
+    blocks); a re-read checks its header's VLF, id and size against the run. The checks that need a block's
+    neighbours -- each block following the one before, a zero header ending a stream, the record LastLSN follows --
+    are the first pass's alone. Today the tail is read three times for one recovered backup (D11's status, pass 1,
+    pass 2): the first pass builds the log map, the fuzzy summary and the transaction table at once.
+  - *The log map*, built by one sequential pass over the tail at the first recovered use of an opened backup (no
+    record bytes kept): the transaction table (each transaction's begin and end, its outcome -- committed, rolled
+    back, open at LastLSN --, whether it is a page split, and an open one's undo-next after its last compensation
+    record: ARIES's rule); for each allocation unit the tail's log blocks holding its records (ranges of block
+    positions in the tail stream) and their count; and the allocation state pass 1 recovers whole, as PR 2 does --
+    the catalog's base tables, the IAM bits, the PFS bytes, each page's last FORMAT_PAGE (owner, LSN, rowless). The
+    catalog is small and every table's description needs it.
+  - *A table's plan*, made when a statement first binds the table under recovery: its units' blocks read, in order,
+    their records alone applied over the pages they touch (copies as base) -- redo, then the undo of the open
+    transactions' records of these units, the rows a split moved found among the same records --, the guards judged
+    (recovered, or unrecoverable with why, before any row is returned). What is kept is navigation: per page, the
+    positions of the records that change it (block, offset) and the undo actions resolved onto it (which record's
+    image, which slot). The page states of the pass are transient: spilled while it runs (D9's arena, scoped to one
+    table), dropped after it. A plan is kept in the opened backup's cache, evictable (a second plan costs a re-read,
+    never a wrong answer).
+  - *The scan* reads each page as copied, then its records from the plan through a cache of decoded tail blocks
+    (DuckDB's external file cache below it), applies them, and stages the rows: redo per page, as ARIES's physiological
+    redo is, and in parallel as the scan's units already are. A recovered page is never stored.
+  - *Cost*: the tail's blocks of a table are read twice -- for its plan, then by its scans (the block cache and the
+    file cache serve the second over a remote file) --, and a hot table reads most of the tail; tables never read
+    are never recovered. Memory: the log map (a few bytes per block per unit, a record per transaction), the plans
+    of the tables read (a position per record), and one table's transient pages while its plan is made.
+  - *Storage forms* (owner, 2026-12-06: compressed and encrypted backups from the start). A position is an offset
+    in the tail's decoded stream (LogTailReader's spans: the MQTL streams' data in file order), whatever the file
+    holds; a read at it goes through the family's `RandomAccess`, the layer the page reads use:
+    - a plain file: read at the offset (a remote one through DuckDB's file system and its external file cache);
+    - a compressed container (XPRESS, ZSTD) or an encrypted one (087: AES under the content key the
+      `mssql_backup_key` secret gives, then decoded): `ContainerStream` locates the container block holding the
+      offset from its marks (097: one per 256 KiB walked, a thread's last block kept, `PlaceByStride` where the
+      sums prove the blocks one size) and decrypts and decodes that block. A random read costs a container block,
+      so the log map records, per unit, the tail's ranges as data-set offsets, the container marks over the tail
+      are kept from its sequential pass (a later read seeks without a walk), a plan reads its blocks in offset
+      order, and the scan takes a page's records through a cache of decoded log blocks (buffer-managed, LRU)
+      shared by its tasks. An encrypted backup's later reads need its key as the first did: the statement's
+      secret is required again (087's `RequireBackupKeySecret`), as for its page reads;
+    - a TDE database's log: its blocks are encrypted under the DEK (087 D9) and not decrypted yet (E10) -- recovery
+      stays refused by name; a log block decrypts on its own once E10 lands, so the positions hold unchanged;
+    - a striped set: measured 2026-12-06 (2022, the load workload backed up to two files -- a full, a compressed
+      full, a log backup): the log **is** split across the families, in units that do not follow block boundaries
+      -- VLF 56's blocks 416-544 in the first file, 544-784 in the second, 784 back in the first --, with padding
+      sectors ('@' then spaces) between them and a block in both files (1144: its first 9 KiB in one, whole in the
+      other). The reader takes the first family's streams only, so such a tail is not read: its tables' status is
+      NULL with a WARNING, `fuzzy := 'error'` and `recovery := true` refuse by name -- nothing silently wrong (a
+      striped tail of three records, the committed fixtures', fits the first family). The layout is an experiment
+      of its own, against `fn_dump_dblog` over the set (which blocks the server reads from where); D11's positions
+      name the family for it. Until then a striped set's tail stays refused.
+    Acceptance adds an encrypted, compressed backup taken under the load fixture's workload (its full and its
+    differential), equal to RESTORE; a striped one with the experiment above.
+  - *Chain mode* (DQ-52) takes the same shape: a log map per log backup, a table's plan across the chain.
+  - Measured tails (2026-12-06): fuzzy_full 25,514 records over 658 pages and 15 tables, load_full (2022) 22,308
+    over 2,097 pages and 8 tables, ddl_window 1,886 over 160 pages and 19 tables: 11-39 records a touched page.
+
 ## PR plan
 
 - **PR 1 -- restore mode for a full** (tasks 1-5 for a full, less D9's spill; 8, 9 in part, 10 in part, 11, 12):
@@ -279,8 +343,9 @@ log backups (R§8 phase 4 stays out).
     maps given back once merged; built-tail tests and `fuzz_backup_recovery` bit 6 for pass 1.
   - *Estimate*: pass 1 and the model over it 3 d; page lists 1 d; surfaces (bind, listings, ATTACH) 3 d; schema
     changes 1-2 d; ddl_window and the oracle 3 d; tests, docs, reviews 2 d -- about 13-14 d (2.5-3 weeks).
-- **PR 3 -- a full with its differential** (task 5's second half), and D9's buffer-managed state (spill, acceptance
-  8).
+- **PR 3 -- a full with its differential** (task 5's second half), and D11: the log map, a table's plan, the scan's
+  redo per page, spilling (acceptance 8) -- in place of the whole tail's recovered pages kept (PR 1-2) and of
+  undo's index of a whole table's rows (owner, 2026-12-06).
   - *A full with its differential* (step 1, 2026-12-05): the refusal lifted; `OpenedBackup::Recovered` of a
     differential runs both passes with the differential's tail over its overlay (085 D12), its catalog read through
     the overlay. The inference of § Two modes **verified** (acceptance 2): equal to RESTORE of the pair -- the full
