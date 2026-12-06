@@ -219,6 +219,80 @@ std::vector<LogElement> RowLogElements(const LogRecord &record, const std::strin
 	return elements;
 }
 
+void LogRuns::Add(uint32_t vlf, uint32_t id, uint64_t offset, uint32_t size) {
+	if (!runs_.empty()) {
+		LogRun &last = runs_.back();
+		if (last.vlf == vlf && last.length % SECTOR == 0 && id == last.first + last.length / SECTOR &&
+			offset == last.offset + last.length) {
+			last.length += size;
+			return;
+		}
+	}
+	LogRun run;
+	run.vlf = vlf;
+	run.first = id;
+	run.offset = offset;
+	run.length = size;
+	runs_.push_back(run);
+}
+
+const LogRun *LogRuns::Find(uint32_t vlf, uint32_t id) const {
+	// In log order: by VLF, then by first block.
+	auto after = std::upper_bound(runs_.begin(), runs_.end(), std::make_pair(vlf, id),
+								  [](const std::pair<uint32_t, uint32_t> &key, const LogRun &run) {
+									  return key.first != run.vlf ? key.first < run.vlf : key.second < run.first;
+								  });
+	if (after == runs_.begin()) {
+		return nullptr;
+	}
+	const LogRun &run = *(after - 1);
+	if (run.vlf != vlf || id < run.first || (static_cast<uint64_t>(id) - run.first) * SECTOR >= run.length) {
+		return nullptr;
+	}
+	return &run;
+}
+
+bool ReadLogBlockAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, uint32_t vlf, uint32_t id,
+					std::vector<uint8_t> &out) {
+	const LogRun *run = runs.Find(vlf, id);
+	if (!run) {
+		return false;
+	}
+	const uint64_t at = run->offset + (static_cast<uint64_t>(id) - run->first) * SECTOR;
+	const std::string where = "backup file \"" + stream.Name() + "\", the log block at " + std::to_string(at);
+	out.resize(header_bytes);
+	stream.ReadAt(at, out.data(), header_bytes);
+	const uint16_t size = U16(out.data() + 6);
+	if (U32(out.data() + 12) != vlf || U32(out.data() + 16) != id || size < header_bytes ||
+		at + size > run->offset + run->length) {
+		throw FormatError(where + ": not VLF " + std::to_string(vlf) + " block " + std::to_string(id) +
+						  " as the tail's first read found it there");
+	}
+	out.resize(size);
+	stream.ReadAt(at, out.data(), size);
+	if (size % SECTOR == 0) {
+		RestoreSectorParity(out.data(), size);
+	}
+	return true;
+}
+
+bool ReadLogRecordAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, const Lsn &lsn,
+					 std::vector<uint8_t> &block, LogRecord &out) {
+	if (!ReadLogBlockAt(stream, runs, header_bytes, lsn.vlf, lsn.block, block)) {
+		return false;
+	}
+	bool found = false;
+	ParseLogBlock(block.data(), block.size(), header_bytes,
+				  "backup file \"" + stream.Name() + "\", the log block of LSN " + lsn.ToDecimal(),
+				  [&](const LogRecord &r) {
+					  if (r.lsn.slot == lsn.slot) {
+						  out = r;
+						  found = true;
+					  }
+				  });
+	return found;
+}
+
 LogTailCursor::LogTailCursor(const LogTailReader &tail) : tail_(tail) {}
 
 bool LogTailCursor::NextBlock() {
@@ -300,6 +374,7 @@ bool LogTailCursor::NextBlock() {
 		previous_vlf_ = vlf;
 		previous_id_ = id;
 		previous_size_ = size;
+		runs_.Add(vlf, id, span.offset + at_ + in_, size);
 		block_.assign(head, head + size);
 		in_ += size;
 		if (size % SECTOR == 0) {

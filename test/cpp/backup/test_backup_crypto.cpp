@@ -10,6 +10,7 @@
 #include "backup/backup_allocation.hpp"
 #include "backup/backup_container.hpp"
 #include "backup/backup_crypto.hpp"
+#include "backup/backup_log_tail.hpp"
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_page_index.hpp"
@@ -148,6 +149,26 @@ int main() {
 					  UnwrapContentKey(tde_key, header.wrapped_key.data(), header.wrapped_key.size(), "x");
 				  }).find("does not unwrap") != std::string::npos,
 				  "another certificate's key does not unwrap it: one message, no garbage");
+			// Spec 090 D11: the tail's records read again at their LSNs through the encrypted container.
+			const auto layout = WalkMtfDataSet(stream, 4096);
+			const size_t log_header = LogBlockHeaderBytes(set.software_major);
+			LogTailReader tail(stream, layout, log_header);
+			LogTailCursor cursor(tail);
+			std::vector<std::pair<Lsn, std::string>> seen;
+			LogRecord r;
+			while (cursor.Next(r)) {
+				seen.emplace_back(r.lsn, std::string(reinterpret_cast<const char *>(r.bytes), r.length));
+			}
+			size_t same = 0;
+			std::vector<uint8_t> block;
+			for (const auto &s : seen) {
+				LogRecord again;
+				same += ReadLogRecordAt(stream, cursor.Runs(), log_header, s.first, block, again) &&
+						std::string(reinterpret_cast<const char *>(again.bytes), again.length) == s.second;
+			}
+			Check(!seen.empty() && same == seen.size(),
+				  "enc_sample: " + std::to_string(same) + " of " + std::to_string(seen.size()) +
+					  " tail records read again at their LSNs through the encrypted container");
 		}
 		{
 			// SQL Server 2019 / 2022's wrap (EncryptorType CERTIFICATE, review of #670): a PLAINTEXTKEYBLOB under

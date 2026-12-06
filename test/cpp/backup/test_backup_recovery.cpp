@@ -332,7 +332,47 @@ static std::string Stats(const Outcome &o) {
 		   std::to_string(o.state.pages.size()) + " pages" + (o.error.empty() ? "" : ": " + o.error);
 }
 
+// Spec 090 D11: every record of a tail read again at its LSN through the runs its first pass recorded, through the
+// family's stream as the reader opens it (a plain file, an XPRESS or a ZSTD container).
+static void PositionChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	const auto &family = *headers->families.front();
+	const size_t header = LogBlockHeaderBytes(headers->Set().software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	LogTailCursor cursor(tail);
+	std::vector<std::pair<Lsn, std::string>> seen;
+	LogRecord r;
+	while (cursor.Next(r)) {
+		seen.emplace_back(r.lsn, std::string(reinterpret_cast<const char *>(r.bytes), r.length));
+	}
+	const LogRuns &runs = cursor.Runs();
+	size_t same = 0;
+	std::vector<uint8_t> block;
+	LogRecord again;
+	for (const auto &s : seen) {
+		if (ReadLogRecordAt(family.Stream(), runs, header, s.first, block, again) &&
+			std::string(reinterpret_cast<const char *>(again.bytes), again.length) == s.second &&
+			again.lsn.vlf == s.first.vlf && again.lsn.block == s.first.block && again.lsn.slot == s.first.slot) {
+			same++;
+		}
+	}
+	Check(!seen.empty() && same == seen.size(),
+		  path + ": " + std::to_string(same) + " of " + std::to_string(seen.size()) +
+			  " records read again at their LSNs through " + std::to_string(runs.Runs().size()) + " runs");
+}
+
 static void FixtureChecks(ClientContext &context) {
+	std::cout << "A tail's records read again at their LSNs (spec 090 D11)" << std::endl;
+	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/full_xpress.bak",
+							 "test/data/backup/full_zstd.bak", "test/data/backup/open_tail/open_tail_diff.bak"}) {
+		PositionChecks(context, path);
+	}
+	// Generated backups taken under writes (their tails long, compressed ones too), outside the repository:
+	// MSSQL_TEST_BACKUP_POSITIONS, paths separated by ':'.
+	const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+	for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+		PositionChecks(context, path);
+	}
 	std::cout << "A copy older than the tail's last layout of its page (RecoveredPages::laid_out_at)" << std::endl;
 	{
 		auto headers = OpenBackupHeaders(context, std::vector<std::string>{"test/data/backup/full.bak"});

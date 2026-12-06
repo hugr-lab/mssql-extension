@@ -89,6 +89,48 @@ std::vector<uint8_t> Block(uint16_t records, uint16_t fixed, uint16_t header = 7
 }  // namespace
 
 int main() {
+	std::cout << "Spec 090 D11: a tail's runs, a block read again at its LSN" << std::endl;
+	{
+		LogRuns runs;
+		runs.Add(5, 16, 1000, 4096);  // blocks 16-23
+		runs.Add(5, 24, 5096, 512);	  // follows: one run, blocks 16-24
+		runs.Add(5, 30, 5608, 512);	  // a gap in the ids: a run of its own
+		runs.Add(6, 16, 6120, 1024);  // the next VLF: its own
+		Check(runs.Runs().size() == 3 && runs.Runs()[0].length == 4608,
+			  "a block that follows the run's last grows it; a gap or a new VLF starts one");
+		Check(runs.Find(5, 16) == &runs.Runs()[0] && runs.Find(5, 24) == &runs.Runs()[0] &&
+				  runs.Find(5, 25) == nullptr && runs.Find(5, 30) == &runs.Runs()[1] &&
+				  runs.Find(6, 17) == &runs.Runs()[2] && runs.Find(6, 18) == nullptr && runs.Find(4, 16) == nullptr,
+			  "a block found in its run, none outside every run");
+		// Two blocks in a crafted file: read again where the runs say; runs one sector off are named.
+		std::vector<uint8_t> bytes(4096, 0);
+		auto put = [&](size_t at, uint32_t vlf, uint32_t id) {
+			const auto b = Block(1, 40);
+			std::copy(b.begin(), b.end(), bytes.begin() + at);
+			for (int k = 0; k < 4; k++) {
+				bytes[at + 12 + k] = static_cast<uint8_t>(vlf >> (8 * k));
+				bytes[at + 16 + k] = static_cast<uint8_t>(id >> (8 * k));
+			}
+		};
+		put(1024, 7, 100);
+		put(1536, 7, 101);
+		MemoryAccess file("crafted", bytes.data(), bytes.size());
+		LogRuns good;
+		good.Add(7, 100, 1024, 512);
+		good.Add(7, 101, 1536, 512);
+		std::vector<uint8_t> block;
+		LogRecord r;
+		Check(ReadLogRecordAt(file, good, 72, Lsn{7, 101, 1}, block, r) && r.lsn.block == 101 && r.lsn.slot == 1 &&
+				  !ReadLogRecordAt(file, good, 72, Lsn{7, 101, 2}, block, r) &&
+				  !ReadLogRecordAt(file, good, 72, Lsn{7, 102, 1}, block, r),
+			  "a record read again at its LSN; none at a slot or a block it does not hold");
+		LogRuns off;
+		off.Add(7, 100, 1536, 1024);
+		Check(ErrorOf([&] {
+				  ReadLogBlockAt(file, off, 72, 7, 100, block);
+			  }).find("not VLF 7 block 100 as the tail's first read found it there") != std::string::npos,
+			  "runs that are not the stream's: named, not read as the block");
+	}
 	std::cout << "log.trn (fn_dump_dblog's counts)" << std::endl;
 	{
 		const auto records = RecordsOf("log.trn");
