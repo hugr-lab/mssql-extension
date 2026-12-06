@@ -218,6 +218,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	mssql::backup::SetSideBySideRunner(&mssql::backup::RunOnAsyncPool);
 	mssql::backup::SetWarmUpGate(&mssql::backup::StatementWarmUpsPay);	// spec 097 task 5: warm-ups where they pay
 	mssql::backup::SetWarmUpErrorSink(&mssql::backup::LogWarmUpError);	// a warm-up's lost round seen (review of #725)
+	mssql::backup::SetPassSweeper(&mssql::backup::SweepWherePays);		// spec 097 task 6: a pass swept where it pays
 	mssql::backup::RegisterBackupKeySecret(loader);						// spec 087: key material only through a secret
 	mssql::backup::RegisterBackupInfoFunction(loader);
 	mssql::backup::RegisterBackupSnapshotsFunction(loader);

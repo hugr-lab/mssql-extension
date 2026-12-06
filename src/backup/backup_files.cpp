@@ -1,13 +1,18 @@
 #include "backup/backup_files.hpp"
 
+#include "backup/backup_pass_search.hpp"
+
 #include <algorithm>
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/logging/logger.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -254,6 +259,227 @@ PassMapper BoundPassMapper(const PassScanOptions &options) {
 		const auto &files = bound->Files(file);
 		return BuildPassMapInRanges(files.Context(), files.Source(), file, offset, length, number, options);
 	};
+}
+
+//! The statement's files `file` (a BoundFile of an opened backup) reads through, and its number among them; null for
+//! another access (a test's).
+static const StatementFiles *StatementFilesOf(const RandomAccess &file, size_t &number) {
+	auto bound = dynamic_cast<const BoundFile *>(&file);
+	return bound ? &bound->Files(number) : nullptr;
+}
+
+//! A remote file's cache block (DuckDB's external_file_cache_remote_max_block_size): the pieces a sweep's waves are
+//! fetched in, each then held as the cache block itself.
+static uint64_t CacheBlockBytes(ClientContext &context) {
+	Value value;
+	if (context.TryGetCurrentSetting("external_file_cache_remote_max_block_size", value) && !value.IsNull() &&
+		value.GetValue<uint64_t>() > 0) {
+		return value.GetValue<uint64_t>();
+	}
+	return 2ULL << 20;
+}
+
+bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const std::vector<ExtentId> *wanted) {
+	// The passes to sweep first: asked by every statement over an opened backup (the automatic sweep), the answer is
+	// mostly none, and costs a pass's flags then.
+	std::vector<const IndexedPass *> targets;
+	// The passes an explicit sweep skips, with their files: said below.
+	std::vector<std::pair<const IndexedPass *, std::string>> skipped;
+	for (const IndexedPass *pass : index.SweepablePasses()) {
+		auto container = dynamic_cast<const ContainerPassMedium *>(&pass->search->Medium());
+		size_t number = 0;
+		const StatementFiles *files = container ? StatementFilesOf(container->File(), number) : nullptr;
+		if (!wanted) {
+			// An explicit sweep: not of a remote file whose reads nothing keeps (DuckDB's external file cache off, the
+			// file not cacheable; the second review of #736) -- it would read the pass whole and keep only its map, the
+			// scans then reading the bytes again --, where the automatic sweep is not asked either (WarmUpsPay).
+			if (files && files->Source().IsRemote(number) && !files->Source().KeepsReads(files->Context(), number)) {
+				skipped.emplace_back(pass, files->Source().Path(number));
+				continue;
+			}
+		} else {
+			// The automatic sweep: a remote file's pass only (a local file has no cache blocks to count), and only
+			// where it is wanted.
+			if (!files || !files->Source().IsRemote(number)) {
+				continue;
+			}
+			try {
+				if (!PageIndex::SweepWanted(*pass, *wanted)) {
+					continue;
+				}
+			} catch (InterruptException &) {
+				throw;
+			} catch (std::exception &) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();	 // one that came back through a read's ErrorData
+				}
+				continue;  // the share reads the pass's tail: the reads that follow say what fails
+			}
+		}
+		targets.push_back(pass);
+	}
+	if (!skipped.empty()) {
+		// Asked for and not run: said once a pass (the owner, 2026-12-06) -- noted only where the log takes it, so a
+		// log turned on later still says it --, every file skipped for the first time named, a log that fails failing
+		// nothing.
+		try {
+			if (Logger::Get(context).ShouldLog(DefaultLogType::NAME, LogLevel::LOG_WARNING)) {
+				std::vector<std::string> named;
+				for (const auto &s : skipped) {
+					if (s.first->search->NoteSweepSkipped() &&
+						std::find(named.begin(), named.end(), s.second) == named.end()) {
+						named.push_back(s.second);
+					}
+				}
+				if (!named.empty()) {
+					std::string files_named;
+					for (const auto &path : named) {
+						files_named += (files_named.empty() ? "\"" : ", \"") + path + "\"";
+					}
+					DUCKDB_LOG_WARNING(
+						context,
+						"mssql backup: %s not swept: DuckDB's external file cache does not keep its reads "
+						"(enable_external_file_cache off, or a file it does not cache), so a sweep would "
+						"read its data whole and keep nothing",
+						files_named);
+				}
+			}
+		} catch (...) {
+		}
+	}
+	if (targets.empty()) {
+		return false;
+	}
+	const uint64_t block = CacheBlockBytes(context);
+	uint64_t range_bytes = PassScanOptions().range_bytes;
+	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	// One request at a time under max_threads 1 or DuckDB's threads 1 (the review of #733): a range a wave, and its
+	// cache blocks fetched one after another.
+	const bool serial = IsSerialSideBySide() || threads <= 1;
+	size_t in_flight = serial ? 1 : std::min<size_t>(16, threads * 2);
+	// A wave holds at most an eighth of memory_limit, as BuildPassMapInRanges' waves: a range's cache blocks, two more
+	// where it does not start or end on one; a range that alone would pass it is shrunk.
+	const uint64_t budget = BufferManager::GetBufferManager(context).GetMaxMemory() / 8;
+	const uint64_t per_range = range_bytes + 2 * block;
+	if (per_range > budget) {
+		range_bytes = budget > 2 * block ? budget - 2 * block : block;
+		in_flight = 1;
+	} else {
+		in_flight = std::max<size_t>(1, std::min<size_t>(in_flight, static_cast<size_t>(budget / per_range)));
+	}
+	const PassSearch::SweepFetch fetch = [serial](const RandomAccess &file,
+												  const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
+		std::shared_ptr<void> none;
+		size_t number = 0;
+		const StatementFiles *files = StatementFilesOf(file, number);
+		if (files && files->Context().IsInterrupted()) {
+			throw InterruptException();	 // once a wave, a local file's sweep too
+		}
+		// Held only where the walks read them again from DuckDB's external file cache: elsewhere they read the file
+		// once themselves.
+		if (!files || !files->Source().IsRemote(number) || !files->Source().KeepsReads(files->Context(), number)) {
+			return none;
+		}
+		// The cache's own block for this file: a piece across two would be fetched side by side.
+		const uint64_t piece_block =
+			ExternalFileCache::Get(files->Context()).GetCacheMaxBlockSize(files->Source().Path(number));
+		// In pieces of one cache block, at its offsets: each piece comes back as the cache's block, held, not copied
+		// (a piece across two blocks would be copied, and the blocks let go).
+		std::vector<ByteRange> wanted_ranges;
+		for (const auto &r : ranges) {
+			for (uint64_t at = r.first; at < r.first + r.second;) {
+				const uint64_t piece_end = std::min(r.first + r.second, (at / piece_block + 1) * piece_block);
+				ByteRange b;
+				b.family = static_cast<uint32_t>(number);
+				b.offset = at;
+				b.length = piece_end - at;
+				wanted_ranges.push_back(b);
+				at = piece_end;
+			}
+		}
+		if (wanted_ranges.empty()) {
+			return none;
+		}
+		CoalescePolicy policy;
+		policy.max_gap = 0;
+		policy.max_length = piece_block;
+		// Side by side, one batch; under a serial scope a batch a piece, one after another. Every batch held until the
+		// token is dropped.
+		auto batches = new std::vector<shared_ptr<FetchBatch>>();
+		std::shared_ptr<void> token(
+			batches, [](void *held) { delete static_cast<std::vector<shared_ptr<FetchBatch>> *>(held); });
+		if (serial) {
+			for (const auto &piece : wanted_ranges) {
+				if (files->Context().IsInterrupted()) {
+					throw InterruptException();
+				}
+				batches->push_back(make_shared_ptr<FetchBatch>(Coalesce(std::vector<ByteRange>{piece}, policy)));
+				files->Source().FetchNow(files->Context(), batches->back());
+				try {
+					batches->back()->Request(0);
+				} catch (...) {
+					// A fetch task's error comes back through ErrorData, an interrupt as a plain Exception of its type:
+					// asked of the context, it ends the sweep.
+					if (files->Context().IsInterrupted()) {
+						throw InterruptException();
+					}
+					break;	// a piece that failed: the walk reads it, and says why; the rest not fetched in vain
+				}
+			}
+		} else {
+			batches->push_back(make_shared_ptr<FetchBatch>(Coalesce(wanted_ranges, policy)));
+			files->Source().FetchNow(files->Context(), batches->back());
+		}
+		return token;
+	};
+	bool swept = false;
+	bool logged = false;
+	for (const IndexedPass *pass : targets) {
+		try {
+			swept = pass->search->Sweep(range_bytes, in_flight, fetch) || swept;
+		} catch (OrderBroken &) {
+			// Given up by the sweep: the searches meet the break where they read, and give the pass up there.
+		} catch (InterruptException &) {
+			throw;
+		} catch (FormatError &) {
+			pass->search->GiveUpSweep();  // the read that meets it names it, as a warm-up's
+		} catch (std::exception &e) {
+			ErrorData data(e);
+			const auto type = data.Type();
+			// An interrupt that came back through a fetch's or a walk's ErrorData is a plain Exception of its type: it
+			// ends the sweep, the pass not given up.
+			if (type == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			// Not tried again: a statement would read the pass to the failure every time. The reads that follow read
+			// what they need, and say what fails there (as a warm-up's errors are left). The first logged, a log that
+			// fails failing nothing (ReportWarmUpErrors' rule).
+			pass->search->GiveUpSweep();
+			if (!logged && type != ExceptionType::IO && type != ExceptionType::HTTP) {
+				logged = true;
+				try {
+					DUCKDB_LOG_WARNING(
+						context, "mssql backup: a sweep gave up (its reads are left to the reads that follow): %s",
+						data.RawMessage());
+				} catch (...) {
+				}
+			}
+		}
+	}
+	return swept;
+}
+
+bool SweepWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted) {
+	if (!WarmUpsPay()) {
+		return false;
+	}
+	// The statement's context through its files: none bound, nothing to sweep through (a gate that says yes without
+	// them, as a test's does).
+	const std::vector<const FileBinding *> bindings = BindFiles::Current();
+	if (bindings.empty() || !bindings.back()->files) {
+		return false;
+	}
+	return SweepSearchedPasses(bindings.back()->files->Context(), index, &wanted);
 }
 
 }  // namespace backup
