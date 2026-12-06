@@ -302,6 +302,8 @@ public:
 	//! The summary's memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and
 	//! held by the entry (ReleaseReservations).
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
+	//! Spec 090 D11: the tail's log map, built by Fuzzy's pass and kept with its summary (reserved with it).
+	const LogMap &TailMap(ClientContext &context) const;
 	//! Spec 088 task 7b: a clustered columnstore's metadata -- syscsrowgroups, syscscolsegments, syscsdictionaries
 	//! -- read at the first scan of one, through the statement's files, and kept for the entry's life (the files do
 	//! not change under it). Its memory is reserved with DuckDB before it is read, by a bound from the three tables'
@@ -370,6 +372,7 @@ private:
 	mutable std::condition_variable fuzzy_built_;
 	mutable bool fuzzy_building_ = false;
 	mutable std::unique_ptr<FuzzySummary> fuzzy_;
+	mutable std::unique_ptr<LogMap> log_map_;
 	//! Why the tail was not read, when it could not be (a FormatError's text): thrown again.
 	mutable std::string fuzzy_error_;
 	//! The summary's memory reserved with DuckDB, until ReleaseReservations (fuzzy_lock_).

@@ -210,6 +210,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_fuzzy.cpp
     src/backup/backup_hash.cpp
     src/backup/backup_log_tail.cpp
+    src/backup/backup_log_map.cpp
     src/backup/backup_open_pass.cpp
     src/backup/backup_opened.cpp
     src/backup/backup_page.cpp

@@ -761,6 +761,12 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 	return true;
 }
 
+const LogMap &OpenedBackup::TailMap(ClientContext &context) const {
+	Fuzzy(context);	 // builds it, or throws why the tail is not read
+	std::lock_guard<std::mutex> guard(fuzzy_lock_);
+	return *log_map_;
+}
+
 const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) const {
 	if (built) {
 		*built = false;
@@ -791,6 +797,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 		new ReservedBytes(BufferManager::GetBufferManager(context),
 						  "backup file \"" + headers_->Path(family.file) + "\": its log tail's summary"));
 	std::unique_ptr<FuzzySummary> summary;
+	std::unique_ptr<LogMap> map(new LogMap());
 	fuzzy_building_ = true;
 	guard.unlock();
 	try {
@@ -800,13 +807,15 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 			// The cursor's chunk first, then the summary as it grows (D17; review of #591: built on the heap
 			// before anything charged for it). A log backup's whole log is read here: Ctrl-C ends it.
 			memory->Hold(LOG_CURSOR_BYTES);
-			summary.reset(new FuzzySummary(SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn,
-															[&context, &memory](uint64_t bytes) {
-																if (context.IsInterrupted()) {
-																	throw InterruptException();
-																}
-																memory->Hold(LOG_CURSOR_BYTES + bytes);
-															})));
+			summary.reset(new FuzzySummary(SummarizeLogTail(
+				tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn,
+				[&context, &memory](uint64_t bytes) {
+					if (context.IsInterrupted()) {
+						throw InterruptException();
+					}
+					memory->Hold(LOG_CURSOR_BYTES + bytes);
+				},
+				map.get())));
 		} catch (FileChangedError &e) {
 			// A short read: the file changed under the statement, which may not hold for the next one. Not kept.
 			throw FileChangedError("backup file \"" + headers_->Path(family.file) +
@@ -820,7 +829,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 			guard.unlock();
 			throw FormatError(why);
 		}
-		memory->Hold(summary->MemoryBytes());  // the cursor gone
+		memory->Hold(summary->MemoryBytes() + map->MemoryBytes());	// the cursor gone
 	} catch (...) {
 		guard.lock();
 		fuzzy_building_ = false;
@@ -829,6 +838,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	}
 	guard.lock();
 	fuzzy_ = std::move(summary);
+	log_map_ = std::move(map);
 	fuzzy_memory_ = std::move(memory);
 	fuzzy_building_ = false;
 	fuzzy_built_.notify_all();
@@ -1348,7 +1358,7 @@ bool OpenedBackup::Reweigh() {
 		// Never held for a tail's read (Fuzzy reads outside it): a weigh does not wait for one.
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
 		if (fuzzy_) {
-			bytes += fuzzy_->MemoryBytes();
+			bytes += fuzzy_->MemoryBytes() + (log_map_ ? log_map_->MemoryBytes() : 0);
 		}
 	}
 	{
