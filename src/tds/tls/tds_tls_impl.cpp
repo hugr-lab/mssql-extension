@@ -288,6 +288,18 @@ static BIO_METHOD *GetCustomBioMethod() {
 // =============================================================================
 
 // Helper to format OpenSSL error
+// The name of the group the handshake's key exchange used, or nullptr when it used none (RSA key transport, a
+// resumed TLS 1.2 session). SSL_get0_group_name is OpenSSL 3.2's; the Kerberos test image and the Linux unit-test
+// lane compile this file against the distribution's OpenSSL, which may be 3.0 (roborev 2805).
+static const char *NegotiatedGroupName(SSL *ssl) {
+#if OPENSSL_VERSION_NUMBER >= 0x30200000L
+	return SSL_get0_group_name(ssl);
+#else
+	const long id = SSL_get_negotiated_group(ssl);
+	return id > 0 ? SSL_group_to_name(ssl, static_cast<int>(id)) : nullptr;
+#endif
+}
+
 static std::string FormatOpenSSLError() {
 	unsigned long err = ERR_get_error();
 	if (err == 0) {
@@ -630,8 +642,11 @@ bool TlsImpl::Handshake(int timeout_ms) {
 
 	const char *cipher = SSL_get_cipher(ctx_->ssl);
 	const char *version = SSL_get_version(ctx_->ssl);
-	MSSQL_TLS_DEBUG_LOG(1, "Handshake: SUCCESS - %s, %s, peer certificate %s", version ? version : "unknown",
-						cipher ? cipher : "unknown",
+	// The key exchange group is what decides whether the session's keys are safe from a recording decrypted
+	// later (spec 098): a hybrid post-quantum group (X25519MLKEM768) exists under TLS 1.3 only.
+	const char *group = NegotiatedGroupName(ctx_->ssl);
+	MSSQL_TLS_DEBUG_LOG(1, "Handshake: SUCCESS - %s, %s, key exchange %s, peer certificate %s",
+						version ? version : "unknown", cipher ? cipher : "unknown", group ? group : "unknown",
 						ctx_->verify_certificate ? "verified" : "not verified (TrustServerCertificate)");
 
 	return true;
@@ -864,6 +879,14 @@ std::string TlsImpl::GetTlsVersion() const {
 	}
 	const char *version = SSL_get_version(ctx_->ssl);
 	return version ? version : "";
+}
+
+std::string TlsImpl::GetKeyExchangeGroup() const {
+	if (!ctx_->handshake_complete || !ctx_->ssl) {
+		return "";
+	}
+	const char *group = NegotiatedGroupName(ctx_->ssl);
+	return group ? group : "";
 }
 
 }  // namespace tds

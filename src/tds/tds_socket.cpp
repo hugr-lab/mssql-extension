@@ -772,8 +772,9 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 	// (the TLS layer is now established, further TDS packets go through it)
 	tls_context_->ClearBioCallbacks();
 
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: SUCCESS - cipher=%s, version=%s", tls_context_->GetCipherSuite().c_str(),
-						   tls_context_->GetTlsVersion().c_str());
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: SUCCESS - cipher=%s, version=%s, key_exchange=%s",
+						   tls_context_->GetCipherSuite().c_str(), tls_context_->GetTlsVersion().c_str(),
+						   tls_context_->GetKeyExchangeGroup().c_str());
 	return true;
 }
 
@@ -793,6 +794,13 @@ std::string TdsSocket::GetTlsVersion() const {
 		return "";
 	}
 	return tls_context_->GetTlsVersion();
+}
+
+std::string TdsSocket::GetTlsKeyExchangeGroup() const {
+	if (!tls_context_) {
+		return "";
+	}
+	return tls_context_->GetKeyExchangeGroup();
 }
 
 bool TdsSocket::SendTls(const uint8_t *data, size_t length) {
