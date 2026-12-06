@@ -410,6 +410,78 @@ void LogTailReader::ForEach(const std::function<void(const LogRecord &)> &visit)
 	}
 }
 
+// ------------------------------------------------------------------ LogBlockCache (spec 090 D11 step 1.4)
+struct LogBlockCache::Block {
+	std::vector<uint8_t> bytes;
+	//! Its records in slot order, their bytes pointing into `bytes`.
+	std::vector<LogRecord> records;
+
+	uint64_t MemoryBytes() const {
+		return sizeof(*this) + bytes.capacity() + records.capacity() * sizeof(LogRecord) + 64;
+	}
+};
+
+LogBlockCache::LogBlockCache(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, uint64_t capacity)
+	: stream_(stream), runs_(runs), header_bytes_(header_bytes), capacity_(capacity) {}
+
+uint64_t LogBlockCache::Reads() const {
+	std::lock_guard<std::mutex> guard(lock_);
+	return reads_;
+}
+
+void LogBlockCache::RecordAt(const Lsn &lsn, LogRecord &out, std::shared_ptr<const void> &hold) const {
+	const uint64_t key = (static_cast<uint64_t>(lsn.vlf) << 32) | lsn.block;
+	std::shared_ptr<const Block> block;
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		auto it = at_.find(key);
+		if (it != at_.end()) {
+			order_.splice(order_.begin(), order_, it->second);
+			block = it->second->second;
+		}
+	}
+	if (!block) {
+		auto made = std::make_shared<Block>();
+		if (!ReadLogBlockAt(stream_, runs_, header_bytes_, lsn.vlf, lsn.block, made->bytes)) {
+			throw FormatError("backup file \"" + stream_.Name() + "\": no log block of the tail holds LSN " +
+							  lsn.ToDecimal());
+		}
+		auto &records = made->records;
+		ParseLogBlock(made->bytes.data(), made->bytes.size(), header_bytes_,
+					  "backup file \"" + stream_.Name() + "\", the log block of LSN " + lsn.ToDecimal(),
+					  [&records](const LogRecord &r) { records.push_back(r); });
+		std::sort(records.begin(), records.end(),
+				  [](const LogRecord &a, const LogRecord &b) { return a.lsn.slot < b.lsn.slot; });
+		records.shrink_to_fit();
+		block = made;
+		std::lock_guard<std::mutex> guard(lock_);
+		reads_++;
+		auto it = at_.find(key);
+		if (it != at_.end()) {
+			block = it->second->second;	 // another task read it meanwhile: its copy kept
+			order_.splice(order_.begin(), order_, it->second);
+		} else {
+			order_.emplace_front(key, block);
+			at_[key] = order_.begin();
+			bytes_ += block->MemoryBytes();
+			while (bytes_ > capacity_ && order_.size() > 1) {
+				bytes_ -= order_.back().second->MemoryBytes();
+				at_.erase(order_.back().first);
+				order_.pop_back();
+			}
+		}
+	}
+	const auto &records = block->records;
+	auto r = std::lower_bound(records.begin(), records.end(), lsn.slot,
+							  [](const LogRecord &x, uint16_t slot) { return x.lsn.slot < slot; });
+	if (r == records.end() || r->lsn.slot != lsn.slot) {
+		throw FormatError("backup file \"" + stream_.Name() + "\": the log block of LSN " + lsn.ToDecimal() +
+						  " has no record at its slot");
+	}
+	out = *r;
+	hold = block;
+}
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

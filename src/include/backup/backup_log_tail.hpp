@@ -18,7 +18,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <list>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -156,6 +160,37 @@ bool ReadLogBlockAt(const RandomAccess &stream, const LogRuns &runs, size_t head
 //! no run holds its block or the block has no record at its slot.
 bool ReadLogRecordAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, const Lsn &lsn,
 					 std::vector<uint8_t> &block, LogRecord &out);
+
+//! Spec 090 D11 step 1.4: a tail's log blocks read again by position (ReadLogBlockAt) and kept decoded -- their sector
+//! parity restored, their records parsed -- up to `capacity` bytes, the least recently used dropped past it: what a
+//! scan making recovered pages again reads each page's records through. For concurrent use (a scan's tasks share one):
+//! a block is read outside the lock, so two tasks missing the same block both read it, and the second's is dropped.
+class LogBlockCache {
+public:
+	LogBlockCache(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, uint64_t capacity);
+	//! The record at `lsn` into `out`, its bytes valid while `hold` is kept. A FormatError when no run holds its block,
+	//! or its block has no record at its slot.
+	void RecordAt(const Lsn &lsn, LogRecord &out, std::shared_ptr<const void> &hold) const;
+	uint64_t Capacity() const {
+		return capacity_;
+	}
+	//! The blocks read from the stream so far (each miss): a test's, a counter's.
+	uint64_t Reads() const;
+
+	struct Block;
+
+private:
+	const RandomAccess &stream_;
+	const LogRuns &runs_;
+	const size_t header_bytes_;
+	const uint64_t capacity_;
+	mutable std::mutex lock_;
+	//! Most recently used first; each entry its key ((vlf << 32) | block id) and its block.
+	mutable std::list<std::pair<uint64_t, std::shared_ptr<const Block>>> order_;
+	mutable std::unordered_map<uint64_t, std::list<std::pair<uint64_t, std::shared_ptr<const Block>>>::iterator> at_;
+	mutable uint64_t bytes_ = 0;
+	mutable uint64_t reads_ = 0;
+};
 
 //! What a cursor holds while it reads: the chunk it reads the stream by (4 MiB, a block never cut across
 //! two) and one block beside it, for the memory its caller reserves (D17).

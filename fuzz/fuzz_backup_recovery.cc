@@ -89,7 +89,8 @@ struct Built {
 	LogRecord record;
 };
 
-static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const RecoveryPlan &plan) {
+static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const RecoveryPlan &plan,
+							  bool recipes = false) {
 	size_t i = 0;
 	const LogRecordSource next = [&](LogRecord &r) {
 		if (i == tail.size()) {
@@ -116,7 +117,43 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(1000000);
-	return RecoverRecords(next, fetch, bounds, plan, grow);
+	RecoveryContext ctx;
+	ctx.recipes = recipes;
+	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
+	if (recipes) {
+		// Spec 090 D11 step 1.4's property: a page made again from its recipe -- the copy, the records read again by
+		// LSN (record i at block i + 1), as `next` gave them -- is the page recovery rendered, byte for byte.
+		const RecordAtLsn record_at = [&tail](const Lsn &lsn, LogRecord &r, std::shared_ptr<const void> &) {
+			if (lsn.vlf != 1 || lsn.slot != 1 || lsn.block == 0 || lsn.block > tail.size()) {
+				throw FormatError("no record at " + lsn.ToDecimal());
+			}
+			Built &b = tail[lsn.block - 1];
+			r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
+		};
+		if (state.recipes.size() != state.pages.size()) {
+			abort();
+		}
+		for (const auto &p : state.pages) {
+			std::vector<uint8_t> rendered, replayed;
+			const bool fits = p.second.Render(rendered);
+			auto recipe = state.recipes.find(p.first);
+			if (recipe == state.recipes.end()) {
+				abort();
+			}
+			try {
+				ReplayPage(recipe->second, fetch, record_at, plan.units, replayed);
+			} catch (FormatError &) {
+				abort();  // recovery kept the page: making it again cannot fail
+			}
+			if (!fits || replayed != rendered) {
+				abort();
+			}
+		}
+	}
+	return state;
 }
 
 static bool SameRows(std::vector<std::string> a, std::vector<std::string> b) {
@@ -301,7 +338,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			tail.push_back(std::move(b));
 		}
 		try {
-			RecoveredState state = Recover(tail, copy, plan);
+			RecoveredState state = Recover(tail, copy, plan, !plan.allocation);
 			std::vector<uint8_t> rendered;
 			for (const auto &pg : state.pages) {
 				g_sink += pg.second.Render(rendered) ? rendered.size() : 1;
