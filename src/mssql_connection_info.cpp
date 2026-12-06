@@ -165,10 +165,16 @@ static void SecretString(const KeyValueSecret &secret, const char *key, string &
 	}
 }
 
-//! Encrypt's value (spec 098 D1), shared by the connection string, the URI and the secret's `encrypt`.
-//! "no" / "false" / "0": off. "strict": TDS 8.0. "optional" is refused: the Microsoft drivers' Optional
-//! still encrypts the login, this extension's `false` sends no TLS at all, and a spelling that promised
-//! theirs would mislead. Any other word keeps the session encrypted under TDS 7.4, the safe side, as before.
+//! Encrypt's value (spec 098 D1), shared by the connection string, the URI (`encrypt`, `ssl`, `use_ssl`) and
+//! the secret's `encrypt`. "true" / "yes" / "1" / "mandatory": TDS 7.4 with TLS. "false" / "no" / "0": off.
+//! "strict": TDS 8.0. "optional" is refused by name: the Microsoft drivers' Optional still encrypts the
+//! login, this extension's `false` sends no TLS at all, and a spelling that promised theirs would mislead.
+//! EVERY OTHER WORD IS REFUSED, an empty value too (it used to be read as mandatory, "the safe side",
+//! which it was while the only other value was off: with strict, `Encrypt=Strct` connected TDS 7.4 without
+//! a word, and `Encrypt=off` meant encrypted). `on` / `off` are not taken as aliases: reading `off` as Off
+//! would stop encrypting strings that encrypt today. The message does not quote the value: with the ';'
+//! after it missing, what follows -- a Password, say -- is part of it (as TrustServerCertificate's).
+//! `out` is written only when the word is taken.
 string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out) {
 	auto value = StringUtil::Lower(raw);
 	StringUtil::Trim(value);
@@ -181,8 +187,12 @@ string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out) {
 		out = tds::EncryptMode::Off;
 	} else if (value == "strict") {
 		out = tds::EncryptMode::Strict;
-	} else {
+	} else if (value == "yes" || value == "true" || value == "1" || value == "mandatory") {
 		out = tds::EncryptMode::Mandatory;
+	} else {
+		return "Encrypt must be true, false or strict (also yes / no, 1 / 0, mandatory). Any other value is "
+			   "refused: it used to be read as true, so a misspelled 'strict' connected without TDS 8.0 and "
+			   "'off' left the session encrypted.";
 	}
 	return "";
 }

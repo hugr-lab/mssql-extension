@@ -160,15 +160,14 @@ Out of scope:
 | `true` / `yes` / `mandatory` | TDS 7.4, TLS inside PRELOGIN packets. The default. | `use_encrypt = true` |
 | `strict` | TDS 8.0. | refused |
 
-**Any other word is `mandatory`** (as built, `MSSQLParseEncryptMode`; `optional` alone is refused by name).
-That is the rule from before this spec, when the only alternative to encrypted was not encrypted and an
-unknown word fell on the safe side (`test_connection_string.cpp`: "Encrypt keeps its reading"; the
-CHANGELOG's entry on `TrustServerCertificate`'s words says "`Encrypt` is unchanged"). With a third,
-stronger value it has a cost: `Encrypt=Strct` attaches over TDS 7.4 / TLS 1.2 with no error, seen only in
-`mssql_pool_stats`, against a Force Strict server, or beside `TlsKeyExchange=pq`. Refusing every word but
-the drivers' (`true` / `yes` / `1` / `mandatory`, `false` / `no` / `0`, `strict`) would close it and is what
-`TrustServerCertificate` does; it would also refuse strings that attach today (`Encrypt=on`, and
-`Encrypt=off`, which today means ENCRYPTED). Not changed here: § Open questions, 7 (review 2846-2).
+**Any other word is refused** (PR 5; open question 7, answered in the review of #734): an empty value, `on`, `off`
+and every misspelling, in the connection string, the URI (`encrypt`, `ssl`, `use_ssl`) and the secret's
+`encrypt`, when the options are parsed. Accepted: `true` / `yes` / `1` / `mandatory`, `false` / `no` / `0`,
+`strict` (`optional` keeps its own refusal). Through PR 4 an unknown word was `mandatory`, the rule from
+before this spec, when the only alternative to encrypted was not encrypted and an unknown word fell on the
+safe side. With a third, stronger value that had a cost: `Encrypt=Strct` attached over TDS 7.4 / TLS 1.2
+with no error (review 2846-2). `on` / `off` are not aliases: `off` read as Off would stop encrypting
+strings that encrypt today. The message names the accepted words and does not quote the value.
 
 The drivers' third spelling, `optional`, is **not** accepted. Their `Optional` sends `ENCRYPT_OFF`: the
 login is still encrypted, and the session too when the server requires it. The extension's `false` is not
@@ -415,7 +414,8 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 | 2 | **Done.** D5: the `mssql_pool_stats` columns `tls_version`, `tls_cipher`, `tls_key_exchange`, the pool's most recent successful login's (Acquire's creation and Prewarm alike), NULL under `Encrypt=false` and before a first login. `pool_stats_tls.test` runs on both lanes; `pool_stats_tls_off.test` (Encrypt=false) is the strict lane's fourth exclusion. Measured on 2022, TDS 7.4: `TLSv1.2`, `ECDHE-RSA-AES128-GCM-SHA256`, `x25519`. |
 | 3 | **Done** (§ PR 3 as built). D6: `TlsKeyExchange`, alone, because it is the security-sensitive part. Its in-process rows: a TLS 1.3 server without the groups; a TLS 1.2 server offering only RSA key transport or DHE suites. D7's section on it. |
 | 4 | **Done** (§ PR 4 as built). `ServerCertificate`. |
-| 5 | E4 and whatever Azure's gateway needs. Not started. |
+| 5 | **Done.** An unrecognised `Encrypt` word is refused (§ D1; open question 7). Breaking. |
+| 6 | E4 and whatever Azure's gateway needs. Not started. |
 
 **Remaining** (nothing below is built or measured; "blocks" = the spec is not closed without it):
 
@@ -424,12 +424,11 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 | R1-a | A strict login through a routing hop: the in-process routing test (`test_login_routing_hops.cpp`) with the second hop's first byte a TLS record and its certificate checked against the routed host | yes, or R1 narrowed |
 | R1-b | One strict FEDAUTH login (Azure lane) | yes, or R1 narrowed; needs the Azure lane's credentials, with E4 |
 | R1-c | One strict Kerberos login on `test/kerberos`, if its server takes strict (it needs a certificate configured) | yes, or R1 narrowed |
-| E4 | Azure SQL Database and Fabric under TDS 7.4 and strict, across the redirect; settles the ALPN rule (§ D2) | yes for R1-b; PR 5 |
+| E4 | Azure SQL Database and Fabric under TDS 7.4 and strict, across the redirect; settles the ALPN rule (§ D2) | yes for R1-b; PR 6 |
 | E3, Windows half | Windows Server 2025 with Schannel's ML-KEM groups | no: the Linux half shows the mechanism |
 | Acceptance 1's 2022-on-Windows run | one manual strict ATTACH, recorded under `measured/` | yes (acceptance 1 names it) |
 | E6 | The cost of a strict login and of the hybrid group | no: it informs open question 1 only |
 | R5 | The Azure AD token requests measured and documented: E5 is measured (§ D8); the website's post-quantum section says what `pq` does not cover | done with this revision |
-| Open question 7 | An unrecognised `Encrypt` word | owner |
 
 ### PR 1 as built
 
@@ -628,11 +627,10 @@ unbuilt.
    *Built: refused at parse (PR 3).*
 6. D1: should `Encrypt=false` move to the drivers' `Optional` (login encrypted, `ENCRYPT_OFF`)? Not part of
    this spec either way.
-7. D1: refuse an unrecognised `Encrypt` word, as `TrustServerCertificate`'s are refused? Today any word but
-   `false` / `no` / `0` / `strict` / `optional` is `mandatory`, so a misspelled `strict` connects TDS 7.4
-   silently (review 2846-2). Refusing closes that and breaks strings that attach today (`Encrypt=on`;
-   `Encrypt=off`, which today is encrypted). Recommended: refuse, in a PR of its own with a CHANGELOG
-   "Breaking" line, before the first release that carries `Encrypt=Strict`.
+7. D1: refuse an unrecognised `Encrypt` word, as `TrustServerCertificate`'s are refused? **Answered
+   (VGSML, review of #734, 2026-12-06): refuse**, `on` / `off` included and not as aliases, the URI's `ssl`
+   / `use_ssl` and the secret's `encrypt` alike, with a Breaking line in the CHANGELOG, before the release
+   that carries Strict. *Built: PR 5.*
 
 ## Review record
 
