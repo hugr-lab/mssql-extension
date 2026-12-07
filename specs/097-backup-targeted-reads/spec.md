@@ -1429,7 +1429,49 @@ after another.
   - one value of `min_bytes` or more, or none: nothing at all;
   - a value whose map fails is left to its walk, nothing thrown.
 
-**Left (task 10).** Where a compressed columnstore's time goes: its segments read ahead gained nothing.
+**A compressed columnstore: where its time goes** (2026-12-07, measured, nothing kept). One column of the 8.4 MB
+segments under MS_XPRESS at 100 ms is 9-10 rounds of 2-3 GETs, in main and in step 2 alike, against 4 for the plain
+file.
+- The leaves are not the cost. A segment's 132 extents are read ahead in one round (about 230 ms); for half of the
+  segments they are already cached.
+- The rounds are the search's. Locating the root and internal pages of a tree in a new part of the file took 4-6 probes
+  one after another; one run of a single extent took 916 ms.
+  - Traced for one extent: an interpolated probe fell 100 extents short, a bisection, an interpolated probe 13 short, a
+    bisection, then 2 short.
+  - The interpolation takes the groups between two samples as stored alike, and other tables' groups there compress
+    otherwise.
+  - The bisection after a probe that left more than half of the interval spends a round to learn little.
+  - Two threads (a walk and a read ahead) also searched one extent at once.
+- Tried, measured, not kept (patches in the session's scratchpad):
+  - Probes aimed by the GAM's count of allocated extents, not their numbers (`AllocationMap::AllocatedBetween`, a
+    ranker on a full's pass 1): no change, as there were no free extents between the samples.
+  - The next probe aimed by the bytes an extent took between the bound below and the group a probe found short of the
+    extent, not a bisection: the cold searches traced fell from 829 steps to 139.
+  - A secant through the last two groups found, on either side.
+
+  Open + scan at 100 ms, 5 runs interleaved (main / local step / secant):
+
+  | | main | local step | secant |
+  |---|---|---|---|
+  | CCI of 10M rows | 3.33 s | 3.33 s | 2.93 s |
+  | 8.4 MB segments | 3.85 s | 3.65 s | 3.60 s |
+  | t1m, MS_XPRESS | 1.35 s | 1.34 s | 1.54 s |
+  | t1m, ZSTD | 1.58 s | 1.57 s | 1.56 s |
+
+  The synthetic search tests: a cold lookup where two halves are stored otherwise in at most 13 / 10 reads (150 / 135
+  in all), geometric extent numbers in 15 / 17. Gains of up to 12 % here and a 14 % loss there, in the core every
+  compressed read goes through: not kept.
+- So a compressed columnstore at a cloud's latency is bound by its search's rounds. Fewer of them needs the search to
+  know more before it probes (a block map kept across statements, *Later*), not a better aim.
+
+**Task 10's item 2, the open's small reads sized by the reader: deferred** (owner, 2026-12-07, after this analysis).
+- DuckDB sizes a cached read by the handle (`FileOpenFlags`'s `RequestSizing`), so the open's small reads would need a
+  second handle a file. A remote file's second handle is another HEAD, a round more at every open.
+- Exact reads also lose the 2 MiB block's neighbours that the open's next reads find in the cache today:
+  - task 6 measured `external_file_cache_request_sizing = 'EXACT'` making an open twice as slow at 20 and 100 ms;
+  - on R2 from here it took 4-6 s off a plain or stored open, but a compressed `t1m` scan read 2.25 -> 3.15 s.
+- It pays where bandwidth bounds the link and costs where latency does. DuckDB keeps an estimate of both
+  (`CachingFileHandle::TryGetNetworkThroughput`), which an adaptive version would need, ready at the open. Not built.
 
 ## Testing and acceptance
 
