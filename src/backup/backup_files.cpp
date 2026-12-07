@@ -3,6 +3,8 @@
 #include "backup/backup_pass_search.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <deque>
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
@@ -10,6 +12,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache.hpp"
@@ -249,6 +252,154 @@ void BoundFile::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
 	Files(file).Access(file).ReadAt(offset, dest, count);
 }
 
+//! A remote file's cache block (DuckDB's external_file_cache_remote_max_block_size): the pieces a sweep's waves are
+//! fetched in, each then held as the cache block itself.
+static uint64_t CacheBlockBytes(ClientContext &context) {
+	Value value;
+	if (context.TryGetCurrentSetting("external_file_cache_remote_max_block_size", value) && !value.IsNull() &&
+		value.GetValue<uint64_t>() > 0) {
+		return value.GetValue<uint64_t>();
+	}
+	return 2ULL << 20;
+}
+
+bool ReadsAheadLocally() {
+	static const bool local_too = []() {
+		const char *env = std::getenv("MSSQL_TEST_BACKUP_READ_AHEAD");
+		return env && std::string(env) == "1";
+	}();
+	return local_too;
+}
+
+namespace {
+
+//! A fetch task of a batch (ByteSource::FetchTasks), run by a TaskExecutor: it records its failure in the batch,
+//! throwing nothing.
+class FetchStep : public BaseExecutorTask {
+public:
+	FetchStep(TaskExecutor &executor, unique_ptr<AsyncTask> task)
+		: BaseExecutorTask(executor), task_(std::move(task)) {}
+	void ExecuteTask() override {
+		task_->Execute();
+	}
+	string TaskType() const override {
+		return "MSSQLBackupReadInOrder";
+	}
+
+private:
+	unique_ptr<AsyncTask> task_;
+};
+
+//! Spec 097 task 5: BoundFile::ReadInOrder's waves.
+class FileReadAhead : public InOrderReads {
+public:
+	FileReadAhead(const BoundFile &file, ClientContext &context, uint64_t from, uint64_t to, uint64_t piece,
+				  uint64_t wave)
+		: file_(file), context_(context), to_(to), piece_(piece), wave_(wave), next_(from / piece * piece) {}
+
+	void Before(uint64_t offset, uint64_t count) override {
+		if (context_.IsInterrupted()) {
+			throw InterruptException();
+		}
+		// A wave the reads have passed is let go: its pieces stay in the cache, no longer held.
+		while (!waves_.empty() && waves_.front().end <= offset) {
+			waves_.pop_front();
+		}
+		if (next_ < offset) {
+			next_ = offset / piece_ * piece_;  // the reads moved past what was read ahead: on from them
+		}
+		// The waves the read touches (more than two only where a read is longer than a wave: a small memory_limit),
+		// and one more past them, fetched while the read is parsed. The read waits for no wave: DuckDB's cache makes a
+		// read of a block being fetched wait for that fetch (CacheBlockState::LOADING), and fetches one not started
+		// itself, which the wave's task then finds loaded -- so it waits for its own pieces only, each fetched once.
+		const uint64_t end = offset + count;
+		while (next_ < to_ && (next_ < end || waves_.size() < 2)) {
+			Schedule();
+		}
+	}
+
+private:
+	struct Wave {
+		uint64_t begin = 0;
+		uint64_t end = 0;
+		//! Its pieces, held while the wave is; after the executor, which goes first (its tasks hold it too).
+		shared_ptr<FetchBatch> batch;
+		//! Going, it cancels the fetches not started and waits for the others.
+		unique_ptr<TaskExecutor> executor;
+	};
+
+	void Schedule() {
+		Wave w;
+		w.begin = next_;
+		w.end = std::min(to_, next_ + wave_);
+		size_t number = 0;
+		const auto &files = file_.Files(number);
+		// In pieces of one cache block, at its offsets: each held as the cache's block, not copied.
+		std::vector<ByteRange> pieces;
+		for (uint64_t at = w.begin; at < w.end;) {
+			const uint64_t piece_end = std::min(w.end, (at / piece_ + 1) * piece_);
+			ByteRange b;
+			b.family = static_cast<uint32_t>(number);
+			b.offset = at;
+			b.length = piece_end - at;
+			pieces.push_back(b);
+			at = piece_end;
+		}
+		CoalescePolicy policy;
+		policy.max_gap = 0;
+		policy.max_length = piece_;
+		w.batch = make_shared_ptr<FetchBatch>(Coalesce(pieces, policy));
+		w.executor = make_uniq<TaskExecutor>(context_, TaskSchedulerType::ASYNC);
+		vector<unique_ptr<BaseExecutorTask>> steps;
+		for (auto &task : files.Source().FetchTasks(w.batch)) {
+			steps.push_back(make_uniq<FetchStep>(*w.executor, std::move(task)));
+		}
+		w.executor->ScheduleTasks(std::move(steps));
+		next_ = w.end;
+		waves_.push_back(std::move(w));
+	}
+
+	const BoundFile &file_;
+	ClientContext &context_;
+	const uint64_t to_;
+	const uint64_t piece_;
+	const uint64_t wave_;
+	uint64_t next_;
+	std::deque<Wave> waves_;
+};
+
+}  // namespace
+
+std::unique_ptr<InOrderReads> BoundFile::ReadInOrder(uint64_t from, uint64_t to) const {
+	size_t number = 0;
+	const auto &files = Files(number);
+	ClientContext &context = files.Context();
+	if (IsSerialSideBySide()) {
+		return nullptr;
+	}
+	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	if (threads <= 1 || !(files.Source().IsRemote(number) || ReadsAheadLocally()) ||
+		!files.Source().KeepsReads(context, number)) {
+		return nullptr;
+	}
+	to = std::min<uint64_t>(to, files.Source().FileSize(number));
+	if (from >= to) {
+		return nullptr;
+	}
+	// The cache's own block for a remote file: a piece across two would be copied, and the blocks let go. A local
+	// one (the test lane only) is not cached: its pieces are copies, as large as a remote file's.
+	uint64_t piece = files.Source().IsRemote(number)
+						 ? ExternalFileCache::Get(context).GetCacheMaxBlockSize(files.Source().Path(number))
+						 : CacheBlockBytes(context);
+	piece = piece ? piece : (2ULL << 20);
+	// Up to 16 ranges of 8 MiB a wave (the sweep's), two waves at most an eighth of memory_limit together.
+	const uint64_t in_flight = std::min<uint64_t>(16, threads * 2);
+	uint64_t wave = std::min<uint64_t>(in_flight * PassScanOptions().range_bytes,
+									   BufferManager::GetBufferManager(context).GetMaxMemory() / 16);
+	wave = std::max<uint64_t>(piece, wave / piece * piece);
+	return std::unique_ptr<InOrderReads>(new FileReadAhead(*this, context, from, to, piece, wave));
+}
+
 PassMapper BoundPassMapper(const PassScanOptions &options) {
 	return [options](const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number) {
 		auto bound = dynamic_cast<const BoundFile *>(&stream);
@@ -266,17 +417,6 @@ PassMapper BoundPassMapper(const PassScanOptions &options) {
 static const StatementFiles *StatementFilesOf(const RandomAccess &file, size_t &number) {
 	auto bound = dynamic_cast<const BoundFile *>(&file);
 	return bound ? &bound->Files(number) : nullptr;
-}
-
-//! A remote file's cache block (DuckDB's external_file_cache_remote_max_block_size): the pieces a sweep's waves are
-//! fetched in, each then held as the cache block itself.
-static uint64_t CacheBlockBytes(ClientContext &context) {
-	Value value;
-	if (context.TryGetCurrentSetting("external_file_cache_remote_max_block_size", value) && !value.IsNull() &&
-		value.GetValue<uint64_t>() > 0) {
-		return value.GetValue<uint64_t>();
-	}
-	return 2ULL << 20;
 }
 
 bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const std::vector<ExtentId> *wanted) {
@@ -479,7 +619,19 @@ bool SweepWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted)
 	if (bindings.empty() || !bindings.back()->files) {
 		return false;
 	}
-	return SweepSearchedPasses(bindings.back()->files->Context(), index, &wanted);
+	try {
+		return SweepSearchedPasses(bindings.back()->files->Context(), index, &wanted);
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &e) {
+		// PassSweeper's contract, which WarmUnits -- DuckDB-free, it cannot name an interrupt -- takes on its word:
+		// nothing escapes but an interrupt (the review of #736). A debug build says where it does not hold.
+#ifdef DEBUG
+		throw InternalException("backup: the sweeper raised what is no interrupt: %s", e.what());
+#else
+		throw;
+#endif
+	}
 }
 
 }  // namespace backup

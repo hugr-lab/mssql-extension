@@ -647,6 +647,12 @@ reads the whole log before its first row; one that does not (and does not `SELEC
 start, and `contents` is decoded only when selected.
 The oracle lane compares every record with `fn_dump_dblog` over the same files on SQL Server 2017-2025.
 
+Over object storage the log is read ahead of its parsing: two waves of up to 128 MiB each (a sixteenth of
+`memory_limit` at most), the next fetched while this one is parsed and held in DuckDB's external file cache until
+the reads pass it, whatever the log's length. It needs a remote file whose reads that cache keeps (on by default);
+with the cache off, DuckDB's `threads` at 1, or a scan's `max_threads := 1`, the log is read one chunk at a time. Measured on a 531 MB log
+backup behind 100 ms each way: its transactions listed in 4.8 s, 31.6 s before.
+
 ## A differential over its full
 
 A differential backup holds only the pages that changed since its full backup, so it is read over

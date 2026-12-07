@@ -16,7 +16,11 @@
 // - WarmSystemTables reads nothing where the gate says no, and none of its errors escapes: the first that is no
 //   format error, I/O or interrupt is logged (RunWarmUp -> ReportWarmUpErrors -> LogWarmUpError);
 // - a plan's deserialized open reads one range at a time under max_threads := 1;
-// - LogWarmUpError logs what is neither I/O nor an interrupt.
+// - LogWarmUpError logs what is neither I/O nor an interrupt;
+// - a file read in order (spec 097 task 5, a log tail) is read ahead in two waves: each piece fetched once, side by
+//   side, never more than two waves past the reads, nothing left running when it goes early; not where nothing keeps
+//   the reads, under max_threads 1 or DuckDB's threads 1, nor for a local file; a log backup's records and
+//   transactions read remotely as the local file's.
 
 #include <unistd.h>
 #include <algorithm>
@@ -894,6 +898,124 @@ int main() {
 				  std::to_string(logged) + " logged)");
 		Check(after_io == 1 && third == 0, "a warm-up's errors: the first that is not I/O logged, and only it");
 		Run(con, "SET enable_logging = false");
+	}
+
+	// Spec 097 task 5: a file read in order (a log tail) read ahead in two waves, held in DuckDB's external file cache.
+	{
+		const std::string name = "bulk_logged/bl_log_bulk.trn";	 // 1.29 MB: 20 pieces of 64 KiB
+		const std::string trn = TAGGED + DIR + name;
+		const uint64_t piece = 64 << 10;
+		const uint64_t wave = (8ull << 20) / 16;  // memory_limit's sixteenth: 8 pieces, three waves over the file
+		Run(con, "SET external_file_cache_remote_max_block_size = 65536");
+		Run(con, "SET memory_limit = '8MiB'");
+		std::ifstream in(DIR + name, std::ios::binary);
+		const std::vector<char> local((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		// A file of the statement's, bound to this thread as an opened backup's are.
+		struct Bound {
+			StatementFiles files;
+			FileBinding binding;
+			std::unique_ptr<BoundFile> file;
+			std::unique_ptr<BindFiles> bind;
+			Bound(ClientContext &context, const std::string &path) : files(context, ByteSource::Open(context, {path})) {
+				binding.backup = 97;
+				binding.files = &files;
+				binding.file_of = {0};
+				file.reset(new BoundFile(97, 0, path, files.Source().FileSize(0), nullptr));
+				bind.reset(new BindFiles(binding));
+			}
+		};
+		{
+			Bound bound(context, trn);
+			const uint64_t size = bound.files.Source().FileSize(0);
+			state.Reset();
+			state.delay_ms = 5;
+			auto ahead = bound.file->ReadInOrder(0, size);
+			bool same = local.size() == size, bounded = true;
+			std::vector<char> buffer(piece);
+			for (uint64_t at = 0; ahead && at < size; at += piece) {
+				const size_t n = static_cast<size_t>(std::min<uint64_t>(piece, size - at));
+				ahead->Before(at, n);
+				bounded = bounded && static_cast<uint64_t>(state.reads.load()) * piece <= at + n + 2 * wave + piece;
+				bound.file->ReadAt(at, reinterpret_cast<uint8_t *>(buffer.data()), n);
+				same = same && std::memcmp(buffer.data(), local.data() + at, n) == 0;
+			}
+			ahead.reset();
+			const int64_t pieces = static_cast<int64_t>((size + piece - 1) / piece);
+			Check(same && state.reads == pieces,
+				  "read in order: each piece fetched once, the reads served from the cache (" +
+					  std::to_string(state.reads.load()) + " fetches, " + std::to_string(pieces) + " pieces)");
+			Check(bounded, "never more than two waves fetched past the reads");
+			Check(state.most > 1, "a wave's pieces fetched side by side (" + std::to_string(state.most.load()) + ")");
+		}
+		{
+			// Gone before the reads end: the fetches not started are cancelled, the others waited for.
+			Bound bound(context, TAGGED + "./" + DIR + name);
+			state.Reset();
+			state.delay_ms = 30;
+			auto ahead = bound.file->ReadInOrder(0, bound.files.Source().FileSize(0));
+			ahead->Before(0, piece);
+			ahead.reset();
+			const int64_t after = state.reads;
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			Check(state.in_flight == 0 && state.reads == after,
+				  "gone early: nothing left running, nothing fetched after (" + std::to_string(after) +
+					  " of 20 fetched)");
+			state.delay_ms = 0;
+		}
+		auto ahead_of = [&](const std::string &path) {
+			Bound bound(context, path);
+			return bound.file->ReadInOrder(0, bound.files.Source().FileSize(0)) != nullptr;
+		};
+		Check(ahead_of(trn), "a remote file whose reads the cache keeps: read ahead");
+		Check(!ahead_of(UNTAGGED + DIR + name),
+			  "a remote file nothing keeps: not read ahead (each range fetched twice)");
+		if (!ReadsAheadLocally()) {
+			Check(!ahead_of(DIR + name), "a local file: not read ahead");
+		}
+		{
+			SerialSideBySide serial(true);
+			Check(!ahead_of(trn), "under max_threads 1 (SerialSideBySide): not read ahead");
+		}
+		Run(con, "SET threads = 1");
+		Check(!ahead_of(trn), "DuckDB's threads 1: not read ahead");
+		Run(con, "SET threads = 4");
+		Run(con, "SET enable_external_file_cache = false");
+		Check(!ahead_of(trn), "the external file cache off: not read ahead");
+		Run(con, "SET enable_external_file_cache = true");
+		Run(con, "RESET memory_limit");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
+		// End to end: the log's records and transactions through the fake remote file system, as the local file's
+		// (hashed here: the test's DuckDB has no core functions).
+		auto rows_of = [&](const std::string &sql) {
+			auto result = con.Query(sql);
+			if (result->HasError()) {
+				return "error " + result->GetError();
+			}
+			uint64_t rows = 0;
+			uint64_t sum = 0;
+			while (auto chunk = result->Fetch()) {
+				for (idx_t r = 0; r < chunk->size(); r++) {
+					rows++;
+					std::string row;
+					for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+						row += chunk->GetValue(c, r).ToString() + '\x1f';
+					}
+					sum += std::hash<std::string>()(row);
+				}
+			}
+			return std::to_string(rows) + "/" + std::to_string(sum);
+		};
+		bool equal = true;
+		for (const std::string &n : {std::string("log.trn"), name}) {
+			for (const std::string &f :
+				 {std::string("SELECT lsn, operation, context FROM mssql_backup_transaction_records"),
+				  std::string("SELECT transaction_id, status, begin_lsn FROM mssql_backup_transactions")}) {
+				const std::string remote_rows = rows_of(f + "('" + TAGGED + "././" + DIR + n + "')");
+				equal = equal && remote_rows.find('/') != std::string::npos && remote_rows.rfind("0/", 0) != 0 &&
+						remote_rows == rows_of(f + "('" + DIR + n + "')");
+			}
+		}
+		Check(equal, "a log backup's records and transactions read remotely, ahead, as the local file's");
 	}
 
 	if (failures) {

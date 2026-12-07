@@ -238,6 +238,15 @@ bool LogTailCursor::NextBlock() {
 			at_ += in_;
 			in_ = 0;
 			const size_t take = static_cast<size_t>(std::min<uint64_t>(CHUNK, span.length - at_));
+			if (!ahead_asked_) {
+				// Spec 097 task 5: the rest of the tail is read in order, start to end (chunks only move on).
+				ahead_asked_ = true;
+				const auto &last = tail_.spans_.back();
+				ahead_ = stream.ReadInOrder(span.offset + at_, last.offset + last.length);
+			}
+			if (ahead_) {
+				ahead_->Before(span.offset + at_, take);
+			}
 			chunk_.resize(take);
 			stream.ReadAt(span.offset + at_, chunk_.data(), take);
 			if (take < tail_.block_header_) {
@@ -310,6 +319,7 @@ bool LogTailCursor::NextBlock() {
 bool LogTailCursor::Next(LogRecord &out) {
 	while (next_ >= records_.size()) {
 		if (!NextBlock()) {
+			ahead_.reset();	 // the tail read: its last waves let go
 			return false;
 		}
 	}

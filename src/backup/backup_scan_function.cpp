@@ -967,11 +967,7 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 	if (!StatementWarmUpsPay()) {
 		return false;
 	}
-	static const bool local_too = []() {
-		const char *env = std::getenv("MSSQL_TEST_BACKUP_READ_AHEAD");
-		return env && std::string(env) == "1";
-	}();
-	if (local_too) {
+	if (ReadsAheadLocally()) {
 		return true;
 	}
 	for (const FileBinding *b = &data.catalog->Binding(); b; b = b->also) {

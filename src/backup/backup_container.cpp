@@ -700,6 +700,64 @@ void ContainerStream::KeepLocked(Shared decoded) const {
 	next_slot_ = (next_slot_ + 1) % recent_.size();
 }
 
+uint64_t ContainerStream::FileAtOrBefore(uint64_t logical) const {
+	auto it = std::upper_bound(chain_.checkpoints.begin(), chain_.checkpoints.end(), logical,
+							   [](uint64_t l, const ChainBlock &b) { return l < b.logical; });
+	if (it == chain_.checkpoints.begin()) {
+		return chain_.start;
+	}
+	Span &span = *spans_[static_cast<size_t>(it - chain_.checkpoints.begin()) - 1];
+	std::lock_guard<std::mutex> guard(span.lock);
+	if (logical >= span.frontier.logical) {
+		return span.frontier.physical;
+	}
+	auto mark = std::upper_bound(span.marks.begin(), span.marks.end(), logical,
+								 [](uint64_t l, const Mark &m) { return l < m.logical; });
+	return (mark - 1)->physical;  // marks[0] is the checkpoint, at or before `logical`
+}
+
+namespace {
+
+//! Spec 097 task 5: a container's data set read in order, its file read ahead. A read's file bytes start where the
+//! chain's reads of it do (FileAtOrBefore), and are at most its output, a share more for the blocks' headers (an
+//! encrypted block's padding among them), and `slack`: the distance from a mark, and a block either side.
+class ChainReadsInOrder : public InOrderReads {
+public:
+	ChainReadsInOrder(const ContainerStream &stream, std::unique_ptr<InOrderReads> file, uint64_t slack)
+		: stream_(stream), file_(std::move(file)), slack_(slack) {}
+	void Before(uint64_t offset, uint64_t count) override {
+		// The larger of this and the last: a read that walked less than a mark past the frontier leaves the next one
+		// behind the frontier, at the mark before it. Still at or before the read's block, which is past the last's.
+		at_ = std::max(at_, stream_.FileAtOrBefore(offset));
+		file_->Before(at_, count + count / 16 + slack_);
+	}
+
+private:
+	const ContainerStream &stream_;
+	std::unique_ptr<InOrderReads> file_;
+	const uint64_t slack_;
+	uint64_t at_ = 0;
+};
+
+}  // namespace
+
+std::unique_ptr<InOrderReads> ContainerStream::ReadInOrder(uint64_t from, uint64_t to) const {
+	if (from >= to || from >= chain_.logical_size) {
+		return nullptr;
+	}
+	const uint64_t slack = MARK_BYTES + 2 * (BLOCK_HEADER + (64 << 10) + 64);
+	const uint64_t start = FileAtOrBefore(from);
+	// Its blocks lie in the file in their order, up to the chain's end; no farther than its bytes could reach (a tail
+	// is the chain's end, but nothing past what it could hold is read ahead for it).
+	const uint64_t length = to - from;
+	const uint64_t stop = std::min(chain_.end, start + length + length / 16 + slack);
+	auto file = file_.ReadInOrder(start, stop);
+	if (!file) {
+		return nullptr;
+	}
+	return std::unique_ptr<InOrderReads>(new ChainReadsInOrder(*this, std::move(file), slack));
+}
+
 uint64_t ContainerStream::SpanStop(size_t i) const {
 	return i + 1 == chain_.checkpoints.size() ? chain_.end : chain_.checkpoints[i + 1].physical;
 }

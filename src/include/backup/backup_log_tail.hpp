@@ -122,12 +122,19 @@ class LogTailReader;
 constexpr uint64_t LOG_CURSOR_BYTES = (4ull << 20) + (64ull << 10);
 
 //! The tail's records one at a time, in ForEach's order: what a table function returns a chunk of per
-//! call. Reads through the reader's stream as it goes (a chunk of 4 MiB at a time).
+//! call. Reads through the reader's stream as it goes (a chunk of 4 MiB at a time), telling it where before each
+//! chunk, so the layer below reads ahead of it where that pays (spec 097 task 5).
 class LogTailCursor {
 public:
 	explicit LogTailCursor(const LogTailReader &tail);
-	//! The next record, false after the last; its bytes are valid until the next call.
+	//! The next record, false after the last; its bytes are valid until the next call. After the last, what its
+	//! stream holds read ahead is let go.
 	bool Next(LogRecord &out);
+	//! Spec 097 task 5: what its stream holds read ahead let go, for a reader that stops before the tail's end and
+	//! keeps the cursor (restore mode's first pass stops at LastLSN while the second reads); reading on reads without.
+	void StopReadingAhead() {
+		ahead_.reset();
+	}
 
 private:
 	bool NextBlock();
@@ -146,6 +153,10 @@ private:
 	std::vector<uint8_t> block_;
 	std::vector<LogRecord> records_;
 	size_t next_ = 0;
+	//! Spec 097 task 5: the tail, every stream's, read in order (RandomAccess::ReadInOrder), told before each chunk;
+	//! asked once, at the first chunk.
+	std::unique_ptr<InOrderReads> ahead_;
+	bool ahead_asked_ = false;
 };
 
 //! The log tail of one backup file: its MQTL streams' data (each less its 2-byte lead-in), in file

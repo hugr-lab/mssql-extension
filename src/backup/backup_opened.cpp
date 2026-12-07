@@ -1113,7 +1113,8 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			LogTailCursor catalog_cursor(tail);
 			RecoveredState catalog =
 				RecoverTail(store, catalog_cursor, bounds, catalog_plan, lister(store, *tables_), grow);
-			render(catalog, out->pages);  // pass 1's parsed pages given back as rendered, before pass 2 grows
+			catalog_cursor.StopReadingAhead();	// stopped at LastLSN: its waves not held through pass 2
+			render(catalog, out->pages);		// pass 1's parsed pages given back as rendered, before pass 2 grows
 			// A catalog table pass 1 could not recover -- a unit of it failed, or a guarded one whose rows the tail
 			// changed (one it did not change is exact as copied) -- is read as copied where the DDL guard covers it
 			// (pass 2 names the tables its changes touch); any other is refused where the final catalog reads it,

@@ -230,6 +230,8 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
       ordered by piece number.
     - One consumer parses them in order: records and transactions cross the pieces.
     - The queue is bounded by reservations (085 D17).
+    - As built (task 5's rest, 2026-12-06, owner): the tail's file bytes read ahead in two waves into DuckDB's
+      external file cache, decoded and parsed in order as before; decoding in parallel left, below.
 
 ## Design
 
@@ -1068,6 +1070,91 @@ Read against the source, each holds:
 - Its conflicts with main were the rebase's (*Rebased onto #731 and #724*), resolved as it says; the sweep tests ran
   under the read-ahead lane, and restore mode builds on the same `EnsureTables`, so its open carries the sweep.
 
+## Task 5's rest (2026-12-06): the log tail read ahead
+
+**Measured first** (latlab: MinIO behind a delay proxy, SQL Server 2022's log backup of 800k inserts, a third of the
+rows updated, a seventh deleted -- 531 MB, 81 MB under MS_XPRESS; `mssql_backup_transactions`, main at cf8a87e8):
+
+| | local | MinIO | 20 ms | 100 ms |
+|---|---|---|---|---|
+| plain, 266 GETs, 531 MB | 0.26 s | 2.2 s | 8.7 s | 32.2 s |
+| MS_XPRESS, 41 GETs, 81 MB | 0.63 s | 0.97 s | 2.9 s | 10.0 s |
+
+`LogTailCursor` read the tail in 4 MiB chunks, one after another: 266 × ~120 ms is the 32 s. MS_XPRESS's decode is
+about 0.4 s of a 556 MB log on one thread.
+
+**Decided (owner, 2026-12-06): A, reading ahead, before B, decoding in parallel** -- "но нужно учитывать что большие
+бекапы по несколько терабайт могут быть". A reads the tail's file bytes ahead into DuckDB's external file cache, as
+the scan's read-ahead (task 4 part 2) and the sweep (task 6) do; its decode and parse stay in order on the reader. B
+(the design above: pieces decoded side by side into a reserved queue) would also work with the cache off and
+decode in parallel, but places a compressed piece's start by a probe and accounts its queue itself, for 0.4 s of a
+556 MB log. At terabytes nothing is read whole ahead: a window of two waves moves with the reads.
+
+**Built.**
+- `RandomAccess::ReadInOrder(from, to)` (DuckDB-free, null by default): a stream asked to read a range in order
+  returns an `InOrderReads`, told where before each read (`Before(offset, count)`, offsets never going back).
+  `LogTailCursor` asks once, at its first chunk, from it to the last stream's end, and tells it before each chunk.
+  Every reader of the tail goes through the cursor: D11's summary, restore mode's two passes, the record listing.
+- `ContainerStream::ReadInOrder` asks its file for the bytes from at or before the first read's block to the chain's
+  end (no farther than the range's output, a sixteenth more and a slack, could reach) and maps each read to where the
+  chain's reads of it start, reading nothing: `FileAtOrBefore`, the walk's frontier, or the mark before the block
+  where the walk has passed it (a recovery's second pass reads a walked tail). Told length: the read's, a sixteenth
+  more, a mark's distance and a block either side. It tells the larger of that and the last: a read that walked less
+  than a mark past the frontier leaves the next one at the mark before it (a fresh review; not reached by the
+  committed tests, the max kept as the contract says, offsets never going back).
+- `BoundFile::ReadInOrder` keeps two waves ahead of the reads: each up to 16 ranges of 8 MiB (the sweep's) and at
+  most a sixteenth of `memory_limit`, in pieces of the cache's block (the cache's block itself held, not a copy),
+  fetched by a DuckDB `TaskExecutor` on the ASYNC pool. A wave is held while the reads are in it and let go when they
+  pass it; the waves a read touches are scheduled and one more past them. Going, a wave's executor cancels the
+  fetches not started and waits for the others (at most a piece a thread). A failed fetch is dropped (the read meets
+  it again, in its own words); an interrupt is asked before each read. The cursor lets its waves go at the tail's
+  end, and when a reader that stops early says so (`StopReadingAhead`): restore mode's first pass stops at LastLSN
+  and its cursor lived through the second pass, its last waves held beside the second's (a fresh review).
+  - The read waits for no wave. DuckDB's cache makes a read of a block being fetched wait for that fetch
+    (`CacheBlockState::LOADING`) and fetches one not started itself, which the wave's task then finds loaded: a
+    read waits for its own pieces only, each fetched once. A first build waited for the waves a read touched
+    (`WorkOnTasks`): the same requests, 3-7 % slower (below), so it was dropped; the test's "each piece fetched once"
+    held without it, which is how the cache's wait was found.
+  - Where it pays: a remote file whose reads the cache keeps (`KeepsReads`: else every range fetched twice), not
+    under a serial scope (`max_threads := 1`) or DuckDB's threads 1. A local file is read as before
+    (`MSSQL_TEST_BACKUP_READ_AHEAD=1`, `ReadsAheadLocally()`, counts one too: the read-ahead lane runs the backup SQL
+    tests through it -- its scheduling and lifetimes; DuckDB does not cache a local file, so its pieces are copies,
+    2 MiB as a remote file's, not the local cache block's 16 KiB: a fresh review counted 8,192 tasks a wave).
+
+**Measured** (the same log, interleaved, two runs each, the median; ra1 waited for the waves, ra2 is what is kept):
+
+| | MinIO | 20 ms | 100 ms |
+|---|---|---|---|
+| plain: main / ra1 / ra2 | 2.26 / 2.01 / 1.95 s | 8.66 / 2.72 / 2.57 s | 31.6 / 5.19 / 4.82 s |
+| MS_XPRESS: main / ra1 / ra2 | 1.02 / 0.96 / 0.94 s | 2.93 / 1.34 / 1.28 s | 9.82 / 2.63 / 2.58 s |
+
+The same GETs and bytes (266, 531 MB; 41, 81 MB) and the same rows (42,942 transactions, 1,993,772 records, equal
+hashes). A full backup's tail of a few MB reads as before (eb_xpress, many_xpress, eb_plain at 100 ms: within 1 %).
+The proxy (one python process) caps the waves' bandwidth: at 100 ms what is left is about one round trip a wave and
+the transfer.
+
+**Tests.**
+- `test_backup_log_tail`: the cursor asks once, from its first stream's log to its last's end, and tells each chunk
+  before reading it, never going back; the records the same; what it holds ahead let go at the tail's end and on
+  `StopReadingAhead`.
+- `test_backup_container`: `FileAtOrBefore` reads nothing and is at or before the block (the frontier unwalked, a
+  mark within 256 KiB and a block once walked); the file asked once, from at or before the first block to the
+  chain's end; each read's blocks inside what the file is told, in order; a memory file reads nothing ahead.
+- `test_backup_warm_gate` (the fake remote file system, 64 KiB cache blocks, `memory_limit` 8 MiB: waves of 512 KiB):
+  each piece fetched once and the reads served from the cache, never more than two waves fetched past the reads, a
+  wave's pieces side by side; gone early, nothing left running and nothing fetched after; not where nothing keeps
+  the reads, under `SerialSideBySide`, DuckDB's threads 1, the cache off, nor for a local file; a log backup's
+  records and transactions read through it as the local file's.
+
+**Left.**
+- The pieces decoded in parallel (B): the decode is 0.4 s of a 556 MB MS_XPRESS log on one thread; it would pay
+  where the link outruns a core (in-region object storage, a log of hundreds of GB). Measured first, in task 9.
+- With the external file cache off a remote tail is read as before, one chunk at a time.
+
+**Also here: the review of #736's nit.** `SweepWherePays` lets an interrupt through and, in a debug build, raises an
+internal error naming anything else that escapes it -- `PassSweeper`'s contract, which `WarmUnits` (DuckDB-free: it
+cannot name an interrupt) takes on its word.
+
 ## Testing and acceptance
 
 - **Equality.**
@@ -1116,8 +1203,9 @@ Read against the source, each holds:
    by levels are the next parts. Built since: values off row (part 3, 2026-12-02) and the successors read ahead (part
    2, 2026-12-04: DuckDB's `ScanReadAhead`, each unit's blocks located and read ahead of its decode).
 5. D8 for the open and the log tail: the catalog by rounds; the tail's pieces decoded in parallel and parsed in order.
-   Built (2026-12-02, below): the open's rounds (steps 1-3) and the samples bounded (step 4, item 6's first). Left:
-   the tail's pieces in parallel.
+   Built (2026-12-02, below): the open's rounds (steps 1-3) and the samples bounded (step 4, item 6's first). Built
+   since (2026-12-06, below): the tail read ahead in two waves. Left: its pieces decoded in parallel, measured not to
+   pay yet.
 6. *Many tables*:
    - the placed blocks kept as bounded, sparse checkpoints, found by binary search (built as task 5 step 4: the
      search's samples, thinned at a cap that is a share of DuckDB's memory);
