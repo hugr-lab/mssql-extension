@@ -118,9 +118,9 @@ void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record) {
 	record.has_slot = fixed >= RECORD_WITH_SLOT;
 	record.slot = record.has_slot ? U16(r + 30) : 0;
 	record.has_allocation_unit = fixed >= RECORD_WITH_UNIT;
-	record.allocation_unit = record.has_allocation_unit
-								 ? (static_cast<uint64_t>(U16(r + 46)) << 48) | (static_cast<uint64_t>(U32(r + 32)) << 16)
-								 : 0;
+	record.allocation_unit = record.has_allocation_unit ? (static_cast<uint64_t>(U16(r + 46)) << 48) |
+															  (static_cast<uint64_t>(U32(r + 32)) << 16)
+														: 0;
 }
 
 void ParseLogBlock(const uint8_t *block, size_t size, size_t header_bytes, const std::string &where,
