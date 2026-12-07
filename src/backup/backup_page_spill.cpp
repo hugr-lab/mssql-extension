@@ -7,6 +7,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 
 namespace duckdb {
 namespace mssql {
@@ -43,31 +44,6 @@ void SpilledPages::Forget(uint64_t key) {
 	}
 }
 
-void SpilledPages::Compact() {
-	std::vector<std::pair<uint64_t, Place>> entries(index_.begin(), index_.end());
-	std::sort(entries.begin(), entries.end(),
-			  [](const std::pair<uint64_t, Place> &a, const std::pair<uint64_t, Place> &b) {
-				  return a.second.block != b.second.block ? a.second.block < b.second.block
-														  : a.second.offset < b.second.offset;
-			  });
-	auto old_blocks = std::move(blocks_);
-	blocks_.clear();
-	filling_ = BufferHandle();
-	used_ = 0;
-	block_bytes_ = 0;
-	live_bytes_ = 0;
-	index_.clear();
-	BufferHandle pinned;
-	uint32_t at = UINT32_MAX;
-	for (const auto &e : entries) {
-		if (e.second.block != at) {
-			at = e.second.block;
-			pinned = buffers_.Pin(old_blocks[at]);	// one old block pinned at a time
-		}
-		Put(e.first, pinned.Ptr() + e.second.offset, e.second.size);
-	}
-}
-
 void SpilledPages::Seal() {
 	filling_ = BufferHandle();
 }
@@ -84,24 +60,76 @@ bool SpilledPages::Get(uint64_t key, std::vector<uint8_t> &out) const {
 	return true;
 }
 
-RecoverySpill::RecoverySpill(BufferManager &buffers)
-	: parked_(new SpilledPages(buffers)), pages_(std::make_shared<SpilledPages>(buffers)) {
-	budget = std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 8);
+//! A bucket: what is staged on the heap, then the buffer manager's blocks it filled, each with the bytes it holds.
+struct RecoverySpill::Bucket {
+	std::vector<uint8_t> staged;
+	std::vector<shared_ptr<BlockHandle>> blocks;
+	std::vector<uint32_t> used;
+};
+
+RecoverySpill::RecoverySpill(BufferManager &buffers, uint64_t expected)
+	: buffers_(buffers), pages_(std::make_shared<SpilledPages>(buffers)) {
+	const uint64_t per_bucket = std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 16);
+	const size_t count =
+		static_cast<size_t>(std::min<uint64_t>(4096, std::max<uint64_t>(4, expected / per_bucket + 1)));
+	for (size_t i = 0; i < count; i++) {
+		buckets_.emplace_back(new Bucket());
+	}
+	// Review: 4,096 buckets of 32 KB staged each held 128 MB on the heap, past the budget at a small memory limit.
+	staged_ = static_cast<size_t>(
+		std::min<uint64_t>(32ull << 10, std::max<uint64_t>(4ull << 10, buffers.GetMaxMemory() / 64 / count)));
 }
 
-void RecoverySpill::Park(uint64_t key, const std::vector<uint8_t> &state) {
-	if (parked_->Wasteful()) {
-		parked_->Compact();	 // parked over and over: the space of the states taken back given back
+RecoverySpill::~RecoverySpill() = default;
+
+void RecoverySpill::Flush(Bucket &b) {
+	if (b.staged.empty()) {
+		return;
 	}
-	parked_->Put(key, state.data(), state.size());
+	const idx_t block = buffers_.GetBlockSize();
+	size_t at = 0;
+	while (at < b.staged.size()) {
+		// The last block filled on, else a new one (pinned for the copy only: evictable, kept -- can_destroy false).
+		BufferHandle handle;
+		if (!b.blocks.empty() && b.used.back() < block) {
+			handle = buffers_.Pin(b.blocks.back());
+		} else {
+			handle = buffers_.Allocate(MemoryTag::EXTENSION, block, false);
+			b.blocks.push_back(handle.GetBlockHandle());
+			b.used.push_back(0);
+			bucket_block_bytes_ += block;
+		}
+		const size_t take = std::min<size_t>(block - b.used.back(), b.staged.size() - at);
+		std::memcpy(handle.GetDataMutable() + b.used.back(), b.staged.data() + at, take);
+		b.used.back() += static_cast<uint32_t>(take);
+		at += take;
+	}
+	b.staged.clear();
 }
 
-bool RecoverySpill::Unpark(uint64_t key, std::vector<uint8_t> &state) {
-	if (!parked_->Get(key, state)) {
-		return false;
+void RecoverySpill::Keep(size_t bucket, const uint8_t *bytes, size_t size) {
+	Bucket &b = *buckets_[bucket];
+	const size_t had = b.staged.capacity();
+	b.staged.insert(b.staged.end(), bytes, bytes + size);
+	staged_bytes_ += b.staged.capacity() - had;
+	if (b.staged.size() >= staged_) {
+		Flush(b);
 	}
-	parked_->Forget(key);
-	return true;
+}
+
+void RecoverySpill::Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) {
+	std::unique_ptr<Bucket> b(new Bucket());
+	b.swap(buckets_[bucket]);												   // read once: its blocks let go as it is
+	staged_bytes_ -= std::min<uint64_t>(staged_bytes_, b->staged.capacity());  // freed at the end of the read
+	for (size_t i = 0; i < b->blocks.size(); i++) {
+		BufferHandle pinned = buffers_.Pin(b->blocks[i]);  // one block pinned at a time
+		chunk(pinned.Ptr(), b->used[i]);
+		pinned = BufferHandle();
+		b->blocks[i].reset();
+	}
+	if (!b->staged.empty()) {
+		chunk(b->staged.data(), b->staged.size());
+	}
 }
 
 void RecoverySpill::Emit(uint64_t key, const std::vector<uint8_t> &page) {
@@ -113,7 +141,7 @@ void RecoverySpill::Retract(uint64_t key) {
 }
 
 std::shared_ptr<SpilledPages> RecoverySpill::Pages() {
-	parked_.reset();  // the pass is over: its parked states' blocks let go
+	buckets_.clear();
 	pages_->Seal();
 	return pages_;
 }

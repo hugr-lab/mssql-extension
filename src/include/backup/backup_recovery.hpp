@@ -205,26 +205,30 @@ typedef std::function<bool(LogRecord &record)> LogRecordSource;
 typedef std::function<PageState(uint16_t file, uint32_t page, Page &out, bool whatever_allocated)> PageFetch;
 //! RecoverTail over any source of records and pages: what it runs, and what the unit tests and
 //! fuzz_backup_recovery drive with built records and pages (review of #724: Run, the undo, the guards).
-//! Spec 090 D11 step 1.5b: where a table's recovery parks the states of pages past its budget, the least recently used,
-//! and takes them back when a record touches them again; and where it hands the pages it recovered, rendered, when
-//! it ends -- so its heap holds a budget of page states, not every page the tail changed (owner, 2026-12-06: spill).
-//! The opened backup's is DuckDB's buffer-managed memory (RecoverySpill); a test's may be a map.
+//! Spec 090 D11 step 1.5b: where a table's recovery keeps what it does not hold on its heap (owner, 2026-12-06/07:
+//! spill, in DuckDB's memory): the records redo needs, each in its page's bucket as the tail gives them, so the pages
+//! are redone one at a time -- each over its copy with its own records, in LSN order -- never every page the tail
+//! changed at once nor at random (a hot table's records touch its pages at random: measured, an LRU of page states
+//! thrashed); and the pages it recovered, rendered. The opened backup's is DuckDB's buffer-managed memory
+//! (RecoverySpill); a test's may be a map.
 class PageSpill {
 public:
 	virtual ~PageSpill() {}
-	//! A page's state (SerializeRecoveredPage's form) parked for `key`.
-	virtual void Park(uint64_t key, const std::vector<uint8_t> &state) = 0;
-	//! The state parked for `key` into `state`, and forgotten; false when none is.
-	virtual bool Unpark(uint64_t key, std::vector<uint8_t> &state) = 0;
+	//! How many buckets the records are spread over (by page).
+	virtual size_t Buckets() const = 0;
+	//! `size` bytes kept at the end of bucket `bucket`.
+	virtual void Keep(size_t bucket, const uint8_t *bytes, size_t size) = 0;
+	//! Bucket `bucket`'s bytes handed to `chunk` in the order kept, a piece at a time (an entry may run across two) --
+	//! and let go: a bucket is read once, never whole on the heap.
+	virtual void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) = 0;
 	//! A recovered page (PAGE_SIZE, rendered) handed for `key`; and one taken back (its unit failed after it was).
 	virtual void Emit(uint64_t key, const std::vector<uint8_t> &page) = 0;
 	virtual void Retract(uint64_t key) = 0;
-	//! The page states' heap bytes past which the least recently used are parked.
-	uint64_t budget = 64ull << 20;
+	//! What it holds on the heap at most (its staging), counted with recovery's own.
+	virtual uint64_t HeapBytes() const {
+		return 0;
+	}
 };
-//! A page's state as PageSpill parks it, and back (a FormatError for bytes that are not one).
-void SerializeRecoveredPage(const RecoveredPage &page, std::vector<uint8_t> &out);
-RecoveredPage DeserializeRecoveredPage(const std::vector<uint8_t> &in);
 
 //! Spec 090 D11: what recovery takes from a tail's log map when the records come through it (MapRecordCursor) rather
 //! than as the whole tail in log order: the transactions' outcomes (no BEGIN or COMMIT among the records read), each
@@ -234,8 +238,8 @@ struct RecoveryContext {
 	//! The PFS bits pass 1 recovered, by page, whole and after its undo: what a table's recovery -- which reads only
 	//! its own units' PFS records -- takes a page's allocation at LastLSN from first.
 	const std::unordered_map<uint64_t, bool> *allocated = nullptr;
-	//! Step 1.5b: page states past its budget parked there, and the recovered pages handed there at the end (the
-	//! state's `pages` then empty). Not for pass 1 (its IAM pages stay on the heap).
+	//! Step 1.5b: the records redo needs kept there by page and the pages redone one at a time, the recovered pages
+	//! handed there (the state's `pages` then empty). Not for pass 1 (its IAM pages stay on the heap).
 	PageSpill *spill = nullptr;
 };
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,

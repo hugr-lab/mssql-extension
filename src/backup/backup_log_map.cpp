@@ -74,8 +74,7 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		f.lsn = r.lsn;
 		f.rowless = r.context == 0x03 || r.context == 0x04 || r.context == 0x0a;
 	}
-	if ((r.op == log_op::MODIFY_ROW && r.context == 0x0b) ||
-		((r.op == log_op::SET_BITS || r.op == log_op::FORMAT_PAGE) && r.context == 0x0a)) {
+	if (IsAllocationRecord(r)) {
 		map_.allocation.push_back(r.lsn);
 	}
 	LogMap::Unit &u = map_.units[r.allocation_unit];
@@ -113,6 +112,11 @@ bool Same(const Lsn &a, const Lsn &b) {
 }
 
 }  // namespace
+
+bool IsAllocationRecord(const LogRecord &r) {
+	return (r.op == log_op::MODIFY_ROW && r.context == 0x0b) ||
+		   ((r.op == log_op::SET_BITS || r.op == log_op::FORMAT_PAGE) && r.context == 0x0a);
+}
 
 //! One source of a MapRecordCursor: the records of its blocks it keeps, a block at a time.
 struct MapRecordCursor::Source {

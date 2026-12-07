@@ -41,15 +41,8 @@ public:
 	bool Holds(uint64_t key) const {
 		return index_.count(key) != 0;
 	}
-	//! `key`'s bytes forgotten (left where they are in their block until Compact).
+	//! `key`'s bytes forgotten (left where they are in their block).
 	void Forget(uint64_t key);
-	//! Whether the bytes forgotten outweigh those kept by more than two blocks: what Compact gives back.
-	bool Wasteful() const {
-		return block_bytes_ > 2 * live_bytes_ + 2 * block_size_;
-	}
-	//! The bytes kept rewritten into new blocks, in their order, the old blocks let go (review of step 1.5b: a page
-	//! state parked again and again took a new place each time, the spill growing with the evictions).
-	void Compact();
 	//! The block being filled let go (the buffer manager may evict it): no Put after it.
 	void Seal();
 	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const override {
@@ -83,27 +76,44 @@ private:
 	uint64_t block_size_ = 0;
 };
 
-//! Spec 090 D11 step 1.5b: a table's recovery's spill (PageSpill) in DuckDB's buffer-managed memory: the page states
-//! parked during the pass in one SpilledPages, let go with it; the recovered pages handed at its end in another
-//! (`Pages`), which the table keeps while a statement reads it. The budget of page states on the heap: an eighth of
-//! DuckDB's memory limit, 16 MiB at least.
+//! Spec 090 D11 step 1.5b: a table's recovery's spill (PageSpill) in DuckDB's buffer-managed memory: the records
+//! deferred by page in buckets -- each staged on the heap a little and appended to the buffer manager's blocks, read
+//! back once and let go --, and the recovered pages handed at the end (`Pages`), which the table keeps while a
+//! statement reads it. As many buckets as keep one bucket's records within a sixteenth of DuckDB's memory limit, for
+//! the `expected` bytes of records (4 at least).
 class RecoverySpill : public PageSpill {
 public:
-	explicit RecoverySpill(BufferManager &buffers);
-	void Park(uint64_t key, const std::vector<uint8_t> &state) override;
-	bool Unpark(uint64_t key, std::vector<uint8_t> &state) override;
+	RecoverySpill(BufferManager &buffers, uint64_t expected);
+	~RecoverySpill() override;
+	size_t Buckets() const override {
+		return buckets_.size();
+	}
+	void Keep(size_t bucket, const uint8_t *bytes, size_t size) override;
+	void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override;
 	void Emit(uint64_t key, const std::vector<uint8_t> &page) override;
 	void Retract(uint64_t key) override;
+	uint64_t HeapBytes() const override {
+		return staged_bytes_;  // the buckets' staging as allocated
+	}
 	//! The recovered pages, sealed: what is left of the spill once the pass is over.
 	std::shared_ptr<SpilledPages> Pages();
-	//! What was parked, for a measurement.
-	uint64_t ParkedBlockBytes() const {
-		return parked_ ? parked_->BlockBytes() : 0;
+	//! What the buckets wrote to the buffer manager's blocks at most, for a measurement.
+	uint64_t BucketBlockBytes() const {
+		return bucket_block_bytes_;
 	}
 
+	struct Bucket;
+
 private:
-	std::unique_ptr<SpilledPages> parked_;
+	void Flush(Bucket &b);
+
+	BufferManager &buffers_;
+	std::vector<std::unique_ptr<Bucket>> buckets_;
 	std::shared_ptr<SpilledPages> pages_;
+	uint64_t bucket_block_bytes_ = 0;
+	//! A bucket's heap before its bytes go to a block: all the buckets' within a sixty-fourth of the memory limit.
+	size_t staged_ = 0;
+	uint64_t staged_bytes_ = 0;
 };
 
 }  // namespace backup

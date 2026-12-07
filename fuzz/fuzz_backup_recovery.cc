@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -119,21 +120,24 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 	bounds.first = bounds.last = At(1000000);
 	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow);
 	if (!plan.allocation) {
-		// Spec 090 D11 step 1.5b's property: every page state parked after each record (a budget of 0), the pages
-		// handed at the end -- the same pages, byte for byte, and the same verdicts.
+		// Spec 090 D11 step 1.5b's property: the records kept by page and the pages redone one at a time -- the same
+		// pages, byte for byte, and the same verdicts.
 		struct MapSpill : PageSpill {
-			std::map<uint64_t, std::vector<uint8_t>> parked, pages;
-			void Park(uint64_t key, const std::vector<uint8_t> &s) override {
-				parked[key] = s;
+			std::vector<std::vector<uint8_t>> buckets = std::vector<std::vector<uint8_t>>(3);
+			std::map<uint64_t, std::vector<uint8_t>> pages;
+			size_t Buckets() const override {
+				return buckets.size();
 			}
-			bool Unpark(uint64_t key, std::vector<uint8_t> &s) override {
-				auto it = parked.find(key);
-				if (it == parked.end()) {
-					return false;
-				}
-				s = it->second;
-				parked.erase(it);
-				return true;
+			void Keep(size_t bucket, const uint8_t *bytes, size_t size) override {
+				buckets[bucket].insert(buckets[bucket].end(), bytes, bytes + size);
+			}
+			void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override {
+				// In two pieces, an entry cut across them: as the buffer manager's blocks may cut one.
+				const std::vector<uint8_t> b = std::move(buckets[bucket]);
+				buckets[bucket].clear();
+				const size_t half = b.size() / 2;
+				chunk(b.data(), half);
+				chunk(b.data() + half, b.size() - half);
 			}
 			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
 				pages[key] = p;
@@ -142,7 +146,6 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 				pages.erase(key);
 			}
 		} spill;
-		spill.budget = 0;
 		i = 0;
 		RecoveryContext ctx;
 		ctx.spill = &spill;
@@ -150,10 +153,10 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 		try {
 			spilled = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
 		} catch (FormatError &) {
-			abort();  // recovery without the spill ended: parking a page state cannot change that
+			abort();  // recovery without the spill ended: redoing by page cannot change that
 		}
 		if (!spilled.pages.empty() || spilled.unrecoverable != state.unrecoverable ||
-			spill.pages.size() != state.pages.size() || !spill.parked.empty()) {
+			spill.pages.size() != state.pages.size()) {
 			abort();
 		}
 		for (const auto &p : state.pages) {

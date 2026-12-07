@@ -100,6 +100,29 @@ size_t LogBlockHeaderBytes(uint8_t software_major) {
 	return software_major != 0 && software_major < 15 ? SHORTEST_BLOCK_HEADER : LONGEST_BLOCK_HEADER;
 }
 
+void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record) {
+	const uint16_t fixed = U16(r + 2);
+	record.bytes = r;
+	record.length = length;
+	record.fixed_length = fixed;
+	record.previous.vlf = U32(r + 4);
+	record.previous.block = U32(r + 8);
+	record.previous.slot = U16(r + 12);
+	record.flags = U16(r + 14);
+	record.transaction = (static_cast<uint64_t>(U16(r + 20)) << 32) | U32(r + 16);
+	record.op = r[22];
+	record.context = r[23];
+	record.has_page = fixed >= RECORD_WITH_PAGE;
+	record.page = record.has_page ? U32(r + 24) : 0;
+	record.file = record.has_page ? U16(r + 28) : 0;
+	record.has_slot = fixed >= RECORD_WITH_SLOT;
+	record.slot = record.has_slot ? U16(r + 30) : 0;
+	record.has_allocation_unit = fixed >= RECORD_WITH_UNIT;
+	record.allocation_unit = record.has_allocation_unit
+								 ? (static_cast<uint64_t>(U16(r + 46)) << 48) | (static_cast<uint64_t>(U32(r + 32)) << 16)
+								 : 0;
+}
+
 void ParseLogBlock(const uint8_t *block, size_t size, size_t header_bytes, const std::string &where,
 				   const std::function<void(const LogRecord &)> &visit) {
 	if (size < header_bytes || size % SECTOR) {
@@ -146,27 +169,8 @@ void ParseLogBlock(const uint8_t *block, size_t size, size_t header_bytes, const
 			throw FormatError(record_where + ": a fixed part of " + std::to_string(fixed) + " bytes at " +
 							  std::to_string(at) + " runs past the record's end (" + std::to_string(end) + ")");
 		}
-		const uint8_t *r = block + at;
-		record.bytes = r;
-		record.length = static_cast<uint16_t>(end - at);
-		record.fixed_length = fixed;
-		record.previous.vlf = U32(r + 4);
-		record.previous.block = U32(r + 8);
-		record.previous.slot = U16(r + 12);
-		record.flags = U16(r + 14);
 		record.lsn.slot = static_cast<uint16_t>(i + 1u);
-		record.transaction = (static_cast<uint64_t>(U16(r + 20)) << 32) | U32(r + 16);
-		record.op = r[22];
-		record.context = r[23];
-		record.has_page = fixed >= RECORD_WITH_PAGE;
-		record.page = record.has_page ? U32(r + 24) : 0;
-		record.file = record.has_page ? U16(r + 28) : 0;
-		record.has_slot = fixed >= RECORD_WITH_SLOT;
-		record.slot = record.has_slot ? U16(r + 30) : 0;
-		record.has_allocation_unit = fixed >= RECORD_WITH_UNIT;
-		record.allocation_unit = record.has_allocation_unit ? (static_cast<uint64_t>(U16(r + 46)) << 48) |
-																  (static_cast<uint64_t>(U32(r + 32)) << 16)
-															: 0;
+		DecodeLogRecord(block + at, static_cast<uint16_t>(end - at), record);
 		visit(record);
 	}
 }

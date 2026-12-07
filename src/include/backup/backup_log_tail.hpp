@@ -233,6 +233,10 @@ private:
 	uint64_t bytes_ = 0;
 };
 
+//! A record's fields from its bytes (`length` of them at `r`, its header first, its fixed part checked to lie within
+//! them by whoever cut it from its block): all of LogRecord but its LSN and its block's size.
+void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record);
+
 //! The records of one log block of `size` bytes at `block` (sector parity already put back), each
 //! given to `visit`; `where` names the block in a FormatError. What ForEach does per block: the
 //! fuzz harness's entry point.

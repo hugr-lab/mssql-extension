@@ -641,21 +641,24 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 	bounds.first = bounds.last = At(100000);  // the whole tail before LastLSN; no checkpoint to find
 	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow);
 	if (!plan.allocation) {
-		// Spec 090 D11 step 1.5b: the same tail with every page state parked after each record (a budget of 0) and the
-		// pages handed at the end: the same pages, byte for byte, and the same verdicts.
+		// Spec 090 D11 step 1.5b: the same tail with the records redo needs kept by page (three buckets) and the pages
+		// redone one at a time, handed as they are done: the same pages, byte for byte, and the same verdicts.
 		struct MapSpill : PageSpill {
-			std::map<uint64_t, std::vector<uint8_t>> parked, pages;
-			void Park(uint64_t key, const std::vector<uint8_t> &s) override {
-				parked[key] = s;
+			std::vector<std::vector<uint8_t>> buckets = std::vector<std::vector<uint8_t>>(3);
+			std::map<uint64_t, std::vector<uint8_t>> pages;
+			size_t Buckets() const override {
+				return buckets.size();
 			}
-			bool Unpark(uint64_t key, std::vector<uint8_t> &s) override {
-				auto it = parked.find(key);
-				if (it == parked.end()) {
-					return false;
-				}
-				s = it->second;
-				parked.erase(it);
-				return true;
+			void Keep(size_t bucket, const uint8_t *bytes, size_t size) override {
+				buckets[bucket].insert(buckets[bucket].end(), bytes, bytes + size);
+			}
+			void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override {
+				// In two pieces, an entry cut across them: as the buffer manager's blocks may cut one.
+				const std::vector<uint8_t> b = std::move(buckets[bucket]);
+				buckets[bucket].clear();
+				const size_t half = b.size() / 2;
+				chunk(b.data(), half);
+				chunk(b.data() + half, b.size() - half);
 			}
 			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
 				pages[key] = p;
@@ -664,7 +667,6 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 				pages.erase(key);
 			}
 		} spill;
-		spill.budget = 0;
 		i = 0;
 		RecoveryContext ctx;
 		ctx.spill = &spill;
@@ -673,7 +675,7 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 		try {
 			const RecoveredState spilled = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
 			same = spilled.pages.empty() && spilled.unrecoverable == state.unrecoverable &&
-				   spill.pages.size() == state.pages.size() && spill.parked.empty();
+				   spill.pages.size() == state.pages.size();
 			for (const auto &p : state.pages) {
 				std::vector<uint8_t> rendered;
 				p.second.Render(rendered);
@@ -687,7 +689,10 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 			same = false;
 			why = std::string(": ") + e.what();
 		}
-		Check(same, "spill: every page parked after each record, the same pages handed and the same verdicts" + why);
+		Check(same,
+			  "spill: the pages redone one at a time from their records kept by page, the same pages and the same "
+			  "verdicts" +
+				  why);
 	}
 	return state;
 }
@@ -1274,6 +1279,24 @@ static void RecoveryChecks() {
 		Check(RecoverBuilt(freed, two, heap_plan).unrecoverable.empty(), "the same page freed by the end: recovered");
 		Check(RecoverBuilt(retaken, two, heap_plan).unrecoverable.empty(),
 			  "the same page laid out by another unit since: not this unit's");
+		// Review of step 1.5b: every unit that changed such a page is judged, not the first alone -- redo by page
+		// meets the page's records in another order across units, and the second unit escaped its verdict.
+		RecoveryPlan two_units = heap_plan;
+		two_units.units[OTHER_UNIT].table = "dbo.other";
+		BuiltTail both;
+		both.Mark(2, log_op::BEGIN_XACT, 46);
+		both.Add(3, pfs(101, 0x40), 46);
+		uint32_t block = 4;
+		for (uint64_t unit : {UNIT, OTHER_UNIT}) {
+			BuiltRecord row = Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))});
+			row.record.page = 101;
+			row.record.allocation_unit = unit;
+			both.Add(block++, std::move(row), 46);
+		}
+		both.Mark(7, log_op::COMMIT_XACT, 46);
+		const RecoveredState judged = RecoverBuilt(both, two, two_units);
+		Check(judged.unrecoverable.count(UNIT) == 1 && judged.unrecoverable.count(OTHER_UNIT) == 1,
+			  "a live page two units changed with no copy: both unrecoverable");
 
 		// The reservation: a SplitPage transaction's deferred insert counts while it waits (asked at the 1,024th
 		// record).

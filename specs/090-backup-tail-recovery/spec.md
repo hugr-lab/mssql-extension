@@ -199,7 +199,12 @@ log backups (R§8 phase 4 stays out).
       name the family for it. Until then a striped set's tail stays refused.
     Acceptance adds an encrypted, compressed backup taken under the load fixture's workload (its full and its
     differential), equal to RESTORE; a striped one with the experiment above.
-  - *Chain mode* (DQ-52) takes the same shape: a log map per log backup, a table's plan across the chain.
+  - *Chain mode* (DQ-52) takes the same shape: a log map per log backup, a table's plan across the chain. Owner,
+    2026-12-07: a folder opened as a history keeps time travel under recovery -- every version recovered from its own
+    log: a full from its tail, a differential from its tail over the overlay (PR 3), a log backup's version from its
+    base's tail and the log backups up to it read as one log (RESTORE ... WITH NORECOVERY of each, RECOVERY at the
+    last: the transactions open at that version's LastLSN alone undone). Each version's tables recovered on demand
+    from its files' maps, nothing re-read that a version already read (the opened file per file).
   - Measured tails (2026-12-06): fuzzy_full 25,514 records over 658 pages and 15 tables, load_full (2022) 22,308
     over 2,097 pages and 8 tables, ddl_window 1,886 over 160 pages and 19 tables: 11-39 records a touched page.
   - *Built so far* (PR 3, 2026-12-06): step 1.1, the runs and a record read again at its LSN (every record of tails
@@ -220,41 +225,51 @@ log backups (R§8 phase 4 stays out).
   - *Step 1.5, agreed with the owner (2026-12-06/07; terabyte backups of busy databases; with 097's session):* each
     block of a table's tail is read once, in log order, and only what a statement asks for is kept, only while it
     reads.
-    - 1.5a -- `mssql_backup_transaction_records` as the tail's scanner, user-facing and internal: a filter on the
-      table, its allocation units or a page pushed into the read (the log map's spans of those units read alone, the
-      rest of the tail passed over); `record BLOB`, the raw record, copied only when selected; the projection pushdown it
-      has (contents decoded, the summary read, only when selected) kept.
-    - 1.5b -- restore mode over the same scanner: one sequential pass over the table's records redoes the pages they
-      change (variant (a): the changed pages only; the others read from their copies), the open transactions undone
-      after; hot pages held parsed within a budget, the rest rendered into DuckDB structures -- a ColumnDataCollection
-      on the buffer manager, (page, image) rows indexed by page -- which DuckDB evicts to `temp_directory` under
-      `memory_limit` (owner: spill, a new decision -- 088 7b's precedent was a reservation refused by name). The scan
-      reads a changed page from it; it is let go when the statement ends (a backup is read once in the main cases).
-    - 1.5c -- the log cache (owner, 2026-12-07: keep the log read, not the tables recovered): the one sequential pass
-      that builds the log map and the summary (with 097's `ReadInOrder`) keeps the tail's records too -- decrypted,
-      decompressed -- in DuckDB's buffer-managed columnar data partitioned by allocation unit
-      (`PartitionedColumnData`: lsn, unit, page, transaction, operation, `record BLOB`), which DuckDB evicts to
-      `temp_directory` under `memory_limit`, ZSTD-compressed at an adaptive level (`TemporaryFileCompressionAdaptivity`).
-      Every later reader takes the records from it, not the file: a table's recovery (its units' partitions), pass 1,
-      `mssql_backup_transaction_records` -- a remote, encrypted or compressed backup read once. Rules:
-      - `cached_log`, true by default (an ATTACH option and a function parameter over a setting);
-      - cached per file -- a full, a differential, each log backup -- with the opened file (the instance's ObjectCache;
-        an ATTACH holds it until `refresh` or `DETACH`), so a history's versions reuse what is read;
-      - single flight: one statement builds a file's cache, the others wait in slices that ask for an interrupt; an
-        interrupt or an error keeps nothing;
-      - built in parallel within DuckDB's pool (TaskExecutor; never threads of our own): log blocks are
-        self-contained, so ranges of them are parsed by tasks and their partitions joined in log order;
-      - the fuzzy summary (085's D11 status) is not kept beside it (owner, 2026-12-07): measured on long_tail with a
-        2 GB tail, its change per (page, transaction) held 698 MB of a plain listing's memory -- 11 M of them for 13.7 M
-        records. What stays is the transaction table and the tail's wholeness checks (the first pass's); a table's
-        status is computed when asked, over its units' partitions of the log cache (its records, their transactions'
-        outcomes, its pages' copies' LSNs), and the transactions' effects likewise;
-      - a table's redo parallel by page once its records are partitioned (physiological redo: a page's records alone,
-        in LSN order), the undo of the open transactions after it: on long_tail's 2 GB tail a table's plan took 37 s.
-    - Measured on long_tail (test/backup/gen/long_tail*.sql, FIXTURES=long_tail, not run by default: the backup
-      written into a FIFO and held in its last data pass while a workload grows the log by LONG_TAIL_MB under a
-      transaction left open): the map's bytes, the pass's pages and their spill, the scan's time, locally and through
-      097's latency lab (0, 20, 100 ms); then GBs of tail.
+    - 1.5a -- `mssql_backup_transaction_records` as the tail's scanner, user-facing: a filter on the table, its
+      allocation units or a page pushed into the read (the log map's spans of those units read alone, joined so a block
+      they share is read once); `record BLOB`, the raw record, copied only when selected; only the columns selected
+      computed.
+    - 1.5b -- a table's recovery holds what it must, not every page the tail changed, its pages in DuckDB's
+      buffer-managed memory (`SpilledPages`: the buffer manager's blocks, evicted to `temp_directory` under
+      `memory_limit`, ZSTD-compressed by DuckDB) while a statement reads it; the entry keeps its verdict alone. The path
+      is chosen by the table's size: the pages the tail changed (the summary's, by unit) at 12 KB of state each --
+      - within an eighth of the memory limit, redo in log order on the heap: no copy of the records;
+      - past it, redo by page: the records redo needs kept in buckets by page (`PageSpill`, `RecoverySpill`: staged a
+        little on the heap, then the buffer manager's blocks), each bucket streamed back once a block at a time over its
+        pages' states, in LSN order, each page redone once over its copy and handed to the store; only the pages undo
+        may reach (the open transactions' records' pages, those their splits moved rows to) kept on the heap for it.
+        The buckets are as many as keep one bucket's pages' states within a sixteenth of the memory limit: a page's
+        record count costs nothing (review: a bucket read whole would hold a row updated ten million times). A page
+        that does not fit is named at the end, in key order, as the heap's are. The same pages and verdicts as the
+        heap's path: every recovery unit test runs both, so does `fuzz_backup_recovery` (it found four divergences, all
+        fixed: a unit's redo stops where it was given up in the log, its cause is the earliest in the log, a record of
+        one unit on another unit's page -- or one of no unit -- gives its unit up rather than writing its row there,
+        checked before a state is made from the copy, in both paths; and a copy of no bytes); the second review's, both
+        paths: every unit that changed a page with no base is judged, not the first alone (the heap's path let a second
+        unit escape too). The CI lane `make test-backup-by-page` (`MSSQL_TEST_BACKUP_BY_PAGE=1`) runs the backup SQL
+        tests through it. Not the same, by design: a unit given up in a later bucket at an earlier LSN had its records
+        past that point redone in the earlier buckets -- its pages are taken back, as the heap's are not kept, but its
+        `redone` count is larger (a table read as copied either way). Under a memory limit too small for a block per
+        bucket (some 64 MB of last blocks at 128 MB and 175,000 changed pages) each bucket's last block is read back
+        from `temp_directory` at every append to it: slow, not wrong.
+      Measured on long_tail (2022): a 2 GB tail, its hot table (2.06 M rows, 13.5 M records, 65,667 changed pages) at
+      a 2 GB memory limit recovered by page in 15.8 s (13 buckets, 1.3 GB of them evicted to `temp_directory`) where
+      1.5b's LRU took 37.6 s; 13.5 s at 8 GB. Its peak footprint, 3.4 GB at the 2 GB limit, is the open's: the fuzzy
+      summary's build reaches 2.1 GB before recovery starts (as at 1.5b), its freed memory still the process's while
+      the buckets fill DuckDB's pool to the limit. A 256 MB tail read over S3 at 20 ms: the hot table's scans 1.0 s at
+      4 GB (the heap's path), 5.7-9 s at 600 MB (by page: the buckets evict DuckDB's file cache, the backup read again).
+    - Tried and dropped, measured:
+      - an LRU of page states parked past a budget (1.5b's first form): a hot table's records touch its pages at
+        random, so past the budget every record parked one page and took another back -- under memory pressure from the
+        disk: 82 s where 1.2 s;
+      - a cache of the whole tail (`cached_log`, the owner's idea of 2026-12-07, 1.5c): it held 1.5 times the tail;
+        with memory to spare DuckDB's external file cache already serves a second read, so it gained nothing (1.03 s
+        both ways over S3); under memory pressure its evictions made the recovery 82 s against 1.2 s.
+    - Still: the fuzzy summary held 698 MB of a plain listing's memory on the 2 GB tail (a change per page and
+      transaction), its build 2.1 GB at its peak, past a 2 GB limit: to be compacted to what a table's status needs,
+      and built within the limit, a step of its own; 097's in-order read-ahead on a
+      table's spans; the table's records' copy by page is as large as its share of the tail (under memory pressure it
+      evicts DuckDB's file cache: 96 S3 requests where 1, at 600 MB, when the hot table was redone by page).
 
 ## PR plan
 

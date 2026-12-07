@@ -1669,9 +1669,14 @@ flowchart BT
   transaction table, each unit's spans of log blocks, each page's last layout, the allocation records' positions --
   no record's bytes); pass 1 reads the catalog's and the allocation's records again through it, and each table is
   recovered alone when a statement first binds it (`OpenedBackup::RecoveredTableOf`: its units' records only, the
-  outcomes from the transaction table, its pages over the catalog stage's -- `RecoveredPages::base` --, kept per
-  table, its reservation handed to the cache as the stage's is); undo finds a row a split moved where the split's
-  INSERT_ROWS put it, never through an index of the whole table. A full with its differential (PR 3) is recovered
+  outcomes from the transaction table, its pages over the catalog stage's -- `RecoveredPages::base` --, in DuckDB's
+  buffer-managed memory while a statement holds it: `SpilledPages`, the table's `RecoveredPages::source`, the buffer
+  manager's blocks evicted to `temp_directory` under `memory_limit`; the entry keeps only its verdict); undo finds a row
+  a split moved where the split's INSERT_ROWS put it, never through an index of the whole table. A table whose changed
+  pages' states pass an eighth of `memory_limit` is redone by page (D11 step 1.5b: its records kept in buckets by page
+  -- `PageSpill` / `RecoverySpill`, the buffer manager's blocks --, each bucket read back once and each page redone
+  once over its copy, only the pages undo may reach kept on the heap); a smaller one in log order on the heap, with no
+  copy of its records. A full with its differential (PR 3) is recovered
   with the differential's tail over the overlay
   (085 D12): the full's tail is not redone, every page it would change after the full's DCM reset being the
   differential's copy (measured equal to RESTORE of the pair). Not: lake mode (dropped, DQ-52).

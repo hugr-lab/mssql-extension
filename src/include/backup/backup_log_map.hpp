@@ -98,6 +98,10 @@ private:
 	uint32_t previous_vlf_ = 0, previous_ = 0;	// the block with records before it
 };
 
+//! Whether `r` is one of the allocation pages' records recovery redoes beside any unit's rows (LogMap::allocation): a
+//! PFS byte (MODIFY_ROW in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) or its layout (FORMAT_PAGE).
+bool IsAllocationRecord(const LogRecord &r);
+
 //! Whether `r` is the BEGIN_XACT of a page split's system transaction (its name SplitPage, UTF-16).
 bool IsSplitBegin(const LogRecord &r);
 

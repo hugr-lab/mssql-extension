@@ -1037,6 +1037,10 @@ uint64_t RecoveredTable::MemoryBytes() const {
 	return bytes;
 }
 
+//! Spec 090 D11 step 1.5b: what a page's state under recovery holds on the heap at most (its records as strings, its
+//! header: about 1.5 pages measured on long_tail, up to 3 for short rows: review).
+static constexpr uint64_t PAGE_STATE_BYTES = 24ull << 10;
+
 std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, bool *built,
 	bool pages) const {
@@ -1115,10 +1119,35 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			RecoveryContext ctx;
 			ctx.map = &map;
 			ctx.allocated = &stage->pages.allocated;
-			// Step 1.5b: page states past the budget parked in DuckDB's buffer-managed memory, the recovered pages
-			// handed there too (owner: spill) -- the heap holds a budget of them, not every page the tail changed.
-			RecoverySpill spill(BufferManager::GetBufferManager(context));
-			ctx.spill = &spill;
+			// Step 1.5b: the path by the table's size (owner, 2026-12-07; measured). The pages the tail changed (the
+			// summary's, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory limit, redo in
+			// log order on the heap -- no copy of the records, nothing evicted --; past it, the records redo needs kept
+			// by page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot table's records touch
+			// its pages at random: an LRU of their states thrashed), the heap holding the pages undo may reach.
+			BufferManager &buffers = BufferManager::GetBufferManager(context);
+			const FuzzySummary &summary = Fuzzy(context);
+			uint64_t changed = 0;
+			for (uint64_t u : key) {
+				auto s = summary.units.find(u);
+				if (s != summary.units.end()) {
+					changed += s->second.finished.size() + s->second.open.size();
+				}
+			}
+			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too.
+			const char *forced = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
+			const bool by_page =
+				(forced && std::string(forced) == "1") ||
+				changed * PAGE_STATE_BYTES > std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 8);
+			std::unique_ptr<RecoverySpill> spill;
+			if (by_page) {
+				// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed,
+				// so a page changed ten million times costs its state alone (review).
+				spill.reset(new RecoverySpill(buffers, changed * PAGE_STATE_BYTES));
+				ctx.spill = spill.get();
+				DUCKDB_LOG_DEBUG(context, "mssql_backup: %s.%s recovered by page (%llu changed pages, %llu buckets)",
+								 t.schema_name, t.name, static_cast<unsigned long long>(changed),
+								 static_cast<unsigned long long>(spill->Buckets()));
+			}
 			auto grow = [&context, &memory, reading](uint64_t bytes) {
 				if (context.IsInterrupted()) {
 					throw InterruptException();
@@ -1126,9 +1155,22 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 				memory->Hold(reading + bytes);
 			};
 			RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
-			// The recovered pages, rendered, in DuckDB's buffer-managed memory (RecoverRecords handed them there and
-			// kept none: a page that did not fit made its unit unrecoverable and was taken back).
-			auto spilled = spill.Pages();
+			// The recovered pages, rendered, in DuckDB's buffer-managed memory: handed there by RecoverRecords by page,
+			// else rendered from its heap here, each state given back as it goes (a page that did not fit made its unit
+			// unrecoverable: none of its pages kept).
+			std::shared_ptr<SpilledPages> spilled;
+			if (spill) {
+				spilled = spill->Pages();
+			} else {
+				spilled = std::make_shared<SpilledPages>(buffers);
+				std::vector<uint8_t> rendered;
+				for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
+					if (it->second.Render(rendered)) {
+						spilled->Put(it->first, rendered.data(), rendered.size());
+					}
+				}
+				spilled->Seal();
+			}
 			out->spilled = spilled;
 			out->pages.source = std::move(spilled);
 			for (auto &f : state.formatted) {

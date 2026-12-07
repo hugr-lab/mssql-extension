@@ -1593,6 +1593,20 @@ test-backup-read-ahead:
 	MSSQL_TEST_BACKUP_READ_AHEAD=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
 		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests through the read-ahead"
 
+# Spec 090 D11 step 1.5b: the backup SQL tests with every table's recovery by page (MSSQL_TEST_BACKUP_BY_PAGE=1), the
+# path a table takes only when its changed pages' states pass an eighth of memory_limit -- the committed samples'
+# tables never do. As the lanes above, the variable is checked to take effect first (a recovered scan logs that its
+# table was recovered by page), or a renamed variable would make the lane a second default run, green.
+test-backup-by-page:
+	@test "$$(MSSQL_TEST_BACKUP_BY_PAGE=1 build/release/duckdb -unsigned -csv -noheader -c "SET logging_storage = 'memory'; \
+		CALL enable_logging(level := 'debug'); \
+		SELECT count(*) FROM mssql_backup_scan('test/data/backup/tail_window/tail_window_full.bak', 'dbo', 'stale_update', \
+			recovery := true); \
+		SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%recovered by page%';" | tail -1)" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_BY_PAGE=1 did not recover a table by page" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_BY_PAGE=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests with every table recovered by page"
+
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).
 # Any release build; ci.yml's build job runs it on every pull request, and the oracle lane runs the

@@ -67,24 +67,31 @@ int main() {
 		Check(large.Get(7, out) && out == big, "a value past one block: a block of its own, read back");
 	}
 
-	std::cout << "RecoverySpill: a state parked again and again does not grow the spill" << std::endl;
+	std::cout << "RecoverySpill: records kept by bucket past the memory limit, read back once in their order"
+			  << std::endl;
 	{
-		RecoverySpill spill(buffers);
-		constexpr uint64_t KEYS = 50;
-		std::vector<uint8_t> out;
-		bool same = true;
-		for (uint32_t round = 0; round < 400 && same; round++) {
-			for (uint64_t k = 0; k < KEYS; k++) {
-				spill.Park(k, Bytes(k, round, 9000));
-			}
-			for (uint64_t k = 0; k < KEYS && same; k++) {
-				same = spill.Unpark(k, out) && out == Bytes(k, round, 9000);
-			}
+		RecoverySpill spill(buffers, 64ull << 20);
+		const size_t buckets = spill.Buckets();
+		Check(buckets >= 4, "buckets for 64 MB of records: " + std::to_string(buckets));
+		std::vector<std::vector<uint8_t>> expected(buckets);
+		for (uint64_t k = 0; k < 6000; k++) {  // ~60 MB of entries of 10 KB
+			const auto b = Bytes(k, 2, 10000);
+			const size_t bucket = k % buckets;
+			spill.Keep(bucket, b.data(), b.size());
+			expected[bucket].insert(expected[bucket].end(), b.begin(), b.end());
 		}
-		Check(same, "every state taken back as it was parked, 400 rounds");
-		Check(spill.ParkedBlockBytes() < 8 * buffers.GetBlockSize(),
-			  "the parked store compacted: " + std::to_string(spill.ParkedBlockBytes()) +
-				  " bytes of blocks for 50 states parked 400 times");
+		bool same = true;
+		std::vector<uint8_t> out;
+		const auto into = [&out](const uint8_t *data, size_t size) { out.insert(out.end(), data, data + size); };
+		for (size_t bucket = 0; bucket < buckets && same; bucket++) {
+			out.clear();
+			spill.Read(bucket, into);
+			same = out == expected[bucket];
+		}
+		Check(same, "every bucket streamed back in the order kept");
+		out.clear();
+		spill.Read(0, into);
+		Check(out.empty(), "a bucket read once: let go");
 		for (uint64_t k = 0; k < 10; k++) {
 			spill.Emit(k, Bytes(k, 9, 8192));
 		}
