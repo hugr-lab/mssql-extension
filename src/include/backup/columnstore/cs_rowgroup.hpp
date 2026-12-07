@@ -82,10 +82,13 @@ public:
 	//! columns' blobs are read here.
 	//! `fetch` (spec 088 task 7b) its blobs' pages: the scan's, each extent read once a chunk; null: the store's.
 	//! `run` (7b) its projected columns' blobs read side by side before they are decoded; null: one after another.
+	//! `ahead` (spec 097 task 10, 1) a blob's leaves read ahead of its walk -- its segments, its dictionaries, its
+	//! values off row (ReadBlob, ReadOffRowEntry); none by default.
 	RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 				   const ColumnstorePartition &partition, const Rowgroup &rowgroup, std::vector<int32_t> column_ids,
 				   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap,
-				   BlobPageFetch fetch = BlobPageFetch(), BlobReadRunner run = BlobReadRunner());
+				   BlobPageFetch fetch = BlobPageFetch(), BlobReadRunner run = BlobReadRunner(),
+				   LobLeavesAhead ahead = LobLeavesAhead());
 	~RowgroupReader();
 
 	const vector<LogicalType> &Types() const {
@@ -134,7 +137,8 @@ private:
 	void Fail(Column &k, const std::string &why);
 
 	const PageStore &store_;
-	BlobPageFetch fetch_;  // its blobs' pages (the constructor's, else the store's)
+	BlobPageFetch fetch_;	// its blobs' pages (the constructor's, else the store's)
+	LobLeavesAhead ahead_;	// its blobs' leaves read ahead (the constructor's)
 	const CatalogTable &table_;
 	std::vector<int32_t> column_ids_;
 	vector<LogicalType> types_;

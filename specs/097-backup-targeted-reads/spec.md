@@ -1315,6 +1315,88 @@ The same rows in every run. A plain file has no container, so strict changes not
 
 **Left**: task 10 below, with what the columnstore and the values off row showed.
 
+## Task 10, step 1 (2026-12-07): a blob's leaves read ahead
+
+Task 9 measured a large blob -- a value stored off row, a columnstore's segment or dictionary -- read by one task a page
+at a time: 14 values of 8-32 MB at 100 ms in 20 s with 1-2 GETs in flight.
+
+**Built** (the owner's go-ahead, 2026-12-07).
+- `LeavesReadAhead` (backup_lob, DuckDB-free). Before an assembling walk of a value of `min_bytes` or more, the value is
+  mapped (`LobWalk::MapOnly`) and its leaves' pages kept in the walk's order. The walk's fetch reads a window of leaves
+  ahead (`LobLeavesRead`) when it reaches the window's first leaf. During the map, a node's children of links are read
+  ahead before the map reads the first: the walk now tells its sink a node's children before it descends
+  (`LobSink::Children`, asked only of a sink that wants them: `WantsChildren`), so a level of the tree is a round, not a
+  page after another. A map that fails, whatever the error, gives the walk its own fetch: the walk meets in its own
+  order what it met before (a pending leaf before a later page's I/O error is NULL under `fuzzy := 'warn'`, as it was)
+  and says it as it did.
+- `LeavesAheadFor` (backup_files, DuckDB):
+  - `min_bytes` is three cache blocks, 6 MiB with DuckDB's default.
+  - A window is as large as `BoundFile::ReadInOrder`'s wave, up to 16 × 8 MiB, but every thread's together a sixteenth
+    of `memory_limit` at most: each of DuckDB's threads may walk a value at once.
+  - Its read takes the extents a window's leaves lie in, each once, through the first of its leaves' pages that is
+    live. It cuts them into up to 16 runs read side by side (`RunSideBySide`). Each run's extents are read in turn by
+    `PageStore::PrefetchExtent`, located as the decode locates them, not decoded, and kept by DuckDB's external file
+    cache for the walk.
+  - Errors are dropped, and an interrupt ends a run.
+- Where:
+  - the scan's values off row (`RecordStager::ReadLeavesAhead`, its three assembling walks);
+  - a columnstore rowgroup's blobs (`RowgroupReader`: segments, dictionaries and values off row, through `ReadBlob` /
+    `ReadOffRowEntry`).
+
+  Both only where `LeavesAheadPay`: not `max_threads := 1`, DuckDB's threads more than 1 and ASYNC threads, and as
+  `ReadAheadPays` -- a
+  remote file whose reads are kept, a container read by the search (`MSSQL_TEST_BACKUP_READ_AHEAD=1`: a local one
+  too). Restore mode's and the change listing's walks are as before.
+- Task 10's item 7 is dropped (the owner, 2026-12-07): `ColumnstoreReadBound` reads IAM pages the open already holds.
+  A test that failed every read inside side-by-side jobs found none of its reads reaching the file.
+
+**Measured** (MinIO behind the delay proxy, main against this, open + scan, the median of 5 runs, of 3 where marked; the
+same rows and GETs):
+
+| | 20 ms | 100 ms | in flight |
+|---|---|---|---|
+| 14 values of 8-32 MB, MS_XPRESS | 5.8 → 4.2 s | 20.2 → 10.8 s | 2 → 13 |
+| 14 values of 8-32 MB, plain | 4.9 → 3.2 s | 17.8 → 9.6 s | 1 → 13 |
+| one column of 8.4 MB segments, plain | 1.28 → 1.07 s | 3.4 → 3.0 s | 4 → 7 |
+| one column of 8.4 MB segments, MS_XPRESS (3 runs) | 1.36 → 1.25 s | 4.1 → 4.0 s | 4 → 5 |
+| CCI of 10M rows, every column (one column's segments 6.4 MB) | 1.58 → 1.71 s | 3.84 → 3.59 s | 38 → 40 |
+| CCI of 10M rows, one column (3.2 MB segments: not read ahead) | 1.39 → 1.57 s | 4.23 → 4.01 s | 12 |
+| 10,000 values of 24 KB (3 runs: not read ahead) | 1.95 → 1.94 s | 4.05 → 3.95 s | 15 |
+
+- The rows read through main's code differ by the lab's spread, about 0.2 s at 20 ms.
+- A first build read ahead a value of one cache block or more. The columnstore of 10M rows (segments of 1-3 MB) then
+  read 1.3 → 1.8 s at 20 ms (3 runs: 1.1-1.6 s against 1.0-1.8 s), so the threshold is three blocks: below that a map
+  round and a leaves round cost about what the blocks one after another do.
+- Why 2× and not more:
+  - a value is still three rounds -- its root, a level of internal pages, its leaves;
+  - a chunk's values are read one after another;
+  - a compressed segment's blocks are located by the search before they are read, which reading ahead does not take
+    out (MS_XPRESS segments: no gain).
+
+- A fresh review (no bug found), fixed:
+  - Every value off row walked copied the scan's fetch, and every node of links built its children's list, read ahead
+    or not. Now `AssembleFetch` hands the fetch itself over where nothing is read ahead, and the walk lists children
+    only for a sink that wants them. Measured locally, within the spread: 10,000 values of 24 KB 0.097 / 0.105 s,
+    the 14 large values 0.52 / 0.55 s.
+  - A window was a single reader's wave. Each task's now has its share of the sixteenth.
+  - The map let an error other than a FormatError out (a later page's I/O error before a pending leaf's NULL).
+  - With no ASYNC threads the windows were read on the walk's thread: the map's round for nothing.
+  - A test could not fail on what it named: the map's own refusal is now checked to throw nothing.
+
+**Tests.**
+- `test_backup_lob`: a value read ahead is the value. A level's nodes are read ahead before the map reads the first, and
+  each window of leaves before the walk reaches its first leaf. Under `min_bytes`, or with no read, the walk is as
+  before. A tree the map refuses gives the walk's own error.
+- `test_backup_warm_gate` (the fake remote file system, 64 KiB cache blocks): the threshold and window, and the leaves'
+  extents read side by side (16 extents, 13 at once). The walk then reads them from DuckDB's cache: 1 read against 23
+  with nothing read ahead. The one read is an extent `PrefetchExtent` does not find, by its contract never `expected`.
+  The test also found the first build reading an extent through its first listed page only, which may not be live.
+
+**Left (task 10).**
+- The leaves of a chunk's values read ahead together: the large values above would take about three rounds a chunk,
+  not a value.
+- Where a compressed columnstore's time goes.
+
 ## Testing and acceptance
 
 - **Equality.**

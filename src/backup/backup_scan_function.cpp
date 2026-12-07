@@ -532,6 +532,9 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	//! pool (ScanReadAhead: its depth DuckDB's read_ahead_depth, its backlog bounded by a memory reservation); null
 	//! where it does not pay (ReadAheadPays).
 	std::unique_ptr<ScanReadAhead> read_ahead;
+	//! Spec 097 task 10 (1): a value's or a blob's leaves read ahead of its walk (LeavesAheadFor, over the store the
+	//! walk reads); not where it does not pay (LeavesAheadPay).
+	bool leaves_ahead = false;
 	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
 	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
 	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
@@ -933,6 +936,8 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	}
 }
 
+static bool ReadsAhead(const ScanBindData &data);
+
 //! Spec 097 task 4 part 2: whether reading a unit's blocks ahead of its decode pays -- a rowstore's units (a
 //! columnstore's rowgroups read their blobs side by side, 088 7b), more than one task, a remote file among the
 //! backup's (a local file's read costs what the decode's own does), and every file's reads kept for the decode that
@@ -943,6 +948,22 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 	if (state.columnstore || state.max_threads <= 1) {
 		return false;
 	}
+	return ReadsAhead(data);
+}
+
+//! Spec 097 task 10 (1): whether a value's or a blob's leaves are read ahead of its walk -- the call reads side by side
+//! (not max_threads := 1, DuckDB's threads more than 1, ASYNC threads; one task may read them, a table of few rows or
+//! rowgroups), and as ReadAheadPays reads: a remote file whose reads are kept, a container read by the search.
+bool LeavesAheadPay(ClientContext &context, const ScanBindData &data) {
+	auto &scheduler = TaskScheduler::GetScheduler(context);
+	if (data.max_threads == 1 || scheduler.NumberOfThreads() <= 1 || scheduler.NumberOfAsyncThreads() == 0) {
+		return false;  // with no ASYNC threads a window is read on the walk's thread: the map's round for nothing
+	}
+	return ReadsAhead(data);
+}
+
+//! ReadAheadPays' and LeavesAheadPay's common part: the files and the layout.
+static bool ReadsAhead(const ScanBindData &data) {
 	// A container's blocks under strict_layout are read through its chain's walk, which decodes: nothing is read
 	// ahead for them (PageIndex::PrefetchExtent), and a job would cost its scheduling for nothing.
 	const PageIndex &index = data.catalog->pages->index;
@@ -1064,6 +1085,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	if (ReadAheadPays(data, *state)) {
 		state->read_ahead = ScanReadAhead::Create(context);	 // null under read_ahead_depth 0, or with no ASYNC threads
 	}
+	state->leaves_ahead = LeavesAheadPay(context, data);
 	// D17: the call's max_memory, DuckDB's memory_limit at most; half of it for the reservations.
 	auto &buffers = BufferManager::GetBufferManager(context);
 	const idx_t limit = buffers.GetMaxMemory();
@@ -1143,6 +1165,9 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 		}
 	};
 	local->stager->MapOffRow(global.lob_output != DConstants::INVALID_INDEX);
+	if (global.leaves_ahead) {
+		local->stager->ReadLeavesAhead(LeavesAheadFor(execution.client, store));
+	}
 	// A value stored off row on a Pending page, as the policy treats an in-row one: NULL under 'warn'
 	// (said once a table and scan) and 'ignore', the scan refused under 'error' (review of #591).
 	local->stager->PendingValuesAsNull(FuzzyModeOf(execution.client, data.fuzzy, data.function.c_str()) !=
@@ -2066,9 +2091,10 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 						result.ExecuteTasksSynchronously(*ctx);
 					};
 				}
-				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
-																	 *data.entry, ip, g, global.staged, data.Forms(),
-																	 local.bitmap, std::move(fetch), std::move(run)));
+				local.rowgroup.reset(new columnstore::RowgroupReader(
+					*data.catalog->pages->store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(),
+					local.bitmap, std::move(fetch), std::move(run),
+					global.leaves_ahead ? LeavesAheadFor(context, store) : LobLeavesAhead()));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).

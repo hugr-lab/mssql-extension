@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <map>
+#include <utility>
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
@@ -398,6 +400,71 @@ std::unique_ptr<InOrderReads> BoundFile::ReadInOrder(uint64_t from, uint64_t to)
 									   BufferManager::GetBufferManager(context).GetMaxMemory() / 16);
 	wave = std::max<uint64_t>(piece, wave / piece * piece);
 	return std::unique_ptr<InOrderReads>(new FileReadAhead(*this, context, from, to, piece, wave));
+}
+
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store) {
+	LobLeavesAhead ahead;
+	const uint64_t block = CacheBlockBytes(context);
+	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	// A window as BoundFile::ReadInOrder's wave, up to 16 ranges' worth of 8 MiB, but every thread's at once a
+	// sixteenth of memory_limit at most: each of DuckDB's threads may walk a value (the review: a wave is sized for one
+	// reader).
+	const size_t runs = std::min<size_t>(16, std::max<size_t>(1, threads * 2));
+	const uint64_t per_thread =
+		BufferManager::GetBufferManager(context).GetMaxMemory() / 16 / std::max<size_t>(1, threads);
+	const uint64_t window =
+		std::max<uint64_t>(block, std::min<uint64_t>(runs * PassScanOptions().range_bytes, per_thread));
+	// Three cache blocks or more: the map's round and the leaves' cost less than the blocks one after another (task 10,
+	// measured: a columnstore of 10M rows, segments of a block or two, read slower at 20 ms with them).
+	ahead.min_bytes = 3 * block;
+	ahead.window_pages = static_cast<size_t>(std::max<uint64_t>(2, window / PAGE_SIZE));
+	ClientContext *ctx = &context;
+	ahead.read = [ctx, &store, runs](const std::vector<PagePointer> &pages) {
+		// Each extent once, with the pages of it the leaves name: the first that is live has it read (a mixed
+		// extent's other pages may not be).
+		std::vector<std::vector<PagePointer>> extents;
+		std::map<std::pair<uint16_t, uint32_t>, size_t> seen;
+		for (const auto &p : pages) {
+			const auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+			auto found = seen.find(key);
+			if (found == seen.end()) {
+				seen.emplace(key, extents.size());
+				extents.push_back({p});
+			} else if (!(extents[found->second].back() == p)) {
+				extents[found->second].push_back(p);
+			}
+		}
+		const size_t count = std::min(runs, extents.size());
+		if (count <= 1) {
+			return;	 // one extent: the walk's own read
+		}
+		std::vector<std::function<void()>> jobs;
+		for (size_t r = 0; r < count; r++) {
+			const size_t from = extents.size() * r / count;
+			const size_t to = extents.size() * (r + 1) / count;
+			jobs.push_back([ctx, &store, &extents, from, to]() {
+				PrefetchCursor cursor;
+				for (size_t i = from; i < to; i++) {
+					for (const auto &page : extents[i]) {
+						if (ctx->IsInterrupted()) {
+							return;	 // the walk's own check says it
+						}
+						try {
+							if (store.PrefetchExtent(page.file, page.page, cursor)) {
+								break;
+							}
+						} catch (InterruptException &) {
+							return;
+						} catch (...) {
+							break;	// dropped: the walk reads the extent again and meets what failed, in its own words
+						}
+					}
+				}
+			});
+		}
+		RunSideBySide(jobs);
+	};
+	return ahead;
 }
 
 PassMapper BoundPassMapper(const PassScanOptions &options) {

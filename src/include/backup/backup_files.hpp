@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include "backup/backup_lob.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_source.hpp"
 
@@ -102,6 +103,15 @@ void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
 //! is (the scan's units, a log tail read in order), so the backup SQL tests run through the read-ahead
 //! (make test-backup-read-ahead, a CI lane).
 bool ReadsAheadLocally();
+//! Spec 097 task 10 (1): the read-ahead of a value's or a blob's leaves for the walks over `store` on this statement
+//! (RecordStager::ReadLeavesAhead, the columnstore's RowgroupReader): a value of three cache blocks or more, its leaves
+//! a window at a time, as BoundFile::ReadInOrder's wave but every thread's at once a sixteenth of memory_limit at most.
+//! Its read: the extents a window's leaves lie in, each once, cut into runs read side by side (RunSideBySide: DuckDB's
+//! ASYNC pool, each run's thread bound to the calling thread's files), a run's extents located and read in turn as the
+//! decode locates them and not decoded (PageStore::PrefetchExtent), kept for the walk by DuckDB's external file cache.
+//! Its errors are dropped -- the walk meets them again -- and a run stops at an interrupt. Where it pays is the
+//! caller's to decide.
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store);
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();

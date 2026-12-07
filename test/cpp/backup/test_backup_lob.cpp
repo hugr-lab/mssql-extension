@@ -419,6 +419,87 @@ int main() {
 		Check(record(503, 0).empty(), "a length past the slot array: none");
 	}
 
+	std::cout << "A value's leaves read ahead of its walk (spec 097 task 10, 1)" << std::endl;
+	{
+		// An in-row root of level 1 over two INTERNAL nodes, two leaves each, every leaf on a page of its own.
+		Pages q;
+		q.pages[600] = TextPage(600, {Data("aaaa")});
+		q.pages[601] = TextPage(601, {Data("bbbb")});
+		q.pages[602] = TextPage(602, {Data("cccc")});
+		q.pages[603] = TextPage(603, {Data("dddd")});
+		q.pages[610] = TextPage(610, {InternalAt({{4, 600, 0}, {8, 601, 0}}, 0)});
+		q.pages[611] = TextPage(611, {InternalAt({{4, 602, 0}, {8, 603, 0}}, 0)});
+		const std::string root = Root({{8, 610, 0}, {16, 611, 0}}, 4, 1);
+		const OffRowPointer pointer =
+			ParseOffRowPointer(reinterpret_cast<const uint8_t *>(root.data()), root.size(), "the test value");
+		LobUnits units;
+		units.lob = UNIT;
+		// What the walk fetches and what is read ahead, in the order it happens.
+		std::vector<std::string> events;
+		LobPageFetch logged = [&](const PagePointer &at, Page &out) {
+			events.push_back("F" + std::to_string(at.page));
+			q.Fetch()(at, out);
+		};
+		LobLeavesAhead ahead;
+		ahead.read = [&](const std::vector<PagePointer> &pages) {
+			std::string e = "R";
+			for (const auto &page : pages) {
+				e += std::to_string(page.page) + ",";
+			}
+			events.push_back(e);
+		};
+		ahead.min_bytes = 16;
+		ahead.window_pages = 2;
+		auto walk = [&](const LobPageFetch &fetch) {
+			MapSink s;
+			WalkLob(fetch, pointer, units, LobWalk::Assemble, 1 << 20, "the test value", s);
+			return s.data;
+		};
+		const std::string value = walk(LeavesReadAhead(logged, pointer, 16, units, 1 << 20, "the test value", ahead));
+		auto joined = [&]() {
+			std::string all;
+			for (const auto &e : events) {
+				all += e + " ";
+			}
+			return all;
+		};
+		Check(value == "aaaabbbbccccdddd", "the value read ahead is the value");
+		Check(joined() == "R610,611, F610 F611 F610 R600,601, F600 F601 F611 R602,603, F602 F603 ",
+			  "a level's nodes read ahead before the map reads the first, each window of leaves before the walk "
+			  "reaches its first leaf (" +
+				  joined() + ")");
+		events.clear();
+		const std::string under = walk(LeavesReadAhead(logged, pointer, 15, units, 1 << 20, "the test value", ahead));
+		Check(under == "aaaabbbbccccdddd" && joined().find('R') == std::string::npos,
+			  "a value under min_bytes: nothing read ahead, no map (" + joined() + ")");
+		events.clear();
+		LobLeavesAhead none = ahead;
+		none.read = nullptr;
+		walk(LeavesReadAhead(logged, pointer, 16, units, 1 << 20, "the test value", none));
+		Check(joined() == "F610 F600 F601 F611 F602 F603 ", "no read given: the walk as before (" + joined() + ")");
+		// A tree the map refuses: the walk itself meets the error and says it, in its own words.
+		q.pages[612] = TextPage(612, {InternalAt({{4, 600, 0}, {100000, 601, 0}}, 0)});
+		const std::string bad = Root({{8, 612, 0}, {16, 611, 0}}, 4, 1);
+		const OffRowPointer bad_pointer =
+			ParseOffRowPointer(reinterpret_cast<const uint8_t *>(bad.data()), bad.size(), "the test value");
+		LobPageFetch fetch;
+		bool mapped = true;
+		try {
+			fetch = LeavesReadAhead(logged, bad_pointer, 16, units, 1 << 20, "the test value", ahead);
+		} catch (...) {
+			mapped = false;
+		}
+		std::string error;
+		try {
+			MapSink s;
+			WalkLob(fetch, bad_pointer, units, LobWalk::Assemble, 1 << 20, "the test value", s);
+		} catch (std::exception &e) {
+			error = e.what();
+		}
+		Check(mapped && error.find("where its parent claims 8") != std::string::npos,
+			  "a tree the map refuses: nothing thrown by it, the walk's own error (" + error + ")");
+	}
+
 	std::cout << (failures ? "FAILED" : "PASSED") << " (" << failures << " failure(s))" << std::endl;
 	return failures ? 1 : 0;
 }

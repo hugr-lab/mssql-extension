@@ -1792,6 +1792,11 @@ flowchart LR
   from the chunk's budget), and a table whose values lie off row on at least as many pages as its rows' own
   (`UnitPagesOf`'s `>=`; the off-row units' IAM chains counted when the scan cuts the partition, kept with an attached
   backup) is cut into a task's share each.
+  A value of three cache blocks or more (task 10, step 1) has its leaves read ahead of its walk (`LeavesReadAhead`,
+  DuckDB-free; `LeavesAheadFor`): mapped first, a node's children of links read side by side before the map reads the
+  first (`LobSink::Children`), then its leaves' extents a window at a time, side by side through
+  `PageStore::PrefetchExtent`, kept by DuckDB's external file cache for the walk. The scan's values off row and a
+  columnstore rowgroup's blobs, where the scan reads ahead (`LeavesAheadPay`).
   A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
   side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side

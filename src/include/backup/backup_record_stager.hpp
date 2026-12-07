@@ -99,6 +99,11 @@ public:
 	//! Build each row's `_mssql_lob` map (LastRowLobMap): every value of the row stored off row,
 	//! projected or not. Off: no map is built.
 	void MapOffRow(bool on);
+	//! Spec 097 task 10 (1): a value stored off row of `ahead.min_bytes` or more has its leaves read ahead of its
+	//! assembling walk (LeavesReadAhead), a window at a time; none by default.
+	void ReadLeavesAhead(LobLeavesAhead ahead) {
+		leaves_ahead_ = std::move(ahead);
+	}
 	//! A value stored off row on a page that became live while the backup ran (PendingPageError: its
 	//! content in the log tail only) is read as NULL when on, counted in PendingValues, the row read; off,
 	//! a PendingValueError is the caller's (fuzzy := 'error'). Review of #591: it failed the scan whatever the
@@ -309,6 +314,9 @@ private:
 	template <class WALK>
 	bool UnlessPending(WALK &&walk);
 	const LobPageFetch &Fetch(const std::string &what) const;
+	//! The pages an assembling walk of `p` reads: Fetch's itself (no copy), or with its leaves read ahead where
+	//! ReadLeavesAhead says (kept until the next value's).
+	const LobPageFetch &AssembleFetch(const std::string &what, const PreparedValue &p);
 
 	std::string table_;
 	std::vector<Column> columns_;
@@ -318,6 +326,8 @@ private:
 	const RowsetLayout *layout_ = nullptr;
 	const LobPageFetch *fetch_ = nullptr;
 	LobUnits units_;
+	LobLeavesAhead leaves_ahead_;
+	LobPageFetch ahead_fetch_;	// AssembleFetch's, for one value's walk
 	bool map_off_row_ = false;
 	//! The layout's variable columns, for the map, ascending catalog column id.
 	struct MapColumn {

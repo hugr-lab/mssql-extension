@@ -31,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,6 +39,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_files.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_pass_search.hpp"
@@ -1016,6 +1018,74 @@ int main() {
 			}
 		}
 		Check(equal, "a log backup's records and transactions read remotely, ahead, as the local file's");
+	}
+
+	// Spec 097 task 10 (1): LeavesAheadFor's read -- the extents a window of a value's leaves lie in, each read once,
+	// side by side, kept by DuckDB's cache for the walk that follows. Pages of the sample's system tables stand for the
+	// leaves (their mixed extents: live pages in extents of their own), 64 KiB cache blocks (a block an extent).
+	{
+		Run(con, "SET external_file_cache_remote_max_block_size = 65536");
+		ClearCache(con);
+		auto headers = OpenBackupHeaders(context, {remote});
+		auto pages = OpenBackupPages(context, *headers);
+		const BootstrapTables tables = Bootstrap(*pages);
+		std::vector<PagePointer> leaves;
+		std::set<uint64_t> extents;
+		for (const std::string &name : {"sysschobjs", "syscolpars", "sysrscols", "sysrowsets", "sysallocunits",
+										"sysiscols", "sysobjvalues", "sysidxstats"}) {
+			const SysObject *object = tables.SystemObject(name);
+			const SysAllocUnit *unit = object ? tables.FindInRowUnit(tables.BaseLayout(object->id).rowset_id) : nullptr;
+			if (!unit) {
+				continue;
+			}
+			const AuPages chain = ReadIamChain(*pages->store, unit->first_iam, unit->auid);
+			for (const auto &page : chain.single_pages) {
+				leaves.push_back(page);
+				extents.insert((static_cast<uint64_t>(page.file) << 32) | (page.page - page.page % PAGES_PER_EXTENT));
+			}
+		}
+		const LobLeavesAhead ahead = LeavesAheadFor(context, *pages->store);
+		Check(ahead.read && ahead.min_bytes == 3 * 65536 && ahead.window_pages >= 2,
+			  "a value of three cache blocks or more is read ahead, a window at a time (" +
+				  std::to_string(ahead.window_pages) + " pages)");
+		StatementFiles bound_files(context, ByteSource::Open(context, {local}));
+		FileBinding other;	// files bound on the thread, as a scan's are: RunSideBySide reads side by side
+		other.backup = 99;
+		other.files = &bound_files;
+		other.file_of = {0};
+		ClearCache(con);
+		state.Reset();
+		state.delay_ms = 20;
+		{
+			BindFiles bind(other);
+			ahead.read(leaves);
+		}
+		state.delay_ms = 0;
+		const int64_t read_ahead = state.reads;
+		Check(extents.size() > 2 && read_ahead > 0 && state.most > 1,
+			  "the leaves' extents read side by side (" + std::to_string(extents.size()) + " extents, " +
+				  std::to_string(read_ahead) + " reads, " + std::to_string(state.most.load()) + " at once)");
+		// As the scan's walk reads a value's pages (ReadThroughExtents): each one's extent loaded, the page read in it.
+		auto walk = [&]() {
+			bool same = true;
+			for (const auto &page : leaves) {
+				ExtentCopy extent;
+				Page out;
+				same = same && pages->store->LoadExtent(page.file, page.page, extent) &&
+					   pages->store->ReadIn(extent, page.page, out) && out.header.page_id.page == page.page;
+			}
+			return same;
+		};
+		const bool same = walk();
+		const int64_t after = state.reads - read_ahead;
+		ClearCache(con);
+		state.Reset();
+		walk();
+		const int64_t alone = state.reads;
+		// An extent PrefetchExtent does not find (its contract: never `expected`) is the walk's own read.
+		Check(same && after * 4 < alone, "the walk then reads them from DuckDB's cache: " + std::to_string(after) +
+											 " reads, " + std::to_string(alone) + " with nothing read ahead");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
 	}
 
 	if (failures) {

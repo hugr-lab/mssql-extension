@@ -2,6 +2,8 @@
 
 #include "backup/backup_record.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -198,6 +200,14 @@ struct Reader {
 		sink.Node(LobNode{at, slot, offset, expected, static_cast<uint8_t>(depth), static_cast<uint8_t>(type)});
 		const Expect child =
 			level == 0 ? Expect{Expect::Leaf, 0, false} : Expect{Expect::Inner, uint16_t(level - 1u), false};
+		if (sink.WantsChildren()) {
+			std::vector<PagePointer> pages;
+			pages.reserve(count);
+			for (uint16_t i = 0; i < count; i++) {
+				pages.push_back(ReadPagePointer(body, first + step * i + (wide ? 8 : 4)));
+			}
+			sink.Children(pages, level == 0);
+		}
 		uint64_t previous = 0;
 		for (uint16_t i = 0; i < count; i++) {
 			const size_t link = first + step * i;
@@ -362,6 +372,14 @@ LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const 
 		const Expect child =
 			level == 0 ? Expect{Expect::Leaf, 0, false} : Expect{Expect::Inner, uint16_t(level - 1u), false};
 		const size_t links = (pointer.size - ROOT_HEADER) / ROOT_LINK;
+		if (sink.WantsChildren()) {
+			std::vector<PagePointer> pages;
+			pages.reserve(links);
+			for (size_t i = 0; i < links; i++) {
+				pages.push_back(ReadPagePointer(r, ROOT_HEADER + ROOT_LINK * i + 4));
+			}
+			sink.Children(pages, level == 0);
+		}
 		uint64_t previous = 0;
 		for (size_t i = 0; i < links; i++) {
 			const size_t link = ROOT_HEADER + ROOT_LINK * i;
@@ -386,6 +404,83 @@ LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const 
 	}
 	}
 	return value;
+}
+
+namespace {
+
+//! A map-only walk's leaves, their pages in the walk's order; a node's children that are nodes of links read ahead
+//! (`read`, when given) before the walk reads the first: a level's pages a round, not one after another.
+class LeafPages : public LobSink {
+public:
+	explicit LeafPages(const LobLeavesRead &read) : read_(read) {}
+	std::vector<PagePointer> pages;
+	bool WantsChildren() const override {
+		return static_cast<bool>(read_);
+	}
+	void Children(const std::vector<PagePointer> &children, bool leaves) override {
+		if (!leaves && children.size() > 1 && read_) {
+			read_(children);
+		}
+	}
+	void Data(const uint8_t *data, size_t size) override {
+		(void)data;
+		(void)size;
+	}
+	void Node(const LobNode &node) override {
+		if (node.fragment_type == FRAGMENT_DATA) {
+			pages.push_back(node.page);
+		}
+	}
+
+private:
+	const LobLeavesRead &read_;
+};
+
+//! Where an assembling walk is among its value's leaves (LeavesReadAhead): the next leaf it reads, and the end of
+//! what is read ahead.
+struct LeavesAheadState {
+	std::vector<PagePointer> leaves;
+	size_t next = 0;
+	size_t read_to = 0;
+};
+
+}  // namespace
+
+LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &pointer, uint64_t length,
+							 const LobUnits &units, uint64_t max_bytes, const std::string &what,
+							 const LobLeavesAhead &ahead) {
+	if (!ahead.read || ahead.window_pages == 0 || length < ahead.min_bytes) {
+		return fetch;
+	}
+	LeafPages map(ahead.read);
+	try {
+		WalkLob(fetch, pointer, units, LobWalk::MapOnly, max_bytes, what, map);
+	} catch (...) {
+		// Whatever the map met, the walk meets in its own order (a pending leaf before a later page's I/O error is NULL
+		// under fuzzy := 'warn', as it was) and says as it did.
+		return fetch;
+	}
+	if (map.pages.size() < 2) {
+		return fetch;
+	}
+	auto state = std::make_shared<LeavesAheadState>();
+	state->leaves = std::move(map.pages);
+	const LobLeavesRead read = ahead.read;
+	const size_t window = ahead.window_pages;
+	return [fetch, read, window, state](const PagePointer &at, Page &out) {
+		LeavesAheadState &s = *state;
+		// The walk reads the leaves in the map's order, its internal pages between them: a leaf is the next one's
+		// page, and the first of a window not yet read has it read before it.
+		if (s.next < s.leaves.size() && s.leaves[s.next] == at) {
+			if (s.next >= s.read_to) {
+				s.read_to = std::min(s.leaves.size(), s.next + window);
+				read(std::vector<PagePointer>(s.leaves.begin() + static_cast<std::ptrdiff_t>(s.next),
+											  s.leaves.begin() + static_cast<std::ptrdiff_t>(s.read_to)));
+			}
+			s.next++;
+		}
+		fetch(at, out);
+	};
 }
 
 std::string ReadLobValue(const LobPageFetch &fetch, const std::string &pointer, uint64_t lob_unit,
