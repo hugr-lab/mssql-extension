@@ -208,8 +208,33 @@ log backups (R§8 phase 4 stays out).
     -- both passes equal to the passes over the whole tail; 1.3c, the switch: pass 1 through the map, each table
     recovered alone at its first bind (its pages over the catalog stage's, cached per table), the listings honest, the
     index of a whole table replaced by the moves the tail's splits log -- equal to RESTORE on every set and pair of
-    2019, 2022 and 2025. Still materialised: a recovered table's pages (step 1.4 keeps positions and redoes at the
-    scan), and no spill yet (1.5).
+    2019, 2022 and 2025. Still materialised: a recovered table's pages, and no spill yet (1.5).
+  - *Step 1.4, tried and dropped (2026-12-06, measured).* A recovered table's pages kept as recipes (each page's copy,
+    then the LSNs of the records redone and the undo actions resolved onto it) and made again at each read of a page,
+    the records read again through a cache of decoded log blocks (32 MiB). Equal to RESTORE, but on long_tail (below:
+    a 256 MB tail, one hot clustered table of 6,124 pages changed 286 times each) the recipes held 45 MB -- the pages
+    50 MB -- and a scan read 2.86 M log blocks for 3.5 M records: 9.1 s where the rendered pages took 0.003 s (11.1 s
+    against 1.7 s with the plan), the blocks from the OS's page cache; from a remote file, millions of requests. A
+    page's records are spread across the tail, a scan reads in page order: redo per page at the read is random I/O.
+    Reverted; so is B (a plan redoing only undo's pages, the rest at the scan), which would do the same for more pages.
+  - *Step 1.5, agreed with the owner (2026-12-06/07; terabyte backups of busy databases; with 097's session):* each
+    block of a table's tail is read once, in log order, and only what a statement asks for is kept, only while it
+    reads.
+    - 1.5a -- `mssql_backup_transaction_records` as the tail's scanner, user-facing and internal: a filter on the
+      table, its allocation units or a page pushed into the read (the log map's spans of those units read alone, the
+      rest of the tail passed over); `record BLOB`, the raw record, copied only when selected; the projection pushdown it
+      has (contents decoded, the summary read, only when selected) kept.
+    - 1.5b -- restore mode over the same scanner: one sequential pass over the table's records redoes the pages they
+      change (variant (a): the changed pages only; the others read from their copies), the open transactions undone
+      after; hot pages held parsed within a budget, the rest rendered into DuckDB structures -- a ColumnDataCollection
+      on the buffer manager, (page, image) rows indexed by page -- which DuckDB evicts to `temp_directory` under
+      `memory_limit` (owner: spill, a new decision -- 088 7b's precedent was a reservation refused by name). The scan
+      reads a changed page from it; it is let go when the statement ends (a backup is read once in the main cases).
+    - 1.5c -- 097's in-order read-ahead (`ReadInOrder`) on that pass once it is on main.
+    - Measured on long_tail (test/backup/gen/long_tail*.sql, FIXTURES=long_tail, not run by default: the backup
+      written into a FIFO and held in its last data pass while a workload grows the log by LONG_TAIL_MB under a
+      transaction left open): the map's bytes, the pass's pages and their spill, the scan's time, locally and through
+      097's latency lab (0, 20, 100 ms); then GBs of tail.
 
 ## PR plan
 

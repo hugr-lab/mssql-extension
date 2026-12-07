@@ -102,8 +102,8 @@ private:
 bool IsSplitBegin(const LogRecord &r);
 
 //! Spec 090 D11: records read again through a log map, one at a time in log order (a LogRecordSource's Next): the
-//! records of some allocation units through their spans, and, when asked, the allocation records, merged by LSN. A
-//! record's bytes are valid until the next call.
+//! records of some allocation units along their spans joined (a block several of them share read once), and, when
+//! asked, the allocation records, merged by LSN. A record's bytes are valid until the next call.
 class MapRecordCursor {
 public:
 	MapRecordCursor(const RandomAccess &stream, const LogMap &map, size_t header_bytes, std::vector<uint64_t> units,
@@ -113,6 +113,8 @@ public:
 	//! What its sources hold at most -- a block each (a log block is 60 KiB at most) and its records -- for the caller
 	//! to reserve (D17).
 	uint64_t MemoryBytes() const;
+	//! The same, known before one is made (its constructor reads the first blocks): a cursor with `allocation`'s.
+	static uint64_t MemoryBound(bool allocation);
 
 	//! One source of records (its units' spans, or the allocation records), a block of them at a time.
 	struct Source;

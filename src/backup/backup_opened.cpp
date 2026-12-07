@@ -1093,6 +1093,8 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			for (const auto &d : plan.defining) {
 				read.push_back(d.first);
 			}
+			const uint64_t reading = MapRecordCursor::MemoryBound(false);  // its sources' blocks, before it reads
+			memory->Hold(reading);
 			MapRecordCursor cursor(family.Stream(), map, header, read, false);
 			const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
 			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &page_out, bool whatever_allocated) {
@@ -1102,8 +1104,6 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			RecoveryContext ctx;
 			ctx.map = &map;
 			ctx.allocated = &stage->pages.allocated;
-			const uint64_t reading = cursor.MemoryBytes();	// its sources' blocks
-			memory->Hold(reading);
 			auto grow = [&context, &memory, reading](uint64_t bytes) {
 				if (context.IsInterrupted()) {
 					throw InterruptException();
@@ -1282,6 +1282,8 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			for (const auto &g : catalog_plan.guarded) {
 				catalog_units.push_back(g.first);  // not recovered, but whether the tail changed its rows is told
 			}
+			held = MapRecordCursor::MemoryBound(true);	// its sources' blocks, before it reads, beside the state
+			memory->Hold(LOG_CURSOR_BYTES + held);
 			MapRecordCursor catalog_cursor(family.Stream(), map, header, catalog_units, true);
 			const LogRecordSource catalog_next = [&catalog_cursor](LogRecord &r) { return catalog_cursor.Next(r); };
 			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
@@ -1289,7 +1291,6 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			};
 			RecoveryContext ctx;
 			ctx.map = &map;
-			held = catalog_cursor.MemoryBytes();  // its sources' blocks, beside the state as it grows
 			RecoveredState catalog = RecoverRecords(catalog_next, fetch, bounds, catalog_plan, grow, &ctx);
 			render(catalog, out->pages);  // pass 1's parsed pages given back as rendered
 			// A catalog table pass 1 could not recover -- a unit of it failed, or a guarded one whose rows the tail
