@@ -652,6 +652,9 @@ Over object storage the log is read ahead of its parsing: two waves of up to 128
 the reads pass it, whatever the log's length. It needs a remote file whose reads that cache keeps (on by default);
 with the cache off, DuckDB's `threads` at 1, or a scan's `max_threads := 1`, the log is read one chunk at a time. Measured on a 531 MB log
 backup behind 100 ms each way: its transactions listed in 4.8 s, 31.6 s before.
+The waves stay pinned while a consumer of `mssql_backup_transaction_records` is slow between its chunks: up to an
+eighth of `memory_limit` (under a limit below about 100 MiB, a few waves of 2 MiB), counted by DuckDB's buffer
+manager, beside the 4 MiB chunk the listing reserves itself.
 
 ## A differential over its full
 
