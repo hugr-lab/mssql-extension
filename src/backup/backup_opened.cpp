@@ -1028,9 +1028,6 @@ uint64_t RecoveredBackup::MemoryBytes() const {
 
 uint64_t RecoveredTable::MemoryBytes() const {
 	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64);
-	if (recipes) {
-		bytes += recipes->MemoryBytes();
-	}
 	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1039,11 +1036,6 @@ uint64_t RecoveredTable::MemoryBytes() const {
 	}
 	return bytes;
 }
-
-//! Spec 090 D11 step 1.4: the most the cache of a tail's decoded log blocks holds (reserved with the recovered tables):
-//! past it a scan reads a block again (the external file cache below it). A tail smaller is held whole: its bytes and
-//! its parsed records beside them (80 bytes a record, a record every 100 bytes of a busy block: twice the bytes).
-static constexpr uint64_t TAIL_BLOCK_CACHE_MAX = 32ull << 20;
 
 std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
@@ -1110,7 +1102,6 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			RecoveryContext ctx;
 			ctx.map = &map;
 			ctx.allocated = &stage->pages.allocated;
-			ctx.recipes = true;	 // step 1.4: the pages kept as recipes, made again by the scans
 			const uint64_t reading = cursor.MemoryBytes();	// its sources' blocks
 			memory->Hold(reading);
 			auto grow = [&context, &memory, reading](uint64_t bytes) {
@@ -1120,38 +1111,14 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 				memory->Hold(reading + bytes);
 			};
 			RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
-			// Step 1.4: the pages' states dropped, their recipes kept (RecoverRecords kept those of the pages it did
-			// not drop: a unit that failed has none), made again as a scan reads them -- each page's copy through the
-			// same store, its records through the backup's cache of its tail's blocks.
-			decltype(state.pages)().swap(state.pages);
-			if (!state.recipes.empty()) {
-				std::lock_guard<std::mutex> m(tables_memory_lock_);
-				if (!tail_blocks_) {
-					// Reserved with the tables as it is made (a refusal keeps nothing).
-					uint64_t tail = 0;
-					for (const auto &run : map.runs.Runs()) {
-						tail += run.length;
-					}
-					auto blocks = std::make_shared<LogBlockCache>(
-						family.Stream(), map.runs, header,
-						std::min<uint64_t>(TAIL_BLOCK_CACHE_MAX, tail * 2 + (256ull << 10)));
-					if (!tables_memory_) {
-						tables_memory_.reset(new ReservedBytes(BufferManager::GetBufferManager(context),
-															   "backup file \"" + path + "\": its recovered tables"));
-					}
-					tables_memory_->Hold(tables_bytes_ + blocks->Capacity());
-					tables_bytes_ += blocks->Capacity();
-					tail_blocks_ = std::move(blocks);
+			// Both forms reserved while the pages are rendered, each page's state given back as it is.
+			memory->Hold(state.MemoryBytes() + state.pages.size() * (PAGE_SIZE + 64));
+			std::vector<uint8_t> rendered;
+			for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
+				if (it->second.Render(rendered)) {	// one that does not fit made its unit unrecoverable
+					out->pages.pages[it->first] = rendered;
 				}
-				out->blocks = tail_blocks_;
 			}
-			const PageStore *copies = &store;  // the entry's (pages_), as the table's own store reads
-			const PageFetch replay_fetch = [copies](uint16_t file, uint32_t page, Page &page_out, bool) {
-				return copies->Fetch(file, page, page_out);
-			};
-			out->recipes =
-				std::make_shared<RecipePages>(std::move(state.recipes), plan.units, replay_fetch, out->blocks);
-			out->pages.source = out->recipes;
 			for (auto &f : state.formatted) {
 				if (std::binary_search(key.begin(), key.end(), f.first)) {
 					out->pages.formatted[f.first] = std::move(f.second);
@@ -1178,8 +1145,6 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			}
 			const std::string why = what + ": " + WithoutPrefix(e);
 			out->pages = RecoveredPages();
-			out->recipes.reset();
-			out->blocks.reset();
 			out->pages.base = &stage->pages;
 			out->unrecoverable.clear();
 			for (uint64_t u : key) {
@@ -1587,12 +1552,6 @@ bool OpenedBackup::Reweigh() {
 		}
 		for (const auto &t : recovered_tables_) {
 			bytes += t.second->MemoryBytes();
-		}
-	}
-	{
-		std::lock_guard<std::mutex> guard(tables_memory_lock_);
-		if (tail_blocks_) {
-			bytes += tail_blocks_->Capacity();
 		}
 	}
 	bytes += fuzziness_.MemoryBytes();

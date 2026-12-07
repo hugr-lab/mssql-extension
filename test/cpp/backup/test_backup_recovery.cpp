@@ -639,51 +639,7 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(100000);  // the whole tail before LastLSN; no checkpoint to find
-	// Spec 090 D11 step 1.4: every run keeps its pages' recipes too (as a table's recovery does), and each page made
-	// again from its recipe -- its copy, the records read again by LSN -- is the page recovery rendered, byte for byte.
-	RecoveryContext ctx;
-	ctx.recipes = !plan.allocation;
-	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
-	if (ctx.recipes) {
-		const RecordAtLsn record_at = [&tail](const Lsn &lsn, LogRecord &r, std::shared_ptr<const void> &) {
-			for (auto &b : tail.records) {
-				if (b.record.lsn.vlf == lsn.vlf && b.record.lsn.block == lsn.block && b.record.lsn.slot == lsn.slot) {
-					r = b.record;
-					r.bytes = b.bytes.data();
-					r.length = static_cast<uint16_t>(b.bytes.size());
-					return;
-				}
-			}
-			throw FormatError("no built record at " + lsn.ToDecimal());
-		};
-		Check(state.recipes.size() == state.pages.size(), "replay: a recipe for every page kept");
-		for (const auto &p : state.pages) {
-			std::vector<uint8_t> rendered, replayed;
-			p.second.Render(rendered);
-			auto recipe = state.recipes.find(p.first);
-			std::string why;
-			try {
-				if (recipe != state.recipes.end()) {
-					ReplayPage(recipe->second, fetch, record_at, plan.units, replayed);
-				}
-			} catch (FormatError &e) {
-				why = std::string(": ") + e.what();
-			}
-			size_t differ = 0;
-			while (differ < rendered.size() && differ < replayed.size() && rendered[differ] == replayed[differ]) {
-				differ++;
-			}
-			if (recipe != state.recipes.end() && !(replayed == rendered)) {
-				why += " (key " + std::to_string(p.first & 0xffffffff) + ", " +
-					   std::to_string(recipe->second.steps.size()) + " steps, from copy " +
-					   std::to_string(recipe->second.from_copy) + ", first difference at byte " +
-					   std::to_string(differ) + " of " + std::to_string(replayed.size()) + ")";
-			}
-			Check(recipe != state.recipes.end() && replayed == rendered,
-				  "replay: page " + p.second.id.ToString() + " made again from its recipe is the page rendered" + why);
-		}
-	}
-	return state;
+	return RecoverRecords(next, fetch, bounds, plan, grow);
 }
 
 static std::string PageInts(const RecoveredState &s, uint32_t page = 100) {

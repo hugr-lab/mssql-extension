@@ -249,12 +249,7 @@ struct RecoveredBackup {
 //! transactions' undone, over the catalog stage -- its pages lie over the stage's (RecoveredPages::base).
 struct RecoveredTable {
 	std::shared_ptr<const RecoveredBackup> stage;  // what its pages lie over, kept alive
-	//! Spec 090 D11 step 1.4: its pages as recipes (pages.source), made again as a scan reads them, their records
-	//! through the backup's one cache of its tail's decoded blocks (OpenedBackup's, counted there; null when it kept
-	//! no recipe). Both read the entry's pages and stream, as `store` does: a scan holds the entry while it reads.
 	RecoveredPages pages;
-	std::shared_ptr<const RecipePages> recipes;
-	std::shared_ptr<const LogBlockCache> blocks;
 	//! Its units recovery could not make exact, each with why (D7).
 	std::map<uint64_t, std::string> unrecoverable;
 	std::unique_ptr<PageStore> store;
@@ -431,9 +426,6 @@ private:
 	mutable std::mutex tables_memory_lock_;
 	mutable std::unique_ptr<ReservedBytes> tables_memory_;
 	mutable uint64_t tables_bytes_ = 0;
-	//! Spec 090 D11 step 1.4: the tail's decoded blocks the recovered tables' scans read their records through, one for
-	//! every table (made with the first; its capacity counted in tables_bytes_; tables_memory_lock_).
-	mutable std::shared_ptr<const LogBlockCache> tail_blocks_;
 	mutable FuzzinessMemo fuzziness_;
 	//! Held from a Reweigh's measure to its publication (review of #591: two at once could publish the
 	//! older, smaller measure last, the entry charged for less than it held).

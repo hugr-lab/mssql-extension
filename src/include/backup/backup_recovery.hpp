@@ -22,7 +22,6 @@
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -123,49 +122,10 @@ struct RecoveryPlan {
 	bool allocation = false;
 };
 
-//! Spec 090 D11 step 1.4: one change recovery made to a page, as replaying it makes it again: the record at `lsn`
-//! redone over the page, or an undo of it resolved onto this page and slot (a row a split moved is undone where it
-//! lies, not where its record logged it).
-struct PageStep {
-	enum class Kind : uint8_t {
-		//! The record redone (RedoRowRecord).
-		Redo,
-		//! A heap's or a LOB page's record undone from its images (UndoRowRecord).
-		UndoPhysical,
-		//! The row in `slot` removed: a clustered unit's inserted row (no record read).
-		UndoErase,
-		//! `slot` given the record's before image: a clustered unit's deleted row, over its ghost.
-		UndoSet,
-		//! The record's before image inserted at `slot`: a clustered unit's deleted row whose ghost is gone.
-		UndoInsert,
-		//! The record's change of the row in `slot` reverted: a clustered unit's MODIFY_ROW or MODIFY_COLUMNS.
-		UndoModify
-	};
-	Lsn lsn;
-	uint16_t slot = 0;
-	Kind kind = Kind::Redo;
-};
-
-//! Spec 090 D11 step 1.4: a recovered page kept as navigation -- what it is made from and the changes over it, in the
-//! order recovery made them --, never as its bytes: a scan makes it again (ReplayPage).
-struct PageRecipe {
-	PagePointer id;
-	uint64_t unit = 0;
-	//! Made from its copy; else laid out in the tail (an empty page of `unit` until its first step, a FORMAT_PAGE).
-	bool from_copy = false;
-	std::vector<PageStep> steps;
-
-	uint64_t MemoryBytes() const {
-		return sizeof(*this) + 32 + steps.capacity() * sizeof(PageStep);
-	}
-};
-
 //! What recovering a backup's own tail produced (restore mode).
 struct RecoveredState {
 	//! The pages redo or undo changed, by PageKey.
 	std::unordered_map<uint64_t, RecoveredPage> pages;
-	//! Spec 090 D11 step 1.4 (RecoveryContext::recipes): how each of `pages` is made again, by PageKey.
-	std::unordered_map<uint64_t, PageRecipe> recipes;
 	//! The PFS allocation bit (0x40) of each page whose PFS byte the tail changed, by PageKey.
 	std::unordered_map<uint64_t, bool> allocated;
 	//! The pages FORMAT_PAGE laid out in the tail for a recovered unit's rows, by allocation unit, whether the copy
@@ -253,45 +213,10 @@ struct RecoveryContext {
 	//! The PFS bits pass 1 recovered, by page, whole and after its undo: what a table's recovery -- which reads only
 	//! its own units' PFS records -- takes a page's allocation at LastLSN from first.
 	const std::unordered_map<uint64_t, bool> *allocated = nullptr;
-	//! Step 1.4: each page's recipe kept beside its state (RecoveredState::recipes), for a scan to make it again. Not
-	//! for pass 1, whose IAM pages are kept as they are.
-	bool recipes = false;
 };
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
 							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
 							  const RecoveryContext *context = nullptr);
-
-//! The record at an LSN of the tail read again into `out` (a LogBlockCache's RecordAt), its bytes valid while `hold`
-//! is kept. A FormatError when the tail has no record there.
-typedef std::function<void(const Lsn &lsn, LogRecord &out, std::shared_ptr<const void> &hold)> RecordAtLsn;
-//! Spec 090 D11 step 1.4: the page `recipe` names made again -- its copy (through `fetch`, as recovery read it) or an
-//! empty page of its unit, then each step in order, the records read again through `record_at` -- and rendered into
-//! `out` (PAGE_SIZE bytes): what recovery's own state of it rendered. `units` is the plan's (a page laid out again
-//! in the tail for another unit of the same table redoes that unit's records). A FormatError when the copy is not
-//! there, a record is not, or a step does not apply.
-void ReplayPage(const PageRecipe &recipe, const PageFetch &fetch, const RecordAtLsn &record_at,
-				const std::map<uint64_t, RecoveryUnit> &units, std::vector<uint8_t> &out);
-
-//! Spec 090 D11 step 1.4: a recovered table's pages as their recipes, each made again when a scan reads it (ReplayPage)
-//! -- its copy through `fetch`, its records through `blocks` --, the source of the table's RecoveredPages. Safe for
-//! concurrent reads.
-class RecipePages : public PageSource {
-public:
-	RecipePages(std::unordered_map<uint64_t, PageRecipe> recipes, std::map<uint64_t, RecoveryUnit> units,
-				PageFetch fetch, std::shared_ptr<const LogBlockCache> blocks);
-	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const override;
-	size_t Count() const {
-		return recipes_.size();
-	}
-	//! What it holds: the recipes, the units; the block cache's capacity is its owner's to count.
-	uint64_t MemoryBytes() const;
-
-private:
-	std::unordered_map<uint64_t, PageRecipe> recipes_;
-	std::map<uint64_t, RecoveryUnit> units_;
-	PageFetch fetch_;
-	std::shared_ptr<const LogBlockCache> blocks_;
-};
 
 }  // namespace backup
 }  // namespace mssql

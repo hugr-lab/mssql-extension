@@ -1648,8 +1648,7 @@ flowchart BT
     redo --> state["RecoveredState: pages (D8 model: header + slots),<br/>allocated, formatted by unit, unrecoverable"]
     undo --> state
     guard --> state
-    state --> overlay["RecoveredPages: the catalog stage's rendered pages + PFS overrides;<br/>a table's pages as recipes (RecipePages), made again at read"]
-    overlay --> replay["ReplayPage at a scan's read: the copy,<br/>then the recipe's steps, records through<br/>the tail's LogBlockCache"]
+    state --> overlay["RecoveredPages: rendered pages + PFS overrides"]
   ```
   A page under recovery is its 96-byte header and its slots' records (`RecoveredPage`, D8: an empty string an empty
   slot; records need not fit while recovery runs, the rendered page must, or its unit is unrecoverable). Redo takes a
@@ -1672,13 +1671,7 @@ flowchart BT
   recovered alone when a statement first binds it (`OpenedBackup::RecoveredTableOf`: its units' records only, the
   outcomes from the transaction table, its pages over the catalog stage's -- `RecoveredPages::base` --, kept per
   table, its reservation handed to the cache as the stage's is); undo finds a row a split moved where the split's
-  INSERT_ROWS put it, never through an index of the whole table. A recovered table keeps no page (D11 step 1.4): each
-  page it changed is a `PageRecipe` -- its copy or an empty page of its unit, then the changes recovery made in order,
-  each the LSN of a record redone or undone (the undo resolved onto a page and slot: a row a split moved is undone
-  where it lies) --, and a scan's read of it makes it again (`RecipePages`, the table's `RecoveredPages::source`:
-  `ReplayPage` over the copy, the records read again through the backup's one `LogBlockCache` of decoded tail blocks,
-  shared by its tables and its scans' tasks, capped at 32 MiB and reserved with the recovered tables). The recipes are
-  a few bytes a record; the pages' states exist only while the table's recovery runs. A full with its differential (PR 3) is recovered
+  INSERT_ROWS put it, never through an index of the whole table. A full with its differential (PR 3) is recovered
   with the differential's tail over the overlay
   (085 D12): the full's tail is not redone, every page it would change after the full's DCM reset being the
   differential's copy (measured equal to RESTORE of the pair). Not: lake mode (dropped, DQ-52).

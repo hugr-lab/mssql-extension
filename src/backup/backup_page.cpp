@@ -90,9 +90,11 @@ bool PageStore::FromRecovered(uint16_t file, uint32_t page, Page &out) const {
 	if (!recovered_) {
 		return false;
 	}
-	if (!recovered_->PageBytes(RecoveredPages::Key(file, page), out.bytes)) {
+	const std::vector<uint8_t> *p = recovered_->PageBytes(RecoveredPages::Key(file, page));
+	if (!p) {
 		return false;
 	}
+	out.bytes = *p;
 	out.header = ReadPageHeader(out.bytes.data());
 	return true;
 }

@@ -28,10 +28,9 @@ src/
                         # backup_crypto (spec 087: PVK / PFX / PEM keys, the unwrap, AES / 3DES CBC; OpenSSL) +
                         # backup_key_secret [DuckDB] (the mssql_backup_key secret, D3's selection; a computed
                         # key through duckdb-ext-common's secret_compute, D11-D14),
-                        # backup_log_tail (the MQTL tail's blocks and records, PR 5; LogRuns / ReadLogRecordAt / LogBlockCache, spec 090 D11) + backup_fuzzy (D11's
+                        # backup_log_tail (the MQTL tail's blocks and records, PR 5) + backup_fuzzy (D11's
                         # status: FuzzySummary, TableFuzziness) + backup_transactions_function (the log's
-                        # transactions and records), backup_recovery (spec 090 PR 1, restore mode; D11 step 1.4: PageRecipe / ReplayPage / RecipePages,
-                        # a recovered table's pages as recipes made again at a scan's read; RecoveredPage --
+                        # transactions and records), backup_recovery (spec 090 PR 1, restore mode: RecoveredPage --
                         # D8's page model --, RecoverTail -- the tail redone, the transactions open at LastLSN undone --,
                         # PlanRecovery's units and guards, DDL in the tail among them; the RecoveredPages overlay a
                         # second PageStore reads first),

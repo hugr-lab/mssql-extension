@@ -208,20 +208,8 @@ log backups (R§8 phase 4 stays out).
     -- both passes equal to the passes over the whole tail; 1.3c, the switch: pass 1 through the map, each table
     recovered alone at its first bind (its pages over the catalog stage's, cached per table), the listings honest, the
     index of a whole table replaced by the moves the tail's splits log -- equal to RESTORE on every set and pair of
-    2019, 2022 and 2025; 1.4, a recovered table's pages kept as recipes (`PageRecipe`: the copy or an empty page of its
-    unit, then each change as the LSN of the record redone or undone, an undo resolved onto its page and slot -- a few
-    bytes a record) and made again at a scan's read (`ReplayPage`, `RecipePages` as the table's page source), their
-    records through one `LogBlockCache` of the backup (decoded blocks, LRU, capped at 32 MiB, reserved with the
-    recovered tables, shared by every table and scan task). The property is checked where recovery is: every unit test
-    and `fuzz_backup_recovery` make each page kept again from its recipe and compare it with the page rendered, byte for
-    byte (6.3 M runs under ASan/UBSan, none different); equal to RESTORE on every set and pair; the scans' times
-    unchanged (fuzzy_full, load_full, load_xpress: the cache holds each tail whole -- 4.2 MB, 0.7 MB --, a scan of
-    `busy`'s 300,555 rows replays its changed pages in 1,134 record reads from 6 blocks). Measured with the cache cut to
-    128 KiB, two or three blocks: up to 133 block reads where 6 do, first scans 1-3x slower. A tail past the cap with
-    changes spread across it reads a block per step at worst -- a hot table's records times a block's decode, against
-    the plan's one pass --: what 1.5 weighs (a page whose steps would miss the cache rendered once into spilled,
-    buffer-managed memory). Still: a table's pages' states while its recovery runs (no spill yet, 1.5), and a page read
-    twice is made twice (a LOB tree's page per value).
+    2019, 2022 and 2025. Still materialised: a recovered table's pages (step 1.4 keeps positions and redoes at the
+    scan), and no spill yet (1.5).
 
 ## PR plan
 
