@@ -1668,6 +1668,46 @@ average of 20-27, so the absolute times above and here differ; every result equa
   too (90); not under `max_threads := 1`. The LIMIT's behaviour is the lab's measurement above (no committed sample has
   a table of more units than tasks).
 
+**B, investigated and deferred** (owner, 2026-12-07). Two prototypes, measured on t10m over MS_XPRESS behind 100 ms
+each way with A turned off (single runs, then three):
+- Each unit read ahead also locating the first extent of the unit 64 past it (a probe ahead, an `AsyncTask` among the
+  job's reads, so DuckDB's job charge covers it): 2.97 -> 3.36 s. A job settles only when its probe ahead is done.
+- A compressed pass's units scaled by its ratio (its groups' 64 KB against its blocks' bytes, at most 8x, a task's share
+  at most), so the read ahead's 57 jobs hold more of the pass: 3.68 / 3.78 / 2.86 -> 3.57 / 3.33 / 3.38 s; with A,
+  1.86 s -> 1.87-2.06 s. Neither the searches' rounds nor the bytes in flight bound the ~7 cache blocks a round.
+- Left: a profile of a unit's job (its search's probes, its windows, its blocks, each timed) to find what it waits on;
+  the start of a small table (t1m: 7 blocks in 3 rounds) with it. Task 10's item 8 (the piece size beyond the thread
+  rule) is the second prototype: no gain.
+
+## Task 10, item 6 (2026-12-07): one request at a time under the serial scope
+
+Task 6's follow-up (above, *Found, not changed*): under `max_threads := 1` a read across several of DuckDB's cache
+blocks was still several requests at once -- `CachingFileHandle::Read` fetches the blocks a read misses side by side,
+and with the cache off `ReadUncached` splits a read into `ReadRangeTask`s by the same block size. The open's 2 MiB head
+over 256 KiB blocks was 6 at once; `PrimeTail`'s windows and a search window across a block boundary alike.
+
+**Built.** `ByteSource::Read` decides (`SerialPiece`), `ByteSource::Fetch` splits:
+- Where: under the serial scope (`SerialSideBySide`, on the calling thread) or DuckDB's threads 1, as #733's places, for
+  a file DuckDB's external file cache serves (`ShouldCacheFile`, DuckDB's own condition for both of its splits): a
+  local file is read in one request, as before -- its block, `external_file_cache_local_max_block_size` (16 KiB), would
+  have cut a 256 KiB window into 16 (the review).
+- How: the cache's block (`GetCacheMaxBlockSize`, read at each fetch: the setting may change while an opened backup is
+  kept). With the cache on, a range across several blocks is fetched a block at a time, at the blocks' boundaries;
+  with it off, a range longer than a block in pieces of a block from its start, as DuckDB's `ReadUncached` would split
+  it (a range within a block's length stays one request, wherever it lies). The pieces go into one contiguous copy from
+  the buffer manager's allocator, as a range across blocks already was copied.
+- Every read of a bound file goes through `ByteSource::Read` (`SourceAccess`'s windows, the searches' probes and
+  windows, the open's head, `PrimeTail`); the fetch tasks on the ASYNC pool (side by side by design) and the sweep's own
+  pieces (one block each under the scope already) do not ask.
+
+**Tests.** `test_backup_warm_gate`: a compressed sample opened over 256 KiB cache blocks, the cache cleared, makes one
+request at a time under `max_threads 1` with the cache on and with it off, and under DuckDB's threads 1; the controls,
+by threads 4, 6 at once cached and 8 with the cache off. Without the change the serial opens make 6 at once.
+
+**The review** (a fresh-context review of the change). Fixed: a local file split into its 16 KiB blocks; the test's
+cache-off case ran with the cache on (its clearing turned it back on); DuckDB's threads 1 not covered, which #733's
+places and DATAMODEL's text cover; with the cache off a range of a block's length across a boundary made two requests.
+
 ## Testing and acceptance
 
 - **Equality.**
@@ -1734,7 +1774,11 @@ average of 20-27, so the absolute times above and here differ; every result equa
    the gates met but the stored encrypted open's two, its time and its bytes (R2: 6.8 s and 41 MB against the walk's
    1.2 s and 5 MB; the whole read 8× faster). A columnstore and values off row measured too: a large blob is read a
    page at a time.
-10. What is left, measured in task 9; a PR of its own:
+10. What is left, measured in task 9; a PR of its own. Status (2026-12-07): 1 built (step 1, step 2); 2 deferred
+    (the owner: the reader sizing its requests may serve it better), 3 with it; 4 built; 5 A built, B deferred
+    (above); 6 built; 7 dropped (the owner: the IAM pages it reads are the open's, held); 8 measured as far as synthetic
+    data reaches (the piece size: B's second prototype, no gain; the search's probes: item 4's 16 intervals; no real
+    database's blobs: spec 085 T4); 10 is spec 088's:
     1. **A blob's leaves read side by side**: a value off row and a columnstore's segment or dictionary, its tree
        mapped level by level (a new walk: `WalkLob` is depth first; its `MapOnly` already places the leaves without
        reading them), then its leaves' extents fetched as one batch within the chunk's reservation, not a page at a time (`BlobPageFetch`, `OffRowExtents`). Task 9: 14 values of 8-32 MB

@@ -562,6 +562,46 @@ int main() {
 		Run(con, "RESET external_file_cache_remote_max_block_size");
 		ClearCache(con);
 	}
+	// Spec 097 task 10 (6): under max_threads 1 or DuckDB's threads 1 a read across several of DuckDB's cache blocks is
+	// fetched a block at a time -- DuckDB fetches the blocks a read misses side by side, and with its cache off splits
+	// a read longer than a block alike. The open's 2 MiB head of a compressed sample over cache blocks of 256 KiB, the
+	// cache cleared, opened anew each time: one read at once under max_threads 1 with the cache and with it off, and
+	// under threads 1; the control, by threads 4, more.
+	{
+		Run(con, "SET mssql_backup_cache = false");
+		Run(con, "SET external_file_cache_remote_max_block_size = 262144");
+		const std::string json = TAGGED + DIR + "json/json_full.bak";
+		auto most_at_open = [&](bool serial, bool cache_on) {
+			ClearCache(con);
+			if (!cache_on) {
+				Run(con, "SET enable_external_file_cache = false");
+			}
+			state.delay_ms = 30;
+			state.Reset();
+			{
+				SerialSideBySide scope(serial);
+				OpenBackupCatalog(context, {json});
+			}
+			state.delay_ms = 0;
+			Run(con, "SET enable_external_file_cache = true");
+			return state.most.load();
+		};
+		const int cached = most_at_open(true, true);
+		const int uncached = most_at_open(true, false);
+		const int control = most_at_open(false, true);
+		const int control_uncached = most_at_open(false, false);
+		Run(con, "SET threads = 1");
+		const int one_thread = most_at_open(false, true);
+		Run(con, "SET threads = 4");
+		Check(cached == 1 && uncached == 1 && one_thread == 1 && control > 1 && control_uncached > 1,
+			  "an open under max_threads 1 reads one request at a time over 256 KiB cache blocks (" +
+				  std::to_string(cached) + " at once cached, " + std::to_string(uncached) + " with the cache off, " +
+				  std::to_string(one_thread) + " under threads 1), the control by threads 4 " +
+				  std::to_string(control) + " cached, " + std::to_string(control_uncached) + " with the cache off");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
+		Run(con, "SET mssql_backup_cache = true");
+		ClearCache(con);
+	}
 
 	// The model warms the partitioning tables where sysclsobjs lists a partition scheme (the second review of #725),
 	// not where it lists none (the review of #733): the committed columnstore sample has one, full.bak none.

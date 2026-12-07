@@ -1823,7 +1823,9 @@ flowchart LR
   in pieces of one cache block each, held as the cache's blocks while its ranges are walked (`SweepSearchedPasses`, at
   most an eighth of `memory_limit`), each range walked from a resync on the ASYNC pool (`ContainerPassMedium::Walk`);
   under `max_threads := 1` or DuckDB's threads 1 one range a wave, its pieces fetched one after another and walked on
-  the calling thread (one request at a time, #733's rule).
+  the calling thread (one request at a time, #733's rule). Every other read under that scope keeps the rule too: a
+  range across several of DuckDB's cache blocks -- which DuckDB would fetch side by side, or split alike with its
+  cache off -- is fetched a block at a time (`ByteSource::Fetch`, spec 097 task 10 item 6).
   Every group is kept as a sample, and the spans between them as empty. A range's resync must be a block the walk
   before it reached (a planted chain breaks the order: OrderBroken, the sweep given up, the pass left to its searches);
   a sweep that fails otherwise is given up too (`GiveUpSweep`), and one in progress is not waited for (`try_lock`). A

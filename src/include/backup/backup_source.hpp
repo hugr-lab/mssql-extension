@@ -30,6 +30,8 @@
 
 namespace duckdb {
 class ClientContext;
+class DatabaseInstance;
+class ExternalFileCache;
 
 namespace mssql {
 namespace backup {
@@ -155,10 +157,22 @@ private:
 		uint64_t size = 0;
 	};
 
-	static FetchedRange Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range);
+	//! `range` of `path` through `handle`, in requests of at most `piece` bytes one after another where `piece` is not
+	//! 0 (SerialPiece): at `piece`'s multiples where `aligned` (DuckDB's cache blocks), else from the range's start.
+	static FetchedRange Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range,
+							  uint64_t piece = 0, bool aligned = false);
+	//! Spec 097 task 10 (6): one request at a time where a read would be several at once -- under the serial scope
+	//! (SerialSideBySide) or DuckDB's threads 1, a file DuckDB's external file cache serves (ShouldCacheFile: it
+	//! fetches the blocks a read misses side by side, and with the cache off splits a read longer than a block alike):
+	//! its block (GetCacheMaxBlockSize, read at each fetch), `aligned` where the cache is on. 0: no split (a local
+	//! file, which DuckDB reads in one request; a read side by side by design).
+	uint64_t SerialPiece(const std::string &path, bool &aligned) const;
 	void Check(const ByteRange &range, const char *what) const;
 
 	vector<File> files_;
+	//! The opening instance's (Open): they outlive the source, as its handles do.
+	const ExternalFileCache *cache_ = nullptr;
+	DatabaseInstance *db_ = nullptr;
 };
 
 }  // namespace backup
