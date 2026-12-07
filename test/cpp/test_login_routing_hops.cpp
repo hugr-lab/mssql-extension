@@ -409,12 +409,22 @@ private:
 	// Read one complete TDS message (packets until the EOM status bit).
 	// Returns false on timeout / peer close. Records the first packet's id, and
 	// appends the reassembled payload to `payload_out` when given.
-	bool ReadMessage(socket_t fd, bool record_first_id, std::vector<uint8_t> *payload_out = nullptr) {
+	//
+	// `expected` is the packet type the message must have: anything else is not that message, and nothing of
+	// it is recorded. Without the check, bytes that are no TDS at all were read as a "PRELOGIN" and then a
+	// "LOGIN7" -- a TLS ClientHello sent to a plain server begins 16 03 01, which reads as a packet of 256 to
+	// 511 bytes, and the rest of a longer hello as the next message (review of #741: the strict
+	// no-fallback scenario then saw a LOGIN7 that was never sent, with a ClientHello past that length).
+	bool ReadMessage(socket_t fd, PacketType expected, bool record_first_id,
+					 std::vector<uint8_t> *payload_out = nullptr) {
 		bool eom = false;
 		bool first = true;
 		while (!eom) {
 			uint8_t header[8];
 			if (!ReadExactly(fd, header, sizeof(header))) {
+				return false;
+			}
+			if (header[0] != static_cast<uint8_t>(expected)) {
 				return false;
 			}
 			if (first && record_first_id) {
@@ -600,7 +610,7 @@ private:
 
 	void HandleTds(socket_t client, int index) {
 		// 1. PRELOGIN
-		if (!ReadMessage(client, /*record_first_id=*/true)) {
+		if (!ReadMessage(client, PacketType::PRELOGIN, /*record_first_id=*/true)) {
 			return;
 		}
 		if (!SendAll(client, Frame(BuildPreloginResponse()))) {
@@ -611,7 +621,7 @@ private:
 		//    completes on InitialBytes(), so the server's single answer is the
 		//    LOGINACK (or the ROUTING) the client is waiting for.
 		std::vector<uint8_t> login_payload;
-		if (!ReadMessage(client, /*record_first_id=*/false, &login_payload)) {
+		if (!ReadMessage(client, PacketType::LOGIN7, /*record_first_id=*/false, &login_payload)) {
 			return;
 		}
 		{
@@ -1204,7 +1214,8 @@ void TestStrictHopDoesNotFallBackToTds7() {
 	CHECK(!conn.Authenticate("sa", "pw", "TestDB"));
 	CHECK(conn.GetLastError().find("TLS handshake failed") != std::string::npos);
 	CHECK(target.FirstBytes() == std::vector<int>({0x16}));	 // the hop opened with TLS there too
-	CHECK(target.ServerNames().empty());					 // and no LOGIN7 went to it
+	CHECK(target.FirstPacketIds().empty());					 // no PRELOGIN went to it in the clear
+	CHECK(target.ServerNames().empty());					 // and no LOGIN7
 	conn.Close();
 	gateway.Stop();
 	target.Stop();

@@ -247,6 +247,12 @@ Which servers: SQL Server 2025 on Linux is tested. SQL Server 2022 on Linux did 
 connection in any configuration we tried; 2022 on Windows, Azure SQL Database and Fabric are not yet
 tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
 
+Which logins: SQL authentication is tested against a server, a login-time redirect too (against a test
+gateway). With Kerberos, the login is sent inside the TLS session and answered by the server, and a
+redirect is followed with a certificate and a ticket for each host; a Kerberos login that the server
+**accepted** under strict has not been run (the test server is not joined to a domain). Azure AD
+authentication under strict has not been run. All of them go through the same code as SQL authentication.
+
 Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. `mssql_pool_stats()`
 shows what a catalog's connections negotiated (`tls_version`, `tls_cipher`, `tls_key_exchange`), and with
 `MSSQL_DEBUG=1` the handshake line also shows the ALPN protocol the server selected.

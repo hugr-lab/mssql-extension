@@ -18,6 +18,12 @@ env:
   MSSQL_TEST_DB: master
 
 jobs:
+  # Spec 098 R1-c: Kerberos under Encrypt=Strict, once per release (review of #741). Reports beside the
+  # release's own jobs; nothing `needs` it, so it does not hold the release back.
+  kerberos-strict:
+    name: Kerberos under Encrypt=Strict
+    uses: ./.github/workflows/kerberos.yml
+
   # ============================================================================
   # Lint Job - Check code formatting
   # ============================================================================

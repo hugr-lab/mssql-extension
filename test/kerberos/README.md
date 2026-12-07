@@ -126,5 +126,6 @@ the CA. `run-tests.sh` then runs three more steps:
 
 The limit is the stack's own: its SQL Server is not joined to a domain and answers every Kerberos login with
 18452, under TDS 7.4 too (steps 4 and 6). So these steps prove the path up to the server's login code, not
-a login the server accepted. CI runs the default stack only.
+a login the server accepted. CI runs the default stack on pull requests and this variant on pushes to
+`main` and in the release workflow (`.github/workflows/kerberos.yml`, `kerberos-strict-stack`).
 
