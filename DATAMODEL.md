@@ -1836,7 +1836,11 @@ flowchart LR
   - by itself (`SweepWhenWanted` -> the DuckDB layer's `SweepWherePays`: warm-ups pay and the file is remote), each
     pass once half its regions are covered and its groups fit the samples' cap (`PageIndex::SweepWanted`): at the
     open, `WarmUnits` asks with the extents the catalog's IAM chains list; between statements, `EnsureTables` asks
-    with what was read. Asking never fails a read (it may read a pass's tail); an interrupt during a sweep ends the
+    with what was read; at a scan, once it has taken its first units and a task comes back for its second
+    (`SweepAfter`, `SweepForScan`, spec 097 task 10 item 5), with its table's extents (its partitions' IAM chains,
+    side by side; the LOB units' where it reads a large value, the row-overflow units' a variable-length one), where the searched passes' compressed bytes fit a quarter of `memory_limit` -- not a
+    columnstore's, a restored model's or a differential's scan; a pass that carries every allocated extent
+    (`IndexedPass::carries_all`: a full's pass 1, one family) is wanted too where those extents are half its groups. Asking never fails a read (it may read a pass's tail); an interrupt during a sweep ends the
     open or the statement. The warm-up's second round runs after
     a sweep too: what lies in a pass no sweep read -- a stripe's other family, a differential's full, a pass mapped by
     its headers -- is warmed as with none.

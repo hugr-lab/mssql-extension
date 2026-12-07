@@ -1582,6 +1582,92 @@ did not fit the lab's disk.
 - eleven intervals with an I/O error on the first probe: the wave's other reads skipped, no wave after it, nothing
   thrown, the same map.
 
+## Task 10, item 5 (2026-12-07): the plan read ahead further
+
+Measured first (main, the lab's MinIO behind 100 ms each way, 16 threads, a trace of the scan's GETs):
+- A plain t10m scan keeps ~59 GETs in flight, its 297 blocks in ~6 rounds: bound by the lab link's bandwidth, nothing
+  to gain from rounds.
+- An MS_XPRESS t10m scan reads its 69 blocks in 14 rounds, 5-9 GETs a round, 3.4 s (0.75 s with no delay). DuckDB's
+  read ahead charges a job 16 MB at least (`ScanReadAhead::MINIMUM_JOB_IO_CHARGE`), so its 57 jobs hold about 26 MB of
+  compressed units -- about 13 cache blocks -- and each job finds its first block by a probe, then reads it: two
+  rounds a job. The ASYNC pool (64 threads) is not the bound.
+- An MS_XPRESS t1m scan reads its 7 blocks in 3 rounds: the table's start, its IAM pages and its first units'
+  searches, one after another.
+
+Three ways, the owner's order (2026-12-07): **A**, task 6's sweep asked by the scan; then **B**, the plan's units
+warmed in waves ahead of the jobs, as item 4 warms the GAMs (any table, the start of a small one); not C, larger units
+for a compressed pass (coarser decode for small tables, more rounds in a job).
+
+**A, built.** The scan asks task 6's automatic sweep with its table's extents (`SweepForScan`):
+- When: once `SweepAfter` units are taken -- an eighth of the units the catalog's count puts in the table, one at
+  least and eight at most -- and a task comes back for its second (`ClaimUnitAhead`), on that task, while the others
+  decode the units read ahead. A query done with its first chunks (a LIMIT, an EXISTS) ends with each task holding its
+  first unit, and none comes back: it reads as before. Built first at the scan's init, before its first unit (a LIMIT 10
+  waited for the whole pass, and the sweep's reads overlapped no decoding: 10-17% slower behind no delay), then at the
+  eighth unit taken (16 tasks take eight in their first wave: a LIMIT swept all the same) -- the two reviews.
+- Its extents: its partitions' units' IAM chains, read side by side (`TableExtents`; the in-row unit's list kept for the
+  scan, `ListUnitPages`, an off-row unit's count, `UnitPageCache::PageCount`), each extent once; the LOB units' only
+  where the scan reads a large value (a MAX type, text, ntext, image), the row-overflow units' where it reads a
+  variable-length one (`RecordStager::HasVarColumns`): a `count(*)` of a table whose LOB pages are most of the pass, or a
+  `SELECT id, title` beside its `nvarchar(max)`, would have swept the pass for its in-row pages (the reviews). The
+  `_mssql_lob` column maps trees, their leaves not read: none counted.
+- Where: the scan reads ahead (`ReadAheadPays`: a remote file whose reads are kept, a container read by the search,
+  side by side), the searched passes a sweep may read fit a quarter of `memory_limit` by their compressed bytes (the
+  container's, `PassMedium::End - Begin`, summed over them: a stripe's families are swept together; a larger set the
+  file cache would let go before the scan read it again, every byte read twice). Not a columnstore's scan (its blobs
+  read side by side, 088 7b, its projected columns' only), a restored model's (its lists built anew each time over the
+  recovered store) nor a differential's (its extents lie in its own passes and its full's, which the count would set
+  against the full's groups -- the review).
+- Its share, counted two ways (`PageIndex::SweepWanted`): the cache blocks the samples place the extents in (task 6), or
+  -- for a pass that carries every allocated extent, a full's pass 1 of one family (`IndexedPass::carries_all`) -- the
+  extents themselves against its groups. The placement interpolates by extent number and missed where the file holds
+  unallocated extents: t10m's extents, 89% of the pass's groups, were placed in 48% of its cache blocks. Not a
+  differential's pass (what it carries is its DCM's) nor a stripe's family (a share).
+- Asking fails nothing but an interrupt (one that came back through a read's ErrorData too): a chain that cannot be read
+  is left out, the scan meeting it in its own words.
+
+**Measured** -- the first build, swept at the scan's init (the lab's MinIO, 16 threads, medians; the same rows, by count
+and a digest of every row's hash):
+
+| t10m | 0 ms | 5 ms | 20 ms | 100 ms |
+|---|---|---|---|---|
+| MS_XPRESS | 0.84 -> 0.92 s | 0.96 -> 0.98 s | 1.24 -> 1.04 s | 3.44 -> 1.58 s |
+| ZSTD | 0.95 -> 1.11 s | 1.13 -> 1.12 s | 1.39 -> 1.23 s | 3.83 -> 2.03 s |
+| TDE, MS_XPRESS | | 0.94 -> 1.00 s | | 3.57 -> 2.00 s |
+| encrypted, MS_XPRESS | | | | 3.61 -> 2.17 s |
+
+- 9% more bytes (150 against 138 MB: the pass's other data), 75 GETs against 69, 64 of them at once.
+- Behind no delay at all the sweep reads the file before the scan decodes it, where the probes overlapped the two:
+  10-17% slower. Behind 5 ms, a nearby region's object storage, within 6%.
+- t1m (7 blocks of the 140 MB pass), plain, encrypted stored: no sweep, as before (three runs each; a first run's
+  outliers at 100 ms were the lab's noise).
+
+**Measured** -- as built, asked at a task's second unit (three runs interleaved, medians; the machine loaded, a load
+average of 20-27, so the absolute times above and here differ; every result equal):
+
+| t10m | 0 ms | 5 ms | 20 ms | 100 ms |
+|---|---|---|---|---|
+| MS_XPRESS | 1.00 -> 0.93 s | 1.09 -> 0.99 s | 1.49 -> 1.22 s | 3.55 -> 2.02 s |
+| ZSTD | 1.21 -> 1.13 s | 1.19 -> 1.16 s | 1.46 -> 1.39 s | 3.80 -> 2.29 s |
+| TDE, MS_XPRESS | | | | 3.70 -> 2.18 s |
+| encrypted, MS_XPRESS | | | | 3.57 -> 2.05 s |
+
+- No delay slower now: the sweep's ranges are read while the units read ahead decode.
+- At 100 ms slower than the first build (1.58 s): the first units are found by their probes, about 60 units read ahead
+  before the sweep starts.
+- A `LIMIT 10` and an `EXISTS` of t10m at 100 ms: 1.64 / 1.63 s on main, 1.60 / 1.68 s, the same 17-18 GETs, 34-36 MB.
+
+**Tests.**
+- `test_backup_sweep`: `SweepWanted` wants a pass that carries every allocated extent where the extents are half its
+  groups, placed in few regions as they are; one short of half not, nor a pass that carries a share. Through DuckDB, a
+  full's searched pass 1 of one family carries every allocated extent, a stripe's families do not, a differential's
+  full's does.
+- `test_backup_warm_gate`: through the fake remote file system, a scan asks the automatic sweep once with its table's
+  extents (a declining sweeper; at a task's first unit, `SetScanSweepAtFirstUnit`, the samples' tables being a unit or
+  two -- without it the sample's scans ask nothing): `count(*)` its in-row extents only (1), `SELECT *` its json off row
+  too (90); not under `max_threads := 1`. The LIMIT's behaviour is the lab's measurement above (no committed sample has
+  a table of more units than tasks).
+
 ## Testing and acceptance
 
 - **Equality.**

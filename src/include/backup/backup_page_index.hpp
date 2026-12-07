@@ -394,6 +394,9 @@ struct IndexedPass {
 	PassMap map;  // when not searched, or once its search gave up (fell_back)
 	std::unique_ptr<PassSearch> search;
 	bool by_block = false;	// the search's positions are a container's block offsets
+	//! A full's pass 1 of one family: it carries every allocated extent of its files (E12), so the extents of a table
+	//! are as many of its groups (PageIndex::SweepWanted, spec 097 task 10 item 5).
+	bool carries_all = false;
 	//! A differential's pass 1 ranked from its GAM and DCM pages, not mapped by its headers (DQ-41
 	//! revisited), checked where the database changed while the backup ran (CheckDifferentialRanks).
 	bool from_dcm = false;
@@ -496,7 +499,9 @@ public:
 	//! Spec 097 task 6: whether `pass` (one of SweepablePasses) is wanted swept: half of its cache blocks hold what its
 	//! reads have touched and the groups of extents `wanted` (PassSearch::CoveredShare) -- read whole as parallel
 	//! ranges, it then costs at most twice what its readers want, and spares their probes --, and its groups fit the
-	//! samples' cap, so a sweep places every one. May read the pass's tail (CoveredShare).
+	//! samples' cap, so a sweep places every one. May read the pass's tail (CoveredShare). A pass that carries every
+	//! allocated extent (`carries_all`) is wanted too where `wanted` (allocated extents, each once) are half its groups
+	//! (spec 097 task 10, item 5).
 	static bool SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted);
 	//! Spec 097 task 6: the cache blocks the groups of `wanted` lie in that no read of a sweepable pass has touched
 	//! (PassSearch::RegionsUnread): what reading them one after another costs in rounds of fetches. May read a pass's

@@ -1713,6 +1713,7 @@ IndexedPass &IndexedPass::operator=(IndexedPass &&other) {
 	map = std::move(other.map);
 	search = std::move(other.search);
 	by_block = other.by_block;
+	carries_all = other.carries_all;
 	from_dcm = other.from_dcm;
 	dcm = std::move(other.dcm);
 	fell_back.store(other.fell_back.load());
@@ -1767,7 +1768,20 @@ bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId>
 	// wanted, and an open or an import that wants most of the pass reads it as parallel ranges, not probe by probe. A
 	// pass of more groups than its samples can hold would be read whole and placed in part: not swept by itself.
 	constexpr double SWEEP_SHARE = 0.5;
-	return pass.groups <= pass.search->MaxSamples() && pass.search->CoveredShare(wanted) >= SWEEP_SHARE;
+	if (pass.groups > pass.search->MaxSamples()) {
+		return false;
+	}
+	// The share counted two ways. Where the pass carries every allocated extent, by the extents themselves, a group
+	// each (`wanted`: allocated, each once): placed by interpolating between the samples by extent number, they miss
+	// where the file holds unallocated extents the pass does not carry -- a table of 89% of a pass's groups estimated
+	// in 48% of its cache blocks (spec 097 task 10, item 5). Not a differential's pass (what it carries is what its DCM
+	// marks) nor a stripe's family (a share of the extents).
+
+	if (pass.carries_all && pass.groups > 0 &&
+		static_cast<double>(wanted.size()) >= SWEEP_SHARE * static_cast<double>(pass.groups)) {
+		return true;
+	}
+	return pass.search->CoveredShare(wanted) >= SWEEP_SHARE;
 }
 
 uint64_t PageIndex::RegionsUnread(const std::vector<ExtentId> &wanted) const {
@@ -2500,6 +2514,7 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 	}
 	if (!mapped && first_of_full) {
 		pass.search = SearchFor(family_stream, data, bounds, options.trust_layout, pass.by_block);
+		pass.carries_all = single_family;  // E12: a full's pass 1, every allocated extent; one family's alone
 		mapped = true;
 	}
 	if (number == 0 && !options.full_backup && !single_family && !options.encrypted_pages) {

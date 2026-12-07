@@ -43,6 +43,7 @@
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_pass_search.hpp"
+#include "backup/backup_scan_function.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -227,6 +228,17 @@ bool WatchedWherePays(const PageIndex &index, const std::vector<ExtentId> &wante
 		interrupt_in_sweeper = true;
 		throw;
 	}
+}
+
+//! Spec 097 task 10 (5): a sweeper that declines, counting the asks that name extents and the last one's size.
+std::atomic<int> asks_with_extents{0};
+size_t last_wanted = 0;
+bool DecliningSweeper(const PageIndex &, const std::vector<ExtentId> &wanted) {
+	if (!wanted.empty()) {
+		asks_with_extents++;
+		last_wanted = wanted.size();
+	}
+	return false;
 }
 
 // A pass of 64 KB groups of 8 KB units after a prefix, as test_backup_open_pass builds them.
@@ -746,6 +758,34 @@ int main() {
 		const std::string remote_rows = digest(TAGGED + json);
 		Check(remote_rows == expected && expected.find("error") == std::string::npos,
 			  "and every table's rows after it are the local file's (" + remote_rows + ")");
+
+		// Spec 097 task 10 (5, A): a scan asks the automatic sweep with its own table's extents -- at a task's first
+		// unit here (SetScanSweepAtFirstUnit: the sample's table is a unit or two), declined, so the pass stays unswept
+		// and every scan asks --, the LOB units' only where it reads a large value (count(*) reads none; j_corpus's
+		// json lies off row), and not under max_threads := 1. The share's threshold is test_backup_sweep's.
+		SetScanSweepAtFirstUnit(true);
+		Run(con, "SET mssql_backup_cache = true");
+		ClearCache(con);
+		SetPassSweeper(&DecliningSweeper);
+		const std::string scanned = TAGGED + "./././././" + json;  // a key of its own in the opened-file cache
+		Run(con, "SELECT count(*) FROM mssql_backup_tables('" + scanned + "')");
+		const int before_scan = asks_with_extents.load();
+		last_wanted = 0;
+		Run(con, "SELECT count(*) FROM mssql_backup_scan('" + scanned + "', 'dbo', 'j_corpus')");
+		const int by_count = asks_with_extents.load() - before_scan;
+		const size_t in_row = last_wanted;
+		last_wanted = 0;
+		Run(con, "SELECT * FROM mssql_backup_scan('" + scanned + "', 'dbo', 'j_corpus')");
+		const int by_all = asks_with_extents.load() - before_scan - by_count;
+		const size_t with_off_row = last_wanted;
+		Run(con, "SELECT count(*) FROM mssql_backup_scan('" + scanned + "', 'dbo', 'j_corpus', max_threads := 1)");
+		const int serial = asks_with_extents.load() - before_scan - by_count - by_all;
+		SetPassSweeper(&SweepWherePays);
+		SetScanSweepAtFirstUnit(false);
+		Check(by_count == 1 && by_all == 1 && in_row > 0 && with_off_row > in_row && serial == 0,
+			  "a remote scan asks the automatic sweep with its table's extents (" + std::to_string(in_row) +
+				  " in row for count(*), " + std::to_string(with_off_row) +
+				  " with the values off row it reads), not under max_threads := 1 (" + std::to_string(serial) + "x)");
 
 		// A later statement sweeps by what the statements before read (SweepBuilt): the open left unswept under
 		// max_threads 1 (no warm-up, no automatic sweep), kept by the opened-file cache; the later one builds no model,

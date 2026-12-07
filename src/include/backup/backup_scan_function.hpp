@@ -58,6 +58,10 @@ TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &en
 
 void RegisterBackupScanFunction(ExtensionLoader &loader);
 
+//! Spec 097 task 10 (5, A), for tests: the scan's automatic sweep asked at a task's first unit, not at its second (the
+//! committed samples' tables are a unit or two). False by default.
+void SetScanSweepAtFirstUnit(bool first);
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

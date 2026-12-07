@@ -19,6 +19,7 @@
 
 #include "backup/backup_scan_function.hpp"
 #include "backup/backup_iam.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_scan_internal.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
@@ -536,6 +537,15 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	//! walk reads); not where it does not pay (LeavesAheadPay).
 	bool leaves_ahead = false;
 	bool off_row_units = false;	 // the table has units its values off row lie in (Init)
+	//! Spec 097 task 10 (5, A): the automatic sweep asked with the table's extents once `sweep_after` units are taken
+	//! and a task comes back for its second (SweepForScan), once (`sweep_asked`); 0: never asked. The LOB units'
+	//! extents counted where the scan reads a large value (`sweep_lob`), the row-overflow units' where it reads any
+	//! variable-length one (`sweep_row_overflow`).
+	uint64_t sweep_after = 0;
+	bool sweep_lob = false;
+	bool sweep_row_overflow = false;
+	std::atomic<uint64_t> units_taken{0};
+	std::atomic<bool> sweep_asked{false};
 	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
 	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
 	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
@@ -577,6 +587,7 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 // One task's place: the unit it reads, its page, and the chunk's virtual values.
 struct ScanLocalState : public LocalTableFunctionState {
 	std::unique_ptr<RecordStager> stager;
+	uint64_t units_taken = 0;			   // through the read ahead (ClaimUnitAhead; spec 097 task 10, item 5)
 	const RowsetLayout *layout = nullptr;  // the stager's (UseLayout), to switch only between partitions
 	LobPageFetch off_row_fetch;			   // the stager's pages for values stored off row (live ones only)
 	//! Spec 097 D8 (values off row): the extents their pages lie in, each read and decoded once while the chunk
@@ -990,6 +1001,136 @@ static bool ReadsAhead(const ScanBindData &data) {
 	return false;
 }
 
+//! Spec 097 task 10 (5, A): the extents of the table's partitions -- their units' IAM chains, read side by side, the
+//! in-row unit's list kept for the scan (ListUnitPages), an off-row unit's count (UnitPageCache::PageCount) --, each
+//! once, into `wanted`: as many as the pass's groups at most (the caller asks only of a pass within the samples' cap).
+//! Nothing fails here but an interrupt: a chain that cannot be read is left out, and the scan meets it again in its own
+//! words.
+static void TableExtents(ClientContext &context, const ScanBindData &data, bool lob, bool row_overflow,
+						 std::vector<ExtentId> &wanted) {
+	const PageStore &store = *data.catalog->pages->store;
+	std::vector<const SysAllocUnit *> units;
+	for (const auto &p : data.entry->partitions) {
+		for (const auto &u : data.entry->units) {
+			const bool read = u.unit.type == 1 || (lob && u.unit.type == 2) || (row_overflow && u.unit.type == 3);
+			if (u.unit.owner_id == p.rowset_id && read && !u.unit.first_iam.IsNull()) {
+				units.push_back(&u.unit);
+			}
+		}
+	}
+	std::vector<std::vector<ExtentId>> found(units.size());
+	std::vector<std::exception_ptr> interrupted(units.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < units.size(); i++) {
+		jobs.push_back([&, i]() {
+			DirectReads direct;	 // for the file layer's cache, not a window of this thread's
+			try {
+				const SysAllocUnit &unit = *units[i];
+				std::vector<ExtentId> &out = found[i];
+				if (unit.type == 1) {
+					auto pages = ListUnitPages(data, unit);
+					for (const auto &page : *pages) {
+						ExtentId x;
+						x.file = page.file;
+						x.extent = page.page / PAGES_PER_EXTENT;
+						if (out.empty() || out.back().file != x.file || out.back().extent != x.extent) {
+							out.push_back(x);
+						}
+					}
+					return;
+				}
+				AuPages au = ReadIamChain(store, unit.first_iam, unit.auid);
+				if (data.catalog->unit_pages) {
+					data.catalog->unit_pages->PageCount(unit.auid, [&au]() { return au.PageCount(); });
+				}
+				for (const auto &run : au.extents) {
+					for (uint32_t e = 0; e < run.count; e++) {
+						ExtentId x;
+						x.file = run.file;
+						x.extent = run.first + e;  // a run counts extents
+						out.push_back(x);
+					}
+				}
+				for (const auto &page : au.single_pages) {
+					ExtentId x;
+					x.file = page.file;
+					x.extent = page.page / PAGES_PER_EXTENT;
+					out.push_back(x);
+				}
+			} catch (InterruptException &) {
+				interrupted[i] = std::current_exception();
+			} catch (...) {
+				found[i].clear();  // the scan's own listing says it
+				if (context.IsInterrupted()) {
+					interrupted[i] = std::make_exception_ptr(InterruptException());	 // one back through ErrorData
+				}
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	for (const auto &e : interrupted) {
+		if (e) {
+			std::rethrow_exception(e);
+		}
+	}
+	for (const auto &f : found) {
+		wanted.insert(wanted.end(), f.begin(), f.end());
+	}
+	std::sort(wanted.begin(), wanted.end());
+	wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+}
+
+//! Spec 097 task 10 (5, A): a scan of a table that is most of a searched pass has the pass swept while it reads (task
+//! 6's automatic sweep, SweepWhenWanted, asked with the table's extents): read as ranges side by side, every group kept
+//! as a sample, so each later unit's extents are placed with no probe and its blocks lie in the file layer's cache.
+//! Before it, each read ahead's unit found its first block by a probe and then read it -- a round trip or two a unit,
+//! about 13 cache blocks of a compressed pass in flight (DuckDB charges a job 16 MB at least): a 10 M row table over
+//! MS_XPRESS read its 69 blocks in 14 rounds at 100 ms. Asked once `global.sweep_after` units are taken (SweepAfter)
+//! and a task comes back for its second -- a LIMIT or an EXISTS ends with the first chunks, each task holding its first
+//! --, on that task, while the others decode the units read ahead. Its extents: its partitions' units' IAM chains
+//! (TableExtents), the off-row units' where the scan reads values there.
+//! Asking fails nothing but an interrupt.
+static void SweepForScan(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global) {
+	BindFiles bound(data.catalog->Binding());
+	std::vector<ExtentId> wanted;
+	TableExtents(context, data, global.sweep_lob, global.sweep_row_overflow, wanted);
+	if (!wanted.empty()) {
+		SweepWhenWanted(data.catalog->pages->index, wanted);
+	}
+}
+
+//! Spec 097 task 10 (5, A): the units a scan takes before it asks for the sweep (SweepForScan) -- an eighth of the
+//! units the catalog's count puts in the table, one at least and eight at most --, or 0, never: where the scan does not
+//! read ahead (ReadAheadPays: a remote file whose reads are kept, side by side), a columnstore (its blobs read side by
+//! side, 088 7b), a restored model (its lists are built anew each time, UnitPages over the recovered store), a
+//! differential (its extents lie in its own passes and its full's, which the count would set against the full's
+//! groups), or where the searched passes a sweep may read do not fit a quarter of memory_limit (SCAN_SWEEP_SHARE: the
+//! file cache would let their blocks go before the scan read them again, every byte read twice) -- their bytes in the
+//! file, a container's compressed blocks. No read here.
+static uint64_t SweepAfter(ClientContext &context, const ScanBindData &data, const ScanGlobalState &state,
+						   idx_t estimated_units) {
+	constexpr uint64_t SCAN_SWEEP_SHARE = 4;
+	constexpr uint64_t SWEEP_AFTER_UNITS = 8;
+	if (!state.read_ahead || state.columnstore || data.recovered || !data.catalog->unit_pages) {
+		return 0;
+	}
+	const PageIndex &index = data.catalog->pages->index;
+	if (index.Base()) {
+		return 0;
+	}
+	uint64_t bytes = 0;
+	for (const IndexedPass *pass : index.SweepablePasses()) {
+		if (pass->groups <= pass->search->MaxSamples()) {
+			bytes += pass->search->Medium().End() - pass->search->Medium().Begin();
+		}
+	}
+	const uint64_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+	if (bytes == 0 || bytes > max_memory / SCAN_SWEEP_SHARE) {
+		return 0;
+	}
+	return std::max<uint64_t>(1, std::min<uint64_t>(SWEEP_AFTER_UNITS, estimated_units / SWEEP_AFTER_UNITS));
+}
+
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
 	// One read at a time under max_threads := 1, as the bind's open (the review of #725): D11's tail and pages (the
@@ -1072,10 +1213,12 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		off_row_units = off_row_units || ((u.unit.type == 2 || u.unit.type == 3) && !u.unit.first_iam.IsNull());
 	}
 	state->off_row_units = off_row_units;
+	idx_t estimated_units = 64;	 // unknown: as many as puts SweepAfter at its most
 	if (data.entry->row_count_known && data.entry->row_count >= 0) {
 		state->row_count = data.entry->row_count;
 		const idx_t units = static_cast<idx_t>(data.entry->row_count) / STANDARD_VECTOR_SIZE + 1 +
 							static_cast<idx_t>(data.entry->partitions.size());
+		estimated_units = units;
 		// Where values lie off row its units are a task's share of its pages (UnitPagesOf), a vector's rows can be
 		// gigabytes (measured: 10,000 rows of 24 KB values held to 6 tasks of 16): a task beyond its rows -- a unit
 		// holds a page at least, a page a row -- would find none.
@@ -1097,6 +1240,18 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	// the widest rows, or CHUNK_RESERVATION_BYTES with the chunk closing on what it staged; never past
 	// the budget unless one row is (then refused by name at the first chunk).
 	RecordStager probe(*data.entry, state->staged, data.Forms());
+	// Values off row the scan reads: a large value's on the LOB units (a MAX type, text, ntext, image), any
+	// variable-length one's on the row-overflow units. The `_mssql_lob` column maps trees, their leaves not read.
+	state->sweep_row_overflow = off_row_units && probe.HasVarColumns();
+	for (int32_t id : state->staged) {
+		for (const auto &c : data.entry->columns) {
+			if (c.column_id == id &&
+				(c.max_length < 0 || c.system_type_id == 34 || c.system_type_id == 35 || c.system_type_id == 99)) {
+				state->sweep_lob = off_row_units;
+			}
+		}
+	}
+	state->sweep_after = SweepAfter(context, data, *state, estimated_units);
 	const uint64_t fixed = probe.FixedStagingBytes();
 	const uint64_t virtual_row = VirtualRowBytes(*state);
 	const uint64_t row = 2 * probe.VarRowBytes() + virtual_row;
@@ -1437,6 +1592,8 @@ unique_ptr<UnitJob> ProduceUnitJob(ClientContext &context, const ScanBindData &d
 	return job;
 }
 
+static std::atomic<bool> scan_sweep_at_first_unit{false};
+
 //! ClaimUnit through the read-ahead: the next unit whose reads are done; false when none is left, or when the task
 //! parked (local.job, the call BLOCKED) until they are -- the next call takes it.
 bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local) {
@@ -1461,6 +1618,15 @@ bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobal
 	}
 	TakeUnit(local, *local.job, local.job->batch_index);
 	local.job.reset();
+	// Spec 097 task 10 (5, A): asked by a task that comes back for a second unit: a LIMIT or an EXISTS ends with the
+	// first chunks, each task holding its first unit, and none comes back.
+	local.units_taken++;
+	const uint64_t taken = global.units_taken.fetch_add(1) + 1;
+	const uint64_t second = scan_sweep_at_first_unit.load(std::memory_order_relaxed) ? 1 : 2;
+	if (global.sweep_after != 0 && local.units_taken >= second && taken >= global.sweep_after &&
+		!global.sweep_asked.exchange(true)) {
+		SweepForScan(context, data, global);
+	}
 	return true;
 }
 
@@ -2493,6 +2659,10 @@ TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &en
 		return data_p ? data_p->Cast<ScanBindData>().table_entry : nullptr;
 	};
 	return f;
+}
+
+void SetScanSweepAtFirstUnit(bool first) {
+	scan_sweep_at_first_unit.store(first);
 }
 
 void RegisterBackupScanFunction(ExtensionLoader &loader) {
