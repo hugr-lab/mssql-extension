@@ -7,6 +7,7 @@
 #include "backup/backup_bytes.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -488,6 +489,15 @@ static constexpr uint32_t BOOT_PAGE = 9;
 // at most this many times.
 static constexpr uint32_t RANK_CHECKS_PER_FILE = 16;
 static constexpr uint32_t RANK_CHECK_STEPS = 8;
+//! Spec 097 task 10, item 4: from this many GAM intervals within a file's recorded Size (16 GB), its later GAMs are
+//! read side by side ahead of the chain (StartGamWarmUp) ...
+static constexpr uint64_t LOCATED_INTERVALS = 4;
+//! ... in at most this many waves of probes, each placed by what the waves before it read ...
+static constexpr uint32_t LOCATE_WAVES = 3;
+//! ... and one fewer for a window of up to this many GAMs, where the chain's reads in turn are few.
+static constexpr uint64_t FEW_INTERVALS = 9;
+//! The most groups a GAM's warm-up reads: one in the first wave, three in each after it (GamProbes).
+static constexpr uint64_t WARM_READS_PER_GAM = 1 + 3 * (LOCATE_WAVES - 1);
 static constexpr uint64_t NO_GROUP = ~uint64_t(0);	// RankedPassBuilder: no group kept
 
 namespace {
@@ -611,8 +621,9 @@ bool HoldsAllocationPage(const ExtentId &e) {
 //! step: NextInterval), then the groups its ranks name (CheckLastExtent, CheckRanks).
 class RankedPassBuilder {
 public:
-	static bool Build(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential) {
-		RankedPassBuilder builder(stream, result, reads, differential);
+	static bool Build(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential,
+					  uint64_t warm_window) {
+		RankedPassBuilder builder(stream, result, reads, differential, warm_window);
 		return builder.Run();
 	}
 
@@ -627,14 +638,28 @@ private:
 	//! What follows an interval: the file's next one, the file's end, or a pass the rule does not hold for.
 	enum class Step { NextInterval, EndOfFile, Refuse };
 
-	RankedPassBuilder(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential)
-		: stream_(stream), result_(result), reads_(reads), differential_(differential) {}
+	//! Spec 097 task 10, item 4: the GAM warm-up of the file being mapped (StartGamWarmUp, WarmGams).
+	struct GamWarmUp {
+		uint64_t intervals = 0;	 // the file's intervals within its recorded Size; 0: none warmed
+		uint64_t until = 0;		 // the intervals warmed: [1, until)
+		std::vector<std::pair<uint64_t, uint64_t>> points;	// the file's groups read: (extent, group), by extent
+		uint64_t end = 0;									// the lowest group read past the file, else the pass's end
+		bool end_read = false;
+	};
+
+	RankedPassBuilder(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential,
+					  uint64_t warm_window)
+		: stream_(stream), result_(result), reads_(reads), differential_(differential), warm_window_(warm_window) {}
 
 	bool Run();
 	bool Read(uint64_t group, ReadGroup &out);
 	bool NextFileGroup();
 	bool StartFile(MappedFile &f) const;
 	bool MapIntervals(MappedFile &f, ExtentBitmap &bitmap);
+	void StartGamWarmUp(const MappedFile &f);
+	void WarmGams(const MappedFile &f, uint64_t chain_group = NO_GROUP);
+	bool GamProbes(const std::vector<std::pair<uint64_t, uint64_t>> &points, uint64_t end, bool end_read, uint32_t size,
+				   uint64_t wanted, bool first_wave, std::vector<uint64_t> &probes) const;
 	Step NextInterval(MappedFile &f, uint64_t extents, size_t allocated, uint32_t &interval);
 	bool IsNextInterval(uint16_t file, uint32_t next_extent, const uint8_t *gam, const uint8_t *dcm,
 						uint32_t &interval) const;
@@ -646,6 +671,8 @@ private:
 	PassMap &result_;
 	uint64_t &reads_;
 	const bool differential_;
+	const uint64_t warm_window_;  // the GAMs a window of the warm-up: UINT64_MAX uncapped
+	GamWarmUp warm_;
 	ReadGroup g_;
 	uint64_t file_group_ = 0;  // the group of the current file's extent 0
 	uint16_t last_file_ = 0;
@@ -728,6 +755,194 @@ bool RankedPassBuilder::MapIntervals(MappedFile &f, ExtentBitmap &bitmap) {
 	}
 }
 
+//! Spec 097 task 10, item 4: the extents in [from, to) of a file of `size` pages that hold an allocation page, which a
+//! full copies whatever its GAM says (E12): an interval's first (its GAM, SGAM, DCM, BCM) and every PFS page's.
+static uint64_t AllocationExtents(uint64_t from, uint64_t to, uint64_t size) {
+	to = std::min<uint64_t>(to, (size + PAGES_PER_EXTENT - 1) / PAGES_PER_EXTENT);
+	if (to <= from) {
+		return 0;
+	}
+	// Multiples of m in [from, to), 0 included.
+	auto multiples = [&](uint64_t m, uint64_t lowest) {
+		const uint64_t a = std::max(from, lowest);
+		return a >= to ? 0 : (to - 1) / m - (a == 0 ? 0 : (a - 1) / m) + (a == 0 ? 1 : 0);
+	};
+	const uint64_t pfs_extents = PFS_INTERVAL / PAGES_PER_EXTENT;  // a PFS page every 8088 pages: extent 1011 k
+	const uint64_t both = GAM_INTERVAL_EXTENTS * pfs_extents;	   // coprime: the extents both count
+	return multiples(GAM_INTERVAL_EXTENTS, 0) + multiples(pfs_extents, 1) - multiples(both, 1);
+}
+
+//! The groups the next wave reads for the GAM group of extent `wanted` of a file of `size` pages (its group 0 at
+//! file_group_), from what the waves before it read: `points`, the file's groups read, as (extent, group) by extent,
+//! and `end`, the lowest group read past the file (a later file's, a pad; `end_read`), else the pass's end. A group an
+//! extent, and the extents that hold allocation pages always copied: between the nearest groups read below and above
+//! it, the target lies in a range their extents bound. Its top is where a stretch packed from the group below puts it
+//! (a dense file, or what lies after a hole), its bottom where a stretch packed up to the group above puts it (what
+//! lies before a hole) or, with no group above, an empty one past it (a file grown ahead of its rows); between them,
+//! where the share of the extents copied between the two groups puts it (free extents at random). A window's first
+//! wave (`first_wave`) reads the top only; a later one the bottom too, where a group above or the file's end has been
+//! read, and the point between, where a group above has. False when the target is read already, or the range is
+//! empty (a pass out of order: the chain says it).
+bool RankedPassBuilder::GamProbes(const std::vector<std::pair<uint64_t, uint64_t>> &points, uint64_t end, bool end_read,
+								  uint32_t size, uint64_t wanted, bool first_wave,
+								  std::vector<uint64_t> &probes) const {
+	auto above = std::upper_bound(points.begin(), points.end(), std::make_pair(wanted, UINT64_MAX));
+	uint64_t below_extent = 0;
+	uint64_t below_group = file_group_;
+	if (above != points.begin()) {
+		below_extent = std::prev(above)->first;
+		below_group = std::prev(above)->second;
+		if (below_extent == wanted) {
+			return false;
+		}
+	}
+	uint64_t lo = below_group + 1 + AllocationExtents(below_extent + 1, wanted, size);
+	uint64_t hi = below_group + (wanted - below_extent);
+	const bool above_read = above != points.end();
+	if (above_read) {
+		const uint64_t gap = above->first - wanted;
+		lo = std::max<uint64_t>(lo, above->second > gap ? above->second - gap : 0);
+		const uint64_t between = AllocationExtents(wanted + 1, above->first, size);
+		hi = std::min<uint64_t>(hi, above->second >= 1 + between ? above->second - 1 - between : 0);
+	}
+	const uint64_t past = AllocationExtents(wanted + 1, UINT64_MAX, size);
+	hi = std::min<uint64_t>(hi, end >= 1 + past ? end - 1 - past : 0);
+	hi = std::min<uint64_t>(hi, result_.groups_ - 1);
+	if (lo > hi) {
+		return false;
+	}
+	probes.push_back(hi);
+	if (first_wave) {
+		return true;  // a window's first wave: where a packed file holds it, one read a GAM (WARM_READS_PER_GAM)
+	}
+	if (lo != hi && (above_read || end_read)) {
+		probes.push_back(lo);
+	}
+	if (above_read) {
+		// Between the two, where the share of the extents copied between them puts it: free extents at random.
+		const uint64_t at =
+			below_group + (wanted - below_extent) * (above->second - below_group) / (above->first - below_extent);
+		const uint64_t middle = std::max(lo, std::min(hi, at));
+		if (middle != lo && middle != hi) {
+			probes.push_back(middle);
+		}
+	}
+	return true;
+}
+
+//! Spec 097 task 10, item 4: a full's file of LOCATED_INTERVALS or more within its recorded Size has its later
+//! intervals' GAM groups read side by side ahead of the chain, where the chain found each where the extents of the
+//! intervals before it put it -- a GET each, one after another: about a minute for a file of a terabyte at 100 ms.
+//! A warm-up (WarmUnits' way): what it reads is kept by the file layer's cache, where the chain, unchanged, reads it
+//! again; nothing is held here but where the groups read lie. In windows of at most `warm_window_` GAMs, what a share
+//! of the memory limit holds of their reads (BuildRankedPassMap): the first before the chain, each next one when the
+//! chain reaches it (NextInterval), from where the chain's rank puts its first GAM. Not for a differential (its DCM,
+//! its intervals left out), nor where reads side by side do not pay (WarmUpsPay: a serial scope, DuckDB's threads 1,
+//! reads nothing keeps), nor where a window would hold too few GAMs to save the chain a round.
+void RankedPassBuilder::StartGamWarmUp(const MappedFile &f) {
+	warm_ = GamWarmUp();
+	const uint64_t intervals = (static_cast<uint64_t>(f.size) + GAM_INTERVAL_PAGES - 1) / GAM_INTERVAL_PAGES;
+	if (differential_ || intervals < LOCATED_INTERVALS ||
+		intervals > (static_cast<uint64_t>(1) << 32) / GAM_INTERVAL_PAGES ||
+		warm_window_ < std::min<uint64_t>(intervals - 1, FEW_INTERVALS) || !WarmUpsPay()) {
+		return;
+	}
+	warm_.intervals = intervals;
+	warm_.until = 1;
+	warm_.end = result_.groups_;
+	WarmGams(f);
+}
+
+//! The next window's GAMs, in waves (RunSideBySide, a job a group): each wave reads, for every GAM of the window not
+//! read yet, the groups GamProbes places by every group read before it, whichever GAM's they were -- a probe that
+//! misses its own still narrows the others' (the owner's point, 2026-12-07). The first wave reads where a packed file
+//! holds each GAM; the next ones the ends of each range, which a stretch packed on either side of a hole (a table
+//! dropped, an index rebuilt) puts it at, and the point between where the stretch's share of copied extents does. At
+//! most LOCATE_WAVES waves (one fewer for a window of up to FEW_INTERVALS GAMs). It raises nothing: the chain reads
+//! every group again and meets what matters; an error that is no format error is handed to the DuckDB layer
+//! (ReportWarmUpErrors) and ends the warm-up of the file. `chain_group`: the group the chain reads next, the window's
+//! first GAM where its rank puts it, read by the first wave beside the others.
+void RankedPassBuilder::WarmGams(const MappedFile &f, uint64_t chain_group) {
+	const uint64_t from = warm_.until;
+	const uint64_t to = from + std::min<uint64_t>(warm_window_, warm_.intervals - from);
+	warm_.until = to;
+	const uint32_t waves = to - from > FEW_INTERVALS ? LOCATE_WAVES : LOCATE_WAVES - 1;
+	std::vector<uint64_t> wanted;
+	for (uint64_t i = from; i < to; i++) {
+		wanted.push_back(i * GAM_INTERVAL_EXTENTS);
+	}
+	for (uint32_t wave = 0; wave < waves && !wanted.empty(); wave++) {
+		std::vector<uint64_t> probes;
+		if (wave == 0 && chain_group != NO_GROUP) {
+			probes.push_back(chain_group);
+		}
+		std::vector<uint64_t> left;
+		for (uint64_t extent : wanted) {
+			if (GamProbes(warm_.points, warm_.end, warm_.end_read, f.size, extent, wave == 0, probes)) {
+				left.push_back(extent);
+			}
+		}
+		wanted.swap(left);
+		std::sort(probes.begin(), probes.end());
+		probes.erase(std::unique(probes.begin(), probes.end()), probes.end());
+		// What each probe read: 1 a group of the file (its extent in `extents`), 2 one past it, 3 neither, 0 not read.
+		std::vector<uint8_t> kinds(probes.size(), 0);
+		std::vector<uint64_t> extents(probes.size(), 0);
+		std::vector<std::exception_ptr> errors(probes.size());
+		std::atomic<bool> stop{false};
+		std::vector<std::function<void()>> jobs;
+		for (size_t p = 0; p < probes.size(); p++) {
+			jobs.push_back([&, p]() {
+				if (stop.load(std::memory_order_relaxed)) {
+					return;
+				}
+				DirectReads direct;	 // for the file layer's cache, not a window of this thread's
+				try {
+					ReadGroup g;
+					if (!ReadPassGroup(stream_, result_.units_offset, result_.groups_, probes[p], g)) {
+						return;
+					}
+					kinds[p] = 3;
+					if (g.has_extent && g.extent.file == f.file) {
+						kinds[p] = 1;
+						extents[p] = g.extent.extent;
+					} else if (g.is_pad || (g.has_extent && g.extent.file > f.file)) {
+						kinds[p] = 2;
+					}
+				} catch (FormatError &) {
+					// The chain reads it and says it.
+				} catch (...) {
+					errors[p] = std::current_exception();
+					stop = true;
+				}
+			});
+		}
+		RunSideBySide(jobs);
+		std::vector<std::exception_ptr> raised;
+		for (size_t p = 0; p < probes.size(); p++) {
+			if (errors[p]) {
+				raised.push_back(errors[p]);
+			}
+			if (kinds[p] != 0) {
+				reads_++;
+			}
+			if (kinds[p] == 1) {
+				warm_.points.emplace_back(extents[p], probes[p]);
+			} else if (kinds[p] == 2 && probes[p] < warm_.end) {
+				warm_.end = probes[p];
+				warm_.end_read = true;
+			}
+		}
+		std::sort(warm_.points.begin(), warm_.points.end());
+		warm_.points.erase(std::unique(warm_.points.begin(), warm_.points.end()), warm_.points.end());
+		if (!raised.empty()) {
+			ReportWarmUpErrors(raised);
+			warm_.intervals = 0;
+			return;
+		}
+	}
+}
+
 //! After interval `interval` (`allocated` extents its GAM marks, `extents` added for the file so
 //! far): reads the group the next interval's GAM would be and, when it is, takes its GAM (and DCM)
 //! into `f`. `interval` moves on past the intervals a differential left out.
@@ -745,6 +960,12 @@ RankedPassBuilder::Step RankedPassBuilder::NextInterval(MappedFile &f, uint64_t 
 	const uint32_t next_extent = static_cast<uint32_t>(next_base / PAGES_PER_EXTENT);
 	const uint64_t next_group = file_group_ + extents;
 	const bool recorded = next_base < f.size;
+	if (warm_.intervals != 0 && interval + 1 == warm_.until && warm_.until < warm_.intervals) {
+		// The chain at the end of the intervals warmed: the next window, from where its next GAM's rank puts it.
+		const std::pair<uint64_t, uint64_t> at(next_extent, next_group);
+		warm_.points.insert(std::upper_bound(warm_.points.begin(), warm_.points.end(), at), at);
+		WarmGams(f, next_group);
+	}
 	if (!Read(next_group, ahead_)) {
 		return recorded ? Step::Refuse : Step::EndOfFile;  // the pass ends: no interval past the recorded Size
 	}
@@ -878,7 +1099,11 @@ bool RankedPassBuilder::Run() {
 		}
 		MappedFile f;
 		ExtentBitmap bitmap;
-		if (!StartFile(f) || !MapIntervals(f, bitmap)) {
+		if (!StartFile(f)) {
+			return false;
+		}
+		StartGamWarmUp(f);	// a file of many intervals: its GAMs read side by side, ahead of the chain (task 10)
+		if (!MapIntervals(f, bitmap)) {
 			return false;
 		}
 		bitmap.Seal();
@@ -897,7 +1122,7 @@ bool RankedPassBuilder::Run() {
 }
 
 bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, PassMap &map,
-						uint64_t *groups_read, bool differential) {
+						uint64_t *groups_read, bool differential, uint64_t warm_bytes, uint64_t block_bytes) {
 	if (length < 2 || offset > stream.Size() || length > stream.Size() - offset || (length - 2) % GROUP_BYTES != 0) {
 		return false;
 	}
@@ -908,7 +1133,9 @@ bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t le
 	uint64_t reads = 0;
 	bool ok = false;
 	try {
-		ok = RankedPassBuilder::Build(stream, result, reads, differential);
+		const uint64_t gam_bytes = WARM_READS_PER_GAM * std::max<uint64_t>(block_bytes, GROUP_BYTES);
+		ok = RankedPassBuilder::Build(stream, result, reads, differential,
+									  warm_bytes == 0 ? UINT64_MAX : warm_bytes / gam_bytes);
 	} catch (FormatError &) {
 		// Something read did not parse: the rule does not hold here; the header scan decides.
 		ok = false;
@@ -2259,7 +2486,8 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 		(!family_stream.container || PlacedByStride(family_stream, bounds, options))) {
 		// One plain family, or a container whose blocks the arithmetic places (D3): its pass 1 from its allocation
 		// pages (E12); a rank that fails is searched instead.
-		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map);
+		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map, nullptr, false, options.warm_bytes,
+									options.region_bytes);
 	}
 	if (number == 0 && !options.full_backup && single_family && !options.encrypted_pages) {
 		PlacedByStride(family_stream, bounds, options);	 // its groups' reads placed, not walked to (D3)

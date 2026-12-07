@@ -1852,7 +1852,9 @@ flowchart LR
   spec 085 § Rules. The boot page cross-checks them once the page store exists (task 11).
 - **Pages (built for PR 2).** `PageIndex` maps where each page's latest copy lies: a pass ranked
   from its allocation pages, or as runs where the order breaks. A full backup's first pass is ranked
-  from its GAMs (one plain family) or searched by bisection rather than read (`PassSearch`: a
+  from its GAMs (one plain family; a file of four GAM intervals or more has them read side by side ahead of the chain,
+  in waves each placed by every group read before it and in windows a share of the memory limit holds, a warm-up of
+  the file layer's cache, `StartGamWarmUp`, spec 097 task 10) or searched by bisection rather than read (`PassSearch`: a
   striped set, a container, or a rank that failed), its order checked at every probe
   (`OrderBroken` → mapped by headers); every other pass is mapped by its page headers. `AllocationMap` decides which pages are live
   (GAM allocated, PFS 0x40; the file's Size is a lower bound). `PageStore` hands out a live page's

@@ -1473,6 +1473,115 @@ file.
 - It pays where bandwidth bounds the link and costs where latency does. DuckDB keeps an estimate of both
   (`CachingFileHandle::TryGetNetworkThroughput`), which an adaptive version would need, ready at the open. Not built.
 
+## Task 10, item 4 (2026-12-07): a ranked open of a file of terabytes
+
+Task 9 measured a ranked pass's GAMs read one after another at the open: a group an interval, each found where the
+extents of the intervals before it put it. A plain backup of one family, a stored encrypted container (D3), and a
+differential's first pass are ranked this way. At 100 ms each way that is about a quarter of a second an interval: about
+a minute for 1 TB.
+
+**Built** (the owner's go-ahead, 2026-12-07): a warm-up ahead of the unchanged chain (`RankedPassBuilder::
+StartGamWarmUp`, `WarmGams`).
+- A full's file of four GAM intervals or more (`LOCATED_INTERVALS`, 16 GB) within its recorded Size has its later
+  intervals' GAM groups read side by side before the chain reaches them.
+- What the warm-up reads is kept by the file layer's cache, where the chain, as it was, reads it again: a group warmed
+  is a read with no round. Nothing is held in memory but where the groups read lie, and nothing in the map changes. A
+  group warmed wrongly or not at all costs the chain its read in turn, as before, and the warm-up's own reads.
+- In waves (the owner's point: every read tells where a group lies, and narrows every other search, not only its
+  own). Each wave reads, as one `RunSideBySide` of a job a group, the groups `GamProbes` places for every GAM not read
+  yet, from every group the waves before it read, whichever GAM's they were.
+- Placing (`GamProbes`). A full always copies the extents that hold allocation pages, an interval's first and each PFS
+  page's (`AllocationExtents`). Between the nearest groups read below and above a GAM, it lies in a range their
+  extents bound:
+  - its top is where a stretch packed from the group below puts it: a dense file, or what lies after a hole;
+  - its bottom is where a stretch packed up to the group above puts it (what lies before a hole), or, with no group
+    above, an empty one up to the file's end (a file grown ahead of its rows);
+  - between them, where the share of the extents copied between the two groups puts it: free extents at random;
+  - the first wave reads the top only, which in a packed file is the GAM; the next ones the bottom too, where a group
+    above or the file's end has been read, and the point between, where a group above has.
+- At most `LOCATE_WAVES` (3) waves, one fewer for up to `FEW_INTERVALS` (9) GAMs, where the chain's reads in turn are
+  few; at most three reads a GAM a wave (`WARM_READS_PER_GAM`, 7 in all).
+- In windows (the third review: at 16 TB the reads ahead were 8-40 GB of cache before the chain read any, and the
+  blocks fetched first, the ones the chain reads first, would be evicted). A window holds the GAMs whose reads, seven
+  cache blocks each at most, fit 1/16 of DuckDB's memory limit (`warm_memory` -> `PageIndexOptions::warm_bytes`; 73
+  GAMs of 1 GB). The first is warmed before the chain; each next one when the chain reaches it, from where the chain's
+  rank puts its first GAM, which its first wave reads beside the others. A window of fewer GAMs than would save the
+  chain a round (nine, or the file's) warms nothing.
+- A warm-up raises nothing (`WarmUnits`'s way). A format error is the chain's to meet; any other is handed to the DuckDB
+  layer (`ReportWarmUpErrors`), skips the wave's reads not begun, and ends the file's warm-up. The jobs read for the
+  file layer's cache, not their threads' windows (`DirectReads`).
+- Not for a differential: its DCM marks what it carries, and it leaves out intervals that did not change.
+- Not where reads side by side do not pay (`WarmUpsPay`): a serial scope, DuckDB's threads 1, reads nothing keeps.
+- Modelled on the third review's replica of the C++ (a round a 2 MiB block not yet fetched, the jobs over 16 threads and
+  the caller; one window), 250 intervals, the chain's 249 rounds and about 500 MB (the fourth review modelled windows
+  of 9, 18 and 73 GAMs over 100 intervals: below the chain's 99 rounds in every layout, the worst 85):
+
+  | layout | rounds | bytes |
+  |---|---|---|
+  | packed | 15 | 0.5 GB |
+  | three holes / twenty holes | 33 / 41 | 1.0 / 1.1 GB |
+  | grown ahead of its rows (10% used) | 16 | 0.5 GB |
+  | 2% / 30% of the extents free at random | 67 / 87 | 2.2 / 2.6 GB |
+  | each interval half used | 78 | 2.6 GB |
+  | four files, 10% used each | 143 of 996 | 4.7 of 2.0 GB |
+
+  A file of 5-9 intervals heavily fragmented (twenty holes in 20 GB, 30% free at random) takes up to two rounds more
+  than its chain, and at four threads a large one 30% free at random 270 of 249: the warm-up's reads miss and the chain
+  reads every GAM as before. Up to about 0.5% free at random, and every layout of whole tables (packed, holes, grown
+  ahead), it saves most of the chain's rounds.
+- Six builds were dropped before this one:
+  - Locating by the pass's search (`PassSearch` over a `FilePassMedium`): its guess missed by a group and its bisection
+    spent about 14 reads an interval, 5 intervals opening 2.17 -> 4.52 s at 100 ms.
+  - Locating, then checking the chain over what was found, with one fallback for the whole file. A fresh review found
+    its search failing on most common layouts in a model (a pre-grown 1 TB file, a half-full one, random density), each
+    failure throwing every read away, and its test never taking the located path.
+  - Keeping the located groups for the chain to take where its rank says. It was correct, but it held 64 KB an interval
+    outside DuckDB's accounting (256 MB at 16 TB), and its phase cost more rounds than the chain on files of few
+    intervals (the second review).
+  - A dense file's single probe of one group missed its GAM by a group across a 2 MiB cache block's edge, and 5
+    intervals opened slower (2.12 -> 2.33 s at 100 ms).
+  - A search of up to eight reads a GAM, each on its own, with a window of eight groups for a file of up to nine
+    intervals (2.11 -> 1.49 s for 5 intervals, 4.76 -> 1.94 s for 16). The third review modelled it: its searches
+    converged only on packed or empty stretches, and a file with free extents scattered, or holes in every interval,
+    took more rounds than the chain and five to eight times its bytes; a window missed after any hole.
+  - Waves of the range's two ends only, with no window. The fourth review's replica: with free extents at random both
+    ends lie the free share of the distance away, and 30% free at random took 313 rounds of 249; nothing capped its
+    reads against memory.
+- The fourth review also found a later window's first wave reading a range's bottom and the point between beside its
+  top (from the points the windows before it left), up to 29% past the window's share: every window's first wave reads
+  the top only. The fuzz harness of the page index never reaches the warm-up (at most 32 groups; a full file of four
+  intervals is at least 190); its reads parse nothing the chain does not parse again.
+
+**Measured** (MinIO behind the delay proxy, the open, 3 runs; the same pages and rows):
+
+| | 20 ms | 100 ms | GETs |
+|---|---|---|---|
+| plain, 16 intervals, sparse (a 64 GB file nearly empty; 80 MB backup) | 1.23 → 0.69 s | 4.76 → 1.81 s | 30 → 38 |
+| plain, 5 intervals, dense (an 18 GB file, 16 GB of rows; 17 GB backup) | 0.66 → 0.57 s | 2.12 → 1.70 s | 27 |
+| plain, 1 interval (`eb_plain`) | as before | as before | 24 |
+
+The dense file takes two waves: each GAM lies a group below where its number puts it, a free extent before it, and
+across a 2 MiB cache block's edge. At 1 TB (about 250 intervals) the GAMs are a few windows of three waves each on
+DuckDB's ASYNC pool where they were 250 reads in turn. Not measured at that size: a plain backup of a 256 GB database
+did not fit the lab's disk.
+
+**Tests** (`test_backup_page_index`; the side-by-side runner counted under an RAII guard):
+- eleven nearly empty intervals: the header scan's map, each later GAM group read ahead of the chain, in at most three
+  waves of at most seven reads a GAM in all;
+- five packed intervals: the same map, the four later GAMs read by one wave of four reads;
+- five intervals packed but for two holes: the same map, each later GAM read by the second wave;
+- eleven intervals packed but for one extent in 50 free at random: the same map, most later GAMs read ahead within
+  three waves;
+- twenty-one intervals, a window of ten GAMs: the same map, each later GAM read ahead, the first window's waves before
+  the chain reads its tenth GAM and the second's after it, no wave past three reads a GAM of its window; a window of
+  eight: nothing read ahead;
+- three intervals: the same map, nothing read ahead;
+- eleven intervals with the fourth's GAM not a GAM page: refused by the chain, nothing thrown;
+- eleven intervals with an allocated extent not copied, every later GAM a group short of its rank: refused as the chain
+  refuses it;
+- eleven intervals with an I/O error on the first probe: the wave's other reads skipped, no wave after it, nothing
+  thrown, the same map.
+
 ## Testing and acceptance
 
 - **Equality.**
