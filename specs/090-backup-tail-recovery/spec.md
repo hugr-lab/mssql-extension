@@ -230,7 +230,27 @@ log backups (R§8 phase 4 stays out).
       on the buffer manager, (page, image) rows indexed by page -- which DuckDB evicts to `temp_directory` under
       `memory_limit` (owner: spill, a new decision -- 088 7b's precedent was a reservation refused by name). The scan
       reads a changed page from it; it is let go when the statement ends (a backup is read once in the main cases).
-    - 1.5c -- 097's in-order read-ahead (`ReadInOrder`) on that pass once it is on main.
+    - 1.5c -- the log cache (owner, 2026-12-07: keep the log read, not the tables recovered): the one sequential pass
+      that builds the log map and the summary (with 097's `ReadInOrder`) keeps the tail's records too -- decrypted,
+      decompressed -- in DuckDB's buffer-managed columnar data partitioned by allocation unit
+      (`PartitionedColumnData`: lsn, unit, page, transaction, operation, `record BLOB`), which DuckDB evicts to
+      `temp_directory` under `memory_limit`, ZSTD-compressed at an adaptive level (`TemporaryFileCompressionAdaptivity`).
+      Every later reader takes the records from it, not the file: a table's recovery (its units' partitions), pass 1,
+      `mssql_backup_transaction_records` -- a remote, encrypted or compressed backup read once. Rules:
+      - `cached_log`, true by default (an ATTACH option and a function parameter over a setting);
+      - cached per file -- a full, a differential, each log backup -- with the opened file (the instance's ObjectCache;
+        an ATTACH holds it until `refresh` or `DETACH`), so a history's versions reuse what is read;
+      - single flight: one statement builds a file's cache, the others wait in slices that ask for an interrupt; an
+        interrupt or an error keeps nothing;
+      - built in parallel within DuckDB's pool (TaskExecutor; never threads of our own): log blocks are
+        self-contained, so ranges of them are parsed by tasks and their partitions joined in log order;
+      - the fuzzy summary (085's D11 status) is not kept beside it (owner, 2026-12-07): measured on long_tail with a
+        2 GB tail, its change per (page, transaction) held 698 MB of a plain listing's memory -- 11 M of them for 13.7 M
+        records. What stays is the transaction table and the tail's wholeness checks (the first pass's); a table's
+        status is computed when asked, over its units' partitions of the log cache (its records, their transactions'
+        outcomes, its pages' copies' LSNs), and the transactions' effects likewise;
+      - a table's redo parallel by page once its records are partitioned (physiological redo: a page's records alone,
+        in LSN order), the undo of the open transactions after it: on long_tail's 2 GB tail a table's plan took 37 s.
     - Measured on long_tail (test/backup/gen/long_tail*.sql, FIXTURES=long_tail, not run by default: the backup
       written into a FIFO and held in its last data pass while a workload grows the log by LONG_TAIL_MB under a
       transaction left open): the map's bytes, the pass's pages and their spill, the scan's time, locally and through

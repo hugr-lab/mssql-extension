@@ -140,7 +140,8 @@ bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
 std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
 						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t) {
 	const RecoveredBackup &s = *stage;
-	const auto table = StatementRecoveredTable(context, opened, stage, t);	// honest: recovered (owner 2026-12-06)
+	// Honest: recovered (owner 2026-12-06); its verdict alone when the entry keeps it, no pages (step 1.5b).
+	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
 	bool covered = true;
 	for (uint64_t unit : BaseUnitsOf(t)) {
 		if (s.unrecoverable.count(unit) || (table && table->unrecoverable.count(unit))) {

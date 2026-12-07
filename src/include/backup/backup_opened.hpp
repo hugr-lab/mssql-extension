@@ -23,6 +23,7 @@
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_page.hpp"
+#include "backup/backup_page_spill.hpp"
 #include "backup/backup_recovery.hpp"
 #include "backup/backup_set.hpp"
 #include "backup/backup_source.hpp"
@@ -249,13 +250,20 @@ struct RecoveredBackup {
 //! transactions' undone, over the catalog stage -- its pages lie over the stage's (RecoveredPages::base).
 struct RecoveredTable {
 	std::shared_ptr<const RecoveredBackup> stage;  // what its pages lie over, kept alive
+	//! Spec 090 D11 step 1.5b: its changed pages in DuckDB's buffer-managed memory (`spilled`, pages.source), alive
+	//! while a statement holds the table (a backup is read once in the main cases: owner 2026-12-06); null in a verdict
+	//! kept by the entry (OpenedBackup::RecoveredTableOf), which says only what recovery could not make exact.
 	RecoveredPages pages;
+	std::shared_ptr<const SpilledPages> spilled;
 	//! Its units recovery could not make exact, each with why (D7).
 	std::map<uint64_t, std::string> unrecoverable;
 	std::unique_ptr<PageStore> store;
 	uint64_t redone = 0;
 	uint64_t undone = 0;
 	size_t open_transactions = 0;
+	//! What it holds on the heap (the pages' index, the layouts), reserved while it lives (the blocks are the buffer
+	//! manager's).
+	std::unique_ptr<ReservedBytes> memory;
 
 	uint64_t MemoryBytes() const;
 };
@@ -335,12 +343,15 @@ public:
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context,
 																		bool *built = nullptr) const;
 	//! Spec 090 D11: table `t` of the final catalog (`stage`'s) recovered alone: its units' records, through the tail's
-	//! log map, over the catalog stage. Built once per table and kept with the entry (its memory reserved); a statement
-	//! waits for another's build in 100 ms slices that ask for an interrupt. Null when recovery plans none of `t`'s
-	//! units (a guarded or an internal table: read as copied). Through the statement's files bound to the thread.
+	//! log map, over the catalog stage. Its pages live while a statement holds it (step 1.5b: a statement after
+	//! recovers it again); what recovery could not make exact is kept with the entry, so `pages` false (a listing's
+	//! status) answers from it with no pages when it is known. A statement waits for another's build in 100 ms slices
+	//! that ask for an interrupt. Null when recovery plans none of `t`'s units (a guarded or an internal table: read as
+	//! copied). Through the statement's files bound to the thread.
 	std::shared_ptr<const RecoveredTable> RecoveredTableOf(ClientContext &context,
 														   const std::shared_ptr<const RecoveredBackup> &stage,
-														   const CatalogTable &t, bool *built = nullptr) const;
+														   const CatalogTable &t, bool *built = nullptr,
+														   bool pages = true) const;
 	//! Spec 090 restore mode (D1, D10, D11): the catalog stage -- the catalog's base tables and the allocation
 	//! recovered from their records alone, read again through the tail's log map (TailMap), the final catalog read
 	//! over them, the rows' plan of its tables (each recovered alone: RecoveredTableOf) -- built at the first statement
@@ -418,10 +429,12 @@ private:
 	mutable std::shared_ptr<const RecoveredBackup> recovered_;
 	mutable std::string recovery_error_;
 	mutable std::unique_ptr<ReservedBytes> recovery_memory_;
-	//! Spec 090 D11: the tables recovered alone, by their planned units (recovery_lock_), and those being built.
+	//! Spec 090 D11: the tables recovered alone, by their planned units (recovery_lock_): the verdicts, kept, and the
+	//! tables with their pages while a statement holds them (step 1.5b); those being built.
 	mutable std::map<std::vector<uint64_t>, std::shared_ptr<const RecoveredTable>> recovered_tables_;
+	mutable std::map<std::vector<uint64_t>, std::weak_ptr<const RecoveredTable>> live_tables_;
 	mutable std::set<std::vector<uint64_t>> tables_building_;
-	//! What the tables built since the entry last gave its reservations back hold: one reservation for them all, at
+	//! What the verdicts kept since the entry last gave its reservations back hold: one reservation for them all, at
 	//! their exact sum (tables_memory_lock_; review: one per table, each rounded to a step, reserved 4 MiB a table).
 	mutable std::mutex tables_memory_lock_;
 	mutable std::unique_ptr<ReservedBytes> tables_memory_;
@@ -465,7 +478,7 @@ struct OpenedForStatement {
 //! opened-file cache (its reservation given back, its memory weighed in), as StatementRecovered does.
 std::shared_ptr<const RecoveredTable> StatementRecoveredTable(ClientContext &context, const OpenedForStatement &opened,
 															  const std::shared_ptr<const RecoveredBackup> &stage,
-															  const CatalogTable &t);
+															  const CatalogTable &t, bool pages = true);
 std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
 														  const CatalogModel &model);
 

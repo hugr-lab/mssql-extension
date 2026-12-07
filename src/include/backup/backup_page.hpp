@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -155,6 +156,15 @@ public:
 	const PageStore *store;
 };
 
+//! Spec 090 D11 step 1.5b: recovered pages kept elsewhere than in RecoveredPages::pages -- a recovered table's, in
+//! DuckDB's buffer-managed memory (SpilledPages) --, read through this.
+class PageSource {
+public:
+	virtual ~PageSource() {}
+	//! Page `key`'s bytes (PAGE_SIZE) into `out`; false, `out` untouched, when the source has no such page.
+	virtual bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const = 0;
+};
+
 //! Spec 090 restore mode: the pages recovery rebuilt (8 KB each) and the allocation its PFS bytes changed, by page
 //! (file << 32 | page). A page store given them answers from them before the copies (D8: rebuilt pages are page
 //! sources like any other).
@@ -183,6 +193,8 @@ struct RecoveredPages {
 	//! laid-out pages are looked up here first, then there; the allocation, the layouts and the catalog's verdicts are
 	//! the base's (Meta).
 	const RecoveredPages *base = nullptr;
+	//! Step 1.5b: a table's pages in DuckDB's buffer-managed memory (`pages` empty), asked after `pages`.
+	std::shared_ptr<const PageSource> source;
 
 	static uint64_t Key(uint16_t file, uint32_t page) {
 		return (static_cast<uint64_t>(file) << 32) | page;
@@ -191,13 +203,18 @@ struct RecoveredPages {
 	const RecoveredPages &Meta() const {
 		return base ? *base : *this;
 	}
-	//! Page `key`'s recovered bytes, here or in the base; null when neither holds it.
-	const std::vector<uint8_t> *PageBytes(uint64_t key) const {
+	//! Page `key`'s recovered bytes into `out`, here (kept, or in the source) or in the base; false, `out` untouched,
+	//! when none holds it.
+	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const {
 		auto p = pages.find(key);
 		if (p != pages.end()) {
-			return &p->second;
+			out = p->second;
+			return true;
 		}
-		return base ? base->PageBytes(key) : nullptr;
+		if (source && source->PageBytes(key, out)) {
+			return true;
+		}
+		return base && base->PageBytes(key, out);
 	}
 	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.
 	const std::vector<PagePointer> *Formatted(uint64_t unit) const {

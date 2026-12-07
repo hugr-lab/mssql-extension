@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
@@ -116,7 +117,55 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(1000000);
-	return RecoverRecords(next, fetch, bounds, plan, grow);
+	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow);
+	if (!plan.allocation) {
+		// Spec 090 D11 step 1.5b's property: every page state parked after each record (a budget of 0), the pages
+		// handed at the end -- the same pages, byte for byte, and the same verdicts.
+		struct MapSpill : PageSpill {
+			std::map<uint64_t, std::vector<uint8_t>> parked, pages;
+			void Park(uint64_t key, const std::vector<uint8_t> &s) override {
+				parked[key] = s;
+			}
+			bool Unpark(uint64_t key, std::vector<uint8_t> &s) override {
+				auto it = parked.find(key);
+				if (it == parked.end()) {
+					return false;
+				}
+				s = it->second;
+				parked.erase(it);
+				return true;
+			}
+			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
+				pages[key] = p;
+			}
+			void Retract(uint64_t key) override {
+				pages.erase(key);
+			}
+		} spill;
+		spill.budget = 0;
+		i = 0;
+		RecoveryContext ctx;
+		ctx.spill = &spill;
+		RecoveredState spilled;
+		try {
+			spilled = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
+		} catch (FormatError &) {
+			abort();  // recovery without the spill ended: parking a page state cannot change that
+		}
+		if (!spilled.pages.empty() || spilled.unrecoverable != state.unrecoverable ||
+			spill.pages.size() != state.pages.size() || !spill.parked.empty()) {
+			abort();
+		}
+		for (const auto &p : state.pages) {
+			std::vector<uint8_t> rendered;
+			p.second.Render(rendered);
+			auto handed = spill.pages.find(p.first);
+			if (handed == spill.pages.end() || handed->second != rendered) {
+				abort();
+			}
+		}
+	}
+	return state;
 }
 
 static bool SameRows(std::vector<std::string> a, std::vector<std::string> b) {

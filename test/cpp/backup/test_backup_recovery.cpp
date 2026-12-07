@@ -639,7 +639,57 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(100000);  // the whole tail before LastLSN; no checkpoint to find
-	return RecoverRecords(next, fetch, bounds, plan, grow);
+	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow);
+	if (!plan.allocation) {
+		// Spec 090 D11 step 1.5b: the same tail with every page state parked after each record (a budget of 0) and the
+		// pages handed at the end: the same pages, byte for byte, and the same verdicts.
+		struct MapSpill : PageSpill {
+			std::map<uint64_t, std::vector<uint8_t>> parked, pages;
+			void Park(uint64_t key, const std::vector<uint8_t> &s) override {
+				parked[key] = s;
+			}
+			bool Unpark(uint64_t key, std::vector<uint8_t> &s) override {
+				auto it = parked.find(key);
+				if (it == parked.end()) {
+					return false;
+				}
+				s = it->second;
+				parked.erase(it);
+				return true;
+			}
+			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
+				pages[key] = p;
+			}
+			void Retract(uint64_t key) override {
+				pages.erase(key);
+			}
+		} spill;
+		spill.budget = 0;
+		i = 0;
+		RecoveryContext ctx;
+		ctx.spill = &spill;
+		std::string why;
+		bool same = true;
+		try {
+			const RecoveredState spilled = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
+			same = spilled.pages.empty() && spilled.unrecoverable == state.unrecoverable &&
+				   spill.pages.size() == state.pages.size() && spill.parked.empty();
+			for (const auto &p : state.pages) {
+				std::vector<uint8_t> rendered;
+				p.second.Render(rendered);
+				auto handed = spill.pages.find(p.first);
+				if (handed == spill.pages.end() || handed->second != rendered) {
+					same = false;
+					why = " (page " + p.second.id.ToString() + ")";
+				}
+			}
+		} catch (FormatError &e) {
+			same = false;
+			why = std::string(": ") + e.what();
+		}
+		Check(same, "spill: every page parked after each record, the same pages handed and the same verdicts" + why);
+	}
+	return state;
 }
 
 static std::string PageInts(const RecoveredState &s, uint32_t page = 100) {

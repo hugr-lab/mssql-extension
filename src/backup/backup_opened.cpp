@@ -1027,7 +1027,7 @@ uint64_t RecoveredBackup::MemoryBytes() const {
 }
 
 uint64_t RecoveredTable::MemoryBytes() const {
-	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64);
+	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + (spilled ? spilled->IndexBytes() : 0);
 	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1038,8 +1038,8 @@ uint64_t RecoveredTable::MemoryBytes() const {
 }
 
 std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
-	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t,
-	bool *built) const {
+	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, bool *built,
+	bool pages) const {
 	if (built) {
 		*built = false;
 	}
@@ -1063,14 +1063,25 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			throw InterruptException();
 		}
 	}
+	auto live = live_tables_.find(key);
+	if (live != live_tables_.end()) {
+		if (auto table = live->second.lock()) {
+			return table;  // a statement holds it, its pages with it
+		}
+		live_tables_.erase(live);
+	}
 	auto found = recovered_tables_.find(key);
-	if (found != recovered_tables_.end()) {
+	const bool known = found != recovered_tables_.end();  // read under recovery_lock_ (review of step 1.5b: a race)
+	if (known && (!pages || found->second->unrecoverable.size() == key.size())) {
+		// The verdict alone: a listing's status, or a table none of whose units recovery made exact (read as copied:
+		// no page of it is asked for).
 		return found->second;
 	}
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(BufferManager::GetBufferManager(context), what));
 	auto out = std::make_shared<RecoveredTable>();
 	out->stage = stage;
+	std::shared_ptr<const RecoveredTable> found_verdict;  // what the entry keeps of it
 	tables_building_.insert(key);
 	guard.unlock();
 	try {
@@ -1104,6 +1115,10 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			RecoveryContext ctx;
 			ctx.map = &map;
 			ctx.allocated = &stage->pages.allocated;
+			// Step 1.5b: page states past the budget parked in DuckDB's buffer-managed memory, the recovered pages
+			// handed there too (owner: spill) -- the heap holds a budget of them, not every page the tail changed.
+			RecoverySpill spill(BufferManager::GetBufferManager(context));
+			ctx.spill = &spill;
 			auto grow = [&context, &memory, reading](uint64_t bytes) {
 				if (context.IsInterrupted()) {
 					throw InterruptException();
@@ -1111,14 +1126,11 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 				memory->Hold(reading + bytes);
 			};
 			RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
-			// Both forms reserved while the pages are rendered, each page's state given back as it is.
-			memory->Hold(state.MemoryBytes() + state.pages.size() * (PAGE_SIZE + 64));
-			std::vector<uint8_t> rendered;
-			for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
-				if (it->second.Render(rendered)) {	// one that does not fit made its unit unrecoverable
-					out->pages.pages[it->first] = rendered;
-				}
-			}
+			// The recovered pages, rendered, in DuckDB's buffer-managed memory (RecoverRecords handed them there and
+			// kept none: a page that did not fit made its unit unrecoverable and was taken back).
+			auto spilled = spill.Pages();
+			out->spilled = spilled;
+			out->pages.source = std::move(spilled);
 			for (auto &f : state.formatted) {
 				if (std::binary_search(key.begin(), key.end(), f.first)) {
 					out->pages.formatted[f.first] = std::move(f.second);
@@ -1145,6 +1157,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			}
 			const std::string why = what + ": " + WithoutPrefix(e);
 			out->pages = RecoveredPages();
+			out->spilled.reset();
 			out->pages.base = &stage->pages;
 			out->unrecoverable.clear();
 			for (uint64_t u : key) {
@@ -1152,24 +1165,35 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			}
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
 		}
+		// The table's heap reserved while it lives (its own: let go with it, step 1.5b); its verdict kept with the
+		// entry, in the verdicts' one reservation, at their exact sum.
 		memory->Hold(out->MemoryBytes());
-		// Moved into the tables' one reservation, at their exact sum; this build's given back.
+		out->memory = std::move(memory);
+		auto verdict = std::make_shared<RecoveredTable>();
+		verdict->stage = stage;
+		verdict->unrecoverable = out->unrecoverable;
+		verdict->redone = out->redone;
+		verdict->undone = out->undone;
+		verdict->open_transactions = out->open_transactions;
 		std::lock_guard<std::mutex> m(tables_memory_lock_);
 		if (!tables_memory_) {
 			tables_memory_.reset(new ReservedBytes(BufferManager::GetBufferManager(context),
 												   "backup file \"" + path + "\": its recovered tables"));
 		}
-		tables_memory_->Hold(tables_bytes_ + out->MemoryBytes());
-		tables_bytes_ += out->MemoryBytes();
+		if (!known) {
+			tables_memory_->Hold(tables_bytes_ + verdict->MemoryBytes());
+			tables_bytes_ += verdict->MemoryBytes();
+		}
+		found_verdict = std::move(verdict);
 	} catch (...) {
 		guard.lock();
 		tables_building_.erase(key);
 		recovery_built_.notify_all();
 		throw;
 	}
-	memory.reset();
 	guard.lock();
-	recovered_tables_[key] = out;
+	recovered_tables_[key] = std::move(found_verdict);
+	live_tables_[key] = out;
 	tables_building_.erase(key);
 	recovery_built_.notify_all();
 	if (built) {
@@ -1487,9 +1511,9 @@ std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context
 
 std::shared_ptr<const RecoveredTable> StatementRecoveredTable(ClientContext &context, const OpenedForStatement &opened,
 															  const std::shared_ptr<const RecoveredBackup> &stage,
-															  const CatalogTable &t) {
+															  const CatalogTable &t, bool pages) {
 	bool built = false;
-	auto table = opened.backup->RecoveredTableOf(context, stage, t, &built);
+	auto table = opened.backup->RecoveredTableOf(context, stage, t, &built, pages);
 	if (built && !opened.cache_key.empty()) {
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
