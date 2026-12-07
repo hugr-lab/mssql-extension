@@ -1392,10 +1392,44 @@ same rows and GETs):
   with nothing read ahead. The one read is an extent `PrefetchExtent` does not find, by its contract never `expected`.
   The test also found the first build reading an extent through its first listed page only, which may not be live.
 
-**Left (task 10).**
-- The leaves of a chunk's values read ahead together: the large values above would take about three rounds a chunk,
-  not a value.
-- Where a compressed columnstore's time goes.
+**Step 2 (2026-12-07): a page's values together.** A value was still three rounds and a page's values were read one
+after another.
+- `ReadValuesLeavesAhead` (backup_lob, DuckDB-free): the values a page's rows store off row are mapped side by side
+  (`RunSideBySide`, in at most 16 runs, each reading through the store's own `ReadLive`, which several threads may use). Then the
+  leaves of those of `min_bytes` or more are read ahead together, one window in the rows' order. A value past the window
+  has its own read ahead as its walk reads it (step 1); a value whose map fails is left to its walk.
+- The scan (`ReadPageValuesAhead`): when a task takes a page, every live slot's row is read once more for its projected
+  pointers (`RecordStager::CollectOffRow`), copied, before the rows are staged. Only where the leaves are read ahead and
+  the table has units its values off row lie in (`ScanGlobalState::off_row_units`). A row the read refuses ends the
+  collection: the staging reads it again and says what is wrong.
+- Measured (main against this, 5 runs on MinIO, 3 on R2, open + scan; the same rows and GETs):
+
+| | 20 ms | 100 ms | R2 | in flight |
+|---|---|---|---|---|
+| 14 values of 8-32 MB, MS_XPRESS | 5.0 → 2.2 s | 19.2 → 6.0 s | 38.5 → 31.3 s | 2 → 15 |
+| 14 values of 8-32 MB, plain | 4.1 → 1.5 s | 16.8 → 4.0 s | 36.5 → 29.8 s | 1 → 16 |
+| 10,000 values of 24 KB, MS_XPRESS | 1.46 → 1.51 s | 3.72 → 3.63 s | 37.5 → 35.6 s | 15 |
+
+  Step 1 alone gave 10.8 and 9.6 s at 100 ms. Over R2 from here the link's bandwidth bounds the read either way.
+- A fresh review (no bug found), fixed:
+  - A job a pointer: a page of hundreds of small values scheduled hundreds of tasks to map none. The candidates are now
+    chosen on the calling thread (a root pointer, or a pointer saying `min_bytes` or more), mapped in at most 16 runs.
+  - A page's rows were read twice where no value off row was projected (`SELECT id` over a table with a (max) column):
+    not now (`RecordStager::HasVarColumns`).
+  - The maps' pages, read on ASYNC threads, filled the threads' own windows (`SourceAccess`'s 4 × 256 KiB a thread): now
+    read for the file layer's cache only (`DirectReads`, as `PrefetchExtent`'s).
+  - The maps asked for no interrupt: a page of values of gigabytes mapped on for tens of seconds after Ctrl-C. Now each
+    page they read asks.
+  - The test's value under `min_bytes` was a level-0 root, which a map reads nothing of: now a level-1 one, its node
+    checked unread.
+- `test_backup_lob`:
+  - two values are each mapped (a level's nodes read ahead), then their leaves read together in order;
+  - one window;
+  - a value under `min_bytes` (its length known from its pointer) is not mapped, its node not read;
+  - one value of `min_bytes` or more, or none: nothing at all;
+  - a value whose map fails is left to its walk, nothing thrown.
+
+**Left (task 10).** Where a compressed columnstore's time goes: its segments read ahead gained nothing.
 
 ## Testing and acceptance
 

@@ -492,6 +492,22 @@ const LobPageFetch &RecordStager::Fetch(const std::string &what) const {
 	return *fetch_;
 }
 
+void RecordStager::CollectOffRow(const RowRecord &row, std::vector<std::string> &pointers) const {
+	if (!layout_) {
+		return;
+	}
+	for (size_t i : var_columns_) {
+		const ValueRef v = row.Locate(*layout_, columns_[i].layout_index);
+		if (v.state == ValueState::OffRow) {
+			pointers.emplace_back(reinterpret_cast<const char *>(v.data), v.size);
+		}
+	}
+}
+
+void RecordStager::ReadValuesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch) const {
+	ReadValuesLeavesAhead(pointers, fetch, units_, MAX_OFF_ROW_BYTES, leaves_ahead_);
+}
+
 const LobPageFetch &RecordStager::AssembleFetch(const std::string &what, const PreparedValue &p) {
 	const LobPageFetch &fetch = Fetch(what);
 	if (!leaves_ahead_.read || p.length < leaves_ahead_.min_bytes) {

@@ -4,6 +4,7 @@
 // fragment referenced twice, a slot count past the page, a page of another allocation unit, a value
 // past the caller's bound, a leaf whose size is not its parent's claim, a pointer of another kind.
 
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -498,6 +499,77 @@ int main() {
 		}
 		Check(mapped && error.find("where its parent claims 8") != std::string::npos,
 			  "a tree the map refuses: nothing thrown by it, the walk's own error (" + error + ")");
+	}
+
+	std::cout << "A page's values read ahead together (spec 097 task 10, 1, step 2)" << std::endl;
+	{
+		Pages q;
+		q.pages[600] = TextPage(600, {Data("aaaa")});
+		q.pages[601] = TextPage(601, {Data("bbbb")});
+		q.pages[602] = TextPage(602, {Data("cccc")});
+		q.pages[603] = TextPage(603, {Data("dddd")});
+		q.pages[610] = TextPage(610, {InternalAt({{4, 600, 0}, {8, 601, 0}}, 0)});
+		q.pages[611] = TextPage(611, {InternalAt({{4, 602, 0}, {8, 603, 0}}, 0)});
+		q.pages[612] = TextPage(612, {InternalAt({{4, 600, 0}, {100000, 601, 0}}, 0)});
+		q.pages[620] = TextPage(620, {Data("eeee")});
+		q.pages[621] = TextPage(621, {Data("ffff")});
+		q.pages[630] = TextPage(630, {InternalAt({{4, 620, 0}, {8, 621, 0}}, 0)});
+		const std::string a = Root({{8, 610, 0}, {16, 611, 0}}, 4, 1);	// 16 bytes over two INTERNAL nodes
+		const std::string b = Root({{8, 630, 0}}, 4, 1);				// 8 bytes over an INTERNAL node, two leaves
+		const std::string bad = Root({{8, 612, 0}, {16, 611, 0}}, 4, 1);
+		LobUnits units;
+		units.lob = UNIT;
+		std::vector<std::string> reads;
+		LobLeavesAhead ahead;
+		ahead.read = [&](const std::vector<PagePointer> &pages) {
+			std::string e;
+			for (const auto &page : pages) {
+				e += std::to_string(page.page) + ",";
+			}
+			reads.push_back(e);
+		};
+		ahead.min_bytes = 8;
+		ahead.window_pages = 10;
+		std::vector<uint32_t> fetched;	// the pages the maps read
+		LobPageFetch logged = [&](const PagePointer &at, Page &out) {
+			fetched.push_back(at.page);
+			q.Fetch()(at, out);
+		};
+		auto run = [&](const std::vector<std::string> &values) {
+			reads.clear();
+			fetched.clear();
+			bool thrown = false;
+			try {
+				ReadValuesLeavesAhead(values, logged, units, 1 << 20, ahead);
+			} catch (...) {
+				thrown = true;
+			}
+			std::string all = thrown ? "thrown " : "";
+			for (const auto &r : reads) {
+				all += r + " ";
+			}
+			return all;
+		};
+		Check(run({a, b}) == "610,611, 600,601,602,603,620,621, ",
+			  "two values: each mapped (a level's nodes read ahead), then their leaves together, in order (" +
+				  run({a, b}) + ")");
+		ahead.window_pages = 3;
+		Check(run({a, b}) == "610,611, 600,601,602, ",
+			  "one window: the leaves past it left to their walks (" + run({a, b}) + ")");
+		ahead.window_pages = 10;
+		ahead.min_bytes = 9;
+		const std::string under = run({a, b, a});
+		Check(under == "610,611, 610,611, 600,601,602,603,600,601,602,603, " &&
+				  std::find(fetched.begin(), fetched.end(), 630u) == fetched.end(),
+			  "a value under min_bytes, its length known from its pointer: not mapped, its node not read (" + under +
+				  ")");
+		Check(run({a, b}).empty() && fetched.empty(),
+			  "one value left of min_bytes or more: nothing, not even its map (its walk reads its own ahead)");
+		Check(run({b, b}).empty() && fetched.empty(), "every value under min_bytes: nothing mapped, nothing read");
+		ahead.min_bytes = 8;
+		Check(run({bad, b}) == "612,611, 620,621, ",
+			  "a value whose map fails: left to its walk, nothing thrown (" + run({bad, b}) + ")");
+		Check(run({a}).empty() && fetched.empty(), "one value: nothing (its walk reads its own ahead)");
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << " (" << failures << " failure(s))" << std::endl;

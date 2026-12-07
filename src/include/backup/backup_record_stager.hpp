@@ -104,6 +104,19 @@ public:
 	void ReadLeavesAhead(LobLeavesAhead ahead) {
 		leaves_ahead_ = std::move(ahead);
 	}
+	//! Spec 097 task 10 (1, step 2): a page's values off row read ahead before its rows are staged. First the pointers
+	//! of `row`'s projected values stored off row, copied (`row` need not outlive them).
+	void CollectOffRow(const RowRecord &row, std::vector<std::string> &pointers) const;
+	//! Whether a row's projected values may lie off row (variable-length columns): else CollectOffRow finds none.
+	bool HasVarColumns() const {
+		return !var_columns_.empty();
+	}
+	//! Then the values `pointers` name, mapped side by side (RunSideBySide, each map through `fetch`, which may run on
+	//! several threads at once), and the leaves of those of ReadLeavesAhead's min_bytes or more read ahead together,
+	//! one window in the rows' order: the walks that stage the rows find them in DuckDB's cache, a later value past the
+	//! window read ahead as its own walk reads it. Nothing without ReadLeavesAhead or with fewer than two values; a
+	//! value whose map fails is left to its walk.
+	void ReadValuesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch) const;
 	//! A value stored off row on a page that became live while the backup ran (PendingPageError: its
 	//! content in the log tail only) is read as NULL when on, counted in PendingValues, the row read; off,
 	//! a PendingValueError is the caller's (fuzzy := 'error'). Review of #591: it failed the scan whatever the

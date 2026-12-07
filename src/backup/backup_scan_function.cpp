@@ -535,6 +535,7 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	//! Spec 097 task 10 (1): a value's or a blob's leaves read ahead of its walk (LeavesAheadFor, over the store the
 	//! walk reads); not where it does not pay (LeavesAheadPay).
 	bool leaves_ahead = false;
+	bool off_row_units = false;	 // the table has units its values off row lie in (Init)
 	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
 	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
 	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
@@ -1070,6 +1071,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	for (const auto &u : data.entry->units) {
 		off_row_units = off_row_units || ((u.unit.type == 2 || u.unit.type == 3) && !u.unit.first_iam.IsNull());
 	}
+	state->off_row_units = off_row_units;
 	if (data.entry->row_count_known && data.entry->row_count >= 0) {
 		state->row_count = data.entry->row_count;
 		const idx_t units = static_cast<idx_t>(data.entry->row_count) / STANDARD_VECTOR_SIZE + 1 +
@@ -1782,6 +1784,52 @@ void DescribeReserving(const ScanBindData &data, const ScanLocalState &local, co
 //! or the chunk's end.
 enum class SlotStep { Row, Again, Stop };
 
+bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLayout &layout, uint16_t slot,
+				 RecordView &fixed, RowRecord &row, RowLocation &at);
+
+//! Spec 097 task 10 (1, step 2): the values off row of the page the task has just taken, read ahead before its rows are
+//! staged (RecordStager::ReadValuesAhead): every live slot's row read once more for its pointers, the values mapped
+//! side by side and their leaves read ahead together, one window. Where the leaves are read ahead (LeavesAheadPay) and
+//! the table has values off row; a row the read refuses is the staging's to refuse (its pointers stop the collection).
+void ReadPageValuesAhead(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
+						 ScanLocalState &local) {
+	if (!global.leaves_ahead || !global.off_row_units || !local.stager->HasVarColumns()) {
+		return;	 // no value off row projected: no row read twice (the review)
+	}
+	std::vector<std::string> pointers;
+	try {
+		const RowsetLayout &layout = *local.cursor->layout;
+		for (uint16_t slot = 0; slot < local.offsets.size(); slot++) {
+			RowLocation at;
+			RecordView fixed;
+			RowRecord row;
+			if (local.offsets[slot] != 0 && ReadScanRow(data, local, layout, slot, fixed, row, at)) {
+				local.stager->CollectOffRow(row, pointers);
+			}
+		}
+	} catch (...) {
+		// The staging reads the row again and says what is wrong with it.
+	}
+	const PageStore &store = data.Store();
+	ClientContext *ctx = &context;
+	// The maps' pages read on DuckDB's ASYNC threads: for the file layer's cache, not a window of the thread's (the
+	// review: as PrefetchExtent's), and an interrupt asked at each (the maps of a page of values of gigabytes).
+	const LobPageFetch fetch = [&store, ctx](const PagePointer &at, Page &out) {
+		if (ctx->IsInterrupted()) {
+			throw InterruptException();
+		}
+		DirectReads direct;
+		store.ReadLive(at.file, at.page, out, "a value read ahead");
+	};
+	try {
+		local.stager->ReadValuesAhead(pointers, fetch);
+	} catch (InterruptException &) {
+		throw;
+	} catch (...) {
+		// Advisory: what it could not do the walks do (an allocation of the pool's, say).
+	}
+}
+
 //! The next slot of the unit being read into `slot`.
 SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local,
 				  uint16_t &slot) {
@@ -1792,9 +1840,12 @@ SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalSt
 			return SlotStep::Stop;	// a columnstore's COMPRESSED rowgroup is Execute's to read
 		}
 	}
-	if (!local.have_page && !NextPage(context, data, local)) {
-		local.have_unit = false;
-		return SlotStep::Again;
+	if (!local.have_page) {
+		if (!NextPage(context, data, local)) {
+			local.have_unit = false;
+			return SlotStep::Again;
+		}
+		ReadPageValuesAhead(context, data, global, local);
 	}
 	if (local.next_slot >= local.offsets.size()) {
 		local.have_page = false;

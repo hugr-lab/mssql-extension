@@ -1,9 +1,11 @@
 #include "backup/backup_lob.hpp"
 
+#include "backup/backup_bytes.hpp"
 #include "backup/backup_record.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -446,25 +448,95 @@ struct LeavesAheadState {
 
 }  // namespace
 
+LobValue MapLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, uint64_t max_bytes,
+				   const std::string &what, const LobLeavesRead &read, std::vector<PagePointer> &leaves) {
+	LeafPages map(read);
+	const LobValue value = WalkLob(fetch, pointer, units, LobWalk::MapOnly, max_bytes, what, map);
+	leaves = std::move(map.pages);
+	return value;
+}
+
+void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch, const LobUnits &units,
+						   uint64_t max_bytes, const LobLeavesAhead &ahead) {
+	if (!ahead.read || ahead.window_pages == 0 || pointers.size() < 2) {
+		return;
+	}
+	// The candidates, on the calling thread: a value behind a root pointer (its length its root's), or one whose
+	// pointer says it is of min_bytes or more (the review: a job a pointer cost a task for every small value).
+	struct Mapped {
+		OffRowPointer pointer;
+		std::vector<PagePointer> leaves;
+		uint64_t length = 0;
+	};
+	std::vector<Mapped> mapped;
+	for (const auto &bytes : pointers) {
+		try {
+			Mapped m;
+			m.pointer =
+				ParseOffRowPointer(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), "a value read ahead");
+			if (m.pointer.form == OffRowForm::RootPointer || m.pointer.length >= ahead.min_bytes) {
+				mapped.push_back(std::move(m));
+			}
+		} catch (...) {
+			// Left to its walk, which meets what is wrong with it and says it.
+		}
+	}
+	if (mapped.size() < 2) {
+		return;	 // one value: its walk reads its own ahead (LeavesReadAhead)
+	}
+	// Mapped side by side, in at most 16 runs (as LeavesAheadFor's), each run's values one after another.
+	const size_t runs = std::min<size_t>(16, mapped.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t r = 0; r < runs; r++) {
+		const size_t from = mapped.size() * r / runs;
+		const size_t to = mapped.size() * (r + 1) / runs;
+		jobs.push_back([&, from, to]() {
+			for (size_t i = from; i < to; i++) {
+				try {
+					mapped[i].length = MapLeaves(fetch, mapped[i].pointer, units, max_bytes, "a value read ahead",
+												 ahead.read, mapped[i].leaves)
+										   .length;
+				} catch (...) {
+					mapped[i].leaves.clear();  // left to its walk, which meets what failed and says it
+					mapped[i].length = 0;
+				}
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	std::vector<PagePointer> window;
+	for (const auto &m : mapped) {
+		if (m.length < ahead.min_bytes) {
+			continue;
+		}
+		for (size_t i = 0; i < m.leaves.size() && window.size() < ahead.window_pages; i++) {
+			window.push_back(m.leaves[i]);
+		}
+	}
+	if (window.size() >= 2) {
+		ahead.read(window);
+	}
+}
+
 LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &pointer, uint64_t length,
 							 const LobUnits &units, uint64_t max_bytes, const std::string &what,
 							 const LobLeavesAhead &ahead) {
 	if (!ahead.read || ahead.window_pages == 0 || length < ahead.min_bytes) {
 		return fetch;
 	}
-	LeafPages map(ahead.read);
+	std::vector<PagePointer> leaves;
 	try {
-		WalkLob(fetch, pointer, units, LobWalk::MapOnly, max_bytes, what, map);
+		MapLeaves(fetch, pointer, units, max_bytes, what, ahead.read, leaves);
 	} catch (...) {
 		// Whatever the map met, the walk meets in its own order (a pending leaf before a later page's I/O error is NULL
 		// under fuzzy := 'warn', as it was) and says as it did.
 		return fetch;
 	}
-	if (map.pages.size() < 2) {
+	if (leaves.size() < 2) {
 		return fetch;
 	}
 	auto state = std::make_shared<LeavesAheadState>();
-	state->leaves = std::move(map.pages);
+	state->leaves = std::move(leaves);
 	const LobLeavesRead read = ahead.read;
 	const size_t window = ahead.window_pages;
 	return [fetch, read, window, state](const PagePointer &at, Page &out) {

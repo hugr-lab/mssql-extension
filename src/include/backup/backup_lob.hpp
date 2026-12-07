@@ -148,6 +148,21 @@ LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &poi
 							 const LobUnits &units, uint64_t max_bytes, const std::string &what,
 							 const LobLeavesAhead &ahead);
 
+//! Spec 097 task 10 (1, step 2): the leaves of the value behind `pointer` mapped (LobWalk::MapOnly) through `fetch`, a
+//! node's children of links read ahead through `read` (when given) before the map reads the first: its leaves' pages,
+//! in the walk's order, into `leaves`. The value's length and NULL-ness as WalkLob gives them, and WalkLob's errors.
+LobValue MapLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, uint64_t max_bytes,
+				   const std::string &what, const LobLeavesRead &read, std::vector<PagePointer> &leaves);
+
+//! Spec 097 task 10 (1, step 2): the values `pointers` name (each a complex column's bytes, ParseOffRowPointer's),
+//! mapped side by side (RunSideBySide, each map through `fetch`, which may then run on several threads at once), and
+//! the leaves of those of `ahead.min_bytes` or more read ahead together, one window in their order: a value's walk then
+//! finds them read, and a value past the window has its own read ahead (LeavesReadAhead). Nothing without `ahead.read`
+//! or with fewer than two values; a value whose map fails, or whose length is known to be under `ahead.min_bytes`, is
+//! left out.
+void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch, const LobUnits &units,
+						   uint64_t max_bytes, const LobLeavesAhead &ahead);
+
 //! The bytes of the LOB fragment record in slot `slot` of `page` (its length as its header says), or
 //! none -- an empty string -- when that slot holds no fragment of `unit`:
 //! another page type or unit, a slot past the slot array or freed, another record type, a length that

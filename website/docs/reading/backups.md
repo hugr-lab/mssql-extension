@@ -403,9 +403,9 @@ says it does, lies in the partition's own LOB or row-overflow pages, and is used
 reserved before it is read, within half of `max_memory` (below); one of a mebibyte or more is copied
 or decoded straight into its result.
 Over object storage a value of three of DuckDB's cache blocks or more (6 MiB by default) has its pieces
-fetched side by side before it is assembled, a window at a time (up to 128 MiB, a sixteenth of
-`memory_limit` at most), its tree read a level a round; a clustered columnstore's segments and
-dictionaries too. Not under `max_threads := 1`, DuckDB's `threads` at 1, or for a local file.
+fetched side by side before it is assembled -- a page's values together -- a window at a time (up to
+128 MiB, each thread's a share of a sixteenth of `memory_limit`), its tree read a level a round;
+a clustered columnstore's segments and dictionaries too. Not under `max_threads := 1`, DuckDB's `threads` at 1, or for a local file.
 
 An indexed view is read the same way: `mssql_backup_scan(path, schema, view)` returns the rows its
 unique clustered index stores (`_mssql_rid` its clustered key), the rows `SELECT … WITH (NOEXPAND)`
