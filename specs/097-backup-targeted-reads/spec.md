@@ -1,7 +1,7 @@
 # Spec 097: targeted, parallel reads of a backup's containers
 
-Status: **implemented and measured**, 2026-12-07: tasks 1-6, 8 and 9 below, task 7 in spec 088 (7b); what is left
-is task 10 (a PR of its own) and *Later*. PR 1 implemented 2026-11-30 (D1, D2, D4 at the open by priming, task 3). Draft since
+Status: **implemented and measured**, 2026-12-07: tasks 1-6, 8 and 9 below, task 7 in spec 088 (7b), task 10's
+items 1, 4, 5 (A) and 6; what is left is task 10's deferred items (2, 3, 5's B) and *Later*. PR 1 implemented 2026-11-30 (D1, D2, D4 at the open by priming, task 3). Draft since
 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security; marked there) and,
 once #670 lands, spec 087's container forms. Depends on PR #688 (containers in any BLOCKSIZE, their SFMBs located from
 the file) and, for the encrypted and TDE forms, on #670 (spec 087: E4c's block kinds `0x31` / `0x33` / `0x61` /
@@ -1600,8 +1600,15 @@ for a compressed pass (coarser decode for small tables, more rounds in a job).
 
 **A, built.** The scan asks task 6's automatic sweep with its table's extents (`SweepForScan`):
 - When: once `SweepAfter` units are taken -- an eighth of the units the catalog's count puts in the table, one at
-  least and eight at most -- and a task comes back for its second (`ClaimUnitAhead`), on that task, while the others
-  decode the units read ahead. A query done with its first chunks (a LIMIT, an EXISTS) ends with each task holding its
+  least and eight at most -- and a task comes back for its second (`ClaimUnitAhead`), in the background, a task of the
+  scan's own ASYNC executor (`ScheduleSweepForScan`, `ScanGlobalState::sweep_executor`), while the tasks decode: no
+  task waits for it. A scan that ends (a LIMIT met, an error, a result closed) stops it at its next wave as its state
+  goes (`read_ahead_stop`, `SweepStopScope`: the pass left unswept, not given up) and drains it -- a sweep not started
+  does not run -- the drain waiting for the wave in flight (up to 16 ranges of 8 MiB). Asked first on the task itself,
+  which a `LIMIT 100000` of a 3 GB pass then held to the pass's end; then on the read ahead's executor, whose jobs'
+  drains run its queued tasks inline, on a scan's thread or at an early teardown before the stop is set (the reviews
+  of the branch). Measured at 100 ms (the machine loaded): t10m 3.66 -> 2.06 s as before; a `LIMIT 100000` 1.67 ->
+  1.47 s, a `LIMIT 10` 0.22 s either way. A query done with its first chunks (a LIMIT, an EXISTS) ends with each task holding its
   first unit, and none comes back: it reads as before. Built first at the scan's init, before its first unit (a LIMIT 10
   waited for the whole pass, and the sweep's reads overlapped no decoding: 10-17% slower behind no delay), then at the
   eighth unit taken (16 tasks take eight in their first wave: a LIMIT swept all the same) -- the two reviews.
@@ -1665,8 +1672,17 @@ average of 20-27, so the absolute times above and here differ; every result equa
 - `test_backup_warm_gate`: through the fake remote file system, a scan asks the automatic sweep once with its table's
   extents (a declining sweeper; at a task's first unit, `SetScanSweepAtFirstUnit`, the samples' tables being a unit or
   two -- without it the sample's scans ask nothing): `count(*)` its in-row extents only (1), `SELECT *` its json off row
-  too (90); not under `max_threads := 1`. The LIMIT's behaviour is the lab's measurement above (no committed sample has
-  a table of more units than tasks).
+  too (90); not under `max_threads := 1`. The extension's own sweeper (asks naming extents only): the pass of a backup
+  opened under `max_threads 1` and kept, unswept, is swept by the scan's ask in the background, the rows the local
+  file's (under `SetScanSweepAtFirstUnit` the scan's state runs its queued sweep to its end before it stops it, so
+  the check does not depend on the scan's pace). `test_backup_sweep`: a sweep asked under a stop already set sweeps
+  nothing, the pass neither swept nor given up, and asked again sweeps it. The LIMIT's behaviour is the lab's measurement above (no committed sample has a table of more units than
+  tasks).
+- The review of the branch also narrowed step 2 (a page's values off row read ahead together) to a scan that reads a
+  large value (`sweep_lob`: a MAX type, text, ntext, image): a row-overflow value is at most 8,000 bytes, never past
+  the threshold, and its pages' rows were read twice for nothing. And `test_backup_warm_gate` now reads values past the
+  threshold remotely (over 16 KiB cache blocks, the samples' 70-80 KB values: heaps and clustered columnstores of
+  `columnstore_more`), every row the local file's -- through `LeavesReadAhead` and `ReadValuesLeavesAhead`, traced.
 
 **B, investigated and deferred** (owner, 2026-12-07). Two prototypes, measured on t10m over MS_XPRESS behind 100 ms
 each way with A turned off (single runs, then three):
@@ -1779,9 +1795,11 @@ places and DATAMODEL's text cover; with the cache off a range of a block's lengt
     (above); 6 built; 7 dropped (the owner: the IAM pages it reads are the open's, held); 8 measured as far as synthetic
     data reaches (the piece size: B's second prototype, no gain; the search's probes: item 4's 16 intervals; no real
     database's blobs: spec 085 T4); 10 is spec 088's:
-    1. **A blob's leaves read side by side**: a value off row and a columnstore's segment or dictionary, its tree
-       mapped level by level (a new walk: `WalkLob` is depth first; its `MapOnly` already places the leaves without
-       reading them), then its leaves' extents fetched as one batch within the chunk's reservation, not a page at a time (`BlobPageFetch`, `OffRowExtents`). Task 9: 14 values of 8-32 MB
+    1. **A blob's leaves read side by side**: a value off row and a columnstore's segment or dictionary. Built
+       (*Task 10, step 1* above): `WalkLob`'s map with each node's children prefetched together (`LobSink::Children`),
+       then its leaves read ahead into the file layer's cache a window at a time, within the scan's memory share;
+       a page's values together (step 2). Planned as a new walk by levels, the leaves fetched as one batch within the
+       chunk's reservation. Task 9: 14 values of 8-32 MB
        at 100 ms 20 s with 1-2 GETs in flight; one column of 8.4 MB segments 4.2 s with one GET a rowgroup.
     2. **The open's small reads sized by the reader** (DuckDB's `RequestSizing::BY_READER`) for a ranked pass -- a
        plain backup (a columnstore's too), a stored encrypted container: rank checks, GAMs, catalog pages, a

@@ -1776,7 +1776,6 @@ bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId>
 	// where the file holds unallocated extents the pass does not carry -- a table of 89% of a pass's groups estimated
 	// in 48% of its cache blocks (spec 097 task 10, item 5). Not a differential's pass (what it carries is what its DCM
 	// marks) nor a stripe's family (a share of the extents).
-
 	if (pass.carries_all && pass.groups > 0 &&
 		static_cast<double>(wanted.size()) >= SWEEP_SHARE * static_cast<double>(pass.groups)) {
 		return true;

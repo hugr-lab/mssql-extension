@@ -18,6 +18,7 @@
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_source.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -186,6 +187,19 @@ bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const s
 //! Spec 097 task 6: the PassSweeper (SetPassSweeper) -- the automatic sweep where warm-ups pay (WarmUpsPay: files
 //! bound, side by side and not under a serial scope, every file's reads kept).
 bool SweepWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted);
+
+//! Spec 097 task 10 (5, A): while it lives, a sweep this thread asks for (SweepSearchedPasses) stops at its next wave
+//! once `stop` is set -- a scan's sweep run in the background, its scan ended --, the pass left unswept, not given up.
+class SweepStopScope {
+public:
+	explicit SweepStopScope(const std::atomic<bool> *stop);
+	~SweepStopScope();
+	SweepStopScope(const SweepStopScope &) = delete;
+	SweepStopScope &operator=(const SweepStopScope &) = delete;
+
+private:
+	const std::atomic<bool> *previous_;
+};
 
 }  // namespace backup
 }  // namespace mssql

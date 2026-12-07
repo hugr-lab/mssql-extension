@@ -405,7 +405,11 @@ or decoded straight into its result.
 Over object storage a value of three of DuckDB's cache blocks or more (6 MiB by default) has its pieces
 fetched side by side before it is assembled -- a page's values together -- a window at a time (up to
 128 MiB, each thread's a share of a sixteenth of `memory_limit`), its tree read a level a round;
-a clustered columnstore's segments and dictionaries too. Not under `max_threads := 1`, DuckDB's `threads` at 1, or for a local file.
+a clustered columnstore's segments and dictionaries too. Not under `max_threads := 1`, DuckDB's `threads` at 1, for a
+local file, for a file whose reads DuckDB's file cache does not keep, or for a compressed or encrypted backup under
+`strict_layout` (its chain is walked from its start). Under `max_threads := 1` or `threads` at 1 a backup in object
+storage is read one request at a time: a read DuckDB would fetch as several of its cache blocks side by side is
+fetched a block at a time.
 
 An indexed view is read the same way: `mssql_backup_scan(path, schema, view)` returns the rows its
 unique clustered index stores (`_mssql_rid` its clustered key), the rows `SELECT … WITH (NOEXPAND)`
@@ -1011,8 +1015,9 @@ A backup is swept:
   stored off row only where the query reads them): a table that holds half of a full backup's data or more
   (counted by its extents, in a backup of one file) has the backup swept once the scan comes back for more than its
   first units (a `LIMIT` or an `EXISTS` is done before), where the file's compressed data fits a quarter of
-  `memory_limit`, so the scan finds the rest in DuckDB's file cache while it decodes what it has. Not a
-  columnstore's scan, a restored model's or a differential's. Sweeping then reads the rest. The bytes read stay within twice what was wanted, and the parallel ranges are
+  `memory_limit`, so the scan finds the rest in DuckDB's file cache while it decodes what it has. The sweep runs in the
+  background: a scan that ends early stops it at the next 128 MiB. Not a columnstore's scan, a restored model's or a
+  differential's. Sweeping then reads the rest. The bytes read stay within twice what was wanted, and the parallel ranges are
   faster than the probes.
 
 The automatic sweep needs a remote file whose reads DuckDB keeps (its external file cache, on by default, and a file

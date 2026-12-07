@@ -464,6 +464,38 @@ int main() {
 		con.Query("SET mssql_backup_cache = true");
 	}
 	{
+		// Spec 097 task 10 (5): a sweep asked under a stop already set (a scan's, its scan ended) stops at its first
+		// wave: nothing swept, the pass neither swept nor given up; asked again with no stop, it sweeps the pass.
+		con.Query("SET mssql_backup_cache = false");
+		auto opened = OpenBackupCatalog(context, {DIR + "full_zstd.bak"});
+		const PageIndex &index = opened->pages->index;
+		bool any = false;
+		bool stopped = true;
+		std::atomic<bool> stop{true};
+		{
+			BindFiles bound(opened->Binding());
+			SweepStopScope scope(&stop);
+			stopped = !SweepSearchedPasses(context, index);
+		}
+		bool untouched = true;
+		for (size_t i = 0; i < index.PassCount(); i++) {
+			const IndexedPass &pass = index.Pass(i);
+			if (pass.Searched() && pass.by_block) {
+				any = true;
+				untouched = untouched && !pass.search->Swept() && !pass.search->SweepGivenUp();
+			}
+		}
+		bool again = false;
+		{
+			BindFiles bound(opened->Binding());
+			again = SweepSearchedPasses(context, index);
+		}
+		bool all = false;
+		Check(any && stopped && untouched && again && AllSwept(index, all) && all,
+			  "a sweep under a stop set sweeps nothing, the pass neither swept nor given up; asked again, it sweeps");
+		con.Query("SET mssql_backup_cache = true");
+	}
+	{
 		// Opened anew (the review of #736): with the cache on it would be the backup the setting swept above.
 		con.Query("SET mssql_backup_cache = false");
 		auto attached = con.Query("ATTACH '" + DIR + "full_xpress.bak' AS sw (TYPE mssql_backup, sweep 'yes')");

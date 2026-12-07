@@ -24,6 +24,7 @@
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/scan_read_ahead.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "backup/backup_changes_function.hpp"
@@ -493,6 +494,10 @@ using UnitJob = ScanReadAheadJobWrapper<UnitAhead>;
 // list, and the next batch index. A partition's pages are listed when its first unit is claimed, so
 // only the lists of the partitions being read are held (review: every list at init cost the memory of
 // all of them and one thread's walk of every IAM chain before the first row).
+//! Spec 097 task 10 (5, A), for tests (SetScanSweepAtFirstUnit): the sweep asked at a task's first unit, and run to its
+//! end before the scan's state stops it.
+static std::atomic<bool> scan_sweep_at_first_unit{false};
+
 struct ScanGlobalState : public GlobalTableFunctionState {
 	std::vector<int32_t> staged;		// catalog column ids the stager reads, in output order
 	std::vector<idx_t> stager_outputs;	// output positions of the stager's columns
@@ -538,14 +543,18 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	bool leaves_ahead = false;
 	bool off_row_units = false;	 // the table has units its values off row lie in (Init)
 	//! Spec 097 task 10 (5, A): the automatic sweep asked with the table's extents once `sweep_after` units are taken
-	//! and a task comes back for its second (SweepForScan), once (`sweep_asked`); 0: never asked. The LOB units'
-	//! extents counted where the scan reads a large value (`sweep_lob`), the row-overflow units' where it reads any
+	//! and a task comes back for its second (ScheduleSweepForScan), once (`sweep_asked`); 0: never asked. The LOB
+	//! units' extents counted where the scan reads a large value (`sweep_lob`: a MAX type, text, ntext, image; also
+	//! where a page's values off row are read ahead, ReadPageValuesAhead), the row-overflow units' where it reads any
 	//! variable-length one (`sweep_row_overflow`).
 	uint64_t sweep_after = 0;
 	bool sweep_lob = false;
 	bool sweep_row_overflow = false;
 	std::atomic<uint64_t> units_taken{0};
 	std::atomic<bool> sweep_asked{false};
+	//! The sweep's own ASYNC executor (ScheduleSweepForScan): not the read ahead's, whose jobs' drains run its queued
+	//! tasks inline -- on a scan's thread, or at an early teardown before the stop is set (the review).
+	std::unique_ptr<TaskExecutor> sweep_executor;
 	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
 	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
 	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
@@ -579,7 +588,16 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	}
 
 	~ScanGlobalState() override {
+		if (sweep_executor && scan_sweep_at_first_unit.load(std::memory_order_relaxed)) {
+			try {
+				sweep_executor->WorkOnTasks();	// tests: the sweep run to its end, whatever the scan's pace
+			} catch (...) {
+			}
+		}
 		read_ahead_stop->store(true);
+		if (sweep_executor) {
+			sweep_executor->CancelAndDrain();  // a sweep not started does not run; a running one stops at its next wave
+		}
 		read_ahead.reset();	 // its reads drained while what they read through is still here
 	}
 };
@@ -1090,13 +1108,53 @@ static void TableExtents(ClientContext &context, const ScanBindData &data, bool 
 //! --, on that task, while the others decode the units read ahead. Its extents: its partitions' units' IAM chains
 //! (TableExtents), the off-row units' where the scan reads values there.
 //! Asking fails nothing but an interrupt.
-static void SweepForScan(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global) {
+static void SweepForScan(ClientContext &context, const ScanBindData &data, bool lob, bool row_overflow) {
 	BindFiles bound(data.catalog->Binding());
 	std::vector<ExtentId> wanted;
-	TableExtents(context, data, global.sweep_lob, global.sweep_row_overflow, wanted);
+	TableExtents(context, data, lob, row_overflow, wanted);
 	if (!wanted.empty()) {
 		SweepWhenWanted(data.catalog->pages->index, wanted);
 	}
+}
+
+//! The scan's sweep, a task of its own executor.
+class ScanSweepTask : public BaseExecutorTask {
+public:
+	ScanSweepTask(TaskExecutor &executor, std::function<void()> run)
+		: BaseExecutorTask(executor), run_(std::move(run)) {}
+	void ExecuteTask() override {
+		run_();
+	}
+	string TaskType() const override {
+		return "MSSQLBackupScanSweep";
+	}
+
+private:
+	std::function<void()> run_;
+};
+
+//! SweepForScan in the background, a task of the scan's own ASYNC executor (`sweep_executor`): no task of the scan
+//! waits for it, so a scan that ends (a LIMIT met, an error, a result closed) does not wait for the pass; the scan's
+//! state stops it at its next wave as it goes (`read_ahead_stop`, SweepStopScope) and drains it, a sweep not started
+//! not run. Its errors are dropped -- an interrupt too: the scan's own reads meet it. Asked once (`sweep_asked`).
+static void ScheduleSweepForScan(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
+	const ScanBindData *bound = &data;	// outlives the scan's state, whose drain waits for this
+	ClientContext *asked = &context;
+	std::shared_ptr<std::atomic<bool>> stop = global.read_ahead_stop;
+	const bool lob = global.sweep_lob;
+	const bool row_overflow = global.sweep_row_overflow;
+	global.sweep_executor = make_uniq<TaskExecutor>(context, TaskSchedulerType::ASYNC);
+	global.sweep_executor->ScheduleTask(
+		make_uniq<ScanSweepTask>(*global.sweep_executor, [bound, asked, stop, lob, row_overflow]() {
+			if (stop->load(std::memory_order_relaxed)) {
+				return;
+			}
+			SweepStopScope scope(stop.get());
+			try {
+				SweepForScan(*asked, *bound, lob, row_overflow);
+			} catch (...) {
+			}
+		}));
 }
 
 //! Spec 097 task 10 (5, A): the units a scan takes before it asks for the sweep (SweepForScan) -- an eighth of the
@@ -1592,8 +1650,6 @@ unique_ptr<UnitJob> ProduceUnitJob(ClientContext &context, const ScanBindData &d
 	return job;
 }
 
-static std::atomic<bool> scan_sweep_at_first_unit{false};
-
 //! ClaimUnit through the read-ahead: the next unit whose reads are done; false when none is left, or when the task
 //! parked (local.job, the call BLOCKED) until they are -- the next call takes it.
 bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local) {
@@ -1625,7 +1681,7 @@ bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobal
 	const uint64_t second = scan_sweep_at_first_unit.load(std::memory_order_relaxed) ? 1 : 2;
 	if (global.sweep_after != 0 && local.units_taken >= second && taken >= global.sweep_after &&
 		!global.sweep_asked.exchange(true)) {
-		SweepForScan(context, data, global);
+		ScheduleSweepForScan(context, data, global);
 	}
 	return true;
 }
@@ -1959,8 +2015,8 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 //! the table has values off row; a row the read refuses is the staging's to refuse (its pointers stop the collection).
 void ReadPageValuesAhead(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
 						 ScanLocalState &local) {
-	if (!global.leaves_ahead || !global.off_row_units || !local.stager->HasVarColumns()) {
-		return;	 // no value off row projected: no row read twice (the review)
+	if (!global.leaves_ahead || !global.sweep_lob) {
+		return;	 // no large value projected (a row-overflow value is at most 8,000 bytes): no row read twice
 	}
 	std::vector<std::string> pointers;
 	try {

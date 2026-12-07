@@ -486,6 +486,22 @@ static const StatementFiles *StatementFilesOf(const RandomAccess &file, size_t &
 	return bound ? &bound->Files(number) : nullptr;
 }
 
+namespace {
+
+//! The stop of the sweep this thread asks for (SweepStopScope), and what a wave throws when it is set.
+thread_local const std::atomic<bool> *sweep_stop = nullptr;
+struct SweepStopped {};
+
+}  // namespace
+
+SweepStopScope::SweepStopScope(const std::atomic<bool> *stop) : previous_(sweep_stop) {
+	sweep_stop = stop;
+}
+
+SweepStopScope::~SweepStopScope() {
+	sweep_stop = previous_;
+}
+
 bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const std::vector<ExtentId> *wanted) {
 	// The passes to sweep first: asked by every statement over an opened backup (the automatic sweep), the answer is
 	// mostly none, and costs a pass's flags then.
@@ -574,9 +590,13 @@ bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const s
 	} else {
 		in_flight = std::max<size_t>(1, std::min<size_t>(in_flight, static_cast<size_t>(budget / per_range)));
 	}
-	const PassSearch::SweepFetch fetch = [serial](const RandomAccess &file,
-												  const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
+	const std::atomic<bool> *stop = sweep_stop;
+	const PassSearch::SweepFetch fetch = [serial, stop](const RandomAccess &file,
+														const std::vector<std::pair<uint64_t, uint64_t>> &ranges) {
 		std::shared_ptr<void> none;
+		if (stop && stop->load(std::memory_order_relaxed)) {
+			throw SweepStopped();  // once a wave: the scan that asked for it ended (task 10, item 5)
+		}
 		size_t number = 0;
 		const StatementFiles *files = StatementFilesOf(file, number);
 		if (files && files->Context().IsInterrupted()) {
@@ -644,6 +664,8 @@ bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const s
 	for (const IndexedPass *pass : targets) {
 		try {
 			swept = pass->search->Sweep(range_bytes, in_flight, fetch) || swept;
+		} catch (SweepStopped &) {
+			return swept;  // the pass left unswept, not given up: a later statement may sweep it
 		} catch (OrderBroken &) {
 			// Given up by the sweep: the searches meet the break where they read, and give the pass up there.
 		} catch (InterruptException &) {
