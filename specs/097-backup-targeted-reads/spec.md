@@ -1,7 +1,7 @@
 # Spec 097: targeted, parallel reads of a backup's containers
 
 Status: **implemented and measured**, 2026-12-07: tasks 1-6, 8 and 9 below, task 7 in spec 088 (7b); what is left
-in § Task 9's *Left* and in *Later*. PR 1 implemented 2026-11-30 (D1, D2, D4 at the open by priming, task 3). Draft since
+is task 10 (a PR of its own) and *Later*. PR 1 implemented 2026-11-30 (D1, D2, D4 at the open by priming, task 3). Draft since
 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security; marked there) and,
 once #670 lands, spec 087's container forms. Depends on PR #688 (containers in any BLOCKSIZE, their SFMBs located from
 the file) and, for the encrypted and TDE forms, on #670 (spec 087: E4c's block kinds `0x31` / `0x33` / `0x61` /
@@ -145,7 +145,7 @@ threads. The table of 1M rows is read through R2 (a ~7 MB/s link, so bytes domin
   It refines D4 and D5. Neither a cache of decoded groups (owner: not needed) nor a window size is part of it. The
   strict walk keeps its own (`ContainerStream`'s recent blocks, a block per thread): it is the walk's, not the plan's,
   and stays. Not yet measured: the piece size beyond the thread rule and the LOB trees' depth on real databases
-  (task 4's gate). Measured in task 9: the open's GAMs on a file of terabytes, and, in place of `max_gap` (D8
+  (task 4's gate; task 10, with task 9's synthetic blobs). Measured in task 9: the open's GAMs on a file of terabytes, and, in place of `max_gap` (D8
   coalesces nothing of its own), DuckDB's cache block.
   - **The numbers are arithmetic where the pass is ranked.**
     - A full's pass 1 carries one group per extent the GAM allocates (and the allocation pages' extents), ascending
@@ -1236,7 +1236,7 @@ a heap of one row a page filling the file, and a table of 100k rows after it (th
   open: a plain backup of one family, a stored encrypted container (D3), and a differential's first pass of one
   family, compressed or not (ranked from its GAM and DCM pages). At 1 TB, about 250 intervals: by these numbers about
   a minute behind 100 ms each way, about 2 min over R2 from here (2 MiB each). Reading only the intervals a read
-  needs (D8's "lazily") is not built; it belongs with *Later*'s plain open.
+  needs (D8's "lazily") is not built: task 10.
 - The search's own cost: a table at the very start of the file pays the probes the walk does not need. The
   MS_XPRESS database's first table, its scan: 2-3 GETs against 1; 0.65 against 0.42 s at 100 ms, 0.20 against 0.10 s
   at 20 ms.
@@ -1272,17 +1272,48 @@ what a GET carries. Swept instead, on R2, interleaved, three runs, `t1m` under t
   2 MiB block apiece. On a link that bandwidth bounds, as R2 from here, 2 MiB costs them 4-6 s.
 - Chosen: DuckDB's default stays, nothing of ours to set. The open's small reads sized by the reader (DuckDB's
   `RequestSizing::BY_READER`, a file opened for them alone) would take the best of both: about 3.4 + 10.0 s for the
-  stored file and 2.4 + 10.1 s for the plain one on R2. Recorded below, not built.
+  stored file and 2.4 + 10.1 s for the plain one on R2. Task 10, not built.
 
-**Left** (recorded, not built):
-- A plain or stored encrypted file's open, its small reads (rank checks, GAMs, catalog pages) sized by the reader:
-  on R2 from here about 4-6 s of the open's 7-8 (the sweep above). The stored encrypted open's gates need more:
-  its rank's rounds.
-- What is ranked, on a file of terabytes (a plain or stored encrypted open, a differential's first pass): the GAMs
-  read in turn, one per 4 GB (above).
-- B, the log tail decoded in parallel: where the link outruns a core.
-- Not measured: the piece size beyond the thread rule and the LOB trees' depth on real databases (task 4's gate),
-  and the search's probes on a file of terabytes (16 intervals here).
+
+**Columnstore and values off row** (the owner, 2026-12-07: a clustered columnstore now reads, spec 088, and its
+segments and dictionaries are LOB trees, as values off row are). Strict against now (before is left out: it cannot read a
+columnstore, spec 088 came after it), the same three runs, open + scan; a full read hashes every column, a projection one
+(`a`). The files:
+- 088 7b's clustered columnstore of 10M rows (`id bigint, a int, b varchar(40), c datetime2(3), d decimal(12,2)`),
+  125 MB under MS_XPRESS, 211 MB plain;
+- task 4 part 3's 10,000 values of 24 KB off row (`lob2`, MS_XPRESS, 233 MB);
+- `deep97`, new, synthetic (SQL Server 2022): a clustered columnstore of 4 rowgroups of 1,048,576 rows whose two
+  bigint columns and a float are random, each such segment 8.4 MB (`on_disk_size`); and 14 values off row of 8 MB
+  (12) and 32 MB (2), random in every 64 KB, about 1,000 and 4,000 data pages a value. 273 MB under MS_XPRESS,
+  300 MB plain.
+
+| read | 20 ms | 100 ms | R2 | in flight, now |
+|---|---|---|---|---|
+| CCI 10M, MS_XPRESS, every column | 5.9 → 2.3 s | 14.3 → 4.0 s | 23.2 → 21.4 s | 37-38 |
+| CCI 10M, MS_XPRESS, one column | 3.6 → 1.2 s | 13.3 → 3.6 s | 24.1 → 14.4 s | 12 |
+| CCI 10M, plain, every column | 2.2 → 2.5 s | 4.1 → 4.0 s | 32.8 → 32.4 s | 50 |
+| CCI of 8.4 MB segments, MS_XPRESS, every column | 4.2 → 1.7 s | 12.3 → 4.1 s | 21.7 → 17.6 s | 12-14 |
+| CCI of 8.4 MB segments, MS_XPRESS, one column | 2.8 → 1.3 s | 10.3 → 4.2 s | 16.7 → 11.6 s | 4-5 |
+| CCI of 8.4 MB segments, plain, one column | 1.1 → 1.2 s | 3.4 → 3.4 s | 13.9 → 14.1 s | 4 |
+| 10,000 values of 24 KB, MS_XPRESS | 7.7 → 2.9 s | 26.4 → 4.1 s | 47.2 → 33.5 s | 14 |
+| 14 values of 8-32 MB, MS_XPRESS | 9.1 → 6.3 s | 29.7 → 20.0 s | 54.8 → 35.3 s | 2 |
+| 14 values of 8-32 MB, plain | 4.9 → 5.5 s | 18.9 → 17.8 s | 37.5 → 39.3 s | 1 |
+
+The same rows in every run. A plain file has no container, so strict changes nothing there.
+- **A large blob is read by one task, a page at a time.** `BlobPageFetch` (7b) and a chunk's `OffRowExtents` (task 4
+  part 3) fetch the extent of the page `WalkLob` asks for, then the next. The 14 large values lie in one in-row page,
+  one unit, one task: 1-2 GETs in flight, the scan's 142-164 MB in 16-18 s at 100 ms (about 9 MB/s), where `t10m`'s 600 MB took
+  4.3-4.4 s with 59 in flight. A columnstore's rowgroup reads its column blobs side by side (7b), each blob still a
+  page at a time: one column of the 8.4 MB segments keeps 4-5 GETs in flight, one a rowgroup. Many small values are
+  read side by side by the tasks (`lob2`: 14 in flight, 26.4 → 4.1 s at 100 ms).
+- How deep a tree is matters less than this: `WalkLob` walks it depth first, a fetch an internal page; those are few,
+  the leaves are the bytes, and all are read one after another.
+- Over R2 from here the link's bandwidth bounds these reads either way (the large values: 164 MB in 32 s, about
+  5 MB/s); the gain of reading a blob's leaves side by side is where latency bounds, as for every read here.
+- A plain columnstore backup's open is the plain open (6.7-7.7 s on R2, 20 GETs, 39 MB); an MS_XPRESS one's 2.7-2.9 s
+  now against 6.7-8.2 s strict.
+
+**Left**: task 10 below, with what the columnstore and the values off row showed.
 
 ## Testing and acceptance
 
@@ -1348,7 +1379,37 @@ what a GET carries. Swept instead, on R2, interleaved, three runs, `t1m` under t
 8. D3: arithmetic addressing, after #670 (encrypted containers on main). Built (2026-12-02, below).
 9. Measurements: the tables above re-run against main (MinIO, R2), recorded in this spec. Done (2026-12-07, above):
    the gates met but the stored encrypted open's two, its time and its bytes (R2: 6.8 s and 41 MB against the walk's
-   1.2 s and 5 MB; the whole read 8× faster).
+   1.2 s and 5 MB; the whole read 8× faster). A columnstore and values off row measured too: a large blob is read a
+   page at a time.
+10. What is left, measured in task 9; a PR of its own:
+    1. **A blob's leaves read side by side**: a value off row and a columnstore's segment or dictionary, its tree
+       mapped level by level (a new walk: `WalkLob` is depth first; its `MapOnly` already places the leaves without
+       reading them), then its leaves' extents fetched as one batch within the chunk's reservation, not a page at a time (`BlobPageFetch`, `OffRowExtents`). Task 9: 14 values of 8-32 MB
+       at 100 ms 20 s with 1-2 GETs in flight; one column of 8.4 MB segments 4.2 s with one GET a rowgroup.
+    2. **The open's small reads sized by the reader** (DuckDB's `RequestSizing::BY_READER`) for a ranked pass -- a
+       plain backup (a columnstore's too), a stored encrypted container: rank checks, GAMs, catalog pages, a
+       64 KB group each through a 2 MiB block. Task 9's sweep: 4-6 s of a 7-8 s open on R2.
+    3. **The stored encrypted open's two gates** (time and bytes against the walk's): what is left after 2 is the
+       rank's rounds; decide after 2 is measured.
+    4. **A ranked open of a file of terabytes**: the GAMs read in turn, one an interval (a plain backup, a stored
+       encrypted container, a differential's first pass); read only up to the interval a read needs (D8's lazily).
+    5. **The plan read ahead further** (task 4 part 2's *Left*): each job's own search, a round trip or two before its
+       blocks are known; a partition's IAM chains; a small table's start.
+    6. **Reads under the serial scope** that DuckDB still splits side by side: `SearchFor`'s 2 MiB head, `PrimeTail`'s
+       windows (task 6's follow-up).
+    7. **`ColumnstoreReadBound`'s jobs** (#719's code) let an error other than `FormatError` (I/O, an interrupt) out
+       of a `RunSideBySide` job, against its contract that none escapes the run. DuckDB's executor waits for the other
+       jobs and then rethrows it as a base `Exception` of its type, so an `IOException` or `InterruptException` is no
+       longer one to its catchers. Catch every error in the job and rethrow it after the run, as `CheckRanks` and
+       `ColumnstoreMetadata::Read` do.
+    8. **Measure**: the piece size beyond the thread rule; the search's probes on a file of terabytes (16 intervals
+       here); blobs of a real database (its trees' depth and sizes).
+    9. Not planned, measured not to pay or out of DuckDB's model: the log tail decoded in parallel (B, above 200
+       MB/s only), a persisted block map (*Later*). On request: `ReadInOrder` over a list of ranges, should spec 090's
+       record listing filtered to a few tables (its step 1.5) measure gaps worth skipping.
+    10. **Spec 088's own** (its task 7's *Left*): a segment's windows and ARCHIVE's frame index, a global dictionary
+        decoded once a statement and shared, C of #705's review (a columnstore scan under `max_memory`), 7c's rowgroup
+        elimination. They build on 1.
 
 ## Risks
 
@@ -1365,7 +1426,7 @@ what a GET carries. Swept instead, on R2, interleaved, three runs, `t1m` under t
 ## Later
 
 - A plain backup's open over object storage: 8 s on R2, its allocation and catalog pages read 2 MB at a time,
-  3–4 in flight.
+  3–4 in flight (task 9 measured why: task 10's 2 and 4).
 - A persisted block map, so a second session skips the search: not in DuckDB's model today (the opened-file cache is
   per instance).
 
