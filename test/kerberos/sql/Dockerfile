@@ -9,7 +9,10 @@
 # Kerberos keytab is never wired -- the documented run-tests.sh smoke test
 # fails at the first ATTACH. See spec 042 ultrareview finding bug_009.
 
-FROM mcr.microsoft.com/mssql/server:2022-latest
+# The strict variant (docker-compose.strict.yml, spec 098) builds this on 2025: 2022 on Linux took no
+# strict connection.
+ARG MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2022-latest
+FROM ${MSSQL_IMAGE}
 
 # Bake in the Kerberos config so it's picked up the first time sqlservr starts.
 # At first boot the keytab volume mount may not yet have the keytab in it (the
