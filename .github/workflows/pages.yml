@@ -20,7 +20,8 @@ name: Deploy docs + metrics page
 # see website/docusaurus.config.ts) and mirrored there over SFTP by the
 # `ionos` job, which runs only while the organisation variable DOCS_IONOS is
 # 'true' (credentials: the organisation secrets IONOS_SFTP_*). It is a job of
-# its own, after `deploy`, for two reasons: a failed IONOS build or upload must
+# its own, after `deploy` (itself after `build`, which renders the chart and
+# uploads the site), for two reasons: a failed IONOS build or upload must
 # not mark the Pages deploy failed, and the `pages` group's
 # cancel-in-progress must not stop `mirror --delete` halfway and leave a
 # half-updated copy -- its own group queues instead. That copy has no /metrics/
@@ -52,10 +53,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # The site built and uploaded in a job of its own, the deploy in the next: deploy-pages looks the
+  # `github-pages` artifact up by API, and in the same job, the second after the upload, the listing did not
+  # show it yet ("No artifacts named github-pages were found", 2026-12-08), as GitHub's own Pages template
+  # avoids by its two jobs.
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -131,7 +133,25 @@ jobs:
         with:
           path: _site
 
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      # One more attempt after a pause: GitHub's own "Deployment failed, try again later" (2026-12-06) passed
+      # on the next run.
       - id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+
+      - name: Wait before trying the deploy again
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 30
+
+      - id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5
 
   ionos:
