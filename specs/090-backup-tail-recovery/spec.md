@@ -436,13 +436,15 @@ log backups (R§8 phase 4 stays out).
 - **PR 4 -- the guards' extensions**: ROW / PAGE records, a columnstore's delta stores and delete bitmaps, undo by
   key for every key shape (a uniquifier, a variable-length key, the other fixed types' order), and the guards of
   ADR, RCSI and snapshot isolation (version tags), each measured on a fixture of its own.
-  Also from #724's fourth review (owner 2026-12-04: PR 4): redo's same-slot match of a row re-inserted over a ghost
-  compares a nullable key by its bytes, so a NULL whose bytes are zeros matches a ghost of key 0 and replaces it where
-  it should go in before it -- the page a slot short, every later record of it a slot off, on a unit read as
-  recovered (no open transaction needed). Compare the key columns' null bits beside their bytes, or for a unit with
-  `undo_by_key` false take the keyless rule (`IsGhostOf`) and fail the unit on any other insert at a ghost's slot.
-  Tests through `RecoverRecords`: a page [ghost(0), 1], an INSERT_ROWS of a NULL-key row of zero key bytes at slot 0,
-  an EXPUNGE_ROWS at slot 1 -- rows NULL and 1; and an open transaction on such a unit ending unrecoverable.
+  From #724's fourth review, fixed ahead of PR 4 in a PR of its own (2026-12-08: wrong rows on a unit read as
+  recovered, already on main): redo's same-slot match of a row re-inserted over a ghost compared a nullable key by its
+  bytes, so a NULL whose bytes are zeros matched a ghost of key 0 and replaced it where it goes in before it -- the
+  page a slot short, every later record of it a slot off. The key columns' null bits are compared beside their bytes
+  (`RecoveryUnit::key_null_bits`, from each nullable key column's `null_bit`; a record whose null bitmap does not hold
+  them fails its unit). Tests through `RecoverRecords`: a page [ghost(0), 1], an INSERT_ROWS of a NULL-key row of zero
+  key bytes at slot 0, an EXPUNGE_ROWS at slot 1 -- rows NULL and 1; a NULL key re-inserted over its own ghost
+  replacing it; an open transaction on such a unit unrecoverable. `fuzz_backup_recovery` builds such a unit
+  (options 0x80).
 - Then chain mode (DQ-52).
 
 ## Rules

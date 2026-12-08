@@ -57,6 +57,13 @@ static std::string IntRow(uint32_t v) {
 	return r;
 }
 
+//! IntRow's record with its int NULL: the null bitmap's bit set, the int's bytes zeros.
+static std::string NullIntRow() {
+	std::string r = IntRow(0);
+	r[10] = 0x01;
+	return r;
+}
+
 static Bytes AsBytes(const std::string &s) {
 	return Bytes(s.begin(), s.end());
 }
@@ -1417,14 +1424,21 @@ static void RecoveryChecks() {
 			c.offset = 4;
 			c.ordkey = 1;
 			c.status = status;
+			c.null_bit = 1;
 			layout.columns.push_back(c);
 			t.layouts.push_back(layout);
 			model.tables.push_back(t);
 			const RecoveryUnit unit = PlanRecovery(model).units[UNIT];
-			return std::to_string(unit.key.size()) + (unit.undo_by_key ? "+undo" : "");
+			std::string nulls;
+			for (uint16_t bit : unit.key_null_bits) {
+				nulls += "/null" + std::to_string(bit);
+			}
+			return std::to_string(unit.key.size()) + (unit.undo_by_key ? "+undo" : "") + nulls;
 		};
-		Check(planned_key(0x80) == "1+undo" && planned_key(0) == "1",
-			  "a NOT NULL int key is read by undo; a nullable one only by redo's same-slot match");
+		Check(planned_key(0x80) == "1+undo" && planned_key(0) == "1/null1",
+			  "a NOT NULL int key is read by undo; a nullable one only by redo's same-slot match, its null bit with "
+			  "it: " +
+				  planned_key(0x80) + ", " + planned_key(0));
 
 		// The owners' offsets come from the reader's literal layouts.
 		{
@@ -1449,6 +1463,43 @@ static void RecoveryChecks() {
 					  plan.defining.at(0x22).owner_at == 13 && plan.defining.at(0x22).owner == DefiningUnit::Id::Rowset,
 				  "sysrowsets' owner is its idmajor, sysallocunits' its ownerid, at offset 13");
 		}
+
+		// #724's fourth review: a nullable int key (undo by key off, its null bit 1). A row whose key is NULL, its
+		// bytes zeros, inserted at the slot of a ghost of key 0 goes in before it -- not over it --, so the
+		// EXPUNGE_ROWS of the ghost after it removes the ghost, not the row of key 1: rows NULL and 1.
+		RecoveryPlan nullable = clustered_plan;
+		nullable.units[UNIT].undo_by_key = false;
+		nullable.units[UNIT].key_null_bits = {1};
+		std::map<uint64_t, Page> ghost_zero = {{key, CopyOf(DataPage({GhostRow(0), IntRow(1)}), 1)}};
+		BuiltTail null_insert;
+		null_insert.Mark(2, log_op::BEGIN_XACT, 66);
+		null_insert.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 66);
+		null_insert.Mark(4, log_op::COMMIT_XACT, 66);
+		null_insert.Add(5, Row(log_op::EXPUNGE_ROWS, CLUSTERED, 1, {}), 0);
+		const RecoveredState ni = RecoverBuilt(null_insert, ghost_zero, nullable);
+		const auto &nis = ni.pages.count(key) ? ni.pages.at(key).slots : std::vector<std::string>();
+		Check(ni.unrecoverable.empty() && nis.size() == 2 && nis[0] == NullIntRow() && nis[1] == IntRow(1),
+			  "a NULL key of zero bytes goes in before a ghost of key 0, not over it: " + PageInts(ni));
+		// Its own ghost (a NULL key, ghosted) is still replaced by its re-insert -- even when the ghost's NULL keeps
+		// bytes of its own: two NULLs are one key of a unique index (compared by the flag, not the bytes).
+		std::string null_ghost = NullIntRow();
+		null_ghost[0] = static_cast<char>(0x10 | (RECORD_GHOST_DATA << 1));
+		null_ghost[4] = 0x05;
+		std::map<uint64_t, Page> ghost_null = {{key, CopyOf(DataPage({null_ghost, IntRow(1)}), 1)}};
+		BuiltTail null_again;
+		null_again.Mark(2, log_op::BEGIN_XACT, 67);
+		null_again.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 67);
+		null_again.Mark(4, log_op::COMMIT_XACT, 67);
+		const RecoveredState na = RecoverBuilt(null_again, ghost_null, nullable);
+		const auto &nas = na.pages.count(key) ? na.pages.at(key).slots : std::vector<std::string>();
+		Check(na.unrecoverable.empty() && nas.size() == 2 && nas[0] == NullIntRow() && nas[1] == IntRow(1),
+			  "a NULL key re-inserted over its own ghost replaces it: " + PageInts(na));
+		// An open transaction on such a unit: its undo would look rows up by a nullable key -- unrecoverable.
+		BuiltTail null_open;
+		null_open.Mark(2, log_op::BEGIN_XACT, 68);
+		null_open.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 68);
+		Check(RecoverBuilt(null_open, ghost_zero, nullable).unrecoverable.count(UNIT) == 1,
+			  "an open transaction on a unit of a nullable key: unrecoverable");
 
 		// A compensation re-inserting a row over its own ghost on a clustered unit whose key undo cannot read (a
 		// uniquifier): the ghost replaced, not shifted -- else every later record of the page lands a slot off.

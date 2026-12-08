@@ -1196,6 +1196,42 @@ private:
 		}
 	}
 
+	// The NULL flags of `record`'s nullable key columns (one byte each, in key order) into `out`; false when its null
+	// bitmap does not hold them (a record shorter than its own header says). A record of no bitmap holds no NULL. A
+	// column past the record's own column count reads as not NULL here, where the record reader takes it as holding no
+	// value (a column added after the row was written): not met for a clustered key, whose columns are in every record
+	// of its index (review of #745).
+	static bool KeyNulls(const RecoveryUnit &u, const std::string &record, std::string &out) {
+		out.clear();
+		const uint8_t *b = reinterpret_cast<const uint8_t *>(record.data());
+		const bool bitmap = !record.empty() && (b[0] & 0x10) != 0;
+		size_t at = 0;
+		uint16_t columns = 0;
+		if (bitmap) {
+			if (record.size() < 4) {
+				return false;
+			}
+			const size_t fixed_end = static_cast<size_t>(b[2] | (b[3] << 8));
+			if (fixed_end + 2 > record.size()) {
+				return false;
+			}
+			columns = static_cast<uint16_t>(b[fixed_end] | (b[fixed_end + 1] << 8));
+			at = fixed_end + 2;
+		}
+		for (uint16_t bit : u.key_null_bits) {
+			bool null = false;
+			if (bit && bitmap && bit <= columns) {
+				const size_t byte = at + (bit - 1) / 8;
+				if (byte >= record.size()) {
+					return false;
+				}
+				null = ((b[byte] >> ((bit - 1) % 8)) & 1) != 0;
+			}
+			out.push_back(null ? 1 : 0);
+		}
+		return true;
+	}
+
 	static std::string KeyOf(const RecoveryUnit &u, const std::string &record) {
 		std::string key;
 		for (const auto &k : u.key) {
@@ -1316,10 +1352,32 @@ private:
 					// Re-inserted over its own ghost (a ghosting delete compensated): by the key, or -- a key of no
 					// fixed offset (a uniquifier, a variable-length column) -- a compensation whose row is the ghost's
 					// (review of #724: inserted beside it, every later record of the page landed a slot off).
+					const auto same_key = [&](const std::string &ghost) {
+						if (u.key_null_bits.empty()) {
+							return KeyOf(u, ghost) == row_key;
+						}
+						// A nullable key compared column by column, its NULL flag first (#724's fourth review: a NULL
+						// of zero bytes took a ghost of key 0's slot, the page a slot short and every later record of
+						// it a slot off); two NULLs are one key of a unique index, whatever bytes they keep.
+						std::string a, b;
+						need(KeyNulls(u, ghost, a) && KeyNulls(u, row, b),
+							 "a record whose null bitmap does not hold its key's columns");
+						for (size_t i = 0; i < u.key.size(); i++) {
+							const size_t at = u.key[i].first, n = u.key[i].second;
+							if (a[i] != b[i]) {
+								return false;
+							}
+							if (!a[i] && (at + n > ghost.size() || at + n > row.size() ||
+										  ghost.compare(at, n, row, at, n) != 0)) {
+								return false;
+							}
+						}
+						return true;
+					};
 					const bool own_ghost =
 						k < p.slots.size() && IsGhost(p.slots[k]) &&
 						(row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row)
-										 : KeyOf(u, p.slots[k]) == row_key);
+										 : same_key(p.slots[k]));
 					if (own_ghost) {
 						p.slots[k] = std::move(row);
 					} else {
@@ -2014,11 +2072,15 @@ void AddUnits(const CatalogTable &t, std::map<uint64_t, RecoveryUnit> &units,
 					for (const auto &k : key) {
 						const PhysicalColumn &c = *k.second;
 						r.key.emplace_back(static_cast<uint16_t>(c.offset), c.FixedLength(layout.table));
+						r.key_null_bits.push_back((c.status & 0x80) ? 0 : c.null_bit);
 						const uint8_t x = c.xtype;
 						r.key_order.push_back(x == XTYPE_TINYINT											 ? 'u'
 											  : (x == XTYPE_SMALLINT || x == XTYPE_INT || x == XTYPE_BIGINT) ? 's'
 											  : x == XTYPE_BINARY											 ? 'b'
 																											 : '?');
+					}
+					if (r.undo_by_key) {
+						r.key_null_bits.clear();  // every key column NOT NULL: the bytes alone decide
 					}
 				}
 			} catch (FormatError &e) {
