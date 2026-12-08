@@ -773,7 +773,11 @@ private:
 			return &it->second;
 		}
 		if (spill_ && handled_keys_.count(key)) {
-			throw std::logic_error("backup: recovery reached a page it had redone and handed already");
+			// Not reached (undo reaches only UndoCandidates' pages, kept): were it, the table is given up, not the
+			// process (review of #743).
+			throw FormatError("recovery reached page " +
+							  PagePointer{static_cast<uint32_t>(key), static_cast<uint16_t>(key >> 32)}.ToString() +
+							  " after it was redone and handed");
 		}
 		return nullptr;
 	}

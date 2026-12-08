@@ -18,10 +18,12 @@
 #include "backup/backup_boot.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_opened.hpp"
+#include "backup/backup_page_spill.hpp"
 #include "backup/backup_record.hpp"
 #include "backup/backup_recovery.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "duckdb.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_extension.hpp"
 
 using namespace duckdb;
@@ -474,6 +476,31 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 								   std::to_string(a.pages.size()) + " pages, " +
 								   std::to_string(a.unrecoverable.size()) + " unrecoverable" +
 								   (differs.empty() ? "" : "; differs: " + differs) + ")");
+		if (k == 0) {
+			continue;  // pass 1 keeps its pages on the heap: no spill
+		}
+		// Review of #743: the rows' pass through the map AND redo by page -- production's pair --, into DuckDB's
+		// buffer manager (RecoverySpill, four buckets): the same pages, byte for byte, and the same verdicts.
+		RecoverySpill spill(BufferManager::GetBufferManager(context), 0);
+		RecoveryContext by_page = ctx;
+		by_page.spill = &spill;
+		MapRecordCursor again(family.Stream(), map, header, units, true);
+		const LogRecordSource next_again = [&again](LogRecord &r) { return again.Next(r); };
+		const RecoveredState c = RecoverRecords(next_again, fetch, bounds, plan, nullptr, &by_page);
+		const auto handed = spill.Pages();
+		std::string page_differs;
+		std::vector<uint8_t> x, y;
+		for (const auto &p : b.pages) {
+			if (!p.second.Render(x) || !handed->Get(p.first, y) || x != y) {
+				page_differs = " (page " + p.second.id.ToString() + ")";
+				break;
+			}
+		}
+		Check(c.pages.empty() && c.unrecoverable == b.unrecoverable && handed->Count() == b.pages.size() &&
+				  page_differs.empty(),
+			  path + ": the rows' pass through the map, redone by page in DuckDB's buffer manager, as on the heap (" +
+				  std::to_string(handed->Count()) + " of " + std::to_string(b.pages.size()) + " pages" + page_differs +
+				  ")");
 	}
 }
 
@@ -1530,6 +1557,37 @@ static void RecoveryChecks() {
 	}
 }
 
+// Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end
+// a transaction RESTORE rolls back, a FORMAT_PAGE there move a page's owner.
+static void MapBoundChecks() {
+	constexpr uint8_t HEAP = 0x01;
+	BuiltTail t;
+	t.Mark(2, log_op::BEGIN_XACT, 47);
+	t.Add(3, Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))}), 47);
+	BuiltRecord laid = Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {});
+	laid.record.page = 101;
+	laid.record.allocation_unit = OTHER_UNIT;
+	t.Add(6, std::move(laid), 0);
+	t.Mark(7, log_op::COMMIT_XACT, 47);
+	const auto build = [&t](const Lsn &last) {
+		LogMapBuilder builder(last);
+		for (auto &b : t.records) {
+			LogRecord r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			builder.Add(r);
+		}
+		return builder.Finish(LogRuns());
+	};
+	const LogMap bounded = build(At(5)), whole = build(Lsn());
+	Check(bounded.transactions.count(47) && bounded.transactions.at(47).Open() && bounded.records == 2 &&
+			  !bounded.formats.count(RecoveredState::PageKey(1, 101)),
+		  "the log map: a COMMIT and a FORMAT_PAGE past LastLSN not taken (the transaction open at LastLSN)");
+	Check(whole.transactions.count(47) && !whole.transactions.at(47).Open() &&
+			  whole.formats.count(RecoveredState::PageKey(1, 101)),
+		  "the log map with no bound: the same records taken");
+}
+
 int main() {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<MssqlExtension>();
@@ -1570,6 +1628,7 @@ int main() {
 
 	RecordChecks();
 	RecoveryChecks();
+	MapBoundChecks();
 	FixtureChecks(context);
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all checks passed")) << std::endl;

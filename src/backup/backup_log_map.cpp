@@ -41,6 +41,9 @@ bool IsSplitBegin(const LogRecord &r) {
 }
 
 void LogMapBuilder::Add(const LogRecord &r) {
+	if (!last_.IsZero() && last_ <= r.lsn) {
+		return;
+	}
 	map_.records++;
 	if (!has_block_ || r.lsn.vlf != block_vlf_ || r.lsn.block != block_) {
 		if (has_block_) {

@@ -232,7 +232,7 @@ log backups (R§8 phase 4 stays out).
     - 1.5b -- a table's recovery holds what it must, not every page the tail changed, its pages in DuckDB's
       buffer-managed memory (`SpilledPages`: the buffer manager's blocks, evicted to `temp_directory` under
       `memory_limit`, ZSTD-compressed by DuckDB) while a statement reads it; the entry keeps its verdict alone. The path
-      is chosen by the table's size: the pages the tail changed (the summary's, by unit) at 12 KB of state each --
+      is chosen by the table's size: the pages the tail changed (the summary's, by unit) at 24 KB of state each --
       - within an eighth of the memory limit, redo in log order on the heap: no copy of the records;
       - past it, redo by page: the records redo needs kept in buckets by page (`PageSpill`, `RecoverySpill`: staged a
         little on the heap, then the buffer manager's blocks), each bucket streamed back once a block at a time over its

@@ -352,7 +352,7 @@ bool FormattedInTail(const FuzzySummary &tail, uint16_t file, uint32_t page) {
 FuzzySummary SummarizeLogTail(const LogTailReader &tail, const Lsn &first, const Lsn &last, const Lsn &checkpoint,
 							  const std::function<void(uint64_t bytes)> &poll, LogMap *map) {
 	Summarizer summarizer(first, last, checkpoint);
-	LogMapBuilder builder;
+	LogMapBuilder builder(last);  // bounded as the summary is
 	uint64_t read = 0;
 	LogTailCursor cursor(tail);
 	LogRecord r;

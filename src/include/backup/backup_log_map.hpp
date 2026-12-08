@@ -82,9 +82,13 @@ struct LogMap {
 	uint64_t MemoryBytes() const;
 };
 
-//! Builds a log map from a tail's records in log order (Add), its runs given at the end (Finish).
+//! Builds a log map from a tail's records in log order (Add), its runs given at the end (Finish). A record at or past
+//! `last` (a data backup's LastLSN, the next record after the backup's; zero for no bound) is not the backup's and is
+//! passed over, as the fuzzy summary passes it over: a COMMIT there would end a transaction RESTORE rolls back (review
+//! of #743).
 class LogMapBuilder {
 public:
+	explicit LogMapBuilder(const Lsn &last = Lsn()) : last_(last) {}
 	void Add(const LogRecord &r);
 	LogMap Finish(const LogRuns &runs);
 	uint64_t MemoryBytes() const {
@@ -92,6 +96,7 @@ public:
 	}
 
 private:
+	Lsn last_;
 	LogMap map_;
 	bool has_block_ = false;
 	uint32_t block_vlf_ = 0, block_ = 0;		// the block of the record seen last

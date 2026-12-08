@@ -1060,6 +1060,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	}
 	const std::string path = headers_->Path(headers_->families.front()->file);
 	const std::string what = "backup file \"" + path + "\": the recovery of " + t.schema_name + "." + t.name;
+	const std::vector<uint64_t> base = BaseUnitsOf(t);
 	std::unique_lock<std::mutex> guard(recovery_lock_);
 	while (tables_building_.count(key)) {
 		recovery_built_.wait_for(guard, std::chrono::milliseconds(100));
@@ -1076,9 +1077,19 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	}
 	auto found = recovered_tables_.find(key);
 	const bool known = found != recovered_tables_.end();  // read under recovery_lock_ (review of step 1.5b: a race)
-	if (known && (!pages || found->second->unrecoverable.size() == key.size())) {
-		// The verdict alone: a listing's status, or a table none of whose units recovery made exact (read as copied:
-		// no page of it is asked for).
+	bool copied = known && found->second->unrecoverable.size() == key.size();
+	for (size_t i = 0; known && !copied && i < base.size(); i++) {
+		// BindCoverage's rule: a base unit given up -- by the table's recovery or the stage's --, guarded, or not
+		// planned makes the table read as copied; with its verdict known nothing else is asked of it.
+		const uint64_t u = base[i];
+		copied = found->second->unrecoverable.count(u) || stage->unrecoverable.count(u) || stage->guarded.count(u) ||
+				 !stage->units.count(u);
+	}
+	if (known && (!pages || copied)) {
+		// The verdict alone: a listing's status, or a table read as copied -- one of its base units recovery could not
+		// make exact (D7) or does not cover (BindCoverage), or none of its units -- whose pages no scan asks for
+		// (review of #743: a table with one unit given up of several, or one guarded, was recovered again at every
+		// bind).
 		return found->second;
 	}
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
@@ -1133,11 +1144,14 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 					changed += s->second.finished.size() + s->second.open.size();
 				}
 			}
-			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too.
-			const char *forced = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
+			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too
+			// (read once per process).
+			static const bool forced = [] {
+				const char *v = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
+				return v && std::string(v) == "1";
+			}();
 			const bool by_page =
-				(forced && std::string(forced) == "1") ||
-				changed * PAGE_STATE_BYTES > std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 8);
+				forced || changed * PAGE_STATE_BYTES > std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 8);
 			std::unique_ptr<RecoverySpill> spill;
 			if (by_page) {
 				// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed,
@@ -1187,6 +1201,11 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			out->redone = state.redone;
 			out->undone = state.undone;
 			out->open_transactions = state.open_transactions;
+			DUCKDB_LOG_DEBUG(context,
+							 "mssql_backup: %s.%s recovered (%llu records redone, %llu undone, %llu units given up)",
+							 t.schema_name, t.name, static_cast<unsigned long long>(state.redone),
+							 static_cast<unsigned long long>(state.undone),
+							 static_cast<unsigned long long>(out->unrecoverable.size()));
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
 		} catch (FileChangedError &e) {
 			throw FileChangedError(what + ": " + WithoutPrefix(e));

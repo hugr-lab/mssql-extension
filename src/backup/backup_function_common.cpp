@@ -152,6 +152,17 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 	return covered ? "recovered" : std::string();
 }
 
+bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		if (s.unrecoverable.count(unit)) {
+			return true;
+		}
+		covered = covered && s.units.count(unit) && !s.guarded.count(unit);
+	}
+	return covered;
+}
+
 void AddFuzzyParameter(TableFunction &function) {
 	function.GetSignature().AddKeywordOnly("fuzzy", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 }

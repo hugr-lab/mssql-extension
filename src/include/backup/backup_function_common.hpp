@@ -66,6 +66,10 @@ bool SameDescription(const CatalogTable &a, const CatalogTable &b);
 //! Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf), through the statement's files bound to the thread.
 std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
 						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t);
+//! Whether `t`'s RecoveryStatus is a status (recovered / unrecoverable) whatever its own recovery finds: the stage
+//! gave one of its base units up, or covers every one (planned, none guarded). Else ("" unless its own recovery gives
+//! a unit up) only the recovery says (review of #743).
+bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by
