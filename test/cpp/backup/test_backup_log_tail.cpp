@@ -19,6 +19,7 @@
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_mtf.hpp"
+#include "fuzzy_reference.hpp"
 
 using namespace duckdb::mssql::backup;
 
@@ -604,9 +605,10 @@ int main() {
 										  record(7, log_op::COMMIT_XACT, 0, 0, {})};
 		records[0].has_page = records[5].has_page = false;
 		const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
+		const fuzzy_reference::Pairs pairs = fuzzy_reference::PairsOf(records, summary);
 		auto changed = [&](uint32_t page) {
-			auto unit = summary.units.find(au);
-			return unit != summary.units.end() && unit->second.finished.count(uint64_t(1) << 32 | page) != 0;
+			auto unit = pairs.units.find(au);
+			return unit != pairs.units.end() && unit->second.finished.count(uint64_t(1) << 32 | page) != 0;
 		};
 		Check(changed(432) && !changed(433),
 			  "a FORMAT_PAGE with its page's image (a bulk load's): counted; an empty one: not");
@@ -653,7 +655,8 @@ int main() {
 			record(6, log_op::SET_BITS, 602, 0), record(7, log_op::SET_BITS, 602, 1),
 			record(8, log_op::SET_BITS, 424, 1), record(9, log_op::ABORT_XACT, 0, 0)};
 		const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
-		const auto &unit = summary.units.at(au);
+		const fuzzy_reference::Pairs pairs = fuzzy_reference::PairsOf(records, summary);
+		const auto &unit = pairs.units.at(au);
 		auto truncated = unit.finished.find(uint64_t(1) << 32 | 424);
 		Check(truncated != unit.finished.end() && truncated->second.size() == 1 &&
 				  truncated->second[0].oldest.block == 4 && truncated->second[0].newest.block == 8 &&
@@ -666,6 +669,33 @@ int main() {
 		Check(grown != unit.finished.end() && grown->second.size() == 1 && grown->second[0].newest.block == 7 &&
 				  !grown->second[0].regained,
 			  "an IAM page formatted in the tail: widened, but not regained");
+		// Spec 090 D11 (2026-12-08): the summary keeps no change per page; ShowingOf, judging the records, says what
+		// the changes made whole say -- for copies before, between and after the records, and pages not live or
+		// pending.
+		const RecordStream stream = [&records](const std::function<void(const LogRecord &)> &each) {
+			for (const auto &r : records) {
+				each(r);
+			}
+		};
+		bool same = true;
+		std::string why;
+		for (uint32_t at = 0; at <= 10 && same; at++) {
+			for (int kind = 0; kind < 3 && same; kind++) {
+				const CopyLookup copies = [&](uint64_t, Lsn &lsn) {
+					lsn.vlf = 1;
+					lsn.block = at;
+					lsn.slot = 1;
+					return kind == 0 ? PageState::Present : kind == 1 ? PageState::NotLive : PageState::Pending;
+				};
+				why = fuzzy_reference::ShowingDiffers(ShowingOf(summary, nullptr, stream, copies, 0, true),
+													  fuzzy_reference::ShowingOfPairs(pairs, summary, copies), true);
+				same = why.empty();
+			}
+		}
+		Check(same, "ShowingOf over the records as the changes made whole say, every copy" +
+						(why.empty() ? std::string() : ": " + why));
+		Check(summary.ChangedPages(au) == 2 && summary.units.at(au).iam_pages.size() == 3,
+			  "the summary: the pages the unit's changes touch counted (424, 602), its IAM pages kept (431's set too)");
 	}
 	std::cout << "each log block follows the one before it, across the streams (review of #591)" << std::endl;
 	{

@@ -9,15 +9,21 @@
 // header 0, PFS 1, GAM 2, the boot page 1:9). A page that is not live is not read; a differential
 // and a log backup are refused by name.
 
+#include <algorithm>
+#include <cstdlib>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "backup/backup_opened.hpp"
 #include "duckdb.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "fuzzy_reference.hpp"
 
 using namespace duckdb;
 using namespace duckdb::mssql::backup;
@@ -163,8 +169,9 @@ int main() {
 		for (int pass = 0; pass < 2; pass++) {
 			for (const auto &table : catalog->Model().tables) {
 				const auto units = BaseUnitsOf(table);
-				const TableFuzziness kept = memo.Of(tail, units, *catalog->pages->store);
-				const TableFuzziness read = FuzzinessOf(tail, units, *catalog->pages->store);
+				const UnitRecords records = catalog->opened.backup->UnitRecordsOf(context);
+				const TableFuzziness kept = memo.Of(tail, units, *catalog->pages->store, records);
+				const TableFuzziness read = FuzzinessOf(tail, units, *catalog->pages->store, records);
 				same = same && std::string(kept.Status()) == read.Status() &&
 					   kept.open_transactions == read.open_transactions &&
 					   kept.stale_transactions == read.stale_transactions;
@@ -173,6 +180,100 @@ int main() {
 		}
 		Check(same && dirty_seen, "FuzzinessMemo answers as FuzzinessOf, asked twice (dbo.changed dirty, 1 open)");
 		Check(memo.MemoryBytes() > 0, "what it keeps is in the entry's estimate");
+	}
+
+	{
+		// Spec 090 D11 (2026-12-08): ShowingOf, judging the records, says over every committed sample's tail what the
+		// changes made whole say (fuzzy_reference::PairsOf, the summary's form until then): the whole tail at once, in
+		// passes (a budget of 7 pages), and each unit alone through the tail's log map.
+		auto &fs = FileSystem::GetFileSystem(context);
+		std::vector<std::string> files;
+		for (const char *pattern : {"*.bak", "*/*.bak"}) {
+			for (const auto &f : fs.Glob(DIR + pattern)) {
+				files.push_back(f.path);
+			}
+		}
+		// MSSQL_TEST_BACKUP_SHOWING: directories of generated backups (generate.sh) beside the committed ones, ':'
+		// between them (the 2019-2025 sets under load, long_tail).
+		if (const char *dirs = std::getenv("MSSQL_TEST_BACKUP_SHOWING")) {
+			std::string rest(dirs);
+			while (!rest.empty()) {
+				const size_t colon = rest.find(':');
+				const std::string dir = rest.substr(0, colon);
+				rest = colon == std::string::npos ? std::string() : rest.substr(colon + 1);
+				for (const auto &f : fs.Glob(dir + "/*.bak")) {
+					files.push_back(f.path);
+				}
+			}
+		}
+		std::sort(files.begin(), files.end());
+		size_t compared = 0, units = 0, changes = 0;
+		std::string differs;
+		for (const auto &file : files) {
+			std::unique_ptr<OpenedCatalog> catalog;
+			const FuzzySummary *tail = nullptr;
+			try {
+				catalog = OpenBackupCatalog(context, {file});
+				BindFiles bound(catalog->Binding());
+				tail = &StatementTail(context, catalog->opened);
+			} catch (std::exception &) {
+				continue;  // a differential alone, an encrypted one without its key, a tail not read
+			}
+			BindFiles bound(catalog->Binding());
+			std::deque<std::string> bytes;
+			std::vector<LogRecord> records;
+			catalog->opened.backup->TailRecordsOf(context)([&](const LogRecord &r) {
+				bytes.emplace_back(reinterpret_cast<const char *>(r.bytes), r.length);
+				LogRecord kept = r;
+				kept.bytes = reinterpret_cast<const uint8_t *>(bytes.back().data());
+				records.push_back(kept);
+			});
+			const RecordStream whole = [&records](const std::function<void(const LogRecord &)> &each) {
+				for (const auto &r : records) {
+					each(r);
+				}
+			};
+			const CopyLookup copies = CopiesOf(*catalog->pages->store);
+			const fuzzy_reference::Pairs pairs = fuzzy_reference::PairsOf(records, *tail);
+			const auto expected = fuzzy_reference::ShowingOfPairs(pairs, *tail, copies);
+			for (const auto &u : pairs.units) {
+				changes += u.second.finished.size() + u.second.open.size();
+			}
+			std::string why =
+				fuzzy_reference::ShowingDiffers(ShowingOf(*tail, nullptr, whole, copies, 0, true), expected, true);
+			if (why.empty()) {
+				why =
+					fuzzy_reference::ShowingDiffers(ShowingOf(*tail, nullptr, whole, copies, 7, true), expected, true);
+				why = why.empty() ? why : "in passes, " + why;
+			}
+			const UnitRecords by_map = catalog->opened.backup->UnitRecordsOf(context);
+			for (const auto &u : tail->units) {
+				if (!why.empty()) {
+					break;
+				}
+				const std::unordered_set<uint64_t> one{u.first};
+				const std::vector<uint64_t> unit{u.first};
+				auto alone = ShowingOf(
+					*tail, &one, [&](const std::function<void(const LogRecord &)> &each) { by_map(unit, each); },
+					copies);
+				std::unordered_map<uint64_t, UnitShowing> wanted;
+				auto e = expected.find(u.first);
+				if (e != expected.end()) {
+					wanted[u.first] = e->second;
+				}
+				why = fuzzy_reference::ShowingDiffers(alone, wanted, false);
+				why = why.empty() ? why : "through the map, " + why;
+				units++;
+			}
+			if (!why.empty() && differs.empty()) {
+				differs = file + ": " + why;
+			}
+			compared++;
+		}
+		Check(compared >= 20 && differs.empty(),
+			  "ShowingOf as the changes made whole, over " + std::to_string(compared) + " samples' tails (" +
+				  std::to_string(units) + " units, " + std::to_string(changes) + " changes)" +
+				  (differs.empty() ? std::string() : "; differs: " + differs));
 	}
 
 	{

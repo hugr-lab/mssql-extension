@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_function_docs.hpp"
 #include "tds/encoding/datetime_encoding.hpp"
 
@@ -357,7 +358,9 @@ std::string CompressionOf(const CatalogTable &t) {
 }
 
 std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, const PageStore &pages,
-							FuzzinessMemo &memo, const TypeForms &forms, bool tde, const std::string &recovered) {
+							FuzzinessMemo &memo, const UnitRecords &records, uint64_t page_budget,
+							const std::function<void(uint64_t)> &hold, const TypeForms &forms, bool tde,
+							const std::string &recovered) {
 	const std::string compression = CompressionOf(t);
 	vector<Value> columns, units;
 	for (const auto &c : t.columns) {
@@ -389,7 +392,7 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	Value raw = tde ? Value("unknown") : Value(LogicalType::VARCHAR);
 	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
 	if (tail) {
-		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages);
+		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages, records, page_budget, hold);
 		raw = Text(fuzzy.Status());
 		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));
 		stale = Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions));
@@ -873,17 +876,30 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 		output.SetChildCardinality(count);
 		return;
 	}
+	// D11's status read only for a status column (review of #743), at the first table row (not for a listing of
+	// none), its units' records through the tail's map, what judging them holds reserved as it grows.
+	const FuzzySummary *tail = nullptr;
+	UnitRecords records;
+	const uint64_t page_budget = OpenedBackup::ShowingPageBudget(context);
+	ReservedBytes memory(BufferManager::GetBufferManager(context),
+						 std::string(FunctionName(data.listing)) + ": a table's fuzzy status");
+	const auto hold = OpenedBackup::ShowingHold(context, memory);
 	const size_t total = data.listing == Listing::Tables  ? model.tables.size()
 						 : data.listing == Listing::Views ? model.views.size()
 														  : model.schemas.size();
 	idx_t count = 0;
 	while (state.next < total && count < STANDARD_VECTOR_SIZE) {
+		if (data.listing == Listing::Tables && state.wants_tail && !tail) {
+			tail = Fuzzy(context, data, state);
+			if (tail && !records) {
+				records = state.catalog->opened.backup->UnitRecordsOf(context);
+			}
+		}
 		const std::vector<Value> row =
-			data.listing == Listing::Tables
-				? TableRow(model.tables[state.next], state.wants_tail ? Fuzzy(context, data, state) : nullptr,
-						   *state.catalog->pages->store, state.catalog->opened.backup->Fuzziness(), data.forms,
-						   state.catalog->opened.backup->Headers().Tde(),
-						   ListedStatus(context, state, model.tables[state.next]))
+			data.listing == Listing::Tables ? TableRow(model.tables[state.next], tail, *state.catalog->pages->store,
+													   state.catalog->opened.backup->Fuzziness(), records, page_budget,
+													   hold, data.forms, state.catalog->opened.backup->Headers().Tde(),
+													   ListedStatus(context, state, model.tables[state.next]))
 			: data.listing == Listing::Views
 				// Under recovery a view's definition is the final catalog's, read through the recovered pages.
 				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,

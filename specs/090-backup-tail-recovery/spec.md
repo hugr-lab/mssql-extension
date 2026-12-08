@@ -265,10 +265,23 @@ log backups (R§8 phase 4 stays out).
       - a cache of the whole tail (`cached_log`, the owner's idea of 2026-12-07, 1.5c): it held 1.5 times the tail;
         with memory to spare DuckDB's external file cache already serves a second read, so it gained nothing (1.03 s
         both ways over S3); under memory pressure its evictions made the recovery 82 s against 1.2 s.
-    - Still: the fuzzy summary held 698 MB of a plain listing's memory on the 2 GB tail (a change per page and
-      transaction), its build 2.1 GB at its peak, past a 2 GB limit: to be compacted to what a table's status needs,
-      and built within the limit, a step of its own; 097's in-order read-ahead on a
-      table's spans; the table's records' copy by page is as large as its share of the tail (under memory pressure it
+    - The fuzzy summary within the limit (owner 2026-12-08, after the owner's question of a probabilistic structure):
+      it held a change per page and transaction -- 698 MB of the 2 GB tail, 2.1 GB to build past a 2 GB limit,
+      about 14 M pairs, as many as its row records, so no folding helps. A Bloom filter cannot say D11's status (it
+      compares LSNs, and a false positive would read a consistent table stale, refused under fuzzy := 'error'), but
+      no pair is needed: every rule is one on a record (a finished transaction shows on a page when a record of it
+      there is newer than the copy, an open one when one is no newer, a rolled-back one with records on both sides).
+      So the summary keeps the transactions, the pages laid out, each unit's IAM pages and an estimate of its pages
+      (HyperLogLog, the recovery's choice of path); a table's status reads its units' records again through the log
+      map (`ShowingOf`), holding its pages' copy states, in passes past a sixteenth of the memory limit; an IAM page's
+      changes made whole (extents freed and set again), a rolled-back transaction's pairs by page. Equal to the pairs'
+      rules (kept as `test/cpp/backup/fuzzy_reference.hpp`) over every committed sample, the 2019-2025 sets under
+      load and long_tail, and in `fuzz_backup_log`. `mssql_backup_transactions`' `tables.pages` dropped (owner: the
+      record listing gives each record's page). Measured on the 2 GB tail at a 2 GB limit: a listing's status 3.8 s
+      and 155 MB peak (12 s, 2.29 GB before), the hot table recovered 5.8 s and 2.39 GB (15.0 s, 3.68 GB), the
+      transactions' tables 3.2 s and 155 MB (10.3 s, 2.29 GB); over S3 at 20 ms faster too (a listing's status 2.7 s
+      against 4.3 s at 600 MB).
+    - Still: 097's in-order read-ahead on a table's spans; the table's records' copy by page is as large as its share of the tail (under memory pressure it
       evicts DuckDB's file cache: 96 S3 requests where 1, at 600 MB, when the hot table was redone by page).
 
 ## PR plan

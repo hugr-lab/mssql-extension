@@ -335,6 +335,17 @@ public:
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
 	//! Spec 090 D11: the tail's log map, built by Fuzzy's pass and kept with its summary (reserved with it).
 	const LogMap &TailMap(ClientContext &context) const;
+	//! Spec 090 D11 (2026-12-08): what D11's status reads (ShowingOf) -- some units' records through the tail's log
+	//! map, or the whole tail's -- in log order, through the statement's files bound to the thread: the cursor's
+	//! blocks and the judge's pages (ShowingPageBudget) reserved with DuckDB while it reads, an interrupt asked every
+	//! 4,096 records.
+	UnitRecords UnitRecordsOf(ClientContext &context) const;
+	RecordStream TailRecordsOf(ClientContext &context) const;
+	//! The pages whose copies' states a status holds at once (SHOWING_PAGE_BYTES each): a sixteenth of
+	//! memory_limit, 16 MB at least; past it ShowingOf reads the records again in passes. 0 (no bound) with no limit.
+	static uint64_t ShowingPageBudget(ClientContext &context);
+	//! ShowingOf's `hold`: what the judgement holds reserved in `memory` as it grows (D17), an interrupt asked.
+	static std::function<void(uint64_t)> ShowingHold(ClientContext &context, ReservedBytes &memory);
 	//! Spec 088 task 7b: a clustered columnstore's metadata -- syscsrowgroups, syscscolsegments, syscsdictionaries
 	//! -- read at the first scan of one, through the statement's files, and kept for the entry's life (the files do
 	//! not change under it). Its memory is reserved with DuckDB before it is read, by a bound from the three tables'

@@ -337,10 +337,10 @@ struct LogBindData : public TableFunctionData {
 	}
 };
 
-//! Per transaction, per allocation unit: the pages it changed and whether a change had D11's effect (the
-//! copy holds an open transaction's change: dirty; it lacks a finished one's: stale).
+//! Per transaction, per allocation unit it changed: whether a change had D11's effect (the copy holds an open
+//! transaction's change: dirty; it lacks a finished one's: stale). How many pages it changed is not kept (spec 090
+//! D11, owner 2026-12-08): mssql_backup_transaction_records lists every record's page.
 struct UnitEffect {
-	uint32_t pages = 0;
 	bool effect = false;
 };
 
@@ -382,7 +382,6 @@ LogicalType TableStructType() {
 	f.emplace_back("table_name", LogicalType::VARCHAR);
 	f.emplace_back("index_id", LogicalType::INTEGER);
 	f.emplace_back("allocation_unit", LogicalType::BIGINT);
-	f.emplace_back("pages", LogicalType::INTEGER);
 	f.emplace_back("effect", LogicalType::VARCHAR);
 	return LogicalType::STRUCT(std::move(f));
 }
@@ -413,6 +412,8 @@ std::vector<Column> RecordColumns() {
 			{"table_name", LogicalType::VARCHAR},	  {"index_id", LogicalType::INTEGER},
 			{"contents", LogicalType::VARIANT()},	  {"record", LogicalType::BLOB}};
 }
+//! TransactionColumns' `tables`: each transaction's units and their effect, the whole tail read again.
+constexpr column_t TRANSACTION_TABLES = 8;
 //! RecordColumns' two that cost more than a record's header: the summary of the whole log, the decode.
 constexpr column_t RECORD_TRANSACTION_STATUS = 5;
 constexpr column_t RECORD_ALLOCATION_UNIT = 8;
@@ -443,32 +444,33 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	return std::move(data);
 }
 
-std::map<uint64_t, std::map<uint64_t, UnitEffect>> EffectsOf(const FuzzySummary &tail, const PageStore *pages) {
+//! Each transaction's units and D11's effect on each, by ShowingOf over the whole tail's records (spec 090 D11,
+//! 2026-12-08: the summary keeps no change per page). A log backup (no `pages`) has no copy to compare with: no
+//! effect.
+std::map<uint64_t, std::map<uint64_t, UnitEffect>> EffectsOf(const FuzzySummary &tail, const PageStore *pages,
+															 const RecordStream &records, uint64_t page_budget,
+															 const std::function<void(uint64_t)> &hold) {
 	std::map<uint64_t, std::map<uint64_t, UnitEffect>> effects;	 // by transaction, then unit
-	Page copy;
-	for (const auto &unit : tail.units) {
-		for (int open = 0; open < 2; open++) {
-			const auto &by_page = open ? unit.second.open : unit.second.finished;
-			for (const auto &page : by_page) {
-				PageState state = PageState::Pending;
-				if (pages) {
-					try {
-						state = pages->Fetch(static_cast<uint16_t>(page.first >> 32), static_cast<uint32_t>(page.first),
-											 copy);
-					} catch (FormatError &) {
-						state = PageState::Pending;
-					}
-				}
-				for (const auto &c : page.second) {
-					auto &e = effects[c.transaction][unit.first];
-					e.pages++;
-					if (!pages) {
-						continue;  // a log backup: no copy to compare with
-					}
-					// TableFuzziness's rules, by transaction.
-					e.effect = e.effect || ChangeShows(open != 0, c, state, copy.header.lsn, tail.checkpoint);
-				}
+	if (!pages) {
+		// A log backup: no copy to judge against, the units each transaction changed alone -- one read of the log
+		// (review: ShowingOf read it once a pass for nothing).
+		uint64_t pairs = 0;
+		records([&](const LogRecord &r) {
+			if ((!tail.last.IsZero() && tail.last <= r.lsn) || r.transaction == 0 || !IsTailRowChange(r) ||
+				!tail.transactions.count(r.transaction)) {
+				return;
 			}
+			if (effects[r.transaction].emplace(r.allocation_unit, UnitEffect()).second &&
+				++pairs % SHOWING_POLL_RECORDS == 0 && hold) {
+				hold(pairs * 96);
+			}
+		});
+		return effects;
+	}
+	for (const auto &unit : ShowingOf(tail, nullptr, records, CopiesOf(*pages), page_budget, true, hold)) {
+		for (uint64_t transaction : unit.second.touched) {
+			effects[transaction][unit.first].effect =
+				unit.second.dirty.count(transaction) || unit.second.stale.count(transaction);
 		}
 	}
 	return effects;
@@ -686,7 +688,16 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 					  }
 					  return a.first < b.first;
 				  });
-		state->effects = EffectsOf(*state->tail, state->Pages());
+		// Each transaction's tables only when `tables` is asked for: the whole tail read again (ShowingOf).
+		state->column_ids = input.column_ids;
+		if (std::find(state->column_ids.begin(), state->column_ids.end(), TRANSACTION_TABLES) !=
+			state->column_ids.end()) {
+			const auto &opened = state->catalog ? state->catalog->opened : state->opened;
+			ReservedBytes memory(BufferManager::GetBufferManager(context), std::string(function) + ": the effects");
+			state->effects =
+				EffectsOf(*state->tail, state->Pages(), opened.backup->TailRecordsOf(context),
+						  OpenedBackup::ShowingPageBudget(context), OpenedBackup::ShowingHold(context, memory));
+		}
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", function, e.what());
 	}
@@ -711,7 +722,6 @@ std::vector<Value> TransactionRow(const LogState &state, uint64_t id, const Fuzz
 			f.emplace_back("table_name", known ? Value(owner->second.table->name) : Value(LogicalType::VARCHAR));
 			f.emplace_back("index_id", known ? Value::INTEGER(owner->second.index_id) : Value(LogicalType::INTEGER));
 			f.emplace_back("allocation_unit", Value::BIGINT(static_cast<int64_t>(unit.first)));
-			f.emplace_back("pages", Value::INTEGER(static_cast<int32_t>(unit.second.pages)));
 			f.emplace_back("effect", effect ? Value(effect) : Value(LogicalType::VARCHAR));
 			tables.push_back(Value::STRUCT(std::move(f)));
 		}
@@ -735,8 +745,9 @@ void TransactionsExecute(ClientContext &, TableFunctionInput &input, DataChunk &
 	while (state.next < state.order.size() && count < STANDARD_VECTOR_SIZE) {
 		const auto &entry = state.order[state.next++];
 		const auto row = TransactionRow(state, entry.first, *entry.second);
-		for (idx_t c = 0; c < row.size(); c++) {
-			output.data[c].SetValue(count, row[c]);
+		for (idx_t c = 0; c < state.column_ids.size(); c++) {
+			const column_t id = state.column_ids[c];
+			output.data[c].SetValue(count, id < row.size() ? row[id] : Value());
 		}
 		count++;
 	}
@@ -934,6 +945,7 @@ void RegisterBackupTransactionsFunctions(ExtensionLoader &loader) {
 		TableFunctionSet set(TRANSACTIONS);
 		for (const auto &argument : arguments) {
 			TableFunction f(TRANSACTIONS, {argument}, TransactionsExecute, Bind<false>, Init);
+			f.projection_pushdown = true;  // `tables` reads the whole tail again (ShowingOf)
 			AddDiffParameter(f);
 			AddVersionParameters(f);
 			set.AddFunction(f);

@@ -771,6 +771,68 @@ const LogMap &OpenedBackup::TailMap(ClientContext &context) const {
 	return *log_map_;
 }
 
+namespace {
+//! What ShowingOf holds of a page while it judges a pass: its copy's state and LSN, in a hash map.
+constexpr uint64_t SHOWING_PAGE_BYTES = 64;
+}  // namespace
+
+uint64_t OpenedBackup::ShowingPageBudget(ClientContext &context) {
+	// With no limit (memory_limit -1) no bound: a share of no limit is none (review: a sixteenth of it was reserved).
+	const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+	if (max_memory == NumericLimits<idx_t>::Maximum()) {
+		return 0;
+	}
+	return std::max<uint64_t>(16ull << 20, max_memory / 16) / SHOWING_PAGE_BYTES;
+}
+
+std::function<void(uint64_t)> OpenedBackup::ShowingHold(ClientContext &context, ReservedBytes &memory) {
+	return [&context, &memory](uint64_t bytes) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		memory.Hold(bytes);
+	};
+}
+
+UnitRecords OpenedBackup::UnitRecordsOf(ClientContext &context) const {
+	const LogMap &map = TailMap(context);
+	return [this, &context, &map](const std::vector<uint64_t> &units,
+								  const std::function<void(const LogRecord &)> &each) {
+		const auto &family = *headers_->families.front();
+		ReservedBytes memory(BufferManager::GetBufferManager(context), "backup file \"" + headers_->Path(family.file) +
+																		   "\": a table's log records for its status");
+		memory.Hold(MapRecordCursor::MemoryBound(false));  // the judgement's own memory its caller holds (ShowingHold)
+		MapRecordCursor cursor(family.Stream(), map, LogBlockHeaderBytes(headers_->Set().software_major), units, false);
+		LogRecord r;
+		uint64_t read = 0;
+		while (cursor.Next(r)) {
+			if (++read % SHOWING_POLL_RECORDS == 0 && context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			each(r);
+		}
+	};
+}
+
+RecordStream OpenedBackup::TailRecordsOf(ClientContext &context) const {
+	return [this, &context](const std::function<void(const LogRecord &)> &each) {
+		const auto &family = *headers_->families.front();
+		ReservedBytes memory(BufferManager::GetBufferManager(context),
+							 "backup file \"" + headers_->Path(family.file) + "\": its log tail for its status");
+		memory.Hold(LOG_CURSOR_BYTES);	// the judgement's own memory its caller holds (ShowingHold)
+		LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(headers_->Set().software_major));
+		LogTailCursor cursor(tail);
+		LogRecord r;
+		uint64_t read = 0;
+		while (cursor.Next(r)) {
+			if (++read % SHOWING_POLL_RECORDS == 0 && context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			each(r);
+		}
+	};
+}
+
 const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) const {
 	if (built) {
 		*built = false;
@@ -1135,18 +1197,16 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			ctx.map = &map;
 			ctx.allocated = &stage->pages.allocated;
 			// Step 1.5b: the path by the table's size (owner, 2026-12-07; measured). The pages the tail changed (the
-			// summary's, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory limit, redo in
-			// log order on the heap -- no copy of the records, nothing evicted --; past it, the records redo needs kept
-			// by page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot table's records touch
-			// its pages at random: an LRU of their states thrashed), the heap holding the pages undo may reach.
+			// summary's estimate, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory
+			// limit, redo in log order on the heap -- no copy of the records, nothing evicted --; past it, the records
+			// redo needs kept by page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot
+			// table's records touch its pages at random: an LRU of their states thrashed), the heap holding the pages
+			// undo may reach.
 			BufferManager &buffers = BufferManager::GetBufferManager(context);
 			const FuzzySummary &summary = Fuzzy(context);
 			uint64_t changed = 0;
 			for (uint64_t u : key) {
-				auto s = summary.units.find(u);
-				if (s != summary.units.end()) {
-					changed += s->second.finished.size() + s->second.open.size();
-				}
+				changed += summary.ChangedPages(u);	 // estimated (PageSketch)
 			}
 			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too
 			// (read once per process).
