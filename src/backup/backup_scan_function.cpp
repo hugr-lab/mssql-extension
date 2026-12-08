@@ -26,6 +26,11 @@
 #include "duckdb/parallel/scan_read_ahead.hpp"
 #include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
@@ -523,6 +528,9 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	std::vector<ColumnstorePiece> pieces;
 	//! Spec 088 task 7 (D4): the primary dictionaries the scan's rowgroup readers share, each decoded once while held.
 	columnstore::PrimaryDictionaries primaries;
+	//! Spec 088 task 7c: the rows of the compressed rowgroups the query's filters ruled out (out of the progress's
+	//! count), less their partition's deleted tuples: at least as few as they hold.
+	uint64_t ruled_out_rows = 0;
 	size_t next_piece = 0;
 	std::map<size_t, std::shared_ptr<const columnstore::DeleteBitmap>> bitmaps;	 // by index partition, under claim
 	//! D5: a column (or a rowgroup's own case) said once a scan.
@@ -887,9 +895,35 @@ uint64_t VirtualRowBytes(const ScanGlobalState &global) {
 	return bytes;
 }
 
+//! Spec 088 task 7c: whether the query's filters rule compressed rowgroup `g` of `p` out -- one of them false or NULL
+//! for every value its segment's min and max allow (SegmentStatistics; DuckDB's own check, as for its row groups'
+//! zone maps). A column with no segment, or a segment of no such bounds, rules nothing out.
+bool RowgroupRuledOut(ClientContext &context, const ScanBindData &data, const columnstore::ColumnstorePartition &p,
+					  const columnstore::Rowgroup &g, const std::map<int32_t, int32_t> &hbcolid) {
+	for (const auto &f : data.rowgroup_filters) {
+		auto h = hbcolid.find(f.column_id);
+		const columnstore::Segment *s = h == hbcolid.end() ? nullptr : p.FindSegment(g.id, h->second);
+		if (!s || s->row_count != g.row_count) {
+			continue;
+		}
+		const unique_ptr<BaseStatistics> stats =
+			columnstore::SegmentStatistics(*data.entry, f.column_id, data.Forms(), *s);
+		if (!stats) {
+			continue;
+		}
+		const FilterPropagateResult result = ExpressionFilter::CheckExpressionStatistics(context, *f.expr, *stats);
+		if (result == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
+			result == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! Spec 088 (D4): a clustered columnstore's units into `global`: its metadata read (segments and dictionaries), each
 //! partition's rowgroups in id order, a COMPRESSED one a unit, an OPEN / CLOSED one's delta store a rowstore cut into
-//! units of pages; TOMBSTONE and INVISIBLE ones skipped (their rows are in the rowgroups that replaced them).
+//! units of pages; TOMBSTONE and INVISIBLE ones skipped (their rows are in the rowgroups that replaced them). Task 7c:
+//! a COMPRESSED one the query's filters rule out not listed (RowgroupRuledOut), its rows out of the progress's count.
 void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
 	BindFiles bound(data.catalog->Binding());
 	const BootstrapTables &tables = *data.catalog->tables;
@@ -907,6 +941,7 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	global.columnstore = true;
 	const auto &index = *global.columnstore_index;
 	std::vector<bool> listed(index.partitions.size(), false);
+	uint64_t compressed = 0, ruled_out = 0;
 	for (size_t p = 0; p < data.entry->partitions.size(); p++) {
 		const CatalogPartition &cp = data.entry->partitions[p];
 		bool found = false;
@@ -917,6 +952,11 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 			found = true;
 			listed[ip] = true;
 			const auto &rowgroups = index.partitions[ip].rowgroups;
+			const std::map<int32_t, int32_t> hbcolid =
+				data.rowgroup_filters.empty()
+					? std::map<int32_t, int32_t>()
+					: columnstore::HbColIds(tables, data.entry->object_id, index.partitions[ip].columnstore);
+			uint64_t ruled_out_rows = 0;  // their stored rows, the deleted ones among them
 			for (size_t g = 0; g < rowgroups.size(); g++) {
 				const columnstore::RowgroupState state = rowgroups[g].State();
 				ScanGlobalState::ColumnstorePiece piece;
@@ -924,6 +964,13 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 				piece.index_partition = ip;
 				piece.rowgroup = g;
 				if (state == columnstore::RowgroupState::Compressed) {
+					compressed++;
+					if (!data.rowgroup_filters.empty() &&
+						RowgroupRuledOut(context, data, index.partitions[ip], rowgroups[g], hbcolid)) {
+						ruled_out++;  // no row of it can pass the query's filters (task 7c)
+						ruled_out_rows += static_cast<uint64_t>(std::max<int64_t>(rowgroups[g].row_count, 0));
+						continue;
+					}
 					global.pieces.push_back(piece);
 					continue;
 				}
@@ -952,6 +999,19 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 				}
 				global.pieces.push_back(piece);
 			}
+			// The progress counts the table's rows, its delete bitmap's tuples not among them; which rowgroup holds
+			// them is not known here, so the ruled out ones are taken to hold every one (none ruled out where unknown):
+			// the rows left to read are never undercounted (review of the rebased 7c).
+			if (ruled_out_rows > 0 && index.partitions[ip].delete_bitmap != 0) {
+				uint64_t deleted = ruled_out_rows;
+				for (const SysRowset *r : tables.RowsetsOf(data.entry->object_id)) {
+					if (r->rowset_id == index.partitions[ip].delete_bitmap && r->rows >= 0) {
+						deleted = static_cast<uint64_t>(r->rows);
+					}
+				}
+				ruled_out_rows -= std::min(deleted, ruled_out_rows);
+			}
+			global.ruled_out_rows += ruled_out_rows;
 		}
 		if (!found) {
 			// D5: what cannot be read is said; a partition the columnstore metadata does not describe has no rowgroup
@@ -967,6 +1027,68 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 							   "%s: %s: the columnstore metadata's partition %d is none of the table's: its rowgroups "
 							   "are not read",
 							   data.function.c_str(), name, index.partitions[ip].partition_number);
+		}
+	}
+	if (!data.rowgroup_filters.empty()) {
+		DUCKDB_LOG_INFO(context, "%s: %s: %llu of %llu compressed rowgroups ruled out by the query's filters",
+						data.function.c_str(), name, static_cast<unsigned long long>(ruled_out),
+						static_cast<unsigned long long>(compressed));
+	}
+}
+
+//! The column `expr` reads as the input's first (DuckDB's statistics check takes a reference by position, not a
+//! binding).
+void ReferenceFirstInput(unique_ptr<Expression> &expr) {
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		expr = make_uniq<BoundReferenceExpression>(expr->GetReturnType(), storage_t(0));
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [](unique_ptr<Expression> &child) { ReferenceFirstInput(child); });
+}
+
+//! Spec 088 task 7c: the query's filters read, not taken: every one stays in the plan, DuckDB applying it to every
+//! row as before. One that reads one column of the table, nothing volatile and no parameter, is kept (RowgroupFilter)
+//! for Init to rule out a clustered columnstore's compressed rowgroups none of whose rows it can pass.
+void PushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData *bind_data_p,
+						   vector<unique_ptr<Expression>> &filters) {
+	(void)context;
+	auto &data = bind_data_p->Cast<ScanBindData>();
+	const auto &column_ids = get.GetColumnIds();
+	for (const auto &filter : filters) {
+		if (filter->IsVolatile() || filter->HasParameter()) {
+			continue;
+		}
+		bool single = true;
+		optional_idx column;
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			*filter, [&](const BoundColumnRefExpression &ref) {
+				const ColumnBinding &b = ref.Binding();
+				const idx_t at = b.column_index.GetIndex();
+				if (b.table_index != get.table_index || at >= column_ids.size() ||
+					(column.IsValid() && column.GetIndex() != at)) {
+					single = false;
+					return;
+				}
+				column = at;
+			});
+		if (!single || !column.IsValid()) {
+			continue;
+		}
+		const ColumnIndex &index = column_ids[column.GetIndex()];
+		if (!index.HasPrimaryIndex() || index.IsVirtualColumn() || index.HasChildren() ||
+			index.GetPrimaryIndex() >= data.column_ids.size()) {
+			continue;  // a virtual column (D3's locators) or a field of one: no segment holds it
+		}
+		RowgroupFilter kept;
+		kept.column_id = data.column_ids[index.GetPrimaryIndex()];
+		kept.expr = filter->Copy();
+		ReferenceFirstInput(kept.expr);
+		bool seen = false;	// the optimizer may push the same filters more than once
+		for (const auto &f : data.rowgroup_filters) {
+			seen = seen || (f.column_id == kept.column_id && f.expr->Equals(*kept.expr));
+		}
+		if (!seen) {
+			data.rowgroup_filters.push_back(std::move(kept));
 		}
 	}
 }
@@ -1711,11 +1833,14 @@ double Progress(ClientContext &, const FunctionData *, const GlobalTableFunction
 	if (global.row_count < 0) {
 		return -1;	// no count to measure against
 	}
-	if (global.row_count == 0) {
+	// The rows of the rowgroups the query's filters ruled out (task 7c) are none to read.
+	const int64_t rows = global.row_count - static_cast<int64_t>(std::min<uint64_t>(
+												global.ruled_out_rows, static_cast<uint64_t>(global.row_count)));
+	if (rows == 0) {
 		return 100.0;
 	}
 	// The catalog's count is approximate: capped, never past the end.
-	const double done = static_cast<double>(global.rows_read.load()) / static_cast<double>(global.row_count);
+	const double done = static_cast<double>(global.rows_read.load()) / static_cast<double>(rows);
 	return 100.0 * std::min(1.0, done);
 }
 
@@ -2571,6 +2696,8 @@ TableFunction MakeScanFunction(const LogicalType &path, bool catalog = false) {
 	f.GetSignature().AddKeywordOnly("json_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	AddVersionParameters(f);
 	f.projection_pushdown = true;
+	// Spec 088 task 7c: read for the rowgroup elimination; no filter taken (filter_pushdown stays off).
+	f.pushdown_complex_filter = PushdownComplexFilter;
 	f.get_partition_data = PartitionData;
 	f.table_scan_progress = Progress;
 	f.get_virtual_columns = VirtualColumns;

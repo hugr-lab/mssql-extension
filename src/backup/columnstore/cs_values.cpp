@@ -306,8 +306,7 @@ void SegmentValues::Pack(uint64_t c, uint8_t *out) const {
 // minutes and days are), a date's day count within its three bytes, a decimal's magnitude within its bytes: packed into
 // fewer bytes, a wider value would be another, defined one.
 template <RecordKind KIND>
-bool SegmentValues::Fits(uint64_t c) const {
-	const uint32_t w = form_.width;
+static bool FitsWidth(uint32_t w, uint64_t c) {
 	switch (KIND) {
 	case RecordKind::Integer: {
 		if (w >= 8) {
@@ -325,6 +324,24 @@ bool SegmentValues::Fits(uint64_t c) const {
 		const uint64_t m = static_cast<int64_t>(c) < 0 ? 0 - c : c;
 		return w - 1 >= 8 || m < (static_cast<uint64_t>(1) << (8 * (w - 1)));
 	}
+	default:
+		return true;
+	}
+}
+
+template <RecordKind KIND>
+bool SegmentValues::Fits(uint64_t c) const {
+	return FitsWidth<KIND>(form_.width, c);
+}
+
+bool RecordForm::Fits(uint64_t canonical) const {
+	switch (kind) {
+	case RecordKind::Integer:
+		return FitsWidth<RecordKind::Integer>(width, canonical);
+	case RecordKind::Date:
+		return FitsWidth<RecordKind::Date>(width, canonical);
+	case RecordKind::Decimal:
+		return FitsWidth<RecordKind::Decimal>(width, canonical);
 	default:
 		return true;
 	}
