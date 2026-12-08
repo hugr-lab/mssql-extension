@@ -34,6 +34,11 @@ public:
 	bool Connect(const std::string &host, uint16_t port, int timeout_seconds);
 	void Close();
 	bool IsConnected() const;
+	//! Whether anything waits to be read, not waiting for it: one poll() of the descriptor. On an idle connection,
+	//! to which the server sends nothing unasked, that is the server's close (FIN, RST, a TLS close_notify) or bytes
+	//! no reader took (issue #752: a session ended while it sat in the pool -- KILL, a restart, a failover -- was
+	//! handed out, and its next request failed). Changes nothing: the caller decides (ConnectionPool's ping).
+	bool HasPendingInput() const;
 
 	// TLS support
 	// Enable TLS encryption on an existing connected socket

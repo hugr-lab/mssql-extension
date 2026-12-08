@@ -71,8 +71,8 @@ namespace duckdb {
 // sys.dm_db_partition_stats instead (BuildBulkMetadataBatch).
 //
 // Issue #752: OBJECTPROPERTYEX(..., 'Cardinality') is asked of a table only. On SQL Server 2012 SP4 the call ends
-// the session for any view (severity 20, "the session is in the kill state"), and of a plain view it answers NULL on
-// every version anyway. An indexed view's count comes from its clustered index's partitions, the same number
+// the session for any view (severity 20, "the session is in the kill state"), and of a plain view the versions that
+// answer it give NULL. An indexed view's count comes from its clustered index's partitions, the same number
 // (measured on 2022: 37 = 37); the subquery runs for that row alone (a table's lookup reads no sysrowsets). A plain
 // view keeps 0. ROW_COUNT_EXPRESSION is that, over `o` (sys.objects) and `i` (its index 0 / 1, LEFT JOINed).
 //
@@ -163,9 +163,9 @@ WHERE o.object_id = OBJECT_ID(QUOTENAME(@s) + N'.' + QUOTENAME(@t))
 // -- the pass covers the whole database whatever the filters say -- and only
 // where it is allowed (not Fabric / Synapse). The DMV needs VIEW DATABASE
 // STATE, which OBJECTPROPERTYEX does not: without it, or on any error, @rc
-// stays empty and every object takes the OBJECTPROPERTYEX branch, so a
-// db_datareader-only login keeps its catalog. A view has no partition rows and takes that branch too; an
-// indexed view agrees either way (measured), a memory-optimized table has no
+// stays empty and every object takes ROW_COUNT_EXPRESSION, so a
+// db_datareader-only login keeps its catalog. A plain view has no partition rows and takes it too (0); an
+// indexed view's count agrees either way (measured), a memory-optimized table has no
 // index 0/1 row and reads 0 from OBJECTPROPERTYEX as it always did. A deadlock
 // victim (1205) and a held lock (1222, MetadataRequest) are rethrown, for
 // RunMetadataQuerySets to rerun the batch.

@@ -56,6 +56,13 @@ public:
 	void SetSchemasInScan(idx_t count);
 	optional_idx SchemasInScan() const;
 
+	//! Issue #752: a listing of the catalog failed in this query (MSSQLCatalog::ListGuarded). Under skip_on_error
+	//! the rest of the query lists it as empty without asking the server again -- one wait for an unreachable
+	//! server, not one per schema. Cleared at QueryEnd: the next query asks again. Mark answers whether this call
+	//! was the first to say so.
+	bool MarkListingFailed();
+	bool ListingFailed() const;
+
 	// For diagnostics / tests only.
 	size_t TableAnchorCount() const;
 	size_t SchemaAnchorCount() const;
@@ -70,6 +77,7 @@ private:
 	std::vector<shared_ptr<MSSQLTableEntry>> table_anchors_;
 	std::vector<shared_ptr<MSSQLSchemaEntry>> schema_anchors_;
 	optional_idx schemas_in_scan_;
+	bool listing_failed_ = false;
 };
 
 }  // namespace duckdb

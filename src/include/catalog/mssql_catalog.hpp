@@ -89,6 +89,9 @@ struct MSSQLCatalogStartup {
 	int8_t native_types = -1;
 	//! Spec 093 T6: the spatial_validate ATTACH option, 1 / 0 over mssql_spatial_validate, -1 unset.
 	int8_t spatial_validate = -1;
+	//! Issue #752: the skip_on_error ATTACH option -- a listing of this catalog whose metadata cannot be read
+	//! goes on without it, with a WARNING, instead of failing (MSSQLCatalog::ListGuarded).
+	bool skip_on_error = false;
 	//! TEST ONLY (spec 080): mssql_test_dml_platform as it stood at ATTACH --
 	//! "fabric" / "synapse" / "sqlserver" make GetDmlCapabilities answer for
 	//! that platform, so its DML forms run against a SQL Server; empty = the
@@ -266,6 +269,20 @@ public:
 	//! name budgets across every schema it will be asked about (MSSQLSchemaEntry::Scan).
 	vector<reference<SchemaCatalogEntry>> GetSchemasForScan(ClientContext &context,
 															const SchemaScanFilters &filters) override;
+
+	//! Issue #752: runs `list`, a listing of this catalog (its schemas, a schema's tables). DuckDB's listings of
+	//! every catalog -- duckdb_tables(), SHOW ALL TABLES, information_schema, a binder's "did you mean" -- walk
+	//! them in one loop that one failure ends, so a catalog whose metadata could not be read (a server out of
+	//! reach, a lost connection, a metadata query that failed: an IO or connection error) failed all of them.
+	//! Such a failure is rethrown naming the ways out -- DETACH, or the skip_on_error ATTACH option --, or under
+	//! skip_on_error logged as a WARNING and the rest of the catalog's listing skipped for the query: what was
+	//! listed before it stays. Statements that list this catalog alone (SHOW TABLES FROM it, EXPORT DATABASE,
+	//! COPY FROM DATABASE) cannot be told from the others here and are skipped alike. Anything else passes as it
+	//! is: an interrupt, an internal error, and any failure in a transaction on this catalog's pinned connection
+	//! (which it may have cost the transaction).
+	void ListGuarded(ClientContext &context, const std::function<void()> &list);
+	//! ScanSchemas' body, under ListGuarded.
+	void ScanSchemasUnguarded(ClientContext &context, const std::function<void(SchemaCatalogEntry &)> &callback);
 
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
 

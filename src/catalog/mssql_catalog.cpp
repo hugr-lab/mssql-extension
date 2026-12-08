@@ -23,6 +23,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -809,12 +810,64 @@ optional_ptr<SchemaCatalogEntry> MSSQLCatalog::LookupSchema(CatalogTransaction t
 
 vector<reference<SchemaCatalogEntry>> MSSQLCatalog::GetSchemasForScan(ClientContext &context,
 																	  const SchemaScanFilters &filters) {
-	auto schemas = Catalog::GetSchemasForScan(context, filters);
+	vector<reference<SchemaCatalogEntry>> schemas;
+	ListGuarded(context, [&]() { schemas = Catalog::GetSchemasForScan(context, filters); });
 	MSSQLBindAnchors::For(context, *this).SetSchemasInScan(schemas.size());
 	return schemas;
 }
 
+//! How many ListGuarded calls this thread is inside: a guard around a guard (GetSchemasForScan over ScanSchemas,
+//! a schema's Scan over its other form) leaves the failure to the outermost one, which words it once.
+static thread_local int listing_guard_depth = 0;
+
+void MSSQLCatalog::ListGuarded(ClientContext &context, const std::function<void()> &list) {
+	if (listing_guard_depth > 0) {
+		list();
+		return;
+	}
+	auto &anchors = MSSQLBindAnchors::For(context, *this);
+	if (startup_.skip_on_error && anchors.ListingFailed()) {
+		return;	 // already skipped in this query: the server is not waited for again
+	}
+	try {
+		++listing_guard_depth;
+		list();
+		--listing_guard_depth;
+	} catch (std::exception &ex) {
+		--listing_guard_depth;
+		ErrorData error(ex);
+		const bool unreachable = error.Type() == ExceptionType::IO || error.Type() == ExceptionType::CONNECTION;
+		// In a transaction on this catalog's pinned connection -- an explicit one, or an autocommit write's
+		// own (issue #451) -- the failure may have cost the transaction: never skipped, never reworded.
+		if (!unreachable || ConnectionProvider::IsInTransaction(context, *this)) {
+			throw;
+		}
+		// Two of a query's listings may fail at once (SHOW ALL TABLES scans duckdb_tables() and duckdb_columns()
+		// on two threads): each words its own, the warning is logged once.
+		const bool first = anchors.MarkListingFailed();
+		const string name = GetName().GetIdentifierName();
+		if (!startup_.skip_on_error) {
+			throw IOException(
+				"MSSQL catalog \"%s\" could not be listed: %s\nA listing of every catalog (duckdb_tables(), "
+				"SHOW ALL TABLES, information_schema) reads each attached one: DETACH %s, or ATTACH it "
+				"with (skip_on_error true) to list the others without it.",
+				name, error.RawMessage(), name);
+		}
+		if (first) {
+			DUCKDB_LOG_WARNING(context,
+							   "mssql catalog %s could not be listed, the rest of its listing skipped in this query "
+							   "(skip_on_error): %s",
+							   name, error.RawMessage());
+		}
+	}
+}
+
 void MSSQLCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
+	ListGuarded(context, [&]() { ScanSchemasUnguarded(context, callback); });
+}
+
+void MSSQLCatalog::ScanSchemasUnguarded(ClientContext &context,
+										const std::function<void(SchemaCatalogEntry &)> &callback) {
 	// Ensure cache is loaded (sets TTL)
 	EnsureCacheLoaded(context);
 

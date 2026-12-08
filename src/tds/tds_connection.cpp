@@ -1165,6 +1165,10 @@ bool TdsConnection::Ping(int timeout_ms) {
 	return success;
 }
 
+bool TdsConnection::HasPendingInput() const {
+	return socket_ && socket_->HasPendingInput();
+}
+
 bool TdsConnection::ValidateWithPing() {
 	// Quick check first
 	if (!IsAlive()) {

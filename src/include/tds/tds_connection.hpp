@@ -262,6 +262,8 @@ public:
 
 	// Check if connection has been idle longer than threshold
 	bool IsLongIdle() const;
+	//! Issue #752: its socket has something to read while nothing was asked (TdsSocket::HasPendingInput).
+	bool HasPendingInput() const;
 
 	// Get underlying socket for advanced operations
 	TdsSocket *GetSocket() {

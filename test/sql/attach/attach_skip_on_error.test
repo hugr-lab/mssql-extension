@@ -1,0 +1,107 @@
+# name: test/sql/attach/attach_skip_on_error.test
+# description: Issue #752 -- a catalog whose server cannot be reached names the ways out of a listing of every catalog, and skip_on_error lists it as empty
+# group: [attach]
+
+# DuckDB's listings of every catalog (duckdb_tables(), duckdb_columns(), SHOW ALL
+# TABLES, information_schema, the binder's "did you mean") walk the attached
+# catalogs in one loop that one failure ends: one catalog whose server cannot be
+# reached failed them all, with its connection error alone. No SQL Server needed:
+# 127.0.0.1:1 refuses at once.
+
+require mssql
+
+statement ok
+CREATE TABLE local_listed (i INTEGER);
+
+statement ok
+ATTACH 'Server=127.0.0.1,1;Database=db;User Id=u;Password=p' AS unreachable_db (TYPE mssql, lazy_validation true);
+
+# -----------------------------------------------------------------------------
+# By default the listing fails, naming the catalog and the ways out.
+# -----------------------------------------------------------------------------
+statement error
+SELECT count(*) FROM duckdb_tables();
+----
+<REGEX>:.*MSSQL catalog "unreachable_db" could not be listed: .*Connection refused.*DETACH unreachable_db, or ATTACH it with \(skip_on_error true\).*
+
+# Two scans on two threads (duckdb_tables() and duckdb_columns()): each words its own.
+statement error
+SHOW ALL TABLES;
+----
+<REGEX>:.*could not be listed.*DETACH unreachable_db.*
+
+statement error
+SELECT count(*) FROM information_schema.tables;
+----
+<REGEX>:.*could not be listed.*DETACH unreachable_db.*
+
+# A query of the catalog is no listing: the server's error as it is.
+statement error
+SELECT * FROM unreachable_db.dbo.t;
+----
+<!REGEX>:.*could not be listed.*
+
+statement ok
+DETACH unreachable_db;
+
+# -----------------------------------------------------------------------------
+# skip_on_error: skipped, with a WARNING; the others are listed. A string
+# value, as DuckLake's METADATA_PARAMETERS sends an ATTACH option (issue #325).
+# -----------------------------------------------------------------------------
+statement ok
+ATTACH 'Server=127.0.0.1,1;Database=db;User Id=u;Password=p' AS skipped_db (TYPE mssql, lazy_validation true, skip_on_error 'true');
+
+statement ok
+SET enable_logging = true;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE table_name = 'local_listed';
+----
+1
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mssql catalog skipped_db could not be listed, the rest of its listing skipped in this query (skip_on_error)%Connection refused%';
+----
+1
+
+statement ok
+SET enable_logging = false;
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE database_name = 'skipped_db';
+----
+0
+
+statement ok
+SHOW ALL TABLES;
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE table_name = 'local_listed';
+----
+1
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 'local_listed';
+----
+1
+
+# The binder's "did you mean" walks every catalog: the ordinary error.
+statement error
+SELECT * FROM no_such_table_anywhere;
+----
+<REGEX>:.*Catalog Error.*no_such_table_anywhere.*does not exist.*
+
+# Still no listing: a query of the catalog fails with the server's error.
+statement error
+SELECT * FROM skipped_db.dbo.t;
+----
+<REGEX>:.*Connection refused.*
+
+statement ok
+DETACH skipped_db;
+
+# Not a boolean: refused by name.
+statement error
+ATTACH 'Server=127.0.0.1,1;Database=db;User Id=u;Password=p' AS bad_db (TYPE mssql, lazy_validation true, skip_on_error 'sometimes');
+----
+skip_on_error
