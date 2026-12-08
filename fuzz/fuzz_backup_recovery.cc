@@ -12,7 +12,8 @@
 //               delete, modify --, u8 slot, u8 offset, u8 n, n bytes) become a heap's records consistent with the
 //               page, run as one transaction open at LastLSN, and the page recovered must be the page copied; bit 6
 //               with bit 3, pass 1 (spec 090 PR 2): the IAM pages' bits, the unit keyed as sysallocunits (its
-//               ROOT_CHANGE rewritten into a MODIFY_ROW);
+//               ROOT_CHANGE rewritten into a MODIFY_ROW); bit 7 with kind 1, the int key nullable (its null bit 1:
+//               redo's ghost match reads the null bitmap, undo by key off; #724's fourth review);
 //   u16 H, then H bytes   the page's head (its header and records), at its start;
 //   u16 S, then S bytes   its slot array, at its end (the page between them zeros);
 //   records     each a u16 n, then n bytes: op, context, u16 slot, u16 fixed-part length, and the record's bytes
@@ -296,6 +297,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		unit.kind = RecoveryUnit::Kind::Clustered;
 		unit.key.emplace_back(4, 4);
 		unit.key_order = "s";
+		if (options & 0x80) {
+			// A nullable key (#724's fourth review): undo by key off, redo's ghost match reading the null bit.
+			unit.undo_by_key = false;
+			unit.key_null_bits.assign(1, 1);
+		}
 		break;
 	case 2:
 		unit.kind = RecoveryUnit::Kind::Lob;

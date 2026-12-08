@@ -77,6 +77,10 @@ struct RecoveryUnit {
 	//! False when a key column is nullable: the key still tells redo a row re-inserted over its own ghost at the same
 	//! slot, but undo does not look rows up by it (a NULL's bytes are a value's too; review of #724).
 	bool undo_by_key = true;
+	//! Each key column's null bit (1-based, in the record's null bitmap; 0 for a NOT NULL one), in key order; empty
+	//! when no key column is nullable. Redo's same-slot match compares them beside the key's bytes: a NULL whose bytes
+	//! are zeros is not a ghost of key 0 (#724's fourth review).
+	std::vector<uint16_t> key_null_bits;
 	//! Each key column's kind for ordering a row re-inserted where its ghost is gone: 's' a signed little-endian
 	//! integer, 'u' an unsigned one, 'b' bytes compared as they are, '?' not ordered (the re-insert refused).
 	std::string key_order;
