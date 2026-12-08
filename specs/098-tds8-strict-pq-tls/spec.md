@@ -655,7 +655,9 @@ are answered, each below.
     refuse `localhost` or an IP; go-mssqldb sends `HostNameInCertificate`. Send that when it is set
     (review of #728)? This predates the spec and changes TDS 7.4 connections too.
     **Answered (same review): yes**, send `HostNameInCertificate` as the SNI when it is set, as go-mssqldb
-    does, in a small PR of its own (it changes TDS 7.4 connections too). *Not built yet.*
+    does, in a small PR of its own (it changes TDS 7.4 connections too). *Built: PR 9* (`TlsImpl::WrapSocket`: the
+    option's name when set and not an IP literal, else the caller's; it wins over the Azure AD path's own
+    SNI and applies to every hop, as the option does for verification).
 11. D8: the Azure AD token requests stay outside `TlsKeyExchange=pq` (built; § D8 says what that leaves
     exposed). Confirm, or apply `pq` there once Microsoft's endpoint has a post-quantum group (review of
     #726)?

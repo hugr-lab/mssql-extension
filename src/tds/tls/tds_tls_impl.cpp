@@ -651,15 +651,23 @@ bool TlsImpl::WrapSocket(int socket_fd, const std::string &hostname) {
 
 	ctx_->socket_fd = socket_fd;
 
-	// Set hostname for SNI (Server Name Indication) if provided
-	if (!hostname.empty()) {
-		if (SSL_set_tlsext_host_name(ctx_->ssl, hostname.c_str()) != 1) {
+	// The name sent as SNI (Server Name Indication). HostNameInCertificate when it is set, as go-mssqldb
+	// does (spec 098, open question 10): through a tunnel or to an IP literal the host dialled is `localhost`
+	// or an address, which a proxy that routes by SNI cannot use, and the name the user gave for the
+	// certificate is the server's. Not when it is an IP literal: that is no server name (RFC 6066), and the
+	// host dialled is sent as before. Otherwise the caller's name: the host dialled, or the routed host
+	// after a hop, or the Azure AD path's own.
+	const bool name_from_option = !ctx_->expected_host.empty() && !IsIpLiteral(ctx_->expected_host);
+	const std::string &server_name = name_from_option ? ctx_->expected_host : hostname;
+	if (!server_name.empty()) {
+		if (SSL_set_tlsext_host_name(ctx_->ssl, server_name.c_str()) != 1) {
 			ctx_->last_error_code = 1;	// INIT_FAILED
 			ctx_->last_error = "Failed to set hostname for SNI: " + FormatOpenSSLError();
 			MSSQL_TLS_DEBUG_LOG(1, "WrapSocket: FAILED to set hostname - %s", ctx_->last_error.c_str());
 			return false;
 		}
-		MSSQL_TLS_DEBUG_LOG(2, "WrapSocket: SNI hostname set to '%s'", hostname.c_str());
+		MSSQL_TLS_DEBUG_LOG(1, "WrapSocket: SNI '%s'%s", server_name.c_str(),
+							name_from_option ? " (HostNameInCertificate)" : "");
 	}
 
 	// Spec 074 D3/D5: the name the certificate must carry. HostNameInCertificate
