@@ -76,10 +76,10 @@ bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! name (error). `name` ("dbo.t") is what it is called there, `function` the caller; `memo`, when given,
 //! keeps the units' answers (the backup's FuzzinessMemo, whose tail and pages these are). Returns the status.
 //! `not_recovered`: why a scan asked for restore mode reads the table as copied (spec 090: a guarded table, a system
-//! table), said in place of the advice to ask for it.
+//! table), said in place of the advice to ask for it. `records` gives the units' records (OpenedBackup::UnitRecordsOf).
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo = nullptr,
+							   const char *function, const UnitRecords &records, FuzzinessMemo *memo = nullptr,
 							   const std::string &not_recovered = std::string());
 //! CheckFuzzyUnits with the tail of `catalog`'s backup read for the statement (stage 5), through its files:
 //! what every function that reads a table's pages does before it reads them. A tail that cannot be read

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_recovery.hpp"
@@ -92,6 +93,33 @@ struct Built {
 	LogRecord record;
 };
 
+// Spec 090 D11 step 1.5b: records kept by page in three buckets, each handed back in two pieces (an entry cut across
+// them, as the buffer manager's blocks may cut one), and the pages handed.
+struct MapSpill : PageSpill {
+	std::vector<std::vector<uint8_t>> buckets = std::vector<std::vector<uint8_t>>(3);
+	std::map<uint64_t, std::vector<uint8_t>> pages;
+	size_t Buckets() const override {
+		return buckets.size();
+	}
+	void Keep(size_t bucket, const uint8_t *bytes, size_t size) override {
+		buckets[bucket].insert(buckets[bucket].end(), bytes, bytes + size);
+	}
+	void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override {
+		// In two pieces, an entry cut across them: as the buffer manager's blocks may cut one.
+		const std::vector<uint8_t> b = std::move(buckets[bucket]);
+		buckets[bucket].clear();
+		const size_t half = b.size() / 2;
+		chunk(b.data(), half);
+		chunk(b.data() + half, b.size() - half);
+	}
+	void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
+		pages[key] = p;
+	}
+	void Retract(uint64_t key) override {
+		pages.erase(key);
+	}
+};
+
 static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const RecoveryPlan &plan) {
 	size_t i = 0;
 	const LogRecordSource next = [&](LogRecord &r) {
@@ -123,30 +151,7 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 	if (!plan.allocation) {
 		// Spec 090 D11 step 1.5b's property: the records kept by page and the pages redone one at a time -- the same
 		// pages, byte for byte, and the same verdicts.
-		struct MapSpill : PageSpill {
-			std::vector<std::vector<uint8_t>> buckets = std::vector<std::vector<uint8_t>>(3);
-			std::map<uint64_t, std::vector<uint8_t>> pages;
-			size_t Buckets() const override {
-				return buckets.size();
-			}
-			void Keep(size_t bucket, const uint8_t *bytes, size_t size) override {
-				buckets[bucket].insert(buckets[bucket].end(), bytes, bytes + size);
-			}
-			void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override {
-				// In two pieces, an entry cut across them: as the buffer manager's blocks may cut one.
-				const std::vector<uint8_t> b = std::move(buckets[bucket]);
-				buckets[bucket].clear();
-				const size_t half = b.size() / 2;
-				chunk(b.data(), half);
-				chunk(b.data() + half, b.size() - half);
-			}
-			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
-				pages[key] = p;
-			}
-			void Retract(uint64_t key) override {
-				pages.erase(key);
-			}
-		} spill;
+		MapSpill spill;
 		i = 0;
 		RecoveryContext ctx;
 		ctx.spill = &spill;
@@ -166,6 +171,80 @@ static RecoveredState Recover(std::vector<Built> &tail, const Page &copy, const 
 			auto handed = spill.pages.find(p.first);
 			if (handed == spill.pages.end() || handed->second != rendered) {
 				abort();
+			}
+		}
+		// Review of #743: the same records fed as production feeds them -- through the tail's log map (the outcomes
+		// from its transaction table, its pages' layouts), the units' and the allocation records only -- on the heap
+		// and by page: the two the same. (Against the run above nothing is held: the map's outcomes are the whole
+		// tail's, these built records may not be one.)
+		LogMapBuilder builder(bounds.last);
+		for (auto &b : tail) {
+			LogRecord r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
+			builder.Add(r);
+		}
+		const LogMap map = builder.Finish(LogRuns());
+		std::vector<size_t> fed;
+		for (size_t k = 0; k < tail.size(); k++) {
+			LogRecord r = tail[k].record;
+			r.bytes = tail[k].bytes.data();
+			r.length = static_cast<uint16_t>(tail[k].bytes.size());
+			r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
+			if ((r.has_allocation_unit &&
+				 (plan.units.count(r.allocation_unit) || plan.defining.count(r.allocation_unit))) ||
+				IsAllocationRecord(r)) {
+				fed.push_back(k);
+			}
+		}
+		size_t j = 0;
+		const LogRecordSource through_map = [&](LogRecord &r) {
+			if (j == fed.size()) {
+				return false;
+			}
+			Built &b = tail[fed[j++]];
+			r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			r.fixed_length = std::min<uint16_t>(r.fixed_length, r.length);
+			return true;
+		};
+		RecoveryContext mapped;
+		mapped.map = &map;
+		RecoveredState heap;
+		bool heap_ended = false;
+		try {
+			heap = RecoverRecords(through_map, fetch, bounds, plan, grow, &mapped);
+		} catch (FormatError &) {
+			heap_ended = true;
+		}
+		MapSpill by_page_spill;
+		RecoveryContext by_page = mapped;
+		by_page.spill = &by_page_spill;
+		j = 0;
+		RecoveredState paged;
+		bool paged_ended = false;
+		try {
+			paged = RecoverRecords(through_map, fetch, bounds, plan, grow, &by_page);
+		} catch (FormatError &) {
+			paged_ended = true;
+		}
+		if (heap_ended != paged_ended) {
+			abort();
+		}
+		if (!heap_ended) {
+			if (!paged.pages.empty() || paged.unrecoverable != heap.unrecoverable ||
+				by_page_spill.pages.size() != heap.pages.size()) {
+				abort();
+			}
+			for (const auto &p : heap.pages) {
+				std::vector<uint8_t> rendered;
+				p.second.Render(rendered);
+				auto handed = by_page_spill.pages.find(p.first);
+				if (handed == by_page_spill.pages.end() || handed->second != rendered) {
+					abort();
+				}
 			}
 		}
 	}

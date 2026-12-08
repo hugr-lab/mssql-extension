@@ -71,3 +71,24 @@ true
 
 statement ok
 CALL disable_logging();
+
+# Spec 090 D11 (2026-12-08): with no memory limit a table's fuzzy status has no page budget, and what judging it
+# holds is reserved as it grows -- the review's repro: a share of no limit was reserved, a scan with fuzzy := 'warn'
+# and a listing's fuzzy_status spun in its reservation. Each answers at once.
+statement ok
+SET memory_limit = '-1';
+
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/open_tail/open_tail_full.bak', 'dbo', 'changed', fuzzy := 'warn');
+----
+100
+
+query I
+SELECT count(*) FILTER (fuzzy_status <> 'consistent') > 0 FROM mssql_backup_tables('test/data/backup/open_tail/open_tail_full.bak');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transactions('test/data/backup/open_tail/open_tail_full.bak') t WHERE len(t.tables) > 0;
+----
+true

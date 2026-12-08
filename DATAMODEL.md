@@ -1583,7 +1583,7 @@ flowchart BT
   model --> att["ATTACH … (TYPE mssql_backup)<br/>MSSQLBackupCatalog: schema / table entries,<br/>read-only; AttachedBackup holds the opened backup<br/>and its model"]
   att --> scan
   idx -. "a differential: PageIndex::SetBase<br/>(its passes, then the full's)" .-> idx
-  opened --> tail["stage 5: log tail (PR 5)<br/>backup_log_tail: MQTL blocks, sector parity,<br/>records; backup_fuzzy: FuzzySummary<br/>(transactions, changes by unit and page)"]
+  opened --> tail["stage 5: log tail (PR 5)<br/>backup_log_tail: MQTL blocks, sector parity,<br/>records; backup_fuzzy: FuzzySummary<br/>(transactions, IAM pages, page estimates;<br/>status by ShowingOf over a unit's records)"]
   tail --> info
   tail --> tables
   tail --> scan
@@ -1613,13 +1613,17 @@ flowchart BT
   kept with the opened backup and in its cache estimate (reserved with DuckDB in 4 MiB steps as it is
   read, `ReservedBytes`, until the cache's reservation counts it; a tail that fails its checks kept as
   its error, not read again; read at a function's init, never at bind): the transactions (state at LastLSN, begin / end
-  LSN, the BEGIN's name) and, per allocation unit and page, each transaction's oldest and newest row
-  change (`IsRowOperation` in an `IsRowContext`: not PFS, interior index pages, FORMAT_PAGE or
-  EXPUNGE_ROWS, which named a table's unit on pages holding none of its rows). A table's status
-  (`FuzzinessOf`, over its base rowsets' units, kept per unit by the backup's `FuzzinessMemo`) compares those with the page copies through the
-  `PageStore`: stale when a finished transaction's newest change is newer than its page's copy (a page
-  not live in the backup: only after CheckpointLSN), dirty when an open one's oldest is not (the copy
-  holds what RESTORE undoes). The listings give NULL when the tail cannot be read (`TailOrWarn`); the
+  LSN, the BEGIN's name), the pages laid out, and per allocation unit its IAM pages and an estimate of the pages
+  its row changes touch (`PageSketch`, HyperLogLog) -- no change per page and transaction (spec 090 D11,
+  2026-12-08: 698 MB of a 2 GB tail, 2.1 GB to build). A table's status (`FuzzinessOf`, over its base rowsets' units,
+  kept per unit by the backup's `FuzzinessMemo`) reads the units' records again through the tail's log map
+  (`OpenedBackup::UnitRecordsOf`) and judges each against its page's copy through the `PageStore` (`ShowingOf`):
+  stale when a finished transaction has a record newer than its page's copy (a page not live in the backup: only
+  after CheckpointLSN), dirty when an open one has one no newer (the copy holds what RESTORE undoes), a rolled-back
+  one stale with records on both sides of the copy; an IAM page's changes made whole first (extents freed and set
+  again by a rollback, judged last). It holds each page's copy state while it judges (a share of the pages a pass
+  when past a sixteenth of `memory_limit`, the pass's states let go before the next), a rolled-back transaction's
+  pages, the IAM pages' changes and the answers, reserved as they grow (`OpenedBackup::ShowingHold`). The listings give NULL when the tail cannot be read (`TailOrWarn`); the
   scan, the change listing and `mssql_backup_catalog` act by `fuzzy :=` (`CheckStatementFuzzy`: a
   table -- user or system, all in the model -- by its base units; the change listing each state against
   its own tail). `mssql_backup_transaction_records` walks the tail again through a cursor -- the summary read

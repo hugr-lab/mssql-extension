@@ -10,6 +10,7 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "tds/encoding/datetime_encoding.hpp"
 #include "utf8proc_wrapper.hpp"
 
@@ -182,11 +183,16 @@ std::string FuzzyParameterOf(const named_argument_map_t &named, const char *func
 
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo, const std::string &not_recovered) {
+							   const char *function, const UnitRecords &records, FuzzinessMemo *memo,
+							   const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return TableFuzziness();
 	}
-	const TableFuzziness fuzzy = memo ? memo->Of(tail, units, pages) : FuzzinessOf(tail, units, pages);
+	const uint64_t budget = OpenedBackup::ShowingPageBudget(context);
+	ReservedBytes memory(BufferManager::GetBufferManager(context), name + "'s fuzzy status");
+	const auto hold = OpenedBackup::ShowingHold(context, memory);
+	const TableFuzziness fuzzy = memo ? memo->Of(tail, units, pages, records, budget, hold)
+									  : FuzzinessOf(tail, units, pages, records, budget, hold);
 	if (fuzzy.Consistent()) {
 		return fuzzy;
 	}
@@ -229,7 +235,8 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	}
 	if (tail) {
 		CheckFuzzyUnits(context, *tail, *catalog.pages->store, units, name, mode, function,
-						&catalog.opened.backup->Fuzziness(), not_recovered);
+						catalog.opened.backup->UnitRecordsOf(context), &catalog.opened.backup->Fuzziness(),
+						not_recovered);
 	}
 }
 

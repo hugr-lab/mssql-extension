@@ -636,8 +636,10 @@ FROM mssql_backup_transaction_records('/backups/busy.bak') WHERE transaction_sta
 `committed`, `rolled back`, or `no begin`: in a data backup's tail the system's work, in a log backup also
 a transaction begun in an earlier log), `begin_lsn`, `end_lsn`, `records`,
 `row_operations`, `after_checkpoint` (a row changed after the backup's checkpoint), and `tables`, each
-with its `schema_name`, `table_name`, `index_id`, `allocation_unit`, the `pages` it changed and its
-`effect` (`dirty`, `stale`, or NULL when the page copies are what `RESTORE` gives).
+with its `schema_name`, `table_name`, `index_id`, `allocation_unit` and its `effect` (`dirty`, `stale`,
+or NULL when the page copies are what `RESTORE` gives). `tables` is worked out only when it is selected: the
+log is read again for it. The pages a transaction changed are in `mssql_backup_transaction_records`, one row per
+record.
 
 `mssql_backup_transaction_records` has one row per record: `lsn`, `previous_lsn` (the transaction's
 record before it), `operation` and `context` (`fn_dblog`'s names, `LOP_INSERT_ROWS`, `LCX_CLUSTERED`),
