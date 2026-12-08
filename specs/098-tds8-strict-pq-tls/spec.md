@@ -648,7 +648,9 @@ are answered, each below.
    instead until E4 is measured (review of #728)?
    **Answered (same review): a WARNING, not a refusal**, until E4 is measured on Azure SQL Database,
    Managed Instance and 2022 on Windows. *Built: PR 8* (`AcknowledgedVersionExpected`,
-   `TdsConnection::TakeLoginWarning`, logged once per connection by `ConnectionProvider`).
+   `TdsConnection::TakeLoginWarning`, logged by `ConnectionProvider` once per catalog,
+   `MSSQLCatalog::ClaimLoginWarning`). A connection used only by the catalog's own loads (which take pool
+   connections directly) and then closed does not report it: the next statement's connection does.
 10. D4: SNI is always the host dialled. Through a tunnel or to an IP literal an SNI-routing proxy may
     refuse `localhost` or an IP; go-mssqldb sends `HostNameInCertificate`. Send that when it is set
     (review of #728)? This predates the spec and changes TDS 7.4 connections too.

@@ -69,19 +69,21 @@ static MSSQLTransaction *TryGetMSSQLTransaction(ClientContext &context, MSSQLCat
 // ConnectionProvider::IsInTransaction
 //===----------------------------------------------------------------------===//
 
-//! Whether `txn`'s connection is pinned: an explicit transaction, or an
-//! autocommit statement that joined (issue #451).
 //! A WARNING in duckdb_logs for what a connection's login noticed and did not fail on (spec 098: a strict
-//! login the server acknowledged as another TDS version than 8.0). Once per connection: the warning is
-//! taken from it. The connection may have logged in earlier, with no statement to log under (ATTACH's
-//! validation, Prewarm, a pool refill); the first statement that is handed it says so.
+//! login the server acknowledged as another TDS version than 8.0). ONCE PER CATALOG: every connection of a
+//! pool logs in to the same server with the same options and would say the same thing (review of #751: a
+//! pool of N logged N identical lines). The warning is taken from each connection either way. The login
+//! may have happened earlier, with no statement to log under (ATTACH's validation, Prewarm, a pool
+//! refill); the first statement handed such a connection says so.
 static void LogLoginWarning(ClientContext &context, MSSQLCatalog &catalog, tds::TdsConnection &connection) {
 	const std::string warning = connection.TakeLoginWarning();
-	if (!warning.empty()) {
+	if (!warning.empty() && catalog.ClaimLoginWarning()) {
 		DUCKDB_LOG_WARNING(context, "mssql %s: %s", catalog.GetName(), warning);
 	}
 }
 
+//! Whether `txn`'s connection is pinned: an explicit transaction, or an
+//! autocommit statement that joined (issue #451).
 static bool UsesPinnedConnection(ClientContext &context, MSSQLTransaction *txn) {
 	if (!txn) {
 		return false;
