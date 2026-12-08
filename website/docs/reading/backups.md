@@ -403,7 +403,8 @@ says it does, lies in the partition's own LOB or row-overflow pages, and is used
 reserved before it is read, within half of `max_memory` (below); one of a mebibyte or more is copied
 or decoded straight into its result.
 Over object storage a value of three of DuckDB's cache blocks or more (6 MiB by default) has its pieces
-fetched side by side before it is assembled -- a page's values together -- a window at a time (up to
+fetched side by side before it is assembled -- a page's `varchar(max)` / `nvarchar(max)` / `varbinary(max)`
+values together; a `text`, `ntext` or `image` value alone -- a window at a time (up to
 128 MiB, each thread's a share of a sixteenth of `memory_limit`), its tree read a level a round;
 a clustered columnstore's segments and dictionaries too. Not under `max_threads := 1`, DuckDB's `threads` at 1, for a
 local file, for a file whose reads DuckDB's file cache does not keep, or for a compressed or encrypted backup under

@@ -402,10 +402,14 @@ std::unique_ptr<InOrderReads> BoundFile::ReadInOrder(uint64_t from, uint64_t to)
 	return std::unique_ptr<InOrderReads>(new FileReadAhead(*this, context, from, to, piece, wave));
 }
 
-LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store) {
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads) {
 	LobLeavesAhead ahead;
 	const uint64_t block = CacheBlockBytes(context);
-	const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	// DuckDB's threads, or the call's max_threads where fewer (the review of #744: as the columnstore's blob runner).
+	size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
+	if (max_threads != 0) {
+		threads = std::min<size_t>(threads, static_cast<size_t>(max_threads));
+	}
 	// A window as BoundFile::ReadInOrder's wave, up to 16 ranges' worth of 8 MiB, but every thread's at once a
 	// sixteenth of memory_limit at most: each of DuckDB's threads may walk a value (the review: a wave is sized for one
 	// reader).
@@ -418,6 +422,7 @@ LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store) {
 	// measured: a columnstore of 10M rows, segments of a block or two, read slower at 20 ms with them).
 	ahead.min_bytes = 3 * block;
 	ahead.window_pages = static_cast<size_t>(std::max<uint64_t>(2, window / PAGE_SIZE));
+	ahead.runs = runs;
 	ClientContext *ctx = &context;
 	ahead.read = [ctx, &store, runs](const std::vector<PagePointer> &pages) {
 		// Each extent once, with the pages of it the leaves name: the first that is live has it read (a mixed

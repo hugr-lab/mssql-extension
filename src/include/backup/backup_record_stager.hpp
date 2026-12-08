@@ -115,7 +115,7 @@ public:
 	//! several threads at once), and the leaves of those of ReadLeavesAhead's min_bytes or more read ahead together,
 	//! one window in the rows' order: the walks that stage the rows find them in DuckDB's cache, a later value past the
 	//! window read ahead as its own walk reads it. Nothing without ReadLeavesAhead or with fewer than two values; a
-	//! value whose map fails is left to its walk.
+	//! value whose map fails, or behind a 16-byte root pointer (ReadValuesLeavesAhead), is left to its walk.
 	void ReadValuesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch) const;
 	//! A value stored off row on a page that became live while the backup ran (PendingPageError: its
 	//! content in the log tail only) is read as NULL when on, counted in PendingValues, the row read; off,

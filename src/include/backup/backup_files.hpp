@@ -110,9 +110,10 @@ bool ReadsAheadLocally();
 //! Its read: the extents a window's leaves lie in, each once, cut into runs read side by side (RunSideBySide: DuckDB's
 //! ASYNC pool, each run's thread bound to the calling thread's files), a run's extents located and read in turn as the
 //! decode locates them and not decoded (PageStore::PrefetchExtent), kept for the walk by DuckDB's external file cache.
-//! Its errors are dropped -- the walk meets them again -- and a run stops at an interrupt. Where it pays is the
-//! caller's to decide.
-LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store);
+//! Its errors are dropped -- the walk meets them again -- and a run stops at an interrupt. Its runs and its window
+//! follow DuckDB's threads, or the call's `max_threads` where fewer (0: none asked). Where it pays is the caller's to
+//! decide.
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads = 0);
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();

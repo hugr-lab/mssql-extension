@@ -499,6 +499,21 @@ int main() {
 		}
 		Check(mapped && error.find("where its parent claims 8") != std::string::npos,
 			  "a tree the map refuses: nothing thrown by it, the walk's own error (" + error + ")");
+		// An internal node on the page of the leaf after it (a text-mix page holds both): the window is read as the
+		// walk reaches that leaf, not at its parent's read of the same page (the review of #744: a leaf matched by its
+		// page alone).
+		q.pages[640] = TextPage(640, {InternalAt({{4, 600, 0}, {8, 601, 0}}, 0)});
+		q.pages[650] = TextPage(650, {Data("cccc"), InternalAt({{4, 650, 0}, {8, 603, 0}}, 0)});
+		const std::string shared = Root({{8, 640, 0}, {16, 650, 1}}, 4, 1);
+		const OffRowPointer shared_pointer =
+			ParseOffRowPointer(reinterpret_cast<const uint8_t *>(shared.data()), shared.size(), "the test value");
+		events.clear();
+		MapSink s;
+		WalkLob(LeavesReadAhead(logged, shared_pointer, 16, units, 1 << 20, "the test value", ahead), shared_pointer,
+				units, LobWalk::Assemble, 1 << 20, "the test value", s);
+		Check(s.data == "aaaabbbbccccdddd" &&
+				  joined() == "R640,650, F640 F650 F640 R600,601, F600 F601 F650 R650,603, F650 F603 ",
+			  "a leaf on its parent's page: its window read as the walk reaches it (" + joined() + ")");
 	}
 
 	std::cout << "A page's values read ahead together (spec 097 task 10, 1, step 2)" << std::endl;
@@ -570,6 +585,31 @@ int main() {
 		Check(run({bad, b}) == "612,611, 620,621, ",
 			  "a value whose map fails: left to its walk, nothing thrown (" + run({bad, b}) + ")");
 		Check(run({a}).empty() && fetched.empty(), "one value: nothing (its walk reads its own ahead)");
+		// The maps go no further than the window takes (the review of #744: a page's every value mapped whole, its
+		// list held): a value's map stops at a window's leaves, and a run at a window of its values'.
+		ahead.window_pages = 2;
+		Check(run({a, b}) == "610,611, 600,601, " && std::find(fetched.begin(), fetched.end(), 611u) == fetched.end(),
+			  "a value's map stops at the window's leaves: its second node not read (" + run({a, b}) + ")");
+		const std::vector<std::string> many(32, a);	 // 16 runs of two values
+		std::string sixteen;
+		for (int i = 0; i < 16; i++) {
+			sixteen += "610,611, ";	 // each run's first value: its level read ahead
+		}
+		const std::string all = run(many);
+		Check(all == sixteen + "600,601, " && std::count(fetched.begin(), fetched.end(), 610u) == 16,
+			  "a run stops at a window's leaves of its own: each run's second value not mapped (" + all + ")");
+		// Values behind 16-byte root pointers (text, ntext, image; a MAX type stored out of row): never candidates,
+		// their length their root's -- each root would be read for a page of mostly small values (the review of #744,
+		// measured); a large one's walk reads its own ahead.
+		q.pages[660] = TextPage(660, {LargeRoot({{4, 600, 0}, {8, 601, 0}}, 0)});
+		q.pages[661] = TextPage(661, {LargeRoot({{4, 602, 0}, {8, 603, 0}}, 0)});
+		ahead.window_pages = 10;
+		const std::string roots = run({RootPointer(660, 0), RootPointer(661, 0)});
+		Check(roots.empty() && fetched.empty(), "root pointers: no root read, nothing read ahead (" + roots + ")");
+		const std::string mixed = run({RootPointer(660, 0), a, b});
+		Check(mixed == "610,611, 600,601,602,603,620,621, " &&
+				  std::find(fetched.begin(), fetched.end(), 660u) == fetched.end(),
+			  "beside root pointers, the others mapped as before (" + mixed + ")");
 	}
 
 	std::cout << (failures ? "FAILED" : "PASSED") << " (" << failures << " failure(s))" << std::endl;

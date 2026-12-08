@@ -544,12 +544,15 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	bool off_row_units = false;	 // the table has units its values off row lie in (Init)
 	//! Spec 097 task 10 (5, A): the automatic sweep asked with the table's extents once `sweep_after` units are taken
 	//! and a task comes back for its second (ScheduleSweepForScan), once (`sweep_asked`); 0: never asked. The LOB
-	//! units' extents counted where the scan reads a large value (`sweep_lob`: a MAX type, text, ntext, image; also
-	//! where a page's values off row are read ahead, ReadPageValuesAhead), the row-overflow units' where it reads any
-	//! variable-length one (`sweep_row_overflow`).
+	//! units' extents counted where the scan reads a large value (`sweep_lob`: a MAX type, text, ntext, image), the
+	//! row-overflow units' where it reads any variable-length one (`sweep_row_overflow`).
 	uint64_t sweep_after = 0;
 	bool sweep_lob = false;
 	bool sweep_row_overflow = false;
+	//! Spec 097 task 10 (1, step 2): the scan reads a MAX type's values, which may lie off row behind in-row roots: a
+	//! page's are read ahead together (ReadPageValuesAhead). Not for text, ntext or image alone, behind root pointers
+	//! the page's read ahead leaves to their walks (ReadValuesLeavesAhead; the review of #744).
+	bool max_values = false;
 	std::atomic<uint64_t> units_taken{0};
 	std::atomic<bool> sweep_asked{false};
 	//! The sweep's own ASYNC executor (ScheduleSweepForScan): not the read ahead's, whose jobs' drains run its queued
@@ -1307,6 +1310,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				(c.max_length < 0 || c.system_type_id == 34 || c.system_type_id == 35 || c.system_type_id == 99)) {
 				state->sweep_lob = off_row_units;
 			}
+			if (c.column_id == id && c.max_length < 0) {
+				state->max_values = off_row_units;
+			}
 		}
 	}
 	state->sweep_after = SweepAfter(context, data, *state, estimated_units);
@@ -1363,14 +1369,19 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	const PageStore &store = data.Store();
 	const std::string fragment = "a fragment of a value of " + data.schema + "." + data.table + " stored off row";
 	// A value's walk asks for interruption every 256 fragments: one 2 GiB value is about 267,000 of
-	// them, read between two of the scan's own checks (NextPage's, per in-row page; review of S3).
+	// them, read between two of the scan's own checks (NextPage's, per in-row page; review of S3). Once asked and
+	// interrupted, every later fragment throws: a value's map ahead of its walk (LeavesReadAhead) drops what it meets,
+	// and the walk would read 256 more first (the review of #744).
 	ClientContext *context = &execution.client;
 	auto fetched = std::make_shared<uint32_t>(0);
+	auto interrupted = std::make_shared<bool>(false);
 	const ScanBindData *bound = &data;
 	auto extents = local->off_row_extents;
 	extents->count = global.off_row_slots;
-	local->off_row_fetch = [&store, fragment, context, fetched, bound, extents](const PagePointer &at, Page &out) {
-		if ((++*fetched & 255) == 0 && context->IsInterrupted()) {
+	local->off_row_fetch = [&store, fragment, context, fetched, interrupted, bound, extents](const PagePointer &at,
+																							 Page &out) {
+		if (*interrupted || ((++*fetched & 255) == 0 && context->IsInterrupted())) {
+			*interrupted = true;
 			throw InterruptException();
 		}
 		try {
@@ -1381,7 +1392,7 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	};
 	local->stager->MapOffRow(global.lob_output != DConstants::INVALID_INDEX);
 	if (global.leaves_ahead) {
-		local->stager->ReadLeavesAhead(LeavesAheadFor(execution.client, store));
+		local->stager->ReadLeavesAhead(LeavesAheadFor(execution.client, store, data.max_threads));
 	}
 	// A value stored off row on a Pending page, as the policy treats an in-row one: NULL under 'warn'
 	// (said once a table and scan) and 'ignore', the scan refused under 'error' (review of #591).
@@ -2012,11 +2023,13 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 //! Spec 097 task 10 (1, step 2): the values off row of the page the task has just taken, read ahead before its rows are
 //! staged (RecordStager::ReadValuesAhead): every live slot's row read once more for its pointers, the values mapped
 //! side by side and their leaves read ahead together, one window. Where the leaves are read ahead (LeavesAheadPay) and
-//! the table has values off row; a row the read refuses is the staging's to refuse (its pointers stop the collection).
+//! the scan reads a MAX type's values (`max_values`); a row the read refuses is the staging's to refuse (its pointers
+//! stop the collection).
 void ReadPageValuesAhead(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
 						 ScanLocalState &local) {
-	if (!global.leaves_ahead || !global.sweep_lob) {
-		return;	 // no large value projected (a row-overflow value is at most 8,000 bytes): no row read twice
+	if (!global.leaves_ahead || !global.max_values) {
+		return;	 // no MAX value projected (a row-overflow value is at most 8,000 bytes, text / image behind root
+				 // pointers left to their walks): no row read twice
 	}
 	std::vector<std::string> pointers;
 	try {
@@ -2035,7 +2048,8 @@ void ReadPageValuesAhead(ClientContext &context, const ScanBindData &data, const
 	const PageStore &store = data.Store();
 	ClientContext *ctx = &context;
 	// The maps' pages read on DuckDB's ASYNC threads: for the file layer's cache, not a window of the thread's (the
-	// review: as PrefetchExtent's), and an interrupt asked at each (the maps of a page of values of gigabytes).
+	// review: as PrefetchExtent's), and an interrupt asked at each (the maps of a page of values of gigabytes): a map
+	// it stops drops it, as every error of a map, so it is asked again once they are done (the review of #744).
 	const LobPageFetch fetch = [&store, ctx](const PagePointer &at, Page &out) {
 		if (ctx->IsInterrupted()) {
 			throw InterruptException();
@@ -2045,10 +2059,11 @@ void ReadPageValuesAhead(ClientContext &context, const ScanBindData &data, const
 	};
 	try {
 		local.stager->ReadValuesAhead(pointers, fetch);
-	} catch (InterruptException &) {
-		throw;
 	} catch (...) {
 		// Advisory: what it could not do the walks do (an allocation of the pool's, say).
+	}
+	if (context.IsInterrupted()) {
+		throw InterruptException();
 	}
 }
 
@@ -2367,7 +2382,7 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 				local.rowgroup.reset(new columnstore::RowgroupReader(
 					*data.catalog->pages->store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(),
 					local.bitmap, std::move(fetch), std::move(run),
-					global.leaves_ahead ? LeavesAheadFor(context, store) : LobLeavesAhead()));
+					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads) : LobLeavesAhead()));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).

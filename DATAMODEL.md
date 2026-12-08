@@ -1798,7 +1798,10 @@ flowchart LR
   `PageStore::PrefetchExtent`, kept by DuckDB's external file cache for the walk. The scan's values off row and a
   columnstore rowgroup's blobs, where the scan reads ahead (`LeavesAheadPay`).
   A page a task takes has its values off row read ahead together first (step 2, `ReadPageValuesAhead`,
-  `ReadValuesLeavesAhead`): its rows' pointers collected, the values mapped side by side, their leaves one window.
+  `ReadValuesLeavesAhead`, where a MAX type is projected): its rows' pointers collected, the values mapped side by side
+  -- each run no further than the window takes --, their leaves one window. Not a value behind a 16-byte root pointer
+  (text, ntext, image; a MAX type stored out of row): its length is its root's, and its walk reads a large one ahead
+  alone.
   A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
   side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side

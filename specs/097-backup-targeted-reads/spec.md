@@ -1400,7 +1400,8 @@ after another.
   has its own read ahead as its walk reads it (step 1); a value whose map fails is left to its walk.
 - The scan (`ReadPageValuesAhead`): when a task takes a page, every live slot's row is read once more for its projected
   pointers (`RecordStager::CollectOffRow`), copied, before the rows are staged. Only where the leaves are read ahead and
-  the table has units its values off row lie in (`ScanGlobalState::off_row_units`). A row the read refuses ends the
+  the scan reads a MAX type's values (`ScanGlobalState::max_values`; the reviews of the branch and of #744 below), and
+  only values whose pointer says their length (not behind a 16-byte root pointer). A row the read refuses ends the
   collection: the staging reads it again and says what is wrong.
 - Measured (main against this, 5 runs on MinIO, 3 on R2, open + scan; the same rows and GETs):
 
@@ -1683,6 +1684,47 @@ average of 20-27, so the absolute times above and here differ; every result equa
   the threshold, and its pages' rows were read twice for nothing. And `test_backup_warm_gate` now reads values past the
   threshold remotely (over 16 KiB cache blocks, the samples' 70-80 KB values: heaps and clustered columnstores of
   `columnstore_more`), every row the local file's -- through `LeavesReadAhead` and `ReadValuesLeavesAhead`, traced.
+
+**The review of #744** (at f8e8d8e6; the fixes 2026-12-08):
+1. A page's maps held every value's whole leaf list, unreserved, though the window takes `window_pages` leaves: a
+   crafted page of about 500 root pointers to one tree of a million one-byte leaves, about 500 × 8 MB; a real page of
+   values of 1 GB about 1 MB a value. A value's map now stops at the leaves the window can still take (`MapLeaves`'
+   `max_leaves`, its length then the one its root claims), a run once its own values' fill a window (the window takes
+   them in the rows' order), and a value left out is let go at once: the maps hold 16 windows' leaves at most (2 MiB
+   at a 128 MiB window). Not reserved: bounded by the window, itself a share of a sixteenth of `memory_limit`.
+2. An interrupt a map met was dropped with the job's other errors: `ReadPageValuesAhead` asks for it once the maps are
+   done, and the scan's off-row fetch, once it has seen one, throws at every later fragment (a value's map in
+   `LeavesReadAhead` drops it too, and the walk asked again only 256 fragments later).
+3. A value behind a 16-byte root pointer was a candidate whatever its length, which only its root says: each such
+   value's root was read once more, a round of tasks a page. Measured on a synthetic plain backup over MinIO
+   (300,000 `text` values of 36-288 bytes; 32 `image` values of 8 MB), the scan, medians of 3:
+
+| roots mapped → left out | none | 20 ms | 100 ms |
+|---|---|---|---|
+| small `text` | 1.09 → 0.43 s | 1.18 → 0.58 s | 1.93 → 1.52 s |
+| `image` of 8 MB | | 2.49 → 3.54 s | 7.59 → 12.64 s |
+
+   Roots mapped where the task's last page of them held a large one kept both (0.59 s, 2.48 s, 7.20 s), but text,
+   ntext and image are of the past (owner, 2026-12-08): root pointers are left out, a large one read ahead by its own
+   walk (step 1), and a page's rows read twice only where a MAX type is projected (`ScanGlobalState::max_values`). A
+   MAX value lies behind a root pointer only under `large value types out of row`; it too is then read ahead alone,
+   its page's rows read twice for nothing (measured on the text table with the gate on its columns, against off:
+   0.56 / 0.37 s against 0.54 / 0.37 s at 20 ms / none).
+   A large root-pointer value is still mapped twice (`PrepareRow` for its length, `LeavesReadAhead`), its internal
+   pages read once.
+4. A leaf was matched by its page alone: an internal node on the page of the leaf after it (a text-mix page holds
+   both) moved the cursor a leaf early, that window read at the node's read. The cursor met the walk again at the next
+   leaf on another page (not the rest read a page at a time, as the review had it); a leaf is now matched by its place
+   among the walk's reads (`LeafPages::at`: the walk reads a page a node, in the map's order).
+5. A scan that ends early waits for its sweep's wave in flight (16 × 8 MiB at most): as documented above, kept.
+6. The leaves' runs and a page's maps follow the call's `max_threads` (`LeavesAheadFor`, `LobLeavesAhead::runs`), as
+   the columnstore's blob runner does; step 2's
+   text above names its gate; `fuzz_backup_lob` drives `MapLeaves` (its children's reads, capped), `LeavesReadAhead`
+   (each window a run of the leaves, in order, the walk's bytes and nodes unchanged) and `ReadValuesLeavesAhead`.
+- Tests (`test_backup_lob`, each failing on the code before): a value's map stops at the window's leaves; 32 values in
+  16 runs, each run's second not mapped; root pointers not mapped beside values mapped; a leaf on its parent's page
+  read ahead as the walk reaches it. `fuzz_backup_lob` run 3 minutes (libFuzzer, no sanitizer: 3.3M runs), the corpora
+  replayed. The 14 values of 8-32 MB behind 100 ms: 3.2-3.5 s, as before.
 
 **B, investigated and deferred** (owner, 2026-12-07). Two prototypes, measured on t10m over MS_XPRESS behind 100 ms
 each way with A turned off (single runs, then three):
