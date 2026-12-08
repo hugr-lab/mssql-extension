@@ -614,9 +614,9 @@ is 336.)
 
 ## Open questions for the owner
 
-None of these has a recorded answer. 1 to 5 were BUILT as proposed (the PR beside each) and are in the
-CHANGELOG; an answer the other way is a change to shipped behaviour once released. 6 and 7 are open and
-unbuilt.
+1 to 5 were BUILT as proposed (the PR beside each) and are in the CHANGELOG, with no answer recorded;
+an answer the other way is a change to shipped behaviour once released. 6 is open and unbuilt. 7 to 13
+are answered, each below.
 
 1. D1: keep `mandatory` as the default (the drivers do), or make `strict` the default with no fallback?
    The second breaks every ATTACH to 2017 / 2019 and to any server without a configured certificate until
@@ -640,20 +640,32 @@ unbuilt.
    connections, or a count of those not post-quantum (reviews of #726 and #730)? A pool behind an
    availability group, an Azure gateway or a name with several addresses can hold connections that agreed
    on different groups. Today the columns are documented as one sample, and `TlsKeyExchange` is the rule.
+   **Answered (VGSML, review of #746, 2026-12-08): keep one sample per pool, documented as one.**
+   `TlsKeyExchange` is the rule a connection must meet; the statistics only report.
 9. D2: a LOGINACK that acknowledges TDS 7.4 to a strict login is REFUSED (built). The check proves nothing
    about security (the server echoes what it was sent) and is measured on SQL Server 2025 only: if Azure's
    gateway, Managed Instance or 2022 on Windows acknowledge 7.4, strict fails there for no gain. Log it
    instead until E4 is measured (review of #728)?
+   **Answered (same review): a WARNING, not a refusal**, until E4 is measured on Azure SQL Database,
+   Managed Instance and 2022 on Windows. *Built: PR 8* (`AcknowledgedVersionExpected`,
+   `TdsConnection::TakeLoginWarning`, logged once per connection by `ConnectionProvider`).
 10. D4: SNI is always the host dialled. Through a tunnel or to an IP literal an SNI-routing proxy may
     refuse `localhost` or an IP; go-mssqldb sends `HostNameInCertificate`. Send that when it is set
     (review of #728)? This predates the spec and changes TDS 7.4 connections too.
+    **Answered (same review): yes**, send `HostNameInCertificate` as the SNI when it is set, as go-mssqldb
+    does, in a small PR of its own (it changes TDS 7.4 connections too). *Not built yet.*
 11. D8: the Azure AD token requests stay outside `TlsKeyExchange=pq` (built; § D8 says what that leaves
     exposed). Confirm, or apply `pq` there once Microsoft's endpoint has a post-quantum group (review of
     #726)?
+    **Answered (same review): confirmed**, while Microsoft's endpoints offer no post-quantum group (E5).
+    Revisit when they do.
 12. R4: the group list is checked since the review of #732 (the connection is made only on a listed
     group). Confirm that a list is a rule and not only an offer.
+    **Answered (same review): confirmed.** A list is a rule, not only an offer.
 13. The strict lane costs about 6 minutes on every pull request, with no path filter (review of #729).
     Keep, or filter by path?
+    **Answered (same review): keep it on every pull request, with no path filter.** It runs in parallel,
+    is not on the critical path, and a filter could miss interactions.
 
 ## Review record
 

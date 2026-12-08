@@ -331,11 +331,13 @@ TlsSessionInfo TdsConnection::GetTlsSessionInfo() const {
 }
 
 bool TdsConnection::AcceptAcknowledgedVersion(uint32_t acknowledged) {
-	if (AcknowledgedVersionAccepted(security_.encrypt, acknowledged)) {
-		return true;
+	login_warning_.clear();
+	if (!AcknowledgedVersionExpected(security_.encrypt, acknowledged)) {
+		// Reported, not refused (tds_encryption.hpp says why). Kept for whoever has a log to put it in.
+		login_warning_ = AcknowledgedVersionWarning(acknowledged);
+		MSSQL_CONN_DEBUG_LOG(1, "WARNING: %s", login_warning_.c_str());
 	}
-	last_error_ = AcknowledgedVersionError(acknowledged);
-	return false;
+	return true;
 }
 
 // MSSQL_DEBUG >= 2: the PRELOGIN's bytes.

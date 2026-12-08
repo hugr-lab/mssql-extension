@@ -3,6 +3,7 @@
 
 #include "catalog/mssql_catalog.hpp"
 #include "catalog/mssql_transaction.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -70,6 +71,17 @@ static MSSQLTransaction *TryGetMSSQLTransaction(ClientContext &context, MSSQLCat
 
 //! Whether `txn`'s connection is pinned: an explicit transaction, or an
 //! autocommit statement that joined (issue #451).
+//! A WARNING in duckdb_logs for what a connection's login noticed and did not fail on (spec 098: a strict
+//! login the server acknowledged as another TDS version than 8.0). Once per connection: the warning is
+//! taken from it. The connection may have logged in earlier, with no statement to log under (ATTACH's
+//! validation, Prewarm, a pool refill); the first statement that is handed it says so.
+static void LogLoginWarning(ClientContext &context, MSSQLCatalog &catalog, tds::TdsConnection &connection) {
+	const std::string warning = connection.TakeLoginWarning();
+	if (!warning.empty()) {
+		DUCKDB_LOG_WARNING(context, "mssql %s: %s", catalog.GetName(), warning);
+	}
+}
+
 static bool UsesPinnedConnection(ClientContext &context, MSSQLTransaction *txn) {
 	if (!txn) {
 		return false;
@@ -205,6 +217,7 @@ std::shared_ptr<tds::TdsConnection> ConnectionProvider::GetConnection(ClientCont
 			throw IOException("MSSQL: Failed to acquire connection: " + why);
 		}
 		catalog.NoteUtf8Support(conn->UTF8SupportAcked());
+		LogLoginWarning(context, catalog, *conn);
 		auto stats_after = pool.GetStats();
 		MSSQL_CONN_LOG("GetConnection: Pool connection acquired, tds_conn=%p, spid=%d, has_txn_desc=%d",
 					   (void *)conn.get(), conn->GetSpid(), conn->HasTransactionDescriptor());
@@ -246,6 +259,7 @@ std::shared_ptr<tds::TdsConnection> ConnectionProvider::GetConnection(ClientCont
 		throw IOException("MSSQL: Failed to acquire connection for transaction: " + why);
 	}
 	catalog.NoteUtf8Support(conn->UTF8SupportAcked());
+	LogLoginWarning(context, catalog, *conn);
 	MSSQL_CONN_LOG("GetConnection: Acquired tds_conn=%p, spid=%d for pinning", (void *)conn.get(), conn->GetSpid());
 
 	// NOT pinned yet: publishing here would expose a connection that BEGIN has
