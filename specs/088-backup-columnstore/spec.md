@@ -207,10 +207,11 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
   it pays most.
 
   Resources (085 D17): a unit holds the segment and dictionary buffers of its own rowgroup's projected
-  columns only, reserved before they are read (a segment's stored size, its `on_disk_size`; an ARCHIVE or wrapped
-  blob unwraps larger, and a decoded dictionary or a VLD chunk is not reserved yet -- review of #705, 7b's; a dictionary
-  up to ~10 MB seen) and freed when the unit ends; a global dictionary that several rowgroups share is
-  kept in buffer-managed blocks, pinned while a unit decodes against it. So at most `MaxThreads()`
+  columns only, reserved before they are read (task 7's follow-up, 2026-12-08: a segment read a window at a time -- its
+  head, its leaves' map, a window of its words or a VLD page, an ARCHIVE frame --, a dictionary read whole and reserved
+  as decoded, a slot an entry; a dictionary up to ~10 MB seen) and freed when the unit ends; a primary (global)
+  dictionary that several rowgroups share is decoded once and shared by the readers that hold it, each counting it in
+  its reservation (the scan never holds more than it reserved). So at most `MaxThreads()`
   (≤ `max_threads`) rowgroups' buffers are held at once, and a unit whose reservation would pass the
   reservations' half of `max_memory` waits; one that cannot fit alone is refused by name (085 D17's
   rule). A delta store is a rowstore unit (085 § Resources).
@@ -631,8 +632,62 @@ Costs follow E5§7, without its NCCI share.
    for the reads side by side and their reservations (0.039 / 0.044 s before the follow-up). The first run, before the
    follow-up: local 0.399 / 0.082, 0.117 / 0.053, 0.407 / 0.087 s; 100 ms 4.55 / 2.30, 3.91 / 2.08, 3.24 / 1.62 s.
 
-   Left of the plan below: a segment's windows and ARCHIVE frame index, a global dictionary decoded once a statement
-   and shared, and C of #705's review (a reader's blobs held between calls).
+   **Task 7's follow-up, built (2026-12-08; spec 097 task 10's item 10):** a segment's windows, ARCHIVE's frames, a
+   primary dictionary shared, and C of #705's review (a reader held its rowgroup's segments whole between the scan's
+   calls, unreserved, and its open reserved them whole: a rowgroup of 31 MiB of segments was refused under
+   `max_memory := '64MB'`).
+   - A segment is not held: its LOB tree is mapped once (`MapLobLeaves`: the walk's checks of every node of links, each
+     leaf's place in the value and whether it is its parent's last link), its head read, then its words (encodings
+     1-4, `SegmentReader`'s `WordSource`) or its VLD pages (`VldPageSource`) read through the leaves a window at a time
+     (`OpenStoredBlob`; a leaf read and checked as the assembling walk checks it, `ReadLobLeaf`; 128 KB of words at a
+     time, so each extent is read once however many columns read theirs in turn). Its first window of leaves is read
+     ahead at the open, side by side with the other columns' (spec 097 task 10's read ahead), the next as the reads
+     reach it.
+   - An ARCHIVE (wrapped) blob's frames are indexed at the open from their headers -- each read where the one before it
+     ends, its compressed bytes not -- and a frame decoded when its bytes are wanted, the last two kept
+     (`OpenUnwrapped`: UnwrapBlob's checks and bound).
+   - A primary dictionary -- a partition's column's, every rowgroup's -- is read and decoded once by the first reader
+     that needs it and shared by those that hold it (`PrimaryDictionaries`, the scan's, weak: built again only once no
+     reader held it; the rowgroups are claimed in partition order). A segment with a secondary too has a column that
+     takes the primary's values as decoded (a string's bytes referenced in its heap) and decodes the secondary's.
+   - D17: a rowgroup's open reserves its dictionaries read and decoded (their stored bytes and a slot an entry) and,
+     for each segment, its stored size up to 1 MiB (its head and first window; a head past it -- an RLE array of more
+     than 100,000 runs -- is held beyond the open's reservation, counted from the next chunk's); a chunk then reserves
+     what the reader holds (`HeldBytes`: heads, maps, windows, frames, dictionaries, the shared one counted by each).
+   - Measured (a synthetic CCI of 10M rows, 13 rowgroups, six columns, a primary string dictionary of 150,000 entries;
+     the lab's `cci_xpress`, 10M rows of five columns; MS_XPRESS backups, every column summed, 16 threads; main
+     against this, interleaved, medians of 3 locally and of 2-6 over the link):
+
+   | | local | peak memory | `max_memory := '64MB'` | 20 ms | 100 ms |
+   |---|---|---|---|---|---|
+   | 10M rows, 6 columns | 0.19 / 0.21 s | 740 / 330 MB | refused / 1.36 s, 162 MB | 1.19 / 1.11 s | 2.25 / 2.32 s |
+   | the same, ARCHIVE | 0.18 / 0.24 s | 770 / 340 MB | refused / 1.70 s, 201 MB | 1.65 / 1.58 s | 3.75 / 3.72 s |
+   | `cci_xpress` | 0.08 / 0.10 s | 470 / 210 MB | 0.69 s, 304 MB / 0.19 s, 163 MB | 0.97 / 0.92 s | 2.14 / 2.18 s |
+
+   The same rows. Peak memory is the process's (63 MB without a scan). Locally a table of fewer rowgroups than threads
+   reads slower (a segment's backup blocks and frames are decoded by the task that reads it, not side by side at its
+   open); over a link, as before. One run of the ARCHIVE table behind 100 ms took 21.6 s, once in 16 (the lab's delay
+   proxy: not seen again in 10 more).
+   - The review of the change: a combined column keeps the primary's kernel notes; the shared primaries are keyed by
+     their kind too (a value dictionary and a string one of the same id are two); the VLD head's parse asks each page's
+     header only, not the page (an ARCHIVE segment of encoding 5 still has its frames decoded at the open for those
+     headers and again by its chunks); a head is read as far as its header says, not the segment whole for a header
+     that claims past it; a column read as NULL lets its stream go. A leaf's error is met when its window is read, not
+     at the open: the rows before it are returned (a pending page passes over the rest of the rowgroup, D5; a broken
+     leaf makes its column NULL from that row), and a broken node of links, met by the map at the open, comes before a
+     broken leaf. Every segment's leaves are read ahead, whatever its size (spec 097's three cache blocks were measured
+     where reading ahead cost a map's round, which a segment's reader now walks anyway): the lab's tables of segments
+     of 1.7-6.7 MB with and without it, 20 / 100 ms, within each other's noise (1.15-1.21 / 0.99-1.08 s and 2.16-2.23 /
+     2.35 s; 1.18-1.56 / 1.09-1.50 s and 2.52-2.58 / 2.22-2.52 s).
+   Tests: `test_backup_cs_rows` reads the six CCIs with heap twins and cs_arch through 8-byte windows
+   (`SetSegmentWindowForTests`: every leaf's and frame's edge crossed), and a rowgroup by two readers sharing its
+   primaries and one alone (the same values, each primary decoded once while held, again once none held it);
+   `test_backup_columnstore` reads E5's wrapped blobs and a container of three frames through `OpenUnwrapped` in
+   pieces of 1 B to 128 KB forward and backward, and its refusals. `fuzz_backup_cs_container` holds OpenUnwrapped to
+   UnwrapBlob (the same bytes in pieces, the same refusals; 6M runs), `fuzz_backup_lob` the value read leaf by leaf
+   to the assembled walk (3M runs).
+
+   Left: 7c's rowgroup elimination (the owner, 2026-12-08: after this).
 
    The plan for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
    - the `syscs*` metadata read once per opened backup, a cached stage (7a reads it at each scan's init);
@@ -748,7 +803,7 @@ Fixed in the PR:
 - Docs: backups.md no longer says a CCI is refused, documents `partitions[].rowgroups` and that `max_memory` does not
   bound a CCI scan yet; CLAUDE_FUNCTIONS.md; this spec's nits.
 
-Task 8 (fixtures and the server's comparison): A1, A2, A4, A5 and B5 built (task 8 above). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes). B4:
+Task 8 (fixtures and the server's comparison): A1, A2, A4, A5 and B5 built (task 8 above). 7b: C (a CCI scan under `max_memory`: readers between calls, unwrapped and decoded sizes) -- built in task 7's follow-up (2026-12-08). B4:
 `fuzz_backup_cs_container` and `fuzz_backup_cs_delete_bitmap`, with task 8.
 
 ## Risks

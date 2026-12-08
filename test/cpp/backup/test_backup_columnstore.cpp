@@ -5,6 +5,7 @@
 // one unwraps, and a segment of encodings 1-4 then satisfies its header's size (invariant 1's first half: 48 +
 // 8(B + R + U)). E5's wrapped blobs unwrap to their raw bytes. No SQL Server.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -12,6 +13,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -101,6 +103,46 @@ uint32_t U32(const std::string &b, size_t at) {
 	return v;
 }
 
+//! A blob's stored bytes held in memory (the reader's are its LOB tree's pages): OpenUnwrapped's input in the tests.
+class SpanBlob : public BlobBytes {
+public:
+	explicit SpanBlob(std::string bytes) : bytes_(std::move(bytes)) {}
+	uint64_t Size() const override {
+		return bytes_.size();
+	}
+	void Read(uint64_t offset, size_t size, uint8_t *out) override {
+		if (offset > bytes_.size() || size > bytes_.size() - offset) {
+			throw FormatError("backup: the span: a read past it");
+		}
+		std::memcpy(out, bytes_.data() + offset, size);
+	}
+	uint64_t HeldBytes() const override {
+		return bytes_.size();
+	}
+	void Use(const BlobPageFetch &fetch) override {
+		(void)fetch;
+	}
+	void Prefetch() override {}
+
+private:
+	std::string bytes_;
+};
+
+//! `blob`'s bytes read `step` at a time, forward, then backward.
+std::pair<std::string, std::string> ReadInSteps(BlobBytes &blob, size_t step) {
+	const size_t n = static_cast<size_t>(blob.Size());
+	std::string forward(n, '\0'), backward(n, '\0');
+	for (size_t at = 0; at < n; at += step) {
+		blob.Read(at, std::min(step, n - at), reinterpret_cast<uint8_t *>(&forward[at]));
+	}
+	for (size_t end = n; end > 0;) {
+		const size_t at = end > step ? end - step : 0;
+		blob.Read(at, end - at, reinterpret_cast<uint8_t *>(&backward[at]));
+		end = at;
+	}
+	return std::make_pair(forward, backward);
+}
+
 }  // namespace
 
 int main() {
@@ -159,6 +201,75 @@ int main() {
 				  UnwrapBlob(reinterpret_cast<const uint8_t *>(wrapped.data()), wrapped.size(), 1000, "the test");
 			  }).find("more than 1000 bytes") != std::string::npos,
 			  "a total past the caller's bound: refused before it is decoded");
+	}
+
+	std::cout << "A wrapped blob read where it is wanted (spec 088 task 7: OpenUnwrapped)" << std::endl;
+	{
+		for (const char *name : {"cs_arch.1_c4_s0_e3.seg", "cs_arch.1_c4_d0.dict", "cs_str.1_c18_d0.dict"}) {
+			const std::string wrapped = ReadFile(DIR + "blobs/" + name);
+			const std::string raw = ReadFile(DIR + "blobs/" + name + ".raw");
+			bool equal = true;
+			const std::string error = ErrorOf([&]() {
+				auto blob = OpenUnwrapped(std::unique_ptr<BlobBytes>(new SpanBlob(wrapped)), 1 << 26, name);
+				equal = blob->Size() == raw.size();
+				for (size_t step : {size_t(1), size_t(7), size_t(4096), size_t(70000)}) {
+					const auto read = ReadInSteps(*blob, step);
+					equal = equal && read.first == raw && read.second == raw;
+				}
+			});
+			Check(error.empty() && equal,
+				  std::string(name) + ": its " + std::to_string(raw.size()) +
+					  " raw bytes, read 1, 7, 4096 and 70,000 at a time, forward and backward " + error);
+		}
+		// Three frames, each stored as it is: 65,536 bytes, 3, 65,536; reads across their edges.
+		std::string content, stored(4, '\0');
+		for (uint32_t size : {uint32_t(65536), uint32_t(3), uint32_t(65536)}) {
+			std::string frame(size, '\0');
+			for (uint32_t i = 0; i < size; i++) {
+				frame[i] = static_cast<char>((content.size() + i) * 31 % 251);
+			}
+			stored.append(reinterpret_cast<const char *>(&size), 4);
+			stored.append(reinterpret_cast<const char *>(&size), 4);
+			stored += frame;
+			content += frame;
+		}
+		bool equal = true;
+		std::string error = ErrorOf([&]() {
+			auto blob = OpenUnwrapped(std::unique_ptr<BlobBytes>(new SpanBlob(stored)), 1 << 26, "three frames");
+			equal = blob->Size() == content.size();
+			for (size_t step : {size_t(2), size_t(65535), size_t(65537), size_t(131075)}) {
+				const auto read = ReadInSteps(*blob, step);
+				equal = equal && read.first == content && read.second == content;
+			}
+		});
+		Check(error.empty() && equal, "three frames stored as they are, read across their edges " + error);
+		// Refused as UnwrapBlob refuses: at the open (the frames' sizes), or at the read of a frame that does not
+		// decode.
+		const std::string wrapped = ReadFile(DIR + "blobs/cs_arch.1_c4_s0_e3.seg");
+		auto open = [](const std::string &b, uint64_t bound) {
+			return ErrorOf([&]() {
+				auto blob = OpenUnwrapped(std::unique_ptr<BlobBytes>(new SpanBlob(b)), bound, "the test");
+				std::string all(static_cast<size_t>(blob->Size()), '\0');
+				blob->Read(0, all.size(), reinterpret_cast<uint8_t *>(&all[0]));
+			});
+		};
+		std::string bad = wrapped;
+		bad[0] = 1;
+		Check(open(bad, 1 << 26).find("first word is not 0") != std::string::npos,
+			  "a first word other than 0: refused");
+		Check(open(wrapped.substr(0, 10), 1 << 26).find("inside a frame header") != std::string::npos,
+			  "cut inside a frame header: refused");
+		Check(open(wrapped.substr(0, wrapped.size() - 1), 1 << 26).find("left") != std::string::npos,
+			  "a frame longer than the bytes left: refused");
+		bad = wrapped;
+		std::memset(&bad[4], 0, 4);
+		Check(open(bad, 1 << 26).find("frame of 0 bytes") != std::string::npos, "a frame of 0 bytes: refused");
+		bad = wrapped;
+		bad[20] ^= 0x5A;
+		bad[40] ^= 0x5A;
+		Check(!open(bad, 1 << 26).empty(), "corrupt MS-XCA bytes: refused at the read, not read");
+		Check(open(wrapped, 1000).find("more than 1000 bytes") != std::string::npos,
+			  "a total past the caller's bound: refused at the open");
 	}
 
 	std::cout << "The catalog against the server's views" << std::endl;

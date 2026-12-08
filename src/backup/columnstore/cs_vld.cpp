@@ -92,7 +92,8 @@ void VldReader::Parse(const uint8_t *data, size_t head_size, uint64_t segment_si
 		if (size < PAGE_HEADER || size > segment_size - at) {
 			refuse("page " + std::to_string(p) + " of " + std::to_string(size) + " bytes past its end or its header");
 		}
-		const uint8_t *header = pages_->Page(static_cast<uint32_t>(p), at, size);
+		// Its header only: a source reading pages where they lie reads no page whole to check it (spec 088 task 7).
+		const uint8_t *header = pages_->Page(static_cast<uint32_t>(p), at, PAGE_HEADER);
 		if (U32(header) != 9) {
 			refuse("page " + std::to_string(p) + " of sub-lob type " + std::to_string(U32(header)) + ", not 9");
 		}

@@ -357,6 +357,104 @@ int main() {
 				  " unequal) " + mine.error);
 	}
 
+	std::cout << "A segment read a window at a time (spec 088 task 7), the windows 8 bytes" << std::endl;
+	{
+		// Each read of a segment's words a window of its own: every leaf's and every ARCHIVE frame's edge crossed by
+		// one.
+		SetSegmentWindowForTests(8);
+		for (const auto &twin : twins) {
+			const Read mine = ReadScan(con, twin.first);
+			Rows heap;
+			const std::string heap_error = ErrorOf([&]() { heap = ReadHeap(con, twin.second); });
+			const std::string difference = Difference(mine.rows, heap);
+			Check(mine.error.empty() && heap_error.empty() && difference.empty() && !heap.empty(),
+				  twin.first + " through 8-byte windows: its " + std::to_string(mine.rows.size()) + " rows equal " +
+					  twin.second + "'s " + mine.error + heap_error + difference);
+		}
+		const Read windowed = ReadScan(con, "cs_arch");
+		SetSegmentWindowForTests(0);
+		const Read whole = ReadScan(con, "cs_arch");
+		Check(windowed.error.empty() && whole.error.empty() && windowed.rows.size() == 2500 &&
+				  Difference(windowed.rows, whole.rows).empty(),
+			  "cs_arch (COLUMNSTORE_ARCHIVE) through 8-byte windows: the rows read with the reader's own " +
+				  windowed.error + whole.error);
+	}
+
+	std::cout << "A primary dictionary shared by the readers (spec 088 task 7, D4)" << std::endl;
+	{
+		// Every rowgroup of a CCI whose string column has a primary, read with the readers' primaries shared (all alive
+		// at once) and each its own: the same values, the shared primaries decoded once each.
+		const CatalogTable *t = nullptr;
+		for (const auto &table : model.tables) {
+			t = table.name == "cs_str" ? &table : t;
+		}
+		const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, "cs_str");
+		std::vector<int32_t> every;
+		for (const auto &c : t->columns) {
+			every.push_back(c.column_id);
+		}
+		auto values = [](RowgroupReader &reader) {
+			std::vector<std::string> out;
+			DataChunk chunk;
+			chunk.Initialize(Allocator::DefaultAllocator(), reader.Types());
+			while (reader.Next(chunk)) {
+				for (idx_t r = 0; r < chunk.size(); r++) {
+					std::string row;
+					for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+						row += chunk.GetValue(c, r).ToString() + "|";
+					}
+					out.push_back(row);
+				}
+			}
+			return out;
+		};
+		PrimaryDictionaries shared;
+		std::vector<std::unique_ptr<RowgroupReader>> alive;
+		size_t rowgroups = 0, primaries = 0, unequal = 0;
+		std::set<std::pair<uint64_t, int32_t>> columns;
+		for (const auto &p : index.partitions) {
+			auto bitmap = std::make_shared<const DeleteBitmap>(
+				DeleteBitmap::Read(store, bootstrap, t->object_id, p.delete_bitmap, "cs_str"));
+			for (const auto &g : p.rowgroups) {
+				if (g.State() != RowgroupState::Compressed) {
+					continue;
+				}
+				for (const auto &s : p.segments) {
+					if (s.rowgroup == g.id && s.primary_dictionary >= 0) {
+						columns.insert(std::make_pair(p.columnstore, s.hbcolid));
+					}
+				}
+				// Two readers of it alive at once (as two tasks of a partition's rowgroups are), and one of its own.
+				for (int twice = 0; twice < 2; twice++) {
+					alive.emplace_back(new RowgroupReader(store, bootstrap, *t, p, g, every, TypeForms(), bitmap,
+														  BlobPageFetch(), BlobReadRunner(), LobLeavesAhead(),
+														  &shared));
+				}
+				RowgroupReader own(store, bootstrap, *t, p, g, every, TypeForms(), bitmap);
+				const std::vector<std::string> mine = values(own);
+				unequal += values(*alive[alive.size() - 2]) == mine && values(*alive.back()) == mine ? 0 : 1;
+				rowgroups++;
+			}
+		}
+		primaries = columns.size();
+		Check(rowgroups > 0 && primaries > 0 && unequal == 0 && shared.builds.load() == primaries,
+			  "cs_str: " + std::to_string(rowgroups) +
+				  " rowgroup(s) read alike by two readers sharing and one alone, " + std::to_string(primaries) +
+				  " primaries decoded " + std::to_string(shared.builds.load()) + " times while held");
+		alive.clear();
+		const auto &p = index.partitions[0];
+		auto bitmap = std::make_shared<const DeleteBitmap>(
+			DeleteBitmap::Read(store, bootstrap, t->object_id, p.delete_bitmap, "cs_str"));
+		for (const auto &g : p.rowgroups) {
+			if (g.State() == RowgroupState::Compressed) {
+				RowgroupReader again(store, bootstrap, *t, p, g, every, TypeForms(), bitmap, BlobPageFetch(),
+									 BlobReadRunner(), LobLeavesAhead(), &shared);
+				break;
+			}
+		}
+		Check(shared.builds.load() > primaries, "no reader holding them: a primary decoded again when next needed");
+	}
+
 	std::cout << "RowgroupReader: projection (D4) and the delete bitmap" << std::endl;
 	{
 		// cs_basic's COMPRESSED rowgroup 1: read with every column, with id alone, and with none (count(*)).
@@ -383,7 +481,7 @@ int main() {
 				for (int32_t id : ids) {
 					hbcolids.push_back(hb.at(id));
 				}
-				out.stored = RowgroupReader::StoredBytes(p, *g, hbcolids);
+				out.stored = RowgroupReader::OpenBytes(p, *g, hbcolids);
 				DataChunk chunk;
 				chunk.Initialize(Allocator::DefaultAllocator(), reader.Types());
 				int64_t last = -1;
@@ -416,8 +514,10 @@ int main() {
 			  "rowgroup 1: 2969 rows returned and 31 deleted with 13, 1 and no columns, each tuple once, ascending (" +
 				  std::to_string(all.returned) + " / " + std::to_string(all.deleted) + ") " + all.error + one.error +
 				  none.error);
-		Check(one.blobs == 1 && none.blobs == 0 && all.blobs > 13 && one.held >= one.stored && all.held >= all.stored &&
-				  all.stored > one.stored && none.held == 0,
+		// Spec 088 task 7: a segment is read a window at a time, so what a reader holds is its heads, maps and windows
+		// and its dictionaries decoded; what its open reserves (OpenBytes) grows with the columns read.
+		Check(one.blobs == 1 && none.blobs == 0 && all.blobs > 13 && one.held > 0 && all.held > one.held &&
+				  all.stored > one.stored && one.stored > 0 && none.held == 0 && none.stored == 0,
 			  "projection reads only its columns' blobs: " + std::to_string(all.blobs) +
 				  " for every column (segments "
 				  "and dictionaries), " +
@@ -478,7 +578,9 @@ int main() {
 				}
 			});
 		};
-		// The reader's own fetch, counted: what the jobs read is what the columns decode, nothing read again.
+		// The reader's own fetch, counted: the jobs map the segments, read their heads and read the dictionaries; the
+		// reader's fetch then reads the segments' words and pages a window at a time (spec 088 task 7), fewer pages
+		// than one after another.
 		std::atomic<int> own_pages{0};
 		const BlobPageFetch counted = [&plain, &own_pages](const PagePointer &at, Page &out, const std::string &name) {
 			own_pages++;
@@ -491,10 +593,10 @@ int main() {
 		const std::string side_error = read(counted, threads_with(plain, ran_side), side);
 		const int side_pages = own_pages.exchange(0);
 		Check(serial_error.empty() && side_error.empty() && !serial.empty() && side == serial && ran_side.load() > 1 &&
-				  serial_pages > 0 && side_pages == 0,
+				  serial_pages > 0 && side_pages < serial_pages,
 			  "side by side on " + std::to_string(ran_side.load()) + " threads: the rows read one after another, " +
-				  std::to_string(serial_pages) + " pages through the reader's own fetch then, none now " +
-				  serial_error + side_error);
+				  std::to_string(serial_pages) + " pages through the reader's own fetch then, " +
+				  std::to_string(side_pages) + " now " + serial_error + side_error);
 		// Every read fails side by side: each blob read again one after another, the rows the same.
 		const std::string failing_error = read(nullptr, threads_with(no_pages, ran_failing), failing);
 		Check(failing_error.empty() && failing == serial && ran_failing.load() > 1,

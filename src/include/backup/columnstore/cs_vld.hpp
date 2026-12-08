@@ -53,7 +53,8 @@ static constexpr uint32_t VLD_LOB_TYPE = 7;
 //! The most a VLD page holds uncompressed (E5: up to 64 KB), so its u16 of size - 1 bounds it.
 static constexpr uint32_t VLD_PAGE_MAX = 65536;
 
-//! Where a VLD segment's pages come from: page `p`'s `size` stored bytes, at a pointer valid until the next call.
+//! Where a VLD segment's pages come from: `size` stored bytes of page `p` from `offset` (the page's whole, or its
+//! header alone while the head is parsed), at a pointer valid until the next call.
 class VldPageSource {
 public:
 	virtual ~VldPageSource() = default;

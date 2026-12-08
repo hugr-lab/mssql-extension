@@ -46,6 +46,98 @@ std::string ReadUnwrapped(const BlobPageFetch &fetch, uint64_t lob_unit, const s
 //! payload budget (a code-page value counts twice there, a UTF-16 one carries its delimiter), one row at least.
 constexpr uint64_t CHUNK_VALUE_BYTES = codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES / 2;
 
+//! Spec 088 task 7 (C of #705's review): a segment's blob, its bytes read where they are wanted -- stored, or its
+//! content unwrapped when its version says it is wrapped --, its first window of leaves read ahead.
+std::unique_ptr<BlobBytes> OpenSegmentBlob(const BlobPageFetch &fetch, uint64_t lob_unit, const Segment &s,
+										   const std::string &what, const LobLeavesAhead &ahead) {
+	std::unique_ptr<BlobBytes> blob = OpenStoredBlob(fetch, lob_unit, s.data_ptr, s.on_disk_size, what, &ahead);
+	if (s.version & BLOB_WRAPPED) {
+		blob = OpenUnwrapped(std::move(blob), uint64_t(1) << 31, what);
+	}
+	blob->Prefetch();
+	return blob;
+}
+
+//! A segment's head (encodings 1-4: SegmentReader::HeadBytes; 5: VldReader::HeadBytes), read as far as its header
+//! says it reaches; where that is past the segment, what was read -- the reader's parse says what is wrong (the review:
+//! not the segment read whole for it).
+std::vector<uint8_t> ReadHead(BlobBytes &blob, bool vld) {
+	const uint64_t n = blob.Size();
+	std::vector<uint8_t> head(static_cast<size_t>(std::min<uint64_t>(n, 64)));
+	blob.Read(0, head.size(), head.data());
+	auto read_to = [&](uint64_t need) {
+		if (need > head.size() && need <= n) {
+			const size_t from = head.size();
+			head.resize(static_cast<size_t>(need));
+			blob.Read(from, head.size() - from, head.data() + from);
+		}
+		return need <= head.size();
+	};
+	if (!vld) {
+		read_to(SegmentReader::HeadBytes(head.data(), head.size()));
+		return head;
+	}
+	// Encoding 5: its bookmarks (B, +20) and RLE entries (R, +28) say where its VLD header is (34 + 8(B + R)), which
+	// says how many page sizes follow it.
+	if (head.size() < 32) {
+		return head;
+	}
+	auto u32 = [&](size_t at) {
+		return static_cast<uint64_t>(head[at]) | static_cast<uint64_t>(head[at + 1]) << 8 |
+			   static_cast<uint64_t>(head[at + 2]) << 16 | static_cast<uint64_t>(head[at + 3]) << 24;
+	};
+	if (!read_to(34 + 8 * (u32(20) + u32(28)) + 24)) {
+		return head;
+	}
+	read_to(VldReader::HeadBytes(head.data(), head.size()));
+	return head;
+}
+
+std::atomic<uint64_t> window_for_tests{0};
+
+//! A segment's bit-pack words (encodings 1-4) through its blob, from the head's end: Window() bytes read at a time, so
+//! each extent of a blob is read once however many columns read theirs in turn (the task's extents are few).
+class BlobWords : public WordSource {
+public:
+	static uint64_t Window() {
+		const uint64_t test = window_for_tests.load(std::memory_order_relaxed);
+		return test ? test : uint64_t(128) << 10;
+	}
+	BlobWords(BlobBytes &blob, uint64_t at) : blob_(blob), at_(at) {}
+	const uint8_t *Words(uint64_t first, uint64_t count) override {
+		const uint64_t from = at_ + 8 * first, bytes = 8 * count;
+		if (from < start_ || from + bytes > start_ + buffer_.size()) {
+			const uint64_t rest = blob_.Size() > from ? blob_.Size() - from : 0;
+			buffer_.resize(static_cast<size_t>(std::max<uint64_t>(bytes, std::min<uint64_t>(Window(), rest))));
+			blob_.Read(from, buffer_.size(), buffer_.data());
+			start_ = from;
+		}
+		return buffer_.data() + (from - start_);
+	}
+
+private:
+	BlobBytes &blob_;
+	uint64_t at_;
+	uint64_t start_ = 0;
+	std::vector<uint8_t> buffer_;
+};
+
+//! An encoding-5 segment's pages through its blob, each read when the reader wants it.
+class BlobPages : public VldPageSource {
+public:
+	explicit BlobPages(BlobBytes &blob) : blob_(blob) {}
+	const uint8_t *Page(uint32_t p, uint64_t offset, uint32_t size) override {
+		(void)p;
+		buffer_.resize(size);
+		blob_.Read(offset, size, buffer_.data());
+		return buffer_.data();
+	}
+
+private:
+	BlobBytes &blob_;
+	std::vector<uint8_t> buffer_;
+};
+
 }  // namespace
 
 DeleteBitmap DeleteBitmap::Read(const PageStore &store, const BootstrapTables &tables, int32_t object_id,
@@ -110,7 +202,16 @@ struct RowgroupReader::Column {
 	bool max_column = false;  // a (max) / json column: encoding 5's values carry a prefix (MaxEntry)
 	std::string name;
 	std::string what;
-	std::string segment;
+	//! Spec 088 task 7: the segment read a window at a time through its blob (`words` for encodings 1-4, `pages` for
+	//! 5), not held whole; `reader_bytes` what its reader keeps of the head (the RLE runs; VLD's decoded pages).
+	std::unique_ptr<BlobBytes> blob;
+	std::unique_ptr<WordSource> words;
+	std::unique_ptr<VldPageSource> pages;
+	uint64_t reader_bytes = 0;
+	//! Spec 088 task 7 (D4): the statement's shared primary dictionary, when it has one; `shared_column` its decoded
+	//! column where the segment has no secondary (sliced as it is), else `dictionary` combines the two.
+	std::shared_ptr<const SharedPrimary> primary;
+	const DictionaryColumn *shared_column = nullptr;
 	std::unique_ptr<SegmentReader> reader;
 	std::unique_ptr<ValueDictionary> value_primary, value_secondary;
 	std::unique_ptr<StringDictionary> string_primary, string_secondary;
@@ -124,7 +225,45 @@ struct RowgroupReader::Column {
 	std::vector<uint32_t> sizes;
 	std::unique_ptr<bool[]> nulls;
 	std::vector<MaxEntry> entries;
+	//! The dictionary column a chunk slices.
+	const DictionaryColumn *Dict() const {
+		return dictionary ? dictionary.get() : shared_column;
+	}
 };
+
+std::shared_ptr<PrimaryDictionaries::Slot> PrimaryDictionaries::SlotOf(uint64_t rowset, int32_t hbcolid, int32_t id,
+																	   bool strings) {
+	std::lock_guard<std::mutex> guard(lock_);
+	auto &slot = slots_[std::make_tuple(rowset, hbcolid, id, strings)];
+	if (!slot) {
+		slot = std::make_shared<Slot>();
+	}
+	return slot;
+}
+
+std::shared_ptr<const SharedPrimary> PrimaryDictionaries::Get(
+	uint64_t rowset, int32_t hbcolid, int32_t id, bool strings,
+	const std::function<std::shared_ptr<SharedPrimary>()> &build) {
+	const std::shared_ptr<Slot> slot = SlotOf(rowset, hbcolid, id, strings);
+	std::lock_guard<std::mutex> guard(slot->lock);
+	std::shared_ptr<const SharedPrimary> held = slot->value.lock();
+	if (!held) {
+		held = build();
+		slot->value = held;
+		builds++;
+	}
+	return held;
+}
+
+bool PrimaryDictionaries::Holds(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings) {
+	const std::shared_ptr<Slot> slot = SlotOf(rowset, hbcolid, id, strings);
+	std::unique_lock<std::mutex> guard(slot->lock, std::try_to_lock);
+	return !guard.owns_lock() || !slot->value.expired();  // being built: held once it is
+}
+
+void SetSegmentWindowForTests(uint64_t bytes) {
+	window_for_tests.store(bytes, std::memory_order_relaxed);
+}
 
 std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t object_id, uint64_t columnstore) {
 	std::map<int32_t, int32_t> out;
@@ -134,25 +273,48 @@ std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t objec
 	return out;
 }
 
-uint64_t RowgroupReader::StoredBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
-									 const std::vector<int32_t> &hbcolids, size_t *blobs) {
-	uint64_t bytes = 0;
+uint64_t RowgroupReader::OpenBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
+								   const std::vector<int32_t> &hbcolids, size_t *blobs, uint64_t *dictionaries) {
+	uint64_t bytes = 0, stored = 0;
 	size_t count = 0;
 	for (int32_t h : hbcolids) {
 		const Segment *s = partition.FindSegment(rowgroup.id, h);
 		if (!s) {
 			continue;
 		}
-		bytes += static_cast<uint64_t>(std::max<int64_t>(s->on_disk_size, 0));
+		bytes += std::min<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(s->on_disk_size, 0)), OPEN_SEGMENT_BYTES);
 		count++;
 		for (int32_t id : {s->primary_dictionary, s->secondary_dictionary}) {
 			const Dictionary *d = id >= 0 ? partition.FindDictionary(h, id) : nullptr;
-			bytes += d ? static_cast<uint64_t>(std::max<int64_t>(d->on_disk_size, 0)) : 0;
-			count += d ? 1 : 0;
+			if (d) {
+				// Read whole, then decoded: its bytes, and a slot an entry (DictionaryColumn's 16-byte values).
+				const uint64_t size = static_cast<uint64_t>(std::max<int64_t>(d->on_disk_size, 0));
+				bytes += size + 16 * static_cast<uint64_t>(std::max<int64_t>(d->entry_count, 0));
+				stored += size;
+				count++;
+			}
 		}
 	}
 	if (blobs) {
 		*blobs = count;
+	}
+	if (dictionaries) {
+		*dictionaries = stored;
+	}
+	return bytes;
+}
+
+uint64_t RowgroupReader::HeldBytes() const {
+	uint64_t bytes = held_bytes_;
+	for (const auto &k : columns_) {
+		if (!k->blob) {
+			continue;
+		}
+		// Its blob's map, page and frames, its reader's runs or pages, and its window of words or its page read.
+		const uint64_t size = k->blob->Size();
+		bytes += k->reader_bytes + k->blob->HeldBytes();
+		bytes += k->words ? std::min<uint64_t>(std::max<uint64_t>(BlobWords::Window(), 16 << 10), size) : 0;
+		bytes += k->pages ? std::min<uint64_t>(VLD_PAGE_MAX, size) : 0;
 	}
 	return bytes;
 }
@@ -160,9 +322,10 @@ uint64_t RowgroupReader::StoredBytes(const ColumnstorePartition &partition, cons
 RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 							   const ColumnstorePartition &p, const Rowgroup &g, std::vector<int32_t> column_ids,
 							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap, BlobPageFetch fetch,
-							   BlobReadRunner run, LobLeavesAhead ahead)
+							   BlobReadRunner run, LobLeavesAhead ahead, PrimaryDictionaries *primaries)
 	: store_(store),
 	  fetch_(fetch ? std::move(fetch) : StorePageFetch(store)),
+	  primaries_(primaries),
 	  ahead_(std::move(ahead)),
 	  table_(table),
 	  column_ids_(std::move(column_ids)),
@@ -189,17 +352,20 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 								", past its " + std::to_string(rows_) + " rows (ignored)");
 	}
 	const std::map<int32_t, int32_t> hbcolid = HbColIds(tables, table_.object_id, p.columnstore);
-	// Spec 088 task 7b: the projected columns' blobs -- each segment and its dictionaries -- read side by side first
-	// (`run`), each read whole as it would be one after another; decoded below, in column order, from what was read.
-	// A blob whose read failed is read again below, where its error is raised as it is (a pending page, a changed
-	// file: the scan's policy). Measured: a rowgroup's 5 columns read one after another were its task's time over a
-	// lab link of 20-100 ms.
+	// Spec 088 task 7b: the projected columns' blobs opened side by side first (`run`) -- each segment's tree mapped,
+	// its head read and its first window of leaves read ahead (task 7: then read a window at a time, not held whole),
+	// each dictionary read whole --, decoded below, in column order. A blob whose read failed is read again below,
+	// where its error is raised as it is (a pending page, a changed file: the scan's policy). Measured: a rowgroup's 5
+	// columns read one after another were its task's time over a lab link of 20-100 ms.
 	struct Prefetched {
+		const Segment *segment = nullptr;  // a segment's, else a dictionary's
 		std::string data_ptr;
 		int64_t size = 0;
 		uint32_t version = 0;
 		std::string what;
-		std::string bytes;
+		std::unique_ptr<BlobBytes> blob;  // a segment's, and its head
+		std::vector<uint8_t> head;
+		std::string bytes;	// a dictionary's
 		bool done = false;
 	};
 	std::vector<Prefetched> prefetched;
@@ -215,12 +381,23 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 				continue;
 			}
 			const std::string what = where + " column " + col->name;
-			prefetched.push_back(Prefetched{s->data_ptr, s->on_disk_size, s->version, what});
+			Prefetched segment;
+			segment.segment = s;
+			segment.what = what;
+			prefetched.push_back(std::move(segment));
 			for (int32_t id : {s->primary_dictionary, s->secondary_dictionary}) {
 				const Dictionary *d = id >= 0 ? p.FindDictionary(s->hbcolid, id) : nullptr;
+				if (d && id == s->primary_dictionary && primaries_ &&
+					primaries_->Holds(p.columnstore, s->hbcolid, id, s->encoding == 3)) {
+					continue;  // a primary the statement's readers hold: not read again
+				}
 				if (d) {
-					prefetched.push_back(Prefetched{d->data_ptr, d->on_disk_size, d->version,
-													what + " dictionary " + std::to_string(id)});
+					Prefetched dictionary;
+					dictionary.data_ptr = d->data_ptr;
+					dictionary.size = d->on_disk_size;
+					dictionary.version = d->version;
+					dictionary.what = what + " dictionary " + std::to_string(id);
+					prefetched.push_back(std::move(dictionary));
 				}
 			}
 		}
@@ -232,11 +409,19 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 				Prefetched *want = &w;
 				jobs.push_back([want, lob_unit, ahead](const BlobPageFetch &job_fetch) {
 					try {
-						want->bytes = ReadUnwrapped(job_fetch, lob_unit, want->data_ptr, want->size, want->version,
-													want->what, *ahead);
+						if (want->segment) {
+							want->blob = OpenSegmentBlob(job_fetch, lob_unit, *want->segment, want->what, *ahead);
+							want->head = ReadHead(*want->blob, want->segment->encoding == 5);
+						} else {
+							want->bytes = ReadUnwrapped(job_fetch, lob_unit, want->data_ptr, want->size, want->version,
+														want->what, *ahead);
+						}
 						want->done = true;
 					} catch (std::exception &) {
-						want->bytes.clear();  // read again below, its error raised there as it is
+						// Opened again below, its error raised there as it is.
+						want->blob.reset();
+						want->head.clear();
+						want->bytes.clear();
 					}
 				});
 			}
@@ -245,15 +430,30 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 			prefetched.clear();	 // one blob: nothing to read side by side
 		}
 	}
-	// A blob read side by side (moved out: each is taken once), else read now.
+	// A dictionary read side by side (moved out: each is taken once), else read now.
 	auto read_blob = [&](const std::string &data_ptr, int64_t size, uint32_t version, const std::string &what) {
 		for (auto &w : prefetched) {
-			if (w.done && w.data_ptr == data_ptr) {
+			if (w.done && !w.segment && w.data_ptr == data_ptr) {
 				w.done = false;
 				return std::move(w.bytes);
 			}
 		}
 		return ReadUnwrapped(fetch_, p.lob_unit, data_ptr, size, version, what, ahead_);
+	};
+	// A segment opened side by side (its pages read through the reader's fetch from here, on this thread), else now.
+	auto open_segment = [&](const Segment &segment, const std::string &what,
+							std::vector<uint8_t> &head) -> std::unique_ptr<BlobBytes> {
+		for (auto &w : prefetched) {
+			if (w.done && w.segment == &segment) {
+				w.done = false;
+				w.blob->Use(fetch_);
+				head = std::move(w.head);
+				return std::move(w.blob);
+			}
+		}
+		std::unique_ptr<BlobBytes> blob = OpenSegmentBlob(fetch_, p.lob_unit, segment, what, ahead_);
+		head = ReadHead(*blob, segment.encoding == 5);
+		return blob;
 	};
 	std::vector<int32_t> staged_ids;
 	for (size_t i = 0; i < column_ids_.size(); i++) {
@@ -277,10 +477,16 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 			k.max_column = col->max_length == -1 || IsJsonColumn(*col);
 			const RecordForm form = RecordForm::Of(col->system_type_id, col->precision, col->scale);
 			try {
-				k.segment = read_blob(s->data_ptr, s->on_disk_size, s->version, k.what);
+				std::vector<uint8_t> head;
+				k.blob = open_segment(*s, k.what, head);
 				blobs_read++;
-				held_bytes_ += k.segment.size();
-				const uint8_t *bytes = reinterpret_cast<const uint8_t *>(k.segment.data());
+				// Its reader over the head, its words or pages read through the blob a window at a time.
+				auto segment_reader = [&](bool wide) {
+					k.words.reset(new BlobWords(*k.blob, SegmentReader::HeadBytes(head.data(), head.size())));
+					k.reader.reset(
+						new SegmentReader(head.data(), head.size(), k.blob->Size(), wide, rows_, *k.words, k.what));
+					k.reader_bytes = k.reader->Runs().capacity() * sizeof(SegmentRun);
+				};
 				auto dictionary_blob = [&](int32_t id, std::string &blob) -> const Dictionary * {
 					const Dictionary *d = id >= 0 ? p.FindDictionary(s->hbcolid, id) : nullptr;
 					if (d) {
@@ -309,38 +515,101 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 					}
 					return d ? d->last_id : 0;
 				};
+				// Spec 088 task 7 (D4): the primary the statement's readers share, read and decoded by the first that
+				// needs it (each reader holding it counts its bytes); the secondary this rowgroup's own.
+				const Dictionary *primary_d =
+					s->primary_dictionary >= 0 ? p.FindDictionary(s->hbcolid, s->primary_dictionary) : nullptr;
+				auto shared_primary = [&](bool strings) -> bool {
+					if (!primaries_ || !primary_d) {
+						return false;
+					}
+					k.primary = primaries_->Get(p.columnstore, s->hbcolid, s->primary_dictionary, strings, [&]() {
+						auto shared = std::make_shared<SharedPrimary>();
+						const std::string blob =
+							read_blob(primary_d->data_ptr, primary_d->on_disk_size, primary_d->version,
+									  k.what + " dictionary " + std::to_string(s->primary_dictionary));
+						blobs_read++;
+						const auto *bytes = reinterpret_cast<const uint8_t *>(blob.data());
+						shared->last_id = primary_d->last_id;
+						if (strings) {
+							shared->strings.reset(new StringDictionary(bytes, blob.size(), uint64_t(1) << 31, k.what));
+							StringEntries alone(shared->strings.get(), nullptr, k.max_column, &store_, p.lob_unit,
+												k.what);
+							shared->column.reset(new DictionaryColumn(table_, col->column_id, forms, alone, true));
+						} else {
+							shared->values.reset(new ValueDictionary(bytes, blob.size(), k.what));
+							SegmentValues alone(*s, form, shared->values.get(), shared->last_id, nullptr, k.what);
+							shared->column.reset(new DictionaryColumn(table_, col->column_id, forms, alone));
+						}
+						shared->bytes = blob.size() + shared->column->DecodedBytes();
+						return shared;
+					});
+					held_bytes_ += k.primary->bytes;
+					return true;
+				};
 				switch (s->encoding) {
 				case 1:
 				case 4:
-					k.reader.reset(new SegmentReader(bytes, k.segment.size(), s->encoding == 4, rows_, k.what));
+					segment_reader(s->encoding == 4);
 					k.values.reset(new SegmentValues(*s, form, nullptr, 0, nullptr, k.what));
 					k.kind = Column::Kind::Staged;
 					break;
 				case 2: {
-					k.reader.reset(new SegmentReader(bytes, k.segment.size(), false, rows_, k.what));
-					const int64_t last = value_dictionary(s->primary_dictionary, k.value_primary);
+					segment_reader(false);
+					const ValueDictionary *primary = nullptr;
+					int64_t last = 0;
+					if (shared_primary(false)) {
+						primary = k.primary->values.get();
+						last = k.primary->last_id;
+					} else {
+						last = value_dictionary(s->primary_dictionary, k.value_primary);
+						primary = k.value_primary.get();
+					}
 					value_dictionary(s->secondary_dictionary, k.value_secondary);
-					k.values.reset(
-						new SegmentValues(*s, form, k.value_primary.get(), last, k.value_secondary.get(), k.what));
-					k.dictionary.reset(new DictionaryColumn(table_, col->column_id, forms, *k.values));
-					held_bytes_ += k.dictionary->DecodedBytes();
+					k.values.reset(new SegmentValues(*s, form, primary, last, k.value_secondary.get(), k.what));
+					if (k.primary && !k.value_secondary) {
+						k.shared_column = k.primary->column.get();
+					} else {
+						k.dictionary.reset(k.primary ? new DictionaryColumn(*k.primary->column, table_, col->column_id,
+																			forms, *k.values)
+													 : new DictionaryColumn(table_, col->column_id, forms, *k.values));
+						held_bytes_ += k.dictionary->DecodedBytes();
+					}
 					k.kind = Column::Kind::Dictionary;
 					break;
 				}
 				case 3: {
-					k.reader.reset(new SegmentReader(bytes, k.segment.size(), false, rows_, k.what));
-					const int64_t last = string_dictionary(s->primary_dictionary, k.string_primary);
+					segment_reader(false);
+					const StringDictionary *primary = nullptr;
+					int64_t last = 0;
+					if (shared_primary(true)) {
+						primary = k.primary->strings.get();
+						last = k.primary->last_id;
+					} else {
+						last = string_dictionary(s->primary_dictionary, k.string_primary);
+						primary = k.string_primary.get();
+					}
 					string_dictionary(s->secondary_dictionary, k.string_secondary);
-					k.slots.reset(new StringSlots(*s, k.string_primary.get(), last, k.string_secondary.get(), k.what));
-					StringEntries entries(k.string_primary.get(), k.string_secondary.get(), k.max_column, &store_,
-										  p.lob_unit, k.what);
-					k.dictionary.reset(new DictionaryColumn(table_, col->column_id, forms, entries, true));
-					held_bytes_ += k.dictionary->DecodedBytes();
+					k.slots.reset(new StringSlots(*s, primary, last, k.string_secondary.get(), k.what));
+					if (k.primary && !k.string_secondary) {
+						k.shared_column = k.primary->column.get();
+					} else {
+						StringEntries entries(primary, k.string_secondary.get(), k.max_column, &store_, p.lob_unit,
+											  k.what);
+						k.dictionary.reset(
+							k.primary
+								? new DictionaryColumn(*k.primary->column, table_, col->column_id, forms, entries, true)
+								: new DictionaryColumn(table_, col->column_id, forms, entries, true));
+						held_bytes_ += k.dictionary->DecodedBytes();
+					}
 					k.kind = Column::Kind::Strings;
 					break;
 				}
 				case 5:
-					k.vld.reset(new VldReader(bytes, k.segment.size(), rows_, form, k.what));
+					k.pages.reset(new BlobPages(*k.blob));
+					k.vld.reset(new VldReader(head.data(), head.size(), k.blob->Size(), rows_, *k.pages, form, k.what));
+					// It keeps the head's arrays and at most four decoded pages (cs_vld).
+					k.reader_bytes = head.size() + 4 * static_cast<uint64_t>(VLD_PAGE_MAX);
 					k.data.resize(STANDARD_VECTOR_SIZE);
 					k.sizes.resize(STANDARD_VECTOR_SIZE);
 					k.nulls.reset(new bool[STANDARD_VECTOR_SIZE]);
@@ -348,6 +617,7 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 					break;
 				default:
 					Note(k.name, k.what + ": encoding " + std::to_string(s->encoding) + ", read as NULL");
+					k.blob.reset();	 // not read: not held
 					break;
 				}
 			} catch (PendingPageError &) {
@@ -392,8 +662,8 @@ std::vector<RecordStager::TypeNote> RowgroupReader::TypeNotes() const {
 		notes = stager_->TypeNotes();
 	}
 	for (const auto &k : columns_) {
-		if (k->dictionary) {
-			const auto &more = k->dictionary->TypeNotes();
+		if (k->Dict()) {
+			const auto &more = k->Dict()->TypeNotes();
 			notes.insert(notes.end(), more.begin(), more.end());
 		}
 	}
@@ -401,9 +671,16 @@ std::vector<RecordStager::TypeNote> RowgroupReader::TypeNotes() const {
 }
 
 void RowgroupReader::Fail(Column &k, const std::string &why) {
-	// From here on column k is NULL in this rowgroup (D5): its rows before stay as read.
+	// From here on column k is NULL in this rowgroup (D5): its rows before stay as read. Its stream goes with it, so
+	// what the reader holds (HeldBytes) no longer counts it.
 	Note(k.name, why + " -- " + k.what + " read as NULL from row " + std::to_string(position_));
 	k.kind = Column::Kind::Null;
+	k.reader.reset();
+	k.vld.reset();
+	k.words.reset();
+	k.pages.reset();
+	k.blob.reset();
+	k.reader_bytes = 0;
 }
 
 void RowgroupReader::ReadWindow() {
@@ -548,12 +825,12 @@ bool RowgroupReader::Next(DataChunk &out) {
 				}
 				case Column::Kind::Dictionary:
 					k.reader->Next(ids.data(), n);
-					k.dictionary->Slice(*k.values, ids.data(), n, out.data[i]);
+					k.Dict()->Slice(*k.values, ids.data(), n, out.data[i]);
 					break;
 				case Column::Kind::Strings:
 					k.reader->Next(ids.data(), n);
 					k.slots->Slots(ids.data(), n, slots.data());
-					k.dictionary->Slice(slots.data(), n, out.data[i]);
+					k.Dict()->Slice(slots.data(), n, out.data[i]);
 					break;
 				case Column::Kind::Null:
 					break;

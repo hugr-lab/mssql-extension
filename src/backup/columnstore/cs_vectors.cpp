@@ -1,10 +1,13 @@
 #include "backup/columnstore/cs_vectors.hpp"
 
+#include <cstring>
+
 #include "backup/columnstore/cs_container.hpp"
 #include "codec/staging/column_staging.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 
 namespace duckdb {
@@ -84,14 +87,48 @@ DictionaryColumn::DictionaryColumn(const CatalogTable &table, int32_t column_id,
 	Decode(table, column_id, forms, entries, false);
 }
 
+DictionaryColumn::DictionaryColumn(const DictionaryColumn &primary, const CatalogTable &table, int32_t column_id,
+								   const TypeForms &forms, DictionaryEntries &entries, bool empty_slot) {
+	Decode(table, column_id, forms, entries, empty_slot, &primary);
+}
+
+DictionaryColumn::DictionaryColumn(const DictionaryColumn &primary, const CatalogTable &table, int32_t column_id,
+								   const TypeForms &forms, const SegmentValues &values) {
+	ValueEntries entries(values);
+	Decode(table, column_id, forms, entries, false, &primary);
+}
+
 void DictionaryColumn::Decode(const CatalogTable &table, int32_t column_id, const TypeForms &forms,
-							  DictionaryEntries &entries, bool empty_slot) {
+							  DictionaryEntries &entries, bool empty_slot, const DictionaryColumn *primary) {
 	RecordStager stager(table, std::vector<int32_t>{column_id}, forms);
 	const LogicalType type = stager.Types()[0];
 	size_ = entries.Size();
 	null_slot_ = size_ + (empty_slot ? 1 : 0);
 	entry_ = DictionaryVector::CreateReusableDictionary(type, null_slot_ + 1);
 	Vector &dictionary = entry_->data;
+	// Spec 088 task 7 (D4): a shared primary's entries come first, as decoded for it: a flat value's slots copied (a
+	// string's bytes left in the primary's heap, which this vector references), a nested one copied whole.
+	const idx_t from = primary ? MinValue<idx_t>(primary->Size(), size_) : 0;
+	if (from > 0) {
+		const Vector &shared = primary->entry_->data;
+		const PhysicalType physical = type.InternalType();
+		if (physical == PhysicalType::VARCHAR || TypeIsConstantSize(physical)) {
+			std::memcpy(FlatVector::GetDataMutable(dictionary), FlatVector::GetData(shared),
+						from * GetTypeIdSize(physical));
+			auto &validity = FlatVector::ValidityMutable(dictionary);
+			const auto &valid = FlatVector::Validity(shared);
+			for (idx_t i = 0; i < from; i++) {
+				if (!valid.RowIsValid(i)) {
+					validity.SetInvalid(i);
+				}
+			}
+			if (physical == PhysicalType::VARCHAR) {
+				StringVector::AddHeapReference(dictionary, shared);
+			}
+		} else {
+			VectorOperations::Copy(shared, dictionary, from, 0, 0);
+		}
+	}
 	DataChunk piece;
 	piece.Initialize(Allocator::DefaultAllocator(), vector<LogicalType>{type});
 	// A piece's values weigh at most a quarter of the codec's budget (a UTF-16 value counts twice there, its
@@ -108,7 +145,7 @@ void DictionaryColumn::Decode(const CatalogTable &table, int32_t column_id, cons
 	};
 	const uint8_t *data[STANDARD_VECTOR_SIZE];
 	uint32_t sizes[STANDARD_VECTOR_SIZE];
-	for (idx_t at = 0; at < size_;) {
+	for (idx_t at = from; at < size_;) {
 		const idx_t n = entries.Entries(at, MinValue<idx_t>(STANDARD_VECTOR_SIZE, size_ - at), cap, data, sizes);
 		decode(data, sizes, nulls, n, at);
 		at += n;
@@ -125,10 +162,14 @@ void DictionaryColumn::Decode(const CatalogTable &table, int32_t column_id, cons
 	FlatVector::SetSize(dictionary, null_slot_ + 1);
 	FlatVector::SetNull(dictionary, null_slot_, true);
 	notes_ = stager.TypeNotes();
+	if (primary) {
+		// The primary's entries were decoded for it: what its kernel noted is this column's too (the review).
+		notes_.insert(notes_.begin(), primary->notes_.begin(), primary->notes_.end());
+	}
 	bytes_ = (null_slot_ + 1) * GetTypeIdSize(type.InternalType());
 	if (type.InternalType() == PhysicalType::VARCHAR) {
 		const auto *values = FlatVector::GetData<string_t>(dictionary);
-		for (idx_t i = 0; i < null_slot_; i++) {
+		for (idx_t i = from; i < null_slot_; i++) {
 			bytes_ += values[i].IsInlined() ? 0 : values[i].GetSize();
 		}
 	}

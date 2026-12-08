@@ -82,6 +82,15 @@ public:
 					 bool empty_slot);
 	//! Encoding 2 (task 3): `values`' dictionaries, no empty slot.
 	DictionaryColumn(const CatalogTable &table, int32_t column_id, const TypeForms &forms, const SegmentValues &values);
+	//! Spec 088 task 7 (D4): `primary` -- the same column's primary dictionary decoded alone, shared by the rowgroups
+	//! -- then `entries` from primary.Size() on (the segment's secondary): the primary's values not decoded again (a
+	//! string's bytes stay in its vector's heap, referenced; a nested type's copied), the secondary's decoded. Its
+	//! slots as the constructors above give them; DecodedBytes counts its slots and the secondary's bytes, not the
+	//! primary's.
+	DictionaryColumn(const DictionaryColumn &primary, const CatalogTable &table, int32_t column_id,
+					 const TypeForms &forms, DictionaryEntries &entries, bool empty_slot);
+	DictionaryColumn(const DictionaryColumn &primary, const CatalogTable &table, int32_t column_id,
+					 const TypeForms &forms, const SegmentValues &values);
 
 	//! `count` slots as a dictionary vector into `out`, of Type().
 	void Slice(const uint32_t *slots, idx_t count, Vector &out) const;
@@ -112,7 +121,7 @@ public:
 
 private:
 	void Decode(const CatalogTable &table, int32_t column_id, const TypeForms &forms, DictionaryEntries &entries,
-				bool empty_slot);
+				bool empty_slot, const DictionaryColumn *primary = nullptr);
 
 	buffer_ptr<DictionaryEntry> entry_;
 	idx_t size_ = 0;

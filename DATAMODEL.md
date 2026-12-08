@@ -1808,7 +1808,10 @@ flowchart LR
   (text, ntext, image; a MAX type stored out of row): its length is its root's, and its walk reads a large one ahead
   alone.
   A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
-  side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
+  side on DuckDB's ASYNC pool (`BlobReadRunner`); since task 7's follow-up a segment is not held whole -- its tree
+  mapped (`MapLobLeaves`), its head read, its words or VLD pages read through its leaves a window at a time
+  (`OpenStoredBlob`; an ARCHIVE blob's frames decoded as wanted, `OpenUnwrapped`) -- and a primary dictionary is decoded
+  once and shared by the readers that hold it (`PrimaryDictionaries`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side
   (`RunSideBySide`: a DuckDB-free hook, `RunOnAsyncPool` behind it, the calling thread's file bindings bound again on
   each task's thread). The open (spec 097 task 5) reads in rounds: a remote file's head and tail together where its

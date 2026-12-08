@@ -23,7 +23,9 @@
 #include "backup/backup_page.hpp"
 
 #include <functional>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 namespace mssql {
@@ -63,6 +65,41 @@ std::string ReadOffRowEntry(const BlobPageFetch &fetch, uint64_t lob_unit, const
 							const std::string &what, const LobLeavesAhead *ahead = nullptr);
 std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
 							const std::string &what);
+
+//! Spec 088 task 7 (C of #705's review: a rowgroup's reader held its segments whole between the scan's calls): a
+//! blob's bytes read where they are wanted -- a segment's head, then its words or VLD pages a window at a time.
+class BlobBytes {
+public:
+	virtual ~BlobBytes() = default;
+	//! Its bytes (a wrapped blob's: its content, unwrapped).
+	virtual uint64_t Size() const = 0;
+	//! Bytes [offset, offset + size) into `out`; a FormatError naming the blob past Size(), or for what reading them
+	//! meets (a leaf the walk would refuse, a frame that does not decode).
+	virtual void Read(uint64_t offset, size_t size, uint8_t *out) = 0;
+	//! What it holds itself (D17): its map, its page, its frames.
+	virtual uint64_t HeldBytes() const = 0;
+	//! Its pages read through `fetch` from here on (opened on one thread, read on another).
+	virtual void Use(const BlobPageFetch &fetch) = 0;
+	//! Its first window of leaves read ahead now (with `ahead`; a wrapped blob's were read as its frames were indexed).
+	virtual void Prefetch() = 0;
+};
+
+//! The stored bytes of the blob `data_ptr` names (ReadBlob's), read on demand: its tree mapped once (MapLobLeaves: the
+//! walk's checks of every node of links, a level's children read ahead through `ahead`), a leaf read and checked when
+//! its bytes are wanted (ReadLobLeaf), its page kept for the next read; with `ahead`, the leaves read ahead a window
+//! at a time as the reads reach them (as LeavesReadAhead). A tree not exactly `on_disk_size` bytes is a FormatError
+//! naming `what`, as ReadBlob's; a root holding its bytes itself (a SMALL_ROOT, a page at most) is read whole.
+std::unique_ptr<BlobBytes> OpenStoredBlob(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &data_ptr,
+										  int64_t on_disk_size, const std::string &what,
+										  const LobLeavesAhead *ahead = nullptr);
+
+//! The content of the wrapped blob `stored` holds (UnwrapBlob's, read on demand): its frames indexed at the open from
+//! their headers -- each where the one before it ends, its compressed bytes not read --, a frame decoded when its bytes
+//! are wanted, the last two kept. UnwrapBlob's checks: a FormatError naming `what` for a first word other than 0, a
+//! frame cut short or of a size outside 1..65,536, a total past `max_bytes`, or a frame that does not decode to its
+//! size (met when it is read).
+std::unique_ptr<BlobBytes> OpenUnwrapped(std::unique_ptr<BlobBytes> stored, uint64_t max_bytes,
+										 const std::string &what);
 
 }  // namespace columnstore
 }  // namespace backup

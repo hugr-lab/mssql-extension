@@ -23,7 +23,10 @@
 //     prefix and the length its root claims; a walk through LeavesReadAhead hands over the same bytes and nodes, and
 //     each window it reads is a run of the value's leaves, in order; ReadValuesLeavesAhead over the value twice reads
 //     the window its leaves make (nothing for a root pointer). On any input none of them throws but a walk's
-//     FormatError.
+//     FormatError;
+//   - spec 088 task 7: the leaves MapLobLeaves names, each read by ReadLobLeaf, are the assembled walk's bytes in
+//     order (a value whose root holds them itself said to be one), and they are read where the walk reads and are
+//     refused where it refuses (a leaf's `last` decides as the walk's parent's last link does).
 // Every malformed input must end in a FormatError; any sanitizer report, trap, signal, hang or other
 // exception is a real bug. Seeds (fuzz/gen_backup_seeds.cc): an in-row root over an INTERNAL node, a
 // root whose last leaf holds more than claimed (a truncating .WRITE), a row-overflow pointer, root
@@ -216,8 +219,34 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	const std::string twice(reinterpret_cast<const char *>(pointer_bytes), pointer_size);
 	ReadValuesLeavesAhead({twice, twice}, fetch, units, bound, ahead);	// throws nothing
 	g_sink += leaves.size() + few.size() + ahead_walk.bytes.size() + reads.size();
+
+	// Spec 088 task 7: the value read leaf by leaf.
+	std::string by_leaves;
+	bool small = false, by_leaves_ok = true;
+	try {
+		const std::vector<LobLeaf> mapped_leaves =
+			MapLobLeaves(fetch, pointer, units, bound, "the fuzz value", LobLeavesRead(), &small);
+		Page leaf_page;
+		uint64_t at = 0;
+		for (const auto &leaf : mapped_leaves) {
+			Require(leaf.offset == at);
+			const uint8_t *bytes =
+				ReadLobLeaf(fetch, pointer.form == OffRowForm::RowOverflow ? units.row_overflow : units.lob, leaf,
+							"the fuzz value", leaf_page);
+			by_leaves.append(reinterpret_cast<const char *>(bytes), static_cast<size_t>(leaf.length));
+			at += leaf.length;
+		}
+	} catch (FormatError &) {
+		by_leaves_ok = false;
+	}
+	if (!small) {
+		Require(by_leaves_ok == assembled_ok);
+	}
 	if (!assembled_ok) {
 		return 0;
+	}
+	if (!small && !value.is_null) {
+		Require(by_leaves == assembled.bytes);
 	}
 
 	std::vector<PagePointer> data_pages;

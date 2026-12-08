@@ -447,8 +447,8 @@ same `_mssql_rid`; a PAGE page's values are rebuilt from its anchor record and d
 alike on any page, and its changes between two backups (`mssql_backup_table_changes`) are compared by
 value, not by its compressed bytes -- a table rebuilt whole is no change. A table with a clustered columnstore index
 is read too (its compressed rowgroups column by column, its delta stores as rowstore, its delete bitmaps applied;
-`mssql_backup_table_changes` refuses it by name, for now), and `max_memory` does not bound its scan yet: a task holds
-a rowgroup's projected segments and dictionaries while it reads the rowgroup. Refused by name: a column the scan
+`mssql_backup_table_changes` refuses it by name, for now), within `max_memory`: a rowgroup's segments are read a
+window at a time, not held whole, and a dictionary its rowgroups share is decoded once. Refused by name: a column the scan
 cannot read, when it is named (above); a
 value stored off row that cannot fit in half of `max_memory` even with nothing else of the scan
 held, or in DuckDB's memory (named by its row's `_mssql_rid`, its page and slot, and its columns and
