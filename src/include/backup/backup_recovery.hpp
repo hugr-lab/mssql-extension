@@ -13,6 +13,7 @@
 #pragma once
 
 #include "backup/backup_catalog_model.hpp"
+#include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_lsn.hpp"
 #include "backup/backup_page.hpp"
@@ -134,6 +135,8 @@ struct RecoveredState {
 	//! The unit each page FORMAT_PAGE laid out in the tail belongs to at LastLSN (the last one's), any unit's: a page
 	//! a unit's IAM chain as copied lists that the tail gave to another is not that unit's any more.
 	std::unordered_map<uint64_t, uint64_t> owner;
+	//! The LSN of each such page's last FORMAT_PAGE (RecoveredPages::laid_out_at).
+	std::unordered_map<uint64_t, Lsn> laid_out_at;
 	//! The pages whose last FORMAT_PAGE laid them out for no rows -- an index's interior or nonclustered leaf page, an
 	//! IAM page --, by PageKey: a recovered table's scan passes over such a page it has no state of (review of #724).
 	std::unordered_set<uint64_t> rowless;
@@ -160,7 +163,8 @@ struct RecoveredState {
 //! The units of the catalog base tables whose rows say how a table is stored (RecoveryPlan::defining): the DDL
 //! guard's, PlanRecovery's. A catalog unit pass 1 cannot recover is read as copied only when it is one of them.
 std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model);
-//! The plan of restore mode's rows for the backup whose catalog `model` is (pass 2: `model` the final catalog's).
+//! The plan of restore mode's rows for the backup whose catalog `model` is (the final catalog's: each table recovered
+//! alone from it, spec 090 D11).
 RecoveryPlan PlanRecovery(const CatalogModel &model);
 //! Pass 1 of restore mode (spec 090 PR 2, D10): the catalog -- every system base table `model` (the copy's) holds,
 //! keyed as a user table is -- and the IAM pages' bits, so the final catalog can be read over what it recovers.
@@ -174,9 +178,6 @@ void RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &
 //! Undo of one row record of a heap's or a LOB unit's page from its logged images (spec 090 § Rules: physical), as
 //! RecoverTail undoes an open transaction's. A FormatError when it cannot be applied.
 void UndoRowRecord(RecoveredPage &page, const LogRecord &r);
-
-//! The pages of an allocation unit as its IAM chain lists them (for undo's key index); empty when it has none.
-typedef std::function<std::vector<PagePointer>(uint64_t unit)> UnitPageLister;
 
 //! The backup's LSNs its tail is read between (its BackupSetHeader's): FirstLSN, LastLSN, CheckpointLSN.
 struct TailBounds {
@@ -194,8 +195,7 @@ struct TailBounds {
 //! SummarizeLogTail refuses it -- is a FormatError. `grow` is called with the bytes the state holds as it grows (the
 //! caller reserves them, and may throw to end it).
 RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const TailBounds &bounds,
-						   const RecoveryPlan &plan, const UnitPageLister &list_pages,
-						   const std::function<void(uint64_t)> &grow);
+						   const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow);
 
 //! The records of a tail one at a time, false after the last (a LogTailCursor's Next; a test's own).
 typedef std::function<bool(LogRecord &record)> LogRecordSource;
@@ -205,9 +205,46 @@ typedef std::function<bool(LogRecord &record)> LogRecordSource;
 typedef std::function<PageState(uint16_t file, uint32_t page, Page &out, bool whatever_allocated)> PageFetch;
 //! RecoverTail over any source of records and pages: what it runs, and what the unit tests and
 //! fuzz_backup_recovery drive with built records and pages (review of #724: Run, the undo, the guards).
+//! Spec 090 D11 step 1.5b: where a table's recovery keeps what it does not hold on its heap (owner, 2026-12-06/07:
+//! spill, in DuckDB's memory): the records redo needs, each in its page's bucket as the tail gives them, so the pages
+//! are redone one at a time -- each over its copy with its own records, in LSN order -- never every page the tail
+//! changed at once nor at random (a hot table's records touch its pages at random: measured, an LRU of page states
+//! thrashed); and the pages it recovered, rendered. The opened backup's is DuckDB's buffer-managed memory
+//! (RecoverySpill); a test's may be a map.
+class PageSpill {
+public:
+	virtual ~PageSpill() {}
+	//! How many buckets the records are spread over (by page).
+	virtual size_t Buckets() const = 0;
+	//! `size` bytes kept at the end of bucket `bucket`.
+	virtual void Keep(size_t bucket, const uint8_t *bytes, size_t size) = 0;
+	//! Bucket `bucket`'s bytes handed to `chunk` in the order kept, a piece at a time (an entry may run across two) --
+	//! and let go: a bucket is read once, never whole on the heap.
+	virtual void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) = 0;
+	//! A recovered page (PAGE_SIZE, rendered) handed for `key`; and one taken back (its unit failed after it was).
+	virtual void Emit(uint64_t key, const std::vector<uint8_t> &page) = 0;
+	virtual void Retract(uint64_t key) = 0;
+	//! What it holds on the heap at most (its staging), counted with recovery's own.
+	virtual uint64_t HeapBytes() const {
+		return 0;
+	}
+};
+
+//! Spec 090 D11: what recovery takes from a tail's log map when the records come through it (MapRecordCursor) rather
+//! than as the whole tail in log order: the transactions' outcomes (no BEGIN or COMMIT among the records read), each
+//! page's last layout (every unit's), and the tail's wholeness, checked by the map's own pass.
+struct RecoveryContext {
+	const LogMap *map = nullptr;
+	//! The PFS bits pass 1 recovered, by page, whole and after its undo: what a table's recovery -- which reads only
+	//! its own units' PFS records -- takes a page's allocation at LastLSN from first.
+	const std::unordered_map<uint64_t, bool> *allocated = nullptr;
+	//! Step 1.5b: the records redo needs kept there by page and the pages redone one at a time, the recovered pages
+	//! handed there (the state's `pages` then empty). Not for pass 1 (its IAM pages stay on the heap).
+	PageSpill *spill = nullptr;
+};
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
-							  const RecoveryPlan &plan, const UnitPageLister &list_pages,
-							  const std::function<void(uint64_t)> &grow);
+							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+							  const RecoveryContext *context = nullptr);
 
 }  // namespace backup
 }  // namespace mssql

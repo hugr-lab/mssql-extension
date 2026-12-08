@@ -30,7 +30,9 @@ src/
                         # key through duckdb-ext-common's secret_compute, D11-D14),
                         # backup_log_tail (the MQTL tail's blocks and records, PR 5) + backup_fuzzy (D11's
                         # status: FuzzySummary, TableFuzziness) + backup_transactions_function (the log's
-                        # transactions and records), backup_recovery (spec 090 PR 1, restore mode: RecoveredPage --
+                        # transactions and records), backup_recovery (spec 090 PR 1, restore mode; D11 step 1.5b: redo by page through a PageSpill for a table past an
+                        # eighth of memory_limit, backup_page_spill [DuckDB] -- SpilledPages, RecoverySpill -- the buffer
+                        # manager's blocks a table's pages and buckets live in; RecoveredPage --
                         # D8's page model --, RecoverTail -- the tail redone, the transactions open at LastLSN undone --,
                         # PlanRecovery's units and guards, DDL in the tail among them; the RecoveredPages overlay a
                         # second PageStore reads first),
@@ -283,6 +285,7 @@ duckdb --unsigned -c "INSTALL mssql FROM local_build_debug; LOAD mssql;"
 | `MSSQL_DML_DEBUG=1` | DML operation debugging (generated SQL, batch sizes, rowid values) |
 | `MSSQL_TEST_BACKUP_STRICT_LAYOUT=1` | **Test-only** (spec 097): `mssql_backup_strict_layout`'s default true, so the backup SQL tests run under the chain walk (`make test-backup-strict-layout`, through `scripts/ci/run_sql_suite.sh`: selected by name, every file counted, issue #212; CI runs both layouts) |
 | `MSSQL_TEST_BACKUP_READ_AHEAD=1` | **Test-only** (spec 097 task 4 part 2, task 5): `mssql_backup_scan` reads ahead (DuckDB's `ScanReadAhead`) for a local file too, as it does for a remote one, and so does a log tail read in order (`BoundFile::ReadInOrder`), so the backup SQL tests run through both (`make test-backup-read-ahead`, a CI lane; checked to take effect first). One switch, `ReadsAheadLocally()` |
+| `MSSQL_TEST_BACKUP_BY_PAGE=1` | **Test-only** (spec 090 D11 step 1.5b): every table's recovery takes the by-page path (its records kept by page in DuckDB's buffer-managed memory, streamed back a bucket at a time, each page redone once) that only a table whose changed pages' states pass an eighth of `memory_limit` takes otherwise; `make test-backup-by-page` (a CI lane, checked to take effect first: a recovered scan logs "recovered by page") runs the backup SQL tests through it |
 | `MSSQL_COUNTERS=1` | Which way each UPDATE / DELETE went (`dml: pushed / staged / values_join`, spec 080), and per-stream and per-COPY performance counters **without** the logging that distorts them. Use this, not `MSSQL_DEBUG`, whenever a number is going to be quoted. `MSSQL_DEBUG>=1` still enables them for existing scripts, and says so next to the output — but its own logging runs inside the phases being timed: on read, level 2 `fprintf`s every token from inside the parse timer (`parse` measured 22 → 1133 ns/row and the socket wait collapsed, i.e. the numbers inverted); on write, the sink used to log per chunk and the logger flushes, inflating the client CPU it reported about 4×. `make counters-test` runs the SQL suite with them on, which is the only way the counter code path is exercised at all (issue #233 was a crash that lived there). |
 
 ## Extension Settings (SET in DuckDB)

@@ -59,12 +59,15 @@ struct ScanBindData : public TableFunctionData {
 	//! table is recovered.
 	std::string unrecoverable;
 	std::string not_recovered;
-	//! Set at init when `recovery` holds and the table is recovered: its pages are read through the stage's store.
-	//! Null otherwise, or for a table recovery could not make exact (read as copied, D7).
-	mutable std::shared_ptr<const RecoveredBackup> recovered;
+	//! Spec 090 D11: the table's own recovery, made at bind (null for a catalog table, pass 1's, or one recovery plans
+	//! none of the units of).
+	mutable std::shared_ptr<const RecoveredTable> table_recovery;
+	//! Set at init when `recovery` holds and the table is recovered: its pages are read through its recovery's store
+	//! (a catalog table's, the stage's). False otherwise, or for a table recovery could not make exact (D7).
+	mutable bool recovered = false;
 	//! The pages the scan reads: the recovered state's when recovered, else the backup's copies.
 	const PageStore &Store() const {
-		return recovered ? *recovered->store : *catalog->pages->store;
+		return !recovered ? *catalog->pages->store : table_recovery ? *table_recovery->store : *stage->store;
 	}
 	//! Spec 093 T8: `geometry_as` and (T8c) `datetime2_7_as` as the call (or the attached catalog, or for
 	//! the latter the setting, read at bind) gave them; "" = the default.
@@ -92,6 +95,7 @@ struct ScanBindData : public TableFunctionData {
 		copy->recovery = recovery;
 		copy->recovered = recovered;
 		copy->stage = stage;
+		copy->table_recovery = table_recovery;
 		copy->unrecoverable = unrecoverable;
 		copy->not_recovered = not_recovered;
 		copy->form_options = form_options;

@@ -116,42 +116,26 @@ const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
 	return nullptr;
 }
 
-// Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
-// precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
-// changed no catalog row of are.
-bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
-	// The units as sets: their order is the catalog rows' as read, which a split of sysallocunits in the tail changes.
-	std::vector<uint64_t> units_a = BaseUnitsOf(a), units_b = BaseUnitsOf(b);
-	std::sort(units_a.begin(), units_a.end());
-	std::sort(units_b.begin(), units_b.end());
-	if (units_a != units_b || a.columns.size() != b.columns.size()) {
-		return false;
-	}
-	for (size_t i = 0; i < a.columns.size(); i++) {
-		const CatalogColumn &x = a.columns[i], &y = b.columns[i];
-		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
-			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
-			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
-			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
-			return false;
-		}
-	}
-	return true;
-}
-
 // Spec 090 restore mode, decided at bind: recovered when every base unit of the table is (D7: one recovery could not
 // make exact makes it unrecoverable); one recovery does not cover -- a guarded table, an internal one -- is read as
 // copied, D11's status deciding (the guards apply "with tail records": such a table untouched by the tail is exact as
 // copied). A table not recovered is bound against the copy's catalog, its schema as copied: the final catalog's
 // description of a table whose rows recovery did not redo would misread the copy's records (an ALTER in the tail).
-void BindCoverage(ScanBindData &data, const BootstrapTables *copy_tables,
+void BindCoverage(ClientContext &context, ScanBindData &data, const BootstrapTables *copy_tables,
 				  const std::shared_ptr<const CatalogModel> &copy_model) {
 	const RecoveredBackup &stage = *data.stage;
+	{
+		// Spec 090 D11: the table recovered alone, now -- its units' records through the tail's log map.
+		BindFiles bound(data.catalog->Binding());
+		data.table_recovery = StatementRecoveredTable(context, data.catalog->opened, data.stage, *data.entry);
+	}
 	bool covered = true;
 	for (uint64_t unit : BaseUnitsOf(*data.entry)) {
 		auto u = stage.unrecoverable.find(unit);
-		if (u != stage.unrecoverable.end()) {
-			data.unrecoverable = data.unrecoverable.empty() ? u->second : data.unrecoverable;
+		const bool own = data.table_recovery && data.table_recovery->unrecoverable.count(unit);
+		if (u != stage.unrecoverable.end() || own) {
+			const std::string &why = own ? data.table_recovery->unrecoverable.at(unit) : u->second;
+			data.unrecoverable = data.unrecoverable.empty() ? why : data.unrecoverable;
 			covered = false;
 			continue;
 		}
@@ -246,7 +230,11 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 		data.entry = data.catalog->Model().FindIndexedView(data.schema, data.table);
 	}
 	if (data.recovery && data.entry) {
-		BindCoverage(data, copy_tables, copy_model);
+		try {
+			BindCoverage(context, data, copy_tables, copy_model);
+		} catch (FormatError &e) {
+			throw InvalidInputException("%s: %s.%s: %s", data.function.c_str(), data.schema, data.table, e.what());
+		}
 	}
 	if (!data.entry && data.catalog->Model().FindView(data.schema, data.table)) {
 		throw InvalidInputException(
@@ -987,7 +975,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	// them (spec 097 task 6) -- are read at bind, under the bind's.
 	SerialSideBySide serial(data.max_threads == 1);
 	// Spec 090 restore mode: the tail read at bind (BindCoverage), acted on here as D11's status is.
-	data.recovered = nullptr;
+	data.recovered = false;
 	const std::string &not_recovered = data.not_recovered;
 	if (data.recovery) {
 		// Decided at bind (BindCoverage), where a table not recovered was bound against the copy's catalog.
@@ -1005,7 +993,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 								   data.function.c_str(), data.schema.c_str(), data.table.c_str(), why.c_str());
 			}
 		} else if (not_recovered.empty()) {
-			data.recovered = data.stage;
+			data.recovered = true;
 		}
 	}
 	// D11 (task 27): the table's status from the backup's log tail, acted on as fuzzy := says -- at init, not
@@ -1620,7 +1608,7 @@ bool NextPage(ClientContext &context, const ScanBindData &data, ScanLocalState &
 			// leaf page, an IAM page); a bulk operation's page, or one that does not decrypt, is no such page (review
 			// of #724).
 			if (data.recovered && !dynamic_cast<UnreadablePageError *>(&e) &&
-				data.recovered->pages.rowless.count(RecoveredPages::Key(at.file, at.page))) {
+				data.Store().Recovered()->Meta().rowless.count(RecoveredPages::Key(at.file, at.page))) {
 				continue;
 			}
 			// A page that became live while the backup ran: its rows are in the log tail only (spec 090

@@ -23,6 +23,7 @@
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_page.hpp"
+#include "backup/backup_page_spill.hpp"
 #include "backup/backup_recovery.hpp"
 #include "backup/backup_set.hpp"
 #include "backup/backup_source.hpp"
@@ -38,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -223,11 +225,15 @@ struct RecoveredBackup {
 	//! here as it is at LastLSN.
 	std::unique_ptr<BootstrapTables> tables;
 	std::shared_ptr<const CatalogModel> model;
-	//! The units recovered (both passes' RecoveryPlan::units): a table any of whose base units is not among them -- an
-	//! internal table, a guarded one -- is read as the backup copied it, in the copy's catalog, with D11's status.
+	//! The units recovery plans (the catalog's and the rows' RecoveryPlan::units): a table any of whose base units is
+	//! not among them -- an internal table, a guarded one -- is read as the backup copied it, in the copy's catalog,
+	//! with D11's status.
 	std::unordered_set<uint64_t> units;
-	//! The units recovery could not make exact, each with why (D7).
+	//! The catalog's units pass 1 could not make exact, each with why (D7); a table's own are its RecoveredTable's.
 	std::map<uint64_t, std::string> unrecoverable;
+	//! Spec 090 D11: the plan of the final catalog's tables (PlanRecovery; its defining units those pass 1 could not
+	//! recover), a table's recovery takes its units' from (OpenedBackup::RecoveredTableOf).
+	std::unique_ptr<RecoveryPlan> rows;
 	//! The units of the tables recovery does not cover (RecoveryPlan::guarded: ROW / PAGE, a columnstore, a layout),
 	//! each with why: read as copied, D11's status deciding (spec 090's guards apply "with tail records").
 	std::map<uint64_t, std::string> guarded;
@@ -235,6 +241,29 @@ struct RecoveredBackup {
 	uint64_t undone = 0;
 	size_t open_transactions = 0;
 	std::unique_ptr<PageStore> store;
+
+	uint64_t MemoryBytes() const;
+};
+
+//! Spec 090 D11: one table recovered alone, at the first statement that binds it under recovery
+//! (OpenedBackup::RecoveredTableOf): its units' records read through the log map, redone over the copies and the open
+//! transactions' undone, over the catalog stage -- its pages lie over the stage's (RecoveredPages::base).
+struct RecoveredTable {
+	std::shared_ptr<const RecoveredBackup> stage;  // what its pages lie over, kept alive
+	//! Spec 090 D11 step 1.5b: its changed pages in DuckDB's buffer-managed memory (`spilled`, pages.source), alive
+	//! while a statement holds the table (a backup is read once in the main cases: owner 2026-12-06); null in a verdict
+	//! kept by the entry (OpenedBackup::RecoveredTableOf), which says only what recovery could not make exact.
+	RecoveredPages pages;
+	std::shared_ptr<const SpilledPages> spilled;
+	//! Its units recovery could not make exact, each with why (D7).
+	std::map<uint64_t, std::string> unrecoverable;
+	std::unique_ptr<PageStore> store;
+	uint64_t redone = 0;
+	uint64_t undone = 0;
+	size_t open_transactions = 0;
+	//! What it holds on the heap (the pages' index, the layouts), reserved while it lives (the blocks are the buffer
+	//! manager's).
+	std::unique_ptr<ReservedBytes> memory;
 
 	uint64_t MemoryBytes() const;
 };
@@ -302,6 +331,8 @@ public:
 	//! The summary's memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and
 	//! held by the entry (ReleaseReservations).
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
+	//! Spec 090 D11: the tail's log map, built by Fuzzy's pass and kept with its summary (reserved with it).
+	const LogMap &TailMap(ClientContext &context) const;
 	//! Spec 088 task 7b: a clustered columnstore's metadata -- syscsrowgroups, syscscolsegments, syscsdictionaries
 	//! -- read at the first scan of one, through the statement's files, and kept for the entry's life (the files do
 	//! not change under it). Its memory is reserved with DuckDB before it is read, by a bound from the three tables'
@@ -311,14 +342,24 @@ public:
 	//! 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context,
 																		bool *built = nullptr) const;
-	//! Spec 090 restore mode (D1): the backup's own tail redone over its pages and its open transactions undone,
-	//! read at the first scan that asks, through the statement's files bound to the thread, and kept (the tail does
-	//! not change under the entry). `model` is the copy's whole catalog model: pass 1 recovers its catalog tables
-	//! (PlanCatalogRecovery), pass 2 the tables of the final catalog read over them (spec 090 PR 2). A full backup's
-	//! only (a differential's restore mode is the next step: refused by name). As Fuzzy: one read at a time, the others
-	//! waiting in 100 ms slices that ask for an interrupt; a FormatError kept and thrown again, a pending or
-	//! zero-copied page and a changed file not; its memory reserved as it grows (D17) and given back with the other
-	//! stages' (ReleaseReservations).
+	//! Spec 090 D11: table `t` of the final catalog (`stage`'s) recovered alone: its units' records, through the tail's
+	//! log map, over the catalog stage. Its pages live while a statement holds it (step 1.5b: a statement after
+	//! recovers it again); what recovery could not make exact is kept with the entry, so `pages` false (a listing's
+	//! status) answers from it with no pages when it is known. A statement waits for another's build in 100 ms slices
+	//! that ask for an interrupt. Null when recovery plans none of `t`'s units (a guarded or an internal table: read as
+	//! copied). Through the statement's files bound to the thread.
+	std::shared_ptr<const RecoveredTable> RecoveredTableOf(ClientContext &context,
+														   const std::shared_ptr<const RecoveredBackup> &stage,
+														   const CatalogTable &t, bool *built = nullptr,
+														   bool pages = true) const;
+	//! Spec 090 restore mode (D1, D10, D11): the catalog stage -- the catalog's base tables and the allocation
+	//! recovered from their records alone, read again through the tail's log map (TailMap), the final catalog read
+	//! over them, the rows' plan of its tables (each recovered alone: RecoveredTableOf) -- built at the first statement
+	//! that asks, through its files bound to the thread, and kept (the tail does not change under the entry). `model`
+	//! is the copy's whole catalog model. A full backup or a differential over its full (PR 3); a log backup refused.
+	//! As Fuzzy: one build at a time, the others waiting in 100 ms slices that ask for an interrupt; a FormatError kept
+	//! and thrown again, a pending or zero-copied page and a changed file not; its memory reserved as it grows (D17)
+	//! and given back with the other stages' (ReleaseReservations).
 	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
 													 bool *built = nullptr) const;
 	//! The recovered state a statement already built; null when none did. A recovery that failed throws its kept error
@@ -370,6 +411,7 @@ private:
 	mutable std::condition_variable fuzzy_built_;
 	mutable bool fuzzy_building_ = false;
 	mutable std::unique_ptr<FuzzySummary> fuzzy_;
+	mutable std::unique_ptr<LogMap> log_map_;
 	//! Why the tail was not read, when it could not be (a FormatError's text): thrown again.
 	mutable std::string fuzzy_error_;
 	//! The summary's memory reserved with DuckDB, until ReleaseReservations (fuzzy_lock_).
@@ -387,6 +429,16 @@ private:
 	mutable std::shared_ptr<const RecoveredBackup> recovered_;
 	mutable std::string recovery_error_;
 	mutable std::unique_ptr<ReservedBytes> recovery_memory_;
+	//! Spec 090 D11: the tables recovered alone, by their planned units (recovery_lock_): the verdicts, kept, and the
+	//! tables with their pages while a statement holds them (step 1.5b); those being built.
+	mutable std::map<std::vector<uint64_t>, std::shared_ptr<const RecoveredTable>> recovered_tables_;
+	mutable std::map<std::vector<uint64_t>, std::weak_ptr<const RecoveredTable>> live_tables_;
+	mutable std::set<std::vector<uint64_t>> tables_building_;
+	//! What the verdicts kept since the entry last gave its reservations back hold: one reservation for them all, at
+	//! their exact sum (tables_memory_lock_; review: one per table, each rounded to a step, reserved 4 MiB a table).
+	mutable std::mutex tables_memory_lock_;
+	mutable std::unique_ptr<ReservedBytes> tables_memory_;
+	mutable uint64_t tables_bytes_ = 0;
 	mutable FuzzinessMemo fuzziness_;
 	//! Held from a Reweigh's measure to its publication (review of #591: two at once could publish the
 	//! older, smaller measure last, the entry charged for less than it held).
@@ -422,6 +474,11 @@ struct OpenedForStatement {
 
 //! OpenedBackup::Recovered of the statement's backup, put back in the opened-file cache when this call built it: the
 //! cache's reservation counts it from there (as StatementTail does the summary's).
+//! Spec 090 D11: OpenedBackup::RecoveredTableOf for a statement: a table built here hands the entry back to the
+//! opened-file cache (its reservation given back, its memory weighed in), as StatementRecovered does.
+std::shared_ptr<const RecoveredTable> StatementRecoveredTable(ClientContext &context, const OpenedForStatement &opened,
+															  const std::shared_ptr<const RecoveredBackup> &stage,
+															  const CatalogTable &t, bool pages = true);
 std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
 														  const CatalogModel &model);
 

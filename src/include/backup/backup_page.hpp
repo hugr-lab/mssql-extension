@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -155,6 +156,15 @@ public:
 	const PageStore *store;
 };
 
+//! Spec 090 D11 step 1.5b: recovered pages kept elsewhere than in RecoveredPages::pages -- a recovered table's, in
+//! DuckDB's buffer-managed memory (SpilledPages) --, read through this.
+class PageSource {
+public:
+	virtual ~PageSource() {}
+	//! Page `key`'s bytes (PAGE_SIZE) into `out`; false, `out` untouched, when the source has no such page.
+	virtual bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const = 0;
+};
+
 //! Spec 090 restore mode: the pages recovery rebuilt (8 KB each) and the allocation its PFS bytes changed, by page
 //! (file << 32 | page). A page store given them answers from them before the copies (D8: rebuilt pages are page
 //! sources like any other).
@@ -170,15 +180,49 @@ struct RecoveredPages {
 	//! The IAM pages the tail laid out after their copies (RecoveredState::laid_out_iam): Pending, their copies
 	//! another page's.
 	std::unordered_set<uint64_t> laid_out;
+	//! The LSN of each page's last FORMAT_PAGE in the tail (RecoveredState::laid_out_at): a copy older than it is an
+	//! earlier use's page, Pending where no state is recovered (CheckCopy).
+	std::unordered_map<uint64_t, Lsn> laid_out_at;
 	//! The units of the catalog tables pass 1 could not recover (a unit failed, or a guarded one whose rows the tail
 	//! changed; spec 090 PR 2, review): where the DDL guard covers the table, read as copied (`as_copied`: a page laid
 	//! out after its copy passed over, as the copy's catalog is read); any other refused where the final catalog
 	//! reads it (`unrecovered`, unit -> why), every unit of its table, rather than mixed into it.
 	std::unordered_set<uint64_t> as_copied;
 	std::map<uint64_t, std::string> unrecovered;
+	//! Spec 090 D11: one table's pages lie over the catalog's (`base`, kept alive by its owner): a page and a unit's
+	//! laid-out pages are looked up here first, then there; the allocation, the layouts and the catalog's verdicts are
+	//! the base's (Meta).
+	const RecoveredPages *base = nullptr;
+	//! Step 1.5b: a table's pages in DuckDB's buffer-managed memory (`pages` empty), asked after `pages`.
+	std::shared_ptr<const PageSource> source;
 
 	static uint64_t Key(uint16_t file, uint32_t page) {
 		return (static_cast<uint64_t>(file) << 32) | page;
+	}
+	//! The allocation, the layouts and the catalog's verdicts: the base's when there is one.
+	const RecoveredPages &Meta() const {
+		return base ? *base : *this;
+	}
+	//! Page `key`'s recovered bytes into `out`, here (kept, or in the source) or in the base; false, `out` untouched,
+	//! when none holds it.
+	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const {
+		auto p = pages.find(key);
+		if (p != pages.end()) {
+			out = p->second;
+			return true;
+		}
+		if (source && source->PageBytes(key, out)) {
+			return true;
+		}
+		return base && base->PageBytes(key, out);
+	}
+	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.
+	const std::vector<PagePointer> *Formatted(uint64_t unit) const {
+		auto f = formatted.find(unit);
+		if (f != formatted.end()) {
+			return &f->second;
+		}
+		return base ? base->Formatted(unit) : nullptr;
 	}
 };
 

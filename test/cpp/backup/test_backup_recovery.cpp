@@ -18,10 +18,12 @@
 #include "backup/backup_boot.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_opened.hpp"
+#include "backup/backup_page_spill.hpp"
 #include "backup/backup_record.hpp"
 #include "backup/backup_recovery.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "duckdb.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_extension.hpp"
 
 using namespace duckdb;
@@ -307,19 +309,11 @@ static Outcome Recover(ClientContext &context, const std::string &path) {
 		const auto &set = headers->Set();
 		LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(set.software_major));
 		LogTailCursor cursor(tail);
-		UnitPageLister list = [&](uint64_t auid) {
-			for (const auto &u : bootstrap.allocation_units) {
-				if (u.auid == auid) {
-					return UnitPages(store, u);
-				}
-			}
-			return std::vector<PagePointer>();
-		};
 		TailBounds bounds;
 		bounds.first = set.first_lsn;
 		bounds.last = set.last_lsn;
 		bounds.checkpoint = set.checkpoint_lsn;
-		out.state = RecoverTail(store, cursor, bounds, plan, list, nullptr);
+		out.state = RecoverTail(store, cursor, bounds, plan, nullptr);
 	} catch (std::exception &e) {
 		out.error = e.what();
 	}
@@ -332,7 +326,239 @@ static std::string Stats(const Outcome &o) {
 		   std::to_string(o.state.pages.size()) + " pages" + (o.error.empty() ? "" : ": " + o.error);
 }
 
+// Spec 090 D11: every record of a tail read again at its LSN through the runs its first pass recorded, through the
+// family's stream as the reader opens it (a plain file, an XPRESS or a ZSTD container).
+static void PositionChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	const auto &family = *headers->families.front();
+	const size_t header = LogBlockHeaderBytes(headers->Set().software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	LogTailCursor cursor(tail);
+	std::vector<std::pair<Lsn, std::string>> seen;
+	LogRecord r;
+	while (cursor.Next(r)) {
+		seen.emplace_back(r.lsn, std::string(reinterpret_cast<const char *>(r.bytes), r.length));
+	}
+	const LogRuns &runs = cursor.Runs();
+	size_t same = 0;
+	std::vector<uint8_t> block;
+	LogRecord again;
+	for (const auto &s : seen) {
+		if (ReadLogRecordAt(family.Stream(), runs, header, s.first, block, again) &&
+			std::string(reinterpret_cast<const char *>(again.bytes), again.length) == s.second &&
+			again.lsn.vlf == s.first.vlf && again.lsn.block == s.first.block && again.lsn.slot == s.first.slot) {
+			same++;
+		}
+	}
+	Check(!seen.empty() && same == seen.size(),
+		  path + ": " + std::to_string(same) + " of " + std::to_string(seen.size()) +
+			  " records read again at their LSNs through " + std::to_string(runs.Runs().size()) + " runs");
+}
+
+// Spec 090 D11: the log map the summary's pass builds -- each unit's records read again through its spans, the same
+// as the sequential pass gives them; the transaction table's open ones the summary's.
+static void MapChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	const auto &family = *headers->families.front();
+	const auto &set = headers->Set();
+	const size_t header = LogBlockHeaderBytes(set.software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	std::map<uint64_t, std::vector<std::string>> by_unit;
+	tail.ForEach([&](const LogRecord &r) {
+		if (r.has_allocation_unit && r.has_page) {
+			by_unit[r.allocation_unit].push_back(r.lsn.ToDecimal());
+		}
+	});
+	LogMap map;
+	const FuzzySummary summary =
+		SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn, std::function<void(uint64_t)>(), &map);
+	size_t same = 0, spans = 0;
+	for (const auto &u : by_unit) {
+		std::vector<std::string> again;
+		ForEachUnitRecord(family.Stream(), map, header, u.first,
+						  [&](const LogRecord &r) { again.push_back(r.lsn.ToDecimal()); });
+		same += again == u.second;
+		spans += map.units.count(u.first) ? map.units.at(u.first).spans.size() : 0;
+	}
+	uint32_t open = 0;
+	for (const auto &t : map.transactions) {
+		open += t.second.Open() && !t.second.begin.IsZero();
+	}
+	Check(!by_unit.empty() && same == by_unit.size() && map.units.size() == by_unit.size(),
+		  path + ": " + std::to_string(same) + " of " + std::to_string(by_unit.size()) +
+			  " units' records read again through their " + std::to_string(spans) + " spans (" +
+			  std::to_string(map.records) + " records, " + std::to_string(map.transactions.size()) +
+			  " transactions, the map " + std::to_string(map.MemoryBytes()) + " bytes)");
+	Check(open == summary.open_transactions, path + ": the map's open transactions are the summary's (" +
+												 std::to_string(open) + ", " +
+												 std::to_string(summary.open_transactions) + ")");
+}
+
+// Spec 090 D11: a pass of recovery fed through the log map -- its units' records and the allocation records, merged by
+// LSN, the outcomes from the transaction table -- gives what the same pass over the whole tail gives.
+static std::string Differs(const RecoveredState &a, const RecoveredState &b) {
+	if (a.unrecoverable != b.unrecoverable) {
+		return "unrecoverable: " + std::to_string(a.unrecoverable.size()) + " vs " +
+			   std::to_string(b.unrecoverable.size()) +
+			   (a.unrecoverable.empty() ? "" : " (" + a.unrecoverable.begin()->second + ")") +
+			   (b.unrecoverable.empty() ? "" : " (" + b.unrecoverable.begin()->second + ")");
+	}
+	if (a.pages.size() != b.pages.size()) {
+		return "pages: " + std::to_string(a.pages.size()) + " vs " + std::to_string(b.pages.size());
+	}
+	std::vector<uint8_t> x, y;
+	for (const auto &p : a.pages) {
+		auto q = b.pages.find(p.first);
+		if (q == b.pages.end() || p.second.Render(x) != q->second.Render(y) || x != y) {
+			return "page " + std::to_string(p.first >> 32) + ":" + std::to_string(static_cast<uint32_t>(p.first));
+		}
+	}
+	if (a.allocated != b.allocated) {
+		return "allocated";
+	}
+	if (a.owner != b.owner || a.laid_out_at.size() != b.laid_out_at.size() || a.rowless != b.rowless) {
+		return "owner / layouts";
+	}
+	if (a.open_transactions != b.open_transactions || a.laid_out_iam != b.laid_out_iam) {
+		return "open transactions / IAM pages laid out";
+	}
+	if (a.changed_guarded != b.changed_guarded) {
+		return "the guarded units the tail changed";
+	}
+	return std::string();
+}
+
+static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	auto pages = OpenBackupPages(context, *headers);
+	const PageStore &store = *pages->store;
+	Page boot;
+	store.ReadLive(1, 9, boot, "the test");
+	const BootstrapTables bootstrap = ReadBootstrapTables(store, ReadBootPage(boot));
+	const CatalogModel model = BuildCatalogModel(store, bootstrap);
+	const auto &family = *headers->families.front();
+	const auto &set = headers->Set();
+	const size_t header = LogBlockHeaderBytes(set.software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	LogMap map;
+	(void)SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn, std::function<void(uint64_t)>(),
+						   &map);
+	TailBounds bounds;
+	bounds.first = set.first_lsn;
+	bounds.last = set.last_lsn;
+	bounds.checkpoint = set.checkpoint_lsn;
+	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
+	};
+	RecoveryContext ctx;
+	ctx.map = &map;
+	const RecoveryPlan passes[] = {PlanCatalogRecovery(model), PlanRecovery(model)};
+	const char *names[] = {"pass 1 (the catalog, the allocation)", "pass 2 (the rows)"};
+	for (int k = 0; k < 2; k++) {
+		const RecoveryPlan &plan = passes[k];
+		LogTailCursor whole(tail);
+		const RecoveredState a = RecoverTail(store, whole, bounds, plan, nullptr);
+		std::vector<uint64_t> units;
+		for (const auto &u : plan.units) {
+			units.push_back(u.first);
+		}
+		for (const auto &d : plan.defining) {
+			units.push_back(d.first);
+		}
+		for (const auto &g : plan.guarded) {
+			units.push_back(g.first);
+		}
+		MapRecordCursor cursor(family.Stream(), map, header, units, true);
+		const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
+		const RecoveredState b = RecoverRecords(next, fetch, bounds, plan, nullptr, &ctx);
+		const std::string differs = Differs(a, b);
+		Check(differs.empty(), path + ": " + names[k] + " through the map as over the whole tail (" +
+								   std::to_string(a.pages.size()) + " pages, " +
+								   std::to_string(a.unrecoverable.size()) + " unrecoverable" +
+								   (differs.empty() ? "" : "; differs: " + differs) + ")");
+		if (k == 0) {
+			continue;  // pass 1 keeps its pages on the heap: no spill
+		}
+		// Review of #743: the rows' pass through the map AND redo by page -- production's pair --, into DuckDB's
+		// buffer manager (RecoverySpill, four buckets): the same pages, byte for byte, and the same verdicts.
+		RecoverySpill spill(BufferManager::GetBufferManager(context), 0);
+		RecoveryContext by_page = ctx;
+		by_page.spill = &spill;
+		MapRecordCursor again(family.Stream(), map, header, units, true);
+		const LogRecordSource next_again = [&again](LogRecord &r) { return again.Next(r); };
+		const RecoveredState c = RecoverRecords(next_again, fetch, bounds, plan, nullptr, &by_page);
+		const auto handed = spill.Pages();
+		std::string page_differs;
+		std::vector<uint8_t> x, y;
+		for (const auto &p : b.pages) {
+			if (!p.second.Render(x) || !handed->Get(p.first, y) || x != y) {
+				page_differs = " (page " + p.second.id.ToString() + ")";
+				break;
+			}
+		}
+		Check(c.pages.empty() && c.unrecoverable == b.unrecoverable && handed->Count() == b.pages.size() &&
+				  page_differs.empty(),
+			  path + ": the rows' pass through the map, redone by page in DuckDB's buffer manager, as on the heap (" +
+				  std::to_string(handed->Count()) + " of " + std::to_string(b.pages.size()) + " pages" + page_differs +
+				  ")");
+	}
+}
+
 static void FixtureChecks(ClientContext &context) {
+	std::cout << "Recovery through the log map (spec 090 D11)" << std::endl;
+	for (const char *path :
+		 {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/open_tail/open_tail_full.bak"}) {
+		MapRecoveryChecks(context, path);
+	}
+	{
+		const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+		for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+			MapRecoveryChecks(context, path);
+		}
+	}
+	std::cout << "A tail's log map (spec 090 D11)" << std::endl;
+	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak",
+							 "test/data/backup/open_tail/open_tail_full.bak", "test/data/backup/full_xpress.bak"}) {
+		MapChecks(context, path);
+	}
+	{
+		const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+		for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+			MapChecks(context, path);
+		}
+	}
+	std::cout << "A tail's records read again at their LSNs (spec 090 D11)" << std::endl;
+	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/full_xpress.bak",
+							 "test/data/backup/full_zstd.bak", "test/data/backup/open_tail/open_tail_diff.bak"}) {
+		PositionChecks(context, path);
+	}
+	// Generated backups taken under writes (their tails long, compressed ones too), outside the repository:
+	// MSSQL_TEST_BACKUP_POSITIONS, paths separated by ':'.
+	const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+	for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+		PositionChecks(context, path);
+	}
+	std::cout << "A copy older than the tail's last layout of its page (RecoveredPages::laid_out_at)" << std::endl;
+	{
+		auto headers = OpenBackupHeaders(context, std::vector<std::string>{"test/data/backup/full.bak"});
+		auto pages = OpenBackupPages(context, *headers);
+		Page copy;
+		Check(pages->store->Fetch(1, 9, copy) == PageState::Present, "the boot page is copied");
+		const uint64_t key = RecoveredPages::Key(1, 9);
+		RecoveredPages over;
+		over.owner[key] = 1;
+		Lsn later = copy.header.lsn;
+		later.block++;
+		over.laid_out_at[key] = later;
+		const PageStore laid_out_after(pages->index, *pages->allocation, &over);
+		Page out;
+		Check(laid_out_after.Fetch(1, 9, out) == PageState::Pending,
+			  "laid out in the tail after its copy, with no state: the copy is an earlier use's, Pending");
+		over.laid_out_at[key] = copy.header.lsn;
+		const PageStore laid_out_before(pages->index, *pages->allocation, &over);
+		Check(laid_out_before.Fetch(1, 9, out) == PageState::Present,
+			  "laid out at or before its copy's LSN: the copy holds it");
+	}
 	std::cout << "test/data/backup/open_tail/open_tail_full.bak" << std::endl;
 	{
 		const Outcome o = Recover(context, "test/data/backup/open_tail/open_tail_full.bak");
@@ -438,16 +664,64 @@ static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Pag
 		out = it->second;
 		return PageState::Present;
 	};
-	const UnitPageLister list = [&](uint64_t) {
-		std::vector<PagePointer> pages;
-		for (const auto &c : copies) {
-			pages.push_back(PagePointer{static_cast<uint32_t>(c.first), static_cast<uint16_t>(c.first >> 32)});
-		}
-		return pages;
-	};
 	TailBounds bounds;
 	bounds.first = bounds.last = At(100000);  // the whole tail before LastLSN; no checkpoint to find
-	return RecoverRecords(next, fetch, bounds, plan, list, grow);
+	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow);
+	if (!plan.allocation) {
+		// Spec 090 D11 step 1.5b: the same tail with the records redo needs kept by page (three buckets) and the pages
+		// redone one at a time, handed as they are done: the same pages, byte for byte, and the same verdicts.
+		struct MapSpill : PageSpill {
+			std::vector<std::vector<uint8_t>> buckets = std::vector<std::vector<uint8_t>>(3);
+			std::map<uint64_t, std::vector<uint8_t>> pages;
+			size_t Buckets() const override {
+				return buckets.size();
+			}
+			void Keep(size_t bucket, const uint8_t *bytes, size_t size) override {
+				buckets[bucket].insert(buckets[bucket].end(), bytes, bytes + size);
+			}
+			void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override {
+				// In two pieces, an entry cut across them: as the buffer manager's blocks may cut one.
+				const std::vector<uint8_t> b = std::move(buckets[bucket]);
+				buckets[bucket].clear();
+				const size_t half = b.size() / 2;
+				chunk(b.data(), half);
+				chunk(b.data() + half, b.size() - half);
+			}
+			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
+				pages[key] = p;
+			}
+			void Retract(uint64_t key) override {
+				pages.erase(key);
+			}
+		} spill;
+		i = 0;
+		RecoveryContext ctx;
+		ctx.spill = &spill;
+		std::string why;
+		bool same = true;
+		try {
+			const RecoveredState spilled = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
+			same = spilled.pages.empty() && spilled.unrecoverable == state.unrecoverable &&
+				   spill.pages.size() == state.pages.size();
+			for (const auto &p : state.pages) {
+				std::vector<uint8_t> rendered;
+				p.second.Render(rendered);
+				auto handed = spill.pages.find(p.first);
+				if (handed == spill.pages.end() || handed->second != rendered) {
+					same = false;
+					why = " (page " + p.second.id.ToString() + ")";
+				}
+			}
+		} catch (FormatError &e) {
+			same = false;
+			why = std::string(": ") + e.what();
+		}
+		Check(same,
+			  "spill: the pages redone one at a time from their records kept by page, the same pages and the same "
+			  "verdicts" +
+				  why);
+	}
+	return state;
 }
 
 static std::string PageInts(const RecoveredState &s, uint32_t page = 100) {
@@ -907,15 +1181,34 @@ static void RecoveryChecks() {
 			  << std::endl;
 	{
 		const uint64_t other_key = RecoveredState::PageKey(1, 101);
-		// A row moved off its logged page by a split: its ghost found on the unit's other page, through the key index.
+		// A row moved off its logged page by a split after the change: its ghost found where the split's INSERT_ROWS
+		// put it (the moves the tail's splits log: no index of the whole table, owner 2026-12-06).
 		std::map<uint64_t, Page> moved = {{key, CopyOf(DataPage({IntRow(1)}), 9)},
 										  {other_key, CopyOf(DataPage({GhostRow(3)}), 9)}};
+		const std::string split_begin = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
 		BuiltTail away;
 		away.Mark(2, log_op::BEGIN_XACT, 40);
 		away.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 40);	// the copies hold it already
+		away.Add(4, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_begin)}), 41);
+		BuiltRecord split_insert = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(GhostRow(3))});
+		split_insert.record.page = 101;
+		away.Add(5, std::move(split_insert), 41);
+		away.Add(6, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 41);
+		away.Mark(7, log_op::COMMIT_XACT, 41);
 		const RecoveredState a = RecoverBuilt(away, moved, clustered_plan);
 		Check(a.unrecoverable.empty() && PageInts(a, 101) == "3",
-			  "an open delete's ghost found on another page of the unit (Find through Index): " + PageInts(a, 101));
+			  "an open delete's ghost found where a split moved it: " + PageInts(a, 101));
+		// The same ghost on another page with no split's record moving it there: not searched for (the tail would
+		// log the move), the delete not undone -- the unit unrecoverable, never a row put back twice.
+		BuiltTail unlogged;
+		unlogged.Mark(2, log_op::BEGIN_XACT, 42);
+		unlogged.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 42);
+		const RecoveredState u = RecoverBuilt(unlogged, moved, clustered_plan);
+		Check(
+			u.unrecoverable.empty() && PageInts(u, 100) == "1,3",
+			"an open delete's ghost moved by no logged split: not searched for, the row put back on its logged page in "
+			"key order (its ghost elsewhere never read as a row): " +
+				PageInts(u, 100));
 		// Its ghost gone: the row put back on its logged page in key order (CompareKeys).
 		std::map<uint64_t, Page> gone = {{key, CopyOf(DataPage({IntRow(1), IntRow(5)}), 9)}};
 		BuiltTail expunged;
@@ -1013,6 +1306,24 @@ static void RecoveryChecks() {
 		Check(RecoverBuilt(freed, two, heap_plan).unrecoverable.empty(), "the same page freed by the end: recovered");
 		Check(RecoverBuilt(retaken, two, heap_plan).unrecoverable.empty(),
 			  "the same page laid out by another unit since: not this unit's");
+		// Review of step 1.5b: every unit that changed such a page is judged, not the first alone -- redo by page
+		// meets the page's records in another order across units, and the second unit escaped its verdict.
+		RecoveryPlan two_units = heap_plan;
+		two_units.units[OTHER_UNIT].table = "dbo.other";
+		BuiltTail both;
+		both.Mark(2, log_op::BEGIN_XACT, 46);
+		both.Add(3, pfs(101, 0x40), 46);
+		uint32_t block = 4;
+		for (uint64_t unit : {UNIT, OTHER_UNIT}) {
+			BuiltRecord row = Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))});
+			row.record.page = 101;
+			row.record.allocation_unit = unit;
+			both.Add(block++, std::move(row), 46);
+		}
+		both.Mark(7, log_op::COMMIT_XACT, 46);
+		const RecoveredState judged = RecoverBuilt(both, two, two_units);
+		Check(judged.unrecoverable.count(UNIT) == 1 && judged.unrecoverable.count(OTHER_UNIT) == 1,
+			  "a live page two units changed with no copy: both unrecoverable");
 
 		// The reservation: a SplitPage transaction's deferred insert counts while it waits (asked at the 1,024th
 		// record).
@@ -1246,6 +1557,37 @@ static void RecoveryChecks() {
 	}
 }
 
+// Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end
+// a transaction RESTORE rolls back, a FORMAT_PAGE there move a page's owner.
+static void MapBoundChecks() {
+	constexpr uint8_t HEAP = 0x01;
+	BuiltTail t;
+	t.Mark(2, log_op::BEGIN_XACT, 47);
+	t.Add(3, Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))}), 47);
+	BuiltRecord laid = Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {});
+	laid.record.page = 101;
+	laid.record.allocation_unit = OTHER_UNIT;
+	t.Add(6, std::move(laid), 0);
+	t.Mark(7, log_op::COMMIT_XACT, 47);
+	const auto build = [&t](const Lsn &last) {
+		LogMapBuilder builder(last);
+		for (auto &b : t.records) {
+			LogRecord r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			builder.Add(r);
+		}
+		return builder.Finish(LogRuns());
+	};
+	const LogMap bounded = build(At(5)), whole = build(Lsn());
+	Check(bounded.transactions.count(47) && bounded.transactions.at(47).Open() && bounded.records == 2 &&
+			  !bounded.formats.count(RecoveredState::PageKey(1, 101)),
+		  "the log map: a COMMIT and a FORMAT_PAGE past LastLSN not taken (the transaction open at LastLSN)");
+	Check(whole.transactions.count(47) && !whole.transactions.at(47).Open() &&
+			  whole.formats.count(RecoveredState::PageKey(1, 101)),
+		  "the log map with no bound: the same records taken");
+}
+
 int main() {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<MssqlExtension>();
@@ -1286,6 +1628,7 @@ int main() {
 
 	RecordChecks();
 	RecoveryChecks();
+	MapBoundChecks();
 	FixtureChecks(context);
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all checks passed")) << std::endl;

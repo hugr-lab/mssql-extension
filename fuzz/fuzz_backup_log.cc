@@ -69,6 +69,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			g_sink += summary.records + summary.transactions.size() + summary.units.size();
 		} catch (FormatError &) {
 		}
+		try {
+			// Spec 090 D11: the log map built by the same pass (no LSN bounds: none to check), and each unit's records
+			// read again through its spans -- as many as the pass counted, or the map lost or doubled one.
+			LogTailReader tail(file, layout, LogBlockHeaderBytes(15));
+			LogMap map;
+			(void)SummarizeLogTail(tail, Lsn(), Lsn(), Lsn(), std::function<void(uint64_t)>(), &map);
+			for (const auto &u : map.units) {
+				uint64_t again = 0;
+				ForEachUnitRecord(file, map, LogBlockHeaderBytes(15), u.first, [&](const LogRecord &) { again++; });
+				if (again != u.second.records) {
+					__builtin_trap();
+				}
+			}
+			g_sink += map.records + map.transactions.size();
+		} catch (FormatError &) {
+		}
 	}
 	return 0;
 }

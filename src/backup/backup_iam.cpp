@@ -80,7 +80,8 @@ AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au,
 			// short backup --, is no such page: thrown, never a chain cut short silently (review of #738).
 			const RecoveredPages *recovered = store.Recovered();
 			const uint64_t key = RecoveredPages::Key(at.file, at.page);
-			const bool laid_out = recovered && (recovered->owner.count(key) || recovered->laid_out.count(key));
+			const bool laid_out =
+				recovered && (recovered->Meta().owner.count(key) || recovered->Meta().laid_out.count(key));
 			try {
 				store.ReadLive(at.file, at.page, page, "an IAM chain");
 			} catch (UnreadablePageError &) {

@@ -1630,19 +1630,21 @@ flowchart BT
   beside the fuzzy summary (built once per opened backup, at a scan's init under the statement's bound files; waits in
   100 ms slices for another statement building it; a `FormatError` kept as its error, a file change or a pending page
   not; reserved by `ReservedBytes` as it grows and handed to the opened-file cache's estimate, `StatementRecovered`),
-  runs `RecoverTail` (`backup_recovery`, DuckDB-free) twice (spec 090 PR 2, D10): pass 1 with `PlanCatalogRecovery`
-  (the catalog's base tables, the IAM pages' bits), the final catalog then read over its pages (`RecoveredBackup::tables`
-  / `model`: a table created, dropped, renamed or altered in the tail as RESTORE has it), pass 2 with the plan
-  `PlanRecovery` makes of that model (the user tables' rows). The scan binds against the final catalog under
+  runs `RecoverRecords` (`backup_recovery`, DuckDB-free) through the tail's log map (spec 090 PR 2 D10, PR 3 D11):
+  pass 1 with `PlanCatalogRecovery` (the catalog's base tables, the IAM pages' bits, the PFS bytes: their records
+  alone, `MapRecordCursor`), the final catalog then read over its pages (`RecoveredBackup::tables` / `model`: a table
+  created, dropped, renamed or altered in the tail as RESTORE has it), and the plan `PlanRecovery` makes of that model
+  kept (`RecoveredBackup::rows`): each user table is recovered alone, from its units' records, when a statement first
+  binds it (`RecoveredTableOf`). The scan binds against the final catalog under
   `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do.
   ```mermaid
   flowchart LR
     plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE, columnstore, layout<br/>defining: the catalog rows a DDL changes"] --> run
-    cursor["LogTailCursor<br/>records before LastLSN"] --> run["Recovery::Run"]
+    cursor["MapRecordCursor<br/>a table's units' records, through the log map"] --> run["Recovery::Run"]
     run --> redo["redo: a row record newer than its page's state<br/>(the copy, else FORMAT_PAGE: empty or its image);<br/>PFS: every record's after image"]
     run --> guard["NoteDefining: a catalog row changed →<br/>its table unrecoverable (DDL in the tail)"]
-    run --> held["records of transactions begun in the tail,<br/>dropped at their COMMIT / ABORT"]
-    held --> undo["undo the transactions open at LastLSN,<br/>newest first: heap / LOB physically,<br/>clustered by key (per-unit key index), PFS"]
+    run --> held["records of transactions open at LastLSN<br/>(the map's transaction table)"]
+    held --> undo["undo the transactions open at LastLSN,<br/>newest first: heap / LOB physically,<br/>clustered by key (a split's logged moves), PFS"]
     redo --> state["RecoveredState: pages (D8 model: header + slots),<br/>allocated, formatted by unit, unrecoverable"]
     undo --> state
     guard --> state
@@ -1661,9 +1663,23 @@ flowchart BT
   A recovered table's scan passes over a page taken into use while the backup ran that recovery holds no state of:
   none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
   of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
-  not cover (guarded, system, internal) is read from them with D11's status. Not yet:
-  a differential's tail, the catalog itself (DDL in the tail is the guard; owner, 2026-12-03: recover it and give the
-  table in its committed schema, its schema change visible to the importer), lake mode (pending images).
+  not cover (guarded, internal) is read from them with D11's status. The catalog is recovered first (PR 2: pass 1,
+  its base tables and the IAM bits; the final catalog read over them; then each table's rows alone), so a table is read in its
+  committed schema. Since D11 (PR 3) the tail is read once, with D11's status, into a log map (`backup_log_map`: the
+  transaction table, each unit's spans of log blocks, each page's last layout, the allocation records' positions --
+  no record's bytes); pass 1 reads the catalog's and the allocation's records again through it, and each table is
+  recovered alone when a statement first binds it (`OpenedBackup::RecoveredTableOf`: its units' records only, the
+  outcomes from the transaction table, its pages over the catalog stage's -- `RecoveredPages::base` --, in DuckDB's
+  buffer-managed memory while a statement holds it: `SpilledPages`, the table's `RecoveredPages::source`, the buffer
+  manager's blocks evicted to `temp_directory` under `memory_limit`; the entry keeps only its verdict); undo finds a row
+  a split moved where the split's INSERT_ROWS put it, never through an index of the whole table. A table whose changed
+  pages' states pass an eighth of `memory_limit` is redone by page (D11 step 1.5b: its records kept in buckets by page
+  -- `PageSpill` / `RecoverySpill`, the buffer manager's blocks --, each bucket read back once and each page redone
+  once over its copy, only the pages undo may reach kept on the heap); a smaller one in log order on the heap, with no
+  copy of its records. A full with its differential (PR 3) is recovered
+  with the differential's tail over the overlay
+  (085 D12): the full's tail is not redone, every page it would change after the full's DCM reset being the
+  differential's copy (measured equal to RESTORE of the pair). Not: lake mode (dropped, DQ-52).
 
 - **Encrypted and TDE backups** (spec 087): key material only through an `mssql_backup_key` secret
   (`backup_key_secret` [DuckDB]: checked at CREATE SECRET; `SelectContentKey` chooses one per file by D3 --

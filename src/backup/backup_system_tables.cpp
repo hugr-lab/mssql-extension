@@ -251,16 +251,16 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 	// no such page.
 	const RecoveredPages *recovered = store.Recovered();
 	if (recovered) {
-		auto u = recovered->unrecovered.find(unit.auid);
-		if (u != recovered->unrecovered.end()) {
+		auto u = recovered->Meta().unrecovered.find(unit.auid);
+		if (u != recovered->Meta().unrecovered.end()) {
 			throw FormatError("backup: the catalog table " + table + " could not be recovered (" + u->second +
 							  "): the final catalog would hold its rows as copied beside recovered ones");
 		}
 	}
-	const bool as_copied = recovered && recovered->as_copied.count(unit.auid);
+	const bool as_copied = recovered && recovered->Meta().as_copied.count(unit.auid);
 	// A FormatError, not a pending page's: the recovered pages do not change, so the recovery keeps it.
 	auto passed_over = [&](const PagePointer &at, const FormatError &e) {
-		if (!as_copied && !recovered->rowless.count(RecoveredPages::Key(at.file, at.page))) {
+		if (!as_copied && !recovered->Meta().rowless.count(RecoveredPages::Key(at.file, at.page))) {
 			throw FormatError("backup: " + table + ": page " + at.ToString() +
 							  " holds rows of it that recovery has no state of (" + e.what() + ")");
 		}
@@ -1258,13 +1258,13 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 	// carries (review of #549), and the list is built once at its size. Over recovered pages, its bits redone, a unit
 	// lists the extents the tail took too, each holding a page the tail laid out (the oracle lane's 2017 load_full:
 	// 50,576 pages listed, 44,800 carried by its one data pass).
-	const uint64_t capacity = store.PageCapacity() + (recovered ? 8 * recovered->owner.size() : 0);
+	const uint64_t capacity = store.PageCapacity() + (recovered ? 8 * recovered->Meta().owner.size() : 0);
 	if (pages.PageCount() > capacity) {
 		throw FormatError(
 			"backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
 			std::to_string(pages.PageCount()) + " pages, more than the backup's " +
 			std::to_string(store.PageCapacity()) +
-			(recovered ? " and the tail's " + std::to_string(8 * recovered->owner.size()) : std::string()));
+			(recovered ? " and the tail's " + std::to_string(8 * recovered->Meta().owner.size()) : std::string()));
 	}
 	std::vector<PagePointer> out(pages.single_pages.begin(), pages.single_pages.end());
 	out.reserve(static_cast<size_t>(pages.PageCount()));
@@ -1285,18 +1285,18 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 	// recovered unit's pages are its chain's, up to such a page, with the pages the tail laid out for it, less those it
 	// freed (their PFS byte) or gave to another unit (the last FORMAT_PAGE's), in page order, each once. A unit made in
 	// the tail (a REBUILD, a table created) has all its pages laid out there.
-	auto formatted = recovered->formatted.find(unit.auid);
-	if (formatted != recovered->formatted.end()) {
-		out.insert(out.end(), formatted->second.begin(), formatted->second.end());
+	const std::vector<PagePointer> *formatted = recovered->Formatted(unit.auid);
+	if (formatted) {
+		out.insert(out.end(), formatted->begin(), formatted->end());
 	}
 	auto gone = [recovered, &unit](const PagePointer &p) {
 		const uint64_t key = RecoveredPages::Key(p.file, p.page);
-		auto a = recovered->allocated.find(key);
-		if (a != recovered->allocated.end() && !a->second) {
+		auto a = recovered->Meta().allocated.find(key);
+		if (a != recovered->Meta().allocated.end() && !a->second) {
 			return true;
 		}
-		auto o = recovered->owner.find(key);
-		return o != recovered->owner.end() && o->second != unit.auid;
+		auto o = recovered->Meta().owner.find(key);
+		return o != recovered->Meta().owner.end() && o->second != unit.auid;
 	};
 	out.erase(std::remove_if(out.begin(), out.end(), gone), out.end());
 	std::sort(out.begin(), out.end(), [](const PagePointer &x, const PagePointer &y) {

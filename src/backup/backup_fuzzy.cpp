@@ -350,15 +350,21 @@ bool FormattedInTail(const FuzzySummary &tail, uint16_t file, uint32_t page) {
 }
 
 FuzzySummary SummarizeLogTail(const LogTailReader &tail, const Lsn &first, const Lsn &last, const Lsn &checkpoint,
-							  const std::function<void(uint64_t bytes)> &poll) {
+							  const std::function<void(uint64_t bytes)> &poll, LogMap *map) {
 	Summarizer summarizer(first, last, checkpoint);
+	LogMapBuilder builder(last);  // bounded as the summary is
 	uint64_t read = 0;
-	tail.ForEach([&](const LogRecord &r) {
+	LogTailCursor cursor(tail);
+	LogRecord r;
+	while (cursor.Next(r)) {
 		if (poll && read++ % SUMMARY_POLL_RECORDS == 0) {
-			poll(summarizer.Bytes());
+			poll(summarizer.Bytes() + (map ? builder.MemoryBytes() : 0));
 		}
 		summarizer.Add(r);
-	});
+		if (map) {
+			builder.Add(r);
+		}
+	}
 	// A data backup's tail runs from FirstLSN (at or before the checkpoint) to LastLSN: one that does not
 	// hold the checkpoint's own record was not read whole, and a summary of what it holds would read as
 	// consistent (review of #591: an empty one did).
@@ -376,6 +382,9 @@ FuzzySummary SummarizeLogTail(const LogTailReader &tail, const Lsn &first, const
 						  (summarizer.Reached().IsZero() ? std::string("no record")
 														 : "the record " + summarizer.Reached().ToDecimal()) +
 						  ", not at the record its LastLSN follows: it is not read whole");
+	}
+	if (map) {
+		*map = builder.Finish(cursor.Runs());
 	}
 	return summarizer.Finish();
 }

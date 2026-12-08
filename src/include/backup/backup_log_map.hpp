@@ -1,0 +1,147 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// backup/backup_log_map.hpp
+//
+// Spec 090 D11: what the first pass over a backup's log tail keeps to read it again by position -- the
+// transaction table and, for each allocation unit, the blocks holding its records --, never a record's bytes.
+// DuckDB-free (spec 085 D15).
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "backup/backup_log_tail.hpp"
+#include "backup/backup_lsn.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+//! A transaction of the tail as its records say it.
+struct LogTransaction {
+	//! Its BEGIN_XACT; zero when the tail holds none (begun before it).
+	Lsn begin;
+	//! Its COMMIT_XACT or ABORT_XACT; zero when it is open at the tail's end.
+	Lsn end;
+	bool committed = false;
+	//! A page split's system transaction (BEGIN_XACT named SplitPage): its inserts move rows.
+	bool split = false;
+	//! The undo-next LSN of its last compensation record (ARIES: what its rollback undoes next); zero when it wrote
+	//! none.
+	Lsn undo_next;
+	//! Its newest record, and how many it wrote.
+	Lsn last;
+	uint64_t records = 0;
+
+	bool Open() const {
+		return end.IsZero();
+	}
+};
+
+//! A unit's records lie in the blocks from `first` to `last` (block ids, in log order), each block between them read
+//! when the span is (its other records are other units').
+struct LogBlockSpan {
+	uint32_t first_vlf = 0;
+	uint32_t first_block = 0;
+	uint32_t last_vlf = 0;
+	uint32_t last_block = 0;
+};
+
+//! A page's last FORMAT_PAGE in the tail: the unit it laid the page out for, its LSN, and whether for no rows (an
+//! index's interior or nonclustered leaf page, an IAM page: contexts 0x03, 0x04, 0x0a).
+struct LogFormat {
+	uint64_t unit = 0;
+	Lsn lsn;
+	bool rowless = false;
+};
+
+//! Spec 090 D11: the log map of a tail.
+struct LogMap {
+	LogRuns runs;
+	std::unordered_map<uint64_t, LogTransaction> transactions;
+	//! By page, (file << 32) | page: its last FORMAT_PAGE (whose page it is at LastLSN, whatever unit is read).
+	std::unordered_map<uint64_t, LogFormat> formats;
+	//! The records of the allocation pages recovery redoes beside any unit's rows, in log order: a PFS byte (MODIFY_ROW
+	//! in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) and its layout (FORMAT_PAGE in context 0x0a).
+	std::vector<Lsn> allocation;
+	//! By allocation unit (LogRecord::allocation_unit): the spans of blocks holding its records, in log order, and how
+	//! many records it has.
+	struct Unit {
+		std::vector<LogBlockSpan> spans;
+		uint64_t records = 0;
+	};
+	std::unordered_map<uint64_t, Unit> units;
+	uint64_t records = 0;
+
+	uint64_t MemoryBytes() const;
+};
+
+//! Builds a log map from a tail's records in log order (Add), its runs given at the end (Finish). A record at or past
+//! `last` (a data backup's LastLSN, the next record after the backup's; zero for no bound) is not the backup's and is
+//! passed over, as the fuzzy summary passes it over: a COMMIT there would end a transaction RESTORE rolls back (review
+//! of #743).
+class LogMapBuilder {
+public:
+	explicit LogMapBuilder(const Lsn &last = Lsn()) : last_(last) {}
+	void Add(const LogRecord &r);
+	LogMap Finish(const LogRuns &runs);
+	uint64_t MemoryBytes() const {
+		return map_.MemoryBytes();
+	}
+
+private:
+	Lsn last_;
+	LogMap map_;
+	bool has_block_ = false;
+	uint32_t block_vlf_ = 0, block_ = 0;		// the block of the record seen last
+	uint32_t previous_vlf_ = 0, previous_ = 0;	// the block with records before it
+};
+
+//! Whether `r` is one of the allocation pages' records recovery redoes beside any unit's rows (LogMap::allocation): a
+//! PFS byte (MODIFY_ROW in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) or its layout (FORMAT_PAGE).
+bool IsAllocationRecord(const LogRecord &r);
+
+//! Whether `r` is the BEGIN_XACT of a page split's system transaction (its name SplitPage, UTF-16).
+bool IsSplitBegin(const LogRecord &r);
+
+//! Spec 090 D11: records read again through a log map, one at a time in log order (a LogRecordSource's Next): the
+//! records of some allocation units along their spans joined (a block several of them share read once), and, when
+//! asked, the allocation records, merged by LSN. A record's bytes are valid until the next call.
+class MapRecordCursor {
+public:
+	MapRecordCursor(const RandomAccess &stream, const LogMap &map, size_t header_bytes, std::vector<uint64_t> units,
+					bool allocation);
+	~MapRecordCursor();
+	bool Next(LogRecord &out);
+	//! What its sources hold at most -- a block each (a log block is 60 KiB at most) and its records -- for the caller
+	//! to reserve (D17).
+	uint64_t MemoryBytes() const;
+	//! The same, known before one is made (its constructor reads the first blocks): a cursor with `allocation`'s.
+	static uint64_t MemoryBound(bool allocation);
+
+	//! One source of records (its units' spans, or the allocation records), a block of them at a time.
+	struct Source;
+
+private:
+	std::vector<std::unique_ptr<Source>> sources_;
+	//! The sources with a record, as a heap on their records' LSNs (the least on top): a partitioned table's many units
+	//! merged in O(log n) a record (review).
+	std::vector<Source *> heap_;
+	Source *last_ = nullptr;  // the source whose record Next gave last: advanced at the next call
+};
+
+//! Every record of allocation unit `unit`, read again from `stream` through `map` (its spans' blocks, their other
+//! units' records passed over), in log order. A block the runs do not hold, or that is not where the first pass
+//! found it, is a FormatError.
+void ForEachUnitRecord(const RandomAccess &stream, const LogMap &map, size_t header_bytes, uint64_t unit,
+					   const std::function<void(const LogRecord &)> &visit);
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

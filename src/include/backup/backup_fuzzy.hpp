@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_lsn.hpp"
 #include "backup/backup_page.hpp"
@@ -126,8 +127,10 @@ bool FormattedInTail(const FuzzySummary &tail, uint16_t file, uint32_t page);
 //! as MemoryBytes): a log backup's whole log is read here, and its caller reserves that memory as it
 //! grows and ends the read by throwing from it (an interrupt, a reservation refused).
 constexpr uint64_t SUMMARY_POLL_RECORDS = 4096;
+//! Spec 090 D11: `map`, when given, is the tail's log map, built by the same pass.
 FuzzySummary SummarizeLogTail(const LogTailReader &tail, const Lsn &first, const Lsn &last, const Lsn &checkpoint,
-							  const std::function<void(uint64_t bytes)> &poll = std::function<void(uint64_t)>());
+							  const std::function<void(uint64_t bytes)> &poll = std::function<void(uint64_t)>(),
+							  LogMap *map = nullptr);
 //! The same over records already read (the tests, the fuzz harness).
 FuzzySummary SummarizeLogRecords(const std::vector<LogRecord> &records, const Lsn &first, const Lsn &last,
 								 const Lsn &checkpoint);

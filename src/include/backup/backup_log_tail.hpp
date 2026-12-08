@@ -117,6 +117,46 @@ std::vector<LogElement> RowLogElements(const LogRecord &record, const std::strin
 
 class LogTailReader;
 
+//! Spec 090 D11: a run of a tail's log blocks lying one after another -- block id k at `offset` + (k - `first`) x 512
+//! -- in the address space of the stream the tail is read through (a family's data set, or the file). Each MQTL stream
+//! holds one VLF, its blocks contiguous (measured: 13 streams, 332 blocks), so a run is a stream's, or the part of one
+//! where its blocks follow one another; a record's position is then its LSN (LogRuns::Find).
+struct LogRun {
+	uint32_t vlf = 0;
+	uint32_t first = 0;
+	uint64_t offset = 0;
+	uint64_t length = 0;  // to its last block's end
+};
+
+//! The runs of a tail in log order, as a first pass over it records them (LogTailCursor::Runs).
+class LogRuns {
+public:
+	//! Block `id` of VLF `vlf`, `size` bytes at `offset`: the last run grown by it when it follows that run's last
+	//! block there, else a run of its own.
+	void Add(uint32_t vlf, uint32_t id, uint64_t offset, uint32_t size);
+	//! The run holding block `id` of VLF `vlf`, null when none does.
+	const LogRun *Find(uint32_t vlf, uint32_t id) const;
+	const std::vector<LogRun> &Runs() const {
+		return runs_;
+	}
+	uint64_t MemoryBytes() const {
+		return runs_.capacity() * sizeof(LogRun);
+	}
+
+private:
+	std::vector<LogRun> runs_;
+};
+
+//! Spec 090 D11: block `id` of VLF `vlf` read again from `stream` through `runs` into `out` -- its header's VLF, id and
+//! size checked against the run (a FormatError naming the stream and the offset when they disagree: the runs are
+//! another stream's), its sector parity restored. False when no run holds the block.
+bool ReadLogBlockAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, uint32_t vlf, uint32_t id,
+					std::vector<uint8_t> &out);
+//! The record at `lsn` read again: its block into `block`, which `out`'s bytes point into while it is kept. False when
+//! no run holds its block or the block has no record at its slot.
+bool ReadLogRecordAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, const Lsn &lsn,
+					 std::vector<uint8_t> &block, LogRecord &out);
+
 //! What a cursor holds while it reads: the chunk it reads the stream by (4 MiB, a block never cut across
 //! two) and one block beside it, for the memory its caller reserves (D17).
 constexpr uint64_t LOG_CURSOR_BYTES = (4ull << 20) + (64ull << 10);
@@ -130,6 +170,10 @@ public:
 	//! The next record, false after the last; its bytes are valid until the next call. After the last, what its
 	//! stream holds read ahead is let go.
 	bool Next(LogRecord &out);
+	//! Spec 090 D11: the runs of the blocks read so far (all of the tail's once Next returned false).
+	const LogRuns &Runs() const {
+		return runs_;
+	}
 	//! Spec 097 task 5: what its stream holds read ahead let go, for a reader that stops before the tail's end and
 	//! keeps the cursor (restore mode's first pass stops at LastLSN while the second reads); reading on reads without.
 	void StopReadingAhead() {
@@ -157,6 +201,7 @@ private:
 	//! asked once, at the first chunk.
 	std::unique_ptr<InOrderReads> ahead_;
 	bool ahead_asked_ = false;
+	LogRuns runs_;
 };
 
 //! The log tail of one backup file: its MQTL streams' data (each less its 2-byte lead-in), in file
@@ -187,6 +232,10 @@ private:
 	std::vector<Span> spans_;
 	uint64_t bytes_ = 0;
 };
+
+//! A record's fields from its bytes (`length` of them at `r`, its header first, its fixed part checked to lie within
+//! them by whoever cut it from its block): all of LogRecord but its LSN and its block's size.
+void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record);
 
 //! The records of one log block of `size` bytes at `block` (sector parity already put back), each
 //! given to `visit`; `where` names the block in a FormatError. What ForEach does per block: the

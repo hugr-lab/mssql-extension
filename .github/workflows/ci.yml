@@ -897,6 +897,11 @@ jobs:
       - name: Backup SQL tests through the read-ahead (make test-backup-read-ahead)
         run: make test-backup-read-ahead
 
+      # Spec 090 D11 step 1.5b: every backup SQL test again with each table's recovery by page, the path only a table
+      # past an eighth of memory_limit takes otherwise. Counted as the lanes above.
+      - name: Backup SQL tests with recovery by page (make test-backup-by-page)
+        run: make test-backup-by-page
+
       - name: Upload Extension Artifact
         uses: actions/upload-artifact@v7
         with:

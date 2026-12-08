@@ -318,6 +318,38 @@ SELECT status, count(*) FROM mssql_backup_transactions('test/data/backup/log.trn
 ----
 committed	24
 
+# --- mssql_backup_transaction_records: a table's records read through the log map (spec 090 D11 step 1.5a) ---
+# A filter on table_name, schema_name or allocation_unit reads those units' records alone; the rows are those of the
+# same filter the function cannot see (`|| ''`), record bytes included.
+query II
+SELECT count(*), sum(hash(lsn, record)) = (SELECT sum(hash(lsn, record))
+	FROM mssql_backup_transaction_records('test/data/backup/tail_window/tail_window_full.bak')
+	WHERE table_name || '' = 'parallel_open')
+FROM mssql_backup_transaction_records('test/data/backup/tail_window/tail_window_full.bak')
+WHERE table_name = 'parallel_open'
+----
+258	true
+
+query II
+SELECT count(*), bool_and(octet_length(record) > 24)
+FROM mssql_backup_transaction_records('test/data/backup/tail_window/tail_window_full.bak')
+WHERE schema_name = 'dbo' AND table_name = 'filler' AND allocation_unit = 72057594055098368
+----
+128	true
+
+# Filters that keep no unit: no row, no record of the log read again.
+query I
+SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tail_window/tail_window_full.bak')
+WHERE table_name = 'filler' AND allocation_unit IN (0, 1)
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tail_window/tail_window_full.bak')
+WHERE table_name = 'no_such_table'
+----
+0
+
 # --- mssql_backup_transaction_records: the open transaction's records, the row images decoded ---
 
 query TT

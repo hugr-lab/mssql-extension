@@ -329,7 +329,7 @@ BACKUP_CATALOG_SRCS=(
 # Values stored off row (PR 3): the walker above and the `_mssql_lob` map.
 BACKUP_LOB_SRCS=("${BACKUP}/backup_lob_map.cpp")
 # The log tail (spec 085 PR 5): its blocks and records, and D11's summary of them.
-BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_fuzzy.cpp")
+BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_log_map.cpp" "${BACKUP}/backup_fuzzy.cpp")
 BACKUP_OBJS=""
 if want backup_mtf || want backup_container || want backup_xpress || want backup_page || want backup_catalog ||
 	want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_recovery ||
