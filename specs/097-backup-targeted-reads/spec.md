@@ -1,7 +1,7 @@
 # Spec 097: targeted, parallel reads of a backup's containers
 
-Status: **implemented and measured**, 2026-12-07: tasks 1-6, 8 and 9 below, task 7 in spec 088 (7b); what is left
-is task 10 (a PR of its own) and *Later*. PR 1 implemented 2026-11-30 (D1, D2, D4 at the open by priming, task 3). Draft since
+Status: **implemented and measured**, 2026-12-07: tasks 1-6, 8 and 9 below, task 7 in spec 088 (7b), task 10's
+items 1, 4, 5 (A) and 6; what is left is task 10's deferred items (2, 3, 5's B) and *Later*. PR 1 implemented 2026-11-30 (D1, D2, D4 at the open by priming, task 3). Draft since
 2026-11-29. Amends spec 085 (DQ-41, D4a, the option table, § Security; marked there) and,
 once #670 lands, spec 087's container forms. Depends on PR #688 (containers in any BLOCKSIZE, their SFMBs located from
 the file) and, for the encrypted and TDE forms, on #670 (spec 087: E4c's block kinds `0x31` / `0x33` / `0x61` /
@@ -1315,6 +1315,457 @@ The same rows in every run. A plain file has no container, so strict changes not
 
 **Left**: task 10 below, with what the columnstore and the values off row showed.
 
+## Task 10, step 1 (2026-12-07): a blob's leaves read ahead
+
+Task 9 measured a large blob -- a value stored off row, a columnstore's segment or dictionary -- read by one task a page
+at a time: 14 values of 8-32 MB at 100 ms in 20 s with 1-2 GETs in flight.
+
+**Built** (the owner's go-ahead, 2026-12-07).
+- `LeavesReadAhead` (backup_lob, DuckDB-free). Before an assembling walk of a value of `min_bytes` or more, the value is
+  mapped (`LobWalk::MapOnly`) and its leaves' pages kept in the walk's order. The walk's fetch reads a window of leaves
+  ahead (`LobLeavesRead`) when it reaches the window's first leaf. During the map, a node's children of links are read
+  ahead before the map reads the first: the walk now tells its sink a node's children before it descends
+  (`LobSink::Children`, asked only of a sink that wants them: `WantsChildren`), so a level of the tree is a round, not a
+  page after another. A map that fails, whatever the error, gives the walk its own fetch: the walk meets in its own
+  order what it met before (a pending leaf before a later page's I/O error is NULL under `fuzzy := 'warn'`, as it was)
+  and says it as it did.
+- `LeavesAheadFor` (backup_files, DuckDB):
+  - `min_bytes` is three cache blocks, 6 MiB with DuckDB's default.
+  - A window is as large as `BoundFile::ReadInOrder`'s wave, up to 16 × 8 MiB, but every thread's together a sixteenth
+    of `memory_limit` at most: each of DuckDB's threads may walk a value at once.
+  - Its read takes the extents a window's leaves lie in, each once, through the first of its leaves' pages that is
+    live. It cuts them into up to 16 runs read side by side (`RunSideBySide`). Each run's extents are read in turn by
+    `PageStore::PrefetchExtent`, located as the decode locates them, not decoded, and kept by DuckDB's external file
+    cache for the walk.
+  - Errors are dropped, and an interrupt ends a run.
+- Where:
+  - the scan's values off row (`RecordStager::ReadLeavesAhead`, its three assembling walks);
+  - a columnstore rowgroup's blobs (`RowgroupReader`: segments, dictionaries and values off row, through `ReadBlob` /
+    `ReadOffRowEntry`).
+
+  Both only where `LeavesAheadPay`: not `max_threads := 1`, DuckDB's threads more than 1 and ASYNC threads, and as
+  `ReadAheadPays` -- a
+  remote file whose reads are kept, a container read by the search (`MSSQL_TEST_BACKUP_READ_AHEAD=1`: a local one
+  too). Restore mode's and the change listing's walks are as before.
+- Task 10's item 7 is dropped (the owner, 2026-12-07): `ColumnstoreReadBound` reads IAM pages the open already holds.
+  A test that failed every read inside side-by-side jobs found none of its reads reaching the file.
+
+**Measured** (MinIO behind the delay proxy, main against this, open + scan, the median of 5 runs, of 3 where marked; the
+same rows and GETs):
+
+| | 20 ms | 100 ms | in flight |
+|---|---|---|---|
+| 14 values of 8-32 MB, MS_XPRESS | 5.8 → 4.2 s | 20.2 → 10.8 s | 2 → 13 |
+| 14 values of 8-32 MB, plain | 4.9 → 3.2 s | 17.8 → 9.6 s | 1 → 13 |
+| one column of 8.4 MB segments, plain | 1.28 → 1.07 s | 3.4 → 3.0 s | 4 → 7 |
+| one column of 8.4 MB segments, MS_XPRESS (3 runs) | 1.36 → 1.25 s | 4.1 → 4.0 s | 4 → 5 |
+| CCI of 10M rows, every column (one column's segments 6.4 MB) | 1.58 → 1.71 s | 3.84 → 3.59 s | 38 → 40 |
+| CCI of 10M rows, one column (3.2 MB segments: not read ahead) | 1.39 → 1.57 s | 4.23 → 4.01 s | 12 |
+| 10,000 values of 24 KB (3 runs: not read ahead) | 1.95 → 1.94 s | 4.05 → 3.95 s | 15 |
+
+- The rows read through main's code differ by the lab's spread, about 0.2 s at 20 ms.
+- A first build read ahead a value of one cache block or more. The columnstore of 10M rows (segments of 1-3 MB) then
+  read 1.3 → 1.8 s at 20 ms (3 runs: 1.1-1.6 s against 1.0-1.8 s), so the threshold is three blocks: below that a map
+  round and a leaves round cost about what the blocks one after another do.
+- Why 2× and not more:
+  - a value is still three rounds -- its root, a level of internal pages, its leaves;
+  - a chunk's values are read one after another;
+  - a compressed segment's blocks are located by the search before they are read, which reading ahead does not take
+    out (MS_XPRESS segments: no gain).
+
+- A fresh review (no bug found), fixed:
+  - Every value off row walked copied the scan's fetch, and every node of links built its children's list, read ahead
+    or not. Now `AssembleFetch` hands the fetch itself over where nothing is read ahead, and the walk lists children
+    only for a sink that wants them. Measured locally, within the spread: 10,000 values of 24 KB 0.097 / 0.105 s,
+    the 14 large values 0.52 / 0.55 s.
+  - A window was a single reader's wave. Each task's now has its share of the sixteenth.
+  - The map let an error other than a FormatError out (a later page's I/O error before a pending leaf's NULL).
+  - With no ASYNC threads the windows were read on the walk's thread: the map's round for nothing.
+  - A test could not fail on what it named: the map's own refusal is now checked to throw nothing.
+
+**Tests.**
+- `test_backup_lob`: a value read ahead is the value. A level's nodes are read ahead before the map reads the first, and
+  each window of leaves before the walk reaches its first leaf. Under `min_bytes`, or with no read, the walk is as
+  before. A tree the map refuses gives the walk's own error.
+- `test_backup_warm_gate` (the fake remote file system, 64 KiB cache blocks): the threshold and window, and the leaves'
+  extents read side by side (16 extents, 13 at once). The walk then reads them from DuckDB's cache: 1 read against 23
+  with nothing read ahead. The one read is an extent `PrefetchExtent` does not find, by its contract never `expected`.
+  The test also found the first build reading an extent through its first listed page only, which may not be live.
+
+**Step 2 (2026-12-07): a page's values together.** A value was still three rounds and a page's values were read one
+after another.
+- `ReadValuesLeavesAhead` (backup_lob, DuckDB-free): the values a page's rows store off row are mapped side by side
+  (`RunSideBySide`, in at most 16 runs, each reading through the store's own `ReadLive`, which several threads may use). Then the
+  leaves of those of `min_bytes` or more are read ahead together, one window in the rows' order. A value past the window
+  has its own read ahead as its walk reads it (step 1); a value whose map fails is left to its walk.
+- The scan (`ReadPageValuesAhead`): when a task takes a page, every live slot's row is read once more for its projected
+  pointers (`RecordStager::CollectOffRow`), copied, before the rows are staged. Only where the leaves are read ahead and
+  the scan reads a MAX type's values (`ScanGlobalState::max_values`; the reviews of the branch and of #744 below), and
+  only values whose pointer says their length (not behind a 16-byte root pointer). A row the read refuses ends the
+  collection: the staging reads it again and says what is wrong.
+- Measured (main against this, 5 runs on MinIO, 3 on R2, open + scan; the same rows and GETs):
+
+| | 20 ms | 100 ms | R2 | in flight |
+|---|---|---|---|---|
+| 14 values of 8-32 MB, MS_XPRESS | 5.0 → 2.2 s | 19.2 → 6.0 s | 38.5 → 31.3 s | 2 → 15 |
+| 14 values of 8-32 MB, plain | 4.1 → 1.5 s | 16.8 → 4.0 s | 36.5 → 29.8 s | 1 → 16 |
+| 10,000 values of 24 KB, MS_XPRESS | 1.46 → 1.51 s | 3.72 → 3.63 s | 37.5 → 35.6 s | 15 |
+
+  Step 1 alone gave 10.8 and 9.6 s at 100 ms. Over R2 from here the link's bandwidth bounds the read either way.
+- A fresh review (no bug found), fixed:
+  - A job a pointer: a page of hundreds of small values scheduled hundreds of tasks to map none. The candidates are now
+    chosen on the calling thread (a root pointer, or a pointer saying `min_bytes` or more), mapped in at most 16 runs.
+  - A page's rows were read twice where no value off row was projected (`SELECT id` over a table with a (max) column):
+    not now (`RecordStager::HasVarColumns`).
+  - The maps' pages, read on ASYNC threads, filled the threads' own windows (`SourceAccess`'s 4 × 256 KiB a thread): now
+    read for the file layer's cache only (`DirectReads`, as `PrefetchExtent`'s).
+  - The maps asked for no interrupt: a page of values of gigabytes mapped on for tens of seconds after Ctrl-C. Now each
+    page they read asks.
+  - The test's value under `min_bytes` was a level-0 root, which a map reads nothing of: now a level-1 one, its node
+    checked unread.
+- `test_backup_lob`:
+  - two values are each mapped (a level's nodes read ahead), then their leaves read together in order;
+  - one window;
+  - a value under `min_bytes` (its length known from its pointer) is not mapped, its node not read;
+  - one value of `min_bytes` or more, or none: nothing at all;
+  - a value whose map fails is left to its walk, nothing thrown.
+
+**A compressed columnstore: where its time goes** (2026-12-07, measured, nothing kept). One column of the 8.4 MB
+segments under MS_XPRESS at 100 ms is 9-10 rounds of 2-3 GETs, in main and in step 2 alike, against 4 for the plain
+file.
+- The leaves are not the cost. A segment's 132 extents are read ahead in one round (about 230 ms); for half of the
+  segments they are already cached.
+- The rounds are the search's. Locating the root and internal pages of a tree in a new part of the file took 4-6 probes
+  one after another; one run of a single extent took 916 ms.
+  - Traced for one extent: an interpolated probe fell 100 extents short, a bisection, an interpolated probe 13 short, a
+    bisection, then 2 short.
+  - The interpolation takes the groups between two samples as stored alike, and other tables' groups there compress
+    otherwise.
+  - The bisection after a probe that left more than half of the interval spends a round to learn little.
+  - Two threads (a walk and a read ahead) also searched one extent at once.
+- Tried, measured, not kept (patches in the session's scratchpad):
+  - Probes aimed by the GAM's count of allocated extents, not their numbers (`AllocationMap::AllocatedBetween`, a
+    ranker on a full's pass 1): no change, as there were no free extents between the samples.
+  - The next probe aimed by the bytes an extent took between the bound below and the group a probe found short of the
+    extent, not a bisection: the cold searches traced fell from 829 steps to 139.
+  - A secant through the last two groups found, on either side.
+
+  Open + scan at 100 ms, 5 runs interleaved (main / local step / secant):
+
+  | | main | local step | secant |
+  |---|---|---|---|
+  | CCI of 10M rows | 3.33 s | 3.33 s | 2.93 s |
+  | 8.4 MB segments | 3.85 s | 3.65 s | 3.60 s |
+  | t1m, MS_XPRESS | 1.35 s | 1.34 s | 1.54 s |
+  | t1m, ZSTD | 1.58 s | 1.57 s | 1.56 s |
+
+  The synthetic search tests: a cold lookup where two halves are stored otherwise in at most 13 / 10 reads (150 / 135
+  in all), geometric extent numbers in 15 / 17. Gains of up to 12 % here and a 14 % loss there, in the core every
+  compressed read goes through: not kept.
+- So a compressed columnstore at a cloud's latency is bound by its search's rounds. Fewer of them needs the search to
+  know more before it probes (a block map kept across statements, *Later*), not a better aim.
+
+**Task 10's item 2, the open's small reads sized by the reader: deferred** (owner, 2026-12-07, after this analysis).
+- DuckDB sizes a cached read by the handle (`FileOpenFlags`'s `RequestSizing`), so the open's small reads would need a
+  second handle a file. A remote file's second handle is another HEAD, a round more at every open.
+- Exact reads also lose the 2 MiB block's neighbours that the open's next reads find in the cache today:
+  - task 6 measured `external_file_cache_request_sizing = 'EXACT'` making an open twice as slow at 20 and 100 ms;
+  - on R2 from here it took 4-6 s off a plain or stored open, but a compressed `t1m` scan read 2.25 -> 3.15 s.
+- It pays where bandwidth bounds the link and costs where latency does. DuckDB keeps an estimate of both
+  (`CachingFileHandle::TryGetNetworkThroughput`), which an adaptive version would need, ready at the open. Not built.
+
+## Task 10, item 4 (2026-12-07): a ranked open of a file of terabytes
+
+Task 9 measured a ranked pass's GAMs read one after another at the open: a group an interval, each found where the
+extents of the intervals before it put it. A plain backup of one family, a stored encrypted container (D3), and a
+differential's first pass are ranked this way. At 100 ms each way that is about a quarter of a second an interval: about
+a minute for 1 TB.
+
+**Built** (the owner's go-ahead, 2026-12-07): a warm-up ahead of the unchanged chain (`RankedPassBuilder::
+StartGamWarmUp`, `WarmGams`).
+- A full's file of four GAM intervals or more (`LOCATED_INTERVALS`, 16 GB) within its recorded Size has its later
+  intervals' GAM groups read side by side before the chain reaches them.
+- What the warm-up reads is kept by the file layer's cache, where the chain, as it was, reads it again: a group warmed
+  is a read with no round. Nothing is held in memory but where the groups read lie, and nothing in the map changes. A
+  group warmed wrongly or not at all costs the chain its read in turn, as before, and the warm-up's own reads.
+- In waves (the owner's point: every read tells where a group lies, and narrows every other search, not only its
+  own). Each wave reads, as one `RunSideBySide` of a job a group, the groups `GamProbes` places for every GAM not read
+  yet, from every group the waves before it read, whichever GAM's they were.
+- Placing (`GamProbes`). A full always copies the extents that hold allocation pages, an interval's first and each PFS
+  page's (`AllocationExtents`). Between the nearest groups read below and above a GAM, it lies in a range their
+  extents bound:
+  - its top is where a stretch packed from the group below puts it: a dense file, or what lies after a hole;
+  - its bottom is where a stretch packed up to the group above puts it (what lies before a hole), or, with no group
+    above, an empty one up to the file's end (a file grown ahead of its rows);
+  - between them, where the share of the extents copied between the two groups puts it: free extents at random;
+  - the first wave reads the top only, which in a packed file is the GAM; the next ones the bottom too, where a group
+    above or the file's end has been read, and the point between, where a group above has.
+- At most `LOCATE_WAVES` (3) waves, one fewer for up to `FEW_INTERVALS` (9) GAMs, where the chain's reads in turn are
+  few; at most three reads a GAM a wave (`WARM_READS_PER_GAM`, 7 in all).
+- In windows (the third review: at 16 TB the reads ahead were 8-40 GB of cache before the chain read any, and the
+  blocks fetched first, the ones the chain reads first, would be evicted). A window holds the GAMs whose reads, seven
+  cache blocks each at most, fit 1/16 of DuckDB's memory limit (`warm_memory` -> `PageIndexOptions::warm_bytes`; 73
+  GAMs of 1 GB). The first is warmed before the chain; each next one when the chain reaches it, from where the chain's
+  rank puts its first GAM, which its first wave reads beside the others. A window of fewer GAMs than would save the
+  chain a round (nine, or the file's) warms nothing.
+- A warm-up raises nothing (`WarmUnits`'s way). A format error is the chain's to meet; any other is handed to the DuckDB
+  layer (`ReportWarmUpErrors`), skips the wave's reads not begun, and ends the file's warm-up. The jobs read for the
+  file layer's cache, not their threads' windows (`DirectReads`).
+- Not for a differential: its DCM marks what it carries, and it leaves out intervals that did not change.
+- Not where reads side by side do not pay (`WarmUpsPay`): a serial scope, DuckDB's threads 1, reads nothing keeps.
+- Modelled on the third review's replica of the C++ (a round a 2 MiB block not yet fetched, the jobs over 16 threads and
+  the caller; one window), 250 intervals, the chain's 249 rounds and about 500 MB (the fourth review modelled windows
+  of 9, 18 and 73 GAMs over 100 intervals: below the chain's 99 rounds in every layout, the worst 85):
+
+  | layout | rounds | bytes |
+  |---|---|---|
+  | packed | 15 | 0.5 GB |
+  | three holes / twenty holes | 33 / 41 | 1.0 / 1.1 GB |
+  | grown ahead of its rows (10% used) | 16 | 0.5 GB |
+  | 2% / 30% of the extents free at random | 67 / 87 | 2.2 / 2.6 GB |
+  | each interval half used | 78 | 2.6 GB |
+  | four files, 10% used each | 143 of 996 | 4.7 of 2.0 GB |
+
+  A file of 5-9 intervals heavily fragmented (twenty holes in 20 GB, 30% free at random) takes up to two rounds more
+  than its chain, and at four threads a large one 30% free at random 270 of 249: the warm-up's reads miss and the chain
+  reads every GAM as before. Up to about 0.5% free at random, and every layout of whole tables (packed, holes, grown
+  ahead), it saves most of the chain's rounds.
+- Six builds were dropped before this one:
+  - Locating by the pass's search (`PassSearch` over a `FilePassMedium`): its guess missed by a group and its bisection
+    spent about 14 reads an interval, 5 intervals opening 2.17 -> 4.52 s at 100 ms.
+  - Locating, then checking the chain over what was found, with one fallback for the whole file. A fresh review found
+    its search failing on most common layouts in a model (a pre-grown 1 TB file, a half-full one, random density), each
+    failure throwing every read away, and its test never taking the located path.
+  - Keeping the located groups for the chain to take where its rank says. It was correct, but it held 64 KB an interval
+    outside DuckDB's accounting (256 MB at 16 TB), and its phase cost more rounds than the chain on files of few
+    intervals (the second review).
+  - A dense file's single probe of one group missed its GAM by a group across a 2 MiB cache block's edge, and 5
+    intervals opened slower (2.12 -> 2.33 s at 100 ms).
+  - A search of up to eight reads a GAM, each on its own, with a window of eight groups for a file of up to nine
+    intervals (2.11 -> 1.49 s for 5 intervals, 4.76 -> 1.94 s for 16). The third review modelled it: its searches
+    converged only on packed or empty stretches, and a file with free extents scattered, or holes in every interval,
+    took more rounds than the chain and five to eight times its bytes; a window missed after any hole.
+  - Waves of the range's two ends only, with no window. The fourth review's replica: with free extents at random both
+    ends lie the free share of the distance away, and 30% free at random took 313 rounds of 249; nothing capped its
+    reads against memory.
+- The fourth review also found a later window's first wave reading a range's bottom and the point between beside its
+  top (from the points the windows before it left), up to 29% past the window's share: every window's first wave reads
+  the top only. The fuzz harness of the page index never reaches the warm-up (at most 32 groups; a full file of four
+  intervals is at least 190); its reads parse nothing the chain does not parse again.
+
+**Measured** (MinIO behind the delay proxy, the open, 3 runs; the same pages and rows):
+
+| | 20 ms | 100 ms | GETs |
+|---|---|---|---|
+| plain, 16 intervals, sparse (a 64 GB file nearly empty; 80 MB backup) | 1.23 → 0.69 s | 4.76 → 1.81 s | 30 → 38 |
+| plain, 5 intervals, dense (an 18 GB file, 16 GB of rows; 17 GB backup) | 0.66 → 0.57 s | 2.12 → 1.70 s | 27 |
+| plain, 1 interval (`eb_plain`) | as before | as before | 24 |
+
+The dense file takes two waves: each GAM lies a group below where its number puts it, a free extent before it, and
+across a 2 MiB cache block's edge. At 1 TB (about 250 intervals) the GAMs are a few windows of three waves each on
+DuckDB's ASYNC pool where they were 250 reads in turn. Not measured at that size: a plain backup of a 256 GB database
+did not fit the lab's disk.
+
+**Tests** (`test_backup_page_index`; the side-by-side runner counted under an RAII guard):
+- eleven nearly empty intervals: the header scan's map, each later GAM group read ahead of the chain, in at most three
+  waves of at most seven reads a GAM in all;
+- five packed intervals: the same map, the four later GAMs read by one wave of four reads;
+- five intervals packed but for two holes: the same map, each later GAM read by the second wave;
+- eleven intervals packed but for one extent in 50 free at random: the same map, most later GAMs read ahead within
+  three waves;
+- twenty-one intervals, a window of ten GAMs: the same map, each later GAM read ahead, the first window's waves before
+  the chain reads its tenth GAM and the second's after it, no wave past three reads a GAM of its window; a window of
+  eight: nothing read ahead;
+- three intervals: the same map, nothing read ahead;
+- eleven intervals with the fourth's GAM not a GAM page: refused by the chain, nothing thrown;
+- eleven intervals with an allocated extent not copied, every later GAM a group short of its rank: refused as the chain
+  refuses it;
+- eleven intervals with an I/O error on the first probe: the wave's other reads skipped, no wave after it, nothing
+  thrown, the same map.
+
+## Task 10, item 5 (2026-12-07): the plan read ahead further
+
+Measured first (main, the lab's MinIO behind 100 ms each way, 16 threads, a trace of the scan's GETs):
+- A plain t10m scan keeps ~59 GETs in flight, its 297 blocks in ~6 rounds: bound by the lab link's bandwidth, nothing
+  to gain from rounds.
+- An MS_XPRESS t10m scan reads its 69 blocks in 14 rounds, 5-9 GETs a round, 3.4 s (0.75 s with no delay). DuckDB's
+  read ahead charges a job 16 MB at least (`ScanReadAhead::MINIMUM_JOB_IO_CHARGE`), so its 57 jobs hold about 26 MB of
+  compressed units -- about 13 cache blocks -- and each job finds its first block by a probe, then reads it: two
+  rounds a job. The ASYNC pool (64 threads) is not the bound.
+- An MS_XPRESS t1m scan reads its 7 blocks in 3 rounds: the table's start, its IAM pages and its first units'
+  searches, one after another.
+
+Three ways, the owner's order (2026-12-07): **A**, task 6's sweep asked by the scan; then **B**, the plan's units
+warmed in waves ahead of the jobs, as item 4 warms the GAMs (any table, the start of a small one); not C, larger units
+for a compressed pass (coarser decode for small tables, more rounds in a job).
+
+**A, built.** The scan asks task 6's automatic sweep with its table's extents (`SweepForScan`):
+- When: once `SweepAfter` units are taken -- an eighth of the units the catalog's count puts in the table, one at
+  least and eight at most -- and a task comes back for its second (`ClaimUnitAhead`), in the background, a task of the
+  scan's own ASYNC executor (`ScheduleSweepForScan`, `ScanGlobalState::sweep_executor`), while the tasks decode: no
+  task waits for it. A scan that ends (a LIMIT met, an error, a result closed) stops it at its next wave as its state
+  goes (`read_ahead_stop`, `SweepStopScope`: the pass left unswept, not given up) and drains it -- a sweep not started
+  does not run -- the drain waiting for the wave in flight (up to 16 ranges of 8 MiB). Asked first on the task itself,
+  which a `LIMIT 100000` of a 3 GB pass then held to the pass's end; then on the read ahead's executor, whose jobs'
+  drains run its queued tasks inline, on a scan's thread or at an early teardown before the stop is set (the reviews
+  of the branch). Measured at 100 ms (the machine loaded): t10m 3.66 -> 2.06 s as before; a `LIMIT 100000` 1.67 ->
+  1.47 s, a `LIMIT 10` 0.22 s either way. A query done with its first chunks (a LIMIT, an EXISTS) ends with each task holding its
+  first unit, and none comes back: it reads as before. Built first at the scan's init, before its first unit (a LIMIT 10
+  waited for the whole pass, and the sweep's reads overlapped no decoding: 10-17% slower behind no delay), then at the
+  eighth unit taken (16 tasks take eight in their first wave: a LIMIT swept all the same) -- the two reviews.
+- Its extents: its partitions' units' IAM chains, read side by side (`TableExtents`; the in-row unit's list kept for the
+  scan, `ListUnitPages`, an off-row unit's count, `UnitPageCache::PageCount`), each extent once; the LOB units' only
+  where the scan reads a large value (a MAX type, text, ntext, image), the row-overflow units' where it reads a
+  variable-length one (`RecordStager::HasVarColumns`): a `count(*)` of a table whose LOB pages are most of the pass, or a
+  `SELECT id, title` beside its `nvarchar(max)`, would have swept the pass for its in-row pages (the reviews). The
+  `_mssql_lob` column maps trees, their leaves not read: none counted.
+- Where: the scan reads ahead (`ReadAheadPays`: a remote file whose reads are kept, a container read by the search,
+  side by side), the searched passes a sweep may read fit a quarter of `memory_limit` by their compressed bytes (the
+  container's, `PassMedium::End - Begin`, summed over them: a stripe's families are swept together; a larger set the
+  file cache would let go before the scan read it again, every byte read twice). Not a columnstore's scan (its blobs
+  read side by side, 088 7b, its projected columns' only), a restored model's (its lists built anew each time over the
+  recovered store) nor a differential's (its extents lie in its own passes and its full's, which the count would set
+  against the full's groups -- the review).
+- Its share, counted two ways (`PageIndex::SweepWanted`): the cache blocks the samples place the extents in (task 6), or
+  -- for a pass that carries every allocated extent, a full's pass 1 of one family (`IndexedPass::carries_all`) -- the
+  extents themselves against its groups. The placement interpolates by extent number and missed where the file holds
+  unallocated extents: t10m's extents, 89% of the pass's groups, were placed in 48% of its cache blocks. Not a
+  differential's pass (what it carries is its DCM's) nor a stripe's family (a share).
+- Asking fails nothing but an interrupt (one that came back through a read's ErrorData too): a chain that cannot be read
+  is left out, the scan meeting it in its own words.
+
+**Measured** -- the first build, swept at the scan's init (the lab's MinIO, 16 threads, medians; the same rows, by count
+and a digest of every row's hash):
+
+| t10m | 0 ms | 5 ms | 20 ms | 100 ms |
+|---|---|---|---|---|
+| MS_XPRESS | 0.84 -> 0.92 s | 0.96 -> 0.98 s | 1.24 -> 1.04 s | 3.44 -> 1.58 s |
+| ZSTD | 0.95 -> 1.11 s | 1.13 -> 1.12 s | 1.39 -> 1.23 s | 3.83 -> 2.03 s |
+| TDE, MS_XPRESS | | 0.94 -> 1.00 s | | 3.57 -> 2.00 s |
+| encrypted, MS_XPRESS | | | | 3.61 -> 2.17 s |
+
+- 9% more bytes (150 against 138 MB: the pass's other data), 75 GETs against 69, 64 of them at once.
+- Behind no delay at all the sweep reads the file before the scan decodes it, where the probes overlapped the two:
+  10-17% slower. Behind 5 ms, a nearby region's object storage, within 6%.
+- t1m (7 blocks of the 140 MB pass), plain, encrypted stored: no sweep, as before (three runs each; a first run's
+  outliers at 100 ms were the lab's noise).
+
+**Measured** -- as built, asked at a task's second unit (three runs interleaved, medians; the machine loaded, a load
+average of 20-27, so the absolute times above and here differ; every result equal):
+
+| t10m | 0 ms | 5 ms | 20 ms | 100 ms |
+|---|---|---|---|---|
+| MS_XPRESS | 1.00 -> 0.93 s | 1.09 -> 0.99 s | 1.49 -> 1.22 s | 3.55 -> 2.02 s |
+| ZSTD | 1.21 -> 1.13 s | 1.19 -> 1.16 s | 1.46 -> 1.39 s | 3.80 -> 2.29 s |
+| TDE, MS_XPRESS | | | | 3.70 -> 2.18 s |
+| encrypted, MS_XPRESS | | | | 3.57 -> 2.05 s |
+
+- No delay slower now: the sweep's ranges are read while the units read ahead decode.
+- At 100 ms slower than the first build (1.58 s): the first units are found by their probes, about 60 units read ahead
+  before the sweep starts.
+- A `LIMIT 10` and an `EXISTS` of t10m at 100 ms: 1.64 / 1.63 s on main, 1.60 / 1.68 s, the same 17-18 GETs, 34-36 MB.
+
+**Tests.**
+- `test_backup_sweep`: `SweepWanted` wants a pass that carries every allocated extent where the extents are half its
+  groups, placed in few regions as they are; one short of half not, nor a pass that carries a share. Through DuckDB, a
+  full's searched pass 1 of one family carries every allocated extent, a stripe's families do not, a differential's
+  full's does.
+- `test_backup_warm_gate`: through the fake remote file system, a scan asks the automatic sweep once with its table's
+  extents (a declining sweeper; at a task's first unit, `SetScanSweepAtFirstUnit`, the samples' tables being a unit or
+  two -- without it the sample's scans ask nothing): `count(*)` its in-row extents only (1), `SELECT *` its json off row
+  too (90); not under `max_threads := 1`. The extension's own sweeper (asks naming extents only): the pass of a backup
+  opened under `max_threads 1` and kept, unswept, is swept by the scan's ask in the background, the rows the local
+  file's (under `SetScanSweepAtFirstUnit` the scan's state runs its queued sweep to its end before it stops it, so
+  the check does not depend on the scan's pace). `test_backup_sweep`: a sweep asked under a stop already set sweeps
+  nothing, the pass neither swept nor given up, and asked again sweeps it. The LIMIT's behaviour is the lab's measurement above (no committed sample has a table of more units than
+  tasks).
+- The review of the branch also narrowed step 2 (a page's values off row read ahead together) to a scan that reads a
+  large value (`sweep_lob`: a MAX type, text, ntext, image): a row-overflow value is at most 8,000 bytes, never past
+  the threshold, and its pages' rows were read twice for nothing. And `test_backup_warm_gate` now reads values past the
+  threshold remotely (over 16 KiB cache blocks, the samples' 70-80 KB values: heaps and clustered columnstores of
+  `columnstore_more`), every row the local file's -- through `LeavesReadAhead` and `ReadValuesLeavesAhead`, traced.
+
+**The review of #744** (at f8e8d8e6; the fixes 2026-12-08):
+1. A page's maps held every value's whole leaf list, unreserved, though the window takes `window_pages` leaves: a
+   crafted page of about 500 root pointers to one tree of a million one-byte leaves, about 500 × 8 MB; a real page of
+   values of 1 GB about 1 MB a value. A value's map now stops at the leaves the window can still take (`MapLeaves`'
+   `max_leaves`, its length then the one its root claims), a run once its own values' fill a window (the window takes
+   them in the rows' order), and a value left out is let go at once: the maps hold 16 windows' leaves at most (2 MiB
+   at a 128 MiB window). Not reserved: bounded by the window, itself a share of a sixteenth of `memory_limit`.
+2. An interrupt a map met was dropped with the job's other errors: `ReadPageValuesAhead` asks for it once the maps are
+   done, and the scan's off-row fetch, once it has seen one, throws at every later fragment (a value's map in
+   `LeavesReadAhead` drops it too, and the walk asked again only 256 fragments later).
+3. A value behind a 16-byte root pointer was a candidate whatever its length, which only its root says: each such
+   value's root was read once more, a round of tasks a page. Measured on a synthetic plain backup over MinIO
+   (300,000 `text` values of 36-288 bytes; 32 `image` values of 8 MB), the scan, medians of 3:
+
+| roots mapped → left out | none | 20 ms | 100 ms |
+|---|---|---|---|
+| small `text` | 1.09 → 0.43 s | 1.18 → 0.58 s | 1.93 → 1.52 s |
+| `image` of 8 MB | | 2.49 → 3.54 s | 7.59 → 12.64 s |
+
+   Roots mapped where the task's last page of them held a large one kept both (0.59 s, 2.48 s, 7.20 s), but text,
+   ntext and image are of the past (owner, 2026-12-08): root pointers are left out, a large one read ahead by its own
+   walk (step 1), and a page's rows read twice only where a MAX type is projected (`ScanGlobalState::max_values`). A
+   MAX value lies behind a root pointer only under `large value types out of row`; it too is then read ahead alone,
+   its page's rows read twice for nothing (measured on the text table with the gate on its columns, against off:
+   0.56 / 0.37 s against 0.54 / 0.37 s at 20 ms / none).
+   A large root-pointer value is still mapped twice (`PrepareRow` for its length, `LeavesReadAhead`), its internal
+   pages read once.
+4. A leaf was matched by its page alone: an internal node on the page of the leaf after it (a text-mix page holds
+   both) moved the cursor a leaf early, that window read at the node's read. The cursor met the walk again at the next
+   leaf on another page (not the rest read a page at a time, as the review had it); a leaf is now matched by its place
+   among the walk's reads (`LeafPages::at`: the walk reads a page a node, in the map's order).
+5. A scan that ends early waits for its sweep's wave in flight (16 × 8 MiB at most): as documented above, kept.
+6. The leaves' runs and a page's maps follow the call's `max_threads` (`LeavesAheadFor`, `LobLeavesAhead::runs`), as
+   the columnstore's blob runner does; step 2's
+   text above names its gate; `fuzz_backup_lob` drives `MapLeaves` (its children's reads, capped), `LeavesReadAhead`
+   (each window a run of the leaves, in order, the walk's bytes and nodes unchanged) and `ReadValuesLeavesAhead`.
+- Tests (`test_backup_lob`, each failing on the code before): a value's map stops at the window's leaves; 32 values in
+  16 runs, each run's second not mapped; root pointers not mapped beside values mapped; a leaf on its parent's page
+  read ahead as the walk reaches it. `fuzz_backup_lob` run 3 minutes (libFuzzer, no sanitizer: 3.3M runs), the corpora
+  replayed. The 14 values of 8-32 MB behind 100 ms: 3.2-3.5 s, as before.
+
+**B, investigated and deferred** (owner, 2026-12-07). Two prototypes, measured on t10m over MS_XPRESS behind 100 ms
+each way with A turned off (single runs, then three):
+- Each unit read ahead also locating the first extent of the unit 64 past it (a probe ahead, an `AsyncTask` among the
+  job's reads, so DuckDB's job charge covers it): 2.97 -> 3.36 s. A job settles only when its probe ahead is done.
+- A compressed pass's units scaled by its ratio (its groups' 64 KB against its blocks' bytes, at most 8x, a task's share
+  at most), so the read ahead's 57 jobs hold more of the pass: 3.68 / 3.78 / 2.86 -> 3.57 / 3.33 / 3.38 s; with A,
+  1.86 s -> 1.87-2.06 s. Neither the searches' rounds nor the bytes in flight bound the ~7 cache blocks a round.
+- Left: a profile of a unit's job (its search's probes, its windows, its blocks, each timed) to find what it waits on;
+  the start of a small table (t1m: 7 blocks in 3 rounds) with it. Task 10's item 8 (the piece size beyond the thread
+  rule) is the second prototype: no gain.
+
+## Task 10, item 6 (2026-12-07): one request at a time under the serial scope
+
+Task 6's follow-up (above, *Found, not changed*): under `max_threads := 1` a read across several of DuckDB's cache
+blocks was still several requests at once -- `CachingFileHandle::Read` fetches the blocks a read misses side by side,
+and with the cache off `ReadUncached` splits a read into `ReadRangeTask`s by the same block size. The open's 2 MiB head
+over 256 KiB blocks was 6 at once; `PrimeTail`'s windows and a search window across a block boundary alike.
+
+**Built.** `ByteSource::Read` decides (`SerialPiece`), `ByteSource::Fetch` splits:
+- Where: under the serial scope (`SerialSideBySide`, on the calling thread) or DuckDB's threads 1, as #733's places, for
+  a file DuckDB's external file cache serves (`ShouldCacheFile`, DuckDB's own condition for both of its splits): a
+  local file is read in one request, as before -- its block, `external_file_cache_local_max_block_size` (16 KiB), would
+  have cut a 256 KiB window into 16 (the review).
+- How: the cache's block (`GetCacheMaxBlockSize`, read at each fetch: the setting may change while an opened backup is
+  kept). With the cache on, a range across several blocks is fetched a block at a time, at the blocks' boundaries;
+  with it off, a range longer than a block in pieces of a block from its start, as DuckDB's `ReadUncached` would split
+  it (a range within a block's length stays one request, wherever it lies). The pieces go into one contiguous copy from
+  the buffer manager's allocator, as a range across blocks already was copied.
+- Every read of a bound file goes through `ByteSource::Read` (`SourceAccess`'s windows, the searches' probes and
+  windows, the open's head, `PrimeTail`); the fetch tasks on the ASYNC pool (side by side by design) and the sweep's own
+  pieces (one block each under the scope already) do not ask.
+
+**Tests.** `test_backup_warm_gate`: a compressed sample opened over 256 KiB cache blocks, the cache cleared, makes one
+request at a time under `max_threads 1` with the cache on and with it off, and under DuckDB's threads 1; the controls,
+by threads 4, 6 at once cached and 8 with the cache off. Without the change the serial opens make 6 at once.
+
+**The review** (a fresh-context review of the change). Fixed: a local file split into its 16 KiB blocks; the test's
+cache-off case ran with the cache on (its clearing turned it back on); DuckDB's threads 1 not covered, which #733's
+places and DATAMODEL's text cover; with the cache off a range of a block's length across a boundary made two requests.
+
 ## Testing and acceptance
 
 - **Equality.**
@@ -1381,10 +1832,16 @@ The same rows in every run. A plain file has no container, so strict changes not
    the gates met but the stored encrypted open's two, its time and its bytes (R2: 6.8 s and 41 MB against the walk's
    1.2 s and 5 MB; the whole read 8× faster). A columnstore and values off row measured too: a large blob is read a
    page at a time.
-10. What is left, measured in task 9; a PR of its own:
-    1. **A blob's leaves read side by side**: a value off row and a columnstore's segment or dictionary, its tree
-       mapped level by level (a new walk: `WalkLob` is depth first; its `MapOnly` already places the leaves without
-       reading them), then its leaves' extents fetched as one batch within the chunk's reservation, not a page at a time (`BlobPageFetch`, `OffRowExtents`). Task 9: 14 values of 8-32 MB
+10. What is left, measured in task 9; a PR of its own. Status (2026-12-07): 1 built (step 1, step 2); 2 deferred
+    (the owner: the reader sizing its requests may serve it better), 3 with it; 4 built; 5 A built, B deferred
+    (above); 6 built; 7 dropped (the owner: the IAM pages it reads are the open's, held); 8 measured as far as synthetic
+    data reaches (the piece size: B's second prototype, no gain; the search's probes: item 4's 16 intervals; no real
+    database's blobs: spec 085 T4); 10 is spec 088's:
+    1. **A blob's leaves read side by side**: a value off row and a columnstore's segment or dictionary. Built
+       (*Task 10, step 1* above): `WalkLob`'s map with each node's children prefetched together (`LobSink::Children`),
+       then its leaves read ahead into the file layer's cache a window at a time, within the scan's memory share;
+       a page's values together (step 2). Planned as a new walk by levels, the leaves fetched as one batch within the
+       chunk's reservation. Task 9: 14 values of 8-32 MB
        at 100 ms 20 s with 1-2 GETs in flight; one column of 8.4 MB segments 4.2 s with one GET a rowgroup.
     2. **The open's small reads sized by the reader** (DuckDB's `RequestSizing::BY_READER`) for a ranked pass -- a
        plain backup (a columnstore's too), a stored encrypted container: rank checks, GAMs, catalog pages, a

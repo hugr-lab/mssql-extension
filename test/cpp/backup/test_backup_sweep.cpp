@@ -371,6 +371,20 @@ int main() {
 		Check(!PageIndex::SweepWanted(pass, spread), "nor a pass of more groups than its samples, covered as it is");
 		pass.groups = pass.search->MaxSamples();
 		Check(PageIndex::SweepWanted(pass, spread), "as many as it keeps: wanted");
+		// Spec 097 task 10 (5): a pass that carries every allocated extent (a full's pass 1 of one family) is wanted by
+		// the count too -- the first tenth's extents, placed in a few regions, as many as half its groups --; one short
+		// of half not, nor a pass that carries a share (a differential's, a stripe's family).
+		pass.carries_all = true;
+		pass.groups = 2 * early.size();
+		const bool counted = PageIndex::SweepWanted(pass, early);
+		pass.groups = 2 * early.size() + 1;
+		const bool short_of_half = PageIndex::SweepWanted(pass, early);
+		pass.carries_all = false;
+		pass.groups = 2 * early.size();
+		const bool a_share = PageIndex::SweepWanted(pass, early);
+		Check(counted && !short_of_half && !a_share,
+			  "SweepWanted: a pass that carries every allocated extent wanted where the extents are half its groups, "
+			  "placed in few regions as they are; one short of half not, nor a pass that carries a share");
 	}
 
 	std::cout << "test_backup_sweep, through DuckDB" << std::endl;
@@ -416,6 +430,70 @@ int main() {
 															std::to_string(stripe_searched) +
 															"), a differential's full's and its own");
 		con.Query("SET mssql_backup_sweep = false");
+	}
+	{
+		// Spec 097 task 10 (5): a full's pass 1 of one family carries every allocated extent -- SweepWanted counts the
+		// extents wanted against its groups --; a stripe's families do not; a differential's full's does.
+		con.Query("SET mssql_backup_cache = false");
+		auto all_carry = [](const PageIndex &index, bool want, bool &any) {
+			bool all = true;
+			any = false;
+			for (size_t i = 0; i < index.PassCount(); i++) {
+				const IndexedPass &pass = index.Pass(i);
+				if (pass.Searched() && pass.by_block) {
+					any = true;
+					all = all && pass.carries_all == want;
+				}
+			}
+			return all;
+		};
+		bool any_single = false;
+		bool any_stripe = false;
+		bool any_full = false;
+		auto single = OpenBackupCatalog(context, {DIR + "full_xpress.bak"});
+		auto stripe = OpenBackupCatalog(context, {DIR + "stripe_zstd_1.bak", DIR + "stripe_zstd_2.bak"});
+		auto diff = OpenBackupCatalog(context, {DIR + "blocksize/bs_full_4k.bak"}, true, CatalogScope(),
+									  {DIR + "blocksize/bs_diff_64k.bak"});
+		const PageIndex &overlay = diff->pages->index;
+		const bool single_carries = all_carry(single->pages->index, true, any_single) && any_single;
+		const bool stripe_not = all_carry(stripe->pages->index, false, any_stripe) && any_stripe;
+		const bool full_carries = overlay.Base() && all_carry(*overlay.Base(), true, any_full) && any_full;
+		Check(single_carries && stripe_not && full_carries,
+			  "a full's searched pass 1 of one family carries every allocated extent, a stripe's families do not, a "
+			  "differential's full's does");
+		con.Query("SET mssql_backup_cache = true");
+	}
+	{
+		// Spec 097 task 10 (5): a sweep asked under a stop already set (a scan's, its scan ended) stops at its first
+		// wave: nothing swept, the pass neither swept nor given up; asked again with no stop, it sweeps the pass.
+		con.Query("SET mssql_backup_cache = false");
+		auto opened = OpenBackupCatalog(context, {DIR + "full_zstd.bak"});
+		const PageIndex &index = opened->pages->index;
+		bool any = false;
+		bool stopped = true;
+		std::atomic<bool> stop{true};
+		{
+			BindFiles bound(opened->Binding());
+			SweepStopScope scope(&stop);
+			stopped = !SweepSearchedPasses(context, index);
+		}
+		bool untouched = true;
+		for (size_t i = 0; i < index.PassCount(); i++) {
+			const IndexedPass &pass = index.Pass(i);
+			if (pass.Searched() && pass.by_block) {
+				any = true;
+				untouched = untouched && !pass.search->Swept() && !pass.search->SweepGivenUp();
+			}
+		}
+		bool again = false;
+		{
+			BindFiles bound(opened->Binding());
+			again = SweepSearchedPasses(context, index);
+		}
+		bool all = false;
+		Check(any && stopped && untouched && again && AllSwept(index, all) && all,
+			  "a sweep under a stop set sweeps nothing, the pass neither swept nor given up; asked again, it sweeps");
+		con.Query("SET mssql_backup_cache = true");
 	}
 	{
 		// Opened anew (the review of #736): with the cache on it would be the backup the setting swept above.

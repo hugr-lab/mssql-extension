@@ -152,6 +152,8 @@ struct OpenPagesOptions {
 	//! a share of DuckDB's memory limit. Their memory counts in the cache entry's estimate (Reweigh, as a statement
 	//! opens it).
 	uint64_t search_memory = 0;
+	//! Spec 097 task 10 (item 4): PageIndexOptions::warm_bytes; a share of DuckDB's memory limit, 0: no cap.
+	uint64_t warm_memory = 0;
 	//! Task 24 (D12): a differential's pages over these, its full's (chain checked by the caller):
 	//! its own passes win, liveness from the overlaid allocation pages. Must outlive the pages.
 	const PageIndex *base = nullptr;

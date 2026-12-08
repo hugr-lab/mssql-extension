@@ -34,8 +34,8 @@ const SysRowset &RowsetOf(const BootstrapTables &tables, int32_t object_id, uint
 
 //! A blob of the columnstore, unwrapped when its version says it is wrapped.
 std::string ReadUnwrapped(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &data_ptr, int64_t size,
-						  uint32_t version, const std::string &what) {
-	std::string stored = ReadBlob(fetch, lob_unit, data_ptr, size, what);
+						  uint32_t version, const std::string &what, const LobLeavesAhead &ahead) {
+	std::string stored = ReadBlob(fetch, lob_unit, data_ptr, size, what, &ahead);
 	if (!(version & BLOB_WRAPPED)) {
 		return stored;
 	}
@@ -160,9 +160,10 @@ uint64_t RowgroupReader::StoredBytes(const ColumnstorePartition &partition, cons
 RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 							   const ColumnstorePartition &p, const Rowgroup &g, std::vector<int32_t> column_ids,
 							   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap, BlobPageFetch fetch,
-							   BlobReadRunner run)
+							   BlobReadRunner run, LobLeavesAhead ahead)
 	: store_(store),
 	  fetch_(fetch ? std::move(fetch) : StorePageFetch(store)),
+	  ahead_(std::move(ahead)),
 	  table_(table),
 	  column_ids_(std::move(column_ids)),
 	  bitmap_(std::move(bitmap)),
@@ -226,12 +227,13 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 		if (prefetched.size() > 1) {
 			std::vector<std::function<void(const BlobPageFetch &)>> jobs;
 			const uint64_t lob_unit = p.lob_unit;
+			const LobLeavesAhead *ahead = &ahead_;
 			for (auto &w : prefetched) {
 				Prefetched *want = &w;
-				jobs.push_back([want, lob_unit](const BlobPageFetch &job_fetch) {
+				jobs.push_back([want, lob_unit, ahead](const BlobPageFetch &job_fetch) {
 					try {
-						want->bytes =
-							ReadUnwrapped(job_fetch, lob_unit, want->data_ptr, want->size, want->version, want->what);
+						want->bytes = ReadUnwrapped(job_fetch, lob_unit, want->data_ptr, want->size, want->version,
+													want->what, *ahead);
 						want->done = true;
 					} catch (std::exception &) {
 						want->bytes.clear();  // read again below, its error raised there as it is
@@ -251,7 +253,7 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 				return std::move(w.bytes);
 			}
 		}
-		return ReadUnwrapped(fetch_, p.lob_unit, data_ptr, size, version, what);
+		return ReadUnwrapped(fetch_, p.lob_unit, data_ptr, size, version, what, ahead_);
 	};
 	std::vector<int32_t> staged_ids;
 	for (size_t i = 0; i < column_ids_.size(); i++) {
@@ -528,7 +530,8 @@ bool RowgroupReader::Next(DataChunk &out) {
 							}
 							const MaxEntry &e = k.entries[at + r];
 							if (e.off_row) {
-								resolved.push_back(ReadOffRowEntry(fetch_, lob_unit_, e.pointer, e.length, k.what));
+								resolved.push_back(
+									ReadOffRowEntry(fetch_, lob_unit_, e.pointer, e.length, k.what, &ahead_));
 								data[r] = reinterpret_cast<const uint8_t *>(resolved.back().data());
 								sizes[r] = e.length;
 							} else {

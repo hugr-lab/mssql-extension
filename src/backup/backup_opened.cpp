@@ -573,6 +573,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			1, static_cast<size_t>(options.search_memory / headers.families.size() / PassSearch::SampleBytes()));
 	}
 	index_options.region_bytes = options.region_bytes;
+	index_options.warm_bytes = options.warm_memory;
 	index_options.mapper = BoundPassMapper();
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
@@ -711,6 +712,9 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 		// MAX_SAMPLES): a share of no limit is none.
 		const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
 		options.search_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 64;
+		// Spec 097 task 10 (item 4): a ranked pass's GAM warm-up brings at most 1/16 of it into the file layer's cache
+		// ahead of its chain at once -- blocks the buffer pool may evict, which the chain reads again right after.
+		options.warm_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 16;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context, sweep);

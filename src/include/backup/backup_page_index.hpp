@@ -135,7 +135,8 @@ public:
 
 private:
 	friend PassMap BuildPassMap(const RandomAccess &, uint64_t, uint64_t, uint32_t);
-	friend bool BuildRankedPassMap(const RandomAccess &, uint64_t, uint64_t, PassMap &, uint64_t *, bool);
+	friend bool BuildRankedPassMap(const RandomAccess &, uint64_t, uint64_t, PassMap &, uint64_t *, bool, uint64_t,
+								   uint64_t);
 	friend bool CheckDifferentialRanks(const RandomAccess &, const PassMap &, const std::vector<const PassMap *> &,
 									   uint64_t *);
 	friend class PassMapBuilder;
@@ -222,8 +223,11 @@ PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t lengt
 //! in the same group as its GAM) that are allocated or hold an allocation page (DQ-41 revisited); an
 //! interval whose first extent it does not carry changed in nothing and carries nothing; each file's
 //! last extent is checked where its rank puts it.
+//! `warm_bytes` / `block_bytes`: a full's GAM warm-up ahead of the chain (spec 097 task 10, item 4) brings at most
+//! `warm_bytes` into the file layer's cache at once, each read a block of `block_bytes` (else a group); 0: no cap.
 bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, PassMap &map,
-						uint64_t *groups_read = nullptr, bool differential = false);
+						uint64_t *groups_read = nullptr, bool differential = false, uint64_t warm_bytes = 0,
+						uint64_t block_bytes = 0);
 
 //! A differential's pass 1 ranked from its DCM (`first`, BuildRankedPassMap's), checked where the database
 //! changed while the backup ran. Its ranks come from each interval's GAM and DCM as pass 1 copied them; the
@@ -369,6 +373,9 @@ struct PageIndexOptions {
 	//! Spec 097 task 6: a remote file's cache block, by which a searched container pass counts what its reads touched
 	//! (PassSearch::SetRegionBytes); 0: none counted.
 	uint64_t region_bytes = 0;
+	//! Spec 097 task 10 (item 4): the bytes a ranked pass's GAM warm-up may bring into the file layer's cache ahead of
+	//! its chain at once, each read a cache block (`region_bytes`, else a group): its window of intervals. 0: no cap.
+	uint64_t warm_bytes = 0;
 };
 
 //! One pass of the index: mapped (ranked or by headers) or searched.
@@ -387,6 +394,9 @@ struct IndexedPass {
 	PassMap map;  // when not searched, or once its search gave up (fell_back)
 	std::unique_ptr<PassSearch> search;
 	bool by_block = false;	// the search's positions are a container's block offsets
+	//! A full's pass 1 of one family: it carries every allocated extent of its files (E12), so the extents of a table
+	//! are as many of its groups (PageIndex::SweepWanted, spec 097 task 10 item 5).
+	bool carries_all = false;
 	//! A differential's pass 1 ranked from its GAM and DCM pages, not mapped by its headers (DQ-41
 	//! revisited), checked where the database changed while the backup ran (CheckDifferentialRanks).
 	bool from_dcm = false;
@@ -489,7 +499,9 @@ public:
 	//! Spec 097 task 6: whether `pass` (one of SweepablePasses) is wanted swept: half of its cache blocks hold what its
 	//! reads have touched and the groups of extents `wanted` (PassSearch::CoveredShare) -- read whole as parallel
 	//! ranges, it then costs at most twice what its readers want, and spares their probes --, and its groups fit the
-	//! samples' cap, so a sweep places every one. May read the pass's tail (CoveredShare).
+	//! samples' cap, so a sweep places every one. May read the pass's tail (CoveredShare). A pass that carries every
+	//! allocated extent (`carries_all`) is wanted too where `wanted` (allocated extents, each once) are half its groups
+	//! (spec 097 task 10, item 5).
 	static bool SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted);
 	//! Spec 097 task 6: the cache blocks the groups of `wanted` lie in that no read of a sweepable pass has touched
 	//! (PassSearch::RegionsUnread): what reading them one after another costs in rounds of fetches. May read a pass's

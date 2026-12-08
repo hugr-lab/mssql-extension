@@ -5,10 +5,15 @@
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 
+#include "backup/backup_bytes.hpp"
+
 #include <algorithm>
+#include <cstring>
 #include <set>
 
 namespace duckdb {
@@ -106,6 +111,8 @@ vector<std::string> ByteSource::Expand(ClientContext &context, const vector<std:
 unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths) {
 	const auto expanded = Expand(context, paths);
 	auto source = make_uniq<ByteSource>();
+	source->cache_ = &ExternalFileCache::Get(context);
+	source->db_ = context.db.get();
 	auto caching = CachingFileSystem::Get(context);
 	for (const auto &path : expanded) {
 		File file;
@@ -176,10 +183,31 @@ void ByteSource::Check(const ByteRange &range, const char *what) const {
 	}
 }
 
-FetchedRange ByteSource::Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range) {
+FetchedRange ByteSource::Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range,
+							   uint64_t piece, bool aligned) {
 	FetchedRange fetched;
 	fetched.range_ = range;
 	if (range.length == 0) {
+		return fetched;
+	}
+	const bool split = piece > 0 && (aligned ? range.offset / piece != (range.offset + range.length - 1) / piece
+											 : range.length > piece);
+	if (split) {
+		// One request after another (the review of #733), into one contiguous copy, allocated by the buffer manager's
+		// allocator so it is counted, as a range across the cache's blocks already was.
+		fetched.copy_ = handle.GetBufferAllocator().Allocate(range.length);
+		for (uint64_t at = range.offset; at < range.offset + range.length;) {
+			const uint64_t step_end = aligned ? (at / piece + 1) * piece : at + piece;
+			const uint64_t end = std::min<uint64_t>(range.offset + range.length, step_end);
+			ByteRange part_range = range;
+			part_range.offset = at;
+			part_range.length = end - at;
+			FetchedRange part = Fetch(handle, path, part_range);
+			std::memcpy(fetched.copy_.get() + (at - range.offset), part.data_, part_range.length);
+			at = end;
+		}
+		fetched.data_ = fetched.copy_.get();
+		fetched.size_ = range.length;
 		return fetched;
 	}
 	fetched.group_ = handle.Read(range.length, range.offset);
@@ -211,7 +239,19 @@ FetchedRange ByteSource::Fetch(CachingFileHandle &handle, const std::string &pat
 
 FetchedRange ByteSource::Read(const ByteRange &range, const char *what) {
 	Check(range, what);
-	return Fetch(*files_[range.family].handle, files_[range.family].path, range);
+	const File &file = files_[range.family];
+	bool aligned = false;
+	const uint64_t piece = SerialPiece(file.path, aligned);
+	return Fetch(*file.handle, file.path, range, piece, aligned);
+}
+
+uint64_t ByteSource::SerialPiece(const std::string &path, bool &aligned) const {
+	if (!cache_ || !db_ || !(IsSerialSideBySide() || TaskScheduler::GetScheduler(*db_).NumberOfThreads() <= 1) ||
+		!cache_->ShouldCacheFile(path)) {
+		return 0;
+	}
+	aligned = cache_->IsEnabled();
+	return cache_->GetCacheMaxBlockSize(path);
 }
 
 vector<unique_ptr<AsyncTask>> ByteSource::FetchTasks(const shared_ptr<FetchBatch> &batch) {

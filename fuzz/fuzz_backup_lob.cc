@@ -17,7 +17,13 @@
 //   - a map-only walk reads less (the leaves are its parent's claims) and hands over no bytes, so
 //     where the assembled walk succeeds the map-only walk succeeds too, with the same value and nodes;
 //   - the value's map entry survives AppendLobMap / ParseLobMap unchanged;
-//   - a map (bit 7) that ParseLobMap takes is written back by AppendLobMap byte for byte.
+//   - a map (bit 7) that ParseLobMap takes is written back by AppendLobMap byte for byte;
+//   - spec 097 task 10's read ahead (bits 5-6 the window, 1-4 leaves): MapLeaves -- its children handed over, the
+//     map's own reads -- gives the assembled walk's leaves in order and its length, stopped at `max_leaves` their
+//     prefix and the length its root claims; a walk through LeavesReadAhead hands over the same bytes and nodes, and
+//     each window it reads is a run of the value's leaves, in order; ReadValuesLeavesAhead over the value twice reads
+//     the window its leaves make (nothing for a root pointer). On any input none of them throws but a walk's
+//     FormatError.
 // Every malformed input must end in a FormatError; any sanitizer report, trap, signal, hang or other
 // exception is a real bug. Seeds (fuzz/gen_backup_seeds.cc): an in-row root over an INTERNAL node, a
 // root whose last leaf holds more than claimed (a truncating .WRITE), a row-overflow pointer, root
@@ -170,8 +176,91 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		mapped_ok = false;
 	}
 	g_sink += assembled.bytes.size() + mapped.nodes.size();
+
+	// Spec 097 task 10: the read ahead's maps and windows, on every input (their errors a walk's FormatError).
+	const size_t window = 1 + ((options >> 5) & 3);
+	std::vector<std::vector<PagePointer>> reads;
+	LobLeavesAhead ahead;
+	ahead.read = [&](const std::vector<PagePointer> &pages) { reads.push_back(pages); };
+	ahead.min_bytes = 0;
+	ahead.window_pages = window;
+	std::vector<PagePointer> leaves;
+	LobValue leaves_value;
+	bool leaves_ok = true;
+	try {
+		leaves_value = MapLeaves(fetch, pointer, units, bound, "the fuzz value", ahead.read, leaves);
+	} catch (FormatError &) {
+		leaves_ok = false;
+	}
+	std::vector<PagePointer> few;
+	LobValue few_value;
+	try {
+		few_value = MapLeaves(fetch, pointer, units, bound, "the fuzz value", LobLeavesRead(), few, window);
+	} catch (FormatError &) {
+		Require(!leaves_ok);  // the capped map walks a prefix of the whole map's tree
+	}
+	reads.clear();
+	const LobPageFetch through = LeavesReadAhead(fetch, pointer, value.length, units, bound, "the fuzz value", ahead);
+	const size_t map_reads = reads.size();	// a level's children, read ahead by the map; then the walk's windows
+	Collect ahead_walk;
+	bool ahead_ok = true;
+	try {
+		WalkLob(through, pointer, units, LobWalk::Assemble, bound, "the fuzz value", ahead_walk);
+	} catch (FormatError &) {
+		ahead_ok = false;
+	}
+	Require(ahead_ok == assembled_ok);
+	const std::vector<std::vector<PagePointer>> windows(reads.begin() + static_cast<std::ptrdiff_t>(map_reads),
+														reads.end());
+	reads.clear();
+	const std::string twice(reinterpret_cast<const char *>(pointer_bytes), pointer_size);
+	ReadValuesLeavesAhead({twice, twice}, fetch, units, bound, ahead);	// throws nothing
+	g_sink += leaves.size() + few.size() + ahead_walk.bytes.size() + reads.size();
 	if (!assembled_ok) {
 		return 0;
+	}
+
+	std::vector<PagePointer> data_pages;
+	for (const LobNode &n : assembled.nodes) {
+		if (n.fragment_type == DATA) {
+			data_pages.push_back(n.page);
+		}
+	}
+	Require(leaves_ok && leaves_value.length == value.length && leaves.size() == data_pages.size());
+	for (size_t i = 0; i < leaves.size(); i++) {
+		Require(leaves[i] == data_pages[i]);
+	}
+	Require(few.size() == std::min(window, leaves.size()) && few_value.length == value.length);
+	for (size_t i = 0; i < few.size(); i++) {
+		Require(few[i] == leaves[i]);
+	}
+	Require(ahead_walk.bytes == assembled.bytes && ahead_walk.nodes.size() == assembled.nodes.size());
+	for (size_t i = 0; i < ahead_walk.nodes.size(); i++) {
+		Require(SameNode(ahead_walk.nodes[i], assembled.nodes[i]));
+	}
+	// The walk's windows: the leaves in order, `window` at a time, each read as the walk reaches its first leaf.
+	size_t next = 0;
+	for (const auto &read : windows) {
+		Require(!read.empty() && read.size() <= window && next + read.size() <= leaves.size());
+		for (size_t i = 0; i < read.size(); i++) {
+			Require(read[i] == leaves[next + i]);
+		}
+		next += read.size();
+	}
+	Require(next == (leaves.size() < 2 ? 0 : leaves.size()));
+	// The page's window, the value twice: the first copy's first leaves, then the second's, `window` in all (each run
+	// mapped no further), read last; none for a value behind a root pointer, never mapped.
+	std::vector<PagePointer> expected(leaves.begin(), leaves.begin() + static_cast<std::ptrdiff_t>(few.size()));
+	for (size_t i = 0; i < leaves.size() && expected.size() < window; i++) {
+		expected.push_back(leaves[i]);
+	}
+	if (pointer.form == OffRowForm::RootPointer) {
+		Require(reads.empty());
+	} else if (expected.size() >= 2) {
+		Require(!reads.empty() && reads.back().size() == expected.size());
+		for (size_t i = 0; i < expected.size(); i++) {
+			Require(reads.back()[i] == expected[i]);
+		}
 	}
 
 	Require(value.length <= bound && assembled.bytes.size() == value.length);

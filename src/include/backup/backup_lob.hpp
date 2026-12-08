@@ -32,7 +32,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 namespace mssql {
@@ -94,6 +96,16 @@ public:
 	virtual void Node(const LobNode &node) {
 		(void)node;
 	}
+	//! Whether the walk tells it a node's children (Children): none by default, the walk then lists none.
+	virtual bool WantsChildren() const {
+		return false;
+	}
+	//! The pages a node's links name, in order, before the walk reads the first of them (spec 097 task 10, 1): its
+	//! children are `leaves` (which a map-only walk does not read) or nodes of links.
+	virtual void Children(const std::vector<PagePointer> &pages, bool leaves) {
+		(void)pages;
+		(void)leaves;
+	}
 };
 
 enum class LobWalk : uint8_t {
@@ -113,6 +125,51 @@ struct LobValue {
 //! whose bytes are not the ones its parent claims (a leaf's only when it is read).
 LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, LobWalk mode,
 				 uint64_t max_bytes, const std::string &what, LobSink &sink);
+
+//! Spec 097 task 10 (1): reads a stretch of a value's leaves ahead of its walk. Told their pages in the walk's order,
+//! it returns once what they lie in is read, side by side, through what keeps the reads for the walk. It throws
+//! nothing: a read that fails is the walk's to meet again.
+typedef std::function<void(const std::vector<PagePointer> &pages)> LobLeavesRead;
+
+//! When and how far a walk reads its value's leaves ahead: a value of `min_bytes` or more, `window_pages` leaves at a
+//! time; a page's values mapped in `runs` runs at most (ReadValuesLeavesAhead). `read` null: never.
+struct LobLeavesAhead {
+	LobLeavesRead read;
+	uint64_t min_bytes = 0;
+	size_t window_pages = 0;
+	size_t runs = 16;
+};
+
+//! `fetch` for one assembling walk of the value behind `pointer` (`length` bytes), whose leaves `ahead` reads before
+//! the walk reaches them, a window at a time. The value is mapped first (LobWalk::MapOnly: its root and internal pages
+//! read, which the walk then reads again through what keeps them) and its leaves' pages kept in the walk's order: a
+//! window is read when the walk reaches its first leaf. `fetch` itself for a value under `ahead.min_bytes`, with no
+//! `ahead.read`, or whose map fails, whatever the error (a pending page's, an I/O error, an interrupt): the walk then
+//! meets it, or meets first what it met before, and says it as it did.
+LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &pointer, uint64_t length,
+							 const LobUnits &units, uint64_t max_bytes, const std::string &what,
+							 const LobLeavesAhead &ahead);
+
+//! Spec 097 task 10 (1, step 2): the leaves of the value behind `pointer` mapped (LobWalk::MapOnly) through `fetch`, a
+//! node's children of links read ahead through `read` (when given) before the map reads the first: its leaves' pages,
+//! in the walk's order, into `leaves`, the first `max_leaves` of them (the map stops there). The value's length and
+//! NULL-ness as WalkLob gives them, and WalkLob's errors; a map stopped at `max_leaves` gives the length its root
+//! claims and meets no error past it.
+LobValue MapLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, uint64_t max_bytes,
+				   const std::string &what, const LobLeavesRead &read, std::vector<PagePointer> &leaves,
+				   size_t max_leaves = std::numeric_limits<size_t>::max());
+
+//! Spec 097 task 10 (1, step 2): the values `pointers` name (each a complex column's bytes, ParseOffRowPointer's),
+//! mapped side by side (RunSideBySide, each map through `fetch`, which may then run on several threads at once), and
+//! the leaves of those of `ahead.min_bytes` or more read ahead together, one window in their order: a value's walk then
+//! finds them read, and a value past the window has its own read ahead (LeavesReadAhead). Nothing without `ahead.read`
+//! or with fewer than two values; a value whose map fails, or whose pointer says it is under `ahead.min_bytes`, is
+//! left out, and so is a value behind a 16-byte root pointer (text, ntext, image; a MAX type stored out of row), whose
+//! length only its root says: each root would be read for a page of mostly small values (the review of #744, measured),
+//! and its walk reads a large one ahead by itself. Each run of the maps stops once its values have a window's leaves:
+//! no value is mapped past what the window can take, and the maps hold at most `ahead.runs` windows' leaves.
+void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch, const LobUnits &units,
+						   uint64_t max_bytes, const LobLeavesAhead &ahead);
 
 //! The bytes of the LOB fragment record in slot `slot` of `page` (its length as its header says), or
 //! none -- an empty string -- when that slot holds no fragment of `unit`:

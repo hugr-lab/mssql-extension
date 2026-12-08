@@ -1792,6 +1792,16 @@ flowchart LR
   from the chunk's budget), and a table whose values lie off row on at least as many pages as its rows' own
   (`UnitPagesOf`'s `>=`; the off-row units' IAM chains counted when the scan cuts the partition, kept with an attached
   backup) is cut into a task's share each.
+  A value of three cache blocks or more (task 10, step 1) has its leaves read ahead of its walk (`LeavesReadAhead`,
+  DuckDB-free; `LeavesAheadFor`): mapped first, a node's children of links read side by side before the map reads the
+  first (`LobSink::Children`), then its leaves' extents a window at a time, side by side through
+  `PageStore::PrefetchExtent`, kept by DuckDB's external file cache for the walk. The scan's values off row and a
+  columnstore rowgroup's blobs, where the scan reads ahead (`LeavesAheadPay`).
+  A page a task takes has its values off row read ahead together first (step 2, `ReadPageValuesAhead`,
+  `ReadValuesLeavesAhead`, where a MAX type is projected): its rows' pointers collected, the values mapped side by side
+  -- each run no further than the window takes --, their leaves one window. Not a value behind a 16-byte root pointer
+  (text, ntext, image; a MAX type stored out of row): its length is its root's, and its walk reads a large one ahead
+  alone.
   A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
   side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side
@@ -1816,7 +1826,9 @@ flowchart LR
   in pieces of one cache block each, held as the cache's blocks while its ranges are walked (`SweepSearchedPasses`, at
   most an eighth of `memory_limit`), each range walked from a resync on the ASYNC pool (`ContainerPassMedium::Walk`);
   under `max_threads := 1` or DuckDB's threads 1 one range a wave, its pieces fetched one after another and walked on
-  the calling thread (one request at a time, #733's rule).
+  the calling thread (one request at a time, #733's rule). Every other read under that scope keeps the rule too: a
+  range across several of DuckDB's cache blocks -- which DuckDB would fetch side by side, or split alike with its
+  cache off -- is fetched a block at a time (`ByteSource::Fetch`, spec 097 task 10 item 6).
   Every group is kept as a sample, and the spans between them as empty. A range's resync must be a block the walk
   before it reached (a planted chain breaks the order: OrderBroken, the sweep given up, the pass left to its searches);
   a sweep that fails otherwise is given up too (`GiveUpSweep`), and one in progress is not waited for (`try_lock`). A
@@ -1829,7 +1841,12 @@ flowchart LR
   - by itself (`SweepWhenWanted` -> the DuckDB layer's `SweepWherePays`: warm-ups pay and the file is remote), each
     pass once half its regions are covered and its groups fit the samples' cap (`PageIndex::SweepWanted`): at the
     open, `WarmUnits` asks with the extents the catalog's IAM chains list; between statements, `EnsureTables` asks
-    with what was read. Asking never fails a read (it may read a pass's tail); an interrupt during a sweep ends the
+    with what was read; at a scan, once it has taken its first units and a task comes back for its second, in the
+    background on the scan's own ASYNC executor, stopped at its next wave and drained when the scan ends (`SweepAfter`,
+    `ScheduleSweepForScan`, `SweepStopScope`, spec 097 task 10 item 5), with its table's extents (its partitions' IAM chains,
+    side by side; the LOB units' where it reads a large value, the row-overflow units' a variable-length one), where the searched passes' compressed bytes fit a quarter of `memory_limit` -- not a
+    columnstore's, a restored model's or a differential's scan; a pass that carries every allocated extent
+    (`IndexedPass::carries_all`: a full's pass 1, one family) is wanted too where those extents are half its groups. Asking never fails a read (it may read a pass's tail); an interrupt during a sweep ends the
     open or the statement. The warm-up's second round runs after
     a sweep too: what lies in a pass no sweep read -- a stripe's other family, a differential's full, a pass mapped by
     its headers -- is warmed as with none.
@@ -1845,7 +1862,9 @@ flowchart LR
   spec 085 § Rules. The boot page cross-checks them once the page store exists (task 11).
 - **Pages (built for PR 2).** `PageIndex` maps where each page's latest copy lies: a pass ranked
   from its allocation pages, or as runs where the order breaks. A full backup's first pass is ranked
-  from its GAMs (one plain family) or searched by bisection rather than read (`PassSearch`: a
+  from its GAMs (one plain family; a file of four GAM intervals or more has them read side by side ahead of the chain,
+  in waves each placed by every group read before it and in windows a share of the memory limit holds, a warm-up of
+  the file layer's cache, `StartGamWarmUp`, spec 097 task 10) or searched by bisection rather than read (`PassSearch`: a
   striped set, a container, or a rank that failed), its order checked at every probe
   (`OrderBroken` → mapped by headers); every other pass is mapped by its page headers. `AllocationMap` decides which pages are live
   (GAM allocated, PFS 0x40; the file's Size is a lower bound). `PageStore` hands out a live page's

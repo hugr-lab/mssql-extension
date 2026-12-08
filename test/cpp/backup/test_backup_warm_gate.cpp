@@ -31,6 +31,7 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,9 +39,11 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_files.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_pass_search.hpp"
+#include "backup/backup_scan_function.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/local_file_system.hpp"
@@ -225,6 +228,29 @@ bool WatchedWherePays(const PageIndex &index, const std::vector<ExtentId> &wante
 		interrupt_in_sweeper = true;
 		throw;
 	}
+}
+
+//! Spec 097 task 10 (5): a sweeper that declines, counting the asks that name extents and the last one's size.
+std::atomic<int> asks_with_extents{0};
+size_t last_wanted = 0;
+bool DecliningSweeper(const PageIndex &, const std::vector<ExtentId> &wanted) {
+	if (!wanted.empty()) {
+		asks_with_extents++;
+		last_wanted = wanted.size();
+	}
+	return false;
+}
+
+//! Spec 097 task 10 (5): the extension's sweeper for asks that name extents (a scan's), declining a statement's open
+//! (what was read: none named), counting those it swept.
+std::atomic<int> scan_sweeps{0};
+bool ScanOnlySweeper(const PageIndex &index, const std::vector<ExtentId> &wanted) {
+	if (wanted.empty()) {
+		return false;
+	}
+	const bool swept = SweepWherePays(index, wanted);
+	scan_sweeps += swept ? 1 : 0;
+	return swept;
 }
 
 // A pass of 64 KB groups of 8 KB units after a prefix, as test_backup_open_pass builds them.
@@ -548,6 +574,85 @@ int main() {
 		Run(con, "RESET external_file_cache_remote_max_block_size");
 		ClearCache(con);
 	}
+	// Spec 097 task 10 (1): a large value's leaves read ahead of its walk, a page's values off row together, a
+	// columnstore's off-row entries -- over cache blocks of 16 KiB, so the samples' values of 70-80 KB pass
+	// the threshold (three blocks) -- give the rows the local file gives: heaps beside clustered columnstores of
+	// incompressible varbinary(max) values, MS_XPRESS.
+	{
+		Run(con, "SET external_file_cache_remote_max_block_size = 16384");
+		ClearCache(con);
+		const std::string more = DIR + "columnstore/columnstore_more_full.bak";
+		auto rows_of = [&](const std::string &path, const std::string &table) {
+			auto result = con.Query("SELECT * FROM mssql_backup_scan('" + path + "', 'dbo', '" + table + "')");
+			if (result->HasError()) {
+				return std::string("error ") + result->GetError();
+			}
+			uint64_t rows = 0;
+			uint64_t sum = 0;
+			while (auto chunk = result->Fetch()) {
+				for (idx_t r = 0; r < chunk->size(); r++) {
+					rows++;
+					std::string row;
+					for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+						row += chunk->GetValue(c, r).ToString() + '\x1f';
+					}
+					sum += std::hash<std::string>()(row);
+				}
+			}
+			return std::to_string(rows) + "/" + std::to_string(sum);
+		};
+		bool same = true;
+		std::string said;
+		for (const char *table : {"cs_rand_each_rows", "cs_rand_few_rows", "cs_rand_each", "cs_rand_few"}) {
+			const std::string local = rows_of(more, table);
+			const std::string remote = rows_of(TAGGED + more, table);
+			same = same && local == remote && local.find("error") == std::string::npos;
+			said += std::string(table) + "=" + remote + " ";
+		}
+		Check(same, "values past the threshold read ahead remotely, every row the local file's (" + said + ")");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
+		ClearCache(con);
+	}
+	// Spec 097 task 10 (6): under max_threads 1 or DuckDB's threads 1 a read across several of DuckDB's cache blocks is
+	// fetched a block at a time -- DuckDB fetches the blocks a read misses side by side, and with its cache off splits
+	// a read longer than a block alike. The open's 2 MiB head of a compressed sample over cache blocks of 256 KiB, the
+	// cache cleared, opened anew each time: one read at once under max_threads 1 with the cache and with it off, and
+	// under threads 1; the control, by threads 4, more.
+	{
+		Run(con, "SET mssql_backup_cache = false");
+		Run(con, "SET external_file_cache_remote_max_block_size = 262144");
+		const std::string json = TAGGED + DIR + "json/json_full.bak";
+		auto most_at_open = [&](bool serial, bool cache_on) {
+			ClearCache(con);
+			if (!cache_on) {
+				Run(con, "SET enable_external_file_cache = false");
+			}
+			state.delay_ms = 30;
+			state.Reset();
+			{
+				SerialSideBySide scope(serial);
+				OpenBackupCatalog(context, {json});
+			}
+			state.delay_ms = 0;
+			Run(con, "SET enable_external_file_cache = true");
+			return state.most.load();
+		};
+		const int cached = most_at_open(true, true);
+		const int uncached = most_at_open(true, false);
+		const int control = most_at_open(false, true);
+		const int control_uncached = most_at_open(false, false);
+		Run(con, "SET threads = 1");
+		const int one_thread = most_at_open(false, true);
+		Run(con, "SET threads = 4");
+		Check(cached == 1 && uncached == 1 && one_thread == 1 && control > 1 && control_uncached > 1,
+			  "an open under max_threads 1 reads one request at a time over 256 KiB cache blocks (" +
+				  std::to_string(cached) + " at once cached, " + std::to_string(uncached) + " with the cache off, " +
+				  std::to_string(one_thread) + " under threads 1), the control by threads 4 " +
+				  std::to_string(control) + " cached, " + std::to_string(control_uncached) + " with the cache off");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
+		Run(con, "SET mssql_backup_cache = true");
+		ClearCache(con);
+	}
 
 	// The model warms the partitioning tables where sysclsobjs lists a partition scheme (the second review of #725),
 	// not where it lists none (the review of #733): the committed columnstore sample has one, full.bak none.
@@ -744,6 +849,78 @@ int main() {
 		const std::string remote_rows = digest(TAGGED + json);
 		Check(remote_rows == expected && expected.find("error") == std::string::npos,
 			  "and every table's rows after it are the local file's (" + remote_rows + ")");
+
+		// Spec 097 task 10 (5, A): a scan asks the automatic sweep with its own table's extents -- at a task's first
+		// unit here (SetScanSweepAtFirstUnit: the sample's table is a unit or two), declined, so the pass stays unswept
+		// and every scan asks --, the LOB units' only where it reads a large value (count(*) reads none; j_corpus's
+		// json lies off row), and not under max_threads := 1. The share's threshold is test_backup_sweep's.
+		SetScanSweepAtFirstUnit(true);
+		Run(con, "SET mssql_backup_cache = true");
+		ClearCache(con);
+		SetPassSweeper(&DecliningSweeper);
+		const std::string scanned = TAGGED + "./././././" + json;  // a key of its own in the opened-file cache
+		Run(con, "SELECT count(*) FROM mssql_backup_tables('" + scanned + "')");
+		const int before_scan = asks_with_extents.load();
+		last_wanted = 0;
+		Run(con, "SELECT count(*) FROM mssql_backup_scan('" + scanned + "', 'dbo', 'j_corpus')");
+		const int by_count = asks_with_extents.load() - before_scan;
+		const size_t in_row = last_wanted;
+		last_wanted = 0;
+		Run(con, "SELECT * FROM mssql_backup_scan('" + scanned + "', 'dbo', 'j_corpus')");
+		const int by_all = asks_with_extents.load() - before_scan - by_count;
+		const size_t with_off_row = last_wanted;
+		Run(con, "SELECT count(*) FROM mssql_backup_scan('" + scanned + "', 'dbo', 'j_corpus', max_threads := 1)");
+		const int serial = asks_with_extents.load() - before_scan - by_count - by_all;
+		SetPassSweeper(&SweepWherePays);
+		SetScanSweepAtFirstUnit(false);
+		Check(by_count == 1 && by_all == 1 && in_row > 0 && with_off_row > in_row && serial == 0,
+			  "a remote scan asks the automatic sweep with its table's extents (" + std::to_string(in_row) +
+				  " in row for count(*), " + std::to_string(with_off_row) +
+				  " with the values off row it reads), not under max_threads := 1 (" + std::to_string(serial) + "x)");
+
+		// And the extension's own sweeper: the pass, left unswept by an open under max_threads 1 and kept, swept by the
+		// scan's ask in the background while it reads, the rows the local file's.
+		auto digest_of = [&](const std::string &path, const std::string &table) {
+			auto result = con.Query("SELECT * FROM mssql_backup_scan('" + path + "', 'dbo', '" + table + "')");
+			if (result->HasError()) {
+				return std::string("error ") + result->GetError();
+			}
+			uint64_t rows = 0;
+			uint64_t sum = 0;
+			while (auto chunk = result->Fetch()) {
+				for (idx_t r = 0; r < chunk->size(); r++) {
+					rows++;
+					std::string row;
+					for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+						row += chunk->GetValue(c, r).ToString() + '\x1f';
+					}
+					sum += std::hash<std::string>()(row);
+				}
+			}
+			return std::to_string(rows) + "/" + std::to_string(sum);
+		};
+		SetScanSweepAtFirstUnit(true);
+		SetPassSweeper(&ScanOnlySweeper);
+		Run(con, "SET mssql_backup_cache = true");
+		ClearCache(con);
+		const std::string swept_path = TAGGED + "./././././././" + json;  // a key of its own
+		std::unique_ptr<OpenedCatalog> unswept;
+		{
+			SerialSideBySide scope(true);  // no warm-up, no automatic sweep
+			unswept = OpenBackupCatalog(context, {swept_path});
+		}
+		size_t searched_before = 0;
+		const size_t swept_before = swept_of(unswept->pages->index, searched_before);
+		scan_sweeps = 0;
+		const std::string remote_corpus = digest_of(swept_path, "j_corpus");
+		size_t searched_after = 0;
+		const size_t swept_after = swept_of(unswept->pages->index, searched_after);
+		SetPassSweeper(&SweepWherePays);
+		SetScanSweepAtFirstUnit(false);
+		Check(searched_before > 0 && swept_before == 0 && scan_sweeps.load() == 1 && swept_after == searched_after &&
+				  remote_corpus == digest_of(json, "j_corpus"),
+			  "the scan's ask sweeps the kept pass in the background (" + std::to_string(swept_after) + " of " +
+				  std::to_string(searched_after) + " swept), the rows the local file's");
 
 		// A later statement sweeps by what the statements before read (SweepBuilt): the open left unswept under
 		// max_threads 1 (no warm-up, no automatic sweep), kept by the opened-file cache; the later one builds no model,
@@ -1016,6 +1193,74 @@ int main() {
 			}
 		}
 		Check(equal, "a log backup's records and transactions read remotely, ahead, as the local file's");
+	}
+
+	// Spec 097 task 10 (1): LeavesAheadFor's read -- the extents a window of a value's leaves lie in, each read once,
+	// side by side, kept by DuckDB's cache for the walk that follows. Pages of the sample's system tables stand for the
+	// leaves (their mixed extents: live pages in extents of their own), 64 KiB cache blocks (a block an extent).
+	{
+		Run(con, "SET external_file_cache_remote_max_block_size = 65536");
+		ClearCache(con);
+		auto headers = OpenBackupHeaders(context, {remote});
+		auto pages = OpenBackupPages(context, *headers);
+		const BootstrapTables tables = Bootstrap(*pages);
+		std::vector<PagePointer> leaves;
+		std::set<uint64_t> extents;
+		for (const std::string &name : {"sysschobjs", "syscolpars", "sysrscols", "sysrowsets", "sysallocunits",
+										"sysiscols", "sysobjvalues", "sysidxstats"}) {
+			const SysObject *object = tables.SystemObject(name);
+			const SysAllocUnit *unit = object ? tables.FindInRowUnit(tables.BaseLayout(object->id).rowset_id) : nullptr;
+			if (!unit) {
+				continue;
+			}
+			const AuPages chain = ReadIamChain(*pages->store, unit->first_iam, unit->auid);
+			for (const auto &page : chain.single_pages) {
+				leaves.push_back(page);
+				extents.insert((static_cast<uint64_t>(page.file) << 32) | (page.page - page.page % PAGES_PER_EXTENT));
+			}
+		}
+		const LobLeavesAhead ahead = LeavesAheadFor(context, *pages->store);
+		Check(ahead.read && ahead.min_bytes == 3 * 65536 && ahead.window_pages >= 2,
+			  "a value of three cache blocks or more is read ahead, a window at a time (" +
+				  std::to_string(ahead.window_pages) + " pages)");
+		StatementFiles bound_files(context, ByteSource::Open(context, {local}));
+		FileBinding other;	// files bound on the thread, as a scan's are: RunSideBySide reads side by side
+		other.backup = 99;
+		other.files = &bound_files;
+		other.file_of = {0};
+		ClearCache(con);
+		state.Reset();
+		state.delay_ms = 20;
+		{
+			BindFiles bind(other);
+			ahead.read(leaves);
+		}
+		state.delay_ms = 0;
+		const int64_t read_ahead = state.reads;
+		Check(extents.size() > 2 && read_ahead > 0 && state.most > 1,
+			  "the leaves' extents read side by side (" + std::to_string(extents.size()) + " extents, " +
+				  std::to_string(read_ahead) + " reads, " + std::to_string(state.most.load()) + " at once)");
+		// As the scan's walk reads a value's pages (ReadThroughExtents): each one's extent loaded, the page read in it.
+		auto walk = [&]() {
+			bool same = true;
+			for (const auto &page : leaves) {
+				ExtentCopy extent;
+				Page out;
+				same = same && pages->store->LoadExtent(page.file, page.page, extent) &&
+					   pages->store->ReadIn(extent, page.page, out) && out.header.page_id.page == page.page;
+			}
+			return same;
+		};
+		const bool same = walk();
+		const int64_t after = state.reads - read_ahead;
+		ClearCache(con);
+		state.Reset();
+		walk();
+		const int64_t alone = state.reads;
+		// An extent PrefetchExtent does not find (its contract: never `expected`) is the walk's own read.
+		Check(same && after * 4 < alone, "the walk then reads them from DuckDB's cache: " + std::to_string(after) +
+											 " reads, " + std::to_string(alone) + " with nothing read ahead");
+		Run(con, "RESET external_file_cache_remote_max_block_size");
 	}
 
 	if (failures) {

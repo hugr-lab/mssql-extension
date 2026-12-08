@@ -19,10 +19,12 @@
 
 #include "backup/backup_scan_function.hpp"
 #include "backup/backup_iam.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_scan_internal.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
 #include "duckdb/parallel/scan_read_ahead.hpp"
+#include "duckdb/parallel/task_executor.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 
 #include "backup/backup_changes_function.hpp"
@@ -492,6 +494,10 @@ using UnitJob = ScanReadAheadJobWrapper<UnitAhead>;
 // list, and the next batch index. A partition's pages are listed when its first unit is claimed, so
 // only the lists of the partitions being read are held (review: every list at init cost the memory of
 // all of them and one thread's walk of every IAM chain before the first row).
+//! Spec 097 task 10 (5, A), for tests (SetScanSweepAtFirstUnit): the sweep asked at a task's first unit, and run to its
+//! end before the scan's state stops it.
+static std::atomic<bool> scan_sweep_at_first_unit{false};
+
 struct ScanGlobalState : public GlobalTableFunctionState {
 	std::vector<int32_t> staged;		// catalog column ids the stager reads, in output order
 	std::vector<idx_t> stager_outputs;	// output positions of the stager's columns
@@ -532,6 +538,26 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	//! pool (ScanReadAhead: its depth DuckDB's read_ahead_depth, its backlog bounded by a memory reservation); null
 	//! where it does not pay (ReadAheadPays).
 	std::unique_ptr<ScanReadAhead> read_ahead;
+	//! Spec 097 task 10 (1): a value's or a blob's leaves read ahead of its walk (LeavesAheadFor, over the store the
+	//! walk reads); not where it does not pay (LeavesAheadPay).
+	bool leaves_ahead = false;
+	bool off_row_units = false;	 // the table has units its values off row lie in (Init)
+	//! Spec 097 task 10 (5, A): the automatic sweep asked with the table's extents once `sweep_after` units are taken
+	//! and a task comes back for its second (ScheduleSweepForScan), once (`sweep_asked`); 0: never asked. The LOB
+	//! units' extents counted where the scan reads a large value (`sweep_lob`: a MAX type, text, ntext, image), the
+	//! row-overflow units' where it reads any variable-length one (`sweep_row_overflow`).
+	uint64_t sweep_after = 0;
+	bool sweep_lob = false;
+	bool sweep_row_overflow = false;
+	//! Spec 097 task 10 (1, step 2): the scan reads a MAX type's values, which may lie off row behind in-row roots: a
+	//! page's are read ahead together (ReadPageValuesAhead). Not for text, ntext or image alone, behind root pointers
+	//! the page's read ahead leaves to their walks (ReadValuesLeavesAhead; the review of #744).
+	bool max_values = false;
+	std::atomic<uint64_t> units_taken{0};
+	std::atomic<bool> sweep_asked{false};
+	//! The sweep's own ASYNC executor (ScheduleSweepForScan): not the read ahead's, whose jobs' drains run its queued
+	//! tasks inline -- on a scan's thread, or at an early teardown before the stop is set (the review).
+	std::unique_ptr<TaskExecutor> sweep_executor;
 	//! Set as the scan's state goes (the scan done or ended early): a unit's reads ahead stop at their next extent, so
 	//! the read-ahead's drain (~ScanReadAhead) waits for no unit read through (the review of task 4 part 2). Ctrl-C
 	//! stops them at once (IsInterrupted). On any other early end -- an error, max_execution_time, a result closed
@@ -565,7 +591,16 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	}
 
 	~ScanGlobalState() override {
+		if (sweep_executor && scan_sweep_at_first_unit.load(std::memory_order_relaxed)) {
+			try {
+				sweep_executor->WorkOnTasks();	// tests: the sweep run to its end, whatever the scan's pace
+			} catch (...) {
+			}
+		}
 		read_ahead_stop->store(true);
+		if (sweep_executor) {
+			sweep_executor->CancelAndDrain();  // a sweep not started does not run; a running one stops at its next wave
+		}
 		read_ahead.reset();	 // its reads drained while what they read through is still here
 	}
 };
@@ -573,6 +608,7 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 // One task's place: the unit it reads, its page, and the chunk's virtual values.
 struct ScanLocalState : public LocalTableFunctionState {
 	std::unique_ptr<RecordStager> stager;
+	uint64_t units_taken = 0;			   // through the read ahead (ClaimUnitAhead; spec 097 task 10, item 5)
 	const RowsetLayout *layout = nullptr;  // the stager's (UseLayout), to switch only between partitions
 	LobPageFetch off_row_fetch;			   // the stager's pages for values stored off row (live ones only)
 	//! Spec 097 D8 (values off row): the extents their pages lie in, each read and decoded once while the chunk
@@ -933,6 +969,8 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	}
 }
 
+static bool ReadsAhead(const ScanBindData &data);
+
 //! Spec 097 task 4 part 2: whether reading a unit's blocks ahead of its decode pays -- a rowstore's units (a
 //! columnstore's rowgroups read their blobs side by side, 088 7b), more than one task, a remote file among the
 //! backup's (a local file's read costs what the decode's own does), and every file's reads kept for the decode that
@@ -943,6 +981,22 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 	if (state.columnstore || state.max_threads <= 1) {
 		return false;
 	}
+	return ReadsAhead(data);
+}
+
+//! Spec 097 task 10 (1): whether a value's or a blob's leaves are read ahead of its walk -- the call reads side by side
+//! (not max_threads := 1, DuckDB's threads more than 1, ASYNC threads; one task may read them, a table of few rows or
+//! rowgroups), and as ReadAheadPays reads: a remote file whose reads are kept, a container read by the search.
+bool LeavesAheadPay(ClientContext &context, const ScanBindData &data) {
+	auto &scheduler = TaskScheduler::GetScheduler(context);
+	if (data.max_threads == 1 || scheduler.NumberOfThreads() <= 1 || scheduler.NumberOfAsyncThreads() == 0) {
+		return false;  // with no ASYNC threads a window is read on the walk's thread: the map's round for nothing
+	}
+	return ReadsAhead(data);
+}
+
+//! ReadAheadPays' and LeavesAheadPay's common part: the files and the layout.
+static bool ReadsAhead(const ScanBindData &data) {
 	// A container's blocks under strict_layout are read through its chain's walk, which decodes: nothing is read
 	// ahead for them (PageIndex::PrefetchExtent), and a job would cost its scheduling for nothing.
 	const PageIndex &index = data.catalog->pages->index;
@@ -966,6 +1020,176 @@ bool ReadAheadPays(const ScanBindData &data, const ScanGlobalState &state) {
 		}
 	}
 	return false;
+}
+
+//! Spec 097 task 10 (5, A): the extents of the table's partitions -- their units' IAM chains, read side by side, the
+//! in-row unit's list kept for the scan (ListUnitPages), an off-row unit's count (UnitPageCache::PageCount) --, each
+//! once, into `wanted`: as many as the pass's groups at most (the caller asks only of a pass within the samples' cap).
+//! Nothing fails here but an interrupt: a chain that cannot be read is left out, and the scan meets it again in its own
+//! words.
+static void TableExtents(ClientContext &context, const ScanBindData &data, bool lob, bool row_overflow,
+						 std::vector<ExtentId> &wanted) {
+	const PageStore &store = *data.catalog->pages->store;
+	std::vector<const SysAllocUnit *> units;
+	for (const auto &p : data.entry->partitions) {
+		for (const auto &u : data.entry->units) {
+			const bool read = u.unit.type == 1 || (lob && u.unit.type == 2) || (row_overflow && u.unit.type == 3);
+			if (u.unit.owner_id == p.rowset_id && read && !u.unit.first_iam.IsNull()) {
+				units.push_back(&u.unit);
+			}
+		}
+	}
+	std::vector<std::vector<ExtentId>> found(units.size());
+	std::vector<std::exception_ptr> interrupted(units.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < units.size(); i++) {
+		jobs.push_back([&, i]() {
+			DirectReads direct;	 // for the file layer's cache, not a window of this thread's
+			try {
+				const SysAllocUnit &unit = *units[i];
+				std::vector<ExtentId> &out = found[i];
+				if (unit.type == 1) {
+					auto pages = ListUnitPages(data, unit);
+					for (const auto &page : *pages) {
+						ExtentId x;
+						x.file = page.file;
+						x.extent = page.page / PAGES_PER_EXTENT;
+						if (out.empty() || out.back().file != x.file || out.back().extent != x.extent) {
+							out.push_back(x);
+						}
+					}
+					return;
+				}
+				AuPages au = ReadIamChain(store, unit.first_iam, unit.auid);
+				if (data.catalog->unit_pages) {
+					data.catalog->unit_pages->PageCount(unit.auid, [&au]() { return au.PageCount(); });
+				}
+				for (const auto &run : au.extents) {
+					for (uint32_t e = 0; e < run.count; e++) {
+						ExtentId x;
+						x.file = run.file;
+						x.extent = run.first + e;  // a run counts extents
+						out.push_back(x);
+					}
+				}
+				for (const auto &page : au.single_pages) {
+					ExtentId x;
+					x.file = page.file;
+					x.extent = page.page / PAGES_PER_EXTENT;
+					out.push_back(x);
+				}
+			} catch (InterruptException &) {
+				interrupted[i] = std::current_exception();
+			} catch (...) {
+				found[i].clear();  // the scan's own listing says it
+				if (context.IsInterrupted()) {
+					interrupted[i] = std::make_exception_ptr(InterruptException());	 // one back through ErrorData
+				}
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	for (const auto &e : interrupted) {
+		if (e) {
+			std::rethrow_exception(e);
+		}
+	}
+	for (const auto &f : found) {
+		wanted.insert(wanted.end(), f.begin(), f.end());
+	}
+	std::sort(wanted.begin(), wanted.end());
+	wanted.erase(std::unique(wanted.begin(), wanted.end()), wanted.end());
+}
+
+//! Spec 097 task 10 (5, A): a scan of a table that is most of a searched pass has the pass swept while it reads (task
+//! 6's automatic sweep, SweepWhenWanted, asked with the table's extents): read as ranges side by side, every group kept
+//! as a sample, so each later unit's extents are placed with no probe and its blocks lie in the file layer's cache.
+//! Before it, each read ahead's unit found its first block by a probe and then read it -- a round trip or two a unit,
+//! about 13 cache blocks of a compressed pass in flight (DuckDB charges a job 16 MB at least): a 10 M row table over
+//! MS_XPRESS read its 69 blocks in 14 rounds at 100 ms. Asked once `global.sweep_after` units are taken (SweepAfter)
+//! and a task comes back for its second -- a LIMIT or an EXISTS ends with the first chunks, each task holding its first
+//! --, on that task, while the others decode the units read ahead. Its extents: its partitions' units' IAM chains
+//! (TableExtents), the off-row units' where the scan reads values there.
+//! Asking fails nothing but an interrupt.
+static void SweepForScan(ClientContext &context, const ScanBindData &data, bool lob, bool row_overflow) {
+	BindFiles bound(data.catalog->Binding());
+	std::vector<ExtentId> wanted;
+	TableExtents(context, data, lob, row_overflow, wanted);
+	if (!wanted.empty()) {
+		SweepWhenWanted(data.catalog->pages->index, wanted);
+	}
+}
+
+//! The scan's sweep, a task of its own executor.
+class ScanSweepTask : public BaseExecutorTask {
+public:
+	ScanSweepTask(TaskExecutor &executor, std::function<void()> run)
+		: BaseExecutorTask(executor), run_(std::move(run)) {}
+	void ExecuteTask() override {
+		run_();
+	}
+	string TaskType() const override {
+		return "MSSQLBackupScanSweep";
+	}
+
+private:
+	std::function<void()> run_;
+};
+
+//! SweepForScan in the background, a task of the scan's own ASYNC executor (`sweep_executor`): no task of the scan
+//! waits for it, so a scan that ends (a LIMIT met, an error, a result closed) does not wait for the pass; the scan's
+//! state stops it at its next wave as it goes (`read_ahead_stop`, SweepStopScope) and drains it, a sweep not started
+//! not run. Its errors are dropped -- an interrupt too: the scan's own reads meet it. Asked once (`sweep_asked`).
+static void ScheduleSweepForScan(ClientContext &context, const ScanBindData &data, ScanGlobalState &global) {
+	const ScanBindData *bound = &data;	// outlives the scan's state, whose drain waits for this
+	ClientContext *asked = &context;
+	std::shared_ptr<std::atomic<bool>> stop = global.read_ahead_stop;
+	const bool lob = global.sweep_lob;
+	const bool row_overflow = global.sweep_row_overflow;
+	global.sweep_executor = make_uniq<TaskExecutor>(context, TaskSchedulerType::ASYNC);
+	global.sweep_executor->ScheduleTask(
+		make_uniq<ScanSweepTask>(*global.sweep_executor, [bound, asked, stop, lob, row_overflow]() {
+			if (stop->load(std::memory_order_relaxed)) {
+				return;
+			}
+			SweepStopScope scope(stop.get());
+			try {
+				SweepForScan(*asked, *bound, lob, row_overflow);
+			} catch (...) {
+			}
+		}));
+}
+
+//! Spec 097 task 10 (5, A): the units a scan takes before it asks for the sweep (SweepForScan) -- an eighth of the
+//! units the catalog's count puts in the table, one at least and eight at most --, or 0, never: where the scan does not
+//! read ahead (ReadAheadPays: a remote file whose reads are kept, side by side), a columnstore (its blobs read side by
+//! side, 088 7b), a restored model (its lists are built anew each time, UnitPages over the recovered store), a
+//! differential (its extents lie in its own passes and its full's, which the count would set against the full's
+//! groups), or where the searched passes a sweep may read do not fit a quarter of memory_limit (SCAN_SWEEP_SHARE: the
+//! file cache would let their blocks go before the scan read them again, every byte read twice) -- their bytes in the
+//! file, a container's compressed blocks. No read here.
+static uint64_t SweepAfter(ClientContext &context, const ScanBindData &data, const ScanGlobalState &state,
+						   idx_t estimated_units) {
+	constexpr uint64_t SCAN_SWEEP_SHARE = 4;
+	constexpr uint64_t SWEEP_AFTER_UNITS = 8;
+	if (!state.read_ahead || state.columnstore || data.recovered || !data.catalog->unit_pages) {
+		return 0;
+	}
+	const PageIndex &index = data.catalog->pages->index;
+	if (index.Base()) {
+		return 0;
+	}
+	uint64_t bytes = 0;
+	for (const IndexedPass *pass : index.SweepablePasses()) {
+		if (pass->groups <= pass->search->MaxSamples()) {
+			bytes += pass->search->Medium().End() - pass->search->Medium().Begin();
+		}
+	}
+	const uint64_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+	if (bytes == 0 || bytes > max_memory / SCAN_SWEEP_SHARE) {
+		return 0;
+	}
+	return std::max<uint64_t>(1, std::min<uint64_t>(SWEEP_AFTER_UNITS, estimated_units / SWEEP_AFTER_UNITS));
 }
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
@@ -1049,10 +1273,13 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	for (const auto &u : data.entry->units) {
 		off_row_units = off_row_units || ((u.unit.type == 2 || u.unit.type == 3) && !u.unit.first_iam.IsNull());
 	}
+	state->off_row_units = off_row_units;
+	idx_t estimated_units = 64;	 // unknown: as many as puts SweepAfter at its most
 	if (data.entry->row_count_known && data.entry->row_count >= 0) {
 		state->row_count = data.entry->row_count;
 		const idx_t units = static_cast<idx_t>(data.entry->row_count) / STANDARD_VECTOR_SIZE + 1 +
 							static_cast<idx_t>(data.entry->partitions.size());
+		estimated_units = units;
 		// Where values lie off row its units are a task's share of its pages (UnitPagesOf), a vector's rows can be
 		// gigabytes (measured: 10,000 rows of 24 KB values held to 6 tasks of 16): a task beyond its rows -- a unit
 		// holds a page at least, a page a row -- would find none.
@@ -1064,6 +1291,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	if (ReadAheadPays(data, *state)) {
 		state->read_ahead = ScanReadAhead::Create(context);	 // null under read_ahead_depth 0, or with no ASYNC threads
 	}
+	state->leaves_ahead = LeavesAheadPay(context, data);
 	// D17: the call's max_memory, DuckDB's memory_limit at most; half of it for the reservations.
 	auto &buffers = BufferManager::GetBufferManager(context);
 	const idx_t limit = buffers.GetMaxMemory();
@@ -1073,6 +1301,21 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	// the widest rows, or CHUNK_RESERVATION_BYTES with the chunk closing on what it staged; never past
 	// the budget unless one row is (then refused by name at the first chunk).
 	RecordStager probe(*data.entry, state->staged, data.Forms());
+	// Values off row the scan reads: a large value's on the LOB units (a MAX type, text, ntext, image), any
+	// variable-length one's on the row-overflow units. The `_mssql_lob` column maps trees, their leaves not read.
+	state->sweep_row_overflow = off_row_units && probe.HasVarColumns();
+	for (int32_t id : state->staged) {
+		for (const auto &c : data.entry->columns) {
+			if (c.column_id == id &&
+				(c.max_length < 0 || c.system_type_id == 34 || c.system_type_id == 35 || c.system_type_id == 99)) {
+				state->sweep_lob = off_row_units;
+			}
+			if (c.column_id == id && c.max_length < 0) {
+				state->max_values = off_row_units;
+			}
+		}
+	}
+	state->sweep_after = SweepAfter(context, data, *state, estimated_units);
 	const uint64_t fixed = probe.FixedStagingBytes();
 	const uint64_t virtual_row = VirtualRowBytes(*state);
 	const uint64_t row = 2 * probe.VarRowBytes() + virtual_row;
@@ -1126,14 +1369,19 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 	const PageStore &store = data.Store();
 	const std::string fragment = "a fragment of a value of " + data.schema + "." + data.table + " stored off row";
 	// A value's walk asks for interruption every 256 fragments: one 2 GiB value is about 267,000 of
-	// them, read between two of the scan's own checks (NextPage's, per in-row page; review of S3).
+	// them, read between two of the scan's own checks (NextPage's, per in-row page; review of S3). Once asked and
+	// interrupted, every later fragment throws: a value's map ahead of its walk (LeavesReadAhead) drops what it meets,
+	// and the walk would read 256 more first (the review of #744).
 	ClientContext *context = &execution.client;
 	auto fetched = std::make_shared<uint32_t>(0);
+	auto interrupted = std::make_shared<bool>(false);
 	const ScanBindData *bound = &data;
 	auto extents = local->off_row_extents;
 	extents->count = global.off_row_slots;
-	local->off_row_fetch = [&store, fragment, context, fetched, bound, extents](const PagePointer &at, Page &out) {
-		if ((++*fetched & 255) == 0 && context->IsInterrupted()) {
+	local->off_row_fetch = [&store, fragment, context, fetched, interrupted, bound, extents](const PagePointer &at,
+																							 Page &out) {
+		if (*interrupted || ((++*fetched & 255) == 0 && context->IsInterrupted())) {
+			*interrupted = true;
 			throw InterruptException();
 		}
 		try {
@@ -1143,6 +1391,9 @@ unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &execution, Table
 		}
 	};
 	local->stager->MapOffRow(global.lob_output != DConstants::INVALID_INDEX);
+	if (global.leaves_ahead) {
+		local->stager->ReadLeavesAhead(LeavesAheadFor(execution.client, store, data.max_threads));
+	}
 	// A value stored off row on a Pending page, as the policy treats an in-row one: NULL under 'warn'
 	// (said once a table and scan) and 'ignore', the scan refused under 'error' (review of #591).
 	local->stager->PendingValuesAsNull(FuzzyModeOf(execution.client, data.fuzzy, data.function.c_str()) !=
@@ -1434,6 +1685,15 @@ bool ClaimUnitAhead(ClientContext &context, const ScanBindData &data, ScanGlobal
 	}
 	TakeUnit(local, *local.job, local.job->batch_index);
 	local.job.reset();
+	// Spec 097 task 10 (5, A): asked by a task that comes back for a second unit: a LIMIT or an EXISTS ends with the
+	// first chunks, each task holding its first unit, and none comes back.
+	local.units_taken++;
+	const uint64_t taken = global.units_taken.fetch_add(1) + 1;
+	const uint64_t second = scan_sweep_at_first_unit.load(std::memory_order_relaxed) ? 1 : 2;
+	if (global.sweep_after != 0 && local.units_taken >= second && taken >= global.sweep_after &&
+		!global.sweep_asked.exchange(true)) {
+		ScheduleSweepForScan(context, data, global);
+	}
 	return true;
 }
 
@@ -1757,6 +2017,56 @@ void DescribeReserving(const ScanBindData &data, const ScanLocalState &local, co
 //! or the chunk's end.
 enum class SlotStep { Row, Again, Stop };
 
+bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLayout &layout, uint16_t slot,
+				 RecordView &fixed, RowRecord &row, RowLocation &at);
+
+//! Spec 097 task 10 (1, step 2): the values off row of the page the task has just taken, read ahead before its rows are
+//! staged (RecordStager::ReadValuesAhead): every live slot's row read once more for its pointers, the values mapped
+//! side by side and their leaves read ahead together, one window. Where the leaves are read ahead (LeavesAheadPay) and
+//! the scan reads a MAX type's values (`max_values`); a row the read refuses is the staging's to refuse (its pointers
+//! stop the collection).
+void ReadPageValuesAhead(ClientContext &context, const ScanBindData &data, const ScanGlobalState &global,
+						 ScanLocalState &local) {
+	if (!global.leaves_ahead || !global.max_values) {
+		return;	 // no MAX value projected (a row-overflow value is at most 8,000 bytes, text / image behind root
+				 // pointers left to their walks): no row read twice
+	}
+	std::vector<std::string> pointers;
+	try {
+		const RowsetLayout &layout = *local.cursor->layout;
+		for (uint16_t slot = 0; slot < local.offsets.size(); slot++) {
+			RowLocation at;
+			RecordView fixed;
+			RowRecord row;
+			if (local.offsets[slot] != 0 && ReadScanRow(data, local, layout, slot, fixed, row, at)) {
+				local.stager->CollectOffRow(row, pointers);
+			}
+		}
+	} catch (...) {
+		// The staging reads the row again and says what is wrong with it.
+	}
+	const PageStore &store = data.Store();
+	ClientContext *ctx = &context;
+	// The maps' pages read on DuckDB's ASYNC threads: for the file layer's cache, not a window of the thread's (the
+	// review: as PrefetchExtent's), and an interrupt asked at each (the maps of a page of values of gigabytes): a map
+	// it stops drops it, as every error of a map, so it is asked again once they are done (the review of #744).
+	const LobPageFetch fetch = [&store, ctx](const PagePointer &at, Page &out) {
+		if (ctx->IsInterrupted()) {
+			throw InterruptException();
+		}
+		DirectReads direct;
+		store.ReadLive(at.file, at.page, out, "a value read ahead");
+	};
+	try {
+		local.stager->ReadValuesAhead(pointers, fetch);
+	} catch (...) {
+		// Advisory: what it could not do the walks do (an allocation of the pool's, say).
+	}
+	if (context.IsInterrupted()) {
+		throw InterruptException();
+	}
+}
+
 //! The next slot of the unit being read into `slot`.
 SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalState &global, ScanLocalState &local,
 				  uint16_t &slot) {
@@ -1767,9 +2077,12 @@ SlotStep NextSlot(ClientContext &context, const ScanBindData &data, ScanGlobalSt
 			return SlotStep::Stop;	// a columnstore's COMPRESSED rowgroup is Execute's to read
 		}
 	}
-	if (!local.have_page && !NextPage(context, data, local)) {
-		local.have_unit = false;
-		return SlotStep::Again;
+	if (!local.have_page) {
+		if (!NextPage(context, data, local)) {
+			local.have_unit = false;
+			return SlotStep::Again;
+		}
+		ReadPageValuesAhead(context, data, global, local);
 	}
 	if (local.next_slot >= local.offsets.size()) {
 		local.have_page = false;
@@ -2066,9 +2379,10 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 						result.ExecuteTasksSynchronously(*ctx);
 					};
 				}
-				local.rowgroup.reset(new columnstore::RowgroupReader(*data.catalog->pages->store, *data.catalog->tables,
-																	 *data.entry, ip, g, global.staged, data.Forms(),
-																	 local.bitmap, std::move(fetch), std::move(run)));
+				local.rowgroup.reset(new columnstore::RowgroupReader(
+					*data.catalog->pages->store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(),
+					local.bitmap, std::move(fetch), std::move(run),
+					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads) : LobLeavesAhead()));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).
@@ -2416,6 +2730,10 @@ TableFunction AttachedScanFunction(ClientContext &context, TableCatalogEntry &en
 		return data_p ? data_p->Cast<ScanBindData>().table_entry : nullptr;
 	};
 	return f;
+}
+
+void SetScanSweepAtFirstUnit(bool first) {
+	scan_sweep_at_first_unit.store(first);
 }
 
 void RegisterBackupScanFunction(ExtensionLoader &loader) {

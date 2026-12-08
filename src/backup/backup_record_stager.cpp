@@ -492,6 +492,31 @@ const LobPageFetch &RecordStager::Fetch(const std::string &what) const {
 	return *fetch_;
 }
 
+void RecordStager::CollectOffRow(const RowRecord &row, std::vector<std::string> &pointers) const {
+	if (!layout_) {
+		return;
+	}
+	for (size_t i : var_columns_) {
+		const ValueRef v = row.Locate(*layout_, columns_[i].layout_index);
+		if (v.state == ValueState::OffRow) {
+			pointers.emplace_back(reinterpret_cast<const char *>(v.data), v.size);
+		}
+	}
+}
+
+void RecordStager::ReadValuesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch) const {
+	ReadValuesLeavesAhead(pointers, fetch, units_, MAX_OFF_ROW_BYTES, leaves_ahead_);
+}
+
+const LobPageFetch &RecordStager::AssembleFetch(const std::string &what, const PreparedValue &p) {
+	const LobPageFetch &fetch = Fetch(what);
+	if (!leaves_ahead_.read || p.length < leaves_ahead_.min_bytes) {
+		return fetch;  // every value of a local scan, every small one: no copy of the fetch (review)
+	}
+	ahead_fetch_ = LeavesReadAhead(fetch, p.pointer, p.length, units_, MAX_OFF_ROW_BYTES, what, leaves_ahead_);
+	return ahead_fetch_;
+}
+
 OffRowNeed RecordStager::PrepareRow(const RecordView &record) {
 	if (!layout_) {
 		throw InternalException("backup: RecordStager::PrepareRow with no layout");
@@ -638,8 +663,9 @@ void RecordStager::AppendDirect(size_t column, Column &c, ColumnStaging &st, con
 	DirectSink sink(value.GetDataWriteable(), p.length, c.name);
 	PrefixSink prefix(sink, c.name);
 	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
-	if (!UnlessPending(
-			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk); })) {
+	if (!UnlessPending([&]() {
+			WalkLob(AssembleFetch(c.name, p), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk);
+		})) {
 		st.AppendNull();  // its room in the vector's heap stays unused
 		return;
 	}
@@ -673,8 +699,9 @@ void RecordStager::AppendStream(size_t column, Column &c, ColumnStaging &st, con
 					st.replaced_units);
 	PrefixSink prefix(sink, c.name);
 	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
-	if (!UnlessPending(
-			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk); })) {
+	if (!UnlessPending([&]() {
+			WalkLob(AssembleFetch(c.name, p), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk);
+		})) {
 		st.AppendNull();
 		return;
 	}
@@ -712,7 +739,8 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 	const idx_t staged_before = st.payload_used;
 	LobValue value;
 	if (!UnlessPending([&]() {
-			value = WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk);
+			value = WalkLob(AssembleFetch(c.name, p), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name,
+							walk);
 		})) {
 		st.payload_used = staged_before;  // the fragments staged before the Pending page, given back
 		st.AppendNull();

@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "backup/backup_lob.hpp"
 #include "backup/backup_page.hpp"
 
 #include <functional>
@@ -42,8 +43,9 @@ BlobPageFetch StorePageFetch(const PageStore &store);
 
 //! The stored bytes of the blob `data_ptr` names, its tree on pages of `lob_unit`: exactly `on_disk_size` of them,
 //! else a FormatError naming `what` (a tree of another length, a pointer of another form, 085's walk's errors).
+//! `ahead`, when given (spec 097 task 10, 1), reads its leaves ahead of the walk (LeavesReadAhead).
 std::string ReadBlob(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &data_ptr, int64_t on_disk_size,
-					 const std::string &what);
+					 const std::string &what, const LobLeavesAhead *ahead = nullptr);
 std::string ReadBlob(const PageStore &store, uint64_t lob_unit, const std::string &data_ptr, int64_t on_disk_size,
 					 const std::string &what);
 
@@ -56,9 +58,9 @@ std::string UnwrapBlob(const uint8_t *data, size_t size, uint64_t max_bytes, con
 //! A (max) / json value a dictionary or encoding 5 stores off row (spec 088 task 4, E5§3.5): the LOB tree at
 //! `pointer` (data_ptr's 16-byte form) in `lob_unit`, `length` bytes once its content -- the blob container -- is
 //! unwrapped (a content already `length` bytes long is the value as it is, E5's reading). A FormatError naming
-//! `what` for a tree past the container's bound or a value of another length.
+//! `what` for a tree past the container's bound or a value of another length. `ahead` as ReadBlob's.
 std::string ReadOffRowEntry(const BlobPageFetch &fetch, uint64_t lob_unit, const std::string &pointer, uint32_t length,
-							const std::string &what);
+							const std::string &what, const LobLeavesAhead *ahead = nullptr);
 std::string ReadOffRowEntry(const PageStore &store, uint64_t lob_unit, const std::string &pointer, uint32_t length,
 							const std::string &what);
 

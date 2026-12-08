@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include "backup/backup_lob.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_source.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -102,6 +104,16 @@ void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
 //! is (the scan's units, a log tail read in order), so the backup SQL tests run through the read-ahead
 //! (make test-backup-read-ahead, a CI lane).
 bool ReadsAheadLocally();
+//! Spec 097 task 10 (1): the read-ahead of a value's or a blob's leaves for the walks over `store` on this statement
+//! (RecordStager::ReadLeavesAhead, the columnstore's RowgroupReader): a value of three cache blocks or more, its leaves
+//! a window at a time, as BoundFile::ReadInOrder's wave but every thread's at once a sixteenth of memory_limit at most.
+//! Its read: the extents a window's leaves lie in, each once, cut into runs read side by side (RunSideBySide: DuckDB's
+//! ASYNC pool, each run's thread bound to the calling thread's files), a run's extents located and read in turn as the
+//! decode locates them and not decoded (PageStore::PrefetchExtent), kept for the walk by DuckDB's external file cache.
+//! Its errors are dropped -- the walk meets them again -- and a run stops at an interrupt. Its runs and its window
+//! follow DuckDB's threads, or the call's `max_threads` where fewer (0: none asked). Where it pays is the caller's to
+//! decide.
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads = 0);
 //! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
 //! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
 bool StatementWarmUpsPay();
@@ -176,6 +188,19 @@ bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const s
 //! Spec 097 task 6: the PassSweeper (SetPassSweeper) -- the automatic sweep where warm-ups pay (WarmUpsPay: files
 //! bound, side by side and not under a serial scope, every file's reads kept).
 bool SweepWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted);
+
+//! Spec 097 task 10 (5, A): while it lives, a sweep this thread asks for (SweepSearchedPasses) stops at its next wave
+//! once `stop` is set -- a scan's sweep run in the background, its scan ended --, the pass left unswept, not given up.
+class SweepStopScope {
+public:
+	explicit SweepStopScope(const std::atomic<bool> *stop);
+	~SweepStopScope();
+	SweepStopScope(const SweepStopScope &) = delete;
+	SweepStopScope &operator=(const SweepStopScope &) = delete;
+
+private:
+	const std::atomic<bool> *previous_;
+};
 
 }  // namespace backup
 }  // namespace mssql
