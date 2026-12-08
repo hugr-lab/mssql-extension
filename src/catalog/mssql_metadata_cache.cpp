@@ -70,6 +70,12 @@ namespace duckdb {
 // row, and the whole-catalog load takes its counts from one pass over
 // sys.dm_db_partition_stats instead (BuildBulkMetadataBatch).
 //
+// Issue #752: OBJECTPROPERTYEX(..., 'Cardinality') is asked of a table only. On SQL Server 2012 SP4 the call ends
+// the session for any view (severity 20, "the session is in the kill state"), and of a plain view it answers NULL on
+// every version anyway. An indexed view's count comes from its clustered index's partitions, the same number
+// (measured on 2022: 37 = 37); the subquery runs for that row alone (a table's lookup reads no sysrowsets). A plain
+// view keeps 0. ROW_COUNT_EXPRESSION is that, over `o` (sys.objects) and `i` (its index 0 / 1, LEFT JOINed).
+//
 // Dropping the count instead was tried and rejected: it is what gives the
 // planner its cardinality (MSSQLCatalogScanCardinality reads the catalog's copy
 // first), and scan_cardinality.test catches its loss. sys.sysindexes is equally
@@ -114,10 +120,15 @@ WHERE o.type IN ('U', 'V')
 // reads a call on a catalog with keys and constraints: 1.86 ms / 986 reads for
 // one table of a 200k-object catalog, against 0.18 + 0.21 ms / 42 + 8 reads as
 // two statements.
+#define ROW_COUNT_EXPRESSION                                                                      \
+	"CAST(CASE WHEN o.type = 'U' THEN ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0) "   \
+	"WHEN o.type = 'V' AND i.index_id = 1 THEN ISNULL((SELECT SUM(p.rows) FROM sys.partitions p " \
+	"WHERE p.object_id = o.object_id AND p.index_id = 1), 0) ELSE 0 END AS BIGINT)"
+
 static const char *SINGLE_TABLE_OBJECT_SQL_TEMPLATE = R"(
 SELECT
     o.type AS object_type,
-    CAST(ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0) AS BIGINT) AS approx_rows,
+    )" ROW_COUNT_EXPRESSION R"( AS approx_rows,
     ISNULL(i.type, 0) AS index_type,
     CASE WHEN ps.data_space_id IS NULL THEN 0 ELSE 1 END AS is_partitioned,
     o.name AS object_name,
@@ -168,7 +179,7 @@ static const char *BULK_SCHEMA_EXCLUSIONS = R"(s.schema_id NOT IN (3, 4)
 
 static string BuildBulkMetadataBatch(const string &scope, bool rc_pass) {
 	string batch;
-	string row_count = "CAST(ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0) AS BIGINT)";
+	string row_count = ROW_COUNT_EXPRESSION;  // issue #752: OBJECTPROPERTYEX of a table only
 	string rc_join;
 	if (rc_pass) {
 		batch += R"(DECLARE @rc TABLE (object_id int PRIMARY KEY, rows_ bigint);

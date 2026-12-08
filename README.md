@@ -98,8 +98,10 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 
 ### Prerequisites
 
-- DuckDB v1.4.1 or later (minimum supported version)
-- SQL Server 2019 or later accessible on network
+- DuckDB 2.0 (DuckDB 1.4.1 to 1.5.x: the extension's 0.2.x releases)
+- SQL Server 2019 or later accessible on network (tested in CI on 2022 and 2025). Older versions back to SQL Server
+  2012 speak the same protocol (TDS 7.4) and may work, but they are not tested or supported; SQL Server 2012 to 2016
+  are past the end of Microsoft's support as well.
 
 ### Step 1: Install Extension
 
