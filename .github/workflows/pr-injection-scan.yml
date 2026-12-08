@@ -3,21 +3,27 @@ name: PR Prompt-Injection Scan
 # Defends AI reviewers (e.g. /ultrareview, future @claude-review bots,
 # Copilot Workspace) from prompt-injection attacks hidden in PR content.
 #
-# Trigger: pull_request_target. This runs the workflow file as it exists on
-# main (NOT the PR's version), with secrets and write permissions. We
-# deliberately do NOT check out the PR's code -- the script fetches PR text
-# via the GitHub API and treats it as inert strings.
+# Trigger: pull_request. It was pull_request_target, which GitHub restricts on
+# public repositories by default since 2026-12-02: every run ended in a
+# startup failure ("GitHub restricts `pull_request_target` on public
+# repositories by default"). The scan needs none of what that event gives --
+# it reads the PR's text through the GitHub API and writes annotations and a
+# step summary, no write token, no secret -- so it runs on pull_request with a
+# read-only token. The workflow file is then the PR's own; the scanner script
+# is still checked out from the PR's base (main), and a PR that changes either
+# shows it in its diff. We deliberately do NOT check out the PR's code -- the
+# script fetches PR text via the GitHub API and treats it as inert strings.
 #
-# Permissions:
+# Permissions (read only):
 #   contents: read         -- needed for gh api against the repo
-#   pull-requests: write   -- so the scanner can leave annotations
+#   pull-requests: read    -- the PR's body and review comments
 #   issues: read           -- comment fetch (PR comments are issue comments)
 #
 # Cost: cold start ~3 min (pip + HuggingFace model download). Cached runs
 # ~30 s. Scan itself runs in seconds for typical PR sizes.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
   # Manual re-run for triage after editing PR body / comments. Pass the
   # PR number as the input.
@@ -30,7 +36,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: read
 
 concurrency:
@@ -43,7 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # We only need the .github/ tree from main, not submodules.
+      # We only need the .github/ tree from main (the PR's base), not submodules.
       - name: Checkout main (NOT the PR)
         uses: actions/checkout@v7
         with:

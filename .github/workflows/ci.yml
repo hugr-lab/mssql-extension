@@ -33,7 +33,8 @@ on:
     # was the only one filtering PRs by BASE BRANCH. The others that run on a
     # PR either scope by `paths:` (cflite-pr, concurrency-tests, docs-build,
     # kerberos, named-instance) or take every PR (lint-extra, security-scan,
-    # and pr-injection-scan via `pull_request_target`). Not a partition of all
+    # and pr-injection-scan -- via `pull_request` since 2026-12-08, when GitHub
+    # restricted `pull_request_target` on public repositories). Not a partition of all
     # 13 workflows: codeql, fuzz-row-stager, pages and release have no PR
     # trigger at all.
     #
