@@ -443,6 +443,16 @@ bool TdsSocket::IsConnected() const {
 	return connected_ && fd_ >= 0;
 }
 
+bool TdsSocket::HasPendingInput() const {
+	if (!IsConnected()) {
+		return false;
+	}
+	struct pollfd pfd;
+	pfd.fd = fd_;
+	pfd.events = POLLIN;
+	return PollOne(pfd, 0) > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
+}
+
 //===----------------------------------------------------------------------===//
 // TlsHandshakeTransport: the handshake's bytes inside PRELOGIN packets
 //===----------------------------------------------------------------------===//

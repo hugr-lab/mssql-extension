@@ -134,6 +134,7 @@ struct MSSQLAttachOptions {
 	int8_t native_types = -1;	   // mssql_catalog_native_types per catalog
 	int8_t client_transcode = -1;  // Spec 092: mssql_client_transcode per catalog
 	int8_t spatial_validate = -1;  // Spec 093 T6: mssql_spatial_validate per catalog
+	bool skip_on_error = false;	   // Issue #752: a listing that cannot read the catalog goes on without it
 	bool lazy_validation = false;  // Spec 047 (US2): opt out of eager creds check
 	bool preload = false;		   // Issue #324: preload the catalog at ATTACH
 	int64_t min_connections = -1;  // Issue #324: ATTACH-level mssql_min_connections
@@ -231,6 +232,10 @@ static bool TakeSwitchOption(const string &lower_name, const string &name, const
 		out.lazy_validation = BooleanAttachOption(name, value);
 	} else if (lower_name == "preload") {
 		out.preload = BooleanAttachOption(name, value);
+	} else if (lower_name == "skip_on_error") {
+		// Issue #752: MSSQLCatalog::ListGuarded -- listings of every catalog (duckdb_tables(), SHOW ALL
+		// TABLES) go on without this one when its metadata cannot be read.
+		out.skip_on_error = BooleanAttachOption(name, value);
 	} else if (lower_name == "min_connections" || lower_name == "minconnections") {
 		out.min_connections = IntegerAttachOption(name, value);
 		if (out.min_connections < 0) {
@@ -547,6 +552,7 @@ static MSSQLCatalogStartup BuildCatalogStartup(ClientContext &context, const MSS
 	}
 	startup.native_types = attach.native_types;
 	startup.spatial_validate = attach.spatial_validate;
+	startup.skip_on_error = attach.skip_on_error;
 	if (attach.client_transcode >= 0) {
 		startup.client_transcode = attach.client_transcode == 1;
 	} else {

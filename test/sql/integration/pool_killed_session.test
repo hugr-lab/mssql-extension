@@ -1,0 +1,104 @@
+# name: test/sql/integration/pool_killed_session.test
+# description: Issue #752 -- a pooled session the server ended while it was idle is not handed out
+# group: [integration]
+
+# A session ended while its connection sat in the pool -- KILL, a server restart,
+# a failover -- was handed out to the next statement, whose first request failed
+# with "Connection closed by server": a metadata load (the catalog's listing with
+# it), a scan, an mssql_exec. The pool now sees the server's close on the idle
+# socket (one poll() that does not wait) and pings such a connection before
+# handing it out; a dead one is closed, and the statement gets another.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN};Application Name=pool_kill_probe' AS kp (TYPE mssql);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS kp_killer (TYPE mssql);
+
+# Several pooled connections, each idle after its statement.
+query I
+SELECT count(*) > 0 FROM duckdb_tables() WHERE database_name = 'kp';
+----
+true
+
+query I
+SELECT count(*) FROM mssql_scan('kp', 'SELECT 1 AS x');
+----
+1
+
+# -----------------------------------------------------------------------------
+# Every session of kp ended from outside, then a metadata load.
+# -----------------------------------------------------------------------------
+# The pool's sessions exist (else the KILL proves nothing), and are gone after it: the check is a round
+# trip, by which the server's close has reached kp's idle sockets.
+query I
+SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+----
+true
+
+statement ok
+SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''; EXEC (@sql);');
+
+query I
+SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+----
+0
+
+statement ok
+SELECT mssql_refresh_cache('kp');
+
+query I
+SELECT count(*) > 0 FROM duckdb_tables() WHERE database_name = 'kp';
+----
+true
+
+# -----------------------------------------------------------------------------
+# Again, then a scan and an mssql_exec.
+# -----------------------------------------------------------------------------
+# The pool's sessions exist (else the KILL proves nothing), and are gone after it: the check is a round
+# trip, by which the server's close has reached kp's idle sockets.
+query I
+SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+----
+true
+
+statement ok
+SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''; EXEC (@sql);');
+
+query I
+SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+----
+0
+
+query I
+SELECT count(*) FROM mssql_scan('kp', 'SELECT 1 AS x');
+----
+1
+
+# The pool's sessions exist (else the KILL proves nothing), and are gone after it: the check is a round
+# trip, by which the server's close has reached kp's idle sockets.
+query I
+SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+----
+true
+
+statement ok
+SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''; EXEC (@sql);');
+
+query I
+SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+----
+0
+
+statement ok
+SELECT mssql_exec('kp', 'SELECT 1');
+
+statement ok
+DETACH kp;
+
+statement ok
+DETACH kp_killer;

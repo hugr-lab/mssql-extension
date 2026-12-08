@@ -355,6 +355,7 @@ In addition to options propagated from the secret / connection string, the follo
 | `lazy_validation`   | BOOLEAN | Skip the eager ATTACH-time credential check (default `false`)                |
 | `min_connections`   | BIGINT  | Connections to open at ATTACH, their logins in parallel (overrides `mssql_min_connections`). Refused beside `lazy_validation true`. Fewer than asked is logged as a WARNING, not an error |
 | `preload`           | BOOLEAN | Load the whole catalog's metadata at ATTACH, as `mssql_preload_catalog()` would (default `false`). Refused beside `lazy_validation true` or `catalog false`, and inside a transaction that has already used an MSSQL catalog |
+| `skip_on_error`     | BOOLEAN | When the catalog's metadata cannot be read (the server out of reach, a lost connection, a failed metadata query), a listing of every catalog (`duckdb_tables()`, `SHOW ALL TABLES`, `information_schema`) goes on without this one and logs a WARNING, instead of failing (default `false`: the listing fails, naming `DETACH` and this option). `SHOW TABLES FROM`, `EXPORT DATABASE` and `COPY FROM DATABASE` of this catalog are listings too: with the option they list or copy what could be read. A query of one of its tables still fails with the server's error |
 | `application_name`  | VARCHAR | Override LOGIN7 `program_name` for this ATTACH (also accepts `applicationname`) |
 
 ### Named Instances
