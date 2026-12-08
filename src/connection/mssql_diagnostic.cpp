@@ -187,8 +187,9 @@ void RegisterMSSQLDiagnosticFunctions(ExtensionLoader &loader) {
 		loader, MSSQLPoolStatsFunction::GetFunctionSet(),
 		{{},
 		 "Returns connection pool statistics -- total, idle, active and pinned connections, acquire counts and "
-		 "timeouts, creation failures and the last creation error -- for every attached SQL Server database, or for "
-		 "the one named.",
+		 "timeouts, creation failures and the last creation error, and what the pool's last successful login "
+		 "negotiated with TLS (tls_version, tls_cipher, tls_key_exchange) -- for every attached SQL Server "
+		 "database, or for the one named.",
 		 {"SELECT * FROM mssql_pool_stats()", "SELECT * FROM mssql_pool_stats('db')"},
 		 {"diagnostics"}});
 }

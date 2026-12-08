@@ -4,8 +4,9 @@
 // table, and the PRELOGIN packets' bytes. No socket, no SQL Server.
 //
 // The decision's first two blocks are the behaviour the two PRELOGIN functions had before they were merged
-// (DoPrelogin, DoPreloginWithFedAuth); the bytes are what the two builders produced before they were
-// (captured from the archive built at 3ef5238a), so the merge is shown to have changed nothing on the wire.
+// (DoPrelogin, DoPreloginWithFedAuth) -- the ACTIONS of both; the refusals' wording is the SQL path's, which
+// the Azure AD path took over (it worded its own until then). The bytes are what the two builders produced before they
+// were (captured from the archive built at 3ef5238a), so the merge is shown to have changed nothing on the wire.
 //
 // Part of STANDALONE_TEST_SOURCES (`make test-cpp`), which CI runs.
 
@@ -131,8 +132,9 @@ void TestKeyExchangePolicy() {
 	Check(std::string(PQ_KEY_EXCHANGE_GROUPS).find("X25519MLKEM768") == 0, "X25519MLKEM768 leads the list");
 	TlsOptions listed;
 	ApplyKeyExchangePolicy(" X25519 : SecP384r1MLKEM1024 ", listed);
-	Check(!listed.require_tls13 && listed.groups == "X25519:SecP384r1MLKEM1024" && listed.required_groups.empty(),
-		  "a group list is offered as given and is no policy: no minimum raised, nothing checked");
+	Check(!listed.require_tls13 && listed.groups == "X25519:SecP384r1MLKEM1024" &&
+			  listed.required_groups == listed.groups,
+		  "a group list is offered as given and the negotiated group must be one of it; no minimum raised");
 }
 
 void TestPreloginBytes() {

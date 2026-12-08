@@ -52,6 +52,15 @@ if [[ "$MSSQL_TEST_STRICT" == "1" ]]; then
         echo "ERROR: MSSQL_TEST_STRICT=1 needs SSL_CERT_FILE, the strict server's CA (strict_server.sh)" >&2
         exit 1
     fi
+    # A connection string handed in from outside wins over the defaults below. On this lane one that is
+    # not strict would run its files over TDS 7.x under a banner that says strict (review of #729): refused.
+    for preset in MSSQL_TEST_DSN MSSQL_TESTDB_DSN MSSQL_TEST_URI MSSQL_TESTDB_URI MSSQL_TEST_SERVER; do
+        value="${!preset:-}"
+        if [[ -n "$value" ]] && ! grep -qi 'encrypt=strict' <<< "$value"; then
+            echo "ERROR: MSSQL_TEST_STRICT=1, and $preset is set without Encrypt=Strict. Unset it, or make it strict." >&2
+            exit 1
+        fi
+    done
     DSN_TLS=";Encrypt=Strict"
     URI_TLS="?encrypt=strict"
     URI_TLS_EXPLICIT="?encrypt=strict"
@@ -72,6 +81,8 @@ fi
 # The TLS options of a connection a .test file builds itself, one spelling per form (see the Makefile's
 # copy of these three). They follow the lane and take no caller's value: a file that used them to
 # connect another way than the lane's would defeat the strict lane's proof.
+# The lane's own switch, for the files that assert what only this lane has (require-env MSSQL_TEST_STRICT 1).
+export MSSQL_TEST_STRICT
 export MSSQL_TEST_TLS_ADO="$TLS_ADO"
 export MSSQL_TEST_TLS_URI="$TLS_URI"
 export MSSQL_TEST_TLS_SECRET="$TLS_SECRET"
@@ -228,5 +239,7 @@ cd "$REPO_ROOT"
 # MSSQL_TEST_SUITE_DIR narrows the suite to one directory: the SQL Server 2025 job (ci.yml's
 # integration-test-2025) runs test/sql/types_2025 alone, whose files need the 2025 types and skip
 # elsewhere (require-env MSSQL_TEST_SQLSERVER_2025); it sets MSSQL_MIN_TEST_CASES to their count.
-exec "$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
+# Not `exec`: that replaces this shell, and its EXIT trap (the temporary SQL files) never ran (review of #729).
+"$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
     "${MSSQL_MIN_TEST_CASES:-165}" "Integration Test"
+exit $?

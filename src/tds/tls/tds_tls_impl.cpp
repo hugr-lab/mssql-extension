@@ -375,16 +375,30 @@ static bool SameNameIgnoreCase(const std::string &a, const std::string &b) {
 	return true;
 }
 
+// OpenSSL takes several names for the NIST curves in a group list (P-256, prime256v1, secp256r1) and reports
+// the negotiated one under one of them: they are the same group.
+static std::string CanonicalGroupName(const std::string &name) {
+	static const char *const ALIASES[][2] = {
+		{"p-256", "secp256r1"}, {"prime256v1", "secp256r1"}, {"p-384", "secp384r1"}, {"p-521", "secp521r1"}};
+	for (const auto &alias : ALIASES) {
+		if (SameNameIgnoreCase(name, alias[0])) {
+			return alias[1];
+		}
+	}
+	return name;
+}
+
 // Whether `group` is one of the colon-separated names in `list`, ignoring case (spec 098 D6).
 static bool GroupIsOneOf(const std::string &group, const std::string &list) {
 	if (group.empty()) {
 		return false;  // no named group is in no list, an empty entry of it included
 	}
+	const std::string negotiated = CanonicalGroupName(group);
 	size_t start = 0;
 	while (start <= list.size()) {
 		const size_t colon = list.find(':', start);
 		const size_t end = colon == std::string::npos ? list.size() : colon;
-		if (SameNameIgnoreCase(group, list.substr(start, end - start))) {
+		if (SameNameIgnoreCase(negotiated, CanonicalGroupName(list.substr(start, end - start)))) {
 			return true;
 		}
 		start = end + 1;
@@ -830,7 +844,9 @@ bool TlsImpl::Handshake(int timeout_ms) {
 	// Spec 098 D6: the key exchange policy, checked HERE so the handshake is not reported complete -- and no
 	// LOGIN7 can follow -- on a key exchange the policy does not allow. Offering only the allowed groups
 	// already makes a TLS 1.3 server without them fail the handshake; this is the rule itself, for anything
-	// that got through (and no named group at all fails it).
+	// that got through (and no named group at all fails it). Every handshake here is a full one -- a fresh
+	// SSL_CTX per connection, no session set, no cache: if resumption is ever enabled, a resumed session
+	// reports the ORIGINAL handshake's group, and this check would then describe that one (review of #726).
 	if (!ctx_->required_groups.empty()) {
 		const char *negotiated = NegotiatedGroupName(ctx_->ssl);
 		if (!GroupIsOneOf(negotiated ? negotiated : "", ctx_->required_groups)) {

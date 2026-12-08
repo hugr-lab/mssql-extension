@@ -148,8 +148,9 @@ void TestTrustServerCertificate() {
 			  !Parse(BASE + ";TlsKeyExchange=any")->GetTlsOptions().require_tls13,
 		  "unset and 'any' leave the TLS options as they were");
 	Check(Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().groups == "x25519:secp384r1" &&
-			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups.empty(),
-		  "a group list is offered as given, with Encrypt=true too, and requires nothing");
+			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups == "x25519:secp384r1" &&
+			  !Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().require_tls13,
+		  "a group list is offered as given, with Encrypt=true too, and the negotiated group must be one of it");
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=pq", false)
 					  .find("needs Encrypt=Strict") != std::string::npos &&
 			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=true;TlsKeyExchange=pq", false)

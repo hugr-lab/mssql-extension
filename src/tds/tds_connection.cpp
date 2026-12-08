@@ -269,6 +269,11 @@ bool TdsConnection::EstablishSession(const PreloginRequest &request) {
 bool TdsConnection::StartStrictTls(const PreloginRequest &request) {
 	TlsOptions tls = security_.tls;
 	tls.alpn = TDS_8_ALPN;
+	// Strict always identifies the server, HERE and not only where the options are parsed: whatever a
+	// future source of TrustServerCertificate hands over (an ATTACH option, a new secret provider), a strict
+	// session is never made on an unverified certificate (review of #728). A pinned certificate still
+	// replaces the chain and name checks (TlsImpl::Initialize): that is an identification too.
+	tls.verify_certificate = true;
 	if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, request.sni_hostname, tls,
 							TlsFraming::Direct)) {
 		last_error_ = socket_->GetLastError();	// worded by the socket, strict's causes named

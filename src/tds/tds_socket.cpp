@@ -679,8 +679,12 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 // Spec 098 D6: a handshake that failed under a key exchange policy (TlsKeyExchange). Two shapes: the
 // handshake completed on a group the policy does not allow, or -- the usual one -- the server shared none of
 // the offered groups and aborted it, which OpenSSL reports as a bare handshake failure.
-static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOptions &options) {
-	const bool pq = !options.required_groups.empty();
+static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
+	// A group list of the user's is offered and required as one and the same list, with no minimum version
+	// (ApplyKeyExchangePolicy); any other required set is the post-quantum policy's.
+	const bool user_list = !options.require_tls13 && !options.groups.empty() &&
+						   (options.required_groups.empty() || options.required_groups == options.groups);
+	const bool pq = !options.required_groups.empty() && !user_list;
 	const std::string policy = pq ? "TlsKeyExchange=pq" : "TlsKeyExchange=" + options.groups;
 	const bool closed = tls.GetLastErrorCode() == TlsErrorCode::CLOSED_BEFORE_ANSWER;
 	std::string text =
@@ -696,10 +700,15 @@ static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOpt
 	}
 	if (closed) {
 		// The other causes of a close look the same from here; one attempt without the option tells them apart.
-		text +=
-			". If the connection also fails without TlsKeyExchange, the cause is not this option: under "
-			"Encrypt=Strict a server older than SQL Server 2022, or one with no certificate configured for "
-			"strict connections (errorlog 17821), closes the same way";
+		text += ". If the connection also fails without TlsKeyExchange, something else fails first";
+		if (strict) {
+			// Only a TLS-first connection can meet these two (review of #732: the hint named Encrypt=Strict
+			// under Encrypt=true as well).
+			text +=
+				": under Encrypt=Strict a server older than SQL Server 2022, or one with no certificate "
+				"configured for strict connections (errorlog 17821), closes the same way";
+		}
+		text += ". Fix that, then try the option again";
 	}
 	return text;
 }
@@ -709,8 +718,11 @@ static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOpt
 static std::string StrictHandshakeError(const TlsTdsContext &tls) {
 	if (tls.GetLastErrorCode() == TlsErrorCode::NO_ANSWER) {
 		// SQL Server 2017 / 2019 take the ClientHello for a TDS packet header and wait for the rest.
+		// Silence does not prove an old server: anything on the path that drops the hello looks the same, and
+		// the user must not be talked out of strict on a guess (review of #726).
 		return "TLS handshake failed: the server did not answer a TLS handshake (" + tls.GetLastError() +
-			   "). Encrypt=Strict needs SQL Server 2022 or later (TDS 8.0); use Encrypt=true for an older server";
+			   "). Either the server is older than SQL Server 2022 and has no TDS 8.0 (Encrypt=Strict needs it; "
+			   "Encrypt=true reaches such a server), or something on the network path dropped the handshake";
 	}
 	if (tls.GetLastErrorCode() == TlsErrorCode::CLOSED_BEFORE_ANSWER) {
 		// Two causes look the same from here (both measured): SQL Server 2022+ closes it, logging 17821, when
@@ -766,7 +778,7 @@ static std::string HandshakeFailureText(const TlsTdsContext &tls, const TlsOptio
 		return PinMismatchError(tls);
 	}
 	if (HasKeyExchangePolicy(options) && CanBeKeyExchangePolicyFailure(code)) {
-		return KeyExchangePolicyError(tls, options);
+		return KeyExchangePolicyError(tls, options, strict);
 	}
 	return strict ? StrictHandshakeError(tls) : HandshakeError(tls);
 }

@@ -178,7 +178,13 @@ inline void ApplyKeyExchangePolicy(const std::string &raw, TlsOptions &tls) {
 		tls.required_groups = PQ_KEY_EXCHANGE_GROUPS;
 		return;
 	}
+	// A group list: offered, and the negotiated group must be one of it. Without the check a list that the
+	// server shares nothing of did not fail under TLS 1.2: with no usable EC group offered the handshake
+	// fell to DHE or RSA key transport (no forward secrecy with the latter), weaker than the default it was
+	// meant to narrow (review of #732: `Encrypt=true;TlsKeyExchange=X25519MLKEM768`). It raises no minimum
+	// version: that is `pq`'s.
 	tls.groups = KeyExchangeWithoutBlanks(raw);
+	tls.required_groups = tls.groups;
 }
 
 // What one PRELOGIN exchange asks for.

@@ -1019,8 +1019,9 @@ void TestStrictTls(const ServerIdentity &identity) {
 		server.join();
 		Check(!enabled && took >= 250 && took < 1400, "a server that never answers fails at the deadline");
 		Check(error.find("did not answer a TLS handshake") != std::string::npos &&
-				  error.find("SQL Server 2022 or later") != std::string::npos,
-			  "and the error names the cause: no TDS 8.0 before 2022 (" + error + ")");
+				  error.find("older than SQL Server 2022") != std::string::npos &&
+				  error.find("network path") != std::string::npos,
+			  "and the error names both causes: no TDS 8.0 before 2022, or the path dropping it (" + error + ")");
 	}
 	{
 		Pair pair;
@@ -1213,7 +1214,45 @@ void TestKeyExchangePolicy() {
 			  "a TLS 1.3 handshake on x25519 is refused by the check (" + r.error + ")");
 	}
 	{
-		// A group list of the user's: offered as given, nothing raised, nothing checked.
+		// HelloRetryRequest: the server has a post-quantum group, and not the one the client sent a key share
+		// for (X25519MLKEM768 leads the list). It asks again, the client answers, and the policy holds on the
+		// group agreed in the end (review of #732).
+		StrictSetup other_pq;
+		other_pq.groups = "SecP256r1MLKEM768";
+		const Run r = run(pq, other_pq);
+		Check(r.enabled && r.version == "TLSv1.3" && r.group == "SecP256r1MLKEM768",
+			  "pq against a server with another post-quantum group only: connected after a retry, on " + r.group +
+				  " (" + r.error + ")");
+	}
+	{
+		// A group list as ApplyKeyExchangePolicy builds it: offered AND checked, no minimum raised. The case
+		// of the review of #732: only ML-KEM names, a TLS 1.2 server. Unchecked, the handshake fell to DHE or
+		// to RSA key transport -- weaker than the default the list was to narrow -- and connected.
+		TlsOptions list_of_pq;
+		list_of_pq.verify_certificate = false;
+		list_of_pq.alpn = TDS_8_ALPN;
+		list_of_pq.groups = "X25519MLKEM768";
+		list_of_pq.required_groups = list_of_pq.groups;
+		for (const auto &old_server : {dhe, rsa}) {
+			const Run r = run(list_of_pq, old_server);
+			Check(!r.enabled && r.seen.application.empty() &&
+					  r.error.find("TlsKeyExchange=X25519MLKEM768") != std::string::npos &&
+					  r.error.find("TlsKeyExchange=pq") == std::string::npos,
+				  std::string("a list of one ML-KEM group against a TLS 1.2 server offering only ") +
+					  old_server.ciphers + ": refused, under the list's own name (" + r.error + ")");
+		}
+		// OpenSSL's other names for a NIST curve are the same group: the check does not refuse its own offer.
+		TlsOptions alias;
+		alias.verify_certificate = false;
+		alias.alpn = TDS_8_ALPN;
+		alias.groups = "P-256";
+		alias.required_groups = alias.groups;
+		const Run named = run(alias, StrictSetup());
+		Check(named.enabled && named.group == "secp256r1",
+			  "a list naming P-256 connects on what OpenSSL calls " + named.group + " (" + named.error + ")");
+	}
+	{
+		// A group list offered with no check (the TLS layer's plain data; the policy always adds the check).
 		TlsOptions listed;
 		listed.verify_certificate = false;
 		listed.alpn = TDS_8_ALPN;
