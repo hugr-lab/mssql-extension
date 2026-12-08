@@ -12,6 +12,7 @@
 #include "codec/staging/column_staging.hpp"
 #include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/vector/constant_vector.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 #include <algorithm>
 
@@ -197,6 +198,79 @@ bool PrimaryDictionaries::Holds(uint64_t rowset, int32_t hbcolid, int32_t id, bo
 	std::unique_lock<std::mutex> guard(slot->lock, std::try_to_lock);
 	// Being built: held once it is. Refused: Get throws its error, nothing to read for it.
 	return !guard.owns_lock() || !slot->value.expired() || !slot->failed.empty();
+}
+
+unique_ptr<BaseStatistics> SegmentStatistics(const CatalogTable &table, int32_t column_id, const TypeForms &forms,
+											 const Segment &s) {
+	if (s.encoding != 1 && s.encoding != 2 && s.encoding != 4) {
+		return nullptr;
+	}
+	const CatalogColumn *col = nullptr;
+	for (const auto &c : table.columns) {
+		col = c.column_id == column_id ? &c : col;
+	}
+	if (!col) {
+		return nullptr;
+	}
+	const RecordForm form = RecordForm::Of(col->system_type_id, col->precision, col->scale);
+	if (form.kind == RecordKind::None) {
+		return nullptr;
+	}
+	// A float's bounds (its bits) and a datetimeoffset's (its offset in the top bits) order as the values only where
+	// measured, encoding 4 (task 2: cs_enc_wide's negative floats, its offsets); under 1 and 2 their order is unknown.
+	if ((form.Floating() || form.kind == RecordKind::DatetimeOffset) && s.encoding != 4) {
+		return nullptr;
+	}
+	// A bound out of the column's width is no value of it (SegmentValues reads such an id as NULL, D5).
+	if (!form.Fits(static_cast<uint64_t>(s.min_data_id)) || !form.Fits(static_cast<uint64_t>(s.max_data_id))) {
+		return nullptr;
+	}
+	// The two bounds as a chunk of two rows of the column, through its kernel (its type the scan's, D8's range).
+	RecordStager stager(table, std::vector<int32_t>{column_id}, forms);
+	const LogicalType type = stager.Types()[0];
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		break;
+	default:
+		return nullptr;	 // a type whose statistics hold no min and max here
+	}
+	std::vector<uint8_t> records(2 * static_cast<size_t>(form.width));
+	form.Pack(s.min_data_id, records.data());
+	form.Pack(s.max_data_id, records.data() + form.width);
+	bool nulls[2] = {false, false};
+	DataChunk bounds;
+	bounds.Initialize(Allocator::DefaultAllocator(), vector<LogicalType>{type});
+	stager.BeginChunk(bounds);
+	stager.StageColumn(0, records.data(), nulls, 2);
+	stager.CommitColumns(2);
+	stager.FinalizeChunk(bounds);
+	const Value min = bounds.GetValue(0, 0), max = bounds.GetValue(0, 1);
+	if (min.IsNull() || max.IsNull() || max < min) {
+		return nullptr;	 // out of the type's range (D8), or no bounds (DuckDB's statistics would refuse them)
+	}
+	auto stats = make_uniq<BaseStatistics>(BaseStatistics::CreateEmpty(type));
+	NumericStats::SetMin(*stats, min);
+	NumericStats::SetMax(*stats, max);
+	// NULLs whatever the segment's has_nulls says: one the reader cannot decode is read as NULL (D5), and a filter
+	// that passes NULL (IS NULL, COALESCE) must find its rows.
+	stats->SetHasNoNull();
+	stats->SetHasNull();
+	return stats;
 }
 
 std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t object_id, uint64_t columnstore) {
