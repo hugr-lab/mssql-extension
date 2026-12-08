@@ -1197,7 +1197,10 @@ private:
 	}
 
 	// The NULL flags of `record`'s nullable key columns (one byte each, in key order) into `out`; false when its null
-	// bitmap does not hold them (a record shorter than its own header says). A record of no bitmap holds no NULL.
+	// bitmap does not hold them (a record shorter than its own header says). A record of no bitmap holds no NULL. A
+	// column past the record's own column count reads as not NULL here, where the record reader takes it as holding no
+	// value (a column added after the row was written): not met for a clustered key, whose columns are in every record
+	// of its index (review of #745).
 	static bool KeyNulls(const RecoveryUnit &u, const std::string &record, std::string &out) {
 		out.clear();
 		const uint8_t *b = reinterpret_cast<const uint8_t *>(record.data());
