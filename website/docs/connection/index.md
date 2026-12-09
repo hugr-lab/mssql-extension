@@ -321,7 +321,7 @@ SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats();
 without `MLKEM` in it is a classical one. The row is the pool's last successful login, not every
 connection in it.
 
-<a id="post-quantum-references"></a>**References**
+##### Post-quantum references
 
 1. Microsoft Security Community Blog, [New Windows Features to Secure Today's Data in a Post-Quantum
    World](https://techcommunity.microsoft.com/blog/microsoft-security-blog/new-windows-features-to-secure-today%E2%80%99s-data-in-a-post-quantum-world/4523370) (2 June 2026, updated 14 July 2026): TLS hybrid key exchange with ML-KEM groups in
