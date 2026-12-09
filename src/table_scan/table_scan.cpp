@@ -23,9 +23,13 @@
 #include "duckdb/common/table_column.hpp"  // For TableColumn, virtual_column_map_t
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/optimizer/relation_statistics/relation_statistics_helper.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "mssql_function_docs.hpp"
@@ -418,6 +422,104 @@ static void ArmClientFilter(ClientContext &context, const MSSQLCatalogScanBindDa
 	}
 }
 
+//! Issue #758: `expr`, a filter a join pushed into this scan, with every comparison other than an equality taken
+//! out where the column does not order as DuckDB orders it; null when nothing is left. The join compares DuckDB's
+//! way, the server under the column's collation (a CI string: 'Z' < 'b' to DuckDB, not to the server), so such a
+//! comparison sent to the server dropped rows the join matches. Dropped, it is neither sent nor run here: the join
+//! re-checks every row it gets. An equality stays: the server's is only wider (a CI 'b' finds 'B' too), and the
+//! encoder's own arms take the types it is not (#642). The optional wrappers stay too (the encoder sends none of
+//! them; spec 094 P0 unwraps them under this rule). Any other shape is dropped: a join's filter is a hint, and one
+//! this does not know (a comparison under an OR, a NOT) is not sent on trust.
+static unique_ptr<Expression> OrderedJoinFilter(unique_ptr<Expression> expr, bool orders_like_duckdb) {
+	if (orders_like_duckdb) {
+		return expr;
+	}
+	if (BoundComparisonExpression::IsComparison(*expr)) {
+		const auto type = expr->GetExpressionType();
+		const bool equality =
+			type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOT_DISTINCT_FROM;
+		return equality ? std::move(expr) : nullptr;
+	}
+	if (expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		auto &conjunction = expr->Cast<BoundConjunctionExpression>();
+		vector<unique_ptr<Expression>> kept;
+		for (auto &child : conjunction.GetChildrenMutable()) {
+			auto ordered = OrderedJoinFilter(std::move(child), orders_like_duckdb);
+			if (ordered) {
+				kept.push_back(std::move(ordered));
+			}
+		}
+		if (kept.empty()) {
+			return nullptr;
+		}
+		return BoundConjunctionExpression::Create(ExpressionType::CONJUNCTION_AND, std::move(kept));
+	}
+	if (ExpressionFilter::IsOptionalExpression(*expr)) {
+		return expr;
+	}
+	return nullptr;
+}
+
+//! Issue #758: whether a join's range filter on `col` is sent as DuckDB would decide it: a column that orders as
+//! DuckDB orders it, or a binary / varbinary, whose ranges the encoder renders with the lengths deciding a tie
+//! (#639, `ComparisonSql`), so they are exact. A string is not: under any collation, BIN2 included, the server
+//! pads with spaces (`'ab' < 'ab' + TAB` is false) and orders by its code page or UTF-16 code units.
+static bool SendsJoinRange(const MSSQLColumnInfo &col) {
+	if (col.OrdersLikeDuckDB()) {
+		return true;
+	}
+	const auto type = StringUtil::Lower(col.sql_type_name);
+	return type == "binary" || type == "varbinary";
+}
+
+//! Issue #758: the filters to send. DuckDB hands init_global its static filters (the query's own, op.table_filters)
+//! ANDed per column with the ones a join pushed at run time (op.dynamic_filters); they are told apart here, from
+//! the operator, and a join's filter goes through OrderedJoinFilter. Null when nothing needs changing: no operator,
+//! no join filter, or none taken out.
+static unique_ptr<TableFilterSet> FiltersToSend(const TableFunctionInitInput &input,
+												const MSSQLCatalogScanBindData &bind_data,
+												const vector<column_t> &column_ids) {
+	if (!input.op || input.op->type != PhysicalOperatorType::TABLE_SCAN) {
+		return nullptr;
+	}
+	auto &scan = input.op->Cast<PhysicalTableScan>();
+	if (!scan.dynamic_filters || !scan.dynamic_filters->HasFilters()) {
+		return nullptr;
+	}
+	auto dynamic = scan.dynamic_filters->GetFinalTableFilters(scan, nullptr);
+	if (!dynamic) {
+		return nullptr;
+	}
+	auto result = make_uniq<TableFilterSet>();
+	if (scan.table_filters) {
+		for (auto &entry : *scan.table_filters) {
+			result->PushFilter(entry.GetIndex(), entry.Filter().Cast<ExpressionFilter>().Copy());
+		}
+		for (const auto &filter : scan.table_filters->GetMultiColumnFilters()) {
+			result->PushMultiColumnFilter(ExpressionFilter::GetExpressionFilter(*filter, "FiltersToSend").Copy());
+		}
+	}
+	bool changed = false;
+	for (auto &entry : *dynamic) {
+		const idx_t projected = entry.GetIndex().GetIndex();
+		const column_t column = projected < column_ids.size() ? column_ids[projected] : COLUMN_IDENTIFIER_ROW_ID;
+		const bool orders = column < bind_data.mssql_columns.size() && SendsJoinRange(bind_data.mssql_columns[column]);
+		auto &filter = entry.Filter().Cast<ExpressionFilter>();
+		auto ordered = OrderedJoinFilter(filter.expr->Copy(), orders);
+		if (!ordered) {
+			changed = true;
+			MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: a join's comparison on column %llu not sent (#758)",
+								 (unsigned long long)projected);
+			continue;
+		}
+		if (!ordered->Equals(*filter.expr)) {
+			changed = true;
+		}
+		result->PushFilter(entry.GetIndex(), make_uniq<ExpressionFilter>(std::move(ordered)));
+	}
+	return changed ? std::move(result) : nullptr;
+}
+
 //! The WHERE clause, empty for none: the simple filters (FilterEncoder::Encode over the TableFilterSet of
 //! filter_pushdown) and the complex ones (stored by pushdown_complex_filter), joined by AND. The filters the
 //! encoder refuses are armed client-side; `params` takes the parameters the simple filters add.
@@ -428,14 +530,17 @@ static string BuildWhereClause(ClientContext &context, const TableFunctionInitIn
 	bool needs_duckdb_filter = false;
 	const bool parameterize = LoadScanParameterizeFilters(context);
 
-	// 1. Encode simple filters (TableFilterSet from filter_pushdown)
-	if (input.filters && input.filters->HasFilters()) {
+	// 1. Encode simple filters (TableFilterSet from filter_pushdown), a join's comparisons the server would order
+	// otherwise taken out (#758)
+	auto rebuilt = FiltersToSend(input, bind_data, column_ids);
+	const TableFilterSet *filters = rebuilt ? rebuilt.get() : input.filters.get();
+	if (filters && filters->HasFilters()) {
 		MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: simple filter pushdown with %zu filter(s)",
-							 static_cast<size_t>(input.filters->FilterCount()));
+							 static_cast<size_t>(filters->FilterCount()));
 
-		auto encode_result = FilterEncoder::Encode(
-			input.filters.get(), column_ids, bind_data.all_column_names, bind_data.all_types, &bind_data.mssql_columns,
-			parameterize ? &params : nullptr, LoadErrorOnDivisionByZero(context));
+		auto encode_result = FilterEncoder::Encode(filters, column_ids, bind_data.all_column_names, bind_data.all_types,
+												   &bind_data.mssql_columns, parameterize ? &params : nullptr,
+												   LoadErrorOnDivisionByZero(context));
 
 		if (!encode_result.where_clause.empty()) {
 			where_conditions.push_back(encode_result.where_clause);
