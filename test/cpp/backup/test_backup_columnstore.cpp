@@ -128,6 +128,37 @@ private:
 	std::string bytes_;
 };
 
+//! A blob that claims `size` bytes and holds `real` of them (zeros past `head`): each read's size recorded, a read past
+//! `real` refused -- what a crafted segment's claims meet in a stream (the review of #750).
+class ClaimingBlob : public BlobBytes {
+public:
+	ClaimingBlob(std::string head, uint64_t size, uint64_t real) : head_(std::move(head)), size_(size), real_(real) {}
+	uint64_t Size() const override {
+		return size_;
+	}
+	void Read(uint64_t offset, size_t size, uint8_t *out) override {
+		largest = std::max<uint64_t>(largest, size);
+		if (offset > real_ || size > real_ - offset) {
+			throw FormatError("backup: the claiming blob: a read past its " + std::to_string(real_) + " bytes");
+		}
+		for (size_t i = 0; i < size; i++) {
+			out[i] = offset + i < head_.size() ? static_cast<uint8_t>(head_[offset + i]) : 0;
+		}
+	}
+	uint64_t HeldBytes() const override {
+		return 0;
+	}
+	void Use(const BlobPageFetch &fetch) override {
+		(void)fetch;
+	}
+	void Prefetch() override {}
+	uint64_t largest = 0;
+
+private:
+	std::string head_;
+	uint64_t size_, real_;
+};
+
 //! `blob`'s bytes read `step` at a time, forward, then backward.
 std::pair<std::string, std::string> ReadInSteps(BlobBytes &blob, size_t step) {
 	const size_t n = static_cast<size_t>(blob.Size());
@@ -270,6 +301,61 @@ int main() {
 		Check(!open(bad, 1 << 26).empty(), "corrupt MS-XCA bytes: refused at the read, not read");
 		Check(open(wrapped, 1000).find("more than 1000 bytes") != std::string::npos,
 			  "a total past the caller's bound: refused at the open");
+	}
+
+	std::cout << "A crafted blob's claims meet no allocation ahead of its bytes (the review of #750)" << std::endl;
+	{
+		// 100,000 frames of a byte, each claiming 64 KiB (6.5 GB): the open sums them and keeps no index; a frame is
+		// indexed as a read reaches it. The first frame is stored as it is, so it reads.
+		std::string stored(4, '\0');
+		const uint32_t three = 3, claim = 65536, one = 1;
+		stored.append(reinterpret_cast<const char *>(&three), 4);
+		stored.append(reinterpret_cast<const char *>(&three), 4);
+		stored += "abc";
+		for (int i = 0; i < 100000; i++) {
+			stored.append(reinterpret_cast<const char *>(&claim), 4);
+			stored.append(reinterpret_cast<const char *>(&one), 4);
+			stored.push_back('\x01');
+		}
+		uint64_t size = 0, held_open = 0, held_read = 0;
+		std::string first(3, '\0'), error_last;
+		const std::string error = ErrorOf([&]() {
+			auto blob = OpenUnwrapped(std::unique_ptr<BlobBytes>(new SpanBlob(stored)), uint64_t(1) << 40, "claims");
+			size = blob->Size();
+			held_open = blob->HeldBytes() - stored.size();
+			blob->Read(0, 3, reinterpret_cast<uint8_t *>(&first[0]));
+			held_read = blob->HeldBytes() - stored.size();
+			error_last = ErrorOf([&]() {
+				uint8_t byte;
+				blob->Read(blob->Size() - 1, 1, &byte);
+			});
+		});
+		Check(error.empty() && size == 3 + uint64_t(100000) * 65536 && first == "abc",
+			  "the claims summed at the open, the first frame read " + error);
+		Check(held_open <= 3 * 65536 && held_read <= 3 * 65536 + 1024,
+			  "no index of its frames held at the open nor at the first read (" + std::to_string(held_open) + ", " +
+				  std::to_string(held_read) + " bytes past the stored)");
+		Check(!error_last.empty(), "the last frame's byte does not decode: refused at its read " + error_last);
+
+		// A segment head claiming 2^28 bookmarks (2 GiB) in a blob claiming 4 GiB that holds 1 MiB: read as its
+		// bytes come, never asked for more at once than it already read and 64 KiB.
+		std::string header(64, '\0');
+		const uint32_t many = 1u << 28;
+		std::memcpy(&header[20], &many, 4);
+		for (bool vld : {false, true}) {
+			ClaimingBlob blob(header, uint64_t(1) << 32, 1 << 20);
+			const std::string head_error = ErrorOf([&]() { ReadSegmentHead(blob, vld); });
+			Check(head_error.find("past its 1048576 bytes") != std::string::npos && blob.largest <= (1 << 20),
+				  std::string(vld ? "encoding 5's" : "encodings 1-4's") + " head claiming 2 GiB: its reads at most " +
+					  std::to_string(blob.largest) + " bytes " + head_error);
+		}
+		// An encoding-5 page claiming 1 GiB: its buffer grown as its bytes are read.
+		ClaimingBlob pages_blob(std::string(), uint64_t(1) << 32, 1 << 20);
+		BlobPages pages(pages_blob);
+		const std::string page_error = ErrorOf([&]() { pages.Page(0, 0, 1u << 30); });
+		Check(
+			page_error.find("past its 1048576 bytes") != std::string::npos && pages_blob.largest <= (1 << 20),
+			"a page claiming 1 GiB: its reads at most " + std::to_string(pages_blob.largest) + " bytes " + page_error);
 	}
 
 	std::cout << "The catalog against the server's views" << std::endl;

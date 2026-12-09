@@ -112,3 +112,17 @@ statement error
 SELECT * FROM mssql_backup_table_changes(getvariable('b'), 'dbo', 'cs_basic');
 ----
 is a clustered columnstore, whose row changes are not listed yet
+
+# Spec 088 task 7's follow-up: a CCI read within a small max_memory (2MB) reads the rows it reads unbounded (the review of
+# #750). The fixture's segments are under 64 KiB, read whole; a streamed one's memory is measured by hand (spec 088).
+foreach t cs_enc_dense cs_part cs_arch
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}', max_memory := '2MB')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}')
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', '${t}', max_memory := '2MB')));
+----
+0
+
+endloop

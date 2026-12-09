@@ -21,6 +21,8 @@
 #include <cstdint>
 #include "backup/backup_lob.hpp"
 #include "backup/backup_page.hpp"
+#include "backup/columnstore/cs_segment.hpp"
+#include "backup/columnstore/cs_vld.hpp"
 
 #include <functional>
 #include <memory>
@@ -100,6 +102,47 @@ std::unique_ptr<BlobBytes> OpenStoredBlob(const BlobPageFetch &fetch, uint64_t l
 //! size (met when it is read).
 std::unique_ptr<BlobBytes> OpenUnwrapped(std::unique_ptr<BlobBytes> stored, uint64_t max_bytes,
 										 const std::string &what);
+
+//! A segment's head (encodings 1-4: SegmentReader::HeadBytes; 5: VldReader::HeadBytes) read from `blob` as far as its
+//! header says it reaches, grown as its bytes are read -- never ahead of them: a wrapped blob's size is its frames'
+//! claim before any is decoded (the review of #750) --, and not past the blob (the reader's parse says what is wrong).
+std::vector<uint8_t> ReadSegmentHead(BlobBytes &blob, bool vld);
+
+//! A segment's bit-pack words (encodings 1-4) through its blob, from `at` (the head's end): Window() bytes read at a
+//! time, so each extent of a blob is read once however many columns read theirs in turn.
+class BlobWords : public WordSource {
+public:
+	static uint64_t Window();
+	BlobWords(BlobBytes &blob, uint64_t at) : blob_(blob), at_(at) {}
+	const uint8_t *Words(uint64_t first, uint64_t count) override;
+
+private:
+	BlobBytes &blob_;
+	uint64_t at_;
+	uint64_t start_ = 0;
+	std::vector<uint8_t> buffer_;
+};
+
+//! An encoding-5 segment's pages through its blob, each read when the reader wants it, its buffer grown as the page's
+//! bytes are read (a page's size is the head's claim).
+class BlobPages : public VldPageSource {
+public:
+	explicit BlobPages(BlobBytes &blob) : blob_(blob) {}
+	const uint8_t *Page(uint32_t p, uint64_t offset, uint32_t size) override;
+
+private:
+	BlobBytes &blob_;
+	std::vector<uint8_t> buffer_;
+};
+
+//! For the tests: the bytes of a segment's words read at a time (0: BlobWords' 128 KiB), so a test's small segments
+//! are read across their leaves' and frames' edges a window after another; while it is set no segment is held whole
+//! (SmallSegmentBytes 0).
+void SetSegmentWindowForTests(uint64_t bytes);
+
+//! A segment of this many bytes (unwrapped) or fewer is read whole and held, not streamed: 64 KiB, 0 under the tests'
+//! window.
+uint64_t SmallSegmentBytes();
 
 }  // namespace columnstore
 }  // namespace backup

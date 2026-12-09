@@ -103,6 +103,14 @@ public:
 	uint64_t RowCount() const {
 		return row_count_;
 	}
+	//! What its decoded pages can hold at once, from its pages' headers (read by the parse): as many pages as it
+	//! caches, each its largest body -- an uncompressed page's stored bytes, a compressed one's VLD_PAGE_MAX -- and its
+	//! largest page's values' offsets and NULLs (a slot keeps the capacity of the largest it held).
+	uint64_t DecodedBytesBound() const;
+	//! What it holds at most: its runs, its pages' places and its decoded pages.
+	uint64_t HeldBytesBound() const;
+	//! Its largest page's stored bytes (a source reading pages where they lie holds one).
+	uint64_t LargestStoredPage() const;
 	//! Pages decoded so far, by kind (a page decoded again counts again).
 	uint32_t compressed_pages = 0, fixed_pages = 0, variable_pages = 0, canonical_pages = 0;
 
@@ -117,6 +125,7 @@ private:
 		uint32_t size;
 		uint64_t first;	 // its first value's index
 		uint32_t count;
+		uint32_t body_bound;  // its body decoded, at most (its header's compression byte)
 	};
 	struct Decoded {
 		uint32_t page = UINT32_MAX;

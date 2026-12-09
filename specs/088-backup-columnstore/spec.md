@@ -207,11 +207,14 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
   it pays most.
 
   Resources (085 D17): a unit holds the segment and dictionary buffers of its own rowgroup's projected
-  columns only, reserved before they are read (task 7's follow-up, 2026-12-08: a segment read a window at a time -- its
-  head, its leaves' map, a window of its words or a VLD page, an ARCHIVE frame --, a dictionary read whole and reserved
-  as decoded, a slot an entry; a dictionary up to ~10 MB seen) and freed when the unit ends; a primary (global)
-  dictionary that several rowgroups share is decoded once and shared by the readers that hold it, each counting it in
-  its reservation (the scan never holds more than it reserved). So at most `MaxThreads()`
+  columns only, reserved before they are read (task 7's follow-up, 2026-12-08: a segment past 64 KiB read a window at
+  a time -- its head, its leaves' map, a window of its words or a VLD page, an ARCHIVE frame --, one of 64 KiB or less
+  whole; a dictionary read whole, reserved at the open by its stored size -- a string one's three times -- and a slot
+  an entry, what it decodes to past that counted from the next chunk; a dictionary up to ~10 MB seen) and freed when
+  the unit ends; a primary (global) dictionary that several rowgroups share is decoded once and shared by the readers
+  that hold it, each counting it in its reservation. A chunk reserves what its reader holds; between the scan's calls a
+  task's reader keeps its state (heads, maps, windows, the shared primaries) unreserved, at most what its last chunk
+  reserved. So at most `MaxThreads()`
   (≤ `max_threads`) rowgroups' buffers are held at once, and a unit whose reservation would pass the
   reservations' half of `max_memory` waits; one that cannot fit alone is refused by name (085 D17's
   rule). A delta store is a rowstore unit (085 § Resources).
@@ -650,10 +653,13 @@ Costs follow E5§7, without its NCCI share.
      that needs it and shared by those that hold it (`PrimaryDictionaries`, the scan's, weak: built again only once no
      reader held it; the rowgroups are claimed in partition order). A segment with a secondary too has a column that
      takes the primary's values as decoded (a string's bytes referenced in its heap) and decodes the secondary's.
-   - D17: a rowgroup's open reserves its dictionaries read and decoded (their stored bytes and a slot an entry) and,
-     for each segment, its stored size up to 1 MiB (its head and first window; a head past it -- an RLE array of more
-     than 100,000 runs -- is held beyond the open's reservation, counted from the next chunk's); a chunk then reserves
-     what the reader holds (`HeldBytes`: heads, maps, windows, frames, dictionaries, the shared one counted by each).
+   - D17: a rowgroup's open reserves its dictionaries read and decoded (a slot an entry and their stored bytes, a
+     string dictionary's three times -- the blob read, its entries, the decoded column's copies; a Huffman or wrapped
+     one's decoded bytes past that counted from the next chunk) and, for each segment, its stored size up to 1 MiB (its
+     head and first window; a head past it -- an RLE array of more than 100,000 runs -- is held beyond the open's
+     reservation, counted from the next chunk's); a chunk then reserves what the reader holds (`HeldBytes`: heads, maps,
+     windows, frames, a VLD reader's decoded pages, dictionaries, the shared one counted by each). Between the scan's
+     calls a task's reader keeps that unreserved: the reservation is a chunk's, released when the chunk is returned.
    - Measured (a synthetic CCI of 10M rows, 13 rowgroups, six columns, a primary string dictionary of 150,000 entries;
      the lab's `cci_xpress`, 10M rows of five columns; MS_XPRESS backups, every column summed, 16 threads; main
      against this, interleaved, medians of 3 locally and of 2-6 over the link):
@@ -687,7 +693,33 @@ Costs follow E5§7, without its NCCI share.
    UnwrapBlob (the same bytes in pieces, the same refusals; 6M runs), `fuzz_backup_lob` the value read leaf by leaf
    to the assembled walk (3M runs).
 
-   Left: 7c's rowgroup elimination (the owner, 2026-12-08: after this).
+   - The review of #750 (2026-12-09). A crafted ARCHIVE segment made the open allocate up to 2 GiB a column, unreserved:
+     the frames' sizes are claims until a frame is decoded, and the head was sized by its header's B and R before it
+     was read. A segment's head (`ReadSegmentHead`) and a VLD page (`BlobPages`) now grow as their bytes are read, in
+     pieces of what was read (at least 64 KB), never sized by a claim first; an ARCHIVE blob's frames are checked and
+     summed at the open, none indexed; a read indexes the frames before its end, their headers read again, none of them
+     decoded (a frame of a byte claiming 64 KB made an index of 24 bytes a 9 stored at the open; now a read far into
+     such a blob does, bounded by its stored bytes and counted). Every buffer grows exactly -- `reserve` before a
+     `resize`, which would double it past a page's, a frame's or a head's bound. A primary whose build meets a FormatError is refused with it from then on: it was read again by every
+     rowgroup of its column, one after another under the slot's lock -- not a pending page, a zero copy or a changed
+     file, which may read next time and which the scan's policy tells apart; a refused primary counts as held, so a
+     rowgroup's prefetch does not read it. A VLD reader's runs, its pages' places, a streamed one's page read and its
+     decoded pages are counted (`VldReader::HeldBytesBound`, `LargestStoredPage`; the decoded pages as many as it
+     caches, each the largest body and the largest page's offsets); main counted none, so `cs_vld` (3,000 rows, ten VLD columns)
+     reads under `max_memory := '6MB'`, where main read it under 4MB. A segment of 64 KiB or less (unwrapped) is read
+     whole and held, as before the follow-up (`SmallSegmentBytes`; 0 under the tests' window): its stream's page,
+     window and frames held more -- `cs_enc_dense`'s rowgroup of 3,000 rows and 27 columns reserved 460 KiB streamed
+     and was refused under 2MB, which main and this read. Tests: three CCIs read under `max_memory := '2MB'` as
+     unbounded (`mssql_backup_columnstore_scan.test`); four threads reading cs_str's rowgroup with its primaries shared
+     (3 segments of a primary and a secondary: the combined column), a failed build kept and an I/O failure built
+     again (`test_backup_cs_rows`); `StoredBlob`'s leaves, its windows read ahead and `Use` (`test_backup_lob`); the
+     crafted claims -- 100,000 frames claiming 6.5 GB, a head claiming 2 GiB, a page claiming 1 GiB, each read as its
+     bytes came (`test_backup_columnstore`); the VLD bound (`test_backup_cs_vld`). `fuzz_backup_cs_container` reads a
+     segment's head, both forms, from the input and from its content: a prefix, never a read past them.
+
+   Left: 7c's rowgroup elimination (the owner, 2026-12-08: after this). A CCI whose delta store holds values off row
+   (cs_basic) is refused under a small `max_memory` (2-16 MB): the scan's off-row slots take half the room past its
+   chunk, and a compressed rowgroup's open finds the rest too small (main alike).
 
    The plan for 7b / 7c, 7b on spec 097 D8 (the read plan, owner 2026-12-01), after 097's rowstore PR that builds it:
    - the `syscs*` metadata read once per opened backup, a cached stage (7a reads it at each scan's init);

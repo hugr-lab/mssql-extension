@@ -359,9 +359,12 @@ if want backup_lob; then
 	build_harness fuzz_backup_lob fuzz_backup_lob.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOB_OBJS}
 fi
 # A columnstore blob's container (spec 088, the review of #705's B4): UnwrapBlob -- its frame table, MS-XCA or raw
-# frames. cs_container.cpp's other functions read pages and LOB trees: linked with the catalog's objects.
+# frames -- and a segment's head read through a blob (ReadSegmentHead, the review of #750). cs_container.cpp's other
+# functions read pages and LOB trees: linked with the catalog's objects, and the segment's and VLD's for the head.
 if want backup_cs_container; then
-	CS_CONTAINER_OBJS="$(compile_objs backup_cs_container "${REPO}/src/backup/columnstore/cs_container.cpp")"
+	CS_CONTAINER_OBJS="$(compile_objs backup_cs_container "${REPO}/src/backup/columnstore/cs_container.cpp" \
+		"${REPO}/src/backup/columnstore/cs_segment.cpp" "${REPO}/src/backup/columnstore/cs_vld.cpp" \
+		"${REPO}/src/backup/columnstore/cs_values.cpp")"
 	build_harness fuzz_backup_cs_container fuzz_backup_cs_container.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${CS_CONTAINER_OBJS}
 fi
 # ROW-compressed records (spec 086 PR 1): ReadCdRecord, CdRow::Read, DecodeCompressedUnicode, DecodeVardecimal.

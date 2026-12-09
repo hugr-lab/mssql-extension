@@ -98,8 +98,10 @@ struct SharedPrimary {
 class PrimaryDictionaries {
 public:
 	//! The primary `id` of column `hbcolid` of columnstore rowset `rowset`, read as a string dictionary (`strings`, an
-	//! encoding 3 segment's) or a value one: held, or `build`'s (one builder at a time a primary; one that throws
-	//! builds nothing, the next caller tries again).
+	//! encoding 3 segment's) or a value one: held, or `build`'s (one builder at a time a primary). One whose build met
+	//! a FormatError is refused with it from then on, not read again; any other error (an I/O error, an interrupt, and
+	//! the FormatErrors a later read may not meet: a pending page, a zero copy, a changed file) builds nothing and the
+	//! next caller tries again.
 	std::shared_ptr<const SharedPrimary> Get(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings,
 											 const std::function<std::shared_ptr<SharedPrimary>()> &build);
 	//! Whether some reader holds it now.
@@ -111,6 +113,7 @@ private:
 	struct Slot {
 		std::mutex lock;
 		std::weak_ptr<const SharedPrimary> value;
+		std::string failed;	 // a FormatError a build met
 	};
 	std::shared_ptr<Slot> SlotOf(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings);
 	std::mutex lock_;
@@ -156,10 +159,12 @@ public:
 		return tuples_;
 	}
 	//! What the reader holds (D17: reserved by the scan with each chunk): its segments' heads, maps, windows and
-	//! frames (spec 088 task 7: a segment is read a window at a time, not held), and its dictionaries decoded.
+	//! frames (spec 088 task 7: a segment past SmallSegmentBytes is read a window at a time, a smaller one held whole),
+	//! its readers' runs and a VLD reader's pages, and its dictionaries decoded.
 	uint64_t HeldBytes() const;
-	//! What opening the rowgroup holds at most, columns `hbcolids` (D17: reserved before it): each dictionary read
-	//! whole and decoded (its stored bytes, and a slot an entry), each segment's head and first windows (its stored
+	//! What opening the rowgroup holds, columns `hbcolids` (D17: reserved before it): each dictionary read whole and
+	//! decoded (a slot an entry and its stored bytes, a string one's three times; a Huffman or wrapped one's past that
+	//! counted from the next chunk, HeldBytes), each segment's head and first windows (its stored
 	//! size, at most OPEN_SEGMENT_BYTES: a head past it -- an RLE array of more than 100,000 runs -- is held beyond the
 	//! open's reservation until the next chunk's counts it). `blobs`, when given, their number; `dictionaries` their
 	//! stored bytes (what reading them side by side holds twice).
@@ -211,10 +216,6 @@ private:
 	std::vector<RowgroupNote> notes_;
 	uint64_t held_bytes_ = 0;
 };
-
-//! For the tests: the bytes of a segment's words read at a time (0: the reader's 128 KiB), so a test's small segments
-//! are read across their leaves' and frames' edges a window after another.
-void SetSegmentWindowForTests(uint64_t bytes);
 
 //! The hbcolid each column id of `columnstore` (a partition's columnstore rowset) is stored under.
 std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t object_id, uint64_t columnstore);

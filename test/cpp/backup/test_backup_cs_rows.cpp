@@ -360,7 +360,7 @@ int main() {
 	std::cout << "A segment read a window at a time (spec 088 task 7), the windows 8 bytes" << std::endl;
 	{
 		// Each read of a segment's words a window of its own: every leaf's and every ARCHIVE frame's edge crossed by
-		// one.
+		// one. No segment held whole meanwhile (the fixture's are under SmallSegmentBytes: read whole above).
 		SetSegmentWindowForTests(8);
 		for (const auto &twin : twins) {
 			const Read mine = ReadScan(con, twin.first);
@@ -453,6 +453,128 @@ int main() {
 			}
 		}
 		Check(shared.builds.load() > primaries, "no reader holding them: a primary decoded again when next needed");
+	}
+
+	std::cout << "A shared primary under threads, and one that does not build (the review of #750)" << std::endl;
+	{
+		// cs_str's compressed rowgroups read by four threads at once, each reader sharing the primaries: each thread
+		// reads what a reader of its own reads.
+		const CatalogTable *t = nullptr;
+		for (const auto &table : model.tables) {
+			t = table.name == "cs_str" ? &table : t;
+		}
+		const ColumnstoreIndex index = metadata.IndexOf(bootstrap, t->object_id, "cs_str");
+		std::vector<int32_t> every;
+		for (const auto &c : t->columns) {
+			every.push_back(c.column_id);
+		}
+		auto values = [](RowgroupReader &reader) {
+			std::string out;
+			DataChunk chunk;
+			chunk.Initialize(Allocator::DefaultAllocator(), reader.Types());
+			while (reader.Next(chunk)) {
+				for (idx_t r = 0; r < chunk.size(); r++) {
+					for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+						out += chunk.GetValue(c, r).ToString() + "|";
+					}
+					out += "\n";
+				}
+			}
+			return out;
+		};
+		const auto &p = index.partitions[0];
+		auto bitmap = std::make_shared<const DeleteBitmap>(
+			DeleteBitmap::Read(store, bootstrap, t->object_id, p.delete_bitmap, "cs_str"));
+		std::vector<const Rowgroup *> groups;
+		std::string own;
+		for (const auto &g : p.rowgroups) {
+			if (g.State() == RowgroupState::Compressed) {
+				groups.push_back(&g);
+				RowgroupReader alone(store, bootstrap, *t, p, g, every, TypeForms(), bitmap);
+				own += values(alone);
+			}
+		}
+		PrimaryDictionaries shared;
+		std::vector<std::string> read(4);
+		std::vector<std::string> errors(4);
+		std::vector<std::thread> threads;
+		for (size_t i = 0; i < read.size(); i++) {
+			threads.emplace_back([&, i]() {
+				errors[i] = ErrorOf([&]() {
+					for (int round = 0; round < 3; round++) {
+						std::string all;
+						for (const Rowgroup *g : groups) {
+							RowgroupReader reader(store, bootstrap, *t, p, *g, every, TypeForms(), bitmap,
+												  BlobPageFetch(), BlobReadRunner(), LobLeavesAhead(), &shared);
+							all += values(reader);
+						}
+						read[i] = all;
+					}
+				});
+			});
+		}
+		for (auto &thread : threads) {
+			thread.join();
+		}
+		size_t unequal = 0;
+		for (size_t i = 0; i < read.size(); i++) {
+			unequal += errors[i].empty() && read[i] == own ? 0 : 1;
+		}
+		size_t both = 0;  // segments of a primary and a secondary: a combined column over the shared primary
+		for (const auto &segment : p.segments) {
+			both += segment.primary_dictionary >= 0 && segment.secondary_dictionary >= 0 ? 1 : 0;
+		}
+		Check(!groups.empty() && !own.empty() && unequal == 0 && both > 0,
+			  "cs_str: " + std::to_string(groups.size()) + " rowgroup(s) read by four threads sharing its primaries (" +
+				  std::to_string(both) + " segments of a primary and a secondary), as a reader alone reads them " +
+				  errors[0]);
+
+		// A build that meets a FormatError: refused with it from then on, not built again; any other error builds
+		// again.
+		PrimaryDictionaries cache;
+		int calls = 0;
+		auto format = [&]() -> std::shared_ptr<SharedPrimary> {
+			calls++;
+			throw FormatError("backup: the test's primary does not decode");
+		};
+		const std::string first = ErrorOf([&]() { cache.Get(1, 2, 3, true, format); });
+		const std::string second = ErrorOf([&]() { cache.Get(1, 2, 3, true, format); });
+		Check(calls == 1 && first == second && first.find("does not decode") != std::string::npos,
+			  "a primary that does not decode: refused again with its error, read once (" + std::to_string(calls) +
+				  " builds) " + second);
+		int other = 0;
+		auto io = [&]() -> std::shared_ptr<SharedPrimary> {
+			if (++other == 1) {
+				throw std::runtime_error("the test's read failed");
+			}
+			return std::make_shared<SharedPrimary>();
+		};
+		Check(cache.Holds(1, 2, 3, true), "a refused primary: held, so a rowgroup's prefetch does not read it");
+		// A pending page (a FormatError the scan's policy tells apart, and that may read next time): not kept, and
+		// rethrown as itself.
+		int pending = 0;
+		auto page = [&]() -> std::shared_ptr<SharedPrimary> {
+			pending++;
+			throw PendingPageError("backup: the test's page is pending", nullptr);
+		};
+		bool pending_kind = true;
+		for (int i = 0; i < 2; i++) {
+			try {
+				cache.Get(1, 2, 5, true, page);
+				pending_kind = false;
+			} catch (PendingPageError &) {
+			} catch (...) {
+				pending_kind = false;
+			}
+		}
+		Check(pending == 2 && pending_kind && !cache.Holds(1, 2, 5, true),
+			  "a pending page: rethrown as one, built again by the next caller (" + std::to_string(pending) + ")");
+		const std::string failed = ErrorOf([&]() { cache.Get(1, 2, 4, true, io); });
+		std::shared_ptr<const SharedPrimary> built;
+		const std::string retried = ErrorOf([&]() { built = cache.Get(1, 2, 4, true, io); });
+		Check(!failed.empty() && retried.empty() && built && other == 2,
+			  "a primary whose read failed: built again by the next caller (" + std::to_string(other) + " builds) " +
+				  retried);
 	}
 
 	std::cout << "RowgroupReader: projection (D4) and the delete bitmap" << std::endl;

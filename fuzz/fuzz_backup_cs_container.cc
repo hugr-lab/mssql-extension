@@ -6,8 +6,10 @@
 // Spec 088 task 7: the same blob read on demand (OpenUnwrapped over the input held as a blob) is refused exactly where
 // UnwrapBlob refuses it -- at the open, or at the read of the frame that does not decode -- and otherwise gives its
 // bytes read in pieces of sizes the input's last bytes pick, forward and then backward.
-// The input sits in a buffer of its own size, so ASan sees a read past it. Seeds: the columnstore fixture's wrapped
-// blobs (fuzz/corpus/backup_cs_container).
+// The review of #750: a segment's head read through a blob (ReadSegmentHead, as encodings 1-4 and 5 read it) from the
+// input held as a blob, and from its content read on demand, is a prefix of the bytes no longer than they are -- never
+// a read past them (SpanBlob traps). The input sits in a buffer of its own size, so ASan sees a read past it. Seeds:
+// the columnstore fixture's wrapped blobs (fuzz/corpus/backup_cs_container).
 
 #include <algorithm>
 #include <cstddef>
@@ -100,6 +102,15 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		return 0;
 	}
 	Require(!on_demand_refused && on_demand == whole);
+	for (bool vld : {false, true}) {
+		SpanBlob stored(input);
+		const std::vector<uint8_t> head = ReadSegmentHead(stored, vld);
+		Require(head.size() <= input.size() && std::equal(head.begin(), head.end(), input.begin()));
+		auto content = OpenUnwrapped(std::unique_ptr<BlobBytes>(new SpanBlob(input)), bound, "the input");
+		const std::vector<uint8_t> content_head = ReadSegmentHead(*content, vld);
+		Require(content_head.size() <= whole.size() &&
+				(content_head.empty() || std::memcmp(content_head.data(), whole.data(), content_head.size()) == 0));
+	}
 	Require(whole.size() <= bound);
 	// Each frame is at least its 8-byte entry in the table and outputs at most CONTAINER_FRAME_MAX.
 	Require(whole.size() <= (static_cast<uint64_t>(input.size()) / 8 + 1) * CONTAINER_FRAME_MAX);
