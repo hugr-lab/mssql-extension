@@ -266,8 +266,13 @@ The extension brings its own OpenSSL (3.5 or later) on every platform and offers
   2017 to 2025, whatever the server allows.
 - Under `Encrypt=Strict` SQL Server 2025 reaches TLS 1.3, and agrees on `X25519MLKEM768` once the TLS
   library under it has ML-KEM: on Linux OpenSSL 3.5 or later (no SQL Server image ships it today; 2025's
-  has 3.0), on Windows Schannel with the ML-KEM groups enabled (per Microsoft's documentation, Windows
-  Server 2025 with the 2026 updates; not measured with this extension).
+  has 3.0), on Windows the TLS hybrid key exchange Microsoft shipped in July 2026: Windows Server 2025
+  from KB5099536 (OS build 26100.33158), Windows 11 24H2 / 25H2 from KB5089573 and 26H1 from KB5095091
+  [[1]](#post-quantum-references). Windows names the groups `X25519_MLKEM768`, `SecP256r1_MLKEM768` and
+  `SecP384r1_MLKEM1024`; they are the groups OpenSSL calls `X25519MLKEM768`, `SecP256r1MLKEM768` and
+  `SecP384r1MLKEM1024`. An administrator enables them like any other TLS curve (Group Policy, MDM, the
+  TLS PowerShell cmdlets); the post does not say they are on by default. Not measured with this
+  extension: a SQL Server on Windows agreeing on one of them is still to be run.
 - "OpenSSL's defaults" can be changed by the machine: an `openssl.cnf` with a `Groups` line under
   `system_default` (RHEL and Fedora's crypto-policies write one) changes which groups this extension
   offers. `TlsKeyExchange` overrides it.
@@ -302,6 +307,27 @@ SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db');   -- TLSv1.3, 
   flow that sends none (Azure CLI, device code).
 - A build of the extension against an OpenSSL older than 3.5 (not the released binaries) has no ML-KEM
   and refuses `pq` with `were not accepted by this build's OpenSSL`.
+
+**Taking stock.** Microsoft's guidance on a cryptographic inventory [[2]](#post-quantum-references) asks
+what protocol versions and algorithms your connections actually use, collected from code, runtime,
+network and storage. For the connections this extension makes, `mssql_pool_stats()` is the runtime
+answer, per attached database:
+
+```sql
+SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats();
+```
+
+`TLSv1.2` there means no post-quantum key exchange is possible on that connection; a `tls_key_exchange`
+without `MLKEM` in it is a classical one. The row is the pool's last successful login, not every
+connection in it.
+
+<a id="post-quantum-references"></a>**References**
+
+1. Microsoft Security Community Blog, [New Windows Features to Secure Today's Data in a Post-Quantum
+   World](https://techcommunity.microsoft.com/blog/microsoft-security-blog/new-windows-features-to-secure-today%E2%80%99s-data-in-a-post-quantum-world/4523370) (2 June 2026, updated 14 July 2026): TLS hybrid key exchange with ML-KEM groups in
+   Windows, the updates that carry it, and how it is configured.
+2. Microsoft Security Blog, [Building your cryptographic inventory: A customer strategy for cryptographic
+   posture management](https://www.microsoft.com/en-us/security/blog/2026/04/16/building-your-cryptographic-inventory-a-customer-strategy-for-cryptographic-posture-management/) (16 April 2026): what to inventory and from where, before migrating.
 
 #### Pinning the server's certificate
 
