@@ -1,0 +1,486 @@
+# name: test/sql/catalog/join_filter_pushdown.test
+# description: the filters a join pushes into a catalog scan reach the server as a superset of the rows it matches (spec 094 P0)
+# group: [catalog]
+# Once a hash join has read its build side, DuckDB pushes filters into the probe scan: an IN list of up to 50
+# keys and min / max (wrapped in optional), a prefix range over an integer key (selectivity_optional), a plain
+# comparison when the build side is one value. The scan sends each as the server can narrow its rows by without
+# losing one the join matches: an IN list and an equality as they are, a range where the server orders as DuckDB,
+# a string's range as its UTF-8 bytes with the bound made non-strict (SQL Server 2019+), a datetime2(7) bound
+# moved outward onto the 100 ns step, a prefix range as the bounds of the keys it holds. What cannot be sent so is
+# dropped: the join re-checks every row. mssql_join_filter_pushdown = false restores issue #758's rule.
+# Environment variables required:
+#   MSSQL_TESTDB_DSN
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS jfp (TYPE mssql);
+
+# The scan's own path: remote pushdown would take a join it can write whole (both sides in the catalog).
+statement ok
+SET mssql_remote_pushdown = false;
+
+query I
+SELECT current_setting('mssql_join_filter_pushdown');
+----
+true
+
+statement ok
+SELECT mssql_exec('jfp', 'IF OBJECT_ID(''dbo.jfp_k'') IS NOT NULL DROP TABLE dbo.jfp_k; IF OBJECT_ID(''dbo.jfp_str'') IS NOT NULL DROP TABLE dbo.jfp_str; IF OBJECT_ID(''dbo.jfp_nv'') IS NOT NULL DROP TABLE dbo.jfp_nv; IF OBJECT_ID(''dbo.jfp_ch'') IS NOT NULL DROP TABLE dbo.jfp_ch; IF OBJECT_ID(''dbo.jfp_cp'') IS NOT NULL DROP TABLE dbo.jfp_cp; IF OBJECT_ID(''dbo.jfp_bin'') IS NOT NULL DROP TABLE dbo.jfp_bin; IF OBJECT_ID(''dbo.jfp_uid'') IS NOT NULL DROP TABLE dbo.jfp_uid; IF OBJECT_ID(''dbo.jfp_dt'') IS NOT NULL DROP TABLE dbo.jfp_dt; IF OBJECT_ID(''dbo.jfp_u8'') IS NOT NULL DROP TABLE dbo.jfp_u8; IF OBJECT_ID(''dbo.jfp_mx'') IS NOT NULL DROP TABLE dbo.jfp_mx; IF OBJECT_ID(''dbo.jfp_many'') IS NOT NULL DROP TABLE dbo.jfp_many;');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_k (id int PRIMARY KEY, k int NOT NULL, k2 int NOT NULL); INSERT INTO dbo.jfp_k SELECT TOP (2000) n, n, n % 7 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q;');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_str (id int PRIMARY KEY, s varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL); INSERT INTO dbo.jfp_str VALUES (1,''B''),(2,''Z''),(3,''a''),(4,''b''),(5,''c''),(6,''A'');');
+
+# The values a server comparison decides unlike DuckDB: a trailing TAB / space / NUL (padded with spaces or zero
+# bytes there), a supplementary character (UTF-16 order), a full-width letter, accents, a lone surrogate (read as
+# U+FFFD, and converted to it on the server).
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_nv (id int PRIMARY KEY, s nvarchar(10) COLLATE Latin1_General_100_CI_AS NOT NULL); INSERT INTO dbo.jfp_nv VALUES (1,N''B''),(2,N''Z''),(3,N''a''),(4,N''b''),(5,N''c''),(6,N''A''),(7,N''é''),(8,N''E''),(9,N''ß''),(10,N''b'' + NCHAR(9)),(11,N''b ''),(12,NCHAR(0xD83D) + NCHAR(0xDE00)),(13,NCHAR(0xFF41)),(14,N''b'' + NCHAR(0)),(15,N''a'' + NCHAR(0xD800) + N''b'');');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_ch (id int PRIMARY KEY, c char(5) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL); INSERT INTO dbo.jfp_ch VALUES (1,''B''),(2,''Z''),(3,''a''),(4,''b''),(5,''c''),(6,''A''),(7,''ab''),(8,''b c'');');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_cp (id int PRIMARY KEY, s varchar(10) COLLATE Cyrillic_General_CI_AS NOT NULL); INSERT INTO dbo.jfp_cp VALUES (1,N''Б''),(2,N''я''),(3,N''а''),(4,N''б''),(5,N''Ё''),(6,N''ё''),(7,N''z''),(8,N''A'');');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_bin (id int PRIMARY KEY, b varbinary(10) NOT NULL); INSERT INTO dbo.jfp_bin VALUES (1,0x01),(2,0x0100),(3,0x02),(4,0xFF),(5,0x00),(6,0x0101),(7,0x01FF);');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_uid (id int PRIMARY KEY, u uniqueidentifier NOT NULL); INSERT INTO dbo.jfp_uid VALUES (1,''00000000-0000-0000-0000-000000000009''),(2,''00000000-0000-0000-0000-000000000001''),(3,''20000000-0000-0000-0000-000000000001''),(4,''20000000-0000-0000-0000-000000000009'');');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_dt (id int PRIMARY KEY, d datetime2(7) NOT NULL); INSERT INTO dbo.jfp_dt VALUES (1,''2020-01-01 00:00:00.0000001''),(2,''2020-01-01 00:00:00.0000002''),(3,''2020-01-01 00:00:00.0000003''),(4,''2020-01-01 00:00:00.0000000''),(5,''2020-01-01 00:00:01''),(6,''2019-12-31 23:59:59.9999999'');');
+
+# A varchar under a UTF-8 collation (its bytes are the UTF-8 already), an nvarchar(max) ((max) conversions), and
+# 200 strings for a build of more than 50 keys (min / max, no IN list).
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_u8 (id int PRIMARY KEY, s varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NOT NULL); INSERT INTO dbo.jfp_u8 VALUES (1,''B''),(2,''Z''),(3,''a''),(4,''b''),(5,''c''),(6,''A''),(7,N''é''),(8,''b ''),(9,N''😀'');');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_mx (id int PRIMARY KEY, s nvarchar(max) COLLATE Latin1_General_100_CI_AS NOT NULL); INSERT INTO dbo.jfp_mx SELECT id, s FROM dbo.jfp_nv;');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_many (id int PRIMARY KEY, s varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL); INSERT INTO dbo.jfp_many SELECT n, CASE WHEN n % 10 = 0 THEN ''K'' ELSE ''k'' END + RIGHT(''000'' + CAST(n AS varchar(10)), 3) FROM (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) - 1 AS n FROM sys.all_objects) q;');
+
+statement ok
+SELECT mssql_invalidate_cache('jfp');
+
+statement ok
+CREATE TABLE jfp_nv_local AS SELECT * FROM jfp.dbo.jfp_nv;
+
+statement ok
+CREATE TABLE jfp_ch_local AS SELECT * FROM jfp.dbo.jfp_ch;
+
+statement ok
+CREATE TABLE jfp_cp_local AS SELECT * FROM jfp.dbo.jfp_cp;
+
+statement ok
+CREATE TABLE jfp_u8_local AS SELECT * FROM jfp.dbo.jfp_u8;
+
+statement ok
+CREATE TABLE jfp_mx_local AS SELECT * FROM jfp.dbo.jfp_mx;
+
+statement ok
+CREATE TABLE jfp_many_local AS SELECT * FROM jfp.dbo.jfp_many;
+
+statement ok
+CREATE TABLE b_sparse3 AS SELECT * FROM (VALUES (7), (300), (1500)) t(k);
+
+statement ok
+CREATE TABLE b_sparse100 AS SELECT 17 * i + 3 AS k FROM range(100) t(i);
+
+statement ok
+CREATE TABLE b_dense40 AS SELECT 100 + i AS k FROM range(40) t(i);
+
+statement ok
+CREATE TABLE b_dense40_int AS SELECT (100 + i)::INTEGER AS k FROM range(40) t(i);
+
+statement ok
+CREATE TABLE b_dense40_huge AS SELECT (100 + i)::HUGEINT AS k FROM range(40) t(i);
+
+statement ok
+CREATE TABLE b_nulls AS SELECT * FROM (VALUES (NULL::INT), (5), (NULL::INT)) t(k);
+
+statement ok
+CREATE TABLE b_all_null AS SELECT NULL::INT AS k FROM range(3);
+
+statement ok
+CREATE TABLE b_s AS SELECT 'b' AS s;
+
+# -----------------------------------------------------------------------------
+# Integer keys: IN lists, min / max, prefix ranges. Every answer is the join's.
+# -----------------------------------------------------------------------------
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k;
+----
+[7, 300, 1500]
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse100 b ON p.k = b.k;
+----
+100	84450
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_k p JOIN b_dense40 b ON p.k = b.k;
+----
+40	4780
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_k p JOIN b_dense40_int b ON p.k = b.k;
+----
+40	4780
+
+# A HUGEINT key: the prefix range is not over an integer type the encoder takes, and is dropped.
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_k p JOIN b_dense40_huge b ON p.k = b.k;
+----
+40	4780
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN (SELECT * FROM (VALUES (10, 3), (11, 4), (12, 5)) t(k, k2)) b ON p.k = b.k AND p.k2 = b.k2;
+----
+[10, 11, 12]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_nulls b ON p.k = b.k;
+----
+[5]
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_k p JOIN b_all_null b ON p.k = b.k;
+----
+0
+
+# -----------------------------------------------------------------------------
+# Strings: an IN list or an equality as written (the server's is only wider under a CI collation); a range as
+# the UTF-8 bytes, DuckDB's order. Each answer is the same join over a local copy.
+# -----------------------------------------------------------------------------
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_str p JOIN (SELECT * FROM (VALUES ('b'), ('c'), ('Z')) t(s)) b ON p.s = b.s;
+----
+[2, 4, 5]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_str p JOIN b_s b ON p.s < b.s;
+----
+[1, 2, 3, 6]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_str p JOIN b_s b ON p.s > b.s;
+----
+[5]
+
+query IIII
+SELECT
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s < b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_nv_local p JOIN b_s b ON p.s < b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s <= b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_nv_local p JOIN b_s b ON p.s <= b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s > b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_nv_local p JOIN b_s b ON p.s > b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s >= b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_nv_local p JOIN b_s b ON p.s >= b.s);
+----
+true	true	true	true
+
+# The values the server alone would order otherwise are among the join's rows: 'b' + TAB, 'b ', 'b' + NUL (10,
+# 11, 14) are > 'b' to DuckDB.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s > b.s;
+----
+[5, 7, 9, 10, 11, 12, 13, 14]
+
+query I
+SELECT (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN (SELECT 'B' AS lo, 'c' AS hi) b ON p.s BETWEEN b.lo AND b.hi) = (SELECT list(p.id ORDER BY p.id) FROM jfp_nv_local p JOIN (SELECT 'B' AS lo, 'c' AS hi) b ON p.s BETWEEN b.lo AND b.hi);
+----
+true
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN (SELECT * FROM (VALUES ('b'), ('é')) t(s)) b ON p.s = b.s;
+----
+[4, 7]
+
+# char(n): compared trimmed, as it is read.
+query III
+SELECT
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_ch p JOIN b_s b ON p.c < b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_ch_local p JOIN b_s b ON p.c < b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_ch p JOIN b_s b ON p.c > b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_ch_local p JOIN b_s b ON p.c > b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_ch p JOIN b_s b ON p.c = b.s);
+----
+true	true	[4]
+
+# A code-page varchar (1251): its bytes converted to UTF-8 on the server.
+query II
+SELECT
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_cp p JOIN (SELECT 'б' AS s) b ON p.s < b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_cp_local p JOIN (SELECT 'б' AS s) b ON p.s < b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_cp p JOIN (SELECT 'Б' AS s) b ON p.s > b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_cp_local p JOIN (SELECT 'Б' AS s) b ON p.s > b.s);
+----
+true	true
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_cp p JOIN (SELECT 'б' AS s) b ON p.s < b.s;
+----
+[1, 3, 5, 7, 8]
+
+# -----------------------------------------------------------------------------
+# varbinary, uniqueidentifier, datetime2(7).
+# -----------------------------------------------------------------------------
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_bin p JOIN (SELECT '\x01'::BLOB AS b) x ON p.b = x.b;
+----
+[1]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_bin p JOIN (SELECT '\x01\x00'::BLOB AS b) x ON p.b < x.b;
+----
+[1, 5]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_bin p JOIN (SELECT '\x01'::BLOB AS b) x ON p.b > x.b;
+----
+[2, 3, 4, 6, 7]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_uid p JOIN (SELECT * FROM (VALUES ('10000000-0000-0000-0000-000000000005'::UUID), ('00000000-0000-0000-0000-000000000009'::UUID), ('20000000-0000-0000-0000-000000000001'::UUID)) t(u)) b ON p.u = b.u;
+----
+[1, 3]
+
+# A uniqueidentifier's range: the server orders it by its own byte groups, so it is not sent.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_uid p JOIN (SELECT '10000000-0000-0000-0000-000000000005'::UUID AS u) b ON p.u < b.u;
+----
+[1, 2]
+
+# 150 ns lies between two 100 ns steps: `> 150 ns` is sent as `>= 100 ns`, `< 150 ns` as `<= 200 ns`.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_dt p JOIN (SELECT '2020-01-01 00:00:00.000000150'::TIMESTAMP_NS AS d) b ON p.d > b.d;
+----
+[2, 3, 5]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_dt p JOIN (SELECT '2020-01-01 00:00:00.000000150'::TIMESTAMP_NS AS d) b ON p.d < b.d;
+----
+[1, 4, 6]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_dt p JOIN (SELECT '2020-01-01 00:00:00.000000200'::TIMESTAMP_NS AS d) b ON p.d <= b.d;
+----
+[1, 2, 4, 6]
+
+# -----------------------------------------------------------------------------
+# The edges the first review found: an infinite datetime2 bound, a value read as U+FFFD, the other string forms,
+# more than 50 string keys, negative prefix-range keys, literal constants.
+# -----------------------------------------------------------------------------
+
+# -infinity / infinity: the bound is not rounded (it would wrap), and every row is the join's.
+query I
+SELECT count(*) FROM jfp.dbo.jfp_dt p JOIN (SELECT '-infinity'::TIMESTAMP_NS AS d) b ON p.d > b.d;
+----
+6
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_dt p JOIN (SELECT 'infinity'::TIMESTAMP_NS AS d) b ON p.d < b.d;
+----
+6
+
+# Row 15 holds a lone surrogate, read as U+FFFD. The server does not take it as equal to U+FFFD under this
+# collation, so an equality or an IN list with the value read back is not sent.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN (SELECT s FROM jfp_nv_local WHERE id = 15) b ON p.s = b.s;
+----
+[15]
+
+query I
+SELECT (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN jfp_nv_local b ON p.s = b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_nv_local p JOIN jfp_nv_local b ON p.s = b.s);
+----
+true
+
+# A UTF-8 varchar and an nvarchar(max): every range, the local copy's answer.
+query IIII
+SELECT
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_u8 p JOIN b_s b ON p.s < b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_u8_local p JOIN b_s b ON p.s < b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_u8 p JOIN b_s b ON p.s >= b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_u8_local p JOIN b_s b ON p.s >= b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_mx p JOIN b_s b ON p.s <= b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_mx_local p JOIN b_s b ON p.s <= b.s),
+  (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_mx p JOIN b_s b ON p.s > b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_mx_local p JOIN b_s b ON p.s > b.s);
+----
+true	true	true	true
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_u8 p JOIN b_s b ON p.s > b.s;
+----
+[5, 7, 8, 9]
+
+# 60 string keys: no IN list, the keys' min / max as UTF-8 bytes. 'K010' and the like are not keys.
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_many p JOIN (SELECT 'k' || lpad(i::VARCHAR, 3, '0') AS s FROM range(60) t(i)) b ON p.s = b.s;
+----
+54	1620
+
+query I
+SELECT (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_many p JOIN (SELECT 'k' || lpad(i::VARCHAR, 3, '0') AS s FROM range(60) t(i)) b ON p.s = b.s) = (SELECT list(p.id ORDER BY p.id) FROM jfp_many_local p JOIN (SELECT 'k' || lpad(i::VARCHAR, 3, '0') AS s FROM range(60) t(i)) b ON p.s = b.s);
+----
+true
+
+# Negative keys in a prefix range: the bounds -20 .. 19, the column's 1 .. 19 match.
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_k p JOIN (SELECT i AS k FROM range(-20, 20) t(i)) b ON p.k = b.k;
+----
+19	190
+
+# Literal constants instead of parameters: the varbinary, datetime2 and UTF-8 forms as literals.
+statement ok
+SET mssql_scan_parameterize_filters = false;
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_bin p JOIN (SELECT '\x01\x00'::BLOB AS b) x ON p.b < x.b;
+----
+[1, 5]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_dt p JOIN (SELECT '2020-01-01 00:00:00.000000150'::TIMESTAMP_NS AS d) b ON p.d < b.d;
+----
+[1, 4, 6]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s > b.s;
+----
+[5, 7, 9, 10, 11, 12, 13, 14]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k;
+----
+[7, 300, 1500]
+
+statement ok
+RESET mssql_scan_parameterize_filters;
+
+# -----------------------------------------------------------------------------
+# What reached the server, from its plan cache. The cached plans naming these tables are freed first (as
+# join_filter_collation.test does): a plan of an earlier run with the same text would satisfy the probes.
+# -----------------------------------------------------------------------------
+statement ok
+SELECT mssql_exec('jfp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jfp[_]%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k;
+----
+3
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_k p JOIN b_dense40 b ON p.k = b.k;
+----
+40
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s < b.s;
+----
+6
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_uid p JOIN (SELECT * FROM (VALUES ('10000000-0000-0000-0000-000000000005'::UUID), ('00000000-0000-0000-0000-000000000009'::UUID)) t(u)) b ON p.u = b.u;
+----
+1
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_dt p JOIN (SELECT '2020-01-01 00:00:00.000000150'::TIMESTAMP_NS AS d) b ON p.d > b.d;
+----
+3
+
+# The IN list with its min / max; the prefix range's bounds over BIGINT keys (CAST(k AS BIGINT) in DuckDB, k on
+# the server); the string range as UTF-8 bytes in sized types (SQL Server 2019+); the uniqueidentifier IN list; the
+# datetime2(7) bound made non-strict.
+query I
+SELECT count(*) FROM jfp.dbo.jfp_u8 p JOIN b_s b ON p.s < b.s;
+----
+4
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_mx p JOIN b_s b ON p.s < b.s;
+----
+6
+
+query II
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%''')),
+     version AS (SELECT v FROM mssql_scan('jfp', 'SELECT CAST(SERVERPROPERTY(''ProductMajorVersion'') AS int) AS v'))
+SELECT
+  (SELECT v FROM version) < 15 OR count(*) FILTER (WHERE sql_text LIKE '%[jfp_u8] WHERE (CAST([s] AS varbinary(10)) <= @p0)%') >= 1,
+  (SELECT v FROM version) < 15 OR count(*) FILTER (WHERE sql_text LIKE '%[jfp_mx] WHERE (CAST(CAST(CAST([s] AS nvarchar(max)) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar(max)) AS varbinary(max)) <= @p0)%') >= 1
+FROM sent;
+----
+true	true
+
+query IIIII
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%''')),
+     version AS (SELECT v FROM mssql_scan('jfp', 'SELECT CAST(SERVERPROPERTY(''ProductMajorVersion'') AS int) AS v'))
+SELECT
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_k] WHERE (([k] IN (@p0, @p1, @p2)) AND (([k] >= @p3) AND ([k] <= @p4)))%') >= 1,
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_k] WHERE (([k] >= @p0) AND ([k] <= @p1))%') >= 1,
+  (SELECT v FROM version) < 15 OR count(*) FILTER (WHERE sql_text LIKE '%[jfp_nv] WHERE (CAST(CAST(CAST([s] AS nvarchar(10)) COLLATE Latin1_General_100_BIN2_UTF8 AS varchar(30)) AS varbinary(30)) <= @p0)%') >= 1,
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_uid] WHERE (([u] IN (@p0, @p1)))%') >= 1,
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_dt] WHERE ([d] >= @p0)%') >= 1
+FROM sent;
+----
+true	true	true	true	true
+
+# -----------------------------------------------------------------------------
+# mssql_join_filter_pushdown = false: issue #758's rule -- nothing unwrapped, no string range rewritten. The
+# answers do not change.
+# -----------------------------------------------------------------------------
+statement ok
+SET mssql_join_filter_pushdown = false;
+
+statement ok
+SELECT mssql_exec('jfp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jfp[_]%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k;
+----
+[7, 300, 1500]
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_k p JOIN b_dense40 b ON p.k = b.k;
+----
+40	4780
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN b_s b ON p.s > b.s;
+----
+[5, 7, 9, 10, 11, 12, 13, 14]
+
+# A one-value build side over an integer key is still sent: a plain comparison on a column ordered as DuckDB's.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN (SELECT 42 AS k) b ON p.k = b.k;
+----
+[42]
+
+# The query's own filter on the join's key goes to the server on its own, beside the join's (dropped here).
+query T
+SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k WHERE p.k > 100;
+----
+[300, 1500]
+
+query I
+SELECT count(*) >= 1 FROM mssql_scan('jfp', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%[[]jfp[_]k] WHERE ([[]k] > @p0)'' AND t.text NOT LIKE N''%dm_exec%''');
+----
+true
+
+query III
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%'''))
+SELECT
+  count(*) FILTER (WHERE sql_text LIKE '%IN (@p0%' OR sql_text LIKE '%BIN2_UTF8%' OR sql_text LIKE '%[jfp_k] WHERE (([k] >= @p0)%') = 0,
+  count(*) FILTER (WHERE sql_text LIKE '%SELECT [k], [id] FROM [dbo].[jfp_k]') >= 1,
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_k] WHERE ([k] = @p0)%') >= 1
+FROM sent;
+----
+true	true	true
+
+statement ok
+RESET mssql_join_filter_pushdown;
+
+statement ok
+SELECT mssql_exec('jfp', 'DROP TABLE dbo.jfp_k; DROP TABLE dbo.jfp_str; DROP TABLE dbo.jfp_nv; DROP TABLE dbo.jfp_ch; DROP TABLE dbo.jfp_cp; DROP TABLE dbo.jfp_bin; DROP TABLE dbo.jfp_uid; DROP TABLE dbo.jfp_dt; DROP TABLE dbo.jfp_u8; DROP TABLE dbo.jfp_mx; DROP TABLE dbo.jfp_many;');
+
+statement ok
+DETACH jfp;

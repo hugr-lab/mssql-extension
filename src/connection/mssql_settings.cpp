@@ -317,6 +317,14 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "Send pushed filter constants as sp_executesql parameters (one plan per shape)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
 
+	// mssql_join_filter_pushdown (spec 094 P0): the filters a join pushes into a catalog scan once its build side
+	// is known -- IN lists, min / max, a prefix range's bounds -- sent to the server as a superset of the rows the
+	// join matches (FilterEncoder::EncodeJoinFilters). Off sends only a join's plain comparison where the server
+	// decides it as DuckDB does (issue #758), as before.
+	config.AddExtensionOption("mssql_join_filter_pushdown",
+							  "Send the filters a join pushes into a catalog scan (IN lists, ranges) to SQL Server",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+
 	// mssql_pushdown_join_rows_threshold (spec 079 PR E1): a pushed join whose
 	// gain is not certain -- no aggregate / DISTINCT / LIMIT over it, a link
 	// that equates no unique key (many-to-many, CROSS) -- could send MORE rows
@@ -827,6 +835,14 @@ int64_t LoadPushdownMinRows(ClientContext &context) {
 bool LoadScanParameterizeFilters(ClientContext &context) {
 	Value val;
 	if (context.TryGetCurrentSetting("mssql_scan_parameterize_filters", val)) {
+		return val.GetValue<bool>();
+	}
+	return true;
+}
+
+bool LoadJoinFilterPushdown(ClientContext &context) {
+	Value val;
+	if (context.TryGetCurrentSetting("mssql_join_filter_pushdown", val) && !val.IsNull()) {
 		return val.GetValue<bool>();
 	}
 	return true;

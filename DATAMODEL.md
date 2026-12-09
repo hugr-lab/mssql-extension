@@ -1043,6 +1043,36 @@ sequenceDiagram
     BA->>BA: drop anchors — entries refcount may drop to zero if Invalidate ran
 ```
 
+### A join's filters (issue #758, spec 094 P0)
+
+A catalog scan's `init_global` gets its TableFilters ANDed per column from two sources, and
+`BuildWhereClause` (`table_scan.cpp`) tells them apart by the scan operator (`input.op`):
+the query's own filters (`op.table_filters`) and the ones a join pushed once its build side was read
+(`op.dynamic_filters`, a join's build always finishing before the probe scan's init). The two follow
+different contracts:
+
+```mermaid
+flowchart LR
+    TF["op.table_filters<br/>(the query's WHERE)"] --> E["FilterEncoder::Encode<br/>exact, the column's collation (D4)"]
+    E -->|rendered| W["WHERE …"]
+    E -->|refused| N["client-side net<br/>(ArmClientFilter)"]
+    DF["op.dynamic_filters<br/>(a hash / range join's)"] --> J["FilterEncoder::EncodeJoinFilters<br/>a superset of the join's rows"]
+    J -->|rendered| W
+    J -->|cannot be a superset| X["dropped:<br/>the join re-checks every row"]
+```
+
+- A written filter must be exact (or the server's collation, by design); what the encoder refuses runs
+  on the client.
+- A join's filter is a hint: the join compares every row again, so the server may return more rows and
+  never fewer. `EncodeJoinFilters` (`join_filter_encoder.cpp`) unwraps DuckDB's `optional` /
+  `selectivity_optional`, sends an equality / IN list as written, a range where the server orders as
+  DuckDB (`SendsJoinRange`), a string's range as its UTF-8 bytes (only where the server has the _UTF8
+  collations, `DmlCapabilities::utf8_collations`), a `datetime2(7)` bound rounded outward, a prefix
+  range's lowest and highest key (`LookupRange`); anything else is dropped. `mssql_join_filter_pushdown =
+  false` keeps #758's rule only (a one-value build's comparison where `SendsJoinRange` holds).
+- Never compare a join's range under the column's collation: on a CI `varchar`, `'B' < 'b'` is false
+  to the server and true to the join, and the join lost rows that way (#758).
+
 ### The remote-pushdown path (spec 079, `mssql_remote_pushdown`, on by default since PR E2)
 
 With the setting on at ATTACH the catalog answers DuckDB's

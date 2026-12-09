@@ -6,7 +6,9 @@
 # scan (min == max, not wrapped in optional). Sent to the server, it was compared under the column's collation,
 # where the join compares DuckDB's way: on a case-insensitive varchar, 'B' and 'Z' are not < 'b' to the server
 # and are to DuckDB, so the join lost them. A comparison other than equality that a join pushes is now sent only
-# where the column orders as DuckDB orders it; elsewhere the join alone decides. Found by spec 094's X6.
+# where the column orders as DuckDB orders it; elsewhere the join alone decides. Found by spec 094's X6. Since
+# spec 094 P0 a string's range goes as its UTF-8 bytes, never under the collation (join_filter_pushdown.test);
+# the checks below hold either way: no `[s] < @p0` reaches the server.
 # Environment variables required:
 #   MSSQL_TESTDB_DSN
 

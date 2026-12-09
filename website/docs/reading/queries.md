@@ -132,6 +132,36 @@ return different rows than DuckDB does (issue #242):
 > different answer but a different set of rows modified — see
 > [String comparisons and collation](../writing/dml.md#collation).
 
+### Join Filters
+
+When a SQL Server table is joined with a table from elsewhere (a DuckDB
+table, a file, another database), DuckDB reads the other side first and
+pushes filters into the SQL Server scan: the keys it holds, or their range.
+The extension sends them to the server, so only rows the join can match come
+back:
+
+```sql
+-- the server returns the orders of these 3 customers, not the whole table
+SELECT o.* FROM sqlserver.dbo.orders o JOIN my_customers c ON o.customer_id = c.id;
+```
+
+- Up to 50 keys go as `IN (…)`; more, or consecutive integer keys, as
+  `>= lowest AND <= highest`.
+- A join filter is a hint: the join checks every row again, so the server may
+  return more rows than match, never fewer. Equality on a string follows the
+  column's collation (`'B'` also returns `'b'`), and the join drops the extra
+  rows. A range on a string (`o.code < c.code`) is sent in DuckDB's order, as
+  the value's UTF-8 bytes (SQL Server 2019 and later, Azure SQL, Fabric); it
+  cannot use an index.
+- A filter that keeps nearly every row can make the scan slower: a `WHERE`
+  makes SQL Server choose a parallel plan, which returns millions of rows more
+  slowly than a plain scan (measured up to 2x on 2M rows). An index on the key
+  column helps the server; `SET mssql_join_filter_pushdown = false` stops
+  sending join filters.
+- When both tables are in the same attached database, the whole join goes to
+  the server instead (see Remote Pushdown below), and no join filter is
+  involved.
+
 ### Remote Pushdown (whole statements)
 
 A SELECT that reads only one attached SQL Server database and has something
