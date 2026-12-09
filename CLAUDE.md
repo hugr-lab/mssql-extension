@@ -48,7 +48,7 @@ src/
                         # the scan's (schema sys).
                         # columnstore/ (spec 088): cs_catalog (a CCI's rowsets by role, syscsrowgroups /
                         # syscscolsegments / syscsdictionaries by hobt id, the columns on hbcolids) and
-                        # cs_container (a blob through data_ptr, the container's MS-XCA frames unwrapped), cs_segment
+                        # cs_container (a blob through data_ptr, the container's MS-XCA frames unwrapped; a segment's head, words and VLD pages read through it, grown as read), cs_segment
                         # (a segment of encodings 1-4 into data ids, a chunk at a time: RLE, a bit-unpack kernel per
                         # width, the words through a WordSource), cs_values (encodings 1 / 2 / 4: a data id's
                         # canonical value in its column's record form, for RecordStager::StageColumn -- the

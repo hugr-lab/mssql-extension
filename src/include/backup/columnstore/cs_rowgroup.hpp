@@ -28,12 +28,18 @@
 #include "backup/backup_type_forms.hpp"
 #include "backup/columnstore/cs_catalog.hpp"
 #include "backup/columnstore/cs_container.hpp"
+#include "backup/columnstore/cs_dictionary.hpp"
+#include "backup/columnstore/cs_values.hpp"
+#include "backup/columnstore/cs_vectors.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace duckdb {
@@ -74,6 +80,46 @@ struct RowgroupNote {
 //! DuckDB's ASYNC pool, each job's thread bound to the statement's files). A job keeps its own errors.
 typedef std::function<void(std::vector<std::function<void(const BlobPageFetch &)>> &jobs)> BlobReadRunner;
 
+//! Spec 088 task 7 (D4): a partition's column's primary dictionary -- the one its rowgroups share -- read and decoded
+//! once, held by the readers that use it.
+struct SharedPrimary {
+	std::unique_ptr<StringDictionary> strings;	// encoding 3's
+	std::unique_ptr<ValueDictionary> values;	// encoding 2's
+	int64_t last_id = 0;
+	std::unique_ptr<DictionaryColumn> column;  // decoded alone: a segment with no secondary slices it as it is
+	//! Its stored bytes and its decoded ones: each reader holding it counts them (D17: reserved by each, so the scan
+	//! never holds more than it reserved, though it reserves more than it holds).
+	uint64_t bytes = 0;
+};
+
+//! The primaries a statement's readers share (the scan's, one a scan): built by the first reader that needs one, kept
+//! while some reader holds it -- the rowgroups are claimed in partition order, so a partition's readers hold it while
+//! they run -- and built again only after none did.
+class PrimaryDictionaries {
+public:
+	//! The primary `id` of column `hbcolid` of columnstore rowset `rowset`, read as a string dictionary (`strings`, an
+	//! encoding 3 segment's) or a value one: held, or `build`'s (one builder at a time a primary). One whose build met
+	//! a FormatError is refused with it from then on, not read again; any other error (an I/O error, an interrupt, and
+	//! the FormatErrors a later read may not meet: a pending page, a zero copy, a changed file) builds nothing and the
+	//! next caller tries again.
+	std::shared_ptr<const SharedPrimary> Get(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings,
+											 const std::function<std::shared_ptr<SharedPrimary>()> &build);
+	//! Whether some reader holds it now.
+	bool Holds(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings);
+	//! Primaries built (decoded), for the tests.
+	std::atomic<uint64_t> builds{0};
+
+private:
+	struct Slot {
+		std::mutex lock;
+		std::weak_ptr<const SharedPrimary> value;
+		std::string failed;	 // a FormatError a build met
+	};
+	std::shared_ptr<Slot> SlotOf(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings);
+	std::mutex lock_;
+	std::map<std::tuple<uint64_t, int32_t, int32_t, bool>, std::shared_ptr<Slot>> slots_;
+};
+
 class RowgroupReader {
 public:
 	//! COMPRESSED rowgroup `rowgroup` of `partition` (a partition of `table`'s columnstore, its segments and
@@ -84,11 +130,12 @@ public:
 	//! `run` (7b) its projected columns' blobs read side by side before they are decoded; null: one after another.
 	//! `ahead` (spec 097 task 10, 1) a blob's leaves read ahead of its walk -- its segments, its dictionaries, its
 	//! values off row (ReadBlob, ReadOffRowEntry); none by default.
+	//! `primaries` (spec 088 task 7) the statement's shared primary dictionaries; null: each read and decoded here.
 	RowgroupReader(const PageStore &store, const BootstrapTables &tables, const CatalogTable &table,
 				   const ColumnstorePartition &partition, const Rowgroup &rowgroup, std::vector<int32_t> column_ids,
 				   const TypeForms &forms, std::shared_ptr<const DeleteBitmap> bitmap,
 				   BlobPageFetch fetch = BlobPageFetch(), BlobReadRunner run = BlobReadRunner(),
-				   LobLeavesAhead ahead = LobLeavesAhead());
+				   LobLeavesAhead ahead = LobLeavesAhead(), PrimaryDictionaries *primaries = nullptr);
 	~RowgroupReader();
 
 	const vector<LogicalType> &Types() const {
@@ -111,14 +158,20 @@ public:
 	const std::vector<uint32_t> &Tuples() const {
 		return tuples_;
 	}
-	//! The bytes of the blobs and dictionaries the reader holds (D17: reserved by the scan).
-	uint64_t HeldBytes() const {
-		return held_bytes_;
-	}
-	//! What opening the rowgroup holds at least: the stored sizes of its segments and dictionaries of columns
-	//! `hbcolids` (an ARCHIVE blob unwraps to more: HeldBytes once open); `blobs`, when given, their number.
-	static uint64_t StoredBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
-								const std::vector<int32_t> &hbcolids, size_t *blobs = nullptr);
+	//! What the reader holds (D17: reserved by the scan with each chunk): its segments' heads, maps, windows and
+	//! frames (spec 088 task 7: a segment past SmallSegmentBytes is read a window at a time, a smaller one held whole),
+	//! its readers' runs and a VLD reader's pages, and its dictionaries decoded.
+	uint64_t HeldBytes() const;
+	//! What opening the rowgroup holds, columns `hbcolids` (D17: reserved before it): each dictionary read whole and
+	//! decoded (a slot an entry and its stored bytes, a string one's three times; a Huffman or wrapped one's past that
+	//! counted from the next chunk, HeldBytes), each segment's head and first windows (its stored
+	//! size, at most OPEN_SEGMENT_BYTES: a head past it -- an RLE array of more than 100,000 runs -- is held beyond the
+	//! open's reservation until the next chunk's counts it). `blobs`, when given, their number; `dictionaries` their
+	//! stored bytes (what reading them side by side holds twice).
+	static uint64_t OpenBytes(const ColumnstorePartition &partition, const Rowgroup &rowgroup,
+							  const std::vector<int32_t> &hbcolids, size_t *blobs = nullptr,
+							  uint64_t *dictionaries = nullptr);
+	static constexpr uint64_t OPEN_SEGMENT_BYTES = 1ull << 20;
 	//! What it could not read (D5), each once.
 	const std::vector<RowgroupNote> &Notes() const {
 		return notes_;
@@ -137,8 +190,9 @@ private:
 	void Fail(Column &k, const std::string &why);
 
 	const PageStore &store_;
-	BlobPageFetch fetch_;	// its blobs' pages (the constructor's, else the store's)
-	LobLeavesAhead ahead_;	// its blobs' leaves read ahead (the constructor's)
+	BlobPageFetch fetch_;			  // its blobs' pages (the constructor's, else the store's)
+	PrimaryDictionaries *primaries_;  // the statement's shared primaries (the constructor's), or none
+	LobLeavesAhead ahead_;			  // its blobs' leaves read ahead (the constructor's)
 	const CatalogTable &table_;
 	std::vector<int32_t> column_ids_;
 	vector<LogicalType> types_;

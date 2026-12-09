@@ -171,6 +171,30 @@ LobValue MapLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, cons
 void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch, const LobUnits &units,
 						   uint64_t max_bytes, const LobLeavesAhead &ahead);
 
+//! Spec 088 task 7 (a segment read a window at a time): a leaf of a value's tree, as a map-only walk names it -- its
+//! place, the bytes of the value it covers from `offset`, and whether it is its parent's last link (`last`: it may
+//! hold more than it covers, a truncating .WRITE's stale tail; never a row-overflow value's).
+struct LobLeaf {
+	PagePointer page;
+	uint16_t slot = 0;
+	bool last = false;
+	uint64_t offset = 0;
+	uint64_t length = 0;
+};
+
+//! The leaves of the value behind `pointer`, in order, each with its place in the value: WalkLob's map-only walk
+//! (its checks and errors; a node's children of links read ahead through `read`, when given), its leaves unread.
+//! `small`, when given, takes a value whose root holds its bytes itself (a SMALL_ROOT: no leaves): whether it is one.
+std::vector<LobLeaf> MapLobLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units,
+								  uint64_t max_bytes, const std::string &what, const LobLeavesRead &read,
+								  bool *small = nullptr);
+
+//! `leaf`'s bytes -- the `length` it covers -- read through `fetch` into `page` and checked as an assembling walk
+//! checks a leaf (a text page of `unit`, a slot in use, a DATA fragment holding at least what it covers, more only as
+//! its parent's last). A pointer into `page`, valid while it is; a FormatError naming `what` otherwise.
+const uint8_t *ReadLobLeaf(const LobPageFetch &fetch, uint64_t unit, const LobLeaf &leaf, const std::string &what,
+						   Page &page);
+
 //! The bytes of the LOB fragment record in slot `slot` of `page` (its length as its header says), or
 //! none -- an empty string -- when that slot holds no fragment of `unit`:
 //! another page type or unit, a slot past the slot array or freed, another record type, a length that

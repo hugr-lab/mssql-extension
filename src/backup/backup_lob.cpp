@@ -300,6 +300,14 @@ public:
 	}
 };
 
+class NoBytes : public LobSink {
+public:
+	void Data(const uint8_t *data, size_t size) override {
+		(void)data;
+		(void)size;
+	}
+};
+
 }  // namespace
 
 OffRowPointer ParseOffRowPointer(const uint8_t *bytes, size_t size, const std::string &what) {
@@ -595,6 +603,87 @@ LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &poi
 		}
 		fetch(at, out);
 	};
+}
+
+namespace {
+
+//! MapLobLeaves' sink: the leaves with their places, each one's parent the last node of links one level up (a node is
+//! handed over before its children); a leaf ending where its parent ends is its last link (links ascend to it).
+class LeafMap : public LobSink {
+public:
+	LeafMap(const LobLeavesRead &read, const OffRowPointer &pointer) : read_(read), pointer_(pointer) {}
+	std::vector<LobLeaf> leaves;
+	bool small = false;
+	bool WantsChildren() const override {
+		return static_cast<bool>(read_);
+	}
+	void Children(const std::vector<PagePointer> &children, bool leaves_named) override {
+		if (!leaves_named && children.size() > 1 && read_) {
+			read_(children);
+		}
+	}
+	void Data(const uint8_t *data, size_t size) override {
+		(void)data;
+		(void)size;
+	}
+	void Node(const LobNode &node) override {
+		if (node.fragment_type == FRAGMENT_SMALL_ROOT) {
+			small = true;
+		}
+		if (node.fragment_type != FRAGMENT_DATA) {
+			ends_.resize(static_cast<size_t>(node.depth) + 1, std::numeric_limits<uint64_t>::max());
+			ends_[node.depth] = node.offset + node.length;
+			return;
+		}
+		LobLeaf leaf;
+		leaf.page = node.page;
+		leaf.slot = node.slot;
+		leaf.offset = node.offset;
+		leaf.length = node.length;
+		const uint64_t end = node.offset + node.length;
+		if (node.depth >= 1 && node.depth - 1u < ends_.size()) {
+			leaf.last = end == ends_[node.depth - 1u];
+		} else {
+			// Under the in-row pointer: an in-row root's last link ends at its length; a row-overflow pointer's one
+			// leaf holds exactly what it claims.
+			leaf.last = pointer_.form == OffRowForm::InRowRoot && end == pointer_.length;
+		}
+		leaves.push_back(leaf);
+	}
+
+private:
+	const LobLeavesRead &read_;
+	const OffRowPointer &pointer_;
+	std::vector<uint64_t> ends_;  // by depth, the end of the last node of links handed over (max: none at that depth)
+};
+
+}  // namespace
+
+std::vector<LobLeaf> MapLobLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units,
+								  uint64_t max_bytes, const std::string &what, const LobLeavesRead &read, bool *small) {
+	LeafMap map(read, pointer);
+	WalkLob(fetch, pointer, units, LobWalk::MapOnly, max_bytes, what, map);
+	if (small) {
+		*small = map.small;
+	}
+	return std::move(map.leaves);
+}
+
+const uint8_t *ReadLobLeaf(const LobPageFetch &fetch, uint64_t unit, const LobLeaf &leaf, const std::string &what,
+						   Page &page) {
+	NoBytes none;
+	Reader reader(fetch, LobWalk::Assemble, what, none);
+	reader.unit = unit;
+	const ByteReader body = reader.Fragment(leaf.page, leaf.slot, page);
+	const uint16_t type = body.U16(12);
+	reader.CheckType(leaf.page, leaf.slot, body, type, leaf.length, Expect{Expect::Leaf, 0, leaf.last});
+	// As Reader::Leaf: at least what its parent claims, more only as its parent's last link.
+	const size_t size = body.Size() - 14u;
+	if (size < leaf.length || (size != leaf.length && !leaf.last)) {
+		reader.Fail(leaf.page, leaf.slot,
+					"holds " + std::to_string(size) + " bytes where its parent claims " + std::to_string(leaf.length));
+	}
+	return body.Bytes(14, static_cast<size_t>(leaf.length));
 }
 
 std::string ReadLobValue(const LobPageFetch &fetch, const std::string &pointer, uint64_t lob_unit,

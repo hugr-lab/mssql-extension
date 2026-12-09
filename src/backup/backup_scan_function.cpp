@@ -521,6 +521,8 @@ struct ScanGlobalState : public GlobalTableFunctionState {
 	bool columnstore = false;
 	std::unique_ptr<columnstore::ColumnstoreIndex> columnstore_index;
 	std::vector<ColumnstorePiece> pieces;
+	//! Spec 088 task 7 (D4): the primary dictionaries the scan's rowgroup readers share, each decoded once while held.
+	columnstore::PrimaryDictionaries primaries;
 	size_t next_piece = 0;
 	std::map<size_t, std::shared_ptr<const columnstore::DeleteBitmap>> bitmaps;	 // by index partition, under claim
 	//! D5: a column (or a rowgroup's own case) said once a scan.
@@ -2316,17 +2318,19 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 					}
 				}
 				size_t blobs = 0;
-				const uint64_t stored = columnstore::RowgroupReader::StoredBytes(ip, g, hbcolids, &blobs);
-				reserving.row = rowgroup + ", its projected columns' blobs (" +
-								StringUtil::BytesToHumanReadableString(stored) + " stored),";
-				reserving.bytes = global.chunk_bytes + stored;
+				uint64_t dictionaries = 0;
+				const uint64_t open = columnstore::RowgroupReader::OpenBytes(ip, g, hbcolids, &blobs, &dictionaries);
+				reserving.row = rowgroup + ", opening its projected columns (" +
+								StringUtil::BytesToHumanReadableString(open) + "),";
+				reserving.bytes = global.chunk_bytes + open;
 				held.Acquire(reserving.bytes, reserving.bytes);
-				// Its blobs read side by side (7b) only with room for what that holds beyond one at a time (the review
-				// of #719): every blob waiting for its column's decoding while each running read holds a stored copy
-				// beside the unwrapped one -- another `stored` at most -- and each of the reads' two extents. One after
-				// another when DuckDB's threads, or the call's max_threads, are 1; at most max_threads (clamped to
-				// DuckDB's threads) at once when the call gives it; else every blob at once, the ASYNC pool's threads
-				// bounding the reads, which wait on the source, not the CPU. With no room, one after another as before.
+				// Its blobs opened side by side (7b) only with room for what that holds beyond one at a time (the
+				// review of #719): each running read of a dictionary holds a stored copy beside the unwrapped one --
+				// another `dictionaries` at most; a segment's is its head and window, counted -- and each of the reads'
+				// two extents. One after another when DuckDB's threads, or the call's max_threads, are 1; at most
+				// max_threads (clamped to DuckDB's threads) at once when the call gives it; else every blob at once,
+				// the ASYNC pool's threads bounding the reads, which wait on the source, not the CPU. With no room, one
+				// after another as before.
 				constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
 				const idx_t threads = TaskScheduler::GetScheduler(context).NumberOfThreads();
 				const idx_t limit = data.max_threads != 0 ? std::min<idx_t>(data.max_threads, threads) : threads;
@@ -2334,7 +2338,7 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 					limit <= 1 ? 1 : static_cast<size_t>(data.max_threads != 0 ? std::min<idx_t>(blobs, limit) : blobs);
 				bool side_by_side = parallel > 1;
 				if (side_by_side) {
-					const uint64_t extra = stored + parallel * 2 * EXTENT_BYTES;
+					const uint64_t extra = dictionaries + parallel * 2 * EXTENT_BYTES;
 					try {
 						side_by_side = held.TryAcquire(extra, extra);
 					} catch (ReservationRefused &) {
@@ -2382,7 +2386,8 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 				local.rowgroup.reset(new columnstore::RowgroupReader(
 					*data.catalog->pages->store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(),
 					local.bitmap, std::move(fetch), std::move(run),
-					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads) : LobLeavesAhead()));
+					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads) : LobLeavesAhead(),
+					&global.primaries));
 				if (global.chunk_allowance != 0) {
 					// A vector of the table's widest rows passes the chunk's reservation: its encoding-5 values cut
 					// the chunk at half the allowance (resolved, then staged).

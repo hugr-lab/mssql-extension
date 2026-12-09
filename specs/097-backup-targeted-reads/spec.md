@@ -1866,7 +1866,7 @@ places and DATAMODEL's text cover; with the cache off a range of a block's lengt
        record listing filtered to a few tables (its step 1.5) measure gaps worth skipping.
     10. **Spec 088's own** (its task 7's *Left*): a segment's windows and ARCHIVE's frame index, a global dictionary
         decoded once a statement and shared, C of #705's review (a columnstore scan under `max_memory`), 7c's rowgroup
-        elimination. They build on 1.
+        elimination. They build on 1. Status (2026-12-08): all but 7c built (spec 088, task 7's follow-up); 7c next.
 
 ## Risks
 

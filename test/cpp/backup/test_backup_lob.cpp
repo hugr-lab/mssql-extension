@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "backup/backup_lob.hpp"
+#include "backup/columnstore/cs_container.hpp"
 
 using namespace duckdb::mssql::backup;
 
@@ -514,6 +515,85 @@ int main() {
 		Check(s.data == "aaaabbbbccccdddd" &&
 				  joined() == "R640,650, F640 F650 F640 R600,601, F600 F601 F650 R650,603, F650 F603 ",
 			  "a leaf on its parent's page: its window read as the walk reaches it (" + joined() + ")");
+	}
+
+	std::cout << "A columnstore blob read a leaf at a time, its leaves read ahead (spec 088 task 7)" << std::endl;
+	{
+		// A root of level 1 over two INTERNAL nodes, three leaves each, every leaf on a page of its own: StoredBlob
+		// maps the leaves at the open, reads a window of them ahead at Prefetch and as the reads reach the next, each
+		// leaf through the fetch Use() last gave.
+		Pages q;
+		const std::vector<std::string> bytes = {"aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff"};
+		for (uint32_t i = 0; i < 6; i++) {
+			q.pages[600 + i] = TextPage(600 + i, {Data(bytes[i])});
+		}
+		q.pages[610] = TextPage(610, {InternalAt({{4, 600, 0}, {8, 601, 0}, {12, 602, 0}}, 0)});
+		q.pages[611] = TextPage(611, {InternalAt({{4, 603, 0}, {8, 604, 0}, {12, 605, 0}}, 0)});
+		q.pages[700] = TextPage(700, {LargeRoot({{12, 610, 0}, {24, 611, 0}}, 1)});
+		std::vector<std::string> events;
+		auto fetch_as = [&](const std::string &tag) {
+			return columnstore::BlobPageFetch([&, tag](const PagePointer &at, Page &out, const std::string &name) {
+				(void)name;
+				events.push_back(tag + std::to_string(at.page));
+				q.Fetch()(at, out);
+			});
+		};
+		LobLeavesAhead ahead;
+		ahead.read = [&](const std::vector<PagePointer> &pages) {
+			std::string e = "R";
+			for (const auto &page : pages) {
+				e += std::to_string(page.page) + ",";
+			}
+			events.push_back(e);
+		};
+		ahead.window_pages = 2;
+		auto joined = [&]() {
+			std::string all;
+			for (const auto &e : events) {
+				all += e + " ";
+			}
+			events.clear();
+			return all;
+		};
+		std::string value(24, '\0'), error;
+		std::string opened, prefetched, first, rest;
+		error = ErrorOf([&]() {
+			auto blob = columnstore::OpenStoredBlob(fetch_as("F"), UNIT, RootPointer(700, 0), 24, "the blob", &ahead);
+			opened = joined();
+			blob->Prefetch();
+			prefetched = joined();
+			blob->Read(0, 6, reinterpret_cast<uint8_t *>(&value[0]));
+			first = joined();
+			blob->Use(fetch_as("G"));  // the next task's fetch
+			blob->Read(6, 18, reinterpret_cast<uint8_t *>(&value[6]));
+			rest = joined();
+		});
+		Check(error.empty() && value == "aaaabbbbccccddddeeeeffff",
+			  "the blob's bytes, read across its leaves " + error);
+		Check(opened == "F700 R610,611, F610 F611 ",
+			  "the open maps the leaves from the root and its nodes, the nodes read ahead (" + opened + ")");
+		Check(prefetched == "R600,601, ", "Prefetch reads the first window ahead (" + prefetched + ")");
+		Check(first == "F600 F601 ", "the first read fetches its two leaves, already read ahead (" + first + ")");
+		Check(
+			rest == "R602,603, G602 G603 R604,605, G604 G605 ",
+			"after Use, the leaves through the new fetch, each window read ahead as the reads reach it (" + rest + ")");
+		// No read given: the leaves fetched one by one, nothing read ahead.
+		LobLeavesAhead none = ahead;
+		none.read = nullptr;
+		error = ErrorOf([&]() {
+			auto blob = columnstore::OpenStoredBlob(fetch_as("F"), UNIT, RootPointer(700, 0), 24, "the blob", &none);
+			blob->Prefetch();
+			blob->Read(0, 24, reinterpret_cast<uint8_t *>(&value[0]));
+		});
+		const std::string plain = joined();
+		Check(error.empty() && plain == "F700 F610 F611 F600 F601 F602 F603 F604 F605 ",
+			  "no read given: the leaves fetched as read (" + plain + ")");
+		// A size other than the tree's: refused at the open.
+		error = ErrorOf(
+			[&]() { columnstore::OpenStoredBlob(fetch_as("F"), UNIT, RootPointer(700, 0), 25, "the blob", &ahead); });
+		joined();
+		Check(error.find("its on_disk_size 25") != std::string::npos,
+			  "a size other than its leaves': refused " + error);
 	}
 
 	std::cout << "A page's values read ahead together (spec 097 task 10, 1, step 2)" << std::endl;
