@@ -3,7 +3,9 @@
 Status: **approved by the owner** on #678 on 2026-12-06 at the thirteenth revision; this is the
 fourteenth, of the same day, which folds in the answers given with the approval: Q12 to Q22, each as
 proposed, and one rule the owner asked for (§ D0b: a login beside a token with more than a minute left
-takes it at once). No question is open. Tracked in
+takes it at once). The fifteenth revision, of 2026-12-09, answers the design review of the fourteenth
+(roborev job 2876) and opens one question, Q23: ATTACH's collation login under `lazy_validation`.
+Tracked in
 #515 (§ Azure AD authentication,
 next release); the report behind it is #656. Line references into the code were taken at main `adee0c29`
 (the files cited are unchanged at `b8694d7f`); § D7's references into the documents at `c2eb4fc0`. The
@@ -17,8 +19,8 @@ of it about that function, and gave it a section and a PR of its own (§ D0c). T
 owner's three reviews of the sixth, seventh and eighth on #678, which the earlier revisions had not read.
 The tenth answers an independent read of the ninth (no finding above medium); the eleventh the design
 review of the tenth (job 2804); the twelfth is the owner's answers; the thirteenth the owner's read of
-the twelfth and an independent one; the fourteenth the owner's answers to Q12 to Q22. § Revisions lists
-what moved.
+the twelfth and an independent one; the fourteenth the owner's answers to Q12 to Q22; the fifteenth the design review of the
+fourteenth (job 2876). § Revisions lists what moved.
 
 Markers: **[doc]** Microsoft Learn product documentation, linked under § Sources; **[measure]** to be
 measured on a real Azure resource or against duckdb-azure before the PR that depends on it (§ Measurements);
@@ -294,22 +296,40 @@ sharing goes.
   is harmless for a client secret and wrong for a managed identity: the metadata or identity endpoint
   may itself not be ready at boot (M3), and the ATTACH the option should keep alive then fails on the
   token. So from PR 1b:
-  - **a secret whose list cannot prompt** acquires nothing at ATTACH under `lazy_validation`: the
-    steps `managed_identity`, `workload_identity`, `env` and `cli` (Q11), and `PROVIDER
-    service_principal` and `PROVIDER access_token` too (the owner's answer to Q13: one rule, every
-    secret that cannot prompt). The catalog
+  - **a secret that cannot prompt** has no token acquired by ATTACH's token step under
+    `lazy_validation`: the steps `managed_identity`, `workload_identity`, `env` and `cli` (Q11), and
+    `PROVIDER service_principal` and `PROVIDER access_token` too (the owner's answer to Q13: one rule,
+    every secret that cannot prompt). **"Can prompt" is read from the secret as written,** by ATTACH's
+    token step: its provider is `credential_chain` and its `chain` string holds `interactive`. It is
+    not read from the factory's list, which until PR 5 is the one step today's fixed priority picks:
+    for `CHAIN 'cli;interactive'` that list is `cli` alone, and a rule over the list would defer the
+    chain in PR 1b and stop deferring it in PR 5. The catalog
     is created with a `CatalogToken` that holds no token and no binding. Its first pool login makes the
     first acquisition, in the refill's lane like any login: `Get`'s third row (none held: acquire, and a
     failure is the login's failure), one leader with the other first logins waiting on it, the budget
     and no interrupt. That acquisition sets the binding (§ D6), and from PR 5 it is the one that runs
     `Choosing`, with the short probe;
+  - **the first pool login is usually ATTACH's own** (derived; question Q23). With the catalog
+    enabled, which is the default, `MSSQLCatalog::Initialize` reads the database's collation through
+    the pool whatever the validation setting says (`mssql_catalog.cpp:456, 510-518`), and a login
+    that fails there is dropped without a word (`if (!connection) return;`). So under
+    `lazy_validation` that login is the catalog's first: it makes the first acquisition, in the
+    refill's lane -- the token's budget, no interrupt, the binding set when it succeeds. A failure is
+    swallowed, as today, and the first query's login acquires again and reports it. What Q11 asked
+    for holds: an identity endpoint not ready at boot does not fail the ATTACH. What it costs is
+    stated, not hidden: such an ATTACH waits out the token's budget before it returns, and a wrong
+    client secret is tried once, silently, at ATTACH. Proposed: keep the collation query where it
+    is. The alternative moves it to the catalog's first use, a change to `Initialize` PR 1b would
+    carry, after which ATTACH reaches no token source at all. Only with `catalog false` does the
+    first acquisition wait for a query today;
   - **`interactive` keeps acquiring at ATTACH,** under `lazy_validation` too: a pool login cannot
     prompt. A chain that holds `interactive` anywhere counts as `interactive` here (the owner's answer
     to Q13): deferred, `CHAIN 'cli;interactive'` with no `az` login would reach `interactive` from a pool
     login and be refused, where at ATTACH it signs in;
   - **a renewal before any login acquires nothing** (§ D0c; the owner's answer to Q16). There the first login sets the binding, and nothing else does. A renewal of a
     catalog that holds no binding yet is refused by name ("the catalog has not logged in yet; its
-    first query acquires its token"). So a renewal always has a bound step, and never needs `Choosing`
+    first query acquires its token"). With the collation login above that is a catalog whose first
+    acquisition failed at ATTACH, or one attached with `catalog false`. So a renewal always has a bound step, and never needs `Choosing`
     or the probe;
   - what a user sees: under `lazy_validation` a wrong client secret, or an identity that is not
     assigned, is reported by the first query, not by the ATTACH. That is what the option says of the
@@ -319,7 +339,7 @@ sharing goes.
   | The held token | `Get` |
   |---|---|
   | outside its margin (five minutes, as today) | returns it |
-  | inside the margin, more than a minute from expiry | no refill running and none paused: acquires; on a token, stores and returns it; on a failure, returns the held token. A refill already running: returns the held token at once |
+  | inside the margin, more than a minute from expiry | no refill running and none paused: acquires; on a token, stores and returns it; on a failure, judged by this table again at the moment the refill ends: the held token if it still has more than a minute left, else the failure. A refill already running: returns the held token at once |
   | within its last minute, expired, or none held | acquires; a failure is the login's failure |
 
   - **A failed refresh does not fail a login beside a token that still works.** The margin exists to
@@ -348,7 +368,11 @@ sharing goes.
     is running it takes the held token at once. Otherwise one stuck `az`, or a slow metadata endpoint,
     would hold every new connection of the catalog while a token that works sits in `CatalogToken`.
     The login that started the refill is the one login that waits for it: the acquisition is its own,
-    as today, and on a failure it is handed the held token by the table above.
+    as today. On a failure it looks at the held token at the moment the refill ends, as a waiter
+    does: it is handed that token only if it still has more than a minute left, and the failure with
+    its reason otherwise. A refill started with 61 s left that fails 30 s later must not hand its
+    login a token § D4 would not take, and an `az` that hangs past the token's end must not hand it
+    an expired one.
   - **A login with no usable token waits** -- the held one in its last minute, expired, or none: the
     first login under `lazy_validation` -- and takes what the one acquisition got: the token, or its
     failure with its reason. It looks at the held token again at that moment: a renewal (§ D0c) may
@@ -676,12 +700,19 @@ relies on each.
   documents that the VM's subsystem hands out its cached token until that has expired, and that App
   Service's cannot be made to refresh early [doc]. So `Get`'s third row -- the held token in its last
   minute -- can be answered with that same token, seconds from its end, and a login that takes it
-  races the expiry into the dropped connection above. A source that is handed a token with less than
-  a minute left treats the answer as one to retry: it asks again with § D1's backoff inside the
-  deadline, since the endpoint fetches a new token once its own has expired. If the deadline comes
-  first the acquisition is `Failed`, naming the endpoint and the token's remaining life, and the
-  login fails with that reason and not with the server's reset. This holds for every source; only an
-  endpoint with a cache of its own can meet it. M4 measures how close to expiry each endpoint goes.
+  races the expiry into the dropped connection above. A managed-identity source that is handed a
+  token with less than a minute left treats the answer as one to retry: it asks again with § D1's
+  backoff inside the deadline, since the endpoint fetches a new token once its own has expired. If
+  the deadline comes first the acquisition is `Failed`, naming the endpoint and the token's
+  remaining life, and the login fails with that reason and not with the server's reset. The rule is
+  the managed-identity sources' alone (derived, a narrowing of Q22's answer for the owner to
+  confirm): theirs are the endpoints with a cache of their own, and theirs the requests § D1 retries
+  (Q19). The others do as today and do not ask again: `PROVIDER access_token` hands its fixed token
+  until its `exp` (`azure_token.cpp:458`), where a retry would read the same value until the budget
+  ran out and fail a login that works now; a service principal, `env` and the workload-identity
+  exchange are answered by Azure AD with a new token; `cli` and `interactive` hand what they got,
+  and `cli` has no deadline a retry could end at. M4 measures how close to expiry each endpoint
+  goes.
 - **Failure.** The error names the source, the HTTP status and the identity asked for by the form it was
   given in, and the endpoint's own `error_description` when the body carries one. A 400 from the VM
   endpoint for a named identity adds that it is probably not assigned to this machine [doc].
@@ -809,10 +840,13 @@ relies on each.
   - **What PR 1b's binding holds: the step's name and the principal, both enforced,** the name on a list of
     one too (the owner's answer to Q20). Neither waits for the chain. The loop has returned the step's name since PR 0, and until PR 5 the factory's list has
     one entry for every secret (a chain's is the one step today's fixed priority picks). So a later
-    acquisition whose one entry has another name than the bound step fails by name ("the secret or its
-    environment changed: DETACH and ATTACH") and is not run: a `credential_chain` secret whose pick moves
-    from `cli` to `env` because the variables appeared, or a secret replaced by another provider under
-    the same name. PR 1c's `step` is that name. PR 5 adds what a list of several steps needs: running
+    acquisition whose one entry has another name than the bound step fails by name ("the secret
+    changed: DETACH and ATTACH") and is not run: a `credential_chain` secret whose `CHAIN` was
+    replaced from `'cli'` with `'cli;env'`, or a secret replaced by another provider under the same
+    name. The environment cannot move the pick before PR 5: the fixed priority reads the chain
+    string alone (`azure_token.cpp:472-476`), and a chain that holds `env` picks `env` whether or
+    not its variables are set. PR 5, where a step's availability decides, words it "the secret or
+    its environment changed". PR 1c's `step` is that name. PR 5 adds what a list of several steps needs: running
     the bound step alone out of the list, fall-through at ATTACH, the probe and `mode`.
   - **`mssql_azure_auth_test`** has no catalog and no binding: it runs the secret's list as ATTACH would.
   - **`mssql_azure_renew_token`** is bound, as any acquisition of its catalog (§ D0c).
@@ -941,14 +975,19 @@ relies on each.
     every bound one, a renewal among them;
   - (PR 2) a token that arrives inside the margin is handed out until a minute before its expiry, and its
     source is asked no more than once in 30 s, also when it hands back the same token every time.
-- **`Get`'s table** (`CatalogToken` alone): each row; a refill stuck in its source while the held
-  token has five minutes left: a login beside it is handed the held token at once and connects, eight
-  of them likewise, and the source is reached once; a refresh that fails with four minutes left
-  returns the held token to the login that started it and logs one WARNING; a refill started with
-  ninety seconds left and still running at fifty: a login then waits for it and no second one starts; logins in the 30 s after it are
-  handed the held token and the source is not asked; the same failure with thirty seconds left fails
-  them, and the pause holds nothing back there; a principal mismatch or a changed secret is never
-  absorbed.
+- **`Get`'s table** (`CatalogToken` alone): each row.
+  - A refill stuck in its source while the held token has four minutes left (inside the margin, so
+    it is the running refill and not row 1 that decides): a login beside it is handed the held token
+    at once and connects, eight of them likewise, and the source is reached once.
+  - A refresh that fails with four minutes left returns the held token to the login that started it
+    and logs one WARNING; logins in the 30 s after that failure are handed the held token and the
+    source is not asked.
+  - The same failure with thirty seconds left fails the logins, and the pause holds nothing back
+    there.
+  - A refill started with ninety seconds left and still running at fifty: a login then waits for it
+    and no second one starts. When it fails at fifty, the login that started it and the one that
+    waited both get the failure, and neither is handed the held token.
+  - A principal mismatch or a changed secret is never absorbed.
 - **The principal check by claim:** ATTACH's token with an `oid` and a later one without, or with
   another, fails; ATTACH's without and a later one with passes; a non-JWT at ATTACH then a JWT passes;
   a JWT with an `oid` at ATTACH then a token that is not a JWT fails.
@@ -956,11 +995,16 @@ relies on each.
   that replaces it), make `managed_identity` `Unavailable` in a chain still choosing, the chain reaching
   a stub `cli`; rule 6 ends it; each is an error under `PROVIDER managed_identity`.
 - **`lazy_validation`** (PR 1b; ATTACH's token step and `CatalogToken`):
-  - a list that cannot prompt: ATTACH does not reach the source; the first login reaches it once and
-    sets the binding; eight first logins together reach it once; a first login whose acquisition fails
-    reports its reason and the next one tries again;
-  - a list holding `interactive`, first or after another step: ATTACH reaches the source once, as
-    without the option;
+  - a secret that cannot prompt: ATTACH's token step does not reach the source; the first login
+    reaches it once and sets the binding; eight first logins together reach it once; a first login
+    whose acquisition fails reports its reason and the next one tries again;
+  - a chain whose string holds `interactive`, first or after another step: ATTACH's token step
+    reaches the source once, as without the option. The predicate is given the secret's chain
+    string (`'cli;interactive'`, whose list before PR 5 is `cli` alone), not a list of stubs;
+  - (a real ATTACH, with a stub source through the callable; Q23) a lazy ATTACH with the catalog
+    enabled reaches the source once, through the collation login: with a source that fails the
+    ATTACH succeeds and the first query reports the reason; with a source that sleeps the ATTACH
+    returns within the token's budget; with `catalog false` the ATTACH reaches no source;
   - a renewal before any login is refused by name and does not reach the source; the first login
     after it acquires and sets the binding, and a renewal after that succeeds (Q16).
 - **Two catalogs on one secret,** in place of `test_token_cache_isolation`:
@@ -1012,6 +1056,8 @@ relies on each.
   answers costs one attempt's timeout, not the budget, and the next attempt succeeds; a POST is built
   and sent by a function with no retry loop around it, asserted on a counting stub of the request
   function.
+- **A fixed token in its last minute** (PR 1b): a `PROVIDER access_token` source whose token has
+  thirty seconds left returns it at once, as today, and does not wait for the deadline.
 - **A token in its last minute** (PR 2, the VM source and the mock): the mock hands back a token with
   thirty seconds left and then a fresh one, and the source returns the fresh one; handing back the
   short one until the deadline, the source is `Failed` naming the remaining life, and the login does
@@ -1078,7 +1124,8 @@ component, a lifetime or the acquisition flow (PR 1b, PR 5).
   name where today it would log new connections in as the other principal. The owner accepted both (Q9,
   Q10). It also moves the first acquisition of a `lazy_validation` ATTACH to the first login, for every
   secret that cannot prompt (§ D0b, Q11, Q13): a wrong client secret is then reported by the first
-  query. And a login beside a token with more than a minute left no longer waits for a refill in
+  query. With the catalog enabled the collation login at ATTACH has tried it once before that,
+  silently (Q23). And a login beside a token with more than a minute left no longer waits for a refill in
   flight (§ D0b).
 - **PR 1c** adds a function and rewords one error message. It is apart from PR 1b so that PR 1b's
   argument stays whole (its waiters are all the same request) and the function's contract is reviewed on
@@ -1174,7 +1221,9 @@ Each answer is recorded here and built into the section named.
 - **Q21: the budget against the metadata service's documented retry time.** One budget for every
   source, and the note in `AZURE.md` (§ D1).
 - **Q22: a token handed back inside its last minute.** Not accepted: retried inside the deadline, then
-  a failure by name (§ D4).
+  a failure by name (§ D4). The fifteenth revision applies it to the managed-identity sources alone
+  and leaves the others as today, a fixed `access_token` above all; marked derived there, for the
+  owner to confirm.
 - **Asked for with the approval: a login beside a held token.** A login beside a token with more than
   a minute left takes it at once and does not wait for the refill in flight; only a login with less
   than a minute left waits (§ D0b). The thirteenth revision had left this for the owner to weigh.
@@ -1183,11 +1232,43 @@ Each answer is recorded here and built into the section named.
 
 ### Open
 
-None.
+- **Q23: ATTACH's collation login under `lazy_validation`** (needed by PR 1b; from the design review
+  of the fourteenth revision, which found it in three revisions running). With the catalog enabled
+  ATTACH reads the database's collation through the pool whatever the validation setting says, and
+  drops a login that fails (`mssql_catalog.cpp:456, 510-518`). So "acquires nothing at ATTACH" holds
+  for ATTACH's token step and not for ATTACH: its collation login is the first pool login and makes
+  the first acquisition (§ D0b).
+  - **Keep the collation query at ATTACH** (proposed). No change to `Initialize`. The endpoint not
+    ready at boot does not fail the ATTACH, which is what Q11 asked for; the ATTACH waits out the
+    token's budget, with no interrupt, and a wrong client secret is tried once in silence before the
+    first query reports it. Q16's refusal is then met only after such a failure, or under `catalog
+    false`.
+  - **Move it to the catalog's first use.** ATTACH then reaches no token source, returns at once,
+    and Q16's refusal is the usual answer to a renewal right after a lazy ATTACH. `Initialize`
+    changes, and every reader of the collation has to ask for it; PR 1b would carry that.
 
 ## Revisions
 
-**Fourteenth (this one).** The owner approved the thirteenth on #678 on 2026-12-06 and answered Q12
+**Fifteenth (this one).** From the design review of the fourteenth revision (roborev job 2876: one
+medium, five low; the three earlier reviews it says went unanswered were not read for the thirteenth
+and fourteenth).
+- **ATTACH's collation login is the first pool login** with the catalog enabled, under
+  `lazy_validation` too: the text says so, what it costs, and asks which way it should go (Q23;
+  § D0b, § Tests, § PRs). The fourteenth said a lazy ATTACH acquires nothing, which held for its
+  token step alone;
+- **"can prompt" is read from the secret's chain string,** not from the factory's list, so PR 1b and
+  PR 5 defer the same secrets (§ D0b, § Tests);
+- **the login that started a refill judges its failure when the refill ends,** like a waiter: no
+  token with under a minute left, or an expired one, is handed back (§ D0b, `Get`'s table, § Tests).
+  The fourteenth's new rule had left that moment unsaid;
+- **Q22's rule is the managed-identity sources' alone;** a fixed `access_token` in its last minute
+  is handed out as today and no source retries without a deadline (§ D4, § Tests). Marked derived;
+- PR 1b's refusal for a changed step says "the secret changed", with examples the fixed priority
+  can produce: before PR 5 the environment cannot move the pick (§ D6);
+- `Get`'s tests are a list again, the pause's case after the failure it follows, and the stuck
+  refill at four minutes, inside the margin (§ Tests).
+
+**Fourteenth.** The owner approved the thirteenth on #678 on 2026-12-06 and answered Q12
 to Q22, each as proposed, so the text states them as decided and § Questions has none open. One
 design change, which the owner asked for:
 - **a login beside a token with more than a minute left takes it at once** and does not wait for a
