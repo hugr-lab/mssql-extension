@@ -603,6 +603,13 @@ int main() {
 	ExpectVeto("SELECT CASE WHEN flag THEN 9223372036854775808 ELSE 0 END AS c FROM t LIMIT 1");  // HUGEINT
 	ExpectVeto("SELECT CASE WHEN flag THEN 1.5 ELSE 0 END AS c FROM t LIMIT 1");				  // a decimal
 	ExpectVeto("SELECT CASE WHEN flag THEN NULL END AS c FROM t LIMIT 1");						  // no type at all
+	// COALESCE the same, through its NULL-consuming path (review of #761): DuckDB's rewriter folds a constants-only
+	// COALESCE before the writer, the parser here does not.
+	ExpectSql("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1", "SELECT TOP (1) COALESCE(NULL, @p0) AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1", "@p0 int");
+	ExpectParams("SELECT coalesce(1, 3000000000) AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
+	ExpectVeto("SELECT coalesce(NULL, NULL) AS c FROM t LIMIT 1");
+	ExpectVeto("SELECT coalesce(1, 1.5) AS c FROM t LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");							   // an int is not a condition
 	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE amount END FROM t LIMIT 1");  // int and decimal
 	ExpectVeto("SELECT coalesce(name, code) FROM t LIMIT 1");					   // two collations

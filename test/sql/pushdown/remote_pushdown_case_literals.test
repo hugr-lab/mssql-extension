@@ -121,11 +121,21 @@ SELECT g, sum(CASE WHEN k > 3 THEN 1 ELSE 0 END) AS s FROM rcl_on.dbo.rcl_t GROU
 statement ok
 RESET mssql_scan_parameterize_filters;
 
-# In a condition, in arithmetic: DuckDB's values.
+# In a condition, in arithmetic: pushed, DuckDB's values.
+query II
+EXPLAIN SELECT id FROM rcl_on.dbo.rcl_t WHERE CASE WHEN k > 3 THEN 1 ELSE 0 END = 1 ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*SELECT TOP \(10\) .*WHERE \(CASE WHEN .* END = @p[0-9]+\).*
+
 query T
 SELECT list(id ORDER BY id) FROM (SELECT id FROM rcl_on.dbo.rcl_t WHERE CASE WHEN k > 3 THEN 1 ELSE 0 END = 1 ORDER BY id LIMIT 10);
 ----
 [1, 4, 5]
+
+query II
+EXPLAIN SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END * 2 AS d, g + CASE WHEN k > 3 THEN 10 ELSE 0 END AS e FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*SELECT TOP \(10\) .*END \* @p[0-9]+\) AS \[d\].*
 
 query III
 SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END * 2 AS d, g + CASE WHEN k > 3 THEN 10 ELSE 0 END AS e FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
