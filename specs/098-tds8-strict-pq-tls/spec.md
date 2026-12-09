@@ -661,7 +661,8 @@ are answered, each below.
     **Answered (same review): yes**, send `HostNameInCertificate` as the SNI when it is set, as go-mssqldb
     does, in a small PR of its own (it changes TDS 7.4 connections too). *Built: PR 9* (`TlsImpl::WrapSocket`: the
     option's name when set and not an IP literal, else the caller's; it wins over the Azure AD path's own
-    SNI and applies to every hop, as the option does for verification).
+    SNI and applies to every hop, as the option does for verification). A wildcard pattern or a bracketed
+    address in the option is not a server name either and is not sent (review of #754).
 11. D8: the Azure AD token requests stay outside `TlsKeyExchange=pq` (built; § D8 says what that leaves
     exposed). Confirm, or apply `pq` there once Microsoft's endpoint has a post-quantum group (review of
     #726)?
@@ -719,3 +720,9 @@ Read 2026-12-09; what each is used for here.
    runtime among other places. `mssql_pool_stats`' TLS columns are this extension's runtime answer for its
    own connections. The post names network-level tools (Defender for Endpoint, Azure Network Watcher) and
    says nothing of key exchange groups, SQL Server or a client-side report.
+3. Alfred Menezes, University of Waterloo, "A Gentle Introduction to Lattice-Based Cryptography", lecture
+   notes, version 3.7, 7 December 2026. <https://cryptography101.ca/latticecrypto>
+   Background on what the spec's "ML-KEM" is: Kyber (ML-KEM) and FrodoKEM, Dilithium (ML-DSA) and Falcon
+   (FN-DSA), built up from lattices, SIS, LWE and Module-SIS / Module-LWE, with the hardness of the
+   underlying problems. Read for its title page, abstract and contents only. Nothing in the design rests
+   on it: the extension chooses no algorithm of its own, it offers and checks the groups OpenSSL has.

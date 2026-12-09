@@ -177,7 +177,7 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
 | `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): only these are offered, and the connection is made only on one of them. It is for a network device that drops a large TLS hello; unlike `pq` it does not require TLS 1.3. Refused with `Encrypt=false`. |
 | `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
-| `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. When set, it is also the name sent to the server in the TLS handshake (SNI), so a proxy that routes by server name sees the server's name and not `localhost` or an address; an IP address given here is not sent as a name. |
+| `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. When set, it is also the name sent to the server in the TLS handshake (SNI), so a proxy that routes by server name sees the server's name and not `localhost` or an address; an IP address or a wildcard pattern (`*.example.com`) given here is not sent as a name: the address you connect to is, as before. |
 
 ```sql
 -- Production: encrypted and verified (both are the defaults)
@@ -328,6 +328,12 @@ connection in it.
    Windows, the updates that carry it, and how it is configured.
 2. Microsoft Security Blog, [Building your cryptographic inventory: A customer strategy for cryptographic
    posture management](https://www.microsoft.com/en-us/security/blog/2026/04/16/building-your-cryptographic-inventory-a-customer-strategy-for-cryptographic-posture-management/) (16 April 2026): what to inventory and from where, before migrating.
+3. Alfred Menezes (University of Waterloo), [A Gentle Introduction to Lattice-Based
+   Cryptography](https://cryptography101.ca/latticecrypto) (lecture notes, version 3.7, 7 December 2026): what ML-KEM is and why it is
+   believed hard to break. ML-KEM (Kyber) is the post-quantum half of `X25519MLKEM768`; the notes build up
+   to it from lattices, the SIS and LWE problems and their module forms, and also cover ML-DSA
+   (Dilithium), FN-DSA (Falcon) and FrodoKEM. Written for senior undergraduates; background reading,
+   nothing in it is needed to use the options above.
 
 #### Pinning the server's certificate
 
