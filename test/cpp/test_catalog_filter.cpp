@@ -558,6 +558,34 @@ static void TestSQLLikeAcceptsWhatTheRegexAccepts() {
 	std::cout << "    PASSED" << std::endl;
 }
 
+//===----------------------------------------------------------------------===//
+// Test: CollationFoldsAsciiCase -- the server pre-filter only where LIKE folds ASCII case (issue #696)
+//===----------------------------------------------------------------------===//
+static void TestCollationFoldsAsciiCase() {
+	std::cout << "  TestCollationFoldsAsciiCase..." << std::endl;
+	// Case-insensitive Latin1 collations: the pre-filter is sent.
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_CP1_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_CI_AS_SC_UTF8"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_CI_AI"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_Pref_CP1_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("sql_latin1_general_cp1_ci_as"));
+	// Case-sensitive and binary ones compare case: no pre-filter.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_CS_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_CP1_CS_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_BIN"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_BIN2_UTF8"));
+	// Other languages' case-insensitive collations are not taken on trust (Turkish i / I, digraphs).
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Turkish_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Danish_Norwegian_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Japanese_CI_AS"));
+	// An unknown collation (the probe failed): no pre-filter.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase(""));
+	// "CI" as a part of another word is not the case flag.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_CIX_CS_AS"));
+	std::cout << "    PASSED" << std::endl;
+}
+
 int main() {
 	std::cout << "Running MSSQLCatalogFilter unit tests..." << std::endl;
 
@@ -578,6 +606,7 @@ int main() {
 	TestSQLLikeInjectionSafety();
 	TestSQLLikeNeverNarrower();
 	TestSQLLikeAcceptsWhatTheRegexAccepts();
+	TestCollationFoldsAsciiCase();
 
 	std::cout << "All MSSQLCatalogFilter tests PASSED!" << std::endl;
 	return 0;

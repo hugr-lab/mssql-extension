@@ -1,0 +1,114 @@
+# name: test/sql/catalog/catalog_filter_case_sensitive.test
+# description: schema_filter / table_filter stay case-insensitive on a case-sensitive or binary database (issue #696)
+# group: [catalog]
+# issue: 696
+# The filters are case-insensitive regexes, applied on the client. The same filter was also sent to the server
+# as a LIKE / IN that narrows the metadata queries, and that compares under the database's collation: on a
+# case-sensitive or binary database `schema_filter '^DBO$'` became `s.name LIKE 'DBO'`, the server returned no
+# `dbo`, and the schema and its tables were hidden. The pre-filter is now sent only where the collation folds
+# ASCII case (MSSQLCatalogFilter::CollationFoldsAsciiCase).
+# Environment variables required:
+#   MSSQL_TEST_DSN, MSSQL_TEST_HOST, MSSQL_TEST_PORT, MSSQL_TEST_USER, MSSQL_TEST_PASS
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+require-env MSSQL_TEST_HOST
+
+require-env MSSQL_TEST_PORT
+
+require-env MSSQL_TEST_USER
+
+require-env MSSQL_TEST_PASS
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS cf_master (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_master', 'IF DB_ID(''CatalogFilterBin2'') IS NOT NULL BEGIN ALTER DATABASE CatalogFilterBin2 SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterBin2; END');
+
+statement ok
+SELECT mssql_exec('cf_master', 'CREATE DATABASE CatalogFilterBin2 COLLATE Latin1_General_100_BIN2');
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_setup (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_setup', 'CREATE TABLE dbo.Orders (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.orders_archive (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Customers (id int NOT NULL PRIMARY KEY)');
+
+statement ok
+DETACH cf_setup;
+
+# -----------------------------------------------------------------------------
+# A schema filter whose case differs from the name's: dbo is listed.
+# -----------------------------------------------------------------------------
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_schema (TYPE mssql, schema_filter '^DBO$');
+
+query T
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'cf_schema' ORDER BY schema_name;
+----
+dbo
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_schema' ORDER BY table_name;
+----
+Customers
+Orders
+orders_archive
+
+statement ok
+DETACH cf_schema;
+
+# -----------------------------------------------------------------------------
+# A table filter of another case (a LIKE prefix, an IN list): every matching name, whatever its case.
+# -----------------------------------------------------------------------------
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_prefix (TYPE mssql, table_filter '^ORDERS');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_prefix' ORDER BY table_name;
+----
+Orders
+orders_archive
+
+statement ok
+DETACH cf_prefix;
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_in (TYPE mssql, table_filter '^(customers|ORDERS)$');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_in' ORDER BY table_name;
+----
+Customers
+Orders
+
+# Read through the filter: the table found by its own name.
+query I
+SELECT count(*) FROM cf_in.dbo.Orders;
+----
+0
+
+statement ok
+DETACH cf_in;
+
+# The preload path lists through the same pre-filter.
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_preload (TYPE mssql, schema_filter '^DBO$', table_filter '^orders', preload true);
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_preload' ORDER BY table_name;
+----
+Orders
+orders_archive
+
+statement ok
+DETACH cf_preload;
+
+statement ok
+SELECT mssql_exec('cf_master', 'ALTER DATABASE CatalogFilterBin2 SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterBin2');
+
+statement ok
+DETACH cf_master;

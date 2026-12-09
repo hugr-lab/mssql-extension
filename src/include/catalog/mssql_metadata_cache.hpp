@@ -412,6 +412,10 @@ private:
 
 	// Load schemas from sys.schemas
 	void LoadSchemas(optional_ptr<ClientContext> context, tds::TdsConnection &connection);
+	//! Issue #696: the catalog filter's `pattern` as a LIKE / IN on `column` for the server to narrow a listing
+	//! with, or empty: when the pattern does not convert, or the database's collation is not known to fold ASCII
+	//! case (MSSQLCatalogFilter::CollationFoldsAsciiCase). mutex_ held (database_collation_).
+	string NamePrefilterLocked(const string &pattern, const char *column) const;
 
 	// Execute metadata query with configured timeout (metadata_timeout_ms_)
 	using MetadataRowCallback = std::function<void(const vector<string> &values)>;

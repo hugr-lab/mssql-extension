@@ -421,6 +421,19 @@ static string AlternativesToLike(const RegexAlternation &alternation, const stri
 // Regex → SQL Conversion (public API)
 //===----------------------------------------------------------------------===//
 
+bool MSSQLCatalogFilter::CollationFoldsAsciiCase(const string &collation) {
+	const string upper = StringUtil::Upper(collation);
+	if (!StringUtil::StartsWith(upper, "LATIN1_GENERAL_") && !StringUtil::StartsWith(upper, "SQL_LATIN1_GENERAL_")) {
+		return false;
+	}
+	for (const auto &part : StringUtil::Split(upper, '_')) {
+		if (part == "CI") {
+			return true;
+		}
+	}
+	return false;
+}
+
 string MSSQLCatalogFilter::TryRegexToSQLLike(const string &pattern, const string &column_expr) {
 	if (pattern.empty()) {
 		return "";

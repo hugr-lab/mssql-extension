@@ -352,7 +352,9 @@ Filters can be specified in multiple places (ATTACH options override secret/conn
 
 ### SQL Server-Side Optimization
 
-When possible, regex patterns are converted to SQL Server `LIKE` clauses via `TryRegexToSQLLike()` to filter at the SQL Server level rather than client-side. Simple patterns like `^dbo$` become `s.name = N'dbo'`, and `^(dbo|sales)$` becomes `s.name IN (N'dbo', N'sales')`.
+When possible, regex patterns are converted to SQL Server `LIKE` clauses via `TryRegexToSQLLike()` to filter at the SQL Server level rather than client-side. Simple patterns like `^dbo$` become `s.name LIKE 'dbo'`, and `^(dbo|sales)$` becomes `s.name IN ('dbo', 'sales')`. A pattern with a non-ASCII character is not converted (the literal is not an N-string, so the server would read it in the database's code page; #697, the non-ASCII half of issue #677).
+
+The predicate compares under the database's collation, and the regex the client applies after it is case-insensitive, so it is sent only where the collation folds ASCII case: a case-insensitive `Latin1_General` / `SQL_Latin1_General` collation (`MSSQLCatalogFilter::CollationFoldsAsciiCase`, issue #696 and the case half of #677). On a case-sensitive or binary database, another language's collation, or one whose collation is unknown, the server lists the whole catalog and the regex alone filters it: slower, but no name the regex matches is hidden. A pre-filter wider than the regex is harmless; a narrower one loses names.
 
 ### Integration Points
 
