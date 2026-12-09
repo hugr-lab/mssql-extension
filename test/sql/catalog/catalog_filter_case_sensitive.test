@@ -110,5 +110,69 @@ DETACH cf_preload;
 statement ok
 SELECT mssql_exec('cf_master', 'ALTER DATABASE CatalogFilterBin2 SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterBin2');
 
+# -----------------------------------------------------------------------------
+# Other languages' collations, as tools/collations/ascii_case_probe.sql measured them. Turkish pairs no i with I:
+# `LIKE 'ITEMS'` does not find `items` under it (i / I), so no pre-filter is sent and the regex finds it. Cyrillic_General
+# folds ASCII case: the pre-filter is sent, and finds it.
+# -----------------------------------------------------------------------------
+statement ok
+SELECT mssql_exec('cf_master', 'IF DB_ID(''CatalogFilterTurkish'') IS NOT NULL BEGIN ALTER DATABASE CatalogFilterTurkish SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterTurkish; END; IF DB_ID(''CatalogFilterCyrillic'') IS NOT NULL BEGIN ALTER DATABASE CatalogFilterCyrillic SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterCyrillic; END');
+
+statement ok
+SELECT mssql_exec('cf_master', 'CREATE DATABASE CatalogFilterTurkish COLLATE Turkish_CI_AS; CREATE DATABASE CatalogFilterCyrillic COLLATE Cyrillic_General_CI_AS');
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_tr_setup (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_tr_setup', 'CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Other (id int NOT NULL PRIMARY KEY);');
+
+statement ok
+DETACH cf_tr_setup;
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_tr (TYPE mssql, table_filter '^ITEMS$');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_tr' ORDER BY table_name;
+----
+items
+
+statement ok
+DETACH cf_tr;
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_cy_setup (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_cy_setup', 'CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Other (id int NOT NULL PRIMARY KEY);');
+
+statement ok
+DETACH cf_cy_setup;
+
+# A cached plan with the same LIKE from an earlier run would satisfy the check below: freed first.
+statement ok
+SELECT mssql_exec('cf_master', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%o.name LIKE ''''ITEMS''''%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_cy (TYPE mssql, table_filter '^ITEMS$');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_cy' ORDER BY table_name;
+----
+items
+
+# The pre-filter was sent there: the metadata query's text carries the LIKE.
+query I
+SELECT count(*) >= 1 FROM mssql_scan('cf_cy', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%o.name LIKE ''''ITEMS''''%'' AND t.text NOT LIKE N''%dm_exec%''');
+----
+true
+
+statement ok
+DETACH cf_cy;
+
+statement ok
+SELECT mssql_exec('cf_master', 'ALTER DATABASE CatalogFilterTurkish SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterTurkish; ALTER DATABASE CatalogFilterCyrillic SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterCyrillic');
+
 statement ok
 DETACH cf_master;
