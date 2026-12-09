@@ -1321,6 +1321,13 @@ void TestServerNameIndication(const ServerIdentity &identity) {
 		  "the caller's name is sent when the option is not set");
 	Check(sent("", "10.1.2.3") == "127.0.0.1" && sent("", "::1") == "127.0.0.1",
 		  "an IP literal in HostNameInCertificate is no server name: the host dialled is sent");
+	Check(sent("", "[::1]") == "127.0.0.1", "nor is a bracketed address (" + sent("", "[::1]") + ")");
+	// A pattern is a value the option takes for verification and names no server: a gateway that routes by
+	// SNI must go on getting the name dialled (review of #754).
+	Check(sent("", "*.database.windows.net") == "127.0.0.1" &&
+			  sent("myserver.privatelink.example.net", "*.database.windows.net") == "myserver.privatelink.example.net",
+		  "a wildcard in HostNameInCertificate is not sent as the SNI: the caller's name is (" +
+			  sent("myserver.privatelink.example.net", "*.database.windows.net") + ")");
 }
 
 //! Spec 098 D3: ServerCertificate. The server's certificate must be the one in the file, byte for byte, and

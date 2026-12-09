@@ -640,6 +640,19 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 	return true;
 }
 
+// Whether HostNameInCertificate's value can be sent as the SNI: a DNS host name (RFC 6066), which an IP
+// literal is not, and a pattern is not either. `*.database.windows.net` is a value the option takes --
+// OpenSSL matches it against the certificate's SAN as written -- and as an SNI it would name no server:
+// a gateway that finds the target by SNI (Azure SQL behind a private endpoint, under Encrypt=Strict all it
+// has) was sent the name dialled until now and must go on getting it (review of #754). Brackets and colons
+// keep out an address written "[::1]", which a2i_IPADDRESS does not take.
+static bool IsServerName(const std::string &name) {
+	if (name.empty() || name.find_first_of("*[]:") != std::string::npos) {
+		return false;
+	}
+	return !IsIpLiteral(name);
+}
+
 bool TlsImpl::WrapSocket(int socket_fd, const std::string &hostname) {
 	MSSQL_TLS_DEBUG_LOG(1, "WrapSocket: fd=%d, hostname=%s", socket_fd, hostname.empty() ? "(none)" : hostname.c_str());
 
@@ -654,10 +667,12 @@ bool TlsImpl::WrapSocket(int socket_fd, const std::string &hostname) {
 	// The name sent as SNI (Server Name Indication). HostNameInCertificate when it is set, as go-mssqldb
 	// does (spec 098, open question 10): through a tunnel or to an IP literal the host dialled is `localhost`
 	// or an address, which a proxy that routes by SNI cannot use, and the name the user gave for the
-	// certificate is the server's. Not when it is an IP literal: that is no server name (RFC 6066), and the
-	// host dialled is sent as before. Otherwise the caller's name: the host dialled, or the routed host
-	// after a hop, or the Azure AD path's own.
-	const bool name_from_option = !ctx_->expected_host.empty() && !IsIpLiteral(ctx_->expected_host);
+	// certificate is the server's. Only when it IS a host name (IsServerName): not an IP literal and not a
+	// pattern -- then the caller's name is sent as before: the host dialled, or the routed host after a
+	// hop, or the Azure AD path's own.
+	// Chosen HERE, before the verification block below overwrites expected_host with the name it settles
+	// on: after that line the option's own value is gone.
+	const bool name_from_option = IsServerName(ctx_->expected_host);
 	const std::string &server_name = name_from_option ? ctx_->expected_host : hostname;
 	if (!server_name.empty()) {
 		if (SSL_set_tlsext_host_name(ctx_->ssl, server_name.c_str()) != 1) {
