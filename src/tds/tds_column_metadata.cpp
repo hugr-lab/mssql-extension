@@ -1,4 +1,5 @@
 #include "tds/tds_column_metadata.hpp"
+#include <cctype>
 #include <cstdio>
 #include <stdexcept>
 #include "tds/encoding/utf16.hpp"
@@ -98,6 +99,38 @@ std::string ColumnMetadata::GetTypeName() const {
 	char buf[16];
 	std::snprintf(buf, sizeof(buf), "UNKNOWN(0x%02X)", static_cast<unsigned>(type_id));
 	return buf;
+}
+
+std::string ColumnMetadata::GetSqlTypeName() const {
+	auto lower = [](std::string s) {
+		for (auto &c : s) {
+			c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+		}
+		return s;
+	};
+	switch (type_id) {
+	case TDS_TYPE_INTN:
+		return max_length == 1 ? "tinyint" : max_length == 2 ? "smallint" : max_length == 4 ? "int" : "bigint";
+	case TDS_TYPE_FLOATN:
+		return max_length == 4 ? "real" : "float";
+	case TDS_TYPE_MONEYN:
+		return max_length == 4 ? "smallmoney" : "money";
+	case TDS_TYPE_DATETIMEN:
+		return max_length == 4 ? "smalldatetime" : "datetime";
+	case TDS_TYPE_BITN:
+		return "bit";
+	case TDS_TYPE_TIME:
+	case TDS_TYPE_DATETIME2:
+	case TDS_TYPE_DATETIMEOFFSET:
+		return lower(GetTypeName()) + "(" + std::to_string(scale) + ")";
+	case TDS_TYPE_DECIMAL:
+	case TDS_TYPE_NUMERIC:
+		return lower(GetTypeName()) + "(" + std::to_string(precision) + ", " + std::to_string(scale) + ")";
+	case TDS_TYPE_UDT:
+		return udt_type_name.empty() ? "a CLR type" : udt_type_name;
+	default:
+		return lower(GetTypeName());
+	}
 }
 
 bool ColumnMetadata::IsVariableLength() const {
