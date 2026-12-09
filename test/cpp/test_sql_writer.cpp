@@ -480,11 +480,13 @@ int main() {
 			  "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[amount] IS NULL THEN 1 ELSE 0 END, "
 			  "[t].[amount] ASC");
 	ExpectSql("SELECT id FROM t ORDER BY amount DESC", "SELECT [id] FROM [dbo].[t] ORDER BY [t].[amount] DESC");
-	ExpectVeto("SELECT id FROM t ORDER BY amount");	 // placement differs, no LIMIT to justify the CASE key
+	// The placement differs: the CASE key places it, with no LIMIT too (the ORDER BY rule).
+	ExpectSql("SELECT id FROM t ORDER BY amount",
+			  "SELECT [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[amount] IS NULL THEN 1 ELSE 0 END, [t].[amount] ASC");
 	ExpectSql("SELECT id FROM t ORDER BY code LIMIT 3",
 			  "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[code] IS NULL THEN 1 ELSE 0 END, "
 			  "CAST([t].[code] AS "
-			  "varbinary(20)) ASC");
+			  "varbinary(20)) ASC, DATALENGTH([t].[code]) ASC");
 	ExpectVeto("SELECT id FROM t ORDER BY name LIMIT 3");  // nvarchar never orders like DuckDB
 	ExpectVeto("SELECT id FROM t ORDER BY ts LIMIT 3");	   // datetime2(7) is off the allow-list
 	ExpectSql("SELECT id AS x, name FROM t ORDER BY x DESC LIMIT 3",
@@ -765,7 +767,7 @@ int main() {
 		false);
 	ExpectSql("SELECT id, rank() OVER (ORDER BY code) AS r FROM t",
 			  "SELECT [id], RANK() OVER (ORDER BY CASE WHEN [code] IS NULL THEN 1 ELSE 0 END, CAST([code] AS "
-			  "varbinary(20)) ASC) AS [r] FROM [dbo].[t]",
+			  "varbinary(20)) ASC, DATALENGTH([code]) ASC) AS [r] FROM [dbo].[t]",
 			  false);  // bytes, NULL placement
 	ExpectSql("SELECT day, max(amount) AS m, rank() OVER (ORDER BY max(amount) DESC) AS r FROM t GROUP BY day",
 			  "SELECT [day], MAX([amount]) AS [m], RANK() OVER (ORDER BY MAX([amount]) DESC) AS [r] FROM [dbo].[t] "
@@ -846,7 +848,8 @@ int main() {
 	ExpectSql(
 		"SELECT string_agg(name, ',' ORDER BY code) FILTER (WHERE id > 1) AS a FROM t",
 		"SELECT STRING_AGG(CASE WHEN ([id] > 1) THEN CAST([name] AS nvarchar(max)) END, N',') WITHIN GROUP (ORDER BY "
-		"CASE WHEN [code] IS NULL THEN 1 ELSE 0 END, CAST([code] AS varbinary(20)) ASC) AS [a] FROM [dbo].[t]",
+		"CASE WHEN [code] IS NULL THEN 1 ELSE 0 END, CAST([code] AS varbinary(20)) ASC, DATALENGTH([code]) ASC) AS [a] "
+		"FROM [dbo].[t]",
 		false);
 	ExpectSql("SELECT string_agg(name ORDER BY day) AS a FROM t",
 			  "SELECT STRING_AGG(CAST([name] AS nvarchar(max)), N',') WITHIN GROUP (ORDER BY CASE WHEN [day] IS NULL "
@@ -893,7 +896,10 @@ int main() {
 			  "SELECT TOP (3) [id], SUM([amount]) AS [s] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN "
 			  "SUM([amount]) IS NULL THEN 1 ELSE 0 END, SUM([amount]) ASC");
 	ExpectVeto("SELECT id, avg(amount) AS a FROM t GROUP BY id ORDER BY a LIMIT 3");  // approximate
-	ExpectVeto("SELECT id, sum(amount) AS s FROM t GROUP BY id ORDER BY s");		  // placement, no LIMIT
+	// The placement with no LIMIT too (the ORDER BY rule).
+	ExpectSql("SELECT id, sum(amount) AS s FROM t GROUP BY id ORDER BY s",
+			  "SELECT [id], SUM([amount]) AS [s] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN SUM([amount]) IS NULL "
+			  "THEN 1 ELSE 0 END, SUM([amount]) ASC");
 	ExpectVeto("SELECT id FROM t GROUP BY id ORDER BY name LIMIT 1");
 
 	// DISTINCT: comparable result columns; an ORDER BY key must be one of them.
@@ -943,7 +949,10 @@ int main() {
 	ExpectSql("SELECT u.id FROM t LEFT JOIN u ON t.id = u.t_id ORDER BY u.id LIMIT 3",
 			  "SELECT TOP (3) [r2].[id] AS [id] FROM [dbo].[t] AS [r1] LEFT JOIN [dbo].[u] AS [r2] ON ([r1].[id] = "
 			  "[r2].[t_id]) ORDER BY CASE WHEN [r2].[id] IS NULL THEN 1 ELSE 0 END, [r2].[id] ASC");
-	ExpectVeto("SELECT u.id FROM t LEFT JOIN u ON t.id = u.t_id ORDER BY u.id");
+	// With no LIMIT too (the ORDER BY rule): the CASE key places the NULLs.
+	ExpectSql("SELECT u.id FROM t LEFT JOIN u ON t.id = u.t_id ORDER BY u.id",
+			  "SELECT [r2].[id] AS [id] FROM [dbo].[t] AS [r1] LEFT JOIN [dbo].[u] AS [r2] ON ([r1].[id] = "
+			  "[r2].[t_id]) ORDER BY CASE WHEN [r2].[id] IS NULL THEN 1 ELSE 0 END, [r2].[id] ASC");
 	ExpectSql(
 		"SELECT t.id FROM t JOIN u ON t.id = u.t_id ORDER BY t.id",
 		"SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] INNER JOIN [dbo].[u] AS [r2] ON ([r1].[id] = [r2].[t_id]) "
@@ -1088,7 +1097,9 @@ int main() {
 		}
 	}
 	ExpectVeto("SELECT sum(s.total) FROM (SELECT id, sum(id) AS total FROM t GROUP BY id) s");	// HUGEINT here
-	ExpectVeto("SELECT s.id FROM (SELECT id FROM t ORDER BY id) s");  // ORDER BY without TOP: 1033
+	// ORDER BY without TOP in a derived table: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
+	ExpectSql("SELECT s.id FROM (SELECT id FROM t ORDER BY id) s",
+			  "SELECT [r1].[id] AS [id] FROM (SELECT [id] FROM [dbo].[t] ORDER BY [t].[id] ASC OFFSET 0 ROWS) AS [r1]");
 	ExpectVeto("SELECT s.a FROM (SELECT id FROM t) s(a)");			  // column aliases: not yet
 	// A column read through a CAST cannot be keyed from outside; read bare it can.
 	ExpectSql(
@@ -1176,7 +1187,11 @@ int main() {
 	// (review of #399: only the upper bound was checked).
 	ExpectVeto("SELECT -3000000000 FROM t LIMIT 1");
 	ExpectVeto("SELECT 3000000000 FROM t LIMIT 1");									// two columns
-	ExpectVeto("SELECT id FROM t WHERE id IN (SELECT t_id FROM u ORDER BY t_id)");	// 1033
+	// An ORDER BY with no LIMIT in a subquery: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
+	ExpectSql("SELECT id FROM t WHERE id IN (SELECT t_id FROM u ORDER BY t_id)",
+			  "SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] WHERE ([r1].[id] IN (SELECT [r2].[t_id] AS [t_id] FROM "
+			  "[dbo].[u] AS [r2] ORDER BY CASE WHEN [r2].[t_id] IS NULL THEN 1 ELSE 0 END, [r2].[t_id] ASC OFFSET 0 "
+			  "ROWS))");
 	ExpectVeto("SELECT id FROM t WHERE id > ANY (SELECT t_id FROM u)");				// not = ANY
 	ExpectVeto("SELECT id FROM t WHERE 0 < (SELECT max(u.t_id + t.id) FROM u)");	// an outer aggregate
 	ExpectVeto("SELECT sum((SELECT max(t_id) FROM u)) FROM t");						// 130 there
@@ -1235,7 +1250,11 @@ int main() {
 			  "SELECT COUNT_BIG(*) AS [count_star()] FROM (SELECT * FROM (SELECT TOP (1) [r1].[id] AS [id] FROM "
 			  "[dbo].[t] AS [r1] ORDER BY [r1].[id] ASC) AS [q1] UNION ALL SELECT [r1].[t_id] AS [t_id] FROM [dbo].[u] "
 			  "AS [r1]) AS [r1]");
-	ExpectVeto("SELECT count(*) FROM (SELECT id FROM t UNION ALL (SELECT t_id FROM u ORDER BY t_id)) s");  // 1033
+	// A member ordered with no LIMIT: in a derived table of its own, `… OFFSET 0 ROWS` (the ORDER BY rule).
+	ExpectSql("SELECT count(*) FROM (SELECT id FROM t UNION ALL (SELECT t_id FROM u ORDER BY t_id)) s",
+			  "SELECT COUNT_BIG(*) AS [count_star()] FROM (SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] UNION ALL "
+			  "SELECT * FROM (SELECT [r1].[t_id] AS [t_id] FROM [dbo].[u] AS [r1] ORDER BY CASE WHEN [r1].[t_id] IS "
+			  "NULL THEN 1 ELSE 0 END, [r1].[t_id] ASC OFFSET 0 ROWS) AS [q2]) AS [r1]");
 	ExpectVeto("SELECT s.id FROM (SELECT id FROM t UNION SELECT t_id FROM u ORDER BY id + 1 LIMIT 2) s");
 	ExpectGain("SELECT * FROM (SELECT id FROM t UNION ALL SELECT t_id FROM u) s", false);
 	ExpectGain("SELECT * FROM (SELECT id FROM t UNION SELECT t_id FROM u) s", true);
