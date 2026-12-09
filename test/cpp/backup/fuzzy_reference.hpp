@@ -164,6 +164,38 @@ inline std::string ShowingDiffers(const std::unordered_map<uint64_t, UnitShowing
 	return std::string();
 }
 
+//! A transaction's row operations and whether it changed a page after CheckpointLSN, as the summary said until the
+//! review of #748: a row change after it, or extents set after it on a page where the same transaction changed rows
+//! before. The summary counts the same row operations and says after_checkpoint wherever this does: its rule (any
+//! row change of the transaction before such a set) is wider, never narrower.
+struct TransactionFacts {
+	uint32_t row_operations = 0;
+	bool after_checkpoint = false;
+};
+
+inline std::map<uint64_t, TransactionFacts> TransactionsOf(const std::vector<LogRecord> &records,
+														   const FuzzySummary &summary) {
+	std::map<uint64_t, TransactionFacts> out;
+	std::set<std::tuple<uint64_t, uint64_t, uint64_t>> changed;	 // unit, page, transaction
+	for (const auto &r : records) {
+		if ((!summary.last.IsZero() && summary.last <= r.lsn) || r.transaction == 0) {
+			continue;
+		}
+		const uint64_t page = (static_cast<uint64_t>(r.file) << 32) | r.page;
+		const auto key = std::make_tuple(r.allocation_unit, page, r.transaction);
+		if (IsTailRowChange(r)) {
+			auto &t = out[r.transaction];
+			t.row_operations++;
+			t.after_checkpoint = t.after_checkpoint || Newer(r.lsn, summary.checkpoint);
+			changed.insert(key);
+		} else if (IsTailIamSet(r) && changed.count(key)) {
+			auto &t = out[r.transaction];
+			t.after_checkpoint = t.after_checkpoint || Newer(r.lsn, summary.checkpoint);
+		}
+	}
+	return out;
+}
+
 }  // namespace fuzzy_reference
 }  // namespace backup
 }  // namespace mssql

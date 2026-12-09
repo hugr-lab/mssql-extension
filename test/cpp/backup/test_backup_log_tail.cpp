@@ -694,8 +694,22 @@ int main() {
 		}
 		Check(same, "ShowingOf over the records as the changes made whole say, every copy" +
 						(why.empty() ? std::string() : ": " + why));
-		Check(summary.ChangedPages(au) == 2 && summary.units.at(au).iam_pages.size() == 3,
-			  "the summary: the pages the unit's changes touch counted (424, 602), its IAM pages kept (431's set too)");
+		const auto page = [](uint32_t p) { return uint64_t(1) << 32 | p; };
+		Check(summary.ChangedPages(au) == 2 && summary.units.at(au).iam_pages.size() == 2 &&
+				  summary.IsIamPage(au, page(424)) && summary.IsIamPage(au, page(602)) &&
+				  summary.IsIamPage(au, page(431)),
+			  "the summary: the pages the unit's changes touch counted (424, 602), its IAM pages kept (431's set "
+			  "apart, review of #748)");
+		// An allocation alone names no unit (review of #748: its records were read for a status that learns nothing),
+		// and the estimate is bounded by the unit's row changes.
+		const std::vector<LogRecord> allocation = {record(2, log_op::BEGIN_XACT, 0, 0),
+												   record(3, log_op::SET_BITS, 431, 1),
+												   record(4, log_op::COMMIT_XACT, 0, 0)};
+		const FuzzySummary allocated = SummarizeLogRecords(allocation, first, last, checkpoint);
+		Check(allocated.units.empty() && allocated.IsIamPage(au, page(431)) && allocated.ChangedPages(au) == 0,
+			  "an allocation alone: no unit, its IAM page kept apart");
+		Check(summary.units.at(au).row_changes == 2 && summary.ChangedPages(au) <= summary.units.at(au).row_changes,
+			  "a unit's row changes counted, the estimate never past them");
 	}
 	std::cout << "each log block follows the one before it, across the streams (review of #591)" << std::endl;
 	{

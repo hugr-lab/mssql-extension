@@ -191,8 +191,24 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 	const uint64_t budget = OpenedBackup::ShowingPageBudget(context);
 	ReservedBytes memory(BufferManager::GetBufferManager(context), name + "'s fuzzy status");
 	const auto hold = OpenedBackup::ShowingHold(context, memory);
-	const TableFuzziness fuzzy = memo ? memo->Of(tail, units, pages, records, budget, hold)
-									  : FuzzinessOf(tail, units, pages, records, budget, hold);
+	TableFuzziness fuzzy;
+	try {
+		fuzzy = memo ? memo->Of(tail, units, pages, records, budget, hold)
+					 : FuzzinessOf(tail, units, pages, records, budget, hold);
+	} catch (FormatError &e) {
+		// The status reads the tail again (its units' records through the map): a remote file changed or cut short
+		// since the first read fails here, and is the tail's failure, worded as CheckStatementFuzzy words it (review
+		// of #748: it left with no function's name and failed a read under 'warn').
+		if (mode == FuzzyMode::Error) {
+			throw InvalidInputException(
+				"%s: %s: the backup's log tail is not read, so whether the table is consistent is unknown "
+				"(fuzzy := 'error'): %s",
+				function, name, e.what());
+		}
+		DUCKDB_LOG_WARNING(context, "%s: %s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
+						   name, e.what());
+		return TableFuzziness();
+	}
 	if (fuzzy.Consistent()) {
 		return fuzzy;
 	}

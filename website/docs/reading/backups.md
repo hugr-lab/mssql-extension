@@ -112,7 +112,7 @@ Each of these is refused by name, before any value is returned:
 | `backup_size`, `compressed_size` | `BIGINT` | `BackupSize` / `CompressedBackupSize`; equal for an uncompressed backup; `compressed_size` NULL when the backup does not record it |
 | `page_count` | `BIGINT` | NULL for now |
 | `log_tail_bytes` | `BIGINT` | the bytes of log the backup carries |
-| `consistent`, `open_transactions`, `committed_after_checkpoint`, `rolled_back_after_checkpoint` | `BOOLEAN`, `INTEGER`, `INTEGER`, `INTEGER` | from the backup's log tail (see [A backup taken under writes](#a-backup-taken-under-writes)): no transaction open at the backup's end and none committed or rolled back after its checkpoint; the transactions open, and those committed / rolled back with a row change after the checkpoint (a rolled-back one makes `consistent` false: whether a page copy holds what it undid is the tables' `fuzzy_status`). NULL for a log backup, and with a WARNING when the tail cannot be read whole |
+| `consistent`, `open_transactions`, `committed_after_checkpoint`, `rolled_back_after_checkpoint` | `BOOLEAN`, `INTEGER`, `INTEGER`, `INTEGER` | from the backup's log tail (see [A backup taken under writes](#a-backup-taken-under-writes)): no transaction open at the backup's end and none committed or rolled back after its checkpoint; the transactions open, and those committed / rolled back with a row change after the checkpoint (or extents set after it by a transaction that changed rows: a rolled-back `TRUNCATE` gives its extents back so) (a rolled-back one makes `consistent` false: whether a page copy holds what it undid is the tables' `fuzzy_status`). NULL for a log backup, and with a WARNING when the tail cannot be read whole |
 | `recovery_model` | `VARCHAR` | `FULL`, `BULK_LOGGED` or `SIMPLE` |
 | `files` | `LIST(STRUCT(…))` | the database's files: `logical_name`, `physical_name`, `type` (`data` / `log`), `file_id`, `filegroup_id`, `filegroup_name`, `size_bytes`, `max_size_bytes`, `create_lsn`, `unique_id`, `backup_size_bytes` (NULL for now), `is_present` (FILELISTONLY's IsPresent: the file is in this backup), `tde_thumbprint` (FILELISTONLY's TDEThumbprint: a TDE database's data files) |
 
@@ -635,7 +635,8 @@ FROM mssql_backup_transaction_records('/backups/busy.bak') WHERE transaction_sta
 `name` (`user_transaction`, `UPDATE`, a name given to `BEGIN TRANSACTION`), `status` (`open`,
 `committed`, `rolled back`, or `no begin`: in a data backup's tail the system's work, in a log backup also
 a transaction begun in an earlier log), `begin_lsn`, `end_lsn`, `records`,
-`row_operations`, `after_checkpoint` (a row changed after the backup's checkpoint), and `tables`, each
+`row_operations`, `after_checkpoint` (a row changed after the backup's checkpoint, or extents set after it by a
+transaction that changed rows), and `tables`, each
 with its `schema_name`, `table_name`, `index_id`, `allocation_unit` and its `effect` (`dirty`, `stale`,
 or NULL when the page copies are what `RESTORE` gives). `tables` is worked out only when it is selected: the
 log is read again for it. The pages a transaction changed are in `mssql_backup_transaction_records`, one row per

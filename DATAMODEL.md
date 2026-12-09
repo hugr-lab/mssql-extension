@@ -1615,7 +1615,8 @@ flowchart BT
   read, `ReservedBytes`, until the cache's reservation counts it; a tail that fails its checks kept as
   its error, not read again; read at a function's init, never at bind): the transactions (state at LastLSN, begin / end
   LSN, the BEGIN's name), the pages laid out, and per allocation unit its IAM pages and an estimate of the pages
-  its row changes touch (`PageSketch`, HyperLogLog) -- no change per page and transaction (spec 090 D11,
+  its row changes touch (`PageSketch`, HyperLogLog, bounded by the unit's row changes, counted; the IAM pages only
+  extents are set on kept apart, `set_iam_pages`, so an allocation names no unit) -- no change per page and transaction (spec 090 D11,
   2026-12-08: 698 MB of a 2 GB tail, 2.1 GB to build). A table's status (`FuzzinessOf`, over its base rowsets' units,
   kept per unit by the backup's `FuzzinessMemo`) reads the units' records again through the tail's log map
   (`OpenedBackup::UnitRecordsOf`) and judges each against its page's copy through the `PageStore` (`ShowingOf`):

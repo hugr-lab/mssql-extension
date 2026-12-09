@@ -112,8 +112,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			Lsn first, last, checkpoint;
 			last.vlf = 0xffffffffu;
 			checkpoint.vlf = 0x40;
+			if (!records.empty() && size % 3 == 0) {
+				// LastLSN at one of the records (review of #748: past every record, its cut was never fuzzed).
+				last = records[(size / 3) % records.size()].lsn;
+			}
 			const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
 			const auto pairs = fuzzy_reference::PairsOf(records, summary);
+			// The transactions' row operations as the reference counts them, and after_checkpoint wherever it says
+			// so (the summary's rule is wider since the review of #748, never narrower).
+			for (const auto &facts : fuzzy_reference::TransactionsOf(records, summary)) {
+				auto t = summary.transactions.find(facts.first);
+				if (t == summary.transactions.end() || t->second.row_operations != facts.second.row_operations ||
+					(facts.second.after_checkpoint && !t->second.after_checkpoint)) {
+					abort();
+				}
+			}
 			const RecordStream stream = [&records](const std::function<void(const LogRecord &)> &each) {
 				for (const auto &x : records) {
 					each(x);

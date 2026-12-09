@@ -180,6 +180,41 @@ int main() {
 		}
 		Check(same && dirty_seen, "FuzzinessMemo answers as FuzzinessOf, asked twice (dbo.changed dirty, 1 open)");
 		Check(memo.MemoryBytes() > 0, "what it keeps is in the entry's estimate");
+
+		// Review of #748: a listing works its chunk's units out ahead (Prefetch), in groups that fit the page budget;
+		// the tables' answers are the same, and a read that fails keeps nothing.
+		std::vector<uint64_t> all_units;
+		for (const auto &table : catalog->Model().tables) {
+			const auto units = BaseUnitsOf(table);
+			all_units.insert(all_units.end(), units.begin(), units.end());
+		}
+		const UnitRecords records = catalog->opened.backup->UnitRecordsOf(context);
+		const UnitRecords failing = [](const std::vector<uint64_t> &, const std::function<void(const LogRecord &)> &) {
+			throw FormatError("backup: the file changed between two reads (test)");
+		};
+		bool prefetched_same = true;
+		bool failure_kept_nothing = true;
+		for (uint64_t budget : {uint64_t(0), uint64_t(1)}) {  // one group; a group per unit
+			FuzzinessMemo ahead;
+			try {
+				ahead.Prefetch(tail, all_units, *catalog->pages->store, failing, budget);
+				failure_kept_nothing = false;  // it must throw
+			} catch (FormatError &) {
+			}
+			failure_kept_nothing = failure_kept_nothing && ahead.MemoryBytes() == 0;
+			ahead.Prefetch(tail, all_units, *catalog->pages->store, records, budget);
+			for (const auto &table : catalog->Model().tables) {
+				const auto units = BaseUnitsOf(table);
+				// Asked with records that fail: only what the prefetch kept can answer.
+				const TableFuzziness kept = ahead.Of(tail, units, *catalog->pages->store, failing, budget);
+				const TableFuzziness read = FuzzinessOf(tail, units, *catalog->pages->store, records);
+				prefetched_same = prefetched_same && std::string(kept.Status()) == read.Status() &&
+								  kept.open_transactions == read.open_transactions &&
+								  kept.stale_transactions == read.stale_transactions;
+			}
+		}
+		Check(prefetched_same, "Prefetch, in one group or a group per unit, answers every table as FuzzinessOf");
+		Check(failure_kept_nothing, "a Prefetch whose read fails throws and keeps nothing");
 	}
 
 	{
