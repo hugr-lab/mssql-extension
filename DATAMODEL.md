@@ -1060,7 +1060,12 @@ result column, `mssql_scan_params_unsafe(…, columns := {…})`, whose bind ask
 the server nothing (spec 081). A node that does not render or
 gain is handed back as a subquery, table names restored as the query wrote
 them, with each nested part that does replaced by `SELECT * FROM <its
-vehicle>` (PR E1). From there each vehicle is an ordinary raw scan: describe
+vehicle>` (PR E1). Under the ORDER BY rule (owner, 2026-10-21) a part's own
+ORDER BY on a key the server orders otherwise is left out of its statement,
+with its LIMIT / OFFSET: the part becomes `SELECT * FROM <vehicle> ORDER BY
+<result positions> [LIMIT …]`, and DuckDB sorts and cuts
+(`WrittenQuery::sorted_in_duckdb`, `VehicleNodeFor`); an ORDER BY the server
+orders as DuckDB stays in the statement, nested as `… OFFSET 0 ROWS`. From there each vehicle is an ordinary raw scan: describe
 at bind (none for an `_unsafe` vehicle), run at init, and the pinned
 connection inside a transaction -- except that the describe is cached per
 catalog (PR E2, below; since issue #410 for every describing scan, not only

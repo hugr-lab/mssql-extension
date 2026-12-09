@@ -370,7 +370,6 @@ bool NodeWriter::ReadModifiers(const SelectNode &node, SelectModifiers &modifier
 		}
 	}
 	limit_ = modifiers.limit_value;
-	out_.picks_rows = out_.picks_rows || modifiers.Limited() || modifiers.offset_value > 0;
 	if (distinct_ && modifiers.offset_value > 0 && !modifiers.order) {
 		// OFFSET's `ORDER BY (SELECT NULL)` is not a result column: 145.
 		return Veto("DISTINCT with OFFSET and no ORDER BY");
@@ -433,11 +432,7 @@ bool NodeWriter::WriteGroupByHaving(const SelectNode &node, const std::string &g
 	return true;
 }
 
-bool NodeWriter::WriteOrderAndPaging(const SelectModifiers &modifiers) {
-	std::string order_sql;
-	if (modifiers.order && !WriteOrder(*modifiers.order, modifiers.Limited(), order_sql)) {
-		return false;
-	}
+void NodeWriter::WritePaging(const SelectModifiers &modifiers, const std::string &order_sql) {
 	if (modifiers.offset_value > 0) {
 		// OFFSET needs an ORDER BY in T-SQL; without one DuckDB promises no order
 		// either, and `(SELECT NULL)` asks for none.
@@ -448,8 +443,12 @@ bool NodeWriter::WriteOrderAndPaging(const SelectModifiers &modifiers) {
 		}
 	} else if (!order_sql.empty()) {
 		out_.statement += " ORDER BY " + order_sql;
+		// The ORDER BY rule: a derived table's, a CTE's or a subquery's ORDER BY goes too; T-SQL takes it there only
+		// with TOP / OFFSET (1033). A LIMIT is the select's TOP.
+		if (cte_parent_ && !modifiers.Limited()) {
+			out_.statement += " OFFSET 0 ROWS";
+		}
 	}
-	return true;
 }
 
 void NodeWriter::CountUnboundedLinks(const SelectNode &node) {
@@ -523,11 +522,13 @@ bool NodeWriter::Write(const SelectNode &node) {
 	}
 	std::string from_sql;
 	SelectModifiers modifiers;
-	if (!BeginSelect(node) || !WriteRelations(node, from_sql) || !ReadModifiers(node, modifiers)) {
+	if (!BeginSelect(node) || !WriteRelations(node, from_sql)) {
 		return false;
 	}
-	const bool limited = modifiers.Limited();
-	const bool top = limited && modifiers.offset_value == 0;
+	if (!ReadModifiers(node, modifiers)) {
+		return false;
+	}
+	bool limited = modifiers.Limited();
 
 	// An aggregate query: grouped, filtered on groups, or aggregating --
 	// anywhere after grouping, ORDER BY included, as DuckDB's binder decides.
@@ -537,8 +538,9 @@ bool NodeWriter::Write(const SelectNode &node) {
 	}
 	NoteAggregates(node, modifiers.order);
 
-	out_.statement = std::string("SELECT ") + (distinct_ ? "DISTINCT " : "") +
-					 (top ? "TOP (" + std::to_string(modifiers.limit_value) + ") " : "");
+	out_.statement = std::string("SELECT ") + (distinct_ ? "DISTINCT " : "");
+	// TOP goes here once the ORDER BY is known to be the server's.
+	const size_t top_at = out_.statement.size();
 	after_grouping_ = true;
 	if (!WriteSelectList(node) || (qualifying_ && !WriteQualifyColumn(node)) ||
 		(distinct_ && !CheckDistinctOutputs())) {
@@ -550,8 +552,24 @@ bool NodeWriter::Write(const SelectNode &node) {
 		return false;
 	}
 	after_grouping_ = true;
-	if (!WriteGroupByHaving(node, group_sql) || !WriteOrderAndPaging(modifiers)) {
+	std::string order_sql;
+	bool sorted_here;
+	if (!WriteGroupByHaving(node, group_sql) || !WriteOrderOrLeaveIt(modifiers, order_sql, sorted_here)) {
 		return false;
+	}
+	if (sorted_here) {
+		if (!options_.offset_fetch && (modifiers.offset_value > 0 || (cte_parent_ && !order_sql.empty() && !limited))) {
+			return Veto("an OFFSET, or an ORDER BY with no LIMIT in a subquery: the platform has no OFFSET (Synapse)");
+		}
+		if (limited && modifiers.offset_value == 0) {
+			out_.statement.insert(top_at, "TOP (" + std::to_string(modifiers.limit_value) + ") ");
+		}
+		WritePaging(modifiers, order_sql);
+		out_.picks_rows = out_.picks_rows || limited || modifiers.offset_value > 0;
+	} else {
+		// DuckDB sorts and cuts above the vehicle: the statement picks no rows.
+		limited = false;
+		limit_ = -1;
 	}
 	CountUnboundedLinks(node);
 	NoteGain(limited);

@@ -207,11 +207,18 @@ SELECT count(*) FROM (SELECT g FROM so_off.dbo.so_a EXCEPT SELECT g FROM so_off.
 ----
 1
 
-# A member ordered without a LIMIT (1033 there): not pushed, DuckDB's rows.
+# A member ordered without a LIMIT: in a derived table of its own, `… OFFSET 0 ROWS` (1033 without it; the ORDER BY
+# rule). The nullable key's NULLs placed by the CASE key. The statement is past EXPLAIN's width: read from the
+# server's plan cache.
 query I
 SELECT count(*) FROM (SELECT g FROM so_on.dbo.so_a UNION ALL (SELECT g FROM so_on.dbo.so_b ORDER BY g)) s;
 ----
 8
+
+query I
+SELECT count(*) >= 1 FROM mssql_scan('so_on', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%UNION ALL SELECT * FROM (SELECT%so[_]b%ORDER BY CASE WHEN%IS NULL THEN 1 ELSE 0 END%ASC OFFSET 0 ROWS) AS%'' AND t.text NOT LIKE N''%dm[_]exec%''');
+----
+true
 
 # A set operation ordered by an expression: DuckDB's binder takes it since the
 # 2026-10 pin (it was a binder error); the writer does not push it (a set

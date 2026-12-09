@@ -118,6 +118,15 @@ struct WrittenQuery {
 	//! A pushed INSERT ... SELECT names the target's identity column: the
 	//! vehicle brackets the statement with SET IDENTITY_INSERT (spec 077 W2).
 	bool identity_insert = false;
+	//! The ORDER BY rule (owner, 2026-10-21; SQLWriterOptions::sort_in_duckdb): the node's ORDER BY, a key of which
+	//! the server orders otherwise, was left out of the statement, and its LIMIT / OFFSET with it. DuckDB sorts the
+	//! vehicle's rows by these result columns and then applies the node's LIMIT. Empty: the statement is the node.
+	struct SortKey {
+		idx_t position;	 // 1-based, among the result columns
+		OrderType type;
+		OrderByNullType null_order;
+	};
+	std::vector<SortKey> sorted_in_duckdb;
 
 	//! "@p1 int, @p2 varchar(50)" -- empty without parameters.
 	std::string Declarations() const;
@@ -156,6 +165,15 @@ struct SQLWriterOptions {
 	//! Spec 080 D0 / PR 4a: the platform has T-SQL MERGE (DmlCapabilities::merge);
 	//! without it a MERGE is not pushed and keeps DuckDB's native path.
 	bool merge = true;
+	//! The ORDER BY rule: a SELECT the catalog pushes as a vehicle of its own (a statement, or a part of one) may
+	//! leave an ORDER BY the server would order otherwise to DuckDB, which sorts the vehicle's rows
+	//! (WrittenQuery::sorted_in_duckdb). Only that node's own ORDER BY: inside one statement there is no DuckDB in
+	//! between, so a derived table's must be the server's or the statement is not pushed. Off for DML (an INSERT's
+	//! SELECT with TOP must order on the server).
+	bool sort_in_duckdb = false;
+	//! The platform has OFFSET / FETCH: not Synapse's dedicated pools. Without it an OFFSET is not pushed, nor an
+	//! ORDER BY with no LIMIT in a nested node, which T-SQL takes only as `… OFFSET 0 ROWS` (1033).
+	bool offset_fetch = true;
 	//! The session's default_order / default_null_order, resolved.
 	OrderType default_order = OrderType::ASCENDING;
 	OrderByNullType default_null_order_asc = OrderByNullType::NULLS_LAST;
@@ -206,7 +224,10 @@ public:
 	//! CROSS link: each sends fewer rows than the tables' (or their first N).
 	//! `probe` tells a CTE reference from a table of that name (see
 	//! SetWrittenUnqualified); unset, the name as it stands decides.
-	static bool PushesMoreThanScan(const QueryNode &node, const QualificationProbe *probe = nullptr);
+	//! `root_order_and_limit` false: the node's own ORDER BY and LIMIT / OFFSET count for nothing -- a vehicle
+	//! DuckDB sorts and cuts above (the ORDER BY rule) gains only what the rest of the node does.
+	static bool PushesMoreThanScan(const QueryNode &node, const QualificationProbe *probe = nullptr,
+								   bool root_order_and_limit = true);
 
 private:
 	SQLWriterOptions options_;

@@ -166,11 +166,24 @@ What goes to the server:
 
 Anything without an exact T-SQL equivalent is left to DuckDB, and a
 statement that cannot go whole is split: each part that can is pushed on its
-own, and DuckDB does the rest. An `ORDER BY` the server cannot reproduce
-exactly — a string key without a `LIMIT`, a nullable key without a `LIMIT` —
-keeps the whole statement in DuckDB, aggregate included; `EXPLAIN` shows which
-path a statement took. The rows and the column types are DuckDB's either way,
-with the exceptions below.
+own, and DuckDB does the rest. `EXPLAIN` shows which path a statement took.
+The rows and the column types are DuckDB's either way, with the exceptions
+below.
+
+**ORDER BY.** An `ORDER BY` goes to the server wherever the server orders its
+keys as DuckDB does — numbers, dates, a nullable key (its `NULL`s placed by an
+extra key), a bounded UTF-8 `varchar` (as its bytes) — at the top and inside a
+subquery, a CTE or a set operation's member alike (there written
+`ORDER BY … OFFSET 0 ROWS`, which T-SQL requires). The server sorts even where
+nothing outside needs the order: a query asked for it. When a key is one the
+server orders differently (a string under its collation, a `uniqueidentifier`)
+and every key is a column of the result, the statement goes without its
+`ORDER BY`, and with it its `LIMIT` / `OFFSET`; DuckDB sorts the rows the
+server returns and cuts them. Nested, that subquery goes without its
+`ORDER BY` and the query around it runs in DuckDB. An `ORDER BY` on a column
+the result does not include keeps the statement in DuckDB, and so does, on
+Azure Synapse (which has no `OFFSET`), an `OFFSET` or a nested `ORDER BY`
+without a `LIMIT`.
 
 :::warning String equality is the server's — including GROUP BY, DISTINCT and joins
 
@@ -187,9 +200,11 @@ value, one partition:
 SELECT count(DISTINCT legacy) FROM sqlserver.dbo.t;   -- 2 pushed, 4 in DuckDB
 ```
 
-Orders stay DuckDB's: a string `ORDER BY` is pushed only for a bounded UTF-8
-`varchar`, compared as bytes, and only under a `LIMIT` (a window's `ORDER BY`
-takes such a key without one); `min` / `max` of a string is never pushed.
+Orders stay DuckDB's: a string `ORDER BY` is sent only for a bounded UTF-8
+`varchar`, compared as bytes, and DuckDB sorts every other string key (see
+ORDER BY above); `min` / `max` of a string is never pushed. A `GROUP BY` or
+`DISTINCT` on a string with an `ORDER BY` on it groups on the server too, as
+the same query without the `ORDER BY` does.
 
 Which path a statement takes can depend on table sizes
 (`mssql_pushdown_join_rows_threshold`, `mssql_pushdown_min_rows`), and so can

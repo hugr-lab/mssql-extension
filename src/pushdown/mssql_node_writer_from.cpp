@@ -70,16 +70,6 @@ const char *JoinKeyword(JoinType type) {
 									 : " FULL JOIN ";
 }
 
-bool OrdersWithoutLimit(const QueryNode &node) {
-	bool ordered = false;
-	bool limited = false;
-	for (auto &modifier : node.modifiers) {
-		ordered = ordered || modifier->type == ResultModifierType::ORDER_MODIFIER;
-		limited = limited || modifier->type == ResultModifierType::LIMIT_MODIFIER;
-	}
-	return ordered && !limited;
-}
-
 }  // namespace
 
 idx_t NodeWriter::FindRelation(const std::string &name) const {
@@ -595,11 +585,7 @@ void NodeWriter::AppendDerivedColumn(const NodeWriter &inner, const OutputColumn
 bool NodeWriter::CollectDerivedNode(const QueryNode &node, const std::string &name, bool synthetic,
 									NodeWriter *cte_owner, idx_t cte_index, bool per_row, bool *picks_rows,
 									std::vector<idx_t> &members) {
-	if (OrdersWithoutLimit(node)) {
-		// T-SQL refuses an ORDER BY in a derived table without TOP / OFFSET
-		// (1033); DuckDB promises no order there either.
-		return Veto("an ORDER BY without LIMIT in a subquery");
-	}
+	// An ORDER BY with no LIMIT goes as `… OFFSET 0 ROWS` (the ORDER BY rule; WritePaging).
 	WrittenQuery inner_out;
 	NodeWriter inner(*this, inner_out);
 	PrepareDerivedWriter(inner, synthetic, cte_owner, cte_index, per_row);
