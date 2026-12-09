@@ -69,10 +69,10 @@ struct FuzzySummary {
 	uint64_t records = 0;
 	//! Transactions begun in the tail and not ended by LastLSN.
 	uint32_t open_transactions = 0;
-	//! Committed transactions (and the system's, no BEGIN) with a row operation after CheckpointLSN:
-	//! changes the pages may not hold.
+	//! Committed transactions (and the system's, no BEGIN) with a row operation after CheckpointLSN, or extents set
+	//! after it having changed rows (Transaction::after_checkpoint): changes the pages may not hold.
 	uint32_t committed_after_checkpoint = 0;
-	//! Rolled-back ones with a row operation after CheckpointLSN: a page copied between a change and its
+	//! Rolled-back ones so changed after CheckpointLSN: a page copied between a change and its
 	//! compensation holds what was undone (the tables' status says which).
 	uint32_t rolled_back_after_checkpoint = 0;
 
@@ -96,15 +96,26 @@ struct FuzzySummary {
 		bool foreign_page = false;
 	};
 	struct Unit {
-		//! The pages its IAM-context records change (an IAM page's extents freed or set), (file << 32) | page:
-		//! judged by their changes whole (ShowingOf), the unit's other pages record by record.
+		//! The IAM pages its row changes free extents on (SET_BITS in an IAM context), (file << 32) | page: judged
+		//! by their changes whole (ShowingOf), with the ones `set_iam_pages` names; the unit's other pages record by
+		//! record.
 		std::unordered_set<uint64_t> iam_pages;
 		//! How many pages its row changes touch, estimated (the recovery's choice of path).
 		PageSketch pages;
+		//! Its row changes, counted: no unit has more changed pages, which bounds the estimate (ChangedPages).
+		uint64_t row_changes = 0;
 	};
 	//! By allocation unit (PageHeader::AllocationUnit's form): the units a row change of the tail names.
 	std::unordered_map<uint64_t, Unit> units;
-	//! The pages `unit`'s row changes touch, estimated (within a few percent); 0 for a unit the tail does not change.
+	//! By allocation unit: the IAM pages extents are set on. Kept apart from `units` (review of #748: an allocation
+	//! made a unit of its own, whose records a status then read to learn nothing); an IAM page all the same, judged
+	//! whole with the unit's (IsIamPage).
+	std::unordered_map<uint64_t, std::unordered_set<uint64_t>> set_iam_pages;
+	//! Whether `page` of `unit` is an IAM page of the tail's: extents freed or set on it.
+	bool IsIamPage(uint64_t unit, uint64_t page) const;
+	//! The pages `unit`'s row changes touch, estimated (within a few percent) and never more than its row changes
+	//! (review of #748: the sketch's hash can be inverted, and crafted page ids made an estimate of 1e14 pages,
+	//! ShowingOf's passes with it); 0 for a unit the tail does not change.
 	uint64_t ChangedPages(uint64_t unit) const;
 	//! The pages a FORMAT_PAGE of the tail lays out, (file << 32) | page: taken into use while the backup ran
 	//! (one with no copy of its own in a one-pass backup is Pending: ZeroCopyError).
@@ -124,8 +135,10 @@ struct FuzzySummary {
 		Lsn end;		   // its COMMIT / ABORT, zero when none
 		std::string name;  // the BEGIN_XACT's (fn_dblog's Transaction Name)
 		uint32_t records = 0;
-		uint32_t row_operations = 0;	// changes of rows a reader sees (backup_fuzzy's IsRowChange)
-		bool after_checkpoint = false;	// a row operation after CheckpointLSN
+		uint32_t row_operations = 0;  // changes of rows a reader sees (backup_fuzzy's IsRowChange)
+		// A row operation after CheckpointLSN, or extents set after it by the transaction once it changed rows (a
+		// rolled-back TRUNCATE's compensation; review of #748: any row of its, not one on the same page).
+		bool after_checkpoint = false;
 	};
 	//! By transaction id; the id 0 (records of no transaction) is not one.
 	std::unordered_map<uint64_t, Transaction> transactions;
@@ -137,6 +150,10 @@ struct FuzzySummary {
 	}
 	//! What it holds, for the opened-file cache's estimate.
 	size_t MemoryBytes() const;
+	//! MemoryBytes's part outside the units (the summarizer keeps theirs as they grow), and each unit's measure.
+	static size_t FixedBytes(const FuzzySummary &summary);
+	static constexpr size_t UNIT_BYTES = 96;
+	static constexpr size_t IAM_PAGE_BYTES = 32;
 };
 
 //! Whether the tail lays `page` out (a FORMAT_PAGE before LastLSN): taken into use while the backup ran.
@@ -245,6 +262,11 @@ public:
 	TableFuzziness Of(const FuzzySummary &summary, const std::vector<uint64_t> &units, const PageStore &pages,
 					  const UnitRecords &records, uint64_t page_budget = 0,
 					  const std::function<void(uint64_t bytes)> &hold = std::function<void(uint64_t)>());
+	//! Of's work for many tables' units ahead of their rows, together (review of #748: a listing worked out one
+	//! table's units at a time, so a tail block holding records of twenty tables was read twenty times).
+	void Prefetch(const FuzzySummary &summary, const std::vector<uint64_t> &units, const PageStore &pages,
+				  const UnitRecords &records, uint64_t page_budget = 0,
+				  const std::function<void(uint64_t bytes)> &hold = std::function<void(uint64_t)>());
 	//! What it holds, for the opened-file cache's estimate.
 	size_t MemoryBytes() const;
 
@@ -254,6 +276,12 @@ private:
 		std::vector<uint64_t> dirty;
 		std::vector<uint64_t> stale;
 	};
+	//! The units of `units` the summary changes and nothing keeps yet, worked out and kept; `kept`, when given,
+	//! takes the ones already kept.
+	void Compute(const FuzzySummary &summary, const std::vector<uint64_t> &units, const PageStore &pages,
+				 const UnitRecords &records, uint64_t page_budget, const std::function<void(uint64_t bytes)> &hold,
+				 std::vector<std::shared_ptr<const UnitShows>> *kept);
+
 	mutable std::mutex lock_;
 	std::unordered_map<uint64_t, std::shared_ptr<const UnitShows>> units_;
 	size_t transactions_ = 0;  // over every unit kept

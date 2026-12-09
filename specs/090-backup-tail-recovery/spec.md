@@ -281,6 +281,18 @@ log backups (R§8 phase 4 stays out).
       and 155 MB peak (12 s, 2.29 GB before), the hot table recovered 5.8 s and 2.39 GB (15.0 s, 3.68 GB), the
       transactions' tables 3.2 s and 155 MB (10.3 s, 2.29 GB); over S3 at 20 ms faster too (a listing's status 2.7 s
       against 4.3 s at 600 MB).
+    - Review of #748 (after its merge): the passes' page estimate is bounded by the unit's row changes, counted
+      (`FuzzySummary::Unit::row_changes`; the sketch's hash can be inverted -- crafted page ids estimated 1e14 pages,
+      about 4e8 passes at the 16 MB floor); a listing works out a chunk's tables' units in one `ShowingOf`
+      (`FuzzinessMemo::Prefetch`: one table's at a time read a block holding twenty tables' records twenty times); the
+      status's second read failing -- a remote file changed or cut short since the tail's -- is the tail's failure,
+      WARNING and NULL in a listing, refused or said in a scan, not an error with no function's name; an allocation
+      alone names no unit (`set_iam_pages`: its records were read for a status that learns nothing); the summary's
+      bytes kept as they grow. `after_checkpoint` (`mssql_backup_info`'s counts): extents set after CheckpointLSN by a
+      transaction that changed any row count as its change after it, where the pairs asked for a row change on the
+      same page -- wider, so the database level never says consistent where they said otherwise (no workload measured
+      sets extents after the checkpoint and writes no row after it); `fuzz_backup_log` holds it to the pairs' rule (a
+      superset) and the row operations equal, and cuts at a LastLSN among the records.
     - Still: 097's in-order read-ahead on a table's spans; the table's records' copy by page is as large as its share of the tail (under memory pressure it
       evicts DuckDB's file cache: 96 S3 requests where 1, at 600 MB, when the hot table was redone by page).
 

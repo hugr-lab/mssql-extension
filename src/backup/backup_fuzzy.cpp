@@ -118,9 +118,10 @@ public:
 	}
 
 	//! What the summary holds so far, roughly, in bytes: MemoryBytes's measure of what Finish keeps, and the
-	//! builder's sets beside it.
+	//! builder's set beside it. Its units' part kept as it grows (review of #748: walked at every poll, it was
+	//! quadratic in a tail that names a new unit in nearly every record).
 	uint64_t Bytes() const {
-		return summary_.MemoryBytes() + (after_checkpoint_.size() + iam_changes_.size()) * 48;
+		return FuzzySummary::FixedBytes(summary_) + unit_bytes_ + after_checkpoint_.size() * 48;
 	}
 
 	//! The last record read before LastLSN (zero for none), and its block's bytes.
@@ -185,19 +186,24 @@ private:
 		}
 	}
 
-	//! Extents a transaction allocates on an IAM page where it freed extents before widen that change (review of
-	//! #619): a TRUNCATE rolled back sets the bits it cleared again, on the same page, which is its compensation
-	//! -- after CheckpointLSN, as a row operation's would be (mssql_backup_info's counts). ShowingOf widens the
-	//! change itself. Only an IAM page's own changes are looked at: a transaction's rows on a page it also laid
-	//! out as an IAM page in the tail are not (no such page measured).
+	//! Extents set after CheckpointLSN by a transaction that changed rows count as its change after it (review of
+	//! #619): a TRUNCATE rolled back sets the bits it cleared again, which is its compensation -- after
+	//! CheckpointLSN, as a row operation's would be (mssql_backup_info's counts). Before #748 the summary asked
+	//! for a change of the same transaction on the same page, and the pairs that answered it are gone; any row
+	//! change of the transaction stands for it now (review of #748). That is wider, so the database level never
+	//! says consistent where the old rule said otherwise: such a set whose transaction changed no row after the
+	//! checkpoint is an allocation with no rows written into it, which no workload measured makes. ShowingOf
+	//! widens the change itself, by the page.
 	void NoteIamSet(FuzzySummary::Transaction &t, const LogRecord &r) {
-		const uint64_t page = PageKeyOf(r);
-		summary_.units[r.allocation_unit].iam_pages.insert(page);
-		if (!iam_changes_.count(ChangeKey{r.allocation_unit, page, r.transaction})) {
-			return;
+		auto &pages = summary_.set_iam_pages[r.allocation_unit];
+		if (pages.empty()) {
+			unit_bytes_ += FuzzySummary::UNIT_BYTES;
 		}
-		t.after_checkpoint = t.after_checkpoint || Newer(r.lsn, summary_.checkpoint);
-		if (Newer(r.lsn, summary_.checkpoint)) {
+		if (pages.insert(PageKeyOf(r)).second) {
+			unit_bytes_ += FuzzySummary::IAM_PAGE_BYTES;
+		}
+		if (t.row_operations && Newer(r.lsn, summary_.checkpoint)) {
+			t.after_checkpoint = true;
 			after_checkpoint_.insert(r.transaction);
 		}
 	}
@@ -206,11 +212,17 @@ private:
 		t.row_operations++;
 		t.after_checkpoint = t.after_checkpoint || Newer(r.lsn, summary_.checkpoint);
 		const uint64_t page = PageKeyOf(r);
-		auto &unit = summary_.units[r.allocation_unit];
+		auto made = summary_.units.emplace(r.allocation_unit, FuzzySummary::Unit());
+		auto &unit = made.first->second;
+		if (made.second) {
+			unit_bytes_ += FuzzySummary::UNIT_BYTES;
+		}
+		unit.row_changes++;
+		const size_t sketch = unit.pages.MemoryBytes();
 		unit.pages.Add(page);
-		if (r.op == log_op::SET_BITS) {
-			unit.iam_pages.insert(page);
-			iam_changes_.insert(ChangeKey{r.allocation_unit, page, r.transaction});
+		unit_bytes_ += unit.pages.MemoryBytes() - sketch;
+		if (r.op == log_op::SET_BITS && unit.iam_pages.insert(page).second) {
+			unit_bytes_ += FuzzySummary::IAM_PAGE_BYTES;
 		}
 		if (Newer(r.lsn, summary_.checkpoint)) {
 			after_checkpoint_.insert(r.transaction);
@@ -219,8 +231,8 @@ private:
 
 	FuzzySummary summary_;
 	std::unordered_set<uint64_t> after_checkpoint_;
-	//! The (unit, IAM page, transaction)s whose extents were freed: an extent set again there widens that change.
-	std::unordered_set<ChangeKey, ChangeKeyHash> iam_changes_;
+	//! MemoryBytes's measure of the summary's units, kept as they grow.
+	uint64_t unit_bytes_ = 0;
 	bool saw_checkpoint_ = false;
 	Lsn reached_;
 	uint16_t reached_block_size_ = 0;
@@ -237,19 +249,38 @@ PageState CopyOf(const PageStore &pages, uint64_t key, Page &copy) {
 
 }  // namespace
 
+size_t FuzzySummary::FixedBytes(const FuzzySummary &summary) {
+	return sizeof(summary) + summary.transactions.size() * (sizeof(Transaction) + 48) +
+		   summary.formatted.size() * (sizeof(uint64_t) + 2 * sizeof(void *)) +
+		   summary.formatted.bucket_count() * sizeof(void *);
+}
+
 size_t FuzzySummary::MemoryBytes() const {
-	size_t bytes = sizeof(*this) + transactions.size() * (sizeof(Transaction) + 48) +
-				   formatted.size() * (sizeof(uint64_t) + 2 * sizeof(void *)) +
-				   formatted.bucket_count() * sizeof(void *);
+	size_t bytes = FixedBytes(*this);
 	for (const auto &unit : units) {
-		bytes += 96 + unit.second.iam_pages.size() * 32 + unit.second.pages.MemoryBytes();
+		bytes += UNIT_BYTES + unit.second.iam_pages.size() * IAM_PAGE_BYTES + unit.second.pages.MemoryBytes();
+	}
+	for (const auto &unit : set_iam_pages) {
+		bytes += UNIT_BYTES + unit.second.size() * IAM_PAGE_BYTES;
 	}
 	return bytes;
 }
 
+bool FuzzySummary::IsIamPage(uint64_t unit, uint64_t page) const {
+	auto freed = units.find(unit);
+	if (freed != units.end() && freed->second.iam_pages.count(page)) {
+		return true;
+	}
+	if (set_iam_pages.empty()) {
+		return false;  // the common tail: no extents set (ShowingPass asks for every record it reads)
+	}
+	auto set = set_iam_pages.find(unit);
+	return set != set_iam_pages.end() && set->second.count(page);
+}
+
 uint64_t FuzzySummary::ChangedPages(uint64_t unit) const {
 	auto it = units.find(unit);
-	return it == units.end() ? 0 : it->second.pages.Estimate();
+	return it == units.end() ? 0 : std::min<uint64_t>(it->second.pages.Estimate(), it->second.row_changes);
 }
 
 namespace {
@@ -521,8 +552,7 @@ public:
 			return;	 // every transaction with a record before LastLSN is the summary's: a record past it
 		}
 		const uint64_t page = PageKeyOf(r);
-		auto unit = summary_.units.find(r.allocation_unit);
-		const bool iam_page = unit != summary_.units.end() && unit->second.iam_pages.count(page);
+		const bool iam_page = summary_.IsIamPage(r.allocation_unit, page);
 		if (iam_page ? pass_ != 0 : (passes_ > 1 && Mix(page) % passes_ != pass_)) {
 			return;
 		}
@@ -713,7 +743,7 @@ std::unordered_map<uint64_t, UnitShowing> ShowingOf(const FuzzySummary &summary,
 		}
 	} else {
 		for (const auto &u : summary.units) {
-			pages += u.second.pages.Estimate();
+			pages += summary.ChangedPages(u.first);
 		}
 	}
 	const uint64_t passes = page_budget && pages > page_budget ? (pages + page_budget - 1) / page_budget : 1;
@@ -770,43 +800,7 @@ TableFuzziness FuzzinessMemo::Of(const FuzzySummary &summary, const std::vector<
 								 const std::function<void(uint64_t bytes)> &hold) {
 	// A table's transactions are counted once over its units: each unit's kept as its own set, joined here.
 	std::vector<std::shared_ptr<const UnitShows>> shows;
-	std::vector<uint64_t> missing;
-	{
-		std::lock_guard<std::mutex> guard(lock_);
-		for (auto au : units) {
-			if (!summary.units.count(au)) {
-				continue;
-			}
-			auto kept = units_.find(au);
-			if (kept != units_.end()) {
-				shows.push_back(kept->second);
-			} else {
-				missing.push_back(au);
-			}
-		}
-	}
-	if (!missing.empty()) {
-		// Worked out outside the lock, together: the units' records read once (a block they share read once), their
-		// copies fetched, which may wait on I/O (review: a partitioned table's units were read one by one).
-		const std::unordered_set<uint64_t> wanted(missing.begin(), missing.end());
-		const auto shown = ShowingOf(
-			summary, &wanted, [&](const std::function<void(const LogRecord &)> &each) { records(missing, each); },
-			CopiesOf(pages), page_budget, false, hold);
-		std::lock_guard<std::mutex> guard(lock_);
-		for (auto au : missing) {
-			auto made = std::make_shared<UnitShows>();
-			auto it = shown.find(au);
-			if (it != shown.end()) {
-				made->dirty.assign(it->second.dirty.begin(), it->second.dirty.end());
-				made->stale.assign(it->second.stale.begin(), it->second.stale.end());
-			}
-			auto put = units_.emplace(au, made);
-			if (put.second) {
-				transactions_ += made->dirty.size() + made->stale.size();
-			}
-			shows.push_back(put.first->second);
-		}
-	}
+	Compute(summary, units, pages, records, page_budget, hold, &shows);
 	std::unordered_set<uint64_t> dirty;
 	std::unordered_set<uint64_t> stale;
 	for (const auto &unit : shows) {
@@ -814,6 +808,83 @@ TableFuzziness FuzzinessMemo::Of(const FuzzySummary &summary, const std::vector<
 		stale.insert(unit->stale.begin(), unit->stale.end());
 	}
 	return FuzzinessFrom(dirty, stale);
+}
+
+void FuzzinessMemo::Prefetch(const FuzzySummary &summary, const std::vector<uint64_t> &units, const PageStore &pages,
+							 const UnitRecords &records, uint64_t page_budget,
+							 const std::function<void(uint64_t bytes)> &hold) {
+	// In groups whose changed pages fit the budget: ShowingOf's passes come from all its units' pages, each pass
+	// reading every unit's records, so one group past the budget would read tables that fit alone in one pass as
+	// many times as it has passes (review: ten tables of 1.5 M pages under a 2 M budget, 8 passes over all ten
+	// where each was one). A unit past the budget alone is a group of its own, its passes its own.
+	if (!page_budget) {
+		Compute(summary, units, pages, records, page_budget, hold, nullptr);
+		return;
+	}
+	std::vector<uint64_t> group;
+	uint64_t group_pages = 0;
+	for (uint64_t au : units) {
+		const uint64_t changed = summary.ChangedPages(au);
+		if (!group.empty() && group_pages + changed > page_budget) {
+			Compute(summary, group, pages, records, page_budget, hold, nullptr);
+			group.clear();
+			group_pages = 0;
+		}
+		group.push_back(au);
+		group_pages += changed;
+	}
+	if (!group.empty()) {
+		Compute(summary, group, pages, records, page_budget, hold, nullptr);
+	}
+}
+
+void FuzzinessMemo::Compute(const FuzzySummary &summary, const std::vector<uint64_t> &units, const PageStore &pages,
+							const UnitRecords &records, uint64_t page_budget,
+							const std::function<void(uint64_t bytes)> &hold,
+							std::vector<std::shared_ptr<const UnitShows>> *kept) {
+	std::vector<uint64_t> missing;
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		std::unordered_set<uint64_t> asked;	 // a prefetch's tables may share a unit: asked of the tail once
+		for (auto au : units) {
+			if (!summary.units.count(au) || !asked.insert(au).second) {
+				continue;
+			}
+			auto found = units_.find(au);
+			if (found != units_.end()) {
+				if (kept) {
+					kept->push_back(found->second);
+				}
+			} else {
+				missing.push_back(au);
+			}
+		}
+	}
+	if (missing.empty()) {
+		return;
+	}
+	// Worked out outside the lock, together: the units' records read once (a block they share read once), their
+	// copies fetched, which may wait on I/O (review: a partitioned table's units were read one by one).
+	const std::unordered_set<uint64_t> wanted(missing.begin(), missing.end());
+	const auto shown = ShowingOf(
+		summary, &wanted, [&](const std::function<void(const LogRecord &)> &each) { records(missing, each); },
+		CopiesOf(pages), page_budget, false, hold);
+	std::lock_guard<std::mutex> guard(lock_);
+	for (auto au : missing) {
+		auto made = std::make_shared<UnitShows>();
+		auto it = shown.find(au);
+		if (it != shown.end()) {
+			made->dirty.assign(it->second.dirty.begin(), it->second.dirty.end());
+			made->stale.assign(it->second.stale.begin(), it->second.stale.end());
+		}
+		auto put = units_.emplace(au, made);
+		if (put.second) {
+			transactions_ += made->dirty.size() + made->stale.size();
+		}
+		if (kept) {
+			kept->push_back(put.first->second);
+		}
+	}
 }
 
 size_t FuzzinessMemo::MemoryBytes() const {

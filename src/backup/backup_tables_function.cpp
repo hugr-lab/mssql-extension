@@ -21,6 +21,7 @@
 #include "catalog/mssql_column_info.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -888,11 +889,32 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 						 : data.listing == Listing::Views ? model.views.size()
 														  : model.schemas.size();
 	idx_t count = 0;
+	bool prefetched = false;
 	while (state.next < total && count < STANDARD_VECTOR_SIZE) {
 		if (data.listing == Listing::Tables && state.wants_tail && !tail) {
 			tail = Fuzzy(context, data, state);
 			if (tail && !records) {
 				records = state.catalog->opened.backup->UnitRecordsOf(context);
+			}
+		}
+		if (tail && !prefetched) {
+			// The chunk's tables' units worked out together, their tail records read once (review of #748: one
+			// table's at a time, a block holding twenty tables' records was read twenty times). A second read that
+			// fails -- a remote file changed or cut short since the tail's -- is the tail's failure: said, the
+			// status NULL (it ended the listing).
+			prefetched = true;
+			std::vector<uint64_t> units;
+			for (size_t i = state.next; i < total && i < state.next + STANDARD_VECTOR_SIZE; i++) {
+				const auto table_units = BaseUnitsOf(model.tables[i]);
+				units.insert(units.end(), table_units.begin(), table_units.end());
+			}
+			try {
+				state.catalog->opened.backup->Fuzziness().Prefetch(*tail, units, *state.catalog->pages->store, records,
+																   page_budget, hold);
+			} catch (FormatError &e) {
+				DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s",
+								   FunctionName(data.listing), e.what());
+				tail = state.fuzzy = nullptr;
 			}
 		}
 		const std::vector<Value> row =
