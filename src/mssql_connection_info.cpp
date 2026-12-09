@@ -164,7 +164,6 @@ static void SecretString(const KeyValueSecret &secret, const char *key, string &
 		out = value.ToString();
 	}
 }
-
 //! Encrypt's value (spec 098 D1), shared by the connection string, the URI (`encrypt`, `ssl`, `use_ssl`) and
 //! the secret's `encrypt`. "true" / "yes" / "1" / "mandatory": TDS 7.4 with TLS. "false" / "no" / "0": off.
 //! "strict": TDS 8.0. "optional" is refused by name: the Microsoft drivers' Optional still encrypts the
@@ -176,6 +175,16 @@ static void SecretString(const KeyValueSecret &secret, const char *key, string &
 //! after it missing, what follows -- a Password, say -- is part of it (as TrustServerCertificate's).
 //! `out` is written only when the word is taken.
 string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out) {
+	struct Word {
+		const char *text;
+		tds::EncryptMode mode;
+	};
+	static const Word WORDS[] = {
+		{"no", tds::EncryptMode::Off},		  {"false", tds::EncryptMode::Off},
+		{"0", tds::EncryptMode::Off},		  {"strict", tds::EncryptMode::Strict},
+		{"yes", tds::EncryptMode::Mandatory}, {"true", tds::EncryptMode::Mandatory},
+		{"1", tds::EncryptMode::Mandatory},	  {"mandatory", tds::EncryptMode::Mandatory},
+	};
 	auto value = StringUtil::Lower(raw);
 	StringUtil::Trim(value);
 	if (value == "optional") {
@@ -183,18 +192,15 @@ string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out) {
 			   "not the Microsoft drivers' Optional (an encrypted login). Use Encrypt=false, Encrypt=true or "
 			   "Encrypt=Strict.";
 	}
-	if (value == "no" || value == "false" || value == "0") {
-		out = tds::EncryptMode::Off;
-	} else if (value == "strict") {
-		out = tds::EncryptMode::Strict;
-	} else if (value == "yes" || value == "true" || value == "1" || value == "mandatory") {
-		out = tds::EncryptMode::Mandatory;
-	} else {
-		return "Encrypt must be true, false or strict (also yes / no, 1 / 0, mandatory). Any other value is "
-			   "refused: it used to be read as true, so a misspelled 'strict' connected without TDS 8.0 and "
-			   "'off' left the session encrypted.";
+	for (const auto &word : WORDS) {
+		if (value == word.text) {
+			out = word.mode;
+			return "";
+		}
 	}
-	return "";
+	return "Encrypt must be true, false or strict (also yes / no, 1 / 0, mandatory). Any other value is "
+		   "refused: it used to be read as true, so a misspelled 'strict' connected without TDS 8.0 and "
+		   "'off' left the session encrypted.";
 }
 
 string MSSQLStrictWithTrustError() {
@@ -217,6 +223,20 @@ string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
 	}
 	return "";
 }
+#ifdef _WIN32
+// A drive with a root ("C:\\x", "C:/x") or a UNC name ("\\\\server\\share\\x").
+static bool IsAbsoluteWindowsPath(const string &path) {
+	static const string SEPARATORS = "\\/";
+	if (path.size() < 3) {
+		return false;
+	}
+	const bool third_is_separator = SEPARATORS.find(path[2]) != string::npos;
+	if (isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':') {
+		return third_is_separator;
+	}
+	return SEPARATORS.find(path[0]) != string::npos && SEPARATORS.find(path[1]) != string::npos && !third_is_separator;
+}
+#endif
 
 // The file is opened against the process's working directory: only an absolute path names the same file in
 // every session (review of #734). What is absolute is the platform's own rule (second review of #734):
@@ -225,11 +245,7 @@ string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
 // nothing else ("C:/x" and "\\\\x" are relative names on POSIX).
 static bool IsAbsoluteFilePath(const string &path) {
 #ifdef _WIN32
-	auto separator = [](char c) { return c == '\\' || c == '/'; };
-	if (path.size() >= 3 && isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':' && separator(path[2])) {
-		return true;
-	}
-	return path.size() >= 3 && separator(path[0]) && separator(path[1]) && !separator(path[2]);
+	return IsAbsoluteWindowsPath(path);
 #else
 	return !path.empty() && path[0] == '/';
 #endif
@@ -272,6 +288,36 @@ static void SecretBool(const KeyValueSecret &secret, const char *key, bool &out)
 		out = value.GetValue<bool>();
 	}
 }
+static void ThrowIfRefused(const string &error) {
+	if (!error.empty()) {
+		throw InvalidInputException("MSSQL Error: %s", error);
+	}
+}
+
+//! The secret's TLS switches, each checked as CREATE SECRET checked it (a secret can come from another
+//! provider), and the pinned certificate's file read.
+static void ReadSecretTlsOptions(const KeyValueSecret &kv_secret, MSSQLConnectionInfo &result) {
+	bool use_encrypt = true;
+	SecretBool(kv_secret, "use_encrypt", use_encrypt);
+	result.encrypt = use_encrypt ? tds::EncryptMode::Mandatory : tds::EncryptMode::Off;
+	// Spec 098: `encrypt`, when given, decides (CREATE SECRET has refused a contradiction and a bad word).
+	string encrypt_word;
+	SecretString(kv_secret, "encrypt", encrypt_word);
+	if (!encrypt_word.empty()) {
+		ThrowIfRefused(MSSQLParseEncryptMode(encrypt_word, result.encrypt));
+	}
+	SecretBool(kv_secret, "trust_server_certificate", result.trust_server_certificate);
+	if (result.encrypt == tds::EncryptMode::Strict && result.trust_server_certificate) {
+		throw InvalidInputException("MSSQL Error: %s", MSSQLStrictWithTrustError());
+	}
+	SecretString(kv_secret, "host_name_in_certificate", result.host_name_in_certificate);
+	SecretString(kv_secret, "server_certificate", result.server_certificate);
+	ThrowIfRefused(
+		MSSQLValidateServerCertificate(result.server_certificate, result.encrypt, result.trust_server_certificate));
+	MSSQLLoadServerCertificate(result);
+	SecretString(kv_secret, "tls_key_exchange", result.tls_key_exchange);
+	ThrowIfRefused(MSSQLValidateTlsKeyExchange(result.tls_key_exchange, result.encrypt));
+}
 
 //! Where to connect and as whom, and the TLS and catalog switches. Absent switches keep the struct's
 //! defaults: Encrypt mandatory, the certificate verified against the host dialled (spec 074), the catalog on.
@@ -287,36 +333,7 @@ static void ReadSecretEndpoint(const KeyValueSecret &kv_secret, MSSQLConnectionI
 	result.database = kv_secret.TryGetValue("database").ToString();
 	result.user = kv_secret.TryGetValue("user").ToString();
 	result.password = kv_secret.TryGetValue("password").ToString();
-
-	bool use_encrypt = true;
-	SecretBool(kv_secret, "use_encrypt", use_encrypt);
-	result.encrypt = use_encrypt ? tds::EncryptMode::Mandatory : tds::EncryptMode::Off;
-	// Spec 098: `encrypt`, when given, decides (CREATE SECRET has refused a contradiction and a bad word).
-	string encrypt_word;
-	SecretString(kv_secret, "encrypt", encrypt_word);
-	if (!encrypt_word.empty()) {
-		const string encrypt_error = MSSQLParseEncryptMode(encrypt_word, result.encrypt);
-		if (!encrypt_error.empty()) {
-			throw InvalidInputException("MSSQL Error: %s", encrypt_error);
-		}
-	}
-	SecretBool(kv_secret, "trust_server_certificate", result.trust_server_certificate);
-	if (result.encrypt == tds::EncryptMode::Strict && result.trust_server_certificate) {
-		throw InvalidInputException("MSSQL Error: %s", MSSQLStrictWithTrustError());
-	}
-	SecretString(kv_secret, "host_name_in_certificate", result.host_name_in_certificate);
-	SecretString(kv_secret, "server_certificate", result.server_certificate);
-	const string pin_error =
-		MSSQLValidateServerCertificate(result.server_certificate, result.encrypt, result.trust_server_certificate);
-	if (!pin_error.empty()) {
-		throw InvalidInputException("MSSQL Error: %s", pin_error);
-	}
-	MSSQLLoadServerCertificate(result);
-	SecretString(kv_secret, "tls_key_exchange", result.tls_key_exchange);
-	const string policy_error = MSSQLValidateTlsKeyExchange(result.tls_key_exchange, result.encrypt);
-	if (!policy_error.empty()) {
-		throw InvalidInputException("MSSQL Error: %s", policy_error);
-	}
+	ReadSecretTlsOptions(kv_secret, result);
 	// When false, catalog integration is disabled (raw query mode only)
 	SecretBool(kv_secret, "catalog", result.catalog_enabled);
 }
@@ -643,16 +660,18 @@ static string ValidateServerPort(const string &server) {
 }
 
 static bool FlagValue(const string &raw);
-
-string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_string, bool azure_auth) {
-	if (connection_string.empty()) {
-		return "Connection string cannot be empty.";
+//! The mode a connection string's Encrypt asks for; mandatory when it is absent. Its word has been checked.
+static tds::EncryptMode EncryptModeOf(const case_insensitive_map_t<string> &params) {
+	tds::EncryptMode mode = tds::EncryptMode::Mandatory;
+	auto encrypt = params.find("encrypt");
+	if (encrypt != params.end()) {
+		MSSQLParseEncryptMode(encrypt->second, mode);
 	}
+	return mode;
+}
 
-	// Parse based on format
-	case_insensitive_map_t<string> params = MSSQLParseConnectionParameters(connection_string);
-
-	// Check required fields
+//! Server, Database, and who logs in: the fields a connection string must have, and the server's port.
+static string ValidateRequiredParameters(case_insensitive_map_t<string> &params, bool azure_auth) {
 	if (params.find("server") == params.end()) {
 		return "Missing 'Server' in connection string. Format: Server=host,port;Database=...;User Id=...;Password=...";
 	}
@@ -679,11 +698,11 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 	}
 
 	// Validate server format (host or host,port)
-	const string port_error = ValidateServerPort(params["server"]);
-	if (!port_error.empty()) {
-		return port_error;
-	}
+	return ValidateServerPort(params["server"]);
+}
 
+//! TrustServerCertificate's and Encrypt's words, and strict with an unverified certificate (spec 098 D1 / D3).
+static string ValidateEncryptParameters(const case_insensitive_map_t<string> &params) {
 	// TrustServerCertificate turns certificate verification off, so it takes the words that mean yes or no
 	// and nothing else. Any other value used to read as yes -- `TrustServerCertificate=off`, an empty
 	// value, a typo -- and the connection then accepted any certificate, without a word.
@@ -693,49 +712,58 @@ string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_st
 		// part of it (review of #625).
 		return "TrustServerCertificate must be yes or no (also true / false, 1 / 0).";
 	}
-
-	// Spec 098 D1 / D3: Encrypt's words, and strict with an unverified certificate.
 	auto encrypt = params.find("encrypt");
-	if (encrypt != params.end()) {
-		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
-		const string encrypt_error = MSSQLParseEncryptMode(encrypt->second, mode);
-		if (!encrypt_error.empty()) {
-			return encrypt_error;
-		}
-		if (mode == tds::EncryptMode::Strict && trust != params.end() && FlagValue(trust->second)) {
-			return MSSQLStrictWithTrustError();
-		}
+	if (encrypt == params.end()) {
+		return "";
 	}
+	tds::EncryptMode mode = tds::EncryptMode::Mandatory;
+	const string encrypt_error = MSSQLParseEncryptMode(encrypt->second, mode);
+	if (!encrypt_error.empty()) {
+		return encrypt_error;
+	}
+	if (mode == tds::EncryptMode::Strict && trust != params.end() && FlagValue(trust->second)) {
+		return MSSQLStrictWithTrustError();
+	}
+	return "";
+}
 
-	// Spec 098 D3: ServerCertificate beside Encrypt and TrustServerCertificate. Strict with a pinned
-	// certificate is taken: the pin is how strict reaches a server whose certificate has no CA.
+//! ServerCertificate and TlsKeyExchange against the mode they are given beside (Encrypt absent = mandatory).
+//! Spec 098 D3: strict with a pinned certificate is taken -- the pin is how strict reaches a server whose
+//! certificate has no CA. Spec 098 D6: the key exchange policy.
+static string ValidateTlsPolicyParameters(const case_insensitive_map_t<string> &params) {
+	const tds::EncryptMode mode = EncryptModeOf(params);
 	auto pinned = params.find("servercertificate");
 	if (pinned != params.end()) {
-		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
-		if (encrypt != params.end()) {
-			MSSQLParseEncryptMode(encrypt->second, mode);  // its words were checked just above
-		}
+		auto trust = params.find("trustservercertificate");
 		const string pin_error =
 			MSSQLValidateServerCertificate(pinned->second, mode, trust != params.end() && FlagValue(trust->second));
 		if (!pin_error.empty()) {
 			return pin_error;
 		}
 	}
-
-	// Spec 098 D6: TlsKeyExchange against the mode it is given beside (Encrypt absent = mandatory).
 	auto key_exchange = params.find("tlskeyexchange");
 	if (key_exchange != params.end()) {
-		tds::EncryptMode mode = tds::EncryptMode::Mandatory;
-		if (encrypt != params.end()) {
-			MSSQLParseEncryptMode(encrypt->second, mode);  // its words were checked just above
-		}
-		const string policy_error = MSSQLValidateTlsKeyExchange(key_exchange->second, mode);
-		if (!policy_error.empty()) {
-			return policy_error;
-		}
+		return MSSQLValidateTlsKeyExchange(key_exchange->second, mode);
+	}
+	return "";
+}
+
+string MSSQLConnectionInfo::ValidateConnectionString(const string &connection_string, bool azure_auth) {
+	if (connection_string.empty()) {
+		return "Connection string cannot be empty.";
 	}
 
-	return "";	// Valid
+	// Parse based on format
+	case_insensitive_map_t<string> params = MSSQLParseConnectionParameters(connection_string);
+
+	string error = ValidateRequiredParameters(params, azure_auth);
+	if (error.empty()) {
+		error = ValidateEncryptParameters(params);
+	}
+	if (error.empty()) {
+		error = ValidateTlsPolicyParameters(params);
+	}
+	return error;  // empty: valid
 }
 
 //! A parameter's value, empty when it is not given.

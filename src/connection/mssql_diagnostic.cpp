@@ -128,6 +128,30 @@ unique_ptr<GlobalTableFunctionState> MSSQLPoolStatsFunction::InitGlobal(ClientCo
 
 	return std::move(gstate);
 }
+//! One pool's row. New columns go at the END: positions are what the binder's names line up with.
+static void WritePoolStatsRow(DataChunk &output, idx_t row, const string &pool_name, tds::ConnectionPool &pool) {
+	auto stats = pool.GetStats();
+	output.data[0].SetValue(row, Value(pool_name));	 // db
+	output.data[1].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.total_connections)));
+	output.data[2].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.idle_connections)));
+	output.data[3].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.active_connections)));
+	output.data[4].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.connections_created)));
+	output.data[5].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.connections_closed)));
+	output.data[6].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.acquire_count)));
+	output.data[7].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.acquire_timeout_count)));
+	output.data[8].SetValue(row, Value::BIGINT(stats.pinned_count));
+	output.data[9].SetValue(row, Value::BIGINT(static_cast<int64_t>(stats.creation_failures)));
+	output.data[10].SetValue(row, Value(pool.GetLastCreateError()));
+	const int64_t age_ms = pool.GetLastCreateErrorAgeMs();
+	output.data[11].SetValue(row, age_ms < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(age_ms));
+	// Spec 098 D5: what the pool's last successful login negotiated; NULL without TLS or before a login.
+	tds::TlsSessionInfo tls;
+	const bool encrypted = pool.GetLastLoginTls(tls) && tls.encrypted;
+	const Value none(LogicalType::VARCHAR);
+	output.data[12].SetValue(row, encrypted ? Value(tls.version) : none);
+	output.data[13].SetValue(row, encrypted ? Value(tls.cipher) : none);
+	output.data[14].SetValue(row, encrypted ? Value(tls.key_exchange) : none);
+}
 
 void MSSQLPoolStatsFunction::Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &gstate = input.global_state->Cast<MssqlPoolStatsGlobalState>();
@@ -145,28 +169,7 @@ void MSSQLPoolStatsFunction::Execute(ClientContext &context, TableFunctionInput 
 		try {
 			auto &catalog = Catalog::GetCatalog(context, Identifier(pool_name));
 			auto &mssql_catalog = catalog.Cast<MSSQLCatalog>();
-			auto &pool = mssql_catalog.GetConnectionPool();
-			auto stats = pool.GetStats();
-
-			output.data[0].SetValue(count, Value(pool_name));  // db
-			output.data[1].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.total_connections)));
-			output.data[2].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.idle_connections)));
-			output.data[3].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.active_connections)));
-			output.data[4].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.connections_created)));
-			output.data[5].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.connections_closed)));
-			output.data[6].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.acquire_count)));
-			output.data[7].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.acquire_timeout_count)));
-			output.data[8].SetValue(count, Value::BIGINT(stats.pinned_count));
-			output.data[9].SetValue(count, Value::BIGINT(static_cast<int64_t>(stats.creation_failures)));
-			output.data[10].SetValue(count, Value(pool.GetLastCreateError()));
-			const int64_t age_ms = pool.GetLastCreateErrorAgeMs();
-			output.data[11].SetValue(count, age_ms < 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(age_ms));
-			tds::TlsSessionInfo tls;
-			const bool encrypted = pool.GetLastLoginTls(tls) && tls.encrypted;
-			output.data[12].SetValue(count, encrypted ? Value(tls.version) : Value(LogicalType::VARCHAR));
-			output.data[13].SetValue(count, encrypted ? Value(tls.cipher) : Value(LogicalType::VARCHAR));
-			output.data[14].SetValue(count, encrypted ? Value(tls.key_exchange) : Value(LogicalType::VARCHAR));
-
+			WritePoolStatsRow(output, count, pool_name, mssql_catalog.GetConnectionPool());
 			count++;
 		} catch (...) {
 			// Catalog detached between InitGlobal and Execute — skip silently.
