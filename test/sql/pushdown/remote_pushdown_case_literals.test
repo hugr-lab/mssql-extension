@@ -1,0 +1,183 @@
+# name: test/sql/pushdown/remote_pushdown_case_literals.test
+# description: A CASE / COALESCE of integer literals only is typed as DuckDB types it (INTEGER, BIGINT past INTEGER's range) and goes to the server (TPC-H q12's sum(CASE … THEN 1 ELSE 0 END))
+# group: [pushdown]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# The writer types a constant from the branch that is not one; with integer literals only there was none, and the
+# statement was vetoed ("an expression of constants only"). Each literal is now an int (bigint) parameter, as DuckDB
+# types the expression, so the server's CASE has DuckDB's type, and an integer SUM over it is the known
+# SUM(CAST(… AS decimal(38,0))) read back as HUGEINT.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+SET mssql_remote_pushdown = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rcl_off (TYPE mssql);
+
+statement ok
+SET mssql_remote_pushdown = true;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rcl_on (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('rcl_on', 'DROP TABLE IF EXISTS dbo.rcl_t;
+	CREATE TABLE dbo.rcl_t (id int NOT NULL PRIMARY KEY, g int NOT NULL, k int NULL,
+		p varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NOT NULL);
+	INSERT INTO dbo.rcl_t VALUES (1, 1, 5, ''1-URGENT''), (2, 1, NULL, ''3-MEDIUM''), (3, 2, 2, ''2-HIGH''),
+		(4, 2, 9, ''5-LOW''), (5, 2, 7, ''1-URGENT''), (6, 3, 1, ''4-NOT SPEC'')');
+
+statement ok
+SELECT mssql_invalidate_cache('rcl_on');
+
+statement ok
+SELECT mssql_invalidate_cache('rcl_off');
+
+# q12's shape: a SUM of a CASE of 1 and 0, grouped. One statement.
+query II
+EXPLAIN SELECT g, sum(CASE WHEN p = '1-URGENT' OR p = '2-HIGH' THEN 1 ELSE 0 END) AS high FROM rcl_on.dbo.rcl_t GROUP BY g;
+----
+physical_plan	<REGEX>:.*SUM\(CAST\(CASE WHEN .* THEN @p2 ELSE @p3 END AS decimal\(38,0\)\)\).*GROUP BY \[g\].*
+
+query III
+SELECT g, sum(CASE WHEN p = '1-URGENT' OR p = '2-HIGH' THEN 1 ELSE 0 END) AS high, sum(CASE WHEN p <> '1-URGENT' AND p <> '2-HIGH' THEN 1 ELSE 0 END) AS low FROM rcl_on.dbo.rcl_t GROUP BY g ORDER BY g;
+----
+1	1	1
+2	2	1
+3	0	1
+
+# The same answer and the same types as the scan path (HUGEINT for the SUM), the statement pushed.
+query II
+EXPLAIN SELECT g, sum(CASE WHEN k > 3 THEN 1 ELSE 0 END) AS s, count(CASE WHEN k > 3 THEN 1 END) AS c FROM rcl_on.dbo.rcl_t GROUP BY g;
+----
+physical_plan	<REGEX>:.*Mssql Scan.*GROUP BY \[g\].*
+
+statement ok
+CREATE TABLE rcl_a AS SELECT g, sum(CASE WHEN k > 3 THEN 1 ELSE 0 END) AS s, count(CASE WHEN k > 3 THEN 1 END) AS c FROM rcl_on.dbo.rcl_t GROUP BY g;
+
+statement ok
+CREATE TABLE rcl_b AS SELECT g, sum(CASE WHEN k > 3 THEN 1 ELSE 0 END) AS s, count(CASE WHEN k > 3 THEN 1 END) AS c FROM rcl_off.dbo.rcl_t GROUP BY g;
+
+query T
+SELECT string_agg(column_type, ',') FROM (DESCRIBE rcl_a);
+----
+INTEGER,HUGEINT,BIGINT
+
+query II
+SELECT (SELECT count(*) FROM ((SELECT * FROM rcl_a EXCEPT ALL SELECT * FROM rcl_b) UNION ALL (SELECT * FROM rcl_b EXCEPT ALL SELECT * FROM rcl_a))), (SELECT string_agg(column_type, ',') FROM (DESCRIBE rcl_a)) = (SELECT string_agg(column_type, ',') FROM (DESCRIBE rcl_b));
+----
+0	true
+
+# A value of the CASE itself (under a TOP, which gains over the scan): INTEGER; a literal past INTEGER's range makes it
+# BIGINT, as in DuckDB.
+query II
+EXPLAIN SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END AS f FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*SELECT TOP \(10\) .*CASE WHEN .* THEN @p[0-9]+ ELSE @p[0-9]+ END AS \[f\].*
+
+query II
+EXPLAIN SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END AS f, CASE WHEN k > 3 THEN 3000000000 ELSE 0 END AS w, CASE WHEN k > 3 THEN 1 END AS n FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*SELECT TOP \(10\) .*
+
+statement ok
+CREATE TABLE rcl_c AS SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END AS f, CASE WHEN k > 3 THEN 3000000000 ELSE 0 END AS w, CASE WHEN k > 3 THEN 1 END AS n FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+
+statement ok
+CREATE TABLE rcl_d AS SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END AS f, CASE WHEN k > 3 THEN 3000000000 ELSE 0 END AS w, CASE WHEN k > 3 THEN 1 END AS n FROM rcl_off.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+
+query T
+SELECT string_agg(column_type, ',') FROM (DESCRIBE rcl_c);
+----
+INTEGER,INTEGER,BIGINT,INTEGER
+
+query II
+SELECT (SELECT count(*) FROM ((SELECT * FROM rcl_c EXCEPT ALL SELECT * FROM rcl_d) UNION ALL (SELECT * FROM rcl_d EXCEPT ALL SELECT * FROM rcl_c))), (SELECT string_agg(column_type, ',') FROM (DESCRIBE rcl_c)) = (SELECT string_agg(column_type, ',') FROM (DESCRIBE rcl_d));
+----
+0	true
+
+# Literal constants instead of parameters: CAST(1 AS int).
+statement ok
+SET mssql_scan_parameterize_filters = false;
+
+query II
+EXPLAIN SELECT g, sum(CASE WHEN k > 3 THEN 1 ELSE 0 END) AS s FROM rcl_on.dbo.rcl_t GROUP BY g;
+----
+physical_plan	<REGEX>:.*CASE WHEN .* THEN CAST\(1 AS int\) ELSE CAST\(0 AS int\) END.*
+
+query II
+SELECT g, sum(CASE WHEN k > 3 THEN 1 ELSE 0 END) AS s FROM rcl_on.dbo.rcl_t GROUP BY g ORDER BY g;
+----
+1	1
+2	2
+3	0
+
+statement ok
+RESET mssql_scan_parameterize_filters;
+
+# In a condition, in arithmetic: DuckDB's values.
+query T
+SELECT list(id ORDER BY id) FROM (SELECT id FROM rcl_on.dbo.rcl_t WHERE CASE WHEN k > 3 THEN 1 ELSE 0 END = 1 ORDER BY id LIMIT 10);
+----
+[1, 4, 5]
+
+query III
+SELECT id, CASE WHEN k > 3 THEN 1 ELSE 0 END * 2 AS d, g + CASE WHEN k > 3 THEN 10 ELSE 0 END AS e FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+----
+3	0	2
+4	2	12
+5	2	12
+
+# -2147483648 is a BIGINT literal to DuckDB (its parser keeps INTEGER for -2147483647 .. 2147483647): the CASE is a
+# bigint on the server too, and `- 1` does not overflow there.
+query II
+EXPLAIN SELECT id, CASE WHEN k > 3 THEN -2147483648 ELSE 0 END - 1 AS x FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*SELECT TOP \(10\) .*
+
+query II
+SELECT id, CASE WHEN k > 3 THEN -2147483648 ELSE 0 END - 1 AS x FROM rcl_on.dbo.rcl_t WHERE g = 2 ORDER BY id LIMIT 10;
+----
+3	-1
+4	-2147483649
+5	-2147483649
+
+# Not integer literals: a decimal and a string literal stay as they were (vetoed: their types are DuckDB's literal
+# rules, not one the writer gives), and the answers are DuckDB's.
+query II
+EXPLAIN SELECT g, sum(CASE WHEN k > 3 THEN 1.5 ELSE 0 END) AS s FROM rcl_on.dbo.rcl_t GROUP BY g;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+
+query II
+SELECT g, sum(CASE WHEN k > 3 THEN 1.5 ELSE 0 END) AS s FROM rcl_on.dbo.rcl_t GROUP BY g ORDER BY g;
+----
+1	1.5
+2	3.0
+3	0.0
+
+query II
+EXPLAIN SELECT id, CASE WHEN k > 3 THEN 'hi' ELSE 'lo' END AS f FROM rcl_on.dbo.rcl_t WHERE g = 1 ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+
+query II
+SELECT id, CASE WHEN k > 3 THEN 'hi' ELSE 'lo' END AS f FROM rcl_on.dbo.rcl_t WHERE g = 1 ORDER BY id;
+----
+1	hi
+2	lo
+
+statement ok
+SELECT mssql_exec('rcl_on', 'DROP TABLE dbo.rcl_t');
+
+statement ok
+DETACH rcl_on;
+
+statement ok
+DETACH rcl_off;

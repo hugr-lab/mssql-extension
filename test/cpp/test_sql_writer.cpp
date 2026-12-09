@@ -590,8 +590,20 @@ int main() {
 	ExpectSql("SELECT CASE WHEN flag THEN id END AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN [id] ELSE NULL END AS [c] FROM [dbo].[t]");
 	ExpectSql("SELECT id FROM t WHERE flag LIMIT 1", "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([flag] = 1)");
-	ExpectVeto("SELECT CASE WHEN flag THEN 1 END FROM t LIMIT 1");	// constants only: no type to give them
-	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");				// an int is not a condition
+	// Integer literals only: typed as DuckDB types the expression (its literals' own: INTEGER, BIGINT past INTEGER's
+	// range, -2147483648 included), int / bigint parameters; anything else among them, or nothing but NULL, vetoes.
+	ExpectSql("SELECT CASE WHEN flag THEN 1 END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN @p0 ELSE NULL END AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT CASE WHEN flag THEN 1 ELSE 0 END AS c FROM t LIMIT 1", "@p0 int, @p1 int");
+	ExpectParams("SELECT CASE WHEN flag THEN 3000000000 ELSE 0 END AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
+	ExpectParams("SELECT CASE WHEN flag THEN -2147483648 ELSE 0 END AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
+	ExpectSql("SELECT CASE WHEN flag THEN 1 ELSE 0 END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN CAST(1 AS int) ELSE CAST(0 AS int) END AS [c] FROM [dbo].[t]",
+			  false);
+	ExpectVeto("SELECT CASE WHEN flag THEN 9223372036854775808 ELSE 0 END AS c FROM t LIMIT 1");  // HUGEINT
+	ExpectVeto("SELECT CASE WHEN flag THEN 1.5 ELSE 0 END AS c FROM t LIMIT 1");				  // a decimal
+	ExpectVeto("SELECT CASE WHEN flag THEN NULL END AS c FROM t LIMIT 1");						  // no type at all
+	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");							   // an int is not a condition
 	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE amount END FROM t LIMIT 1");  // int and decimal
 	ExpectVeto("SELECT coalesce(name, code) FROM t LIMIT 1");					   // two collations
 	// A code-page varchar in a computed value: transcoded by its wire collation (spec
