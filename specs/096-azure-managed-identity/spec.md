@@ -4,8 +4,9 @@ Status: **approved by the owner** on #678 on 2026-12-06 at the thirteenth revisi
 fourteenth, of the same day, which folds in the answers given with the approval: Q12 to Q22, each as
 proposed, and one rule the owner asked for (§ D0b: a login beside a token with more than a minute left
 takes it at once). The fifteenth revision, of 2026-12-09, answers the design review of the fourteenth
-(roborev job 2876) and opens one question, Q23: ATTACH's collation login under `lazy_validation`.
-Tracked in
+(roborev job 2876) and opened one question, Q23: ATTACH's collation login under `lazy_validation`.
+The sixteenth, of the same day, records the owner's answers to it and to Q22's narrowing; no question
+is open. Tracked in
 #515 (§ Azure AD authentication,
 next release); the report behind it is #656. Line references into the code were taken at main `adee0c29`
 (the files cited are unchanged at `b8694d7f`); § D7's references into the documents at `c2eb4fc0`. The
@@ -20,7 +21,8 @@ owner's three reviews of the sixth, seventh and eighth on #678, which the earlie
 The tenth answers an independent read of the ninth (no finding above medium); the eleventh the design
 review of the tenth (job 2804); the twelfth is the owner's answers; the thirteenth the owner's read of
 the twelfth and an independent one; the fourteenth the owner's answers to Q12 to Q22; the fifteenth the design review of the
-fourteenth (job 2876). § Revisions lists what moved.
+fourteenth (job 2876); the sixteenth the owner's answers to Q23 and Q22's narrowing. § Revisions lists
+what moved.
 
 Markers: **[doc]** Microsoft Learn product documentation, linked under § Sources; **[measure]** to be
 measured on a real Azure resource or against duckdb-azure before the PR that depends on it (§ Measurements);
@@ -309,7 +311,7 @@ sharing goes.
     failure is the login's failure), one leader with the other first logins waiting on it, the budget
     and no interrupt. That acquisition sets the binding (§ D6), and from PR 5 it is the one that runs
     `Choosing`, with the short probe;
-  - **the first pool login is usually ATTACH's own** (derived; question Q23). With the catalog
+  - **the first pool login is usually ATTACH's own** (the owner's answer to Q23). With the catalog
     enabled, which is the default, `MSSQLCatalog::Initialize` reads the database's collation through
     the pool whatever the validation setting says (`mssql_catalog.cpp:456, 510-518`), and a login
     that fails there is dropped without a word (`if (!connection) return;`). So under
@@ -318,10 +320,10 @@ sharing goes.
     swallowed, as today, and the first query's login acquires again and reports it. What Q11 asked
     for holds: an identity endpoint not ready at boot does not fail the ATTACH. What it costs is
     stated, not hidden: such an ATTACH waits out the token's budget before it returns, and a wrong
-    client secret is tried once, silently, at ATTACH. Proposed: keep the collation query where it
-    is. The alternative moves it to the catalog's first use, a change to `Initialize` PR 1b would
-    carry, after which ATTACH reaches no token source at all. Only with `catalog false` does the
-    first acquisition wait for a query today;
+    client secret is tried once, silently, at ATTACH. The collation query stays where it is: no
+    change to `Initialize` in this spec. Reading the collation at the catalog's first use under
+    `lazy_validation`, after which ATTACH would reach no token source at all, is a separate change,
+    outside it. Only with `catalog false` does the first acquisition wait for a query;
   - **`interactive` keeps acquiring at ATTACH,** under `lazy_validation` too: a pool login cannot
     prompt. A chain that holds `interactive` anywhere counts as `interactive` here (the owner's answer
     to Q13): deferred, `CHAIN 'cli;interactive'` with no `az` login would reach `interactive` from a pool
@@ -705,8 +707,8 @@ relies on each.
   backoff inside the deadline, since the endpoint fetches a new token once its own has expired. If
   the deadline comes first the acquisition is `Failed`, naming the endpoint and the token's
   remaining life, and the login fails with that reason and not with the server's reset. The rule is
-  the managed-identity sources' alone (derived, a narrowing of Q22's answer for the owner to
-  confirm): theirs are the endpoints with a cache of their own, and theirs the requests § D1 retries
+  the managed-identity sources' alone (confirmed by the owner, 2026-12-09, as Q22's answer
+  narrowed): theirs are the endpoints with a cache of their own, and theirs the requests § D1 retries
   (Q19). The others do as today and do not ask again: `PROVIDER access_token` hands its fixed token
   until its `exp` (`azure_token.cpp:458`), where a retry would read the same value until the budget
   ran out and fail a login that works now; a service principal, `env` and the workload-identity
@@ -1156,7 +1158,8 @@ what closes #656: PR 2 for a VM, PR 6 for Arc. Both are in this release (Q5).
 
 ### Answered
 
-The owner answered Q1 to Q11 on #678 on 2026-12-02 and Q12 to Q22 on 2026-12-06, with the approval.
+The owner answered Q1 to Q11 on #678 on 2026-12-02, Q12 to Q22 on 2026-12-06, with the approval, and
+Q23 on 2026-12-09.
 Each answer is recorded here and built into the section named.
 
 - **Q1: what PR 5 changes for existing `credential_chain` secrets.** As proposed, all five, with a
@@ -1221,35 +1224,39 @@ Each answer is recorded here and built into the section named.
 - **Q21: the budget against the metadata service's documented retry time.** One budget for every
   source, and the note in `AZURE.md` (§ D1).
 - **Q22: a token handed back inside its last minute.** Not accepted: retried inside the deadline, then
-  a failure by name (§ D4). The fifteenth revision applies it to the managed-identity sources alone
-  and leaves the others as today, a fixed `access_token` above all; marked derived there, for the
-  owner to confirm.
+  a failure by name (§ D4). Narrowed in the fifteenth revision and confirmed by the owner on
+  2026-12-09: the rule is the managed-identity sources' alone. A `PROVIDER access_token` secret
+  stays accepted until its `exp`, the sources Q19 sends once stay sent once, and `cli` keeps no
+  deadline.
 - **Asked for with the approval: a login beside a held token.** A login beside a token with more than
   a minute left takes it at once and does not wait for the refill in flight; only a login with less
   than a minute left waits (§ D0b). The thirteenth revision had left this for the owner to weigh.
 - **Left as it was:** loopback only for App Service's endpoint; the platform's PR brings the
   measurement (§ D1).
+- **Q23: ATTACH's collation login under `lazy_validation`** (answered 2026-12-09; raised by the design
+  review of the fourteenth revision). With the catalog enabled ATTACH reads the database's collation
+  through the pool whatever the validation setting says, and drops a login that fails
+  (`mssql_catalog.cpp:456, 510-518`), so its collation login is the first pool login and makes the
+  first acquisition. **The query stays at ATTACH:** no change to `Initialize` in spec 096. An
+  endpoint not ready at boot does not fail the ATTACH; the ATTACH waits out the token's budget, and
+  a wrong client secret is tried once in silence before the first query reports it. Q16's refusal is
+  met only after such a failure, or under `catalog false`. Reading the collation at the catalog's
+  first use is a separate change, outside this spec (§ D0b).
 
 ### Open
 
-- **Q23: ATTACH's collation login under `lazy_validation`** (needed by PR 1b; from the design review
-  of the fourteenth revision, which found it in three revisions running). With the catalog enabled
-  ATTACH reads the database's collation through the pool whatever the validation setting says, and
-  drops a login that fails (`mssql_catalog.cpp:456, 510-518`). So "acquires nothing at ATTACH" holds
-  for ATTACH's token step and not for ATTACH: its collation login is the first pool login and makes
-  the first acquisition (§ D0b).
-  - **Keep the collation query at ATTACH** (proposed). No change to `Initialize`. The endpoint not
-    ready at boot does not fail the ATTACH, which is what Q11 asked for; the ATTACH waits out the
-    token's budget, with no interrupt, and a wrong client secret is tried once in silence before the
-    first query reports it. Q16's refusal is then met only after such a failure, or under `catalog
-    false`.
-  - **Move it to the catalog's first use.** ATTACH then reaches no token source, returns at once,
-    and Q16's refusal is the usual answer to a renewal right after a lazy ATTACH. `Initialize`
-    changes, and every reader of the collation has to ask for it; PR 1b would carry that.
+None.
 
 ## Revisions
 
-**Fifteenth (this one).** From the design review of the fourteenth revision (roborev job 2876: one
+**Sixteenth (this one).** The owner's answers of 2026-12-09 on #678 to what the fifteenth asked.
+No design change; the text states both as decided and § Questions has none open.
+- **Q23:** the collation query stays at ATTACH, with no change to `Initialize` in this spec; reading
+  it at the catalog's first use is a separate change, outside it (§ D0b, § Questions);
+- **Q22's narrowing confirmed:** the retry of a token inside its last minute is the managed-identity
+  sources' alone (§ D4, § Questions).
+
+**Fifteenth.** From the design review of the fourteenth revision (roborev job 2876: one
 medium, five low; the three earlier reviews it says went unanswered were not read for the thirteenth
 and fourteenth).
 - **ATTACH's collation login is the first pool login** with the catalog enabled, under
