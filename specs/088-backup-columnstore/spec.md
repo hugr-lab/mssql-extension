@@ -717,7 +717,7 @@ Costs follow E5§7, without its NCCI share.
      bytes came (`test_backup_columnstore`); the VLD bound (`test_backup_cs_vld`). `fuzz_backup_cs_container` reads a
      segment's head, both forms, from the input and from its content: a prefix, never a read past them.
 
-   Left: 7c's rowgroup elimination (the owner, 2026-12-08: after this). A CCI whose delta store holds values off row
+   Left (7c, the rowgroup elimination, is built: below): a CCI whose delta store holds values off row
    (cs_basic) is refused under a small `max_memory` (2-16 MB): the scan's off-row slots take half the room past its
    chunk, and a compressed rowgroup's open finds the rest too small (main alike).
 
@@ -732,6 +732,70 @@ Costs follow E5§7, without its NCCI share.
      vectors that reference it;
    - (max) values off row batched per chunk;
    - 7c: rowgroup elimination with filter pushdown, measured.
+
+   **7c, built (2026-12-08; the owner: after the memory of task 7's follow-up):** a compressed rowgroup no row of which
+   can pass the query's filters is not read. Not a pushdown of the filters into the reader (085's deferred one, the
+   owner's of 2026-11-19): no filter is taken, the rows are the filters' over every rowgroup.
+   - The scan reads the query's filters (`pushdown_complex_filter`) and takes none: each stays in the plan, DuckDB applies
+     it to every row as before. One that reads one column of the table -- nothing volatile, no parameter, not a
+     locator -- is kept in the bind data (`RowgroupFilter`: its catalog column, the expression with the column as the
+     input's first). Compared by `Equals`; not serialized: a plan deserialized reads every rowgroup, its filters still
+     above it. DuckDB's common-subplan optimizer matches plans by their serialized bytes, so two scans under other
+     filters match; it shares no plan of one operator, and a larger one holding the scan holds the `LogicalFilter`
+     right above it, which keeps the filters (none is taken), so the two differ (review of the rebased 7c).
+   - At Init a compressed rowgroup is ruled out where a kept filter is false or NULL for every value its segment's min
+     and max allow: `min_data_id` / `max_data_id` (the values' domain under encodings 1, 2 and 4: task 2's finding)
+     put in the column's record form and staged through its kernel as its values are (`SegmentStatistics`), NULLs
+     always possible (a segment the reader cannot decode is read as NULL, D5, whatever its `has_nulls`: review of the
+     rebased 7c), and checked by DuckDB's own `ExpressionFilter::CheckExpressionStatistics`, as DuckDB
+     checks its row groups' zone maps. Nothing is ruled out by: a string column (encoding 3's min and max are ids) or
+     encoding 5; a float or a datetimeoffset under encodings 1 and 2 (their bounds' order, a float's bits and an
+     offset in the top bits, is measured under encoding 4 only: cs_enc_wide's negative floats and offsets); a bound
+     out of the column's width (`RecordForm::Fits`, as SegmentValues reads such an id as NULL), one the kernel reads as
+     NULL (D8's range), or a max below the min. A delta store is always read. The rowgroups ruled out leave the
+     progress's count; the scan logs how many (INFO: "N of M compressed rowgroups ruled out by the query's filters").
+   - Measured (main, with #750, against this, 16 threads, interleaved: three runs locally, six behind a link; the lab's
+     CCI of 10M rows built with MAXDOP 4, its ids spread over the rowgroups, and the same rows ordered by a datetime2
+     column, `ORDER (c)`, MAXDOP 1, which SQL Server sorts in part; MS_XPRESS; 2026-12-10):
+
+   | filter | ruled out | local | 20 ms | 100 ms |
+   |---|---|---|---|---|
+   | `id` in a 1% range | 8 of 12 | 0.135-0.155 / 0.126-0.130 s | 1.49-1.68 (one 2.85) / 1.42-1.51 (one 1.94) s | 3.57-3.97 / 4.04-4.25 s |
+   | `c` in one month | 5 of 10 | 0.158-0.191 / 0.156-0.158 s | 1.27-1.68 / 1.23-1.65 s | 3.41-4.48 / 3.22-3.75 s |
+   | `d < 0` (no row) | 12 of 12 | 0.038-0.040 / 0.001-0.002 s | | |
+
+   The `id` range at 20 ms: 86 / 57 GETs, 180.4 / 119.5 MB, 2.5 / 0.6 s of CPU. Over a link a scan is bound by its
+   rounds, not its bytes: the rowgroups left are read side by side as all of them were, and behind 100 ms no faster
+   (the `id` range about a tenth slower, as before #750: fewer rowgroups, fewer reads side by side; not separated
+   further); what is ruled out is its bytes and its decode. Behind a link of limited bandwidth (R2 from a desk) the
+   bytes are the time. Locally the `id` range gains less than on main before #750 (0.14-0.16 / 0.08-0.10 s then):
+   the rowgroups left take longer each since (not separated further).
+   - Tests: `test_backup_cs_rows` filters each column of the three encodings' twins (24 types, NULLs) at its heap's
+     min and max by each comparison and IS NULL / IS NOT NULL -- 962 filters, the heaps' counts --, each column past its
+     max, its rowgroup ruled out but for the columns named with no statistics (a float or a datetimeoffset under
+     encodings 1 and 2, a datetime2(7) out of TIMESTAMP_NS's range; under `datetime2_7_as 'timestamp'` it rules out),
+     and a filter its rows pass keeping it; `mssql_backup_columnstore_elimination.test`:
+     cs_part's two partitions each ruled out by the other's range (its delta stores read), filters at and past the
+     bounds against the twin both ways, cs_addcol's columns added after compression (a segment all NULL: its bounds
+     no values) under NULL-sensitive and compound filters, a LEFT JOIN, `datetime2_7_as 'timestamp'` at its max and
+     past it, two scans of one table under other filters in one query, a parameter, a locator, an attached backup.
+     The oracle lane (`compare_rows.py`) filters each numeric, date and time column of every CCI at its min and max by
+     each comparison: the count through the scan against the same under a LIMIT (no rowgroup ruled out), on every
+     server version's metadata.
+   - The review of the change found no row lost (its own 266 filters of every shape over the twins -- COALESCE,
+     IS DISTINCT FROM, NOT IN, CASE, TRY_CAST, NaN and infinity --, 39 over an all-NULL segment, 19 plan shapes, four
+     time zones); built from it: a float's and a datetimeoffset's bounds used under encoding 4 only, bounds checked to
+     fit and to be ordered (a max below the min would make DuckDB's monotone-function propagation throw), the column
+     map read once a partition, the progress, the oracle's check.
+   - The review of it rebased on #750 (2026-12-10): no row lost. Built from it: NULLs always possible in a segment's
+     statistics (a segment the reader cannot decode is read as NULL, D5: `IS NULL` would have lost its rows); the
+     progress's ruled out rows less their partition's delete bitmap's tuples (they were counted with them, the
+     progress past its end); the `datetime2_7_as 'timestamp'` check with constant bounds (a scalar subquery's is a
+     filter over two tables, not kept); the statistics checked to be there (each twin column past its max), not only
+     never wrong; the common-subplan wording above.
+   - Not done: a rowstore's partitions ruled out by their boundaries (the same check over a partition function's
+     boundaries; a string key's collation is not DuckDB's order), and DuckDB's own row-group pruner for an ORDER BY ...
+     LIMIT (`get_partition_stats` / `set_partitions_to_scan`).
 
 8. Oracle matrix (E5's scripts) and the five fuzz harnesses — 6 d
 

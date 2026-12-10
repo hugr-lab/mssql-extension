@@ -380,6 +380,32 @@ def main():
                     status = "DIFF"
                     failures.append(f"{where}: _mssql_lob in {lob[0]['compressed_maps']} compressed rows, which "
                                     f"have none")
+                # Spec 088 task 7c: a compressed rowgroup ruled out by its segment's min and max must hold no row the
+                # filter passes, on every server's metadata. Each numeric, date and time column filtered at its own
+                # min and max: the count through the scan (rowgroups ruled out) against the same over the scan under a
+                # LIMIT (no filter reaches it, none ruled out).
+                bounded = ("BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE",
+                           "DECIMAL", "DATE", "TIME", "TIMESTAMP")
+                for c in columns:
+                    if not c["decodable"]:
+                        continue
+                    name = ident(c["name"])
+                    ok_b, b = session.query(f"SELECT min({name})::VARCHAR AS lo, max({name})::VARCHAR AS hi, "
+                                            f"typeof(any_value({name})) AS t FROM {scan}")
+                    if not ok_b or b[0]["lo"] is None or not str(b[0]["t"]).startswith(bounded) or \
+                            str(b[0]["t"]).startswith("TIME WITH"):
+                        continue
+                    for bound in (b[0]["lo"], b[0]["hi"]):
+                        k = f"CAST({sql_string(bound)} AS {b[0]['t']})"
+                        for op in ("=", "<", "<=", ">", ">="):
+                            ok_e, e = session.query(
+                                f"SELECT (SELECT count(*) FROM {scan} WHERE {name} {op} {k}) AS ruled, "
+                                f"(SELECT count(*) FROM (SELECT {name} FROM {scan} LIMIT 9223372036854775807) "
+                                f"WHERE {name} {op} {k}) AS every")
+                            if not ok_e or e[0]["ruled"] != e[0]["every"]:
+                                status = "DIFF"
+                                failures.append(f"{where}: rowgroups ruled out by {c['name']} {op} {bound}: "
+                                                f"{e if not ok_e else e[0]}")
             else:
                 ok, lob = session.query(f"SELECT count(*) AS n, count(_mssql_lob) AS maps FROM {scan}")
                 ok_long, long_rows = (session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(long_sql)})")

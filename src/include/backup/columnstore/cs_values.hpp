@@ -63,6 +63,9 @@ struct RecordForm {
 	void Pack(int64_t canonical, uint8_t *out) const;
 	//! What a time's 100 ns (datetimeoffset's 10 ms) are divided by for the column's scale.
 	uint64_t TimeDivisor() const;
+	//! Whether `canonical` is a value of this form: an integer, a date's days, a decimal's magnitude within the width
+	//! (a wider one, packed, would be another value; SegmentValues reads such an id as NULL, D5).
+	bool Fits(uint64_t canonical) const;
 	bool Floating() const {
 		return kind == RecordKind::Float || kind == RecordKind::Real;
 	}

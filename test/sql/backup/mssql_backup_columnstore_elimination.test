@@ -1,0 +1,200 @@
+# name: test/sql/backup/mssql_backup_columnstore_elimination.test
+# description: spec 088 task 7c -- a clustered columnstore's compressed rowgroups ruled out by the query's filters, on test/data/backup/columnstore (2022)
+# group: [backup]
+#
+# The scan reads the query's filters (pushdown_complex_filter) and takes none: each stays in the plan and DuckDB applies
+# it to every row. A filter on one column rules out a compressed rowgroup whose segment's min and max admit no row of it
+# (DuckDB's statistics check); a delta store is always read. So the rows are those of the same filter over the table's
+# heap twin, rowgroups ruled out or not. No SQL Server.
+
+require mssql
+
+statement ok
+SET VARIABLE b = 'test/data/backup/columnstore/columnstore_full.bak';
+
+statement ok
+SET logging_storage = 'memory';
+
+statement ok
+SET logging_level = 'info';
+
+statement ok
+SET enable_logging = true;
+
+# cs_part: two partitions (RANGE RIGHT FOR VALUES (1000)), a compressed rowgroup each and a delta store each (a row
+# inserted after the rebuild). A filter on the key rules out the other partition's rowgroup, never its delta store.
+query III
+SELECT count(*), min(id), max(id) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id < 1000;
+----
+990	1	999
+
+query III
+SELECT count(*), min(id), max(id) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id >= 1000;
+----
+992	1000	2000
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.cs_part: 1 of 2 compressed rowgroups ruled out%';
+----
+2
+
+# The same rows as the heap twin's under the same filters, past the bounds and at them.
+foreach w i>9000 i>=9000 i<3 i<=3 i=3 bi<0 d52>999.99 dt<DATE'1900-01-01'
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense') WHERE ${w}
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense_rows') WHERE ${w}))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense_rows') WHERE ${w}
+	EXCEPT ALL SELECT * FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense') WHERE ${w}));
+----
+0
+
+endloop
+
+# IS NULL rules no rowgroup out: a segment the reader cannot decode is read as NULL (D5), whatever its has_nulls.
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense') WHERE i IS NULL),
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense_rows') WHERE i IS NULL);
+----
+272	272
+
+# Columns added after compression: the old rowgroup's segment of `n` all NULL (its bounds no values), of `d` its
+# default; the rows the heap twin's under filters at, past and across their values, NULL-sensitive ones included.
+foreach w n>5000 n<5001 n=0 n>=0 d=42 d<42 d>5040 coalesce(n,0)=0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE ${w}
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE ${w}))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE ${w}
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE ${w}));
+----
+0
+
+endloop
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n IS NULL
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n IS NULL))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n IS NULL
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n IS NULL));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n IS NOT NULL
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n IS NOT NULL))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n IS NOT NULL
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n IS NOT NULL));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n IS DISTINCT FROM 5001
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n IS DISTINCT FROM 5001))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n IS DISTINCT FROM 5001
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n IS DISTINCT FROM 5001));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n > 5000 OR n IS NULL
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n > 5000 OR n IS NULL))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE n > 5000 OR n IS NULL
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE n > 5000 OR n IS NULL));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE d = 42 AND n > 5010
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE d = 42 AND n > 5010))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE d = 42 AND n > 5010
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE d = 42 AND n > 5010));
+----
+0
+
+query I
+SELECT (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE d < 42 OR d > 5039
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE d < 42 OR d > 5039))
+	+ (SELECT count(*) FROM (SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol_rows') WHERE d < 42 OR d > 5039
+	EXCEPT ALL SELECT * FROM mssql_backup_scan('test/data/backup/columnstore/columnstore_more_full.bak', 'dbo', 'cs_addcol') WHERE d < 42 OR d > 5039));
+----
+0
+
+# A filter on the CCI's side of a LEFT JOIN, and under datetime2_7_as 'timestamp' (its values truncated, as its bounds).
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') p
+	LEFT JOIN mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') q ON p.id = q.id AND q.id >= 1000
+	WHERE q.id IS NULL;
+----
+990
+
+# The bound a constant: a scalar subquery's is a second table's column, a filter not kept (review of the rebased 7c).
+# d27's max is 00:50:00.1234567, read as 00:50:00.123456: the rowgroup is kept at it and ruled out past it.
+statement ok
+CALL truncate_duckdb_logs();
+
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense', datetime2_7_as := 'timestamp')
+	WHERE d27 >= TIMESTAMP '2021-03-03 00:50:00.123456'),
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense_rows', datetime2_7_as := 'timestamp')
+	WHERE d27 >= TIMESTAMP '2021-03-03 00:50:00.123456');
+----
+1	1
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_enc_dense', datetime2_7_as := 'timestamp')
+	WHERE d27 > TIMESTAMP '2021-03-03 00:50:00.123456';
+----
+0
+
+query II
+SELECT count(*) FILTER (message LIKE '%dbo.cs_enc_dense: 0 of 1 compressed rowgroups ruled out%'),
+	count(*) FILTER (message LIKE '%dbo.cs_enc_dense: 1 of 1 compressed rowgroups ruled out%')
+	FROM duckdb_logs;
+----
+1	1
+
+# Two scans of one table under other filters in one query are two scans: neither takes the other's ruling out.
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id < 1000),
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id >= 1000);
+----
+990	992
+
+query I
+SELECT count(*) FROM (SELECT id FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id < 1000
+	UNION ALL SELECT id FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id >= 1000);
+----
+1982
+
+# A filter with a parameter rules nothing out (not kept), and is applied as any.
+statement ok
+PREPARE below AS SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE id < $1;
+
+query I
+EXECUTE below(1000);
+----
+990
+
+# A filter on a locator (a virtual column) rules nothing out, and is applied as any.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('b'), 'dbo', 'cs_part') WHERE _mssql_page LIKE '02%';
+----
+1980
+
+# An attached backup's table: the same.
+statement ok
+ATTACH 'test/data/backup/columnstore/columnstore_full.bak' AS cs_el (TYPE mssql_backup);
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query III
+SELECT count(*), min(id), max(id) FROM cs_el.dbo.cs_part WHERE id >= 1000;
+----
+992	1000	2000
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%dbo.cs_part: 1 of 2 compressed rowgroups ruled out%';
+----
+1

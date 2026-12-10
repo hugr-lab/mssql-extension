@@ -1813,6 +1813,9 @@ flowchart LR
   -- each run no further than the window takes --, their leaves one window. Not a value behind a 16-byte root pointer
   (text, ntext, image; a MAX type stored out of row): its length is its root's, and its walk reads a large one ahead
   alone.
+  A clustered columnstore's compressed rowgroup that no row of the query's filters can come from is not read (spec 088
+  task 7c): the scan reads the filters (`pushdown_complex_filter`, none taken) and checks each one-column filter against
+  the segment's min and max (`SegmentStatistics`, DuckDB's `CheckExpressionStatistics`) when it lists its pieces.
   A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
   side on DuckDB's ASYNC pool (`BlobReadRunner`); since task 7's follow-up a segment is not held whole -- its tree
   mapped (`MapLobLeaves`), its head read, its words or VLD pages read through its leaves a window at a time

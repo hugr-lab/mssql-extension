@@ -458,6 +458,11 @@ held, or in DuckDB's memory (named by its row's `_mssql_rid`, its page and slot,
 sizes), or whose stored pieces do not form its tree. A backup taken under writes is read as its data pages hold it, which may differ
 from what `RESTORE` makes of it by replaying the log tail: each table says whether it does (next section).
 
+A query's filters skip a clustered columnstore's compressed rowgroups that cannot hold a row they pass: a filter on one
+column -- a comparison, a range, `IN` -- against each rowgroup's segment's minimum and maximum, for the numeric, date
+and time columns (not strings; `IS NULL` skips none). The filters are still applied to every row read, so the rows are the
+same; the rowgroups skipped are not read nor decoded (`duckdb_logs` says how many, at the INFO level).
+
 The oracle lane restores every fixture backup of SQL Server 2017 to 2025 and compares each table's
 rows with `mssql_backup_scan`'s, both ways, through `TYPE mssql`.
 

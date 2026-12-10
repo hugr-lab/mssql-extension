@@ -577,6 +577,129 @@ int main() {
 				  retried);
 	}
 
+	std::cout << "Rowgroup elimination (spec 088 task 7c): each column filtered at its bounds, the heap's rows"
+			  << std::endl;
+	{
+		// A rowgroup is ruled out by its segment's min and max read as the column reads: a bound read off by a step (a
+		// scale, a unit, an offset) rules out one that holds rows at it. So each column of the encodings' twins is
+		// filtered at its heap's min and max by each comparison, and IS NULL / IS NOT NULL: the counts the heap's.
+		size_t checks = 0, unequal = 0;
+		std::string first;
+		auto rows = [&](const std::string &sql) {
+			std::vector<std::vector<std::string>> out;
+			auto r = con.Query(sql);
+			if (r->HasError()) {
+				out.push_back({"error: " + r->GetError()});
+				return out;
+			}
+			while (auto chunk = r->Fetch()) {
+				for (idx_t i = 0; i < chunk->size(); i++) {
+					std::vector<std::string> row;
+					for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
+						const Value v = chunk->GetValue(c, i);
+						row.push_back(v.IsNull() ? "NULL" : v.ToString());
+					}
+					out.push_back(row);
+				}
+			}
+			return out;
+		};
+		auto count = [&](const std::string &table, const std::string &where) {
+			return rows("SELECT count(*) FROM mssql_backup_scan('" + PATH + "', 'dbo', '" + table + "') WHERE " +
+						where)[0][0];
+		};
+		// And each column past its max: its rowgroup ruled out but where its statistics are none (a float or a
+		// datetimeoffset under encodings 1 and 2, a datetime2(7) out of TIMESTAMP_NS's range), named below: the
+		// statistics checked to be there, not only never wrong (review of the rebased 7c).
+		con.Query("SET logging_storage = 'memory'");
+		con.Query("SET logging_level = 'info'");
+		con.Query("SET enable_logging = true");
+		std::string kept_past_max;
+		auto ruled_out_one = [&]() {
+			return !rows("SELECT 1 FROM duckdb_logs WHERE message LIKE '%1 of 1 compressed rowgroups ruled out%'")
+						.empty();
+		};
+		for (const auto &twin : std::vector<std::pair<std::string, std::string>>{{"cs_enc_dense", "cs_enc_dense_rows"},
+																				 {"cs_enc_few", "cs_enc_few_rows"},
+																				 {"cs_enc_wide", "cs_enc_wide_rows"}}) {
+			const auto columns =
+				rows("SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan('" + PATH +
+					 "', 'dbo', '" + twin.second + "'))");
+			for (const auto &column : columns) {
+				const std::string name = "\"" + column[0] + "\"";
+				const std::string type = column[1];
+				const auto bounds = rows("SELECT min(" + name + ")::VARCHAR, max(" + name +
+										 ")::VARCHAR FROM "
+										 "mssql_backup_scan('" +
+										 PATH + "', 'dbo', '" + twin.second + "')");
+				std::vector<std::string> wheres = {name + " IS NULL", name + " IS NOT NULL"};
+				for (size_t b = 0; b < 2; b++) {
+					if (bounds[0][b] == "NULL") {
+						continue;
+					}
+					const std::string k = "CAST('" + bounds[0][b] + "' AS " + type + ")";
+					for (const char *op : {"=", "<", "<=", ">", ">="}) {
+						wheres.push_back(name + " " + op + " " + k);
+					}
+				}
+				for (const auto &where : wheres) {
+					const std::string mine = count(twin.first, where), heap = count(twin.second, where);
+					checks++;
+					if (mine != heap || mine.rfind("error", 0) == 0) {
+						unequal++;
+						first = first.empty() ? twin.first + " WHERE " + where + ": " + mine + " / " + heap : first;
+					}
+				}
+				if (bounds[0][1] != "NULL") {
+					con.Query("CALL truncate_duckdb_logs()");
+					count(twin.first, name + " > CAST('" + bounds[0][1] + "' AS " + type + ")");
+					kept_past_max += ruled_out_one() ? "" : twin.first + "." + column[0] + " ";
+				}
+			}
+		}
+		Check(kept_past_max ==
+				  "cs_enc_dense.f cs_enc_dense.r cs_enc_dense.o0 cs_enc_dense.o2 cs_enc_few.f cs_enc_few.r "
+				  "cs_enc_few.o0 cs_enc_few.o2 cs_enc_few.f10 cs_enc_few.r10 "
+				  "cs_enc_wide.d27 ",
+			  "a filter past a column's max rules its rowgroup out but where it has no statistics (" + kept_past_max +
+				  ")");
+		// datetime2(7) as TIMESTAMP (microseconds) holds the years TIMESTAMP_NS does not (cs_enc_few's every one,
+		// none read above, cs_enc_wide's bounds): its bounds then rule out.
+		std::string d27_kept;
+		for (const char *table : {"cs_enc_few", "cs_enc_wide"}) {
+			const std::string scan =
+				std::string("mssql_backup_scan('") + PATH + "', 'dbo', '" + table + "', datetime2_7_as := 'timestamp')";
+			const std::string heap = std::string("mssql_backup_scan('") + PATH + "', 'dbo', '" + table +
+									 "_rows', datetime2_7_as := 'timestamp')";
+			const std::string max = rows("SELECT max(d27)::VARCHAR FROM " + heap)[0][0];
+			const std::string at = rows("SELECT count(*) FROM " + scan + " WHERE d27 >= TIMESTAMP '" + max + "'")[0][0],
+							  at_heap =
+								  rows("SELECT count(*) FROM " + heap + " WHERE d27 >= TIMESTAMP '" + max + "'")[0][0];
+			con.Query("CALL truncate_duckdb_logs()");
+			const std::string past =
+				rows("SELECT count(*) FROM " + scan + " WHERE d27 > TIMESTAMP '" + max + "'")[0][0];
+			d27_kept += at != at_heap || past != "0" || !ruled_out_one()
+							? std::string(table) + " " + at + "/" + at_heap + "/" + past + " "
+							: "";
+		}
+		Check(d27_kept.empty(), "datetime2(7) as TIMESTAMP: kept at its max, ruled out past it (" + d27_kept + ")");
+		Check(checks > 300 && unequal == 0, std::to_string(checks) +
+												" filters at the columns' bounds, the heaps' counts (" +
+												std::to_string(unequal) + " unequal) " + first);
+		// And it does rule out: a filter past a column's max reads no rowgroup.
+		con.Query("CALL truncate_duckdb_logs()");
+		const std::string none = count("cs_enc_dense", "i > 2147483646"),
+						  kept = count("cs_enc_dense", "i <= 2147483646");
+		std::string log;
+		for (const auto &row : rows("SELECT message FROM duckdb_logs WHERE message LIKE '%ruled out%'")) {
+			log += row[0] + " | ";
+		}
+		Check(none == "0" && kept != "0" && log.find("1 of 1 compressed rowgroups ruled out") != std::string::npos &&
+				  log.find("0 of 1 compressed rowgroups ruled out") != std::string::npos,
+			  "a filter past a column's max rules its rowgroup out, one its rows pass keeps it (" + log + ")");
+		con.Query("SET enable_logging = false");
+	}
+
 	std::cout << "RowgroupReader: projection (D4) and the delete bitmap" << std::endl;
 	{
 		// cs_basic's COMPRESSED rowgroup 1: read with every column, with id alone, and with none (count(*)).
