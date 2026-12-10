@@ -267,6 +267,10 @@ bool NodeWriter::WriteTableColumn(idx_t index, Operand &out) {
 	// A derived table's integer SUM: decimal(38,0) on the wire, HUGEINT here.
 	out.result_type = cast_of_[index].id() != LogicalTypeId::INVALID ? cast_of_[index] : LogicalType::INVALID;
 	out.cast_result = cast_of_[index].id() != LogicalTypeId::INVALID;
+	// It stays a division / floating-point aggregate outside its node, as a scalar subquery's result does: an
+	// aggregate over it would count the server's NULL where DuckDB has inf (review of #760).
+	out.division = divergent_of_[index];
+	out.approximate = divergent_of_[index];
 	return true;
 }
 

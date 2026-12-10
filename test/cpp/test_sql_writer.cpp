@@ -1168,6 +1168,18 @@ int main() {
 	ExpectVeto("SELECT s.id FROM (SELECT id, id / amount AS r FROM t) s WHERE s.r > 1");
 	ExpectVeto("SELECT s.id FROM (SELECT id, id / amount AS r FROM t) s ORDER BY s.r LIMIT 2");
 	ExpectVeto("SELECT coalesce(s.r, -1) FROM (SELECT id, id / amount AS r FROM t) s");
+	ExpectVeto("SELECT coalesce(s.r, s.id) FROM (SELECT id, id / tiny AS r FROM t) s");
+	// Nor COUNT's operand: the server's COUNT skips the NULL DuckDB counts as inf (review of #760). Grouped, over a
+	// window, two levels down; a floating-point aggregate too, the two sharing one flag.
+	ExpectVeto("SELECT count(s.r) FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT s.id, count(s.r) AS c FROM (SELECT id, id / tiny AS r FROM t) s GROUP BY s.id");
+	ExpectVeto("SELECT count(s.r) OVER () AS c FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT count(s.r) FROM (SELECT d.r FROM (SELECT id / tiny AS r FROM t) d) s");
+	ExpectVeto("SELECT count(s.a) FROM (SELECT id, avg(ratio) AS a FROM t GROUP BY id) s");
+	// Refused before it too: the column's type is unknown outside its node (arithmetic, SUM, MAX).
+	ExpectVeto("SELECT count(s.r + 1) FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT sum(s.r) FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT max(s.r) FROM (SELECT id, id / tiny AS r FROM t) s");
 	ExpectVeto("SELECT s.id FROM (SELECT id, avg(ratio) AS a FROM t GROUP BY id) s WHERE s.a > 1");
 	ExpectSql(
 		"SELECT s.r FROM (SELECT id, id / amount AS r FROM t) s LIMIT 1",

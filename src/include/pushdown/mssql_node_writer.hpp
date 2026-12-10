@@ -617,7 +617,8 @@ private:
 	//! Per flat column: a derived table's column, already read by its node.
 	std::vector<bool> already_read_;
 	//! Per flat column: a derived table's division or floating-point
-	//! aggregate -- a value, never a condition's operand outside its node.
+	//! aggregate -- a value, never a condition's or an aggregate's operand
+	//! outside its node (WriteTableColumn sets the operand's flags from it).
 	std::vector<bool> divergent_of_;
 	//! A USING column's name -> the column an unqualified reference to it
 	//! means: the left side's (USING in a RIGHT / FULL join is vetoed).
