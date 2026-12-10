@@ -675,6 +675,7 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 	}
 	return "TLS handshake failed: " + tls.GetLastError();
 }
+
 // What a refused policy means for the user: the post-quantum policy's, or a group list's.
 static std::string KeyExchangeRefusalAdvice(const TlsOptions &options, bool pq) {
 	if (!pq) {

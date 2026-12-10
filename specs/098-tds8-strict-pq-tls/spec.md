@@ -443,7 +443,8 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 
 - `TlsFraming::Direct` in `TdsSocket::EnableTls`; ALPN as plain data on `TlsOptions`, set by
   `EstablishSession` (the TLS layer learns no TDS version). LOGIN7's version rides `Login7Features`, which
-  every builder already takes; `AcceptAcknowledgedVersion` checks the LOGINACK at the three login sites.
+  every builder already takes; `AcceptAcknowledgedVersion` checks the LOGINACK at the three login sites
+  (since PR 8 it only notes another version, as a warning; since the split it is `NoteAcknowledgedVersion`).
   D2a's `AppendLogin7Prefix` and `TdsVersionFor(EncryptMode)` were NOT built: the version became one more
   field of `Login7Features`, and no shared-prefix function was added.
 - **ALPN:** a missing selection is accepted and logged, another protocol refused; decided on the 2025

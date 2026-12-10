@@ -164,6 +164,7 @@ static void SecretString(const KeyValueSecret &secret, const char *key, string &
 		out = value.ToString();
 	}
 }
+
 //! Encrypt's value (spec 098 D1), shared by the connection string, the URI (`encrypt`, `ssl`, `use_ssl`) and
 //! the secret's `encrypt`. "true" / "yes" / "1" / "mandatory": TDS 7.4 with TLS. "false" / "no" / "0": off.
 //! "strict": TDS 8.0. "optional" is refused by name: the Microsoft drivers' Optional still encrypts the
@@ -223,6 +224,7 @@ string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode) {
 	}
 	return "";
 }
+
 #ifdef _WIN32
 // A drive with a root ("C:\\x", "C:/x") or a UNC name ("\\\\server\\share\\x").
 static bool IsAbsoluteWindowsPath(const string &path) {
@@ -288,6 +290,7 @@ static void SecretBool(const KeyValueSecret &secret, const char *key, bool &out)
 		out = value.GetValue<bool>();
 	}
 }
+
 static void ThrowIfRefused(const string &error) {
 	if (!error.empty()) {
 		throw InvalidInputException("MSSQL Error: %s", error);

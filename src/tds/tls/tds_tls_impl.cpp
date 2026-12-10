@@ -193,6 +193,7 @@ static int CustomBioWrite(BIO *bio, const char *data, int len) {
 
 	return static_cast<int>(ret);
 }
+
 // The read through the caller's callback (the TDS-wrapped TLS handshake). 0 from it is "nothing yet".
 static int ReadThroughCallback(BIO *bio, TlsImplContext &impl, char *buf, int len) {
 	MSSQL_TLS_DEBUG_LOG(3, "CustomBioRead: using custom callback, len=%d, timeout=%d", len, impl.current_timeout_ms);
@@ -658,6 +659,7 @@ static bool IsServerName(const std::string &name) {
 	}
 	return !IsIpLiteral(name);
 }
+
 // The name sent as SNI (Server Name Indication). HostNameInCertificate when it is set, as go-mssqldb
 // does (spec 098, open question 10): through a tunnel or to an IP literal the host dialled is `localhost`
 // or an address, which a proxy that routes by SNI cannot use, and the name the user gave for the
@@ -1268,6 +1270,7 @@ static size_t CountPemBlocks(const std::string &bytes) {
 	}
 	return count;
 }
+
 // The certificate of a file that is one PEM block; null when that block is not a certificate.
 static X509 *ParsePemCertificate(const std::string &bytes) {
 	BIO *memory = BIO_new_mem_buf(bytes.data(), static_cast<int>(bytes.size()));

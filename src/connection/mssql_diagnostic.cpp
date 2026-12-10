@@ -128,6 +128,7 @@ unique_ptr<GlobalTableFunctionState> MSSQLPoolStatsFunction::InitGlobal(ClientCo
 
 	return std::move(gstate);
 }
+
 //! One pool's row. New columns go at the END: positions are what the binder's names line up with.
 static void WritePoolStatsRow(DataChunk &output, idx_t row, const string &pool_name, tds::ConnectionPool &pool) {
 	auto stats = pool.GetStats();
