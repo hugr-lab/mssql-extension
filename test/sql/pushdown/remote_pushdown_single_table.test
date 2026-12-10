@@ -1081,7 +1081,7 @@ SELECT mssql_exec('rp_off', 'DROP TABLE dbo.rp_ins; DROP TABLE dbo.rp_ctas');
 statement error
 SELECT * FROM mssql_scan('rp_on', 'SELECT 1 AS a', column_types := ['DATE']);
 ----
-is described as INTEGER and cannot be read as DATE
+mssql_scan: column 1 "a" is described by the server as INTEGER and cannot be read as DATE (column_types)
 
 statement error
 SELECT * FROM mssql_scan('rp_on', 'SELECT 1 AS a', column_types := ['INTEGER', 'INTEGER']);

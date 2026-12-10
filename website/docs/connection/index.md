@@ -372,6 +372,19 @@ SQL Server Browser (UDP 1434) at ATTACH time:
 ATTACH 'Server=myhost\SQLEXPRESS;Database=mydb;User Id=sa;Password=...' AS db (TYPE mssql);
 ```
 
+A secret takes the instance in its `host`, with no `port`:
+
+```sql
+CREATE SECRET express (TYPE mssql, host 'myhost\SQLEXPRESS', database 'mydb', user 'sa', password '...');
+ATTACH '' AS db (TYPE mssql, SECRET express);
+```
+
+**An explicit port wins over the instance name**, as in SqlClient: with `Server=myhost\SQLEXPRESS,1433`, or a
+secret's `port` beside such a `host`, the Browser is not asked and the connection goes to that port (1433 is the
+default instance, not `SQLEXPRESS`). The ATTACH logs a WARNING naming the instance and the port; leave the port out
+to reach the instance by its name. Named-instance resolution is available since v0.2.2 (DuckDB 1.5.5 and later);
+DuckDB 1.5.4 and older get mssql 0.2.1 or older from the community repository.
+
 In environments that strip outbound UDP 1434, set
 `mssql_named_instance_resolution = false` — a named instance then errors
 instead of silently trying port 1433 — and connect with an explicit

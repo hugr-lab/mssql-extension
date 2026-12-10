@@ -749,6 +749,48 @@ static bool StreamFitsTrustedShape(const vector<LogicalType> &declared, const MS
 	return true;
 }
 
+// Issue #554: what to do when a result's column types are not the ones declared for it -- a catalog's, which the
+// remote-pushdown rewriter passes, or a user's own. The two causes: a table changed outside the catalog, which it
+// can forget; or a view whose metadata on the server is stale -- a column of a table under it changed type and the
+// view (not schema-bound) still declares the old one in sys.columns, where the catalog reads it -- which only the
+// server can refresh.
+static constexpr const char *STALE_SHAPE_HINT =
+	"If a table it reads was changed outside this catalog, call mssql_invalidate_cache(). If it reads a view, the "
+	"view's metadata on the server may be stale (a column of a table under it changed type): run EXEC "
+	"sp_refreshview '<schema>.<view>' on the server, then mssql_invalidate_cache()";
+
+// Issue #554: where a stream does not fit its declared shape, named -- the columns StreamFitsTrustedShape refuses,
+// each with the type declared, the server's type and the type it reads as, at most three of them. The two whole
+// type lists said it too, as two lists of 71 entries to compare by eye.
+static string TrustedShapeMismatch(const vector<LogicalType> &declared, const MSSQLResultStream &stream) {
+	auto &types = stream.GetColumnTypes();
+	auto &metadata = stream.GetColumnMetadata();
+	auto &names = stream.GetColumnNames();
+	if (declared.size() != types.size() || metadata.size() != types.size() || names.size() != types.size()) {
+		return StringUtil::Format("it returned %llu column(s), and %llu are declared",
+								  static_cast<unsigned long long>(types.size()),
+								  static_cast<unsigned long long>(declared.size()));
+	}
+	string out;
+	idx_t mismatched = 0;
+	constexpr idx_t SHOWN = 3;
+	for (idx_t i = 0; i < declared.size(); i++) {
+		if (ColumnTypeFits(types[i], declared[i], metadata[i].type_id == tds::TDS_TYPE_DATETIME2)) {
+			continue;
+		}
+		if (mismatched < SHOWN) {
+			out += StringUtil::Format("%scolumn %llu \"%s\" is declared %s, and the server sent %s (read as %s)",
+									  mismatched ? "; " : "", static_cast<unsigned long long>(i + 1), names[i],
+									  declared[i].ToString(), metadata[i].GetSqlTypeName(), types[i].ToString());
+		}
+		mismatched++;
+	}
+	if (mismatched > SHOWN) {
+		out += StringUtil::Format("; and %llu more", static_cast<unsigned long long>(mismatched - SHOWN));
+	}
+	return out;
+}
+
 // Spec 081: whether some column of a stream can be read into `declared` --
 // the types the TDS decoder produces (TypeConverter), plus what ColumnTypeFits
 // reads them into: the TIMESTAMP variants and GEOMETRY. Anything else (a
@@ -911,7 +953,7 @@ static bool HasColumnTypes(const TableFunctionBindInput &input) {
 // NVARCHAR cast still MSSQL_VARCHAR(n), geometry GEOMETRY). The describe
 // stays the check at init.
 static void ApplyColumnTypes(ClientContext &context, const TableFunctionBindInput &input, MSSQLScanBindData &bind_data,
-							 vector<LogicalType> &return_types) {
+							 vector<LogicalType> &return_types, const char *function) {
 	auto it = input.named_parameters.find("column_types");
 	if (it == input.named_parameters.end() || it->second.IsNull()) {
 		return;
@@ -930,8 +972,15 @@ static void ApplyColumnTypes(ClientContext &context, const TableFunctionBindInpu
 		auto type = TypeFromName(wanted[i].ToString(), context);
 		const bool datetime2 = i < bind_data.described_datetime2.size() && bind_data.described_datetime2[i];
 		if (!ColumnTypeFits(described[i], type, datetime2)) {
-			throw InvalidInputException("mssql_scan: column %llu is described as %s and cannot be read as %s",
-										(unsigned long long)(i + 1), described[i].ToString(), type.ToString());
+			// Issue #554: the column named, and the causes. The remote-pushdown rewriter passes the catalog's
+			// types here (a pushed statement it cannot type whole: a cast-back sum beside them), so a view whose
+			// server-side metadata is stale fails here at bind, as the trusted shape fails at execution.
+			const string name = i < bind_data.column_names.size() ? bind_data.column_names[i] : string();
+			throw InvalidInputException(
+				"%s: column %llu \"%s\" is described by the server as %s and cannot be read as "
+				"%s (column_types). %s",
+				function, (unsigned long long)(i + 1), name, described[i].ToString(), type.ToString(),
+				STALE_SHAPE_HINT);
 		}
 		return_types[i] = type;
 	}
@@ -1253,7 +1302,7 @@ unique_ptr<FunctionData> MSSQLScanBind(ClientContext &context, TableFunctionBind
 	BindDescribedScan(context, "mssql_scan", *bind_data, no_params, return_types, names);
 	ReserveAliases(input, bind_data->column_names, names);
 	RequireResultSet(return_types, "mssql_scan");
-	ApplyColumnTypes(context, input, *bind_data, return_types);
+	ApplyColumnTypes(context, input, *bind_data, return_types, "mssql_scan");
 	return std::move(bind_data);
 }
 
@@ -1281,7 +1330,7 @@ unique_ptr<FunctionData> MSSQLScanParamsBind(ClientContext &context, TableFuncti
 	BindDescribedScan(context, "mssql_scan_params", *bind_data, params, return_types, names);
 	ReserveAliases(input, bind_data->column_names, names);
 	RequireResultSet(return_types, "mssql_scan_params");
-	ApplyColumnTypes(context, input, *bind_data, return_types);
+	ApplyColumnTypes(context, input, *bind_data, return_types, "mssql_scan_params");
 	return std::move(bind_data);
 }
 
@@ -1452,11 +1501,12 @@ unique_ptr<GlobalTableFunctionState> MSSQLScanInitGlobal(ClientContext &context,
 					.Cast<MSSQLCatalog>()
 					.GetDescribeCache()
 					.Clear();
+				// Issue #554: the column named, with both of its types, and the two causes (STALE_SHAPE_HINT).
 				throw InvalidInputException(
-					"%s: the statement returned (%s), which its declared columns (%s) cannot read; statement: %s. If "
-					"a table it reads was changed outside this catalog, call mssql_invalidate_cache()",
-					bind_data.trusted_function, TypeListToString(stream->GetColumnTypes()),
-					TypeListToString(bind_data.return_types), statement);
+					"%s: the statement's result does not fit the columns declared for it: "
+					"%s. Statement: %s. %s",
+					bind_data.trusted_function, TrustedShapeMismatch(bind_data.return_types, *stream), statement,
+					STALE_SHAPE_HINT);
 			}
 		} else if (names_differ || !StreamMatchesBoundShape(described, *stream) ||
 				   !StreamMatchesDatetime2(bind_data.described_datetime2, *stream)) {

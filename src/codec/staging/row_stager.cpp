@@ -288,11 +288,16 @@ void FinalizeFallbackColumn(const ColumnStaging &st, idx_t count, const tds::Col
 		// Anything else would be writing one physical type into another. The
 		// pre-staging path dispatched on the TDS type here and corrupted the
 		// vector; naming the mismatch is strictly better.
+		// Issue #554: the server's type by its T-SQL name, and every cause: the catalog's entry stale (a table
+		// changed outside it), the server's own view metadata stale (a column under the view changed type; only
+		// sp_refreshview mends it, re-attaching reads the same sys.columns), or a view that casts the column.
 		throw InvalidInputException(
-			"MSSQL: column '%s' is declared %s in the catalog but SQL Server returned TDS type 0x%02X. This happens "
-			"when a VIEW casts a column and the cached catalog is stale. Re-attach the database, or use mssql_scan() "
-			"with an explicit CAST.",
-			col.name, out.GetType().ToString(), col.type_id);
+			"MSSQL: column '%s' is declared %s in the catalog, and SQL Server sent %s (TDS type 0x%02X). If a table "
+			"it reads was changed outside this catalog, call mssql_invalidate_cache(). If it is a view's, the "
+			"view's metadata on the server may be stale (a column of a table under it changed type): run EXEC "
+			"sp_refreshview '<schema>.<view>' on the server, then mssql_invalidate_cache(); a view that casts the "
+			"column is read with mssql_scan() and an explicit CAST.",
+			col.name, out.GetType().ToString(), col.GetSqlTypeName(), col.type_id);
 	}
 	for (idx_t row = 0; row < count; row++) {
 		if (!st.IsValid(row)) {
