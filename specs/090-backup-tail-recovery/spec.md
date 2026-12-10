@@ -58,6 +58,9 @@ log backups (R§8 phase 4 stays out).
   page, which no MODIFY_ROW sets: 4 of ddl_window's 262 allocation units were short of them against RESTORE's
   `sys.system_internals_allocation_units`; its layout, the same on 2019, 2022 and 2025: @48 u32 the field, @64
   u32 + @68 u16 the row's auid, @72 the new page pointer, @80 the old, @88 u32 the field's offset in the record).
+  *Amended by PR 4b (E26)*: a ROW / PAGE rowset's records are redone in their ROW form, and PAGE compression adds an
+  eighth operation, `LOP_COMPRESSION_INFO` (no transaction, slot -1, a 52-byte fixed part): `Compress_Page` and
+  `Copy_CompressionInfo` set the page's CI, `Reset_PageModCnt` changes nothing a reader reads.
 
 - **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
   refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
@@ -532,6 +535,38 @@ log backups (R§8 phase 4 stays out).
     rowgroups its tail changes until the ROW / PAGE redo. generate.sh skips the fixture there, and compare_rows.sh
     adds it from 2019 (`RECOVERY_2019`).
   - **Left:** the delete bitmap on top of the PAGE redo, and 2017 with it.
+  - *The split* (owner, 2026-12-10): the columnstore part is the 097 session's (#767: a CCI's delta stores, the
+    tuple mover's segments, and one coverage rule, `KeepsFromRecovery`: a unit guarded for its records alone that the
+    tail holds no record of is exact as copied). ROW / PAGE and undo by key are this spec's other PRs. ADR / RCSI stay
+    after the release.
+  - *ROW / PAGE, measured first* ([E26](../085-backup-reader-core/research/experiments/E26-compressed-log.md), 2022
+    and 2025). The log speaks ROW form:
+    - a row image is the record's ROW form, but a split's moves into a page with a CI, which are in PAGE form and
+      flagged `0x10` in the fixed part's last byte;
+    - `MODIFY_COLUMNS` of a PAGE rowset (flag `0x20`) carries its ranges in the ROW form;
+    - PAGE compression adds `LOP_COMPRESSION_INFO`, of no transaction. `Compress_Page` and `Copy_CompressionInfo`
+      log the new CI only (the page's records re-encoded are not logged); `Reset_PageModCnt` resets the CI's
+      modification count.
+
+    A page's PAGE encoding is a function of its CI: every record of every page of `p_c`, `p_vk`, `p_h` and `r_c` was
+    rebuilt byte for byte from its row's values and the CI (`p_c`: 10,620 values, 3,540 records), on 2022 and 2025.
+    So redo keeps a compressed page's records in **ROW form**:
+    - a copy's PAGE records are turned into ROW form against its CI;
+    - a `0x10` image is turned into ROW form against the page's current CI;
+    - `COMPRESSION_INFO` sets that CI;
+    - a ghost is CD type 3.
+
+    The page is **rendered in PAGE form again** against its current CI by that rule: in ROW form it would not fit
+    (`p_c` holds about 440 records a page compressed, `r_c` about 200 uncompressed), while the server's page held the
+    same records encoded the same way. Undo works on the same ROW-form images, and a key is read from them. New
+    code: a CD record writer and the PAGE encoder (086's `CdRow` gives a value's ROW form only inside its read today).
+  - *Order:* **4a**, undo by key for every key shape, on uncompressed rowsets first. The key is read by the record's
+    layout (variable-length columns, a uniquifier, NULLs), and a row is found by its stored key. A re-insert is placed
+    in key order for the fixed types (the datetime family, uniqueidentifier in the server's byte-group order,
+    decimal, money). A string key's re-insert where the ghost is gone stays unrecoverable by name: a collation's order
+    is not reproduced, and only the one case is refused, not the unit beforehand (owner, 2026-12-10). Then **4b**,
+    ROW and PAGE together on the one ROW-form model. That lifts the `guarded_by_records` mark #767 (open) puts on their
+    units; #767's delete bitmap (PAGE-compressed) and a 2017 CCI (whose `syscsrowgroups` is compressed) wait on 4b too.
 - Then chain mode (DQ-52).
 
 ## Rules
@@ -550,7 +585,7 @@ MODIFY_ROW `[before, after, key, lock, …]`. Every fact **(2025)**.
 |---|---|
 | FORMAT_PAGE (0x01) | an empty page, allocated: TEXT_MIX for context 5, TEXT_TREE for 6, data otherwise |
 | INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. *Amended by PR 4a (E27)*: a row the server put into a ghost's slot is marked so (u16 @58 of the fixed part, 0x2; the same on 2019, 2022 and 2025) -- a re-insert after a delete, equal in bytes or only under the key's collation (a case or trailing-space variant), and a rollback's compensation -- and replaces the ghost whatever its key's bytes (it went in beside it: every later record of the page a slot off); the key match stays for an unmarked one. Undo of a clustered insert makes it a ghost, as the server's compensation does, marked or not (review of #773: on a version logging no mark the same-key re-insert's ghost would be lost), so the delete undone after it finds its ghost. Heap / LOB: set the slot |
-| DELETE_ROWS (0x03) | context 19: the record's type becomes 6 (ghost); clustered: remove the slot (shift); heap / LOB: free the slot |
+| DELETE_ROWS (0x03) | context 19: the record's type becomes 6 (ghost) -- a CD record's type bits 2-4 become 3 (E26, PR 4b); clustered: remove the slot (shift); heap / LOB: free the slot |
 | MODIFY_ROW (0x04) | replace **`size` (u16 @58)** bytes at `offset` (u16 @56) with the after image — not `len(before)`: a compensation record has an empty before-image (5 rows damaged otherwise). On a LOB fragment (record type 4, context 5 / 6) rewrite its u16 length @2 (21 LOB values wrong otherwise) |
 | MODIFY_COLUMNS (0x06) | element 0 = offset pairs, element 1 = replaced lengths, after images at elements 5 + 2i; ranges applied last to first |
 | DELETE_SPLIT (0x0b) | remove `rows` (u16 @54) slots from slot s |
@@ -694,8 +729,8 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
 
 | case | why | detection | extension |
 |---|---|---|---|
-| ROW-compressed rowset with tail records | byte-range redo applies to CD records as they are (E6§5), but record lengths need 086's CD walk | `cmprlevel` 1 | ROW and PAGE together 2–3 wk (E6§5), after 086 PR 1–2; ROW is the smaller part |
-| PAGE-compressed rowset with tail records | the anchor and dictionary need their own operations | `cmprlevel` 2 | (with ROW) |
+| ROW-compressed rowset with tail records | byte-range redo applies to CD records as they are (E6§5), but record lengths need 086's CD walk | `cmprlevel` 1 | ROW and PAGE together (PR 4b, E26: the records kept in ROW form) |
+| PAGE-compressed rowset with tail records | `LOP_COMPRESSION_INFO` (a new CI, not logged re-encodings), PAGE-form split moves (E26) | `cmprlevel` 2 | (with ROW) |
 | ADR, RCSI, snapshot isolation | in-row version tags change record lengths; ADR reverts logically from the version store | version tags (statusA 0x40) in records the tail touches; a boot-page flag to locate | 3–4 wk |
 | DDL in the tail | catalog pages would need redo | row operations on catalog base tables beyond the counters plain DML writes (which ones it writes is measured first, task 9) | 1–2 wk |
 | TDE | the log tail is encrypted (087 D9) | 087 | after E10 |
