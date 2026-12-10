@@ -152,8 +152,10 @@ A float16 column stays unpushed, as D2 says.
     - **a condition** is a superset that keeps the row, written as `CASE WHEN <outside> THEN 1 WHEN <widened
       condition> THEN 1 ELSE 0 END = 1`. A CASE, not an AND / OR, because the server does not promise to
       short-circuit those.
-    - **an ORDER BY** puts the row last, before NULL, as the largest distances. This is the server's order:
-      no UNION ALL, owner. Such a row does not reach `TOP (k)`.
+    - **an ORDER BY** puts the row after every row with a distance, in either direction, and NULL where the
+      query puts it. This is the server's order: no UNION ALL, owner. Such a row does not reach `TOP (k)` unless
+      fewer rows with a distance exist.
     - **a result column** (079 writer, P1b) gets its value from DuckDB, over a hidden copy of the vector.
-- **The zero test is `VECTOR_NORM(v, 'norminf') = 0`.** It falls outside the range too.
+- **The zero test is `VECTOR_NORM(v, 'norminf') = 0`.** For a cosine it falls outside the range too (its lower
+  end is 2^-30); a euclidean or dot range has no lower end, and a zero vector is computed there as DuckDB does.
 - **float16 is not pushed.**

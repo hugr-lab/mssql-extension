@@ -1207,7 +1207,7 @@ jobs:
           MSSQL_TEST_DB: master
           MSSQL_TEST_SQLSERVER_2025: "1"
           MSSQL_TEST_SUITE_DIR: test/sql/types_2025
-          MSSQL_MIN_TEST_CASES: "3"
+          MSSQL_MIN_TEST_CASES: "5"
         run: |
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           scripts/ci/integration_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension ./unittest/unittest

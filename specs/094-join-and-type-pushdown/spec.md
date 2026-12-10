@@ -4,8 +4,9 @@ Status: draft, 2026-11-24, revised 2026-11-26 on the third review of #622 (D0, t
 only; the TOP N path's parameters; the EMPTY / degenerate spatial constants; off switches) and 2026-11-28 on
 the fourth (P0 without D0, an optional wrapper anywhere in a conjunction, #642 merged, D0's allow-list, a distance
 as an approximate value, NULL shapes). DQ-1 and DQ-2
-were decided by the owner on 2026-11-24 for cosine. Both were revisited after X1b (euclidean and dot are
-not exact either) and still await the owner's confirmation for those two. DQ-2's 079 path (no TopN: the
+were decided by the owner on 2026-11-24 for cosine, revisited after X1b (euclidean and dot are not exact
+either) and confirmed for all three on 2026-12-10, with X1c / X1d measured (`measured/X1c-X1d.md`): the guard,
+the server's order with no UNION ALL, and P1 split into P1a and P1b (below). DQ-2's 079 path (no TopN: the
 server's order and values) is the owner's of 2026-11-25. DQ-3 is open. From #515 (the umbrella): its runtime join filters (level 0),
 the vector pushdown (#363) and the spatial items, with the owner's direction of 2026-11-20 ("research
 what can be pushed, and filter hints such as a bbox to help spatial joins"). Measured: `measured/X1-X3.md`
@@ -108,6 +109,13 @@ than the filter it stands for and lose nothing: DuckDB evaluates `optional` as a
   - EXPLAIN shows the kept filter above the scan;
   - NOT over the predicate, and an OR with an unencodable child: not pushed.
 - **It lands with whichever of P1 / P2 goes first;** the other builds on it.
+- **As built (P1a).** `ExpressionEncodeResult::superset`; `ExpressionEncodeContext::allow_superset` (not
+  inherited; AND / OR hand it to their children) and `FilterEncoder::EncodeExpression`'s refusal without it.
+  The scan's slot is `superset_where_clause` with `superset_expressions` (serialised, 111 / 112), its
+  parameters in the complex clause's set. The de-duplication misses when DuckDB rewrites a kept expression
+  between passes (`0.5 > d` into `d < 0.5`, a BETWEEN split): the superset is then sent twice, sound but
+  redundant. A keyless DELETE over a vector column is refused before any filter (a vector is never a row
+  key), so that test is a DELETE over a keyed table, which deletes exactly DuckDB's rows.
 
 ### D1 (P0): DuckDB's join filters rendered, never a narrower answer
 
@@ -274,48 +282,43 @@ the two runs that measured them.
   - as a condition, in the catalog scan only (below).
   
   `array_inner_product` is pushed as `-VECTOR_DISTANCE('dot', …)`.
-- **How q travels: to measure (X1c) before P1.**
-  - The plan is a parameter, `CAST(@q AS vector(n))`.
-  - The first candidate is its float32 bytes as `varbinary`. But V6's precedent does not carry over: V6
-    is the bulk wire under a declared `vector(n)` (TYPE_INFO 0xA5), and V6 case 6 shows varbinary refused
-    where it is the declared type (206, "varbinary is incompatible with vector"). Whether the CAST accepts
-    a varbinary RPC parameter has not been run; X1 used only a `vector(3)` variable.
-  - The fallbacks: the JSON text as `nvarchar` (9 significant digits round-trip a float32), or a 0xF5
-    parameter under VECTORSUPPORT.
-  - The TOP N path has no parameter channel today. `bind_data.order_by_clause` is a plain string, appended
-    at init and serialised, and the path always removes the TopN, so keeping it over `TOP (k)` (DQ-2) is a
-    new mode as well.
-  - P1 gives the path parameters of its own, serialised with the clause. A 1536-dimension literal in the
-    text would compile a plan per query vector.
-- **A prepared kNN is out of scope** (review of #622, N6). `ORDER BY array_cosine_distance(v, $q) LIMIT k`
-  is pushed by neither path:
-  - the catalog scan's arm needs a `BoundConstantExpression`, and a `$q` is never folded
-    (`BoundParameterExpression::IsFoldable()` is false at the pin);
-  - the 079 writer pushes no `$n` parameter.
-  
-  It is the usual client form, so P1 pins the non-push with a test, and a later step may resolve the
-  constant at init. X8 runs that shape too, to show what it costs.
-- **NULL and NaN placement, emulated.**
-  - ASC: `ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, CASE WHEN VECTOR_NORM(v, 'norm2') = 0 THEN 1
-    ELSE 0 END, VECTOR_DISTANCE(…)` for cosine: the NaN ones after the others, before NULL, which is
-    DuckDB's order.
-  - DESC: the NaN ones first and NULL still last.
-  - An explicit NULLS FIRST / LAST moves the NULL term; each direction keeps NaN as the largest value.
-  - A constant zero vector is not pushed. For two columns the zero test is on either norm.
-- **A zero vector outside ORDER BY (cosine).**
-  - A condition `>` / `>=` adds `OR VECTOR_NORM(v, 'norm2') = 0`: DuckDB keeps the row for any threshold,
-    the server's 1.0 drops it for one of 1 or more. `<` / `<=` need nothing: the server keeps a row DuckDB
-    drops, and DuckDB re-checks.
-  - A result column in the 079 writer: T-SQL `float` holds no NaN, so the distance is sent as `CASE WHEN
-    <zero> THEN NULL ELSE VECTOR_DISTANCE(…) END` with a hidden bit column for `<zero>`, and a projection
-    over the vehicle restores `'nan'::FLOAT` (as the HUGEINT `sum` is cast back over it).
+- **How q travels (measured X1c, built in P1a).**
+  - Not as varbinary: SQL Server converts neither way between `varbinary` and `vector` (529), from a
+    literal, a variable or an `sp_executesql` parameter alike.
+  - A typed `@q vector(n)` parameter (owner, 2026-12-10): VECTORTYPE (0xF5), the header-and-elements bytes
+    the reader decodes and the bulk wire writes, on a session the server acknowledged VECTORSUPPORT on; its
+    JSON text as `nvarchar` otherwise, which the server converts to the declared type exactly (2000 of 2000
+    distances bit-equal, subnormals and a negative zero kept). `tds::Request::rpc_body_vector`, picked per
+    session by `Request::BodyFor`. float16 always as text (the server acknowledges version 1). The server
+    CPU of the two forms is alike (3.49 against 3.57 ms per kNN over 2000 rows of 1536); the bytes, 6 KB
+    against 37 KB.
+  - The TOP N path's parameters are numbered in the scan's complex-clause set at the optimizer (after the
+    filters' and before the simple filters' of init), and serialised with it; the TopN is kept over
+    `TOP (k)` (DQ-2).
+- **A prepared kNN is pushed** (measured in P1a; review of #622, N6 expected otherwise). DuckDB plans a
+  prepared statement at EXECUTE with the value bound, so the scan's filter and TOP N arms see a constant:
+  `vector_pushdown.test` and `vector_knn.test` pin it, the latter executing one prepared kNN with two q.
+  The 079 writer's `$n` parameters are P1b's question.
+- **The guard (measured X1c; owner, 2026-12-10).** The server computes in float32 too, but outside the
+  normal range it is not DuckDB: an overflowing euclidean or dot is error 8115 (DuckDB: inf); a cosine whose
+  norms overflow or underflow is 1.0 or 0.0 (DuckDB rescales and answers exactly); a zero vector's cosine is
+  1.0 (DuckDB: NaN); `VECTOR_NORM(v, 'norm2')` can fail with 8115 too. `VECTOR_NORM(v, 'norminf')` never
+  fails, so a row is left to the server only where its largest magnitude lies in a range
+  (`VectorGuardFor`, `pushdown/mssql_vector_distance`) inside which every float32 square, product and sum
+  stays within 2^-120 .. 2^120: cosine 2^-30 .. 2^30 / sqrt(n) (a zero vector falls below); euclidean up to
+  2^60 / sqrt(n) - |q|inf (2^59 / sqrt(n) between two columns); dot up to 2^60 / sqrt(n). A constant outside
+  its range is not pushed. Outside the range, without the distance being computed (a CASE, which the server
+  evaluates in order; AND / OR it does not promise to short-circuit):
+  - **a condition** keeps the row: `CASE WHEN v IS NULL THEN 0 WHEN NOT (<range>) THEN 1 WHEN <widened
+    comparison> THEN 1 ELSE 0 END = 1`, a superset DuckDB applies again;
+  - **an ORDER BY** puts the row after every row with a distance, in either direction, and NULL where the
+    query says: the server's order, no UNION ALL (owner). Such a row does not reach `TOP (k)` unless fewer
+    rows with a distance exist; `vector_knn.test` pins a q whose own DuckDB top 2 are such rows;
+  - **a result column** (the 079 writer, P1b) gets its value from DuckDB, over a hidden copy of the vector.
   - **Only ordered comparisons are pushed as a condition:** `<`, `<=`, `>`, `>=`, and BETWEEN as two of
-    them. `=`, `<>` and a negated condition never are. `<> 1.0` is true for DuckDB's NaN and false for
-    the server's 1.0, and no superset form exists for them.
-  - **Overflow and underflow.** A vector whose float32 squared norm underflows to 0 is NaN in DuckDB.
-    But if the server's `VECTOR_NORM` is not 0 for it, the `OR VECTOR_NORM(v, 'norm2') = 0` rescue does
-    not fire. X1c covers denormal-scale and huge-component rows as well as exact zero vectors.
-  - Measured by X1c before P1.
+    them. `=` and `<>` never are: `<> 1.0` is true for DuckDB's NaN and false for the server's 1.0, and no
+    superset form exists for them. DuckDB's own rewriter turns `NOT (d < r)` into `d >= r` (the same rows in
+    its order, NaN its largest value), which is pushed as such.
 - **A condition (`array_distance(v, q) < r`) is a superset in the catalog scan (D0), never consumed.** The
   threshold is widened by an a-priori float32 rounding bound, doubled for the two implementations, with
   γ_k = k·2^-24 / (1 - k·2^-24) and n the dimension:
@@ -323,27 +326,31 @@ the two runs that measured them.
     sums: by differences, or as ‖v‖² + ‖q‖² − 2v·q. A relative bound would fail near zero distance for
     the second form, which is exactly near-duplicates and small-r conditions. X1c includes near-duplicate
     rows;
-  - dot: absolute 2γ_(n+1)·‖v‖·‖q‖, where ‖v‖ is `VECTOR_NORM(v, 'norm2')` on the server (Cauchy-Schwarz
-    bounds the sum of |products|);
-  - cosine: absolute 4γ_(n+2).
+  - dot: absolute 2γ_(n+1)·‖v‖·‖q‖ (Cauchy-Schwarz bounds the sum of |products|);
+  - cosine: absolute 4γ_(n+3) (4γ_(n+2), the first figure, left half an ulp short of the two formulas dot /
+    sqrt(nl · nr) and dot / (sqrt(nl) · sqrt(nr)): review of P1a).
 
-  At 1536 dimensions these are 1.8e-4·(‖v‖ + ‖q‖)², 1.8e-4·‖v‖·‖q‖ and 3.7e-4: loose against X1b's
-  errors, and sound. The cosine bound assumes the server computes dot / (norm · norm). X1c checks it on
-  near-parallel vectors. In a statement pushed whole a distance condition is vetoed: there is no re-check.
+  As built (P1a): ‖v‖ of a column is bounded by sqrt(n) · `VECTOR_NORM(v, 'norminf')`, exact on the server and
+  never failing (its norm2 can overflow, and may underflow, which would shrink the bound); each bound carries
+  an absolute term for products and squares below the normal range (6n · 2^-149), and the threshold of a
+  euclidean condition is compared on the squares with each side's float32 square root undone; a bound that
+  is not finite is not sent. At 1536 dimensions the bounds are 1.8e-4·(‖v‖ + ‖q‖)², 1.8e-4·‖v‖·‖q‖ and
+  3.7e-4: X1c measured at most 0.02 of them on random, near-duplicate and near-parallel vectors of 384 and
+  1536 dimensions. In a statement pushed whole a distance condition is vetoed: there is no re-check.
 - **Where.**
   - The catalog-scan TOP N path (`MSSQLOptimizer::TryPushTopN`: a two-argument key over the column and a
     constant). It is behind `mssql_order_pushdown`, which is opt-in. A distance condition on the same
     scan keeps TOP off (D0).
   - The catalog scan's filters.
   - The 079 writer's vocabulary (the default path), for result columns and ORDER BY keys.
-- **DQ-1 (owner, 2026-11-24, for cosine; extended to euclidean and dot after X1b, for the owner to
-  confirm): a distance is pushed as a result column and a kNN's ORDER BY key**, though it differs in its
+- **DQ-1 (owner, 2026-11-24, for cosine; extended to euclidean and dot after X1b, confirmed 2026-12-10): a
+  distance is pushed as a result column and a kNN's ORDER BY key**, though it differs in its
   last bits. Under the floating-point aggregates' rule (recorded, vetoed in a condition / ORDER BY) a
   distance would never be pushed in a kNN, the case it is for.
   - The difference is recorded in `docs/type-mapping.md`.
   - A kNN's membership can change only where two distances at its boundary are within the a-priori bounds
     above (the γ terms). X1b's measured maxima only illustrate them on its data.
-- **DQ-2, revisited after X1b (owner's call; was: TopN removed for euclidean / dot).** With ORDER BY …
+- **DQ-2, revisited after X1b (owner, confirmed 2026-12-10; was: TopN removed for euclidean / dot).** With ORDER BY …
   LIMIT k pushed, DuckDB's TopN is kept for all three, over `TOP (k)`: DuckDB orders the k rows the
   server chose by its own floats. The server's order is not DuckDB's (X1b: up to 32 rank disagreements
   in 2000).
@@ -563,7 +570,8 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | PR | content |
 |---|---|
 | P0 | D1 as built: `FilterEncoder::EncodeJoinFilters` over the scan's dynamic filters (unwrapped; IN and equality as written; ranges where the server orders as DuckDB, a string's as UTF-8 bytes, a datetime2(7) bound rounded outward; a prefix range's bounds); `mssql_join_filter_pushdown`; X6; `test/sql/catalog/join_filter_pushdown.test` |
-| P1 | D0 and D2: the superset result; VECTOR_DISTANCE in the 079 vocabulary (cast to `real`) and the TOP N path with its own parameters; NULL / NaN emulation, the zero vector in conditions and result columns; float32 only; the prepared `$q` pinned as not pushed; X1c, X1d, X8 |
+| P1a | D0 and D2's scan path (owner, 2026-12-10: P1 split): the `vector(n)` parameter (VECTORTYPE or JSON); the superset result; the distance conditions in the scan's filters; the TOP N path with its parameters, DuckDB's TopN kept; the guard; float32 only; `mssql_vector_pushdown`; X1c, X1d |
+| P1b | D2 in the 079 vocabulary (cast to `real`): a result column (DuckDB's value over a hidden vector outside the guard) and an ORDER BY key in the server's order; X8. From main after P1a merges |
 | P2 | D3: spatial predicates with a constant as supersets (D0), SRID-blind, geography in its planar form, the EMPTY / degenerate / non-finite cases not pushed; X4; DQ-3 (and `sys.spatial_indexes` only with its option b) |
 | P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted |
 | P4 | D5: the writer's spatial functions; X5 |

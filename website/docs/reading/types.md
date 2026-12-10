@@ -206,6 +206,13 @@ decide, without the server computing their distance. `=` and `<>` on a distance,
 and a distance computed over `DOUBLE[n]` run in DuckDB. `SET mssql_vector_pushdown = false` makes DuckDB compute
 every distance.
 
+**Nearest neighbours.** With `SET mssql_order_pushdown = true`, `ORDER BY` a distance `LIMIT k` asks the server
+for the k nearest rows (`TOP (k)` by `VECTOR_DISTANCE`), and DuckDB orders those k by its own distances. Which
+rows are the k nearest can differ from DuckDB's own answer only where two distances lie within float32 rounding
+of each other. A row whose components are too large for the server's float32 arithmetic (and, for a cosine, a
+zero vector or one whose components are too small) comes after every row with a distance, in either direction,
+so it is not among the k unless fewer such rows remain; NULL rows come where the query puts them.
+
 ### Legacy LOB Types
 
 `TEXT`, `NTEXT` and `IMAGE` columns **are readable**: `TEXT`/`NTEXT` arrive as
