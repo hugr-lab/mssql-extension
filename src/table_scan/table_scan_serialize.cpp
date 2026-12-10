@@ -84,6 +84,11 @@ void CatalogScanSerialize(Serializer &serializer, const optional_ptr<FunctionDat
 	serializer.WriteProperty(108, "complex_filter_param_literals", param_literals);
 	serializer.WritePropertyWithDefault(109, "complex_filter_param_values", param_values);
 	serializer.WritePropertyWithDefault(110, "joins_statement", bind_data.joins_statement, false);
+	// Spec 094 D0: the superset clause differs between two scans of one table as the complex clause does
+	// (load-bearing, as 103), and its expressions are what a pushdown pass after a plan copy (CTE inlining
+	// round-trips the plan) recognises as already sent.
+	serializer.WritePropertyWithDefault(111, "superset_where_clause", bind_data.superset_where_clause, string());
+	serializer.WritePropertyWithDefault(112, "superset_expressions", bind_data.superset_expressions);
 }
 
 // DuckDB round-trips a logical plan to copy it: CTE inlining copies a CTE
@@ -103,6 +108,9 @@ unique_ptr<FunctionData> CatalogScanDeserialize(Deserializer &deserializer, Boun
 	auto param_literals = deserializer.ReadProperty<vector<string>>(108, "complex_filter_param_literals");
 	auto param_values = deserializer.ReadPropertyWithDefault<vector<Value>>(109, "complex_filter_param_values");
 	auto joins_statement = deserializer.ReadPropertyWithDefault<bool>(110, "joins_statement");
+	auto superset_where_clause = deserializer.ReadPropertyWithDefault<string>(111, "superset_where_clause");
+	auto superset_expressions =
+		deserializer.ReadPropertyWithDefault<vector<unique_ptr<Expression>>>(112, "superset_expressions");
 
 	auto &context = deserializer.Get<ClientContext &>();
 
@@ -140,6 +148,8 @@ unique_ptr<FunctionData> CatalogScanDeserialize(Deserializer &deserializer, Boun
 			result.complex_filter_params.Add(param_declarations[i], param_literals[i]);
 		}
 	}
+	result.superset_where_clause = superset_where_clause;
+	result.superset_expressions = std::move(superset_expressions);
 	result.order_by_clause = order_by_clause;
 	result.top_n = top_n;
 	return bind_data;

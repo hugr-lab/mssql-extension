@@ -1,0 +1,77 @@
+//===----------------------------------------------------------------------===//
+// pushdown/mssql_vector_distance.hpp
+//
+// Spec 094 P1 (D2): DuckDB's vector distances and SQL Server 2025's VECTOR_DISTANCE, which computes them in
+// float32 too. What this file knows, shared by the scan's filters and its TOP N (and the 079 writer, P1b):
+// which DuckDB call is a distance, where the server answers it as DuckDB does (the guard), and how far the
+// two answers can be apart there (D2's a-priori bounds).
+//
+// Measured (measured/X1c-X1d.md): outside the guard the server fails an overflowing euclidean or dot with
+// 8115 where DuckDB answers inf, and answers a cosine whose norms overflow or underflow with 1.0 or 0.0
+// where DuckDB rescales and answers exactly. VECTOR_NORM(v, 'norminf') never fails, so it is the guard's
+// measure: a row whose largest magnitude lies outside [lo, hi] is not left to the server's arithmetic.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb.hpp"
+
+namespace duckdb {
+namespace mssql {
+
+enum class VectorMetric : uint8_t { Euclidean, Dot, Cosine };
+
+//! A DuckDB distance between two FLOAT[n] values: array_distance, array_negative_inner_product (or its alias),
+//! array_inner_product (or array_dot_product: VECTOR_DISTANCE('dot') negated), array_cosine_distance.
+struct VectorDistanceCall {
+	VectorMetric metric = VectorMetric::Cosine;
+	//! The dot product itself, where the server's 'dot' is its negation.
+	bool negated = false;
+	//! The two arguments, each a FLOAT[n] of the same n (a column or a constant; the caller decides which it takes).
+	const Expression *left = nullptr;
+	const Expression *right = nullptr;
+	idx_t dimensions = 0;
+};
+
+//! The distance call `expr` is, or under a cast of its FLOAT result to DOUBLE (exact): false for anything else,
+//! a DOUBLE[n] distance included (a binder's cast of the column to DOUBLE[n]: its value is not float32's, D2).
+bool MatchVectorDistanceCall(const Expression &expr, VectorDistanceCall &call);
+
+//! VECTOR_DISTANCE's metric name: 'euclidean', 'dot', 'cosine'.
+const char *VectorMetricName(VectorMetric metric);
+
+//! A constant FLOAT[n]'s largest magnitude and its euclidean norm, from its float32 elements in double.
+struct VectorConstantFacts {
+	double max_abs = 0;
+	double norm2 = 0;
+};
+//! False for a NULL value, a NULL element or a non-finite one (a vector holds none).
+bool VectorConstantFactsOf(const Value &value, VectorConstantFacts &facts);
+
+//! The range of VECTOR_NORM(v, 'norminf') inside which the server's float32 arithmetic of `metric` over n
+//! dimensions neither overflows nor (cosine) lets the norms' product fall below FLT_MIN: there both sides
+//! compute the same formula and differ only by rounding (D2's bounds). `lo` 0 means no lower end. Against a
+//! constant its facts narrow the range; between two columns (`q` nullptr) the range holds for either side
+//! whatever the other's. False when the constant itself lies outside it: nothing is pushed.
+struct VectorGuard {
+	double lo = 0;
+	double hi = 0;
+};
+bool VectorGuardFor(VectorMetric metric, idx_t dimensions, const VectorConstantFacts *q, VectorGuard &guard);
+
+//! D2's a-priori bounds on |DuckDB's value - the server's| inside the guard, each with both implementations'
+//! float32 rounding (gamma_k = k u / (1 - k u), u = 2^-24) and an absolute term for products and squares that
+//! fall below the normal range. |v| and |q| are upper bounds of the norms (the caller's: sqrt(n) |v|inf for a
+//! column, exact on the server):
+//!   cosine:    CosineBound(n), absolute;
+//!   euclidean: on the squared distance, SquaredEuclideanFactor(n) * (|v| + |q|)^2 + UnderflowTerm(n);
+//!   dot:       DotFactor(n) * |v| * |q| + UnderflowTerm(n).
+double CosineBound(idx_t dimensions);
+double SquaredEuclideanFactor(idx_t dimensions);
+double DotFactor(idx_t dimensions);
+double UnderflowTerm(idx_t dimensions);
+//! The relative rounding of one float32 operation, u = 2^-24.
+constexpr double FLOAT32_UNIT_ROUNDOFF = 5.9604644775390625e-08;
+
+}  // namespace mssql
+}  // namespace duckdb

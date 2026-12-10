@@ -56,6 +56,8 @@ static ExpressionEncodeContext BuildEncodeContext(ClientContext &context, const 
 	// 8134 on the server, so the vocabulary refuses `%` -- the answer the
 	// remote-pushdown writer already gave (roborev 1819 finding 3).
 	ctx.division_by_zero_errors = LoadErrorOnDivisionByZero(context);
+	// Spec 094 P1: a vector distance is pushed only under mssql_vector_pushdown.
+	ctx.vector_pushdown = LoadVectorPushdown(context);
 	return ctx;
 }
 
@@ -319,8 +321,11 @@ void ComplexFilterPushdown(ClientContext &context, LogicalGet &get, FunctionData
 	if (LoadScanParameterizeFilters(context)) {
 		ctx.params = &params;
 	}
+	// Spec 094 D0: a superset stays in the plan below, so DuckDB applies it again: this caller takes one.
+	ctx.allow_superset = true;
 
 	std::vector<std::string> encoded_conditions;
+	std::vector<std::string> superset_conditions;
 	std::vector<idx_t> expressions_to_remove;
 
 	for (idx_t i = 0; i < filters.size(); i++) {
@@ -328,10 +333,25 @@ void ComplexFilterPushdown(ClientContext &context, LogicalGet &get, FunctionData
 		MSSQL_SCAN_DEBUG_LOG(2, "  filter[%llu]: type=%d class=%d", (unsigned long long)i,
 							 (int)filter->GetExpressionType(), (int)filter->GetExpressionClass());
 
+		// A superset an earlier pass sent stays in the plan and is offered again: it is in the clause already.
+		bool already_sent = false;
+		for (const auto &sent : bind_data.superset_expressions) {
+			already_sent = already_sent || sent->Equals(*filter);
+		}
+		if (already_sent) {
+			MSSQL_SCAN_DEBUG_LOG(1, "  filter[%llu]: a superset already sent", (unsigned long long)i);
+			continue;
+		}
+
 		// Try to encode this expression (predicate position — bare bit -> `= 1`)
 		auto result = FilterEncoder::EncodeSearchCondition(*filter, ctx);
 
-		if (result.supported && !result.sql.empty()) {
+		if (result.supported && !result.sql.empty() && result.superset) {
+			MSSQL_SCAN_DEBUG_LOG(1, "  filter[%llu]: superset -> %s (kept for DuckDB)", (unsigned long long)i,
+								 result.sql.c_str());
+			superset_conditions.push_back(result.sql);
+			bind_data.superset_expressions.push_back(filter->Copy());
+		} else if (result.supported && !result.sql.empty()) {
 			MSSQL_SCAN_DEBUG_LOG(1, "  filter[%llu]: encoded -> %s", (unsigned long long)i, result.sql.c_str());
 			encoded_conditions.push_back(result.sql);
 			expressions_to_remove.push_back(i);
@@ -339,12 +359,19 @@ void ComplexFilterPushdown(ClientContext &context, LogicalGet &get, FunctionData
 			MSSQL_SCAN_DEBUG_LOG(1, "  filter[%llu]: not supported, will be applied by DuckDB", (unsigned long long)i);
 		}
 	}
+	for (const auto &condition : superset_conditions) {
+		bind_data.superset_where_clause += (bind_data.superset_where_clause.empty() ? "" : " AND ") + condition;
+	}
 
 	// Remove the expressions we handled (in reverse order to keep indices valid)
 	for (auto it = expressions_to_remove.rbegin(); it != expressions_to_remove.rend(); ++it) {
 		filters.erase(filters.begin() + *it);
 	}
 
+	// The supersets' parameters are numbered in the same set as the complex clause's.
+	if (encoded_conditions.empty() && !superset_conditions.empty()) {
+		bind_data.complex_filter_params = std::move(params);
+	}
 	// Build the WHERE clause from encoded conditions
 	if (!encoded_conditions.empty()) {
 		std::string where_clause = bind_data.complex_filter_where_clause;

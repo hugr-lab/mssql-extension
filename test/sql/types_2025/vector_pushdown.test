@@ -1,0 +1,739 @@
+# name: test/sql/types_2025/vector_pushdown.test
+# description: Spec 094 P1 (D0, D2) -- a vector distance of a float32 vector(n) column against a constant, in the catalog scan's filters: sent as VECTOR_DISTANCE inside the guard, its threshold widened by D2's bound, a superset DuckDB applies again (the filter kept above the scan); every answer equal to DuckDB's own (mssql_vector_pushdown = false), the rows the server does not compute as DuckDB included; what is not pushed
+# group: [types_2025]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN           - Connection string to the test database
+#   MSSQL_TEST_SQLSERVER_2025  - set when the server is SQL Server 2025 (the 2025 CI job); the file
+#                                skips on 2022, which has no vector type
+#
+# X1c (measured/X1c-X1d.md): the server computes in float32; a row whose components overflow fails its
+# euclidean / dot with 8115 and gets a cosine of 1.0 or 0.0, a zero vector a cosine of 1.0 (DuckDB: NaN).
+# The guard keeps every row outside VECTOR_NORM(v, 'norminf')'s safe range without computing it, so the
+# rows below -- zero, 1e-30, 1e30, 3e38 components, NULL -- must come out exactly as DuckDB's answer.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_SQLSERVER_2025
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vpd (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('vpd', 'ALTER DATABASE SCOPED CONFIGURATION SET PREVIEW_FEATURES = ON');
+
+statement ok
+SELECT mssql_exec('vpd', 'DROP TABLE IF EXISTS dbo.vpd_t; CREATE TABLE dbo.vpd_t (id int NOT NULL PRIMARY KEY, v vector(4) NULL, w vector(4) NULL, h vector(4, float16) NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('vpd');
+
+# 200 ordinary rows, then the ones X1c names: a zero vector, 1e-30 / 1e30 / 3e38 scales, a duplicate of q, its
+# opposite, NULL.
+statement ok
+CREATE TEMP TABLE vpd_src AS
+SELECT i AS id, [sin(i), cos(i * 0.7), (i % 7) - 3, i * 0.01]::FLOAT[4] AS v,
+  [cos(i), sin(i * 0.3), (i % 5) - 2, 1 - i * 0.005]::FLOAT[4] AS w FROM range(1, 201) t(i)
+UNION ALL SELECT * FROM (VALUES
+  (201, [0, 0, 0, 0]::FLOAT[4], [0.5, 0.5, 0.5, 0.5]::FLOAT[4]),
+  (202, [1e-30, -2e-30, 3e-30, 1e-30]::FLOAT[4], [1, 1, 1, 1]::FLOAT[4]),
+  (203, [1e30, -2e30, 3e30, 1e30]::FLOAT[4], [1, -1, 1, -1]::FLOAT[4]),
+  (204, [3e38, 3e38, -3e38, 3e38]::FLOAT[4], [3e38, 3e38, -3e38, 3e38]::FLOAT[4]),
+  (205, [0.5, -0.25, 1, 2]::FLOAT[4], [0.5, -0.25, 1, 2]::FLOAT[4]),
+  (206, [-0.5, 0.25, -1, -2]::FLOAT[4], [0, 0, 0, 0]::FLOAT[4]),
+  (207, NULL, NULL)) t(id, v, w);
+
+# The 1e30 and 3e38 rows do not fit float16: their h is NULL.
+statement ok
+INSERT INTO vpd.dbo.vpd_t SELECT id, v, w, CASE WHEN id IN (203, 204) THEN NULL ELSE v END FROM vpd_src;
+
+# Every condition below: its rows with the pushdown off (DuckDB alone) and on, which must be the same rows
+# (and some: the case is not empty).
+# --- case 1: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 2: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= 0.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= 0.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= 0.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 3: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 4: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 1.5
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 1.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 1.5)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 5: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN 0.2 AND 0.8
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN 0.2 AND 0.8;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN 0.2 AND 0.8)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 6: 0.5 > array_cosine_distance([0.5, -0.25, 1, 2]::FLOAT[4], v)
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE 0.5 > array_cosine_distance([0.5, -0.25, 1, 2]::FLOAT[4], v);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE 0.5 > array_cosine_distance([0.5, -0.25, 1, 2]::FLOAT[4], v))
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 7: array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 2.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 2.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 2.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 8: array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 3.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 3.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 3.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 9: array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= 0.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= 0.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= 0.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 10: array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < -1.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < -1.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < -1.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 11: array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 0.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 0.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 0.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 12: array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 13: array_dot_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= -2.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_dot_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= -2.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_dot_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <= -2.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 14: array_distance(v, w) < 1.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, w) < 1.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, w) < 1.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 15: array_cosine_distance(v, w) > 0.5
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, w) > 0.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, w) > 0.5)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 16: array_negative_inner_product(v, w) < 0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_negative_inner_product(v, w) < 0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_negative_inner_product(v, w) < 0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 17: id > 100 AND array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.7
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE id > 100 AND array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.7;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE id > 100 AND array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.7)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 18: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.1 OR array_distance(v, [1, 1, 1, 1]::FLOAT[4]) < 1.5
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.1 OR array_distance(v, [1, 1, 1, 1]::FLOAT[4]) < 1.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.1 OR array_distance(v, [1, 1, 1, 1]::FLOAT[4]) < 1.5)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- case 19: array_cosine_distance(v, [1e-3, 2e-3, -1e-3, 4e-3]::FLOAT[4]) < 0.4
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [1e-3, 2e-3, -1e-3, 4e-3]::FLOAT[4]) < 0.4;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [1e-3, 2e-3, -1e-3, 4e-3]::FLOAT[4]) < 0.4)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- the lower direction at its edge: -q is exactly 2 in DuckDB: array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 2.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 2.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) >= 2.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- two columns, cosine, a row the server would answer 1.0 (1e-30 components) under the threshold in DuckDB: array_cosine_distance(v, w) < 0.7
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, w) < 0.7;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, w) < 0.7)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- BETWEEN over the negated inner product: array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN -1.0 AND 2.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN -1.0 AND 2.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN -1.0 AND 2.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- BETWEEN over the euclidean distance: array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN 1.0 AND 3.0
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN 1.0 AND 3.0;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) BETWEEN 1.0 AND 3.0)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- a threshold whose square is not finite: not pushed, no error: array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 1e200
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 1e200;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 1e200)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- the mirror: array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1e160 OR id = 1
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1e160 OR id = 1;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) > 1e160 OR id = 1)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- a constant outside the guard's range: not pushed: array_cosine_distance(v, [1e30, 1, 1, 1]::FLOAT[4]) < 0.5
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [1e30, 1, 1, 1]::FLOAT[4]) < 0.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query III
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [1e30, 1, 1, 1]::FLOAT[4]) < 0.5)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on))),
+  (SELECT count(*) > 0 FROM vpd_on);
+----
+true	0	true
+
+# --- the literal form (mssql_scan_parameterize_filters = false): q as CAST(N'[...]' AS vector(4)), the bounds as
+# float literals; the same rows.
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 2.0 OR array_cosine_distance(v, w) > 0.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+statement ok
+SET mssql_scan_parameterize_filters = false;
+
+query II
+WITH vpd_on AS (SELECT id FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 2.0 OR array_cosine_distance(v, w) > 0.5)
+SELECT (SELECT count(*) FROM vpd_on) = (SELECT count(*) FROM vpd_off),
+  (SELECT count(*) FROM ((SELECT id FROM vpd_on EXCEPT ALL SELECT id FROM vpd_off) UNION ALL (SELECT id FROM vpd_off EXCEPT ALL SELECT id FROM vpd_on)));
+----
+true	0
+
+statement ok
+RESET mssql_scan_parameterize_filters;
+
+# --- what reaches the server. Each check below first frees the cached plans of statements over vpd_t.
+statement ok
+CREATE OR REPLACE MACRO vpd_free() AS (SELECT mssql_exec('vpd', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vpd[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO vpd_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vpd', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vpd[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''') WHERE t LIKE pattern);
+
+statement ok
+SELECT vpd_free();
+
+statement ok
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+
+# The guard, then the distance against a vector(4) parameter, its threshold widened (a parameter too).
+query I
+SELECT vpd_sent('%@p0 vector(4)%WHEN NOT (VECTOR_NORM([v], ''norminf'') BETWEEN @p% AND @p%) THEN 1 WHEN VECTOR_DISTANCE(''cosine'', [v], @p0) < @p% THEN 1 ELSE 0 END = 1)%');
+----
+1
+
+# The filter stays above the scan: DuckDB applies it again (D0).
+query II
+EXPLAIN SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+----
+physical_plan	<REGEX>:.*Filter.*array_cosine_distance.*MSSQL_CATALOG_SCAN.*
+
+# A materialized CTE read twice: its scan's filters are pushed on each pass, the superset sent once.
+statement ok
+SELECT vpd_free();
+
+query I
+WITH c AS MATERIALIZED (SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5)
+SELECT count(*) FROM c a JOIN c b USING (id);
+----
+98
+
+query II
+SELECT vpd_sent('%VECTOR_DISTANCE%'), vpd_sent('%VECTOR_DISTANCE%VECTOR_DISTANCE%');
+----
+1	0
+
+# Off: nothing of it reaches the server.
+statement ok
+SELECT vpd_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+0
+
+# --- one statement at a time: its rows are DuckDB's (counted with the pushdown off), and whether it sent
+# VECTOR_DISTANCE.
+# =, which has no superset form against DuckDB's NaN (a zero vector's cosine) and the server's 1.0
+statement ok
+SELECT vpd_free();
+
+query I
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) = 0;
+----
+1
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+0
+
+# <>, for the same reason
+statement ok
+SELECT vpd_free();
+
+query I
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) <> 0;
+----
+205
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+0
+
+# an OR with a branch the server has no form for
+statement ok
+SELECT vpd_free();
+
+query I
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.1 OR list_contains(v::FLOAT[], 2::FLOAT);
+----
+34
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+0
+
+# a float16 column (X1d)
+statement ok
+SELECT vpd_free();
+
+query I
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(h, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+----
+96
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+0
+
+# NOT (d < r): DuckDB's rewriter makes it d >= r, the same rows in DuckDB's order (NaN its largest value), which is pushed
+statement ok
+SELECT vpd_free();
+
+query I
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE NOT (array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5);
+----
+108
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+1
+
+# a DOUBLE[4] constant: the binder casts the column to DOUBLE[4], whose distance is not float32's (D2)
+statement ok
+SELECT vpd_free();
+
+query I
+SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::DOUBLE[4]) < 0.5;
+----
+98
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+0
+
+# A prepared q: DuckDB plans the statement at EXECUTE with the value bound, a constant there -- pushed too
+# (D2 expected otherwise).
+statement ok
+SELECT vpd_free();
+
+statement ok
+PREPARE vpd_knn AS SELECT count(*) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, $1) < 0.5;
+
+query I
+EXECUTE vpd_knn([0.5, -0.25, 1, 2]::FLOAT[4]);
+----
+98
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+1
+
+# --- a superset is never taken as exact (D0): a MERGE's condition is refused by name, as it was before
+statement error
+MERGE INTO vpd.dbo.vpd_t t USING (SELECT 205 AS id) s ON t.id = s.id
+WHEN MATCHED AND array_cosine_distance(t.v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5 THEN DELETE;
+----
+<REGEX>:.*MERGE INTO .dbo.vpd_t. is not supported: the condition of a WHEN MATCHED clause cannot be written in T-SQL.*Nothing was sent.*
+
+# A DELETE filtered by a distance: the scan under it sends the superset and DuckDB keeps applying the filter, so
+# exactly DuckDB's rows go. (D0's keyless DELETE cannot be reached with a vector: a table with no key is keyed by
+# every column, and a vector is never a row key -- such a DELETE is refused before any filter is looked at.)
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+SET VARIABLE vpd_keep = (SELECT list(id ORDER BY id) FROM vpd.dbo.vpd_t WHERE NOT coalesce(array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.1, false));
+
+statement ok
+RESET mssql_vector_pushdown;
+
+statement ok
+DELETE FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.1;
+
+query II
+SELECT list(id ORDER BY id) = getvariable('vpd_keep'), count(*) < 207 FROM vpd.dbo.vpd_t;
+----
+true	true
+
+statement ok
+SELECT mssql_exec('vpd', 'DROP TABLE IF EXISTS dbo.vpd_t');
+
+statement ok
+DETACH vpd;

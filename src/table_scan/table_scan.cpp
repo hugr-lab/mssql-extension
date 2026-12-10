@@ -516,6 +516,12 @@ static string BuildWhereClause(ClientContext &context, const TableFunctionInitIn
 		MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: complex filters added: %s",
 							 bind_data.complex_filter_where_clause.c_str());
 	}
+	// Spec 094 D0: the supersets, which DuckDB applies again above the scan.
+	if (!bind_data.superset_where_clause.empty()) {
+		where_conditions.push_back(bind_data.superset_where_clause);
+		MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: superset filters added: %s",
+							 bind_data.superset_where_clause.c_str());
+	}
 
 	// 3. Combine all conditions with AND
 	std::string combined_where;

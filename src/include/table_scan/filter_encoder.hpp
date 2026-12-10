@@ -145,6 +145,17 @@ struct ExpressionEncodeContext {
 	//! read through a cast answers the same on the server: the cast is NULL exactly when the column
 	//! is (issue #514). Not inherited by child(), so it reaches no deeper expression.
 	bool null_test_operand = false;
+	//! Spec 094 P1: the column reference being encoded is an argument of VECTOR_DISTANCE / VECTOR_NORM, which
+	//! read the stored vector itself, not a comparison of the value DuckDB reads: a vector column's
+	//! comparison_differs does not apply. Not inherited by child().
+	bool vector_operand = false;
+	//! Spec 094 D0: the caller keeps the expression in the plan, so DuckDB applies it again, and takes a
+	//! superset result (ExpressionEncodeResult::superset) as such: ComplexFilterPushdown alone. Not inherited by
+	//! child(): only an AND or an OR hands it to its children, so any other parent refuses a superset.
+	bool allow_superset = false;
+	//! Spec 094 P1: mssql_vector_pushdown, read by the caller; a vector distance is not pushed without it.
+	//! Inherited by children.
+	bool vector_pushdown = false;
 
 	ExpressionEncodeContext(const std::vector<column_t> &col_ids, const std::vector<std::string> &col_names,
 							const std::vector<LogicalType> &col_types)
@@ -176,6 +187,7 @@ struct ExpressionEncodeContext {
 		ctx.division_by_zero_errors = division_by_zero_errors;
 		ctx.resolver = resolver;
 		ctx.widening_casts = widening_casts;
+		ctx.vector_pushdown = vector_pushdown;
 		return ctx;
 	}
 
@@ -417,6 +429,13 @@ private:
 	 */
 	static ExpressionEncodeResult EncodeComparisonExpression(const BoundFunctionExpression &expr,
 															 const ExpressionEncodeContext &ctx);
+
+	//! Spec 094 P1 (D2): `distance_side` a vector distance (MatchVectorDistanceCall) compared, `comparison` as
+	//! seen from it, with `constant_side`. True when it is one: `result` then holds the superset (D0) -- the
+	//! guard's CASE, the threshold widened by D2's bound -- or the refusal. False leaves it to the caller.
+	static bool EncodeDistanceComparison(const Expression &distance_side, ExpressionType comparison,
+										 const Expression &constant_side, const ExpressionEncodeContext &ctx,
+										 ExpressionEncodeResult &result);
 
 	/**
 	 * Encode an operator expression (+, -, *, /, etc.).

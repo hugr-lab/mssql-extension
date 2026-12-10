@@ -318,6 +318,7 @@ set(EXTENSION_SOURCES
     src/table_scan/table_scan_serialize.cpp
     src/table_scan/mssql_optimizer.cpp
     src/pushdown/mssql_expression_vocabulary.cpp
+    src/pushdown/mssql_vector_distance.cpp
     src/pushdown/mssql_node_writer.cpp
     src/pushdown/mssql_node_writer_aggregates.cpp
     src/pushdown/mssql_node_writer_from.cpp

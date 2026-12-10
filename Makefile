@@ -761,6 +761,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_column_metadata.cpp \
     test/cpp/test_column_names.cpp \
     test/cpp/test_sql_params.cpp \
+    test/cpp/test_vector_distance.cpp \
     test/cpp/test_sql_writer.cpp \
     test/cpp/test_merge_shape.cpp \
     test/cpp/test_describe_cache.cpp \

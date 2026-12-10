@@ -161,6 +161,14 @@ struct MSSQLCatalogScanBindData : public FunctionData {
 	// collected at plan time with it; init copies the set and appends the
 	// simple filters' parameters, then wraps the statement.
 	mutable mssql::SqlParamSet complex_filter_params;
+	// Spec 094 D0: the conditions sent as supersets (a vector distance against a widened threshold), ANDed into
+	// the statement's WHERE beside the complex clause, their parameters in complex_filter_params, while the
+	// expressions stay in the plan and DuckDB applies them again. Apart from complex_filter_where_clause so the
+	// cardinality callback's selectivity skips them (DuckDB applies its own to the kept filter), and so the next
+	// pushdown pass, which offers a kept expression again, finds it in superset_expressions (Expression::Equals,
+	// not the text, whose @pN renumber) and does not send it twice.
+	mutable string superset_where_clause;
+	mutable vector<unique_ptr<Expression>> superset_expressions;
 
 	// ORDER BY pushdown (Spec 039)
 	// Set by MSSQLOptimizer when ORDER BY can be pushed to SQL Server
