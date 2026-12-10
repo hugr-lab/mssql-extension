@@ -167,7 +167,7 @@ SELECT (SELECT count(*) FROM ((SELECT * FROM w_on EXCEPT ALL SELECT * FROM w_off
 query II
 EXPLAIN SELECT id, row_number() OVER (ORDER BY k, id) AS a, row_number() OVER (ORDER BY k DESC, id) AS b, row_number() OVER (ORDER BY k NULLS FIRST, id) AS c, row_number() OVER (ORDER BY s, id) AS e FROM rw_on.dbo.rw_t ORDER BY id LIMIT 100;
 ----
-physical_plan	<REGEX>:.*ROW_NUMBER\(\) OVER \(ORDER BY CASE WHEN \[s\] IS NULL THEN 1 ELSE 0 END, CAST\(\[s\] AS varbinary\(20\)\) ASC, \[id\] ASC\).*
+physical_plan	<REGEX>:.*ROW_NUMBER\(\) OVER \(ORDER BY CASE WHEN \[s\] IS NULL THEN 1 ELSE 0 END, CAST\(\[s\] AS varbinary\(20\)\) ASC, DATALENGTH\(\[s\]\) ASC, \[id\] ASC\).*
 
 statement ok
 CREATE OR REPLACE TEMP TABLE w_on AS SELECT id, row_number() OVER (ORDER BY k, id) AS a, row_number() OVER (ORDER BY k DESC, id) AS b, row_number() OVER (ORDER BY k NULLS FIRST, id) AS c, row_number() OVER (ORDER BY s, id) AS e FROM rw_on.dbo.rw_t ORDER BY id LIMIT 100;

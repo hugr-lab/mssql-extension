@@ -150,12 +150,20 @@ NULL
 statement ok
 SELECT mssql_exec('rd_off', 'DROP TABLE dbo.rd_d');
 
-# Vetoes. An ORDER BY without LIMIT inside (1033 there): handed back.
+# An ORDER BY without LIMIT inside goes too (the ORDER BY rule), as `… OFFSET 0 ROWS`: T-SQL takes an ORDER BY in
+# a derived table only with TOP / OFFSET (1033).
+query II
+EXPLAIN SELECT s.id FROM (SELECT id FROM rd_on.dbo.rd_t ORDER BY id) s WHERE s.id > 3 ORDER BY 1;
+----
+physical_plan	<REGEX>:.*\(SELECT \[id\] FROM \[dbo\]\.\[rd_t\] ORDER BY \[rd_t\]\.\[id\] ASC OFFSET 0 ROWS\).*
+
 query I
 SELECT s.id FROM (SELECT id FROM rd_on.dbo.rd_t ORDER BY id) s WHERE s.id > 3 ORDER BY 1;
 ----
 4
 5
+
+# Vetoes.
 
 # A derived column read through a CAST is not compared on the server.
 query I

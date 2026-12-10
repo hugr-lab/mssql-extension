@@ -203,11 +203,12 @@ SELECT DISTINCT g FROM ra_on.dbo.ra_t ORDER BY g;
 3
 
 # Under DISTINCT an ORDER BY key is sent as it is: a nullable one needing the
-# NULL-placing CASE stays with DuckDB (the CASE is not a result column, 145).
+# NULL-placing CASE is not (the CASE is not a result column, 145). The DISTINCT
+# goes, and DuckDB sorts and cuts above it (the ORDER BY rule).
 query II
 EXPLAIN SELECT DISTINCT day FROM ra_on.dbo.ra_t ORDER BY day LIMIT 3;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*Top N.*SELECT DISTINCT \[day\] FROM \[dbo\]\.\[ra_t\].*
 
 query T
 SELECT DISTINCT day FROM ra_on.dbo.ra_t ORDER BY day LIMIT 3;
@@ -432,7 +433,7 @@ physical_plan	<REGEX>:.*WITHIN GROUP \(ORDER BY CASE WHEN \[k\] IS NULL THEN 1 E
 query II
 EXPLAIN SELECT g, string_agg(v, '' ORDER BY u, id) AS b FROM ra_on.dbo.ra_s GROUP BY g ORDER BY g;
 ----
-physical_plan	<REGEX>:.*WITHIN GROUP \(ORDER BY CASE WHEN \[u\] IS NULL THEN 1 ELSE 0 END, CAST\(\[u\] AS varbinary\(10\)\) ASC, \[id\] ASC\).*
+physical_plan	<REGEX>:.*WITHIN GROUP \(ORDER BY CASE WHEN \[u\] IS NULL THEN 1 ELSE 0 END, CAST\(\[u\] AS varbinary\(10\)\) ASC, DATALENGTH\(\[u\]\) ASC, \[id\] ASC\).*
 
 query ITT
 SELECT g, string_agg(v, '' ORDER BY k, id) AS a, string_agg(u) FILTER (WHERE id IN (1, 4)) AS c FROM ra_on.dbo.ra_s GROUP BY g ORDER BY g;

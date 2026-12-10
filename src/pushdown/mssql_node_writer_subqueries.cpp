@@ -151,17 +151,8 @@ bool NodeWriter::WriteSubqueryNode(const SubqueryExpression &subquery, NodeWrite
 		// T-SQL refuses a subquery in an aggregate's argument (130).
 		return Veto("a subquery in an aggregate");
 	}
+	// An ORDER BY with no LIMIT goes as `… OFFSET 0 ROWS` (the ORDER BY rule; WritePaging).
 	auto &node = *subquery.Subquery()->node;
-	bool ordered = false;
-	bool limited = false;
-	for (auto &modifier : node.modifiers) {
-		ordered = ordered || modifier->type == ResultModifierType::ORDER_MODIFIER;
-		limited = limited || modifier->type == ResultModifierType::LIMIT_MODIFIER;
-	}
-	if (ordered && !limited) {
-		// 1033 there, as in a derived table.
-		return Veto("an ORDER BY without LIMIT in a subquery");
-	}
 	if (!inner.WriteQueryNode(node)) {
 		out_.refers_outside = out_.refers_outside || inner.out_.refers_outside;
 		return false;

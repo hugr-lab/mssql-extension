@@ -1,0 +1,4 @@
+.mode list
+ATTACH '@DSN@' AS x6 (TYPE mssql);
+SELECT mssql_exec('x6', 'IF OBJECT_ID(''dbo.x6_ord'') IS NOT NULL DROP TABLE dbo.x6_ord;') AS setup0;
+SELECT mssql_exec('x6', 'CREATE TABLE dbo.x6_ord (id int PRIMARY KEY, k int NULL, name nvarchar(10) COLLATE Latin1_General_100_CI_AS NOT NULL, u8 varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL, g uniqueidentifier NOT NULL); INSERT INTO dbo.x6_ord VALUES (1, 5, N''b'', ''b'', ''00000000-0000-0000-0000-000000000009''), (2, NULL, N''B'', ''B'', ''20000000-0000-0000-0000-000000000001''), (3, 2, N''a'', NULL, ''00000000-0000-0000-0000-000000000001''), (4, 9, N''Z'', ''Z'', ''20000000-0000-0000-0000-000000000009''), (5, NULL, N''b'', ''b '', ''00000000-0000-0000-0000-000000000009''), (6, 2, N''é'', N''é'', ''10000000-0000-0000-0000-000000000005''), (7, 7, N''c'', ''c'', ''10000000-0000-0000-0000-000000000005'');') AS setup1;
