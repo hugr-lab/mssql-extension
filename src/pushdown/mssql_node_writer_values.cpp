@@ -534,6 +534,34 @@ static void UnifiedResult(const std::vector<Operand> &operands, const Operand &p
 	}
 }
 
+//! Constants only, each an integer literal or NULL, one at least not NULL: the type DuckDB gives the expression into
+//! `type` -- its literals' own (Literal::ToValue: INTEGER, BIGINT past INTEGER's range, -2147483648 included), the
+//! wider of them. False for anything else (a decimal or a string literal, a literal past BIGINT's range).
+static bool IntegerLiteralsType(const std::vector<Operand> &operands, LogicalType &type) {
+	bool any = false;
+	bool wide = false;
+	for (auto &operand : operands) {
+		if (!operand.constant || operand.constant->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		auto &literal = operand.constant->Cast<ConstantExpression>().GetLiteral();
+		if (literal.IsNull()) {
+			continue;
+		}
+		if (literal.kind != LiteralKind::INTEGER) {
+			return false;
+		}
+		const auto id = literal.ToValue().type().id();
+		if (id != LogicalTypeId::INTEGER && id != LogicalTypeId::BIGINT) {
+			return false;
+		}
+		any = true;
+		wide = wide || id == LogicalTypeId::BIGINT;
+	}
+	type = wide ? LogicalType::BIGINT : LogicalType::INTEGER;
+	return any;
+}
+
 bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, bool consumes_null) {
 	if (consumes_null && AnyDivision(operands)) {
 		// COALESCE(x / 0, -1) is -1 there, inf here: the recorded NULL would
@@ -541,8 +569,17 @@ bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, bool con
 		return Veto("a division under COALESCE / NULLIF");
 	}
 	const Operand *peer = FirstTyped(operands);
+	Operand literals;
 	if (!peer) {
-		return Veto("an expression of constants only");
+		// Integer literals only (q12's `sum(CASE … THEN 1 ELSE 0 END)`): each is typed as DuckDB types the
+		// expression, an int / bigint parameter or CAST, and the server's CASE / COALESCE is that type too.
+		if (!IntegerLiteralsType(operands, literals.type)) {
+			return Veto("an expression of constants only");
+		}
+		literals.kind = ComparableKind::ExactNumeric;
+		literals.result_type = literals.type;
+		literals.sql = "integer literals";
+		peer = &literals;
 	}
 	if (peer->kind == ComparableKind::None || peer->type.id() == LogicalTypeId::INVALID) {
 		return Veto("an expression over " + peer->sql);
