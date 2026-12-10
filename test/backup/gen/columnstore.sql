@@ -7,7 +7,8 @@
 -- (its blobs wrapped in the container even under COLUMNSTORE), COLUMNSTORE_ARCHIVE, a partitioned table with a
 -- delta store in each partition. Rowgroups are compressed by REORGANIZE ... COMPRESS_ALL_ROW_GROUPS or REBUILD, so
 -- a few thousand rows make them (a bulk load compresses only from 102,400). Every insert MAXDOP 1 (spec 088:
--- a parallel insert splits its rows between delta stores). GENERATE_SERIES: 2022 on (generate.sh skips it before).
+-- a parallel insert splits its rows between delta stores). GENERATE_SERIES is 2022's and the UTF-8 collation 2019's:
+-- below them generate.sh runs this through before_2022.py.
 -- Synthetic rows only (T4). Trace flag 634 holds the background tuple mover for the run (a throwaway server), so the
 -- TOMBSTONE a REORGANIZE leaves is still there when the backup and columnstore_golden.sql read it: without it, the
 -- mover's cleanup could fall between the two and the goldens disagree with the backup. columnstore_golden.sql turns

@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -52,15 +52,16 @@
 # beside its rows as a heap (cs_enc_*, spec 088 task 3), every string form under encoding 3 (cs_str, cs_str_local,
 # beside cs_str_rows, task 4), encoding 5 (cs_vld beside cs_vld_rows, task 5); the background tuple mover held (trace
 # flag 634); columnstore_full, compressed, with the server's
-# rowgroups, segments and dictionaries from columnstore_golden.sql; 2022 on (GENERATE_SERIES); run by default since
+# rowgroups, segments and dictionaries from columnstore_golden.sql; every version (below 2022 rewritten by
+# before_2022.py: GENERATE_SERIES, a UTF-8 collation); run by default since
 # spec 088 task 8, compared in the oracle lane; committed under test/data/backup/columnstore);
 # columnstore_more.sql, spec 088 task 8's cases (the review of #705): columns added after compression, a CCI beside
 # B-tree indexes, incompressible (max) values past 64 KB, each beside its heap, then columnstore_more_changes.sql's
-# differential (columnstore_more_full, columnstore_more_diff, paired as columnstore_more_over); 2022 on; committed under
+# differential (columnstore_more_full, columnstore_more_diff, paired as columnstore_more_over); every version; committed under
 # test/data/backup/columnstore); columnstore_rebuild.sql, a clustered columnstore's schema events (spec 088 acceptance
 # 8: a REBUILD of a partition and of a table, a heap made a columnstore and one made a heap, a TRUNCATE; none for a
 # sliding window, a REORGANIZE, a rowstore's REBUILD), then columnstore_rebuild_changes.sql's differential
-# (columnstore_rebuild_full, columnstore_rebuild_diff, paired as columnstore_rebuild_over); 2022 on; committed under
+# (columnstore_rebuild_full, columnstore_rebuild_diff, paired as columnstore_rebuild_over); every version; committed under
 # test/data/backup/columnstore);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
 # script reads, held in its first data pass and inside its second (review of #591: tail_window_full, compared
@@ -205,7 +206,19 @@ docker exec -u 0 "${CONTAINER}" mkdir -p "${DIR}"
 docker exec -u 0 "${CONTAINER}" sh -c "if id mssql >/dev/null 2>&1; then chown mssql '${DIR}'; fi"
 docker exec -u 0 "${CONTAINER}" mkdir -p /tmp/gen
 for f in "${HERE}"/*.sql; do
-	docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
+	case "$(basename "${f}")" in
+	columnstore*.sql)
+		# Spec 088 task 8: below 2022 the columnstore scripts' GENERATE_SERIES (and below 2019 their UTF-8 collation)
+		# rewritten (before_2022.py), so their sets are made on 2017 and 2019 too; on 2022 on, as they are. Written
+		# straight into the container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops the run
+		# where the rewrite refuses).
+		python3 -I "${HERE}/before_2022.py" "${major}" <"${f}" |
+			docker exec -i -u 0 "${CONTAINER}" sh -c "cat >'/tmp/gen/$(basename "${f}")' && chmod 644 '/tmp/gen/$(basename "${f}")'"
+		;;
+	*)
+		docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
+		;;
+	esac
 done
 run_sql() {	# $1 = a script of /tmp/gen
 	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" \
@@ -245,13 +258,6 @@ for fixture in ${FIXTURES}; do
 	if [ "${major}" -lt 17 ] && { [ "${fixture}" = vector ] || [ "${fixture}" = json ]; }; then
 		# SQL Server 2025's vector (spec 093 T8d) and json (spec 086 PR 6) types: an older server has none.
 		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ${fixture} type (2025 on)"
-		continue
-	fi
-	if [ "${major}" -lt 16 ] && { [ "${fixture}" = columnstore ] || [ "${fixture}" = columnstore_more ] ||
-		[ "${fixture}" = columnstore_rebuild ]; }; then
-		# GENERATE_SERIES is 2022's: no columnstore sets on 2017 / 2019 (compare_rows.sh's QUIET_2022 / OVERLAYS_2022
-		# expect them from 2022 on).
-		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no GENERATE_SERIES (2022 on)"
 		continue
 	fi
 	if [ "${fixture}" = encrypted_blocksize ]; then

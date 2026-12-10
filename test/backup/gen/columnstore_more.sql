@@ -12,7 +12,7 @@
 --       bytes is an entry of its own row's, not shared -- 273 entries for 3 distinct values -- so the rows are few:
 --       the fixture is committed).
 -- Every insert MAXDOP 1, as columnstore.sql's. Synthetic rows only (T4); the random bytes are CRYPT_GEN_RANDOM's.
--- GENERATE_SERIES: 2022 on (generate.sh skips it before).
+-- GENERATE_SERIES is 2022's: below it generate.sh runs this through before_2022.py.
 SET NOCOUNT ON;
 DBCC TRACEON (634, -1) WITH NO_INFOMSGS;	-- the tuple mover held, as columnstore.sql holds it
 GO

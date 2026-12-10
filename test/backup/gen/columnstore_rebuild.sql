@@ -4,7 +4,8 @@
 -- again, are reloads of the whole table (every key changes form); a TRUNCATE keeps the rowset (table_truncated).
 -- Not events: a sliding window over empty partitions (a switch out to a table since dropped, a MERGE, a SPLIT), a
 -- REORGANIZE (new rowgroups in the same rowset), a rowstore's REBUILD (its pages written anew, which the row
--- changes see). Rowgroups compressed by REBUILD, MAXDOP 1: one rowgroup a partition. 2022 on (GENERATE_SERIES).
+-- changes see). Rowgroups compressed by REBUILD, MAXDOP 1: one rowgroup a partition. GENERATE_SERIES
+-- is 2022's: below it generate.sh runs this through before_2022.py.
 -- Trace flag 634 holds the background tuple mover (a throwaway server), so only the scripts' steps move rowgroups.
 DBCC TRACEON (634, -1) WITH NO_INFOMSGS;
 GO
