@@ -174,7 +174,8 @@ make integration-test   # Integration tests (requires SQL Server), in a database
 scripts/ci/test_db.sh run build/release/test/unittest test/sql/x.test
                         # One file (or any runner command) the same way: TestDB_<run> made from docker/init,
                         # every DSN pointed at it, dropped after (issue #578: two runs on one server share
-                        # nothing; files that create databases or logins name them *_{MSSQL_TEST_RUN})
+                        # nothing; files that create databases or logins name them *_{MSSQL_TEST_RUN}); the server
+                        # from the environment, else .env as make reads it, else the defaults, exported
 make test-all           # All tests
 make test-debug         # Tests with debug build
 make test-code-page     # Code-page kernels vs the committed server data (spec 091; no

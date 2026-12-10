@@ -16,7 +16,8 @@
 # fixture databases <name>_<run> (`{MSSQL_TEST_RUN}` in the .test files): nothing of one run is another's.
 #
 # Environment (read):
-#   MSSQL_TEST_HOST / _PORT / _USER / _PASS   the server, as the Makefile and integration_test.sh set them
+#   MSSQL_TEST_HOST / _PORT / _USER / _PASS   the server, as the Makefile and integration_test.sh export them; else the
+#                                             repository's .env (parsed as make reads it); else the defaults
 #   MSSQL_TEST_RUN                            the run's id, r + 8 hex digits (part of database and login names,
 #                                             and the drop matches *_<run>: a shorter or common id such as `dev`
 #                                             would match databases nobody made for a run); a fresh one when unset
@@ -36,10 +37,40 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$(dirname "$SCRIPT_DIR")")"
 
+# The server's four settings: what the environment exports (make and integration_test.sh export them), else the
+# repository's .env as the Makefile reads it (`-include .env`: KEY=VALUE lines, spaces around `=` trimmed, no quotes
+# stripped), else the defaults -- and exported, so the command sees what the wrapper seeded with. A direct run from a
+# shell exporting none of them read neither .env nor passed them on: every file that `require-env`s one skipped while
+# the run reported success (review of #768). .env is parsed, never sourced: nothing in it runs.
+read_env_file() {
+	local file="$REPO_ROOT/.env" line key value
+	[ -f "$file" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line="${line%$'\r'}"
+		case "$line" in
+		MSSQL_TEST_HOST*=* | MSSQL_TEST_PORT*=* | MSSQL_TEST_USER*=* | MSSQL_TEST_PASS*=*) ;;
+		*) continue ;;
+		esac
+		key="${line%%=*}"
+		key="${key%"${key##*[![:space:]]}"}"
+		case "$key" in
+		MSSQL_TEST_HOST | MSSQL_TEST_PORT | MSSQL_TEST_USER | MSSQL_TEST_PASS) ;;
+		*) continue ;;
+		esac
+		value="${line#*=}"
+		value="${value#"${value%%[![:space:]]*}"}"
+		value="${value%"${value##*[![:space:]]}"}"
+		if [ -z "${!key+set}" ]; then
+			printf -v "$key" '%s' "$value"
+		fi
+	done <"$file"
+}
+read_env_file
 : "${MSSQL_TEST_HOST:=localhost}"
 : "${MSSQL_TEST_PORT:=1433}"
 : "${MSSQL_TEST_USER:=sa}"
 : "${MSSQL_TEST_PASS:=TestPassword1}"
+export MSSQL_TEST_HOST MSSQL_TEST_PORT MSSQL_TEST_USER MSSQL_TEST_PASS
 DUCKDB_CLI="${MSSQL_TEST_DUCKDB:-$REPO_ROOT/build/release/duckdb}"
 
 die() {
