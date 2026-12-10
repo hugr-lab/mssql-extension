@@ -46,11 +46,11 @@ Accumulation behaves: the materialised scan stays at 121 MB under a 100 MB limit
 
 | holder | where | grows with | lives | accounted |
 |---|---|---|---|---|
-| socket receive buffer | `TdsSocket::receive_buffer_` (`tds_socket.hpp:136`), sized by `SetReceiveFraming` | a read plus a straddling frame | the connection | no |
+| socket receive buffer | `TdsSocket::receive_buffer_` (`tds_socket.hpp`), sized by `SetReceiveFraming` | a read plus a straddling frame | the connection | no |
 | TLS records | `tds_tls_*` | a record | the connection | no |
-| token parser buffer | `TokenParser::buffer_` (`tds_token_parser.hpp:274`), `Feed` appends, `CompactBuffer` erases the front past half | **a whole row** (raw-row mode parses a row once it is all there, PLP values included) | capacity kept for the parser's life | no |
-| column staging, per variable column | `ColumnStaging::buffer` (`PayloadBuffer`, `std::` allocator via `CacheLineAllocator`; `column_staging.hpp:230`), `GrowPayload` doubles | a chunk's payload: closed early at `STAGING_CHUNK_PAYLOAD_BUDGET_BYTES` = 32 MB (`mssql_result_stream.cpp:443`), plus the value that crossed it | high-water capacity kept for the stream | no |
-| output string heap | `StringVector::EmptyString(out, capacity)` (`code_page_codec.cpp:122/157`; `string_codec.cpp:518`; `binary_codec.cpp:124`) | the bound: 3 bytes per code-page byte (`OutputCapacity`), `Utf8UpperBound` per UTF-16 unit; one allocation per chunk and column, an arena block rounded up to a power of two | the chunk | **yes** (`BufferAllocator`: the pipeline's chunk) |
+| token parser buffer | `TokenParser::buffer_` (`tds_token_parser.hpp`), `Feed` appends, `CompactBuffer` erases the front past half | **a whole row** (raw-row mode parses a row once it is all there, PLP values included) | capacity kept for the parser's life | no |
+| column staging, per variable column | `ColumnStaging::buffer` (`PayloadBuffer`, `std::` allocator via `CacheLineAllocator`; `codec/staging/column_staging.hpp`), `GrowPayload` doubles | a chunk's payload: closed early at `STAGING_CHUNK_PAYLOAD_BUDGET_BYTES` = 32 MB (`mssql_result_stream.cpp:443`), plus the value that crossed it | high-water capacity kept for the stream | no |
+| output string heap | `StringVector::EmptyString(out, capacity)` (the kernels of `code_page_codec.cpp`, `string_codec.cpp` and `binary_codec.cpp`) | the bound: 3 bytes per code-page byte (`OutputCapacity`), `Utf8UpperBound` per UTF-16 unit; one allocation per chunk and column, an arena block rounded up to a power of two | the chunk | **yes** (`BufferAllocator`: the pipeline's chunk) |
 | accumulation | `ColumnDataCollection(context)`: a scan in a transaction, staged DML | rows | the statement | yes, spills |
 
 One 190 MB value is thus held in the parser buffer (the row: 190 MB, capacity up to 256 MB), then in staging
@@ -62,14 +62,13 @@ refused -- though only the decoded 190 MB is touched. That accounts for the 932 
 | holder | where | grows with | lives | accounted |
 |---|---|---|---|---|
 | staged rows before the BCP / VALUES decision | `MSSQLStagedRows` (`dml/mssql_staged_rows.hpp`), `ColumnDataCollection(context)` | up to `mssql_insert_bcp_threshold` rows | the decision | yes |
-| BCP accumulator | `BCPWriter::accumulator_buffer_` (`bcp_writer.hpp:245`), drained to the socket every `STREAM_BLOCK_CHUNKS` = 2 chunks | two chunks' encoded rows (~80 MB for 19 KB values), capacity doubling | per batch, reset by swap | no |
+| BCP accumulator | `BCPWriter::accumulator_buffer_` (`bcp_writer.hpp`), drained to the socket every `STREAM_BLOCK_CHUNKS` = 2 chunks | two chunks' encoded rows (~80 MB for 19 KB values), capacity doubling | per batch, reset by swap | no |
 | BCP frame buffer | `BCPWriter::frame_buffer_` | a packet | the writer | no |
 | VALUES statement text | the batch builders (`mssql_batch_builder`, `mssql_insert_batch`) | a batch's literals, then UTF-16 for the wire | the batch | no |
-| socket send buffer | `TdsSocket::send_buffer_` (TLS) | a packet | the connection | no |
+| socket send | none of its own: a packet goes from the frame buffer to the socket, under TLS through OpenSSL's record | a record | the connection | no |
 
-Not yet attributed: why the BCP load peaks at ~470 MB above the CLI when two chunks are ~80 MB. Task 1 measures
-each holder before anything is changed. Also open: whether the source's chunks, the staged rows or the encode's
-copies make up the rest.
+Why the BCP load peaks at ~470 MB above the CLI when two chunks are ~80 MB: task 1 found the accumulator's capacity,
+below (*The write path: what task 1 found*).
 
 ## The read path, built (#772, 2026-12-10)
 
@@ -130,6 +129,8 @@ old buffer beside the new one, twice as large. D6 B, a PLP value streamed into t
   wire, as `nvarchar(max)` PLP.
 - **The accumulator holds two chunks.** At 78 MB each (2,048 rows of 38 KB), its capacity peaked at 315 MB by
   doubling.
+- **The rest of the ~470 MB was not attributed holder by holder.** With the accumulator bounded (task 5, measured on
+  its branch), the same load peaks at 203 MB, and at 199 MB under a 200 MB limit: what is left follows the limit.
 - **Small rows were never the problem.** A million rows of 192 bytes peaked at 49 MB.
 
 D7 bounds the accumulator by bytes. Spec 100 is the owner's idea of 2026-12-10, to be written, its timing open: write
@@ -142,7 +143,8 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
   must be whole in memory, so in-flight data cannot spill. It is accounted instead:
   - Each holder above reserves its bytes with DuckDB (`BufferManager::ReserveMemory` / `FreeReservedMemory`)
     before it grows and gives them back when it shrinks. This is the backup reader's `ReservedBytes`, moved
-    from `src/backup` to a shared header (`src/include/mssql_reservation.hpp`) so both paths use one class.
+    from `backup/backup_opened.hpp` to a shared header (`src/include/mssql_reserved_bytes.hpp`) so both paths use one
+    class.
   - A reservation the pool cannot give asks DuckDB to make room: other operators spill, and failing that the
     statement ends in DuckDB's own Out of Memory error, named. The OS never ends it.
   - The containers stay `std::vector` (the kernels' contracts on `PayloadBuffer` stay), with a reservation beside
@@ -159,8 +161,10 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
   ceiling. Under a lower limit a chunk closes at `max_memory / (threads × K)`, K covering staging + heap + the
   parser's row (K = 4 to start; measured in task 2). So a 70 MB limit with one thread closes chunks near 17 MB.
 - **D4 -- one value is the floor.** One value must fit whole: the parser's row, the staging copy and the heap's
-  bytes. A value whose reservation is refused ends the statement with the column named, the value's size, and the
-  limit that refused it. It is never truncated and never NULL. **It never overshoots the limit either (DQ-3, the
+  bytes. A value whose reservation is refused ends the statement with DuckDB's out of memory, naming the catalog's
+  in-flight buffers and the bytes needed, and saying that a row's values are read whole. **As built (#772), it
+  names no column:** the parser grows before its row is parsed, so no column is known then (task 4). A heap refused
+  at a measured size in its bound's power-of-two band is DuckDB's own out of memory, not this wording (D2). It is never truncated and never NULL. **It never overshoots the limit either (DQ-3, the
   owner): refused by name.** SQL Server's 2 GB `varchar(max)` therefore needs a limit of a few GB, and the error
   says so.
 - **D5 -- capacities given back.** After a chunk that grew a buffer past the budget, its capacity is given back
@@ -181,6 +185,8 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
   - Staged rows already spill.
 - **D8 -- per stream, then per connection.** Reservations are per stream and per writer, as the buffers are. The
   pool's idle connections keep only their parser and socket buffers, shrunk to a packet at release (D5).
+  **As built (#772):** nothing to shrink at release. The parser is the stream's (`MSSQLResultStream::parser_`) and
+  goes with it; an idle connection keeps only its socket's receive buffer, a frame (`SetReceiveFraming`).
 
 ## Questions, answered by the owner (2026-12-10)
 
@@ -196,13 +202,18 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
    spec's `bench/` (task 1), interleaved A/B as the bench protocol says.
    - For each streaming read and each write, peak RSS stays within the limit plus the CLI's baseline plus a
      stated slack (proposed: 16 MB).
-   - At a limit below one value's floor, the statement is refused naming the column.
+   - Exempted by name: a value of hundreds of MB, whose freed buffers the macOS allocator keeps (the 190 MB value:
+     ~930 MB under a 700 MB limit, above). It is judged on the bytes reserved, which stay within the limit.
+   - At a limit below one value's floor, the statement is refused by name, as D4 is built: the catalog and the bytes
+     needed.
    - The materialised and staged cases keep spilling.
 2. **SQL tests under a low limit,** with the SQL Server suite's data (`test/sql/integration`; a table of large
    values in `docker/init`):
-   - a scan of 50 MB of 1 MB values under `memory_limit = '24MB'` reads every row;
-   - one 64 MB value under `'16MB'` is refused with the column's name;
-   - a COPY of 50 MB under `'24MB'` writes every row.
+   - a scan of 50 MB of 1 MB values under `memory_limit = '24MB'` reads every row (as built, #772: 64 values of
+     1 MB, `varchar(max)` and `nvarchar(max)`, under `'32MB'`, `memory_limit_in_flight.test`);
+   - one 64 MB value under `'16MB'` is refused by name, never cut short (as built: under `'32MB'`, and read whole
+     under `'1GB'`);
+   - a COPY of 50 MB under `'24MB'` writes every row (task 5's test).
 
    RSS is not testable there; the outcome is.
 3. **No slowdown.** A scan and a COPY of the default bench tables with no limit, within noise, A/B interleaved.
@@ -211,7 +222,7 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
 ## Tasks
 
 1. **Measure each holder** (counters under `MSSQL_COUNTERS`: high-water bytes per holder per stream / writer) and
-   attribute the BCP load's 470 MB. The bench script is committed. 1 d. **Built (#772)**: the counters, and the
+   attribute the BCP load's 470 MB. 1 d. **Built (#772)**: the counters, and the
    attribution above. The bench script is not committed yet (the measurements are this spec's tables).
 2. **Shared reservation class** (D1). Staging, the parser buffer and the socket buffers reserve. D5's
    give-back. 2 d. **Built (#772)**, but the socket's buffer: it is the connection's, sized at a frame, and lives in
@@ -225,7 +236,7 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
    CHANGELOG. 1.5 d.
 7. **D6 B (measured):** after 1-6, and only if the owner wants it.
 
-About 8-9 days for 1-6. One PR per pair of tasks: 1-2, 3-4, 5-6.
+About 8-9 days for 1-6. Tasks 1-4 landed together in #772; task 5 is the next PR, task 6 with it.
 
 ## Risks
 
@@ -239,7 +250,7 @@ About 8-9 days for 1-6. One PR per pair of tasks: 1-2, 3-4, 5-6.
 ## References
 
 - Issue #536 and its 2026-11-07 measurement (feat/092 branch).
-- Spec 085 D17 (`ReservedBytes`, `backup_reservation.hpp`).
+- Spec 085 D17 (`ReservedBytes`, in `backup_opened.hpp` until #772; `ReservationGate`, `backup_reservation.hpp`).
 - Spec 083 D4 (staging, no reservation up front).
 - Spec 092 (a code-page column counts twice against the chunk budget).
 - `src/codec/staging/`, `src/query/mssql_result_stream.cpp`, `src/tds/tds_token_parser.cpp`, `src/copy/bcp_writer.cpp`.
