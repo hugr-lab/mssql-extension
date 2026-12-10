@@ -498,6 +498,8 @@ std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context
 //! `backup`'s log tail (stage 5, OpenedBackup::Fuzzy), read through the statement's files bound to the
 //! thread; when it cannot be read, none, and one WARNING in duckdb_logs naming `function` and why: a
 //! listing's status columns are NULL then, its other columns read (D13: refused at the narrowest scope).
+//! A file that changed under the statement is an error naming `function` (InvalidInputException), as everywhere
+//! in the reader: no page of it is an answer (review of #755).
 const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement &opened, const char *function);
 //! `opened`'s log tail (OpenedBackup::Fuzzy); a summary just read is weighed into its cache entry (put
 //! again when its measure changed), as the other stages are.

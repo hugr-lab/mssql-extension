@@ -654,6 +654,8 @@ PartitionCatalog ReadPartitionCatalog(const PageStore &store, const BootstrapTab
 		out.data_spaces_read = true;
 		ReadPartitionColumns(store, tables, out);
 		ReadBoundaryValues(store, tables, out);
+	} catch (FileChangedError &) {
+		throw;	// not a reason the model keeps (an ATTACH keeps its model): the file changed under the read
 	} catch (FormatError &e) {
 		out.reason = "the partitioning tables: " + Reason(e.what());
 	}
