@@ -19,8 +19,9 @@ GENERATE_SERIES gives it for int arguments:
 
 where <alias> is the alias the call already had (`GENERATE_SERIES(1, 12) s`) or `gs` (a derived table needs one).
 The rows come in no promised order, as GENERATE_SERIES's do not either: the oracle compares by value, and the scripts'
-rowgroups are made by REBUILD or REORGANIZE under MAXDOP 1. Reads stdin, writes stdout; a call of any other form is an error, so a
-script is never run half rewritten.
+rowgroups are made by REBUILD or REORGANIZE under MAXDOP 1. Reads stdin, writes stdout, both as bytes, the script
+decoded and encoded as UTF-8 whatever the host's locale (the scripts carry Cyrillic and CJK literals; the review of
+#765), its newlines kept; a call of any other form is an error, so a script is never run half rewritten.
 """
 import re
 import sys
@@ -69,7 +70,7 @@ def main():
     if len(sys.argv) != 2 or not sys.argv[1].isdigit():
         sys.exit("usage: before_2022.py MAJOR < script.sql > rewritten.sql")
     major = int(sys.argv[1])
-    out = sys.stdin.read()
+    out = sys.stdin.buffer.read().decode("utf-8")
     calls = collations = 0
     if major < 16:
         try:
@@ -78,7 +79,7 @@ def main():
             sys.exit(f"before_2022: {e}")
     if major < 15:
         out, collations = UTF8.subn(r"\1", out)
-    sys.stdout.write(out)
+    sys.stdout.buffer.write(out.encode("utf-8"))
     sys.stderr.write(f"before_2022: {calls} GENERATE_SERIES call(s), {collations} UTF-8 collation(s) rewritten\n")
 
 
