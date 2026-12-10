@@ -1,7 +1,8 @@
 # Spec 099: the TDS paths inside DuckDB's `memory_limit`
 
-Status: **draft**, 2026-12-10, for issue #536. The owner put it in the next release on 2026-12-10, and answered
-DQ-1 to DQ-3 the same day (below). Markers as in 085.
+Status: **read path built**, 2026-12-10: #772 (tasks 1-4, the PR's own description below); the write path (task 5)
+next. For issue #536: the owner put it in the next release on 2026-12-10, and answered DQ-1 to DQ-3 the same day
+(below). Markers as in 085.
 
 ## Problem
 
@@ -69,6 +70,71 @@ refused -- though only the decoded 190 MB is touched. That accounts for the 932 
 Not yet attributed: why the BCP load peaks at ~470 MB above the CLI when two chunks are ~80 MB. Task 1 measures
 each holder before anything is changed. Also open: whether the source's chunks, the staged rows or the encode's
 copies make up the rest.
+
+## The read path, built (#772, 2026-12-10)
+
+**What the counters showed on main** (`MSSQL_COUNTERS=1`, task 1: each stream's peak parser, staging and chunk bytes;
+the BCP writer's peak accumulator):
+
+| read | parser | staging | chunk (DuckDB's) |
+|---|---|---|---|
+| `varchar(max)`, 19 KB values | 0.1 MB | 31.6 MB | 64 MB |
+| `nvarchar(max)`, 19 KB values | 0.1 MB | 63.1 MB | 64 MB |
+| one 190 MB value | 253 MB | 253 MB | 1 GiB (190 MB touched) |
+
+So a long value was held three times, each copy rounded up by doubling, its heap asked for at 1 GiB.
+
+**What was built, against the decisions below:**
+- **D1.** Built as proposed, with these details:
+  - The parser's buffer and the staging reserve before they grow: the new buffer whole, the old one held beside it
+    while it is copied, then given back. Without the copy counted, the accounting was a third short of the peak.
+  - The arena's other allocations (per-chunk arrays, a fixed column's payload, its watermark shrink) are reconciled
+    once a result set and a chunk (`StagingArena::Reconcile`).
+  - A stream's reservation steps 256 KB, not 4 MB: a query runs many scans, a few buffers each.
+- **D2.** The bound first, then, when DuckDB refuses it, the measured size (`EmptyStringWithin`): no extra pass on
+  the common chunk. A measured size in the same power-of-two band as the bound fails again: DuckDB's own out of
+  memory, not D4's wording.
+- **D3.** Built as proposed: a quarter of `max_memory / threads`, at least 256 KB.
+- **D4.**
+  - A refusal while staging or while the heap is allocated keeps the row whole in the parser, so the stream drains
+    as after any error.
+  - A refusal of a packet already taken from the socket loses that packet: the connection is closed, never drained
+    or pooled. The review found this; a drain of a stream one packet short read shifted lengths.
+  - A drain is never accounted: it runs from the destructor too, where a refusal would end the process.
+- **D5.**
+  - The staging's watermark existed already (`StagingArena`, every 64 chunks).
+  - The parser gives back a buffer grown past twice the budget when the chunk closes on it
+    (`TokenParser::ReleaseRawRow`), before the chunk's heap is allocated. A compaction keeps the capacity: given back
+    at every compaction, a stream of 100 MB rows regrew its buffer per row (the review).
+- **D6.** A taken, as the owner decided.
+
+**Measured on #772** (peak RSS, the CLI's 34 MB included; the limit counts only what is reserved):
+
+| read | limit | main | #772 |
+|---|---|---|---|
+| `varchar(max)`, 380 MB | 70 MB | 122 MB | 88 MB |
+| `varchar(max)`, 380 MB | 50 MB | refused | 69 MB |
+| `nvarchar(max)`, 380 MB | 70 MB | 185 MB | 113 MB |
+| one 190 MB value | 700 MB | refused (under 1 GB too) | read |
+| one 190 MB value | 600 MB | refused | refused by name (631.7 MiB in flight) |
+
+The 190 MB value's RSS stays near 930 MB under a 700 MB limit. That is memory the macOS allocator keeps after it was
+freed, as DuckDB's own; what is held at once is within the limit.
+
+**Known limit: a long value in the parser.** It is held at about three times its size while its buffer doubles: the
+old buffer beside the new one, twice as large. D6 B, a PLP value streamed into the staging, removes it.
+
+## The write path: what task 1 found
+
+- **BCP sends every char type as `nvarchar` (UTF-16).** A 403 MB INSERT of `varchar(max)` values put 807 MB on the
+  wire, as `nvarchar(max)` PLP.
+- **The accumulator holds two chunks.** At 78 MB each (2,048 rows of 38 KB), its capacity peaked at 315 MB by
+  doubling.
+- **Small rows were never the problem.** A million rows of 192 bytes peaked at 49 MB.
+
+D7 bounds the accumulator by bytes. Spec 100 is the owner's idea of 2026-12-10, to be written, its timing open: write
+`varchar` in the column's code page, encoded on the client as SQL Server's conversion would, and a UTF-8 collation's
+bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids MAX and PLP.
 
 ## Decisions (the owner's answers to DQ-1 to DQ-3, 2026-12-10, are in each)
 
@@ -145,11 +211,15 @@ copies make up the rest.
 ## Tasks
 
 1. **Measure each holder** (counters under `MSSQL_COUNTERS`: high-water bytes per holder per stream / writer) and
-   attribute the BCP load's 470 MB. The bench script is committed. 1 d.
+   attribute the BCP load's 470 MB. The bench script is committed. 1 d. **Built (#772)**: the counters, and the
+   attribution above. The bench script is not committed yet (the measurements are this spec's tables).
 2. **Shared reservation class** (D1). Staging, the parser buffer and the socket buffers reserve. D5's
-   give-back. 2 d.
-3. **D3's budget and D2's exact heap**, with their costs measured. 2 d.
-4. **D4's floor:** one value refused by name. 0.5 d.
+   give-back. 2 d. **Built (#772)**, but the socket's buffer: it is the connection's, sized at a frame, and lives in
+   the pool.
+3. **D3's budget and D2's exact heap**, with their costs measured. 2 d. **Built (#772)**; an A/B timing against
+   main without a limit is still to be taken.
+4. **D4's floor:** one value refused by name. 0.5 d. **Built (#772)**: the refusal names the catalog and what is
+   needed, not the column -- the parser grows before its row is parsed, so no column is known then.
 5. **The write path:** the BCP accumulator by bytes, the VALUES text, both reserved (D7). 1.5 d.
 6. **Tests, docs and measurements:** CLAUDE_SETTINGS.md if a setting comes, DATAMODEL.md's read / write sections,
    CHANGELOG. 1.5 d.
