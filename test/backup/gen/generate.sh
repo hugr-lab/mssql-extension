@@ -209,11 +209,16 @@ for f in "${HERE}"/*.sql; do
 	case "$(basename "${f}")" in
 	columnstore*.sql)
 		# Spec 088 task 8: below 2022 the columnstore scripts' GENERATE_SERIES (and below 2019 their UTF-8 collation)
-		# rewritten (before_2022.py), so their sets are made on 2017 and 2019 too; on 2022 on, as they are. Written
-		# straight into the container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops the run
-		# where the rewrite refuses).
-		python3 -I "${HERE}/before_2022.py" "${major}" <"${f}" |
-			docker exec -i -u 0 "${CONTAINER}" sh -c "cat >'/tmp/gen/$(basename "${f}")' && chmod 644 '/tmp/gen/$(basename "${f}")'"
+		# rewritten (before_2022.py), so their sets are made on 2017 and 2019 too; from 2022 on copied as they are,
+		# byte for byte (the review of #765: not through python, its locale or its newlines). Written straight into the
+		# container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops the run where the rewrite
+		# refuses).
+		if [ "${major}" -ge 16 ]; then
+			docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
+		else
+			python3 -I "${HERE}/before_2022.py" "${major}" <"${f}" |
+				docker exec -i -u 0 "${CONTAINER}" sh -c "cat >'/tmp/gen/$(basename "${f}")' && chmod 644 '/tmp/gen/$(basename "${f}")'"
+		fi
 		;;
 	*)
 		docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"

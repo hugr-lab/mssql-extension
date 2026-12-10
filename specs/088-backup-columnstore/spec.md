@@ -782,7 +782,15 @@ Costs follow E5§7, without its NCCI share.
    QUIET_CS / OVERLAYS_CS (QUIET_2022 / OVERLAYS_2022 before) expect the five sets on every version, a missing one a
    failure. Measured on 2019 (locally): the five sets made, every table equal to the restored database's
    (40,488 + 12,020 + 14,397 rows, and the two overlays). 2017's image crashes at start under Rosetta, so its sets are
-   made and compared in the lane only.
+   made and compared in the lane only: on #765's lane (2026-12-10) every columnstore set equal to its restored
+   database, 0 failures. From 2022 on the scripts are copied as they are, not through the rewrite (the review of
+   #765: byte for byte, whatever the host's locale).
+
+   Left of task 8 (the review of #765):
+   - the matrix's version-gated cells: no fixture holds an ordered CCI (2022 on) or a `json` / `vector` column in a
+     CCI (2025), so acceptance 1 holds for the scripts' tables on every version, not yet for those cells;
+   - acceptance 8's schema events (`table_reload`, `table_truncated`) are checked on 2022's and 2025's sets only:
+     on 2017 / 2019 the lane compares `columnstore_rebuild_over`'s rows, not its events.
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
    - a tail holding only a REORGANIZE: `stale`, counted through the FORMAT_PAGE images (D6);
    - three held placements, each a consistent copy (D6);
