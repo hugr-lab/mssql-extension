@@ -1020,14 +1020,14 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 	// costs the same whatever is listed (review of #417).
 	bool narrowed = false;
 	if (filter_ && filter_->HasSchemaFilter()) {
-		string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetSchemaPattern(), "s.name");
+		string like_clause = NamePrefilterLocked(filter_->GetSchemaPattern(), "s.name");
 		if (!like_clause.empty()) {
 			scope += " AND " + like_clause;
 			narrowed = true;
 		}
 	}
 	if (filter_ && filter_->HasTableFilter()) {
-		string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetTablePattern(), "o.name");
+		string like_clause = NamePrefilterLocked(filter_->GetTablePattern(), "o.name");
 		if (!like_clause.empty()) {
 			scope += " AND " + like_clause;
 			narrowed = true;
@@ -1373,7 +1373,7 @@ void MSSQLMetadataCache::EnsureSchemasLoadedLocked(optional_ptr<ClientContext> c
 		string schema_sql = SCHEMA_DISCOVERY_SQL;
 		// Push schema filter to SQL Server if convertible to LIKE
 		if (filter_ && filter_->HasSchemaFilter()) {
-			string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetSchemaPattern(), "s.name");
+			string like_clause = NamePrefilterLocked(filter_->GetSchemaPattern(), "s.name");
 			if (!like_clause.empty()) {
 				schema_sql += " AND " + like_clause;
 				CACHE_DEBUG(1, "EnsureSchemasLoaded — server-side schema filter: %s", like_clause.c_str());
@@ -1589,11 +1589,22 @@ CacheLoadState MSSQLMetadataCache::GetColumnsState(const string &schema_name, co
 // Internal Loading Methods
 //===----------------------------------------------------------------------===//
 
+string MSSQLMetadataCache::NamePrefilterLocked(const string &pattern, const char *column) const {
+	// Issue #696: the regex is case-insensitive on the client; the LIKE / IN that narrows the server's list
+	// compares under the database's collation. Sent only where that folds ASCII case, so it is never narrower than
+	// the regex: on a case-sensitive or binary database (or one whose collation is unknown) the catalog is listed
+	// whole and the regex alone filters it, slower but every matching name kept.
+	if (!MSSQLCatalogFilter::CollationFoldsAsciiCase(database_collation_)) {
+		return string();
+	}
+	return MSSQLCatalogFilter::TryRegexToSQLLike(pattern, column);
+}
+
 void MSSQLMetadataCache::LoadSchemas(optional_ptr<ClientContext> context, tds::TdsConnection &connection) {
 	string sql = SCHEMA_DISCOVERY_SQL;
 	// Push schema filter to SQL Server if convertible to LIKE
 	if (filter_ && filter_->HasSchemaFilter()) {
-		string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetSchemaPattern(), "s.name");
+		string like_clause = NamePrefilterLocked(filter_->GetSchemaPattern(), "s.name");
 		if (!like_clause.empty()) {
 			sql += " AND " + like_clause;
 		}

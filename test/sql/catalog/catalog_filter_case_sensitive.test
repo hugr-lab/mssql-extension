@@ -1,0 +1,178 @@
+# name: test/sql/catalog/catalog_filter_case_sensitive.test
+# description: schema_filter / table_filter stay case-insensitive on a case-sensitive or binary database (issue #696)
+# group: [catalog]
+# issue: 696
+# The filters are case-insensitive regexes, applied on the client. The same filter was also sent to the server
+# as a LIKE / IN that narrows the metadata queries, and that compares under the database's collation: on a
+# case-sensitive or binary database `schema_filter '^DBO$'` became `s.name LIKE 'DBO'`, the server returned no
+# `dbo`, and the schema and its tables were hidden. The pre-filter is now sent only where the collation folds
+# ASCII case (MSSQLCatalogFilter::CollationFoldsAsciiCase).
+# Environment variables required:
+#   MSSQL_TEST_DSN, MSSQL_TEST_HOST, MSSQL_TEST_PORT, MSSQL_TEST_USER, MSSQL_TEST_PASS
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+require-env MSSQL_TEST_HOST
+
+require-env MSSQL_TEST_PORT
+
+require-env MSSQL_TEST_USER
+
+require-env MSSQL_TEST_PASS
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS cf_master (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_master', 'IF DB_ID(''CatalogFilterBin2'') IS NOT NULL BEGIN ALTER DATABASE CatalogFilterBin2 SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterBin2; END');
+
+statement ok
+SELECT mssql_exec('cf_master', 'CREATE DATABASE CatalogFilterBin2 COLLATE Latin1_General_100_BIN2');
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_setup (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_setup', 'CREATE TABLE dbo.Orders (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.orders_archive (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Customers (id int NOT NULL PRIMARY KEY)');
+
+statement ok
+DETACH cf_setup;
+
+# -----------------------------------------------------------------------------
+# A schema filter whose case differs from the name's: dbo is listed.
+# -----------------------------------------------------------------------------
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_schema (TYPE mssql, schema_filter '^DBO$');
+
+query T
+SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'cf_schema' ORDER BY schema_name;
+----
+dbo
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_schema' ORDER BY table_name;
+----
+Customers
+Orders
+orders_archive
+
+statement ok
+DETACH cf_schema;
+
+# -----------------------------------------------------------------------------
+# A table filter of another case (a LIKE prefix, an IN list): every matching name, whatever its case.
+# -----------------------------------------------------------------------------
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_prefix (TYPE mssql, table_filter '^ORDERS');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_prefix' ORDER BY table_name;
+----
+Orders
+orders_archive
+
+statement ok
+DETACH cf_prefix;
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_in (TYPE mssql, table_filter '^(customers|ORDERS)$');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_in' ORDER BY table_name;
+----
+Customers
+Orders
+
+# Read through the filter: the table found by its own name.
+query I
+SELECT count(*) FROM cf_in.dbo.Orders;
+----
+0
+
+statement ok
+DETACH cf_in;
+
+# The preload path lists through the same pre-filter.
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_preload (TYPE mssql, schema_filter '^DBO$', table_filter '^orders', preload true);
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_preload' ORDER BY table_name;
+----
+Orders
+orders_archive
+
+statement ok
+DETACH cf_preload;
+
+statement ok
+SELECT mssql_exec('cf_master', 'ALTER DATABASE CatalogFilterBin2 SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterBin2');
+
+# -----------------------------------------------------------------------------
+# Other languages' collations, as tools/collations/ascii_case_probe.sql measured them. Turkish pairs no i with I:
+# `LIKE 'ITEMS'` does not find `items` under it (i / I), so no pre-filter is sent and the regex finds it. Cyrillic_General
+# folds ASCII case: the pre-filter is sent, and finds it.
+# -----------------------------------------------------------------------------
+statement ok
+SELECT mssql_exec('cf_master', 'IF DB_ID(''CatalogFilterTurkish'') IS NOT NULL BEGIN ALTER DATABASE CatalogFilterTurkish SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterTurkish; END; IF DB_ID(''CatalogFilterCyrillic'') IS NOT NULL BEGIN ALTER DATABASE CatalogFilterCyrillic SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterCyrillic; END');
+
+statement ok
+SELECT mssql_exec('cf_master', 'CREATE DATABASE CatalogFilterTurkish COLLATE Turkish_CI_AS; CREATE DATABASE CatalogFilterCyrillic COLLATE Cyrillic_General_CI_AS');
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_tr_setup (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_tr_setup', 'CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Other (id int NOT NULL PRIMARY KEY);');
+
+statement ok
+DETACH cf_tr_setup;
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_tr (TYPE mssql, table_filter '^ITEMS$');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_tr' ORDER BY table_name;
+----
+items
+
+statement ok
+DETACH cf_tr;
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_cy_setup (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('cf_cy_setup', 'CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Other (id int NOT NULL PRIMARY KEY);');
+
+statement ok
+DETACH cf_cy_setup;
+
+# A cached plan with the same LIKE from an earlier run would satisfy the check below: freed first.
+statement ok
+SELECT mssql_exec('cf_master', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%o.name LIKE ''''ITEMS''''%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_cy (TYPE mssql, table_filter '^ITEMS$');
+
+query T
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_cy' ORDER BY table_name;
+----
+items
+
+# The pre-filter was sent there: the metadata query's text carries the LIKE.
+query I
+SELECT count(*) >= 1 FROM mssql_scan('cf_cy', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%o.name LIKE ''''ITEMS''''%'' AND t.text NOT LIKE N''%dm_exec%''');
+----
+true
+
+statement ok
+DETACH cf_cy;
+
+statement ok
+SELECT mssql_exec('cf_master', 'ALTER DATABASE CatalogFilterTurkish SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterTurkish; ALTER DATABASE CatalogFilterCyrillic SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CatalogFilterCyrillic');
+
+statement ok
+DETACH cf_master;

@@ -282,6 +282,11 @@ ATTACH 'Server=erp-server,1433;Database=ERP;User Id=sa;Password=pass;SchemaFilte
 - Use `^` and `$` anchors for exact matching: `^dbo$` matches only "dbo"
 - Without anchors, `dbo` matches "dbo", "dbo_archive", "test_dbo", etc.
 - Filters apply to catalog browsing, schema scans, and metadata loading
+- On a database whose collation is case-insensitive and folds ASCII letters in `LIKE` -- SQL Server's
+  default, and most languages' (measured on SQL Server 2022 and 2025) -- a simple filter also narrows what the
+  server lists. On a case-sensitive or binary collation, a Turkish or Azeri one (`i` / `I`), or one with
+  digraphs (Danish `aa`, Hungarian `cs`, Czech `ch`, Croatian `lj`, …), the server lists the whole catalog and
+  the filter is applied on the client alone, so the match stays case-insensitive everywhere
 - `mssql_scan()` and `mssql_exec()` bypass filters (raw SQL access)
 
 ### Connection Validation

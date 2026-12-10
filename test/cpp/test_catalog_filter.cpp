@@ -558,6 +558,53 @@ static void TestSQLLikeAcceptsWhatTheRegexAccepts() {
 	std::cout << "    PASSED" << std::endl;
 }
 
+//===----------------------------------------------------------------------===//
+// Test: CollationFoldsAsciiCase -- the server pre-filter only where LIKE folds ASCII case (issue #696)
+//===----------------------------------------------------------------------===//
+static void TestCollationFoldsAsciiCase() {
+	std::cout << "  TestCollationFoldsAsciiCase..." << std::endl;
+	// Case-insensitive Latin1 collations: the pre-filter is sent.
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_CP1_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_CI_AS_SC_UTF8"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_CI_AI"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_Pref_CP1_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("sql_latin1_general_cp1_ci_as"));
+	// Case-sensitive and binary ones compare case: no pre-filter.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_CS_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_CP1_CS_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_BIN"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_100_BIN2_UTF8"));
+	// Other languages' CI collations that passed tools/collations/ascii_case_probe.sql on 2022 and 2025.
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Cyrillic_General_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Chinese_PRC_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Japanese_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Japanese_XJIS_140_CI_AS_KS_WS_VSS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Modern_Spanish_100_CI_AS_SC_UTF8"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Hungarian_Technical_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Albanian_CI_AS"));
+	ASSERT_TRUE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Chinese_Simplified_Pinyin_160_CI_AS_SC_UTF8"));
+	// And the ones that failed it: Turkish i / I, the digraph collations; a version can differ from its family's
+	// older one (Albanian_100 added dh).
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Turkish_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Azeri_Latin_100_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Latin1_General_CP1254_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Danish_Norwegian_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("SQL_Danish_Pref_CP1_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Hungarian_100_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Czech_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Traditional_Spanish_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Croatian_100_CI_AS"));
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Albanian_100_CI_AS"));
+	// A collation the list does not name (a future one) is not taken on trust.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Klingon_200_CI_AS"));
+	// An unknown collation (the probe failed): no pre-filter.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase(""));
+	// "CI" as a part of another word is not the case flag.
+	ASSERT_FALSE(MSSQLCatalogFilter::CollationFoldsAsciiCase("Latin1_General_CIX_CS_AS"));
+	std::cout << "    PASSED" << std::endl;
+}
+
 int main() {
 	std::cout << "Running MSSQLCatalogFilter unit tests..." << std::endl;
 
@@ -578,6 +625,7 @@ int main() {
 	TestSQLLikeInjectionSafety();
 	TestSQLLikeNeverNarrower();
 	TestSQLLikeAcceptsWhatTheRegexAccepts();
+	TestCollationFoldsAsciiCase();
 
 	std::cout << "All MSSQLCatalogFilter tests PASSED!" << std::endl;
 	return 0;
