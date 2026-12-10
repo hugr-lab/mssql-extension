@@ -1333,8 +1333,7 @@ bool TdsConnection::ExecuteBatch(const std::string &sql, const char *reason) {
 }
 
 bool TdsConnection::ExecuteRequest(const Request &request, const char *reason) {
-	return request.IsRpc() ? SendRequest(&request.sql, &request.rpc_body, reason)
-						   : SendRequest(&request.sql, nullptr, reason);
+	return SendRequest(&request.sql, request.BodyFor(vector_support_version_), reason);
 }
 
 bool TdsConnection::SendRequest(const std::string *sql_p, const std::vector<uint8_t> *rpc_body, const char *reason) {

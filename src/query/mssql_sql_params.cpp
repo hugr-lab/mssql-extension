@@ -2,11 +2,13 @@
 #include "codec/clr/spatial_codec.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <map>
 
 #include "codec/integer_codec.hpp"
 #include "codec/literal_format.hpp"
 #include "codec/sql_server_type_text.hpp"
+#include "codec/sql_vector/vector_codec.hpp"
 #include "codec/target_string_type.hpp"
 #include "copy/bcp_writer.hpp"
 #include "copy/target_resolver.hpp"
@@ -319,6 +321,58 @@ static std::map<std::string, std::string> ParseDeclarations(const std::string &t
 	return out;
 }
 
+//! Spec 094 P1: a FLOAT[n] value of mssql_scan_params / mssql_exec_params is a vector(n), as a CTAS creates
+//! its column. Here, not in DeclarationForValue, which the pushdown encoders also ask (and whose refusal
+//! keeps an array constant out of their statements). An array or list of FLOAT / DOUBLE that no vector(n)
+//! takes is refused with the fix named.
+static bool IsFloatArrayOrList(const LogicalType &type) {
+	if (type.id() != LogicalTypeId::ARRAY && type.id() != LogicalTypeId::LIST) {
+		return false;
+	}
+	const auto child =
+		type.id() == LogicalTypeId::ARRAY ? ArrayType::GetChildType(type).id() : ListType::GetChildType(type).id();
+	return child == LogicalTypeId::FLOAT || child == LogicalTypeId::DOUBLE;
+}
+
+static std::string VectorParamDeclaration(const std::string &name, const LogicalType &type) {
+	if (type.id() == LogicalTypeId::LIST) {
+		throw InvalidInputException(
+			"parameter '%s' is a %s; a SQL Server vector is an array of a fixed size: cast it "
+			"::FLOAT[n]",
+			name, type.ToString());
+	}
+	const auto dimensions = ArrayType::GetSize(type);
+	if (ArrayType::GetChildType(type).id() == LogicalTypeId::DOUBLE) {
+		throw InvalidInputException(
+			"parameter '%s' is a %s; a SQL Server vector's elements are float32: cast it ::FLOAT[%llu]", name,
+			type.ToString(), (unsigned long long)dimensions);
+	}
+	if (dimensions < 1 || dimensions > tds::VECTOR_MAX_DIMENSIONS) {
+		throw InvalidInputException(
+			"parameter '%s' is a %s; a SQL Server vector has 1 to %d float32 dimensions (up to %d declared as "
+			"'@%s vector(n, float16)')",
+			name, type.ToString(), static_cast<int>(tds::VECTOR_MAX_DIMENSIONS),
+			static_cast<int>(tds::VectorMaxDimensions(tds::VECTOR_ELEMENT_FLOAT16)), name);
+	}
+	return "vector(" + std::to_string(dimensions) + ")";
+}
+
+//! A vector parameter's elements, which a vector holds only finite and not NULL: refused naming the parameter
+//! before the literal's refusal, worded for a column, could say otherwise.
+static void CheckVectorElements(const std::string &name, const Value &value) {
+	if (value.IsNull()) {
+		return;
+	}
+	const auto &children = ArrayValue::GetChildren(value);
+	for (idx_t i = 0; i < children.size(); i++) {
+		if (children[i].IsNull() || !std::isfinite(children[i].GetValue<float>())) {
+			throw InvalidInputException("parameter '%s': element %llu is %s, which a SQL Server vector cannot hold",
+										name, (unsigned long long)(i + 1),
+										children[i].IsNull() ? "NULL" : children[i].ToString());
+		}
+	}
+}
+
 SqlParamSet BuildSqlParams(const Value &params, const std::string &declarations_override) {
 	if (params.type().id() != LogicalTypeId::STRUCT) {
 		throw InvalidInputException("parameters must be a STRUCT of name -> value, e.g. {'a': 1, 'b': 'x'}; got %s",
@@ -385,13 +439,21 @@ SqlParamSet BuildSqlParams(const Value &params, const std::string &declarations_
 					name);
 			}
 			p.declaration = it->second;
+		} else if (IsFloatArrayOrList(type)) {
+			p.declaration = VectorParamDeclaration(name, type);
 		} else {
 			p.declaration = DeclarationForValue(name, type, value);
 		}
-		try {
-			p.literal = codec::FormatSqlLiteral(value, type, codec::LiteralContext::InsertValues);
-		} catch (const InvalidInputException &ex) {
-			codec::ThrowNamingColumn(ex, "@" + name);
+		if (codec::sql_vector::IsVectorType(type)) {
+			// Spec 094 P1: a FLOAT[n] parameter's batch form is the statement path's literal, N'[...]'.
+			CheckVectorElements(name, value);
+			p.literal = codec::sql_vector::FormatLiteral(value, "@" + name);
+		} else {
+			try {
+				p.literal = codec::FormatSqlLiteral(value, type, codec::LiteralContext::InsertValues);
+			} catch (const InvalidInputException &ex) {
+				codec::ThrowNamingColumn(ex, "@" + name);
+			}
 		}
 		p.value = value;
 		p.has_value = true;
@@ -486,6 +548,18 @@ bool ParseDeclaredType(const std::string &declaration, DeclaredType &result) {
 		ok = args.empty();
 	} else if (n == "geometry" || n == "geography") {
 		ok = args.empty();	// spec 093 T6: a UDT parameter, the value's MS-SSCLRT bytes
+	} else if (n == "vector") {
+		// Spec 094 P1: vector(n) / vector(n, float32) / vector(n, float16); max_length and scale as sys.columns
+		// gives them (8 + n x element size, the element type), which FromServerColumn reads.
+		const auto element = args.size() == 2 ? StringUtil::Lower(args[1]) : std::string("float32");
+		const bool half = element == "float16";
+		ok = (args.size() == 1 || args.size() == 2) && (half || element == "float32");
+		const uint8_t element_type = half ? tds::VECTOR_ELEMENT_FLOAT16 : tds::VECTOR_ELEMENT_FLOAT32;
+		const int dims = number(0, 0, tds::VectorMaxDimensions(element_type));
+		ok = ok && dims >= 1;
+		result.scale = element_type;
+		result.max_length =
+			static_cast<int16_t>(tds::VECTOR_HEADER_BYTES + dims * tds::VectorElementBytes(element_type));
 	} else {
 		return false;
 	}
@@ -552,16 +626,57 @@ void AddNVarcharParam(tds::RpcRequestBuilder &rpc, const std::string &name, cons
 		value);
 }
 
+//! Spec 094 P1: whether `param` is a float32 vector(n) -- the one a request's VECTORTYPE form (0xF5) carries;
+//! the server acknowledges VECTORSUPPORT version 1, which has no float16 (measured V1).
+bool IsFloat32VectorParam(const SqlParam &param) {
+	DeclaredType declared;
+	return ParseDeclaredType(param.declaration, declared) && declared.name == "vector" &&
+		   declared.scale == tds::VECTOR_ELEMENT_FLOAT32;
+}
+
+//! Spec 094 P1: a vector(n) parameter's value, a FLOAT[n] of the declared dimensions or NULL. With
+//! `native_vector`, a float32 one as VECTORTYPE: TYPE_INFO 0xF5, the max length and the element type, then
+//! the bulk wire's value (a u16 length, the header, the elements) -- the bytes the reader decodes. Otherwise
+//! its JSON text as nvarchar, which the server converts to the declared type, every float32 bit kept (X1c).
+bool AddVectorParam(tds::RpcRequestBuilder &rpc, const std::string &name, const SqlParam &param,
+					const DeclaredType &declared, bool native_vector) {
+	const auto element_bytes = tds::VectorElementBytes(declared.scale);
+	const auto dimensions = static_cast<idx_t>((declared.max_length - tds::VECTOR_HEADER_BYTES) / element_bytes);
+	const auto &type = param.value.type();
+	if (!param.value.IsNull() && (!codec::sql_vector::IsVectorType(type) || ArrayType::GetSize(type) != dimensions)) {
+		return false;
+	}
+	if (native_vector && declared.scale == tds::VECTOR_ELEMENT_FLOAT32) {
+		const auto col =
+			BCPColumnMetadata::FromServerColumn(name, "vector", declared.max_length, 0, declared.scale, true, "");
+		const auto max_length = static_cast<uint16_t>(declared.max_length);
+		vector<uint8_t> bytes{tds::TDS_TYPE_VECTOR, static_cast<uint8_t>(max_length & 0xFF),
+							  static_cast<uint8_t>(max_length >> 8), declared.scale};
+		codec::sql_vector::EncodeValueToBcp(param.value, col, bytes);
+		rpc.BeginParam(name);
+		rpc.Append(bytes.data(), bytes.size());
+		return true;
+	}
+	AddNVarcharParam(rpc, name,
+					 param.value.IsNull() ? Value(LogicalType::VARCHAR)
+										  : Value(codec::sql_vector::FormatJsonText(param.value, name)));
+	return true;
+}
+
 //! False when this parameter has no RPC encoding -- an unknown declaration, or
 //! a value the declared type cannot take: the whole call then goes as the batch
 //! form, and the server answers it as it always has.
-bool AddTypedParam(tds::RpcRequestBuilder &rpc, const SqlParam &param, bool positional = false) {
+bool AddTypedParam(tds::RpcRequestBuilder &rpc, const SqlParam &param, bool positional = false,
+				   bool native_vector = false) {
 	// sp_executesql binds by name; sp_execute takes its values in declaration
 	// order, unnamed.
 	const auto name = positional ? std::string() : "@" + param.name;
 	DeclaredType declared;
 	if (!ParseDeclaredType(param.declaration, declared)) {
 		return false;
+	}
+	if (declared.name == "vector") {
+		return AddVectorParam(rpc, name, param, declared, native_vector);
 	}
 	// A string or binary declaration takes only a value of its own family. Any
 	// other value is converted by the SERVER from its typed literal in the batch
@@ -688,41 +803,72 @@ tds::Request BuildExecuteSqlRequest(const std::string &statement, const std::str
 	return tds::Request::Rpc(rpc.Finish(), BuildExecuteSqlBatch(statement, declarations, assignments));
 }
 
-tds::Request SqlParamSet::ExecuteSqlRequest(const std::string &statement) const {
-	for (const auto &p : params) {
-		if (!p.has_value) {
-			return tds::Request(ExecuteSqlBatch(statement));
-		}
-	}
+//! The sp_executesql call's body, its vector parameters as VECTORTYPE with `native_vector`; false when a
+//! parameter has no RPC encoding.
+static bool BuildExecuteSqlBody(const SqlParamSet &set, const std::string &statement, bool native_vector,
+								std::vector<uint8_t> &body) {
 	tds::RpcRequestBuilder rpc(tds::RPC_PROC_SP_EXECUTESQL);
 	AddNVarcharParam(rpc, "", Value(statement));
-	if (!params.empty()) {
-		AddNVarcharParam(rpc, "", Value(Declarations()));
-		for (const auto &p : params) {
-			if (!AddTypedParam(rpc, p)) {
-				return tds::Request(ExecuteSqlBatch(statement));
+	if (!set.params.empty()) {
+		AddNVarcharParam(rpc, "", Value(set.Declarations()));
+		for (const auto &p : set.params) {
+			if (!AddTypedParam(rpc, p, false, native_vector)) {
+				return false;
 			}
 		}
 	}
-	return tds::Request::Rpc(rpc.Finish(), ExecuteSqlBatch(statement));
+	body = rpc.Finish();
+	return true;
+}
+
+//! The sp_execute call's body (@handle, then the values in declaration order); as BuildExecuteSqlBody.
+static bool BuildExecuteByHandleBody(const SqlParamSet &set, int32_t handle, bool native_vector,
+									 std::vector<uint8_t> &body) {
+	tds::RpcRequestBuilder rpc(tds::RPC_PROC_SP_EXECUTE);
+	rpc.BeginParam("");
+	AppendTypedValue(rpc, BCPColumnMetadata::FromServerColumn("", "int", 4, 0, 0, true, ""), Value::INTEGER(handle));
+	for (const auto &p : set.params) {
+		if (!AddTypedParam(rpc, p, true, native_vector)) {
+			return false;
+		}
+	}
+	body = rpc.Finish();
+	return true;
+}
+
+//! Spec 094 P1: the request with its float32 vector parameters also as VECTORTYPE, for a session the server
+//! acknowledged VECTORSUPPORT on (TdsConnection::ExecuteRequest picks it).
+template <class BUILD>
+static tds::Request RequestWithVectorForm(const SqlParamSet &set, const std::string &batch, BUILD build) {
+	for (const auto &p : set.params) {
+		if (!p.has_value) {
+			return tds::Request(batch);
+		}
+	}
+	std::vector<uint8_t> body;
+	if (!build(false, body)) {
+		return tds::Request(batch);
+	}
+	auto request = tds::Request::Rpc(std::move(body), batch);
+	for (const auto &p : set.params) {
+		if (IsFloat32VectorParam(p)) {
+			build(true, request.rpc_body_vector);
+			break;
+		}
+	}
+	return request;
+}
+
+tds::Request SqlParamSet::ExecuteSqlRequest(const std::string &statement) const {
+	return RequestWithVectorForm(*this, ExecuteSqlBatch(statement), [&](bool native, std::vector<uint8_t> &body) {
+		return BuildExecuteSqlBody(*this, statement, native, body);
+	});
 }
 
 tds::Request SqlParamSet::ExecuteByHandleRequest(int32_t handle) const {
-	for (const auto &p : params) {
-		if (!p.has_value) {
-			return tds::Request(ExecuteByHandleBatch(handle));
-		}
-	}
-	tds::RpcRequestBuilder rpc(tds::RPC_PROC_SP_EXECUTE);
-	// @handle int, then the values in declaration order.
-	rpc.BeginParam("");
-	AppendTypedValue(rpc, BCPColumnMetadata::FromServerColumn("", "int", 4, 0, 0, true, ""), Value::INTEGER(handle));
-	for (const auto &p : params) {
-		if (!AddTypedParam(rpc, p, true)) {
-			return tds::Request(ExecuteByHandleBatch(handle));
-		}
-	}
-	return tds::Request::Rpc(rpc.Finish(), ExecuteByHandleBatch(handle));
+	return RequestWithVectorForm(*this, ExecuteByHandleBatch(handle), [&](bool native, std::vector<uint8_t> &body) {
+		return BuildExecuteByHandleBody(*this, handle, native, body);
+	});
 }
 
 }  // namespace mssql
