@@ -1196,64 +1196,21 @@ private:
 		}
 	}
 
-	// The NULL flags of `record`'s nullable key columns (one byte each, in key order) into `out`; false when its null
-	// bitmap does not hold them (a record shorter than its own header says). A record of no bitmap holds no NULL. A
-	// column past the record's own column count reads as not NULL here, where the record reader takes it as holding no
-	// value (a column added after the row was written): not met for a clustered key, whose columns are in every record
-	// of its index (review of #745).
-	static bool KeyNulls(const RecoveryUnit &u, const std::string &record, std::string &out) {
-		out.clear();
-		const uint8_t *b = reinterpret_cast<const uint8_t *>(record.data());
-		const bool bitmap = !record.empty() && (b[0] & 0x10) != 0;
-		size_t at = 0;
-		uint16_t columns = 0;
-		if (bitmap) {
-			if (record.size() < 4) {
-				return false;
-			}
-			const size_t fixed_end = static_cast<size_t>(b[2] | (b[3] << 8));
-			if (fixed_end + 2 > record.size()) {
-				return false;
-			}
-			columns = static_cast<uint16_t>(b[fixed_end] | (b[fixed_end + 1] << 8));
-			at = fixed_end + 2;
-		}
-		for (uint16_t bit : u.key_null_bits) {
-			bool null = false;
-			if (bit && bitmap && bit <= columns) {
-				const size_t byte = at + (bit - 1) / 8;
-				if (byte >= record.size()) {
-					return false;
-				}
-				null = ((b[byte] >> ((bit - 1) % 8)) & 1) != 0;
-			}
-			out.push_back(null ? 1 : 0);
-		}
-		return true;
-	}
-
 	static std::string KeyOf(const RecoveryUnit &u, const std::string &record) {
-		std::string key;
-		for (const auto &k : u.key) {
-			if (static_cast<size_t>(k.first) + k.second > record.size()) {
-				return std::string();
-			}
-			key.append(record, k.first, k.second);
-		}
-		return key;
+		return RecoveryKeyOf(u, record);
 	}
 
-	// The key element of a MODIFY_ROW / MODIFY_COLUMNS on a clustered index (element 2): 0x16, the key columns, then
-	// their count and null bitmap (E6: fixed-length keys).
+	// A clustered INSERT_ROWS that takes the slot of a ghost of its key rather than going in before it: u16 @58 of its
+	// fixed part, bit 0x2 (E27, the same on 2019, 2022 and 2025: a row re-inserted after its delete, equal in bytes
+	// or only under its collation, and a rollback's compensation; 0 for a row inserted before a ghost of another key).
+	static bool ReusesGhost(const LogRecord &r) {
+		return r.fixed_length >= 60 && (U16(r.bytes + 58) & 0x0002) != 0;
+	}
+
+	// The key element of a MODIFY_ROW / MODIFY_COLUMNS on a clustered index (element 2): an index record of the key's
+	// columns (E6, E27: its fixed columns in key order, a null bitmap of them, its variable ones, the uniquifier last).
 	static std::string IndexKey(const RecoveryUnit &u, const LogElement &e) {
-		size_t n = 0;
-		for (const auto &k : u.key) {
-			n += k.second;
-		}
-		if (e.length <= n) {
-			return std::string();
-		}
-		return std::string(reinterpret_cast<const char *>(e.data) + 1, n);
+		return RecoveryIndexKey(u, e.data, e.length);
 	}
 
 	// LOP_ROOT_CHANGE on sysallocunits' rows, a planned unit of pass 1 (review of PR 2): a hobt's root, first page or
@@ -1270,7 +1227,7 @@ private:
 			return true;
 		}
 		static const uint16_t FIELD_OFFSETS[] = {33, 27, 39};
-		if (r.fixed_length < 92 || r.length < 92 || u.key.size() != 1 || u.key[0].first != 4 || u.key[0].second != 8) {
+		if (r.fixed_length < 92 || r.length < 92 || u.key.size() != 1 || u.key[0].offset != 4 || u.key[0].length != 8) {
 			return false;
 		}
 		const uint32_t field = U32(r.bytes + 48);
@@ -1349,35 +1306,26 @@ private:
 				std::string row = Bytes(els[i]);
 				if (r.context == CONTEXT_CLUSTERED) {
 					const std::string row_key = u.key.empty() ? std::string() : KeyOf(u, row);
-					// Re-inserted over its own ghost (a ghosting delete compensated): by the key, or -- a key of no
-					// fixed offset (a uniquifier, a variable-length column) -- a compensation whose row is the ghost's
-					// (review of #724: inserted beside it, every later record of the page landed a slot off).
+					// Re-inserted over its own ghost (a ghosting delete compensated): by the key -- its NULL flags with
+					// it, so a NULL of zero bytes is not a ghost of key 0 (#724's fourth review: the page a slot short,
+					// every later record of it a slot off), and two NULLs are one key of a unique index whatever bytes
+					// they keep --, or, a unit of no key, a compensation whose row is the ghost's (review of #724:
+					// inserted beside it, every later record of the page landed a slot off).
+					// First by the server's own mark (E27): a row that takes the slot of a ghost of its key -- equal
+					// under the key's collation too, a case or a trailing-space variant, whose bytes differ -- is
+					// logged so.
 					const auto same_key = [&](const std::string &ghost) {
-						if (u.key_null_bits.empty()) {
-							return KeyOf(u, ghost) == row_key;
-						}
-						// A nullable key compared column by column, its NULL flag first (#724's fourth review: a NULL
-						// of zero bytes took a ghost of key 0's slot, the page a slot short and every later record of
-						// it a slot off); two NULLs are one key of a unique index, whatever bytes they keep.
-						std::string a, b;
-						need(KeyNulls(u, ghost, a) && KeyNulls(u, row, b),
-							 "a record whose null bitmap does not hold its key's columns");
-						for (size_t i = 0; i < u.key.size(); i++) {
-							const size_t at = u.key[i].first, n = u.key[i].second;
-							if (a[i] != b[i]) {
-								return false;
-							}
-							if (!a[i] && (at + n > ghost.size() || at + n > row.size() ||
-										  ghost.compare(at, n, row, at, n) != 0)) {
-								return false;
-							}
-						}
-						return true;
+						const std::string ghost_key = KeyOf(u, ghost);
+						need(!ghost_key.empty(), "a record that does not hold its key's columns");
+						return ghost_key == row_key;
 					};
+					const bool reuses = rows == 1 && ReusesGhost(r);
+					need(!reuses || (k < p.slots.size() && IsGhost(p.slots[k])),
+						 "an insert into a ghost's slot that holds no ghost");
 					const bool own_ghost =
-						k < p.slots.size() && IsGhost(p.slots[k]) &&
-						(row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row)
-										 : same_key(p.slots[k]));
+						reuses || (k < p.slots.size() && IsGhost(p.slots[k]) &&
+								   (row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row)
+													: same_key(p.slots[k])));
 					if (own_ghost) {
 						p.slots[k] = std::move(row);
 					} else {
@@ -1756,7 +1704,7 @@ private:
 		auto &keys = moved_[r.allocation_unit];
 		for (size_t i = 0; i < rows; i++) {
 			const std::string key = KeyOf(u->second, Bytes(els[i]));
-			if (key.size() != KeyWidth(u->second)) {
+			if (key.empty()) {
 				continue;
 			}
 			auto &pages = keys[key];
@@ -1821,55 +1769,15 @@ private:
 	// compared or matched short (review: CompareKeys read past a short one).
 	static std::string FullKey(const RecoveryUnit &u, const std::string &record, const char *what) {
 		std::string key = KeyOf(u, record);
-		if (key.empty() || key.size() != KeyWidth(u)) {
-			throw FormatError(std::string(what) + " is shorter than its key");
+		if (key.empty()) {
+			throw FormatError(std::string(what) + " does not hold its key");
 		}
 		return key;
 	}
 
-	static size_t KeyWidth(const RecoveryUnit &u) {
-		size_t n = 0;
-		for (const auto &k : u.key) {
-			n += k.second;
-		}
-		return n;
-	}
-
-	// Key order for a row re-inserted where its ghost is gone (RecoveryUnit::key_order): <0, 0, >0.
-	static int CompareKeys(const RecoveryUnit &u, const std::string &a, const std::string &b) {
-		size_t at = 0;
-		for (size_t c = 0; c < u.key.size(); c++) {
-			const size_t n = u.key[c].second;
-			const char order = c < u.key_order.size() ? u.key_order[c] : '?';
-			const uint8_t *x = reinterpret_cast<const uint8_t *>(a.data()) + at;
-			const uint8_t *y = reinterpret_cast<const uint8_t *>(b.data()) + at;
-			int cmp = 0;
-			if (order == 's' || order == 'u') {
-				// Little-endian: from the most significant byte; a signed one's sign bit flips its order.
-				for (size_t i = n; i-- > 0 && cmp == 0;) {
-					uint8_t xi = x[i], yi = y[i];
-					if (order == 's' && i == n - 1) {
-						xi ^= 0x80;
-						yi ^= 0x80;
-					}
-					cmp = xi < yi ? -1 : (xi > yi ? 1 : 0);
-				}
-			} else if (order == 'b') {
-				cmp = std::memcmp(x, y, n);
-			} else {
-				throw FormatError("a row to re-insert by a key of a type undo does not order");
-			}
-			if (cmp != 0) {
-				return cmp;
-			}
-			at += n;
-		}
-		return 0;
-	}
-
 	void UndoClustered(const HeldRecord &h, const RecoveryUnit &u, const std::vector<LogElement> &els) {
-		if (u.key.empty() || !u.undo_by_key) {
-			throw FormatError("a clustered key undo does not read (a variable-length, uniquifier or nullable column)");
+		if (u.key.empty()) {
+			throw FormatError("a clustered key undo does not read (its layout gives a key column no place)");
 		}
 		const uint64_t hint = RecoveredState::PageKey(h.file, h.page);
 		RecoveredPage *p = nullptr;
@@ -1883,7 +1791,13 @@ private:
 					throw FormatError("the inserted row is on no page of its unit");
 				}
 				const uint64_t was = p->MemoryBytes();
-				p->slots.erase(p->slots.begin() + static_cast<std::ptrdiff_t>(slot));
+				if (rows == 1 && ReusesGhost(h.View())) {
+					// It took a ghost's slot: a ghost again, as the server's compensation leaves it, so the delete
+					// undone after it finds its ghost there -- a string key's too, which is not re-inserted by order.
+					p->slots[slot] = Ghosted(p->slots[slot]);
+				} else {
+					p->slots.erase(p->slots.begin() + static_cast<std::ptrdiff_t>(slot));
+				}
 				Grew(*p, was);
 			}
 			break;
@@ -1908,10 +1822,11 @@ private:
 			if (p->slots.size() >= RECOVERED_MAX_SLOTS) {
 				throw FormatError("the deleted row's page has no slot left");
 			}
+			// In the index's order (E27): a key column of a string type undo does not order refuses it by name.
 			size_t at = 0;
 			for (const auto &rec : p->slots) {
 				const std::string k = rec.empty() ? std::string() : KeyOf(u, rec);
-				if (k.size() == key.size() && CompareKeys(u, k, key) < 0) {
+				if (!k.empty() && CompareRecoveryKeys(u, k, key) < 0) {
 					at++;
 				}
 			}
@@ -1927,7 +1842,7 @@ private:
 				throw FormatError("a modify without its key element");
 			}
 			const std::string key = IndexKey(u, els[2]);
-			if (key.size() != KeyWidth(u) || !Find(h.unit, u, hint, key, false, p, slot)) {
+			if (key.empty() || !Find(h.unit, u, hint, key, false, p, slot)) {
 				throw FormatError("the modified row is on no page of its unit");
 			}
 			std::string &rec = p->slots[slot];
@@ -2017,6 +1932,425 @@ private:
 
 namespace {
 
+// One key column's value appended to a key (RecoveryKeyOf's form): `data` / `size` its stored bytes, `null` its flag.
+// False when a uniquifier is neither absent nor four bytes, or a variable value is longer than a key holds.
+bool AppendKeyValue(const RecoveryKeyColumn &c, bool null, const uint8_t *data, size_t size, std::string &key) {
+	key.push_back(null ? 1 : 0);
+	if (null) {
+		return true;
+	}
+	if (c.uniquifier) {
+		if (size != 0 && size != 4) {
+			return false;
+		}
+		key.append(4, '\0');
+		if (size) {
+			std::memcpy(&key[key.size() - 4], data, 4);
+		}
+	} else if (c.offset < 0) {
+		if (size > MAX_RECORD_BYTES) {
+			return false;
+		}
+		const char length[2] = {static_cast<char>(size & 0xff), static_cast<char>(size >> 8)};
+		key.append(length, 2);
+		key.append(reinterpret_cast<const char *>(data), size);
+	} else if (c.bit_column) {
+		key.push_back(static_cast<char>((data[0] >> c.bit_position) & 1));
+	} else {
+		key.append(reinterpret_cast<const char *>(data), size);
+	}
+	return true;
+}
+
+// A record's variable columns (header bit 0x20): the count and where their end offsets and their data start; false
+// when the record does not hold them.
+struct VariableColumns {
+	uint16_t count = 0;
+	size_t ends = 0;
+	size_t data = 0;
+
+	bool Read(const uint8_t *b, size_t size, size_t at) {
+		if ((b[0] & 0x20) == 0) {
+			return true;
+		}
+		if (at + 2 > size) {
+			return false;
+		}
+		count = static_cast<uint16_t>(b[at] | (b[at + 1] << 8));
+		ends = at + 2;
+		data = ends + 2 * static_cast<size_t>(count);
+		return data <= size;
+	}
+	//! Column `n`'s bytes (1-based); an absent one (past the count: left out of the record) is empty. False when its
+	//! offsets do not lie in the record, or it is stored off row (a key column never is).
+	bool Get(const uint8_t *b, size_t size, uint16_t n, size_t &from, size_t &to) const {
+		from = to = 0;
+		if (n == 0 || n > count) {
+			return true;
+		}
+		const size_t end_at = ends + 2 * static_cast<size_t>(n - 1);
+		const uint16_t end = static_cast<uint16_t>(b[end_at] | (b[end_at + 1] << 8));
+		from = n == 1 ? data : static_cast<size_t>((b[end_at - 2] | (b[end_at - 1] << 8)) & 0x7fff);
+		to = end & 0x7fff;
+		return (end & 0x8000) == 0 && from >= data && from <= to && to <= size;
+	}
+};
+
+}  // namespace
+
+std::string RecoveryKeyOf(const RecoveryUnit &unit, const std::string &record) {
+	if (unit.key.empty() || record.size() < 4) {
+		return std::string();
+	}
+	const uint8_t *b = reinterpret_cast<const uint8_t *>(record.data());
+	const size_t size = record.size();
+	const size_t fixed_end = static_cast<size_t>(b[2] | (b[3] << 8));
+	if (fixed_end < 4 || fixed_end > size) {
+		return std::string();
+	}
+	// The null bitmap (header bit 0x10; a record of none holds no NULL), then the variable columns.
+	const bool bitmap = (b[0] & 0x10) != 0;
+	size_t at = fixed_end;
+	uint16_t columns = 0;
+	if (bitmap) {
+		if (fixed_end + 2 > size) {
+			return std::string();
+		}
+		columns = static_cast<uint16_t>(b[fixed_end] | (b[fixed_end + 1] << 8));
+		at = fixed_end + 2 + (static_cast<size_t>(columns) + 7) / 8;
+		if (at > size) {
+			return std::string();
+		}
+	}
+	VariableColumns vars;
+	if (!vars.Read(b, size, at)) {
+		return std::string();
+	}
+	std::string key;
+	for (const auto &c : unit.key) {
+		// A column past the record's own count holds no value of its own (added after the row was written): not
+		// NULL here, and a clustered key's columns are in every record of its index (review of #745).
+		const uint16_t bit = c.null_bit;
+		const bool null =
+			bit && bitmap && bit <= columns && ((b[fixed_end + 2 + (bit - 1) / 8] >> ((bit - 1) % 8)) & 1) != 0;
+		size_t from = 0, to = 0;
+		if (c.offset > 0) {
+			from = static_cast<size_t>(c.offset);
+			to = from + c.length;
+			if (c.length == 0 || to > fixed_end) {
+				return std::string();
+			}
+		} else if (!vars.Get(b, size, static_cast<uint16_t>(-c.offset), from, to)) {
+			return std::string();
+		}
+		if (!AppendKeyValue(c, null, b + from, to - from, key)) {
+			return std::string();
+		}
+	}
+	return key;
+}
+
+std::string RecoveryIndexKey(const RecoveryUnit &unit, const uint8_t *element, size_t size) {
+	if (unit.key.empty() || size < 1) {
+		return std::string();
+	}
+	const uint8_t *b = element;
+	// The fixed columns in key order, the key's bit columns packed into one byte where the first falls (E27).
+	std::vector<size_t> place(unit.key.size(), 0);
+	size_t at = 1, bit_byte = 0;
+	uint8_t bits = 8;
+	for (size_t i = 0; i < unit.key.size(); i++) {
+		const RecoveryKeyColumn &c = unit.key[i];
+		if (c.offset <= 0) {
+			continue;
+		}
+		if (c.bit_column) {
+			if (bits == 8) {
+				bit_byte = at++;
+				bits = 0;
+			}
+			place[i] = bit_byte;
+			bits++;
+		} else {
+			place[i] = at;
+			at += c.length;
+		}
+	}
+	const size_t fixed_end = at;
+	if (fixed_end > size) {
+		return std::string();
+	}
+	// The null bitmap of the key's columns (bit i the key's i-th), then its variable columns in key order.
+	const bool bitmap = (b[0] & 0x10) != 0;
+	uint16_t columns = 0;
+	if (bitmap) {
+		if (fixed_end + 2 > size) {
+			return std::string();
+		}
+		columns = static_cast<uint16_t>(b[fixed_end] | (b[fixed_end + 1] << 8));
+		at = fixed_end + 2 + (static_cast<size_t>(columns) + 7) / 8;
+		if (at > size) {
+			return std::string();
+		}
+	}
+	VariableColumns vars;
+	if (!vars.Read(b, size, at)) {
+		return std::string();
+	}
+	std::string key;
+	uint16_t variable = 0;
+	uint8_t bit_at = 0;
+	for (size_t i = 0; i < unit.key.size(); i++) {
+		RecoveryKeyColumn c = unit.key[i];
+		const bool null = c.null_bit && bitmap && i < columns && ((b[fixed_end + 2 + i / 8] >> (i % 8)) & 1) != 0;
+		size_t from = 0, to = 0;
+		if (c.offset > 0) {
+			from = place[i];
+			to = from + (c.bit_column ? 1 : c.length);
+			if (c.bit_column) {
+				c.bit_position = static_cast<uint8_t>(bit_at++ % 8);
+			}
+		} else if (!vars.Get(b, size, ++variable, from, to)) {
+			return std::string();
+		}
+		if (!AppendKeyValue(c, null, b + from, to - from, key)) {
+			return std::string();
+		}
+	}
+	return key;
+}
+
+namespace {
+
+// The width of key column `c`'s value at `at` in a key (RecoveryKeyOf's form, its NULL flag before it); 0 when the
+// key ends short.
+size_t KeyValueWidth(const RecoveryKeyColumn &c, const std::string &key, size_t at) {
+	size_t n = c.uniquifier ? 4 : c.bit_column ? 1 : c.length;
+	if (!c.uniquifier && c.offset < 0) {
+		if (at + 2 > key.size()) {
+			return 0;
+		}
+		n = 2 + (static_cast<uint8_t>(key[at]) | (static_cast<size_t>(static_cast<uint8_t>(key[at + 1])) << 8));
+	}
+	return at + n <= key.size() ? n : 0;
+}
+
+int Sign(int64_t v) {
+	return v < 0 ? -1 : v > 0 ? 1 : 0;
+}
+
+// An unsigned little-endian integer of `n` bytes (n <= 8) against another: from the most significant byte.
+int CompareUnsigned(const uint8_t *x, const uint8_t *y, size_t n) {
+	for (size_t i = n; i-- > 0;) {
+		if (x[i] != y[i]) {
+			return x[i] < y[i] ? -1 : 1;
+		}
+	}
+	return 0;
+}
+
+// A signed little-endian integer of `n` bytes against another: the sign bit flips the most significant byte's order.
+int CompareSigned(const uint8_t *x, const uint8_t *y, size_t n) {
+	if (x[n - 1] != y[n - 1]) {
+		return (x[n - 1] ^ 0x80) < (y[n - 1] ^ 0x80) ? -1 : 1;
+	}
+	return CompareUnsigned(x, y, n - 1);
+}
+
+// Two values of key column `c`, not NULL, in its type's order (RecoveryKeyColumn::order; E27). `x` / `y` are the
+// values as a key holds them, `n` / `m` their widths (a variable one's length prefix included).
+int CompareKeyValues(const RecoveryKeyColumn &c, const uint8_t *x, size_t n, const uint8_t *y, size_t m) {
+	// The widths each order reads (a key comes from an untrusted file: its column's length is the catalog's).
+	size_t least = 1;
+	switch (c.order) {
+	case 'p':
+	case 'h':
+		least = 2;	// the length before the bytes
+		break;
+	case 'g':
+		least = 16;
+		break;
+	case 'd':
+		least = 2;
+		break;
+	case 't':
+		least = 8;
+		break;
+	case 'm':
+		least = 4;
+		break;
+	case '2':
+		least = 6;
+		break;
+	case 'o':
+		least = 8;
+		break;
+	default:
+		break;
+	}
+	// Variable (a length before the bytes): varbinary, hierarchyid, and a string's, which only equal bytes compare.
+	const bool variable = c.order == 'p' || c.order == 'h' || c.order == '?';
+	if (n < least || m < least || (!variable && n != m)) {
+		throw FormatError("a key value of another width than its column's type");
+	}
+	switch (c.order) {
+	case 's':
+		return CompareSigned(x, y, n);
+	case 'u':
+		return CompareUnsigned(x, y, n);
+	case 'b':
+		return Sign(std::memcmp(x, y, n));
+	case 'p':
+	case 'h': {
+		x += 2, y += 2, n -= 2, m -= 2;
+		const int head = Sign(std::memcmp(x, y, std::min(n, m)));
+		if (head != 0 || n == m) {
+			return head;
+		}
+		if (c.order == 'h') {
+			return n < m ? -1 : 1;	// a prefix first: hierarchyid's depth-first order
+		}
+		// varbinary: the shorter padded with zero bytes (0x01 = 0x0100).
+		const uint8_t *rest = n < m ? y + n : x + m;
+		for (size_t i = 0; i < (n < m ? m - n : n - m); i++) {
+			if (rest[i] != 0) {
+				return n < m ? -1 : 1;
+			}
+		}
+		return 0;
+	}
+	case 'g': {
+		// The server's byte groups: 10-15, 8-9, 6-7, 4-5, 0-3, each in stored order.
+		static const uint8_t GROUPS[16] = {10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3};
+		for (uint8_t i : GROUPS) {
+			if (x[i] != y[i]) {
+				return x[i] < y[i] ? -1 : 1;
+			}
+		}
+		return 0;
+	}
+	case 'd': {
+		// A sign byte (1 positive, 0 negative), then the magnitude; a negative's order reversed.
+		if (x[0] != y[0]) {
+			return x[0] < y[0] ? -1 : 1;
+		}
+		const int magnitude = CompareUnsigned(x + 1, y + 1, n - 1);
+		return x[0] == 1 ? magnitude : -magnitude;
+	}
+	case 'f': {
+		// IEEE 754, little-endian: a negative's bits ordered in reverse.
+		const bool xn = (x[n - 1] & 0x80) != 0, yn = (y[n - 1] & 0x80) != 0;
+		if (xn != yn) {
+			return xn ? -1 : 1;
+		}
+		const int bits = CompareUnsigned(x, y, n);
+		return xn ? -bits : bits;
+	}
+	case 't': {
+		// datetime: the days (int32 at 4), then the 1/300 s ticks (u32 at 0).
+		const int days = CompareSigned(x + 4, y + 4, 4);
+		return days != 0 ? days : CompareUnsigned(x, y, 4);
+	}
+	case 'm': {
+		// smalldatetime: the days (u16 at 2), then the minutes (u16 at 0).
+		const int days = CompareUnsigned(x + 2, y + 2, 2);
+		return days != 0 ? days : CompareUnsigned(x, y, 2);
+	}
+	case '2':
+	case 'o': {
+		// datetime2: the time (its scale's 3-5 bytes), then the date (3 bytes); datetimeoffset the same at UTC and
+		// a 2-byte offset after them, which two values equal at UTC may differ by.
+		const size_t time = n - (c.order == 'o' ? 5 : 3);
+		const int date = CompareUnsigned(x + time, y + time, 3);
+		return date != 0 ? date : CompareUnsigned(x, y, time);
+	}
+	default:
+		if (n == m && std::memcmp(x, y, n) == 0) {
+			return 0;  // the same bytes are the same value in any collation
+		}
+		throw FormatError(
+			"a row to re-insert by a key of a type whose order undo does not reproduce (a string's "
+			"collation, sql_variant)");
+	}
+}
+
+}  // namespace
+
+int CompareRecoveryKeys(const RecoveryUnit &unit, const std::string &a, const std::string &b) {
+	size_t i = 0, j = 0;
+	for (const auto &c : unit.key) {
+		if (i >= a.size() || j >= b.size()) {
+			throw FormatError("a key ends short of its columns");
+		}
+		const bool an = a[i++] != 0, bn = b[j++] != 0;
+		int cmp = 0;
+		if (an || bn) {
+			cmp = an == bn ? 0 : an ? -1 : 1;  // a NULL first
+		}
+		if (!an && !bn) {
+			const size_t n = KeyValueWidth(c, a, i), m = KeyValueWidth(c, b, j);
+			if (n == 0 || m == 0) {
+				throw FormatError("a key ends short of its columns");
+			}
+			cmp = CompareKeyValues(c, reinterpret_cast<const uint8_t *>(a.data()) + i, n,
+								   reinterpret_cast<const uint8_t *>(b.data()) + j, m);
+			i += n;
+			j += m;
+		}
+		if (cmp != 0) {
+			return c.descending ? -cmp : cmp;
+		}
+	}
+	return 0;
+}
+
+namespace {
+
+// How undo orders a key column of `c`'s type (RecoveryKeyColumn::order; E27, measured on every type below).
+char KeyOrder(const PhysicalColumn &c) {
+	if (c.Uniquifier()) {
+		return 'u';
+	}
+	switch (c.xtype) {
+	case XTYPE_TINYINT:
+	case XTYPE_BIT:
+	case XTYPE_DATE:
+	case XTYPE_TIME:
+		return 'u';
+	case XTYPE_SMALLINT:
+	case XTYPE_INT:
+	case XTYPE_BIGINT:
+	case XTYPE_MONEY:
+	case XTYPE_SMALLMONEY:
+		return 's';
+	case XTYPE_BINARY:
+	case XTYPE_TIMESTAMP:
+	case XTYPE_VARBINARY:
+		// Fixed, the bytes as they are; variable (varbinary, a binary under ANSI_PADDING OFF), zero-padded.
+		return c.offset > 0 ? 'b' : 'p';
+	case XTYPE_CLR:
+		return c.offset > 0 ? 'b' : 'h';  // a fixed-length user type's bytes as they are
+	case XTYPE_UNIQUEIDENTIFIER:
+		return 'g';
+	case XTYPE_DECIMAL:
+	case XTYPE_NUMERIC:
+		return 'd';
+	case XTYPE_FLOAT:
+	case XTYPE_REAL:
+		return 'f';
+	case XTYPE_DATETIME:
+		return 't';
+	case XTYPE_SMALLDATETIME:
+		return 'm';
+	case XTYPE_DATETIME2:
+		return '2';
+	case XTYPE_DATETIMEOFFSET:
+		return 'o';
+	default:
+		return '?';	 // a string type (its collation's order), sql_variant
+	}
+}
+
 void AddUnits(const CatalogTable &t, std::map<uint64_t, RecoveryUnit> &units,
 			  std::map<uint64_t, std::string> &guarded) {
 	const std::string name = t.schema_name + "." + t.name;
@@ -2052,36 +2386,34 @@ void AddUnits(const CatalogTable &t, std::map<uint64_t, RecoveryUnit> &units,
 				}
 				const RowsetLayout &layout = t.Layout(*partition);
 				std::vector<std::pair<int16_t, const PhysicalColumn *>> key;
-				bool fixed = true;
 				for (const auto &c : layout.columns) {
-					if (c.Uniquifier()) {
-						fixed = false;	// a variable column of the key (a non-unique clustered index)
-					} else if (!c.Dropped() && c.ordkey > 0) {
-						key.emplace_back(c.ordkey, &c);
-						fixed = fixed && c.offset > 0 && c.xtype != XTYPE_BIT;
-						// A nullable column's NULL is stored as bytes a value can have too (a unique clustered index
-						// over it holds both): undo looks no row up by it (review of #724; PR 4's, with the other
-						// shapes); redo's same-slot match keeps it.
-						r.undo_by_key = r.undo_by_key && (c.status & 0x80) != 0;
+					if (!c.Dropped() && c.ordkey > 0) {
+						key.emplace_back(c.ordkey, &c);	 // the uniquifier among them, last (E27)
 					}
 				}
 				std::sort(key.begin(), key.end(),
 						  [](const std::pair<int16_t, const PhysicalColumn *> &a,
 							 const std::pair<int16_t, const PhysicalColumn *> &b) { return a.first < b.first; });
-				if (fixed && !key.empty()) {
-					for (const auto &k : key) {
-						const PhysicalColumn &c = *k.second;
-						r.key.emplace_back(static_cast<uint16_t>(c.offset), c.FixedLength(layout.table));
-						r.key_null_bits.push_back((c.status & 0x80) ? 0 : c.null_bit);
-						const uint8_t x = c.xtype;
-						r.key_order.push_back(x == XTYPE_TINYINT											 ? 'u'
-											  : (x == XTYPE_SMALLINT || x == XTYPE_INT || x == XTYPE_BIGINT) ? 's'
-											  : x == XTYPE_BINARY											 ? 'b'
-																											 : '?');
-					}
-					if (r.undo_by_key) {
-						r.key_null_bits.clear();  // every key column NOT NULL: the bytes alone decide
-					}
+				bool placed = !key.empty();
+				for (const auto &k : key) {
+					const PhysicalColumn &c = *k.second;
+					RecoveryKeyColumn kc;
+					kc.offset = c.offset;
+					kc.bit_column = c.xtype == XTYPE_BIT;
+					kc.bit_position = c.bit_position;
+					kc.length = c.offset <= 0	? 0
+								: kc.bit_column ? 1
+												: static_cast<uint16_t>(c.FixedLength(layout.table));
+					kc.null_bit = (c.status & 0x80) ? 0 : c.null_bit;
+					kc.descending = (c.status & 0x08) != 0;	 // sysrscols, measured (E27)
+					kc.uniquifier = c.Uniquifier();
+					kc.order = KeyOrder(c);
+					// A key column is in every record, at a place of its own: a sparse one (offset 0) never is.
+					placed = placed && c.offset != 0 && (c.offset < 0 || kc.length > 0) && kc.bit_position < 8;
+					r.key.push_back(kc);
+				}
+				if (!placed) {
+					r.key.clear();
 				}
 			} catch (FormatError &e) {
 				guarded[auid] = name + ": its layout (" + e.what() + ")";

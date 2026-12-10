@@ -1,0 +1,123 @@
+# name: test/sql/backup/mssql_backup_undo_keys.test
+# description: Spec 090 PR 4a: undo by key for every key form -- the transaction a full backup holds open, undone on tables keyed by variable-length columns, a uniquifier, NULLs, a descending column, bits and every fixed type
+# group: [mssql]
+#
+# test/data/backup/undo_keys (test/backup/gen/undo_keys.sql, SQL Server 2022, MS_XPRESS): a base backup, then one transaction --
+# on every table updates of a non-key column, deletes, inserts, key updates; on k_nvarchar_split inserts that split its
+# pages -- held open across a full (copy-only) and rolled back. Nothing else is committed between them, so the full's
+# RESTORE gives the base's rows (compare_rows.sh RECOVERY: equal on 2022, row for row); restore mode must too. Before
+# PR 4a ten of these tables were read as copied (no undo by a key of a variable-length, uniquifier or nullable column).
+# k_varchar and k_char hold a row deleted and inserted again with its key (the insert taking its ghost's slot, E27's
+# mark): undone through that ghost.
+
+require mssql
+
+statement ok
+SET VARIABLE base = 'test/data/backup/undo_keys/undo_keys_base.bak'
+
+statement ok
+SET VARIABLE copy = 'test/data/backup/undo_keys/undo_keys_full.bak'
+
+# A table recovered from the full against the base: the rows only the recovered table has, and those only the base has.
+statement ok
+CREATE MACRO undo_diff(t) AS TABLE
+SELECT
+	(SELECT count(*) FROM (FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, recovery := true)
+		EXCEPT ALL FROM mssql_backup_scan(getvariable('base'), 'dbo', t))) AS extra,
+	(SELECT count(*) FROM (FROM mssql_backup_scan(getvariable('base'), 'dbo', t)
+		EXCEPT ALL FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, recovery := true))) AS missing
+
+# As copied, the full holds the open transaction's changes on every table.
+statement ok
+CREATE MACRO copied_diff(t) AS TABLE
+SELECT count(*) AS changed FROM (FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, fuzzy := 'ignore')
+	EXCEPT ALL FROM mssql_backup_scan(getvariable('base'), 'dbo', t))
+
+# Every table recovered but k_ci_variant: a row deleted and inserted again in another case (equal under its
+# case-insensitive collation), the insert taking the ghost's slot -- undo finds no ghost of the deleted row's bytes and
+# does not order a string, so it names the table unrecoverable rather than guess.
+query III
+SELECT count(*), count(*) FILTER (WHERE fuzzy_status = 'recovered'),
+	string_agg(table_name, ',') FILTER (WHERE fuzzy_status <> 'recovered')
+FROM mssql_backup_tables(getvariable('copy'), recovery := true) WHERE table_name LIKE 'k\_%' ESCAPE '\'
+----
+23	22	k_ci_variant
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('copy'), 'dbo', 'k_ci_variant', recovery := true, fuzzy := 'error')
+----
+a row to re-insert by a key of a type whose order undo does not reproduce
+
+query III
+SELECT 'k_binary', * FROM undo_diff('k_binary')
+UNION ALL SELECT 'k_bits', * FROM undo_diff('k_bits')
+UNION ALL SELECT 'k_char', * FROM undo_diff('k_char')
+UNION ALL SELECT 'k_date', * FROM undo_diff('k_date')
+UNION ALL SELECT 'k_datetime', * FROM undo_diff('k_datetime')
+UNION ALL SELECT 'k_datetime2', * FROM undo_diff('k_datetime2')
+UNION ALL SELECT 'k_datetimeoffset', * FROM undo_diff('k_datetimeoffset')
+UNION ALL SELECT 'k_decimal', * FROM undo_diff('k_decimal')
+UNION ALL SELECT 'k_descending', * FROM undo_diff('k_descending')
+UNION ALL SELECT 'k_float', * FROM undo_diff('k_float')
+UNION ALL SELECT 'k_guid', * FROM undo_diff('k_guid')
+UNION ALL SELECT 'k_hierarchyid', * FROM undo_diff('k_hierarchyid')
+UNION ALL SELECT 'k_mixed', * FROM undo_diff('k_mixed')
+UNION ALL SELECT 'k_money', * FROM undo_diff('k_money')
+UNION ALL SELECT 'k_nullable', * FROM undo_diff('k_nullable')
+UNION ALL SELECT 'k_nvarchar_split', * FROM undo_diff('k_nvarchar_split')
+UNION ALL SELECT 'k_smalldatetime', * FROM undo_diff('k_smalldatetime')
+UNION ALL SELECT 'k_time', * FROM undo_diff('k_time')
+UNION ALL SELECT 'k_uniquifier', * FROM undo_diff('k_uniquifier')
+UNION ALL SELECT 'k_uniquifier_var', * FROM undo_diff('k_uniquifier_var')
+UNION ALL SELECT 'k_varbinary', * FROM undo_diff('k_varbinary')
+UNION ALL SELECT 'k_varchar', * FROM undo_diff('k_varchar')
+ORDER BY 1
+----
+k_binary	0	0
+k_bits	0	0
+k_char	0	0
+k_date	0	0
+k_datetime	0	0
+k_datetime2	0	0
+k_datetimeoffset	0	0
+k_decimal	0	0
+k_descending	0	0
+k_float	0	0
+k_guid	0	0
+k_hierarchyid	0	0
+k_mixed	0	0
+k_money	0	0
+k_nullable	0	0
+k_nvarchar_split	0	0
+k_smalldatetime	0	0
+k_time	0	0
+k_uniquifier	0	0
+k_uniquifier_var	0	0
+k_varbinary	0	0
+k_varchar	0	0
+
+query I
+SELECT count(*) FROM (FROM copied_diff('k_binary')
+	UNION ALL FROM copied_diff('k_bits')
+	UNION ALL FROM copied_diff('k_char')
+	UNION ALL FROM copied_diff('k_date')
+	UNION ALL FROM copied_diff('k_datetime')
+	UNION ALL FROM copied_diff('k_datetime2')
+	UNION ALL FROM copied_diff('k_datetimeoffset')
+	UNION ALL FROM copied_diff('k_decimal')
+	UNION ALL FROM copied_diff('k_descending')
+	UNION ALL FROM copied_diff('k_float')
+	UNION ALL FROM copied_diff('k_guid')
+	UNION ALL FROM copied_diff('k_hierarchyid')
+	UNION ALL FROM copied_diff('k_mixed')
+	UNION ALL FROM copied_diff('k_money')
+	UNION ALL FROM copied_diff('k_nullable')
+	UNION ALL FROM copied_diff('k_nvarchar_split')
+	UNION ALL FROM copied_diff('k_smalldatetime')
+	UNION ALL FROM copied_diff('k_time')
+	UNION ALL FROM copied_diff('k_uniquifier')
+	UNION ALL FROM copied_diff('k_uniquifier_var')
+	UNION ALL FROM copied_diff('k_varbinary')
+	UNION ALL FROM copied_diff('k_varchar')) WHERE changed > 0
+----
+22

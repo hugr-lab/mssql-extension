@@ -65,25 +65,46 @@ struct RecoveredPage {
 //! read.
 uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset);
 
+//! One column of a clustered unit's key, as undo reads it from a record and from a modify's key element (spec 090
+//! PR 4a, E27).
+struct RecoveryKeyColumn {
+	//! > 0 its offset in a record's fixed part; -n the record's n-th variable column (a uniquifier, a variable-length
+	//! type). A key element -- an index record of the key's columns -- holds the fixed ones in key order, then the
+	//! variable ones in key order.
+	int16_t offset = 0;
+	//! Its bytes when fixed (a bit column's byte: 1); 0 for a variable one.
+	uint16_t length = 0;
+	//! Its null bit (1-based, in a record's null bitmap); 0 for a NOT NULL column.
+	uint16_t null_bit = 0;
+	//! A bit column: its bit in the byte at `offset` (0-based). A key element packs the key's bit columns into one
+	//! byte where the first falls, in key order (E27; its other bits are not cleared).
+	bool bit_column = false;
+	uint8_t bit_position = 0;
+	//! sysrscols status 0x8: the index orders it descending (a NULL then last).
+	bool descending = false;
+	//! A non-unique clustered index's uniquifier: left out of a record, or an empty variable column, when 0; four
+	//! bytes in a key element.
+	bool uniquifier = false;
+	//! How undo orders it for a row re-inserted where its ghost is gone (E27, the server's order of the stored bytes):
+	//! 's' a signed little-endian integer (smallint, int, bigint, money, smallmoney); 'u' an unsigned one (tinyint,
+	//! bit, date, time, the uniquifier); 'b' bytes as they are (binary, timestamp); 'p' bytes, the shorter value
+	//! padded with zero bytes (varbinary); 'h' bytes, a prefix first (hierarchyid and the CLR types); 'g' a
+	//! uniqueidentifier's byte groups; 'd' decimal / numeric; 'f' float / real; 't' datetime; 'm' smalldatetime;
+	//! '2' datetime2; 'o' datetimeoffset, by its UTC instant; '?' not ordered -- a string type, whose collation's
+	//! order undo does not reproduce, or sql_variant: the re-insert refused by name.
+	char order = '?';
+};
+
 //! What recovery knows of an allocation unit of a user table's base rowset (spec 090 D2): its kind and, clustered,
 //! its key as undo matches it.
 struct RecoveryUnit {
 	enum class Kind : uint8_t { Heap, Clustered, Lob };
 	Kind kind = Kind::Heap;
-	//! The clustering key's columns as byte ranges of a record (offset, length), in key order: undo finds a row by
-	//! them. Empty when the key has a column of no fixed offset (a variable-length or uniquifier column): undo by
-	//! key is then not done, and an open transaction that changed the unit's rows makes it unrecoverable.
-	std::vector<std::pair<uint16_t, uint16_t>> key;
-	//! False when a key column is nullable: the key still tells redo a row re-inserted over its own ghost at the same
-	//! slot, but undo does not look rows up by it (a NULL's bytes are a value's too; review of #724).
-	bool undo_by_key = true;
-	//! Each key column's null bit (1-based, in the record's null bitmap; 0 for a NOT NULL one), in key order; empty
-	//! when no key column is nullable. Redo's same-slot match compares them beside the key's bytes: a NULL whose bytes
-	//! are zeros is not a ghost of key 0 (#724's fourth review).
-	std::vector<uint16_t> key_null_bits;
-	//! Each key column's kind for ordering a row re-inserted where its ghost is gone: 's' a signed little-endian
-	//! integer, 'u' an unsigned one, 'b' bytes compared as they are, '?' not ordered (the re-insert refused).
-	std::string key_order;
+	//! The clustering key's columns in key order, the uniquifier last: undo finds a row by them (RecoveryKeyOf), and
+	//! redo tells a row re-inserted over its own ghost at the same slot. Empty when the unit is not clustered or its
+	//! layout gives a key column no place: undo by key is then not done, and an open transaction that changed the
+	//! unit's rows makes it unrecoverable.
+	std::vector<RecoveryKeyColumn> key;
 	//! For errors and the unrecoverable reasons: schema.table.
 	std::string table;
 	//! Its table's object id and its rowset's id: what a catalog row the tail changes names it by (DefiningUnit).
@@ -182,6 +203,17 @@ void RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &
 //! Undo of one row record of a heap's or a LOB unit's page from its logged images (spec 090 § Rules: physical), as
 //! RecoverTail undoes an open transaction's. A FormatError when it cannot be applied.
 void UndoRowRecord(RecoveredPage &page, const LogRecord &r);
+
+//! A clustered unit's key as undo compares it (spec 090 PR 4a, E27): per key column, in key order, a NULL flag byte
+//! (1 NULL) and -- not NULL -- the value: a fixed column's bytes (a bit column's bit as 0 or 1), a variable one's
+//! length (u16) and bytes, a uniquifier's four bytes (0 when a record leaves it out). A row gives the same string
+//! from its record (RecoveryKeyOf) and from a modify's key element (RecoveryIndexKey). Empty when the record or the
+//! element does not hold the key (a damaged tail), or the unit has none.
+std::string RecoveryKeyOf(const RecoveryUnit &unit, const std::string &record);
+std::string RecoveryIndexKey(const RecoveryUnit &unit, const uint8_t *element, size_t size);
+//! Two keys of `unit` (RecoveryKeyOf's) in the index's order: < 0, 0, > 0. A FormatError for a key column undo does
+//! not order (RecoveryKeyColumn::order '?') when the columns before it are equal.
+int CompareRecoveryKeys(const RecoveryUnit &unit, const std::string &a, const std::string &b);
 
 //! The backup's LSNs its tail is read between (its BackupSetHeader's): FirstLSN, LastLSN, CheckpointLSN.
 struct TailBounds {

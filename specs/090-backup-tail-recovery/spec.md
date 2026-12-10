@@ -332,7 +332,18 @@ log backups (R§8 phase 4 stays out).
     smallint / int / bigint / binary keys. Any other shape -- a uniquifier (a non-unique clustered index), a
     variable-length key (varchar, nvarchar), another fixed type (datetime, uniqueidentifier, char, decimal) for the
     re-insert -- makes the unit `unrecoverable` when an open transaction changed its rows; the rest of the table's
-    tail is redone as any other. PR 4 owns those shapes.
+    tail is redone as any other. PR 4 owns those shapes. *Amended by PR 4a*
+    ([E27](../085-backup-reader-core/research/experiments/E27-clustered-keys.md)): every key form is read, by
+    `RecoveryKeyOf` from a record and by `RecoveryIndexKey` from element 2 -- a NULL flag per column and its value, a
+    variable column's length, the uniquifier's four bytes (0 when a record leaves it out) -- and a re-insert is
+    placed in the index's order of every type but a string's or `sql_variant`'s (`CompareRecoveryKeys`: E27's orders,
+    NULL first, a descending column, `sysrscols` status 0x8, reversed), which alone stays `unrecoverable` -- as does an
+    open delete of a string key whose re-insert took its ghost's slot in another case or with trailing spaces (undo
+    finds no ghost of the deleted row's bytes). The fixture `undo_keys` -- 22 tables of every key form, a transaction
+    open on all of them across a full, a split under way, a row deleted and inserted again with its key -- is
+    recovered equal to its base backup in every backup lane and to its RESTORE on 2022 (`compare_rows.sh` RECOVERY,
+    run by default, so the oracle lane is to take it on every version); ten of its tables were read as copied
+    before. A 23rd, `k_ci_variant` (a case variant re-inserted), is unrecoverable by name, pinned.
   - *Third review of #724*: undo by key finds and re-inserts a row only on a page of its own unit (a page the tail
     laid out for another unit, or for no rows, holds none of its rows; another unit's copy is not taken into the
     state); a compensation re-inserting a row over its own ghost on a clustered unit with no key of fixed offset (a
@@ -465,10 +476,11 @@ log backups (R§8 phase 4 stays out).
   recovered, already on main): redo's same-slot match of a row re-inserted over a ghost compared a nullable key by its
   bytes, so a NULL whose bytes are zeros matched a ghost of key 0 and replaced it where it goes in before it -- the
   page a slot short, every later record of it a slot off. The key columns' null bits are compared beside their bytes
-  (`RecoveryUnit::key_null_bits`, from each nullable key column's `null_bit`; a record whose null bitmap does not hold
+  (`RecoveryUnit::key_null_bits`, from each nullable key column's `null_bit` -- since PR 4a the key's NULL flags,
+  `RecoveryKeyOf`; a record whose null bitmap does not hold
   them fails its unit). Tests through `RecoverRecords`: a page [ghost(0), 1], an INSERT_ROWS of a NULL-key row of zero
   key bytes at slot 0, an EXPUNGE_ROWS at slot 1 -- rows NULL and 1; a NULL key re-inserted over its own ghost
-  replacing it; an open transaction on such a unit unrecoverable. `fuzz_backup_recovery` builds such a unit
+  replacing it; an open transaction on such a unit unrecoverable (since PR 4a undone by its key). `fuzz_backup_recovery` builds such a unit
   (options 0x80).
 - Then chain mode (DQ-52).
 
@@ -487,7 +499,7 @@ MODIFY_ROW `[before, after, key, lock, …]`. Every fact **(2025)**.
 | operation | effect on the page state |
 |---|---|
 | FORMAT_PAGE (0x01) | an empty page, allocated: TEXT_MIX for context 5, TEXT_TREE for 6, data otherwise |
-| INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. Heap / LOB: set the slot |
+| INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. *Amended by PR 4a (E27)*: a row the server put into a ghost's slot is marked so (u16 @58 of the fixed part, 0x2; the same on 2019, 2022 and 2025) -- a re-insert after a delete, equal in bytes or only under the key's collation (a case or trailing-space variant), and a rollback's compensation -- and replaces the ghost whatever its key's bytes (it went in beside it: every later record of the page a slot off); the key match stays for an unmarked one. Undo of a marked insert makes it a ghost again, as the server's compensation does, so the delete undone after it finds its ghost. Heap / LOB: set the slot |
 | DELETE_ROWS (0x03) | context 19: the record's type becomes 6 (ghost); clustered: remove the slot (shift); heap / LOB: free the slot |
 | MODIFY_ROW (0x04) | replace **`size` (u16 @58)** bytes at `offset` (u16 @56) with the after image — not `len(before)`: a compensation record has an empty before-image (5 rows damaged otherwise). On a LOB fragment (record type 4, context 5 / 6) rewrite its u16 length @2 (21 LOB values wrong otherwise) |
 | MODIFY_COLUMNS (0x06) | element 0 = offset pairs, element 1 = replaced lengths, after images at elements 5 + 2i; ranges applied last to first |
@@ -509,7 +521,9 @@ needed.)
   split may have moved it (200 rows on F). An insert's row is deleted; a ghost is replaced by the before
   image (re-inserted in key order if the ghost is gone); a modify is reverted. E6 had only `int` /
   `bigint` keys: the uniquifier, variable-length and multi-column key forms of element 2 are
-  **unverified**;
+  **unverified**; *measured by E27 (PR 4a)*: element 2 is an index record of the key's columns -- the fixed ones in
+  key order (bit columns packed into one byte where the first falls), a null bitmap of the key's columns, then the
+  variable ones in key order, the uniquifier last and always four bytes;
 - a heap or LOB record on a page the file does not carry is not undone: the lake never received it, or
   holds it undone already as a pending page.
 

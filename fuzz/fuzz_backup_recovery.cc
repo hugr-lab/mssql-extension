@@ -13,7 +13,8 @@
 //               page, run as one transaction open at LastLSN, and the page recovered must be the page copied; bit 6
 //               with bit 3, pass 1 (spec 090 PR 2): the IAM pages' bits, the unit keyed as sysallocunits (its
 //               ROOT_CHANGE rewritten into a MODIFY_ROW); bit 7 with kind 1, the int key nullable (its null bit 1:
-//               redo's ghost match reads the null bitmap, undo by key off; #724's fourth review);
+//               redo's ghost match and undo read the null bitmap; #724's fourth review), with kind 3 a key of
+//               variable columns -- a nullable descending varbinary, a uniquifier -- and a bit (spec 090 PR 4a);
 //   u16 H, then H bytes   the page's head (its header and records), at its start;
 //   u16 S, then S bytes   its slot array, at its end (the page between them zeros);
 //   records     each a u16 n, then n bytes: op, context, u16 slot, u16 fixed-part length, and the record's bytes
@@ -374,12 +375,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		break;
 	case 1:
 		unit.kind = RecoveryUnit::Kind::Clustered;
-		unit.key.emplace_back(4, 4);
-		unit.key_order = "s";
+		unit.key.emplace_back();
+		unit.key[0].offset = 4;
+		unit.key[0].length = 4;
+		unit.key[0].order = 's';
 		if (options & 0x80) {
-			// A nullable key (#724's fourth review): undo by key off, redo's ghost match reading the null bit.
-			unit.undo_by_key = false;
-			unit.key_null_bits.assign(1, 1);
+			// A nullable key (#724's fourth review): its NULL flag read from the null bitmap beside its bytes.
+			unit.key[0].null_bit = 1;
 		}
 		break;
 	case 2:
@@ -387,6 +389,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		break;
 	default:
 		unit.kind = RecoveryUnit::Kind::Clustered;
+		if (options & 0x80) {
+			// Spec 090 PR 4a: keyed by variable columns -- a nullable varbinary (the record's second variable column,
+			// descending, zero-padded order) and a uniquifier (its first) -- and a bit (at 4, bit 1).
+			unit.key.resize(3);
+			unit.key[0].offset = -2;
+			unit.key[0].null_bit = 2;
+			unit.key[0].descending = true;
+			unit.key[0].order = 'p';
+			unit.key[1].offset = 4;
+			unit.key[1].length = 1;
+			unit.key[1].bit_column = true;
+			unit.key[1].bit_position = 1;
+			unit.key[1].order = 'u';
+			unit.key[2].offset = -1;
+			unit.key[2].uniquifier = true;
+			unit.key[2].order = 'u';
+		}
 		break;
 	}
 	const bool undo = (options & 4) != 0;
@@ -406,8 +425,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			plan.allocation = true;
 			RecoveryUnit &u = plan.units[UNIT];
 			u.kind = RecoveryUnit::Kind::Clustered;
-			u.key.assign(1, std::pair<uint16_t, uint16_t>(4, 8));
-			u.key_order = "s";
+			u.key.assign(1, RecoveryKeyColumn());
+			u.key[0].offset = 4;
+			u.key[0].length = 8;
+			u.key[0].order = 's';
 			u.table = "sys.sysallocunits";
 		}
 		std::vector<Built> tail;

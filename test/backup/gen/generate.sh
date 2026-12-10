@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -25,7 +25,10 @@
 # (E25: bl_full, bl_log_bulk_copy, bl_log_bulk, bl_log; committed under test/data/backup/bulk_logged, made by its
 # generate.sh);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
-# _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh);
+# _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
+# of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
+# default, compared in restore mode by compare_rows.sh's RECOVERY; committed under test/data/backup/undo_keys, made by
+# its generate.sh);
 # diffs.sql, a full and a differential over it after E2's changes (spec 085 PR 4c: diffs_full, diffs_diff and
 # diffs_diff_xpress, paired in overlays.txt); schema_changes.sql, truncates, a shrink and a sliding window between a
 # full and its differential (PR 4c-3: schema_full, schema_diff; not run by default); lob_changes.sql, values stored
@@ -103,7 +106,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -403,6 +406,33 @@ for fixture in ${FIXTURES}; do
 		[ "${left}" = 0 ] || open_tail_failed "transaction did not end 60 s after it was asked to"
 		sets+=("open_tail_base|open_tail_base.bak" "open_tail_full|open_tail_full.bak" "open_tail_diff|open_tail_diff.bak")
 		overlays+=("open_tail_over|open_tail_base|open_tail_diff")
+		;;
+	undo_keys)
+		# Spec 090 PR 4a: one transaction on tables of every key form held open across a full (committed under
+		# test/data/backup/undo_keys by its generate.sh; run by default: compare_rows.sh's RECOVERY on every version).
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/undo_keys.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/undo_keys_open.sql
+		undo_keys_failed() {	# $1 = what went wrong
+			echo "ERROR: the undo_keys fixture $1; its log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/undo_keys.log >&2 || true
+			exit 1
+		}
+		opened=""
+		for _ in $(seq 1 60); do
+			opened="$(scalar "SELECT COUNT(*) FROM bak_undo_keys.dbo.progress WITH (READUNCOMMITTED)" || true)"
+			[ "${opened}" = 1 ] && break
+			sleep 1
+		done
+		[ "${opened}" = 1 ] || undo_keys_failed "transaction did not make its changes in 60 s"
+		run_sql undo_keys_backup.sql
+		left=""
+		for _ in $(seq 1 60); do
+			left="$(scalar "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID('bak_undo_keys') AND session_id <> @@SPID" || true)"
+			[ "${left}" = 0 ] && break
+			sleep 1
+		done
+		[ "${left}" = 0 ] || undo_keys_failed "transaction did not end 60 s after it was asked to"
+		sets+=("undo_keys_base|undo_keys_base.bak" "undo_keys_full|undo_keys_full.bak")
 		;;
 	rows)
 		golden bak_rows rows_full

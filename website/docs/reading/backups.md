@@ -580,9 +580,11 @@ the copy holds -- with a WARNING. That is a table:
 
 - whose catalog rows recovery cannot make exact (a catalog table's record it cannot apply, a layout it does not read);
 - that recovery does not cover (below) and whose schema the tail changed: as copied it is not what `RESTORE` gives;
-- with a clustered key undo cannot find a row by -- a non-unique clustered index (its uniquifier), a variable-length
-  or nullable key column, or, for a deleted row whose ghost is gone, a key other than an integer or binary one -- when
-  a transaction still open at the backup's end changed its rows;
+- where a transaction still open at the backup's end deleted a row whose ghost is gone -- or was taken by a row of
+  the same key in another case or with trailing spaces --, and the clustered key has a string or `sql_variant` column:
+  undo puts such a row back in the index's order, and a collation's order is not reproduced. Every other key form is
+  undone by its key -- variable-length, a non-unique index's uniquifier, nullable, descending, bit, and every fixed
+  type in the server's order;
 - whose tail holds what recovery cannot apply or undo exactly: an operation of unknown effect on its rows, a page
   split under way at the backup's end, a record that does not fit its page, a changed page the backup holds no copy
   of, a copied record that does not read, a PFS record outside its page's interval, or a change by a transaction with
