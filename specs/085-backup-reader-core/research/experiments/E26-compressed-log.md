@@ -25,19 +25,21 @@ SQL Server 2022 16.0.4305.5 (RTM-CU27-GDR) and 2025 17.0.5035.5 (RTM-CU10). The 
 
   Values share prefixes and repeat, so pages get an anchor and a dictionary.
 - **Workload**, each step a named transaction:
-  - an insert in the middle;
-  - an update of the same length, one that grows the record, one that shortens it, and one that replaces the value;
-  - a delete;
-  - a transaction rolled back after an update, a delete and an insert;
-  - 1,500 rows appended, which fill pages and so make the server compress them;
-  - 40 wide rows into the middle, which split pages;
-  - a heap's insert, update and delete.
+  - `b1`, an insert in the middle;
+  - `b2` / `b3`, an update of the same length and one that grows the record;
+  - `b4`, a delete;
+  - `b5`, a transaction rolled back after an update, a delete and an insert (on `p_c` only);
+  - `b6`, 1,500 rows appended, which fill pages and so make the server compress them;
+  - `b7`, 40 wide rows into the middle, which split pages;
+  - `b8`, a heap's insert, update and delete.
 
-  The workload ran on `p_c` (all of it) and `r_c` (the insert, the three updates and the delete); `p_vk` and
-  `p_h` took an insert, an update and a delete each. On 2022 a key collision stopped the first run's split step and
-  the script went on, so the heap's step ran twice: `p_h` holds 2,001 rows there. Four further update cases,
-  `m_<table>_<id>` (same length, grown, shortened, replaced on `p_c` and `r_c`), ran on 2022 only, for the modify
-  check below.
+  The steps ran on `p_c` (all of them) and `r_c` (`b1` – `b4`). `p_vk` and `p_h` took an insert, an update and a
+  delete each.
+
+  On 2022, a key collision stopped the first run's split step and rolled its inserts back; the script went on. The
+  heap's step then ran twice, its update and delete finding no row the second time: `p_h` holds 2,001 rows there.
+  Update cases `m_<table>_<id>` ran on 2022 only, for the modify check below: same length, grown, shortened and
+  replaced on `p_c` (four), and three of them on `r_c`.
 - **Read back:**
   - `fn_dblog` with the raw `[Log Record]` (`sqlcmd -y 0`: without it the column is cut at 256 characters,
     which first looked like a different element layout);
@@ -104,7 +106,35 @@ record's own (a `COMPRESSION_INFO`'s is 52); the byte was read only on the five 
 | `0x20` | every `MODIFY_COLUMNS` of a PAGE rowset, the heap's included: ranges in ROW form | 10 | 6 |
 | `0x00` | every other insert, delete and `MODIFY_ROW` of the tables' rows, and a ROW rowset's split moves | 1,579 | 1,555 |
 
-(Counted over the data and ghost contexts, PFS and index interior records aside. 2025 ran no `m_*` update cases.)
+(Counted over the data and ghost contexts, PFS and index interior records aside.) By table, operation and whether a
+compensation record (review of #771):
+
+| table | operation | byte 61 | compensation | 2022 | 2025 |
+|---|---|---|---|---|---|
+| `p_c` | INSERT_ROWS | 00 | – | 1,551 | 1,542 |
+| `p_c` | INSERT_ROWS | 00 | yes | 1 | 1 |
+| `p_c` | INSERT_ROWS | 10 | – | 2 | 2 |
+| `p_c` | DELETE_ROWS | 00 | – | 3 | 2 |
+| `p_c` | DELETE_ROWS | 00 | yes | 10 | 1 |
+| `p_c` | MODIFY_COLUMNS | 20 | – | 7 | 3 |
+| `p_c` | MODIFY_COLUMNS | 20 | yes | 1 | 1 |
+| `p_vk` | INSERT_ROWS | 00 / 10 | – | 1 / 1 | 1 / 1 |
+| `p_vk` | DELETE_ROWS, MODIFY_COLUMNS | 00, 20 | – | 1, 1 | 1, 1 |
+| `p_h` | INSERT_ROWS | 00 | – | 2 | 1 |
+| `p_h` | DELETE_ROWS, MODIFY_COLUMNS | 00, 20 | – | 1, 1 | 1, 1 |
+| `r_c` | INSERT_ROWS | 00 | – | 2 | 2 |
+| `r_c` | DELETE_ROWS | 00 | – | 2 | 1 |
+| `r_c` | MODIFY_ROW | 00 | – | 5 | 2 |
+
+2022's extra records are, by their transactions:
+- the `m_*` cases: `p_c`'s four `MODIFY_COLUMNS`, `r_c`'s three `MODIFY_ROW`;
+- the first run's split step (`b7_split`), whose collision rolled back the rows it had inserted: `p_c`'s nine inserts
+  and nine compensating deletes;
+- the ghost check below (a `DELETE` of id 550 on `p_c` and on `r_c`, run on 2022 only);
+- the heap's step run twice: `p_h`'s second insert (its update and delete found no row).
+
+The rolled-back transaction (`b5`, on `p_c`) gave one compensation per change: a `MODIFY_COLUMNS` 0x20, a
+`DELETE_ROWS` 00 for the insert, and an `INSERT_ROWS` 00 for the delete.
 
 A PAGE heap's pages had no CI. The server page-compresses a heap only on a rebuild or a bulk load, so DML
 leaves it ROW-form. Its `MODIFY_COLUMNS` still carries `0x20`; there the ROW form is the stored form.
@@ -159,8 +189,11 @@ rendered page fits where the server's did:
 - **Images:** ROW form; byte 61 `0x10`: PAGE form, turned into ROW form against the page's current CI.
 - **`MODIFY_ROW`** (ROW rowset) and **`MODIFY_COLUMNS`** (PAGE rowset): byte ranges on the ROW form, as on an
   uncompressed record.
-- **`COMPRESSION_INFO`:** `Compress_Page` and `Copy_CompressionInfo` set the page's CI (used only to read `0x10`
-  images); `Reset_PageModCnt` changes nothing a reader reads.
+- **`COMPRESSION_INFO`:** `Compress_Page` and `Copy_CompressionInfo` set the page's CI, and the latest CI stays in the
+  page's state through to the render. It has two uses: a `0x10` image is decoded against it, and every record of the
+  page is encoded against it at the render (review of #771: a CI kept only for the `0x10` images would leave a page
+  compressed after its copy, and with no split, rendered against a stale CI or none, and overflowing).
+  `Reset_PageModCnt` changes nothing a reader reads.
 - **A ghost:** CD type bits 3, and back to 0 when undone.
 - **A rendered page with a CI** carries it at offset 96 (typeFlagBits `0x80`) and each record in PAGE form,
   encoded by the rule above; one with none (a ROW rowset, a PAGE heap under DML, a page never compressed) is
@@ -176,7 +209,87 @@ rendered page fits where the server's did:
 - **Rows** of more than 30 columns (cluster arrays), version tags (row versioning), LOB columns, `nchar` (SCSU),
   `decimal` (vardecimal), a uniquifier. E22 / E23 measured their stored forms; their log images are taken to
   follow the same ROW-form rule. The oracle fixture of PR 4 checks them against RESTORE.
-- **A PAGE heap compressed by a rebuild or a bulk load** (pages with a CI, then DML): not produced here.
+- **A PAGE heap compressed by a rebuild or a bulk load** (pages with a CI, then DML): not produced here; measured
+  below.
 - **Index interior pages** of a compressed index: their records are logged as uncompressed ones were
   (`LCX_INDEX_INTERIOR`); recovery reads leaf pages.
 - **2017 and 2019**: the oracle lane's.
+- **Whether a `Compress_Page` can take a page's CI away** (a page compressed again for no gain): not seen.
+
+## Follow-up: the combinations E26 did not produce (review of #771)
+
+**Method** (2026-12-10, SQL Server 2022 16.0.4305.5 and 2025 17.0.5035.5, the same containers):
+- **Database.** `e26b`, FULL recovery, a full backup taken before the workload.
+- **Tables:**
+
+  | table | form |
+  |---|---|
+  | `r_c` | ROW, clustered on `int` (`k`, `a`, `s varchar(40)`, `n int NULL`) |
+  | `p_c` | PAGE, clustered on `int` (the same columns) |
+  | `r_vk` | ROW, clustered on `varchar(20)` |
+  | `p_vk` | PAGE, clustered on `varchar(20)` |
+  | `r_u` | ROW, a non-unique clustered index (a uniquifier) |
+  | `r_h` | ROW heap |
+  | `p_hci` | PAGE heap, rebuilt after its rows were loaded, so its pages hold a CI |
+
+- **Workload**, each step a named transaction:
+  - one-column and three-column updates;
+  - an update to NULL;
+  - a rolled-back transaction (two updates, a delete, an insert) on `r_c` and on `p_c`;
+  - on `r_h`, a row grown past its page (forwarded), a delete, the forwarded row grown again, an insert and a
+    shortening;
+  - on `p_hci`, an insert, a one-column update, a two-column update that grows the row (forwarded), a delete, and
+    241 rows grown at once.
+
+**The record kinds are identical on 2022 and 2025** (operation, context, byte 61, compensation, fixed length,
+opcode):
+
+| records | byte 61 | form of the images or ranges |
+|---|---|---|
+| ROW clustered: `MODIFY_ROW`. A three-column update is still one `MODIFY_ROW` (26 bytes at @58), and so is its compensation | 00 | the stored record, which is the ROW form |
+| PAGE clustered: `MODIFY_COLUMNS` and its compensation. The compensation has no key element: element 2 is empty, with no locks | 20 | ROW form |
+| inserts, deletes and their compensations, on both rowsets | 00 | ROW form (a compensation insert over its ghost carries E27's @58 = 0x0002) |
+| ROW heap: an update growing a row writes the forwarded record as an `INSERT_ROWS` (CD type 4, its back pointer at its end) on another page, a `MODIFY_ROW` of it, and a `MODIFY_ROW` turning the row into a stub (CD type 2: `09`, page, file, slot) | 00 | the stored record |
+| PAGE heap with a CI: an `INSERT_ROWS` | 00 | ROW form. The server stores it in PAGE form against the page's CI (slot 540: dictionary symbol `0c`) |
+| PAGE heap with a CI: a one-column update, `MODIFY_COLUMNS` | 20 | ROW form |
+| PAGE heap with a CI: a row grown past its page | `INSERT_ROWS` 00, then two `MODIFY_ROW` 20 | ROW form. The forwarded record is stored in PAGE form (a prefix of the anchor). The second `MODIFY_ROW` replaces the whole row by the stub |
+| PAGE heap with a CI: 241 rows grown at once | 241 `INSERT_ROWS` 00, 482 `MODIFY_ROW` 20 | as the one row above, for each |
+| ROW heap: a delete; the forwarded row grown again; an insert and a shortening | `DELETE_ROWS` 00 (the slot freed), `MODIFY_ROW` 00 (the forwarded record replaced whole, 3,017 bytes), `INSERT_ROWS` 00 and `MODIFY_ROW` 00 | the stored record |
+| `EXPUNGE_ROWS` (`e26b` and E26's ghost cleanup) | 00 | by slot |
+| `DELETE_SPLIT` | — | its fixed part is shorter than 62 bytes |
+
+So byte 61 `0x20` marks ranges in the ROW form on `MODIFY_ROW` too (a PAGE heap's, which replaces the whole record).
+`0x10` was seen only on a split's moves. No other value of byte 61 appeared: 761 row records on each version.
+
+**`LOP_COMPRESSION_INFO`.** Opcode 0x14 (the record's byte 22), context 0x02 (`LCX_CLUSTERED`), fixed part 52 bytes,
+transaction id `0000:00000000`: it belongs to no transaction.
+- Its page and unit sit where every record has them: page u32 @24, file u16 @28, unit u32 @32 and u16 @46. The reader
+  takes the unit from a fixed part of 48 bytes or more. The slot @30 is −1.
+- u32 @48 is its kind: 1 `Compress_Page`, 3 `Copy_CompressionInfo`, 0 `Reset_PageModCnt`. All 8 of E26's records and
+  `e26b`'s 1 agree, on both versions.
+- `e26b` logged one, a `Copy_CompressionInfo` for `p_c`'s new last page.
+- No `COMPRESSION_INFO` on a heap's page was seen: a heap's CI came from its rebuild.
+
+**Element 2 of a modify on a compressed clustered rowset is a CD record of the key**, in ROW form, the same for ROW and
+PAGE:
+
+| table | key | element 2 |
+|---|---|---|
+| `r_c`, `p_c` | 101 | `19 01 12 e5`: header 0x19 (CD, type 6), one column, CD code 2 (high nibble 1), the int's short form `e5` |
+| `r_c`, `p_c` | 102 | `19 01 12 e6` |
+| `r_vk`, `p_vk` | `'key-0101'` | `19 01 19 6b65792d30313031`: CD code 9, eight bytes |
+| `r_u` | 100, uniquifier 2 | `19 02 22 e4 82`: the uniquifier a column of it, CD code 2, `82` |
+
+So undo matches a compressed rowset's rows by the CD-decoded values of its key's columns. 086's decoder is to read both
+this element and a record's ROW form, giving each value in its uncompressed form. E27's comparison then holds as it
+does for an uncompressed rowset. The decoder does not read the element today: `ReadCdKind` refuses CD type 6, and
+`ReadCdRecord` reads a record on a page only. PR 4b extends it.
+
+**Not produced**:
+- a transaction open at the backup's end on a compressed table (the reader's undo is not run here): PR 4b's and 4c's
+  fixtures;
+- byte 61 values other than 00, 10 and 20;
+- a `0x10` image into a page with no CI;
+- `0x20` on a ROW rowset.
+
+Spec 090 names each of these unrecoverable (D7).
