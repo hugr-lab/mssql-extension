@@ -309,7 +309,7 @@ query TT
 SELECT ix, type_desc FROM mssql_scan('topt', $$
 SELECT i.name AS ix, i.type_desc FROM tempdb.sys.indexes i
 JOIN tempdb.sys.objects o ON o.object_id = i.object_id
-WHERE o.name LIKE '#topt\_cci%' ESCAPE '\'
+WHERE o.object_id = OBJECT_ID('tempdb..#topt_cci')
 $$);
 ----
 CCI_#topt_cci	CLUSTERED COLUMNSTORE

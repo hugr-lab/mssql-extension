@@ -13,8 +13,10 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
+require-env MSSQL_TEST_RUN
+
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN};Application Name=pool_kill_probe' AS kp (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN};Application Name=pool_kill_probe_{MSSQL_TEST_RUN}' AS kp (TYPE mssql);
 
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS kp_killer (TYPE mssql);
@@ -36,15 +38,15 @@ SELECT count(*) FROM mssql_scan('kp', 'SELECT 1 AS x');
 # The pool's sessions exist (else the KILL proves nothing), and are gone after it: the check is a round
 # trip, by which the server's close has reached kp's idle sockets.
 query I
-SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''');
 ----
 true
 
 statement ok
-SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''; EXEC (@sql);');
+SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''; EXEC (@sql);');
 
 query I
-SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''');
 ----
 0
 
@@ -62,15 +64,15 @@ true
 # The pool's sessions exist (else the KILL proves nothing), and are gone after it: the check is a round
 # trip, by which the server's close has reached kp's idle sockets.
 query I
-SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''');
 ----
 true
 
 statement ok
-SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''; EXEC (@sql);');
+SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''; EXEC (@sql);');
 
 query I
-SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''');
 ----
 0
 
@@ -82,15 +84,15 @@ SELECT count(*) FROM mssql_scan('kp', 'SELECT 1 AS x');
 # The pool's sessions exist (else the KILL proves nothing), and are gone after it: the check is a round
 # trip, by which the server's close has reached kp's idle sockets.
 query I
-SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+SELECT count(*) > 0 FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''');
 ----
 true
 
 statement ok
-SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''; EXEC (@sql);');
+SELECT mssql_exec('kp_killer', 'DECLARE @sql nvarchar(max) = N''''; SELECT @sql += N''KILL '' + CAST(session_id AS nvarchar(10)) + N'';'' FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''; EXEC (@sql);');
 
 query I
-SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe''');
+SELECT count(*) FROM mssql_scan('kp_killer', 'SELECT 1 AS x FROM sys.dm_exec_sessions WHERE program_name = N''pool_kill_probe_{MSSQL_TEST_RUN}''');
 ----
 0
 
