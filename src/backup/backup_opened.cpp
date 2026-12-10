@@ -1616,29 +1616,6 @@ void OpenedBackup::ReleaseReservations() const {
 	// Given back outside the locks (FreeReservedMemory only adjusts a counter).
 }
 
-ReservedBytes::~ReservedBytes() {
-	if (reserved_) {
-		buffers_.FreeReservedMemory(reserved_);
-	}
-}
-
-void ReservedBytes::Hold(uint64_t bytes) {
-	const uint64_t target = (bytes + STEP - 1) / STEP * STEP;
-	if (target < reserved_) {
-		buffers_.FreeReservedMemory(reserved_ - target);
-		reserved_ = target;
-	}
-	while (reserved_ < target) {
-		try {
-			buffers_.ReserveMemory(STEP);
-		} catch (OutOfMemoryException &e) {
-			throw OutOfMemoryException("%s (%s) passes what DuckDB's memory_limit leaves: %s", what_,
-									   StringUtil::BytesToHumanReadableString(bytes), ErrorData(e).RawMessage());
-		}
-		reserved_ += STEP;
-	}
-}
-
 const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStatement &opened) {
 	bool built = false;
 	const FuzzySummary &tail = opened.backup->Fuzzy(context, &built);

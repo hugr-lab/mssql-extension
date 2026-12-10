@@ -189,6 +189,14 @@ public:
 		return total >= budget;
 	}
 
+	//! Spec 099 D1: account the staging with `hook` (null: not accounted); before Configure.
+	void SetMemoryHook(mssql::MemoryHook *hook) {
+		arena_.SetMemoryHook(hook);
+	}
+	//! Spec 099 task 1: the bytes every column's staging arrays hold (their capacities: growth keeps its high-water
+	//! mark), for MSSQL_COUNTERS.
+	idx_t HeldBytes() const;
+
 	//! NULLs in column `c` during the chunk just finalized. Counted by the append
 	//! arm, so this is free and always available (D4/D10 counters).
 	idx_t ChunkNulls(idx_t c) const {

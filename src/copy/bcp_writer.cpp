@@ -9,6 +9,7 @@
 
 #include "codec/type_family.hpp"
 #include "duckdb/common/exception.hpp"
+#include "mssql_counters.hpp"
 #include "tds/encoding/bcp_row_encoder.hpp"
 #include "tds/encoding/utf16.hpp"
 #include "tds/tds_connection.hpp"
@@ -92,7 +93,7 @@ BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vect
 	  target_(target),
 	  columns_(std::move(columns)),
 	  column_mapping_(std::move(column_mapping)),
-	  counters_enabled_(GetBCPDebugLevel() >= 2) {
+	  counters_enabled_(mssql::CountersEnabled() || GetBCPDebugLevel() >= 2) {	// spec 099: MSSQL_COUNTERS too
 	// Pre-allocate enough to hold what the buffer ACTUALLY holds, which since the
 	// streaming change is STREAM_BLOCK_CHUNKS chunks and not a batch: WriteRows
 	// drains whole frames once that many have accumulated.
@@ -136,10 +137,11 @@ BCPWriter::~BCPWriter() {
 	}
 	fprintf(stderr,
 			"[MSSQL COUNTERS] bcp writer close: rows=%llu chunks=%llu bytes_sent=%llu plp_values=%llu "
-			"utf16_fallback=%llu write_rows=%lluus\n",
+			"utf16_fallback=%llu write_rows=%lluus peak_accumulator=%lluB\n",
 			(unsigned long long)rows_sent_.load(), (unsigned long long)counter_chunks_,
 			(unsigned long long)bytes_sent_.load(), (unsigned long long)counter_plp_values_,
-			(unsigned long long)counter_utf16_fallbacks_, (unsigned long long)counter_write_rows_us_);
+			(unsigned long long)counter_utf16_fallbacks_, (unsigned long long)counter_write_rows_us_,
+			(unsigned long long)counter_peak_accumulator_);
 	std::string families;
 	for (uint8_t f = 0; f < codec::TYPE_FAMILY_COUNT; f++) {
 		if (counter_values_per_family_[f] > 0) {
@@ -217,6 +219,7 @@ idx_t BCPWriter::WriteRows(DataChunk &chunk) {
 		counter_plp_values_ += rows_written * plp_col_count_;
 		counter_utf16_fallbacks_ += tds::encoding::Utf16FallbackCount() - utf16_fallbacks_at_entry;
 		counter_write_rows_us_ += static_cast<uint64_t>(ElapsedMs(start_lock) * 1000.0);
+		counter_peak_accumulator_ = std::max<uint64_t>(counter_peak_accumulator_, accumulator_buffer_.capacity());
 	}
 
 	// Log timing if debug enabled

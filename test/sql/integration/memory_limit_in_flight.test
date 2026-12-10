@@ -1,0 +1,53 @@
+# name: test/sql/integration/memory_limit_in_flight.test
+# description: Spec 099 (#536): a scan's in-flight buffers -- the token parser's, the column staging -- reserved within DuckDB's memory_limit
+# group: [integration]
+#
+# REQUIRES: SQL Server 2022+ (GENERATE_SERIES). Values are distinct, so no chunk takes the constant path. Under 32 MB
+# the reads pass only because a chunk closes at the limit's share (D3: at the 32 MB budget the staging alone would be
+# refused); one value past what the limit leaves is refused by DuckDB's out of memory, never cut short (D4), its
+# connection closed rather than drained, so the next statement reads on a new one.
+
+require mssql
+
+require-env MSSQL_TEST_DSN
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS memdb (TYPE mssql);
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET memory_limit = '32MB';
+
+# 64 values of 1 MB each (varchar(max) of the database's code page): every one read.
+query II
+SELECT count(*), sum(length(v)) FROM mssql_scan('memdb', 'SELECT CONCAT(CAST(value AS varchar(max)),
+	REPLICATE(CAST(''x'' AS varchar(max)), 1048576)) AS v FROM GENERATE_SERIES(1, 64)');
+----
+64	67108983
+
+# The same as nvarchar(max): UTF-16 on the wire, twice the staged bytes.
+query II
+SELECT count(*), sum(length(v)) FROM mssql_scan('memdb', 'SELECT CONCAT(CAST(value AS nvarchar(max)),
+	REPLICATE(CAST(N''x'' AS nvarchar(max)), 1048576)) AS v FROM GENERATE_SERIES(1, 64)');
+----
+64	67108983
+
+# One value of 64 MB: past what 32 MB leaves, refused by name, never cut short.
+statement error
+SELECT length(v) FROM mssql_scan('memdb', 'SELECT REPLICATE(CAST(''x'' AS varchar(max)), 67108864) AS v');
+----
+a row's values are read whole, never cut short
+
+# Under a limit it fits, the same value is read whole.
+statement ok
+SET memory_limit = '1GB';
+
+query I
+SELECT length(v) FROM mssql_scan('memdb', 'SELECT REPLICATE(CAST(''x'' AS varchar(max)), 67108864) AS v');
+----
+67108864
+
+statement ok
+DETACH memdb;

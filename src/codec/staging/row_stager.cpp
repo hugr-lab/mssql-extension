@@ -442,7 +442,12 @@ void RowStager::Configure(const std::vector<tds::ColumnMetadata> &metadata, cons
 		}
 	}
 	has_unbounded_column_ = !unbounded_columns_.empty();
+	arena_.Reconcile();	 // spec 099 D1: the columns' per-chunk arrays, a fixed column's payload; may refuse
 	configured_ = true;
+}
+
+idx_t RowStager::HeldBytes() const {
+	return arena_.HeldBytes();
 }
 
 void RowStager::BeginChunk(const std::vector<Vector *> &targets) {
@@ -750,6 +755,7 @@ void RowStager::FinalizeChunk(idx_t row_count) {
 		PublishStagedValidity(st, row_count, *targets_[c]);
 	}
 	arena_.EndChunk();
+	arena_.Reconcile();	 // spec 099 D1: a column the watermark shrank gives its bytes back
 }
 
 //! Is every value the same? Callers reach these only for an all-valid column, so
