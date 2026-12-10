@@ -71,8 +71,42 @@ WHERE table_name IN ('page_altered', 'page_renamed2') ORDER BY 1
 page_altered	recovered
 page_renamed2	recovered
 
+# The same two forms with a row inserted in the tail too (review of #767): the guarded unit changed, the table is not
+# covered. The one whose schema the tail changed is unrecoverable, refused under 'error' and read as copied under
+# 'ignore'; the renamed one is found in the copy by its object id and read as copied.
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_altered', recovery := true, fuzzy := 'error')
+----
+the backup's log tail changed its schema
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_altered', recovery := true,
+	fuzzy := 'ignore')
+----
+100	4662
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_renamed2', recovery := true,
+	fuzzy := 'ignore')
+----
+100	4662
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_renamed2', recovery := true,
+	fuzzy := 'error')
+----
+(not recovered: dbo.page_rows_renamed2: PAGE compression
+
+query II
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('dw'), recovery := true)
+WHERE table_name IN ('page_rows_altered', 'page_rows_renamed2') ORDER BY 1
+----
+page_rows_altered	stale
+page_rows_renamed2	stale
+
 # The ATTACH: its entries the final catalog's, the PAGE-compressed table's column added in the tail among them; a
-# renamed one by its new name.
+# renamed one by its new name; the unrecoverable table whose schema the tail changed described as copied (its columns
+# the copy's, under its final name).
 statement ok
 ATTACH 'test/data/backup/ddl_window/ddl_window_full.bak' AS dw (TYPE mssql_backup, recovery true, fuzzy 'ignore')
 
@@ -96,6 +130,17 @@ SELECT count(*) FROM dw.dbo.page_renamed2
 ----
 100
 
+query II
+SELECT (SELECT string_agg(column_name, ',' ORDER BY column_name) FROM (DESCRIBE dw.dbo.page_rows_altered)), count(*)
+FROM dw.dbo.page_rows_altered
+----
+id,v	100
+
+query I
+SELECT count(*) FROM dw.dbo.page_rows_renamed2
+----
+100
+
 query I
 SELECT count(*) FROM information_schema.tables
 WHERE table_catalog = 'dw' AND table_name IN ('dropped', 'renamed', 'created', 'renamed2')
@@ -110,7 +155,7 @@ query II
 SELECT change_type, count(*) FROM mssql_backup_schema_changes(getvariable('dw'), recovery := true)
 GROUP BY 1 ORDER BY 1
 ----
-column_added	3
+column_added	4
 column_dropped	1
 column_renamed	1
 column_type_changed	1
@@ -118,4 +163,4 @@ partition_switched_out	3
 table_created	1
 table_dropped	1
 table_reload	3
-table_renamed	2
+table_renamed	3

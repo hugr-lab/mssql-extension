@@ -10,6 +10,11 @@ GO
 EXEC sp_rename 'dbo.renamed', 'renamed2';
 EXEC sp_rename 'dbo.page_renamed', 'page_renamed2';
 ALTER TABLE dbo.page_altered ADD c int NULL;
+-- A guarded unit the tail changes, then the table's description (review of #767).
+INSERT INTO dbo.page_rows_altered SELECT id, v FROM dbo.src WHERE id = 101;
+ALTER TABLE dbo.page_rows_altered ADD c int NULL;
+INSERT INTO dbo.page_rows_renamed SELECT id, v FROM dbo.src WHERE id = 101;
+EXEC sp_rename 'dbo.page_rows_renamed', 'page_rows_renamed2';
 EXEC sp_rename 'dbo.col_renamed.w', 'w2', 'COLUMN';
 ALTER TABLE dbo.added_null ADD c int NULL;
 GO

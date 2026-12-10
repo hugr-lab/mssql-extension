@@ -511,7 +511,11 @@ log backups (R§8 phase 4 stays out).
     its units (a CCI whose delete bitmap the tail changed). So a CCI whose delete
     bitmap the tail did not change is recovered. So is a ROW / PAGE table whose rows the tail did not change:
     ddl_window's `page_altered` (a column added in the tail) and `page_renamed2` now read `recovered`, in their final
-    schema, the rows as before.
+    schema, the rows as before. The review of #767 kept the other case under test: `page_rows_altered` and
+    `page_rows_renamed2`, each given a row in the tail beside the column added or the rename, are not covered. The
+    first is unrecoverable, its schema changed, and the ATTACH describes the copy's columns under its final name; the
+    second is found in the copy by its object id and read as copied. Both are pinned in `compare_rows.sh` (2025: 26
+    tables, 4607 rows, equal to RESTORE).
   - **The fixture, `columnstore_window`** (held as ddl_window's, 2019 on). Its tail:
     - delta-store rows inserted, deleted and updated;
     - two REORGANIZEs, 5,000 and 60,000 rows;
