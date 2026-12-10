@@ -50,6 +50,7 @@ void MSSQLSessionStage::Open(ClientContext &context, const char *operation, cons
 
 	session_params_.pool = &catalog_.GetConnectionPool();
 	session_params_.pool_handle = catalog_.GetConnectionPoolHandle();
+	mssql::AccountBulkLoadMemory(session_params_, context);	 // spec 099 D7
 	session_params_.insert_bulk_sql = &insert_bulk_sql_;
 	session_params_.target = &bcp_target_;
 	session_params_.columns = &bcp_columns_;

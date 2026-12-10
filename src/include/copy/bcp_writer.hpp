@@ -8,6 +8,7 @@
 #include "codec/type_family.hpp"
 #include "copy/target_resolver.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 namespace duckdb {
 
@@ -42,8 +43,11 @@ public:
 	// @param target Resolved copy target
 	// @param columns Column metadata for encoding
 	// @param column_mapping Optional column mapping for name-based source-to-target mapping
+	//! Spec 099 D7: `buffers` and `write_budget` hold the encoded rows within DuckDB's memory_limit -- the accumulator
+	//! reserved before it grows, a chunk encoded a slice of rows at a time within the budget, the accumulator drained
+	//! before a slice it could not hold beside what it holds.
 	BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vector<BCPColumnMetadata> columns,
-			  vector<int32_t> column_mapping = {});
+			  vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget);
 
 	// D4 (spec 054): prints the per-writer counter summary at MSSQL_DEBUG>=2.
 	~BCPWriter();
@@ -243,6 +247,17 @@ private:
 	// Used to send all data in a single message
 	// Note: Memory is released via swap trick in ResetForNextBatch()
 	vector<uint8_t> accumulator_buffer_;
+	//! Spec 099 D7 (the constructor's): the bytes a slice of rows and the accumulator keep to; what is reserved for the
+	//! accumulator and the frame buffer.
+	idx_t write_budget_ = 0;
+	std::unique_ptr<mssql::ReservedBytes> memory_;
+	//! `chunk` encoded a slice of rows at a time, each within write_budget_ by its estimate, the accumulator drained
+	//! once it reaches the budget.
+	void EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping);
+	//! Room for `bytes` more in the accumulator, reserved first (the old buffer held beside the new one while it is
+	//! copied); then what it holds.
+	void ReserveAccumulator(size_t bytes);
+	void HoldAccumulator();
 
 	//! Chunks to accumulate before whole frames are pushed to the socket.
 	//!

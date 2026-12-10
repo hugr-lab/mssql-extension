@@ -157,6 +157,10 @@ public:
 	// Total rows inserted
 	idx_t total_rows_inserted;
 
+	//! Spec 099 D7: the bulk load's writers held within memory_limit (AccountBulkLoadMemory, on the client thread).
+	BufferManager *buffers = nullptr;
+	idx_t write_budget = 0;
+
 	// Has data been returned (for source)
 	bool returned;
 

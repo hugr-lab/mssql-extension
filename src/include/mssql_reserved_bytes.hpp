@@ -49,5 +49,10 @@ private:
 	uint64_t reserved_ = 0;
 };
 
+//! Spec 099 D3 / D7: the bytes one result stream or one bulk-load writer keeps in flight -- a quarter of DuckDB's
+//! max_memory over its `threads` (the rest for the staging's doubling, the chunk's heap, the parser's row; or the
+//! source's chunk beside the encoded rows), never past `ceiling`, never under `floor`.
+uint64_t InFlightShare(BufferManager &buffers, uint64_t threads, uint64_t ceiling, uint64_t floor);
+
 }  // namespace mssql
 }  // namespace duckdb
