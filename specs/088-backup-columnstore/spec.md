@@ -275,7 +275,9 @@ A CCI on 2025 accepts `json`, `vector` and every `(max)` type, and refuses `sql_
   delta-store and delete-bitmap records as rowstore. It redoes the tuple mover's records too, since the tail
   carries the new segments as page images (E11: `LOP_FORMAT_PAGE`, 312 to 8,192 bytes of each page's used part,
   no row records for their content) and the catalog's rows as row operations. That is a TABLOCK load's redo
-  plus three base tables.
+  plus three base tables. **Built** (spec 090 PR 4, 2026-12-10): a CCI's delta stores and its segments' LOB units are
+  recovered, its delete bitmap with the PAGE redo; the fixture `columnstore_window` equals its RESTORE on 2022 (FULL
+  and SIMPLE) and 2025.
 
 - **D7 — the differential evidence (E11, measured on 2022 and again on 2019, the same).** A full backup and its differential, overlaid in
   restore order, equal the server after each of 21 steps (19 run, 2 refused by the server), so 085's overlay reads a CCI as it is; nothing

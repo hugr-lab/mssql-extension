@@ -50,26 +50,29 @@ SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'created')
 ----
 the backup has no table or indexed view dbo.created
 
-# A table recovery does not cover (PAGE-compressed): renamed in the tail, found in the copy by its object id and read
-# as copied; a column added in the tail, unrecoverable (its copy is not what RESTORE gives) -- refused under 'error',
-# read as copied under 'warn'.
-query I
-SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_renamed2', recovery := true)
+# PAGE-compressed tables, whose rows recovery does not redo (a guard), the tail renaming one and adding a column to the
+# other and changing no row of either: their pages are exact as copied, so both are recovered, read in their final
+# schema (spec 090 PR 4, KeepsFromRecovery; until then page_altered was unrecoverable, its schema changed in the tail).
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_renamed2', recovery := true, fuzzy := 'error')
 ----
-100
+100	4662
 
-statement error
-SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_altered', recovery := true, fuzzy := 'error')
+query III
+SELECT count(*), count(c), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_altered', recovery := true,
+	fuzzy := 'error')
 ----
-the backup's log tail changed its schema
+100	0	4662
 
-query I
-SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_altered', recovery := true, fuzzy := 'ignore')
+query II
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('dw'), recovery := true)
+WHERE table_name IN ('page_altered', 'page_renamed2') ORDER BY 1
 ----
-100
+page_altered	recovered
+page_renamed2	recovered
 
-# The ATTACH: its entries the final catalog's; the table recovery does not cover whose schema the tail changed
-# described as copied (its columns the copy's, under its final name); a renamed one by its new name.
+# The ATTACH: its entries the final catalog's, the PAGE-compressed table's column added in the tail among them; a
+# renamed one by its new name.
 statement ok
 ATTACH 'test/data/backup/ddl_window/ddl_window_full.bak' AS dw (TYPE mssql_backup, recovery true, fuzzy 'ignore')
 
@@ -86,7 +89,7 @@ c,id,v
 query I
 SELECT string_agg(column_name, ',' ORDER BY column_name) FROM (DESCRIBE dw.dbo.page_altered)
 ----
-id,v
+c,id,v
 
 query I
 SELECT count(*) FROM dw.dbo.page_renamed2

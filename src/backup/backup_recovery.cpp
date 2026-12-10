@@ -2349,40 +2349,84 @@ char KeyOrder(const PhysicalColumn &c) {
 	}
 }
 
-void AddUnits(const CatalogTable &t, std::map<uint64_t, RecoveryUnit> &units,
-			  std::map<uint64_t, std::string> &guarded) {
+// Spec 090 PR 4: a clustered columnstore's rowset `rowset` by its role (spec 088's cs_catalog, as the model holds it):
+// its columnstore rowset (a partition's: no pages in row, its segments and dictionaries in its LOB unit), a delta
+// store (a rowgroup's ds_hobtid; `delta` set to that rowgroup), or neither -- its delete bitmap.
+bool IsColumnstoreRowset(const CatalogTable &t, uint64_t rowset, const CatalogRowgroup *&delta) {
+	delta = nullptr;
+	for (const auto &p : t.partitions) {
+		if (p.rowset_id == rowset) {
+			return true;
+		}
+		for (const auto &g : p.rowgroups) {
+			delta = g.delta_store == rowset ? &g : delta;
+		}
+	}
+	return delta != nullptr;
+}
+
+void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
+	std::map<uint64_t, RecoveryUnit> &units = plan.units;
+	std::map<uint64_t, std::string> &guarded = plan.guarded;
 	const std::string name = t.schema_name + "." + t.name;
 	for (const auto &u : t.units) {
 		if (u.index_id > 1) {
 			continue;  // a nonclustered index's: not read, not redone (D2)
 		}
 		const uint64_t auid = u.unit.auid;
-		if (t.shape == TableShape::Columnstore || u.compression >= 3) {
+		// Spec 090 PR 4: a clustered columnstore is recovered as its rowsets are stored (spec 088 D6). Its columnstore
+		// rowset's units hold no rows but in LOB pages -- the segments and dictionaries, which the tuple mover and a
+		// compression write as LOB records or page images (E11) -- and are redone and undone physically; each delta
+		// store is a clustered rowstore keyed by its hidden int (rscolid 0), undone by it; its delete bitmap is
+		// PAGE-compressed, guarded with the other compressed rowsets. One its catalog does not describe (its rowgroups
+		// not read: pass 1 could not recover syscsrowgroups, 2017's compressed one) is guarded whole, read as copied.
+		if (t.shape == TableShape::Columnstore && !t.decodable) {
+			guarded[auid] = name + ": a clustered columnstore its catalog does not describe (" + t.reason + ")";
+			continue;
+		}
+		const CatalogRowgroup *delta = nullptr;
+		const bool columnstore = t.shape == TableShape::Columnstore && IsColumnstoreRowset(t, u.unit.owner_id, delta);
+		if (t.shape == TableShape::Columnstore && !columnstore && u.compression == 2) {
+			guarded[auid] = name +
+							": a clustered columnstore's delete bitmap (PAGE compression: redo of compressed "
+							"records is not built)";
+			plan.guarded_by_records.insert(auid);
+			continue;
+		}
+		if (t.shape == TableShape::Columnstore && !columnstore) {
+			guarded[auid] = name + ": a clustered columnstore's rowset of no role its catalog names";
+			continue;
+		}
+		if (!columnstore && u.compression >= 3) {
 			guarded[auid] = name + ": a clustered columnstore (recovery of its rowgroups is not built)";
 			continue;
 		}
 		if (u.compression == 1 || u.compression == 2) {
 			guarded[auid] = name + ": " + (u.compression == 1 ? "ROW" : "PAGE") +
 							" compression (redo of compressed records is not built)";
+			plan.guarded_by_records.insert(auid);
 			continue;
 		}
 		RecoveryUnit r;
 		r.table = name;
 		r.object_id = t.object_id;
 		r.rowset_id = u.unit.owner_id;
-		r.kind = u.unit.type != 1
+		r.kind = u.unit.type != 1 || (columnstore && !delta)
 					 ? RecoveryUnit::Kind::Lob
 					 : (t.shape == TableShape::Heap ? RecoveryUnit::Kind::Heap : RecoveryUnit::Kind::Clustered);
-		if (r.kind == RecoveryUnit::Kind::Clustered) {
+		// A TOMBSTONE's delta store has no layout (the scan reads none of its rows): redone with no key, never undone
+		// by one (an open transaction cannot hold rows of a delta store the tuple mover compressed). An OPEN / CLOSED
+		// one has one, its table decodable.
+		if (r.kind == RecoveryUnit::Kind::Clustered && !(delta && delta->layout == CatalogRowgroup::NO_LAYOUT)) {
 			const CatalogPartition *partition = nullptr;
 			for (const auto &p : t.partitions) {
 				partition = p.rowset_id == u.unit.owner_id ? &p : partition;
 			}
 			try {
-				if (!partition) {
+				if (!partition && !delta) {
 					throw FormatError("no partition of rowset " + std::to_string(u.unit.owner_id));
 				}
-				const RowsetLayout &layout = t.Layout(*partition);
+				const RowsetLayout &layout = delta ? t.layouts[delta->layout] : t.Layout(*partition);
 				std::vector<std::pair<int16_t, const PhysicalColumn *>> key;
 				for (const auto &c : layout.columns) {
 					if (!c.Dropped() && c.ordkey > 0) {
@@ -2429,7 +2473,7 @@ RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
 	plan.allocation = true;
 	for (const auto &t : model.tables) {
 		if (t.type == "S") {
-			AddUnits(t, plan.units, plan.guarded);
+			AddUnits(t, plan);
 		}
 	}
 	return plan;
@@ -2489,11 +2533,11 @@ RecoveryPlan PlanRecovery(const CatalogModel &model) {
 	plan.defining = PlanDefining(model);
 	for (const auto &t : model.tables) {
 		if (t.type == "U") {
-			AddUnits(t, plan.units, plan.guarded);
+			AddUnits(t, plan);
 		}
 	}
 	for (const auto &t : model.indexed_views) {
-		AddUnits(t, plan.units, plan.guarded);
+		AddUnits(t, plan);
 	}
 	return plan;
 }

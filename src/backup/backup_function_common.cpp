@@ -148,7 +148,7 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 		if (s.unrecoverable.count(unit) || (table && table->unrecoverable.count(unit))) {
 			return "unrecoverable";
 		}
-		covered = covered && s.units.count(unit) && !s.guarded.count(unit);
+		covered = covered && !KeepsFromRecovery(s, unit);
 	}
 	return covered ? "recovered" : std::string();
 }
@@ -159,7 +159,7 @@ bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {
 		if (s.unrecoverable.count(unit)) {
 			return true;
 		}
-		covered = covered && s.units.count(unit) && !s.guarded.count(unit);
+		covered = covered && !KeepsFromRecovery(s, unit);
 	}
 	return covered;
 }

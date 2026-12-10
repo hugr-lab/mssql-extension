@@ -1472,6 +1472,103 @@ static void RecoveryChecks() {
 				  "sysrowsets' owner is its idmajor, sysallocunits' its ownerid, at offset 13");
 		}
 
+		// Spec 090 PR 4: a clustered columnstore's units planned by their rowsets' roles -- its columnstore rowset's
+		// (in row and LOB) physically, an OPEN delta store's keyed by its hidden NOT NULL int, a TOMBSTONE's with no
+		// key (no layout: the scan reads none of its rows) --; its delete bitmap (PAGE) and a rowset of no role
+		// guarded.
+		{
+			CatalogModel model;
+			CatalogTable t;
+			t.schema_name = "dbo";
+			t.name = "cci";
+			t.shape = TableShape::Columnstore;
+			t.decodable = true;
+			const uint64_t cs = 0x0100000000700000ull, open_ds = 0x0100000000710000ull, tomb_ds = 0x0100000000720000ull,
+						   bitmap = 0x0100000000730000ull, stray = 0x0100000000740000ull;
+			auto unit = [&](uint64_t auid, uint64_t rowset, uint8_t type, uint8_t compression) {
+				CatalogUnit cu;
+				cu.unit.auid = auid;
+				cu.unit.type = type;
+				cu.unit.owner_id = rowset;
+				cu.index_id = 1;
+				cu.compression = compression;
+				t.units.push_back(cu);
+			};
+			unit(0xA1, cs, 1, 3);
+			unit(0xA2, cs, 2, 3);
+			unit(0xA3, open_ds, 1, 0);
+			unit(0xA4, open_ds, 2, 0);
+			unit(0xA5, tomb_ds, 1, 0);
+			unit(0xA6, bitmap, 1, 2);
+			unit(0xA7, stray, 1, 0);
+			CatalogPartition part;
+			part.rowset_id = cs;
+			part.compression = 3;
+			part.layout = CatalogRowgroup::NO_LAYOUT;
+			CatalogRowgroup compressed, open, tomb;
+			compressed.id = 0;
+			compressed.state = 3;
+			open.id = 1;
+			open.state = 1;
+			open.delta_store = open_ds;
+			open.layout = 0;
+			tomb.id = 2;
+			tomb.state = 4;
+			tomb.delta_store = tomb_ds;
+			part.rowgroups = {compressed, open, tomb};
+			t.partitions.push_back(part);
+			RowsetLayout layout;
+			layout.table = "dbo.cci";
+			PhysicalColumn hidden;
+			hidden.xtype = XTYPE_INT;
+			hidden.offset = 4;
+			hidden.ordkey = 1;
+			hidden.status = 0x480;
+			PhysicalColumn v;
+			v.name = "v";
+			v.xtype = XTYPE_INT;
+			v.offset = 8;
+			v.status = 0x80;
+			v.null_bit = 2;
+			layout.columns = {hidden, v};
+			t.layouts.push_back(layout);
+			model.tables.push_back(t);
+			const RecoveryPlan plan = PlanRecovery(model);
+			auto kind = [&](uint64_t auid) -> std::string {
+				auto u = plan.units.find(auid);
+				if (u == plan.units.end()) {
+					return plan.guarded.count(auid) ? "guarded" : "none";
+				}
+				const RecoveryUnit &r = u->second;
+				std::string k = r.kind == RecoveryUnit::Kind::Lob	 ? "lob"
+								: r.kind == RecoveryUnit::Kind::Heap ? "heap"
+																	 : "clustered";
+				for (const auto &c : r.key) {
+					k += "/" + std::to_string(c.offset) + "+" + std::to_string(c.length) + c.order;
+				}
+				return k;
+			};
+			const std::string got = kind(0xA1) + " " + kind(0xA2) + " " + kind(0xA3) + " " + kind(0xA4) + " " +
+									kind(0xA5) + " " + kind(0xA6) + " " + kind(0xA7);
+			Check(got == "lob lob clustered/4+4s lob clustered guarded guarded",
+				  "a columnstore's rowsets planned by role: " + got);
+			Check(plan.guarded.at(0xA6).find("delete bitmap") != std::string::npos &&
+					  plan.guarded.at(0xA7).find("no role") != std::string::npos,
+				  "its delete bitmap and a rowset of no role guarded, each named: " + plan.guarded.at(0xA6) + "; " +
+					  plan.guarded.at(0xA7));
+			// Only the bitmap is guarded for its records alone: exact as copied when the tail holds none of them.
+			Check(plan.guarded_by_records.count(0xA6) == 1 && plan.guarded_by_records.size() == 1,
+				  "the delete bitmap guarded for its records, the rowset of no role not");
+			// A columnstore its catalog does not describe (its rowgroups not read: 2017's compressed syscsrowgroups
+			// that pass 1 could not recover) is guarded whole, none of its units waived when untouched.
+			model.tables.back().decodable = false;
+			model.tables.back().reason = "the columnstore metadata: syscsrowgroups could not be recovered";
+			const RecoveryPlan whole = PlanRecovery(model);
+			Check(whole.units.empty() && whole.guarded.size() == 7 && whole.guarded_by_records.empty() &&
+					  whole.guarded.at(0xA3).find("does not describe") != std::string::npos,
+				  "a columnstore its catalog does not describe guarded whole: " + whole.guarded.at(0xA3));
+		}
+
 		// #724's fourth review: a nullable int key (undo by key off, its null bit 1). A row whose key is NULL, its
 		// bytes zeros, inserted at the slot of a ghost of key 0 goes in before it -- not over it --, so the
 		// EXPUNGE_ROWS of the ghost after it removes the ghost, not the row of key 1: rows NULL and 1.

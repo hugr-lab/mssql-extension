@@ -1650,7 +1650,7 @@ flowchart BT
   `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do.
   ```mermaid
   flowchart LR
-    plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE, columnstore, layout<br/>defining: the catalog rows a DDL changes"] --> run
+    plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE (a columnstore's delete bitmap), layout<br/>defining: the catalog rows a DDL changes"] --> run
     cursor["MapRecordCursor<br/>a table's units' records, through the log map"] --> run["Recovery::Run"]
     run --> redo["redo: a row record newer than its page's state<br/>(the copy, else FORMAT_PAGE: empty or its image);<br/>PFS: every record's after image"]
     run --> guard["NoteDefining: a catalog row changed →<br/>its table unrecoverable (DDL in the tail)"]
@@ -1674,7 +1674,13 @@ flowchart BT
   A recovered table's scan passes over a page taken into use while the backup ran that recovery holds no state of:
   none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
   of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
-  not cover (guarded, internal) is read from them with D11's status. The catalog is recovered first (PR 2: pass 1,
+  not cover (a guarded unit the tail changed, an internal table) is read from them with D11's status -- a unit guarded
+  for its records alone (ROW / PAGE) that the tail holds no record of is exact as copied and keeps no table from being
+  recovered (PR 4, `KeepsFromRecovery`; none waived once pass 1 left a defining unit as copied).
+  A clustered columnstore (PR 4) is recovered by its rowsets' roles: its columnstore rowset's LOB units physically (the
+  tuple mover's and a bulk load's segments, LOB records or page images), each delta store as a clustered rowstore
+  undone by its hidden int key; its metadata read over restore mode's catalog, its blobs through the recovered store;
+  its delete bitmap (PAGE) guarded. The catalog is recovered first (PR 2: pass 1,
   its base tables and the IAM bits; the final catalog read over them; then each table's rows alone), so a table is read in its
   committed schema. Since D11 (PR 3) the tail is read once, with D11's status, into a log map (`backup_log_map`: the
   transaction table, each unit's spans of log blocks, each page's last layout, the allocation records' positions --

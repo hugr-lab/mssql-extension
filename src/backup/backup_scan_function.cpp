@@ -119,10 +119,11 @@ const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
 }
 
 // Spec 090 restore mode, decided at bind: recovered when every base unit of the table is (D7: one recovery could not
-// make exact makes it unrecoverable); one recovery does not cover -- a guarded table, an internal one -- is read as
-// copied, D11's status deciding (the guards apply "with tail records": such a table untouched by the tail is exact as
-// copied). A table not recovered is bound against the copy's catalog, its schema as copied: the final catalog's
-// description of a table whose rows recovery did not redo would misread the copy's records (an ALTER in the tail).
+// make exact makes it unrecoverable) or is guarded with no record in the tail (KeepsFromRecovery: exact as copied, spec
+// 090 PR 4); one recovery does not cover -- a guarded unit the tail changed, an internal table's -- is read as copied,
+// D11's status deciding (the guards apply "with tail records"). A table not recovered is bound against the copy's
+// catalog, its schema as copied: the final catalog's description of a table whose rows recovery did not redo would
+// misread the copy's records (an ALTER in the tail).
 void BindCoverage(ClientContext &context, ScanBindData &data, const BootstrapTables *copy_tables,
 				  const std::shared_ptr<const CatalogModel> &copy_model) {
 	const RecoveredBackup &stage = *data.stage;
@@ -141,13 +142,14 @@ void BindCoverage(ClientContext &context, ScanBindData &data, const BootstrapTab
 			covered = false;
 			continue;
 		}
+		if (!KeepsFromRecovery(stage, unit)) {
+			continue;  // planned, or guarded with no record in the tail: exact as copied (spec 090 PR 4)
+		}
 		auto g = stage.guarded.find(unit);
 		if (g != stage.guarded.end()) {
 			data.not_recovered = data.not_recovered.empty() ? g->second : data.not_recovered;
-			covered = false;
-		} else if (!stage.units.count(unit)) {
-			covered = false;
 		}
+		covered = false;
 	}
 	if (covered) {
 		return;
@@ -898,7 +900,11 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 		// Read once an opened backup, and kept (spec 088 task 7b; its memory reserved with DuckDB); one read after
 		// another under max_threads := 1, as its blobs are.
 		SerialSideBySide serial(data.max_threads == 1);
-		const auto metadata = StatementColumnstore(context, data.catalog->opened);
+		// Spec 090 PR 4: a recovered table's over restore mode's catalog, as RESTORE gives its rowgroups (the tables
+		// are the final catalog's then, BindCoverage), its blobs read through the recovered store (RowgroupReader
+		// below).
+		const auto metadata =
+			StatementColumnstore(context, data.catalog->opened, data.recovered ? data.stage.get() : nullptr);
 		global.columnstore_index.reset(
 			new columnstore::ColumnstoreIndex(metadata->IndexOf(tables, data.entry->object_id, name)));
 	} catch (FormatError &e) {
@@ -2347,7 +2353,7 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 				}
 				// Its blobs' pages through the task's extents (spec 088 task 7b, as values off row: each block of a
 				// compressed or encrypted backup decoded once, not once a page).
-				const PageStore &store = *data.catalog->pages->store;
+				const PageStore &store = data.Store();
 				auto extents = local.off_row_extents;
 				columnstore::BlobPageFetch fetch = [&store, extents](const PagePointer &at, Page &out,
 																	 const std::string &name) {
@@ -2384,8 +2390,8 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 					};
 				}
 				local.rowgroup.reset(new columnstore::RowgroupReader(
-					*data.catalog->pages->store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(),
-					local.bitmap, std::move(fetch), std::move(run),
+					store, *data.catalog->tables, *data.entry, ip, g, global.staged, data.Forms(), local.bitmap,
+					std::move(fetch), std::move(run),
 					global.leaves_ahead ? LeavesAheadFor(context, store, data.max_threads) : LobLeavesAhead(),
 					&global.primaries));
 				if (global.chunk_allowance != 0) {

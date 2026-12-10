@@ -1,0 +1,129 @@
+# name: test/sql/backup/mssql_backup_columnstore_window.test
+# description: Spec 090 PR 4: clustered columnstore tables changed in a full backup's own log tail, recovered
+# group: [mssql]
+#
+# test/data/backup/columnstore_window (test/backup/gen/columnstore_window.sql, SQL Server 2025): the backup written
+# into a FIFO generate.sh reads, held inside its last data pass while columnstore_window_hold.sql commits changes to
+# clustered columnstore tables, columnstore_window_open.sql's transaction left open past its end. Equal to its RESTORE
+# (compare_rows.sh RECOVERY, measured on 2022 under FULL and SIMPLE recovery): the values below are RESTORE's.
+
+require mssql
+
+statement ok
+SET VARIABLE cw = 'test/data/backup/columnstore_window/columnstore_window_full.bak'
+
+# Every clustered columnstore recovered but cs_bitmap: its delete bitmap (PAGE-compressed, whose redo is not built)
+# changed in the tail, so it is read as copied, D11's status said. cs_static's bitmap, untouched, is exact as copied.
+query II
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('cw'), recovery := true)
+WHERE table_name LIKE 'cs_%' ORDER BY 1
+----
+cs_bitmap	stale
+cs_bulk	recovered
+cs_delta	recovered
+cs_new_delta	recovered
+cs_open	recovered
+cs_open_bulk	recovered
+cs_reorg	recovered
+cs_reorg_big	recovered
+cs_static	recovered
+
+# A delta store's rows inserted, deleted and updated in the tail (redone, its pages as copied before them).
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_delta',
+	recovery := true, fuzzy := 'error')
+----
+2250	2639875	110670329	16433
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_delta', fuzzy := 'ignore')
+----
+2000
+
+# A REORGANIZE in the tail: the tuple mover's segments (LOB records) and catalog rows redone; read from the new
+# COMPRESSED rowgroup, its delta store left a TOMBSTONE, as the final catalog says.
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_reorg',
+	recovery := true, fuzzy := 'error')
+----
+5000	12502500	250034871	36819
+
+query I
+SELECT [r.state FOR r IN p.rowgroups] FROM (SELECT unnest(partitions) AS p FROM mssql_backup_tables(getvariable('cw'),
+	recovery := true) WHERE table_name = 'cs_reorg')
+----
+[tombstone, compressed]
+
+query I
+SELECT [r.state FOR r IN p.rowgroups] FROM (SELECT unnest(partitions) AS p FROM mssql_backup_tables(getvariable('cw'))
+	WHERE table_name = 'cs_reorg')
+----
+[open]
+
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_reorg_big',
+	recovery := true, fuzzy := 'error')
+----
+60000	1800030000	3000039700	442012
+
+# A rowgroup compressed directly by a bulk load in the tail: none in the copy.
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bulk',
+	recovery := true, fuzzy := 'error')
+----
+110000	6050055000	5500041548	810447
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bulk', fuzzy := 'ignore')
+----
+0
+
+# A delta store made in the tail (its rowset and units the final catalog's).
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_new_delta',
+	recovery := true, fuzzy := 'error')
+----
+5100	13007550	255005989	37483
+
+# Untouched by the tail, its delete bitmap guarded: exact as copied.
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_static',
+	recovery := true, fuzzy := 'error')
+----
+5100	13270100	254877063	37497
+
+# The transaction open at LastLSN undone: its delta-store rows by their hidden key, its bulk load's rowgroup.
+query IIII
+SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_open',
+	recovery := true, fuzzy := 'error')
+----
+2000	2001000	99946635	14727
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_open_bulk', recovery := true, fuzzy := 'error')
+----
+0
+
+# The delete bitmap changed in the tail: unrecoverable until the PAGE redo -- refused under 'error', read as copied
+# (its 100 deleted rows still there) under 'ignore'.
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap', recovery := true, fuzzy := 'error')
+----
+delete bitmap
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap', recovery := true, fuzzy := 'ignore')
+----
+5000
+
+# The ATTACH reads them recovered too.
+statement ok
+ATTACH 'test/data/backup/columnstore_window/columnstore_window_full.bak' AS cw (TYPE mssql_backup, recovery true)
+
+query II
+SELECT (SELECT count(*) FROM cw.dbo.cs_reorg), (SELECT count(*) FROM cw.dbo.cs_bulk)
+----
+5000	110000
+
+statement ok
+DETACH cw
