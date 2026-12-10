@@ -32,6 +32,11 @@ bool ReservedBytes::TryHold(uint64_t bytes, std::string &why) {
 	return true;
 }
 
+uint64_t InFlightShare(BufferManager &buffers, uint64_t threads, uint64_t ceiling, uint64_t floor) {
+	const uint64_t share = buffers.GetMaxMemory() / (threads * 4);
+	return share > ceiling ? ceiling : (share < floor ? floor : share);
+}
+
 void ReservedBytes::Hold(uint64_t bytes) {
 	std::string why;
 	if (!TryHold(bytes, why)) {

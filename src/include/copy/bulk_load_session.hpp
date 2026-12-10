@@ -106,7 +106,15 @@ struct BulkLoadSessionParams {
 	//! behaviour) and the warm-up serialization — measured 1.2-1.3x on a large
 	//! parallel load — is not paid where it buys nothing.
 	bool warmup_gate = false;
+	//! Spec 099 D7: the writer's encoded rows held within DuckDB's memory_limit (BCPWriter), at `write_budget` bytes;
+	//! set on the client thread by AccountBulkLoadMemory, as every site that builds the parameters does.
+	BufferManager *buffers = nullptr;
+	idx_t write_budget = 0;
 };
+
+//! Spec 099 D7: `params`' writer held within `context`'s memory_limit: its buffer manager, and the writer's share of
+//! the limit (mssql::InFlightShare, as a result stream's), never past the 32 MB a chunk's staging is cut at.
+void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context);
 
 //! Build the `INSERT BULK` statement that opens a bulk load.
 //!

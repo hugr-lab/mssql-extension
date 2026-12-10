@@ -300,6 +300,7 @@ SinkResultType MSSQLPhysicalCreateTableAs::Sink(ExecutionContext &context, DataC
 	// large one still reaches the full writer count.
 	if (lstate.may_claim && !lstate.session.IsOwned()) {
 		mssql::BulkLoadSessionParams params;
+		mssql::AccountBulkLoadMemory(params, context.client);  // spec 099 D7
 		params.pool = lstate.pool;
 		params.pool_handle = lstate.pool_handle;
 		params.insert_bulk_sql = &gstate.state.insert_bulk_sql;

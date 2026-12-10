@@ -667,6 +667,7 @@ static idx_t ParallelWriterLimit(ClientContext &context, MSSQLCatalog &mssql_cat
 static void HandConnectionToSession(ClientContext &context, MSSQLCatalog &mssql_catalog, MSSQLCopyBindData &bdata,
 									MSSQLCopyGlobalState &gstate, bool defer_connection) {
 	BulkLoadSessionParams params;
+	AccountBulkLoadMemory(params, context);	 // spec 099 D7
 	params.pool_handle = gstate.pool_handle;
 	params.insert_bulk_sql = &gstate.insert_bulk_sql;
 	params.target = &bdata.target;
@@ -892,6 +893,7 @@ void BCPCopySink(ExecutionContext &context, FunctionData &bind_data, GlobalFunct
 	// batches compressible.
 	if (ldata.may_claim && !ldata.session.IsOwned()) {
 		BulkLoadSessionParams params;
+		AccountBulkLoadMemory(params, context.client);	// spec 099 D7
 		params.pool = ldata.pool;
 		params.pool_handle = ldata.pool_handle;
 		params.insert_bulk_sql = &gdata.insert_bulk_sql;
