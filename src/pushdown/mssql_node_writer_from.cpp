@@ -578,7 +578,9 @@ void NodeWriter::AppendDerivedColumn(const NodeWriter &inner, const OutputColumn
 		columns_.push_back(DerivedColumn(output.name, opaque ? LogicalType::INVALID : output.value.type));
 	}
 	already_read_.push_back(true);
-	divergent_of_.push_back(computed && diverges);
+	// A column the inner node carries out of its own derived table keeps that one's divergence: two levels of
+	// nesting lost it, and a division's NULL was sorted by above the vehicle (review of #760).
+	divergent_of_.push_back(computed ? diverges : inner.divergent_of_[output.column_index]);
 	relation_of_.push_back(relations_.size());
 }
 

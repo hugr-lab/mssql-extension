@@ -289,7 +289,9 @@ bool NodeWriter::WriteOrderOrLeaveIt(const SelectModifiers &modifiers, std::stri
 	std::vector<WrittenQuery::SortKey> keys;
 	for (auto &order : modifiers.order->orders) {
 		WrittenQuery::SortKey key{0, order.type, order.null_order};
-		if (!ResultColumnPosition(*order.expression, key.position)) {
+		// A key whose value is the server's otherwise (a division's NULL where DuckDB has inf, a float
+		// aggregate's last bits) would be sorted and cut here by that value: other rows (review of #760).
+		if (!ResultColumnPosition(*order.expression, key.position) || OutputDiverges(outputs_[key.position - 1])) {
 			return false;
 		}
 		keys.push_back(key);

@@ -181,9 +181,14 @@ and every key is a column of the result, the statement goes without its
 `ORDER BY`, and with it its `LIMIT` / `OFFSET`; DuckDB sorts the rows the
 server returns and cuts them. Nested, that subquery goes without its
 `ORDER BY` and the query around it runs in DuckDB. An `ORDER BY` on a column
-the result does not include keeps the statement in DuckDB, and so does, on
-Azure Synapse (which has no `OFFSET`), an `OFFSET` or a nested `ORDER BY`
-without a `LIMIT`.
+the result does not include keeps the statement in DuckDB, and so does one on
+a column whose value can differ on the server — a division or a
+floating-point aggregate, computed there or in a subquery it reads (see the
+other differences below) — and, on Azure Synapse (which has no `OFFSET`), an `OFFSET`
+or a nested `ORDER BY` without a `LIMIT`. A nested `ORDER BY` without a
+`LIMIT` orders the rows of its subquery and no more: neither T-SQL nor DuckDB
+promises that order outside it, so a query that needs its rows in order says
+so in its outermost `ORDER BY`.
 
 :::warning String equality is the server's — including GROUP BY, DISTINCT and joins
 
@@ -204,7 +209,9 @@ Orders stay DuckDB's: a string `ORDER BY` is sent only for a bounded UTF-8
 `varchar`, compared as bytes, and DuckDB sorts every other string key (see
 ORDER BY above); `min` / `max` of a string is never pushed. A `GROUP BY` or
 `DISTINCT` on a string with an `ORDER BY` on it groups on the server too, as
-the same query without the `ORDER BY` does.
+the same query without the `ORDER BY` does; a group's value is then the
+spelling the server picks among its members (`'a'` or `'A'`), and under a
+`LIMIT` which groups are kept can turn on that choice.
 
 Which path a statement takes can depend on table sizes
 (`mssql_pushdown_join_rows_threshold`, `mssql_pushdown_min_rows`), and so can
@@ -225,7 +232,8 @@ The other differences: a **division by zero** in a computed column is `NULL`
 on the server where DuckDB returns `inf` / `NaN` (SQL Server's float has no
 infinity), and a floating-point `sum` / `avg` / `stddev` / `variance` can
 differ in its last bits (the two add in different orders). Neither is ever
-pushed inside a condition, an `ORDER BY` or a `DISTINCT`.
+pushed inside a condition, an `ORDER BY` or a `DISTINCT`, nor sorted by in
+DuckDB above the server's rows.
 
 Not pushed (they run in DuckDB): `SELECT * EXCLUDE / REPLACE / COLUMNS(…)`,
 `GROUP BY ALL` / `ROLLUP` / `CUBE`, `IGNORE NULLS`, `percent_rank` /

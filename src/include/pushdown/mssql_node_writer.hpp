@@ -286,6 +286,9 @@ private:
 	//! WrittenQuery::gain_uncertain, and its value_divergence and input sizes.
 	void NoteGain(bool limited);
 	void NoteResultFacts();
+	//! A result column whose value the server computes otherwise than DuckDB (a division's NULL for inf / NaN, a
+	//! floating-point aggregate's last bits), here or in the derived table it is carried out of.
+	bool OutputDiverges(const OutputColumn &output) const;
 
 	bool WriteSetOperation(const SetOperationNode &node);
 	//! WriteSetOperation's steps. The T-SQL keyword, spaces around it; a veto for BY NAME and for

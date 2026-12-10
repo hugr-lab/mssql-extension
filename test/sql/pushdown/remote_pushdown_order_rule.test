@@ -255,6 +255,20 @@ b	2
 c	1
 é	1
 
+# Review of #760: a key whose value the server computes otherwise -- a division's NULL where DuckDB has inf (ids 3
+# and 6 divide by zero) -- is not sorted and cut by DuckDB over the server's value: the statement stays in DuckDB.
+# Sorted over the server's NULL, 7 (1.4) would come first.
+query IR
+SELECT a.id, a.id / (a.k - 2) AS q FROM ro_on.dbo.ro_t a JOIN ro_on.dbo.ro_t b ON a.id = b.id ORDER BY q DESC, a.id LIMIT 1;
+----
+3	inf
+
+# The same two levels down: QUALIFY's wrapper over a derived table that computes it.
+query IR
+SELECT id, q FROM (SELECT id, id / (k - 2) AS q FROM ro_on.dbo.ro_t) s QUALIFY row_number() OVER (ORDER BY id) <= 7 ORDER BY q DESC, id LIMIT 1;
+----
+3	inf
+
 # A UTF-8 varchar by its bytes: the server ties 'ab' with 'ab' + CHAR(0) (zero padding), DuckDB puts the prefix
 # first; the length breaks the tie, in the key's direction.
 statement ok

@@ -155,6 +155,27 @@ static void ExpectVeto(const std::string &sql) {
 	}
 }
 
+//! The ORDER BY rule under SQLWriterOptions::sort_in_duckdb (a vehicle's own node): `expected` the statement
+//! sent and `keys` what DuckDB sorts by above it ("2 DESC, 1 ASC"; empty: the server's order); an empty
+//! `expected` a veto.
+static void ExpectSortedInDuckDB(const std::string &sql, const std::string &expected, const std::string &keys) {
+	SQLWriterOptions options;
+	options.sort_in_duckdb = true;
+	WrittenQuery out;
+	std::string why;
+	const bool wrote = WriteWith(options, sql, out, why);
+	std::string sorted;
+	for (auto &key : out.sorted_in_duckdb) {
+		sorted += (sorted.empty() ? "" : ", ") + std::to_string(key.position) +
+				  (key.type == OrderType::DESCENDING ? " DESC" : " ASC");
+	}
+	if (expected.empty() ? wrote : !wrote || out.statement != expected || sorted != keys) {
+		std::cerr << "FAIL under sort_in_duckdb: " << sql << "\n  expected: " << expected << " / " << keys
+				  << "\n  actual:   " << (wrote ? out.statement + " / " + sorted : "refused: " + why) << "\n";
+		failures++;
+	}
+}
+
 static void ExpectGain(const std::string &sql, bool expected) {
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery(sql);
@@ -474,7 +495,7 @@ int main() {
 	ExpectVeto("SELECT id FROM t WHERE id = code LIMIT 1");			 // column against column: PR C
 	ExpectVeto("SELECT id FROM t WHERE lower(name) = 'a' LIMIT 1");	 // functions: PR C
 
-	// ORDER BY: DuckDB's order only (D4), NULL placement emulated under a LIMIT.
+	// ORDER BY: DuckDB's order only (D4), NULL placement emulated (with no LIMIT too, the ORDER BY rule).
 	ExpectSql("SELECT id FROM t ORDER BY id DESC LIMIT 3", "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY [t].[id] DESC");
 	ExpectSql("SELECT id FROM t ORDER BY amount LIMIT 3",
 			  "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[amount] IS NULL THEN 1 ELSE 0 END, "
@@ -503,6 +524,43 @@ int main() {
 		"0 END, [t].[day] ASC");
 	ExpectVeto("SELECT id FROM t ORDER BY 3 LIMIT 3");
 	ExpectVeto("SELECT id FROM t ORDER BY id + 1 LIMIT 3");
+
+	// The ORDER BY rule in a vehicle's own node (sort_in_duckdb): a key the server orders otherwise leaves the
+	// ORDER BY and the LIMIT / OFFSET to DuckDB, by result-column position, when every key is a result column.
+	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name LIMIT 3", "SELECT [id], [name] FROM [dbo].[t]", "2 ASC");
+	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name DESC, 1 LIMIT 3 OFFSET 2",
+						 "SELECT [id], [name] FROM [dbo].[t]", "2 DESC, 1 ASC");
+	// A table column read as a result column, by its alias or qualified.
+	ExpectSortedInDuckDB("SELECT id, name AS n FROM t ORDER BY n", "SELECT [id], [name] AS [n] FROM [dbo].[t]",
+						 "2 ASC");
+	ExpectSortedInDuckDB("SELECT name AS n, id FROM t ORDER BY t.name DESC LIMIT 1",
+						 "SELECT [name] AS [n], [id] FROM [dbo].[t]", "1 DESC");
+	// The server's order: sent, nothing left to DuckDB.
+	ExpectSortedInDuckDB("SELECT id FROM t ORDER BY id DESC LIMIT 3",
+						 "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY [t].[id] DESC", "");
+	// No key that is not a result column: an expression, a column not read.
+	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name || 'x' LIMIT 3", "", "");
+	ExpectSortedInDuckDB("SELECT id FROM t ORDER BY name LIMIT 3", "", "");
+	// A nested node's is not: nothing sorts between it and the statement around it.
+	ExpectSortedInDuckDB("SELECT d.id FROM (SELECT id, name FROM t ORDER BY name LIMIT 3) d", "", "");
+	// Review of #760: a key whose value the server computes otherwise (a division's NULL where DuckDB has inf, a
+	// float aggregate's last bits), here or carried out of a derived table, is not DuckDB's to sort and cut by.
+	ExpectSortedInDuckDB("SELECT id, id / tiny AS q FROM t ORDER BY q DESC LIMIT 1", "", "");
+	ExpectSortedInDuckDB("SELECT id, id / tiny AS q FROM t ORDER BY 2 DESC LIMIT 1", "", "");
+	ExpectSortedInDuckDB("SELECT flag, avg(ratio) AS a FROM t GROUP BY flag ORDER BY a LIMIT 2", "", "");
+	ExpectSortedInDuckDB("SELECT s.q FROM (SELECT id / tiny AS q FROM t) s ORDER BY s.q LIMIT 1", "", "");
+	// Two levels down, and under QUALIFY's wrapper (a second level over s).
+	ExpectSortedInDuckDB("SELECT s.q FROM (SELECT d.q FROM (SELECT id / tiny AS q FROM t) d) s ORDER BY s.q LIMIT 1",
+						 "", "");
+	ExpectSortedInDuckDB("SELECT id, q FROM (SELECT id, id / tiny AS q FROM t) s QUALIFY row_number() OVER (ORDER BY id) "
+						 "<= 7 ORDER BY q DESC LIMIT 1",
+						 "", "");
+	// ... and in a condition: a value only, never an operand outside its node.
+	ExpectVeto("SELECT s.q FROM (SELECT d.q FROM (SELECT id / tiny AS q FROM t) d) s WHERE s.q > 1");
+	// Beside a key the server's value is a value only.
+	ExpectSortedInDuckDB(
+		"SELECT name, id / tiny AS q FROM t ORDER BY name LIMIT 2",
+		"SELECT [name], (CAST([id] AS float) / NULLIF(CAST([tiny] AS float), 0)) AS [q] FROM [dbo].[t]", "1 ASC");
 
 	// LIMIT / OFFSET.
 	ExpectSql("SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 2",

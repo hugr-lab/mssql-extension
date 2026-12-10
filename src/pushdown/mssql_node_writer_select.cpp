@@ -493,14 +493,17 @@ void NodeWriter::NoteGain(bool limited) {
 	out_.gain_uncertain = (unbounded_links_ > 0 && !reduces) || (derived_uncertain_ && !reduces_derived);
 }
 
+bool NodeWriter::OutputDiverges(const OutputColumn &output) const {
+	// Computed here, or a derived table's (or inlined CTE's) column carried
+	// out as it is (review of #399: one level of nesting hid the flag, and
+	// a division's NULL reached DuckDB's filter above the vehicle).
+	return output.column_index == DConstants::INVALID_INDEX ? output.value.division || output.value.approximate
+															: divergent_of_[output.column_index];
+}
+
 void NodeWriter::NoteResultFacts() {
 	for (auto &output : outputs_) {
-		// Computed here, or a derived table's (or inlined CTE's) column carried
-		// out as it is (review of #399: one level of nesting hid the flag, and
-		// a division's NULL reached DuckDB's filter above the vehicle).
-		out_.value_divergence = out_.value_divergence || (output.column_index == DConstants::INVALID_INDEX
-															  ? output.value.division || output.value.approximate
-															  : divergent_of_[output.column_index]);
+		out_.value_divergence = out_.value_divergence || OutputDiverges(output);
 	}
 	for (auto &relation : relations_) {
 		out_.total_input_rows += relation.derived ? relation.total_rows : relation.table.approx_rows;
