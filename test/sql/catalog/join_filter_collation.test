@@ -14,6 +14,8 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS jf (TYPE mssql);
 
@@ -95,7 +97,7 @@ SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s = b.s;
 # naming these tables are freed first (as varchar_declaration_seek.test does): a plan of an earlier run, with the
 # same text, would satisfy the probes. `[[]` is a literal `[` in a T-SQL LIKE pattern.
 statement ok
-SELECT mssql_exec('jf', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jf[_]str%'' OR t.text LIKE ''%jf[_]num%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('jf', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND (t.text LIKE ''%jf[_]str%'' OR t.text LIKE ''%jf[_]num%''); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 query I
 SELECT count(*) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s < b.s;
@@ -108,7 +110,7 @@ SELECT count(*) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s = b.s;
 1
 
 query II
-SELECT sum(CASE WHEN sql_text LIKE '%[s] < @p0%' THEN 1 ELSE 0 END) = 0, sum(CASE WHEN sql_text LIKE '%[s] = @p0%' THEN 1 ELSE 0 END) >= 1 FROM mssql_scan('jf', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jf[_]str%'' AND t.text NOT LIKE N''%dm_exec%''');
+SELECT sum(CASE WHEN sql_text LIKE '%[s] < @p0%' THEN 1 ELSE 0 END) = 0, sum(CASE WHEN sql_text LIKE '%[s] = @p0%' THEN 1 ELSE 0 END) >= 1 FROM mssql_scan('jf', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND t.text LIKE N''%jf[_]str%'' AND t.text NOT LIKE N''%dm_exec%''');
 ----
 true	true
 
@@ -141,7 +143,7 @@ SELECT count(*), max(p.k) FROM jf.dbo.jf_num p JOIN (SELECT 150 AS k) b ON p.k <
 150	150
 
 query I
-SELECT count(*) >= 1 FROM mssql_scan('jf', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jf[_]num%[[]k] > @p0%'' AND t.text NOT LIKE N''%dm_exec%''');
+SELECT count(*) >= 1 FROM mssql_scan('jf', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND t.text LIKE N''%jf[_]num%[[]k] > @p0%'' AND t.text NOT LIKE N''%dm_exec%''');
 ----
 true
 
@@ -159,7 +161,7 @@ SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_bin p JOIN (SELECT '\x01\x00'::BL
 [3, 5]
 
 query I
-SELECT count(*) >= 1 FROM mssql_scan('jf', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jf[_]bin%DATALENGTH([[]b])%'' AND t.text NOT LIKE N''%dm_exec%''');
+SELECT count(*) >= 1 FROM mssql_scan('jf', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND t.text LIKE N''%jf[_]bin%DATALENGTH([[]b])%'' AND t.text NOT LIKE N''%dm_exec%''');
 ----
 true
 

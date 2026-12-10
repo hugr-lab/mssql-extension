@@ -26,6 +26,8 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS dv (TYPE mssql);
 
@@ -424,22 +426,22 @@ statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS dv_master (TYPE mssql);
 
 statement ok
-SELECT mssql_exec('dv_master', 'IF DB_ID(''i080v'') IS NOT NULL BEGIN ALTER DATABASE i080v SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i080v; END');
+SELECT mssql_exec('dv_master', 'IF DB_ID(''i080v_{MSSQL_TEST_RUN}'') IS NOT NULL BEGIN ALTER DATABASE i080v_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i080v_{MSSQL_TEST_RUN}; END');
 
 statement ok
-SELECT mssql_exec('dv_master', 'CREATE DATABASE i080v');
+SELECT mssql_exec('dv_master', 'CREATE DATABASE i080v_{MSSQL_TEST_RUN}');
 
 statement ok
-SELECT mssql_exec('dv_master', 'ALTER DATABASE i080v SET ALLOW_SNAPSHOT_ISOLATION ON');
+SELECT mssql_exec('dv_master', 'ALTER DATABASE i080v_{MSSQL_TEST_RUN} SET ALLOW_SNAPSHOT_ISOLATION ON');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS dv_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS dv_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('dv_setup', 'CREATE TABLE dbo.k (id INT PRIMARY KEY, v INT); INSERT INTO dbo.k VALUES (1, 10), (2, 20)');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS dv_snap (TYPE mssql, transaction_isolation 'snapshot');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS dv_snap (TYPE mssql, transaction_isolation 'snapshot');
 
 statement ok con1
 BEGIN;
@@ -483,7 +485,7 @@ statement ok
 DETACH dv_setup;
 
 statement ok
-SELECT mssql_exec('dv_master', 'ALTER DATABASE i080v SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i080v');
+SELECT mssql_exec('dv_master', 'ALTER DATABASE i080v_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i080v_{MSSQL_TEST_RUN}');
 
 statement ok
 DETACH dv_master;

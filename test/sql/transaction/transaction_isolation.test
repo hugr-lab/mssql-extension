@@ -27,8 +27,10 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_RUN
+
 # =============================================================================
-# TestDB has ALLOW_SNAPSHOT_ISOLATION OFF (the server default)
+# TestDB (the run's TestDB_<run> under test_db.sh) has ALLOW_SNAPSHOT_ISOLATION OFF (the server default)
 # =============================================================================
 
 # An explicit snapshot there is refused at ATTACH, not at the first read of the
@@ -36,7 +38,7 @@ require-env MSSQL_TEST_PASS
 statement error
 ATTACH '{MSSQL_TESTDB_DSN}' AS ti_off (TYPE mssql, transaction_isolation 'snapshot');
 ----
-needs ALLOW_SNAPSHOT_ISOLATION ON in database 'TestDB', and it is OFF
+<REGEX>:.*needs ALLOW_SNAPSHOT_ISOLATION ON in database 'TestDB[^']*', and it is OFF.*
 
 # auto falls back to the server's default level.
 statement ok
@@ -59,7 +61,7 @@ DETACH ti_auto_off;
 # An explicit level is in force inside the transaction, and READ COMMITTED
 # (2) is back on the connection after COMMIT and after ROLLBACK.
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN};Application Name=ti_ser' AS ti_ser (TYPE mssql, transaction_isolation 'serializable');
+ATTACH '{MSSQL_TESTDB_DSN};Application Name=ti_ser_{MSSQL_TEST_RUN}' AS ti_ser (TYPE mssql, transaction_isolation 'serializable');
 
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS ti_obs (TYPE mssql);
@@ -76,7 +78,7 @@ statement ok
 COMMIT;
 
 query II
-SELECT count(*) > 0, count(*) FILTER (WHERE l <> 2) FROM mssql_scan('ti_obs', 'SELECT CAST(transaction_isolation_level AS INT) AS l FROM sys.dm_exec_sessions WHERE program_name = ''ti_ser''');
+SELECT count(*) > 0, count(*) FILTER (WHERE l <> 2) FROM mssql_scan('ti_obs', 'SELECT CAST(transaction_isolation_level AS INT) AS l FROM sys.dm_exec_sessions WHERE program_name = ''ti_ser_{MSSQL_TEST_RUN}''');
 ----
 true	0
 
@@ -92,7 +94,7 @@ statement ok
 ROLLBACK;
 
 query I
-SELECT count(*) FILTER (WHERE l <> 2) FROM mssql_scan('ti_obs', 'SELECT CAST(transaction_isolation_level AS INT) AS l FROM sys.dm_exec_sessions WHERE program_name = ''ti_ser''');
+SELECT count(*) FILTER (WHERE l <> 2) FROM mssql_scan('ti_obs', 'SELECT CAST(transaction_isolation_level AS INT) AS l FROM sys.dm_exec_sessions WHERE program_name = ''ti_ser_{MSSQL_TEST_RUN}''');
 ----
 0
 
@@ -110,22 +112,22 @@ statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS ti_master (TYPE mssql);
 
 statement ok
-SELECT mssql_exec('ti_master', 'IF DB_ID(''i331t'') IS NOT NULL BEGIN ALTER DATABASE i331t SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i331t; END');
+SELECT mssql_exec('ti_master', 'IF DB_ID(''i331t_{MSSQL_TEST_RUN}'') IS NOT NULL BEGIN ALTER DATABASE i331t_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i331t_{MSSQL_TEST_RUN}; END');
 
 statement ok
-SELECT mssql_exec('ti_master', 'CREATE DATABASE i331t');
+SELECT mssql_exec('ti_master', 'CREATE DATABASE i331t_{MSSQL_TEST_RUN}');
 
 statement ok
-SELECT mssql_exec('ti_master', 'ALTER DATABASE i331t SET ALLOW_SNAPSHOT_ISOLATION ON');
+SELECT mssql_exec('ti_master', 'ALTER DATABASE i331t_{MSSQL_TEST_RUN} SET ALLOW_SNAPSHOT_ISOLATION ON');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS ti_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS ti_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('ti_setup', 'CREATE TABLE dbo.k (id INT PRIMARY KEY, v INT); INSERT INTO dbo.k VALUES (1, 10), (2, 20)');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes;Application Name=ti_snap' AS ti_snap (TYPE mssql, transaction_isolation 'auto');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes;Application Name=ti_snap_{MSSQL_TEST_RUN}' AS ti_snap (TYPE mssql, transaction_isolation 'auto');
 
 # --- two reads of one transaction agree, whatever another session commits
 # between them (con2 is autocommit: its INSERT commits at once).
@@ -183,7 +185,7 @@ ROLLBACK;
 # The level is back to READ COMMITTED on every connection of the pool, the
 # aborted one included.
 query II
-SELECT count(*) > 0, count(*) FILTER (WHERE l <> 2) FROM mssql_scan('ti_setup', 'SELECT CAST(transaction_isolation_level AS INT) AS l FROM sys.dm_exec_sessions WHERE program_name = ''ti_snap''');
+SELECT count(*) > 0, count(*) FILTER (WHERE l <> 2) FROM mssql_scan('ti_setup', 'SELECT CAST(transaction_isolation_level AS INT) AS l FROM sys.dm_exec_sessions WHERE program_name = ''ti_snap_{MSSQL_TEST_RUN}''');
 ----
 true	0
 
@@ -203,7 +205,7 @@ statement ok
 DETACH ti_setup;
 
 statement ok
-SELECT mssql_exec('ti_master', 'ALTER DATABASE i331t SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i331t');
+SELECT mssql_exec('ti_master', 'ALTER DATABASE i331t_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE i331t_{MSSQL_TEST_RUN}');
 
 statement ok
 DETACH ti_master;
