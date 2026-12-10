@@ -181,7 +181,8 @@ Every run against a server goes through `scripts/ci/test_db.sh run <command>`. `
    the database's own CREATE: `master.dbo.test` is the container's, which no run reads);
 3. points every DSN at it (`MSSQL_TEST_DSN`, `MSSQL_TESTDB_DSN`, the URIs, `MSSQL_TEST_DSN_TLS`,
    `MSSQL_TEST_DB`), each with the lane's TLS options (`MSSQL_TEST_TLS_ADO` / `_URI`: `Encrypt=Strict` on the
-   strict lane, which seeds and drops through them too), and runs the command;
+   strict lane, which seeds and drops through them too), and runs the command, `MSSQL_TEST_HOST` / `_PORT` /
+   `_USER` / `_PASS` exported to it;
 4. drops `TestDB_<run>` and every database and SQL login named `*_<run>` when the command ends, failed or not.
 
 A fixture database, a login, an application name a test selects sessions by, or a global temp table
@@ -196,7 +197,9 @@ killed leaves its databases and logins; `scripts/ci/test_db.sh down <run>` drops
 
 ### Running Specific Tests
 
-Run tests matching a pattern, through the run's own database:
+Run tests matching a pattern, through the run's own database. Run directly, the script reads the server's
+`MSSQL_TEST_HOST` / `_PORT` / `_USER` / `_PASS` from the environment, else from `.env` as the Makefile does (parsed,
+never sourced), else the defaults, and exports them, so a file that `require-env`s one runs rather than skips:
 
 ```bash
 # Run only catalog tests
