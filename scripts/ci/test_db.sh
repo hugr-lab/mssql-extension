@@ -185,7 +185,8 @@ run)
 		die "$db is not seeded (no dbo.TestSimplePK)"
 	fi
 	export MSSQL_TEST_RUN="$run" MSSQL_TEST_DB="$db"
-	export MSSQL_TEST_DSN="$(dsn "$db")"
+	MSSQL_TEST_DSN="$(dsn "$db")"
+	export MSSQL_TEST_DSN
 	export MSSQL_TESTDB_DSN="$MSSQL_TEST_DSN"
 	export MSSQL_TEST_SERVER="$MSSQL_TEST_DSN" MSSQL_TEST_CONNECTION_STRING="$MSSQL_TEST_DSN"
 	export MSSQL_TEST_URI="mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${db}?trustservercertificate=true"
