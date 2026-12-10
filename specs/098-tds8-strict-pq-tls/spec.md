@@ -663,7 +663,10 @@ are answered, each below.
     does, in a small PR of its own (it changes TDS 7.4 connections too). *Built: PR 9* (`TlsImpl::WrapSocket`: the
     option's name when set and not an IP literal, else the caller's; it wins over the Azure AD path's own
     SNI and applies to every hop, as the option does for verification). A wildcard pattern or a bracketed
-    address in the option is not a server name either and is not sent (review of #754).
+    address in the option is not a server name either and is not sent (review of #754). *PR 11:* one rule,
+    `SniHostName`, for whichever name is sent -- the option's or the host dialled -- after comparing with
+    microsoft/mssql-rs's `sni_host_name`: a DNS host name only (no address, no pattern, no trailing dot,
+    ASCII, no NUL), else no SNI. An address that was dialled used to be sent as the SNI.
 11. D8: the Azure AD token requests stay outside `TlsKeyExchange=pq` (built; § D8 says what that leaves
     exposed). Confirm, or apply `pq` there once Microsoft's endpoint has a post-quantum group (review of
     #726)?

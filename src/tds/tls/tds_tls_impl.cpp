@@ -647,29 +647,45 @@ bool TlsImpl::Initialize(const TlsOptions &options) {
 	return true;
 }
 
-// Whether HostNameInCertificate's value can be sent as the SNI: a DNS host name (RFC 6066), which an IP
-// literal is not, and a pattern is not either. `*.database.windows.net` is a value the option takes --
-// OpenSSL matches it against the certificate's SAN as written -- and as an SNI it would name no server:
-// a gateway that finds the target by SNI (Azure SQL behind a private endpoint, under Encrypt=Strict all it
-// has) was sent the name dialled until now and must go on getting it (review of #754). Brackets and colons
-// keep out an address written "[::1]", which a2i_IPADDRESS does not take.
-static bool IsServerName(const std::string &name) {
-	if (name.empty() || name.find_first_of("*[]:") != std::string::npos) {
-		return false;
+// `name` as it can be sent as SNI, or empty when it cannot be: RFC 6066 limits the SNI to DNS host names.
+// One rule for whichever name is about to be sent -- HostNameInCertificate's or the caller's -- where the
+// first form of this checked the option alone and sent the host dialled as it was, an address included
+// (compared with microsoft/mssql-rs's sni_host_name, whose cases these are, but for the pattern):
+//   - no literal address: "10.1.2.3", "::1", "[::1]", "fe80::1%en0" (the colon and the brackets keep out
+//     what a2i_IPADDRESS does not take);
+//   - no pattern: `*.database.windows.net` is a value HostNameInCertificate takes -- OpenSSL matches it
+//     against the certificate's SAN as written -- and names no server; a gateway that finds its target by
+//     SNI must not be sent it (review of #754);
+//   - no trailing dot (it is dropped: "sql.example.com." is sent as "sql.example.com"), nothing but dots;
+//   - ASCII only, and no NUL, at which the C string OpenSSL is handed would end.
+// Without a name no SNI is sent, and the certificate check alone judges who answered.
+static std::string SniHostName(const std::string &name) {
+	std::string host = name;
+	while (!host.empty() && host.back() == '.') {
+		host.pop_back();
 	}
-	return !IsIpLiteral(name);
+	if (host.empty() || host.find_first_of("*[]:") != std::string::npos || host.find('\0') != std::string::npos) {
+		return "";
+	}
+	for (const char c : host) {
+		if (static_cast<unsigned char>(c) >= 0x80) {
+			return "";
+		}
+	}
+	return IsIpLiteral(host) ? "" : host;
 }
 
 // The name sent as SNI (Server Name Indication). HostNameInCertificate when it is set, as go-mssqldb
 // does (spec 098, open question 10): through a tunnel or to an IP literal the host dialled is `localhost`
 // or an address, which a proxy that routes by SNI cannot use, and the name the user gave for the
-// certificate is the server's. Only when it IS a host name (IsServerName): not an IP literal and not a
-// pattern -- then the caller's name is sent as before: the host dialled, or the routed host after a
-// hop, or the Azure AD path's own.
+// certificate is the server's. When the option is not a host name (SniHostName), the caller's name: the
+// host dialled, or the routed host after a hop, or the Azure AD path's own. When that is none either --
+// an address was dialled -- no SNI is sent.
 static bool SendServerName(TlsImplContext &ctx, const std::string &hostname) {
-	const bool name_from_option = IsServerName(ctx.expected_host);
-	const std::string &server_name = name_from_option ? ctx.expected_host : hostname;
+	const std::string from_option = SniHostName(ctx.expected_host);
+	const std::string server_name = from_option.empty() ? SniHostName(hostname) : from_option;
 	if (server_name.empty()) {
+		MSSQL_TLS_DEBUG_LOG(1, "WrapSocket: no SNI (no DNS host name to send)");
 		return true;
 	}
 	if (SSL_set_tlsext_host_name(ctx.ssl, server_name.c_str()) != 1) {
@@ -679,7 +695,7 @@ static bool SendServerName(TlsImplContext &ctx, const std::string &hostname) {
 		return false;
 	}
 	MSSQL_TLS_DEBUG_LOG(1, "WrapSocket: SNI '%s'%s", server_name.c_str(),
-						name_from_option ? " (HostNameInCertificate)" : "");
+						from_option.empty() ? "" : " (HostNameInCertificate)");
 	return true;
 }
 
