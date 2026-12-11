@@ -233,7 +233,8 @@ on the server where DuckDB returns `inf` / `NaN` (SQL Server's float has no
 infinity), and a floating-point `sum` / `avg` / `stddev` / `variance` can
 differ in its last bits (the two add in different orders). Neither is ever
 pushed inside a condition, an `ORDER BY` or a `DISTINCT`, nor sorted by in
-DuckDB above the server's rows.
+DuckDB above the server's rows; a division is not pushed inside an aggregate
+either, also when a subquery computes it.
 
 Not pushed (they run in DuckDB): `SELECT * EXCLUDE / REPLACE / COLUMNS(…)`,
 `GROUP BY ALL` / `ROLLUP` / `CUBE`, `IGNORE NULLS`, `percent_rank` /
