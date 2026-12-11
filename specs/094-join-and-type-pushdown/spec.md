@@ -308,7 +308,7 @@ the two runs that measured them.
 - **A prepared kNN is pushed** (measured in P1a; review of #622, N6 expected otherwise). DuckDB plans a
   prepared statement at EXECUTE with the value bound, so the scan's filter and TOP N arms see a constant:
   `vector_pushdown.test` and `vector_knn.test` pin it, the latter executing one prepared kNN with two q.
-  The 079 writer's `$n` parameters are P1b's question.
+  The 079 writer's `$n` parameters: not pushed whole, the scan path takes them (P1b, as built below).
 - **The guard (measured X1c; owner, 2026-12-10).** The server computes in float32 too, but outside the
   normal range it is not DuckDB: an overflowing euclidean or dot is error 8115 (DuckDB: inf); a cosine whose
   norms overflow or underflow is 1.0 or 0.0 (DuckDB rescales and answers exactly); a zero vector's cosine is
@@ -380,6 +380,32 @@ the two runs that measured them.
   - **Cosine's NULL-plus-hidden-bit result** (restored over the vehicle) cannot be built inside a pushed
     `INSERT … SELECT`, which has no vehicle projection. There the approximate veto keeps the distance off
     the server.
+- **As built (P1b, 2026-12-11).** `mssql_node_writer_vectors.cpp`; the SQL of the guard, the distance and the ORDER BY
+  terms shared with the scan's TOP N (`BuildVectorDistanceSql`, `VectorDistanceOrderTerms`).
+  - The gate: `SQLWriterOptions::vector_distances`, the scan's answer (`mssql_vector_pushdown` and
+    `ReadsVectorBytes`), set by the catalog for a SELECT, read per rewrite.
+  - Where: the statement's own node only (no `cte_parent_` / `outer_`, not under QUALIFY, not in an aggregate's
+    argument or a predicate), as a whole select-list item or an ORDER BY key -- by its expression, a result column's
+    name or position. An operand of anything (`1 - array_cosine_distance(…)`, owner 2026-12-11: whole items only)
+    is vetoed by name in `WriteFunctionValue`. A nested part with a distance as a result column is refused by
+    `value_divergence` (its values would feed DuckDB), so the restore never has to cross a node; one ordered by a
+    distance only (a kNN feeding `IN`) goes as its own statement, its k rows the server's (DQ-2).
+  - The constant: the rewriter leaves `[0.5, …]::FLOAT[n]` as `CAST(array_value(CAST(0.5 AS FLOAT), …) AS FLOAT[n])`;
+    each element is cast to FLOAT as DuckDB casts it (`Literal::ToValue`, then the cast), any other form vetoed (a
+    `DOUBLE[n]`, an expression, a `$n`). q is a `vector(n)` parameter, the guard's ends `float` ones.
+  - A result column: `CASE WHEN <guard> THEN CAST(<distance> AS real) END`, typed FLOAT on both paths; after every
+    result column, per vector argument, `CASE WHEN NOT (<guard>) THEN <its read> END AS [__mssql_vector_<i>]` (a
+    float32 vector streams its bytes under the gate, so a hidden vector is DuckDB's exact value). `VehicleFor`'s
+    projection computes `CASE WHEN <hidden> IS NOT NULL [AND …] THEN <the query's call over them> ELSE <column> END`
+    and leaves the hidden columns out (`WrittenQuery::restored`, `visible_columns`).
+  - An ORDER BY key: `VectorDistanceOrderTerms`, the server's order with or without a LIMIT (owner, 2026-12-11), no
+    TopN and no sort in DuckDB above the vehicle. The ORDER BY rule never takes the key to DuckDB.
+  - The gain: a select list with a distance gains over the scan (`PushesMoreThanScan`), a float a row against the
+    vector.
+  - **The `$n` question:** the writer has no form for a parameter, so a prepared kNN is not pushed whole; the scan
+    path takes it, which sees the value bound (with `mssql_order_pushdown`, its TOP N). Pinned in
+    `vector_writer.test`.
+  - `vector_knn.test` attaches with `remote_pushdown false`: the writer now takes its statements first.
 
 ### D3 (P2): spatial predicates with a constant, a superset DuckDB re-checks
 

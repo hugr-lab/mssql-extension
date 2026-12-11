@@ -52,18 +52,8 @@ bool MatchVectorDistanceCall(const Expression &expr_in, VectorDistanceCall &call
 		return false;
 	}
 	const auto &function = expr->Cast<BoundFunctionExpression>();
-	const auto &name = function.Function().GetName().GetIdentifierName();
 	VectorDistanceCall result;
-	if (name == "array_cosine_distance") {
-		result.metric = VectorMetric::Cosine;
-	} else if (name == "array_distance") {
-		result.metric = VectorMetric::Euclidean;
-	} else if (name == "array_negative_inner_product" || name == "array_negative_dot_product") {
-		result.metric = VectorMetric::Dot;
-	} else if (name == "array_inner_product" || name == "array_dot_product") {
-		result.metric = VectorMetric::Dot;
-		result.negated = true;
-	} else {
+	if (!VectorDistanceByName(function.Function().GetName().GetIdentifierName(), result.metric, result.negated)) {
 		return false;
 	}
 	if (function.GetChildren().size() != 2 || function.GetReturnType().id() != LogicalTypeId::FLOAT) {
@@ -80,6 +70,51 @@ bool MatchVectorDistanceCall(const Expression &expr_in, VectorDistanceCall &call
 	result.dimensions = left_dims;
 	call = result;
 	return true;
+}
+
+bool VectorDistanceByName(const std::string &name, VectorMetric &metric, bool &negated) {
+	negated = false;
+	if (name == "array_cosine_distance") {
+		metric = VectorMetric::Cosine;
+	} else if (name == "array_distance") {
+		metric = VectorMetric::Euclidean;
+	} else if (name == "array_negative_inner_product" || name == "array_negative_dot_product") {
+		metric = VectorMetric::Dot;
+	} else if (name == "array_inner_product" || name == "array_dot_product") {
+		metric = VectorMetric::Dot;
+		negated = true;
+	} else {
+		return false;
+	}
+	return true;
+}
+
+VectorDistanceSql BuildVectorDistanceSql(VectorMetric metric, bool negated, const std::string &left, bool left_column,
+										 const std::string &right, bool right_column, const std::string &lo,
+										 const std::string &hi) {
+	VectorDistanceSql sql;
+	for (const auto &operand : {std::make_pair(&left, left_column), std::make_pair(&right, right_column)}) {
+		if (!operand.second) {
+			continue;
+		}
+		const auto &column = *operand.first;
+		sql.null_tests += (sql.null_tests.empty() ? "" : " OR ") + column + " IS NULL";
+		const auto norm = "VECTOR_NORM(" + column + ", 'norminf')";
+		sql.inside += (sql.inside.empty() ? "" : " AND ") +
+					  (lo.empty() ? norm + " <= " + hi : norm + " BETWEEN " + lo + " AND " + hi);
+	}
+	sql.distance = std::string(negated ? "-" : "") + "VECTOR_DISTANCE('" + VectorMetricName(metric) + "', " + left +
+				   ", " + right + ")";
+	return sql;
+}
+
+std::string VectorDistanceOrderTerms(const VectorDistanceSql &sql, bool descending, bool nulls_first) {
+	const int values_rank = nulls_first ? 1 : 0;
+	const int outside_rank = nulls_first ? 2 : 1;
+	const int null_rank = nulls_first ? 0 : 2;
+	return "CASE WHEN " + sql.null_tests + " THEN " + std::to_string(null_rank) + " WHEN NOT (" + sql.inside +
+		   ") THEN " + std::to_string(outside_rank) + " ELSE " + std::to_string(values_rank) + " END ASC, CASE WHEN " +
+		   sql.inside + " THEN " + sql.distance + " END" + (descending ? " DESC" : " ASC");
 }
 
 const char *VectorMetricName(VectorMetric metric) {

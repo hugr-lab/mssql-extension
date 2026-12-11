@@ -46,8 +46,31 @@ struct VectorDistanceCall {
 //! a DOUBLE[n] distance included (a binder's cast of the column to DOUBLE[n]: its value is not float32's, D2).
 bool MatchVectorDistanceCall(const Expression &expr, VectorDistanceCall &call);
 
+//! The distance a DuckDB function of this name computes (the bound call's and the parsed one's, spec 094 P1b):
+//! false for any other name.
+bool VectorDistanceByName(const std::string &name, VectorMetric &metric, bool &negated);
+
 //! VECTOR_DISTANCE's metric name: 'euclidean', 'dot', 'cosine'.
 const char *VectorMetricName(VectorMetric metric);
+
+//! A distance as the server is given it, shared by the scan's TOP N and the 079 writer (P1b): the guard over its
+//! column operands, their NULL tests, and VECTOR_DISTANCE itself.
+struct VectorDistanceSql {
+	//! `c IS NULL [OR d IS NULL]`.
+	std::string null_tests;
+	//! `VECTOR_NORM(c, 'norminf') BETWEEN lo AND hi [AND ...]` (`<= hi` with no lower end); norminf never fails.
+	std::string inside;
+	//! `VECTOR_DISTANCE('<metric>', a, b)`, negated for the inner product ('dot' is its negation).
+	std::string distance;
+};
+//! From each operand's SQL (a column's, or a constant's parameter) and the guard's ends (`lo` empty: none).
+VectorDistanceSql BuildVectorDistanceSql(VectorMetric metric, bool negated, const std::string &left, bool left_column,
+										 const std::string &right, bool right_column, const std::string &lo,
+										 const std::string &hi);
+//! ORDER BY a distance: the rows by class -- the values, then the rows outside the guard, last in either direction so
+//! they take no place of a value in TOP (k) (owner, 2026-12-10), and NULL where the query puts it -- then the values
+//! in the direction asked. The distance is not computed outside the guard (a CASE).
+std::string VectorDistanceOrderTerms(const VectorDistanceSql &sql, bool descending, bool nulls_first);
 
 //! A constant FLOAT[n]'s largest magnitude and its euclidean norm, from its float32 elements in double.
 struct VectorConstantFacts {

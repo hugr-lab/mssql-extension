@@ -376,6 +376,11 @@ bool NodeWriter::WriteNullIfFunction(const FunctionExpression &fn, Operand &out)
 // A function as a value: an aggregate, a division, nullif, else arithmetic.
 bool NodeWriter::WriteFunctionValue(const FunctionExpression &fn, Operand &out) {
 	const auto &name = fn.FunctionName().GetIdentifierName();
+	if (IsVectorDistance(fn)) {
+		// Spec 094 P1b: an operand computes with the server's last bits (a condition would choose rows by them with no
+		// re-check), and the rows outside the guard could not be restored inside an expression.
+		return Veto("a vector distance in an expression or a condition: only a result column or an ORDER BY key goes");
+	}
 	AggregateKind aggregate;
 	if (AggregateFor(name, aggregate)) {
 		return WriteAggregateCall(fn, aggregate, out);

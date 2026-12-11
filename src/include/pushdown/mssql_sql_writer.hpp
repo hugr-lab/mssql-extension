@@ -24,6 +24,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,7 @@ namespace duckdb {
 
 class BaseTableRef;
 class ClientContext;
+class ParsedExpression;
 class QueryNode;
 struct MSSQLColumnInfo;
 
@@ -127,6 +129,18 @@ struct WrittenQuery {
 		OrderByNullType null_order;
 	};
 	std::vector<SortKey> sorted_in_duckdb;
+	//! Spec 094 P1b: a vector distance as a result column is the server's value inside the guard and NULL outside it;
+	//! for those rows DuckDB computes its own, over hidden result columns holding their vectors (after every result
+	//! column: `column_names` from `visible_columns` on), by `value` -- the query's own call, its column arguments
+	//! renamed to the hidden columns. MSSQLCatalog::VehicleFor projects them away.
+	struct RestoredColumn {
+		idx_t position;	 // 0-based, among the result columns
+		std::vector<std::string> hidden;
+		std::shared_ptr<ParsedExpression> value;
+	};
+	std::vector<RestoredColumn> restored;
+	//! The result columns DuckDB sees, the hidden ones after them; INVALID: every column is one.
+	idx_t visible_columns = DConstants::INVALID_INDEX;
 
 	//! "@p1 int, @p2 varchar(50)" -- empty without parameters.
 	std::string Declarations() const;
@@ -174,6 +188,10 @@ struct SQLWriterOptions {
 	//! The platform has OFFSET / FETCH: not Synapse's dedicated pools. Without it an OFFSET is not pushed, nor an
 	//! ORDER BY with no LIMIT in a nested node, which T-SQL takes only as `… OFFSET 0 ROWS` (1033).
 	bool offset_fetch = true;
+	//! Spec 094 P1b: a vector distance may go to the server, as a result column or an ORDER BY key of a SELECT --
+	//! mssql_vector_pushdown on, and the catalog reading a float32 vector as its bytes (MSSQLCatalog::ReadsVectorBytes,
+	//! the scan's one answer too: set by the catalog).
+	bool vector_distances = false;
 	//! The session's default_order / default_null_order, resolved.
 	OrderType default_order = OrderType::ASCENDING;
 	OrderByNullType default_null_order_asc = OrderByNullType::NULLS_LAST;

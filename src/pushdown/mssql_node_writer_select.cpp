@@ -244,6 +244,11 @@ bool NodeWriter::WriteSelectItem(const ParsedExpression &item, std::string &list
 	case ExpressionClass::CONSTANT:
 		return WriteConstantItem(item, list);
 	case ExpressionClass::FUNCTION:
+		// Spec 094 P1b: a vector distance is a result column of its own, never an operand (WriteFunctionValue).
+		if (IsVectorDistance(item)) {
+			return WriteDistanceItem(item.Cast<FunctionExpression>(), list);
+		}
+		return WriteComputedItem(item, alias, list);
 	case ExpressionClass::CASE:
 	case ExpressionClass::CAST:
 	case ExpressionClass::OPERATOR:
@@ -260,6 +265,20 @@ bool NodeWriter::WriteSelectList(const SelectNode &node) {
 	for (auto &item : node.select_list) {
 		if (!WriteSelectItem(*item, list)) {
 			return false;
+		}
+	}
+	// Spec 094 P1b: the vectors of the rows a distance left to DuckDB, after every result column
+	// (WrittenQuery::restored), each a name no result column has.
+	if (!hidden_vectors_.empty()) {
+		out_.visible_columns = outputs_.size();
+		for (auto &hidden : hidden_vectors_) {
+			if (!CheckNewResultName(hidden.name)) {
+				return false;
+			}
+			list += ", " + hidden.sql;
+			out_.column_types.push_back(hidden.type);
+			out_.cast_types.push_back(LogicalType::INVALID);
+			out_.column_names.push_back(hidden.name);
 		}
 	}
 	out_.statement += list;

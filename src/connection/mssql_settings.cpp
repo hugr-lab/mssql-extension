@@ -342,7 +342,8 @@ void RegisterMSSQLSettings(DBConfig &config) {
 	// mssql_vector_pushdown (spec 094 P1): a vector distance (array_distance, array_cosine_distance, the inner
 	// products) of a float32 vector(n) column goes to SQL Server 2025 as VECTOR_DISTANCE -- a condition as a
 	// superset DuckDB applies again (D0), with the guard of rows the server does not compute as DuckDB (X1c).
-	// Read per statement, when the scan's filters are pushed. Off: DuckDB computes every distance itself.
+	// Read per statement, when the scan's filters are pushed, and per rewrite by the remote-pushdown writer (P1b: a
+	// result column or an ORDER BY key of a statement pushed whole). Off: DuckDB computes every distance itself.
 	config.AddExtensionOption("mssql_vector_pushdown",
 							  "Push vector distances (array_distance, array_cosine_distance, inner products) of a "
 							  "float32 vector(n) column to SQL Server as VECTOR_DISTANCE",

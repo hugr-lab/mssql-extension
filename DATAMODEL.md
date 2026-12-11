@@ -1145,6 +1145,16 @@ Invariants:
   the wire's differs -- an integer `sum`, `decimal(38,0)` there and HUGEINT
   here; a decimal product -- the value is cast back in a projection
   `RemoteExecute` puts over the vehicle.
+- **A vector distance is restored over the vehicle** (spec 094 P1b). A
+  distance result column is the server's value inside the guard and NULL
+  outside it, where the server's float32 arithmetic is not DuckDB's; for those
+  rows hidden result columns after the visible ones carry their vectors
+  (`WrittenQuery::restored`, `visible_columns`), and the same projection
+  computes DuckDB's value from them by the query's own call and leaves them
+  out. Only at the statement's own node: a part whose results feed DuckDB is
+  never pushed with a distance as a result column (`value_divergence`); one
+  ordered by a distance only (a kNN feeding `IN`) goes as its own statement,
+  its k rows the server's (DQ-2).
 - **Joins name their own relations** (PR D). The writer resolves every table
   of the join tree (`MSSQLCatalog::WritePushdown`, before it runs), keeps one
   flat column list, and aliases each relation `[r1]`, `[r2]`, ... with every

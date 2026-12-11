@@ -4,6 +4,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "pushdown/mssql_order_term.hpp"
+#include "pushdown/mssql_vector_distance.hpp"
 #include "query/mssql_identifier.hpp"
 
 namespace duckdb {
@@ -119,6 +120,11 @@ bool NodeWriter::ResolveOrderKey(const ParsedExpression &key, idx_t &index, Oper
 		if (!output && (!ResolveColumn(ref, index) || !CheckGrouped(index))) {
 			return false;
 		}
+	} else if (IsVectorDistance(key)) {
+		// Spec 094 P1b: a kNN's key, not a result column (`ORDER BY array_distance(v, q) LIMIT k`).
+		if (!WriteVectorDistance(key.Cast<FunctionExpression>(), computed)) {
+			return false;
+		}
 	} else {
 		// An expression: an aggregate, the top-N shape (`ORDER BY count(*)
 		// DESC LIMIT 10`), rendered as a value.
@@ -156,6 +162,13 @@ bool NodeWriter::WriteOrderTerm(const OrderByNode &node, idx_t index, const Oper
 	OrderByNullType null_order;
 	OrderDirection(node, type, null_order);
 	if (index == DConstants::INVALID_INDEX) {
+		if (computed.distance) {
+			// Spec 094 P1b (DQ-1, DQ-2): the server's order of its own values -- no TopN above a statement pushed
+			// whole -- the rows outside the guard after every value, NULL where the query says.
+			term = VectorDistanceOrderTerms(*computed.distance, type == OrderType::DESCENDING,
+											null_order == OrderByNullType::NULLS_FIRST);
+			return true;
+		}
 		if (!computed.orderable) {
 			return Veto(computed.approximate ? "ORDER BY a floating-point aggregate" : "ORDER BY a computed column");
 		}
