@@ -108,13 +108,15 @@ VectorDistanceSql BuildVectorDistanceSql(VectorMetric metric, bool negated, cons
 	return sql;
 }
 
-std::string VectorDistanceOrderTerms(const VectorDistanceSql &sql, bool descending, bool nulls_first) {
+std::string VectorDistanceOrderTerms(const VectorDistanceSql &sql, bool descending, bool nulls_first,
+									 const std::string &value) {
 	const int values_rank = nulls_first ? 1 : 0;
 	const int outside_rank = nulls_first ? 2 : 1;
 	const int null_rank = nulls_first ? 0 : 2;
 	return "CASE WHEN " + sql.null_tests + " THEN " + std::to_string(null_rank) + " WHEN NOT (" + sql.inside +
-		   ") THEN " + std::to_string(outside_rank) + " ELSE " + std::to_string(values_rank) + " END ASC, CASE WHEN " +
-		   sql.inside + " THEN " + sql.distance + " END" + (descending ? " DESC" : " ASC");
+		   ") THEN " + std::to_string(outside_rank) + " ELSE " + std::to_string(values_rank) + " END ASC, " +
+		   (value.empty() ? "CASE WHEN " + sql.inside + " THEN " + sql.distance + " END" : value) +
+		   (descending ? " DESC" : " ASC");
 }
 
 const char *VectorMetricName(VectorMetric metric) {

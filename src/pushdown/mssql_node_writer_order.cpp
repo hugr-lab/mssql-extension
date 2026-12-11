@@ -164,9 +164,16 @@ bool NodeWriter::WriteOrderTerm(const OrderByNode &node, idx_t index, const Oper
 	if (index == DConstants::INVALID_INDEX) {
 		if (computed.distance) {
 			// Spec 094 P1b (DQ-1, DQ-2): the server's order of its own values -- no TopN above a statement pushed
-			// whole -- the rows outside the guard after every value, NULL where the query says.
+			// whole -- the rows outside the guard after every value, NULL where the query says. A result column's
+			// distance is ordered by its name: the server computes it once (X8), and orders by the value it returns.
+			std::string value;
+			for (auto &output : outputs_) {
+				if (output.value.distance == computed.distance) {
+					value = QuoteIdentifier(output.name);
+				}
+			}
 			term = VectorDistanceOrderTerms(*computed.distance, type == OrderType::DESCENDING,
-											null_order == OrderByNullType::NULLS_FIRST);
+											null_order == OrderByNullType::NULLS_FIRST, value);
 			return true;
 		}
 		if (!computed.orderable) {

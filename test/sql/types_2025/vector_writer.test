@@ -107,6 +107,12 @@ SELECT vw_sent('%CAST(VECTOR_DISTANCE(''cosine''%ORDER BY CASE WHEN [v] IS NULL 
 ----
 1
 
+# The result column's distance is ordered by its name: the server computes it once (X8).
+query I
+SELECT vw_sent('%ORDER BY CASE WHEN [v] IS NULL THEN 2%END ASC, [d] ASC');
+----
+1
+
 statement ok
 CREATE OR REPLACE TEMP TABLE vw_order AS SELECT rowid + 1 AS pos, id, d FROM vw_order;
 

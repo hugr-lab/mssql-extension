@@ -1,0 +1,16 @@
+-- Spec 094 X8: the table of real embeddings and the held-out queries.
+-- @DSN@ the server, @DATA@ the dataset's parquet files, @WORK@ where queries.parquet is written.
+-- The dataset's vectors are float64 lists; FLOAT[1536] is their float32 value, which vector(1536) stores exactly.
+.mode list
+SET memory_limit = '16GB';
+ATTACH '@DSN@' AS x8 (TYPE mssql);
+SELECT mssql_exec('x8', 'DROP TABLE IF EXISTS dbo.x8_emb; CREATE TABLE dbo.x8_emb (id int NOT NULL PRIMARY KEY, v vector(1536) NOT NULL)');
+SELECT mssql_invalidate_cache('x8');
+CREATE TEMP TABLE x8_src AS
+SELECT row_number() OVER () AS rn, "text-embedding-3-large-1536-embedding"::FLOAT[1536] AS v
+FROM read_parquet('@DATA@/*.parquet');
+-- Every 1000th row is a query, never in the table.
+INSERT INTO x8.dbo.x8_emb SELECT rn, v FROM x8_src WHERE rn % 1000 <> 0;
+COPY (SELECT rn AS qid, v FROM x8_src WHERE rn % 1000 = 0 ORDER BY rn) TO '@WORK@/queries.parquet' (FORMAT parquet);
+COPY (SELECT rn AS id, v FROM x8_src WHERE rn % 1000 <> 0) TO '@WORK@/rows.parquet' (FORMAT parquet);
+SELECT count(*) AS loaded FROM x8.dbo.x8_emb;

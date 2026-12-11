@@ -69,8 +69,10 @@ VectorDistanceSql BuildVectorDistanceSql(VectorMetric metric, bool negated, cons
 										 const std::string &hi);
 //! ORDER BY a distance: the rows by class -- the values, then the rows outside the guard, last in either direction so
 //! they take no place of a value in TOP (k) (owner, 2026-12-10), and NULL where the query puts it -- then the values
-//! in the direction asked. The distance is not computed outside the guard (a CASE).
-std::string VectorDistanceOrderTerms(const VectorDistanceSql &sql, bool descending, bool nulls_first);
+//! in the direction asked. The distance is not computed outside the guard (a CASE). `value`, when given, is the second
+//! key instead: a result column's name, so the server computes the distance once (X8: a fifth of its CPU).
+std::string VectorDistanceOrderTerms(const VectorDistanceSql &sql, bool descending, bool nulls_first,
+									 const std::string &value = std::string());
 
 //! A constant FLOAT[n]'s largest magnitude and its euclidean norm, from its float32 elements in double.
 struct VectorConstantFacts {
