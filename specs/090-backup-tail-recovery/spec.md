@@ -548,7 +548,7 @@ log backups (R§8 phase 4 stays out).
     rowgroups its tail changes until the ROW / PAGE redo. generate.sh skips the fixture there, and compare_rows.sh
     adds it from 2019 (`RECOVERY_2019`).
   - **Left:** the delete bitmap on top of the PAGE redo, and 2017 with it.
-  - *The split* (owner, 2026-12-10): the columnstore part is the 097 session's (#767: a CCI's delta stores, the
+  - *The split* (owner, 2026-12-10): the columnstore part is the 097 session's (#767, merged: a CCI's delta stores, the
     tuple mover's segments, and one coverage rule, `KeepsFromRecovery`: a unit guarded for its records alone that the
     tail holds no record of is exact as copied). ROW / PAGE and undo by key are this spec's other PRs. ADR / RCSI stay
     after the release.
@@ -579,7 +579,8 @@ log backups (R§8 phase 4 stays out).
     encoder (086's `CdRow` gives a value's ROW form only inside its read today). The rules per record are
     § Rules' *Compressed rowsets*.
   - *Order* (owner, 2026-12-10, after the review of #771):
-    - **4a**: undo by key for every key shape, on uncompressed rowsets first (#773, E27).
+    - **4a**, merged (#773; [E27](../085-backup-reader-core/research/experiments/E27-clustered-keys.md)): undo by key
+      for every key shape, on uncompressed rowsets first.
       - The key is read by the record's layout: variable-length columns, a uniquifier, NULLs, bits, descending
         columns.
       - A row is found by its stored key.
@@ -595,7 +596,7 @@ log backups (R§8 phase 4 stays out).
       - no writer, no encoder.
 
       Its fixture has a transaction open on ROW tables at a full's end: an update, a delete, an insert, a split's
-      moved row, a forwarded row. It lifts the `guarded_by_records` mark #767 (open) puts on ROW units.
+      moved row, a forwarded row. It lifts the `guarded_by_records` mark #767 puts on ROW units.
     - **4c, PAGE**: the CI in the page's state; `LOP_COMPRESSION_INFO`; the `0x10` decode; the CD record writer and
       the PAGE encoder; the render; a PAGE heap whose pages hold a CI.
       - The writer and the encoder are taken first, on a criterion of their own before redo leans on them: every
