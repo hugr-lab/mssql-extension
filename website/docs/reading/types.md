@@ -204,7 +204,9 @@ server's float32 arithmetic to match DuckDB's (for a cosine at 1536 dimensions, 
 1e-9 to 2.7e7; for the other distances, above about 1e16), and a zero vector, are always passed to DuckDB to
 decide, without the server computing their distance. `=` and `<>` on a distance, a `vector(n, float16)` column,
 and a distance computed over `DOUBLE[n]` run in DuckDB. `SET mssql_vector_pushdown = false` makes DuckDB compute
-every distance.
+every distance. So does a catalog attached with `mssql_vector_support` off, or on a server that does not grant the
+feature: it reads a float32 vector as text, some elements one unit in the last place from the stored value, and the
+bound covers two computations over the same values only. The same holds for the nearest neighbours below.
 
 **Nearest neighbours.** With `SET mssql_order_pushdown = true`, `ORDER BY` a distance `LIMIT k` asks the server
 for the k nearest rows (`TOP (k)` by `VECTOR_DISTANCE`), and DuckDB orders those k by its own distances. Which

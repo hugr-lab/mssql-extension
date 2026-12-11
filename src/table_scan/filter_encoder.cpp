@@ -1360,7 +1360,7 @@ bool FilterEncoder::EncodeDistanceComparison(const Expression &distance_side, Ex
 		return true;
 	};
 	if (!ctx.vector_pushdown) {
-		return refuse("mssql_vector_pushdown is off");
+		return refuse("mssql_vector_pushdown is off, or the catalog reads a vector as text");
 	}
 	// Only the ordered comparisons have a superset form: `=` / `<>` against DuckDB's NaN (a zero vector's
 	// cosine) and the server's 1.0 have none (D2).

@@ -17,9 +17,18 @@
 #include "duckdb.hpp"
 
 namespace duckdb {
+
+struct MSSQLCatalogScanBindData;
+
 namespace mssql {
 
 enum class VectorMetric : uint8_t { Euclidean, Dot, Cosine };
+
+//! Whether a distance over this catalog scan's vectors may go to the server at all -- the scan's filters' and
+//! its kNN's one answer: mssql_vector_pushdown on, and the scan's catalog reading a float32 vector as the bytes
+//! it is stored in (MSSQLCatalog::ReadsVectorBytes). The bounds below hold for two computations over the same
+//! float32 values; a session reading the vector as text computes over values one ulp off (review of #770).
+bool VectorDistancePushdown(ClientContext &context, const MSSQLCatalogScanBindData &bind_data);
 
 //! A DuckDB distance between two FLOAT[n] values: array_distance, array_negative_inner_product (or its alias),
 //! array_inner_product (or array_dot_product: VECTOR_DISTANCE('dot') negated), array_cosine_distance.

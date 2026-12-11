@@ -2,8 +2,12 @@
 
 #include <cmath>
 
+#include "catalog/mssql_catalog.hpp"
+#include "connection/mssql_settings.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "mssql_functions.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -24,6 +28,15 @@ bool IsFloatArray(const LogicalType &type, idx_t &dimensions) {
 }
 
 }  // namespace
+
+bool VectorDistancePushdown(ClientContext &context, const MSSQLCatalogScanBindData &bind_data) {
+	if (!LoadVectorPushdown(context) || !bind_data.table_entry) {
+		return false;
+	}
+	// const_cast: Catalog::GetCatalogType is not const; nothing here changes the catalog (as the scan's cardinality).
+	auto &catalog = const_cast<TableCatalogEntry &>(*bind_data.table_entry).ParentCatalog();
+	return catalog.GetCatalogType() == "mssql" && catalog.Cast<MSSQLCatalog>().ReadsVectorBytes();
+}
 
 bool MatchVectorDistanceCall(const Expression &expr_in, VectorDistanceCall &call) {
 	const Expression *expr = &expr_in;

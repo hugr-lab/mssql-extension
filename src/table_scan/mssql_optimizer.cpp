@@ -824,7 +824,7 @@ static bool DistanceOrderTerms(ClientContext &context, const BoundOrderByNode &o
 							   string &out_terms) {
 	const auto *expr = ThroughProjection(*order.expression, projection);
 	mssql::VectorDistanceCall call;
-	if (!expr || !mssql::MatchVectorDistanceCall(*expr, call) || !LoadVectorPushdown(context)) {
+	if (!expr || !mssql::MatchVectorDistanceCall(*expr, call) || !mssql::VectorDistancePushdown(context, bind_data)) {
 		return false;
 	}
 	const bool parameterize = LoadScanParameterizeFilters(context);

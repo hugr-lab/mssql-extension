@@ -282,6 +282,16 @@ the two runs that measured them.
   - as a condition, in the catalog scan only (below).
   
   `array_inner_product` is pushed as `-VECTOR_DISTANCE('dot', …)`.
+- **Only where DuckDB reads the stored floats (review of #770).** A session without VECTORSUPPORT reads a
+  float32 vector as JSON text of 8 significant digits, about 1.5 % of its elements one ulp from the stored
+  value (spec 093 V2), and the bounds below cover two computations over the same float32 values only. So no
+  distance is pushed, condition or kNN, on a catalog whose logins were not all granted the feature, or before
+  any login (`MSSQLCatalog::ReadsVectorBytes`, seen by the factory every login goes through;
+  `VectorDistancePushdown`, the scan's and the TOP N path's one predicate). P1b's writer must ask it too.
+  The answer is read when the plan is made and the scan's connection is taken at init: a login in between
+  that is not granted the feature (one catalog's logins differ only if the address leads to another server
+  build, an availability-group failover, say) would still run a plan that pushed. Accepted, not checked again
+  at init: a server with `vector(n)` columns is 2025, which grants it.
 - **How q travels (measured X1c, built in P1a).**
   - Not as varbinary: SQL Server converts neither way between `varbinary` and `vector` (529), from a
     literal, a variable or an `sp_executesql` parameter alike.

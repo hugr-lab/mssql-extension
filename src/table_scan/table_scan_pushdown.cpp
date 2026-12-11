@@ -13,6 +13,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "mssql_functions.hpp"	// MSSQLCatalogScanBindData
+#include "pushdown/mssql_vector_distance.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
 
@@ -56,8 +57,9 @@ static ExpressionEncodeContext BuildEncodeContext(ClientContext &context, const 
 	// 8134 on the server, so the vocabulary refuses `%` -- the answer the
 	// remote-pushdown writer already gave (roborev 1819 finding 3).
 	ctx.division_by_zero_errors = LoadErrorOnDivisionByZero(context);
-	// Spec 094 P1: a vector distance is pushed only under mssql_vector_pushdown.
-	ctx.vector_pushdown = LoadVectorPushdown(context);
+	// Spec 094 P1: a vector distance is pushed only under mssql_vector_pushdown, and only where the catalog
+	// reads a float32 vector as its bytes (review of #770).
+	ctx.vector_pushdown = VectorDistancePushdown(context, bind_data);
 	return ctx;
 }
 

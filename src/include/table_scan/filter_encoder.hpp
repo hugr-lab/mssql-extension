@@ -153,8 +153,8 @@ struct ExpressionEncodeContext {
 	//! superset result (ExpressionEncodeResult::superset) as such: ComplexFilterPushdown alone. Not inherited by
 	//! child(): only an AND or an OR hands it to its children, so any other parent refuses a superset.
 	bool allow_superset = false;
-	//! Spec 094 P1: mssql_vector_pushdown, read by the caller; a vector distance is not pushed without it.
-	//! Inherited by children.
+	//! Spec 094 P1: VectorDistancePushdown, read by the caller (mssql_vector_pushdown, and the catalog reading a
+	//! float32 vector as its bytes); a vector distance is not pushed without it. Inherited by children.
 	bool vector_pushdown = false;
 
 	ExpressionEncodeContext(const std::vector<column_t> &col_ids, const std::vector<std::string> &col_names,
