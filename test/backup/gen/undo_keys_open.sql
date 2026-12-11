@@ -1,7 +1,7 @@
 -- Spec 090 PR 4a: the undo_keys fixture's transaction (undo_keys.sql), run in the background by generate.sh. On every
 -- table: a non-key column updated (a modify, its key element in the log), rows deleted (ghosted), rows inserted (the
 -- keys of i above 1000), and on five a key updated (a delete and an insert); a row deleted and inserted again with the
--- same key on k_varchar and k_char, and in another case on k_ci_variant; 60 rows inserted between
+-- same key on k_varchar and k_char; 60 rows inserted between
 -- k_nvarchar_split's keys, which splits its full pages. Then it waits -- open -- until undo_keys_backup.sql has set
 -- dbo.control.backups_done, and rolls back.
 SET NOCOUNT ON;
@@ -28,8 +28,6 @@ INSERT INTO dbo.k_char SELECT CONCAT('c', i), i FROM #n;
 UPDATE dbo.k_char SET k = CONCAT('m', v) WHERE v % 100 = 21;
 DELETE FROM dbo.k_char WHERE k = 'c40';
 INSERT INTO dbo.k_char VALUES ('c40', 4040);
-DELETE FROM dbo.k_ci_variant WHERE k = 'ci-40';
-INSERT INTO dbo.k_ci_variant VALUES ('CI-40', 4040);
 UPDATE dbo.k_varbinary SET v = v + 100000 WHERE v % 50 IN (5, 7);
 DELETE FROM dbo.k_varbinary WHERE v % 50 IN (13, 15);
 INSERT INTO dbo.k_varbinary SELECT CASE WHEN i % 5 = 0 THEN CONVERT(varbinary(16), CONCAT('vb', i)) + 0x00 ELSE CONVERT(varbinary(16), CONCAT('vb', i)) END, i FROM #n;

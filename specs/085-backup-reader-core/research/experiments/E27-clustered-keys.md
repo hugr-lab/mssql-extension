@@ -134,9 +134,10 @@ when the row takes the slot of a ghost of its key, 0 when it goes in before a gh
 
 The same on SQL Server 2019 (15.0.4500.2), 2022 and 2025 (17.0.5035.5). The server's page then holds `'B'` where the
 ghost was: no ghost beside it. Redo going by the key's bytes put `'B'` in beside the ghost, and every later record of the
-page a slot off. So redo follows the mark. Undo of a marked insert makes the row a ghost again, as the server's
-compensation does. A delete undone after it then finds its ghost, by the same bytes. A ghost of a case variant is not
-found, and that table is named unrecoverable.
+page a slot off. So redo follows the mark. Undo of a clustered insert makes the row a ghost, as the server's
+compensation does, whether the insert was marked or not (review of #773: 2017's mark is not measured). A delete undone
+after it then finds its ghost, by the same bytes. A ghost of a case variant is not found, and that table is named
+unrecoverable (a unit test's case).
 
 ## What spec 090 PR 4a builds on it
 
@@ -149,15 +150,17 @@ found, and that table is named unrecoverable.
   - a NULL first;
   - descending reversed;
   - a string's two different values refused by name.
-- Redo of a clustered `INSERT_ROWS` follows the mark at @58. Undo of a marked insert leaves a ghost.
-- The fixture `undo_keys` (test/backup/gen/undo_keys.sql, generated on 2022) has 22 tables of every form above. One
+- Redo of a clustered `INSERT_ROWS` follows the mark at @58. Undo of a clustered insert leaves a ghost.
+- The fixture `undo_keys` (test/backup/gen/undo_keys.sql, committed as 2025's, made by test/data/backup/generate.sh)
+  has 22 tables of every form above. One
   transaction is open across a full on all of them, with a split under way. On `k_varchar` and `k_char` it also
   deletes a row and inserts it again with its key.
   - **Before PR 4a**, ten of the 22 tables were read as copied: the variable-length, uniquifier, nullable, descending
     nullable, bit and mixed keys.
   - **After it**, all 22 are recovered.
   - **Checks.** All 22 equal the base backup row for row, in every local backup lane (default, by page, strict
-    layout, read-ahead). On 2022 they equal the full's RESTORE (`compare_rows.sh` RECOVERY). The set is run by
-    default, so the oracle lane is to take it on 2017–2025; it has not run it yet.
-- A 23rd table, `k_ci_variant`, has a row deleted and inserted again in another case. It is unrecoverable by name,
-  pinned in `RECOVERY_UNRECOVERABLE`.
+    layout, read-ahead). On 2022 and 2025 they equal the full's RESTORE (`compare_rows.sh` RECOVERY). The set is run
+    by default, so the oracle lane is to take it on 2017–2025; it has not run it yet.
+- A row deleted and inserted again in another case (a case variant) is a unit test's case, not the fixture's. With
+  the mark it is named unrecoverable; without one (a version that logs none) its re-insert would go in beside the
+  ghost, so the lane's outcome would hang on the version (review of #773).

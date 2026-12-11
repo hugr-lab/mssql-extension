@@ -1790,14 +1790,12 @@ private:
 				if (!Find(h.unit, u, hint, key, false, p, slot)) {
 					throw FormatError("the inserted row is on no page of its unit");
 				}
+				// A ghost, as the server's compensation (a DELETE_ROWS marking it) leaves it: a delete of its key
+				// undone after it then finds its ghost there -- a string key's too, which is never re-inserted by order
+				// -- whether or not the insert carried the ghost-slot mark (review of #773: a version that logs no
+				// mark, 2017's unmeasured, would have lost the ghost). A ghost is no row: the rows read are the same.
 				const uint64_t was = p->MemoryBytes();
-				if (rows == 1 && ReusesGhost(h.View())) {
-					// It took a ghost's slot: a ghost again, as the server's compensation leaves it, so the delete
-					// undone after it finds its ghost there -- a string key's too, which is not re-inserted by order.
-					p->slots[slot] = Ghosted(p->slots[slot]);
-				} else {
-					p->slots.erase(p->slots.begin() + static_cast<std::ptrdiff_t>(slot));
-				}
+				p->slots[slot] = Ghosted(p->slots[slot]);
 				Grew(*p, was);
 			}
 			break;
@@ -2573,6 +2571,14 @@ RecoveredPage RecoveredPage::Formatted(const PagePointer &id, uint64_t unit, uin
 }
 
 bool RecoveredPage::Render(std::vector<uint8_t> &out) const {
+	// A page that does not fit with its ghosts is rendered without them: each a freed slot (offset 0), which every
+	// reader passes over. A ghost is no row, and nothing reads a slot number after recovery (a clustered row's
+	// _mssql_rid is its key). Undo leaves an undone insert as a ghost (review of #773), so a row an older undo grew
+	// back may need the room the server's own ghost cleanup would have given.
+	return RenderSlots(out, false) || RenderSlots(out, true);
+}
+
+bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) const {
 	const size_t n = slots.size();
 	if (PAGE_HEADER_SIZE + 2 * n > PAGE_SIZE) {
 		return false;  // more slots than a page's slot array holds, empty ones too (fuzz_backup_recovery)
@@ -2584,7 +2590,7 @@ bool RecoveredPage::Render(std::vector<uint8_t> &out) const {
 	for (size_t i = 0; i < n; i++) {
 		const std::string &rec = slots[i];
 		uint16_t offset = 0;
-		if (!rec.empty()) {
+		if (!rec.empty() && !(without_ghosts && IsGhost(rec))) {
 			if (at + rec.size() + 2 * n > PAGE_SIZE) {
 				return false;
 			}

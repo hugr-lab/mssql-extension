@@ -1231,14 +1231,16 @@ static void RecoveryChecks() {
 		const RecoveredState g = RecoverBuilt(expunged, gone, clustered_plan);
 		Check(g.unrecoverable.empty() && PageInts(g) == "1,3,5",
 			  "a deleted row whose ghost is gone re-inserted in key order: " + PageInts(g));
-		// A clustered insert undone: found by its key and removed.
+		// A clustered insert undone: found by its key and made a ghost, as the server's compensation leaves it.
 		std::map<uint64_t, Page> two = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
 		BuiltTail insert;
 		insert.Mark(2, log_op::BEGIN_XACT, 42);
 		insert.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(2)), Bytes(), Four(0)}), 42);
 		const RecoveredState in = RecoverBuilt(insert, two, clustered_plan);
-		Check(in.unrecoverable.empty() && PageInts(in) == "1,3" && in.undone == 1,
-			  "an open clustered insert redone, then undone by its key: " + PageInts(in));
+		Check(in.unrecoverable.empty() && PageInts(in) == "1,2g,3" && in.undone == 1,
+			  "an open clustered insert redone, then undone by its key into a ghost, as the server's compensation "
+			  "leaves it: " +
+				  PageInts(in));
 
 		// NoteDefining: a MODIFY_ROW within the catalog row's ignored bytes (a counter) changes nothing; one whose key
 		// cannot be read names every table.
@@ -1505,8 +1507,8 @@ static void RecoveryChecks() {
 		null_open.Mark(2, log_op::BEGIN_XACT, 68);
 		null_open.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 68);
 		const RecoveredState no = RecoverBuilt(null_open, ghost_zero, nullable);
-		Check(no.unrecoverable.empty() && PageInts(no) == "0g,1",
-			  "an open insert of a NULL key undone by its key, beside a ghost of key 0: " + PageInts(no));
+		Check(no.unrecoverable.empty() && PageInts(no) == "0g,0g,1",
+			  "an open insert of a NULL key undone by its key (its ghost), beside a ghost of key 0: " + PageInts(no));
 
 		// A compensation re-inserting a row over its own ghost on a clustered unit whose key undo cannot read (a
 		// uniquifier): the ghost replaced, not shifted -- else every later record of the page lands a slot off.
@@ -2019,9 +2021,9 @@ static void KeyChecks() {
 		open.Add(5, Row(log_op::INSERT_ROWS, CLUSTERED, 2, {AsBytes(VarRow("bb", 9)), Bytes(), Four(0)}), 80);
 		const RecoveredState s = RecoverBuilt(open, copies, plan);
 		const auto &slots = s.pages.count(page) ? s.pages.at(page).slots : std::vector<std::string>();
-		Check(s.unrecoverable.empty() && slots.size() == 3 && slots[0] == VarRow("a", 1) &&
-				  slots[1] == VarRow("b", 2) && slots[2] == VarRow("c", 3),
-			  "an open modify, delete and insert on a varchar key undone by it: " + PageInts(s));
+		Check(s.unrecoverable.empty() && slots.size() == 4 && slots[0] == VarRow("a", 1) &&
+				  slots[1] == VarRow("b", 2) && slots[2] == GhostVarRow("bb", 9) && slots[3] == VarRow("c", 3),
+			  "an open modify, delete and insert on a varchar key undone by it (the insert a ghost): " + PageInts(s));
 
 		// Rows of one key told apart by their uniquifier (an empty variable column of 0, a stored 1): a modify of the
 		// second undone on it, not on the first.
@@ -2111,6 +2113,35 @@ static void KeyChecks() {
 		const RecoveredState v = RecoverBuilt(variant, copies, plan);
 		Check(v.unrecoverable.count(UNIT) == 1 && v.unrecoverable.at(UNIT).find("collation") != std::string::npos,
 			  "an open delete and a re-insert equal only under the collation: unrecoverable by name");
+		// The same re-insert unmarked (a version that logs no mark, review of #773): redo puts it into its ghost's slot
+		// by the key's bytes, and its undo leaves that ghost for the delete's undo -- a string key, recovered.
+		BuiltTail plain;
+		plain.Mark(2, log_op::BEGIN_XACT, 92);
+		plain.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 92);
+		plain.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("b", 22)), Bytes(), Four(0)}), 92);
+		const RecoveredState un = RecoverBuilt(plain, copies, plan);
+		const auto &uns = un.pages.count(page) ? un.pages.at(page).slots : std::vector<std::string>();
+		Check(un.unrecoverable.empty() && uns.size() == 3 && uns[0] == VarRow("a", 1) && uns[1] == VarRow("b", 2) &&
+				  uns[2] == VarRow("c", 3),
+			  "an open delete and an unmarked re-insert of a string key undone through its ghost: " + PageInts(un));
+
+		// A page that does not fit with its ghosts (undone inserts kept as ghosts, a row undo grew back) is rendered
+		// without them, each a freed slot: the same rows.
+		RecoveredPage crowded = DataPage({});
+		for (int i = 0; i < 10; i++) {
+			std::string rec(1000, static_cast<char>('a' + i));
+			rec[0] = static_cast<char>(i % 2 ? 0x10 | (RECORD_GHOST_DATA << 1) : 0x10);
+			crowded.slots.push_back(rec);
+		}
+		std::vector<uint8_t> rendered;
+		bool freed = crowded.Render(rendered);
+		for (size_t i = 0; freed && i < crowded.slots.size(); i++) {
+			const uint16_t at =
+				static_cast<uint16_t>(rendered[PAGE_SIZE - 2 - 2 * i] | (rendered[PAGE_SIZE - 1 - 2 * i] << 8));
+			freed = i % 2 ? at == 0 : at >= 96 && std::memcmp(rendered.data() + at, crowded.slots[i].data(), 1000) == 0;
+		}
+		Check(freed && (rendered[22] | (rendered[23] << 8)) == 10,
+			  "a page of five rows and five ghosts of 1,000 bytes each: rendered with its ghosts as freed slots");
 	}
 }
 

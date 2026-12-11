@@ -341,9 +341,10 @@ log backups (R§8 phase 4 stays out).
     open delete of a string key whose re-insert took its ghost's slot in another case or with trailing spaces (undo
     finds no ghost of the deleted row's bytes). The fixture `undo_keys` -- 22 tables of every key form, a transaction
     open on all of them across a full, a split under way, a row deleted and inserted again with its key -- is
-    recovered equal to its base backup in every backup lane and to its RESTORE on 2022 (`compare_rows.sh` RECOVERY,
-    run by default, so the oracle lane is to take it on every version); ten of its tables were read as copied
-    before. A 23rd, `k_ci_variant` (a case variant re-inserted), is unrecoverable by name, pinned.
+    recovered equal to its base backup in every backup lane and to its RESTORE on 2022 and 2025 (`compare_rows.sh`
+    RECOVERY, run by default, so the oracle lane is to take it on every version; committed as 2025's, made by
+    test/data/backup/generate.sh); ten of its tables were read as copied before. The case variant is a unit test's,
+    not the fixture's: its outcome would hang on the ghost-slot mark, unmeasured on 2017 (review of #773).
   - *Third review of #724*: undo by key finds and re-inserts a row only on a page of its own unit (a page the tail
     laid out for another unit, or for no rows, holds none of its rows; another unit's copy is not taken into the
     state); a compensation re-inserting a row over its own ghost on a clustered unit with no key of fixed offset (a
@@ -499,7 +500,7 @@ MODIFY_ROW `[before, after, key, lock, …]`. Every fact **(2025)**.
 | operation | effect on the page state |
 |---|---|
 | FORMAT_PAGE (0x01) | an empty page, allocated: TEXT_MIX for context 5, TEXT_TREE for 6, data otherwise |
-| INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. *Amended by PR 4a (E27)*: a row the server put into a ghost's slot is marked so (u16 @58 of the fixed part, 0x2; the same on 2019, 2022 and 2025) -- a re-insert after a delete, equal in bytes or only under the key's collation (a case or trailing-space variant), and a rollback's compensation -- and replaces the ghost whatever its key's bytes (it went in beside it: every later record of the page a slot off); the key match stays for an unmarked one. Undo of a marked insert makes it a ghost again, as the server's compensation does, so the delete undone after it finds its ghost. Heap / LOB: set the slot |
+| INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. *Amended by PR 4a (E27)*: a row the server put into a ghost's slot is marked so (u16 @58 of the fixed part, 0x2; the same on 2019, 2022 and 2025) -- a re-insert after a delete, equal in bytes or only under the key's collation (a case or trailing-space variant), and a rollback's compensation -- and replaces the ghost whatever its key's bytes (it went in beside it: every later record of the page a slot off); the key match stays for an unmarked one. Undo of a clustered insert makes it a ghost, as the server's compensation does, marked or not (review of #773: on a version logging no mark the same-key re-insert's ghost would be lost), so the delete undone after it finds its ghost. Heap / LOB: set the slot |
 | DELETE_ROWS (0x03) | context 19: the record's type becomes 6 (ghost); clustered: remove the slot (shift); heap / LOB: free the slot |
 | MODIFY_ROW (0x04) | replace **`size` (u16 @58)** bytes at `offset` (u16 @56) with the after image — not `len(before)`: a compensation record has an empty before-image (5 rows damaged otherwise). On a LOB fragment (record type 4, context 5 / 6) rewrite its u16 length @2 (21 LOB values wrong otherwise) |
 | MODIFY_COLUMNS (0x06) | element 0 = offset pairs, element 1 = replaced lengths, after images at elements 5 + 2i; ranges applied last to first |
@@ -518,7 +519,8 @@ needed.)
 - clustered pages, **by key**: the key comes from the row image (inserts, deletes) or from element 2
   of MODIFY_ROW / MODIFY_COLUMNS (`0x16`, the key columns, u16 column count, the null bitmap); the row
   is searched on the logged page, then across the allocation unit through a per-AU key index, because a
-  split may have moved it (200 rows on F). An insert's row is deleted; a ghost is replaced by the before
+  split may have moved it (200 rows on F). An insert's row is made a ghost (since PR 4a, as the server's compensation
+  leaves it; a page that then does not fit is rendered with its ghosts as freed slots); a ghost is replaced by the before
   image (re-inserted in key order if the ghost is gone); a modify is reverted. E6 had only `int` /
   `bigint` keys: the uniquifier, variable-length and multi-column key forms of element 2 are
   **unverified**; *measured by E27 (PR 4a)*: element 2 is an index record of the key's columns -- the fixed ones in

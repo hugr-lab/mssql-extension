@@ -54,10 +54,14 @@ struct RecoveredPage {
 	//! An empty page of `unit` as FORMAT_PAGE lays it out: `type` 1 data, 3 TEXT_MIX, 4 TEXT_TREE.
 	static RecoveredPage Formatted(const PagePointer &id, uint64_t unit, uint8_t type, const Lsn &lsn);
 	//! The 8 KB page (PAGE_SIZE bytes into `out`): the header with its slot count, free counts and LSN set, the
-	//! records packed after it in slot order, the slot array at the end. False when the records do not fit.
+	//! records packed after it in slot order, the slot array at the end; its ghosts left out as freed slots when it
+	//! does not fit with them. False when the records do not fit.
 	bool Render(std::vector<uint8_t> &out) const;
 	//! The bytes it holds (for the reservation).
 	uint64_t MemoryBytes() const;
+
+private:
+	bool RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) const;
 };
 
 //! The length of the record at `offset` of the 8 KB page `page` (`slot_count` slots), as stored: 9 for a forwarding

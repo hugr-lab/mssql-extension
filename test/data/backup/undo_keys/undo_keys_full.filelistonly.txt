@@ -1,4 +1,4 @@
 LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
 -----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
-bak_undo_keys|/var/opt/mssql/data/bak_undo_keys.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|AB37B312-C209-4200-9E65-D030DF665DE4|0|0|5767168|4096|1|NULL|42000000307200001|16DE6258-175E-44DE-BFF2-1F9BA14F7813|0|1|NULL|NULL
-bak_undo_keys_log|/var/opt/mssql/data/bak_undo_keys_log.ldf|L|NULL|8388608|2199023255552|2|0|0|966D47E7-6212-48CC-8E62-4B1804CBADD0|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_undo_keys|/var/opt/mssql/data/bak_undo_keys.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|2AB81D23-1BAA-4A2B-8F12-B50F225FD056|0|0|5701632|4096|1|NULL|44000000304000001|829BEC4B-E9C7-476D-8FD1-8077DA423781|0|1|NULL|NULL
+bak_undo_keys_log|/var/opt/mssql/data/bak_undo_keys_log.ldf|L|NULL|8388608|2199023255552|2|0|0|58340D8B-34F7-42C5-8E4A-598B1F57CF6B|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

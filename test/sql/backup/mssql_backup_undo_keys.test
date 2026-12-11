@@ -2,13 +2,13 @@
 # description: Spec 090 PR 4a: undo by key for every key form -- the transaction a full backup holds open, undone on tables keyed by variable-length columns, a uniquifier, NULLs, a descending column, bits and every fixed type
 # group: [mssql]
 #
-# test/data/backup/undo_keys (test/backup/gen/undo_keys.sql, SQL Server 2022, MS_XPRESS): a base backup, then one transaction --
+# test/data/backup/undo_keys (test/backup/gen/undo_keys.sql, SQL Server 2025, MS_XPRESS; made by test/data/backup/generate.sh): a base backup, then one transaction --
 # on every table updates of a non-key column, deletes, inserts, key updates; on k_nvarchar_split inserts that split its
 # pages -- held open across a full (copy-only) and rolled back. Nothing else is committed between them, so the full's
-# RESTORE gives the base's rows (compare_rows.sh RECOVERY: equal on 2022, row for row); restore mode must too. Before
+# RESTORE gives the base's rows (compare_rows.sh RECOVERY: equal on 2022 and 2025, row for row); restore mode must too. Before
 # PR 4a ten of these tables were read as copied (no undo by a key of a variable-length, uniquifier or nullable column).
 # k_varchar and k_char hold a row deleted and inserted again with its key (the insert taking its ghost's slot, E27's
-# mark): undone through that ghost.
+# mark): undone through that ghost, which the insert's undo leaves as the server's compensation does.
 
 require mssql
 
@@ -33,20 +33,12 @@ CREATE MACRO copied_diff(t) AS TABLE
 SELECT count(*) AS changed FROM (FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, fuzzy := 'ignore')
 	EXCEPT ALL FROM mssql_backup_scan(getvariable('base'), 'dbo', t))
 
-# Every table recovered but k_ci_variant: a row deleted and inserted again in another case (equal under its
-# case-insensitive collation), the insert taking the ghost's slot -- undo finds no ghost of the deleted row's bytes and
-# does not order a string, so it names the table unrecoverable rather than guess.
-query III
-SELECT count(*), count(*) FILTER (WHERE fuzzy_status = 'recovered'),
-	string_agg(table_name, ',') FILTER (WHERE fuzzy_status <> 'recovered')
+# Every table recovered: none named unrecoverable, none read as copied.
+query II
+SELECT count(*), count(*) FILTER (WHERE fuzzy_status = 'recovered')
 FROM mssql_backup_tables(getvariable('copy'), recovery := true) WHERE table_name LIKE 'k\_%' ESCAPE '\'
 ----
-23	22	k_ci_variant
-
-statement error
-SELECT count(*) FROM mssql_backup_scan(getvariable('copy'), 'dbo', 'k_ci_variant', recovery := true, fuzzy := 'error')
-----
-a row to re-insert by a key of a type whose order undo does not reproduce
+22	22
 
 query III
 SELECT 'k_binary', * FROM undo_diff('k_binary')

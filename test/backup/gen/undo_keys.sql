@@ -6,7 +6,8 @@
 -- it roll back. So the full's tail holds the transaction open at LastLSN on every table, and its RESTORE -- and its
 -- restore mode -- give the base's rows (nothing else is committed between them). Committed under
 -- test/data/backup/undo_keys (made by its generate.sh); compared in restore mode by compare_rows.sh's RECOVERY on every
--- version. No GENERATE_SERIES (2022's): the oracle lane makes it on 2017 too. Synthetic rows only (T4).
+-- version, made for the commit on 2025 by test/data/backup/generate.sh. No GENERATE_SERIES (2022's): the oracle lane
+-- makes it on 2017 too. Synthetic rows only (T4).
 SET NOCOUNT ON;
 GO
 IF DB_ID('bak_undo_keys') IS NOT NULL DROP DATABASE bak_undo_keys;
@@ -53,10 +54,6 @@ CREATE TABLE dbo.k_bits (b1 bit NOT NULL, i int NOT NULL, b2 bit NOT NULL, v int
 	CONSTRAINT pk_k_bits PRIMARY KEY CLUSTERED (b1, i, b2));
 CREATE TABLE dbo.k_mixed (t tinyint NOT NULL, s nvarchar(20) NOT NULL, d datetime2(3) NOT NULL, g uniqueidentifier NOT NULL,
 	v int NOT NULL, CONSTRAINT pk_k_mixed PRIMARY KEY CLUSTERED (t, s DESC, d, g));
--- A case-insensitive key: the open transaction deletes a row and inserts it again in another case, the insert taking
--- the ghost's slot (E27: the INSERT_ROWS marked). Undo finds no ghost of the deleted row's bytes, and does not order a
--- string: unrecoverable by name (pinned in compare_rows.sh's RECOVERY_UNRECOVERABLE).
-CREATE TABLE dbo.k_ci_variant (k varchar(20) COLLATE Latin1_General_CI_AS NOT NULL PRIMARY KEY, v int NOT NULL);
 GO
 -- 300 rows a table (k_nvarchar_split 120, nine to a page), v = i, each key a function of i (undo_keys_open.sql's new
 -- rows the same functions of i above 1000).
@@ -85,7 +82,6 @@ INSERT INTO dbo.k_binary SELECT CAST(i * 104729 AS binary(6)), i FROM #n;
 INSERT INTO dbo.k_bits SELECT i % 2, i, (i / 2) % 2, i FROM #n;
 INSERT INTO dbo.k_mixed SELECT i % 3, CONCAT(N'š', i % 7), DATEADD(MILLISECOND, i, CAST('2020-01-01' AS datetime2(3))),
 	CAST(HASHBYTES('MD5', CONCAT('m', i)) AS uniqueidentifier), i FROM #n;
-INSERT INTO dbo.k_ci_variant SELECT CONCAT('ci-', i), i FROM #n;
 DROP TABLE #n;
 GO
 BACKUP DATABASE bak_undo_keys TO DISK = '$(DIR)/undo_keys_base.bak' WITH FORMAT, INIT, COMPRESSION, NAME = 'undo_keys_base';
