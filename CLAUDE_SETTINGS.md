@@ -19,8 +19,8 @@ has a row (64 of 64). The check: the number of `AddExtensionOption(` calls equal
 (the name may be on the line after the call).
 
 **NULL is the default, and one function reads them.** DuckDB stores `SET mssql_x = NULL` as NULL (and a value
-given when a database is opened unvalidated), so a setting set to NULL reads as its registered default: `SET x
-= NULL` is `RESET x` (owner, 2026-12-11). Every read of an `mssql_*` setting goes through
+given when a database is opened unvalidated), so a setting set to NULL reads as its registered default, as after `RESET
+x` (owner, 2026-12-11; `current_setting()` still shows the NULL). Every read of an `mssql_*` setting goes through
 `MSSQLSettingValue` / `MSSQLSettingBool` / `MSSQLSettingInt` / `MSSQLSettingString`
 (`connection/mssql_settings.hpp`), which give the default for an unset or NULL value and the value in the
 setting's type; never `TryGetCurrentSetting` with a default of the reader's own. A validator (the

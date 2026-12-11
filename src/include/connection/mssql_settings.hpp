@@ -64,7 +64,7 @@ void RegisterMSSQLSettings(ExtensionLoader &loader);
 void RegisterMSSQLSettings(DBConfig &config);
 
 //! The value of the registered setting `name` as `context` reads it, in the setting's type and never NULL:
-//! its registered default when it is not set or set to NULL (`SET x = NULL` is `RESET x`; DuckDB stores the
+//! its registered default when it is not set or set to NULL (`SET x = NULL` works as `RESET x`; DuckDB stores the
 //! NULL, and a value given at open is stored with no validation). Every read of an mssql_* setting goes
 //! through these.
 Value MSSQLSettingValue(ClientContext &context, const char *name);

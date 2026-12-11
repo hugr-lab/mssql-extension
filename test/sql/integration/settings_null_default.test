@@ -1,9 +1,10 @@
 # name: test/sql/integration/settings_null_default.test
-# description: With every mssql_* setting set to NULL -- which reads as its default, `SET x = NULL` being `RESET x`
-#   -- every path that reads one runs as it does by default: an ATTACH (the pool, the login's features, the
-#   catalog's switches), scans with filters (a plain one, an expression, a join's), an ORDER BY with a LIMIT, INSERT
-#   by statements and by bulk load, UPDATE / DELETE by VALUES join and staged, CTAS, COPY, mssql_exec. Before, a
-#   reader took the NULL as its type: an internal error, which invalidates the database.
+# description: With every mssql_* setting set to NULL, which reads as its default, every path that reads one runs as
+#   it does by default: an ATTACH (the pool, the login's features, the catalog's switches), scans with filters (a
+#   plain one, an expression, a join's), INSERT by statements and by bulk load, CTAS, COPY, mssql_exec; the statements
+#   the remote-pushdown rewriter sends whole (an ORDER BY with a LIMIT, UPDATE / DELETE through mssql_dml), and on a
+#   catalog attached with remote_pushdown false the scan's ORDER BY ... LIMIT and UPDATE / DELETE by VALUES join and
+#   staged. Before, a reader took the NULL as its type: an internal error, which invalidates the database.
 #   The list of settings is test/sql/mssql_settings_null.test's.
 # group: [mssql]
 
@@ -20,6 +21,9 @@ endloop
 
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS snd (TYPE mssql);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS snd_rows (TYPE mssql, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('snd', 'DROP TABLE IF EXISTS dbo.snd_t; DROP TABLE IF EXISTS dbo.snd_ctas; DROP TABLE IF EXISTS dbo.snd_copy; CREATE TABLE dbo.snd_t (id int PRIMARY KEY, name nvarchar(20), v varchar(20))');
@@ -55,14 +59,39 @@ SELECT count(*) FROM snd.dbo.snd_t t JOIN snd_keys k ON t.id = k.id;
 ----
 3
 
+# ORDER BY ... LIMIT: sent whole by the rewriter, and on the scan path (mssql_order_pushdown, read by the optimizer).
 query I
 SELECT id FROM snd.dbo.snd_t ORDER BY id DESC LIMIT 1;
 ----
 5002
 
-# UPDATE / DELETE: by VALUES join, then staged (past mssql_dml_stage_threshold's default).
+query I
+SELECT id FROM snd_rows.dbo.snd_t ORDER BY id DESC LIMIT 1;
+----
+5002
+
+# UPDATE / DELETE sent whole (mssql_dml_pushdown).
+query II
+EXPLAIN UPDATE snd.dbo.snd_t SET name = 'p' WHERE id <= 3;
+----
+physical_plan	<REGEX>:.*Mssql Dml.*
+
 statement ok
-UPDATE snd.dbo.snd_t SET name = 'u' WHERE id <= 10;
+UPDATE snd.dbo.snd_t SET name = 'p' WHERE id <= 3;
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t WHERE name = 'p';
+----
+3
+
+# UPDATE / DELETE on the row paths: by VALUES join, then staged (past mssql_dml_stage_threshold's default).
+query II
+EXPLAIN UPDATE snd_rows.dbo.snd_t SET name = 'u' WHERE id <= 10;
+----
+physical_plan	<!REGEX>:.*Mssql Dml.*
+
+statement ok
+UPDATE snd_rows.dbo.snd_t SET name = 'u' WHERE id <= 10;
 
 query I
 SELECT count(*) FROM snd.dbo.snd_t WHERE name = 'u';
@@ -70,7 +99,7 @@ SELECT count(*) FROM snd.dbo.snd_t WHERE name = 'u';
 10
 
 statement ok
-UPDATE snd.dbo.snd_t SET v = 'w' WHERE id <= 2000;
+UPDATE snd_rows.dbo.snd_t SET v = 'w' WHERE id <= 2000;
 
 query I
 SELECT count(*) FROM snd.dbo.snd_t WHERE v = 'w';
@@ -78,7 +107,7 @@ SELECT count(*) FROM snd.dbo.snd_t WHERE v = 'w';
 2000
 
 statement ok
-DELETE FROM snd.dbo.snd_t WHERE id > 5000;
+DELETE FROM snd_rows.dbo.snd_t WHERE id > 5000;
 
 query I
 SELECT count(*) FROM snd.dbo.snd_t;
@@ -107,6 +136,9 @@ SELECT mssql_exec('snd', 'DROP TABLE dbo.snd_t; DROP TABLE dbo.snd_ctas; DROP TA
 
 statement ok
 DETACH snd;
+
+statement ok
+DETACH snd_rows;
 
 foreach name mssql_connection_limit mssql_connection_cache mssql_reset_connection mssql_connection_timeout mssql_login7_max_packet mssql_tds_packet_size mssql_utf8_support mssql_vector_support mssql_warn_non_utf8_collation mssql_test_fail_metadata_after_rows mssql_test_dml_platform mssql_test_force_intersect_join_form mssql_test_fail_parse_after_tokens mssql_browser_timeout_seconds mssql_named_instance_resolution mssql_idle_timeout mssql_min_connections mssql_acquire_timeout mssql_attach_validation_timeout mssql_query_timeout mssql_metadata_timeout mssql_catalog_cache_ttl mssql_exec_invalidate_cache mssql_scan_parameterize_filters mssql_join_filter_pushdown mssql_pushdown_join_rows_threshold mssql_pushdown_min_rows mssql_enable_statistics mssql_statistics_level mssql_statistics_use_dbcc mssql_statistics_cache_ttl_seconds mssql_insert_batch_size mssql_insert_max_rows_per_statement mssql_insert_max_sql_bytes mssql_insert_use_returning_output mssql_insert_use_bcp mssql_insert_bcp_threshold mssql_dml_batch_size mssql_dml_stage_threshold mssql_dml_pushdown mssql_dml_max_parameters mssql_dml_use_prepared mssql_ctas_drop_on_failure mssql_ctas_text_type mssql_default_string_length mssql_utf8_collation mssql_catalog_native_types mssql_default_table_kind mssql_ctas_use_bcp mssql_copy_flush_rows mssql_copy_parallel_writers mssql_copy_tablock mssql_order_pushdown mssql_remote_pushdown mssql_backup_cache mssql_backup_sweep mssql_spatial_validate mssql_backup_strict_layout mssql_backup_fuzzy mssql_backup_change_hash mssql_client_transcode mssql_datetime2_7_as mssql_convert_varchar_max
 

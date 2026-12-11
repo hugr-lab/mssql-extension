@@ -15,7 +15,7 @@ namespace duckdb {
 //===----------------------------------------------------------------------===//
 // Setting Validators
 //===----------------------------------------------------------------------===//
-// Each lets a NULL through: `SET x = NULL` is `RESET x` (MSSQLSettingValue reads it as the default).
+// Each lets a NULL through: MSSQLSettingValue reads it as the default, as after `RESET x`.
 
 static void ValidatePositive(ClientContext &context, SetScope scope, Value &parameter) {
 	if (parameter.IsNull()) {

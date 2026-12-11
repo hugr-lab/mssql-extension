@@ -145,7 +145,7 @@ TypeFormOptions TypeFormOptionsOf(ClientContext &context, const named_argument_m
 		options.datetime2_7_as =
 			Datetime2AsGiven(datetime2_7_as->second.ToString(), (function + ": datetime2_7_as").c_str());
 	} else if (options.datetime2_7_as.empty()) {
-		// Not attached, or attached with neither the option nor the setting then: the setting now.
+		// Not attached (an attached backup holds its option, else the setting at its ATTACH): the setting now.
 		options.datetime2_7_as = Datetime2AsSetting(context);
 	}
 	return options;
