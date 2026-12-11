@@ -8,6 +8,7 @@
 #include "backup/backup_pass_search.hpp"
 #include "backup/backup_xpress.hpp"
 #include "backup/backup_zstd.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -655,8 +656,7 @@ OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<Op
 	: headers_(std::move(headers)), base_(std::move(base)), strict_layout_(strict_layout) {}
 
 bool SweepSetting(ClientContext &context) {
-	Value value;
-	return context.TryGetCurrentSetting("mssql_backup_sweep", value) && !value.IsNull() && value.GetValue<bool>();
+	return MSSQLSettingBool(context, "mssql_backup_sweep");
 }
 
 //! Spec 097 task 6: a remote file's cache block as DuckDB's external file cache fetches it (its setting), by which a
@@ -1747,11 +1747,7 @@ static std::string CacheKey(const StatementFiles &files, bool strict_layout) {
 }
 
 static bool BackupCacheOn(ClientContext &context) {
-	Value value;
-	if (context.TryGetCurrentSetting("mssql_backup_cache", value) && !value.IsNull()) {
-		return BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	}
-	return true;
+	return MSSQLSettingBool(context, "mssql_backup_cache");
 }
 
 std::shared_ptr<const std::vector<PagePointer>> UnitPageCache::Get(
@@ -2010,9 +2006,7 @@ bool StrictLayoutOf(ClientContext &context, const BackupAt &at) {
 	if (at.strict_layout >= 0) {
 		return at.strict_layout == 1;
 	}
-	Value value;
-	return context.TryGetCurrentSetting("mssql_backup_strict_layout", value) && !value.IsNull() &&
-		   BooleanValue::Get(value);
+	return MSSQLSettingBool(context, "mssql_backup_strict_layout");
 }
 
 void RequireLayout(ClientContext &context, const std::string &name, bool strict, bool given, const BackupAt &at) {
@@ -2025,9 +2019,7 @@ void RequireLayout(ClientContext &context, const std::string &name, bool strict,
 		}
 		return;
 	}
-	Value value;
-	if (!strict && !given && context.TryGetCurrentSetting("mssql_backup_strict_layout", value) && !value.IsNull() &&
-		BooleanValue::Get(value)) {
+	if (!strict && !given && MSSQLSettingBool(context, "mssql_backup_strict_layout")) {
 		// Review of PR 1: the setting turned on after the ATTACH took its false. Read on by resync, the session's
 		// hardening would be a silent no-op for this catalog.
 		throw InvalidInputException(

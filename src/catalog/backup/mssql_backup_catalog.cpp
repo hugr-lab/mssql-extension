@@ -801,26 +801,31 @@ void TakeFilter(const string &name, const std::string &key, const Value &value, 
 	}
 }
 
+//! A boolean option: a BOOLEAN, or a string (DuckLake's METADATA_PARAMETERS sends one, issue #325) or any other value
+//! DuckDB's cast reads as one; else refused naming the option (DuckDB's own cast error names none, review of #724).
+bool BooleanOption(const string &name, const std::string &key, const Value &value) {
+	const auto result = value.DefaultTryCastAs(LogicalType::BOOLEAN);
+	if (!result) {
+		throw InvalidInputException(
+			"ATTACH %s (TYPE mssql_backup): %s expects a boolean (true/false, yes/no, 1/0), got '%s'", name, key,
+			value.ToString());
+	}
+	return BooleanValue::Get(*result);
+}
+
 //! One option taken: false for one that is not an attached backup's.
 bool TakeOption(const string &name, const std::string &key, const Value &value, BackupAttachOptions &o) {
 	if (key == "history") {
-		// Task 24b (DQ-48): every backup the path names, as one catalog's versions. A string too, as the
-		// other boolean ATTACH options take one (DuckLake's METADATA_PARAMETERS, issue #325).
-		o.history_mode = !value.IsNull() && value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		// Task 24b (DQ-48): every backup the path names, as one catalog's versions.
+		o.history_mode = !value.IsNull() && BooleanOption(name, key, value);
 	} else if (key == "snapshot_version" || key == "snapshot_time") {
 		TakeDefaultVersion(name, key, value, o);
 	} else if (key == "fuzzy") {
 		TakeFuzzy(name, value, o);
 	} else if (key == "recovery") {
-		// Spec 090: the tables read as RESTORE ... WITH RECOVERY gives them. A string too (issue #325); one that is no
-		// boolean refused by name (review of #724: DuckDB's cast error named no option).
+		// Spec 090: the tables read as RESTORE ... WITH RECOVERY gives them.
 		if (!value.IsNull()) {
-			const auto as_bool = value.DefaultTryCastAs(LogicalType::BOOLEAN);
-			if (!as_bool) {
-				throw InvalidInputException("ATTACH TYPE mssql_backup: recovery '%s' is not a boolean (true / false)",
-											value.ToString());
-			}
-			o.recovery = as_bool->GetValue<bool>();
+			o.recovery = BooleanOption(name, key, value);
 		}
 	} else if (key == "geometry_as") {
 		// Spec 093 T8: TYPE mssql's option, checked now.
@@ -841,11 +846,11 @@ bool TakeOption(const string &name, const std::string &key, const Value &value, 
 						   : mssql::backup::Datetime2AsGiven(
 								 value.ToString(), ("ATTACH " + name + " (TYPE mssql_backup): datetime2_7_as").c_str());
 	} else if (key == "strict_layout") {
-		// Spec 097 D2: DQ-41's walk for this catalog's containers, not resync. A string too (issue #325).
-		o.strict_layout = value.IsNull() ? -1 : (value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() ? 1 : 0);
+		// Spec 097 D2: DQ-41's walk for this catalog's containers, not resync.
+		o.strict_layout = value.IsNull() ? -1 : (BooleanOption(name, key, value) ? 1 : 0);
 	} else if (key == "sweep") {
-		// Spec 097 task 6: the backup's searched passes read whole when it is opened. A string too (issue #325).
-		o.sweep = value.IsNull() ? -1 : (value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>() ? 1 : 0);
+		// Spec 097 task 6: the backup's searched passes read whole when it is opened.
+		o.sweep = value.IsNull() ? -1 : (BooleanOption(name, key, value) ? 1 : 0);
 	} else if (key == "diff") {
 		TakeDiff(value, o);
 	} else if (IsFilterOption(key)) {

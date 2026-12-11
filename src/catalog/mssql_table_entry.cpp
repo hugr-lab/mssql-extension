@@ -49,11 +49,7 @@ bool MSSQLReportsNativeTypes(Catalog &catalog) {
 			return option == 1;
 		}
 	}
-	Value setting;
-	if (!DBConfig::GetConfig(catalog.GetDatabase()).TryGetCurrentSetting("mssql_catalog_native_types", setting)) {
-		return true;
-	}
-	return setting.IsNull() ? true : setting.GetValue<bool>();
+	return MSSQLSettingBool(DBConfig::GetConfig(catalog.GetDatabase()), "mssql_catalog_native_types");
 }
 
 //! The columns with their DuckDB names set (issue #572).

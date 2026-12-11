@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "backup/backup_opened.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -92,6 +93,7 @@ std::string ErrorOf(const std::function<void()> &f) {
 int main() {
 	std::cout << "OpenBackupPages and the PageStore (spec 085 task 11b)" << std::endl;
 	DuckDB db(nullptr);
+	RegisterMSSQLSettings(DBConfig::GetConfig(*db.instance));  // the reader reads mssql_backup_strict_layout
 	Connection con(db);
 	auto &context = *con.context;
 

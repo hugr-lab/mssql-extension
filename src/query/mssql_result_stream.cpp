@@ -7,6 +7,7 @@
 #include "codec/code_page/code_page_codec.hpp"
 #include "codec/type_family.hpp"
 #include "connection/mssql_connection_provider.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
@@ -1364,8 +1365,7 @@ void MSSQLResultStream::SurfaceCollationWarnings(ClientContext &context) {
 	// cached because the answer is the asking session's, and read after the
 	// one-shot flag is set so flipping it mid-session cannot make an already
 	// visited stream warn late.
-	Value warn_setting;
-	if (context.TryGetCurrentSetting("mssql_warn_non_utf8_collation", warn_setting) && !warn_setting.GetValue<bool>()) {
+	if (!MSSQLSettingBool(context, "mssql_warn_non_utf8_collation")) {
 		return;
 	}
 

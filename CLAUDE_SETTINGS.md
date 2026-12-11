@@ -18,6 +18,18 @@ are what exists; a setting with no row here is still a setting. As of 2026-12-11
 has a row (64 of 64). The check: the number of `AddExtensionOption(` calls equals the number of table rows
 (the name may be on the line after the call).
 
+**NULL is the default, and one function reads them.** DuckDB stores `SET mssql_x = NULL` as NULL (and a value
+given when a database is opened unvalidated), so a setting set to NULL reads as its registered default, as after `RESET
+x` (owner, 2026-12-11; `current_setting()` still shows the NULL). Every read of an `mssql_*` setting goes through
+`MSSQLSettingValue` / `MSSQLSettingBool` / `MSSQLSettingInt` / `MSSQLSettingString`
+(`connection/mssql_settings.hpp`), which give the default for an unset or NULL value and the value in the
+setting's type; never `TryGetCurrentSetting` with a default of the reader's own. A validator (the
+registration's set callback) lets a NULL through. Before, a validator read the NULL at SET and a reader read it
+as its type: an internal error, which invalidates the database (`SET mssql_connection_limit = NULL`, or a scan
+with an expression filter after `SET mssql_scan_parameterize_filters = NULL`). `test/sql/mssql_settings_null.test`
+sets every registered setting to NULL (its list fails when one is added without being listed), and
+`test/sql/integration/settings_null_default.test` runs every path that reads one under the NULLs.
+
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `mssql_connection_limit` | 64 | Max connections per context, logins in flight included: a login holds its slot from before it starts and gives it back if it fails, so concurrent `Acquire`s cannot overshoot it (issue #461: they did, 21 on a limit of 8). **At 1** the scans and the sink of one statement have to take turns on the single connection, so the extension materialises rather than streams: the optimizer flags catalog scans of a catalog the plan sinks into (in autocommit as well as in a transaction), a raw `mssql_scan` materialises at InitGlobal whenever the limit is 1, and a CTAS loads with INSERT statements instead of a bulk load. The cost is that a raw scan at limit 1 buffers its whole result and loses early exit — `SELECT * FROM mssql_scan(db, 'SELECT * FROM huge') LIMIT 5` reads every row — where above 1 it streams (issue #380, reviews of #382). |

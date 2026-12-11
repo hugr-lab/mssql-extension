@@ -4,6 +4,7 @@
 
 #include "backup/backup_system_tables.hpp"
 #include "catalog/mssql_column_info.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -93,11 +94,7 @@ std::string Datetime2AsGiven(const std::string &value, const char *source) {
 }
 
 std::string Datetime2AsSetting(ClientContext &context) {
-	Value setting;
-	if (context.TryGetCurrentSetting("mssql_datetime2_7_as", setting) && !setting.IsNull()) {
-		return Datetime2AsGiven(setting.ToString(), "mssql_datetime2_7_as");
-	}
-	return std::string();
+	return Datetime2AsGiven(MSSQLSettingString(context, "mssql_datetime2_7_as"), "mssql_datetime2_7_as");
 }
 
 namespace {
@@ -148,7 +145,7 @@ TypeFormOptions TypeFormOptionsOf(ClientContext &context, const named_argument_m
 		options.datetime2_7_as =
 			Datetime2AsGiven(datetime2_7_as->second.ToString(), (function + ": datetime2_7_as").c_str());
 	} else if (options.datetime2_7_as.empty()) {
-		// Not attached, or attached with neither the option nor the setting then: the setting now.
+		// Not attached (an attached backup holds its option, else the setting at its ATTACH): the setting now.
 		options.datetime2_7_as = Datetime2AsSetting(context);
 	}
 	return options;

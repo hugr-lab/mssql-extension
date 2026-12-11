@@ -78,13 +78,9 @@ namespace duckdb {
 //------------------------------------------------------------------------------
 static bool IsOrderPushdownEnabled(ClientContext &context, const MSSQLCatalogScanBindData &bind_data) {
 	// Check global setting first
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_order_pushdown", val)) {
-		bool enabled = val.GetValue<bool>();
-		if (enabled) {
-			MSSQL_OPT_DEBUG(1, "Order pushdown from global setting: true");
-			return true;
-		}
+	if (MSSQLSettingBool(context, "mssql_order_pushdown")) {
+		MSSQL_OPT_DEBUG(1, "Order pushdown from global setting: true");
+		return true;
 	}
 
 	// Check ATTACH option second (Spec 047: per-catalog ownership)

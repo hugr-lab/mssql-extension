@@ -1,0 +1,57 @@
+# name: test/sql/mssql_settings_null.test
+# description: Every mssql_* setting set to NULL reads as its default (as after RESET; current_setting() shows the
+#   NULL DuckDB stores) and is never an internal error (a validator reading the NULL at SET, a reader reading it as
+#   its type). The foreach lists hold every registered setting: the first query fails when one is added without
+#   being listed. What the readers do with the NULLs against a server is
+#   test/sql/integration/settings_null_default.test.
+# group: [sql]
+
+require mssql
+
+# Every registered setting is in the foreach lists below, the deprecated and debug ones included (include_all).
+query I
+SELECT list(name ORDER BY name) FROM duckdb_settings(include_all := true) WHERE name LIKE 'mssql\_%' ESCAPE '\' AND name NOT IN ('mssql_connection_limit', 'mssql_connection_cache', 'mssql_reset_connection', 'mssql_connection_timeout', 'mssql_login7_max_packet', 'mssql_tds_packet_size', 'mssql_utf8_support', 'mssql_vector_support', 'mssql_warn_non_utf8_collation', 'mssql_test_fail_metadata_after_rows', 'mssql_test_dml_platform', 'mssql_test_force_intersect_join_form', 'mssql_test_fail_parse_after_tokens', 'mssql_browser_timeout_seconds', 'mssql_named_instance_resolution', 'mssql_idle_timeout', 'mssql_min_connections', 'mssql_acquire_timeout', 'mssql_attach_validation_timeout', 'mssql_query_timeout', 'mssql_metadata_timeout', 'mssql_catalog_cache_ttl', 'mssql_exec_invalidate_cache', 'mssql_scan_parameterize_filters', 'mssql_join_filter_pushdown', 'mssql_vector_pushdown', 'mssql_pushdown_join_rows_threshold', 'mssql_pushdown_min_rows', 'mssql_enable_statistics', 'mssql_statistics_level', 'mssql_statistics_use_dbcc', 'mssql_statistics_cache_ttl_seconds', 'mssql_insert_batch_size', 'mssql_insert_max_rows_per_statement', 'mssql_insert_max_sql_bytes', 'mssql_insert_use_returning_output', 'mssql_insert_use_bcp', 'mssql_insert_bcp_threshold', 'mssql_dml_batch_size', 'mssql_dml_stage_threshold', 'mssql_dml_pushdown', 'mssql_dml_max_parameters', 'mssql_dml_use_prepared', 'mssql_ctas_drop_on_failure', 'mssql_ctas_text_type', 'mssql_default_string_length', 'mssql_utf8_collation', 'mssql_catalog_native_types', 'mssql_default_table_kind', 'mssql_ctas_use_bcp', 'mssql_copy_flush_rows', 'mssql_copy_parallel_writers', 'mssql_copy_tablock', 'mssql_order_pushdown', 'mssql_remote_pushdown', 'mssql_backup_cache', 'mssql_backup_sweep', 'mssql_spatial_validate', 'mssql_backup_strict_layout', 'mssql_backup_fuzzy', 'mssql_backup_change_hash', 'mssql_client_transcode', 'mssql_datetime2_7_as', 'mssql_convert_varchar_max');
+----
+NULL
+
+foreach name mssql_connection_limit mssql_connection_cache mssql_reset_connection mssql_connection_timeout mssql_login7_max_packet mssql_tds_packet_size mssql_utf8_support mssql_vector_support mssql_warn_non_utf8_collation mssql_test_fail_metadata_after_rows mssql_test_dml_platform mssql_test_force_intersect_join_form mssql_test_fail_parse_after_tokens mssql_browser_timeout_seconds mssql_named_instance_resolution mssql_idle_timeout mssql_min_connections mssql_acquire_timeout mssql_attach_validation_timeout mssql_query_timeout mssql_metadata_timeout mssql_catalog_cache_ttl mssql_exec_invalidate_cache mssql_scan_parameterize_filters mssql_join_filter_pushdown mssql_vector_pushdown mssql_pushdown_join_rows_threshold mssql_pushdown_min_rows mssql_enable_statistics mssql_statistics_level mssql_statistics_use_dbcc mssql_statistics_cache_ttl_seconds mssql_insert_batch_size mssql_insert_max_rows_per_statement mssql_insert_max_sql_bytes mssql_insert_use_returning_output mssql_insert_use_bcp mssql_insert_bcp_threshold mssql_dml_batch_size mssql_dml_stage_threshold mssql_dml_pushdown mssql_dml_max_parameters mssql_dml_use_prepared mssql_ctas_drop_on_failure mssql_ctas_text_type mssql_default_string_length mssql_utf8_collation mssql_catalog_native_types mssql_default_table_kind mssql_ctas_use_bcp mssql_copy_flush_rows mssql_copy_parallel_writers mssql_copy_tablock mssql_order_pushdown mssql_remote_pushdown mssql_backup_cache mssql_backup_sweep mssql_spatial_validate mssql_backup_strict_layout mssql_backup_fuzzy mssql_backup_change_hash mssql_client_transcode mssql_datetime2_7_as mssql_convert_varchar_max
+
+statement ok
+SET ${name} = NULL;
+
+# DuckDB stores the NULL; the extension reads it as the default.
+query I
+SELECT current_setting('${name}') IS NULL;
+----
+true
+
+endloop
+
+# The backup reader's settings, all NULL at once: a scan over a differential, the change listing, an ATTACH.
+query II
+SELECT count(*), count(*) FILTER (WHERE name LIKE '% (updated)') FROM mssql_backup_scan('test/data/backup/full.bak', 'dbo', 'items', diff := 'test/data/backup/diff.bak');
+----
+2500	200
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_table_changes('test/data/backup/full.bak', 'dbo', 'items', diff := 'test/data/backup/diff.bak');
+----
+true
+
+statement ok
+ATTACH 'test/data/backup/full.bak' AS bk_null (TYPE mssql_backup);
+
+query I
+SELECT count(*) FROM bk_null.dbo.items;
+----
+2000
+
+statement ok
+DETACH bk_null;
+
+foreach name mssql_connection_limit mssql_connection_cache mssql_reset_connection mssql_connection_timeout mssql_login7_max_packet mssql_tds_packet_size mssql_utf8_support mssql_vector_support mssql_warn_non_utf8_collation mssql_test_fail_metadata_after_rows mssql_test_dml_platform mssql_test_force_intersect_join_form mssql_test_fail_parse_after_tokens mssql_browser_timeout_seconds mssql_named_instance_resolution mssql_idle_timeout mssql_min_connections mssql_acquire_timeout mssql_attach_validation_timeout mssql_query_timeout mssql_metadata_timeout mssql_catalog_cache_ttl mssql_exec_invalidate_cache mssql_scan_parameterize_filters mssql_join_filter_pushdown mssql_vector_pushdown mssql_pushdown_join_rows_threshold mssql_pushdown_min_rows mssql_enable_statistics mssql_statistics_level mssql_statistics_use_dbcc mssql_statistics_cache_ttl_seconds mssql_insert_batch_size mssql_insert_max_rows_per_statement mssql_insert_max_sql_bytes mssql_insert_use_returning_output mssql_insert_use_bcp mssql_insert_bcp_threshold mssql_dml_batch_size mssql_dml_stage_threshold mssql_dml_pushdown mssql_dml_max_parameters mssql_dml_use_prepared mssql_ctas_drop_on_failure mssql_ctas_text_type mssql_default_string_length mssql_utf8_collation mssql_catalog_native_types mssql_default_table_kind mssql_ctas_use_bcp mssql_copy_flush_rows mssql_copy_parallel_writers mssql_copy_tablock mssql_order_pushdown mssql_remote_pushdown mssql_backup_cache mssql_backup_sweep mssql_spatial_validate mssql_backup_strict_layout mssql_backup_fuzzy mssql_backup_change_hash mssql_client_transcode mssql_datetime2_7_as mssql_convert_varchar_max
+
+statement ok
+RESET ${name};
+
+endloop
