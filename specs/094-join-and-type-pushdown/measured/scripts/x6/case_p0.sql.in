@@ -1,0 +1,29 @@
+.mode list
+ATTACH '@DSN@' AS x6 (TYPE mssql);
+SET mssql_order_pushdown = false;
+SET mssql_remote_pushdown = false;
+@SETTINGS@
+CREATE TABLE local_str AS SELECT * FROM x6.dbo.x6_str;
+CREATE TABLE local_uid AS SELECT * FROM x6.dbo.x6_uid;
+CREATE TABLE local_k AS SELECT * FROM x6.dbo.x6_k;
+CREATE TABLE local_nv AS SELECT * FROM x6.dbo.x6_nv;
+CREATE TABLE local_ch AS SELECT * FROM x6.dbo.x6_ch;
+CREATE TABLE local_cp AS SELECT * FROM x6.dbo.x6_cp;
+CREATE TABLE local_bin AS SELECT * FROM x6.dbo.x6_bin;
+CREATE TABLE local_dt AS SELECT * FROM x6.dbo.x6_dt;
+CREATE TABLE bs AS SELECT 'b' AS s;
+CREATE TABLE bu AS SELECT * FROM (VALUES ('10000000-0000-0000-0000-000000000005'::UUID), ('00000000-0000-0000-0000-000000000009'::UUID), ('20000000-0000-0000-0000-000000000001'::UUID)) t(u);
+CREATE TABLE bk_sparse AS SELECT * FROM (VALUES (7), (300), (1500)) t(k);
+CREATE TABLE bk_sparse40 AS SELECT 13 * i + 5 AS k FROM range(40) t(i);
+CREATE TABLE bk_sparse100 AS SELECT 17 * i + 3 AS k FROM range(100) t(i);
+CREATE TABLE bk_one AS SELECT 42 AS k;
+CREATE TABLE bk_dense3 AS SELECT * FROM (VALUES (10), (11), (12)) t(k);
+CREATE TABLE bk_dense40 AS SELECT 100 + i AS k FROM range(40) t(i);
+CREATE TABLE bk_two AS SELECT * FROM (VALUES (10, 3), (11, 4), (12, 5)) t(k, k2);
+CREATE TABLE bk_null AS SELECT * FROM (VALUES (NULL::INT), (5), (NULL::INT)) t(k);
+CREATE TABLE bk_allnull AS SELECT NULL::INT AS k FROM range(3);
+SELECT mssql_exec('x6', 'ALTER DATABASE SCOPED CONFIGURATION CLEAR PROCEDURE_CACHE') AS clear;
+SELECT '@NAME@' AS case_name;
+@QUERY@
+SELECT '-- sent to the server:' AS sep;
+SELECT replace(replace(sql_text, chr(13), ' '), chr(10), ' ') AS sent FROM mssql_scan('x6', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t WHERE t.text LIKE N''%x6[_]%'' AND t.text NOT LIKE N''%dm_exec%'' AND t.text NOT LIKE N''%CLEAR PROCEDURE%''');

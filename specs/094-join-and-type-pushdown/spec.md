@@ -182,6 +182,47 @@ scan keeps `INITIALIZE_ON_EXECUTE`).
   - P0 renders a non-equality filter from a join (`input.op` tells static from dynamic) only where
     `OrdersLikeDuckDB()` holds, whatever X6 shows. X6 measures the rows lost today.
 
+#### D1 as built (P0, 2026-12-09; measured in `measured/X6.md`)
+
+X6 ran first. Its range-join loss was shipped code and was fixed ahead of P0 (#758, #759), which also split the
+scan's filters by the operator: `BuildWhereClause` encodes the query's own (`op.table_filters`) as before and a
+join's (`op.dynamic_filters`) apart, through `FilterEncoder::EncodeJoinFilters` (`join_filter_encoder.cpp`). So
+the per-conjunct AND handling above is not needed: a join's filter never reaches `Encode`, and what it cannot send
+is dropped, never armed client-side. Per column, under `mssql_join_filter_pushdown` (GLOBAL, default true):
+- `optional` / `selectivity_optional` unwrapped; an AND keeps the conjuncts it can send, an OR all or none; a
+  bloom filter and any unknown shape dropped;
+- an equality and an IN list as a written filter is sent (the server's answer only wider: a CI collation, trailing
+  spaces; or exact by #642's arms). The IN list's values are parameters (spec 083's RPC);
+- a range as written where the column orders as DuckDB's or is a binary (`SendsJoinRange`, #639's length-pinned
+  form);
+- **a string's range as its UTF-8 bytes** (where the server has the _UTF8 collations: 2019+, Azure SQL Database /
+  Managed Instance, Fabric; `DmlCapabilities::utf8_collations`): `CAST(CAST(CAST(col AS nvarchar(n)) COLLATE
+  Latin1_General_100_BIN2_UTF8 AS varchar(3n)) AS varbinary(3n))`, a `char(n)` trimmed first, the bound made
+  non-strict (varbinary pads with zero bytes) and declared `varbinary(8000)`. Not sargable, so it costs a scan;
+  sized rather than `(max)`, which cost the server three times the CPU. This replaces "a string range ... dropped"
+  above: the join re-checks, so a superset in DuckDB's order is enough;
+- **a datetime2(7) read as TIMESTAMP_NS**: the bound moved outward onto the 100 ns step and made non-strict (a
+  parameter would round a bound between two steps to the nearer one); ±infinity dropped (rounded, it would
+  wrap: the first review found `-infinity` sent as 2262-04-11 and every row lost);
+- **an equality / IN on a string whose constant holds U+FFFD dropped**: the reader decodes an nvarchar's lone
+  surrogate as U+FFFD, and under a _100_ / BIN2 / _SC collation the server does not take the stored value as
+  equal to it (measured on 2025: `N'a' + NCHAR(0xD800) + N'b' = N'a' + NCHAR(0xFFFD) + N'b'` is false there,
+  true under SQL_ and the 80-version collations, where the surrogate is ignorable). The UTF-8 range form needs
+  no such care: the server converts the surrogate to U+FFFD too;
+- **a prefix range over an integer key**: its lowest and highest key by `LookupRange`, clamped to the column; the
+  probe may be the column under a lossless integer cast (`CAST(k AS BIGINT)` for BIGINT build keys), which the
+  first build of P0 missed.
+
+`false` restores #758's rule: a one-value build's comparison only, where `SendsJoinRange` holds.
+
+**The cost of a filter that cuts little.** Measured (X6.md): 13-23x faster when the filter is selective, up to
+2x slower when it keeps nearly every row (100 keys spread over the whole column, a string range keeping all of
+them), because any `WHERE` turns the server's serial trivial scan into a parallel plan that hands rows over more
+slowly (`MAXDOP 1`: 0.38 s against 0.34 s with no `WHERE`; DOP 12: 0.63 s). The extension cannot tell the two
+apart: it reads no column statistics. The owner's decision (2026-12-09): every filter is sent by default; the
+setting turns it off, an index on the key column is the server's answer, and a join of two tables of one catalog
+goes whole through the remote-pushdown rewriter, with no join filter.
+
 ### D2 (P1): vector distances by VECTOR_DISTANCE (SQL Server 2025)
 
 **Measured** on random float32 vectors (X1b: 2000 of 384 and of 1536 dimensions, three runs). X1's vectors
@@ -513,7 +554,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | X5 | D5 | each mapped function against DuckDB's (spatial extension) on X2's shapes and on multi-segment shapes with random coordinates, invalid ones and curves included |
 | X1c | D2 | how q travels (a `varbinary` parameter under `CAST(@q AS vector(n))`, else JSON text or 0xF5); cosine with zero-vector rows (the column, the constant, two columns), denormal-scale and huge-component rows, near-duplicate and near-parallel vectors (the euclidean and cosine bounds), under `<`, `>`, BETWEEN, ASC, DESC and NULLS FIRST, against DuckDB |
 | X1d | D2 | a float16 `vector(n)` column: `VECTOR_DISTANCE` against a float32 and a float16 q, the error against DuckDB's float32 over the read values |
-| X6 | D1 | the range-join min == max filter against a server, on a string under a non-binary collation and on a uniqueidentifier: rows lost or not today; a static filter beside a join filter on one column (`AND(static, optional)`): pushed today or not; the dense-key build's branches (prefix range vs min/max: no estimate, a composite key), the prefix-range bounds by `LookupRange`, never false for a range holding a key, built in the key type |
+| X6 | D1 | run 2026-12-08 / 09: `measured/X6.md` |
 | X7 | D4 | DuckDB at the pin: a `LogicalExtensionOperator` pass-through sink before a blockwise NL join; the dynamic filter reaching the catalog scan's `init_global`; EXECUTE twice with different parameters, and an empty build; a LEFT and an ANTI spatial join left without a hint, their answers equal to the unhinted plan's; the cost of a box covering the table |
 | X8 | D2 | kNN on 100k / 1M `vector(1536)` real embeddings: wire, server CPU, wall against today's full read, the top-k overlap with DuckDB's; the prepared `$q` form's cost |
 
@@ -521,7 +562,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 
 | PR | content |
 |---|---|
-| P0 | D1: FilterEncoder unwraps the optional join filters, per conjunct; IN on any type, non-equality filters from a join only where `OrdersLikeDuckDB`; the dense keys' bounds (plain comparisons under the optional wrapper: no D0); X6; tests with a local table ⋈ a server table (sparse keys: 1, 3, 40, 100; consecutive ids, each dense branch, a two-key join) |
+| P0 | D1 as built: `FilterEncoder::EncodeJoinFilters` over the scan's dynamic filters (unwrapped; IN and equality as written; ranges where the server orders as DuckDB, a string's as UTF-8 bytes, a datetime2(7) bound rounded outward; a prefix range's bounds); `mssql_join_filter_pushdown`; X6; `test/sql/catalog/join_filter_pushdown.test` |
 | P1 | D0 and D2: the superset result; VECTOR_DISTANCE in the 079 vocabulary (cast to `real`) and the TOP N path with its own parameters; NULL / NaN emulation, the zero vector in conditions and result columns; float32 only; the prepared `$q` pinned as not pushed; X1c, X1d, X8 |
 | P2 | D3: spatial predicates with a constant as supersets (D0), SRID-blind, geography in its planar form, the EMPTY / degenerate / non-finite cases not pushed; X4; DQ-3 (and `sys.spatial_indexes` only with its option b) |
 | P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted |

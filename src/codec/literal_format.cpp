@@ -106,6 +106,20 @@ void ThrowNamingColumn(const InvalidInputException &ex, const std::string &name)
 	throw InvalidInputException("%s (%s %s)", error.RawMessage(), name[0] == '@' ? "parameter" : "column", name);
 }
 
+bool ServerHoldsValue(const Value &value) {
+	if (value.IsNull()) {
+		return true;
+	}
+	switch (value.type().id()) {
+	case LogicalTypeId::FLOAT:
+		return Value::IsFinite(FloatValue::Get(value));
+	case LogicalTypeId::DOUBLE:
+		return Value::IsFinite(DoubleValue::Get(value));
+	default:
+		return datetime::ServerHoldsTemporal(value);
+	}
+}
+
 }  // namespace codec
 }  // namespace mssql
 }  // namespace duckdb

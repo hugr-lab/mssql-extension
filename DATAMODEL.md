@@ -938,7 +938,7 @@ classDiagram
 - The two dispatchers are `literal_format.cpp` and `type_family.cpp`. LogicalType-side dispatch sites in the rest of the codebase collapse to a one-liner family lookup. `type_family.hpp` also owns `TYPE_FAMILY_COUNT` and `FamilyName()` — anything sized or labelled per family (the `MSSQL_DEBUG>=2` counter output) uses these, never a hand-sized `[9]` table.
 - **BCP encode contract (spec 054 W1/W2)**: production writes go through `BCPRowEncoder::EncodeChunk`, which builds one `UnifiedVectorFormat` per column per chunk, resolves each column's family encoder ONCE to a function pointer, precomputes the NULL wire kind (fixed / variable-USHORT / PLP), and emits the `0xD1` ROW token per row. Family `EncodeToBcp` overloads take the pre-built format (`vec, fmt, row, col, buffer`); shared accessors (`FormatValue` / `FormatIsNull`) and the per-row test shim (`EncodeToBcpViaFormat`) live in `codec/vector_format.hpp`. A new family or encode caller must implement/consume the fmt overload — the per-row `(Vector&, idx_t)` wrapper is a unit-test compatibility API only.
 - **TDS decode (spec 054 R1)**: `DecodeFromTds` writes straight into the output `Vector` slot (`StringVector::EmptyString` + valid-input UTF-16→UTF-8 conversion, no intermediate `std::string`); invalid UTF-16 (unpaired surrogates — legal UCS-2) falls back to the legacy decoder on the untrimmed payload with output-side CHAR/NCHAR space trim, preserving pre-054 semantics exactly.
-- **Temporal range contract (#447)**: a date / datetime2 / datetimeoffset value is sent only if it is finite and dated 0001-01-01..9999-12-31, and a time only if it is before 24:00:00. The wire's three-byte day count wrapped anything else into another valid value (`'infinity'` to 1969-12-31). Every encode path refuses such a value by name: the columnar scatter kernels, the row path and the RPC parameters, through `BCPRowEncoder::RequireServerDay` / `RequireFiniteTimestamp` / `RequireServerTime`. A pushed filter or SELECT-writer constant that fails `codec::datetime::ServerHoldsTemporal` is not pushed, so the comparison stays DuckDB's. The day split is a floor division that cannot overflow at ±INT64_MAX.
+- **Temporal range contract (#447)**: a date / datetime2 / datetimeoffset value is sent only if it is finite and dated 0001-01-01..9999-12-31, and a time only if it is before 24:00:00. The wire's three-byte day count wrapped anything else into another valid value (`'infinity'` to 1969-12-31). Every encode path refuses such a value by name: the columnar scatter kernels, the row path and the RPC parameters, through `BCPRowEncoder::RequireServerDay` / `RequireFiniteTimestamp` / `RequireServerTime`. A pushed filter or SELECT-writer constant that fails `codec::ServerHoldsValue` -- `codec::datetime::ServerHoldsTemporal`, or a FLOAT / DOUBLE NaN or infinity, which SQL Server's float has not (review of #766) -- is not pushed, so the comparison stays DuckDB's, and a join's filter holding one is dropped. The day split is a floor division that cannot overflow at ±INT64_MAX.
 - TIMESTAMP_MS/NS/S/TZ round-trip through SQL Server `DATETIME2(3/7/0/7)` with the catalog and the codec reporting the same DuckDB type — closes the VIEW catalog-vs-runtime divergence (issue #89).
 - **Target string types (spec 060)**: `codec/target_string_type.{hpp,cpp}` carries a string column's *stated* SQL Server type — `{unicode, length, collation}`, where `length == 0` is MAX — on the `LogicalType` itself, as an alias (`MSSQL_VARCHAR` / `MSSQL_NVARCHAR`) plus `ExtensionTypeInfo`. Written by the type binder, by the catalog for attached columns, by `ApplyDefaultStringType` for the session default, and — since spec 079 PR A — by `mssql_scan` / `mssql_scan_params` for their result columns (`NativeStringType` in `mssql_functions.cpp`, through the catalog's own `MSSQLColumnInfo::NativeDuckDBType`; a `char`/`varchar` only under a UTF-8 collation, whose name comes from `sp_describe_first_result_set`). There the bind states the DECLARED type and the stream carries the wire type, which for a UTF-8 varchar without UTF8SUPPORT is nvarchar; the execution-time shape check compares kind and length, tolerating only a UTF-8 varchar the wire carries as nvarchar (transcoded). Read by everything that has to name a type: both DDL translators, the `INSERT BULK` column list, and the encoder's length bound.
   - The physical type stays `VARCHAR`, so no codec, staging or BCP arm changes shape. What the annotation buys is that four sites read one answer instead of deciding separately — the failure it prevents is a feature that works on COPY and silently not on CTAS.
@@ -1056,6 +1056,36 @@ sequenceDiagram
     DD->>BA: QueryEnd(context)
     BA->>BA: drop anchors — entries refcount may drop to zero if Invalidate ran
 ```
+
+### A join's filters (issue #758, spec 094 P0)
+
+A catalog scan's `init_global` gets its TableFilters ANDed per column from two sources, and
+`BuildWhereClause` (`table_scan.cpp`) tells them apart by the scan operator (`input.op`):
+the query's own filters (`op.table_filters`) and the ones a join pushed once its build side was read
+(`op.dynamic_filters`, a join's build always finishing before the probe scan's init). The two follow
+different contracts:
+
+```mermaid
+flowchart LR
+    TF["op.table_filters<br/>(the query's WHERE)"] --> E["FilterEncoder::Encode<br/>exact, the column's collation (D4)"]
+    E -->|rendered| W["WHERE …"]
+    E -->|refused| N["client-side net<br/>(ArmClientFilter)"]
+    DF["op.dynamic_filters<br/>(a hash / range join's)"] --> J["FilterEncoder::EncodeJoinFilters<br/>a superset of the join's rows"]
+    J -->|rendered| W
+    J -->|cannot be a superset| X["dropped:<br/>the join re-checks every row"]
+```
+
+- A written filter must be exact (or the server's collation, by design); what the encoder refuses runs
+  on the client.
+- A join's filter is a hint: the join compares every row again, so the server may return more rows and
+  never fewer. `EncodeJoinFilters` (`join_filter_encoder.cpp`) unwraps DuckDB's `optional` /
+  `selectivity_optional`, sends an equality / IN list as written, a range where the server orders as
+  DuckDB (`SendsJoinRange`), a string's range as its UTF-8 bytes (only where the server has the _UTF8
+  collations, `DmlCapabilities::utf8_collations`), a `datetime2(7)` bound rounded outward, a prefix
+  range's lowest and highest key (`LookupRange`); anything else is dropped. `mssql_join_filter_pushdown =
+  false` keeps #758's rule only (a one-value build's comparison where `SendsJoinRange` holds).
+- Never compare a join's range under the column's collation: on a CI `varchar`, `'B' < 'b'` is false
+  to the server and true to the join, and the join lost rows that way (#758).
 
 ### The remote-pushdown path (spec 079, `mssql_remote_pushdown`, on by default since PR E2)
 

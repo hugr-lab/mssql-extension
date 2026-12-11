@@ -26,6 +26,7 @@ sidebar_position: 1
 
 | Setting | Type | Default | Range | Description |
 |---|---|---|---|---|
+| `mssql_join_filter_pushdown` | BOOLEAN | true | - | Send the filters a join pushes into a SQL Server scan (the other side's keys as `IN (…)`, their range, a string range as UTF-8 bytes) to the server. A superset of the rows the join matches: the join re-checks them. `false` sends only a one-value join's comparison on a column the server orders as DuckDB does. See [Join Filters](../reading/queries.md#join-filters). |
 | `mssql_scan_parameterize_filters` | BOOLEAN | true | - | Send the constants of a pushed filter as `sp_executesql` parameters (an RPC call with typed values), declared from the column's SQL Server type, so SQL Server keeps one plan per filter shape instead of one per distinct value set. `false` restores literal SQL (the escape hatch for parameter sniffing). |
 
 ### Statistics Settings
