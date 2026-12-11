@@ -601,6 +601,33 @@ SELECT vpd_sent('%VECTOR_DISTANCE%');
 ----
 0
 
+# NULL is the default, on (DuckDB takes SET … = NULL; reading it as a bool was an internal error, which
+# invalidates the database, at every catalog scan with an expression filter).
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vpd_off AS SELECT id FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+
+statement ok
+SELECT vpd_free();
+
+statement ok
+SET mssql_vector_pushdown = NULL;
+
+query I
+SELECT count(*) = (SELECT count(*) FROM vpd_off) FROM vpd.dbo.vpd_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5;
+----
+true
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT vpd_sent('%VECTOR_DISTANCE%');
+----
+1
+
 # --- one statement at a time: its rows are DuckDB's (counted with the pushdown off), and whether it sent
 # VECTOR_DISTANCE.
 # =, which has no superset form against DuckDB's NaN (a zero vector's cosine) and the server's 1.0
