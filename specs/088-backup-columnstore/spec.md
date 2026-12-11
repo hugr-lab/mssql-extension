@@ -736,7 +736,7 @@ Costs follow E5§7, without its NCCI share.
 8. Oracle matrix (E5's scripts) and the five fuzz harnesses — 6 d
 
    **Built (2026-12-02), the review of #705's A1, A2, A4, A5, B5:**
-   - **A1.** `columnstore` and `columnstore_more` run by default (2022 on: GENERATE_SERIES) and their full sets, and
+   - **A1.** `columnstore` and `columnstore_more` run by default (on every version since the matrix below) and their full sets, and
      the overlay `columnstore_more_over`, are compared with the server in the oracle lane (`compare_rows.sh`'s and
      `backup-oracle.yml`'s QUIET / OVERLAYS): a compressed rowgroup's rows against the restored database's.
    - **`columnstore_more`** (a database of its own, so `columnstore_full`'s ids and pages stay as its tests know them),
@@ -770,7 +770,27 @@ Costs follow E5§7, without its NCCI share.
      records are CD records read by the record reader (`ForEachPageRow`), which `fuzz_backup_cd` and
      `fuzz_backup_record` fuzz; `DeleteBitmap::Read` adds only the tuple checks over a whole backup.
 
-   Left of task 8: the oracle matrix on 2017 / 2019 (GENERATE_SERIES to be replaced in both scripts).
+   **The oracle matrix on 2017 / 2019, built (2026-12-10):** the columnstore sets are made and compared on every
+   version. Below 2022 generate.sh runs the columnstore scripts through `gen/before_2022.py`:
+   - each `GENERATE_SERIES(a, b)` (2022 on; integer literals) becomes a derived table of the same `value`s, a
+     `ROW_NUMBER()` over `sys.all_columns` crossed with itself; a call of any other form is refused, so no script
+     runs half rewritten;
+   - below 2019 a UTF-8 collation becomes its code page's (`Latin1_General_100_CI_AS_SC`): cs_str.c_utf8's values are
+     Latin and the euro sign, so the rows are the same.
+
+   On 2022 and 2025 the scripts run as they are, so the committed fixtures do not change. `compare_rows.sh`'s
+   QUIET_CS / OVERLAYS_CS (QUIET_2022 / OVERLAYS_2022 before) expect the five sets on every version, a missing one a
+   failure. Measured on 2019 (locally): the five sets made, every table equal to the restored database's
+   (40,488 + 12,020 + 14,397 rows, and the two overlays). 2017's image crashes at start under Rosetta, so its sets are
+   made and compared in the lane only: on #765's lane (2026-12-10) every columnstore set equal to its restored
+   database, 0 failures. From 2022 on the scripts are copied as they are, not through the rewrite (the review of
+   #765: byte for byte, whatever the host's locale).
+
+   Left of task 8 (the review of #765):
+   - the matrix's version-gated cells: no fixture holds an ordered CCI (2022 on) or a `json` / `vector` column in a
+     CCI (2025), so acceptance 1 holds for the scripts' tables on every version, not yet for those cells;
+   - acceptance 8's schema events (`table_reload`, `table_truncated`) are checked on 2022's and 2025's sets only:
+     on 2017 / 2019 the lane compares `columnstore_rebuild_over`'s rows, not its events.
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
    - a tail holding only a REORGANIZE: `stale`, counted through the FORMAT_PAGE images (D6);
    - three held placements, each a consistent copy (D6);
@@ -803,7 +823,7 @@ Costs follow E5§7, without its NCCI share.
    - No internal-table event: a columnstore's delta stores and delete bitmap are rowsets of the table itself (2022 and
      2025 measured on the fixture, the same events on both).
 
-   Fixture `columnstore_rebuild` (2022, committed under test/data/backup/columnstore; run by default from 2022 on and
+   Fixture `columnstore_rebuild` (2022, committed under test/data/backup/columnstore; run by default on every version and
    compared with its RESTORE in the oracle lane as `columnstore_rebuild_over`): a REBUILD of a partition and of a
    table, a slide with a REBUILD of a renumbered partition, a heap made a columnstore and the reverse, an empty one
    made a heap, a TRUNCATE, and the controls (a sliding window, a REORGANIZE, a rowstore's REBUILD);
