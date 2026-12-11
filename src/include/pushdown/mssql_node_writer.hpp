@@ -466,8 +466,19 @@ private:
 		std::string sql;
 		std::string name;
 		LogicalType type;
+		//! The vector's read alone (`<read> AS [name]`), and the distance result column it restores: the kNN form
+		//! below computes the CASE over the k rows only.
+		std::string read_sql;
+		std::string distance_output;
 	};
 	std::vector<HiddenVector> hidden_vectors_;
+	//! The distance result column the node's one ORDER BY key is (WriteOrderTerm), else empty.
+	std::string ordered_by_distance_;
+	//! A kNN -- TOP (k), its one ORDER BY key a distance result column -- whose hidden vectors are computed over the k
+	//! rows the server chose, not over every row (X8: the guard in their CASE was a third of its CPU):
+	//! `SELECT [x].…, CASE WHEN [x].[d] IS NULL THEN [x].[h] END FROM (SELECT TOP (k) …, <read> AS [h] …) AS [x]
+	//! ORDER BY <its classes over [x]>`. False (the statement untouched) for any other shape.
+	bool WriteKnnOverTop(const SelectModifiers &modifiers);
 	bool WriteStarItem(const StarExpression &star, std::string &list);
 	bool WriteConstantItem(const ParsedExpression &item, std::string &list);
 	bool WriteComputedItem(const ParsedExpression &item, const std::string &alias, std::string &list);

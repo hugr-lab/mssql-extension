@@ -587,6 +587,8 @@ bool NodeWriter::Write(const SelectNode &node) {
 			out_.statement.insert(top_at, "TOP (" + std::to_string(modifiers.limit_value) + ") ");
 		}
 		WritePaging(modifiers, order_sql);
+		// Spec 094 P1b: a kNN's hidden vectors over its k rows only (X8).
+		WriteKnnOverTop(modifiers);
 		out_.picks_rows = out_.picks_rows || limited || modifiers.offset_value > 0;
 	} else {
 		// DuckDB sorts and cuts above the vehicle: the statement picks no rows.

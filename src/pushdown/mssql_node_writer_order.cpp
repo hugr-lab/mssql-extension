@@ -170,6 +170,7 @@ bool NodeWriter::WriteOrderTerm(const OrderByNode &node, idx_t index, const Oper
 			for (auto &output : outputs_) {
 				if (output.value.distance == computed.distance) {
 					value = QuoteIdentifier(output.name);
+					ordered_by_distance_ = output.name;
 				}
 			}
 			term = VectorDistanceOrderTerms(*computed.distance, type == OrderType::DESCENDING,

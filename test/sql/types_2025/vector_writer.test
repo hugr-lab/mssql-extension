@@ -70,6 +70,12 @@ SELECT vw_sent('%TOP (1000)%CAST(%VECTOR_DISTANCE(%[__mssql_vector_1]%');
 ----
 1
 
+# A kNN's hidden vector is computed over its k rows only (X8): the TOP (k) inside, the CASE and the order outside.
+query I
+SELECT vw_sent('%CASE WHEN [__mssql_knn].[d] IS NULL THEN [__mssql_knn].[__mssql_vector_1] END%FROM (SELECT TOP (1000)%[v] AS [__mssql_vector_1] FROM%AS [__mssql_knn] ORDER BY CASE WHEN [__mssql_knn].[__mssql_vector_1] IS NULL%');
+----
+1
+
 statement ok
 CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, ${fn}(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t;
 
@@ -150,6 +156,108 @@ SELECT list(id ORDER BY id) FILTER (WHERE rowid BETWEEN 202 AND 205), list(id OR
   bool_and(id NOT IN (201, 202, 203, 204, 207, 208)) FILTER (WHERE rowid < 202) FROM vw_desc;
 ----
 [201, 202, 203, 204]	[207, 208]	true
+
+# The same through a kNN's form (a distance result column, a LIMIT): descending, and NULLS FIRST.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_desc AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d DESC LIMIT 1000;
+
+query I
+SELECT vw_sent('%AS [__mssql_knn] ORDER BY%[__mssql_knn].[d] DESC');
+----
+1
+
+query IIII
+SELECT list(a.id ORDER BY a.id) FILTER (WHERE a.rowid BETWEEN 202 AND 205), list(a.id ORDER BY a.id) FILTER (WHERE a.rowid > 205),
+  bool_and(a.id NOT IN (201, 202, 203, 204, 207, 208)) FILTER (WHERE a.rowid < 202),
+  bool_and(a.d >= b.d) FILTER (WHERE a.rowid < 201)
+FROM vw_desc a LEFT JOIN vw_desc b ON b.rowid = a.rowid + 1;
+----
+[201, 202, 203, 204]	[207, 208]	true	true
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_nf AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d NULLS FIRST LIMIT 1000;
+
+query I
+SELECT vw_sent('%AS [__mssql_knn] ORDER BY CASE WHEN [__mssql_knn].[__mssql_vector_1] IS NULL THEN 0%');
+----
+1
+
+query III
+SELECT list(a.id ORDER BY a.id) FILTER (WHERE a.rowid < 2), list(a.id ORDER BY a.id) FILTER (WHERE a.rowid > 203),
+  bool_and(a.d <= b.d) FILTER (WHERE a.rowid BETWEEN 2 AND 202) FROM vw_nf a LEFT JOIN vw_nf b ON b.rowid = a.rowid + 1;
+----
+[207, 208]	[201, 202, 203, 204]	true
+
+# A cut inside the rows: the inner TOP (k) and the outer order agree there. NULLS FIRST LIMIT 3: the two NULL rows,
+# then q's duplicate; DESC LIMIT 5: DuckDB's five largest, where its distances leave a gap there, in descending order.
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_k AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d NULLS FIRST LIMIT 3;
+
+query II
+SELECT list(id ORDER BY id) FILTER (WHERE rowid < 2), list(id) FILTER (WHERE rowid = 2) FROM vw_k;
+----
+[207, 208]	[205]
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_k AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d DESC LIMIT 5;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t WHERE id NOT IN (201, 202, 203, 204, 207, 208);
+
+query I
+SELECT (SELECT d FROM vw_duck ORDER BY d DESC LIMIT 1 OFFSET 4) - (SELECT d FROM vw_duck ORDER BY d DESC LIMIT 1 OFFSET 5) > 1e-4;
+----
+true
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM vw_k) = (SELECT list(id ORDER BY id) FROM (SELECT id FROM vw_duck ORDER BY d DESC LIMIT 5)),
+  (SELECT bool_and(a.d >= b.d) FROM vw_k a JOIN vw_k b ON b.rowid = a.rowid + 1);
+----
+true	true
+
+# Under a join and beside a subquery, where every column is qualified ([r1].[v]): the kNN form and the plain one.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_on AS SELECT t.id, array_cosine_distance(t.v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t t JOIN vw.dbo.vw_t u ON t.id = u.id ORDER BY d LIMIT 1000;
+
+query I
+SELECT vw_sent('%[r1].[v] AS [__mssql_vector_1]%AS [__mssql_knn]%');
+----
+1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE NOT (o.d IS NOT DISTINCT FROM k.d OR abs(o.d - k.d) <= 1e-5 * (1 + abs(k.d))))
+FROM vw_duck k JOIN vw_on o USING (id);
+----
+208	0
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_on AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t WHERE id IN (SELECT id FROM vw.dbo.vw_t WHERE id > 0);
+
+query I
+SELECT vw_sent('%THEN [r1].[v] END AS [__mssql_vector_1]%');
+----
+1
+
+query II
+SELECT count(*), count(*) FILTER (WHERE NOT (o.d IS NOT DISTINCT FROM k.d OR abs(o.d - k.d) <= 1e-5 * (1 + abs(k.d))))
+FROM vw_duck k JOIN vw_on o USING (id);
+----
+208	0
 
 query I rowsort
 SELECT id FROM vw.dbo.vw_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) NULLS FIRST LIMIT 2;

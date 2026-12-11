@@ -275,15 +275,15 @@ bool NodeWriter::WriteDistanceItem(const FunctionExpression &fn, std::string &li
 		if (!ResolveColumn(argument.Cast<ColumnRefExpression>(), index)) {
 			return false;
 		}
-		const auto &column = columns_[index];
-		const auto &relation = relations_[relation_of_[index]];
-		const auto read = MSSQLColumnInfo::BuildReadExpression(
-			column.name, column.sql_type_name, column.max_length, column.collation_name, options_.convert_varchar_max,
-			options_.client_transcode, relation.sql.empty() ? "" : relation.sql + ".", "", options_.utf8_on_wire);
+		// A vector is read as itself (no cast in BuildReadExpression), which under a qualifier adds its own alias --
+		// `[r1].[v] AS [v]`, no expression: the column's SQL is the read.
+		const auto read = ColumnSql(index);
 		HiddenVector hidden;
 		hidden.name = HIDDEN_VECTOR_PREFIX + std::to_string(hidden_vectors_.size() + 1);
 		hidden.sql =
 			"CASE WHEN NOT (" + value.distance->inside + ") THEN " + read + " END AS " + QuoteIdentifier(hidden.name);
+		hidden.read_sql = read + " AS " + QuoteIdentifier(hidden.name);
+		hidden.distance_output = output;
 		hidden.type = types_[index];
 		call->Cast<FunctionExpression>().GetArgumentsMutable()[i].GetExpressionMutable() =
 			make_uniq<ColumnRefExpression>(Identifier(hidden.name));
@@ -297,6 +297,65 @@ bool NodeWriter::WriteDistanceItem(const FunctionExpression &fn, std::string &li
 	entry.column_index = DConstants::INVALID_INDEX;
 	entry.value = std::move(value);
 	outputs_.push_back(std::move(entry));
+	return true;
+}
+
+bool NodeWriter::WriteKnnOverTop(const SelectModifiers &modifiers) {
+	if (hidden_vectors_.empty() || ordered_by_distance_.empty() || !modifiers.order ||
+		modifiers.order->orders.size() != 1 || !modifiers.Limited() || modifiers.offset_value > 0) {
+		return false;
+	}
+	// A derived table's column names must be unique under the database's collation, which may fold more than
+	// CheckNewResultName does (a trailing space, an accent under _AI: 8156). Names of ASCII with no trailing space
+	// cannot be folded together that way; any other keeps the plain form.
+	for (auto &output : outputs_) {
+		for (const unsigned char c : output.name) {
+			if (c >= 0x80) {
+				return false;
+			}
+		}
+		if (output.name.empty() || output.name.back() == ' ') {
+			return false;
+		}
+	}
+	// The statement as written, its hidden columns the vectors' reads: the server passes them through its TOP (k)
+	// sort, computing nothing for them.
+	std::string inner = out_.statement;
+	for (auto &hidden : hidden_vectors_) {
+		const auto at = inner.find(hidden.sql);
+		if (at == std::string::npos || inner.find(hidden.sql, at + 1) != std::string::npos) {
+			return false;
+		}
+		inner.replace(at, hidden.sql.size(), hidden.read_sql);
+	}
+	// Over the k rows: a hidden vector where its distance is NULL -- outside the guard, or an operand NULL (then this
+	// vector is NULL too, or, of two columns, the other one is, and DuckDB's restore needs both: the value stays NULL)
+	// -- and the server's order again, by the classes the values give.
+	const std::string knn = "[__mssql_knn]";
+	std::string list;
+	for (auto &output : outputs_) {
+		list += (list.empty() ? "" : ", ") + knn + "." + QuoteIdentifier(output.name);
+	}
+	VectorDistanceSql over_rows;
+	const auto distance = knn + "." + QuoteIdentifier(ordered_by_distance_);
+	for (auto &hidden : hidden_vectors_) {
+		const auto vector = knn + "." + QuoteIdentifier(hidden.name);
+		list += ", CASE WHEN " + knn + "." + QuoteIdentifier(hidden.distance_output) + " IS NULL THEN " + vector +
+				" END AS " + QuoteIdentifier(hidden.name);
+		if (hidden.distance_output == ordered_by_distance_) {
+			over_rows.null_tests += (over_rows.null_tests.empty() ? "" : " OR ") + vector + " IS NULL";
+		}
+	}
+	if (over_rows.null_tests.empty()) {
+		return false;
+	}
+	over_rows.inside = distance + " IS NOT NULL";
+	OrderType type;
+	OrderByNullType null_order;
+	OrderDirection(modifiers.order->orders[0], type, null_order);
+	out_.statement = "SELECT " + list + " FROM (" + inner + ") AS " + knn + " ORDER BY " +
+					 VectorDistanceOrderTerms(over_rows, type == OrderType::DESCENDING,
+											  null_order == OrderByNullType::NULLS_FIRST, distance);
 	return true;
 }
 

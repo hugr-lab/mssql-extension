@@ -402,6 +402,10 @@ the two runs that measured them.
     TopN and no sort in DuckDB above the vehicle. The ORDER BY rule never takes the key to DuckDB.
   - The gain: a select list with a distance gains over the scan (`PushesMoreThanScan`), a float a row against the
     vector.
+  - The cost is the guard (X8: `VECTOR_NORM(v, 'norminf')` 2.5 times the distance, evaluated where used, a
+    `CROSS APPLY` inlined again). A distance result column orders by its name, and a kNN whose one ORDER BY key is
+    one computes its hidden vectors over its k rows (`WriteKnnOverTop`: `TOP (k)` inside, the CASE and the order
+    over `[__mssql_knn]`): on a par with the scan's TOP N.
   - **The `$n` question:** the writer has no form for a parameter, so a prepared kNN is not pushed whole; the scan
     path takes it, which sees the value bound (with `mssql_order_pushdown`, its TOP N). Pinned in
     `vector_writer.test`.
@@ -599,7 +603,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | X1d | D2 | a float16 `vector(n)` column: `VECTOR_DISTANCE` against a float32 and a float16 q, the error against DuckDB's float32 over the read values |
 | X6 | D1 | run 2026-12-08 / 09: `measured/X6.md` |
 | X7 | D4 | DuckDB at the pin: a `LogicalExtensionOperator` pass-through sink before a blockwise NL join; the dynamic filter reaching the catalog scan's `init_global`; EXECUTE twice with different parameters, and an empty build; a LEFT and an ANTI spatial join left without a hint, their answers equal to the unhinted plan's; the cost of a box covering the table |
-| X8 | D2 | kNN on 100k / 1M `vector(1536)` real embeddings: wire, server CPU, wall against today's full read, the top-k overlap with DuckDB's; the prepared `$q` form's cost. **Measured** on 100k (`measured/X8.md`): the top 100 DuckDB's for all 100 queries; the writer 0.24 s and 1 KB against the full read's 0.94 s and 615 MB |
+| X8 | D2 | kNN on 100k / 1M `vector(1536)` real embeddings: wire, server CPU, wall against today's full read, the top-k overlap with DuckDB's; the prepared `$q` form's cost. **Measured** on 100k (`measured/X8.md`): the top 100 DuckDB's for all 100 queries; the writer 0.21 s and 1 KB against the full read's 0.93 s and 615 MB |
 
 ## PRs (each from main; P3 after P2, whose encoder arm for `st_intersects_extent` it renders through)
 

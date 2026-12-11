@@ -1154,7 +1154,9 @@ Invariants:
   out. Only at the statement's own node: a part whose results feed DuckDB is
   never pushed with a distance as a result column (`value_divergence`); one
   ordered by a distance only (a kNN feeding `IN`) goes as its own statement,
-  its k rows the server's (DQ-2).
+  its k rows the server's (DQ-2). A kNN ordered by its distance column computes
+  the hidden vectors over its k rows only (`TOP (k)` in a derived table,
+  `WriteKnnOverTop`; X8: the guard's norm is a kNN's main cost).
 - **Joins name their own relations** (PR D). The writer resolves every table
   of the join tree (`MSSQLCatalog::WritePushdown`, before it runs), keeps one
   flat column list, and aliases each relation `[r1]`, `[r2]`, ... with every
