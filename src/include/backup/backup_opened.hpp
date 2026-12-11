@@ -32,6 +32,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -192,28 +193,9 @@ private:
 	std::unordered_map<uint64_t, uint64_t> counts_;
 };
 
-//! Memory the reader allocates itself -- the log tail's summary, the chunk its cursor reads (D17) -- held
-//! against DuckDB's memory_limit (BufferManager::ReserveMemory) in steps of STEP, and given back by Hold(0)
-//! or the destructor (DuckDB resets its attached databases and its ObjectCache before its buffer manager).
-//! One holder grows it: not thread-safe. Past what DuckDB can give, an OutOfMemoryException naming `what`.
-class ReservedBytes {
-public:
-	static constexpr uint64_t STEP = 4ull << 20;
-	ReservedBytes(BufferManager &buffers, std::string what) : buffers_(buffers), what_(std::move(what)) {}
-	~ReservedBytes();
-	ReservedBytes(const ReservedBytes &) = delete;
-	ReservedBytes &operator=(const ReservedBytes &) = delete;
-	//! Holds `bytes`, rounded up to a step: grown or shrunk to it.
-	void Hold(uint64_t bytes);
-	uint64_t Held() const {
-		return reserved_;
-	}
-
-private:
-	BufferManager &buffers_;
-	std::string what_;
-	uint64_t reserved_ = 0;
-};
+//! Memory the reader allocates itself -- the log tail's summary, the chunk its cursor reads (D17) -- held against
+//! DuckDB's memory_limit: mssql::ReservedBytes, shared with the TDS paths since spec 099.
+using mssql::ReservedBytes;
 
 //! Spec 090 restore mode: what recovering a full backup's own tail gave (OpenedBackup::Recovered) -- its pages as
 //! RESTORE ... WITH RECOVERY leaves them, read through `store` (the entry's index and allocation, with `pages`

@@ -8,9 +8,11 @@
 #include "codec/type_family.hpp"
 #include "connection/mssql_connection_provider.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_counters.hpp"
 #include "query/tds_info_log.hpp"
 #include "tds/encoding/type_converter.hpp"
@@ -312,6 +314,29 @@ struct PhaseTimer {
 
 }  // namespace
 
+void MSSQLResultStream::InFlightMemory::Grow(size_t bytes) {
+	std::string why;
+	if (!reserved_.TryHold(held_ + bytes, why)) {
+		throw OutOfMemoryException(
+			"MSSQL: reading from '%s' needs %s in flight for the rows being decoded, more than DuckDB's memory_limit "
+			"(%s) leaves: a row's values are read whole, never cut short, so this query needs a higher memory_limit "
+			"(%s)",
+			context_name_, StringUtil::BytesToHumanReadableString(held_ + bytes),
+			StringUtil::BytesToHumanReadableString(buffers_.GetMaxMemory()), why);
+	}
+	held_ += bytes;
+}
+
+void MSSQLResultStream::AccountMemory(BufferManager &buffers, idx_t threads) {
+	const idx_t share = buffers.GetMaxMemory() / (threads * IN_FLIGHT_SHARE_PARTS);
+	payload_budget_ = std::max<idx_t>(std::min<idx_t>(mssql::codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES, share),
+									  idx_t(MIN_PAYLOAD_BUDGET_BYTES));
+	memory_.reset(new InFlightMemory(buffers, context_name_));
+	parser_.SetMemoryHook(memory_.get());
+	stager_.SetMemoryHook(memory_.get());
+	stager_.SetPayloadBudget(payload_budget_);
+}
+
 idx_t MSSQLResultStream::FillChunk(DataChunk &chunk) {
 	PhaseTimer chunk_timer(timing_enabled_);
 
@@ -362,6 +387,13 @@ idx_t MSSQLResultStream::FillChunk(DataChunk &chunk) {
 		counters_.fill_read_ns += times.read_ns;
 		counters_.fill_process_ns += times.process_ns;
 		counters_.utf16_fallbacks += tds::encoding::Utf16FallbackCount() - utf16_fallbacks_at_entry;
+		counters_.peak_parser_bytes = std::max<uint64_t>(counters_.peak_parser_bytes, parser_.HeldBytes());
+		counters_.peak_staging_bytes = std::max<uint64_t>(counters_.peak_staging_bytes, stager_.HeldBytes());
+		uint64_t chunk_bytes = 0;
+		for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+			chunk_bytes += chunk.data[c].GetAllocationSize();
+		}
+		counters_.peak_chunk_bytes = std::max(counters_.peak_chunk_bytes, chunk_bytes);
 	}
 
 	return row_count;
@@ -438,9 +470,13 @@ idx_t MSSQLResultStream::ReadRows(DataChunk &chunk, bool staged, FillPhaseTimes 
 			// A MAX-typed column can stage megabytes per row, so a chunk is
 			// closed on staged BYTES as well as on rows. DataChunk is allowed
 			// to be short; without this, 2048 rows of large values would be
-			// buffered in full before DuckDB saw any of them.
+			// buffered in full before DuckDB saw any of them. Bounded columns
+			// count too where their worst cases reach the budget (spec 099 D3).
 			// The loop is left before this row is timed and counted in rows_read_, as it always was.
-			if (stager_.StagedBytesExceed(mssql::codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES)) {
+			if (stager_.StagedBytesExceed(payload_budget_)) {
+				// Spec 099 D5: the row is staged; its bytes in the parser given back before the chunk's heap (a buffer
+				// grown past twice the budget: a long row, not the usual chunk's).
+				parser_.ReleaseRawRow(payload_budget_ * 2);
 				break;
 			}
 		} else {
@@ -799,6 +835,11 @@ void MSSQLResultStream::PrintDebugCounters() {
 			(unsigned long long)(counters_.fill_read_ns / 1000),
 			(unsigned long long)(counters_.fill_process_ns / 1000));
 
+	fprintf(stderr,
+			"[MSSQL COUNTERS]   in flight, peak: parser=%lluB staging=%lluB chunk=%lluB (the chunk's DuckDB's)\n",
+			(unsigned long long)counters_.peak_parser_bytes, (unsigned long long)counters_.peak_staging_bytes,
+			(unsigned long long)counters_.peak_chunk_bytes);
+
 	// Per-row breakdown — the form spec 055 D0 actually needs. `unaccounted` is
 	// total minus the three measured phases: chunk setup/teardown, the loop
 	// itself, and the timing calls that remain when timing is on.
@@ -903,7 +944,16 @@ bool MSSQLResultStream::ReadMoreData(int timeout_ms) {
 		return false;
 	}
 	if (payload_length > 0) {
-		parser_.Feed(payload, payload_length);
+		try {
+			parser_.Feed(payload, payload_length);
+		} catch (OutOfMemoryException &) {
+			// Spec 099 D4: the packet has left the socket and is not in the parser, so the response can be neither
+			// read on nor drained (its framing lost): the connection is closed, never drained or reused. A refusal
+			// while a row is staged or its chunk's heap is allocated keeps the row whole in the parser: drained.
+			connection_->Close();
+			state_ = MSSQLResultStreamState::Error;
+			throw;
+		}
 	}
 
 	return true;
@@ -951,6 +1001,9 @@ void MSSQLResultStream::DrainAfterCancel() {
 	// SQL Server may have data in TCP buffer that arrives after ATTENTION.
 	// Enable skip mode - ROW tokens skipped without parsing values (much faster)
 	parser_.SetSkipMode(true);
+	// Spec 099 D1: what a drain reads is discarded, and a drain must not fail -- it runs from the destructor too, where
+	// a refusal would end the process: the parser's growth is not accounted from here on.
+	parser_.SetMemoryHook(nullptr);
 
 	int read_count = 0;
 	int token_count = 0;
@@ -1032,6 +1085,7 @@ void MSSQLResultStream::DrainRemainingTokens() {
 	// Similar to DrainAfterCancel but without sending ATTENTION signal.
 	// SQL Server is already sending the remaining data — we just consume it.
 	parser_.SetSkipMode(true);
+	parser_.SetMemoryHook(nullptr);	 // spec 099 D1: as DrainAfterCancel's
 
 	auto start = std::chrono::steady_clock::now();
 	auto timeout = std::chrono::milliseconds(cancel_timeout_ms_);

@@ -51,11 +51,28 @@ void TokenParser::Reset() {
 	raw_row_length_ = 0;
 }
 
+void TokenParser::ReserveFor(size_t length) {
+	const size_t capacity = buffer_.capacity();
+	if (buffer_.size() + length <= capacity) {
+		return;
+	}
+	const size_t next = std::max(buffer_.size() + length, capacity * 2);
+	if (memory_) {
+		memory_->Grow(next);  // the new buffer whole, the old one beside it while it is copied; throws to refuse
+	}
+	buffer_.reserve(next);
+	if (memory_ && capacity > 0) {
+		memory_->Shrink(capacity);
+	}
+}
+
 void TokenParser::Feed(const uint8_t *data, size_t length) {
+	ReserveFor(length);
 	buffer_.insert(buffer_.end(), data, data + length);
 }
 
 void TokenParser::Feed(const std::vector<uint8_t> &data) {
+	ReserveFor(data.size());
 	buffer_.insert(buffer_.end(), data.begin(), data.end());
 }
 
@@ -69,6 +86,26 @@ void TokenParser::CompactBuffer() {
 	if (buffer_pos_ > buffer_.size() / 2 && buffer_pos_ > 4096) {
 		buffer_.erase(buffer_.begin(), buffer_.begin() + buffer_pos_);
 		buffer_pos_ = 0;
+	}
+}
+
+void TokenParser::ReleaseRawRow(size_t keep) {
+	ConsumeBytes(pending_consume_);
+	pending_consume_ = 0;
+	// Spec 099 D5: a row longer than `keep` grew the buffer past what the rows after it need: given back, so its value
+	// is not held here while its chunk's heap is allocated. Rows within it keep their capacity (no regrowth per row).
+	// Only a buffer larger than what it keeps is replaced: under a low limit `keep` is below RETAINED_BYTES, and a
+	// capacity between the two would grow, not shrink (review of #772).
+	const size_t capacity = buffer_.capacity();
+	const size_t target = std::max<size_t>(buffer_.size() * 2, size_t(RETAINED_BYTES));
+	if (capacity > keep && buffer_.size() < capacity / 4 && target < capacity) {
+		std::vector<uint8_t> kept;
+		kept.reserve(target);
+		kept.insert(kept.end(), buffer_.begin(), buffer_.end());
+		buffer_.swap(kept);
+		if (memory_) {
+			memory_->Shrink(capacity - buffer_.capacity());
+		}
 	}
 }
 
