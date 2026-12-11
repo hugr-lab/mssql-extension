@@ -1,6 +1,7 @@
 #include "dml/ctas/mssql_physical_ctas.hpp"
 #include "catalog/mssql_catalog.hpp"
 #include "connection/mssql_connection_provider.hpp"
+#include "connection/mssql_settings.hpp"
 #include "copy/bcp_config.hpp"
 #include "mssql_counters.hpp"
 
@@ -132,11 +133,7 @@ unique_ptr<GlobalSinkState> MSSQLPhysicalCreateTableAs::GetGlobalSinkState(Clien
 		// so writer number two is in exactly the same position as writer number
 		// one, and there is nothing left for the cap to protect.
 		if (gstate->state.config.use_bcp && gstate->state.bcp_session.IsOwned()) {
-			Value pw;
-			int64_t configured = 0;
-			if (context.TryGetCurrentSetting("mssql_copy_parallel_writers", pw)) {
-				configured = pw.GetValue<int64_t>();
-			}
+			const int64_t configured = MSSQLSettingInt(context, "mssql_copy_parallel_writers");
 			// The same resolver COPY uses (spec 063 D1). CTAS answers OwnsTarget,
 			// which is what the paragraph above says in one word: it created the
 			// table, so the undo is dropping it and a transaction does not cap the

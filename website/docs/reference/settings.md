@@ -5,6 +5,8 @@ sidebar_position: 1
 
 # Configuration Reference
 
+A setting set to `NULL` takes its default: `SET mssql_query_timeout = NULL` is `RESET mssql_query_timeout`.
+
 ### Connection Pool Settings
 
 | Setting                    | Type    | Default | Range | Description                              |

@@ -1220,11 +1220,7 @@ string MSSQLCatalog::ResolveVarcharCollation(ClientContext &context, bool wants_
 		return string();
 	}
 
-	Value setting;
-	string requested;
-	if (context.TryGetCurrentSetting("mssql_utf8_collation", setting)) {
-		requested = setting.IsNull() ? string() : setting.ToString();
-	}
+	const string requested = MSSQLSettingString(context, "mssql_utf8_collation");
 	if (requested.empty()) {
 		// The documented way to ask for the pre-#225 behaviour deliberately.
 		return string();

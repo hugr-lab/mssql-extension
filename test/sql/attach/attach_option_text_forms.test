@@ -1,0 +1,156 @@
+# name: test/sql/attach/attach_option_text_forms.test
+# description: Every boolean and integer option of ATTACH (TYPE mssql) and (TYPE mssql_backup) in the forms DuckLake
+#   sends: its METADATA_PARAMETERS map's strings ('yes', '2') and its META_ options' own types (an INTEGER). A value
+#   that is not one is refused naming the option; a NULL (a NULL in the map arrives as NULL::VARCHAR) by DuckDB's
+#   binder. No server: the host does not resolve and every TYPE mssql ATTACH is lazy. The string options take any
+#   text; those checked before the network are refused naming the option.
+# group: [attach]
+
+require mssql
+
+foreach opt catalog order_pushdown spatial_validate remote_pushdown native_types client_transcode skip_on_error
+
+statement ok
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_${opt} (TYPE mssql, lazy_validation 'true', ${opt} 'yes');
+
+statement ok
+DETACH tf_${opt};
+
+statement ok
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_${opt} (TYPE mssql, lazy_validation 1, ${opt} 0);
+
+statement ok
+DETACH tf_${opt};
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_${opt} (TYPE mssql, lazy_validation 'true', ${opt} 'maybe');
+----
+expects a boolean (true/false, yes/no, 1/0), got 'maybe'
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_${opt} (TYPE mssql, lazy_validation 'true', ${opt} NULL::VARCHAR);
+----
+NULL is not supported as a valid option for ATTACH option
+
+endloop
+
+# The refusal names the option (the loop's expected text cannot hold its name).
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_named (TYPE mssql, lazy_validation 'true', client_transcode 'maybe');
+----
+ATTACH option 'client_transcode' expects a boolean
+
+# preload is read as given: 'yes' beside a lazy ATTACH is the contradiction it is refused for, 'no' is not.
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_preload (TYPE mssql, lazy_validation 'true', preload 'yes');
+----
+preload
+
+statement ok
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_preload (TYPE mssql, lazy_validation 'true', preload 'no');
+
+statement ok
+DETACH tf_preload;
+
+# The integer option. Read as given: 2 beside a lazy ATTACH is the contradiction it is refused for, 0 is not.
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_minc (TYPE mssql, lazy_validation 'true', min_connections '2');
+----
+min_connections and lazy_validation contradict each other
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_minc (TYPE mssql, lazy_validation 'true', min_connections 2);
+----
+min_connections and lazy_validation contradict each other
+
+statement ok
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_minc (TYPE mssql, lazy_validation 'true', min_connections '0');
+
+statement ok
+DETACH tf_minc;
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_minc (TYPE mssql, lazy_validation 'true', min_connections 'two');
+----
+ATTACH option 'min_connections' expects an integer, got 'two'
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_minc (TYPE mssql, lazy_validation 'true', min_connections '-1');
+----
+min_connections must be 0 or more
+
+# The string options, all at once as text.
+statement ok
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_str (TYPE mssql, lazy_validation 'true', schema_filter '^(dbo|sales)$', table_filter 't', default_schema 'sales', transaction_isolation 'read_committed', datetime2_7_as 'timestamp', geometry_as 'wkb', application_name 'tf');
+
+statement ok
+DETACH tf_str;
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_str (TYPE mssql, lazy_validation 'true', geometry_as 'png');
+----
+geometry_as
+
+statement error
+ATTACH 'Server=unreachable.invalid,1433;Database=db;User Id=u;Password=p' AS tf_str (TYPE mssql, lazy_validation 'true', datetime2_7_as 'date');
+----
+datetime2_7_as
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE 'tf\_%' ESCAPE '\';
+----
+0
+
+# TYPE mssql_backup: its boolean options in the same forms.
+foreach opt history recovery strict_layout sweep
+
+statement ok
+ATTACH 'test/data/backup/full.bak' AS tfb_${opt} (TYPE mssql_backup, ${opt} 'yes');
+
+query I
+SELECT count(*) FROM tfb_${opt}.dbo.items;
+----
+2000
+
+statement ok
+DETACH tfb_${opt};
+
+statement ok
+ATTACH 'test/data/backup/full.bak' AS tfb_${opt} (TYPE mssql_backup, ${opt} 0);
+
+statement ok
+DETACH tfb_${opt};
+
+statement error
+ATTACH 'test/data/backup/full.bak' AS tfb_${opt} (TYPE mssql_backup, ${opt} 'maybe');
+----
+expects a boolean (true/false, yes/no, 1/0), got 'maybe'
+
+statement error
+ATTACH 'test/data/backup/full.bak' AS tfb_${opt} (TYPE mssql_backup, ${opt} NULL::VARCHAR);
+----
+NULL is not supported as a valid option for ATTACH option
+
+endloop
+
+statement error
+ATTACH 'test/data/backup/full.bak' AS tfb_named (TYPE mssql_backup, sweep 'maybe');
+----
+(TYPE mssql_backup): sweep expects a boolean
+
+# Its string options as text.
+statement ok
+ATTACH 'test/data/backup/full.bak' AS tfb_str (TYPE mssql_backup, fuzzy 'ignore', geometry_as 'wkb', json_as 'variant', datetime2_7_as 'timestamp', schema_filter '^dbo$');
+
+query I
+SELECT count(*) FROM tfb_str.dbo.items;
+----
+2000
+
+statement ok
+DETACH tfb_str;
+
+statement error
+ATTACH 'test/data/backup/full.bak' AS tfb_str (TYPE mssql_backup, fuzzy 'maybe');
+----
+fuzzy 'maybe' is not 'warn', 'error' or 'ignore'

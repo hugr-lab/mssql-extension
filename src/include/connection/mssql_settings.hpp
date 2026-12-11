@@ -59,6 +59,20 @@ struct MSSQLStatisticsConfig {
 
 // Register all MSSQL pool settings with DuckDB
 void RegisterMSSQLSettings(ExtensionLoader &loader);
+//! The same into a database's config: what a C++ test that runs the extension's code in a DuckDB without it
+//! loaded calls, since a setting is read only as registered (MSSQLSettingValue).
+void RegisterMSSQLSettings(DBConfig &config);
+
+//! The value of the registered setting `name` as `context` reads it, in the setting's type and never NULL:
+//! its registered default when it is not set or set to NULL (`SET x = NULL` is `RESET x`; DuckDB stores the
+//! NULL, and a value given at open is stored with no validation). Every read of an mssql_* setting goes
+//! through these.
+Value MSSQLSettingValue(ClientContext &context, const char *name);
+bool MSSQLSettingBool(ClientContext &context, const char *name);
+int64_t MSSQLSettingInt(ClientContext &context, const char *name);
+string MSSQLSettingString(ClientContext &context, const char *name);
+//! The same for the database's own (GLOBAL) value, where no ClientContext is at hand.
+bool MSSQLSettingBool(const DBConfig &config, const char *name);
 
 // Load current pool configuration from context settings
 MSSQLPoolConfig LoadPoolConfig(ClientContext &context);

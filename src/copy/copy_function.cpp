@@ -3,6 +3,7 @@
 #include "codec/clr/spatial_codec.hpp"
 #include "codec/clr/spatial_validate.hpp"
 #include "connection/mssql_login_retry.hpp"
+#include "connection/mssql_settings.hpp"
 
 #include <mutex>
 
@@ -649,11 +650,7 @@ static void ResolveTablock(BCPCopyConfig &config) {
 // correctness question, not a tuning one.
 static idx_t ParallelWriterLimit(ClientContext &context, MSSQLCatalog &mssql_catalog, const BCPCopyTarget &target,
 								 bool transaction_pinned) {
-	Value pw;
-	int64_t configured = 0;
-	if (context.TryGetCurrentSetting("mssql_copy_parallel_writers", pw)) {
-		configured = pw.GetValue<int64_t>();
-	}
+	const int64_t configured = MSSQLSettingInt(context, "mssql_copy_parallel_writers");
 	const auto policy =
 		MSSQLResolveLoadPolicy(target.is_temp_table, transaction_pinned, MSSQLLoadTransactionRole::JoinsTransaction,
 							   configured, static_cast<uint64_t>(context.db->NumberOfThreads()),

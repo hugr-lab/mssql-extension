@@ -1,5 +1,6 @@
 #include "connection/mssql_connection_provider.hpp"
 #include "connection/mssql_login_retry.hpp"
+#include "connection/mssql_settings.hpp"
 
 #include "catalog/mssql_catalog.hpp"
 #include "catalog/mssql_transaction.hpp"
@@ -156,11 +157,7 @@ bool ConnectionProvider::HasUsedAnyMSSQLCatalogInTransaction(ClientContext &cont
 //===----------------------------------------------------------------------===//
 
 bool ConnectionProvider::ShouldResetOnRelease(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_reset_connection", val)) {
-		return val.GetValue<bool>();
-	}
-	return tds::DEFAULT_RESET_CONNECTION;
+	return MSSQLSettingBool(context, "mssql_reset_connection");
 }
 
 //===----------------------------------------------------------------------===//

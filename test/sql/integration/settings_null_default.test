@@ -1,0 +1,116 @@
+# name: test/sql/integration/settings_null_default.test
+# description: With every mssql_* setting set to NULL -- which reads as its default, `SET x = NULL` being `RESET x`
+#   -- every path that reads one runs as it does by default: an ATTACH (the pool, the login's features, the
+#   catalog's switches), scans with filters (a plain one, an expression, a join's), an ORDER BY with a LIMIT, INSERT
+#   by statements and by bulk load, UPDATE / DELETE by VALUES join and staged, CTAS, COPY, mssql_exec. Before, a
+#   reader took the NULL as its type: an internal error, which invalidates the database.
+#   The list of settings is test/sql/mssql_settings_null.test's.
+# group: [mssql]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+foreach name mssql_connection_limit mssql_connection_cache mssql_reset_connection mssql_connection_timeout mssql_login7_max_packet mssql_tds_packet_size mssql_utf8_support mssql_vector_support mssql_warn_non_utf8_collation mssql_test_fail_metadata_after_rows mssql_test_dml_platform mssql_test_force_intersect_join_form mssql_test_fail_parse_after_tokens mssql_browser_timeout_seconds mssql_named_instance_resolution mssql_idle_timeout mssql_min_connections mssql_acquire_timeout mssql_attach_validation_timeout mssql_query_timeout mssql_metadata_timeout mssql_catalog_cache_ttl mssql_exec_invalidate_cache mssql_scan_parameterize_filters mssql_join_filter_pushdown mssql_pushdown_join_rows_threshold mssql_pushdown_min_rows mssql_enable_statistics mssql_statistics_level mssql_statistics_use_dbcc mssql_statistics_cache_ttl_seconds mssql_insert_batch_size mssql_insert_max_rows_per_statement mssql_insert_max_sql_bytes mssql_insert_use_returning_output mssql_insert_use_bcp mssql_insert_bcp_threshold mssql_dml_batch_size mssql_dml_stage_threshold mssql_dml_pushdown mssql_dml_max_parameters mssql_dml_use_prepared mssql_ctas_drop_on_failure mssql_ctas_text_type mssql_default_string_length mssql_utf8_collation mssql_catalog_native_types mssql_default_table_kind mssql_ctas_use_bcp mssql_copy_flush_rows mssql_copy_parallel_writers mssql_copy_tablock mssql_order_pushdown mssql_remote_pushdown mssql_backup_cache mssql_backup_sweep mssql_spatial_validate mssql_backup_strict_layout mssql_backup_fuzzy mssql_backup_change_hash mssql_client_transcode mssql_datetime2_7_as mssql_convert_varchar_max
+
+statement ok
+SET ${name} = NULL;
+
+endloop
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS snd (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('snd', 'DROP TABLE IF EXISTS dbo.snd_t; DROP TABLE IF EXISTS dbo.snd_ctas; DROP TABLE IF EXISTS dbo.snd_copy; CREATE TABLE dbo.snd_t (id int PRIMARY KEY, name nvarchar(20), v varchar(20))');
+
+# INSERT: statements, then a bulk load (past mssql_insert_bcp_threshold's default).
+statement ok
+INSERT INTO snd.dbo.snd_t VALUES (1, 'a', 'x'), (2, 'b', 'y');
+
+statement ok
+INSERT INTO snd.dbo.snd_t SELECT i, 'n' || i, 'v' || i FROM range(3, 5003) t(i);
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t;
+----
+5002
+
+# Filters: a constant comparison, an expression (the encoder's dry run and its parameters), a join's.
+query I
+SELECT count(*) FROM snd.dbo.snd_t WHERE id > 5000;
+----
+2
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t WHERE abs(id) > 5000;
+----
+2
+
+statement ok
+CREATE TEMP TABLE snd_keys AS SELECT * FROM (VALUES (1), (2), (3)) k(id);
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t t JOIN snd_keys k ON t.id = k.id;
+----
+3
+
+query I
+SELECT id FROM snd.dbo.snd_t ORDER BY id DESC LIMIT 1;
+----
+5002
+
+# UPDATE / DELETE: by VALUES join, then staged (past mssql_dml_stage_threshold's default).
+statement ok
+UPDATE snd.dbo.snd_t SET name = 'u' WHERE id <= 10;
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t WHERE name = 'u';
+----
+10
+
+statement ok
+UPDATE snd.dbo.snd_t SET v = 'w' WHERE id <= 2000;
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t WHERE v = 'w';
+----
+2000
+
+statement ok
+DELETE FROM snd.dbo.snd_t WHERE id > 5000;
+
+query I
+SELECT count(*) FROM snd.dbo.snd_t;
+----
+5000
+
+# CTAS and COPY.
+statement ok
+CREATE TABLE snd.dbo.snd_ctas AS SELECT i AS id, 'c' || i AS s FROM range(100) t(i);
+
+query I
+SELECT count(*) FROM snd.dbo.snd_ctas;
+----
+100
+
+statement ok
+COPY (SELECT i AS id, 'c' || i AS s FROM range(100) t(i)) TO 'mssql://snd/dbo/snd_copy' (FORMAT 'bcp');
+
+query I
+SELECT count(*) FROM snd.dbo.snd_copy;
+----
+100
+
+statement ok
+SELECT mssql_exec('snd', 'DROP TABLE dbo.snd_t; DROP TABLE dbo.snd_ctas; DROP TABLE dbo.snd_copy');
+
+statement ok
+DETACH snd;
+
+foreach name mssql_connection_limit mssql_connection_cache mssql_reset_connection mssql_connection_timeout mssql_login7_max_packet mssql_tds_packet_size mssql_utf8_support mssql_vector_support mssql_warn_non_utf8_collation mssql_test_fail_metadata_after_rows mssql_test_dml_platform mssql_test_force_intersect_join_form mssql_test_fail_parse_after_tokens mssql_browser_timeout_seconds mssql_named_instance_resolution mssql_idle_timeout mssql_min_connections mssql_acquire_timeout mssql_attach_validation_timeout mssql_query_timeout mssql_metadata_timeout mssql_catalog_cache_ttl mssql_exec_invalidate_cache mssql_scan_parameterize_filters mssql_join_filter_pushdown mssql_pushdown_join_rows_threshold mssql_pushdown_min_rows mssql_enable_statistics mssql_statistics_level mssql_statistics_use_dbcc mssql_statistics_cache_ttl_seconds mssql_insert_batch_size mssql_insert_max_rows_per_statement mssql_insert_max_sql_bytes mssql_insert_use_returning_output mssql_insert_use_bcp mssql_insert_bcp_threshold mssql_dml_batch_size mssql_dml_stage_threshold mssql_dml_pushdown mssql_dml_max_parameters mssql_dml_use_prepared mssql_ctas_drop_on_failure mssql_ctas_text_type mssql_default_string_length mssql_utf8_collation mssql_catalog_native_types mssql_default_table_kind mssql_ctas_use_bcp mssql_copy_flush_rows mssql_copy_parallel_writers mssql_copy_tablock mssql_order_pushdown mssql_remote_pushdown mssql_backup_cache mssql_backup_sweep mssql_spatial_validate mssql_backup_strict_layout mssql_backup_fuzzy mssql_backup_change_hash mssql_client_transcode mssql_datetime2_7_as mssql_convert_varchar_max
+
+statement ok
+RESET ${name};
+
+endloop

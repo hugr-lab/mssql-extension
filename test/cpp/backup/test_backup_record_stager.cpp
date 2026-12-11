@@ -18,6 +18,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/string_codec.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -239,6 +240,7 @@ std::vector<uint8_t> Utf16(const std::string &ascii) {
 int main() {
 	std::cout << "test_backup_record_stager (spec 085 PR 2d, task 15)" << std::endl;
 	DuckDB db(nullptr);
+	RegisterMSSQLSettings(DBConfig::GetConfig(*db.instance));  // the reader reads mssql_backup_strict_layout
 	Connection con(db);
 
 	// The committed sample: every row of both tables against samples.sql's expressions.

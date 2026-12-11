@@ -4,6 +4,7 @@
 #include "mssql_storage.hpp"
 
 #include "connection/instance_resolver.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -699,22 +700,14 @@ void MSSQLConnectionInfo::ResolveNamedInstance(ClientContext &context) {
 		return;
 	}
 
-	Value val;
-	bool enabled = true;
-	if (context.TryGetCurrentSetting("mssql_named_instance_resolution", val)) {
-		enabled = val.GetValue<bool>();
-	}
-	if (!enabled) {
+	if (!MSSQLSettingBool(context, "mssql_named_instance_resolution")) {
 		throw InvalidInputException(
 			"MSSQL Error: named-instance resolution is disabled; set mssql_named_instance_resolution=true "
 			"or connect with an explicit port (Server=host,port). Instance requested: '%s\\%s'",
 			host, instance_name);
 	}
 
-	int timeout_seconds = 3;
-	if (context.TryGetCurrentSetting("mssql_browser_timeout_seconds", val)) {
-		timeout_seconds = static_cast<int>(val.GetValue<int64_t>());
-	}
+	const int timeout_seconds = static_cast<int>(MSSQLSettingInt(context, "mssql_browser_timeout_seconds"));
 
 	auto resolved = mssql::InstanceResolver::Resolve(host, instance_name, timeout_seconds);
 	if (!resolved.ok) {

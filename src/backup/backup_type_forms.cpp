@@ -4,6 +4,7 @@
 
 #include "backup/backup_system_tables.hpp"
 #include "catalog/mssql_column_info.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -93,11 +94,7 @@ std::string Datetime2AsGiven(const std::string &value, const char *source) {
 }
 
 std::string Datetime2AsSetting(ClientContext &context) {
-	Value setting;
-	if (context.TryGetCurrentSetting("mssql_datetime2_7_as", setting) && !setting.IsNull()) {
-		return Datetime2AsGiven(setting.ToString(), "mssql_datetime2_7_as");
-	}
-	return std::string();
+	return Datetime2AsGiven(MSSQLSettingString(context, "mssql_datetime2_7_as"), "mssql_datetime2_7_as");
 }
 
 namespace {

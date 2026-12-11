@@ -6,6 +6,7 @@
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/day_ticks.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -68,10 +69,7 @@ void AddDiffParameter(TableFunction &function) {
 FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const char *function) {
 	std::string text = given;
 	if (text.empty()) {
-		Value value;
-		if (context.TryGetCurrentSetting("mssql_backup_fuzzy", value) && !value.IsNull()) {
-			text = value.ToString();
-		}
+		text = MSSQLSettingString(context, "mssql_backup_fuzzy");
 	}
 	FuzzyMode mode = FuzzyMode::Warn;
 	if (!text.empty() && !ParseFuzzyMode(text, mode)) {

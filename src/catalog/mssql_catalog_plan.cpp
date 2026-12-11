@@ -292,10 +292,7 @@ PhysicalOperator &MSSQLCatalog::PlanInsert(ClientContext &context, PhysicalPlanG
 		// bulk load does none of that unless told (InsertBulkHints).
 		bulk.insert_bulk_sql = mssql::BuildInsertBulkSql(bulk.target, bulk.columns, bulk.tablock, bulk.flush_rows,
 														 mssql::InsertBulkHints::StatementSemantics());
-		Value pw;
-		if (context.TryGetCurrentSetting("mssql_copy_parallel_writers", pw)) {
-			bulk.configured_writers = pw.GetValue<int64_t>();
-		}
+		bulk.configured_writers = MSSQLSettingInt(context, "mssql_copy_parallel_writers");
 	}
 
 	// Determine result types

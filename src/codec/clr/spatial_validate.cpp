@@ -1,6 +1,7 @@
 // Spec 093 T6: spatial_validate -- the spatial extension's ST_IsValid on a column of a chunk.
 
 #include "codec/clr/spatial_validate.hpp"
+#include "connection/mssql_settings.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -69,9 +70,7 @@ shared_ptr<SpatialValidator> ValidatorFor(ClientContext &context, int8_t catalog
 	} else if (catalog_option >= 0) {
 		validate = catalog_option == 1;
 	} else {
-		Value setting;
-		validate = context.TryGetCurrentSetting("mssql_spatial_validate", setting) && !setting.IsNull() &&
-				   setting.GetValue<bool>();
+		validate = MSSQLSettingBool(context, "mssql_spatial_validate");
 	}
 	return validate ? SpatialValidator::Bind(context) : nullptr;
 }
