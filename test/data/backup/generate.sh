@@ -22,6 +22,8 @@ OUT="${HERE}" VERSION="${VERSION}" FIXTURES=samples "${HERE}/../../backup/gen/ge
 OUT="${HERE}/switch_in" VERSION="${VERSION}" FIXTURES=switch_in "${HERE}/../../backup/gen/generate.sh"
 # One transaction held open across a full and a differential (spec 085 PR 5: D11's status, the log functions).
 OUT="${HERE}/open_tail" VERSION="${VERSION}" FIXTURES=open_tail "${HERE}/../../backup/gen/generate.sh"
+# A transaction open across a full on tables of every clustered key form: undo by key (spec 090 PR 4a, E27).
+OUT="${HERE}/undo_keys" VERSION="${VERSION}" FIXTURES=undo_keys "${HERE}/../../backup/gen/generate.sh"
 # Log backups whose log holds bulk-logged changes: a data stream in a log backup (E25).
 OUT="${HERE}/bulk_logged" VERSION="${VERSION}" FIXTURES=bulk_logged "${HERE}/../../backup/gen/generate.sh"
 # A full restored over its database between two fulls: a history break (review of #612).

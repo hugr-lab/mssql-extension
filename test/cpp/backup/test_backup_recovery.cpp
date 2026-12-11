@@ -68,6 +68,16 @@ static Bytes AsBytes(const std::string &s) {
 	return Bytes(s.begin(), s.end());
 }
 
+//! A key column of a fixed offset and length, ordered as `order` (RecoveryKeyColumn::order).
+static RecoveryKeyColumn FixedKey(int16_t offset, uint16_t length, char order, uint16_t null_bit = 0) {
+	RecoveryKeyColumn c;
+	c.offset = offset;
+	c.length = length;
+	c.order = order;
+	c.null_bit = null_bit;
+	return c;
+}
+
 //! A clustered modify's key element: 0x16, the int key, its column count and null bitmap.
 static Bytes KeyElement(uint32_t v) {
 	Bytes k = {0x16};
@@ -173,8 +183,7 @@ static void RecordChecks() {
 	RecoveryUnit heap;
 	RecoveryUnit clustered;
 	clustered.kind = RecoveryUnit::Kind::Clustered;
-	clustered.key.emplace_back(4, 4);
-	clustered.key_order = "s";
+	clustered.key.push_back(FixedKey(4, 4, 's'));
 	const Bytes lock = Four(0);
 
 	std::cout << "Redo of one record over a heap page" << std::endl;
@@ -744,8 +753,7 @@ static void RecoveryChecks() {
 	RecoveryPlan clustered_plan;
 	RecoveryUnit &cu = clustered_plan.units[UNIT];
 	cu.kind = RecoveryUnit::Kind::Clustered;
-	cu.key.emplace_back(4, 4);
-	cu.key_order = "s";
+	cu.key.push_back(FixedKey(4, 4, 's'));
 	cu.table = "dbo.c";
 
 	std::cout << "Recovery of a built tail: redo and the LSN rule" << std::endl;
@@ -901,8 +909,7 @@ static void RecoveryChecks() {
 		plan.allocation = true;
 		RecoveryUnit &su = plan.units[SAU];
 		su.kind = RecoveryUnit::Kind::Clustered;
-		su.key.emplace_back(4, 8);
-		su.key_order = "s";
+		su.key.push_back(FixedKey(4, 8, 's'));
 		su.table = "sys.sysallocunits";
 		std::string row("\x10\x00\x45\x00", 4);
 		row.append(std::string("\x00\x00\x09\x01\x00\x00\x00\x01", 8));
@@ -1224,14 +1231,16 @@ static void RecoveryChecks() {
 		const RecoveredState g = RecoverBuilt(expunged, gone, clustered_plan);
 		Check(g.unrecoverable.empty() && PageInts(g) == "1,3,5",
 			  "a deleted row whose ghost is gone re-inserted in key order: " + PageInts(g));
-		// A clustered insert undone: found by its key and removed.
+		// A clustered insert undone: found by its key and made a ghost, as the server's compensation leaves it.
 		std::map<uint64_t, Page> two = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
 		BuiltTail insert;
 		insert.Mark(2, log_op::BEGIN_XACT, 42);
 		insert.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(2)), Bytes(), Four(0)}), 42);
 		const RecoveredState in = RecoverBuilt(insert, two, clustered_plan);
-		Check(in.unrecoverable.empty() && PageInts(in) == "1,3" && in.undone == 1,
-			  "an open clustered insert redone, then undone by its key: " + PageInts(in));
+		Check(in.unrecoverable.empty() && PageInts(in) == "1,2g,3" && in.undone == 1,
+			  "an open clustered insert redone, then undone by its key into a ghost, as the server's compensation "
+			  "leaves it: " +
+				  PageInts(in));
 
 		// NoteDefining: a MODIFY_ROW within the catalog row's ignored bytes (a counter) changes nothing; one whose key
 		// cannot be read names every table.
@@ -1430,15 +1439,14 @@ static void RecoveryChecks() {
 			model.tables.push_back(t);
 			const RecoveryUnit unit = PlanRecovery(model).units[UNIT];
 			std::string nulls;
-			for (uint16_t bit : unit.key_null_bits) {
-				nulls += "/null" + std::to_string(bit);
+			for (const auto &c : unit.key) {
+				nulls += c.null_bit ? "/null" + std::to_string(c.null_bit) : std::string();
 			}
-			return std::to_string(unit.key.size()) + (unit.undo_by_key ? "+undo" : "") + nulls;
+			return std::to_string(unit.key.size()) + nulls;
 		};
-		Check(planned_key(0x80) == "1+undo" && planned_key(0) == "1/null1",
-			  "a NOT NULL int key is read by undo; a nullable one only by redo's same-slot match, its null bit with "
-			  "it: " +
-				  planned_key(0x80) + ", " + planned_key(0));
+		Check(planned_key(0x80) == "1" && planned_key(0) == "1/null1",
+			  "an int key is read by undo, a nullable one with its null bit: " + planned_key(0x80) + ", " +
+				  planned_key(0));
 
 		// The owners' offsets come from the reader's literal layouts.
 		{
@@ -1468,8 +1476,7 @@ static void RecoveryChecks() {
 		// bytes zeros, inserted at the slot of a ghost of key 0 goes in before it -- not over it --, so the
 		// EXPUNGE_ROWS of the ghost after it removes the ghost, not the row of key 1: rows NULL and 1.
 		RecoveryPlan nullable = clustered_plan;
-		nullable.units[UNIT].undo_by_key = false;
-		nullable.units[UNIT].key_null_bits = {1};
+		nullable.units[UNIT].key[0].null_bit = 1;
 		std::map<uint64_t, Page> ghost_zero = {{key, CopyOf(DataPage({GhostRow(0), IntRow(1)}), 1)}};
 		BuiltTail null_insert;
 		null_insert.Mark(2, log_op::BEGIN_XACT, 66);
@@ -1494,18 +1501,19 @@ static void RecoveryChecks() {
 		const auto &nas = na.pages.count(key) ? na.pages.at(key).slots : std::vector<std::string>();
 		Check(na.unrecoverable.empty() && nas.size() == 2 && nas[0] == NullIntRow() && nas[1] == IntRow(1),
 			  "a NULL key re-inserted over its own ghost replaces it: " + PageInts(na));
-		// An open transaction on such a unit: its undo would look rows up by a nullable key -- unrecoverable.
+		// An open transaction on such a unit (spec 090 PR 4a): its insert of the NULL key undone by that key -- the
+		// row of NULL found, not the ghost of key 0 its bytes equal.
 		BuiltTail null_open;
 		null_open.Mark(2, log_op::BEGIN_XACT, 68);
 		null_open.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 68);
-		Check(RecoverBuilt(null_open, ghost_zero, nullable).unrecoverable.count(UNIT) == 1,
-			  "an open transaction on a unit of a nullable key: unrecoverable");
+		const RecoveredState no = RecoverBuilt(null_open, ghost_zero, nullable);
+		Check(no.unrecoverable.empty() && PageInts(no) == "0g,0g,1",
+			  "an open insert of a NULL key undone by its key (its ghost), beside a ghost of key 0: " + PageInts(no));
 
 		// A compensation re-inserting a row over its own ghost on a clustered unit whose key undo cannot read (a
 		// uniquifier): the ghost replaced, not shifted -- else every later record of the page lands a slot off.
 		RecoveryPlan keyless = clustered_plan;
 		keyless.units[UNIT].key.clear();
-		keyless.units[UNIT].key_order.clear();
 		std::map<uint64_t, Page> pair = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
 		BuiltTail undone_delete;
 		undone_delete.Mark(2, log_op::BEGIN_XACT, 63);
@@ -1639,6 +1647,504 @@ static void MapBoundChecks() {
 		  "the log map with no bound: the same records taken");
 }
 
+// ---------------------------------------------------------------- undo by key, every key shape (spec 090 PR 4a)
+static std::string Hex(const std::string &hex) {
+	std::string out;
+	for (size_t i = 0; hex != "-" && i + 1 < hex.size(); i += 2) {
+		out.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+	}
+	return out;
+}
+
+static RecoveryKeyColumn VarKey(int16_t n, char order, uint16_t null_bit = 0) {
+	RecoveryKeyColumn c;
+	c.offset = static_cast<int16_t>(-n);
+	c.order = order;
+	c.null_bit = null_bit;
+	return c;
+}
+
+static RecoveryKeyColumn UniquifierKey(int16_t n) {
+	RecoveryKeyColumn c = VarKey(n, 'u');
+	c.uniquifier = true;
+	return c;
+}
+
+static RecoveryKeyColumn BitKey(int16_t offset, uint8_t position) {
+	RecoveryKeyColumn c = FixedKey(offset, 1, 'u');
+	c.bit_column = true;
+	c.bit_position = position;
+	return c;
+}
+
+//! A key of one column (RecoveryKeyOf's form): its NULL flag, then the value -- a variable one's length before it.
+static std::string OneKey(const RecoveryKeyColumn &c, const std::string &value, bool null = false) {
+	std::string k(1, null ? '\x01' : '\x00');
+	if (!null && c.offset < 0 && !c.uniquifier) {
+		k.push_back(static_cast<char>(value.size() & 0xff));
+		k.push_back(static_cast<char>(value.size() >> 8));
+	}
+	return null ? k : k + value;
+}
+
+//! A record of k_v's form (E27): a at 4, f char(10) at 8, the key varchar as its one variable column.
+static std::string VarRow(const std::string &key, uint32_t a) {
+	std::string r("\x30\x00\x12\x00", 4);
+	r.append(reinterpret_cast<const char *>(&a), 4);
+	r.append("x         ");
+	r.append("\x03\x00\x00\x01\x00", 5);
+	const uint16_t end = static_cast<uint16_t>(r.size() + 2 + key.size());
+	r.push_back(static_cast<char>(end & 0xff));
+	r.push_back(static_cast<char>(end >> 8));
+	return r + key;
+}
+
+//! The key element of a modify of a VarRow (E27's m1): an index record of the varchar alone.
+static Bytes VarKeyElement(const std::string &key) {
+	std::string e("\x36\x01\x00\x00\x01\x00", 6);
+	const uint16_t end = static_cast<uint16_t>(8 + key.size());
+	e.push_back(static_cast<char>(end & 0xff));
+	e.push_back(static_cast<char>(end >> 8));
+	return AsBytes(e + key);
+}
+
+//! The unit PlanRecovery makes of a clustered table of `columns` (one partition, one layout).
+static RecoveryUnit PlannedUnit(const std::vector<PhysicalColumn> &columns) {
+	CatalogModel model;
+	CatalogTable t;
+	t.schema_name = "dbo";
+	t.name = "k";
+	t.shape = TableShape::Clustered;
+	CatalogUnit cu;
+	cu.unit.auid = UNIT;
+	cu.unit.type = 1;
+	cu.unit.owner_id = 0x0100000000640000ull;
+	cu.index_id = 1;
+	t.units.push_back(cu);
+	CatalogPartition part;
+	part.rowset_id = cu.unit.owner_id;
+	part.layout = 0;
+	t.partitions.push_back(part);
+	RowsetLayout layout;
+	layout.table = "dbo.k";
+	layout.columns = columns;
+	t.layouts.push_back(layout);
+	model.tables.push_back(t);
+	return PlanRecovery(model).units[UNIT];
+}
+
+static PhysicalColumn Column(const char *name, uint8_t xtype, int16_t offset, uint16_t null_bit, int16_t ordkey,
+							 uint32_t status, uint16_t length = 0) {
+	PhysicalColumn c;
+	c.name = name;
+	c.xtype = xtype;
+	c.offset = offset;
+	c.null_bit = null_bit;
+	c.ordkey = ordkey;
+	c.status = status;
+	c.length = length;
+	return c;
+}
+
+//! A VarRow as a ghost (its record type 6).
+static std::string GhostVarRow(const std::string &key, uint32_t a) {
+	std::string r = VarRow(key, a);
+	r[0] = static_cast<char>((r[0] & ~0x0e) | (RECORD_GHOST_DATA << 1));
+	return r;
+}
+
+static void KeyChecks() {
+	constexpr uint8_t CLUSTERED = 0x02, GHOST = 0x13;
+	std::cout << "Undo by key: a unit's key planned from its layout (k_vu's sysrscols, E27)" << std::endl;
+	{
+		// A nullable varchar (the second variable column), an int, a descending bit, a fixed CLR type, the uniquifier
+		// (status 0x90, the first variable column, the key's last).
+		PhysicalColumn bit = Column("b", XTYPE_BIT, 8, 4, 3, 0x88);
+		bit.bit_position = 2;
+		const RecoveryUnit u =
+			PlannedUnit({Column("u", XTYPE_INT, -1, 1, 5, 0x90), Column("s", XTYPE_VARCHAR, -2, 2, 1, 0),
+						 Column("n", XTYPE_INT, 4, 3, 2, 0x80), bit, Column("clr", XTYPE_CLR, 9, 5, 4, 0x80, 6),
+						 Column("v", XTYPE_INT, 15, 6, 0, 0x80)});
+		const bool shape = u.key.size() == 5 && u.key[0].offset == -2 && u.key[0].null_bit == 2 &&
+						   u.key[0].order == '?' && u.key[1].offset == 4 && u.key[1].length == 4 &&
+						   u.key[1].null_bit == 0 && u.key[1].order == 's' && u.key[2].bit_column &&
+						   u.key[2].bit_position == 2 && u.key[2].length == 1 && u.key[2].descending &&
+						   u.key[3].offset == 9 && u.key[3].length == 6 && u.key[3].order == 'b' &&
+						   u.key[4].uniquifier && u.key[4].offset == -1 && u.key[4].order == 'u';
+		Check(shape, "a key of every form planned in key order, the uniquifier last, a fixed CLR type by its bytes");
+	}
+
+	std::cout << "Undo by key: a key read from a record and from a modify's key element (E27, 2022)" << std::endl;
+	{
+		// Each a row's record and the key element of a modify of it, measured: the same key from both.
+		struct Measured {
+			const char *what;
+			std::vector<RecoveryKeyColumn> key;
+			const char *record;
+			const char *element;
+		};
+		RecoveryKeyColumn desc = FixedKey(8, 4, 's');
+		desc.descending = true;
+		const std::vector<Measured> cases = {
+			{"a varchar key",
+			 {VarKey(1, '?')},
+			 "30001200f90300007820202020202020202003000001001f006b65792d3137",
+			 "3601000001000e006b65792d3137"},
+			{"an int and a uniquifier of 1",
+			 {FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "3000160002000000ef030000782020202020202020200400000100210001000000",
+			 "36020000000200000100100001000000"},
+			{"an int and a uniquifier of 0, left out of the record",
+			 {FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "1000160001000000eb03000078202020202020202020040000",
+			 "36010000000200000100100000000000"},
+			{"a NULL key, its record's bytes not zeros",
+			 {FixedKey(4, 4, 's', 1)},
+			 "1000160006000000e903000078202020202020202020030001",
+			 "1600000000010001"},
+			{"a nullable key's value",
+			 {FixedKey(4, 4, 's', 1)},
+			 "1000160009000000f103000078202020202020202020030000",
+			 "1609000000010000"},
+			{"an ascending and a descending int",
+			 {FixedKey(4, 4, 's'), desc},
+			 "10001000020000000c000000f4030000030000",
+			 "16020000000c000000020000"},
+			{"a NULL varchar, an int and a uniquifier the record leaves out",
+			 {VarKey(2, '?', 2), FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "10000c000e000000f6030000040002",
+			 "360e00000003000102000e00120000000000"},
+			{"a varchar, an int and a uniquifier stored empty",
+			 {VarKey(2, '?', 2), FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "30000c000a000000f20300000400000200150017006732",
+			 "360a000000030000020010001400673200000000"},
+			{"two bit columns around an int, packed in one byte",
+			 {BitKey(4, 0), FixedKey(5, 4, 's'), BitKey(4, 1)},
+			 "10000d000f07000000ef030000050000",
+			 "162707000000030000"},
+			{"a tinyint, a smallint, a bit and an int in key order",
+			 {FixedKey(4, 1, 'u'), FixedKey(5, 2, 's'), BitKey(7, 0), FixedKey(8, 4, 's')},
+			 "100010000209000109000000f1030000050000",
+			 "160209000109000000040000"},
+		};
+		for (const auto &m : cases) {
+			RecoveryUnit u;
+			u.kind = RecoveryUnit::Kind::Clustered;
+			u.key = m.key;
+			const std::string element = Hex(m.element);
+			const std::string from_record = RecoveryKeyOf(u, Hex(m.record));
+			const std::string from_element =
+				RecoveryIndexKey(u, reinterpret_cast<const uint8_t *>(element.data()), element.size());
+			Check(!from_record.empty() && from_record == from_element,
+				  std::string(m.what) + ": the record's key is the key element's");
+		}
+		// The NULL key is not the key of the value its bytes hold, nor of 0.
+		RecoveryUnit nullable;
+		nullable.key = {FixedKey(4, 4, 's', 1)};
+		Check(RecoveryKeyOf(nullable, Hex("1000160006000000e903000078202020202020202020030001")) ==
+				  OneKey(nullable.key[0], "", true),
+			  "a NULL key is its flag alone, whatever bytes the record keeps");
+		// A record shorter than its key, or a variable column stored off row: no key.
+		RecoveryUnit var;
+		var.key = {VarKey(1, '?')};
+		std::string off_row = Hex("30001200f90300007820202020202020202003000001001f806b65792d3137");
+		Check(RecoveryKeyOf(var, off_row).empty() && RecoveryKeyOf(var, Hex("3000")).empty() &&
+				  RecoveryKeyOf(RecoveryUnit(), off_row).empty(),
+			  "no key from a record that does not hold one");
+	}
+
+	std::cout << "Undo by key: the index's order of every key type (E27: the server's leaf order, 2022)" << std::endl;
+	{
+		struct Vector {
+			const char *type;
+			char order;
+			const char *a;
+			const char *b;
+		};
+		static const Vector VECTORS[] = {
+			{"guid", 'g', "00000000000000000000000000000000", "00000001000000000000000000000000"},
+			{"guid", 'g', "b02300aeb6e82e44ab088323d24e7c7f", "836188256fb1064a9ba08329c4b1c507"},
+			{"guid", 'g', "0ede2754872c304c9281ffe46efab4a6", "ffffffffffffffffffffffffffffffff"},
+			{"money", 's', "0000000000000080", "00ae959d7d7dfeff"},
+			{"money", 's', "08614218ee020000", "8014307e26030000"},
+			{"money", 's', "856142bc447a0100", "ffffffffffffff7f"},
+			{"money", 's', "ffffffffffffffff", "0000000000000000"},
+			{"smallmoney", 's', "9a97f288", "6718e389"},
+			{"smallmoney", 's', "64b76fff", "8a4cb6ff"},
+			{"smallmoney", 's', "79c0fe76", "56e02e77"},
+			{"smallmoney", 's', "0631ebff", "b6b15a00"},
+			{"decimal9", 'd', "0077cb743b", "00a84e673b"},
+			{"decimal9", 'd', "00d9416401", "00dd5d6101"},
+			{"decimal9", 'd', "01bfdb6d3b", "01c491843b"},
+			{"decimal9", 'd', "00aab10b00", "0118660100"},
+			{"decimal28", 'd', "0037fa0fcc6ac80a5720437212", "0090dca75863a7c6072ebfa210"},
+			{"decimal28", 'd', "01b7d51efa407b48c914790600", "01eeff4ae2b9ff0f7a76010700"},
+			{"decimal28", 'd', "01ee66c9dfe9feec99c8415e11", "010014f7a6f9c9422a504ca611"},
+			{"decimal28", 'd', "006e23d8747e2be636b1090000", "018028306c2374f2b792130000"},
+			{"numeric38", 'd', "00800d52522b6cdb4a3a17e3a59e2f0100", "0058a6e1d04ca0a90e3fbb50d3b50a0100"},
+			{"numeric38", 'd', "0100105235c6b045f489f7a7e205000000", "011048db4df90ed32a5d2adf3707000000"},
+			{"numeric38", 'd', "01c4231e85fb1ab0bb3cfd1f3230350100", "01801b3813a1d2487018b9c5a9d8370100"},
+			{"numeric38", 'd', "0001000000000000000000000000000000", "0100000000000000000000000000000000"},
+			{"float", 'f', "9c7500883ce437fe", "f86354e70171f1c9"},
+			{"float", 'f', "13f0095e78f3b139", "2bd39d757589b239"},
+			{"float", 'f', "6994bc66a806f449", "9c7500883ce4377e"},
+			{"float", 'f', "59f3f8c21f6ea581", "0000000000000000"},
+			{"real", 'f', "aaa928ee", "59011eee"},
+			{"real", 'f', "ef35ea2b", "85c00c2c"},
+			{"real", 'f', "3cff0d6e", "3122486e"},
+			{"real", 'f', "499a57ab", "ef35ea2b"},
+			{"datetime", 't', "656e6b010868ffff", "81ccf9005e6affff"},
+			{"datetime", 't', "15e77c0115b81600", "dad36a0177bb1600"},
+			{"datetime", 't', "7831a000c4202d00", "5b40ed0026222d00"},
+			{"datetime", 't', "debfde00a8faffff", "c68fbe00770a0000"},
+			{"smalldatetime", 'm', "27021800", "b8035f00"},
+			{"smalldatetime", 'm', "39043b7b", "1f05757b"},
+			{"smalldatetime", 'm', "230428fd", "5904b6fd"},
+			{"date", 'u', "a80800", "681500"},
+			{"date", 'u', "1de51a", "84e61a"},
+			{"date", 'u', "0d8f37", "8b9337"},
+			{"time7", 'u', "c553744a00", "666f7e4a00"},
+			{"time7", 'u', "ba6ffa3f5f", "238adbac5f"},
+			{"time7", 'u', "38b74bdbc8", "61e83812c9"},
+			{"datetime2", '2', "6c30b195624f1000", "e434073520901500"},
+			{"datetime2", '2', "dd18bae49185c71b", "0ab4420a2f9cc81b"},
+			{"datetime2", '2', "70472ae45968ad37", "e49eb0c66c30b437"},
+			{"datetime2_0", '2', "274600110800", "ce7900aa1200"},
+			{"datetime2_0", '2', "acd20016191d", "c0b800201d1d"},
+			{"datetime2_0", '2', "271100a8b237", "c94c0128b737"},
+			{"datetimeoffset", 'o', "e44707f175b91f00c501", "36bb2329330323001300"},
+			{"datetimeoffset", 'o', "f6ed3bd97cbe801ceafd", "219aa18fb10e811cbdfe"},
+			{"datetimeoffset", 'o', "1444bd3fc70cad370a01", "2901599655bfb2379bfe"},
+			{"datetimeoffset", 'o', "e44707f175b91f00c501", "36bb2329330323001300"},
+			{"binary4", 'b', "0003f6d0", "0011d7ad"},
+			{"binary4", 'b', "7f9b8897", "7fb66429"},
+			{"binary4", 'b', "ff63e142", "ff8cc7da"},
+			{"varbinary", 'p', "-", "002e430adfec"},
+			{"varbinary", 'p', "86d7", "87"},
+			{"varbinary", 'p', "fff206", "fff3dc3fc2ebdd"},
+			{"varbinary", 'p', "00cbed98572f034b", "00d2a1"},
+			{"varbinary_equal", 'p', "-", "0000"},
+			{"varbinary_equal", 'p', "01", "010000"},
+			{"varbinary_equal", 'p', "00", "-"},
+			{"hierarchyid", 'h', "-", "2dea93e02110"},
+			{"hierarchyid", 'h', "bb71e0", "bb793ec939"},
+			{"hierarchyid", 'h', "c9fc3c68", "c9fc3c84"},
+			{"hierarchyid", 'h', "-", "2dea93e02110"}};
+		size_t ordered = 0, equal = 0, vectors = 0;
+		for (const auto &v : VECTORS) {
+			vectors++;
+			const bool variable = v.order == 'p' || v.order == 'h';
+			const std::string a = Hex(v.a), b = Hex(v.b);
+			RecoveryUnit u;
+			u.key = {variable ? VarKey(1, v.order) : FixedKey(4, static_cast<uint16_t>(a.size()), v.order)};
+			const std::string ka = OneKey(u.key[0], a), kb = OneKey(u.key[0], b);
+			if (std::string(v.type) == "varbinary_equal") {
+				equal += CompareRecoveryKeys(u, ka, kb) == 0 && CompareRecoveryKeys(u, kb, ka) == 0 ? 1 : 0;
+				continue;
+			}
+			const bool ok = CompareRecoveryKeys(u, ka, kb) < 0 && CompareRecoveryKeys(u, kb, ka) > 0 &&
+							CompareRecoveryKeys(u, ka, ka) == 0;
+			ordered += ok ? 1 : 0;
+			if (!ok) {
+				Check(false, std::string(v.type) + ": " + v.a + " before " + v.b);
+			}
+		}
+		Check(ordered + equal == vectors && equal == 3,
+			  std::to_string(ordered) + " neighbours of the server's leaf order ordered as it, " +
+				  std::to_string(equal) + " varbinary values equal padded with zero bytes");
+		// datetimeoffset: by its UTC instant (time, then date), the offset aside.
+		RecoveryUnit dto;
+		dto.key = {FixedKey(4, 10, 'o')};
+		const std::string early = OneKey(dto.key[0], Hex("6400000000"
+														 "0a0b0c"
+														 "5802")),	// time 100, +600
+			late = OneKey(dto.key[0], Hex("c800000000"
+										  "0a0b0c"
+										  "a8fd")),	 // time 200, -600
+			same = OneKey(dto.key[0], Hex("6400000000"
+										  "0a0b0c"
+										  "0000"));	 // time 100, +0
+		Check(CompareRecoveryKeys(dto, early, late) < 0 && CompareRecoveryKeys(dto, early, same) == 0,
+			  "datetimeoffset ordered by its UTC instant, two values equal at UTC equal whatever their offsets");
+		// Descending, and NULL: first ascending, last descending (the whole order reversed).
+		RecoveryUnit asc, des;
+		asc.key = {FixedKey(4, 4, 's', 1)};
+		des.key = asc.key;
+		des.key[0].descending = true;
+		const std::string null = OneKey(asc.key[0], "", true), five = OneKey(asc.key[0], Hex("05000000")),
+						  minus = OneKey(asc.key[0], Hex("fbffffff"));
+		Check(CompareRecoveryKeys(asc, null, minus) < 0 && CompareRecoveryKeys(asc, minus, five) < 0 &&
+				  CompareRecoveryKeys(des, five, minus) < 0 && CompareRecoveryKeys(des, minus, null) < 0 &&
+				  CompareRecoveryKeys(des, null, null) == 0,
+			  "ascending: NULL, -5, 5; descending: 5, -5, NULL");
+		// A string key: equal bytes are equal; any other pair is refused by name.
+		RecoveryUnit text;
+		text.key = {VarKey(1, '?')};
+		std::string refused;
+		try {
+			CompareRecoveryKeys(text, OneKey(text.key[0], "a"), OneKey(text.key[0], "b"));
+		} catch (FormatError &e) {
+			refused = e.what();
+		}
+		Check(CompareRecoveryKeys(text, OneKey(text.key[0], "a"), OneKey(text.key[0], "a")) == 0 &&
+				  refused.find("collation") != std::string::npos,
+			  "a string key: the same bytes equal, an order refused by name: " + refused);
+		// A key of another width than its type reads (a crafted catalog: a uniqueidentifier of 4 bytes): refused,
+		// never read past.
+		RecoveryUnit narrow;
+		narrow.key = {FixedKey(4, 4, 'g')};
+		std::string width;
+		try {
+			CompareRecoveryKeys(narrow, OneKey(narrow.key[0], Hex("01000000")), OneKey(narrow.key[0], Hex("02000000")));
+		} catch (FormatError &e) {
+			width = e.what();
+		}
+		Check(width.find("width") != std::string::npos, "a key value narrower than its type refused: " + width);
+	}
+
+	std::cout << "Undo by key over a built tail: a varchar key, a uniquifier, a re-insert in key order" << std::endl;
+	{
+		const uint64_t page = RecoveredState::PageKey(1, 100);
+		RecoveryPlan plan;
+		RecoveryUnit &u = plan.units[UNIT];
+		u.kind = RecoveryUnit::Kind::Clustered;
+		u.key = {VarKey(1, '?')};
+		u.table = "dbo.k_v";
+		// An open transaction: a modify of 'b' (its a 2 -> 20), a ghosting delete of 'c', an insert of 'bb' between
+		// them: each undone by its varchar key, newest first.
+		std::map<uint64_t, Page> copies = {
+			{page, CopyOf(DataPage({VarRow("a", 1), VarRow("b", 2), VarRow("c", 3)}), 1)}};
+		BuiltTail open;
+		open.Mark(2, log_op::BEGIN_XACT, 80);
+		open.Add(3, Row(log_op::MODIFY_ROW, CLUSTERED, 1, {Four(2), Four(20), VarKeyElement("b")}, 4, 4), 80);
+		open.Add(4, Row(log_op::DELETE_ROWS, GHOST, 2, {AsBytes(VarRow("c", 3))}), 80);
+		open.Add(5, Row(log_op::INSERT_ROWS, CLUSTERED, 2, {AsBytes(VarRow("bb", 9)), Bytes(), Four(0)}), 80);
+		const RecoveredState s = RecoverBuilt(open, copies, plan);
+		const auto &slots = s.pages.count(page) ? s.pages.at(page).slots : std::vector<std::string>();
+		Check(s.unrecoverable.empty() && slots.size() == 4 && slots[0] == VarRow("a", 1) &&
+				  slots[1] == VarRow("b", 2) && slots[2] == GhostVarRow("bb", 9) && slots[3] == VarRow("c", 3),
+			  "an open modify, delete and insert on a varchar key undone by it (the insert a ghost): " + PageInts(s));
+
+		// Rows of one key told apart by their uniquifier (an empty variable column of 0, a stored 1): a modify of the
+		// second undone on it, not on the first.
+		RecoveryPlan dup;
+		RecoveryUnit &d = dup.units[UNIT];
+		d.kind = RecoveryUnit::Kind::Clustered;
+		d.key = {FixedKey(4, 4, 's'), UniquifierKey(1)};
+		d.table = "dbo.k_u";
+		const std::string first = Hex("1000160001000000eb03000078202020202020202020040000"),	 // k 1, a 1003
+			second = Hex("3000160001000000ef030000782020202020202020200400000100210001000000");	 // k 1, a 1007, uniq 1
+		std::map<uint64_t, Page> pair = {{page, CopyOf(DataPage({first, second}), 1)}};
+		BuiltTail modify;
+		modify.Mark(2, log_op::BEGIN_XACT, 81);
+		modify.Add(
+			3,
+			Row(log_op::MODIFY_ROW, CLUSTERED, 1,
+				{AsBytes(Hex("ef030000")), AsBytes(Hex("57040000")), AsBytes(Hex("36010000000200000100100001000000"))},
+				8, 4),
+			81);
+		const RecoveredState m = RecoverBuilt(modify, pair, dup);
+		const auto &ms = m.pages.count(page) ? m.pages.at(page).slots : std::vector<std::string>();
+		Check(m.unrecoverable.empty() && ms.size() == 2 && ms[0] == first && ms[1] == second,
+			  "a modify of the row of uniquifier 1 undone on it, beside the row of 0");
+
+		// A row deleted with no ghost left (a delete that removed its slot): re-inserted in the index's order --
+		// varbinary's, zero-padded --, or refused by name for a string key.
+		RecoveryPlan bin = plan;
+		bin.units[UNIT].key = {VarKey(1, 'p')};
+		std::map<uint64_t, Page> three = {
+			{page, CopyOf(DataPage({VarRow(Hex("01"), 1), VarRow(Hex("0200"), 2), VarRow(Hex("03"), 3)}), 1)}};
+		BuiltTail removed;
+		removed.Mark(2, log_op::BEGIN_XACT, 82);
+		removed.Add(3, Row(log_op::DELETE_ROWS, CLUSTERED, 1, {AsBytes(VarRow(Hex("0200"), 2))}), 82);
+		const RecoveredState r = RecoverBuilt(removed, three, bin);
+		Check(r.unrecoverable.empty() && PageInts(r) == "1,2,3",
+			  "a varbinary row with no ghost re-inserted in the index's order: " + PageInts(r));
+		const RecoveredState t = RecoverBuilt(removed, three, plan);
+		Check(t.unrecoverable.count(UNIT) == 1 && t.unrecoverable.at(UNIT).find("collation") != std::string::npos,
+			  "a string key's row with no ghost: unrecoverable by name: " +
+				  (t.unrecoverable.count(UNIT) ? t.unrecoverable.at(UNIT) : std::string("(recovered)")));
+	}
+
+	std::cout << "A row inserted into a ghost's slot, by the server's mark (E27: INSERT_ROWS u16 @58, 0x2)"
+			  << std::endl;
+	{
+		RecoveryUnit u;
+		u.kind = RecoveryUnit::Kind::Clustered;
+		u.key = {VarKey(1, '?')};
+		// 'B' over the ghost of 'b' under a case-insensitive collation: marked, it takes the ghost's slot; unmarked
+		// (a key of other bytes, before the ghost), it goes in before it.
+		RecoveredPage marked = DataPage({VarRow("a", 1), GhostVarRow("b", 2), VarRow("c", 3)});
+		RecoveredPage unmarked = marked;
+		const std::string m =
+			Redo(marked, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 20)), Bytes(), Four(0)}, 0, 2), u);
+		const std::string n =
+			Redo(unmarked, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 20)), Bytes(), Four(0)}), u);
+		Check(m.empty() && marked.slots.size() == 3 && marked.slots[1] == VarRow("B", 20) && n.empty() &&
+				  unmarked.slots.size() == 4 && unmarked.slots[2] == GhostVarRow("b", 2),
+			  "a marked insert takes the ghost's slot whatever its key's bytes; an unmarked one goes in before it");
+		RecoveredPage live = DataPage({VarRow("a", 1), VarRow("b", 2)});
+		Check(Redo(live, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 20)), Bytes(), Four(0)}, 0, 2),
+				   u) == "an insert into a ghost's slot that holds no ghost",
+			  "a marked insert where no ghost is: refused");
+
+		// An open transaction deleting 'b' and inserting it again (marked): the insert undone back into the ghost, the
+		// delete then finds it -- a string key, never re-inserted by order.
+		const uint64_t page = RecoveredState::PageKey(1, 100);
+		RecoveryPlan plan;
+		plan.units[UNIT] = u;
+		plan.units[UNIT].table = "dbo.k_v";
+		std::map<uint64_t, Page> copies = {
+			{page, CopyOf(DataPage({VarRow("a", 1), VarRow("b", 2), VarRow("c", 3)}), 1)}};
+		BuiltTail again;
+		again.Mark(2, log_op::BEGIN_XACT, 90);
+		again.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 90);
+		again.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("b", 22)), Bytes(), Four(0)}, 0, 2), 90);
+		const RecoveredState a = RecoverBuilt(again, copies, plan);
+		const auto &as = a.pages.count(page) ? a.pages.at(page).slots : std::vector<std::string>();
+		Check(a.unrecoverable.empty() && as.size() == 3 && as[1] == VarRow("b", 2),
+			  "an open delete and re-insert of a string key undone through its ghost: " + PageInts(a));
+		// Re-inserted as 'B' (equal only under the collation): the ghost undo finds is of other bytes -- refused by
+		// name.
+		BuiltTail variant;
+		variant.Mark(2, log_op::BEGIN_XACT, 91);
+		variant.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 91);
+		variant.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 22)), Bytes(), Four(0)}, 0, 2), 91);
+		const RecoveredState v = RecoverBuilt(variant, copies, plan);
+		Check(v.unrecoverable.count(UNIT) == 1 && v.unrecoverable.at(UNIT).find("collation") != std::string::npos,
+			  "an open delete and a re-insert equal only under the collation: unrecoverable by name");
+		// The same re-insert unmarked (a version that logs no mark, review of #773): redo puts it into its ghost's slot
+		// by the key's bytes, and its undo leaves that ghost for the delete's undo -- a string key, recovered.
+		BuiltTail plain;
+		plain.Mark(2, log_op::BEGIN_XACT, 92);
+		plain.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 92);
+		plain.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("b", 22)), Bytes(), Four(0)}), 92);
+		const RecoveredState un = RecoverBuilt(plain, copies, plan);
+		const auto &uns = un.pages.count(page) ? un.pages.at(page).slots : std::vector<std::string>();
+		Check(un.unrecoverable.empty() && uns.size() == 3 && uns[0] == VarRow("a", 1) && uns[1] == VarRow("b", 2) &&
+				  uns[2] == VarRow("c", 3),
+			  "an open delete and an unmarked re-insert of a string key undone through its ghost: " + PageInts(un));
+
+		// A page that does not fit with its ghosts (undone inserts kept as ghosts, a row undo grew back) is rendered
+		// without them, each a freed slot: the same rows.
+		RecoveredPage crowded = DataPage({});
+		for (int i = 0; i < 10; i++) {
+			std::string rec(1000, static_cast<char>('a' + i));
+			rec[0] = static_cast<char>(i % 2 ? 0x10 | (RECORD_GHOST_DATA << 1) : 0x10);
+			crowded.slots.push_back(rec);
+		}
+		std::vector<uint8_t> rendered;
+		bool freed = crowded.Render(rendered);
+		for (size_t i = 0; freed && i < crowded.slots.size(); i++) {
+			const uint16_t at =
+				static_cast<uint16_t>(rendered[PAGE_SIZE - 2 - 2 * i] | (rendered[PAGE_SIZE - 1 - 2 * i] << 8));
+			freed = i % 2 ? at == 0 : at >= 96 && std::memcmp(rendered.data() + at, crowded.slots[i].data(), 1000) == 0;
+		}
+		Check(freed && (rendered[22] | (rendered[23] << 8)) == 10,
+			  "a page of five rows and five ghosts of 1,000 bytes each: rendered with its ghosts as freed slots");
+	}
+}
+
 int main() {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<MssqlExtension>();
@@ -1680,6 +2186,7 @@ int main() {
 	RecordChecks();
 	RecoveryChecks();
 	MapBoundChecks();
+	KeyChecks();
 	FixtureChecks(context);
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all checks passed")) << std::endl;

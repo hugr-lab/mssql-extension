@@ -874,6 +874,41 @@ static void RecoverySeeds() {
 	Write("backup_recovery", "property_heap",
 		  RecoveryInput(0x10, RecordPage({IntRow(1), IntRow(2)}),
 						{Descriptor(0, 2, 0, IntRow(3)), Descriptor(2, 0, 4, four(7)), Descriptor(1, 1, 0, {})}));
+	// Spec 090 PR 4a: a key of variable columns (kind 3 with bit 7: a nullable varbinary, the record's second variable
+	// column; a bit at 4, bit 1; a uniquifier, its first), an open transaction's modify, ghosting delete and insert
+	// undone by it. A record: the bits at 4, an int at 5, four columns' null bitmap, two variable columns.
+	auto var_row = [](uint8_t bits, uint32_t v, uint32_t uniquifier, const Bytes &key) {
+		Bytes r = {0x30, 0x00, 0x09, 0x00, bits, 0, 0, 0, 0, 0x04, 0x00, 0x00, 0x02, 0x00, 0, 0, 0, 0};
+		Put32(r, 5, v);
+		const uint16_t uniq_end = static_cast<uint16_t>(r.size() + (uniquifier ? 4 : 0));
+		Put16(r, 14, uniq_end);
+		Put16(r, 16, static_cast<uint16_t>(uniq_end + key.size()));
+		if (uniquifier) {
+			Bytes u(4, 0);
+			Put32(u, 0, uniquifier);
+			r.insert(r.end(), u.begin(), u.end());
+		}
+		r.insert(r.end(), key.begin(), key.end());
+		return r;
+	};
+	// Its key element: the bit byte, the three key columns' null bitmap, the varbinary and the uniquifier (E27).
+	auto var_key = [](uint8_t bit, uint32_t uniquifier, const Bytes &key) {
+		Bytes e = {0x36, static_cast<uint8_t>(bit << 0), 0x03, 0x00, 0x00, 0x02, 0x00, 0, 0, 0, 0};
+		Put16(e, 7, static_cast<uint16_t>(e.size() + key.size()));
+		Put16(e, 9, static_cast<uint16_t>(e.size() + key.size() + 4));
+		e.insert(e.end(), key.begin(), key.end());
+		Bytes u(4, 0);
+		Put32(u, 0, uniquifier);
+		e.insert(e.end(), u.begin(), u.end());
+		return e;
+	};
+	const Bytes k1 = {0x09}, k2 = {0x05, 0x00}, k3 = {0x01};
+	Write("backup_recovery", "tail_variable_key",
+		  RecoveryInput(0x8b, RecordPage({var_row(0x02, 1, 0, k1), var_row(0x00, 2, 1, k1), var_row(0x02, 3, 0, k2)}),
+						{TailLog(BEGIN, 0, 0, 1, 0, {}),
+						 TailLog(MODIFY, CLUSTERED, 1, 1, 0, {four(2), four(7), var_key(0, 1, k1)}, 5, 4),
+						 TailLog(DELETE, GHOST, 2, 1, 0, {var_row(0x02, 3, 0, k2)}),
+						 TailLog(INSERT, CLUSTERED, 3, 1, 0, {var_row(0x00, 4, 0, k3), Bytes(), lock})}));
 }
 
 int main(int argc, char **argv) {
