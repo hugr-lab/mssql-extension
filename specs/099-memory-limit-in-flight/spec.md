@@ -93,7 +93,9 @@ So a long value was held three times, each copy rounded up by doubling, its heap
 - **D2.** The bound first, then, when DuckDB refuses it, the measured size (`EmptyStringWithin`): no extra pass on
   the common chunk. A measured size in the same power-of-two band as the bound fails again: DuckDB's own out of
   memory, not D4's wording.
-- **D3.** Built as proposed: a quarter of `max_memory / threads`, at least 256 KB.
+- **D3.** Built as proposed: a quarter of `max_memory / threads`, at least 256 KB. The staged bytes checked against
+  it are the MAX-typed columns', and the bounded columns' too where their chunks' worst cases together reach it
+  (review of #772: two full `nvarchar(4000)` columns under 32 MB never closed a chunk, and were refused).
 - **D4.**
   - A refusal while staging or while the heap is allocated keeps the row whole in the parser, so the stream drains
     as after any error.
