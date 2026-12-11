@@ -54,5 +54,8 @@ OUT="${HERE}/json" VERSION="${VERSION}" FIXTURES=json "${HERE}/../../backup/gen/
 # xml in its stored MS-BINXML form: untyped and typed (a schema collection), every storage form, changed in place, a
 # full and a differential (spec 086 PR 4).
 OUT="${HERE}/xml" VERSION="${VERSION}" FIXTURES=xml "${HERE}/../../backup/gen/generate.sh"
+# Clustered columnstore tables changed in a backup's tail, held as ddl_window's: restore mode recovers their delta
+# stores, a REORGANIZE's and a bulk load's segments, an open transaction's rows (spec 090 PR 4).
+OUT="${HERE}/columnstore_window" VERSION="${VERSION}" FIXTURES=columnstore_window "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

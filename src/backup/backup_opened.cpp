@@ -921,9 +921,9 @@ bool OpenedBackup::HoldsReservations() const {
 			return true;
 		}
 	}
-	{
-		std::lock_guard<std::mutex> guard(columnstore_lock_);
-		if (columnstore_memory_) {
+	for (ColumnstoreSlot *slot : {&columnstore_, &recovered_columnstore_}) {
+		std::lock_guard<std::mutex> guard(slot->lock);
+		if (slot->memory) {
 			return true;
 		}
 	}
@@ -985,41 +985,45 @@ static uint64_t ColumnstoreReadBound(const PageStore &store, const BootstrapTabl
 	return bounds[0] + bounds[1] + bounds[2];
 }
 
-std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstore(ClientContext &context,
-																				  bool *built) const {
+std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstore(ClientContext &context, bool *built,
+																				  const RecoveredBackup *stage) const {
 	if (built) {
 		*built = false;
 	}
-	std::unique_lock<std::mutex> guard(columnstore_lock_);
-	while (columnstore_building_) {
+	ColumnstoreSlot &slot = stage ? recovered_columnstore_ : columnstore_;
+	std::unique_lock<std::mutex> guard(slot.lock);
+	while (slot.building) {
 		// Another statement reads it: wait for it in slices, so an interrupt still ends this one.
-		columnstore_built_.wait_for(guard, std::chrono::milliseconds(100));
+		slot.built.wait_for(guard, std::chrono::milliseconds(100));
 		if (context.IsInterrupted()) {
 			throw InterruptException();
 		}
 	}
-	if (columnstore_) {
-		return columnstore_;
+	if (slot.metadata) {
+		return slot.metadata;
 	}
-	if (!columnstore_error_.empty()) {
-		throw FormatError(columnstore_error_);
+	if (!slot.error.empty()) {
+		throw FormatError(slot.error);
 	}
 	if (!pages_ || !tables_) {
 		throw InternalException("backup: the columnstore metadata asked of an entry with no pages (EnsureTables)");
 	}
+	// The stage's pages and tables: restore mode's catalog, the rowgroups a tail's tuple mover made among them.
+	const PageStore &store = stage ? *stage->store : *pages_->store;
+	const BootstrapTables &tables = stage ? *stage->tables : *tables_;
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(
-		BufferManager::GetBufferManager(context),
-		"backup file \"" + headers_->Path(headers_->families.front()->file) + "\": its columnstore metadata"));
+		BufferManager::GetBufferManager(context), "backup file \"" + headers_->Path(headers_->families.front()->file) +
+													  "\": its columnstore metadata" + (stage ? " as recovered" : "")));
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
-	columnstore_building_ = true;
+	slot.building = true;
 	guard.unlock();
 	try {
 		try {
 			// Reserved before it is read (D17): a bound from the tables' page counts, then what is kept.
-			memory->Hold(ColumnstoreReadBound(*pages_->store, *tables_));
+			memory->Hold(ColumnstoreReadBound(store, tables));
 			metadata = std::make_shared<const columnstore::ColumnstoreMetadata>(
-				columnstore::ColumnstoreMetadata::Read(*pages_->store, *tables_, true));
+				columnstore::ColumnstoreMetadata::Read(store, tables, true));
 		} catch (FileChangedError &) {
 			throw;	// the file changed under the statement, which may not hold for the next one: not kept
 		} catch (PendingPageError &) {
@@ -1028,26 +1032,26 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstor
 			throw;	// likewise (the review of #719: a FormatError, so it was kept for the entry's life)
 		} catch (FormatError &e) {
 			guard.lock();
-			columnstore_error_ = e.what();	// the metadata does not change under the entry: told again, not read
+			slot.error = e.what();	// the metadata does not change under the entry: told again, not read
 			guard.unlock();
 			throw;
 		}
 		memory->Hold(metadata->MemoryBytes());	// memory the pool cannot give: refused by name, nothing kept
 	} catch (...) {
 		guard.lock();
-		columnstore_building_ = false;
-		columnstore_built_.notify_all();
+		slot.building = false;
+		slot.built.notify_all();
 		throw;
 	}
 	guard.lock();
-	columnstore_ = std::move(metadata);
-	columnstore_memory_ = std::move(memory);
-	columnstore_building_ = false;
-	columnstore_built_.notify_all();
+	slot.metadata = std::move(metadata);
+	slot.memory = std::move(memory);
+	slot.building = false;
+	slot.built.notify_all();
 	if (built) {
 		*built = true;
 	}
-	return columnstore_;
+	return slot.metadata;
 }
 
 void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<OpenedBackup> &backup) {
@@ -1089,7 +1093,14 @@ uint64_t RecoveredBackup::MemoryBytes() const {
 	for (const auto &u : guarded) {
 		bytes += 64 + u.second.capacity();
 	}
-	return bytes;
+	return bytes + untouched.size() * 32;
+}
+
+bool KeepsFromRecovery(const RecoveredBackup &s, uint64_t unit) {
+	if (s.guarded.count(unit)) {
+		return !s.untouched.count(unit);
+	}
+	return !s.units.count(unit);
 }
 
 uint64_t RecoveredTable::MemoryBytes() const {
@@ -1124,9 +1135,17 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	if (key.empty()) {
 		return nullptr;	 // recovery plans none of its units: read as copied
 	}
+	const std::vector<uint64_t> base = BaseUnitsOf(t);
+	for (uint64_t u : base) {
+		if (stage->guarded.count(u) && KeepsFromRecovery(*stage, u)) {
+			// A unit guarded and changed by the tail: the table is read as copied whatever its other units' recovery
+			// would say (BindCoverage), so none of them is recovered (spec 090 PR 4: a clustered columnstore whose
+			// delete bitmap the tail changed).
+			return nullptr;
+		}
+	}
 	const std::string path = headers_->Path(headers_->families.front()->file);
 	const std::string what = "backup file \"" + path + "\": the recovery of " + t.schema_name + "." + t.name;
-	const std::vector<uint64_t> base = BaseUnitsOf(t);
 	std::unique_lock<std::mutex> guard(recovery_lock_);
 	while (tables_building_.count(key)) {
 		recovery_built_.wait_for(guard, std::chrono::milliseconds(100));
@@ -1145,11 +1164,11 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	const bool known = found != recovered_tables_.end();  // read under recovery_lock_ (review of step 1.5b: a race)
 	bool copied = known && found->second->unrecoverable.size() == key.size();
 	for (size_t i = 0; known && !copied && i < base.size(); i++) {
-		// BindCoverage's rule: a base unit given up -- by the table's recovery or the stage's --, guarded, or not
-		// planned makes the table read as copied; with its verdict known nothing else is asked of it.
+		// BindCoverage's rule: a base unit given up -- by the table's recovery or the stage's --, guarded and changed
+		// by the tail, or not planned (KeepsFromRecovery) makes the table read as copied; with its verdict known
+		// nothing else is asked of it.
 		const uint64_t u = base[i];
-		copied = found->second->unrecoverable.count(u) || stage->unrecoverable.count(u) || stage->guarded.count(u) ||
-				 !stage->units.count(u);
+		copied = found->second->unrecoverable.count(u) || stage->unrecoverable.count(u) || KeepsFromRecovery(*stage, u);
 	}
 	if (known && (!pages || copied)) {
 		// The verdict alone: a listing's status, or a table read as copied -- one of its base units recovery could not
@@ -1508,6 +1527,19 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			for (auto &g : catalog_plan.guarded) {
 				out->guarded.emplace(g.first, std::move(g.second));
 			}
+			// Spec 090 PR 4: a unit guarded for its records alone that the tail holds none of is exact as copied
+			// (KeepsFromRecovery) -- while the final catalog describes its table as RESTORE does: not once pass 1 left
+			// a defining unit as copied (D10's floor, `plan.defining`), whose DDL a table recovered alone would see
+			// (NoteDefining) and one read as copied would not.
+			if (plan.defining.empty()) {
+				for (const RecoveryPlan *p : {&plan, &catalog_plan}) {
+					for (uint64_t u : p->guarded_by_records) {
+						if (!map.units.count(u)) {
+							out->untouched.insert(u);  // no record of it in the tail
+						}
+					}
+				}
+			}
 			for (const auto &u : plan.units) {
 				out->units.insert(u.first);
 			}
@@ -1557,6 +1589,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 void OpenedBackup::ReleaseReservations() const {
 	std::unique_ptr<ReservedBytes> tail;
 	std::unique_ptr<ReservedBytes> columnstore;
+	std::unique_ptr<ReservedBytes> recovered_columnstore;
 	std::unique_ptr<ReservedBytes> recovery;
 	std::unique_ptr<ReservedBytes> tables;
 	{
@@ -1564,8 +1597,12 @@ void OpenedBackup::ReleaseReservations() const {
 		tail = std::move(fuzzy_memory_);
 	}
 	{
-		std::lock_guard<std::mutex> guard(columnstore_lock_);
-		columnstore = std::move(columnstore_memory_);
+		std::lock_guard<std::mutex> guard(columnstore_.lock);
+		columnstore = std::move(columnstore_.memory);
+	}
+	{
+		std::lock_guard<std::mutex> guard(recovered_columnstore_.lock);
+		recovered_columnstore = std::move(recovered_columnstore_.memory);
 	}
 	{
 		std::lock_guard<std::mutex> guard(recovery_lock_);
@@ -1614,9 +1651,10 @@ const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStateme
 }
 
 std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
-																			 const OpenedForStatement &opened) {
+																			 const OpenedForStatement &opened,
+																			 const RecoveredBackup *stage) {
 	bool built = false;
-	auto metadata = opened.backup->Columnstore(context, &built);
+	auto metadata = opened.backup->Columnstore(context, &built, stage);
 	if (built && !opened.cache_key.empty()) {
 		// As the tail's summary: the cache's reservation counts it from here, not held twice.
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
@@ -1689,10 +1727,10 @@ bool OpenedBackup::Reweigh() {
 			bytes += fuzzy_->MemoryBytes() + (log_map_ ? log_map_->MemoryBytes() : 0);
 		}
 	}
-	{
-		std::lock_guard<std::mutex> guard(columnstore_lock_);
-		if (columnstore_) {
-			bytes += columnstore_->MemoryBytes();
+	for (ColumnstoreSlot *slot : {&columnstore_, &recovered_columnstore_}) {
+		std::lock_guard<std::mutex> guard(slot->lock);
+		if (slot->metadata) {
+			bytes += slot->metadata->MemoryBytes();
 		}
 	}
 	{

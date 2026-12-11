@@ -483,6 +483,55 @@ log backups (R§8 phase 4 stays out).
   key bytes at slot 0, an EXPUNGE_ROWS at slot 1 -- rows NULL and 1; a NULL key re-inserted over its own ghost
   replacing it; an open transaction on such a unit unrecoverable (since PR 4a undone by its key). `fuzz_backup_recovery` builds such a unit
   (options 0x80).
+  **PR 4's columnstore part, built (2026-12-10; split with ROW / PAGE and undo by key by the owner the same day):**
+  - **The plan.** A clustered columnstore is planned by its rowsets' roles (`AddUnits`, from 088's model):
+    - its columnstore rowset's units physically, as LOB: the tuple mover's and a bulk load's segments are LOB
+      records (`LOP_INSERT_ROWS` / `LOP_MODIFY_ROW` on `LCX_TEXT_MIX`, measured on 2022 under FULL) or page images
+      (E11);
+    - each delta store as a clustered rowstore of its own layout (`CatalogRowgroup::layout`), keyed by its hidden
+      NOT NULL int (rscolid 0, offset 4), so undone by key as it is;
+    - a TOMBSTONE's delta store with no key: no layout, and the scan reads none of its rows;
+    - its delete bitmap, PAGE-compressed CD records, guarded with the other PAGE rowsets until their redo lands;
+    - a rowset of no role guarded by name;
+    - a CCI its catalog does not describe -- its rowgroups not read, pass 1 having given up on syscsrowgroups
+      (2017's is compressed) -- guarded whole, read as copied as before (the review's finding: the final entry
+      would not read).
+  - **The rowgroups as RESTORE gives them.** The syscs* tables are recovered by pass 1 (uncompressed on 2019 on), so the
+    final model holds the rowgroups at LastLSN. A recovered table's segments and dictionaries are read over the stage
+    (`OpenedBackup::Columnstore` with the stage: a slot of its own beside the copy's), and its blobs through the
+    recovered store.
+  - **One coverage rule (agreed with the ROW / PAGE side).** A unit guarded for its records alone (ROW / PAGE, the
+    delete bitmap: `RecoveryPlan::guarded_by_records`) that the tail holds no record of -- none in the log map, an
+    allocation record filed under it included -- is exact as copied and keeps no table from being recovered
+    (`KeepsFromRecovery`, `RecoveredBackup::untouched`: "the guards apply with tail records"). Not a unit guarded
+    because its table cannot be described (a layout, a CCI its catalog does not describe), and none at all once pass
+    1 left a defining unit as copied (D10's floor: the final catalog may miss a DDL that only a table recovered alone
+    would see). The scan's `BindCoverage`, `RecoveredTableOf` and the listings' `RecoveryStatus` ask this one rule.
+    A table one of whose guarded units the tail changed is read as copied, so `RecoveredTableOf` recovers none of
+    its units (a CCI whose delete bitmap the tail changed). So a CCI whose delete
+    bitmap the tail did not change is recovered. So is a ROW / PAGE table whose rows the tail did not change:
+    ddl_window's `page_altered` (a column added in the tail) and `page_renamed2` now read `recovered`, in their final
+    schema, the rows as before. The review of #767 kept the other case under test: `page_rows_altered` and
+    `page_rows_renamed2`, each given a row in the tail beside the column added or the rename, are not covered. The
+    first is unrecoverable, its schema changed, and the ATTACH describes the copy's columns under its final name; the
+    second is found in the copy by its object id and read as copied. Both are pinned in `compare_rows.sh` (2025: 26
+    tables, 4607 rows, equal to RESTORE).
+  - **The fixture, `columnstore_window`** (held as ddl_window's, 2019 on). Its tail:
+    - delta-store rows inserted, deleted and updated;
+    - two REORGANIZEs, 5,000 and 60,000 rows;
+    - a bulk load compressed directly (110,000 rows);
+    - a delta store made;
+    - rows deleted from a compressed rowgroup (the bitmap);
+    - an open transaction's delta-store rows and bulk load (undone).
+
+    Equal to its RESTORE on 2022 under FULL and under SIMPLE recovery, 419,578 rows each, `cs_bitmap` pinned
+    unrecoverable (`RECOVERY_UNRECOVERABLE`). On 2025 the committed set is equal too. Under SIMPLE the segments
+    are minimally logged: no LOB record of their content (75 row operations against 115 for the same REORGANIZE),
+    yet the copy held them in this placement. A placement where the copy misses them is not produced.
+  - **2017.** Its syscsrowgroups is compressed (a guarded catalog unit), so restore mode recovers no CCI whose
+    rowgroups its tail changes until the ROW / PAGE redo. generate.sh skips the fixture there, and compare_rows.sh
+    adds it from 2019 (`RECOVERY_2019`).
+  - **Left:** the delete bitmap on top of the PAGE redo, and 2017 with it.
 - Then chain mode (DQ-52).
 
 ## Rules
@@ -650,8 +699,8 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
 | ADR, RCSI, snapshot isolation | in-row version tags change record lengths; ADR reverts logically from the version store | version tags (statusA 0x40) in records the tail touches; a boot-page flag to locate | 3–4 wk |
 | DDL in the tail | catalog pages would need redo | row operations on catalog base tables beyond the counters plain DML writes (which ones it writes is measured first, task 9) | 1–2 wk |
 | TDE | the log tail is encrypted (087 D9) | 087 | after E10 |
-| columnstore delta stores and delete bitmaps | rowstore records (the bitmap is CD) | 088's rowset roles | 1 wk, after 088 (until then such a table is `unrecoverable` under D7, like any uncovered table) |
-| the tuple mover or a compression in the tail | new segments and rowgroup rows | 088 D6; whether the tail carries the segments' pages as images (088 task 9) | redo of images if so; a TOMBSTONE keeps its delta store and its rows (E11) |
+| columnstore delta stores and delete bitmaps | rowstore records (the bitmap is CD) | 088's rowset roles | delta stores built (PR 4, 2026-12-10); the delete bitmap with the PAGE redo |
+| the tuple mover or a compression in the tail | new segments and rowgroup rows | 088 D6; the segments are LOB records (FULL) or page images (E11) | built (PR 4, 2026-12-10): the LOB units redone physically, the syscs* rows by pass 1 |
 | an operation outside the seven and the ignored list, on a data or LOB context | unknown effect | opcode | — |
 | a record that cannot apply (slot out of range, modify past the record) | the state is not what the log assumes | the engine | — (E6: 0 in every run) |
 

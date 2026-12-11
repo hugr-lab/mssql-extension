@@ -144,9 +144,15 @@ struct RecoveryPlan {
 	std::map<uint64_t, RecoveryUnit> units;
 	//! The catalog base tables' units whose rows a DDL changes, by auid.
 	std::map<uint64_t, DefiningUnit> defining;
-	//! The units of the other tables, each with why its table is not recovered (D7's guards: ROW / PAGE compression,
-	//! a clustered columnstore, a layout the reader cannot decode).
+	//! The units of the other tables, each with why its table is not recovered (D7's guards: ROW / PAGE compression --
+	//! a clustered columnstore's delete bitmap among them --, a clustered columnstore its catalog does not describe, a
+	//! layout the reader cannot decode).
 	std::map<uint64_t, std::string> guarded;
+	//! Spec 090 PR 4: those guarded for their records alone (ROW / PAGE: redo of compressed records is not built),
+	//! their table described as any other: exact as copied when the tail holds none of their records
+	//! (KeepsFromRecovery). A unit guarded because its table cannot be described is never: the final catalog would not
+	//! read it either.
+	std::unordered_set<uint64_t> guarded_by_records;
 	//! The IAM pages' bits redone and undone too (SET_BITS in LCX_IAM, any unit's): pass 1, the catalog's (PR 2).
 	bool allocation = false;
 };

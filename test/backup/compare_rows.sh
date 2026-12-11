@@ -271,10 +271,16 @@ done
 # given.
 # RECOVERY_UNRECOVERABLE (set=schema.table,...): the tables a set's restore mode names unrecoverable, pinned -- any
 # other, or one of them recovered, fails the set (review of #724: no green lane comparing less). Since PR 2
-# tail_window's six DDL tables are recovered, as are ddl_window's but page_altered: PAGE-compressed (its rows not
-# recovered) with a column added in the tail, so its copy is not what RESTORE gives.
+# tail_window's six DDL tables are recovered, as are ddl_window's; since PR 4 its PAGE-compressed page_altered too (a
+# column added in the tail, no row changed: its pages exact as copied, read in its final schema), but
+# page_rows_altered and page_rows_renamed2, whose rows the tail changed beside a column added and a rename (review of
+# #767: a guarded unit changed, the table not covered). Spec 090 PR 4:
+# columnstore_window's clustered columnstore tables (2019 on, RECOVERY_2019: 2017's columnstore catalog is
+# compressed) are recovered but cs_bitmap, whose delete bitmap (PAGE-compressed) the tail changed.
 RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full}"
-RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-ddl_window_full=dbo.page_altered}"
+RECOVERY_2019="${RECOVERY_2019-columnstore_window_full}"
+[ "${VERSION}" = 2017 ] || [ -z "${RECOVERY}" ] || RECOVERY="${RECOVERY} ${RECOVERY_2019}"
+RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-ddl_window_full=dbo.page_rows_altered,dbo.page_rows_renamed2 columnstore_window_full=dbo.cs_bitmap}"
 for name in ${RECOVERY}; do
 	if [ -z "$(set_files "${name}")" ]; then
 		echo "ERROR: ${name} is not in ${DIR}/sets.txt" >&2

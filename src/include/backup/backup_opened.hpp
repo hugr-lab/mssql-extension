@@ -236,9 +236,13 @@ struct RecoveredBackup {
 	//! Spec 090 D11: the plan of the final catalog's tables (PlanRecovery; its defining units those pass 1 could not
 	//! recover), a table's recovery takes its units' from (OpenedBackup::RecoveredTableOf).
 	std::unique_ptr<RecoveryPlan> rows;
-	//! The units of the tables recovery does not cover (RecoveryPlan::guarded: ROW / PAGE, a columnstore, a layout),
-	//! each with why: read as copied, D11's status deciding (spec 090's guards apply "with tail records").
+	//! The units of the tables recovery does not cover (RecoveryPlan::guarded: ROW / PAGE, a columnstore's delete
+	//! bitmap, a layout), each with why: read as copied, D11's status deciding (spec 090's guards apply "with tail
+	//! records").
 	std::map<uint64_t, std::string> guarded;
+	//! Spec 090 PR 4: those of them the tail holds no record of (none in its log map, an allocation record filed under
+	//! the unit included): exact as copied, they keep no table from being recovered (KeepsFromRecovery).
+	std::unordered_set<uint64_t> untouched;
 	uint64_t redone = 0;
 	uint64_t undone = 0;
 	size_t open_transactions = 0;
@@ -246,6 +250,12 @@ struct RecoveredBackup {
 
 	uint64_t MemoryBytes() const;
 };
+
+//! Spec 090 PR 4: whether `unit`, a base unit of a table of `s`'s final catalog, keeps the table from being recovered
+//! -- read as copied, D11's status deciding: recovery plans it not (an internal table's), or it is guarded and the tail
+//! holds records of it. A guarded unit the tail never touched is exact as copied (the guards apply "with tail
+//! records"). The one rule the scan (BindCoverage), RecoveredTableOf and the listing's status ask.
+bool KeepsFromRecovery(const RecoveredBackup &s, uint64_t unit);
 
 //! Spec 090 D11: one table recovered alone, at the first statement that binds it under recovery
 //! (OpenedBackup::RecoveredTableOf): its units' records read through the log map, redone over the copies and the open
@@ -353,8 +363,10 @@ public:
 	//! A FormatError of the metadata is kept and thrown again; a pending or zero-copied page and a changed file are
 	//! not (the scan's policy decides, statement by statement). A second statement waits for the first's read in
 	//! 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
-	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context,
-																		bool *built = nullptr) const;
+	//! Spec 090 PR 4: `stage` (this entry's Recovered) reads it over restore mode's catalog instead -- the stage's
+	//! pages and tables, the rowgroups, segments and dictionaries as RESTORE gives them --, kept beside the copy's.
+	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context, bool *built = nullptr,
+																		const RecoveredBackup *stage = nullptr) const;
 	//! Spec 090 D11: table `t` of the final catalog (`stage`'s) recovered alone: its units' records, through the tail's
 	//! log map, over the catalog stage. Its pages live while a statement holds it (step 1.5b: a statement after
 	//! recovers it again); what recovery could not make exact is kept with the entry, so `pages` false (a listing's
@@ -429,13 +441,19 @@ private:
 	mutable std::string fuzzy_error_;
 	//! The summary's memory reserved with DuckDB, until ReleaseReservations (fuzzy_lock_).
 	mutable std::unique_ptr<ReservedBytes> fuzzy_memory_;
-	mutable std::mutex columnstore_lock_;
-	mutable std::condition_variable columnstore_built_;
-	mutable bool columnstore_building_ = false;
-	mutable std::shared_ptr<const columnstore::ColumnstoreMetadata> columnstore_;
-	mutable std::string columnstore_error_;	 // why it was not read (a FormatError's text): thrown again
-	//! Its memory reserved with DuckDB, until ReleaseReservations (columnstore_lock_).
-	mutable std::unique_ptr<ReservedBytes> columnstore_memory_;
+	//! A columnstore metadata read once and kept (Columnstore).
+	struct ColumnstoreSlot {
+		std::mutex lock;
+		std::condition_variable built;
+		bool building = false;
+		std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+		std::string error;	// why it was not read (a FormatError's text): thrown again
+		//! Its memory reserved with DuckDB, until ReleaseReservations (`lock`).
+		std::unique_ptr<ReservedBytes> memory;
+	};
+	//! The copy's, and (spec 090 PR 4) restore mode's, over the stage (recovered_).
+	mutable ColumnstoreSlot columnstore_;
+	mutable ColumnstoreSlot recovered_columnstore_;
 	mutable std::mutex recovery_lock_;
 	mutable std::condition_variable recovery_built_;
 	mutable bool recovery_building_ = false;
@@ -505,7 +523,8 @@ const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStateme
 //! `opened`'s columnstore metadata (OpenedBackup::Columnstore), weighed into its cache entry when just read, as the
 //! tail's summary is (StatementTail).
 std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
-																			 const OpenedForStatement &opened);
+																			 const OpenedForStatement &opened,
+																			 const RecoveredBackup *stage = nullptr);
 
 //! A backup attached as a catalog (ATTACH … (TYPE mssql_backup), task 23): what its ATTACH opened, held
 //! for its life -- the opened backup (the ObjectCache's entry, which stays alive while attached even if
