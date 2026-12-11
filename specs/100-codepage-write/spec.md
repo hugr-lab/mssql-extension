@@ -22,16 +22,19 @@ server converts them on the way in:
 | `varchar(100) COLLATE ..._UTF8` | `varchar(100) COLLATE ..._UTF8` -- the bytes as DuckDB holds them |
 | `nvarchar(100)` | `nvarchar(100)` |
 
-So a code-page column's ASCII text travels at twice its size. Measured on the same INSERT of 21,000 values of 19 KB
-(403 MB of ASCII), SQL Server 2022 on this Mac, three runs each, interleaved:
+So a code-page column's ASCII text travels at twice its size. Measured on the same INSERT of 21,000 values of 19,200
+ASCII characters (403 MB), SQL Server 2022 on this Mac, three runs each, interleaved:
 
 | target | on the wire | bytes sent | time |
 |---|---|---|---|
-| `varchar(max)`, CP1252 | `nvarchar(max)`, converted by the server | 695 MB | 6.06-6.28 s |
-| `nvarchar(max)` | `nvarchar(max)` | 695 MB | 5.82-5.88 s |
-| `varchar(max)`, UTF-8 collation | `varchar(max)`, DuckDB's bytes | 348 MB | 2.91-3.11 s |
+| `varchar(max)`, CP1252 | `nvarchar(max)`, converted by the server | 807 MB | 6.06-6.28 s |
+| `nvarchar(max)` | `nvarchar(max)` | 807 MB | 5.82-5.88 s |
+| `varchar(max)`, UTF-8 collation | `varchar(max)`, DuckDB's bytes | 404 MB | 2.91-3.11 s |
 
-The server's own conversion costs about 0.4 s of the 6. The rest is the second byte of every character, on the wire
+Bytes sent are both bulk-load writers' `bytes_sent` (`MSSQL_COUNTERS`), in 10^6 bytes; the first draft took one
+writer's, in MiB (695 and 348; review of #775).
+
+The server's own conversion costs 0.2-0.4 s of the 6. The rest is the second byte of every character, on the wire
 and through the server's bulk-load path. A code-page column sent as its code page's bytes is expected near the UTF-8
 column's 3 s (to be measured by task 3's prototype).
 
@@ -83,13 +86,13 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
 
 | source and setting | the column (created or existing) | on the wire today | under spec 100 |
 |---|---|---|---|
-| an existing `varchar(n)` / `char(n)`, code-page collation | as it is | `nvarchar(2n)` or `nvarchar(max)`, converted by the server | **`varchar(n)` / `char(n)` with its collation, the page's bytes (D1)** |
+| an existing `varchar(n)` / `char(n)`, code-page collation | as it is | `nvarchar(n)` (2n bytes on the wire), `nvarchar(max)` past 4000, converted by the server | **`varchar(n)` / `char(n)` with its collation, the page's bytes (D1)** |
 | an existing `varchar(n)`, UTF-8 collation | as it is | `varchar(n)` with it, UTF-8 bytes | unchanged |
 | an existing `nvarchar(n)` / `nchar(n)` | as it is | `nvarchar` / `nchar` | unchanged |
 | CTAS / COPY, unannotated `VARCHAR`, `mssql_ctas_text_type = 'NVARCHAR'` (the default) | `nvarchar(mssql_default_string_length)`, 0 = MAX | `nvarchar` | unchanged |
 | the same, `mssql_ctas_text_type = 'VARCHAR'`, UTF8SUPPORT granted | `varchar(len) COLLATE mssql_utf8_collation` | UTF-8 bytes | unchanged |
 | the same, `mssql_ctas_text_type = 'VARCHAR'`, no UTF8SUPPORT or `mssql_utf8_collation = ''` over a code-page database | `varchar(len)`, the database's code page | `nvarchar`, the server's conversion (`?` / best fit, silently: the setting's own warning) | **the page's bytes (D1); D7 decides about what does not fit** |
-| `MSSQL_VARCHAR(n, 'c')`, `c` a code page | `varchar(n) COLLATE c` | `nvarchar(2n)` or `nvarchar(max)` | **`varchar(n) COLLATE c`, its bytes** |
+| `MSSQL_VARCHAR(n, 'c')`, `c` a code page | `varchar(n) COLLATE c` | `nvarchar(n)`, `nvarchar(max)` past 4000 | **`varchar(n) COLLATE c`, its bytes** |
 | `MSSQL_VARCHAR(n, 'c')`, `c` UTF-8 | `varchar(n) COLLATE c` | UTF-8 bytes | unchanged |
 | `MSSQL_VARCHAR(n)`, no collation | `varchar(n)`, the database's collation | as its collation's row above | as its collation's row above |
 | `MSSQL_NVARCHAR(n)` | `nvarchar(n)` | `nvarchar` | unchanged |
@@ -118,6 +121,9 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
   collation is declared in `INSERT BULK` as its own type with its collation. Its values are encoded on the client
   into the code page as the server's conversion would: exact, best fit and `?` alike (091 D7 `AsServer`). What lands
   is what lands today, without the second byte on the wire and without the server's conversion.
+  - **Taken, then tested: the server converts each UTF-16 unit alone.** The measurement loaded one code point a
+    row. A letter beside a combining mark, a surrogate pair between other characters, ASCII and double-byte runs
+    mixed, and a value of exactly `n` encoded bytes are testing 2's string-level check (review of #775).
 - **D2 -- the tables from the server, as 091's.** `tools/code_pages/generate.py` asks the server for every BMP code
   point of every page: the bytes `CONVERT` gives and whether they round-trip (091 D8's representability). The data
   is committed beside 091's, and `emit_tables.py` emits:
@@ -125,6 +131,8 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
     the exact and best-fit entries (at most 24,500 on a page). Double-byte pages need one or two bytes.
   - a representability bitset (8 KB a page, 091 D8). `CodePageCanEncode` then answers from it for every page, and
     `src/catalog/mssql_code_page.cpp` goes (091 Follow-ups 3).
+  - and it asserts, for every entry of every page, best fit and `?` included, that the encoded length is at most
+    the character's UTF-8 length (D3's bound).
 - **D3 -- the kernel: columnar and vectorized, as fast as the hardware allows (the owner, 2026-12-10); the
   compiler's vectorization first, intrinsics where measured to be needed.**
   - **A column at a time.** One call a column a chunk (or a slice of one, spec 099 D7), as every BCP kernel
@@ -163,9 +171,13 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
     - On a single-byte page the length is step 1's count: code points plus one for each supplementary character.
     - On a double-byte page the column is encoded once into the column's staging with its lengths, then scattered
       into the rows: a copy, not a second encode.
-  - **Output never longer than input.** A code-page character is at most its UTF-8 length: 1 byte for 1-4, 2 bytes
-    for 3-4. So the column's staging is bounded by its input, with no sizing pass (spec 099 D2's concern does not
-    arise).
+  - **Output never longer than input.** A character's encoding is at most its UTF-8 length:
+    - on a single-byte page, 1 byte for a BMP character (1-3 bytes of UTF-8) and `??` for a supplementary one (4);
+    - on a double-byte page, at most 2 bytes, and a character of 2 UTF-8 bytes can take both (Cyrillic, Greek, `§`
+      on 932 / 936).
+
+    So the column's staging is bounded by its input, with no sizing pass (spec 099 D2's concern does not arise).
+    The bound holds for best fit and `?` too, which 091 D8 does not cover: D2's emitter asserts it.
 - **D4 -- `varchar(n)` stays `varchar(n)`** (the table of types above).
   - **The inline limit.** TDS has one inline limit for a value, 8000 bytes, with a 2-byte length; past it a type is
     MAX and its values PLP (8 bytes of total length, 4 a chunk, 4 of terminator).
@@ -186,12 +198,23 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
   - **Every bulk load:** COPY, CTAS, an INSERT past its threshold, the `#stage` fill (spec 080 D3) and a staged
     MERGE's `#src` (080 PR 4b). The staged tables take the target's type and collation too (DQ-3, the owner: "нет
     смысла оставлять" `nvarchar`):
-    - `#stage`'s keys are the target's own values, read from it, so they always round-trip; its SET values are
+    - `#stage`'s keys are the target's own values, read through the catalog and encoded back. They are the stored
+      bytes for every value but 091 F14's sequences: on 932, 396 characters read from two or more byte sequences,
+      on 950, 10, and the encode writes one. The staged join matches string keys by bytes, so a key stored in the
+      other sequence misses its row. Today's path is expected to miss it too, since the server's conversion writes
+      the same one sequence: parity, not a round trip (testing 2 checks it, before and after). Its SET values are
       written as any column's.
-    - `#src`'s columns are written in the target's page. The exception is a column the MERGE's `ON` compares with
-      the target: it stays `nvarchar`. A source value best-fitted into the page would match a target value DuckDB's
-      comparison does not (091 F5: `'Łukasz'` would match `'Lukasz'`), and `#src` exists so that the server
-      compares as DuckDB does (confirmed by the owner).
+    - **`#src`, by use, not by clause** (review of #775). A `#src` column is written in a target column's type and
+      page only where its sole use is the value assigned (SET / INSERT) to that column, or to several of the same type
+      and collation. Any other stays as today:
+      - **compared by the server**, in `ON`, a `WHEN ... AND` condition or a `CASE` in `SET`
+        (`MergeRewriter::Split` declares a source value like-target wherever it meets a target column directly):
+        `nvarchar`, `LikeTargetOf`'s form. A source value best-fitted into the page would match a target value
+        DuckDB's comparison does not (091 F5: `'Łukasz'` would match `'Lukasz'`), and `#src` exists so that the
+        server compares as DuckDB does (confirmed by the owner for `ON`; the same reason holds for every
+        comparison);
+      - **read inside a T-SQL expression, or feeding columns of two pages** (a deduplicated expression):
+        CTAS-typed (`TypeSrcColumns`), with no one target column to take a page from.
   - **Not the VALUES statements.** A batch's text is UTF-16. A non-`N` literal in it is converted by the database's
     collation, not the column's, so the statements keep `N'...'`.
   - **RPC parameters, later.** A parameter can be `varchar` with a collation; it is spec 083's encoder's to take
@@ -211,7 +234,8 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
 - **DQ-1.** Lossy characters: parity only, or a setting (`'allow' | 'warn' | 'error'`)? **As today** (D7).
 - **DQ-2.** Timing: this release, or after it? **Open:** the owner is weighing the release.
 - **DQ-3.** Should the staged `#stage` / `#src` keep `nvarchar` in the first step? **No: no reason to keep it** (D5),
-  with the exception of a `#src` column the MERGE's `ON` compares, which stays `nvarchar` (confirmed).
+  with the exception of a `#src` column the MERGE's `ON` compares, which stays `nvarchar` (confirmed). The review of
+  #775 widened the exception to every use the server compares or computes with, for the same reason (D5).
 - **The kernel's speed (the owner):** as fast as possible, vectorized and by column. The compiler's vectorization
   first, intrinsics only where the gate measures them needed (D3, testing 3).
 
@@ -224,6 +248,13 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
    - The measurement above becomes a test: every BMP code point loaded into a `varchar` column of each page, now as
      the page's bytes, its stored bytes equal to `CONVERT`'s (0 differences).
    - The same with a column of each kind: `char(n)`, `varchar(n)`, `varchar(max)`, `varchar(8000)`.
+   - **Strings, not only code points.** Seeded multi-character values a page -- a letter and a combining mark, a
+     surrogate pair between other characters, ASCII and double-byte runs mixed, values of exactly `n` and `n + 1`
+     encoded bytes -- loaded through today's `nvarchar` path and as the page's bytes, their stored bytes equal (and
+     `n + 1` refused by name, D4).
+   - **The staged tables.** A staged UPDATE / DELETE over a 932 key stored in its other byte sequence (091 F14),
+     before and after: the same rows matched. A staged MERGE with a conditional `WHEN MATCHED AND s.name = t.name
+     THEN DELETE` on a 1250 column, `'Łukasz'` against `'Lukasz'`: no row deleted, as in DuckDB.
    - The oracle lane on 2017-2025, since a page's best-fit table could differ by version: the generator's data per
      version, diffed.
 3. **The speed, as a gate.**
@@ -244,8 +275,9 @@ through spec 060's `MSSQL_VARCHAR(n[, 'collation'])` / `MSSQL_NVARCHAR(n)` (`{un
    - Step 3, intrinsics for the classes that miss it, as measured: 0-2 d.
 3. **The bulk load.** The target resolver declares a code-page column as its own type with its collation; the BCP
    encoder takes the kernel; D4's bounds; D6's fallback (`client_transcode` among it); the A/B. 2.5 d.
-4. **The staged tables** (D5): `#stage` and `#src` in the target's types, a `#src` column compared in `ON` as
-   `nvarchar`; their tests (the staged UPDATE / DELETE / MERGE suites over code-page columns). 1 d.
+4. **The staged tables** (D5): `#stage` and `#src` in the target's types, a `#src` column only by its use (one the
+   server compares or computes with as today); their tests (the staged UPDATE / DELETE / MERGE suites over code-page
+   columns, testing 2's staged cases). 1 d.
 5. **Tests, the oracle lane's per-version data, docs** (DATAMODEL, CHANGELOG). 1.5 d.
 
 About 10-12 days, in two PRs: 1-2 (tables and kernel, no caller but `CodePageCanEncode`), 3-5 (the write path).
