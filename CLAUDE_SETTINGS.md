@@ -14,8 +14,8 @@ when needed, not loaded into every session.
 options and secret parameters are in `CLAUDE.md`.
 
 **It can fall behind.** The registrations in `src/connection/mssql_settings.cpp` (`AddExtensionOption`)
-are what exists; a setting with no row here is still a setting. As of 2026-12-04 every registered setting
-has a row (62 of 62). The check: the number of `AddExtensionOption(` calls equals the number of table rows
+are what exists; a setting with no row here is still a setting. As of 2026-12-11 every registered setting
+has a row (63 of 63). The check: the number of `AddExtensionOption(` calls equals the number of table rows
 (the name may be on the line after the call).
 
 | Setting | Default | Description |

@@ -1,4 +1,4 @@
-#include "codec/datetime_codec.hpp"
+#include "codec/literal_format.hpp"
 #include "pushdown/mssql_node_writer.hpp"
 #include "pushdown/mssql_sql_writer.hpp"
 
@@ -56,10 +56,11 @@ bool NodeWriter::TypedLiteralFor(const LogicalType &target, const std::string &p
 	if (!cast_value) {
 		return Veto("constant " + expr.ToString() + " does not cast to " + target.ToString());
 	}
-	if (!codec::datetime::ServerHoldsTemporal(*cast_value)) {
+	if (!codec::ServerHoldsValue(*cast_value)) {
 		// Issue #447: 'infinity' / a year past 9999 -- no server value
 		// compares with it as DuckDB's do; the statement stays with DuckDB.
-		return Veto("constant " + expr.ToString() + " is outside SQL Server's date range");
+		// So does a float's NaN / infinity, which no literal says (review of #766).
+		return Veto("constant " + expr.ToString() + " is no value SQL Server holds");
 	}
 	out = std::move(*cast_value);
 	return true;
@@ -78,8 +79,8 @@ bool NodeWriter::StringLiteralFor(ComparableKind kind, const LogicalType &target
 	if (!cast_value) {
 		return Veto("constant '" + literal.text + "' does not cast to " + target.ToString());
 	}
-	if (!codec::datetime::ServerHoldsTemporal(*cast_value)) {
-		return Veto("constant '" + literal.text + "' is outside SQL Server's date range");
+	if (!codec::ServerHoldsValue(*cast_value)) {
+		return Veto("constant '" + literal.text + "' is no value SQL Server holds");
 	}
 	out = std::move(*cast_value);
 	return true;
@@ -103,6 +104,9 @@ bool NodeWriter::NumericLiteralFor(ComparableKind kind, const LogicalType &targe
 	auto back = cast_value->DefaultTryCastAs(original.type(), nullptr, true);
 	if (!back || !Value::NotDistinctFrom(*back, original)) {
 		return Veto("constant " + literal.text + " is not exact in " + peer_name);
+	}
+	if (!codec::ServerHoldsValue(*cast_value)) {
+		return Veto("constant " + literal.text + " is no value SQL Server holds");	// 1e400 is DOUBLE's infinity
 	}
 	out = std::move(*cast_value);
 	return true;

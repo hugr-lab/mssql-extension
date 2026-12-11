@@ -10,6 +10,7 @@
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_rowid_key_choice.hpp"
 #include "codec/datetime_codec.hpp"
+#include "codec/literal_format.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -908,7 +909,7 @@ ExpressionEncodeResult FilterEncoder::EncodeConstantComparison(const LegacyConst
 															   const std::string &column_name,
 															   const LogicalType &column_type) {
 	std::string op;
-	if (!GetComparisonOperator(filter.comparison_type, op) || !codec::datetime::ServerHoldsTemporal(filter.constant) ||
+	if (!GetComparisonOperator(filter.comparison_type, op) || !codec::ServerHoldsValue(filter.constant) ||
 		!ServerComparesLike(column_type, filter.comparison_type)) {	 // #639
 		return {"", false};
 	}
@@ -941,7 +942,7 @@ ExpressionEncodeResult FilterEncoder::EncodeInFilter(const LegacyInFilter &filte
 													 const LogicalType &column_type,
 													 const ExpressionEncodeContext &ctx) {
 	for (auto &value : filter.values) {
-		if (!codec::datetime::ServerHoldsTemporal(value)) {
+		if (!codec::ServerHoldsValue(value)) {
 			return {"", false};
 		}
 	}
@@ -1729,10 +1730,11 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 
 ExpressionEncodeResult FilterEncoder::EncodeConstant(const BoundConstantExpression &expr,
 													 const ExpressionEncodeContext &ctx) {
-	if (!codec::datetime::ServerHoldsTemporal(expr.GetValue())) {
+	if (!codec::ServerHoldsValue(expr.GetValue())) {
 		// Issue #447: 'infinity', a year past 9999 -- no server value equals or
 		// bounds it as DuckDB's does, and as a parameter it would be refused.
-		// The filter stays with DuckDB, whose answer it is.
+		// The filter stays with DuckDB, whose answer it is. So does a float's
+		// NaN / infinity, which no literal says (review of #766).
 		return {"", false};
 	}
 	std::string sql = EncodeConstantValue(expr.GetValue(), expr.GetReturnType(), ctx, ctx.constant_peer);
@@ -1876,12 +1878,12 @@ ExpressionEncodeResult FilterEncoder::EncodeRowidEquality(const Expression &valu
 	auto &const_expr = value_expr.Cast<BoundConstantExpression>();
 	// Issue #447: a key value SQL Server cannot hold matches no row; the filter
 	// stays with DuckDB, as any other comparison with one does.
-	if (!codec::datetime::ServerHoldsTemporal(const_expr.GetValue())) {
+	if (!codec::ServerHoldsValue(const_expr.GetValue())) {
 		return {"", false};
 	}
 	if (const_expr.GetValue().type().id() == LogicalTypeId::STRUCT && !const_expr.GetValue().IsNull()) {
 		for (auto &child : StructValue::GetChildren(const_expr.GetValue())) {
-			if (!codec::datetime::ServerHoldsTemporal(child)) {
+			if (!codec::ServerHoldsValue(child)) {
 				return {"", false};
 			}
 		}

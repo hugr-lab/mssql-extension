@@ -28,7 +28,7 @@ SELECT current_setting('mssql_join_filter_pushdown');
 true
 
 statement ok
-SELECT mssql_exec('jfp', 'IF OBJECT_ID(''dbo.jfp_k'') IS NOT NULL DROP TABLE dbo.jfp_k; IF OBJECT_ID(''dbo.jfp_str'') IS NOT NULL DROP TABLE dbo.jfp_str; IF OBJECT_ID(''dbo.jfp_nv'') IS NOT NULL DROP TABLE dbo.jfp_nv; IF OBJECT_ID(''dbo.jfp_ch'') IS NOT NULL DROP TABLE dbo.jfp_ch; IF OBJECT_ID(''dbo.jfp_cp'') IS NOT NULL DROP TABLE dbo.jfp_cp; IF OBJECT_ID(''dbo.jfp_bin'') IS NOT NULL DROP TABLE dbo.jfp_bin; IF OBJECT_ID(''dbo.jfp_uid'') IS NOT NULL DROP TABLE dbo.jfp_uid; IF OBJECT_ID(''dbo.jfp_dt'') IS NOT NULL DROP TABLE dbo.jfp_dt; IF OBJECT_ID(''dbo.jfp_u8'') IS NOT NULL DROP TABLE dbo.jfp_u8; IF OBJECT_ID(''dbo.jfp_mx'') IS NOT NULL DROP TABLE dbo.jfp_mx; IF OBJECT_ID(''dbo.jfp_many'') IS NOT NULL DROP TABLE dbo.jfp_many;');
+SELECT mssql_exec('jfp', 'IF OBJECT_ID(''dbo.jfp_k'') IS NOT NULL DROP TABLE dbo.jfp_k; IF OBJECT_ID(''dbo.jfp_str'') IS NOT NULL DROP TABLE dbo.jfp_str; IF OBJECT_ID(''dbo.jfp_nv'') IS NOT NULL DROP TABLE dbo.jfp_nv; IF OBJECT_ID(''dbo.jfp_ch'') IS NOT NULL DROP TABLE dbo.jfp_ch; IF OBJECT_ID(''dbo.jfp_cp'') IS NOT NULL DROP TABLE dbo.jfp_cp; IF OBJECT_ID(''dbo.jfp_bin'') IS NOT NULL DROP TABLE dbo.jfp_bin; IF OBJECT_ID(''dbo.jfp_uid'') IS NOT NULL DROP TABLE dbo.jfp_uid; IF OBJECT_ID(''dbo.jfp_dt'') IS NOT NULL DROP TABLE dbo.jfp_dt; IF OBJECT_ID(''dbo.jfp_u8'') IS NOT NULL DROP TABLE dbo.jfp_u8; IF OBJECT_ID(''dbo.jfp_mx'') IS NOT NULL DROP TABLE dbo.jfp_mx; IF OBJECT_ID(''dbo.jfp_many'') IS NOT NULL DROP TABLE dbo.jfp_many; IF OBJECT_ID(''dbo.jfp_f'') IS NOT NULL DROP TABLE dbo.jfp_f;');
 
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_k (id int PRIMARY KEY, k int NOT NULL, k2 int NOT NULL); INSERT INTO dbo.jfp_k SELECT TOP (2000) n, n, n % 7 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q;');
@@ -57,16 +57,21 @@ SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_uid (id int PRIMARY KEY, u unique
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_dt (id int PRIMARY KEY, d datetime2(7) NOT NULL); INSERT INTO dbo.jfp_dt VALUES (1,''2020-01-01 00:00:00.0000001''),(2,''2020-01-01 00:00:00.0000002''),(3,''2020-01-01 00:00:00.0000003''),(4,''2020-01-01 00:00:00.0000000''),(5,''2020-01-01 00:00:01''),(6,''2019-12-31 23:59:59.9999999'');');
 
-# A varchar under a UTF-8 collation (its bytes are the UTF-8 already), an nvarchar(max) ((max) conversions), and
-# 200 strings for a build of more than 50 keys (min / max, no IN list).
+# A varchar under a UTF-8 collation (its bytes are the UTF-8 already) where the server has one (2019+); before
+# 2019 an nvarchar of the same strings, whose range is not sent (no UTF-8 conversion there): the join decides alone,
+# with the same rows. An nvarchar(max) ((max) conversions), and 200 strings for a build of more than 50 keys
+# (min / max, no IN list).
 statement ok
-SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_u8 (id int PRIMARY KEY, s varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NOT NULL); INSERT INTO dbo.jfp_u8 VALUES (1,''B''),(2,''Z''),(3,''a''),(4,''b''),(5,''c''),(6,''A''),(7,N''é''),(8,''b ''),(9,N''😀'');');
+SELECT mssql_exec('jfp', 'IF CAST(SERVERPROPERTY(''ProductMajorVersion'') AS int) >= 15 EXEC(N''CREATE TABLE dbo.jfp_u8 (id int PRIMARY KEY, s varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NOT NULL)''); ELSE CREATE TABLE dbo.jfp_u8 (id int PRIMARY KEY, s nvarchar(10) COLLATE Latin1_General_100_CI_AS_SC NOT NULL); INSERT INTO dbo.jfp_u8 VALUES (1,''B''),(2,''Z''),(3,''a''),(4,''b''),(5,''c''),(6,''A''),(7,N''é''),(8,''b ''),(9,N''😀'');');
 
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_mx (id int PRIMARY KEY, s nvarchar(max) COLLATE Latin1_General_100_CI_AS NOT NULL); INSERT INTO dbo.jfp_mx SELECT id, s FROM dbo.jfp_nv;');
 
 statement ok
 SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_many (id int PRIMARY KEY, s varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL); INSERT INTO dbo.jfp_many SELECT n, CASE WHEN n % 10 = 0 THEN ''K'' ELSE ''k'' END + RIGHT(''000'' + CAST(n AS varchar(10)), 3) FROM (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) - 1 AS n FROM sys.all_objects) q;');
+
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_f (id int PRIMARY KEY, f float NOT NULL, r real NOT NULL); INSERT INTO dbo.jfp_f SELECT TOP (200) n, n + 0.5, n + 0.5 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects) q;');
 
 statement ok
 SELECT mssql_invalidate_cache('jfp');
@@ -297,6 +302,44 @@ SELECT (SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_nv p JOIN jfp_nv_local 
 ----
 true
 
+# A float key SQL Server's float cannot hold -- NaN, an infinity -- is no constant of the server's: the IN list or
+# the bound holding one is not sent, the other bound is (review of #766: the query failed, "cannot be rendered as a
+# SQL literal"). Two keys (an IN list), 60 keys (min / max) with +Infinity and with -Infinity, one key (a plain
+# comparison), a real column.
+query I
+SELECT count(*) FROM jfp.dbo.jfp_f p JOIN (SELECT * FROM (VALUES (1.5::DOUBLE), ('NaN'::DOUBLE)) t(f)) b ON p.f = b.f;
+----
+1
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_f p JOIN (SELECT CASE WHEN i = 0 THEN 'Infinity'::DOUBLE ELSE i + 0.5 END AS f FROM range(60) t(i)) b ON p.f = b.f;
+----
+59	1770
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_f p JOIN (SELECT CASE WHEN i = 0 THEN '-Infinity'::DOUBLE ELSE i + 140.5 END AS f FROM range(60) t(i)) b ON p.f = b.f;
+----
+59	10030
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_f p JOIN (SELECT '-Infinity'::DOUBLE AS f) b ON p.f > b.f;
+----
+200
+
+query I
+SELECT count(*) FROM jfp.dbo.jfp_f p JOIN (SELECT * FROM (VALUES (1.5::FLOAT), ('NaN'::FLOAT)) t(r)) b ON p.r = b.r;
+----
+1
+
+query II
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]f]%'' AND t.text NOT LIKE N''%dm_exec%'''))
+SELECT
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_f] WHERE %([f] >= @p0)%' AND sql_text NOT LIKE '%<=%') >= 1,
+  count(*) FILTER (WHERE sql_text LIKE '%[jfp_f] WHERE %([f] <= @p0)%' AND sql_text NOT LIKE '%>=%') >= 1
+FROM sent;
+----
+true	true
+
 # A UTF-8 varchar and an nvarchar(max): every range, the local copy's answer.
 query IIII
 SELECT
@@ -480,7 +523,7 @@ statement ok
 RESET mssql_join_filter_pushdown;
 
 statement ok
-SELECT mssql_exec('jfp', 'DROP TABLE dbo.jfp_k; DROP TABLE dbo.jfp_str; DROP TABLE dbo.jfp_nv; DROP TABLE dbo.jfp_ch; DROP TABLE dbo.jfp_cp; DROP TABLE dbo.jfp_bin; DROP TABLE dbo.jfp_uid; DROP TABLE dbo.jfp_dt; DROP TABLE dbo.jfp_u8; DROP TABLE dbo.jfp_mx; DROP TABLE dbo.jfp_many;');
+SELECT mssql_exec('jfp', 'DROP TABLE dbo.jfp_k; DROP TABLE dbo.jfp_str; DROP TABLE dbo.jfp_nv; DROP TABLE dbo.jfp_ch; DROP TABLE dbo.jfp_cp; DROP TABLE dbo.jfp_bin; DROP TABLE dbo.jfp_uid; DROP TABLE dbo.jfp_dt; DROP TABLE dbo.jfp_u8; DROP TABLE dbo.jfp_mx; DROP TABLE dbo.jfp_many; DROP TABLE dbo.jfp_f;');
 
 statement ok
 DETACH jfp;

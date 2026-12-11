@@ -47,7 +47,10 @@ SELECT id, name FROM sqlserver.dbo.customers WHERE status = 'active';
 
 Supported filter operations for pushdown:
 
-- Equality and comparisons: `=`, `>`, `<`, `>=`, `<=`, `<>`
+- Equality and comparisons: `=`, `>`, `<`, `>=`, `<=`, `<>`. A constant SQL
+  Server cannot hold — `'infinity'` or a date past 9999, a `NaN` or an
+  infinity against a `float` / `real` — is not sent: the predicate is
+  evaluated by DuckDB
 - IN clause: `column IN (val1, val2, ...)`
 - NULL checks: `IS NULL`, `IS NOT NULL`
 - Conjunctions: `AND`, `OR`; `CASE`, `BETWEEN`
