@@ -1309,6 +1309,13 @@ SPEC047_TEST_RPATH := $(SANITIZER_PRELOAD) DYLD_LIBRARY_PATH=build/debug/src LD_
 # runs it against the debug tree the concurrency job already builds, linked with
 # the sanitizer runtime so the instrumented archive resolves.
 PIN_TEST_BUILD ?= debug
+# What a stress test builds before it links: the tree, unless SKIP_TEST_BUILD is set. CI's concurrency job builds the
+# tree once, in a step of its own, and runs each test with it set: a `make debug` per test step re-ran the configure,
+# after which ninja relinked the five loadable extensions on Linux every time (measured on main's run 48760295473:
+# 2.9 of each step's 3.3 minutes, the test itself seconds), so a runner twice as slow took the job past its two
+# hours (#768's run 48661685645). Unset, a test still builds what it needs, as before.
+TEST_BUILD_PREREQ = $(if $(SKIP_TEST_BUILD),,$(PIN_TEST_BUILD))
+DEBUG_BUILD_PREREQ = $(if $(SKIP_TEST_BUILD),,debug)
 # Recursively expanded (`=`, not `:=`) on purpose: the triplet is read off
 # build/<type>/vcpkg_installed with `ls`, and that directory exists only after
 # the `$(PIN_TEST_BUILD)` prerequisite has built the tree. A `:=` ran the `ls`
@@ -1343,7 +1350,7 @@ endif
 PIN_TEST_RPATH := DYLD_LIBRARY_PATH=build/$(PIN_TEST_BUILD)/src LD_LIBRARY_PATH=build/$(PIN_TEST_BUILD)/src \
     ASAN_OPTIONS="$$ASAN_OPTIONS:detect_odr_violation=0"
 
-test-transaction-pin: $(PIN_TEST_BUILD)
+test-transaction-pin: $(TEST_BUILD_PREREQ)
 	@echo "Building issue #356 transaction-pin contention test..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1359,7 +1366,7 @@ test-transaction-pin: $(PIN_TEST_BUILD)
 # result to its consumer) -- and issue #451's rollback of a dropped write. Built
 # like the transaction-pin test (the extension linked statically);
 # sqllogictest cannot submit without reading.
-test-dml-vehicle: $(PIN_TEST_BUILD)
+test-dml-vehicle: $(TEST_BUILD_PREREQ)
 	@echo "Building the mssql_dml vehicle test (spec 080)..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1373,7 +1380,7 @@ test-dml-vehicle: $(PIN_TEST_BUILD)
 # Spec 087 D11-D13: a backup read through a key its secret's storage computes (duckdb-ext-common's
 # secret_compute): a test provider registered for a test storage (testsvc). No SQL Server. Built like the
 # vehicle test.
-test-backup-computed-key: $(PIN_TEST_BUILD)
+test-backup-computed-key: $(TEST_BUILD_PREREQ)
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include -I duckdb-ext-common/contracts $(SPEC047_TEST_INCLUDES) \
 	    test/cpp/backup/test_backup_computed_key.cpp \
@@ -1385,7 +1392,7 @@ test-backup-computed-key: $(PIN_TEST_BUILD)
 # seconds instead of spinning. The catalog is attached through a loopback TCP
 # proxy the test cuts while the server waits -- TLS and plain TCP. Built like the
 # vehicle test.
-test-dead-connection: $(PIN_TEST_BUILD)
+test-dead-connection: $(TEST_BUILD_PREREQ)
 	@echo "Building the dead-connection test (issue #456)..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1399,7 +1406,7 @@ test-dead-connection: $(PIN_TEST_BUILD)
 # Review of #539: a metadata load retrying on another session's lock (1222) at
 # mssql_metadata_timeout = 0 ends when the statement is interrupted. Built like the
 # dead-connection test; needs SQL Server.
-test-metadata-interrupt: $(PIN_TEST_BUILD)
+test-metadata-interrupt: $(TEST_BUILD_PREREQ)
 	@echo "Building the metadata interrupt test (review of #539)..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1422,7 +1429,7 @@ ROWID_DEBUG_TESTS := test/sql/rowid/rowid_native_types.test test/sql/rowid/rowid
     test/sql/rowid/rowid_key_types.test test/sql/catalog/bulk_load_keys.test \
     test/sql/catalog/native_types_setting_change.test
 
-test-rowid-debug: debug
+test-rowid-debug: $(DEBUG_BUILD_PREREQ)
 	@echo "Running the self-contained rowid tests against the debug build (issue #369)..."
 	@for t in $(ROWID_DEBUG_TESTS); do \
 	    echo "  $$t"; \
@@ -1473,7 +1480,7 @@ test-spec047-us3: test-result-stream-registry-isolation
 # Concurrent reads stress test (dbt threads>=2 scenario reproduction).
 # Mixed mssql_scan + catalog-bound SELECT across N threads sharing a single
 # ATTACH; also scenario with N concurrent ATTACHes (different aliases).
-test-concurrent-reads: debug
+test-concurrent-reads: $(DEBUG_BUILD_PREREQ)
 	@echo "Building concurrent-reads stress test..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) $(SPEC047_TEST_INCLUDES) \
