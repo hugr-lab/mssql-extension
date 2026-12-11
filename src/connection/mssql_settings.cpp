@@ -868,11 +868,7 @@ bool LoadJoinFilterPushdown(ClientContext &context) {
 }
 
 bool LoadVectorPushdown(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_vector_pushdown", val) && !val.IsNull()) {
-		return val.GetValue<bool>();
-	}
-	return true;
+	return MSSQLSettingBool(context, "mssql_vector_pushdown");
 }
 
 bool LoadDmlPushdown(ClientContext &context) {
