@@ -34,6 +34,30 @@ SELECT count(*), sum(length(v)) FROM mssql_scan('memdb', 'SELECT CONCAT(CAST(val
 ----
 64	67108983
 
+# Two full nvarchar(4000) columns: bounded, but 16 MB a column a chunk, so not preallocated. A chunk closes at the
+# limit's share on their staged bytes too (review of #772: it closed on MAX-typed columns only, and the staging's
+# growth was refused as if a row of 16 KB did not fit).
+query II
+SELECT count(*), sum(length(a) + length(b)) FROM mssql_scan('memdb', 'SELECT
+	CAST(CONCAT(value, REPLICATE(CAST(N''a'' AS nvarchar(max)), 4000)) AS nvarchar(4000)) AS a,
+	CAST(CONCAT(value, REPLICATE(CAST(N''b'' AS nvarchar(max)), 4000)) AS nvarchar(4000)) AS b
+	FROM GENERATE_SERIES(1, 4096)');
+----
+4096	32768000
+
+# Twenty full nvarchar(512) columns: each preallocated (2 MB a chunk), 40 MB together. The bounded columns are
+# counted once their worst cases together reach the budget, however narrow each one is.
+query II
+SELECT count(*), sum(length(c1) + length(c2) + length(c3) + length(c4) + length(c5) + length(c6) + length(c7) +
+	length(c8) + length(c9) + length(c10) + length(c11) + length(c12) + length(c13) + length(c14) + length(c15) +
+	length(c16) + length(c17) + length(c18) + length(c19) + length(c20)) FROM mssql_scan('memdb', 'SELECT
+	v AS c1, v AS c2, v AS c3, v AS c4, v AS c5, v AS c6, v AS c7, v AS c8, v AS c9, v AS c10,
+	v AS c11, v AS c12, v AS c13, v AS c14, v AS c15, v AS c16, v AS c17, v AS c18, v AS c19, v AS c20
+	FROM (SELECT CAST(CONCAT(value, REPLICATE(CAST(N''a'' AS nvarchar(max)), 512)) AS nvarchar(512)) AS v
+	FROM GENERATE_SERIES(1, 4096)) s');
+----
+4096	41943040
+
 # One value of 64 MB: past what 32 MB leaves, refused by name, never cut short.
 statement error
 SELECT length(v) FROM mssql_scan('memdb', 'SELECT REPLICATE(CAST(''x'' AS varchar(max)), 67108864) AS v');

@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A scan of large values stays within DuckDB's `memory_limit`** (spec 099, issue #536). The token parser's buffer and the column staging are now reserved with DuckDB before they grow, and a chunk of large values closes at the limit's share. A chunk's string heap is asked for exactly when its 3x bound would not fit.
 
-  Measured on 380 MB of 19 KB `varchar(max)` values:
-  - under `memory_limit = '70MB'`: 87 MB, where it ran to 122 MB past the limit;
-  - under `'50MB'`: 68 MB, where it was refused.
+  Measured on 380 MB of 19 KB `varchar(max)` values, the process's peak:
+  - under `memory_limit = '70MB'`: 88 MB, where it was 122 MB;
+  - under `'50MB'`: 69 MB, where the read was refused.
 
   One 190 MB value reads under a 700 MB limit (it was refused under 1 GB), and past what the limit leaves it is refused by name: a value is read whole, never cut short.
 - **Restore mode recovers clustered columnstore tables** (spec 090 PR 4, the columnstore part). A full backup's own tail is redone over a CCI as over a rowstore: rows inserted, deleted or updated in its delta stores, a `REORGANIZE` (the tuple mover's segments and rowgroups), a bulk load compressed straight into a rowgroup, a delta store made; a transaction open at the backup's end is undone. `mssql_backup_scan(…, recovery := true)` and an ATTACH with `recovery` read such a table as `RESTORE … WITH RECOVERY` gives it (equal row for row on SQL Server 2022, under FULL and SIMPLE recovery, and 2025). A CCI whose delete bitmap the tail changes (rows deleted from a compressed rowgroup) is still read as copied, with D11's status, until the PAGE-compressed records' redo; on SQL Server 2017 the columnstore catalog is itself compressed, so a CCI whose rowgroups the tail changes waits for it there too. Also: under recovery a ROW / PAGE-compressed table (or a CCI's delete bitmap) the tail holds no record of now reads `recovered` instead of read as copied -- the same rows, in its final schema (a column added in the tail included).

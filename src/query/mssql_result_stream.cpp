@@ -334,6 +334,7 @@ void MSSQLResultStream::AccountMemory(BufferManager &buffers, idx_t threads) {
 	memory_.reset(new InFlightMemory(buffers, context_name_));
 	parser_.SetMemoryHook(memory_.get());
 	stager_.SetMemoryHook(memory_.get());
+	stager_.SetPayloadBudget(payload_budget_);
 }
 
 idx_t MSSQLResultStream::FillChunk(DataChunk &chunk) {
@@ -469,7 +470,8 @@ idx_t MSSQLResultStream::ReadRows(DataChunk &chunk, bool staged, FillPhaseTimes 
 			// A MAX-typed column can stage megabytes per row, so a chunk is
 			// closed on staged BYTES as well as on rows. DataChunk is allowed
 			// to be short; without this, 2048 rows of large values would be
-			// buffered in full before DuckDB saw any of them.
+			// buffered in full before DuckDB saw any of them. Bounded columns
+			// count too where their worst cases reach the budget (spec 099 D3).
 			// The loop is left before this row is timed and counted in rows_read_, as it always was.
 			if (stager_.StagedBytesExceed(payload_budget_)) {
 				// Spec 099 D5: the row is staged; its bytes in the parser given back before the chunk's heap (a buffer

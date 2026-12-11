@@ -170,23 +170,32 @@ public:
 	//! Publish staged state into the output vectors and close the chunk.
 	void FinalizeChunk(idx_t row_count);
 
-	//! Has this chunk staged more than `budget` bytes in its MAX-typed columns?
+	//! Has this chunk staged more than `budget` bytes in the columns that can reach it?
 	//!
 	//! Checked once per ROW, so it must cost nothing when there is nothing to
-	//! check. A bounded column's whole chunk is at most max_length * 2048, so only
-	//! MAX-typed columns can reach a budget at all — and a result set that has
-	//! none exits on a member test, with no call and no loop. (It first shipped as
-	//! an out-of-line call summing every column, which cost a measured +5.8% on an
+	//! check. A bounded column's whole chunk is at most max_length * 2048, so the
+	//! bounded columns are counted only when those worst cases together reach the
+	//! budget (SetPayloadBudget); the MAX-typed ones always. A result set with none
+	//! to count exits on a member test, with no call and no loop. (It first shipped
+	//! as an out-of-line call summing every column, which cost a measured +5.8% on an
 	//! all-bigint scan that could never trip it.)
 	inline bool StagedBytesExceed(idx_t budget) const {
-		if (!has_unbounded_column_) {
+		if (!has_budgeted_column_) {
 			return false;
 		}
 		idx_t total = 0;
-		for (idx_t i = 0; i < unbounded_columns_.size(); i++) {
-			total += unbounded_columns_[i]->PayloadSize();
+		for (idx_t i = 0; i < budgeted_columns_.size(); i++) {
+			total += budgeted_columns_[i]->PayloadSize();
 		}
 		return total >= budget;
+	}
+
+	//! Spec 099 D3: the budget StagedBytesExceed is asked about, before Configure. The bounded Var columns are counted
+	//! beside the MAX-typed ones when their chunks' worst cases together reach it -- two full nvarchar(4000) columns
+	//! pass a low limit's 8 MB, three pass 32 MB, twenty nvarchar(500) pass 8 MB (review of #772: such a chunk never
+	//! closed early, and its staging's growth was refused as if one row did not fit). 0, the default: never counted.
+	void SetPayloadBudget(idx_t budget) {
+		payload_budget_ = budget;
 	}
 
 	//! Spec 099 D1: account the staging with `hook` (null: not accounted); before Configure.
@@ -268,10 +277,12 @@ private:
 	std::vector<variant::VariantColumnNotes> variant_notes_;
 	//! Per-column SpatialNotes.
 	std::vector<spatial::SpatialColumnNotes> spatial_notes_;
-	//! Columns whose staged size is not bounded by their declared width (PLP).
+	//! Columns StagedBytesExceed counts: those whose staged size is not bounded by their declared width (PLP), and
+	//! the bounded Var ones when their worst cases reach payload_budget_. A code-page column is listed twice.
 	//! Pointers, not indices: this list is walked once per ROW.
-	std::vector<ColumnStaging *> unbounded_columns_;
-	bool has_unbounded_column_ = false;
+	std::vector<ColumnStaging *> budgeted_columns_;
+	bool has_budgeted_column_ = false;
+	idx_t payload_budget_ = 0;
 	const std::vector<tds::ColumnMetadata> *metadata_ = nullptr;
 	unique_ptr<tds::RowReader> reader_;
 	//! Same reason as `staging_`: duckdb::unique_ptr's operator-> is a checked,

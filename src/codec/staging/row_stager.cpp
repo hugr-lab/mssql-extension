@@ -394,7 +394,9 @@ void RowStager::Configure(const std::vector<tds::ColumnMetadata> &metadata, cons
 	chunk_out_of_range_.assign(column_count, 0);
 	variant_notes_.assign(column_count, variant::VariantColumnNotes());
 	spatial_notes_.assign(column_count, spatial::SpatialColumnNotes());
-	unbounded_columns_.clear();
+	budgeted_columns_.clear();
+	std::vector<ColumnStaging *> bounded;
+	idx_t bounded_worst = 0;
 	arena_.Configure(column_count);
 	// Bind the staging addresses ONCE. They are stable for as long as the arena
 	// keeps this column count, which is exactly why it owns its columns through
@@ -428,20 +430,26 @@ void RowStager::Configure(const std::vector<tds::ColumnMetadata> &metadata, cons
 				}
 			}
 		}
+		// Counted twice: what the budget has to bound is the output, whose heap
+		// memory_limit accounts at 3 bytes per character (the kernels' one pass
+		// sizes at the bound). A code-page byte is a character where a UTF-16
+		// column stages two, so counted once a chunk would hold twice the
+		// characters and reserve twice the heap: measured, a 400 MB scan failed
+		// at memory_limit = 100MB where the server's NVARCHAR cast passes.
+		const idx_t weight = ops_[i].kernel == FinalizeKernel::CodePage ? 2 : 1;
 		if (ops_[i].arm >= AppendArm::PlpStageString && ops_[i].arm <= AppendArm::LobStageBinary) {
-			unbounded_columns_.push_back(staging_[i]);
-			// Counted twice: what the budget has to bound is the output, whose heap
-			// memory_limit accounts at 3 bytes per character (the kernels' one pass
-			// sizes at the bound). A code-page byte is a character where a UTF-16
-			// column stages two, so counted once a chunk would hold twice the
-			// characters and reserve twice the heap: measured, a 400 MB scan failed
-			// at memory_limit = 100MB where the server's NVARCHAR cast passes.
-			if (ops_[i].kernel == FinalizeKernel::CodePage) {
-				unbounded_columns_.push_back(staging_[i]);
-			}
+			budgeted_columns_.insert(budgeted_columns_.end(), weight, staging_[i]);
+		} else if (ops_[i].arm < AppendArm::Unsupported && ops_[i].kind == StagingKind::Var &&
+				   ops_[i].max_value_bytes > 0) {
+			// Spec 099 D3: a bounded column, counted once the bounded columns' worst cases reach the budget.
+			bounded_worst += static_cast<idx_t>(ops_[i].max_value_bytes) * STANDARD_VECTOR_SIZE * weight;
+			bounded.insert(bounded.end(), weight, staging_[i]);
 		}
 	}
-	has_unbounded_column_ = !unbounded_columns_.empty();
+	if (payload_budget_ > 0 && bounded_worst >= payload_budget_) {
+		budgeted_columns_.insert(budgeted_columns_.end(), bounded.begin(), bounded.end());
+	}
+	has_budgeted_column_ = !budgeted_columns_.empty();
 	arena_.Reconcile();	 // spec 099 D1: the columns' per-chunk arrays, a fixed column's payload; may refuse
 	configured_ = true;
 }
