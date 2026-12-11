@@ -868,7 +868,30 @@ struct StrictSetup {
 	const char *groups = nullptr;
 	const char *ciphers = nullptr;	// TLS 1.2 cipher list
 	X509 *chain = nullptr;			// sent after the server's own certificate (its issuer)
+	// What the server does once the handshake is done. Echo answers every read with every byte incremented.
+	// The others send one TLS record of `record_payload` and pace it: StallMidRecord its first half, then
+	// nothing for `pause_ms`, then the rest; Trickle one byte every `pause_ms`.
+	enum class After { Echo, StallMidRecord, Trickle } after = After::Echo;
+	int pause_ms = 0;
+	std::string record_payload = "0123456789";
+	bool session_tickets = false;  // TLS 1.3 NewSessionTicket messages after the handshake, as SQL Server sends
 };
+
+//! One TLS record of `payload`, as the server's SSL object would write it, for sending at a pace of our own.
+static std::vector<uint8_t> EncryptRecord(SSL *ssl, const std::string &payload) {
+	BIO *memory = BIO_new(BIO_s_mem());
+	SSL_set0_wbio(ssl, memory);	 // the SSL takes it; the socket BIO stays the read side
+	SSL_write(ssl, payload.data(), static_cast<int>(payload.size()));
+	std::vector<uint8_t> record(static_cast<size_t>(BIO_pending(memory)));
+	BIO_read(memory, record.data(), static_cast<int>(record.size()));
+	return record;
+}
+
+static void SendPaced(int fd, const std::vector<uint8_t> &bytes, size_t from, size_t to) {
+	if (to > from) {
+		::send(fd, bytes.data() + from, to - from, 0);
+	}
+}
 
 void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSetup setup,
 					 StrictSeen &seen);
@@ -904,7 +927,7 @@ void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, 
 	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
 	SSL_CTX_use_certificate(ctx, identity.cert);
 	SSL_CTX_use_PrivateKey(ctx, identity.key);
-	SSL_CTX_set_num_tickets(ctx, 0);
+	SSL_CTX_set_num_tickets(ctx, setup.session_tickets ? 2 : 0);
 	if (setup.chain) {
 		SSL_CTX_add1_chain_cert(ctx, setup.chain);
 	}
@@ -925,6 +948,30 @@ void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, 
 	SSL *ssl = SSL_new(ctx);
 	SSL_set_fd(ssl, fd);
 	seen.handshake_done = SSL_accept(ssl) == 1;
+	if (seen.handshake_done && setup.after != StrictSetup::After::Echo) {
+		if (setup.session_tickets) {
+			SSL_do_handshake(ssl);	// flushes the tickets before the paced record
+		}
+		const std::vector<uint8_t> record = EncryptRecord(ssl, setup.record_payload);
+		if (setup.after == StrictSetup::After::StallMidRecord) {
+			SendPaced(fd, record, 0, record.size() / 2);
+			std::this_thread::sleep_for(std::chrono::milliseconds(setup.pause_ms));
+			SendPaced(fd, record, record.size() / 2, record.size());
+		} else {
+			for (size_t i = 0; i < record.size(); i++) {
+				SendPaced(fd, record, i, i + 1);
+				std::this_thread::sleep_for(std::chrono::milliseconds(setup.pause_ms));
+			}
+		}
+		// Hold the connection until the client leaves, so a close is never what ends its read.
+		uint8_t sink[64];
+		while (::recv(fd, sink, sizeof(sink), 0) > 0) {
+		}
+		SSL_free(ssl);
+		SSL_CTX_free(ctx);
+		::close(fd);
+		return;
+	}
 	uint8_t buffer[4096];
 	while (seen.handshake_done) {
 		const int n = SSL_read(ssl, buffer, sizeof(buffer));
@@ -942,6 +989,113 @@ void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, 
 	SSL_free(ssl);
 	SSL_CTX_free(ctx);
 	::close(fd);
+}
+
+//! The receive timeout after a TLS handshake, on both framings: a read with nothing to read gives up at its
+//! timeout (0, the connection kept), and data that arrives later is still read. The question asked in the
+//! review of #746: a metadata load on the strict lane once reported a lock held "for 1064097 ms" under a
+//! timeout of 300 s. They pass; that run coincided with the Mac's lid closing (clamshell sleep at 08:39:04,
+//! 2026-12-08, pmset log), which the elapsed time counted. The trickle case records that the timeout is a
+//! wait for the next bytes, as on the plain TCP path, not a bound on a whole record.
+static long long Millis(std::chrono::steady_clock::time_point since) {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since).count();
+}
+
+void TestTlsReadTimeout(const ServerIdentity &identity) {
+	std::cout << "TLS reads after the handshake honour their timeout" << std::endl;
+	TlsOptions strict;
+	strict.verify_certificate = false;
+	strict.alpn = TDS_8_ALPN;
+	// One strict connection; `setup` says what the server does once the handshake is done.
+	auto with_server = [&](StrictSetup setup, const std::function<void(TdsSocket &)> &client) {
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrictWith, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   setup, std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		Check(pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct),
+			  "the strict handshake completes (" + pair.socket.GetLastError() + ")");
+		client(pair.socket);
+		pair.socket.Close();
+		server.join();
+	};
+	uint8_t buffer[256];
+
+	for (const bool tickets : {false, true}) {
+		StrictSetup setup;
+		setup.session_tickets = tickets;
+		with_server(setup, [&](TdsSocket &socket) {
+			const auto start = std::chrono::steady_clock::now();
+			const ssize_t got = socket.Receive(buffer, sizeof(buffer), 1000);
+			const long long took = Millis(start);
+			Check(got == 0 && took >= 900 && took < 2500 && socket.IsConnected(),
+				  std::string("strict, nothing to read") + (tickets ? ", session tickets sent" : "") +
+					  ": the read gives up at its 1 s timeout (" + std::to_string(took) + " ms, got " +
+					  std::to_string(got) + ") and the connection stays");
+			const uint8_t ping[3] = {1, 2, 3};
+			Check(
+				socket.Send(ping, sizeof(ping)) && socket.Receive(buffer, sizeof(buffer), 2000) == 3 && buffer[0] == 2,
+				"and is used again afterwards");
+		});
+	}
+	{
+		// Half a record, then a pause past the timeout: the read gives up with nothing (the half is kept by
+		// OpenSSL), and the next read completes the record.
+		StrictSetup setup;
+		setup.after = StrictSetup::After::StallMidRecord;
+		setup.pause_ms = 2500;
+		with_server(setup, [&](TdsSocket &socket) {
+			auto start = std::chrono::steady_clock::now();
+			const ssize_t first = socket.Receive(buffer, sizeof(buffer), 1000);
+			const long long first_took = Millis(start);
+			Check(first == 0 && first_took >= 900 && first_took < 2000 && socket.IsConnected(),
+				  "strict, half a record then a pause: the read gives up at its timeout (" +
+					  std::to_string(first_took) + " ms)");
+			start = std::chrono::steady_clock::now();
+			const ssize_t second = socket.Receive(buffer, sizeof(buffer), 5000);
+			Check(second == 10 && std::string(reinterpret_cast<char *>(buffer), 10) == "0123456789",
+				  "and the next read gets the whole record (" + std::to_string(second) + " bytes after " +
+					  std::to_string(Millis(start)) + " ms)");
+		});
+	}
+	{
+		// One byte of a record every 100 ms against a 1 s timeout. The timeout is per wait on the socket
+		// (SO_RCVTIMEO), not per call: every byte restarts it, and the call returns when the record is whole.
+		// The plain TCP path is the same at the packet level (each recv returns what came; the packet is
+		// assembled across calls). This records the behaviour; it is not a requirement.
+		StrictSetup setup;
+		setup.after = StrictSetup::After::Trickle;
+		setup.pause_ms = 100;
+		with_server(setup, [&](TdsSocket &socket) {
+			const auto start = std::chrono::steady_clock::now();
+			const ssize_t got = socket.Receive(buffer, sizeof(buffer), 1000);
+			const long long took = Millis(start);
+			std::cout << "  (strict, a record one byte every 100 ms, 1 s timeout: the read returned " << got
+					  << " bytes after " << took << " ms)" << std::endl;
+			Check(got == 10, "strict, a record trickled in faster than the timeout is read whole");
+		});
+	}
+	{
+		// TDS 7.x framing: after the handshake inside PRELOGIN packets, reads run on the socket as under strict.
+		Pair pair;
+		ServerSeen seen;
+		std::thread server(ServeTls, pair.peer, std::cref(identity), ServerFault::None, size_t(1), TLS1_2_VERSION,
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		TlsOptions wrapped;
+		wrapped.verify_certificate = false;
+		Check(pair.socket.EnableTls(packet_id, 5000, "", wrapped), "the TDS 7.x handshake completes");
+		const auto start = std::chrono::steady_clock::now();
+		const ssize_t got = pair.socket.Receive(buffer, sizeof(buffer), 1000);
+		const long long took = Millis(start);
+		Check(
+			got == 0 && took >= 900 && took < 2500 && pair.socket.IsConnected(),
+			"TDS 7.x framing, nothing to read: the read gives up at its 1 s timeout (" + std::to_string(took) + " ms)");
+		pair.socket.Close();
+		server.join();
+	}
 }
 
 void TestStrictTls(const ServerIdentity &identity) {
@@ -1946,6 +2100,7 @@ int main() {
 	TestFraming();
 	TestEnableTls(identity);
 	TestStrictTls(identity);
+	TestTlsReadTimeout(identity);
 	TestKeyExchangePolicy();
 	TestServerCertificatePin(identity);
 	TestServerNameIndication(identity);
