@@ -1,0 +1,469 @@
+# name: test/sql/types_2025/vector_knn.test
+# description: Spec 094 P1 (D2, DQ-2) -- ORDER BY a vector distance ... LIMIT k through the catalog scan's TOP N path (mssql_order_pushdown): TOP (k) by VECTOR_DISTANCE on the server, DuckDB's TopN kept above the scan to order the k rows by its own floats; rows the server does not compute as DuckDB (X1c) ordered after every value, NULL where the query puts it; what is not pushed
+# group: [types_2025]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN           - Connection string to the test database
+#   MSSQL_TEST_SQLSERVER_2025  - set when the server is SQL Server 2025 (the 2025 CI job); the file
+#                                skips on 2022, which has no vector type
+#
+# The answer pushed is DuckDB's top k among the rows the guard leaves to the server -- the others are ordered
+# after every value (owner, 2026-12-10: the server's order, no UNION ALL), so they take no place of one -- and
+# NULL rows where the query puts them. vkn_inside_<metric>(v) is the guard's range in DuckDB's terms: the
+# largest magnitude of v within it (4 dimensions: cosine 2^-30 .. 2^30 / 2; euclidean 2^60 / 2 - |q|inf; dot
+# 2^60 / 2).
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_SQLSERVER_2025
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vkn (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('vkn', 'DROP TABLE IF EXISTS dbo.vkn_t; CREATE TABLE dbo.vkn_t (id int NOT NULL PRIMARY KEY, v vector(4) NULL, w vector(4) NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('vkn');
+
+statement ok
+INSERT INTO vkn.dbo.vkn_t
+SELECT i, [sin(i), cos(i * 0.7), (i % 7) - 3, i * 0.01]::FLOAT[4], [cos(i), sin(i * 0.3), (i % 5) - 2, 1 - i * 0.005]::FLOAT[4]
+FROM range(1, 201) t(i)
+UNION ALL SELECT * FROM (VALUES
+  (201, [0, 0, 0, 0]::FLOAT[4], [0.5, 0.5, 0.5, 0.5]::FLOAT[4]),
+  (202, [1e-30, -2e-30, 3e-30, 1e-30]::FLOAT[4], [1, 1, 1, 1]::FLOAT[4]),
+  (203, [1e30, -2e30, 3e30, 1e30]::FLOAT[4], [1, -1, 1, -1]::FLOAT[4]),
+  (204, [3e38, 3e38, -3e38, 3e38]::FLOAT[4], [3e38, 3e38, -3e38, 3e38]::FLOAT[4]),
+  (205, [0.5, -0.25, 1, 2]::FLOAT[4], [0.5, -0.25, 1, 2]::FLOAT[4]),
+  (206, [-0.5, 0.25, -1, -2]::FLOAT[4], [0, 0, 0, 0]::FLOAT[4]),
+  (207, NULL, NULL)) t(id, v, w);
+
+statement ok
+CREATE OR REPLACE MACRO vkn_max_abs(x) AS list_max(list_transform(x::FLOAT[], lambda e: abs(e::DOUBLE)));
+
+statement ok
+CREATE OR REPLACE MACRO vkn_inside_cosine(x) AS x IS NULL OR vkn_max_abs(x) BETWEEN pow(2, -30) AND pow(2, 30) / 2;
+
+statement ok
+CREATE OR REPLACE MACRO vkn_inside_euclidean(x) AS x IS NULL OR vkn_max_abs(x) <= pow(2, 60) / 2 - 2;
+
+statement ok
+CREATE OR REPLACE MACRO vkn_inside_dot(x) AS x IS NULL OR vkn_max_abs(x) <= pow(2, 60) / 2;
+
+statement ok
+CREATE OR REPLACE MACRO vkn_free() AS (SELECT mssql_exec('vkn', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vkn[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO vkn_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vkn', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vkn[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''') WHERE t LIKE pattern);
+
+statement ok
+SET mssql_order_pushdown = true;
+
+# --- cosine, ascending
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_cosine(v) ORDER BY d, id LIMIT 5);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]), id LIMIT 5)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 5 %VECTOR_DISTANCE%');
+----
+1
+
+# --- cosine, ascending, NULLs first
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d NULLS FIRST, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_cosine(v) ORDER BY d NULLS FIRST, id LIMIT 5);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d NULLS FIRST, id) FROM (SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) NULLS FIRST, id LIMIT 5)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 5 %VECTOR_DISTANCE%');
+----
+1
+
+# --- cosine, descending (DuckDB's NaN, the zero vector, would come first: it is after every value here)
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d DESC, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_cosine(v) ORDER BY d DESC, id LIMIT 5);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d DESC, id) FROM (SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) DESC, id LIMIT 5)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 5 %VECTOR_DISTANCE%');
+----
+1
+
+# --- euclidean
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_euclidean(v) ORDER BY d, id LIMIT 7);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]), id LIMIT 7)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 7 %VECTOR_DISTANCE%');
+----
+1
+
+# --- the negative inner product
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_dot(v) ORDER BY d, id LIMIT 5);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_negative_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]), id LIMIT 5)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 5 %VECTOR_DISTANCE%');
+----
+1
+
+# --- the inner product, descending (sent as -VECTOR_DISTANCE('dot'))
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d DESC, id) AS ids FROM (
+  SELECT id, array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_dot(v) ORDER BY d DESC, id LIMIT 5);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d DESC, id) FROM (SELECT id, array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_inner_product(v, [0.5, -0.25, 1, 2]::FLOAT[4]) DESC, id LIMIT 5)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 5 %VECTOR_DISTANCE%');
+----
+1
+
+# --- two columns
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, w) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_cosine(v) AND vkn_inside_cosine(w) OR v IS NULL OR w IS NULL ORDER BY d, id LIMIT 5);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_cosine_distance(v, w) AS d FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, w), id LIMIT 5)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 5 %VECTOR_DISTANCE%');
+----
+1
+
+# --- a direction only rows outside the guard share: DuckDB's own top 2 are rows 202 and 203 (distance 0), which the server is not given to order
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, [1, -2, 3, 1]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_cosine(v) ORDER BY d, id LIMIT 2);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_cosine_distance(v, [1, -2, 3, 1]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [1, -2, 3, 1]::FLOAT[4]), id LIMIT 2)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 2 %VECTOR_DISTANCE%');
+----
+1
+
+# --- deep enough that the server's 1.0 for the zero vector and the 1e-30 row (no lower guard) would enter TOP (k)
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_cosine(v) ORDER BY d, id LIMIT 150);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]), id LIMIT 150)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT list_contains(ids, 201) OR list_contains(ids, 202) FROM vkn_expected;
+----
+false
+
+query I
+SELECT vkn_sent('%TOP 150 %VECTOR_DISTANCE%');
+----
+1
+
+# --- the distance alone, no later key
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d) AS ids FROM (
+  SELECT id, array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE vkn_inside_euclidean(v) ORDER BY d LIMIT 4);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d) FROM (SELECT id, array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t ORDER BY array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 4)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT vkn_sent('%TOP 4 %VECTOR_DISTANCE%');
+----
+1
+
+# --- fewer values than k: the values, then the rows outside the guard, then NULL. The server's six are every row
+# but NULL, which DuckDB orders by its own floats (NaN, the zero vector, its largest): DuckDB's own answer.
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vkn_expected AS SELECT list(id ORDER BY d, id) AS ids FROM (
+  SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE id > 200 ORDER BY d, id LIMIT 6);
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT (SELECT list(id ORDER BY d, id) FROM (SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vkn.dbo.vkn_t WHERE id > 200 ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]), id LIMIT 6)) = ids
+FROM vkn_expected;
+----
+true
+
+query I
+SELECT list_contains(ids, 207) FROM vkn_expected;
+----
+false
+
+query I
+SELECT vkn_sent('%TOP 6 %VECTOR_DISTANCE%');
+----
+1
+
+# --- a prepared kNN, executed with two q: the order's parameters are the second q's
+statement ok
+PREPARE vkn_knn AS SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, $1), id LIMIT 1;
+
+query I
+EXECUTE vkn_knn([0.5, -0.25, 1, 2]::FLOAT[4]);
+----
+205
+
+query I
+EXECUTE vkn_knn([-0.5, 0.25, -1, -2]::FLOAT[4]);
+----
+206
+
+# The last case's own DuckDB answer, which the pushed one is not: its rows 202 and 203 are past every value
+# on the server.
+statement ok
+SET mssql_vector_pushdown = false;
+
+query I
+SELECT list(id ORDER BY array_cosine_distance(v, [1, -2, 3, 1]::FLOAT[4]), id) FROM (SELECT id, v FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [1, -2, 3, 1]::FLOAT[4]), id LIMIT 2);
+----
+[202, 203]
+
+statement ok
+RESET mssql_vector_pushdown;
+
+# --- the TopN stays above the scan (DQ-2): DuckDB orders the k rows
+query II
+EXPLAIN SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 3;
+----
+physical_plan	<REGEX>:.*Top N.*array_cosine_distance.*MSSQL_CATALOG_SCAN.*
+
+# --- not pushed (no TOP sent with a distance): mssql_order_pushdown off, mssql_vector_pushdown off, a DOUBLE[4]
+# constant, a later key the server cannot order as DuckDB, an OFFSET, a filter DuckDB keeps above the scan (a
+# distance's superset)
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_order_pushdown = false;
+
+statement ok
+SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 3;
+
+statement ok
+RESET mssql_order_pushdown;
+
+query I
+SELECT vkn_sent('%TOP %VECTOR_DISTANCE%');
+----
+0
+
+statement ok
+SELECT vkn_free();
+
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 3;
+
+statement ok
+RESET mssql_vector_pushdown;
+
+query I
+SELECT vkn_sent('%TOP %VECTOR_DISTANCE%');
+----
+0
+
+statement ok
+SELECT vkn_free();
+
+statement ok
+SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::DOUBLE[4]) LIMIT 3;
+
+query I
+SELECT vkn_sent('%TOP %VECTOR_DISTANCE%');
+----
+0
+
+statement ok
+SELECT vkn_free();
+
+statement ok
+SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]), v LIMIT 3;
+
+query I
+SELECT vkn_sent('%TOP %VECTOR_DISTANCE%');
+----
+0
+
+statement ok
+SELECT vkn_free();
+
+statement ok
+SELECT id FROM vkn.dbo.vkn_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 3 OFFSET 2;
+
+query I
+SELECT vkn_sent('%TOP %VECTOR_DISTANCE%');
+----
+0
+
+statement ok
+SELECT vkn_free();
+
+statement ok
+SELECT id FROM vkn.dbo.vkn_t WHERE array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 3 ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 3;
+
+query I
+SELECT vkn_sent('%TOP %VECTOR_DISTANCE%');
+----
+0
+
+statement ok
+SELECT mssql_exec('vkn', 'DROP TABLE IF EXISTS dbo.vkn_t');
+
+statement ok
+DETACH vkn;

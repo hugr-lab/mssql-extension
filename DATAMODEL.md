@@ -844,7 +844,10 @@ vector in both wire forms) and VECTORTYPE's element type; a vector column takes 
 text). VECTORSUPPORT is asked for per catalog (`mssql_vector_support` at ATTACH, through
 `MSSQLConnectionInfo::vector_support` and `TdsConnection::SetRequestVectorSupport`; `Login7Features` is
 what the four LOGIN7 builders take), and the granted version is kept per connection, read by the
-stream's fallback `WARNING`. The bulk wire sends the bytes as varbinary under a declared `vector(n)`
+stream's fallback `WARNING`. The catalog keeps one answer for all its logins (`MSSQLCatalog::ReadsVectorBytes`:
+set by the factory wrapper every login goes through, -1 before any, 0 once a login was not granted it, 1 while
+every one was), and a vector distance is pushed (spec 094 P1, filters and kNN) only while it is 1: on a text
+session DuckDB's float32 values are not the server's (review of #770). The bulk wire sends the bytes as varbinary under a declared `vector(n)`
 (`BCPColumnMetadata::vector_dims`) on the columnar scatter: `ScatterArm::Vector`, one width per non-NULL
 row (a u16 length, the header, the elements), so the strided path when the chunk has no NULL and the
 cursor when it has, one `sql_vector::ScatterChunkStrided` / `ScatterChunkCursor` call per column per

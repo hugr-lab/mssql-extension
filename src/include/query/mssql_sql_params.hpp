@@ -114,8 +114,10 @@ std::string DeclarationForValue(const std::string &name, const LogicalType &type
 //! Build the parameter set from a STRUCT value: keys are the names, children
 //! the values. `declarations_override`, when non-empty, is the caller's own
 //! declaration list (`"@ts datetime, @c varchar(8)"`); every key must appear in
-//! it and every declared name must have a key. Throws InvalidInputException
-//! naming what is wrong.
+//! it and every declared name must have a key. A FLOAT[n] value is a vector(n)
+//! (spec 094 P1; here, not in DeclarationForValue, which keeps refusing an
+//! array for the pushdown encoders). Throws InvalidInputException naming what
+//! is wrong.
 SqlParamSet BuildSqlParams(const Value &params, const std::string &declarations_override);
 
 }  // namespace mssql

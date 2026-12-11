@@ -426,6 +426,14 @@ public:
 			utf8_support_acked_.store(acked ? 1 : 0, std::memory_order_relaxed);
 		}
 	}
+	//! Spec 094 P1 (review of #770): does this catalog read a float32 vector(n) as the bytes it is stored in --
+	//! every login so far granted VECTORSUPPORT? Without it a float32 vector arrives as JSON text of 8 significant
+	//! digits, about 1.5 % of its elements one ulp from the stored value (V2), so DuckDB's distance is not
+	//! computed from the server's inputs and D2's bounds do not cover the two. False before any login and after
+	//! one that was not granted it (mssql_vector_support false at ATTACH, a server that does not grant it).
+	bool ReadsVectorBytes() const {
+		return vector_support_seen_->load(std::memory_order_relaxed) == 1;
+	}
 
 	//! Spec 060: the collation to give varchar columns a statement is about to
 	//! create, or empty for "emit no COLLATE clause". Every path that creates a
@@ -682,6 +690,9 @@ private:
 	// mssql_attach_validation_timeout without a second factory (review of #386:
 	// validation goes through the pool).
 	std::shared_ptr<std::atomic<int>> connect_timeout_;
+	// ReadsVectorBytes: -1 no login yet, 1 every login granted VECTORSUPPORT, 0 one was not. Written by the
+	// factory every login goes through (the ATTACH's validation and prewarm included), so shared with it.
+	std::shared_ptr<std::atomic<int8_t>> vector_support_seen_;
 	bool catalog_enabled_;				 // Catalog integration enabled
 	MSSQLCatalogFilter catalog_filter_;	 // Regex visibility filter
 	// Connection pool (per-catalog, spec 047). shared_ptr, but the catalog holds

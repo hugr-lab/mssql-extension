@@ -63,6 +63,9 @@ std::string FormatDdlTypeName(const LogicalType &type);
 //! float16 included (rounding as it rounds). A NULL is NULL; a NULL element, a NaN or an infinity is
 //! refused naming the column.
 std::string FormatLiteral(const Value &value, const std::string &column);
+//! A non-NULL FLOAT[n] value's JSON text, `[e1,...]`: FormatLiteral's text without its N'...'. Spec 094 P1: a
+//! vector(n) parameter's value as nvarchar, which the server converts to the declared type exactly (X1c).
+std::string FormatJsonText(const Value &value, const std::string &column);
 
 //! The bulk wire's value of row `row` of a FLOAT[n] vector into a vector column (declared varbinary on
 //! the wire, measured V6): a u16 length and the bytes, header and elements, float16 rounded to nearest

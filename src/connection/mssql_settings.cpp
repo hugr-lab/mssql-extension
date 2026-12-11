@@ -325,6 +325,15 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "Send the filters a join pushes into a catalog scan (IN lists, ranges) to SQL Server",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
 
+	// mssql_vector_pushdown (spec 094 P1): a vector distance (array_distance, array_cosine_distance, the inner
+	// products) of a float32 vector(n) column goes to SQL Server 2025 as VECTOR_DISTANCE -- a condition as a
+	// superset DuckDB applies again (D0), with the guard of rows the server does not compute as DuckDB (X1c).
+	// Read per statement, when the scan's filters are pushed. Off: DuckDB computes every distance itself.
+	config.AddExtensionOption("mssql_vector_pushdown",
+							  "Push vector distances (array_distance, array_cosine_distance, inner products) of a "
+							  "float32 vector(n) column to SQL Server as VECTOR_DISTANCE",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+
 	// mssql_pushdown_join_rows_threshold (spec 079 PR E1): a pushed join whose
 	// gain is not certain -- no aggregate / DISTINCT / LIMIT over it, a link
 	// that equates no unique key (many-to-many, CROSS) -- could send MORE rows
@@ -843,6 +852,14 @@ bool LoadScanParameterizeFilters(ClientContext &context) {
 bool LoadJoinFilterPushdown(ClientContext &context) {
 	Value val;
 	if (context.TryGetCurrentSetting("mssql_join_filter_pushdown", val) && !val.IsNull()) {
+		return val.GetValue<bool>();
+	}
+	return true;
+}
+
+bool LoadVectorPushdown(ClientContext &context) {
+	Value val;
+	if (context.TryGetCurrentSetting("mssql_vector_pushdown", val) && !val.IsNull()) {
 		return val.GetValue<bool>();
 	}
 	return true;

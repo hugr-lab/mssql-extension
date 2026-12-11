@@ -1717,6 +1717,10 @@ unique_ptr<FunctionData> MSSQLCatalogScanBindData::Copy() const {
 	result->result_stream_id = result_stream_id;
 	result->complex_filter_where_clause = complex_filter_where_clause;
 	result->complex_filter_params = complex_filter_params;
+	result->superset_where_clause = superset_where_clause;
+	for (const auto &expr : superset_expressions) {
+		result->superset_expressions.push_back(expr->Copy());
+	}
 	// ORDER BY pushdown fields (Spec 039)
 	result->order_by_clause = order_by_clause;
 	result->top_n = top_n;

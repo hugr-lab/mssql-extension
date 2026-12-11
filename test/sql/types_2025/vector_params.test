@@ -1,0 +1,187 @@
+# name: test/sql/types_2025/vector_params.test
+# description: Spec 094 P1 -- a FLOAT[n] as a vector(n) parameter of mssql_scan_params / mssql_exec_params: VECTORTYPE (0xF5) under VECTORSUPPORT, the JSON text without it and for float16, sp_executesql and sp_execute, every float32 bit kept; the refusals
+# group: [types_2025]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN           - Connection string to the test database
+#   MSSQL_TEST_SQLSERVER_2025  - set when the server is SQL Server 2025 (the 2025 CI job); the file
+#                                skips on 2022, which has no vector type
+#
+# A varbinary cannot carry a vector (529 either way, X1c), so the parameter is the vector itself: its
+# bytes as VECTORTYPE on a session the server acknowledged VECTORSUPPORT on, its JSON text as nvarchar
+# otherwise, which the server converts to the declared type exactly (X1c: every distance bit-equal). The
+# reference is the same q stored in a vector(n) column by the bulk wire.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_SQLSERVER_2025
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vp (TYPE mssql);
+
+statement ok
+SET mssql_vector_support = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vpj (TYPE mssql);
+
+statement ok
+RESET mssql_vector_support;
+
+statement ok
+SELECT mssql_exec('vp', 'ALTER DATABASE SCOPED CONFIGURATION SET PREVIEW_FEATURES = ON');
+
+statement ok
+SELECT mssql_exec('vp', 'DROP TABLE IF EXISTS dbo.vp_rows; DROP TABLE IF EXISTS dbo.vp_q; DROP TABLE IF EXISTS dbo.vp_back');
+
+statement ok
+SELECT mssql_invalidate_cache('vp');
+
+# q with elements no short decimal holds, and rows to measure against it.
+statement ok
+CREATE TABLE vp.dbo.vp_q AS SELECT [0.1, -103.217316, 1.16638425e-07, 3.4028235e38 / 1e30]::FLOAT[4] AS q;
+
+statement ok
+CREATE TABLE vp.dbo.vp_rows AS SELECT i AS id, [i * 0.37, -i, 1 / (i + 1), i * 1e-3]::FLOAT[4] AS v FROM range(1, 51) t(i);
+
+statement ok
+SELECT mssql_invalidate_cache('vp');
+
+statement ok
+CREATE TEMP TABLE vp_ref AS SELECT * FROM mssql_scan('vp', 'SELECT r.id, VECTOR_DISTANCE(''cosine'', r.v, q.q) AS c,
+  VECTOR_DISTANCE(''euclidean'', r.v, q.q) AS e, VECTOR_DISTANCE(''dot'', r.v, q.q) AS d FROM dbo.vp_rows r CROSS JOIN dbo.vp_q q');
+
+statement ok
+SET VARIABLE q = (SELECT q FROM vp.dbo.vp_q);
+
+# --- VECTORTYPE (0xF5): the declaration derived from FLOAT[4], then written
+query I
+SELECT count(*) FROM mssql_scan_params('vp', 'SELECT r.id, VECTOR_DISTANCE(''cosine'', r.v, @q) AS c,
+  VECTOR_DISTANCE(''euclidean'', r.v, @q) AS e, VECTOR_DISTANCE(''dot'', r.v, @q) AS d FROM dbo.vp_rows r',
+  {'q': getvariable('q')}) g JOIN vp_ref r USING (id) WHERE g.c = r.c AND g.e = r.e AND g.d = r.d;
+----
+50
+
+query I
+SELECT count(*) FROM mssql_scan_params('vp', 'SELECT r.id, VECTOR_DISTANCE(''cosine'', r.v, @q) AS c FROM dbo.vp_rows r',
+  {'q': getvariable('q')}, '@q vector(4, float32)') g JOIN vp_ref r USING (id) WHERE g.c = r.c;
+----
+50
+
+# sp_execute by handle
+query I
+SELECT count(*) FROM mssql_scan_params('vp', 'SELECT r.id, VECTOR_DISTANCE(''euclidean'', r.v, @q) AS e FROM dbo.vp_rows r',
+  {'q': getvariable('q')}, prepared := true) g JOIN vp_ref r USING (id) WHERE g.e = r.e;
+----
+50
+
+# --- the JSON text: a session without VECTORSUPPORT
+query I
+SELECT count(*) FROM mssql_scan_params('vpj', 'SELECT r.id, VECTOR_DISTANCE(''cosine'', r.v, @q) AS c,
+  VECTOR_DISTANCE(''euclidean'', r.v, @q) AS e, VECTOR_DISTANCE(''dot'', r.v, @q) AS d FROM dbo.vp_rows r',
+  {'q': getvariable('q')}) g JOIN vp_ref r USING (id) WHERE g.c = r.c AND g.e = r.e AND g.d = r.d;
+----
+50
+
+query I
+SELECT count(*) FROM mssql_scan_params('vpj', 'SELECT r.id, VECTOR_DISTANCE(''dot'', r.v, @q) AS d FROM dbo.vp_rows r',
+  {'q': getvariable('q')}, prepared := true) g JOIN vp_ref r USING (id) WHERE g.d = r.d;
+----
+50
+
+# The value the server holds is the stored q, bit for bit, in both forms (and read back as it was, under the
+# feature, which streams it as VECTORTYPE).
+query II
+SELECT (SELECT d FROM mssql_scan_params('vp', 'SELECT VECTOR_DISTANCE(''euclidean'', @q, q) AS d FROM dbo.vp_q', {'q': getvariable('q')})),
+  (SELECT d FROM mssql_scan_params('vpj', 'SELECT VECTOR_DISTANCE(''euclidean'', @q, q) AS d FROM dbo.vp_q', {'q': getvariable('q')}));
+----
+0.0	0.0
+
+query I
+SELECT v = getvariable('q') FROM mssql_scan_params('vp', 'SELECT @q AS v', {'q': getvariable('q')});
+----
+true
+
+# The JSON text keeps the elements a short decimal does not: a subnormal, the extremes of float32, a
+# negative zero. Written through the text path (vpj), read back as VECTORTYPE (vp), every bit compared.
+statement ok
+SELECT mssql_exec('vp', 'DROP TABLE IF EXISTS dbo.vp_back; CREATE TABLE dbo.vp_back (form varchar(10) NOT NULL, v vector(6) NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('vp');
+
+statement ok
+SET VARIABLE edge = [1e-40, -1.17549435e-38, 3.4028235e38, -0.0, 1.40129846e-45, 0.333333343]::FLOAT[6];
+
+statement ok
+SELECT mssql_exec_params('vpj', 'INSERT INTO dbo.vp_back VALUES (''json'', @q)', {'q': getvariable('edge')});
+
+statement ok
+SELECT mssql_exec_params('vp', 'INSERT INTO dbo.vp_back VALUES (''native'', @q)', {'q': getvariable('edge')});
+
+query TT
+SELECT form, list_transform(v::FLOAT[], lambda e: e::VARCHAR) = list_transform(getvariable('edge')::FLOAT[], lambda e: e::VARCHAR)
+FROM vp.dbo.vp_back ORDER BY form;
+----
+json	true
+native	true
+
+# --- float16: the JSON text, which the server rounds to float16 (0.1 -> 0.0999755859375)
+query I
+SELECT v FROM mssql_scan_params('vp', 'SELECT CAST(@q AS nvarchar(100)) AS v', {'q': [0.1, -2, 65504]::FLOAT[3]},
+  '@q vector(3, float16)');
+----
+[9.9975586e-002,-2.0000000e+000,6.5504000e+004]
+
+# --- NULL
+query I
+SELECT d IS NULL FROM mssql_scan_params('vp', 'SELECT VECTOR_DISTANCE(''cosine'', @q, @q) AS d', {'q': NULL::FLOAT[3]});
+----
+true
+
+query I
+SELECT d IS NULL FROM mssql_scan_params('vpj', 'SELECT VECTOR_DISTANCE(''cosine'', @q, @q) AS d', {'q': NULL::FLOAT[3]});
+----
+true
+
+# --- mssql_exec_params takes it too
+statement ok
+SELECT mssql_exec_params('vp', 'IF VECTOR_DISTANCE(''euclidean'', @q, (SELECT q FROM dbo.vp_q)) <> 0 THROW 50000, ''not equal'', 1', {'q': getvariable('q')});
+
+statement error
+SELECT mssql_exec_params('vp', 'IF VECTOR_DISTANCE(''euclidean'', @q, (SELECT q FROM dbo.vp_q)) = 0 THROW 50000, ''equal'', 1', {'q': getvariable('q')});
+----
+equal
+
+# --- refusals, named
+statement error
+SELECT * FROM mssql_scan_params('vp', 'SELECT @q AS v', {'q': [1, 2]::DOUBLE[2]});
+----
+cast it ::FLOAT[2]
+
+statement error
+SELECT * FROM mssql_scan_params('vp', 'SELECT @q AS v', {'q': [1, 2]::FLOAT[]});
+----
+cast it ::FLOAT[n]
+
+statement error
+SELECT * FROM mssql_scan_params('vp', 'SELECT @q AS v', {'q': ['nan'::FLOAT, 1]::FLOAT[2]});
+----
+parameter 'q': element 1 is nan
+
+# Another number of dimensions than declared: the batch form, and the server's own error.
+statement error
+SELECT * FROM mssql_scan_params('vp', 'SELECT @q AS v', {'q': [1, 2, 3]::FLOAT[3]}, '@q vector(4)');
+----
+<REGEX>:.*(dimension|vector).*
+
+statement ok
+SELECT mssql_exec('vp', 'DROP TABLE IF EXISTS dbo.vp_rows; DROP TABLE IF EXISTS dbo.vp_q; DROP TABLE IF EXISTS dbo.vp_back');
+
+statement ok
+DETACH vp;
+
+statement ok
+DETACH vpj;

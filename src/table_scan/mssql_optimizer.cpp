@@ -15,6 +15,8 @@
 #include <set>
 #include <unordered_set>
 #include "catalog/mssql_catalog.hpp"
+#include "codec/literal_format.hpp"
+#include "codec/sql_vector/vector_codec.hpp"
 #include "connection/mssql_settings.hpp"
 #include "copy/copy_function.hpp"
 #include "dml/insert/mssql_insert_config.hpp"
@@ -26,6 +28,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -46,7 +49,9 @@
 #include "mssql_functions.hpp"
 #include "mssql_storage.hpp"
 #include "pushdown/mssql_order_term.hpp"
+#include "pushdown/mssql_vector_distance.hpp"
 #include "query/mssql_identifier.hpp"
+#include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
 #include "table_scan/function_mapping.hpp"
 
@@ -731,6 +736,193 @@ static void TryPushLimitOrderBy(ClientContext &context, unique_ptr<LogicalOperat
 //------------------------------------------------------------------------------
 // Pattern: LogicalTopN -> [Projection ->] LogicalGet (merged ORDER BY + LIMIT)
 //------------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+// Spec 094 P1 (D2, DQ-2): ORDER BY a vector distance ... LIMIT k
+//
+// The server picks the k rows by VECTOR_DISTANCE -- TOP (k) in its own order -- and DuckDB's TopN, kept above the
+// scan, orders those k by its own floats (DQ-2, owner: TopN kept for all three metrics; the two differ in their
+// last bits, DQ-1). A row the guard keeps from the server's arithmetic (X1c: 8115, a cosine of 1.0 / 0.0; a zero
+// vector, whose cosine is DuckDB's NaN) is ordered after every value in either direction, and NULL where the query puts
+// it (owner, 2026-12-10: the server's order, no UNION ALL -- such a row does not reach TOP (k)).
+//------------------------------------------------------------------------------
+
+//! The expression an ORDER BY node stands for: through the projection under the TopN when it names one of its
+//! outputs.
+static const Expression *ThroughProjection(const Expression &expr, const LogicalProjection *projection) {
+	if (!projection) {
+		return &expr;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		const auto index = expr.Cast<BoundReferenceExpression>().Index();
+		return index < projection->expressions.size() ? projection->expressions[index].get() : nullptr;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		const auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (binding.table_index == projection->table_index) {
+			return binding.column_index < projection->expressions.size()
+					   ? projection->expressions[binding.column_index].get()
+					   : nullptr;
+		}
+	}
+	return &expr;
+}
+
+//! One argument of the distance key: a float32 vector(n) column of the scan, or a constant FLOAT[n] (a parameter of
+//! the scan's statement, numbered in the complex clause's set, or its literal).
+struct OrderDistanceOperand {
+	string sql;
+	bool is_column = false;
+	bool nullable = false;
+	mssql::VectorConstantFacts facts;
+};
+
+static string OrderParameter(MSSQLCatalogScanBindData &bind_data, bool parameterize, const string &declaration,
+							 const string &literal, const Value &value) {
+	if (parameterize && bind_data.complex_filter_params.params.size() < mssql::SqlParamSet::MAX_PARAMS) {
+		return "@" + bind_data.complex_filter_params.Add(declaration, literal, value);
+	}
+	return "CAST(" + literal + " AS " + declaration + ")";
+}
+
+static bool OrderDistanceOperandOf(const Expression &arg, idx_t dimensions, const LogicalGet &get,
+								   MSSQLCatalogScanBindData &bind_data, bool parameterize, OrderDistanceOperand &out) {
+	if (arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		const auto &value = arg.Cast<BoundConstantExpression>().GetValue();
+		if (!mssql::VectorConstantFactsOf(value, out.facts)) {
+			return false;
+		}
+		out.sql = OrderParameter(bind_data, parameterize, "vector(" + std::to_string(dimensions) + ")",
+								 mssql::codec::sql_vector::FormatLiteral(value, ""), value);
+		return true;
+	}
+	idx_t col_ids_index;
+	if (!ResolveColumnIndex(arg, get, col_ids_index)) {
+		return false;
+	}
+	const auto &col_id = get.GetColumnIds()[col_ids_index];
+	if (col_id.IsVirtualColumn()) {
+		return false;
+	}
+	const auto table_col_idx = col_id.GetPrimaryIndex();
+	if (table_col_idx >= bind_data.mssql_columns.size() || table_col_idx >= bind_data.all_column_names.size()) {
+		return false;
+	}
+	const auto &column = bind_data.mssql_columns[table_col_idx];
+	// A float32 vector(n) only (X1d).
+	if (StringUtil::Lower(column.sql_type_name) != "vector" || column.scale != 0) {
+		return false;
+	}
+	out.sql = mssql::QuoteIdentifier(bind_data.all_column_names[table_col_idx]);
+	out.is_column = true;
+	out.nullable = column.is_nullable;
+	return true;
+}
+
+//! The ORDER BY terms of a distance key, or false when it is not one the server can be given.
+static bool DistanceOrderTerms(ClientContext &context, const BoundOrderByNode &order, const LogicalGet &get,
+							   const LogicalProjection *projection, MSSQLCatalogScanBindData &bind_data,
+							   string &out_terms) {
+	const auto *expr = ThroughProjection(*order.expression, projection);
+	mssql::VectorDistanceCall call;
+	if (!expr || !mssql::MatchVectorDistanceCall(*expr, call) || !mssql::VectorDistancePushdown(context, bind_data)) {
+		return false;
+	}
+	const bool parameterize = LoadScanParameterizeFilters(context);
+	const auto mark = bind_data.complex_filter_params.params.size();
+	const auto refuse = [&](const char *why) {
+		bind_data.complex_filter_params.params.resize(mark);
+		MSSQL_OPT_DEBUG(1, "  ORDER BY distance: %s", why);
+		return false;
+	};
+	OrderDistanceOperand left;
+	OrderDistanceOperand right;
+	if (!OrderDistanceOperandOf(*call.left, call.dimensions, get, bind_data, parameterize, left) ||
+		!OrderDistanceOperandOf(*call.right, call.dimensions, get, bind_data, parameterize, right)) {
+		return refuse("an argument is neither a float32 vector column nor a constant FLOAT[n]");
+	}
+	if (!left.is_column && !right.is_column) {
+		return refuse("two constants");
+	}
+	const auto *q = !left.is_column ? &left.facts : !right.is_column ? &right.facts : nullptr;
+	mssql::VectorGuard guard;
+	if (!mssql::VectorGuardFor(call.metric, call.dimensions, q, guard)) {
+		return refuse("the constant lies outside the range the server computes as DuckDB");
+	}
+	const bool nullable = left.nullable || right.nullable;
+	OrderByNullType null_order = order.null_order;
+	if (null_order != OrderByNullType::NULLS_FIRST && null_order != OrderByNullType::NULLS_LAST) {
+		if (nullable) {
+			return refuse("a nullable key with no explicit NULL order");
+		}
+		null_order = OrderByNullType::NULLS_LAST;  // no NULL to place
+	}
+	const auto as_double = [&](double value) {
+		return OrderParameter(bind_data, parameterize, "float",
+							  mssql::codec::FormatSqlLiteral(Value::DOUBLE(value), LogicalType::DOUBLE,
+															 mssql::codec::LiteralContext::Filter),
+							  Value::DOUBLE(value));
+	};
+	const auto lo = guard.lo > 0 ? as_double(guard.lo) : string();
+	const auto hi = as_double(guard.hi);
+	string null_tests;
+	string inside;
+	for (const auto *operand : {&left, &right}) {
+		if (!operand->is_column) {
+			continue;
+		}
+		null_tests += (null_tests.empty() ? "" : " OR ") + operand->sql + " IS NULL";
+		const auto norm = "VECTOR_NORM(" + operand->sql + ", 'norminf')";
+		inside += (inside.empty() ? "" : " AND ") +
+				  (lo.empty() ? norm + " <= " + hi : norm + " BETWEEN " + lo + " AND " + hi);
+	}
+	auto distance =
+		string("VECTOR_DISTANCE('") + mssql::VectorMetricName(call.metric) + "', " + left.sql + ", " + right.sql + ")";
+	if (call.negated) {
+		distance = "-" + distance;	// the inner product: 'dot' is its negation
+	}
+	// The classes first: the values in the direction asked, then the rows outside the guard -- at the end in
+	// either direction, so they take no place of a value in TOP (k) (owner, 2026-12-10) -- and NULL where the
+	// query says.
+	const bool descending = order.type == OrderType::DESCENDING;
+	const bool nulls_first = null_order == OrderByNullType::NULLS_FIRST;
+	const int values_rank = nulls_first ? 1 : 0;
+	const int outside_rank = nulls_first ? 2 : 1;
+	const int null_rank = nulls_first ? 0 : 2;
+	out_terms = "CASE WHEN " + null_tests + " THEN " + std::to_string(null_rank) + " WHEN NOT (" + inside + ") THEN " +
+				std::to_string(outside_rank) + " ELSE " + std::to_string(values_rank) + " END ASC, CASE WHEN " +
+				inside + " THEN " + distance + " END" + (descending ? " DESC" : " ASC");
+	return true;
+}
+
+//! A TopN led by a distance key: TOP (k) on the server, the TopN kept (DQ-2). The keys after it go as any other
+//! ORDER BY key does; one that cannot sends nothing.
+static void TryPushDistanceTopN(ClientContext &context, LogicalTopN &top_n, const MSSQLScanInfo &scan_info,
+								MSSQLCatalogScanBindData &bind_data) {
+	const auto mark = bind_data.complex_filter_params.params.size();
+	string distance_terms;
+	if (!DistanceOrderTerms(context, top_n.orders[0], *scan_info.get, scan_info.projection, bind_data,
+							distance_terms)) {
+		return;
+	}
+	string rest_clause;
+	if (top_n.orders.size() > 1) {
+		vector<BoundOrderByNode> rest;
+		for (idx_t i = 1; i < top_n.orders.size(); i++) {
+			rest.emplace_back(top_n.orders[i].type, top_n.orders[i].null_order, top_n.orders[i].expression->Copy());
+		}
+		if (ProcessOrderByNodes(rest, *scan_info.get, scan_info.projection, bind_data, true, rest_clause) !=
+			rest.size()) {
+			bind_data.complex_filter_params.params.resize(mark);
+			MSSQL_OPT_DEBUG(1, "  ORDER BY distance: a later key cannot be pushed -- nothing pushed");
+			return;
+		}
+	}
+	bind_data.order_by_clause = distance_terms + (rest_clause.empty() ? "" : ", " + rest_clause);
+	bind_data.top_n = static_cast<int64_t>(top_n.limit);
+	MSSQL_OPT_DEBUG(1, "Distance TOP %llu (DuckDB's TopN kept): ORDER BY %s", (unsigned long long)top_n.limit,
+					bind_data.order_by_clause.c_str());
+}
+
 static void TryPushTopN(ClientContext &context, unique_ptr<LogicalOperator> &plan) {
 	if (plan->type != LogicalOperatorType::LOGICAL_TOP_N) {
 		return;
@@ -767,6 +959,16 @@ static void TryPushTopN(ClientContext &context, unique_ptr<LogicalOperator> &pla
 	// server a sort.
 	if (ScanHasClientSideFilters(context, *scan_info.get, bind_data)) {
 		return;
+	}
+
+	// Spec 094 P1: a kNN -- TOP (k) by the server's distance, DuckDB's TopN kept.
+	if (!top_n.orders.empty()) {
+		const auto *first = ThroughProjection(*top_n.orders[0].expression, scan_info.projection);
+		mssql::VectorDistanceCall call;
+		if (first && mssql::MatchVectorDistanceCall(*first, call)) {
+			TryPushDistanceTopN(context, top_n, scan_info, bind_data);
+			return;
+		}
 	}
 
 	string order_clause;

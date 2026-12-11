@@ -6,11 +6,13 @@
 // will be added in subsequent phases.
 
 #include "table_scan/filter_encoder.hpp"
+#include <cmath>
 #include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_rowid_key_choice.hpp"
 #include "codec/datetime_codec.hpp"
 #include "codec/literal_format.hpp"
+#include "codec/sql_vector/vector_codec.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
@@ -28,6 +30,7 @@
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
+#include "pushdown/mssql_vector_distance.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/function_mapping.hpp"
@@ -1081,6 +1084,11 @@ ExpressionEncodeResult FilterEncoder::EncodeExpression(const Expression &expr, c
 	// different text per value for nothing. Roll them back on refusal.
 	const size_t mark = ctx.params ? ctx.params->params.size() : 0;
 	auto result = EncodeExpressionImpl(expr, ctx);
+	// Spec 094 D0: a superset where the caller takes the result as exact (a mandatory TableFilter, a MERGE's
+	// condition, any parent but AND / OR) would lose rows: refused.
+	if (result.supported && result.superset && !ctx.allow_superset) {
+		result = {"", false};
+	}
 	if (!result.supported && ctx.params && ctx.params->params.size() > mark) {
 		ctx.params->params.resize(mark);
 	}
@@ -1253,12 +1261,274 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	return {sql, true};
 }
 
+//===----------------------------------------------------------------------===//
+// Spec 094 P1 (D2): a vector distance compared with a constant, as a superset (D0)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+//! A double for the server: a `float` parameter (exact), or its 17-digit literal.
+std::string DoubleOperand(double value, const ExpressionEncodeContext &ctx) {
+	const auto literal =
+		codec::FormatSqlLiteral(Value::DOUBLE(value), LogicalType::DOUBLE, codec::LiteralContext::Filter);
+	if (ctx.params && ctx.params->params.size() < SqlParamSet::MAX_PARAMS) {
+		return "@" + ctx.params->Add("float", literal, Value::DOUBLE(value));
+	}
+	return literal;
+}
+
+//! One argument of the distance: a float32 vector(n) column of the scan, or a constant FLOAT[n].
+struct DistanceOperand {
+	std::string sql;
+	bool is_column = false;
+	VectorConstantFacts facts;	// a constant's
+};
+
+bool EncodeDistanceOperand(const Expression &arg, idx_t dimensions, const ExpressionEncodeContext &ctx,
+						   DistanceOperand &out) {
+	if (arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		const auto &value = arg.Cast<BoundConstantExpression>().GetValue();
+		if (!VectorConstantFactsOf(value, out.facts)) {
+			return false;
+		}
+		const auto declaration = "vector(" + std::to_string(dimensions) + ")";
+		const auto literal = codec::sql_vector::FormatLiteral(value, "");
+		if (ctx.params && ctx.params->params.size() < SqlParamSet::MAX_PARAMS) {
+			out.sql = "@" + ctx.params->Add(declaration, literal, value);
+		} else {
+			out.sql = "CAST(" + literal + " AS " + declaration + ")";
+		}
+		out.is_column = false;
+		return true;
+	}
+	const auto cls = arg.GetExpressionClass();
+	if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceOperand: class %d (%s)", (int)cls, arg.ToString().c_str());
+		return false;
+	}
+	// A float32 vector(n) only: a float16 one is refused against a float32 q (42243) and is off by its
+	// rounding against a float16 one (X1d).
+	const auto *column = ColumnInfoOf(arg, ctx);
+	if (!column || StringUtil::Lower(column->sql_type_name) != "vector" || column->scale != 0) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceOperand: column %s type '%s' scale %d", arg.ToString().c_str(),
+							   column ? column->sql_type_name.c_str() : "?", column ? (int)column->scale : -1);
+		return false;
+	}
+	auto column_ctx = ctx.child();
+	column_ctx.vector_operand = true;
+	auto encoded = EncodeValueExpression(arg, column_ctx);
+	if (!encoded.supported) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceOperand: column %s not rendered", arg.ToString().c_str());
+		return false;
+	}
+	out.sql = encoded.sql;
+	out.is_column = true;
+	return true;
+}
+
+//! The bound side of the comparison as a double; false for anything but a non-NULL numeric constant.
+bool ThresholdOf(const Expression &constant_side, double &threshold) {
+	if (constant_side.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &value = constant_side.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || !value.type().IsNumeric()) {
+		return false;
+	}
+	const auto as_double = value.DefaultTryCastAs(LogicalType::DOUBLE, nullptr, true);
+	if (!as_double) {
+		return false;
+	}
+	threshold = as_double->GetValue<double>();
+	return std::isfinite(threshold);
+}
+
+}  // namespace
+
+bool FilterEncoder::EncodeDistanceComparison(const Expression &distance_side, ExpressionType comparison,
+											 const Expression &constant_side, const ExpressionEncodeContext &ctx,
+											 ExpressionEncodeResult &result) {
+	VectorDistanceCall call;
+	if (!MatchVectorDistanceCall(distance_side, call)) {
+		return false;
+	}
+	// From here on the comparison is a distance's: refused unless every step below takes it (the generic
+	// path has no mapping for it either).
+	result = {"", false};
+	const auto refuse = [&](const char *why) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceComparison: %s", why);
+		return true;
+	};
+	if (!ctx.vector_pushdown) {
+		return refuse("mssql_vector_pushdown is off, or the catalog reads a vector as text");
+	}
+	// Only the ordered comparisons have a superset form: `=` / `<>` against DuckDB's NaN (a zero vector's
+	// cosine) and the server's 1.0 have none (D2).
+	bool upper;
+	switch (comparison) {
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		upper = true;
+		break;
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		upper = false;
+		break;
+	default:
+		return refuse("not an ordered comparison");
+	}
+	double threshold;
+	if (!ThresholdOf(constant_side, threshold)) {
+		return refuse("the threshold is not a numeric constant");
+	}
+	// The dot product is VECTOR_DISTANCE('dot') negated: `ip < r` is `dot > -r`.
+	std::string op;
+	ExpressionType server_comparison = comparison;
+	if (call.negated) {
+		server_comparison = FlipComparisonExpression(comparison);
+		threshold = -threshold;
+		upper = !upper;
+	}
+	if (!GetComparisonOperator(server_comparison, op)) {
+		return refuse("no operator");
+	}
+	// A euclidean distance is never negative: a negative threshold is all rows or none, nothing to push.
+	if (call.metric == VectorMetric::Euclidean && threshold < 0) {
+		return refuse("a negative euclidean threshold");
+	}
+
+	const auto mark = ctx.params ? ctx.params->params.size() : 0;
+	const auto rollback = [&](const char *why) {
+		if (ctx.params && ctx.params->params.size() > mark) {
+			ctx.params->params.resize(mark);
+		}
+		return refuse(why);
+	};
+	DistanceOperand left;
+	DistanceOperand right;
+	if (!EncodeDistanceOperand(*call.left, call.dimensions, ctx, left) ||
+		!EncodeDistanceOperand(*call.right, call.dimensions, ctx, right)) {
+		return rollback("an argument is neither a float32 vector column nor a constant FLOAT[n]");
+	}
+	if (!left.is_column && !right.is_column) {
+		return rollback("two constants (DuckDB folds them)");
+	}
+	const VectorConstantFacts *q = !left.is_column ? &left.facts : !right.is_column ? &right.facts : nullptr;
+	VectorGuard guard;
+	if (!VectorGuardFor(call.metric, call.dimensions, q, guard)) {
+		return rollback("the constant lies outside the range the server computes as DuckDB");
+	}
+
+	// The guard: a row whose largest magnitude lies outside [lo, hi] is kept, not computed (X1c: 8115, or a
+	// cosine of 1.0 / 0.0). VECTOR_NORM(norminf) never fails.
+	const auto lo = guard.lo > 0 ? DoubleOperand(guard.lo, ctx) : std::string();
+	const auto hi = DoubleOperand(guard.hi, ctx);
+	std::string null_tests;
+	std::string inside;
+	for (const auto *operand : {&left, &right}) {
+		if (!operand->is_column) {
+			continue;
+		}
+		null_tests += " WHEN " + operand->sql + " IS NULL THEN 0";
+		const auto norm = "VECTOR_NORM(" + operand->sql + ", 'norminf')";
+		const auto range = lo.empty() ? norm + " <= " + hi : norm + " BETWEEN " + lo + " AND " + hi;
+		inside += inside.empty() ? range : " AND " + range;
+	}
+	const auto distance =
+		std::string("VECTOR_DISTANCE('") + VectorMetricName(call.metric) + "', " + left.sql + ", " + right.sql + ")";
+	// The server's double arithmetic of the bound adds a few of its own roundings: these terms widen it.
+	const double slack = std::ldexp(1.0, -40);
+	const double u = FLOAT32_UNIT_ROUNDOFF;
+	// Every number of the condition first: one that is not finite (a threshold near DBL_MAX, squared) is not
+	// sent -- a literal of it cannot be written, and nothing is to be gained from it.
+	double threshold_term = 0;	// cosine: the widened threshold; dot / euclidean: the constant part
+	double k = 0;				// dot / euclidean: the factor of the norms' term
+	double under = 0;			// euclidean: the absolute term
+	switch (call.metric) {
+	case VectorMetric::Cosine: {
+		const double bound = CosineBound(call.dimensions) * (1 + slack);
+		threshold_term =
+			upper ? std::nextafter(threshold + bound, HUGE_VAL) : std::nextafter(threshold - bound, -HUGE_VAL);
+		break;
+	}
+	case VectorMetric::Dot: {
+		const double bound = UnderflowTerm(call.dimensions) * (1 + slack);
+		threshold_term =
+			upper ? std::nextafter(threshold + bound, HUGE_VAL) : std::nextafter(threshold - bound, -HUGE_VAL);
+		k = DotFactor(call.dimensions) * (1 + slack);
+		break;
+	}
+	case VectorMetric::Euclidean: {
+		// On the squares, each side's float32 square root undone: d < r gives S < r^2 / (1 - u)^2, the
+		// server's S within k (|a| + |b|)^2 + U of it, its d^2 within (1 + u)^2 of S (and the mirror for >).
+		const double r2 = threshold * threshold;
+		threshold_term = upper ? r2 * (1 + u) * (1 + u) / ((1 - u) * (1 - u)) * (1 + slack)
+							   : r2 * (1 - u) * (1 - u) / ((1 + u) * (1 + u)) * (1 - slack);
+		const double grow = upper ? (1 + u) * (1 + u) * (1 + slack) : 1 + slack;
+		k = SquaredEuclideanFactor(call.dimensions) * grow;
+		under = UnderflowTerm(call.dimensions) * grow;
+		break;
+	}
+	}
+	if (!std::isfinite(threshold_term) || !std::isfinite(k) || !std::isfinite(under)) {
+		return rollback("a bound of the condition is not finite");
+	}
+	// Upper bounds of |a| and |b|: a constant's norm from its elements; a column's sqrt(n) |v|inf, which
+	// VECTOR_NORM(norminf) gives exactly and never fails (the server's norm2 can overflow, X1c, and may
+	// underflow, which would shrink the bound).
+	const double root_n = std::nextafter(std::sqrt(static_cast<double>(call.dimensions)), HUGE_VAL);
+	std::string root_n_sql;
+	const auto norm = [&](const DistanceOperand &operand) {
+		if (!operand.is_column) {
+			return DoubleOperand(operand.facts.norm2 * (1 + slack), ctx);
+		}
+		if (root_n_sql.empty()) {
+			root_n_sql = DoubleOperand(root_n, ctx);
+		}
+		return root_n_sql + " * VECTOR_NORM(" + operand.sql + ", 'norminf')";
+	};
+	std::string condition;
+	switch (call.metric) {
+	case VectorMetric::Cosine:
+		condition = distance + op + DoubleOperand(threshold_term, ctx);
+		break;
+	case VectorMetric::Dot:
+		// |DuckDB - server| <= k |a| |b| + U.
+		condition = distance + op + DoubleOperand(threshold_term, ctx) + (upper ? " + " : " - ") +
+					DoubleOperand(k, ctx) + " * " + norm(left) + " * " + norm(right);
+		break;
+	case VectorMetric::Euclidean: {
+		const auto sign = upper ? " + " : " - ";
+		condition = "SQUARE(" + distance + ")" + op + DoubleOperand(threshold_term, ctx) + sign +
+					DoubleOperand(k, ctx) + " * SQUARE(" + norm(left) + " + " + norm(right) + ")" + sign +
+					DoubleOperand(under, ctx);
+		break;
+	}
+	}
+	// A CASE, not AND / OR: the server does not promise to short-circuit those, and the distance must not be
+	// computed outside the guard.
+	result.sql =
+		"(CASE" + null_tests + " WHEN NOT (" + inside + ") THEN 1 WHEN " + condition + " THEN 1 ELSE 0 END = 1)";
+	result.supported = true;
+	result.superset = true;
+	MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceComparison: superset %s", result.sql.c_str());
+	return true;
+}
+
 ExpressionEncodeResult FilterEncoder::EncodeComparisonExpression(const BoundFunctionExpression &expr,
 																 const ExpressionEncodeContext &ctx) {
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeComparisonExpression: type=%d", (int)expr.GetExpressionType());
 
 	const auto &left = BoundComparisonExpression::Left(expr);
 	const auto &right = BoundComparisonExpression::Right(expr);
+
+	// Spec 094 P1: a vector distance against a constant, a superset (D0).
+	ExpressionEncodeResult distance_result;
+	if (EncodeDistanceComparison(left, expr.GetExpressionType(), right, ctx, distance_result) ||
+		EncodeDistanceComparison(right, FlipComparisonExpression(expr.GetExpressionType()), left, ctx,
+								 distance_result)) {
+		return distance_result;
+	}
 
 	// Check for rowid equality: rowid = value (Spec 001-pk-rowid-semantics)
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL && ctx.HasPKInfo()) {
@@ -1554,6 +1824,24 @@ ExpressionEncodeResult FilterEncoder::EncodeBetweenExpression(const BoundFunctio
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeBetweenExpression: lower_inclusive=%s, upper_inclusive=%s",
 						   lower_inclusive ? "true" : "false", upper_inclusive ? "true" : "false");
 
+	// Spec 094 P1: a vector distance between two constants is its two comparisons, each a superset (D0).
+	ExpressionEncodeResult lower_distance;
+	if (EncodeDistanceComparison(
+			BoundBetweenExpression::Input(expr),
+			lower_inclusive ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_GREATERTHAN,
+			BoundBetweenExpression::LowerBound(expr), ctx, lower_distance)) {
+		ExpressionEncodeResult upper_distance;
+		if (!lower_distance.supported ||
+			!EncodeDistanceComparison(
+				BoundBetweenExpression::Input(expr),
+				upper_inclusive ? ExpressionType::COMPARE_LESSTHANOREQUALTO : ExpressionType::COMPARE_LESSTHAN,
+				BoundBetweenExpression::UpperBound(expr), ctx, upper_distance) ||
+			!upper_distance.supported) {
+			return {"", false};
+		}
+		return {"(" + lower_distance.sql + " AND " + upper_distance.sql + ")", true, true};
+	}
+
 	if (!LossyOperandsPushable(BoundBetweenExpression::Input(expr),
 							   {&BoundBetweenExpression::LowerBound(expr), &BoundBetweenExpression::UpperBound(expr)},
 							   ctx)) {
@@ -1657,7 +1945,7 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 		if (!ctx.resolver->Resolve(expr, sql, column)) {
 			return {"", false};
 		}
-		if (column && column->comparison_differs && !ctx.null_test_operand) {
+		if (column && column->comparison_differs && !ctx.null_test_operand && !ctx.vector_operand) {
 			return {"", false};	 // issue #514: compared as itself on the server, as text here
 		}
 		return {sql, true};
@@ -1716,7 +2004,7 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 
 	// Issue #514, as in Encode: a column read through a cast is not compared on the server.
 	if (ctx.mssql_columns && table_col_idx < ctx.mssql_columns->size() &&
-		(*ctx.mssql_columns)[table_col_idx].comparison_differs && !ctx.null_test_operand) {
+		(*ctx.mssql_columns)[table_col_idx].comparison_differs && !ctx.null_test_operand && !ctx.vector_operand) {
 		MSSQL_FILTER_DEBUG_LOG(1, "EncodeColumnRef: column %llu compares unlike DuckDB, not pushed",
 							   (unsigned long long)table_col_idx);
 		return {"", false};
@@ -1755,12 +2043,16 @@ ExpressionEncodeResult FilterEncoder::EncodeConjunctionExpression(const BoundCon
 	bool is_and = (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND);
 
 	auto child_ctx = ctx.child();
+	// Spec 094 D0: AND and OR pass a superset up (either one with a superset child is one); nothing else does.
+	child_ctx.allow_superset = ctx.allow_superset;
 	std::vector<std::string> conditions;
 	bool all_supported = true;
+	bool any_superset = false;
 
 	for (const auto &child : expr.GetChildren()) {
 		// Each conjunct is predicate position — a bare bit child needs `= 1`.
 		auto result = EncodeSearchCondition(*child, child_ctx);
+		any_superset = any_superset || (result.supported && result.superset);
 		if (is_and) {
 			// AND: partial pushdown allowed - skip unsupported children
 			if (result.supported && !result.sql.empty()) {
@@ -1785,7 +2077,7 @@ ExpressionEncodeResult FilterEncoder::EncodeConjunctionExpression(const BoundCon
 
 	std::string sql = ExpressionVocabulary::Conjunction(conditions, is_and);
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeConjunctionExpression: encoded -> %s", sql.c_str());
-	return {sql, all_supported};
+	return {sql, all_supported, any_superset};
 }
 
 ExpressionEncodeResult FilterEncoder::EncodeLikePattern(const std::string &function_name, const Expression &column_expr,

@@ -192,8 +192,28 @@ the column's type. COPY, a large `INSERT`, CTAS and a staged `UPDATE` / `MERGE` 
 float16 column's elements rounded to nearest even. A CTAS or a COPY that creates its table creates
 `vector(n)` from `FLOAT[n]`; a `DOUBLE[n]` is refused with the fix named (`::FLOAT[n]`), and so are a
 NULL element, a NaN or an infinity, and a float16 value that rounds past 65504 (65520 or more; a
-value below that is rounded to 65504). A filter on a vector column runs in
-DuckDB, and it is never a row key.
+value below that is rounded to 65504). A vector column is never a row key.
+
+**Filters on a distance.** On SQL Server 2025, a filter that compares a distance of a float32 `vector(n)`
+column with a constant (`<`, `<=`, `>`, `>=`, `BETWEEN`), such as `array_cosine_distance(embedding, q) < 0.3`,
+`array_distance`, `array_negative_inner_product` or `array_inner_product`, is sent to the server as
+`VECTOR_DISTANCE`, so only candidate rows travel. SQL Server computes distances in float32 too, but not bit for
+bit as DuckDB does, so the threshold it gets is widened by a proven bound and DuckDB applies the filter again
+to the rows that come back: the answer is DuckDB's. A row whose components are too large or too small for the
+server's float32 arithmetic to match DuckDB's (for a cosine at 1536 dimensions, a largest component outside about
+1e-9 to 2.7e7; for the other distances, above about 1e16), and a zero vector, are always passed to DuckDB to
+decide, without the server computing their distance. `=` and `<>` on a distance, a `vector(n, float16)` column,
+and a distance computed over `DOUBLE[n]` run in DuckDB. `SET mssql_vector_pushdown = false` makes DuckDB compute
+every distance. So does a catalog attached with `mssql_vector_support` off, or on a server that does not grant the
+feature: it reads a float32 vector as text, some elements one unit in the last place from the stored value, and the
+bound covers two computations over the same values only. The same holds for the nearest neighbours below.
+
+**Nearest neighbours.** With `SET mssql_order_pushdown = true`, `ORDER BY` a distance `LIMIT k` asks the server
+for the k nearest rows (`TOP (k)` by `VECTOR_DISTANCE`), and DuckDB orders those k by its own distances. Which
+rows are the k nearest can differ from DuckDB's own answer only where two distances lie within float32 rounding
+of each other. A row whose components are too large for the server's float32 arithmetic (and, for a cosine, a
+zero vector or one whose components are too small) comes after every row with a distance, in either direction,
+so it is not among the k unless fewer such rows remain; NULL rows come where the query puts them.
 
 ### Legacy LOB Types
 

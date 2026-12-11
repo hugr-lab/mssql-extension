@@ -35,6 +35,11 @@ struct SqlParamSet;
 struct ExpressionEncodeResult {
 	std::string sql;  // T-SQL fragment (empty if not supported)
 	bool supported;	  // True if expression was fully encoded
+	//! Spec 094 D0: with `supported`, the condition holds for a superset of the rows DuckDB's does (a vector
+	//! distance against a widened threshold): sound only where DuckDB applies the expression again. Only AND
+	//! and OR pass it up; every other parent, and every caller that takes a result as exact, refuses it
+	//! (FilterEncoder::EncodeExpression, unless ExpressionEncodeContext::allow_superset).
+	bool superset = false;
 };
 
 //! A rendered operand, with what the atoms need to know about it.

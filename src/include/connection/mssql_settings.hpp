@@ -88,6 +88,8 @@ bool LoadDmlPushdown(ClientContext &context);
 bool LoadScanParameterizeFilters(ClientContext &context);
 //! Spec 094 P0: mssql_join_filter_pushdown, a join's filters sent to the server (default true).
 bool LoadJoinFilterPushdown(ClientContext &context);
+//! Spec 094 P1: mssql_vector_pushdown (default true).
+bool LoadVectorPushdown(ClientContext &context);
 //! mssql_pushdown_join_rows_threshold (spec 079 PR E1).
 int64_t LoadPushdownJoinRowsThreshold(ClientContext &context);
 //! mssql_pushdown_min_rows (spec 079 PR E2).
