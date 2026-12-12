@@ -79,18 +79,48 @@ void TestTrustServerCertificate() {
 		threw = std::string(e.what()).find("TrustServerCertificate must be yes or no") != std::string::npos;
 	}
 	Check(threw, "FromConnectionString refuses it as ValidateConnectionString words it");
-	// Encrypt keeps its reading: an unknown word leaves the session encrypted.
-	Check(Parse(BASE + ";Encrypt=off")->UsesTls() && Parse(BASE + ";Encrypt=strict")->UsesTls() &&
-			  !Parse(BASE + ";Encrypt=no")->UsesTls() && !Parse(BASE + ";Encrypt=false")->UsesTls(),
-		  "Encrypt: no / false turn it off, any other word keeps it on");
+	// Encrypt's words, and nothing else (it used to read every unknown word as mandatory).
+	Check(Parse(BASE + ";Encrypt=yes")->UsesTls() && Parse(BASE + ";Encrypt=strict")->UsesTls() &&
+			  !Parse(BASE + ";Encrypt=no")->UsesTls() && !Parse(BASE + ";Encrypt=false")->UsesTls() &&
+			  !Parse(BASE + ";Encrypt=0")->UsesTls(),
+		  "Encrypt: no / false / 0 turn it off, yes and strict keep it on");
+	for (const char *word : {"Strct", "stric", "strict8", "on", "off", "required", "2", "tru", "{}", "NULL"}) {
+		const auto refusal = Refusal(BASE + ";Encrypt=" + word);
+		Check(refusal.find("Encrypt must be true, false or strict") == 0,
+			  std::string("Encrypt=") + word + " is refused (" + refusal + ")");
+	}
+	Check(Refusal("Server=h,1433;Database=d;User Id=u;Encrypt=;Password=p").find("Encrypt must be") == 0,
+		  "an empty Encrypt is refused");
+	// A missing ';' makes what follows part of the value: it must not come back in the message.
+	Check(Refusal("Server=h,1433;Database=d;User Id=u;Encrypt=strict Password=hunter2").find("hunter2") ==
+			  std::string::npos,
+		  "the refusal does not quote the value");
+	for (const char *key : {"encrypt", "ssl", "use_ssl"}) {
+		Check(Refusal(std::string("mssql://u:p@h:1433/d?") + key + "=strct")
+					  .find("Encrypt must be true, false or strict") == 0,
+			  std::string("the URI's ") + key + " refuses an unknown word too");
+		Check(Parse(std::string("mssql://u:p@h:1433/d?") + key + "=strict")->encrypt == tds::EncryptMode::Strict &&
+				  !Parse(std::string("mssql://u:p@h:1433/d?") + key + "=0")->UsesTls(),
+			  std::string("and takes the known ones: ") + key);
+	}
+	{
+		bool refused = false;
+		try {
+			MSSQLConnectionInfo::FromConnectionString(BASE + ";Encrypt=off");
+		} catch (std::exception &e) {
+			refused = std::string(e.what()).find("Encrypt must be true, false or strict") != std::string::npos;
+		}
+		Check(refused, "FromConnectionString refuses it as ValidateConnectionString words it");
+	}
 	// Spec 098 D1: the three modes, and the two refusals.
 	Check(Parse(BASE + ";Encrypt=Strict")->encrypt == tds::EncryptMode::Strict &&
 			  Parse(BASE + ";Encrypt=true")->encrypt == tds::EncryptMode::Mandatory &&
 			  Parse(BASE + ";Encrypt=mandatory")->encrypt == tds::EncryptMode::Mandatory &&
-			  Parse(BASE + ";Encrypt=off")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt= YES ")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt=1")->encrypt == tds::EncryptMode::Mandatory &&
 			  Parse(BASE + ";Encrypt=no")->encrypt == tds::EncryptMode::Off &&
 			  Parse(BASE)->encrypt == tds::EncryptMode::Mandatory,
-		  "Encrypt: strict is TDS 8.0, no is off, the default and every other word mandatory");
+		  "Encrypt: strict is TDS 8.0, no is off, true / yes / 1 / mandatory and the default mandatory");
 	Check(Parse(BASE + ";Encrypt=Strict")->GetSecurity().encrypt == tds::EncryptMode::Strict &&
 			  Parse(BASE + ";Encrypt=Strict")->GetSecurity().tls.verify_certificate,
 		  "a strict connection's security: the mode, the certificate verified");
@@ -118,8 +148,9 @@ void TestTrustServerCertificate() {
 			  !Parse(BASE + ";TlsKeyExchange=any")->GetTlsOptions().require_tls13,
 		  "unset and 'any' leave the TLS options as they were");
 	Check(Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().groups == "x25519:secp384r1" &&
-			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups.empty(),
-		  "a group list is offered as given, with Encrypt=true too, and requires nothing");
+			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups == "x25519:secp384r1" &&
+			  !Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().require_tls13,
+		  "a group list is offered as given, with Encrypt=true too, and the negotiated group must be one of it");
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=pq", false)
 					  .find("needs Encrypt=Strict") != std::string::npos &&
 			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=true;TlsKeyExchange=pq", false)

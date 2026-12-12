@@ -269,6 +269,11 @@ bool TdsConnection::EstablishSession(const PreloginRequest &request) {
 bool TdsConnection::StartStrictTls(const PreloginRequest &request) {
 	TlsOptions tls = security_.tls;
 	tls.alpn = TDS_8_ALPN;
+	// Strict always identifies the server, HERE and not only where the options are parsed: whatever a
+	// future source of TrustServerCertificate hands over (an ATTACH option, a new secret provider), a strict
+	// session is never made on an unverified certificate (review of #728). A pinned certificate still
+	// replaces the chain and name checks (TlsImpl::Initialize): that is an identification too.
+	tls.verify_certificate = true;
 	if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, request.sni_hostname, tls,
 							TlsFraming::Direct)) {
 		last_error_ = socket_->GetLastError();	// worded by the socket, strict's causes named
@@ -325,12 +330,13 @@ TlsSessionInfo TdsConnection::GetTlsSessionInfo() const {
 	return info;
 }
 
-bool TdsConnection::AcceptAcknowledgedVersion(uint32_t acknowledged) {
-	if (AcknowledgedVersionAccepted(security_.encrypt, acknowledged)) {
-		return true;
+void TdsConnection::NoteAcknowledgedVersion(uint32_t acknowledged) {
+	login_warning_.clear();
+	if (!AcknowledgedVersionExpected(security_.encrypt, acknowledged)) {
+		// Reported, not refused (tds_encryption.hpp says why). Kept for whoever has a log to put it in.
+		login_warning_ = AcknowledgedVersionWarning(acknowledged);
+		MSSQL_CONN_DEBUG_LOG(1, "WARNING: %s", login_warning_.c_str());
 	}
-	last_error_ = AcknowledgedVersionError(acknowledged);
-	return false;
 }
 
 // MSSQL_DEBUG >= 2: the PRELOGIN's bytes.
@@ -796,9 +802,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 		return LoginAttemptOutcome::Failure;
 	}
 
-	if (!AcceptAcknowledgedVersion(login_response.tds_version)) {
-		return LoginAttemptOutcome::Failure;
-	}
+	NoteAcknowledgedVersion(login_response.tds_version);
 	spid_ = login_response.spid;
 	negotiated_packet_size_ = login_response.negotiated_packet_size;
 	ApplyNegotiatedFraming();
@@ -964,10 +968,7 @@ bool TdsConnection::AuthenticateIntegrated(const std::string &database, Authenti
 			}
 
 			if (login_response.success) {
-				if (!AcceptAcknowledgedVersion(login_response.tds_version)) {
-					authenticator->Free();
-					return LoginAttemptOutcome::Failure;
-				}
+				NoteAcknowledgedVersion(login_response.tds_version);
 				spid_ = login_response.spid;
 				negotiated_packet_size_ = login_response.negotiated_packet_size;
 				ApplyNegotiatedFraming();
@@ -1132,9 +1133,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7(const std::string &username, const s
 		return LoginAttemptOutcome::Failure;
 	}
 
-	if (!AcceptAcknowledgedVersion(login_response.tds_version)) {
-		return LoginAttemptOutcome::Failure;
-	}
+	NoteAcknowledgedVersion(login_response.tds_version);
 	spid_ = login_response.spid;
 	// Use server-negotiated packet size from ENVCHANGE, or keep default if not received
 	negotiated_packet_size_ = login_response.negotiated_packet_size;

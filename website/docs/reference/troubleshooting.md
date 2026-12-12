@@ -79,7 +79,7 @@ Error: TLS handshake failed
 ### `Encrypt=Strict` fails before the handshake
 
 ```text
-TLS handshake failed: the server did not answer a TLS handshake (...). Encrypt=Strict needs SQL Server 2022 or later (TDS 8.0); use Encrypt=true for an older server
+TLS handshake failed: the server did not answer a TLS handshake (...). Either the server is older than SQL Server 2022 and has no TDS 8.0 ..., or something on the network path dropped the handshake
 TLS handshake failed: the server closed the connection before a TLS handshake. Under Encrypt=Strict that means one of two things. ...
 ```
 
@@ -87,6 +87,8 @@ TLS handshake failed: the server closed the connection before a TLS handshake. U
 with a certificate configured on the server.
 
 - SQL Server 2017 / 2019: use `Encrypt=true`. They have no TDS 8.0.
+- No answer from a 2022 or later server: something between you and it (a firewall, a proxy that expects
+  TDS) dropped the TLS hello. Do not give up strict for that; fix the path.
 - SQL Server 2022 or later: configure a certificate (`network.tlscert` / `network.tlskey` on Linux, a
   certificate in the computer's store on Windows). With only the certificate the server generates at
   startup it closes strict connections and logs error 17821.

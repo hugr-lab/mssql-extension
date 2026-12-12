@@ -6,7 +6,9 @@ require mssql
 
 require-env MSSQL_TEST_DSN
 
-# A pool that has not logged in yet has nothing to report: lazy validation dials nothing at ATTACH.
+# A pool that has not logged in yet has nothing to report. Lazy validation is not what keeps it so -- with
+# the catalog on, ATTACH still asks the server for the database's collation -- the host that does not resolve
+# is: no login has SUCCEEDED (review of #730).
 statement ok
 ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=x' AS pst_lazy (TYPE mssql, lazy_validation true);
 

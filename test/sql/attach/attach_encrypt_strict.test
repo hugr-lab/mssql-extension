@@ -47,7 +47,54 @@ ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password
 ----
 Encrypt=Optional is not supported
 
-# Every other word keeps its reading: the session encrypted under TDS 7.4.
+# Every other word is refused, in all three forms (it used to be read as mandatory: a misspelled `strict`
+# connected TDS 7.4 without a word, and `off` left the session encrypted). The value is not quoted.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strct' AS strict_w1 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=off' AS strict_w2 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=on' AS strict_w3 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=' AS strict_w4 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strct' AS strict_w5 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?ssl=off' AS strict_w6 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?use_ssl=maybe' AS strict_w7 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strct');
+----
+Encrypt must be true, false or strict
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'off');
+----
+Encrypt must be true, false or strict
+
+# The accepted words keep their reading: mandatory is the session encrypted under TDS 7.4.
 statement error
 ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=mandatory;TrustServerCertificate=yes' AS strict_h (TYPE mssql);
 ----
