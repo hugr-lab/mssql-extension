@@ -82,24 +82,23 @@ public:
 
 	// Authentication (FR-006, FR-007)
 	// Performs PRELOGIN and LOGIN7 handshake with SQL Server authentication
-	// Parameters:
-	//   use_encrypt - if true, enables TLS encryption after PRELOGIN (requires server support)
+	// Whether and how the session is encrypted is the connection's ConnectionSecurity (SetSecurity,
+	// spec 098 D2a), not a parameter here.
 	// `app_name` (spec 047 FR-014, issue #82) becomes the LOGIN7 program_name —
 	// surfaced as `APP_NAME()` / `program_name` in SQL Server-side sys.dm_*
 	// views. Empty falls back to the extension default ("DuckDB MSSQL Extension").
 	// Caller is expected to pre-clamp to 128 chars via `ResolveAppName()`.
 	bool Authenticate(const std::string &username, const std::string &password, const std::string &database,
-					  bool use_encrypt = false, const std::string &app_name = "");
+					  const std::string &app_name = "");
 
 	// Azure AD Authentication via FEDAUTH (T018/T020)
 	// Performs PRELOGIN with FEDAUTHREQUIRED and LOGIN7 with FEDAUTH feature extension
 	// Parameters:
 	//   database - initial database to connect to
 	//   fedauth_token - UTF-16LE encoded access token from Azure AD
-	//   use_encrypt - if true, enables TLS encryption (required for Azure)
 	//   app_name    - spec 047 FR-014; see SQL-auth Authenticate above.
 	bool AuthenticateWithFedAuth(const std::string &database, const std::vector<uint8_t> &fedauth_token,
-								 bool use_encrypt = true, const std::string &app_name = "");
+								 const std::string &app_name = "");
 
 	// Integrated Authentication via Kerberos / SSPI -- Spec 042
 	// Performs PRELOGIN, then LOGIN7 with the SPNEGO blob in the SSPI field, then
@@ -115,7 +114,6 @@ public:
 	//                   first call reproduces the pre-068 "no authenticator"
 	//                   error. There is deliberately NO shared_ptr overload: it
 	//                   would silently reuse the gateway's ticket on a hop.
-	//   use_encrypt  - if true, enables TLS encryption (typical for production)
 	//   app_name     - spec 047 FR-014; see SQL-auth Authenticate above.
 	//   login7_max_packet - TDS packet size to fragment the LOGIN7 / SSPI sends
 	//                   to. LOGIN7 is sent before packet-size negotiation, so a
@@ -126,8 +124,7 @@ public:
 	//                   path. A plain size_t keeps the TDS layer DuckDB-free; the
 	//                   value originates from the mssql_login7_max_packet setting.
 	bool AuthenticateIntegrated(const std::string &database, AuthenticatorFactory authenticator_factory,
-								bool use_encrypt = true, const std::string &app_name = "",
-								size_t login7_max_packet = 0);
+								const std::string &app_name = "", size_t login7_max_packet = 0);
 
 	// Connection health check (FR-015)
 	// Quick state check - no I/O, just checks internal state
@@ -225,6 +222,8 @@ public:
 	bool IsTlsEnabled() const {
 		return tls_enabled_;
 	}
+	// Spec 098 D5: what this connection's TLS handshake agreed on; `encrypted` false without TLS.
+	TlsSessionInfo GetTlsSessionInfo() const;
 
 	// Transaction descriptor management (for SQL_BATCH ALL_HEADERS)
 	// Set the transaction descriptor (8 bytes) from ENVCHANGE BEGIN_TRANS response
@@ -314,18 +313,27 @@ public:
 		return vector_support_version_;
 	}
 
-	// Spec 074: the server-certificate policy for every TLS handshake this
-	// connection performs, including the one after a routing hop. Set before
-	// Authenticate*, like SetRequestedPacketSize. The default verifies against
-	// the host dialled.
-	void SetTlsOptions(const TlsOptions &options) {
-		tls_options_ = options;
+	// Spec 098 D2a: how this connection's transport is secured -- the encryption mode (Encrypt) and
+	// the server-certificate policy (spec 074) for every TLS handshake it performs, including the one
+	// after a routing hop. Set before Authenticate*, like SetRequestedPacketSize. The default is TDS 7.4
+	// with TLS, the certificate verified against the host dialled.
+	void SetSecurity(const ConnectionSecurity &security) {
+		security_ = security;
 	}
 
 	// True only if this connection asked for UTF8SUPPORT and the server acked it,
 	// i.e. UTF-8-collation columns arrive as UTF-8 rather than transcoded UTF-16.
 	bool UTF8SupportAcked() const {
 		return utf8_support_acked_;
+	}
+
+	// Something the last login noticed that did not fail it and that the user should be told once (spec
+	// 098: a strict login the server acknowledged as another TDS version than 8.0). Returns it and clears
+	// it: the TDS layer has no log, so the first holder of the connection that has one reports it.
+	std::string TakeLoginWarning() {
+		std::string warning;
+		warning.swap(login_warning_);
+		return warning;
 	}
 
 private:
@@ -344,7 +352,9 @@ private:
 
 	// The features this connection's LOGIN7 asks for.
 	Login7Features RequestedFeatures() const {
-		return Login7Features(request_utf8_support_, request_vector_support_ ? VECTOR_SUPPORT_REQUESTED_VERSION : 0);
+		Login7Features features(request_utf8_support_, request_vector_support_ ? VECTOR_SUPPORT_REQUESTED_VERSION : 0);
+		features.tds_version = security_.encrypt == EncryptMode::Strict ? TDS_VERSION_8_0 : TDS_VERSION_7_4;
+		return features;
 	}
 
 	// Size the socket's receive staging from the frame size the server confirmed
@@ -366,7 +376,7 @@ private:
 	std::atomic<uint64_t> last_executing_thread_{0};
 
 	// Spec 074: handed to TdsSocket::EnableTls on every handshake.
-	TlsOptions tls_options_;
+	ConnectionSecurity security_;
 
 	// Issue #225: requested in LOGIN7, confirmed by FEATUREEXTACK.
 	bool request_utf8_support_ = true;
@@ -388,6 +398,7 @@ private:
 
 	// Error tracking
 	std::string last_error_;
+	std::string login_warning_;	 // see TakeLoginWarning()
 	uint32_t last_error_number_ = 0;
 	uint8_t last_error_state_ = 0;
 
@@ -469,13 +480,22 @@ private:
 							   uint16_t &out_port);
 
 	// Internal helpers
-	bool DoPrelogin(bool use_encrypt);
+	// Spec 098 D2a: PRELOGIN and TLS in the order the mode asks for; the socket is ready for LOGIN7 after.
+	bool EstablishSession(const PreloginRequest &request);
+	bool ExchangePrelogin(const PreloginRequest &request, EncryptionOption &answer);
+	// EstablishSession's parts: TLS first (strict), TLS inside PRELOGIN packets (TDS 7.x), what to do with the
+	// server's ENCRYPTION answer, and the PRELOGIN response's read.
+	bool StartStrictTls(const PreloginRequest &request);
+	bool StartWrappedTls(const PreloginRequest &request);
+	bool ApplyEncryptionDecision(const EncryptionDecision &decision, const PreloginRequest &request);
+	bool ReceivePreloginResponse(std::vector<uint8_t> &response);
+	// Spec 098: under Encrypt=Strict the LOGINACK is expected to acknowledge TDS 8.0. Another version is
+	// kept as the login's warning (TakeLoginWarning) and the login stands.
+	void NoteAcknowledgedVersion(uint32_t acknowledged);
 	LoginAttemptOutcome DoLogin7(const std::string &username, const std::string &password, const std::string &database,
 								 const std::string &app_name);
 
 	// Azure AD FEDAUTH helpers (T018/T020)
-	// Optional sni_hostname overrides default for TLS SNI (for Azure routing)
-	bool DoPreloginWithFedAuth(bool use_encrypt, const std::string &sni_hostname = "");
 	LoginAttemptOutcome DoLogin7WithFedAuth(const std::string &database, const std::vector<uint8_t> &fedauth_token,
 											const std::string &app_name);
 };

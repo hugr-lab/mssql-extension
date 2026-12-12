@@ -109,6 +109,7 @@ TdsSocket::TdsSocket(TdsSocket &&other) noexcept
 	  port_(other.port_),
 	  connected_(other.connected_),
 	  last_error_(std::move(other.last_error_)),
+	  handshake_failure_worded_(other.handshake_failure_worded_),
 	  tls_context_(std::move(other.tls_context_)),
 	  receive_buffer_(std::move(other.receive_buffer_)),
 	  receive_len_(other.receive_len_),
@@ -128,6 +129,7 @@ TdsSocket &TdsSocket::operator=(TdsSocket &&other) noexcept {
 		port_ = other.port_;
 		connected_ = other.connected_;
 		last_error_ = std::move(other.last_error_);
+		handshake_failure_worded_ = other.handshake_failure_worded_;
 		tls_context_ = std::move(other.tls_context_);
 		receive_buffer_ = std::move(other.receive_buffer_);
 		receive_len_ = other.receive_len_;
@@ -684,8 +686,168 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError();
 }
 
+// What a refused policy means for the user: the post-quantum policy's, or a group list's.
+static std::string KeyExchangeRefusalAdvice(const TlsOptions &options, bool pq) {
+	if (!pq) {
+		return "The server may share none of these key exchange groups";
+	}
+	return "The server agreed to no post-quantum key exchange (allowed: " + options.required_groups +
+		   ", TLS 1.3 at least). Its TLS library must have ML-KEM: OpenSSL 3.5 or later under SQL Server on "
+		   "Linux, the ML-KEM groups enabled in Schannel on Windows. Without TlsKeyExchange=pq the "
+		   "connection uses what the server has";
+}
+
+// A close has other causes too, which look the same from here; one attempt without the option tells them
+// apart. Only a TLS-first connection can meet the two named (review of #732: the hint named Encrypt=Strict
+// under Encrypt=true as well).
+static std::string ClosedUnderPolicyHint(bool strict) {
+	std::string text = ". If the connection also fails without TlsKeyExchange, something else fails first";
+	if (strict) {
+		text +=
+			": under Encrypt=Strict a server older than SQL Server 2022, or one with no certificate "
+			"configured for strict connections (errorlog 17821), closes the same way";
+	}
+	return text + ". Fix that, then try the option again";
+}
+
+// Spec 098 D6: a handshake that failed under a key exchange policy (TlsKeyExchange). Two shapes: the
+// handshake completed on a group the policy does not allow, or -- the usual one -- the server shared none of
+// the offered groups and aborted it, which OpenSSL reports as a bare handshake failure.
+static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
+	// A group list of the user's is offered and required as one and the same list, with no minimum version
+	// (ApplyKeyExchangePolicy); any other required set is the post-quantum policy's.
+	const bool user_list = !options.require_tls13 && !options.groups.empty() &&
+						   (options.required_groups.empty() || options.required_groups == options.groups);
+	const bool pq = !options.required_groups.empty() && !user_list;
+	const std::string policy = pq ? "TlsKeyExchange=pq" : "TlsKeyExchange=" + options.groups;
+	const bool closed = tls.GetLastErrorCode() == TlsErrorCode::CLOSED_BEFORE_ANSWER;
+	std::string text =
+		"TLS handshake failed under " + policy + ": " +
+		(closed ? std::string("the server closed the connection before a TLS handshake") : tls.GetLastError()) + ". ";
+	text += KeyExchangeRefusalAdvice(options, pq);
+	if (closed) {
+		text += ClosedUnderPolicyHint(strict);
+	}
+	return text;
+}
+
+// Spec 098: a TLS-first (Encrypt=Strict) handshake fails in two measured ways before the server has sent one
+// byte of it, and each has one cause worth naming. Anything else keeps HandshakeError's wording.
+static std::string StrictHandshakeError(const TlsTdsContext &tls) {
+	if (tls.GetLastErrorCode() == TlsErrorCode::NO_ANSWER) {
+		// SQL Server 2017 / 2019 take the ClientHello for a TDS packet header and wait for the rest.
+		// Silence does not prove an old server: anything on the path that drops the hello looks the same, and
+		// the user must not be talked out of strict on a guess (review of #726).
+		return "TLS handshake failed: the server did not answer a TLS handshake (" + tls.GetLastError() +
+			   "). Either the server is older than SQL Server 2022 and has no TDS 8.0 (Encrypt=Strict needs it; "
+			   "Encrypt=true reaches such a server), or something on the network path dropped the handshake";
+	}
+	if (tls.GetLastErrorCode() == TlsErrorCode::CLOSED_BEFORE_ANSWER) {
+		// Two causes look the same from here (both measured): SQL Server 2022+ closes it, logging 17821, when
+		// it has only the certificate it generated at startup; and a server before 2022 may close on a hello
+		// it took for a malformed TDS packet (2019 did so with this client's hello, and waited on another's).
+		return "TLS handshake failed: the server closed the connection before a TLS handshake. Under "
+			   "Encrypt=Strict that means one of two things. The server is older than SQL Server 2022 and has "
+			   "no TDS 8.0: use Encrypt=true. Or it has no certificate configured for strict connections "
+			   "(network.tlscert / network.tlskey on Linux, a certificate in the computer's store on Windows; "
+			   "its errorlog then says 17821)";
+	}
+	if (tls.GetLastErrorCode() == TlsErrorCode::CERT_VERIFY_FAILED) {
+		// Not HandshakeError's advice: TrustServerCertificate is refused under strict (spec 098 D3).
+		return tls.GetLastError() +
+			   ". Encrypt=Strict always verifies the certificate: name its CA in SSL_CERT_FILE if the system's "
+			   "trust store does not have it, set HostNameInCertificate=<name> if the certificate is valid "
+			   "but issued for a different name, or give the certificate itself in ServerCertificate=<file> "
+			   "if it has no CA";
+	}
+	return HandshakeError(tls);
+}
+
+// Spec 098 D3. No advice to trust the certificate instead: the user named the one to accept.
+static std::string PinMismatchError(const TlsTdsContext &tls) {
+	return "TLS handshake failed: " + tls.GetLastError() +
+		   ". If the server's certificate was replaced, put the new one in the file and ATTACH again (the "
+		   "file is read once, at ATTACH); if not, this is not the server the file was taken from";
+}
+
+// The failures a key exchange policy can be the cause of. CLOSED_BEFORE_ANSWER too: SQL Server 2025 answers a
+// hello that shares no group with it by closing the connection, with no alert (measured: stock 2025 on OpenSSL
+// 3.0 under TlsKeyExchange=pq), which without a policy is the shape of an old server or a missing certificate.
+static bool CanBeKeyExchangePolicyFailure(TlsErrorCode code) {
+	switch (code) {
+	case TlsErrorCode::HANDSHAKE_FAILED:
+	case TlsErrorCode::KEY_EXCHANGE_REFUSED:
+	case TlsErrorCode::CLOSED_BEFORE_ANSWER:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static bool HasKeyExchangePolicy(const TlsOptions &options) {
+	return !options.groups.empty() || !options.required_groups.empty();
+}
+
+// The text of a failed handshake. A key exchange policy's failures come first: a bare "handshake failure"
+// alert says nothing about the option that caused it.
+static std::string HandshakeFailureText(const TlsTdsContext &tls, const TlsOptions &options, bool strict) {
+	const TlsErrorCode code = tls.GetLastErrorCode();
+	if (code == TlsErrorCode::CERT_PIN_MISMATCH) {
+		return PinMismatchError(tls);
+	}
+	if (HasKeyExchangePolicy(options) && CanBeKeyExchangePolicyFailure(code)) {
+		return KeyExchangePolicyError(tls, options, strict);
+	}
+	return strict ? StrictHandshakeError(tls) : HandshakeError(tls);
+}
+
+// TDS 7.x: the handshake's bytes travel inside TDS packets of type PRELOGIN.
+bool TdsSocket::HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, const TlsOptions &tls_options) {
+	// Set up TDS-wrapped I/O callbacks for the TLS handshake
+	// The TLS data must be sent inside TDS PRELOGIN packets (type 0x12)
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: setting up TDS-wrapped TLS I/O...");
+	auto transport = std::make_shared<TlsHandshakeTransport>(fd_, packet_id);
+	if (timeout_ms >= 0) {
+		// One deadline for the whole handshake, not a timeout per read (review of #617).
+		transport->SetDeadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
+	}
+	TlsSendCallback send_cb = [transport](const uint8_t *data, size_t len) -> int {
+		return transport->Buffer(data, len);
+	};
+	TlsRecvCallback recv_cb = [transport](uint8_t *buf, size_t len, int timeout_ms) -> int {
+		return transport->Receive(buf, len, timeout_ms);
+	};
+
+	// Set the callbacks
+	tls_context_->SetBioCallbacks(std::move(send_cb), std::move(recv_cb));
+
+	// Perform TLS handshake (will use our TDS-wrapped callbacks)
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TDS-wrapped TLS handshake...");
+	if (!tls_context_->Handshake(timeout_ms)) {
+		last_error_ = HandshakeFailureText(*tls_context_, tls_options, false);
+		handshake_failure_worded_ = true;
+		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
+		tls_context_->ClearBioCallbacks();
+		tls_context_.reset();
+		return false;
+	}
+
+	// What the handshake wrote last and nothing was read after: in TLS 1.3 the client's Finished. Kept bytes
+	// go out when the next read asks, and after the handshake no read comes through here -- it stayed in
+	// the buffer, TLS "enabled" and the server still waiting. (TLS 1.2 ends on a read: nothing is kept.)
+	if (!transport->Flush()) {
+		last_error_ = "TLS handshake failed: its last message could not be sent";
+		handshake_failure_worded_ = true;
+		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - %s", last_error_.c_str());
+		tls_context_->ClearBioCallbacks();
+		tls_context_.reset();
+		return false;
+	}
+	return true;
+}
+
 bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string &sni_hostname,
-						  const TlsOptions &tls_options) {
+						  const TlsOptions &tls_options, TlsFraming framing) {
 	// For TDS 7.x, TLS handshake data must be wrapped in TDS PRELOGIN packets
 	// See MS-TDS spec: "If encryption was negotiated in TDS 7.x, the TDS client MUST
 	// initiate a TLS/SSL handshake, send to the server a TLS/SSL message obtained from
@@ -701,6 +863,7 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 	receive_len_ = 0;
 	receive_pos_ = 0;
 
+	handshake_failure_worded_ = false;
 	if (!IsConnected()) {
 		last_error_ = "Cannot enable TLS: not connected";
 		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - not connected");
@@ -738,42 +901,18 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 		return false;
 	}
 
-	// Set up TDS-wrapped I/O callbacks for the TLS handshake
-	// The TLS data must be sent inside TDS PRELOGIN packets (type 0x12)
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: setting up TDS-wrapped TLS I/O...");
-	auto transport = std::make_shared<TlsHandshakeTransport>(fd_, packet_id);
-	if (timeout_ms >= 0) {
-		// One deadline for the whole handshake, not a timeout per read (review of #617).
-		transport->SetDeadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms));
-	}
-	TlsSendCallback send_cb = [transport](const uint8_t *data, size_t len) -> int {
-		return transport->Buffer(data, len);
-	};
-	TlsRecvCallback recv_cb = [transport](uint8_t *buf, size_t len, int timeout_ms) -> int {
-		return transport->Receive(buf, len, timeout_ms);
-	};
-
-	// Set the callbacks
-	tls_context_->SetBioCallbacks(std::move(send_cb), std::move(recv_cb));
-
-	// Perform TLS handshake (will use our TDS-wrapped callbacks)
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TDS-wrapped TLS handshake...");
-	if (!tls_context_->Handshake(timeout_ms)) {
-		last_error_ = HandshakeError(*tls_context_);
-		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
-		tls_context_->ClearBioCallbacks();
-		tls_context_.reset();
-		return false;
-	}
-
-	// What the handshake wrote last and nothing was read after: in TLS 1.3 the client's Finished. Kept bytes
-	// go out when the next read asks, and after the handshake no read comes through here -- it stayed in
-	// the buffer, TLS "enabled" and the server still waiting. (TLS 1.2 ends on a read: nothing is kept.)
-	if (!transport->Flush()) {
-		last_error_ = "TLS handshake failed: its last message could not be sent";
-		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - %s", last_error_.c_str());
-		tls_context_->ClearBioCallbacks();
-		tls_context_.reset();
+	if (framing == TlsFraming::Direct) {
+		// TDS 8.0: the handshake is on the socket itself (TlsImpl does direct socket I/O with no callbacks
+		// set), under the one deadline it is given.
+		MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: performing TLS handshake on the socket (TDS 8.0)...");
+		if (!tls_context_->Handshake(timeout_ms)) {
+			last_error_ = HandshakeFailureText(*tls_context_, tls_options, true);
+			handshake_failure_worded_ = true;
+			MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: FAILED - handshake: %s", last_error_.c_str());
+			tls_context_.reset();
+			return false;
+		}
+	} else if (!HandshakeInPreloginPackets(packet_id, timeout_ms, tls_options)) {
 		return false;
 	}
 
@@ -782,9 +921,9 @@ bool TdsSocket::EnableTls(uint8_t &packet_id, int timeout_ms, const std::string 
 	// (the TLS layer is now established, further TDS packets go through it)
 	tls_context_->ClearBioCallbacks();
 
-	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: SUCCESS - cipher=%s, version=%s, key_exchange=%s",
+	MSSQL_SOCKET_DEBUG_LOG(1, "EnableTls: SUCCESS - cipher=%s, version=%s, key_exchange=%s, alpn=%s",
 						   tls_context_->GetCipherSuite().c_str(), tls_context_->GetTlsVersion().c_str(),
-						   tls_context_->GetKeyExchangeGroup().c_str());
+						   tls_context_->GetKeyExchangeGroup().c_str(), tls_context_->GetAlpnSelected().c_str());
 	return true;
 }
 
@@ -804,6 +943,13 @@ std::string TdsSocket::GetTlsVersion() const {
 		return "";
 	}
 	return tls_context_->GetTlsVersion();
+}
+
+std::string TdsSocket::GetTlsAlpnSelected() const {
+	if (!tls_context_) {
+		return "";
+	}
+	return tls_context_->GetAlpnSelected();
 }
 
 std::string TdsSocket::GetTlsKeyExchangeGroup() const {

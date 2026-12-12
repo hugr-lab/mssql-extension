@@ -26,6 +26,8 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_ADO
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS dv (TYPE mssql);
 
@@ -433,13 +435,13 @@ statement ok
 SELECT mssql_exec('dv_master', 'ALTER DATABASE i080v SET ALLOW_SNAPSHOT_ISOLATION ON');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS dv_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS dv_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('dv_setup', 'CREATE TABLE dbo.k (id INT PRIMARY KEY, v INT); INSERT INTO dbo.k VALUES (1, 10), (2, 20)');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS dv_snap (TYPE mssql, transaction_isolation 'snapshot');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i080v;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS dv_snap (TYPE mssql, transaction_isolation 'snapshot');
 
 statement ok con1
 BEGIN;

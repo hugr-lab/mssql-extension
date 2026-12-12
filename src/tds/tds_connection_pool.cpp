@@ -325,7 +325,7 @@ std::shared_ptr<TdsConnection> ConnectionPool::AcquireImpl(int timeout_ms, std::
 				// that has recovered has nothing to report. The first draft kept
 				// it forever, and every later exhaustion timeout was rendered as
 				// that stale creation failure (review 1538).
-				RecordCreateSuccessLocked();
+				RecordCreateSuccessLocked(conn->GetTlsSessionInfo());
 				uint64_t id = next_connection_id_++;
 				active_connections_[id] = conn;
 				slot.Keep();
@@ -477,7 +477,9 @@ bool ConnectionPool::PoolIfReusableLocked(std::shared_ptr<TdsConnection> &conn, 
 	return true;
 }
 
-void ConnectionPool::RecordCreateSuccessLocked() {
+void ConnectionPool::RecordCreateSuccessLocked(const TlsSessionInfo &login_tls) {
+	has_login_tls_ = true;
+	last_login_tls_ = login_tls;
 	// A success resets the backoff so a transient failure does not slow the
 	// next refill, and clears the recorded error: a pool that has recovered
 	// has nothing to report (review 1538).
@@ -584,6 +586,7 @@ size_t ConnectionPool::Prewarm(size_t target, std::string *failure) {
 	size_t opened = 0;
 	size_t failed = 0;
 	size_t first_failed = to_create;
+	TlsSessionInfo opened_tls;
 	{
 		std::lock_guard<std::mutex> lock(pool_mutex_);
 		if (shutdown_flag_.load()) {
@@ -606,8 +609,11 @@ size_t ConnectionPool::Prewarm(size_t target, std::string *failure) {
 				continue;
 			}
 			stats_.connections_created++;
+			// Read before the pool takes the connection (or closes it as not reusable).
+			const TlsSessionInfo login_tls = created[i]->GetTlsSessionInfo();
 			if (PoolIfReusableLocked(created[i], next_connection_id_++)) {
 				opened++;
+				opened_tls = login_tls;
 			} else {
 				// Logged in, then found dead or not Idle: nothing opened for
 				// this slot, and the shortfall must be reported like a failed
@@ -626,7 +632,7 @@ size_t ConnectionPool::Prewarm(size_t target, std::string *failure) {
 		}
 		stats_.creation_failures += failed;
 		if (opened > 0) {
-			RecordCreateSuccessLocked();
+			RecordCreateSuccessLocked(opened_tls);
 		} else if (failed > 0) {
 			// Nothing opened: the pool's state IS the failure, as for an
 			// Acquire that could not create (#302) -- backoff armed, reason kept.
@@ -725,6 +731,15 @@ std::shared_ptr<TdsConnection> ConnectionPool::CreateNewConnection(std::string &
 		MSSQL_POOL_DEBUG_LOG(1, "CreateNewConnection failed on pool '%s': %s", context_name_.c_str(), error.c_str());
 	}
 	return conn;
+}
+
+bool ConnectionPool::GetLastLoginTls(TlsSessionInfo &out) const {
+	std::lock_guard<std::mutex> lock(pool_mutex_);
+	if (!has_login_tls_) {
+		return false;
+	}
+	out = last_login_tls_;
+	return true;
 }
 
 std::string ConnectionPool::GetLastCreateError() const {

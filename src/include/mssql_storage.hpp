@@ -16,7 +16,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
-#include "tds/tls/tds_tls_options.hpp"
+#include "tds/tds_encryption.hpp"
 
 #include <atomic>
 #include <mutex>
@@ -61,21 +61,45 @@ struct MSSQLConnectionInfo {
 	string database;
 	string user;
 	string password;
-	bool use_encrypt = true;  // Enable TLS encryption (default: true for security)
+	// Encrypt (spec 098 D1): Off (`false` / `no`: no TLS at all), Mandatory (the default: TDS 7.4 with TLS)
+	// or Strict (TDS 8.0, TLS before any TDS byte).
+	tds::EncryptMode encrypt = tds::EncryptMode::Mandatory;
+	bool UsesTls() const {
+		return encrypt != tds::EncryptMode::Off;
+	}
 	// Spec 074: the other two TLS options, as the Microsoft drivers define them.
 	// TrustServerCertificate (default false): skip verifying the server's
 	// certificate chain and name. HostNameInCertificate (default empty = the
 	// host dialled): the name the certificate must carry. Both ignored when
-	// use_encrypt is false -- there is no certificate then.
+	// Encrypt is off -- there is no certificate then.
 	bool trust_server_certificate = false;
 	string host_name_in_certificate;
+	// TlsKeyExchange (spec 098 D6): '' / 'any', 'pq', or a group list. Validated when parsed
+	// (tds::ValidateKeyExchangePolicy); tds::ApplyKeyExchangePolicy turns it into the TLS layer's options.
+	string tls_key_exchange;
+	// ServerCertificate (spec 098 D3): the file that holds the one certificate the server may present. The
+	// file is read ONCE, when this info is built (MSSQLLoadServerCertificate), into server_certificate_der:
+	// the pool's later logins compare against those bytes and do not read the path again.
+	string server_certificate;
+	string server_certificate_der;
 
 	// What every TdsConnection this info opens hands to the TLS layer.
 	tds::TlsOptions GetTlsOptions() const {
 		tds::TlsOptions options;
 		options.verify_certificate = !trust_server_certificate;
 		options.expected_host = host_name_in_certificate;
+		tds::ApplyKeyExchangePolicy(tls_key_exchange, options);
+		options.pinned_certificate_der = server_certificate_der;
+		options.pinned_certificate_source = server_certificate;
 		return options;
+	}
+	// How every TdsConnection this info opens secures its transport (spec 098 D2a): the mode and the
+	// TLS layer's options, handed over together by TdsConnection::SetSecurity.
+	tds::ConnectionSecurity GetSecurity() const {
+		tds::ConnectionSecurity security;
+		security.encrypt = encrypt;
+		security.tls = GetTlsOptions();
+		return security;
 	}
 	bool connected = false;
 	bool catalog_enabled = true;  // Enable DuckDB catalog integration (false = raw query mode only)
@@ -302,6 +326,23 @@ string MSSQLTranslateConnectionError(const string &error, const string &host, ui
 									 const string &database, uint32_t server_error = 0, uint8_t server_state = 0);
 
 string ResolveAppName(const MSSQLConnectionInfo &info);
+
+// Spec 098 D1: Encrypt's value into its mode ("" on success, else the refusal's text -- `optional`), and
+// the refusal of Encrypt=Strict beside TrustServerCertificate=true (D3). Shared by the connection string,
+// the URI and CREATE SECRET.
+string MSSQLParseEncryptMode(const string &raw, tds::EncryptMode &out);
+string MSSQLStrictWithTrustError();
+
+// Spec 098 D6: TlsKeyExchange against the Encrypt mode it is given beside AND against this build's OpenSSL
+// (a group name it does not know; `pq` where it has no ML-KEM). "" when it can be used. One function for the
+// connection string, the URI and CREATE SECRET, so each is refused before anything is dialled.
+string MSSQLValidateTlsKeyExchange(const string &value, tds::EncryptMode mode);
+
+// Spec 098 D3, ServerCertificate. The first says whether the option can stand beside the others ("" when it
+// can); the second reads the file into info.server_certificate_der and throws, naming the file, when it
+// cannot be read or holds no certificate. Shared by the connection string, the URI and the secret.
+string MSSQLValidateServerCertificate(const string &path, tds::EncryptMode mode, bool trust_server_certificate);
+void MSSQLLoadServerCertificate(MSSQLConnectionInfo &info);
 
 //===----------------------------------------------------------------------===//
 // MSSQLStorageExtensionInfo - Shared state for storage extension

@@ -121,7 +121,7 @@ TdsConnection::~TdsConnection() noexcept {
 TdsConnection::TdsConnection(TdsConnection &&other) noexcept
 	: socket_(std::move(other.socket_)),
 	  state_(other.state_.load()),
-	  tls_options_(std::move(other.tls_options_)),
+	  security_(std::move(other.security_)),
 	  request_utf8_support_(other.request_utf8_support_),
 	  request_vector_support_(other.request_vector_support_),
 	  vector_support_version_(other.vector_support_version_),
@@ -159,7 +159,7 @@ TdsConnection &TdsConnection::operator=(TdsConnection &&other) noexcept {
 		next_packet_id_ = other.next_packet_id_;
 		connect_timeout_seconds_ = other.connect_timeout_seconds_;
 		negotiated_packet_size_ = other.negotiated_packet_size_;
-		tls_options_ = std::move(other.tls_options_);
+		security_ = std::move(other.security_);
 		request_utf8_support_ = other.request_utf8_support_;
 		request_vector_support_ = other.request_vector_support_;
 		vector_support_version_ = other.vector_support_version_;
@@ -207,7 +207,7 @@ bool TdsConnection::Connect(const std::string &host, uint16_t port, int timeout_
 }
 
 bool TdsConnection::Authenticate(const std::string &username, const std::string &password, const std::string &database,
-								 bool use_encrypt, const std::string &app_name) {
+								 const std::string &app_name) {
 	// Must be in Authenticating state
 	if (state_.load() != ConnectionState::Authenticating) {
 		last_error_ = "Cannot authenticate: not in Authenticating state";
@@ -231,7 +231,7 @@ bool TdsConnection::Authenticate(const std::string &username, const std::string 
 	// just told us to go elsewhere.
 	const bool ok = RunWithRoutingHops([&]() -> LoginAttemptOutcome {
 		// Step 1: PRELOGIN handshake (negotiates encryption)
-		if (!DoPrelogin(use_encrypt)) {
+		if (!EstablishSession(PreloginRequest())) {
 			return LoginAttemptOutcome::Failure;
 		}
 		// Step 2: LOGIN7 authentication
@@ -250,9 +250,139 @@ bool TdsConnection::Authenticate(const std::string &username, const std::string 
 	return true;
 }
 
-bool TdsConnection::DoPrelogin(bool use_encrypt) {
-	TdsPacket prelogin = TdsProtocol::BuildPrelogin(use_encrypt);
+// Spec 098 D2a: the one place that decides in which order PRELOGIN and TLS happen. It returns with the
+// socket ready for LOGIN7. Each authentication's attempt calls it (and a routing hop runs the attempt again).
+bool TdsConnection::EstablishSession(const PreloginRequest &request) {
+	if (security_.encrypt == EncryptMode::Strict && !StartStrictTls(request)) {
+		return false;
+	}
+	EncryptionOption answer = EncryptionOption::ENCRYPT_NOT_SUP;
+	if (!ExchangePrelogin(request, answer)) {
+		return false;
+	}
+	return ApplyEncryptionDecision(DecideEncryption(security_.encrypt, answer), request);
+}
+
+// TDS 8.0: TLS on the socket before any TDS byte, offering ALPN "tds/8.0"; PRELOGIN goes inside it. There is
+// no fallback to TDS 7.4 from here: one would be a downgrade anyone on the path could force by dropping this
+// handshake.
+bool TdsConnection::StartStrictTls(const PreloginRequest &request) {
+	TlsOptions tls = security_.tls;
+	tls.alpn = TDS_8_ALPN;
+	// Strict always identifies the server, HERE and not only where the options are parsed: whatever a
+	// future source of TrustServerCertificate hands over (an ATTACH option, a new secret provider), a strict
+	// session is never made on an unverified certificate (review of #728). A pinned certificate still
+	// replaces the chain and name checks (TlsImpl::Initialize): that is an identification too.
+	tls.verify_certificate = true;
+	if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, request.sni_hostname, tls,
+							TlsFraming::Direct)) {
+		last_error_ = socket_->GetLastError();	// worded by the socket, strict's causes named
+		return false;
+	}
+	tls_enabled_ = true;
+	MSSQL_CONN_DEBUG_LOG(1, "EstablishSession: strict (TDS 8.0), TLS on before PRELOGIN, ALPN selected '%s'",
+						 socket_->GetTlsAlpnSelected().c_str());
+	return true;
+}
+
+// TDS 7.x: TLS goes on after PRELOGIN and BEFORE LOGIN7, its handshake inside PRELOGIN packets;
+// next_packet_id_ so those packets continue the sequence. An empty SNI name means the host dialled (after a
+// routing hop, the routed host).
+bool TdsConnection::StartWrappedTls(const PreloginRequest &request) {
+	if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, request.sni_hostname, security_.tls)) {
+		// The socket words a failed handshake itself ("TLS handshake failed: ..."), and says so; only its other
+		// errors (the context could not be made) get the prefix. It was doubled (review of #734).
+		const std::string reason = socket_->GetLastError();
+		last_error_ = socket_->LastErrorIsHandshakeFailure() ? reason : "TLS handshake failed: " + reason;
+		return false;
+	}
+	tls_enabled_ = true;
+	MSSQL_CONN_DEBUG_LOG(1, "EstablishSession: TLS enabled%s", request.sni_hostname.empty() ? "" : " (SNI override)");
+	return true;
+}
+
+// What DecideEncryption said about the server's ENCRYPTION answer, carried out.
+bool TdsConnection::ApplyEncryptionDecision(const EncryptionDecision &decision, const PreloginRequest &request) {
+	switch (decision.action) {
+	case EncryptionAction::Refuse:
+		last_error_ = decision.reason;
+		return false;
+	case EncryptionAction::StartTls:
+		return StartWrappedTls(request);
+	case EncryptionAction::AlreadyEncrypted:
+		return true;  // strict: tls_enabled_ was set with the handshake before PRELOGIN
+	case EncryptionAction::Plain:
+	default:
+		tls_enabled_ = false;
+		return true;
+	}
+}
+
+TlsSessionInfo TdsConnection::GetTlsSessionInfo() const {
+	TlsSessionInfo info;
+	if (!tls_enabled_ || !socket_ || !socket_->IsTlsEnabled()) {
+		return info;
+	}
+	info.encrypted = true;
+	info.version = socket_->GetTlsVersion();
+	info.cipher = socket_->GetTlsCipherSuite();
+	info.key_exchange = socket_->GetTlsKeyExchangeGroup();
+	return info;
+}
+
+void TdsConnection::NoteAcknowledgedVersion(uint32_t acknowledged) {
+	login_warning_.clear();
+	if (!AcknowledgedVersionExpected(security_.encrypt, acknowledged)) {
+		// Reported, not refused (tds_encryption.hpp says why). Kept for whoever has a log to put it in.
+		login_warning_ = AcknowledgedVersionWarning(acknowledged);
+		MSSQL_CONN_DEBUG_LOG(1, "WARNING: %s", login_warning_.c_str());
+	}
+}
+
+// MSSQL_DEBUG >= 2: the PRELOGIN's bytes.
+static void LogPreloginPayload(const TdsPacket &prelogin) {
+	if (GetMssqlDebugLevel() < 2) {
+		return;
+	}
+	const auto &payload = prelogin.GetPayload();
+	std::string hex_dump;
+	for (size_t i = 0; i < payload.size(); i++) {
+		char buf[4];
+		snprintf(buf, sizeof(buf), "%02x ", payload[i]);
+		hex_dump += buf;
+	}
+	MSSQL_CONN_DEBUG_LOG(2, "ExchangePrelogin: PRELOGIN payload (%zu bytes): %s", payload.size(), hex_dump.c_str());
+}
+
+// What a PRELOGIN is sent with, for the debug log.
+static std::string DescribePreloginRequest(const PreloginRequest &request) {
+	std::string text = request.fedauth_required ? " with FEDAUTHREQUIRED" : "";
+	if (!request.sni_hostname.empty()) {
+		text += ", sni_override=" + request.sni_hostname;
+	}
+	return text;
+}
+
+// The server's PRELOGIN response into `response`. A server with Force Strict Encryption on closes a TDS 7.x
+// client here (measured, E2), so a close under a 7.x mode says so.
+bool TdsConnection::ReceivePreloginResponse(std::vector<uint8_t> &response) {
+	if (socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
+		return true;
+	}
+	last_error_ = "Failed to receive PRELOGIN response: " + socket_->GetLastError();
+	if (security_.encrypt != EncryptMode::Strict && last_error_.find("closed") != std::string::npos) {
+		last_error_ += ". If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict";
+	}
+	return false;
+}
+
+// One PRELOGIN round trip: send, receive, parse. `answer` is the server's ENCRYPTION option.
+bool TdsConnection::ExchangePrelogin(const PreloginRequest &request, EncryptionOption &answer) {
+	MSSQL_CONN_DEBUG_LOG(1, "ExchangePrelogin: sending PRELOGIN%s", DescribePreloginRequest(request).c_str());
+
+	TdsPacket prelogin = TdsProtocol::BuildPrelogin(EncryptionToSend(security_.encrypt), request);
 	prelogin.SetPacketId(next_packet_id_++);
+	LogPreloginPayload(prelogin);
 
 	if (!socket_->SendPacket(prelogin)) {
 		last_error_ = "Failed to send PRELOGIN: " + socket_->GetLastError();
@@ -260,8 +390,7 @@ bool TdsConnection::DoPrelogin(bool use_encrypt) {
 	}
 
 	std::vector<uint8_t> response;
-	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
-		last_error_ = "Failed to receive PRELOGIN response: " + socket_->GetLastError();
+	if (!ReceivePreloginResponse(response)) {
 		return false;
 	}
 
@@ -271,42 +400,17 @@ bool TdsConnection::DoPrelogin(bool use_encrypt) {
 		return false;
 	}
 
-	// Log the PRELOGIN response
-	MSSQL_CONN_DEBUG_LOG(1, "DoPrelogin: server version=%d.%d.%d, encryption=%d", prelogin_response.version_major,
-						 prelogin_response.version_minor, prelogin_response.version_build,
-						 static_cast<int>(prelogin_response.encryption));
-
-	// Handle encryption based on what we requested and what server responded
-	if (use_encrypt) {
-		// We requested encryption
-		if (prelogin_response.encryption == EncryptionOption::ENCRYPT_NOT_SUP) {
-			last_error_ = "TLS requested but server does not support encryption (ENCRYPT_NOT_SUP)";
-			return false;
-		}
-		if (prelogin_response.encryption == EncryptionOption::ENCRYPT_OFF) {
-			last_error_ = "TLS requested but server declined encryption (ENCRYPT_OFF)";
-			return false;
-		}
-
-		// Server agreed to encryption (ENCRYPT_ON or ENCRYPT_REQ)
-		// Enable TLS on the socket BEFORE sending LOGIN7
-		// Pass next_packet_id_ so TLS handshake packets continue the sequence
-		if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, "", tls_options_)) {
-			last_error_ = "TLS handshake failed: " + socket_->GetLastError();
-			return false;
-		}
-		tls_enabled_ = true;
-	} else {
-		// We did not request encryption
-		// Accept if server doesn't require it
-		if (prelogin_response.encryption == EncryptionOption::ENCRYPT_REQ) {
-			last_error_ = "Server requires encryption (ENCRYPT_REQ) but use_encrypt=false";
-			return false;
-		}
-		// ENCRYPT_OFF, ENCRYPT_NOT_SUP, or ENCRYPT_ON with client not supporting = no TLS
-		tls_enabled_ = false;
+	if (request.fedauth_required) {
+		// A non-zero FEDAUTHREQUIRED from the server must be echoed back in LOGIN7.
+		fedauth_echo_ = prelogin_response.fedauth_echo;
 	}
 
+	MSSQL_CONN_DEBUG_LOG(1, "ExchangePrelogin: server version=%d.%d.%d, encryption=%d, fedauth_echo=%d",
+						 prelogin_response.version_major, prelogin_response.version_minor,
+						 prelogin_response.version_build, static_cast<int>(prelogin_response.encryption),
+						 static_cast<int>(fedauth_echo_));
+
+	answer = prelogin_response.encryption;
 	return true;
 }
 
@@ -478,7 +582,7 @@ bool TdsConnection::RunWithRoutingHops(const std::function<LoginAttemptOutcome()
 //===----------------------------------------------------------------------===//
 
 bool TdsConnection::AuthenticateWithFedAuth(const std::string &database, const std::vector<uint8_t> &fedauth_token,
-											bool use_encrypt, const std::string &app_name) {
+											const std::string &app_name) {
 	// Must be in Authenticating state
 	if (state_.load() != ConnectionState::Authenticating) {
 		last_error_ = "Cannot authenticate: not in Authenticating state";
@@ -497,10 +601,12 @@ bool TdsConnection::AuthenticateWithFedAuth(const std::string &database, const s
 	// (spec 068 D2) -- same behaviour, shared with the other two auth paths.
 	// Per go-mssqldb: after routing, TLS SNI follows the NEW routed hostname,
 	// not the original gateway. The driver has already retargeted host_ by the
-	// time this lambda runs, and DoPreloginWithFedAuth defaults its SNI to host_.
+	// time this lambda runs, and EstablishSession defaults its SNI to host_.
 	const bool ok = RunWithRoutingHops([&]() -> LoginAttemptOutcome {
 		// Step 1: PRELOGIN handshake with FEDAUTHREQUIRED
-		if (!DoPreloginWithFedAuth(use_encrypt, "" /* use host_ for TLS SNI */)) {
+		PreloginRequest request;
+		request.fedauth_required = true;  // SNI stays the host dialled
+		if (!EstablishSession(request)) {
 			return LoginAttemptOutcome::Failure;
 		}
 		// Step 2: LOGIN7 with FEDAUTH feature extension
@@ -516,81 +622,6 @@ bool TdsConnection::AuthenticateWithFedAuth(const std::string &database, const s
 
 	UpdateLastUsed();
 	MSSQL_CONN_DEBUG_LOG(1, "AuthenticateWithFedAuth: Azure AD authentication successful");
-	return true;
-}
-
-bool TdsConnection::DoPreloginWithFedAuth(bool use_encrypt, const std::string &sni_hostname) {
-	MSSQL_CONN_DEBUG_LOG(1, "DoPreloginWithFedAuth: sending PRELOGIN with FEDAUTHREQUIRED%s",
-						 sni_hostname.empty() ? "" : (", sni_override=" + sni_hostname).c_str());
-
-	// Build PRELOGIN packet with FEDAUTHREQUIRED option
-	TdsPacket prelogin = TdsProtocol::BuildPreloginWithFedAuth(use_encrypt, true /* fedauth_required */);
-	prelogin.SetPacketId(next_packet_id_++);
-
-	// Debug: dump PRELOGIN payload bytes
-	if (GetMssqlDebugLevel() >= 2) {
-		const auto &payload = prelogin.GetPayload();
-		std::string hex_dump;
-		for (size_t i = 0; i < payload.size(); i++) {
-			char buf[4];
-			snprintf(buf, sizeof(buf), "%02x ", payload[i]);
-			hex_dump += buf;
-		}
-		MSSQL_CONN_DEBUG_LOG(2, "DoPreloginWithFedAuth: PRELOGIN payload (%zu bytes): %s", payload.size(),
-							 hex_dump.c_str());
-	}
-
-	if (!socket_->SendPacket(prelogin)) {
-		last_error_ = "Failed to send PRELOGIN: " + socket_->GetLastError();
-		return false;
-	}
-
-	std::vector<uint8_t> response;
-	if (!socket_->ReceiveMessage(response, connect_timeout_seconds_ * 1000)) {
-		last_error_ = "Failed to receive PRELOGIN response: " + socket_->GetLastError();
-		return false;
-	}
-
-	PreloginResponse prelogin_response = TdsProtocol::ParsePreloginResponse(response);
-	if (!prelogin_response.success) {
-		last_error_ = "PRELOGIN failed: " + prelogin_response.error_message;
-		return false;
-	}
-
-	// Store FEDAUTH echo flag - if server's FEDAUTHREQUIRED was non-zero, we must echo it back in LOGIN7
-	fedauth_echo_ = prelogin_response.fedauth_echo;
-
-	MSSQL_CONN_DEBUG_LOG(1, "DoPreloginWithFedAuth: server version=%d.%d.%d, encryption=%d, fedauth_echo=%d",
-						 prelogin_response.version_major, prelogin_response.version_minor,
-						 prelogin_response.version_build, static_cast<int>(prelogin_response.encryption),
-						 fedauth_echo_ ? 1 : 0);
-
-	// For Azure AD, encryption is typically required
-	if (use_encrypt) {
-		if (prelogin_response.encryption == EncryptionOption::ENCRYPT_NOT_SUP) {
-			last_error_ = "TLS required for Azure AD but server does not support encryption";
-			return false;
-		}
-		if (prelogin_response.encryption == EncryptionOption::ENCRYPT_OFF) {
-			last_error_ = "TLS required for Azure AD but server declined encryption";
-			return false;
-		}
-
-		// Enable TLS - optionally override SNI hostname for Azure routing
-		if (!socket_->EnableTls(next_packet_id_, connect_timeout_seconds_ * 1000, sni_hostname, tls_options_)) {
-			last_error_ = "TLS handshake failed: " + socket_->GetLastError();
-			return false;
-		}
-		tls_enabled_ = true;
-		MSSQL_CONN_DEBUG_LOG(1, "DoPreloginWithFedAuth: TLS enabled%s", sni_hostname.empty() ? "" : " (SNI override)");
-	} else {
-		if (prelogin_response.encryption == EncryptionOption::ENCRYPT_REQ) {
-			last_error_ = "Server requires encryption but TLS not requested";
-			return false;
-		}
-		tls_enabled_ = false;
-	}
-
 	return true;
 }
 
@@ -771,6 +802,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 		return LoginAttemptOutcome::Failure;
 	}
 
+	NoteAcknowledgedVersion(login_response.tds_version);
 	spid_ = login_response.spid;
 	negotiated_packet_size_ = login_response.negotiated_packet_size;
 	ApplyNegotiatedFraming();
@@ -804,7 +836,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7WithFedAuth(const std::string &databa
 // per connection, spec 042 semantics preserved).
 //===----------------------------------------------------------------------===//
 bool TdsConnection::AuthenticateIntegrated(const std::string &database, AuthenticatorFactory authenticator_factory,
-										   bool use_encrypt, const std::string &app_name, size_t login7_max_packet) {
+										   const std::string &app_name, size_t login7_max_packet) {
 	// Validate the (DuckDB-setting-sourced) fragmentation boundary. 0 or an
 	// out-of-range value falls back to the 4096 pre-negotiation default; small
 	// in-range values are the TEST hook to force the multi-packet path. The
@@ -852,7 +884,7 @@ bool TdsConnection::AuthenticateIntegrated(const std::string &database, Authenti
 		first_attempt = false;
 
 		// Step 1: PRELOGIN (encryption only; integrated auth does NOT set FEDAUTHREQUIRED)
-		if (!DoPrelogin(use_encrypt)) {
+		if (!EstablishSession(PreloginRequest())) {
 			return LoginAttemptOutcome::Failure;
 		}
 
@@ -936,6 +968,7 @@ bool TdsConnection::AuthenticateIntegrated(const std::string &database, Authenti
 			}
 
 			if (login_response.success) {
+				NoteAcknowledgedVersion(login_response.tds_version);
 				spid_ = login_response.spid;
 				negotiated_packet_size_ = login_response.negotiated_packet_size;
 				ApplyNegotiatedFraming();
@@ -1100,6 +1133,7 @@ LoginAttemptOutcome TdsConnection::DoLogin7(const std::string &username, const s
 		return LoginAttemptOutcome::Failure;
 	}
 
+	NoteAcknowledgedVersion(login_response.tds_version);
 	spid_ = login_response.spid;
 	// Use server-negotiated packet size from ENVCHANGE, or keep default if not received
 	negotiated_packet_size_ = login_response.negotiated_packet_size;

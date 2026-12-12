@@ -8,7 +8,7 @@
 # `dbo`, and the schema and its tables were hidden. The pre-filter is now sent only where the collation folds
 # ASCII case (MSSQLCatalogFilter::CollationFoldsAsciiCase).
 # Environment variables required:
-#   MSSQL_TEST_DSN, MSSQL_TEST_HOST, MSSQL_TEST_PORT, MSSQL_TEST_USER, MSSQL_TEST_PASS
+#   MSSQL_TEST_DSN, MSSQL_TEST_HOST, MSSQL_TEST_PORT, MSSQL_TEST_USER, MSSQL_TEST_PASS, MSSQL_TEST_TLS_ADO
 
 require mssql
 
@@ -22,6 +22,10 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+# The connections this file builds take the lane's TLS options (TrustServerCertificate=yes, or Encrypt=Strict
+# on the strict lane, whose server closes any other): scripts/ci/integration_test.sh and the Makefile set it.
+require-env MSSQL_TEST_TLS_ADO
+
 statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS cf_master (TYPE mssql);
 
@@ -32,7 +36,7 @@ statement ok
 SELECT mssql_exec('cf_master', 'CREATE DATABASE CatalogFilterBin2 COLLATE Latin1_General_100_BIN2');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('cf_setup', 'CREATE TABLE dbo.Orders (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.orders_archive (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Customers (id int NOT NULL PRIMARY KEY)');
@@ -44,7 +48,7 @@ DETACH cf_setup;
 # A schema filter whose case differs from the name's: dbo is listed.
 # -----------------------------------------------------------------------------
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_schema (TYPE mssql, schema_filter '^DBO$');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_schema (TYPE mssql, schema_filter '^DBO$');
 
 query T
 SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'cf_schema' ORDER BY schema_name;
@@ -65,7 +69,7 @@ DETACH cf_schema;
 # A table filter of another case (a LIKE prefix, an IN list): every matching name, whatever its case.
 # -----------------------------------------------------------------------------
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_prefix (TYPE mssql, table_filter '^ORDERS');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_prefix (TYPE mssql, table_filter '^ORDERS');
 
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_prefix' ORDER BY table_name;
@@ -77,7 +81,7 @@ statement ok
 DETACH cf_prefix;
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_in (TYPE mssql, table_filter '^(customers|ORDERS)$');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_in (TYPE mssql, table_filter '^(customers|ORDERS)$');
 
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_in' ORDER BY table_name;
@@ -96,7 +100,7 @@ DETACH cf_in;
 
 # The preload path lists through the same pre-filter.
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_preload (TYPE mssql, schema_filter '^DBO$', table_filter '^orders', preload true);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterBin2;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_preload (TYPE mssql, schema_filter '^DBO$', table_filter '^orders', preload true);
 
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_preload' ORDER BY table_name;
@@ -122,7 +126,7 @@ statement ok
 SELECT mssql_exec('cf_master', 'CREATE DATABASE CatalogFilterTurkish COLLATE Turkish_CI_AS; CREATE DATABASE CatalogFilterCyrillic COLLATE Cyrillic_General_CI_AS');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_tr_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_tr_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('cf_tr_setup', 'CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Other (id int NOT NULL PRIMARY KEY);');
@@ -131,7 +135,7 @@ statement ok
 DETACH cf_tr_setup;
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_tr (TYPE mssql, table_filter '^ITEMS$');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterTurkish;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_tr (TYPE mssql, table_filter '^ITEMS$');
 
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_tr' ORDER BY table_name;
@@ -142,7 +146,7 @@ statement ok
 DETACH cf_tr;
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_cy_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_cy_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('cf_cy_setup', 'CREATE TABLE dbo.items (id int NOT NULL PRIMARY KEY); CREATE TABLE dbo.Other (id int NOT NULL PRIMARY KEY);');
@@ -155,7 +159,7 @@ statement ok
 SELECT mssql_exec('cf_master', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%o.name LIKE ''''ITEMS''''%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cf_cy (TYPE mssql, table_filter '^ITEMS$');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CatalogFilterCyrillic;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cf_cy (TYPE mssql, table_filter '^ITEMS$');
 
 query T
 SELECT table_name FROM duckdb_tables() WHERE database_name = 'cf_cy' ORDER BY table_name;

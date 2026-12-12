@@ -24,6 +24,12 @@ using namespace duckdb;
 using namespace duckdb::mssql;
 using namespace duckdb::mssql::azure;
 
+static tds::PreloginRequest FedAuthRequest() {
+	tds::PreloginRequest request;
+	request.fedauth_required = true;
+	return request;
+}
+
 //==============================================================================
 // Helper macros for assertions with messages
 //==============================================================================
@@ -307,7 +313,7 @@ void test_prelogin_no_fedauth_when_sql_auth() {
 	std::cout << "\n=== Test: PRELOGIN without FEDAUTHREQUIRED (SQL Auth) ===" << std::endl;
 
 	// Build standard PRELOGIN (no FEDAUTH)
-	auto packet = tds::TdsProtocol::BuildPrelogin(false);
+	auto packet = tds::TdsProtocol::BuildPrelogin(tds::EncryptionOption::ENCRYPT_NOT_SUP);
 	const auto &payload = packet.GetPayload();
 
 	// PRELOGIN options are: VERSION(0x00), ENCRYPTION(0x01), INSTOPT(0x02), THREADID(0x03),
@@ -339,7 +345,7 @@ void test_prelogin_with_fedauth_includes_option() {
 	std::cout << "\n=== Test: PRELOGIN with FEDAUTHREQUIRED (Azure Auth) ===" << std::endl;
 
 	// Build FEDAUTH PRELOGIN
-	auto packet = tds::TdsProtocol::BuildPreloginWithFedAuth(true, true);
+	auto packet = tds::TdsProtocol::BuildPrelogin(tds::EncryptionOption::ENCRYPT_ON, FedAuthRequest());
 	const auto &payload = packet.GetPayload();
 
 	const uint8_t FEDAUTHREQUIRED_OPTION = 0x06;
