@@ -46,6 +46,9 @@
 
 namespace duckdb {
 namespace mssql {
+
+struct VectorDistanceSql;
+
 namespace node_writer {
 
 //! A SQL Server type whose values `=`, `<` … compare as DuckDB compares the
@@ -113,6 +116,9 @@ struct Operand {
 	//! `t - 5`, error 8115). A decimal or a double DuckDB computes as the
 	//! server does.
 	bool moves_constant = false;
+	//! Spec 094 P1b: a vector distance (WriteVectorDistance), `sql` its value -- NULL outside the guard -- and this its
+	//! parts, for an ORDER BY key; `approximate` is set too (DQ-1).
+	std::shared_ptr<const VectorDistanceSql> distance;
 };
 
 struct OutputColumn {
@@ -432,6 +438,47 @@ private:
 	bool WriteSelectList(const SelectNode &node);
 	//! One select-list item appended to `list`: a *, a column, an integer constant or a computed value.
 	bool WriteSelectItem(const ParsedExpression &item, std::string &list);
+	//! Spec 094 P1b (mssql_node_writer_vectors.cpp). Whether `expr` is a call of a DuckDB vector distance (a name
+	//! check: whether it can be pushed is WriteVectorDistance's).
+	static bool IsVectorDistance(const ParsedExpression &expr);
+	//! A distance of a float32 vector(n) column and a constant FLOAT[n] (or of two such columns): its value, NULL
+	//! outside the guard, which keeps the server's arithmetic where it is DuckDB's (D2). Only where nothing on the
+	//! server computes with it: a result column or an ORDER BY key of the statement's own node (DQ-1).
+	bool WriteVectorDistance(const FunctionExpression &fn, Operand &out);
+	//! One argument: a vector column of this node's FROM (its flat index in `column`), or a constant FLOAT[n] as a
+	//! vector(n) parameter (`column` INVALID, its facts in `facts`).
+	struct DistanceArgument {
+		std::string sql;
+		idx_t column = DConstants::INVALID_INDEX;
+		double max_abs = 0;
+		double norm2 = 0;
+	};
+	bool WriteDistanceArgument(const ParsedExpression &arg, idx_t &dimensions, DistanceArgument &out);
+	//! The FLOAT[n] value of a constant argument, in the form the rewriter leaves it (`CAST(array_value(CAST(0.5 AS
+	//! FLOAT), ...) AS FLOAT[n])`), each element cast to FLOAT as DuckDB casts it; false for any other form.
+	bool VectorConstantOf(const ParsedExpression &arg, idx_t &dimensions, Value &out);
+	//! A distance as a result column, and the hidden copies of its vectors for the rows outside the guard
+	//! (WrittenQuery::restored).
+	bool WriteDistanceItem(const FunctionExpression &fn, std::string &list);
+	//! The hidden columns' select-list items (`CASE WHEN NOT (<guard>) THEN <vector> END AS [name]`), appended after
+	//! the result columns, with their types and names.
+	struct HiddenVector {
+		std::string sql;
+		std::string name;
+		LogicalType type;
+		//! The vector's read alone (`<read> AS [name]`), and the distance result column it restores: the kNN form
+		//! below computes the CASE over the k rows only.
+		std::string read_sql;
+		std::string distance_output;
+	};
+	std::vector<HiddenVector> hidden_vectors_;
+	//! The distance result column the node's one ORDER BY key is (WriteOrderTerm), else empty.
+	std::string ordered_by_distance_;
+	//! A kNN -- TOP (k), its one ORDER BY key a distance result column -- whose hidden vectors are computed over the k
+	//! rows the server chose, not over every row (X8: the guard in their CASE was a third of its CPU):
+	//! `SELECT [x].…, CASE WHEN [x].[d] IS NULL THEN [x].[h] END FROM (SELECT TOP (k) …, <read> AS [h] …) AS [x]
+	//! ORDER BY <its classes over [x]>`. False (the statement untouched) for any other shape.
+	bool WriteKnnOverTop(const SelectModifiers &modifiers);
 	bool WriteStarItem(const StarExpression &star, std::string &list);
 	bool WriteConstantItem(const ParsedExpression &item, std::string &list);
 	bool WriteComputedItem(const ParsedExpression &item, const std::string &alias, std::string &list);

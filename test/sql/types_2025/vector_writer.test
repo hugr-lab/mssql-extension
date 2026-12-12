@@ -1,0 +1,515 @@
+# name: test/sql/types_2025/vector_writer.test
+# description: Spec 094 P1b (D2, DQ-1, DQ-2) -- a vector distance in a statement pushed whole (the remote-pushdown writer): as a result column, CASE WHEN <guard> THEN CAST(VECTOR_DISTANCE(...) AS real) END, its rows outside the guard computed by DuckDB over a hidden copy of the vector; as an ORDER BY key, TOP (k) in the server's order, the rows outside the guard after every value; within D2's bounds of DuckDB's answer (catalog vw_off: remote_pushdown false); what is not pushed
+# group: [types_2025]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN           - Connection string to the test database
+#   MSSQL_TEST_SQLSERVER_2025  - set when the server is SQL Server 2025 (the 2025 CI job)
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_SQLSERVER_2025
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vw (TYPE mssql);
+
+# DuckDB's own answers: the same tables read by the scan path (remote_pushdown is fixed at ATTACH), every distance
+# computed here.
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vw_off (TYPE mssql, remote_pushdown false);
+
+statement ok
+SELECT mssql_exec('vw', 'DROP TABLE IF EXISTS dbo.vw_t; CREATE TABLE dbo.vw_t (id int NOT NULL PRIMARY KEY, v vector(4) NULL, w vector(4) NULL, h vector(4, float16) NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('vw');
+
+statement ok
+SELECT mssql_invalidate_cache('vw_off');
+
+# 200 ordinary rows, then X1c's: a zero vector, 1e-30 / 1e30 / 3e38 scales, a duplicate of q, its opposite, NULL;
+# and a NULL v beside a w outside the guard (208: one hidden copy NULL, the other not).
+statement ok
+CREATE TEMP TABLE vw_src AS
+SELECT i AS id, [sin(i), cos(i * 0.7), (i % 7) - 3, i * 0.01]::FLOAT[4] AS v,
+  [cos(i), sin(i * 0.3), (i % 5) - 2, 1 - i * 0.005]::FLOAT[4] AS w FROM range(1, 201) t(i)
+UNION ALL SELECT * FROM (VALUES
+  (201, [0, 0, 0, 0]::FLOAT[4], [0.5, 0.5, 0.5, 0.5]::FLOAT[4]),
+  (202, [1e-30, -2e-30, 3e-30, 1e-30]::FLOAT[4], [1, 1, 1, 1]::FLOAT[4]),
+  (203, [1e30, -2e30, 3e30, 1e30]::FLOAT[4], [1, -1, 1, -1]::FLOAT[4]),
+  (204, [3e38, 3e38, -3e38, 3e38]::FLOAT[4], [3e38, 3e38, -3e38, 3e38]::FLOAT[4]),
+  (205, [0.5, -0.25, 1, 2]::FLOAT[4], [0.5, -0.25, 1, 2]::FLOAT[4]),
+  (206, [-0.5, 0.25, -1, -2]::FLOAT[4], [0, 0, 0, 0]::FLOAT[4]),
+  (207, NULL, NULL),
+  (208, NULL, [1e30, 1, -1, 1]::FLOAT[4])) t(id, v, w);
+
+statement ok
+INSERT INTO vw.dbo.vw_t SELECT id, v, w, CASE WHEN id IN (203, 204) THEN NULL ELSE v END FROM vw_src;
+
+# What reaches the server: the cached plans of statements over vw_t, freed before each check.
+statement ok
+CREATE OR REPLACE MACRO vw_free() AS (SELECT mssql_exec('vw', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vw[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO vw_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vw', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vw[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''') WHERE t LIKE pattern);
+
+# --- a result column and an ORDER BY key, every metric: the same rows as DuckDB's, each value within D2's bounds of
+# DuckDB's (n = 4: a few float32 ulps), the rows outside the guard and NULL exactly DuckDB's.
+foreach fn array_cosine_distance array_distance array_negative_inner_product array_inner_product array_dot_product array_negative_dot_product
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_on AS SELECT id, ${fn}(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d LIMIT 1000;
+
+query I
+SELECT vw_sent('%TOP (1000)%CAST(%VECTOR_DISTANCE(%[__mssql_vector_1]%');
+----
+1
+
+# A kNN's hidden vector is computed over its k rows only (X8): the TOP (k) inside, the CASE and the order outside.
+query I
+SELECT vw_sent('%CASE WHEN [__mssql_knn].[d] IS NULL THEN [__mssql_knn].[__mssql_vector_1] END%FROM (SELECT TOP (1000)%[v] AS [__mssql_vector_1] FROM%AS [__mssql_knn] ORDER BY CASE WHEN [__mssql_knn].[__mssql_vector_1] IS NULL%');
+----
+1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, ${fn}(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t;
+
+# The rows, all of them; the values inside the guard close (a relative 1e-5 against D2's 1e-6 at n = 4); the ones
+# DuckDB computed the same (outside the guard: 201-204 for cosine, 203 and 204 for euclidean / dot; NULL: 207, 208).
+# 201 and 202 are inside the guard for euclidean / dot, where their arithmetic is exact on both sides.
+query IIII
+SELECT count(*), count(*) FILTER (WHERE o.id IS NULL),
+  count(*) FILTER (WHERE NOT (o.d IS NOT DISTINCT FROM k.d OR abs(o.d - k.d) <= 1e-5 * (1 + abs(k.d)))),
+  count(*) FILTER (WHERE k.id IN (201, 202, 203, 204, 207, 208) AND NOT (o.d IS NOT DISTINCT FROM k.d))
+FROM vw_duck k LEFT JOIN vw_on o USING (id);
+----
+208	0	0	0
+
+# FLOAT, as DuckDB types it.
+query I
+SELECT DISTINCT typeof(d) FROM vw_on;
+----
+FLOAT
+
+endloop
+
+# --- the server's order (DQ-2): the values ascending, then the rows outside the guard, then NULL (DuckDB's default
+# NULLS LAST); the k nearest are DuckDB's k nearest where DuckDB's distances leave a gap at k.
+# The statement is the CTAS's own query, pushed whole with no LIMIT (ORDER BY alone gains); the table keeps its rows'
+# order (rowid).
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_order AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d;
+
+query I
+SELECT vw_sent('%CAST(VECTOR_DISTANCE(''cosine''%ORDER BY CASE WHEN [v] IS NULL THEN 2%');
+----
+1
+
+# The result column's distance is ordered by its name: the server computes it once (X8).
+query I
+SELECT vw_sent('%ORDER BY CASE WHEN [v] IS NULL THEN 2%END ASC, [d] ASC');
+----
+1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_order AS SELECT rowid + 1 AS pos, id, d FROM vw_order;
+
+# The rows outside the guard tie on both keys, and so do the NULL ones: each a set.
+query II
+SELECT list(id ORDER BY id) FILTER (WHERE pos BETWEEN 203 AND 206), list(id ORDER BY id) FILTER (WHERE pos > 206) FROM vw_order;
+----
+[201, 202, 203, 204]	[207, 208]
+
+query I
+SELECT bool_and(a.d <= b.d) FROM vw_order a JOIN vw_order b ON b.pos = a.pos + 1 WHERE b.pos <= 202;
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t WHERE id NOT IN (201, 202, 203, 204, 207, 208);
+
+# DuckDB's 10th and 11th distances are far apart: the 10 nearest cannot differ.
+query I
+SELECT (SELECT d FROM vw_duck ORDER BY d LIMIT 1 OFFSET 10) - (SELECT d FROM vw_duck ORDER BY d LIMIT 1 OFFSET 9) > 1e-4;
+----
+true
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM (SELECT id FROM vw_order WHERE pos <= 10)) = (SELECT list(id ORDER BY id) FROM (SELECT id FROM vw_duck ORDER BY d LIMIT 10));
+----
+true
+
+# Descending: the values descending, then the rows outside the guard, NULL last; NULLS FIRST puts it first.
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_desc AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d DESC;
+
+query III
+SELECT list(id ORDER BY id) FILTER (WHERE rowid BETWEEN 202 AND 205), list(id ORDER BY id) FILTER (WHERE rowid > 205),
+  bool_and(id NOT IN (201, 202, 203, 204, 207, 208)) FILTER (WHERE rowid < 202) FROM vw_desc;
+----
+[201, 202, 203, 204]	[207, 208]	true
+
+# The same through a kNN's form (a distance result column, a LIMIT): descending, and NULLS FIRST.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_desc AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d DESC LIMIT 1000;
+
+query I
+SELECT vw_sent('%AS [__mssql_knn] ORDER BY%[__mssql_knn].[d] DESC');
+----
+1
+
+query IIII
+SELECT list(a.id ORDER BY a.id) FILTER (WHERE a.rowid BETWEEN 202 AND 205), list(a.id ORDER BY a.id) FILTER (WHERE a.rowid > 205),
+  bool_and(a.id NOT IN (201, 202, 203, 204, 207, 208)) FILTER (WHERE a.rowid < 202),
+  bool_and(a.d >= b.d) FILTER (WHERE a.rowid < 201)
+FROM vw_desc a LEFT JOIN vw_desc b ON b.rowid = a.rowid + 1;
+----
+[201, 202, 203, 204]	[207, 208]	true	true
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_nf AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d NULLS FIRST LIMIT 1000;
+
+query I
+SELECT vw_sent('%AS [__mssql_knn] ORDER BY CASE WHEN [__mssql_knn].[__mssql_vector_1] IS NULL THEN 0%');
+----
+1
+
+query III
+SELECT list(a.id ORDER BY a.id) FILTER (WHERE a.rowid < 2), list(a.id ORDER BY a.id) FILTER (WHERE a.rowid > 203),
+  bool_and(a.d <= b.d) FILTER (WHERE a.rowid BETWEEN 2 AND 202) FROM vw_nf a LEFT JOIN vw_nf b ON b.rowid = a.rowid + 1;
+----
+[207, 208]	[201, 202, 203, 204]	true
+
+# A cut inside the rows: the inner TOP (k) and the outer order agree there. NULLS FIRST LIMIT 3: the two NULL rows,
+# then q's duplicate; DESC LIMIT 5: DuckDB's five largest, where its distances leave a gap there, in descending order.
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_k AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d NULLS FIRST LIMIT 3;
+
+query II
+SELECT list(id ORDER BY id) FILTER (WHERE rowid < 2), list(id) FILTER (WHERE rowid = 2) FROM vw_k;
+----
+[207, 208]	[205]
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_k AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d DESC LIMIT 5;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t WHERE id NOT IN (201, 202, 203, 204, 207, 208);
+
+query I
+SELECT (SELECT d FROM vw_duck ORDER BY d DESC LIMIT 1 OFFSET 4) - (SELECT d FROM vw_duck ORDER BY d DESC LIMIT 1 OFFSET 5) > 1e-4;
+----
+true
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM vw_k) = (SELECT list(id ORDER BY id) FROM (SELECT id FROM vw_duck ORDER BY d DESC LIMIT 5)),
+  (SELECT bool_and(a.d >= b.d) FROM vw_k a JOIN vw_k b ON b.rowid = a.rowid + 1);
+----
+true	true
+
+# Under a join and beside a subquery, where every column is qualified ([r1].[v]): the kNN form and the plain one.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_on AS SELECT t.id, array_cosine_distance(t.v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t t JOIN vw.dbo.vw_t u ON t.id = u.id ORDER BY d LIMIT 1000;
+
+query I
+SELECT vw_sent('%[r1].[v] AS [__mssql_vector_1]%AS [__mssql_knn]%');
+----
+1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_off.dbo.vw_t;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE NOT (o.d IS NOT DISTINCT FROM k.d OR abs(o.d - k.d) <= 1e-5 * (1 + abs(k.d))))
+FROM vw_duck k JOIN vw_on o USING (id);
+----
+208	0
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_on AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t WHERE id IN (SELECT id FROM vw.dbo.vw_t WHERE id > 0);
+
+query I
+SELECT vw_sent('%THEN [r1].[v] END AS [__mssql_vector_1]%');
+----
+1
+
+query II
+SELECT count(*), count(*) FILTER (WHERE NOT (o.d IS NOT DISTINCT FROM k.d OR abs(o.d - k.d) <= 1e-5 * (1 + abs(k.d))))
+FROM vw_duck k JOIN vw_on o USING (id);
+----
+208	0
+
+query I rowsort
+SELECT id FROM vw.dbo.vw_t ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) NULLS FIRST LIMIT 2;
+----
+207
+208
+
+# A kNN not in the result: the nearest by euclidean distance is q's duplicate, then its DuckDB neighbours.
+statement ok
+SELECT vw_free();
+
+query I
+SELECT id FROM vw.dbo.vw_t ORDER BY array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 1;
+----
+205
+
+query I
+SELECT vw_sent('%TOP (1)%ORDER BY CASE WHEN [v] IS NULL THEN 2%VECTOR_DISTANCE(''euclidean''%');
+----
+1
+
+# --- two columns of the table: a row with either vector outside the guard (206's w is zero) DuckDB's, a row with one
+# NULL (208) NULL.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_on AS SELECT id, array_cosine_distance(v, w) AS d FROM vw.dbo.vw_t ORDER BY d LIMIT 1000;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(''cosine'', [v], [w])%[__mssql_vector_2]%');
+----
+1
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_duck AS SELECT id, array_cosine_distance(v, w) AS d FROM vw_off.dbo.vw_t;
+
+query III
+SELECT count(*), count(*) FILTER (WHERE NOT (o.d IS NOT DISTINCT FROM k.d OR abs(o.d - k.d) <= 1e-5 * (1 + abs(k.d)))),
+  count(*) FILTER (WHERE k.id IN (201, 202, 203, 204, 206, 207, 208) AND NOT (o.d IS NOT DISTINCT FROM k.d))
+FROM vw_duck k JOIN vw_on o USING (id);
+----
+208	0	0
+
+# --- a result column alone goes too (a float a row, where the scan would read the vector).
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t;
+
+query I
+SELECT count(*) FROM vw_got;
+----
+208
+
+query I
+SELECT vw_sent('%CAST(VECTOR_DISTANCE(''cosine''%');
+----
+1
+
+# --- a subquery ordered by a distance only (a kNN feeding IN): a statement of its own, its k rows the server's (DQ-2).
+statement ok
+SELECT vw_free();
+
+query I
+SELECT count(*) FROM vw.dbo.vw_t WHERE id IN (SELECT id FROM vw.dbo.vw_t ORDER BY array_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) LIMIT 5) AND id > 0;
+----
+5
+
+query I
+SELECT vw_sent('%TOP (5)%VECTOR_DISTANCE(''euclidean''%');
+----
+1
+
+# A -0.0 element, which the rewriter writes as a string (CAST('-0.0' AS FLOAT)), goes as any other.
+statement ok
+SELECT vw_free();
+
+query I
+SELECT id FROM vw.dbo.vw_t ORDER BY array_distance(v, [-0.0, 0.5, 1, 2]::FLOAT[4]) LIMIT 1;
+----
+<REGEX>:\d+
+
+query I
+SELECT vw_sent('%TOP (1)%VECTOR_DISTANCE(''euclidean''%');
+----
+1
+
+# --- what is not pushed: each answers as DuckDB does, and the writer's form never reaches the server.
+# An expression over the distance (a similarity).
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, 1 - array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY id LIMIT 300;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# DISTINCT over it: it would choose rows by the server's last bits.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT DISTINCT array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d LIMIT 300;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# A window ordered by it.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, row_number() OVER (ORDER BY array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]), id) AS d FROM vw.dbo.vw_t ORDER BY id LIMIT 300;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# A float16 column (X1d).
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, array_cosine_distance(h, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY id LIMIT 300;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# A DOUBLE[n] constant: the column cast to DOUBLE[n] is not float32's value (D2).
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::DOUBLE[4]) AS d FROM vw.dbo.vw_t ORDER BY id LIMIT 300;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# In a derived table: the node around it computes with it.
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, d FROM (SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d LIMIT 300) s WHERE id > 0 ORDER BY id;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# Beside the vector itself, which a pushed statement does not return (spec 093 D4).
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, v, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY id LIMIT 300;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# A condition: the scan path's superset (vector_pushdown.test), not the writer's value.
+statement ok
+SELECT vw_free();
+
+query I
+SELECT count(*) FROM vw.dbo.vw_t WHERE array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) < 0.5 AND id > 0;
+----
+<REGEX>:\d+
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(% AS real)%');
+----
+0
+
+# A prepared kNN: the writer has no form for $1; the scan path reads it with the value bound.
+statement ok
+SELECT vw_free();
+
+statement ok
+PREPARE vw_knn AS SELECT id FROM vw.dbo.vw_t ORDER BY array_cosine_distance(v, $1::FLOAT[4]) LIMIT 1;
+
+query I
+EXECUTE vw_knn([0.5, -0.25, 1, 2]);
+----
+205
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(%');
+----
+0
+
+# mssql_vector_pushdown off, read per statement: DuckDB computes every distance.
+statement ok
+SET mssql_vector_pushdown = false;
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw.dbo.vw_t ORDER BY d LIMIT 3;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(%');
+----
+0
+
+statement ok
+RESET mssql_vector_pushdown;
+
+# A catalog that reads a vector as text (no VECTORSUPPORT): no distance goes (review of #770).
+statement ok
+SET mssql_vector_support = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS vw_text (TYPE mssql);
+
+statement ok
+RESET mssql_vector_support;
+
+statement ok
+SELECT vw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE vw_got AS SELECT id, array_cosine_distance(v, [0.5, -0.25, 1, 2]::FLOAT[4]) AS d FROM vw_text.dbo.vw_t ORDER BY d LIMIT 3;
+
+query I
+SELECT vw_sent('%VECTOR_DISTANCE(%');
+----
+0
+
+statement ok
+DETACH vw_text;
+
+statement ok
+SELECT mssql_exec('vw', 'DROP TABLE dbo.vw_t');
+
+statement ok
+DETACH vw_off;
+
+statement ok
+DETACH vw;
