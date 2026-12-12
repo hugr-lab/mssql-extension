@@ -135,6 +135,8 @@ void AppendUtf16LE(std::vector<uint8_t> &buf, const std::string &s) {
 // file always wrote it; nothing checks an acknowledged 7.x version.
 constexpr uint32_t ACK_TDS_7_4 = 0x74000004;
 constexpr uint32_t ACK_TDS_8_0 = 0x00000008;
+// TDS 7.4 as a server sends it, big-endian like 8.0's (74 00 00 04), which the client reads as 0x74000004.
+constexpr uint32_t ACK_TDS_7_4_BIG_ENDIAN = 0x04000074;
 
 void AppendLoginAck(std::vector<uint8_t> &buf, uint32_t version = ACK_TDS_7_4) {
 	std::vector<uint8_t> body;
@@ -1250,6 +1252,44 @@ void TestStrictVerifiesWhateverTheOptionsSay() {
 	std::cout << "  [ok] a strict session verifies the certificate even when its options say not to (review of #728)"
 			  << std::endl;
 }
+// A strict login the server acknowledges as TDS 7.4: the session was made TLS-first, so the login stands,
+// and the connection keeps a warning for the first holder with a log (spec 098, open question 9: it was a
+// refusal, which would break strict on a server that answers so, for no security gained).
+void TestStrictLoginAcknowledgedAsTds74IsAWarning() {
+	const StrictIdentity identity("IP:127.0.0.1");
+	const std::string trust = WriteTrustFile({&identity});
+
+	FakeTdsServer server([](int) { return LoginAckStream(ACK_TDS_7_4_BIG_ENDIAN); }, &identity);
+	TdsConnection conn;
+	CHECK(conn.Connect("127.0.0.1", server.GetPort(), 5));
+	conn.SetSecurity(StrictSecurity());
+	const bool authenticated = conn.Authenticate("sa", "pw", "TestDB");
+	if (!authenticated) {
+		std::cerr << "  strict login acknowledged as 7.4 failed: " << conn.GetLastError() << std::endl;
+	}
+	CHECK(authenticated);
+	CHECK(conn.GetState() == ConnectionState::Idle);
+	CHECK(server.TlsHandshakes() == 1);
+	const std::string warning = conn.TakeLoginWarning();
+	CHECK(warning.find("acknowledged TDS version 0x74000004") != std::string::npos);
+	CHECK(warning.find("TDS 8.0") != std::string::npos);
+	CHECK(conn.TakeLoginWarning().empty());	 // told once
+	conn.Close();
+	server.Stop();
+
+	// The expected acknowledgement leaves no warning.
+	FakeTdsServer expected([](int) { return LoginAckStream(ACK_TDS_8_0); }, &identity);
+	TdsConnection quiet;
+	CHECK(quiet.Connect("127.0.0.1", expected.GetPort(), 5));
+	quiet.SetSecurity(StrictSecurity());
+	CHECK(quiet.Authenticate("sa", "pw", "TestDB"));
+	CHECK(quiet.TakeLoginWarning().empty());
+	quiet.Close();
+	expected.Stop();
+	::remove(trust.c_str());
+	std::cout << "  [ok] a strict login acknowledged as TDS 7.4 stands, with a warning told once (spec 098, question 9)"
+			  << std::endl;
+}
 #endif	// ROUTING_TEST_STRICT
 
 int main() {
@@ -1276,6 +1316,7 @@ int main() {
 	TestStrictHopRefusesCertificateOfAnotherName();
 	TestStrictHopDoesNotFallBackToTds7();
 	TestStrictVerifiesWhateverTheOptionsSay();
+	TestStrictLoginAcknowledgedAsTds74IsAWarning();
 #endif
 
 	std::cout << "All " << g_checks << " checks passed." << std::endl;
