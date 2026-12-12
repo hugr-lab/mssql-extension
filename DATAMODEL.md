@@ -1677,7 +1677,7 @@ flowchart BT
   one stale with records on both sides of the copy; an IAM page's changes made whole first (extents freed and set
   again by a rollback, judged last). It holds each page's copy state while it judges (a share of the pages a pass
   when past a sixteenth of `memory_limit`, the pass's states let go before the next), a rolled-back transaction's
-  pages, the IAM pages' changes and the answers, reserved as they grow (`OpenedBackup::ShowingHold`). The listings give NULL when the tail cannot be read (`TailOrWarn`); the
+  pages, the IAM pages' changes and the answers, reserved as they grow (`OpenedBackup::ShowingHold`). The listings give NULL when the tail cannot be read (`TailOrWarn`) -- a file that changed under the statement is an error, never a status unknown or a page read as Pending; the
   scan, the change listing and `mssql_backup_catalog` act by `fuzzy :=` (`CheckStatementFuzzy`: a
   table -- user or system, all in the model -- by its base units; the change listing each state against
   its own tail). `mssql_backup_transaction_records` walks the tail again through a cursor -- the summary read

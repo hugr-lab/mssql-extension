@@ -474,6 +474,8 @@ std::vector<Value> ViewRow(const PageStore &store, const CatalogModel &model, co
 				}
 				definition = Value(std::move(text));
 			}
+		} catch (FileChangedError &) {
+			throw;	// not a reason of the view's: the file changed under the listing
 		} catch (FormatError &e) {
 			add(e.what());
 		}
@@ -856,7 +858,7 @@ const FuzzySummary *Fuzzy(ClientContext &context, const CatalogListBindData &dat
 	return state.fuzzy;
 }
 
-void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	const auto &data = input.bind_data->Cast<CatalogListBindData>();
 	auto &state = input.global_state->Cast<CatalogListState>();
 	BindFiles bound(state.catalog->Binding());	// a view's off-row definition is read here
@@ -900,8 +902,8 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 		if (tail && !prefetched) {
 			// The chunk's tables' units worked out together, their tail records read once (review of #748: one
 			// table's at a time, a block holding twenty tables' records was read twenty times). A second read that
-			// fails -- a remote file changed or cut short since the tail's -- is the tail's failure: said, the
-			// status NULL (it ended the listing).
+			// fails on what it reads is the tail's failure: said, the status NULL (it ended the listing). A file that
+			// changed under the listing is an error (review of #755).
 			prefetched = true;
 			std::vector<uint64_t> units;
 			for (size_t i = state.next; i < total && i < state.next + STANDARD_VECTOR_SIZE; i++) {
@@ -911,6 +913,9 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 			try {
 				state.catalog->opened.backup->Fuzziness().Prefetch(*tail, units, *state.catalog->pages->store, records,
 																   page_budget, hold);
+			} catch (FileChangedError &e) {
+				// The listing's rows are not given from a file that changed under it (review of #755).
+				throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
 			} catch (FormatError &e) {
 				DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s",
 								   FunctionName(data.listing), e.what());
@@ -932,6 +937,18 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 		count++;
 	}
 	output.SetChildCardinality(count);
+}
+
+void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	try {
+		ExecuteListing(context, input, output);
+	} catch (FormatError &e) {
+		// A read that fails while the rows are made -- a view's definition from a file that changed under the listing,
+		// a table's recovery status -- named with the function, as Init's are; it left as DuckDB's "Invalid Error"
+		// with no name (review of #755's fix).
+		throw InvalidInputException("%s: %s", FunctionName(input.bind_data->Cast<CatalogListBindData>().listing),
+									e.what());
+	}
 }
 
 template <Listing L>

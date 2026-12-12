@@ -285,8 +285,11 @@ log backups (R§8 phase 4 stays out).
       (`FuzzySummary::Unit::row_changes`; the sketch's hash can be inverted -- crafted page ids estimated 1e14 pages,
       about 4e8 passes at the 16 MB floor); a listing works out a chunk's tables' units in one `ShowingOf`
       (`FuzzinessMemo::Prefetch`: one table's at a time read a block holding twenty tables' records twenty times); the
-      status's second read failing -- a remote file changed or cut short since the tail's -- is the tail's failure,
-      WARNING and NULL in a listing, refused or said in a scan, not an error with no function's name; an allocation
+      status's second read failing is the tail's failure, WARNING and NULL in a listing, refused or said in a scan, not
+      an error with no function's name -- but a file that changed under the statement (`FileChangedError`) is an
+      error named with the function whatever the mode, as everywhere in the reader, in the status's page copies
+      (`CopyOf`: read as Pending, it was kept for the entry's life) and the partitioning tables' read too (review of
+      #755); an allocation
       alone names no unit (`set_iam_pages`: its records were read for a status that learns nothing); the summary's
       bytes kept as they grow. `after_checkpoint` (`mssql_backup_info`'s counts): extents set after CheckpointLSN by a
       transaction that changed any row count as its change after it, where the pairs asked for a row change on the
