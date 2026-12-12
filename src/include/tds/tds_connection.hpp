@@ -488,8 +488,8 @@ private:
 	bool ApplyEncryptionDecision(const EncryptionDecision &decision, const PreloginRequest &request);
 	bool ReceivePreloginResponse(std::vector<uint8_t> &response);
 	// Spec 098: under Encrypt=Strict the LOGINACK is expected to acknowledge TDS 8.0. Another version is
-	// kept as the login's warning (TakeLoginWarning) and the login stands; this returns true.
-	bool AcceptAcknowledgedVersion(uint32_t acknowledged);
+	// kept as the login's warning (TakeLoginWarning) and the login stands.
+	void NoteAcknowledgedVersion(uint32_t acknowledged);
 	LoginAttemptOutcome DoLogin7(const std::string &username, const std::string &password, const std::string &database,
 								 const std::string &app_name);
 
