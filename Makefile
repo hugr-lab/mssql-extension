@@ -133,6 +133,14 @@ MSSQL_TEST_DB ?= master
 MSSQL_TEST_DSN = Server=$(MSSQL_TEST_HOST),$(MSSQL_TEST_PORT);Database=$(MSSQL_TEST_DB);User Id=$(MSSQL_TEST_USER);Password=$(MSSQL_TEST_PASS);TrustServerCertificate=yes
 MSSQL_TEST_URI = mssql://$(MSSQL_TEST_USER):$(MSSQL_TEST_PASS)@$(MSSQL_TEST_HOST):$(MSSQL_TEST_PORT)/$(MSSQL_TEST_DB)?trustservercertificate=true
 MSSQL_TEST_DSN_TLS = mssql://$(MSSQL_TEST_USER):$(MSSQL_TEST_PASS)@$(MSSQL_TEST_HOST):$(MSSQL_TEST_PORT)/$(MSSQL_TEST_DB)?encrypt=true&trustservercertificate=true
+# Spec 098: the TLS options of a connection a .test file builds ITSELF (from MSSQL_TEST_HOST and its
+# neighbours: another database, another login, a secret), one spelling per form. A file writes
+# `...;{MSSQL_TEST_TLS_ADO}`, `...&{MSSQL_TEST_TLS_URI}` or `{MSSQL_TEST_TLS_SECRET},` where it used to
+# write TrustServerCertificate itself, so the strict lane (scripts/ci/integration_test.sh under
+# MSSQL_TEST_STRICT=1) can make those connections Encrypt=Strict too.
+MSSQL_TEST_TLS_ADO = TrustServerCertificate=yes
+MSSQL_TEST_TLS_URI = trustservercertificate=true
+MSSQL_TEST_TLS_SECRET = trust_server_certificate true
 # TestDB connection strings for catalog tests
 MSSQL_TESTDB_DSN = Server=$(MSSQL_TEST_HOST),$(MSSQL_TEST_PORT);Database=TestDB;User Id=$(MSSQL_TEST_USER);Password=$(MSSQL_TEST_PASS);TrustServerCertificate=yes
 MSSQL_TESTDB_URI = mssql://$(MSSQL_TEST_USER):$(MSSQL_TEST_PASS)@$(MSSQL_TEST_HOST):$(MSSQL_TEST_PORT)/TestDB?trustservercertificate=true
@@ -173,6 +181,9 @@ export MSSQL_TEST_CONNECTION_STRING
 # self-signed certificate (see the header of tls_connection.test), which is the
 # server `make docker-up` starts, so there is nothing left to opt into.
 export MSSQL_TEST_DSN_TLS
+export MSSQL_TEST_TLS_ADO
+export MSSQL_TEST_TLS_URI
+export MSSQL_TEST_TLS_SECRET
 
 # Integration tests - requires SQL Server running.
 # Local Docker lane only: nothing here talks to a cloud database. test/sql/azure

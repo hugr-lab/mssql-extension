@@ -134,6 +134,9 @@ public:
 
 	// Get current pool statistics
 	PoolStatistics GetStats() const;
+	// Spec 098 D5: the TLS parameters of the most recent successful login. False when the pool has not
+	// logged in yet (lazy validation, every attempt failed); `out.encrypted` false under Encrypt=false.
+	bool GetLastLoginTls(TlsSessionInfo &out) const;
 
 	//! Why the last attempt to create a connection failed -- the factory's
 	//! exception text, or a fixed line if it returned nullptr silently. Empty
@@ -178,6 +181,13 @@ private:
 	static constexpr int CREATE_BACKOFF_INITIAL_MS = 250;
 	static constexpr int CREATE_BACKOFF_MAX_MS = 4000;
 	std::string last_create_error_;
+	// Spec 098 D5: what the pool's most recent successful login negotiated, for mssql_pool_stats. ONE SAMPLE,
+	// not a statement about every connection in the pool: one opened earlier keeps what it agreed on then (a
+	// server's TLS setup can change under a long-lived pool, and a name can lead to several backends), and
+	// among logins that complete together (Prewarm's) which one is recorded is not defined. Where every
+	// connection must meet a bar, the bar is TlsKeyExchange, checked in each handshake. Guarded by pool_mutex_.
+	bool has_login_tls_ = false;
+	TlsSessionInfo last_login_tls_;
 	// When last_create_error_ was recorded; exposed as an age by pool stats so
 	// a reader can tell a live failure from one a healthy pool has outlived.
 	std::chrono::steady_clock::time_point last_create_error_at_{};
@@ -222,7 +232,8 @@ private:
 	// The bookkeeping of a creation that succeeded / failed, shared by
 	// AcquireImpl and Prewarm (issue #302's backoff and recorded reason).
 	// pool_mutex_ held. Neither counts creation_failures: the caller does.
-	void RecordCreateSuccessLocked();
+	// `login_tls` is what the connection that just logged in negotiated: it becomes the pool's reported one.
+	void RecordCreateSuccessLocked(const TlsSessionInfo &login_tls);
 	void RecordCreateFailureLocked(const std::string &error);
 	// Runs the factory with pool_mutex_ RELEASED (blocking I/O). On failure
 	// returns nullptr and puts the reason in `error`; the caller records it.

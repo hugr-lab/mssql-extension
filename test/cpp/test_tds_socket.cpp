@@ -22,6 +22,7 @@ int main() {
 #include <openssl/bn.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -37,6 +38,7 @@ int main() {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -44,14 +46,17 @@ int main() {
 #include <thread>
 #include <vector>
 
+#include "tds/tds_encryption.hpp"
 #include "tds/tds_packet.hpp"
 #include "tds/tds_socket.hpp"
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
 #include "tds/tds_tls_handshake_transport.hpp"
 #endif
 
+using duckdb::tds::TDS_8_ALPN;
 using duckdb::tds::TdsPacket;
 using duckdb::tds::TdsSocket;
+using duckdb::tds::TlsFraming;
 using duckdb::tds::TlsOptions;
 
 namespace {
@@ -460,19 +465,22 @@ struct ServerIdentity {
 	EVP_PKEY *key = nullptr;
 	X509 *cert = nullptr;
 
-	ServerIdentity() {
-		key = EVP_EC_gen("P-256");
+	//! `rsa`: an RSA key, for the TLS 1.2 suites an EC certificate cannot serve (RSA key transport, DHE-RSA).
+	//! `not_before` / `not_after`: seconds from now. `issuer`: who signs it (itself when null).
+	explicit ServerIdentity(bool rsa = false, long not_before = -60, long not_after = 3600,
+							const ServerIdentity *issuer = nullptr) {
+		key = rsa ? EVP_RSA_gen(2048) : EVP_EC_gen("P-256");
 		cert = X509_new();
 		X509_set_version(cert, 2);
 		ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
-		X509_gmtime_adj(X509_getm_notBefore(cert), -60);
-		X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
+		X509_gmtime_adj(X509_getm_notBefore(cert), not_before);
+		X509_gmtime_adj(X509_getm_notAfter(cert), not_after);
 		X509_NAME *name = X509_get_subject_name(cert);
 		X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
 								   reinterpret_cast<const unsigned char *>("sql.test.invalid"), -1, -1, 0);
-		X509_set_issuer_name(cert, name);
+		X509_set_issuer_name(cert, issuer ? X509_get_subject_name(issuer->cert) : name);
 		X509_set_pubkey(cert, key);
-		if (!key || !X509_sign(cert, key, EVP_sha256())) {
+		if (!key || !X509_sign(cert, issuer ? issuer->key : key, EVP_sha256())) {
 			std::cerr << "tls: could not make a certificate" << std::endl;
 			std::exit(2);
 		}
@@ -824,6 +832,740 @@ void TestEnableTls(const ServerIdentity &identity) {
 //------------------------------------------------------------------------------
 // What the cases above leave: moves, SendPacket, the framing's bounds, failures after the dial
 //------------------------------------------------------------------------------
+//! Spec 098: the server's side of a strict (TDS 8.0) connection -- TLS on the socket from its first byte,
+//! no TDS packet around the handshake. `alpn` is what it selects: "" for nothing, else that protocol whether
+//! the client offered it or not.
+enum class StrictFault { None, Silent, CloseOnHello };
+
+struct StrictSeen {
+	int first_byte = -1;  // of the connection: 0x16 is a TLS handshake record
+	bool handshake_done = false;
+	std::string server_name;  // the SNI the client sent; empty when it sent none
+	std::string offered;	  // the client's ALPN list, wire form
+	Bytes application;
+};
+
+struct StrictAlpn {
+	std::string select;
+	StrictSeen *seen;
+};
+
+int SelectAlpn(SSL *, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen,
+			   void *arg) {
+	auto &alpn = *static_cast<StrictAlpn *>(arg);
+	alpn.seen->offered.assign(reinterpret_cast<const char *>(in), inlen);
+	if (alpn.select.empty()) {
+		return SSL_TLSEXT_ERR_NOACK;
+	}
+	*out = reinterpret_cast<const unsigned char *>(alpn.select.data());
+	*outlen = static_cast<unsigned char>(alpn.select.size());
+	return SSL_TLSEXT_ERR_OK;
+}
+
+//! What a strict test server allows, for the key exchange policy's cases (spec 098 D6). Zero / null = OpenSSL's.
+struct StrictSetup {
+	int max_version = 0;
+	const char *groups = nullptr;
+	const char *ciphers = nullptr;	// TLS 1.2 cipher list
+	X509 *chain = nullptr;			// sent after the server's own certificate (its issuer)
+};
+
+void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSetup setup,
+					 StrictSeen &seen);
+
+//! Records the SNI of the ClientHello (the callback runs only when the client sent one).
+int NoteServerName(SSL *ssl, int *, void *arg) {
+	const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+	static_cast<StrictSeen *>(arg)->server_name = name ? name : "";
+	return SSL_TLSEXT_ERR_OK;
+}
+
+void ServeStrict(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSeen &seen) {
+	ServeStrictWith(fd, identity, fault, std::move(select), StrictSetup(), seen);
+}
+
+void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSetup setup,
+					 StrictSeen &seen) {
+	uint8_t first = 0;
+	if (::recv(fd, &first, 1, MSG_PEEK) == 1) {
+		seen.first_byte = first;
+	}
+	if (fault == StrictFault::Silent) {
+		// What SQL Server 2017 / 2019 do with a hello they take for a TDS header: wait for the rest.
+		std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+		::close(fd);
+		return;
+	}
+	if (fault == StrictFault::CloseOnHello) {
+		// What SQL Server 2022+ does with no certificate configured for strict (errorlog 17821).
+		::close(fd);
+		return;
+	}
+	SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+	SSL_CTX_use_certificate(ctx, identity.cert);
+	SSL_CTX_use_PrivateKey(ctx, identity.key);
+	SSL_CTX_set_num_tickets(ctx, 0);
+	if (setup.chain) {
+		SSL_CTX_add1_chain_cert(ctx, setup.chain);
+	}
+	if (setup.max_version) {
+		SSL_CTX_set_max_proto_version(ctx, setup.max_version);
+	}
+	if (setup.groups) {
+		SSL_CTX_set1_groups_list(ctx, setup.groups);
+	}
+	if (setup.ciphers) {
+		SSL_CTX_set_cipher_list(ctx, setup.ciphers);
+		SSL_CTX_set_dh_auto(ctx, 1);  // finite-field DHE needs parameters
+	}
+	StrictAlpn alpn{std::move(select), &seen};
+	SSL_CTX_set_alpn_select_cb(ctx, SelectAlpn, &alpn);
+	SSL_CTX_set_tlsext_servername_callback(ctx, NoteServerName);
+	SSL_CTX_set_tlsext_servername_arg(ctx, &seen);
+	SSL *ssl = SSL_new(ctx);
+	SSL_set_fd(ssl, fd);
+	seen.handshake_done = SSL_accept(ssl) == 1;
+	uint8_t buffer[4096];
+	while (seen.handshake_done) {
+		const int n = SSL_read(ssl, buffer, sizeof(buffer));
+		if (n <= 0) {
+			break;
+		}
+		seen.application.insert(seen.application.end(), buffer, buffer + n);
+		for (int i = 0; i < n; i++) {
+			buffer[i]++;
+		}
+		if (SSL_write(ssl, buffer, n) != n) {
+			break;
+		}
+	}
+	SSL_free(ssl);
+	SSL_CTX_free(ctx);
+	::close(fd);
+}
+
+void TestStrictTls(const ServerIdentity &identity) {
+	std::cout << "EnableTls, TlsFraming::Direct (TDS 8.0)" << std::endl;
+	TlsOptions strict;
+	strict.verify_certificate = false;	// the certificate policy is test_tls_verification's; one case below
+	strict.alpn = TDS_8_ALPN;
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 5;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		Check(enabled && pair.socket.IsTlsEnabled(), "the handshake completes (" + pair.socket.GetLastError() + ")");
+		Check(packet_id == 5, "and uses no TDS packet: the packet id is untouched");
+		Check(pair.socket.GetTlsVersion() == "TLSv1.3", "as TLS 1.3 (" + pair.socket.GetTlsVersion() + ")");
+		Check(pair.socket.GetTlsAlpnSelected() == "tds/8.0", "the server's ALPN selection is reported");
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+		Check(pair.socket.GetTlsKeyExchangeGroup() == "X25519MLKEM768",
+			  "on X25519MLKEM768 (" + pair.socket.GetTlsKeyExchangeGroup() + ")");
+#endif
+		const Bytes out = Pattern(20000, 7);
+		const bool sent = pair.socket.Send(out);
+		Bytes back;
+		uint8_t buffer[8192];
+		while (sent && back.size() < out.size()) {
+			const ssize_t n = pair.socket.Receive(buffer, sizeof(buffer), 5000);
+			if (n <= 0) {
+				break;
+			}
+			back.insert(back.end(), buffer, buffer + n);
+		}
+		Bytes expected = out;
+		for (auto &b : expected) {
+			b++;
+		}
+		pair.socket.Close();
+		server.join();
+		Check(back == expected && seen.application == out, "application bytes go through it both ways");
+		Check(seen.first_byte == 0x16, "the first byte on the wire is a TLS handshake record, not a TDS packet");
+		Check(seen.offered == std::string("\x07tds/8.0", 8), "the client offered ALPN tds/8.0 and nothing else");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		const std::string selected = pair.socket.GetTlsAlpnSelected();
+		pair.socket.Close();
+		server.join();
+		Check(enabled && selected.empty(), "a server that selects no ALPN protocol is accepted, as SQL Server 2025 is");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("http/1.1"),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && !pair.socket.IsTlsEnabled(),
+			  "a server that selects another protocol is refused (" + error + ")");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::Silent, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const auto start = std::chrono::steady_clock::now();
+		const bool enabled = pair.socket.EnableTls(packet_id, 300, "", strict, TlsFraming::Direct);
+		const auto took =
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && took >= 250 && took < 1400, "a server that never answers fails at the deadline");
+		Check(error.find("did not answer a TLS handshake") != std::string::npos &&
+				  error.find("older than SQL Server 2022") != std::string::npos &&
+				  error.find("network path") != std::string::npos,
+			  "and the error names both causes: no TDS 8.0 before 2022, or the path dropping it (" + error + ")");
+	}
+	{
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::CloseOnHello, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", strict, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && error.find("closed the connection before a TLS handshake") != std::string::npos &&
+				  error.find("17821") != std::string::npos &&
+				  error.find("older than SQL Server 2022") != std::string::npos,
+			  "a server that closes on the hello: both causes named (" + error + ")");
+	}
+	{
+		// The certificate is self-signed for another name: verification fails, and the advice must not be
+		// TrustServerCertificate, which Encrypt=Strict refuses.
+		TlsOptions verify = strict;
+		verify.verify_certificate = true;
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "sql.test.invalid", verify, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && error.find("certificate verification failed") != std::string::npos &&
+				  error.find("SSL_CERT_FILE") != std::string::npos &&
+				  error.find("TrustServerCertificate") == std::string::npos,
+			  "an unverifiable certificate: SSL_CERT_FILE advised, never TrustServerCertificate (" + error + ")");
+	}
+	{
+		// The wrapped framing's wording is untouched by the new error codes.
+		Pair pair;
+		ServerSeen seen;
+		std::thread server(ServeTls, pair.peer, std::cref(identity), ServerFault::Silent, size_t(1), TLS1_2_VERSION,
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		TlsOptions trust;
+		trust.verify_certificate = false;
+		const bool enabled = pair.socket.EnableTls(packet_id, 300, "", trust);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(
+			!enabled && error.find("TLS handshake failed: ") == 0 && error.find("Encrypt=Strict") == std::string::npos,
+			"TDS 7.x framing keeps its wording for a silent server (" + error + ")");
+	}
+}
+
+//! Spec 098 D6: TlsKeyExchange. The policy is three plain values on TlsOptions (a minimum of TLS 1.3, the groups
+//! offered, the groups the negotiated one must be among); each case names which of them stops the handshake.
+void TestKeyExchangePolicy() {
+	std::cout << "TlsKeyExchange (TlsOptions::require_tls13 / groups / required_groups)" << std::endl;
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+	const char *const pq_groups = duckdb::tds::PQ_KEY_EXCHANGE_GROUPS;
+	TlsOptions pq;
+	pq.verify_certificate = false;
+	pq.alpn = TDS_8_ALPN;
+	pq.require_tls13 = true;
+	pq.groups = pq_groups;
+	pq.required_groups = pq_groups;
+
+	struct Run {
+		bool enabled;
+		std::string error, group, version;
+		StrictSeen seen;
+	};
+	// The TLS 1.2 suites with no named group need an RSA certificate; every case uses it.
+	const ServerIdentity rsa_identity(true);
+	auto run = [&rsa_identity](const TlsOptions &options, StrictSetup setup) {
+		Run result;
+		Pair pair;
+		std::thread server(ServeStrictWith, pair.peer, std::cref(rsa_identity), StrictFault::None,
+						   std::string("tds/8.0"), setup, std::ref(result.seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		result.enabled = pair.socket.EnableTls(packet_id, 5000, "", options, TlsFraming::Direct);
+		result.error = pair.socket.GetLastError();
+		result.group = pair.socket.GetTlsKeyExchangeGroup();
+		result.version = pair.socket.GetTlsVersion();
+		if (result.enabled) {
+			// What a login would be: it must reach the server only on a connection the policy allowed.
+			const Bytes login = Pattern(64, 3);
+			pair.socket.Send(login);
+			uint8_t buffer[128];
+			pair.socket.Receive(buffer, sizeof(buffer), 2000);
+		}
+		pair.socket.Close();
+		server.join();
+		return result;
+	};
+
+	{
+		const Run r = run(pq, StrictSetup());
+		Check(r.enabled && r.version == "TLSv1.3" && r.group == "X25519MLKEM768",
+			  "pq against a server with ML-KEM: connected on " + r.version + ", " + r.group + " (" + r.error + ")");
+		Check(!r.seen.application.empty(), "and the client's bytes arrive");
+	}
+	{
+		StrictSetup classical;
+		classical.groups = "x25519:secp256r1:secp384r1";
+		const Run r = run(pq, classical);
+		Check(!r.enabled && r.seen.application.empty() && !r.seen.handshake_done,
+			  "pq against a TLS 1.3 server with classical groups only: no handshake, nothing sent after it");
+		Check(r.error.find("TlsKeyExchange=pq") != std::string::npos &&
+				  r.error.find("no post-quantum key exchange") != std::string::npos &&
+				  r.error.find("ML-KEM") != std::string::npos,
+			  "and the error names the option and the server's lack (" + r.error + ")");
+	}
+	// A TLS 1.2 key exchange names no group, so a group list does not bind it (review 2806-1; measured with
+	// OpenSSL 3.5.10's s_client and s_server: a client offering only the ML-KEM groups completed a TLS 1.2
+	// handshake on DHE-RSA). Hence the minimum of TLS 1.3, which is what stops these two servers.
+	StrictSetup dhe;
+	dhe.max_version = TLS1_2_VERSION;
+	dhe.ciphers = "DHE-RSA-AES256-GCM-SHA384";
+	StrictSetup rsa;
+	rsa.max_version = TLS1_2_VERSION;
+	rsa.ciphers = "AES256-GCM-SHA384";
+	for (const auto &old_server : {dhe, rsa}) {
+		const std::string what = std::string("a TLS 1.2 server offering only ") + old_server.ciphers;
+		const Run r = run(pq, old_server);
+		Check(!r.enabled && r.seen.application.empty() && !r.seen.handshake_done,
+			  "pq against " + what + ": refused by the minimum of TLS 1.3 (" + r.error + ")");
+
+		// The hole itself: with only the ML-KEM groups offered and neither the minimum nor the check, the
+		// connection is made, on TLS 1.2 and a key exchange that is not post-quantum at all.
+		TlsOptions groups_only = pq;
+		groups_only.require_tls13 = false;
+		groups_only.required_groups.clear();
+		const Run hole = run(groups_only, old_server);
+		Check(hole.enabled && hole.version == "TLSv1.2" && hole.group.find("MLKEM") == std::string::npos,
+			  "the hole: offering only the ML-KEM groups, " + what + " still connects, on " + hole.version +
+				  " with group '" + hole.group + "' (" + hole.error + ")");
+
+		// The check on the negotiated group, alone, on a handshake that DOES complete without a group the policy
+		// allows: the client offers its defaults, nothing raises the minimum, and only required_groups stands
+		// between the completed TLS 1.2 handshake and the login.
+		TlsOptions check_only;
+		check_only.verify_certificate = false;
+		check_only.alpn = TDS_8_ALPN;
+		check_only.required_groups = pq_groups;
+		const Run checked = run(check_only, old_server);
+		Check(!checked.enabled && checked.seen.application.empty(),
+			  "the check on the negotiated group refuses a completed handshake with " + what +
+				  ", before anything is sent");
+		Check(checked.seen.handshake_done, "(the TLS handshake itself had completed: the check is what refused)");
+		Check(checked.error.find("TlsKeyExchange=pq") != std::string::npos &&
+				  checked.error.find("TLSv1.2") != std::string::npos &&
+				  checked.error.find("key exchange used") != std::string::npos,
+			  "naming what was negotiated (" + checked.error + ")");
+	}
+	{
+		// SQL Server 2025 answers a hello that shares no group with it by closing, with no alert (measured). The
+		// error must then be the policy's, not the one a close means without a policy (an old server, no
+		// certificate), and must say how to tell them apart.
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(rsa_identity), StrictFault::CloseOnHello, std::string(),
+						   std::ref(seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, "", pq, TlsFraming::Direct);
+		const std::string error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		Check(!enabled && error.find("TLS handshake failed under TlsKeyExchange=pq") == 0 &&
+				  error.find("no post-quantum key exchange") != std::string::npos &&
+				  error.find("also fails without TlsKeyExchange") != std::string::npos,
+			  "pq against a server that closes on the hello: the policy's wording, and the way to rule it out (" +
+				  error + ")");
+	}
+	{
+		// The same check under TLS 1.3: a classical group negotiated where the policy wants a post-quantum one.
+		TlsOptions classical_offer;
+		classical_offer.verify_certificate = false;
+		classical_offer.alpn = TDS_8_ALPN;
+		classical_offer.groups = "x25519";
+		classical_offer.required_groups = pq_groups;
+		const Run r = run(classical_offer, StrictSetup());
+		Check(!r.enabled && r.seen.application.empty() && r.error.find("'x25519'") != std::string::npos &&
+				  r.error.find("TLSv1.3") != std::string::npos,
+			  "a TLS 1.3 handshake on x25519 is refused by the check (" + r.error + ")");
+	}
+	{
+		// HelloRetryRequest: the server has a post-quantum group, and not the one the client sent a key share
+		// for (X25519MLKEM768 leads the list). It asks again, the client answers, and the policy holds on the
+		// group agreed in the end (review of #732).
+		StrictSetup other_pq;
+		other_pq.groups = "SecP256r1MLKEM768";
+		const Run r = run(pq, other_pq);
+		Check(r.enabled && r.version == "TLSv1.3" && r.group == "SecP256r1MLKEM768",
+			  "pq against a server with another post-quantum group only: connected after a retry, on " + r.group +
+				  " (" + r.error + ")");
+	}
+	{
+		// A group list as ApplyKeyExchangePolicy builds it: offered AND checked, no minimum raised. The case
+		// of the review of #732: only ML-KEM names, a TLS 1.2 server. Unchecked, the handshake fell to DHE or
+		// to RSA key transport -- weaker than the default the list was to narrow -- and connected.
+		TlsOptions list_of_pq;
+		list_of_pq.verify_certificate = false;
+		list_of_pq.alpn = TDS_8_ALPN;
+		list_of_pq.groups = "X25519MLKEM768";
+		list_of_pq.required_groups = list_of_pq.groups;
+		for (const auto &old_server : {dhe, rsa}) {
+			const Run r = run(list_of_pq, old_server);
+			Check(!r.enabled && r.seen.application.empty() &&
+					  r.error.find("TlsKeyExchange=X25519MLKEM768") != std::string::npos &&
+					  r.error.find("TlsKeyExchange=pq") == std::string::npos,
+				  std::string("a list of one ML-KEM group against a TLS 1.2 server offering only ") +
+					  old_server.ciphers + ": refused, under the list's own name (" + r.error + ")");
+		}
+		// OpenSSL's other names for a NIST curve are the same group: the check does not refuse its own offer.
+		TlsOptions alias;
+		alias.verify_certificate = false;
+		alias.alpn = TDS_8_ALPN;
+		alias.groups = "P-256";
+		alias.required_groups = alias.groups;
+		const Run named = run(alias, StrictSetup());
+		Check(named.enabled && named.group == "secp256r1",
+			  "a list naming P-256 connects on what OpenSSL calls " + named.group + " (" + named.error + ")");
+	}
+	{
+		// A group list offered with no check (the TLS layer's plain data; the policy always adds the check).
+		TlsOptions listed;
+		listed.verify_certificate = false;
+		listed.alpn = TDS_8_ALPN;
+		listed.groups = "secp384r1";
+		const Run r = run(listed, StrictSetup());
+		Check(r.enabled && r.group == "secp384r1", "a group list is offered as given: connected on " + r.group);
+
+		StrictSetup other;
+		other.groups = "x25519";
+		const Run none = run(listed, other);
+		Check(!none.enabled && none.error.find("TlsKeyExchange=secp384r1") != std::string::npos,
+			  "and a server sharing none of them fails under the option's name (" + none.error + ")");
+
+		listed.groups = "not-a-group";
+		Pair pair;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 1000, "", listed, TlsFraming::Direct);
+		Check(!enabled &&
+				  pair.socket.GetLastError().find("were not accepted by this build's OpenSSL") != std::string::npos,
+			  "a name OpenSSL does not know fails in Initialize, before any TLS byte (" + pair.socket.GetLastError() +
+				  ")");
+	}
+#else
+	std::cout << "  (skipped: this OpenSSL has no ML-KEM; the pinned one is 3.5 or later)" << std::endl;
+#endif
+}
+
+//! Spec 098, open question 10: the SNI is HostNameInCertificate when that is set (go-mssqldb's rule), the
+//! caller's name otherwise, and in both cases only a DNS host name (RFC 6066): a name that is none is not
+//! sent, and with no name at all there is no SNI. Shown on the TLS-first framing; the rule is
+//! TlsImpl::WrapSocket's, which both framings go through. The cases are microsoft/mssql-rs's
+//! (sni_names_are_dns_host_names_only) and the pattern, which theirs lets through.
+void TestServerNameIndication(const ServerIdentity &identity) {
+	std::cout << "SNI: HostNameInCertificate when it is set, else the caller's name; DNS host names only" << std::endl;
+	// The certificate is not verified here: what is asserted is the name the server was SENT ("" = none: the
+	// server's callback runs only for a ClientHello that carries one). The socket is dialled as 127.0.0.1.
+	auto sent = [&identity](const std::string &caller_name, const std::string &host_name_in_certificate) {
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(seen));
+		pair.peer = -1;
+		TlsOptions options;
+		options.verify_certificate = false;
+		options.alpn = TDS_8_ALPN;
+		options.expected_host = host_name_in_certificate;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, caller_name, options, TlsFraming::Direct);
+		pair.socket.Close();
+		server.join();
+		return enabled ? seen.server_name : std::string("<no handshake: ") + pair.socket.GetLastError() + ">";
+	};
+	const std::string dialled = "gateway.example.net";	// what the caller passes: the host it connected to
+
+	Check(sent("", "sql.example.com") == "sql.example.com",
+		  "HostNameInCertificate set: it is the SNI (" + sent("", "sql.example.com") + ")");
+	Check(sent(dialled, "sql.example.com") == "sql.example.com",
+		  "and it wins over the caller's name (the host dialled, the routed host, the Azure AD path's)");
+	Check(sent(dialled, "") == dialled, "the caller's name is sent when the option is not set");
+	Check(sent("localhost", "") == "localhost", "localhost is a host name");
+
+	// An address is no server name, wherever it comes from. Until this, an address that was DIALLED went out
+	// as the SNI.
+	Check(sent("", "").empty(), "an address dialled and nothing else: no SNI is sent (" + sent("", "") + ")");
+	for (const char *address : {"10.1.2.3", "::1", "[::1]", "fe80::1%en0"}) {
+		Check(sent(dialled, address) == dialled && sent("", address).empty(),
+			  std::string("an address in HostNameInCertificate is not sent: ") + address + " (" +
+				  sent(dialled, address) + ")");
+		Check(sent(address, "").empty(), std::string("nor as the caller's name: ") + address);
+	}
+
+	// A pattern is a value the option takes for verification and names no server: a gateway that routes by
+	// SNI must go on getting the name dialled (review of #754).
+	Check(sent("myserver.privatelink.example.net", "*.database.windows.net") == "myserver.privatelink.example.net" &&
+			  sent("", "*.database.windows.net").empty(),
+		  "a wildcard in HostNameInCertificate is not sent as the SNI: the caller's name is");
+
+	Check(sent("", "sql.example.com.") == "sql.example.com" && sent("sql.example.com.", "") == "sql.example.com",
+		  "a trailing dot is dropped (" + sent("", "sql.example.com.") + ")");
+	Check(sent(dialled, ".") == dialled && sent(".", "").empty(), "a name of dots alone is none");
+	Check(sent(dialled,
+			   "b\xC3\xBC"
+			   "cher.example") == dialled &&
+			  sent("b\xC3\xBC"
+				   "cher.example",
+				   "")
+				  .empty(),
+		  "a name that is not ASCII is not sent");
+	const std::string with_nul("sql\0.example", 12);
+	Check(sent(dialled, with_nul) == dialled && sent(with_nul, "").empty(),
+		  "a name holding a NUL is not sent, nor its part before the NUL (" + sent(with_nul, "") + ")");
+}
+
+//! Spec 098 D3: ServerCertificate. The server's certificate must be the one in the file, byte for byte, and
+//! that check replaces the chain and the name.
+void TestServerCertificatePin(const ServerIdentity &identity) {
+	std::cout << "ServerCertificate (TlsOptions::pinned_certificate_der)" << std::endl;
+	char directory[] = "/tmp/mssql_pin_XXXXXX";
+	if (!mkdtemp(directory)) {
+		Check(false, "a temporary directory for the certificate files");
+		return;
+	}
+	const std::string dir = directory;
+	const ServerIdentity other;	 // another key, another certificate, the same subject
+	auto write = [](const std::string &path, X509 *certificate, bool pem) {
+		BIO *file = BIO_new_file(path.c_str(), "wb");
+		const int ok = pem ? PEM_write_bio_X509(file, certificate) : i2d_X509_bio(file, certificate);
+		BIO_free(file);
+		return ok == 1;
+	};
+	Check(write(dir + "/server.pem", identity.cert, true) && write(dir + "/server.cer", identity.cert, false) &&
+			  write(dir + "/other.pem", other.cert, true),
+		  "the certificates written as PEM and DER");
+	{
+		std::ofstream garbage(dir + "/garbage.pem");
+		garbage << "this is not a certificate\n";
+	}
+
+	std::string der, der_from_cer, other_der, sha, sha_cer, other_sha, error;
+	Check(duckdb::tds::LoadCertificateFile(dir + "/server.pem", der, sha, error) && !der.empty() && sha.size() == 64,
+		  "a PEM file is read (" + error + ")");
+	Check(duckdb::tds::LoadCertificateFile(dir + "/server.cer", der_from_cer, sha_cer, error) && der_from_cer == der &&
+			  sha_cer == sha,
+		  "a DER file is read, and is the same certificate");
+	Check(duckdb::tds::LoadCertificateFile(dir + "/other.pem", other_der, other_sha, error) && other_der != der &&
+			  other_sha != sha,
+		  "another certificate has another fingerprint");
+	std::string none, none_sha;
+	Check(!duckdb::tds::LoadCertificateFile(dir + "/absent.pem", none, none_sha, error) &&
+			  error.find("cannot be opened") != std::string::npos && none.empty(),
+		  "a file that is not there is refused by name (" + error + ")");
+	Check(!duckdb::tds::LoadCertificateFile(dir + "/garbage.pem", none, none_sha, error) &&
+			  error.find("holds no certificate") != std::string::npos,
+		  "a file with no certificate in it is refused (" + error + ")");
+
+	struct Run {
+		bool enabled;
+		std::string error;
+		StrictSeen seen;
+	};
+	auto strict_run = [&identity](const TlsOptions &options) {
+		Run result;
+		Pair pair;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(result.seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		// The name given is one the certificate does not carry: with a pin, the name is not what is checked.
+		result.enabled = pair.socket.EnableTls(packet_id, 5000, "another.name.invalid", options, TlsFraming::Direct);
+		result.error = pair.socket.GetLastError();
+		if (result.enabled) {
+			const Bytes login = Pattern(64, 5);
+			pair.socket.Send(login);
+			uint8_t buffer[128];
+			pair.socket.Receive(buffer, sizeof(buffer), 2000);
+		}
+		pair.socket.Close();
+		server.join();
+		return result;
+	};
+
+	TlsOptions pinned;
+	pinned.alpn = TDS_8_ALPN;
+	pinned.verify_certificate = true;  // as Encrypt=Strict has it; the pin stands in for the chain and the name
+	pinned.pinned_certificate_der = der;
+	pinned.pinned_certificate_source = dir + "/server.pem";
+	{
+		const Run r = strict_run(pinned);
+		Check(r.enabled && !r.seen.application.empty(),
+			  "the pinned certificate is accepted, self-signed and for another name as it is (" + r.error + ")");
+	}
+	{
+		TlsOptions wrong = pinned;
+		wrong.pinned_certificate_der = other_der;
+		wrong.pinned_certificate_source = dir + "/other.pem";
+		const Run r = strict_run(wrong);
+		Check(!r.enabled && r.seen.application.empty(), "another certificate than the pinned one: nothing is sent");
+		Check(r.error.find("is not the one in ServerCertificate") != std::string::npos &&
+				  r.error.find(sha) != std::string::npos && r.error.find(other_sha) != std::string::npos &&
+				  r.error.find("TrustServerCertificate") == std::string::npos,
+			  "the error gives both fingerprints and does not advise trusting it (" + r.error + ")");
+	}
+	{
+		// Without a pin the same server is refused: the certificate is self-signed. The pin is what let it in.
+		TlsOptions unpinned = pinned;
+		unpinned.pinned_certificate_der.clear();
+		const Run r = strict_run(unpinned);
+		Check(!r.enabled && r.error.find("certificate verification failed") != std::string::npos,
+			  "without the pin the chain is checked, and this certificate fails it");
+	}
+	{
+		// TDS 7.x framing: the same check, the handshake inside PRELOGIN packets.
+		for (const bool right : {true, false}) {
+			TlsOptions options;
+			options.pinned_certificate_der = right ? der : other_der;
+			options.pinned_certificate_source = right ? "server.pem" : "other.pem";
+			Pair pair;
+			ServerSeen seen;
+			std::thread server(ServeTls, pair.peer, std::cref(identity), ServerFault::None, size_t(1), TLS1_2_VERSION,
+							   std::ref(seen));
+			pair.peer = -1;
+			uint8_t packet_id = 1;
+			const bool enabled = pair.socket.EnableTls(packet_id, 5000, "another.name.invalid", options);
+			const std::string error = pair.socket.GetLastError();
+			pair.socket.Close();
+			server.join();
+			Check(enabled == right && (right || error.find("is not the one in ServerCertificate") != std::string::npos),
+				  std::string("TDS 7.x framing: ") +
+					  (right ? "the pinned certificate is accepted" : "another is refused") + " (" + error + ")");
+		}
+	}
+	// Review of #734: the cases nothing kept true.
+	auto run_as = [](const ServerIdentity &server_identity, StrictSetup setup, const TlsOptions &options) {
+		Run result;
+		Pair pair;
+		std::thread server(ServeStrictWith, pair.peer, std::cref(server_identity), StrictFault::None,
+						   std::string("tds/8.0"), setup, std::ref(result.seen));
+		pair.peer = -1;
+		uint8_t packet_id = 1;
+		result.enabled = pair.socket.EnableTls(packet_id, 5000, "another.name.invalid", options, TlsFraming::Direct);
+		result.error = pair.socket.GetLastError();
+		pair.socket.Close();
+		server.join();
+		return result;
+	};
+	auto load = [&](X509 *certificate, const std::string &name) {
+		std::string loaded, loaded_sha, load_error;
+		const bool ok = write(dir + name, certificate, true) &&
+						duckdb::tds::LoadCertificateFile(dir + name, loaded, loaded_sha, load_error);
+		::unlink((dir + name).c_str());
+		Check(ok, "the certificate " + name + " is written and read (" + load_error + ")");
+		return loaded;
+	};
+	{
+		// A server sending its certificate and its issuer's: the pin is the server's own, never the issuer's.
+		const ServerIdentity ca;
+		const ServerIdentity leaf(false, -60, 3600, &ca);
+		StrictSetup with_chain;
+		with_chain.chain = ca.cert;
+		TlsOptions options = pinned;
+		options.pinned_certificate_der = load(ca.cert, "/ca.pem");
+		const Run by_issuer = run_as(leaf, with_chain, options);
+		Check(!by_issuer.enabled && by_issuer.error.find("is not the one in ServerCertificate") != std::string::npos,
+			  "the issuer's certificate pinned, the server sending leaf + issuer: refused (" + by_issuer.error + ")");
+		Check(by_issuer.error.find("ATTACH again") != std::string::npos,
+			  "the mismatch says a replaced file takes effect at the next ATTACH");
+		options.pinned_certificate_der = load(leaf.cert, "/leaf.pem");
+		const Run by_leaf = run_as(leaf, with_chain, options);
+		Check(by_leaf.enabled, "the same server with its own certificate pinned: accepted (" + by_leaf.error + ")");
+	}
+	{
+		// The pin is the bytes and nothing else: validity dates are not checked (as SqlClient's ServerCertificate).
+		const ServerIdentity expired(false, -7200, -3600);
+		const ServerIdentity future(false, 3600, 7200);
+		TlsOptions options = pinned;
+		options.pinned_certificate_der = load(expired.cert, "/expired.pem");
+		const Run old = run_as(expired, StrictSetup(), options);
+		Check(old.enabled, "an expired certificate that is the pinned one is accepted (" + old.error + ")");
+		options.pinned_certificate_der = load(future.cert, "/future.pem");
+		const Run young = run_as(future, StrictSetup(), options);
+		Check(young.enabled, "and one not valid yet (" + young.error + ")");
+	}
+	{
+		// The file holds ONE certificate. Several PEM blocks -- a bundle, a chain, a key beside it -- are refused,
+		// not read for their first block.
+		auto text = [](const std::string &path) {
+			std::ifstream in(path, std::ios::binary);
+			return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		};
+		const std::string one = text(dir + "/server.pem");
+		{
+			std::ofstream bundle(dir + "/bundle.pem", std::ios::binary);
+			bundle << text(dir + "/other.pem") << one;
+			std::ofstream keyed(dir + "/keyed.pem", std::ios::binary);
+			keyed << one << "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+			std::ofstream trailing(dir + "/trailing.cer", std::ios::binary);
+			trailing << text(dir + "/server.cer") << "more";
+		}
+		std::string refused, refused_sha;
+		Check(!duckdb::tds::LoadCertificateFile(dir + "/bundle.pem", refused, refused_sha, error) &&
+				  error.find("holds 2 PEM blocks") != std::string::npos && refused.empty(),
+			  "a file of two certificates is refused, not read for its first (" + error + ")");
+		Check(!duckdb::tds::LoadCertificateFile(dir + "/keyed.pem", refused, refused_sha, error) &&
+				  error.find("holds 2 PEM blocks") != std::string::npos,
+			  "a certificate with a private key beside it is refused (" + error + ")");
+		Check(!duckdb::tds::LoadCertificateFile(dir + "/trailing.cer", refused, refused_sha, error) &&
+				  error.find("holds no certificate") != std::string::npos,
+			  "DER followed by other bytes is refused (" + error + ")");
+		Check(!duckdb::tds::LoadCertificateFile(dir, refused, refused_sha, error) &&
+				  error.find("holds no certificate") == std::string::npos &&
+				  error.find("cannot be") != std::string::npos,
+			  "a directory is not 'a file with no certificate': the system's reason is given (" + error + ")");
+		Check(!duckdb::tds::LoadCertificateFile(dir + "/absent.pem", refused, refused_sha, error) &&
+				  error.find("No such file") != std::string::npos,
+			  "a missing file says so (" + error + ")");
+	}
+	for (const char *name :
+		 {"/server.pem", "/server.cer", "/other.pem", "/garbage.pem", "/bundle.pem", "/keyed.pem", "/trailing.cer"}) {
+		::unlink((dir + name).c_str());
+	}
+	::rmdir(directory);
+}
+
 void TestTheRest(const ServerIdentity &identity) {
 	std::cout << "Moves, SendPacket, failures after the dial" << std::endl;
 	{
@@ -1203,6 +1945,10 @@ int main() {
 	TestPlainIo();
 	TestFraming();
 	TestEnableTls(identity);
+	TestStrictTls(identity);
+	TestKeyExchangePolicy();
+	TestServerCertificatePin(identity);
+	TestServerNameIndication(identity);
 	TestTheRest(identity);
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
 	TestTransport();

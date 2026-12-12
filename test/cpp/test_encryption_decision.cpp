@@ -4,8 +4,9 @@
 // table, and the PRELOGIN packets' bytes. No socket, no SQL Server.
 //
 // The decision's first two blocks are the behaviour the two PRELOGIN functions had before they were merged
-// (DoPrelogin, DoPreloginWithFedAuth); the bytes are what the two builders produced before they were
-// (captured from the archive built at 3ef5238a), so the merge is shown to have changed nothing on the wire.
+// (DoPrelogin, DoPreloginWithFedAuth) -- the ACTIONS of both; the refusals' wording is the SQL path's, which
+// the Azure AD path took over (it worded its own until then). The bytes are what the two builders produced before they
+// were (captured from the archive built at 3ef5238a), so the merge is shown to have changed nothing on the wire.
 //
 // Part of STANDALONE_TEST_SOURCES (`make test-cpp`), which CI runs.
 
@@ -81,6 +82,67 @@ void TestDecision() {
 		  "a connection's default: TLS under TDS 7.4, the certificate verified");
 }
 
+void TestAcknowledgedVersion() {
+	std::cout << "the TDS version a LOGINACK acknowledges" << std::endl;
+	// What is EXPECTED; a version that is not is reported as a warning and the login stands (the connection's
+	// side of that is in test_login_routing_hops.cpp).
+	Check(AcknowledgedVersionExpected(EncryptMode::Strict, TDS_VERSION_8_0), "strict expects TDS 8.0");
+	Check(!AcknowledgedVersionExpected(EncryptMode::Strict, TDS_VERSION_7_4),
+		  "a LOGINACK of TDS 7.4 under strict is not the expected one");
+	Check(!AcknowledgedVersionExpected(EncryptMode::Strict, 0) &&
+			  !AcknowledgedVersionExpected(EncryptMode::Strict, 0x08000001),
+		  "nor any other version");
+	Check(AcknowledgedVersionExpected(EncryptMode::Mandatory, TDS_VERSION_7_4) &&
+			  AcknowledgedVersionExpected(EncryptMode::Off, TDS_VERSION_7_4) &&
+			  AcknowledgedVersionExpected(EncryptMode::Mandatory, 0x73000003),
+		  "TDS 7.x modes take what the server acknowledges, as before (an older server answers 7.3)");
+	Check(
+		AcknowledgedVersionWarning(TDS_VERSION_7_4)
+					.find("Encrypt=Strict: the server acknowledged TDS version 0x74000004, not TDS 8.0 (0x08000000)") ==
+				0 &&
+			AcknowledgedVersionWarning(TDS_VERSION_7_4).find("used as it is") != std::string::npos,
+		"the warning names the version it got and says the session stands (" +
+			AcknowledgedVersionWarning(TDS_VERSION_7_4) + ")");
+	Check(AcknowledgedVersionWarning(0x0000000F).find("0x0000000F") != std::string::npos, "padded to eight digits");
+}
+
+void TestKeyExchangePolicy() {
+	std::cout << "TlsKeyExchange: what is taken beside which Encrypt, and what it becomes" << std::endl;
+	Check(ValidateKeyExchangePolicy("", EncryptMode::Off).empty() &&
+			  ValidateKeyExchangePolicy("any", EncryptMode::Mandatory).empty() &&
+			  ValidateKeyExchangePolicy(" Any ", EncryptMode::Strict).empty(),
+		  "unset and 'any' are taken with every mode");
+	Check(ValidateKeyExchangePolicy("pq", EncryptMode::Strict).empty() &&
+			  ValidateKeyExchangePolicy("PQ", EncryptMode::Strict).empty(),
+		  "pq is taken with Encrypt=Strict");
+	Check(ValidateKeyExchangePolicy("pq", EncryptMode::Mandatory).find("needs Encrypt=Strict") != std::string::npos,
+		  "pq with Encrypt=true is refused: TDS 7.4 is TLS 1.2");
+	Check(ValidateKeyExchangePolicy("pq", EncryptMode::Off).find("needs TLS") != std::string::npos &&
+			  ValidateKeyExchangePolicy("x25519", EncryptMode::Off).find("needs TLS") != std::string::npos,
+		  "any policy with Encrypt=false is refused: there is no key exchange");
+	Check(ValidateKeyExchangePolicy("x25519:secp384r1", EncryptMode::Mandatory).empty() &&
+			  ValidateKeyExchangePolicy("X25519MLKEM768", EncryptMode::Strict).empty(),
+		  "a group list is taken with either TLS mode");
+	Check(!ValidateKeyExchangePolicy("x25519;Password=p", EncryptMode::Mandatory).empty() &&
+			  !ValidateKeyExchangePolicy("x25519,secp384r1", EncryptMode::Mandatory).empty() &&
+			  !ValidateKeyExchangePolicy("?x25519", EncryptMode::Mandatory).empty(),
+		  "anything but names and colons is refused");
+
+	TlsOptions none;
+	ApplyKeyExchangePolicy("any", none);
+	Check(!none.require_tls13 && none.groups.empty() && none.required_groups.empty(), "'any' changes nothing");
+	TlsOptions pq;
+	ApplyKeyExchangePolicy("pq", pq);
+	Check(pq.require_tls13 && pq.groups == PQ_KEY_EXCHANGE_GROUPS && pq.required_groups == PQ_KEY_EXCHANGE_GROUPS,
+		  "pq is three things: TLS 1.3 at least, only the ML-KEM groups offered, the negotiated one checked");
+	Check(std::string(PQ_KEY_EXCHANGE_GROUPS).find("X25519MLKEM768") == 0, "X25519MLKEM768 leads the list");
+	TlsOptions listed;
+	ApplyKeyExchangePolicy(" X25519 : SecP384r1MLKEM1024 ", listed);
+	Check(!listed.require_tls13 && listed.groups == "X25519:SecP384r1MLKEM1024" &&
+			  listed.required_groups == listed.groups,
+		  "a group list is offered as given and the negotiated group must be one of it; no minimum raised");
+}
+
 void TestPreloginBytes() {
 	std::cout << "BuildPrelogin, byte for byte as before the merge" << std::endl;
 	PreloginRequest fedauth;
@@ -103,6 +165,8 @@ void TestPreloginBytes() {
 
 int main() {
 	TestDecision();
+	TestAcknowledgedVersion();
+	TestKeyExchangePolicy();
 	TestPreloginBytes();
 	if (failures) {
 		std::cout << failures << " check(s) failed" << std::endl;

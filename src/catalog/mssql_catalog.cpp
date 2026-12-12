@@ -481,7 +481,7 @@ void MSSQLCatalog::ValidateThroughPool() {
 	connection_info_->utf8_support_acked = connection->UTF8SupportAcked() ? 1 : 0;
 	// Under TLS a login can succeed while the data path fails, which only a
 	// query shows.
-	if (connection_info_->use_encrypt) {
+	if (connection_info_->UsesTls()) {
 		string error;
 		try {
 			auto result = MSSQLSimpleQuery::Execute(*connection, "SELECT 1");

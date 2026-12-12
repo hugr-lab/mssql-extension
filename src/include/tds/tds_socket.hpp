@@ -45,7 +45,11 @@ public:
 	// tls_options (spec 074): whether and against which name the server certificate
 	// is verified. The default verifies against the host dialled.
 	bool EnableTls(uint8_t &packet_id, int timeout_ms = 30000, const std::string &sni_hostname = "",
-				   const TlsOptions &tls_options = TlsOptions());
+				   const TlsOptions &tls_options = TlsOptions(), TlsFraming framing = TlsFraming::PreloginWrapped);
+	// framing (spec 098): PreloginWrapped is the above. Direct is TDS 8.0's order -- the handshake on the
+	// socket itself, before any TDS byte; packet_id is then not touched.
+	// The ALPN protocol the server selected in the handshake ("" for none, or when TLS is off).
+	std::string GetTlsAlpnSelected() const;
 
 	// Check if TLS is currently enabled
 	bool IsTlsEnabled() const;
@@ -92,6 +96,11 @@ public:
 	const std::string &GetLastError() const {
 		return last_error_;
 	}
+	//! True when EnableTls failed IN the handshake and GetLastError() is its full wording ("TLS handshake
+	//! failed ..."), so a caller adds no prefix of its own. False for EnableTls's other failures.
+	bool LastErrorIsHandshakeFailure() const {
+		return handshake_failure_worded_;
+	}
 
 	// Clear receive buffer (useful before starting a new query)
 	void ClearReceiveBuffer() {
@@ -110,11 +119,15 @@ public:
 	void SetReceiveFraming(uint32_t packet_size, uint32_t frames);
 
 private:
-	int fd_;				  // Socket file descriptor (-1 if closed)
-	std::string host_;		  // Remote hostname
-	uint16_t port_;			  // Remote port
-	bool connected_;		  // Connection status
-	std::string last_error_;  // Last error message
+	// TDS 7.x: the TLS handshake inside PRELOGIN packets (EnableTls, TlsFraming::PreloginWrapped).
+	bool HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, const TlsOptions &tls_options);
+
+	int fd_;								 // Socket file descriptor (-1 if closed)
+	std::string host_;						 // Remote hostname
+	uint16_t port_;							 // Remote port
+	bool connected_;						 // Connection status
+	std::string last_error_;				 // Last error message
+	bool handshake_failure_worded_ = false;	 // see LastErrorIsHandshakeFailure()
 
 	// TLS context for encrypted connections (null when TLS is not enabled)
 	std::unique_ptr<TlsTdsContext> tls_context_;

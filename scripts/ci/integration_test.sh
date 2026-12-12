@@ -41,10 +41,55 @@ export MSSQL_TEST_DB="${MSSQL_TEST_DB:-master}"
 # TrustServerCertificate on every default that reaches the CI SQL Server: it runs
 # on its self-generated certificate, and since spec 074 the extension verifies the
 # server certificate by default. A caller-supplied value wins and must say so itself.
-export MSSQL_TEST_DSN="${MSSQL_TEST_DSN:-Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS};TrustServerCertificate=yes}"
-export MSSQL_TEST_URI="${MSSQL_TEST_URI:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${MSSQL_TEST_DB}?trustservercertificate=true}"
-export MSSQL_TESTDB_DSN="${MSSQL_TESTDB_DSN:-Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS};TrustServerCertificate=yes}"
-export MSSQL_TESTDB_URI="${MSSQL_TESTDB_URI:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/TestDB?trustservercertificate=true}"
+# Spec 098, the strict lane: MSSQL_TEST_STRICT=1 makes every default below Encrypt=Strict and takes
+# TrustServerCertificate out (strict always verifies; the two together are refused). The server is then
+# one prepared by scripts/ci/strict_server.sh, and SSL_CERT_FILE names its CA. Every variable a .test
+# file can take its connection from is covered, because on a server with Force Strict Encryption on a
+# file that still connects the old way fails: nothing here may be left to connect TDS 7.x by default.
+MSSQL_TEST_STRICT="${MSSQL_TEST_STRICT:-}"
+if [[ "$MSSQL_TEST_STRICT" == "1" ]]; then
+    if [[ -z "${SSL_CERT_FILE:-}" ]] || [[ ! -f "$SSL_CERT_FILE" ]]; then
+        echo "ERROR: MSSQL_TEST_STRICT=1 needs SSL_CERT_FILE, the strict server's CA (strict_server.sh)" >&2
+        exit 1
+    fi
+    # A connection string handed in from outside wins over the defaults below. On this lane one that is
+    # not strict would run its files over TDS 7.x under a banner that says strict (review of #729): refused.
+    for preset in MSSQL_TEST_DSN MSSQL_TESTDB_DSN MSSQL_TEST_URI MSSQL_TESTDB_URI MSSQL_TEST_SERVER; do
+        value="${!preset:-}"
+        if [[ -n "$value" ]] && ! grep -qi 'encrypt=strict' <<< "$value"; then
+            echo "ERROR: MSSQL_TEST_STRICT=1, and $preset is set without Encrypt=Strict. Unset it, or make it strict." >&2
+            exit 1
+        fi
+    done
+    DSN_TLS=";Encrypt=Strict"
+    URI_TLS="?encrypt=strict"
+    URI_TLS_EXPLICIT="?encrypt=strict"
+    TLS_ADO="Encrypt=Strict"
+    TLS_URI="encrypt=strict"
+    TLS_SECRET="encrypt 'strict'"
+elif [[ -n "$MSSQL_TEST_STRICT" ]]; then
+    echo "ERROR: MSSQL_TEST_STRICT must be 1 or unset, not '$MSSQL_TEST_STRICT'" >&2
+    exit 1
+else
+    DSN_TLS=";TrustServerCertificate=yes"
+    URI_TLS="?trustservercertificate=true"
+    URI_TLS_EXPLICIT="?encrypt=true&trustservercertificate=true"
+    TLS_ADO="TrustServerCertificate=yes"
+    TLS_URI="trustservercertificate=true"
+    TLS_SECRET="trust_server_certificate true"
+fi
+# The TLS options of a connection a .test file builds itself, one spelling per form (see the Makefile's
+# copy of these three). They follow the lane and take no caller's value: a file that used them to
+# connect another way than the lane's would defeat the strict lane's proof.
+# The lane's own switch, for the files that assert what only this lane has (require-env MSSQL_TEST_STRICT 1).
+export MSSQL_TEST_STRICT
+export MSSQL_TEST_TLS_ADO="$TLS_ADO"
+export MSSQL_TEST_TLS_URI="$TLS_URI"
+export MSSQL_TEST_TLS_SECRET="$TLS_SECRET"
+export MSSQL_TEST_DSN="${MSSQL_TEST_DSN:-Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS}${DSN_TLS}}"
+export MSSQL_TEST_URI="${MSSQL_TEST_URI:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${MSSQL_TEST_DB}${URI_TLS}}"
+export MSSQL_TESTDB_DSN="${MSSQL_TESTDB_DSN:-Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS}${DSN_TLS}}"
+export MSSQL_TESTDB_URI="${MSSQL_TESTDB_URI:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/TestDB${URI_TLS}}"
 export MSSQL_TEST_SERVER="${MSSQL_TEST_SERVER:-$MSSQL_TEST_DSN}"
 export MSSQL_TEST_CONNECTION_STRING="${MSSQL_TEST_CONNECTION_STRING:-$MSSQL_TEST_DSN}"
 # Issue #278. The Makefile exports this; THIS lane did not, so the four TLS files
@@ -54,7 +99,7 @@ export MSSQL_TEST_CONNECTION_STRING="${MSSQL_TEST_CONNECTION_STRING:-$MSSQL_TEST
 # TLS on by default with a self-signed certificate (see tls_connection.test), so
 # there is nothing to opt into. check_require_env.sh now requires the export in
 # both lanes, and will fail if this line is removed.
-export MSSQL_TEST_DSN_TLS="${MSSQL_TEST_DSN_TLS:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${MSSQL_TEST_DB}?encrypt=true&trustservercertificate=true}"
+export MSSQL_TEST_DSN_TLS="${MSSQL_TEST_DSN_TLS:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${MSSQL_TEST_DB}${URI_TLS_EXPLICIT}}"
 
 if [[ -z "$DUCKDB_CLI" ]] || [[ -z "$EXTENSION_PATH" ]]; then
     echo "ERROR: Both arguments required" >&2
@@ -110,7 +155,7 @@ echo ""
 
 # Create a temporary SQL file that loads the extension first
 TEMP_SQL=$(mktemp)
-trap 'rm -f "$TEMP_SQL"' EXIT
+trap 'rm -f "$TEMP_SQL" "$TEMP_SQL.seed"' EXIT
 
 cat > "$TEMP_SQL" << EOF
 -- Load extension first
@@ -124,7 +169,11 @@ cat "$SQL_DIR/smoke_test.sql" >> "$TEMP_SQL"
 echo "Running integration tests..."
 echo ""
 
-if "$DUCKDB_CLI" --unsigned < "$TEMP_SQL"; then
+if [[ "$MSSQL_TEST_STRICT" == "1" ]]; then
+    # smoke_test.sql builds its secret with trust_server_certificate true, which Encrypt=Strict refuses and
+    # the strict server would close anyway. The seed check below is this lane's first connection.
+    echo "=== Smoke test not run on the strict lane (its secret trusts the certificate) ==="
+elif "$DUCKDB_CLI" --unsigned < "$TEMP_SQL"; then
     echo ""
     echo "=== Smoke test PASSED ==="
 else
@@ -156,8 +205,8 @@ if [[ ! -x "$UNITTEST_BIN" ]]; then
 fi
 
 echo "Runner: $UNITTEST_BIN"
-echo "  MSSQL_TEST_DSN:   Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=***;TrustServerCertificate=yes"
-echo "  MSSQL_TESTDB_DSN: Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=***;TrustServerCertificate=yes"
+echo "  MSSQL_TEST_DSN:   Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=***${DSN_TLS}"
+echo "  MSSQL_TESTDB_DSN: Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=***${DSN_TLS}"
 echo ""
 
 # Fail if the seed is missing rather than letting every test skip or fail one by one.
@@ -165,7 +214,8 @@ if ! "$DUCKDB_CLI" --unsigned -c "
 LOAD '$EXTENSION_PATH';
 ATTACH '${MSSQL_TESTDB_DSN}' AS seedcheck (TYPE mssql);
 SELECT count(*) FROM seedcheck.dbo.TestSimplePK;
-" > /dev/null 2>&1; then
+" > "$TEMP_SQL.seed" 2>&1; then
+    cat "$TEMP_SQL.seed" >&2
     echo "ERROR: TestDB is missing or unseeded - apply docker/init/init.sql first." >&2
     echo "       The .test files expect that seed data; without it they fail, not skip." >&2
     exit 1
@@ -189,5 +239,7 @@ cd "$REPO_ROOT"
 # MSSQL_TEST_SUITE_DIR narrows the suite to one directory: the SQL Server 2025 job (ci.yml's
 # integration-test-2025) runs test/sql/types_2025 alone, whose files need the 2025 types and skip
 # elsewhere (require-env MSSQL_TEST_SQLSERVER_2025); it sets MSSQL_MIN_TEST_CASES to their count.
-exec "$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
+# Not `exec`: that replaces this shell, and its EXIT trap (the temporary SQL files) never ran (review of #729).
+"$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
     "${MSSQL_MIN_TEST_CASES:-165}" "Integration Test"
+exit $?

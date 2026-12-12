@@ -1,6 +1,7 @@
 # E2: a strict (TDS 8.0) login, 2026-12-03
 
-Instrument: `e2_probe.py` in this directory (Python 3.15.2, its `ssl` on OpenSSL 4.1.1): TLS first, then
+Instrument: `e2_probe.py` in this directory, run on the macOS arm64 host (Python 3.15.2, its `ssl` on
+OpenSSL 4.1.1), against the containers' published ports: TLS first, then
 PRELOGIN and LOGIN7 built byte by byte, so each answer is the server's to exactly those bytes. Control: ODBC
 Driver 18 (`sqlcmd` 18.7.0001.1, in the 2025 container). Servers: throwaway containers on Apple `container`
 1.2.2 (amd64 under Rosetta), each with a certificate for `localhost` signed by a CA made for the test
@@ -65,3 +66,26 @@ the certificate "was successfully loaded for encryption". Tried, each on top of 
 
 TDS 7.4 with TLS kept working throughout. Not tried: Windows; an ECDSA certificate; a PFX; a publicly
 trusted chain. Whether 2022 on Linux supports strict at all is not settled by this; it did not here.
+
+## The extension's own strict login (PR 1), 2026-12-03
+
+SQL Server 2025 (17.0.5065, Apple `container`), CA-signed certificate for `localhost`, the CA in
+`SSL_CERT_FILE`, `Encrypt=Strict`, read from `MSSQL_DEBUG=1`:
+
+    [MSSQL TLS] Handshake: ALPN offered 'tds/8.0', server selected 'tds/8.0'
+    [MSSQL TLS] Handshake: SUCCESS - TLSv1.3, TLS_AES_256_GCM_SHA384, key exchange x25519, peer certificate verified
+    [MSSQL CONN] EstablishSession: strict (TDS 8.0), TLS on before PRELOGIN, ALPN selected 'tds/8.0'
+
+`sys.dm_exec_connections`: `encrypt_option = TRUE`, `protocol_version = 0x08000000`, on both pooled sessions
+after a 300,000-row CTAS (bulk load), scans, INSERT / UPDATE / DELETE and a rolled back transaction.
+
+| Server | Client | Result |
+|---|---|---|
+| 2025, self-generated certificate | `Encrypt=Strict` | refused at once: "the server closed the connection before a TLS handshake …" |
+| 2025, CA-signed | `Encrypt=Strict`, CA not trusted | "certificate verification failed for localhost: unable to get local issuer certificate …" |
+| 2025, CA-signed, `network.forcestrict = 1` | `Encrypt=Strict` | connects, `0x08000000` |
+| same | `Encrypt=true`, `Encrypt=false` | "Failed to receive PRELOGIN response: Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict" |
+| 2019 (15.0.4510.2) | `Encrypt=Strict` | **closed at once** (0 s), not silence: the same message as the first row. With `openssl s_client`'s hello (E1) this server waited instead |
+| 2019 | `Encrypt=true` | connects, `0x74000004` |
+
+The key exchange is x25519 here because the 2025 image's OpenSSL is 3.0.13; E1 has the 3.5 case.
