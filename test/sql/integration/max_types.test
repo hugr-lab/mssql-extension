@@ -9,6 +9,10 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
+require-env MSSQL_TEST_DB
+
+require-env MSSQL_TEST_RUN
+
 # Attach the TestDB database using connection string
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS maxtype_db (TYPE mssql);
@@ -78,14 +82,14 @@ SELECT id, octet_length(col_varbinary_max) FROM maxtype_db.dbo.MaxTypes WHERE id
 
 # Test 10: Query using mssql_scan
 query ITT
-SELECT * FROM mssql_scan('maxtype_db', 'SELECT id, col_varchar_max, col_nvarchar_max FROM TestDB.dbo.MaxTypes WHERE id = 1');
+SELECT * FROM mssql_scan('maxtype_db', 'SELECT id, col_varchar_max, col_nvarchar_max FROM {MSSQL_TEST_DB}.dbo.MaxTypes WHERE id = 1');
 ----
 1	small varchar	small nvarchar
 
 # Test 11: Query large value using mssql_scan
 # NVARCHAR(MAX) limit is 4096 characters for TDS streaming
 query II
-SELECT * FROM mssql_scan('maxtype_db', 'SELECT id, LEN(col_nvarchar_max) AS len FROM TestDB.dbo.MaxTypes WHERE id = 7');
+SELECT * FROM mssql_scan('maxtype_db', 'SELECT id, LEN(col_nvarchar_max) AS len FROM {MSSQL_TEST_DB}.dbo.MaxTypes WHERE id = 7');
 ----
 7	4000
 

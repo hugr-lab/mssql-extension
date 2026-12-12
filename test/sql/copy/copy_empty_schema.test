@@ -7,6 +7,8 @@ require mssql
 # Skip if no test server available
 require-env MSSQL_TEST_SERVER
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TEST_SERVER}' AS db (TYPE mssql);
 
@@ -38,10 +40,10 @@ statement ok
 BEGIN;
 
 statement ok
-COPY test_data TO 'mssql://db//##test_url_global' (FORMAT 'bcp');
+COPY test_data TO 'mssql://db//##test_url_global_{MSSQL_TEST_RUN}' (FORMAT 'bcp');
 
 query I
-SELECT COUNT(*) FROM mssql_scan('db', 'SELECT * FROM ##test_url_global');
+SELECT COUNT(*) FROM mssql_scan('db', 'SELECT * FROM ##test_url_global_{MSSQL_TEST_RUN}');
 ----
 10
 
@@ -72,10 +74,10 @@ statement ok
 BEGIN;
 
 statement ok
-COPY test_data TO 'db..##test_catalog_global' (FORMAT 'bcp');
+COPY test_data TO 'db..##test_catalog_global_{MSSQL_TEST_RUN}' (FORMAT 'bcp');
 
 query I
-SELECT COUNT(*) FROM mssql_scan('db', 'SELECT * FROM ##test_catalog_global');
+SELECT COUNT(*) FROM mssql_scan('db', 'SELECT * FROM ##test_catalog_global_{MSSQL_TEST_RUN}');
 ----
 10
 

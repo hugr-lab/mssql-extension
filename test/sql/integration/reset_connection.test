@@ -10,6 +10,8 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
+require-env MSSQL_TEST_RUN
+
 # =============================================================================
 # A pooled connection is reset before reuse — the TDS RESET_CONNECTION bit, what
 # sp_reset_connection does — so a `##global` temp table dies between statements
@@ -55,12 +57,12 @@ true
 # =============================================================================
 
 statement ok
-SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_on'') IS NOT NULL DROP TABLE ##rc_on; SELECT 1 AS x INTO ##rc_on');
+SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_on_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_on_{MSSQL_TEST_RUN}; SELECT 1 AS x INTO ##rc_on_{MSSQL_TEST_RUN}');
 
 # Same connection as the statement that created it (asserted above), and the
 # table is still gone — that is the reset, not a different session.
 query I
-SELECT n IS NULL FROM mssql_scan('rc', 'SELECT OBJECT_ID(''tempdb..##rc_on'') AS n');
+SELECT n IS NULL FROM mssql_scan('rc', 'SELECT OBJECT_ID(''tempdb..##rc_on_{MSSQL_TEST_RUN}'') AS n');
 ----
 true
 
@@ -72,17 +74,17 @@ statement ok
 SET mssql_reset_connection = false;
 
 statement ok
-SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_off'') IS NOT NULL DROP TABLE ##rc_off; SELECT 42 AS x INTO ##rc_off');
+SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_off_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_off_{MSSQL_TEST_RUN}; SELECT 42 AS x INTO ##rc_off_{MSSQL_TEST_RUN}');
 
 query I
-SELECT n IS NOT NULL FROM mssql_scan('rc', 'SELECT OBJECT_ID(''tempdb..##rc_off'') AS n');
+SELECT n IS NOT NULL FROM mssql_scan('rc', 'SELECT OBJECT_ID(''tempdb..##rc_off_{MSSQL_TEST_RUN}'') AS n');
 ----
 true
 
 # Readable, not merely present — a table object that exists but lost its rows
 # would be a different bug wearing the same answer.
 query I
-SELECT x FROM mssql_scan('rc', 'SELECT x FROM ##rc_off');
+SELECT x FROM mssql_scan('rc', 'SELECT x FROM ##rc_off_{MSSQL_TEST_RUN}');
 ----
 42
 
@@ -108,13 +110,13 @@ statement ok
 BEGIN;
 
 statement ok
-SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_txn'') IS NOT NULL DROP TABLE ##rc_txn; SELECT 5 AS x INTO ##rc_txn');
+SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_txn_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_txn_{MSSQL_TEST_RUN}; SELECT 5 AS x INTO ##rc_txn_{MSSQL_TEST_RUN}');
 
 statement ok
 COMMIT;
 
 query I
-SELECT x FROM mssql_scan('rc', 'SELECT x FROM ##rc_txn');
+SELECT x FROM mssql_scan('rc', 'SELECT x FROM ##rc_txn_{MSSQL_TEST_RUN}');
 ----
 5
 
@@ -127,17 +129,17 @@ statement ok
 SET mssql_reset_connection = true;
 
 statement ok
-SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_back'') IS NOT NULL DROP TABLE ##rc_back; SELECT 1 AS x INTO ##rc_back');
+SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_back_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_back_{MSSQL_TEST_RUN}; SELECT 1 AS x INTO ##rc_back_{MSSQL_TEST_RUN}');
 
 query I
-SELECT n IS NULL FROM mssql_scan('rc', 'SELECT OBJECT_ID(''tempdb..##rc_back'') AS n');
+SELECT n IS NULL FROM mssql_scan('rc', 'SELECT OBJECT_ID(''tempdb..##rc_back_{MSSQL_TEST_RUN}'') AS n');
 ----
 true
 
 # The `false`-era tables outlived their creating statements, so they are this
 # file's litter to clear — the reset is no longer doing it.
 statement ok
-SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_off'') IS NOT NULL DROP TABLE ##rc_off; IF OBJECT_ID(''tempdb..##rc_on'') IS NOT NULL DROP TABLE ##rc_on; IF OBJECT_ID(''tempdb..##rc_back'') IS NOT NULL DROP TABLE ##rc_back');
+SELECT mssql_exec('rc', 'IF OBJECT_ID(''tempdb..##rc_off_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_off_{MSSQL_TEST_RUN}; IF OBJECT_ID(''tempdb..##rc_on_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_on_{MSSQL_TEST_RUN}; IF OBJECT_ID(''tempdb..##rc_back_{MSSQL_TEST_RUN}'') IS NOT NULL DROP TABLE ##rc_back_{MSSQL_TEST_RUN}');
 
 statement ok
 DETACH rc;

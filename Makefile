@@ -173,6 +173,15 @@ export MSSQL_TEST_CONNECTION_STRING
 # self-signed certificate (see the header of tls_connection.test), which is the
 # server `make docker-up` starts, so there is nothing left to opt into.
 export MSSQL_TEST_DSN_TLS
+# Issue #578: a run's id, part of its database's name (TestDB_<run>) and of the fixture databases and
+# logins its tests create (`{MSSQL_TEST_RUN}`), so two runs against one server never share one.
+# scripts/ci/test_db.sh makes the database, points every DSN above at it, and drops it after the run;
+# the targets that run the suite against a server go through it. Unset, test_db.sh draws one.
+# Exported only when set: an empty value satisfies `require-env`, and the files would name their databases
+# `i331t_`, one name for every run outside test_db.sh (review of the change).
+ifneq ($(strip $(MSSQL_TEST_RUN)),)
+export MSSQL_TEST_RUN
+endif
 
 # Integration tests - requires SQL Server running.
 # Local Docker lane only: nothing here talks to a cloud database. test/sql/azure
@@ -188,9 +197,9 @@ integration-test: release
 	@echo "  MSSQL_TEST_PORT=$(MSSQL_TEST_PORT)"
 	@echo "  MSSQL_TEST_USER=$(MSSQL_TEST_USER)"
 	@echo "  MSSQL_TEST_DB=$(MSSQL_TEST_DB)"
-	@echo "  MSSQL_TEST_DSN=$(MSSQL_TEST_DSN)"
-	@echo "  MSSQL_TEST_URI=$(MSSQL_TEST_URI)"
-	@echo "  MSSQL_TESTDB_DSN=$(MSSQL_TESTDB_DSN)"
+	@# No DSN here: these lines land in logs and transcripts, and a DSN carries the password (the URI
+	@# form as user:password@). The database is the run's own, TestDB_<run>, made by test_db.sh.
+	@echo "  database: TestDB_<run>, made and dropped by scripts/ci/test_db.sh"
 	@echo ""
 	@if [ "$$(docker compose -f $(DOCKER_COMPOSE) ps --format '{{.Health}}' sqlserver 2>/dev/null)" != "healthy" ]; then \
 		echo "WARNING: SQL Server container not detected. Run 'make docker-up' first."; \
@@ -219,7 +228,7 @@ integration-test: release
 	@# The CI integration lane builds its own selection with `find` rather than
 	@# going through this target, so scripts/ci/integration_test.sh carries the
 	@# same exclusion — otherwise the claim would hold for these two targets only.
-	@set -o pipefail; build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload 2>&1 | tee /tmp/mssql_integration.out
+	@set -o pipefail; scripts/ci/test_db.sh run build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload 2>&1 | tee /tmp/mssql_integration.out
 	@cases=$$(grep -oE '[0-9]+ test cases?' /tmp/mssql_integration.out | tail -1 | grep -oE '^[0-9]+'); \
 	if [ -z "$$cases" ]; then \
 		echo "integration-test: could not read a case count from the output — the suite did not report" >&2; exit 1; \
@@ -397,7 +406,7 @@ counters-test: release
 	@echo "Running SQL suite with MSSQL_COUNTERS=1..."
 	@echo "NOTE: SQL Server must be running (use 'make docker-up' first)"
 	@echo ""
-	MSSQL_COUNTERS=1 build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload
+	MSSQL_COUNTERS=1 scripts/ci/test_db.sh run build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload
 
 # Run all tests (unit + integration)
 test-all: release
@@ -406,14 +415,14 @@ test-all: release
 	@echo "Test environment:"
 	@echo "  MSSQL_TEST_HOST=$(MSSQL_TEST_HOST)"
 	@echo "  MSSQL_TEST_PORT=$(MSSQL_TEST_PORT)"
-	@echo "  MSSQL_TEST_DSN=$(MSSQL_TEST_DSN)"
+	@echo "  database: TestDB_<run>, made and dropped by scripts/ci/test_db.sh"
 	@echo ""
-	build/release/test/unittest "*mssql*" --force-reload
+	scripts/ci/test_db.sh run build/release/test/unittest "*mssql*" --force-reload
 
 # Debug test run
 test-debug: debug
 	@echo "Running tests (debug build)..."
-	build/debug/test/unittest "*mssql*" --force-reload
+	MSSQL_TEST_DUCKDB=build/debug/duckdb scripts/ci/test_db.sh run build/debug/test/unittest "*mssql*" --force-reload
 
 # C++ test sources (TDS layer + query layer - minimal, no DuckDB dependencies)
 # Build and run the C++ simple query test (needs SQL Server). Linked against the extension's

@@ -24,6 +24,10 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_DB
+
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS i322_setup (TYPE mssql);
 
@@ -172,7 +176,7 @@ statement ok
 DETACH i322u;
 
 statement ok
-CREATE SECRET i322_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', trust_server_certificate true, default_schema 'i322');
+CREATE SECRET i322_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database '{MSSQL_TEST_DB}', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', trust_server_certificate true, default_schema 'i322');
 
 statement ok
 ATTACH '' AS i322s (TYPE mssql, SECRET i322_secret);

@@ -24,6 +24,10 @@ require-env MSSQL_TEST_HOST
 
 require-env MSSQL_TEST_PORT
 
+require-env MSSQL_TEST_RUN
+
+require-env MSSQL_TEST_DB
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS nw_hold (TYPE mssql);
 
@@ -31,10 +35,10 @@ statement ok
 SELECT mssql_exec('nw_hold', 'DROP TABLE IF EXISTS dbo.nw_held, dbo.nw_own, dbo.nw_ro_read, dbo.nw_x_0, dbo.nw_x_1, dbo.nw_altered; CREATE TABLE dbo.nw_ro_read (id int); CREATE TABLE dbo.nw_altered (id int); INSERT dbo.nw_altered VALUES (1)');
 
 statement ok
-SELECT mssql_exec('nw_hold', 'IF SUSER_ID(''nw_ro_login'') IS NULL CREATE LOGIN nw_ro_login WITH PASSWORD = N''NwRo_Test_1!'', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF;');
+SELECT mssql_exec('nw_hold', 'IF SUSER_ID(''nw_ro_login_{MSSQL_TEST_RUN}'') IS NULL CREATE LOGIN nw_ro_login_{MSSQL_TEST_RUN} WITH PASSWORD = N''NwRo_Test_1!'', CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF;');
 
 statement ok
-SELECT mssql_exec('nw_hold', 'IF USER_ID(''nw_ro_user'') IS NULL CREATE USER nw_ro_user FOR LOGIN nw_ro_login; ALTER ROLE db_datareader ADD MEMBER nw_ro_user;');
+SELECT mssql_exec('nw_hold', 'IF USER_ID(''nw_ro_user'') IS NULL CREATE USER nw_ro_user FOR LOGIN nw_ro_login_{MSSQL_TEST_RUN}; ALTER ROLE db_datareader ADD MEMBER nw_ro_user;');
 
 # duckdb_tables() reads every attached catalog: this one's listing is in the shared cache
 # before con1 holds anything, so it reports only what the load under test does.
@@ -120,7 +124,7 @@ DETACH nw_tx;
 #------------------------------------------------------------------------------
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=TestDB;User Id=nw_ro_login;Password=NwRo_Test_1!;TrustServerCertificate=yes' AS nw_ro (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database={MSSQL_TEST_DB};User Id=nw_ro_login_{MSSQL_TEST_RUN};Password=NwRo_Test_1!;TrustServerCertificate=yes' AS nw_ro (TYPE mssql);
 
 statement ok
 BEGIN;
@@ -208,7 +212,7 @@ statement ok
 DETACH nw_wait;
 
 statement ok
-SELECT mssql_exec('nw_hold', 'DROP TABLE IF EXISTS dbo.nw_ro_read, dbo.nw_altered; DROP USER nw_ro_user; DROP LOGIN nw_ro_login;');
+SELECT mssql_exec('nw_hold', 'DROP TABLE IF EXISTS dbo.nw_ro_read, dbo.nw_altered; DROP USER nw_ro_user; DROP LOGIN nw_ro_login_{MSSQL_TEST_RUN};');
 
 statement ok
 DETACH nw_hold;

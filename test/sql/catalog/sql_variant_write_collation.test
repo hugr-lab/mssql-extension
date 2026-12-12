@@ -25,17 +25,19 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS svwc_admin (TYPE mssql);
 
 statement ok
-SELECT mssql_exec('svwc_admin', 'IF DB_ID(''SvwCyrDb'') IS NOT NULL BEGIN ALTER DATABASE SvwCyrDb SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE SvwCyrDb; END');
+SELECT mssql_exec('svwc_admin', 'IF DB_ID(''SvwCyrDb_{MSSQL_TEST_RUN}'') IS NOT NULL BEGIN ALTER DATABASE SvwCyrDb_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE SvwCyrDb_{MSSQL_TEST_RUN}; END');
 
 statement ok
-SELECT mssql_exec('svwc_admin', 'CREATE DATABASE SvwCyrDb COLLATE Cyrillic_General_CI_AS');
+SELECT mssql_exec('svwc_admin', 'CREATE DATABASE SvwCyrDb_{MSSQL_TEST_RUN} COLLATE Cyrillic_General_CI_AS');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=SvwCyrDb;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS svwc (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=SvwCyrDb_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS svwc (TYPE mssql);
 
 query T
 SELECT * FROM mssql_scan('svwc', 'SELECT CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), ''Collation''))');
@@ -117,7 +119,7 @@ SELECT * FROM (SELECT 1 AS k, id, v::VARCHAR FROM svwc.dbo.svwc_stmt UNION ALL S
 # that creates the table asks its own connection, so its string values still take Cyrillic_General_CI_AS
 # (not Latin1_General_100_BIN2_UTF8, what an empty name gives).
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=SvwCyrDb;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS svwc_nocat (TYPE mssql, catalog false);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=SvwCyrDb_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS svwc_nocat (TYPE mssql, catalog false);
 
 statement ok
 COPY (SELECT id, v FROM svwc_src) TO 'mssql://svwc_nocat/dbo/svwc_copy_new' (FORMAT 'bcp');
@@ -134,7 +136,7 @@ statement ok
 DETACH svwc;
 
 statement ok
-SELECT mssql_exec('svwc_admin', 'IF DB_ID(''SvwCyrDb'') IS NOT NULL BEGIN ALTER DATABASE SvwCyrDb SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE SvwCyrDb; END');
+SELECT mssql_exec('svwc_admin', 'IF DB_ID(''SvwCyrDb_{MSSQL_TEST_RUN}'') IS NOT NULL BEGIN ALTER DATABASE SvwCyrDb_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE SvwCyrDb_{MSSQL_TEST_RUN}; END');
 
 statement ok
 DETACH svwc_admin;

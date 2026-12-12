@@ -19,6 +19,8 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS vd (TYPE mssql);
 
@@ -111,10 +113,10 @@ SELECT id FROM vd.dbo.VarcharDeclSeek WHERE t LIKE '?%';
 # again, and only then is the cache read. `[[]` is a literal `[` in a T-SQL
 # LIKE pattern.
 statement ok
-SELECT mssql_exec('vd', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%VarcharDeclSeek%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('vd', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND t.text LIKE ''%VarcharDeclSeek%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 query I
-SELECT count(*) FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''(@p0%VarcharDeclSeek%'' ');
+SELECT count(*) FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND t.text LIKE ''(@p0%VarcharDeclSeek%'' ');
 ----
 0
 
@@ -140,19 +142,19 @@ SELECT id FROM vd.dbo.VarcharDeclSeek WHERE u = 'ыы';
 
 # SQL_ collation, ñ: declared varchar(20), Index Seek — the #361 case.
 query I
-SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) p WHERE t.text LIKE ''(@p0 varchar(20))%VarcharDeclSeek%([[]v] = @p0)%'' AND CAST(p.query_plan AS nvarchar(max)) LIKE ''%PhysicalOp="Index Seek"%''');
+SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) p WHERE t.dbid = DB_ID() AND t.text LIKE ''(@p0 varchar(20))%VarcharDeclSeek%([[]v] = @p0)%'' AND CAST(p.query_plan AS nvarchar(max)) LIKE ''%PhysicalOp="Index Seek"%''');
 ----
 true
 
 # Windows collation, ñ: varchar(20), seek.
 query I
-SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) p WHERE t.text LIKE ''(@p0 varchar(20))%VarcharDeclSeek%([[]w] = @p0)%'' AND CAST(p.query_plan AS nvarchar(max)) LIKE ''%PhysicalOp="Index Seek"%''');
+SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) p WHERE t.dbid = DB_ID() AND t.text LIKE ''(@p0 varchar(20))%VarcharDeclSeek%([[]w] = @p0)%'' AND CAST(p.query_plan AS nvarchar(max)) LIKE ''%PhysicalOp="Index Seek"%''');
 ----
 true
 
 # UTF-8 column, ñ: the database's page holds it, so varchar(20) and a seek.
 query I
-SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) p WHERE t.text LIKE ''(@p0 varchar(20))%VarcharDeclSeek%([[]u] = @p0)%'' AND CAST(p.query_plan AS nvarchar(max)) LIKE ''%PhysicalOp="Index Seek"%''');
+SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t CROSS APPLY sys.dm_exec_query_plan(cp.plan_handle) p WHERE t.dbid = DB_ID() AND t.text LIKE ''(@p0 varchar(20))%VarcharDeclSeek%([[]u] = @p0)%'' AND CAST(p.query_plan AS nvarchar(max)) LIKE ''%PhysicalOp="Index Seek"%''');
 ----
 true
 
@@ -160,7 +162,7 @@ true
 # requires. Only the declaration is asserted: whether the optimizer seeks
 # through the convert on a UTF-8 column is its call, not this change's.
 query I
-SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''(@p0 nvarchar(20))%VarcharDeclSeek%([[]u] = @p0)%'' ');
+SELECT count(*) >= 1 FROM mssql_scan('vd', 'SELECT 1 AS hit FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.dbid = DB_ID() AND t.text LIKE ''(@p0 nvarchar(20))%VarcharDeclSeek%([[]u] = @p0)%'' ');
 ----
 true
 

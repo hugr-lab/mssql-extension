@@ -23,17 +23,19 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS cs_master (TYPE mssql);
 
 statement ok
-SELECT mssql_exec('cs_master', 'IF DB_ID(''CaseOnlyCols'') IS NOT NULL BEGIN ALTER DATABASE CaseOnlyCols SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CaseOnlyCols; END');
+SELECT mssql_exec('cs_master', 'IF DB_ID(''CaseOnlyCols_{MSSQL_TEST_RUN}'') IS NOT NULL BEGIN ALTER DATABASE CaseOnlyCols_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CaseOnlyCols_{MSSQL_TEST_RUN}; END');
 
 statement ok
-SELECT mssql_exec('cs_master', 'CREATE DATABASE CaseOnlyCols COLLATE Latin1_General_100_CS_AS');
+SELECT mssql_exec('cs_master', 'CREATE DATABASE CaseOnlyCols_{MSSQL_TEST_RUN} COLLATE Latin1_General_100_CS_AS');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CaseOnlyCols;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cs (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CaseOnlyCols_{MSSQL_TEST_RUN};User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cs (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('cs', 'CREATE TABLE dbo.t (Id int NOT NULL PRIMARY KEY, ID int NULL, id varchar(10) NULL, ID_1 int NULL)');
@@ -303,7 +305,7 @@ statement ok
 DETACH cs;
 
 statement ok
-SELECT mssql_exec('cs_master', 'ALTER DATABASE CaseOnlyCols SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CaseOnlyCols');
+SELECT mssql_exec('cs_master', 'ALTER DATABASE CaseOnlyCols_{MSSQL_TEST_RUN} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE CaseOnlyCols_{MSSQL_TEST_RUN}');
 
 statement ok
 DETACH cs_master;

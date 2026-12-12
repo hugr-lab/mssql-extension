@@ -25,6 +25,8 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS sp (TYPE mssql);
 
@@ -40,7 +42,7 @@ statement ok
 SET mssql_insert_use_bcp = false;
 
 statement ok
-SELECT mssql_exec('sp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%StmtPlans%'' AND t.text NOT LIKE ''%dm_exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('sp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%StmtPlans%'' AND t.text NOT LIKE ''%dm_exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 # 20 inserts of 900 rows each, fresh values every time: 3 columns -> 333 rows a
 # statement -> 3 statements each (333, 333, 234) -> 60 distinct statement texts,
@@ -59,7 +61,7 @@ SELECT count(*) FROM sp.dbo.StmtPlans;
 18000
 
 query II
-SELECT objtype, cnt FROM mssql_scan('sp', 'SELECT p.objtype, COUNT(*) AS cnt FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) s WHERE s.text LIKE ''%INSERT INTO%StmtPlans%'' AND s.text NOT LIKE ''%dm_exec%'' GROUP BY p.objtype') ORDER BY objtype;
+SELECT objtype, cnt FROM mssql_scan('sp', 'SELECT p.objtype, COUNT(*) AS cnt FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) s WHERE s.text LIKE ''%INSERT INTO%StmtPlans%'' AND s.text NOT LIKE ''%dm_exec%'' AND s.dbid = DB_ID() GROUP BY p.objtype') ORDER BY objtype;
 ----
 Prepared	2
 
@@ -69,7 +71,7 @@ Prepared	2
 # line they compile at the cheap end all the same; this pins the fact, not a
 # goal.
 statement ok
-SELECT mssql_exec('sp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%StmtPlans%'' AND t.text NOT LIKE ''%dm_exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('sp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%StmtPlans%'' AND t.text NOT LIKE ''%dm_exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 loop i 0 5
 
@@ -84,7 +86,7 @@ SELECT count(*) FROM sp.dbo.StmtPlans WHERE id >= 100000;
 1500
 
 query II
-SELECT objtype, cnt FROM mssql_scan('sp', 'SELECT p.objtype, COUNT(*) AS cnt FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) s WHERE s.text LIKE ''%INSERT INTO%StmtPlans%'' AND s.text NOT LIKE ''%dm_exec%'' GROUP BY p.objtype') ORDER BY objtype;
+SELECT objtype, cnt FROM mssql_scan('sp', 'SELECT p.objtype, COUNT(*) AS cnt FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) s WHERE s.text LIKE ''%INSERT INTO%StmtPlans%'' AND s.text NOT LIKE ''%dm_exec%'' AND s.dbid = DB_ID() GROUP BY p.objtype') ORDER BY objtype;
 ----
 Adhoc	5
 
