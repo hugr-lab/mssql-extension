@@ -676,6 +676,30 @@ static std::string HandshakeError(const TlsTdsContext &tls) {
 	return "TLS handshake failed: " + tls.GetLastError();
 }
 
+// What a refused policy means for the user: the post-quantum policy's, or a group list's.
+static std::string KeyExchangeRefusalAdvice(const TlsOptions &options, bool pq) {
+	if (!pq) {
+		return "The server may share none of these key exchange groups";
+	}
+	return "The server agreed to no post-quantum key exchange (allowed: " + options.required_groups +
+		   ", TLS 1.3 at least). Its TLS library must have ML-KEM: OpenSSL 3.5 or later under SQL Server on "
+		   "Linux, the ML-KEM groups enabled in Schannel on Windows. Without TlsKeyExchange=pq the "
+		   "connection uses what the server has";
+}
+
+// A close has other causes too, which look the same from here; one attempt without the option tells them
+// apart. Only a TLS-first connection can meet the two named (review of #732: the hint named Encrypt=Strict
+// under Encrypt=true as well).
+static std::string ClosedUnderPolicyHint(bool strict) {
+	std::string text = ". If the connection also fails without TlsKeyExchange, something else fails first";
+	if (strict) {
+		text +=
+			": under Encrypt=Strict a server older than SQL Server 2022, or one with no certificate "
+			"configured for strict connections (errorlog 17821), closes the same way";
+	}
+	return text + ". Fix that, then try the option again";
+}
+
 // Spec 098 D6: a handshake that failed under a key exchange policy (TlsKeyExchange). Two shapes: the
 // handshake completed on a group the policy does not allow, or -- the usual one -- the server shared none of
 // the offered groups and aborted it, which OpenSSL reports as a bare handshake failure.
@@ -690,25 +714,9 @@ static std::string KeyExchangePolicyError(const TlsTdsContext &tls, const TlsOpt
 	std::string text =
 		"TLS handshake failed under " + policy + ": " +
 		(closed ? std::string("the server closed the connection before a TLS handshake") : tls.GetLastError()) + ". ";
-	if (pq) {
-		text += "The server agreed to no post-quantum key exchange (allowed: " + options.required_groups +
-				", TLS 1.3 at least). Its TLS library must have ML-KEM: OpenSSL 3.5 or later under SQL Server on "
-				"Linux, the ML-KEM groups enabled in Schannel on Windows. Without TlsKeyExchange=pq the "
-				"connection uses what the server has";
-	} else {
-		text += "The server may share none of these key exchange groups";
-	}
+	text += KeyExchangeRefusalAdvice(options, pq);
 	if (closed) {
-		// The other causes of a close look the same from here; one attempt without the option tells them apart.
-		text += ". If the connection also fails without TlsKeyExchange, something else fails first";
-		if (strict) {
-			// Only a TLS-first connection can meet these two (review of #732: the hint named Encrypt=Strict
-			// under Encrypt=true as well).
-			text +=
-				": under Encrypt=Strict a server older than SQL Server 2022, or one with no certificate "
-				"configured for strict connections (errorlog 17821), closes the same way";
-		}
-		text += ". Fix that, then try the option again";
+		text += ClosedUnderPolicyHint(strict);
 	}
 	return text;
 }

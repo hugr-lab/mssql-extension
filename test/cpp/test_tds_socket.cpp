@@ -840,7 +840,8 @@ enum class StrictFault { None, Silent, CloseOnHello };
 struct StrictSeen {
 	int first_byte = -1;  // of the connection: 0x16 is a TLS handshake record
 	bool handshake_done = false;
-	std::string offered;  // the client's ALPN list, wire form
+	std::string server_name;  // the SNI the client sent; empty when it sent none
+	std::string offered;	  // the client's ALPN list, wire form
 	Bytes application;
 };
 
@@ -871,6 +872,13 @@ struct StrictSetup {
 
 void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSetup setup,
 					 StrictSeen &seen);
+
+//! Records the SNI of the ClientHello (the callback runs only when the client sent one).
+int NoteServerName(SSL *ssl, int *, void *arg) {
+	const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+	static_cast<StrictSeen *>(arg)->server_name = name ? name : "";
+	return SSL_TLSEXT_ERR_OK;
+}
 
 void ServeStrict(int fd, const ServerIdentity &identity, StrictFault fault, std::string select, StrictSeen &seen) {
 	ServeStrictWith(fd, identity, fault, std::move(select), StrictSetup(), seen);
@@ -912,6 +920,8 @@ void ServeStrictWith(int fd, const ServerIdentity &identity, StrictFault fault, 
 	}
 	StrictAlpn alpn{std::move(select), &seen};
 	SSL_CTX_set_alpn_select_cb(ctx, SelectAlpn, &alpn);
+	SSL_CTX_set_tlsext_servername_callback(ctx, NoteServerName);
+	SSL_CTX_set_tlsext_servername_arg(ctx, &seen);
 	SSL *ssl = SSL_new(ctx);
 	SSL_set_fd(ssl, fd);
 	seen.handshake_done = SSL_accept(ssl) == 1;
@@ -1278,6 +1288,72 @@ void TestKeyExchangePolicy() {
 #else
 	std::cout << "  (skipped: this OpenSSL has no ML-KEM; the pinned one is 3.5 or later)" << std::endl;
 #endif
+}
+
+//! Spec 098, open question 10: the SNI is HostNameInCertificate when that is set (go-mssqldb's rule), the
+//! caller's name otherwise, and in both cases only a DNS host name (RFC 6066): a name that is none is not
+//! sent, and with no name at all there is no SNI. Shown on the TLS-first framing; the rule is
+//! TlsImpl::WrapSocket's, which both framings go through. The cases are microsoft/mssql-rs's
+//! (sni_names_are_dns_host_names_only) and the pattern, which theirs lets through.
+void TestServerNameIndication(const ServerIdentity &identity) {
+	std::cout << "SNI: HostNameInCertificate when it is set, else the caller's name; DNS host names only" << std::endl;
+	// The certificate is not verified here: what is asserted is the name the server was SENT ("" = none: the
+	// server's callback runs only for a ClientHello that carries one). The socket is dialled as 127.0.0.1.
+	auto sent = [&identity](const std::string &caller_name, const std::string &host_name_in_certificate) {
+		Pair pair;
+		StrictSeen seen;
+		std::thread server(ServeStrict, pair.peer, std::cref(identity), StrictFault::None, std::string("tds/8.0"),
+						   std::ref(seen));
+		pair.peer = -1;
+		TlsOptions options;
+		options.verify_certificate = false;
+		options.alpn = TDS_8_ALPN;
+		options.expected_host = host_name_in_certificate;
+		uint8_t packet_id = 1;
+		const bool enabled = pair.socket.EnableTls(packet_id, 5000, caller_name, options, TlsFraming::Direct);
+		pair.socket.Close();
+		server.join();
+		return enabled ? seen.server_name : std::string("<no handshake: ") + pair.socket.GetLastError() + ">";
+	};
+	const std::string dialled = "gateway.example.net";	// what the caller passes: the host it connected to
+
+	Check(sent("", "sql.example.com") == "sql.example.com",
+		  "HostNameInCertificate set: it is the SNI (" + sent("", "sql.example.com") + ")");
+	Check(sent(dialled, "sql.example.com") == "sql.example.com",
+		  "and it wins over the caller's name (the host dialled, the routed host, the Azure AD path's)");
+	Check(sent(dialled, "") == dialled, "the caller's name is sent when the option is not set");
+	Check(sent("localhost", "") == "localhost", "localhost is a host name");
+
+	// An address is no server name, wherever it comes from. Until this, an address that was DIALLED went out
+	// as the SNI.
+	Check(sent("", "").empty(), "an address dialled and nothing else: no SNI is sent (" + sent("", "") + ")");
+	for (const char *address : {"10.1.2.3", "::1", "[::1]", "fe80::1%en0"}) {
+		Check(sent(dialled, address) == dialled && sent("", address).empty(),
+			  std::string("an address in HostNameInCertificate is not sent: ") + address + " (" +
+				  sent(dialled, address) + ")");
+		Check(sent(address, "").empty(), std::string("nor as the caller's name: ") + address);
+	}
+
+	// A pattern is a value the option takes for verification and names no server: a gateway that routes by
+	// SNI must go on getting the name dialled (review of #754).
+	Check(sent("myserver.privatelink.example.net", "*.database.windows.net") == "myserver.privatelink.example.net" &&
+			  sent("", "*.database.windows.net").empty(),
+		  "a wildcard in HostNameInCertificate is not sent as the SNI: the caller's name is");
+
+	Check(sent("", "sql.example.com.") == "sql.example.com" && sent("sql.example.com.", "") == "sql.example.com",
+		  "a trailing dot is dropped (" + sent("", "sql.example.com.") + ")");
+	Check(sent(dialled, ".") == dialled && sent(".", "").empty(), "a name of dots alone is none");
+	Check(sent(dialled,
+			   "b\xC3\xBC"
+			   "cher.example") == dialled &&
+			  sent("b\xC3\xBC"
+				   "cher.example",
+				   "")
+				  .empty(),
+		  "a name that is not ASCII is not sent");
+	const std::string with_nul("sql\0.example", 12);
+	Check(sent(dialled, with_nul) == dialled && sent(with_nul, "").empty(),
+		  "a name holding a NUL is not sent, nor its part before the NUL (" + sent(with_nul, "") + ")");
 }
 
 //! Spec 098 D3: ServerCertificate. The server's certificate must be the one in the file, byte for byte, and
@@ -1872,6 +1948,7 @@ int main() {
 	TestStrictTls(identity);
 	TestKeyExchangePolicy();
 	TestServerCertificatePin(identity);
+	TestServerNameIndication(identity);
 	TestTheRest(identity);
 #ifndef TDS_SOCKET_TEST_NO_TRANSPORT
 	TestTransport();

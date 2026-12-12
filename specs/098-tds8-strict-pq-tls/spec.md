@@ -366,8 +366,12 @@ reason to ask for more.
 
 `website/docs/connection/index.md` gets a section: what `Encrypt=Strict` is, what the server needs (2022+,
 a certificate the client trusts), and for a post-quantum key exchange what the server's TLS library needs
--- on Windows, Schannel's ML-KEM groups (Windows Server 2025 / Windows 11 24H2 with the 2026 updates,
-`Enable-TlsEccCurve -Name "X25519_MLKEM768" -Position 0`) [doc]; on Linux, the OpenSSL the host provides: 3.5 or later [measured], which no SQL Server
+-- on Windows, Schannel's ML-KEM groups [doc: § References, 1 -- Windows Server 2025 from KB5099536 (14 July
+2026, build 26100.33158), Windows 11 24H2 / 25H2 from KB5089573 and 26H1 from KB5095091; the groups
+`X25519_MLKEM768`, `SecP256r1_MLKEM768`, `SecP384r1_MLKEM1024`; configured like other TLS curves by Group
+Policy, MDM or the TLS PowerShell cmdlets, default state not given. The post names no cmdlet:
+`Enable-TlsEccCurve -Name "X25519_MLKEM768" -Position 0` is from the maintainer's first message, not from
+it]; on Linux, the OpenSSL the host provides: 3.5 or later [measured], which no SQL Server
 image ships today (2025's is 3.0.13). It says plainly that the client-side Schannel setting does nothing for this extension, which
 brings its own OpenSSL on every platform; that `TlsKeyExchange=pq` covers the SQL session only and not the
 Azure AD token requests (§ D8); and that `Encrypt=false` is not the drivers' `Optional` (§ D1).
@@ -439,7 +443,8 @@ login. Microsoft's edge is not uniform; this is a measurement, not a property.
 
 - `TlsFraming::Direct` in `TdsSocket::EnableTls`; ALPN as plain data on `TlsOptions`, set by
   `EstablishSession` (the TLS layer learns no TDS version). LOGIN7's version rides `Login7Features`, which
-  every builder already takes; `AcceptAcknowledgedVersion` checks the LOGINACK at the three login sites.
+  every builder already takes; `AcceptAcknowledgedVersion` checks the LOGINACK at the three login sites
+  (since PR 8 it only notes another version, as a warning; since the split it is `NoteAcknowledgedVersion`).
   D2a's `AppendLogin7Prefix` and `TdsVersionFor(EncryptMode)` were NOT built: the version became one more
   field of `Login7Features`, and no shared-prefix function was added.
 - **ALPN:** a missing selection is accepted and logged, another protocol refused; decided on the 2025
@@ -655,7 +660,13 @@ are answered, each below.
     refuse `localhost` or an IP; go-mssqldb sends `HostNameInCertificate`. Send that when it is set
     (review of #728)? This predates the spec and changes TDS 7.4 connections too.
     **Answered (same review): yes**, send `HostNameInCertificate` as the SNI when it is set, as go-mssqldb
-    does, in a small PR of its own (it changes TDS 7.4 connections too). *Not built yet.*
+    does, in a small PR of its own (it changes TDS 7.4 connections too). *Built: PR 9* (`TlsImpl::WrapSocket`: the
+    option's name when set and not an IP literal, else the caller's; it wins over the Azure AD path's own
+    SNI and applies to every hop, as the option does for verification). A wildcard pattern or a bracketed
+    address in the option is not a server name either and is not sent (review of #754). *PR 11:* one rule,
+    `SniHostName`, for whichever name is sent -- the option's or the host dialled -- after comparing with
+    microsoft/mssql-rs's `sni_host_name`: a DNS host name only (no address, no pattern, no trailing dot,
+    ASCII, no NUL), else no SNI. An address that was dialled used to be sent as the SNI.
 11. D8: the Azure AD token requests stay outside `TlsKeyExchange=pq` (built; § D8 says what that leaves
     exposed). Confirm, or apply `pq` there once Microsoft's endpoint has a post-quantum group (review of
     #726)?
@@ -692,3 +703,30 @@ in § Open questions, 8 to 13.
 | 2806-12: `EncryptMode` on `TlsOptions` against the layering claim | spec | `ConnectionSecurity` on the connection; `TlsOptions` keeps what the TLS layer acts on |
 | 2805-1: `SSL_get0_group_name` is OpenSSL 3.2's; two lanes build on 3.0 | `ubuntu:24.04`'s `ssl.h` has no such function; the fallback compiled there and gave `x25519` | `NegotiatedGroupName` with the 3.0 fallback; the test's ML-KEM assertion only from 3.5 |
 | 2805-2: D1 / D2 against D2a | spec | as 2806-2 |
+
+## References
+
+Read 2026-12-09; what each is used for here.
+
+1. Microsoft Security Community Blog, "New Windows Features to Secure Today's Data in a Post-Quantum World",
+   2 June 2026, updated 14 July 2026 (version 3.0).
+   <https://techcommunity.microsoft.com/blog/microsoft-security-blog/new-windows-features-to-secure-today%E2%80%99s-data-in-a-post-quantum-world/4523370>
+   The source for the Windows half of "what the server's TLS library needs" (D7, the website): TLS hybrid
+   key exchange with ML-KEM groups, the updates that carry it on Windows Server 2025 and Windows 11, the
+   three group names, and that it is configured like other TLS curves. It does not mention SQL Server or
+   TDS, does not say whether TLS 1.3 is required, and gives no command. So it does not replace E3's
+   Windows half: whether SQL Server on such a Windows agrees on a hybrid group with this extension, under
+   `Encrypt=Strict`, is still to be measured.
+2. Microsoft Security Blog, "Building your cryptographic inventory: A customer strategy for cryptographic
+   posture management", 16 April 2026.
+   <https://www.microsoft.com/en-us/security/blog/2026/04/16/building-your-cryptographic-inventory-a-customer-strategy-for-cryptographic-posture-management/>
+   Background for R2 / D5: an inventory wants the protocol versions and algorithms in actual use, from
+   runtime among other places. `mssql_pool_stats`' TLS columns are this extension's runtime answer for its
+   own connections. The post names network-level tools (Defender for Endpoint, Azure Network Watcher) and
+   says nothing of key exchange groups, SQL Server or a client-side report.
+3. Alfred Menezes, University of Waterloo, "A Gentle Introduction to Lattice-Based Cryptography", lecture
+   notes, version 3.7, 7 December 2026. <https://cryptography101.ca/latticecrypto>
+   Background on what the spec's "ML-KEM" is: Kyber (ML-KEM) and FrodoKEM, Dilithium (ML-DSA) and Falcon
+   (FN-DSA), built up from lattices, SIS, LWE and Module-SIS / Module-LWE, with the hardness of the
+   underlying problems. Read for its title page, abstract and contents only. Nothing in the design rests
+   on it: the extension chooses no algorithm of its own, it offers and checks the groups OpenSSL has.
