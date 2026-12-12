@@ -6,6 +6,11 @@
 # Under 40 MB the load is refused -- by the writer's reservation, or by DuckDB's own allocation where its chunks leave
 # too little --, never past the limit; the INSERT is atomic, so nothing lands, and the next load runs on a connection
 # of its own.
+#
+# The INSERT stages its first chunk in DuckDB before the threshold decides, so DuckDB's own allocation can refuse it
+# first. The COPY cases at the end stage nothing: there the writer's share alone decides, and each fails without the
+# change it covers -- a chunk past the limit encoded whole (no slices), and a row past it reserved by no one (review of
+# #777).
 
 require mssql
 
@@ -49,8 +54,38 @@ SELECT count(*), sum(length(v)) FROM bulkdb.dbo.memlimit_bulk;
 ----
 48	50331734
 
+# The COPY cases: an nvarchar(max) target, so every value goes in UTF-16 whatever the database's collation.
 statement ok
-SELECT mssql_exec('bulkdb', 'DROP TABLE dbo.memlimit_bulk');
+SELECT mssql_exec('bulkdb', 'IF OBJECT_ID(''dbo.memlimit_bulk_n'') IS NOT NULL DROP TABLE dbo.memlimit_bulk_n;
+	CREATE TABLE dbo.memlimit_bulk_n (id int NOT NULL, v nvarchar(max) NOT NULL)');
+
+statement ok
+SET memory_limit = '32MB';
+
+# A chunk of 2048 values of 16 KB is 64 MB in UTF-16: past the limit encoded whole, within the writer's share (8 MB
+# under 32 MB at one thread) a slice at a time.
+statement ok
+COPY (SELECT i::INT AS id, repeat('x', 16384) AS v FROM range(2048) t(i)) TO 'mssql://bulkdb/dbo/memlimit_bulk_n' (FORMAT 'bcp');
+
+query II
+SELECT count(*), sum(length(v)) FROM bulkdb.dbo.memlimit_bulk_n;
+----
+2048	33554432
+
+# One value of 20 MB is 40 MB in UTF-16: no slice holds it under 32 MB, and the writer's reservation refuses it --
+# DuckDB's buffer pool holds none of the source.
+statement error
+COPY (SELECT 0::INT AS id, repeat('x', 20971520) AS v) TO 'mssql://bulkdb/dbo/memlimit_bulk_n' (FORMAT 'bcp');
+----
+<REGEX>:.*memory_limit leaves.*
+
+query I
+SELECT count(*) FROM bulkdb.dbo.memlimit_bulk_n;
+----
+2048
+
+statement ok
+SELECT mssql_exec('bulkdb', 'DROP TABLE dbo.memlimit_bulk; DROP TABLE dbo.memlimit_bulk_n');
 
 statement ok
 DETACH bulkdb;

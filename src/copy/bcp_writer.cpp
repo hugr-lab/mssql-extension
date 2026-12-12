@@ -114,7 +114,10 @@ BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vect
 	// The cap is what stops a very wide table from re-creating the old problem
 	// across N writers. Past it, growth finds the real size.
 	static constexpr size_t MAX_INITIAL_RESERVE = 8u * 1024 * 1024;
-	ReserveAccumulator(MinValue<size_t>(est_buffer, MAX_INITIAL_RESERVE));
+	// Spec 099 D7: and no more than the writer's share and a frame, as ReserveAccumulator caps its growth: under a
+	// tight limit eight writers reserving 8 MB each refused a load that fits (review of #777).
+	ReserveAccumulator(MinValue<size_t>(MinValue<size_t>(est_buffer, MAX_INITIAL_RESERVE),
+										write_budget_ + conn_.GetNegotiatedPacketSize()));
 
 	// D4 (spec 054): every row encodes every target column, so per-family
 	// value counts are rows × per-family column counts — precompute the
@@ -608,11 +611,12 @@ void BCPWriter::ReserveAccumulator(size_t bytes) {
 
 void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 	// Spec 099 D7: each row's encoded size estimated, column by column of the target -- a string as its wire type takes
-	// it (an nvarchar's UTF-16 at most twice its UTF-8 bytes, a UTF-8 varchar's or a binary's its bytes), a sql_variant
-	// at its most (8016), a vector at four bytes an element, anything else 24, each with 20 of framing (the codec sizes
-	// a value's room at its worst case before it trims it) --, so a chunk is encoded a slice of rows at a time within
-	// the budget, the accumulator drained before a slice it could not hold beside what it holds. A row past the budget
-	// is a slice of its own. An estimate short of the truth lets the accumulator grow, reserved after the fact.
+	// it (an nvarchar's UTF-16 at most twice its UTF-8 bytes, a UTF-8 varchar's or a binary's its bytes, a geometry's
+	// MS-SSCLRT at most half again its WKB and 27), a sql_variant at its most (8016), a vector at four bytes an
+	// element, anything else 24, each with 20 of framing (the codec sizes a value's room at its worst case before it
+	// trims it) --, so a chunk is encoded a slice of rows at a time within the budget, the accumulator drained before a
+	// slice it could not hold beside what it holds. A row past the budget is a slice of its own. An estimate short of
+	// the truth lets the accumulator grow, reserved after the fact.
 	const idx_t count = chunk.size();
 	vector<idx_t> row_bytes(count, 0);
 	bool sliceable = false;
@@ -625,15 +629,21 @@ void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
 		Vector &vector = chunk.data[static_cast<idx_t>(source)];
 		const LogicalType &type = vector.GetType();
 		if (type.InternalType() == PhysicalType::VARCHAR) {
+			// An xml target goes as nvarchar(max) (WriteTypeInfo), so in UTF-16 too. A geometry / geography's
+			// MS-SSCLRT, built from its WKB, is at most half again as long and 27 bytes of header: a multipoint's point
+			// is 30 bytes there (16 of coordinates, a figure's 5, a shape's 9) against 21 in WKB (review of #777).
 			const bool utf16 = col.tds_type_token == tds::TDS_TYPE_NVARCHAR ||
-							   col.tds_type_token == tds::TDS_TYPE_NCHAR || col.tds_type_token == tds::TDS_TYPE_NTEXT;
-			const idx_t per_byte = utf16 ? 2 : 1;
+							   col.tds_type_token == tds::TDS_TYPE_NCHAR || col.tds_type_token == tds::TDS_TYPE_NTEXT ||
+							   col.tds_type_token == tds::TDS_TYPE_XML;
+			const bool ssclrt = col.IsSpatial() && !col.spatial_native;
+			const idx_t times = utf16 ? 4 : (ssclrt ? 3 : 2);  // halves
+			const idx_t header = ssclrt ? 27 : 0;
 			UnifiedVectorFormat format;
 			vector.ToUnifiedFormat(format);
 			const auto *values = UnifiedVectorFormat::GetData<string_t>(format);
 			for (idx_t r = 0; r < count; r++) {
 				const idx_t at = format.sel->get_index(r);
-				row_bytes[r] += 20 + (format.validity.RowIsValid(at) ? values[at].GetSize() * per_byte : 0);
+				row_bytes[r] += 20 + (format.validity.RowIsValid(at) ? values[at].GetSize() * times / 2 + header : 0);
 			}
 			sliceable = true;
 			continue;
