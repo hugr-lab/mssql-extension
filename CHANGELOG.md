@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A bulk load's encoded rows stay within DuckDB's `memory_limit`** (spec 099 D7). COPY, CTAS and an INSERT past its threshold now encode a chunk in slices within the writer's share of the limit, reserved with DuckDB, and drain the writer's buffer before a slice it could not hold.
+
+  Measured on an INSERT of 403 MB of 19 KB values:
+  - the writer's buffer peaked at 32 MB, where it had reached 315 MB;
+  - the process peaked at 203 MB, where it had reached 510 MB;
+  - under `memory_limit = '200MB'` the INSERT runs at 199 MB, where it ran to 515 MB.
+
+  A load whose chunks the limit cannot hold is refused cleanly rather than run past the limit; an INSERT rolls back.
 - **A scan of large values stays within DuckDB's `memory_limit`** (spec 099, issue #536). The token parser's buffer and the column staging are now reserved with DuckDB before they grow, and a chunk of large values closes at the limit's share. A chunk's string heap is asked for exactly when its 3x bound would not fit.
 
   Measured on 380 MB of 19 KB `varchar(max)` values, the process's peak:

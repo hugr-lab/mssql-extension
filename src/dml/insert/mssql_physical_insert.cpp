@@ -40,6 +40,12 @@ MSSQLInsertGlobalSinkState::MSSQLInsertGlobalSinkState(ClientContext &context, c
 													   const MSSQLInsertBulkPlan &bulk)
 	: total_rows_inserted(0), returned(false), return_chunk(return_chunk_flag), result_chunk_index(0) {
 	executor = make_uniq<MSSQLInsertExecutor>(context, target, config);
+	{
+		mssql::BulkLoadSessionParams accounted;
+		mssql::AccountBulkLoadMemory(accounted, context);  // spec 099 D7
+		buffers = accounted.buffers;
+		write_budget = accounted.write_budget;
+	}
 
 	// Build returning column indices from target
 	if (return_chunk) {
@@ -151,6 +157,8 @@ mssql::BulkLoadSessionParams SessionParams(const MSSQLInsertGlobalSinkState &gst
 	// Spec 070 W2: hold extra writers until the shared one has landed a full
 	// rowgroup on a clustered columnstore target; a heap fans out at once.
 	params.warmup_gate = bulk.shape == MSSQLIndexKind::CLUSTERED_COLUMNSTORE;
+	params.buffers = gstate.buffers;  // spec 099 D7
+	params.write_budget = gstate.write_budget;
 	return params;
 }
 
