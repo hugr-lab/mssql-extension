@@ -205,6 +205,10 @@ Integrates with DuckDB's secret manager for credential storage.
 | `password` | VARCHAR | Yes | Redacted in duckdb_secrets() |
 | `use_encrypt` | BOOLEAN | No | TLS encryption (default: true) |
 | `encrypt` | VARCHAR | No | `'false'` / `'true'` / `'strict'` (spec 098: TDS 8.0, TLS before any TDS byte). Decides over `use_encrypt` when given; a contradiction between the two is refused at CREATE SECRET |
+| `trust_server_certificate` | BOOLEAN | No | Spec 074. `true` accepts any certificate (default: false, the chain and the name are verified). Refused beside `encrypt 'strict'` and beside `server_certificate` |
+| `host_name_in_certificate` | VARCHAR | No | Spec 074. The name the certificate must carry when it differs from `host` |
+| `server_certificate` | VARCHAR | No | Spec 098. An absolute path to a file (PEM or DER) holding the ONE certificate the server may present; it replaces the chain, name and date checks. The secret stores the path; the file is read at ATTACH |
+| `tls_key_exchange` | VARCHAR | No | Spec 098. `'any'` (default), `'pq'` (needs `encrypt 'strict'`: TLS 1.3 with a post-quantum group, or no connection), or a list of OpenSSL group names |
 | `catalog` | BOOLEAN | No | Catalog integration (default: true). Set false for serverless/restricted databases |
 
 ### Usage

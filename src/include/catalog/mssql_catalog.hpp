@@ -410,6 +410,13 @@ public:
 		}
 	}
 
+	//! Spec 098: true for the FIRST caller, false ever after. A login's warning (a strict login the server
+	//! acknowledged as another TDS version than 8.0) is logged once for the catalog, not once per pooled
+	//! connection: they all say the same thing.
+	bool ClaimLoginWarning() {
+		return !login_warning_logged_.exchange(true, std::memory_order_relaxed);
+	}
+
 	//! Spec 060: the collation to give varchar columns a statement is about to
 	//! create, or empty for "emit no COLLATE clause". Every path that creates a
 	//! table — CREATE TABLE, CTAS, COPY — must reach the same answer, so the rule
@@ -631,6 +638,7 @@ private:
 
 	// Issue #225: -1 = not observed yet, 0 = declined, 1 = granted.
 	std::atomic<int8_t> utf8_support_acked_{-1};
+	std::atomic<bool> login_warning_logged_{false};	 // see ClaimLoginWarning()
 
 	//===----------------------------------------------------------------------===//
 	// Internal Methods

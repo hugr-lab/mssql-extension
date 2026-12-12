@@ -18,6 +18,13 @@ env:
   MSSQL_TEST_DB: master
 
 jobs:
+  # Spec 098 R1-c: Kerberos under Encrypt=Strict, once per release (review of #741). `release` needs it:
+  # a failed run stops Publish Release (owner's answer). The stack's server answers every Kerberos login
+  # with 18452 and the steps pass on that answer, so this trips on a regression in the TLS-first path.
+  kerberos-strict:
+    name: Kerberos under Encrypt=Strict
+    uses: ./.github/workflows/kerberos.yml
+
   # ============================================================================
   # Lint Job - Check code formatting
   # ============================================================================
@@ -798,7 +805,7 @@ jobs:
   release:
     name: Publish Release
     runs-on: ubuntu-latest
-    needs: [smoke-test, smoke-test-windows, integration-test]
+    needs: [smoke-test, smoke-test-windows, integration-test, kerberos-strict]
     permissions:
       contents: write
     steps:

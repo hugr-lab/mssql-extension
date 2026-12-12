@@ -27,6 +27,7 @@ there is no build step to break.
 import os
 import socket
 import socketserver
+import ssl
 import struct
 import sys
 
@@ -42,6 +43,26 @@ TOKEN_ENVCHANGE = 0xE3
 TOKEN_DONE = 0xFD
 ENVCHANGE_ROUTING = 20
 ENCRYPT_NOT_SUP = 0x02
+
+# Spec 098 R1-c: with a certificate, a client that opens with TLS (Encrypt=Strict, TDS 8.0) is answered
+# inside TLS: the handshake first, ALPN tds/8.0 selected, then the same PRELOGIN and LOGIN7 exchange. A
+# client that opens with a PRELOGIN packet is answered in the clear, as before. So one gateway serves the
+# stack's TDS 7.4 step and its strict one.
+STRICT_CERT = os.environ.get("STRICT_CERT", "")
+STRICT_KEY = os.environ.get("STRICT_KEY", "")
+TLS_HANDSHAKE_RECORD = 0x16
+
+
+def strict_context():
+    if not STRICT_CERT:
+        return None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(STRICT_CERT, STRICT_KEY)
+    context.set_alpn_protocols(["tds/8.0"])
+    return context
+
+
+STRICT_CONTEXT = strict_context()
 
 
 def log(msg):
@@ -122,20 +143,31 @@ class Handler(socketserver.BaseRequestHandler):
         peer = "%s:%d" % self.client_address[:2]
         log("connection from %s" % peer)
         try:
-            pkt_type, _ = read_message(self.request)
+            conn = self.request
+            first = conn.recv(1, socket.MSG_PEEK)
+            if not first:
+                return
+            if first[0] == TLS_HANDSHAKE_RECORD:
+                if STRICT_CONTEXT is None:
+                    log("  <- a TLS ClientHello, and no certificate configured: closing")
+                    return
+                conn = STRICT_CONTEXT.wrap_socket(conn, server_side=True)
+                log("  <- TLS first (TDS 8.0): %s, ALPN %s" % (conn.version(), conn.selected_alpn_protocol()))
+            pkt_type, _ = read_message(conn)
             if pkt_type is None:
                 return
             log("  <- PRELOGIN (type 0x%02x)" % pkt_type)
-            self.request.sendall(frame(prelogin_response()))
-
-            pkt_type, payload = read_message(self.request)
+            conn.sendall(frame(prelogin_response()))
+            pkt_type, payload = read_message(conn)
             if pkt_type is None:
                 return
             # The client only gets here after asking the KDC for a ticket for
             # OUR SPN -- that request is the first half of what this test proves.
             log("  <- LOGIN7 (type 0x%02x, %d bytes payload)" % (pkt_type, len(payload)))
             log("  -> ROUTING to %s:%d" % (ROUTE_TO_HOST, ROUTE_TO_PORT))
-            self.request.sendall(frame(routing_response(ROUTE_TO_HOST, ROUTE_TO_PORT)))
+            conn.sendall(frame(routing_response(ROUTE_TO_HOST, ROUTE_TO_PORT)))
+        except ssl.SSLError as exc:
+            log("  TLS handshake failed: %s" % exc)
         except (ConnectionResetError, BrokenPipeError) as exc:
             log("  peer went away: %s" % exc)
 
