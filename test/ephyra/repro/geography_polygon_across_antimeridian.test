@@ -1,0 +1,53 @@
+# name: test/ephyra/repro/geography_polygon_across_antimeridian.test
+# description: a geography polygon across the antimeridian is written as the rest of the globe, also when it was read from the server (found with ephyra, property spatial)
+# group: [insert]
+
+# Expected: docs/type-mapping.md, "Writing geometry / geography": "every polygon is written as the
+# smaller part of the sphere ... so a polygon larger than a hemisphere cannot be written". A 2 x 1
+# degree polygon over the 180th meridian, copied from one table to another through DuckDB, keeps
+# its area (24 619 km2) and still holds the point (180, 0.5).
+# Actual (aac76d55): the copy holds the ring reversed -- the whole globe but the polygon, area
+# 5.1e14 m2, valid, the larger-than-a-hemisphere flag clear -- on the statement path and the bulk
+# path alike. The ring's direction is decided in the longitude / latitude plane (specs/093 says so:
+# "A ring across the antimeridian is oriented by its planar area, as GDAL does: documented"; the
+# user documentation does not mention it), where this ring, counterclockwise on the sphere, runs clockwise.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS epham (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('epham', 'DROP TABLE IF EXISTS dbo.eph_am_src, dbo.eph_am_dst');
+
+statement ok
+SELECT mssql_exec('epham', 'CREATE TABLE dbo.eph_am_src (id int NOT NULL PRIMARY KEY, g geography NULL)');
+
+statement ok
+SELECT mssql_exec('epham', 'CREATE TABLE dbo.eph_am_dst (id int NOT NULL PRIMARY KEY, g geography NULL)');
+
+statement ok
+SELECT mssql_exec('epham', 'INSERT INTO dbo.eph_am_src VALUES (1, geography::STGeomFromText(''POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))'', 4326))');
+
+# the server's own value: the small polygon
+query IIT
+SELECT * FROM mssql_scan('epham', 'SELECT CAST(g.STArea() / 1000000 AS int) AS km2, g.STContains(geography::Point(0.5, 180, 4326)) AS holds_180, g.STAsText() AS t FROM dbo.eph_am_src');
+----
+24619	true	POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))
+
+# copied through DuckDB (not pushed whole: the value is read and written by the extension)
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+INSERT INTO epham.dbo.eph_am_dst SELECT id, g FROM epham.dbo.eph_am_src;
+
+query IIT
+SELECT * FROM mssql_scan('epham', 'SELECT CAST(g.STArea() / 1000000 AS int) AS km2, g.STContains(geography::Point(0.5, 180, 4326)) AS holds_180, g.STAsText() AS t FROM dbo.eph_am_dst');
+----
+24619	true	POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))
+
+statement ok
+SELECT mssql_exec('epham', 'DROP TABLE IF EXISTS dbo.eph_am_src, dbo.eph_am_dst');
