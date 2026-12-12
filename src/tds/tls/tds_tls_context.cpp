@@ -217,5 +217,9 @@ std::string TlsTdsContext::GetTlsVersion() const {
 	return impl_->tls ? impl_->tls->GetTlsVersion() : "";
 }
 
+std::string TlsTdsContext::GetKeyExchangeGroup() const {
+	return impl_->tls ? impl_->tls->GetKeyExchangeGroup() : "";
+}
+
 }  // namespace tds
 }  // namespace duckdb

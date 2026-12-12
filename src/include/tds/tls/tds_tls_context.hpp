@@ -111,6 +111,9 @@ public:
 	// Get TLS version string (for logging)
 	std::string GetTlsVersion() const;
 
+	// Get the negotiated key exchange group (for logging; spec 098)
+	std::string GetKeyExchangeGroup() const;
+
 private:
 	// PIMPL - hides mbedTLS types from header
 	std::unique_ptr<TlsTdsContextImpl> impl_;
