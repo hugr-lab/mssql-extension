@@ -148,6 +148,25 @@ inline bool IsKeyExchangeGroupList(const std::string &word) {
 	return word.find_first_not_of(allowed) == std::string::npos;
 }
 
+// Whether a group list holds one of OpenSSL's directives rather than group names: `DEFAULT` (OpenSSL 3.5's
+// "the default groups") or an entry beginning with `-` (its "remove this group"). OpenSSL takes both in a
+// group list, so the parse-time probe let them through, and the handshake check, which compares the
+// negotiated group with the list's names, then refused every connection: no group is called "DEFAULT"
+// (CodeRabbit's review of #727). A `-` inside a name stays allowed (P-256). `word` is lowercased.
+inline bool HasGroupListDirective(const std::string &word) {
+	size_t start = 0;
+	while (start <= word.size()) {
+		const size_t colon = word.find(':', start);
+		const size_t end = colon == std::string::npos ? word.size() : colon;
+		const std::string entry = word.substr(start, end - start);
+		if (entry == "default" || (!entry.empty() && entry[0] == '-')) {
+			return true;
+		}
+		start = end + 1;
+	}
+	return false;
+}
+
 // "" when the value can be used with this Encrypt mode, else the refusal's text. Refused before anything
 // is dialled, so no credential is sent on a connection that could not have met the policy.
 inline std::string ValidateKeyExchangePolicy(const std::string &raw, EncryptMode mode) {
@@ -166,6 +185,10 @@ inline std::string ValidateKeyExchangePolicy(const std::string &raw, EncryptMode
 	if (!IsKeyExchangeGroupList(word)) {
 		return "TlsKeyExchange must be 'any', 'pq' or a colon-separated list of key exchange group names "
 			   "(for example x25519:secp384r1).";
+	}
+	if (HasGroupListDirective(word)) {
+		return "TlsKeyExchange takes group names, not OpenSSL's directives: 'DEFAULT' and '-name' are not "
+			   "accepted. For OpenSSL's default groups, use TlsKeyExchange=any.";
 	}
 	return "";
 }

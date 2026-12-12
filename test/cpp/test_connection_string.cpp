@@ -92,9 +92,14 @@ void TestTrustServerCertificate() {
 	Check(Refusal("Server=h,1433;Database=d;User Id=u;Encrypt=;Password=p").find("Encrypt must be") == 0,
 		  "an empty Encrypt is refused");
 	// A missing ';' makes what follows part of the value: it must not come back in the message.
-	Check(Refusal("Server=h,1433;Database=d;User Id=u;Encrypt=strict Password=hunter2").find("hunter2") ==
-			  std::string::npos,
-		  "the refusal does not quote the value");
+	{
+		// Refused for its Encrypt value, which a missing ';' has run into a password: so the check below is
+		// about that value's message (an accepted string would answer "", which contains no password either).
+		// A Password of its own keeps the missing-field check from answering first.
+		const auto refusal = Refusal("Server=h,1433;Database=d;User Id=u;Password=p;Encrypt=strict Password=hunter2");
+		Check(refusal.find("Encrypt must be") == 0 && refusal.find("hunter2") == std::string::npos,
+			  "a missing ';' is refused, and the refusal does not quote the value (" + refusal + ")");
+	}
 	for (const char *key : {"encrypt", "ssl", "use_ssl"}) {
 		Check(Refusal(std::string("mssql://u:p@h:1433/d?") + key + "=strct")
 					  .find("Encrypt must be true, false or strict") == 0,

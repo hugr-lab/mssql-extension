@@ -1,13 +1,19 @@
 #!/bin/sh
 # Writes into /certs: ca.pem, and for sql.example.com and gateway.example.com a <name>.pem / <name>.key.
-# Idempotent: a volume that already holds them is left alone, so the servers keep the certificates the
-# client's CA file matches across a `compose up` of an existing stack.
+# Idempotent: a volume that already holds them, valid for another day, is left alone, so the servers keep
+# the certificates the client's CA file matches across a `compose up` of an existing stack. They are made
+# for 7 days: an older volume gets a new set, and the services, started after this one, take it up (the
+# SQL Server copies its certificate at every start; the gateway and the client read theirs at start).
 set -eu
 OUT=/certs
-if [ -f "$OUT/ca.pem" ] && [ -f "$OUT/sql.pem" ] && [ -f "$OUT/gateway.pem" ]; then
-    echo "[certs] already made"
+still_valid() {
+    [ -f "$1" ] && openssl x509 -checkend 86400 -noout -in "$1" > /dev/null 2>&1
+}
+if still_valid "$OUT/ca.pem" && still_valid "$OUT/sql.pem" && still_valid "$OUT/gateway.pem"; then
+    echo "[certs] already made, valid for another day at least"
     exit 0
 fi
+rm -f "$OUT"/*.pem "$OUT"/*.key
 cd "$OUT"
 openssl req -x509 -nodes -newkey rsa:2048 -subj "/CN=mssql-extension kerberos stack CA" \
     -keyout ca.key -out ca.pem -days 7 \

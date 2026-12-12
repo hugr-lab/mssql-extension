@@ -39,6 +39,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 // MSG_NOSIGNAL prevents SIGPIPE on Linux; macOS uses SO_NOSIGPIPE instead
 #ifndef MSG_NOSIGNAL
@@ -1248,6 +1249,17 @@ static std::string SystemReason(int code) {
 // runtime's either way: the BIO opens and reads with it.
 static bool ReadCertificateBytes(const std::string &path, std::string &bytes, std::string &error) {
 	static constexpr size_t LIMIT = 1024 * 1024;
+#ifndef _WIN32
+	// Only a regular file is opened. A FIFO with no writer would block the open itself, before the size
+	// limit could apply, and the ATTACH would never end (CodeRabbit's review of #727); a directory, a device
+	// are not certificate files either. stat() does not open the path, so it cannot block. A path that does
+	// not exist is left to the open below, which names the reason.
+	struct stat status;
+	if (::stat(path.c_str(), &status) == 0 && !S_ISREG(status.st_mode)) {
+		error = "the certificate file '" + path + "' cannot be read: it is not a regular file";
+		return false;
+	}
+#endif
 	errno = 0;
 	BIO *file = BIO_new_file(path.c_str(), "rb");
 	if (!file) {

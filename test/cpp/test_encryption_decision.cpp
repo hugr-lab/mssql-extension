@@ -127,6 +127,13 @@ void TestKeyExchangePolicy() {
 			  !ValidateKeyExchangePolicy("x25519,secp384r1", EncryptMode::Mandatory).empty() &&
 			  !ValidateKeyExchangePolicy("?x25519", EncryptMode::Mandatory).empty(),
 		  "anything but names and colons is refused");
+	for (const char *directive : {"DEFAULT", "default", "x25519:DEFAULT", "DEFAULT:-X25519", "x25519:-secp384r1"}) {
+		Check(ValidateKeyExchangePolicy(directive, EncryptMode::Strict).find("not OpenSSL's directives") !=
+				  std::string::npos,
+			  std::string("an OpenSSL directive in a group list is refused: ") + directive);
+	}
+	Check(ValidateKeyExchangePolicy("P-256:x25519", EncryptMode::Mandatory).empty(),
+		  "a '-' inside a group name is not a directive (P-256)");
 
 	TlsOptions none;
 	ApplyKeyExchangePolicy("any", none);

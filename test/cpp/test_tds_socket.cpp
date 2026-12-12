@@ -30,6 +30,7 @@ int main() {
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cerrno>
 #include <csignal>
@@ -1555,6 +1556,16 @@ void TestServerCertificatePin(const ServerIdentity &identity) {
 				  error.find("holds no certificate") == std::string::npos &&
 				  error.find("cannot be") != std::string::npos,
 			  "a directory is not 'a file with no certificate': the system's reason is given (" + error + ")");
+		// A FIFO with no writer: refused at once, not opened (the open would wait for a writer forever).
+		const std::string fifo = dir + "/no_writer.fifo";
+		Check(::mkfifo(fifo.c_str(), 0600) == 0, "a FIFO for the certificate path");
+		const auto start = std::chrono::steady_clock::now();
+		const bool loaded = duckdb::tds::LoadCertificateFile(fifo, refused, refused_sha, error);
+		const auto took =
+			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+		::unlink(fifo.c_str());
+		Check(!loaded && took < 1000 && error.find("not a regular file") != std::string::npos,
+			  "a FIFO is refused without being opened (" + std::to_string(took) + " ms: " + error + ")");
 		Check(!duckdb::tds::LoadCertificateFile(dir + "/absent.pem", refused, refused_sha, error) &&
 				  error.find("No such file") != std::string::npos,
 			  "a missing file says so (" + error + ")");
