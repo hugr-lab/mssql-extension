@@ -458,6 +458,11 @@ ATTACH 'Server=erp-server,1433;Database=ERP;User Id=sa;Password=pass;SchemaFilte
 - Use `^` and `$` anchors for exact matching: `^dbo$` matches only "dbo"
 - Without anchors, `dbo` matches "dbo", "dbo_archive", "test_dbo", etc.
 - Filters apply to catalog browsing, schema scans, and metadata loading
+- On a database whose collation is case-insensitive and folds ASCII letters in `LIKE` -- SQL Server's
+  default, and most languages' (measured on SQL Server 2022 and 2025) -- a simple filter also narrows what the
+  server lists. On a case-sensitive or binary collation, a Turkish or Azeri one (`i` / `I`), or one with
+  digraphs (Danish `aa`, Hungarian `cs`, Czech `ch`, Croatian `lj`, …), the server lists the whole catalog and
+  the filter is applied on the client alone, so the match stays case-insensitive everywhere
 - `mssql_scan()` and `mssql_exec()` bypass filters (raw SQL access)
 
 ### Connection Validation
@@ -531,6 +536,7 @@ In addition to options propagated from the secret / connection string, the follo
 | `lazy_validation`   | BOOLEAN | Skip the eager ATTACH-time credential check (default `false`)                |
 | `min_connections`   | BIGINT  | Connections to open at ATTACH, their logins in parallel (overrides `mssql_min_connections`). Refused beside `lazy_validation true`. Fewer than asked is logged as a WARNING, not an error |
 | `preload`           | BOOLEAN | Load the whole catalog's metadata at ATTACH, as `mssql_preload_catalog()` would (default `false`). Refused beside `lazy_validation true` or `catalog false`, and inside a transaction that has already used an MSSQL catalog |
+| `skip_on_error`     | BOOLEAN | When the catalog's metadata cannot be read (the server out of reach, a lost connection, a failed metadata query), a listing of every catalog (`duckdb_tables()`, `SHOW ALL TABLES`, `information_schema`) goes on without this one and logs a WARNING, instead of failing (default `false`: the listing fails, naming `DETACH` and this option). `SHOW TABLES FROM`, `EXPORT DATABASE` and `COPY FROM DATABASE` of this catalog are listings too: with the option they list or copy what could be read. A query of one of its tables still fails with the server's error |
 | `application_name`  | VARCHAR | Override LOGIN7 `program_name` for this ATTACH (also accepts `applicationname`) |
 
 ### Named Instances
@@ -541,6 +547,19 @@ SQL Server Browser (UDP 1434) at ATTACH time:
 ```sql
 ATTACH 'Server=myhost\SQLEXPRESS;Database=mydb;User Id=sa;Password=...' AS db (TYPE mssql);
 ```
+
+A secret takes the instance in its `host`, with no `port`:
+
+```sql
+CREATE SECRET express (TYPE mssql, host 'myhost\SQLEXPRESS', database 'mydb', user 'sa', password '...');
+ATTACH '' AS db (TYPE mssql, SECRET express);
+```
+
+**An explicit port wins over the instance name**, as in SqlClient: with `Server=myhost\SQLEXPRESS,1433`, or a
+secret's `port` beside such a `host`, the Browser is not asked and the connection goes to that port (1433 is the
+default instance, not `SQLEXPRESS`). The ATTACH logs a WARNING naming the instance and the port; leave the port out
+to reach the instance by its name. Named-instance resolution is available since v0.2.2 (DuckDB 1.5.5 and later);
+DuckDB 1.5.4 and older get mssql 0.2.1 or older from the community repository.
 
 In environments that strip outbound UDP 1434, set
 `mssql_named_instance_resolution = false` — a named instance then errors

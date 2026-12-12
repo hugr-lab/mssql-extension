@@ -1,0 +1,172 @@
+# name: test/sql/catalog/join_filter_collation.test
+# description: a join's single-value filter on a string column is not compared under the column's collation (issue #758)
+# group: [catalog]
+# issue: 758
+# When the build side of a range join reduces to one value, DuckDB pushes a plain comparison into the probe
+# scan (min == max, not wrapped in optional). Sent to the server, it was compared under the column's collation,
+# where the join compares DuckDB's way: on a case-insensitive varchar, 'B' and 'Z' are not < 'b' to the server
+# and are to DuckDB, so the join lost them. A comparison other than equality that a join pushes is now sent only
+# where the column orders as DuckDB orders it; elsewhere the join alone decides. Found by spec 094's X6. Since
+# spec 094 P0 a string's range goes as its UTF-8 bytes, never under the collation (join_filter_pushdown.test);
+# the checks below hold either way: no `[s] < @p0` reaches the server.
+# Environment variables required:
+#   MSSQL_TESTDB_DSN
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS jf (TYPE mssql);
+
+# The scan's own path: remote pushdown would take a whole join it can write.
+statement ok
+SET mssql_remote_pushdown = false;
+
+statement ok
+SELECT mssql_exec('jf', 'IF OBJECT_ID(''dbo.jf_str'') IS NOT NULL DROP TABLE dbo.jf_str; IF OBJECT_ID(''dbo.jf_num'') IS NOT NULL DROP TABLE dbo.jf_num;');
+
+statement ok
+SELECT mssql_exec('jf', 'CREATE TABLE dbo.jf_str (id int PRIMARY KEY, s varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL, n nvarchar(10) COLLATE Latin1_General_CI_AS NOT NULL); INSERT INTO dbo.jf_str VALUES (1,''B'',N''B''),(2,''Z'',N''Z''),(3,''a'',N''a''),(4,''b'',N''b''),(5,''c'',N''c''),(6,''A'',N''A'');');
+
+statement ok
+SELECT mssql_exec('jf', 'CREATE TABLE dbo.jf_num (id int PRIMARY KEY, k int NOT NULL); INSERT INTO dbo.jf_num SELECT TOP (200) n, n FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects) q;');
+
+statement ok
+SELECT mssql_exec('jf', 'IF OBJECT_ID(''dbo.jf_bin'') IS NOT NULL DROP TABLE dbo.jf_bin; CREATE TABLE dbo.jf_bin (id int PRIMARY KEY, b varbinary(8) NOT NULL); INSERT INTO dbo.jf_bin VALUES (1, 0x01), (2, 0x0100), (3, 0x0101), (4, 0x00FF), (5, 0x02);');
+
+statement ok
+SELECT mssql_invalidate_cache('jf');
+
+statement ok
+CREATE TABLE jf_local AS SELECT * FROM jf.dbo.jf_str;
+
+statement ok
+CREATE TABLE jf_b AS SELECT 'b' AS s;
+
+# -----------------------------------------------------------------------------
+# Every range comparison against the one build value: the join's answer, DuckDB's byte order.
+# -----------------------------------------------------------------------------
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s < b.s;
+----
+[1, 2, 3, 6]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s <= b.s;
+----
+[1, 2, 3, 4, 6]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s > b.s;
+----
+[5]
+
+# DuckDB pushes no filter for `<>` (only = < <= > >=): a regression check of the answer.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s <> b.s;
+----
+[1, 2, 3, 5, 6]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN (SELECT 'B' AS lo, 'b' AS hi) b ON p.s BETWEEN b.lo AND b.hi;
+----
+[1, 2, 3, 4]
+
+# nvarchar under a CI collation, the same.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.n < b.s;
+----
+[1, 2, 3, 6]
+
+# Each equals the join over a local copy of the table, both ways: the row loss is a subset.
+query II
+SELECT
+  (SELECT count(*) FROM (SELECT p.id FROM jf_local p JOIN jf_b b ON p.s < b.s EXCEPT SELECT p.id FROM jf.dbo.jf_str p JOIN jf_b b ON p.s < b.s)),
+  (SELECT count(*) FROM (SELECT p.id FROM jf.dbo.jf_str p JOIN jf_b b ON p.s < b.s EXCEPT SELECT p.id FROM jf_local p JOIN jf_b b ON p.s < b.s));
+----
+0	0
+
+# An equality from the join is still sent: the server's is only wider, and the join re-checks ('B' is not 'b').
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s = b.s;
+----
+[4]
+
+# What reached the server, from its plan cache: the join's `s < 'b'` did not; its equality did. The cached plans
+# naming these tables are freed first (as varchar_declaration_seek.test does): a plan of an earlier run, with the
+# same text, would satisfy the probes. `[[]` is a literal `[` in a T-SQL LIKE pattern.
+statement ok
+SELECT mssql_exec('jf', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jf[_]str%'' OR t.text LIKE ''%jf[_]num%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+
+query I
+SELECT count(*) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s < b.s;
+----
+4
+
+query I
+SELECT count(*) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s = b.s;
+----
+1
+
+query II
+SELECT sum(CASE WHEN sql_text LIKE '%[s] < @p0%' THEN 1 ELSE 0 END) = 0, sum(CASE WHEN sql_text LIKE '%[s] = @p0%' THEN 1 ELSE 0 END) >= 1 FROM mssql_scan('jf', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jf[_]str%'' AND t.text NOT LIKE N''%dm_exec%''');
+----
+true	true
+
+# A user's own filter on the same column as the join's: the user's goes to the server under the collation (D4),
+# the join's is decided by the join. `s >= 'B'` on the server keeps B, Z, b, c (not a, A); then `< 'b'` byte-wise.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_str p JOIN jf_b b ON p.s < b.s WHERE p.s >= 'B';
+----
+[1, 2]
+
+# -----------------------------------------------------------------------------
+# A user's own WHERE on the string column still goes to the server, under its collation (D4): unchanged.
+# -----------------------------------------------------------------------------
+query T
+SELECT list(id ORDER BY id) FROM jf.dbo.jf_str WHERE s < 'b';
+----
+[3, 6]
+
+# -----------------------------------------------------------------------------
+# A column that orders as DuckDB orders it keeps the join's range filter: same answer either way.
+# -----------------------------------------------------------------------------
+query II
+SELECT count(*), min(p.k) FROM jf.dbo.jf_num p JOIN (SELECT 150 AS k) b ON p.k > b.k;
+----
+50	151
+
+query II
+SELECT count(*), max(p.k) FROM jf.dbo.jf_num p JOIN (SELECT 150 AS k) b ON p.k <= b.k;
+----
+150	150
+
+query I
+SELECT count(*) >= 1 FROM mssql_scan('jf', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jf[_]num%[[]k] > @p0%'' AND t.text NOT LIKE N''%dm_exec%''');
+----
+true
+
+# A binary / varbinary keeps the join's range filter: the encoder renders it with the lengths deciding a tie
+# (#639: the server pads the shorter value with zero bytes, 0x01 = 0x0100), so it is exact. DuckDB: 0x00FF and
+# 0x01 are below 0x0100; 0x0101 and 0x02 above it.
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_bin p JOIN (SELECT '\x01\x00'::BLOB AS b) x ON p.b < x.b;
+----
+[1, 4]
+
+query T
+SELECT list(p.id ORDER BY p.id) FROM jf.dbo.jf_bin p JOIN (SELECT '\x01\x00'::BLOB AS b) x ON p.b > x.b;
+----
+[3, 5]
+
+query I
+SELECT count(*) >= 1 FROM mssql_scan('jf', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jf[_]bin%DATALENGTH([[]b])%'' AND t.text NOT LIKE N''%dm_exec%''');
+----
+true
+
+statement ok
+SELECT mssql_exec('jf', 'DROP TABLE dbo.jf_str; DROP TABLE dbo.jf_num; DROP TABLE dbo.jf_bin;');
+
+statement ok
+DETACH jf;

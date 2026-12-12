@@ -19,6 +19,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -360,9 +361,7 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 			state->old_side = make_uniq<ChangeSide>(MakeSide(data.states.old_catalog, *data.old_table));
 		}
 		state->memory = make_uniq<CollectMemory>(BufferManager::GetBufferManager(context), data.function);
-		Value hash;
-		const bool sha256 = context.TryGetCurrentSetting("mssql_backup_change_hash", hash) && !hash.IsNull() &&
-							StringUtil::CIEquals(hash.ToString(), "sha256");
+		const bool sha256 = StringUtil::CIEquals(MSSQLSettingString(context, "mssql_backup_change_hash"), "sha256");
 		state->collector =
 			make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), *state->memory, sha256);
 	} catch (FormatError &e) {

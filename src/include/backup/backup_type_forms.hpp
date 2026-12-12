@@ -104,8 +104,8 @@ std::string GeometryAsGiven(const std::string &value, const char *source);
 //! or 'timestamp', any case, trimmed), so "" is refused, as the backup's geometry_as refuses it (TYPE mssql's
 //! ATTACH takes '' as unset), and returned as given.
 std::string Datetime2AsGiven(const std::string &value, const char *source);
-//! The setting mssql_datetime2_7_as as `context` has it, "" when unset: what a datetime2_7_as neither the
-//! call nor an ATTACH gives falls back to, read once by the bind or the ATTACH (and so serialized).
+//! The setting mssql_datetime2_7_as as `context` has it (its default when unset or NULL): what a datetime2_7_as
+//! neither the call nor an ATTACH gives falls back to, read once by the bind or the ATTACH (and so serialized).
 std::string Datetime2AsSetting(ClientContext &context);
 //! The `geometry_as` and `datetime2_7_as` ATTACH options of the backup attached as `name` (spec 093 T8 /
 //! T8c; the latter with the setting folded in at its ATTACH), {} when `name` is none. [the catalog layer]

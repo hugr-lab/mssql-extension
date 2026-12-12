@@ -22,6 +22,8 @@ OUT="${HERE}" VERSION="${VERSION}" FIXTURES=samples "${HERE}/../../backup/gen/ge
 OUT="${HERE}/switch_in" VERSION="${VERSION}" FIXTURES=switch_in "${HERE}/../../backup/gen/generate.sh"
 # One transaction held open across a full and a differential (spec 085 PR 5: D11's status, the log functions).
 OUT="${HERE}/open_tail" VERSION="${VERSION}" FIXTURES=open_tail "${HERE}/../../backup/gen/generate.sh"
+# A transaction open across a full on tables of every clustered key form: undo by key (spec 090 PR 4a, E27).
+OUT="${HERE}/undo_keys" VERSION="${VERSION}" FIXTURES=undo_keys "${HERE}/../../backup/gen/generate.sh"
 # Log backups whose log holds bulk-logged changes: a data stream in a log backup (E25).
 OUT="${HERE}/bulk_logged" VERSION="${VERSION}" FIXTURES=bulk_logged "${HERE}/../../backup/gen/generate.sh"
 # A full restored over its database between two fulls: a history break (review of #612).
@@ -52,5 +54,8 @@ OUT="${HERE}/json" VERSION="${VERSION}" FIXTURES=json "${HERE}/../../backup/gen/
 # xml in its stored MS-BINXML form: untyped and typed (a schema collection), every storage form, changed in place, a
 # full and a differential (spec 086 PR 4).
 OUT="${HERE}/xml" VERSION="${VERSION}" FIXTURES=xml "${HERE}/../../backup/gen/generate.sh"
+# Clustered columnstore tables changed in a backup's tail, held as ddl_window's: restore mode recovers their delta
+# stores, a REORGANIZE's and a bulk load's segments, an open transaction's rows (spec 090 PR 4).
+OUT="${HERE}/columnstore_window" VERSION="${VERSION}" FIXTURES=columnstore_window "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

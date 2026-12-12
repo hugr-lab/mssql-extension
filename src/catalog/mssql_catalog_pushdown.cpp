@@ -11,6 +11,7 @@
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
@@ -254,6 +255,7 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 	options.spatial_validate = SpatialValidateOption();
 	options.utf8_on_wire = UTF8SupportObserved() == Utf8Support::Granted;
 	options.client_transcode = ClientTranscode();
+	options.offset_fetch = !GetDmlCapabilities().IsSynapse();
 	if (dml) {
 		// Read per rewrite (D5; GLOBAL scope), in the dry run only: the kept run
 		// cannot hand a DML back, so a SET between the two must not turn an
@@ -264,6 +266,10 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		}
 		options.dml_from_join = GetDmlCapabilities().update_from_join;
 		options.merge = GetDmlCapabilities().merge;
+	} else {
+		// The ORDER BY rule: a SELECT's own ORDER BY that the server would order otherwise is DuckDB's, above the
+		// vehicle (WrittenQuery::sorted_in_duckdb; VehicleNodeFor).
+		options.sort_in_duckdb = true;
 	}
 	mssql::SQLWriter writer(options, [&](const BaseTableRef &ref, mssql::WriterTable &table) {
 		for (idx_t i = 0; i < refs.size(); i++) {
@@ -358,6 +364,29 @@ bool MSSQLCatalog::SupportsPushdown(const QueryNode &node) {
 	return false;
 }
 
+// The node a pushed part is replaced by: `SELECT * FROM <vehicle>`, or (the
+// ORDER BY rule) with the ORDER BY the writer left to DuckDB, by result column
+// positions, and the node's LIMIT / OFFSET after it.
+static unique_ptr<QueryNode> VehicleNodeFor(unique_ptr<TableRef> vehicle, const QueryNode &node,
+											const mssql::WrittenQuery &written) {
+	auto select = SelectStarFrom(std::move(vehicle));
+	if (written.sorted_in_duckdb.empty()) {
+		return select;
+	}
+	auto order = make_uniq<OrderModifier>();
+	for (auto &key : written.sorted_in_duckdb) {
+		order->orders.emplace_back(key.type, key.null_order,
+								   make_uniq<ConstantExpression>(Literal::Integer(int64_t(key.position))));
+	}
+	select->modifiers.push_back(std::move(order));
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::LIMIT_MODIFIER) {
+			select->modifiers.push_back(modifier->Copy());
+		}
+	}
+	return select;
+}
+
 // A node that renders AND gains over the scan, written; else false. Never one
 // that names a CTE of an enclosing scope.
 bool MSSQLCatalog::WritePushablePart(const QueryNode &node, mssql::WrittenQuery &written,
@@ -368,6 +397,11 @@ bool MSSQLCatalog::WritePushablePart(const QueryNode &node, mssql::WrittenQuery 
 	if (!(node.type == QueryNodeType::SELECT_NODE || (nested && node.type == QueryNodeType::SET_OPERATION_NODE)) ||
 		!mssql::SQLWriter::PushesMoreThanScan(node, &WrittenUnqualifiedProbe()) ||
 		NamesScopeTable(const_cast<QueryNode &>(node), scope) || !WritePushdown(node, written, why, context)) {
+		return false;
+	}
+	if (!written.sorted_in_duckdb.empty() &&
+		!mssql::SQLWriter::PushesMoreThanScan(node, &WrittenUnqualifiedProbe(), false)) {
+		// The ORDER BY rule: DuckDB sorts either way, and what the server would run is a scan.
 		return false;
 	}
 	if (nested && written.value_divergence) {
@@ -434,7 +468,7 @@ void MSSQLCatalog::PushNestedParts(ClientContext &context, QueryNode &node, cons
 			const bool kept = keep && IsSetOperationChild(node, slot);
 			mssql::WrittenQuery written;
 			if (!kept && WritePushablePart(*slot, written, context, inner, true)) {
-				slot = SelectStarFrom(VehicleFor(written));
+				slot = VehicleNodeFor(VehicleFor(written), *slot, written);
 				return;
 			}
 			PushNestedParts(context, *slot, inner, kept);
@@ -462,7 +496,13 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 		return DmlVehicleFor(written);
 	}
 	if (WritePushablePart(*node, written, context, {}, false)) {
-		return VehicleFor(written);
+		if (written.sorted_in_duckdb.empty()) {
+			return VehicleFor(written);
+		}
+		MSSQL_CATALOG_DEBUG_LOG(1, "RemoteExecute: pushed, sorted by DuckDB above it: %s", written.statement.c_str());
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = VehicleNodeFor(VehicleFor(written), *node, written);
+		return make_uniq<SubqueryRef>(std::move(statement));
 	}
 	// The node as a whole does not go: it renders but gains nothing over the
 	// catalog scan, or it holds something the writer has no form for. It is

@@ -23,9 +23,13 @@
 #include "duckdb/common/table_column.hpp"  // For TableColumn, virtual_column_map_t
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/optimizer/relation_statistics/relation_statistics_helper.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "mssql_function_docs.hpp"
@@ -418,6 +422,45 @@ static void ArmClientFilter(ClientContext &context, const MSSQLCatalogScanBindDa
 	}
 }
 
+//! Spec 094 P0 (issue #758): the scan's filters, told apart from the operator. DuckDB hands init_global its static
+//! filters (the query's own, op.table_filters) ANDed per column with the ones a join pushed at run time
+//! (op.dynamic_filters). The static ones are a written filter's: encoded, and what the encoder refuses armed
+//! client-side. A join's go through FilterEncoder::EncodeJoinFilters, as a superset of the rows the join matches,
+//! and what it cannot send is dropped: the join re-checks every row. `split` false: no operator or no join filter,
+//! and input.filters is the set.
+struct ScanFilters {
+	bool split = false;
+	unique_ptr<TableFilterSet> static_filters;
+	unique_ptr<TableFilterSet> join_filters;
+};
+
+static ScanFilters SplitScanFilters(const TableFunctionInitInput &input) {
+	ScanFilters out;
+	if (!input.op || input.op->type != PhysicalOperatorType::TABLE_SCAN) {
+		return out;
+	}
+	auto &scan = input.op->Cast<PhysicalTableScan>();
+	if (!scan.dynamic_filters || !scan.dynamic_filters->HasFilters()) {
+		return out;
+	}
+	out.join_filters = scan.dynamic_filters->GetFinalTableFilters(scan, nullptr);
+	if (!out.join_filters) {
+		return out;
+	}
+	out.split = true;
+	out.static_filters = make_uniq<TableFilterSet>();
+	if (scan.table_filters) {
+		for (auto &entry : *scan.table_filters) {
+			out.static_filters->PushFilter(entry.GetIndex(), entry.Filter().Cast<ExpressionFilter>().Copy());
+		}
+		for (const auto &filter : scan.table_filters->GetMultiColumnFilters()) {
+			out.static_filters->PushMultiColumnFilter(
+				ExpressionFilter::GetExpressionFilter(*filter, "SplitScanFilters").Copy());
+		}
+	}
+	return out;
+}
+
 //! The WHERE clause, empty for none: the simple filters (FilterEncoder::Encode over the TableFilterSet of
 //! filter_pushdown) and the complex ones (stored by pushdown_complex_filter), joined by AND. The filters the
 //! encoder refuses are armed client-side; `params` takes the parameters the simple filters add.
@@ -428,14 +471,16 @@ static string BuildWhereClause(ClientContext &context, const TableFunctionInitIn
 	bool needs_duckdb_filter = false;
 	const bool parameterize = LoadScanParameterizeFilters(context);
 
-	// 1. Encode simple filters (TableFilterSet from filter_pushdown)
-	if (input.filters && input.filters->HasFilters()) {
+	// 1. Encode simple filters (TableFilterSet from filter_pushdown): the query's own; a join's apart (step 1b)
+	auto split = SplitScanFilters(input);
+	const TableFilterSet *filters = split.split ? split.static_filters.get() : input.filters.get();
+	if (filters && filters->HasFilters()) {
 		MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: simple filter pushdown with %zu filter(s)",
-							 static_cast<size_t>(input.filters->FilterCount()));
+							 static_cast<size_t>(filters->FilterCount()));
 
-		auto encode_result = FilterEncoder::Encode(
-			input.filters.get(), column_ids, bind_data.all_column_names, bind_data.all_types, &bind_data.mssql_columns,
-			parameterize ? &params : nullptr, LoadErrorOnDivisionByZero(context));
+		auto encode_result = FilterEncoder::Encode(filters, column_ids, bind_data.all_column_names, bind_data.all_types,
+												   &bind_data.mssql_columns, parameterize ? &params : nullptr,
+												   LoadErrorOnDivisionByZero(context));
 
 		if (!encode_result.where_clause.empty()) {
 			where_conditions.push_back(encode_result.where_clause);
@@ -449,11 +494,33 @@ static string BuildWhereClause(ClientContext &context, const TableFunctionInitIn
 		}
 	}
 
+	// 1b. Spec 094 P0: the filters a join pushed, as a superset of the rows it matches; what cannot be sent so is
+	// dropped, never armed client-side
+	if (split.split && split.join_filters && split.join_filters->HasFilters()) {
+		auto &catalog = Catalog::GetCatalog(context, Identifier(bind_data.context_name)).Cast<MSSQLCatalog>();
+		FilterEncoder::JoinFilterOptions options;
+		options.pushdown = LoadJoinFilterPushdown(context);
+		options.utf8_bytes = catalog.GetDmlCapabilities().utf8_collations;
+		auto join_conditions = FilterEncoder::EncodeJoinFilters(
+			*split.join_filters, column_ids, bind_data.all_column_names, bind_data.all_types, &bind_data.mssql_columns,
+			parameterize ? &params : nullptr, LoadErrorOnDivisionByZero(context), options);
+		for (auto &condition : join_conditions) {
+			MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: a join's filter sent: %s", condition.c_str());
+			where_conditions.push_back(std::move(condition));
+		}
+	}
+
 	// 2. Add complex filters (from pushdown_complex_filter callback)
 	if (!bind_data.complex_filter_where_clause.empty()) {
 		where_conditions.push_back(bind_data.complex_filter_where_clause);
 		MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: complex filters added: %s",
 							 bind_data.complex_filter_where_clause.c_str());
+	}
+	// Spec 094 D0: the supersets, which DuckDB applies again above the scan.
+	if (!bind_data.superset_where_clause.empty()) {
+		where_conditions.push_back(bind_data.superset_where_clause);
+		MSSQL_SCAN_DEBUG_LOG(1, "TableScanInitGlobal: superset filters added: %s",
+							 bind_data.superset_where_clause.c_str());
 	}
 
 	// 3. Combine all conditions with AND

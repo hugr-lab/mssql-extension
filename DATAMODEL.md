@@ -212,6 +212,7 @@ classDiagram
 - **A login holds its slot (issue #461).** `Acquire` / `TryAcquire` take the slot in `total_connections` under the lock BEFORE the login, which runs without it, and give it back -- `notify_all` on `available_cv_`, waking a caller that waited on a pool full only of it -- if the login fails or anything throws before the connection is in the pool. So `total_connections` = idle + active + logins in flight, and concurrent callers never take the pool past `connection_limit` (it used to grow only after the login: 21 connections on a limit of 8, measured). An exhaustion timeout names the logins in flight (`…, K logging in`).
 - **`min_connections` are opened at ATTACH, concurrently (issue #324).** `Prewarm(target)` reserves the missing slots in `total_connections` under the lock so a concurrent `Acquire` cannot overshoot the limit, then runs one login per thread outside it, and parks what succeeded as idle. The bookkeeping is `Acquire`'s own (`RecordCreateSuccessLocked` / `RecordCreateFailureLocked`): every failed login counts in `creation_failures`; when NOTHING opened the failure is also the pool's state -- backoff armed, `last_create_error` kept -- and beside connections that did open it is not, because `mssql_pool_stats` would otherwise report a transient refusal on a healthy pool (spec 073's rule). A throw from a login, `std::exception` or not, is a failed login; everything is allocated before the slots are reserved, the logins' threads are joined whatever happens, and slots reserved for failures are given back. `MSSQLCatalog::Initialize` calls it right after the validation, before the collation query, so that query runs on a warm connection; a shortfall is logged by the ATTACH as a WARNING, never fails it. Skipped under `lazy_validation`.
 - **ATTACH validates THROUGH the pool (review of #386).** With eager validation (spec 047 FR-011) `Initialize` takes the pool's first connection (`ValidateThroughPool`): the factory's own login is the check, so the connection that proved the credentials simply stays in the pool, and a plain ATTACH is one login. That login runs under `mssql_attach_validation_timeout` (the factories read their dial and login-read timeout from a shared value, set for that one login); under TLS a `SELECT 1` proves the data path. The factories classify their failures through `MSSQLTranslateConnectionError` (server error number and state included -- the 40613 serverless hint, the 18456 state), which every pool refill now reports too, and the ATTACH reports the factory's reason under "MSSQL connection validation failed". An Azure AD interactive chain acquires its token at ATTACH, where a `ClientContext` can prompt; the factory, which never prompts, finds it in `TokenCache`. This replaced four stand-alone validators and the adoption of their connection. Before #324, `min_connections` only kept idle connections from being reaped; it still only keeps them after ATTACH: a connection lost later is re-opened on demand, not by the cleanup thread, which would otherwise dial a dead server every few seconds and keep DETACH waiting on the attempt.
+- **A session the server ended while it sat idle is not handed out (issue #752).** A KILL, a restart or a failover ends the session; the idle socket then holds the server's close (FIN, RST, a TLS close_notify), and the next `Acquire` handed the connection out, whose first request failed with "Connection closed by server" -- a catalog listing with it. The server sends an idle TDS session nothing, so `ValidateConnection` takes anything readable on its socket (`TdsSocket::HasPendingInput`: one `poll()` that does not wait) as a reason to ping it, as it pings one idle past `LONG_IDLE_THRESHOLD`; a closed one fails the ping, is closed, and the caller gets the next idle one or a new one. A drop with no close on the wire (a cable) is still found only by a long-idle ping or by the request it fails.
 - **One way into the idle queue.** `Release` and `Prewarm` both go through `PoolIfReusableLocked`: Idle, alive, caching on, pool up — else closed. `mssql_connection_cache = false` therefore means no idle connection from any path (review of #386: `Prewarm` had bypassed it).
 - One pool **per `MSSQLCatalog`** (no process-wide singleton — that was spec 047's headline fix). Lifetime is bounded by catalog lifetime.
 - Background `cleanup_thread_` reaps idle connections past `idle_timeout`. It parks on its **own** `cleanup_cv_` (notified only by `Shutdown()`, so DETACH doesn't wait out a blind 1-second sleep); `available_cv_` is reserved for `Acquire()` waiters — the invariant is that `Release()`'s `notify_one` (and a failed login's `notify_all`, #461) always reaches a thread blocked on pool exhaustion, never the cleanup thread (spec 054 review).
@@ -713,7 +714,21 @@ multiples of 64.
 whole reservation, touched or not.** The kernels' one pass sizes it at 3 bytes per character,
 so a code-page column counts twice against `STAGING_CHUNK_PAYLOAD_BUDGET_BYTES`
 (`RowStager::Configure`): a chunk holds the characters a UTF-16 one does, and reserves the same
-heap. The staging and TDS buffers are not accounted (issue #536).
+heap. Since spec 099 (issue #536) the rest of what a stream holds in flight is accounted too:
+- **Before it is allocated.** The token parser's buffer and the column staging tell the stream before they grow
+  (`mssql::MemoryHook`): the new buffer whole, the old one beside it while it is copied, given back after. The stream
+  reserves it with DuckDB (`MSSQLResultStream::AccountMemory`, `mssql::ReservedBytes`, 085 D17's class shared).
+- **What the arena does itself.** Its per-chunk arrays and shrinks are reconciled once a result set and a chunk
+  (`StagingArena::Reconcile`).
+- **The chunk's budget.** A chunk closes at the limit's share of one thread, a quarter of `max_memory / threads`
+  (D3), never past the 32 MB budget.
+- **The heap.** A heap whose bound DuckDB refuses is asked for again at what a second pass measures
+  (`EmptyStringWithin`, D2).
+- **A long row.** Its bytes leave the parser before its chunk's heap is allocated (`TokenParser::ReleaseRawRow`, D5).
+- **Refusal.** One value past what the limit leaves is DuckDB's out of memory, worded for the user: a value is read
+  whole, never cut short (D4).
+
+A drain discards what it reads and must not fail, so the parser's growth is not accounted there.
 
 **What the catalog sends** is decided by one predicate, `MSSQLColumnInfo::ClientTranscodedPage`
 (type, collation name, the catalog's flag), used by `BuildReadExpression`,
@@ -848,7 +863,10 @@ vector in both wire forms) and VECTORTYPE's element type; a vector column takes 
 text). VECTORSUPPORT is asked for per catalog (`mssql_vector_support` at ATTACH, through
 `MSSQLConnectionInfo::vector_support` and `TdsConnection::SetRequestVectorSupport`; `Login7Features` is
 what the four LOGIN7 builders take), and the granted version is kept per connection, read by the
-stream's fallback `WARNING`. The bulk wire sends the bytes as varbinary under a declared `vector(n)`
+stream's fallback `WARNING`. The catalog keeps one answer for all its logins (`MSSQLCatalog::ReadsVectorBytes`:
+set by the factory wrapper every login goes through, -1 before any, 0 once a login was not granted it, 1 while
+every one was), and a vector distance is pushed (spec 094 P1, filters and kNN) only while it is 1: on a text
+session DuckDB's float32 values are not the server's (review of #770). The bulk wire sends the bytes as varbinary under a declared `vector(n)`
 (`BCPColumnMetadata::vector_dims`) on the columnar scatter: `ScatterArm::Vector`, one width per non-NULL
 row (a u16 length, the header, the elements), so the strided path when the chunk has no NULL and the
 cursor when it has, one `sql_vector::ScatterChunkStrided` / `ScatterChunkCursor` call per column per
@@ -942,7 +960,7 @@ classDiagram
 - The two dispatchers are `literal_format.cpp` and `type_family.cpp`. LogicalType-side dispatch sites in the rest of the codebase collapse to a one-liner family lookup. `type_family.hpp` also owns `TYPE_FAMILY_COUNT` and `FamilyName()` — anything sized or labelled per family (the `MSSQL_DEBUG>=2` counter output) uses these, never a hand-sized `[9]` table.
 - **BCP encode contract (spec 054 W1/W2)**: production writes go through `BCPRowEncoder::EncodeChunk`, which builds one `UnifiedVectorFormat` per column per chunk, resolves each column's family encoder ONCE to a function pointer, precomputes the NULL wire kind (fixed / variable-USHORT / PLP), and emits the `0xD1` ROW token per row. Family `EncodeToBcp` overloads take the pre-built format (`vec, fmt, row, col, buffer`); shared accessors (`FormatValue` / `FormatIsNull`) and the per-row test shim (`EncodeToBcpViaFormat`) live in `codec/vector_format.hpp`. A new family or encode caller must implement/consume the fmt overload — the per-row `(Vector&, idx_t)` wrapper is a unit-test compatibility API only.
 - **TDS decode (spec 054 R1)**: `DecodeFromTds` writes straight into the output `Vector` slot (`StringVector::EmptyString` + valid-input UTF-16→UTF-8 conversion, no intermediate `std::string`); invalid UTF-16 (unpaired surrogates — legal UCS-2) falls back to the legacy decoder on the untrimmed payload with output-side CHAR/NCHAR space trim, preserving pre-054 semantics exactly.
-- **Temporal range contract (#447)**: a date / datetime2 / datetimeoffset value is sent only if it is finite and dated 0001-01-01..9999-12-31, and a time only if it is before 24:00:00. The wire's three-byte day count wrapped anything else into another valid value (`'infinity'` to 1969-12-31). Every encode path refuses such a value by name: the columnar scatter kernels, the row path and the RPC parameters, through `BCPRowEncoder::RequireServerDay` / `RequireFiniteTimestamp` / `RequireServerTime`. A pushed filter or SELECT-writer constant that fails `codec::datetime::ServerHoldsTemporal` is not pushed, so the comparison stays DuckDB's. The day split is a floor division that cannot overflow at ±INT64_MAX.
+- **Temporal range contract (#447)**: a date / datetime2 / datetimeoffset value is sent only if it is finite and dated 0001-01-01..9999-12-31, and a time only if it is before 24:00:00. The wire's three-byte day count wrapped anything else into another valid value (`'infinity'` to 1969-12-31). Every encode path refuses such a value by name: the columnar scatter kernels, the row path and the RPC parameters, through `BCPRowEncoder::RequireServerDay` / `RequireFiniteTimestamp` / `RequireServerTime`. A pushed filter or SELECT-writer constant that fails `codec::ServerHoldsValue` -- `codec::datetime::ServerHoldsTemporal`, or a FLOAT / DOUBLE NaN or infinity, which SQL Server's float has not (review of #766) -- is not pushed, so the comparison stays DuckDB's, and a join's filter holding one is dropped. The day split is a floor division that cannot overflow at ±INT64_MAX.
 - TIMESTAMP_MS/NS/S/TZ round-trip through SQL Server `DATETIME2(3/7/0/7)` with the catalog and the codec reporting the same DuckDB type — closes the VIEW catalog-vs-runtime divergence (issue #89).
 - **Target string types (spec 060)**: `codec/target_string_type.{hpp,cpp}` carries a string column's *stated* SQL Server type — `{unicode, length, collation}`, where `length == 0` is MAX — on the `LogicalType` itself, as an alias (`MSSQL_VARCHAR` / `MSSQL_NVARCHAR`) plus `ExtensionTypeInfo`. Written by the type binder, by the catalog for attached columns, by `ApplyDefaultStringType` for the session default, and — since spec 079 PR A — by `mssql_scan` / `mssql_scan_params` for their result columns (`NativeStringType` in `mssql_functions.cpp`, through the catalog's own `MSSQLColumnInfo::NativeDuckDBType`; a `char`/`varchar` only under a UTF-8 collation, whose name comes from `sp_describe_first_result_set`). There the bind states the DECLARED type and the stream carries the wire type, which for a UTF-8 varchar without UTF8SUPPORT is nvarchar; the execution-time shape check compares kind and length, tolerating only a UTF-8 varchar the wire carries as nvarchar (transcoded). Read by everything that has to name a type: both DDL translators, the `INSERT BULK` column list, and the encoder's length bound.
   - The physical type stays `VARCHAR`, so no codec, staging or BCP arm changes shape. What the annotation buys is that four sites read one answer instead of deciding separately — the failure it prevents is a feature that works on COPY and silently not on CTAS.
@@ -1061,6 +1079,36 @@ sequenceDiagram
     BA->>BA: drop anchors — entries refcount may drop to zero if Invalidate ran
 ```
 
+### A join's filters (issue #758, spec 094 P0)
+
+A catalog scan's `init_global` gets its TableFilters ANDed per column from two sources, and
+`BuildWhereClause` (`table_scan.cpp`) tells them apart by the scan operator (`input.op`):
+the query's own filters (`op.table_filters`) and the ones a join pushed once its build side was read
+(`op.dynamic_filters`, a join's build always finishing before the probe scan's init). The two follow
+different contracts:
+
+```mermaid
+flowchart LR
+    TF["op.table_filters<br/>(the query's WHERE)"] --> E["FilterEncoder::Encode<br/>exact, the column's collation (D4)"]
+    E -->|rendered| W["WHERE …"]
+    E -->|refused| N["client-side net<br/>(ArmClientFilter)"]
+    DF["op.dynamic_filters<br/>(a hash / range join's)"] --> J["FilterEncoder::EncodeJoinFilters<br/>a superset of the join's rows"]
+    J -->|rendered| W
+    J -->|cannot be a superset| X["dropped:<br/>the join re-checks every row"]
+```
+
+- A written filter must be exact (or the server's collation, by design); what the encoder refuses runs
+  on the client.
+- A join's filter is a hint: the join compares every row again, so the server may return more rows and
+  never fewer. `EncodeJoinFilters` (`join_filter_encoder.cpp`) unwraps DuckDB's `optional` /
+  `selectivity_optional`, sends an equality / IN list as written, a range where the server orders as
+  DuckDB (`SendsJoinRange`), a string's range as its UTF-8 bytes (only where the server has the _UTF8
+  collations, `DmlCapabilities::utf8_collations`), a `datetime2(7)` bound rounded outward, a prefix
+  range's lowest and highest key (`LookupRange`); anything else is dropped. `mssql_join_filter_pushdown =
+  false` keeps #758's rule only (a one-value build's comparison where `SendsJoinRange` holds).
+- Never compare a join's range under the column's collation: on a CI `varchar`, `'B' < 'b'` is false
+  to the server and true to the join, and the join lost rows that way (#758).
+
 ### The remote-pushdown path (spec 079, `mssql_remote_pushdown`, on by default since PR E2)
 
 With the setting on at ATTACH the catalog answers DuckDB's
@@ -1078,7 +1126,12 @@ result column, `mssql_scan_params_unsafe(…, columns := {…})`, whose bind ask
 the server nothing (spec 081). A node that does not render or
 gain is handed back as a subquery, table names restored as the query wrote
 them, with each nested part that does replaced by `SELECT * FROM <its
-vehicle>` (PR E1). From there each vehicle is an ordinary raw scan: describe
+vehicle>` (PR E1). Under the ORDER BY rule (owner, 2026-10-21) a part's own
+ORDER BY on a key the server orders otherwise is left out of its statement,
+with its LIMIT / OFFSET: the part becomes `SELECT * FROM <vehicle> ORDER BY
+<result positions> [LIMIT …]`, and DuckDB sorts and cuts
+(`WrittenQuery::sorted_in_duckdb`, `VehicleNodeFor`); an ORDER BY the server
+orders as DuckDB stays in the statement, nested as `… OFFSET 0 ROWS`. From there each vehicle is an ordinary raw scan: describe
 at bind (none for an `_unsafe` vehicle), run at init, and the pinned
 connection inside a transaction -- except that the describe is cached per
 catalog (PR E2, below; since issue #410 for every describing scan, not only
@@ -1602,32 +1655,114 @@ flowchart BT
   model --> att["ATTACH … (TYPE mssql_backup)<br/>MSSQLBackupCatalog: schema / table entries,<br/>read-only; AttachedBackup holds the opened backup<br/>and its model"]
   att --> scan
   idx -. "a differential: PageIndex::SetBase<br/>(its passes, then the full's)" .-> idx
-  opened --> tail["stage 5: log tail (PR 5)<br/>backup_log_tail: MQTL blocks, sector parity,<br/>records; backup_fuzzy: FuzzySummary<br/>(transactions, changes by unit and page)"]
+  opened --> tail["stage 5: log tail (PR 5)<br/>backup_log_tail: MQTL blocks, sector parity,<br/>records; backup_fuzzy: FuzzySummary<br/>(transactions, IAM pages, page estimates;<br/>status by ShowingOf over a unit's records)"]
   tail --> info
   tail --> tables
   tail --> scan
   tail --> log["mssql_backup_transactions<br/>mssql_backup_transaction_records"]
   store --> tail
+  tail --> rec090["restore mode (spec 090 PR 1)<br/>backup_recovery: RecoverTail -- redo, then undo<br/>of the open transactions; RecoveredPages overlay"]
+  model --> rec090
+  rec090 --> store2["a second PageStore over the same PageIndex:<br/>recovered pages first, the tail's PFS bytes<br/>(recovery := true, ScanBindData::Store)"]
+  store2 --> scan
 ```
 
+- **The log tail read ahead** (spec 097 task 5): `LogTailCursor` reads the tail in 4 MiB chunks, one after another,
+  and asks its stream once to read it in order (`RandomAccess::ReadInOrder`, DuckDB-free; null by default), telling
+  it where before each chunk (`InOrderReads::Before`). A container maps the chunk to the file bytes its chain's reads
+  of it start at, reading nothing (`ContainerStream::FileAtOrBefore`: the walk's frontier, or the mark before the
+  block). A `BoundFile` keeps two waves ahead of the reads -- each up to 16 ranges of 8 MiB and at most a sixteenth of
+  `memory_limit`, in pieces of the cache's block, fetched on DuckDB's ASYNC pool by a `TaskExecutor` and held in its
+  external file cache until the reads pass them -- so a tail of terabytes holds two waves. A read waits only for its
+  own pieces, in the cache (a block being fetched is waited for there, not fetched again); a wave going cancels the
+  fetches not started; the cursor lets its waves go at the tail's end (or `StopReadingAhead`: restore mode's first
+  pass, stopped at LastLSN). Only a remote file whose reads the cache keeps, not under a serial scope or DuckDB's
+  threads 1.
+  Every reader of the tail goes through the cursor: D11's summary, restore mode's two passes, the record listing.
 - **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads family
   1's MQTL streams once (`LogTailReader` / `LogTailCursor`: 512-byte sectors put back, the slot array,
   each record's header; E3§6, checked against `fn_dump_dblog` record by record) into a `FuzzySummary`,
   kept with the opened backup and in its cache estimate (reserved with DuckDB in 4 MiB steps as it is
   read, `ReservedBytes`, until the cache's reservation counts it; a tail that fails its checks kept as
   its error, not read again; read at a function's init, never at bind): the transactions (state at LastLSN, begin / end
-  LSN, the BEGIN's name) and, per allocation unit and page, each transaction's oldest and newest row
-  change (`IsRowOperation` in an `IsRowContext`: not PFS, interior index pages, FORMAT_PAGE or
-  EXPUNGE_ROWS, which named a table's unit on pages holding none of its rows). A table's status
-  (`FuzzinessOf`, over its base rowsets' units, kept per unit by the backup's `FuzzinessMemo`) compares those with the page copies through the
-  `PageStore`: stale when a finished transaction's newest change is newer than its page's copy (a page
-  not live in the backup: only after CheckpointLSN), dirty when an open one's oldest is not (the copy
-  holds what RESTORE undoes). The listings give NULL when the tail cannot be read (`TailOrWarn`); the
+  LSN, the BEGIN's name), the pages laid out, and per allocation unit its IAM pages and an estimate of the pages
+  its row changes touch (`PageSketch`, HyperLogLog, bounded by the unit's row changes, counted; the IAM pages only
+  extents are set on kept apart, `set_iam_pages`, so an allocation names no unit) -- no change per page and transaction (spec 090 D11,
+  2026-12-08: 698 MB of a 2 GB tail, 2.1 GB to build). A table's status (`FuzzinessOf`, over its base rowsets' units,
+  kept per unit by the backup's `FuzzinessMemo`) reads the units' records again through the tail's log map
+  (`OpenedBackup::UnitRecordsOf`) and judges each against its page's copy through the `PageStore` (`ShowingOf`):
+  stale when a finished transaction has a record newer than its page's copy (a page not live in the backup: only
+  after CheckpointLSN), dirty when an open one has one no newer (the copy holds what RESTORE undoes), a rolled-back
+  one stale with records on both sides of the copy; an IAM page's changes made whole first (extents freed and set
+  again by a rollback, judged last). It holds each page's copy state while it judges (a share of the pages a pass
+  when past a sixteenth of `memory_limit`, the pass's states let go before the next), a rolled-back transaction's
+  pages, the IAM pages' changes and the answers, reserved as they grow (`OpenedBackup::ShowingHold`). The listings give NULL when the tail cannot be read (`TailOrWarn`); the
   scan, the change listing and `mssql_backup_catalog` act by `fuzzy :=` (`CheckStatementFuzzy`: a
   table -- user or system, all in the model -- by its base units; the change listing each state against
   its own tail). `mssql_backup_transaction_records` walks the tail again through a cursor -- the summary read
   only when `transaction_status` is selected --, a row image laid on a page of its own and staged by `RecordStager` into the
   table's columns, built into a VARIANT.
+
+- **Restore mode** (spec 090 PR 1, `recovery := true`, the ATTACH's `recovery`): `OpenedBackup::Recovered`, a stage
+  beside the fuzzy summary (built once per opened backup, at a scan's init under the statement's bound files; waits in
+  100 ms slices for another statement building it; a `FormatError` kept as its error, a file change or a pending page
+  not; reserved by `ReservedBytes` as it grows and handed to the opened-file cache's estimate, `StatementRecovered`),
+  runs `RecoverRecords` (`backup_recovery`, DuckDB-free) through the tail's log map (spec 090 PR 2 D10, PR 3 D11):
+  pass 1 with `PlanCatalogRecovery` (the catalog's base tables, the IAM pages' bits, the PFS bytes: their records
+  alone, `MapRecordCursor`), the final catalog then read over its pages (`RecoveredBackup::tables` / `model`: a table
+  created, dropped, renamed or altered in the tail as RESTORE has it), and the plan `PlanRecovery` makes of that model
+  kept (`RecoveredBackup::rows`): each user table is recovered alone, from its units' records, when a statement first
+  binds it (`RecoveredTableOf`). The scan binds against the final catalog under
+  `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do.
+  ```mermaid
+  flowchart LR
+    plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE (a columnstore's delete bitmap), layout<br/>defining: the catalog rows a DDL changes"] --> run
+    cursor["MapRecordCursor<br/>a table's units' records, through the log map"] --> run["Recovery::Run"]
+    run --> redo["redo: a row record newer than its page's state<br/>(the copy, else FORMAT_PAGE: empty or its image);<br/>PFS: every record's after image"]
+    run --> guard["NoteDefining: a catalog row changed →<br/>its table unrecoverable (DDL in the tail)"]
+    run --> held["records of transactions open at LastLSN<br/>(the map's transaction table)"]
+    held --> undo["undo the transactions open at LastLSN,<br/>newest first: heap / LOB physically,<br/>clustered by key (a split's logged moves), PFS"]
+    redo --> state["RecoveredState: pages (D8 model: header + slots),<br/>allocated, formatted by unit, unrecoverable"]
+    undo --> state
+    guard --> state
+    state --> overlay["RecoveredPages: rendered pages + PFS overrides"]
+  ```
+  A page under recovery is its 96-byte header and its slots' records (`RecoveredPage`, D8: an empty string an empty
+  slot; records need not fit while recovery runs, the rendered page must, or its unit is unrecoverable). Redo takes a
+  page's state from its copy when the copy is older than the record (a page with no base is judged at the end by its
+  allocation); `RedoRowRecord` / `UndoRowRecord` are the per-record steps (`fuzz_backup_recovery`). The rendered pages
+  and the PFS bytes the tail set form a `RecoveredPages` overlay that a second `PageStore` reads before the copies
+  (`PageStore::FromRecovered`, `IsLive`), so every reader above the store -- records, LOB trees, the stager -- reads
+  recovered pages without knowing it (D8). A unit's pages are its IAM chain as copied (no IAM record is redone, D2)
+  plus the pages the tail laid out for it, less those the tail freed or gave to another unit (`ListUnitPages`, by
+  `RecoveredPages::owner`: the last FORMAT_PAGE's unit). Undo walks the open transactions' records newest first and
+  passes over a compensation record and what it already undid (ARIES: `LogRecord::COMPENSATION`, its undo-next LSN).
+  A recovered table's scan passes over a page taken into use while the backup ran that recovery holds no state of:
+  none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
+  of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
+  not cover (a guarded unit the tail changed, an internal table) is read from them with D11's status -- a unit guarded
+  for its records alone (ROW / PAGE) that the tail holds no record of is exact as copied and keeps no table from being
+  recovered (PR 4, `KeepsFromRecovery`; none waived once pass 1 left a defining unit as copied).
+  A clustered columnstore (PR 4) is recovered by its rowsets' roles: its columnstore rowset's LOB units physically (the
+  tuple mover's and a bulk load's segments, LOB records or page images), each delta store as a clustered rowstore
+  undone by its hidden int key; its metadata read over restore mode's catalog, its blobs through the recovered store;
+  its delete bitmap (PAGE) guarded. The catalog is recovered first (PR 2: pass 1,
+  its base tables and the IAM bits; the final catalog read over them; then each table's rows alone), so a table is read in its
+  committed schema. Since D11 (PR 3) the tail is read once, with D11's status, into a log map (`backup_log_map`: the
+  transaction table, each unit's spans of log blocks, each page's last layout, the allocation records' positions --
+  no record's bytes); pass 1 reads the catalog's and the allocation's records again through it, and each table is
+  recovered alone when a statement first binds it (`OpenedBackup::RecoveredTableOf`: its units' records only, the
+  outcomes from the transaction table, its pages over the catalog stage's -- `RecoveredPages::base` --, in DuckDB's
+  buffer-managed memory while a statement holds it: `SpilledPages`, the table's `RecoveredPages::source`, the buffer
+  manager's blocks evicted to `temp_directory` under `memory_limit`; the entry keeps only its verdict); undo finds a row
+  a split moved where the split's INSERT_ROWS put it, never through an index of the whole table. A table whose changed
+  pages' states pass an eighth of `memory_limit` is redone by page (D11 step 1.5b: its records kept in buckets by page
+  -- `PageSpill` / `RecoverySpill`, the buffer manager's blocks --, each bucket read back once and each page redone
+  once over its copy, only the pages undo may reach kept on the heap); a smaller one in log order on the heap, with no
+  copy of its records. A full with its differential (PR 3) is recovered
+  with the differential's tail over the overlay
+  (085 D12): the full's tail is not redone, every page it would change after the full's DCM reset being the
+  differential's copy (measured equal to RESTORE of the pair). Not: lake mode (dropped, DQ-52).
 
 - **Encrypted and TDE backups** (spec 087): key material only through an `mssql_backup_key` secret
   (`backup_key_secret` [DuckDB]: checked at CREATE SECRET; `SelectContentKey` chooses one per file by D3 --
@@ -1740,11 +1875,67 @@ flowchart LR
   from the chunk's budget), and a table whose values lie off row on at least as many pages as its rows' own
   (`UnitPagesOf`'s `>=`; the off-row units' IAM chains counted when the scan cuts the partition, kept with an attached
   backup) is cut into a task's share each.
+  A value of three cache blocks or more (task 10, step 1) has its leaves read ahead of its walk (`LeavesReadAhead`,
+  DuckDB-free; `LeavesAheadFor`): mapped first, a node's children of links read side by side before the map reads the
+  first (`LobSink::Children`), then its leaves' extents a window at a time, side by side through
+  `PageStore::PrefetchExtent`, kept by DuckDB's external file cache for the walk. The scan's values off row and a
+  columnstore rowgroup's blobs, where the scan reads ahead (`LeavesAheadPay`).
+  A page a task takes has its values off row read ahead together first (step 2, `ReadPageValuesAhead`,
+  `ReadValuesLeavesAhead`, where a MAX type is projected): its rows' pointers collected, the values mapped side by side
+  -- each run no further than the window takes --, their leaves one window. Not a value behind a 16-byte root pointer
+  (text, ntext, image; a MAX type stored out of row): its length is its root's, and its walk reads a large one ahead
+  alone.
   A clustered columnstore's rowgroup (spec 088 task 7b) reads its column blobs through the same extent set, side by
-  side on DuckDB's ASYNC pool (`BlobReadRunner`); its `syscs*` metadata is a lazy stage of the opened backup
+  side on DuckDB's ASYNC pool (`BlobReadRunner`); since task 7's follow-up a segment is not held whole -- its tree
+  mapped (`MapLobLeaves`), its head read, its words or VLD pages read through its leaves a window at a time
+  (`OpenStoredBlob`; an ARCHIVE blob's frames decoded as wanted, `OpenUnwrapped`) -- and a primary dictionary is decoded
+  once and shared by the readers that hold it (`PrimaryDictionaries`); its `syscs*` metadata is a lazy stage of the opened backup
   (`OpenedBackup::Columnstore`, reserved from DuckDB's pool), and a system table's extents are read side by side
   (`RunSideBySide`: a DuckDB-free hook, `RunOnAsyncPool` behind it, the calling thread's file bindings bound again on
-  each task's thread).
+  each task's thread). The open (spec 097 task 5) reads in rounds: a remote file's head and tail together where its
+  headers are read (`StatementFiles::FetchEdges`), a ranked pass's rank checks side by side, the catalog's tables
+  warmed (`WarmUnits`: IAM chains with each unit's first and root pages, then their first extents) -- the bootstrap's
+  and the base tables every model reads once an opened backup, the modules' texts and the columnstore metadata by the
+  model whose scope needs them, the partitioning tables for a database with a partition scheme; a warm-up only where
+  it pays (`WarmUpsPay`: side by side, its reads kept -- a remote file's where DuckDB's external file cache serves it,
+  as `CachingFileHandle` decides, its freshness deadline included (`ByteSource::KeepsReads`), a local one's by the
+  OS), its errors left to the reads that follow (the first that is no format error, I/O or interrupt logged). An
+  encrypted container of one file stored without compression has its pass's blocks placed by arithmetic
+  (`ContainerStream::PlaceByStride`, D3: the span's sums prove stored blocks one size; a placed block's header checked
+  as it is read) and its pass 1 ranked as a plain backup's. A pass's search keeps the blocks it places as samples, as
+  many as 1/64 of DuckDB's memory limit an opened backup holds (at least 4 K a family, 256 K with no limit; its
+  known-empty spans counted), thinned past it (`PassSearch::ThinLocked`).
+  *Many tables* (spec 097 task 6): sysallocunits' extents are warmed from its own row on its first page, before its
+  leaf chain is walked, where they lie spread over eight cache blocks or more no read has touched
+  (`PageIndex::RegionsUnread`: side by side, the searches read up to two blocks more than the walk). A searched
+  container pass can be **swept** (`PassSearch::Sweep`): read whole as 8 MiB ranges, a wave of them fetched as one span
+  in pieces of one cache block each, held as the cache's blocks while its ranges are walked (`SweepSearchedPasses`, at
+  most an eighth of `memory_limit`), each range walked from a resync on the ASYNC pool (`ContainerPassMedium::Walk`);
+  under `max_threads := 1` or DuckDB's threads 1 one range a wave, its pieces fetched one after another and walked on
+  the calling thread (one request at a time, #733's rule). Every other read under that scope keeps the rule too: a
+  range across several of DuckDB's cache blocks -- which DuckDB would fetch side by side, or split alike with its
+  cache off -- is fetched a block at a time (`ByteSource::Fetch`, spec 097 task 10 item 6).
+  Every group is kept as a sample, and the spans between them as empty. A range's resync must be a block the walk
+  before it reached (a planted chain breaks the order: OrderBroken, the sweep given up, the pass left to its searches);
+  a sweep that fails otherwise is given up too (`GiveUpSweep`), and one in progress is not waited for (`try_lock`). A
+  pass counts the regions -- remote cache blocks, `region_bytes` -- its kept groups and empty spans lie in
+  (`PassSearch::CoveredShare`). Its passes and its full's (`PageIndex::SweepablePasses`) are swept:
+  - under `mssql_backup_sweep` (a call's backup the opened-file cache keeps) or an ATTACH's `sweep`, before the
+    bootstrap is read (`EnsureTables(context, sweep)`, `AttachedBackup::sweep`, `OpenedForStatement::sweep`), each
+    time the entry is built (again, after the cache let it go); not a remote file whose reads DuckDB's external file
+    cache does not keep (the pass would be read whole and kept by nothing; a WARNING once a pass, `NoteSweepSkipped`);
+  - by itself (`SweepWhenWanted` -> the DuckDB layer's `SweepWherePays`: warm-ups pay and the file is remote), each
+    pass once half its regions are covered and its groups fit the samples' cap (`PageIndex::SweepWanted`): at the
+    open, `WarmUnits` asks with the extents the catalog's IAM chains list; between statements, `EnsureTables` asks
+    with what was read; at a scan, once it has taken its first units and a task comes back for its second, in the
+    background on the scan's own ASYNC executor, stopped at its next wave and drained when the scan ends (`SweepAfter`,
+    `ScheduleSweepForScan`, `SweepStopScope`, spec 097 task 10 item 5), with its table's extents (its partitions' IAM chains,
+    side by side; the LOB units' where it reads a large value, the row-overflow units' a variable-length one), where the searched passes' compressed bytes fit a quarter of `memory_limit` -- not a
+    columnstore's, a restored model's or a differential's scan; a pass that carries every allocated extent
+    (`IndexedPass::carries_all`: a full's pass 1, one family) is wanted too where those extents are half its groups. Asking never fails a read (it may read a pass's tail); an interrupt during a sweep ends the
+    open or the statement. The warm-up's second round runs after
+    a sweep too: what lies in a pass no sweep read -- a stripe's other family, a differential's full, a pass mapped by
+    its headers -- is warmed as with none.
 - **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
   set is refused), one backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's
@@ -1757,7 +1948,9 @@ flowchart LR
   spec 085 § Rules. The boot page cross-checks them once the page store exists (task 11).
 - **Pages (built for PR 2).** `PageIndex` maps where each page's latest copy lies: a pass ranked
   from its allocation pages, or as runs where the order breaks. A full backup's first pass is ranked
-  from its GAMs (one plain family) or searched by bisection rather than read (`PassSearch`: a
+  from its GAMs (one plain family; a file of four GAM intervals or more has them read side by side ahead of the chain,
+  in waves each placed by every group read before it and in windows a share of the memory limit holds, a warm-up of
+  the file layer's cache, `StartGamWarmUp`, spec 097 task 10) or searched by bisection rather than read (`PassSearch`: a
   striped set, a container, or a rank that failed), its order checked at every probe
   (`OrderBroken` → mapped by headers); every other pass is mapped by its page headers. `AllocationMap` decides which pages are live
   (GAM allocated, PFS 0x40; the file's Size is a lower bound). `PageStore` hands out a live page's
@@ -1816,7 +2009,11 @@ flowchart LR
   thread keeping its last block, and locates a block from the marks of the span it walked so far (a
   mark per 256 KiB of the file, a span walked only up to the block read), a plain file's pages read in
   order come from the thread's 256 KiB read-ahead, and the pass search guesses an extent's group from the sample below
-  it. It adds the virtual `_mssql_page`, `_mssql_rid` (a heap row's
+  it. Over a remote file a task claims its units through DuckDB's `ScanReadAhead` (spec 097 task 4 part 2): units
+  ahead of the decode have their extents' blocks located and read on the ASYNC pool, not decoded
+  (`PageStore::PrefetchExtent`), into the external file cache, and a task whose unit's reads are not done parks
+  (BLOCKED); how far ahead is DuckDB's `read_ahead_depth` and memory reservation (`ReadAheadPays`: a rowstore's units,
+  a remote file among the backup's, every file's reads kept, not a container under strict_layout). It adds the virtual `_mssql_page`, `_mssql_rid` (a heap row's
   original place = its `%%physloc%%`; a clustered row's key and uniquifier) and `_mssql_page_lsn`.
 - **Values stored off row** (`backup_lob`, PR 2b for view definitions, rows since PR 3; forms
   measured in E21). A complex column's in-row bytes are told apart by their length: 16 a pointer to
@@ -1926,6 +2123,7 @@ flowchart LR
 | 060 | `codec/target_string_type` — a string column's stated SQL Server type on the `LogicalType` (layer 5), read by both DDL translators and the BCP metadata builders. **Layer 3 now reports it**: `MSSQLTableEntry` hands DuckDB `MSSQLColumnInfo::NativeDuckDBType()` rather than a bare VARCHAR, gated by `mssql_catalog_native_types` — which is why the filter encoder had to learn to see through the no-op cast DuckDB inserts. `MSSQLCatalog` gains the collation rules (`ResolveVarcharCollation`, `WireVarcharCollation`) and the endpoint guarantees (`RequiresSingleByteText`, `ValidateStringTargets`, `ValidateTableOptions`) so CREATE TABLE, CTAS and COPY cannot drift apart on them |
 | 079 | The remote-pushdown path (above): `pushdown/` — the thread-local table resolution, the T-SQL writer (the one list of what pushes), `mssql::OrderTerm` / `OrderKeyFragment` shared with `MSSQLOptimizer`; `mssql_scan` / `mssql_scan_params` gain `column_types` and an EXPLAIN rendering |
 | 085 | The backup reader above (`src/backup/`, no TDS, no catalog): `ByteSource` over DuckDB's file system, the MTF walk, the MSSQLBAK container with XPRESS / ZSTD, the backup set's headers, `OpenedHeaders`, `PageIndex` / `PassSearch` / `AllocationMap`; `mssql_backup_info` |
+| 090 | Restore mode above (PR 1): `backup_recovery` -- `RecoveredPage` (D8's page model), `RecoverTail` (redo, then undo of the transactions open at LastLSN), `PlanRecovery` (units, guards, the catalog rows a DDL changes) -- and the `RecoveredPages` overlay a second `PageStore` reads first; `OpenedBackup::Recovered`, a cached stage beside the fuzzy summary |
 | 057 | The write path above. `codec::ResolveWriteColumnOps` resolves a `ScatterArm` per column so the encode loop carries no type test, and one `RowFallback` takes the whole chunk row-major. Both sinks become `ParallelSink`, with writers claimed per thread against a `parallel_writer_limit` (spec 070 W2 makes that claim a per-chunk retry behind a columnstore warm-up gate). CTAS stops using the transaction's pinned connection entirely — its DDL and its rows both go to pool connections, so `ROLLBACK` undoes neither and the compensation is `mssql_ctas_drop_on_failure`'s DROP, wired to `~CTASExecutionState` as well as to the sink's catch blocks. `LogicalTypeId::UTINYINT` becomes the resolved type of a SQL Server `tinyint` column (one unsigned byte), leaving `TINYINT` to mean a signed source that travels as a smallint |
 
 ## Where to read the code

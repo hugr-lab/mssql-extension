@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "codec/code_page/code_page_codec.hpp"
+#include "codec/string_heap.hpp"
 
 #include "codec/code_page/code_page.hpp"
 #include "duckdb/common/exception.hpp"
@@ -115,11 +116,11 @@ void DecodeChunkFromStaging(const staging::ColumnStaging &st, idx_t count, const
 	}
 
 	const CodePageTable &page = *col.code_page;
-	size_t capacity = OutputCapacity(payload);
-	if (capacity == 0) {
-		capacity = ExactCapacity(page, st, count, col);
-	}
-	string_t output = StringVector::EmptyString(out, capacity);
+	const size_t capacity = OutputCapacity(payload);
+	// Spec 099 D2: past what memory_limit leaves, the values measured instead (ExactCapacity).
+	string_t output = capacity == 0
+						  ? StringVector::EmptyString(out, ExactCapacity(page, st, count, col))
+						  : EmptyStringWithin(out, capacity, [&]() { return ExactCapacity(page, st, count, col); });
 	// No bit tests per row in the chunk that has no NULL (DecodeColumn's contract).
 	const uint64_t *const validity = st.null_count == 0 ? nullptr : st.validity_words.data();
 	DecodeColumn(page, st.buffer.data(), payload, st.offsets.data(), st.lengths.data(), validity, count,

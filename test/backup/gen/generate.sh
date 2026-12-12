@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged"; json on 2025 only, the columnstore ones from 2022): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys"; json on 2025 only, the columnstore ones from 2022, columnstore_window from 2019): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -25,7 +25,10 @@
 # (E25: bl_full, bl_log_bulk_copy, bl_log_bulk, bl_log; committed under test/data/backup/bulk_logged, made by its
 # generate.sh);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
-# _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh);
+# _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
+# of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
+# default, compared in restore mode by compare_rows.sh's RECOVERY; committed under test/data/backup/undo_keys, made by
+# its generate.sh);
 # diffs.sql, a full and a differential over it after E2's changes (spec 085 PR 4c: diffs_full, diffs_diff and
 # diffs_diff_xpress, paired in overlays.txt); schema_changes.sql, truncates, a shrink and a sliding window between a
 # full and its differential (PR 4c-3: schema_full, schema_diff; not run by default); lob_changes.sql, values stored
@@ -67,6 +70,17 @@
 # with its RESTORE as compare_rows.sh's FUZZY; committed under test/data/backup/tail_window, made by its
 # generate.sh, which sets TAIL_WINDOW_REQUIRED=1: a backup that missed its window fails, where the lane's
 # only says so);
+# ddl_window.sql, DDL in a backup's tail (spec 090 PR 2) -- held as tail_window's, ddl_window_hold.sql's DDL of each
+# kind committed and rolled back inside the last data pass, ddl_window_open.sql's left open past its end
+# (ddl_window_full, compared in restore mode as compare_rows.sh's RECOVERY; a table past 128 extents for a TRUNCATE's
+# deferred drop unless DDL_WINDOW_DEFERRED=0 -- the sqlcmd variable DDL_DEFERRED --, as the committed
+# test/data/backup/ddl_window is made: 20 MB with it);
+# columnstore_window.sql, clustered columnstore tables changed in a backup's tail (spec 090 PR 4) -- held as
+# ddl_window's: delta-store rows, a REORGANIZE, a rowgroup compressed directly, a delta store made, a delete bitmap's
+# rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows and bulk load left open
+# past its end (columnstore_window_full, compared in restore mode as compare_rows.sh's RECOVERY); FULL recovery, or
+# COLUMNSTORE_WINDOW_RECOVERY (SIMPLE: the segments minimally logged); 2019 on (2017's syscsrowgroups is
+# compressed, its recovery the ROW / PAGE redo's); committed under test/data/backup/columnstore_window;
 # encrypted.sql, spec 087's matrix -- backup encryption of every algorithm, compression and CHECKSUM, striped, a
 # second certificate, a differential; TDE under AES_256 / AES_128, uncompressed and compressed (E4c), an encrypted
 # backup of a TDE database, the DEK rotated; a tiny TDE database three ways -- with the certificates exported
@@ -98,7 +112,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -203,7 +217,9 @@ for f in "${HERE}"/*.sql; do
 	docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
 done
 run_sql() {	# $1 = a script of /tmp/gen
-	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" -s '|' -W -i "/tmp/gen/$1"
+	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" \
+		LONG_TAIL_MB="${LONG_TAIL_MB:-256}" LONG_TAIL_ROWS="${LONG_TAIL_ROWS:-200000}" \
+		CS_WINDOW_RECOVERY="${COLUMNSTORE_WINDOW_RECOVERY:-FULL}" -s '|' -W -i "/tmp/gen/$1"
 }
 # The server's own catalog of database $1 as set $2's backup holds it (run right after that backup,
 # nothing changed since): $2.tables.txt / .columns.txt / .views.txt / .modules.txt, through catalog_golden.sql's
@@ -235,6 +251,13 @@ for fixture in ${FIXTURES}; do
 		hex="$(tr -d ' \n' <"${HERE}/../../data/clr/mssql_test_udt.dll.hex")"
 		printf "DECLARE @b varbinary(max) = 0x%s;\nDECLARE @h varbinary(64) = HASHBYTES('SHA2_512', @b);\nIF NOT EXISTS (SELECT 1 FROM sys.trusted_assemblies WHERE hash = @h) EXEC sys.sp_add_trusted_assembly @h, N'mssql_test_udt';\nCREATE ASSEMBLY MssqlTestUdt FROM @b WITH PERMISSION_SET = SAFE;\n" \
 			"${hex}" | docker exec -i -u 0 "${CONTAINER}" sh -c 'cat >/tmp/gen/clr_assembly.sql && chmod 644 /tmp/gen/clr_assembly.sql'
+	fi
+	if [ "${major}" -lt 15 ] && [ "${fixture}" = columnstore_window ]; then
+		# Spec 090 PR 4: 2017's syscsrowgroups is itself compressed, so restore mode recovers no clustered columnstore
+		# whose rowgroups its tail changes until the ROW / PAGE redo (the other half of PR 4): compare_rows.sh's
+		# RECOVERY would have every one of them unrecoverable.
+		echo ">> skipping ${fixture}.sql: SQL Server ${major}'s columnstore catalog is compressed (2019 on)"
+		continue
 	fi
 	if [ "${major}" -lt 17 ] && { [ "${fixture}" = vector ] || [ "${fixture}" = json ]; }; then
 		# SQL Server 2025's vector (spec 093 T8d) and json (spec 086 PR 6) types: an older server has none.
@@ -315,7 +338,12 @@ for fixture in ${FIXTURES}; do
 			sleep 1
 		done
 		[ "${left}" = 0 ] || workload_failed "did not end 60 s after it was asked to stop (${left} session(s) left)"
-		sets+=("load_base|load_base.bak" "load_full|load_full.bak" "load_xpress|load_xpress.bak" "load_diff|load_diff.bak" "load_log|load_log.trn")
+		sets+=("load_base|load_base.bak" "load_full|load_full.bak" "load_xpress|load_xpress.bak" "load_diff|load_diff.bak" "load_log|load_log.trn"
+			"load_live|load_live.bak" "load_live_diff|load_live_diff.bak")
+		# Restore mode over a pair (spec 090 PR 3): the differential taken under the workload over the last full
+		# before it (load_full / _xpress are COPY_ONLY), and over a full taken under it too, whose own tail changes
+		# pages -- the pair that tests that its redo can be skipped.
+		overlays+=("load_over|load_base|load_diff" "load_live_over|load_live|load_live_diff")
 		;;
 	fuzzy)
 		# Spec 085 PR 5: E3's controls under load. The workload in the background (three sessions), then the open transaction
@@ -391,6 +419,34 @@ for fixture in ${FIXTURES}; do
 		done
 		[ "${left}" = 0 ] || open_tail_failed "transaction did not end 60 s after it was asked to"
 		sets+=("open_tail_base|open_tail_base.bak" "open_tail_full|open_tail_full.bak" "open_tail_diff|open_tail_diff.bak")
+		overlays+=("open_tail_over|open_tail_base|open_tail_diff")
+		;;
+	undo_keys)
+		# Spec 090 PR 4a: one transaction on tables of every key form held open across a full (committed under
+		# test/data/backup/undo_keys by its generate.sh; run by default: compare_rows.sh's RECOVERY on every version).
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/undo_keys.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/undo_keys_open.sql
+		undo_keys_failed() {	# $1 = what went wrong
+			echo "ERROR: the undo_keys fixture $1; its log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/undo_keys.log >&2 || true
+			exit 1
+		}
+		opened=""
+		for _ in $(seq 1 60); do
+			opened="$(scalar "SELECT COUNT(*) FROM bak_undo_keys.dbo.progress WITH (READUNCOMMITTED)" || true)"
+			[ "${opened}" = 1 ] && break
+			sleep 1
+		done
+		[ "${opened}" = 1 ] || undo_keys_failed "transaction did not make its changes in 60 s"
+		run_sql undo_keys_backup.sql
+		left=""
+		for _ in $(seq 1 60); do
+			left="$(scalar "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID('bak_undo_keys') AND session_id <> @@SPID" || true)"
+			[ "${left}" = 0 ] && break
+			sleep 1
+		done
+		[ "${left}" = 0 ] || undo_keys_failed "transaction did not end 60 s after it was asked to"
+		sets+=("undo_keys_base|undo_keys_base.bak" "undo_keys_full|undo_keys_full.bak")
 		;;
 	rows)
 		golden bak_rows rows_full
@@ -670,6 +726,296 @@ for fixture in ${FIXTURES}; do
 		docker exec "${CONTAINER}" rm -f "${DIR}/tw.fifo" "${DIR}/tw.h1" "${DIR}/tw.g1" "${DIR}/tw.h2" "${DIR}/tw.g2"
 		run_sql tail_window_report.sql
 		sets+=("tail_window_full|tail_window_full.bak")
+		;;
+	ddl_window)
+		# Spec 090 PR 2 (D10): DDL in a backup's tail, made as tail_window is -- the backup written into a FIFO this
+		# script reads, held inside its last data pass while ddl_window_hold.sql commits and rolls back DDL, and
+		# ddl_window_open.sql's transaction, begun right after (an open DDL holds metadata locks the hold's would wait
+		# for: measured on 2025, 1222), open across the backup's end. Run by default: the oracle lane compares it in
+		# restore mode on every version (compare_rows.sh RECOVERY; measured equal on 2019, 2022 and 2025).
+		dw_failed() {	# $1 = what went wrong
+			echo "ERROR: the ddl_window fixture $1; its logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/ddl_window_*.log 2>/dev/null' >&2 || true
+			exit 1
+		}
+		dw_wait() {	# $1 = a query answering 1 when what is waited for holds
+			local _
+			for _ in $(seq 1 300); do
+				[ "$(scalar "$1" || true)" = 1 ] && return 0
+				sleep 0.2
+			done
+			return 1
+		}
+		dw_lsn() {	# the log's end, as tail_window's tw_lsn reads it (RESTORE HEADERONLY's numeric form)
+			scalar "SELECT CAST(CONVERT(bigint, CONVERT(varbinary(4), LEFT(l, 8), 2)) AS decimal(25, 0))
+				* 1000000000000000 + CONVERT(bigint, CONVERT(varbinary(4), SUBSTRING(l, 10, 8), 2)) * 100000
+				+ CONVERT(int, CONVERT(varbinary(2), RIGHT(l, 4), 2))
+				FROM (SELECT log_end_lsn AS l FROM sys.dm_db_log_stats(DB_ID(N'bak_ddl_window'))) d"
+		}
+		dw_lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
+			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
+		}
+		dw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'ddl_window_full'"
+		sql -Q "BACKUP DATABASE bak_ddl_window TO DISK = '${DIR}/ddl_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${dw_with}" >/dev/null
+		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/ddl_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/ddl_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+		docker exec "${CONTAINER}" rm -f "${DIR}/ddl_window_trial.bak" "${DIR}/ddl_window_chain.bak" "${DIR}/ddl_window_chain.trn"
+		# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
+		# copies its extents again, then 256 KiB past the second pass's start, where ddl_window_hold.sql runs, the
+		# catalog's pages copied already. 2017 copies the data once: one hold, 512 KiB before its log.
+		if [ -n "${pass2}" ]; then
+			hold1=8
+			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+			[ "${hold2}" -gt 0 ] || dw_failed "second data pass at ${pass2}, before the first hold"
+		else
+			[ -n "${log_at}" ] || dw_failed "trial backup has neither a second data pass nor a log stream"
+			hold1=$(((log_at - 524288) / 65536))
+			hold2=0
+			[ "${hold1}" -gt 8 ] || dw_failed "log stream at ${log_at}, too close to the data's start"
+		fi
+		echo ">> ddl_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/dw.fifo ${DIR}/dw.h1 ${DIR}/dw.g1 ${DIR}/dw.h2 ${DIR}/dw.g2 && mkfifo ${DIR}/dw.fifo"
+		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/dw.h1;
+			while [ ! -e ${DIR}/dw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+			touch ${DIR}/dw.h2; while [ ! -e ${DIR}/dw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/dw.fifo >${DIR}/ddl_window_full.bak"
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/ddl_window_backup.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_ddl_window TO DISK = '${DIR}/dw.fifo' WITH FORMAT, INIT, ${dw_with}"
+		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+		for hold in 1 2; do
+			for _ in $(seq 1 300); do
+				docker exec "${CONTAINER}" test -e "${DIR}/dw.h${hold}" && break
+				sleep 0.2
+			done
+			docker exec "${CONTAINER}" test -e "${DIR}/dw.h${hold}" || dw_failed "reader did not reach hold ${hold} in 60 s"
+			[ "$(scalar "${backing_up}" || true)" = 1 ] || dw_failed "backup was not running at hold ${hold}"
+			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+				dw_before_hold="$(dw_lsn)" || dw_failed "could not read the log's end before ddl_window_hold.sql"
+				run_sql ddl_window_hold.sql
+				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/ddl_window_open.log 2>&1' sh \
+					"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/ddl_window_open.sql
+				dw_wait "SELECT CASE WHEN (SELECT n FROM dw_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
+					dw_failed "open transaction did not make its changes in 60 s"
+			else
+				sql -Q "USE bak_ddl_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+			fi
+			docker exec "${CONTAINER}" touch "${DIR}/dw.g${hold}"
+			[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/dw.g2"
+			[ -n "${pass2}" ] || break
+		done
+		dw_wait "SELECT 1 - (${backing_up#SELECT })" || dw_failed "backup did not end 60 s after the reader went on"
+		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/ddl_window_backup.log; then
+			dw_failed "backup said more than its FIFO's size error"
+		fi
+		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/ddl_window_full.bak'" >/dev/null || dw_failed "backup does not verify"
+		# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
+		# and ddl_window_hold.sql's DDL must come after it, else the copy holds it and the set tests no DDL in the
+		# tail. Refused: a lane that missed it would pass without the case.
+		dw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/ddl_window_full.bak'" -s '|' -W |
+			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+		for v in "${dw_checkpoint}" "${dw_before_hold}"; do
+			[[ "${v}" =~ ^[0-9]+$ ]] || dw_failed "an LSN of its window check is not a number: '${v}'"
+		done
+		dw_lsn_le "${dw_checkpoint}" "${dw_before_hold}" ||
+			dw_failed "missed its window: its last data pass checkpointed at ${dw_checkpoint}, after ddl_window_hold.sql began (${dw_before_hold}); generate it again"
+		echo ">> ddl_window: the window held (CheckpointLSN ${dw_checkpoint})"
+		sql -Q "UPDATE dw_control.dbo.phase SET n = 3" >/dev/null
+		dw_wait "SELECT CASE WHEN (SELECT n FROM dw_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
+			dw_failed "open transaction did not end 60 s after it was asked to"
+		docker exec "${CONTAINER}" rm -f "${DIR}/dw.fifo" "${DIR}/dw.h1" "${DIR}/dw.g1" "${DIR}/dw.h2" "${DIR}/dw.g2"
+		sets+=("ddl_window_full|ddl_window_full.bak")
+		;;
+	columnstore_window)
+		# Spec 090 PR 4 (the columnstore part): clustered columnstore tables changed in a backup's tail, made as ddl_window's
+		# is -- the backup written into a FIFO this script reads, held inside its last data pass while
+		# columnstore_window_hold.sql commits its changes, and columnstore_window_open.sql's transaction, begun right after,
+		# open across the backup's end. Run by default: the oracle lane compares it in restore mode (compare_rows.sh
+		# RECOVERY).
+		cw_failed() {	# $1 = what went wrong
+			echo "ERROR: the columnstore_window fixture $1; its logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/columnstore_window_*.log 2>/dev/null' >&2 || true
+			exit 1
+		}
+		cw_wait() {	# $1 = a query answering 1 when what is waited for holds
+			local _
+			for _ in $(seq 1 300); do
+				[ "$(scalar "$1" || true)" = 1 ] && return 0
+				sleep 0.2
+			done
+			return 1
+		}
+		cw_lsn() {	# the log's end, as tail_window's tw_lsn reads it (RESTORE HEADERONLY's numeric form)
+			scalar "SELECT CAST(CONVERT(bigint, CONVERT(varbinary(4), LEFT(l, 8), 2)) AS decimal(25, 0))
+				* 1000000000000000 + CONVERT(bigint, CONVERT(varbinary(4), SUBSTRING(l, 10, 8), 2)) * 100000
+				+ CONVERT(int, CONVERT(varbinary(2), RIGHT(l, 4), 2))
+				FROM (SELECT log_end_lsn AS l FROM sys.dm_db_log_stats(DB_ID(N'bak_cs_window'))) d"
+		}
+		cw_lsn_le() {	# $1 <= $2, two LSNs of that form (digits: past bash's integers)
+			[ "${#1}" -lt "${#2}" ] || { [ "${#1}" -eq "${#2}" ] && [[ ! "$1" > "$2" ]]; }
+		}
+		cw_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'columnstore_window_full'"
+		sql -Q "BACKUP DATABASE bak_cs_window TO DISK = '${DIR}/columnstore_window_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${cw_with}" >/dev/null
+		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/columnstore_window_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/columnstore_window_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+		docker exec "${CONTAINER}" rm -f "${DIR}/columnstore_window_trial.bak" "${DIR}/columnstore_window_chain.bak" "${DIR}/columnstore_window_chain.trn"
+		# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
+		# copies its extents again, then 256 KiB past the second pass's start, where columnstore_window_hold.sql runs,
+		# the tables' pages copied already (the second pass copies only the extents the first saw change: the
+		# filler's). 2017 copies the data once: one hold, 512 KiB before its log (kept for when 2017 runs it: skipped
+		# until the ROW / PAGE redo).
+		if [ -n "${pass2}" ]; then
+			hold1=8
+			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+			[ "${hold2}" -gt 0 ] || cw_failed "second data pass at ${pass2}, before the first hold"
+		else
+			[ -n "${log_at}" ] || cw_failed "trial backup has neither a second data pass nor a log stream"
+			hold1=$(((log_at - 524288) / 65536))
+			hold2=0
+			[ "${hold1}" -gt 8 ] || cw_failed "log stream at ${log_at}, too close to the data's start"
+		fi
+		echo ">> columnstore_window: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/cw.fifo ${DIR}/cw.h1 ${DIR}/cw.g1 ${DIR}/cw.h2 ${DIR}/cw.g2 && mkfifo ${DIR}/cw.fifo"
+		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/cw.h1;
+			while [ ! -e ${DIR}/cw.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+			touch ${DIR}/cw.h2; while [ ! -e ${DIR}/cw.g2 ]; do sleep 0.2; done; cat; } <${DIR}/cw.fifo >${DIR}/columnstore_window_full.bak"
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/columnstore_window_backup.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_cs_window TO DISK = '${DIR}/cw.fifo' WITH FORMAT, INIT, ${cw_with}"
+		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+		for hold in 1 2; do
+			for _ in $(seq 1 300); do
+				docker exec "${CONTAINER}" test -e "${DIR}/cw.h${hold}" && break
+				sleep 0.2
+			done
+			docker exec "${CONTAINER}" test -e "${DIR}/cw.h${hold}" || cw_failed "reader did not reach hold ${hold} in 60 s"
+			[ "$(scalar "${backing_up}" || true)" = 1 ] || cw_failed "backup was not running at hold ${hold}"
+			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+				cw_before_hold="$(cw_lsn)" || cw_failed "could not read the log's end before columnstore_window_hold.sql"
+				run_sql columnstore_window_hold.sql
+				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/columnstore_window_open.log 2>&1' sh \
+					"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/columnstore_window_open.sql
+				cw_wait "SELECT CASE WHEN (SELECT n FROM cw_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
+					cw_failed "open transaction did not make its changes in 60 s"
+			else
+				sql -Q "USE bak_cs_window; UPDATE dbo.filler SET n = n + 1; CHECKPOINT" >/dev/null
+			fi
+			docker exec "${CONTAINER}" touch "${DIR}/cw.g${hold}"
+			[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/cw.g2"
+			[ -n "${pass2}" ] || break
+		done
+		cw_wait "SELECT 1 - (${backing_up#SELECT })" || cw_failed "backup did not end 60 s after the reader went on"
+		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/columnstore_window_backup.log; then
+			cw_failed "backup said more than its FIFO's size error"
+		fi
+		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/columnstore_window_full.bak'" >/dev/null || cw_failed "backup does not verify"
+		# The window, as tail_window's check reads it: the last data pass checkpoints where it starts (CheckpointLSN),
+		# and columnstore_window_hold.sql's changes must come after it, else the copy holds them and the set tests no
+		# columnstore change in the tail. Refused: a lane that missed it would pass without the case.
+		cw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/columnstore_window_full.bak'" -s '|' -W |
+			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+		for v in "${cw_checkpoint}" "${cw_before_hold}"; do
+			[[ "${v}" =~ ^[0-9]+$ ]] || cw_failed "an LSN of its window check is not a number: '${v}'"
+		done
+		cw_lsn_le "${cw_checkpoint}" "${cw_before_hold}" ||
+			cw_failed "missed its window: its last data pass checkpointed at ${cw_checkpoint}, after columnstore_window_hold.sql began (${cw_before_hold}); generate it again"
+		echo ">> columnstore_window: the window held (CheckpointLSN ${cw_checkpoint})"
+		sql -Q "UPDATE cw_control.dbo.phase SET n = 3" >/dev/null
+		cw_wait "SELECT CASE WHEN (SELECT n FROM cw_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
+			cw_failed "open transaction did not end 60 s after it was asked to"
+		docker exec "${CONTAINER}" rm -f "${DIR}/cw.fifo" "${DIR}/cw.h1" "${DIR}/cw.g1" "${DIR}/cw.h2" "${DIR}/cw.g2"
+		sql -Q "DBCC TRACEOFF (634, -1) WITH NO_INFOMSGS" >/dev/null	# columnstore_window.sql held the tuple mover
+		sets+=("columnstore_window_full|columnstore_window_full.bak")
+		;;
+	long_tail)
+		# Spec 090 D11 step 1.5's measurements (not run by default, never committed): long_tail.sql's database backed up
+		# into a FIFO this script reads, held inside its last data pass (before its log on 2017) while
+		# long_tail_open.sql opens a transaction across the backup's end and long_tail_work.sql grows the log by
+		# LONG_TAIL_MB (default 256) under a sustained workload on one hot table of LONG_TAIL_ROWS rows.
+		lt_failed() {	# $1 = what went wrong
+			echo "ERROR: the long_tail fixture $1; its logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/long_tail_*.log 2>/dev/null' >&2 || true
+			exit 1
+		}
+		lt_wait() {	# $1 = a query answering 1 when what is waited for holds; $2 = tries of 0.2 s (300)
+			local _
+			for _ in $(seq 1 "${2:-300}"); do
+				[ "$(scalar "$1" || true)" = 1 ] && return 0
+				sleep 0.2
+			done
+			return 1
+		}
+		lt_lsn() {	# the log's end, as ddl_window's dw_lsn reads it
+			scalar "SELECT CAST(CONVERT(bigint, CONVERT(varbinary(4), LEFT(l, 8), 2)) AS decimal(25, 0))
+				* 1000000000000000 + CONVERT(bigint, CONVERT(varbinary(4), SUBSTRING(l, 10, 8), 2)) * 100000
+				+ CONVERT(int, CONVERT(varbinary(2), RIGHT(l, 4), 2))
+				FROM (SELECT log_end_lsn AS l FROM sys.dm_db_log_stats(DB_ID(N'bak_long_tail'))) d"
+		}
+		lt_with="CHECKSUM, BUFFERCOUNT = 2, MAXTRANSFERSIZE = 65536, NAME = 'long_tail_full'"
+		sql -Q "BACKUP DATABASE bak_long_tail TO DISK = '${DIR}/long_tail_trial.bak' WITH FORMAT, INIT, COPY_ONLY, ${lt_with}" >/dev/null
+		pass2="$(docker exec "${CONTAINER}" sh -c "grep -obUa MSDA '${DIR}/long_tail_trial.bak' | awk -F: '\$1 % 512 == 0 { n++; if (n == 2) print \$1 }'")"
+		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/long_tail_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
+		docker exec "${CONTAINER}" rm -f "${DIR}/long_tail_trial.bak" "${DIR}/long_tail_chain.bak"
+		# Two holds, as ddl_window's: 512 KiB in (the first data pass), where the hot table is changed so the second
+		# pass copies its extents again, then 256 KiB past the second pass's start, where the workload runs (the quiet
+		# trial's second pass is next to empty). 2017 copies the data once: one hold, 512 KiB before its log.
+		if [ -n "${pass2}" ]; then
+			hold1=8
+			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))
+			[ "${hold2}" -gt 0 ] || lt_failed "second data pass at ${pass2}, before the first hold"
+		else
+			[ -n "${log_at}" ] || lt_failed "trial backup has neither a second data pass nor a log stream"
+			hold1=$(((log_at - 524288) / 65536))
+			hold2=0
+			[ "${hold1}" -gt 8 ] || lt_failed "log stream at ${log_at}, too close to the data's start"
+		fi
+		echo ">> long_tail: the reader holds at ${hold1} and $((hold1 + hold2)) blocks of 64 KiB"
+		docker exec "${CONTAINER}" sh -c "rm -f ${DIR}/lt.fifo ${DIR}/lt.h1 ${DIR}/lt.g1 ${DIR}/lt.h2 ${DIR}/lt.g2 && mkfifo ${DIR}/lt.fifo"
+		docker exec -d "${CONTAINER}" sh -c "{ dd bs=65536 count=${hold1} iflag=fullblock 2>/dev/null; touch ${DIR}/lt.h1;
+			while [ ! -e ${DIR}/lt.g1 ]; do sleep 0.2; done; dd bs=65536 count=${hold2} iflag=fullblock 2>/dev/null;
+			touch ${DIR}/lt.h2; while [ ! -e ${DIR}/lt.g2 ]; do sleep 0.2; done; cat; } <${DIR}/lt.fifo >${DIR}/long_tail_full.bak"
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/long_tail_backup.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -Q "BACKUP DATABASE bak_long_tail TO DISK = '${DIR}/lt.fifo' WITH FORMAT, INIT, ${lt_with}"
+		backing_up="SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests WHERE command LIKE 'BACKUP%') THEN 1 ELSE 0 END"
+		for hold in 1 2; do
+			for _ in $(seq 1 300); do
+				docker exec "${CONTAINER}" test -e "${DIR}/lt.h${hold}" && break
+				sleep 0.2
+			done
+			docker exec "${CONTAINER}" test -e "${DIR}/lt.h${hold}" || lt_failed "reader did not reach hold ${hold} in 60 s"
+			[ "$(scalar "${backing_up}" || true)" = 1 ] || lt_failed "backup was not running at hold ${hold}"
+			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
+				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/long_tail_open.log 2>&1' sh \
+					"${SQLCMD[@]}" -S localhost -U sa -b -v LONG_TAIL_ROWS="${LONG_TAIL_ROWS:-200000}" -i /tmp/gen/long_tail_open.sql
+				lt_wait "SELECT CASE WHEN (SELECT n FROM lt_control.dbo.opened WITH (READUNCOMMITTED)) = 1 THEN 1 ELSE 0 END" ||
+					lt_failed "open transaction did not make its changes in 60 s"
+				lt_before_work="$(lt_lsn)" || lt_failed "could not read the log's end before long_tail_work.sql"
+				run_sql long_tail_work.sql
+			else
+				sql -Q "USE bak_long_tail; UPDATE dbo.hot SET v = v + 1 WHERE id % 64 = 0; CHECKPOINT" >/dev/null
+			fi
+			docker exec "${CONTAINER}" touch "${DIR}/lt.g${hold}"
+			[ -n "${pass2}" ] || docker exec "${CONTAINER}" touch "${DIR}/lt.g2"
+			[ -n "${pass2}" ] || break
+		done
+		lt_wait "SELECT 1 - (${backing_up#SELECT })" 3000 || lt_failed "backup did not end 600 s after the reader went on"
+		if docker exec "${CONTAINER}" grep -v -e DiskChangeFileSize -e '^Processed ' -e '^Msg 3634' -e '^Msg 3013' -e 'successfully processed' -e 'terminating abnormally' -e '^ *$' /tmp/long_tail_backup.log; then
+			lt_failed "backup said more than its FIFO's size error"
+		fi
+		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/long_tail_full.bak'" >/dev/null || lt_failed "backup does not verify"
+		# The window, as ddl_window's: the workload must come after the last data pass's checkpoint (CheckpointLSN),
+		# else the copies hold it and the tail is not the one measured.
+		lt_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/long_tail_full.bak'" -s '|' -W |
+			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
+		for v in "${lt_checkpoint}" "${lt_before_work}"; do
+			[[ "${v}" =~ ^[0-9]+$ ]] || lt_failed "an LSN of its window check is not a number: '${v}'"
+		done
+		{ [ "${#lt_checkpoint}" -lt "${#lt_before_work}" ] || { [ "${#lt_checkpoint}" -eq "${#lt_before_work}" ] &&
+			[[ ! "${lt_checkpoint}" > "${lt_before_work}" ]]; }; } ||
+			lt_failed "missed its window: its last data pass checkpointed at ${lt_checkpoint}, after the workload began (${lt_before_work})"
+		echo ">> long_tail: the window held (CheckpointLSN ${lt_checkpoint})"
+		sql -Q "UPDATE lt_control.dbo.phase SET n = 3" >/dev/null
+		lt_wait "SELECT CASE WHEN (SELECT n FROM lt_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
+			lt_failed "open transaction did not end 60 s after it was asked to"
+		docker exec "${CONTAINER}" rm -f "${DIR}/lt.fifo" "${DIR}/lt.h1" "${DIR}/lt.g1" "${DIR}/lt.h2" "${DIR}/lt.g2"
+		sets+=("long_tail_full|long_tail_full.bak")
 		;;
 	bulk_logged)
 		# Log backups of a bulk-logged window, a data stream in each (E25), and one after it. A server that logged

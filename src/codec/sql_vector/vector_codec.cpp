@@ -126,8 +126,12 @@ std::string FormatLiteral(const Value &value, const std::string &column) {
 	if (value.IsNull()) {
 		return "NULL";
 	}
+	return "N'" + FormatJsonText(value, column) + "'";
+}
+
+std::string FormatJsonText(const Value &value, const std::string &column) {
 	const auto &children = ArrayValue::GetChildren(value);
-	std::string literal = "N'[";
+	std::string text = "[";
 	for (idx_t i = 0; i < children.size(); i++) {
 		if (children[i].IsNull()) {
 			RefuseWrite(column, StringUtil::Format("element %d is NULL, which a vector cannot hold", i + 1));
@@ -137,13 +141,13 @@ std::string FormatLiteral(const Value &value, const std::string &column) {
 			RefuseElement(column, VectorStatus::NotFinite, static_cast<uint16_t>(i));
 		}
 		if (i > 0) {
-			literal += ",";
+			text += ",";
 		}
 		// 9 significant digits read back as the same float32 (derived, V2); duckdb_fmt, not snprintf,
 		// so a host's LC_NUMERIC cannot make the point a comma.
-		literal += StringUtil::Format("%.9g", static_cast<double>(element));
+		text += StringUtil::Format("%.9g", static_cast<double>(element));
 	}
-	return literal + "]'";
+	return text + "]";
 }
 
 void EncodeToBcp(Vector &vec, const UnifiedVectorFormat &fmt, idx_t row, const BCPColumnMetadata &col,

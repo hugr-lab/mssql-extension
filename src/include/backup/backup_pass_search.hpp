@@ -22,10 +22,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -149,11 +151,25 @@ public:
 	//! through the prefix decoder); one that tells nothing is decoded and its caller checks the group.
 	bool DecodeGroupNaming(uint64_t position, const ExtentId &want, std::vector<uint8_t> &out,
 						   uint64_t *next = nullptr) const;
+	//! Spec 097 task 4 part 2 (the scan's read-ahead): the block whose header is at `position` read whole through the
+	//! file, not decrypted or decoded, so a decode that follows reads it from the file layer's cache; `next` the
+	//! chain's next block. False, its payload past the first bytes not read, when `want` is given and its first page's
+	//! header names another extent (DecodeGroupNaming's early refusal).
+	bool PrefetchBlock(uint64_t position, const ExtentId *want, uint64_t &next) const;
 	//! The most bytes a block takes: a window reads its last block whole, so it reads up to this past its limit.
 	static constexpr uint64_t MAX_BLOCK_BYTES = 28 + 65536;
 	//! The bytes the pass's first block takes, its header's (spec 097 D4: how far a head of so many groups runs);
 	//! 0 when its header is not a block's.
 	uint64_t FirstBlockBytes() const;
+	//! Spec 097 task 6: the chain walked from the block at `from` through every block that starts before `limit`, each
+	//! group that names an extent appended to `out`, its header and first bytes read (the whole block where they tell
+	//! nothing); returns where the walk stopped. `tail`, when given: every block it walked at or past `tail_from`, and
+	//! where it stopped. OrderBroken as a window's.
+	uint64_t Walk(uint64_t from, uint64_t limit, std::vector<PassSample> &out, uint64_t tail_from = UINT64_MAX,
+				  std::vector<uint64_t> *tail = nullptr) const;
+	const RandomAccess &File() const {
+		return file_;
+	}
 
 private:
 	bool ProbeChecked(uint64_t at, uint64_t limit, PassSample &sample, uint64_t &resumed) const;
@@ -172,6 +188,10 @@ private:
 			return (kind & 0x0F) == 0x03;
 		}
 	};
+	//! The early refusal: whether the first page's header of `block` (at `position`) names an extent other than
+	//! `want`, from its payload's first bytes -- a stored block's at once, a compressed one's through the prefix
+	//! decoder; false where they tell nothing (no prefix decoder, a first unit that is no page).
+	bool NamesOther(uint64_t position, const Block &block, const ExtentId &want) const;
 	//! `block`'s payload `data` as plaintext: decrypted into `scratch` when it is encrypted.
 	const uint8_t *Plaintext(const Block &block, const uint8_t *data, uint64_t position,
 							 std::vector<uint8_t> &scratch) const;
@@ -232,6 +252,45 @@ public:
 	void Place(const PassSample &sample) {
 		Keep(sample);
 	}
+	//! Spec 097 task 6 (*Many tables*): fetches a wave of a sweep -- the bytes [offset, offset + length) of `file` its
+	//! walks read -- and holds them in memory until the token it returns is dropped, so the walks read no byte twice;
+	//! null when it cannot (the walks then read as any read does).
+	using SweepFetch = std::function<std::shared_ptr<void>(const RandomAccess &file,
+														   const std::vector<std::pair<uint64_t, uint64_t>> &ranges)>;
+	//! Spec 097 task 6: a container's pass read whole as ranges of `range_bytes`, `in_flight` of them at a time (each
+	//! wave fetched by `fetch` as one span -- its ranges, and as far past the last as its walk reads --, its ranges
+	//! walked side by side), every group kept as a sample and the spans between them as empty: a reader that wants most
+	//! of the pass then needs no probe, and an extent the pass lacks no read (past the samples' cap they are thinned,
+	//! as any are). A range's walk starts at a resync and runs past its end by the resync's reach, so its successor's
+	//! start must be a block it walked (as D8 checks two pieces that abut): OrderBroken otherwise, as a window's order,
+	//! and the sweep is given up for good (SweepGivenUp). Once; false for a medium that is not a container's, for one
+	//! given up, and while another thread sweeps it (a reader does not wait for it: its own reads find what it needs).
+	bool Sweep(uint64_t range_bytes, size_t in_flight, const SweepFetch &fetch);
+	bool Swept() const;
+	//! Spec 097 task 6: no sweep of this pass is tried again -- one broke its order (Sweep), or failed otherwise (the
+	//! DuckDB layer: a failed fetch, memory it could not have), so a statement does not read the pass to the failure
+	//! again. Its searches go on.
+	void GiveUpSweep();
+	bool SweepGivenUp() const;
+	//! True the first time only: an explicit sweep of this pass was skipped (the DuckDB layer: a remote file whose
+	//! reads nothing keeps), so it is said once a pass, not at every statement.
+	bool NoteSweepSkipped();
+	//! The most samples kept (SetMaxSamples): past it a sweep's groups are thinned.
+	size_t MaxSamples() const;
+	//! Spec 097 task 6: the bytes of a region of a container's pass -- a remote file's cache block, at offsets that are
+	//! its multiples, as DuckDB's external file cache fetches them under its default request sizing -- by which
+	//! CoveredShare counts what its reads have touched: every group kept as a sample, whether or not the samples' cap
+	//! keeps it, and every span known to name no extent. Set when the index is built: the samples kept before it
+	//! (Prime's) are counted then.
+	void SetRegionBytes(uint64_t bytes);
+	//! Spec 097 task 6: the share of the pass's regions that hold a group its reads have kept, and with them those the
+	//! groups of extents `wanted` would lie in -- a sample's own place, else one interpolated by extent between the
+	//! samples around it (the pass's tail read first when no sample lies above them). 0 with no region size (a medium
+	//! whose positions are not bytes).
+	double CoveredShare(const std::vector<ExtentId> &wanted);
+	//! Spec 097 task 6: of the regions the groups of `wanted` lie in (estimated as CoveredShare estimates them), those
+	//! no read has touched: what reading them costs in cache blocks. 0 with no region size.
+	uint64_t RegionsUnread(const std::vector<ExtentId> &wanted);
 	//! Spec 097 D4: the pass's head, its first `span` positions (a container's bytes) and at most `max_groups` of its
 	//! groups, read as one window and its groups kept as samples -- what an open's catalog pages lie in (the low
 	//! extents), so they are found with no probe, as the chain walked from its start found them. OrderBroken as a
@@ -240,6 +299,14 @@ public:
 	size_t SampleCount() const;
 	//! The samples' and empty spans' memory, roughly (map nodes).
 	size_t MemoryBytes() const;
+	//! A sample's memory and an empty span's, as MemoryBytes counts them (a node in each map): the cap times it bounds
+	//! MemoryBytes, the spans being capped as the samples are.
+	static size_t SampleBytes();
+	//! Spec 097 task 5: at most `samples` kept (at least MIN_SAMPLES; MAX_SAMPLES until set): the DuckDB layer's share
+	//! of its memory limit. Past it the samples are thinned, not stopped (Keep).
+	void SetMaxSamples(size_t samples);
+	//! The least distance between two samples' positions since the samples were first thinned; 0 before.
+	uint64_t Spacing() const;
 	//! The medium calls made (probes and windows), for the counters and the tests.
 	uint64_t Reads() const;
 	uint64_t BytesRead() const {
@@ -298,16 +365,23 @@ private:
 	//! when none).
 	bool Bounds(const ExtentId &extent, uint64_t &from, uint64_t &to, uint64_t &position, PassSample *below = nullptr,
 				PassSample *above = nullptr) const;
-	//! Keeps `sample` (up to MAX_SAMPLES), checking it against its neighbours: OrderBroken when the
-	//! extents do not ascend with the positions.
+	//! Keeps `sample`, checking it against its neighbours: OrderBroken when the extents do not ascend with the
+	//! positions. At the samples' cap they are thinned (ThinLocked): one kept a spacing apart over the whole pass, and
+	//! from then on a sample nearer a kept one than that not kept -- the samples stay spread over the pass, where
+	//! stopping at the cap left the pass past the first reads with none (a 64 KB block a sample: 16 GB at 256 K).
 	void Keep(const PassSample &sample);
+	//! The samples one `spacing_` (doubled, or set from the pass's span and the cap) apart; the lock is held.
+	void ThinLocked();
+	//! Whether a sample at `position` lies nearer a kept one than `spacing_`; the lock is held.
+	bool TooCloseLocked(uint64_t position) const;
 	//! Records that no group in [from, to) names an extent (merged with the spans it touches), so a
 	//! later search narrows past it without reading it again.
 	void KeepEmpty(uint64_t from, uint64_t to);
 	//! [from, to) narrowed by the known-empty spans at its ends; the lock is held.
 	void SkipEmptyLocked(uint64_t &from, uint64_t &to) const;
 
-	static constexpr size_t MAX_SAMPLES = 1 << 18;	// 256 K samples, ~24 MB at most
+	static constexpr size_t MAX_SAMPLES = 1 << 18;	// 256 K samples, ~24 MB: the cap until SetMaxSamples
+	static constexpr size_t MIN_SAMPLES = 1 << 12;
 
 	std::unique_ptr<PassMedium> medium_;
 	Strategy strategy_;
@@ -317,9 +391,31 @@ private:
 	std::map<uint64_t, PassSample> by_position_;
 	std::map<ExtentId, uint64_t> by_extent_;
 	std::map<uint64_t, uint64_t> empty_;  // start -> end of spans known to name no extent
+	size_t max_samples_ = MAX_SAMPLES;
+	uint64_t spacing_ = 0;	// 0 until the samples are first thinned
 	uint64_t reads_ = 0;
-	std::mutex tail_lock_;	  // PrimeTail: one thread reads the tail, the others wait for it
-	bool tail_done_ = false;  // read (or found to hold nothing to keep); not after a read that threw
+	//! Sweep's reads, under its lock.
+	void SweepLocked(const ContainerPassMedium &container, uint64_t range_bytes, size_t in_flight,
+					 const SweepFetch &fetch);
+	//! Where the group of `extent` lies, or is estimated to (CoveredShare); the lock is held.
+	uint64_t EstimateLocked(const ExtentId &extent) const;
+	//! The regions read and those `wanted` would add (`marked`, of `count`), and how many it adds: the pass's tail read
+	//! first where `wanted` lies above every sample (CoveredShare, RegionsUnread). Takes the lock.
+	uint64_t Cover(const std::vector<ExtentId> &wanted, uint64_t &marked, uint64_t &count);
+	//! The regions of the pass that a group's bytes [`position`, `next`) lie in marked as read (a block across a cache
+	//! block's end is fetched with both); the lock is held.
+	void MarkRegionLocked(uint64_t position, uint64_t next);
+	uint64_t RegionCount() const;
+
+	uint64_t region_bytes_ = 0;		 // 0: no regions counted
+	std::vector<uint64_t> regions_;	 // one bit a region, from the one Begin() lies in
+	uint64_t regions_marked_ = 0;
+	std::mutex sweep_lock_;						 // Sweep: one at a time
+	std::atomic<bool> swept_{false};			 // Sweep done
+	std::atomic<bool> sweep_given_up_{false};	 // GiveUpSweep
+	std::atomic<bool> sweep_skip_noted_{false};	 // NoteSweepSkipped
+	std::mutex tail_lock_;						 // PrimeTail: one thread reads the tail, the others wait for it
+	bool tail_done_ = false;					 // read (or found to hold nothing to keep); not after a read that threw
 };
 
 }  // namespace backup

@@ -4,6 +4,9 @@
 // 16 / 64 KB blocks (SQL Server 2025, MS_XPRESS), and a differential over its full, each with its passes searched
 // (resync, the default) and walked (strict). Under resync a table's extents in order come from the chain's next
 // block (PageIndex::ReadNextBlock, counted), the search's samples from the blocks' first bytes (the prefix decoder).
+// Spec 097 task 4 part 2: the scan's read-ahead (PageStore::PrefetchExtent) locates each extent of a unit where
+// LoadExtent then reads it -- the same extents, the same blocks -- and reads the file, for the plain backup, the
+// containers under resync and the differential over its full.
 // No SQL Server.
 
 #include <algorithm>
@@ -105,6 +108,148 @@ void Compare(const PageStore &store, const BootstrapTables &tables, Tally &tally
 	}
 }
 
+// The reads of the file DuckDB's FileSystem log holds since it was last truncated.
+size_t FileReads(Connection &con) {
+	auto result = con.Query(
+		"SELECT count(*) FROM duckdb_logs WHERE type = 'FileSystem' AND message LIKE "
+		"'%\"op\":\"READ\"%'");
+	auto chunk = result->HasError() ? nullptr : result->Fetch();
+	return chunk ? chunk->GetValue(0, 0).GetValue<uint64_t>() : 0;
+}
+
+// The reads of `path` DuckDB's FileSystem log holds since it was last truncated, as [offset, end) ranges, in order.
+std::vector<std::pair<uint64_t, uint64_t>> ReadsOf(Connection &con, const std::string &path) {
+	std::vector<std::pair<uint64_t, uint64_t>> reads;
+	auto result = con.Query(
+		"SELECT regexp_extract(message, '\"pos\":\"([0-9]+)', 1)::UBIGINT, "
+		"regexp_extract(message, '\"bytes\":\"([0-9]+)', 1)::UBIGINT FROM duckdb_logs "
+		"WHERE type = 'FileSystem' AND message LIKE '%\"op\":\"READ\"%' AND "
+		"regexp_extract(message, '\"path\":\"([^\"]*)', 1) = '" +
+		path + "'");
+	for (auto &row : *result) {
+		const uint64_t at = row.GetValue<uint64_t>(0);
+		reads.emplace_back(at, at + row.GetValue<uint64_t>(1));
+	}
+	std::sort(reads.begin(), reads.end());
+	return reads;
+}
+
+// Whether `reads` (sorted) hold [from, to) whole, merged where they touch.
+bool Covered(const std::vector<std::pair<uint64_t, uint64_t>> &reads, uint64_t from, uint64_t to) {
+	uint64_t covered = from;
+	for (const auto &r : reads) {
+		if (r.first <= covered && r.second > covered) {
+			covered = r.second;
+		}
+	}
+	return covered >= to;
+}
+
+struct AheadTally {
+	size_t extents = 0, chained = 0, unequal = 0, reads = 0, ranges = 0, uncovered = 0, walked = 0;
+	std::string first;
+};
+
+// Spec 097 task 4 part 2: every allocation unit's extents read ahead (PrefetchExtent, as the scan's read-ahead walks a
+// unit: an extent once, for its first live page), then read (LoadExtent): the read ahead locates each extent where the
+// decode reads it -- the same extents, each's block followed by the same next block of the chain (`chained`: a
+// container's block, its next known) -- and reads the file (`reads`, DuckDB's FileSystem log). The bytes it reads are
+// the file layer's to keep (DuckDB's external file cache, a remote file's 2 MiB blocks); the reader's own windows of
+// a thread's sequential reads (SourceAccess) run past a unit, so a unit's reads are not compared byte for byte.
+void ReadAhead(Connection &con, const PageStore &store, const BootstrapTables &tables, AheadTally &tally,
+			   const PageIndex *index = nullptr, const std::string &path = std::string()) {
+	for (const auto &unit : tables.allocation_units) {
+		if (unit.first_iam.page == 0) {
+			continue;
+		}
+		std::vector<PagePointer> pages;
+		try {
+			pages = UnitPages(store, unit);
+		} catch (std::exception &) {
+			continue;
+		}
+		con.Query("CALL truncate_duckdb_logs()");
+		std::vector<std::pair<uint32_t, uint64_t>> ahead, read;	 // (extent's first page, next block) in order
+		PrefetchCursor cursor;
+		bool have = false;
+		PagePointer last;
+		for (const auto &at : pages) {
+			if (have && last.file == at.file && last.page / PAGES_PER_EXTENT == at.page / PAGES_PER_EXTENT) {
+				continue;
+			}
+			try {
+				if (store.PrefetchExtent(at.file, at.page, cursor)) {
+					last = at;
+					have = true;
+					ahead.emplace_back(at.page - at.page % PAGES_PER_EXTENT, cursor.next_block);
+				}
+			} catch (std::exception &) {
+				last = at;	// as the scan's read-ahead: dropped, the decode reads it again
+				have = true;
+				ahead.emplace_back(at.page - at.page % PAGES_PER_EXTENT, UINT64_MAX - 1);
+			}
+		}
+		tally.reads += FileReads(con);
+		if (index) {
+			// Each extent read ahead, read whole ahead: a plain family's 64 KB, a container block's header and
+			// payload up to the chain's next block -- the bytes ReadExtent then reads (its reads are direct,
+			// DirectReads: what the FileSystem log holds is what it read). Located again here, after the log.
+			const auto reads = ReadsOf(con, path);
+			for (const auto &a : ahead) {
+				PageLocation at;
+				if (a.second == UINT64_MAX - 1 || !index->Locate(1, a.first, at, false)) {
+					continue;
+				}
+				uint64_t from = 0, to = 0;
+				if (at.block != PageLocation::NO_BLOCK) {
+					from = at.block;
+					to = a.second;
+				} else if (!index->Family(at.family).container) {
+					from = at.offset;
+					to = at.offset + static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+				} else {
+					tally.walked++;	 // a container's data set walked (a pass mapped by its headers): not read ahead
+					continue;
+				}
+				tally.ranges++;
+				if (to <= from || !Covered(reads, from, to)) {
+					tally.uncovered++;
+					if (tally.first.empty()) {
+						tally.first = "extent 1:" + std::to_string(a.first) + " at " + std::to_string(from) + " to " +
+									  std::to_string(to) + " not read ahead";
+					}
+				}
+			}
+		}
+		con.Query("CALL truncate_duckdb_logs()");
+		ExtentCopy extent;
+		have = false;
+		for (const auto &at : pages) {
+			const uint32_t first = at.page - at.page % PAGES_PER_EXTENT;
+			if (have && extent.file == at.file && extent.first == first) {
+				continue;
+			}
+			try {
+				have = store.LoadExtent(at.file, at.page, extent);
+				if (have) {
+					read.emplace_back(first, extent.next_block);
+					tally.extents++;
+					tally.chained += extent.next_block != ExtentCopy::NO_NEXT ? 1 : 0;
+				}
+			} catch (std::exception &) {
+				have = false;  // Compare's to judge
+			}
+		}
+		if (ahead != read) {
+			tally.unequal++;
+			if (tally.first.empty()) {
+				tally.first = "unit " + std::to_string(unit.auid) + ": " + std::to_string(ahead.size()) +
+							  " extents read ahead, " + std::to_string(read.size()) + " read, not alike";
+			}
+		}
+	}
+}
+
 }  // namespace
 
 int main() {
@@ -171,6 +316,52 @@ int main() {
 					  "): " + std::to_string(tally.pages) + " pages read alone and from their " +
 					  std::to_string(tally.extents) + " extents alike (" + std::to_string(tally.next_block) +
 					  " extents from the chain's next block) " + error + tally.first);
+		}
+	}
+	{
+		// Spec 097 task 4 part 2: the read-ahead locates what the decode then reads. Logging first: a file handle
+		// takes its logger when it is opened.
+		con.Query("SET logging_storage = 'memory'");
+		con.Query("CALL enable_logging('FileSystem')");
+		for (const auto &sample : samples) {
+			AheadTally tally;
+			std::string error;
+			try {
+				auto headers = OpenBackupHeaders(context, std::vector<std::string>{dir + sample.full});
+				OpenPagesOptions options;
+				options.trust_layout = true;
+				auto pages = OpenBackupPages(context, *headers, options);
+				Page boot;
+				pages->store->ReadLive(1, 9, boot, "the test");
+				const BootstrapTables tables = ReadBootstrapTables(*pages->store, ReadBootPage(boot));
+				if (sample.diff.empty()) {
+					ReadAhead(con, *pages->store, tables, tally, &pages->index, dir + sample.full);
+				} else {
+					// The differential's extents over its full's: its own passes' and the base's, from the chain's
+					// next block too.
+					auto diff_headers = OpenBackupHeaders(context, std::vector<std::string>{dir + sample.diff});
+					OpenPagesOptions over = options;
+					over.base = &pages->index;
+					auto diff_pages = OpenBackupPages(context, *diff_headers, over);
+					Page diff_boot;
+					diff_pages->store->ReadLive(1, 9, diff_boot, "the test");
+					ReadAhead(con, *diff_pages->store, ReadBootstrapTables(*diff_pages->store, ReadBootPage(diff_boot)),
+							  tally);
+				}
+			} catch (std::exception &e) {
+				error = e.what();
+			}
+			const bool ranged = sample.diff.empty();
+			Check(error.empty() && tally.extents > 100 && tally.reads > 0 && tally.unequal == 0 &&
+					  (!sample.container || tally.chained > 0) &&
+					  (!ranged ||
+					   (tally.ranges > 100 && tally.ranges + tally.walked >= tally.extents && tally.uncovered == 0)),
+				  sample.full + (sample.diff.empty() ? "" : " + " + sample.diff) + " (resync), read ahead: " +
+					  std::to_string(tally.extents) + " extents located alike ahead and when read (" +
+					  std::to_string(tally.chained) + " blocks with their chain's next), " +
+					  std::to_string(tally.ranges) + " read whole ahead (" + std::to_string(tally.uncovered) +
+					  " not; " + std::to_string(tally.walked) + " walked, not read ahead), " +
+					  std::to_string(tally.reads) + " reads of the file ahead " + error + tally.first);
 		}
 	}
 	std::cout << (failures == 0 ? "All passed" : std::to_string(failures) + " failed") << std::endl;

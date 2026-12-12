@@ -47,7 +47,10 @@ SELECT id, name FROM sqlserver.dbo.customers WHERE status = 'active';
 
 Supported filter operations for pushdown:
 
-- Equality and comparisons: `=`, `>`, `<`, `>=`, `<=`, `<>`
+- Equality and comparisons: `=`, `>`, `<`, `>=`, `<=`, `<>`. A constant SQL
+  Server cannot hold — `'infinity'` or a date past 9999, a `NaN` or an
+  infinity against a `float` / `real` — is not sent: the predicate is
+  evaluated by DuckDB
 - IN clause: `column IN (val1, val2, ...)`
 - NULL checks: `IS NULL`, `IS NOT NULL`
 - Conjunctions: `AND`, `OR`; `CASE`, `BETWEEN`
@@ -132,6 +135,36 @@ return different rows than DuckDB does (issue #242):
 > different answer but a different set of rows modified — see
 > [String comparisons and collation](../writing/dml.md#collation).
 
+### Join Filters
+
+When a SQL Server table is joined with a table from elsewhere (a DuckDB
+table, a file, another database), DuckDB reads the other side first and
+pushes filters into the SQL Server scan: the keys it holds, or their range.
+The extension sends them to the server, so only rows the join can match come
+back:
+
+```sql
+-- the server returns the orders of these 3 customers, not the whole table
+SELECT o.* FROM sqlserver.dbo.orders o JOIN my_customers c ON o.customer_id = c.id;
+```
+
+- Up to 50 keys go as `IN (…)`; more, or consecutive integer keys, as
+  `>= lowest AND <= highest`.
+- A join filter is a hint: the join checks every row again, so the server may
+  return more rows than match, never fewer. Equality on a string follows the
+  column's collation (`'B'` also returns `'b'`), and the join drops the extra
+  rows. A range on a string (`o.code < c.code`) is sent in DuckDB's order, as
+  the value's UTF-8 bytes (SQL Server 2019 and later, Azure SQL, Fabric); it
+  cannot use an index.
+- A filter that keeps nearly every row can make the scan slower: a `WHERE`
+  makes SQL Server choose a parallel plan, which returns millions of rows more
+  slowly than a plain scan (measured up to 2x on 2M rows). An index on the key
+  column helps the server; `SET mssql_join_filter_pushdown = false` stops
+  sending join filters.
+- When both tables are in the same attached database, the whole join goes to
+  the server instead (see Remote Pushdown below), and no join filter is
+  involved.
+
 ### Remote Pushdown (whole statements)
 
 A SELECT that reads only one attached SQL Server database and has something
@@ -166,11 +199,29 @@ What goes to the server:
 
 Anything without an exact T-SQL equivalent is left to DuckDB, and a
 statement that cannot go whole is split: each part that can is pushed on its
-own, and DuckDB does the rest. An `ORDER BY` the server cannot reproduce
-exactly — a string key without a `LIMIT`, a nullable key without a `LIMIT` —
-keeps the whole statement in DuckDB, aggregate included; `EXPLAIN` shows which
-path a statement took. The rows and the column types are DuckDB's either way,
-with the exceptions below.
+own, and DuckDB does the rest. `EXPLAIN` shows which path a statement took.
+The rows and the column types are DuckDB's either way, with the exceptions
+below.
+
+**ORDER BY.** An `ORDER BY` goes to the server wherever the server orders its
+keys as DuckDB does — numbers, dates, a nullable key (its `NULL`s placed by an
+extra key), a bounded UTF-8 `varchar` (as its bytes) — at the top and inside a
+subquery, a CTE or a set operation's member alike (there written
+`ORDER BY … OFFSET 0 ROWS`, which T-SQL requires). The server sorts even where
+nothing outside needs the order: a query asked for it. When a key is one the
+server orders differently (a string under its collation, a `uniqueidentifier`)
+and every key is a column of the result, the statement goes without its
+`ORDER BY`, and with it its `LIMIT` / `OFFSET`; DuckDB sorts the rows the
+server returns and cuts them. Nested, that subquery goes without its
+`ORDER BY` and the query around it runs in DuckDB. An `ORDER BY` on a column
+the result does not include keeps the statement in DuckDB, and so does one on
+a column whose value can differ on the server — a division or a
+floating-point aggregate, computed there or in a subquery it reads (see the
+other differences below) — and, on Azure Synapse (which has no `OFFSET`), an `OFFSET`
+or a nested `ORDER BY` without a `LIMIT`. A nested `ORDER BY` without a
+`LIMIT` orders the rows of its subquery and no more: neither T-SQL nor DuckDB
+promises that order outside it, so a query that needs its rows in order says
+so in its outermost `ORDER BY`.
 
 :::warning String equality is the server's — including GROUP BY, DISTINCT and joins
 
@@ -187,9 +238,13 @@ value, one partition:
 SELECT count(DISTINCT legacy) FROM sqlserver.dbo.t;   -- 2 pushed, 4 in DuckDB
 ```
 
-Orders stay DuckDB's: a string `ORDER BY` is pushed only for a bounded UTF-8
-`varchar`, compared as bytes, and only under a `LIMIT` (a window's `ORDER BY`
-takes such a key without one); `min` / `max` of a string is never pushed.
+Orders stay DuckDB's: a string `ORDER BY` is sent only for a bounded UTF-8
+`varchar`, compared as bytes, and DuckDB sorts every other string key (see
+ORDER BY above); `min` / `max` of a string is never pushed. A `GROUP BY` or
+`DISTINCT` on a string with an `ORDER BY` on it groups on the server too, as
+the same query without the `ORDER BY` does; a group's value is then the
+spelling the server picks among its members (`'a'` or `'A'`), and under a
+`LIMIT` which groups are kept can turn on that choice.
 
 Which path a statement takes can depend on table sizes
 (`mssql_pushdown_join_rows_threshold`, `mssql_pushdown_min_rows`), and so can
@@ -210,7 +265,9 @@ The other differences: a **division by zero** in a computed column is `NULL`
 on the server where DuckDB returns `inf` / `NaN` (SQL Server's float has no
 infinity), and a floating-point `sum` / `avg` / `stddev` / `variance` can
 differ in its last bits (the two add in different orders). Neither is ever
-pushed inside a condition, an `ORDER BY` or a `DISTINCT`.
+pushed inside a condition, an `ORDER BY` or a `DISTINCT`, nor sorted by in
+DuckDB above the server's rows; a division is not pushed inside an aggregate
+either, also when a subquery computes it.
 
 Not pushed (they run in DuckDB): `SELECT * EXCLUDE / REPLACE / COLUMNS(…)`,
 `GROUP BY ALL` / `ROLLUP` / `CUBE`, `IGNORE NULLS`, `percent_rank` /

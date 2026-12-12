@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <iterator>
 
 namespace duckdb {
@@ -229,34 +230,10 @@ bool ContainerPassMedium::Decode(uint64_t position, const ExtentId *want, std::v
 	if (next) {
 		*next = position + BLOCK_HEADER + block.payload;  // the chain's next header (spec 097 D8)
 	}
-	std::vector<uint8_t> scratch;
-	if (want && (block.Stored() || prefix_decoder_)) {
-		// A block of another extent is told by its first page's header before its 64 KB are read and decoded (spec 097
-		// D8): from its payload's first bytes (review of #702: a miss read and decrypted the whole payload first), a
-		// stored block's at once, a compressed one's through the prefix decoder.
-		const size_t count = PrefixInput(block);
-		auto head_bytes = ReadSpan(position + BLOCK_HEADER, count);
-		if (head_bytes.size() != count) {
-			throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
-		}
-		const uint8_t *head_plain = PlaintextPrefix(block, head_bytes.data(), count, position, scratch);
-		ExtentId named;
-		bool told = false;
-		if (block.Stored()) {
-			told = FirstUnitNames(head_plain, named);
-		} else {
-			uint8_t head[PROBE_PREFIX];
-			try {
-				prefix_decoder_(head_plain, std::min<size_t>(block.plain, count), head, PROBE_PREFIX);
-				told = FirstUnitNames(head, named);
-			} catch (FormatError &) {
-				told = false;  // decoded whole below, which says what is wrong
-			}
-		}
-		if (told && !(named == *want)) {
-			return false;
-		}
+	if (want && NamesOther(position, block, *want)) {
+		return false;
 	}
+	std::vector<uint8_t> scratch;
 	auto payload = ReadSpan(position + BLOCK_HEADER, block.payload);
 	if (payload.size() != block.payload) {
 		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
@@ -269,6 +246,49 @@ bool ContainerPassMedium::Decode(uint64_t position, const ExtentId *want, std::v
 		throw FormatError(WhereIn(Name(), position) + ": a compressed block, and no decoder for this container");
 	} else {
 		decoder_(plain, block.plain, out.data(), BLOCK_OUTPUT);
+	}
+	return true;
+}
+
+bool ContainerPassMedium::NamesOther(uint64_t position, const Block &block, const ExtentId &want) const {
+	if (!block.Stored() && !prefix_decoder_) {
+		return false;
+	}
+	// A block of another extent is told by its first page's header before its 64 KB are read and decoded (spec 097
+	// D8): from its payload's first bytes (review of #702: a miss read and decrypted the whole payload first), a
+	// stored block's at once, a compressed one's through the prefix decoder.
+	const size_t count = PrefixInput(block);
+	auto head_bytes = ReadSpan(position + BLOCK_HEADER, count);
+	if (head_bytes.size() != count) {
+		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
+	}
+	std::vector<uint8_t> scratch;
+	const uint8_t *head_plain = PlaintextPrefix(block, head_bytes.data(), count, position, scratch);
+	ExtentId named;
+	bool told = false;
+	if (block.Stored()) {
+		told = FirstUnitNames(head_plain, named);
+	} else {
+		uint8_t head[PROBE_PREFIX];
+		try {
+			prefix_decoder_(head_plain, std::min<size_t>(block.plain, count), head, PROBE_PREFIX);
+			told = FirstUnitNames(head, named);
+		} catch (FormatError &) {
+			told = false;  // decoded whole where it is read, which says what is wrong
+		}
+	}
+	return told && !(named == want);
+}
+
+bool ContainerPassMedium::PrefetchBlock(uint64_t position, const ExtentId *want, uint64_t &next) const {
+	std::vector<uint8_t> none;
+	auto block = BlockAt(none, 0, position);
+	next = position + BLOCK_HEADER + block.payload;
+	if (want && NamesOther(position, block, *want)) {
+		return false;
+	}
+	if (ReadSpan(position + BLOCK_HEADER, block.payload).size() != block.payload) {
+		throw FormatError(WhereIn(Name(), position) + ": a block's payload past the container's chain");
 	}
 	return true;
 }
@@ -460,6 +480,31 @@ void ContainerPassMedium::WindowChecked(uint64_t from, uint64_t limit, uint64_t 
 	}
 }
 
+uint64_t ContainerPassMedium::Walk(uint64_t from, uint64_t limit, std::vector<PassSample> &out, uint64_t tail_from,
+								   std::vector<uint64_t> *tail) const {
+	return GiveUpOnFormat([&]() {
+		limit = std::min(limit, end_);
+		// Nothing held: each block's header and first bytes read through the file, a stream of short reads its
+		// read-ahead serves (SourceAccess), from the sweep's pinned ranges.
+		static const std::vector<uint8_t> none;
+		uint64_t position = from;
+		while (position < limit) {
+			if (tail && position >= tail_from) {
+				tail->push_back(position);
+			}
+			PassSample sample;
+			if (GroupOf(none, position, position, sample)) {
+				out.push_back(sample);
+			}
+			position = sample.next;
+		}
+		if (tail) {
+			tail->push_back(position);
+		}
+		return position;
+	});
+}
+
 //===--------------------------------------------------------------------===//
 // PassSearch
 //===--------------------------------------------------------------------===//
@@ -487,7 +532,7 @@ size_t PassSearch::MemoryBytes() const {
 	const size_t node = 4 * sizeof(void *);
 	return by_position_.size() * (sizeof(PassSample) + sizeof(uint64_t) + node) +
 		   by_extent_.size() * (sizeof(ExtentId) + sizeof(uint64_t) + node) +
-		   empty_.size() * (2 * sizeof(uint64_t) + node);
+		   empty_.size() * (2 * sizeof(uint64_t) + node) + regions_.size() * sizeof(uint64_t);
 }
 
 uint64_t PassSearch::Reads() const {
@@ -536,6 +581,7 @@ void PassSearch::Keep(const PassSample &sample) {
 							  ": a group of the pass read twice naming two extents");
 		}
 		same->second.next = std::max(same->second.next, sample.next);
+		MarkRegionLocked(sample.position, same->second.next);
 		return;
 	}
 	auto after = by_position_.upper_bound(sample.position);
@@ -546,11 +592,65 @@ void PassSearch::Keep(const PassSample &sample) {
 						  ":" + std::to_string(sample.extent.extent) +
 						  " out of order in its data pass, which a search cannot use");
 	}
-	if (by_position_.size() >= MAX_SAMPLES) {
+	MarkRegionLocked(sample.position, sample.next);	 // read, whether or not the cap keeps it
+	if (spacing_ > 0 && TooCloseLocked(sample.position)) {
 		return;
+	}
+	if (by_position_.size() >= max_samples_) {
+		ThinLocked();
+		if (TooCloseLocked(sample.position)) {
+			return;
+		}
 	}
 	by_position_.emplace(sample.position, sample);
 	by_extent_.emplace(sample.extent, sample.position);
+}
+
+bool PassSearch::TooCloseLocked(uint64_t position) const {
+	auto after = by_position_.upper_bound(position);
+	if (after != by_position_.end() && after->first - position < spacing_) {
+		return true;
+	}
+	return after != by_position_.begin() && position - std::prev(after)->first < spacing_;
+}
+
+void PassSearch::ThinLocked() {
+	// A spacing that leaves at most half the cap over the pass's span (n samples each at least the spacing past the one
+	// before span at least (n - 1) x it): the cap is then never met again, every later sample kept at least as far.
+	const uint64_t span = medium_->End() - medium_->Begin();
+	spacing_ = std::max<uint64_t>(spacing_ * 2, span / std::max<size_t>(max_samples_ / 2, 1) + 1);
+	bool any = false;
+	uint64_t last = 0;
+	for (auto it = by_position_.begin(); it != by_position_.end();) {
+		if (any && it->first - last < spacing_) {
+			by_extent_.erase(it->second.extent);
+			it = by_position_.erase(it);
+		} else {
+			last = it->first;
+			any = true;
+			++it;
+		}
+	}
+}
+
+void PassSearch::SetMaxSamples(size_t samples) {
+	std::lock_guard<std::mutex> guard(lock_);
+	max_samples_ = std::max<size_t>(samples, MIN_SAMPLES);
+	if (by_position_.size() > max_samples_) {
+		ThinLocked();
+	}
+}
+
+uint64_t PassSearch::Spacing() const {
+	std::lock_guard<std::mutex> guard(lock_);
+	return spacing_;
+}
+
+size_t PassSearch::SampleBytes() {
+	const size_t node = 4 * sizeof(void *);	 // as MemoryBytes counts a map node
+	// A sample's node in each map, and an empty span's: the cap bounds the spans too (KeepEmpty).
+	return (sizeof(PassSample) + sizeof(uint64_t) + node) + (sizeof(ExtentId) + sizeof(uint64_t) + node) +
+		   (2 * sizeof(uint64_t) + node);
 }
 
 void PassSearch::KeepEmpty(uint64_t from, uint64_t to) {
@@ -558,6 +658,7 @@ void PassSearch::KeepEmpty(uint64_t from, uint64_t to) {
 		return;
 	}
 	std::lock_guard<std::mutex> guard(lock_);
+	MarkRegionLocked(from, to);	 // read: groups that name no extent
 	// Merge with every span that overlaps or touches [from, to).
 	auto it = empty_.upper_bound(from);
 	if (it != empty_.begin() && std::prev(it)->second >= from) {
@@ -568,7 +669,7 @@ void PassSearch::KeepEmpty(uint64_t from, uint64_t to) {
 		to = std::max(to, it->second);
 		it = empty_.erase(it);
 	}
-	if (empty_.size() < MAX_SAMPLES) {
+	if (empty_.size() < max_samples_) {
 		empty_.emplace(from, to);
 	}
 }
@@ -679,6 +780,268 @@ bool PassSearch::ReadWindow(const ExtentId &extent, const Search &search, uint64
 	}
 	KeepEmpty(search.from, window.empty() ? search.to : window.front().position);
 	return found;
+}
+
+void PassSearch::SetRegionBytes(uint64_t bytes) {
+	std::lock_guard<std::mutex> guard(lock_);
+	if (!dynamic_cast<const ContainerPassMedium *>(medium_.get())) {
+		return;	 // positions that are groups, not bytes
+	}
+	region_bytes_ = bytes;
+	regions_.assign(bytes ? static_cast<size_t>((RegionCount() + 63) / 64) : 0, 0);
+	regions_marked_ = 0;
+	for (const auto &sample : by_position_) {
+		MarkRegionLocked(sample.first, sample.second.next);
+	}
+}
+
+uint64_t PassSearch::RegionCount() const {
+	const uint64_t begin = medium_->Begin();
+	const uint64_t end = medium_->End();
+	if (region_bytes_ == 0 || end <= begin) {
+		return 0;
+	}
+	return (end - 1) / region_bytes_ - begin / region_bytes_ + 1;
+}
+
+void PassSearch::MarkRegionLocked(uint64_t position, uint64_t next) {
+	if (region_bytes_ == 0 || position < medium_->Begin()) {
+		return;
+	}
+	const uint64_t first = medium_->Begin() / region_bytes_;
+	const uint64_t count = RegionCount();
+	const uint64_t last = std::max(position, next > 0 ? next - 1 : 0) / region_bytes_ - first;
+	for (uint64_t region = position / region_bytes_ - first; region <= last && region < count; region++) {
+		uint64_t &word = regions_[static_cast<size_t>(region / 64)];
+		const uint64_t bit = 1ULL << (region % 64);
+		if (!(word & bit)) {
+			word |= bit;
+			regions_marked_++;
+		}
+	}
+}
+
+uint64_t PassSearch::EstimateLocked(const ExtentId &extent) const {
+	auto above = by_extent_.lower_bound(extent);
+	if (above != by_extent_.end() && above->first == extent) {
+		return above->second;
+	}
+	if (above == by_extent_.begin()) {
+		return medium_->Begin();  // below every group known: the pass's head
+	}
+	auto below = std::prev(above);
+	const auto lo = by_position_.find(below->second);
+	const uint64_t from = lo == by_position_.end() ? below->second : lo->second.next;
+	if (above == by_extent_.end()) {
+		return from;  // above every group known (no tail read): just past the last
+	}
+	const uint64_t to = std::max(from, above->second);
+	if (below->first.file == extent.file && above->first.file == extent.file &&
+		above->first.extent > below->first.extent + 1) {
+		// The extents between the two stored alike, as the search's own interpolation takes them (Interpolate).
+		const double k = static_cast<double>(extent.extent - below->first.extent - 1);
+		const double n = static_cast<double>(above->first.extent - below->first.extent - 1);
+		return from + static_cast<uint64_t>(static_cast<double>(to - from) * k / n);
+	}
+	return from + (to - from) / 2;
+}
+
+uint64_t PassSearch::Cover(const std::vector<ExtentId> &wanted, uint64_t &marked, uint64_t &count) {
+	marked = 0;
+	count = 0;
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		if (region_bytes_ == 0) {
+			return 0;
+		}
+		if (wanted.empty()) {
+			marked = regions_marked_;
+			count = RegionCount();
+			return 0;
+		}
+	}
+	// An extent above every sample is placed between the last and the pass's end only once its tail is read (the open
+	// has usually fetched it: the file's last block).
+	const ExtentId top = *std::max_element(wanted.begin(), wanted.end());
+	bool above = false;
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		above = by_extent_.empty() || by_extent_.rbegin()->first < top;
+	}
+	if (above) {
+		try {
+			PrimeTail();
+		} catch (OrderBroken &) {
+			// Its searches meet the break where they read.
+		}
+	}
+	std::lock_guard<std::mutex> guard(lock_);
+	count = RegionCount();
+	marked = regions_marked_;
+	if (count == 0) {
+		return 0;
+	}
+	std::vector<uint64_t> marks = regions_;
+	const uint64_t first = medium_->Begin() / region_bytes_;
+	uint64_t added = 0;
+	for (const auto &extent : wanted) {
+		const uint64_t region = EstimateLocked(extent) / region_bytes_ - first;
+		if (region >= count) {
+			continue;
+		}
+		uint64_t &word = marks[static_cast<size_t>(region / 64)];
+		const uint64_t bit = 1ULL << (region % 64);
+		if (!(word & bit)) {
+			word |= bit;
+			added++;
+		}
+	}
+	marked += added;
+	return added;
+}
+
+double PassSearch::CoveredShare(const std::vector<ExtentId> &wanted) {
+	uint64_t marked = 0;
+	uint64_t count = 0;
+	Cover(wanted, marked, count);
+	return count ? static_cast<double>(marked) / static_cast<double>(count) : 0;
+}
+
+uint64_t PassSearch::RegionsUnread(const std::vector<ExtentId> &wanted) {
+	uint64_t marked = 0;
+	uint64_t count = 0;
+	return Cover(wanted, marked, count);
+}
+
+bool PassSearch::Swept() const {
+	return swept_.load(std::memory_order_acquire);
+}
+
+void PassSearch::GiveUpSweep() {
+	sweep_given_up_.store(true, std::memory_order_release);
+}
+
+bool PassSearch::SweepGivenUp() const {
+	return sweep_given_up_.load(std::memory_order_acquire);
+}
+
+bool PassSearch::NoteSweepSkipped() {
+	return !sweep_skip_noted_.exchange(true, std::memory_order_acq_rel);
+}
+
+size_t PassSearch::MaxSamples() const {
+	std::lock_guard<std::mutex> guard(lock_);
+	return max_samples_;
+}
+
+bool PassSearch::Sweep(uint64_t range_bytes, size_t in_flight, const SweepFetch &fetch) {
+	auto container = dynamic_cast<const ContainerPassMedium *>(medium_.get());
+	if (!container || SweepGivenUp()) {
+		return false;
+	}
+	std::unique_lock<std::mutex> once(sweep_lock_, std::try_to_lock);
+	if (!once.owns_lock()) {
+		return false;  // another thread sweeps it
+	}
+	if (swept_.load(std::memory_order_acquire)) {
+		return true;
+	}
+	try {
+		SweepLocked(*container, range_bytes, in_flight, fetch);
+	} catch (OrderBroken &) {
+		GiveUpSweep();
+		throw;
+	}
+	{
+		// The pass's last groups are kept: a search finding no group above its extent need not read the tail.
+		std::lock_guard<std::mutex> tail(tail_lock_);
+		tail_done_ = true;
+	}
+	swept_.store(true, std::memory_order_release);
+	return true;
+}
+
+void PassSearch::SweepLocked(const ContainerPassMedium &container, uint64_t range_bytes, size_t in_flight,
+							 const SweepFetch &fetch) {
+	// A range at least the resync's reach twice over, so a walk past its end by the reach stays in the next range.
+	const uint64_t reach = container.ProbeReach();
+	range_bytes = std::max<uint64_t>(range_bytes, 2 * reach);
+	in_flight = std::max<size_t>(in_flight, 1);
+	const uint64_t begin = container.Begin();
+	const uint64_t end = container.End();
+	const uint64_t size = container.File().Size();
+	std::vector<uint64_t> starts;
+	for (uint64_t at = begin; at < end; at += range_bytes) {
+		starts.push_back(at);
+	}
+	struct Walked {
+		uint64_t start = 0;
+		std::vector<PassSample> groups;
+		std::vector<uint64_t> tail;	 // the blocks walked past the range's end, and where the walk stopped
+	};
+	std::vector<uint64_t> previous_tail;
+	bool has_previous = false;
+	uint64_t last_end = begin;	// the end of the last group kept: what lies between it and the next names no extent
+	uint64_t last_position = 0;
+	bool any = false;
+	for (size_t wave = 0; wave < starts.size(); wave += in_flight) {
+		const size_t n = std::min(in_flight, starts.size() - wave);
+		// The wave's ranges, and as far past the last as its walk reads (the reach, and the last block whole).
+		const uint64_t wave_end = wave + n < starts.size() ? starts[wave + n] : end;
+		const uint64_t span_end = std::min(size, wave_end + reach + ContainerPassMedium::MAX_BLOCK_BYTES);
+		std::vector<std::pair<uint64_t, uint64_t>> span{std::make_pair(starts[wave], span_end - starts[wave])};
+		std::shared_ptr<void> pins = fetch ? fetch(container.File(), span) : nullptr;
+		std::vector<Walked> walked(n);
+		std::vector<std::exception_ptr> errors(n);
+		std::vector<std::function<void()>> jobs;
+		for (size_t i = 0; i < n; i++) {
+			jobs.push_back([&, i]() {
+				try {
+					const size_t k = wave + i;
+					const uint64_t at = starts[k];
+					const uint64_t next = k + 1 < starts.size() ? starts[k + 1] : end;
+					uint64_t from = at;
+					if (at != begin) {
+						// A range's first block, by resync: it settles on the fourth of four chained headers, so the
+						// blocks before it are the previous range's, whose walk runs past its end by the reach.
+						PassSample first;
+						uint64_t resumed = next;
+						container.Probe(at, next, first, resumed);
+						from = resumed;
+					}
+					walked[i].start = from;
+					container.Walk(from, std::min(end, next + reach), walked[i].groups, next, &walked[i].tail);
+				} catch (...) {
+					errors[i] = std::current_exception();
+				}
+			});
+		}
+		RunSideBySide(jobs);
+		for (auto &error : errors) {
+			if (error) {
+				std::rethrow_exception(error);
+			}
+		}
+		for (const auto &w : walked) {
+			if (has_previous && std::find(previous_tail.begin(), previous_tail.end(), w.start) == previous_tail.end()) {
+				throw OrderBroken(WhereIn(medium_->Name(), w.start) +
+								  ": a sweep's range starts at a block the walk before it did not lead to");
+			}
+			for (const auto &sample : w.groups) {
+				if (any && sample.position <= last_position) {
+					continue;  // the previous range's walk, past its end, kept it
+				}
+				KeepEmpty(last_end, sample.position);
+				Keep(sample);
+				last_end = sample.next;
+				last_position = sample.position;
+				any = true;
+			}
+			previous_tail = w.tail;
+			has_previous = true;
+		}
+	}
+	KeepEmpty(last_end, end);
 }
 
 void PassSearch::Prime(uint64_t span, uint64_t max_groups) {

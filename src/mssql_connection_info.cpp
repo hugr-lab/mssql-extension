@@ -4,8 +4,10 @@
 #include "mssql_storage.hpp"
 
 #include "connection/instance_resolver.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "mssql_connection_string.hpp"
@@ -888,27 +890,30 @@ shared_ptr<MSSQLConnectionInfo> MSSQLConnectionInfo::FromConnectionString(const 
 
 void MSSQLConnectionInfo::ResolveNamedInstance(ClientContext &context) {
 	// Nothing to resolve for a default instance, and an explicit port always
-	// wins over the Browser-advertised one.
-	if (instance_name.empty() || port_specified) {
+	// wins over the Browser-advertised one -- as SqlClient's does. Said, though
+	// (#513, umbrella #515): `host\instance` with a port, a secret's `port` beside
+	// such a host typically, went silently to that port -- 1433, the default
+	// instance -- and the instance name was never looked at.
+	if (instance_name.empty()) {
+		return;
+	}
+	if (port_specified) {
+		DUCKDB_LOG_WARNING(context,
+						   "mssql ATTACH: the named instance '%s\\%s' is not looked up: an explicit port %d was "
+						   "given, and the connection goes to that port (the SQL Server Browser is not asked). "
+						   "Leave the port out to reach the instance by its name.",
+						   host, instance_name, static_cast<int>(port));
 		return;
 	}
 
-	Value val;
-	bool enabled = true;
-	if (context.TryGetCurrentSetting("mssql_named_instance_resolution", val)) {
-		enabled = val.GetValue<bool>();
-	}
-	if (!enabled) {
+	if (!MSSQLSettingBool(context, "mssql_named_instance_resolution")) {
 		throw InvalidInputException(
 			"MSSQL Error: named-instance resolution is disabled; set mssql_named_instance_resolution=true "
 			"or connect with an explicit port (Server=host,port). Instance requested: '%s\\%s'",
 			host, instance_name);
 	}
 
-	int timeout_seconds = 3;
-	if (context.TryGetCurrentSetting("mssql_browser_timeout_seconds", val)) {
-		timeout_seconds = static_cast<int>(val.GetValue<int64_t>());
-	}
+	const int timeout_seconds = static_cast<int>(MSSQLSettingInt(context, "mssql_browser_timeout_seconds"));
 
 	auto resolved = mssql::InstanceResolver::Resolve(host, instance_name, timeout_seconds);
 	if (!resolved.ok) {

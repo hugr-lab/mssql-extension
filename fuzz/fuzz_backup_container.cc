@@ -84,6 +84,25 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				stream.ReadAt(stream.Size() - bytes.size(), bytes.data(), bytes.size());
 				g_sink += bytes[0];
 			}
+			// Spec 097 D3: blocks placed by arithmetic between the chain's checkpoints, on a stream with no decoder
+			// (the only one it places for), the run's first MiB read where it puts them.
+			{
+				ContainerStream stored(file, chain, BlockDecoder());
+				for (size_t i = 0; i + 1 < chain.checkpoints.size() && i < 4; i++) {
+					const uint64_t from = chain.checkpoints[i].logical + chain.checkpoints[i].output;
+					const uint64_t to = chain.checkpoints[i + 1].logical;
+					try {
+						if (from < to && stored.PlaceByStride(from, to)) {
+							std::vector<uint8_t> run(static_cast<size_t>(std::min<uint64_t>(to - from, 1 << 20)));
+							// Spec 097 task 4 part 2: the run's blocks read ahead first, as the scan's read-ahead does.
+							g_sink += stored.PrefetchPlaced(from, run.size()) ? 1 : 0;
+							stored.ReadAt(from, run.data(), run.size());
+							g_sink += run[0] + stored.PlacedReads();
+						}
+					} catch (FormatError &) {
+					}
+				}
+			}
 			try {
 				auto layout = WalkMtfDataSet(stream, block_size);
 				auto set = ReadBackupSet(stream, layout);
@@ -120,7 +139,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 						// twice where both placements fit the order, and the default accepts that (spec 085 §
 						// Security).
 						ExtentCopy extent;
+						PrefetchCursor ahead;
 						for (uint32_t first = 0; first < 64; first += 8) {
+							try {
+								// Spec 097 task 4 part 2: read ahead first, as the scan's read-ahead does (its own
+								// cursor along the chain's next blocks), then read.
+								index.PrefetchExtent(1, first, ahead);
+							} catch (FormatError &) {
+							}
 							try {
 								if (index.ReadExtent(1, first, extent, true)) {
 									g_sink += extent.units[1] + (extent.failed[0].empty() ? 0 : 1);

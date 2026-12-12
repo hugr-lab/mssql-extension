@@ -191,10 +191,10 @@ bool HasLimitZero(const QueryNode &node) {
 
 // ORDER BY, LIMIT / OFFSET, DISTINCT: fewer rows than the table's, or its
 // first N.
-bool HasGainingModifier(const QueryNode &node) {
+bool HasGainingModifier(const QueryNode &node, bool order_and_limit = true) {
 	for (auto &modifier : node.modifiers) {
-		if (modifier->type == ResultModifierType::ORDER_MODIFIER ||
-			modifier->type == ResultModifierType::LIMIT_MODIFIER ||
+		if ((order_and_limit && (modifier->type == ResultModifierType::ORDER_MODIFIER ||
+								 modifier->type == ResultModifierType::LIMIT_MODIFIER)) ||
 			modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
 			return true;
 		}
@@ -315,11 +315,11 @@ bool SelectGains(const SelectNode &select, const SQLWriter::QualificationProbe *
 
 }  // namespace
 
-bool SQLWriter::PushesMoreThanScan(const QueryNode &node, const QualificationProbe *probe) {
-	if (HasLimitZero(node)) {
+bool SQLWriter::PushesMoreThanScan(const QueryNode &node, const QualificationProbe *probe, bool root_order_and_limit) {
+	if (root_order_and_limit && HasLimitZero(node)) {
 		return false;
 	}
-	if (HasGainingModifier(node)) {
+	if (HasGainingModifier(node, root_order_and_limit)) {
 		return true;
 	}
 	if (node.type == QueryNodeType::SET_OPERATION_NODE) {

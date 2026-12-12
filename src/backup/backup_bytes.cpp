@@ -77,6 +77,60 @@ SerialSideBySide::~SerialSideBySide() {
 	serial_side_by_side = previous_;
 }
 
+bool IsSerialSideBySide() {
+	return serial_side_by_side;
+}
+
+static thread_local bool direct_reads = false;
+
+DirectReads::DirectReads() : previous_(direct_reads) {
+	direct_reads = true;
+}
+
+DirectReads::~DirectReads() {
+	direct_reads = previous_;
+}
+
+bool AreReadsDirect() {
+	return direct_reads;
+}
+
+static std::atomic<WarmUpGate> warm_up_gate{nullptr};
+
+void SetWarmUpGate(WarmUpGate gate) {
+	warm_up_gate.store(gate);
+}
+
+bool WarmUpsPay() {
+	if (serial_side_by_side) {
+		return false;
+	}
+	const WarmUpGate gate = warm_up_gate.load();
+	return !gate || gate();
+}
+
+static std::atomic<WarmUpErrorSink> warm_up_error_sink{nullptr};
+
+void SetWarmUpErrorSink(WarmUpErrorSink sink) {
+	warm_up_error_sink.store(sink);
+}
+
+void ReportWarmUpErrors(const std::vector<std::exception_ptr> &errors) {
+	const WarmUpErrorSink sink = warm_up_error_sink.load();
+	if (!sink) {
+		return;
+	}
+	for (const auto &error : errors) {
+		try {
+			if (sink(error)) {
+				return;
+			}
+		} catch (...) {
+			return;	 // a log that fails fails no open
+		}
+	}
+}
+
 void RunSideBySide(std::vector<std::function<void()>> &jobs) {
 	const SideBySideRunner runner = side_by_side.load();
 	if (runner && jobs.size() > 1 && !serial_side_by_side) {

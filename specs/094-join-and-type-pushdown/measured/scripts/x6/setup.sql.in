@@ -1,0 +1,6 @@
+.mode list
+ATTACH '@DSN@' AS x6 (TYPE mssql);
+SELECT mssql_exec('x6', 'IF OBJECT_ID(''dbo.x6_str'') IS NOT NULL DROP TABLE dbo.x6_str; IF OBJECT_ID(''dbo.x6_uid'') IS NOT NULL DROP TABLE dbo.x6_uid; IF OBJECT_ID(''dbo.x6_k'') IS NOT NULL DROP TABLE dbo.x6_k;') AS setup0;
+SELECT mssql_exec('x6', 'CREATE TABLE dbo.x6_str (id int PRIMARY KEY, s varchar(10) COLLATE SQL_Latin1_General_CP1_CI_AS NOT NULL); INSERT INTO dbo.x6_str VALUES (1,''B''),(2,''Z''),(3,''a''),(4,''b''),(5,''c''),(6,''A'');') AS setup1;
+SELECT mssql_exec('x6', 'CREATE TABLE dbo.x6_uid (id int PRIMARY KEY, u uniqueidentifier NOT NULL); INSERT INTO dbo.x6_uid VALUES (1,''00000000-0000-0000-0000-000000000009''),(2,''00000000-0000-0000-0000-000000000001''),(3,''20000000-0000-0000-0000-000000000001''),(4,''20000000-0000-0000-0000-000000000009'');') AS setup2;
+SELECT mssql_exec('x6', 'CREATE TABLE dbo.x6_k (id int PRIMARY KEY, k int NOT NULL, k2 int NOT NULL); INSERT INTO dbo.x6_k SELECT TOP (2000) n, n, n % 7 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q;') AS setup3;

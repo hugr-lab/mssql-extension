@@ -1,0 +1,2291 @@
+// Spec 090 restore mode: a backup's own log tail redone over its page copies, then its open transactions undone
+// (backup_recovery). The page model's round trip (a copy's page read into it and rendered back holds the same
+// records); one row record redone or undone over a built page (RedoRowRecord, UndoRowRecord), each operation and
+// context of D2; and recovery of the committed fixtures whose tail changes rows -- open_tail (one transaction held
+// open across a full), tail_window (changes at known points of the copy) -- each table of which the oracle lane
+// compares with a RESTORE row for row (compare_rows.sh RECOVERY).
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "backup/backup_boot.hpp"
+#include "backup/backup_catalog_model.hpp"
+#include "backup/backup_opened.hpp"
+#include "backup/backup_page_spill.hpp"
+#include "backup/backup_record.hpp"
+#include "backup/backup_recovery.hpp"
+#include "backup/backup_system_tables.hpp"
+#include "duckdb.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "mssql_extension.hpp"
+
+using namespace duckdb;
+using namespace duckdb::mssql::backup;
+
+static int failures = 0;
+
+static void Check(bool ok, const std::string &what) {
+	std::cout << (ok ? "  ok   " : "  FAIL ") << what << std::endl;
+	failures += ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- built pages and records
+typedef std::vector<uint8_t> Bytes;
+
+static void Put16(Bytes &b, size_t at, uint16_t v) {
+	b[at] = static_cast<uint8_t>(v);
+	b[at + 1] = static_cast<uint8_t>(v >> 8);
+}
+
+static Bytes Four(uint32_t v) {
+	Bytes b(4);
+	std::memcpy(b.data(), &v, 4);
+	return b;
+}
+
+//! A FixedVar record of one int column (a null bitmap, the int at 4).
+static std::string IntRow(uint32_t v) {
+	std::string r("\x10\x00\x08\x00\x00\x00\x00\x00\x01\x00\x00", 11);
+	std::memcpy(&r[4], &v, 4);
+	return r;
+}
+
+//! IntRow's record with its int NULL: the null bitmap's bit set, the int's bytes zeros.
+static std::string NullIntRow() {
+	std::string r = IntRow(0);
+	r[10] = 0x01;
+	return r;
+}
+
+static Bytes AsBytes(const std::string &s) {
+	return Bytes(s.begin(), s.end());
+}
+
+//! A key column of a fixed offset and length, ordered as `order` (RecoveryKeyColumn::order).
+static RecoveryKeyColumn FixedKey(int16_t offset, uint16_t length, char order, uint16_t null_bit = 0) {
+	RecoveryKeyColumn c;
+	c.offset = offset;
+	c.length = length;
+	c.order = order;
+	c.null_bit = null_bit;
+	return c;
+}
+
+//! A clustered modify's key element: 0x16, the int key, its column count and null bitmap.
+static Bytes KeyElement(uint32_t v) {
+	Bytes k = {0x16};
+	const Bytes f = Four(v);
+	k.insert(k.end(), f.begin(), f.end());
+	k.insert(k.end(), {0x01, 0x00, 0x00});
+	return k;
+}
+
+//! A row log record's bytes: a fixed part of 62 bytes (MODIFY_ROW's offset @56 and size @58, DELETE_SPLIT's row
+//! count @54), then its elements (a u16 count, the u16 lengths, each element 4-aligned).
+struct BuiltRecord {
+	Bytes bytes;
+	LogRecord record;
+};
+
+static BuiltRecord Row(uint8_t op, uint8_t context, uint16_t slot, const std::vector<Bytes> &elements,
+					   uint16_t offset = 0, uint16_t size = 0, uint16_t split_rows = 0) {
+	BuiltRecord b;
+	b.bytes.assign(62, 0);
+	Put16(b.bytes, 54, split_rows);
+	Put16(b.bytes, 56, offset);
+	Put16(b.bytes, 58, size);
+	Bytes counts(2 + 2 * elements.size(), 0);
+	Put16(counts, 0, static_cast<uint16_t>(elements.size()));
+	for (size_t i = 0; i < elements.size(); i++) {
+		Put16(counts, 2 + 2 * i, static_cast<uint16_t>(elements[i].size()));
+	}
+	b.bytes.insert(b.bytes.end(), counts.begin(), counts.end());
+	while (b.bytes.size() % 4) {
+		b.bytes.push_back(0);
+	}
+	for (const auto &e : elements) {
+		b.bytes.insert(b.bytes.end(), e.begin(), e.end());
+		while (b.bytes.size() % 4) {
+			b.bytes.push_back(0);
+		}
+	}
+	LogRecord &r = b.record;
+	r.op = op;
+	r.context = context;
+	r.has_page = true;
+	r.has_slot = true;
+	r.file = 1;
+	r.page = 100;
+	r.slot = slot;
+	r.has_allocation_unit = true;
+	r.allocation_unit = 0x0100000000640000ull;
+	r.fixed_length = 62;
+	return b;
+}
+
+//! Applies `b` (its bytes kept alive here); the FormatError's message, or "" when it applied.
+static std::string Redo(RecoveredPage &p, BuiltRecord b, const RecoveryUnit &u) {
+	b.record.bytes = b.bytes.data();
+	b.record.length = static_cast<uint16_t>(b.bytes.size());
+	try {
+		RedoRowRecord(p, b.record, u);
+		return std::string();
+	} catch (FormatError &e) {
+		return e.what();
+	}
+}
+
+static std::string Undo(RecoveredPage &p, BuiltRecord b) {
+	b.record.bytes = b.bytes.data();
+	b.record.length = static_cast<uint16_t>(b.bytes.size());
+	try {
+		UndoRowRecord(p, b.record);
+		return std::string();
+	} catch (FormatError &e) {
+		return e.what();
+	}
+}
+
+static uint32_t IntOf(const std::string &rec) {
+	uint32_t v = 0;
+	if (rec.size() >= 8) {
+		std::memcpy(&v, rec.data() + 4, 4);
+	}
+	return v;
+}
+
+//! The page's slots as their ints, "-" an empty slot, a ghost marked "g".
+static std::string Ints(const RecoveredPage &p) {
+	std::string out;
+	for (const auto &s : p.slots) {
+		out += (out.empty() ? "" : ",") +
+			   (s.empty() ? std::string("-")
+						  : std::to_string(IntOf(s)) + (((s[0] >> 1) & 7) == RECORD_GHOST_DATA ? "g" : ""));
+	}
+	return out;
+}
+
+static RecoveredPage DataPage(const std::vector<std::string> &rows) {
+	RecoveredPage p = RecoveredPage::Formatted(PagePointer{100, 1}, 0x0100000000640000ull, 1, Lsn());
+	p.slots = rows;
+	return p;
+}
+
+static void RecordChecks() {
+	constexpr uint8_t HEAP = 0x01, CLUSTERED = 0x02, TEXT_MIX = 0x05, GHOST = 0x13;
+	RecoveryUnit heap;
+	RecoveryUnit clustered;
+	clustered.kind = RecoveryUnit::Kind::Clustered;
+	clustered.key.push_back(FixedKey(4, 4, 's'));
+	const Bytes lock = Four(0);
+
+	std::cout << "Redo of one record over a heap page" << std::endl;
+	{
+		RecoveredPage p = DataPage({});
+		Check(Redo(p, Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(1))}), heap).empty() &&
+				  Redo(p, Row(log_op::INSERT_ROWS, HEAP, 2, {AsBytes(IntRow(3))}), heap).empty() && Ints(p) == "1,-,3",
+			  "a heap's insert sets its slot, those between empty: " + Ints(p));
+		Check(Redo(p, Row(log_op::MODIFY_ROW, HEAP, 0, {Four(1), Four(7)}, 4, 4), heap).empty() && Ints(p) == "7,-,3",
+			  "a MODIFY_ROW rewrites the bytes at its offset: " + Ints(p));
+		// A compensation record logs no before image: its size field, not the image, says how many bytes it replaces
+		// (E6§5).
+		Check(Redo(p, Row(log_op::MODIFY_ROW, HEAP, 0, {Bytes(), Four(8)}, 4, 4), heap).empty() && Ints(p) == "8,-,3",
+			  "a compensation's MODIFY_ROW replaces `size` bytes: " + Ints(p));
+		Check(Redo(p, Row(log_op::DELETE_ROWS, HEAP, 2, {AsBytes(IntRow(3))}), heap).empty() && Ints(p) == "8,-,-",
+			  "a heap's delete empties its slot (the row's place kept): " + Ints(p));
+		Check(!Redo(p, Row(log_op::DELETE_ROWS, HEAP, 1, {AsBytes(IntRow(3))}), heap).empty(),
+			  "a delete of an empty slot is refused");
+		Check(!Redo(p, Row(log_op::MODIFY_ROW, HEAP, 0, {Four(0), Four(0)}, 9, 4), heap).empty(),
+			  "a modify past the record is refused");
+		std::vector<uint8_t> rendered;
+		Check(p.Render(rendered) && rendered[22] == 3 && rendered[8190 - 2] == 0 && rendered[8191 - 2] == 0,
+			  "rendered: three slots, the empty ones at offset 0");
+		// A heap insert names its slot: one past a page's slot array (a damaged tail) is refused, so no page of 65,536
+		// slots is made; a model holding more slots than a page does not render (found by fuzz_backup_recovery: the
+		// slot array was written past the page).
+		Check(!Redo(p, Row(log_op::INSERT_ROWS, HEAP, 5000, {AsBytes(IntRow(4))}), heap).empty(),
+			  "a heap insert past a page's slot array is refused");
+		RecoveredPage many = DataPage({IntRow(1)});
+		many.slots.resize(5001);
+		Check(!many.Render(rendered), "a page of 5001 slots, empty ones but one, does not render");
+	}
+
+	std::cout << "Redo of one record over a clustered page" << std::endl;
+	{
+		RecoveredPage p = DataPage({IntRow(1), IntRow(3)});
+		Check(Redo(p, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(2)), Bytes(), lock}), clustered).empty() &&
+				  Ints(p) == "1,2,3",
+			  "a clustered insert shifts the slots after it: " + Ints(p));
+		Check(
+			Redo(p, Row(log_op::DELETE_ROWS, GHOST, 0, {AsBytes(IntRow(1))}), clustered).empty() && Ints(p) == "1g,2,3",
+			"a delete in MARK_AS_GHOST ghosts the row in place: " + Ints(p));
+		Check(Redo(p, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(1)), Bytes(), lock}), clustered).empty() &&
+				  Ints(p) == "1,2,3",
+			  "an insert over the row's own ghost replaces it (a ghosting delete compensated): " + Ints(p));
+		Bytes offsets(4, 0), lengths(2, 0);
+		Put16(offsets, 0, 4);
+		Put16(lengths, 0, 4);
+		Check(Redo(p,
+				   Row(log_op::MODIFY_COLUMNS, CLUSTERED, 1,
+					   {offsets, lengths, KeyElement(2), Bytes(), Four(2), Four(9)}),
+				   clustered)
+					  .empty() &&
+				  Ints(p) == "1,9,3",
+			  "a MODIFY_COLUMNS writes each range's after image: " + Ints(p));
+		Check(Redo(p, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 2), clustered).empty() && Ints(p) == "1",
+			  "a split's delete removes its rows from the slot on: " + Ints(p));
+		Check(
+			Redo(p, Row(log_op::DELETE_ROWS, CLUSTERED, 0, {AsBytes(IntRow(1))}), clustered).empty() && p.slots.empty(),
+			"a clustered delete (not ghosting) removes the slot");
+		Check(!Redo(p, Row(log_op::INSERT_ROWS, CLUSTERED, 3, {AsBytes(IntRow(4)), Bytes(), lock}), clustered).empty(),
+			  "a clustered insert past the slots is refused");
+	}
+
+	std::cout << "FORMAT_PAGE" << std::endl;
+	{
+		// The last page of a bulk load: logged as its head (header and records) and its slot array.
+		Bytes image(8192, 0);
+		image[0] = 1;
+		image[1] = 1;
+		Put16(image, 22, 1);
+		const std::string row = IntRow(5);
+		std::memcpy(&image[96], row.data(), row.size());
+		Put16(image, 8190, 96);
+		const Bytes head(image.begin(), image.begin() + 96 + 11), slots(image.end() - 2, image.end());
+		RecoveredPage p;
+		p.id = PagePointer{100, 1};
+		Check(Redo(p, Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {head, slots}), heap).empty() && Ints(p) == "5" &&
+				  p.formatted && p.id.page == 100,
+			  "a page laid out from its image's head and slot array holds its records: " + Ints(p));
+		RecoveredPage whole;
+		whole.id = PagePointer{100, 1};
+		Check(Redo(whole, Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {image}), heap).empty() && Ints(whole) == "5",
+			  "a page laid out from its whole image: " + Ints(whole));
+		RecoveredPage lob;
+		lob.id = PagePointer{100, 1};
+		Check(Redo(lob, Row(log_op::FORMAT_PAGE, TEXT_MIX, 0xFFFF, {}), heap).empty() && lob.header[1] == 3 &&
+				  lob.slots.empty(),
+			  "a FORMAT_PAGE with no image lays a TEXT_MIX page out empty, of type 3");
+		// A slot array that does not match the header's slot count is an image of a form not known: refused, never laid
+		// out empty (its rows would be dropped; review of #724).
+		RecoveredPage odd;
+		odd.id = PagePointer{100, 1};
+		const Bytes wrong(4, 0);
+		Check(!Redo(odd, Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {head, wrong}), heap).empty(),
+			  "a head whose slot array is not the header's count's is refused");
+	}
+
+	std::cout << "Physical undo over a heap page" << std::endl;
+	{
+		RecoveredPage p = DataPage({IntRow(1), IntRow(9)});
+		Check(Undo(p, Row(log_op::INSERT_ROWS, HEAP, 1, {AsBytes(IntRow(9))})).empty() && Ints(p) == "1,-",
+			  "an insert undone empties its slot: " + Ints(p));
+		Check(Undo(p, Row(log_op::DELETE_ROWS, HEAP, 2, {AsBytes(IntRow(4))})).empty() && Ints(p) == "1,-,4",
+			  "a delete undone puts its before image back: " + Ints(p));
+		Check(Undo(p, Row(log_op::MODIFY_ROW, HEAP, 0, {Four(0), Four(1)}, 4, 4)).empty() && Ints(p) == "0,-,4",
+			  "a modify undone writes its before image: " + Ints(p));
+		Check(!Undo(p, Row(log_op::MODIFY_ROW, HEAP, 1, {Four(0), Four(1)}, 4, 4)).empty(),
+			  "a modify undone on an empty slot is refused");
+	}
+}
+
+// ---------------------------------------------------------------- the committed fixtures
+struct Outcome {
+	RecoveredState state;
+	std::map<uint64_t, std::string> guarded;
+	std::map<uint64_t, std::string> table_of;
+	size_t units = 0;
+	std::string error;
+};
+
+static Outcome Recover(ClientContext &context, const std::string &path) {
+	Outcome out;
+	try {
+		auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+		auto pages = OpenBackupPages(context, *headers);
+		const PageStore &store = *pages->store;
+		Page boot;
+		store.ReadLive(1, 9, boot, "the test");
+		const BootstrapTables bootstrap = ReadBootstrapTables(store, ReadBootPage(boot));
+		const CatalogModel model = BuildCatalogModel(store, bootstrap);
+		RecoveryPlan plan = PlanRecovery(model);
+		out.units = plan.units.size();
+		out.guarded = plan.guarded;
+		for (const auto &u : plan.units) {
+			out.table_of[u.first] = u.second.table;
+		}
+		const auto &family = *headers->families.front();
+		const auto &set = headers->Set();
+		LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(set.software_major));
+		LogTailCursor cursor(tail);
+		TailBounds bounds;
+		bounds.first = set.first_lsn;
+		bounds.last = set.last_lsn;
+		bounds.checkpoint = set.checkpoint_lsn;
+		out.state = RecoverTail(store, cursor, bounds, plan, nullptr);
+	} catch (std::exception &e) {
+		out.error = e.what();
+	}
+	return out;
+}
+
+static std::string Stats(const Outcome &o) {
+	return std::to_string(o.units) + " units, " + std::to_string(o.state.redone) + " records redone, " +
+		   std::to_string(o.state.undone) + " undone, " + std::to_string(o.state.open_transactions) + " open, " +
+		   std::to_string(o.state.pages.size()) + " pages" + (o.error.empty() ? "" : ": " + o.error);
+}
+
+// Spec 090 D11: every record of a tail read again at its LSN through the runs its first pass recorded, through the
+// family's stream as the reader opens it (a plain file, an XPRESS or a ZSTD container).
+static void PositionChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	const auto &family = *headers->families.front();
+	const size_t header = LogBlockHeaderBytes(headers->Set().software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	LogTailCursor cursor(tail);
+	std::vector<std::pair<Lsn, std::string>> seen;
+	LogRecord r;
+	while (cursor.Next(r)) {
+		seen.emplace_back(r.lsn, std::string(reinterpret_cast<const char *>(r.bytes), r.length));
+	}
+	const LogRuns &runs = cursor.Runs();
+	size_t same = 0;
+	std::vector<uint8_t> block;
+	LogRecord again;
+	for (const auto &s : seen) {
+		if (ReadLogRecordAt(family.Stream(), runs, header, s.first, block, again) &&
+			std::string(reinterpret_cast<const char *>(again.bytes), again.length) == s.second &&
+			again.lsn.vlf == s.first.vlf && again.lsn.block == s.first.block && again.lsn.slot == s.first.slot) {
+			same++;
+		}
+	}
+	Check(!seen.empty() && same == seen.size(),
+		  path + ": " + std::to_string(same) + " of " + std::to_string(seen.size()) +
+			  " records read again at their LSNs through " + std::to_string(runs.Runs().size()) + " runs");
+}
+
+// Spec 090 D11: the log map the summary's pass builds -- each unit's records read again through its spans, the same
+// as the sequential pass gives them; the transaction table's open ones the summary's.
+static void MapChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	const auto &family = *headers->families.front();
+	const auto &set = headers->Set();
+	const size_t header = LogBlockHeaderBytes(set.software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	std::map<uint64_t, std::vector<std::string>> by_unit;
+	tail.ForEach([&](const LogRecord &r) {
+		if (r.has_allocation_unit && r.has_page) {
+			by_unit[r.allocation_unit].push_back(r.lsn.ToDecimal());
+		}
+	});
+	LogMap map;
+	const FuzzySummary summary =
+		SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn, std::function<void(uint64_t)>(), &map);
+	size_t same = 0, spans = 0;
+	for (const auto &u : by_unit) {
+		std::vector<std::string> again;
+		ForEachUnitRecord(family.Stream(), map, header, u.first,
+						  [&](const LogRecord &r) { again.push_back(r.lsn.ToDecimal()); });
+		same += again == u.second;
+		spans += map.units.count(u.first) ? map.units.at(u.first).spans.size() : 0;
+	}
+	uint32_t open = 0;
+	for (const auto &t : map.transactions) {
+		open += t.second.Open() && !t.second.begin.IsZero();
+	}
+	Check(!by_unit.empty() && same == by_unit.size() && map.units.size() == by_unit.size(),
+		  path + ": " + std::to_string(same) + " of " + std::to_string(by_unit.size()) +
+			  " units' records read again through their " + std::to_string(spans) + " spans (" +
+			  std::to_string(map.records) + " records, " + std::to_string(map.transactions.size()) +
+			  " transactions, the map " + std::to_string(map.MemoryBytes()) + " bytes)");
+	Check(open == summary.open_transactions, path + ": the map's open transactions are the summary's (" +
+												 std::to_string(open) + ", " +
+												 std::to_string(summary.open_transactions) + ")");
+}
+
+// Spec 090 D11: a pass of recovery fed through the log map -- its units' records and the allocation records, merged by
+// LSN, the outcomes from the transaction table -- gives what the same pass over the whole tail gives.
+static std::string Differs(const RecoveredState &a, const RecoveredState &b) {
+	if (a.unrecoverable != b.unrecoverable) {
+		return "unrecoverable: " + std::to_string(a.unrecoverable.size()) + " vs " +
+			   std::to_string(b.unrecoverable.size()) +
+			   (a.unrecoverable.empty() ? "" : " (" + a.unrecoverable.begin()->second + ")") +
+			   (b.unrecoverable.empty() ? "" : " (" + b.unrecoverable.begin()->second + ")");
+	}
+	if (a.pages.size() != b.pages.size()) {
+		return "pages: " + std::to_string(a.pages.size()) + " vs " + std::to_string(b.pages.size());
+	}
+	std::vector<uint8_t> x, y;
+	for (const auto &p : a.pages) {
+		auto q = b.pages.find(p.first);
+		if (q == b.pages.end() || p.second.Render(x) != q->second.Render(y) || x != y) {
+			return "page " + std::to_string(p.first >> 32) + ":" + std::to_string(static_cast<uint32_t>(p.first));
+		}
+	}
+	if (a.allocated != b.allocated) {
+		return "allocated";
+	}
+	if (a.owner != b.owner || a.laid_out_at.size() != b.laid_out_at.size() || a.rowless != b.rowless) {
+		return "owner / layouts";
+	}
+	if (a.open_transactions != b.open_transactions || a.laid_out_iam != b.laid_out_iam) {
+		return "open transactions / IAM pages laid out";
+	}
+	if (a.changed_guarded != b.changed_guarded) {
+		return "the guarded units the tail changed";
+	}
+	return std::string();
+}
+
+static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
+	auto headers = OpenBackupHeaders(context, std::vector<std::string>{path});
+	auto pages = OpenBackupPages(context, *headers);
+	const PageStore &store = *pages->store;
+	Page boot;
+	store.ReadLive(1, 9, boot, "the test");
+	const BootstrapTables bootstrap = ReadBootstrapTables(store, ReadBootPage(boot));
+	const CatalogModel model = BuildCatalogModel(store, bootstrap);
+	const auto &family = *headers->families.front();
+	const auto &set = headers->Set();
+	const size_t header = LogBlockHeaderBytes(set.software_major);
+	LogTailReader tail(family.Stream(), family.layout, header);
+	LogMap map;
+	(void)SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn, std::function<void(uint64_t)>(),
+						   &map);
+	TailBounds bounds;
+	bounds.first = set.first_lsn;
+	bounds.last = set.last_lsn;
+	bounds.checkpoint = set.checkpoint_lsn;
+	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
+	};
+	RecoveryContext ctx;
+	ctx.map = &map;
+	const RecoveryPlan passes[] = {PlanCatalogRecovery(model), PlanRecovery(model)};
+	const char *names[] = {"pass 1 (the catalog, the allocation)", "pass 2 (the rows)"};
+	for (int k = 0; k < 2; k++) {
+		const RecoveryPlan &plan = passes[k];
+		LogTailCursor whole(tail);
+		const RecoveredState a = RecoverTail(store, whole, bounds, plan, nullptr);
+		std::vector<uint64_t> units;
+		for (const auto &u : plan.units) {
+			units.push_back(u.first);
+		}
+		for (const auto &d : plan.defining) {
+			units.push_back(d.first);
+		}
+		for (const auto &g : plan.guarded) {
+			units.push_back(g.first);
+		}
+		MapRecordCursor cursor(family.Stream(), map, header, units, true);
+		const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
+		const RecoveredState b = RecoverRecords(next, fetch, bounds, plan, nullptr, &ctx);
+		const std::string differs = Differs(a, b);
+		Check(differs.empty(), path + ": " + names[k] + " through the map as over the whole tail (" +
+								   std::to_string(a.pages.size()) + " pages, " +
+								   std::to_string(a.unrecoverable.size()) + " unrecoverable" +
+								   (differs.empty() ? "" : "; differs: " + differs) + ")");
+		if (k == 0) {
+			continue;  // pass 1 keeps its pages on the heap: no spill
+		}
+		// Review of #743: the rows' pass through the map AND redo by page -- production's pair --, into DuckDB's
+		// buffer manager (RecoverySpill, four buckets): the same pages, byte for byte, and the same verdicts.
+		RecoverySpill spill(BufferManager::GetBufferManager(context), 0);
+		RecoveryContext by_page = ctx;
+		by_page.spill = &spill;
+		MapRecordCursor again(family.Stream(), map, header, units, true);
+		const LogRecordSource next_again = [&again](LogRecord &r) { return again.Next(r); };
+		const RecoveredState c = RecoverRecords(next_again, fetch, bounds, plan, nullptr, &by_page);
+		const auto handed = spill.Pages();
+		std::string page_differs;
+		std::vector<uint8_t> x, y;
+		for (const auto &p : b.pages) {
+			if (!p.second.Render(x) || !handed->Get(p.first, y) || x != y) {
+				page_differs = " (page " + p.second.id.ToString() + ")";
+				break;
+			}
+		}
+		Check(c.pages.empty() && c.unrecoverable == b.unrecoverable && handed->Count() == b.pages.size() &&
+				  page_differs.empty(),
+			  path + ": the rows' pass through the map, redone by page in DuckDB's buffer manager, as on the heap (" +
+				  std::to_string(handed->Count()) + " of " + std::to_string(b.pages.size()) + " pages" + page_differs +
+				  ")");
+	}
+}
+
+static void FixtureChecks(ClientContext &context) {
+	std::cout << "Recovery through the log map (spec 090 D11)" << std::endl;
+	for (const char *path :
+		 {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/open_tail/open_tail_full.bak"}) {
+		MapRecoveryChecks(context, path);
+	}
+	{
+		const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+		for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+			MapRecoveryChecks(context, path);
+		}
+	}
+	std::cout << "A tail's log map (spec 090 D11)" << std::endl;
+	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak",
+							 "test/data/backup/open_tail/open_tail_full.bak", "test/data/backup/full_xpress.bak"}) {
+		MapChecks(context, path);
+	}
+	{
+		const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+		for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+			MapChecks(context, path);
+		}
+	}
+	std::cout << "A tail's records read again at their LSNs (spec 090 D11)" << std::endl;
+	for (const char *path : {"test/data/backup/tail_window/tail_window_full.bak", "test/data/backup/full_xpress.bak",
+							 "test/data/backup/full_zstd.bak", "test/data/backup/open_tail/open_tail_diff.bak"}) {
+		PositionChecks(context, path);
+	}
+	// Generated backups taken under writes (their tails long, compressed ones too), outside the repository:
+	// MSSQL_TEST_BACKUP_POSITIONS, paths separated by ':'.
+	const char *more = std::getenv("MSSQL_TEST_BACKUP_POSITIONS");
+	for (const std::string &path : StringUtil::Split(more ? more : "", ':')) {
+		PositionChecks(context, path);
+	}
+	std::cout << "A copy older than the tail's last layout of its page (RecoveredPages::laid_out_at)" << std::endl;
+	{
+		auto headers = OpenBackupHeaders(context, std::vector<std::string>{"test/data/backup/full.bak"});
+		auto pages = OpenBackupPages(context, *headers);
+		Page copy;
+		Check(pages->store->Fetch(1, 9, copy) == PageState::Present, "the boot page is copied");
+		const uint64_t key = RecoveredPages::Key(1, 9);
+		RecoveredPages over;
+		over.owner[key] = 1;
+		Lsn later = copy.header.lsn;
+		later.block++;
+		over.laid_out_at[key] = later;
+		const PageStore laid_out_after(pages->index, *pages->allocation, &over);
+		Page out;
+		Check(laid_out_after.Fetch(1, 9, out) == PageState::Pending,
+			  "laid out in the tail after its copy, with no state: the copy is an earlier use's, Pending");
+		over.laid_out_at[key] = copy.header.lsn;
+		const PageStore laid_out_before(pages->index, *pages->allocation, &over);
+		Check(laid_out_before.Fetch(1, 9, out) == PageState::Present,
+			  "laid out at or before its copy's LSN: the copy holds it");
+	}
+	std::cout << "test/data/backup/open_tail/open_tail_full.bak" << std::endl;
+	{
+		const Outcome o = Recover(context, "test/data/backup/open_tail/open_tail_full.bak");
+		Check(o.error.empty() && o.units == 4, "recovered: " + Stats(o));
+		Check(o.state.open_transactions == 1 && o.state.undone == 20,
+			  "the one transaction open at LastLSN undone, its 20 row records (open_tail_open.sql)");
+		Check(o.state.unrecoverable.empty() && o.guarded.empty(), "every table recovered");
+	}
+	std::cout << "test/data/backup/tail_window/tail_window_full.bak" << std::endl;
+	{
+		const Outcome o = Recover(context, "test/data/backup/tail_window/tail_window_full.bak");
+		Check(o.error.empty() && o.state.redone > 1000 && o.state.undone > 0, "recovered: " + Stats(o));
+		Check(o.state.open_transactions == 1, "one transaction open at LastLSN (tw_parallel)");
+		std::set<std::string> ddl;
+		bool worded = true;
+		for (const auto &u : o.state.unrecoverable) {
+			auto t = o.table_of.find(u.first);
+			ddl.insert(t == o.table_of.end() ? "?" : t->second);
+			worded = worded && u.second.find("DDL in the tail") != std::string::npos;
+		}
+		const std::set<std::string> expected = {"dbo.open_grown",		  "dbo.open_truncated", "dbo.rebuilt",
+												"dbo.rollback_truncated", "dbo.truncated",		"dbo.widened"};
+		std::string names;
+		for (const auto &n : ddl) {
+			names += " " + n;
+		}
+		Check(ddl == expected && worded,
+			  "unrecoverable: exactly the tables whose catalog rows the tail changed, as DDL in the tail:" + names);
+		bool formatted = false;
+		for (const auto &f : o.state.formatted) {
+			formatted = formatted || !f.second.empty();
+		}
+		Check(formatted && !o.state.allocated.empty(), "pages laid out in the tail and PFS bytes the tail set, kept");
+	}
+}
+
+// ---------------------------------------------------------------- recovery over built records (RecoverRecords)
+// Run whole -- redo, the LSN rule, the undo of the open transactions newest first, the compensation records' skip,
+// undo by key, the PFS bytes, the guards -- over a tail and copies built here (review of #724: these rested on the
+// fixtures' counts alone).
+static constexpr uint64_t UNIT = 0x0100000000640000ull;	 // Row()'s
+static constexpr uint64_t OTHER_UNIT = 0x0100000000650000ull;
+static constexpr uint64_t CATALOG_UNIT = 0x0100000000070000ull;
+
+static Lsn At(uint32_t block) {
+	Lsn l;
+	l.vlf = 1;
+	l.block = block;
+	l.slot = 1;
+	return l;
+}
+
+struct BuiltTail {
+	std::vector<BuiltRecord> records;
+	BuiltRecord &Add(uint32_t block, BuiltRecord b, uint64_t transaction, uint16_t flags = 0, Lsn previous = Lsn()) {
+		b.record.lsn = At(block);
+		b.record.transaction = transaction;
+		b.record.flags = flags;
+		b.record.previous = previous;
+		records.push_back(std::move(b));
+		return records.back();
+	}
+	void Mark(uint32_t block, uint8_t op, uint64_t transaction) {
+		BuiltRecord b = Row(op, 0, 0, {});
+		b.record.has_page = b.record.has_slot = b.record.has_allocation_unit = false;
+		Add(block, std::move(b), transaction);
+	}
+};
+
+static Page CopyOf(RecoveredPage p, uint32_t block) {
+	p.lsn = At(block);
+	Page out;
+	p.Render(out.bytes);
+	out.header = ReadPageHeader(out.bytes.data());
+	return out;
+}
+
+static std::string GhostRow(uint32_t v) {
+	std::string r = IntRow(v);
+	r[0] = static_cast<char>(0x10 | (RECORD_GHOST_DATA << 1));
+	return r;
+}
+
+//! The tail recovered over `copies` (page 100 of file 1 and others, by PageKey) with `plan`.
+static RecoveredState RecoverBuilt(BuiltTail &tail, const std::map<uint64_t, Page> &copies, const RecoveryPlan &plan,
+								   const std::function<void(uint64_t)> &grow = nullptr) {
+	size_t i = 0;
+	const LogRecordSource next = [&](LogRecord &r) {
+		if (i == tail.records.size()) {
+			return false;
+		}
+		BuiltRecord &b = tail.records[i++];
+		r = b.record;
+		r.bytes = b.bytes.data();
+		r.length = static_cast<uint16_t>(b.bytes.size());
+		return true;
+	};
+	const PageFetch fetch = [&](uint16_t file, uint32_t page, Page &out, bool) {
+		auto it = copies.find(RecoveredState::PageKey(file, page));
+		if (it == copies.end()) {
+			return PageState::NotLive;
+		}
+		out = it->second;
+		return PageState::Present;
+	};
+	TailBounds bounds;
+	bounds.first = bounds.last = At(100000);  // the whole tail before LastLSN; no checkpoint to find
+	RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow);
+	if (!plan.allocation) {
+		// Spec 090 D11 step 1.5b: the same tail with the records redo needs kept by page (three buckets) and the pages
+		// redone one at a time, handed as they are done: the same pages, byte for byte, and the same verdicts.
+		struct MapSpill : PageSpill {
+			std::vector<std::vector<uint8_t>> buckets = std::vector<std::vector<uint8_t>>(3);
+			std::map<uint64_t, std::vector<uint8_t>> pages;
+			size_t Buckets() const override {
+				return buckets.size();
+			}
+			void Keep(size_t bucket, const uint8_t *bytes, size_t size) override {
+				buckets[bucket].insert(buckets[bucket].end(), bytes, bytes + size);
+			}
+			void Read(size_t bucket, const std::function<void(const uint8_t *, size_t)> &chunk) override {
+				// In two pieces, an entry cut across them: as the buffer manager's blocks may cut one.
+				const std::vector<uint8_t> b = std::move(buckets[bucket]);
+				buckets[bucket].clear();
+				const size_t half = b.size() / 2;
+				chunk(b.data(), half);
+				chunk(b.data() + half, b.size() - half);
+			}
+			void Emit(uint64_t key, const std::vector<uint8_t> &p) override {
+				pages[key] = p;
+			}
+			void Retract(uint64_t key) override {
+				pages.erase(key);
+			}
+		} spill;
+		i = 0;
+		RecoveryContext ctx;
+		ctx.spill = &spill;
+		std::string why;
+		bool same = true;
+		try {
+			const RecoveredState spilled = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
+			same = spilled.pages.empty() && spilled.unrecoverable == state.unrecoverable &&
+				   spill.pages.size() == state.pages.size();
+			for (const auto &p : state.pages) {
+				std::vector<uint8_t> rendered;
+				p.second.Render(rendered);
+				auto handed = spill.pages.find(p.first);
+				if (handed == spill.pages.end() || handed->second != rendered) {
+					same = false;
+					why = " (page " + p.second.id.ToString() + ")";
+				}
+			}
+		} catch (FormatError &e) {
+			same = false;
+			why = std::string(": ") + e.what();
+		}
+		Check(same,
+			  "spill: the pages redone one at a time from their records kept by page, the same pages and the same "
+			  "verdicts" +
+				  why);
+	}
+	return state;
+}
+
+static std::string PageInts(const RecoveredState &s, uint32_t page = 100) {
+	auto it = s.pages.find(RecoveredState::PageKey(1, page));
+	return it == s.pages.end() ? std::string("(none)") : Ints(it->second);
+}
+
+static void RecoveryChecks() {
+	constexpr uint8_t HEAP = 0x01, CLUSTERED = 0x02, PFS = 0x0b, GHOST = 0x13;
+	const uint64_t key = RecoveredState::PageKey(1, 100);
+	RecoveryPlan heap_plan;
+	heap_plan.units[UNIT].table = "dbo.h";
+	RecoveryPlan clustered_plan;
+	RecoveryUnit &cu = clustered_plan.units[UNIT];
+	cu.kind = RecoveryUnit::Kind::Clustered;
+	cu.key.push_back(FixedKey(4, 4, 's'));
+	cu.table = "dbo.c";
+
+	std::cout << "Recovery of a built tail: redo and the LSN rule" << std::endl;
+	{
+		std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1)}), 5)}};
+		BuiltTail tail;
+		tail.Mark(1, log_op::BEGIN_XACT, 7);
+		tail.Add(3, Row(log_op::INSERT_ROWS, HEAP, 2, {AsBytes(IntRow(3))}), 7);  // before the copy: in it already
+		tail.Add(6, Row(log_op::INSERT_ROWS, HEAP, 1, {AsBytes(IntRow(2))}), 7);
+		tail.Mark(7, log_op::COMMIT_XACT, 7);
+		const RecoveredState s = RecoverBuilt(tail, copies, heap_plan);
+		Check(PageInts(s) == "1,2" && s.redone == 1 && s.unrecoverable.empty(),
+			  "a committed insert redone, one at or before the copy's LSN not: " + PageInts(s));
+	}
+
+	std::cout << "Recovery of a built tail: undo" << std::endl;
+	{
+		std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		BuiltTail tail;
+		tail.Mark(2, log_op::BEGIN_XACT, 8);
+		tail.Add(3, Row(log_op::INSERT_ROWS, HEAP, 1, {AsBytes(IntRow(5))}), 8);
+		const RecoveredState s = RecoverBuilt(tail, copies, heap_plan);
+		Check(PageInts(s) == "1,-" && s.open_transactions == 1 && s.undone == 1,
+			  "an open transaction's heap insert redone, then undone: " + PageInts(s));
+
+		// MODIFY_COLUMNS: element 0 the offsets (before, after), 1 the lengths, 4 + 2i the before images, 5 + 2i the
+		// after images.
+		BuiltTail columns;
+		columns.Mark(2, log_op::BEGIN_XACT, 9);
+		Bytes offsets(4, 0), lengths(2, 0);
+		Put16(offsets, 0, 4);
+		Put16(offsets, 2, 4);
+		Put16(lengths, 0, 4);
+		columns.Add(3, Row(log_op::MODIFY_COLUMNS, HEAP, 0, {offsets, lengths, Bytes(), Bytes(), Four(1), Four(7)}), 9);
+		const RecoveredState m = RecoverBuilt(columns, copies, heap_plan);
+		Check(PageInts(m) == "1" && m.redone == 1 && m.undone == 1,
+			  "an open MODIFY_COLUMNS redone (1 -> 7) and undone: " + PageInts(m));
+
+		// Clustered: a row ghosted by the open transaction is put back by its key.
+		std::map<uint64_t, Page> clustered = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
+		BuiltTail ghost;
+		ghost.Mark(2, log_op::BEGIN_XACT, 10);
+		ghost.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 10);
+		const RecoveredState g = RecoverBuilt(ghost, clustered, clustered_plan);
+		Check(PageInts(g) == "1,3" && g.unrecoverable.empty(),
+			  "an open delete's ghost found by its key and put back: " + PageInts(g));
+
+		// A rollback under way at LastLSN: its compensation record (undo-next = the record before the insert) undid
+		// the insert already, so undo passes over it -- undone again it would look for a row that is gone.
+		BuiltTail rolled;
+		rolled.Mark(2, log_op::BEGIN_XACT, 11);
+		rolled.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 2, {AsBytes(IntRow(5))}), 11, 0, At(2));
+		rolled.Add(4, Row(log_op::DELETE_ROWS, CLUSTERED, 2, {AsBytes(IntRow(5))}), 11, LogRecord::COMPENSATION, At(2));
+		const RecoveredState r = RecoverBuilt(rolled, clustered, clustered_plan);
+		Check(PageInts(r) == "1,3" && r.unrecoverable.empty(),
+			  "a compensation record's undo-next passes over what it undid: " + PageInts(r) +
+				  (r.unrecoverable.empty() ? "" : " / " + r.unrecoverable.begin()->second));
+
+		// EXPUNGE_ROWS (committed): the ghost removed, the slots after it shifted.
+		std::map<uint64_t, Page> ghosted = {{key, CopyOf(DataPage({IntRow(1), GhostRow(2), IntRow(3)}), 1)}};
+		BuiltTail expunge;
+		expunge.Mark(2, log_op::BEGIN_XACT, 12);
+		expunge.Add(3, Row(log_op::EXPUNGE_ROWS, CLUSTERED, 1, {}), 12);
+		expunge.Mark(4, log_op::COMMIT_XACT, 12);
+		const RecoveredState e = RecoverBuilt(expunge, ghosted, clustered_plan);
+		Check(PageInts(e) == "1,3", "an EXPUNGE_ROWS removes the ghost: " + PageInts(e));
+	}
+
+	std::cout << "Recovery of a built tail: an IAM page's bits (pass 1)" << std::endl;
+	{
+		constexpr uint8_t IAM = 0x0a;
+		// An IAM page (type 10) of UNIT: slot 0 its header record, slot 1 the bitmap (4 + 8 bytes: bits 32-95).
+		auto iam_page = [](uint32_t page) {
+			RecoveredPage p = RecoveredPage::Formatted(PagePointer{page, 1}, UNIT, 10, Lsn());
+			p.slots = {std::string("\x00\x00\x08\x00\x00\x00\x00\x00", 8),
+					   std::string("\x00\x00\x0c\x00\x00\x00\x00\x00\x00\x00\x00\x00", 12)};
+			return p;
+		};
+		auto set_bits = [](uint32_t page, uint16_t first, uint16_t count, bool value) {
+			BuiltRecord b = Row(log_op::SET_BITS, IAM, 1, {});
+			b.bytes.resize(std::max<size_t>(b.bytes.size(), 56), 0);
+			Put16(b.bytes, 48, first);
+			Put16(b.bytes, 50, count);
+			Put16(b.bytes, 52, value ? 1 : 0);
+			b.record.page = page;
+			b.record.fixed_length = 54;
+			return b;
+		};
+		auto bitmap = [](const RecoveredState &s, uint32_t page) {
+			auto it = s.pages.find(RecoveredState::PageKey(1, page));
+			if (it == s.pages.end() || it->second.slots.size() < 2) {
+				return -1;
+			}
+			return static_cast<int>(static_cast<uint8_t>(it->second.slots[1][4]));
+		};
+		RecoveryPlan plan;
+		plan.allocation = true;
+		std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 200), CopyOf(iam_page(200), 1)},
+										   {RecoveredState::PageKey(1, 201), CopyOf(iam_page(201), 1)}};
+		BuiltTail tail;
+		tail.Mark(2, log_op::BEGIN_XACT, 30);
+		tail.Add(3, set_bits(200, 32, 2, true), 30);  // two extents taken, committed
+		tail.Mark(4, log_op::COMMIT_XACT, 30);
+		tail.Mark(5, log_op::BEGIN_XACT, 31);
+		tail.Add(6, set_bits(200, 34, 1, true), 31);  // a third by the transaction open at LastLSN
+		// Page 201 laid out after its copy: its copy is an earlier use's, never redone over.
+		BuiltRecord format = Row(log_op::FORMAT_PAGE, IAM, 0, {});
+		format.record.page = 201;
+		tail.Mark(7, log_op::BEGIN_XACT, 33);
+		tail.Add(8, std::move(format), 33);
+		tail.Add(9, set_bits(201, 32, 1, true), 33);
+		tail.Mark(10, log_op::COMMIT_XACT, 33);
+		const RecoveredState s = RecoverBuilt(tail, copies, plan);
+		Check(bitmap(s, 200) == 0x03 && s.unrecoverable.empty(),
+			  "a committed SET_BITS redone over the IAM page's copy, an open one undone: " +
+				  std::to_string(bitmap(s, 200)));
+		Check(s.laid_out_iam.count(RecoveredState::PageKey(1, 201)) && bitmap(s, 201) == -1,
+			  "an IAM page laid out after its copy is not redone over (laid_out_iam)");
+		BuiltTail past;
+		past.Mark(2, log_op::BEGIN_XACT, 32);
+		past.Add(3, set_bits(200, 90, 8, true), 32);  // bits 90-97: past the 12-byte record
+		past.Mark(4, log_op::COMMIT_XACT, 32);
+		const RecoveredState p = RecoverBuilt(past, copies, plan);
+		Check(p.unrecoverable.count(UNIT) && p.unrecoverable.at(UNIT).find("past its record") != std::string::npos,
+			  "a SET_BITS past its record makes the IAM's unit unrecoverable");
+		// A SET_BITS in the IAM context naming a data page, or an IAM page's header record (review of #738): no bit
+		// flipped in another record, the unit unrecoverable.
+		std::map<uint64_t, Page> data_copy = {{RecoveredState::PageKey(1, 200), CopyOf(DataPage({IntRow(1)}), 1)}};
+		BuiltTail on_data;
+		on_data.Mark(2, log_op::BEGIN_XACT, 34);
+		on_data.Add(3, set_bits(200, 32, 1, true), 34);
+		on_data.Mark(4, log_op::COMMIT_XACT, 34);
+		const RecoveredState d = RecoverBuilt(on_data, data_copy, plan);
+		Check(d.unrecoverable.count(UNIT) && d.unrecoverable.at(UNIT).find("not an IAM page") != std::string::npos,
+			  "a SET_BITS on a page that is not an IAM page: unrecoverable, nothing flipped");
+		BuiltTail on_header;
+		on_header.Mark(2, log_op::BEGIN_XACT, 35);
+		BuiltRecord header_bits = set_bits(200, 32, 1, true);
+		header_bits.record.slot = 0;
+		on_header.Add(3, std::move(header_bits), 35);
+		on_header.Mark(4, log_op::COMMIT_XACT, 35);
+		const RecoveredState h0 = RecoverBuilt(on_header, copies, plan);
+		Check(h0.unrecoverable.count(UNIT) && bitmap(h0, 200) == -1,
+			  "a SET_BITS on an IAM page's header record: unrecoverable, its page not kept");
+	}
+
+	std::cout << "Recovery of a built tail: sysallocunits' ROOT_CHANGE (pass 1)" << std::endl;
+	{
+		// sysallocunits' unit and a row of it: auid 0x0100000001090000 (object 0x109, index 0x100) at 4, pgfirst at
+		// 27, pgroot at 33, pgfirstiam at 39 (6 bytes each), the counters to 69.
+		constexpr uint64_t SAU = 0x0000000000070000ull;
+		RecoveryPlan plan;
+		plan.allocation = true;
+		RecoveryUnit &su = plan.units[SAU];
+		su.kind = RecoveryUnit::Kind::Clustered;
+		su.key.push_back(FixedKey(4, 8, 's'));
+		su.table = "sys.sysallocunits";
+		std::string row("\x10\x00\x45\x00", 4);
+		row.append(std::string("\x00\x00\x09\x01\x00\x00\x00\x01", 8));
+		row.append(69 - 12, '\0');
+		row.append(std::string("\x0b\x00\x00\x00", 4));					 // 11 columns, a null bitmap of two bytes
+		row.replace(33, 6, std::string("\x28\x02\x00\x00\x01\x00", 6));	 // pgroot 1:552
+		RecoveredPage page = RecoveredPage::Formatted(PagePointer{100, 1}, SAU, 1, Lsn());
+		page.slots = {row};
+		const std::map<uint64_t, Page> copies = {{key, CopyOf(page, 1)}};
+		auto root_change = [&](uint32_t field, uint32_t new_page, uint32_t old_page) {
+			static const uint32_t OFFSETS[] = {33, 27, 39, 45};
+			BuiltRecord b = Row(0x13, CLUSTERED, 0, {});
+			b.bytes.assign(96, 0);
+			auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&b.bytes[at], &v, 4); };
+			put32(48, field);
+			put32(64, 0x109);
+			Put16(b.bytes, 68, 0x100);
+			put32(72, new_page);
+			Put16(b.bytes, 76, new_page ? 1 : 0);
+			put32(80, old_page);
+			Put16(b.bytes, 84, old_page ? 1 : 0);
+			put32(88, OFFSETS[field]);
+			b.record.fixed_length = 96;
+			b.record.allocation_unit = SAU;
+			return b;
+		};
+		auto field = [](const RecoveredState &s, size_t at) {
+			auto it = s.pages.find(RecoveredState::PageKey(1, 100));
+			if (it == s.pages.end() || it->second.slots.empty() || it->second.slots[0].size() < at + 4) {
+				return static_cast<uint32_t>(0xffffffff);
+			}
+			uint32_t v = 0;
+			std::memcpy(&v, it->second.slots[0].data() + at, 4);
+			return v;
+		};
+		BuiltTail tail;
+		tail.Mark(2, log_op::BEGIN_XACT, 40);
+		tail.Add(3, root_change(2, 0x921, 0), 40);	// its first IAM page set, committed
+		tail.Mark(4, log_op::COMMIT_XACT, 40);
+		tail.Mark(5, log_op::BEGIN_XACT, 41);
+		tail.Add(6, root_change(1, 0x777, 0), 41);	// its first page set and given back (a rollback)
+		tail.Add(7, root_change(1, 0, 0x777), 41, LogRecord::COMPENSATION, At(5));
+		tail.Mark(8, log_op::ABORT_XACT, 41);
+		tail.Mark(9, log_op::BEGIN_XACT, 42);
+		tail.Add(10, root_change(0, 0x229, 0x228), 42);	 // a root split left open at LastLSN
+		const RecoveredState s = RecoverBuilt(tail, copies, plan);
+		Check(field(s, 39) == 0x921 && field(s, 27) == 0 && field(s, 33) == 0x228 && s.unrecoverable.empty(),
+			  "a committed ROOT_CHANGE redone, a rolled-back one given back, an open one undone by its key: " +
+				  std::to_string(field(s, 39)) + " / " + std::to_string(field(s, 27)) + " / " +
+				  std::to_string(field(s, 33)) +
+				  (s.unrecoverable.empty() ? "" : " / " + s.unrecoverable.begin()->second));
+		BuiltTail unknown;
+		unknown.Mark(2, log_op::BEGIN_XACT, 43);
+		unknown.Add(3, root_change(3, 0x1, 0), 43);	 // a field not measured
+		unknown.Mark(4, log_op::COMMIT_XACT, 43);
+		const RecoveredState u = RecoverBuilt(unknown, copies, plan);
+		Check(u.unrecoverable.count(SAU) && u.unrecoverable.at(SAU).find("ROOT_CHANGE") != std::string::npos,
+			  "a ROOT_CHANGE of a layout not known makes sysallocunits unrecoverable");
+		RecoveryPlan other = plan;
+		other.units[SAU].table = "sys.sysrowsets";
+		const RecoveredState o = RecoverBuilt(tail, copies, other);
+		Check(!o.pages.count(key) && o.unrecoverable.empty(), "a ROOT_CHANGE on another unit is passed over");
+	}
+
+	std::cout << "Recovery of a built tail: a changed page with no copy, laid out again for no rows" << std::endl;
+	{
+		// Page 101 has no copy; the tail changes a row of it (no base), takes it (its PFS byte), then -- or not -- lays
+		// it out again as an interior page of the same unit (the oracle lane's 2017 load_xpress: a leaf emptied,
+		// freed, taken again).
+		const std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		auto tail_of = [&](bool interior) {
+			BuiltTail t;
+			t.Mark(2, log_op::BEGIN_XACT, 60);
+			BuiltRecord expunge = Row(log_op::EXPUNGE_ROWS, CLUSTERED, 0, {});
+			expunge.record.page = 101;
+			t.Add(3, std::move(expunge), 60);
+			BuiltRecord pfs = Row(log_op::MODIFY_ROW, PFS, 1, {Bytes(1, 0x00), Bytes(1, 0x40)}, 4 + 101, 1);
+			pfs.record.page = 1;
+			t.Add(4, std::move(pfs), 60);
+			if (interior) {
+				BuiltRecord format = Row(log_op::FORMAT_PAGE, 0x03, 0, {});
+				format.record.page = 101;
+				t.Add(5, std::move(format), 60);
+			}
+			t.Mark(6, log_op::COMMIT_XACT, 60);
+			return t;
+		};
+		BuiltTail changed = tail_of(false);
+		const RecoveredState c = RecoverBuilt(changed, copies, clustered_plan);
+		Check(c.unrecoverable.count(UNIT) && c.unrecoverable.at(UNIT).find("no copy") != std::string::npos,
+			  "a page changed by the tail with no copy, still the unit's row page: unrecoverable");
+		BuiltTail laid_out = tail_of(true);
+		const RecoveredState l = RecoverBuilt(laid_out, copies, clustered_plan);
+		Check(l.unrecoverable.empty(),
+			  "the same page laid out again as an interior page of the unit: none of its rows" +
+				  (l.unrecoverable.empty() ? std::string() : " / " + l.unrecoverable.begin()->second));
+	}
+
+	std::cout << "Recovery of a built tail: a guarded unit's rows changed" << std::endl;
+	{
+		RecoveryPlan plan;
+		plan.guarded[UNIT] = "dbo.g: PAGE compression";
+		plan.guarded[OTHER_UNIT] = "dbo.q: PAGE compression";
+		const std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		BuiltTail tail;
+		tail.Mark(2, log_op::BEGIN_XACT, 50);
+		tail.Add(3, Row(log_op::INSERT_ROWS, HEAP, 1, {AsBytes(IntRow(2))}), 50);
+		tail.Mark(4, log_op::COMMIT_XACT, 50);
+		const RecoveredState s = RecoverBuilt(tail, copies, plan);
+		Check(s.changed_guarded.count(UNIT) && !s.changed_guarded.count(OTHER_UNIT) && s.pages.empty(),
+			  "a guarded unit whose rows the tail changed is told, not recovered; one it did not change is not told");
+	}
+
+	std::cout << "Recovery of a built tail: the PFS bytes" << std::endl;
+	{
+		std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		auto pfs = [&](uint32_t pfs_page, uint16_t offset, uint8_t before, uint8_t after) {
+			BuiltRecord b = Row(log_op::MODIFY_ROW, PFS, 1, {Bytes(1, before), Bytes(1, after)}, offset, 1);
+			b.record.page = pfs_page;
+			return b;
+		};
+		BuiltTail tail;
+		tail.Mark(2, log_op::BEGIN_XACT, 13);
+		tail.Add(3, pfs(1, 4 + 100, 0x00, 0x40), 13);  // page 100 taken, committed
+		tail.Mark(4, log_op::COMMIT_XACT, 13);
+		tail.Mark(5, log_op::BEGIN_XACT, 14);
+		tail.Add(6, pfs(1, 4 + 101, 0x00, 0x40), 14);  // page 101 taken by the open transaction
+		const RecoveredState s = RecoverBuilt(tail, copies, heap_plan);
+		auto allocated = [&](uint32_t page) {
+			auto it = s.allocated.find(RecoveredState::PageKey(1, page));
+			return it == s.allocated.end() ? -1 : (it->second ? 1 : 0);
+		};
+		Check(allocated(100) == 1 && allocated(101) == 0,
+			  "a committed allocation kept, an open one undone (its before image)");
+		BuiltTail stray;
+		stray.Mark(2, log_op::BEGIN_XACT, 15);
+		stray.Add(3, pfs(5, 4 + 100, 0x00, 0x40), 15);	// page 5 is no PFS page
+		stray.Mark(4, log_op::COMMIT_XACT, 15);
+		const RecoveredState t = RecoverBuilt(stray, copies, heap_plan);
+		Check(t.unrecoverable.count(UNIT) && t.allocated.empty(),
+			  "a PFS record on a page that is no PFS page marks nothing, its unit unrecoverable");
+		BuiltTail past;
+		past.Mark(2, log_op::BEGIN_XACT, 16);
+		BuiltRecord wide = Row(log_op::MODIFY_ROW, PFS, 1, {Bytes(16, 0), Bytes(16, 0x40)}, 4 + 8080, 16);
+		wide.record.page = 1;
+		past.Add(3, std::move(wide), 16);
+		past.Mark(4, log_op::COMMIT_XACT, 16);
+		const RecoveredState w = RecoverBuilt(past, copies, heap_plan);
+		Check(w.unrecoverable.count(UNIT) && w.allocated.empty(), "a PFS record past its interval marks nothing");
+	}
+
+	std::cout << "Recovery of a built tail: the guards" << std::endl;
+	{
+		std::map<uint64_t, Page> copies = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
+		// DDL in the tail: a catalog row (keyed by its allocation unit id) changed names the unit.
+		RecoveryPlan defining = clustered_plan;
+		defining.defining[CATALOG_UNIT].id = DefiningUnit::Id::AllocationUnit;
+		defining.defining[CATALOG_UNIT].table = "sysallocunits";
+		Bytes key_element = {0x16};
+		for (int b = 0; b < 8; b++) {
+			key_element.push_back(static_cast<uint8_t>(UNIT >> (8 * b)));
+		}
+		BuiltTail ddl;
+		ddl.Mark(2, log_op::BEGIN_XACT, 20);
+		BuiltRecord change = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {Four(0), Four(1), key_element}, 20, 4);
+		change.record.allocation_unit = CATALOG_UNIT;
+		ddl.Add(3, std::move(change), 20);
+		ddl.Mark(4, log_op::COMMIT_XACT, 20);
+		const RecoveredState d = RecoverBuilt(ddl, copies, defining);
+		Check(d.unrecoverable.count(UNIT) == 1, "a catalog row naming the unit changed by the tail: unrecoverable");
+
+		// A page split under way at LastLSN: its DELETE_SPLIT cannot be undone.
+		BuiltTail split;
+		split.Mark(2, log_op::BEGIN_XACT, 21);
+		split.Add(3, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 21);
+		const RecoveredState sp = RecoverBuilt(split, copies, clustered_plan);
+		Check(sp.unrecoverable.count(UNIT) == 1, "a split under way at LastLSN: unrecoverable");
+		BuiltTail done;
+		done.Mark(2, log_op::BEGIN_XACT, 22);
+		done.Add(3, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 22);
+		done.Mark(4, log_op::COMMIT_XACT, 22);
+		const RecoveredState dn = RecoverBuilt(done, copies, clustered_plan);
+		Check(dn.unrecoverable.empty() && PageInts(dn) == "1", "a split committed is redone: " + PageInts(dn));
+
+		// An operation of unknown effect on the unit's rows, a row operation in a context not known.
+		BuiltTail unknown;
+		unknown.Mark(2, log_op::BEGIN_XACT, 23);
+		unknown.Add(3, Row(0x0e, CLUSTERED, 0, {}), 23);
+		unknown.Mark(4, log_op::COMMIT_XACT, 23);
+		Check(RecoverBuilt(unknown, copies, clustered_plan).unrecoverable.count(UNIT) == 1,
+			  "an operation of unknown effect on the rows: unrecoverable");
+		BuiltTail ignored;
+		ignored.Mark(2, log_op::BEGIN_XACT, 24);
+		ignored.Add(3, Row(0x05, CLUSTERED, 0, {}), 24);							  // MODIFY_HEADER
+		ignored.Add(4, Row(log_op::INSERT_ROWS, 0x04, 0, {AsBytes(IntRow(9))}), 24);  // an interior page's row
+		ignored.Mark(5, log_op::COMMIT_XACT, 24);
+		Check(RecoverBuilt(ignored, copies, clustered_plan).unrecoverable.empty(),
+			  "MODIFY_HEADER and an interior page's row change are ignored");
+		BuiltTail context;
+		context.Mark(2, log_op::BEGIN_XACT, 25);
+		context.Add(3, Row(log_op::INSERT_ROWS, 0x0d, 0, {AsBytes(IntRow(9))}), 25);
+		context.Mark(4, log_op::COMMIT_XACT, 25);
+		Check(RecoverBuilt(context, copies, clustered_plan).unrecoverable.count(UNIT) == 1,
+			  "a row operation in a context not known: unrecoverable");
+
+		// A transaction with no BEGIN in the tail and no end.
+		BuiltTail unbegun;
+		unbegun.Add(3, Row(log_op::INSERT_ROWS, HEAP, 2, {AsBytes(IntRow(9))}), 26);
+		Check(RecoverBuilt(unbegun, copies, heap_plan).unrecoverable.count(UNIT) == 1,
+			  "a change by a transaction with no BEGIN and no end: unrecoverable");
+		BuiltTail ended;
+		ended.Add(3, Row(log_op::INSERT_ROWS, HEAP, 2, {AsBytes(IntRow(9))}), 27);
+		ended.Mark(4, log_op::COMMIT_XACT, 27);
+		Check(RecoverBuilt(ended, copies, heap_plan).unrecoverable.empty(),
+			  "one with no BEGIN that ends in the tail is redone");
+
+		// A record longer than a page refused; a page later laid out by a unit not recovered is not this unit's.
+		BuiltTail grown;
+		grown.Mark(2, log_op::BEGIN_XACT, 28);
+		for (uint32_t i = 0; i < 3; i++) {
+			grown.Add(3 + i, Row(log_op::MODIFY_ROW, HEAP, 0, {Bytes(), Bytes(4000, 1)}, 4, 0), 28);
+		}
+		grown.Mark(10, log_op::COMMIT_XACT, 28);
+		Check(RecoverBuilt(grown, copies, heap_plan).unrecoverable.count(UNIT) == 1,
+			  "a record grown past a page: unrecoverable");
+		BuiltTail taken;
+		taken.Mark(2, log_op::BEGIN_XACT, 29);
+		taken.Add(3, Row(log_op::INSERT_ROWS, HEAP, 2, {AsBytes(IntRow(9))}), 29);
+		BuiltRecord laid = Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {});
+		laid.record.allocation_unit = OTHER_UNIT;
+		taken.Add(4, std::move(laid), 29);
+		taken.Mark(5, log_op::COMMIT_XACT, 29);
+		const RecoveredState tk = RecoverBuilt(taken, copies, heap_plan);
+		Check(!tk.pages.count(key) && tk.owner.count(key) && tk.owner.at(key) == OTHER_UNIT,
+			  "a page another unit laid out later is that unit's: its state here dropped");
+
+		// A SplitPage transaction's insert into a defining unit passes only as a split's move (a DELETE_SPLIT after
+		// it); one a user named SplitPage, with no DELETE_SPLIT, is judged at its end.
+		const std::string name = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
+		std::string catalog_row("\x10\x00\x0c\x00", 4);
+		for (int b = 0; b < 8; b++) {
+			catalog_row.push_back(static_cast<char>(UNIT >> (8 * b)));
+		}
+		auto split_tail = [&](bool with_delete_split) {
+			BuiltTail t;
+			t.Add(2, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(name)}), 31);
+			BuiltRecord insert = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(catalog_row)});
+			insert.record.allocation_unit = CATALOG_UNIT;
+			t.Add(3, std::move(insert), 31);
+			if (with_delete_split) {
+				BuiltRecord moved = Row(log_op::DELETE_SPLIT, CLUSTERED, 0, {}, 0, 0, 1);
+				moved.record.allocation_unit = CATALOG_UNIT;
+				t.Add(4, std::move(moved), 31);
+			}
+			t.Mark(5, log_op::COMMIT_XACT, 31);
+			return t;
+		};
+		BuiltTail real = split_tail(true), named = split_tail(false);
+		Check(RecoverBuilt(real, copies, defining).unrecoverable.empty(), "a split's move of a catalog row passes");
+		Check(RecoverBuilt(named, copies, defining).unrecoverable.count(UNIT) == 1,
+			  "a transaction named SplitPage that inserts a catalog row with no DELETE_SPLIT is judged");
+
+		// A FORMAT_PAGE with an element but no image of a known form: refused, never laid out empty.
+		BuiltTail small;
+		small.Mark(2, log_op::BEGIN_XACT, 32);
+		small.Add(3, Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {Four(1)}), 32);
+		small.Mark(4, log_op::COMMIT_XACT, 32);
+		Check(RecoverBuilt(small, copies, heap_plan).unrecoverable.count(UNIT) == 1,
+			  "a FORMAT_PAGE with an element that is no image: unrecoverable");
+
+		// Clustered undo grows a record by its before images only up to a page.
+		BuiltTail undo_grown;
+		undo_grown.Mark(2, log_op::BEGIN_XACT, 33);
+		for (uint32_t i = 0; i < 2; i++) {
+			undo_grown.Add(3 + i,
+						   Row(log_op::MODIFY_ROW, CLUSTERED, 0, {Bytes(8000, 1), Bytes(), KeyElement(1)}, 11, 0), 33);
+		}
+		Check(RecoverBuilt(undo_grown, copies, clustered_plan).unrecoverable.count(UNIT) == 1,
+			  "a clustered undo growing a record past a page: unrecoverable");
+	}
+
+	std::cout << "Recovery of a built tail: undo by key, the pages with no base, the reservation (review of #724)"
+			  << std::endl;
+	{
+		const uint64_t other_key = RecoveredState::PageKey(1, 101);
+		// A row moved off its logged page by a split after the change: its ghost found where the split's INSERT_ROWS
+		// put it (the moves the tail's splits log: no index of the whole table, owner 2026-12-06).
+		std::map<uint64_t, Page> moved = {{key, CopyOf(DataPage({IntRow(1)}), 9)},
+										  {other_key, CopyOf(DataPage({GhostRow(3)}), 9)}};
+		const std::string split_begin = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
+		BuiltTail away;
+		away.Mark(2, log_op::BEGIN_XACT, 40);
+		away.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 40);	// the copies hold it already
+		away.Add(4, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_begin)}), 41);
+		BuiltRecord split_insert = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(GhostRow(3))});
+		split_insert.record.page = 101;
+		away.Add(5, std::move(split_insert), 41);
+		away.Add(6, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 41);
+		away.Mark(7, log_op::COMMIT_XACT, 41);
+		const RecoveredState a = RecoverBuilt(away, moved, clustered_plan);
+		Check(a.unrecoverable.empty() && PageInts(a, 101) == "3",
+			  "an open delete's ghost found where a split moved it: " + PageInts(a, 101));
+		// The same ghost on another page with no split's record moving it there: not searched for (the tail would
+		// log the move), the delete not undone -- the unit unrecoverable, never a row put back twice.
+		BuiltTail unlogged;
+		unlogged.Mark(2, log_op::BEGIN_XACT, 42);
+		unlogged.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 42);
+		const RecoveredState u = RecoverBuilt(unlogged, moved, clustered_plan);
+		Check(
+			u.unrecoverable.empty() && PageInts(u, 100) == "1,3",
+			"an open delete's ghost moved by no logged split: not searched for, the row put back on its logged page in "
+			"key order (its ghost elsewhere never read as a row): " +
+				PageInts(u, 100));
+		// Its ghost gone: the row put back on its logged page in key order (CompareKeys).
+		std::map<uint64_t, Page> gone = {{key, CopyOf(DataPage({IntRow(1), IntRow(5)}), 9)}};
+		BuiltTail expunged;
+		expunged.Mark(2, log_op::BEGIN_XACT, 41);
+		expunged.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 41);
+		const RecoveredState g = RecoverBuilt(expunged, gone, clustered_plan);
+		Check(g.unrecoverable.empty() && PageInts(g) == "1,3,5",
+			  "a deleted row whose ghost is gone re-inserted in key order: " + PageInts(g));
+		// A clustered insert undone: found by its key and made a ghost, as the server's compensation leaves it.
+		std::map<uint64_t, Page> two = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
+		BuiltTail insert;
+		insert.Mark(2, log_op::BEGIN_XACT, 42);
+		insert.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(2)), Bytes(), Four(0)}), 42);
+		const RecoveredState in = RecoverBuilt(insert, two, clustered_plan);
+		Check(in.unrecoverable.empty() && PageInts(in) == "1,2g,3" && in.undone == 1,
+			  "an open clustered insert redone, then undone by its key into a ghost, as the server's compensation "
+			  "leaves it: " +
+				  PageInts(in));
+
+		// NoteDefining: a MODIFY_ROW within the catalog row's ignored bytes (a counter) changes nothing; one whose key
+		// cannot be read names every table.
+		RecoveryPlan counted = clustered_plan;
+		counted.units[OTHER_UNIT].table = "dbo.other";
+		DefiningUnit &d = counted.defining[CATALOG_UNIT];
+		d.id = DefiningUnit::Id::AllocationUnit;
+		d.table = "sysallocunits";
+		d.ignored_from = 16;
+		d.ignored_to = 24;
+		BuiltTail counter;
+		counter.Mark(2, log_op::BEGIN_XACT, 43);
+		BuiltRecord bump = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {Four(0), Four(1)}, 16, 4);
+		bump.record.allocation_unit = CATALOG_UNIT;
+		counter.Add(3, std::move(bump), 43);
+		counter.Mark(4, log_op::COMMIT_XACT, 43);
+		Check(RecoverBuilt(counter, two, counted).unrecoverable.empty(),
+			  "a catalog row's counter changed by the tail: nothing named");
+		BuiltTail keyless;
+		keyless.Mark(2, log_op::BEGIN_XACT, 44);
+		BuiltRecord blind = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {Four(0), Four(1)}, 40, 4);
+		blind.record.allocation_unit = CATALOG_UNIT;
+		keyless.Add(3, std::move(blind), 44);
+		keyless.Mark(4, log_op::COMMIT_XACT, 44);
+		const RecoveredState k = RecoverBuilt(keyless, two, counted);
+		Check(k.unrecoverable.count(UNIT) && k.unrecoverable.count(OTHER_UNIT),
+			  "a catalog row changed with no key to read: every table named");
+
+		// A rolled-back transaction named SplitPage: its key-less compensation passes (its insert is judged at its
+		// end, naming its own table only).
+		const std::string split_name = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
+		std::string catalog_row("\x10\x00\x0c\x00", 4);
+		for (int b = 0; b < 8; b++) {
+			catalog_row.push_back(static_cast<char>(UNIT >> (8 * b)));
+		}
+		BuiltTail rolled_split;
+		rolled_split.Add(2, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_name)}), 45);
+		BuiltRecord ins = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(catalog_row)});
+		ins.record.allocation_unit = CATALOG_UNIT;
+		rolled_split.Add(3, std::move(ins), 45);
+		BuiltRecord clr = Row(log_op::DELETE_ROWS, CLUSTERED, 0, {});
+		clr.record.allocation_unit = CATALOG_UNIT;
+		rolled_split.Add(4, std::move(clr), 45, LogRecord::COMPENSATION, At(2));
+		rolled_split.Mark(5, log_op::ABORT_XACT, 45);
+		const RecoveredState rs = RecoverBuilt(rolled_split, two, counted);
+		Check(rs.unrecoverable.count(UNIT) == 1 && rs.unrecoverable.count(OTHER_UNIT) == 0,
+			  "a rolled-back SplitPage's compensation names no other table");
+
+		// A page changed with no base: unrecoverable when it is live at the end and still the unit's; not when it was
+		// freed, nor when another unit laid it out since.
+		auto pfs = [&](uint32_t page, uint8_t after) {
+			BuiltRecord b =
+				Row(log_op::MODIFY_ROW, PFS, 1, {Bytes(1, 0), Bytes(1, after)}, static_cast<uint16_t>(4 + page), 1);
+			b.record.page = 1;
+			return b;
+		};
+		auto unbased = [&](bool freed, bool retaken) {
+			BuiltTail t;
+			t.Mark(2, log_op::BEGIN_XACT, 46);
+			t.Add(3, pfs(101, 0x40), 46);
+			BuiltRecord row = Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))});
+			row.record.page = 101;
+			t.Add(4, std::move(row), 46);
+			if (freed) {
+				t.Add(5, pfs(101, 0x00), 46);
+			}
+			if (retaken) {
+				BuiltRecord laid = Row(log_op::FORMAT_PAGE, 0x03, 0xFFFF, {});
+				laid.record.page = 101;
+				laid.record.allocation_unit = OTHER_UNIT;
+				t.Add(6, std::move(laid), 46);
+			}
+			t.Mark(7, log_op::COMMIT_XACT, 46);
+			return t;
+		};
+		BuiltTail live = unbased(false, false), freed = unbased(true, false), retaken = unbased(false, true);
+		Check(RecoverBuilt(live, two, heap_plan).unrecoverable.count(UNIT) == 1,
+			  "a live page changed with no copy to redo it over: unrecoverable");
+		Check(RecoverBuilt(freed, two, heap_plan).unrecoverable.empty(), "the same page freed by the end: recovered");
+		Check(RecoverBuilt(retaken, two, heap_plan).unrecoverable.empty(),
+			  "the same page laid out by another unit since: not this unit's");
+		// Review of step 1.5b: every unit that changed such a page is judged, not the first alone -- redo by page
+		// meets the page's records in another order across units, and the second unit escaped its verdict.
+		RecoveryPlan two_units = heap_plan;
+		two_units.units[OTHER_UNIT].table = "dbo.other";
+		BuiltTail both;
+		both.Mark(2, log_op::BEGIN_XACT, 46);
+		both.Add(3, pfs(101, 0x40), 46);
+		uint32_t block = 4;
+		for (uint64_t unit : {UNIT, OTHER_UNIT}) {
+			BuiltRecord row = Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))});
+			row.record.page = 101;
+			row.record.allocation_unit = unit;
+			both.Add(block++, std::move(row), 46);
+		}
+		both.Mark(7, log_op::COMMIT_XACT, 46);
+		const RecoveredState judged = RecoverBuilt(both, two, two_units);
+		Check(judged.unrecoverable.count(UNIT) == 1 && judged.unrecoverable.count(OTHER_UNIT) == 1,
+			  "a live page two units changed with no copy: both unrecoverable");
+
+		// The reservation: a SplitPage transaction's deferred insert counts while it waits (asked at the 1,024th
+		// record).
+		uint64_t asked = 0;
+		std::string big_row = catalog_row + std::string(7000, 'x');
+		BuiltTail grown;
+		grown.Add(2, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_name)}), 47);
+		BuiltRecord big = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(big_row)});
+		big.record.allocation_unit = CATALOG_UNIT;
+		grown.Add(3, std::move(big), 47);
+		for (uint32_t i = 0; i < 1100; i++) {
+			grown.Add(4 + i, Row(0x05, HEAP, 0, {}), 48);  // MODIFY_HEADER of no planned unit
+		}
+		RecoverBuilt(grown, two, counted, [&](uint64_t bytes) { asked = std::max(asked, bytes); });
+		Check(asked >= 7000, "a deferred split move's bytes reserved while it waits: " + std::to_string(asked));
+
+		// A DELETE_SPLIT of another unit is no move of this one's insert: judged at the end.
+		BuiltTail elsewhere;
+		elsewhere.Add(2, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_name)}), 49);
+		BuiltRecord ins2 = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(catalog_row)});
+		ins2.record.allocation_unit = CATALOG_UNIT;
+		elsewhere.Add(3, std::move(ins2), 49);
+		BuiltRecord other_split = Row(log_op::DELETE_SPLIT, CLUSTERED, 0, {}, 0, 0, 1);
+		other_split.record.allocation_unit = OTHER_UNIT;
+		elsewhere.Add(4, std::move(other_split), 49);
+		elsewhere.Mark(5, log_op::COMMIT_XACT, 49);
+		Check(RecoverBuilt(elsewhere, two, counted).unrecoverable.count(UNIT) == 1,
+			  "a SplitPage insert whose DELETE_SPLIT is another unit's is judged");
+
+		// The pages laid out for no rows (an interior page), which a recovered scan may pass over, and not a bulk
+		// operation's page.
+		BuiltTail laid;
+		laid.Mark(2, log_op::BEGIN_XACT, 50);
+		BuiltRecord interior = Row(log_op::FORMAT_PAGE, 0x04, 0xFFFF, {});
+		interior.record.page = 102;
+		laid.Add(3, std::move(interior), 50);
+		BuiltRecord bulk = Row(log_op::FORMAT_PAGE, 0x1d, 0xFFFF, {});
+		bulk.record.page = 103;
+		laid.Add(4, std::move(bulk), 50);
+		laid.Mark(5, log_op::COMMIT_XACT, 50);
+		const RecoveredState ld = RecoverBuilt(laid, two, clustered_plan);
+		Check(ld.rowless.count(RecoveredState::PageKey(1, 102)) && !ld.rowless.count(RecoveredState::PageKey(1, 103)),
+			  "an interior page laid out for no rows; a bulk operation's page not");
+	}
+
+	std::cout << "Recovery of a built tail: the third review of #724" << std::endl;
+	{
+		// Undo by key looks on the record's own unit's pages only: a page another planned unit laid out later in the
+		// tail -- its row of the same key there -- is not touched, and the first unit is unrecoverable.
+		RecoveryPlan two_units = clustered_plan;
+		two_units.units[OTHER_UNIT] = two_units.units[UNIT];
+		two_units.units[OTHER_UNIT].table = "dbo.v";
+		std::map<uint64_t, Page> page_of_u = {{key, CopyOf(DataPage({IntRow(1)}), 1)}};
+		BuiltTail retaken_page;
+		retaken_page.Mark(2, log_op::BEGIN_XACT, 60);  // U's transaction, open at LastLSN
+		retaken_page.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(5)), Bytes(), Four(0)}), 60);
+		retaken_page.Mark(4, log_op::BEGIN_XACT, 61);  // V's, committed: the page laid out for V, its row 5
+		BuiltRecord v_format = Row(log_op::FORMAT_PAGE, CLUSTERED, 0xFFFF, {});
+		v_format.record.allocation_unit = OTHER_UNIT;
+		retaken_page.Add(5, std::move(v_format), 61);
+		BuiltRecord v_row = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(5)), Bytes(), Four(0)});
+		v_row.record.allocation_unit = OTHER_UNIT;
+		retaken_page.Add(6, std::move(v_row), 61);
+		retaken_page.Mark(7, log_op::COMMIT_XACT, 61);
+		const RecoveredState rp = RecoverBuilt(retaken_page, page_of_u, two_units);
+		Check(rp.unrecoverable.count(UNIT) == 1 && rp.unrecoverable.count(OTHER_UNIT) == 0 && PageInts(rp) == "5",
+			  "an open insert's undo does not touch another unit's page of the same key: " + PageInts(rp));
+
+		// A nullable key column is no key undo reads (its NULL's bytes are a value's too).
+		auto planned_key = [](uint32_t status) {
+			CatalogModel model;
+			CatalogTable t;
+			t.schema_name = "dbo";
+			t.name = "k";
+			t.shape = TableShape::Clustered;
+			CatalogUnit cu;
+			cu.unit.auid = UNIT;
+			cu.unit.type = 1;
+			cu.unit.owner_id = 0x0100000000640000ull;
+			cu.index_id = 1;
+			t.units.push_back(cu);
+			CatalogPartition part;
+			part.rowset_id = cu.unit.owner_id;
+			part.layout = 0;
+			t.partitions.push_back(part);
+			RowsetLayout layout;
+			layout.table = "dbo.k";
+			PhysicalColumn c;
+			c.name = "id";
+			c.xtype = XTYPE_INT;
+			c.offset = 4;
+			c.ordkey = 1;
+			c.status = status;
+			c.null_bit = 1;
+			layout.columns.push_back(c);
+			t.layouts.push_back(layout);
+			model.tables.push_back(t);
+			const RecoveryUnit unit = PlanRecovery(model).units[UNIT];
+			std::string nulls;
+			for (const auto &c : unit.key) {
+				nulls += c.null_bit ? "/null" + std::to_string(c.null_bit) : std::string();
+			}
+			return std::to_string(unit.key.size()) + nulls;
+		};
+		Check(planned_key(0x80) == "1" && planned_key(0) == "1/null1",
+			  "an int key is read by undo, a nullable one with its null bit: " + planned_key(0x80) + ", " +
+				  planned_key(0));
+
+		// The owners' offsets come from the reader's literal layouts.
+		{
+			CatalogModel model;
+			auto system = [&](const std::string &name, uint64_t auid) {
+				CatalogTable t;
+				t.type = "S";
+				t.schema_name = "sys";
+				t.name = name;
+				CatalogUnit cu;
+				cu.unit.auid = auid;
+				cu.unit.type = 1;
+				cu.index_id = 1;
+				t.units.push_back(cu);
+				model.tables.push_back(t);
+			};
+			system("sysrowsets", 0x11);
+			system("sysallocunits", 0x22);
+			const RecoveryPlan plan = PlanRecovery(model);
+			Check(plan.defining.at(0x11).owner_at == 13 &&
+					  plan.defining.at(0x11).owner == DefiningUnit::Id::ObjectIndex &&
+					  plan.defining.at(0x22).owner_at == 13 && plan.defining.at(0x22).owner == DefiningUnit::Id::Rowset,
+				  "sysrowsets' owner is its idmajor, sysallocunits' its ownerid, at offset 13");
+		}
+
+		// Spec 090 PR 4: a clustered columnstore's units planned by their rowsets' roles -- its columnstore rowset's
+		// (in row and LOB) physically, an OPEN delta store's keyed by its hidden NOT NULL int, a TOMBSTONE's with no
+		// key (no layout: the scan reads none of its rows) --; its delete bitmap (PAGE) and a rowset of no role
+		// guarded.
+		{
+			CatalogModel model;
+			CatalogTable t;
+			t.schema_name = "dbo";
+			t.name = "cci";
+			t.shape = TableShape::Columnstore;
+			t.decodable = true;
+			const uint64_t cs = 0x0100000000700000ull, open_ds = 0x0100000000710000ull, tomb_ds = 0x0100000000720000ull,
+						   bitmap = 0x0100000000730000ull, stray = 0x0100000000740000ull;
+			auto unit = [&](uint64_t auid, uint64_t rowset, uint8_t type, uint8_t compression) {
+				CatalogUnit cu;
+				cu.unit.auid = auid;
+				cu.unit.type = type;
+				cu.unit.owner_id = rowset;
+				cu.index_id = 1;
+				cu.compression = compression;
+				t.units.push_back(cu);
+			};
+			unit(0xA1, cs, 1, 3);
+			unit(0xA2, cs, 2, 3);
+			unit(0xA3, open_ds, 1, 0);
+			unit(0xA4, open_ds, 2, 0);
+			unit(0xA5, tomb_ds, 1, 0);
+			unit(0xA6, bitmap, 1, 2);
+			unit(0xA7, stray, 1, 0);
+			CatalogPartition part;
+			part.rowset_id = cs;
+			part.compression = 3;
+			part.layout = CatalogRowgroup::NO_LAYOUT;
+			CatalogRowgroup compressed, open, tomb;
+			compressed.id = 0;
+			compressed.state = 3;
+			open.id = 1;
+			open.state = 1;
+			open.delta_store = open_ds;
+			open.layout = 0;
+			tomb.id = 2;
+			tomb.state = 4;
+			tomb.delta_store = tomb_ds;
+			part.rowgroups = {compressed, open, tomb};
+			t.partitions.push_back(part);
+			RowsetLayout layout;
+			layout.table = "dbo.cci";
+			PhysicalColumn hidden;
+			hidden.xtype = XTYPE_INT;
+			hidden.offset = 4;
+			hidden.ordkey = 1;
+			hidden.status = 0x480;
+			PhysicalColumn v;
+			v.name = "v";
+			v.xtype = XTYPE_INT;
+			v.offset = 8;
+			v.status = 0x80;
+			v.null_bit = 2;
+			layout.columns = {hidden, v};
+			t.layouts.push_back(layout);
+			model.tables.push_back(t);
+			const RecoveryPlan plan = PlanRecovery(model);
+			auto kind = [&](uint64_t auid) -> std::string {
+				auto u = plan.units.find(auid);
+				if (u == plan.units.end()) {
+					return plan.guarded.count(auid) ? "guarded" : "none";
+				}
+				const RecoveryUnit &r = u->second;
+				std::string k = r.kind == RecoveryUnit::Kind::Lob	 ? "lob"
+								: r.kind == RecoveryUnit::Kind::Heap ? "heap"
+																	 : "clustered";
+				for (const auto &c : r.key) {
+					k += "/" + std::to_string(c.offset) + "+" + std::to_string(c.length) + c.order;
+				}
+				return k;
+			};
+			const std::string got = kind(0xA1) + " " + kind(0xA2) + " " + kind(0xA3) + " " + kind(0xA4) + " " +
+									kind(0xA5) + " " + kind(0xA6) + " " + kind(0xA7);
+			Check(got == "lob lob clustered/4+4s lob clustered guarded guarded",
+				  "a columnstore's rowsets planned by role: " + got);
+			Check(plan.guarded.at(0xA6).find("delete bitmap") != std::string::npos &&
+					  plan.guarded.at(0xA7).find("no role") != std::string::npos,
+				  "its delete bitmap and a rowset of no role guarded, each named: " + plan.guarded.at(0xA6) + "; " +
+					  plan.guarded.at(0xA7));
+			// Only the bitmap is guarded for its records alone: exact as copied when the tail holds none of them.
+			Check(plan.guarded_by_records.count(0xA6) == 1 && plan.guarded_by_records.size() == 1,
+				  "the delete bitmap guarded for its records, the rowset of no role not");
+			// A columnstore its catalog does not describe (its rowgroups not read: 2017's compressed syscsrowgroups
+			// that pass 1 could not recover) is guarded whole, none of its units waived when untouched.
+			model.tables.back().decodable = false;
+			model.tables.back().reason = "the columnstore metadata: syscsrowgroups could not be recovered";
+			const RecoveryPlan whole = PlanRecovery(model);
+			Check(whole.units.empty() && whole.guarded.size() == 7 && whole.guarded_by_records.empty() &&
+					  whole.guarded.at(0xA3).find("does not describe") != std::string::npos,
+				  "a columnstore its catalog does not describe guarded whole: " + whole.guarded.at(0xA3));
+		}
+
+		// #724's fourth review: a nullable int key (undo by key off, its null bit 1). A row whose key is NULL, its
+		// bytes zeros, inserted at the slot of a ghost of key 0 goes in before it -- not over it --, so the
+		// EXPUNGE_ROWS of the ghost after it removes the ghost, not the row of key 1: rows NULL and 1.
+		RecoveryPlan nullable = clustered_plan;
+		nullable.units[UNIT].key[0].null_bit = 1;
+		std::map<uint64_t, Page> ghost_zero = {{key, CopyOf(DataPage({GhostRow(0), IntRow(1)}), 1)}};
+		BuiltTail null_insert;
+		null_insert.Mark(2, log_op::BEGIN_XACT, 66);
+		null_insert.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 66);
+		null_insert.Mark(4, log_op::COMMIT_XACT, 66);
+		null_insert.Add(5, Row(log_op::EXPUNGE_ROWS, CLUSTERED, 1, {}), 0);
+		const RecoveredState ni = RecoverBuilt(null_insert, ghost_zero, nullable);
+		const auto &nis = ni.pages.count(key) ? ni.pages.at(key).slots : std::vector<std::string>();
+		Check(ni.unrecoverable.empty() && nis.size() == 2 && nis[0] == NullIntRow() && nis[1] == IntRow(1),
+			  "a NULL key of zero bytes goes in before a ghost of key 0, not over it: " + PageInts(ni));
+		// Its own ghost (a NULL key, ghosted) is still replaced by its re-insert -- even when the ghost's NULL keeps
+		// bytes of its own: two NULLs are one key of a unique index (compared by the flag, not the bytes).
+		std::string null_ghost = NullIntRow();
+		null_ghost[0] = static_cast<char>(0x10 | (RECORD_GHOST_DATA << 1));
+		null_ghost[4] = 0x05;
+		std::map<uint64_t, Page> ghost_null = {{key, CopyOf(DataPage({null_ghost, IntRow(1)}), 1)}};
+		BuiltTail null_again;
+		null_again.Mark(2, log_op::BEGIN_XACT, 67);
+		null_again.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 67);
+		null_again.Mark(4, log_op::COMMIT_XACT, 67);
+		const RecoveredState na = RecoverBuilt(null_again, ghost_null, nullable);
+		const auto &nas = na.pages.count(key) ? na.pages.at(key).slots : std::vector<std::string>();
+		Check(na.unrecoverable.empty() && nas.size() == 2 && nas[0] == NullIntRow() && nas[1] == IntRow(1),
+			  "a NULL key re-inserted over its own ghost replaces it: " + PageInts(na));
+		// An open transaction on such a unit (spec 090 PR 4a): its insert of the NULL key undone by that key -- the
+		// row of NULL found, not the ghost of key 0 its bytes equal.
+		BuiltTail null_open;
+		null_open.Mark(2, log_op::BEGIN_XACT, 68);
+		null_open.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(NullIntRow()), Bytes(), Four(0)}), 68);
+		const RecoveredState no = RecoverBuilt(null_open, ghost_zero, nullable);
+		Check(no.unrecoverable.empty() && PageInts(no) == "0g,0g,1",
+			  "an open insert of a NULL key undone by its key (its ghost), beside a ghost of key 0: " + PageInts(no));
+
+		// A compensation re-inserting a row over its own ghost on a clustered unit whose key undo cannot read (a
+		// uniquifier): the ghost replaced, not shifted -- else every later record of the page lands a slot off.
+		RecoveryPlan keyless = clustered_plan;
+		keyless.units[UNIT].key.clear();
+		std::map<uint64_t, Page> pair = {{key, CopyOf(DataPage({IntRow(1), IntRow(3)}), 1)}};
+		BuiltTail undone_delete;
+		undone_delete.Mark(2, log_op::BEGIN_XACT, 63);
+		undone_delete.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(IntRow(3))}), 63);
+		undone_delete.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(IntRow(3)), Bytes(), Four(0)}), 63,
+						  LogRecord::COMPENSATION, At(2));
+		undone_delete.Mark(5, log_op::ABORT_XACT, 63);
+		undone_delete.Mark(6, log_op::BEGIN_XACT, 64);
+		undone_delete.Add(7, Row(log_op::MODIFY_ROW, CLUSTERED, 1, {Four(3), Four(7)}, 4, 4), 64);
+		undone_delete.Mark(8, log_op::COMMIT_XACT, 64);
+		const RecoveredState ud = RecoverBuilt(undone_delete, pair, keyless);
+		Check(ud.unrecoverable.empty() && PageInts(ud) == "1,7",
+			  "a rolled-back delete on a keyless clustered unit: its row back in its slot: " + PageInts(ud));
+
+		// The page's copy is another unit's and newer than the open insert (taken before the copy): undo looks no
+		// row up there and leaves no state of it.
+		RecoveredPage v_page = RecoveredPage::Formatted(PagePointer{100, 1}, OTHER_UNIT, 1, Lsn());
+		v_page.slots = {IntRow(5)};
+		std::map<uint64_t, Page> newer = {{key, CopyOf(v_page, 9)}};
+		BuiltTail before_copy;
+		before_copy.Mark(2, log_op::BEGIN_XACT, 65);
+		before_copy.Add(3, Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(IntRow(5)), Bytes(), Four(0)}), 65);
+		const RecoveredState bc = RecoverBuilt(before_copy, newer, two_units);
+		Check(bc.unrecoverable.count(UNIT) == 1 && !bc.pages.count(key),
+			  "another unit's newer copy is neither searched nor taken into the recovered pages");
+
+		// A catalog row the tail inserts for a rowset or a unit made in the tail names its table by its owner: a
+		// partition function's SPLIT (measured on 2025: a sysrowsets and a sysallocunits row inserted, no row of an
+		// existing id changed).
+		RecoveryPlan owned = clustered_plan;
+		owned.units[UNIT].object_id = 77;
+		owned.units[UNIT].rowset_id = 0x0100000000640000ull;
+		auto inserted = [&](DefiningUnit::Id key_kind, DefiningUnit::Id owner_kind, const std::string &row) {
+			RecoveryPlan p = owned;
+			DefiningUnit &d = p.defining[CATALOG_UNIT];
+			d.id = key_kind;
+			d.table = key_kind == DefiningUnit::Id::Rowset ? "sysrowsets" : "sysallocunits";
+			d.owner_at = 13;
+			d.owner = owner_kind;
+			BuiltTail t;
+			t.Mark(2, log_op::BEGIN_XACT, 62);
+			BuiltRecord ins = Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(row)});
+			ins.record.allocation_unit = CATALOG_UNIT;
+			t.Add(3, std::move(ins), 62);
+			t.Mark(4, log_op::COMMIT_XACT, 62);
+			return RecoverBuilt(t, page_of_u, p).unrecoverable.count(UNIT) == 1;
+		};
+		auto le = [](uint64_t v, size_t n) {
+			std::string s;
+			for (size_t i = 0; i < n; i++) {
+				s.push_back(static_cast<char>(v >> (8 * i)));
+			}
+			return s;
+		};
+		const std::string head("\x10\x00\x20\x00", 4);
+		const std::string new_rowset = le(0x0100000000990000ull, 8);
+		Check(inserted(DefiningUnit::Id::Rowset, DefiningUnit::Id::ObjectIndex,
+					   head + new_rowset + std::string(1, '\x01') + le(77, 4) + le(1, 4) + std::string(8, '\0')),
+			  "a sysrowsets row inserted for a new rowset of the table names it (idmajor)");
+		Check(!inserted(DefiningUnit::Id::Rowset, DefiningUnit::Id::ObjectIndex,
+						head + new_rowset + std::string(1, '\x01') + le(77, 4) + le(2, 4) + std::string(8, '\0')),
+			  "one for a nonclustered index (idminor 2) names nothing");
+		Check(inserted(DefiningUnit::Id::AllocationUnit, DefiningUnit::Id::Rowset,
+					   head + le(0x0100000000aa0000ull, 8) + std::string(1, '\x02') + le(0x0100000000640000ull, 8) +
+						   std::string(8, '\0')),
+			  "a sysallocunits row inserted for a unit of an existing rowset names its table (ownerid)");
+	}
+
+	std::cout << "A copy's records" << std::endl;
+	{
+		// A version ghost (a row deleted under row versioning: no fixed part) is no row: an empty slot.
+		RecoveredPage versioned =
+			DataPage({IntRow(1), std::string("\x4e\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 14)});
+		bool read = true;
+		RecoveredPage back;
+		try {
+			back = RecoveredPage::FromCopy(CopyOf(versioned, 1));
+		} catch (FormatError &) {
+			read = false;
+		}
+		Check(read && Ints(back) == "1,-", "a version ghost read as an empty slot: " + Ints(back));
+		RecoveredPage damaged = DataPage({IntRow(1), std::string("\x10\x00\xff\x7f", 4)});
+		bool refused = false;
+		try {
+			(void)RecoveredPage::FromCopy(CopyOf(damaged, 1));
+		} catch (FormatError &) {
+			refused = true;
+		}
+		Check(refused, "a copied record that does not read is refused, not taken as an empty slot");
+		Page many = CopyOf(DataPage({IntRow(1)}), 1);
+		Put16(many.bytes, 22, 5000);
+		many.header = ReadPageHeader(many.bytes.data());
+		bool past = false;
+		try {
+			(void)RecoveredPage::FromCopy(many);
+		} catch (FormatError &) {
+			past = true;
+		}
+		Check(past, "a copy whose slot count runs past a page is refused, not read as empty");
+	}
+}
+
+// Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end
+// a transaction RESTORE rolls back, a FORMAT_PAGE there move a page's owner.
+static void MapBoundChecks() {
+	constexpr uint8_t HEAP = 0x01;
+	BuiltTail t;
+	t.Mark(2, log_op::BEGIN_XACT, 47);
+	t.Add(3, Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(9))}), 47);
+	BuiltRecord laid = Row(log_op::FORMAT_PAGE, HEAP, 0xFFFF, {});
+	laid.record.page = 101;
+	laid.record.allocation_unit = OTHER_UNIT;
+	t.Add(6, std::move(laid), 0);
+	t.Mark(7, log_op::COMMIT_XACT, 47);
+	const auto build = [&t](const Lsn &last) {
+		LogMapBuilder builder(last);
+		for (auto &b : t.records) {
+			LogRecord r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			builder.Add(r);
+		}
+		return builder.Finish(LogRuns());
+	};
+	const LogMap bounded = build(At(5)), whole = build(Lsn());
+	Check(bounded.transactions.count(47) && bounded.transactions.at(47).Open() && bounded.records == 2 &&
+			  !bounded.formats.count(RecoveredState::PageKey(1, 101)),
+		  "the log map: a COMMIT and a FORMAT_PAGE past LastLSN not taken (the transaction open at LastLSN)");
+	Check(whole.transactions.count(47) && !whole.transactions.at(47).Open() &&
+			  whole.formats.count(RecoveredState::PageKey(1, 101)),
+		  "the log map with no bound: the same records taken");
+}
+
+// ---------------------------------------------------------------- undo by key, every key shape (spec 090 PR 4a)
+static std::string Hex(const std::string &hex) {
+	std::string out;
+	for (size_t i = 0; hex != "-" && i + 1 < hex.size(); i += 2) {
+		out.push_back(static_cast<char>(std::stoi(hex.substr(i, 2), nullptr, 16)));
+	}
+	return out;
+}
+
+static RecoveryKeyColumn VarKey(int16_t n, char order, uint16_t null_bit = 0) {
+	RecoveryKeyColumn c;
+	c.offset = static_cast<int16_t>(-n);
+	c.order = order;
+	c.null_bit = null_bit;
+	return c;
+}
+
+static RecoveryKeyColumn UniquifierKey(int16_t n) {
+	RecoveryKeyColumn c = VarKey(n, 'u');
+	c.uniquifier = true;
+	return c;
+}
+
+static RecoveryKeyColumn BitKey(int16_t offset, uint8_t position) {
+	RecoveryKeyColumn c = FixedKey(offset, 1, 'u');
+	c.bit_column = true;
+	c.bit_position = position;
+	return c;
+}
+
+//! A key of one column (RecoveryKeyOf's form): its NULL flag, then the value -- a variable one's length before it.
+static std::string OneKey(const RecoveryKeyColumn &c, const std::string &value, bool null = false) {
+	std::string k(1, null ? '\x01' : '\x00');
+	if (!null && c.offset < 0 && !c.uniquifier) {
+		k.push_back(static_cast<char>(value.size() & 0xff));
+		k.push_back(static_cast<char>(value.size() >> 8));
+	}
+	return null ? k : k + value;
+}
+
+//! A record of k_v's form (E27): a at 4, f char(10) at 8, the key varchar as its one variable column.
+static std::string VarRow(const std::string &key, uint32_t a) {
+	std::string r("\x30\x00\x12\x00", 4);
+	r.append(reinterpret_cast<const char *>(&a), 4);
+	r.append("x         ");
+	r.append("\x03\x00\x00\x01\x00", 5);
+	const uint16_t end = static_cast<uint16_t>(r.size() + 2 + key.size());
+	r.push_back(static_cast<char>(end & 0xff));
+	r.push_back(static_cast<char>(end >> 8));
+	return r + key;
+}
+
+//! The key element of a modify of a VarRow (E27's m1): an index record of the varchar alone.
+static Bytes VarKeyElement(const std::string &key) {
+	std::string e("\x36\x01\x00\x00\x01\x00", 6);
+	const uint16_t end = static_cast<uint16_t>(8 + key.size());
+	e.push_back(static_cast<char>(end & 0xff));
+	e.push_back(static_cast<char>(end >> 8));
+	return AsBytes(e + key);
+}
+
+//! The unit PlanRecovery makes of a clustered table of `columns` (one partition, one layout).
+static RecoveryUnit PlannedUnit(const std::vector<PhysicalColumn> &columns) {
+	CatalogModel model;
+	CatalogTable t;
+	t.schema_name = "dbo";
+	t.name = "k";
+	t.shape = TableShape::Clustered;
+	CatalogUnit cu;
+	cu.unit.auid = UNIT;
+	cu.unit.type = 1;
+	cu.unit.owner_id = 0x0100000000640000ull;
+	cu.index_id = 1;
+	t.units.push_back(cu);
+	CatalogPartition part;
+	part.rowset_id = cu.unit.owner_id;
+	part.layout = 0;
+	t.partitions.push_back(part);
+	RowsetLayout layout;
+	layout.table = "dbo.k";
+	layout.columns = columns;
+	t.layouts.push_back(layout);
+	model.tables.push_back(t);
+	return PlanRecovery(model).units[UNIT];
+}
+
+static PhysicalColumn Column(const char *name, uint8_t xtype, int16_t offset, uint16_t null_bit, int16_t ordkey,
+							 uint32_t status, uint16_t length = 0) {
+	PhysicalColumn c;
+	c.name = name;
+	c.xtype = xtype;
+	c.offset = offset;
+	c.null_bit = null_bit;
+	c.ordkey = ordkey;
+	c.status = status;
+	c.length = length;
+	return c;
+}
+
+//! A VarRow as a ghost (its record type 6).
+static std::string GhostVarRow(const std::string &key, uint32_t a) {
+	std::string r = VarRow(key, a);
+	r[0] = static_cast<char>((r[0] & ~0x0e) | (RECORD_GHOST_DATA << 1));
+	return r;
+}
+
+static void KeyChecks() {
+	constexpr uint8_t CLUSTERED = 0x02, GHOST = 0x13;
+	std::cout << "Undo by key: a unit's key planned from its layout (k_vu's sysrscols, E27)" << std::endl;
+	{
+		// A nullable varchar (the second variable column), an int, a descending bit, a fixed CLR type, the uniquifier
+		// (status 0x90, the first variable column, the key's last).
+		PhysicalColumn bit = Column("b", XTYPE_BIT, 8, 4, 3, 0x88);
+		bit.bit_position = 2;
+		const RecoveryUnit u =
+			PlannedUnit({Column("u", XTYPE_INT, -1, 1, 5, 0x90), Column("s", XTYPE_VARCHAR, -2, 2, 1, 0),
+						 Column("n", XTYPE_INT, 4, 3, 2, 0x80), bit, Column("clr", XTYPE_CLR, 9, 5, 4, 0x80, 6),
+						 Column("v", XTYPE_INT, 15, 6, 0, 0x80)});
+		const bool shape = u.key.size() == 5 && u.key[0].offset == -2 && u.key[0].null_bit == 2 &&
+						   u.key[0].order == '?' && u.key[1].offset == 4 && u.key[1].length == 4 &&
+						   u.key[1].null_bit == 0 && u.key[1].order == 's' && u.key[2].bit_column &&
+						   u.key[2].bit_position == 2 && u.key[2].length == 1 && u.key[2].descending &&
+						   u.key[3].offset == 9 && u.key[3].length == 6 && u.key[3].order == 'b' &&
+						   u.key[4].uniquifier && u.key[4].offset == -1 && u.key[4].order == 'u';
+		Check(shape, "a key of every form planned in key order, the uniquifier last, a fixed CLR type by its bytes");
+	}
+
+	std::cout << "Undo by key: a key read from a record and from a modify's key element (E27, 2022)" << std::endl;
+	{
+		// Each a row's record and the key element of a modify of it, measured: the same key from both.
+		struct Measured {
+			const char *what;
+			std::vector<RecoveryKeyColumn> key;
+			const char *record;
+			const char *element;
+		};
+		RecoveryKeyColumn desc = FixedKey(8, 4, 's');
+		desc.descending = true;
+		const std::vector<Measured> cases = {
+			{"a varchar key",
+			 {VarKey(1, '?')},
+			 "30001200f90300007820202020202020202003000001001f006b65792d3137",
+			 "3601000001000e006b65792d3137"},
+			{"an int and a uniquifier of 1",
+			 {FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "3000160002000000ef030000782020202020202020200400000100210001000000",
+			 "36020000000200000100100001000000"},
+			{"an int and a uniquifier of 0, left out of the record",
+			 {FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "1000160001000000eb03000078202020202020202020040000",
+			 "36010000000200000100100000000000"},
+			{"a NULL key, its record's bytes not zeros",
+			 {FixedKey(4, 4, 's', 1)},
+			 "1000160006000000e903000078202020202020202020030001",
+			 "1600000000010001"},
+			{"a nullable key's value",
+			 {FixedKey(4, 4, 's', 1)},
+			 "1000160009000000f103000078202020202020202020030000",
+			 "1609000000010000"},
+			{"an ascending and a descending int",
+			 {FixedKey(4, 4, 's'), desc},
+			 "10001000020000000c000000f4030000030000",
+			 "16020000000c000000020000"},
+			{"a NULL varchar, an int and a uniquifier the record leaves out",
+			 {VarKey(2, '?', 2), FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "10000c000e000000f6030000040002",
+			 "360e00000003000102000e00120000000000"},
+			{"a varchar, an int and a uniquifier stored empty",
+			 {VarKey(2, '?', 2), FixedKey(4, 4, 's'), UniquifierKey(1)},
+			 "30000c000a000000f20300000400000200150017006732",
+			 "360a000000030000020010001400673200000000"},
+			{"two bit columns around an int, packed in one byte",
+			 {BitKey(4, 0), FixedKey(5, 4, 's'), BitKey(4, 1)},
+			 "10000d000f07000000ef030000050000",
+			 "162707000000030000"},
+			{"a tinyint, a smallint, a bit and an int in key order",
+			 {FixedKey(4, 1, 'u'), FixedKey(5, 2, 's'), BitKey(7, 0), FixedKey(8, 4, 's')},
+			 "100010000209000109000000f1030000050000",
+			 "160209000109000000040000"},
+		};
+		for (const auto &m : cases) {
+			RecoveryUnit u;
+			u.kind = RecoveryUnit::Kind::Clustered;
+			u.key = m.key;
+			const std::string element = Hex(m.element);
+			const std::string from_record = RecoveryKeyOf(u, Hex(m.record));
+			const std::string from_element =
+				RecoveryIndexKey(u, reinterpret_cast<const uint8_t *>(element.data()), element.size());
+			Check(!from_record.empty() && from_record == from_element,
+				  std::string(m.what) + ": the record's key is the key element's");
+		}
+		// The NULL key is not the key of the value its bytes hold, nor of 0.
+		RecoveryUnit nullable;
+		nullable.key = {FixedKey(4, 4, 's', 1)};
+		Check(RecoveryKeyOf(nullable, Hex("1000160006000000e903000078202020202020202020030001")) ==
+				  OneKey(nullable.key[0], "", true),
+			  "a NULL key is its flag alone, whatever bytes the record keeps");
+		// A record shorter than its key, or a variable column stored off row: no key.
+		RecoveryUnit var;
+		var.key = {VarKey(1, '?')};
+		std::string off_row = Hex("30001200f90300007820202020202020202003000001001f806b65792d3137");
+		Check(RecoveryKeyOf(var, off_row).empty() && RecoveryKeyOf(var, Hex("3000")).empty() &&
+				  RecoveryKeyOf(RecoveryUnit(), off_row).empty(),
+			  "no key from a record that does not hold one");
+	}
+
+	std::cout << "Undo by key: the index's order of every key type (E27: the server's leaf order, 2022)" << std::endl;
+	{
+		struct Vector {
+			const char *type;
+			char order;
+			const char *a;
+			const char *b;
+		};
+		static const Vector VECTORS[] = {
+			{"guid", 'g', "00000000000000000000000000000000", "00000001000000000000000000000000"},
+			{"guid", 'g', "b02300aeb6e82e44ab088323d24e7c7f", "836188256fb1064a9ba08329c4b1c507"},
+			{"guid", 'g', "0ede2754872c304c9281ffe46efab4a6", "ffffffffffffffffffffffffffffffff"},
+			{"money", 's', "0000000000000080", "00ae959d7d7dfeff"},
+			{"money", 's', "08614218ee020000", "8014307e26030000"},
+			{"money", 's', "856142bc447a0100", "ffffffffffffff7f"},
+			{"money", 's', "ffffffffffffffff", "0000000000000000"},
+			{"smallmoney", 's', "9a97f288", "6718e389"},
+			{"smallmoney", 's', "64b76fff", "8a4cb6ff"},
+			{"smallmoney", 's', "79c0fe76", "56e02e77"},
+			{"smallmoney", 's', "0631ebff", "b6b15a00"},
+			{"decimal9", 'd', "0077cb743b", "00a84e673b"},
+			{"decimal9", 'd', "00d9416401", "00dd5d6101"},
+			{"decimal9", 'd', "01bfdb6d3b", "01c491843b"},
+			{"decimal9", 'd', "00aab10b00", "0118660100"},
+			{"decimal28", 'd', "0037fa0fcc6ac80a5720437212", "0090dca75863a7c6072ebfa210"},
+			{"decimal28", 'd', "01b7d51efa407b48c914790600", "01eeff4ae2b9ff0f7a76010700"},
+			{"decimal28", 'd', "01ee66c9dfe9feec99c8415e11", "010014f7a6f9c9422a504ca611"},
+			{"decimal28", 'd', "006e23d8747e2be636b1090000", "018028306c2374f2b792130000"},
+			{"numeric38", 'd', "00800d52522b6cdb4a3a17e3a59e2f0100", "0058a6e1d04ca0a90e3fbb50d3b50a0100"},
+			{"numeric38", 'd', "0100105235c6b045f489f7a7e205000000", "011048db4df90ed32a5d2adf3707000000"},
+			{"numeric38", 'd', "01c4231e85fb1ab0bb3cfd1f3230350100", "01801b3813a1d2487018b9c5a9d8370100"},
+			{"numeric38", 'd', "0001000000000000000000000000000000", "0100000000000000000000000000000000"},
+			{"float", 'f', "9c7500883ce437fe", "f86354e70171f1c9"},
+			{"float", 'f', "13f0095e78f3b139", "2bd39d757589b239"},
+			{"float", 'f', "6994bc66a806f449", "9c7500883ce4377e"},
+			{"float", 'f', "59f3f8c21f6ea581", "0000000000000000"},
+			{"real", 'f', "aaa928ee", "59011eee"},
+			{"real", 'f', "ef35ea2b", "85c00c2c"},
+			{"real", 'f', "3cff0d6e", "3122486e"},
+			{"real", 'f', "499a57ab", "ef35ea2b"},
+			{"datetime", 't', "656e6b010868ffff", "81ccf9005e6affff"},
+			{"datetime", 't', "15e77c0115b81600", "dad36a0177bb1600"},
+			{"datetime", 't', "7831a000c4202d00", "5b40ed0026222d00"},
+			{"datetime", 't', "debfde00a8faffff", "c68fbe00770a0000"},
+			{"smalldatetime", 'm', "27021800", "b8035f00"},
+			{"smalldatetime", 'm', "39043b7b", "1f05757b"},
+			{"smalldatetime", 'm', "230428fd", "5904b6fd"},
+			{"date", 'u', "a80800", "681500"},
+			{"date", 'u', "1de51a", "84e61a"},
+			{"date", 'u', "0d8f37", "8b9337"},
+			{"time7", 'u', "c553744a00", "666f7e4a00"},
+			{"time7", 'u', "ba6ffa3f5f", "238adbac5f"},
+			{"time7", 'u', "38b74bdbc8", "61e83812c9"},
+			{"datetime2", '2', "6c30b195624f1000", "e434073520901500"},
+			{"datetime2", '2', "dd18bae49185c71b", "0ab4420a2f9cc81b"},
+			{"datetime2", '2', "70472ae45968ad37", "e49eb0c66c30b437"},
+			{"datetime2_0", '2', "274600110800", "ce7900aa1200"},
+			{"datetime2_0", '2', "acd20016191d", "c0b800201d1d"},
+			{"datetime2_0", '2', "271100a8b237", "c94c0128b737"},
+			{"datetimeoffset", 'o', "e44707f175b91f00c501", "36bb2329330323001300"},
+			{"datetimeoffset", 'o', "f6ed3bd97cbe801ceafd", "219aa18fb10e811cbdfe"},
+			{"datetimeoffset", 'o', "1444bd3fc70cad370a01", "2901599655bfb2379bfe"},
+			{"datetimeoffset", 'o', "e44707f175b91f00c501", "36bb2329330323001300"},
+			{"binary4", 'b', "0003f6d0", "0011d7ad"},
+			{"binary4", 'b', "7f9b8897", "7fb66429"},
+			{"binary4", 'b', "ff63e142", "ff8cc7da"},
+			{"varbinary", 'p', "-", "002e430adfec"},
+			{"varbinary", 'p', "86d7", "87"},
+			{"varbinary", 'p', "fff206", "fff3dc3fc2ebdd"},
+			{"varbinary", 'p', "00cbed98572f034b", "00d2a1"},
+			{"varbinary_equal", 'p', "-", "0000"},
+			{"varbinary_equal", 'p', "01", "010000"},
+			{"varbinary_equal", 'p', "00", "-"},
+			{"hierarchyid", 'h', "-", "2dea93e02110"},
+			{"hierarchyid", 'h', "bb71e0", "bb793ec939"},
+			{"hierarchyid", 'h', "c9fc3c68", "c9fc3c84"},
+			{"hierarchyid", 'h', "-", "2dea93e02110"}};
+		size_t ordered = 0, equal = 0, vectors = 0;
+		for (const auto &v : VECTORS) {
+			vectors++;
+			const bool variable = v.order == 'p' || v.order == 'h';
+			const std::string a = Hex(v.a), b = Hex(v.b);
+			RecoveryUnit u;
+			u.key = {variable ? VarKey(1, v.order) : FixedKey(4, static_cast<uint16_t>(a.size()), v.order)};
+			const std::string ka = OneKey(u.key[0], a), kb = OneKey(u.key[0], b);
+			if (std::string(v.type) == "varbinary_equal") {
+				equal += CompareRecoveryKeys(u, ka, kb) == 0 && CompareRecoveryKeys(u, kb, ka) == 0 ? 1 : 0;
+				continue;
+			}
+			const bool ok = CompareRecoveryKeys(u, ka, kb) < 0 && CompareRecoveryKeys(u, kb, ka) > 0 &&
+							CompareRecoveryKeys(u, ka, ka) == 0;
+			ordered += ok ? 1 : 0;
+			if (!ok) {
+				Check(false, std::string(v.type) + ": " + v.a + " before " + v.b);
+			}
+		}
+		Check(ordered + equal == vectors && equal == 3,
+			  std::to_string(ordered) + " neighbours of the server's leaf order ordered as it, " +
+				  std::to_string(equal) + " varbinary values equal padded with zero bytes");
+		// datetimeoffset: by its UTC instant (time, then date), the offset aside.
+		RecoveryUnit dto;
+		dto.key = {FixedKey(4, 10, 'o')};
+		const std::string early = OneKey(dto.key[0], Hex("6400000000"
+														 "0a0b0c"
+														 "5802")),	// time 100, +600
+			late = OneKey(dto.key[0], Hex("c800000000"
+										  "0a0b0c"
+										  "a8fd")),	 // time 200, -600
+			same = OneKey(dto.key[0], Hex("6400000000"
+										  "0a0b0c"
+										  "0000"));	 // time 100, +0
+		Check(CompareRecoveryKeys(dto, early, late) < 0 && CompareRecoveryKeys(dto, early, same) == 0,
+			  "datetimeoffset ordered by its UTC instant, two values equal at UTC equal whatever their offsets");
+		// Descending, and NULL: first ascending, last descending (the whole order reversed).
+		RecoveryUnit asc, des;
+		asc.key = {FixedKey(4, 4, 's', 1)};
+		des.key = asc.key;
+		des.key[0].descending = true;
+		const std::string null = OneKey(asc.key[0], "", true), five = OneKey(asc.key[0], Hex("05000000")),
+						  minus = OneKey(asc.key[0], Hex("fbffffff"));
+		Check(CompareRecoveryKeys(asc, null, minus) < 0 && CompareRecoveryKeys(asc, minus, five) < 0 &&
+				  CompareRecoveryKeys(des, five, minus) < 0 && CompareRecoveryKeys(des, minus, null) < 0 &&
+				  CompareRecoveryKeys(des, null, null) == 0,
+			  "ascending: NULL, -5, 5; descending: 5, -5, NULL");
+		// A string key: equal bytes are equal; any other pair is refused by name.
+		RecoveryUnit text;
+		text.key = {VarKey(1, '?')};
+		std::string refused;
+		try {
+			CompareRecoveryKeys(text, OneKey(text.key[0], "a"), OneKey(text.key[0], "b"));
+		} catch (FormatError &e) {
+			refused = e.what();
+		}
+		Check(CompareRecoveryKeys(text, OneKey(text.key[0], "a"), OneKey(text.key[0], "a")) == 0 &&
+				  refused.find("collation") != std::string::npos,
+			  "a string key: the same bytes equal, an order refused by name: " + refused);
+		// A key of another width than its type reads (a crafted catalog: a uniqueidentifier of 4 bytes): refused,
+		// never read past.
+		RecoveryUnit narrow;
+		narrow.key = {FixedKey(4, 4, 'g')};
+		std::string width;
+		try {
+			CompareRecoveryKeys(narrow, OneKey(narrow.key[0], Hex("01000000")), OneKey(narrow.key[0], Hex("02000000")));
+		} catch (FormatError &e) {
+			width = e.what();
+		}
+		Check(width.find("width") != std::string::npos, "a key value narrower than its type refused: " + width);
+	}
+
+	std::cout << "Undo by key over a built tail: a varchar key, a uniquifier, a re-insert in key order" << std::endl;
+	{
+		const uint64_t page = RecoveredState::PageKey(1, 100);
+		RecoveryPlan plan;
+		RecoveryUnit &u = plan.units[UNIT];
+		u.kind = RecoveryUnit::Kind::Clustered;
+		u.key = {VarKey(1, '?')};
+		u.table = "dbo.k_v";
+		// An open transaction: a modify of 'b' (its a 2 -> 20), a ghosting delete of 'c', an insert of 'bb' between
+		// them: each undone by its varchar key, newest first.
+		std::map<uint64_t, Page> copies = {
+			{page, CopyOf(DataPage({VarRow("a", 1), VarRow("b", 2), VarRow("c", 3)}), 1)}};
+		BuiltTail open;
+		open.Mark(2, log_op::BEGIN_XACT, 80);
+		open.Add(3, Row(log_op::MODIFY_ROW, CLUSTERED, 1, {Four(2), Four(20), VarKeyElement("b")}, 4, 4), 80);
+		open.Add(4, Row(log_op::DELETE_ROWS, GHOST, 2, {AsBytes(VarRow("c", 3))}), 80);
+		open.Add(5, Row(log_op::INSERT_ROWS, CLUSTERED, 2, {AsBytes(VarRow("bb", 9)), Bytes(), Four(0)}), 80);
+		const RecoveredState s = RecoverBuilt(open, copies, plan);
+		const auto &slots = s.pages.count(page) ? s.pages.at(page).slots : std::vector<std::string>();
+		Check(s.unrecoverable.empty() && slots.size() == 4 && slots[0] == VarRow("a", 1) &&
+				  slots[1] == VarRow("b", 2) && slots[2] == GhostVarRow("bb", 9) && slots[3] == VarRow("c", 3),
+			  "an open modify, delete and insert on a varchar key undone by it (the insert a ghost): " + PageInts(s));
+
+		// Rows of one key told apart by their uniquifier (an empty variable column of 0, a stored 1): a modify of the
+		// second undone on it, not on the first.
+		RecoveryPlan dup;
+		RecoveryUnit &d = dup.units[UNIT];
+		d.kind = RecoveryUnit::Kind::Clustered;
+		d.key = {FixedKey(4, 4, 's'), UniquifierKey(1)};
+		d.table = "dbo.k_u";
+		const std::string first = Hex("1000160001000000eb03000078202020202020202020040000"),	 // k 1, a 1003
+			second = Hex("3000160001000000ef030000782020202020202020200400000100210001000000");	 // k 1, a 1007, uniq 1
+		std::map<uint64_t, Page> pair = {{page, CopyOf(DataPage({first, second}), 1)}};
+		BuiltTail modify;
+		modify.Mark(2, log_op::BEGIN_XACT, 81);
+		modify.Add(
+			3,
+			Row(log_op::MODIFY_ROW, CLUSTERED, 1,
+				{AsBytes(Hex("ef030000")), AsBytes(Hex("57040000")), AsBytes(Hex("36010000000200000100100001000000"))},
+				8, 4),
+			81);
+		const RecoveredState m = RecoverBuilt(modify, pair, dup);
+		const auto &ms = m.pages.count(page) ? m.pages.at(page).slots : std::vector<std::string>();
+		Check(m.unrecoverable.empty() && ms.size() == 2 && ms[0] == first && ms[1] == second,
+			  "a modify of the row of uniquifier 1 undone on it, beside the row of 0");
+
+		// A row deleted with no ghost left (a delete that removed its slot): re-inserted in the index's order --
+		// varbinary's, zero-padded --, or refused by name for a string key.
+		RecoveryPlan bin = plan;
+		bin.units[UNIT].key = {VarKey(1, 'p')};
+		std::map<uint64_t, Page> three = {
+			{page, CopyOf(DataPage({VarRow(Hex("01"), 1), VarRow(Hex("0200"), 2), VarRow(Hex("03"), 3)}), 1)}};
+		BuiltTail removed;
+		removed.Mark(2, log_op::BEGIN_XACT, 82);
+		removed.Add(3, Row(log_op::DELETE_ROWS, CLUSTERED, 1, {AsBytes(VarRow(Hex("0200"), 2))}), 82);
+		const RecoveredState r = RecoverBuilt(removed, three, bin);
+		Check(r.unrecoverable.empty() && PageInts(r) == "1,2,3",
+			  "a varbinary row with no ghost re-inserted in the index's order: " + PageInts(r));
+		const RecoveredState t = RecoverBuilt(removed, three, plan);
+		Check(t.unrecoverable.count(UNIT) == 1 && t.unrecoverable.at(UNIT).find("collation") != std::string::npos,
+			  "a string key's row with no ghost: unrecoverable by name: " +
+				  (t.unrecoverable.count(UNIT) ? t.unrecoverable.at(UNIT) : std::string("(recovered)")));
+	}
+
+	std::cout << "A row inserted into a ghost's slot, by the server's mark (E27: INSERT_ROWS u16 @58, 0x2)"
+			  << std::endl;
+	{
+		RecoveryUnit u;
+		u.kind = RecoveryUnit::Kind::Clustered;
+		u.key = {VarKey(1, '?')};
+		// 'B' over the ghost of 'b' under a case-insensitive collation: marked, it takes the ghost's slot; unmarked
+		// (a key of other bytes, before the ghost), it goes in before it.
+		RecoveredPage marked = DataPage({VarRow("a", 1), GhostVarRow("b", 2), VarRow("c", 3)});
+		RecoveredPage unmarked = marked;
+		const std::string m =
+			Redo(marked, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 20)), Bytes(), Four(0)}, 0, 2), u);
+		const std::string n =
+			Redo(unmarked, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 20)), Bytes(), Four(0)}), u);
+		Check(m.empty() && marked.slots.size() == 3 && marked.slots[1] == VarRow("B", 20) && n.empty() &&
+				  unmarked.slots.size() == 4 && unmarked.slots[2] == GhostVarRow("b", 2),
+			  "a marked insert takes the ghost's slot whatever its key's bytes; an unmarked one goes in before it");
+		RecoveredPage live = DataPage({VarRow("a", 1), VarRow("b", 2)});
+		Check(Redo(live, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 20)), Bytes(), Four(0)}, 0, 2),
+				   u) == "an insert into a ghost's slot that holds no ghost",
+			  "a marked insert where no ghost is: refused");
+
+		// An open transaction deleting 'b' and inserting it again (marked): the insert undone back into the ghost, the
+		// delete then finds it -- a string key, never re-inserted by order.
+		const uint64_t page = RecoveredState::PageKey(1, 100);
+		RecoveryPlan plan;
+		plan.units[UNIT] = u;
+		plan.units[UNIT].table = "dbo.k_v";
+		std::map<uint64_t, Page> copies = {
+			{page, CopyOf(DataPage({VarRow("a", 1), VarRow("b", 2), VarRow("c", 3)}), 1)}};
+		BuiltTail again;
+		again.Mark(2, log_op::BEGIN_XACT, 90);
+		again.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 90);
+		again.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("b", 22)), Bytes(), Four(0)}, 0, 2), 90);
+		const RecoveredState a = RecoverBuilt(again, copies, plan);
+		const auto &as = a.pages.count(page) ? a.pages.at(page).slots : std::vector<std::string>();
+		Check(a.unrecoverable.empty() && as.size() == 3 && as[1] == VarRow("b", 2),
+			  "an open delete and re-insert of a string key undone through its ghost: " + PageInts(a));
+		// Re-inserted as 'B' (equal only under the collation): the ghost undo finds is of other bytes -- refused by
+		// name.
+		BuiltTail variant;
+		variant.Mark(2, log_op::BEGIN_XACT, 91);
+		variant.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 91);
+		variant.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("B", 22)), Bytes(), Four(0)}, 0, 2), 91);
+		const RecoveredState v = RecoverBuilt(variant, copies, plan);
+		Check(v.unrecoverable.count(UNIT) == 1 && v.unrecoverable.at(UNIT).find("collation") != std::string::npos,
+			  "an open delete and a re-insert equal only under the collation: unrecoverable by name");
+		// The same re-insert unmarked (a version that logs no mark, review of #773): redo puts it into its ghost's slot
+		// by the key's bytes, and its undo leaves that ghost for the delete's undo -- a string key, recovered.
+		BuiltTail plain;
+		plain.Mark(2, log_op::BEGIN_XACT, 92);
+		plain.Add(3, Row(log_op::DELETE_ROWS, GHOST, 1, {AsBytes(VarRow("b", 2))}), 92);
+		plain.Add(4, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(VarRow("b", 22)), Bytes(), Four(0)}), 92);
+		const RecoveredState un = RecoverBuilt(plain, copies, plan);
+		const auto &uns = un.pages.count(page) ? un.pages.at(page).slots : std::vector<std::string>();
+		Check(un.unrecoverable.empty() && uns.size() == 3 && uns[0] == VarRow("a", 1) && uns[1] == VarRow("b", 2) &&
+				  uns[2] == VarRow("c", 3),
+			  "an open delete and an unmarked re-insert of a string key undone through its ghost: " + PageInts(un));
+
+		// A page that does not fit with its ghosts (undone inserts kept as ghosts, a row undo grew back) is rendered
+		// without them, each a freed slot: the same rows.
+		RecoveredPage crowded = DataPage({});
+		for (int i = 0; i < 10; i++) {
+			std::string rec(1000, static_cast<char>('a' + i));
+			rec[0] = static_cast<char>(i % 2 ? 0x10 | (RECORD_GHOST_DATA << 1) : 0x10);
+			crowded.slots.push_back(rec);
+		}
+		std::vector<uint8_t> rendered;
+		bool freed = crowded.Render(rendered);
+		for (size_t i = 0; freed && i < crowded.slots.size(); i++) {
+			const uint16_t at =
+				static_cast<uint16_t>(rendered[PAGE_SIZE - 2 - 2 * i] | (rendered[PAGE_SIZE - 1 - 2 * i] << 8));
+			freed = i % 2 ? at == 0 : at >= 96 && std::memcmp(rendered.data() + at, crowded.slots[i].data(), 1000) == 0;
+		}
+		Check(freed && (rendered[22] | (rendered[23] << 8)) == 10,
+			  "a page of five rows and five ghosts of 1,000 bytes each: rendered with its ghosts as freed slots");
+	}
+}
+
+int main() {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<MssqlExtension>();
+	Connection con(db);
+	auto &context = *con.context;
+
+	std::cout << "The page model: a copy read into it and rendered back" << std::endl;
+	{
+		auto headers = OpenBackupHeaders(context, std::vector<std::string>{"test/data/backup/full.bak"});
+		auto pages = OpenBackupPages(context, *headers);
+		const PageStore &store = *pages->store;
+		size_t pages_seen = 0, same = 0;
+		for (uint32_t page = 16; page < 400; page++) {
+			Page copy;
+			if (store.Fetch(1, page, copy) != PageState::Present || copy.header.type != 1) {
+				continue;
+			}
+			pages_seen++;
+			const RecoveredPage model = RecoveredPage::FromCopy(copy);
+			std::vector<uint8_t> rendered;
+			bool equal = model.Render(rendered) && model.slots.size() == copy.header.slot_count;
+			// Each slot's record the same bytes (records repacked: the offsets may differ, not the records).
+			for (uint16_t s = 0; equal && s < copy.header.slot_count; s++) {
+				auto offset = [](const std::vector<uint8_t> &b, uint16_t slot) {
+					return static_cast<uint16_t>(b[PAGE_SIZE - 2 - 2 * slot] | (b[PAGE_SIZE - 1 - 2 * slot] << 8));
+				};
+				const uint16_t a = offset(copy.bytes, s), b = offset(rendered, s);
+				const std::string &rec = model.slots[s];
+				equal = rec.empty()
+							? (a < 96 && b == 0)
+							: (b >= 96 && std::memcmp(rendered.data() + b, copy.bytes.data() + a, rec.size()) == 0);
+			}
+			same += equal ? 1 : 0;
+		}
+		Check(pages_seen > 10 && same == pages_seen,
+			  std::to_string(same) + " of " + std::to_string(pages_seen) + " data pages: their records rendered back");
+	}
+
+	RecordChecks();
+	RecoveryChecks();
+	MapBoundChecks();
+	KeyChecks();
+	FixtureChecks(context);
+
+	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all checks passed")) << std::endl;
+	return failures ? 1 : 0;
+}

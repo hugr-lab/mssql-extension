@@ -33,7 +33,8 @@ on:
     # was the only one filtering PRs by BASE BRANCH. The others that run on a
     # PR either scope by `paths:` (cflite-pr, concurrency-tests, docs-build,
     # kerberos, named-instance) or take every PR (lint-extra, security-scan,
-    # and pr-injection-scan via `pull_request_target`). Not a partition of all
+    # and pr-injection-scan -- via `pull_request` since 2026-12-08, when GitHub
+    # restricted `pull_request_target` on public repositories). Not a partition of all
     # 13 workflows: codeql, fuzz-row-stager, pages and release have no PR
     # trigger at all.
     #
@@ -892,6 +893,16 @@ jobs:
       - name: Backup SQL tests under strict_layout (make test-backup-strict-layout)
         run: make test-backup-strict-layout
 
+      # Spec 097 task 4 part 2: every backup SQL test again through the scan's read-ahead (DuckDB's ScanReadAhead),
+      # which runs for a remote file only -- the lane counts a local one too. Counted as the lane above.
+      - name: Backup SQL tests through the read-ahead (make test-backup-read-ahead)
+        run: make test-backup-read-ahead
+
+      # Spec 090 D11 step 1.5b: every backup SQL test again with each table's recovery by page, the path only a table
+      # past an eighth of memory_limit takes otherwise. Counted as the lanes above.
+      - name: Backup SQL tests with recovery by page (make test-backup-by-page)
+        run: make test-backup-by-page
+
       - name: Upload Extension Artifact
         uses: actions/upload-artifact@v7
         with:
@@ -1196,7 +1207,7 @@ jobs:
           MSSQL_TEST_DB: master
           MSSQL_TEST_SQLSERVER_2025: "1"
           MSSQL_TEST_SUITE_DIR: test/sql/types_2025
-          MSSQL_MIN_TEST_CASES: "2"
+          MSSQL_MIN_TEST_CASES: "5"
         run: |
           export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           scripts/ci/integration_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension ./unittest/unittest

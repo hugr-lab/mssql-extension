@@ -468,6 +468,17 @@ tresor (tresor spec 048 / tresor-server).
   unwraps every new encrypted file's key to read its header, through the service for a computed secret; a refusal
   of the service's (DENIED, UNAVAILABLE) fails `mssql_backup_info` rather than falling back to the clear header
   (D10's fallback covers a missing secret only).
+- **An interrupt during the service's wait** (follow-up of #692, tresor #105): tresor answers UNAVAILABLE when the
+  user's interrupt ends a wait inside it (a pending login, an acl session's grant), and DENIED for a login that is
+  over (at the material fetch and the mint alike) -- on tresor's main; its 0.2.0 still answers FAILED for an
+  interrupted login wait or a login over at the material fetch, and DENIED for an interrupted grant wait. mssql
+  throws DuckDB's InterruptException when the context is interrupted after a failed compute, whatever the kind, and
+  after a lookup -- the storage's listing (`FindCandidates`, where an interrupted wait lists nothing), the chosen
+  secret's fetch (`UnwrapChosen`, where it returns none), and `RequireBackupKeySecret`'s second lookup for a kept
+  key's origin (review of #735: an interrupted one was taken for "the path no longer selects" it, and for files
+  opened by path `KeysStillHeld` dropped the good opened backup) -- so Ctrl-C reads as the interrupt, not as a
+  missing key, a vanished secret, a moved key or an outage, under both. The service's answers are documented at
+  https://hugr-lab.com/docs/tresor/next/reference#for-an-extension (the root URL once tresor's next release is out).
 - **D14 -- the type's own class.**
   - `BackupKeySecret`, with its deserializer, so a storage that builds served secrets through it hands mssql an
     object of its own image.

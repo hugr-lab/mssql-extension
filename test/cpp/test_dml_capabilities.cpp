@@ -74,6 +74,16 @@ int main() {
 	CHECK(!dw.keyless_dml && !dw.stage_bulk, "…and takes none of the new forms");
 	CHECK(!DmlCapabilities::Resolve(DmlPlatform::Fabric, 6, 12).IsSynapse(), "the host test's Fabric stands");
 
+	// Spec 094 P0: the _UTF8 collations a join's string range is sent through.
+	CHECK(s19.utf8_collations && s22.utf8_collations, "SQL Server 2019 and later have the _UTF8 collations");
+	CHECK(!DmlCapabilities::Resolve(DmlPlatform::SqlServer, 3, 14).utf8_collations, "SQL Server 2017 has none");
+	CHECK(DmlCapabilities::Resolve(DmlPlatform::SqlServer, 5, 12).utf8_collations &&
+			  DmlCapabilities::Resolve(DmlPlatform::SqlServer, 8, 12).utf8_collations,
+		  "Azure SQL DB and Managed Instance have them");
+	CHECK(fabric.utf8_collations, "Fabric has them (its default collation is one)");
+	CHECK(!unknown.utf8_collations, "unread properties send no string range");
+	CHECK(!syn.utf8_collations && !dw.utf8_collations, "Synapse sends no string range");
+
 	if (g_failures) {
 		std::cerr << g_failures << " failure(s)" << std::endl;
 		return 1;

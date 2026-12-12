@@ -432,6 +432,24 @@ static constexpr size_t MAX_SYSTEM_TABLE_COLUMNS = 1024;
 //! MAX_SYSTEM_TABLE_COLUMNS columns is a FormatError (a damaged description).
 void ForEachRowsetRow(const PageStore &store, const SysAllocUnit &unit, const RowsetLayout &layout,
 					  const std::function<void(const SystemRow &)> &row);
+//! Spec 097 task 5: the system tables `units` (an open about to read them one after another) warmed in two rounds:
+//! their IAM chains with the extents of each unit's first and root pages, then the first WARM_EXTENTS other extents of
+//! each, read side by side (RunSideBySide) and dropped -- what stays is the file layer's cache, where the reads that
+//! follow find them (over a remote file two rounds of fetches where each table took its own, measured 0.22 s each at
+//! 100 ms). Only where that pays (WarmUpsPay: side by side, and a cache keeping the reads); else nothing is read. A
+//! null unit is skipped. Nothing fails here but an interrupt the sweep raises (below): every range read here the reads
+//! that follow read again (a wrong id's aside, which none needs), and an error is theirs to raise.
+//! Spec 097 task 6: between the rounds, the extents the chains list asked of the index (SweepWhenWanted): where they
+//! and what was read cover half a searched pass's cache blocks -- a catalog that grew with its data, spread over the
+//! file --, the pass is swept first; the second round runs all the same (the review of #736), for the extents in a
+//! pass no sweep read. `max_extents`: of each unit, the extents warmed (WARM_EXTENTS: ForEachDataPage's window; a
+//! table read along its leaf chain wants them all).
+static constexpr size_t WARM_EXTENTS = 32;
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units,
+			   size_t max_extents = WARM_EXTENTS);
+//! WarmUnits of the system base tables `names`: a name the database has no table of skipped, and one the bootstrap
+//! warmed already by its object id (once an opened backup; the model that calls this is built every statement).
+void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names);
 //! The pages the IAM chain of `unit` lists, in chain order (its single pages, then every page of its
 //! extents): each may hold none of the unit's rows (not live, an IAM page, an upper index level).
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit);

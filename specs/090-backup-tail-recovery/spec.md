@@ -1,6 +1,6 @@
 # Spec 090: redo and undo of a backup's own log tail
 
-Status: **draft**, 2026-11-05. Not started. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
+Status: **PR 1 (restore mode for a full) merged** as #724, 2026-12-04; **PR 2 (DDL in the tail) in review**, 2026-12-05 (§ PR plan below); draft of 2026-11-05. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
 mode, `base`, the changed set). Series overview: `../README.md`. Markers and source abbreviations as
 in 085; the owner's decisions as DQ-nn ([decisions.md](../085-backup-reader-core/decisions.md)).
 
@@ -53,9 +53,16 @@ log backups (R§8 phase 4 stays out).
   on TEXT_MIX / TEXT_TREE pages, changed by the same operations; whole-value updates, `.WRITE` and
   appends all redid exactly. Only data and LOB contexts of the user tables' base rowsets are redone;
   NC-index and interior pages, MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, IAM / GAM / DCM records and the
-  delta records are ignored.
+  delta records are ignored. *Amended by PR 2 (D10)*: pass 1 redoes the catalog's base tables the same way, the
+  IAM pages' bits (SET_BITS in LCX_IAM) and sysallocunits' ROOT_CHANGE (a hobt's root, first page or first IAM
+  page, which no MODIFY_ROW sets: 4 of ddl_window's 262 allocation units were short of them against RESTORE's
+  `sys.system_internals_allocation_units`; its layout, the same on 2019, 2022 and 2025: @48 u32 the field, @64
+  u32 + @68 u16 the row's auid, @72 the new page pointer, @80 the old, @88 u32 the field's offset in the record).
 
-- **D3 — recovery is on by default.** `mssql_backup_scan(…, recovery := true)` returns what RESTORE
+- **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
+  refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
+  under `fuzzy`, as a guarded table does, so that no backup readable today stops being read by default: review of
+  #724). `mssql_backup_scan(…, recovery := true)` returns what RESTORE
   returns; `recovery := false` returns 085's page state with its fuzzy status. A table recovery cannot
   cover (D7, the guards) falls back to 085's page state under the `fuzzy` policy: rows and a warning
   under `'warn'`, refused under `'error'`. The importer passes `'error'`, so that such a table comes back
@@ -115,6 +122,418 @@ log backups (R§8 phase 4 stays out).
   the `OpenedBackup` (§ Surface) counts in that cache entry's estimated memory and is evicted with it;
   an evicted state costs a second recovery, never a wrong answer.
 
+- **D10 — DDL in the tail is recovered, in the committed schema (owner, 2026-12-03).** A table whose schema
+  changed while the backup ran is recovered too: in the schema it has at `LastLSN` when the DDL transaction
+  committed, in its old one when it rolled back or stayed open. Recovery first decides which DDL committed in the
+  tail and so which catalog form each table takes, then recovers its rows in that form. The schema changes it finds
+  are visible in a table function of their own (what changed in each table's schema: a `recovery :=` form of
+  `mssql_backup_schema_changes`, the copy's catalog against the recovered one, or a sibling), so that the importer
+  applies them before it loads the rows. The owner's words: "нужно восстанавливать таблицы схема которых была
+  изменена … в итоговой схеме если транзакция изменения схемы была закомичена", and "изменения должны появится в
+  отдельном представлении (табличной функции) что бы понять как изменилась схема таблицы и применить ее перед
+  загрузкой данных в ducklake". Until it is built, D7's guard stands (PR 1): such a table is `unrecoverable`.
+  *What the schema changes compare* (owner, 2026-12-03, review of #724): one backup's `schema_changes(…, recovery :=
+  true)` is its copy's catalog against the recovered one -- what its tail's committed DDL changed, a view of that tail,
+  not a state the importer holds (the copy's catalog is no state of the database: its pages were copied at different
+  LSNs). The importer compares states: two backups' recovered catalogs (the previous one the lake was loaded from
+  against this one), the two-state form, each state recovered; acceptance: PR 2's `ddl_window` listing against the
+  server's catalog before and after.
+
+- **D11 — navigate the log, never copy the backup (owner, 2026-12-06; revises D8's stored page states and D9).**
+  Recovery keeps in memory what tells it where to read, not what the backup already holds: no copy of a page, no
+  recovered page kept for a table nobody reads, no index of a table's rows. Built lazily, buffer-managed, spilling
+  to `temp_directory` (085 D17).
+  - *Positions* (fresh review of the log reader, 2026-12-06, measured): each MQTL stream of a file holds one VLF, its
+    blocks contiguous -- block id k at (k - the stream's first id) x 512 (13 streams, 332 blocks, no exception) --,
+    so a record's position is its LSN (VLF, block, slot) through a run table, one row per stream: VLF, first block
+    id, family, data-set offset, length. A block is self-contained (parity is its own sectors', records never cross
+    blocks); a re-read checks its header's VLF, id and size against the run. The checks that need a block's
+    neighbours -- each block following the one before, a zero header ending a stream, the record LastLSN follows --
+    are the first pass's alone. Today the tail is read three times for one recovered backup (D11's status, pass 1,
+    pass 2): the first pass builds the log map, the fuzzy summary and the transaction table at once.
+  - *The log map*, built by one sequential pass over the tail at the first recovered use of an opened backup (no
+    record bytes kept): the transaction table (each transaction's begin and end, its outcome -- committed, rolled
+    back, open at LastLSN --, whether it is a page split, and an open one's undo-next after its last compensation
+    record: ARIES's rule); for each allocation unit the tail's log blocks holding its records (ranges of block
+    positions in the tail stream) and their count; and the allocation state pass 1 recovers whole, as PR 2 does --
+    the catalog's base tables, the IAM bits, the PFS bytes, each page's last FORMAT_PAGE (owner, LSN, rowless). The
+    catalog is small and every table's description needs it.
+  - *A table's plan*, made when a statement first binds the table under recovery: its units' blocks read, in order,
+    their records alone applied over the pages they touch (copies as base) -- redo, then the undo of the open
+    transactions' records of these units, the rows a split moved found among the same records --, the guards judged
+    (recovered, or unrecoverable with why, before any row is returned). What is kept is navigation: per page, the
+    positions of the records that change it (block, offset) and the undo actions resolved onto it (which record's
+    image, which slot). The page states of the pass are transient: spilled while it runs (D9's arena, scoped to one
+    table), dropped after it. A plan is kept in the opened backup's cache, evictable (a second plan costs a re-read,
+    never a wrong answer).
+  - *The scan* reads each page as copied, then its records from the plan through a cache of decoded tail blocks
+    (DuckDB's external file cache below it), applies them, and stages the rows: redo per page, as ARIES's physiological
+    redo is, and in parallel as the scan's units already are. A recovered page is never stored.
+  - *Cost*: the tail's blocks of a table are read twice -- for its plan, then by its scans (the block cache and the
+    file cache serve the second over a remote file) --, and a hot table reads most of the tail; tables never read
+    are never recovered. Memory: the log map (a few bytes per block per unit, a record per transaction), the plans
+    of the tables read (a position per record), and one table's transient pages while its plan is made.
+  - *Storage forms* (owner, 2026-12-06: compressed and encrypted backups from the start). A position is an offset
+    in the tail's decoded stream (LogTailReader's spans: the MQTL streams' data in file order), whatever the file
+    holds; a read at it goes through the family's `RandomAccess`, the layer the page reads use:
+    - a plain file: read at the offset (a remote one through DuckDB's file system and its external file cache);
+    - a compressed container (XPRESS, ZSTD) or an encrypted one (087: AES under the content key the
+      `mssql_backup_key` secret gives, then decoded): `ContainerStream` locates the container block holding the
+      offset from its marks (097: one per 256 KiB walked, a thread's last block kept, `PlaceByStride` where the
+      sums prove the blocks one size) and decrypts and decodes that block. A random read costs a container block,
+      so the log map records, per unit, the tail's ranges as data-set offsets, the container marks over the tail
+      are kept from its sequential pass (a later read seeks without a walk), a plan reads its blocks in offset
+      order, and the scan takes a page's records through a cache of decoded log blocks (buffer-managed, LRU)
+      shared by its tasks. An encrypted backup's later reads need its key as the first did: the statement's
+      secret is required again (087's `RequireBackupKeySecret`), as for its page reads;
+    - a TDE database's log: its blocks are encrypted under the DEK (087 D9) and not decrypted yet (E10) -- recovery
+      stays refused by name; a log block decrypts on its own once E10 lands, so the positions hold unchanged;
+    - a striped set: measured 2026-12-06 (2022, the load workload backed up to two files -- a full, a compressed
+      full, a log backup): the log **is** split across the families, in units that do not follow block boundaries
+      -- VLF 56's blocks 416-544 in the first file, 544-784 in the second, 784 back in the first --, with padding
+      sectors ('@' then spaces) between them and a block in both files (1144: its first 9 KiB in one, whole in the
+      other). The reader takes the first family's streams only, so such a tail is not read: its tables' status is
+      NULL with a WARNING, `fuzzy := 'error'` and `recovery := true` refuse by name -- nothing silently wrong (a
+      striped tail of three records, the committed fixtures', fits the first family). The layout is an experiment
+      of its own, against `fn_dump_dblog` over the set (which blocks the server reads from where); D11's positions
+      name the family for it. Until then a striped set's tail stays refused.
+    Acceptance adds an encrypted, compressed backup taken under the load fixture's workload (its full and its
+    differential), equal to RESTORE; a striped one with the experiment above.
+  - *Chain mode* (DQ-52) takes the same shape: a log map per log backup, a table's plan across the chain. Owner,
+    2026-12-07: a folder opened as a history keeps time travel under recovery -- every version recovered from its own
+    log: a full from its tail, a differential from its tail over the overlay (PR 3), a log backup's version from its
+    base's tail and the log backups up to it read as one log (RESTORE ... WITH NORECOVERY of each, RECOVERY at the
+    last: the transactions open at that version's LastLSN alone undone). Each version's tables recovered on demand
+    from its files' maps, nothing re-read that a version already read (the opened file per file).
+  - Measured tails (2026-12-06): fuzzy_full 25,514 records over 658 pages and 15 tables, load_full (2022) 22,308
+    over 2,097 pages and 8 tables, ddl_window 1,886 over 160 pages and 19 tables: 11-39 records a touched page.
+  - *Built so far* (PR 3, 2026-12-06): step 1.1, the runs and a record read again at its LSN (every record of tails
+    2017-2025, plain, XPRESS, ZSTD, an encrypted container); 1.2, the log map built by D11's status pass (one read of
+    the tail; fuzzy_full's map 28 KB, 2017's load_xpress 1.1 MB for 105k records); 1.3a, recovery fed through the map
+    -- both passes equal to the passes over the whole tail; 1.3c, the switch: pass 1 through the map, each table
+    recovered alone at its first bind (its pages over the catalog stage's, cached per table), the listings honest, the
+    index of a whole table replaced by the moves the tail's splits log -- equal to RESTORE on every set and pair of
+    2019, 2022 and 2025. Still materialised: a recovered table's pages, and no spill yet (1.5).
+  - *Step 1.4, tried and dropped (2026-12-06, measured).* A recovered table's pages kept as recipes (each page's copy,
+    then the LSNs of the records redone and the undo actions resolved onto it) and made again at each read of a page,
+    the records read again through a cache of decoded log blocks (32 MiB). Equal to RESTORE, but on long_tail (below:
+    a 256 MB tail, one hot clustered table of 6,124 pages changed 286 times each) the recipes held 45 MB -- the pages
+    50 MB -- and a scan read 2.86 M log blocks for 3.5 M records: 9.1 s where the rendered pages took 0.003 s (11.1 s
+    against 1.7 s with the plan), the blocks from the OS's page cache; from a remote file, millions of requests. A
+    page's records are spread across the tail, a scan reads in page order: redo per page at the read is random I/O.
+    Reverted; so is B (a plan redoing only undo's pages, the rest at the scan), which would do the same for more pages.
+  - *Step 1.5, agreed with the owner (2026-12-06/07; terabyte backups of busy databases; with 097's session):* each
+    block of a table's tail is read once, in log order, and only what a statement asks for is kept, only while it
+    reads.
+    - 1.5a -- `mssql_backup_transaction_records` as the tail's scanner, user-facing: a filter on the table, its
+      allocation units or a page pushed into the read (the log map's spans of those units read alone, joined so a block
+      they share is read once); `record BLOB`, the raw record, copied only when selected; only the columns selected
+      computed.
+    - 1.5b -- a table's recovery holds what it must, not every page the tail changed, its pages in DuckDB's
+      buffer-managed memory (`SpilledPages`: the buffer manager's blocks, evicted to `temp_directory` under
+      `memory_limit`, ZSTD-compressed by DuckDB) while a statement reads it; the entry keeps its verdict alone. The path
+      is chosen by the table's size: the pages the tail changed (the summary's, by unit) at 24 KB of state each --
+      - within an eighth of the memory limit, redo in log order on the heap: no copy of the records;
+      - past it, redo by page: the records redo needs kept in buckets by page (`PageSpill`, `RecoverySpill`: staged a
+        little on the heap, then the buffer manager's blocks), each bucket streamed back once a block at a time over its
+        pages' states, in LSN order, each page redone once over its copy and handed to the store; only the pages undo
+        may reach (the open transactions' records' pages, those their splits moved rows to) kept on the heap for it.
+        The buckets are as many as keep one bucket's pages' states within a sixteenth of the memory limit: a page's
+        record count costs nothing (review: a bucket read whole would hold a row updated ten million times). A page
+        that does not fit is named at the end, in key order, as the heap's are. The same pages and verdicts as the
+        heap's path: every recovery unit test runs both, so does `fuzz_backup_recovery` (it found four divergences, all
+        fixed: a unit's redo stops where it was given up in the log, its cause is the earliest in the log, a record of
+        one unit on another unit's page -- or one of no unit -- gives its unit up rather than writing its row there,
+        checked before a state is made from the copy, in both paths; and a copy of no bytes); the second review's, both
+        paths: every unit that changed a page with no base is judged, not the first alone (the heap's path let a second
+        unit escape too). The CI lane `make test-backup-by-page` (`MSSQL_TEST_BACKUP_BY_PAGE=1`) runs the backup SQL
+        tests through it. Not the same, by design: a unit given up in a later bucket at an earlier LSN had its records
+        past that point redone in the earlier buckets -- its pages are taken back, as the heap's are not kept, but its
+        `redone` count is larger (a table read as copied either way). Under a memory limit too small for a block per
+        bucket (some 64 MB of last blocks at 128 MB and 175,000 changed pages) each bucket's last block is read back
+        from `temp_directory` at every append to it: slow, not wrong.
+      Measured on long_tail (2022): a 2 GB tail, its hot table (2.06 M rows, 13.5 M records, 65,667 changed pages) at
+      a 2 GB memory limit recovered by page in 15.8 s (13 buckets, 1.3 GB of them evicted to `temp_directory`) where
+      1.5b's LRU took 37.6 s; 13.5 s at 8 GB. Its peak footprint, 3.4 GB at the 2 GB limit, is the open's: the fuzzy
+      summary's build reaches 2.1 GB before recovery starts (as at 1.5b), its freed memory still the process's while
+      the buckets fill DuckDB's pool to the limit. A 256 MB tail read over S3 at 20 ms: the hot table's scans 1.0 s at
+      4 GB (the heap's path), 5.7-9 s at 600 MB (by page: the buckets evict DuckDB's file cache, the backup read again).
+    - Tried and dropped, measured:
+      - an LRU of page states parked past a budget (1.5b's first form): a hot table's records touch its pages at
+        random, so past the budget every record parked one page and took another back -- under memory pressure from the
+        disk: 82 s where 1.2 s;
+      - a cache of the whole tail (`cached_log`, the owner's idea of 2026-12-07, 1.5c): it held 1.5 times the tail;
+        with memory to spare DuckDB's external file cache already serves a second read, so it gained nothing (1.03 s
+        both ways over S3); under memory pressure its evictions made the recovery 82 s against 1.2 s.
+    - The fuzzy summary within the limit (owner 2026-12-08, after the owner's question of a probabilistic structure):
+      it held a change per page and transaction -- 698 MB of the 2 GB tail, 2.1 GB to build past a 2 GB limit,
+      about 14 M pairs, as many as its row records, so no folding helps. A Bloom filter cannot say D11's status (it
+      compares LSNs, and a false positive would read a consistent table stale, refused under fuzzy := 'error'), but
+      no pair is needed: every rule is one on a record (a finished transaction shows on a page when a record of it
+      there is newer than the copy, an open one when one is no newer, a rolled-back one with records on both sides).
+      So the summary keeps the transactions, the pages laid out, each unit's IAM pages and an estimate of its pages
+      (HyperLogLog, the recovery's choice of path); a table's status reads its units' records again through the log
+      map (`ShowingOf`), holding its pages' copy states, in passes past a sixteenth of the memory limit; an IAM page's
+      changes made whole (extents freed and set again), a rolled-back transaction's pairs by page. Equal to the pairs'
+      rules (kept as `test/cpp/backup/fuzzy_reference.hpp`) over every committed sample, the 2019-2025 sets under
+      load and long_tail, and in `fuzz_backup_log`. `mssql_backup_transactions`' `tables.pages` dropped (owner: the
+      record listing gives each record's page). Measured on the 2 GB tail at a 2 GB limit: a listing's status 3.8 s
+      and 155 MB peak (12 s, 2.29 GB before), the hot table recovered 5.8 s and 2.39 GB (15.0 s, 3.68 GB), the
+      transactions' tables 3.2 s and 155 MB (10.3 s, 2.29 GB); over S3 at 20 ms faster too (a listing's status 2.7 s
+      against 4.3 s at 600 MB).
+    - Review of #748 (after its merge): the passes' page estimate is bounded by the unit's row changes, counted
+      (`FuzzySummary::Unit::row_changes`; the sketch's hash can be inverted -- crafted page ids estimated 1e14 pages,
+      about 4e8 passes at the 16 MB floor); a listing works out a chunk's tables' units in one `ShowingOf`
+      (`FuzzinessMemo::Prefetch`: one table's at a time read a block holding twenty tables' records twenty times); the
+      status's second read failing -- a remote file changed or cut short since the tail's -- is the tail's failure,
+      WARNING and NULL in a listing, refused or said in a scan, not an error with no function's name; an allocation
+      alone names no unit (`set_iam_pages`: its records were read for a status that learns nothing); the summary's
+      bytes kept as they grow. `after_checkpoint` (`mssql_backup_info`'s counts): extents set after CheckpointLSN by a
+      transaction that changed any row count as its change after it, where the pairs asked for a row change on the
+      same page -- wider, so the database level never says consistent where they said otherwise (no workload measured
+      sets extents after the checkpoint and writes no row after it); `fuzz_backup_log` holds it to the pairs' rule (a
+      superset) and the row operations equal, and cuts at a LastLSN among the records.
+    - Still: 097's in-order read-ahead on a table's spans; the table's records' copy by page is as large as its share of the tail (under memory pressure it
+      evicts DuckDB's file cache: 96 S3 requests where 1, at 600 MB, when the hot table was redone by page).
+
+## PR plan
+
+- **PR 1 -- restore mode for a full** (tasks 1-5 for a full, less D9's spill; 8, 9 in part, 10 in part, 11, 12):
+  - `backup_recovery` (DuckDB-free): `RecoveredPage` (D8's model: the 96-byte header and the slots' records,
+    `StoredRecordLength`, `Render`); `RecoverTail` -- redo of the seven row operations on the user tables' base
+    rowsets (heap, clustered, LOB), FORMAT_PAGE laid out empty or from its logged image (whole, or the page's head
+    and its slot array: the last page of a bulk load, measured), every PFS record's after image (one byte or a run
+    of eight: an extent; taken whatever the PFS page's copy holds, since a page's liveness reads its GAM page too,
+    which may be copied before the extent was taken: fixture `load_full`, 106 rows), then undo of the transactions
+    open at `LastLSN` newest first (heap / LOB physically, clustered by key through a per-unit key index, their PFS
+    bytes); `PlanRecovery` (units, D7's guards, and the catalog rows a DDL changes: sysallocunits, sysrowsets,
+    sysrscols, sysschobjs, syscolpars, sysidxstats / sysiscols at index id <= 1, counters and the modify date
+    aside -- a row the tail changes names its table by its key, a compensation by its transaction's changes, and
+    makes it `unrecoverable`, D10's floor). A compensation record (header flag 0x0001 @14, measured: every record of a
+    rollback's undo, a savepoint's too) is redone and never undone; undo passes over the records of its transaction
+    after its undo-next LSN (@4). A tail not read whole is refused, as D11's summary refuses it. A page with no copy of
+    its own (a zero or pad copy, one that does not verify) is a page with no base. The guards apply "with tail
+    records": a guarded table is read as copied, D11's status deciding.
+  - *Review of #724* (oluies, roborev): a unit is `unrecoverable`, never silently short, when the tail holds an
+    operation of unknown effect on its rows (one beside the seven and D2's ignored list -- MODIFY_HEADER, SET_BITS,
+    SET_FREE_SPACE, COUNT_DELTA, ROOT_CHANGE, INSYSXACT, HOBT_DELTA, measured on 2019-2025 over every fixture -- or
+    a row operation in a context beside its rows', its index's interior and nonclustered leaf pages, its IAM page,
+    the allocation pages, a bulk load's pages and its schema version), a page split under way at `LastLSN` (its
+    DELETE_SPLIT is not undone), a change by a transaction with no BEGIN in the tail and no end, a FORMAT_PAGE image
+    of a form not known, a record grown past a page, a copied record that does not read, or a PFS record off a PFS
+    page or past its interval. Undo reserves as it grows (bounded by the records' images) and asks for an interrupt.
+    A transaction named SplitPage passes the DDL guard only for a split's moves. The tests drive `Run` whole through
+    `RecoverRecords` (built records and pages: the LSN rule, undo, the compensation records' skip, undo by key,
+    EXPUNGE, MODIFY_COLUMNS, the PFS bytes, the guards); `fuzz_backup_recovery` runs tails through it and holds the
+    redo-then-undo property for a heap's records.
+  - *Undo coverage by key shape*: a clustered row is found by its key when every key column is of a fixed length and
+    there is no uniquifier and no column is nullable (a NULL's bytes are a value's too: review of #724), and a row
+    re-inserted where its ghost is gone is placed in key order for tinyint /
+    smallint / int / bigint / binary keys. Any other shape -- a uniquifier (a non-unique clustered index), a
+    variable-length key (varchar, nvarchar), another fixed type (datetime, uniqueidentifier, char, decimal) for the
+    re-insert -- makes the unit `unrecoverable` when an open transaction changed its rows; the rest of the table's
+    tail is redone as any other. PR 4 owns those shapes. *Amended by PR 4a*
+    ([E27](../085-backup-reader-core/research/experiments/E27-clustered-keys.md)): every key form is read, by
+    `RecoveryKeyOf` from a record and by `RecoveryIndexKey` from element 2 -- a NULL flag per column and its value, a
+    variable column's length, the uniquifier's four bytes (0 when a record leaves it out) -- and a re-insert is
+    placed in the index's order of every type but a string's or `sql_variant`'s (`CompareRecoveryKeys`: E27's orders,
+    NULL first, a descending column, `sysrscols` status 0x8, reversed), which alone stays `unrecoverable` -- as does an
+    open delete of a string key whose re-insert took its ghost's slot in another case or with trailing spaces (undo
+    finds no ghost of the deleted row's bytes). The fixture `undo_keys` -- 22 tables of every key form, a transaction
+    open on all of them across a full, a split under way, a row deleted and inserted again with its key -- is
+    recovered equal to its base backup in every backup lane and to its RESTORE on 2022 and 2025 (`compare_rows.sh`
+    RECOVERY, run by default, so the oracle lane is to take it on every version; committed as 2025's, made by
+    test/data/backup/generate.sh); ten of its tables were read as copied before. The case variant is a unit test's,
+    not the fixture's: its outcome would hang on the ghost-slot mark, unmeasured on 2017 (review of #773).
+  - *Third review of #724*: undo by key finds and re-inserts a row only on a page of its own unit (a page the tail
+    laid out for another unit, or for no rows, holds none of its rows; another unit's copy is not taken into the
+    state); a compensation re-inserting a row over its own ghost on a clustered unit with no key of fixed offset (a
+    uniquifier, a variable-length column) replaces the ghost when the row is the ghost's but its type -- inserted
+    beside it, every later record of the page landed a slot off; a catalog row the tail inserts whose key names no unit of the
+    plan names its table by its owner (sysrowsets' idmajor, sysallocunits' ownerid, at the reader's literal offsets) --
+    measured on 2025: a partition function's `SPLIT RANGE` inserts a sysrowsets row for the new partition's rowset (its
+    idmajor the table's id), a sysallocunits row for its unit, two sysrscols rows, and changes no row of an existing id
+    but sysschobjs' modify date (ignored), so the table was read short of its new partition before.
+  - *A table created in the tail* (review of #724): PR 1 reads the copy's catalog, so a table created and committed
+    in the tail after the catalog's pages were copied is absent under `recovery`, silently -- RESTORE has it. Said in
+    backups.md; PR 2 recovers the catalog (the table is then there), and a signal for the database
+    (`recovered_consistent`, PR 3) and a CREATE / DROP in a held fixture (PR 2's `ddl_window`) come with them.
+  - *Not in PR 1, by name*: D3's default (off until spec 090 is done); the status columns of task 8
+    (`mssql_backup_tables.fuzzy_status` = recovered / unrecoverable: PR 2; `raw_status`,
+    `mssql_backup_info.recovered_consistent`: PR 3); acceptance 4 (a differential) and 7 (D9's spill): PR 3; TDE:
+    refused (087's E10 first); the guards of ADR, RCSI and snapshot isolation (version tags): PR 4, with a fixture
+    taken under each -- until then a database with them on is read as any other, its version tags unmeasured (said in
+    the user docs); 2017: the oracle lane's leg (its image does not start under emulation).
+  - The overlay: `RecoveredPages` (rendered pages, PFS overrides) read first by a second `PageStore`; a unit's pages
+    its IAM chain as copied plus the pages the tail laid out for it, less those it freed or gave to another unit.
+  - `OpenedBackup::Recovered`: built once per opened backup, reserved (`ReservedBytes`, counted against
+    `memory_limit`, refused by name past it) and handed to the opened-file cache's estimate; its error kept.
+  - Surface: `mssql_backup_scan(…, recovery := true)` and the ATTACH option `recovery`, **off by default** (owner,
+    2026-12-03: D3's default is taken once spec 090 is done, "включить можно будет после того как доделаем 90"). An unrecoverable
+    table follows `fuzzy :=` (D7). A differential is refused, TDE refused.
+  - Tests: `compare_rows.sh RECOVERY` / `compare_rows.py --recovery` (every recovered table equal to RESTORE,
+    `_mssql_rid` = `%%physloc%%` for a heap), `test_backup_recovery`, `mssql_backup_recovery.test`,
+    `fuzz_backup_recovery`. Measured equal to RESTORE on 2019, 2022 and 2025 locally (`fuzzy_full`, `fuzzy_xpress`:
+    594k rows, 9 tables; `load_full`, `load_xpress`, `tail_window_full`: 11 tables recovered, the 6 with DDL in the
+    tail unrecoverable, pinned by `RECOVERY_UNRECOVERABLE`; `open_tail_full`), and in the oracle lane on 2017-2025.
+- **PR 2 -- DDL in the tail (D10)**, designed 2026-12-03 from tail_window's records (2025):
+  - *What a DDL writes* (measured): a `TRUNCATE` of a small table, a MODIFY_ROW of its sysallocunits row
+    (pgfirst / pgroot / pgfirstiam zeroed, offset 27, 35 bytes) and of sysrowsets' rcrows, its extents freed (PFS,
+    GAM, IAM SET_BITS); an `ALTER INDEX … REBUILD`, a new allocation unit -- its IAM page laid out (FORMAT_PAGE in
+    LCX_IAM, empty; SET_BITS by an AllocFirstPage system transaction; LOP_CREATE_ALLOCCHAIN), its leaf pages logged as
+    images (FORMAT_PAGE in LCX_HEAP, head and slot array), its sysallocunits / sysrowsets / sysrscols / sysidxstats /
+    sysiscols rows inserted and the old ones ghosted, the new unit's page pointers set by MODIFY_ROWs of its
+    sysallocunits row, the old unit's extents freed; an `ALTER COLUMN` int -> bigint, every row rewritten in place
+    by a MODIFY_ROW (the record grows) beside its sysrscols rows replaced and its syscolpars row changed.
+  - *Two passes over the tail.* Pass 1 recovers the catalog: every system base table with a fixed clustered key
+    (sysallocunits, sysrowsets, sysrscols, sysschobjs, syscolpars, sysidxstats, sysiscols, sysobjvalues, sysclsobjs,
+    sysscalartypes, ...) as a recovery unit -- redo, then undo of the open transactions, as PR 1 does a user table's
+    -- with the PFS bytes and every FORMAT_PAGE's unit. The final catalog -- BootstrapTables and the CatalogModel --
+    is built through a page store over pass 1's pages. Pass 2 recovers the rows: PlanRecovery on the final model,
+    redo and undo as PR 1. The DDL guard stays for a catalog unit pass 1 could not recover (an S table keyed by a
+    variable-length column, a record that does not parse): the tables it names are unrecoverable, as in PR 1.
+  - *A unit's pages.* Pass 1 redoes the IAM pages' bits (SET_BITS in LCX_IAM, over D2: @48 the first bit counted
+    from the record's start, @50 the count, @52 the value, slot 1 the bitmap; over the page's copy whatever its
+    allocation -- an open TRUNCATE frees the IAM page whose bits its undo gives back -- and undone for a transaction
+    open at LastLSN). A unit's pages are its IAM chain over the recovered pages, read up to the first IAM page the
+    tail laid out, with the pages the tail laid out for it, less those it freed or gave to another unit. An IAM page's
+    FORMAT_PAGE carries no image (measured: the server lays it out from nothing), so an IAM page laid out after its
+    copy has as copy an earlier use's page: never redone over, pending (`RecoveredPages::laid_out`). A unit made in
+    the tail (a REBUILD, a table created) has all its pages laid out there; a TRUNCATE's first IAM is zeroed in the
+    recovered sysallocunits row. A page the tail laid out that recovery holds no state of (an index's interior page,
+    a catalog table's split) is pending too, passed over by the scan and the catalog's readers.
+  - *Surfaces.* With `recovery := true` the scan binds against the final model (the stage read at bind, once per
+    opened backup: a DESCRIBE pays the tail's read), the listings (`mssql_backup_tables` / `_columns` / `_views` /
+    `_schemas`) take `recovery :=`, and `ATTACH … (recovery true)` builds its entries from it: a table created in
+    the tail is there, one dropped is not, a renamed one has its new name, an altered one its new columns.
+    `mssql_backup_schema_changes(path, recovery := true)` lists what the tail's committed DDL changed: the copy's
+    model against the final one, through CompareCatalogs (its events: created, dropped, renamed, columns added /
+    dropped / changed, truncated, reloaded).
+  - *Acceptance.* tail_window's 17 tables equal RESTORE on 2019, 2022 and 2025; a new fixture, ddl_window, taken as
+    tail_window is (the backup held in a FIFO): CREATE / DROP / sp_rename of tables and columns, ADD COLUMN NULL and
+    NOT NULL DEFAULT, DROP COLUMN, ALTER COLUMN, a clustered index created and dropped, a large table's TRUNCATE (a
+    deferred drop), a partition switched in and out, each committed, rolled back and left open: every table equal
+    to RESTORE, and the schema change listing equal to the server's catalog before and after. *Measured*:
+    ddl_window's tables equal RESTORE on 2019, 2022 and 2025 (25 compared, 4507 rows, `_mssql_rid` included; with
+    a partition SPLIT and a clustered root split in the tail since the review of #724), but `page_altered` --
+    PAGE-compressed, so read as copied, a column added in the tail -- named unrecoverable (pinned); its recovered
+    sysallocunits' page pointers equal RESTORE's `sys.system_internals_allocation_units` (264, 250, 223 units);
+    its listing the tail's 17 committed events (a rowstore's heap made clustered and back is no event, as between
+    two backups). The
+    open transaction is begun after the hold's DDL: an open CREATE / DROP / sp_rename holds metadata locks of the
+    whole database that a later DROP TABLE waits for (1222 on 2025), so the fixture cannot hold both across the
+    backup at once. Committed under test/data/backup/ddl_window without its deferred drop (`DDL_WINDOW_DEFERRED=0`,
+    7 MB; review of #738: the DDL cases tested with no server, mssql_backup_ddl_window.test), the lane's with it
+    (a table past 128 extents: 20 MB).
+  - *Review of #738 (oluies, 2026-12-05)*: an ATTACH with `recovery` whose tail recovery refuses (a differential, a
+    TDE log, a tail not read whole) attaches with the copy's catalog, what reads it under recovery refused by name;
+    under recovery sysallocunits' leaf chain (its links not redone) ends at a leaf that is not its own and its rows
+    are read by the IAM; an IAM page's copy parsed and its type checked before it is kept, a SET_BITS on another page
+    or slot failing its unit; an IAM chain cut at a pending page only where the tail laid it out. An IAM page's
+    single-page slots and its link to the next are not redone -- not measured (2017-2025's tails change IAM pages by
+    SET_BITS and FORMAT_PAGE only; one data file, mixed page allocation off): a unit's pages there come from the pages
+    the tail laid out and the PFS bytes, a stale chain refused where it does not read. ddl_window committed (7 MB,
+    without its deferred drop).
+  - *The owner's choices (2026-12-03)*: the schema changes through `mssql_backup_schema_changes(…, recovery :=
+    true)`, not a function of their own; the tail read at bind under `recovery := true` (DESCRIBE pays it once per
+    opened backup), so the columns are the final schema's; the catalog functions over an attached name (the
+    listings, `schema_changes`, the `bk.*()` macros) take the ATTACH's `recovery` unless the call's `recovery :=`
+    says, as the scan does (`AttachedRecovery`).
+  - *Review of the rebased branch* (2026-12-05): sysallocunits' ROOT_CHANGE redone and undone (D2 amended); a
+    catalog table pass 1 could not recover (a unit failed, or a guarded one whose rows the tail changed) read as
+    copied where the DDL guard covers it, else refused with all its units; any other pending page a catalog read
+    meets that is not `rowless` fails the recovery with why (never a catalog short of rows); undo by key on a unit's
+    data / text pages only; a table recovery does not cover is unrecoverable when the tail changed its description,
+    found in the copy by object id when renamed, and described as copied by an attached backup's entry; pass 1's
+    maps given back once merged; built-tail tests and `fuzz_backup_recovery` bit 6 for pass 1.
+  - *Estimate*: pass 1 and the model over it 3 d; page lists 1 d; surfaces (bind, listings, ATTACH) 3 d; schema
+    changes 1-2 d; ddl_window and the oracle 3 d; tests, docs, reviews 2 d -- about 13-14 d (2.5-3 weeks).
+- **PR 3 -- a full with its differential** (task 5's second half), and D11: the log map, a table's plan, the scan's
+  redo per page, spilling (acceptance 8) -- in place of the whole tail's recovered pages kept (PR 1-2) and of
+  undo's index of a whole table's rows (owner, 2026-12-06).
+  - *A full with its differential* (step 1, 2026-12-05): the refusal lifted; `OpenedBackup::Recovered` of a
+    differential runs both passes with the differential's tail over its overlay (085 D12), its catalog read through
+    the overlay. The inference of § Two modes **verified** (acceptance 2): equal to RESTORE of the pair -- the full
+    `WITH NORECOVERY`, the differential `WITH RECOVERY` -- on 2019, 2022 and 2025 for `fuzzy_over` (589k rows,
+    three committing sessions), `load_over` (131-135k rows, a workload), `open_tail_over` (a transaction open at the
+    differential's LastLSN, undone) and `load_live_over`: the only pair whose full is taken under the workload, not
+    COPY_ONLY (the other fulls are taken quiet, so their tails have nothing to redo; review of step 1) -- its own tail
+    changes 341-395 rows after their copies (its tables stale or dirty read alone), and the pair equals RESTORE with
+    that redo skipped. Compared in the lane by `compare_rows.sh RECOVERY_OVERLAYS` (load_over, load_live_over and
+    open_tail_over new pairs of generate.sh). A log backup is refused (no pages).
+  - *Status columns* (owner 2026-12-05): `mssql_backup_tables.raw_status` added -- D11's status before recovery,
+    beside `fuzzy_status` after it (equal without recovery). `mssql_backup_info.recovered_consistent` is not built:
+    lake mode is out while every source file (fulls, differentials, log backups) is at hand, and the listing's
+    `unrecoverable` tables answer it.
+  - *A copy older than its page's layout in the tail* (review of step 1): a page the tail laid out after its copy was
+    taken, with no state recovered (an interior page, an extent freed and taken again), was read from that copy -- an
+    earlier use's page; under a differential the full's, which the differential does not carry. Such a copy is now
+    Pending (`RecoveredPages::laid_out_at`, the LSN of the page's last FORMAT_PAGE; `PageStore::CheckCopy`), so a
+    stale leaf is never read where an interior page is.
+- **PR 4 -- the guards' extensions**: ROW / PAGE records, a columnstore's delta stores and delete bitmaps, undo by
+  key for every key shape (a uniquifier, a variable-length key, the other fixed types' order), and the guards of
+  ADR, RCSI and snapshot isolation (version tags), each measured on a fixture of its own.
+  From #724's fourth review, fixed ahead of PR 4 in a PR of its own (2026-12-08: wrong rows on a unit read as
+  recovered, already on main): redo's same-slot match of a row re-inserted over a ghost compared a nullable key by its
+  bytes, so a NULL whose bytes are zeros matched a ghost of key 0 and replaced it where it goes in before it -- the
+  page a slot short, every later record of it a slot off. The key columns' null bits are compared beside their bytes
+  (`RecoveryUnit::key_null_bits`, from each nullable key column's `null_bit` -- since PR 4a the key's NULL flags,
+  `RecoveryKeyOf`; a record whose null bitmap does not hold
+  them fails its unit). Tests through `RecoverRecords`: a page [ghost(0), 1], an INSERT_ROWS of a NULL-key row of zero
+  key bytes at slot 0, an EXPUNGE_ROWS at slot 1 -- rows NULL and 1; a NULL key re-inserted over its own ghost
+  replacing it; an open transaction on such a unit unrecoverable (since PR 4a undone by its key). `fuzz_backup_recovery` builds such a unit
+  (options 0x80).
+  **PR 4's columnstore part, built (2026-12-10; split with ROW / PAGE and undo by key by the owner the same day):**
+  - **The plan.** A clustered columnstore is planned by its rowsets' roles (`AddUnits`, from 088's model):
+    - its columnstore rowset's units physically, as LOB: the tuple mover's and a bulk load's segments are LOB
+      records (`LOP_INSERT_ROWS` / `LOP_MODIFY_ROW` on `LCX_TEXT_MIX`, measured on 2022 under FULL) or page images
+      (E11);
+    - each delta store as a clustered rowstore of its own layout (`CatalogRowgroup::layout`), keyed by its hidden
+      NOT NULL int (rscolid 0, offset 4), so undone by key as it is;
+    - a TOMBSTONE's delta store with no key: no layout, and the scan reads none of its rows;
+    - its delete bitmap, PAGE-compressed CD records, guarded with the other PAGE rowsets until their redo lands;
+    - a rowset of no role guarded by name;
+    - a CCI its catalog does not describe -- its rowgroups not read, pass 1 having given up on syscsrowgroups
+      (2017's is compressed) -- guarded whole, read as copied as before (the review's finding: the final entry
+      would not read).
+  - **The rowgroups as RESTORE gives them.** The syscs* tables are recovered by pass 1 (uncompressed on 2019 on), so the
+    final model holds the rowgroups at LastLSN. A recovered table's segments and dictionaries are read over the stage
+    (`OpenedBackup::Columnstore` with the stage: a slot of its own beside the copy's), and its blobs through the
+    recovered store.
+  - **One coverage rule (agreed with the ROW / PAGE side).** A unit guarded for its records alone (ROW / PAGE, the
+    delete bitmap: `RecoveryPlan::guarded_by_records`) that the tail holds no record of -- none in the log map, an
+    allocation record filed under it included -- is exact as copied and keeps no table from being recovered
+    (`KeepsFromRecovery`, `RecoveredBackup::untouched`: "the guards apply with tail records"). Not a unit guarded
+    because its table cannot be described (a layout, a CCI its catalog does not describe), and none at all once pass
+    1 left a defining unit as copied (D10's floor: the final catalog may miss a DDL that only a table recovered alone
+    would see). The scan's `BindCoverage`, `RecoveredTableOf` and the listings' `RecoveryStatus` ask this one rule.
+    A table one of whose guarded units the tail changed is read as copied, so `RecoveredTableOf` recovers none of
+    its units (a CCI whose delete bitmap the tail changed). So a CCI whose delete
+    bitmap the tail did not change is recovered. So is a ROW / PAGE table whose rows the tail did not change:
+    ddl_window's `page_altered` (a column added in the tail) and `page_renamed2` now read `recovered`, in their final
+    schema, the rows as before. The review of #767 kept the other case under test: `page_rows_altered` and
+    `page_rows_renamed2`, each given a row in the tail beside the column added or the rename, are not covered. The
+    first is unrecoverable, its schema changed, and the ATTACH describes the copy's columns under its final name; the
+    second is found in the copy by its object id and read as copied. Both are pinned in `compare_rows.sh` (2025: 26
+    tables, 4607 rows, equal to RESTORE).
+  - **The fixture, `columnstore_window`** (held as ddl_window's, 2019 on). Its tail:
+    - delta-store rows inserted, deleted and updated;
+    - two REORGANIZEs, 5,000 and 60,000 rows;
+    - a bulk load compressed directly (110,000 rows);
+    - a delta store made;
+    - rows deleted from a compressed rowgroup (the bitmap);
+    - an open transaction's delta-store rows and bulk load (undone).
+
+    Equal to its RESTORE on 2022 under FULL and under SIMPLE recovery, 419,578 rows each, `cs_bitmap` pinned
+    unrecoverable (`RECOVERY_UNRECOVERABLE`). On 2025 the committed set is equal too. Under SIMPLE the segments
+    are minimally logged: no LOB record of their content (75 row operations against 115 for the same REORGANIZE),
+    yet the copy held them in this placement. A placement where the copy misses them is not produced.
+  - **2017.** Its syscsrowgroups is compressed (a guarded catalog unit), so restore mode recovers no CCI whose
+    rowgroups its tail changes until the ROW / PAGE redo. generate.sh skips the fixture there, and compare_rows.sh
+    adds it from 2019 (`RECOVERY_2019`).
+  - **Left:** the delete bitmap on top of the PAGE redo, and 2017 with it.
+- Then chain mode (DQ-52).
+
 ## Rules
 
 Log-format facts are E3§6 and 085's log-tail reader: sector parity, record header, opcodes, contexts,
@@ -130,7 +549,7 @@ MODIFY_ROW `[before, after, key, lock, …]`. Every fact **(2025)**.
 | operation | effect on the page state |
 |---|---|
 | FORMAT_PAGE (0x01) | an empty page, allocated: TEXT_MIX for context 5, TEXT_TREE for 6, data otherwise |
-| INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. Heap / LOB: set the slot |
+| INSERT_ROWS (0x02) | clustered: insert each row at slot s + i (shift). A compensation record re-inserting over **its own ghost** (same key) replaces the ghost. *Amended by PR 4a (E27)*: a row the server put into a ghost's slot is marked so (u16 @58 of the fixed part, 0x2; the same on 2019, 2022 and 2025) -- a re-insert after a delete, equal in bytes or only under the key's collation (a case or trailing-space variant), and a rollback's compensation -- and replaces the ghost whatever its key's bytes (it went in beside it: every later record of the page a slot off); the key match stays for an unmarked one. Undo of a clustered insert makes it a ghost, as the server's compensation does, marked or not (review of #773: on a version logging no mark the same-key re-insert's ghost would be lost), so the delete undone after it finds its ghost. Heap / LOB: set the slot |
 | DELETE_ROWS (0x03) | context 19: the record's type becomes 6 (ghost); clustered: remove the slot (shift); heap / LOB: free the slot |
 | MODIFY_ROW (0x04) | replace **`size` (u16 @58)** bytes at `offset` (u16 @56) with the after image — not `len(before)`: a compensation record has an empty before-image (5 rows damaged otherwise). On a LOB fragment (record type 4, context 5 / 6) rewrite its u16 length @2 (21 LOB values wrong otherwise) |
 | MODIFY_COLUMNS (0x06) | element 0 = offset pairs, element 1 = replaced lengths, after images at elements 5 + 2i; ranges applied last to first |
@@ -149,10 +568,13 @@ needed.)
 - clustered pages, **by key**: the key comes from the row image (inserts, deletes) or from element 2
   of MODIFY_ROW / MODIFY_COLUMNS (`0x16`, the key columns, u16 column count, the null bitmap); the row
   is searched on the logged page, then across the allocation unit through a per-AU key index, because a
-  split may have moved it (200 rows on F). An insert's row is deleted; a ghost is replaced by the before
+  split may have moved it (200 rows on F). An insert's row is made a ghost (since PR 4a, as the server's compensation
+  leaves it; a page that then does not fit is rendered with its ghosts as freed slots); a ghost is replaced by the before
   image (re-inserted in key order if the ghost is gone); a modify is reverted. E6 had only `int` /
   `bigint` keys: the uniquifier, variable-length and multi-column key forms of element 2 are
-  **unverified**;
+  **unverified**; *measured by E27 (PR 4a)*: element 2 is an index record of the key's columns -- the fixed ones in
+  key order (bit columns packed into one byte where the first falls), a null bitmap of the key's columns, then the
+  variable ones in key order, the uniquifier last and always four bytes;
 - a heap or LOB record on a page the file does not carry is not undone: the lake never received it, or
   holds it undone already as a pending page.
 
@@ -277,8 +699,8 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
 | ADR, RCSI, snapshot isolation | in-row version tags change record lengths; ADR reverts logically from the version store | version tags (statusA 0x40) in records the tail touches; a boot-page flag to locate | 3–4 wk |
 | DDL in the tail | catalog pages would need redo | row operations on catalog base tables beyond the counters plain DML writes (which ones it writes is measured first, task 9) | 1–2 wk |
 | TDE | the log tail is encrypted (087 D9) | 087 | after E10 |
-| columnstore delta stores and delete bitmaps | rowstore records (the bitmap is CD) | 088's rowset roles | 1 wk, after 088 (until then such a table is `unrecoverable` under D7, like any uncovered table) |
-| the tuple mover or a compression in the tail | new segments and rowgroup rows | 088 D6; whether the tail carries the segments' pages as images (088 task 9) | redo of images if so; a TOMBSTONE keeps its delta store and its rows (E11) |
+| columnstore delta stores and delete bitmaps | rowstore records (the bitmap is CD) | 088's rowset roles | delta stores built (PR 4, 2026-12-10); the delete bitmap with the PAGE redo |
+| the tuple mover or a compression in the tail | new segments and rowgroup rows | 088 D6; the segments are LOB records (FULL) or page images (E11) | built (PR 4, 2026-12-10): the LOB units redone physically, the syscs* rows by pass 1 |
 | an operation outside the seven and the ignored list, on a data or LOB context | unknown effect | opcode | — |
 | a record that cannot apply (slot out of range, modify past the record) | the state is not what the log assumes | the engine | — (E6: 0 in every run) |
 
@@ -292,9 +714,12 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
   lengths, xids; a malformed image is a named error, never applied.
 - Undo by key searches only the logged page and the AU's own pages through the key index; no unbounded
   scans.
-- Fuzz harnesses: `fuzz_backup_log_contents` (elements and op fields), `fuzz_backup_redo` (synthetic
-  page states and records, with an oracle: a synthetic transaction redone then undone returns the
-  original page), `fuzz_backup_pending_image` (the serialisation). DuckDB-free.
+- Fuzz harness (DuckDB-free): `fuzz_backup_recovery` -- one page and its records redone or undone
+  (RedoRowRecord / UndoRowRecord, the page rendered and read back), whole tails through `RecoverRecords` (redo,
+  undo, the compensation records, the PFS bytes, the guards), and the oracle: a heap's records made consistent with
+  the page, one transaction open at `LastLSN`, redone then undone, must give back the page as copied (PR 1, review of
+  #724). The log contents' own parser is `fuzz_backup_log`'s; no image is serialised (the recovered pages are kept in
+  memory, rendered), so there is no `fuzz_backup_pending_image`.
 
 ## Testing and acceptance
 

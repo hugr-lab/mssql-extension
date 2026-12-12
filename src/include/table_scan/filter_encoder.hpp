@@ -145,6 +145,17 @@ struct ExpressionEncodeContext {
 	//! read through a cast answers the same on the server: the cast is NULL exactly when the column
 	//! is (issue #514). Not inherited by child(), so it reaches no deeper expression.
 	bool null_test_operand = false;
+	//! Spec 094 P1: the column reference being encoded is an argument of VECTOR_DISTANCE / VECTOR_NORM, which
+	//! read the stored vector itself, not a comparison of the value DuckDB reads: a vector column's
+	//! comparison_differs does not apply. Not inherited by child().
+	bool vector_operand = false;
+	//! Spec 094 D0: the caller keeps the expression in the plan, so DuckDB applies it again, and takes a
+	//! superset result (ExpressionEncodeResult::superset) as such: ComplexFilterPushdown alone. Not inherited by
+	//! child(): only an AND or an OR hands it to its children, so any other parent refuses a superset.
+	bool allow_superset = false;
+	//! Spec 094 P1: VectorDistancePushdown, read by the caller (mssql_vector_pushdown, and the catalog reading a
+	//! float32 vector as its bytes); a vector distance is not pushed without it. Inherited by children.
+	bool vector_pushdown = false;
 
 	ExpressionEncodeContext(const std::vector<column_t> &col_ids, const std::vector<std::string> &col_names,
 							const std::vector<LogicalType> &col_types)
@@ -176,6 +187,7 @@ struct ExpressionEncodeContext {
 		ctx.division_by_zero_errors = division_by_zero_errors;
 		ctx.resolver = resolver;
 		ctx.widening_casts = widening_casts;
+		ctx.vector_pushdown = vector_pushdown;
 		return ctx;
 	}
 
@@ -308,6 +320,43 @@ public:
 	//! (ExpressionVocabulary::AsValue), where T-SQL refuses a predicate (102 / 156).
 	static ExpressionEncodeResult EncodeValue(const Expression &expr, const ExpressionEncodeContext &ctx);
 
+	//! Spec 094 P0: how the filters a join pushed into a scan are sent.
+	struct JoinFilterOptions {
+		//! mssql_join_filter_pushdown. Off: issue #758's rule alone -- a join's plain comparison (min == max) sent
+		//! where the server decides it as DuckDB does, nothing unwrapped (IN lists, min / max, a prefix range) and
+		//! nothing rewritten (a string's UTF-8 bytes, a datetime2(7) bound).
+		bool pushdown = true;
+		//! DmlCapabilities::utf8_collations: a string's range is sent as its UTF-8 bytes (else dropped).
+		bool utf8_bytes = false;
+	};
+
+	/**
+	 * Spec 094 P0 (issue #758): the filters a join pushed into this scan (op.dynamic_filters), each as the SQL
+	 * the server can narrow the scan by without losing a row the join matches -- a superset, which the join
+	 * narrows, as it re-checks every row it gets. A filter that cannot be sent so is dropped: neither sent nor
+	 * armed client-side. Per column (join_filter_encoder.cpp):
+	 * - an optional wrapper unwrapped (with options.pushdown), a bloom filter dropped;
+	 * - an equality and an IN list sent as a written filter is (the server's is only wider);
+	 * - a range sent as written where SendsJoinRange holds; on a string as its UTF-8 bytes with the bounds
+	 *   made non-strict (options.utf8_bytes); on a datetime2(7) read as TIMESTAMP_NS with the bound rounded
+	 *   outward onto the 100 ns step; elsewhere dropped;
+	 * - a prefix range over an integer key as the bounds of the keys it holds (PrefixRangeFilter::LookupRange).
+	 * Same arguments as Encode; returns the conditions to AND into the WHERE clause.
+	 */
+	static std::vector<std::string> EncodeJoinFilters(const TableFilterSet &filters,
+													  const std::vector<column_t> &column_ids,
+													  const std::vector<std::string> &column_names,
+													  const std::vector<LogicalType> &column_types,
+													  const std::vector<MSSQLColumnInfo> *mssql_columns,
+													  mssql::SqlParamSet *params, bool division_by_zero_errors,
+													  const JoinFilterOptions &options);
+
+	//! Issue #758: whether a range comparison on `col` is decided on the server as DuckDB decides it: a column that
+	//! orders as DuckDB orders it, or a binary / varbinary (its ranges rendered with the lengths deciding a tie,
+	//! #639). A string is not, under any collation (BIN2 too: the server pads with spaces, 'ab' < 'ab' + TAB is
+	//! false; nvarchar orders by UTF-16 code units, a code-page varchar by its bytes).
+	static bool SendsJoinRange(const MSSQLColumnInfo &col);
+
 private:
 	//--------------------------------------------------------------------------
 	// TableFilter Encoding
@@ -380,6 +429,13 @@ private:
 	 */
 	static ExpressionEncodeResult EncodeComparisonExpression(const BoundFunctionExpression &expr,
 															 const ExpressionEncodeContext &ctx);
+
+	//! Spec 094 P1 (D2): `distance_side` a vector distance (MatchVectorDistanceCall) compared, `comparison` as
+	//! seen from it, with `constant_side`. True when it is one: `result` then holds the superset (D0) -- the
+	//! guard's CASE, the threshold widened by D2's bound -- or the refusal. False leaves it to the caller.
+	static bool EncodeDistanceComparison(const Expression &distance_side, ExpressionType comparison,
+										 const Expression &constant_side, const ExpressionEncodeContext &ctx,
+										 ExpressionEncodeResult &result);
 
 	/**
 	 * Encode an operator expression (+, -, *, /, etc.).

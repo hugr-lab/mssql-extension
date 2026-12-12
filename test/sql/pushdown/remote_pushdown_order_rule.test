@@ -1,0 +1,365 @@
+# name: test/sql/pushdown/remote_pushdown_order_rule.test
+# description: The ORDER BY rule (owner, 2026-10-21) -- an ORDER BY goes to the server wherever it orders as DuckDB, in a derived table, CTE or subquery too; otherwise DuckDB sorts above the pushed rows
+# group: [pushdown]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# - Keys the server orders as DuckDB: the ORDER BY is sent wherever it is written, as `… OFFSET 0 ROWS` in a
+#   derived table, a CTE, a subquery or a set operation's member (T-SQL takes it there only with TOP / OFFSET:
+#   1033); a nullable key's NULL placement (a CASE key) and a UTF-8 varchar's bytes form with no LIMIT too.
+# - A key the server orders otherwise (a string under its collation, D4), when every key is a result column: the
+#   node goes without its ORDER BY and LIMIT / OFFSET, and DuckDB sorts and cuts above it. Nested, the node goes
+#   so and the statement around it stays in DuckDB.
+# - Otherwise as before: the catalog scan, and DuckDB sorts.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+# The comparison catalog: pushdown off.
+statement ok
+SET mssql_remote_pushdown = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ro_off (TYPE mssql);
+
+statement ok
+SET mssql_remote_pushdown = true;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ro_on (TYPE mssql);
+
+# Names with no case duplicate (the server's grouping is DuckDB's here), ordered otherwise by the server: under
+# Latin1_General_100_CI_AS 'a' < 'b' < 'c' < 'é' < 'Z', in DuckDB's byte order 'Z' < 'a' < 'b' < 'c' < 'é'.
+statement ok
+SELECT mssql_exec('ro_on', 'DROP TABLE IF EXISTS dbo.ro_t;
+	CREATE TABLE dbo.ro_t (id int NOT NULL PRIMARY KEY, k int NULL,
+		name nvarchar(10) COLLATE Latin1_General_100_CI_AS NOT NULL,
+		u8 varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL);
+	INSERT INTO dbo.ro_t VALUES (1, 5, N''b'', ''b''), (2, NULL, N''Z'', ''Z''), (3, 2, N''a'', NULL), (4, 9, N''é'', N''é''),
+		(5, NULL, N''b'', ''b ''), (6, 2, N''c'', ''c''), (7, 7, N''a'', ''a'')');
+
+statement ok
+SELECT mssql_invalidate_cache('ro_on');
+
+statement ok
+SELECT mssql_invalidate_cache('ro_off');
+
+# -----------------------------------------------------------------------------
+# Keys the server orders as DuckDB, nested: the statement goes whole.
+# -----------------------------------------------------------------------------
+
+# A derived table ordered by a nullable int: `… OFFSET 0 ROWS`, its NULLs placed by the CASE key; one statement
+# (past EXPLAIN's width: read from the server's plan cache, freed of earlier runs' plans first).
+statement ok
+SELECT mssql_exec('ro_on', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%ro[_]t%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+
+query II
+SELECT count(*), sum(k) FROM (SELECT id, k FROM ro_on.dbo.ro_t ORDER BY k) d;
+----
+7	25
+
+query I
+SELECT count(*) >= 1 FROM mssql_scan('ro_on', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''SELECT COUNT[_]BIG(*)%FROM (SELECT%ro[_]t%IS NULL THEN 1 ELSE 0 END, %ASC OFFSET 0 ROWS) AS %'' AND t.text NOT LIKE N''%dm[_]exec%''');
+----
+true
+
+# A CTE.
+query I
+SELECT max(id) FROM (WITH c AS (SELECT id FROM ro_on.dbo.ro_t ORDER BY id DESC) SELECT id FROM c);
+----
+7
+
+# An IN subquery.
+query T
+SELECT list(id ORDER BY id) FROM ro_on.dbo.ro_t WHERE k IN (SELECT k FROM ro_on.dbo.ro_t WHERE k > 2 ORDER BY k);
+----
+[1, 4, 7]
+
+# A nullable key with no LIMIT at the top: NULLS LAST (DuckDB's default), placed by the CASE key.
+query II
+EXPLAIN SELECT id, k FROM ro_on.dbo.ro_t ORDER BY k, id;
+----
+physical_plan	<REGEX>:.*ORDER BY CASE WHEN \[ro_t\]\.\[k\] IS NULL THEN 1 ELSE 0 END, \[ro_t\]\.\[k\] ASC, \[ro_t\]\.\[id\] ASC.*
+
+query II
+SELECT id, k FROM ro_on.dbo.ro_t ORDER BY k, id;
+----
+3	2
+6	2
+1	5
+7	7
+4	9
+2	NULL
+5	NULL
+
+# A UTF-8 varchar by its bytes, with no LIMIT: DuckDB's order ('Z' first, 'b' before 'b ', NULL last).
+query II
+EXPLAIN SELECT id, u8 FROM ro_on.dbo.ro_t ORDER BY u8, id;
+----
+physical_plan	<REGEX>:.*CAST\(\[ro_t\]\.\[u8\] AS varbinary\(10\)\) ASC.*
+
+query II
+SELECT id, u8 || '.' FROM ro_on.dbo.ro_t ORDER BY u8, id;
+----
+2	Z.
+7	a.
+1	b.
+5	b .
+6	c.
+4	é.
+3	NULL
+
+# -----------------------------------------------------------------------------
+# A key the server orders otherwise, at the top: the node goes without its ORDER BY / LIMIT; DuckDB sorts.
+# -----------------------------------------------------------------------------
+query II
+EXPLAIN SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name LIMIT 2;
+----
+physical_plan	<REGEX>:.*Top N.*SELECT \[name\], COUNT_BIG\(\*\) AS \[n\] FROM \[dbo\]\.\[ro_t\] GROUP BY \[name\].*
+
+query II
+SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name;
+----
+Z	1
+a	2
+b	2
+c	1
+é	1
+
+query II
+SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name DESC LIMIT 2;
+----
+é	1
+c	1
+
+# By position, with an OFFSET: cut after DuckDB's sort.
+query II
+SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY 1 LIMIT 2 OFFSET 1;
+----
+a	2
+b	2
+
+# A qualified key, NULLS FIRST.
+query II
+SELECT t.name, max(t.k) AS mk FROM ro_on.dbo.ro_t t GROUP BY t.name ORDER BY t.name NULLS FIRST;
+----
+Z	NULL
+a	7
+b	5
+c	2
+é	9
+
+query I
+SELECT DISTINCT name FROM ro_on.dbo.ro_t ORDER BY name;
+----
+Z
+a
+b
+c
+é
+
+# Both catalogs give the same rows in the same order.
+query I
+SELECT (SELECT list(r) FROM (SELECT name || ':' || count(*) AS r FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name))
+     = (SELECT list(r) FROM (SELECT name || ':' || count(*) AS r FROM ro_off.dbo.ro_t GROUP BY name ORDER BY name));
+----
+true
+
+# Mixed keys (an int, then a string): DuckDB sorts by all of them; the node alone gains nothing, so the scan reads it.
+query II
+EXPLAIN SELECT name, k FROM ro_on.dbo.ro_t ORDER BY k, name;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+
+query II
+SELECT name, k FROM ro_on.dbo.ro_t ORDER BY k NULLS FIRST, name;
+----
+Z	NULL
+b	NULL
+a	2
+c	2
+b	5
+a	7
+é	9
+
+# A key that is not a result column: as before, the scan.
+query I
+SELECT count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name;
+----
+1
+2
+2
+1
+1
+
+# -----------------------------------------------------------------------------
+# A key the server orders otherwise, nested: the node goes without it; the statement around it stays in DuckDB.
+# -----------------------------------------------------------------------------
+query II
+SELECT count(*), sum(k) FROM (SELECT id, k, name FROM ro_on.dbo.ro_t ORDER BY name) d;
+----
+7	25
+
+query II
+WITH c AS (SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name) SELECT name, n FROM c WHERE n > 1;
+----
+a	2
+b	2
+
+# A part whose ORDER BY picks rows: DuckDB's order picks them (Z, a), the server's would be a, b. The statements
+# around (list, a CTE's reader, a set operation's reader) stay in DuckDB.
+query T
+SELECT list(name ORDER BY name) FROM (SELECT DISTINCT name FROM ro_on.dbo.ro_t ORDER BY name LIMIT 2);
+----
+[Z, a]
+
+query T
+WITH c AS (SELECT name FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name LIMIT 2) SELECT list(name ORDER BY name) FROM c;
+----
+[Z, a]
+
+query T
+SELECT list(n ORDER BY n) FROM (SELECT name AS n FROM ro_on.dbo.ro_t WHERE id < 4 UNION SELECT name FROM ro_on.dbo.ro_t WHERE id >= 4 ORDER BY 1 LIMIT 2);
+----
+[Z, a]
+
+# QUALIFY, ordered by a string: the wrapper's ORDER BY is DuckDB's.
+query II
+SELECT name, k FROM ro_on.dbo.ro_t QUALIFY row_number() OVER (PARTITION BY name ORDER BY id) = 1 ORDER BY name;
+----
+Z	NULL
+a	2
+b	5
+c	2
+é	9
+
+# An alias that shadows a table column: `k` is the result column (the name), as DuckDB binds it; `name` is the int.
+query II
+SELECT name AS k, k AS name FROM ro_on.dbo.ro_t GROUP BY name, k ORDER BY k, name;
+----
+Z	NULL
+a	2
+a	7
+b	5
+b	NULL
+c	2
+é	9
+
+# OFFSET with no LIMIT: cut after DuckDB's sort.
+query II
+SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name OFFSET 2;
+----
+b	2
+c	1
+é	1
+
+# Review of #760: a key whose value the server computes otherwise -- a division's NULL where DuckDB has inf (ids 3
+# and 6 divide by zero) -- is not sorted and cut by DuckDB over the server's value: the statement stays in DuckDB.
+# Sorted over the server's NULL, 7 (1.4) would come first.
+query IR
+SELECT a.id, a.id / (a.k - 2) AS q FROM ro_on.dbo.ro_t a JOIN ro_on.dbo.ro_t b ON a.id = b.id ORDER BY q DESC, a.id LIMIT 1;
+----
+3	inf
+
+# The same two levels down: QUALIFY's wrapper over a derived table that computes it.
+query IR
+SELECT id, q FROM (SELECT id, id / (k - 2) AS q FROM ro_on.dbo.ro_t) s QUALIFY row_number() OVER (ORDER BY id) <= 7 ORDER BY q DESC, id LIMIT 1;
+----
+3	inf
+
+# A UTF-8 varchar by its bytes: the server ties 'ab' with 'ab' + CHAR(0) (zero padding), DuckDB puts the prefix
+# first; the length breaks the tie, in the key's direction.
+statement ok
+SELECT mssql_exec('ro_on', 'DROP TABLE IF EXISTS dbo.ro_n; CREATE TABLE dbo.ro_n (id int NOT NULL PRIMARY KEY, u8 varchar(10) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NOT NULL); INSERT INTO dbo.ro_n VALUES (1, ''ab'' + CHAR(0)), (2, ''ab''), (3, ''a'')');
+
+statement ok
+SELECT mssql_invalidate_cache('ro_on');
+
+query II
+EXPLAIN SELECT id FROM ro_on.dbo.ro_n ORDER BY u8, id;
+----
+physical_plan	<REGEX>:.*CAST\(\[ro_n\]\.\[u8\] AS varbinary\(10\)\) ASC, DATALENGTH\(\[ro_n\]\.\[u8\]\) ASC.*
+
+query I
+SELECT id FROM ro_on.dbo.ro_n ORDER BY u8, id;
+----
+3
+2
+1
+
+query I
+SELECT id FROM ro_on.dbo.ro_n ORDER BY u8 DESC, id;
+----
+1
+2
+3
+
+# A platform with no OFFSET (Synapse, emulated): a nested ORDER BY with no LIMIT is not pushed; the answer stands.
+statement ok
+SET mssql_test_dml_platform = 'synapse';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS ro_syn (TYPE mssql, remote_pushdown true);
+
+statement ok
+RESET mssql_test_dml_platform;
+
+query II
+EXPLAIN SELECT count(*), sum(k) FROM (SELECT id, k FROM ro_syn.dbo.ro_t ORDER BY k) d;
+----
+physical_plan	<!REGEX>:.*OFFSET 0 ROWS.*
+
+query II
+SELECT count(*), sum(k) FROM (SELECT id, k FROM ro_syn.dbo.ro_t ORDER BY k) d;
+----
+7	25
+
+query II
+SELECT name, count(*) AS n FROM ro_syn.dbo.ro_t GROUP BY name ORDER BY name LIMIT 2 OFFSET 1;
+----
+a	2
+b	2
+
+statement ok
+DETACH ro_syn;
+
+# -----------------------------------------------------------------------------
+# An INSERT's SELECT never leaves its ORDER BY to DuckDB inside a pushed INSERT; the rows are DuckDB's first two.
+# -----------------------------------------------------------------------------
+statement ok
+SELECT mssql_exec('ro_on', 'DROP TABLE IF EXISTS dbo.ro_t2; CREATE TABLE dbo.ro_t2 (name nvarchar(10) COLLATE Latin1_General_100_CI_AS NOT NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('ro_on');
+
+statement ok
+INSERT INTO ro_on.dbo.ro_t2 SELECT DISTINCT name FROM ro_on.dbo.ro_t ORDER BY name LIMIT 2;
+
+query I
+SELECT name FROM ro_off.dbo.ro_t2 ORDER BY name;
+----
+Z
+a
+
+# -----------------------------------------------------------------------------
+# D4 stays: a GROUP BY on a string under a CI collation groups as the server does, with or without an ORDER BY.
+# -----------------------------------------------------------------------------
+statement ok
+SELECT mssql_exec('ro_on', 'INSERT INTO dbo.ro_t VALUES (8, 1, N''B'', ''B'')');
+
+query I
+SELECT (SELECT list(r ORDER BY r) FROM (SELECT count(*) AS r FROM ro_on.dbo.ro_t GROUP BY name))
+     = (SELECT list(r ORDER BY r) FROM (SELECT n AS r FROM (SELECT name, count(*) AS n FROM ro_on.dbo.ro_t GROUP BY name ORDER BY name)));
+----
+true
+
+statement ok
+SELECT mssql_exec('ro_on', 'DROP TABLE dbo.ro_t; DROP TABLE dbo.ro_t2; DROP TABLE dbo.ro_n');
+
+statement ok
+DETACH ro_on;
+
+statement ok
+DETACH ro_off;

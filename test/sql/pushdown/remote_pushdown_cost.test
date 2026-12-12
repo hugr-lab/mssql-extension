@@ -228,7 +228,7 @@ SELECT mssql_exec('rc_off', 'ALTER TABLE dbo.rc_t ALTER COLUMN g int NOT NULL; E
 statement error
 SELECT g, count(*) FROM rc_on.dbo.rc_t WHERE g > 3 GROUP BY g ORDER BY g LIMIT 10;
 ----
-<REGEX>:.*mssql_scan_params_unsafe: the statement returned.*statement: SELECT.*call mssql_invalidate_cache\(\).*
+<REGEX>:.*mssql_scan_params_unsafe: the statement's result does not fit the columns declared for it: column 1 "g" .*Statement: SELECT.*call mssql_invalidate_cache\(\).*
 
 statement ok
 SELECT mssql_invalidate_cache('rc_on'), mssql_invalidate_cache('rc_off');

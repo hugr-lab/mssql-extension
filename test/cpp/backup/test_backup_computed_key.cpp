@@ -103,9 +103,14 @@ public:
 		stored[name] = secret->Clone();
 		return Entry(Served(*stored[name], false));
 	}
-	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction>) override {
+	vector<SecretEntry> AllSecrets(optional_ptr<CatalogTransaction> transaction) override {
 		std::lock_guard<std::mutex> guard(lock);
 		vector<SecretEntry> out;
+		const bool interrupt_here = interrupt_lookups || (interrupt_list_at > 0 && ++list_calls == interrupt_list_at);
+		if (interrupt_here && transaction && transaction->context) {
+			transaction->context->Interrupt();
+			return out;
+		}
 		for (auto &kv : stored) {
 			out.push_back(*Entry(Served(*kv.second, false)));
 		}
@@ -118,10 +123,14 @@ public:
 	SecretMatch LookupSecret(const string &, const string &, optional_ptr<CatalogTransaction>) override {
 		return SecretMatch();
 	}
-	unique_ptr<SecretEntry> GetSecretByName(const string &name, optional_ptr<CatalogTransaction>) override {
+	unique_ptr<SecretEntry> GetSecretByName(const string &name, optional_ptr<CatalogTransaction> transaction) override {
 		std::lock_guard<std::mutex> guard(lock);
 		auto it = stored.find(name);
 		fetched[name]++;
+		if (interrupt_fetch_at > 0 && ++fetch_calls == interrupt_fetch_at && transaction && transaction->context) {
+			transaction->context->Interrupt();
+			return nullptr;
+		}
 		if (throws == "io") {
 			throw IOException("the service timed out");
 		}
@@ -140,6 +149,14 @@ public:
 
 	//! A fetch's failure, for the tests of D3's rule (review of #692): "", "io" or "permission".
 	std::string throws;
+	//! Ctrl-C during the storage's own wait (tresor's login or grant): while it lists (`interrupt_lookups`), or at its
+	//! `interrupt_fetch_at`-th fetch by name (1-based, 0 none): it answers nothing.
+	bool interrupt_lookups = false;
+	int interrupt_fetch_at = 0;
+	int fetch_calls = 0;
+	//! The same at its `interrupt_list_at`-th listing (1-based, 0 none).
+	int interrupt_list_at = 0;
+	int list_calls = 0;
 
 private:
 	std::map<string, int> fetched;
@@ -189,7 +206,7 @@ private:
 	}
 };
 
-enum class Mode { Unwrap, Deny, Unavailable, Invalid, Garbage };
+enum class Mode { Unwrap, Deny, Unavailable, Invalid, Garbage, Interrupted };
 
 //! The service: unwraps with the sample certificates' test-only keys, by the request's thumbprint.
 class TestProvider : public SecretComputeProvider {
@@ -198,8 +215,11 @@ public:
 	std::vector<ComputeRequest> seen;
 	std::atomic<int> calls{0};
 	Mode mode = Mode::Unwrap;
+	//! What Mode::Interrupted answers: tresor's main UNAVAILABLE, its 0.2.0 FAILED (a login wait) or DENIED (a
+	//! grant's).
+	ComputeErrorKind interrupted_kind = ComputeErrorKind::UNAVAILABLE;
 
-	bool Compute(ClientContext &, const ComputeRequest &request, ComputedValue &out,
+	bool Compute(ClientContext &context, const ComputeRequest &request, ComputedValue &out,
 				 ComputeError &error) noexcept override {
 		calls++;
 		{
@@ -212,6 +232,12 @@ public:
 		}
 		if (mode == Mode::Unavailable) {
 			error.Set(ComputeErrorKind::UNAVAILABLE, "the service is down");
+			return false;
+		}
+		if (mode == Mode::Interrupted) {
+			// Ctrl-C while the service waited (a pending login): it answers UNAVAILABLE (tresor #105).
+			context.Interrupt();
+			error.Set(interrupted_kind, "the wait was interrupted");
 			return false;
 		}
 		if (mode == Mode::Invalid) {
@@ -442,6 +468,51 @@ int main() {
 		Check(Count(conn, ENC_SCAN) == first && provider->calls == kept,
 			  "the key kept: ck_enc still a holder of the scope D3 takes, though listed after the first (review of "
 			  "#692)");
+		// Its second lookup (RequireBackupKeySecret lists again for the origin) interrupted: the interrupt, never "the
+		// path no longer selects" it (review of #735). Every listing of the statement interrupted in turn.
+		int interrupted = 0;
+		for (int at = 1; at <= 4; at++) {
+			computing->interrupt_list_at = at;
+			computing->list_calls = 0;
+			const std::string error = ErrorOf(conn, ENC_SCAN);
+			const bool reached = computing->list_calls >= at;
+			computing->interrupt_list_at = 0;
+			interrupted += reached ? 1 : 0;
+			Check(!reached || (error.find("Interrupted") != std::string::npos &&
+							   error.find("no longer selects") == std::string::npos),
+				  "listing " + std::to_string(at) +
+					  (reached ? " interrupted: the interrupt: " + error.substr(0, 80) : std::string(" not reached")));
+		}
+		Check(interrupted >= 2,
+			  "the statement lists more than once (the second lookup reached): " + std::to_string(interrupted));
+		Check(Count(conn, ENC_SCAN) == first && provider->calls == kept,
+			  "the opened backup kept through the interrupts: no key unwrapped again (" +
+				  std::to_string(provider->calls - kept) + " requests)");
+		// An attached backup, whose key ck_enc unwrapped at its ATTACH: there an interrupted second lookup was refused
+		// by name -- "which the path no longer selects …: drop that secret, or open the backup again".
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_a_first FROM testsvc") &&
+				  Ok(conn, "ATTACH 'test/data/backup/encryption/enc_sample.bak' AS es_kept (TYPE mssql_backup)") &&
+				  Ok(conn,
+					 "CREATE PERSISTENT SECRET ck_a_first IN testsvc (TYPE mssql_backup_key, CERTIFICATE "
+					 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY 'mint+unwrap://key/enc', "
+					 "SCOPE 'test/data/backup/encryption/')"),
+			  "attached under ck_enc, then a second holder listed before it");
+		int attached_interrupted = 0;
+		for (int at = 1; at <= 4; at++) {
+			computing->interrupt_list_at = at;
+			computing->list_calls = 0;
+			const std::string error = ErrorOf(conn, "SELECT count(*) FROM es_kept.dbo.t");
+			const bool reached = computing->list_calls >= at;
+			computing->interrupt_list_at = 0;
+			attached_interrupted += reached ? 1 : 0;
+			Check(!reached || (error.find("Interrupted") != std::string::npos &&
+							   error.find("no longer selects") == std::string::npos),
+				  "the attached backup's listing " + std::to_string(at) +
+					  (reached ? " interrupted: the interrupt: " + error.substr(0, 80) : std::string(" not reached")));
+		}
+		Check(attached_interrupted >= 1 && Count(conn, "SELECT count(*) FROM es_kept.dbo.t") == first,
+			  "the attached backup's lookups reached and interrupted, then read as before");
+		Check(Ok(conn, "DETACH es_kept"), "es_kept detached");
 		Check(Ok(conn, "DROP PERSISTENT SECRET ck_a_first FROM testsvc"), "ck_a_first dropped");
 
 		std::cout << "[3] D4: a dropped secret refused, the key kept" << std::endl;
@@ -474,7 +545,61 @@ int main() {
 			  invalid_error.find("the input does not compute") == std::string::npos,
 		  "the input refused and an answer that is no key blob: one message, without the service's words (review of "
 		  "#692: no padding oracle)");
-
+	{
+		// Earlier, and likelier: the interrupt ends the storage's wait while it lists its secrets, which then lists
+		// none -- the interrupt, not "no secret holds its key".
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		computing->interrupt_lookups = true;
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		computing->interrupt_lookups = false;
+		Check(error.find("Interrupted") != std::string::npos && error.find("holds its key") == std::string::npos,
+			  "an interrupt that ended the storage's listing is the interrupt, not a missing key: " + error);
+	}
+	// The fetches by name (review of #735): a computed secret's thumbprints when the listing carries none
+	// (FindCandidates), and a delivered secret's material for the local unwrap (UnwrapChosen) -- each interrupted at
+	// its first and second fetch, which reach both. Each reads as the interrupt, never "none holds it" or "is gone".
+	for (const bool deliver : {false, true}) {
+		for (int at = 1; at <= 2; at++) {
+			auto instance = Instance();
+			auto provider = Provided(*instance);
+			Connection conn(*instance);
+			const bool created =
+				deliver ? Ok(conn,
+							 "CREATE PERSISTENT SECRET dk_enc IN deliversvc (TYPE mssql_backup_key, CERTIFICATE "
+							 "'test/data/backup/encryption/sample_enc_cert.cer', PRIVATE_KEY "
+							 "'test/data/backup/encryption/sample_enc_cert.p8', PASSWORD '" +
+								 Password() + "', SCOPE 'test/data/backup/encryption/')")
+						: Ok(conn, Secrets());
+			Check(created, std::string(deliver ? "the delivered" : "the computed") + " secret created");
+			ServiceStorage &storage = deliver ? *delivering : *computing;
+			storage.interrupt_fetch_at = at;
+			storage.fetch_calls = 0;
+			const std::string error = ErrorOf(conn, ENC_SCAN);
+			const bool reached = storage.fetch_calls >= at;
+			storage.interrupt_fetch_at = 0;
+			Check(reached && error.find("Interrupted") != std::string::npos &&
+					  error.find("is gone") == std::string::npos && error.find("holds its key") == std::string::npos,
+				  std::string(deliver ? "a delivered" : "a computed") + " secret's fetch " + std::to_string(at) +
+					  (reached ? " interrupted: the interrupt: " + error
+							   : " not reached (" + std::to_string(storage.fetch_calls) + " fetches)"));
+		}
+	}
+	for (auto kind : {ComputeErrorKind::UNAVAILABLE, ComputeErrorKind::FAILED, ComputeErrorKind::DENIED}) {
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		provider->mode = Mode::Interrupted;
+		provider->interrupted_kind = kind;
+		Connection conn(*instance);
+		Ok(conn, Secrets());
+		const std::string error = ErrorOf(conn, ENC_SCAN);
+		Check(error.find("Interrupted") != std::string::npos && error.find("compute the key") == std::string::npos &&
+				  error.find("does not unwrap") == std::string::npos,
+			  "an interrupt that ended the service's wait is the interrupt, whatever it answered (" +
+				  std::to_string(static_cast<int>(kind)) + "): " + error);
+	}
 	std::cout << "[5] a storage with no provider: refused by name" << std::endl;
 	{
 		auto instance = Instance();

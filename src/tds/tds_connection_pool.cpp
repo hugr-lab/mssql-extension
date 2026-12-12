@@ -785,8 +785,12 @@ bool ConnectionPool::ValidateConnection(std::shared_ptr<TdsConnection> &conn) {
 		return false;
 	}
 
-	// For long-idle connections, perform TDS ping
-	if (conn->IsLongIdle()) {
+	// For long-idle connections, perform TDS ping. Issue #752: and for one whose socket has something to read --
+	// the server sends an idle session nothing, so that is its close (a KILL, a restart, a failover: FIN or RST) or
+	// bytes no reader took. Handed out, its next request failed ("Connection closed by server"), a catalog listing
+	// with it. The ping decides: a closed connection fails it and is closed here, so the caller gets another (a new
+	// one when no idle one is left). One poll() that does not wait, per hand-out.
+	if (conn->IsLongIdle() || conn->HasPendingInput()) {
 		return conn->ValidateWithPing();
 	}
 

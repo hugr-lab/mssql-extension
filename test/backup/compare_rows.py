@@ -174,6 +174,13 @@ def main():
     parser.add_argument("--datetime2-7-as", default="",
                         help="read datetime2(7) as this on both sides (spec 093 T8c: 'timestamp' compares the values "
                              "TIMESTAMP_NS cannot hold, NULL on both under the default)")
+    parser.add_argument("--unrecoverable", default="",
+                        help="under --recovery: the tables (schema.table, comma-separated) the set's restore mode is "
+                             "allowed to name unrecoverable; any other, or one of these recovered, fails (review of "
+                             "#724: the lane must not go green comparing less)")
+    parser.add_argument("--recovery", action="store_true",
+                        help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
+                             "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
     parser.add_argument("--fuzzy", action="store_true",
                         help="a backup taken under load: check each table's fuzzy_status against whether it differs")
     parser.add_argument("--flagged-equal", default="",
@@ -191,6 +198,9 @@ def main():
     opts = (", diff := [" + ", ".join(sql_string(f) for f in diff) + "]") if diff else ""
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
+    if args.recovery:
+        scan_opts = opts + ", recovery := true, fuzzy := 'error'"
+    unrecoverable = []
     if args.geometry_as:
         scan_opts += f", geometry_as := {sql_string(args.geometry_as)}"
     if args.datetime2_7_as:
@@ -205,11 +215,27 @@ def main():
         f"FOR c IN columns]) AS columns "
         # The user tables, which the RESTOREd database gives through TYPE mssql (a system or internal table is
         # read through the DAC only); compare_catalog.py reads every other table whole.
-        f"FROM mssql_backup_tables({paths}{opts}) WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
+        # Restore mode (spec 090 PR 2) lists the final catalog: a table created in the tail is there, one dropped not.
+        f"FROM mssql_backup_tables({paths}{opts}{', recovery := true' if args.recovery else ''}) "
+        f"WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
     if not ok:
         sys.exit(f"compare_rows: mssql_backup_tables failed on {args.backup}:\n{tables}")
 
     compared, failures, rows_total = 0, [], 0
+    if args.recovery:
+        # The final catalog's user tables are the RESTOREd database's, by name (a created, dropped or renamed one).
+        ok, server_tables = session.query(
+            "SELECT schema_name, table_name FROM mssql_scan('srv', 'SELECT SCHEMA_NAME(schema_id) AS schema_name, "
+            "name AS table_name FROM sys.tables WHERE is_ms_shipped = 0')")
+        if not ok:
+            failures.append(f"the RESTOREd database's tables: {server_tables}")
+        else:
+            ours = {(t["schema_name"], t["table_name"]) for t in tables}
+            theirs = {(t["schema_name"], t["table_name"]) for t in server_tables}
+            for s_, t_ in sorted(ours - theirs):
+                failures.append(f"{s_}.{t_}: in the recovered catalog, not in the RESTOREd database")
+            for s_, t_ in sorted(theirs - ours):
+                failures.append(f"{s_}.{t_}: in the RESTOREd database, not in the recovered catalog")
     statuses = {}
     for t in tables:
         schema, table = t["schema_name"], t["table_name"]
@@ -227,6 +253,15 @@ def main():
             ok, result = session.query(f"SELECT {ident(unread[0])} FROM {scan_of} LIMIT 1")
             if ok or "is not read" not in str(result):
                 failures.append(f"{where}: naming {unread[0]}, which is not read, was not refused by name")
+        if args.recovery:
+            # A table restore mode does not cover is bound in the copy's schema, which DDL in the tail makes another
+            # than the listing's (the final catalog's): its refusal asked for first, by one row, before its columns.
+            probe = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
+            ok, result = session.query(f"SELECT 1 AS one FROM {probe} LIMIT 1")
+            if not ok and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                unrecoverable.append(where)
+                print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                continue
         left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
         while True:
             if not cols:
@@ -241,6 +276,12 @@ def main():
                 f"SELECT {select} FROM {scan})) AS only_server, (SELECT count(*) FROM {scan}) AS backup_rows, "
                 f"(SELECT count(*) FROM {server}) AS server_rows")
             if not ok:
+                # Restore mode names a table it cannot make exact (unrecoverable), or one it does not cover that is
+                # not consistent as copied (not recovered: a guarded table, D11's status refusing it).
+                if args.recovery and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                    unrecoverable.append(where)
+                    print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                    break
                 failures.append(f"{where}: {result.splitlines()[0] if result else 'failed'}")
                 break
             r = result[0]
@@ -449,6 +490,15 @@ def main():
     if args.fuzzy:
         print(f"compare_rows: fuzzy_status of the tables compared: "
               f"{', '.join(f'{n} {k}' for k, n in sorted(statuses.items())) or 'none'}")
+    if args.recovery:
+        print(f"compare_rows: recovered (restore mode); unrecoverable, not compared: "
+              f"{', '.join(unrecoverable) or 'none'}")
+        allowed = {t for t in args.unrecoverable.split(",") if t}
+        named = set(unrecoverable)
+        for t in sorted(named - allowed):
+            failures.append(f"{t}: unrecoverable, and the set's expected list does not name it")
+        for t in sorted(allowed - named):
+            failures.append(f"{t}: the set's expected list names it unrecoverable, and it was recovered (update the list)")
     print(f"compare_rows: {args.backup}: {compared} tables and indexed views, {rows_total} rows compared, "
           f"{len(failures)} failures")
     for f in failures:

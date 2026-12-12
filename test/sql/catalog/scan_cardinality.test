@@ -165,6 +165,34 @@ SELECT count(*) FROM card.dbo.CardScanView;
 statement ok
 SELECT mssql_exec('card', 'DROP VIEW dbo.CardScanView');
 
+# -----------------------------------------------------------------------------
+# Issue #752: an INDEXED view keeps its estimate. The row count is no longer asked
+# of OBJECTPROPERTYEX for a view (on SQL Server 2012 SP4 that call ends the
+# session); an indexed view's comes from its clustered index's partitions, the
+# number OBJECTPROPERTYEX gave. 1000 of CardScanBig's rows, materialised.
+# -----------------------------------------------------------------------------
+statement ok
+SELECT mssql_exec('card', 'IF OBJECT_ID(''dbo.CardScanIndexed'') IS NOT NULL DROP VIEW dbo.CardScanIndexed');
+
+statement ok
+SELECT mssql_exec('card', 'SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; EXEC(''CREATE VIEW dbo.CardScanIndexed WITH SCHEMABINDING AS SELECT id, s FROM dbo.CardScanBig WHERE id < 1000''); CREATE UNIQUE CLUSTERED INDEX CardScanIndexedId ON dbo.CardScanIndexed (id);');
+
+statement ok
+SELECT mssql_refresh_cache('card');
+
+query II
+EXPLAIN SELECT count(*) FROM card.dbo.CardScanIndexed;
+----
+physical_plan	<REGEX>:.*~1[,.]?000 rows.*
+
+query I
+SELECT count(*) FROM card.dbo.CardScanIndexed;
+----
+1000
+
+statement ok
+SELECT mssql_exec('card', 'DROP VIEW dbo.CardScanIndexed');
+
 statement ok
 SET mssql_enable_statistics = false;
 

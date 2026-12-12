@@ -504,6 +504,28 @@ int main() {
 		big.resize(12 + VLD_PAGE_MAX + 1, 0);
 		Check(refused(BuiltPages({{Address(2, 0, 0), 1}}, {big}, 1), 1, "past a page's 65536"),
 			  "an uncompressed page past 64 KB");
+		// What its decoded pages can hold (the review of #750): as many pages as it caches, each its largest page's
+		// body and offsets -- an uncompressed one's stored bytes, a compressed one's VLD_PAGE_MAX.
+		{
+			const std::vector<uint8_t> page = FixedPage({7, 8, 9}, 0);
+			const uint64_t one = (page.size() - 12) + 8 * 3 + 1;
+			auto bound = [&](const std::vector<std::vector<uint8_t>> &pages) {
+				const std::vector<uint8_t> b =
+					BuiltPages({{Address(2, 0, 0), uint32_t(3 * pages.size())}}, pages, uint32_t(3 * pages.size()));
+				uint64_t bytes = 0;
+				const std::string error = ErrorOf([&]() {
+					bytes = VldReader(b.data(), b.size(), 3 * pages.size(), RecordForm(), "t").DecodedBytesBound();
+				});
+				return error.empty() ? bytes : uint64_t(0);
+			};
+			Check(bound({page}) == one, "one page: its body and offsets (" + std::to_string(bound({page})) + ")");
+			const std::vector<std::vector<uint8_t>> six(6, page);
+			Check(bound(six) == 4 * one, "six pages: the four it caches (" + std::to_string(bound(six)) + ")");
+			std::vector<uint8_t> packed = FixedPage({7, 8, 9}, 1);
+			Check(bound({page, packed}) == 2 * (VLD_PAGE_MAX + 8 * 3 + 1),
+				  "a compressed page: VLD_PAGE_MAX its body, the largest for both slots (" +
+					  std::to_string(bound({page, packed})) + ")");
+		}
 		Check(refused(BuiltPages({{Address(2, 0, 0), 1}}, {FixedPage({3}, 0x10)}, 1), 1, "an odd canonical value",
 					  RecordForm::Of(106, 19, 4)),
 			  "an odd canonical value");

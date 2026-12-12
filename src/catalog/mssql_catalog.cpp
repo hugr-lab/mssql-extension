@@ -23,6 +23,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/uuid.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -85,6 +86,7 @@ MSSQLCatalog::MSSQLCatalog(AttachedDatabase &db, const string &context_name,
 	  access_mode_(access_mode),
 	  startup_(startup),
 	  connect_timeout_(std::make_shared<std::atomic<int>>(pool_config_.connection_timeout)),
+	  vector_support_seen_(std::make_shared<std::atomic<int8_t>>(-1)),
 	  catalog_enabled_(catalog_enabled),
 	  default_schema_(connection_info_ && !connection_info_->default_schema.empty() ? connection_info_->default_schema
 																					: string("dbo")) {
@@ -396,22 +398,36 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 	// Issue #481: a login refused with one of Azure SQL's transient numbers is tried again, within
 	// the login timeout the pool already gives it (mssql_connection_timeout, or the ATTACH
 	// validation's while it runs), so a serverless database that is resuming does not fail the
-	// ATTACH or the statement whose pool refill met it. Every factory above goes through it.
+	// ATTACH or the statement whose pool refill met it. Every factory above goes through it, and so
+	// every login is seen here: whether it was granted VECTORSUPPORT (ReadsVectorBytes).
 	{
 		auto inner = std::make_shared<tds::ConnectionFactory>(std::move(factory));
 		auto timeout = connect_timeout_;
-		factory = [inner, timeout]() -> std::shared_ptr<tds::TdsConnection> {
+		auto vector_seen = vector_support_seen_;
+		factory = [inner, timeout, vector_seen]() -> std::shared_ptr<tds::TdsConnection> {
+			std::shared_ptr<tds::TdsConnection> conn;
 			if (tds::ConnectionPool::InOptionalAcquire() || mssql::LoginRetryOffScope::Active()) {
 				// An extra bulk-load writer never waits for a connection, nor does a
 				// best-effort acquisition: one attempt.
-				return (*inner)();
+				conn = (*inner)();
+			} else {
+				int seconds = timeout->load();
+				if (seconds <= 0) {
+					seconds = tds::DEFAULT_CONNECTION_TIMEOUT;
+				}
+				conn = mssql::RetryTransientLogin<std::shared_ptr<tds::TdsConnection>>(
+					*inner, static_cast<int64_t>(seconds) * 1000, mssql::DefaultLoginRetryHooks());
 			}
-			int seconds = timeout->load();
-			if (seconds <= 0) {
-				seconds = tds::DEFAULT_CONNECTION_TIMEOUT;
+			if (conn) {
+				// One login reading a vector as text decides for the catalog: a scan may run on it.
+				if (conn->VectorSupportVersion() == 0) {
+					vector_seen->store(0, std::memory_order_relaxed);
+				} else {
+					int8_t unseen = -1;
+					vector_seen->compare_exchange_strong(unseen, 1, std::memory_order_relaxed);
+				}
 			}
-			return mssql::RetryTransientLogin<std::shared_ptr<tds::TdsConnection>>(
-				*inner, static_cast<int64_t>(seconds) * 1000, mssql::DefaultLoginRetryHooks());
+			return conn;
 		};
 	}
 	connection_pool_ = make_shared_ptr<tds::ConnectionPool>(context_name_, pool_config_, std::move(factory));
@@ -806,12 +822,64 @@ optional_ptr<SchemaCatalogEntry> MSSQLCatalog::LookupSchema(CatalogTransaction t
 
 vector<reference<SchemaCatalogEntry>> MSSQLCatalog::GetSchemasForScan(ClientContext &context,
 																	  const SchemaScanFilters &filters) {
-	auto schemas = Catalog::GetSchemasForScan(context, filters);
+	vector<reference<SchemaCatalogEntry>> schemas;
+	ListGuarded(context, [&]() { schemas = Catalog::GetSchemasForScan(context, filters); });
 	MSSQLBindAnchors::For(context, *this).SetSchemasInScan(schemas.size());
 	return schemas;
 }
 
+//! How many ListGuarded calls this thread is inside: a guard around a guard (GetSchemasForScan over ScanSchemas,
+//! a schema's Scan over its other form) leaves the failure to the outermost one, which words it once.
+static thread_local int listing_guard_depth = 0;
+
+void MSSQLCatalog::ListGuarded(ClientContext &context, const std::function<void()> &list) {
+	if (listing_guard_depth > 0) {
+		list();
+		return;
+	}
+	auto &anchors = MSSQLBindAnchors::For(context, *this);
+	if (startup_.skip_on_error && anchors.ListingFailed()) {
+		return;	 // already skipped in this query: the server is not waited for again
+	}
+	try {
+		++listing_guard_depth;
+		list();
+		--listing_guard_depth;
+	} catch (std::exception &ex) {
+		--listing_guard_depth;
+		ErrorData error(ex);
+		const bool unreachable = error.Type() == ExceptionType::IO || error.Type() == ExceptionType::CONNECTION;
+		// In a transaction on this catalog's pinned connection -- an explicit one, or an autocommit write's
+		// own (issue #451) -- the failure may have cost the transaction: never skipped, never reworded.
+		if (!unreachable || ConnectionProvider::IsInTransaction(context, *this)) {
+			throw;
+		}
+		// Two of a query's listings may fail at once (SHOW ALL TABLES scans duckdb_tables() and duckdb_columns()
+		// on two threads): each words its own, the warning is logged once.
+		const bool first = anchors.MarkListingFailed();
+		const string name = GetName().GetIdentifierName();
+		if (!startup_.skip_on_error) {
+			throw IOException(
+				"MSSQL catalog \"%s\" could not be listed: %s\nA listing of every catalog (duckdb_tables(), "
+				"SHOW ALL TABLES, information_schema) reads each attached one: DETACH %s, or ATTACH it "
+				"with (skip_on_error true) to list the others without it.",
+				name, error.RawMessage(), name);
+		}
+		if (first) {
+			DUCKDB_LOG_WARNING(context,
+							   "mssql catalog %s could not be listed, the rest of its listing skipped in this query "
+							   "(skip_on_error): %s",
+							   name, error.RawMessage());
+		}
+	}
+}
+
 void MSSQLCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
+	ListGuarded(context, [&]() { ScanSchemasUnguarded(context, callback); });
+}
+
+void MSSQLCatalog::ScanSchemasUnguarded(ClientContext &context,
+										const std::function<void(SchemaCatalogEntry &)> &callback) {
 	// Ensure cache is loaded (sets TTL)
 	EnsureCacheLoaded(context);
 
@@ -1149,11 +1217,7 @@ string MSSQLCatalog::ResolveVarcharCollation(ClientContext &context, bool wants_
 		return string();
 	}
 
-	Value setting;
-	string requested;
-	if (context.TryGetCurrentSetting("mssql_utf8_collation", setting)) {
-		requested = setting.IsNull() ? string() : setting.ToString();
-	}
+	const string requested = MSSQLSettingString(context, "mssql_utf8_collation");
 	if (requested.empty()) {
 		// The documented way to ask for the pre-#225 behaviour deliberately.
 		return string();

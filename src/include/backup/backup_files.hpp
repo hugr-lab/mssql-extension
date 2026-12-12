@@ -14,9 +14,11 @@
 
 #pragma once
 
+#include "backup/backup_lob.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_source.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -44,8 +46,22 @@ public:
 	}
 	//! The source's file whose path is `path`, or FileCount() when none is.
 	size_t FileOf(const std::string &path) const;
+	//! Spec 097 task 5: the head and tail of each remote file of `files` -- what reading a file's headers reads
+	//! first, the media header and the end (a container's chain end and seek index) -- fetched side by side into the
+	//! file layer's cache: one round trip where they took two, one after the other (an open at 100 ms each way:
+	//! HEAD + head + tail 0.65 s). Called where the headers are about to be read (FillHeaders, a history's files),
+	//! not for a statement over an opened backup it finds cached, which reads neither. Not one after another (under
+	//! max_threads 1, DuckDB's threads 1: the header reads fetch them in turn) nor for a file whose reads nothing
+	//! keeps (KeepsReads: the review of #725). A failed fetch is the reads' to say.
+	void FetchEdges(const std::vector<size_t> &files) const;
+	//! Whether what these files read is kept for the reads that follow: every file's, as ByteSource::KeepsReads
+	//! decides (a local file's by the OS's page cache, a remote one's where DuckDB's external file cache serves it).
+	bool KeepsReads() const;
 
 private:
+	//! ByteSource::KeepsReads of file `file` of the source.
+	bool Kept(size_t file) const;
+
 	ClientContext &context_;
 	std::unique_ptr<ByteSource> source_;
 	std::vector<std::unique_ptr<SourceAccess>> accesses_;
@@ -84,6 +100,26 @@ private:
 //! job's thread bound to the calling thread's files (BindFiles::Current), the bindings ended innermost first. With
 //! no files bound, or DuckDB's threads 1: one after another on the calling thread.
 void RunOnAsyncPool(std::vector<std::function<void()>> &jobs);
+//! Spec 097 task 4 part 2, task 5: test-only, MSSQL_TEST_BACKUP_READ_AHEAD=1 -- a local file read ahead as a remote one
+//! is (the scan's units, a log tail read in order), so the backup SQL tests run through the read-ahead
+//! (make test-backup-read-ahead, a CI lane).
+bool ReadsAheadLocally();
+//! Spec 097 task 10 (1): the read-ahead of a value's or a blob's leaves for the walks over `store` on this statement
+//! (RecordStager::ReadLeavesAhead, the columnstore's RowgroupReader): a value of three cache blocks or more, its leaves
+//! a window at a time, as BoundFile::ReadInOrder's wave but every thread's at once a sixteenth of memory_limit at most.
+//! Its read: the extents a window's leaves lie in, each once, cut into runs read side by side (RunSideBySide: DuckDB's
+//! ASYNC pool, each run's thread bound to the calling thread's files), a run's extents located and read in turn as the
+//! decode locates them and not decoded (PageStore::PrefetchExtent), kept for the walk by DuckDB's external file cache.
+//! Its errors are dropped -- the walk meets them again -- and a run stops at an interrupt. Its runs and its window
+//! follow DuckDB's threads, or the call's `max_threads` where fewer (0: none asked). Where it pays is the caller's to
+//! decide.
+LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, idx_t max_threads = 0);
+//! Spec 097 task 5: WarmUpsPay's gate (registered at load) -- files bound on the calling thread, DuckDB's threads more
+//! than 1 (RunOnAsyncPool reads side by side) and every bound binding's files' reads kept (KeepsReads).
+bool StatementWarmUpsPay();
+//! SetWarmUpErrorSink's sink: a warm-up's error that is neither I/O (DuckDB's IO / HTTP) nor an interrupt, logged as
+//! a WARNING through the calling thread's statement files' context; whether it was (the second review of #725).
+bool LogWarmUpError(std::exception_ptr error);
 
 //! One file of an opened backup, as its long-lived objects read it: through the binding of its backup
 //! on the reading thread, else through `own` (a backup opened for one call keeps its statement's
@@ -105,6 +141,18 @@ public:
 	}
 	//! The statement files this file reads through on this thread, and its file there.
 	const StatementFiles &Files(size_t &file) const;
+	//! Spec 097 task 5: [from, to) of the file read in order (a log tail; a container's, the bytes of its chain's tail)
+	//! read ahead of the reads: two waves, each of up to 16 ranges of 8 MiB and at most a sixteenth of memory_limit,
+	//! fetched side by side on DuckDB's ASYNC pool (a TaskExecutor) in pieces of the cache's block and held in DuckDB's
+	//! external file cache until the reads pass them -- the next wave fetched while the reads parse this one, so a tail
+	//! of terabytes holds two waves whatever its length. A read waits only for its own pieces, in the cache (a block
+	//! being fetched is waited for, not fetched again); a wave's failed fetch is dropped, the read meeting it again.
+	//! Where it pays: a remote file (a local one's reads cost what fetching them does; test-only,
+	//! MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local one too) whose reads DuckDB's external file cache keeps
+	//! (KeepsReads: else each range was fetched twice), not one after another (a serial scope, DuckDB's threads 1).
+	//! Else null. Lives in the statement that read it, on the thread whose files are bound; going, it cancels the
+	//! fetches not started and waits for the others (at most one piece a thread of the pool).
+	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
 
 private:
 	const FileBinding &Binding() const;
@@ -121,6 +169,38 @@ private:
 //! other (a container's decoded data set) through BuildPassMap. Kept by the page index for a fallback
 //! (task 16c), which then runs in whatever statement reads the index.
 PassMapper BoundPassMapper(const PassScanOptions &options = PassScanOptions());
+
+//! Spec 097 task 6 (*Many tables*): the sweepable passes of `index` (PageIndex::SweepablePasses: its own and its
+//! full's) swept (PassSearch::Sweep): read whole as waves of 8 MiB ranges, each wave fetched through the statement's
+//! files and held while its ranges are walked side by side -- in pieces of one cache block each, so each piece is a
+//! cache block held, not a copy -- where DuckDB's external file cache keeps a remote file's reads. A wave holds at most
+//! an eighth of `memory_limit`, as BuildPassMapInRanges' waves do. `wanted` null: every such pass (the setting, the
+//! ATTACH option), a local file's too, but not a remote file's whose reads nothing keeps (KeepsReads: read whole, kept
+//! by nothing; a WARNING once a pass, noted where the log takes it: NoteSweepSkipped); else the automatic sweep: a
+//! remote file's passes that SweepWanted(`wanted`).
+//! Under max_threads 1 or DuckDB's threads 1 (only an explicit sweep: the automatic one waits for warm-ups that pay) a
+//! wave is one range, its pieces fetched one after another and its walk on the calling thread: one request at a time.
+//! Nothing fails here but an interrupt (asked once a wave -- up to 16 ranges, ~128 MiB, none asked inside a range's
+//! walk -- and at each piece fetched one after another), which ends the caller's open: a pass whose sweep fails
+//! is given up (GiveUpSweep) and left to its searches, the first error that is neither a format error, I/O nor HTTP
+//! logged as a WARNING. True when a pass was swept.
+bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const std::vector<ExtentId> *wanted = nullptr);
+//! Spec 097 task 6: the PassSweeper (SetPassSweeper) -- the automatic sweep where warm-ups pay (WarmUpsPay: files
+//! bound, side by side and not under a serial scope, every file's reads kept).
+bool SweepWherePays(const PageIndex &index, const std::vector<ExtentId> &wanted);
+
+//! Spec 097 task 10 (5, A): while it lives, a sweep this thread asks for (SweepSearchedPasses) stops at its next wave
+//! once `stop` is set -- a scan's sweep run in the background, its scan ended --, the pass left unswept, not given up.
+class SweepStopScope {
+public:
+	explicit SweepStopScope(const std::atomic<bool> *stop);
+	~SweepStopScope();
+	SweepStopScope(const SweepStopScope &) = delete;
+	SweepStopScope &operator=(const SweepStopScope &) = delete;
+
+private:
+	const std::atomic<bool> *previous_;
+};
 
 }  // namespace backup
 }  // namespace mssql

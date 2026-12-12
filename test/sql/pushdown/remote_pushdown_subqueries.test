@@ -206,7 +206,12 @@ EXPLAIN SELECT id FROM rs_on.dbo.rs_t t WHERE 0 < (SELECT max(u.w + t.n) FROM rs
 ----
 physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
 
-# ORDER BY without LIMIT inside (1033 there).
+# ORDER BY without LIMIT inside: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
+query II
+EXPLAIN SELECT id FROM rs_on.dbo.rs_t WHERE g IN (SELECT g FROM rs_on.dbo.rs_u ORDER BY k) ORDER BY id;
+----
+physical_plan	<REGEX>:.*ORDER BY \[r2\]\.\[k\] ASC OFFSET 0 ROWS\).*
+
 query I
 SELECT id FROM rs_on.dbo.rs_t WHERE g IN (SELECT g FROM rs_on.dbo.rs_u ORDER BY k) ORDER BY id;
 ----

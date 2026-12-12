@@ -6,10 +6,12 @@
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/day_ticks.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "tds/encoding/datetime_encoding.hpp"
 #include "utf8proc_wrapper.hpp"
 
@@ -67,16 +69,97 @@ void AddDiffParameter(TableFunction &function) {
 FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const char *function) {
 	std::string text = given;
 	if (text.empty()) {
-		Value value;
-		if (context.TryGetCurrentSetting("mssql_backup_fuzzy", value) && !value.IsNull()) {
-			text = value.ToString();
-		}
+		text = MSSQLSettingString(context, "mssql_backup_fuzzy");
 	}
 	FuzzyMode mode = FuzzyMode::Warn;
 	if (!text.empty() && !ParseFuzzyMode(text, mode)) {
 		throw InvalidInputException("%s: fuzzy '%s' is not 'warn', 'error' or 'ignore'", function, text);
 	}
 	return mode;
+}
+
+void AddRecoveryParameter(TableFunction &function) {
+	function.GetSignature().AddKeywordOnly("recovery", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+}
+
+bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &named,
+						 const std::vector<std::string> &paths) {
+	auto it = named.find("recovery");
+	if (it != named.end() && !it->second.IsNull()) {
+		return it->second.GetValue<bool>();
+	}
+	return paths.size() == 1 && AttachedRecovery(context, paths.front());
+}
+
+std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
+													  const std::string &what) {
+	BindFiles bound(catalog.Binding());
+	// Built once per opened backup: the copy's whole model only for the build.
+	auto stage = catalog.opened.backup->RecoveredIfBuilt();
+	if (!stage) {
+		stage = StatementRecovered(context, catalog.opened, *WholeModel(catalog, what));
+	}
+	catalog.tables = stage->tables.get();
+	if (catalog.attached_final) {
+		catalog.model = catalog.attached_final;	 // its ATTACH's, filtered as its entries are
+	} else if (catalog.objects || catalog.wants_schema) {
+		// An attached backup's filters kept over the final catalog (an ATTACH without recovery, a call with it).
+		auto model = std::make_shared<CatalogModel>(*stage->model);
+		FilterModel(*model, catalog.objects, catalog.wants_schema);
+		catalog.model = std::move(model);
+	} else {
+		catalog.model = stage->model;
+	}
+	return stage;
+}
+
+// Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
+// precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
+// changed no catalog row of are.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
+	// The units as sets: their order is the catalog rows' as read, which a split of sysallocunits in the tail changes.
+	std::vector<uint64_t> units_a = BaseUnitsOf(a), units_b = BaseUnitsOf(b);
+	std::sort(units_a.begin(), units_a.end());
+	std::sort(units_b.begin(), units_b.end());
+	if (units_a != units_b || a.columns.size() != b.columns.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.columns.size(); i++) {
+		const CatalogColumn &x = a.columns[i], &y = b.columns[i];
+		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
+			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
+			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
+			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t) {
+	const RecoveredBackup &s = *stage;
+	// Honest: recovered (owner 2026-12-06); its verdict alone when the entry keeps it, no pages (step 1.5b).
+	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		if (s.unrecoverable.count(unit) || (table && table->unrecoverable.count(unit))) {
+			return "unrecoverable";
+		}
+		covered = covered && !KeepsFromRecovery(s, unit);
+	}
+	return covered ? "recovered" : std::string();
+}
+
+bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		if (s.unrecoverable.count(unit)) {
+			return true;
+		}
+		covered = covered && !KeepsFromRecovery(s, unit);
+	}
+	return covered;
 }
 
 void AddFuzzyParameter(TableFunction &function) {
@@ -98,31 +181,54 @@ std::string FuzzyParameterOf(const named_argument_map_t &named, const char *func
 
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo) {
+							   const char *function, const UnitRecords &records, FuzzinessMemo *memo,
+							   const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return TableFuzziness();
 	}
-	const TableFuzziness fuzzy = memo ? memo->Of(tail, units, pages) : FuzzinessOf(tail, units, pages);
+	const uint64_t budget = OpenedBackup::ShowingPageBudget(context);
+	ReservedBytes memory(BufferManager::GetBufferManager(context), name + "'s fuzzy status");
+	const auto hold = OpenedBackup::ShowingHold(context, memory);
+	TableFuzziness fuzzy;
+	try {
+		fuzzy = memo ? memo->Of(tail, units, pages, records, budget, hold)
+					 : FuzzinessOf(tail, units, pages, records, budget, hold);
+	} catch (FormatError &e) {
+		// The status reads the tail again (its units' records through the map): a remote file changed or cut short
+		// since the first read fails here, and is the tail's failure, worded as CheckStatementFuzzy words it (review
+		// of #748: it left with no function's name and failed a read under 'warn').
+		if (mode == FuzzyMode::Error) {
+			throw InvalidInputException(
+				"%s: %s: the backup's log tail is not read, so whether the table is consistent is unknown "
+				"(fuzzy := 'error'): %s",
+				function, name, e.what());
+		}
+		DUCKDB_LOG_WARNING(context, "%s: %s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
+						   name, e.what());
+		return TableFuzziness();
+	}
 	if (fuzzy.Consistent()) {
 		return fuzzy;
 	}
 	const std::string what = StringUtil::Format(
 		"%s is %s in this backup: %u transaction(s) open at its LastLSN changed it (their changes may show), "
 		"%u finished transaction(s) changed pages after their copy (those changes are missing); its rows are "
-		"each page's as the backup copied it",
-		name, fuzzy.Status(), fuzzy.open_transactions, fuzzy.stale_transactions);
+		"each page's as the backup copied it%s",
+		name, fuzzy.Status(), fuzzy.open_transactions, fuzzy.stale_transactions,
+		not_recovered.empty() ? std::string() : " (not recovered: " + not_recovered + ")");
 	if (mode == FuzzyMode::Error) {
 		throw InvalidInputException(
 			"%s: %s. Refused (fuzzy := 'error'); fuzzy := 'warn' reads it anyway, as SQL Server would before "
-			"recovery (spec 090 replays the tail)",
-			function, what);
+			"recovery%s",
+			function, what, not_recovered.empty() ? "; recovery := true reads it as RESTORE gives it" : "");
 	}
 	DUCKDB_LOG_WARNING(context, "%s: %s (fuzzy := 'error' refuses it)", function, what);
 	return fuzzy;
 }
 
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
-						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function) {
+						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
+						 const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return;
 	}
@@ -143,7 +249,8 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	}
 	if (tail) {
 		CheckFuzzyUnits(context, *tail, *catalog.pages->store, units, name, mode, function,
-						&catalog.opened.backup->Fuzziness());
+						catalog.opened.backup->UnitRecordsOf(context), &catalog.opened.backup->Fuzziness(),
+						not_recovered);
 	}
 }
 
@@ -164,7 +271,7 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 	throw PendingPageError(
 		"backup: page " + e.page.ToString() +
 			" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-			"backup), which is not replayed yet (no copy of its own -- a zero unit, a pad or none -- in a "
+			"backup), replayed only under recovery := true (no copy of its own -- a zero unit, a pad or none -- in a "
 			"backup of one data pass, the page formatted in its tail)",
 		e.store);
 }

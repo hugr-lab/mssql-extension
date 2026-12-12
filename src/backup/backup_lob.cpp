@@ -1,7 +1,12 @@
 #include "backup/backup_lob.hpp"
 
+#include "backup/backup_bytes.hpp"
 #include "backup/backup_record.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <set>
 #include <tuple>
@@ -198,6 +203,14 @@ struct Reader {
 		sink.Node(LobNode{at, slot, offset, expected, static_cast<uint8_t>(depth), static_cast<uint8_t>(type)});
 		const Expect child =
 			level == 0 ? Expect{Expect::Leaf, 0, false} : Expect{Expect::Inner, uint16_t(level - 1u), false};
+		if (sink.WantsChildren()) {
+			std::vector<PagePointer> pages;
+			pages.reserve(count);
+			for (uint16_t i = 0; i < count; i++) {
+				pages.push_back(ReadPagePointer(body, first + step * i + (wide ? 8 : 4)));
+			}
+			sink.Children(pages, level == 0);
+		}
 		uint64_t previous = 0;
 		for (uint16_t i = 0; i < count; i++) {
 			const size_t link = first + step * i;
@@ -287,6 +300,14 @@ public:
 	}
 };
 
+class NoBytes : public LobSink {
+public:
+	void Data(const uint8_t *data, size_t size) override {
+		(void)data;
+		(void)size;
+	}
+};
+
 }  // namespace
 
 OffRowPointer ParseOffRowPointer(const uint8_t *bytes, size_t size, const std::string &what) {
@@ -362,6 +383,14 @@ LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const 
 		const Expect child =
 			level == 0 ? Expect{Expect::Leaf, 0, false} : Expect{Expect::Inner, uint16_t(level - 1u), false};
 		const size_t links = (pointer.size - ROOT_HEADER) / ROOT_LINK;
+		if (sink.WantsChildren()) {
+			std::vector<PagePointer> pages;
+			pages.reserve(links);
+			for (size_t i = 0; i < links; i++) {
+				pages.push_back(ReadPagePointer(r, ROOT_HEADER + ROOT_LINK * i + 4));
+			}
+			sink.Children(pages, level == 0);
+		}
 		uint64_t previous = 0;
 		for (size_t i = 0; i < links; i++) {
 			const size_t link = ROOT_HEADER + ROOT_LINK * i;
@@ -386,6 +415,275 @@ LobValue WalkLob(const LobPageFetch &fetch, const OffRowPointer &pointer, const 
 	}
 	}
 	return value;
+}
+
+namespace {
+
+//! Thrown by LeafPages once it holds `limit` leaves: the rest of the tree is not walked.
+struct LeavesEnough {};
+
+//! A map-only walk's leaves, their pages in the walk's order; a node's children that are nodes of links read ahead
+//! (`read`, when given) before the walk reads the first: a level's pages a round, not one after another. At most
+//! `limit` leaves (LeavesEnough). With `positions`, each leaf's place among the nodes in the walk's order: an
+//! assembling walk reads a page for each node, in that order, so its n-th read is the node at n.
+class LeafPages : public LobSink {
+public:
+	LeafPages(const LobLeavesRead &read, size_t limit, bool positions)
+		: read_(read), limit_(limit), positions_(positions) {}
+	std::vector<PagePointer> pages;
+	std::vector<uint32_t> at;
+	//! The root record's length (a root pointer's value): what the value is when the walk stops at `limit`.
+	uint64_t root_length = 0;
+	bool WantsChildren() const override {
+		return static_cast<bool>(read_);
+	}
+	void Children(const std::vector<PagePointer> &children, bool leaves) override {
+		if (!leaves && children.size() > 1 && read_) {
+			read_(children);
+		}
+	}
+	void Data(const uint8_t *data, size_t size) override {
+		(void)data;
+		(void)size;
+	}
+	void Node(const LobNode &node) override {
+		if (node.depth == 0) {
+			root_length = node.length;
+		}
+		if (node.fragment_type == FRAGMENT_DATA) {
+			pages.push_back(node.page);
+			if (positions_) {
+				at.push_back(static_cast<uint32_t>(nodes_));  // nodes_ <= MAX_NODES (Reader::Count)
+			}
+			if (pages.size() >= limit_) {
+				throw LeavesEnough();
+			}
+		}
+		nodes_++;
+	}
+
+private:
+	const LobLeavesRead &read_;
+	const size_t limit_;
+	const bool positions_;
+	size_t nodes_ = 0;
+};
+
+//! LeafPages' walk: its value, the root's length where it stopped at its limit (WalkLob's errors as WalkLob's).
+LobValue MapWith(LeafPages &map, const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units,
+				 uint64_t max_bytes, const std::string &what) {
+	try {
+		return WalkLob(fetch, pointer, units, LobWalk::MapOnly, max_bytes, what, map);
+	} catch (LeavesEnough &) {
+		LobValue value;
+		value.length = pointer.form == OffRowForm::RootPointer ? map.root_length : pointer.length;
+		return value;
+	}
+}
+
+//! Where an assembling walk is among its value's leaves (LeavesReadAhead): the leaves' pages and their places among
+//! the walk's reads (LeafPages' `at`), the walk's reads so far, the next leaf, and the end of what is read ahead.
+struct LeavesAheadState {
+	std::vector<PagePointer> leaves;
+	std::vector<uint32_t> at;
+	size_t reads = 0;
+	size_t next = 0;
+	size_t read_to = 0;
+};
+
+}  // namespace
+
+LobValue MapLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units, uint64_t max_bytes,
+				   const std::string &what, const LobLeavesRead &read, std::vector<PagePointer> &leaves,
+				   size_t max_leaves) {
+	LeafPages map(read, max_leaves, false);
+	const LobValue value = MapWith(map, fetch, pointer, units, max_bytes, what);
+	leaves = std::move(map.pages);
+	return value;
+}
+
+void ReadValuesLeavesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch, const LobUnits &units,
+						   uint64_t max_bytes, const LobLeavesAhead &ahead) {
+	if (!ahead.read || ahead.window_pages == 0 || pointers.size() < 2) {
+		return;
+	}
+	// The candidates, on the calling thread: a value whose pointer says it is of min_bytes or more (the review: a job a
+	// pointer cost a task for every small value). Not one behind a root pointer, its length its root's: on 300,000 text
+	// values of 36-288 bytes every root read once more made the scan 1.2-2.5x slower (the review of #744, measured); a
+	// large one's walk reads its leaves ahead (LeavesReadAhead), text and image being of the past.
+	struct Mapped {
+		OffRowPointer pointer;
+		std::vector<PagePointer> leaves;
+	};
+	std::vector<Mapped> mapped;
+	for (const auto &bytes : pointers) {
+		try {
+			Mapped m;
+			m.pointer =
+				ParseOffRowPointer(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), "a value read ahead");
+			if (m.pointer.form != OffRowForm::RootPointer && m.pointer.length >= ahead.min_bytes) {
+				mapped.push_back(std::move(m));
+			}
+		} catch (...) {
+			// Left to its walk, which meets what is wrong with it and says it.
+		}
+	}
+	if (mapped.size() < 2) {
+		return;	 // one value: its walk reads its own ahead (LeavesReadAhead)
+	}
+	// Mapped side by side, in `ahead.runs` runs at most (LeavesAheadFor's), each run's values one after another. The
+	// window takes the leaves in the values' order, `window_pages` at most: a run stops at that many of its own values'
+	// (its later values' lie past them), a value's map with it (the review of #744: a page of values of many leaves
+	// held every one's whole list, unreserved). So a page's lists hold `runs` windows' leaves at most.
+	const size_t runs = std::min<size_t>(std::max<size_t>(1, ahead.runs), mapped.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t r = 0; r < runs; r++) {
+		const size_t from = mapped.size() * r / runs;
+		const size_t to = mapped.size() * (r + 1) / runs;
+		jobs.push_back([&, from, to]() {
+			size_t kept = 0;
+			for (size_t i = from; i < to && kept < ahead.window_pages; i++) {
+				try {
+					MapLeaves(fetch, mapped[i].pointer, units, max_bytes, "a value read ahead", ahead.read,
+							  mapped[i].leaves, ahead.window_pages - kept);
+					kept += mapped[i].leaves.size();
+				} catch (...) {
+					// No leaves (MapLeaves gives none on an error): left to its walk, which meets what failed and says
+					// it.
+				}
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	std::vector<PagePointer> window;
+	for (const auto &m : mapped) {
+		for (size_t i = 0; i < m.leaves.size() && window.size() < ahead.window_pages; i++) {
+			window.push_back(m.leaves[i]);
+		}
+	}
+	if (window.size() >= 2) {
+		ahead.read(window);
+	}
+}
+
+LobPageFetch LeavesReadAhead(const LobPageFetch &fetch, const OffRowPointer &pointer, uint64_t length,
+							 const LobUnits &units, uint64_t max_bytes, const std::string &what,
+							 const LobLeavesAhead &ahead) {
+	if (!ahead.read || ahead.window_pages == 0 || length < ahead.min_bytes) {
+		return fetch;
+	}
+	LeafPages map(ahead.read, std::numeric_limits<size_t>::max(), true);
+	try {
+		MapWith(map, fetch, pointer, units, max_bytes, what);
+	} catch (...) {
+		// Whatever the map met, the walk meets in its own order (a pending leaf before a later page's I/O error is NULL
+		// under fuzzy := 'warn', as it was) and says as it did.
+		return fetch;
+	}
+	if (map.pages.size() < 2) {
+		return fetch;
+	}
+	auto state = std::make_shared<LeavesAheadState>();
+	state->leaves = std::move(map.pages);
+	state->at = std::move(map.at);
+	const LobLeavesRead read = ahead.read;
+	const size_t window = ahead.window_pages;
+	return [fetch, read, window, state](const PagePointer &at, Page &out) {
+		LeavesAheadState &s = *state;
+		// The walk reads a page a node, in the map's order: its read at a leaf's place is that leaf (by place, not by
+		// page: an internal node may share the next leaf's page -- the review of #744), and the first of a window not
+		// yet read has it read before it.
+		if (s.next < s.leaves.size() && s.at[s.next] == s.reads++) {
+			if (s.next >= s.read_to) {
+				s.read_to = std::min(s.leaves.size(), s.next + window);
+				read(std::vector<PagePointer>(s.leaves.begin() + static_cast<std::ptrdiff_t>(s.next),
+											  s.leaves.begin() + static_cast<std::ptrdiff_t>(s.read_to)));
+			}
+			s.next++;
+		}
+		fetch(at, out);
+	};
+}
+
+namespace {
+
+//! MapLobLeaves' sink: the leaves with their places, each one's parent the last node of links one level up (a node is
+//! handed over before its children); a leaf ending where its parent ends is its last link (links ascend to it).
+class LeafMap : public LobSink {
+public:
+	LeafMap(const LobLeavesRead &read, const OffRowPointer &pointer) : read_(read), pointer_(pointer) {}
+	std::vector<LobLeaf> leaves;
+	bool small = false;
+	bool WantsChildren() const override {
+		return static_cast<bool>(read_);
+	}
+	void Children(const std::vector<PagePointer> &children, bool leaves_named) override {
+		if (!leaves_named && children.size() > 1 && read_) {
+			read_(children);
+		}
+	}
+	void Data(const uint8_t *data, size_t size) override {
+		(void)data;
+		(void)size;
+	}
+	void Node(const LobNode &node) override {
+		if (node.fragment_type == FRAGMENT_SMALL_ROOT) {
+			small = true;
+		}
+		if (node.fragment_type != FRAGMENT_DATA) {
+			ends_.resize(static_cast<size_t>(node.depth) + 1, std::numeric_limits<uint64_t>::max());
+			ends_[node.depth] = node.offset + node.length;
+			return;
+		}
+		LobLeaf leaf;
+		leaf.page = node.page;
+		leaf.slot = node.slot;
+		leaf.offset = node.offset;
+		leaf.length = node.length;
+		const uint64_t end = node.offset + node.length;
+		if (node.depth >= 1 && node.depth - 1u < ends_.size()) {
+			leaf.last = end == ends_[node.depth - 1u];
+		} else {
+			// Under the in-row pointer: an in-row root's last link ends at its length; a row-overflow pointer's one
+			// leaf holds exactly what it claims.
+			leaf.last = pointer_.form == OffRowForm::InRowRoot && end == pointer_.length;
+		}
+		leaves.push_back(leaf);
+	}
+
+private:
+	const LobLeavesRead &read_;
+	const OffRowPointer &pointer_;
+	std::vector<uint64_t> ends_;  // by depth, the end of the last node of links handed over (max: none at that depth)
+};
+
+}  // namespace
+
+std::vector<LobLeaf> MapLobLeaves(const LobPageFetch &fetch, const OffRowPointer &pointer, const LobUnits &units,
+								  uint64_t max_bytes, const std::string &what, const LobLeavesRead &read, bool *small) {
+	LeafMap map(read, pointer);
+	WalkLob(fetch, pointer, units, LobWalk::MapOnly, max_bytes, what, map);
+	if (small) {
+		*small = map.small;
+	}
+	return std::move(map.leaves);
+}
+
+const uint8_t *ReadLobLeaf(const LobPageFetch &fetch, uint64_t unit, const LobLeaf &leaf, const std::string &what,
+						   Page &page) {
+	NoBytes none;
+	Reader reader(fetch, LobWalk::Assemble, what, none);
+	reader.unit = unit;
+	const ByteReader body = reader.Fragment(leaf.page, leaf.slot, page);
+	const uint16_t type = body.U16(12);
+	reader.CheckType(leaf.page, leaf.slot, body, type, leaf.length, Expect{Expect::Leaf, 0, leaf.last});
+	// As Reader::Leaf: at least what its parent claims, more only as its parent's last link.
+	const size_t size = body.Size() - 14u;
+	if (size < leaf.length || (size != leaf.length && !leaf.last)) {
+		reader.Fail(leaf.page, leaf.slot,
+					"holds " + std::to_string(size) + " bytes where its parent claims " + std::to_string(leaf.length));
+	}
+	return body.Bytes(14, static_cast<size_t>(leaf.length));
 }
 
 std::string ReadLobValue(const LobPageFetch &fetch, const std::string &pointer, uint64_t lob_unit,

@@ -60,7 +60,15 @@ FROM mssql_scan_params('sqlserver',
     '@ts datetime, @c varchar(8)');
 ```
 
-Derived declarations: `BOOLEAN` → `bit`, `TINYINT`/`SMALLINT` → `smallint`, `UTINYINT` → `tinyint`, `INTEGER` → `int`, `BIGINT` → `bigint`, `HUGEINT` → `decimal(38,0)`, `FLOAT` → `real`, `DOUBLE` → `float`, `DECIMAL(p,s)` → `decimal(p,s)`, `DATE` → `date`, `TIME` → `time(6)`, `TIMESTAMP` → `datetime2(6)` (`_S`/`_MS`/`_NS` → `datetime2(0/3/7)`), `TIMESTAMP WITH TIME ZONE` → `datetimeoffset(6)`, `BLOB` → `varbinary(max)`, `UUID` → `uniqueidentifier`, `VARCHAR` → `nvarchar(4000)` (or `nvarchar(max)` past 4000 bytes), `MSSQL_VARCHAR(n)` / `MSSQL_NVARCHAR(n)` → `varchar(n)` / `nvarchar(n)`. A bare `NULL` has no type — cast it (`NULL::INTEGER`); a LIST or STRUCT value cannot travel as a scalar parameter; a key must be a T-SQL identifier (letters, digits, `_`).
+Derived declarations: `BOOLEAN` → `bit`, `TINYINT`/`SMALLINT` → `smallint`, `UTINYINT` → `tinyint`, `INTEGER` → `int`, `BIGINT` → `bigint`, `HUGEINT` → `decimal(38,0)`, `FLOAT` → `real`, `DOUBLE` → `float`, `DECIMAL(p,s)` → `decimal(p,s)`, `DATE` → `date`, `TIME` → `time(6)`, `TIMESTAMP` → `datetime2(6)` (`_S`/`_MS`/`_NS` → `datetime2(0/3/7)`), `TIMESTAMP WITH TIME ZONE` → `datetimeoffset(6)`, `BLOB` → `varbinary(max)`, `UUID` → `uniqueidentifier`, `VARCHAR` → `nvarchar(4000)` (or `nvarchar(max)` past 4000 bytes), `MSSQL_VARCHAR(n)` / `MSSQL_NVARCHAR(n)` → `varchar(n)` / `nvarchar(n)`, `FLOAT[n]` → `vector(n)` (SQL Server 2025). A bare `NULL` has no type — cast it (`NULL::INTEGER`); a LIST, STRUCT or other array value cannot travel as a scalar parameter (a `DOUBLE[n]` is refused with `::FLOAT[n]` named); a key must be a T-SQL identifier (letters, digits, `_`).
+
+A `vector(n)` parameter keeps every float32 bit: it travels as the vector's bytes when the server granted the vector wire form at login (`mssql_vector_support`), and as its text otherwise, which the server converts exactly. A `vector(n, float16)` declaration gets the text, which the server rounds to float16:
+
+```sql
+FROM mssql_scan_params('sqlserver',
+    'SELECT TOP (5) id FROM dbo.docs ORDER BY VECTOR_DISTANCE(''cosine'', embedding, @q)',
+    {'q': [0.12, -0.5, 0.33]::FLOAT[3]});
+```
 
 ### mssql_scan_unsafe() / mssql_scan_params_unsafe()
 

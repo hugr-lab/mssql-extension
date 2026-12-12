@@ -163,7 +163,7 @@ SELECT d FROM mssql_scan_unsafe('su', 'SELECT CAST(1.5 AS decimal(10,2)) AS d', 
 statement error
 SELECT d FROM mssql_scan_unsafe('su', 'SELECT CAST(1.5 AS decimal(10,2)) AS d', columns := {'d': 'DECIMAL(12,2)'});
 ----
-mssql_scan_unsafe: the statement returned
+mssql_scan_unsafe: the statement's result does not fit the columns declared for it: column 1 "d" is declared DECIMAL(12,2), and the server sent decimal(10, 2) (read as DECIMAL(10,2))
 
 # Declared types are parsed once per process -- built-in ones and the MSSQL
 # labels. A user type is parsed every time: redefined, it reads as its new
@@ -185,7 +185,7 @@ CREATE TYPE su_id AS INTEGER;
 statement error
 SELECT big FROM mssql_scan_unsafe('su', 'SELECT big FROM dbo.su_t WHERE id = 1', columns := {'big': 'su_id'});
 ----
-cannot read
+column 1 "big" is declared INTEGER, and the server sent bigint (read as BIGINT)
 
 statement ok
 DROP TYPE su_id;
@@ -213,22 +213,29 @@ MSSQL_NVARCHAR(20)
 statement ok
 DROP TYPE su_name;
 
-# A shape the stream does not fit fails when the query runs, naming both.
+# A shape the stream does not fit fails when the query runs, naming the column, its declared type and the
+# server's (issue #554: the message listed both shapes whole, 71 types each in the report).
 statement error
 SELECT * FROM mssql_scan_unsafe('su', 'SELECT big FROM dbo.su_t', columns := {'big': 'INTEGER'});
 ----
-cannot read; statement: SELECT big FROM dbo.su_t
+<REGEX>:.*does not fit the columns declared for it: column 1 "big" is declared INTEGER, and the server sent bigint \(read as BIGINT\)\. Statement: SELECT big FROM dbo\.su_t\..*sp_refreshview.*
 
 statement error
 SELECT * FROM mssql_scan_unsafe('su', 'SELECT id, name FROM dbo.su_t', columns := {'id': 'INTEGER'});
 ----
-cannot read
+it returned 2 column(s), and 1 are declared
 
 # A datetime (microseconds) is not a TIMESTAMP_NS's unit: refused, not read 1000x off.
 statement error
 SELECT * FROM mssql_scan_unsafe('su', 'SELECT dt FROM dbo.su_t', columns := {'dt': 'TIMESTAMP_NS'});
 ----
-cannot read
+column 1 "dt" is declared TIMESTAMP_NS, and the server sent datetime (read as TIMESTAMP)
+
+# More than three columns that do not fit: three named, the rest counted.
+statement error
+SELECT * FROM mssql_scan_unsafe('su', 'SELECT id, big, id AS id2, big AS big2, id AS id3 FROM dbo.su_t', columns := {'id': 'VARCHAR', 'big': 'INTEGER', 'id2': 'VARCHAR', 'big2': 'INTEGER', 'id3': 'VARCHAR'});
+----
+<REGEX>:.*column 1 "id".*; column 2 "big".*; column 3 "id2".*; and 2 more\..*
 
 # columns is required (DuckDB's binder: a keyword without a default), and is
 # a STRUCT of type names.

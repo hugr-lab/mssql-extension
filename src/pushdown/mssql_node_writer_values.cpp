@@ -1,4 +1,4 @@
-#include "codec/datetime_codec.hpp"
+#include "codec/literal_format.hpp"
 #include "pushdown/mssql_node_writer.hpp"
 #include "pushdown/mssql_sql_writer.hpp"
 
@@ -56,10 +56,11 @@ bool NodeWriter::TypedLiteralFor(const LogicalType &target, const std::string &p
 	if (!cast_value) {
 		return Veto("constant " + expr.ToString() + " does not cast to " + target.ToString());
 	}
-	if (!codec::datetime::ServerHoldsTemporal(*cast_value)) {
+	if (!codec::ServerHoldsValue(*cast_value)) {
 		// Issue #447: 'infinity' / a year past 9999 -- no server value
 		// compares with it as DuckDB's do; the statement stays with DuckDB.
-		return Veto("constant " + expr.ToString() + " is outside SQL Server's date range");
+		// So does a float's NaN / infinity, which no literal says (review of #766).
+		return Veto("constant " + expr.ToString() + " is no value SQL Server holds");
 	}
 	out = std::move(*cast_value);
 	return true;
@@ -78,8 +79,8 @@ bool NodeWriter::StringLiteralFor(ComparableKind kind, const LogicalType &target
 	if (!cast_value) {
 		return Veto("constant '" + literal.text + "' does not cast to " + target.ToString());
 	}
-	if (!codec::datetime::ServerHoldsTemporal(*cast_value)) {
-		return Veto("constant '" + literal.text + "' is outside SQL Server's date range");
+	if (!codec::ServerHoldsValue(*cast_value)) {
+		return Veto("constant '" + literal.text + "' is no value SQL Server holds");
 	}
 	out = std::move(*cast_value);
 	return true;
@@ -103,6 +104,9 @@ bool NodeWriter::NumericLiteralFor(ComparableKind kind, const LogicalType &targe
 	auto back = cast_value->DefaultTryCastAs(original.type(), nullptr, true);
 	if (!back || !Value::NotDistinctFrom(*back, original)) {
 		return Veto("constant " + literal.text + " is not exact in " + peer_name);
+	}
+	if (!codec::ServerHoldsValue(*cast_value)) {
+		return Veto("constant " + literal.text + " is no value SQL Server holds");	// 1e400 is DOUBLE's infinity
 	}
 	out = std::move(*cast_value);
 	return true;
@@ -267,6 +271,10 @@ bool NodeWriter::WriteTableColumn(idx_t index, Operand &out) {
 	// A derived table's integer SUM: decimal(38,0) on the wire, HUGEINT here.
 	out.result_type = cast_of_[index].id() != LogicalTypeId::INVALID ? cast_of_[index] : LogicalType::INVALID;
 	out.cast_result = cast_of_[index].id() != LogicalTypeId::INVALID;
+	// It stays a division / floating-point aggregate outside its node, as a scalar subquery's result does: an
+	// aggregate over it would count the server's NULL where DuckDB has inf (review of #760).
+	out.division = divergent_of_[index];
+	out.approximate = divergent_of_[index];
 	return true;
 }
 
@@ -534,6 +542,34 @@ static void UnifiedResult(const std::vector<Operand> &operands, const Operand &p
 	}
 }
 
+//! Constants only, each an integer literal or NULL, one at least not NULL: the type DuckDB gives the expression into
+//! `type` -- its literals' own (Literal::ToValue: INTEGER, BIGINT past INTEGER's range, -2147483648 included), the
+//! wider of them. False for anything else (a decimal or a string literal, a literal past BIGINT's range).
+static bool IntegerLiteralsType(const std::vector<Operand> &operands, LogicalType &type) {
+	bool any = false;
+	bool wide = false;
+	for (auto &operand : operands) {
+		if (!operand.constant || operand.constant->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		auto &literal = operand.constant->Cast<ConstantExpression>().GetLiteral();
+		if (literal.IsNull()) {
+			continue;
+		}
+		if (literal.kind != LiteralKind::INTEGER) {
+			return false;
+		}
+		const auto id = literal.ToValue().type().id();
+		if (id != LogicalTypeId::INTEGER && id != LogicalTypeId::BIGINT) {
+			return false;
+		}
+		any = true;
+		wide = wide || id == LogicalTypeId::BIGINT;
+	}
+	type = wide ? LogicalType::BIGINT : LogicalType::INTEGER;
+	return any;
+}
+
 bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, bool consumes_null) {
 	if (consumes_null && AnyDivision(operands)) {
 		// COALESCE(x / 0, -1) is -1 there, inf here: the recorded NULL would
@@ -541,8 +577,17 @@ bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, bool con
 		return Veto("a division under COALESCE / NULLIF");
 	}
 	const Operand *peer = FirstTyped(operands);
+	Operand literals;
 	if (!peer) {
-		return Veto("an expression of constants only");
+		// Integer literals only (q12's `sum(CASE … THEN 1 ELSE 0 END)`): each is typed as DuckDB types the
+		// expression, an int / bigint parameter or CAST, and the server's CASE / COALESCE is that type too.
+		if (!IntegerLiteralsType(operands, literals.type)) {
+			return Veto("an expression of constants only");
+		}
+		literals.kind = ComparableKind::ExactNumeric;
+		literals.result_type = literals.type;
+		literals.sql = "integer literals";
+		peer = &literals;
 	}
 	if (peer->kind == ComparableKind::None || peer->type.id() == LogicalTypeId::INVALID) {
 		return Veto("an expression over " + peer->sql);

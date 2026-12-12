@@ -9,7 +9,6 @@
 #include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
-#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
@@ -77,32 +76,29 @@ static string NormalizeTransactionIsolation(const string &raw) {
 // Value::GetValue<bool>() reads a VARCHAR through an int8 cast and refuses
 // 'true', so a string goes through DuckDB's own string-to-boolean cast instead
 // -- the one `SET` uses: true/false, t/f, yes/no, y/n, 1/0, any case.
-// A NULL never gets here: DuckDB's binder refuses it for every ATTACH option.
+// Any other type (DuckLake's META_ options keep theirs: an INTEGER 1) goes through the same cast, and a value it
+// cannot take is refused naming the option, not by DuckDB's cast error, which names none.
+// A NULL never gets here: DuckDB's binder refuses it for every ATTACH option, and DuckLake writes a NULL in its map
+// as the literal NULL in the ATTACH it builds.
 static bool BooleanAttachOption(const string &name, const Value &value) {
-	if (value.type().id() != LogicalTypeId::VARCHAR) {
-		return value.GetValue<bool>();
-	}
-	const auto &text = StringValue::Get(value);
-	bool result = false;
-	if (!TryCast::Operation(string_t(text), result, false)) {
+	const auto result = value.DefaultTryCastAs(LogicalType::BOOLEAN);
+	if (!result) {
 		throw InvalidInputException(
-			"MSSQL Error: ATTACH option '%s' expects a boolean (true/false, yes/no, 1/0), got '%s'", name, text);
+			"MSSQL Error: ATTACH option '%s' expects a boolean (true/false, yes/no, 1/0), got '%s'", name,
+			value.ToString());
 	}
-	return result;
+	return BooleanValue::Get(*result);
 }
 
 // The integer peer (issue #324): `min_connections 4` or, through DuckLake's
 // METADATA_PARAMETERS, `'4'`.
 static int64_t IntegerAttachOption(const string &name, const Value &value) {
-	if (value.type().id() != LogicalTypeId::VARCHAR) {
-		return value.GetValue<int64_t>();
+	const auto result = value.DefaultTryCastAs(LogicalType::BIGINT);
+	if (!result) {
+		throw InvalidInputException("MSSQL Error: ATTACH option '%s' expects an integer, got '%s'", name,
+									value.ToString());
 	}
-	const auto &text = StringValue::Get(value);
-	int64_t result = 0;
-	if (!TryCast::Operation(string_t(text), result, false)) {
-		throw InvalidInputException("MSSQL Error: ATTACH option '%s' expects an integer, got '%s'", name, text);
-	}
-	return result;
+	return BigIntValue::Get(*result);
 }
 
 namespace {
@@ -134,6 +130,7 @@ struct MSSQLAttachOptions {
 	int8_t native_types = -1;	   // mssql_catalog_native_types per catalog
 	int8_t client_transcode = -1;  // Spec 092: mssql_client_transcode per catalog
 	int8_t spatial_validate = -1;  // Spec 093 T6: mssql_spatial_validate per catalog
+	bool skip_on_error = false;	   // Issue #752: a listing that cannot read the catalog goes on without it
 	bool lazy_validation = false;  // Spec 047 (US2): opt out of eager creds check
 	bool preload = false;		   // Issue #324: preload the catalog at ATTACH
 	int64_t min_connections = -1;  // Issue #324: ATTACH-level mssql_min_connections
@@ -231,6 +228,10 @@ static bool TakeSwitchOption(const string &lower_name, const string &name, const
 		out.lazy_validation = BooleanAttachOption(name, value);
 	} else if (lower_name == "preload") {
 		out.preload = BooleanAttachOption(name, value);
+	} else if (lower_name == "skip_on_error") {
+		// Issue #752: MSSQLCatalog::ListGuarded -- listings of every catalog (duckdb_tables(), SHOW ALL
+		// TABLES) go on without this one when its metadata cannot be read.
+		out.skip_on_error = BooleanAttachOption(name, value);
 	} else if (lower_name == "min_connections" || lower_name == "minconnections") {
 		out.min_connections = IntegerAttachOption(name, value);
 		if (out.min_connections < 0) {
@@ -362,11 +363,7 @@ static MSSQLDatetime2Read ResolveDatetime2Read(ClientContext &context, const MSS
 									  : "MSSQL ATTACH error: the datetime2_7_as of the connection's secret, "
 										"connection string or URI");
 	}
-	Value datetime2_7_as;
-	if (context.TryGetCurrentSetting("mssql_datetime2_7_as", datetime2_7_as) && !datetime2_7_as.IsNull()) {
-		return ParseDatetime2Read(datetime2_7_as.ToString(), "mssql_datetime2_7_as");
-	}
-	return MSSQLDatetime2Read::Nanoseconds;
+	return ParseDatetime2Read(MSSQLSettingString(context, "mssql_datetime2_7_as"), "mssql_datetime2_7_as");
 }
 
 static void ApplyDefaultSchema(const MSSQLAttachOptions &attach, MSSQLConnectionInfo &connection_info) {
@@ -541,25 +538,19 @@ static MSSQLCatalogStartup BuildCatalogStartup(ClientContext &context, const MSS
 	if (attach.remote_pushdown >= 0) {
 		startup.remote_pushdown = attach.remote_pushdown == 1;
 	} else {
-		Value remote_pushdown;
-		startup.remote_pushdown = context.TryGetCurrentSetting("mssql_remote_pushdown", remote_pushdown) &&
-								  !remote_pushdown.IsNull() && remote_pushdown.GetValue<bool>();
+		startup.remote_pushdown = MSSQLSettingBool(context, "mssql_remote_pushdown");
 	}
 	startup.native_types = attach.native_types;
 	startup.spatial_validate = attach.spatial_validate;
+	startup.skip_on_error = attach.skip_on_error;
 	if (attach.client_transcode >= 0) {
 		startup.client_transcode = attach.client_transcode == 1;
 	} else {
-		Value client_transcode;
-		startup.client_transcode = !context.TryGetCurrentSetting("mssql_client_transcode", client_transcode) ||
-								   client_transcode.IsNull() || client_transcode.GetValue<bool>();
+		startup.client_transcode = MSSQLSettingBool(context, "mssql_client_transcode");
 	}
 	startup.datetime2_read = datetime2_read;  // decided before the network
 	startup.geometry_as = attach.geometry_as;
-	Value dml_platform;
-	if (context.TryGetCurrentSetting("mssql_test_dml_platform", dml_platform) && !dml_platform.IsNull()) {
-		startup.dml_platform = StringUtil::Lower(dml_platform.ToString());
-	}
+	startup.dml_platform = StringUtil::Lower(MSSQLSettingString(context, "mssql_test_dml_platform"));
 	return startup;
 }
 

@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <exception>
 #include <initializer_list>
+#include <limits>
+#include <map>
+#include <mutex>
 #include <set>
 
 namespace duckdb {
@@ -240,6 +243,43 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 			runs.back().to = i + 1;
 		}
 	}
+	// Spec 090 over recovered pages: a page the tail last laid out for no rows -- an index's interior page a split
+	// laid out (the oracle's ddl_window: a catalog table's) -- that recovery holds no state of is passed over, as a
+	// recovered table's scan passes it (RecoveredPages::rowless), and so is any of a catalog table read as copied
+	// (`as_copied`, as the copy's catalog is read). Any other page with no state and no copy of its own is refused:
+	// passed over, its rows would be missing from the final catalog (review of PR 2). A page that does not decrypt is
+	// no such page.
+	const RecoveredPages *recovered = store.Recovered();
+	if (recovered) {
+		auto u = recovered->Meta().unrecovered.find(unit.auid);
+		if (u != recovered->Meta().unrecovered.end()) {
+			throw FormatError("backup: the catalog table " + table + " could not be recovered (" + u->second +
+							  "): the final catalog would hold its rows as copied beside recovered ones");
+		}
+	}
+	const bool as_copied = recovered && recovered->Meta().as_copied.count(unit.auid);
+	// A FormatError, not a pending page's: the recovered pages do not change, so the recovery keeps it.
+	auto passed_over = [&](const PagePointer &at, const FormatError &e) {
+		if (!as_copied && !recovered->Meta().rowless.count(RecoveredPages::Key(at.file, at.page))) {
+			throw FormatError("backup: " + table + ": page " + at.ToString() +
+							  " holds rows of it that recovery has no state of (" + e.what() + ")");
+		}
+		return false;
+	};
+	auto read_in = [&](const ExtentCopy &extent, const PagePointer &at, Page &out) {
+		if (!recovered) {
+			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
+		}
+		try {
+			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
+		} catch (UnreadablePageError &) {
+			throw;
+		} catch (PendingPageError &e) {
+			return passed_over(at, e);
+		} catch (ZeroCopyError &e) {
+			return passed_over(at, e);
+		}
+	};
 	constexpr size_t WINDOW = 32;  // extents: 2 MB of pages held at once
 	Page page;
 	for (size_t w = 0; w < runs.size(); w += WINDOW) {
@@ -271,7 +311,7 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 			}
 			if (live[k]) {
 				for (size_t i = r.from; i < r.to; i++) {
-					if (ReadUnitDataPageIn(store, copies[k], unit, pages[i], table, page)) {
+					if (read_in(copies[k], pages[i], page)) {
 						page_fn(page);
 					}
 				}
@@ -292,7 +332,7 @@ void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std
 					}
 					have_extent = true;
 				}
-				if (ReadUnitDataPageIn(store, extent, unit, pages[i], table, page)) {
+				if (read_in(extent, pages[i], page)) {
 					page_fn(page);
 				}
 			}
@@ -1059,14 +1099,172 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 	return layout;
 }
 
+//! The model's base tables the bootstrap warms by their object ids, as they are on 2019, 2022 and 2025 (sysseobjvalues,
+//! sysscalartypes, sysclsobjs), the ones every model reads: once an opened backup, where the model is built every
+//! statement.
+static const int32_t BOOTSTRAP_WARMED_IDS[] = {9, 50, 64};
+
+static bool WarmedWithBootstrap(int32_t object_id) {
+	for (const int32_t id : BOOTSTRAP_WARMED_IDS) {
+		if (id == object_id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! `jobs` side by side, every error of theirs left to the reads that follow (RunSideBySide lets none escape a job).
+//! Each range a warm-up reads they read too -- but a wrong id's (WarmedWithBootstrap), which no read needs --, so an
+//! error that matters is raised there: a format error named by its table, an interrupt, an internal error, a failed
+//! fetch after the read's own retries. Raised here, a fetch that failed once would fail an open whose read of the
+//! range succeeds, or one that never reads it (the review of #725). Those that are no format error are reported
+//! (ReportWarmUpErrors: the DuckDB layer logs the first that is not I/O, which the reads may not meet again).
+static void RunWarmUp(std::vector<std::function<void()>> &jobs) {
+	std::mutex lock;
+	std::vector<std::exception_ptr> errors;
+	for (auto &job : jobs) {
+		std::function<void()> warm = std::move(job);
+		job = [warm, &lock, &errors]() {
+			try {
+				warm();
+			} catch (FormatError &) {
+				// The table's own read names it.
+			} catch (...) {
+				std::lock_guard<std::mutex> guard(lock);
+				errors.push_back(std::current_exception());
+			}
+		};
+	}
+	RunSideBySide(jobs);
+	ReportWarmUpErrors(errors);
+}
+
+//! The extents `pages` lie in, ascending, each once.
+static std::vector<ExtentId> ExtentsOf(const std::vector<PagePointer> &pages) {
+	std::vector<ExtentId> out;
+	out.reserve(pages.size());
+	for (const auto &p : pages) {
+		ExtentId e;
+		e.file = p.file;
+		e.extent = p.page / PAGES_PER_EXTENT;
+		out.push_back(e);
+	}
+	std::sort(out.begin(), out.end());
+	out.erase(std::unique(out.begin(), out.end()), out.end());
+	return out;
+}
+
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units, size_t max_extents) {
+	if (!WarmUpsPay()) {
+		return;	 // read one after another, or kept by nothing: the tables' own reads read them once
+	}
+	std::vector<std::vector<PagePointer>> pages(units.size());
+	std::vector<std::function<void()>> jobs;
+	// With the IAM chains, the extents of each unit's first and root pages (sysallocunits names them): a small table's
+	// pages, which its IAM page would name a round of fetches later.
+	std::set<std::pair<uint16_t, uint32_t>> named;
+	for (size_t i = 0; i < units.size(); i++) {
+		if (units[i]) {
+			jobs.push_back([&, i]() { pages[i] = UnitPages(store, *units[i]); });
+			for (const PagePointer *p : {&units[i]->first_page, &units[i]->root_page}) {
+				if (!p->IsNull() &&
+					named.insert(std::make_pair(p->file, p->page - p->page % PAGES_PER_EXTENT)).second) {
+					const PagePointer at = *p;
+					jobs.push_back([&store, at]() {
+						ExtentCopy copy;
+						store.LoadExtent(at.file, at.page, copy);
+					});
+				}
+			}
+		}
+	}
+	RunWarmUp(jobs);
+	// Spec 097 task 6: every extent the chains list, asked of the index -- spread over half the pass's cache blocks
+	// with what was read, the pass is swept, and what the chains list there is then placed and fetched. The second
+	// round below runs all the same (the review of #736): the extents in a pass no sweep read -- a stripe's other
+	// family under the half, a differential's full, a pass mapped by its headers -- are warmed as with none, and a
+	// swept pass's are decoded from the cache, or fetched side by side again where the cache let them go (a pass
+	// swept explicitly, larger than the cache).
+	std::vector<PagePointer> listed;
+	for (const auto &unit_pages : pages) {
+		listed.insert(listed.end(), unit_pages.begin(), unit_pages.end());
+	}
+	const std::vector<ExtentId> wanted = ExtentsOf(listed);
+	// Nothing escapes the sweeper but an interrupt (SweepSearchedPasses, PassSweeper's contract), which ends the open:
+	// were it caught here, the reads that follow, which ask for none, would read on one round trip at a time (the
+	// second review of #736).
+	if (!wanted.empty()) {
+		SweepWhenWanted(store.Index(), wanted);
+	}
+	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it. The extents
+	// read with the chains are not read again.
+	std::map<std::pair<uint16_t, uint32_t>, std::vector<PagePointer>> extents;
+	for (const auto &unit_pages : pages) {
+		size_t taken = 0;
+		for (const auto &p : unit_pages) {
+			auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+			if (named.count(key)) {
+				continue;
+			}
+			auto it = extents.find(key);
+			if (it == extents.end()) {
+				if (taken == max_extents) {
+					continue;
+				}
+				taken++;
+				it = extents.emplace(key, std::vector<PagePointer>()).first;
+			}
+			it->second.push_back(p);
+		}
+	}
+	jobs.clear();
+	for (const auto &e : extents) {
+		const std::vector<PagePointer> *listed = &e.second;
+		jobs.push_back([&store, listed]() {
+			ExtentCopy copy;
+			for (const auto &p : *listed) {
+				if (store.LoadExtent(p.file, p.page, copy)) {
+					return;
+				}
+			}
+		});
+	}
+	RunWarmUp(jobs);
+}
+
+void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names) {
+	if (!WarmUpsPay()) {
+		return;	 // before the layouts are described for it
+	}
+	std::vector<const SysAllocUnit *> units;
+	for (const auto &name : names) {
+		const SysObject *object = tables.SystemObject(name);
+		if (!object || WarmedWithBootstrap(object->id)) {
+			continue;
+		}
+		try {
+			units.push_back(tables.FindInRowUnit(tables.BaseLayout(object->id).rowset_id));
+		} catch (FormatError &) {
+			// Its description is the table's own read's to refuse.
+		}
+	}
+	WarmUnits(store, units);
+}
+
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
-	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid);
+	const RecoveredPages *recovered = store.Recovered();
+	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
-	// carries (review of #549), and the list is built once at its size.
-	if (pages.PageCount() > store.PageCapacity()) {
-		throw FormatError("backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
-						  std::to_string(pages.PageCount()) + " pages, more than the backup's " +
-						  std::to_string(store.PageCapacity()));
+	// carries (review of #549), and the list is built once at its size. Over recovered pages, its bits redone, a unit
+	// lists the extents the tail took too, each holding a page the tail laid out (the oracle lane's 2017 load_full:
+	// 50,576 pages listed, 44,800 carried by its one data pass).
+	const uint64_t capacity = store.PageCapacity() + (recovered ? 8 * recovered->Meta().owner.size() : 0);
+	if (pages.PageCount() > capacity) {
+		throw FormatError(
+			"backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
+			std::to_string(pages.PageCount()) + " pages, more than the backup's " +
+			std::to_string(store.PageCapacity()) +
+			(recovered ? " and the tail's " + std::to_string(8 * recovered->Meta().owner.size()) : std::string()));
 	}
 	std::vector<PagePointer> out(pages.single_pages.begin(), pages.single_pages.end());
 	out.reserve(static_cast<size_t>(pages.PageCount()));
@@ -1080,6 +1278,34 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 			}
 		}
 	}
+	if (!recovered) {
+		return out;
+	}
+	// Spec 090: an IAM page the tail laid out has no copy to redo its bits over (RecoveredPages::laid_out), so a
+	// recovered unit's pages are its chain's, up to such a page, with the pages the tail laid out for it, less those it
+	// freed (their PFS byte) or gave to another unit (the last FORMAT_PAGE's), in page order, each once. A unit made in
+	// the tail (a REBUILD, a table created) has all its pages laid out there.
+	const std::vector<PagePointer> *formatted = recovered->Formatted(unit.auid);
+	if (formatted) {
+		out.insert(out.end(), formatted->begin(), formatted->end());
+	}
+	auto gone = [recovered, &unit](const PagePointer &p) {
+		const uint64_t key = RecoveredPages::Key(p.file, p.page);
+		auto a = recovered->Meta().allocated.find(key);
+		if (a != recovered->Meta().allocated.end() && !a->second) {
+			return true;
+		}
+		auto o = recovered->Meta().owner.find(key);
+		return o != recovered->Meta().owner.end() && o->second != unit.auid;
+	};
+	out.erase(std::remove_if(out.begin(), out.end(), gone), out.end());
+	std::sort(out.begin(), out.end(), [](const PagePointer &x, const PagePointer &y) {
+		return x.file != y.file ? x.file < y.file : x.page < y.page;
+	});
+	out.erase(
+		std::unique(out.begin(), out.end(),
+					[](const PagePointer &x, const PagePointer &y) { return x.file == y.file && x.page == y.page; }),
+		out.end());
 	return out;
 }
 
@@ -1311,6 +1537,27 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 			if (!chain.insert(std::make_pair(at.file, at.page)).second) {
 				throw FormatError("backup: the leaf chain of sysallocunits loops at page " + at.ToString());
 			}
+			if (store.Recovered() && chain.size() > 1) {
+				// Spec 090 over recovered pages: recovery redoes the rows, not the pages' links, so the chain past its
+				// first page may name a leaf the tail freed or gave away (review of #738): it ends there, and the rows
+				// are read by the IAM below.
+				try {
+					if (!store.Read(at.file, at.page, page) ||
+						page.header.type != static_cast<uint8_t>(PageType::Data) || page.header.level != 0 ||
+						page.header.AllocationUnit() != self_au) {
+						chain.erase(std::make_pair(at.file, at.page));
+						break;
+					}
+				} catch (FileChangedError &) {
+					throw;	// the file changed under the statement: no page's answer
+				} catch (FormatError &) {
+					chain.erase(std::make_pair(at.file, at.page));
+					break;
+				}
+				PageRows(page, l, add);
+				at = page.header.next;
+				continue;
+			}
 			store.ReadLive(at.file, at.page, page, "the leaf chain of sysallocunits");
 			if (page.header.type != static_cast<uint8_t>(PageType::Data) || page.header.level != 0) {
 				throw FormatError("backup: page " + at.ToString() +
@@ -1325,7 +1572,32 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 					"backup: page " + at.ToString() + " of the leaf chain of sysallocunits names allocation unit " +
 					std::to_string(page.header.AllocationUnit()) + ", its first page " + std::to_string(self_au));
 			}
+			const size_t before = out.allocation_units.size();
 			PageRows(page, l, add);
+			if (chain.size() == 1 && WarmUpsPay()) {
+				// Spec 097 task 6: its own row, on its first page (the units by id, its own among the first), names its
+				// IAM chain: where its extents lie spread over the file's cache blocks -- a catalog grown with its
+				// data: 266 pages of 20000 tables walked in 78 rounds of fetches, 17 of the open's 21 s at 100 ms --
+				// they are warmed side by side (WarmUnits, which may sweep the pass). Not where they lie together: the
+				// walk reads them in a few rounds, and searches side by side read up to two cache blocks more (measured
+				// on one whose catalog lies at the file's head: 4 MB, 0.6 s of a 2.8 s open over R2).
+				constexpr uint64_t SPREAD_REGIONS = 8;
+				for (size_t i = before; i < out.allocation_units.size(); i++) {
+					if (out.allocation_units[i].auid == self_au && !out.allocation_units[i].first_iam.IsNull()) {
+						const SysAllocUnit self = out.allocation_units[i];
+						bool spread = false;
+						try {
+							// Its IAM chain, read here rather than by the check below, which says what fails.
+							spread = store.Index().RegionsUnread(ExtentsOf(UnitPages(store, self))) >= SPREAD_REGIONS;
+						} catch (...) {
+						}
+						if (spread) {
+							WarmUnits(store, {&self}, std::numeric_limits<size_t>::max());
+						}
+						break;
+					}
+				}
+			}
 			at = page.header.next;
 		}
 		if (chain.empty()) {
@@ -1344,10 +1616,39 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 	}
 	{
 		std::set<std::pair<uint16_t, uint32_t>> by_iam;
+		std::vector<Page> iam_pages;
 		ForEachDataPage(store, *self, "sysallocunits", [&](const Page &page) {
 			by_iam.insert(std::make_pair(page.header.page_id.file, page.header.page_id.page));
+			if (store.Recovered()) {
+				iam_pages.push_back(page);
+			}
 		});
-		if (by_iam != chain) {
+		if (store.Recovered() && by_iam != chain) {
+			// Spec 090 PR 2, over recovered pages: the leaf chain is not redone (recovery redoes the rows, not the
+			// pages' links) -- a split in the tail laid out a leaf it does not reach, or it names one the tail freed
+			// (review of #738) --, so the rows are read by the IAM, as a recovered table's are; the boot page's first
+			// page among them.
+			if (!by_iam.count(std::make_pair(boot.first_sys_indexes.file, boot.first_sys_indexes.page))) {
+				throw FormatError("backup: the recovered IAM chain of sysallocunits does not list its first page " +
+								  boot.first_sys_indexes.ToString());
+			}
+			out.allocation_units.clear();
+			const RowsetLayout &l = BootstrapLayout("sysallocunits");
+			auto add = [&](const SystemRow &r) { AddBootstrapRow(out, "sysallocunits", r); };
+			for (const auto &page : iam_pages) {
+				PageRows(page, l, add);
+			}
+			out.BuildIndexes();
+			self = out.AllocationUnit(self_au);
+			if (!self) {
+				throw FormatError("backup: sysallocunits has no row for its own allocation unit " +
+								  std::to_string(self_au));
+			}
+			if (!(self->first_page == boot.first_sys_indexes)) {
+				throw FormatError("backup: sysallocunits' own recovered row names " + self->first_page.ToString() +
+								  " as its first page, the boot page " + boot.first_sys_indexes.ToString());
+			}
+		} else if (by_iam != chain) {
 			throw FormatError("backup: the IAM chain of sysallocunits lists " + std::to_string(by_iam.size()) +
 							  " level-0 data pages, its leaf chain " + std::to_string(chain.size()) +
 							  ", and the two sets differ");
@@ -1364,6 +1665,22 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 						 [&](const SystemRow &r) { AddBootstrapRow(out, name, r); });
 	};
 	read("sysrowsets", AU_SYSROWSETS);
+	// Spec 097 task 5: the other three warmed side by side, and with them the base tables every catalog model reads
+	// next -- sysseobjvalues, sysscalartypes, sysclsobjs, by their ids on 2019, 2022 and 2025 (BOOTSTRAP_WARMED_IDS),
+	// their units through sysrowsets: over a remote file one warm-up where the bootstrap's tables took one and the
+	// model's another, a table's extents read past the file's head. An id that is another table's warms what the model
+	// does not read (its IAM chain, at most WarmUnits' extents of it); the model finds its tables by name and warms
+	// those whose id is none of these (WarmSystemTables). The rowsets are looked through as read, not indexed: the
+	// index's checks ("listed twice") stay where they were, after the four (the review of #725); the units were
+	// indexed with sysallocunits.
+	std::vector<const SysAllocUnit *> warm = {out.AllocationUnit(AU_SYSSCHOBJS), out.AllocationUnit(AU_SYSCOLPARS),
+											  out.AllocationUnit(AU_SYSRSCOLS)};
+	for (const SysRowset &r : out.rowsets) {
+		if (r.index_id <= 1 && WarmedWithBootstrap(r.object_id)) {
+			warm.push_back(out.FindInRowUnit(r.rowset_id));
+		}
+	}
+	WarmUnits(store, warm);
 	read("sysschobjs", AU_SYSSCHOBJS);
 	read("syscolpars", AU_SYSCOLPARS);
 	read("sysrscols", AU_SYSRSCOLS);

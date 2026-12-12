@@ -60,7 +60,7 @@ IamPage ReadIamPage(const Page &page) {
 	return iam;
 }
 
-AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au) {
+AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au, bool stop_at_laid_out) {
 	AuPages pages;
 	std::set<std::pair<uint16_t, uint32_t>> seen;
 	std::set<std::pair<uint16_t, uint32_t>> intervals;
@@ -74,7 +74,32 @@ AuPages ReadIamChain(const PageStore &store, PagePointer first_iam, uint64_t au)
 			throw FormatError("backup: the IAM chain of allocation unit " + std::to_string(au) +
 							  " comes back to page " + at.ToString());
 		}
-		store.ReadLive(at.file, at.page, page, "an IAM chain");
+		if (stop_at_laid_out) {
+			// An IAM page the tail laid out (pending, or a zero copy of a page the tail formatted): the chain ends
+			// there. One that does not verify or decrypt, or one with no copy the tail did not lay out -- a damaged or
+			// short backup --, is no such page: thrown, never a chain cut short silently (review of #738).
+			const RecoveredPages *recovered = store.Recovered();
+			const uint64_t key = RecoveredPages::Key(at.file, at.page);
+			const bool laid_out =
+				recovered && (recovered->Meta().owner.count(key) || recovered->Meta().laid_out.count(key));
+			try {
+				store.ReadLive(at.file, at.page, page, "an IAM chain");
+			} catch (UnreadablePageError &) {
+				throw;
+			} catch (PendingPageError &) {
+				if (!laid_out) {
+					throw;
+				}
+				break;
+			} catch (ZeroCopyError &) {
+				if (!laid_out) {
+					throw;
+				}
+				break;
+			}
+		} else {
+			store.ReadLive(at.file, at.page, page, "an IAM chain");
+		}
 		const IamPage iam = ReadIamPage(page);
 		const std::string name = "the IAM page " + at.ToString();
 		if (page.header.AllocationUnit() != au) {

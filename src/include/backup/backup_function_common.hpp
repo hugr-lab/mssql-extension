@@ -45,20 +45,49 @@ FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const ch
 //! The `fuzzy :=` keyword parameter (VARCHAR), on a function's signature; its value as given, "" when absent.
 void AddFuzzyParameter(TableFunction &function);
 std::string FuzzyParameterOf(const named_argument_map_t &named, const char *function);
+//! Spec 090: `recovery := BOOLEAN` on a function that reads a backup's catalog or rows.
+void AddRecoveryParameter(TableFunction &function);
+//! The call's `recovery :=`, else -- the call naming one attached backup -- its ATTACH's `recovery` (owner,
+//! 2026-12-03: a catalog function over an attached name follows its ATTACH), else false.
+bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &named,
+						 const std::vector<std::string> &paths);
+//! Spec 090 PR 2 (D10): `catalog` made the final catalog's -- the backup's restore-mode state read (once per opened
+//! backup, through the statement's files: StatementRecovered over the copies' whole model), its base tables and model
+//! put in place of the copies' -- and the state returned. A FormatError names why it could not be read.
+std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
+													  const std::string &what);
+//! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
+//! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
+//! its D11 status says).
+//! Whether `a` and `b` describe a table alike for its scan: the same base units (a set) and columns (id, name, type,
+//! length, precision, scale, collation, computed, sparse) -- the copy's and the final catalog's of a table the tail
+//! changed no catalog row of.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b);
+//! Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf), through the statement's files bound to the thread.
+std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t);
+//! Whether `t`'s RecoveryStatus is a status (recovered / unrecoverable) whatever its own recovery finds: the stage
+//! gave one of its base units up, or covers every one (planned, none guarded). Else ("" unless its own recovery gives
+//! a unit up) only the recovery says (review of #743).
+bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by
 //! name (error). `name` ("dbo.t") is what it is called there, `function` the caller; `memo`, when given,
 //! keeps the units' answers (the backup's FuzzinessMemo, whose tail and pages these are). Returns the status.
+//! `not_recovered`: why a scan asked for restore mode reads the table as copied (spec 090: a guarded table, a system
+//! table), said in place of the advice to ask for it. `records` gives the units' records (OpenedBackup::UnitRecordsOf).
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo = nullptr);
+							   const char *function, const UnitRecords &records, FuzzinessMemo *memo = nullptr,
+							   const std::string &not_recovered = std::string());
 //! CheckFuzzyUnits with the tail of `catalog`'s backup read for the statement (stage 5), through its files:
 //! what every function that reads a table's pages does before it reads them. A tail that cannot be read
 //! leaves the status unknown: refused under 'error', said under 'warn' (naming `given`, the table as the
 //! call named it).
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
-						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function);
+						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
+						 const std::string &not_recovered = std::string());
 //! A zero copy beside one data pass (2017): a PendingPageError when the backup's tail formats the page
 //! (taken into use while the backup ran), else the FormatError it is, saying why. In-row and off-row
 //! pages alike.

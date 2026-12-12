@@ -1,0 +1,2712 @@
+#include "backup/backup_recovery.hpp"
+
+#include "backup/backup_bytes.hpp"
+#include "backup/backup_page_index.hpp"
+#include "backup/backup_record.hpp"
+#include "backup/backup_system_tables.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+#include <type_traits>
+#include <unordered_set>
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+namespace {
+
+// The contexts restore mode redoes (spec 090 § Rules, fn_dump_dblog's LCX_ codes): a heap's and a clustered index's
+// leaf rows, LOB fragments, a row ghosted; and a PFS byte.
+constexpr uint8_t CONTEXT_HEAP = 0x01;
+constexpr uint8_t CONTEXT_CLUSTERED = 0x02;
+constexpr uint8_t CONTEXT_TEXT_MIX = 0x05;
+constexpr uint8_t CONTEXT_TEXT_TREE = 0x06;
+constexpr uint8_t CONTEXT_PFS = 0x0b;
+constexpr uint8_t CONTEXT_IAM = 0x0a;
+// SET_BITS' fixed part (spec 090 PR 2, measured on tail_window, 2025): u16 @48 the first bit, counted from the start of
+// the record on the record's slot (@30: an IAM page's bitmap, slot 1 -- its 4-byte record header the first 32 bits),
+// u16 @50 their count, u16 @52 the value set (1 an extent allocated to the unit, 0 freed); bits least significant
+// first, as the reader takes them (ReadIamChain).
+constexpr uint16_t SET_BITS_FIXED = 54;
+constexpr uint8_t CONTEXT_MARK_AS_GHOST = 0x13;
+
+bool IsDataContext(uint8_t c) {
+	return c == CONTEXT_HEAP || c == CONTEXT_CLUSTERED || c == CONTEXT_TEXT_MIX || c == CONTEXT_TEXT_TREE ||
+		   c == CONTEXT_MARK_AS_GHOST;
+}
+
+bool IsRedone(uint8_t op) {
+	return op == log_op::FORMAT_PAGE || op == log_op::INSERT_ROWS || op == log_op::DELETE_ROWS ||
+		   op == log_op::MODIFY_ROW || op == log_op::MODIFY_COLUMNS || op == log_op::DELETE_SPLIT ||
+		   op == log_op::EXPUNGE_ROWS;
+}
+
+bool IsUndone(uint8_t op) {
+	return op == log_op::INSERT_ROWS || op == log_op::DELETE_ROWS || op == log_op::MODIFY_ROW ||
+		   op == log_op::MODIFY_COLUMNS;
+}
+
+// The operations met on a data or LOB context that change no row (D2's ignored list, measured on 2019 - 2025 over
+// every fixture: MODIFY_HEADER, SET_BITS, SET_FREE_SPACE, COUNT_DELTA, ROOT_CHANGE, INSYSXACT, HOBT_DELTA). Any other
+// beside the seven is an operation of unknown effect: its unit is unrecoverable (the guard of spec 090 § Guards).
+// sysallocunits' ROOT_CHANGE is the exception, applied once pass 1 plans that table (RootChangeAsModify).
+constexpr uint8_t ROOT_CHANGE = 0x13;
+
+bool IsIgnoredOnRows(uint8_t op) {
+	return op == 0x05 || op == log_op::SET_BITS || op == 0x0a || op == 0x12 || op == ROOT_CHANGE || op == 0x16 ||
+		   op == 0x8c;
+}
+
+// The contexts a row operation names a recovered unit in besides its rows' (measured as above): its index's interior
+// and nonclustered leaf pages, its IAM page laid out, the allocation pages (GAM, SGAM, PFS, the differential and
+// bulk maps), a bulk load's pages, its schema version. Any other: an operation of unknown effect on the unit.
+bool IsIgnoredContext(uint8_t c) {
+	return c == 0x03 || c == 0x04 || c == 0x08 || c == 0x09 || c == 0x0a || c == CONTEXT_PFS || c == 0x12 ||
+		   c == 0x18 || c == 0x19 || c == 0x1d;
+}
+
+// Longest record a page holds: the page less its header and one slot.
+constexpr size_t MAX_RECORD_BYTES = PAGE_SIZE - PAGE_HEADER_SIZE - 2;
+// The pages of a PFS interval.
+constexpr uint32_t PFS_INTERVAL_PAGES = 8088;
+
+bool Less(const Lsn &a, const Lsn &b) {
+	return !(b <= a);
+}
+
+uint16_t U16(const uint8_t *p) {
+	return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+void PutU16(uint8_t *p, uint16_t v) {
+	p[0] = static_cast<uint8_t>(v);
+	p[1] = static_cast<uint8_t>(v >> 8);
+}
+
+uint32_t U32(const uint8_t *p) {
+	return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) |
+		   (static_cast<uint32_t>(p[3]) << 24);
+}
+
+void PutU32(uint8_t *p, uint32_t v) {
+	for (int i = 0; i < 4; i++) {
+		p[i] = static_cast<uint8_t>(v >> (8 * i));
+	}
+}
+
+uint8_t RecordType(const std::string &record) {
+	return record.empty() ? 0xff : static_cast<uint8_t>((static_cast<uint8_t>(record[0]) >> 1) & 7);
+}
+
+bool IsGhost(const std::string &record) {
+	return RecordType(record) == RECORD_GHOST_DATA;
+}
+
+std::string Ghosted(const std::string &record) {
+	std::string out = record;
+	out[0] = static_cast<char>((static_cast<uint8_t>(out[0]) & ~0x0e) | (RECORD_GHOST_DATA << 1));
+	return out;
+}
+
+// `ghost` is `row` ghosted: the same bytes but the record type.
+bool IsGhostOf(const std::string &ghost, const std::string &row) {
+	return !row.empty() && ghost.size() == row.size() && Ghosted(row) == ghost;
+}
+
+// A LOB fragment rewritten in place keeps its own length at +2 (21 LOB values wrong otherwise, E6§5).
+void FixBlobLength(uint8_t context, std::string &record) {
+	if ((context == CONTEXT_TEXT_MIX || context == CONTEXT_TEXT_TREE) && record.size() >= 4 &&
+		RecordType(record) == RECORD_BLOB_FRAGMENT) {
+		PutU16(reinterpret_cast<uint8_t *>(&record[2]), static_cast<uint16_t>(record.size()));
+	}
+}
+
+std::string Bytes(const LogElement &e) {
+	return std::string(reinterpret_cast<const char *>(e.data), e.length);
+}
+
+// A row record kept for undo: the record's bytes owned (a cursor's are valid until its next record).
+struct HeldRecord {
+	Lsn lsn;
+	uint64_t transaction = 0;
+	//! A compensation record (LogRecord::COMPENSATION), and the record its rollback undoes next: the transaction's
+	//! records after that one are undone already.
+	bool compensation = false;
+	Lsn undo_next;
+	uint8_t op = 0;
+	uint8_t context = 0;
+	uint16_t file = 0;
+	uint32_t page = 0;
+	uint16_t slot = 0;
+	uint64_t unit = 0;
+	uint16_t fixed_length = 0;
+	std::string bytes;
+
+	LogRecord View() const {
+		LogRecord r;
+		r.lsn = lsn;
+		r.op = op;
+		r.context = context;
+		r.has_page = true;
+		r.has_slot = true;
+		r.file = file;
+		r.page = page;
+		r.slot = slot;
+		r.has_allocation_unit = true;
+		r.allocation_unit = unit;
+		r.bytes = reinterpret_cast<const uint8_t *>(bytes.data());
+		r.length = static_cast<uint16_t>(bytes.size());
+		r.fixed_length = fixed_length;
+		r.transaction = transaction;
+		r.flags = compensation ? LogRecord::COMPENSATION : 0;
+		r.previous = undo_next;
+		return r;
+	}
+};
+
+class Recovery {
+	friend void backup::RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit);
+	friend void backup::UndoRowRecord(RecoveredPage &page, const LogRecord &r);
+
+public:
+	Recovery(const PageFetch &fetch, const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+			 const LogMap *map, const std::unordered_map<uint64_t, bool> *allocated, PageSpill *spill)
+		: fetch_(fetch),
+		  units_(plan.units),
+		  defining_(plan.defining),
+		  guarded_(plan.guarded),
+		  allocation_(plan.allocation),
+		  grow_(grow),
+		  map_(map),
+		  seed_allocated_(allocated),
+		  spill_(plan.allocation ? nullptr : spill) {
+		for (const auto &u : units_) {
+			by_rowset_.emplace(u.second.rowset_id, u.first);
+			by_object_.emplace(u.second.object_id, u.first);
+		}
+		if (map_) {
+			// Spec 090 D11: each page's last layout as of LastLSN, every unit's -- the records read are some units'.
+			for (const auto &f : map_->formats) {
+				state_.owner[f.first] = f.second.unit;
+				state_.laid_out_at[f.first] = f.second.lsn;
+				if (f.second.rowless) {
+					state_.rowless.insert(f.first);
+				}
+			}
+		}
+	}
+
+	// Spec 090 D11: a transaction's outcome -- the map's when the records come through one (no BEGIN or COMMIT among
+	// them), else what the records read so far said.
+	const LogTransaction *TransactionOf(uint64_t t) const {
+		auto it = map_->transactions.find(t);
+		return it == map_->transactions.end() ? nullptr : &it->second;
+	}
+	//! Begun in the tail and open (as of the records read so far; with a map, at LastLSN).
+	bool BegunOpen(uint64_t t) const {
+		if (map_) {
+			const LogTransaction *x = TransactionOf(t);
+			return x && !x->begin.IsZero() && x->Open();
+		}
+		return begun_.count(t) != 0;
+	}
+	//! No BEGIN in the tail (so far; with a map, none at all and open at LastLSN -- one that ends is no undo's).
+	bool Unbegun(uint64_t t) const {
+		if (map_) {
+			const LogTransaction *x = TransactionOf(t);
+			return !x || (x->begin.IsZero() && x->Open());
+		}
+		return !begun_.count(t);
+	}
+	bool IsSplitTransaction(uint64_t t) const {
+		if (map_) {
+			const LogTransaction *x = TransactionOf(t);
+			return x && x->split;
+		}
+		return splits_.count(t) != 0;
+	}
+
+	RecoveredState Run(const LogRecordSource &next, const TailBounds &bounds) {
+		LogRecord r;
+		uint64_t seen = 0;
+		Lsn reached;
+		uint16_t reached_block_size = 0;
+		bool saw_checkpoint = false;
+		while (next(r)) {
+			if (!Less(r.lsn, bounds.last)) {
+				break;	// what RESTORE stops at: the backup's LastLSN
+			}
+			reached = r.lsn;
+			failing_now_ = r.lsn;  // a unit given up now gives up its redo from here on (Skipped)
+			failing_from_ = &failing_now_;
+			reached_block_size = r.block_size;
+			saw_checkpoint = saw_checkpoint || (r.lsn <= bounds.checkpoint && bounds.checkpoint <= r.lsn);
+			if (r.op == ROOT_CHANGE && r.has_allocation_unit && r.has_page && r.has_slot && IsDataContext(r.context)) {
+				auto u = units_.find(r.allocation_unit);
+				if (u != units_.end() && !RootChangeAsModify(r, u->second)) {
+					Fail(r.allocation_unit, "a ROOT_CHANGE of a layout not known (at " + r.lsn.ToDecimal() + ")");
+				}
+			}
+			if (!map_ && r.op == log_op::FORMAT_PAGE && r.has_page && r.has_allocation_unit) {
+				const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+				state_.owner[key] = r.allocation_unit;
+				state_.laid_out_at[key] = r.lsn;
+				if (r.context == 0x03 || r.context == 0x04 || r.context == 0x0a) {
+					state_.rowless.insert(key);	 // an index's interior or nonclustered leaf page, an IAM page
+				} else {
+					state_.rowless.erase(key);
+				}
+			}
+			if (allocation_ && r.op == log_op::FORMAT_PAGE && r.context == CONTEXT_IAM && r.has_page) {
+				NoteLaidOutIam(r);
+			}
+			Track(r);
+			// A split's moves matter to undo only after an open transaction's first change of the unit (its record says
+			// where the row was then): noted from there on (review: a split-heavy tail kept every move).
+			if (r.op == log_op::INSERT_ROWS && r.has_page && r.has_allocation_unit &&
+				IsSplitTransaction(r.transaction) && IsDataContext(r.context) && held_units_.count(r.allocation_unit)) {
+				NoteMoves(r);
+			}
+			if (IsUndone(r.op) && (r.context == CONTEXT_CLUSTERED || r.context == CONTEXT_MARK_AS_GHOST) &&
+				r.has_allocation_unit) {
+				auto d = defining_.find(r.allocation_unit);
+				if (d != defining_.end() && IsSplitTransaction(r.transaction) && r.op == log_op::INSERT_ROWS) {
+					// A split's move (its INSERT_ROWS, then its DELETE_SPLIT: measured) is judged once the transaction
+					// shows it is one: a DELETE_SPLIT of it drops it, its end without one judges it (a transaction a
+					// user named SplitPage).
+					// Judged now or dropped as a move: a compensation of the transaction that names no row undoes a
+					// change accounted for either way (review of #724: a rolled-back SplitPage failed every table).
+					judged_.insert(r.transaction);
+					HeldRecord h = Hold(r);
+					held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+					split_moves_[r.transaction].push_back(std::move(h));
+				} else if (d != defining_.end()) {
+					NoteDefining(r, d->second);
+				}
+			}
+			const bool planned = r.has_allocation_unit && units_.count(r.allocation_unit);
+			if (!planned && r.has_allocation_unit && IsRedone(r.op) && IsDataContext(r.context) &&
+				guarded_.count(r.allocation_unit)) {
+				state_.changed_guarded.insert(r.allocation_unit);
+			}
+			if (r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS && r.has_page) {
+				RedoPfs(r);
+			} else if (allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_page &&
+					   r.has_slot) {
+				RedoIam(r);
+			} else if (planned && IsRedone(r.op) && IsDataContext(r.context) && r.has_page && r.has_slot) {
+				if (spill_) {
+					Defer(r);
+				} else {
+					Redo(r);
+				}
+			} else if (planned && IsDataContext(r.context) && !IsRedone(r.op) && !IsIgnoredOnRows(r.op)) {
+				Fail(r.allocation_unit,
+					 "an operation of unknown effect on its rows (" + OpName(r.op) + " at " + r.lsn.ToDecimal() + ")");
+			} else if (planned && IsRedone(r.op) && !IsDataContext(r.context) && !IsIgnoredContext(r.context)) {
+				Fail(r.allocation_unit, OpName(r.op) + " at " + r.lsn.ToDecimal() +
+											" in a context of unknown effect (" + std::to_string(r.context) + ")");
+			}
+			if (++seen % 1024 == 0) {
+				Grow();
+			}
+		}
+		failing_from_ = nullptr;  // what is given up from here on was given up after the heap's redo
+		// A tail not read whole would recover a state RESTORE never gives (a transaction committed past where it stops
+		// undone): refused, as SummarizeLogTail refuses it for D11's status (review of #591).
+		// Spec 090 D11: through a map, its own pass checked it (SummarizeLogTail).
+		if (!map_ && !bounds.checkpoint.IsZero() && bounds.first <= bounds.checkpoint &&
+			!(bounds.last <= bounds.checkpoint) && !saw_checkpoint) {
+			throw FormatError("backup: the log tail (" + bounds.first.ToDecimal() + " to " + bounds.last.ToDecimal() +
+							  ") holds no record at its CheckpointLSN " + bounds.checkpoint.ToDecimal() +
+							  ": it is not read whole, so it is not recovered");
+		}
+		if (!map_ && !bounds.last.IsZero() && !(bounds.last <= bounds.first) &&
+			(reached.IsZero() || !TailReachesLast(reached, reached_block_size, bounds.last))) {
+			throw FormatError("backup: the log tail (" + bounds.first.ToDecimal() + " to " + bounds.last.ToDecimal() +
+							  ") ends at " +
+							  (reached.IsZero() ? std::string("no record") : "the record " + reached.ToDecimal()) +
+							  ", not at the record its LastLSN follows: it is not read whole, so it is not recovered");
+		}
+		if (spill_) {
+			// The records deferred by page: each page redone once, the undo's pages kept on the heap. Before the checks
+			// that follow, as the heap's redo comes before them (a unit's first cause the same).
+			RedoByPage();
+			failing_from_ = nullptr;
+		}
+		// A page split under way at LastLSN: undo would take the rows it moved off the new page, and its DELETE_SPLIT
+		// is not undone -- the rows on neither page. Its unit is not recovered.
+		for (const auto &t : unundoable_) {
+			if (BegunOpen(t.first)) {
+				for (const auto &u : t.second) {
+					Fail(u.first, "a page split under way at LastLSN (its " + OpName(log_op::DELETE_SPLIT) + " at " +
+									  u.second.ToDecimal() + "): the rows it moved would be on neither page");
+				}
+			}
+		}
+		// A SplitPage transaction open at LastLSN with no DELETE_SPLIT: its inserts judged as any other's.
+		for (const auto &t : split_moves_) {
+			JudgeMoves(t.second);
+			held_bytes_ -= HeldBytes(t.second);
+		}
+		split_moves_.clear();
+		// A transaction that changed a unit with no BEGIN in the tail and no end: the tail starts at the oldest open
+		// transaction's BEGIN, so one open at LastLSN has its BEGIN here. Its changes cannot be undone: not recovered.
+		for (const auto &t : unbegun_) {
+			for (const auto &u : t.second) {
+				Fail(u.first, "a transaction with no BEGIN in the log tail and no end changed it at " +
+								  u.second.ToDecimal() + ": the tail does not start where its open transactions do");
+			}
+		}
+		// The transactions open at LastLSN: begun in the tail and not ended (one with no BEGIN here began before the
+		// tail, which starts at the oldest open transaction's: it ended before).
+		std::vector<const HeldRecord *> undo;
+		for (const auto &t : held_) {
+			if (BegunOpen(t.first)) {
+				state_.open_transactions++;
+				for (const auto &h : t.second) {
+					undo.push_back(&h);
+				}
+			}
+		}
+		std::sort(undo.begin(), undo.end(),
+				  [](const HeldRecord *a, const HeldRecord *b) { return Less(b->lsn, a->lsn); });
+		// Newest first, as RESTORE undoes them (ARIES): a compensation record -- a ROLLBACK TO a savepoint, a statement
+		// rolled back, a rollback under way at LastLSN -- is not undone, and the records of its transaction after the
+		// one it says is undone next are passed over (undone already; the first such record met has the lowest).
+		std::unordered_map<uint64_t, Lsn> undone_after;
+		uint64_t undone_records = 0;
+		for (const HeldRecord *h : undo) {
+			auto limit = undone_after.find(h->transaction);
+			if (h->compensation) {
+				if (limit == undone_after.end() || Less(h->undo_next, limit->second)) {
+					undone_after[h->transaction] = h->undo_next;
+				}
+				continue;
+			}
+			if (limit != undone_after.end() && Less(limit->second, h->lsn)) {
+				continue;
+			}
+			Undo(*h);
+			// A large open transaction reserved for and interruptible as redo is (each page's growth counted, Grew).
+			if (++undone_records % 256 == 0) {
+				Grow();
+			}
+		}
+		// A page changed with no base it could be redone over, allocated at the end (by the tail's PFS bytes, else
+		// its copy's): its rows are not known.
+		for (const auto &u : unbased_) {
+			// Pass 1's bits first when given (whole, after its undo), a table's own run reading its units' PFS records
+			// only; else the tail's as read here; else the copy's.
+			bool known = false, live = false;
+			if (seed_allocated_) {
+				auto s = seed_allocated_->find(u.first);
+				known = s != seed_allocated_->end();
+				live = known && s->second;
+			}
+			if (!known) {
+				auto a = state_.allocated.find(u.first);
+				known = a != state_.allocated.end();
+				live = known && a->second;
+			}
+			Page copy;
+			if (!known) {
+				live = CopyOf(static_cast<uint16_t>(u.first >> 32), static_cast<uint32_t>(u.first), copy) !=
+					   PageState::NotLive;
+			}
+			// A page another unit laid out since is that unit's, and one the tail last laid out for no rows (an
+			// interior page of the same index: the oracle lane's 2017 load_xpress, a leaf emptied, freed and taken
+			// again) holds none: this one's change of it is not its row any more.
+			auto o = state_.owner.find(u.first);
+			const bool retaken = (o != state_.owner.end() && o->second != u.second) || state_.rowless.count(u.first);
+			if (live && !retaken && !state_.pages.count(u.first) && !handled_keys_.count(u.first)) {
+				Fail(u.second,
+					 "page " +
+						 PagePointer{static_cast<uint32_t>(u.first), static_cast<uint16_t>(u.first >> 32)}.ToString() +
+						 " changed by the tail with no copy to redo it over");
+			}
+		}
+		if (spill_) {
+			EmitPages();
+			Grow();
+			return std::move(state_);
+		}
+		// The pages a unit could not be recovered on are left as they are: its table is unrecoverable, read as the
+		// copy holds it under the scan's policy (D7). Whose each page is stays known to the others' page lists.
+		// A page whose last FORMAT_PAGE was another unit's (one not recovered) is that unit's now: its state under
+		// recovery, this unit's earlier rows, is dropped, and the owner the tail gave it kept.
+		for (auto it = state_.pages.begin(); it != state_.pages.end();) {
+			const uint64_t unit = it->second.allocation_unit;
+			auto o = state_.owner.find(it->first);
+			if (o != state_.owner.end() && unit && o->second != unit) {
+				it = state_.pages.erase(it);
+				continue;
+			}
+			if (o == state_.owner.end() && unit) {
+				state_.owner.emplace(it->first, unit);
+			}
+			++it;
+		}
+		for (auto it = state_.pages.begin(); it != state_.pages.end();) {
+			it = state_.unrecoverable.count(it->second.allocation_unit) ? state_.pages.erase(it) : std::next(it);
+		}
+		std::vector<uint8_t> rendered;
+		std::vector<uint64_t> rendering;  // in key order, as redo by page names them
+		for (const auto &p : state_.pages) {
+			rendering.push_back(p.first);
+		}
+		std::sort(rendering.begin(), rendering.end());
+		for (uint64_t key : rendering) {
+			const auto &p = state_.pages.at(key);
+			if (!p.Render(rendered)) {
+				Fail(p.allocation_unit, "page " + p.id.ToString() + "'s records do not fit it after recovery");
+			}
+		}
+		for (auto it = state_.pages.begin(); it != state_.pages.end();) {
+			it = state_.unrecoverable.count(it->second.allocation_unit) ? state_.pages.erase(it) : std::next(it);
+		}
+		Grow();
+		return std::move(state_);
+	}
+
+private:
+	// ------------------------------------------------------------------ transactions
+	void Track(const LogRecord &r) {
+		if (r.transaction == 0) {
+			return;
+		}
+		if (!map_ && r.op == log_op::BEGIN_XACT) {
+			begun_.insert(r.transaction);
+			if (IsSplit(r)) {
+				splits_.insert(r.transaction);
+			}
+		} else if (!map_ && (r.op == log_op::COMMIT_XACT || r.op == log_op::ABORT_XACT)) {
+			auto moves = split_moves_.find(r.transaction);
+			if (moves != split_moves_.end()) {
+				JudgeMoves(moves->second);	// ended with no DELETE_SPLIT: no split's move
+				held_bytes_ -= HeldBytes(moves->second);
+				split_moves_.erase(moves);
+			}
+			begun_.erase(r.transaction);
+			splits_.erase(r.transaction);
+			judged_.erase(r.transaction);
+			unundoable_.erase(r.transaction);
+			unbegun_.erase(r.transaction);
+			auto h = held_.find(r.transaction);
+			if (h != held_.end()) {
+				held_bytes_ -= HeldBytes(h->second);
+				held_.erase(h);
+			}
+		} else if (r.op == log_op::DELETE_SPLIT) {
+			// The inserts into the same unit before it were the split's move (measured: INSERT_ROWS, then the
+			// DELETE_SPLIT off the old page, in the clustered context; any of the deferral's contexts taken); those
+			// into another unit wait still.
+			auto moves = split_moves_.find(r.transaction);
+			if (moves != split_moves_.end() && IsDataContext(r.context) && r.has_allocation_unit) {
+				auto &v = moves->second;
+				for (auto it = v.begin(); it != v.end();) {
+					if (it->unit == r.allocation_unit) {
+						held_bytes_ -= it->bytes.size() + sizeof(HeldRecord);
+						it = v.erase(it);
+					} else {
+						++it;
+					}
+				}
+				if (v.empty()) {
+					split_moves_.erase(moves);
+				}
+			}
+			if (IsDataContext(r.context) && r.has_allocation_unit && units_.count(r.allocation_unit) &&
+				BegunOpen(r.transaction)) {
+				unundoable_[r.transaction].emplace(r.allocation_unit, r.lsn);
+			}
+		} else if (IsUndone(r.op) && IsDataContext(r.context) && r.has_allocation_unit &&
+				   units_.count(r.allocation_unit) && Unbegun(r.transaction)) {
+			unbegun_[r.transaction].emplace(r.allocation_unit, r.lsn);
+		} else if (((IsUndone(r.op) && IsDataContext(r.context) && r.has_slot && r.has_allocation_unit &&
+					 units_.count(r.allocation_unit)) ||
+					(r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS) ||
+					(allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_slot)) &&
+				   r.has_page && BegunOpen(r.transaction)) {
+			HeldRecord h = Hold(r);
+			held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+			held_units_.insert(h.unit);
+			held_[r.transaction].push_back(std::move(h));
+		}
+	}
+
+	// A page split's system transaction (its BEGIN's name, the first element, UTF-16: "SplitPage", measured on 2025):
+	// the rows it moves between a catalog table's pages are no DDL.
+	static bool IsSplit(const LogRecord &r) {
+		static const char SPLIT[] = {'S', 0, 'p', 0, 'l', 0, 'i', 0, 't', 0, 'P', 0, 'a', 0, 'g', 0, 'e', 0};
+		try {
+			const auto els = RowLogElements(r, "a BEGIN_XACT of the log tail");
+			return !els.empty() && els[0].length == sizeof(SPLIT) &&
+				   std::memcmp(els[0].data, SPLIT, sizeof(SPLIT)) == 0;
+		} catch (FormatError &) {
+			return false;
+		}
+	}
+
+	static uint64_t HeldBytes(const std::vector<HeldRecord> &v) {
+		uint64_t bytes = 0;
+		for (const auto &h : v) {
+			bytes += h.bytes.size() + sizeof(HeldRecord);
+		}
+		return bytes;
+	}
+
+	void Grow() {
+		if (grow_) {
+			// The page maps beside the pages: a crafted PFS after image names thousands of pages (review of #724).
+			const uint64_t maps =
+				(state_.allocated.size() + unbased_.size() + begun_.size() + splits_.size() + judged_.size() +
+				 state_.rowless.size()) *
+					32 +
+				state_.owner.size() * 40 + state_.formatted.size() * 64 + formatted_entries_ * sizeof(PagePointer) +
+				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96;	// split moves' bytes: held_bytes_
+			// Step 1.5b's bookkeeping: the pages handed (by unit and as a set), the bucket's pages under redo.
+			const uint64_t spilling = handled_keys_.size() * 112 + bucket_bytes_ + (spill_ ? spill_->HeapBytes() : 0);
+			grow_(pages_bytes_ + held_bytes_ + moved_bytes_ + maps + spilling);
+		}
+	}
+
+	// A record kept with its bytes (a held record's form: undo's, a split's move deferred).
+	static HeldRecord Hold(const LogRecord &r) {
+		HeldRecord h;
+		h.lsn = r.lsn;
+		h.transaction = r.transaction;
+		h.compensation = (r.flags & LogRecord::COMPENSATION) != 0;
+		h.undo_next = r.previous;
+		h.op = r.op;
+		h.context = r.context;
+		h.file = r.file;
+		h.page = r.page;
+		h.slot = r.slot;
+		h.unit = r.has_allocation_unit ? r.allocation_unit : 0;
+		h.fixed_length = r.fixed_length;
+		h.bytes.assign(reinterpret_cast<const char *>(r.bytes), r.length);
+		return h;
+	}
+
+	void JudgeMoves(const std::vector<HeldRecord> &moves) {
+		for (const auto &h : moves) {
+			auto d = defining_.find(h.unit);
+			if (d != defining_.end()) {
+				LogRecord r = h.View();
+				r.flags = h.compensation ? LogRecord::COMPENSATION : 0;
+				NoteDefining(r, d->second);
+			}
+		}
+	}
+
+	// A row of a catalog base table that says how a table is stored, changed by the tail (spec 090's guard "DDL in the
+	// tail"): the tables its key names are unrecoverable. Since PR 2 the guard of a catalog unit pass 1 could not
+	// recover (PlanCatalogRecovery: its records not applied, its layout not known): the final catalog would hold that
+	// table's old rows. Committed, rolled back or open, whatever the catalog page's copy holds. Its key: a modify's key
+	// element (2: 0x16, then the key columns), else the row (element 0: the key columns at 4). A compensation record
+	// may carry neither (measured on tail_window, 2025: a rolled-back TRUNCATE's sysallocunits change undone by a
+	// MODIFY_ROW with no before image and no key): it undoes a change of its transaction's, judged when it was made. A
+	// page split's moves are no change of a row. Any other record whose key cannot be read names every table.
+	void NoteDefining(const LogRecord &r, const DefiningUnit &d) {
+		if (r.op == log_op::MODIFY_ROW && r.fixed_length >= 60 && d.ignored_to > d.ignored_from) {
+			const uint32_t offset = U16(r.bytes + 56), size = U16(r.bytes + 58);
+			if (offset >= d.ignored_from && offset + size <= d.ignored_to) {
+				judged_.insert(r.transaction);
+				return;
+			}
+		}
+		std::vector<LogElement> els;
+		try {
+			els = RowLogElements(r, "a catalog row of the log tail");
+		} catch (FormatError &) {
+		}
+		const bool modify = r.op == log_op::MODIFY_ROW || r.op == log_op::MODIFY_COLUMNS;
+		const LogElement *e = modify ? (els.size() > 2 ? &els[2] : nullptr) : (els.empty() ? nullptr : &els[0]);
+		const size_t at = modify ? 1 : 4;
+		const size_t width = d.id == DefiningUnit::Id::Object ? 4 : 8;
+		const std::string why = "its row of " + d.table + " changed by the log tail at LSN " + r.lsn.ToDecimal() +
+								" (DDL in the tail: a TRUNCATE, an index rebuild, an ALTER; redo of the catalog is "
+								"not built)";
+		if (!e || e->length < at + width) {
+			if ((r.flags & LogRecord::COMPENSATION) && judged_.count(r.transaction)) {
+				return;	 // the change it undoes was judged when it was made
+			}
+			for (const auto &u : units_) {
+				Fail(u.first, "a row of " + d.table + " changed by the log tail at LSN " + r.lsn.ToDecimal() +
+								  " names no table (DDL in the tail; redo of the catalog is not built)");
+			}
+			return;
+		}
+		judged_.insert(r.transaction);
+		if (NameBy(d.id, e->data + at, why) == 0 && r.op == log_op::INSERT_ROWS && d.owner_at > 0 &&
+			e->length >= static_cast<size_t>(d.owner_at) + 8) {
+			// A row made in the tail -- a rowset, a unit -- for a table the plan holds: named by its owner.
+			NameBy(d.owner, e->data + d.owner_at, why);
+		}
+	}
+
+	// The units an id of kind `kind` at `k` names -- an allocation unit, a rowset, an object (with its index id after
+	// it for ObjectIndex: one above 1 names nothing read) --, each made unrecoverable with `why`; how many.
+	size_t NameBy(DefiningUnit::Id kind, const uint8_t *k, const std::string &why) {
+		uint64_t id = 0;
+		std::memcpy(&id, k, kind == DefiningUnit::Id::Object || kind == DefiningUnit::Id::ObjectIndex ? 4 : 8);
+		size_t named = 0;
+		auto name = [&](uint64_t unit) {
+			Fail(unit, why);
+			named++;
+		};
+		switch (kind) {
+		case DefiningUnit::Id::AllocationUnit:
+			if (units_.count(id)) {
+				name(id);
+			}
+			break;
+		case DefiningUnit::Id::Rowset:
+			for (auto range = by_rowset_.equal_range(id); range.first != range.second; ++range.first) {
+				name(range.first->second);
+			}
+			break;
+		case DefiningUnit::Id::ObjectIndex: {
+			int32_t index = 0;
+			std::memcpy(&index, k + 4, 4);
+			if (index > 1) {
+				break;	// a nonclustered index's or statistics': not read
+			}
+		}
+			// fall through
+		case DefiningUnit::Id::Object:
+			for (auto range = by_object_.equal_range(static_cast<int32_t>(id)); range.first != range.second;
+				 ++range.first) {
+				name(range.first->second);
+			}
+			break;
+		}
+		return named;
+	}
+
+	// ------------------------------------------------------------------ pages
+	// A FORMAT_PAGE's elements that are a page's image: the page whole, or its head (the 96-byte header and its
+	// records) and its slot array (two bytes a slot of the header's count), which together fit a page.
+	static bool HoldsImage(const std::vector<LogElement> &els) {
+		if (els.empty() || els[0].length < PAGE_HEADER_SIZE) {
+			return false;
+		}
+		if (els[0].length == PAGE_SIZE) {
+			return true;
+		}
+		return els.size() == 2 && static_cast<size_t>(els[0].length) + els[1].length <= PAGE_SIZE &&
+			   els[1].length == 2u * ReadPageHeader(els[0].data).slot_count;
+	}
+
+	void Fail(uint64_t unit, const std::string &why) {
+		auto u = units_.find(unit);
+		auto f = failed_from_.find(unit);
+		if (!state_.unrecoverable.count(unit)) {
+			state_.unrecoverable[unit] = (u != units_.end() ? u->second.table + ": " : std::string()) + why;
+			if (failing_from_) {
+				failed_from_.emplace(unit, *failing_from_);	 // step 1.5b: where its redo stops (Skipped)
+			}
+		} else if (failing_from_ && f != failed_from_.end() && Less(*failing_from_, f->second)) {
+			// Step 1.5b: a cause earlier in the log found after a later one (redo by page runs once the records were
+			// read): the earliest is the unit's cause, as the heap's redo, record by record, finds it first.
+			state_.unrecoverable[unit] = (u != units_.end() ? u->second.table + ": " : std::string()) + why;
+			f->second = *failing_from_;
+		}
+	}
+
+	// Step 1.5b: whether redo by page passes over record `r` as the heap's redo would have: its unit given up at or
+	// before it in the log (by a record read before it, or by a record redone before it in RedoByPage), not after the
+	// records were all read (the heap's redo had applied them all by then).
+	bool Skipped(const LogRecord &r) const {
+		if (!state_.unrecoverable.count(r.allocation_unit)) {
+			return false;
+		}
+		auto f = failed_from_.find(r.allocation_unit);
+		return f != failed_from_.end() && !Less(r.lsn, f->second);
+	}
+
+	// A page's copy as the store gives it; Pending for a live page the backup carries no copy of its own of -- a zero
+	// or pad copy (a backup of one data pass: a page taken into use in the tail), one that does not decrypt or verify,
+	// one the index does not find -- which recovery takes as a page with no base, never as the end of the whole file's
+	// recovery (D7; review). A file changed under the read is not that.
+	PageState CopyOf(uint16_t file, uint32_t page, Page &out, bool whatever_allocated = false) const {
+		try {
+			return fetch_(file, page, out, whatever_allocated);
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &) {
+			return PageState::Pending;
+		}
+	}
+
+	// The page's state under recovery, made from its copy when the copy is older than `lsn`; null when the copy is as
+	// new (nothing to redo) or the backup carries none.
+	RecoveredPage *Base(uint16_t file, uint32_t page, bool *carried) {
+		const uint64_t key = RecoveredState::PageKey(file, page);
+		if (RecoveredPage *held = Resident(key)) {
+			*carried = true;
+			return held;
+		}
+		Page copy;
+		if (CopyOf(file, page, copy) != PageState::Present) {
+			*carried = false;
+			return nullptr;
+		}
+		*carried = true;
+		RecoveredPage base = RecoveredPage::FromCopy(copy);	 // a copy that does not read leaves no page behind
+		auto &p = state_.pages[key];
+		p = std::move(base);
+		pages_bytes_ += p.MemoryBytes();
+		return &p;
+	}
+
+	// ------------------------------------------------------------------ redo by page (spec 090 D11 step 1.5b)
+	// Page `key`'s state on the heap; null when it has none. Under a spill, undo reaching a page redone and handed
+	// already would read its copy as if the tail had not changed it: the undo's pages are kept (UndoCandidates).
+	RecoveredPage *Resident(uint64_t key) {
+		auto it = state_.pages.find(key);
+		if (it != state_.pages.end()) {
+			return &it->second;
+		}
+		if (spill_ && handled_keys_.count(key)) {
+			// Not reached (undo reaches only UndoCandidates' pages, kept): were it, the table is given up, not the
+			// process (review of #743).
+			throw FormatError("recovery reached page " +
+							  PagePointer{static_cast<uint32_t>(key), static_cast<uint16_t>(key >> 32)}.ToString() +
+							  " after it was redone and handed");
+		}
+		return nullptr;
+	}
+
+	// A row record of one unit on a page whose state is another unit's, not laid out by the record: the tail lays a
+	// page out again before another unit's rows go on it, so such a record is not this page's -- its unit is given up
+	// rather than its row put on another table's page (found by fuzz_backup_recovery: redo by page and the heap's then
+	// kept different pages).
+	bool OtherUnits(uint64_t page_unit, const LogRecord &r) {
+		if (r.op == log_op::FORMAT_PAGE || page_unit == r.allocation_unit) {
+			return false;
+		}
+		Fail(r.allocation_unit, "a record at " + r.lsn.ToDecimal() + " on page " +
+									PagePointer{r.page, r.file}.ToString() + ", which is allocation unit " +
+									std::to_string(page_unit) + "'s");
+		return true;
+	}
+
+	// An entry of a bucket: the page's key, the record as recovery read it (LogRecord, its bytes pointer put back when
+	// read), then its bytes: what the cursor gave, never derived again from the bytes.
+	static constexpr size_t ENTRY_HEADER = 8 + sizeof(LogRecord);
+	static_assert(std::is_trivially_copyable<LogRecord>::value, "a deferred record is copied as its bytes");
+
+	static size_t BucketOf(uint64_t key, size_t buckets) {
+		return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 32) % buckets;
+	}
+
+	// A record redo needs, kept in its page's bucket: the non-page part of Redo done now (a unit given up, a page laid
+	// out for the unit's list), its page's part when the pages are redone one at a time (RedoByPage).
+	void Defer(const LogRecord &r) {
+		const uint64_t unit = r.allocation_unit;
+		if (state_.unrecoverable.count(unit)) {
+			return;
+		}
+		if (r.op == log_op::FORMAT_PAGE) {
+			state_.formatted[unit].push_back(PagePointer{r.page, r.file});
+			formatted_entries_++;
+		}
+		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+		entry_.resize(ENTRY_HEADER + r.length);
+		uint8_t *e = entry_.data();
+		std::memcpy(e, &key, 8);
+		std::memcpy(e + 8, &r, sizeof(LogRecord));
+		if (r.length) {	 // a record of no bytes (a built one) has no pointer to copy from
+			std::memcpy(e + ENTRY_HEADER, r.bytes, r.length);
+		}
+		spill_->Keep(BucketOf(key, spill_->Buckets()), entry_.data(), entry_.size());
+	}
+
+	// The pages undo may reach: the open transactions' records' pages, and those a split moved their rows to. Kept on
+	// the heap after their redo, for undo; every other page handed to the spill as soon as it is redone.
+	std::unordered_set<uint64_t> UndoCandidates() const {
+		std::unordered_set<uint64_t> pages;
+		for (const auto &t : held_) {
+			if (BegunOpen(t.first)) {
+				for (const auto &h : t.second) {
+					pages.insert(RecoveredState::PageKey(h.file, h.page));
+				}
+			}
+		}
+		for (const auto &u : moved_) {
+			for (const auto &k : u.second) {
+				pages.insert(k.second.begin(), k.second.end());
+			}
+		}
+		return pages;
+	}
+
+	// A page of a bucket under redo: its state once made, and its copy's answer once asked (the copy itself fetched
+	// again when the state is made from it: a page kept only as long as its bucket is redone).
+	struct BucketPage {
+		RecoveredPage page;
+		bool has = false;
+		bool copy_read = false;
+		PageState copy_state = PageState::NotLive;
+		Lsn copy_lsn;
+	};
+
+	// Each bucket streamed back, its records over its pages' states in the order kept (LSN order), each page redone as
+	// Redo does it record by record; then its pages kept (undo's) or handed, in key order. The heap holds one bucket's
+	// pages: the buckets are as many as keep that within a budget (RecoverySpill), whatever a page's record count.
+	void RedoByPage() {
+		const auto candidates = UndoCandidates();
+		std::vector<uint8_t> carry;
+		uint64_t streamed = 0;
+		for (size_t b = 0; b < spill_->Buckets(); b++) {
+			std::unordered_map<uint64_t, BucketPage> pages;
+			bucket_bytes_ = 0;
+			carry.clear();
+			spill_->Read(b, [&](const uint8_t *data, size_t size) {
+				// An entry cut by the piece before is finished from this one's head; the rest parsed in place, an
+				// entry cut at this piece's end kept for the next (review: copying every piece cost a memcpy each).
+				size_t at = 0;
+				if (!carry.empty()) {
+					if (carry.size() < ENTRY_HEADER) {
+						const size_t take = std::min(ENTRY_HEADER - carry.size(), size);
+						carry.insert(carry.end(), data, data + take);
+						at = take;
+						if (carry.size() < ENTRY_HEADER) {
+							return;
+						}
+					}
+					const size_t length = EntryLength(carry.data());
+					const size_t take = std::min(ENTRY_HEADER + length - carry.size(), size - at);
+					carry.insert(carry.end(), data + at, data + at + take);
+					at += take;
+					if (carry.size() < ENTRY_HEADER + length) {
+						return;
+					}
+					Entry(carry.data(), pages, streamed);
+					carry.clear();
+				}
+				while (at + ENTRY_HEADER <= size) {
+					const size_t length = EntryLength(data + at);
+					if (at + ENTRY_HEADER + length > size) {
+						break;
+					}
+					Entry(data + at, pages, streamed);
+					at += ENTRY_HEADER + length;
+				}
+				carry.assign(data + at, data + size);
+			});
+			std::vector<uint64_t> keys;
+			keys.reserve(pages.size());
+			for (const auto &p : pages) {
+				if (p.second.has) {
+					keys.push_back(p.first);
+				}
+			}
+			std::sort(keys.begin(), keys.end());
+			for (uint64_t key : keys) {
+				auto &bp = pages[key];
+				if (candidates.count(key)) {
+					pages_bytes_ += bp.page.MemoryBytes();
+					state_.pages[key] = std::move(bp.page);
+				} else {
+					EmitPage(key, bp.page);
+				}
+			}
+			bucket_bytes_ = 0;
+			Grow();
+		}
+	}
+
+	// The record bytes' length of a bucket's entry whose header is at `entry`.
+	static size_t EntryLength(const uint8_t *entry) {
+		LogRecord r;
+		std::memcpy(&r, entry + 8, sizeof(LogRecord));
+		return r.length;
+	}
+
+	// A bucket's entry at `entry` ([key][LogRecord][bytes]) redone over its page's state in the bucket.
+	void Entry(const uint8_t *entry, std::unordered_map<uint64_t, BucketPage> &pages, uint64_t &streamed) {
+		uint64_t key;
+		std::memcpy(&key, entry, 8);
+		LogRecord r;
+		std::memcpy(&r, entry + 8, sizeof(LogRecord));
+		r.bytes = entry + ENTRY_HEADER;
+		RedoEntry(pages[key], key, r);
+		if (++streamed % 1024 == 0) {
+			Grow();
+		}
+	}
+
+	// Record `r` redone over page `key`'s state in its bucket, as Redo does it over the heap's.
+	void RedoEntry(BucketPage &bp, uint64_t key, const LogRecord &r) {
+		const uint64_t unit = r.allocation_unit;
+		if (Skipped(r)) {
+			return;
+		}
+		failing_now_ = r.lsn;  // a unit given up while this record is redone: from its LSN on
+		failing_from_ = &failing_now_;
+		if (!bp.has) {
+			Page copy;
+			if (!bp.copy_read) {
+				bp.copy_state = CopyOf(r.file, r.page, copy);
+				bp.copy_lsn = copy.header.lsn;
+				bp.copy_read = true;
+			}
+			if (bp.copy_state == PageState::Present && !Less(bp.copy_lsn, r.lsn)) {
+				return;	 // already in the copy
+			}
+			if (bp.copy_state == PageState::Present && r.op != log_op::FORMAT_PAGE) {
+				if (copy.bytes.empty()) {
+					CopyOf(r.file, r.page, copy);  // fetched again: the same copy, its answer kept
+				}
+				if (OtherUnits(copy.header.AllocationUnit(), r)) {
+					return;	 // no state made for a record that is not this page's
+				}
+				try {
+					bp.page = RecoveredPage::FromCopy(copy);
+				} catch (FormatError &err) {
+					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + err.what());
+					return;
+				}
+			} else if (r.op == log_op::FORMAT_PAGE) {
+				bp.page = RecoveredPage();
+				bp.page.id = PagePointer{r.page, r.file};
+				bp.page.allocation_unit = unit;
+			} else {
+				unbased_.emplace(key, unit);  // judged at the end, by the page's allocation then
+				return;
+			}
+			bp.has = true;
+			bucket_bytes_ += bp.page.MemoryBytes();
+		}
+		if (!Less(bp.page.lsn, r.lsn)) {
+			return;
+		}
+		if (OtherUnits(bp.page.allocation_unit, r)) {
+			return;
+		}
+		try {
+			const uint64_t before = bp.page.MemoryBytes();
+			Apply(bp.page, r, units_.at(unit));
+			bp.page.lsn = r.lsn;
+			bucket_bytes_ += bp.page.MemoryBytes();
+			bucket_bytes_ -= std::min(bucket_bytes_, before);
+			state_.redone++;
+		} catch (FormatError &err) {
+			Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + " on page " +
+						   bp.page.id.ToString() + ": " + err.what());
+		}
+	}
+
+	// A page recovery is done with, as the heap's end does them: one another unit laid out since is that unit's (its
+	// state dropped), one of a unit not recovered dropped, the rest rendered and handed to the spill; one that does
+	// not fit fails its unit.
+	void EmitPage(uint64_t key, const RecoveredPage &page) {
+		const uint64_t unit = page.allocation_unit;
+		handled_keys_.insert(key);
+		auto o = state_.owner.find(key);
+		if (o != state_.owner.end() && unit && o->second != unit) {
+			return;
+		}
+		if (o == state_.owner.end() && unit) {
+			state_.owner.emplace(key, unit);
+		}
+		if (state_.unrecoverable.count(unit)) {
+			return;
+		}
+		if (!page.Render(rendered_)) {
+			// Named at the end, with the heap's (review: a cause here, before undo and the checks after the records,
+			// came ahead of theirs and stopped the unit's redo early).
+			render_failures_.emplace_back(key, std::make_pair(unit, page.id));
+			return;
+		}
+		spill_->Emit(key, rendered_);
+		emitted_[unit].push_back(key);
+	}
+
+	// The end with a spill: the heap's pages (the undo's) handed as the others were, and the pages of a unit given up
+	// after they were handed taken back.
+	void EmitPages() {
+		std::vector<uint64_t> keys;
+		keys.reserve(state_.pages.size());
+		for (const auto &p : state_.pages) {
+			keys.push_back(p.first);
+		}
+		std::sort(keys.begin(), keys.end());
+		for (uint64_t key : keys) {
+			auto it = state_.pages.find(key);
+			EmitPage(key, it->second);
+			pages_bytes_ -= std::min(pages_bytes_, it->second.MemoryBytes());
+			state_.pages.erase(it);
+		}
+		// The pages that did not fit, in key order as the heap's end names them.
+		std::sort(render_failures_.begin(), render_failures_.end(),
+				  [](const std::pair<uint64_t, std::pair<uint64_t, PagePointer>> &x,
+					 const std::pair<uint64_t, std::pair<uint64_t, PagePointer>> &y) { return x.first < y.first; });
+		for (const auto &f : render_failures_) {
+			Fail(f.second.first, "page " + f.second.second.ToString() + "'s records do not fit it after recovery");
+		}
+		for (const auto &e : emitted_) {
+			if (state_.unrecoverable.count(e.first)) {
+				for (uint64_t key : e.second) {
+					spill_->Retract(key);
+				}
+			}
+		}
+	}
+
+	// A page's allocation as of LastLSN is the after image of the tail's last record of its PFS byte, whatever the PFS
+	// page's copy holds: every change of it is logged. Taken even when that copy is newer, because the copy is not
+	// what makes the page live: the allocation map reads the GAM page too, which may be copied before the extent was
+	// taken (fixture load_full, 2025: a PFS page copied after the tail's allocations, its GAM page before; 106 rows
+	// on pages the copy then held as not live).
+	void RedoPfs(const LogRecord &r) {
+		try {
+			SetPfsBytes(r, r.file, r.page, 1);
+		} catch (FormatError &e) {
+			FailPfs(r, e);
+		}
+		if (state_.allocated.size() >= allocated_at_grow_ + 65536) {
+			allocated_at_grow_ = state_.allocated.size();
+			Grow();	 // one record names up to 8,088 pages: counted before the next 1,024 records
+		}
+	}
+
+	// A PFS record whose contents do not parse: the pages it stands for are not known, so the unit it names is not
+	// recovered (a unit recovery does not hold: nothing).
+	void FailPfs(const LogRecord &r, const FormatError &e) {
+		if (r.has_allocation_unit && units_.count(r.allocation_unit)) {
+			Fail(r.allocation_unit, "the PFS record at " + r.lsn.ToDecimal() + ": " + e.what());
+		}
+	}
+
+	//! The allocation bits a PFS record's element `image` (0 its before image, 1 its after) gives the pages its bytes
+	//! stand for: MODIFY_ROW's offset (u16 @56) into the PFS page's record, whose byte 4 + i is page i of its interval
+	//! (one byte for a page, eight for an extent taken or freed at once: measured on tail_window, 2025).
+	void SetPfsBytes(const LogRecord &r, uint16_t file, uint32_t pfs_page, size_t image) {
+		if (r.fixed_length < 58) {
+			return;
+		}
+		const auto els = RowLogElements(r, "a PFS record of the log tail");
+		if (els.size() < 2 || els[image].length == 0 || els[0].length != els[1].length) {
+			return;
+		}
+		const uint16_t offset = U16(r.bytes + 56);
+		if (offset < 4) {
+			return;
+		}
+		// A PFS page (page 1, then every 8,088th) and bytes within its interval: anything else would mark pages of
+		// other intervals live or free.
+		if (pfs_page != 1 && (pfs_page == 0 || pfs_page % PFS_INTERVAL_PAGES != 0)) {
+			throw FormatError("a PFS record on page " + std::to_string(pfs_page) + ", which is no PFS page");
+		}
+		if (static_cast<size_t>(offset) - 4 + els[image].length > PFS_INTERVAL_PAGES) {
+			throw FormatError("a PFS record past its interval's " + std::to_string(PFS_INTERVAL_PAGES) + " pages");
+		}
+		const uint32_t first = (pfs_page == 1 ? 0 : pfs_page) + offset - 4;
+		for (uint32_t i = 0; i < els[image].length; i++) {
+			state_.allocated[RecoveredState::PageKey(file, first + i)] = (els[image].data[i] & 0x40) != 0;
+		}
+	}
+
+	void Redo(const LogRecord &r) {
+		const uint64_t unit = r.allocation_unit;
+		if (state_.unrecoverable.count(unit)) {
+			return;
+		}
+		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+		if (r.op == log_op::FORMAT_PAGE) {
+			// The unit's page whether or not the copy holds it as laid out: its IAM chain as copied may be older.
+			state_.formatted[unit].push_back(PagePointer{r.page, r.file});
+			formatted_entries_++;
+		}
+		RecoveredPage *p = Resident(key);
+		if (!p) {
+			Page copy;
+			const PageState state = CopyOf(r.file, r.page, copy);
+			if (state == PageState::Present && !Less(copy.header.lsn, r.lsn)) {
+				return;	 // already in the copy
+			}
+			if (state == PageState::Present && r.op != log_op::FORMAT_PAGE) {
+				if (OtherUnits(copy.header.AllocationUnit(), r)) {
+					return;	 // no state made for a record that is not this page's
+				}
+				RecoveredPage base;
+				try {
+					base = RecoveredPage::FromCopy(copy);
+				} catch (FormatError &e) {
+					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + e.what());
+					return;
+				}
+				p = &state_.pages[key];
+				*p = std::move(base);
+			} else if (r.op == log_op::FORMAT_PAGE) {
+				p = &state_.pages[key];
+				p->id = PagePointer{r.page, r.file};
+				p->allocation_unit = unit;	// erased with its unit if the layout fails
+			} else {
+				// No base: a page the copy holds free (the tail may free it before its end, its rows then no one's) or
+				// a zero copy the tail did not lay out first. Judged at the end, by the page's allocation then.
+				unbased_.emplace(key, unit);
+				return;
+			}
+			pages_bytes_ += p->MemoryBytes();
+		}
+		if (!Less(p->lsn, r.lsn)) {
+			return;
+		}
+		if (OtherUnits(p->allocation_unit, r)) {
+			return;
+		}
+		try {
+			const uint64_t before = p->MemoryBytes();
+			Apply(*p, r, units_.at(unit));
+			p->lsn = r.lsn;
+			Grew(*p, before);
+			state_.redone++;
+		} catch (FormatError &e) {
+			Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + " on page " + p->id.ToString() +
+						   ": " + e.what());
+		}
+	}
+
+	static std::string OpName(uint8_t op) {
+		switch (op) {
+		case log_op::FORMAT_PAGE:
+			return "FORMAT_PAGE";
+		case log_op::INSERT_ROWS:
+			return "INSERT_ROWS";
+		case log_op::DELETE_ROWS:
+			return "DELETE_ROWS";
+		case log_op::MODIFY_ROW:
+			return "MODIFY_ROW";
+		case log_op::MODIFY_COLUMNS:
+			return "MODIFY_COLUMNS";
+		case log_op::DELETE_SPLIT:
+			return "DELETE_SPLIT";
+		case log_op::EXPUNGE_ROWS:
+			return "EXPUNGE_ROWS";
+		default:
+			return "operation " + std::to_string(op);
+		}
+	}
+
+	static std::string KeyOf(const RecoveryUnit &u, const std::string &record) {
+		return RecoveryKeyOf(u, record);
+	}
+
+	// A clustered INSERT_ROWS that takes the slot of a ghost of its key rather than going in before it: u16 @58 of its
+	// fixed part, bit 0x2 (E27, the same on 2019, 2022 and 2025: a row re-inserted after its delete, equal in bytes
+	// or only under its collation, and a rollback's compensation; 0 for a row inserted before a ghost of another key).
+	static bool ReusesGhost(const LogRecord &r) {
+		return r.fixed_length >= 60 && (U16(r.bytes + 58) & 0x0002) != 0;
+	}
+
+	// The key element of a MODIFY_ROW / MODIFY_COLUMNS on a clustered index (element 2): an index record of the key's
+	// columns (E6, E27: its fixed columns in key order, a null bitmap of them, its variable ones, the uniquifier last).
+	static std::string IndexKey(const RecoveryUnit &u, const LogElement &e) {
+		return RecoveryIndexKey(u, e.data, e.length);
+	}
+
+	// LOP_ROOT_CHANGE on sysallocunits' rows, a planned unit of pass 1 (review of PR 2): a hobt's root, first page or
+	// first IAM page set in its row -- a new unit's first pages, a root split --, where no MODIFY_ROW sets them
+	// (measured against RESTORE's sys.system_internals_allocation_units: 4 of ddl_window's 262 units were short of
+	// them without it). Its layout, the same on 2019, 2022 and 2025: @48 u32 the field (0 root, 1 first page, 2 first
+	// IAM), @64 u32 and @68 u16 the row's auid -- its key, as a page header's object and index ids --, @72 the new page
+	// pointer, @80 the old one, @88 u32 the field's offset in the record (33, 27, 39); a compensation the same, its
+	// new pointer the one it gives back. Rewritten into the MODIFY_ROW of six bytes it is -- before, after and the key
+	// element (0x16, the key, its count and null bitmap) -- so redo, undo by key and a rollback take it as one. Any
+	// other unit's is left to the ignored list (measured: none). False for a layout not known.
+	bool RootChangeAsModify(LogRecord &r, const RecoveryUnit &u) {
+		if (u.table != "sys.sysallocunits") {
+			return true;
+		}
+		static const uint16_t FIELD_OFFSETS[] = {33, 27, 39};
+		if (r.fixed_length < 92 || r.length < 92 || u.key.size() != 1 || u.key[0].offset != 4 || u.key[0].length != 8) {
+			return false;
+		}
+		const uint32_t field = U32(r.bytes + 48);
+		if (field > 2 || U32(r.bytes + 88) != FIELD_OFFSETS[field]) {
+			return false;
+		}
+		modify_.assign(reinterpret_cast<const char *>(r.bytes), 56);
+		modify_.resize(96, '\0');
+		auto *b = reinterpret_cast<uint8_t *>(&modify_[0]);
+		b[22] = log_op::MODIFY_ROW;
+		PutU16(b + 56, FIELD_OFFSETS[field]);
+		PutU16(b + 58, 6);
+		PutU16(b + 60, 3);	// the row-log contents at the fixed length (60): three elements of 6, 6 and 12 bytes
+		PutU16(b + 62, 6);
+		PutU16(b + 64, 6);
+		PutU16(b + 66, 12);
+		std::memcpy(b + 68, r.bytes + 80, 6);  // before, from the first 4-byte boundary past the lengths
+		std::memcpy(b + 76, r.bytes + 72, 6);  // after
+		b[84] = 0x16;						   // the key: the auid's low 16 bits zero, its object and index ids
+		std::memcpy(b + 87, r.bytes + 64, 6);
+		PutU16(b + 93, 1);
+		r.op = log_op::MODIFY_ROW;
+		r.bytes = b;
+		r.length = 96;
+		r.fixed_length = 60;
+		return true;
+	}
+
+	// Redo of one row record over its page (RedoRowRecord): no state of the recovery read or written.
+	static void Apply(RecoveredPage &p, const LogRecord &r, const RecoveryUnit &u) {
+		// Only the operations that carry row-log elements: what follows a DELETE_SPLIT's fixed part is none (measured
+		// on 2025, a catalog page's split in ddl_window), nor is an EXPUNGE_ROWS' or a DELETE_ROWS' needed.
+		const bool with_elements = r.op == log_op::FORMAT_PAGE || r.op == log_op::INSERT_ROWS ||
+								   r.op == log_op::MODIFY_ROW || r.op == log_op::MODIFY_COLUMNS;
+		const auto els = with_elements ? RowLogElements(r, "a row record of the log tail") : std::vector<LogElement>();
+		const size_t s = r.slot;
+		auto need = [](bool ok, const char *what) {
+			if (!ok) {
+				throw FormatError(what);
+			}
+		};
+		switch (r.op) {
+		case log_op::FORMAT_PAGE: {
+			const PagePointer id = p.id;
+			if (HoldsImage(els)) {
+				// A page logged whole (an INSERT ... WITH (TABLOCK) into a heap, an index built or rebuilt): its image,
+				// as of this record (measured on tail_window, 2025: element 0, 8,192 bytes; a page not full, the last
+				// of a load, as its head -- header and records -- and its slot array, elements 0 and 1, the free space
+				// between them not logged).
+				Page image;
+				image.bytes.assign(PAGE_SIZE, 0);
+				std::memcpy(image.bytes.data(), els[0].data, els[0].length);
+				if (els[0].length < PAGE_SIZE) {
+					std::memcpy(image.bytes.data() + PAGE_SIZE - els[1].length, els[1].data, els[1].length);
+				}
+				image.header = ReadPageHeader(image.bytes.data());
+				p = RecoveredPage::FromCopy(image);
+				p.id = id;
+				p.formatted = true;
+			} else {
+				// An image of a form not met (a third element, a head whose slot array is not the rest) would lay the
+				// page out empty and drop its rows: refused (review of #724). A page laid out empty logs none.
+				// Measured on 2019 - 2025 over every fixture: one with no image carries no element.
+				need(els.empty(), "a FORMAT_PAGE image of a form not known");
+				const uint8_t type = r.context == CONTEXT_TEXT_MIX ? 3 : r.context == CONTEXT_TEXT_TREE ? 4 : 1;
+				p = RecoveredPage::Formatted(id, r.allocation_unit, type, r.lsn);
+			}
+			break;
+		}
+		case log_op::INSERT_ROWS: {
+			// [row..., '', lock]: a split moves many rows in one record.
+			const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
+			for (size_t i = 0; i < rows; i++) {
+				const size_t k = s + i;
+				need(els[i].length <= MAX_RECORD_BYTES, "a record longer than a page");
+				std::string row = Bytes(els[i]);
+				if (r.context == CONTEXT_CLUSTERED) {
+					const std::string row_key = u.key.empty() ? std::string() : KeyOf(u, row);
+					// Re-inserted over its own ghost (a ghosting delete compensated): by the key -- its NULL flags with
+					// it, so a NULL of zero bytes is not a ghost of key 0 (#724's fourth review: the page a slot short,
+					// every later record of it a slot off), and two NULLs are one key of a unique index whatever bytes
+					// they keep --, or, a unit of no key, a compensation whose row is the ghost's (review of #724:
+					// inserted beside it, every later record of the page landed a slot off).
+					// First by the server's own mark (E27): a row that takes the slot of a ghost of its key -- equal
+					// under the key's collation too, a case or a trailing-space variant, whose bytes differ -- is
+					// logged so.
+					const auto same_key = [&](const std::string &ghost) {
+						const std::string ghost_key = KeyOf(u, ghost);
+						need(!ghost_key.empty(), "a record that does not hold its key's columns");
+						return ghost_key == row_key;
+					};
+					const bool reuses = rows == 1 && ReusesGhost(r);
+					need(!reuses || (k < p.slots.size() && IsGhost(p.slots[k])),
+						 "an insert into a ghost's slot that holds no ghost");
+					const bool own_ghost =
+						reuses || (k < p.slots.size() && IsGhost(p.slots[k]) &&
+								   (row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row)
+													: same_key(p.slots[k])));
+					if (own_ghost) {
+						p.slots[k] = std::move(row);
+					} else {
+						need(k <= p.slots.size() && p.slots.size() < RECOVERED_MAX_SLOTS,
+							 "an insert past the page's slots");
+						p.slots.insert(p.slots.begin() + static_cast<std::ptrdiff_t>(k), std::move(row));
+					}
+				} else {
+					need(k < RECOVERED_MAX_SLOTS, "an insert past a page's slot array");
+					if (p.slots.size() <= k) {
+						p.slots.resize(k + 1);
+					}
+					p.slots[k] = std::move(row);
+				}
+			}
+			break;
+		}
+		case log_op::DELETE_ROWS:
+			need(s < p.slots.size() && !p.slots[s].empty(), "a delete of an empty slot");
+			if (r.context == CONTEXT_MARK_AS_GHOST) {
+				p.slots[s] = Ghosted(p.slots[s]);
+			} else if (r.context == CONTEXT_CLUSTERED) {
+				p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s));
+			} else {
+				p.slots[s].clear();
+			}
+			break;
+		case log_op::MODIFY_ROW: {
+			need(r.fixed_length >= 60 && els.size() >= 2, "a MODIFY_ROW too short");
+			// `size` (u16 @58), not the before image's length: a compensation record's is empty (E6§5).
+			const uint16_t offset = U16(r.bytes + 56), size = U16(r.bytes + 58);
+			need(s < p.slots.size() && !p.slots[s].empty(), "a modify of an empty slot");
+			std::string &rec = p.slots[s];
+			need(static_cast<size_t>(offset) + size <= rec.size(), "a modify past the record");
+			// A record grows by its after image only up to a page (a zero `size` repeated grows it without bound).
+			need(rec.size() - size + els[1].length <= MAX_RECORD_BYTES, "a modify past a page's record length");
+			rec = rec.substr(0, offset) + Bytes(els[1]) + rec.substr(offset + size);
+			FixBlobLength(r.context, rec);
+			break;
+		}
+		case log_op::MODIFY_COLUMNS: {
+			need(els.size() >= 2 && els[1].length % 2 == 0, "a MODIFY_COLUMNS without its ranges");
+			const size_t n = els[1].length / 2;
+			need(els[0].length >= 4 * n && els.size() >= 6 + 2 * (n ? n - 1 : 0),
+				 "a MODIFY_COLUMNS short of its images");
+			need(s < p.slots.size() && !p.slots[s].empty(), "a modify of an empty slot");
+			std::string rec = p.slots[s];
+			for (size_t i = n; i-- > 0;) {	// last range first
+				const uint16_t offset = U16(els[0].data + 4 * i);
+				const uint16_t length = U16(els[1].data + 2 * i);
+				need(static_cast<size_t>(offset) + length <= rec.size(), "a modify past the record");
+				need(rec.size() - length + els[5 + 2 * i].length <= MAX_RECORD_BYTES,
+					 "a modify past a page's record length");
+				rec = rec.substr(0, offset) + Bytes(els[5 + 2 * i]) + rec.substr(offset + length);
+			}
+			p.slots[s] = std::move(rec);
+			break;
+		}
+		case log_op::DELETE_SPLIT: {
+			need(r.fixed_length >= 56, "a DELETE_SPLIT too short");
+			const uint16_t rows = U16(r.bytes + 54);
+			need(s + rows <= p.slots.size(), "a delete split past the slots");
+			p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s),
+						  p.slots.begin() + static_cast<std::ptrdiff_t>(s + rows));
+			break;
+		}
+		case log_op::EXPUNGE_ROWS:
+			need(s < p.slots.size(), "an expunge past the slots");
+			if (r.context == CONTEXT_CLUSTERED || r.context == CONTEXT_MARK_AS_GHOST) {
+				p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s));
+			} else {
+				p.slots[s].clear();
+			}
+			break;
+		default:
+			break;
+		}
+	}
+
+	// ------------------------------------------------------------------ undo
+	void Undo(const HeldRecord &h) {
+		if (h.context == CONTEXT_PFS) {
+			UndoPfs(h);
+			return;
+		}
+		if (h.context == CONTEXT_IAM) {
+			UndoIam(h);
+			return;
+		}
+		if (state_.unrecoverable.count(h.unit)) {
+			return;
+		}
+		const RecoveryUnit &u = units_.at(h.unit);
+		const LogRecord r = h.View();
+		try {
+			const auto els = RowLogElements(r, "a row record of the log tail");
+			if (h.context == CONTEXT_CLUSTERED || h.context == CONTEXT_MARK_AS_GHOST) {
+				UndoClustered(h, u, els);
+			} else {
+				bool carried = false;
+				RecoveredPage *p = Base(h.file, h.page, &carried);
+				if (!p) {
+					return;	 // a heap / LOB record on a page the backup does not carry: nothing of it to undo
+				}
+				const uint64_t before = p->MemoryBytes();
+				UndoPhysical(*p, r, els);
+				Grew(*p, before);
+			}
+			state_.undone++;
+		} catch (FileChangedError &) {
+			throw;	// a file changed under the read: not this unit's state, and not kept
+		} catch (FormatError &e) {
+			Fail(h.unit, "undo of the " + OpName(h.op) + " at " + h.lsn.ToDecimal() + " on page " +
+							 PagePointer{h.page, h.file}.ToString() + ": " + e.what());
+		}
+	}
+
+	// A page undo changed: its growth counted (D17).
+	// Both ways (review of step 1.5b: a page's shrinking -- a split's delete, an erase -- left in the count made the
+	// spill's budget out of reach, every page parked after every record).
+	void Grew(const RecoveredPage &p, uint64_t before) {
+		const uint64_t after = p.MemoryBytes();
+		pages_bytes_ += after;
+		pages_bytes_ -= std::min(pages_bytes_, before);
+	}
+
+	// An allocation the open transaction made or freed (its PFS byte's before image, element 0): a page its bulk load
+	// took is free again, one its TRUNCATE freed is live again (fixtures parallel_open, open_truncated).
+	void UndoPfs(const HeldRecord &h) {
+		const LogRecord r = h.View();
+		try {
+			SetPfsBytes(r, h.file, h.page, 0);
+			state_.undone++;
+		} catch (FormatError &e) {
+			FailPfs(r, e);
+		}
+	}
+
+	// ------------------------------------------------------------------ IAM pages (pass 1)
+	// An IAM page's bits set or cleared by the tail (an extent taken or freed: a TRUNCATE, a REBUILD's old unit, a
+	// bulk load), redone over the page's copy when the copy is older, so the chain lists the extents RESTORE's does --
+	// and undone for a transaction open at LastLSN (an open TRUNCATE's extents back on its unit). An IAM page the tail
+	// laid out has no copy of its own: the chain stops before it (ReadIamChain), its unit's pages there laid out in
+	// the tail too.
+	void RedoIam(const LogRecord &r) {
+		try {
+			const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+			if (state_.laid_out_iam.count(key)) {
+				return;	 // laid out in the tail after its copy: the chain stops before it
+			}
+			RecoveredPage *p = nullptr;
+			auto it = state_.pages.find(key);
+			if (it != state_.pages.end()) {
+				p = &it->second;
+			} else {
+				Page copy;
+				// Whatever its allocation as copied: an IAM page a TRUNCATE frees is given back by its rollback.
+				if (CopyOf(r.file, r.page, copy, true) != PageState::Present || !Less(copy.header.lsn, r.lsn)) {
+					return;	 // laid out in the tail (the chain stops before it), or already in the copy
+				}
+				// Parsed before it is kept: a copy that does not parse leaves no empty page served in its place
+				// (review of #738).
+				RecoveredPage parsed = RecoveredPage::FromCopy(copy);
+				if (parsed.header[1] != 10) {
+					throw FormatError("a SET_BITS in the IAM context on a page that is not an IAM page (type " +
+									  std::to_string(parsed.header[1]) + ")");	// never kept (review of #738)
+				}
+				p = &state_.pages[key];
+				*p = std::move(parsed);
+				pages_bytes_ += p->MemoryBytes();
+			}
+			if (!Less(p->lsn, r.lsn)) {
+				return;
+			}
+			SetIamBits(*p, r, false);
+			p->lsn = r.lsn;
+			state_.redone++;
+		} catch (FormatError &e) {
+			FailIam(r, e);
+		}
+	}
+
+	void UndoIam(const HeldRecord &h) {
+		const LogRecord r = h.View();
+		try {
+			const uint64_t key = RecoveredState::PageKey(h.file, h.page);
+			if (state_.laid_out_iam.count(key)) {
+				return;
+			}
+			RecoveredPage *p = nullptr;
+			auto it = state_.pages.find(key);
+			if (it != state_.pages.end()) {
+				p = &it->second;
+			} else {
+				// Whatever its allocation as copied: an open TRUNCATE frees the IAM page whose bits it undoes.
+				Page copy;
+				if (CopyOf(h.file, h.page, copy, true) != PageState::Present) {
+					return;	 // laid out in the tail: its chain stops before it
+				}
+				RecoveredPage parsed = RecoveredPage::FromCopy(copy);
+				if (parsed.header[1] != 10) {
+					throw FormatError("a SET_BITS in the IAM context on a page that is not an IAM page (type " +
+									  std::to_string(parsed.header[1]) + ")");
+				}
+				p = &state_.pages[key];
+				*p = std::move(parsed);
+				pages_bytes_ += p->MemoryBytes();
+			}
+			SetIamBits(*p, r, true);
+			state_.undone++;
+		} catch (FormatError &e) {
+			FailIam(r, e);
+		}
+	}
+
+	// An IAM page's FORMAT_PAGE: laid out after its copy (or with none), the copy is an earlier use's page
+	// (RecoveredState::laid_out_iam); one the copy holds already is redone over as any other.
+	void NoteLaidOutIam(const LogRecord &r) {
+		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+		Page copy;
+		if (CopyOf(r.file, r.page, copy, true) == PageState::Present && !Less(copy.header.lsn, r.lsn)) {
+			return;
+		}
+		state_.laid_out_iam.insert(key);
+		auto it = state_.pages.find(key);
+		if (it != state_.pages.end()) {	 // bits set over an earlier use's copy (a page freed and taken again)
+			pages_bytes_ -= std::min<uint64_t>(pages_bytes_, it->second.MemoryBytes());
+			state_.pages.erase(it);
+		}
+	}
+
+	// The bits of a SET_BITS (SET_BITS_FIXED's layout) on its record; `undo` sets them to the other value.
+	static void SetIamBits(RecoveredPage &p, const LogRecord &r, bool undo) {
+		// An IAM page's bitmap record (slot 1, measured on every SET_BITS of 2017-2025's tails), never another page's
+		// record (review of #738: the PFS path checks its page too).
+		if (p.header[1] != 10 || r.slot != 1) {
+			throw FormatError(
+				"a SET_BITS in the IAM context on " +
+				std::string(p.header[1] != 10 ? "a page that is not an IAM page" : "a slot that is not the bitmap's") +
+				" (type " + std::to_string(p.header[1]) + ", slot " + std::to_string(r.slot) + ")");
+		}
+		if (r.fixed_length < SET_BITS_FIXED || r.slot >= p.slots.size() || p.slots[r.slot].empty()) {
+			throw FormatError("a SET_BITS on no record of its IAM page");
+		}
+		const uint32_t first = U16(r.bytes + 48), count = U16(r.bytes + 50);
+		const bool value = (U16(r.bytes + 52) != 0) != undo;
+		std::string &rec = p.slots[r.slot];
+		if ((static_cast<size_t>(first) + count + 7) / 8 > rec.size()) {
+			throw FormatError("a SET_BITS past its record");
+		}
+		for (uint32_t b = first; b < first + count; b++) {
+			const char bit = static_cast<char>(1 << (b % 8));
+			rec[b / 8] = value ? static_cast<char>(rec[b / 8] | bit) : static_cast<char>(rec[b / 8] & ~bit);
+		}
+	}
+
+	// An IAM record that cannot be applied: its unit's pages are not known, so its table is not recovered.
+	void FailIam(const LogRecord &r, const FormatError &e) {
+		if (r.has_allocation_unit) {
+			Fail(r.allocation_unit, "the IAM record at " + r.lsn.ToDecimal() + " on page " +
+										PagePointer{r.page, r.file}.ToString() + ": " + e.what());
+		}
+	}
+
+	// Undo of one heap / LOB record over its page from its images (UndoRowRecord): no state of the recovery read.
+	static void UndoPhysical(RecoveredPage &p, const LogRecord &r, const std::vector<LogElement> &els) {
+		const size_t s = r.slot;
+		switch (r.op) {
+		case log_op::INSERT_ROWS: {
+			const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
+			for (size_t i = 0; i < rows && s + i < p.slots.size(); i++) {
+				p.slots[s + i].clear();
+			}
+			break;
+		}
+		case log_op::DELETE_ROWS:
+			if (els.empty() || els[0].length > MAX_RECORD_BYTES) {
+				throw FormatError("a delete without its before image");
+			}
+			if (s >= RECOVERED_MAX_SLOTS) {
+				throw FormatError("a delete past a page's slot array");
+			}
+			if (p.slots.size() <= s) {
+				p.slots.resize(s + 1);
+			}
+			p.slots[s] = Bytes(els[0]);
+			break;
+		case log_op::MODIFY_ROW: {
+			if (els.size() < 2 || r.fixed_length < 60 || s >= p.slots.size() || p.slots[s].empty()) {
+				throw FormatError("a modify to undo on an empty slot");
+			}
+			const uint16_t offset = U16(r.bytes + 56);
+			std::string &rec = p.slots[s];
+			if (static_cast<size_t>(offset) + els[1].length > rec.size()) {
+				throw FormatError("an undo past the record");
+			}
+			if (rec.size() - els[1].length + els[0].length > MAX_RECORD_BYTES) {
+				throw FormatError("an undo past a page's record length");
+			}
+			rec = rec.substr(0, offset) + Bytes(els[0]) + rec.substr(offset + els[1].length);
+			FixBlobLength(r.context, rec);
+			break;
+		}
+		case log_op::MODIFY_COLUMNS:
+			if (s >= p.slots.size() || p.slots[s].empty()) {
+				throw FormatError("a modify to undo on an empty slot");
+			}
+			p.slots[s] = RevertColumns(p.slots[s], els);
+			break;
+		default:
+			break;
+		}
+	}
+
+	static std::string RevertColumns(std::string rec, const std::vector<LogElement> &els) {
+		if (els.size() < 2 || els[1].length % 2 != 0) {
+			throw FormatError("a MODIFY_COLUMNS without its ranges");
+		}
+		const size_t n = els[1].length / 2;
+		if (els[0].length < 4 * n || els.size() < 6 + 2 * (n ? n - 1 : 0)) {
+			throw FormatError("a MODIFY_COLUMNS short of its images");
+		}
+		for (size_t i = n; i-- > 0;) {
+			const uint16_t offset = U16(els[0].data + 4 * i + 2);
+			const LogElement &before = els[4 + 2 * i], &after = els[5 + 2 * i];
+			if (static_cast<size_t>(offset) + after.length > rec.size()) {
+				throw FormatError("an undo past the record");
+			}
+			if (rec.size() - after.length + before.length > MAX_RECORD_BYTES) {
+				throw FormatError("an undo past a page's record length");
+			}
+			rec = rec.substr(0, offset) + Bytes(before) + rec.substr(offset + after.length);
+		}
+		return rec;
+	}
+
+	// The page and slot of the row of `key` (a ghost when `ghost`): the logged page first, then -- only when it is not
+	// there -- the pages a split moved the key to since (moved_, newest first). Only a split moves a row off its page
+	// (200 rows on E6's F), and the tail logs every split's move, so the unit's other pages need no search (owner
+	// 2026-12-06: no index of the whole table).
+	bool Find(uint64_t unit, const RecoveryUnit &u, uint64_t hint, const std::string &key, bool ghost,
+			  RecoveredPage *&page, size_t &slot) {
+		if (FindOn(unit, u, hint, key, ghost, page, slot)) {
+			return true;
+		}
+		auto m = moved_.find(unit);
+		if (m == moved_.end()) {
+			return false;
+		}
+		auto it = m->second.find(key);
+		if (it == m->second.end()) {
+			return false;
+		}
+		for (auto k = it->second.rbegin(); k != it->second.rend(); ++k) {
+			if (*k != hint && FindOn(unit, u, *k, key, ghost, page, slot)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
+	void NoteMoves(const LogRecord &r) {
+		auto u = units_.find(r.allocation_unit);
+		if (u == units_.end() || u->second.kind != RecoveryUnit::Kind::Clustered || u->second.key.empty()) {
+			return;
+		}
+		std::vector<LogElement> els;
+		try {
+			els = RowLogElements(r, "a split's INSERT_ROWS");
+		} catch (FormatError &) {
+			return;	 // redo names it (Fail)
+		}
+		const uint64_t to = RecoveredState::PageKey(r.file, r.page);
+		const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
+		auto &keys = moved_[r.allocation_unit];
+		for (size_t i = 0; i < rows; i++) {
+			const std::string key = KeyOf(u->second, Bytes(els[i]));
+			if (key.empty()) {
+				continue;
+			}
+			auto &pages = keys[key];
+			if (pages.empty()) {
+				moved_bytes_ += 96 + (key.size() > 15 ? key.size() : 0);  // the node, the key, the first entry
+			}
+			if (pages.empty() || pages.back() != to) {
+				pages.push_back(to);
+				moved_bytes_ += sizeof(uint64_t);
+			}
+		}
+	}
+
+	bool FindOn(uint64_t unit, const RecoveryUnit &u, uint64_t k, const std::string &key, bool ghost,
+				RecoveredPage *&page, size_t &slot) {
+		RecoveredPage *p = BaseOf(k, unit);
+		if (!p) {
+			return false;  // another unit's page holds none of this unit's rows (review of #724)
+		}
+		for (size_t i = 0; i < p->slots.size(); i++) {
+			const std::string &rec = p->slots[i];
+			if (!rec.empty() && IsGhost(rec) == ghost && KeyOf(u, rec) == key) {
+				page = p;
+				slot = i;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Whether page `key` under recovery is unit `unit`'s: its own allocation unit, and the tail laid it out for no
+	// other since (state_.owner: the last FORMAT_PAGE's).
+	bool IsUnits(const RecoveredPage &p, uint64_t key, uint64_t unit) const {
+		auto o = state_.owner.find(key);
+		const uint8_t type = p.header[1];  // a row's page: data, TEXT_MIX, TEXT_TREE -- not the unit's IAM page, whose
+										   // state pass 1 keeps under the same unit (RedoIam; review of PR 2)
+		return (type == 1 || type == 3 || type == 4) && p.allocation_unit == unit &&
+			   (o == state_.owner.end() || o->second == unit) &&
+			   !state_.rowless.count(key);	// laid out again for no rows (an interior page): none of its rows
+	}
+
+	// Page `key` under recovery when it is unit `unit`'s (IsUnits), its copy taken into the state only then -- so undo
+	// never brings another unit's copy into the recovered pages (review of #724); null otherwise.
+	RecoveredPage *BaseOf(uint64_t key, uint64_t unit) {
+		auto o = state_.owner.find(key);
+		if ((o != state_.owner.end() && o->second != unit) || state_.rowless.count(key)) {
+			return nullptr;
+		}
+		if (RecoveredPage *held = Resident(key)) {
+			return IsUnits(*held, key, unit) ? held : nullptr;
+		}
+		Page copy;
+		if (CopyOf(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), copy) != PageState::Present ||
+			copy.header.AllocationUnit() != unit) {
+			return nullptr;
+		}
+		bool carried = false;
+		return Base(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), &carried);
+	}
+
+	// The key of a row undo looks for: refused when the record is shorter than the key (a damaged tail), so no key is
+	// compared or matched short (review: CompareKeys read past a short one).
+	static std::string FullKey(const RecoveryUnit &u, const std::string &record, const char *what) {
+		std::string key = KeyOf(u, record);
+		if (key.empty()) {
+			throw FormatError(std::string(what) + " does not hold its key");
+		}
+		return key;
+	}
+
+	void UndoClustered(const HeldRecord &h, const RecoveryUnit &u, const std::vector<LogElement> &els) {
+		if (u.key.empty()) {
+			throw FormatError("a clustered key undo does not read (its layout gives a key column no place)");
+		}
+		const uint64_t hint = RecoveredState::PageKey(h.file, h.page);
+		RecoveredPage *p = nullptr;
+		size_t slot = 0;
+		switch (h.op) {
+		case log_op::INSERT_ROWS: {
+			const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
+			for (size_t i = 0; i < rows; i++) {
+				const std::string key = FullKey(u, Bytes(els[i]), "the inserted row");
+				if (!Find(h.unit, u, hint, key, false, p, slot)) {
+					throw FormatError("the inserted row is on no page of its unit");
+				}
+				// A ghost, as the server's compensation (a DELETE_ROWS marking it) leaves it: a delete of its key
+				// undone after it then finds its ghost there -- a string key's too, which is never re-inserted by order
+				// -- whether or not the insert carried the ghost-slot mark (review of #773: a version that logs no
+				// mark, 2017's unmeasured, would have lost the ghost). A ghost is no row: the rows read are the same.
+				const uint64_t was = p->MemoryBytes();
+				p->slots[slot] = Ghosted(p->slots[slot]);
+				Grew(*p, was);
+			}
+			break;
+		}
+		case log_op::DELETE_ROWS: {
+			if (els.empty() || els[0].length > MAX_RECORD_BYTES) {
+				throw FormatError("a delete without its before image");
+			}
+			const std::string before = Bytes(els[0]);
+			const std::string key = FullKey(u, before, "the deleted row");
+			if (Find(h.unit, u, hint, key, true, p, slot)) {
+				const uint64_t was = p->MemoryBytes();
+				p->slots[slot] = before;
+				Grew(*p, was);
+				break;
+			}
+			// The ghost is gone (expunged, or the delete did not ghost): re-inserted on the logged page in key order.
+			p = BaseOf(hint, h.unit);
+			if (!p) {
+				throw FormatError("the deleted row's page is not in the backup, or is another unit's now");
+			}
+			if (p->slots.size() >= RECOVERED_MAX_SLOTS) {
+				throw FormatError("the deleted row's page has no slot left");
+			}
+			// In the index's order (E27): a key column of a string type undo does not order refuses it by name.
+			size_t at = 0;
+			for (const auto &rec : p->slots) {
+				const std::string k = rec.empty() ? std::string() : KeyOf(u, rec);
+				if (!k.empty() && CompareRecoveryKeys(u, k, key) < 0) {
+					at++;
+				}
+			}
+			const uint64_t was = p->MemoryBytes();
+			p->slots.insert(p->slots.begin() + static_cast<std::ptrdiff_t>(at), before);
+			Grew(*p, was);
+			moved_[h.unit][key].push_back(hint);  // where a later find of the key looks after its logged page
+			break;
+		}
+		case log_op::MODIFY_ROW:
+		case log_op::MODIFY_COLUMNS: {
+			if (els.size() < 3) {
+				throw FormatError("a modify without its key element");
+			}
+			const std::string key = IndexKey(u, els[2]);
+			if (key.empty() || !Find(h.unit, u, hint, key, false, p, slot)) {
+				throw FormatError("the modified row is on no page of its unit");
+			}
+			std::string &rec = p->slots[slot];
+			if (h.op == log_op::MODIFY_ROW) {
+				const LogRecord r = h.View();
+				if (r.fixed_length < 60 || els.size() < 2) {
+					throw FormatError("a MODIFY_ROW too short");
+				}
+				const uint16_t offset = U16(r.bytes + 56);
+				if (static_cast<size_t>(offset) + els[1].length > rec.size()) {
+					throw FormatError("an undo past the record");
+				}
+				if (rec.size() - els[1].length + els[0].length > MAX_RECORD_BYTES) {
+					throw FormatError("an undo past a page's record length");
+				}
+				const uint64_t before = p->MemoryBytes();
+				rec = rec.substr(0, offset) + Bytes(els[0]) + rec.substr(offset + els[1].length);
+				Grew(*p, before);
+			} else {
+				const uint64_t before = p->MemoryBytes();
+				rec = RevertColumns(rec, els);
+				Grew(*p, before);
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	const PageFetch &fetch_;
+	const std::map<uint64_t, RecoveryUnit> &units_;
+	const std::map<uint64_t, DefiningUnit> &defining_;
+	const std::map<uint64_t, std::string> &guarded_;
+	const bool allocation_;
+	std::unordered_multimap<uint64_t, uint64_t> by_rowset_;
+	std::unordered_multimap<int32_t, uint64_t> by_object_;
+	//! The transactions whose catalog changes NoteDefining judged (keyed, or counters only), for their compensation
+	//! records; the page splits' system transactions.
+	std::unordered_set<uint64_t> judged_;
+	std::unordered_set<uint64_t> splits_;
+	const std::function<void(uint64_t)> &grow_;
+	const LogMap *map_;
+	const std::unordered_map<uint64_t, bool> *seed_allocated_;
+	RecoveredState state_;
+	std::unordered_set<uint64_t> begun_;
+	//! The open transactions' DELETE_SPLITs (unit -> LSN), which undo cannot reverse; the changes of transactions with
+	//! no BEGIN in the tail (unit -> LSN), until their end.
+	std::unordered_map<uint64_t, std::map<uint64_t, Lsn>> unundoable_;
+	std::unordered_map<uint64_t, std::map<uint64_t, Lsn>> unbegun_;
+	//! A SplitPage transaction's inserts into a defining unit, until its DELETE_SPLIT shows them a split's move.
+	std::unordered_map<uint64_t, std::vector<HeldRecord>> split_moves_;
+	// (page, unit): every unit that changed the page with no base, each judged (review of step 1.5b: the first unit
+	// alone let another escape its verdict, and redo by page meets a page's records in another order across units).
+	std::set<std::pair<uint64_t, uint64_t>> unbased_;
+	std::string modify_;  // the record RootChangeAsModify rewrote, while it is visited
+	std::unordered_map<uint64_t, std::vector<HeldRecord>> held_;
+	std::unordered_set<uint64_t> held_units_;  // the units an open transaction's record was held for (NoteMoves)
+	//! Where the tail's splits moved each planned clustered unit's rows (unit -> key -> pages, in LSN order): what undo
+	//! looks a row up in when it is not on its logged page (Find).
+	std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<uint64_t>>> moved_;
+	uint64_t pages_bytes_ = 0;
+	uint64_t formatted_entries_ = 0;
+	size_t allocated_at_grow_ = 0;
+	uint64_t held_bytes_ = 0;
+	uint64_t moved_bytes_ = 0;
+	//! Step 1.5b: where the records are deferred by page and the pages handed; the pages handed, by unit and as a set;
+	//! the entry being built and the page being rendered; the bucket read now.
+	PageSpill *spill_ = nullptr;
+	//! Where each unit given up while the records were read, or while they were redone by page, was given up (the LSN
+	//! of the record then): redo by page stops there, as the heap's did (Skipped).
+	std::unordered_map<uint64_t, Lsn> failed_from_;
+	Lsn failing_now_;
+	const Lsn *failing_from_ = nullptr;
+	std::unordered_map<uint64_t, std::vector<uint64_t>> emitted_;
+	//! Pages that did not fit when handed (key, unit, page): named at the end.
+	std::vector<std::pair<uint64_t, std::pair<uint64_t, PagePointer>>> render_failures_;
+	//! Every page redo by page was done with -- handed, or dropped (another unit's, its unit given up, not fitting):
+	//! its state existed, as the heap's would at the end (the unbased judgment), and undo must not reach it.
+	std::unordered_set<uint64_t> handled_keys_;
+	std::vector<uint8_t> entry_;
+	std::vector<uint8_t> rendered_;
+	uint64_t bucket_bytes_ = 0;
+};
+
+}  // namespace
+
+namespace {
+
+// One key column's value appended to a key (RecoveryKeyOf's form): `data` / `size` its stored bytes, `null` its flag.
+// False when a uniquifier is neither absent nor four bytes, or a variable value is longer than a key holds.
+bool AppendKeyValue(const RecoveryKeyColumn &c, bool null, const uint8_t *data, size_t size, std::string &key) {
+	key.push_back(null ? 1 : 0);
+	if (null) {
+		return true;
+	}
+	if (c.uniquifier) {
+		if (size != 0 && size != 4) {
+			return false;
+		}
+		key.append(4, '\0');
+		if (size) {
+			std::memcpy(&key[key.size() - 4], data, 4);
+		}
+	} else if (c.offset < 0) {
+		if (size > MAX_RECORD_BYTES) {
+			return false;
+		}
+		const char length[2] = {static_cast<char>(size & 0xff), static_cast<char>(size >> 8)};
+		key.append(length, 2);
+		key.append(reinterpret_cast<const char *>(data), size);
+	} else if (c.bit_column) {
+		key.push_back(static_cast<char>((data[0] >> c.bit_position) & 1));
+	} else {
+		key.append(reinterpret_cast<const char *>(data), size);
+	}
+	return true;
+}
+
+// A record's variable columns (header bit 0x20): the count and where their end offsets and their data start; false
+// when the record does not hold them.
+struct VariableColumns {
+	uint16_t count = 0;
+	size_t ends = 0;
+	size_t data = 0;
+
+	bool Read(const uint8_t *b, size_t size, size_t at) {
+		if ((b[0] & 0x20) == 0) {
+			return true;
+		}
+		if (at + 2 > size) {
+			return false;
+		}
+		count = static_cast<uint16_t>(b[at] | (b[at + 1] << 8));
+		ends = at + 2;
+		data = ends + 2 * static_cast<size_t>(count);
+		return data <= size;
+	}
+	//! Column `n`'s bytes (1-based); an absent one (past the count: left out of the record) is empty. False when its
+	//! offsets do not lie in the record, or it is stored off row (a key column never is).
+	bool Get(const uint8_t *b, size_t size, uint16_t n, size_t &from, size_t &to) const {
+		from = to = 0;
+		if (n == 0 || n > count) {
+			return true;
+		}
+		const size_t end_at = ends + 2 * static_cast<size_t>(n - 1);
+		const uint16_t end = static_cast<uint16_t>(b[end_at] | (b[end_at + 1] << 8));
+		from = n == 1 ? data : static_cast<size_t>((b[end_at - 2] | (b[end_at - 1] << 8)) & 0x7fff);
+		to = end & 0x7fff;
+		return (end & 0x8000) == 0 && from >= data && from <= to && to <= size;
+	}
+};
+
+}  // namespace
+
+std::string RecoveryKeyOf(const RecoveryUnit &unit, const std::string &record) {
+	if (unit.key.empty() || record.size() < 4) {
+		return std::string();
+	}
+	const uint8_t *b = reinterpret_cast<const uint8_t *>(record.data());
+	const size_t size = record.size();
+	const size_t fixed_end = static_cast<size_t>(b[2] | (b[3] << 8));
+	if (fixed_end < 4 || fixed_end > size) {
+		return std::string();
+	}
+	// The null bitmap (header bit 0x10; a record of none holds no NULL), then the variable columns.
+	const bool bitmap = (b[0] & 0x10) != 0;
+	size_t at = fixed_end;
+	uint16_t columns = 0;
+	if (bitmap) {
+		if (fixed_end + 2 > size) {
+			return std::string();
+		}
+		columns = static_cast<uint16_t>(b[fixed_end] | (b[fixed_end + 1] << 8));
+		at = fixed_end + 2 + (static_cast<size_t>(columns) + 7) / 8;
+		if (at > size) {
+			return std::string();
+		}
+	}
+	VariableColumns vars;
+	if (!vars.Read(b, size, at)) {
+		return std::string();
+	}
+	std::string key;
+	for (const auto &c : unit.key) {
+		// A column past the record's own count holds no value of its own (added after the row was written): not
+		// NULL here, and a clustered key's columns are in every record of its index (review of #745).
+		const uint16_t bit = c.null_bit;
+		const bool null =
+			bit && bitmap && bit <= columns && ((b[fixed_end + 2 + (bit - 1) / 8] >> ((bit - 1) % 8)) & 1) != 0;
+		size_t from = 0, to = 0;
+		if (c.offset > 0) {
+			from = static_cast<size_t>(c.offset);
+			to = from + c.length;
+			if (c.length == 0 || to > fixed_end) {
+				return std::string();
+			}
+		} else if (!vars.Get(b, size, static_cast<uint16_t>(-c.offset), from, to)) {
+			return std::string();
+		}
+		if (!AppendKeyValue(c, null, b + from, to - from, key)) {
+			return std::string();
+		}
+	}
+	return key;
+}
+
+std::string RecoveryIndexKey(const RecoveryUnit &unit, const uint8_t *element, size_t size) {
+	if (unit.key.empty() || size < 1) {
+		return std::string();
+	}
+	const uint8_t *b = element;
+	// The fixed columns in key order, the key's bit columns packed into one byte where the first falls (E27).
+	std::vector<size_t> place(unit.key.size(), 0);
+	size_t at = 1, bit_byte = 0;
+	uint8_t bits = 8;
+	for (size_t i = 0; i < unit.key.size(); i++) {
+		const RecoveryKeyColumn &c = unit.key[i];
+		if (c.offset <= 0) {
+			continue;
+		}
+		if (c.bit_column) {
+			if (bits == 8) {
+				bit_byte = at++;
+				bits = 0;
+			}
+			place[i] = bit_byte;
+			bits++;
+		} else {
+			place[i] = at;
+			at += c.length;
+		}
+	}
+	const size_t fixed_end = at;
+	if (fixed_end > size) {
+		return std::string();
+	}
+	// The null bitmap of the key's columns (bit i the key's i-th), then its variable columns in key order.
+	const bool bitmap = (b[0] & 0x10) != 0;
+	uint16_t columns = 0;
+	if (bitmap) {
+		if (fixed_end + 2 > size) {
+			return std::string();
+		}
+		columns = static_cast<uint16_t>(b[fixed_end] | (b[fixed_end + 1] << 8));
+		at = fixed_end + 2 + (static_cast<size_t>(columns) + 7) / 8;
+		if (at > size) {
+			return std::string();
+		}
+	}
+	VariableColumns vars;
+	if (!vars.Read(b, size, at)) {
+		return std::string();
+	}
+	std::string key;
+	uint16_t variable = 0;
+	uint8_t bit_at = 0;
+	for (size_t i = 0; i < unit.key.size(); i++) {
+		RecoveryKeyColumn c = unit.key[i];
+		const bool null = c.null_bit && bitmap && i < columns && ((b[fixed_end + 2 + i / 8] >> (i % 8)) & 1) != 0;
+		size_t from = 0, to = 0;
+		if (c.offset > 0) {
+			from = place[i];
+			to = from + (c.bit_column ? 1 : c.length);
+			if (c.bit_column) {
+				c.bit_position = static_cast<uint8_t>(bit_at++ % 8);
+			}
+		} else if (!vars.Get(b, size, ++variable, from, to)) {
+			return std::string();
+		}
+		if (!AppendKeyValue(c, null, b + from, to - from, key)) {
+			return std::string();
+		}
+	}
+	return key;
+}
+
+namespace {
+
+// The width of key column `c`'s value at `at` in a key (RecoveryKeyOf's form, its NULL flag before it); 0 when the
+// key ends short.
+size_t KeyValueWidth(const RecoveryKeyColumn &c, const std::string &key, size_t at) {
+	size_t n = c.uniquifier ? 4 : c.bit_column ? 1 : c.length;
+	if (!c.uniquifier && c.offset < 0) {
+		if (at + 2 > key.size()) {
+			return 0;
+		}
+		n = 2 + (static_cast<uint8_t>(key[at]) | (static_cast<size_t>(static_cast<uint8_t>(key[at + 1])) << 8));
+	}
+	return at + n <= key.size() ? n : 0;
+}
+
+int Sign(int64_t v) {
+	return v < 0 ? -1 : v > 0 ? 1 : 0;
+}
+
+// An unsigned little-endian integer of `n` bytes (n <= 8) against another: from the most significant byte.
+int CompareUnsigned(const uint8_t *x, const uint8_t *y, size_t n) {
+	for (size_t i = n; i-- > 0;) {
+		if (x[i] != y[i]) {
+			return x[i] < y[i] ? -1 : 1;
+		}
+	}
+	return 0;
+}
+
+// A signed little-endian integer of `n` bytes against another: the sign bit flips the most significant byte's order.
+int CompareSigned(const uint8_t *x, const uint8_t *y, size_t n) {
+	if (x[n - 1] != y[n - 1]) {
+		return (x[n - 1] ^ 0x80) < (y[n - 1] ^ 0x80) ? -1 : 1;
+	}
+	return CompareUnsigned(x, y, n - 1);
+}
+
+// Two values of key column `c`, not NULL, in its type's order (RecoveryKeyColumn::order; E27). `x` / `y` are the
+// values as a key holds them, `n` / `m` their widths (a variable one's length prefix included).
+int CompareKeyValues(const RecoveryKeyColumn &c, const uint8_t *x, size_t n, const uint8_t *y, size_t m) {
+	// The widths each order reads (a key comes from an untrusted file: its column's length is the catalog's).
+	size_t least = 1;
+	switch (c.order) {
+	case 'p':
+	case 'h':
+		least = 2;	// the length before the bytes
+		break;
+	case 'g':
+		least = 16;
+		break;
+	case 'd':
+		least = 2;
+		break;
+	case 't':
+		least = 8;
+		break;
+	case 'm':
+		least = 4;
+		break;
+	case '2':
+		least = 6;
+		break;
+	case 'o':
+		least = 8;
+		break;
+	default:
+		break;
+	}
+	// Variable (a length before the bytes): varbinary, hierarchyid, and a string's, which only equal bytes compare.
+	const bool variable = c.order == 'p' || c.order == 'h' || c.order == '?';
+	if (n < least || m < least || (!variable && n != m)) {
+		throw FormatError("a key value of another width than its column's type");
+	}
+	switch (c.order) {
+	case 's':
+		return CompareSigned(x, y, n);
+	case 'u':
+		return CompareUnsigned(x, y, n);
+	case 'b':
+		return Sign(std::memcmp(x, y, n));
+	case 'p':
+	case 'h': {
+		x += 2, y += 2, n -= 2, m -= 2;
+		const int head = Sign(std::memcmp(x, y, std::min(n, m)));
+		if (head != 0 || n == m) {
+			return head;
+		}
+		if (c.order == 'h') {
+			return n < m ? -1 : 1;	// a prefix first: hierarchyid's depth-first order
+		}
+		// varbinary: the shorter padded with zero bytes (0x01 = 0x0100).
+		const uint8_t *rest = n < m ? y + n : x + m;
+		for (size_t i = 0; i < (n < m ? m - n : n - m); i++) {
+			if (rest[i] != 0) {
+				return n < m ? -1 : 1;
+			}
+		}
+		return 0;
+	}
+	case 'g': {
+		// The server's byte groups: 10-15, 8-9, 6-7, 4-5, 0-3, each in stored order.
+		static const uint8_t GROUPS[16] = {10, 11, 12, 13, 14, 15, 8, 9, 6, 7, 4, 5, 0, 1, 2, 3};
+		for (uint8_t i : GROUPS) {
+			if (x[i] != y[i]) {
+				return x[i] < y[i] ? -1 : 1;
+			}
+		}
+		return 0;
+	}
+	case 'd': {
+		// A sign byte (1 positive, 0 negative), then the magnitude; a negative's order reversed.
+		if (x[0] != y[0]) {
+			return x[0] < y[0] ? -1 : 1;
+		}
+		const int magnitude = CompareUnsigned(x + 1, y + 1, n - 1);
+		return x[0] == 1 ? magnitude : -magnitude;
+	}
+	case 'f': {
+		// IEEE 754, little-endian: a negative's bits ordered in reverse.
+		const bool xn = (x[n - 1] & 0x80) != 0, yn = (y[n - 1] & 0x80) != 0;
+		if (xn != yn) {
+			return xn ? -1 : 1;
+		}
+		const int bits = CompareUnsigned(x, y, n);
+		return xn ? -bits : bits;
+	}
+	case 't': {
+		// datetime: the days (int32 at 4), then the 1/300 s ticks (u32 at 0).
+		const int days = CompareSigned(x + 4, y + 4, 4);
+		return days != 0 ? days : CompareUnsigned(x, y, 4);
+	}
+	case 'm': {
+		// smalldatetime: the days (u16 at 2), then the minutes (u16 at 0).
+		const int days = CompareUnsigned(x + 2, y + 2, 2);
+		return days != 0 ? days : CompareUnsigned(x, y, 2);
+	}
+	case '2':
+	case 'o': {
+		// datetime2: the time (its scale's 3-5 bytes), then the date (3 bytes); datetimeoffset the same at UTC and
+		// a 2-byte offset after them, which two values equal at UTC may differ by.
+		const size_t time = n - (c.order == 'o' ? 5 : 3);
+		const int date = CompareUnsigned(x + time, y + time, 3);
+		return date != 0 ? date : CompareUnsigned(x, y, time);
+	}
+	default:
+		if (n == m && std::memcmp(x, y, n) == 0) {
+			return 0;  // the same bytes are the same value in any collation
+		}
+		throw FormatError(
+			"a row to re-insert by a key of a type whose order undo does not reproduce (a string's "
+			"collation, sql_variant)");
+	}
+}
+
+}  // namespace
+
+int CompareRecoveryKeys(const RecoveryUnit &unit, const std::string &a, const std::string &b) {
+	size_t i = 0, j = 0;
+	for (const auto &c : unit.key) {
+		if (i >= a.size() || j >= b.size()) {
+			throw FormatError("a key ends short of its columns");
+		}
+		const bool an = a[i++] != 0, bn = b[j++] != 0;
+		int cmp = 0;
+		if (an || bn) {
+			cmp = an == bn ? 0 : an ? -1 : 1;  // a NULL first
+		}
+		if (!an && !bn) {
+			const size_t n = KeyValueWidth(c, a, i), m = KeyValueWidth(c, b, j);
+			if (n == 0 || m == 0) {
+				throw FormatError("a key ends short of its columns");
+			}
+			cmp = CompareKeyValues(c, reinterpret_cast<const uint8_t *>(a.data()) + i, n,
+								   reinterpret_cast<const uint8_t *>(b.data()) + j, m);
+			i += n;
+			j += m;
+		}
+		if (cmp != 0) {
+			return c.descending ? -cmp : cmp;
+		}
+	}
+	return 0;
+}
+
+namespace {
+
+// How undo orders a key column of `c`'s type (RecoveryKeyColumn::order; E27, measured on every type below).
+char KeyOrder(const PhysicalColumn &c) {
+	if (c.Uniquifier()) {
+		return 'u';
+	}
+	switch (c.xtype) {
+	case XTYPE_TINYINT:
+	case XTYPE_BIT:
+	case XTYPE_DATE:
+	case XTYPE_TIME:
+		return 'u';
+	case XTYPE_SMALLINT:
+	case XTYPE_INT:
+	case XTYPE_BIGINT:
+	case XTYPE_MONEY:
+	case XTYPE_SMALLMONEY:
+		return 's';
+	case XTYPE_BINARY:
+	case XTYPE_TIMESTAMP:
+	case XTYPE_VARBINARY:
+		// Fixed, the bytes as they are; variable (varbinary, a binary under ANSI_PADDING OFF), zero-padded.
+		return c.offset > 0 ? 'b' : 'p';
+	case XTYPE_CLR:
+		return c.offset > 0 ? 'b' : 'h';  // a fixed-length user type's bytes as they are
+	case XTYPE_UNIQUEIDENTIFIER:
+		return 'g';
+	case XTYPE_DECIMAL:
+	case XTYPE_NUMERIC:
+		return 'd';
+	case XTYPE_FLOAT:
+	case XTYPE_REAL:
+		return 'f';
+	case XTYPE_DATETIME:
+		return 't';
+	case XTYPE_SMALLDATETIME:
+		return 'm';
+	case XTYPE_DATETIME2:
+		return '2';
+	case XTYPE_DATETIMEOFFSET:
+		return 'o';
+	default:
+		return '?';	 // a string type (its collation's order), sql_variant
+	}
+}
+
+// Spec 090 PR 4: a clustered columnstore's rowset `rowset` by its role (spec 088's cs_catalog, as the model holds it):
+// its columnstore rowset (a partition's: no pages in row, its segments and dictionaries in its LOB unit), a delta
+// store (a rowgroup's ds_hobtid; `delta` set to that rowgroup), or neither -- its delete bitmap.
+bool IsColumnstoreRowset(const CatalogTable &t, uint64_t rowset, const CatalogRowgroup *&delta) {
+	delta = nullptr;
+	for (const auto &p : t.partitions) {
+		if (p.rowset_id == rowset) {
+			return true;
+		}
+		for (const auto &g : p.rowgroups) {
+			delta = g.delta_store == rowset ? &g : delta;
+		}
+	}
+	return delta != nullptr;
+}
+
+void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
+	std::map<uint64_t, RecoveryUnit> &units = plan.units;
+	std::map<uint64_t, std::string> &guarded = plan.guarded;
+	const std::string name = t.schema_name + "." + t.name;
+	for (const auto &u : t.units) {
+		if (u.index_id > 1) {
+			continue;  // a nonclustered index's: not read, not redone (D2)
+		}
+		const uint64_t auid = u.unit.auid;
+		// Spec 090 PR 4: a clustered columnstore is recovered as its rowsets are stored (spec 088 D6). Its columnstore
+		// rowset's units hold no rows but in LOB pages -- the segments and dictionaries, which the tuple mover and a
+		// compression write as LOB records or page images (E11) -- and are redone and undone physically; each delta
+		// store is a clustered rowstore keyed by its hidden int (rscolid 0), undone by it; its delete bitmap is
+		// PAGE-compressed, guarded with the other compressed rowsets. One its catalog does not describe (its rowgroups
+		// not read: pass 1 could not recover syscsrowgroups, 2017's compressed one) is guarded whole, read as copied.
+		if (t.shape == TableShape::Columnstore && !t.decodable) {
+			guarded[auid] = name + ": a clustered columnstore its catalog does not describe (" + t.reason + ")";
+			continue;
+		}
+		const CatalogRowgroup *delta = nullptr;
+		const bool columnstore = t.shape == TableShape::Columnstore && IsColumnstoreRowset(t, u.unit.owner_id, delta);
+		if (t.shape == TableShape::Columnstore && !columnstore && u.compression == 2) {
+			guarded[auid] = name +
+							": a clustered columnstore's delete bitmap (PAGE compression: redo of compressed "
+							"records is not built)";
+			plan.guarded_by_records.insert(auid);
+			continue;
+		}
+		if (t.shape == TableShape::Columnstore && !columnstore) {
+			guarded[auid] = name + ": a clustered columnstore's rowset of no role its catalog names";
+			continue;
+		}
+		if (!columnstore && u.compression >= 3) {
+			guarded[auid] = name + ": a clustered columnstore (recovery of its rowgroups is not built)";
+			continue;
+		}
+		if (u.compression == 1 || u.compression == 2) {
+			guarded[auid] = name + ": " + (u.compression == 1 ? "ROW" : "PAGE") +
+							" compression (redo of compressed records is not built)";
+			plan.guarded_by_records.insert(auid);
+			continue;
+		}
+		RecoveryUnit r;
+		r.table = name;
+		r.object_id = t.object_id;
+		r.rowset_id = u.unit.owner_id;
+		r.kind = u.unit.type != 1 || (columnstore && !delta)
+					 ? RecoveryUnit::Kind::Lob
+					 : (t.shape == TableShape::Heap ? RecoveryUnit::Kind::Heap : RecoveryUnit::Kind::Clustered);
+		// A TOMBSTONE's delta store has no layout (the scan reads none of its rows): redone with no key, never undone
+		// by one (an open transaction cannot hold rows of a delta store the tuple mover compressed). An OPEN / CLOSED
+		// one has one, its table decodable.
+		if (r.kind == RecoveryUnit::Kind::Clustered && !(delta && delta->layout == CatalogRowgroup::NO_LAYOUT)) {
+			const CatalogPartition *partition = nullptr;
+			for (const auto &p : t.partitions) {
+				partition = p.rowset_id == u.unit.owner_id ? &p : partition;
+			}
+			try {
+				if (!partition && !delta) {
+					throw FormatError("no partition of rowset " + std::to_string(u.unit.owner_id));
+				}
+				const RowsetLayout &layout = delta ? t.layouts[delta->layout] : t.Layout(*partition);
+				std::vector<std::pair<int16_t, const PhysicalColumn *>> key;
+				for (const auto &c : layout.columns) {
+					if (!c.Dropped() && c.ordkey > 0) {
+						key.emplace_back(c.ordkey, &c);	 // the uniquifier among them, last (E27)
+					}
+				}
+				std::sort(key.begin(), key.end(),
+						  [](const std::pair<int16_t, const PhysicalColumn *> &a,
+							 const std::pair<int16_t, const PhysicalColumn *> &b) { return a.first < b.first; });
+				bool placed = !key.empty();
+				for (const auto &k : key) {
+					const PhysicalColumn &c = *k.second;
+					RecoveryKeyColumn kc;
+					kc.offset = c.offset;
+					kc.bit_column = c.xtype == XTYPE_BIT;
+					kc.bit_position = c.bit_position;
+					kc.length = c.offset <= 0	? 0
+								: kc.bit_column ? 1
+												: static_cast<uint16_t>(c.FixedLength(layout.table));
+					kc.null_bit = (c.status & 0x80) ? 0 : c.null_bit;
+					kc.descending = (c.status & 0x08) != 0;	 // sysrscols, measured (E27)
+					kc.uniquifier = c.Uniquifier();
+					kc.order = KeyOrder(c);
+					// A key column is in every record, at a place of its own: a sparse one (offset 0) never is.
+					placed = placed && c.offset != 0 && (c.offset < 0 || kc.length > 0) && kc.bit_position < 8;
+					r.key.push_back(kc);
+				}
+				if (!placed) {
+					r.key.clear();
+				}
+			} catch (FormatError &e) {
+				guarded[auid] = name + ": its layout (" + e.what() + ")";
+				continue;
+			}
+		}
+		units[auid] = std::move(r);
+	}
+}
+
+}  // namespace
+
+RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
+	RecoveryPlan plan;
+	plan.allocation = true;
+	for (const auto &t : model.tables) {
+		if (t.type == "S") {
+			AddUnits(t, plan);
+		}
+	}
+	return plan;
+}
+
+std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model) {
+	std::map<uint64_t, DefiningUnit> defining;
+	// The catalog base tables whose rows say how a table is stored, the id each one's key leads with, and the bytes a
+	// tail of plain DML still changes: sysallocunits' page counters (pcused, pcdata, pcreserved), sysrowsets' rcrows,
+	// sysschobjs' modify date (backup_system_tables' offsets; measured on tail_window, 2025: an ALTER INDEX writes the
+	// counters, a TRUNCATE rcrows beside sysallocunits' page pointers).
+	struct Defined {
+		const char *name;
+		DefiningUnit::Id id;
+		uint16_t from, to;
+	};
+	static const Defined DEFINED[] = {{"sysallocunits", DefiningUnit::Id::AllocationUnit, 45, 69},
+									  {"sysrowsets", DefiningUnit::Id::Rowset, 31, 39},
+									  {"sysrscols", DefiningUnit::Id::Rowset, 0, 0},
+									  {"sysschobjs", DefiningUnit::Id::Object, 36, 44},
+									  {"syscolpars", DefiningUnit::Id::Object, 0, 0},
+									  {"sysidxstats", DefiningUnit::Id::ObjectIndex, 0, 0},
+									  {"sysiscols", DefiningUnit::Id::ObjectIndex, 0, 0}};
+	for (const auto &t : model.tables) {
+		if (t.type != "S") {
+			continue;
+		}
+		for (const auto &d : DEFINED) {
+			if (t.name != d.name) {
+				continue;
+			}
+			for (const auto &u : t.units) {
+				if (u.index_id <= 1 && u.unit.type == 1) {
+					DefiningUnit &out = defining[u.unit.auid];
+					out.id = d.id;
+					out.table = d.name;
+					out.ignored_from = d.from;
+					out.ignored_to = d.to;
+					// The owner of a row it inserts, at the reader's own literal offsets (BootstrapLayout).
+					const std::string column = t.name == "sysrowsets"	   ? "idmajor"
+											   : t.name == "sysallocunits" ? "ownerid"
+																		   : std::string();
+					if (!column.empty()) {
+						const RowsetLayout &literal = BootstrapLayout(t.name);
+						out.owner_at = static_cast<uint16_t>(literal.columns[literal.IndexOf(column)].offset);
+						out.owner = t.name == "sysrowsets" ? DefiningUnit::Id::ObjectIndex : DefiningUnit::Id::Rowset;
+					}
+				}
+			}
+		}
+	}
+	return defining;
+}
+
+RecoveryPlan PlanRecovery(const CatalogModel &model) {
+	RecoveryPlan plan;
+	plan.defining = PlanDefining(model);
+	for (const auto &t : model.tables) {
+		if (t.type == "U") {
+			AddUnits(t, plan);
+		}
+	}
+	for (const auto &t : model.indexed_views) {
+		AddUnits(t, plan);
+	}
+	return plan;
+}
+
+uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset) {
+	const size_t slot_array = PAGE_SIZE - 2 * static_cast<size_t>(slot_count);
+	if (offset < PAGE_HEADER_SIZE || offset >= slot_array) {
+		return 0;
+	}
+	const uint8_t type = (page[offset] >> 1) & 7;
+	if (type == RECORD_FORWARDING_STUB) {
+		return offset + 9u <= slot_array ? 9 : 0;
+	}
+	if (type == RECORD_BLOB_FRAGMENT) {
+		if (offset + 4u > slot_array) {
+			return 0;
+		}
+		const uint16_t length = U16(page + offset + 2);
+		return length >= 4 && offset + static_cast<size_t>(length) <= slot_array ? length : 0;
+	}
+	try {
+		const RecordView v = ReadRecord(page, PAGE_SIZE, slot_array, offset, "a record under recovery");
+		const uint16_t end = v.End();
+		return end && offset + static_cast<size_t>(end) <= slot_array ? end : 0;
+	} catch (FormatError &) {
+		return 0;
+	}
+}
+
+RecoveredPage RecoveredPage::FromCopy(const Page &copy) {
+	RecoveredPage p;
+	const uint8_t *bytes = copy.bytes.data();
+	std::memcpy(p.header.data(), bytes, RECOVERED_HEADER_BYTES);
+	p.id = copy.header.page_id;
+	p.lsn = copy.header.lsn;
+	p.allocation_unit = copy.header.AllocationUnit();
+	const uint16_t count = copy.header.slot_count;
+	if (2 * static_cast<size_t>(count) + PAGE_HEADER_SIZE > PAGE_SIZE) {
+		// As the scan refuses it: taken as no slot, its rows would go missing (review of #724).
+		throw FormatError("page " + p.id.ToString() + " has " + std::to_string(count) + " slots, past a page");
+	}
+	p.slots.resize(count);
+	for (uint16_t i = 0; i < count; i++) {
+		const uint16_t offset = U16(bytes + PAGE_SIZE - 2 - 2 * static_cast<size_t>(i));
+		const uint16_t length = StoredRecordLength(bytes, count, offset);
+		if (length) {
+			p.slots[i].assign(reinterpret_cast<const char *>(bytes) + offset, length);
+		} else if (offset >= PAGE_HEADER_SIZE && offset < PAGE_SIZE - 2 * static_cast<size_t>(count) &&
+				   ((bytes[offset] >> 1) & 7) == RECORD_GHOST_VERSION) {
+			// A version ghost (a row deleted under row versioning: no fixed part, E20): no row, an empty slot.
+		} else if (offset != 0) {
+			// A slot that points at a record that does not read: taken as empty, a row would go missing (review of
+			// #724).
+			throw FormatError("page " + p.id.ToString() + "'s record at slot " + std::to_string(i) + " does not read");
+		}
+	}
+	return p;
+}
+
+RecoveredPage RecoveredPage::Formatted(const PagePointer &id, uint64_t unit, uint8_t type, const Lsn &lsn) {
+	RecoveredPage p;
+	p.id = id;
+	p.lsn = lsn;
+	p.allocation_unit = unit;
+	p.formatted = true;
+	uint8_t *h = p.header.data();
+	h[0] = 1;
+	h[1] = type;
+	PutU16(h + 6, static_cast<uint16_t>(unit >> 48));
+	PutU32(h + 24, static_cast<uint32_t>(unit >> 16));
+	PutU16(h + 30, static_cast<uint16_t>(PAGE_HEADER_SIZE));
+	PutU32(h + 32, id.page);
+	PutU16(h + 36, id.file);
+	return p;
+}
+
+bool RecoveredPage::Render(std::vector<uint8_t> &out) const {
+	// A page that does not fit with its ghosts is rendered without them: each a freed slot (offset 0), which every
+	// reader passes over. A ghost is no row, and nothing reads a slot number after recovery (a clustered row's
+	// _mssql_rid is its key). Undo leaves an undone insert as a ghost (review of #773), so a row an older undo grew
+	// back may need the room the server's own ghost cleanup would have given.
+	return RenderSlots(out, false) || RenderSlots(out, true);
+}
+
+bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) const {
+	const size_t n = slots.size();
+	if (PAGE_HEADER_SIZE + 2 * n > PAGE_SIZE) {
+		return false;  // more slots than a page's slot array holds, empty ones too (fuzz_backup_recovery)
+	}
+	out.assign(PAGE_SIZE, 0);
+	std::memcpy(out.data(), header.data(), RECOVERED_HEADER_BYTES);
+	size_t at = PAGE_HEADER_SIZE;
+	uint16_t ghosts = 0;
+	for (size_t i = 0; i < n; i++) {
+		const std::string &rec = slots[i];
+		uint16_t offset = 0;
+		if (!rec.empty() && !(without_ghosts && IsGhost(rec))) {
+			if (at + rec.size() + 2 * n > PAGE_SIZE) {
+				return false;
+			}
+			std::memcpy(out.data() + at, rec.data(), rec.size());
+			offset = static_cast<uint16_t>(at);
+			at += rec.size();
+			ghosts += IsGhost(rec) ? 1 : 0;
+		}
+		PutU16(out.data() + PAGE_SIZE - 2 - 2 * i, offset);
+	}
+	if (at + 2 * n > PAGE_SIZE) {
+		return false;
+	}
+	PutU16(out.data() + 22, static_cast<uint16_t>(n));
+	PutU16(out.data() + 28, static_cast<uint16_t>(PAGE_SIZE - at - 2 * n));
+	PutU16(out.data() + 30, static_cast<uint16_t>(at));
+	PutU32(out.data() + 40, lsn.vlf);
+	PutU32(out.data() + 44, lsn.block);
+	PutU16(out.data() + 48, lsn.slot);
+	PutU16(out.data() + 58, ghosts);
+	return true;
+}
+
+uint64_t RecoveredPage::MemoryBytes() const {
+	uint64_t bytes = sizeof(RecoveredPage) + slots.capacity() * sizeof(std::string);
+	for (const auto &s : slots) {
+		bytes += s.capacity() > 15 ? s.capacity() : 0;
+	}
+	return bytes;
+}
+
+uint64_t RecoveredState::MemoryBytes() const {
+	uint64_t bytes = sizeof(*this);
+	for (const auto &p : pages) {
+		bytes += 32 + p.second.MemoryBytes();
+	}
+	bytes += allocated.size() * 32 + owner.size() * 40 + laid_out_at.size() * 48 + rowless.size() * 32 +
+			 laid_out_iam.size() * 24 + changed_guarded.size() * 24;
+	for (const auto &f : formatted) {
+		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
+	}
+	for (const auto &u : unrecoverable) {
+		bytes += 64 + u.second.capacity();
+	}
+	return bytes;
+}
+
+void RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit) {
+	Recovery::Apply(page, r, unit);
+}
+
+void UndoRowRecord(RecoveredPage &page, const LogRecord &r) {
+	Recovery::UndoPhysical(page, r, RowLogElements(r, "a row record of the log tail"));
+}
+
+RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
+							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+							  const RecoveryContext *context) {
+	Recovery recovery(fetch, plan, grow, context ? context->map : nullptr, context ? context->allocated : nullptr,
+					  context ? context->spill : nullptr);
+	return recovery.Run(next, bounds);
+}
+
+RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const TailBounds &bounds,
+						   const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow) {
+	const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
+	const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+		return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
+	};
+	return RecoverRecords(next, fetch, bounds, plan, grow);
+}
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

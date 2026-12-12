@@ -20,9 +20,19 @@ namespace duckdb {
 // error 207, ExecuteScalar handed back "", and a 0 was cached -- since spec 008.
 // The DMV was also the expensive source: a scan of sysrowsets whatever the
 // filter (spec 071 F1).
+//
+// Issue #752: OBJECTPROPERTYEX of a table only (on SQL Server 2012 SP4 the call ends the session for any view); an
+// indexed view's count from its clustered index's partitions, a plain view's 0 -- the catalog's metadata queries'
+// rule (mssql_metadata_cache.cpp). One row whatever the name names: 0 for none, as before.
 static const char *ROW_COUNT_SQL_TEMPLATE = R"(
-SELECT CAST(ISNULL(OBJECTPROPERTYEX(OBJECT_ID(QUOTENAME(@s) + N'.' + QUOTENAME(@t)), 'Cardinality'), 0) AS BIGINT)
-    AS row_count
+SELECT CAST(ISNULL((
+    SELECT CASE WHEN o.type = 'U' THEN ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0)
+                WHEN o.type = 'V' AND i.index_id = 1 THEN ISNULL((SELECT SUM(p.rows) FROM sys.partitions p
+                                                                 WHERE p.object_id = o.object_id AND p.index_id = 1), 0)
+                ELSE 0 END
+    FROM sys.objects o
+    LEFT JOIN sys.indexes i ON i.object_id = o.object_id AND i.index_id IN (0, 1) AND i.is_hypothetical = 0
+    WHERE o.object_id = OBJECT_ID(QUOTENAME(@s) + N'.' + QUOTENAME(@t))), 0) AS BIGINT) AS row_count
 )";
 
 MSSQLStatisticsProvider::MSSQLStatisticsProvider(int64_t cache_ttl_seconds) : cache_ttl_seconds_(cache_ttl_seconds) {}

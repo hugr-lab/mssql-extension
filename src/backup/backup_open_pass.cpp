@@ -4,6 +4,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/external_file_cache/external_file_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +60,10 @@ void SourceAccess::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
 		uint64_t used = 0;
 		std::vector<uint8_t> bytes;
 	};
+	if (AreReadsDirect()) {
+		ReadDirect(offset, dest, count);  // the scan's read ahead (spec 097 task 4 part 2): no window of this thread's
+		return;
+	}
 	static thread_local Window windows[WINDOWS];
 	static thread_local uint64_t tick = 0;
 	tick++;
@@ -124,9 +129,22 @@ PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t 
 	PassHeaderScan scan(source.Path(file), source.FileSize(file), offset, length, number);
 	uint64_t range_groups = std::max<uint64_t>(1, options.range_bytes / GROUP_BYTES);
 	size_t in_flight = options.ranges_in_flight;
+	// One request at a time under max_threads 1 or DuckDB's threads 1 (the reviews of #725 and #733): a range, and
+	// within it no more than one of a remote file's cache blocks, which DuckDB's cache fetches side by side (on its
+	// ASYNC pool, which DuckDB's threads 1 does not shrink), and its uncached read splits alike. Where the cache keeps
+	// the reads a range ends at the end of the cache block it starts in (its last group whole: one crossing it is the
+	// next range's first, its first block held by then -- the wave before is kept until the next is fetched); else a
+	// range is at most a block's bytes.
+	uint64_t cache_block = 0;
+	bool aligned = false;
 	if (in_flight == 0) {
 		const size_t threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads());
-		in_flight = std::min<size_t>(16, std::max<size_t>(2, threads * 2));
+		const bool one_at_a_time = IsSerialSideBySide() || threads <= 1;
+		in_flight = one_at_a_time ? 1 : std::min<size_t>(16, threads * 2);
+		if (one_at_a_time && source.IsRemote(file)) {
+			cache_block = ExternalFileCache::Get(context).GetCacheMaxBlockSize(source.Path(file));
+			aligned = source.KeepsReads(context, file);
+		}
 		// A wave may pin at most an eighth of memory_limit. A range costs up to twice its bytes:
 		// a remote file's cache blocks (2 MiB) never line up with a pass's 2-byte lead-in, so the
 		// range comes back in pieces and is copied while they are still pinned (FetchedRange).
@@ -146,6 +164,7 @@ PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t 
 	policy.max_length = range_groups * GROUP_BYTES;
 	const uint64_t groups = scan.GroupCount();
 	uint64_t next = 0;
+	shared_ptr<FetchBatch> held;  // the wave before, its cache block held until the next is fetched (aligned ranges)
 	while (next < groups) {
 		if (context.IsInterrupted()) {
 			throw InterruptException();
@@ -153,7 +172,12 @@ PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t 
 		std::vector<ByteRange> wanted;
 		std::vector<uint64_t> firsts;
 		for (size_t i = 0; i < in_flight && next < groups; i++) {
-			const uint64_t n = std::min(range_groups, groups - next);
+			uint64_t n = std::min(range_groups, groups - next);
+			if (cache_block > 0) {
+				const uint64_t at = scan.GroupOffset(next);
+				const uint64_t room = aligned ? (at / cache_block + 1) * cache_block - at : cache_block;
+				n = std::max<uint64_t>(1, std::min<uint64_t>(n, room / GROUP_BYTES));
+			}
 			ByteRange r;
 			r.family = static_cast<uint32_t>(file);
 			r.offset = scan.GroupOffset(next);
@@ -172,6 +196,9 @@ PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t 
 		}
 		if (ranges_read) {
 			*ranges_read += batch->Plan().requests.size();
+		}
+		if (aligned) {
+			held = batch;
 		}
 	}
 	return scan.Finish();

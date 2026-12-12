@@ -15,6 +15,9 @@
 //     identifier.
 //   - ExecuteByHandleRequest (spec 083): sp_execute as an RPC call, its bytes
 //     and parameter order; a CLR declaration keeps the batch form.
+//   - A vector(n) parameter (spec 094 P1): a FLOAT[n]'s declaration and
+//     literal, the JSON body and the VECTORTYPE (0xF5) one, NULL, float16
+//     (JSON only), a dimension mismatch (batch form), the refusals.
 //
 // Build & run:
 //   make test-cpp-run
@@ -28,6 +31,8 @@
 #include "duckdb/common/types/value.hpp"
 #include "query/mssql_sql_params.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -316,6 +321,85 @@ void TestExecuteSqlRequestForm() {
 	CHECK_EQ(IsRpc(Value(mssql_varchar), "@p varchar(10)"), true);
 }
 
+bool Contains(const std::vector<uint8_t> &body, const std::vector<uint8_t> &needle) {
+	return std::search(body.begin(), body.end(), needle.begin(), needle.end()) != body.end();
+}
+
+Value FloatArray(std::vector<float> elements) {
+	duckdb::vector<Value> values;
+	for (auto e : elements) {
+		values.push_back(Value::FLOAT(e));
+	}
+	return Value::ARRAY(LogicalType::FLOAT, std::move(values));
+}
+
+void TestVectorParameter() {
+	// Spec 094 P1: a FLOAT[n] is a vector(n) parameter of mssql_scan_params; the refusals name the fix.
+	const auto Declare = [](const Value &v) {
+		return BuildSqlParams(Struct({{Identifier("q"), v}}), "").params[0].declaration;
+	};
+	CHECK_EQ(Declare(FloatArray({1, 2, 3})), std::string("vector(3)"));
+	const auto doubles = Value::ARRAY(LogicalType::DOUBLE, {Value::DOUBLE(1), Value::DOUBLE(2)});
+	CHECK_THROWS_WITH(Declare(doubles), "cast it ::FLOAT[2]");
+	const auto list = Value::LIST(LogicalType::FLOAT, {Value::FLOAT(1)});
+	CHECK_THROWS_WITH(Declare(list), "an array of a fixed size: cast it ::FLOAT[n]");
+	const auto ints = Value::ARRAY(LogicalType::INTEGER, {Value::INTEGER(1)});
+	CHECK_THROWS_WITH(Declare(ints), "table-valued parameters are not supported");
+	duckdb::vector<Value> wide(1999, Value::FLOAT(0));
+	const auto too_wide = Value::ARRAY(LogicalType::FLOAT, std::move(wide));
+	CHECK_THROWS_WITH(Declare(too_wide), "(up to 3996 declared as '@q vector(n, float16)')");
+	CHECK_THROWS_WITH(BuildSqlParams(Struct({{Identifier("q"), FloatArray({1, std::nanf(""), 3})}}), ""),
+					  "parameter 'q': element 2 is nan");
+	// DeclarationForValue, which the pushdown encoders ask, still refuses an array: their constants stay out.
+	CHECK_THROWS_WITH(DeclarationForValue("q", FloatArray({1, 2, 3}).type(), FloatArray({1, 2, 3})),
+					  "table-valued parameters are not supported");
+
+	// The batch form's literal is the statement path's JSON text, 9 significant digits.
+	auto set = BuildSqlParams(Struct({{Identifier("q"), FloatArray({1, 0.1f, -2.5f})}}), "");
+	CHECK_EQ(set.params[0].declaration, std::string("vector(3)"));
+	CHECK_EQ(set.params[0].literal, std::string("N'[1,0.100000001,-2.5]'"));
+
+	// Two bodies: the JSON text as nvarchar, and VECTORTYPE (0xF5) for a session granted VECTORSUPPORT --
+	// TYPE_INFO 0xF5, max length 20 (8 + 3 x 4), float32; the value's length 20, the header A9 01 03 00 00 ...,
+	// then the elements little-endian (1.0f = 00 00 80 3F).
+	const std::vector<uint8_t> vector_value = {0xF5, 0x14, 0x00, 0x00, 0x14, 0x00, 0xA9, 0x01, 0x03,
+											   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3F};
+	const std::vector<uint8_t> json_utf16 = {'[', 0, '1', 0, ',', 0, '0', 0, '.', 0, '1', 0};
+	auto request = set.ExecuteSqlRequest("SELECT @q");
+	CHECK_EQ(request.IsRpc(), true);
+	CHECK_EQ(Contains(request.rpc_body, json_utf16), true);
+	CHECK_EQ(Contains(request.rpc_body, vector_value), false);
+	CHECK_EQ(Contains(request.rpc_body_vector, vector_value), true);
+	auto by_handle = set.ExecuteByHandleRequest(7);
+	CHECK_EQ(Contains(by_handle.rpc_body, json_utf16), true);
+	CHECK_EQ(Contains(by_handle.rpc_body_vector, vector_value), true);
+	// The session picks: the VECTORTYPE form only where the server acknowledged VECTORSUPPORT.
+	CHECK_EQ(request.BodyFor(1) == &request.rpc_body_vector, true);
+	CHECK_EQ(request.BodyFor(0) == &request.rpc_body, true);
+	const duckdb::tds::Request batch("SELECT 1");
+	CHECK_EQ(batch.BodyFor(1) == nullptr, true);
+
+	// A NULL vector: 0xFFFF after the TYPE_INFO.
+	auto null_set = BuildSqlParams(Struct({{Identifier("q"), Value(FloatArray({1, 2, 3}).type())}}), "");
+	CHECK_EQ(Contains(null_set.ExecuteSqlRequest("SELECT @q").rpc_body_vector, {0xF5, 0x14, 0x00, 0x00, 0xFF, 0xFF}),
+			 true);
+
+	// float16 has no VECTORTYPE form (the server acknowledges version 1): the JSON text only.
+	auto half = BuildSqlParams(Struct({{Identifier("q"), FloatArray({1, 2, 3})}}), "@q vector(3, float16)");
+	auto half_request = half.ExecuteSqlRequest("SELECT @q");
+	CHECK_EQ(half_request.IsRpc(), true);
+	CHECK_EQ(half_request.rpc_body_vector.empty(), true);
+
+	// Another number of dimensions than declared keeps the batch form (the server's error, as before).
+	auto mismatch = BuildSqlParams(Struct({{Identifier("q"), FloatArray({1, 2, 3})}}), "@q vector(4)");
+	CHECK_EQ(mismatch.ExecuteSqlRequest("SELECT @q").IsRpc(), false);
+	// No vector parameter: no second body, and every session sends the one there is.
+	auto plain = BuildSqlParams(Struct({{Identifier("p"), Value::INTEGER(1)}}), "");
+	const auto plain_request = plain.ExecuteSqlRequest("SELECT @p");
+	CHECK_EQ(plain_request.rpc_body_vector.empty(), true);
+	CHECK_EQ(plain_request.BodyFor(1) == &plain_request.rpc_body, true);
+}
+
 }  // namespace
 
 int main() {
@@ -328,6 +412,7 @@ int main() {
 	TestBuildSqlParamsCaseCollision();
 	TestExecuteByHandleRequest();
 	TestExecuteSqlRequestForm();
+	TestVectorParameter();
 	if (failures) {
 		std::cerr << failures << " failure(s)\n";
 		return 1;

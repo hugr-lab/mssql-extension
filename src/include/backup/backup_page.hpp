@@ -19,7 +19,11 @@
 #include "backup/backup_page_index.hpp"
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -152,10 +156,85 @@ public:
 	const PageStore *store;
 };
 
+//! Spec 090 D11 step 1.5b: recovered pages kept elsewhere than in RecoveredPages::pages -- a recovered table's, in
+//! DuckDB's buffer-managed memory (SpilledPages) --, read through this.
+class PageSource {
+public:
+	virtual ~PageSource() {}
+	//! Page `key`'s bytes (PAGE_SIZE) into `out`; false, `out` untouched, when the source has no such page.
+	virtual bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const = 0;
+};
+
+//! Spec 090 restore mode: the pages recovery rebuilt (8 KB each) and the allocation its PFS bytes changed, by page
+//! (file << 32 | page). A page store given them answers from them before the copies (D8: rebuilt pages are page
+//! sources like any other).
+struct RecoveredPages {
+	std::unordered_map<uint64_t, std::vector<uint8_t>> pages;
+	std::unordered_map<uint64_t, bool> allocated;
+	//! The unit each page the tail laid out or recovery changed belongs to at LastLSN (RecoveredState::owner).
+	std::unordered_map<uint64_t, uint64_t> owner;
+	//! The pages the tail laid out for no rows (RecoveredState::rowless).
+	std::unordered_set<uint64_t> rowless;
+	//! The pages the tail laid out for each recovered unit's rows, by allocation unit (RecoveredState::formatted).
+	std::unordered_map<uint64_t, std::vector<PagePointer>> formatted;
+	//! The IAM pages the tail laid out after their copies (RecoveredState::laid_out_iam): Pending, their copies
+	//! another page's.
+	std::unordered_set<uint64_t> laid_out;
+	//! The LSN of each page's last FORMAT_PAGE in the tail (RecoveredState::laid_out_at): a copy older than it is an
+	//! earlier use's page, Pending where no state is recovered (CheckCopy).
+	std::unordered_map<uint64_t, Lsn> laid_out_at;
+	//! The units of the catalog tables pass 1 could not recover (a unit failed, or a guarded one whose rows the tail
+	//! changed; spec 090 PR 2, review): where the DDL guard covers the table, read as copied (`as_copied`: a page laid
+	//! out after its copy passed over, as the copy's catalog is read); any other refused where the final catalog
+	//! reads it (`unrecovered`, unit -> why), every unit of its table, rather than mixed into it.
+	std::unordered_set<uint64_t> as_copied;
+	std::map<uint64_t, std::string> unrecovered;
+	//! Spec 090 D11: one table's pages lie over the catalog's (`base`, kept alive by its owner): a page and a unit's
+	//! laid-out pages are looked up here first, then there; the allocation, the layouts and the catalog's verdicts are
+	//! the base's (Meta).
+	const RecoveredPages *base = nullptr;
+	//! Step 1.5b: a table's pages in DuckDB's buffer-managed memory (`pages` empty), asked after `pages`.
+	std::shared_ptr<const PageSource> source;
+
+	static uint64_t Key(uint16_t file, uint32_t page) {
+		return (static_cast<uint64_t>(file) << 32) | page;
+	}
+	//! The allocation, the layouts and the catalog's verdicts: the base's when there is one.
+	const RecoveredPages &Meta() const {
+		return base ? *base : *this;
+	}
+	//! Page `key`'s recovered bytes into `out`, here (kept, or in the source) or in the base; false, `out` untouched,
+	//! when none holds it.
+	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const {
+		auto p = pages.find(key);
+		if (p != pages.end()) {
+			out = p->second;
+			return true;
+		}
+		if (source && source->PageBytes(key, out)) {
+			return true;
+		}
+		return base && base->PageBytes(key, out);
+	}
+	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.
+	const std::vector<PagePointer> *Formatted(uint64_t unit) const {
+		auto f = formatted.find(unit);
+		if (f != formatted.end()) {
+			return &f->second;
+		}
+		return base ? base->Formatted(unit) : nullptr;
+	}
+};
+
 class PageStore {
 public:
-	//! Pages located by `index`, alive as `allocation` says; both are kept by reference.
-	PageStore(const PageIndex &index, const AllocationMap &allocation);
+	//! Pages located by `index`, alive as `allocation` says; both are kept by reference. With `recovered` (kept by
+	//! reference too), a page it rebuilt is read from it and a page whose PFS byte it changed is live as it says.
+	PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered = nullptr);
+	//! Where its pages are located (spec 097 task 6: a reader of many tables asks whether to sweep it).
+	const PageIndex &Index() const {
+		return index_;
+	}
 	PageStore(PageIndex &&, const AllocationMap &) = delete;
 	PageStore(const PageIndex &, AllocationMap &&) = delete;
 
@@ -169,11 +248,19 @@ public:
 	//! Read, with a Pending page (live, its copy a zero unit) answered as such instead of refused. `out` is
 	//! written only for Present and Pending: a page that is not live leaves it as it was.
 	PageState Fetch(uint16_t file, uint32_t page, Page &out) const;
+	//! Spec 090: Fetch whatever the page's allocation as copied -- the copy of a page the tail frees and its open or
+	//! rolled-back transaction gives back (an open TRUNCATE's IAM page), which recovery redoes and undoes over. A page
+	//! the backup carries no copy of its own of is as Fetch answers it.
+	PageState FetchAsCopied(uint16_t file, uint32_t page, Page &out) const;
 	//! Read, with a page that is not live a FormatError too, naming `what` (the reader that needed it).
 	void ReadLive(uint16_t file, uint32_t page, Page &out, const char *what) const;
 	//! Spec 097 D8: the extent holding page `page` of `file`, read once (PageIndex::ReadExtent) into `out` when the
 	//! page is live; false, nothing read and `out` as it was, when it is not (it answers NotLive).
 	bool LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const;
+	//! Spec 097 task 4 part 2: what LoadExtent would read for page `page`, read ahead of it through the file layer and
+	//! not decoded (PageIndex::PrefetchExtent), when the page is live; false, nothing read, when it is not. Its reads
+	//! are direct (DirectReads): no read-ahead window of the calling thread's is filled.
+	bool PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const;
 	//! Fetch and Read of page `page` of the extent `extent` holds (LoadExtent): the same checks, the same answers,
 	//! with no read.
 	PageState FetchIn(const ExtentCopy &extent, uint32_t page, Page &out) const;
@@ -181,6 +268,11 @@ public:
 	//! The most pages the backup carries (PageIndex::PageCapacity).
 	uint64_t PageCapacity() const {
 		return index_.PageCapacity();
+	}
+
+	//! Spec 090: the recovered pages this store reads first (null for a backup's copies as they are).
+	const RecoveredPages *Recovered() const {
+		return recovered_;
 	}
 
 private:
@@ -195,8 +287,14 @@ private:
 	//! Fetch's checks of live page `want`'s copy (`copied`: whether the backup carries one), its bytes in `out`.
 	PageState CheckCopy(const PagePointer &want, bool copied, Page &out) const;
 
+	//! Live as the recovered PFS bytes say, else as the allocation map does.
+	bool IsLive(uint16_t file, uint32_t page) const;
+	//! The recovered page `file`:`page` into `out` (its header read); false when recovery did not rebuild it.
+	bool FromRecovered(uint16_t file, uint32_t page, Page &out) const;
+
 	const PageIndex &index_;
 	const AllocationMap &allocation_;
+	const RecoveredPages *recovered_;
 };
 
 }  // namespace backup

@@ -7,6 +7,8 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "tds/tds_connection_pool.hpp"
 
 // Debug logging controlled by MSSQL_DEBUG environment variable
@@ -52,6 +54,7 @@ unique_ptr<MSSQLResultStream> MSSQLQueryExecutor::ExecuteOn(ClientContext &conte
 	auto result_stream = make_uniq<MSSQLResultStream>(std::move(connection), request, context_name_,
 													  mssql_catalog.ClientTranscode(), mssql_catalog.GeometryAs(),
 													  pool_handle, transaction_pinned, query_timeout, reset_on_release);
+	result_stream->AccountMemory(BufferManager::GetBufferManager(context), context.db->NumberOfThreads());	// spec 099
 	if (!result_stream->Initialize()) {
 		throw IOException("Failed to initialize query result stream");
 	}
@@ -119,6 +122,7 @@ unique_ptr<MSSQLResultStream> MSSQLQueryExecutor::Execute(ClientContext &context
 	auto result_stream = make_uniq<MSSQLResultStream>(
 		std::move(connection), request, context_name_, mssql_catalog.ClientTranscode(), mssql_catalog.GeometryAs(),
 		mssql_catalog.GetConnectionPoolHandle(), transaction_pinned, query_timeout, reset_on_release);
+	result_stream->AccountMemory(BufferManager::GetBufferManager(context), context.db->NumberOfThreads());	// spec 099
 
 	// Initialize the stream (sends query, waits for COLMETADATA)
 	// If Initialize() throws, result_stream destructor will release connection back to pool

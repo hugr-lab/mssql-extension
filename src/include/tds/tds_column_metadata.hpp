@@ -156,6 +156,11 @@ struct ColumnMetadata {
 
 	// Get human-readable type name for error messages
 	std::string GetTypeName() const;
+	//! Issue #554: the type as T-SQL names it, for a message a user compares with sys.columns: a nullable form by
+	//! its length (INTN 8 is bigint, DATETIMEN 8 datetime), a scaled type with its scale, a decimal with its
+	//! precision and scale, a CLR type by its name; else GetTypeName() lower-cased. The wire's own names (INTN,
+	//! DATETIMEN) say nothing to a user.
+	std::string GetSqlTypeName() const;
 
 	// Check if this is a variable-length type
 	bool IsVariableLength() const;

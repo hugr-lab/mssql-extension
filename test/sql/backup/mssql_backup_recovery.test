@@ -1,0 +1,363 @@
+# name: test/sql/backup/mssql_backup_recovery.test
+# description: Spec 090 restore mode -- recovery := true reads a full backup's tables as RESTORE ... WITH RECOVERY gives them
+# group: [mssql]
+#
+# A full backup's own log tail redone over its page copies, then the transactions open at its LastLSN undone. Every
+# number below is a RESTORE's of the same backup on SQL Server 2025 (the oracle lane compares each table row for row,
+# _mssql_rid included: compare_rows.sh RECOVERY). A table whose catalog rows the tail changed (a TRUNCATE, an index
+# rebuild, an ALTER) is unrecoverable (D7): refused under fuzzy := 'error', read as the backup copied it under 'warn'.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET VARIABLE tw = 'test/data/backup/tail_window/tail_window_full.bak';
+
+statement ok
+SET VARIABLE ot = 'test/data/backup/open_tail/open_tail_full.bak';
+
+# An UPDATE committed while the backup ran, after its page's copy: the copy lacks it, recovery redoes it.
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true)
+----
+100	10
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', fuzzy := 'ignore')
+----
+100	0
+
+# Rolled back in the tail: the copy holds rows a RESTORE does not, and lacks rows it does.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_insert', recovery := true)
+----
+100
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_delete', recovery := true)
+----
+100
+
+# The same transaction's INSERT ... WITH (TABLOCK) into a heap: logged as page images, undone with its extents.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_loaded', recovery := true)
+----
+0
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'savepoint', recovery := true)
+----
+110	10
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_grown', recovery := true)
+----
+0
+
+# A parallel INSERT ... WITH (TABLOCK) open at LastLSN: the copy holds its 2000 rows, a RESTORE undoes them.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'parallel_open', recovery := true)
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'parallel_open', fuzzy := 'ignore')
+----
+2000
+
+# An INSERT ... WITH (TABLOCK) into an empty heap in the second data pass: full page images and, for its last page,
+# the page's head and its slot array; its first page freed and taken by another table.
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'loaded', recovery := true)
+----
+1000	47025
+
+# A heap recovered keeps its rows' places: _mssql_rid one per row.
+query I
+SELECT count(*) = count(DISTINCT _mssql_rid) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'loaded', recovery := true)
+----
+true
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'static', recovery := true)
+----
+100
+
+# DDL in the tail (spec 090 PR 2, D10): the catalog recovered first, each table read in its final schema. A TRUNCATE
+# committed (no rows), left open or rolled back (its rows back), an index rebuilt (a new allocation unit), an ALTER
+# COLUMN int -> bigint (every row rewritten): each as RESTORE has it.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', recovery := true, fuzzy := 'error')
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'truncated', fuzzy := 'ignore')
+----
+100
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'open_truncated', recovery := true, fuzzy := 'error')
+----
+100	0
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'open_truncated', fuzzy := 'ignore')
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rollback_truncated', recovery := true, fuzzy := 'error')
+----
+100
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'open_grown', recovery := true, fuzzy := 'error')
+----
+100
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'rebuilt', recovery := true, fuzzy := 'error')
+----
+100
+
+# The final schema at bind: v is bigint after the ALTER COLUMN, int in the copy.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened', recovery := true)) ORDER BY 1
+----
+id	INTEGER
+v	BIGINT
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened')) ORDER BY 1
+----
+id	INTEGER
+v	INTEGER
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'widened', recovery := true, fuzzy := 'error')
+----
+100	5050
+
+# What the tail's committed DDL changed: the copy's catalog against the final one (owner, 2026-12-03). A rowstore's
+# rebuild is no event (as between two backups); a TRUNCATE left open or rolled back changes nothing.
+query TTT
+SELECT change_type, name, column_name FROM mssql_backup_schema_changes(getvariable('tw'), recovery := true) WHERE NOT is_ms_shipped ORDER BY name
+----
+table_truncated	truncated	NULL
+column_type_changed	widened	v
+
+query I
+SELECT count(*) FROM mssql_backup_schema_changes(getvariable('tw')) WHERE NOT is_ms_shipped
+----
+0
+
+# The listing in restore mode: each table recovered.
+query TT
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('tw'), recovery := true) WHERE table_name IN ('truncated', 'widened', 'parallel_open') ORDER BY 1
+----
+parallel_open	recovered
+truncated	recovered
+widened	recovered
+
+# One transaction held open across the full (open_tail_open.sql: ten rows updated, three deleted, three inserted into
+# a clustered table): undone by key, the copy's dirty rows gone.
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan(getvariable('ot'), 'dbo', 'changed', recovery := true)
+----
+100	5050	100
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan(getvariable('ot'), 'dbo', 'changed', fuzzy := 'ignore')
+----
+100	15503	97
+
+# Spec 090 PR 3: a full with its differential, recovered with the differential's tail over the overlay -- as RESTORE of
+# the pair gives it (the full WITH NORECOVERY, the differential WITH RECOVERY; compare_rows.sh's open_tail_over): the
+# transaction open at the differential's LastLSN undone. The full's own tail is not redone: every page it would change
+# after the full's DCM reset is the differential's copy.
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan('test/data/backup/open_tail/open_tail_base.bak', 'dbo', 'changed', diff := 'test/data/backup/open_tail/open_tail_diff.bak', recovery := true)
+----
+100	5050	100
+
+query III
+SELECT count(*), sum(v), count(*) FILTER (WHERE note LIKE 'row %') FROM mssql_backup_scan('test/data/backup/open_tail/open_tail_base.bak', 'dbo', 'changed', diff := 'test/data/backup/open_tail/open_tail_diff.bak', fuzzy := 'ignore')
+----
+100	15503	97
+
+statement ok
+ATTACH 'test/data/backup/open_tail/open_tail_base.bak' AS otp_rec (TYPE mssql_backup, diff 'test/data/backup/open_tail/open_tail_diff.bak', recovery true)
+
+query II
+SELECT count(*), sum(v) FROM otp_rec.dbo.changed
+----
+100	5050
+
+query II
+SELECT table_name, fuzzy_status FROM otp_rec.tables() WHERE table_name IN ('changed', 'control') ORDER BY 1
+----
+changed	recovered
+control	recovered
+
+statement ok
+DETACH otp_rec
+
+# A log backup holds no pages to read.
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/log.trn', 'dbo', 'events', recovery := true)
+----
+is a log backup: it holds no data pages to read
+
+# A history with recovery whose default version is a differential (review of #738: the ATTACH failed while PR 2 did
+# not recover a differential): that version read recovered, as its full versions are (AT).
+statement ok
+ATTACH 'test/data/backup/open_tail/*.bak' AS oth (TYPE mssql_backup, history true, recovery true)
+
+query II
+SELECT count(*), sum(v) FROM oth.dbo.changed
+----
+100	5050
+
+query II
+SELECT count(*), sum(v) FROM oth.dbo.changed AT (VERSION => 2)
+----
+100	5050
+
+statement ok
+DETACH oth
+
+# Spec 090 PR 3: raw_status keeps D11's status before recovery beside fuzzy_status's after it (equal without recovery).
+query III
+SELECT table_name, fuzzy_status, raw_status FROM mssql_backup_tables('test/data/backup/tail_window/tail_window_full.bak', recovery := true) WHERE table_name IN ('parallel_open', 'stale_update', 'filler') ORDER BY 1
+----
+filler	recovered	consistent
+parallel_open	recovered	dirty
+stale_update	recovered	stale
+
+query II
+SELECT count(*) FILTER (WHERE fuzzy_status IS DISTINCT FROM raw_status), count(*) > 100 FROM mssql_backup_tables('test/data/backup/tail_window/tail_window_full.bak')
+----
+0	true
+
+# The ATTACH option: every table of the catalog read in restore mode, and a file function named by the catalog takes
+# it unless its own recovery := says.
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_rec (TYPE mssql_backup, recovery true)
+
+query I
+SELECT count(*) FROM tw_rec.dbo.parallel_open
+----
+0
+
+query I
+SELECT sum(v) FROM tw_rec.dbo.stale_update
+----
+10
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tw_rec', 'dbo', 'parallel_open')
+----
+0
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tw_rec', 'dbo', 'parallel_open', recovery := false, fuzzy := 'ignore')
+----
+2000
+
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_str (TYPE mssql_backup, recovery 'yes')
+
+query I
+SELECT count(*) FROM tw_str.dbo.rollback_loaded
+----
+0
+
+# The catalog functions over the attached name follow its recovery option (owner, 2026-12-03), and its tables are the
+# final catalog's.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE tw_rec.dbo.widened) ORDER BY 1
+----
+id	INTEGER
+v	BIGINT
+
+query TT
+SELECT change_type, name FROM tw_rec.schema_changes() WHERE NOT is_ms_shipped ORDER BY name
+----
+table_truncated	truncated
+column_type_changed	widened
+
+query T
+SELECT fuzzy_status FROM tw_rec.tables() WHERE table_name = 'open_truncated'
+----
+recovered
+
+query I
+SELECT count(*) FROM mssql_backup_schema_changes('tw_rec', recovery := false) WHERE NOT is_ms_shipped
+----
+0
+
+# A call's recovery := false over it reads the copy's catalog: v is int there, as the copy's records hold it.
+query TT
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM mssql_backup_scan('tw_rec', 'dbo', 'widened', recovery := false)) ORDER BY 1
+----
+id	INTEGER
+v	INTEGER
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tw_rec', 'dbo', 'widened', recovery := false, fuzzy := 'ignore')
+----
+100
+
+# An ATTACH's filters hold under recovery, the ATTACH's or the call's.
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_flt (TYPE mssql_backup, table_filter '^stale')
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('tw_flt', 'dbo', 'widened', recovery := true)
+----
+has no table or indexed view dbo.widened that its filters keep
+
+query T
+SELECT list(table_name ORDER BY table_name) FROM mssql_backup_tables('tw_flt', recovery := true) WHERE schema_name = 'dbo'
+----
+[stale_update]
+
+query I
+SELECT sum(v) FROM mssql_backup_scan('tw_flt', 'dbo', 'stale_update', recovery := true)
+----
+10
+
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw_rflt (TYPE mssql_backup, recovery true, table_filter '^stale')
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('tw_rflt', 'dbo', 'widened', recovery := false)
+----
+has no table or indexed view dbo.widened that its filters keep
+
+query T
+SELECT list(table_name ORDER BY table_name) FROM tw_rflt.tables() WHERE schema_name = 'dbo'
+----
+[stale_update]
+
+statement ok
+DETACH tw_flt
+
+statement ok
+DETACH tw_rflt
+
+statement ok
+DETACH tw_rec
+
+statement ok
+DETACH tw_str
+
+# A prepared statement keeps the parameter (serialized with the bind data).
+statement ok
+PREPARE rec AS SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'parallel_open', recovery := true)
+
+query I
+EXECUTE rec
+----
+0

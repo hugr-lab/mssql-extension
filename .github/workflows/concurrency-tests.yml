@@ -159,6 +159,10 @@ jobs:
       # Point vcpkg's binary cache at a directory actions/cache persists; the
       # default ($HOME/.cache/vcpkg/archives) is cached by nothing.
       VCPKG_BINARY_SOURCES: 'clear;files,${{ github.workspace }}/vcpkg_bincache,readwrite'
+      # The tree is built once, by "Build extension" below; each test step links against it with no `make debug` of
+      # its own (the Makefile's TEST_BUILD_PREREQ): that re-ran the configure and relinked the five loadable
+      # extensions on every step, about 3 minutes each, 20 of the job's ~75 on a normal runner.
+      SKIP_TEST_BUILD: '1'
 
     steps:
       - name: Checkout

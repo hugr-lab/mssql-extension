@@ -73,8 +73,29 @@ static std::string DescribeCopy(const PageIndex &index, const Page &copy) {
 		   bytes;
 }
 
-PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation)
-	: index_(index), allocation_(allocation) {}
+PageStore::PageStore(const PageIndex &index, const AllocationMap &allocation, const RecoveredPages *recovered)
+	: index_(index), allocation_(allocation), recovered_(recovered) {}
+
+bool PageStore::IsLive(uint16_t file, uint32_t page) const {
+	if (recovered_) {
+		auto a = recovered_->Meta().allocated.find(RecoveredPages::Key(file, page));
+		if (a != recovered_->Meta().allocated.end()) {
+			return a->second || AllocationMap::IsAllocationPage(file, page);
+		}
+	}
+	return allocation_.IsLive(file, page);
+}
+
+bool PageStore::FromRecovered(uint16_t file, uint32_t page, Page &out) const {
+	if (!recovered_) {
+		return false;
+	}
+	if (!recovered_->PageBytes(RecoveredPages::Key(file, page), out.bytes)) {
+		return false;
+	}
+	out.header = ReadPageHeader(out.bytes.data());
+	return true;
+}
 
 bool PageStore::Read(uint16_t file, uint32_t page, Page &out) const {
 	const PageState state = Fetch(file, page, out);
@@ -85,7 +106,7 @@ bool PageStore::Read(uint16_t file, uint32_t page, Page &out) const {
 		throw PendingPageError(
 			"backup: page " + p.ToString() +
 				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-				"backup), which is not replayed yet",
+				"backup), replayed only under recovery := true",
 			this);
 	}
 	return state == PageState::Present;
@@ -127,8 +148,18 @@ void PageStore::ThrowUncopied(const PagePointer &want, const std::string &messag
 }
 
 PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
-	if (!allocation_.IsLive(file, page)) {
+	if (!IsLive(file, page)) {
 		return PageState::NotLive;
+	}
+	return FetchAsCopied(file, page, out);
+}
+
+PageState PageStore::FetchAsCopied(uint16_t file, uint32_t page, Page &out) const {
+	if (FromRecovered(file, page, out)) {
+		return PageState::Present;
+	}
+	if (recovered_ && recovered_->Meta().laid_out.count(RecoveredPages::Key(file, page))) {
+		return PageState::Pending;	// an IAM page the tail laid out after its copy, which is another page's
 	}
 	PagePointer want;
 	want.file = file;
@@ -147,7 +178,7 @@ PageState PageStore::Fetch(uint16_t file, uint32_t page, Page &out) const {
 }
 
 bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const {
-	if (!allocation_.IsLive(file, page)) {
+	if (!IsLive(file, page)) {
 		// Read only for a live page, as Fetch reads a page: another object's live pages in the extent (a mixed
 		// extent) never make a reader of this one read it, nor search for it.
 		return false;
@@ -157,14 +188,26 @@ bool PageStore::LoadExtent(uint16_t file, uint32_t page, ExtentCopy &out) const 
 	return true;
 }
 
+bool PageStore::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
+	DirectReads direct;	 // for the file layer's cache, not for a window of this thread's
+	if (!allocation_.IsLive(file, page)) {
+		return false;  // as LoadExtent: never read for a page that is not live
+	}
+	index_.PrefetchExtent(file, page, cursor);
+	return true;
+}
+
 PageState PageStore::FetchIn(const ExtentCopy &extent, uint32_t page, Page &out) const {
 	if (page - page % PAGES_PER_EXTENT != extent.first) {
 		throw FormatError("backup: page " + std::to_string(extent.file) + ":" + std::to_string(page) +
 						  " is not of the extent read (" + std::to_string(extent.file) + ":" +
 						  std::to_string(extent.first) + ")");
 	}
-	if (!allocation_.IsLive(extent.file, page)) {
+	if (!IsLive(extent.file, page)) {
 		return PageState::NotLive;
+	}
+	if (FromRecovered(extent.file, page, out)) {
+		return PageState::Present;
 	}
 	PagePointer want;
 	want.file = extent.file;
@@ -192,14 +235,21 @@ bool PageStore::ReadIn(const ExtentCopy &extent, uint32_t page, Page &out) const
 		throw PendingPageError(
 			"backup: page " + p.ToString() +
 				" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-				"backup), which is not replayed yet",
+				"backup), replayed only under recovery := true",
 			this);
 	}
 	return state == PageState::Present;
 }
 
 PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) const {
+	// Spec 090: over recovered pages, a page the tail laid out that recovery holds no state of -- an index's page, no
+	// row of a recovered unit -- has no copy to find (its extent taken after the copy, now on its unit's IAM chain):
+	// Pending, as a page taken into use while the backup ran is (lane 2022, load_full: 1:49196).
+	const bool laid_out = recovered_ && recovered_->Meta().owner.count(RecoveredPages::Key(want.file, want.page));
 	if (!copied) {
+		if (laid_out) {
+			return PageState::Pending;
+		}
 		ThrowUncopied(want, "backup: page " + want.ToString() + " is live, and the backup carries no copy of it");
 	}
 	if (out.bytes.size() != PAGE_SIZE) {
@@ -230,11 +280,23 @@ PageState PageStore::CheckCopy(const PagePointer &want, bool copied, Page &out) 
 		// the ranked pass map lays onto those pads (the oracle lane's load_full: extents 5457-5461 past 43,656
 		// pages copied, their pages formatted in the tail). A ZeroCopyError, Pending when the tail formats it;
 		// beside a later pass, which copies such a page, a locator's fault, refused.
+		if (laid_out) {
+			return PageState::Pending;
+		}
 		ThrowUncopied(want, "backup: the copy of page " + want.ToString() + " is a pad unit");
 	}
 	if (!(out.header.page_id == want)) {
 		throw FormatError("backup: the copy of page " + want.ToString() + " says it is page " +
 						  out.header.page_id.ToString());
+	}
+	if (laid_out) {
+		// Laid out by the tail after this copy was taken, with no state recovered: the copy is an earlier use's -- an
+		// extent freed and taken again, the copy a full's under a differential that does not carry it -- and holds
+		// none of what the page holds now (review of spec 090 PR 3: a stale leaf read where an interior page is).
+		auto at = recovered_->Meta().laid_out_at.find(RecoveredPages::Key(want.file, want.page));
+		if (at != recovered_->Meta().laid_out_at.end() && !(at->second <= out.header.lsn)) {
+			return PageState::Pending;
+		}
 	}
 	return PageState::Present;
 }

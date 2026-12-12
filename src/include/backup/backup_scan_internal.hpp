@@ -49,6 +49,26 @@ struct ScanBindData : public TableFunctionData {
 	idx_t max_memory = 0;
 	//! D11's `fuzzy` as the call (or the attached catalog) gave it; "" = the setting mssql_backup_fuzzy.
 	std::string fuzzy;
+	//! Spec 090 restore mode (`recovery := true`): the table read as RESTORE ... WITH RECOVERY leaves it.
+	bool recovery = false;
+	//! Spec 090 PR 2: the recovered state, read at bind under `recovery` (OpenedBackup::Recovered), whose final catalog
+	//! the table was bound against (`catalog`'s tables and model are its) when recovery covers it.
+	mutable std::shared_ptr<const RecoveredBackup> stage;
+	//! Under `recovery`, decided at bind: why the table is unrecoverable (D7), or why recovery does not cover it (a
+	//! guard, an internal table); either way it was bound against the copy's catalog, read as copied. Both empty: the
+	//! table is recovered.
+	std::string unrecoverable;
+	std::string not_recovered;
+	//! Spec 090 D11: the table's own recovery, made at bind (null for a catalog table, pass 1's, or one recovery plans
+	//! none of the units of).
+	mutable std::shared_ptr<const RecoveredTable> table_recovery;
+	//! Set at init when `recovery` holds and the table is recovered: its pages are read through its recovery's store
+	//! (a catalog table's, the stage's). False otherwise, or for a table recovery could not make exact (D7).
+	mutable bool recovered = false;
+	//! The pages the scan reads: the recovered state's when recovered, else the backup's copies.
+	const PageStore &Store() const {
+		return !recovered ? *catalog->pages->store : table_recovery ? *table_recovery->store : *stage->store;
+	}
 	//! Spec 093 T8: `geometry_as` and (T8c) `datetime2_7_as` as the call (or the attached catalog, or for
 	//! the latter the setting, read at bind) gave them; "" = the default.
 	TypeFormOptions form_options;
@@ -72,6 +92,12 @@ struct ScanBindData : public TableFunctionData {
 		copy->max_threads = max_threads;
 		copy->max_memory = max_memory;
 		copy->fuzzy = fuzzy;
+		copy->recovery = recovery;
+		copy->recovered = recovered;
+		copy->stage = stage;
+		copy->table_recovery = table_recovery;
+		copy->unrecoverable = unrecoverable;
+		copy->not_recovered = not_recovered;
 		copy->form_options = form_options;
 		copy->catalog = catalog;
 		copy->entry = entry;
@@ -87,7 +113,7 @@ struct ScanBindData : public TableFunctionData {
 		const auto &other = other_p.Cast<ScanBindData>();
 		return paths == other.paths && diff == other.diff && at.Same(other.at) && schema == other.schema &&
 			   table == other.table && max_threads == other.max_threads && max_memory == other.max_memory &&
-			   fuzzy == other.fuzzy && Forms() == other.Forms();
+			   fuzzy == other.fuzzy && recovery == other.recovery && Forms() == other.Forms();
 	}
 	//! Every EXECUTE binds again: the file is read at bind.
 	bool SupportStatementCache() const override {

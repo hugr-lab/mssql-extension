@@ -21,6 +21,7 @@
 #include "catalog/mssql_column_info.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -28,6 +29,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_function_docs.hpp"
 #include "tds/encoding/datetime_encoding.hpp"
 
@@ -154,6 +156,7 @@ std::vector<Column> TableColumns() {
 			{"fuzzy_status", LogicalType::VARCHAR},
 			{"open_transactions", LogicalType::INTEGER},
 			{"stale_transactions", LogicalType::INTEGER},
+			{"raw_status", LogicalType::VARCHAR},
 			{"columns", LogicalType::LIST(ColumnStructType())},
 			{"allocation_units", LogicalType::LIST(UnitStructType())},
 			{"partitioning", PartitioningType()},
@@ -356,7 +359,9 @@ std::string CompressionOf(const CatalogTable &t) {
 }
 
 std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, const PageStore &pages,
-							FuzzinessMemo &memo, const TypeForms &forms, bool tde) {
+							FuzzinessMemo &memo, const UnitRecords &records, uint64_t page_budget,
+							const std::function<void(uint64_t)> &hold, const TypeForms &forms, bool tde,
+							const std::string &recovered) {
 	const std::string compression = CompressionOf(t);
 	vector<Value> columns, units;
 	for (const auto &c : t.columns) {
@@ -382,18 +387,30 @@ std::vector<Value> TableRow(const CatalogTable &t, const FuzzySummary *tail, con
 	row.push_back(RecordDatetimeValue(t.modified));
 	row.push_back(Value::BOOLEAN(t.decodable));
 	row.push_back(OptionalText(t.reason));
+	// D11 (task 27): the table's status from the tail over the copies, kept per unit. The tail not read: TailOrWarn
+	// said why. A TDE database's is never read (spec 087 D9: its log is encrypted, E10): every table's status is
+	// 'unknown', which fuzzy := 'error' refuses.
+	Value raw = tde ? Value("unknown") : Value(LogicalType::VARCHAR);
+	Value open(LogicalType::INTEGER), stale(LogicalType::INTEGER);
 	if (tail) {
-		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages);	 // D11 (task 27), kept per unit
-		row.push_back(Text(fuzzy.Status()));
-		row.push_back(Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions)));
-		row.push_back(Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions)));
-	} else {
-		// The tail not read: TailOrWarn said why. A TDE database's is never read (spec 087 D9: its log is
-		// encrypted, E10): every table's status is 'unknown', which fuzzy := 'error' refuses.
-		row.push_back(tde ? Value("unknown") : Value(LogicalType::VARCHAR));
-		row.push_back(Value(LogicalType::INTEGER));
-		row.push_back(Value(LogicalType::INTEGER));
+		const TableFuzziness fuzzy = memo.Of(*tail, BaseUnitsOf(t), pages, records, page_budget, hold);
+		raw = Text(fuzzy.Status());
+		open = Value::INTEGER(static_cast<int32_t>(fuzzy.open_transactions));
+		stale = Value::INTEGER(static_cast<int32_t>(fuzzy.stale_transactions));
 	}
+	if (!recovered.empty()) {
+		// Spec 090 under recovery: the table read as RESTORE gives it, or unrecoverable (D7); no open or stale changes.
+		row.push_back(Text(recovered));
+		row.push_back(Value::INTEGER(0));
+		row.push_back(Value::INTEGER(0));
+	} else {
+		row.push_back(raw);
+		row.push_back(open);
+		row.push_back(stale);
+	}
+	// Spec 090 PR 3: the status before recovery beside it, so a recovered table still says whether the tail changed
+	// it after its copy (`fuzzy_status` without recovery).
+	row.push_back(raw);
 	row.push_back(Value::LIST(ColumnStructType(), std::move(columns)));
 	row.push_back(Value::LIST(UnitStructType(), std::move(units)));
 	row.push_back(PartitioningValue(t));
@@ -515,10 +532,13 @@ struct CatalogListBindData : public TableFunctionData {
 	//! Spec 093 T8 / T8c: how a kernel's type and a datetime2(7) are listed as read -- an attached name's
 	//! geometry_as / datetime2_7_as, else the defaults (datetime2_7_as: the setting).
 	TypeForms forms;
+	//! Spec 090 PR 2 (D10): the final catalog's objects listed -- the call's recovery :=, else an attached name's.
+	bool recovery = false;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<CatalogListBindData>();
 		copy->forms = forms;
+		copy->recovery = recovery;
 		copy->paths = paths;
 		copy->diff = diff;
 		copy->at = at;
@@ -540,7 +560,7 @@ struct CatalogListBindData : public TableFunctionData {
 		const auto &other = other_p.Cast<CatalogListBindData>();
 		return paths == other.paths && diff == other.diff && at.Same(other.at) && listing == other.listing &&
 			   by_schema == other.by_schema && by_table == other.by_table && schema == other.schema &&
-			   table == other.table && scope == other.scope && forms == other.forms;
+			   table == other.table && scope == other.scope && forms == other.forms && recovery == other.recovery;
 	}
 	bool Wants(const CatalogTable &t) const {
 		return (!by_schema || t.schema_name == schema) && (!by_table || t.name == table);
@@ -549,12 +569,40 @@ struct CatalogListBindData : public TableFunctionData {
 
 struct CatalogListState : public GlobalTableFunctionState {
 	std::unique_ptr<OpenedCatalog> catalog;
+	std::shared_ptr<const RecoveredBackup> stage;  // spec 090: recovery's, whose catalog `catalog` lists
 	size_t next = 0;
 	size_t next_column = 0;				  // mssql_backup_columns: the next column of table `next`
 	uint64_t off_row_bytes = 0;			  // the views' off-row definitions read so far
 	const FuzzySummary *fuzzy = nullptr;  // the backup's (its OpenedBackup holds it); none when not read
 	bool fuzzy_read = false;
+	std::vector<column_t> column_ids;  // the columns asked for (projection pushdown)
+	//! mssql_backup_tables: whether a D11 status column is asked for (the log tail read, else not), and whether
+	//! fuzzy_status is under recovery (each table recovered, else not: review of #743).
+	bool wants_tail = true;
+	bool wants_status = true;
+	bool wants_counts = true;  // open_transactions / stale_transactions
 };
+
+//! mssql_backup_tables' status under recovery (RecoveryStatus), worked out -- each table recovered -- only when what
+//! it decides is asked for: fuzzy_status, or open / stale_transactions (0 under a status, D11's counts without one)
+//! where the stage alone does not decide whether there is one. Else a placeholder no column shows (review of #743).
+std::string ListedStatus(ClientContext &context, const CatalogListState &state, const CatalogTable &t) {
+	if (!state.stage) {
+		return std::string();
+	}
+	if (state.wants_status || (state.wants_counts && !RecoveryStatusIsSet(*state.stage, t))) {
+		return RecoveryStatus(context, state.catalog->opened, state.stage, t);
+	}
+	return "not asked";
+}
+
+//! A listing's row into `output`'s row `count`, the columns asked for alone; NULL for a virtual one.
+void EmitRow(DataChunk &output, idx_t count, const std::vector<column_t> &column_ids, const std::vector<Value> &row) {
+	for (idx_t c = 0; c < column_ids.size(); c++) {
+		const column_t id = column_ids[c];
+		output.data[c].SetValue(count, id < row.size() ? row[id] : Value());
+	}
+}
 
 const char *FunctionName(Listing listing) {
 	return listing == Listing::Tables	 ? "mssql_backup_tables"
@@ -586,6 +634,8 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	// As a scan of the same name or files reads them: the ATTACH's forms, else (datetime2_7_as) the setting.
 	data->forms =
 		TypeFormsOf(TypeFormOptionsOf(context, input.named_parameters, data->paths, FunctionName(L)), FunctionName(L));
+	data->recovery = RecoveryParameterOf(context, input.named_parameters,
+										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	if (L == Listing::Columns && input.inputs.size() > 1) {
 		data->by_schema = true;
 		data->schema = NameArgument(input.inputs[1], "schema");
@@ -769,8 +819,29 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		state->catalog =
 			OpenBackupCatalog(context, std::vector<std::string>(data.paths.begin(), data.paths.end()), true, data.scope,
 							  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.at);
+		if (data.recovery) {
+			// Spec 090 PR 2 (D10): the final catalog's objects -- a table created in the tail listed, one dropped not.
+			state->stage = RecoverCatalog(context, *state->catalog, FunctionName(data.listing));
+		}
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
+	}
+	state->column_ids = input.column_ids;
+	if (data.listing == Listing::Tables) {
+		// Only the columns asked for cost what they cost: the D11 status columns the log tail's read, fuzzy_status
+		// under recovery each table's recovery (review of #743: a `SELECT table_name` recovered every table).
+		const std::vector<Column> columns = TableColumns();
+		state->wants_tail = state->wants_status = state->wants_counts = false;
+		for (column_t id : state->column_ids) {
+			if (id >= columns.size()) {
+				continue;
+			}
+			const std::string name = columns[id].name;
+			state->wants_status = state->wants_status || name == "fuzzy_status";
+			state->wants_counts = state->wants_counts || name == "open_transactions" || name == "stale_transactions";
+			state->wants_tail = state->wants_tail || name == "fuzzy_status" || name == "open_transactions" ||
+								name == "stale_transactions" || name == "raw_status";
+		}
 	}
 	return std::move(state);
 }
@@ -799,32 +870,64 @@ void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &outpu
 				state.next_column = 0;
 				continue;
 			}
-			const std::vector<Value> row = ColumnRow(t, t.columns[state.next_column], data.forms);
-			for (idx_t c = 0; c < row.size(); c++) {
-				output.data[c].SetValue(count, row[c]);
-			}
+			EmitRow(output, count, state.column_ids, ColumnRow(t, t.columns[state.next_column], data.forms));
 			state.next_column++;
 			count++;
 		}
 		output.SetChildCardinality(count);
 		return;
 	}
+	// D11's status read only for a status column (review of #743), at the first table row (not for a listing of
+	// none), its units' records through the tail's map, what judging them holds reserved as it grows.
+	const FuzzySummary *tail = nullptr;
+	UnitRecords records;
+	const uint64_t page_budget = OpenedBackup::ShowingPageBudget(context);
+	ReservedBytes memory(BufferManager::GetBufferManager(context),
+						 std::string(FunctionName(data.listing)) + ": a table's fuzzy status");
+	const auto hold = OpenedBackup::ShowingHold(context, memory);
 	const size_t total = data.listing == Listing::Tables  ? model.tables.size()
 						 : data.listing == Listing::Views ? model.views.size()
 														  : model.schemas.size();
 	idx_t count = 0;
+	bool prefetched = false;
 	while (state.next < total && count < STANDARD_VECTOR_SIZE) {
-		const std::vector<Value> row =
-			data.listing == Listing::Tables
-				? TableRow(model.tables[state.next], Fuzzy(context, data, state), *state.catalog->pages->store,
-						   state.catalog->opened.backup->Fuzziness(), data.forms,
-						   state.catalog->opened.backup->Headers().Tde())
-			: data.listing == Listing::Views
-				? ViewRow(*state.catalog->pages->store, model, model.views[state.next], state.off_row_bytes)
-				: SchemaRow(model, model.schemas[state.next]);
-		for (idx_t c = 0; c < row.size(); c++) {
-			output.data[c].SetValue(count, row[c]);
+		if (data.listing == Listing::Tables && state.wants_tail && !tail) {
+			tail = Fuzzy(context, data, state);
+			if (tail && !records) {
+				records = state.catalog->opened.backup->UnitRecordsOf(context);
+			}
 		}
+		if (tail && !prefetched) {
+			// The chunk's tables' units worked out together, their tail records read once (review of #748: one
+			// table's at a time, a block holding twenty tables' records was read twenty times). A second read that
+			// fails -- a remote file changed or cut short since the tail's -- is the tail's failure: said, the
+			// status NULL (it ended the listing).
+			prefetched = true;
+			std::vector<uint64_t> units;
+			for (size_t i = state.next; i < total && i < state.next + STANDARD_VECTOR_SIZE; i++) {
+				const auto table_units = BaseUnitsOf(model.tables[i]);
+				units.insert(units.end(), table_units.begin(), table_units.end());
+			}
+			try {
+				state.catalog->opened.backup->Fuzziness().Prefetch(*tail, units, *state.catalog->pages->store, records,
+																   page_budget, hold);
+			} catch (FormatError &e) {
+				DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s",
+								   FunctionName(data.listing), e.what());
+				tail = state.fuzzy = nullptr;
+			}
+		}
+		const std::vector<Value> row =
+			data.listing == Listing::Tables ? TableRow(model.tables[state.next], tail, *state.catalog->pages->store,
+													   state.catalog->opened.backup->Fuzziness(), records, page_budget,
+													   hold, data.forms, state.catalog->opened.backup->Headers().Tde(),
+													   ListedStatus(context, state, model.tables[state.next]))
+			: data.listing == Listing::Views
+				// Under recovery a view's definition is the final catalog's, read through the recovered pages.
+				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,
+						  model.views[state.next], state.off_row_bytes)
+				: SchemaRow(model, model.schemas[state.next]);
+		EmitRow(output, count, state.column_ids, row);
 		state.next++;
 		count++;
 	}
@@ -839,7 +942,9 @@ void Register(ExtensionLoader &loader, const char *description, std::vector<std:
 		TableFunction f(FunctionName(L), std::move(args), Execute, Bind<L>, Init);
 		AddDiffParameter(f);
 		AddVersionParameters(f);
+		AddRecoveryParameter(f);
 		f.pushdown_complex_filter = PushdownNames<L>;
+		f.projection_pushdown = true;  // mssql_backup_tables: the status columns cost the tail's read and recovery
 		f.to_string = ScopeToString;
 		set.AddFunction(std::move(f));
 	};
@@ -863,8 +968,11 @@ void RegisterBackupTablesFunctions(ExtensionLoader &loader) {
 		"shape (heap / clustered / columnstore), compression, partitions, rows, dates, whether the reader can "
 		"scan it (and why not), and per table its columns (SQL Server types, the DuckDB types TYPE mssql reads them "
 		"as with native types off, collations, flags) and "
-		"allocation units. The path is one file, a glob, or a list: every family (stripe) of one media set.",
+		"allocation units. The path is one file, a glob, or a list: every family (stripe) of one media set. "
+		"Under recovery := true (spec 090) the catalog as RESTORE ... WITH RECOVERY gives it -- a table created in the "
+		"backup's log tail listed, one dropped not --, fuzzy_status recovered or unrecoverable.",
 		{"SELECT schema_name, table_name, row_count FROM mssql_backup_tables('/backups/sales_full.bak')",
+		 "SELECT table_name, fuzzy_status FROM mssql_backup_tables('/backups/sales_full.bak', recovery := true)",
 		 "SELECT c.name, c.sql_type, c.duckdb_type FROM (SELECT unnest(columns) AS c FROM "
 		 "mssql_backup_tables('/backups/sales_full.bak') WHERE table_name = 'orders')"});
 	Register<Listing::Views>(

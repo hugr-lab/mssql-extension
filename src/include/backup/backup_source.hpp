@@ -30,6 +30,8 @@
 
 namespace duckdb {
 class ClientContext;
+class DatabaseInstance;
+class ExternalFileCache;
 
 namespace mssql {
 namespace backup {
@@ -125,6 +127,15 @@ public:
 	//! the file system gives neither (such a file is never cached).
 	std::string VersionTag(size_t file) const;
 	bool IsRemote(size_t file) const;
+	//! Whether `file`'s reads are kept for the reads that follow (a warm-up pays only then: spec 097 task 5). A local
+	//! file's are, by the OS's page cache. A remote one's are where DuckDB's CachingFileHandle reads through its
+	//! external file cache (its CanUseCache, which is private), asked through what it makes public: the cache on and
+	//! for this file, reuse not prohibited (an HTTP no-store / private / Vary); validated, a freshness deadline the
+	//! file system gives (Cache-Control, Expires) decides whatever the validators, else an ETag or a last-modified
+	//! time. Not validated (NO_VALIDATION), CanUseCache asks the cached entry's deadline, which is not public (nor is
+	//! whether the handle opened its file, which asking would cost a request there): kept, so a file whose deadline
+	//! has passed (a no-cache response) is warmed and its ranges fetched twice. The review of #725.
+	bool KeepsReads(ClientContext &context, size_t file) const;
 
 	//! `range`, fetched now on this thread. A range past the file's end is a FormatError naming
 	//! the file: a structure in the backup pointed outside it.
@@ -146,10 +157,22 @@ private:
 		uint64_t size = 0;
 	};
 
-	static FetchedRange Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range);
+	//! `range` of `path` through `handle`, in requests of at most `piece` bytes one after another where `piece` is not
+	//! 0 (SerialPiece): at `piece`'s multiples where `aligned` (DuckDB's cache blocks), else from the range's start.
+	static FetchedRange Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range,
+							  uint64_t piece = 0, bool aligned = false);
+	//! Spec 097 task 10 (6): one request at a time where a read would be several at once -- under the serial scope
+	//! (SerialSideBySide) or DuckDB's threads 1, a file DuckDB's external file cache serves (ShouldCacheFile: it
+	//! fetches the blocks a read misses side by side, and with the cache off splits a read longer than a block alike):
+	//! its block (GetCacheMaxBlockSize, read at each fetch), `aligned` where the cache is on. 0: no split (a local
+	//! file, which DuckDB reads in one request; a read side by side by design).
+	uint64_t SerialPiece(const std::string &path, bool &aligned) const;
 	void Check(const ByteRange &range, const char *what) const;
 
 	vector<File> files_;
+	//! The opening instance's (Open): they outlive the source, as its handles do.
+	const ExternalFileCache *cache_ = nullptr;
+	DatabaseInstance *db_ = nullptr;
 };
 
 }  // namespace backup

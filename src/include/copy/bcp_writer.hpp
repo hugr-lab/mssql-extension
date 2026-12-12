@@ -274,6 +274,8 @@ private:
 	uint64_t counter_plp_values_ = 0;
 	uint64_t counter_utf16_fallbacks_ = 0;
 	uint64_t counter_write_rows_us_ = 0;
+	//! Spec 099 task 1: the accumulator's capacity at its peak (what the process holds; not seen by memory_limit).
+	uint64_t counter_peak_accumulator_ = 0;
 	uint64_t family_col_count_[codec::TYPE_FAMILY_COUNT] = {};	// columns per family (per row)
 	uint64_t unknown_family_col_count_ = 0;
 	uint64_t plp_col_count_ = 0;

@@ -147,6 +147,25 @@ CREATE SECRET tde_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/encr
 
 # --- with the keys --------------------------------------------------------------------------------------------
 
+# Spec 090 (review of #738): an ATTACH with recovery of a TDE database's backup, whose log is not decrypted yet (087
+# E10): attached with the copy's catalog -- the ATTACH used to fail --, a scan under recovery refused by name, one with
+# recovery := false read.
+statement ok
+ATTACH 'test/data/backup/encryption/tde_sample.bak' AS tde_rec (TYPE mssql_backup, recovery true)
+
+statement error
+SELECT count(*) FROM tde_rec.dbo.t
+----
+its tail cannot be recovered
+
+query I
+SELECT count(*) FROM mssql_backup_scan('tde_rec', 'dbo', 't', recovery := false, fuzzy := 'ignore')
+----
+3
+
+statement ok
+DETACH tde_rec
+
 # The key in other containers (review of 087), made from sample_enc_cert's by OpenSSL: a PKCS#8 PEM under AES-256
 # (`openssl pkcs8 -topk8 -v2 aes-256-cbc`), selected by its longer scope (D3); a PFX under RC2 (an old Windows
 # export, `-keypbe PBE-SHA1-RC2-40`), refused at CREATE SECRET with the re-export hint.

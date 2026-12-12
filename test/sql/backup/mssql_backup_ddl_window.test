@@ -1,0 +1,166 @@
+# name: test/sql/backup/mssql_backup_ddl_window.test
+# description: Spec 090 PR 2 (D10): DDL in a full backup's own log tail recovered -- each table in its final schema (review of #738)
+# group: [mssql]
+#
+# test/data/backup/ddl_window (test/backup/gen/ddl_window.sql, SQL Server 2025, DDL_WINDOW_DEFERRED=0): the backup
+# written into a FIFO generate.sh reads, held inside its last data pass while ddl_window_hold.sql commits and rolls back
+# DDL of each kind, ddl_window_open.sql's transaction left open past its end. Equal to its RESTORE (compare_rows.sh
+# RECOVERY, the lane's ddl_window_full with a deferred drop beside): the values below are RESTORE's. Committed so the
+# DDL cases run without a server; the lane's variant adds a table past 128 extents for a TRUNCATE's deferred drop.
+
+require mssql
+
+statement ok
+SET VARIABLE dw = 'test/data/backup/ddl_window/ddl_window_full.bak'
+
+# The final catalog: a table created and committed in the tail is listed, one dropped is not, one renamed by its new
+# name; the rolled-back and the open DDL as before it.
+query I
+SELECT string_agg(table_name, ',' ORDER BY table_name) FROM mssql_backup_tables(getvariable('dw'), recovery := true)
+WHERE type = 'U' AND NOT is_ms_shipped AND table_name IN ('created', 'dropped', 'renamed', 'renamed2', 'rb_dropped',
+	'rb_renamed', 'rb_renamed2', 'open_dropped', 'open_renamed')
+----
+created,open_dropped,open_renamed,rb_dropped,rb_renamed,renamed2
+
+# As copied, the copy's catalog: the created table absent, the dropped and the renamed under their old names.
+query I
+SELECT string_agg(table_name, ',' ORDER BY table_name) FROM mssql_backup_tables(getvariable('dw'))
+WHERE type = 'U' AND NOT is_ms_shipped AND table_name IN ('created', 'dropped', 'renamed', 'renamed2')
+----
+dropped,renamed
+
+# Recovered tables in their final schema: a table created in the tail and its rows, a column added and filled.
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'created', recovery := true)
+----
+100	4662
+
+query II
+SELECT count(*), sum(c) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'added_null', recovery := true)
+----
+100	55
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'renamed2', recovery := true)
+----
+100
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'created')
+----
+the backup has no table or indexed view dbo.created
+
+# PAGE-compressed tables, whose rows recovery does not redo (a guard), the tail renaming one and adding a column to the
+# other and changing no row of either: their pages are exact as copied, so both are recovered, read in their final
+# schema (spec 090 PR 4, KeepsFromRecovery; until then page_altered was unrecoverable, its schema changed in the tail).
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_renamed2', recovery := true, fuzzy := 'error')
+----
+100	4662
+
+query III
+SELECT count(*), count(c), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_altered', recovery := true,
+	fuzzy := 'error')
+----
+100	0	4662
+
+query II
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('dw'), recovery := true)
+WHERE table_name IN ('page_altered', 'page_renamed2') ORDER BY 1
+----
+page_altered	recovered
+page_renamed2	recovered
+
+# The same two forms with a row inserted in the tail too (review of #767): the guarded unit changed, the table is not
+# covered. The one whose schema the tail changed is unrecoverable, refused under 'error' and read as copied under
+# 'ignore'; the renamed one is found in the copy by its object id and read as copied.
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_altered', recovery := true, fuzzy := 'error')
+----
+the backup's log tail changed its schema
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_altered', recovery := true,
+	fuzzy := 'ignore')
+----
+100	4662
+
+query II
+SELECT count(*), sum(v) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_renamed2', recovery := true,
+	fuzzy := 'ignore')
+----
+100	4662
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('dw'), 'dbo', 'page_rows_renamed2', recovery := true,
+	fuzzy := 'error')
+----
+(not recovered: dbo.page_rows_renamed2: PAGE compression
+
+query II
+SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('dw'), recovery := true)
+WHERE table_name IN ('page_rows_altered', 'page_rows_renamed2') ORDER BY 1
+----
+page_rows_altered	stale
+page_rows_renamed2	stale
+
+# The ATTACH: its entries the final catalog's, the PAGE-compressed table's column added in the tail among them; a
+# renamed one by its new name; the unrecoverable table whose schema the tail changed described as copied (its columns
+# the copy's, under its final name).
+statement ok
+ATTACH 'test/data/backup/ddl_window/ddl_window_full.bak' AS dw (TYPE mssql_backup, recovery true, fuzzy 'ignore')
+
+query I
+SELECT count(*) FROM dw.dbo.created
+----
+100
+
+query I
+SELECT string_agg(column_name, ',' ORDER BY column_name) FROM (DESCRIBE dw.dbo.added_null)
+----
+c,id,v
+
+query I
+SELECT string_agg(column_name, ',' ORDER BY column_name) FROM (DESCRIBE dw.dbo.page_altered)
+----
+c,id,v
+
+query I
+SELECT count(*) FROM dw.dbo.page_renamed2
+----
+100
+
+query II
+SELECT (SELECT string_agg(column_name, ',' ORDER BY column_name) FROM (DESCRIBE dw.dbo.page_rows_altered)), count(*)
+FROM dw.dbo.page_rows_altered
+----
+id,v	100
+
+query I
+SELECT count(*) FROM dw.dbo.page_rows_renamed2
+----
+100
+
+query I
+SELECT count(*) FROM information_schema.tables
+WHERE table_catalog = 'dw' AND table_name IN ('dropped', 'renamed', 'created', 'renamed2')
+----
+2
+
+statement ok
+DETACH dw
+
+# What the tail's committed DDL changed: the copy's catalog against the final one.
+query II
+SELECT change_type, count(*) FROM mssql_backup_schema_changes(getvariable('dw'), recovery := true)
+GROUP BY 1 ORDER BY 1
+----
+column_added	4
+column_dropped	1
+column_renamed	1
+column_type_changed	1
+partition_switched_out	3
+table_created	1
+table_dropped	1
+table_reload	3
+table_renamed	3

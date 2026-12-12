@@ -47,6 +47,16 @@ public:
 	//   Alternation (OR): ^(tbl_.*|fact_.*) → "(col LIKE 'tbl_%' OR col LIKE 'fact_%')"
 	static string TryRegexToSQLLike(const string &pattern, const string &column_expr);
 
+	// Issue #696: whether a LIKE / IN on a name compares the ASCII letters of a pattern case-insensitively under
+	// `collation`, the database's (the catalog views' names are in it), so TryRegexToSQLLike's predicate is never
+	// narrower than the case-insensitive regex the client applies after it. A collation whose name says CI and
+	// whose base name (family and version) is in the measured list (ASCII_CASE_FOLDING_BASES: every CI collation of
+	// SQL Server 2022 / 2025 checked by tools/collations/ascii_case_probe.sql). A case-sensitive or binary collation
+	// compares case (the pre-filter hid names whose case differs from the pattern's); Turkish pairs no i with I; a
+	// digraph collation changes LIKE for plain ASCII ('aa' in Danish_Norwegian, 'ch' in Czech, 'cs' in Hungarian);
+	// a collation the list does not name is not taken on trust. False for an empty (unknown) collation.
+	static bool CollationFoldsAsciiCase(const string &collation);
+
 private:
 	string schema_pattern_;
 	string table_pattern_;

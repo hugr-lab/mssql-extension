@@ -42,6 +42,9 @@ struct DmlCapabilities {
 	bool null_safe_operator = false;
 	//! Whether keyless (rung 3) UPDATE / DELETE may run.
 	bool keyless_dml = false;
+	//! Spec 094 P0: the server has the _UTF8 collations (SQL Server 2019+, Azure SQL Database and Managed Instance,
+	//! Fabric), so a string converts to its UTF-8 bytes there: a join's range on a string is sent as them.
+	bool utf8_collations = false;
 
 	//! Synapse keeps today's path: no stage, no pushdown, and (since its keys are
 	//! NOT ENFORCED) no keyed UPDATE / DELETE either.
@@ -68,6 +71,7 @@ struct DmlCapabilities {
 			// Azure SQL Database (5) and Managed Instance (8) report version 12
 			// while having the operator.
 			caps.null_safe_operator = product_major_version >= 16 || engine_edition == 5 || engine_edition == 8;
+			caps.utf8_collations = product_major_version >= 15 || engine_edition == 5 || engine_edition == 8;
 			break;
 		case DmlPlatform::Fabric:
 			// Per Microsoft Learn (2026-10): MERGE is GA; the BCP API (INSERT
@@ -82,6 +86,7 @@ struct DmlCapabilities {
 			caps.merge = true;
 			caps.stage_bulk = true;
 			caps.keyless_dml = true;
+			caps.utf8_collations = true;  // a Fabric Warehouse's default collation is Latin1_General_100_BIN2_UTF8
 			break;
 		case DmlPlatform::Synapse:
 			break;

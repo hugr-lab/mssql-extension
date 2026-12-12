@@ -139,6 +139,7 @@ set(EXTENSION_SOURCES
     src/mssql_extension.cpp
     src/mssql_secret.cpp
     src/mssql_connection_error.cpp
+    src/mssql_reserved_bytes.cpp
     src/mssql_connection_info.cpp
     src/mssql_connection_string.cpp
     src/mssql_storage.cpp
@@ -210,13 +211,16 @@ set(EXTENSION_SOURCES
     src/backup/backup_fuzzy.cpp
     src/backup/backup_hash.cpp
     src/backup/backup_log_tail.cpp
+    src/backup/backup_log_map.cpp
     src/backup/backup_open_pass.cpp
     src/backup/backup_opened.cpp
+    src/backup/backup_page_spill.cpp
     src/backup/backup_page.cpp
     src/backup/backup_page_index.cpp
     src/backup/backup_pass_search.cpp
     src/backup/backup_ranges.cpp
     src/backup/backup_record.cpp
+    src/backup/backup_recovery.cpp
     src/backup/backup_record_stager.cpp
     src/backup/backup_reservation.cpp
     src/backup/backup_scan_function.cpp
@@ -307,12 +311,14 @@ set(EXTENSION_SOURCES
     src/table_scan/table_scan_state.cpp
     src/table_scan/table_scan_execute.cpp
     src/table_scan/filter_encoder.cpp
+    src/table_scan/join_filter_encoder.cpp
     src/table_scan/function_mapping.cpp
     src/table_scan/table_scan.cpp
     src/table_scan/table_scan_pushdown.cpp
     src/table_scan/table_scan_serialize.cpp
     src/table_scan/mssql_optimizer.cpp
     src/pushdown/mssql_expression_vocabulary.cpp
+    src/pushdown/mssql_vector_distance.cpp
     src/pushdown/mssql_node_writer.cpp
     src/pushdown/mssql_node_writer_aggregates.cpp
     src/pushdown/mssql_node_writer_from.cpp

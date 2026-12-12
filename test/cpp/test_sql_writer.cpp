@@ -155,6 +155,27 @@ static void ExpectVeto(const std::string &sql) {
 	}
 }
 
+//! The ORDER BY rule under SQLWriterOptions::sort_in_duckdb (a vehicle's own node): `expected` the statement
+//! sent and `keys` what DuckDB sorts by above it ("2 DESC, 1 ASC"; empty: the server's order); an empty
+//! `expected` a veto.
+static void ExpectSortedInDuckDB(const std::string &sql, const std::string &expected, const std::string &keys) {
+	SQLWriterOptions options;
+	options.sort_in_duckdb = true;
+	WrittenQuery out;
+	std::string why;
+	const bool wrote = WriteWith(options, sql, out, why);
+	std::string sorted;
+	for (auto &key : out.sorted_in_duckdb) {
+		sorted += (sorted.empty() ? "" : ", ") + std::to_string(key.position) +
+				  (key.type == OrderType::DESCENDING ? " DESC" : " ASC");
+	}
+	if (expected.empty() ? wrote : !wrote || out.statement != expected || sorted != keys) {
+		std::cerr << "FAIL under sort_in_duckdb: " << sql << "\n  expected: " << expected << " / " << keys
+				  << "\n  actual:   " << (wrote ? out.statement + " / " + sorted : "refused: " + why) << "\n";
+		failures++;
+	}
+}
+
 static void ExpectGain(const std::string &sql, bool expected) {
 	auto parser = Parser::GetBuiltinParser();
 	parser.ParseQuery(sql);
@@ -474,17 +495,19 @@ int main() {
 	ExpectVeto("SELECT id FROM t WHERE id = code LIMIT 1");			 // column against column: PR C
 	ExpectVeto("SELECT id FROM t WHERE lower(name) = 'a' LIMIT 1");	 // functions: PR C
 
-	// ORDER BY: DuckDB's order only (D4), NULL placement emulated under a LIMIT.
+	// ORDER BY: DuckDB's order only (D4), NULL placement emulated (with no LIMIT too, the ORDER BY rule).
 	ExpectSql("SELECT id FROM t ORDER BY id DESC LIMIT 3", "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY [t].[id] DESC");
 	ExpectSql("SELECT id FROM t ORDER BY amount LIMIT 3",
 			  "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[amount] IS NULL THEN 1 ELSE 0 END, "
 			  "[t].[amount] ASC");
 	ExpectSql("SELECT id FROM t ORDER BY amount DESC", "SELECT [id] FROM [dbo].[t] ORDER BY [t].[amount] DESC");
-	ExpectVeto("SELECT id FROM t ORDER BY amount");	 // placement differs, no LIMIT to justify the CASE key
+	// The placement differs: the CASE key places it, with no LIMIT too (the ORDER BY rule).
+	ExpectSql("SELECT id FROM t ORDER BY amount",
+			  "SELECT [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[amount] IS NULL THEN 1 ELSE 0 END, [t].[amount] ASC");
 	ExpectSql("SELECT id FROM t ORDER BY code LIMIT 3",
 			  "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY CASE WHEN [t].[code] IS NULL THEN 1 ELSE 0 END, "
 			  "CAST([t].[code] AS "
-			  "varbinary(20)) ASC");
+			  "varbinary(20)) ASC, DATALENGTH([t].[code]) ASC");
 	ExpectVeto("SELECT id FROM t ORDER BY name LIMIT 3");  // nvarchar never orders like DuckDB
 	ExpectVeto("SELECT id FROM t ORDER BY ts LIMIT 3");	   // datetime2(7) is off the allow-list
 	ExpectSql("SELECT id AS x, name FROM t ORDER BY x DESC LIMIT 3",
@@ -501,6 +524,43 @@ int main() {
 		"0 END, [t].[day] ASC");
 	ExpectVeto("SELECT id FROM t ORDER BY 3 LIMIT 3");
 	ExpectVeto("SELECT id FROM t ORDER BY id + 1 LIMIT 3");
+
+	// The ORDER BY rule in a vehicle's own node (sort_in_duckdb): a key the server orders otherwise leaves the
+	// ORDER BY and the LIMIT / OFFSET to DuckDB, by result-column position, when every key is a result column.
+	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name LIMIT 3", "SELECT [id], [name] FROM [dbo].[t]", "2 ASC");
+	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name DESC, 1 LIMIT 3 OFFSET 2",
+						 "SELECT [id], [name] FROM [dbo].[t]", "2 DESC, 1 ASC");
+	// A table column read as a result column, by its alias or qualified.
+	ExpectSortedInDuckDB("SELECT id, name AS n FROM t ORDER BY n", "SELECT [id], [name] AS [n] FROM [dbo].[t]",
+						 "2 ASC");
+	ExpectSortedInDuckDB("SELECT name AS n, id FROM t ORDER BY t.name DESC LIMIT 1",
+						 "SELECT [name] AS [n], [id] FROM [dbo].[t]", "1 DESC");
+	// The server's order: sent, nothing left to DuckDB.
+	ExpectSortedInDuckDB("SELECT id FROM t ORDER BY id DESC LIMIT 3",
+						 "SELECT TOP (3) [id] FROM [dbo].[t] ORDER BY [t].[id] DESC", "");
+	// No key that is not a result column: an expression, a column not read.
+	ExpectSortedInDuckDB("SELECT id, name FROM t ORDER BY name || 'x' LIMIT 3", "", "");
+	ExpectSortedInDuckDB("SELECT id FROM t ORDER BY name LIMIT 3", "", "");
+	// A nested node's is not: nothing sorts between it and the statement around it.
+	ExpectSortedInDuckDB("SELECT d.id FROM (SELECT id, name FROM t ORDER BY name LIMIT 3) d", "", "");
+	// Review of #760: a key whose value the server computes otherwise (a division's NULL where DuckDB has inf, a
+	// float aggregate's last bits), here or carried out of a derived table, is not DuckDB's to sort and cut by.
+	ExpectSortedInDuckDB("SELECT id, id / tiny AS q FROM t ORDER BY q DESC LIMIT 1", "", "");
+	ExpectSortedInDuckDB("SELECT id, id / tiny AS q FROM t ORDER BY 2 DESC LIMIT 1", "", "");
+	ExpectSortedInDuckDB("SELECT flag, avg(ratio) AS a FROM t GROUP BY flag ORDER BY a LIMIT 2", "", "");
+	ExpectSortedInDuckDB("SELECT s.q FROM (SELECT id / tiny AS q FROM t) s ORDER BY s.q LIMIT 1", "", "");
+	// Two levels down, and under QUALIFY's wrapper (a second level over s).
+	ExpectSortedInDuckDB("SELECT s.q FROM (SELECT d.q FROM (SELECT id / tiny AS q FROM t) d) s ORDER BY s.q LIMIT 1",
+						 "", "");
+	ExpectSortedInDuckDB("SELECT id, q FROM (SELECT id, id / tiny AS q FROM t) s QUALIFY row_number() OVER (ORDER BY id) "
+						 "<= 7 ORDER BY q DESC LIMIT 1",
+						 "", "");
+	// ... and in a condition: a value only, never an operand outside its node.
+	ExpectVeto("SELECT s.q FROM (SELECT d.q FROM (SELECT id / tiny AS q FROM t) d) s WHERE s.q > 1");
+	// Beside a key the server's value is a value only.
+	ExpectSortedInDuckDB(
+		"SELECT name, id / tiny AS q FROM t ORDER BY name LIMIT 2",
+		"SELECT [name], (CAST([id] AS float) / NULLIF(CAST([tiny] AS float), 0)) AS [q] FROM [dbo].[t]", "1 ASC");
 
 	// LIMIT / OFFSET.
 	ExpectSql("SELECT id FROM t ORDER BY id LIMIT 3 OFFSET 2",
@@ -590,8 +650,27 @@ int main() {
 	ExpectSql("SELECT CASE WHEN flag THEN id END AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN [id] ELSE NULL END AS [c] FROM [dbo].[t]");
 	ExpectSql("SELECT id FROM t WHERE flag LIMIT 1", "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([flag] = 1)");
-	ExpectVeto("SELECT CASE WHEN flag THEN 1 END FROM t LIMIT 1");	// constants only: no type to give them
-	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");				// an int is not a condition
+	// Integer literals only: typed as DuckDB types the expression (its literals' own: INTEGER, BIGINT past INTEGER's
+	// range, -2147483648 included), int / bigint parameters; anything else among them, or nothing but NULL, vetoes.
+	ExpectSql("SELECT CASE WHEN flag THEN 1 END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN @p0 ELSE NULL END AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT CASE WHEN flag THEN 1 ELSE 0 END AS c FROM t LIMIT 1", "@p0 int, @p1 int");
+	ExpectParams("SELECT CASE WHEN flag THEN 3000000000 ELSE 0 END AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
+	ExpectParams("SELECT CASE WHEN flag THEN -2147483648 ELSE 0 END AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
+	ExpectSql("SELECT CASE WHEN flag THEN 1 ELSE 0 END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN CAST(1 AS int) ELSE CAST(0 AS int) END AS [c] FROM [dbo].[t]",
+			  false);
+	ExpectVeto("SELECT CASE WHEN flag THEN 9223372036854775808 ELSE 0 END AS c FROM t LIMIT 1");  // HUGEINT
+	ExpectVeto("SELECT CASE WHEN flag THEN 1.5 ELSE 0 END AS c FROM t LIMIT 1");				  // a decimal
+	ExpectVeto("SELECT CASE WHEN flag THEN NULL END AS c FROM t LIMIT 1");						  // no type at all
+	// COALESCE the same, through its NULL-consuming path (review of #761): DuckDB's rewriter folds a constants-only
+	// COALESCE before the writer, the parser here does not.
+	ExpectSql("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1", "SELECT TOP (1) COALESCE(NULL, @p0) AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1", "@p0 int");
+	ExpectParams("SELECT coalesce(1, 3000000000) AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
+	ExpectVeto("SELECT coalesce(NULL, NULL) AS c FROM t LIMIT 1");
+	ExpectVeto("SELECT coalesce(1, 1.5) AS c FROM t LIMIT 1");
+	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");							   // an int is not a condition
 	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE amount END FROM t LIMIT 1");  // int and decimal
 	ExpectVeto("SELECT coalesce(name, code) FROM t LIMIT 1");					   // two collations
 	// A code-page varchar in a computed value: transcoded by its wire collation (spec
@@ -746,7 +825,7 @@ int main() {
 		false);
 	ExpectSql("SELECT id, rank() OVER (ORDER BY code) AS r FROM t",
 			  "SELECT [id], RANK() OVER (ORDER BY CASE WHEN [code] IS NULL THEN 1 ELSE 0 END, CAST([code] AS "
-			  "varbinary(20)) ASC) AS [r] FROM [dbo].[t]",
+			  "varbinary(20)) ASC, DATALENGTH([code]) ASC) AS [r] FROM [dbo].[t]",
 			  false);  // bytes, NULL placement
 	ExpectSql("SELECT day, max(amount) AS m, rank() OVER (ORDER BY max(amount) DESC) AS r FROM t GROUP BY day",
 			  "SELECT [day], MAX([amount]) AS [m], RANK() OVER (ORDER BY MAX([amount]) DESC) AS [r] FROM [dbo].[t] "
@@ -827,7 +906,8 @@ int main() {
 	ExpectSql(
 		"SELECT string_agg(name, ',' ORDER BY code) FILTER (WHERE id > 1) AS a FROM t",
 		"SELECT STRING_AGG(CASE WHEN ([id] > 1) THEN CAST([name] AS nvarchar(max)) END, N',') WITHIN GROUP (ORDER BY "
-		"CASE WHEN [code] IS NULL THEN 1 ELSE 0 END, CAST([code] AS varbinary(20)) ASC) AS [a] FROM [dbo].[t]",
+		"CASE WHEN [code] IS NULL THEN 1 ELSE 0 END, CAST([code] AS varbinary(20)) ASC, DATALENGTH([code]) ASC) AS [a] "
+		"FROM [dbo].[t]",
 		false);
 	ExpectSql("SELECT string_agg(name ORDER BY day) AS a FROM t",
 			  "SELECT STRING_AGG(CAST([name] AS nvarchar(max)), N',') WITHIN GROUP (ORDER BY CASE WHEN [day] IS NULL "
@@ -874,7 +954,10 @@ int main() {
 			  "SELECT TOP (3) [id], SUM([amount]) AS [s] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN "
 			  "SUM([amount]) IS NULL THEN 1 ELSE 0 END, SUM([amount]) ASC");
 	ExpectVeto("SELECT id, avg(amount) AS a FROM t GROUP BY id ORDER BY a LIMIT 3");  // approximate
-	ExpectVeto("SELECT id, sum(amount) AS s FROM t GROUP BY id ORDER BY s");		  // placement, no LIMIT
+	// The placement with no LIMIT too (the ORDER BY rule).
+	ExpectSql("SELECT id, sum(amount) AS s FROM t GROUP BY id ORDER BY s",
+			  "SELECT [id], SUM([amount]) AS [s] FROM [dbo].[t] GROUP BY [id] ORDER BY CASE WHEN SUM([amount]) IS NULL "
+			  "THEN 1 ELSE 0 END, SUM([amount]) ASC");
 	ExpectVeto("SELECT id FROM t GROUP BY id ORDER BY name LIMIT 1");
 
 	// DISTINCT: comparable result columns; an ORDER BY key must be one of them.
@@ -924,7 +1007,10 @@ int main() {
 	ExpectSql("SELECT u.id FROM t LEFT JOIN u ON t.id = u.t_id ORDER BY u.id LIMIT 3",
 			  "SELECT TOP (3) [r2].[id] AS [id] FROM [dbo].[t] AS [r1] LEFT JOIN [dbo].[u] AS [r2] ON ([r1].[id] = "
 			  "[r2].[t_id]) ORDER BY CASE WHEN [r2].[id] IS NULL THEN 1 ELSE 0 END, [r2].[id] ASC");
-	ExpectVeto("SELECT u.id FROM t LEFT JOIN u ON t.id = u.t_id ORDER BY u.id");
+	// With no LIMIT too (the ORDER BY rule): the CASE key places the NULLs.
+	ExpectSql("SELECT u.id FROM t LEFT JOIN u ON t.id = u.t_id ORDER BY u.id",
+			  "SELECT [r2].[id] AS [id] FROM [dbo].[t] AS [r1] LEFT JOIN [dbo].[u] AS [r2] ON ([r1].[id] = "
+			  "[r2].[t_id]) ORDER BY CASE WHEN [r2].[id] IS NULL THEN 1 ELSE 0 END, [r2].[id] ASC");
 	ExpectSql(
 		"SELECT t.id FROM t JOIN u ON t.id = u.t_id ORDER BY t.id",
 		"SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] INNER JOIN [dbo].[u] AS [r2] ON ([r1].[id] = [r2].[t_id]) "
@@ -1069,7 +1155,9 @@ int main() {
 		}
 	}
 	ExpectVeto("SELECT sum(s.total) FROM (SELECT id, sum(id) AS total FROM t GROUP BY id) s");	// HUGEINT here
-	ExpectVeto("SELECT s.id FROM (SELECT id FROM t ORDER BY id) s");  // ORDER BY without TOP: 1033
+	// ORDER BY without TOP in a derived table: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
+	ExpectSql("SELECT s.id FROM (SELECT id FROM t ORDER BY id) s",
+			  "SELECT [r1].[id] AS [id] FROM (SELECT [id] FROM [dbo].[t] ORDER BY [t].[id] ASC OFFSET 0 ROWS) AS [r1]");
 	ExpectVeto("SELECT s.a FROM (SELECT id FROM t) s(a)");			  // column aliases: not yet
 	// A column read through a CAST cannot be keyed from outside; read bare it can.
 	ExpectSql(
@@ -1080,6 +1168,18 @@ int main() {
 	ExpectVeto("SELECT s.id FROM (SELECT id, id / amount AS r FROM t) s WHERE s.r > 1");
 	ExpectVeto("SELECT s.id FROM (SELECT id, id / amount AS r FROM t) s ORDER BY s.r LIMIT 2");
 	ExpectVeto("SELECT coalesce(s.r, -1) FROM (SELECT id, id / amount AS r FROM t) s");
+	ExpectVeto("SELECT coalesce(s.r, s.id) FROM (SELECT id, id / tiny AS r FROM t) s");
+	// Nor COUNT's operand: the server's COUNT skips the NULL DuckDB counts as inf (review of #760). Grouped, over a
+	// window, two levels down; a floating-point aggregate too, the two sharing one flag.
+	ExpectVeto("SELECT count(s.r) FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT s.id, count(s.r) AS c FROM (SELECT id, id / tiny AS r FROM t) s GROUP BY s.id");
+	ExpectVeto("SELECT count(s.r) OVER () AS c FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT count(s.r) FROM (SELECT d.r FROM (SELECT id / tiny AS r FROM t) d) s");
+	ExpectVeto("SELECT count(s.a) FROM (SELECT id, avg(ratio) AS a FROM t GROUP BY id) s");
+	// Refused before it too: the column's type is unknown outside its node (arithmetic, SUM, MAX).
+	ExpectVeto("SELECT count(s.r + 1) FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT sum(s.r) FROM (SELECT id, id / tiny AS r FROM t) s");
+	ExpectVeto("SELECT max(s.r) FROM (SELECT id, id / tiny AS r FROM t) s");
 	ExpectVeto("SELECT s.id FROM (SELECT id, avg(ratio) AS a FROM t GROUP BY id) s WHERE s.a > 1");
 	ExpectSql(
 		"SELECT s.r FROM (SELECT id, id / amount AS r FROM t) s LIMIT 1",
@@ -1157,7 +1257,11 @@ int main() {
 	// (review of #399: only the upper bound was checked).
 	ExpectVeto("SELECT -3000000000 FROM t LIMIT 1");
 	ExpectVeto("SELECT 3000000000 FROM t LIMIT 1");									// two columns
-	ExpectVeto("SELECT id FROM t WHERE id IN (SELECT t_id FROM u ORDER BY t_id)");	// 1033
+	// An ORDER BY with no LIMIT in a subquery: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
+	ExpectSql("SELECT id FROM t WHERE id IN (SELECT t_id FROM u ORDER BY t_id)",
+			  "SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] WHERE ([r1].[id] IN (SELECT [r2].[t_id] AS [t_id] FROM "
+			  "[dbo].[u] AS [r2] ORDER BY CASE WHEN [r2].[t_id] IS NULL THEN 1 ELSE 0 END, [r2].[t_id] ASC OFFSET 0 "
+			  "ROWS))");
 	ExpectVeto("SELECT id FROM t WHERE id > ANY (SELECT t_id FROM u)");				// not = ANY
 	ExpectVeto("SELECT id FROM t WHERE 0 < (SELECT max(u.t_id + t.id) FROM u)");	// an outer aggregate
 	ExpectVeto("SELECT sum((SELECT max(t_id) FROM u)) FROM t");						// 130 there
@@ -1216,7 +1320,11 @@ int main() {
 			  "SELECT COUNT_BIG(*) AS [count_star()] FROM (SELECT * FROM (SELECT TOP (1) [r1].[id] AS [id] FROM "
 			  "[dbo].[t] AS [r1] ORDER BY [r1].[id] ASC) AS [q1] UNION ALL SELECT [r1].[t_id] AS [t_id] FROM [dbo].[u] "
 			  "AS [r1]) AS [r1]");
-	ExpectVeto("SELECT count(*) FROM (SELECT id FROM t UNION ALL (SELECT t_id FROM u ORDER BY t_id)) s");  // 1033
+	// A member ordered with no LIMIT: in a derived table of its own, `… OFFSET 0 ROWS` (the ORDER BY rule).
+	ExpectSql("SELECT count(*) FROM (SELECT id FROM t UNION ALL (SELECT t_id FROM u ORDER BY t_id)) s",
+			  "SELECT COUNT_BIG(*) AS [count_star()] FROM (SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] UNION ALL "
+			  "SELECT * FROM (SELECT [r1].[t_id] AS [t_id] FROM [dbo].[u] AS [r1] ORDER BY CASE WHEN [r1].[t_id] IS "
+			  "NULL THEN 1 ELSE 0 END, [r1].[t_id] ASC OFFSET 0 ROWS) AS [q2]) AS [r1]");
 	ExpectVeto("SELECT s.id FROM (SELECT id FROM t UNION SELECT t_id FROM u ORDER BY id + 1 LIMIT 2) s");
 	ExpectGain("SELECT * FROM (SELECT id FROM t UNION ALL SELECT t_id FROM u) s", false);
 	ExpectGain("SELECT * FROM (SELECT id FROM t UNION SELECT t_id FROM u) s", true);

@@ -269,13 +269,26 @@ private:
 	bool CheckDistinctOutputs();
 	bool WriteWhere(const SelectNode &node);
 	bool WriteGroupByHaving(const SelectNode &node, const std::string &group_sql);
-	//! ORDER BY, and OFFSET / FETCH when the node has an OFFSET (a LIMIT alone is the select's TOP).
-	bool WriteOrderAndPaging(const SelectModifiers &modifiers);
+	//! The node's ORDER BY into `order_sql`, or (the ORDER BY rule, a vehicle's own node under
+	//! SQLWriterOptions::sort_in_duckdb) none: a key the server orders otherwise leaves the whole ORDER BY and the
+	//! LIMIT / OFFSET to DuckDB (`sorted_here` false, WrittenQuery::sorted_in_duckdb), when every key is a result
+	//! column. Else as WriteOrder.
+	bool WriteOrderOrLeaveIt(const SelectModifiers &modifiers, std::string &order_sql, bool &sorted_here);
+	//! The ORDER BY rule: the 1-based position among the result columns of the column an ORDER BY key names -- a
+	//! position, a result column's name (DuckDB looks there first), or a table column read as a result column.
+	//! False for anything else (an expression); vetoes nothing.
+	bool ResultColumnPosition(const ParsedExpression &key, idx_t &position);
+	//! ORDER BY, and OFFSET / FETCH when the node has an OFFSET (a LIMIT alone is the select's TOP); `ORDER BY …
+	//! OFFSET 0 ROWS` in a nested node, where T-SQL takes an ORDER BY only with TOP / OFFSET (1033).
+	void WritePaging(const SelectModifiers &modifiers, const std::string &order_sql);
 	//! The CROSS links no key equality of WHERE bounds.
 	void CountUnboundedLinks(const SelectNode &node);
 	//! WrittenQuery::gain_uncertain, and its value_divergence and input sizes.
 	void NoteGain(bool limited);
 	void NoteResultFacts();
+	//! A result column whose value the server computes otherwise than DuckDB (a division's NULL for inf / NaN, a
+	//! floating-point aggregate's last bits), here or in the derived table it is carried out of.
+	bool OutputDiverges(const OutputColumn &output) const;
 
 	bool WriteSetOperation(const SetOperationNode &node);
 	//! WriteSetOperation's steps. The T-SQL keyword, spaces around it; a veto for BY NAME and for
@@ -570,13 +583,13 @@ private:
 	//! The columns of `relation` that a `*` over the whole FROM lists: all, but
 	//! a USING column of the right side only once (on the left).
 	bool IsHiddenUsingColumn(idx_t index) const;
-	bool WriteOrder(const OrderModifier &order, bool limited, std::string &sql);
+	bool WriteOrder(const OrderModifier &order, std::string &sql);
 	//! WriteOrder's steps for one key. What it names: a table column (`index`), or a value (`computed`,
 	//! `index` INVALID) -- a result column by name or position, a column of the FROM, an expression.
 	bool ResolveOrderKey(const ParsedExpression &key, idx_t &index, Operand &computed);
 	//! Whether the key is a result column the server can name in an ORDER BY under DISTINCT.
 	bool IsNamedResultColumn(idx_t index, const Operand &computed) const;
-	bool WriteOrderTerm(const OrderByNode &node, idx_t index, const Operand &computed, bool limited, bool is_last_key,
+	bool WriteOrderTerm(const OrderByNode &node, idx_t index, const Operand &computed, bool is_last_key,
 						std::string &term);
 	//! A key's direction and NULL placement, the session's defaults filled in.
 	void OrderDirection(const OrderByNode &node, OrderType &type, OrderByNullType &null_order) const;
@@ -604,7 +617,8 @@ private:
 	//! Per flat column: a derived table's column, already read by its node.
 	std::vector<bool> already_read_;
 	//! Per flat column: a derived table's division or floating-point
-	//! aggregate -- a value, never a condition's operand outside its node.
+	//! aggregate -- a value, never a condition's or an aggregate's operand
+	//! outside its node (WriteTableColumn sets the operand's flags from it).
 	std::vector<bool> divergent_of_;
 	//! A USING column's name -> the column an unqualified reference to it
 	//! means: the left side's (USING in a RIGHT / FULL join is vetoed).

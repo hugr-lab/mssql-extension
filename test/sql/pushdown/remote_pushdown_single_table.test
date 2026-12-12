@@ -943,11 +943,12 @@ SELECT id FROM rp_on.dbo.rp_t ORDER BY name LIMIT 2;
 2
 1
 
-# A NULL placement the server lacks, with no LIMIT to justify the CASE key.
+# A NULL placement the server lacks: the CASE key places them, with no LIMIT too (the ORDER BY rule, owner
+# 2026-10-21: the query asked for that order; the server's optimizer decides what it costs).
 query II
 EXPLAIN SELECT id FROM rp_on.dbo.rp_t ORDER BY n;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*SELECT \[id\] FROM \[dbo\]\.\[rp_t\] ORDER BY CASE WHEN \[rp_t\]\.\[n\] IS NULL THEN 1 ELSE 0 END, \[rp_t\]\.\[n\] ASC.*
 
 # rowid, a function, a constant the server would compare differently.
 query II
@@ -1081,7 +1082,7 @@ SELECT mssql_exec('rp_off', 'DROP TABLE dbo.rp_ins; DROP TABLE dbo.rp_ctas');
 statement error
 SELECT * FROM mssql_scan('rp_on', 'SELECT 1 AS a', column_types := ['DATE']);
 ----
-is described as INTEGER and cannot be read as DATE
+mssql_scan: column 1 "a" is described by the server as INTEGER and cannot be read as DATE (column_types)
 
 statement error
 SELECT * FROM mssql_scan('rp_on', 'SELECT 1 AS a', column_types := ['INTEGER', 'INTEGER']);

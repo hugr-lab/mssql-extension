@@ -147,15 +147,49 @@ SELECT * EXCLUDE (k) FROM (SELECT s.r AS r, 1 AS k FROM (SELECT id, x / y AS r F
 ----
 NULL
 
+# Nor counted outside it: the server's COUNT skips the NULL where DuckDB counts inf (ids 1 and 4; review of #760:
+# pushed it counted 2). Over a window and grouped alike.
+query I
+SELECT count(s.r) FROM (SELECT id, x / y AS r FROM rd_on.dbo.rd_d) s;
+----
+4
+
+query I
+SELECT count(s.r) FROM (SELECT id, x / y AS r FROM rd_off.dbo.rd_d) s;
+----
+4
+
+query II
+SELECT s.id, count(s.r) OVER () AS c FROM (SELECT id, x / y AS r FROM rd_on.dbo.rd_d) s ORDER BY s.id LIMIT 1;
+----
+1	4
+
+query II
+SELECT s.id, count(s.r) AS c FROM (SELECT id, x / y AS r FROM rd_on.dbo.rd_d) s GROUP BY s.id ORDER BY s.id;
+----
+1	1
+2	1
+3	0
+4	1
+5	1
+
 statement ok
 SELECT mssql_exec('rd_off', 'DROP TABLE dbo.rd_d');
 
-# Vetoes. An ORDER BY without LIMIT inside (1033 there): handed back.
+# An ORDER BY without LIMIT inside goes too (the ORDER BY rule), as `… OFFSET 0 ROWS`: T-SQL takes an ORDER BY in
+# a derived table only with TOP / OFFSET (1033).
+query II
+EXPLAIN SELECT s.id FROM (SELECT id FROM rd_on.dbo.rd_t ORDER BY id) s WHERE s.id > 3 ORDER BY 1;
+----
+physical_plan	<REGEX>:.*\(SELECT \[id\] FROM \[dbo\]\.\[rd_t\] ORDER BY \[rd_t\]\.\[id\] ASC OFFSET 0 ROWS\).*
+
 query I
 SELECT s.id FROM (SELECT id FROM rd_on.dbo.rd_t ORDER BY id) s WHERE s.id > 3 ORDER BY 1;
 ----
 4
 5
+
+# Vetoes.
 
 # A derived column read through a CAST is not compared on the server.
 query I

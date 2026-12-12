@@ -13,6 +13,7 @@
 #include "backup/backup_cd_record.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_fuzzy.hpp"
+#include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_record.hpp"
@@ -24,12 +25,19 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "mssql_function_docs.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <unordered_map>
 
 namespace duckdb {
@@ -83,6 +91,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0xd3, "LOP_SHRINK_NOOP"},			// met on 2017 - 2025 (backup_options: the first log backup of a new database)
 	{0xd6, "LOP_BULK_EXT_ALLOCATION"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
 	{0xdd, "LOP_INVALIDATE_CACHE"},		// met on 2025 (tail_window: DDL)
+	{0xdf, "LOP_CSI_ROWGROUP"},			// met on 2019 - 2025 (columnstore_window: a rowgroup's state changed)
 };
 
 const CodeName CONTEXT_NAMES[] = {
@@ -282,6 +291,23 @@ private:
 	std::vector<uint8_t> page_;
 };
 
+//! Spec 090 D11 step 1.5a: the units a query's filters keep mssql_backup_transaction_records' rows to, seen by its
+//! pushdown_complex_filter (the filters themselves stay DuckDB's to apply): the read goes through the tail's log map,
+//! those units' spans alone. Each kind ANDed: every `allocation_unit = c` / `IN (…)` filter, every `schema_name = …`,
+//! every `table_name = …`.
+struct RecordFilters {
+	std::vector<std::set<uint64_t>> units;	// each allocation_unit filter's values
+	std::vector<std::string> schemas;		// each schema_name = filter's value
+	std::vector<std::string> tables;		// each table_name = filter's value
+
+	bool Any() const {
+		return !units.empty() || !schemas.empty() || !tables.empty();
+	}
+	bool operator==(const RecordFilters &o) const {
+		return units == o.units && schemas == o.schemas && tables == o.tables;
+	}
+};
+
 struct LogBindData : public TableFunctionData {
 	vector<std::string> paths;
 	vector<std::string> diff;
@@ -289,6 +315,7 @@ struct LogBindData : public TableFunctionData {
 	bool records = false;
 	//! Spec 093 T8c: how a row image's datetime2(7) is read -- the ATTACH's datetime2_7_as, else the setting.
 	MSSQLDatetime2Read datetime2_read = MSSQLDatetime2Read::Nanoseconds;
+	RecordFilters filters;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<LogBindData>();
@@ -297,12 +324,13 @@ struct LogBindData : public TableFunctionData {
 		copy->at = at;
 		copy->records = records;
 		copy->datetime2_read = datetime2_read;
+		copy->filters = filters;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		const auto &other = other_p.Cast<LogBindData>();
 		return paths == other.paths && diff == other.diff && at.Same(other.at) && records == other.records &&
-			   datetime2_read == other.datetime2_read;
+			   datetime2_read == other.datetime2_read && filters == other.filters;
 	}
 	//! As the listings: an attached name's version is pinned again by every EXECUTE.
 	bool SupportStatementCache() const override {
@@ -310,10 +338,10 @@ struct LogBindData : public TableFunctionData {
 	}
 };
 
-//! Per transaction, per allocation unit: the pages it changed and whether a change had D11's effect (the
-//! copy holds an open transaction's change: dirty; it lacks a finished one's: stale).
+//! Per transaction, per allocation unit it changed: whether a change had D11's effect (the copy holds an open
+//! transaction's change: dirty; it lacks a finished one's: stale). How many pages it changed is not kept (spec 090
+//! D11, owner 2026-12-08): mssql_backup_transaction_records lists every record's page.
 struct UnitEffect {
-	uint32_t pages = 0;
 	bool effect = false;
 };
 
@@ -330,10 +358,13 @@ struct LogState : public GlobalTableFunctionState {
 	size_t next = 0;
 	// mssql_backup_transaction_records: the tail read one record at a time.
 	std::vector<column_t> column_ids;  // the columns asked for (projection pushdown)
-	bool wants_contents = true;		   // `contents` is among them: a record's elements are decoded
 	Lsn last;						   // the set's LastLSN: records from it on are not the backup's
 	std::unique_ptr<LogTailReader> reader;
 	std::unique_ptr<LogTailCursor> cursor;
+	//! Spec 090 D11 step 1.5a: with a unit or table filter, the records of those units only, read through the tail's
+	//! log map (`cursor` then null); `none` when the filters keep no unit.
+	std::unique_ptr<MapRecordCursor> units_cursor;
+	bool none = false;
 	std::unique_ptr<ReservedBytes> cursor_memory;  // the cursor's chunk, reserved with DuckDB (D17)
 	std::map<const CatalogTable *, std::unique_ptr<RowImageDecoder>> decoders;
 	MSSQLDatetime2Read datetime2_read = MSSQLDatetime2Read::Nanoseconds;  // the bind's (spec 093 T8c)
@@ -352,7 +383,6 @@ LogicalType TableStructType() {
 	f.emplace_back("table_name", LogicalType::VARCHAR);
 	f.emplace_back("index_id", LogicalType::INTEGER);
 	f.emplace_back("allocation_unit", LogicalType::BIGINT);
-	f.emplace_back("pages", LogicalType::INTEGER);
 	f.emplace_back("effect", LogicalType::VARCHAR);
 	return LogicalType::STRUCT(std::move(f));
 }
@@ -381,11 +411,18 @@ std::vector<Column> RecordColumns() {
 			{"page", LogicalType::VARCHAR},			  {"slot", LogicalType::INTEGER},
 			{"allocation_unit", LogicalType::BIGINT}, {"schema_name", LogicalType::VARCHAR},
 			{"table_name", LogicalType::VARCHAR},	  {"index_id", LogicalType::INTEGER},
-			{"contents", LogicalType::VARIANT()}};
+			{"contents", LogicalType::VARIANT()},	  {"record", LogicalType::BLOB}};
 }
+//! TransactionColumns' `tables`: each transaction's units and their effect, the whole tail read again.
+constexpr column_t TRANSACTION_TABLES = 8;
 //! RecordColumns' two that cost more than a record's header: the summary of the whole log, the decode.
 constexpr column_t RECORD_TRANSACTION_STATUS = 5;
+constexpr column_t RECORD_ALLOCATION_UNIT = 8;
+constexpr column_t RECORD_SCHEMA_NAME = 9;
+constexpr column_t RECORD_TABLE_NAME = 10;
 constexpr column_t RECORD_CONTENTS = 12;
+//! Spec 090 D11 step 1.5a: the record as the log holds it (its header and contents), copied only when asked for.
+constexpr column_t RECORD_RAW = 13;
 
 template <bool RECORDS_FUNCTION>
 unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
@@ -408,35 +445,152 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	return std::move(data);
 }
 
-std::map<uint64_t, std::map<uint64_t, UnitEffect>> EffectsOf(const FuzzySummary &tail, const PageStore *pages) {
+//! Each transaction's units and D11's effect on each, by ShowingOf over the whole tail's records (spec 090 D11,
+//! 2026-12-08: the summary keeps no change per page). A log backup (no `pages`) has no copy to compare with: no
+//! effect.
+std::map<uint64_t, std::map<uint64_t, UnitEffect>> EffectsOf(const FuzzySummary &tail, const PageStore *pages,
+															 const RecordStream &records, uint64_t page_budget,
+															 const std::function<void(uint64_t)> &hold) {
 	std::map<uint64_t, std::map<uint64_t, UnitEffect>> effects;	 // by transaction, then unit
-	Page copy;
-	for (const auto &unit : tail.units) {
-		for (int open = 0; open < 2; open++) {
-			const auto &by_page = open ? unit.second.open : unit.second.finished;
-			for (const auto &page : by_page) {
-				PageState state = PageState::Pending;
-				if (pages) {
-					try {
-						state = pages->Fetch(static_cast<uint16_t>(page.first >> 32), static_cast<uint32_t>(page.first),
-											 copy);
-					} catch (FormatError &) {
-						state = PageState::Pending;
-					}
-				}
-				for (const auto &c : page.second) {
-					auto &e = effects[c.transaction][unit.first];
-					e.pages++;
-					if (!pages) {
-						continue;  // a log backup: no copy to compare with
-					}
-					// TableFuzziness's rules, by transaction.
-					e.effect = e.effect || ChangeShows(open != 0, c, state, copy.header.lsn, tail.checkpoint);
-				}
+	if (!pages) {
+		// A log backup: no copy to judge against, the units each transaction changed alone -- one read of the log
+		// (review: ShowingOf read it once a pass for nothing).
+		uint64_t pairs = 0;
+		records([&](const LogRecord &r) {
+			if ((!tail.last.IsZero() && tail.last <= r.lsn) || r.transaction == 0 || !IsTailRowChange(r) ||
+				!tail.transactions.count(r.transaction)) {
+				return;
 			}
+			if (effects[r.transaction].emplace(r.allocation_unit, UnitEffect()).second &&
+				++pairs % SHOWING_POLL_RECORDS == 0 && hold) {
+				hold(pairs * 96);
+			}
+		});
+		return effects;
+	}
+	for (const auto &unit : ShowingOf(tail, nullptr, records, CopiesOf(*pages), page_budget, true, hold)) {
+		for (uint64_t transaction : unit.second.touched) {
+			effects[transaction][unit.first].effect =
+				unit.second.dirty.count(transaction) || unit.second.stale.count(transaction);
 		}
 	}
 	return effects;
+}
+
+//! The records function's column `e` is, when it is one of its own (not a virtual column); -1 otherwise.
+int64_t RecordColumnOf(const LogicalGet &get, const Expression &e) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+		return -1;
+	}
+	const auto &ref = e.Cast<BoundColumnRefExpression>();
+	const auto &ids = get.GetColumnIds();
+	if (!(ref.Binding().table_index == get.table_index) || ref.Binding().column_index.GetIndex() >= ids.size()) {
+		return -1;
+	}
+	const auto &id = ids[ref.Binding().column_index.GetIndex()];
+	return id.IsVirtualColumn() ? -1 : static_cast<int64_t>(id.GetPrimaryIndex());
+}
+
+//! A constant of `e` as `type`; false for anything else (a NULL, a value of no such cast).
+bool ConstantOf(const Expression &e, const LogicalType &type, Value &out) {
+	if (e.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const Value &v = e.Cast<BoundConstantExpression>().GetValue();
+	if (v.IsNull()) {
+		return false;
+	}
+	auto cast = v.DefaultTryCastAs(type);
+	if (!cast) {
+		return false;
+	}
+	out = *cast;
+	return true;
+}
+
+//! Spec 090 D11 step 1.5a: the unit and table filters of a query over mssql_backup_transaction_records, noted for its
+//! read (RecordFilters); every filter stays in `filters` for DuckDB to apply, so what is noted only narrows what is
+//! read, never what is returned.
+void RecordsComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data,
+						  vector<unique_ptr<Expression>> &filters) {
+	auto &data = bind_data->Cast<LogBindData>();
+	for (const auto &filter : filters) {
+		if (filter->GetExpressionType() == ExpressionType::COMPARE_EQUAL &&
+			BoundComparisonExpression::IsComparison(*filter)) {
+			const auto &cmp = filter->Cast<BoundFunctionExpression>();
+			const Expression &left = BoundComparisonExpression::Left(cmp);
+			const Expression &right = BoundComparisonExpression::Right(cmp);
+			for (int side = 0; side < 2; side++) {
+				const int64_t column = RecordColumnOf(get, side ? right : left);
+				const Expression &other = side ? left : right;
+				Value v;
+				if (column == RECORD_ALLOCATION_UNIT && ConstantOf(other, LogicalType::BIGINT, v)) {
+					data.filters.units.push_back({static_cast<uint64_t>(v.GetValue<int64_t>())});
+				} else if (column == RECORD_SCHEMA_NAME && ConstantOf(other, LogicalType::VARCHAR, v)) {
+					data.filters.schemas.push_back(v.GetValue<std::string>());
+				} else if (column == RECORD_TABLE_NAME && ConstantOf(other, LogicalType::VARCHAR, v)) {
+					data.filters.tables.push_back(v.GetValue<std::string>());
+				}
+			}
+		} else if (filter->GetExpressionType() == ExpressionType::COMPARE_IN &&
+				   filter->GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+			const auto &children = filter->Cast<BoundOperatorExpression>().GetChildren();
+			if (children.empty() || RecordColumnOf(get, *children[0]) != RECORD_ALLOCATION_UNIT) {
+				continue;
+			}
+			std::set<uint64_t> units;
+			bool constants = true;
+			for (size_t i = 1; i < children.size() && constants; i++) {
+				Value v;
+				constants = ConstantOf(*children[i], LogicalType::BIGINT, v);
+				if (constants) {
+					units.insert(static_cast<uint64_t>(v.GetValue<int64_t>()));
+				}
+			}
+			if (constants) {
+				data.filters.units.push_back(std::move(units));
+			}
+		}
+	}
+}
+
+//! The units `filters` keep: in every allocation_unit filter's values, and owned by a table every name filter names
+//! (a unit no table owns only when no name filter is given).
+std::vector<uint64_t> FilteredUnits(const RecordFilters &filters, const std::unordered_map<uint64_t, UnitOwner> &owners,
+									const LogMap &map) {
+	std::vector<uint64_t> out;
+	auto kept = [&](uint64_t unit) {
+		for (const auto &values : filters.units) {
+			if (!values.count(unit)) {
+				return false;
+			}
+		}
+		if (filters.schemas.empty() && filters.tables.empty()) {
+			return true;
+		}
+		auto o = owners.find(unit);
+		if (o == owners.end() || !o->second.table) {
+			return false;
+		}
+		for (const auto &s : filters.schemas) {
+			if (o->second.table->schema_name != s) {
+				return false;
+			}
+		}
+		for (const auto &t : filters.tables) {
+			if (o->second.table->name != t) {
+				return false;
+			}
+		}
+		return true;
+	};
+	for (const auto &u : map.units) {
+		if (kept(u.first)) {
+			out.push_back(u.first);
+		}
+	}
+	std::sort(out.begin(), out.end());
+	return out;
 }
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
@@ -470,7 +624,6 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			const auto asked = [&](column_t column) {
 				return std::find(state->column_ids.begin(), state->column_ids.end(), column) != state->column_ids.end();
 			};
-			state->wants_contents = asked(RECORD_CONTENTS);
 			if (asked(RECORD_TRANSACTION_STATUS)) {
 				state->tail = &StatementTail(context, state->catalog ? state->catalog->opened : state->opened);
 			}
@@ -481,6 +634,37 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			}
 			state->cursor_memory.reset(new ReservedBytes(BufferManager::GetBufferManager(context),
 														 std::string(RECORDS) + ": the log's reader"));
+			if (data.filters.Any()) {
+				// Spec 090 D11 step 1.5a: a unit or table filter reads those units' records alone, through the tail's
+				// log map (built once per opened backup by its first read, with the summary), the rest of the log
+				// passed over. Records of no unit (a BEGIN, a COMMIT) are none of them.
+				// The summary first, through StatementTail, so the entry hands what it reserved to the cache (review of
+				// step 1.5a: read by TailMap alone, the cached entry kept its reservation past the BufferManager's
+				// end). A tail the summary refuses is listed as without the filter: streamed, DuckDB's filter
+				// applied.
+				const auto &opened = state->catalog ? state->catalog->opened : state->opened;
+				const LogMap *map = nullptr;
+				try {
+					StatementTail(context, opened);
+					map = &opened.backup->TailMap(context);
+				} catch (FileChangedError &) {
+					throw;
+				} catch (FormatError &) {
+					map = nullptr;
+				}
+				if (map) {
+					const auto units = FilteredUnits(data.filters, state->owners, *map);
+					if (units.empty()) {
+						state->none = true;
+						return std::move(state);
+					}
+					state->cursor_memory->Hold(MapRecordCursor::MemoryBound(false));
+					state->units_cursor.reset(
+						new MapRecordCursor(family.Stream(), *map,
+											LogBlockHeaderBytes(state->headers->Set().software_major), units, false));
+					return std::move(state);
+				}
+			}
 			state->cursor_memory->Hold(LOG_CURSOR_BYTES);
 			state->reader.reset(new LogTailReader(family.Stream(), family.layout,
 												  LogBlockHeaderBytes(state->headers->Set().software_major)));
@@ -505,7 +689,16 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 					  }
 					  return a.first < b.first;
 				  });
-		state->effects = EffectsOf(*state->tail, state->Pages());
+		// Each transaction's tables only when `tables` is asked for: the whole tail read again (ShowingOf).
+		state->column_ids = input.column_ids;
+		if (std::find(state->column_ids.begin(), state->column_ids.end(), TRANSACTION_TABLES) !=
+			state->column_ids.end()) {
+			const auto &opened = state->catalog ? state->catalog->opened : state->opened;
+			ReservedBytes memory(BufferManager::GetBufferManager(context), std::string(function) + ": the effects");
+			state->effects =
+				EffectsOf(*state->tail, state->Pages(), opened.backup->TailRecordsOf(context),
+						  OpenedBackup::ShowingPageBudget(context), OpenedBackup::ShowingHold(context, memory));
+		}
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", function, e.what());
 	}
@@ -530,7 +723,6 @@ std::vector<Value> TransactionRow(const LogState &state, uint64_t id, const Fuzz
 			f.emplace_back("table_name", known ? Value(owner->second.table->name) : Value(LogicalType::VARCHAR));
 			f.emplace_back("index_id", known ? Value::INTEGER(owner->second.index_id) : Value(LogicalType::INTEGER));
 			f.emplace_back("allocation_unit", Value::BIGINT(static_cast<int64_t>(unit.first)));
-			f.emplace_back("pages", Value::INTEGER(static_cast<int32_t>(unit.second.pages)));
 			f.emplace_back("effect", effect ? Value(effect) : Value(LogicalType::VARCHAR));
 			tables.push_back(Value::STRUCT(std::move(f)));
 		}
@@ -554,8 +746,9 @@ void TransactionsExecute(ClientContext &, TableFunctionInput &input, DataChunk &
 	while (state.next < state.order.size() && count < STANDARD_VECTOR_SIZE) {
 		const auto &entry = state.order[state.next++];
 		const auto row = TransactionRow(state, entry.first, *entry.second);
-		for (idx_t c = 0; c < row.size(); c++) {
-			output.data[c].SetValue(count, row[c]);
+		for (idx_t c = 0; c < state.column_ids.size(); c++) {
+			const column_t id = state.column_ids[c];
+			output.data[c].SetValue(count, id < row.size() ? row[id] : Value());
 		}
 		count++;
 	}
@@ -660,14 +853,68 @@ Value Contents(LogState &state, const UnitOwner *owner, const LogRecord &r, cons
 	return Value::STRUCT(std::move(f)).DefaultCastAs(LogicalType::VARIANT());
 }
 
+//! Column `id` of record `r`'s row (`t` its transaction's summary when asked for, `o` its unit's owner).
+Value RecordValue(LogState &state, column_t id, const LogRecord &r, const FuzzySummary::Transaction *t,
+				  const UnitOwner *o) {
+	switch (id) {
+	case 0:
+		return LsnValue(r.lsn);
+	case 1:
+		return OptionalLsn(r.previous);
+	case 2:
+		return Value(OperationName(r.op));
+	case 3:
+		return Value(ContextName(r.context));
+	case 4:
+		return r.transaction ? Value(TransactionIdText(r.transaction)) : Value(LogicalType::VARCHAR);
+	case RECORD_TRANSACTION_STATUS:
+		return t ? Value(TransactionStateName(t->state)) : Value(LogicalType::VARCHAR);
+	case 6:
+		return r.has_page ? Value(std::to_string(r.file) + ":" + std::to_string(r.page)) : Value(LogicalType::VARCHAR);
+	case 7:
+		return r.has_slot ? Value::INTEGER(r.slot) : Value(LogicalType::INTEGER);
+	case RECORD_ALLOCATION_UNIT:
+		return r.has_allocation_unit ? Value::BIGINT(static_cast<int64_t>(r.allocation_unit))
+									 : Value(LogicalType::BIGINT);
+	case RECORD_SCHEMA_NAME:
+		return o ? Value(o->table->schema_name) : Value(LogicalType::VARCHAR);
+	case RECORD_TABLE_NAME:
+		return o ? Value(o->table->name) : Value(LogicalType::VARCHAR);
+	case 11:
+		return o ? Value::INTEGER(o->index_id) : Value(LogicalType::INTEGER);
+	case RECORD_CONTENTS:
+		try {
+			return Contents(state, o, r, RowLogElements(r, "the log record " + r.lsn.ToDecimal()));
+		} catch (FormatError &e) {
+			// Contents of another layout than row-log elements: the bytes after the fixed part, and why.
+			child_list_t<Value> f;
+			const size_t fixed = std::min<size_t>(r.fixed_length, r.length);
+			f.emplace_back("bytes", Value::BLOB(const_data_ptr_cast(r.bytes + fixed), r.length - fixed));
+			f.emplace_back("undecoded", Value(e.what()));
+			return Value::STRUCT(std::move(f)).DefaultCastAs(LogicalType::VARIANT());
+		}
+	case RECORD_RAW:
+		return Value::BLOB(const_data_ptr_cast(r.bytes), r.length);
+	default:
+		return Value();
+	}
+}
+
 void RecordsExecute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<LogState>();
 	BindFiles bound(state.Binding());
 	const FuzzySummary *tail = state.tail;	// null when transaction_status is not asked for
 	idx_t count = 0;
 	LogRecord r;
+	if (state.none) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	const auto next = [&state](LogRecord &record) {
+		return state.units_cursor ? state.units_cursor->Next(record) : state.cursor->Next(record);
+	};
 	try {
-		while (count < STANDARD_VECTOR_SIZE && state.cursor->Next(r)) {
+		while (count < STANDARD_VECTOR_SIZE && next(r)) {
 			if (!state.last.IsZero() && state.last <= r.lsn) {
 				continue;  // LastLSN is the next record after the backup's (HEADERONLY): not the backup's
 			}
@@ -678,41 +925,10 @@ void RecordsExecute(ClientContext &, TableFunctionInput &input, DataChunk &outpu
 			}
 			auto owner = r.has_allocation_unit ? state.owners.find(r.allocation_unit) : state.owners.end();
 			const UnitOwner *o = owner == state.owners.end() ? nullptr : &owner->second;
-			const std::string where = "the log record " + r.lsn.ToDecimal();
-			std::vector<Value> row;
-			row.push_back(LsnValue(r.lsn));
-			row.push_back(OptionalLsn(r.previous));
-			row.push_back(Value(OperationName(r.op)));
-			row.push_back(Value(ContextName(r.context)));
-			row.push_back(r.transaction ? Value(TransactionIdText(r.transaction)) : Value(LogicalType::VARCHAR));
-			row.push_back(t ? Value(TransactionStateName(t->state)) : Value(LogicalType::VARCHAR));
-			row.push_back(r.has_page ? Value(std::to_string(r.file) + ":" + std::to_string(r.page))
-									 : Value(LogicalType::VARCHAR));
-			row.push_back(r.has_slot ? Value::INTEGER(r.slot) : Value(LogicalType::INTEGER));
-			row.push_back(r.has_allocation_unit ? Value::BIGINT(static_cast<int64_t>(r.allocation_unit))
-												: Value(LogicalType::BIGINT));
-			row.push_back(o ? Value(o->table->schema_name) : Value(LogicalType::VARCHAR));
-			row.push_back(o ? Value(o->table->name) : Value(LogicalType::VARCHAR));
-			row.push_back(o ? Value::INTEGER(o->index_id) : Value(LogicalType::INTEGER));
-			Value contents(LogicalType::VARIANT());
-			try {
-				if (state.wants_contents) {
-					contents = Contents(state, o, r, RowLogElements(r, where));
-				}
-			} catch (FormatError &e) {
-				// Contents of another layout than row-log elements: the bytes after the fixed part, and why.
-				child_list_t<Value> f;
-				const size_t fixed = std::min<size_t>(r.fixed_length, r.length);
-				f.emplace_back("bytes", Value::BLOB(const_data_ptr_cast(r.bytes + fixed), r.length - fixed));
-				f.emplace_back("undecoded", Value(e.what()));
-				contents = Value::STRUCT(std::move(f)).DefaultCastAs(LogicalType::VARIANT());
-			}
-			row.push_back(contents);
+			// Each column the query asked for, and no other (projection pushdown: the decode, the summary and the
+			// record's bytes cost what the header's fields do not).
 			for (idx_t c = 0; c < state.column_ids.size(); c++) {
-				const column_t id = state.column_ids[c];
-				if (id < row.size()) {
-					output.data[c].SetValue(count, row[id]);
-				}
+				output.data[c].SetValue(count, RecordValue(state, state.column_ids[c], r, t, o));
 			}
 			count++;
 		}
@@ -730,6 +946,7 @@ void RegisterBackupTransactionsFunctions(ExtensionLoader &loader) {
 		TableFunctionSet set(TRANSACTIONS);
 		for (const auto &argument : arguments) {
 			TableFunction f(TRANSACTIONS, {argument}, TransactionsExecute, Bind<false>, Init);
+			f.projection_pushdown = true;  // `tables` reads the whole tail again (ShowingOf)
 			AddDiffParameter(f);
 			AddVersionParameters(f);
 			set.AddFunction(f);
@@ -753,7 +970,8 @@ void RegisterBackupTransactionsFunctions(ExtensionLoader &loader) {
 		TableFunctionSet set(RECORDS);
 		for (const auto &argument : arguments) {
 			TableFunction f(RECORDS, {argument}, RecordsExecute, Bind<true>, Init);
-			f.projection_pushdown = true;  // transaction_status and contents cost what the others do not
+			f.projection_pushdown = true;  // transaction_status, contents and record cost what the others do not
+			f.pushdown_complex_filter = RecordsComplexFilter;  // spec 090 D11 step 1.5a: a unit's / table's records
 			AddDiffParameter(f);
 			AddVersionParameters(f);
 			set.AddFunction(f);
@@ -763,11 +981,14 @@ void RegisterBackupTransactionsFunctions(ExtensionLoader &loader) {
 			{{},
 			 "Lists the records of the log a SQL Server backup carries, as fn_dump_dblog does, with no SQL Server: "
 			 "each record's LSN, operation, context, transaction (and its state at the backup's end), page, slot "
-			 "and allocation unit, the table it belongs to, and its contents as a VARIANT -- an inserted or "
+			 "and allocation unit, the table it belongs to, its contents as a VARIANT -- an inserted or "
 			 "deleted row's columns decoded as mssql_backup_scan reads them, a modified row's byte ranges, a "
-			 "transaction's name, else the record's elements as bytes.",
+			 "transaction's name, else the record's elements as bytes --, and the record itself as bytes. Only "
+			 "the columns selected are computed; a filter on allocation_unit, schema_name or table_name reads "
+			 "those units' records alone, through the log's map.",
 			 {"SELECT lsn, operation, table_name, contents FROM mssql_backup_transaction_records('/backups/sales.trn')",
-			  "SELECT contents.rows FROM mssql_backup_transaction_records('bk') WHERE operation = 'LOP_INSERT_ROWS'"},
+			  "SELECT contents.rows FROM mssql_backup_transaction_records('bk') WHERE operation = 'LOP_INSERT_ROWS'",
+			  "SELECT lsn, page, record FROM mssql_backup_transaction_records('bk') WHERE table_name = 'orders'"},
 			 {"backup"}});
 	}
 }

@@ -92,7 +92,8 @@ void VldReader::Parse(const uint8_t *data, size_t head_size, uint64_t segment_si
 		if (size < PAGE_HEADER || size > segment_size - at) {
 			refuse("page " + std::to_string(p) + " of " + std::to_string(size) + " bytes past its end or its header");
 		}
-		const uint8_t *header = pages_->Page(static_cast<uint32_t>(p), at, size);
+		// Its header only: a source reading pages where they lie reads no page whole to check it (spec 088 task 7).
+		const uint8_t *header = pages_->Page(static_cast<uint32_t>(p), at, PAGE_HEADER);
 		if (U32(header) != 9) {
 			refuse("page " + std::to_string(p) + " of sub-lob type " + std::to_string(U32(header)) + ", not 9");
 		}
@@ -103,7 +104,11 @@ void VldReader::Parse(const uint8_t *data, size_t head_size, uint64_t segment_si
 			refuse("page " + std::to_string(p) + " of " + std::to_string(count) + " values, past " +
 				   std::to_string(VLD_PAGE_MAX));
 		}
-		page_[p] = {at, size, values, count};
+		// A compressed page's body is its header's size, at most VLD_PAGE_MAX; an uncompressed one's its bytes, at most
+		// that too (one past it is refused when it is decoded: the pages before it read, D5).
+		const uint32_t body_bound =
+			(header[4] & 0x0F) == 0 ? std::min<uint32_t>(size - PAGE_HEADER, VLD_PAGE_MAX) : VLD_PAGE_MAX;
+		page_[p] = {at, size, values, count, body_bound};
 		values += page_[p].count;
 		at += size;
 	}
@@ -153,6 +158,28 @@ uint32_t VldReader::PageOf(uint64_t value) const {
 	return static_cast<uint32_t>((it - page_.begin()) - 1);
 }
 
+uint64_t VldReader::DecodedBytesBound() const {
+	// A slot keeps the largest body and the largest arrays it held, maybe of two pages.
+	uint64_t body = 0, count = 0;
+	for (const auto &p : page_) {
+		body = std::max<uint64_t>(body, p.body_bound);
+		count = std::max<uint64_t>(count, p.count);
+	}
+	return std::min<uint64_t>(page_.size(), CACHED_PAGES) * (body + 8 * count + (count + 7) / 8);
+}
+
+uint64_t VldReader::HeldBytesBound() const {
+	return runs_.capacity() * sizeof(Run) + page_.capacity() * sizeof(PageInfo) + DecodedBytesBound();
+}
+
+uint64_t VldReader::LargestStoredPage() const {
+	uint64_t largest = 0;
+	for (const auto &p : page_) {
+		largest = std::max<uint64_t>(largest, p.size);
+	}
+	return largest;
+}
+
 const VldReader::Decoded &VldReader::Load(uint32_t page) {
 	for (auto &c : cache_) {
 		if (c.page == page) {
@@ -189,6 +216,7 @@ const VldReader::Decoded &VldReader::Load(uint32_t page) {
 			refuse("shorter than its compressed header");
 		}
 		const uint32_t size = static_cast<uint32_t>(U16(stored + PAGE_HEADER)) + 1;
+		d.body.reserve(size);  // exactly: a slot keeps at most its largest page's
 		d.body.resize(size);
 		XpressHuffmanDecode(stored + PAGE_HEADER + 2, info.size - PAGE_HEADER - 2, d.body.data(), size);
 		compressed_pages++;
