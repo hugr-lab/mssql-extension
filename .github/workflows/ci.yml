@@ -1285,14 +1285,19 @@ jobs:
         run: |
           scripts/ci/strict_server.sh certificate "$SQLSERVER_ID" "$RUNNER_TEMP/strict-ca.pem" "$RUNNER_TEMP/strict-server.pem"
 
-      # The same seed as the other lanes, before Force Strict Encryption: sqlcmd -C gets in until then.
+      # The same seed as the 2022 lane -- both files (init-transaction-tests.sql was left out until the
+      # review of #729, under a comment that said "the same seed") --, before Force Strict Encryption:
+      # sqlcmd -C gets in until then. No -b, for the reason given at the 2022 lane's seed.
       - name: Seed test database
         env:
           SQLSERVER_ID: ${{ job.services.sqlserver.id }}
         run: |
           docker cp docker/init/init.sql "$SQLSERVER_ID:/tmp/init.sql"
+          docker cp docker/init/init-transaction-tests.sql "$SQLSERVER_ID:/tmp/init-transaction-tests.sql"
           docker exec "$SQLSERVER_ID" /opt/mssql-tools18/bin/sqlcmd \
             -S localhost -U sa -P TestPassword1 -C -i /tmp/init.sql
+          docker exec "$SQLSERVER_ID" /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -P TestPassword1 -C -i /tmp/init-transaction-tests.sql
           echo "Seed applied."
 
       - name: Turn Force Strict Encryption on
@@ -1311,7 +1316,11 @@ jobs:
           MSSQL_TEST_SQLSERVER_2025: "1"
           MSSQL_TEST_STRICT: "1"
           MSSQL_TEST_EXCLUDE_FILE: test/strict_lane_exclusions.txt
-          MSSQL_MIN_TEST_CASES: "336"
+          # 344 ran when this was set (343 before strict_lane_negotiated.test; 5 more skip by their
+          # require-env: MSSQL_COUNTERS, _KERBEROS_TEST, _NAMED_INSTANCE_HOST, _TEST_CLR, _WINSSPI_TEST).
+          # One below the count: a file that starts skipping fails the lane (review of #729: the floor
+          # was 8 under it).
+          MSSQL_MIN_TEST_CASES: "343"
         run: |
           export SSL_CERT_FILE="$RUNNER_TEMP/strict-ca.pem"
           # The server's own certificate, for ServerCertificate (attach_server_certificate_live.test).

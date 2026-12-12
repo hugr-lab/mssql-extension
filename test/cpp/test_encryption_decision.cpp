@@ -4,8 +4,9 @@
 // table, and the PRELOGIN packets' bytes. No socket, no SQL Server.
 //
 // The decision's first two blocks are the behaviour the two PRELOGIN functions had before they were merged
-// (DoPrelogin, DoPreloginWithFedAuth); the bytes are what the two builders produced before they were
-// (captured from the archive built at 3ef5238a), so the merge is shown to have changed nothing on the wire.
+// (DoPrelogin, DoPreloginWithFedAuth) -- the ACTIONS of both; the refusals' wording is the SQL path's, which
+// the Azure AD path took over (it worded its own until then). The bytes are what the two builders produced before they
+// were (captured from the archive built at 3ef5238a), so the merge is shown to have changed nothing on the wire.
 //
 // Part of STANDALONE_TEST_SOURCES (`make test-cpp`), which CI runs.
 
@@ -83,20 +84,26 @@ void TestDecision() {
 
 void TestAcknowledgedVersion() {
 	std::cout << "the TDS version a LOGINACK acknowledges" << std::endl;
-	Check(AcknowledgedVersionAccepted(EncryptMode::Strict, TDS_VERSION_8_0), "strict takes TDS 8.0");
-	Check(!AcknowledgedVersionAccepted(EncryptMode::Strict, TDS_VERSION_7_4),
-		  "strict refuses a LOGINACK of TDS 7.4: the server does not speak 8.0");
-	Check(!AcknowledgedVersionAccepted(EncryptMode::Strict, 0) &&
-			  !AcknowledgedVersionAccepted(EncryptMode::Strict, 0x08000001),
-		  "and any other version");
-	Check(AcknowledgedVersionAccepted(EncryptMode::Mandatory, TDS_VERSION_7_4) &&
-			  AcknowledgedVersionAccepted(EncryptMode::Off, TDS_VERSION_7_4) &&
-			  AcknowledgedVersionAccepted(EncryptMode::Mandatory, 0x73000003),
+	// What is EXPECTED; a version that is not is reported as a warning and the login stands (the connection's
+	// side of that is in test_login_routing_hops.cpp).
+	Check(AcknowledgedVersionExpected(EncryptMode::Strict, TDS_VERSION_8_0), "strict expects TDS 8.0");
+	Check(!AcknowledgedVersionExpected(EncryptMode::Strict, TDS_VERSION_7_4),
+		  "a LOGINACK of TDS 7.4 under strict is not the expected one");
+	Check(!AcknowledgedVersionExpected(EncryptMode::Strict, 0) &&
+			  !AcknowledgedVersionExpected(EncryptMode::Strict, 0x08000001),
+		  "nor any other version");
+	Check(AcknowledgedVersionExpected(EncryptMode::Mandatory, TDS_VERSION_7_4) &&
+			  AcknowledgedVersionExpected(EncryptMode::Off, TDS_VERSION_7_4) &&
+			  AcknowledgedVersionExpected(EncryptMode::Mandatory, 0x73000003),
 		  "TDS 7.x modes take what the server acknowledges, as before (an older server answers 7.3)");
-	Check(AcknowledgedVersionError(TDS_VERSION_7_4) ==
-			  "Encrypt=Strict: the server acknowledged TDS version 0x74000004, not TDS 8.0 (0x08000000)",
-		  "the refusal names the version it got (" + AcknowledgedVersionError(TDS_VERSION_7_4) + ")");
-	Check(AcknowledgedVersionError(0x0000000F).find("0x0000000F") != std::string::npos, "padded to eight digits");
+	Check(
+		AcknowledgedVersionWarning(TDS_VERSION_7_4)
+					.find("Encrypt=Strict: the server acknowledged TDS version 0x74000004, not TDS 8.0 (0x08000000)") ==
+				0 &&
+			AcknowledgedVersionWarning(TDS_VERSION_7_4).find("used as it is") != std::string::npos,
+		"the warning names the version it got and says the session stands (" +
+			AcknowledgedVersionWarning(TDS_VERSION_7_4) + ")");
+	Check(AcknowledgedVersionWarning(0x0000000F).find("0x0000000F") != std::string::npos, "padded to eight digits");
 }
 
 void TestKeyExchangePolicy() {
@@ -131,8 +138,9 @@ void TestKeyExchangePolicy() {
 	Check(std::string(PQ_KEY_EXCHANGE_GROUPS).find("X25519MLKEM768") == 0, "X25519MLKEM768 leads the list");
 	TlsOptions listed;
 	ApplyKeyExchangePolicy(" X25519 : SecP384r1MLKEM1024 ", listed);
-	Check(!listed.require_tls13 && listed.groups == "X25519:SecP384r1MLKEM1024" && listed.required_groups.empty(),
-		  "a group list is offered as given and is no policy: no minimum raised, nothing checked");
+	Check(!listed.require_tls13 && listed.groups == "X25519:SecP384r1MLKEM1024" &&
+			  listed.required_groups == listed.groups,
+		  "a group list is offered as given and the negotiated group must be one of it; no minimum raised");
 }
 
 void TestPreloginBytes() {

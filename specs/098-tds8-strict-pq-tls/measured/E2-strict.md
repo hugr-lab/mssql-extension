@@ -1,6 +1,7 @@
 # E2: a strict (TDS 8.0) login, 2026-12-03
 
-Instrument: `e2_probe.py` in this directory (Python 3.15.2, its `ssl` on OpenSSL 4.1.1): TLS first, then
+Instrument: `e2_probe.py` in this directory, run on the macOS arm64 host (Python 3.15.2, its `ssl` on
+OpenSSL 4.1.1), against the containers' published ports: TLS first, then
 PRELOGIN and LOGIN7 built byte by byte, so each answer is the server's to exactly those bytes. Control: ODBC
 Driver 18 (`sqlcmd` 18.7.0001.1, in the 2025 container). Servers: throwaway containers on Apple `container`
 1.2.2 (amd64 under Rosetta), each with a certificate for `localhost` signed by a CA made for the test

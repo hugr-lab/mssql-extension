@@ -181,9 +181,11 @@ private:
 	static constexpr int CREATE_BACKOFF_INITIAL_MS = 250;
 	static constexpr int CREATE_BACKOFF_MAX_MS = 4000;
 	std::string last_create_error_;
-	// Spec 098 D5: what the pool's most recent successful login negotiated, for mssql_pool_stats. A pool's
-	// connections share one configuration and one server, so one answer describes them; it is the LATEST
-	// login's because a server's TLS setup can change under a long-lived pool. Guarded by pool_mutex_.
+	// Spec 098 D5: what the pool's most recent successful login negotiated, for mssql_pool_stats. ONE SAMPLE,
+	// not a statement about every connection in the pool: one opened earlier keeps what it agreed on then (a
+	// server's TLS setup can change under a long-lived pool, and a name can lead to several backends), and
+	// among logins that complete together (Prewarm's) which one is recorded is not defined. Where every
+	// connection must meet a bar, the bar is TlsKeyExchange, checked in each handshake. Guarded by pool_mutex_.
 	bool has_login_tls_ = false;
 	TlsSessionInfo last_login_tls_;
 	// When last_create_error_ was recorded; exposed as an age by pool stats so
