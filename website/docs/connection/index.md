@@ -175,9 +175,9 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 |---|---|---|
 | `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `1`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`, `0`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. Any other value, an empty one, `on` and `off` included, is refused with the accepted words named; a typo no longer connects as `true`. |
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
-| `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): offered as given, for a network device that drops a large TLS hello; not a security policy. Refused with `Encrypt=false`. |
+| `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): only these are offered, and the connection is made only on one of them. It is for a network device that drops a large TLS hello; unlike `pq` it does not require TLS 1.3. Refused with `Encrypt=false`. |
 | `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
-| `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. |
+| `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. When set, it is also the name sent to the server in the TLS handshake (SNI), so a proxy that routes by server name sees the server's name and not `localhost` or an address; only a DNS host name is ever sent as a server name: an IP address, a wildcard pattern (`*.example.com`) or a name that is not plain ASCII given here is not sent, and the host you connect to is used instead when it is a name. When you connect to an IP address and give no usable name here, no server name is sent at all. |
 
 ```sql
 -- Production: encrypted and verified (both are the defaults)
@@ -239,7 +239,7 @@ What you see when it cannot work:
 
 | Message | Cause |
 |---|---|
-| `the server did not answer a TLS handshake … needs SQL Server 2022 or later` | An older server takes the TLS hello for a TDS packet and waits. The attempt costs the whole connection timeout. |
+| `the server did not answer a TLS handshake …` | An older server takes the TLS hello for a TDS packet and waits; or something on the network path dropped the handshake. The attempt costs the whole connection timeout. Before falling back to `Encrypt=true`, check which it is: the server's version, and whether a TLS-first connection reaches it at all. |
 | `the server closed the connection before a TLS handshake` | Either an older server, or a 2022+ server with no certificate configured for strict connections. |
 | `Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict` | You used `Encrypt=true` or `false` against a server with Force Strict Encryption on. |
 
@@ -266,7 +266,16 @@ The extension brings its own OpenSSL (3.5 or later) on every platform and offers
   2017 to 2025, whatever the server allows.
 - Under `Encrypt=Strict` SQL Server 2025 reaches TLS 1.3, and agrees on `X25519MLKEM768` once the TLS
   library under it has ML-KEM: on Linux OpenSSL 3.5 or later (no SQL Server image ships it today; 2025's
-  has 3.0), on Windows Schannel with the ML-KEM groups enabled (Windows Server 2025 with the 2026 updates).
+  has 3.0), on Windows the TLS hybrid key exchange Microsoft shipped in July 2026: Windows Server 2025
+  from KB5099536 (OS build 26100.33158), Windows 11 24H2 / 25H2 from KB5089573 and 26H1 from KB5095091
+  [[1]](#post-quantum-references). Windows names the groups `X25519_MLKEM768`, `SecP256r1_MLKEM768` and
+  `SecP384r1_MLKEM1024`; they are the groups OpenSSL calls `X25519MLKEM768`, `SecP256r1MLKEM768` and
+  `SecP384r1MLKEM1024`. An administrator enables them like any other TLS curve (Group Policy, MDM, the
+  TLS PowerShell cmdlets); the post does not say they are on by default. Not measured with this
+  extension: a SQL Server on Windows agreeing on one of them is still to be run.
+- "OpenSSL's defaults" can be changed by the machine: an `openssl.cnf` with a `Groups` line under
+  `system_default` (RHEL and Fedora's crypto-policies write one) changes which groups this extension
+  offers. `TlsKeyExchange` overrides it.
 - The Schannel settings on the **client** machine (`Enable-TlsEccCurve`) do nothing for this extension.
 - For a server that cannot do this (2017, 2019), the traffic can only be protected from outside TDS: a
   tunnel whose own key exchange is post-quantum, or an upgrade.
@@ -298,6 +307,33 @@ SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db');   -- TLSv1.3, 
   flow that sends none (Azure CLI, device code).
 - A build of the extension against an OpenSSL older than 3.5 (not the released binaries) has no ML-KEM
   and refuses `pq` with `were not accepted by this build's OpenSSL`.
+
+**Taking stock.** Microsoft's guidance on a cryptographic inventory [[2]](#post-quantum-references) asks
+what protocol versions and algorithms your connections actually use, collected from code, runtime,
+network and storage. For the connections this extension makes, `mssql_pool_stats()` is the runtime
+answer, per attached database:
+
+```sql
+SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats();
+```
+
+`TLSv1.2` there means no post-quantum key exchange is possible on that connection; a `tls_key_exchange`
+without `MLKEM` in it is a classical one. The row is the pool's last successful login, not every
+connection in it.
+
+##### Post-quantum references
+
+1. Microsoft Security Community Blog, [New Windows Features to Secure Today's Data in a Post-Quantum
+   World](https://techcommunity.microsoft.com/blog/microsoft-security-blog/new-windows-features-to-secure-today%E2%80%99s-data-in-a-post-quantum-world/4523370) (2 June 2026, updated 14 July 2026): TLS hybrid key exchange with ML-KEM groups in
+   Windows, the updates that carry it, and how it is configured.
+2. Microsoft Security Blog, [Building your cryptographic inventory: A customer strategy for cryptographic
+   posture management](https://www.microsoft.com/en-us/security/blog/2026/04/16/building-your-cryptographic-inventory-a-customer-strategy-for-cryptographic-posture-management/) (16 April 2026): what to inventory and from where, before migrating.
+3. Alfred Menezes (University of Waterloo), [A Gentle Introduction to Lattice-Based
+   Cryptography](https://cryptography101.ca/latticecrypto) (lecture notes, version 3.7, 7 December 2026): what ML-KEM is and why it is
+   believed hard to break. ML-KEM (Kyber) is the post-quantum half of `X25519MLKEM768`; the notes build up
+   to it from lattices, the SIS and LWE problems and their module forms, and also cover ML-DSA
+   (Dilithium), FN-DSA (Falcon) and FrodoKEM. Written for senior undergraduates; background reading,
+   nothing in it is needed to use the options above.
 
 #### Pinning the server's certificate
 

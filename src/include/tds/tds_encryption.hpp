@@ -79,21 +79,25 @@ inline EncryptionDecision DecideEncryption(EncryptMode mode, EncryptionOption an
 	return mode == EncryptMode::Mandatory ? DecideMandatory(answer) : DecideOff(answer);
 }
 
-// Whether the TDS version a LOGINACK acknowledges is acceptable. Under Encrypt=Strict it must be TDS 8.0.
-// SQL Server echoes the LOGIN7's version (measured, E2), so this catches only a server that does not speak
-// 8.0 at all; what makes a connection strict is the order of TLS and PRELOGIN, which the client controls.
-inline bool AcknowledgedVersionAccepted(EncryptMode mode, uint32_t acknowledged) {
+// Whether the TDS version a LOGINACK acknowledges is the one expected: under Encrypt=Strict, TDS 8.0.
+// It is REPORTED when it is not, and the login stands (spec 098, open question 9, the owner's answer). What
+// makes a connection strict is the order of TLS and PRELOGIN, which the client controls and the handshake
+// has already settled; the acknowledged version adds no security (SQL Server 2025 echoes the LOGIN7's,
+// measured in E2), and it is measured on 2025 alone: refusing would break strict for nothing on a server
+// that acknowledges 7.4 to a TDS 8.0 login (Azure's gateway, Managed Instance, 2022 on Windows: E4).
+inline bool AcknowledgedVersionExpected(EncryptMode mode, uint32_t acknowledged) {
 	return mode != EncryptMode::Strict || acknowledged == TDS_VERSION_8_0;
 }
 
-// The refusal's text, for a version AcknowledgedVersionAccepted turned down.
-inline std::string AcknowledgedVersionError(uint32_t acknowledged) {
+// The warning's text, for a version AcknowledgedVersionExpected did not expect.
+inline std::string AcknowledgedVersionWarning(uint32_t acknowledged) {
 	static const char *const digits = "0123456789ABCDEF";
 	std::string version = "0x";
 	for (int shift = 28; shift >= 0; shift -= 4) {
 		version += digits[(acknowledged >> shift) & 0xF];
 	}
-	return "Encrypt=Strict: the server acknowledged TDS version " + version + ", not TDS 8.0 (0x08000000)";
+	return "Encrypt=Strict: the server acknowledged TDS version " + version +
+		   ", not TDS 8.0 (0x08000000). The session was established TLS-first and is used as it is";
 }
 
 //===----------------------------------------------------------------------===//
@@ -178,7 +182,13 @@ inline void ApplyKeyExchangePolicy(const std::string &raw, TlsOptions &tls) {
 		tls.required_groups = PQ_KEY_EXCHANGE_GROUPS;
 		return;
 	}
+	// A group list: offered, and the negotiated group must be one of it. Without the check a list that the
+	// server shares nothing of did not fail under TLS 1.2: with no usable EC group offered the handshake
+	// fell to DHE or RSA key transport (no forward secrecy with the latter), weaker than the default it was
+	// meant to narrow (review of #732: `Encrypt=true;TlsKeyExchange=X25519MLKEM768`). It raises no minimum
+	// version: that is `pq`'s.
 	tls.groups = KeyExchangeWithoutBlanks(raw);
+	tls.required_groups = tls.groups;
 }
 
 // What one PRELOGIN exchange asks for.
