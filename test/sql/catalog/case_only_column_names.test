@@ -23,6 +23,8 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_ADO
+
 statement ok
 ATTACH '{MSSQL_TEST_DSN}' AS cs_master (TYPE mssql);
 
@@ -33,7 +35,7 @@ statement ok
 SELECT mssql_exec('cs_master', 'CREATE DATABASE CaseOnlyCols COLLATE Latin1_General_100_CS_AS');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CaseOnlyCols;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS cs (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=CaseOnlyCols;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS cs (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('cs', 'CREATE TABLE dbo.t (Id int NOT NULL PRIMARY KEY, ID int NULL, id varchar(10) NULL, ID_1 int NULL)');

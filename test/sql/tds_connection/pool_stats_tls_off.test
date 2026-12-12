@@ -1,0 +1,27 @@
+# name: test/sql/tds_connection/pool_stats_tls_off.test
+# description: spec 098 D5 -- under Encrypt=false there is no TLS session, and mssql_pool_stats says NULL, not an empty string
+# group: [tds_connection]
+
+# Pins Encrypt=false by design, so it is on test/strict_lane_exclusions.txt: a server with Force Strict
+# Encryption on takes no such connection.
+
+require mssql
+
+require-env MSSQL_TEST_HOST
+
+require-env MSSQL_TEST_PORT
+
+require-env MSSQL_TEST_USER
+
+require-env MSSQL_TEST_PASS
+
+statement ok
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=master;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};Encrypt=false' AS pst_plain (TYPE mssql);
+
+query IIII
+SELECT connections_created >= 1, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats('pst_plain');
+----
+true	NULL	NULL	NULL
+
+statement ok
+DETACH pst_plain;

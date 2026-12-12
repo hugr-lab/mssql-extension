@@ -26,16 +26,25 @@ using TlsRecvCallback = std::function<int(uint8_t *buf, size_t len, int timeout_
 // TLS error codes for distinct error handling
 enum class TlsErrorCode {
 	NONE = 0,
-	INIT_FAILED,		// mbedTLS initialization error
-	HANDSHAKE_FAILED,	// TLS handshake error
-	HANDSHAKE_TIMEOUT,	// TLS handshake timed out
-	SEND_FAILED,		// TLS write error
-	RECV_FAILED,		// TLS read error
-	NOT_INITIALIZED,	// TLS context not initialized
-	PEER_CLOSED,		// Peer closed connection gracefully
-	SERVER_NO_ENCRYPT,	// Server does not support encryption
-	TLS_NOT_AVAILABLE,	// TLS support not compiled in (loadable extension)
-	CERT_VERIFY_FAILED	// Server certificate rejected: chain or host name (spec 074)
+	INIT_FAILED,		 // mbedTLS initialization error
+	HANDSHAKE_FAILED,	 // TLS handshake error
+	HANDSHAKE_TIMEOUT,	 // TLS handshake timed out
+	SEND_FAILED,		 // TLS write error
+	RECV_FAILED,		 // TLS read error
+	NOT_INITIALIZED,	 // TLS context not initialized
+	PEER_CLOSED,		 // Peer closed connection gracefully
+	SERVER_NO_ENCRYPT,	 // Server does not support encryption
+	TLS_NOT_AVAILABLE,	 // TLS support not compiled in (loadable extension)
+	CERT_VERIFY_FAILED,	 // Server certificate rejected: chain or host name (spec 074)
+	// Spec 098: a handshake that failed before the server sent one byte of it, told apart because under
+	// Encrypt=Strict each has a known cause (TdsSocket::EnableTls words them).
+	NO_ANSWER,			   // the deadline passed with nothing read
+	CLOSED_BEFORE_ANSWER,  // the peer closed with nothing read
+	ALPN_MISMATCH,		   // the server selected an ALPN protocol that was not offered
+	// Spec 098 D6: the handshake completed on a key exchange TlsOptions::required_groups does not allow.
+	KEY_EXCHANGE_REFUSED,
+	// Spec 098 D3: the server's certificate is not the one ServerCertificate names.
+	CERT_PIN_MISMATCH
 };
 
 // Convert TLS error code to string
@@ -113,6 +122,9 @@ public:
 
 	// Get the negotiated key exchange group (for logging; spec 098)
 	std::string GetKeyExchangeGroup() const;
+
+	// The ALPN protocol the server selected, "" when it selected none (spec 098)
+	std::string GetAlpnSelected() const;
 
 private:
 	// PIMPL - hides mbedTLS types from header

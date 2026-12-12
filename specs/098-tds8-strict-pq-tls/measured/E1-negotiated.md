@@ -81,3 +81,22 @@ of TLS 1.3 and its assertion on the negotiated group.
 `ubuntu:24.04`, `libssl-dev` 3.0.13: `ssl.h` does not declare `SSL_get0_group_name`.
 `SSL_group_to_name(ssl, NID_X25519)` there gives `x25519`, `NID_X9_62_prime256v1` gives `secp256r1`; the
 group's TLS number (29) gives NULL, so the fallback passes what `SSL_get_negotiated_group` returns, a NID.
+
+## 6. The extension's own post-quantum login (PR 3), 2026-12-04
+
+SQL Server 2025 with OpenSSL 3.5.4 (`E3-openssl35.Dockerfile`, built with Apple `container`), a CA-signed
+certificate for `localhost`, the CA in `SSL_CERT_FILE`. From `mssql_pool_stats` and `sys.dm_exec_connections`:
+
+| Options | tls_version | tls_cipher | tls_key_exchange | protocol_version |
+|---|---|---|---|---|
+| `Encrypt=Strict` | TLSv1.3 | TLS_AES_256_GCM_SHA384 | X25519MLKEM768 | 0x08000000 |
+| `Encrypt=Strict;TlsKeyExchange=pq` | TLSv1.3 | TLS_AES_256_GCM_SHA384 | X25519MLKEM768 | 0x08000000 |
+| `Encrypt=Strict;TlsKeyExchange=x25519` | TLSv1.3 | TLS_AES_256_GCM_SHA384 | x25519 | 0x08000000 |
+| `Encrypt=true` | TLSv1.2 | ECDHE-RSA-AES128-GCM-SHA256 | x25519 | 0x74000004 |
+
+Under `TlsKeyExchange=pq`: a 200,000-row CTAS through the bulk load, UPDATE, DELETE and scans; two pooled
+sessions, both on X25519MLKEM768.
+
+The same options against the stock 2025 image (OpenSSL 3.0.13): `Encrypt=Strict` gives TLSv1.3 on x25519,
+and `TlsKeyExchange=pq` is refused before any credential is sent -- the server closes the connection, with no
+TLS alert.

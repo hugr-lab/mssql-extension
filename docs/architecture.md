@@ -524,7 +524,7 @@ Protocol details, the hop budget and the normalization rules are in
 - `request_fedauth` — Include FEDAUTHREQUIRED option
 - `sni_hostname` — SNI hostname for Azure routing
 
-**TlsOptions** (spec 074, `TdsConnection::SetTlsOptions`):
+**TlsOptions** (spec 074; carried in `ConnectionSecurity`, `TdsConnection::SetSecurity`, spec 098):
 - `verify_certificate` — chain against the platform trust store and name against `expected_host`; `false` = `TrustServerCertificate=true`
 - `expected_host` — `HostNameInCertificate`; empty = the host dialled (the routed host after a hop)
 
@@ -540,7 +540,7 @@ Protocol details, the hop budget and the normalization rules are in
 ```cpp
 if (info.auth_method == AuthMethod::KRB5) {
     auto authn = std::make_shared<Krb5Authenticator>(BuildKrb5Config(info));
-    return std::make_shared<IntegratedAuthStrategy>(authn, info.database, "IntegratedAuth(krb5)", info.use_encrypt);
+    return std::make_shared<IntegratedAuthStrategy>(authn, info.database, "IntegratedAuth(krb5)", info.UsesTls());
 }
 if (info.auth_method == AuthMethod::WINSSPI) {
     // Phase 4 - throw "not yet implemented"
@@ -551,7 +551,7 @@ if (!info.access_token.empty()) {
 if (info.use_azure_auth) {
     return CreateFedAuth(context, info.azure_secret_name, info.database, info.host);
 }
-return CreateSqlAuth(info.user, info.password, info.database, info.use_encrypt);
+return CreateSqlAuth(info.user, info.password, info.database, info.UsesTls());
 ```
 
 ### Spec 042 design decisions (don't re-litigate)

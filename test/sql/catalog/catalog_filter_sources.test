@@ -21,6 +21,8 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_SECRET
+
 # =============================================================================
 # Setup: Create test tables in dbo and a separate schema
 # =============================================================================
@@ -214,7 +216,7 @@ statement ok
 CREATE SECRET cfs_secret_tf (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
     database 'TestDB',
     user '{MSSQL_TEST_USER}',
@@ -249,7 +251,7 @@ statement ok
 CREATE SECRET cfs_secret_sf (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
     database 'TestDB',
     user '{MSSQL_TEST_USER}',
@@ -284,7 +286,7 @@ statement ok
 CREATE SECRET cfs_secret_both (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
     database 'TestDB',
     user '{MSSQL_TEST_USER}',
@@ -343,7 +345,7 @@ statement ok
 CREATE SECRET cfs_secret_override (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
     database 'TestDB',
     user '{MSSQL_TEST_USER}',
@@ -466,7 +468,7 @@ statement ok
 CREATE SECRET cfs_secret_alt (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
     database 'TestDB',
     user '{MSSQL_TEST_USER}',

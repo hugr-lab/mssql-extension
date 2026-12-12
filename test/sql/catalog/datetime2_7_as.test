@@ -31,6 +31,8 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_SECRET
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS dt27n (TYPE mssql);
 
@@ -499,7 +501,7 @@ statement ok
 ATTACH '{MSSQL_TESTDB_URI}&datetime27as=timestamp' AS dt27uri (TYPE mssql);
 
 statement ok
-CREATE SECRET dt27_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', trust_server_certificate true, datetime2_7_as 'timestamp');
+CREATE SECRET dt27_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', {MSSQL_TEST_TLS_SECRET}, datetime2_7_as 'timestamp');
 
 statement ok
 ATTACH '' AS dt27sec (TYPE mssql, SECRET dt27_secret);
@@ -526,7 +528,7 @@ ATTACH '{MSSQL_TESTDB_DSN};Datetime2_7_As=micros' AS dt27bad (TYPE mssql);
 datetime2_7_as of the connection's secret, connection string or URI must be 'timestamp_ns'
 
 statement ok
-CREATE SECRET dt27_bad_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', trust_server_certificate true, datetime2_7_as 'nanos');
+CREATE SECRET dt27_bad_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', {MSSQL_TEST_TLS_SECRET}, datetime2_7_as 'nanos');
 
 statement error
 ATTACH '' AS dt27bad (TYPE mssql, SECRET dt27_bad_secret);

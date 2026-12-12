@@ -1,0 +1,54 @@
+# Spec 098 R1-c: the stack with Encrypt=Strict (TDS 8.0) available. An overlay:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.strict.yml up -d --build --wait
+#   docker compose -f docker-compose.yml -f docker-compose.strict.yml exec -T test-client /run-tests.sh
+#
+# What it changes:
+#   certs       (new) makes a CA and certificates for sql.example.com and gateway.example.com.
+#   sql         SQL Server 2025 (2022 on Linux took no strict connection: spec 098, E2), with the
+#               certificate configured (network.tlscert / network.tlskey). Force Strict Encryption is
+#               NOT on, so the stack's TDS 7.4 steps still run against the same server.
+#   gateway     answers a client that opens with TLS inside TLS (ALPN tds/8.0), and any other as before.
+#   test-client trusts the CA (SSL_CERT_FILE) and runs the strict steps of run-tests.sh.
+services:
+  certs:
+    build: ./certs
+    container_name: mssql-kerb-certs
+    networks:
+      - kerb_net
+    volumes:
+      - certs:/certs
+
+  sql:
+    build:
+      context: ./sql
+      args:
+        MSSQL_IMAGE: mcr.microsoft.com/mssql/server:2025-latest
+    environment:
+      MSSQL_STRICT_CERT: /certs/sql.pem
+      MSSQL_STRICT_KEY: /certs/sql.key
+    volumes:
+      - certs:/certs:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+
+  gateway:
+    environment:
+      STRICT_CERT: /certs/gateway.pem
+      STRICT_KEY: /certs/gateway.key
+    volumes:
+      - certs:/certs:ro
+    depends_on:
+      certs:
+        condition: service_completed_successfully
+
+  test-client:
+    environment:
+      SSL_CERT_FILE: /certs/ca.pem
+      MSSQL_KERBEROS_STRICT: "1"
+    volumes:
+      - certs:/certs:ro
+
+volumes:
+  certs:

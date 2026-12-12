@@ -92,7 +92,8 @@ struct PreloginOptionHeader {
 	uint16_t length;
 };
 
-TdsPacket TdsProtocol::BuildPrelogin(bool use_encrypt) {
+// The layout the SQL and integrated logins send: VERSION and ENCRYPTION alone.
+static TdsPacket BuildMinimalPrelogin(EncryptionOption encryption) {
 	TdsPacket packet(PacketType::PRELOGIN);
 
 	// Build option headers first
@@ -126,16 +127,18 @@ TdsPacket TdsProtocol::BuildPrelogin(bool use_encrypt) {
 	packet.AppendUInt16BE(0);  // Build number
 	packet.AppendUInt16BE(0);  // Sub-build number
 
-	// ENCRYPTION data: request encryption based on use_encrypt parameter
+	// ENCRYPTION data
 	// ENCRYPT_ON: Client requests encryption, expects server to agree
 	// ENCRYPT_NOT_SUP: Client does not support encryption (plaintext only)
-	if (use_encrypt) {
-		packet.AppendByte(static_cast<uint8_t>(EncryptionOption::ENCRYPT_ON));
-	} else {
-		packet.AppendByte(static_cast<uint8_t>(EncryptionOption::ENCRYPT_NOT_SUP));
-	}
+	packet.AppendByte(static_cast<uint8_t>(encryption));
 
 	return packet;
+}
+
+static TdsPacket BuildFedAuthPrelogin(EncryptionOption encryption, bool fedauth_required);
+
+TdsPacket TdsProtocol::BuildPrelogin(EncryptionOption encryption, const PreloginRequest &request) {
+	return request.fedauth_required ? BuildFedAuthPrelogin(encryption, true) : BuildMinimalPrelogin(encryption);
 }
 
 PreloginResponse TdsProtocol::ParsePreloginResponse(const std::vector<uint8_t> &data) {
@@ -315,7 +318,7 @@ TdsPacket TdsProtocol::BuildLogin7(const std::string &host, const std::string &u
 	packet.AppendUInt32LE(total_length);
 
 	// Offset 4: TDSVersion (4 bytes, LE)
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 
 	// Offset 8: PacketSize (4 bytes, LE)
 	packet.AppendUInt32LE(packet_size);
@@ -570,7 +573,7 @@ TdsPacket TdsProtocol::BuildLogin7WithSSPI(const std::string &client_hostname, c
 	// Length (4 bytes)
 	packet.AppendUInt32LE(total_length);
 	// TDSVersion
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 	// PacketSize
 	packet.AppendUInt32LE(packet_size);
 	// ClientProgVer
@@ -1620,7 +1623,8 @@ std::string TdsProtocol::ExtractErrorMessage(const std::vector<uint8_t> &data) {
 // FEDAUTH Protocol Methods (T016, T017)
 //===----------------------------------------------------------------------===//
 
-TdsPacket TdsProtocol::BuildPreloginWithFedAuth(bool use_encrypt, bool fedauth_required) {
+// The layout the Azure AD login sends (go-mssqldb's options).
+static TdsPacket BuildFedAuthPrelogin(EncryptionOption encryption, bool fedauth_required) {
 	TdsPacket packet(PacketType::PRELOGIN);
 
 	// Build option headers matching go-mssqldb structure exactly:
@@ -1700,13 +1704,8 @@ TdsPacket TdsProtocol::BuildPreloginWithFedAuth(bool use_encrypt, bool fedauth_r
 	packet.AppendByte(0x00);  // sub-build low
 	packet.AppendByte(0x00);  // sub-build high
 
-	// ENCRYPTION data: request encryption
-	// For Azure AD, we must use encryption
-	if (use_encrypt) {
-		packet.AppendByte(static_cast<uint8_t>(EncryptionOption::ENCRYPT_ON));
-	} else {
-		packet.AppendByte(static_cast<uint8_t>(EncryptionOption::ENCRYPT_NOT_SUP));
-	}
+	// ENCRYPTION data
+	packet.AppendByte(static_cast<uint8_t>(encryption));
 
 	// INSTOPT data: null-terminated empty instance name
 	packet.AppendByte(0x00);  // null terminator
@@ -1852,7 +1851,7 @@ TdsPacket TdsProtocol::BuildLogin7WithFedAuth(const std::string &client_hostname
 	packet.AppendUInt32LE(total_length);
 
 	// Offset 4: TDSVersion (4 bytes, LE)
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 
 	// Offset 8: PacketSize (4 bytes, LE)
 	packet.AppendUInt32LE(packet_size);
@@ -2056,7 +2055,7 @@ TdsPacket TdsProtocol::BuildLogin7WithADAL(const std::string &client_hostname, c
 	packet.AppendUInt32LE(total_length);
 
 	// Offset 4: TDSVersion (4 bytes, LE)
-	packet.AppendUInt32LE(TDS_VERSION_7_4);
+	packet.AppendUInt32LE(request_utf8_support.tds_version);
 
 	// Offset 8: PacketSize (4 bytes, LE)
 	packet.AppendUInt32LE(packet_size);

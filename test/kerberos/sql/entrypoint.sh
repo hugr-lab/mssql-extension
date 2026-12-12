@@ -46,5 +46,23 @@ run_init() {
 }
 
 # Background the init poller and exec sqlservr in the foreground.
+# Spec 098 R1-c: a certificate for strict connections, when the stack gives one (docker-compose.strict.yml).
+# SQL Server wants the key its own, mode 400: it is copied out of the shared volume. Without a configured
+# certificate the server closes every TLS-first connection (errorlog 17821).
+configure_strict_certificate() {
+    if [[ -z "${MSSQL_STRICT_CERT:-}" ]] || [[ -z "${MSSQL_STRICT_KEY:-}" ]]; then
+        return 0
+    fi
+    local conf=/var/opt/mssql/mssql.conf
+    install -m 444 "${MSSQL_STRICT_CERT}" /var/opt/mssql/strict.pem
+    install -m 400 "${MSSQL_STRICT_KEY}" /var/opt/mssql/strict.key
+    if ! grep -q '^tlscert' "${conf}"; then
+        # mssql.conf holds the one section, [network] (the Dockerfile writes it): these lines join it.
+        printf 'tlscert = /var/opt/mssql/strict.pem\ntlskey = /var/opt/mssql/strict.key\n' >> "${conf}"
+    fi
+    echo "[sql-entrypoint] certificate for strict connections configured from ${MSSQL_STRICT_CERT}"
+}
+
+configure_strict_certificate
 run_init &
 exec /opt/mssql/bin/sqlservr

@@ -1213,6 +1213,133 @@ jobs:
           scripts/ci/integration_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension ./unittest/unittest
 
   # ============================================================================
+  # Integration Test, Encrypt=Strict (TDS 8.0) -- spec 098, the strict lane
+  # The SQL suite again, every connection strict, against a SQL Server 2025
+  # with Force Strict Encryption on: that server closes a TDS 7.x client at
+  # its PRELOGIN, so a file that passes here HAS connected strict -- the proof
+  # is the server's, per file, with no check added to any test.
+  # scripts/ci/strict_server.sh gives the server a CA-signed certificate (it
+  # refuses strict on the one it generates, errorlog 17821) and turns the
+  # setting on; the seed goes in between, while sqlcmd -C still gets in.
+  # test/strict_lane_exclusions.txt names the files this lane does not run,
+  # each with its reason; an unlisted file that still connects the old way
+  # fails here, so the list cannot be silently short.
+  # SQL Server 2025 because 2022 has no network.forcestrict and took no
+  # strict connection on Linux (specs/098-.../measured/E2-strict.md).
+  # ============================================================================
+  integration-test-strict:
+    name: Integration Test, Encrypt=Strict (linux_amd64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    needs: build
+    if: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.run_build && inputs.run_integration_tests)
+          || github.event_name == 'schedule'
+          || github.event_name == 'push'
+          || github.event_name == 'pull_request' }}
+
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2025-latest@sha256:245f6b1c8903edae52cb20fa31419cefcde1a49938bb8c3447099011fc871ca3
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: TestPassword1
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P TestPassword1 -C -Q 'SELECT 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 30s
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download extension artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mssql-extension-linux_amd64
+          path: extension
+
+      - name: Download DuckDB CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: duckdb-cli-linux_amd64
+          path: cli
+
+      - name: Download unittest artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: unittest-linux_amd64
+          path: unittest
+
+      - name: Download libduckdb artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: libduckdb-linux_amd64
+          path: lib
+
+      - name: Setup executables
+        run: |
+          chmod +x cli/duckdb
+          chmod +x unittest/unittest
+          chmod +x scripts/ci/integration_test.sh scripts/ci/strict_server.sh
+
+      - name: Wait for SQL Server
+        run: |
+          timeout 180 bash -c 'until echo > /dev/tcp/localhost/1433 2>/dev/null; do sleep 5; done'
+
+      - name: Configure the server's certificate
+        env:
+          SQLSERVER_ID: ${{ job.services.sqlserver.id }}
+        run: |
+          scripts/ci/strict_server.sh certificate "$SQLSERVER_ID" "$RUNNER_TEMP/strict-ca.pem" "$RUNNER_TEMP/strict-server.pem"
+
+      # The same seed as the 2022 lane -- both files (init-transaction-tests.sql was left out until the
+      # review of #729, under a comment that said "the same seed") --, before Force Strict Encryption:
+      # sqlcmd -C gets in until then. No -b, for the reason given at the 2022 lane's seed.
+      - name: Seed test database
+        env:
+          SQLSERVER_ID: ${{ job.services.sqlserver.id }}
+        run: |
+          docker cp docker/init/init.sql "$SQLSERVER_ID:/tmp/init.sql"
+          docker cp docker/init/init-transaction-tests.sql "$SQLSERVER_ID:/tmp/init-transaction-tests.sql"
+          docker exec "$SQLSERVER_ID" /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -P TestPassword1 -C -i /tmp/init.sql
+          docker exec "$SQLSERVER_ID" /opt/mssql-tools18/bin/sqlcmd \
+            -S localhost -U sa -P TestPassword1 -C -i /tmp/init-transaction-tests.sql
+          echo "Seed applied."
+
+      - name: Turn Force Strict Encryption on
+        env:
+          SQLSERVER_ID: ${{ job.services.sqlserver.id }}
+        run: |
+          scripts/ci/strict_server.sh force "$SQLSERVER_ID"
+
+      - name: Run the suite under Encrypt=Strict
+        env:
+          MSSQL_TEST_HOST: localhost
+          MSSQL_TEST_PORT: 1433
+          MSSQL_TEST_USER: sa
+          MSSQL_TEST_PASS: TestPassword1
+          MSSQL_TEST_DB: master
+          MSSQL_TEST_SQLSERVER_2025: "1"
+          MSSQL_TEST_STRICT: "1"
+          MSSQL_TEST_EXCLUDE_FILE: test/strict_lane_exclusions.txt
+          # 344 ran when this was set (343 before strict_lane_negotiated.test; 5 more skip by their
+          # require-env: MSSQL_COUNTERS, _KERBEROS_TEST, _NAMED_INSTANCE_HOST, _TEST_CLR, _WINSSPI_TEST).
+          # One below the count: a file that starts skipping fails the lane (review of #729: the floor
+          # was 8 under it).
+          MSSQL_MIN_TEST_CASES: "343"
+        run: |
+          export SSL_CERT_FILE="$RUNNER_TEMP/strict-ca.pem"
+          # The server's own certificate, for ServerCertificate (attach_server_certificate_live.test).
+          export MSSQL_TEST_SERVER_CERT="$RUNNER_TEMP/strict-server.pem"
+          export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          scripts/ci/integration_test.sh ./cli/duckdb ./extension/mssql.duckdb_extension ./unittest/unittest
+
+  # ============================================================================
   # Windows Build Job - MSVC (Visual Studio 2022)
   # Matches community-extensions CI configuration
   # (Manual trigger only via workflow_dispatch)

@@ -292,7 +292,7 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 		kc.raw_password = conn_info.password;
 		auto authn = std::make_shared<Krb5Authenticator>(std::move(kc));
 		return std::make_shared<IntegratedAuthStrategy>(std::move(authn), conn_info.database, "IntegratedAuth(krb5)",
-														conn_info.use_encrypt, app_name);
+														conn_info.UsesTls(), app_name);
 #else
 		throw std::runtime_error(
 			"MSSQL Error: This build of the mssql extension was compiled without Kerberos support. "
@@ -305,7 +305,7 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 		wc.spn = DeriveSpn(conn_info);
 		auto authn = std::make_shared<WinSspiAuthenticator>(std::move(wc));
 		return std::make_shared<IntegratedAuthStrategy>(std::move(authn), conn_info.database, "IntegratedAuth(winsspi)",
-														conn_info.use_encrypt, app_name);
+														conn_info.UsesTls(), app_name);
 #else
 		throw std::runtime_error(
 			"MSSQL Error: Windows SSPI authentication requires a Windows build of the extension. "
@@ -327,7 +327,7 @@ AuthStrategyPtr AuthStrategyFactory::Create(const MSSQLConnectionInfo &conn_info
 							 conn_info.azure_tenant_id, app_name);
 	} else {
 		// SQL Server authentication
-		return CreateSqlAuth(conn_info.user, conn_info.password, conn_info.database, conn_info.use_encrypt, app_name);
+		return CreateSqlAuth(conn_info.user, conn_info.password, conn_info.database, conn_info.UsesTls(), app_name);
 	}
 }
 

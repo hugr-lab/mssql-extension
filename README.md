@@ -63,7 +63,7 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 - Row-count estimates reported to the DuckDB optimizer, so join order around an MSSQL scan is planned rather than guessed
 - Row identity (`rowid`) for tables with a primary key or a usable unique index, which is what `UPDATE`/`DELETE` target rows by
 - Connection pooling with configurable limits and automatic session reset
-- TLS with the server certificate verified by default; `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` mean what they mean in the Microsoft drivers
+- TLS with the server certificate verified by default; `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` follow the Microsoft drivers, with three differences that all fail closed: `Encrypt=Optional` is refused, an unknown `Encrypt` word is refused, and `TrustServerCertificate=true` beside `Encrypt=Strict` is refused where the drivers ignore it
 - Full DML support: INSERT (with RETURNING), UPDATE, DELETE — every statement atomic; an INSERT above 1000 rows loads through the BCP protocol
 - CREATE TABLE AS SELECT (CTAS) with streaming and type mapping
 - High-performance COPY TO via TDS BulkLoadBCP protocol

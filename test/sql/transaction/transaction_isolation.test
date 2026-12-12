@@ -27,6 +27,8 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_ADO
+
 # =============================================================================
 # TestDB has ALLOW_SNAPSHOT_ISOLATION OFF (the server default)
 # =============================================================================
@@ -119,13 +121,13 @@ statement ok
 SELECT mssql_exec('ti_master', 'ALTER DATABASE i331t SET ALLOW_SNAPSHOT_ISOLATION ON');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes' AS ti_setup (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO}' AS ti_setup (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('ti_setup', 'CREATE TABLE dbo.k (id INT PRIMARY KEY, v INT); INSERT INTO dbo.k VALUES (1, 10), (2, 20)');
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};TrustServerCertificate=yes;Application Name=ti_snap' AS ti_snap (TYPE mssql, transaction_isolation 'auto');
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=i331t;User Id={MSSQL_TEST_USER};Password={MSSQL_TEST_PASS};{MSSQL_TEST_TLS_ADO};Application Name=ti_snap' AS ti_snap (TYPE mssql, transaction_isolation 'auto');
 
 # --- two reads of one transaction agree, whatever another session commits
 # between them (con2 is autocommit: its INSERT commits at once).
