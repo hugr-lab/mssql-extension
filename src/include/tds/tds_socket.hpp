@@ -96,6 +96,11 @@ public:
 	const std::string &GetLastError() const {
 		return last_error_;
 	}
+	//! True when EnableTls failed IN the handshake and GetLastError() is its full wording ("TLS handshake
+	//! failed ..."), so a caller adds no prefix of its own. False for EnableTls's other failures.
+	bool LastErrorIsHandshakeFailure() const {
+		return handshake_failure_worded_;
+	}
 
 	// Clear receive buffer (useful before starting a new query)
 	void ClearReceiveBuffer() {
@@ -115,13 +120,14 @@ public:
 
 private:
 	// TDS 7.x: the TLS handshake inside PRELOGIN packets (EnableTls, TlsFraming::PreloginWrapped).
-	bool HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms);
+	bool HandshakeInPreloginPackets(uint8_t &packet_id, int timeout_ms, const TlsOptions &tls_options);
 
-	int fd_;				  // Socket file descriptor (-1 if closed)
-	std::string host_;		  // Remote hostname
-	uint16_t port_;			  // Remote port
-	bool connected_;		  // Connection status
-	std::string last_error_;  // Last error message
+	int fd_;								 // Socket file descriptor (-1 if closed)
+	std::string host_;						 // Remote hostname
+	uint16_t port_;							 // Remote port
+	bool connected_;						 // Connection status
+	std::string last_error_;				 // Last error message
+	bool handshake_failure_worded_ = false;	 // see LastErrorIsHandshakeFailure()
 
 	// TLS context for encrypted connections (null when TLS is not enabled)
 	std::unique_ptr<TlsTdsContext> tls_context_;

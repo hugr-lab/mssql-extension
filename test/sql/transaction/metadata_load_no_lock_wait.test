@@ -24,6 +24,8 @@ require-env MSSQL_TEST_HOST
 
 require-env MSSQL_TEST_PORT
 
+require-env MSSQL_TEST_TLS_ADO
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS nw_hold (TYPE mssql);
 
@@ -120,7 +122,7 @@ DETACH nw_tx;
 #------------------------------------------------------------------------------
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=TestDB;User Id=nw_ro_login;Password=NwRo_Test_1!;TrustServerCertificate=yes' AS nw_ro (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=TestDB;User Id=nw_ro_login;Password=NwRo_Test_1!;{MSSQL_TEST_TLS_ADO}' AS nw_ro (TYPE mssql);
 
 statement ok
 BEGIN;

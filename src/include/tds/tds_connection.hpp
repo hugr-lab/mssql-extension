@@ -222,6 +222,8 @@ public:
 	bool IsTlsEnabled() const {
 		return tls_enabled_;
 	}
+	// Spec 098 D5: what this connection's TLS handshake agreed on; `encrypted` false without TLS.
+	TlsSessionInfo GetTlsSessionInfo() const;
 
 	// Transaction descriptor management (for SQL_BATCH ALL_HEADERS)
 	// Set the transaction descriptor (8 bytes) from ENVCHANGE BEGIN_TRANS response
@@ -323,6 +325,15 @@ public:
 		return utf8_support_acked_;
 	}
 
+	// Something the last login noticed that did not fail it and that the user should be told once (spec
+	// 098: a strict login the server acknowledged as another TDS version than 8.0). Returns it and clears
+	// it: the TDS layer has no log, so the first holder of the connection that has one reports it.
+	std::string TakeLoginWarning() {
+		std::string warning;
+		warning.swap(login_warning_);
+		return warning;
+	}
+
 private:
 	//! ExecuteBatch / ExecuteRequest: send a batch (`rpc_body` null) or an RPC request; `sql` is the text
 	//! for a batch and the description of an RPC.
@@ -385,6 +396,7 @@ private:
 
 	// Error tracking
 	std::string last_error_;
+	std::string login_warning_;	 // see TakeLoginWarning()
 	uint32_t last_error_number_ = 0;
 	uint8_t last_error_state_ = 0;
 
@@ -469,8 +481,15 @@ private:
 	// Spec 098 D2a: PRELOGIN and TLS in the order the mode asks for; the socket is ready for LOGIN7 after.
 	bool EstablishSession(const PreloginRequest &request);
 	bool ExchangePrelogin(const PreloginRequest &request, EncryptionOption &answer);
-	// Spec 098: under Encrypt=Strict the LOGINACK must acknowledge TDS 8.0. False (last_error_ set) otherwise.
-	bool AcceptAcknowledgedVersion(uint32_t acknowledged);
+	// EstablishSession's parts: TLS first (strict), TLS inside PRELOGIN packets (TDS 7.x), what to do with the
+	// server's ENCRYPTION answer, and the PRELOGIN response's read.
+	bool StartStrictTls(const PreloginRequest &request);
+	bool StartWrappedTls(const PreloginRequest &request);
+	bool ApplyEncryptionDecision(const EncryptionDecision &decision, const PreloginRequest &request);
+	bool ReceivePreloginResponse(std::vector<uint8_t> &response);
+	// Spec 098: under Encrypt=Strict the LOGINACK is expected to acknowledge TDS 8.0. Another version is
+	// kept as the login's warning (TakeLoginWarning) and the login stands.
+	void NoteAcknowledgedVersion(uint32_t acknowledged);
 	LoginAttemptOutcome DoLogin7(const std::string &username, const std::string &password, const std::string &database,
 								 const std::string &app_name);
 
