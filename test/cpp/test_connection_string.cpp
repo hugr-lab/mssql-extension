@@ -11,6 +11,9 @@
 //
 // Part of STANDALONE_TEST_SOURCES (`make test-cpp`), which CI runs.
 
+#include <unistd.h>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <string>
 
@@ -76,18 +79,48 @@ void TestTrustServerCertificate() {
 		threw = std::string(e.what()).find("TrustServerCertificate must be yes or no") != std::string::npos;
 	}
 	Check(threw, "FromConnectionString refuses it as ValidateConnectionString words it");
-	// Encrypt keeps its reading: an unknown word leaves the session encrypted.
-	Check(Parse(BASE + ";Encrypt=off")->UsesTls() && Parse(BASE + ";Encrypt=strict")->UsesTls() &&
-			  !Parse(BASE + ";Encrypt=no")->UsesTls() && !Parse(BASE + ";Encrypt=false")->UsesTls(),
-		  "Encrypt: no / false turn it off, any other word keeps it on");
+	// Encrypt's words, and nothing else (it used to read every unknown word as mandatory).
+	Check(Parse(BASE + ";Encrypt=yes")->UsesTls() && Parse(BASE + ";Encrypt=strict")->UsesTls() &&
+			  !Parse(BASE + ";Encrypt=no")->UsesTls() && !Parse(BASE + ";Encrypt=false")->UsesTls() &&
+			  !Parse(BASE + ";Encrypt=0")->UsesTls(),
+		  "Encrypt: no / false / 0 turn it off, yes and strict keep it on");
+	for (const char *word : {"Strct", "stric", "strict8", "on", "off", "required", "2", "tru", "{}", "NULL"}) {
+		const auto refusal = Refusal(BASE + ";Encrypt=" + word);
+		Check(refusal.find("Encrypt must be true, false or strict") == 0,
+			  std::string("Encrypt=") + word + " is refused (" + refusal + ")");
+	}
+	Check(Refusal("Server=h,1433;Database=d;User Id=u;Encrypt=;Password=p").find("Encrypt must be") == 0,
+		  "an empty Encrypt is refused");
+	// A missing ';' makes what follows part of the value: it must not come back in the message.
+	Check(Refusal("Server=h,1433;Database=d;User Id=u;Encrypt=strict Password=hunter2").find("hunter2") ==
+			  std::string::npos,
+		  "the refusal does not quote the value");
+	for (const char *key : {"encrypt", "ssl", "use_ssl"}) {
+		Check(Refusal(std::string("mssql://u:p@h:1433/d?") + key + "=strct")
+					  .find("Encrypt must be true, false or strict") == 0,
+			  std::string("the URI's ") + key + " refuses an unknown word too");
+		Check(Parse(std::string("mssql://u:p@h:1433/d?") + key + "=strict")->encrypt == tds::EncryptMode::Strict &&
+				  !Parse(std::string("mssql://u:p@h:1433/d?") + key + "=0")->UsesTls(),
+			  std::string("and takes the known ones: ") + key);
+	}
+	{
+		bool refused = false;
+		try {
+			MSSQLConnectionInfo::FromConnectionString(BASE + ";Encrypt=off");
+		} catch (std::exception &e) {
+			refused = std::string(e.what()).find("Encrypt must be true, false or strict") != std::string::npos;
+		}
+		Check(refused, "FromConnectionString refuses it as ValidateConnectionString words it");
+	}
 	// Spec 098 D1: the three modes, and the two refusals.
 	Check(Parse(BASE + ";Encrypt=Strict")->encrypt == tds::EncryptMode::Strict &&
 			  Parse(BASE + ";Encrypt=true")->encrypt == tds::EncryptMode::Mandatory &&
 			  Parse(BASE + ";Encrypt=mandatory")->encrypt == tds::EncryptMode::Mandatory &&
-			  Parse(BASE + ";Encrypt=off")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt= YES ")->encrypt == tds::EncryptMode::Mandatory &&
+			  Parse(BASE + ";Encrypt=1")->encrypt == tds::EncryptMode::Mandatory &&
 			  Parse(BASE + ";Encrypt=no")->encrypt == tds::EncryptMode::Off &&
 			  Parse(BASE)->encrypt == tds::EncryptMode::Mandatory,
-		  "Encrypt: strict is TDS 8.0, no is off, the default and every other word mandatory");
+		  "Encrypt: strict is TDS 8.0, no is off, true / yes / 1 / mandatory and the default mandatory");
 	Check(Parse(BASE + ";Encrypt=Strict")->GetSecurity().encrypt == tds::EncryptMode::Strict &&
 			  Parse(BASE + ";Encrypt=Strict")->GetSecurity().tls.verify_certificate,
 		  "a strict connection's security: the mode, the certificate verified");
@@ -115,8 +148,9 @@ void TestTrustServerCertificate() {
 			  !Parse(BASE + ";TlsKeyExchange=any")->GetTlsOptions().require_tls13,
 		  "unset and 'any' leave the TLS options as they were");
 	Check(Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().groups == "x25519:secp384r1" &&
-			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups.empty(),
-		  "a group list is offered as given, with Encrypt=true too, and requires nothing");
+			  Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().required_groups == "x25519:secp384r1" &&
+			  !Parse(BASE + ";TlsKeyExchange=x25519:secp384r1")->GetTlsOptions().require_tls13,
+		  "a group list is offered as given, with Encrypt=true too, and the negotiated group must be one of it");
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=pq", false)
 					  .find("needs Encrypt=Strict") != std::string::npos &&
 			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=true;TlsKeyExchange=pq", false)
@@ -130,6 +164,102 @@ void TestTrustServerCertificate() {
 	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519,secp384r1", false)
 				  .find("must be 'any', 'pq' or a colon-separated list") != std::string::npos,
 		  "a value that is no word and no group list is refused");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519:no-such-group", false)
+					  .find("were not accepted by this build's OpenSSL") != std::string::npos &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";TlsKeyExchange=x25519:secp384r1", false).empty(),
+		  "a group name OpenSSL does not know is refused when the options are read, a known list taken");
+	// Spec 098 D3: ServerCertificate, beside the options it can and cannot stand with. (The file is read when
+	// the info is built; these are the refusals made before that.)
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=false;ServerCertificate=/tmp/c.pem", false)
+				  .find("ServerCertificate needs TLS") != std::string::npos,
+		  "ServerCertificate with Encrypt=false is refused: there is no certificate");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(
+			  BASE + ";TrustServerCertificate=yes;ServerCertificate=/tmp/c.pem", false)
+				  .find("contradict each other") != std::string::npos,
+		  "ServerCertificate with TrustServerCertificate=true is refused: one certificate, or any");
+	Check(MSSQLConnectionInfo::ValidateConnectionString(BASE + ";Encrypt=Strict;ServerCertificate=/tmp/c.pem", false)
+				  .empty() &&
+			  MSSQLConnectionInfo::ValidateConnectionString(BASE + ";ServerCertificate=/tmp/c.pem", false).empty() &&
+			  MSSQLConnectionInfo::ValidateConnectionString(
+				  BASE + ";Encrypt=Strict;TlsKeyExchange=pq;ServerCertificate=/tmp/c.pem", false)
+				  .empty(),
+		  "ServerCertificate is taken with Encrypt=Strict, with Encrypt=true, and beside TlsKeyExchange");
+	{
+		// The whole way from the option to what the TLS layer compares: lose the read of the file, or the
+		// two assignments in GetTlsOptions, and a server with a CA-signed certificate would connect with the
+		// pin silently not enforced (review 2832).
+		const char *const pem =
+			"-----BEGIN CERTIFICATE-----\n"
+			"MIIBajCCARCgAwIBAgIUCLt4z7sGth3ZoT25/B8c5OG9kyIwCgYIKoZIzj0EAwIw\n"
+			"GzEZMBcGA1UEAwwQcGluLnRlc3QuaW52YWxpZDAeFw0yNjEyMDQxNzAxMzZaFw0z\n"
+			"NjEyMDExNzAxMzZaMBsxGTAXBgNVBAMMEHBpbi50ZXN0LmludmFsaWQwWTATBgcq\n"
+			"hkjOPQIBBggqhkjOPQMBBwNCAATT00BHSi/NiSdNBlEH3i05Qj5iF02qga01Hd5A\n"
+			"Cq8HsKnEum+ZsR+4pVidRi4xjiwUB19JeNLghZt8DzRr6cbJozIwMDAdBgNVHQ4E\n"
+			"FgQUqI63rUw2HoF1jFB1le0CS92wf30wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjO\n"
+			"PQQDAgNIADBFAiBy9sABn+7zfbE8LQNL/5JkzgKgiYulC25rgL0HPNp0NgIhAJLH\n"
+			"qDhCZaJ/M4JLGdLwyC553llpKefl8pL5bXK7j03U\n"
+			"-----END CERTIFICATE-----\n";
+		char path[] = "/tmp/mssql_pin_cs_XXXXXX";
+		const int fd = mkstemp(path);
+		const bool written = fd >= 0 && ::write(fd, pem, std::strlen(pem)) == static_cast<ssize_t>(std::strlen(pem));
+		if (fd >= 0) {
+			::close(fd);
+		}
+		Check(written, "a certificate file for the pin");
+		std::string expected_der, sha, error;
+		Check(tds::LoadCertificateFile(path, expected_der, sha, error) && !expected_der.empty(), "it is a certificate");
+		const std::string file = path;
+		const auto by_string = Parse(BASE + ";Encrypt=Strict;ServerCertificate=" + file);
+		Check(by_string->server_certificate == file &&
+				  by_string->GetTlsOptions().pinned_certificate_der == expected_der &&
+				  by_string->GetTlsOptions().pinned_certificate_source == file,
+			  "ServerCertificate in a connection string reaches the TLS options: the file's certificate, and its path");
+		Check(by_string->GetSecurity().tls.pinned_certificate_der == expected_der &&
+				  by_string->GetSecurity().encrypt == tds::EncryptMode::Strict,
+			  "and the connection's security, which is what the pool factories hand over");
+		const auto by_uri = MSSQLConnectionInfo::FromConnectionString(
+			"mssql://sa:pw@localhost:1433/db?encrypt=strict&servercertificate=" + file);
+		Check(by_uri->GetTlsOptions().pinned_certificate_der == expected_der, "and so does servercertificate in a URI");
+		Check(Parse(BASE)->GetTlsOptions().pinned_certificate_der.empty(),
+			  "with no ServerCertificate nothing is pinned");
+		// Review of #734: SqlClient's own spellings. An unknown key is kept and ignored, so these dropped the pin
+		// (and the name) without a word.
+		const auto spaced =
+			Parse(BASE + ";Encrypt=Strict;Server Certificate=" + file + ";Host Name In Certificate=n.example.com");
+		Check(spaced->GetTlsOptions().pinned_certificate_der == expected_der &&
+				  spaced->host_name_in_certificate == "n.example.com",
+			  "'Server Certificate' and 'Host Name In Certificate', as SqlClient spells them, are the same options");
+		for (const char *relative : {"server.pem", "./server.pem", "~/server.pem", "certs/server.pem"}) {
+			const auto refusal = Refusal(BASE + ";ServerCertificate=" + relative);
+			Check(refusal.find("ServerCertificate must be an absolute path") == 0,
+				  std::string("a relative path is refused: ") + relative + " (" + refusal + ")");
+		}
+#ifndef _WIN32
+		// What is absolute is the platform's rule: a drive path and a UNC name are relative names here.
+		for (const char *windows_form :
+			 {"C:/certs/server.pem", "C:\\certs\\server.pem", "\\\\host\\share\\server.pem"}) {
+			const auto refusal = Refusal(BASE + ";ServerCertificate={" + windows_form + "}");
+			Check(refusal.find("ServerCertificate must be an absolute path") == 0,
+				  std::string("a Windows form is not absolute on POSIX: ") + windows_form + " (" + refusal + ")");
+		}
+#endif
+		Check(Refusal("mssql://sa:pw@localhost:1433/db?servercertificate=server.pem")
+					  .find("ServerCertificate must be an absolute path") == 0,
+			  "in a URI too");
+		::unlink(path);
+	}
+	{
+		std::string thrown;
+		try {
+			MSSQLConnectionInfo::FromConnectionString(BASE + ";ServerCertificate=/nonexistent/dir/server.pem");
+		} catch (std::exception &e) {
+			thrown = e.what();
+		}
+		Check(thrown.find("ServerCertificate") != std::string::npos &&
+				  thrown.find("cannot be opened") != std::string::npos &&
+				  thrown.find("/nonexistent/dir/server.pem") != std::string::npos,
+			  "a certificate file that is not there fails when the options are read, naming it (" + thrown + ")");
+	}
 }
 
 void TestPort() {

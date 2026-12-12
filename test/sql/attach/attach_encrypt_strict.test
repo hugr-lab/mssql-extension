@@ -47,7 +47,54 @@ ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password
 ----
 Encrypt=Optional is not supported
 
-# Every other word keeps its reading: the session encrypted under TDS 7.4.
+# Every other word is refused, in all three forms (it used to be read as mandatory: a misspelled `strict`
+# connected TDS 7.4 without a word, and `off` left the session encrypted). The value is not quoted.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strct' AS strict_w1 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=off' AS strict_w2 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=on' AS strict_w3 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=' AS strict_w4 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strct' AS strict_w5 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?ssl=off' AS strict_w6 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?use_ssl=maybe' AS strict_w7 (TYPE mssql);
+----
+Encrypt must be true, false or strict
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strct');
+----
+Encrypt must be true, false or strict
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'off');
+----
+Encrypt must be true, false or strict
+
+# The accepted words keep their reading: mandatory is the session encrypted under TDS 7.4.
 statement error
 ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=mandatory;TrustServerCertificate=yes' AS strict_h (TYPE mssql);
 ----
@@ -91,6 +138,56 @@ DROP SECRET strict_shows_on;
 
 statement ok
 DROP SECRET strict_shows_default;
+
+# A NULL use_encrypt is "not given": beside encrypt, server_certificate or tls_key_exchange it must not be read
+# as a boolean (it threw an INTERNAL error; review 2836).
+statement ok
+CREATE SECRET strict_null_a (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, encrypt 'strict');
+
+statement ok
+CREATE SECRET strict_null_b (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, tls_key_exchange 'x25519');
+
+statement ok
+CREATE SECRET strict_null_c (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt NULL, server_certificate '/tmp/server.pem');
+
+# `encrypt NULL` is "not given" too: its text was parsed as a word (mandatory) and refused beside
+# use_encrypt false as a contradiction (second review of #734).
+statement ok
+CREATE SECRET strict_null_d (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt NULL, use_encrypt false);
+
+query II
+SELECT name, regexp_extract(secret_string, 'use_encrypt=(\w+)', 1) FROM duckdb_secrets() WHERE name = 'strict_null_d';
+----
+strict_null_d	false
+
+statement ok
+CREATE SECRET strict_null_e (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt NULL);
+
+# A relative path in a secret is refused as in a connection string: a stored secret is read in every session.
+statement error
+CREATE SECRET strict_relative (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', server_certificate 'certs/server.pem');
+----
+ServerCertificate must be an absolute path
+
+query II
+SELECT name, regexp_extract(secret_string, 'use_encrypt=(\w+)', 1) FROM duckdb_secrets() WHERE name = 'strict_null_a';
+----
+strict_null_a	true
+
+statement ok
+DROP SECRET strict_null_a;
+
+statement ok
+DROP SECRET strict_null_b;
+
+statement ok
+DROP SECRET strict_null_c;
+
+statement ok
+DROP SECRET strict_null_d;
+
+statement ok
+DROP SECRET strict_null_e;
 
 statement ok
 CREATE SECRET strict_agree (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', encrypt 'false', use_encrypt false);
@@ -145,10 +242,17 @@ ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password
 ----
 TlsKeyExchange needs TLS
 
+# A group name OpenSSL does not know is refused when the options are read, like the rest: not at the first
+# login to a server that can be reached (review 2832).
 statement error
 ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;TlsKeyExchange=best' AS strict_k7 (TYPE mssql);
 ----
-MSSQL connection validation failed
+were not accepted by this build's OpenSSL
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', tls_key_exchange 'x25519:no-such-group');
+----
+were not accepted by this build's OpenSSL
 
 statement error
 ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;TlsKeyExchange=x25519,secp384r1' AS strict_k8 (TYPE mssql);
@@ -170,6 +274,50 @@ statement error
 CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt false, tls_key_exchange 'x25519');
 ----
 TlsKeyExchange needs TLS
+
+# Spec 098 D3: ServerCertificate, the file holding the one certificate the server may present. Its refusals
+# are made before anything is dialled, and so is reading the file.
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=false;ServerCertificate=/tmp/server.pem' AS strict_p1 (TYPE mssql);
+----
+ServerCertificate needs TLS
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;TrustServerCertificate=yes;ServerCertificate=/tmp/server.pem' AS strict_p2 (TYPE mssql);
+----
+ServerCertificate and TrustServerCertificate=true contradict each other
+
+statement error
+ATTACH 'Server=nonexistent.invalid.host,1433;Database=master;User Id=sa;Password=test;Encrypt=Strict;ServerCertificate=/nonexistent/dir/server.pem' AS strict_p3 (TYPE mssql);
+----
+cannot be opened
+
+statement error
+ATTACH 'mssql://sa:test@nonexistent.invalid.host:1433/master?encrypt=strict&servercertificate=/nonexistent/dir/server.pem' AS strict_p4 (TYPE mssql);
+----
+cannot be opened
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', use_encrypt false, server_certificate '/tmp/server.pem');
+----
+ServerCertificate needs TLS
+
+statement error
+CREATE SECRET strict_bad (TYPE mssql, host 'h', port 1433, database 'd', user 'u', password 'p', trust_server_certificate true, server_certificate '/tmp/server.pem');
+----
+contradict each other
+
+# The secret keeps the path; the file is read at ATTACH, so a secret can be created before the file is there.
+statement ok
+CREATE SECRET strict_pin (TYPE mssql, host 'nonexistent.invalid.host', port 1433, database 'd', user 'u', password 'p', encrypt 'strict', server_certificate '/nonexistent/dir/server.pem');
+
+statement error
+ATTACH '' AS strict_p5 (TYPE mssql, SECRET strict_pin);
+----
+cannot be opened
+
+statement ok
+DROP SECRET strict_pin;
 
 query I
 SELECT COUNT(*) FROM duckdb_databases() WHERE database_name LIKE 'strict_%';

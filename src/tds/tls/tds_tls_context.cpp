@@ -30,42 +30,30 @@ static int GetMssqlDebugLevel() {
 
 namespace duckdb {
 namespace tds {
-
 const char *TlsErrorCodeToString(TlsErrorCode code) {
-	switch (code) {
-	case TlsErrorCode::NONE:
-		return "No error";
-	case TlsErrorCode::INIT_FAILED:
-		return "TLS initialization failed";
-	case TlsErrorCode::HANDSHAKE_FAILED:
-		return "TLS handshake failed";
-	case TlsErrorCode::HANDSHAKE_TIMEOUT:
-		return "TLS handshake timed out";
-	case TlsErrorCode::SEND_FAILED:
-		return "TLS send failed";
-	case TlsErrorCode::RECV_FAILED:
-		return "TLS receive failed";
-	case TlsErrorCode::NOT_INITIALIZED:
-		return "TLS not initialized";
-	case TlsErrorCode::PEER_CLOSED:
-		return "Server closed TLS connection";
-	case TlsErrorCode::SERVER_NO_ENCRYPT:
-		return "Server does not support encryption";
-	case TlsErrorCode::TLS_NOT_AVAILABLE:
-		return "TLS not available";
-	case TlsErrorCode::CERT_VERIFY_FAILED:
-		return "Server certificate verification failed";
-	case TlsErrorCode::NO_ANSWER:
-		return "No answer to the TLS handshake";
-	case TlsErrorCode::CLOSED_BEFORE_ANSWER:
-		return "Connection closed before the TLS handshake was answered";
-	case TlsErrorCode::ALPN_MISMATCH:
-		return "Server selected another ALPN protocol";
-	case TlsErrorCode::KEY_EXCHANGE_REFUSED:
-		return "Key exchange not allowed by the connection's policy";
-	default:
-		return "Unknown TLS error";
-	}
+	// In the enum's order (tds_tls_context.hpp): the codes are consecutive from NONE = 0.
+	static const char *const TEXT[] = {
+		"No error",													// NONE
+		"TLS initialization failed",								// INIT_FAILED
+		"TLS handshake failed",										// HANDSHAKE_FAILED
+		"TLS handshake timed out",									// HANDSHAKE_TIMEOUT
+		"TLS send failed",											// SEND_FAILED
+		"TLS receive failed",										// RECV_FAILED
+		"TLS not initialized",										// NOT_INITIALIZED
+		"Server closed TLS connection",								// PEER_CLOSED
+		"Server does not support encryption",						// SERVER_NO_ENCRYPT
+		"TLS not available",										// TLS_NOT_AVAILABLE
+		"Server certificate verification failed",					// CERT_VERIFY_FAILED
+		"No answer to the TLS handshake",							// NO_ANSWER
+		"Connection closed before the TLS handshake was answered",	// CLOSED_BEFORE_ANSWER
+		"Server selected another ALPN protocol",					// ALPN_MISMATCH
+		"Key exchange not allowed by the connection's policy",		// KEY_EXCHANGE_REFUSED
+		"Server certificate is not the pinned one",					// CERT_PIN_MISMATCH
+	};
+	static_assert(sizeof(TEXT) / sizeof(TEXT[0]) == static_cast<size_t>(TlsErrorCode::CERT_PIN_MISMATCH) + 1,
+				  "one text per TlsErrorCode, in its order");
+	const auto index = static_cast<size_t>(code);
+	return index < sizeof(TEXT) / sizeof(TEXT[0]) ? TEXT[index] : "Unknown TLS error";
 }
 
 // Implementation wraps TlsImpl from the static library

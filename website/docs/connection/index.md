@@ -57,6 +57,8 @@ Recognized query parameters:
 | `encrypt` | `true`/`false`/`strict` | TLS (default: true). `strict` is TDS 8.0, see [Strict encryption](#strict-encryption-tds-80) |
 | `trustservercertificate` | `true`/`false` | Accept the server certificate without verifying it (default: `false`, verify) |
 | `hostnameincertificate` | host name | Name the certificate must carry, when it differs from the host connected to |
+| `servercertificate` | file path | The one certificate the server may present, see [Pinning the server's certificate](#pinning-the-servers-certificate) |
+| `tlskeyexchange` | `any`/`pq`/a colon-separated group list | The TLS key exchange policy, see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog` | `true`/`false` | Catalog integration (default: true) |
 | `schema_filter` / `table_filter` | regex | Limit visible schemas / tables |
 | `datetime2_7_as` | `timestamp_ns`/`timestamp` | The type a `datetime2(7)` column is read as -- see [Types](../reading/types.md#datetime-types) |
@@ -91,6 +93,7 @@ CREATE SECRET secret_name (
 | `encrypt`     | VARCHAR | No       | `'false'`, `'true'` or `'strict'` (TDS 8.0, see [Strict encryption](#strict-encryption-tds-80)). The only way to ask for strict from a secret. Decides over `use_encrypt` when given; the two contradicting each other is refused at `CREATE SECRET` |
 | `trust_server_certificate` | BOOLEAN | No | Accept the server certificate without verifying it (default: false, verify) |
 | `host_name_in_certificate` | VARCHAR | No | Name the certificate must carry, when it differs from `host` |
+| `server_certificate` | VARCHAR | No | Path of a file holding the one certificate the server may present; see [Pinning the server's certificate](#pinning-the-servers-certificate) |
 | `tls_key_exchange` | VARCHAR | No | `'any'` (default), `'pq'` (needs `encrypt 'strict'`) or a key exchange group list; see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog`     | BOOLEAN | No       | Enable catalog integration (default: true). Set to false for serverless/restricted databases that don't support catalog queries |
 | `schema_filter` | VARCHAR | No     | Regex pattern to filter visible schemas (case-insensitive partial match) |
@@ -122,7 +125,8 @@ ATTACH '' AS context_name (TYPE mssql, SECRET secret_name);
 | `Password`                  | `Pwd`                                |
 | `Encrypt`                   | `Use Encryption for Data`            |
 | `TrustServerCertificate`    | (no alias; see TLS/SSL Configuration) |
-| `HostNameInCertificate`     | `HostnameInCertificate` (ODBC spelling) |
+| `HostNameInCertificate`     | `HostnameInCertificate` (ODBC spelling), `Host Name In Certificate` (SqlClient) |
+| `ServerCertificate`         | `Server Certificate` (SqlClient) |
 | `Trusted_Connection`        | `Trusted Connection`, `TrustedConnection` (yes/true/SSPI/1 -> Kerberos on POSIX, SSPI on Windows; see [Kerberos.md](./kerberos.md)) |
 | `Integrated Security`       | `IntegratedSecurity`, `Integrated_Security` (same resolution as `Trusted_Connection`) |
 | `authenticator`             | `krb5` or `winsspi` (see [Kerberos.md](./kerberos.md)) |
@@ -169,10 +173,11 @@ Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
 
 | ADO.NET key / URI parameter / secret field | Default | Meaning |
 |---|---|---|
-| `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. |
+| `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `1`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`, `0`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. Any other value, an empty one, `on` and `off` included, is refused with the accepted words named; a typo no longer connects as `true`. |
 | `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
-| `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): offered as given, for a network device that drops a large TLS hello; not a security policy. Refused with `Encrypt=false`. |
-| `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. |
+| `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): only these are offered, and the connection is made only on one of them. It is for a network device that drops a large TLS hello; unlike `pq` it does not require TLS 1.3. Refused with `Encrypt=false`. |
+| `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
+| `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. When set, it is also the name sent to the server in the TLS handshake (SNI), so a proxy that routes by server name sees the server's name and not `localhost` or an address; only a DNS host name is ever sent as a server name: an IP address, a wildcard pattern (`*.example.com`) or a name that is not plain ASCII given here is not sent, and the host you connect to is used instead when it is a name. When you connect to an IP address and give no usable name here, no server name is sent at all. |
 
 ```sql
 -- Production: encrypted and verified (both are the defaults)
@@ -225,7 +230,8 @@ What it asks of the server and of you:
   `mssql.conf`; on Windows install a certificate in the computer's store.
 - **The certificate is always verified.** `TrustServerCertificate=true` beside `Encrypt=Strict` is an
   error. For a private CA, put it in the system's trust store or name it in `SSL_CERT_FILE`;
-  `HostNameInCertificate` works as above.
+  `HostNameInCertificate` works as above. For a certificate with no CA at all, give the certificate
+  itself in [`ServerCertificate`](#pinning-the-servers-certificate).
 - **No fallback.** A strict connection that fails is not retried with `Encrypt=true`: anyone on the
   network path could force that retry.
 
@@ -233,13 +239,19 @@ What you see when it cannot work:
 
 | Message | Cause |
 |---|---|
-| `the server did not answer a TLS handshake … needs SQL Server 2022 or later` | An older server takes the TLS hello for a TDS packet and waits. The attempt costs the whole connection timeout. |
+| `the server did not answer a TLS handshake …` | An older server takes the TLS hello for a TDS packet and waits; or something on the network path dropped the handshake. The attempt costs the whole connection timeout. Before falling back to `Encrypt=true`, check which it is: the server's version, and whether a TLS-first connection reaches it at all. |
 | `the server closed the connection before a TLS handshake` | Either an older server, or a 2022+ server with no certificate configured for strict connections. |
 | `Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict` | You used `Encrypt=true` or `false` against a server with Force Strict Encryption on. |
 
 Which servers: SQL Server 2025 on Linux is tested. SQL Server 2022 on Linux did not accept a strict
 connection in any configuration we tried; 2022 on Windows, Azure SQL Database and Fabric are not yet
 tested with this extension. SQL Server 2017 and 2019 have no TDS 8.0.
+
+Which logins: SQL authentication is tested against a server, a login-time redirect too (against a test
+gateway). With Kerberos, the login is sent inside the TLS session and answered by the server, and a
+redirect is followed with a certificate and a ticket for each host; a Kerberos login that the server
+**accepted** under strict has not been run (the test server is not joined to a domain). Azure AD
+authentication under strict has not been run. All of them go through the same code as SQL authentication.
 
 Strict is not the same as TLS 1.3: a server may still agree on TLS 1.2. `mssql_pool_stats()`
 shows what a catalog's connections negotiated (`tls_version`, `tls_cipher`, `tls_key_exchange`), and with
@@ -254,7 +266,16 @@ The extension brings its own OpenSSL (3.5 or later) on every platform and offers
   2017 to 2025, whatever the server allows.
 - Under `Encrypt=Strict` SQL Server 2025 reaches TLS 1.3, and agrees on `X25519MLKEM768` once the TLS
   library under it has ML-KEM: on Linux OpenSSL 3.5 or later (no SQL Server image ships it today; 2025's
-  has 3.0), on Windows Schannel with the ML-KEM groups enabled (Windows Server 2025 with the 2026 updates).
+  has 3.0), on Windows the TLS hybrid key exchange Microsoft shipped in July 2026: Windows Server 2025
+  from KB5099536 (OS build 26100.33158), Windows 11 24H2 / 25H2 from KB5089573 and 26H1 from KB5095091
+  [[1]](#post-quantum-references). Windows names the groups `X25519_MLKEM768`, `SecP256r1_MLKEM768` and
+  `SecP384r1_MLKEM1024`; they are the groups OpenSSL calls `X25519MLKEM768`, `SecP256r1MLKEM768` and
+  `SecP384r1MLKEM1024`. An administrator enables them like any other TLS curve (Group Policy, MDM, the
+  TLS PowerShell cmdlets); the post does not say they are on by default. Not measured with this
+  extension: a SQL Server on Windows agreeing on one of them is still to be run.
+- "OpenSSL's defaults" can be changed by the machine: an `openssl.cnf` with a `Groups` line under
+  `system_default` (RHEL and Fedora's crypto-policies write one) changes which groups this extension
+  offers. `TlsKeyExchange` overrides it.
 - The Schannel settings on the **client** machine (`Enable-TlsEccCurve`) do nothing for this extension.
 - For a server that cannot do this (2017, 2019), the traffic can only be protected from outside TDS: a
   tunnel whose own key exchange is post-quantum, or an upgrade.
@@ -280,9 +301,81 @@ SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db');   -- TLSv1.3, 
 - Against a server without such a group the handshake fails, before any credential is sent, with
   `TLS handshake failed under TlsKeyExchange=pq: … The server agreed to no post-quantum key exchange`.
 - It covers the SQL session. The Azure AD token request is a separate HTTPS connection to Microsoft's
-  endpoint and is not subject to it.
+  endpoint and is not subject to it; that endpoint agreed on a classical group (`secp384r1`) when measured
+  in December 2026. With a **service principal** that request carries the client secret, a long-lived
+  credential, so `pq` does not protect it against a recording decrypted later: rotate the secret, or use a
+  flow that sends none (Azure CLI, device code).
 - A build of the extension against an OpenSSL older than 3.5 (not the released binaries) has no ML-KEM
   and refuses `pq` with `were not accepted by this build's OpenSSL`.
+
+**Taking stock.** Microsoft's guidance on a cryptographic inventory [[2]](#post-quantum-references) asks
+what protocol versions and algorithms your connections actually use, collected from code, runtime,
+network and storage. For the connections this extension makes, `mssql_pool_stats()` is the runtime
+answer, per attached database:
+
+```sql
+SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats();
+```
+
+`TLSv1.2` there means no post-quantum key exchange is possible on that connection; a `tls_key_exchange`
+without `MLKEM` in it is a classical one. The row is the pool's last successful login, not every
+connection in it.
+
+##### Post-quantum references
+
+1. Microsoft Security Community Blog, [New Windows Features to Secure Today's Data in a Post-Quantum
+   World](https://techcommunity.microsoft.com/blog/microsoft-security-blog/new-windows-features-to-secure-today%E2%80%99s-data-in-a-post-quantum-world/4523370) (2 June 2026, updated 14 July 2026): TLS hybrid key exchange with ML-KEM groups in
+   Windows, the updates that carry it, and how it is configured.
+2. Microsoft Security Blog, [Building your cryptographic inventory: A customer strategy for cryptographic
+   posture management](https://www.microsoft.com/en-us/security/blog/2026/04/16/building-your-cryptographic-inventory-a-customer-strategy-for-cryptographic-posture-management/) (16 April 2026): what to inventory and from where, before migrating.
+3. Alfred Menezes (University of Waterloo), [A Gentle Introduction to Lattice-Based
+   Cryptography](https://cryptography101.ca/latticecrypto) (lecture notes, version 3.7, 7 December 2026): what ML-KEM is and why it is
+   believed hard to break. ML-KEM (Kyber) is the post-quantum half of `X25519MLKEM768`; the notes build up
+   to it from lattices, the SIS and LWE problems and their module forms, and also cover ML-DSA
+   (Dilithium), FN-DSA (Falcon) and FrodoKEM. Written for senior undergraduates; background reading,
+   nothing in it is needed to use the options above.
+
+#### Pinning the server's certificate
+
+`ServerCertificate` names a file with the server's own certificate, and the connection is made only if the
+server presents exactly that certificate. It is the way to a server whose certificate has no CA you can
+trust -- a self-signed one on an internal host -- without giving up knowing who is at the other end, which
+`TrustServerCertificate=yes` does. Under `Encrypt=Strict`, where `TrustServerCertificate` is refused, it is
+the only way to such a server.
+
+```sql
+-- Take the certificate from the server once, over a channel you trust (its administrator, the file it was
+-- installed from), then:
+ATTACH 'Server=internal-sql-07,1433;Database=Sales;User Id=app;Password=...;Encrypt=Strict;ServerCertificate=/etc/mssql/internal-sql-07.pem' AS db (TYPE mssql);
+CREATE SECRET internal (TYPE mssql, host 'internal-sql-07', port 1433, database 'Sales', user 'app', password '...',
+                        encrypt 'strict', server_certificate '/etc/mssql/internal-sql-07.pem');
+```
+
+- **What is checked:** the certificate the server sends is compared with the file's, byte for byte, before the
+  login is sent. The chain to a CA and the name in the certificate are not checked, so `HostNameInCertificate`
+  has no effect beside it and the certificate may be issued for any name.
+- **Its dates are not checked either.** A pinned certificate that has expired, or is not valid yet, is
+  accepted: the file says which certificate to accept, and that is the whole check (SqlClient's
+  `ServerCertificate` does the same). Replace the certificate on the server, and the file, before you rely
+  on its dates.
+- **The file:** an absolute path (a relative one, and `~`, are refused: a stored secret is read in every
+  session, from whatever directory that session runs in), holding the server's own certificate alone. A
+  file of several PEM blocks, such as a bundle with the CA first, a chain, or a certificate with its private
+  key, is refused; so is one that cannot be read, with the system's reason.
+- **When the file is read:** once, at `ATTACH`. Later connections of that catalog compare against what was
+  read then; replacing the file takes effect at the next `ATTACH`. A secret stores the path, not the
+  certificate.
+- **When the server's certificate is replaced** every new connection fails until the file holds the new one:
+  `the server's certificate is not the one in ServerCertificate (…): the server presented SHA-256 …, the file
+  holds SHA-256 …`. The two fingerprints are what `openssl x509 -noout -fingerprint -sha256` prints, less
+  the colons.
+  Put the new certificate in the file **and `ATTACH` again**: the file is read once.
+- **Do not pin SQL Server's self-generated certificate.** A server with no certificate configured makes
+  one at every start of the service (the one `Encrypt=true` meets by default), so a pin on it breaks at the
+  next restart. Configure a certificate on the server first, then pin that.
+- **After a login-time redirect** (Azure SQL, Fabric) the routed server must present the same certificate,
+  which it normally does not. Pinning is for a server you connect to directly.
+- It works with `Encrypt=true` as well, and beside `TlsKeyExchange`.
 
 #### Where the trusted roots come from
 

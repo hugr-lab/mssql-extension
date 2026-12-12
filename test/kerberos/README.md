@@ -104,3 +104,29 @@ test/kerberos/
     ├── krb5.conf               # Same as kdc/krb5.conf
     └── run-tests.sh            # End-to-end smoke test driver
 ```
+
+## The strict variant (`Encrypt=Strict`, TDS 8.0; spec 098)
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.strict.yml up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.strict.yml exec -T test-client /run-tests.sh
+docker compose -f docker-compose.yml -f docker-compose.strict.yml down -v
+```
+
+The overlay adds a `certs` service (a CA, and a certificate for `sql.example.com` and for
+`gateway.example.com`), builds `sql` on SQL Server 2025 with that certificate configured (2022 on Linux took
+no strict connection), lets the gateway answer a TLS-first client inside TLS, and has the test client trust
+the CA. `run-tests.sh` then runs three more steps:
+
+| Step | What it shows |
+|---|---|
+| 7 | A Kerberos LOGIN7, fragmented, sent inside a TLS-1.3-first session whose certificate was verified, and answered by SQL Server |
+| 8 | Without the CA the handshake is refused and no LOGIN7 is sent |
+| 9 | Through the gateway: strict on the gateway and on the routed server, a certificate and a ticket for each |
+
+The limit is the stack's own: its SQL Server is not joined to a domain and answers every Kerberos login with
+18452, under TDS 7.4 too (steps 4 and 6). So these steps prove the path up to the server's login code, not
+a login the server accepted. CI runs the default stack on pull requests and this variant on pushes to
+`main` and in the release workflow (`.github/workflows/kerberos.yml`, `kerberos-strict-stack`), where a
+failed run stops the release from being published.
+
