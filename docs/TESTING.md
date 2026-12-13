@@ -169,20 +169,52 @@ MSSQL_TEST_EXCLUDE_FILE=test/strict_lane_exclusions.txt \
 - SQL Server 2022 cannot be this server: it has no `network.forcestrict`, and on Linux it took no strict
   connection at all (`specs/098-tds8-strict-pq-tls/measured/E2-strict.md`).
 
+### A database of its own for each run (issue #578)
+
+Every run against a server goes through `scripts/ci/test_db.sh run <command>`. `make integration-test`,
+`test-all`, `test-debug`, `counters-test` and CI's `integration_test.sh` all do. The script:
+
+1. draws a run id, `MSSQL_TEST_RUN` (or takes the one given: `r` and 8 hex digits -- the drop matches
+   `*_<run>`, so a short or common id would match databases no run made);
+2. makes `TestDB_<run>` from `docker/init/init.sql` and `init-transaction-tests.sql` (about 3 s), through
+   the extension itself, so any server will do, not only the docker one (of the scripts' master part, only
+   the database's own CREATE: `master.dbo.test` is the container's, which no run reads);
+3. points every DSN at it (`MSSQL_TEST_DSN`, `MSSQL_TESTDB_DSN`, the URIs, `MSSQL_TEST_DSN_TLS`,
+   `MSSQL_TEST_DB`), each with the lane's TLS options (`MSSQL_TEST_TLS_ADO` / `_URI`: `Encrypt=Strict` on the
+   strict lane, which seeds and drops through them too), and runs the command, `MSSQL_TEST_HOST` / `_PORT` /
+   `_USER` / `_PASS` exported to it;
+4. drops `TestDB_<run>` and every database and SQL login named `*_<run>` when the command ends, failed or not.
+
+A fixture database, a login, an application name a test selects sessions by, or a global temp table
+(`##…`) is named `<name>_{MSSQL_TEST_RUN}`, and a plan-cache query is limited to the run's database
+(`DB_ID()`); such a file `require-env MSSQL_TEST_RUN`. Two runs against one server -- two sessions, two
+worktrees -- no longer drop each other's tables and databases (`SET SINGLE_USER WITH ROLLBACK IMMEDIATE`),
+whose failures moved from test to test. What stays server-wide: server configuration a test sets
+(`clr_udt_raw_scan.test`'s `clr enabled`, opt-in) and `insert_returning_trigger.test`'s count of
+`#mssql_returning_%` in tempdb, which a concurrent run's RETURNING can raise for a moment. A temp table a test
+checks is found by `OBJECT_ID('tempdb..#name')`, its own session's, not by a name pattern over tempdb. A run that was
+killed leaves its databases and logins; `scripts/ci/test_db.sh down <run>` drops them.
+
 ### Running Specific Tests
 
-Run tests matching a pattern:
+Run tests matching a pattern, through the run's own database. Run directly, the script reads the server's
+`MSSQL_TEST_HOST` / `_PORT` / `_USER` / `_PASS` from the environment, else from `.env` as the Makefile does (parsed,
+never sourced), else the defaults, and exports them, so a file that `require-env`s one runs rather than skips:
 
 ```bash
 # Run only catalog tests
-build/release/test/unittest "/path/to/mssql-extension/test/sql/catalog/*" --force-reload
+scripts/ci/test_db.sh run build/release/test/unittest "/path/to/mssql-extension/test/sql/catalog/*" --force-reload
 
 # Run tests containing "basic" in name
-build/release/test/unittest "*basic*" --force-reload
+scripts/ci/test_db.sh run build/release/test/unittest "*basic*" --force-reload
 
 # Run a single test file
-build/release/test/unittest "test/sql/integration/basic_queries.test" --force-reload
+scripts/ci/test_db.sh run build/release/test/unittest "test/sql/integration/basic_queries.test" --force-reload
 ```
+
+Run without it (`make test`, a bare `unittest`), a file works against the container's `TestDB` as before,
+but the files that name anything after the run skip (no `MSSQL_TEST_RUN`; the Makefile exports it only when
+set, since an empty value would satisfy `require-env`), and a concurrent run can drop what the others use.
 
 ### Environment Variables
 
@@ -204,6 +236,7 @@ Tests require these environment variables (automatically set by `make integratio
 | `MSSQL_TEST_SERVER_CERT` | unset | Spec 098. An absolute path to the test server's OWN certificate, for `ServerCertificate` (`attach_server_certificate_live.test`, which skips without it). Set on the strict lane, where `scripts/ci/strict_server.sh certificate <container> <ca_out> <server_out>` writes it |
 | `MSSQL_TEST_TLS_URI` | `trustservercertificate=true` | The same for a URI: `...?{MSSQL_TEST_TLS_URI}`. `encrypt=strict` on the strict lane |
 | `MSSQL_TEST_TLS_SECRET` | `trust_server_certificate true` | The same for a secret's parameter list. `encrypt 'strict'` on the strict lane |
+| `MSSQL_TEST_RUN` | (drawn by `test_db.sh`) | The run's id: its database is `TestDB_<run>`, its fixture databases and logins `*_<run>`; `test_db.sh` points every DSN above at `TestDB_<run>` |
 
 **Azure AD Test Environment Variables:**
 

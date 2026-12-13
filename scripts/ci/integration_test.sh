@@ -100,6 +100,10 @@ export MSSQL_TEST_CONNECTION_STRING="${MSSQL_TEST_CONNECTION_STRING:-$MSSQL_TEST
 # there is nothing to opt into. check_require_env.sh now requires the export in
 # both lanes, and will fail if this line is removed.
 export MSSQL_TEST_DSN_TLS="${MSSQL_TEST_DSN_TLS:-mssql://${MSSQL_TEST_USER}:${MSSQL_TEST_PASS}@${MSSQL_TEST_HOST}:${MSSQL_TEST_PORT}/${MSSQL_TEST_DB}${URI_TLS_EXPLICIT}}"
+# Issue #578: the suite runs in a database of its own, TestDB_<run>, which test_db.sh makes from
+# docker/init and drops afterwards; it points every DSN above at it. The run's id also names the
+# fixture databases and logins the tests create. A caller-supplied id wins (two lanes on one server).
+export MSSQL_TEST_RUN="${MSSQL_TEST_RUN:-r$(od -An -N4 -tx4 /dev/urandom | tr -d ' \n')}"
 
 if [[ -z "$DUCKDB_CLI" ]] || [[ -z "$EXTENSION_PATH" ]]; then
     echo "ERROR: Both arguments required" >&2
@@ -205,21 +209,14 @@ if [[ ! -x "$UNITTEST_BIN" ]]; then
 fi
 
 echo "Runner: $UNITTEST_BIN"
-echo "  MSSQL_TEST_DSN:   Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=***${DSN_TLS}"
-echo "  MSSQL_TESTDB_DSN: Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=***${DSN_TLS}"
+echo "  Server:   ${MSSQL_TEST_HOST},${MSSQL_TEST_PORT} as ${MSSQL_TEST_USER}"
+echo "  TLS:      ${MSSQL_TEST_TLS_ADO}"
+echo "  Database: TestDB_${MSSQL_TEST_RUN}, made from docker/init by test_db.sh and dropped after the run (issue #578)"
 echo ""
 
-# Fail if the seed is missing rather than letting every test skip or fail one by one.
-if ! "$DUCKDB_CLI" --unsigned -c "
-LOAD '$EXTENSION_PATH';
-ATTACH '${MSSQL_TESTDB_DSN}' AS seedcheck (TYPE mssql);
-SELECT count(*) FROM seedcheck.dbo.TestSimplePK;
-" > "$TEMP_SQL.seed" 2>&1; then
-    cat "$TEMP_SQL.seed" >&2
-    echo "ERROR: TestDB is missing or unseeded - apply docker/init/init.sql first." >&2
-    echo "       The .test files expect that seed data; without it they fail, not skip." >&2
-    exit 1
-fi
+# The suite reads no container TestDB any more: test_db.sh seeds the run's own database from docker/init and
+# checks that seed itself (issue #578). The check that stood here passed the DSN, password included, on the
+# CLI's command line.
 
 cd "$REPO_ROOT"
 
@@ -240,6 +237,7 @@ cd "$REPO_ROOT"
 # integration-test-2025) runs test/sql/types_2025 alone, whose files need the 2025 types and skip
 # elsewhere (require-env MSSQL_TEST_SQLSERVER_2025); it sets MSSQL_MIN_TEST_CASES to their count.
 # Not `exec`: that replaces this shell, and its EXIT trap (the temporary SQL files) never ran (review of #729).
-"$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
+MSSQL_TEST_DUCKDB="$DUCKDB_CLI" MSSQL_TEST_EXTENSION="$EXTENSION_PATH" "$SCRIPT_DIR/test_db.sh" run \
+    "$SCRIPT_DIR/run_sql_suite.sh" "$UNITTEST_BIN" "${MSSQL_TEST_SUITE_DIR:-test/sql}" \
     "${MSSQL_MIN_TEST_CASES:-165}" "Integration Test"
 exit $?
