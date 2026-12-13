@@ -40,27 +40,31 @@ export MSSQL_TEST_DB="${MSSQL_TEST_DB:-master}"
 # getting these wrong makes the suite pass by doing nothing. Keep in sync with the Makefile.
 # TrustServerCertificate on every default that reaches the CI SQL Server: it runs
 # on its self-generated certificate, and since spec 074 the extension verifies the
-# server certificate by default. A caller-supplied value wins and must say so itself.
+# server certificate by default. The suite below runs through test_db.sh, which rebuilds every one for the
+# run's own database (issue #578): a caller's value does not reach it and is only noted. The exports stay
+# because scripts/ci/check_require_env.sh asks this file for each variable a .test file gates on.
 # Spec 098, the strict lane: MSSQL_TEST_STRICT=1 makes every default below Encrypt=Strict and takes
 # TrustServerCertificate out (strict always verifies; the two together are refused). The server is then
 # one prepared by scripts/ci/strict_server.sh, and SSL_CERT_FILE names its CA. Every variable a .test
 # file can take its connection from is covered, because on a server with Force Strict Encryption on a
 # file that still connects the old way fails: nothing here may be left to connect TDS 7.x by default.
+# Issue #578: test_db.sh points every connection variable at TestDB_<run>, rebuilt from the server's host, port,
+# user, password and the lane's TLS options. A connection string handed in from outside is said, not checked
+# (review of #768: the strict lane refused a non-strict one that test_db.sh would have replaced anyway).
+for preset in MSSQL_TEST_DSN MSSQL_TESTDB_DSN MSSQL_TEST_URI MSSQL_TESTDB_URI MSSQL_TEST_SERVER \
+    MSSQL_TEST_CONNECTION_STRING MSSQL_TEST_DSN_TLS; do
+    if [[ -n "${!preset:-}" ]]; then
+        echo "NOTE: $preset is set by the caller; test_db.sh replaces it with the run's own database (TestDB_<run>)." >&2
+    fi
+done
 MSSQL_TEST_STRICT="${MSSQL_TEST_STRICT:-}"
 if [[ "$MSSQL_TEST_STRICT" == "1" ]]; then
     if [[ -z "${SSL_CERT_FILE:-}" ]] || [[ ! -f "$SSL_CERT_FILE" ]]; then
         echo "ERROR: MSSQL_TEST_STRICT=1 needs SSL_CERT_FILE, the strict server's CA (strict_server.sh)" >&2
         exit 1
     fi
-    # A connection string handed in from outside wins over the defaults below. On this lane one that is
-    # not strict would run its files over TDS 7.x under a banner that says strict (review of #729): refused.
-    for preset in MSSQL_TEST_DSN MSSQL_TESTDB_DSN MSSQL_TEST_URI MSSQL_TESTDB_URI MSSQL_TEST_SERVER; do
-        value="${!preset:-}"
-        if [[ -n "$value" ]] && ! grep -qi 'encrypt=strict' <<< "$value"; then
-            echo "ERROR: MSSQL_TEST_STRICT=1, and $preset is set without Encrypt=Strict. Unset it, or make it strict." >&2
-            exit 1
-        fi
-    done
+    # A connection string handed in from outside cannot make a file connect TDS 7.x here (review of #729):
+    # test_db.sh replaces it with the run's own, which takes this lane's Encrypt=Strict (above).
     DSN_TLS=";Encrypt=Strict"
     URI_TLS="?encrypt=strict"
     URI_TLS_EXPLICIT="?encrypt=strict"
