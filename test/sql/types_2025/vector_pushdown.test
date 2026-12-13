@@ -6,6 +6,8 @@
 #   MSSQL_TESTDB_DSN           - Connection string to the test database
 #   MSSQL_TEST_SQLSERVER_2025  - set when the server is SQL Server 2025 (the 2025 CI job); the file
 #                                skips on 2022, which has no vector type
+#   MSSQL_TEST_RUN             - the run's id (scripts/ci/test_db.sh): the plan-cache probes read the run's
+#                                database only (t.dbid = DB_ID()), as #768 made them elsewhere
 #
 # X1c (measured/X1c-X1d.md): the server computes in float32; a row whose components overflow fails its
 # euclidean / dot with 8115 and gets a cosine of 1.0 or 0.0, a zero vector a cosine of 1.0 (DuckDB: NaN).
@@ -17,6 +19,8 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 require-env MSSQL_TEST_SQLSERVER_2025
+
+require-env MSSQL_TEST_RUN
 
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS vpd (TYPE mssql);
@@ -545,10 +549,10 @@ RESET mssql_scan_parameterize_filters;
 
 # --- what reaches the server. Each check below first frees the cached plans of statements over vpd_t.
 statement ok
-CREATE OR REPLACE MACRO vpd_free() AS (SELECT mssql_exec('vpd', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vpd[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+CREATE OR REPLACE MACRO vpd_free() AS (SELECT mssql_exec('vpd', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vpd[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
 
 statement ok
-CREATE OR REPLACE MACRO vpd_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vpd', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vpd[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''') WHERE t LIKE pattern);
+CREATE OR REPLACE MACRO vpd_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vpd', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vpd[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
 
 statement ok
 SELECT vpd_free();
