@@ -16,6 +16,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_scan_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/planner/expression.hpp"
 
 #include <memory>
 #include <mutex>
@@ -27,6 +28,13 @@ namespace duckdb {
 class ExtensionLoader;
 namespace mssql {
 namespace backup {
+
+//! Spec 088 task 7c: a filter of the query on one of the table's columns, read for the rowgroup elimination (not taken:
+//! it stays in the plan, DuckDB applies it to every row).
+struct RowgroupFilter {
+	int32_t column_id = 0;		  // the catalog column it reads
+	unique_ptr<Expression> expr;  // as the optimizer gave it: the column a column reference
+};
 
 struct ScanBindData : public TableFunctionData {
 	//! The function the call named, for what it says: mssql_backup_scan, or mssql_backup_catalog (schema sys).
@@ -107,14 +115,35 @@ struct ScanBindData : public TableFunctionData {
 		copy->unread = unread;
 		copy->table_entry = table_entry;
 		copy->attached = attached;
+		for (const auto &f : rowgroup_filters) {
+			RowgroupFilter c;
+			c.column_id = f.column_id;
+			c.expr = f.expr->Copy();
+			copy->rowgroup_filters.push_back(std::move(c));
+		}
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		const auto &other = other_p.Cast<ScanBindData>();
+		if (rowgroup_filters.size() != other.rowgroup_filters.size()) {
+			return false;  // under other filters a scan reads other rowgroups
+		}
+		for (size_t i = 0; i < rowgroup_filters.size(); i++) {
+			if (rowgroup_filters[i].column_id != other.rowgroup_filters[i].column_id ||
+				!rowgroup_filters[i].expr->Equals(*other.rowgroup_filters[i].expr)) {
+				return false;
+			}
+		}
 		return paths == other.paths && diff == other.diff && at.Same(other.at) && schema == other.schema &&
 			   table == other.table && max_threads == other.max_threads && max_memory == other.max_memory &&
 			   fuzzy == other.fuzzy && recovery == other.recovery && Forms() == other.Forms();
 	}
+	//! Spec 088 task 7c: the query's filters on the table's columns (PushdownComplexFilter), by which Init rules out a
+	//! clustered columnstore's compressed rowgroups. Not serialized: a plan deserialized reads every rowgroup, its
+	//! filters still above it. DuckDB's common-subplan optimizer matches plans by their serialized bytes, so two scans
+	//! under other filters match; it shares no plan of one operator, and a larger one holding this scan holds the
+	//! LogicalFilter right above it, which keeps these filters (none is taken): the two differ. Equals compares them.
+	std::vector<RowgroupFilter> rowgroup_filters;
 	//! Every EXECUTE binds again: the file is read at bind.
 	bool SupportStatementCache() const override {
 		return false;

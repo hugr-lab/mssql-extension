@@ -32,6 +32,7 @@
 #include "backup/columnstore/cs_values.hpp"
 #include "backup/columnstore/cs_vectors.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
 
 #include <atomic>
 #include <functional>
@@ -216,6 +217,14 @@ private:
 	std::vector<RowgroupNote> notes_;
 	uint64_t held_bytes_ = 0;
 };
+
+//! Spec 088 task 7c: segment `s`'s values as statistics of column `column_id` read as `forms` reads it (the scan's
+//! type): its min and max (`min_data_id` / `max_data_id`, in the values' domain under encodings 1, 2 and 4: E5's) put
+//! in the column's record form and staged through its kernel, as its values are; NULLs where it has them. None under
+//! encodings 3 and 5 (the ids; none), for a column of no canonical form, or where a bound reads as NULL (outside the
+//! type's range: D8).
+unique_ptr<BaseStatistics> SegmentStatistics(const CatalogTable &table, int32_t column_id, const TypeForms &forms,
+											 const Segment &s);
 
 //! The hbcolid each column id of `columnstore` (a partition's columnstore rowset) is stored under.
 std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t object_id, uint64_t columnstore);
