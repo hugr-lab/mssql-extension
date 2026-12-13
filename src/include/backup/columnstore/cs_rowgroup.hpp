@@ -218,13 +218,30 @@ private:
 	uint64_t held_bytes_ = 0;
 };
 
-//! Spec 088 task 7c: segment `s`'s values as statistics of column `column_id` read as `forms` reads it (the scan's
-//! type): its min and max (`min_data_id` / `max_data_id`, in the values' domain under encodings 1, 2 and 4: E5's) put
-//! in the column's record form and staged through its kernel, as its values are; NULLs where it has them. None under
-//! encodings 3 and 5 (the ids; none), for a column of no canonical form, or where a bound reads as NULL (outside the
-//! type's range: D8).
-unique_ptr<BaseStatistics> SegmentStatistics(const CatalogTable &table, int32_t column_id, const TypeForms &forms,
-											 const Segment &s);
+//! Spec 088 task 7c: a column's segments' values as statistics of the column read as `forms` reads it (the scan's
+//! type). Made once for a scan's filter on the column, asked for each rowgroup's segment: its stager and chunk built at
+//! the first segment that has bounds, then reused (the review of #763: they were built for every rowgroup and filter).
+class SegmentBounds {
+public:
+	SegmentBounds(const CatalogTable &table, int32_t column_id, const TypeForms &forms);
+
+	//! Segment `s`'s: its min and max (`min_data_id` / `max_data_id`, in the values' domain under encodings 1, 2 and 4:
+	//! E5's) put in the column's record form and staged through its kernel, as its values are; NULLs where it has
+	//! them. None under encodings 3 and 5 (the ids; none), for a column of no canonical form or of a type whose
+	//! statistics hold no min and max, or where a bound reads as NULL (outside the type's range: D8).
+	unique_ptr<BaseStatistics> Statistics(const Segment &s);
+
+private:
+	const CatalogTable &table_;
+	const int32_t column_id_;
+	const TypeForms forms_;
+	RecordForm form_;
+	bool usable_ = false;  // a column of the table, of a canonical form; until the stager says its type
+	unique_ptr<RecordStager> stager_;
+	LogicalType type_;
+	DataChunk bounds_;
+	std::vector<uint8_t> records_;
+};
 
 //! The hbcolid each column id of `columnstore` (a partition's columnstore rowset) is stored under.
 std::map<int32_t, int32_t> HbColIds(const BootstrapTables &tables, int32_t object_id, uint64_t columnstore);

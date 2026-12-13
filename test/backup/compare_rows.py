@@ -88,6 +88,55 @@ def lsn_text(value):
     return f"{n // 10**15:08X}:{(n // 10**5) % 10**10:08X}:{n % 10**5:04X}"
 
 
+BOUNDED = ("BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE", "DECIMAL", "DATE",
+           "TIME", "TIMESTAMP")
+# The server's types read as one of BOUNDED: the integers, bit, real / float, decimal / numeric, money, the dates and
+# times (sys.types' system_type_id).
+BOUNDED_SERVER_TYPES = {48, 52, 56, 127, 104, 59, 62, 106, 108, 60, 122, 40, 41, 61, 58, 42, 43}
+COMPARISONS = ("=", "<", "<=", ">", ">=")
+
+
+def check_rowgroup_bounds(session, scan, columns, where):
+    """Spec 088 task 7c: a compressed rowgroup ruled out by its segment's min and max must hold no row the filter
+    passes, on every server's metadata. Each numeric, date and time column is filtered by every comparison at its own
+    min and max and at each compressed rowgroup's (the review of #763: a rowgroup whose metadata bound is narrower than
+    its values passed while the column's extreme lay in another rowgroup): the count through the scan (rowgroups ruled
+    out) against the same over the scan under a LIMIT (no filter reaches it, none ruled out). Two queries a column. A
+    compressed row's _mssql_rid is 0x02 ‖ u64 rowset ‖ u32 rowgroup ‖ u32 tuple (D3): its first 13 bytes name its
+    rowgroup. The failures, as lines."""
+    failures = []
+    for c in columns:
+        if not c["decodable"] or int(c["system_type_id"]) not in BOUNDED_SERVER_TYPES:
+            continue
+        name = ident(c["name"])
+        ok, b = session.query(
+            f"SELECT min({name})::VARCHAR AS lo, max({name})::VARCHAR AS hi, typeof(any_value({name})) AS t, "
+            f"(SELECT list(DISTINCT k) FROM (SELECT unnest([min({name}), max({name})])::VARCHAR AS k FROM {scan} "
+            f"WHERE starts_with(hex(_mssql_rid), '02') GROUP BY left(hex(_mssql_rid), 26))) AS rowgroups "
+            f"FROM {scan}")
+        if not ok:
+            failures.append(f"{where}: the bounds of {c['name']}: {b.splitlines()[0] if b else 'failed'}")
+            continue
+        t = str(b[0]["t"])
+        if b[0]["lo"] is None or not t.startswith(BOUNDED) or t.startswith("TIME WITH"):
+            continue
+        bounds = sorted({b[0]["lo"], b[0]["hi"]} | {k for k in (b[0]["rowgroups"] or []) if k is not None})
+        checks = [(bound, op) for bound in bounds for op in COMPARISONS]
+        keys = [f"{name} {op} CAST({sql_string(bound)} AS {t})" for bound, op in checks]
+        ok, e = session.query(
+            "SELECT [" + ", ".join(f"(SELECT count(*) FROM {scan} WHERE {k})" for k in keys) + "] AS ruled, "
+            "(SELECT [" + ", ".join(f"count(*) FILTER (WHERE {k})" for k in keys) + "] "
+            f"FROM (SELECT {name} FROM {scan} LIMIT 9223372036854775807)) AS every")
+        if not ok:
+            failures.append(f"{where}: rowgroups ruled out by {c['name']}: {e.splitlines()[0] if e else 'failed'}")
+            continue
+        for (bound, op), ruled, every in zip(checks, e[0]["ruled"], e[0]["every"]):
+            if ruled != every:
+                failures.append(f"{where}: rowgroups ruled out by {c['name']} {op} {bound}: {ruled} rows read, "
+                                f"{every} pass")
+    return failures
+
+
 def compare_log(session, args, paths):
     """mssql_backup_transaction_records against fn_dump_dblog: 0 when every record agrees."""
     server_files = [f for f in args.log.split(",") if f]
@@ -380,32 +429,10 @@ def main():
                     status = "DIFF"
                     failures.append(f"{where}: _mssql_lob in {lob[0]['compressed_maps']} compressed rows, which "
                                     f"have none")
-                # Spec 088 task 7c: a compressed rowgroup ruled out by its segment's min and max must hold no row the
-                # filter passes, on every server's metadata. Each numeric, date and time column filtered at its own
-                # min and max: the count through the scan (rowgroups ruled out) against the same over the scan under a
-                # LIMIT (no filter reaches it, none ruled out).
-                bounded = ("BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE",
-                           "DECIMAL", "DATE", "TIME", "TIMESTAMP")
-                for c in columns:
-                    if not c["decodable"]:
-                        continue
-                    name = ident(c["name"])
-                    ok_b, b = session.query(f"SELECT min({name})::VARCHAR AS lo, max({name})::VARCHAR AS hi, "
-                                            f"typeof(any_value({name})) AS t FROM {scan}")
-                    if not ok_b or b[0]["lo"] is None or not str(b[0]["t"]).startswith(bounded) or \
-                            str(b[0]["t"]).startswith("TIME WITH"):
-                        continue
-                    for bound in (b[0]["lo"], b[0]["hi"]):
-                        k = f"CAST({sql_string(bound)} AS {b[0]['t']})"
-                        for op in ("=", "<", "<=", ">", ">="):
-                            ok_e, e = session.query(
-                                f"SELECT (SELECT count(*) FROM {scan} WHERE {name} {op} {k}) AS ruled, "
-                                f"(SELECT count(*) FROM (SELECT {name} FROM {scan} LIMIT 9223372036854775807) "
-                                f"WHERE {name} {op} {k}) AS every")
-                            if not ok_e or e[0]["ruled"] != e[0]["every"]:
-                                status = "DIFF"
-                                failures.append(f"{where}: rowgroups ruled out by {c['name']} {op} {bound}: "
-                                                f"{e if not ok_e else e[0]}")
+                ruled_out = check_rowgroup_bounds(session, scan, columns, where)
+                if ruled_out:
+                    status = "DIFF"
+                    failures.extend(ruled_out)
             else:
                 ok, lob = session.query(f"SELECT count(*) AS n, count(_mssql_lob) AS maps FROM {scan}")
                 ok_long, long_rows = (session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(long_sql)})")
