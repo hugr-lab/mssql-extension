@@ -84,7 +84,8 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 //! CheckFuzzyUnits with the tail of `catalog`'s backup read for the statement (stage 5), through its files:
 //! what every function that reads a table's pages does before it reads them. A tail that cannot be read
 //! leaves the status unknown: refused under 'error', said under 'warn' (naming `given`, the table as the
-//! call named it).
+//! call named it). A file that changed under the statement is an error whatever the mode (review of #755), as
+//! in CheckFuzzyUnits.
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
 						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
 						 const std::string &not_recovered = std::string());

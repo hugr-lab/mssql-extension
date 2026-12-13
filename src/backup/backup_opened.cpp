@@ -1663,6 +1663,10 @@ std::shared_ptr<const RecoveredTable> StatementRecoveredTable(ClientContext &con
 const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement &opened, const char *function) {
 	try {
 		return &StatementTail(context, opened);
+	} catch (FileChangedError &e) {
+		// An error, as everywhere in the reader: no page of a file that changed under the statement is an answer, so
+		// no row of it is given with a status unknown (review of #755); worded with the function's name.
+		throw InvalidInputException("%s: %s", function, e.what());
 	} catch (FormatError &e) {
 		DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
 						   e.what());

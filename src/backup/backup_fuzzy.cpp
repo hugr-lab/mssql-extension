@@ -242,6 +242,10 @@ private:
 PageState CopyOf(const PageStore &pages, uint64_t key, Page &copy) {
 	try {
 		return pages.Fetch(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), copy);
+	} catch (FileChangedError &) {
+		// The file changed under the statement: no page of it is an answer (recovery's CopyOf throws it too), and
+		// read as Pending its status would be kept for the entry's life by FuzzinessMemo (review of #755's fix).
+		throw;
 	} catch (FormatError &) {
 		return PageState::Pending;	// a live page whose copy the backup lacks or misnames: none of it holds
 	}

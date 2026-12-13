@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "backup/backup_function_common.hpp"
 #include "backup/backup_opened.hpp"
 #include "connection/mssql_settings.hpp"
 #include "duckdb.hpp"
@@ -217,6 +218,44 @@ int main() {
 		}
 		Check(prefetched_same, "Prefetch, in one group or a group per unit, answers every table as FuzzinessOf");
 		Check(failure_kept_nothing, "a Prefetch whose read fails throws and keeps nothing");
+
+		// Review of #755: a status read that fails is the tail's failure -- said under 'warn', refused under 'error'
+		// -- but a file that changed under the statement is an error whatever the mode, named with the function, as
+		// everywhere in the reader.
+		std::vector<uint64_t> changed_units;
+		for (const auto &table : catalog->Model().tables) {
+			if (table.name == "changed") {
+				changed_units = BaseUnitsOf(table);
+			}
+		}
+		const UnitRecords changed_file = [](const std::vector<uint64_t> &,
+											const std::function<void(const LogRecord &)> &) {
+			throw FileChangedError("backup file \"test\": a read returned less: the file changed while it was open");
+		};
+		const auto outcome = [&](FuzzyMode mode, const UnitRecords &how) -> std::string {
+			try {
+				CheckFuzzyUnits(context, tail, *catalog->pages->store, changed_units, "dbo.changed", mode, "test_fn",
+								how);
+				return "returned";
+			} catch (FormatError &) {
+				return "a format error, unworded";
+			} catch (std::exception &e) {
+				const std::string message = e.what();
+				if (message.find("test_fn: dbo.changed") == std::string::npos) {
+					return "refused, unnamed: " + message;
+				}
+				return message.find("changed while it was open") != std::string::npos ? "refused: file changed"
+																					  : "refused: tail not read";
+			}
+		};
+		Check(!changed_units.empty() && outcome(FuzzyMode::Warn, failing) == "returned" &&
+				  outcome(FuzzyMode::Error, failing) == "refused: tail not read",
+			  "a status read that fails: said under 'warn', refused under 'error' (" +
+				  outcome(FuzzyMode::Error, failing) + ")");
+		Check(outcome(FuzzyMode::Warn, changed_file) == "refused: file changed" &&
+				  outcome(FuzzyMode::Error, changed_file) == "refused: file changed",
+			  "a file changed under the statement: an error named with the function, whatever the mode (" +
+				  outcome(FuzzyMode::Warn, changed_file) + ")");
 	}
 
 	{

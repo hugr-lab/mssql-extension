@@ -193,10 +193,14 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 	try {
 		fuzzy = memo ? memo->Of(tail, units, pages, records, budget, hold)
 					 : FuzzinessOf(tail, units, pages, records, budget, hold);
+	} catch (FileChangedError &e) {
+		// A file changed under the statement: no page of it answers after that, as everywhere in the reader (review
+		// of #755) -- an error, worded with the function's name, whatever the mode.
+		throw InvalidInputException("%s: %s: %s", function, name, e.what());
 	} catch (FormatError &e) {
-		// The status reads the tail again (its units' records through the map): a remote file changed or cut short
-		// since the first read fails here, and is the tail's failure, worded as CheckStatementFuzzy words it (review
-		// of #748: it left with no function's name and failed a read under 'warn').
+		// The status reads the tail again (its units' records through the map): what fails there is the tail's
+		// failure, worded as CheckStatementFuzzy words it (review of #748: it left with no function's name and failed
+		// a read under 'warn'). A file that changed under the statement is not: it is thrown above.
 		if (mode == FuzzyMode::Error) {
 			throw InvalidInputException(
 				"%s: %s: the backup's log tail is not read, so whether the table is consistent is unknown "
@@ -236,6 +240,9 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	const FuzzySummary *tail = nullptr;
 	try {
 		tail = &StatementTail(context, catalog.opened);
+	} catch (FileChangedError &e) {
+		// A file changed under the statement is an error, never a status unknown (review of #755).
+		throw InvalidInputException("%s: %s: %s", function, given, e.what());
 	} catch (FormatError &e) {
 		// The status unknown: refused when the call asks for a consistent table, else said and read.
 		if (mode == FuzzyMode::Error) {
@@ -259,6 +266,8 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 	std::string why;
 	try {
 		tail = &StatementTail(context, opened);
+	} catch (FileChangedError &) {
+		throw;	// the file changed: that is the error, not the page's (review of #755)
 	} catch (FormatError &t) {
 		why = std::string("; the backup's log tail is not read: ") + t.what();
 	}
