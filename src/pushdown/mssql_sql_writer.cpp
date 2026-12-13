@@ -7,6 +7,7 @@
 #include "mssql_counters.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
 #include "pushdown/mssql_order_term.hpp"
+#include "pushdown/mssql_vector_distance.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 
@@ -293,9 +294,26 @@ bool GroupsOrAggregates(const SelectNode &select) {
 	return false;
 }
 
+// Spec 094 P1b: a vector distance as a result column sends a float a row, where the scan would send the vector.
+bool SelectsVectorDistance(const SelectNode &select) {
+	for (auto &item : select.select_list) {
+		VectorMetric metric;
+		bool negated;
+		if (item->GetExpressionClass() == ExpressionClass::FUNCTION &&
+			VectorDistanceByName(StringUtil::Lower(item->Cast<FunctionExpression>().FunctionName().GetIdentifierName()),
+								 metric, negated)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool SelectGains(const SelectNode &select, const SQLWriter::QualificationProbe *probe) {
 	// QUALIFY drops rows after a window the scan path computes here (PR E2).
 	if (select.qualify) {
+		return true;
+	}
+	if (SelectsVectorDistance(select)) {
 		return true;
 	}
 	if (FiltersDerivedWindow(select)) {

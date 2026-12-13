@@ -860,33 +860,10 @@ static bool DistanceOrderTerms(ClientContext &context, const BoundOrderByNode &o
 	};
 	const auto lo = guard.lo > 0 ? as_double(guard.lo) : string();
 	const auto hi = as_double(guard.hi);
-	string null_tests;
-	string inside;
-	for (const auto *operand : {&left, &right}) {
-		if (!operand->is_column) {
-			continue;
-		}
-		null_tests += (null_tests.empty() ? "" : " OR ") + operand->sql + " IS NULL";
-		const auto norm = "VECTOR_NORM(" + operand->sql + ", 'norminf')";
-		inside += (inside.empty() ? "" : " AND ") +
-				  (lo.empty() ? norm + " <= " + hi : norm + " BETWEEN " + lo + " AND " + hi);
-	}
-	auto distance =
-		string("VECTOR_DISTANCE('") + mssql::VectorMetricName(call.metric) + "', " + left.sql + ", " + right.sql + ")";
-	if (call.negated) {
-		distance = "-" + distance;	// the inner product: 'dot' is its negation
-	}
-	// The classes first: the values in the direction asked, then the rows outside the guard -- at the end in
-	// either direction, so they take no place of a value in TOP (k) (owner, 2026-12-10) -- and NULL where the
-	// query says.
-	const bool descending = order.type == OrderType::DESCENDING;
-	const bool nulls_first = null_order == OrderByNullType::NULLS_FIRST;
-	const int values_rank = nulls_first ? 1 : 0;
-	const int outside_rank = nulls_first ? 2 : 1;
-	const int null_rank = nulls_first ? 0 : 2;
-	out_terms = "CASE WHEN " + null_tests + " THEN " + std::to_string(null_rank) + " WHEN NOT (" + inside + ") THEN " +
-				std::to_string(outside_rank) + " ELSE " + std::to_string(values_rank) + " END ASC, CASE WHEN " +
-				inside + " THEN " + distance + " END" + (descending ? " DESC" : " ASC");
+	const auto sql = mssql::BuildVectorDistanceSql(call.metric, call.negated, left.sql, left.is_column, right.sql,
+												   right.is_column, lo, hi);
+	out_terms = mssql::VectorDistanceOrderTerms(sql, order.type == OrderType::DESCENDING,
+												null_order == OrderByNullType::NULLS_FIRST);
 	return true;
 }
 

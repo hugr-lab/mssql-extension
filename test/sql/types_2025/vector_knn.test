@@ -19,8 +19,10 @@ require-env MSSQL_TESTDB_DSN
 
 require-env MSSQL_TEST_SQLSERVER_2025
 
+# The catalog scan's path: a kNN pushed whole by the remote-pushdown writer is vector_writer.test's (P1b), which would
+# take these statements first.
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS vkn (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS vkn (TYPE mssql, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('vkn', 'DROP TABLE IF EXISTS dbo.vkn_t; CREATE TABLE dbo.vkn_t (id int NOT NULL PRIMARY KEY, v vector(4) NULL, w vector(4) NULL)');

@@ -5,10 +5,13 @@
 #include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/result_modifier.hpp"
@@ -270,6 +273,8 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		// The ORDER BY rule: a SELECT's own ORDER BY that the server would order otherwise is DuckDB's, above the
 		// vehicle (WrittenQuery::sorted_in_duckdb; VehicleNodeFor).
 		options.sort_in_duckdb = true;
+		// Spec 094 P1b: the scan's answer (mssql::VectorDistancePushdown) for a statement pushed whole.
+		options.vector_distances = LoadVectorPushdown(*resolved[0].context) && ReadsVectorBytes();
 	}
 	mssql::SQLWriter writer(options, [&](const BaseTableRef &ref, mssql::WriterTable &table) {
 		for (idx_t i = 0; i < refs.size(); i++) {
@@ -574,18 +579,45 @@ unique_ptr<TableRef> MSSQLCatalog::VehicleFor(mssql::WrittenQuery &written) {
 	for (auto &type : written.cast_types) {
 		casts = casts || type.id() != LogicalTypeId::INVALID;
 	}
-	if (!casts) {
+	if (!casts && written.restored.empty()) {
 		return std::move(ref);
 	}
 	// A result column no wire type decodes into -- SUM over integers, HUGEINT
 	// in DuckDB, decimal(38,0) on the server -- is cast after the read, in a
 	// projection over the call: `SELECT c1, CAST(c2 AS HUGEINT) AS c2 FROM …`.
+	// Spec 094 P1b: a vector distance's rows outside the guard take DuckDB's value, computed there over the hidden
+	// copies of their vectors (`CASE WHEN h IS NOT NULL THEN <the query's call over h> ELSE d END`), which the
+	// projection then leaves out.
+	const idx_t visible =
+		written.visible_columns == DConstants::INVALID_INDEX ? written.column_names.size() : written.visible_columns;
 	auto select = make_uniq<SelectNode>();
-	for (idx_t i = 0; i < written.column_names.size(); i++) {
+	for (idx_t i = 0; i < visible; i++) {
 		const Identifier name(written.column_names[i]);
 		unique_ptr<ParsedExpression> column = make_uniq<ColumnRefExpression>(name);
 		if (written.cast_types[i].id() != LogicalTypeId::INVALID) {
 			column = make_uniq<CastExpression>(written.cast_types[i], std::move(column));
+		}
+		for (auto &restored : written.restored) {
+			if (restored.position != i) {
+				continue;
+			}
+			unique_ptr<ParsedExpression> held;
+			for (auto &hidden : restored.hidden) {
+				unique_ptr<ParsedExpression> test = make_uniq<OperatorExpression>(
+					ExpressionType::OPERATOR_IS_NOT_NULL, make_uniq<ColumnRefExpression>(Identifier(hidden)));
+				if (held) {
+					test = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(held),
+															std::move(test));
+				}
+				held = std::move(test);
+			}
+			auto restore = make_uniq<CaseExpression>();
+			CaseCheck check;
+			check.when_expr = std::move(held);
+			check.then_expr = restored.value->Copy();
+			restore->CaseChecksMutable().push_back(std::move(check));
+			restore->ElseMutable() = std::move(column);
+			column = std::move(restore);
 		}
 		column->SetAlias(name);
 		select->select_list.push_back(std::move(column));

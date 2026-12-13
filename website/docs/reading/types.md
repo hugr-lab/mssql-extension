@@ -208,12 +208,24 @@ every distance. So does a catalog attached with `mssql_vector_support` off, or o
 feature: it reads a float32 vector as text, some elements one unit in the last place from the stored value, and the
 bound covers two computations over the same values only. The same holds for the nearest neighbours below.
 
-**Nearest neighbours.** With `SET mssql_order_pushdown = true`, `ORDER BY` a distance `LIMIT k` asks the server
-for the k nearest rows (`TOP (k)` by `VECTOR_DISTANCE`), and DuckDB orders those k by its own distances. Which
-rows are the k nearest can differ from DuckDB's own answer only where two distances lie within float32 rounding
-of each other. A row whose components are too large for the server's float32 arithmetic (and, for a cosine, a
-zero vector or one whose components are too small) comes after every row with a distance, in either direction,
-so it is not among the k unless fewer such rows remain; NULL rows come where the query puts them.
+**Nearest neighbours and distances in the result.** A query that selects a distance of a float32 `vector(n)` column
+and a constant `FLOAT[n]` (or of two such columns of the table), or orders by one, such as
+`SELECT id, array_cosine_distance(embedding, q) AS d FROM db.dbo.docs ORDER BY d LIMIT 10`, is sent to SQL Server
+whole (remote pushdown, on by default): the server picks the k nearest rows (`TOP (k)` by `VECTOR_DISTANCE`) and
+returns their distances, so the other rows do not travel, nor the vectors but for the rows below. The rows come in the server's order with
+the server's distances, which can differ from DuckDB's in the last bits; which rows are the k nearest can differ
+from DuckDB's own answer only where two distances lie within float32 rounding of each other. A row whose components
+are too large for the server's float32 arithmetic (and, for a cosine, a zero vector or one whose components are too
+small) gets DuckDB's distance, computed from its vector, and comes after every row with a distance, in either
+direction, so it is not among the k unless fewer such rows remain; NULL rows come where the query puts them. The
+distance must be a result column or an `ORDER BY` key of its own: inside an expression (`1 - array_cosine_distance(…)`),
+a condition, `DISTINCT`, `GROUP BY` or a window, as a result column of a subquery, and with a prepared statement's
+`$1` as the vector, it is computed by DuckDB (a condition goes as the filter above); a subquery ordered by one, such
+as a kNN inside `IN (…)`, is sent as a query of its own.
+
+With remote pushdown off for the catalog (`remote_pushdown false`), `SET mssql_order_pushdown = true` makes
+`ORDER BY` a distance `LIMIT k` ask the server for the k nearest rows the same way, a prepared statement's vector
+included, and DuckDB then orders those k by its own distances.
 
 ### Legacy LOB Types
 
