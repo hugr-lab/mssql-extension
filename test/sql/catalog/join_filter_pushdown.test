@@ -10,10 +10,13 @@
 # dropped: the join re-checks every row. mssql_join_filter_pushdown = false restores issue #758's rule.
 # Environment variables required:
 #   MSSQL_TESTDB_DSN
+#   MSSQL_TEST_RUN - the run's id (scripts/ci/test_db.sh): the plan-cache probes read the run's database only
 
 require mssql
 
 require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
 
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS jfp (TYPE mssql);
@@ -332,7 +335,7 @@ SELECT count(*) FROM jfp.dbo.jfp_f p JOIN (SELECT * FROM (VALUES (1.5::FLOAT), (
 1
 
 query II
-WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]f]%'' AND t.text NOT LIKE N''%dm_exec%'''))
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]f]%'' AND t.text NOT LIKE N''%dm_exec%'' AND t.dbid = DB_ID()'))
 SELECT
   count(*) FILTER (WHERE sql_text LIKE '%[jfp_f] WHERE %([f] >= @p0)%' AND sql_text NOT LIKE '%<=%') >= 1,
   count(*) FILTER (WHERE sql_text LIKE '%[jfp_f] WHERE %([f] <= @p0)%' AND sql_text NOT LIKE '%>=%') >= 1
@@ -404,7 +407,7 @@ RESET mssql_scan_parameterize_filters;
 # join_filter_collation.test does): a plan of an earlier run with the same text would satisfy the probes.
 # -----------------------------------------------------------------------------
 statement ok
-SELECT mssql_exec('jfp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jfp[_]%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('jfp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jfp[_]%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 query I
 SELECT count(*) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k;
@@ -445,7 +448,7 @@ SELECT count(*) FROM jfp.dbo.jfp_mx p JOIN b_s b ON p.s < b.s;
 6
 
 query II
-WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%''')),
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%'' AND t.dbid = DB_ID()')),
      version AS (SELECT v FROM mssql_scan('jfp', 'SELECT CAST(SERVERPROPERTY(''ProductMajorVersion'') AS int) AS v'))
 SELECT
   (SELECT v FROM version) < 15 OR count(*) FILTER (WHERE sql_text LIKE '%[jfp_u8] WHERE (CAST([s] AS varbinary(10)) <= @p0)%') >= 1,
@@ -455,7 +458,7 @@ FROM sent;
 true	true
 
 query IIIII
-WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%''')),
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%'' AND t.dbid = DB_ID()')),
      version AS (SELECT v FROM mssql_scan('jfp', 'SELECT CAST(SERVERPROPERTY(''ProductMajorVersion'') AS int) AS v'))
 SELECT
   count(*) FILTER (WHERE sql_text LIKE '%[jfp_k] WHERE (([k] IN (@p0, @p1, @p2)) AND (([k] >= @p3) AND ([k] <= @p4)))%') >= 1,
@@ -498,7 +501,7 @@ statement ok
 SET mssql_join_filter_pushdown = false;
 
 statement ok
-SELECT mssql_exec('jfp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jfp[_]%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('jfp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%jfp[_]%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 query T
 SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b.k;
@@ -528,12 +531,12 @@ SELECT list(p.id ORDER BY p.id) FROM jfp.dbo.jfp_k p JOIN b_sparse3 b ON p.k = b
 [300, 1500]
 
 query I
-SELECT count(*) >= 1 FROM mssql_scan('jfp', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%[[]jfp[_]k] WHERE ([[]k] > @p0)'' AND t.text NOT LIKE N''%dm_exec%''');
+SELECT count(*) >= 1 FROM mssql_scan('jfp', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%[[]jfp[_]k] WHERE ([[]k] > @p0)'' AND t.text NOT LIKE N''%dm_exec%'' AND t.dbid = DB_ID()');
 ----
 true
 
 query III
-WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%'''))
+WITH sent AS (SELECT sql_text FROM mssql_scan('jfp', 'SELECT CAST(t.text AS nvarchar(4000)) AS sql_text FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''%jfp[_]%'' AND t.text NOT LIKE N''%dm_exec%'' AND t.dbid = DB_ID()'))
 SELECT
   count(*) FILTER (WHERE sql_text LIKE '%IN (@p0%' OR sql_text LIKE '%BIN2_UTF8%' OR sql_text LIKE '%[jfp_k] WHERE (([k] >= @p0)%') = 0,
   count(*) FILTER (WHERE sql_text LIKE '%SELECT [k], [id] FROM [dbo].[jfp_k]') >= 1,

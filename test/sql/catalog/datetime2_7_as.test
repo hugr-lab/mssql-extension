@@ -4,6 +4,7 @@
 
 # Environment variables required:
 #   MSSQL_TESTDB_DSN, MSSQL_TESTDB_URI, MSSQL_TEST_HOST/PORT/USER/PASS
+#   MSSQL_TEST_RUN - the run's id (scripts/ci/test_db.sh): the plan-cache probe reads the run's database only
 #
 # A datetime2(7) column counts 100 ns ticks over 0001-9999. Read as TIMESTAMP_NS
 # (the default) every tick survives but a value outside 1677-2262 -- a temporal
@@ -271,7 +272,7 @@ SELECT list(id ORDER BY id) FROM dt27cu.dbo.Dt27 WHERE d7 = TIMESTAMP '2026-01-0
 
 # the server compiled the rewritten statement (EXPLAIN does not show what a catalog scan pushes)
 query I
-SELECT n > 0 FROM mssql_scan('dt27cu', 'SELECT count(*) AS n FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE CHARINDEX(N''[d7] >= @p0 AND [d7] < @p1'', t.text) > 0 AND CHARINDEX(N''Dt27'', t.text) > 0');
+SELECT n > 0 FROM mssql_scan('dt27cu', 'SELECT count(*) AS n FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE CHARINDEX(N''[d7] >= @p0 AND [d7] < @p1'', t.text) > 0 AND CHARINDEX(N''Dt27'', t.text) > 0 AND t.dbid = DB_ID()');
 ----
 true
 

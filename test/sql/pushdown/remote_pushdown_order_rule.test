@@ -4,6 +4,7 @@
 
 # Environment variables required:
 #   MSSQL_TESTDB_DSN - Connection string to test database
+#   MSSQL_TEST_RUN - the run's id (scripts/ci/test_db.sh): the plan-cache probes read the run's database only
 #
 # - Keys the server orders as DuckDB: the ORDER BY is sent wherever it is written, as `… OFFSET 0 ROWS` in a
 #   derived table, a CTE, a subquery or a set operation's member (T-SQL takes it there only with TOP / OFFSET:
@@ -16,6 +17,8 @@
 require mssql
 
 require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
 
 # The comparison catalog: pushdown off.
 statement ok
@@ -53,7 +56,7 @@ SELECT mssql_invalidate_cache('ro_off');
 # A derived table ordered by a nullable int: `… OFFSET 0 ROWS`, its NULLs placed by the CASE key; one statement
 # (past EXPLAIN's width: read from the server's plan cache, freed of earlier runs' plans first).
 statement ok
-SELECT mssql_exec('ro_on', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%ro[_]t%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
+SELECT mssql_exec('ro_on', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%ro[_]t%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;');
 
 query II
 SELECT count(*), sum(k) FROM (SELECT id, k FROM ro_on.dbo.ro_t ORDER BY k) d;
@@ -61,7 +64,7 @@ SELECT count(*), sum(k) FROM (SELECT id, k FROM ro_on.dbo.ro_t ORDER BY k) d;
 7	25
 
 query I
-SELECT count(*) >= 1 FROM mssql_scan('ro_on', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''SELECT COUNT[_]BIG(*)%FROM (SELECT%ro[_]t%IS NULL THEN 1 ELSE 0 END, %ASC OFFSET 0 ROWS) AS %'' AND t.text NOT LIKE N''%dm[_]exec%''');
+SELECT count(*) >= 1 FROM mssql_scan('ro_on', 'SELECT 1 AS x FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE N''SELECT COUNT[_]BIG(*)%FROM (SELECT%ro[_]t%IS NULL THEN 1 ELSE 0 END, %ASC OFFSET 0 ROWS) AS %'' AND t.text NOT LIKE N''%dm[_]exec%'' AND t.dbid = DB_ID()');
 ----
 true
 
