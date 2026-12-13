@@ -674,6 +674,7 @@ void CTASExecutionState::ExecuteBCPInsert(ClientContext &context) {
 	// The session adopts the connection; INSERT BULK and COLMETADATA go down it
 	// on the first chunk, not here (the same deferral COPY runs — spec 075 W3).
 	bcp_params.pool_handle = pool_handle;
+	mssql::AccountBulkLoadMemory(bcp_params, context);	// spec 099 D7
 	bcp_params.insert_bulk_sql = &insert_bulk_sql;
 	bcp_params.target = &bcp_target;
 	bcp_params.columns = &bcp_columns;

@@ -5,9 +5,14 @@
 
 #include <chrono>
 
+#include "codec/staging/column_staging.hpp"
 #include "connection/mssql_connection_provider.hpp"
 #include "copy/bcp_config.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "mssql_reserved_bytes.hpp"
 #include "query/mssql_simple_query.hpp"
 
 // House debug pattern: a static level read from MSSQL_DEBUG.
@@ -218,6 +223,12 @@ BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &pa
 	}
 }
 
+void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context) {
+	params.buffers = &BufferManager::GetBufferManager(context);
+	params.write_budget = InFlightShare(*params.buffers, context.db->NumberOfThreads(),
+										codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES, 256 * 1024);
+}
+
 void BulkLoadSession::Adopt(std::shared_ptr<tds::TdsConnection> connection, const BulkLoadSessionParams &params,
 							bool transaction_pinned) {
 	pool_handle_ = params.pool_handle;
@@ -235,7 +246,8 @@ void BulkLoadSession::Adopt(std::shared_ptr<tds::TdsConnection> connection, cons
 		transaction_.Begin(connection_, transaction_pinned_);
 	}
 	writer_ = make_uniq<BCPWriter>(*connection_, *params.target, *params.columns,
-								   params.column_mapping ? *params.column_mapping : vector<int32_t>());
+								   params.column_mapping ? *params.column_mapping : vector<int32_t>(), *params.buffers,
+								   params.write_budget);
 	stream_open_ = false;
 	rows_in_batch_ = 0;
 	batches_flushed_ = 0;

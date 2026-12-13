@@ -88,11 +88,13 @@ static double ElapsedMs(TimePoint start) {
 //===----------------------------------------------------------------------===//
 
 BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vector<BCPColumnMetadata> columns,
-					 vector<int32_t> column_mapping)
+					 vector<int32_t> column_mapping, BufferManager &buffers, idx_t write_budget)
 	: conn_(conn),
 	  target_(target),
 	  columns_(std::move(columns)),
 	  column_mapping_(std::move(column_mapping)),
+	  write_budget_(write_budget),
+	  memory_(new mssql::ReservedBytes(buffers, "MSSQL: a bulk load's encoded rows in flight", 256 * 1024)),
 	  counters_enabled_(mssql::CountersEnabled() || GetBCPDebugLevel() >= 2) {	// spec 099: MSSQL_COUNTERS too
 	// Pre-allocate enough to hold what the buffer ACTUALLY holds, which since the
 	// streaming change is STREAM_BLOCK_CHUNKS chunks and not a batch: WriteRows
@@ -112,7 +114,10 @@ BCPWriter::BCPWriter(tds::TdsConnection &conn, const BCPCopyTarget &target, vect
 	// The cap is what stops a very wide table from re-creating the old problem
 	// across N writers. Past it, growth finds the real size.
 	static constexpr size_t MAX_INITIAL_RESERVE = 8u * 1024 * 1024;
-	accumulator_buffer_.reserve(MinValue<size_t>(est_buffer, MAX_INITIAL_RESERVE));
+	// Spec 099 D7: and no more than the writer's share and a frame, as ReserveAccumulator caps its growth: under a
+	// tight limit eight writers reserving 8 MB each refused a load that fits (review of #777).
+	ReserveAccumulator(MinValue<size_t>(MinValue<size_t>(est_buffer, MAX_INITIAL_RESERVE),
+										write_budget_ + conn_.GetNegotiatedPacketSize()));
 
 	// D4 (spec 054): every row encodes every target column, so per-family
 	// value counts are rows × per-family column counts — precompute the
@@ -196,14 +201,14 @@ idx_t BCPWriter::WriteRows(DataChunk &chunk) {
 	// 0xD1 ROW token per row and hoists per-column state (UnifiedVectorFormat,
 	// family encoder, NULL wire kind) once per chunk (spec 054 W1+W2).
 	const vector<int32_t> *mapping_ptr = column_mapping_.empty() ? nullptr : &column_mapping_;
-	tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, chunk, columns_, mapping_ptr);
+	EncodeWithin(chunk, mapping_ptr);
 	rows_written = row_count;
 	double encode_ms = ElapsedMs(start_encode);
 
-	size_t bytes_added = accumulator_buffer_.size() - buffer_start;
+	size_t bytes_added = accumulator_buffer_.size() - MinValue<size_t>(buffer_start, accumulator_buffer_.size());
 	// Push what is already framable rather than holding the whole batch. Still
 	// under write_mutex_, so frames leave in the order they were encoded.
-	if (++chunks_since_drain_ >= STREAM_BLOCK_CHUNKS) {
+	if (++chunks_since_drain_ >= STREAM_BLOCK_CHUNKS || accumulator_buffer_.size() >= write_budget_) {
 		chunks_since_drain_ = 0;
 		DrainWholeFrames();
 	}
@@ -583,6 +588,110 @@ void BCPWriter::BuildDoneToken(vector<uint8_t> &buffer, idx_t row_count) {
 //===----------------------------------------------------------------------===//
 // Wire Helpers
 //===----------------------------------------------------------------------===//
+
+void BCPWriter::HoldAccumulator() {
+	memory_->Hold(accumulator_buffer_.capacity() + frame_buffer_.capacity());
+}
+
+void BCPWriter::ReserveAccumulator(size_t bytes) {
+	const size_t needed = accumulator_buffer_.size() + bytes;
+	const size_t capacity = accumulator_buffer_.capacity();
+	if (needed <= capacity) {
+		return;
+	}
+	// Doubling, up to the budget and a frame -- a slice and the tail a drain leaves --, so the slices after it fit as
+	// they are; past it only for a row the budget cannot hold. The old buffer is held beside the new one while it is
+	// copied.
+	const size_t cap = write_budget_ + conn_.GetNegotiatedPacketSize();
+	const size_t target = MaxValue<size_t>(needed, MinValue<size_t>(2 * capacity, cap));
+	memory_->Hold(capacity + target + frame_buffer_.capacity());  // throws to refuse: the buffer as it was
+	accumulator_buffer_.reserve(target);
+	HoldAccumulator();
+}
+
+void BCPWriter::EncodeWithin(DataChunk &chunk, const vector<int32_t> *mapping) {
+	// Spec 099 D7: each row's encoded size estimated, column by column of the target -- a string as its wire type takes
+	// it (an nvarchar's UTF-16 at most twice its UTF-8 bytes, a UTF-8 varchar's or a binary's its bytes, a geometry's
+	// MS-SSCLRT at most half again its WKB and 27), a sql_variant at its most (8016), a vector at four bytes an
+	// element, anything else 24, each with 20 of framing (the codec sizes a value's room at its worst case before it
+	// trims it) --, so a chunk is encoded a slice of rows at a time within the budget, the accumulator drained before a
+	// slice it could not hold beside what it holds. A row past the budget is a slice of its own. An estimate short of
+	// the truth lets the accumulator grow, reserved after the fact.
+	const idx_t count = chunk.size();
+	vector<idx_t> row_bytes(count, 0);
+	bool sliceable = false;
+	for (idx_t t = 0; t < columns_.size(); t++) {
+		const int32_t source = mapping ? (*mapping)[t] : static_cast<int32_t>(t);
+		if (source < 0) {
+			continue;
+		}
+		const BCPColumnMetadata &col = columns_[t];
+		Vector &vector = chunk.data[static_cast<idx_t>(source)];
+		const LogicalType &type = vector.GetType();
+		if (type.InternalType() == PhysicalType::VARCHAR) {
+			// An xml target goes as nvarchar(max) (WriteTypeInfo), so in UTF-16 too. A geometry / geography's
+			// MS-SSCLRT, built from its WKB, is at most half again as long and 27 bytes of header: a multipoint's point
+			// is 30 bytes there (16 of coordinates, a figure's 5, a shape's 9) against 21 in WKB (review of #777).
+			const bool utf16 = col.tds_type_token == tds::TDS_TYPE_NVARCHAR ||
+							   col.tds_type_token == tds::TDS_TYPE_NCHAR || col.tds_type_token == tds::TDS_TYPE_NTEXT ||
+							   col.tds_type_token == tds::TDS_TYPE_XML;
+			const bool ssclrt = col.IsSpatial() && !col.spatial_native;
+			const idx_t times = utf16 ? 4 : (ssclrt ? 3 : 2);  // halves
+			const idx_t header = ssclrt ? 27 : 0;
+			UnifiedVectorFormat format;
+			vector.ToUnifiedFormat(format);
+			const auto *values = UnifiedVectorFormat::GetData<string_t>(format);
+			for (idx_t r = 0; r < count; r++) {
+				const idx_t at = format.sel->get_index(r);
+				row_bytes[r] += 20 + (format.validity.RowIsValid(at) ? values[at].GetSize() * times / 2 + header : 0);
+			}
+			sliceable = true;
+			continue;
+		}
+		idx_t each = 24;
+		if (col.tds_type_token == tds::TDS_TYPE_SQL_VARIANT) {
+			each = 8016 + 20;
+			sliceable = true;
+		} else if (type.id() == LogicalTypeId::ARRAY) {
+			each = ArrayType::GetSize(type) * 4 + 20;
+			sliceable = true;
+		}
+		for (idx_t r = 0; r < count; r++) {
+			row_bytes[r] += each;
+		}
+	}
+	idx_t total = 0;
+	for (idx_t r = 0; r < count; r++) {
+		total += row_bytes[r];
+	}
+	if (!sliceable || total <= write_budget_) {
+		if (accumulator_buffer_.size() + total > write_budget_) {
+			DrainWholeFrames();
+		}
+		ReserveAccumulator(total);
+		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, chunk, columns_, mapping);
+		HoldAccumulator();
+		return;
+	}
+	DataChunk slice;
+	slice.InitializeEmpty(chunk.GetTypes());
+	idx_t begin = 0;
+	while (begin < count) {
+		idx_t end = begin + 1;
+		idx_t bytes = row_bytes[begin];
+		while (end < count && bytes + row_bytes[end] <= write_budget_) {
+			bytes += row_bytes[end++];
+		}
+		if (accumulator_buffer_.size() + bytes > write_budget_) {
+			DrainWholeFrames();	 // what is encoded goes first: the accumulator holds one slice and a frame's tail
+		}
+		ReserveAccumulator(bytes);
+		slice.Slice(chunk, begin, end);
+		tds::encoding::BCPRowEncoder::EncodeChunk(accumulator_buffer_, slice, columns_, mapping);
+		HoldAccumulator();
+		begin = end;
+	}
+}
 
 void BCPWriter::DrainWholeFrames() {
 	const size_t max_payload = conn_.GetNegotiatedPacketSize() - tds::TDS_HEADER_SIZE;
