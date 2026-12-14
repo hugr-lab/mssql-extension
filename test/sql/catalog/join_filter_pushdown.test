@@ -467,6 +467,29 @@ FROM sent;
 ----
 true	true	true	true	true
 
+# A join on IS NOT DISTINCT FROM matches a NULL key too: DuckDB v2.0.1 gives it a prefix range that lets NULLs
+# through (PrefixRangeFunctionData::filters_null_values false, #28059), which the server's range would not -- such a
+# range is not sent. The build side's 200 consecutive keys and a NULL; ids 295 to 300 hold a NULL key.
+statement ok
+SELECT mssql_exec('jfp', 'CREATE TABLE dbo.jfp_kn (id int PRIMARY KEY, k int NULL); INSERT INTO dbo.jfp_kn SELECT TOP (300) n, CASE WHEN n > 294 THEN NULL ELSE n END FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b) q;');
+
+statement ok
+CREATE TABLE b_dense200_null AS SELECT 10 + i AS k FROM range(200) t(i) UNION ALL SELECT NULL;
+
+query II
+SELECT count(*), sum(p.id) FROM jfp.dbo.jfp_kn p JOIN b_dense200_null b ON p.k IS NOT DISTINCT FROM b.k;
+----
+206	23685
+
+# A one-column INTERSECT is planned as a SEMI join on IS NOT DISTINCT FROM: the NULL is in both, so in the result.
+query II
+SELECT count(*), count(k) FROM (SELECT k FROM jfp.dbo.jfp_kn INTERSECT SELECT k FROM b_dense200_null);
+----
+201	200
+
+statement ok
+SELECT mssql_exec('jfp', 'DROP TABLE dbo.jfp_kn;');
+
 # -----------------------------------------------------------------------------
 # mssql_join_filter_pushdown = false: issue #758's rule -- nothing unwrapped, no string range rewritten. The
 # answers do not change.

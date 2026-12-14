@@ -327,6 +327,11 @@ private:
 		if (!data.filter || !data.filter->IsInitialized() || !IsIntegral(data.key_type)) {
 			return std::string();
 		}
+		// A join that matches NULL keys (IS NOT DISTINCT FROM, a one-column INTERSECT: DuckDB v2.0.1 builds them a
+		// prefix range that lets NULLs through) is not narrowed: the server's range would lose its NULL rows.
+		if (!data.filters_null_values) {
+			return std::string();
+		}
 		const auto &key_type = data.key_type;
 		const hugeint_t key_min = AsHugeint(Value::MinimumValue(key_type));
 		const hugeint_t key_max = AsHugeint(Value::MaximumValue(key_type));

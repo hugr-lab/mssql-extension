@@ -19,9 +19,8 @@ duckdb_extension_statically_link(mssql)
 if(MSSQL_TEST_SPATIAL)
     duckdb_extension_load(spatial
         GIT_URL https://github.com/duckdb/duckdb-spatial
-        GIT_TAG a3dbcd1781ec26c3a1be9bd622be05b376d6f47a
+        GIT_TAG 37bff11aea111375eca0acad7b37a7ac41896af9
         INCLUDE_DIR src/spatial
-        APPLY_PATCHES
     )
     duckdb_extension_statically_link(spatial)
     # spatial returns a unique_ptr<Derived> as a unique_ptr<Base> by an implicit move that GCC before 13 makes only
