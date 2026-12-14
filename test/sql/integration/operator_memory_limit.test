@@ -132,23 +132,24 @@ SELECT count(*), sum(length(v)) FROM opdb.dbo.opmem_values WHERE id < 20;
 ----
 20	12000000
 
-# D11: one row whose text memory_limit cannot hold -- 10 MB, at four copies past 32 MiB -- refused by name, nothing
-# sent: an INSERT's, and an UPDATE's alike.
+# D11: one row whose text memory_limit cannot hold -- 40 MB, at four copies past 128 MiB -- refused by name, nothing
+# sent: an INSERT's, and an UPDATE's alike. The limit holds DuckDB's own data with room (the table's scan, the value
+# itself), so nothing of DuckDB's spills first (CI: under 32 MiB the UPDATE's scan went to temp_directory first).
 statement ok
-SET memory_limit = '32MiB';
+SET memory_limit = '128MiB';
 
 statement ok
 SET mssql_insert_max_sql_bytes = 67108864;
 
 statement error
-INSERT INTO opdb.dbo.opmem_values VALUES (1000, repeat('w', 10000000));
+INSERT INTO opdb.dbo.opmem_values VALUES (1000, repeat('w', 40000000));
 ----
 <REGEX>:.*INSERT into dbo\.opmem_values: the row at offset 0 needs .* of statement text in flight, more than DuckDB's memory_limit leaves.*
 
 # Two rows, the large one after a small one: the small one goes, the large one alone is refused (the review: it went
 # out with the small one, unreserved), and the statement rolls back whole.
 statement error
-UPDATE opdb.dbo.opmem_values SET v = CASE WHEN id = 30 THEN repeat('w', 10000000) ELSE 'a' END WHERE id IN (21, 30);
+UPDATE opdb.dbo.opmem_values SET v = CASE WHEN id = 30 THEN repeat('w', 40000000) ELSE 'a' END WHERE id IN (21, 30);
 ----
 <REGEX>:.*UPDATE of dbo\.opmem_values: a row needs .* of statement text in flight, more than DuckDB's memory_limit leaves.*
 
