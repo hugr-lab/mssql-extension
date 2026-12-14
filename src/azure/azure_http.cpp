@@ -14,6 +14,7 @@
 #include "httplib.hpp"
 
 #include "azure/azure_http.hpp"
+#include "tds/tls/tls_ca_bundle.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -21,12 +22,26 @@ namespace azure {
 
 namespace httplib = duckdb_httplib_openssl;
 
-HttpResponse HttpPost(const std::string &host, const std::string &path,
-					  const std::map<std::string, std::string> &params, int timeout_seconds) {
-	httplib::SSLClient client(host);
+// The client's timeouts and, on Linux, the distribution's CA bundle: httplib's system certificates there are OpenSSL's
+// default paths alone, which a distribution keeping neither /etc/ssl/cert.pem nor hashed links (Azure Linux, the RHEL
+// family) leaves empty (spec 096's lab). The bundle is added to them (enable_system_ca: else a CA file replaces them),
+// so the token requests trust what the TDS tunnel trusts; SSL_CERT_FILE / SSL_CERT_DIR, when set, are httplib's to
+// honour as before.
+static void Configure(httplib::SSLClient &client, int timeout_seconds) {
 	client.set_connection_timeout(timeout_seconds);
 	client.set_read_timeout(timeout_seconds);
 	client.set_write_timeout(timeout_seconds);
+	const std::string bundle = duckdb::tds::tls::SystemCaBundle();
+	if (!bundle.empty()) {
+		client.set_ca_cert_path(bundle);
+		client.enable_system_ca(true);
+	}
+}
+
+HttpResponse HttpPost(const std::string &host, const std::string &path,
+					  const std::map<std::string, std::string> &params, int timeout_seconds) {
+	httplib::SSLClient client(host);
+	Configure(client, timeout_seconds);
 
 	// Convert std::map to httplib::Params (multimap)
 	httplib::Params http_params;
@@ -51,9 +66,7 @@ HttpResponse HttpPost(const std::string &host, const std::string &path,
 HttpResponse HttpPost(const std::string &host, const std::string &path, const std::string &body,
 					  const std::string &content_type, int timeout_seconds) {
 	httplib::SSLClient client(host);
-	client.set_connection_timeout(timeout_seconds);
-	client.set_read_timeout(timeout_seconds);
-	client.set_write_timeout(timeout_seconds);
+	Configure(client, timeout_seconds);
 
 	auto res = client.Post(path, body, content_type);
 

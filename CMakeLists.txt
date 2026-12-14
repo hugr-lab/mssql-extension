@@ -272,6 +272,7 @@ set(EXTENSION_SOURCES
     # TLS layer (OpenSSL)
     src/tds/tls/tds_tls_impl.cpp
     src/tds/tls/tds_tls_context.cpp
+    src/tds/tls/tls_ca_bundle.cpp
     # Query execution layer (DuckDB integration)
     src/query/mssql_query_executor.cpp
     src/query/mssql_result_stream.cpp

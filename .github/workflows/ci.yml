@@ -339,7 +339,7 @@ jobs:
             -I src/include -I /tmp/simdutf $EXTRA_INC \
             test/cpp/test_login_routing_hops.cpp \
             src/tds/tds_connection.cpp src/tds/tds_socket.cpp \
-            src/tds/tls/tds_tls_context.cpp src/tds/tls/tds_tls_impl.cpp \
+            src/tds/tls/tds_tls_context.cpp src/tds/tls/tds_tls_impl.cpp src/tds/tls/tls_ca_bundle.cpp \
             src/tds/tds_packet.cpp src/tds/tds_protocol.cpp src/tds/tds_types.cpp \
             src/tds/encoding/utf16.cpp /tmp/simdutf/simdutf.cpp \
             $EXTRA_LIB -lssl -lcrypto \
@@ -1479,7 +1479,7 @@ jobs:
             /I src/include /I simdutf_sh /I "$prefix/include" `
             test/cpp/test_login_routing_hops.cpp `
             src/tds/tds_connection.cpp src/tds/tds_socket.cpp `
-            src/tds/tls/tds_tls_context.cpp src/tds/tls/tds_tls_impl.cpp `
+            src/tds/tls/tds_tls_context.cpp src/tds/tls/tds_tls_impl.cpp src/tds/tls/tls_ca_bundle.cpp `
             src/tds/tds_packet.cpp src/tds/tds_protocol.cpp src/tds/tds_types.cpp `
             src/tds/encoding/utf16.cpp simdutf_sh/simdutf.cpp `
             /Fe:test_login_routing_hops.exe `

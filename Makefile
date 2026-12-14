@@ -525,6 +525,7 @@ ROUTING_TEST_SOURCES := \
     src/tds/tds_socket.cpp \
     src/tds/tls/tds_tls_context.cpp \
     src/tds/tls/tds_tls_impl.cpp \
+    src/tds/tls/tls_ca_bundle.cpp \
     $(LOGIN7_TEST_SOURCES)
 
 test-login-routing-hops: debug
@@ -762,6 +763,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_write_column_ops.cpp \
     test/cpp/test_collation_metadata.cpp \
     test/cpp/test_tls_verification.cpp \
+    test/cpp/test_tls_ca_bundle.cpp \
     test/cpp/test_tds_socket.cpp \
     test/cpp/test_encryption_decision.cpp \
     test/cpp/test_value_serializer.cpp \
