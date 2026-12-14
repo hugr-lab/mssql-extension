@@ -382,8 +382,13 @@ CREATE SECRET internal (TYPE mssql, host 'internal-sql-07', port 1433, database 
 The platform's store, the same one the Azure AD token request uses: on Windows
 the `ROOT` and `CA` system stores; on macOS the keychain trust settings plus
 OpenSSL's default paths; on Linux OpenSSL's default paths (`/etc/ssl/certs`,
-package `ca-certificates`). `SSL_CERT_FILE` / `SSL_CERT_DIR` override the
-paths on every platform. A private CA goes into the platform store or into
+package `ca-certificates`) and the distribution's CA bundle file, the first of
+those Go reads (`/etc/ssl/certs/ca-certificates.crt`,
+`/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`,
+`/etc/pki/tls/cacert.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`,
+`/etc/ssl/cert.pem`), so Azure Linux and the RHEL family, which keep no
+hashed links there, verify too. `SSL_CERT_FILE` / `SSL_CERT_DIR` override the
+paths on every platform (no bundle is looked for then). A private CA goes into the platform store or into
 `SSL_CERT_FILE`; there is no per-connection CA-file option.
 
 > **Changed in spec 074**: `TrustServerCertificate` used to be an alias of

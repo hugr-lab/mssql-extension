@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ServiceManifest Name="ProbePkg" Version="1.0.0" xmlns="http://schemas.microsoft.com/2011/01/fabric" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <ServiceTypes>
+    <StatelessServiceType ServiceTypeName="ProbeType" UseImplicitHost="true" />
+  </ServiceTypes>
+  <CodePackage Name="Code" Version="1.0.0">
+    <EntryPoint>
+      <ExeHost>
+        <Program>launch.cmd</Program>
+        <WorkingFolder>CodePackage</WorkingFolder>
+      </ExeHost>
+    </EntryPoint>
+    <EnvironmentVariables>
+      <EnvironmentVariable Name="PROBE_URL" Value="" />
+      <EnvironmentVariable Name="RESULT_URL" Value="" />
+      <EnvironmentVariable Name="SQL_SERVER" Value="" />
+      <EnvironmentVariable Name="SQL_DATABASE" Value="" />
+      <EnvironmentVariable Name="UAMI_CLIENT_ID" Value="" />
+      <EnvironmentVariable Name="EXT_URL" Value="" />
+      <EnvironmentVariable Name="CLI_URL" Value="" />
+      <EnvironmentVariable Name="SQL_URL" Value="" />
+      <EnvironmentVariable Name="RUN" Value="" />
+      <EnvironmentVariable Name="PROBE_PLATFORM" Value="servicefabric" />
+    </EnvironmentVariables>
+  </CodePackage>
+  <Resources>
+    <ManagedIdentities DefaultIdentity="ProbeIdentity">
+      <ManagedIdentity Name="ProbeIdentity" />
+    </ManagedIdentities>
+  </Resources>
+</ServiceManifest>

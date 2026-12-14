@@ -60,8 +60,10 @@ to (`hostname mismatch`).
 - The certificate is valid but you connect through a tunnel, an IP or an alias:
   add `HostNameInCertificate=<the name in the certificate>`
 - `unable to get local issuer certificate` on a minimal Linux image: install
-  `ca-certificates`, or point `SSL_CERT_FILE` at a bundle; a private CA goes
-  into the platform store or `SSL_CERT_FILE`
+  `ca-certificates` (the extension finds its bundle file in the usual places of
+  Debian, Ubuntu, Azure Linux, the RHEL family, openSUSE and Alpine), or point
+  `SSL_CERT_FILE` at a bundle; a private CA goes into the platform store or
+  `SSL_CERT_FILE`
 
 ### TLS Handshake Failed
 

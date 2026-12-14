@@ -9,6 +9,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "tds/tls/tds_tls_impl.hpp"
+#include "tds/tls/tls_ca_bundle.hpp"
 
 #include <openssl/bio.h>
 #include <openssl/err.h>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -458,6 +460,43 @@ static void AddDerCertificate(X509_STORE *store, const unsigned char *der, long 
 }
 #endif
 
+// The bundle's certificates, parsed once per process (a context per connection would parse its ~140 roots again:
+// measured 2.7 ms and 0.75 MB each) and shared by every context's store. Kept for the process's life; a bundle at
+// another path than the first one asked (not seen: the candidates are fixed) is read but not kept.
+static std::vector<X509 *> ReadBundle(const std::string &path) {
+	std::vector<X509 *> certs;
+	BIO *bio = BIO_new_file(path.c_str(), "r");
+	if (!bio) {
+		ERR_clear_error();
+		return certs;
+	}
+	while (X509 *cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) {
+		certs.push_back(cert);
+	}
+	ERR_clear_error();	// the end of the file reads as an error
+	BIO_free(bio);
+	return certs;
+}
+
+static const std::vector<X509 *> &BundleCertificates(const std::string &path) {
+	static std::once_flag once;
+	static std::string kept_path;
+	static std::vector<X509 *> kept;
+	std::call_once(once, [&]() {
+		kept_path = path;
+		kept = ReadBundle(path);
+	});
+	if (path == kept_path) {
+		return kept;
+	}
+	static thread_local std::vector<X509 *> other;
+	for (X509 *cert : other) {
+		X509_free(cert);
+	}
+	other = ReadBundle(path);
+	return other;
+}
+
 static void LoadPlatformTrustStore(SSL_CTX *ssl_ctx) {
 	X509_STORE *store = SSL_CTX_get_cert_store(ssl_ctx);
 	if (!store) {
@@ -504,6 +543,16 @@ static void LoadPlatformTrustStore(SSL_CTX *ssl_ctx) {
 	// OpenSSL's own paths on every platform: the OPENSSLDIR the library was
 	// built with (/etc/ssl on the vcpkg build), or SSL_CERT_FILE / SSL_CERT_DIR.
 	if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
+		ERR_clear_error();
+	}
+	// On Linux the distribution's bundle beside them: one that keeps neither
+	// /etc/ssl/cert.pem nor hashed links (Azure Linux, the RHEL family) left the
+	// default paths empty (spec 096's lab). Not when SSL_CERT_FILE / _DIR is set.
+	const std::string bundle = tls::SystemCaBundle();
+	if (!bundle.empty()) {
+		for (X509 *cert : BundleCertificates(bundle)) {
+			X509_STORE_add_cert(store, cert);  // a reference, not a copy; a duplicate is no error that matters
+		}
 		ERR_clear_error();
 	}
 }

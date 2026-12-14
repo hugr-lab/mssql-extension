@@ -762,6 +762,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_write_column_ops.cpp \
     test/cpp/test_collation_metadata.cpp \
     test/cpp/test_tls_verification.cpp \
+    test/cpp/test_tls_ca_bundle.cpp \
     test/cpp/test_tds_socket.cpp \
     test/cpp/test_encryption_decision.cpp \
     test/cpp/test_value_serializer.cpp \
