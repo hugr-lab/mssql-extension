@@ -14,7 +14,10 @@
 //               with bit 3, pass 1 (spec 090 PR 2): the IAM pages' bits, the unit keyed as sysallocunits (its
 //               ROOT_CHANGE rewritten into a MODIFY_ROW); bit 7 with kind 1, the int key nullable (its null bit 1:
 //               redo's ghost match and undo read the null bitmap; #724's fourth review), with kind 3 a key of
-//               variable columns -- a nullable descending varbinary, a uniquifier -- and a bit (spec 090 PR 4a);
+//               variable columns -- a nullable descending varbinary, a uniquifier -- and a bit (spec 090 PR 4a); bit 5
+//               with kind 0 or 1, the unit ROW-compressed (spec 090 PR 4b): its records CD records, kind 1 keyed by its
+//               first column, an int (its key elements CD records of the key), each record's elements also read as a
+//               row's key and as a key element (with bit 3 the catalog unit then defines it by rowset, as bit 5 says);
 //   u16 H, then H bytes   the page's head (its header and records), at its start;
 //   u16 S, then S bytes   its slot array, at its end (the page between them zeros);
 //   records     each a u16 n, then n bytes: op, context, u16 slot, u16 fixed-part length, and the record's bytes
@@ -29,6 +32,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
@@ -408,6 +412,35 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		}
 		break;
 	}
+	if ((options & 0x20) && (options & 3) <= 1) {
+		// Spec 090 PR 4b: a ROW-compressed rowset's in-row unit -- a heap, or clustered on an int k (CD index 0) beside
+		// an int v -- whose keys are read through 086's CdRow, as PlanRecovery lays it out.
+		unit.cd = true;
+		if ((options & 3) == 1) {
+			auto layout = std::make_shared<RowsetLayout>();
+			layout->table = "dbo.f";
+			layout->compression = 1;
+			PhysicalColumn k, v;
+			k.name = "k";
+			k.xtype = XTYPE_INT;
+			k.offset = -1;
+			k.null_bit = 1;
+			k.ordkey = 1;
+			k.status = (options & 0x80) ? 0 : 0x80;
+			v.name = "v";
+			v.xtype = XTYPE_INT;
+			v.offset = -2;
+			v.null_bit = 2;
+			v.status = 0x80;
+			layout->columns = {k, v};
+			auto key_layout = std::make_shared<RowsetLayout>(*layout);
+			key_layout->columns.resize(1);
+			unit.layout = layout;
+			unit.key_layout = key_layout;
+			unit.key[0].offset = 1;
+			unit.key[0].index = 0;
+		}
+	}
 	const bool undo = (options & 4) != 0;
 	if (options & 0x10) {
 		RedoUndoProperty(copy, p, end);
@@ -424,6 +457,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			// sysallocunits, whose ROOT_CHANGE is rewritten into a MODIFY_ROW.
 			plan.allocation = true;
 			RecoveryUnit &u = plan.units[UNIT];
+			u = RecoveryUnit();
 			u.kind = RecoveryUnit::Kind::Clustered;
 			u.key.assign(1, RecoveryKeyColumn());
 			u.key[0].offset = 4;
@@ -472,7 +506,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
 	RecoveredPage page;
 	try {
-		page = RecoveredPage::FromCopy(copy);
+		page = RecoveredPage::FromCopy(copy, unit.cd);
 	} catch (FormatError &) {
 		return 0;  // a slot pointing at a record that does not read: refused
 	}
@@ -507,6 +541,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			}
 		} catch (FormatError &) {
 		}
+		if (unit.cd && !unit.key.empty()) {
+			// Every element read as a CD row's key and as a CD key element: never past it, whatever it holds.
+			try {
+				for (const auto &e : RowLogElements(record, "a fuzzed row record")) {
+					const std::string bytes(reinterpret_cast<const char *>(e.data), e.length);
+					g_sink += RecoveryKeyOf(unit, bytes).size() + RecoveryIndexKey(unit, e.data, e.length).size();
+				}
+			} catch (FormatError &) {
+			}
+		}
 		g_sink += page.slots.size();
 	}
 
@@ -516,7 +560,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		back.bytes = rendered;
 		back.header = ReadPageHeader(back.bytes.data());
 		try {
-			const RecoveredPage again = RecoveredPage::FromCopy(back);
+			const RecoveredPage again = RecoveredPage::FromCopy(back, unit.cd);
 			g_sink += again.slots.size() + again.MemoryBytes();
 		} catch (FormatError &) {
 			// a record the records applied made that does not read back: refused on the way in, not a crash
@@ -524,7 +568,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		for (uint16_t s = 0; s < back.header.slot_count; s++) {
 			const size_t at = PAGE_SIZE - 2 - 2 * static_cast<size_t>(s);
 			g_sink += StoredRecordLength(rendered.data(), back.header.slot_count,
-										 static_cast<uint16_t>(rendered[at] | (rendered[at + 1] << 8)));
+										 static_cast<uint16_t>(rendered[at] | (rendered[at + 1] << 8)), unit.cd);
 		}
 	}
 	return 0;

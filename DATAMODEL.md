@@ -1764,8 +1764,11 @@ flowchart BT
   none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
   of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
   not cover (a guarded unit the tail changed, an internal table) is read from them with D11's status -- a unit guarded
-  for its records alone (ROW / PAGE) that the tail holds no record of is exact as copied and keeps no table from being
-  recovered (PR 4, `KeepsFromRecovery`; none waived once pass 1 left a defining unit as copied).
+  for its records alone (PAGE) that the tail holds no record of is exact as copied and keeps no table from being
+  recovered (PR 4, `KeepsFromRecovery`; none waived once pass 1 left a defining unit as copied). A ROW-compressed
+  rowset is recovered (PR 4b, E26): its in-row records are CD records, redone in their stored form -- the ROW form --,
+  their lengths by 086's CD walk and their ghosts by the CD type; undo finds a row by its key's values put in the
+  uncompressed form by `CdRow`, a modify's key element a CD record of the key.
   A clustered columnstore (PR 4) is recovered by its rowsets' roles: its columnstore rowset's LOB units physically (the
   tuple mover's and a bulk load's segments, LOB records or page images), each delta store as a clustered rowstore
   undone by its hidden int key; its metadata read over restore mode's catalog, its blobs through the recovered store;

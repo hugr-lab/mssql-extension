@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -47,10 +48,13 @@ struct RecoveredPage {
 	uint64_t allocation_unit = 0;
 	//! Laid out by a FORMAT_PAGE of the tail (not a copy's page).
 	bool formatted = false;
+	//! Spec 090 PR 4b: its records are CD records (a ROW-compressed rowset's data page, RecoveryUnit::cd): a ghost is
+	//! told by the CD record type (bits 2-4), a record's length by 086's CD walk.
+	bool cd = false;
 
-	//! The page as `copy` holds it: each slot's record cut at its stored length (StoredRecordLength); a freed slot
-	//! or one whose record cannot be read an empty slot.
-	static RecoveredPage FromCopy(const Page &copy);
+	//! The page as `copy` holds it: each slot's record cut at its stored length (StoredRecordLength); a version ghost
+	//! an empty slot, and a slot whose record does not read a FormatError. `cd`: a ROW-compressed rowset's data page.
+	static RecoveredPage FromCopy(const Page &copy, bool cd = false);
 	//! An empty page of `unit` as FORMAT_PAGE lays it out: `type` 1 data, 3 TEXT_MIX, 4 TEXT_TREE.
 	static RecoveredPage Formatted(const PagePointer &id, uint64_t unit, uint8_t type, const Lsn &lsn);
 	//! The 8 KB page (PAGE_SIZE bytes into `out`): the header with its slot count, free counts and LSN set, the
@@ -65,17 +69,20 @@ private:
 };
 
 //! The length of the record at `offset` of the 8 KB page `page` (`slot_count` slots), as stored: 9 for a forwarding
-//! stub, a blob fragment's own u16 at +2, a FixedVar record's end (its version tag included); 0 when it cannot be
-//! read.
-uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset);
+//! stub, a blob fragment's own u16 at +2, a FixedVar record's end (its version tag included); `cd`, a CD record's end
+//! by 086's walk (spec 090 PR 4b); 0 when it cannot be read, a version ghost among them.
+uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset, bool cd = false);
 
 //! One column of a clustered unit's key, as undo reads it from a record and from a modify's key element (spec 090
 //! PR 4a, E27).
 struct RecoveryKeyColumn {
 	//! > 0 its offset in a record's fixed part; -n the record's n-th variable column (a uniquifier, a variable-length
 	//! type). A key element -- an index record of the key's columns -- holds the fixed ones in key order, then the
-	//! variable ones in key order.
+	//! variable ones in key order. A CD unit's (RecoveryUnit::cd): 1 a fixed type, -1 a variable one -- what a key's
+	//! form takes of it --, the column found by `index`.
 	int16_t offset = 0;
+	//! A CD unit's: the column's index in RecoveryUnit::layout.
+	uint16_t index = 0;
 	//! Its bytes when fixed (a bit column's byte: 1); 0 for a variable one.
 	uint16_t length = 0;
 	//! Its null bit (1-based, in a record's null bitmap); 0 for a NOT NULL column.
@@ -109,6 +116,14 @@ struct RecoveryUnit {
 	//! layout gives a key column no place: undo by key is then not done, and an open transaction that changed the
 	//! unit's rows makes it unrecoverable.
 	std::vector<RecoveryKeyColumn> key;
+	//! Spec 090 PR 4b: its records are CD records -- a ROW-compressed rowset's in-row unit (its LOB and row-overflow
+	//! units are not compressed) -- redone in their stored form, which is the ROW form (E26).
+	bool cd = false;
+	//! A CD clustered unit's layout (its partition's: every column a CD index) and its modifies' key elements' (the
+	//! key's columns in key order, CD indexes 0 to n - 1): a key's values are read through 086's CdRow, in the
+	//! uncompressed form RecoveryKeyOf gives for any unit, so CompareRecoveryKeys holds as it is.
+	std::shared_ptr<const RowsetLayout> layout;
+	std::shared_ptr<const RowsetLayout> key_layout;
 	//! For errors and the unrecoverable reasons: schema.table.
 	std::string table;
 	//! Its table's object id and its rowset's id: what a catalog row the tail changes names it by (DefiningUnit).
@@ -140,15 +155,15 @@ struct DefiningUnit {
 //! What restore mode recovers of a backup's catalog model (spec 090 D2), and what it guards.
 struct RecoveryPlan {
 	//! Every base-rowset unit -- in-row, LOB, row-overflow -- of the user tables and indexed views a rowstore holds
-	//! uncompressed, a clustered one's key read from its partition's layout.
+	//! uncompressed or ROW-compressed (PR 4b), a clustered one's key read from its partition's layout.
 	std::map<uint64_t, RecoveryUnit> units;
 	//! The catalog base tables' units whose rows a DDL changes, by auid.
 	std::map<uint64_t, DefiningUnit> defining;
-	//! The units of the other tables, each with why its table is not recovered (D7's guards: ROW / PAGE compression --
-	//! a clustered columnstore's delete bitmap among them --, a clustered columnstore its catalog does not describe, a
+	//! The units of the other tables, each with why its table is not recovered (D7's guards: PAGE compression -- a
+	//! clustered columnstore's delete bitmap among them --, a clustered columnstore its catalog does not describe, a
 	//! layout the reader cannot decode).
 	std::map<uint64_t, std::string> guarded;
-	//! Spec 090 PR 4: those guarded for their records alone (ROW / PAGE: redo of compressed records is not built),
+	//! Spec 090 PR 4: those guarded for their records alone (PAGE: redo of its records is not built; PR 4c),
 	//! their table described as any other: exact as copied when the tail holds none of their records
 	//! (KeepsFromRecovery). A unit guarded because its table cannot be described is never: the final catalog would not
 	//! read it either.
@@ -217,8 +232,9 @@ void UndoRowRecord(RecoveredPage &page, const LogRecord &r);
 //! A clustered unit's key as undo compares it (spec 090 PR 4a, E27): per key column, in key order, a NULL flag byte
 //! (1 NULL) and -- not NULL -- the value: a fixed column's bytes (a bit column's bit as 0 or 1), a variable one's
 //! length (u16) and bytes, a uniquifier's four bytes (0 when a record leaves it out). A row gives the same string
-//! from its record (RecoveryKeyOf) and from a modify's key element (RecoveryIndexKey). Empty when the record or the
-//! element does not hold the key (a damaged tail), or the unit has none.
+//! from its record (RecoveryKeyOf) and from a modify's key element (RecoveryIndexKey); a CD unit's values put in the
+//! uncompressed form first (CdRow), its key element a CD record of the key (spec 090 PR 4b). Empty when the record or
+//! the element does not hold the key (a damaged tail), or the unit has none.
 std::string RecoveryKeyOf(const RecoveryUnit &unit, const std::string &record);
 std::string RecoveryIndexKey(const RecoveryUnit &unit, const uint8_t *element, size_t size);
 //! Two keys of `unit` (RecoveryKeyOf's) in the index's order: < 0, 0, > 0. A FormatError for a key column undo does

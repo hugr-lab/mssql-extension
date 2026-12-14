@@ -1,6 +1,7 @@
 #include "backup/backup_recovery.hpp"
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_cd_record.hpp"
 #include "backup/backup_page_index.hpp"
 #include "backup/backup_record.hpp"
 #include "backup/backup_system_tables.hpp"
@@ -97,29 +98,42 @@ void PutU32(uint8_t *p, uint32_t v) {
 	}
 }
 
-uint8_t RecordType(const std::string &record) {
-	return record.empty() ? 0xff : static_cast<uint8_t>((static_cast<uint8_t>(record[0]) >> 1) & 7);
+// A record's type: a FixedVar record's bits 1-3, a CD record's bits 2-4 (`cd`: a ROW-compressed rowset's in-row
+// record, spec 090 PR 4b; E22).
+uint8_t RecordType(const std::string &record, bool cd) {
+	if (record.empty()) {
+		return 0xff;
+	}
+	const uint8_t b = static_cast<uint8_t>(record[0]);
+	return static_cast<uint8_t>(cd ? (b >> 2) & 7 : (b >> 1) & 7);
 }
 
-bool IsGhost(const std::string &record) {
-	return RecordType(record) == RECORD_GHOST_DATA;
+bool IsGhost(const std::string &record, bool cd) {
+	return RecordType(record, cd) == (cd ? CD_TYPE_GHOST : RECORD_GHOST_DATA);
 }
 
-std::string Ghosted(const std::string &record) {
+// The record made a ghost, as a DELETE_ROWS of the MARK_AS_GHOST context makes it: its type 3 (a CD record's too: E26).
+std::string Ghosted(const std::string &record, bool cd) {
 	std::string out = record;
-	out[0] = static_cast<char>((static_cast<uint8_t>(out[0]) & ~0x0e) | (RECORD_GHOST_DATA << 1));
+	const uint8_t b = static_cast<uint8_t>(out[0]);
+	out[0] = static_cast<char>(cd ? (b & ~0x1c) | (CD_TYPE_GHOST << 2) : (b & ~0x0e) | (RECORD_GHOST_DATA << 1));
 	return out;
 }
 
 // `ghost` is `row` ghosted: the same bytes but the record type.
-bool IsGhostOf(const std::string &ghost, const std::string &row) {
-	return !row.empty() && ghost.size() == row.size() && Ghosted(row) == ghost;
+bool IsGhostOf(const std::string &ghost, const std::string &row, bool cd) {
+	return !row.empty() && ghost.size() == row.size() && Ghosted(row, cd) == ghost;
+}
+
+// A version ghost (a row deleted under row versioning: no row, its header and version tag; E20, E22) by its first byte.
+bool IsVersionGhost(uint8_t b, bool cd) {
+	return cd ? (b & 0x01) && ((b >> 2) & 7) == CD_TYPE_GHOST_VERSION : ((b >> 1) & 7) == RECORD_GHOST_VERSION;
 }
 
 // A LOB fragment rewritten in place keeps its own length at +2 (21 LOB values wrong otherwise, E6§5).
 void FixBlobLength(uint8_t context, std::string &record) {
 	if ((context == CONTEXT_TEXT_MIX || context == CONTEXT_TEXT_TREE) && record.size() >= 4 &&
-		RecordType(record) == RECORD_BLOB_FRAGMENT) {
+		RecordType(record, false) == RECORD_BLOB_FRAGMENT) {
 		PutU16(reinterpret_cast<uint8_t *>(&record[2]), static_cast<uint16_t>(record.size()));
 	}
 }
@@ -744,8 +758,8 @@ private:
 	}
 
 	// The page's state under recovery, made from its copy when the copy is older than `lsn`; null when the copy is as
-	// new (nothing to redo) or the backup carries none.
-	RecoveredPage *Base(uint16_t file, uint32_t page, bool *carried) {
+	// new (nothing to redo) or the backup carries none. `cd`: its unit's records are CD records (RecoveryUnit::cd).
+	RecoveredPage *Base(uint16_t file, uint32_t page, bool *carried, bool cd) {
 		const uint64_t key = RecoveredState::PageKey(file, page);
 		if (RecoveredPage *held = Resident(key)) {
 			*carried = true;
@@ -757,7 +771,7 @@ private:
 			return nullptr;
 		}
 		*carried = true;
-		RecoveredPage base = RecoveredPage::FromCopy(copy);	 // a copy that does not read leaves no page behind
+		RecoveredPage base = RecoveredPage::FromCopy(copy, cd);	 // a copy that does not read leaves no page behind
 		auto &p = state_.pages[key];
 		p = std::move(base);
 		pages_bytes_ += p.MemoryBytes();
@@ -968,7 +982,7 @@ private:
 					return;	 // no state made for a record that is not this page's
 				}
 				try {
-					bp.page = RecoveredPage::FromCopy(copy);
+					bp.page = RecoveredPage::FromCopy(copy, units_.at(unit).cd);
 				} catch (FormatError &err) {
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + err.what());
 					return;
@@ -1138,7 +1152,7 @@ private:
 				}
 				RecoveredPage base;
 				try {
-					base = RecoveredPage::FromCopy(copy);
+					base = RecoveredPage::FromCopy(copy, units_.at(unit).cd);
 				} catch (FormatError &e) {
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + e.what());
 					return;
@@ -1256,8 +1270,34 @@ private:
 		return true;
 	}
 
+	// Spec 090 PR 4b (E26, the same on 2022 and 2025): the row records of a ROW-compressed unit redone and undone, as
+	// the matrix of § Rules' *Compressed rowsets* has them -- an INSERT_ROWS, DELETE_ROWS, MODIFY_ROW or EXPUNGE_ROWS
+	// whose fixed part's byte 61 is 0x00 (its images and ranges on the stored record, which is the ROW form), a
+	// DELETE_SPLIT (a shorter fixed part, by slot). A MODIFY_COLUMNS, which a ROW rowset was not seen to log, or
+	// another byte 61 (0x10, a split's moves into a PAGE page; 0x20, a PAGE rowset's ROW-form ranges) is refused.
+	static void CheckCdRecord(const LogRecord &r, const RecoveryUnit &u) {
+		if (!u.cd) {
+			return;
+		}
+		if (r.op == log_op::MODIFY_COLUMNS) {
+			throw FormatError("a MODIFY_COLUMNS on a ROW-compressed rowset, which E26 did not see");
+		}
+		if (r.op == log_op::INSERT_ROWS || r.op == log_op::DELETE_ROWS || r.op == log_op::MODIFY_ROW ||
+			r.op == log_op::EXPUNGE_ROWS) {
+			if (r.fixed_length < 62) {
+				throw FormatError("a row record of a ROW-compressed rowset with a fixed part of " +
+								  std::to_string(r.fixed_length) + " bytes, short of its byte 61");
+			}
+			if (r.bytes[61] != 0) {
+				throw FormatError("a row record of a ROW-compressed rowset whose byte 61 is " +
+								  std::to_string(r.bytes[61]) + " (E26 saw 0 alone)");
+			}
+		}
+	}
+
 	// Redo of one row record over its page (RedoRowRecord): no state of the recovery read or written.
 	static void Apply(RecoveredPage &p, const LogRecord &r, const RecoveryUnit &u) {
+		CheckCdRecord(r, u);
 		// Only the operations that carry row-log elements: what follows a DELETE_SPLIT's fixed part is none (measured
 		// on 2025, a catalog page's split in ddl_window), nor is an EXPUNGE_ROWS' or a DELETE_ROWS' needed.
 		const bool with_elements = r.op == log_op::FORMAT_PAGE || r.op == log_op::INSERT_ROWS ||
@@ -1284,7 +1324,7 @@ private:
 					std::memcpy(image.bytes.data() + PAGE_SIZE - els[1].length, els[1].data, els[1].length);
 				}
 				image.header = ReadPageHeader(image.bytes.data());
-				p = RecoveredPage::FromCopy(image);
+				p = RecoveredPage::FromCopy(image, u.cd);
 				p.id = id;
 				p.formatted = true;
 			} else {
@@ -1294,6 +1334,7 @@ private:
 				need(els.empty(), "a FORMAT_PAGE image of a form not known");
 				const uint8_t type = r.context == CONTEXT_TEXT_MIX ? 3 : r.context == CONTEXT_TEXT_TREE ? 4 : 1;
 				p = RecoveredPage::Formatted(id, r.allocation_unit, type, r.lsn);
+				p.cd = u.cd;
 			}
 			break;
 		}
@@ -1306,6 +1347,9 @@ private:
 				std::string row = Bytes(els[i]);
 				if (r.context == CONTEXT_CLUSTERED) {
 					const std::string row_key = u.key.empty() ? std::string() : KeyOf(u, row);
+					// A CD record whose key does not decode is refused, not taken for a unit with no key (spec 090
+					// PR 4b: CdKeyOf gives no key for a value it cannot read).
+					need(!u.cd || u.key.empty() || !row_key.empty(), "an inserted CD row whose key does not read");
 					// Re-inserted over its own ghost (a ghosting delete compensated): by the key -- its NULL flags with
 					// it, so a NULL of zero bytes is not a ghost of key 0 (#724's fourth review: the page a slot short,
 					// every later record of it a slot off), and two NULLs are one key of a unique index whatever bytes
@@ -1320,12 +1364,13 @@ private:
 						return ghost_key == row_key;
 					};
 					const bool reuses = rows == 1 && ReusesGhost(r);
-					need(!reuses || (k < p.slots.size() && IsGhost(p.slots[k])),
+					need(!reuses || (k < p.slots.size() && IsGhost(p.slots[k], u.cd)),
 						 "an insert into a ghost's slot that holds no ghost");
 					const bool own_ghost =
-						reuses || (k < p.slots.size() && IsGhost(p.slots[k]) &&
-								   (row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row)
-													: same_key(p.slots[k])));
+						reuses ||
+						(k < p.slots.size() && IsGhost(p.slots[k], u.cd) &&
+						 (row_key.empty() ? (r.flags & LogRecord::COMPENSATION) && IsGhostOf(p.slots[k], row, u.cd)
+										  : same_key(p.slots[k])));
 					if (own_ghost) {
 						p.slots[k] = std::move(row);
 					} else {
@@ -1346,7 +1391,7 @@ private:
 		case log_op::DELETE_ROWS:
 			need(s < p.slots.size() && !p.slots[s].empty(), "a delete of an empty slot");
 			if (r.context == CONTEXT_MARK_AS_GHOST) {
-				p.slots[s] = Ghosted(p.slots[s]);
+				p.slots[s] = Ghosted(p.slots[s], u.cd);
 			} else if (r.context == CONTEXT_CLUSTERED) {
 				p.slots.erase(p.slots.begin() + static_cast<std::ptrdiff_t>(s));
 			} else {
@@ -1421,12 +1466,13 @@ private:
 		const RecoveryUnit &u = units_.at(h.unit);
 		const LogRecord r = h.View();
 		try {
+			CheckCdRecord(r, u);  // undone only in the forms redo takes (a record the copy holds was not redone)
 			const auto els = RowLogElements(r, "a row record of the log tail");
 			if (h.context == CONTEXT_CLUSTERED || h.context == CONTEXT_MARK_AS_GHOST) {
 				UndoClustered(h, u, els);
 			} else {
 				bool carried = false;
-				RecoveredPage *p = Base(h.file, h.page, &carried);
+				RecoveredPage *p = Base(h.file, h.page, &carried, u.cd);
 				if (!p) {
 					return;	 // a heap / LOB record on a page the backup does not carry: nothing of it to undo
 				}
@@ -1726,7 +1772,7 @@ private:
 		}
 		for (size_t i = 0; i < p->slots.size(); i++) {
 			const std::string &rec = p->slots[i];
-			if (!rec.empty() && IsGhost(rec) == ghost && KeyOf(u, rec) == key) {
+			if (!rec.empty() && IsGhost(rec, u.cd) == ghost && KeyOf(u, rec) == key) {
 				page = p;
 				slot = i;
 				return true;
@@ -1762,7 +1808,9 @@ private:
 			return nullptr;
 		}
 		bool carried = false;
-		return Base(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), &carried);
+		auto u = units_.find(unit);
+		return Base(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), &carried,
+					u != units_.end() && u->second.cd);
 	}
 
 	// The key of a row undo looks for: refused when the record is shorter than the key (a damaged tail), so no key is
@@ -1795,7 +1843,7 @@ private:
 				// -- whether or not the insert carried the ghost-slot mark (review of #773: a version that logs no
 				// mark, 2017's unmeasured, would have lost the ghost). A ghost is no row: the rows read are the same.
 				const uint64_t was = p->MemoryBytes();
-				p->slots[slot] = Ghosted(p->slots[slot]);
+				p->slots[slot] = Ghosted(p->slots[slot], u.cd);
 				Grew(*p, was);
 			}
 			break;
@@ -1994,9 +2042,68 @@ struct VariableColumns {
 	}
 };
 
+// Spec 090 PR 4b: a CD unit's key from a CD record -- a row of a page (`element` false: its columns by the unit's
+// layout) or a modify's key element (the key's columns in key order, by its key layout) -- each value put in the
+// uncompressed form by 086's CdRow, so the key is the one an uncompressed record of the row gives. A uniquifier absent
+// or NULL is 0, as in a FixedVar record; a fixed type's value of another width than the column's, or one stored off
+// row, holds no key. The decoder's buffers kept per thread (undo reads a page's every key to find one).
+std::string CdKeyOf(const RecoveryUnit &unit, const uint8_t *data, size_t size, bool element) {
+	const RowsetLayout *layout = element ? unit.key_layout.get() : unit.layout.get();
+	if (!layout) {
+		return std::string();
+	}
+	struct Scratch {
+		CdRecord record;
+		CdRow row;
+		std::vector<bool> needed;
+	};
+	static thread_local Scratch scratch;
+	try {
+		ReadCdBytes(data, size, element ? "a key element" : "a record under recovery", scratch.record, element);
+		if (!element && scratch.record.kind != CdRecord::Kind::Row && scratch.record.kind != CdRecord::Kind::Ghost) {
+			return std::string();  // a stub or a forwarded record: a heap's, never a clustered row
+		}
+		scratch.needed.assign(layout->columns.size(), element);
+		if (!element) {
+			for (const auto &c : unit.key) {
+				if (c.index < scratch.needed.size()) {
+					scratch.needed[c.index] = true;
+				}
+			}
+		}
+		scratch.row.Read(scratch.record, *layout, &scratch.needed);
+	} catch (FormatError &) {
+		return std::string();
+	}
+	std::string key;
+	for (size_t i = 0; i < unit.key.size(); i++) {
+		const RecoveryKeyColumn &c = unit.key[i];
+		const size_t k = element ? i : c.index;
+		if (k >= scratch.row.Size()) {
+			return std::string();
+		}
+		const ValueRef &v = scratch.row.Value(k);
+		if (v.state == ValueState::OffRow) {
+			return std::string();
+		}
+		const bool null = v.state == ValueState::Null && !c.uniquifier;
+		const size_t width = v.state == ValueState::Null ? 0 : v.size;
+		if (!null && !c.uniquifier && c.offset > 0 && width != (c.bit_column ? 1u : c.length)) {
+			return std::string();
+		}
+		if (!AppendKeyValue(c, null, v.data, width, key)) {
+			return std::string();
+		}
+	}
+	return key;
+}
+
 }  // namespace
 
 std::string RecoveryKeyOf(const RecoveryUnit &unit, const std::string &record) {
+	if (unit.cd && !unit.key.empty()) {
+		return CdKeyOf(unit, reinterpret_cast<const uint8_t *>(record.data()), record.size(), false);
+	}
 	if (unit.key.empty() || record.size() < 4) {
 		return std::string();
 	}
@@ -2049,6 +2156,9 @@ std::string RecoveryKeyOf(const RecoveryUnit &unit, const std::string &record) {
 }
 
 std::string RecoveryIndexKey(const RecoveryUnit &unit, const uint8_t *element, size_t size) {
+	if (unit.cd && !unit.key.empty()) {
+		return CdKeyOf(unit, element, size, true);
+	}
 	if (unit.key.empty() || size < 1) {
 		return std::string();
 	}
@@ -2305,7 +2415,9 @@ int CompareRecoveryKeys(const RecoveryUnit &unit, const std::string &a, const st
 namespace {
 
 // How undo orders a key column of `c`'s type (RecoveryKeyColumn::order; E27, measured on every type below).
-char KeyOrder(const PhysicalColumn &c) {
+// `fixed`: the column fixed in the key's form (RecoveryKeyColumn::offset > 0) -- a FixedVar record's at a fixed
+// offset, a CD unit's of a fixed type (spec 090 PR 4b: its offsets are CD indexes, never > 0).
+char KeyOrder(const PhysicalColumn &c, bool fixed) {
 	if (c.Uniquifier()) {
 		return 'u';
 	}
@@ -2325,9 +2437,9 @@ char KeyOrder(const PhysicalColumn &c) {
 	case XTYPE_TIMESTAMP:
 	case XTYPE_VARBINARY:
 		// Fixed, the bytes as they are; variable (varbinary, a binary under ANSI_PADDING OFF), zero-padded.
-		return c.offset > 0 ? 'b' : 'p';
+		return fixed ? 'b' : 'p';
 	case XTYPE_CLR:
-		return c.offset > 0 ? 'b' : 'h';  // a fixed-length user type's bytes as they are
+		return fixed ? 'b' : 'h';  // a fixed-length user type's bytes as they are
 	case XTYPE_UNIQUEIDENTIFIER:
 		return 'g';
 	case XTYPE_DECIMAL:
@@ -2369,6 +2481,9 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 	std::map<uint64_t, RecoveryUnit> &units = plan.units;
 	std::map<uint64_t, std::string> &guarded = plan.guarded;
 	const std::string name = t.schema_name + "." + t.name;
+	// A CD unit's layout and key elements' layout, by the table's layout they copy (RecoveryUnit::layout).
+	std::map<const RowsetLayout *, std::pair<std::shared_ptr<const RowsetLayout>, std::shared_ptr<const RowsetLayout>>>
+		cd_layouts;
 	for (const auto &u : t.units) {
 		if (u.index_id > 1) {
 			continue;  // a nonclustered index's: not read, not redone (D2)
@@ -2401,13 +2516,15 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 			guarded[auid] = name + ": a clustered columnstore (recovery of its rowgroups is not built)";
 			continue;
 		}
-		if (u.compression == 1 || u.compression == 2) {
-			guarded[auid] = name + ": " + (u.compression == 1 ? "ROW" : "PAGE") +
-							" compression (redo of compressed records is not built)";
+		if (u.compression == 2) {
+			guarded[auid] = name + ": PAGE compression (redo of its records is not built)";
 			plan.guarded_by_records.insert(auid);
 			continue;
 		}
 		RecoveryUnit r;
+		// Spec 090 PR 4b: a ROW-compressed rowset's in-row records are CD records, redone in their stored form (E26);
+		// its LOB and row-overflow units are not compressed.
+		r.cd = u.compression == 1 && u.unit.type == 1;
 		r.table = name;
 		r.object_id = t.object_id;
 		r.rowset_id = u.unit.owner_id;
@@ -2427,6 +2544,10 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 					throw FormatError("no partition of rowset " + std::to_string(u.unit.owner_id));
 				}
 				const RowsetLayout &layout = delta ? t.layouts[delta->layout] : t.Layout(*partition);
+				if (r.cd != (layout.compression == 1)) {
+					throw FormatError("its rowset's compression is " + std::to_string(u.compression) +
+									  ", its layout's " + std::to_string(layout.compression));
+				}
 				std::vector<std::pair<int16_t, const PhysicalColumn *>> key;
 				for (const auto &c : layout.columns) {
 					if (!c.Dropped() && c.ordkey > 0) {
@@ -2437,25 +2558,48 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 						  [](const std::pair<int16_t, const PhysicalColumn *> &a,
 							 const std::pair<int16_t, const PhysicalColumn *> &b) { return a.first < b.first; });
 				bool placed = !key.empty();
+				RowsetLayout key_layout;  // a CD unit's key elements: the key's columns in key order (E26)
+				key_layout.table = layout.table;
+				key_layout.rowset_id = layout.rowset_id;
+				key_layout.compression = layout.compression;
 				for (const auto &k : key) {
 					const PhysicalColumn &c = *k.second;
 					RecoveryKeyColumn kc;
-					kc.offset = c.offset;
+					// A CD unit's column has no place in a record: a fixed type or not, as a key's form takes it, found
+					// by its index in the layout (spec 090 PR 4b); a char / binary under ANSI_PADDING OFF is stored
+					// and read unpadded, a variable one, as in a FixedVar record.
+					const bool fixed = r.cd ? !c.Uniquifier() && !c.unpadded && KnownFixedXtype(c.xtype) : c.offset > 0;
+					kc.offset = r.cd ? static_cast<int16_t>(fixed ? 1 : -1) : c.offset;
+					kc.index = static_cast<uint16_t>(&c - layout.columns.data());
 					kc.bit_column = c.xtype == XTYPE_BIT;
 					kc.bit_position = c.bit_position;
-					kc.length = c.offset <= 0	? 0
-								: kc.bit_column ? 1
-												: static_cast<uint16_t>(c.FixedLength(layout.table));
+					kc.length = !fixed ? 0 : kc.bit_column ? 1 : static_cast<uint16_t>(c.FixedLength(layout.table));
 					kc.null_bit = (c.status & 0x80) ? 0 : c.null_bit;
 					kc.descending = (c.status & 0x08) != 0;	 // sysrscols, measured (E27)
 					kc.uniquifier = c.Uniquifier();
-					kc.order = KeyOrder(c);
+					kc.order = KeyOrder(c, fixed);
 					// A key column is in every record, at a place of its own: a sparse one (offset 0) never is.
-					placed = placed && c.offset != 0 && (c.offset < 0 || kc.length > 0) && kc.bit_position < 8;
+					placed = placed && c.offset != 0 && (kc.offset < 0 || kc.length > 0) && kc.bit_position < 8;
 					r.key.push_back(kc);
+					if (r.cd) {
+						PhysicalColumn e = c;
+						e.offset = static_cast<int16_t>(-static_cast<int>(key_layout.columns.size()) - 1);
+						e.has_default = false;	// a key element holds every key column: none was added after it
+						e.status &= ~0x200u;
+						key_layout.columns.push_back(e);
+					}
 				}
 				if (!placed) {
 					r.key.clear();
+				} else if (r.cd) {
+					// One copy of a layout for every unit of the table that reads by it (a partitioned table's).
+					auto &copies = cd_layouts[&layout];
+					if (!copies.first) {
+						copies.first = std::make_shared<RowsetLayout>(layout);
+						copies.second = std::make_shared<RowsetLayout>(std::move(key_layout));
+					}
+					r.layout = copies.first;
+					r.key_layout = copies.second;
 				}
 			} catch (FormatError &e) {
 				guarded[auid] = name + ": its layout (" + e.what() + ")";
@@ -2542,10 +2686,24 @@ RecoveryPlan PlanRecovery(const CatalogModel &model) {
 	return plan;
 }
 
-uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset) {
+uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t offset, bool cd) {
 	const size_t slot_array = PAGE_SIZE - 2 * static_cast<size_t>(slot_count);
 	if (offset < PAGE_HEADER_SIZE || offset >= slot_array) {
 		return 0;
+	}
+	if (cd) {
+		// A CD record's end by 086's walk (a forwarding stub, a forwarded record's back pointer and a version tag
+		// included); a version ghost is no row (FromCopy's empty slot), as a FixedVar one.
+		if (IsVersionGhost(page[offset], true)) {
+			return 0;
+		}
+		try {
+			CdRecord record;
+			ReadCdRecord(page, PAGE_SIZE, slot_array, offset, "a record under recovery", record);
+			return record.end;
+		} catch (FormatError &) {
+			return 0;
+		}
 	}
 	const uint8_t type = (page[offset] >> 1) & 7;
 	if (type == RECORD_FORWARDING_STUB) {
@@ -2567,8 +2725,9 @@ uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t o
 	}
 }
 
-RecoveredPage RecoveredPage::FromCopy(const Page &copy) {
+RecoveredPage RecoveredPage::FromCopy(const Page &copy, bool cd) {
 	RecoveredPage p;
+	p.cd = cd;
 	const uint8_t *bytes = copy.bytes.data();
 	std::memcpy(p.header.data(), bytes, RECOVERED_HEADER_BYTES);
 	p.id = copy.header.page_id;
@@ -2582,11 +2741,11 @@ RecoveredPage RecoveredPage::FromCopy(const Page &copy) {
 	p.slots.resize(count);
 	for (uint16_t i = 0; i < count; i++) {
 		const uint16_t offset = U16(bytes + PAGE_SIZE - 2 - 2 * static_cast<size_t>(i));
-		const uint16_t length = StoredRecordLength(bytes, count, offset);
+		const uint16_t length = StoredRecordLength(bytes, count, offset, cd);
 		if (length) {
 			p.slots[i].assign(reinterpret_cast<const char *>(bytes) + offset, length);
 		} else if (offset >= PAGE_HEADER_SIZE && offset < PAGE_SIZE - 2 * static_cast<size_t>(count) &&
-				   ((bytes[offset] >> 1) & 7) == RECORD_GHOST_VERSION) {
+				   IsVersionGhost(bytes[offset], cd)) {
 			// A version ghost (a row deleted under row versioning: no fixed part, E20): no row, an empty slot.
 		} else if (offset != 0) {
 			// A slot that points at a record that does not read: taken as empty, a row would go missing (review of
@@ -2634,14 +2793,14 @@ bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) 
 	for (size_t i = 0; i < n; i++) {
 		const std::string &rec = slots[i];
 		uint16_t offset = 0;
-		if (!rec.empty() && !(without_ghosts && IsGhost(rec))) {
+		if (!rec.empty() && !(without_ghosts && IsGhost(rec, cd))) {
 			if (at + rec.size() + 2 * n > PAGE_SIZE) {
 				return false;
 			}
 			std::memcpy(out.data() + at, rec.data(), rec.size());
 			offset = static_cast<uint16_t>(at);
 			at += rec.size();
-			ghosts += IsGhost(rec) ? 1 : 0;
+			ghosts += IsGhost(rec, cd) ? 1 : 0;
 		}
 		PutU16(out.data() + PAGE_SIZE - 2 - 2 * i, offset);
 	}
