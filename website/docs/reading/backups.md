@@ -605,7 +605,7 @@ A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` o
 tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
 `RESTORE` before relying on it.
 
-A table recovery does not cover yet -- a ROW- or PAGE-compressed table, a clustered columnstore -- is read as the
+A table recovery does not cover yet -- a PAGE-compressed table, a clustered columnstore whose delete bitmap the tail changed -- is read as the
 backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
 not change it: its status above decides, as without `recovery`, and a refusal under `fuzzy := 'error'` says why it was
 not recovered. The catalog's own tables are recovered first. One recovery cannot make exact is read as copied when it

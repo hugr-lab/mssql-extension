@@ -103,7 +103,7 @@ record's own (a `COMPRESSION_INFO`'s is 52); the byte was read only on the five 
 | byte 61 | records | 2022 | 2025 |
 |---|---|---|---|
 | `0x10` | a split's moves into a page of a PAGE rowset that has a CI: images in PAGE form | 3 | 3 |
-| `0x20` | every `MODIFY_COLUMNS` of a PAGE rowset, the heap's included: ranges in ROW form | 10 | 6 |
+| `0x20` | every `MODIFY_COLUMNS` of a PAGE rowset, the heap's included: ranges in ROW form (the follow-up below found it on a PAGE heap's `MODIFY_ROW` too, on a page with a CI) | 10 | 6 |
 | `0x00` | every other insert, delete and `MODIFY_ROW` of the tables' rows, and a ROW rowset's split moves | 1,579 | 1,555 |
 
 (Counted over the data and ghost contexts, PFS and index interior records aside.) By table, operation and whether a
@@ -207,8 +207,9 @@ rendered page fits where the server's did:
 ## Not covered here
 
 - **Rows** of more than 30 columns (cluster arrays), version tags (row versioning), LOB columns, `nchar` (SCSU),
-  `decimal` (vardecimal), a uniquifier. E22 / E23 measured their stored forms; their log images are taken to
-  follow the same ROW-form rule. The oracle fixture of PR 4 checks them against RESTORE.
+  `decimal` (vardecimal). E22 / E23 measured their stored forms; their log images are taken to follow the same
+  ROW-form rule. The oracle fixture of PR 4 checks them against RESTORE. A uniquifier was not covered here; the
+  follow-up below measured it, a column of the key element (`r_u`).
 - **A PAGE heap compressed by a rebuild or a bulk load** (pages with a CI, then DML): not produced here; measured
   below.
 - **Index interior pages** of a compressed index: their records are logged as uncompressed ones were

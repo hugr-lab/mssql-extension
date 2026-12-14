@@ -7,8 +7,8 @@
 //       src/backup/backup_allocation.cpp src/backup/backup_record.cpp src/backup/backup_page.cpp \
 //       src/backup/backup_container.cpp src/backup/backup_xpress.cpp src/backup/backup_system_tables.cpp \
 //       src/backup/backup_iam.cpp src/backup/backup_cd_record.cpp src/backup/backup_crypto.cpp \
-//       -I<openssl>/include <openssl>/lib/libcrypto.a -o /tmp/gen_backup_seeds && /tmp/gen_backup_seeds
-//       fuzz/corpus   # from the root (OpenSSL: a release build's build/release/vcpkg_installed/<triplet>)
+//       src/backup/backup_set.cpp -I<openssl>/include <openssl>/lib/libcrypto.a -o /tmp/gen_backup_seeds \
+//       && /tmp/gen_backup_seeds fuzz/corpus   # from the root (OpenSSL: build/release/vcpkg_installed/<triplet>)
 //
 // backup_mtf: the builder's image as a full, a log, a differential, a forked and an ANSI-string backup.
 // backup_container: a full backup whose pass is real pages, in an MSSQLBAK container laid out as E13
@@ -903,6 +903,26 @@ static void RecoverySeeds() {
 		return e;
 	};
 	const Bytes k1 = {0x09}, k2 = {0x05, 0x00}, k3 = {0x01};
+	// Spec 090 PR 4b (bit 5): ROW-compressed. A CD record of an int k and an int v of 1000 (E22: header 0x01, two
+	// columns, codes 2 and 3, k's sign-flipped byte, v's two), padded to 9 bytes; a ghost's header 0x0d; a modify's key
+	// element a CD record of k alone (E26: 19 01 12 ..).
+	auto cd_row = [](uint8_t k, uint8_t header) {
+		return Bytes{header, 0x02, 0x32, static_cast<uint8_t>(0x80 | k), 0x83, 0xe8, 0, 0, 0};
+	};
+	auto cd_key = [](uint8_t k) { return Bytes{0x19, 0x01, 0x12, static_cast<uint8_t>(0x80 | k)}; };
+	const Bytes v1000 = {0x83, 0xe8}, v1001 = {0x83, 0xe9};
+	Write("backup_recovery", "cd_redo",
+		  RecoveryInput(0x21, RecordPage({cd_row(1, 0x01), cd_row(3, 0x01)}),
+						{RowLog(INSERT, CLUSTERED, 1, {cd_row(2, 0x01), Bytes(), lock}),
+						 RowLog(DELETE, GHOST, 0, {cd_row(1, 0x01)}),
+						 RowLog(INSERT, CLUSTERED, 0, {cd_row(1, 0x01), Bytes(), lock}),
+						 RowLog(MODIFY, CLUSTERED, 2, {v1000, v1001, cd_key(3)}, 4, 2)}));
+	Write("backup_recovery", "tail_cd_row",
+		  RecoveryInput(
+			  0x29, RecordPage({cd_row(1, 0x01), cd_row(3, 0x01)}),
+			  {TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(MODIFY, CLUSTERED, 0, 1, 0, {v1000, v1001, cd_key(1)}, 4, 2),
+			   TailLog(DELETE, GHOST, 1, 1, 0, {cd_row(3, 0x01)}),
+			   TailLog(INSERT, CLUSTERED, 2, 1, 0, {cd_row(4, 0x01), Bytes(), lock})}));
 	Write("backup_recovery", "tail_variable_key",
 		  RecoveryInput(0x8b, RecordPage({var_row(0x02, 1, 0, k1), var_row(0x00, 2, 1, k1), var_row(0x02, 3, 0, k2)}),
 						{TailLog(BEGIN, 0, 0, 1, 0, {}),

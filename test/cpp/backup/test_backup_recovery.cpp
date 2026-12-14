@@ -1805,8 +1805,9 @@ static Bytes VarKeyElement(const std::string &key) {
 	return AsBytes(e + key);
 }
 
-//! The unit PlanRecovery makes of a clustered table of `columns` (one partition, one layout).
-static RecoveryUnit PlannedUnit(const std::vector<PhysicalColumn> &columns) {
+//! The unit PlanRecovery makes of a clustered table of `columns` (one partition, one layout); `compression` its
+//! rowset's and layout's (1 ROW: every column a CD index).
+static RecoveryUnit PlannedUnit(const std::vector<PhysicalColumn> &columns, uint8_t compression = 0) {
 	CatalogModel model;
 	CatalogTable t;
 	t.schema_name = "dbo";
@@ -1817,6 +1818,7 @@ static RecoveryUnit PlannedUnit(const std::vector<PhysicalColumn> &columns) {
 	cu.unit.type = 1;
 	cu.unit.owner_id = 0x0100000000640000ull;
 	cu.index_id = 1;
+	cu.compression = compression;
 	t.units.push_back(cu);
 	CatalogPartition part;
 	part.rowset_id = cu.unit.owner_id;
@@ -1824,6 +1826,7 @@ static RecoveryUnit PlannedUnit(const std::vector<PhysicalColumn> &columns) {
 	t.partitions.push_back(part);
 	RowsetLayout layout;
 	layout.table = "dbo.k";
+	layout.compression = compression;
 	layout.columns = columns;
 	t.layouts.push_back(layout);
 	model.tables.push_back(t);
@@ -2242,6 +2245,369 @@ static void KeyChecks() {
 	}
 }
 
+// ---------------------------------------------------------------- ROW compression (spec 090 PR 4b, E26)
+//! A CD record (E22): `header` (0x01 a row, 0x0d a ghost, 0x11 a forwarded record, 0x19 a key element), the column
+//! count, the CD array (low nibble first, an odd count's last nibble 1, as the server writes it: E26), the short
+//! values, a long region when a value is past 8 bytes (header bit 0x20); a row padded to 9 bytes. Each value: "-" NULL,
+//! "" EMPTY, "b1" a bit of 1, else its hex.
+static std::string Cd(uint8_t header, const std::vector<std::string> &values, bool pad = true) {
+	std::vector<uint8_t> codes;
+	std::string shorts, longs;
+	std::vector<uint16_t> ends;
+	for (const auto &v : values) {
+		if (v == "-") {
+			codes.push_back(0);
+		} else if (v.empty()) {
+			codes.push_back(1);
+		} else if (v == "b1") {
+			codes.push_back(11);
+		} else {
+			const std::string b = Hex(v);
+			if (b.size() <= 8) {
+				codes.push_back(static_cast<uint8_t>(b.size() + 1));
+				shorts += b;
+			} else {
+				codes.push_back(10);
+				longs += b;
+				ends.push_back(static_cast<uint16_t>(longs.size()));
+			}
+		}
+	}
+	std::string r(1, static_cast<char>(header | (ends.empty() ? 0 : 0x20)));
+	r.push_back(static_cast<char>(values.size()));
+	for (size_t i = 0; i < codes.size(); i += 2) {
+		r.push_back(static_cast<char>(codes[i] | ((i + 1 < codes.size() ? codes[i + 1] : 1) << 4)));
+	}
+	r += shorts;
+	if (!ends.empty()) {
+		r.push_back(1);
+		r.push_back(static_cast<char>(ends.size() & 0xff));
+		r.push_back(static_cast<char>(ends.size() >> 8));
+		for (uint16_t e : ends) {
+			r.push_back(static_cast<char>(e & 0xff));
+			r.push_back(static_cast<char>(e >> 8));
+		}
+		r += longs;
+	}
+	while (pad && r.size() < 9) {
+		r.push_back('\0');
+	}
+	return r;
+}
+
+//! r_c's form (E26): k int, the key; v int; as CD records, an int in its sign-flipped short form.
+static std::vector<PhysicalColumn> CdIntColumns() {
+	return {Column("k", XTYPE_INT, -1, 1, 1, 0x80), Column("v", XTYPE_INT, -2, 2, 0, 0x80)};
+}
+
+//! The int's short CD form (E22): big-endian, as few bytes as hold it, its top bit flipped.
+static std::string CdInt(int32_t v) {
+	int bytes = 1;
+	while (bytes < 4 && (v < -(1 << (8 * bytes - 1)) || v >= (1 << (8 * bytes - 1)))) {
+		bytes++;
+	}
+	const uint32_t u = static_cast<uint32_t>(v) ^ (1u << (8 * bytes - 1));
+	static const char *digits = "0123456789abcdef";
+	std::string hex;
+	for (int i = bytes - 1; i >= 0; i--) {
+		const uint8_t b = static_cast<uint8_t>(u >> (8 * i));
+		hex.push_back(digits[b >> 4]);
+		hex.push_back(digits[b & 15]);
+	}
+	return hex;
+}
+
+static std::string CdRowOf(int32_t k, int32_t v) {
+	return Cd(0x01, {CdInt(k), CdInt(v)});
+}
+
+//! The CD records' keys on a page under recovery: each slot's k, "-" an empty slot, a ghost marked "g".
+static std::string CdInts(const RecoveredPage &p, const RecoveryUnit &u) {
+	std::string out;
+	for (const auto &rec : p.slots) {
+		std::string item = "-";
+		if (!rec.empty()) {
+			const std::string key = RecoveryKeyOf(u, rec);
+			int32_t k = 0;
+			if (key.size() == 5) {
+				std::memcpy(&k, key.data() + 1, 4);
+			}
+			item = (key.size() == 5 ? std::to_string(k) : std::string("?")) + ((rec[0] >> 2 & 7) == 3 ? "g" : "");
+		}
+		out += (out.empty() ? "" : ",") + item;
+	}
+	return out;
+}
+
+static void RowCompressionChecks() {
+	constexpr uint8_t HEAP = 0x01, CLUSTERED = 0x02, GHOST = 0x13;
+	std::cout << "ROW compression: a ROW unit planned with its layouts (spec 090 PR 4b)" << std::endl;
+	{
+		const RecoveryUnit u = PlannedUnit(CdIntColumns(), 1);
+		Check(u.cd && u.layout && u.key_layout && u.key.size() == 1 && u.key[0].offset == 1 && u.key[0].length == 4 &&
+				  u.key[0].index == 0 && u.key_layout->columns.size() == 1 && u.key_layout->columns[0].offset == -1,
+			  "a ROW clustered unit: CD records, its key a fixed int found by its layout index, its key elements' "
+			  "layout the key alone");
+		const RecoveryUnit plain = PlannedUnit({Column("k", XTYPE_INT, 4, 1, 1, 0x80)});
+		Check(!plain.cd && !plain.layout && plain.key.size() == 1 && plain.key[0].offset == 4,
+			  "an uncompressed unit as before");
+	}
+
+	std::cout << "ROW compression: a key read from a CD record and from a modify's key element (E26's follow-up)"
+			  << std::endl;
+	{
+		struct Measured {
+			const char *what;
+			std::vector<PhysicalColumn> columns;
+			std::string record;
+			std::string element;
+			std::string key;  // RecoveryKeyOf's form, hex
+		};
+		PhysicalColumn b1 = Column("b1", XTYPE_BIT, -1, 1, 1, 0x80), b2 = Column("b2", XTYPE_BIT, -3, 3, 3, 0x80);
+		b1.bit_position = 0;
+		b2.bit_position = 1;
+		const std::vector<Measured> cases = {
+			{"r_c's int key 101 (element 19 01 12 e5)", CdIntColumns(), CdRowOf(101, 1000), Hex("190112e5"),
+			 "0065000000"},
+			{"r_vk's varchar key 'key-0101' (element 19 01 19 ...)",
+			 {Column("k", XTYPE_VARCHAR, -1, 1, 1, 0x80), Column("v", XTYPE_INT, -2, 2, 0, 0x80)},
+			 Cd(0x01, {"6b65792d30313031", CdInt(7)}),
+			 Hex("6b65792d30313031").insert(0, Hex("190119")),
+			 "0008006b65792d30313031"},
+			{"a varchar key past 8 bytes, in the long region",
+			 {Column("k", XTYPE_VARCHAR, -1, 1, 1, 0x80), Column("v", XTYPE_INT, -2, 2, 0, 0x80)},
+			 Cd(0x01, {"6b65792d3031303130", CdInt(7)}),
+			 Cd(0x19, {"6b65792d3031303130"}, false),
+			 "0009006b65792d3031303130"},
+			{"r_u's key 100 and uniquifier 2 (element 19 02 22 e4 82)",
+			 {Column("u", XTYPE_INT, -1, 1, 2, 0x90), Column("k", XTYPE_INT, -2, 2, 1, 0x80),
+			  Column("v", XTYPE_INT, -3, 3, 0, 0x80)},
+			 Cd(0x01, {"82", "e4", CdInt(1007)}),
+			 Hex("190222e482"),
+			 "00640000000002000000"},
+			{"a uniquifier of 0: EMPTY in the record, left out of the element",
+			 {Column("u", XTYPE_INT, -1, 1, 2, 0x90), Column("k", XTYPE_INT, -2, 2, 1, 0x80),
+			  Column("v", XTYPE_INT, -3, 3, 0, 0x80)},
+			 Cd(0x01, {"", "e4", CdInt(1007)}),
+			 Hex("190112e4"),
+			 "00640000000000000000"},
+			{"a NULL key",
+			 {Column("k", XTYPE_INT, -1, 1, 1, 0), Column("v", XTYPE_INT, -2, 2, 0, 0x80)},
+			 Cd(0x01, {"-", CdInt(7)}),
+			 Cd(0x19, {"-"}, false),
+			 "01"},
+			{"two bits around an int",
+			 {b1, Column("i", XTYPE_INT, -2, 2, 2, 0x80), b2, Column("v", XTYPE_INT, -4, 4, 0, 0x80)},
+			 Cd(0x01, {"b1", CdInt(-300), "", CdInt(7)}),
+			 Cd(0x19, {"b1", CdInt(-300), ""}, false),
+			 "000100d4feffff0000"},
+		};
+		for (const auto &m : cases) {
+			const RecoveryUnit u = PlannedUnit(m.columns, 1);
+			const std::string from_record = RecoveryKeyOf(u, m.record);
+			const std::string from_element =
+				RecoveryIndexKey(u, reinterpret_cast<const uint8_t *>(m.element.data()), m.element.size());
+			Check(!from_record.empty() && from_record == from_element && from_record == Hex(m.key),
+				  std::string(m.what) + ": the record's key is the key element's, in the uncompressed form");
+		}
+		const RecoveryUnit u = PlannedUnit(CdIntColumns(), 1);
+		const std::string row = CdRowOf(101, 1000);
+		Check(RecoveryIndexKey(u, reinterpret_cast<const uint8_t *>(row.data()), row.size()).empty() &&
+				  RecoveryKeyOf(u, Hex("190112e5")).empty() && RecoveryKeyOf(u, Hex("0102")).empty(),
+			  "a row is no key element, a key element no row, a short record no key");
+	}
+
+	std::cout << "ROW compression: redo and undo of CD records over a built tail" << std::endl;
+	{
+		const uint64_t page = RecoveredState::PageKey(1, 100);
+		RecoveryPlan plan;
+		plan.units[UNIT] = PlannedUnit(CdIntColumns(), 1);
+		plan.units[UNIT].table = "dbo.r_c";
+		const RecoveryUnit &u = plan.units[UNIT];
+		RecoveredPage base = DataPage({CdRowOf(1, 1000), CdRowOf(2, 1000), CdRowOf(3, 1000)});
+		base.cd = true;
+		std::map<uint64_t, Page> copies = {{page, CopyOf(base, 1)}};
+		// Committed: v of k 1 changed in place (its short value's two bytes at 4), k 3 ghosted, k 4 inserted.
+		BuiltTail committed;
+		committed.Mark(2, log_op::BEGIN_XACT, 70);
+		committed.Add(3,
+					  Row(log_op::MODIFY_ROW, CLUSTERED, 0,
+						  {AsBytes(Hex("83e8")), AsBytes(Hex("83e9")), AsBytes(Cd(0x19, {CdInt(1)}, false))}, 4, 2),
+					  70);
+		committed.Add(4, Row(log_op::DELETE_ROWS, GHOST, 2, {AsBytes(CdRowOf(3, 1000))}), 70);
+		committed.Add(5, Row(log_op::INSERT_ROWS, CLUSTERED, 3, {AsBytes(CdRowOf(4, 1000)), Bytes(), Four(0)}), 70);
+		committed.Mark(6, log_op::COMMIT_XACT, 70);
+		const RecoveredState c = RecoverBuilt(committed, copies, plan);
+		const auto &cs = c.pages.count(page) ? c.pages.at(page).slots : std::vector<std::string>();
+		Check(c.unrecoverable.empty() && cs.size() == 4 && cs[0] == CdRowOf(1, 1001) && (cs[2][0] & 0xff) == 0x0d &&
+				  cs[3] == CdRowOf(4, 1000),
+			  "committed: a modify on the stored record, a ghosting delete (CD type 3), an insert: " +
+				  (c.pages.count(page) ? CdInts(c.pages.at(page), u) : std::string("(none)")));
+
+		// Open at LastLSN: the same changes undone by key -- the modify through its CD key element, the ghost found by
+		// its key, the insert left a ghost.
+		BuiltTail open;
+		open.Mark(2, log_op::BEGIN_XACT, 71);
+		open.Add(3,
+				 Row(log_op::MODIFY_ROW, CLUSTERED, 0,
+					 {AsBytes(Hex("83e8")), AsBytes(Hex("83e9")), AsBytes(Cd(0x19, {CdInt(1)}, false))}, 4, 2),
+				 71);
+		open.Add(4, Row(log_op::DELETE_ROWS, GHOST, 2, {AsBytes(CdRowOf(3, 1000))}), 71);
+		open.Add(5, Row(log_op::INSERT_ROWS, CLUSTERED, 3, {AsBytes(CdRowOf(4, 1000)), Bytes(), Four(0)}), 71);
+		const RecoveredState o = RecoverBuilt(open, copies, plan);
+		const std::string ints = o.pages.count(page) ? CdInts(o.pages.at(page), u) : std::string("(none)");
+		const auto &os = o.pages.count(page) ? o.pages.at(page).slots : std::vector<std::string>();
+		Check(o.unrecoverable.empty() && ints == "1,2,3,4g" && os[0] == CdRowOf(1, 1000) && os[2] == CdRowOf(3, 1000),
+			  "open: a modify, a ghosting delete and an insert undone by their CD keys: " + ints);
+
+		// A row deleted with its slot (no ghost) re-inserted in the index's order of the uncompressed ints -- not of
+		// their CD bytes (-1 is 7f, 1 is 81, 300 is 812c).
+		RecoveredPage signs = DataPage({CdRowOf(-1, 7), CdRowOf(1, 7), CdRowOf(300, 7)});
+		signs.cd = true;
+		std::map<uint64_t, Page> pair = {{page, CopyOf(signs, 1)}};
+		BuiltTail removed;
+		removed.Mark(2, log_op::BEGIN_XACT, 72);
+		removed.Add(3, Row(log_op::DELETE_ROWS, CLUSTERED, 1, {AsBytes(CdRowOf(1, 7))}), 72);
+		const RecoveredState r = RecoverBuilt(removed, pair, plan);
+		const std::string order = r.pages.count(page) ? CdInts(r.pages.at(page), u) : std::string("(none)");
+		Check(r.unrecoverable.empty() && order == "-1,1,300",
+			  "a CD row with no ghost re-inserted in its key's order: " + order);
+
+		// A binary(4) key re-inserted in the order of its bytes as they are (review: KeyOrder took a CD unit's binary
+		// key for a varbinary, its first two bytes for a length); and a binary under ANSI_PADDING OFF, stored and read
+		// unpadded, keyed as a variable column, as in a FixedVar record.
+		RecoveryPlan binary;
+		binary.units[UNIT] =
+			PlannedUnit({Column("k", XTYPE_BINARY, -1, 1, 1, 0x80, 4), Column("v", XTYPE_INT, -2, 2, 0, 0x80)}, 1);
+		binary.units[UNIT].table = "dbo.r_b";
+		const RecoveryUnit &bu = binary.units[UNIT];
+		auto bin_row = [](const char *k) { return Cd(0x01, {k, CdInt(7)}); };
+		// Their last two bytes in the other order: read as a varbinary, the row would go in after 03000002.
+		RecoveredPage bins =
+			DataPage({bin_row("01000004"), bin_row("02000003"), bin_row("03000002"), bin_row("04000001")});
+		bins.cd = true;
+		std::map<uint64_t, Page> bin_copy = {{page, CopyOf(bins, 1)}};
+		BuiltTail bin_removed;
+		bin_removed.Mark(2, log_op::BEGIN_XACT, 75);
+		bin_removed.Add(3, Row(log_op::DELETE_ROWS, CLUSTERED, 1, {AsBytes(bin_row("02000003"))}), 75);
+		const RecoveredState b = RecoverBuilt(bin_removed, bin_copy, binary);
+		const auto &bs = b.pages.count(page) ? b.pages.at(page).slots : std::vector<std::string>();
+		Check(bu.key.size() == 1 && bu.key[0].order == 'b' && b.unrecoverable.empty() && bs.size() == 4 &&
+				  bs[1] == bin_row("02000003"),
+			  "a CD binary(4) key: ordered by its bytes, a row with no ghost re-inserted between its neighbours");
+		PhysicalColumn unpadded = Column("k", XTYPE_BINARY, -1, 1, 1, 0, 6);
+		unpadded.unpadded = true;
+		const RecoveryUnit pu = PlannedUnit({unpadded, Column("v", XTYPE_INT, -2, 2, 0, 0x80)}, 1);
+		const std::string unpadded_row = Cd(0x01, {"0102", CdInt(7)}), unpadded_element = Cd(0x19, {"0102"}, false);
+		const std::string from_row = RecoveryKeyOf(pu, unpadded_row);
+		Check(pu.key.size() == 1 && pu.key[0].offset < 0 && pu.key[0].order == 'p' && from_row == Hex("0002000102") &&
+				  from_row == RecoveryIndexKey(pu, reinterpret_cast<const uint8_t *>(unpadded_element.data()),
+											   unpadded_element.size()),
+			  "a CD binary under ANSI_PADDING OFF: a variable key, zero-padded order, the record's key the element's");
+		// A CD row whose key does not decode: its insert refused, never taken for a unit with no key.
+		RecoveredPage keyed = base;
+		Check(Redo(keyed, Row(log_op::INSERT_ROWS, CLUSTERED, 1, {AsBytes(Hex("0102000000000000")), Bytes(), Four(0)}),
+				   u) == "an inserted CD row whose key does not read",
+			  "an inserted CD row whose key does not read: refused");
+
+		// The matrix's other cells refused by name: a MODIFY_COLUMNS, a byte 61 of 0x20.
+		RecoveredPage p = base;
+		BuiltRecord ranges = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {AsBytes(Hex("83e8")), AsBytes(Hex("83e9"))}, 4, 2);
+		ranges.bytes[61] = 0x20;
+		const std::string byte61 = Redo(p, ranges, u);
+		const std::string columns = Redo(p, Row(log_op::MODIFY_COLUMNS, CLUSTERED, 0, {Bytes(4), Bytes(2)}), u);
+		Check(byte61.find("byte 61") != std::string::npos && columns.find("MODIFY_COLUMNS") != std::string::npos &&
+				  p.slots[0] == CdRowOf(1, 1000),
+			  "a ROW record of byte 61 0x20 and a MODIFY_COLUMNS refused: " + byte61 + "; " + columns);
+
+		// A page of CD ghosts that does not fit them: rendered without them (a CD ghost is told by its type bits 2-4).
+		RecoveredPage crowded = DataPage({});
+		crowded.cd = true;
+		for (int i = 0; i < 10; i++) {
+			std::string rec = Cd(i % 2 ? 0x0d : 0x01, {std::string(2000, 'a')});
+			crowded.slots.push_back(rec.substr(0, 1000));
+		}
+		std::vector<uint8_t> rendered;
+		bool freed = crowded.Render(rendered);
+		for (size_t i = 0; freed && i < crowded.slots.size(); i++) {
+			const uint16_t at =
+				static_cast<uint16_t>(rendered[PAGE_SIZE - 2 - 2 * i] | (rendered[PAGE_SIZE - 1 - 2 * i] << 8));
+			freed = i % 2 ? at == 0 : at >= 96;
+		}
+		Check(freed,
+			  "a page of five CD rows and five CD ghosts of 1,000 bytes: rendered with its ghosts as freed slots");
+	}
+
+	std::cout << "ROW compression: a heap's row forwarded and undone (E26: CD type 4, a stub of type 2)" << std::endl;
+	{
+		RecoveryPlan plan;
+		RecoveryUnit &h = plan.units[UNIT];
+		h.kind = RecoveryUnit::Kind::Heap;
+		h.cd = true;
+		h.table = "dbo.r_h";
+		RecoveredPage from = DataPage({CdRowOf(1, 1000), CdRowOf(2, 1000)});
+		from.cd = true;
+		RecoveredPage to = RecoveredPage::Formatted(PagePointer{101, 1}, UNIT, 1, Lsn());
+		to.cd = true;
+		to.slots = {CdRowOf(9, 9)};
+		const std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 100), CopyOf(from, 1)},
+												 {RecoveredState::PageKey(1, 101), CopyOf(to, 1)}};
+		// The row of k 2 grown past its page: the forwarded record (its back pointer -- page 100, file 1, slot 1 --
+		// after its data) inserted on page 101, the row turned into a stub (09, page 101, file 1, slot 1).
+		const std::string forwarded = Cd(0x11, {CdInt(2), std::string(40, 'f')}, false) + Hex("640000000100"
+																							  "0100");
+		const std::string stub =
+			Hex("09"
+				"65000000"
+				"0100"
+				"0100");
+		const std::string row = CdRowOf(2, 1000);
+		auto on = [](BuiltRecord b, uint32_t page) {
+			b.record.page = page;
+			return b;
+		};
+		BuiltTail committed;
+		committed.Mark(2, log_op::BEGIN_XACT, 73);
+		committed.Add(3, on(Row(log_op::INSERT_ROWS, HEAP, 1, {AsBytes(forwarded), Bytes(), Four(0)}), 101), 73);
+		committed.Add(
+			4, Row(log_op::MODIFY_ROW, HEAP, 1, {AsBytes(row), AsBytes(stub)}, 0, static_cast<uint16_t>(row.size())),
+			73);
+		committed.Mark(5, log_op::COMMIT_XACT, 73);
+		const RecoveredState c = RecoverBuilt(committed, copies, plan);
+		const uint64_t k100 = RecoveredState::PageKey(1, 100), k101 = RecoveredState::PageKey(1, 101);
+		const bool forwarded_ok = c.unrecoverable.empty() && c.pages.count(k100) && c.pages.count(k101) &&
+								  c.pages.at(k100).slots.size() == 2 && c.pages.at(k100).slots[1] == stub &&
+								  c.pages.at(k101).slots.size() == 2 && c.pages.at(k101).slots[1] == forwarded;
+		// Its copy read back: the stub cut at 9 bytes, the forwarded record at its back pointer's end (CD walk).
+		bool read_back = false;
+		if (forwarded_ok) {
+			std::vector<uint8_t> a, b;
+			c.pages.at(k100).Render(a);
+			c.pages.at(k101).Render(b);
+			Page pa, pb;
+			pa.bytes = a;
+			pa.header = ReadPageHeader(a.data());
+			pb.bytes = b;
+			pb.header = ReadPageHeader(b.data());
+			const RecoveredPage ra = RecoveredPage::FromCopy(pa, true), rb = RecoveredPage::FromCopy(pb, true);
+			read_back = ra.slots.size() == 2 && ra.slots[1] == stub && rb.slots.size() == 2 && rb.slots[1] == forwarded;
+		}
+		Check(forwarded_ok && read_back,
+			  "committed: the forwarded record inserted, the row made a stub; read back from their pages whole");
+
+		BuiltTail open;
+		open.Mark(2, log_op::BEGIN_XACT, 74);
+		open.Add(3, on(Row(log_op::INSERT_ROWS, HEAP, 1, {AsBytes(forwarded), Bytes(), Four(0)}), 101), 74);
+		open.Add(4,
+				 Row(log_op::MODIFY_ROW, HEAP, 1, {AsBytes(row), AsBytes(stub)}, 0, static_cast<uint16_t>(row.size())),
+				 74);
+		const RecoveredState o = RecoverBuilt(open, copies, plan);
+		Check(o.unrecoverable.empty() && o.pages.count(k100) && o.pages.at(k100).slots[1] == row &&
+				  o.pages.count(k101) && o.pages.at(k101).slots.size() == 2 && o.pages.at(k101).slots[1].empty(),
+			  "open: the stub made the row again, the forwarded record's slot freed");
+	}
+}
+
 int main() {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<MssqlExtension>();
@@ -2284,6 +2650,7 @@ int main() {
 	RecoveryChecks();
 	MapBoundChecks();
 	KeyChecks();
+	RowCompressionChecks();
 	FixtureChecks(context);
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all checks passed")) << std::endl;

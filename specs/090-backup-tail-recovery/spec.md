@@ -519,8 +519,8 @@ log backups (R§8 phase 4 stays out).
     final model holds the rowgroups at LastLSN. A recovered table's segments and dictionaries are read over the stage
     (`OpenedBackup::Columnstore` with the stage: a slot of its own beside the copy's), and its blobs through the
     recovered store.
-  - **One coverage rule (agreed with the ROW / PAGE side).** A unit guarded for its records alone (ROW / PAGE, the
-    delete bitmap: `RecoveryPlan::guarded_by_records`) that the tail holds no record of -- none in the log map, an
+  - **One coverage rule (agreed with the ROW / PAGE side).** A unit guarded for its records alone (PAGE -- ROW until
+    PR 4b recovered it --, the delete bitmap: `RecoveryPlan::guarded_by_records`) that the tail holds no record of -- none in the log map, an
     allocation record filed under it included -- is exact as copied and keeps no table from being recovered
     (`KeepsFromRecovery`, `RecoveredBackup::untouched`: "the guards apply with tail records"). Not a unit guarded
     because its table cannot be described (a layout, a CCI its catalog does not describe), and none at all once pass
@@ -600,6 +600,27 @@ log backups (R§8 phase 4 stays out).
 
       Its fixture has a transaction open on ROW tables at a full's end: an update, a delete, an insert, a split's
       moved row, a forwarded row. It lifts the `guarded_by_records` mark #767 puts on ROW units.
+
+      *Built (2026-12-14).*
+      - `RecoveryUnit::cd` marks a ROW rowset's in-row unit. Its LOB and row-overflow units are not compressed and
+        are recovered as any other's.
+      - `RecoveredPage::cd` and `FromCopy(copy, cd)` take a record's length by 086's walk (`StoredRecordLength`), and
+        a ghost by the CD type bits 2-4 (`IsGhost`, `Ghosted`, the render).
+      - A key's values go through `CdRow` into the uncompressed form (`CdKeyOf`), so `RecoveryKeyOf` and
+        `CompareRecoveryKeys` hold as 4a has them:
+        - a record's key columns are found by their layout index (`RecoveryKeyColumn::index`);
+        - a modify's element 2 is read as a CD record of the key (`ReadCdBytes(…, key_element)`, CD type 6, by
+          `RecoveryUnit::key_layout`: the key's columns at CD indexes 0 to n - 1);
+        - a uniquifier that is absent or NULL is 0.
+      - `CheckCdRecord` refuses every cell of the matrix this PR does not build: a MODIFY_COLUMNS, and a byte 61
+        other than 0x00. It applies to redo and to undo alike.
+      - The fixture is `row_window`, made as `columnstore_window` is (a FIFO held inside the last data pass), on ROW
+        tables:
+        - committed in the window: updates, ghosting deletes, an insert into its ghost's slot, a rolled-back
+          transaction, page splits, a heap's rows forwarded, grown again and shortened;
+        - the open transaction: updates, deletes, inserts and key updates on undo_keys' 22 key forms, split moves
+          on `r_split`, forwarded rows on `r_h`;
+        - `row_window_after`: a full taken once that transaction ended, which holds the RESTORE's rows.
     - **4c, PAGE**: the CI in the page's state; `LOP_COMPRESSION_INFO`; the `0x10` decode; the CD record writer and
       the PAGE encoder; the render; a PAGE heap whose pages hold a CI.
       - The writer and the encoder are taken first, on a criterion of their own before redo leans on them: every
@@ -795,7 +816,7 @@ lake, in `__mssql_sys.pending_pages` (DQ-09, accepted).
 
 | case | why | detection | extension |
 |---|---|---|---|
-| ROW-compressed rowset with tail records | byte-range redo applies to CD records as they are (E6§5), but record lengths need 086's CD walk | `cmprlevel` 1 | PR 4b (E26: the stored form is the ROW form; no writer, no encoder) |
+| ROW-compressed rowset with tail records | byte-range redo applies to CD records as they are (E6§5), but record lengths need 086's CD walk | `cmprlevel` 1 | built (PR 4b, 2026-12-14; E26: the stored form is the ROW form; no writer, no encoder): a MODIFY_COLUMNS or a byte 61 other than 0x00 stays refused |
 | PAGE-compressed rowset with tail records | `LOP_COMPRESSION_INFO` (a new CI, not logged re-encodings), PAGE-form split moves (E26) | `cmprlevel` 2 | PR 4c (the records kept in ROW form, rendered against the CI; § Rules' *Compressed rowsets*) |
 | ADR, RCSI, snapshot isolation | in-row version tags change record lengths; ADR reverts logically from the version store | version tags (statusA 0x40) in records the tail touches; a boot-page flag to locate | 3–4 wk |
 | DDL in the tail | catalog pages would need redo | row operations on catalog base tables beyond the counters plain DML writes (which ones it writes is measured first, task 9) | 1–2 wk |
