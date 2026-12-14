@@ -6,6 +6,8 @@
 #   MSSQL_TESTDB_DSN           - Connection string to the test database
 #   MSSQL_TEST_SQLSERVER_2025  - set when the server is SQL Server 2025 (the 2025 CI job); the file
 #                                skips on 2022, which has no vector type
+#   MSSQL_TEST_RUN             - the run's id (scripts/ci/test_db.sh): the plan-cache probes read the run's
+#                                database only (t.dbid = DB_ID()), as #768 made them elsewhere
 #
 # The answer pushed is DuckDB's top k among the rows the guard leaves to the server -- the others are ordered
 # after every value (owner, 2026-12-10: the server's order, no UNION ALL), so they take no place of one -- and
@@ -18,6 +20,8 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 require-env MSSQL_TEST_SQLSERVER_2025
+
+require-env MSSQL_TEST_RUN
 
 # The catalog scan's path: a kNN pushed whole by the remote-pushdown writer is vector_writer.test's (P1b), which would
 # take these statements first.
@@ -56,10 +60,10 @@ statement ok
 CREATE OR REPLACE MACRO vkn_inside_dot(x) AS x IS NULL OR vkn_max_abs(x) <= pow(2, 60) / 2;
 
 statement ok
-CREATE OR REPLACE MACRO vkn_free() AS (SELECT mssql_exec('vkn', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vkn[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''; OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+CREATE OR REPLACE MACRO vkn_free() AS (SELECT mssql_exec('vkn', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vkn[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
 
 statement ok
-CREATE OR REPLACE MACRO vkn_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vkn', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vkn[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%''') WHERE t LIKE pattern);
+CREATE OR REPLACE MACRO vkn_sent(pattern) AS (SELECT count(*) FROM mssql_scan('vkn', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%vkn[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
 
 statement ok
 SET mssql_order_pushdown = true;
