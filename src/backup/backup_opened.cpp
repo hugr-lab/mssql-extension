@@ -712,9 +712,12 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 		// MAX_SAMPLES): a share of no limit is none.
 		const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
 		options.search_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 64;
-		// Spec 097 task 10 (item 4): a ranked pass's GAM warm-up brings at most 1/16 of it into the file layer's cache
-		// ahead of its chain at once -- blocks the buffer pool may evict, which the chain reads again right after.
-		options.warm_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 16;
+		// Spec 097 task 10 (item 4): a ranked pass's GAM warm-up brings at most 1/16 of the operator budget into the
+		// file layer's cache ahead of its chain at once -- blocks the buffer pool may evict, which the chain reads
+		// again right after. The samples above stay on memory_limit: they are the entry's, which every connection reads
+		// (spec 099 D9, DQ-6); the warm-up is this statement's.
+		const idx_t budget = mssql::OperatorBudget(context);
+		options.warm_memory = budget == NumericLimits<idx_t>::Maximum() ? 0 : budget / 16;
 		if (base_) {
 			// A differential: its full's stages first (the statement's binding names both backups).
 			base_->EnsureTables(context, sweep);
@@ -778,11 +781,12 @@ constexpr uint64_t SHOWING_PAGE_BYTES = 64;
 
 uint64_t OpenedBackup::ShowingPageBudget(ClientContext &context) {
 	// With no limit (memory_limit -1) no bound: a share of no limit is none (review: a sixteenth of it was reserved).
-	const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
-	if (max_memory == NumericLimits<idx_t>::Maximum()) {
+	// The statement's operator budget (spec 099 D9).
+	const idx_t budget = mssql::OperatorBudget(context);
+	if (budget == NumericLimits<idx_t>::Maximum()) {
 		return 0;
 	}
-	return std::max<uint64_t>(16ull << 20, max_memory / 16) / SHOWING_PAGE_BYTES;
+	return std::max<uint64_t>(16ull << 20, budget / 16) / SHOWING_PAGE_BYTES;
 }
 
 std::function<void(uint64_t)> OpenedBackup::ShowingHold(ClientContext &context, ReservedBytes &memory) {
@@ -860,7 +864,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	const auto &family = *headers_->families.front();
 	std::unique_ptr<ReservedBytes> memory(
-		new ReservedBytes(BufferManager::GetBufferManager(context),
+		new ReservedBytes(BufferManager::GetBufferManager(*context.db),
 						  "backup file \"" + headers_->Path(family.file) + "\": its log tail's summary"));
 	std::unique_ptr<FuzzySummary> summary;
 	std::unique_ptr<LogMap> map(new LogMap());
@@ -1012,9 +1016,10 @@ std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstor
 	const PageStore &store = stage ? *stage->store : *pages_->store;
 	const BootstrapTables &tables = stage ? *stage->tables : *tables_;
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
-	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(
-		BufferManager::GetBufferManager(context), "backup file \"" + headers_->Path(headers_->families.front()->file) +
-													  "\": its columnstore metadata" + (stage ? " as recovered" : "")));
+	std::unique_ptr<ReservedBytes> memory(
+		new ReservedBytes(BufferManager::GetBufferManager(*context.db),
+						  "backup file \"" + headers_->Path(headers_->families.front()->file) +
+							  "\": its columnstore metadata" + (stage ? " as recovered" : "")));
 	std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
 	slot.building = true;
 	guard.unlock();
@@ -1178,7 +1183,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 		return found->second;
 	}
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
-	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(BufferManager::GetBufferManager(context), what));
+	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(BufferManager::GetBufferManager(*context.db), what));
 	auto out = std::make_shared<RecoveredTable>();
 	out->stage = stage;
 	std::shared_ptr<const RecoveredTable> found_verdict;  // what the entry keeps of it
@@ -1221,7 +1226,9 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			// redo needs kept by page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot
 			// table's records touch its pages at random: an LRU of their states thrashed), the heap holding the pages
 			// undo may reach.
-			BufferManager &buffers = BufferManager::GetBufferManager(context);
+			// The instance's: the spilled pages go with the table into the entry (out->spilled), which outlives the
+			// statement and its connection (mssql_reserved_bytes.hpp).
+			BufferManager &buffers = BufferManager::GetBufferManager(*context.db);
 			const FuzzySummary &summary = Fuzzy(context);
 			uint64_t changed = 0;
 			for (uint64_t u : key) {
@@ -1233,13 +1240,14 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 				const char *v = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
 				return v && std::string(v) == "1";
 			}();
-			const bool by_page =
-				forced || changed * PAGE_STATE_BYTES > std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 8);
+			// Past an eighth of the operator budget (spec 099 D9, the external hash join's analogue).
+			const uint64_t budget = mssql::OperatorBudget(context);
+			const bool by_page = forced || changed * PAGE_STATE_BYTES > std::max<uint64_t>(16ull << 20, budget / 8);
 			std::unique_ptr<RecoverySpill> spill;
 			if (by_page) {
 				// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed,
 				// so a page changed ten million times costs its state alone (review).
-				spill.reset(new RecoverySpill(buffers, changed * PAGE_STATE_BYTES));
+				spill.reset(new RecoverySpill(buffers, budget, changed * PAGE_STATE_BYTES));
 				ctx.spill = spill.get();
 				DUCKDB_LOG_DEBUG(context, "mssql_backup: %s.%s recovered by page (%llu changed pages, %llu buckets)",
 								 t.schema_name, t.name, static_cast<unsigned long long>(changed),
@@ -1321,7 +1329,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 		verdict->open_transactions = out->open_transactions;
 		std::lock_guard<std::mutex> m(tables_memory_lock_);
 		if (!tables_memory_) {
-			tables_memory_.reset(new ReservedBytes(BufferManager::GetBufferManager(context),
+			tables_memory_.reset(new ReservedBytes(BufferManager::GetBufferManager(*context.db),
 												   "backup file \"" + path + "\": its recovered tables"));
 		}
 		if (!known) {
@@ -1383,7 +1391,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 	}
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	std::unique_ptr<ReservedBytes> memory(
-		new ReservedBytes(BufferManager::GetBufferManager(context), "backup file \"" + path + "\": its recovery"));
+		new ReservedBytes(BufferManager::GetBufferManager(*context.db), "backup file \"" + path + "\": its recovery"));
 	auto out = std::make_shared<RecoveredBackup>();
 	recovery_building_ = true;
 	guard.unlock();

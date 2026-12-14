@@ -368,20 +368,24 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 		ThrowChangesError(context, data, e);
 	}
 	auto &buffers = BufferManager::GetBufferManager(context);
-	// DuckDB's `threads`, but no more tasks than a quarter of memory_limit holds the buffers of: each task adds
+	// DuckDB's `threads`, but no more tasks than a quarter of the operator budget (memory_limit, or
+	// operator_memory_limit within it: spec 099 D9) holds the buffers of: each task adds
 	// the rows it leaves unpaired to every partition of them through a chunk it keeps (a block of their values
 	// and one of their strings each), and the smaller memory_limit, the more partitions (measured: 16 tasks of
 	// 64 partitions under 256 MB were out of memory at once; DuckDB's own operators bound their threads alike).
 	const uint64_t per_task = state->collector->LonePartitions() * 2 * buffers.GetBlockAllocSize();
 	idx_t tasks = std::max<idx_t>(1, context.db->NumberOfThreads());
 	if (per_task > 0) {
-		tasks = std::max<idx_t>(1, std::min<idx_t>(tasks, buffers.GetMaxMemory() / 4 / per_task));
+		tasks = std::max<idx_t>(1, std::min<idx_t>(tasks, mssql::OperatorBudget(context) / 4 / per_task));
 	}
 	state->max_threads = tasks;
 	// A chunk's reservation, as the scan's (Init): the stager's fixed part and twice a row's variable
 	// values plus a rid, for a vector of the widest rows, or CHUNK_RESERVATION_BYTES with the chunk
 	// closing on what it staged; never past the budget unless one row is.
+	// The gate's budget (what a reservation alone is refused past) is memory_limit's half, as the scan's (spec 099
+	// D11); the chunks are sized by the operator budget's (D9).
 	const uint64_t budget = buffers.GetMaxMemory() / 2;
+	const uint64_t sizing = mssql::OperatorBudget(context) / 2;
 	state->virtual_row = sizeof(std::string) + 1 + 1700 + 4;
 	auto size_side = [&](int side, const CatalogTable &table, const std::vector<int32_t> &staged, uint64_t copies) {
 		RecordStager probe(table, staged, data.forms);
@@ -389,7 +393,7 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 		const uint64_t row = 2 * probe.VarRowBytes() + state->virtual_row;
 		const uint64_t vector = fixed + STANDARD_VECTOR_SIZE * row;
 		uint64_t chunk = std::min(vector, std::max(CHUNK_RESERVATION_BYTES, fixed + row));
-		chunk = std::min(chunk, std::max(budget / copies, fixed + row));
+		chunk = std::min(chunk, std::max(sizing / copies, fixed + row));
 		state->chunk_allowance[side] = chunk < vector ? chunk - fixed : 0;
 		state->chunk_bytes[side] = copies * chunk;
 	};

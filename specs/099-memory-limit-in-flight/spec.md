@@ -3,7 +3,8 @@
 Status: **read path built**, 2026-12-10: #772 (tasks 1-4, the PR's own description below); **write path built**,
 2026-12-13: #777 (task 5's BCP part, D7). For issue #536: the owner put it in the next release on 2026-12-10, and
 answered DQ-1 to DQ-3 the same day (below). **Amended 2026-12-14:** DuckDB's `operator_memory_limit` sizes what the
-extension holds per statement (D9-D12, tasks 8-10; DQ-4 to DQ-6 answered the same day). Markers as in 085.
+extension holds per statement (D9-D12, tasks 8-10; DQ-4 to DQ-6 answered the same day); **built** the same day
+(tasks 8-10, one PR on the v2.0.1 pin). Markers as in 085.
 
 ## Problem
 
@@ -205,8 +206,8 @@ The owner, 2026-12-14 (relayed by the 090 session): spec 099 takes DuckDB's `ope
 release, as #536's tail. **Past the limit an operator spills, it is never refused**; a refusal stays only where nothing
 can be evicted (DQ-3's one value past `memory_limit`; no temp directory).
 
-**What DuckDB does with it** (read in the pin, `4569c0a1eeb`; v2.0.1 adds only that `'unlimited'` reads as unset,
-9a81f4d8d77):
+**What DuckDB does with it** (read in the pin `4569c0a1eeb`; unchanged at v2.0.1, the pin since #787 -- the review of
+#786):
 - A LOCAL setting (per connection), unset by default (`ClientConfig::operator_memory_limit`).
 - `BufferManager::GetBufferManager(context)` is the connection's `ClientBufferManager`. Its `GetOperatorMemoryLimit()`
   is `min(memory_limit, operator_memory_limit)`, and `memory_limit` when the setting is unset
@@ -248,10 +249,27 @@ the change at each is the call:
     `min(mssql_insert_max_sql_bytes, InFlightShare)`, counting the UTF-16 copy the wire takes. The UPDATE / DELETE
     VALUES join closes at the same bytes, beside its row and parameter counts. One row is the floor: a row whose text
     `memory_limit` cannot hold is refused by name, as D4's value is.
+    **As built:** `mssql::BatchTextMemory` (`mssql_reserved_bytes.hpp`) reserves the pending rows' text once and one
+    batch of it three times more (the statement, its UTF-16), and closes a batch at `InFlightShare` over those four,
+    never past `mssql_insert_max_sql_bytes` (an INSERT) or 8 MiB, INSERT's default (an UPDATE, whose text was not
+    bounded by bytes at all). A refused reservation gives back what it grabbed. With rows pending it closes the batch
+    -- an UPDATE sends the rows before the one refused --; the row alone is the floor, refused by name where
+    `memory_limit` cannot hold it. An UPDATE that holds its rows until Finalize (`defer_to_finalize`, DuckDB's
+    optimizer off) sends none early: its rows past what `memory_limit` leaves are refused by name. A DELETE's VALUES
+    carry the key alone, at most 1,700 bytes a row times `mssql_dml_batch_size` rows, so it is not cut. An UPDATE's
+    row is estimated from its values (`RowTextBytes`: a string at twice its bytes, a vector or a sql_variant at twice
+    its text).
 - **D11 -- what is still refused.** Only what cannot be evicted, against `memory_limit`, never against the
   operator budget: DQ-3's one value (and D10's one row) past what `memory_limit` leaves, and DuckDB's own out of
   memory when there is no temp directory to spill to. A value or row larger than the operator budget but within
   `memory_limit` is read or sent whole, as DuckDB's operators exceed their budget by one row.
+  **As built, the backup reader's gate:** a backup scan's and a change listing's reservations pass D17's
+  `ReservationGate`, which refuses one that alone passes its budget. That budget stays half of `memory_limit` -- of
+  the call's `max_memory` within it, for a scan; a change listing has no `max_memory` -- never the operator budget; the sizes they pick -- a chunk's reservation, the off-row
+  extents, the listing's tasks -- come from the operator budget within it. So DQ-5's clamp is of those sizes: a
+  `max_memory` above the budget is said by the WARNING, and the chunks are sized by the budget. Measured: with the
+  gate on the operator budget, `mssql_backup_operator_memory_limit.test`'s 4 MB case refused a row of values stored off
+  row (1.9 MiB, past the gate's 1.9 MiB).
 - **D12 -- tests and measurements.**
   - A SQL test under `SET operator_memory_limit` below the data: a scan of large values, a COPY, an INSERT past its
     threshold, an INSERT as VALUES, and a backup's restore mode and change listing run whole and equal to the same
@@ -259,6 +277,21 @@ the change at each is the call:
   - Unset: the A/B of tasks 3 and 5, no difference (the sizes are the same numbers).
   - Peaks under `operator_memory_limit` set and `memory_limit` large, against 099's tables: each in-flight holder at
     the operator share.
+  - **As built:** each holder logs the size it closes at, at debug level (`mssql::LogInFlightBudget`: "MSSQL: a
+    stream's chunks close at 2.0 MiB (the operator budget 8.0 MiB)"), which the tests read from `duckdb_logs`:
+    `test/sql/integration/operator_memory_limit.test` (a stream, a COPY, an INSERT and an UPDATE as VALUES, under 8 MiB
+    and unset) and `test/sql/backup/mssql_backup_operator_memory_limit.test` (restore mode of a columnstore and a
+    rowstore, values off row, a change listing: the same rows unset, under 4 MB and under 16 KB; DQ-5's WARNING).
+  - **Measured** (2026-12-14, this Mac, the 2022 container; `memory_limit = '16GB'`, 4 threads, `MSSQL_COUNTERS`): a
+    COPY of 403 MB of 19 KB values (four writers), then a scan of it.
+
+    | | BCP accumulator, peak | a stream's staging, peak | process peak RSS |
+    |---|---|---|---|
+    | unset (the budget is `memory_limit`) | 32.0 MiB | 31.5 MiB | 140 MB |
+    | `operator_memory_limit = '64MiB'` (a share of 4 MiB) | 4.0 MiB | 4.0 MiB | 57 MB |
+
+    Each holder at its share, every row written and read; the largest writer's encode time 6.2 s unset, 5.8 s under the
+    budget (one run each, not an A/B).
 
 **Questions, answered by the owner (2026-12-14): each as proposed.**
 - **DQ-4.** Only size by the budget, as DuckDB does (proposed), or also refuse a statement's in-flight bytes past it?
@@ -271,6 +304,12 @@ the change at each is the call:
 **Risk.** The opened backup's stages reserve through the client buffer manager of the statement that builds them
 and give it back in `PutInCache`, within that statement. The setting makes nothing outlive its statement, but a test
 with two connections, the first closed before the second uses the entry, checks it once.
+**As built:** read again, not every stage gives its reservation back in its statement -- with the cache off, the
+entry keeps it for its life (an attached catalog's, read by every connection), and a recovered table keeps its
+spilled pages. Each of them (the tail's summary, the columnstore metadata, recovery, a recovered table, its spill, the
+verdicts) now reserves through the instance's buffer manager, `GetBufferManager(*context.db)`, which outlives every
+connection; what lives only in its statement keeps the connection's. A sqllogictest cannot close a connection
+mid-file, so this is held by the code's rule (`mssql_reserved_bytes.hpp`), not a test.
 
 ## Testing and acceptance
 
@@ -312,14 +351,14 @@ with two connections, the first closed before the second uses the entry, checks 
    CHANGELOG. 1.5 d.
 7. **D6 B (measured):** after 1-6, and only if the owner wants it.
 8. **The operator budget (D9-D11), the TDS paths:** `mssql::OperatorBudget`, `InFlightShare` on it, the VALUES text
-   reserved and its batches closed by bytes (INSERT, the UPDATE / DELETE VALUES join). 1 d.
+   reserved and its batches closed by bytes (INSERT, the UPDATE / DELETE VALUES join). 1 d. **Built.**
 9. **The operator budget, the backup reader:** (b), (c) and (d) of the amendment's table on it; the shared samples
-   left on `memory_limit`. 1 d.
+   left on `memory_limit`. 1 d. **Built**, the gate split as D11 says.
 10. **D12's tests and measurements, and docs** (DATAMODEL's read / write / backup memory paragraphs, CHANGELOG,
-    CLAUDE_SETTINGS.md's note that DuckDB's `operator_memory_limit` sizes the extension's buffers). 1 d.
+    CLAUDE_SETTINGS.md's note that DuckDB's `operator_memory_limit` sizes the extension's buffers). 1 d. **Built.**
 
-About 8-9 days for 1-6. Tasks 1-4 landed together in #772; task 5 is the next PR, task 6 with it. Tasks 8-10, the
-amendment, about 3 days: one PR on the v2.0.1 pin, after this amendment is agreed.
+About 8-9 days for 1-6. Tasks 1-4 landed together in #772, task 5's BCP part in #777 (its VALUES part with task 8).
+Tasks 8-10, the amendment, about 3 days: one PR on the v2.0.1 pin, after this amendment was agreed (#786).
 
 ## Risks
 

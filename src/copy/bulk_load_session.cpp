@@ -223,10 +223,13 @@ BulkLoadSession::Claim BulkLoadSession::TryStart(const BulkLoadSessionParams &pa
 	}
 }
 
-void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context) {
+void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context, bool say) {
 	params.buffers = &BufferManager::GetBufferManager(context);
-	params.write_budget = InFlightShare(*params.buffers, context.db->NumberOfThreads(),
+	params.write_budget = InFlightShare(OperatorBudget(context), context.db->NumberOfThreads(),
 										codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES, 256 * 1024);
+	if (say) {
+		LogInFlightBudget(context, "a bulk load's encoded rows drain", params.write_budget);
+	}
 }
 
 void BulkLoadSession::Adopt(std::shared_ptr<tds::TdsConnection> connection, const BulkLoadSessionParams &params,

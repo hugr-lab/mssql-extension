@@ -228,6 +228,26 @@ classDiagram
   - **The accumulator.** It is reserved before it grows, and drained after every slice, so it holds one. Its first
     reserve, when the writer is built, is capped at the share and a frame too.
   - **Refusal.** A load the limit cannot hold is refused by the reservation, and an INSERT rolls back.
+- **What one statement holds is sized by DuckDB's operator budget** (spec 099's amendment, D9-D11). The budget is
+  `mssql::OperatorBudget(context)`, the client buffer manager's `GetOperatorMemoryLimit()`: the connection's
+  `operator_memory_limit` within `memory_limit`, or `memory_limit` when the setting is unset (so unset, every size is
+  what it was).
+  - **What it sizes.** Every share of `memory_limit` this document names for one statement reads it:
+    - a stream's chunk and a bulk load's writer (`InFlightShare`, DuckDB's GetMaxThreadMemory);
+    - a VALUES batch's text (`BatchTextMemory`: an INSERT's and an UPDATE's, reserved at four copies and closed at the
+      share);
+    - the backup reader's read waves, read-ahead and warm-ups;
+    - recovery's by-page threshold and its spill's buckets;
+    - the change listing's tasks and partitions;
+    - a backup scan's chunk reservation and off-row extents.
+  - **Past the budget, nothing is refused.** A statement closes a chunk or batch earlier, or spills. What is refused
+    is refused against `memory_limit` alone: one value or row it cannot hold (D4), and D17's gate of a backup scan and
+    a change listing, whose budget stays half of `memory_limit` (of a scan's `max_memory` within it).
+  - **Shared stays on `memory_limit`.** An opened backup's search samples are kept in the instance's ObjectCache for
+    every connection.
+  - **Reservations that outlive the statement** go through the instance's buffer manager (`GetBufferManager(*context.db)`),
+    never a connection's: an opened backup's stages, a recovered table, its spill.
+  - **Seen in the log.** Each statement logs the size it closes at, at debug level (`mssql::LogInFlightBudget`).
 - COPY/CTAS bulk loads that die mid-BCP-stream must not return the connection as-is (the server still awaits bulk data). Both paths share one release protocol — `mssql::ReleaseBcpConnectionOnError` (`src/connection/mssql_connection_provider.cpp`): close if mid-stream, then `SetNeedsReset` + `Release` through the catalog's `weak_ptr` pool handle (a failed `lock()` = catalog torn down → drop). Worker-thread safe (issue #178); called from `~MSSQLCopyGlobalState` (issue #191), `CTASExecutionState::ReleaseBCPConnectionOnError` and `BulkLoadSession`.
 - **A statement connection that turned `IDENTITY_INSERT` on either turns it off before release or is discarded** (spec 077 W2). `SET IDENTITY_INSERT` is session state, not transaction state: SQL Server never clears it, the pool's session reset clears it only in autocommit with `mssql_reset_connection = true`, and on a pinned transaction connection the next statement runs on the same session (measured: with the OFF leaked, the next plain INSERT fails with 545). So `MSSQLStatementConnection` sends OFF before COMMIT, after ROLLBACK in Fail, and from its destructor bounded by a timeout (no `ClientContext` there, issue #178), and closes a connection on which OFF was not confirmed. A pinned connection cannot be closed; there the attempt is what there is, it is logged under `MSSQL_DML_DEBUG`, and the transaction's end resets the session under the default `mssql_reset_connection` (with it off, the rest of that transaction runs with the setting on).
 

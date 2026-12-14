@@ -1112,14 +1112,14 @@ public:
 		memory_.Add(work_.size() * sizeof(CollectWork) + changed_lob_.size() * sizeof(uint64_t));
 		lob_changed_ = !changed_lob_.empty();
 		// The rows left unpaired: at most every row of both states (an index rebuilt moves them all), about
-		// 240 bytes each while paired; partitions enough that one is half of memory_limit (paired when every
+		// 240 bytes each while paired; partitions enough that one is half of the operator budget (paired when every
 		// other task is done) and no more: each task buffers a chunk of every partition, measured on 20
 		// million rows under 1 GB: 16 partitions 4.9 s, 32 6.5 s, 64 9.7 s.
 		const uint64_t rows =
 			std::max<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(0, data.new_table->row_count)) +
 								   static_cast<uint64_t>(std::max<int64_t>(0, data.old_table->row_count)),
-							   work_.size() * 64);	// a stale or unknown count: a page holds dozens of rows
-		const uint64_t limit = BufferManager::GetBufferManager(context).GetMaxMemory();
+							   work_.size() * 64);				// a stale or unknown count: a page holds dozens of rows
+		const uint64_t limit = mssql::OperatorBudget(context);	// spec 099 D9: the partitions spill past it
 		idx_t bits = 4;
 		while (bits < 10 && ((rows * 240) >> bits) > limit / 2) {
 			bits++;
@@ -1225,12 +1225,12 @@ public:
 	}
 
 	//! Every partition of the rows left unpaired paired, into partitions by place (PlacedChanges), once every
-	//! unit is handed in: the pairing's task. Partitions enough that one is at most a 32nd of memory_limit
+	//! unit is handed in: the pairing's task. Partitions enough that one is at most a 32nd of the operator budget
 	//! (an item a row at most: a moved row's two versions are one item or none), and no more than an eighth of
 	//! it holds the chunks of while they are added to (a block each).
 	void PlaceAll(ClientContext &context) {
 		auto &buffers = BufferManager::GetBufferManager(context);
-		const uint64_t limit = buffers.GetMaxMemory();
+		const uint64_t limit = mssql::OperatorBudget(context);	// spec 099 D9
 		const uint64_t most = (lone_ ? lone_->Count() : 0) * sizeof(ChangeItem);
 		idx_t bits = 0;
 		while (bits < RadixPartitioning::MAX_RADIX_BITS && (most >> bits) > limit / 32 &&
@@ -1247,10 +1247,10 @@ public:
 		placed_->Finish();
 	}
 
-	//! The next list of the paired rows (PlaceAll): at most a 32nd of memory_limit, held (`bytes`) until
+	//! The next list of the paired rows (PlaceAll): at most a 32nd of the operator budget, held (`bytes`) until
 	//! ReleaseItems; false when none is left.
 	bool TakePlaced(ClientContext &context, std::vector<ChangeItem> &items, uint64_t &bytes) {
-		const uint64_t limit = BufferManager::GetBufferManager(context).GetMaxMemory();
+		const uint64_t limit = mssql::OperatorBudget(context);	// spec 099 D9
 		const size_t most =
 			static_cast<size_t>(std::max<uint64_t>(STANDARD_VECTOR_SIZE, limit / 32 / sizeof(ChangeItem)));
 		return placed_ && placed_->TakeNext(most, items, bytes);

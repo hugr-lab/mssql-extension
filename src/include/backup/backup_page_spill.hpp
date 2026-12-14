@@ -79,11 +79,11 @@ private:
 //! Spec 090 D11 step 1.5b: a table's recovery's spill (PageSpill) in DuckDB's buffer-managed memory: the records
 //! deferred by page in buckets -- each staged on the heap a little and appended to the buffer manager's blocks, read
 //! back once and let go --, and the recovered pages handed at the end (`Pages`), which the table keeps while a
-//! statement reads it. As many buckets as keep one bucket's records within a sixteenth of DuckDB's memory limit, for
-//! the `expected` bytes of records (4 at least).
+//! statement reads it. As many buckets as keep one bucket's records within a sixteenth of `budget` (the statement's
+//! operator budget, spec 099 D9), for the `expected` bytes of records (4 at least).
 class RecoverySpill : public PageSpill {
 public:
-	RecoverySpill(BufferManager &buffers, uint64_t expected);
+	RecoverySpill(BufferManager &buffers, uint64_t budget, uint64_t expected);
 	~RecoverySpill() override;
 	size_t Buckets() const override {
 		return buckets_.size();
@@ -111,7 +111,7 @@ private:
 	std::vector<std::unique_ptr<Bucket>> buckets_;
 	std::shared_ptr<SpilledPages> pages_;
 	uint64_t bucket_block_bytes_ = 0;
-	//! A bucket's heap before its bytes go to a block: all the buckets' within a sixty-fourth of the memory limit.
+	//! A bucket's heap before its bytes go to a block: all the buckets' within a sixty-fourth of the budget.
 	size_t staged_ = 0;
 	uint64_t staged_bytes_ = 0;
 };

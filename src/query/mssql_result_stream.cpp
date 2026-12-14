@@ -328,8 +328,8 @@ void MSSQLResultStream::InFlightMemory::Grow(size_t bytes) {
 	held_ += bytes;
 }
 
-void MSSQLResultStream::AccountMemory(BufferManager &buffers, idx_t threads) {
-	payload_budget_ = mssql::InFlightShare(buffers, threads, mssql::codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES,
+void MSSQLResultStream::AccountMemory(BufferManager &buffers, uint64_t budget, idx_t threads) {
+	payload_budget_ = mssql::InFlightShare(budget, threads, mssql::codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES,
 										   MIN_PAYLOAD_BUDGET_BYTES);
 	memory_.reset(new InFlightMemory(buffers, context_name_));
 	parser_.SetMemoryHook(memory_.get());
