@@ -747,7 +747,7 @@ Costs follow E5§7, without its NCCI share.
      right above it, which keeps the filters (none is taken), so the two differ (review of the rebased 7c).
    - At Init a compressed rowgroup is ruled out where a kept filter is false or NULL for every value its segment's min
      and max allow: `min_data_id` / `max_data_id` (the values' domain under encodings 1, 2 and 4: task 2's finding)
-     put in the column's record form and staged through its kernel as its values are (`SegmentStatistics`), NULLs
+     put in the column's record form and staged through its kernel as its values are (`SegmentBounds`), NULLs
      always possible (a segment the reader cannot decode is read as NULL, D5, whatever its `has_nulls`: review of the
      rebased 7c), and checked by DuckDB's own `ExpressionFilter::CheckExpressionStatistics`, as DuckDB
      checks its row groups' zone maps. Nothing is ruled out by: a string column (encoding 3's min and max are ids) or
@@ -848,9 +848,17 @@ Costs follow E5§7, without its NCCI share.
    QUIET_CS / OVERLAYS_CS (QUIET_2022 / OVERLAYS_2022 before) expect the five sets on every version, a missing one a
    failure. Measured on 2019 (locally): the five sets made, every table equal to the restored database's
    (40,488 + 12,020 + 14,397 rows, and the two overlays). 2017's image crashes at start under Rosetta, so its sets are
-   made and compared in the lane only: on #765's lane (2026-12-10) every columnstore set equal to its restored
-   database, 0 failures. From 2022 on the scripts are copied as they are, not through the rewrite (the review of
-   #765: byte for byte, whatever the host's locale).
+   made and compared in the lane only: on #765's lane every columnstore set equal to its restored database, 0
+   failures, at the head it merged at (`d1063d50`, Backup oracle run 49161876149, 2026-12-13; at `108a5388` before,
+   run 48570064672). From 2022 on the scripts are copied as they are, not through the rewrite (the review of #765:
+   byte for byte, whatever the host's locale); columnstore_window's (spec 090 PR 4) on every version, never through it.
+   The rewrite reads the scripts' code only: comments, string literals and delimited identifiers pass as they are (the
+   review of #765 after its merge).
+
+   The lane's check of 7c (`compare_rows.py`'s `check_rowgroup_bounds`) filters each numeric, date and time column by
+   every comparison at its own min and max and at each compressed rowgroup's (the review of #763: at the column's
+   alone, a rowgroup whose metadata bound is narrower than its values passed while the column's extreme lay in another
+   rowgroup), against the same counted over the scan under a LIMIT.
 
    Left of task 8 (the review of #765):
    - the matrix's version-gated cells: no fixture holds an ordered CCI (2022 on) or a `json` / `vector` column in a

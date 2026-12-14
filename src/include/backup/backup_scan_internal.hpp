@@ -128,9 +128,14 @@ struct ScanBindData : public TableFunctionData {
 		if (rowgroup_filters.size() != other.rowgroup_filters.size()) {
 			return false;  // under other filters a scan reads other rowgroups
 		}
-		for (size_t i = 0; i < rowgroup_filters.size(); i++) {
-			if (rowgroup_filters[i].column_id != other.rowgroup_filters[i].column_id ||
-				!rowgroup_filters[i].expr->Equals(*other.rowgroup_filters[i].expr)) {
+		// The same filters in any order (the review of #763): PushdownComplexFilter keeps each once, so the sizes
+		// equal and every one of this scan's in the other's is the same set.
+		for (const auto &f : rowgroup_filters) {
+			bool found = false;
+			for (const auto &o : other.rowgroup_filters) {
+				found = found || (f.column_id == o.column_id && f.expr->Equals(*o.expr));
+			}
+			if (!found) {
 				return false;
 			}
 		}

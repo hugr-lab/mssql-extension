@@ -898,18 +898,19 @@ uint64_t VirtualRowBytes(const ScanGlobalState &global) {
 }
 
 //! Spec 088 task 7c: whether the query's filters rule compressed rowgroup `g` of `p` out -- one of them false or NULL
-//! for every value its segment's min and max allow (SegmentStatistics; DuckDB's own check, as for its row groups'
-//! zone maps). A column with no segment, or a segment of no such bounds, rules nothing out.
+//! for every value its segment's min and max allow (SegmentBounds, `bounds[i]` filter i's; DuckDB's own check, as for
+//! its row groups' zone maps). A column with no segment, or a segment of no such bounds, rules nothing out.
 bool RowgroupRuledOut(ClientContext &context, const ScanBindData &data, const columnstore::ColumnstorePartition &p,
-					  const columnstore::Rowgroup &g, const std::map<int32_t, int32_t> &hbcolid) {
-	for (const auto &f : data.rowgroup_filters) {
+					  const columnstore::Rowgroup &g, const std::map<int32_t, int32_t> &hbcolid,
+					  std::vector<unique_ptr<columnstore::SegmentBounds>> &bounds) {
+	for (size_t i = 0; i < data.rowgroup_filters.size(); i++) {
+		const RowgroupFilter &f = data.rowgroup_filters[i];
 		auto h = hbcolid.find(f.column_id);
 		const columnstore::Segment *s = h == hbcolid.end() ? nullptr : p.FindSegment(g.id, h->second);
 		if (!s || s->row_count != g.row_count) {
 			continue;
 		}
-		const unique_ptr<BaseStatistics> stats =
-			columnstore::SegmentStatistics(*data.entry, f.column_id, data.Forms(), *s);
+		const unique_ptr<BaseStatistics> stats = bounds[i]->Statistics(*s);
 		if (!stats) {
 			continue;
 		}
@@ -948,6 +949,11 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 	const auto &index = *global.columnstore_index;
 	std::vector<bool> listed(index.partitions.size(), false);
 	uint64_t compressed = 0, ruled_out = 0;
+	std::vector<unique_ptr<columnstore::SegmentBounds>> bounds;	 // one a filter, for every rowgroup of every partition
+	bounds.reserve(data.rowgroup_filters.size());
+	for (const auto &f : data.rowgroup_filters) {
+		bounds.push_back(make_uniq<columnstore::SegmentBounds>(*data.entry, f.column_id, data.Forms()));
+	}
 	for (size_t p = 0; p < data.entry->partitions.size(); p++) {
 		const CatalogPartition &cp = data.entry->partitions[p];
 		bool found = false;
@@ -972,7 +978,7 @@ void ListColumnstorePieces(ClientContext &context, const ScanBindData &data, Sca
 				if (state == columnstore::RowgroupState::Compressed) {
 					compressed++;
 					if (!data.rowgroup_filters.empty() &&
-						RowgroupRuledOut(context, data, index.partitions[ip], rowgroups[g], hbcolid)) {
+						RowgroupRuledOut(context, data, index.partitions[ip], rowgroups[g], hbcolid, bounds)) {
 						ruled_out++;  // no row of it can pass the query's filters (task 7c)
 						ruled_out_rows += static_cast<uint64_t>(std::max<int64_t>(rowgroups[g].row_count, 0));
 						continue;

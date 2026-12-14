@@ -22,6 +22,11 @@ The rows come in no promised order, as GENERATE_SERIES's do not either: the orac
 rowgroups are made by REBUILD or REORGANIZE under MAXDOP 1. Reads stdin, writes stdout, both as bytes, the script
 decoded and encoded as UTF-8 whatever the host's locale (the scripts carry Cyrillic and CJK literals; the review of
 #765), its newlines kept; a call of any other form is an error, so a script is never run half rewritten.
+
+Only the script's code is rewritten: its comments (`--` to the line's end, `/* */`, nested as T-SQL nests them), its
+string literals (`'...'`, `''` inside) and delimited identifiers (`[...]`, `"..."`) are passed through as they are, so
+a call named in a comment is neither rewritten nor refused, and a `--` inside a literal does not hide the code after it
+(the review of #765). A call inside a literal (dynamic SQL) is refused: it would run as written.
 """
 import re
 import sys
@@ -34,6 +39,49 @@ KEYWORDS = {
 # An alias only on the call's own line: a word on the next one is the next clause or statement (T-SQL needs no `;`).
 CALL = re.compile(r"GENERATE_SERIES\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)([ \t]+(?:AS[ \t]+)?([A-Za-z_][A-Za-z0-9_]*))?",
                   re.IGNORECASE)
+
+
+def pieces(text):
+    """The script as (kind, text) pieces, in order: "code", "comment", "literal" (a string, or a `"..."` identifier,
+    which is a string under QUOTED_IDENTIFIER OFF) or "identifier" (`[...]`). An unterminated comment or literal runs
+    to the end, as the server reads it."""
+    out, code, i, n = [], 0, 0, len(text)
+    while i < n:
+        if text.startswith("--", i):
+            end = text.find("\n", i)
+            end = n if end < 0 else end
+        elif text.startswith("/*", i):
+            depth, end = 1, i + 2
+            while end < n and depth:
+                if text.startswith("/*", end):
+                    depth, end = depth + 1, end + 2
+                elif text.startswith("*/", end):
+                    depth, end = depth - 1, end + 2
+                else:
+                    end += 1
+        elif text[i] in "'[\"":
+            # A literal, or a delimited identifier (`[it's]`, `"a--b"`): its closing character doubled inside it.
+            close = "]" if text[i] == "[" else text[i]
+            end = i + 1
+            while end < n:
+                if text[end] == close:
+                    if text.startswith(close * 2, end):
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+        else:
+            i += 1
+            continue
+        if code < i:
+            out.append(("code", text[code:i]))
+        kind = "comment" if text[i] in "-/" else ("identifier" if text[i] == "[" else "literal")
+        out.append((kind, text[i:end]))
+        code = i = end
+    if code < n:
+        out.append(("code", text[code:]))
+    return out
 
 
 def rewrite(text):
@@ -54,13 +102,28 @@ def rewrite(text):
         return (f"(SELECT TOP ({last - first + 1}) CAST({first - 1} + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS int)"
                 f" AS value FROM sys.all_columns c1 CROSS JOIN sys.all_columns c2) {alias}{trailing}")
 
-    out = CALL.sub(one, text)
-    # Any call left is of a form not rewritten (not two integer literals): refuse rather than run it on 2017.
-    for line in out.splitlines():
-        code = line.split("--", 1)[0]
-        if re.search(r"GENERATE_SERIES\s*\(", code, re.IGNORECASE):
-            raise ValueError(f"a GENERATE_SERIES call not rewritten: {line.strip()}")
-    return out, count
+    out = []
+    for kind, piece in pieces(text):
+        if kind == "code":
+            piece = CALL.sub(one, piece)
+        # Any call left is of a form not rewritten (not two integer literals, a comment inside it), or in a literal
+        # (dynamic SQL, which the old whole-text rewrite reached and this does not): refuse rather than run it on 2017.
+        left = re.search(r"GENERATE_SERIES\s*\(.*", piece, re.IGNORECASE) if kind in ("code", "literal") else None
+        if left:
+            raise ValueError(f"a GENERATE_SERIES call not rewritten: {left.group(0).strip()}")
+        out.append(piece)
+    return "".join(out), count
+
+
+def collations(text):
+    """A UTF-8 collation of the code into its code page's (below 15)."""
+    out, count = [], 0
+    for kind, piece in pieces(text):
+        if kind == "code":
+            piece, k = UTF8.subn(r"\1", piece)
+            count += k
+        out.append(piece)
+    return "".join(out), count
 
 
 UTF8 = re.compile(r"(COLLATE\s+[A-Za-z0-9_]+?)_UTF8\b", re.IGNORECASE)
@@ -71,16 +134,16 @@ def main():
         sys.exit("usage: before_2022.py MAJOR < script.sql > rewritten.sql")
     major = int(sys.argv[1])
     out = sys.stdin.buffer.read().decode("utf-8")
-    calls = collations = 0
+    calls = utf8 = 0
     if major < 16:
         try:
             out, calls = rewrite(out)
         except ValueError as e:
             sys.exit(f"before_2022: {e}")
     if major < 15:
-        out, collations = UTF8.subn(r"\1", out)
+        out, utf8 = collations(out)
     sys.stdout.buffer.write(out.encode("utf-8"))
-    sys.stderr.write(f"before_2022: {calls} GENERATE_SERIES call(s), {collations} UTF-8 collation(s) rewritten\n")
+    sys.stderr.write(f"before_2022: {calls} GENERATE_SERIES call(s), {utf8} UTF-8 collation(s) rewritten\n")
 
 
 if __name__ == "__main__":

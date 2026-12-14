@@ -215,24 +215,23 @@ docker exec -u 0 "${CONTAINER}" mkdir -p "${DIR}"
 docker exec -u 0 "${CONTAINER}" sh -c "if id mssql >/dev/null 2>&1; then chown mssql '${DIR}'; fi"
 docker exec -u 0 "${CONTAINER}" mkdir -p /tmp/gen
 for f in "${HERE}"/*.sql; do
+	# Spec 088 task 8: below 2022 the columnstore scripts' GENERATE_SERIES (and below 2019 their UTF-8 collation)
+	# rewritten (before_2022.py), so their sets are made on 2017 and 2019 too; from 2022 on copied as they are, byte for
+	# byte (the review of #765: not through python, its locale or its newlines). Not columnstore_window's (spec 090 PR
+	# 4), written for every version as they are: no python on the host for them (the review of #765, after its
+	# rebase). Written straight into the container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops
+	# the run where the rewrite refuses).
+	rewrite=0
 	case "$(basename "${f}")" in
-	columnstore*.sql)
-		# Spec 088 task 8: below 2022 the columnstore scripts' GENERATE_SERIES (and below 2019 their UTF-8 collation)
-		# rewritten (before_2022.py), so their sets are made on 2017 and 2019 too; from 2022 on copied as they are,
-		# byte for byte (the review of #765: not through python, its locale or its newlines). Written straight into the
-		# container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops the run where the rewrite
-		# refuses).
-		if [ "${major}" -ge 16 ]; then
-			docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
-		else
-			python3 -I "${HERE}/before_2022.py" "${major}" <"${f}" |
-				docker exec -i -u 0 "${CONTAINER}" sh -c "cat >'/tmp/gen/$(basename "${f}")' && chmod 644 '/tmp/gen/$(basename "${f}")'"
-		fi
-		;;
-	*)
-		docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
-		;;
+	columnstore_window*.sql) ;;
+	columnstore*.sql) [ "${major}" -ge 16 ] || rewrite=1 ;;
 	esac
+	if [ "${rewrite}" = 1 ]; then
+		python3 -I "${HERE}/before_2022.py" "${major}" <"${f}" |
+			docker exec -i -u 0 "${CONTAINER}" sh -c "cat >'/tmp/gen/$(basename "${f}")' && chmod 644 '/tmp/gen/$(basename "${f}")'"
+	else
+		docker cp "${f}" "${CONTAINER}:/tmp/gen/$(basename "${f}")"
+	fi
 done
 run_sql() {	# $1 = a script of /tmp/gen
 	sql -v DIR="${DIR}" GEN=/tmp/gen LARGE_ROWS="${LARGE_ROWS}" DDL_DEFERRED="${DDL_WINDOW_DEFERRED:-1}" \
