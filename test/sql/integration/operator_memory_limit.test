@@ -133,8 +133,12 @@ SELECT count(*), sum(length(v)) FROM opdb.dbo.opmem_values WHERE id < 20;
 20	12000000
 
 # D11: one row whose text memory_limit cannot hold -- 40 MB, at four copies past 128 MiB -- refused by name, nothing
-# sent: an INSERT's, and an UPDATE's alike. The limit holds DuckDB's own data with room (the table's scan, the value
-# itself), so nothing of DuckDB's spills first (CI: under 32 MiB the UPDATE's scan went to temp_directory first).
+# sent: an INSERT's, and an UPDATE's alike. With temp_directory off nothing is evicted to make room, so the
+# reservation meets memory_limit itself, as mssql_backup_recovery_cost.test does. With it on, DuckDB writes its
+# unpinned blocks out first; CI's runner could not create the directory, which was an IO error, not this refusal.
+statement ok
+SET temp_directory = '';
+
 statement ok
 SET memory_limit = '128MiB';
 
@@ -155,6 +159,9 @@ UPDATE opdb.dbo.opmem_values SET v = CASE WHEN id = 30 THEN repeat('w', 40000000
 
 statement ok
 SET memory_limit = '1GiB';
+
+statement ok
+RESET temp_directory;
 
 statement ok
 RESET mssql_insert_max_sql_bytes;
