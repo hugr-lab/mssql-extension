@@ -1,8 +1,9 @@
 # Spec 099: the TDS paths inside DuckDB's `memory_limit`
 
-Status: **read path built**, 2026-12-10: #772 (tasks 1-4, the PR's own description below); the write path (task 5)
-next. For issue #536: the owner put it in the next release on 2026-12-10, and answered DQ-1 to DQ-3 the same day
-(below). Markers as in 085.
+Status: **read path built**, 2026-12-10: #772 (tasks 1-4, the PR's own description below); **write path built**,
+2026-12-13: #777 (task 5's BCP part, D7). For issue #536: the owner put it in the next release on 2026-12-10, and
+answered DQ-1 to DQ-3 the same day (below). **Amended 2026-12-14:** DuckDB's `operator_memory_limit` sizes what the
+extension holds per statement (D9-D12, tasks 8-10; DQ-4 to DQ-6 answered the same day). Markers as in 085.
 
 ## Problem
 
@@ -198,6 +199,79 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
 - **DQ-3.** D4's floor: refuse a value past the limit, or let one value overshoot the limit (warn) so that a 2 GB
   value reads under a 1 GB limit? **Answer: refuse, as proposed.**
 
+## Amendment (2026-12-14): DuckDB's `operator_memory_limit`
+
+The owner, 2026-12-14 (relayed by the 090 session): spec 099 takes DuckDB's `operator_memory_limit` too, in the
+release, as #536's tail. **Past the limit an operator spills, it is never refused**; a refusal stays only where nothing
+can be evicted (DQ-3's one value past `memory_limit`; no temp directory).
+
+**What DuckDB does with it** (read in the pin, `4569c0a1eeb`; v2.0.1 adds only that `'unlimited'` reads as unset,
+9a81f4d8d77):
+- A LOCAL setting (per connection), unset by default (`ClientConfig::operator_memory_limit`).
+- `BufferManager::GetBufferManager(context)` is the connection's `ClientBufferManager`. Its `GetOperatorMemoryLimit()`
+  is `min(memory_limit, operator_memory_limit)`, and `memory_limit` when the setting is unset
+  (`BufferPool::GetOperatorMemoryLimit` = `GetMaxMemory`). A `BufferManager` taken from the `DatabaseInstance` does
+  not see the setting.
+- It is a budget, not enforcement: `ReserveMemory` and `Allocate` still count against `memory_limit` alone. The
+  operators size themselves by it:
+  - `TemporaryMemoryManager`'s cap per state (`query_max_memory`);
+  - `PhysicalOperator::GetMaxThreadMemory`, the budget over threads over 4 (D3's formula, exactly);
+  - the radix hash table, the batch memory manager, a CTE's materialization (half of it).
+- Over its budget an operator goes external (a hash join, an aggregate): it partitions, keeps only its reservation
+  pinned, and leaves the rest unpinned for the pool to evict to the temp directory.
+
+**What the extension sizes by `memory_limit` today** (read from the code, 2026-12-14; the 090 session's inventory,
+checked and completed). Every one reads `BufferManager::GetBufferManager(context).GetMaxMemory()`, the client's, so
+the change at each is the call:
+
+| class | where | what it sizes |
+|---|---|---|
+| (a) accumulation | `ColumnDataCollection(context)`: a scan materialised in a transaction, `MSSQLStagedRows`, the session stage before its threshold, the change collector's partitions | nothing: blocks unpinned after their append, evictable as DuckDB's own materialisations. **No change.** |
+| (b) recovery's state | `backup_opened.cpp` (the by-page threshold, `memory_limit / 8`); `backup_page_spill.cpp` (`RecoverySpill`'s buckets and their staging, `/ 16`, `/ 64`) | when a table's recovery leaves the heap for buffer-managed blocks by page: the external hash join's analogue |
+| (c) the change listing | `backup_change_collector.cpp` (lone rows' radix bits `/ 2`; the placed changes' bits `/ 32`, `/ 8`; a list taken `/ 32`); `backup_table_changes_function.cpp` (tasks `/ 4`, the chunk budget `/ 2`) | the partitions of rows that spill, so one partition's heap fits the budget; the tasks that each pin a chunk a partition |
+| (d) in flight | `InFlightShare` (`mssql_reserved_bytes.cpp`: a stream's chunk, a BCP writer's encoded rows); the scan's `max_memory` default and clamp, its chunk budget `/ 2`, the sweep's share (`backup_scan_function.cpp`); the passes' read waves `/ 8` (`backup_open_pass.cpp`, `backup_files.cpp`), file read-ahead `/ 16`, a value's leaves `/ 16` per thread (`backup_files.cpp`); a ranked pass's warm-up `/ 16` and the showing pages `/ 16` (`backup_opened.cpp`) | what cannot spill -- a chunk being decoded or encoded, a read in flight -- so a chunk, a batch or a wave closes earlier |
+| (e) VALUES text | `mssql_batch_builder` (INSERT, up to `mssql_insert_max_sql_bytes`, 8 MB); the UPDATE / DELETE VALUES join (by rows only) | not reserved today (D7's remainder) |
+| shared | the opened backup's search samples, `memory_limit / 64` (`backup_opened.cpp`), kept in the instance's `ObjectCache` across statements and connections | **stays on `memory_limit`**: one connection's setting must not size what every connection reads |
+
+- **D9 -- one budget, from the context.** `mssql::OperatorBudget(ClientContext &)` returns the client buffer
+  manager's `GetOperatorMemoryLimit()`. Each per-statement size in (b)-(e) reads it where it read `GetMaxMemory()`;
+  `InFlightShare` takes it in place of the buffer manager's limit. Unset, it equals `memory_limit`, so every size
+  is what it is today, bit for bit: the setting changes nothing unless set. What outlives the statement (the shared
+  row above) keeps `memory_limit`.
+- **D10 -- past the budget, spill or close earlier; never refuse.**
+  - (b), (c): the thresholds that send state to buffer-managed blocks come from the budget. A smaller budget means
+    the by-page path sooner and more partitions; what is unpinned is evicted under `memory_limit`'s pressure, as
+    DuckDB's own external operators are. No new path: both exist and are tested (`MSSQL_TEST_BACKUP_BY_PAGE`).
+  - (d): a chunk, a batch or a read wave closes at the budget's share. Their floors stay (one row, one value, one
+    cache block).
+  - (e): the VALUES text is reserved through `ReservedBytes` as it grows, and a batch closes at
+    `min(mssql_insert_max_sql_bytes, InFlightShare)`, counting the UTF-16 copy the wire takes. The UPDATE / DELETE
+    VALUES join closes at the same bytes, beside its row and parameter counts. One row is the floor: a row whose text
+    `memory_limit` cannot hold is refused by name, as D4's value is.
+- **D11 -- what is still refused.** Only what cannot be evicted, against `memory_limit`, never against the
+  operator budget: DQ-3's one value (and D10's one row) past what `memory_limit` leaves, and DuckDB's own out of
+  memory when there is no temp directory to spill to. A value or row larger than the operator budget but within
+  `memory_limit` is read or sent whole, as DuckDB's operators exceed their budget by one row.
+- **D12 -- tests and measurements.**
+  - A SQL test under `SET operator_memory_limit` below the data: a scan of large values, a COPY, an INSERT past its
+    threshold, an INSERT as VALUES, and a backup's restore mode and change listing run whole and equal to the same
+    statements without the setting. With `MSSQL_COUNTERS`, the budgets they used are the setting's.
+  - Unset: the A/B of tasks 3 and 5, no difference (the sizes are the same numbers).
+  - Peaks under `operator_memory_limit` set and `memory_limit` large, against 099's tables: each in-flight holder at
+    the operator share.
+
+**Questions, answered by the owner (2026-12-14): each as proposed.**
+- **DQ-4.** Only size by the budget, as DuckDB does (proposed), or also refuse a statement's in-flight bytes past it?
+  The proposal follows "spill past it, never refuse". **Answer: size only.**
+- **DQ-5.** A backup scan's `max_memory :=` above the operator budget: clamped to the budget with the WARNING it
+  gives today for `memory_limit` (proposed), or the call's value wins? **Answer: clamped.**
+- **DQ-6.** The shared entry's search samples stay on `memory_limit` (proposed), since one connection's setting
+  would size what every connection reads. **Answer: yes.**
+
+**Risk.** The opened backup's stages reserve through the client buffer manager of the statement that builds them
+and give it back in `PutInCache`, within that statement. The setting makes nothing outlive its statement, but a test
+with two connections, the first closed before the second uses the entry, checks it once.
+
 ## Testing and acceptance
 
 1. **Under the limit.** The measurements above repeated after each part, in the same harness. Script in this
@@ -237,8 +311,15 @@ bytes as DuckDB holds them. It halves those bytes, and `MSSQL_VARCHAR(n)` avoids
 6. **Tests, docs and measurements:** CLAUDE_SETTINGS.md if a setting comes, DATAMODEL.md's read / write sections,
    CHANGELOG. 1.5 d.
 7. **D6 B (measured):** after 1-6, and only if the owner wants it.
+8. **The operator budget (D9-D11), the TDS paths:** `mssql::OperatorBudget`, `InFlightShare` on it, the VALUES text
+   reserved and its batches closed by bytes (INSERT, the UPDATE / DELETE VALUES join). 1 d.
+9. **The operator budget, the backup reader:** (b), (c) and (d) of the amendment's table on it; the shared samples
+   left on `memory_limit`. 1 d.
+10. **D12's tests and measurements, and docs** (DATAMODEL's read / write / backup memory paragraphs, CHANGELOG,
+    CLAUDE_SETTINGS.md's note that DuckDB's `operator_memory_limit` sizes the extension's buffers). 1 d.
 
-About 8-9 days for 1-6. Tasks 1-4 landed together in #772; task 5 is the next PR, task 6 with it.
+About 8-9 days for 1-6. Tasks 1-4 landed together in #772; task 5 is the next PR, task 6 with it. Tasks 8-10, the
+amendment, about 3 days: one PR on the v2.0.1 pin, after this amendment is agreed.
 
 ## Risks
 
