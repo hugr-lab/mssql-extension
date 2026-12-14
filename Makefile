@@ -525,6 +525,7 @@ ROUTING_TEST_SOURCES := \
     src/tds/tds_socket.cpp \
     src/tds/tls/tds_tls_context.cpp \
     src/tds/tls/tds_tls_impl.cpp \
+    src/tds/tls/tls_ca_bundle.cpp \
     $(LOGIN7_TEST_SOURCES)
 
 test-login-routing-hops: debug
