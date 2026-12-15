@@ -92,10 +92,14 @@ public:
 
 	//! Spec 099 D1: the stream's in-flight buffers -- the token parser's, the column staging -- reserved against
 	//! DuckDB's memory_limit through `buffers` before they grow, given back when the stream ends. D3: a chunk closes
-	//! on its staged bytes at the limit's share of one of DuckDB's `threads` (mssql::InFlightShare), never past
-	//! STAGING_CHUNK_PAYLOAD_BUDGET_BYTES.
+	//! on its staged bytes at `budget`'s share of one of DuckDB's `threads` (mssql::InFlightShare; `budget` the
+	//! statement's operator budget, D9), never past STAGING_CHUNK_PAYLOAD_BUDGET_BYTES.
 	//! Called on the client thread before Initialize; a stream never given one is not accounted.
-	void AccountMemory(BufferManager &buffers, idx_t threads);
+	void AccountMemory(BufferManager &buffers, uint64_t budget, idx_t threads);
+	//! The staged bytes a chunk closes at (AccountMemory's; the 32 MB ceiling when not accounted).
+	idx_t PayloadBudget() const {
+		return payload_budget_;
+	}
 	//! The least a chunk's payload budget falls to: a chunk holds a row whatever it is (D4 refuses one too large).
 	static constexpr idx_t MIN_PAYLOAD_BUDGET_BYTES = 256 * 1024;
 	//! A stream's reservation rounds up to this: many run at once (a query's scans), a few buffers each.

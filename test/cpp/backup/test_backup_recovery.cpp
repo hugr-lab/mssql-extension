@@ -497,7 +497,8 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 		}
 		// Review of #743: the rows' pass through the map AND redo by page -- production's pair --, into DuckDB's
 		// buffer manager (RecoverySpill, four buckets): the same pages, byte for byte, and the same verdicts.
-		RecoverySpill spill(BufferManager::GetBufferManager(context), 0);
+		RecoverySpill spill(BufferManager::GetBufferManager(context),
+							BufferManager::GetBufferManager(context).GetMaxMemory(), 0);
 		RecoveryContext by_page = ctx;
 		by_page.spill = &spill;
 		MapRecordCursor again(family.Stream(), map, header, units, true);

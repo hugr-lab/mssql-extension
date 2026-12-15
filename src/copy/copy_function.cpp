@@ -890,7 +890,7 @@ void BCPCopySink(ExecutionContext &context, FunctionData &bind_data, GlobalFunct
 	// batches compressible.
 	if (ldata.may_claim && !ldata.session.IsOwned()) {
 		BulkLoadSessionParams params;
-		AccountBulkLoadMemory(params, context.client);	// spec 099 D7
+		AccountBulkLoadMemory(params, context.client, false);  // spec 099 D7; said once, at the first claim
 		params.pool = ldata.pool;
 		params.pool_handle = ldata.pool_handle;
 		params.insert_bulk_sql = &gdata.insert_bulk_sql;

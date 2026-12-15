@@ -2,6 +2,7 @@
 
 #include "backup/backup_bytes.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -67,17 +68,16 @@ struct RecoverySpill::Bucket {
 	std::vector<uint32_t> used;
 };
 
-RecoverySpill::RecoverySpill(BufferManager &buffers, uint64_t expected)
+RecoverySpill::RecoverySpill(BufferManager &buffers, uint64_t budget, uint64_t expected)
 	: buffers_(buffers), pages_(std::make_shared<SpilledPages>(buffers)) {
-	const uint64_t per_bucket = std::max<uint64_t>(16ull << 20, buffers.GetMaxMemory() / 16);
+	const uint64_t per_bucket = std::max<uint64_t>(16ull << 20, budget / 16);
 	const size_t count =
 		static_cast<size_t>(std::min<uint64_t>(4096, std::max<uint64_t>(4, expected / per_bucket + 1)));
 	for (size_t i = 0; i < count; i++) {
 		buckets_.emplace_back(new Bucket());
 	}
 	// Review: 4,096 buckets of 32 KB staged each held 128 MB on the heap, past the budget at a small memory limit.
-	staged_ = static_cast<size_t>(
-		std::min<uint64_t>(32ull << 10, std::max<uint64_t>(4ull << 10, buffers.GetMaxMemory() / 64 / count)));
+	staged_ = static_cast<size_t>(std::min<uint64_t>(32ull << 10, std::max<uint64_t>(4ull << 10, budget / 64 / count)));
 }
 
 RecoverySpill::~RecoverySpill() = default;

@@ -25,6 +25,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - under `memory_limit = '200MB'` the INSERT runs at 199 MB, where it ran to 515 MB.
 
   A load whose chunks the limit cannot hold is refused cleanly rather than run past the limit; an INSERT rolls back.
+- **DuckDB's `operator_memory_limit` sizes what a statement holds** (spec 099's amendment). The budget is
+  `operator_memory_limit` within `memory_limit`, as DuckDB's own operators use it. Unset, it is `memory_limit`, and a
+  scan's, a bulk load's and the backup reader's sizes are as before; the VALUES batches are the new bound below. Past
+  the budget a statement closes a chunk or a batch earlier, or spills; it is never refused by it.
+  - **What follows it:** a scan's chunks, a bulk load's encoded rows, an INSERT's and an UPDATE's VALUES batches, and
+    the backup reader's read waves, warm-ups, chunks, recovery spill and change-listing partitions.
+  - **Measured by the tests,** under 8 MiB with one thread: a scan's chunks close at 2 MiB, a COPY's writer drains at
+    2 MiB, and a VALUES batch closes at 512 KiB of text. A backup's restore mode, its values stored off row and a change
+    listing read the same rows under 16 KB as unset.
+- **An INSERT's and an UPDATE's VALUES text is reserved within `memory_limit`** (spec 099 D7's remainder). A batch's
+  text is held at its four copies (the literals, the statement, its UTF-16), and a batch closes where the pool cannot
+  give more. An UPDATE's batches, bounded by rows alone before, now close by bytes too. One row past what
+  `memory_limit` leaves is refused by name, and so are an UPDATE's rows held until the statement ends (DuckDB's
+  optimizer off) past it.
 - **A scan of large values stays within DuckDB's `memory_limit`** (spec 099, issue #536). The token parser's buffer and the column staging are now reserved with DuckDB before they grow, and a chunk of large values closes at the limit's share. A chunk's string heap is asked for exactly when its 3x bound would not fit.
 
   Measured on 380 MB of 19 KB `varchar(max)` values, the process's peak:

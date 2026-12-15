@@ -5,6 +5,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -145,10 +146,11 @@ PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t 
 			cache_block = ExternalFileCache::Get(context).GetCacheMaxBlockSize(source.Path(file));
 			aligned = source.KeepsReads(context, file);
 		}
-		// A wave may pin at most an eighth of memory_limit. A range costs up to twice its bytes:
+		// A wave may pin at most an eighth of the operator budget (memory_limit, or operator_memory_limit within it:
+		// spec 099 D9). A range costs up to twice its bytes:
 		// a remote file's cache blocks (2 MiB) never line up with a pass's 2-byte lead-in, so the
 		// range comes back in pieces and is copied while they are still pinned (FetchedRange).
-		const uint64_t budget = BufferManager::GetBufferManager(context).GetMaxMemory() / 8;
+		const uint64_t budget = mssql::OperatorBudget(context) / 8;
 		const uint64_t per_range = 2 * range_groups * GROUP_BYTES;
 		if (per_range > budget) {
 			range_groups = std::max<uint64_t>(1, budget / (2 * GROUP_BYTES));

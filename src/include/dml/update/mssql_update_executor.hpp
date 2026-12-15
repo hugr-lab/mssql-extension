@@ -10,6 +10,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 namespace duckdb {
 
@@ -84,6 +85,19 @@ private:
 	// Accumulated update values for pending batch [row][update_col]
 	vector<vector<Value>> pending_update_values_;
 
+	//! Spec 099 D10 (e): the pending rows reserved with DuckDB -- as they are held, Values (RowBytes' `held`), and one
+	//! batch of their statement text (`text`) three times more, the statement and its UTF-16 (HoldPending); a batch
+	//! closes at its share of the operator budget as well as at its row count. Held rows are charged at their own size,
+	//! not their text's (review of #790: an UPDATE of a million rows held until Finalize was refused at twice that).
+	std::unique_ptr<mssql::BatchTextMemory> memory_;
+	vector<idx_t> pending_row_bytes_;  // each pending row's text
+	vector<idx_t> pending_row_held_;   // each pending row's Values
+	idx_t pending_bytes_ = 0;		   // their text
+	idx_t pending_held_ = 0;		   // their Values
+	idx_t largest_row_ = 0;			   // the largest pending row's text: a batch is at least it (D11's floor)
+	//! The text a batch's VALUES hold at most whatever the budget: INSERT's default mssql_insert_max_sql_bytes.
+	static constexpr idx_t MAX_BATCH_TEXT_BYTES = 8 * 1024 * 1024;
+
 	// Statistics
 	idx_t total_rows_updated_ = 0;
 	idx_t batch_count_ = 0;
@@ -102,14 +116,23 @@ private:
 	// Get or initialize connection pool
 	tds::ConnectionPool &GetConnectionPool();
 
-	// Flush pending batch to SQL Server
-	MSSQLDMLResult FlushBatch();
+	// Flush pending batch to SQL Server: at most `row_cap` rows (and the batch size, and the text's share)
+	MSSQLDMLResult FlushBatch(idx_t row_cap = NumericLimits<idx_t>::Maximum());
+
+	//! Spec 099 D10: the pending text reserved (BatchTextMemory::TryHold); false with DuckDB's reason.
+	bool HoldPending(std::string &why);
 
 	// Execute SQL batch and return rows affected
 	idx_t ExecuteBatch(const string &sql);
 
 	// Extract row data from chunk and add to pending
 	void AccumulateRow(DataChunk &chunk, idx_t row_idx);
+
+	//! A row's sizes, about. `text`: the statement text its values take -- a string or binary at twice its bytes
+	//! (escaped, or hex) and its quotes; a nested value (a vector, a sql_variant's STRUCT) at twice its text and a
+	//! CAST; any other a literal of 64 bytes (a uuid's, a datetimeoffset's CAST); plus the row's punctuation. `held`:
+	//! what its Values hold -- each one, and a string's or a nested value's bytes once.
+	static void RowBytes(const vector<Value> &key, const vector<Value> &values, idx_t &text, idx_t &held);
 };
 
 }  // namespace duckdb

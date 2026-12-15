@@ -70,7 +70,7 @@ int main() {
 	std::cout << "RecoverySpill: records kept by bucket past the memory limit, read back once in their order"
 			  << std::endl;
 	{
-		RecoverySpill spill(buffers, 64ull << 20);
+		RecoverySpill spill(buffers, buffers.GetMaxMemory(), 64ull << 20);
 		const size_t buckets = spill.Buckets();
 		Check(buckets >= 4, "buckets for 64 MB of records: " + std::to_string(buckets));
 		std::vector<std::vector<uint8_t>> expected(buckets);

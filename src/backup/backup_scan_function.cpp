@@ -359,11 +359,19 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 				throw InvalidInputException("%s: max_memory must be more than 0", function);
 			}
 			data->max_memory = bytes.IsValid() ? bytes.GetIndex() : 0;
-			const idx_t limit = BufferManager::GetBufferManager(context).GetMaxMemory();
+			// Spec 099 DQ-5: the sizes the scan picks are clamped to the statement's operator budget (memory_limit, or
+			// operator_memory_limit within it); D17's gate, what one reservation may take, stays on memory_limit (D11),
+			// and the warning says which (review of #790: it said "clamped" of both).
+			const idx_t limit = mssql::OperatorBudget(context);
 			if (data->max_memory > limit) {
-				DUCKDB_LOG_WARNING(context, "%s: max_memory %s is above DuckDB's memory_limit (%s): clamped to it",
-								   function, StringUtil::BytesToHumanReadableString(data->max_memory),
-								   StringUtil::BytesToHumanReadableString(limit));
+				const idx_t gate =
+					MinValue<idx_t>(data->max_memory, BufferManager::GetBufferManager(context).GetMaxMemory());
+				DUCKDB_LOG_WARNING(
+					context,
+					"%s: max_memory %s is above DuckDB's memory_limit or operator_memory_limit (%s): the "
+					"scan's sizes are clamped to it; its reservations stay within %s (memory_limit's)",
+					function, StringUtil::BytesToHumanReadableString(data->max_memory),
+					StringUtil::BytesToHumanReadableString(limit), StringUtil::BytesToHumanReadableString(gate));
 			}
 		}
 	}
@@ -1321,7 +1329,7 @@ static uint64_t SweepAfter(ClientContext &context, const ScanBindData &data, con
 			bytes += pass->search->Medium().End() - pass->search->Medium().Begin();
 		}
 	}
-	const uint64_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+	const uint64_t max_memory = mssql::OperatorBudget(context);	 // spec 099 D9
 	if (bytes == 0 || bytes > max_memory / SCAN_SWEEP_SHARE) {
 		return 0;
 	}
@@ -1428,7 +1436,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		state->read_ahead = ScanReadAhead::Create(context);	 // null under read_ahead_depth 0, or with no ASYNC threads
 	}
 	state->leaves_ahead = LeavesAheadPay(context, data);
-	// D17: the call's max_memory, DuckDB's memory_limit at most; half of it for the reservations.
+	// D17: the call's max_memory, DuckDB's memory_limit at most; half of it for the reservations -- the gate, past
+	// which a reservation alone is refused (spec 099 D11: memory_limit, never the operator budget: a row the operator
+	// budget cannot hold but memory_limit can is read whole). The sizes the scan picks -- a chunk's reservation, the
+	// off-row extents -- come from the operator budget within it (D9, DQ-5).
 	auto &buffers = BufferManager::GetBufferManager(context);
 	const idx_t limit = buffers.GetMaxMemory();
 	state->max_memory = data.max_memory == 0 ? limit : std::min(limit, data.max_memory);
@@ -1456,15 +1467,16 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const uint64_t virtual_row = VirtualRowBytes(*state);
 	const uint64_t row = 2 * probe.VarRowBytes() + virtual_row;
 	const uint64_t budget = state->max_memory / 2;
+	const uint64_t sizing = std::min<uint64_t>(state->max_memory, mssql::OperatorBudget(context)) / 2;
 	const uint64_t vector = fixed + STANDARD_VECTOR_SIZE * row;
 	uint64_t chunk = std::min(vector, std::max(CHUNK_RESERVATION_BYTES, fixed + row));
-	chunk = std::min(chunk, std::max(budget, fixed + row));
+	chunk = std::min(chunk, std::max(sizing, fixed + row));
 	// Spec 097 D8: the extents a chunk's values stored off row are read from (ScanLocalState::OffRowExtents),
 	// reserved with the chunk where the table has units such values lie in -- the reservation is of the blocks.
 	// As many as half the budget past the chunk leaves room for (the rest for the values themselves), up to SLOTS;
 	// none under a budget a chunk fills: each page then read alone, as before.
 	constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
-	const uint64_t room = budget > chunk ? (budget - chunk) / 2 : 0;
+	const uint64_t room = sizing > chunk ? (sizing - chunk) / 2 : 0;
 	state->off_row_slots =
 		off_row_units
 			? static_cast<size_t>(std::min<uint64_t>(ScanLocalState::OffRowExtents::SLOTS, room / EXTENT_BYTES))

@@ -18,6 +18,7 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/external_file_cache/external_file_cache.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 namespace duckdb {
 namespace mssql {
@@ -394,10 +395,10 @@ std::unique_ptr<InOrderReads> BoundFile::ReadInOrder(uint64_t from, uint64_t to)
 						 ? ExternalFileCache::Get(context).GetCacheMaxBlockSize(files.Source().Path(number))
 						 : CacheBlockBytes(context);
 	piece = piece ? piece : (2ULL << 20);
-	// Up to 16 ranges of 8 MiB a wave (the sweep's), two waves at most an eighth of memory_limit together.
+	// Up to 16 ranges of 8 MiB a wave (the sweep's), two waves at most an eighth of the operator budget together
+	// (spec 099 D9: memory_limit, or operator_memory_limit within it).
 	const uint64_t in_flight = std::min<uint64_t>(16, threads * 2);
-	uint64_t wave = std::min<uint64_t>(in_flight * PassScanOptions().range_bytes,
-									   BufferManager::GetBufferManager(context).GetMaxMemory() / 16);
+	uint64_t wave = std::min<uint64_t>(in_flight * PassScanOptions().range_bytes, mssql::OperatorBudget(context) / 16);
 	wave = std::max<uint64_t>(piece, wave / piece * piece);
 	return std::unique_ptr<InOrderReads>(new FileReadAhead(*this, context, from, to, piece, wave));
 }
@@ -411,11 +412,10 @@ LobLeavesAhead LeavesAheadFor(ClientContext &context, const PageStore &store, id
 		threads = std::min<size_t>(threads, static_cast<size_t>(max_threads));
 	}
 	// A window as BoundFile::ReadInOrder's wave, up to 16 ranges' worth of 8 MiB, but every thread's at once a
-	// sixteenth of memory_limit at most: each of DuckDB's threads may walk a value (the review: a wave is sized for one
-	// reader).
+	// sixteenth of the operator budget at most (spec 099 D9): each of DuckDB's threads may walk a value (the review: a
+	// wave is sized for one reader).
 	const size_t runs = std::min<size_t>(16, std::max<size_t>(1, threads * 2));
-	const uint64_t per_thread =
-		BufferManager::GetBufferManager(context).GetMaxMemory() / 16 / std::max<size_t>(1, threads);
+	const uint64_t per_thread = mssql::OperatorBudget(context) / 16 / std::max<size_t>(1, threads);
 	const uint64_t window =
 		std::max<uint64_t>(block, std::min<uint64_t>(runs * PassScanOptions().range_bytes, per_thread));
 	// Three cache blocks or more: the map's round and the leaves' cost less than the blocks one after another (task 10,
@@ -585,9 +585,10 @@ bool SweepSearchedPasses(ClientContext &context, const PageIndex &index, const s
 	// cache blocks fetched one after another.
 	const bool serial = IsSerialSideBySide() || threads <= 1;
 	size_t in_flight = serial ? 1 : std::min<size_t>(16, threads * 2);
-	// A wave holds at most an eighth of memory_limit, as BuildPassMapInRanges' waves: a range's cache blocks, two more
+	// A wave holds at most an eighth of the operator budget (spec 099 D9), as BuildPassMapInRanges' waves: a range's
+	// cache blocks, two more
 	// where it does not start or end on one; a range that alone would pass it is shrunk.
-	const uint64_t budget = BufferManager::GetBufferManager(context).GetMaxMemory() / 8;
+	const uint64_t budget = mssql::OperatorBudget(context) / 8;
 	const uint64_t per_range = range_bytes + 2 * block;
 	if (per_range > budget) {
 		range_bytes = budget > 2 * block ? budget - 2 * block : block;

@@ -113,8 +113,10 @@ struct BulkLoadSessionParams {
 };
 
 //! Spec 099 D7: `params`' writer held within `context`'s memory_limit: its buffer manager, and the writer's share of
-//! the limit (mssql::InFlightShare, as a result stream's), never past the 32 MB a chunk's staging is cut at.
-void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context);
+//! the statement's operator budget (mssql::InFlightShare, as a result stream's; D9), never past the 32 MB a chunk's
+//! staging is cut at. `say`: the share logged at debug level (LogInFlightBudget) -- not by a thread that tries again
+//! for a writer of its own at every chunk.
+void AccountBulkLoadMemory(BulkLoadSessionParams &params, ClientContext &context, bool say = true);
 
 //! Build the `INSERT BULK` statement that opens a bulk load.
 //!

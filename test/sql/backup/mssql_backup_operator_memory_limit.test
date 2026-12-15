@@ -1,0 +1,107 @@
+# name: test/sql/backup/mssql_backup_operator_memory_limit.test
+# description: Spec 099 D9-D11 -- DuckDB's operator_memory_limit sizes what the backup reader holds per statement; past it a statement closes earlier or spills, never refused by it
+# group: [mssql]
+#
+# No SQL Server is needed. Four statements run without the setting, then under it, and give the same rows each time:
+# - restore mode's recovery of a clustered columnstore and of a rowstore, each changed in its backup's tail;
+# - a scan of values stored off row;
+# - a change listing over a differential.
+#
+# The setting takes two values:
+# - 4 MB: every size the reader picks comes from the budget (D9). These are the waves, warm-ups and chunks, and the
+#   change listing's tasks and partitions. Recovery's by-page threshold has a 16 MB floor, so on these fixtures the
+#   budget leaves its path as it is (the MSSQL_TEST_BACKUP_BY_PAGE lane runs it by page).
+# - 16 KB: below one row's reservation. The scan's gate stays on memory_limit (D11), so the row is read whole, not
+#   refused.
+#
+# A max_memory above the budget clamps the scan's sizes to it, with a WARNING naming the setting; its reservations
+# stay within the max_memory memory_limit holds (DQ-5, D11). The opened-file cache is
+# off: every statement opens and recovers under its own budget, none reads what an earlier one built (the review).
+
+require mssql
+
+statement ok
+SET memory_limit = '1GB';
+
+statement ok
+SET mssql_backup_cache = false;
+
+statement ok
+SET VARIABLE cw = 'test/data/backup/columnstore_window/columnstore_window_full.bak';
+
+statement ok
+SET VARIABLE tw = 'test/data/backup/tail_window/tail_window_full.bak';
+
+statement ok
+SET VARIABLE lf = 'test/data/backup/lob_changes/lob_changes_full.bak';
+
+statement ok
+SET VARIABLE ld = 'test/data/backup/lob_changes/lob_changes_diff.bak';
+
+statement ok
+CREATE MACRO digest() AS TABLE
+	SELECT 'columnstore' AS w, count(*) AS n, sum(hash(t)) AS h
+		FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_reorg_big', recovery := true) t
+	UNION ALL SELECT 'rowstore', count(*), sum(hash(t))
+		FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true) t
+	UNION ALL SELECT 'off row', count(*), sum(hash(t)) FROM mssql_backup_scan(getvariable('lf'), 'dbo', 'lobs') t
+	UNION ALL SELECT 'changes', count(*), sum(hash(t))
+		FROM mssql_backup_table_changes(getvariable('lf'), 'dbo', 'lobs', diff := getvariable('ld')) t;
+
+statement ok
+CREATE TABLE unset AS FROM digest();
+
+query TI
+SELECT w, n FROM unset ORDER BY w;
+----
+changes	10
+columnstore	60000
+off row	8
+rowstore	100
+
+statement ok
+SET operator_memory_limit = '4MB';
+
+query I
+SELECT count(*) FROM (FROM digest() EXCEPT FROM unset);
+----
+0
+
+statement ok
+SET operator_memory_limit = '16KB';
+
+query I
+SELECT count(*) FROM (FROM digest() EXCEPT FROM unset);
+----
+0
+
+# DQ-5: the call's max_memory above the statement's operator budget: the sizes clamped to it, said with what the
+# reservations stay within.
+statement ok
+SET operator_memory_limit = '64MiB';
+
+statement ok
+SET enable_logging = true;
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('lf'), 'dbo', 'lobs', max_memory := '512MiB');
+----
+8
+
+query I
+SELECT count(*) FROM duckdb_logs
+WHERE message LIKE '%max_memory 512.0 MiB is above DuckDB''s memory_limit or operator_memory_limit (64.0 MiB): the scan''s sizes are clamped to it; its reservations stay within 512.0 MiB (memory_limit''s)%';
+----
+1
+
+statement ok
+SET enable_logging = false;
+
+statement ok
+RESET operator_memory_limit;
+
+statement ok
+RESET mssql_backup_cache;

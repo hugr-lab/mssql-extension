@@ -11,6 +11,9 @@
 #include "dml/update/mssql_update_statement.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "tds/tds_connection_pool.hpp"
 
@@ -41,6 +44,9 @@ MSSQLUpdateExecutor::MSSQLUpdateExecutor(ClientContext &context, const MSSQLUpda
 	: context_(context), target_(target), config_(config), connection_pool_(nullptr) {
 	// Compute effective batch size based on parameters per row
 	effective_batch_size_ = config_.EffectiveBatchSize(target_.GetParamsPerRow());
+	memory_.reset(new mssql::BatchTextMemory(BufferManager::GetBufferManager(context), mssql::OperatorBudget(context),
+											 MAX_BATCH_TEXT_BYTES, "MSSQL: an UPDATE's statement text in flight"));
+	mssql::LogInFlightBudget(context, "an UPDATE's VALUES batches close", memory_->Limit());
 	UPDATE_DEBUG(1, "UpdateExecutor: effective_batch_size=%llu (params_per_row=%llu)",
 				 (unsigned long long)effective_batch_size_, (unsigned long long)target_.GetParamsPerRow());
 
@@ -76,7 +82,8 @@ idx_t MSSQLUpdateExecutor::Execute(DataChunk &chunk) {
 	for (idx_t row_idx = 0; row_idx < chunk.size(); row_idx++) {
 		AccumulateRow(chunk, row_idx);
 
-		if (!config_.defer_to_finalize && pending_pk_values_.size() >= effective_batch_size_) {
+		if (!config_.defer_to_finalize &&
+			(pending_pk_values_.size() >= effective_batch_size_ || pending_bytes_ >= memory_->Limit())) {
 			UPDATE_DEBUG(1, "Execute: batch full at row %llu, flushing...", (unsigned long long)row_idx);
 			auto result = FlushBatch();
 			if (!result.success) {
@@ -148,18 +155,104 @@ void MSSQLUpdateExecutor::AccumulateRow(DataChunk &chunk, idx_t row_idx) {
 		update_values.push_back(std::move(value));
 	}
 
+	idx_t bytes = 0, held = 0;
+	RowBytes(pending_pk_values_.back(), update_values, bytes, held);
 	pending_update_values_.push_back(std::move(update_values));
+	pending_row_bytes_.push_back(bytes);
+	pending_row_held_.push_back(held);
+	pending_bytes_ += bytes;
+	pending_held_ += held;
+	largest_row_ = MaxValue(largest_row_, bytes);
+
+	// Spec 099 D10 (e): the pending text reserved. Refused, the rows before this one go now where the statement sends
+	// as rows arrive, and this row is held alone: the floor (D11), refused by name only when memory_limit cannot hold
+	// it. A statement holding its rows until Finalize (DMLConfig::defer_to_finalize, DuckDB's optimizer off) can send
+	// none early: refused by name too, its rows held whatever the accounting says.
+	std::string why;
+	if (HoldPending(why)) {
+		return;
+	}
+	if (!config_.defer_to_finalize && pending_pk_values_.size() > 1) {
+		while (pending_pk_values_.size() > 1) {
+			auto result = FlushBatch(pending_pk_values_.size() - 1);
+			if (!result.success) {
+				throw IOException("%s", result.FormatError("UPDATE"));
+			}
+		}
+		if (HoldPending(why)) {
+			return;
+		}
+	}
+	if (pending_pk_values_.size() == 1) {
+		throw OutOfMemoryException(
+			"MSSQL: UPDATE of %s.%s: a row needs %s of statement text in flight, more than "
+			"DuckDB's memory_limit leaves: %s",
+			target_.schema_name, target_.table_name,
+			StringUtil::BytesToHumanReadableString(held + (mssql::BatchTextMemory::COPIES - 1) * bytes), why);
+	}
+	throw OutOfMemoryException(
+		"MSSQL: UPDATE of %s.%s: %llu rows held until the statement ends (DuckDB's optimizer "
+		"is off) need %s, more than DuckDB's memory_limit leaves: %s",
+		target_.schema_name, target_.table_name, static_cast<unsigned long long>(pending_pk_values_.size()),
+		StringUtil::BytesToHumanReadableString(pending_held_), why);
 }
 
-MSSQLDMLResult MSSQLUpdateExecutor::FlushBatch() {
+bool MSSQLUpdateExecutor::HoldPending(std::string &why) {
+	const idx_t batch = MinValue(pending_bytes_, MaxValue<idx_t>(memory_->Limit(), largest_row_));
+	return memory_->TryHold(pending_held_, batch, why);
+}
+
+void MSSQLUpdateExecutor::RowBytes(const vector<Value> &key, const vector<Value> &values, idx_t &text, idx_t &held) {
+	text = 8;  // "(", ")", ", " and the row's separator
+	held = 2 * sizeof(vector<Value>);
+	for (const auto *row : {&key, &values}) {
+		for (const auto &v : *row) {
+			held += sizeof(Value);
+			if (v.IsNull()) {
+				text += 4;
+				continue;
+			}
+			switch (v.type().InternalType()) {
+			case PhysicalType::VARCHAR: {
+				const idx_t size = StringValue::Get(v).size();
+				text += 2 * size + 3;
+				held += size;
+				break;
+			}
+			case PhysicalType::LIST:
+			case PhysicalType::ARRAY:
+			case PhysicalType::STRUCT: {
+				const idx_t size = v.ToString().size();	 // a vector's JSON text, a sql_variant's CAST (the review)
+				text += 2 * size + 64;
+				held += size;
+				break;
+			}
+			default:
+				text += 64;
+				break;
+			}
+		}
+	}
+}
+
+MSSQLDMLResult MSSQLUpdateExecutor::FlushBatch(idx_t row_cap) {
 	if (pending_pk_values_.empty()) {
 		return MSSQLDMLResult::Success(0, batch_count_);
 	}
 
 	batch_count_++;
 
-	// Extract up to effective_batch_size_ rows for this batch
-	idx_t rows_to_process = std::min<idx_t>(pending_pk_values_.size(), effective_batch_size_);
+	// Extract up to effective_batch_size_ rows for this batch, and no more text than the budget's share (spec 099
+	// D10): at least one row
+	idx_t rows_to_process = std::min<idx_t>(std::min<idx_t>(pending_pk_values_.size(), effective_batch_size_), row_cap);
+	idx_t batch_bytes = pending_row_bytes_[0];
+	for (idx_t i = 1; i < rows_to_process; i++) {
+		if (batch_bytes + pending_row_bytes_[i] > memory_->Limit()) {
+			rows_to_process = i;
+			break;
+		}
+		batch_bytes += pending_row_bytes_[i];
+	}
 
 	vector<vector<Value>> batch_pk_values;
 	vector<vector<Value>> batch_update_values;
@@ -174,6 +267,16 @@ MSSQLDMLResult MSSQLUpdateExecutor::FlushBatch() {
 	// Remove processed rows from pending
 	pending_pk_values_.erase(pending_pk_values_.begin(), pending_pk_values_.begin() + rows_to_process);
 	pending_update_values_.erase(pending_update_values_.begin(), pending_update_values_.begin() + rows_to_process);
+	pending_row_bytes_.erase(pending_row_bytes_.begin(), pending_row_bytes_.begin() + rows_to_process);
+	pending_bytes_ -= batch_bytes;
+	for (idx_t i = 0; i < rows_to_process; i++) {
+		pending_held_ -= pending_row_held_[i];
+	}
+	pending_row_held_.erase(pending_row_held_.begin(), pending_row_held_.begin() + rows_to_process);
+	largest_row_ = 0;
+	for (idx_t b : pending_row_bytes_) {
+		largest_row_ = MaxValue(largest_row_, b);
+	}
 
 	UPDATE_DEBUG(1, "FlushBatch: batch %llu with %llu rows (remaining=%llu)", (unsigned long long)batch_count_,
 				 (unsigned long long)rows_to_process, (unsigned long long)pending_pk_values_.size());
