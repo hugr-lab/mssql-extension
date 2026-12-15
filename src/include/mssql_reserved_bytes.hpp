@@ -71,23 +71,25 @@ void LogInFlightBudget(ClientContext &context, const char *what, uint64_t bytes)
 uint64_t InFlightShare(uint64_t budget, uint64_t threads, uint64_t ceiling, uint64_t floor);
 
 //! Spec 099 D10 (e): a VALUES batch's statement text in flight -- reserved with DuckDB as rows are added, and the
-//! bytes of text past which the batch closes: InFlightShare of `budget` over its copies, never past `max_bytes`. A
-//! batch's first row is the floor (D11): it goes alone whatever its size, refused by name only where `memory_limit`
-//! cannot hold it.
+//! bytes of text past which the batch closes: InFlightShare of `budget` over its copies, never past `max_bytes`. One
+//! batch a statement (an INSERT's or an UPDATE's executor is the statement's, not a thread's), so the share is not
+//! divided by DuckDB's threads (review of #790). A batch's first row is the floor (D11): it goes alone whatever its
+//! size, refused by name only where `memory_limit` cannot hold it.
 class BatchTextMemory {
 public:
 	//! The text's copies: the rows' literals or values, the statement built from them, its UTF-16 for the wire (two
 	//! bytes a byte).
 	static constexpr uint64_t COPIES = 4;
-	BatchTextMemory(BufferManager &buffers, uint64_t budget, uint64_t threads, uint64_t max_bytes, std::string what);
+	BatchTextMemory(BufferManager &buffers, uint64_t budget, uint64_t max_bytes, std::string what);
 	//! The batch's text closes past this.
 	uint64_t Limit() const {
 		return limit_;
 	}
-	//! Holds `rows` bytes of the rows' text (one copy) and a batch of `batch` bytes of it built into a statement and
-	//! its UTF-16 (the other three), grown or shrunk to them; false, with DuckDB's reason, when the pool cannot give
-	//! them -- and then what was held before, no more: a refused attempt keeps nothing it grabbed while the batch goes
-	//! out (the review: it held nearly all the pool had left for the round trip).
+	//! Holds `rows` bytes -- the pending rows as they are kept, an INSERT's literals or an UPDATE's values -- and a
+	//! batch of `batch` bytes of text built into a statement and its UTF-16 (three times), grown or shrunk to them;
+	//! false, with DuckDB's reason, when the pool cannot give them -- and then what was held before, no more: a refused
+	//! attempt keeps nothing it grabbed while the batch goes out (the review: it held nearly all the pool had left for
+	//! the round trip).
 	bool TryHold(uint64_t rows, uint64_t batch, std::string &why);
 
 private:

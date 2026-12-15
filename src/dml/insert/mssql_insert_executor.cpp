@@ -148,8 +148,8 @@ void MSSQLInsertExecutor::CommitStatement() {
 void MSSQLInsertExecutor::EnsureBatchBuilder(bool with_output) {
 	if (!batch_builder_) {
 		batch_builder_ = make_uniq<MSSQLBatchBuilder>(target_, config_, with_output);
-		batch_builder_->AccountMemory(BufferManager::GetBufferManager(context_), mssql::OperatorBudget(context_),
-									  context_.db->NumberOfThreads());	// spec 099 D10
+		batch_builder_->AccountMemory(BufferManager::GetBufferManager(context_),
+									  mssql::OperatorBudget(context_));	 // spec 099 D10
 		mssql::LogInFlightBudget(context_, "an INSERT's VALUES batches close", batch_builder_->ByteLimit());
 	}
 }

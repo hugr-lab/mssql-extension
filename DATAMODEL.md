@@ -230,8 +230,8 @@ classDiagram
   - **Refusal.** A load the limit cannot hold is refused by the reservation, and an INSERT rolls back.
 - **What one statement holds is sized by DuckDB's operator budget** (spec 099's amendment, D9-D11). The budget is
   `mssql::OperatorBudget(context)`, the client buffer manager's `GetOperatorMemoryLimit()`: the connection's
-  `operator_memory_limit` within `memory_limit`, or `memory_limit` when the setting is unset (so unset, every size is
-  what it was).
+  `operator_memory_limit` within `memory_limit`, or `memory_limit` when the setting is unset (so unset, a stream's,
+  a bulk load's and the backup reader's sizes are what they were; the VALUES batches' bound is new either way).
   - **What it sizes.** Every share of `memory_limit` this document names for one statement reads it:
     - a stream's chunk and a bulk load's writer (`InFlightShare`, DuckDB's GetMaxThreadMemory);
     - a VALUES batch's text (`BatchTextMemory`: an INSERT's and an UPDATE's, reserved at four copies and closed at the

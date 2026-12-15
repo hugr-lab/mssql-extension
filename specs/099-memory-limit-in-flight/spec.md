@@ -237,8 +237,11 @@ the change at each is the call:
 - **D9 -- one budget, from the context.** `mssql::OperatorBudget(ClientContext &)` returns the client buffer
   manager's `GetOperatorMemoryLimit()`. Each per-statement size in (b)-(e) reads it where it read `GetMaxMemory()`;
   `InFlightShare` takes it in place of the buffer manager's limit. Unset, it equals `memory_limit`, so every size
-  is what it is today, bit for bit: the setting changes nothing unless set. What outlives the statement (the shared
-  row above) keeps `memory_limit`.
+  (b)-(d) picks is what it is today, bit for bit: the setting changes them only when set. (e) is new either way (D10):
+  an INSERT's batch, closed at `mssql_insert_max_sql_bytes` before, also closes at its share -- the same 8 MiB under
+  any `memory_limit` of 128 MiB or more --, and an UPDATE's, bounded by rows alone before, at 8 MiB of text or its
+  share (review of #790: "every size" overclaimed). What outlives the statement (the shared row above) keeps
+  `memory_limit`.
 - **D10 -- past the budget, spill or close earlier; never refuse.**
   - (b), (c): the thresholds that send state to buffer-managed blocks come from the budget. A smaller budget means
     the by-page path sooner and more partitions; what is unpinned is evicted under `memory_limit`'s pressure, as
@@ -249,10 +252,12 @@ the change at each is the call:
     `min(mssql_insert_max_sql_bytes, InFlightShare)`, counting the UTF-16 copy the wire takes. The UPDATE / DELETE
     VALUES join closes at the same bytes, beside its row and parameter counts. One row is the floor: a row whose text
     `memory_limit` cannot hold is refused by name, as D4's value is.
-    **As built:** `mssql::BatchTextMemory` (`mssql_reserved_bytes.hpp`) reserves the pending rows' text once and one
-    batch of it three times more (the statement, its UTF-16), and closes a batch at `InFlightShare` over those four,
-    never past `mssql_insert_max_sql_bytes` (an INSERT) or 8 MiB, INSERT's default (an UPDATE, whose text was not
-    bounded by bytes at all). A refused reservation gives back what it grabbed. With rows pending it closes the batch
+    **As built:** `mssql::BatchTextMemory` (`mssql_reserved_bytes.hpp`) reserves the pending rows as they are held
+    (an INSERT's literals; an UPDATE's Values at their own size, review of #790) and one batch of their text three
+    times more (the statement, its UTF-16). It closes a batch at `InFlightShare` over those four -- one batch a
+    statement, so the share is not divided by DuckDB's threads (review of #790) --, never past
+    `mssql_insert_max_sql_bytes` (an INSERT) or 8 MiB, INSERT's default (an UPDATE, whose text was not bounded by bytes
+    at all). A refused reservation gives back what it grabbed. With rows pending it closes the batch
     -- an UPDATE sends the rows before the one refused --; the row alone is the floor, refused by name where
     `memory_limit` cannot hold it. An UPDATE that holds its rows until Finalize (`defer_to_finalize`, DuckDB's
     optimizer off) sends none early: its rows past what `memory_limit` leaves are refused by name. A DELETE's VALUES

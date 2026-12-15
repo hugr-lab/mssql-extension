@@ -50,14 +50,13 @@ uint64_t InFlightShare(uint64_t budget, uint64_t threads, uint64_t ceiling, uint
 	return share > ceiling ? ceiling : (share < floor ? floor : share);
 }
 
-BatchTextMemory::BatchTextMemory(BufferManager &buffers, uint64_t budget, uint64_t threads, uint64_t max_bytes,
-								 std::string what)
+BatchTextMemory::BatchTextMemory(BufferManager &buffers, uint64_t budget, uint64_t max_bytes, std::string what)
 	: reserved_(buffers, std::move(what), 256 * 1024) {
 	// mssql_insert_max_sql_bytes is a BIGINT checked positive only: a ceiling of its copies saturates (the review).
 	const uint64_t ceiling = max_bytes > NumericLimits<uint64_t>::Maximum() / COPIES
 								 ? NumericLimits<uint64_t>::Maximum()
 								 : max_bytes * COPIES;
-	const uint64_t share = InFlightShare(budget, threads, ceiling, 256 * 1024);
+	const uint64_t share = InFlightShare(budget, 1, ceiling, 256 * 1024);
 	limit_ = MinValue<uint64_t>(share / COPIES, max_bytes);	 // the floor may pass a small max_bytes' ceiling
 }
 

@@ -14,7 +14,8 @@
 # - 16 KB: below one row's reservation. The scan's gate stays on memory_limit (D11), so the row is read whole, not
 #   refused.
 #
-# A max_memory above the budget is clamped to it, with a WARNING naming the setting (DQ-5). The opened-file cache is
+# A max_memory above the budget clamps the scan's sizes to it, with a WARNING naming the setting; its reservations
+# stay within the max_memory memory_limit holds (DQ-5, D11). The opened-file cache is
 # off: every statement opens and recovers under its own budget, none reads what an earlier one built (the review).
 
 require mssql
@@ -74,7 +75,8 @@ SELECT count(*) FROM (FROM digest() EXCEPT FROM unset);
 ----
 0
 
-# DQ-5: the call's max_memory above the statement's operator budget, clamped to it and said.
+# DQ-5: the call's max_memory above the statement's operator budget: the sizes clamped to it, said with what the
+# reservations stay within.
 statement ok
 SET operator_memory_limit = '64MiB';
 
@@ -91,7 +93,7 @@ SELECT count(*) FROM mssql_backup_scan(getvariable('lf'), 'dbo', 'lobs', max_mem
 
 query I
 SELECT count(*) FROM duckdb_logs
-WHERE message LIKE '%max_memory 512.0 MiB is above DuckDB''s memory_limit or operator_memory_limit (64.0 MiB): clamped to it%';
+WHERE message LIKE '%max_memory 512.0 MiB is above DuckDB''s memory_limit or operator_memory_limit (64.0 MiB): the scan''s sizes are clamped to it; its reservations stay within 512.0 MiB (memory_limit''s)%';
 ----
 1
 

@@ -26,8 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
   A load whose chunks the limit cannot hold is refused cleanly rather than run past the limit; an INSERT rolls back.
 - **DuckDB's `operator_memory_limit` sizes what a statement holds** (spec 099's amendment). The budget is
-  `operator_memory_limit` within `memory_limit`, as DuckDB's own operators use it. Unset, it is `memory_limit` and
-  nothing changes. Past the budget a statement closes a chunk or a batch earlier, or spills; it is never refused by it.
+  `operator_memory_limit` within `memory_limit`, as DuckDB's own operators use it. Unset, it is `memory_limit`, and a
+  scan's, a bulk load's and the backup reader's sizes are as before; the VALUES batches are the new bound below. Past
+  the budget a statement closes a chunk or a batch earlier, or spills; it is never refused by it.
   - **What follows it:** a scan's chunks, a bulk load's encoded rows, an INSERT's and an UPDATE's VALUES batches, and
     the backup reader's read waves, warm-ups, chunks, recovery spill and change-listing partitions.
   - **Measured by the tests,** under 8 MiB with one thread: a scan's chunks close at 2 MiB, a COPY's writer drains at

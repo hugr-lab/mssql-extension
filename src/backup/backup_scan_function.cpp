@@ -359,15 +359,19 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 				throw InvalidInputException("%s: max_memory must be more than 0", function);
 			}
 			data->max_memory = bytes.IsValid() ? bytes.GetIndex() : 0;
-			// Spec 099 DQ-5: clamped to the statement's operator budget, memory_limit or operator_memory_limit within
-			// it.
+			// Spec 099 DQ-5: the sizes the scan picks are clamped to the statement's operator budget (memory_limit, or
+			// operator_memory_limit within it); D17's gate, what one reservation may take, stays on memory_limit (D11),
+			// and the warning says which (review of #790: it said "clamped" of both).
 			const idx_t limit = mssql::OperatorBudget(context);
 			if (data->max_memory > limit) {
-				DUCKDB_LOG_WARNING(context,
-								   "%s: max_memory %s is above DuckDB's memory_limit or operator_memory_limit (%s): "
-								   "clamped to it",
-								   function, StringUtil::BytesToHumanReadableString(data->max_memory),
-								   StringUtil::BytesToHumanReadableString(limit));
+				const idx_t gate =
+					MinValue<idx_t>(data->max_memory, BufferManager::GetBufferManager(context).GetMaxMemory());
+				DUCKDB_LOG_WARNING(
+					context,
+					"%s: max_memory %s is above DuckDB's memory_limit or operator_memory_limit (%s): the "
+					"scan's sizes are clamped to it; its reservations stay within %s (memory_limit's)",
+					function, StringUtil::BytesToHumanReadableString(data->max_memory),
+					StringUtil::BytesToHumanReadableString(limit), StringUtil::BytesToHumanReadableString(gate));
 			}
 		}
 	}

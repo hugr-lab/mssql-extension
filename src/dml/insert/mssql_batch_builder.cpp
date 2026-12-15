@@ -179,8 +179,8 @@ idx_t MSSQLBatchBuilder::GetPendingRowCount() const {
 // Batch Flushing
 //===----------------------------------------------------------------------===//
 
-void MSSQLBatchBuilder::AccountMemory(BufferManager &buffers, uint64_t budget, uint64_t threads) {
-	memory_.reset(new mssql::BatchTextMemory(buffers, budget, threads, config_.max_sql_bytes,
+void MSSQLBatchBuilder::AccountMemory(BufferManager &buffers, uint64_t budget) {
+	memory_.reset(new mssql::BatchTextMemory(buffers, budget, config_.max_sql_bytes,
 											 "MSSQL: an INSERT's statement text in flight"));
 	byte_limit_ = memory_->Limit();
 }

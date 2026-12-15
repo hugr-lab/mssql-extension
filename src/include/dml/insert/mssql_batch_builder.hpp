@@ -82,7 +82,7 @@ public:
 	// Spec 099 D10 (e): the batch's text reserved with DuckDB as rows are added, and a batch closed at the
 	// statement's share of `budget` (its operator budget) as well as at max_sql_bytes; a batch whose text the pool
 	// cannot hold closed earlier. Not called: max_sql_bytes alone, nothing reserved.
-	void AccountMemory(BufferManager &buffers, uint64_t budget, uint64_t threads);
+	void AccountMemory(BufferManager &buffers, uint64_t budget);
 	// The statement text a batch closes at (max_sql_bytes, or AccountMemory's share).
 	idx_t ByteLimit() const {
 		return byte_limit_;
