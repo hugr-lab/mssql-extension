@@ -367,6 +367,19 @@ cases need a word:
 - **`TrustServerCertificate=yes`** turns verification off and is never needed
   for Azure. See [TLS/SSL Configuration](./index.md#tlsssl-configuration).
 
+Three things about the newer TLS options on Azure:
+
+- **`Encrypt=Strict`** (TDS 8.0) is not yet tested against Azure SQL Database,
+  Managed Instance or Fabric with this extension; it is tested against SQL
+  Server 2025. See [Strict encryption](./index.md#strict-encryption-tds-80).
+- **`ServerCertificate`** pins one certificate for every hop, so it fails
+  across the login-time redirect (the redirected host presents another
+  certificate). It is for servers connected to directly.
+- **`TlsKeyExchange=pq`** covers the SQL session only. The token request is a
+  separate HTTPS connection to Microsoft's endpoint, which agreed on a
+  classical group when measured (December 2026). See
+  [Post-quantum key exchange](./index.md#post-quantum-key-exchange).
+
 ### Token Lifetime and Long-Running Sessions
 
 An Azure AD access token lives **60 minutes**. Two things follow, and the

@@ -1,6 +1,6 @@
 # TDS Protocol Layer
 
-The TDS (Tabular Data Stream) protocol layer implements Microsoft's proprietary wire protocol for SQL Server communication. The implementation covers TDS 7.4 (SQL Server 2019+) and is located in `src/tds/` and `src/include/tds/`.
+The TDS (Tabular Data Stream) protocol layer implements Microsoft's proprietary wire protocol for SQL Server communication. The implementation covers TDS 7.4 (SQL Server 2012 and later), and TDS 8.0 under `Encrypt=Strict` (SQL Server 2022 and later, spec 098); it is located in `src/tds/` and `src/include/tds/`.
 
 ## TdsConnection State Machine
 
@@ -61,7 +61,9 @@ State transitions use `std::atomic<ConnectionState>` with acquire/release orderi
 
 ### TLS Support
 
-TLS is implemented via OpenSSL (through `TlsTdsContext` in `src/tds/tls/`). The TLS handshake uses custom BIO callbacks because SQL Server wraps the TLS handshake inside PRELOGIN packets.
+TLS is implemented via OpenSSL (through `TlsTdsContext` in `src/tds/tls/`). The TLS handshake uses custom BIO callbacks because under TDS 7.4 (`Encrypt=true`) SQL Server wraps the handshake inside PRELOGIN packets. Under TDS 8.0 (`Encrypt=Strict`) the handshake runs on the socket before any TDS byte, offering ALPN `tds/8.0`, and PRELOGIN follows inside TLS (`TlsFraming::Direct`); `TdsConnection::EstablishSession` is the one place that decides the order. What the handshake must meet comes from `tds::TlsOptions`: certificate verification and the expected name (spec 074), `ServerCertificate`'s pinned DER, and `TlsKeyExchange`'s groups, `required_groups` and TLS 1.3 minimum (spec 098), each checked before the handshake reports success, so no LOGIN7 follows a handshake that failed one.
+
+The server name sent in the handshake (SNI) is `HostNameInCertificate` when set, else the host connected to (after a routing hop, the routed host), and only when it is a DNS host name: an IP address, a `*` pattern or a name that is not plain ASCII is never sent (`SniHostName`, RFC 6066), and with no usable name there is no SNI.
 
 **TlsTdsContext** (`src/tds/tls/tds_tls_impl.cpp`):
 - `Initialize()` — create OpenSSL SSL_CTX
@@ -72,6 +74,11 @@ TLS is implemented via OpenSSL (through `TlsTdsContext` in `src/tds/tls/`). The 
 
 **TLS error codes** (`TlsErrorCode`):
 - `HANDSHAKE_FAILED`, `HANDSHAKE_TIMEOUT`, `SERVER_NO_ENCRYPT`, `TLS_NOT_AVAILABLE`
+- `CERT_VERIFY_FAILED`: the chain or the host name did not verify (spec 074)
+- `NO_ANSWER`, `CLOSED_BEFORE_ANSWER`: the server sent no byte of the handshake before the deadline, or closed first; under `Encrypt=Strict` each has a known cause, which `TdsSocket::EnableTls` words (spec 098)
+- `ALPN_MISMATCH`: the server selected an ALPN protocol that was not offered (spec 098)
+- `KEY_EXCHANGE_REFUSED`: the handshake agreed on a key exchange `TlsKeyExchange` does not allow (spec 098 D6)
+- `CERT_PIN_MISMATCH`: the server's certificate is not the one `ServerCertificate` names (spec 098 D3)
 
 ## TDS Packet Types
 
@@ -289,7 +296,7 @@ All three go through one driver, `TdsConnection::RunWithRoutingHops`
    mid-login is how timeouts happen;
 3. resets the per-hop state — packet id back to 1, TLS off, FEDAUTH echo off,
    routing fields cleared;
-4. reconnects (TLS SNI follows the *routed* hostname, not the original gateway)
+4. reconnects (the TLS SNI and the certificate name follow the *routed* hostname, not the original gateway, unless `HostNameInCertificate` is set, which then applies to every hop; an IP address is never sent as SNI)
    and repeats the full PRELOGIN + LOGIN7 handshake.
 
 Up to `MAX_ROUTING_HOPS` = 5 hops. Exceeding it aborts with an error naming both
@@ -302,14 +309,14 @@ routed host. See `Kerberos.md`.
 
 ### Endpoint Type Detection
 
-The extension detects Azure endpoint types for appropriate TLS behavior:
+The extension detects Azure endpoint types for Azure AD authentication and platform behaviour. TLS verification does not depend on the endpoint type: since spec 074 every server's certificate chain and host name are verified unless `TrustServerCertificate=true` (refused beside `Encrypt=Strict`) or `ServerCertificate` pins the certificate.
 
-| Endpoint Pattern | Type | TLS Hostname Verification |
-|-----------------|------|---------------------------|
-| `*.database.windows.net` | Azure SQL | Required |
-| `*.datawarehouse.fabric.microsoft.com` | Microsoft Fabric | Required |
-| `*.sql.azuresynapse.net` | Azure Synapse | Required |
-| Other | On-premises | Optional (self-signed allowed) |
+| Endpoint Pattern | Type |
+|-----------------|------|
+| `*.database.windows.net` | Azure SQL |
+| `*.datawarehouse.fabric.microsoft.com` | Microsoft Fabric |
+| `*.sql.azuresynapse.net` | Azure Synapse |
+| Other | On-premises |
 
 Detection via `IsAzureEndpoint()`, `IsFabricEndpoint()`, `IsSynapseEndpoint()` in `azure_fedauth.cpp`.
 

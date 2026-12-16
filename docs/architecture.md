@@ -527,6 +527,9 @@ Protocol details, the hop budget and the normalization rules are in
 **TlsOptions** (spec 074; carried in `ConnectionSecurity`, `TdsConnection::SetSecurity`, spec 098):
 - `verify_certificate` — chain against the platform trust store and name against `expected_host`; `false` = `TrustServerCertificate=true`
 - `expected_host` — `HostNameInCertificate`; empty = the host dialled (the routed host after a hop)
+- `alpn` — the one ALPN protocol offered: `tds/8.0` under `Encrypt=Strict`, empty otherwise (spec 098)
+- `require_tls13`, `groups`, `required_groups` — `TlsKeyExchange` (spec 098 D6): the minimum version, the groups offered (empty = OpenSSL's default, which the machine's `openssl.cnf` can change), and the groups the negotiated one must be among, checked inside the handshake
+- `pinned_certificate_der`, `pinned_certificate_source` — `ServerCertificate` (spec 098 D3): the one certificate the server may present, read once at ATTACH; when set it replaces the chain, name and date checks
 
 **Login7Options**:
 - `database`, `username`, `password` — Connection parameters
