@@ -335,7 +335,8 @@ SELECT mssql_exec('rp_off', 'DROP TABLE rp_on.rp_t; DROP SCHEMA rp_on');
 statement ok
 SELECT mssql_invalidate_cache('rp_on');
 
-# A prepared statement is rewritten when it binds, and again on re-execution.
+# A prepared statement is rewritten when it binds; sent whole, it is not bound again at EXECUTE (its vehicle reads no
+# catalog table), so each run sends the statement of its PREPARE.
 statement ok
 PREPARE rp_q AS SELECT id FROM rp_on.dbo.rp_t WHERE id >= 2 ORDER BY id LIMIT 2;
 

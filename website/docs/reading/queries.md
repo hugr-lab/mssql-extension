@@ -283,7 +283,7 @@ these answers. To keep DuckDB's byte equality, attach with pushdown off —
 attach the same database a second time with it off for the statements that
 need it.
 
-Two more things change for a database attached with pushdown on: its schema
+Two more things hold for every attached database, also one attached with pushdown off: its schema
 `main`, when the server has no schema of that name, stands for the default
 schema — for reads **and DDL** (`DROP TABLE db.main.x` drops `dbo.x`) — and
 DuckDB skips its check for a name that could be either a catalog or a schema
