@@ -9,10 +9,13 @@
 --   cs_bulk        an INSERT ... WITH (TABLOCK) of 110,000 rows: a rowgroup compressed directly
 --   cs_new_delta   a compressed rowgroup and no delta store: an INSERT makes one (its sysrowsets / sysallocunits rows)
 --   cs_bitmap      rows deleted from a compressed rowgroup: its delete bitmap (PAGE-compressed, one page), redone as a
---                  PAGE unit by its (rowgroup, tuple) key (spec 090 PR 4c)
+--                  PAGE unit by its (rowgroup, tuple) key (spec 090 PR 4c); the open transaction deletes 100 more on
+--                  that page, undone (the review of #799)
 --   cs_bitmap_split 3,000 rows deleted from a compressed rowgroup of 12,000: its delete bitmap, one page at the copy
 --                  (12 rows deleted before the backup), grows to a few pages in the tail and its root splits (an
---                  interior page laid out with no rows: the review of the delete bitmap's redo)
+--                  interior page laid out with no rows: the review of the delete bitmap's redo); the open transaction
+--                  deletes 1,000 more across the split pages, its inserts splitting them again (moving tuples it
+--                  inserted), undone
 --   cs_static      a compressed rowgroup, a delete bitmap and a delta store, none changed in the tail: recovered, its
 --                  bitmap exact as copied
 --   cs_open        the open transaction's inserts, deletes and updates in its OPEN delta store: as before

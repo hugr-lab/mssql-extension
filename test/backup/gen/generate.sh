@@ -80,10 +80,10 @@
 # test/data/backup/ddl_window is made: 20 MB with it);
 # columnstore_window.sql, clustered columnstore tables changed in a backup's tail (spec 090 PR 4) -- held as
 # ddl_window's: delta-store rows, a REORGANIZE, a rowgroup compressed directly, a delta store made, a delete bitmap's
-# rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows and bulk load left open
-# past its end (columnstore_window_full, compared in restore mode as compare_rows.sh's RECOVERY); FULL recovery, or
-# COLUMNSTORE_WINDOW_RECOVERY (SIMPLE: the segments minimally logged); every version (2017's syscsrowgroups, itself
-# compressed, recovered by pass 1 since the ROW / PAGE redo; 2019 on before it); committed under
+# rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows, bulk load and delete-bitmap
+# rows left open past its end (columnstore_window_full, compared in restore mode as compare_rows.sh's RECOVERY); FULL
+# recovery, or COLUMNSTORE_WINDOW_RECOVERY (SIMPLE: the segments minimally logged); every version (2017's
+# syscsrowgroups, itself compressed, recovered by pass 1 since the ROW / PAGE redo; 2019 on before it); committed under
 # test/data/backup/columnstore_window;
 # row_window.sql, ROW-compressed tables changed in a backup's tail (spec 090 PR 4b) -- held as columnstore_window's:
 # updates, ghosting deletes, inserts, a row inserted into its ghost's slot, rolled-back changes, page splits, a heap's

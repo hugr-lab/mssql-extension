@@ -543,7 +543,8 @@ log backups (R§8 phase 4 stays out).
     - a bulk load compressed directly (110,000 rows);
     - a delta store made;
     - rows deleted from a compressed rowgroup (the bitmap);
-    - an open transaction's delta-store rows and bulk load (undone).
+    - an open transaction's delta-store rows, bulk load and delete-bitmap rows (undone; the bitmap's since the review
+      of #799).
 
     Equal to its RESTORE on 2022 under FULL and under SIMPLE recovery, 419,578 rows each, `cs_bitmap` pinned
     unrecoverable (`RECOVERY_UNRECOVERABLE`) until its delete bitmap's redo (below), and every table since, cs_bitmap
@@ -569,6 +570,11 @@ log backups (R§8 phase 4 stays out).
     - The committed 2025 set, regenerated with that table: 11 tables, 203,466 rows equal to RESTORE, none
       unrecoverable.
     - 2019, measured locally on the set before that table: its 10 tables equal.
+    - Undone too (the review of #799): `columnstore_window_open.sql`'s transaction, open at LastLSN, deletes 100 rows on
+      the page of `cs_bitmap`'s bitmap the tail's committed deletes made, and 1,000 across `cs_bitmap_split`'s split
+      pages. Its own inserts split that bitmap three more times, one split moving tuples it had inserted (the moves
+      undo by key follows). Its bitmap inserts are undone by key, and both tables equal RESTORE (2025, regenerated:
+      203,466 rows; the log, 21,235 records, equal to `fn_dump_dblog`; 2017-2022 the oracle lane's).
   - *The split* (owner, 2026-12-10): the columnstore part is the 097 session's (#767, merged: a CCI's delta stores, the
     tuple mover's segments, and one coverage rule, `KeepsFromRecovery`: a unit guarded for its records alone that the
     tail holds no record of is exact as copied). ROW / PAGE and undo by key are this spec's other PRs. ADR / RCSI stay
