@@ -1122,6 +1122,9 @@ uint64_t RecoveredTable::MemoryBytes() const {
 //! Spec 090 D11 step 1.5b: what a page's state under recovery holds on the heap at most (its records as strings, its
 //! header: about 1.5 pages measured on long_tail, up to 3 for short rows: review).
 static constexpr uint64_t PAGE_STATE_BYTES = 24ull << 10;
+//! Spec 090 PR 4c (D9 as amended): a PAGE-compressed unit's page holds its records in ROW form, about twice the PAGE
+//! form on E26's p_c (a dictionary symbol for a long value expands more): its state taken at twice the estimate.
+static constexpr uint64_t PAGED_PAGE_STATE_BYTES = 2 * PAGE_STATE_BYTES;
 
 std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, bool *built,
@@ -1231,8 +1234,11 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			BufferManager &buffers = BufferManager::GetBufferManager(*context.db);
 			const FuzzySummary &summary = Fuzzy(context);
 			uint64_t changed = 0;
+			uint64_t changed_bytes = 0;	 // their states' estimate: a PAGE unit's at PAGED_PAGE_STATE_BYTES
 			for (uint64_t u : key) {
-				changed += summary.ChangedPages(u);	 // estimated (PageSketch)
+				const uint64_t pages = summary.ChangedPages(u);	 // estimated (PageSketch)
+				changed += pages;
+				changed_bytes += pages * (plan.units.at(u).paged ? PAGED_PAGE_STATE_BYTES : PAGE_STATE_BYTES);
 			}
 			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too
 			// (read once per process).
@@ -1242,12 +1248,12 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			}();
 			// Past an eighth of the operator budget (spec 099 D9, the external hash join's analogue).
 			const uint64_t budget = mssql::OperatorBudget(context);
-			const bool by_page = forced || changed * PAGE_STATE_BYTES > std::max<uint64_t>(16ull << 20, budget / 8);
+			const bool by_page = forced || changed_bytes > std::max<uint64_t>(16ull << 20, budget / 8);
 			std::unique_ptr<RecoverySpill> spill;
 			if (by_page) {
 				// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed,
 				// so a page changed ten million times costs its state alone (review).
-				spill.reset(new RecoverySpill(buffers, budget, changed * PAGE_STATE_BYTES));
+				spill.reset(new RecoverySpill(buffers, budget, changed_bytes));
 				ctx.spill = spill.get();
 				DUCKDB_LOG_DEBUG(context, "mssql_backup: %s.%s recovered by page (%llu changed pages, %llu buckets)",
 								 t.schema_name, t.name, static_cast<unsigned long long>(changed),

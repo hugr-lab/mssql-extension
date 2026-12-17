@@ -11,6 +11,7 @@
 #pragma once
 
 #include "backup/backup_cd_record.hpp"
+#include "backup/backup_cd_writer.hpp"
 #include "backup/backup_lob.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_record_stager.hpp"

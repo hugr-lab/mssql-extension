@@ -9,7 +9,8 @@
 // high nibble). The rest is the page, padded with zeros to 8 KB; its slot count is its own header's.
 // Every slot goes through ReadCdRecord and, for a row, CdRow::Read over the layout (every value
 // normalized: the integers, vardecimal, the floats, datetime, the padded types, SCSU), each value's
-// bytes read; and DecodeCompressedUnicode / DecodeVardecimal straight over the slot's bytes. Every
+// bytes read; and DecodeCompressedUnicode / DecodeVardecimal straight over the slot's bytes; and (spec 090 PR 4c)
+// the record put in ROW form and encoded back against the CI (backup_cd_writer). Every
 // malformed input must end in a FormatError; any sanitizer report, trap, signal, hang or other
 // exception is a real bug.
 
@@ -21,6 +22,7 @@
 
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_cd_record.hpp"
+#include "backup/backup_cd_writer.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_system_tables.hpp"
 
@@ -124,6 +126,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			} catch (const FormatError &) {
 			}
 			g_sink += scratch.size();
+		}
+		// Spec 090 PR 4c: the record put in ROW form (against the page's CI, if read) and encoded back, as recovery
+		// renders a page; every malformed one ends in a FormatError.
+		if (record.kind != CdRecord::Kind::Stub) {
+			try {
+				std::vector<uint8_t> row_bytes, again;
+				std::vector<std::vector<uint8_t>> rebuilt;
+				CdRecordRowForm(record, has_ci ? &ci : nullptr, row_bytes, rebuilt, "fuzz");
+				CdRecord row_form;
+				ReadCdBytes(row_bytes.data(), row_bytes.size(), "fuzz", row_form);
+				if (has_ci) {
+					PageEncoder encoder(ci);
+					g_sink += encoder.Encode(row_form, again, "fuzz");
+				}
+				g_sink += row_bytes.size();
+			} catch (const FormatError &) {
+			}
 		}
 		if (record.kind != CdRecord::Kind::Row && record.kind != CdRecord::Kind::Forwarded) {
 			continue;

@@ -51,21 +51,33 @@ struct RecoveredPage {
 	//! Spec 090 PR 4b: its records are CD records (a ROW-compressed rowset's data page, RecoveryUnit::cd): a ghost is
 	//! told by the CD record type (bits 2-4), a record's length by 086's CD walk.
 	bool cd = false;
+	//! Spec 090 PR 4c (D8 as amended): a PAGE-compressed rowset's data page (RecoveryUnit::paged). Its records are held
+	//! in ROW form; `ci`, when set, is its latest compression-information record (a copy's, a COMPRESSION_INFO's), and
+	//! the page is rendered in PAGE form against it (header flag 0x80). A FORMAT_PAGE clears it.
+	bool paged = false;
+	std::string ci;
+	//! A page with a CI rendered by the recovery's last check (RecoverRecords' end), which nothing changes after: the
+	//! bytes Render hands again, so the heap path that renders the page once more does not encode its records twice
+	//! (D8 as amended for 4c).
+	std::vector<uint8_t> rendered;
 
 	//! The page as `copy` holds it: each slot's record cut at its stored length (StoredRecordLength); a version ghost
-	//! an empty slot, and a slot whose record does not read a FormatError. `cd`: a ROW-compressed rowset's data page.
-	static RecoveredPage FromCopy(const Page &copy, bool cd = false);
+	//! an empty slot, and a slot whose record does not read a FormatError. `cd`: a ROW-compressed rowset's data page;
+	//! `paged`: a PAGE-compressed one's, whose records are put in ROW form against the copy's CI (a stub kept whole).
+	static RecoveredPage FromCopy(const Page &copy, bool cd = false, bool paged = false);
 	//! An empty page of `unit` as FORMAT_PAGE lays it out: `type` 1 data, 3 TEXT_MIX, 4 TEXT_TREE.
 	static RecoveredPage Formatted(const PagePointer &id, uint64_t unit, uint8_t type, const Lsn &lsn);
 	//! The 8 KB page (PAGE_SIZE bytes into `out`): the header with its slot count, free counts and LSN set, the
 	//! records packed after it in slot order, the slot array at the end; its ghosts left out as freed slots when it
-	//! does not fit with them. False when the records do not fit.
-	bool Render(std::vector<uint8_t> &out) const;
+	//! does not fit with them. False when the records do not fit. A page with a CI: the CI at offset 96 and each record
+	//! encoded against it (backup_cd_writer's PageEncoder; a stub and a version ghost written whole), false too when
+	//! one does not encode -- `why`, when given, then says why (empty: the records do not fit).
+	bool Render(std::vector<uint8_t> &out, std::string *why = nullptr) const;
 	//! The bytes it holds (for the reservation).
 	uint64_t MemoryBytes() const;
 
 private:
-	bool RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) const;
+	bool RenderSlots(std::vector<uint8_t> &out, bool without_ghosts, const std::vector<std::string> &records) const;
 };
 
 //! The length of the record at `offset` of the 8 KB page `page` (`slot_count` slots), as stored: 9 for a forwarding
@@ -119,6 +131,9 @@ struct RecoveryUnit {
 	//! Spec 090 PR 4b: its records are CD records -- a ROW-compressed rowset's in-row unit (its LOB and row-overflow
 	//! units are not compressed) -- redone in their stored form, which is the ROW form (E26).
 	bool cd = false;
+	//! Spec 090 PR 4c: a PAGE-compressed rowset's in-row unit (`cd` too): its pages' records held in ROW form, a page
+	//! with a CI rendered in PAGE form against it (RecoveredPage::paged).
+	bool paged = false;
 	//! A CD clustered unit's layout (its partition's: every column a CD index) and its modifies' key elements' (the
 	//! key's columns in key order, CD indexes 0 to n - 1): a key's values are read through 086's CdRow, in the
 	//! uncompressed form RecoveryKeyOf gives for any unit, so CompareRecoveryKeys holds as it is.
@@ -155,15 +170,16 @@ struct DefiningUnit {
 //! What restore mode recovers of a backup's catalog model (spec 090 D2), and what it guards.
 struct RecoveryPlan {
 	//! Every base-rowset unit -- in-row, LOB, row-overflow -- of the user tables and indexed views a rowstore holds
-	//! uncompressed or ROW-compressed (PR 4b), a clustered one's key read from its partition's layout.
+	//! uncompressed, ROW-compressed (PR 4b) or PAGE-compressed (PR 4c), a clustered one's key read from its partition's
+	//! layout.
 	std::map<uint64_t, RecoveryUnit> units;
 	//! The catalog base tables' units whose rows a DDL changes, by auid.
 	std::map<uint64_t, DefiningUnit> defining;
-	//! The units of the other tables, each with why its table is not recovered (D7's guards: PAGE compression -- a
-	//! clustered columnstore's delete bitmap among them --, a clustered columnstore its catalog does not describe, a
-	//! layout the reader cannot decode).
+	//! The units of the other tables, each with why its table is not recovered (D7's guards: a clustered
+	//! columnstore's delete bitmap -- PAGE-compressed, its redo the 097 session's --, a clustered columnstore its
+	//! catalog does not describe, a layout the reader cannot decode).
 	std::map<uint64_t, std::string> guarded;
-	//! Spec 090 PR 4: those guarded for their records alone (PAGE: redo of its records is not built; PR 4c),
+	//! Spec 090 PR 4: those guarded for their records alone (a clustered columnstore's delete bitmap),
 	//! their table described as any other: exact as copied when the tail holds none of their records
 	//! (KeepsFromRecovery). A unit guarded because its table cannot be described is never: the final catalog would not
 	//! read it either.

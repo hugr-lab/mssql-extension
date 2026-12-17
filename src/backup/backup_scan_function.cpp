@@ -1338,6 +1338,12 @@ static uint64_t SweepAfter(ClientContext &context, const ScanBindData &data, con
 
 unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &data = input.bind_data->Cast<ScanBindData>();
+	if (CdRoundTripChecked()) {	 // test-only: what make test-backup-cd-roundtrip checks before its run
+		DUCKDB_LOG_DEBUG(context,
+						 "mssql_backup: %s.%s: every CD record read is written back and compared with its "
+						 "stored bytes (MSSQL_TEST_BACKUP_CD_ROUNDTRIP)",
+						 data.schema.c_str(), data.table.c_str());
+	}
 	// One read at a time under max_threads := 1, as the bind's open (the review of #725): D11's tail and pages (the
 	// review of #736's rebase). Restore mode's tail and its whole model -- its warm-ups, an automatic sweep among
 	// them (spec 097 task 6) -- are read at bind, under the bind's.
@@ -2256,6 +2262,9 @@ bool ReadScanRow(const ScanBindData &data, ScanLocalState &local, const RowsetLa
 		CdRecord &cd = local.cd_record;
 		ReadCdRecord(local.page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * local.page.header.slot_count,
 					 local.offsets[slot], data.table.c_str(), cd);
+		if (CdRoundTripChecked()) {	 // test-only (spec 090 PR 4c): the writer and the PAGE encoder against the server's
+			CheckCdRoundTrip(cd, layout.compression == 2 ? &local.page_ci : nullptr, data.table.c_str());
+		}
 		if (cd.kind == CdRecord::Kind::Ghost || cd.kind == CdRecord::Kind::Stub) {
 			return false;  // ghosts, stubs (the row is read where it lives)
 		}

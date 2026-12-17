@@ -315,6 +315,7 @@ BACKUP_SRCS=(
 # clustered columnstore's catalog (spec 088), which the model describes a CCI's rowgroups by.
 BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_cd_record.cpp"
+	"${BACKUP}/backup_cd_writer.cpp"
 	"${BACKUP}/backup_page.cpp"
 	"${BACKUP}/backup_boot.cpp"
 	"${BACKUP}/backup_collation.cpp"

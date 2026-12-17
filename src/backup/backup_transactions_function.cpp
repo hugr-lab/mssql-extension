@@ -73,6 +73,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0x11, "LOP_CLEAR_GAM_BITS"},  // met on 2017 (fn_dump_dblog of log.trn)
 	{0x12, "LOP_COUNT_DELTA"},
 	{0x13, "LOP_ROOT_CHANGE"},
+	{0x14, "LOP_COMPRESSION_INFO"},	 // met on 2017-2025 (page_window: a PAGE page's CI, spec 090 PR 4c)
 	{0x16, "LOP_INSYSXACT"},
 	{0x80, "LOP_BEGIN_XACT"},
 	{0x81, "LOP_COMMIT_XACT"},

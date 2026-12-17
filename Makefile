@@ -720,6 +720,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_cs_rows.cpp \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
+    test/cpp/backup/test_backup_cd_writer.cpp \
     test/cpp/backup/test_backup_container.cpp \
     test/cpp/backup/test_backup_extent_reads.cpp \
     test/cpp/backup/test_backup_crypto.cpp \
@@ -1638,6 +1639,19 @@ test-backup-by-page:
 		{ echo "MSSQL_TEST_BACKUP_BY_PAGE=1 did not recover a table by page" >&2; exit 1; }
 	MSSQL_TEST_BACKUP_BY_PAGE=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
 		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests with every table recovered by page"
+
+# Spec 090 PR 4c: the backup SQL tests with every CD record the scan reads written back -- put in ROW form against its
+# page's compression information, encoded back by the PAGE encoder recovery renders pages with -- and compared with the
+# server's bytes (MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1). The committed fixtures' ROW and PAGE tables; the oracle lane does the
+# same on every version's. Checked to take effect first, as the lanes above (the scan logs the switch at its init).
+test-backup-cd-roundtrip:
+	@test "$$(MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 build/release/duckdb -unsigned -csv -noheader -c "SET logging_storage = 'memory'; \
+		CALL enable_logging(level := 'debug'); \
+		SELECT count(*) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_page'); \
+		SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%MSSQL_TEST_BACKUP_CD_ROUNDTRIP%';" | tail -1)" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 did not reach the scan" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests with every CD record written back"
 
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).

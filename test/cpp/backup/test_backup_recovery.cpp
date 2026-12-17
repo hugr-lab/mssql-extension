@@ -17,6 +17,7 @@
 
 #include "backup/backup_boot.hpp"
 #include "backup/backup_catalog_model.hpp"
+#include "backup/backup_cd_record.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_page_spill.hpp"
 #include "backup/backup_record.hpp"
@@ -2609,6 +2610,196 @@ static void RowCompressionChecks() {
 	}
 }
 
+//! Spec 090 PR 4c: a COMPRESSION_INFO's record (E26: a 52-byte fixed part, its kind u32 @48; kinds 1 and 3 then u16 1,
+//! u16 the CI's length, the CI; kind 0 four zero bytes), on page 100 of the unit.
+static BuiltRecord CompressionInfoRecord(uint32_t kind, const std::string &ci, uint8_t context = 0x02) {
+	BuiltRecord b;
+	b.bytes.assign(52, 0);
+	for (int i = 0; i < 4; i++) {
+		b.bytes[48 + i] = static_cast<uint8_t>(kind >> (8 * i));
+	}
+	if (kind == 0) {
+		b.bytes.insert(b.bytes.end(), 4, 0);
+	} else {
+		Bytes head(4, 0);
+		Put16(head, 0, 1);
+		Put16(head, 2, static_cast<uint16_t>(ci.size()));
+		b.bytes.insert(b.bytes.end(), head.begin(), head.end());
+		b.bytes.insert(b.bytes.end(), ci.begin(), ci.end());
+	}
+	while (b.bytes.size() % 4) {
+		b.bytes.push_back(0);
+	}
+	LogRecord &r = b.record;
+	r.op = log_op::COMPRESSION_INFO;
+	r.context = context;
+	r.has_page = true;
+	r.has_slot = true;
+	r.file = 1;
+	r.page = 100;
+	r.slot = 0xFFFF;
+	r.has_allocation_unit = true;
+	r.allocation_unit = 0x0100000000640000ull;
+	r.fixed_length = 52;
+	return b;
+}
+
+//! Spec 090 PR 4c: a PAGE unit's pages under recovery -- the CI a COMPRESSION_INFO gives, a split's moves in PAGE form
+//! decoded against it, the render in PAGE form and back, a FORMAT_PAGE clearing it -- and the matrix's refusals.
+static void PageCompressionChecks() {
+	std::cout << "PAGE compression: the CI in a page's state, a split's 0x10 moves, the render, the refusals"
+			  << std::endl;
+	constexpr uint8_t CLUSTERED = 0x02, HEAP = 0x01;
+	RecoveryUnit u = PlannedUnit(CdIntColumns(), 2);
+	Check(u.cd && u.paged && u.kind == RecoveryUnit::Kind::Clustered, "a PAGE rowset's in-row unit: cd and paged");
+	// A CI of an anchor alone: k none, v 1000 -- so a v of 1000 is EMPTY in PAGE form.
+	const std::string anchor = Cd(0x01, {"-", CdInt(1000)}, false);
+	std::string ci = std::string("\x02\x00\x00", 3);
+	ci.push_back(static_cast<char>((5 + anchor.size()) & 0xff));
+	ci.push_back(static_cast<char>((5 + anchor.size()) >> 8));
+	ci += anchor;
+	auto paged_page = [](const std::vector<std::string> &rows) {
+		RecoveredPage p = DataPage(rows);
+		p.cd = p.paged = true;
+		return p;
+	};
+
+	RecoveredPage p = paged_page({CdRowOf(1, 1000), CdRowOf(2, 1001)});
+	Check(Redo(p, CompressionInfoRecord(1, ci), u).empty() && p.ci == ci && (p.header[2] & 0x80),
+		  "Compress_Page: the page's CI, its header's 0x80 set");
+	const std::string before = p.ci;
+	Check(Redo(p, CompressionInfoRecord(0, std::string()), u).empty() && p.ci == before,
+		  "Reset_PageModCnt: nothing a reader reads changed");
+	std::vector<uint8_t> rendered;
+	const bool fits = p.Render(rendered);
+	Check(fits && (rendered[2] & 0x80) && std::memcmp(rendered.data() + 96, ci.data(), ci.size()) == 0,
+		  "rendered: its CI at offset 96, the flag set");
+	if (fits) {
+		Page copy;
+		copy.bytes = rendered;
+		copy.header = ReadPageHeader(copy.bytes.data());
+		const uint16_t slot0 = static_cast<uint16_t>(rendered[PAGE_SIZE - 2] | (rendered[PAGE_SIZE - 1] << 8));
+		CdRecord stored;
+		ReadCdRecord(rendered.data(), PAGE_SIZE, PAGE_SIZE - 4, slot0, "t", stored);
+		const RecoveredPage back = RecoveredPage::FromCopy(copy, true, true);
+		Check(stored.values[1].code == CD_EMPTY && back.ci == ci && back.slots == p.slots,
+			  "its records in PAGE form (v 1000 EMPTY under the anchor), read back into the same ROW form");
+	}
+	// A split's move in PAGE form (byte 61 0x10): k 3, v 1000 as the anchor's EMPTY, decoded into its ROW form.
+	BuiltRecord moved = Row(log_op::INSERT_ROWS, CLUSTERED, 2, {AsBytes(Cd(0x01, {CdInt(3), ""})), Bytes(), Four(0)});
+	moved.bytes[61] = 0x10;
+	Check(Redo(p, moved, u).empty() && p.slots.size() == 3 && p.slots[2] == CdRowOf(3, 1000),
+		  "a split's move of byte 61 0x10: decoded against the page's CI into the ROW form");
+	// MODIFY_COLUMNS of 0x20: ranges on the ROW form (v of k 1: its two bytes at 4).
+	BuiltRecord columns = Row(log_op::MODIFY_COLUMNS, CLUSTERED, 0,
+							  {AsBytes(Hex("04000000")), AsBytes(Hex("0200")), AsBytes(Cd(0x19, {CdInt(1)}, false)),
+							   Bytes(), Bytes(), AsBytes(Hex("83e9"))});
+	columns.bytes[61] = 0x20;
+	Check(Redo(p, columns, u).empty() && p.slots[0] == CdRowOf(1, 1001), "a MODIFY_COLUMNS of 0x20 on the ROW form");
+
+	// The refusals: 0x10 on a page with no CI, a MODIFY_ROW of a clustered PAGE rowset, a COMPRESSION_INFO of another
+	// kind or on a heap's page.
+	RecoveredPage bare = paged_page({CdRowOf(1, 1000)});
+	const std::string no_ci = Redo(bare, moved, u);
+	BuiltRecord modify = Row(log_op::MODIFY_ROW, CLUSTERED, 0, {AsBytes(Hex("83e8")), AsBytes(Hex("83e9"))}, 4, 2);
+	const std::string row_modify = Redo(bare, modify, u);
+	const std::string kind2 = Redo(bare, CompressionInfoRecord(2, ci), u);
+	RecoveryUnit heap = u;
+	heap.kind = RecoveryUnit::Kind::Heap;
+	const std::string on_heap = Redo(bare, CompressionInfoRecord(1, ci, HEAP), heap);
+	Check(no_ci.find("no CI") != std::string::npos && row_modify.find("byte 61") != std::string::npos &&
+			  kind2.find("kind 2") != std::string::npos &&
+			  on_heap.find("not a PAGE-compressed clustered") != std::string::npos &&
+			  bare.slots[0] == CdRowOf(1, 1000) && bare.ci.empty(),
+		  "refused, the page unchanged: " + no_ci + "; " + row_modify + "; " + kind2 + "; " + on_heap);
+	// A PAGE heap's MODIFY_ROW of 0x20, on a page with no CI (page_window: the review of #771's first point).
+	RecoveredPage heap_page = paged_page({CdRowOf(1, 1000)});
+	BuiltRecord heap_modify = Row(log_op::MODIFY_ROW, HEAP, 0, {AsBytes(Hex("83e8")), AsBytes(Hex("83e9"))}, 4, 2);
+	heap_modify.bytes[61] = 0x20;
+	Check(Redo(heap_page, heap_modify, heap).empty() && heap_page.slots[0] == CdRowOf(1, 1001),
+		  "a PAGE heap's MODIFY_ROW of 0x20 on a page with no CI: ranges on the ROW form");
+
+	// A FORMAT_PAGE with no image: the page laid out empty, its CI gone and its flag clear (the review of #771's third
+	// point).
+	BuiltRecord format = Row(log_op::FORMAT_PAGE, CLUSTERED, 0, {});
+	Check(Redo(p, format, u).empty() && p.ci.empty() && !(p.header[2] & 0x80) && p.slots.empty() && p.paged,
+		  "a FORMAT_PAGE: the page empty, no CI, its 0x80 clear");
+	p.slots = {CdRowOf(5, 1000)};
+	Check(p.Render(rendered) && !(rendered[2] & 0x80), "rendered with no CI: its records in ROW form, no flag");
+
+	// A page with a CI holding a ghost (CD type 3, encoded with its type kept) and a forwarding stub (written whole):
+	// rendered and read back into the same state.
+	RecoveredPage mixed = paged_page(
+		{Cd(0x0d, {CdInt(1), CdInt(1000)}), std::string("\x09\x65\x00\x00\x00\x01\x00\x00\x00", 9), CdRowOf(2, 1000)});
+	mixed.ci = ci;
+	mixed.header[2] |= 0x80;
+	const bool mixed_fits = mixed.Render(rendered);
+	Check(mixed_fits, "a page with a CI, a ghost and a stub: rendered");
+	if (mixed_fits) {
+		Page copy;
+		copy.bytes = rendered;
+		copy.header = ReadPageHeader(copy.bytes.data());
+		const RecoveredPage back = RecoveredPage::FromCopy(copy, true, true);
+		Check(back.slots == mixed.slots && back.ci == ci, "read back: the ghost in ROW form, the stub whole");
+		// The same page logged whole (a FORMAT_PAGE's image): its CI and its records in ROW form taken from the image.
+		RecoveredPage imaged = paged_page({});
+		BuiltRecord image =
+			Row(log_op::FORMAT_PAGE, CLUSTERED, 0, {AsBytes(std::string(rendered.begin(), rendered.end()))});
+		Check(Redo(imaged, image, u).empty() && imaged.ci == ci && imaged.slots == mixed.slots,
+			  "a FORMAT_PAGE's image of a PAGE page: its CI and its records in ROW form");
+	}
+	// A record that does not encode against the CI: not rendered, and why said.
+	RecoveredPage broken = paged_page({std::string("\x01\x02\xd2", 3)});
+	broken.ci = ci;
+	std::string why;
+	Check(!broken.Render(rendered, &why) && !why.empty(),
+		  "a record that does not encode: not rendered, why said: " + why);
+
+	// The review of step 2's first finding: a row an open transaction deleted, then moved by a split into a new page in
+	// PAGE form (a Copy_CompressionInfo, then the move, byte 61 0x10) whose key column is prefix-coded against the
+	// anchor: its key noted in its ROW form, so undo finds its ghost where the split put it.
+	{
+		const uint64_t from_key = RecoveredState::PageKey(1, 100);
+		RecoveryPlan plan;
+		plan.units[UNIT] = u;
+		// k anchored at 1000 (two bytes 83e8): k 1003 (83eb) in PAGE form is a prefix of 1 and the suffix eb.
+		const std::string k_anchor = Cd(0x01, {CdInt(1000), "-"}, false);
+		std::string k_ci = std::string("\x02\x00\x00", 3);
+		k_ci.push_back(static_cast<char>((5 + k_anchor.size()) & 0xff));
+		k_ci.push_back(static_cast<char>((5 + k_anchor.size()) >> 8));
+		k_ci += k_anchor;
+		RecoveredPage source = paged_page({CdRowOf(1000, 5), CdRowOf(1003, 7)});
+		std::map<uint64_t, Page> copies = {{from_key, CopyOf(source, 9)}};
+		const std::string split_begin = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
+		BuiltTail tail;
+		tail.Mark(10, log_op::BEGIN_XACT, 50);
+		tail.Add(11, Row(log_op::DELETE_ROWS, 0x13, 1, {AsBytes(CdRowOf(1003, 7))}), 50);  // ghosted, left open
+		tail.Add(12, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_begin)}), 51);
+		BuiltRecord laid = Row(log_op::FORMAT_PAGE, CLUSTERED, 0, {});
+		laid.record.page = 101;
+		tail.Add(13, std::move(laid), 51);
+		BuiltRecord copied = CompressionInfoRecord(3, k_ci);
+		copied.record.page = 101;
+		tail.Add(14, std::move(copied), 0);
+		BuiltRecord move =
+			Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(Cd(0x0d, {"01eb", CdInt(7)})), Bytes(), Four(0)});
+		move.bytes[61] = 0x10;
+		move.record.page = 101;
+		tail.Add(15, std::move(move), 51);
+		tail.Add(16, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 51);
+		tail.Mark(17, log_op::COMMIT_XACT, 51);
+		const RecoveredState state = RecoverBuilt(tail, copies, plan);
+		const auto moved_to = state.pages.find(RecoveredState::PageKey(1, 101));
+		const bool found = moved_to != state.pages.end() && moved_to->second.slots.size() == 1 &&
+						   moved_to->second.slots[0] == CdRowOf(1003, 7) && moved_to->second.ci == k_ci;
+		Check(
+			state.unrecoverable.empty() && found,
+			"an open delete's ghost moved by a split in PAGE form (its key prefix-coded): found there and undone, the "
+			"page's CI the copied one" +
+				(state.unrecoverable.empty() ? std::string() : ": " + state.unrecoverable.begin()->second));
+	}
+}
+
 int main() {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<MssqlExtension>();
@@ -2652,6 +2843,7 @@ int main() {
 	MapBoundChecks();
 	KeyChecks();
 	RowCompressionChecks();
+	PageCompressionChecks();
 	FixtureChecks(context);
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) : std::string("all checks passed")) << std::endl;

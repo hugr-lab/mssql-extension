@@ -1761,7 +1761,7 @@ flowchart BT
   `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do.
   ```mermaid
   flowchart LR
-    plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: ROW, PAGE (a columnstore's delete bitmap), layout<br/>defining: the catalog rows a DDL changes"] --> run
+    plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: a columnstore's delete bitmap (PAGE), layout<br/>defining: the catalog rows a DDL changes"] --> run
     cursor["MapRecordCursor<br/>a table's units' records, through the log map"] --> run["Recovery::Run"]
     run --> redo["redo: a row record newer than its page's state<br/>(the copy, else FORMAT_PAGE: empty or its image);<br/>PFS: every record's after image"]
     run --> guard["NoteDefining: a catalog row changed →<br/>its table unrecoverable (DDL in the tail)"]
@@ -1786,11 +1786,15 @@ flowchart BT
   none of its rows changed there (an index's interior page a split laid out, D2 redoing no such record). A table any
   of whose base units is unrecoverable is read from the copies under the policy of `fuzzy :=` (D7); one recovery does
   not cover (a guarded unit the tail changed, an internal table) is read from them with D11's status -- a unit guarded
-  for its records alone (PAGE) that the tail holds no record of is exact as copied and keeps no table from being
+  for its records alone (a columnstore's delete bitmap) that the tail holds no record of is exact as copied and keeps no table from being
   recovered (PR 4, `KeepsFromRecovery`; none waived once pass 1 left a defining unit as copied). A ROW-compressed
   rowset is recovered (PR 4b, E26): its in-row records are CD records, redone in their stored form -- the ROW form --,
   their lengths by 086's CD walk and their ghosts by the CD type; undo finds a row by its key's values put in the
-  uncompressed form by `CdRow`, a modify's key element a CD record of the key.
+  uncompressed form by `CdRow`, a modify's key element a CD record of the key. A PAGE-compressed rowset too (PR 4c,
+  D8 as amended): a page's state holds its records in ROW form and its latest compression information (`ci`: the
+  copy's, else a `COMPRESSION_INFO`'s), a split's PAGE-form moves (byte 61 0x10) decoded against it -- and their keys
+  noted in ROW form for undo --, and the page is rendered in PAGE form against that CI (`backup_cd_writer`'s
+  `PageEncoder`, a stub written whole), the bytes the server's page holds for the same records.
   A clustered columnstore (PR 4) is recovered by its rowsets' roles: its columnstore rowset's LOB units physically (the
   tuple mover's and a bulk load's segments, LOB records or page images), each delta store as a clustered rowstore
   undone by its hidden int key; its metadata read over restore mode's catalog, its blobs through the recovered store;

@@ -35,6 +35,9 @@ constexpr uint8_t MODIFY_COLUMNS = 0x06;
 constexpr uint8_t SET_BITS = 0x07;
 constexpr uint8_t DELETE_SPLIT = 0x0b;
 constexpr uint8_t EXPUNGE_ROWS = 0x0d;
+//! A PAGE rowset's page given a compression-information record (E26: LOP_COMPRESSION_INFO, context LCX_CLUSTERED, of no
+//! transaction, slot -1, a 52-byte fixed part, its kind u32 @48).
+constexpr uint8_t COMPRESSION_INFO = 0x14;
 constexpr uint8_t BEGIN_XACT = 0x80;
 constexpr uint8_t COMMIT_XACT = 0x81;
 constexpr uint8_t ABORT_XACT = 0x82;
