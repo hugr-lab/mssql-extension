@@ -1,4 +1,5 @@
 #include "catalog/mssql_catalog.hpp"
+#include "query/mssql_query_hints.hpp"
 
 #include "catalog/mssql_catalog_debug.hpp"
 #include "catalog/mssql_table_entry.hpp"
@@ -105,7 +106,7 @@ MSSQLCatalog::PushdownTable MSSQLCatalog::ResolvePushdownTable(const BaseTableRe
 		}
 		auto entry = GetEntry(*context, CatalogType::TABLE_ENTRY, Identifier(schema), Identifier(name),
 							  OnEntryNotFound::RETURN_NULL);
-		if (!entry && startup_.remote_pushdown && schema == DEFAULT_SCHEMA) {
+		if (!entry && schema == DEFAULT_SCHEMA) {
 			entry = GetEntry(*context, CatalogType::TABLE_ENTRY, Identifier(default_schema_), Identifier(name),
 							 OnEntryNotFound::RETURN_NULL);
 		}
@@ -137,10 +138,32 @@ bool MSSQLCatalog::Supports(RemoteCapability capability) const {
 	switch (capability) {
 	case RemoteCapability::IS_REMOTE:
 	case RemoteCapability::EXECUTE_QUERY_NODE:
-		return startup_.remote_pushdown;
+		return true;
 	default:
 		return false;
 	}
+}
+
+bool MSSQLCatalog::RemotePushdownOn(ClientContext &context) const {
+	Value session;
+	if (MSSQLSessionSetting(context, "mssql_remote_pushdown", session)) {
+		return BooleanValue::Get(session);
+	}
+	if (startup_.remote_pushdown >= 0) {
+		return startup_.remote_pushdown == 1;
+	}
+	return BooleanValue::Get(MSSQLGlobalSetting(context, "mssql_remote_pushdown"));
+}
+
+int64_t MSSQLCatalog::Maxdop(ClientContext &context) const {
+	Value session;
+	if (MSSQLSessionSetting(context, "mssql_maxdop", session)) {
+		return BigIntValue::Get(session);
+	}
+	if (startup_.maxdop >= 0) {
+		return startup_.maxdop;
+	}
+	return BigIntValue::Get(MSSQLGlobalSetting(context, "mssql_maxdop"));
 }
 
 // Spec 079 D1: the expression overload is asked only about constructs that
@@ -251,6 +274,14 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 			types[i].push_back(column.Type());
 		}
 	}
+	// D6, revised 2026-12-17: whether this session's statements go at all -- its own SET, else the ATTACH option,
+	// else SET GLOBAL -- decided in the dry run only: the kept run cannot hand a DML back.
+	if (!context && !RemotePushdownOn(*resolved[0].context)) {
+		why =
+			"remote pushdown is off (this session's mssql_remote_pushdown, else the remote_pushdown ATTACH option, "
+			"else SET GLOBAL)";
+		return false;
+	}
 	// The session's settings are the context's: RemoteExecute's own, or, for
 	// the context-free hooks, the one that resolved the tables.
 	auto options = mssql::SQLWriterOptions::FromContext(*resolved[0].context);
@@ -310,10 +341,17 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		return false;
 	});
 	writer.SetWrittenUnqualified(WrittenUnqualified);
+	bool written;
 	if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
-		return writer.WriteInsert(node, insert_target, out, why);
+		written = writer.WriteInsert(node, insert_target, out, why);
+	} else {
+		written = dml ? writer.WriteDml(node, out, why) : writer.Write(node, out, why);
 	}
-	return dml ? writer.WriteDml(node, out, why) : writer.Write(node, out, why);
+	if (written && context) {
+		// mssql_maxdop on the statement as sent (the kept run), each pushed part its own statement.
+		out.statement = mssql::WithMaxdop(out.statement, Maxdop(*context));
+	}
+	return written;
 }
 
 // The dry run (D1): renderability only. Whether the node gains anything over

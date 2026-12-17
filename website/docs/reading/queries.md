@@ -189,8 +189,9 @@ for the server to do — a join, an aggregate, `DISTINCT`, `ORDER BY` or `LIMIT`
 — is sent to the server **as one T-SQL statement**: the server joins,
 aggregates, sorts and filters, and only the result crosses the wire. A plain
 filter-and-columns SELECT stays on the table scan, which already sends its
-`WHERE`. On by default (`mssql_remote_pushdown`), read when the database is
-ATTACHed. `EXPLAIN` shows the T-SQL that is sent:
+`WHERE`. On by default (`mssql_remote_pushdown`), decided for every statement:
+this session's `SET`, else the database's ATTACH option `remote_pushdown`, else
+`SET GLOBAL`. `EXPLAIN` shows the T-SQL that is sent:
 
 ```sql
 EXPLAIN SELECT c.region, count(*) AS orders, sum(o.total) AS revenue
@@ -278,7 +279,7 @@ Which path a statement takes can depend on table sizes
 (`mssql_pushdown_join_rows_threshold`, `mssql_pushdown_min_rows`), and so can
 these answers. To keep DuckDB's byte equality, attach with pushdown off —
 `ATTACH '…' AS db (TYPE mssql, remote_pushdown false)`, or
-`SET mssql_remote_pushdown = false;` before `ATTACH` for every database — or
+`SET mssql_remote_pushdown = false;` for the session's statements — or
 attach the same database a second time with it off for the statements that
 need it.
 

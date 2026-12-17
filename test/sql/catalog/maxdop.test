@@ -1,0 +1,241 @@
+# name: test/sql/catalog/maxdop.test
+# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET
+# group: [catalog]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS md (TYPE mssql);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS md3 (TYPE mssql, maxdop 3);
+
+statement ok
+SELECT mssql_exec('md', 'DROP TABLE IF EXISTS dbo.md_t; DROP TABLE IF EXISTS dbo.md_t2; CREATE TABLE dbo.md_t (id int NOT NULL PRIMARY KEY, g int NOT NULL); INSERT INTO dbo.md_t SELECT TOP (100) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 0 FROM sys.all_objects; UPDATE dbo.md_t SET g = id % 7; CREATE TABLE dbo.md_t2 (id int NOT NULL PRIMARY KEY, g int NOT NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('md');
+
+statement ok
+SELECT mssql_invalidate_cache('md3');
+
+statement ok
+CREATE OR REPLACE MACRO md_free() AS (SELECT mssql_exec('md', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%md[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO md_sent(pattern) AS (SELECT count(*) FROM mssql_scan('md', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%md[_]t%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+# --- the default: 0, no hint anywhere.
+query I
+SELECT current_setting('mssql_maxdop');
+----
+0
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM md.dbo.md_t WHERE id > 90;
+----
+10
+
+query II
+SELECT md_sent('%md_t%'), md_sent('%OPTION (MAXDOP%');
+----
+1	0
+
+# --- the session's SET: every statement the extension writes carries it.
+statement ok
+SET mssql_maxdop = 2;
+
+statement ok
+SELECT md_free();
+
+# A catalog scan: this session's statements kept off the rewriter (mssql_remote_pushdown, the session's rung).
+statement ok
+SET mssql_remote_pushdown = false;
+
+query I
+SELECT count(*) FROM md.dbo.md_t WHERE id > 90;
+----
+10
+
+query II
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP 2)'), md_sent('%COUNT_BIG%');
+----
+1	0
+
+statement ok
+RESET mssql_remote_pushdown;
+
+statement ok
+SELECT md_free();
+
+# A SELECT pushed whole.
+query II
+SELECT g, count(*) FROM md.dbo.md_t GROUP BY g ORDER BY g LIMIT 2;
+----
+0	14
+1	15
+
+# An UPDATE and an INSERT ... SELECT pushed whole.
+statement ok
+UPDATE md.dbo.md_t SET g = g WHERE id < 3;
+
+statement ok
+INSERT INTO md.dbo.md_t2 SELECT id, g FROM md.dbo.md_t WHERE id > 95;
+
+query III
+SELECT md_sent('%COUNT_BIG%OPTION (MAXDOP 2)'), md_sent('%UPDATE [r1]%md_t%OPTION (MAXDOP 2)'), md_sent('%INSERT INTO [dbo].[md_t2]%OPTION (MAXDOP 2)');
+----
+1	1	1
+
+# A staged UPDATE (the VALUES path's threshold passed, nothing pushed whole).
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+SET mssql_dml_stage_threshold = 1;
+
+statement ok
+SELECT md_free();
+
+statement ok
+UPDATE md.dbo.md_t SET g = g + 0 WHERE id <= 20;
+
+query I
+SELECT md_sent('%UPDATE t SET%#stage%OPTION (MAXDOP 2)');
+----
+1
+
+statement ok
+RESET mssql_dml_stage_threshold;
+
+statement ok
+RESET mssql_dml_pushdown;
+
+# A staged MERGE (its source in DuckDB): the hint before the statement's `;`, and the server takes it.
+query II
+EXPLAIN MERGE INTO md.dbo.md_t AS t USING (SELECT * FROM (VALUES (1, 1), (2, 2)) v(id, g)) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g;
+----
+physical_plan	<REGEX>:.*OPTION \(MAXDOP 2\);.*
+
+statement ok
+MERGE INTO md.dbo.md_t AS t USING (SELECT * FROM (VALUES (1, 1), (2, 2)) v(id, g)) AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET g = s.g;
+
+query II
+SELECT id, g FROM md.dbo.md_t WHERE id IN (1, 2) ORDER BY id;
+----
+1	1
+2	2
+
+# A user's own SQL is sent as written.
+statement ok
+SELECT md_free();
+
+query I
+SELECT * FROM mssql_scan('md', 'SELECT id FROM dbo.md_t WHERE id = 7');
+----
+7
+
+query II
+SELECT md_sent('%md_t WHERE id = 7%'), md_sent('%md_t WHERE id = 7%OPTION%');
+----
+1	0
+
+# --- the order: the session's SET, else the catalog's ATTACH option, else SET GLOBAL.
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM md3.dbo.md_t WHERE id > 91;
+----
+9
+
+query I
+SELECT md_sent('%md_t] WHERE%OPTION (MAXDOP 2)');
+----
+1
+
+# A NULL is no SET (issue #778): the ATTACH option, then SET GLOBAL, decide.
+statement ok
+SET mssql_maxdop = NULL;
+
+statement ok
+SET GLOBAL mssql_maxdop = 4;
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM md3.dbo.md_t WHERE id > 92;
+----
+8
+
+query I
+SELECT count(*) FROM md.dbo.md_t WHERE id > 93;
+----
+7
+
+query II
+SELECT md_sent('%md_t] WHERE%OPTION (MAXDOP 3)'), md_sent('%md_t] WHERE%OPTION (MAXDOP 4)');
+----
+1	1
+
+# SET SESSION is the session's rung too, and 0 there sends no hint over the option and SET GLOBAL.
+statement ok
+SET SESSION mssql_maxdop = 0;
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM md3.dbo.md_t WHERE id > 94;
+----
+6
+
+query I
+SELECT md_sent('%OPTION (MAXDOP%');
+----
+0
+
+statement ok
+RESET mssql_maxdop;
+
+statement ok
+RESET GLOBAL mssql_maxdop;
+
+# --- out of range: refused by name, the SET and the ATTACH option alike.
+statement error
+SET mssql_maxdop = -1;
+----
+mssql_maxdop must be 0 (no hint) to 32767
+
+statement error
+SET GLOBAL mssql_maxdop = 40000;
+----
+mssql_maxdop must be 0 (no hint) to 32767
+
+statement error
+ATTACH '{MSSQL_TESTDB_DSN}' AS md_bad (TYPE mssql, maxdop -2);
+----
+maxdop must be 0 (no hint) to 32767
+
+statement error
+ATTACH '{MSSQL_TESTDB_DSN}' AS md_bad (TYPE mssql, maxdop 'many');
+----
+ATTACH option 'maxdop' expects an integer
+
+# A string through DuckLake's METADATA_PARAMETERS.
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS md_str (TYPE mssql, maxdop '1');
+
+statement ok
+DETACH md_str;
+
+statement ok
+SELECT mssql_exec('md', 'DROP TABLE IF EXISTS dbo.md_t; DROP TABLE IF EXISTS dbo.md_t2');

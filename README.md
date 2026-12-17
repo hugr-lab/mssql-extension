@@ -85,8 +85,8 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 > the same holds for **`GROUP BY`, `DISTINCT`, `count(DISTINCT …)`, join keys,
 > `PARTITION BY` and a nested `UNION`'s deduplication**, which used to run in DuckDB:
 > on `SQL_Latin1_General_CP1_CI_AS`, SQL Server's installation default, `'a'`
-> and `'A'` are one group. `SET mssql_remote_pushdown = false;` before
-> `ATTACH`, or the ATTACH option `remote_pushdown false`, keeps DuckDB's
+> and `'A'` are one group. `SET mssql_remote_pushdown = false;` (for the
+> session), or the ATTACH option `remote_pushdown false`, keeps DuckDB's
 > equality for those. The predicate rule applies to
 > `UPDATE` and `DELETE` too, where it changes which rows are *modified*. It
 > also means a predicate that pushes and the same predicate evaluated locally can disagree

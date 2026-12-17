@@ -718,12 +718,13 @@ optional_ptr<SchemaCatalogEntry> MSSQLCatalog::LookupSchema(CatalogTransaction t
 	// Spec 079 § 0.1: DuckDB's remote-pushdown rewriter looks a table of a
 	// two-part name (`db.t`) or of `USE db` up in the hard-coded schema `main`,
 	// not in Catalog::GetDefaultSchema(). SQL Server has no `main`, so without
-	// this the most common spelling would never be pushed. With
-	// mssql_remote_pushdown on, `main` answers as this catalog's default schema
+	// this the most common spelling would never be pushed. Every catalog is the
+	// rewriter's since D6's revision (a session can turn pushdown on over the
+	// ATTACH option), so `main` answers as this catalog's default schema
 	// -- the ATTACH `default_schema` option (#322), `dbo` when it is unset, the
 	// same one GetDefaultSchema() reports -- unless the server does have a
 	// schema called `main`, which then wins.
-	const bool main_alias = startup_.remote_pushdown && name == DEFAULT_SCHEMA;
+	const bool main_alias = name == DEFAULT_SCHEMA;
 	auto resolve = [&](MSSQLMetadataCache &schemas) -> string {
 		return main_alias && !schemas.HasSchema(name) ? default_schema_ : name;
 	};

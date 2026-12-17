@@ -10,10 +10,7 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 statement ok
-SET mssql_remote_pushdown = false;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS blr (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS blr (TYPE mssql, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('blr', $$
@@ -81,7 +78,7 @@ DETACH blr;
 
 # --- Whole catalog, filtered: OBJECTPROPERTYEX per object, only what matches --
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS blf (TYPE mssql, schema_filter '^blr_s$', table_filter '^Count');
+ATTACH '{MSSQL_TESTDB_DSN}' AS blf (TYPE mssql, schema_filter '^blr_s$', table_filter '^Count', remote_pushdown false);
 
 statement ok
 SELECT mssql_preload_catalog('blf');
@@ -110,7 +107,7 @@ statement ok
 DETACH blf;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS blr (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS blr (TYPE mssql, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('blr', 'DROP VIEW blr_s.CountedView; DROP TABLE blr_s.Counted; DROP TABLE blr_s.Wide; DROP SCHEMA blr_s;');

@@ -616,6 +616,20 @@ would, and vetoes where it cannot know.
 
 ### D6 — setting and switches
 
+**Revised again 2026-12-17 (owner).** Read **per statement**, in the dry run (`MSSQLCatalog::RemotePushdownOn`
+in `WriteResolved`; the kept run cannot hand a DML back): this session's own `SET mssql_remote_pushdown`
+(a plain `SET` is the session's: `SetScope::SESSION`; a NULL is no SET), else the catalog's `remote_pushdown`
+ATTACH option, else `SET GLOBAL` -- "сессия - аттач - глобально", strictly: asked about DuckLake's metadata
+catalog (attached `remote_pushdown false`), the owner chose that a session's `SET … = true` turns it on there
+too. So every catalog answers `IS_REMOTE` and `EXECUTE_QUERY_NODE` (a constant, as the draft below wanted:
+`remote_catalog_count` stays consistent), and § 0.1's side effects -- the rewriter on every statement, the
+ambiguity check skipped, `main` as the default schema -- hold for every catalog. Why a session switch: whether a
+statement gains on the server depends on its indexes and the result's volume, which the extension cannot know
+(owner: no automatic rule); the docs recommend `SET mssql_remote_pushdown = false` to a user who finds a
+statement slower sent whole. `mssql_maxdop` (BIGINT, default 0) is read the same way (`MSSQLCatalog::Maxdop`,
+ATTACH option `maxdop`) and puts `OPTION (MAXDOP n)` on every statement the extension writes (the kept run here,
+the catalog scan, the staged UPDATE / DELETE / MERGE).
+
 **Revised 2026-09-23.** `mssql_remote_pushdown` (BOOLEAN) is read **once per
 catalog, at ATTACH**, and fixes that catalog's answer to **both** `IS_REMOTE`
 and `EXECUTE_QUERY_NODE` for its life: the counter `DatabaseManager` keeps from

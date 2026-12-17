@@ -15,7 +15,7 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
-# `mssql_remote_pushdown` is read once per catalog, at ATTACH: off here, so the
+# The `remote_pushdown` ATTACH option off (no session SET overrides it here), so the
 # scan path (MSSQLOptimizer) is the one exercised.
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS oprk (TYPE mssql, remote_pushdown false, order_pushdown true);

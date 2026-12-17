@@ -76,7 +76,8 @@ struct TestConfig {
 // Remote pushdown (spec 079) for the catalogs ATTACHed after this: off for
 // the scenarios as written (the catalog scan's entry lifetime, #178), on for a
 // second pass of the catalog-read scenarios, which then run through pushed
-// statements and the describe cache (PR E2). Read at ATTACH.
+// statements and the describe cache (PR E2). SET GLOBAL: the worker
+// connections never SET it themselves, and a plain SET is the session's (D6, revised 2026-12-17).
 static bool g_remote_pushdown = false;
 
 void load_extension(Connection &conn) {
@@ -87,7 +88,8 @@ void load_extension(Connection &conn) {
 			throw std::runtime_error("Failed to LOAD mssql extension: " + r2->GetError());
 		}
 	}
-	auto r3 = conn.Query(g_remote_pushdown ? "SET mssql_remote_pushdown = true" : "SET mssql_remote_pushdown = false");
+	auto r3 = conn.Query(g_remote_pushdown ? "SET GLOBAL mssql_remote_pushdown = true"
+										   : "SET GLOBAL mssql_remote_pushdown = false");
 	if (r3->HasError()) {
 		throw std::runtime_error("SET mssql_remote_pushdown: " + r3->GetError());
 	}

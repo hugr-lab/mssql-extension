@@ -20,20 +20,12 @@ require-env MSSQL_TESTDB_DSN
 require-env MSSQL_TEST_RUN
 
 # The comparison catalog: pushdown off (on by default since PR E2).
-statement ok
-SET mssql_remote_pushdown = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS so_off (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS so_off (TYPE mssql, remote_pushdown false);
 
 statement ok
-SET mssql_remote_pushdown = true;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS so_on (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS so_on (TYPE mssql, remote_pushdown true);
 
 statement ok
 SELECT mssql_exec('so_off', 'DROP TABLE IF EXISTS dbo.so_a; DROP TABLE IF EXISTS dbo.so_b; DROP TABLE IF EXISTS dbo.so_c; DROP TABLE IF EXISTS dbo.so_d;

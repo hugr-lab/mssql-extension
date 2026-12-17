@@ -26,8 +26,8 @@ namespace mssql {
 //! the entries too, so a note can outlive the statement that wrote it. That is
 //! why a lookup always names the schema (the default one when the reference
 //! names none) and the kept run (RemoteExecute) looks the table up again with
-//! its own context. Written only for catalogs attached with
-//! mssql_remote_pushdown on.
+//! its own context. Written for every catalog: each is the rewriter's since
+//! spec 079 D6's revision (2026-12-17), which decides per statement.
 //!
 //! The context that resolved it is noted with it: the dry run has none of its
 //! own, and the statement's defaults (default_order, default_null_order) and

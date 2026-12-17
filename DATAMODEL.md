@@ -1155,9 +1155,10 @@ flowchart LR
 
 ### The remote-pushdown path (spec 079, `mssql_remote_pushdown`, on by default since PR E2)
 
-With the setting on at ATTACH the catalog answers DuckDB's
-`RemotePushdownOptimizer`, which runs on the **parsed** statement, before the
-binder. Its own table lookup still reaches `MSSQLTableSet::GetEntry`, which
+Every catalog answers DuckDB's `RemotePushdownOptimizer`, which runs on the **parsed** statement, before the
+binder (D6, revised 2026-12-17: whether a statement goes is decided per statement, in the dry run -- this
+session's `SET mssql_remote_pushdown`, else the `remote_pushdown` ATTACH option, else `SET GLOBAL`
+(`MSSQLCatalog::RemotePushdownOn`); `mssql_maxdop` puts `OPTION (MAXDOP n)` on the kept statement). Its own table lookup still reaches `MSSQLTableSet::GetEntry`, which
 notes the entry and the context on a thread-local list
 (`pushdown/mssql_pushdown_resolution`). The rewriter's hooks get no context,
 so this list is how they see the table. `SupportsPushdown(QueryNode)` runs the
