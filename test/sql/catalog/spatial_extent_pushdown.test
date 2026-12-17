@@ -124,19 +124,20 @@ SELECT sxp_sent('%STEnvelope()%');
 statement ok
 RESET mssql_spatial_pushdown;
 
-# --- never sent: an EMPTY constant, a negation.
+# --- never sent: an EMPTY constant, a negation. (`list()` keeps each statement on the scan path: a statement the
+# remote-pushdown writer takes whole sends `&&` as the server's envelope test instead, spec 094 P2b.)
 statement ok
 SELECT sxp_free();
 
 query I
-SELECT count(*) FROM sxp.dbo.sxp_g WHERE g && 'POINT EMPTY'::GEOMETRY;
+SELECT list(id) FROM sxp.dbo.sxp_g WHERE g && 'POINT EMPTY'::GEOMETRY;
 ----
-0
+NULL
 
 query I
-SELECT count(*) FROM sxp.dbo.sxp_g a WHERE NOT (g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY);
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g a WHERE NOT (g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY);
 ----
-4
+[4, 7, 10, 13]
 
 query I
 SELECT sxp_sent('%STEnvelope()%');

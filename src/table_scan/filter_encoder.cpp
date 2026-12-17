@@ -58,13 +58,6 @@ namespace duckdb {
 namespace mssql {
 
 namespace {
-// Does this expression already encode to a T-SQL search condition (a predicate
-// valid after WHERE), as opposed to a bit-valued expression? A BOOLEAN column,
-// constant or cast is a VALUE — `WHERE [b]` is a syntax error (SQL Server 4145),
-// the predicate is `WHERE [b] = 1`. Comparisons, conjunctions, BETWEEN/IN,
-// IS [NOT] NULL, NOT and the LIKE-pattern functions already encode as
-// conditions and must not be wrapped again. Used only in predicate position;
-// a boolean OPERAND (e.g. bit = bit) is never coerced (issue: bool pushdown).
 //! What a spatial predicate's matches imply (D3): that the two shapes' envelopes meet, or (ST_DWithin) that they
 //! come within its distance of each other.
 enum class SpatialPredicate { Meets, WithinDistance };
@@ -88,6 +81,13 @@ bool SpatialPredicateOf(const std::string &lower_name, SpatialPredicate &predica
 	return false;
 }
 
+// Does this expression already encode to a T-SQL search condition (a predicate
+// valid after WHERE), as opposed to a bit-valued expression? A BOOLEAN column,
+// constant or cast is a VALUE — `WHERE [b]` is a syntax error (SQL Server 4145),
+// the predicate is `WHERE [b] = 1`. Comparisons, conjunctions, BETWEEN/IN,
+// IS [NOT] NULL, NOT and the LIKE-pattern functions already encode as
+// conditions and must not be wrapped again. Used only in predicate position;
+// a boolean OPERAND (e.g. bit = bit) is never coerced (issue: bool pushdown).
 bool EncodesAsSearchCondition(const Expression &expr) {
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		return true;

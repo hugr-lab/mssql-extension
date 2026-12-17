@@ -287,6 +287,13 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   in the plane, longitude / latitude, as DuckDB reads it. The server's own spatial methods and indexes are
   not used. `SET mssql_spatial_pushdown = false` reads every row. `ST_Disjoint`, `NOT ST_Intersects(…)`, a
   test between two columns and an empty constant run in DuckDB.
+- In a query sent to the server whole (an aggregate, a join, a `DELETE`; remote pushdown, on by default) these
+  predicates, `ST_Disjoint` and a join on two spatial columns are the server's own methods (`STIntersects` and
+  the others), so the answer is SQL Server's: the same as DuckDB's on shapes away from each other's boundaries,
+  possibly not on a boundary -- a point exactly on a line, a point within 1e-7 of a box's edge for `&&`,
+  coordinates of 1e-300, an invalid shape (which the server makes valid first), a curve inside a
+  `GEOMETRYCOLLECTION` (NULL in DuckDB). A `geography` is compared in the plane, as DuckDB reads it. `ST_Crosses` stays in DuckDB. `SET mssql_spatial_pushdown = false` keeps every
+  spatial predicate in DuckDB.
 - Any other filter, an `ORDER BY` or a key on a spatial column runs in DuckDB, never on the server. `IS NULL` /
   `IS NOT NULL` and `count(g)` go to the server, which answers by the real values: under `'geometry'` a
   curve is not NULL there, so `WHERE g IS NULL` (a `DELETE` too) leaves it alone, and `count(g)` counts it.

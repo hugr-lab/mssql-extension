@@ -527,8 +527,9 @@ is exact for each of them.
     (3993 shapes: always point 1), so each bound is compared through both (`p1 <= x1 OR p3 <= x1`, ...): 1.7x the CPU of
     trusting the order, never a lost row if it changes.
   - **No margin.** With the exact extent the server's envelope test lost no row of 372 on and a hair outside the
-    extent's edges and corners, at magnitudes 0 - 1e15 and widths 1e-12 - 1e3; it keeps points one ulp outside
-    (it pads a point's or an axis-parallel line's envelope by 1e-7). DuckDB's predicate never held where its
+    extent's edges and corners, at magnitudes 0 - 1e15 and widths 1e-12 - 1e3; through the envelope it keeps points
+    one ulp outside (it pads a point's or an axis-parallel line's envelope by 1e-7), and the point path below, which
+    compares coordinates, keeps none (review of #794). DuckDB's predicate never held where its
     extent test did not. A degenerate constant (a point, an axis-parallel line) needs no special form: its extent's
     bounds are four numbers like any other. ST_DWithin's extent is grown by d and by 2^-40 of the coordinates'
     magnitude (DuckDB's distance in doubles: a row it keeps at d by a rounding must not fall outside the box).
@@ -553,6 +554,23 @@ is exact for each of them.
     DuckDB's matches (a point on a line, a line along an edge, a collection's point on an edge) and added 2;
     `STWithin` / `STTouches` differ on boundary points and 1e-300 coordinates; `STCrosses` is defined otherwise for an
     area and a line (5); `STOverlaps`, `STEquals`, `STDistance <= d` agreed. Each fails on an invalid shape (6522).
+
+- **As built (P2b, 2026-12-17; owner the same day: "нативные методы" in the writer).** `mssql_node_writer_spatial.cpp`:
+  `NodeWriter::WriteSpatialPredicate`, dispatched from `WriteFunctionPredicate`; `SQLWriterOptions::spatial_predicates`
+  (`mssql_spatial_pushdown`, SELECT and DML). A condition only (WHERE, ON, HAVING, a CASE's WHEN; a spatial value is
+  P4's). The method's operand is always the column (`within` / `contains` and `covers` / `coveredby` swapped when
+  the constant comes first); the other shape is a `geometry` parameter (spec 093 T6's bytes, SRID 0) or a second
+  column. Each shape computed once, in derived tables of one row -- a method is called on a column, never on an
+  expression -- both operands read in the first, which has no FROM, so no alias of the chain captures a column
+  named like it (review of P2b); a curve (WKB 8 / 9 / 10) and a FullGlobe (126) NULL, as DuckDB reads them, told by
+  their WKB (`STGeometryType()` refuses an invalid instance; a curve inside a collection is not caught, recorded); a
+  geography's planar form (`geometry::STGeomFromWKB(y.STAsBinary(), 0)`), `MakeValid()` where `STIsValid()` is 0, the
+  second rebuilt in the first's SRID where they differ. Vetoed in an aggregate's argument (T-SQL refuses its
+  subquery, 130) and in a MERGE; a constant the write kernel refuses (a non-finite coordinate) vetoes the statement. The predicate's subquery returns the method's bit (NULL for a NULL
+  shape), compared with 1, so `NOT` is three-valued as in DuckDB. `ST_Crosses` vetoed. Measured: on shapes away from
+  each other's boundaries every predicate, either order, a join of SRID 0 and 4326 columns, a geography and a DELETE
+  answer as DuckDB; on X4's boundary rows the server's answer, recorded in `test/sql/spatial/spatial_writer.test`.
+  A plain filtered scan does not gain from going whole (`SelectGains`), so it keeps P2a's superset and DuckDB's answer.
 
 ### D4 (P3): a bbox hint for a spatial join
 
@@ -647,7 +665,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | P1a | D0 and D2's scan path (owner, 2026-12-10: P1 split): the `vector(n)` parameter (VECTORTYPE or JSON); the superset result; the distance conditions in the scan's filters; the TOP N path with its parameters, DuckDB's TopN kept; the guard; float32 only; `mssql_vector_pushdown`; X1c, X1d |
 | P1b | D2 in the 079 vocabulary (cast to `real`): a result column (DuckDB's value over a hidden vector outside the guard) and an ORDER BY key in the server's order; X8. From main after P1a merges |
 | P2a | D3: spatial predicates with a constant as supersets (D0) in the scan's filters, SRID-blind, geography in its planar form, the EMPTY / non-finite cases not pushed; X4; DQ-3 (a), no index. As built above |
-| P2b | Owner, 2026-12-17: the 079 writer's `ST_*` predicates as the server's native methods (`STIntersects`, `STWithin`, `STContains`, `STTouches`, `STOverlaps`, `STEquals`, `STDisjoint`, `STDistance`, `STRelate` for covers), the constant rebuilt in the row's SRID, an invalid shape through `MakeValid()`, `ST_Crosses` not sent where its definition differs; X4's boundary differences recorded, as DQ-1. From main after P2a |
+| P2b | As built above. Owner, 2026-12-17: the 079 writer's `ST_*` predicates as the server's native methods (`STIntersects`, `STWithin`, `STContains`, `STTouches`, `STOverlaps`, `STEquals`, `STDisjoint`, `STDistance`, `STRelate` for covers), the constant rebuilt in the row's SRID, an invalid shape through `MakeValid()`, `ST_Crosses` not sent where its definition differs; X4's boundary differences recorded, as DQ-1. From main after P2a |
 | P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted |
 | P4 | D5: the writer's spatial functions; X5 |
 

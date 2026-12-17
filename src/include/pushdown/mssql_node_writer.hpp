@@ -67,6 +67,24 @@ ComparableKind KindOf(const MSSQLColumnInfo &column);
 //! rewriter's constant folding leaves for `DATE '2024-01-01'`.
 bool BuiltinTypeOf(const TypeExpression &type, LogicalTypeId &out);
 
+//! A constant geometry as the rewriter hands it over (it folds any constant GEOMETRY expression first): WKT text
+//! (`'POINT(1 2)'`), WKB (`X'…'`), `st_geomfromwkb(…)` of one, `CAST(… AS GEOMETRY[(crs)])`, `st_setcrs(…, 'crs')`,
+//! nested. `wkb` its bytes, `crs` the outermost CRS named (empty: none). False for anything else.
+bool ReadSpatialConstant(const ParsedExpression &expr, std::string &wkb, std::string &crs, std::string &why);
+
+//! Spec 094 P2b: a DuckDB name (lowercase) of a spatial predicate the writer sends as the server's method, or
+//! vetoes by name (ST_Crosses).
+bool IsSpatialPredicateName(const std::string &lower_name);
+
+//! Spec 094 P2b: one operand of a spatial predicate -- a geometry / geography column (a geography in its planar
+//! form) or a constant shape (a geometry parameter).
+struct SpatialShape {
+	//! A column's own SQL (the shape as stored) or the constant's parameter / literal.
+	std::string sql;
+	bool is_column = false;
+	bool geography = false;
+};
+
 //! An operand of an expression the writer renders, with what its type rules
 //! need. A constant has no type of its own in the parsed tree -- the binder
 //! gives it one from what it meets -- so it waits (`constant`) until its peer
@@ -550,6 +568,10 @@ private:
 	//! WritePredicateImpl by the expression's class.
 	bool WriteConjunction(const ParsedExpression &expr, std::string &sql);
 	bool WriteFunctionPredicate(const FunctionExpression &fn, std::string &sql);
+	//! Spec 094 P2b: a spatial predicate as the server's method, SRID-blind, a geography planar, an invalid shape
+	//! made valid (mssql_node_writer_spatial.cpp).
+	bool WriteSpatialPredicate(const FunctionExpression &fn, std::string &sql);
+	bool WriteSpatialShape(const ParsedExpression &expr, SpatialShape &out);
 	bool WriteOperatorPredicate(const OperatorExpression &op, std::string &sql);
 	bool WriteNot(const OperatorExpression &op, std::string &sql);
 	bool WriteIsNull(const OperatorExpression &op, std::string &sql);
@@ -705,6 +727,10 @@ private:
 	bool correlated_ = false;
 	//! The node's LIMIT, -1 without one.
 	int64_t limit_ = -1;
+	//! Spec 094 P2b: the spatial predicates written, which number their derived tables' aliases.
+	idx_t spatial_predicates_ = 0;
+	//! Writing a MERGE (WriteMerge): a spatial predicate's subquery is refused there, as a parsed one is.
+	bool writing_merge_ = false;
 	//! The select list's aliases: a name matching one is DuckDB's alias
 	//! reference, never a correlated column.
 	std::vector<std::string> select_aliases_;

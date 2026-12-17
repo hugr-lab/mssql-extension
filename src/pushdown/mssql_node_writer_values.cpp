@@ -1057,6 +1057,9 @@ bool NodeWriter::WriteFunctionPredicate(const FunctionExpression &fn, std::strin
 	if (name == "~~" || name == "!~~") {
 		return WriteLike(fn, sql);
 	}
+	if (IsSpatialPredicateName(StringUtil::Lower(name))) {
+		return WriteSpatialPredicate(fn, sql);
+	}
 	return Veto("predicate " + fn.ToString());
 }
 
