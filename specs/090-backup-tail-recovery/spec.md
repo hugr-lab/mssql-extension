@@ -653,6 +653,20 @@ log backups (R§8 phase 4 stays out).
         with an image takes the image's.
       - A split's moves of byte 61 0x10 are decoded against the page's current CI (`CdRecordRowForm`); on a page with
         no CI they make the unit unrecoverable.
+      - Undo notes a moved row's key in ROW form (`NoteMoves`), so it needs the CI the moves were encoded against
+        while the records are read, before any page is redone. On 2019 and 2025 (`page_window`), a split lays its new
+        page out and gives it the old page's CI (a `Copy_CompressionInfo`, of no transaction). The moves are the very
+        next record. A `Compress_Page` is always followed by an ordinary record on its page, never by a move. So only
+        such a CI is kept (`tail_ci_`), and only where undo notes moves: a keyed clustered unit that a transaction not
+        yet ended changed (`held_units_`; with a log map, one open at LastLSN):
+        - a `Copy_CompressionInfo` keeps it, and so does the image of a split's FORMAT_PAGE that carries one, as redo
+          takes it;
+        - a later `COMPRESSION_INFO` of the page replaces it;
+        - the page's first other record that changes it drops it.
+
+        Review of #797: a load into a PAGE table used to keep one CI per page it compressed, on the heap, by page or
+        not. Now what is kept is bounded by the splits whose new page the tail changes no further. Pages compressed in
+        the tail, or laid out from images by a load or a rebuild, add nothing.
       - `CheckCdRecord` holds the matrix below for ROW and PAGE units, for redo and undo alike.
       - The fixture is `page_window`: row_window's three scripts on PAGE tables (`:setvar WINDOW page_window`,
         `WINDOW_COMPRESSION PAGE`, `:r`), with rows appended to `r_c` in the hold and in the open transaction, so that

@@ -724,6 +724,28 @@ private:
 		return els.size() == 2 && static_cast<size_t>(els[0].length) + els[1].length <= PAGE_SIZE &&
 			   els[1].length == 2u * ReadPageHeader(els[0].data).slot_count;
 	}
+	// The page a FORMAT_PAGE's image lays out (HoldsImage), the free space between its head and slot array zero.
+	static Page ImageOf(const std::vector<LogElement> &els) {
+		Page image;
+		image.bytes.assign(PAGE_SIZE, 0);
+		std::memcpy(image.bytes.data(), els[0].data, els[0].length);
+		if (els[0].length < PAGE_SIZE) {
+			std::memcpy(image.bytes.data() + PAGE_SIZE - els[1].length, els[1].data, els[1].length);
+		}
+		image.header = ReadPageHeader(image.bytes.data());
+		return image;
+	}
+	// Spec 090 PR 4c: a page's CI (header flag 0x80: the anchor record and the dictionary at offset 96) as its bytes;
+	// false with none. A FormatError for one that does not read.
+	static bool CiOf(const Page &page, std::string &ci) {
+		if (!(page.header.type_flags & 0x80)) {
+			return false;
+		}
+		PageCompression read;
+		ReadPageCompression(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count, "a page's CI", read);
+		ci.assign(reinterpret_cast<const char *>(page.bytes.data()) + PAGE_HEADER_SIZE, read.end - PAGE_HEADER_SIZE);
+		return true;
+	}
 
 	void Fail(uint64_t unit, const std::string &why) {
 		auto u = units_.find(unit);
@@ -1423,14 +1445,7 @@ private:
 				// as of this record (measured on tail_window, 2025: element 0, 8,192 bytes; a page not full, the last
 				// of a load, as its head -- header and records -- and its slot array, elements 0 and 1, the free space
 				// between them not logged).
-				Page image;
-				image.bytes.assign(PAGE_SIZE, 0);
-				std::memcpy(image.bytes.data(), els[0].data, els[0].length);
-				if (els[0].length < PAGE_SIZE) {
-					std::memcpy(image.bytes.data() + PAGE_SIZE - els[1].length, els[1].data, els[1].length);
-				}
-				image.header = ReadPageHeader(image.bytes.data());
-				p = RecoveredPage::FromCopy(image, u.cd, u.paged);
+				p = RecoveredPage::FromCopy(ImageOf(els), u.cd, u.paged);
 				p.id = id;
 				p.formatted = true;
 			} else {
@@ -1856,35 +1871,70 @@ private:
 		return false;
 	}
 
-	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
-	// Spec 090 PR 4c: a PAGE unit's page's CI as the tail gives it (Compress_Page, Copy_CompressionInfo), dropped when
-	// the page is laid out again; what NoteMoves decodes a split's PAGE-form moves against.
+	// Spec 090 PR 4c: the CI a split's moves into a page of a PAGE unit (INSERT_ROWS of byte 61 0x10) are encoded
+	// against, from the record that gives the page its CI to the moves after it: what NoteMoves decodes their keys by.
+	// Measured on 2019 and 2025 (page_window): a split lays its new page out, gives it the old page's CI -- a
+	// Copy_CompressionInfo, kind 3, of no transaction -- and moves the rows into it as the very next record; a
+	// Compress_Page (kind 1) is followed by an ordinary record, never a move. So a page's CI is kept only from a
+	// Copy_CompressionInfo, or from the image of a split's FORMAT_PAGE that carries one (as redo takes it: review of
+	// #797), replaced by a later COMPRESSION_INFO of the page, until the page's first other record that changes it --
+	// anything redone but a move in PAGE form --, and only where NoteMoves notes moves: a keyed clustered unit a
+	// transaction not ended changed (held_units_). Bounded by the splits whose new page the tail changes no further,
+	// never by the pages it compresses or lays out from images (review of #797: a load into a PAGE table held one CI a
+	// page, on the heap, by-page path or not). Counted in moved_bytes_.
 	void NoteTailCi(const LogRecord &r) {
-		if (!r.has_page || !r.has_allocation_unit) {
-			return;
-		}
-		auto u = units_.find(r.allocation_unit);
-		if (u == units_.end() || !u->second.paged) {
+		if (!r.has_page || !IsRedone(r.op)) {
 			return;
 		}
 		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+		if (r.op == log_op::INSERT_ROWS && r.fixed_length >= 62 && r.bytes[61] == 0x10) {
+			return;	 // a move: the page's CI kept for the moves after it
+		}
+		auto kept = tail_ci_.find(key);
+		if (kept != tail_ci_.end() && r.op != log_op::COMPRESSION_INFO) {
+			moved_bytes_ -= TAIL_CI_ENTRY_BYTES + kept->second.size();
+			tail_ci_.erase(kept);
+			kept = tail_ci_.end();
+		}
+		const bool has_kept = kept != tail_ci_.end();
+		if (!r.has_allocation_unit || !held_units_.count(r.allocation_unit)) {
+			return;
+		}
+		auto u = units_.find(r.allocation_unit);
+		if (u == units_.end() || !u->second.paged || u->second.kind != RecoveryUnit::Kind::Clustered ||
+			u->second.key.empty()) {
+			return;
+		}
+		std::string ci;
 		if (r.op == log_op::FORMAT_PAGE) {
-			tail_ci_.erase(key);
+			if (!IsSplitTransaction(r.transaction)) {
+				return;	 // a load's or a rebuild's page: no split's move follows it
+			}
+			try {
+				const auto els = RowLogElements(r, "a FORMAT_PAGE of the log tail");
+				if (!HoldsImage(els) || !(ReadPageHeader(els[0].data).type_flags & 0x80) || !CiOf(ImageOf(els), ci)) {
+					return;	 // laid out with no CI
+				}
+			} catch (FormatError &) {
+				return;	 // redo names it
+			}
+		} else if (r.op == log_op::COMPRESSION_INFO && r.fixed_length >= 52 && r.length >= r.fixed_length + 4) {
+			const uint32_t kind = U32(r.bytes + 48);
+			const size_t size = U16(r.bytes + r.fixed_length + 2);
+			if ((kind != 3 && (kind != 1 || !has_kept)) || r.length < r.fixed_length + 4 + size) {
+				return;	 // no move follows a Compress_Page of a page with none kept; another kind, redo names it
+			}
+			ci.assign(reinterpret_cast<const char *>(r.bytes + r.fixed_length + 4), size);
+		} else {
 			return;
 		}
-		if (r.op != log_op::COMPRESSION_INFO || r.fixed_length < 52 || r.length < r.fixed_length + 4) {
-			return;
-		}
-		const uint32_t kind = U32(r.bytes + 48);
-		const size_t size = U16(r.bytes + r.fixed_length + 2);
-		if ((kind != 1 && kind != 3) || r.length < r.fixed_length + 4 + size) {
-			return;	 // redo names it (SetCompressionInfo)
-		}
-		std::string &ci = tail_ci_[key];
-		moved_bytes_ += ci.empty() ? 64 + size : 0;
-		ci.assign(reinterpret_cast<const char *>(r.bytes + r.fixed_length + 4), size);
+		std::string &entry = tail_ci_[key];
+		moved_bytes_ -= entry.size();
+		moved_bytes_ += (has_kept ? 0 : TAIL_CI_ENTRY_BYTES) + ci.size();
+		entry = std::move(ci);
 	}
 
+	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
 	void NoteMoves(const LogRecord &r) {
 		auto u = units_.find(r.allocation_unit);
 		if (u == units_.end() || u->second.kind != RecoveryUnit::Kind::Clustered || u->second.key.empty()) {
@@ -1904,19 +1954,17 @@ private:
 		bool page_form = u->second.paged && r.fixed_length >= 62 && r.bytes[61] == 0x10;
 		if (page_form) {
 			try {
-				auto ci = tail_ci_.find(to);
+				auto kept = tail_ci_.find(to);
 				Page copy;
-				if (ci != tail_ci_.end()) {
-					moved_ci.Read(reinterpret_cast<const uint8_t *>(ci->second.data()), ci->second.size(),
-								  "a page's CI");
-				} else if (CopyOf(r.file, r.page, copy) == PageState::Present && (copy.header.type_flags & 0x80)) {
-					PageCompression copied;
-					ReadPageCompression(copy.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * copy.header.slot_count,
-										"a page's CI", copied);
-					moved_ci.Read(copy.bytes.data() + PAGE_HEADER_SIZE, copied.end - PAGE_HEADER_SIZE, "a page's CI");
-				} else {
+				std::string copied;
+				const std::string *ci = kept != tail_ci_.end() ? &kept->second : nullptr;
+				if (!ci && CopyOf(r.file, r.page, copy) == PageState::Present && CiOf(copy, copied)) {
+					ci = &copied;
+				}
+				if (!ci) {
 					return;
 				}
+				moved_ci.Read(reinterpret_cast<const uint8_t *>(ci->data()), ci->size(), "a page's CI");
 			} catch (FormatError &) {
 				return;	 // redo names it
 			}
@@ -2148,9 +2196,10 @@ private:
 	//! Pages that did not fit when handed (key, unit, page): named at the end.
 	std::vector<std::pair<uint64_t, std::pair<uint64_t, PagePointer>>> render_failures_;
 	std::unordered_map<uint64_t, std::string> render_failure_why_;	// a page's record that did not encode, by page
-	// Spec 090 PR 4c: a PAGE unit's pages' latest CI from the tail (a COMPRESSION_INFO's, as the records are read), so
-	// a split's moves in PAGE form (0x10) are decoded against the CI they were encoded against before their key is
-	// noted (NoteMoves). A FORMAT_PAGE clears a page's. Counted in moved_bytes_.
+	// Spec 090 PR 4c: the CI a split's moves in PAGE form (0x10) into a page are encoded against, kept from the record
+	// that gives it to the page's next other change (NoteTailCi), so NoteMoves notes their keys in ROW form. Counted in
+	// moved_bytes_, TAIL_CI_ENTRY_BYTES and the CI's an entry.
+	static constexpr uint64_t TAIL_CI_ENTRY_BYTES = 64;
 	std::unordered_map<uint64_t, std::string> tail_ci_;
 	//! Every page redo by page was done with -- handed, or dropped (another unit's, its unit given up, not fitting):
 	//! its state existed, as the heap's would at the end (the unbased judgment), and undo must not reach it.
