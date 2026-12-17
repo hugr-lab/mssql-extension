@@ -103,3 +103,15 @@ k_time	0	0	12
 k_uniquifier_var	0	0	12
 k_varbinary	0	0	12
 k_varchar	0	0	13
+
+# The log's COMPRESSION_INFO records under fn_dump_dblog's name (the oracle lane compares every record with it), by their
+# kind (u32 @48, little-endian): Reset_PageModCnt (0), Compress_Page (1, a page compressed), Copy_CompressionInfo (3, a
+# split's new page). No record of the log is left as a code (LOP_0x.., LCX_0x..).
+query TTTI
+SELECT operation, context, substring(hex(record), 97, 8), count(*) FROM mssql_backup_transaction_records(getvariable('copy'))
+WHERE operation = 'LOP_COMPRESSION_INFO' OR operation LIKE 'LOP\_0x%' ESCAPE '\' OR context LIKE 'LCX\_0x%' ESCAPE '\'
+GROUP BY ALL ORDER BY ALL
+----
+LOP_COMPRESSION_INFO	LCX_CLUSTERED	00000000	2
+LOP_COMPRESSION_INFO	LCX_CLUSTERED	01000000	4
+LOP_COMPRESSION_INFO	LCX_CLUSTERED	03000000	3
