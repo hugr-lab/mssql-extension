@@ -299,6 +299,10 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   coordinates of 1e-300, an invalid shape (which the server makes valid first), a curve inside a
   `GEOMETRYCOLLECTION` (NULL in DuckDB). A `geography` is compared in the plane, as DuckDB reads it. `ST_Crosses` stays in DuckDB. `SET mssql_spatial_pushdown = false` keeps every
   spatial predicate in DuckDB.
+  - Of the spatial functions, such a query sends `ST_IsEmpty` (as a value or a condition), `ST_X` / `ST_Y` as
+    values, and `ST_GeometryType(g) = 'POINT'` (`<>`, `IN`, `NOT IN` with its type names) as a condition. On a
+    shape that is not a point, `ST_X` / `ST_Y` are NULL there where DuckDB raises an error. `ST_NumPoints`,
+    `ST_Area` and `ST_Length` run in DuckDB.
   - **A `DELETE` / `UPDATE` can touch rows the `SELECT` previewing it does not show.** `SELECT … WHERE g && box`
     alone takes the scan path and gets DuckDB's answer; `DELETE … WHERE g && box` goes to the server whole and gets
     its answer. On a boundary they can differ: `POINT (10.00000005 5)` is outside the box 0..10 for DuckDB's `&&`

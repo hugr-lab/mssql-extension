@@ -381,6 +381,9 @@ bool NodeWriter::WriteFunctionValue(const FunctionExpression &fn, Operand &out) 
 		// re-check), and the rows outside the guard could not be restored inside an expression.
 		return Veto("a vector distance in an expression or a condition: only a result column or an ORDER BY key goes");
 	}
+	if (IsSpatialFunctionName(StringUtil::Lower(name))) {
+		return WriteSpatialFunction(fn, out);
+	}
 	AggregateKind aggregate;
 	if (AggregateFor(name, aggregate)) {
 		return WriteAggregateCall(fn, aggregate, out);
@@ -906,10 +909,24 @@ bool NodeWriter::BindPair(Operand &left, Operand &right, const std::string &what
 	return true;
 }
 
+//! Spec 094 P4: `ST_GeometryType(…)`, which goes only as WriteGeometryTypeTest's equality with type names.
+static bool IsGeometryTypeCall(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::FUNCTION &&
+		   StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "st_geometrytype");
+}
+
 bool NodeWriter::WriteComparison(const ComparisonExpression &cmp, std::string &sql) {
 	std::string op;
 	if (!ExpressionVocabulary::ComparisonOperator(cmp.GetExpressionType(), op)) {
 		return Veto("comparison " + cmp.ToString());
+	}
+	const bool equality = cmp.GetExpressionType() == ExpressionType::COMPARE_EQUAL ||
+						  cmp.GetExpressionType() == ExpressionType::COMPARE_NOTEQUAL;
+	if (equality && (IsGeometryTypeCall(cmp.Left()) || IsGeometryTypeCall(cmp.Right()))) {
+		const bool left = IsGeometryTypeCall(cmp.Left());
+		return WriteGeometryTypeTest((left ? cmp.Left() : cmp.Right()).Cast<FunctionExpression>(),
+									 {left ? &cmp.Right() : &cmp.Left()},
+									 cmp.GetExpressionType() == ExpressionType::COMPARE_NOTEQUAL, sql);
 	}
 	Operand left;
 	Operand right;
@@ -930,6 +947,14 @@ bool NodeWriter::WriteComparison(const ComparisonExpression &cmp, std::string &s
 
 bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 	auto &children = op.GetChildren();
+	if (children.size() >= 2 && IsGeometryTypeCall(*children[0])) {
+		std::vector<const ParsedExpression *> names;
+		for (idx_t i = 1; i < children.size(); i++) {
+			names.push_back(children[i].get());
+		}
+		return WriteGeometryTypeTest(children[0]->Cast<FunctionExpression>(), names,
+									 op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN, sql);
+	}
 	if (children.size() < 2 || !ExpressionVocabulary::InListFits(children.size() - 1)) {
 		return Veto("an IN list of " + std::to_string(children.size() - 1) + " items");
 	}
@@ -1059,6 +1084,18 @@ bool NodeWriter::WriteFunctionPredicate(const FunctionExpression &fn, std::strin
 	}
 	if (IsSpatialPredicateName(StringUtil::Lower(name))) {
 		return WriteSpatialPredicate(fn, sql);
+	}
+	if (StringUtil::Lower(name) == "st_isempty") {
+		// Spec 094 P4: a bit, as a condition `(… = 1)`.
+		Operand value;
+		if (!WriteSpatialFunction(fn, value)) {
+			return false;
+		}
+		SqlOperand operand;
+		operand.sql = value.sql;
+		operand.type = LogicalType::BOOLEAN;
+		sql = ExpressionVocabulary::AsCondition(operand);
+		return true;
 	}
 	return Veto("predicate " + fn.ToString());
 }

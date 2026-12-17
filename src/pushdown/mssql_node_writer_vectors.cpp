@@ -20,18 +20,17 @@ namespace duckdb {
 namespace mssql {
 namespace node_writer {
 
-namespace {
-
-//! The hidden columns' names (WrittenQuery::restored): a result column of the query by this name vetoes the statement
-//! (CheckNewResultName), so the two never meet.
-constexpr const char *HIDDEN_VECTOR_PREFIX = "__mssql_vector_";
-
-//! A call in DuckDB's own namespace: unqualified, or the rewriter's "system".main.
 bool IsBuiltinCall(const FunctionExpression &fn) {
 	const auto &name = fn.GetQualifiedName();
 	return (name.Catalog().empty() || StringUtil::CIEquals(name.Catalog().GetIdentifierName(), "system")) &&
 		   (name.Schema().empty() || StringUtil::CIEquals(name.Schema().GetIdentifierName(), "main"));
 }
+
+namespace {
+
+//! The hidden columns' names (WrittenQuery::restored): a result column of the query by this name vetoes the statement
+//! (CheckNewResultName), so the two never meet.
+constexpr const char *HIDDEN_VECTOR_PREFIX = "__mssql_vector_";
 
 //! A cast's target as FLOAT[n]: `array` of FLOAT and a constant size.
 bool FloatArrayType(const TypeExpression &type, idx_t &dimensions) {
