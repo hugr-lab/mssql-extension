@@ -21,6 +21,7 @@
 #include "dml/insert/mssql_value_serializer.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/geometry.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "query/mssql_sql_params.hpp"
@@ -186,6 +187,23 @@ bool NodeWriter::WriteSpatialPredicate(const FunctionExpression &fn, std::string
 	if (!first.is_column && !second.is_column) {
 		return Veto("a spatial predicate of two constants");
 	}
+	if (first.is_column && second.is_column) {
+		// Two columns of one table or view only (owner, 2026-12-17, review of P2b: a join's spatial predicate is not
+		// sent). Between two relations the server tests the method on every pair of rows the join forms, with no
+		// index (D3): 20,000 x 20,000 rows are 400M calls, hours by X4, where DuckDB's spatial join takes a fraction of
+		// a second; an equality beside it bounds the pairs only when it covers a key. Two columns of a derived table
+		// can be a join's inside it.
+		idx_t first_relation;
+		idx_t second_relation;
+		if (!SpatialOperandRelation(args[0].GetExpression(), first_relation) ||
+			!SpatialOperandRelation(args[1].GetExpression(), second_relation) || first_relation != second_relation ||
+			relations_[first_relation].derived) {
+			return Veto(
+				"a spatial predicate between columns of two relations (a join's), of a derived table, or of an "
+				"enclosing query: the server would test it on every pair of rows; DuckDB's spatial join "
+				"answers it");
+		}
+	}
 	// The column is the method's own operand, `a`, whose SRID the other is rebuilt in.
 	std::string predicate = name == "&&" ? "st_intersects_extent" : name;
 	const SpatialShape *a = &first;
@@ -251,6 +269,18 @@ bool NodeWriter::WriteSpatialPredicate(const FunctionExpression &fn, std::string
 		  shape_of(*b, "b") + " AS [b]) AS " + alias(2) + " CROSS APPLY (SELECT " + valid(a_raw) + " AS [s]) AS " +
 		  alias(3) + " CROSS APPLY (SELECT " + b_in_a + " AS [r]) AS " + alias(4) + " CROSS APPLY (SELECT " +
 		  valid(b_srid) + " AS [s]) AS " + alias(5) + ") = 1)";
+	return true;
+}
+
+bool NodeWriter::SpatialOperandRelation(const ParsedExpression &expr, idx_t &relation) const {
+	if (expr.GetExpressionClass() != ExpressionClass::COLUMN_REF) {
+		return false;
+	}
+	idx_t column;
+	if (FindColumn(expr.Cast<ColumnRefExpression>(), column) != 1) {
+		return false;  // a column of an enclosing query (correlation): another relation
+	}
+	relation = relation_of_[column];
 	return true;
 }
 

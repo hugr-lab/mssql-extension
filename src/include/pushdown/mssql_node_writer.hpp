@@ -572,6 +572,9 @@ private:
 	//! made valid (mssql_node_writer_spatial.cpp).
 	bool WriteSpatialPredicate(const FunctionExpression &fn, std::string &sql);
 	bool WriteSpatialShape(const ParsedExpression &expr, SpatialShape &out);
+	//! The relation a spatial predicate's column operand belongs to: false for a column of a node around this one or a
+	//! subquery's result.
+	bool SpatialOperandRelation(const ParsedExpression &expr, idx_t &relation) const;
 	bool WriteOperatorPredicate(const OperatorExpression &op, std::string &sql);
 	bool WriteNot(const OperatorExpression &op, std::string &sql);
 	bool WriteIsNull(const OperatorExpression &op, std::string &sql);

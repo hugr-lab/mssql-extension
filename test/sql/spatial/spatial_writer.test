@@ -1,5 +1,5 @@
 # name: test/sql/spatial/spatial_writer.test
-# description: Spec 094 P2b -- a spatial predicate in a statement pushed whole (the remote-pushdown writer) is the server's native method (STIntersects, STWithin, ... STRelate for covers, STDistance for ST_DWithin), SRID-blind, a geography in its planar form, an invalid shape made valid; on shapes away from each other's boundaries the answer is DuckDB's, on boundary cases the server's (X4, recorded); ST_Crosses and a plain filter stay with DuckDB
+# description: Spec 094 P2b -- a spatial predicate in a statement pushed whole (the remote-pushdown writer) is the server's native method (STIntersects, STWithin, ... STRelate for covers, STDistance for ST_DWithin), SRID-blind, a geography in its planar form, an invalid shape made valid; on shapes away from each other's boundaries the answer is DuckDB's, on boundary cases the server's (X4, recorded); ST_Crosses and a plain filter stay with DuckDB; so does a join's spatial predicate (two columns of two relations: the server would test every pair, review of P2b), while two columns of one table go
 # group: [spatial]
 #
 # A statement goes whole when it gains (an aggregate, a join): `SELECT id, count(*) … GROUP BY id` here. A plain
@@ -26,7 +26,7 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS sw_off (TYPE mssql, remote_pushdown false);
 # points with a FullGlobe (NULL in DuckDB), a line and an invalid polygon; otherwise coordinates no constant's
 # boundary meets.
 statement ok
-SELECT mssql_exec('sw', 'DROP TABLE IF EXISTS dbo.sw_a; DROP TABLE IF EXISTS dbo.sw_b; DROP TABLE IF EXISTS dbo.sw_y; DROP TABLE IF EXISTS dbo.sw_x; CREATE TABLE dbo.sw_a (id int NOT NULL PRIMARY KEY, g geometry NULL); CREATE TABLE dbo.sw_b (id int NOT NULL PRIMARY KEY, g geometry NULL); CREATE TABLE dbo.sw_y (id int NOT NULL PRIMARY KEY, y geography NULL); CREATE TABLE dbo.sw_x (id int NOT NULL PRIMARY KEY, g geometry NULL)');
+SELECT mssql_exec('sw', 'DROP TABLE IF EXISTS dbo.sw_a; DROP TABLE IF EXISTS dbo.sw_b; DROP TABLE IF EXISTS dbo.sw_y; DROP TABLE IF EXISTS dbo.sw_x; DROP TABLE IF EXISTS dbo.sw_d; DROP TABLE IF EXISTS dbo.sw_p; CREATE TABLE dbo.sw_a (id int NOT NULL PRIMARY KEY, g geometry NULL); CREATE TABLE dbo.sw_b (id int NOT NULL PRIMARY KEY, g geometry NULL); CREATE TABLE dbo.sw_y (id int NOT NULL PRIMARY KEY, y geography NULL); CREATE TABLE dbo.sw_x (id int NOT NULL PRIMARY KEY, g geometry NULL)');
 
 statement ok
 SELECT mssql_exec('sw', 'INSERT INTO dbo.sw_a SELECT TOP (300) n, geometry::Point((n * 0.3713) % 20, (n * 0.5291) % 20, 0) FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) t');
@@ -40,6 +40,11 @@ SELECT mssql_exec('sw', 'INSERT INTO dbo.sw_y SELECT TOP (300) n, geography::Poi
 # X4's boundary rows, where the server's methods answer otherwise than DuckDB (recorded below).
 statement ok
 SELECT mssql_exec('sw', 'INSERT INTO dbo.sw_x VALUES (1, geometry::STGeomFromText(''LINESTRING (0 10, 10 0)'', 0)), (2, geometry::STGeomFromText(''POINT (5 5)'', 0)), (3, geometry::STGeomFromText(''POINT (10.0000001 5)'', 0)), (4, geometry::STGeomFromText(''POINT (1e-300 1e-300)'', 0)), (5, geometry::STGeomFromText(''POINT (3 3)'', 0))');
+
+# sw_p: every pair of sw_a and sw_b rows in one table -- two columns of one table, SRID 0 against 4326, the bow tie
+# among them; sw_d a copy of sw_a's points to delete from.
+statement ok
+SELECT mssql_exec('sw', 'SELECT ISNULL(a.id * 1000 + b.id, 0) AS id, a.g AS g, b.g AS h INTO dbo.sw_p FROM dbo.sw_a a CROSS JOIN dbo.sw_b b; SELECT id, g INTO dbo.sw_d FROM dbo.sw_a; ALTER TABLE dbo.sw_d ADD PRIMARY KEY (id)');
 
 statement ok
 SELECT mssql_invalidate_cache('sw');
@@ -1054,7 +1059,11 @@ SELECT count(*) FROM (SELECT id, count(*) FROM sw.dbo.sw_b WHERE ST_DWithin(g, S
 ----
 0
 
-# --- a join on a spatial predicate of two columns: SRID 0 against 4326, the bow tie made valid.
+# --- a join's spatial predicate (review of P2b; owner, 2026-12-17): the server would test it on every pair of rows
+# the join forms (no index is used), so it stays with DuckDB, whose spatial join answers it -- an equality beside
+# it, a comma join, SEMI / ANTI, EXISTS, a derived table's two columns, a subquery's value and a DELETE ... USING
+# alike. Each with a control: the same shape with a plain predicate goes whole.
+# ON, the predicate alone.
 statement ok
 SELECT sw_free();
 
@@ -1064,15 +1073,217 @@ CREATE OR REPLACE TEMP TABLE sw_on AS SELECT a.id AS ai, b.id AS bi, count(*) AS
 statement ok
 CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT a.id AS ai, b.id AS bi, count(*) AS n FROM sw_off.dbo.sw_a a JOIN sw_off.dbo.sw_b b ON ST_Intersects(a.g, b.g) GROUP BY a.id, b.id;
 
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT ai, bi FROM sw_on EXCEPT SELECT ai, bi FROM sw_dk)), (SELECT count(*) FROM (SELECT ai, bi FROM sw_dk EXCEPT SELECT ai, bi FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_a a JOIN sw.dbo.sw_b b ON a.id < b.id;
+
 query I
-SELECT sw_sent('%INNER JOIN%__mssql_sp1_%STIntersects%') > 0;
+SELECT sw_sent('%sw_a%sw_b%') > 0;
 ----
 true
 
-query III
-SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT ai, bi FROM sw_on EXCEPT SELECT ai, bi FROM sw_dk)), (SELECT count(*) FROM (SELECT ai, bi FROM sw_dk EXCEPT SELECT ai, bi FROM sw_on));
+# An equality on the key beside it.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT a.id AS ai, b.id AS bi, count(*) AS n FROM sw.dbo.sw_p a JOIN sw.dbo.sw_b b ON a.id % 1000 = b.id AND ST_Intersects(a.g, b.g) GROUP BY a.id, b.id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT a.id AS ai, b.id AS bi, count(*) AS n FROM sw_off.dbo.sw_p a JOIN sw_off.dbo.sw_b b ON a.id % 1000 = b.id AND ST_Intersects(a.g, b.g) GROUP BY a.id, b.id;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT ai, bi FROM sw_on EXCEPT SELECT ai, bi FROM sw_dk)), (SELECT count(*) FROM (SELECT ai, bi FROM sw_dk EXCEPT SELECT ai, bi FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_p%sw_b%');
 ----
-true	0	0
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_p a JOIN sw.dbo.sw_b b ON a.id % 1000 = b.id;
+
+query I
+SELECT sw_sent('%sw_p%sw_b%') > 0;
+----
+true
+
+# A comma join, the predicate in WHERE.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT a.id AS ai, b.id AS bi, count(*) AS n FROM sw.dbo.sw_a a, sw.dbo.sw_b b WHERE ST_Intersects(a.g, b.g) GROUP BY a.id, b.id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT a.id AS ai, b.id AS bi, count(*) AS n FROM sw_off.dbo.sw_a a, sw_off.dbo.sw_b b WHERE ST_Intersects(a.g, b.g) GROUP BY a.id, b.id;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT ai, bi FROM sw_on EXCEPT SELECT ai, bi FROM sw_dk)), (SELECT count(*) FROM (SELECT ai, bi FROM sw_dk EXCEPT SELECT ai, bi FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_a a, sw.dbo.sw_b b WHERE a.id < b.id;
+
+query I
+SELECT sw_sent('%sw_a%sw_b%') > 0;
+----
+true
+
+# A SEMI join.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT a.id, count(*) AS n FROM sw.dbo.sw_a a SEMI JOIN sw.dbo.sw_b b ON ST_Intersects(a.g, b.g) GROUP BY a.id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT a.id, count(*) AS n FROM sw_off.dbo.sw_a a SEMI JOIN sw_off.dbo.sw_b b ON ST_Intersects(a.g, b.g) GROUP BY a.id;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT id FROM sw_on EXCEPT SELECT id FROM sw_dk)), (SELECT count(*) FROM (SELECT id FROM sw_dk EXCEPT SELECT id FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%EXISTS%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_a a SEMI JOIN sw.dbo.sw_b b ON a.id = b.id;
+
+query I
+SELECT sw_sent('%sw_a%EXISTS%sw_b%') > 0;
+----
+true
+
+# An ANTI join.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT a.id, count(*) AS n FROM sw.dbo.sw_a a ANTI JOIN sw.dbo.sw_b b ON ST_Intersects(a.g, b.g) GROUP BY a.id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT a.id, count(*) AS n FROM sw_off.dbo.sw_a a ANTI JOIN sw_off.dbo.sw_b b ON ST_Intersects(a.g, b.g) GROUP BY a.id;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT id FROM sw_on EXCEPT SELECT id FROM sw_dk)), (SELECT count(*) FROM (SELECT id FROM sw_dk EXCEPT SELECT id FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%NOT EXISTS%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_a a ANTI JOIN sw.dbo.sw_b b ON a.id = b.id;
+
+query I
+SELECT sw_sent('%sw_a%NOT EXISTS%sw_b%') > 0;
+----
+true
+
+# A correlated EXISTS.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT id, count(*) AS n FROM sw.dbo.sw_a a WHERE EXISTS (SELECT 1 FROM sw.dbo.sw_b b WHERE ST_Intersects(a.g, b.g)) GROUP BY id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT id, count(*) AS n FROM sw_off.dbo.sw_a a WHERE EXISTS (SELECT 1 FROM sw_off.dbo.sw_b b WHERE ST_Intersects(a.g, b.g)) GROUP BY id;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT id FROM sw_on EXCEPT SELECT id FROM sw_dk)), (SELECT count(*) FROM (SELECT id FROM sw_dk EXCEPT SELECT id FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%EXISTS%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_a a WHERE EXISTS (SELECT 1 FROM sw.dbo.sw_b b WHERE b.id = a.id);
+
+query I
+SELECT sw_sent('%sw_a%EXISTS%sw_b%') > 0;
+----
+true
+
+# Two columns of a derived table that is a join inside.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT ai, bi, count(*) AS n FROM (SELECT a.id AS ai, b.id AS bi, a.g AS ag, b.g AS bg FROM sw.dbo.sw_a a, sw.dbo.sw_b b) d WHERE ST_Intersects(d.ag, d.bg) GROUP BY ai, bi;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT ai, bi, count(*) AS n FROM (SELECT a.id AS ai, b.id AS bi, a.g AS ag, b.g AS bg FROM sw_off.dbo.sw_a a, sw_off.dbo.sw_b b) d WHERE ST_Intersects(d.ag, d.bg) GROUP BY ai, bi;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT ai, bi FROM sw_on EXCEPT SELECT ai, bi FROM sw_dk)), (SELECT count(*) FROM (SELECT ai, bi FROM sw_dk EXCEPT SELECT ai, bi FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM (SELECT a.id AS ai, b.id AS bi FROM sw.dbo.sw_a a, sw.dbo.sw_b b) d WHERE d.ai < d.bi;
+
+query I
+SELECT sw_sent('%sw_a%sw_b%') > 0;
+----
+true
+
+# A scalar subquery's shape as an operand.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT id, count(*) AS n FROM sw.dbo.sw_a a WHERE ST_Intersects(a.g, (SELECT g FROM sw.dbo.sw_b WHERE id = 1)) GROUP BY id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT id, count(*) AS n FROM sw_off.dbo.sw_a a WHERE ST_Intersects(a.g, (SELECT g FROM sw_off.dbo.sw_b WHERE id = 1)) GROUP BY id;
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_dk) >= 0, (SELECT count(*) FROM (SELECT id FROM sw_on EXCEPT SELECT id FROM sw_dk)), (SELECT count(*) FROM (SELECT id FROM sw_dk EXCEPT SELECT id FROM sw_on)), sw_sent('%__mssql_sp%'), sw_sent('%sw_a%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+SELECT count(*) FROM sw.dbo.sw_a a WHERE a.id < (SELECT id FROM sw.dbo.sw_b WHERE id = 7);
+
+query I
+SELECT sw_sent('%sw_a%sw_b%') > 0;
+----
+true
+
+# Two columns of one table: pushed whole -- SRID 0 against 4326, the bow tie made valid.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_on AS SELECT id, count(*) AS n FROM sw.dbo.sw_p WHERE ST_Intersects(g, h) GROUP BY id;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_dk AS SELECT id, count(*) AS n FROM sw_off.dbo.sw_p WHERE ST_Intersects(g, h) GROUP BY id;
+
+query IIII
+SELECT (SELECT count(*) FROM sw_dk) > 0, (SELECT count(*) FROM (SELECT id FROM sw_on EXCEPT SELECT id FROM sw_dk)), (SELECT count(*) FROM (SELECT id FROM sw_dk EXCEPT SELECT id FROM sw_on)), sw_sent('%sw_p%__mssql_sp1_%STIntersects%') > 0;
+----
+true	0	0	true
+
+# A DELETE ... USING: DuckDB decides, the rows deleted by key; the control (a plain predicate, no row deleted) goes whole.
+statement ok
+SELECT sw_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sw_keep AS SELECT id FROM sw_off.dbo.sw_d d WHERE NOT EXISTS (SELECT 1 FROM sw_off.dbo.sw_b b WHERE ST_Intersects(d.g, b.g));
+
+statement ok
+DELETE FROM sw.dbo.sw_d USING sw.dbo.sw_b b WHERE ST_Intersects(sw_d.g, b.g);
+
+query IIIII
+SELECT (SELECT count(*) FROM sw_keep) < 300, (SELECT count(*) FROM (SELECT id FROM sw_off.dbo.sw_d EXCEPT SELECT id FROM sw_keep)), (SELECT count(*) FROM (SELECT id FROM sw_keep EXCEPT SELECT id FROM sw_off.dbo.sw_d)), sw_sent('%DELETE%__mssql_sp%'), sw_sent('%DELETE%sw_d%sw_b%');
+----
+true	0	0	0	0
+
+statement ok
+DELETE FROM sw.dbo.sw_d USING sw.dbo.sw_b b WHERE sw_d.id = b.id + 100000;
+
+query I
+SELECT sw_sent('%DELETE%sw_d%sw_b%') > 0;
+----
+true
 
 # --- a geography column in its planar form, longitude / latitude as DuckDB reads it: the FullGlobe (NULL in DuckDB)
 # out, the invalid polygon made valid.
@@ -1190,4 +1401,4 @@ SELECT (SELECT count(*) FROM (SELECT id FROM sw_off.dbo.sw_a EXCEPT SELECT id FR
 0	0
 
 statement ok
-SELECT mssql_exec('sw', 'DROP TABLE IF EXISTS dbo.sw_a; DROP TABLE IF EXISTS dbo.sw_b; DROP TABLE IF EXISTS dbo.sw_y; DROP TABLE IF EXISTS dbo.sw_x');
+SELECT mssql_exec('sw', 'DROP TABLE IF EXISTS dbo.sw_a; DROP TABLE IF EXISTS dbo.sw_b; DROP TABLE IF EXISTS dbo.sw_y; DROP TABLE IF EXISTS dbo.sw_x; DROP TABLE IF EXISTS dbo.sw_d; DROP TABLE IF EXISTS dbo.sw_p');

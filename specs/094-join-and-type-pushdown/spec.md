@@ -568,9 +568,23 @@ is exact for each of them.
   second rebuilt in the first's SRID where they differ. Vetoed in an aggregate's argument (T-SQL refuses its
   subquery, 130) and in a MERGE; a constant the write kernel refuses (a non-finite coordinate) vetoes the statement. The predicate's subquery returns the method's bit (NULL for a NULL
   shape), compared with 1, so `NOT` is three-valued as in DuckDB. `ST_Crosses` vetoed. Measured: on shapes away from
-  each other's boundaries every predicate, either order, a join of SRID 0 and 4326 columns, a geography and a DELETE
+  each other's boundaries every predicate, either order, two columns of SRID 0 and 4326 in one table, a geography and a DELETE
   answer as DuckDB; on X4's boundary rows the server's answer, recorded in `test/sql/spatial/spatial_writer.test`.
   A plain filtered scan does not gain from going whole (`SelectGains`), so it keeps P2a's superset and DuckDB's answer.
+- **Review of P2b (oluies; owner, 2026-12-17).**
+  - **A join's spatial predicate is not sent** (owner: "не отправлять предикаты пространственные в join"): two
+    columns of two relations -- ON, WHERE, a SEMI / ANTI join, a correlated EXISTS -- or of a derived table, which
+    can be a join inside. The server tests it on every pair of rows the join forms, and with no index (D3) 20,000 x
+    20,000 rows are 400M method calls, about two hours of CPU by X4, where DuckDB's spatial join takes a fraction
+    of a second (and, with P3, sends the build side's box with the probe scan). The gain check cannot catch it:
+    `mssql_pushdown_join_rows_threshold` compares the largest input, and an aggregate counts as reducing. An
+    equality beside it bounds the pairs only when it covers a key (a `region` leaves every pair within a region),
+    so it does not let the predicate go either. A correlated column or a subquery's value as an operand is
+    vetoed alike. Two columns of one table or view are one test a row, and go (a view's rows may be a join's
+    pairs, but DuckDB would read them all as well).
+  - DML stays native: a DELETE / UPDATE pushed whole gets the server's answer, which on a boundary can differ from
+    the SELECT that previews it (that SELECT, a plain filter, takes the scan path and DuckDB's answer: a point
+    within 1e-7 of a box's edge is outside for DuckDB's `&&`, inside for the server's). Stated in the docs.
 
 ### D4 (P3): a bbox hint for a spatial join
 

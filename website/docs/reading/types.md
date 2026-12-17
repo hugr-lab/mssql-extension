@@ -288,12 +288,20 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   not used. `SET mssql_spatial_pushdown = false` reads every row. `ST_Disjoint`, `NOT ST_Intersects(…)`, a
   test between two columns and an empty constant run in DuckDB.
 - In a query sent to the server whole (an aggregate, a join, a `DELETE`; remote pushdown, on by default) these
-  predicates, `ST_Disjoint` and a join on two spatial columns are the server's own methods (`STIntersects` and
+  predicates, `ST_Disjoint` and a test between two spatial columns of one table are the server's own methods (`STIntersects` and
   the others), so the answer is SQL Server's: the same as DuckDB's on shapes away from each other's boundaries,
   possibly not on a boundary -- a point exactly on a line, a point within 1e-7 of a box's edge for `&&`,
   coordinates of 1e-300, an invalid shape (which the server makes valid first), a curve inside a
   `GEOMETRYCOLLECTION` (NULL in DuckDB). A `geography` is compared in the plane, as DuckDB reads it. `ST_Crosses` stays in DuckDB. `SET mssql_spatial_pushdown = false` keeps every
   spatial predicate in DuckDB.
+  - **A `DELETE` / `UPDATE` can touch rows the `SELECT` previewing it does not show.** `SELECT … WHERE g && box`
+    alone takes the scan path and gets DuckDB's answer; `DELETE … WHERE g && box` goes to the server whole and gets
+    its answer. On a boundary they can differ: `POINT (10.00000005 5)` is outside the box 0..10 for DuckDB's `&&`
+    and inside for the server's. `SET mssql_spatial_pushdown = false` makes the `DELETE` DuckDB's too.
+  - A join on a spatial predicate -- between columns of two tables, `ON ST_Intersects(a.g, b.g)`, with an equality
+    beside it or not -- runs in DuckDB: the server would test it on every pair of rows, with no index. Two
+    columns of one table (or view) go to the server; through a subquery or CTE, or with a subquery's shape as
+    an operand, the test runs in DuckDB.
 - Any other filter, an `ORDER BY` or a key on a spatial column runs in DuckDB, never on the server. `IS NULL` /
   `IS NOT NULL` and `count(g)` go to the server, which answers by the real values: under `'geometry'` a
   curve is not NULL there, so `WHERE g IS NULL` (a `DELETE` too) leaves it alone, and `count(g)` counts it.
