@@ -1,0 +1,12 @@
+# Spec 088 acceptance 8: the schema events of columnstore_rebuild_over (columnstore_rebuild.sql's full, then
+# columnstore_rebuild_changes.sql's differential), the objects not ms-shipped, ordered by name:
+# change_type|name|partitions. compare_rows.sh checks them on every version (the oracle lane). Kept out of gen/, whose
+# files key the lane's stored backups. mssql_backup_columnstore_rebuild.test pins the committed 2022 pair with their
+# reasons.
+table_reload|cs_empty|NULL
+table_reload|cs_from_heap|NULL
+table_reload|cs_part|[2]
+table_reload|cs_slide|NULL
+table_reload|cs_to_heap|NULL
+table_truncated|cs_trunc|[1]
+table_reload|cs_whole|[1]

@@ -27,12 +27,24 @@ OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over sparse_over clr_type
 # rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
 # (spec 086 PR 6) on 2025's. Not added to a QUIET='' / OVERLAYS='' (nothing compared).
 QUIET_CS="${QUIET_CS-columnstore_full columnstore_more_full columnstore_rebuild_full}"
+QUIET_GATED="${QUIET_GATED-columnstore_gated_full}"  # 2022 and 2025: the version-gated columnstore cells (task 8)
 QUIET_2025="${QUIET_2025-vector_full json_full}"
 OVERLAYS_CS="${OVERLAYS_CS-columnstore_more_over columnstore_rebuild_over}"
 OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over}"
+# Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
+# version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
+# WHOLE_2025 adds 2025's.
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered}"
+WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
+of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
+	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
+}
 QUIET_REQUIRED=""
 [ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_CS}"; QUIET_REQUIRED="${QUIET_CS}"; }
 [ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS}"
+if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
+	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_GATED}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_GATED}"; }
+fi
 if [ "${VERSION}" = 2025 ]; then
 	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_2025}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_2025}"; }
 	[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_2025}"
@@ -57,7 +69,12 @@ export MSSQL_SA_PASSWORD="${SA_PASSWORD}" SQLCMDPASSWORD="${SA_PASSWORD}"
 export MSSQL_ROWS_PASSWORD="${SA_PASSWORD}" MSSQL_ROWS_PORT="${PORT}" MSSQL_ROWS_DATABASE=cmp
 
 echo ">> starting ${IMAGE} as ${CONTAINER} on port ${PORT}"
-id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD -p "127.0.0.1:${PORT}:1433" "${IMAGE}")"
+# MSSQL_MEMORY_LIMIT_MB, when set, caps the server's memory, as gen/generate.sh's (a host whose Docker memory other
+# containers hold); unset, as in CI, the server's default.
+memory=()
+[ -z "${MSSQL_MEMORY_LIMIT_MB:-}" ] || memory=(-e MSSQL_MEMORY_LIMIT_MB)
+id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD ${memory[@]+"${memory[@]}"} \
+	-p "127.0.0.1:${PORT}:1433" "${IMAGE}")"
 cleanup() { docker rm -f "${id}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker start "${id}" >/dev/null
@@ -104,7 +121,12 @@ while IFS='|' read -r name files; do
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
 	fi
-	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" "${local_files}"; then
+	whole="$(of_set "${name}" "${WHOLE}")"
+	if [ "${VERSION}" = 2025 ]; then
+		more="$(of_set "${name}" "${WHOLE_2025}")"
+		whole="${whole}${whole:+${more:+,}}${more}"
+	fi
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --whole "${whole}" "${local_files}"; then
 		compared=$((compared + 1))
 	else
 		failed=$((failed + 1))
@@ -155,10 +177,10 @@ stage_set() {
 		local_files="${local_files:+${local_files},}${DIR}/${f}"
 	done
 }
-# Every set QUIET_CS / QUIET_2025 add must be there, as every pair: a fixture that failed to generate is a failure.
+# Every set QUIET_CS / QUIET_GATED / QUIET_2025 add must be there, as every pair: a fixture that failed to generate is a failure.
 for want in ${QUIET_REQUIRED}; do
 	if ! awk -F'|' -v n="${want}" '$1 == n { found = 1 } END { exit !found }' "${DIR}/sets.txt"; then
-		echo "ERROR: ${want} is not in ${DIR}/sets.txt (QUIET_CS / QUIET_2025 expect it on ${VERSION})" >&2
+		echo "ERROR: ${want} is not in ${DIR}/sets.txt (QUIET_CS / QUIET_GATED / QUIET_2025 expect it on ${VERSION})" >&2
 		failed=$((failed + 1))
 	fi
 done
@@ -193,7 +215,12 @@ if [ -f "${DIR}/overlays.txt" ]; then
 			docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 			continue
 		fi
-		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --diff "${diff_files}" "${full_files}"; then
+		# Spec 088 acceptance 8 on every version (task 8's leftover): a pair with an events/<name>.events file gives those
+		# schema events between its two backups, besides its rows. Not under gen/, whose files key the lane's stored
+		# backups: a golden changed alone regenerates nothing.
+		events=()
+		[ ! -f "${HERE}/events/${name}.events" ] || events=(--events "${HERE}/events/${name}.events")
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" ${events[@]+"${events[@]}"} --diff "${diff_files}" "${full_files}"; then
 			compared=$((compared + 1))
 		else
 			failed=$((failed + 1))
@@ -225,9 +252,6 @@ fi
 FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full}"
 FUZZY_OVERLAYS="${FUZZY_OVERLAYS-fuzzy_over}"
 FUZZY_FLAGGED_EQUAL="${FUZZY_FLAGGED_EQUAL-tail_window_full=dbo.rebuilt}"
-of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
-	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
-}
 fuzzy_compare() {	# $1 = what, then compare_rows.py's arguments
 	local what="$1"
 	shift

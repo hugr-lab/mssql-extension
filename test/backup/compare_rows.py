@@ -230,6 +230,15 @@ def main():
     parser.add_argument("--recovery", action="store_true",
                         help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
                              "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
+    parser.add_argument("--whole", default="",
+                        help="tables (schema.table, comma-separated) the set must compare whole: listed, not skipped, "
+                             "no column left out -- a version-gated cell that became unreadable fails, not passes with "
+                             "the rest (the review of #793)")
+    parser.add_argument("--events", default="",
+                        help="with --diff: a file of the schema events mssql_backup_schema_changes must give between "
+                             "the full and the differential, one `change_type|name|partitions` a line of the objects "
+                             "not ms-shipped, ordered by name, a NULL name or partitions as NULL (spec 088 acceptance 8 "
+                             "on every version: task 8's leftover)")
     parser.add_argument("--fuzzy", action="store_true",
                         help="a backup taken under load: check each table's fuzzy_status against whether it differs")
     parser.add_argument("--flagged-equal", default="",
@@ -260,7 +269,8 @@ def main():
 
     ok, tables = session.query(
         f"SELECT schema_name, table_name, shape, decodable, reason, fuzzy_status, open_transactions, stale_transactions, "
-        f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id}} "
+        f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id, "
+        f"'duckdb_type': c.duckdb_type}} "
         f"FOR c IN columns]) AS columns "
         # The user tables, which the RESTOREd database gives through TYPE mssql (a system or internal table is
         # read through the DAC only); compare_catalog.py reads every other table whole.
@@ -286,11 +296,16 @@ def main():
             for s_, t_ in sorted(theirs - ours):
                 failures.append(f"{s_}.{t_}: in the RESTOREd database, not in the recovered catalog")
     statuses = {}
+    whole = {t for t in args.whole.split(",") if t}
+    listed = set()
     for t in tables:
         schema, table = t["schema_name"], t["table_name"]
         where = f"{schema}.{table}"
+        listed.add(where)
         if t["decodable"] in (False, "false"):
             print(f"  skip {where}: {t['reason']}")
+            if where in whole:
+                failures.append(f"{where}: to be compared whole, and skipped: {t['reason']}")
             continue
         columns = json.loads(t["columns"]) if isinstance(t["columns"], str) else t["columns"]
         cols = [c["name"] for c in columns if c["decodable"] and c["reason"] is None]
@@ -312,6 +327,8 @@ def main():
                 print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
                 continue
         left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
+        if where in whole and left_out:
+            failures.append(f"{where}: to be compared whole, and columns are left out ({left_out})")
         while True:
             if not cols:
                 failures.append(f"{where}: no column left to compare ({left_out})")
@@ -412,7 +429,8 @@ def main():
                     if not c["decodable"]:
                         continue
                     kind, name = int(c["system_type_id"]), ident(c["name"])
-                    if kind in (34, 165, 173):
+                    if kind in (34, 165, 173) and c.get("duckdb_type") == "BLOB":
+                        # Not a vector (system type 165 too, read as FLOAT[n]): it holds 7,992 bytes at most.
                         longs.append(f"octet_length({name}) > 8000")
                     elif kind in (99, 231, 239):
                         longs.append(f"length({name}) > 4000")
@@ -543,6 +561,23 @@ def main():
     if args.fuzzy:
         print(f"compare_rows: fuzzy_status of the tables compared: "
               f"{', '.join(f'{n} {k}' for k, n in sorted(statuses.items())) or 'none'}")
+    for w in sorted(whole - listed):
+        failures.append(f"{w}: to be compared whole, and not in the backup")
+    if args.events:
+        # The events are the reader's view of two catalogs, the same on every server version for the same script
+        # (measured on 2022 and 2025; 2017 and 2019 by this check): what the importer applies before the rows.
+        want = [line for line in open(args.events, encoding="utf-8").read().splitlines()
+                if line and not line.startswith("#")]
+        ok, events = session.query(
+            "SELECT change_type || '|' || coalesce(name, 'NULL') || '|' || coalesce(CAST(partitions AS VARCHAR), 'NULL') "
+            "AS e "
+            f"FROM mssql_backup_schema_changes({paths}{opts}) WHERE NOT is_ms_shipped ORDER BY name, change_type")
+        got = [e["e"] for e in events] if ok else None
+        if got != want:
+            failures.append(f"schema events: {events.splitlines()[0] if not ok and events else got}, expected {want} "
+                            f"({args.events})")
+        else:
+            print(f"  ok   schema events: {len(got)} as {args.events} lists")
     if args.recovery:
         print(f"compare_rows: recovered (restore mode); unrecoverable, not compared: "
               f"{', '.join(unrecoverable) or 'none'}")

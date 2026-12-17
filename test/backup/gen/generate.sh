@@ -65,7 +65,9 @@
 # 8: a REBUILD of a partition and of a table, a heap made a columnstore and one made a heap, a TRUNCATE; none for a
 # sliding window, a REORGANIZE, a rowstore's REBUILD), then columnstore_rebuild_changes.sql's differential
 # (columnstore_rebuild_full, columnstore_rebuild_diff, paired as columnstore_rebuild_over); every version; committed under
-# test/data/backup/columnstore);
+# test/data/backup/columnstore); columnstore_gated.sql, the version matrix's gated cells (spec 088 task 8: an ordered
+# clustered columnstore, 2022 on; json and vector in one, 2025; columnstore_gated_full, skipped below 2022, compared in
+# the oracle lane, not committed);
 # tail_window.sql, changes made at known points of a backup's copy -- the backup written into a FIFO this
 # script reads, held in its first data pass and inside its second (review of #591: tail_window_full, compared
 # with its RESTORE as compare_rows.sh's FUZZY; committed under test/data/backup/tail_window, made by its
@@ -119,7 +121,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -148,7 +150,11 @@ export MKPASS PVKPASS
 echo ">> starting ${IMAGE} as ${CONTAINER}"
 # Created, then started: the trap is set on the container we created (by its id, so a container of
 # that name that is not ours is never removed), before a start that may fail.
-id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD "${IMAGE}")"
+# MSSQL_MEMORY_LIMIT_MB, when set, caps the server's memory (SQL Server's own variable): on a host whose Docker memory
+# other containers hold, a server sized at 80% of it was killed mid-script (exit 137). Unset, as in CI: its default.
+memory=()
+[ -z "${MSSQL_MEMORY_LIMIT_MB:-}" ] || memory=(-e MSSQL_MEMORY_LIMIT_MB)
+id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD ${memory[@]+"${memory[@]}"} "${IMAGE}")"
 cleanup() { docker rm -f "${id}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker start "${id}" >/dev/null
@@ -225,11 +231,13 @@ for f in "${HERE}"/*.sql; do
 	# rewritten (before_2022.py), so their sets are made on 2017 and 2019 too; from 2022 on copied as they are, byte for
 	# byte (the review of #765: not through python, its locale or its newlines). Not columnstore_window's (spec 090 PR
 	# 4), written for every version as they are: no python on the host for them (the review of #765, after its
-	# rebase). Written straight into the container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops
-	# the run where the rewrite refuses).
+	# rebase). Nor columnstore_gated.sql (task 8's leftover), which runs from 2022 on only, its 2025 part dynamic SQL
+	# that the rewrite would refuse (every script is copied, the ones not run too). Written straight into the
+	# container, as clr_assembly.sql is (no file beside the fixtures; pipefail stops the run where the rewrite
+	# refuses).
 	rewrite=0
 	case "$(basename "${f}")" in
-	columnstore_window*.sql) ;;
+	columnstore_window*.sql | columnstore_gated.sql) ;;
 	columnstore*.sql) [ "${major}" -ge 16 ] || rewrite=1 ;;
 	esac
 	if [ "${rewrite}" = 1 ]; then
@@ -280,6 +288,12 @@ for fixture in ${FIXTURES}; do
 		# whose rowgroups its tail changes until the ROW / PAGE redo (the other half of PR 4): compare_rows.sh's
 		# RECOVERY would have every one of them unrecoverable.
 		echo ">> skipping ${fixture}.sql: SQL Server ${major}'s columnstore catalog is compressed (2019 on)"
+		continue
+	fi
+	if [ "${major}" -lt 16 ] && [ "${fixture}" = columnstore_gated ]; then
+		# Spec 088 task 8's leftover: the version matrix's gated cells -- an ordered columnstore (2022 on), json and
+		# vector in one (2025, inside the script): an older server has none.
+		echo ">> skipping ${fixture}.sql: SQL Server ${major} has no ordered columnstore (2022 on)"
 		continue
 	fi
 	if [ "${major}" -lt 17 ] && { [ "${fixture}" = vector ] || [ "${fixture}" = json ]; }; then
@@ -530,6 +544,11 @@ for fixture in ${FIXTURES}; do
 		run_sql columnstore_rebuild_changes.sql
 		sets+=("columnstore_rebuild_full|columnstore_rebuild_full.bak" "columnstore_rebuild_diff|columnstore_rebuild_diff.bak")
 		overlays+=("columnstore_rebuild_over|columnstore_rebuild_full|columnstore_rebuild_diff")
+		;;
+	columnstore_gated)
+		# Spec 088 task 8's leftover: an ordered clustered columnstore (2022 on), json and vector ones (2025); compared
+		# with its RESTORE in the oracle lane (compare_rows.sh's QUIET_GATED), not committed.
+		sets+=("columnstore_gated_full|columnstore_gated_full.bak")
 		;;
 	names)
 		# Names DuckDB holds otherwise (spec 085 PR 4b): a case-sensitive database, spaces, quotes.

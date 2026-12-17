@@ -860,11 +860,30 @@ Costs follow E5§7, without its NCCI share.
    alone, a rowgroup whose metadata bound is narrower than its values passed while the column's extreme lay in another
    rowgroup), against the same counted over the scan under a LIMIT.
 
-   Left of task 8 (the review of #765):
-   - the matrix's version-gated cells: no fixture holds an ordered CCI (2022 on) or a `json` / `vector` column in a
-     CCI (2025), so acceptance 1 holds for the scripts' tables on every version, not yet for those cells;
-   - acceptance 8's schema events (`table_reload`, `table_truncated`) are checked on 2022's and 2025's sets only:
-     on 2017 / 2019 the lane compares `columnstore_rebuild_over`'s rows, not its events.
+   Left of task 8 (the review of #765), **built 2026-12-17**:
+   - **The matrix's version-gated cells.** Fixture `columnstore_gated` (`gen/columnstore_gated.sql`), made from
+     2022 on and compared with its RESTORE in the lane (`compare_rows.sh`'s QUIET_GATED, required on 2022 and 2025;
+     not committed):
+     - an ordered CCI (`ORDER (k)`, 2022 on) over 150,000 rows out of order, a delete bitmap and a delta store beside
+       it;
+     - on 2025, a CCI of `json` documents and NULLs, and one of float32 and float16 vectors and NULLs.
+     The reader reads every column (json as JSON, the vectors as FLOAT[n]). Each table is compared whole
+     (`compare_rows.py --whole`, the sh's WHOLE / WHOLE_2025): a table skipped, or a column left out, fails the set,
+     so a gated cell that became unreadable cannot pass with the rest (the review of #793). The script's header still
+     names QUIET_2025 beside QUIET_GATED (the review's nit): fixed with the next change under `gen/`, whose files key the
+     lane's stored backups, so as not to regenerate every version for a comment.
+     - Measured locally: equal to the RESTOREd database on 2022 (149,850 rows) and on 2025 (155,850 rows, the bounds
+       check of 7c included).
+     - The json rows go in 100 a statement: 3,000 in one `INSERT ... SELECT` made 2025's server (the pinned image,
+       emulated on an arm64 host) end in an access violation; 100 at a time do not.
+   - **Acceptance 8's schema events on every version.** `compare_rows.py --events` checks
+     `mssql_backup_schema_changes` of an overlay against `test/backup/events/<overlay>.events`; `compare_rows.sh` passes
+     it when the file exists. The file is kept out of `gen/`, whose files key the lane's stored backups.
+     `columnstore_rebuild_over.events` lists the seven events of the committed 2022 pair.
+     - Measured locally on 2019: the same seven events, every table equal.
+     - 2017 is the lane's: its image does not start under emulation.
+   - `generate.sh` and `compare_rows.sh` pass `MSSQL_MEMORY_LIMIT_MB` to their server when it is set. On a host whose
+     Docker memory other containers hold, a server sized at 80% of it was killed mid-script.
 9. E11's remainder — done 2026-11-28 (`experiments/E11-columnstore-diff.md`):
    - a tail holding only a REORGANIZE: `stale`, counted through the FORMAT_PAGE images (D6);
    - three held placements, each a consistent copy (D6);
