@@ -1711,7 +1711,11 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 				const PageStore &store = data.Store();
 				const std::string what = data.schema + "." + data.table + "'s delete bitmap";
 				// Its pages by the scan's policy: one taken into use while the backup ran holds deletes the copy has
-				// not (the tail has them): passed over under 'warn' / 'ignore', the rows read as of the copy.
+				// not (the tail has them): passed over under 'warn' / 'ignore', the rows read as of the copy. A
+				// recovered one's (spec 090 PR 4: its records redone) as the rowstore's pages are: a page the tail
+				// last laid out for no rows -- the interior page its root's split leaves -- is passed over, not
+				// taken for one the copy missed (measured: columnstore_window's cs_bitmap_split, refused under
+				// fuzzy := 'error' without it).
 				columnstore::DeleteBitmap::PageReader read = [&](const SysAllocUnit &unit, const PagePointer &at,
 																 Page &out) {
 					try {
@@ -1721,6 +1725,10 @@ bool ClaimUnit(ClientContext &context, const ScanBindData &data, ScanGlobalState
 							ThrowPendingOrFormat(context, data.catalog->opened, e);
 						}
 					} catch (PendingPageError &e) {
+						if (data.recovered && !dynamic_cast<UnreadablePageError *>(&e) &&
+							data.Store().Recovered()->Meta().rowless.count(RecoveredPages::Key(at.file, at.page))) {
+							return false;
+						}
 						PassOverPending(context, data, global, e, "a page of its delete bitmap");
 					}
 					return false;

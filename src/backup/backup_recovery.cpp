@@ -2698,9 +2698,12 @@ char KeyOrder(const PhysicalColumn &c, bool fixed) {
 
 // Spec 090 PR 4: a clustered columnstore's rowset `rowset` by its role (spec 088's cs_catalog, as the model holds it):
 // its columnstore rowset (a partition's: no pages in row, its segments and dictionaries in its LOB unit), a delta
-// store (a rowgroup's ds_hobtid; `delta` set to that rowgroup), or neither -- its delete bitmap.
-bool IsColumnstoreRowset(const CatalogTable &t, uint64_t rowset, const CatalogRowgroup *&delta) {
+// store (a rowgroup's ds_hobtid; `delta` set to that rowgroup), or neither -- its delete bitmap (`bitmap` set to the
+// partition whose it is), or a rowset of no role its catalog names.
+bool IsColumnstoreRowset(const CatalogTable &t, uint64_t rowset, const CatalogRowgroup *&delta,
+						 const CatalogPartition *&bitmap) {
 	delta = nullptr;
+	bitmap = nullptr;
 	for (const auto &p : t.partitions) {
 		if (p.rowset_id == rowset) {
 			return true;
@@ -2708,6 +2711,7 @@ bool IsColumnstoreRowset(const CatalogTable &t, uint64_t rowset, const CatalogRo
 		for (const auto &g : p.rowgroups) {
 			delta = g.delta_store == rowset ? &g : delta;
 		}
+		bitmap = p.delete_bitmap != 0 && p.delete_bitmap == rowset ? &p : bitmap;
 	}
 	return delta != nullptr;
 }
@@ -2727,23 +2731,27 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 		// Spec 090 PR 4: a clustered columnstore is recovered as its rowsets are stored (spec 088 D6). Its columnstore
 		// rowset's units hold no rows but in LOB pages -- the segments and dictionaries, which the tuple mover and a
 		// compression write as LOB records or page images (E11) -- and are redone and undone physically; each delta
-		// store is a clustered rowstore keyed by its hidden int (rscolid 0), undone by it; its delete bitmap is
-		// PAGE-compressed, guarded with the other compressed rowsets. One its catalog does not describe (its rowgroups
-		// not read: pass 1 could not recover syscsrowgroups, 2017's compressed one) is guarded whole, read as copied.
+		// store is a clustered rowstore keyed by its hidden int (rscolid 0), undone by it; its delete bitmap a
+		// PAGE-compressed clustered rowstore keyed by (rowgroup, tuple), redone and undone as any PAGE unit (PR 4c).
+		// One its catalog does not describe (its rowgroups not read: pass 1 could not recover syscsrowgroups) is
+		// guarded whole, read as copied.
 		if (t.shape == TableShape::Columnstore && !t.decodable) {
 			guarded[auid] = name + ": a clustered columnstore its catalog does not describe (" + t.reason + ")";
 			continue;
 		}
 		const CatalogRowgroup *delta = nullptr;
-		const bool columnstore = t.shape == TableShape::Columnstore && IsColumnstoreRowset(t, u.unit.owner_id, delta);
-		if (t.shape == TableShape::Columnstore && !columnstore && u.compression == 2) {
-			guarded[auid] = name +
-							": a clustered columnstore's delete bitmap (PAGE compression: redo of compressed "
-							"records is not built)";
+		const CatalogPartition *bitmap = nullptr;
+		const bool columnstore =
+			t.shape == TableShape::Columnstore && IsColumnstoreRowset(t, u.unit.owner_id, delta, bitmap);
+		// Its delete bitmap: a clustered rowstore keyed by its own (rowgroup, tuple), PAGE-compressed -- redone and
+		// undone as any PAGE unit (PR 4c), by its layout (CatalogPartition::delete_bitmap_layout). One whose layout
+		// could not be had is guarded for its records alone, exact as copied where the tail holds none of them.
+		if (bitmap && bitmap->delete_bitmap_layout == CatalogRowgroup::NO_LAYOUT) {
+			guarded[auid] = name + ": a clustered columnstore's delete bitmap of no layout its catalog describes";
 			plan.guarded_by_records.insert(auid);
 			continue;
 		}
-		if (t.shape == TableShape::Columnstore && !columnstore) {
+		if (t.shape == TableShape::Columnstore && !columnstore && !bitmap) {
 			guarded[auid] = name + ": a clustered columnstore's rowset of no role its catalog names";
 			continue;
 		}
@@ -2772,10 +2780,12 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 				partition = p.rowset_id == u.unit.owner_id ? &p : partition;
 			}
 			try {
-				if (!partition && !delta) {
+				if (!partition && !delta && !bitmap) {
 					throw FormatError("no partition of rowset " + std::to_string(u.unit.owner_id));
 				}
-				const RowsetLayout &layout = delta ? t.layouts[delta->layout] : t.Layout(*partition);
+				const RowsetLayout &layout = delta	  ? t.layouts[delta->layout]
+											 : bitmap ? t.layouts[bitmap->delete_bitmap_layout]
+													  : t.Layout(*partition);
 				if (r.cd != (layout.compression == 1 || layout.compression == 2) ||
 					r.paged != (layout.compression == 2)) {
 					throw FormatError("its rowset's compression is " + std::to_string(u.compression) +

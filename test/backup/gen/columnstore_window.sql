@@ -8,8 +8,14 @@
 --   cs_reorg_big   the same over 60,000 rows of varied values (larger segments)
 --   cs_bulk        an INSERT ... WITH (TABLOCK) of 110,000 rows: a rowgroup compressed directly
 --   cs_new_delta   a compressed rowgroup and no delta store: an INSERT makes one (its sysrowsets / sysallocunits rows)
---   cs_bitmap      rows deleted from a compressed rowgroup: its delete bitmap (PAGE-compressed) -- unrecoverable until
---                  spec 090 PR 4's PAGE redo (compare_rows.sh's RECOVERY_UNRECOVERABLE)
+--   cs_bitmap      rows deleted from a compressed rowgroup: its delete bitmap (PAGE-compressed, one page), redone as a
+--                  PAGE unit by its (rowgroup, tuple) key (spec 090 PR 4c); the open transaction deletes 100 more on
+--                  that page, undone (the review of #799)
+--   cs_bitmap_split 3,000 rows deleted from a compressed rowgroup of 12,000: its delete bitmap, one page at the copy
+--                  (12 rows deleted before the backup), grows to a few pages in the tail and its root splits (an
+--                  interior page laid out with no rows: the review of the delete bitmap's redo); the open transaction
+--                  deletes 1,000 more across the split pages, its inserts splitting them again (moving tuples it
+--                  inserted), undone
 --   cs_static      a compressed rowgroup, a delete bitmap and a delta store, none changed in the tail: recovered, its
 --                  bitmap exact as copied
 --   cs_open        the open transaction's inserts, deletes and updates in its OPEN delta store: as before
@@ -56,6 +62,8 @@ CREATE TABLE dbo.cs_bulk (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NUL
 CREATE TABLE dbo.cs_new_delta (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NULL,
 	INDEX cci CLUSTERED COLUMNSTORE);
 CREATE TABLE dbo.cs_bitmap (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NULL, INDEX cci CLUSTERED COLUMNSTORE);
+CREATE TABLE dbo.cs_bitmap_split (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NULL,
+	INDEX cci CLUSTERED COLUMNSTORE);
 CREATE TABLE dbo.cs_static (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NULL, INDEX cci CLUSTERED COLUMNSTORE);
 CREATE TABLE dbo.cs_open (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NULL, INDEX cci CLUSTERED COLUMNSTORE);
 CREATE TABLE dbo.cs_open_bulk (id int NOT NULL, v int NOT NULL, s varchar(24) NOT NULL,
@@ -70,15 +78,19 @@ INSERT INTO dbo.cs_open SELECT id, v, s FROM dbo.src WHERE id <= 2000 OPTION (MA
 -- second.
 INSERT INTO dbo.cs_new_delta SELECT id, v, s FROM dbo.src WHERE id <= 5000 OPTION (MAXDOP 1);
 INSERT INTO dbo.cs_bitmap SELECT id, v, s FROM dbo.src WHERE id <= 5000 OPTION (MAXDOP 1);
+INSERT INTO dbo.cs_bitmap_split SELECT id, v, s FROM dbo.src WHERE id <= 12000 OPTION (MAXDOP 1);
 INSERT INTO dbo.cs_static SELECT id, v, s FROM dbo.src WHERE id <= 5000 OPTION (MAXDOP 1);
 ALTER INDEX cci ON dbo.cs_new_delta REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 ALTER INDEX cci ON dbo.cs_new_delta REORGANIZE;
 ALTER INDEX cci ON dbo.cs_bitmap REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 ALTER INDEX cci ON dbo.cs_bitmap REORGANIZE;
+ALTER INDEX cci ON dbo.cs_bitmap_split REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+ALTER INDEX cci ON dbo.cs_bitmap_split REORGANIZE;
 ALTER INDEX cci ON dbo.cs_static REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
 ALTER INDEX cci ON dbo.cs_static REORGANIZE;
--- cs_static's delete bitmap and delta store, before the backup.
+-- cs_static's delete bitmap and delta store, before the backup; cs_bitmap_split's one page.
 DELETE FROM dbo.cs_static WHERE id % 50 = 0;
+DELETE FROM dbo.cs_bitmap_split WHERE id % 1000 = 7;
 INSERT INTO dbo.cs_static SELECT id, v, s FROM dbo.src WHERE id BETWEEN 5001 AND 5200 OPTION (MAXDOP 1);
 GO
 -- Last, so its extents are the file's highest: the second pass copies them again (tail_window's filler).

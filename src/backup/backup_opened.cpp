@@ -1148,7 +1148,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 		if (stage->guarded.count(u) && KeepsFromRecovery(*stage, u)) {
 			// A unit guarded and changed by the tail: the table is read as copied whatever its other units' recovery
 			// would say (BindCoverage), so none of them is recovered (spec 090 PR 4: a clustered columnstore whose
-			// delete bitmap the tail changed).
+			// delete bitmap, of no layout its catalog describes, the tail changed).
 			return nullptr;
 		}
 	}

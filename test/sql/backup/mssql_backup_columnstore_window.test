@@ -12,13 +12,15 @@ require mssql
 statement ok
 SET VARIABLE cw = 'test/data/backup/columnstore_window/columnstore_window_full.bak'
 
-# Every clustered columnstore recovered but cs_bitmap: its delete bitmap (PAGE-compressed, whose redo is not built)
-# changed in the tail, so it is read as copied, D11's status said. cs_static's bitmap, untouched, is exact as copied.
+# Every clustered columnstore recovered, cs_bitmap too: its delete bitmap (PAGE-compressed) changed in the tail, and
+# it is redone as any PAGE unit (spec 090 PR 4c), by its own (rowgroup, tuple) layout. cs_static's, untouched, is
+# exact as copied.
 query II
 SELECT table_name, fuzzy_status FROM mssql_backup_tables(getvariable('cw'), recovery := true)
 WHERE table_name LIKE 'cs_%' ORDER BY 1
 ----
-cs_bitmap	stale
+cs_bitmap	recovered
+cs_bitmap_split	recovered
 cs_bulk	recovered
 cs_delta	recovered
 cs_new_delta	recovered
@@ -85,14 +87,15 @@ SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvaria
 ----
 5100	13007550	255005989	37483
 
-# Untouched by the tail, its delete bitmap guarded: exact as copied.
+# Untouched by the tail, its delete bitmap too: exact as copied.
 query IIII
 SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_static',
 	recovery := true, fuzzy := 'error')
 ----
 5100	13270100	254877063	37497
 
-# The transaction open at LastLSN undone: its delta-store rows by their hidden key, its bulk load's rowgroup.
+# The transaction open at LastLSN undone: its delta-store rows by their hidden key, its bulk load's rowgroup (its
+# delete-bitmap rows: cs_bitmap and cs_bitmap_split below).
 query IIII
 SELECT count(*), sum(id), sum(v), sum(length(s)) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_open',
 	recovery := true, fuzzy := 'error')
@@ -104,15 +107,28 @@ SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_open_bulk',
 ----
 0
 
-# The delete bitmap changed in the tail: unrecoverable until the PAGE redo -- refused under 'error', read as copied
-# (its 100 deleted rows still there) under 'ignore'.
-statement error
-SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap', recovery := true, fuzzy := 'error')
+# The delete bitmap changed in the tail, redone: the 100 rows its tail deleted (id % 50 = 1) are gone, as RESTORE has
+# them (they were there as copied: 5000), under 'error' too. The open transaction's 100 deletes on the same page
+# (id % 50 = 3) are undone: those rows stay (the review of #799).
+query II
+SELECT count(*), sum(id) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap', recovery := true,
+	fuzzy := 'error')
 ----
-delete bitmap
+4900	12254900
+
+# A delete bitmap of one page at the copy that grows to several in the tail, its root split: the interior page the
+# split lays out holds no rows and is passed over, not taken for one the copy missed (refused under 'error' before).
+# 12,000 rows less the 12 deleted before the backup and the 3,000 its tail deleted (id % 4 = 0); the open
+# transaction's 1,000 deletes across the split pages (id % 4 = 2, id <= 4000) undone, three splits of its own among
+# them (one moving tuples it inserted).
+query II
+SELECT count(*), sum(id) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap_split', recovery := true,
+	fuzzy := 'error')
+----
+8988	53933916
 
 query I
-SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap', recovery := true, fuzzy := 'ignore')
+SELECT count(*) FROM mssql_backup_scan(getvariable('cw'), 'dbo', 'cs_bitmap')
 ----
 5000
 

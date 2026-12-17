@@ -1476,8 +1476,8 @@ static void RecoveryChecks() {
 
 		// Spec 090 PR 4: a clustered columnstore's units planned by their rowsets' roles -- its columnstore rowset's
 		// (in row and LOB) physically, an OPEN delta store's keyed by its hidden NOT NULL int, a TOMBSTONE's with no
-		// key (no layout: the scan reads none of its rows) --; its delete bitmap (PAGE) and a rowset of no role
-		// guarded.
+		// key (no layout: the scan reads none of its rows), its delete bitmap (PAGE) as a CD unit keyed by its own
+		// (rowgroup, tuple) --; a rowset of no role guarded, and a delete bitmap of no layout guarded for its records.
 		{
 			CatalogModel model;
 			CatalogTable t;
@@ -1518,6 +1518,8 @@ static void RecoveryChecks() {
 			tomb.state = 4;
 			tomb.delta_store = tomb_ds;
 			part.rowgroups = {compressed, open, tomb};
+			part.delete_bitmap = bitmap;
+			part.delete_bitmap_layout = 1;
 			t.partitions.push_back(part);
 			RowsetLayout layout;
 			layout.table = "dbo.cci";
@@ -1534,6 +1536,19 @@ static void RecoveryChecks() {
 			v.null_bit = 2;
 			layout.columns = {hidden, v};
 			t.layouts.push_back(layout);
+			// The delete bitmap's own layout: (rowgroup, tuple), two NOT NULL int columns, its key, PAGE-compressed.
+			RowsetLayout bitmap_layout;
+			bitmap_layout.table = "dbo.cci's delete bitmap";
+			bitmap_layout.compression = 2;
+			PhysicalColumn rowgroup_col, tuple_col;
+			rowgroup_col.xtype = tuple_col.xtype = XTYPE_INT;
+			rowgroup_col.offset = 4;
+			tuple_col.offset = 8;
+			rowgroup_col.ordkey = 1;
+			tuple_col.ordkey = 2;
+			rowgroup_col.status = tuple_col.status = 0x80;
+			bitmap_layout.columns = {rowgroup_col, tuple_col};
+			t.layouts.push_back(bitmap_layout);
 			model.tables.push_back(t);
 			const RecoveryPlan plan = PlanRecovery(model);
 			auto kind = [&](uint64_t auid) -> std::string {
@@ -1552,15 +1567,22 @@ static void RecoveryChecks() {
 			};
 			const std::string got = kind(0xA1) + " " + kind(0xA2) + " " + kind(0xA3) + " " + kind(0xA4) + " " +
 									kind(0xA5) + " " + kind(0xA6) + " " + kind(0xA7);
-			Check(got == "lob lob clustered/4+4s lob clustered guarded guarded",
+			Check(got == "lob lob clustered/4+4s lob clustered clustered/1+4s/1+4s guarded",
 				  "a columnstore's rowsets planned by role: " + got);
-			Check(plan.guarded.at(0xA6).find("delete bitmap") != std::string::npos &&
-					  plan.guarded.at(0xA7).find("no role") != std::string::npos,
-				  "its delete bitmap and a rowset of no role guarded, each named: " + plan.guarded.at(0xA6) + "; " +
-					  plan.guarded.at(0xA7));
-			// Only the bitmap is guarded for its records alone: exact as copied when the tail holds none of them.
-			Check(plan.guarded_by_records.count(0xA6) == 1 && plan.guarded_by_records.size() == 1,
-				  "the delete bitmap guarded for its records, the rowset of no role not");
+			Check(plan.units.count(0xA6) && plan.units.at(0xA6).cd && plan.units.at(0xA6).paged &&
+					  plan.units.at(0xA6).layout && plan.units.at(0xA6).key_layout,
+				  "its delete bitmap a PAGE CD unit, with its layout and its key elements' (spec 090 PR 4c)");
+			Check(plan.guarded.at(0xA7).find("no role") != std::string::npos && plan.guarded_by_records.empty(),
+				  "a rowset of no role guarded, named, and not for its records alone: " + plan.guarded.at(0xA7));
+			// A delete bitmap whose layout could not be had: guarded for its records alone, exact as copied when the
+			// tail holds none of them.
+			model.tables.back().partitions.back().delete_bitmap_layout = CatalogRowgroup::NO_LAYOUT;
+			const RecoveryPlan no_layout = PlanRecovery(model);
+			Check(no_layout.guarded.count(0xA6) &&
+					  no_layout.guarded.at(0xA6).find("delete bitmap") != std::string::npos &&
+					  no_layout.guarded_by_records.count(0xA6) == 1 && no_layout.guarded_by_records.size() == 1,
+				  "a delete bitmap of no layout guarded for its records, named");
+			model.tables.back().partitions.back().delete_bitmap_layout = 1;
 			// A columnstore its catalog does not describe (its rowgroups not read: 2017's compressed syscsrowgroups
 			// that pass 1 could not recover) is guarded whole, none of its units waived when untouched.
 			model.tables.back().decodable = false;

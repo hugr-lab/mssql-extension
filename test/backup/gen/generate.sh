@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window"; vector and json on 2025 only, columnstore_window from 2019): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -80,10 +80,11 @@
 # test/data/backup/ddl_window is made: 20 MB with it);
 # columnstore_window.sql, clustered columnstore tables changed in a backup's tail (spec 090 PR 4) -- held as
 # ddl_window's: delta-store rows, a REORGANIZE, a rowgroup compressed directly, a delta store made, a delete bitmap's
-# rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows and bulk load left open
-# past its end (columnstore_window_full, compared in restore mode as compare_rows.sh's RECOVERY); FULL recovery, or
-# COLUMNSTORE_WINDOW_RECOVERY (SIMPLE: the segments minimally logged); 2019 on (2017's syscsrowgroups is
-# compressed, its recovery the ROW / PAGE redo's); committed under test/data/backup/columnstore_window;
+# rows committed inside the last data pass, columnstore_window_open.sql's delta-store rows, bulk load and delete-bitmap
+# rows left open past its end (columnstore_window_full, compared in restore mode as compare_rows.sh's RECOVERY); FULL
+# recovery, or COLUMNSTORE_WINDOW_RECOVERY (SIMPLE: the segments minimally logged); every version (2017's
+# syscsrowgroups, itself compressed, recovered by pass 1 since the ROW / PAGE redo; 2019 on before it); committed under
+# test/data/backup/columnstore_window;
 # row_window.sql, ROW-compressed tables changed in a backup's tail (spec 090 PR 4b) -- held as columnstore_window's:
 # updates, ghosting deletes, inserts, a row inserted into its ghost's slot, rolled-back changes, page splits, a heap's
 # rows forwarded, on tables of every key form, committed inside the last data pass, row_window_open.sql's left open
@@ -288,13 +289,6 @@ for fixture in ${FIXTURES}; do
 		hex="$(tr -d ' \n' <"${HERE}/../../data/clr/mssql_test_udt.dll.hex")"
 		printf "DECLARE @b varbinary(max) = 0x%s;\nDECLARE @h varbinary(64) = HASHBYTES('SHA2_512', @b);\nIF NOT EXISTS (SELECT 1 FROM sys.trusted_assemblies WHERE hash = @h) EXEC sys.sp_add_trusted_assembly @h, N'mssql_test_udt';\nCREATE ASSEMBLY MssqlTestUdt FROM @b WITH PERMISSION_SET = SAFE;\n" \
 			"${hex}" | docker exec -i -u 0 "${CONTAINER}" sh -c 'cat >/tmp/gen/clr_assembly.sql && chmod 644 /tmp/gen/clr_assembly.sql'
-	fi
-	if [ "${major}" -lt 15 ] && [ "${fixture}" = columnstore_window ]; then
-		# Spec 090 PR 4: 2017's syscsrowgroups is itself compressed, so restore mode recovers no clustered columnstore
-		# whose rowgroups its tail changes until the ROW / PAGE redo (the other half of PR 4): compare_rows.sh's
-		# RECOVERY would have every one of them unrecoverable.
-		echo ">> skipping ${fixture}.sql: SQL Server ${major}'s columnstore catalog is compressed (2019 on)"
-		continue
 	fi
 	if [ "${major}" -lt 16 ] && [ "${fixture}" = columnstore_gated ]; then
 		# Spec 088 task 8's leftover: the version matrix's gated cells -- an ordered columnstore (2022 on), json and
@@ -901,8 +895,7 @@ for fixture in ${FIXTURES}; do
 		# Two holds, as tail_window's: 512 KiB in (the first data pass), where the filler is changed so the second pass
 		# copies its extents again, then 256 KiB past the second pass's start, where columnstore_window_hold.sql runs,
 		# the tables' pages copied already (the second pass copies only the extents the first saw change: the
-		# filler's). 2017 copies the data once: one hold, 512 KiB before its log (kept for when 2017 runs it: skipped
-		# until the ROW / PAGE redo).
+		# filler's). 2017 copies the data once: one hold, 512 KiB before its log.
 		if [ -n "${pass2}" ]; then
 			hold1=8
 			hold2=$(((pass2 + 65535) / 65536 + 4 - hold1))

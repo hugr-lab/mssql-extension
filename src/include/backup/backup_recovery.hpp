@@ -176,10 +176,10 @@ struct RecoveryPlan {
 	//! The catalog base tables' units whose rows a DDL changes, by auid.
 	std::map<uint64_t, DefiningUnit> defining;
 	//! The units of the other tables, each with why its table is not recovered (D7's guards: a clustered
-	//! columnstore's delete bitmap -- PAGE-compressed, its redo the 097 session's --, a clustered columnstore its
-	//! catalog does not describe, a layout the reader cannot decode).
+	//! columnstore's delete bitmap of no layout its catalog describes, a clustered columnstore its catalog does not
+	//! describe, a rowset of no role, a layout the reader cannot decode).
 	std::map<uint64_t, std::string> guarded;
-	//! Spec 090 PR 4: those guarded for their records alone (a clustered columnstore's delete bitmap),
+	//! Spec 090 PR 4: those guarded for their records alone (a clustered columnstore's delete bitmap of no layout),
 	//! their table described as any other: exact as copied when the tail holds none of their records
 	//! (KeepsFromRecovery). A unit guarded because its table cannot be described is never: the final catalog would not
 	//! read it either.

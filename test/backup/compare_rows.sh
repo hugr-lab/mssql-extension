@@ -299,13 +299,12 @@ done
 # tail_window's six DDL tables are recovered, as are ddl_window's; since PR 4 its PAGE-compressed page_altered too (a
 # column added in the tail, no row changed: its pages exact as copied, read in its final schema), and since PR 4c
 # page_rows_altered and page_rows_renamed2, whose rows the tail changed beside a column added and a rename (their PAGE
-# records redone; pinned unrecoverable before, review of #767). Spec 090 PR 4:
-# columnstore_window's clustered columnstore tables (2019 on, RECOVERY_2019: 2017's columnstore catalog is
-# compressed) are recovered but cs_bitmap, whose delete bitmap (PAGE-compressed) the tail changed.
-RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full}"
-RECOVERY_2019="${RECOVERY_2019-columnstore_window_full}"
-[ "${VERSION}" = 2017 ] || [ -z "${RECOVERY}" ] || RECOVERY="${RECOVERY} ${RECOVERY_2019}"
-RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-columnstore_window_full=dbo.cs_bitmap}"
+# records redone; pinned unrecoverable before, review of #767). Spec 090 PR 4: columnstore_window's clustered
+# columnstore tables are recovered, cs_bitmap too, whose delete bitmap (PAGE-compressed, keyed by (rowgroup, tuple))
+# the tail changed (pinned unrecoverable until the PAGE redo), on every version: 2017's columnstore catalog
+# (syscsrowgroups, itself compressed) is recovered by pass 1 since the ROW / PAGE redo (2019 on until then).
+RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full columnstore_window_full}"
+RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-}"
 for name in ${RECOVERY}; do
 	if [ -z "$(set_files "${name}")" ]; then
 		echo "ERROR: ${name} is not in ${DIR}/sets.txt" >&2

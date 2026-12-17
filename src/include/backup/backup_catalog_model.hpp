@@ -180,6 +180,12 @@ struct CatalogPartition {
 	size_t layout = 0;
 	//! A clustered columnstore's rowgroups, by id (spec 088); empty for any other table.
 	std::vector<CatalogRowgroup> rowgroups;
+	//! A clustered columnstore's delete bitmap (sysrowsets ownertype 2, 0 none) and its layout, an index into
+	//! CatalogTable::layouts: its own two int columns, (rowgroup, tuple), its key (spec 090 PR 4: restore mode redoes
+	//! and undoes its PAGE-compressed records by it). CatalogRowgroup::NO_LAYOUT for none, or one whose layout could
+	//! not be had -- not the table's reason: the scan reads the bitmap as it always has; restore mode guards it.
+	uint64_t delete_bitmap = 0;
+	size_t delete_bitmap_layout = CatalogRowgroup::NO_LAYOUT;
 };
 
 //! A partition function's boundary as sysobjvalues holds it: a sql_variant, or NULL (a legal
