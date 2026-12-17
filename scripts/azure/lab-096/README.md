@@ -23,7 +23,7 @@ cp lab.env.example lab.env          # the subscription's name; the rest has defa
 ./lab.sh status
 ```
 
-Needs `az` (2.6x or newer, logged in), `jq`, `python3`, `zip`, `openssl`, `gh` (for `artifacts`), and a DuckDB CLI with
+Needs `az` (2.6x or newer, logged in), `python3`, `zip`, `openssl`, `gh` (for `artifacts`), and a DuckDB CLI with
 the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `sql` / `grant`, which every `up` runs
 (each identity gets its database user there).
 
@@ -51,7 +51,7 @@ the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `
 | `functions-windows` | a Windows function app (Consumption, PowerShell): App Service on Windows | nothing runs | its HTTP function |
 | `ml` | an Azure ML workspace, a compute cluster (0..1) and a compute instance, both identities | **the instance deleted** (stopped, it still bills its disk, address and load balancer), the cluster at 0 | a command job (`ML_TARGET=instance` for the instance, made again if needed) |
 | `servicefabric` | a Service Fabric managed cluster (Basic, 3 nodes) | **deleted** | see below |
-| `cloudshell` | nothing: your own Cloud Shell | -- | prints what to paste there |
+| `cloudshell` | nothing: your own Cloud Shell | -- | prints what to paste there, then waits for its report |
 
 `up all` makes every one; mind the region's vCPU quota (10 in North Europe): AKS, the VMs, ML and Service Fabric
 together pass it, so bring them up a few at a time.
@@ -64,8 +64,15 @@ sight -- which is why `stop` deletes them; `status` lists such groups while they
 
 **What is kept where.** The storage key goes to `az` through its environment, not a command line. The probe and the
 artifacts are read through SAS URLs that last two hours (they stay in a job's environment, an app's settings, the
-deployment history until then); a run's uploads are deleted once its report is in. The function apps run a probe from
-the lab's storage account only. The probe sends no secret on a command line (a header from a file); its report holds
+deployment history until then); a run's uploads are deleted once its report is in, or when the run ends without one
+(`run cloudshell` waits while you paste). A function app takes the run's values (the probe, the extension and CLI,
+the SQL server, where the report goes) from app settings `lab.sh run` writes and removes once the report is in -- a
+run cut short, timed out or refused by the function too --, never from the request: its function key starts the
+probe this script configured, against the lab's server, and between runs nothing (issue #791). An app deployed before
+that reads the request still: `LAB_REDEPLOY=1 ./lab.sh up functions functions-windows` deploys the new code. On
+PowerShell 7 the Service Fabric endpoint is not asked: its certificate is pinned only under Windows PowerShell 5.1,
+which `launch.cmd` runs. `stop` and `down` remove the SQL firewall rules added for your address (by `sql`, `grant`,
+`up`, and `run`, which wakes the database first); `down arc` removes the Arc onboarding role it gave the VM. The probe sends no secret on a command line (a header from a file); its report holds
 no token, `IDENTITY_HEADER` or `MSI_SECRET`.
 
 ### Regions and sizes (measured on this subscription, 2026-12-14)

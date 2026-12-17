@@ -23,7 +23,8 @@
 # (`all` = every one). cloudshell creates nothing: `run cloudshell` prints what to paste into your Cloud Shell.
 #
 # Configuration: lab.env beside this script (not committed; lab.env.example lists every key). Needs az (logged in, Owner
-# on the resource group), jq, python3, and for `sql` / `grant` a DuckDB CLI with the extension (build/release/duckdb).
+# on the resource group), python3, and for `sql` / `grant` a DuckDB CLI with the extension (build/release/duckdb); `run`
+# uses it to wake the database first when it is there.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,7 +52,25 @@ ALL_COMPONENTS="vm arc containerapp aks appservice functions functions-windows m
 
 log() { printf '>> %s\n' "$*" >&2; }
 SQL_TMP=""
-trap 'rm -f "${SQL_TMP}"' EXIT
+# A run in progress: the function app holding its settings, the stamp of its uploads. Both are cleared when the run
+# ends normally; when it does not (Ctrl-C, an error), they are removed on the way out (issue #791).
+RUN_APP=""
+RUN_UPLOADS=""
+RUN_FILES="" # a function app run's request files: the function key's header among them
+PROBE_SETTING_NAMES="PROBE_PLATFORM PROBE_URL RESULT_URL SQL_SERVER SQL_DATABASE UAMI_CLIENT_ID EXT_URL CLI_URL SQL_URL"
+cleanup() {
+	# shellcheck disable=SC2086
+	rm -f "${SQL_TMP}" ${RUN_FILES}
+	if [ -n "${RUN_APP}" ]; then
+		# shellcheck disable=SC2086
+		az functionapp config appsettings delete -g "${LAB_RG}" -n "${RUN_APP}" --setting-names ${PROBE_SETTING_NAMES} >/dev/null 2>&1 || true
+	fi
+	if [ -n "${RUN_UPLOADS}" ]; then
+		az storage blob delete-batch -s artifacts --pattern "${RUN_UPLOADS}/*" -o none >/dev/null 2>&1 || true
+	fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 die() {
 	printf 'ERROR: %s\n' "$*" >&2
 	exit 1
@@ -61,7 +80,6 @@ quiet() { "$@" >/dev/null; }
 tags() { echo "purpose=mssql-extension-spec-096-lab component=$1"; }
 
 need az
-need jq
 need python3
 az account show >/dev/null 2>&1 || die "not logged in: az login (az login --tenant <tenant> for a guest)"
 quiet az account set --subscription "${LAB_SUBSCRIPTION}"
@@ -166,12 +184,26 @@ throwaway_key() {
 }
 
 # ------------------------------------------------------------------ SQL on the lab database, as yourself
+# The rules sql() adds for the caller's address, removed by stop and down (issue #791); the next sql() adds its again.
+client_rules_down() {
+	local names n
+	names="$(az sql server firewall-rule list -g "${LAB_RG}" -s "${SQLSRV}" --query "[?starts_with(name, 'client-')].name" -o tsv 2>/dev/null || true)"
+	for n in ${names}; do
+		log "removing the SQL firewall rule ${n}"
+		quiet az sql server firewall-rule delete -g "${LAB_RG}" -s "${SQLSRV}" -n "${n}" || true
+	done
+}
 sql() {
 	[ -x "${LAB_DUCKDB}" ] || die "no DuckDB CLI at ${LAB_DUCKDB} (LAB_DUCKDB): build the extension, or point at one"
 	local tok out f
 	tok="$(az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv)"
 	f="$(mktemp)"
-	SQL_TMP="${f}" # removed at exit, however the script ends (it holds your token)
+	SQL_TMP="${f}" # it holds your token: removed at exit, however the script ends
+	# Called in a subshell (grant, wake_db), the script's trap does not run there: its own.
+	if [ "${BASH_SUBSHELL}" -gt 0 ]; then
+		trap 'rm -f "${SQL_TMP}"' EXIT
+		trap 'exit 130' INT TERM
+	fi
 	chmod 600 "${f}"
 	local q="'"
 	local escaped="${1//${q}/${q}${q}}"
@@ -199,20 +231,24 @@ sql() {
 grant() {
 	local p="$1"
 	log "database user for ${p}"
-	local q="'" try
+	local q="'" try err
+	err="$(mktemp)" # set here: an assignment inside the subshell's redirection did not reach this shell
 	# A new identity reaches Entra ID's directory a while after its resource (error 33130 until then).
 	for try in 1 2 3 4 5 6; do
-		if (sql "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'${p//${q}/${q}${q}}') CREATE USER [${p}] FROM EXTERNAL PROVIDER; ALTER ROLE db_datareader ADD MEMBER [${p}];") 2>"${GRANT_ERR:=$(mktemp)}"; then
+		if (sql "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'${p//${q}/${q}${q}}') CREATE USER [${p}] FROM EXTERNAL PROVIDER; ALTER ROLE db_datareader ADD MEMBER [${p}];") 2>"${err}"; then
+			rm -f "${err}"
 			return 0
 		fi
-		grep -q 33130 "${GRANT_ERR}" || {
-			cat "${GRANT_ERR}" >&2
+		grep -q -E '33130|40613' "${err}" || {
+			cat "${err}" >&2
+			rm -f "${err}"
 			exit 1
 		}
-		log "${p} not in the directory yet; again in 30 s (${try}/6)"
+		log "${p} not in the directory yet, or the database resuming; again in 30 s (${try}/6)"
 		sleep 30
 	done
-	cat "${GRANT_ERR}" >&2
+	cat "${err}" >&2
+	rm -f "${err}"
 	exit 1
 }
 
@@ -308,6 +344,15 @@ azcmagent show | head -20
 arc_start() { quiet az vm start -g "${LAB_RG}" -n "${ARCVM}"; }
 arc_stop() { quiet az vm deallocate -g "${LAB_RG}" -n "${ARCVM}"; }
 arc_down() {
+	# arc_up's role assignment, for the VM's own identity only (issue #791): read before the VM goes.
+	local principal ids
+	principal="$(az vm show -g "${LAB_RG}" -n "${ARCVM}" --query identity.principalId -o tsv 2>/dev/null || true)"
+	if [ -n "${principal}" ]; then
+		ids="$(az role assignment list --scope "/subscriptions/${SUB_ID}/resourceGroups/${LAB_RG}" \
+			--role "Azure Connected Machine Onboarding" --query "[?principalId=='${principal}'].id" -o tsv 2>/dev/null || true)"
+		# shellcheck disable=SC2086
+		[ -z "${ids}" ] || quiet az role assignment delete --ids ${ids}
+	fi
 	az resource delete --ids "$(rid Microsoft.HybridCompute/machines/${ARC})" >/dev/null 2>&1 || true
 	az vm delete -g "${LAB_RG}" -n "${ARCVM}" --yes 2>/dev/null || true
 	delete_leftovers "${ARCVM}"
@@ -476,7 +521,7 @@ function_app_up() { # $1 = name, $2 = linux | windows
 		fi
 	fi
 	quiet az functionapp identity assign -g "${LAB_RG}" -n "$1" --identities '[system]' "$(uami_id)"
-	# The functions run a probe from the lab's own storage account only.
+	# The probe's own URL is checked against the lab's storage account too; the run's values come with lab.sh run.
 	quiet az functionapp config appsettings set -g "${LAB_RG}" -n "$1" --settings "LAB_ARTIFACTS=https://${ST}.blob.core.windows.net/artifacts/"
 	if [ -z "$(az functionapp function list -g "${LAB_RG}" -n "$1" --query '[].name' -o tsv 2>/dev/null)" ] || [ "${LAB_REDEPLOY:-}" = 1 ]; then
 		local zip
@@ -498,19 +543,55 @@ functions_down() { az functionapp delete -g "${LAB_RG}" -n "${FNLIN}" 2>/dev/nul
 functions_windows_down() { az functionapp delete -g "${LAB_RG}" -n "${FNWIN}" 2>/dev/null || true; }
 functions_run() { function_app_run "${FNLIN}" functions; }
 functions_windows_run() { function_app_run "${FNWIN}" functions-windows; }
+# The run's values go to the function as app settings, removed after the run (issue #791): the function takes nothing
+# from a request but the run's stamp, which it only compares with PROBE_URL, so the function key starts the probe this
+# script configured and nothing else, and between runs nothing at all (a run cut short: cleanup).
 function_app_run() { # $1 = name, $2 = platform
-	local host key body
+	local host key settings=() line
 	host="$(az resource show -g "${LAB_RG}" -n "$1" --resource-type Microsoft.Web/sites --query properties.defaultHostName -o tsv)"
 	key="$(az functionapp keys list -g "${LAB_RG}" -n "$1" --query functionKeys.default -o tsv)"
-	body="$(probe_exports "$2" | jq -Rn '[inputs | capture("^(?<k>[^=]+)=(?<v>.*)$")] | from_entries' 2>/dev/null ||
-		probe_exports "$2" | python3 -c 'import json,sys; print(json.dumps(dict(l.rstrip("\n").split("=",1) for l in sys.stdin)))')"
+	while IFS= read -r line; do settings+=("${line}"); done < <(probe_exports "$2")
+	log "the run's settings on $1 (the app restarts)"
+	RUN_APP="$1"
+	# shellcheck disable=SC2086
+	quiet az functionapp config appsettings delete -g "${LAB_RG}" -n "$1" --setting-names ${PROBE_SETTING_NAMES}
+	quiet az functionapp config appsettings set -g "${LAB_RG}" -n "$1" --settings "${settings[@]}"
 	log "probe through $1's HTTP function"
-	local hdr
+	local hdr out answer status secs attempt
 	hdr="$(mktemp)"
+	out="$(mktemp)"
+	RUN_FILES="${hdr} ${out}"
 	chmod 600 "${hdr}"
 	printf 'x-functions-key: %s\n' "${key}" >"${hdr}"
-	curl -sS -m 240 -X POST "https://${host}/api/probe" -H @"${hdr}" -H 'Content-Type: application/json' -d "${body}" | tail -3 >&2 || true
-	rm -f "${hdr}"
+	# An instance started before the settings changed answers 404 (none) or 409 (another run's): asked again. A 502 /
+	# 503 / 504 / no answer only when it came at once (the app restarting): the front end's 502 at 230 s leaves the
+	# probe running, and asking again would start a second one.
+	for attempt in $(seq 1 18); do
+		answer="$(curl -sS -m 240 -o "${out}" -w '%{http_code} %{time_total}' -X POST "https://${host}/api/probe?stamp=${RUN_STAMP}" -H @"${hdr}" || true)"
+		status="${answer%% *}"
+		secs="${answer##* }"
+		case "${status}" in
+		404 | 409) sleep 10 && continue ;;
+		502 | 503 | 504 | 000) [ "${secs%%.*}" -lt 30 ] && sleep 10 && continue ;;
+		esac
+		break
+	done
+	log "the function answered ${status} after ${secs} s"
+	tail -3 "${out}" >&2 || true
+	rm -f "${hdr}" "${out}"
+	RUN_FILES=""
+	# A 200 is a probe that uploaded its report, and a gateway's answer that took its time one that may still run. A 500
+	# is a probe that ended without its report (Linux: the upload failed, or it was stopped at 220 s; Windows: the
+	# function failed), any other answer one that never started: no report will come (cleanup removes the settings and
+	# the uploads).
+	case "${status}" in
+	200) ;;
+	502 | 503 | 504 | 000) [ "${secs%%.*}" -ge 30 ] || die "${2}: the function app did not come up (${status}): no probe ran" ;;
+	500) die "${2}: the function answered 500: the probe ended without its report (its output above)" ;;
+	*) die "${2}: the function answered ${status}: no probe ran" ;;
+	esac
+	# The settings stay until the report is in (wait_result): removing them restarts the app, which would stop a probe
+	# still running behind the front end's 502 (a Windows probe has the 5 minutes of functionTimeout).
 }
 
 ml_up() {
@@ -646,10 +727,34 @@ sas() { # $1 = container, $2 = blob, $3 = permissions
 upload() { # $1 = local file, $2 = blob name
 	quiet az storage blob upload -c artifacts -n "$2" -f "$1" --overwrite
 }
+# The serverless database pauses when idle; a probe that meets it resuming spends its time (a function's whole request
+# window) waiting for it. Woken first, as yourself.
+wake_db() {
+	local try err
+	if [ ! -x "${LAB_DUCKDB}" ]; then
+		log "no DuckDB CLI at ${LAB_DUCKDB}: the database is not woken first (a paused one costs the probe its first minute)"
+		return 0
+	fi
+	err="$(mktemp)"
+	for try in 1 2 3 4 5 6; do
+		if (sql "SELECT 1") 2>"${err}"; then
+			rm -f "${err}"
+			return 0
+		fi
+		grep -q 40613 "${err}" || break
+		log "the database is resuming; again in 20 s (${try}/6)"
+		sleep 20
+	done
+	cat "${err}" >&2
+	rm -f "${err}"
+	die "the lab database did not answer"
+}
 prepare_run() { # $1 = component; sets PROBE_* for probe_exports
+	[ "$1" = cloudshell ] || wake_db
 	storage_env
 	local os=linux script=probe.sh
 	case "$1" in functions-windows | servicefabric) os=windows script=probe.ps1 ;; esac
+	RUN_UPLOADS="${RUN_STAMP}"
 	upload "${HERE}/${script}" "${RUN_STAMP}/${script}"
 	PROBE_URL="$(sas artifacts "${RUN_STAMP}/${script}" r)"
 	RESULT_BLOB="${1}/${RUN_STAMP}.txt"
@@ -687,14 +792,23 @@ wait_result() {
 			az storage blob download -c results -n "${RESULT_BLOB}" -f "${f}" -o none
 			cat "${f}"
 			rm -f "${f}"
-			# The run's uploads (the CLI and the extension: ~200 MB) are not kept; the report is.
+			# The run's uploads (the CLI and the extension: ~200 MB) are not kept; the report is. A function app's
+			# settings go now, when its probe is done.
 			az storage blob delete-batch -s artifacts --pattern "${RUN_STAMP}/*" -o none 2>/dev/null || true
+			RUN_UPLOADS=""
+			# shellcheck disable=SC2086
+			if [ -z "${RUN_APP}" ] ||
+				quiet az functionapp config appsettings delete -g "${LAB_RG}" -n "${RUN_APP}" --setting-names ${PROBE_SETTING_NAMES}; then
+				RUN_APP=""
+			else
+				log "the run's settings on ${RUN_APP} were not removed (again on the way out)"
+			fi
 			return 0
 		fi
 		sleep 10
 		waited=$((waited + 10))
 	done
-	die "no report after ${LAB_RUN_TIMEOUT} s"
+	die "no report after ${LAB_RUN_TIMEOUT} s (the run's uploads and settings removed; a late report stays in results/${RESULT_BLOB})"
 }
 
 # ------------------------------------------------------------------ status, artifacts
@@ -762,6 +876,7 @@ start | stop)
 			failed=1
 		}
 	done
+	[ "${cmd}" = start ] || client_rules_down
 	exit "${failed}"
 	;;
 down)
@@ -775,6 +890,7 @@ down)
 			("$(fn "${c}" down)") || log "down ${c} FAILED"
 		done
 		az network vnet delete -g "${LAB_RG}" -n "${VNET}" 2>/dev/null || true
+		client_rules_down
 	fi
 	;;
 status) status ;;
@@ -797,7 +913,8 @@ run)
 	expand "${component}" >/dev/null || exit 1
 	prepare_run "${component}"
 	"$(fn "${component}" run)"
-	[ "${component}" = cloudshell ] && exit 0
+	# cloudshell's paste reads the uploads: this script waits for its report as for any other, and deletes them then.
+	[ "${component}" != cloudshell ] || log "waiting while you paste: the uploads go once the report is in, or with this script"
 	wait_result
 	;;
 *) die "unknown command ${cmd}" ;;
