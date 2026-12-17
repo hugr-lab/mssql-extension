@@ -302,11 +302,14 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   - Of the spatial functions, such a query sends `ST_IsEmpty` (as a value or a condition), `ST_X` / `ST_Y` as
     values, and `ST_GeometryType(g) = 'POINT'` (`<>`, `IN`, `NOT IN` with its type names) as a condition. On a
     shape that is not a point, `ST_X` / `ST_Y` are NULL there where DuckDB raises an error. `ST_NumPoints`,
-    `ST_Area` and `ST_Length` run in DuckDB.
+    `ST_Area` and `ST_Length` run in DuckDB. A `GEOMETRYCOLLECTION` holding a curve (NULL in DuckDB) is a
+    non-empty `GEOMETRYCOLLECTION` there.
   - **A `DELETE` / `UPDATE` can touch rows the `SELECT` previewing it does not show.** `SELECT … WHERE g && box`
     alone takes the scan path and gets DuckDB's answer; `DELETE … WHERE g && box` goes to the server whole and gets
     its answer. On a boundary they can differ: `POINT (10.00000005 5)` is outside the box 0..10 for DuckDB's `&&`
-    and inside for the server's. `SET mssql_spatial_pushdown = false` makes the `DELETE` DuckDB's too.
+    and inside for the server's. Likewise with the functions: `DELETE … WHERE NOT ST_IsEmpty(g)` deletes a row
+    holding a `GEOMETRYCOLLECTION` with a curve, which the `SELECT` (NULL in DuckDB) does not return.
+    `SET mssql_spatial_pushdown = false` makes the `DELETE` DuckDB's too.
   - A join on a spatial predicate -- between columns of two tables, `ON ST_Intersects(a.g, b.g)`, with an equality
     beside it or not -- runs in DuckDB: the server would test it on every pair of rows, with no index. Two
     columns of one table (or view) go to the server; through a subquery or CTE, or with a subquery's shape as

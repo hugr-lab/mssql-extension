@@ -1,5 +1,5 @@
 # name: test/sql/spatial/spatial_functions_writer.test
-# description: Spec 094 P4 (D5, X5) -- spatial functions in a statement pushed whole: ST_IsEmpty as a value and a condition, ST_X / ST_Y as values (the server's NULL where DuckDB raises on a non-point, recorded; not in a condition), ST_GeometryType compared with its type names (by the stored value's WKB: an invalid shape and POINT EMPTY included); ST_NumPoints, ST_Area, ST_Length stay with DuckDB. Every answer DuckDB's, a curve / FullGlobe NULL as DuckDB reads it
+# description: Spec 094 P4 (D5, X5) -- spatial functions in a statement pushed whole: ST_IsEmpty as a value and a condition, ST_X / ST_Y as values (the server's NULL where DuckDB raises on a non-point, recorded; not in a condition, an UPDATE's SET or an INSERT ... SELECT), ST_GeometryType compared with its type names (by the stored value's WKB: an invalid shape and POINT EMPTY included); ST_NumPoints, ST_Area, ST_Length stay with DuckDB; a call qualified by a catalog or schema is never mapped. Every answer DuckDB's, a curve / FullGlobe NULL as DuckDB reads it
 # group: [spatial]
 
 require spatial
@@ -168,6 +168,85 @@ query I
 SELECT sf_sent('%.STX%');
 ----
 0
+
+# --- Nor in a write (review of P4): an UPDATE's SET and an INSERT ... SELECT, one through a derived table, stay with
+# DuckDB, which raises on a non-point -- the server's NULL would be stored where DuckDB refuses. Nothing is written.
+statement ok
+SELECT mssql_exec('sf', 'DROP TABLE IF EXISTS dbo.sf_w; DROP TABLE IF EXISTS dbo.sf_w2; CREATE TABLE dbo.sf_w (id int NOT NULL PRIMARY KEY, g geometry NULL, x float NULL, e bit NULL); INSERT INTO dbo.sf_w (id, g) SELECT id, g FROM dbo.sf_g; CREATE TABLE dbo.sf_w2 (id int NOT NULL PRIMARY KEY, x float NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('sf');
+
+statement ok
+SELECT sf_free();
+
+# The control: a SET of a function that maps goes whole (the curves' NULL is DuckDB's).
+statement ok
+UPDATE sf.dbo.sf_w SET e = ST_IsEmpty(g);
+
+query I
+SELECT sf_sent('%UPDATE%STIsEmpty()%') > 0;
+----
+true
+
+query II
+SELECT count(e), sum(e::INT) FROM sf.dbo.sf_w;
+----
+17	6
+
+statement ok
+SELECT sf_free();
+
+statement error
+UPDATE sf.dbo.sf_w SET x = ST_X(g);
+----
+ST_X only supports POINT geometries
+
+statement error
+INSERT INTO sf.dbo.sf_w2 SELECT id, ST_X(g) FROM sf.dbo.sf_g;
+----
+ST_X only supports POINT geometries
+
+statement error
+INSERT INTO sf.dbo.sf_w2 SELECT id, x FROM (SELECT id, ST_X(g) AS x FROM sf.dbo.sf_g) d;
+----
+ST_X only supports POINT geometries
+
+query II
+SELECT (SELECT count(x) FROM sf.dbo.sf_w), (SELECT count(*) FROM sf.dbo.sf_w2);
+----
+0	0
+
+query I
+SELECT sf_sent('%.STX%');
+----
+0
+
+# --- A GEOMETRYCOLLECTION holding a curve (recorded, X5): NULL as DuckDB reads it, a non-empty GEOMETRYCOLLECTION to
+# the server. So a DELETE sent whole removes a row the SELECT previewing it (a scan, filtered in DuckDB) does not show.
+statement ok
+SELECT mssql_exec('sf', 'INSERT INTO dbo.sf_w (id, g) VALUES (21, geometry::STGeomFromText(''GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0), POINT (5 5))'', 0))');
+
+query I
+SELECT list(id ORDER BY id) FROM sf.dbo.sf_w WHERE NOT ST_IsEmpty(g);
+----
+[1, 2, 3, 4, 6, 8, 10, 12, 13, 14, 16]
+
+statement ok
+SELECT sf_free();
+
+statement ok
+DELETE FROM sf.dbo.sf_w WHERE NOT ST_IsEmpty(g);
+
+query I
+SELECT sf_sent('%DELETE%STIsEmpty()%') > 0;
+----
+true
+
+query I
+SELECT list(id ORDER BY id) FROM sf.dbo.sf_w;
+----
+[5, 7, 9, 11, 15, 17, 18, 19, 20]
 
 # --- ST_GeometryType compared with its type names: the stored value's WKB (an invalid bow tie a POLYGON, POINT
 # EMPTY a POINT, MULTIPOINT EMPTY a MULTIPOINT), a curve / FullGlobe / NULL out.
@@ -343,6 +422,38 @@ SELECT sf_sent('%STNumPoints%') + sf_sent('%STArea%') + sf_sent('%STLength%');
 ----
 0
 
+# --- Only DuckDB's own functions map (IsBuiltinCall, review of P4): a call qualified by another catalog or schema is
+# not DuckDB's ST_*, and is never sent as the server's method -- DuckDB refuses it when it binds (at the pin it reads
+# `sf.dbo` as a column of a table `sf`); the error must be DuckDB's, as a server's refusal would leave no plan to count.
+# Without the check each of these ran on the server (measured). P2b's predicates check it too.
+statement ok
+SELECT sf_free();
+
+statement error
+SELECT id, sf.dbo.st_isempty(g) FROM sf.dbo.sf_g ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+statement error
+SELECT id, sf.dbo.st_x(g) FROM sf.dbo.sf_g WHERE id = 1 ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+statement error
+SELECT id FROM sf.dbo.sf_g WHERE sf.dbo.st_geometrytype(g) = 'POINT' ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+statement error
+SELECT id FROM sf.dbo.sf_g WHERE sf.dbo.st_intersects(g, g) ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+query I
+SELECT sf_sent('%STIsEmpty%') + sf_sent('%.STX%') + sf_sent('%STAsBinary(), 2, 4)%') + sf_sent('%STIntersects%');
+----
+0
+
 # --- mssql_spatial_pushdown off: nothing of these goes.
 statement ok
 SET mssql_spatial_pushdown = false;
@@ -364,4 +475,4 @@ statement ok
 RESET mssql_spatial_pushdown;
 
 statement ok
-SELECT mssql_exec('sf', 'DROP TABLE IF EXISTS dbo.sf_g; DROP TABLE IF EXISTS dbo.sf_y; DROP TABLE IF EXISTS dbo.sf_pt');
+SELECT mssql_exec('sf', 'DROP TABLE IF EXISTS dbo.sf_g; DROP TABLE IF EXISTS dbo.sf_y; DROP TABLE IF EXISTS dbo.sf_pt; DROP TABLE IF EXISTS dbo.sf_w; DROP TABLE IF EXISTS dbo.sf_w2');

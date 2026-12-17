@@ -220,7 +220,7 @@ scan refused them.
     again (P2a), and a join's box with the probe scan (P3);
   - in a statement sent whole, the predicates are the server's methods (P2b; not `ST_Crosses`, not between two
     tables), and of the functions (P4, X5) `ST_IsEmpty` maps, `ST_X` / `ST_Y` as values (NULL on a non-point,
-    where DuckDB raises; not in a condition), `ST_GeometryType` only compared with its type names;
+    where DuckDB raises; not in a condition, an UPDATE's SET or an INSERT … SELECT), `ST_GeometryType` only compared with its type names;
     `ST_NumPoints`, `ST_Area` (the server refuses an invalid shape DuckDB answers for), `ST_Length` (a polygon's
     perimeter there, 0 here) and `ST_SRID` (DuckDB reads none) do not. A curve / FullGlobe is NULL, as DuckDB
     reads it; a curve inside a collection is not caught (recorded).

@@ -712,7 +712,7 @@ spatial extension at the pin. What it decided (`mssql_node_writer_spatial.cpp`: 
 - **`ST_X` / `ST_Y` map as values** (`.STX` / `.STY`, a geography's `.Long` / `.Lat`): equal on points, Z / M and
   POINT EMPTY included. On a non-point DuckDB raises (`ST_X only supports POINT geometries`) and the server gives
   NULL -- owner: recorded, as a division's NULL is (the `division` flag: not in a condition, not under COALESCE,
-  not in a part DuckDB computes over). X5 also showed a raise in a CASE branch is not folded at compile time (Msg 245
+  not in a part DuckDB computes over, nor in an UPDATE's SET or an INSERT … SELECT -- tested, review of P4). X5 also showed a raise in a CASE branch is not folded at compile time (Msg 245
   only for a row reaching it); the owner chose the NULL.
 - **`ST_GeometryType` only compared with its type names** (`=`, `<>`, `IN`, `NOT IN`; the exact labels, anything
   else not sent -- DuckDB answers): its value is the spatial extension's `GEOMETRY_TYPE`, which a vehicle cannot
