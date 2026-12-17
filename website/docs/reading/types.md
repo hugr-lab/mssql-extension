@@ -279,7 +279,15 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   attached with `'geometry'`, or with `mssql_exec()`. A statement pushed to the server whole (an
   `INSERT … SELECT` between two tables of the catalog, say) copies the values there and is not refused.
 
-- A filter, an `ORDER BY` or a key on a spatial column runs in DuckDB, never on the server. `IS NULL` /
+- A filter that tests a spatial column against a constant shape -- `g && c`, `ST_Intersects(g, c)`,
+  `ST_Within`, `ST_Contains`, `ST_Covers`, `ST_CoveredBy`, `ST_Touches`, `ST_Overlaps`, `ST_Crosses`,
+  `ST_Equals`, either argument order, and `ST_DWithin(g, c, d)` -- sends the server a test of each row's
+  bounding box against the constant's (grown by `d` for `ST_DWithin`), so only the rows that can match
+  travel, and DuckDB applies the predicate to them: the answer is DuckDB's. A `geography` column is tested
+  in the plane, longitude / latitude, as DuckDB reads it. The server's own spatial methods and indexes are
+  not used. `SET mssql_spatial_pushdown = false` reads every row. `ST_Disjoint`, `NOT ST_Intersects(…)`, a
+  test between two columns and an empty constant run in DuckDB.
+- Any other filter, an `ORDER BY` or a key on a spatial column runs in DuckDB, never on the server. `IS NULL` /
   `IS NOT NULL` and `count(g)` go to the server, which answers by the real values: under `'geometry'` a
   curve is not NULL there, so `WHERE g IS NULL` (a `DELETE` too) leaves it alone, and `count(g)` counts it.
 - Under `'geometry'` DuckDB holds a curve as NULL, so anything DuckDB computes over the column sees NULL: an

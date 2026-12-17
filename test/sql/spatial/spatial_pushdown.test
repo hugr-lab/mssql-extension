@@ -1,0 +1,213 @@
+# name: test/sql/spatial/spatial_pushdown.test
+# description: Spec 094 P2 (D3, DQ-3 (a)) -- a spatial predicate of a geometry / geography column and a constant goes to the server as the row's envelope against the constant's extent, a superset DuckDB applies again: the rows are DuckDB's, on X4's boundary rows; what is never pushed
+# group: [spatial]
+#
+# Each predicate, against each constant in either argument order, is answered with mssql_spatial_pushdown on and off
+# (the setting is GLOBAL, read per statement): the two answers are one, and the statement sent with it on carries the
+# envelope test. The rows: X4's -- points on a box's edges and corners and a hair outside, on a diagonal edge, touching
+# and overlapping shapes, a hole, coordinates of 1e-300 and 1e15, mixed SRIDs (DuckDB is SRID-blind), a bow tie (invalid:
+# the server's methods would fail, so it is let through), POINT EMPTY and NULL.
+
+require spatial
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS spd (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('spd', 'DROP TABLE IF EXISTS dbo.spd_g; CREATE TABLE dbo.spd_g (id int NOT NULL PRIMARY KEY, g geometry NULL, h geometry NULL); INSERT INTO dbo.spd_g (id, g) VALUES (1, geometry::STGeomFromText(''POINT (5 5)'', 0)), (2, geometry::STGeomFromText(''POINT (0 0)'', 0)), (3, geometry::STGeomFromText(''POINT (10 5)'', 0)), (4, geometry::STGeomFromText(''POINT (10.0000001 5)'', 0)), (5, geometry::STGeomFromText(''POINT (5 10)'', 0)), (6, geometry::STGeomFromText(''LINESTRING (-5 5, 15 5)'', 0)), (7, geometry::STGeomFromText(''LINESTRING (10 0, 20 0)'', 0)), (8, geometry::STGeomFromText(''POLYGON ((10 0, 20 0, 20 10, 10 10, 10 0))'', 0)), (9, geometry::STGeomFromText(''POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))'', 0)), (10, geometry::STGeomFromText(''POLYGON ((-1 -1, 11 -1, 11 11, -1 11, -1 -1))'', 0)), (11, geometry::STGeomFromText(''POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'', 0)), (12, geometry::STGeomFromText(''POLYGON ((5 5, 15 5, 15 15, 5 15, 5 5))'', 0)), (13, geometry::STGeomFromText(''POINT (1000000 1000000)'', 0)), (14, geometry::STGeomFromText(''POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'', 0)), (15, geometry::STGeomFromText(''POINT EMPTY'', 0)), (16, NULL), (17, geometry::STGeomFromText(''POINT (5 5)'', 4326)), (18, geometry::STGeomFromText(''POLYGON ((2 2, 4 2, 4 4, 2 4, 2 2))'', 3857)), (19, geometry::STGeomFromText(''POINT (3.3333333333333335 6.666666666666667)'', 0)), (20, geometry::STGeomFromText(''LINESTRING (0 0, 10 10)'', 0)), (21, geometry::STGeomFromText(''MULTIPOINT ((1 1), (20 20))'', 0)), (22, geometry::STGeomFromText(''GEOMETRYCOLLECTION (POINT (5 5), LINESTRING (20 20, 30 30))'', 0)), (23, geometry::STGeomFromText(''POINT (5 5.000000000001)'', 0)), (24, geometry::STGeomFromText(''POINT (0.1 0.7)'', 0)), (25, geometry::STGeomFromText(''POINT (7 3)'', 0)), (26, geometry::STGeomFromText(''LINESTRING (0 10, 10 0)'', 0)), (27, geometry::STGeomFromText(''POLYGON ((0 0, 5 0, 0 5, 0 0))'', 0)), (28, geometry::STGeomFromText(''POINT (1e-300 1e-300)'', 0)), (29, geometry::STGeomFromText(''POINT (9.999999999999998 10)'', 0)), (30, geometry::STGeomFromText(''LINESTRING (10 10, 10 10.5)'', 0)), (31, geometry::STGeomFromText(''POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'', 0)), (32, geometry::STGeomFromText(''POINT (5 5.5)'', 0)), (33, geometry::STGeomFromText(''LINESTRING (2 2, 8 8)'', 0)), (34, geometry::STGeomFromText(''POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'', 0)), (35, geometry::STGeomFromText(''LINESTRING (-1 11, 11 -1)'', 0)), (36, geometry::STGeomFromText(''POINT (10 10.000000000000002)'', 0)), (37, geometry::STGeomFromText(''POINT (-1e-300 5)'', 0)), (38, geometry::STGeomFromText(''MULTIPOLYGON (((20 20, 21 20, 21 21, 20 21, 20 20)), ((9 9, 9.5 9, 9.5 9.5, 9 9.5, 9 9)))'', 0)), (39, geometry::STGeomFromText(''POINT (11 11)'', 0)), (40, geometry::STGeomFromText(''POINT (1e15 1e15)'', 0)); UPDATE dbo.spd_g SET h = geometry::STGeomFromText(''POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'', 0) WHERE id <= 20');
+
+statement ok
+SELECT mssql_exec('spd', 'DROP TABLE IF EXISTS dbo.spd_y; CREATE TABLE dbo.spd_y (id int NOT NULL PRIMARY KEY, y geography NULL); INSERT INTO dbo.spd_y VALUES (1, geography::STGeomFromText(''POINT (10 50)'', 4326)), (2, geography::STGeomFromText(''POINT (0 0)'', 4326)), (3, geography::STGeomFromText(''LINESTRING (-20 40, 40 40)'', 4326)), (4, geography::STGeomFromText(''POLYGON ((5 45, 15 45, 15 55, 5 55, 5 45))'', 4326)), (5, geography::STGeomFromText(''FULLGLOBE'', 4326)), (6, NULL), (7, geography::STGeomFromText(''POINT (179.9 0)'', 4326)), (8, geography::STGeomFromText(''LINESTRING (170 10, -170 10)'', 4326)), (9, geography::STGeomFromText(''POINT (0 40)'', 4326)), (10, geography::STGeomFromText(''POINT (20 60)'', 4326)), (11, geography::STGeomFromText(''POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'', 4326)), (12, geography::STGeomFromText(''MULTIPOINT ((1 41), (50 50))'', 4326)), (13, geography::STGeomFromText(''MULTIPOLYGON (((170 0, -170 0, -170 10, 170 10, 170 0)), ((0 0, 10 0, 10 10, 0 10, 0 0)))'', 4326)), (14, geography::STGeomFromText(''POINT EMPTY'', 4326))');
+
+statement ok
+SELECT mssql_invalidate_cache('spd');
+
+# What reaches the server: the cached plans of this run's statements over spd_g / spd_y, freed before each check.
+statement ok
+CREATE OR REPLACE MACRO spd_free() AS (SELECT mssql_exec('spd', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%spd[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO spd_sent(pattern) AS (SELECT count(*) FROM mssql_scan('spd', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%spd[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+# --- every predicate whose matches imply the envelopes meet, each constant, either order: DuckDB's rows.
+foreach fn ST_Intersects ST_Within ST_Contains ST_Covers ST_CoveredBy ST_Touches ST_Overlaps ST_Crosses ST_Equals ST_Intersects_Extent
+
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_off AS SELECT 0 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))')) UNION ALL SELECT 0, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), g) UNION ALL SELECT 1 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))')) UNION ALL SELECT 1, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), g) UNION ALL SELECT 2 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('LINESTRING (0 0, 10 10)')) UNION ALL SELECT 2, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('LINESTRING (0 0, 10 10)'), g) UNION ALL SELECT 3 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POINT (5 5)')) UNION ALL SELECT 3, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POINT (5 5)'), g) UNION ALL SELECT 4 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))')) UNION ALL SELECT 4, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), g) UNION ALL SELECT 5 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))')) UNION ALL SELECT 5, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), g) UNION ALL SELECT 6 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('LINESTRING (2 5, 8 5)')) UNION ALL SELECT 6, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('LINESTRING (2 5, 8 5)'), g) UNION ALL SELECT 7 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POINT (1e15 1e15)')) UNION ALL SELECT 7, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POINT (1e15 1e15)'), g);
+
+statement ok
+SET mssql_spatial_pushdown = true;
+
+statement ok
+SELECT spd_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_on AS SELECT 0 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))')) UNION ALL SELECT 0, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), g) UNION ALL SELECT 1 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))')) UNION ALL SELECT 1, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), g) UNION ALL SELECT 2 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('LINESTRING (0 0, 10 10)')) UNION ALL SELECT 2, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('LINESTRING (0 0, 10 10)'), g) UNION ALL SELECT 3 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POINT (5 5)')) UNION ALL SELECT 3, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POINT (5 5)'), g) UNION ALL SELECT 4 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))')) UNION ALL SELECT 4, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), g) UNION ALL SELECT 5 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))')) UNION ALL SELECT 5, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), g) UNION ALL SELECT 6 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('LINESTRING (2 5, 8 5)')) UNION ALL SELECT 6, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('LINESTRING (2 5, 8 5)'), g) UNION ALL SELECT 7 AS c, 'gc' AS side, id FROM spd.dbo.spd_g WHERE {fn}(g, ST_GeomFromText('POINT (1e15 1e15)')) UNION ALL SELECT 7, 'cg', id FROM spd.dbo.spd_g WHERE {fn}(ST_GeomFromText('POINT (1e15 1e15)'), g);
+
+query I
+SELECT spd_sent('%STEnvelope()%') > 0;
+----
+true
+
+query III
+SELECT (SELECT count(*) FROM spd_off) > 0, (SELECT count(*) FROM (FROM spd_off EXCEPT FROM spd_on)), (SELECT count(*) FROM (FROM spd_on EXCEPT FROM spd_off));
+----
+true	0	0
+
+endloop
+
+# --- ST_DWithin: the extent grown by its distance; and core's && (no spatial extension needed for it).
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_off AS SELECT 0 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 0) UNION ALL SELECT 1 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 0) UNION ALL SELECT 2 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 0) UNION ALL SELECT 3 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 0) UNION ALL SELECT 4 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 0) UNION ALL SELECT 5 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 0) UNION ALL SELECT 6 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 0) UNION ALL SELECT 7 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 0) UNION ALL SELECT 0 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 0.5) UNION ALL SELECT 1 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 0.5) UNION ALL SELECT 2 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 0.5) UNION ALL SELECT 3 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 0.5) UNION ALL SELECT 4 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 0.5) UNION ALL SELECT 5 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 0.5) UNION ALL SELECT 6 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 0.5) UNION ALL SELECT 7 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 0.5) UNION ALL SELECT 0 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 1) UNION ALL SELECT 1 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 1) UNION ALL SELECT 2 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 1) UNION ALL SELECT 3 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 1) UNION ALL SELECT 4 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 1) UNION ALL SELECT 5 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 1) UNION ALL SELECT 6 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 1) UNION ALL SELECT 7 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 1) UNION ALL SELECT 0 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 3.0) UNION ALL SELECT 1 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 3.0) UNION ALL SELECT 2 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 3.0) UNION ALL SELECT 3 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 3.0) UNION ALL SELECT 4 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 3.0) UNION ALL SELECT 5 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 3.0) UNION ALL SELECT 6 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 3.0) UNION ALL SELECT 7 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 3.0) UNION ALL SELECT 0 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 1e-12) UNION ALL SELECT 1 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 1e-12) UNION ALL SELECT 2 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 1e-12) UNION ALL SELECT 3 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 1e-12) UNION ALL SELECT 4 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 1e-12) UNION ALL SELECT 5 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 1e-12) UNION ALL SELECT 6 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 1e-12) UNION ALL SELECT 7 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 1e-12);
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_off2 AS SELECT 0 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY UNION ALL SELECT 1 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 0, 0 10, 0 0))'::GEOMETRY UNION ALL SELECT 2 AS c, id FROM spd.dbo.spd_g WHERE g && 'LINESTRING (0 0, 10 10)'::GEOMETRY UNION ALL SELECT 3 AS c, id FROM spd.dbo.spd_g WHERE g && 'POINT (5 5)'::GEOMETRY UNION ALL SELECT 4 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'::GEOMETRY UNION ALL SELECT 5 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'::GEOMETRY UNION ALL SELECT 6 AS c, id FROM spd.dbo.spd_g WHERE g && 'LINESTRING (2 5, 8 5)'::GEOMETRY UNION ALL SELECT 7 AS c, id FROM spd.dbo.spd_g WHERE g && 'POINT (1e15 1e15)'::GEOMETRY;
+
+statement ok
+SET mssql_spatial_pushdown = true;
+
+statement ok
+SELECT spd_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_on AS SELECT 0 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 0) UNION ALL SELECT 1 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 0) UNION ALL SELECT 2 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 0) UNION ALL SELECT 3 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 0) UNION ALL SELECT 4 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 0) UNION ALL SELECT 5 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 0) UNION ALL SELECT 6 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 0) UNION ALL SELECT 7 AS c, 0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 0) UNION ALL SELECT 0 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 0.5) UNION ALL SELECT 1 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 0.5) UNION ALL SELECT 2 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 0.5) UNION ALL SELECT 3 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 0.5) UNION ALL SELECT 4 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 0.5) UNION ALL SELECT 5 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 0.5) UNION ALL SELECT 6 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 0.5) UNION ALL SELECT 7 AS c, 0.5 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 0.5) UNION ALL SELECT 0 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 1) UNION ALL SELECT 1 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 1) UNION ALL SELECT 2 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 1) UNION ALL SELECT 3 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 1) UNION ALL SELECT 4 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 1) UNION ALL SELECT 5 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 1) UNION ALL SELECT 6 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 1) UNION ALL SELECT 7 AS c, 1 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 1) UNION ALL SELECT 0 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 3.0) UNION ALL SELECT 1 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 3.0) UNION ALL SELECT 2 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 3.0) UNION ALL SELECT 3 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 3.0) UNION ALL SELECT 4 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 3.0) UNION ALL SELECT 5 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 3.0) UNION ALL SELECT 6 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 3.0) UNION ALL SELECT 7 AS c, 3.0 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 3.0) UNION ALL SELECT 0 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'), 1e-12) UNION ALL SELECT 1 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 0 10, 0 0))'), 1e-12) UNION ALL SELECT 2 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (0 0, 10 10)'), 1e-12) UNION ALL SELECT 3 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (5 5)'), 1e-12) UNION ALL SELECT 4 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'), 1e-12) UNION ALL SELECT 5 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'), 1e-12) UNION ALL SELECT 6 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('LINESTRING (2 5, 8 5)'), 1e-12) UNION ALL SELECT 7 AS c, 1e-12 AS d, id FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_GeomFromText('POINT (1e15 1e15)'), 1e-12);
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_on2 AS SELECT 0 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY UNION ALL SELECT 1 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 0, 0 10, 0 0))'::GEOMETRY UNION ALL SELECT 2 AS c, id FROM spd.dbo.spd_g WHERE g && 'LINESTRING (0 0, 10 10)'::GEOMETRY UNION ALL SELECT 3 AS c, id FROM spd.dbo.spd_g WHERE g && 'POINT (5 5)'::GEOMETRY UNION ALL SELECT 4 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'::GEOMETRY UNION ALL SELECT 5 AS c, id FROM spd.dbo.spd_g WHERE g && 'POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'::GEOMETRY UNION ALL SELECT 6 AS c, id FROM spd.dbo.spd_g WHERE g && 'LINESTRING (2 5, 8 5)'::GEOMETRY UNION ALL SELECT 7 AS c, id FROM spd.dbo.spd_g WHERE g && 'POINT (1e15 1e15)'::GEOMETRY;
+
+query I
+SELECT spd_sent('%STEnvelope()%') > 0;
+----
+true
+
+query IIIIII
+SELECT (SELECT count(*) FROM spd_off) > 0, (SELECT count(*) FROM (FROM spd_off EXCEPT FROM spd_on)), (SELECT count(*) FROM (FROM spd_on EXCEPT FROM spd_off)),
+  (SELECT count(*) FROM spd_off2) > 0, (SELECT count(*) FROM (FROM spd_off2 EXCEPT FROM spd_on2)), (SELECT count(*) FROM (FROM spd_on2 EXCEPT FROM spd_off2));
+----
+true	0	0	true	0	0
+
+# --- a geography column, read as GEOMETRY('OGC:CRS84') and compared in the plane by DuckDB: its planar form on the
+# server (longitude / latitude); a point by Long / Lat; a FullGlobe (NULL in DuckDB) not sent; an invalid one let
+# through, and so is one valid on the sphere whose planar form is not (13: a multipolygon across the antimeridian,
+# whose parts overlap in the plane -- its envelope would fail, 24144); POINT EMPTY.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_off AS SELECT 0 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 1 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 2 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 3 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 4 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 0, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))'), 5.0) UNION ALL SELECT 1, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POINT (10 50)'), 5.0) UNION ALL SELECT 2, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('LINESTRING (0 40, 20 60)'), 5.0) UNION ALL SELECT 3, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))'), 5.0) UNION ALL SELECT 4, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))'), 5.0);
+
+statement ok
+SET mssql_spatial_pushdown = true;
+
+statement ok
+SELECT spd_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE spd_on AS SELECT 0 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 0 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))')) UNION ALL SELECT 1 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 1 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POINT (10 50)')) UNION ALL SELECT 2 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 2 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('LINESTRING (0 40, 20 60)')) UNION ALL SELECT 3 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 3 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))')) UNION ALL SELECT 4 AS c, 'ST_Intersects' AS fn, id FROM spd.dbo.spd_y WHERE ST_Intersects(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Within' AS fn, id FROM spd.dbo.spd_y WHERE ST_Within(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Contains' AS fn, id FROM spd.dbo.spd_y WHERE ST_Contains(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Covers' AS fn, id FROM spd.dbo.spd_y WHERE ST_Covers(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 4 AS c, 'ST_Touches' AS fn, id FROM spd.dbo.spd_y WHERE ST_Touches(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))')) UNION ALL SELECT 0, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))'), 5.0) UNION ALL SELECT 1, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POINT (10 50)'), 5.0) UNION ALL SELECT 2, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('LINESTRING (0 40, 20 60)'), 5.0) UNION ALL SELECT 3, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POLYGON ((170 0, 190 0, 190 20, 170 20, 170 0))'), 5.0) UNION ALL SELECT 4, 'dwithin', id FROM spd.dbo.spd_y WHERE ST_DWithin(y, ST_GeomFromText('POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))'), 5.0);
+
+query I
+SELECT spd_sent('%STGeomFromWKB(%STAsBinary(), 0)%[__mssql_pl]%') > 0;
+----
+true
+
+query III
+SELECT (SELECT count(*) FROM spd_off) > 0, (SELECT count(*) FROM (FROM spd_off EXCEPT FROM spd_on)), (SELECT count(*) FROM (FROM spd_on EXCEPT FROM spd_off));
+----
+true	0	0
+
+# --- the superset stays in the plan, so DuckDB applies the predicate again above the scan.
+query II
+EXPLAIN SELECT id FROM spd.dbo.spd_g WHERE ST_Intersects(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'));
+----
+physical_plan	<REGEX>:.*Filter.*ST_Intersects.*MSSQL_CATALOG_SCAN.*
+
+# DuckDB's rows for the box.
+query I
+SELECT list(id ORDER BY id) FROM spd.dbo.spd_g WHERE ST_Intersects(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'));
+----
+[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 38]
+
+# --- never pushed: nothing is sent with STEnvelope, and each answers as DuckDB does.
+statement ok
+SELECT spd_free();
+
+query I
+SELECT list(id ORDER BY id) FROM spd.dbo.spd_g WHERE ST_Disjoint(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'));
+----
+[4, 13, 15, 36, 37, 39, 40]
+
+query I
+SELECT list(id ORDER BY id) FROM spd.dbo.spd_g WHERE NOT ST_Intersects(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'));
+----
+[4, 13, 15, 36, 37, 39, 40]
+
+# Two columns of the table.
+query I
+SELECT list(id ORDER BY id) FROM spd.dbo.spd_g WHERE ST_Intersects(g, h);
+----
+[1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 14, 17, 18, 19, 20]
+
+# An EMPTY constant, and ST_DWithin with a negative or NaN distance.
+query I
+SELECT count(*) FROM spd.dbo.spd_g WHERE ST_Intersects(g, ST_GeomFromText('POLYGON EMPTY'));
+----
+0
+
+query I
+SELECT count(*) FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_Point(5, 5), -1.0);
+----
+0
+
+query I
+SELECT count(*) FROM spd.dbo.spd_g WHERE ST_DWithin(g, ST_Point(5, 5), 'NaN'::DOUBLE);
+----
+0
+
+query I
+SELECT spd_sent('%STEnvelope()%');
+----
+0
+
+# mssql_spatial_pushdown off: DuckDB reads every row.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+query I
+SELECT count(*) FROM spd.dbo.spd_g WHERE ST_Intersects(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'));
+----
+32
+
+query I
+SELECT spd_sent('%STEnvelope()%');
+----
+0
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+# --- a LIMIT over a spatial filter: the superset is a client-side filter, so no TOP (k) goes with it.
+statement ok
+SET mssql_order_pushdown = true;
+
+query I
+SELECT list(id) FROM (SELECT id FROM spd.dbo.spd_g WHERE ST_Within(g, ST_GeomFromText('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))')) ORDER BY id LIMIT 3);
+----
+[1, 9, 11]
+
+statement ok
+RESET mssql_order_pushdown;
+
+statement ok
+SELECT mssql_exec('spd', 'DROP TABLE IF EXISTS dbo.spd_g; DROP TABLE IF EXISTS dbo.spd_y');

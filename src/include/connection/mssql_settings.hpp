@@ -104,6 +104,8 @@ bool LoadScanParameterizeFilters(ClientContext &context);
 bool LoadJoinFilterPushdown(ClientContext &context);
 //! Spec 094 P1: mssql_vector_pushdown (default true).
 bool LoadVectorPushdown(ClientContext &context);
+//! Spec 094 P2: mssql_spatial_pushdown (default true).
+bool LoadSpatialPushdown(ClientContext &context);
 //! mssql_pushdown_join_rows_threshold (spec 079 PR E1).
 int64_t LoadPushdownJoinRowsThreshold(ClientContext &context);
 //! mssql_pushdown_min_rows (spec 079 PR E2).
