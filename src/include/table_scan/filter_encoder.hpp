@@ -309,6 +309,10 @@ public:
 	 * be represented as simple TableFilter objects (e.g., year(col) = 2024).
 	 */
 	static ExpressionEncodeResult EncodeExpression(const Expression &expr, const ExpressionEncodeContext &ctx);
+
+	//! Spec 094 P2 / P3: a spatial predicate (DuckDB's lowercase name) whose matches imply the two shapes' envelopes
+	//! meet -- or, `within_distance`, that they come within its third argument of each other (ST_DWithin).
+	static bool IsSpatialSupersetPredicate(const std::string &lower_name, bool &within_distance);
 	//! EncodeExpression's body; the public entry adds the parameter rollback: a
 	//! refused expression leaves nothing in the sink (spec 076).
 	static ExpressionEncodeResult EncodeExpressionImpl(const Expression &expr, const ExpressionEncodeContext &ctx);
@@ -336,6 +340,8 @@ public:
 		bool pushdown = true;
 		//! DmlCapabilities::utf8_collations: a string's range is sent as its UTF-8 bytes (else dropped).
 		bool utf8_bytes = false;
+		//! Spec 094 P3: mssql_spatial_pushdown -- a spatial join's bounding-box hint rendered as P2a's envelope test.
+		bool spatial = false;
 	};
 
 	/**

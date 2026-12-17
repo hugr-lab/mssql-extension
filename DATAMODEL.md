@@ -1125,7 +1125,7 @@ flowchart LR
     TF["op.table_filters<br/>(the query's WHERE)"] --> E["FilterEncoder::Encode<br/>exact, the column's collation (D4)"]
     E -->|rendered| W["WHERE …"]
     E -->|refused| N["client-side net<br/>(ArmClientFilter)"]
-    DF["op.dynamic_filters<br/>(a hash / range join's)"] --> J["FilterEncoder::EncodeJoinFilters<br/>a superset of the join's rows"]
+    DF["op.dynamic_filters<br/>(a hash / range join's, spatial's join,<br/>MSSQL_SPATIAL_JOIN_HINT)"] --> J["FilterEncoder::EncodeJoinFilters<br/>a superset of the join's rows"]
     J -->|rendered| W
     J -->|cannot be a superset| X["dropped:<br/>the join re-checks every row"]
 ```
@@ -1139,6 +1139,17 @@ flowchart LR
   collations, `DmlCapabilities::utf8_collations`), a `datetime2(7)` bound rounded outward, a prefix
   range's lowest and highest key (`LookupRange`); anything else is dropped. `mssql_join_filter_pushdown =
   false` keeps #758's rule only (a one-value build's comparison where `SendsJoinRange` holds).
+- A spatial join's box (spec 094 P3): an optional `st_intersects_extent(column, <the build side's union extent>)`
+  is rendered as P2a's envelope test (`EncodeSpatialPredicate` through `JoinFilterOptions::spatial`,
+  `mssql_spatial_pushdown`); a spatial column takes nothing else. The spatial extension's own spatial join
+  pushes it for every predicate; for core's `&&` without that extension (a blockwise nested loop, which pushes
+  nothing) `MSSQLOptimizer::OptimizeRoot` puts `MSSQL_SPATIAL_JOIN_HINT` (`table_scan/mssql_spatial_join_hint.cpp`)
+  on the join's build side, a pass-through sink that folds the build's extent and pushes the same filter into the
+  probe scan's `DynamicTableFilterSet` at Finalize -- cleared at the start of each execution, INNER / SEMI / RIGHT
+  only, the probe reached through projections and filters with no volatile expression. A spatial column takes
+  nothing else from a join (a hash join's `=` / IN on a geometry key has no server operator).
+- A scan MSSQLOptimizer pushed a TOP into takes no join filter at all: the server would pick the first N rows that
+  pass it, not the first N rows.
 - Never compare a join's range under the column's collation: on a CI `varchar`, `'B' < 'b'` is false
   to the server and true to the join, and the join lost rows that way (#758).
 

@@ -1,0 +1,110 @@
+# name: test/sql/spatial/spatial_join_pushdown.test
+# description: Spec 094 P3 (D4, X7) -- with the spatial extension its own spatial join pushes the build side's extent into the probe catalog scan (an optional st_intersects_extent, ST_DWithin's grown by d); the scan sends it as P2a's envelope test, a superset the join re-checks. The extension's hint stays out (one envelope test, not two). Each answer as with mssql_spatial_pushdown off
+# group: [spatial]
+
+require spatial
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sjp (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('sjp', 'DROP TABLE IF EXISTS dbo.sjp_pt; CREATE TABLE dbo.sjp_pt (id int NOT NULL PRIMARY KEY, g geometry NULL); WITH n AS (SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b) INSERT INTO dbo.sjp_pt SELECT i, geometry::Point((i * 7919 % 100000) / 100.0, (i * 104729 % 100000) / 100.0, 0) FROM n; INSERT INTO dbo.sjp_pt VALUES (900001, NULL), (900002, geometry::STGeomFromText(''POLYGON ((0 0, 300 300, 300 0, 0 300, 0 0))'', 0))');
+
+statement ok
+SELECT mssql_invalidate_cache('sjp');
+
+statement ok
+CREATE OR REPLACE MACRO sjp_free() AS (SELECT mssql_exec('sjp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sjp[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO sjp_sent(pattern) AS (SELECT count(*) FROM mssql_scan('sjp', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sjp[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+statement ok
+CREATE TEMP TABLE sjp_x AS SELECT * FROM (VALUES (1, ST_GeomFromText('POLYGON ((100 100, 120 100, 120 130, 100 130, 100 100))')), (2, ST_GeomFromText('POLYGON ((140 110, 150 110, 150 125, 140 125, 140 110))')), (3, NULL)) t(id, g);
+
+# --- spatial's join, no hint of the extension's in the plan.
+query II
+EXPLAIN SELECT count(*) FROM sjp_x x JOIN sjp.dbo.sjp_pt p ON ST_Intersects(p.g, x.g);
+----
+physical_plan	<!REGEX>:.*Mssql Spatial Join Hint.*
+
+# --- each predicate: the same answer with the setting off (DuckDB's), the envelope test sent once.
+foreach predicate ST_Intersects(p.g,x.g) ST_Within(p.g,x.g) ST_DWithin(x.g,p.g,5.5) ST_Intersects_Extent(p.g,x.g)
+
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_off AS SELECT x.id AS xi, p.id AS pi FROM sjp_x x JOIN sjp.dbo.sjp_pt p ON {predicate};
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+statement ok
+SELECT sjp_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_on AS SELECT x.id AS xi, p.id AS pi FROM sjp_x x JOIN sjp.dbo.sjp_pt p ON {predicate};
+
+query IIIII
+SELECT (SELECT count(*) FROM sjp_off) > 0, (SELECT count(*) FROM (FROM sjp_on EXCEPT FROM sjp_off)), (SELECT count(*) FROM (FROM sjp_off EXCEPT FROM sjp_on)), sjp_sent('%STEnvelope()%'), sjp_sent('%@p4%');
+----
+true	0	0	1	0
+
+endloop
+
+# --- a LEFT join: the catalog table probes the preserved build side (a RIGHT join), filtered alike.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_off AS SELECT x.id AS xi, p.id AS pi FROM sjp_x x LEFT JOIN sjp.dbo.sjp_pt p ON ST_Intersects(p.g, x.g);
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_on AS SELECT x.id AS xi, p.id AS pi FROM sjp_x x LEFT JOIN sjp.dbo.sjp_pt p ON ST_Intersects(p.g, x.g);
+
+query II
+SELECT (SELECT count(*) FROM (FROM sjp_on EXCEPT FROM sjp_off)), (SELECT count(*) FROM (FROM sjp_off EXCEPT FROM sjp_on));
+----
+0	0
+
+# --- joins that keep catalog rows without a match: the same rows.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_off AS SELECT p.id AS pi, x.id AS xi FROM sjp.dbo.sjp_pt p LEFT JOIN sjp_x x ON ST_Intersects(p.g, x.g);
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_off_anti AS SELECT p.id AS pi FROM sjp.dbo.sjp_pt p WHERE NOT EXISTS (SELECT 1 FROM sjp_x x WHERE ST_Intersects(p.g, x.g));
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_on AS SELECT p.id AS pi, x.id AS xi FROM sjp.dbo.sjp_pt p LEFT JOIN sjp_x x ON ST_Intersects(p.g, x.g);
+
+query III
+SELECT (SELECT count(*) FROM sjp_off) >= 20002, (SELECT count(*) FROM (FROM sjp_on EXCEPT FROM sjp_off)), (SELECT count(*) FROM (FROM sjp_off EXCEPT FROM sjp_on));
+----
+true	0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjp_on AS SELECT p.id AS pi FROM sjp.dbo.sjp_pt p WHERE NOT EXISTS (SELECT 1 FROM sjp_x x WHERE ST_Intersects(p.g, x.g));
+
+query III
+SELECT (SELECT count(*) FROM sjp_off_anti) > 0, (SELECT count(*) FROM (FROM sjp_on EXCEPT FROM sjp_off_anti)), (SELECT count(*) FROM (FROM sjp_off_anti EXCEPT FROM sjp_on));
+----
+true	0	0
+
+statement ok
+SELECT mssql_exec('sjp', 'DROP TABLE IF EXISTS dbo.sjp_pt');

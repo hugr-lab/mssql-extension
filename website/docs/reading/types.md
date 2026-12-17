@@ -287,6 +287,11 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   in the plane, longitude / latitude, as DuckDB reads it. The server's own spatial methods and indexes are
   not used. `SET mssql_spatial_pushdown = false` reads every row. `ST_Disjoint`, `NOT ST_Intersects(…)`, a
   test between two columns and an empty constant run in DuckDB.
+- A join of a DuckDB table (or file) with a catalog table on such a predicate -- `ON ST_Intersects(t.g, x.g)`,
+  `ON t.g && x.g` -- sends SQL Server the bounding box of the DuckDB side's shapes, so only the catalog rows
+  that can match travel; the join decides as before. With the spatial extension its join provides the box;
+  without it, a join on `&&` gets it from the extension (`MSSQL_SPATIAL_JOIN_HINT` in EXPLAIN). A join that
+  keeps every catalog row (LEFT JOIN from the catalog table, ANTI) is not filtered.
 - In a query sent to the server whole (an aggregate, a join, a `DELETE`; remote pushdown, on by default) these
   predicates, `ST_Disjoint` and a test between two spatial columns of one table are the server's own methods (`STIntersects` and
   the others), so the answer is SQL Server's: the same as DuckDB's on shapes away from each other's boundaries,

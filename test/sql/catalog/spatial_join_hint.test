@@ -1,0 +1,243 @@
+# name: test/sql/catalog/spatial_join_hint.test
+# description: Spec 094 P3 (D4) -- a join of a DuckDB table and a catalog table on core's `&&` / ST_Intersects_Extent (no spatial extension: a blockwise nested loop) puts MSSQL_SPATIAL_JOIN_HINT on the build side, which pushes its union extent into the probe scan; the scan sends it as P2a's envelope test, a superset the join re-checks. Each answer as with mssql_spatial_pushdown off; a prepared plan run again with another build side; an empty build; LEFT; geography
+# group: [catalog]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sjh (TYPE mssql);
+
+# 20,000 points over [0, 1000]^2, a geography table of points beside them.
+statement ok
+SELECT mssql_exec('sjh', 'DROP TABLE IF EXISTS dbo.sjh_pt; CREATE TABLE dbo.sjh_pt (id int NOT NULL PRIMARY KEY, g geometry NULL, y geography NULL); WITH n AS (SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b) INSERT INTO dbo.sjh_pt SELECT i, geometry::Point((i * 7919 % 100000) / 100.0, (i * 104729 % 100000) / 100.0, 0), geography::Point(((i * 104729) % 17000) / 100.0 - 85, ((i * 7919) % 36000) / 100.0 - 180, 4326) FROM n; INSERT INTO dbo.sjh_pt VALUES (900001, NULL, NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('sjh');
+
+statement ok
+CREATE OR REPLACE MACRO sjh_free() AS (SELECT mssql_exec('sjh', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sjh[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO sjh_sent(pattern) AS (SELECT count(*) FROM mssql_scan('sjh', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sjh[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+# The build side: two boxes and a NULL; an empty one.
+statement ok
+CREATE TEMP TABLE sjh_x AS SELECT * FROM (VALUES (1, 'POLYGON ((100 100, 120 100, 120 130, 100 130, 100 100))'::GEOMETRY), (2, 'POLYGON ((140 110, 150 110, 150 125, 140 125, 140 110))'::GEOMETRY), (3, NULL)) t(id, g);
+
+statement ok
+CREATE TEMP TABLE sjh_empty AS SELECT * FROM sjh_x WHERE false;
+
+# A box in longitude / latitude for the geography column.
+statement ok
+CREATE TEMP TABLE sjh_xg AS SELECT * FROM (VALUES (1, 'POLYGON ((100 10, 150 10, 150 40, 100 40, 100 10))'::GEOMETRY)) t(id, g);
+
+# DuckDB's answers: the setting off, nothing pushed.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE TEMP TABLE sjh_off AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+
+statement ok
+CREATE TEMP TABLE sjh_off_left AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x LEFT JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+
+statement ok
+CREATE TEMP TABLE sjh_off_y AS SELECT x.id AS xi, p.id AS pi FROM sjh_xg x JOIN sjh.dbo.sjh_pt p ON ST_Intersects_Extent(x.g, p.y);
+
+statement ok
+CREATE TEMP TABLE sjh_off_keep AS SELECT p.id AS pi, x.id AS xi FROM sjh.dbo.sjh_pt p LEFT JOIN sjh_x x ON p.g && x.g;
+
+statement ok
+CREATE TEMP TABLE sjh_off_anti AS SELECT p.id AS pi FROM sjh.dbo.sjh_pt p WHERE NOT EXISTS (SELECT 1 FROM sjh_x x WHERE p.g && x.g);
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+# --- the hint on the build side of the blockwise nested loop.
+query II
+EXPLAIN SELECT count(*) FROM sjh_x x JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+----
+physical_plan	<REGEX>:.*Blockwise Nl Join.*Mssql Catalog Scan.*Mssql Spatial Join Hint.*
+
+statement ok
+SELECT sjh_free();
+
+statement ok
+CREATE TEMP TABLE sjh_on AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+
+query III
+SELECT (SELECT count(*) FROM sjh_off) > 0, (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off)), (SELECT count(*) FROM (FROM sjh_off EXCEPT FROM sjh_on));
+----
+true	0	0
+
+# The union extent [100, 150] x [100, 130] went with the probe's scan: the envelope test, once.
+query II
+SELECT sjh_sent('%STEnvelope()%'), sjh_sent('%@p4%');
+----
+1	0
+
+# ST_Intersects_Extent, either argument order.
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_on AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x JOIN sjh.dbo.sjh_pt p ON ST_Intersects_Extent(x.g, p.g);
+
+query II
+SELECT (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off)), (SELECT count(*) FROM (FROM sjh_off EXCEPT FROM sjh_on));
+----
+0	0
+
+# --- a LEFT join (the DuckDB table preserved): every build row once, the same matches.
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_on AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x LEFT JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+
+query II
+SELECT (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off_left)), (SELECT count(*) FROM (FROM sjh_off_left EXCEPT FROM sjh_on));
+----
+0	0
+
+# --- joins that keep catalog rows without a match (a LEFT join from the catalog table, NOT EXISTS): no hint, the same rows.
+query II
+EXPLAIN SELECT count(*) FROM sjh.dbo.sjh_pt p LEFT JOIN sjh_x x ON p.g && x.g;
+----
+physical_plan	<!REGEX>:.*Mssql Spatial Join Hint.*
+
+query II
+EXPLAIN SELECT count(*) FROM sjh.dbo.sjh_pt p WHERE NOT EXISTS (SELECT 1 FROM sjh_x x WHERE p.g && x.g);
+----
+physical_plan	<!REGEX>:.*Mssql Spatial Join Hint.*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_on AS SELECT p.id AS pi, x.id AS xi FROM sjh.dbo.sjh_pt p LEFT JOIN sjh_x x ON p.g && x.g;
+
+query III
+SELECT (SELECT count(*) FROM sjh_off_keep) = 20001, (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off_keep)), (SELECT count(*) FROM (FROM sjh_off_keep EXCEPT FROM sjh_on));
+----
+true	0	0
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_on AS SELECT p.id AS pi FROM sjh.dbo.sjh_pt p WHERE NOT EXISTS (SELECT 1 FROM sjh_x x WHERE p.g && x.g);
+
+query III
+SELECT (SELECT count(*) FROM sjh_off_anti) = 20001 - 14, (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off_anti)), (SELECT count(*) FROM (FROM sjh_off_anti EXCEPT FROM sjh_on));
+----
+true	0	0
+
+# --- a geography probe column: its planar form on the server, as DuckDB reads it.
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_on AS SELECT x.id AS xi, p.id AS pi FROM sjh_xg x JOIN sjh.dbo.sjh_pt p ON ST_Intersects_Extent(x.g, p.y);
+
+query III
+SELECT (SELECT count(*) FROM sjh_off_y) > 0, (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off_y)), (SELECT count(*) FROM (FROM sjh_off_y EXCEPT FROM sjh_on));
+----
+true	0	0
+
+# --- an empty build side: nothing to bound, nothing pushed, no rows.
+statement ok
+SELECT sjh_free();
+
+query I
+SELECT count(*) FROM sjh_empty x JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+----
+0
+
+query I
+SELECT sjh_sent('%STEnvelope()%');
+----
+0
+
+# --- a prepared plan run with another build side: each execution's box alone (the last one's is cleared).
+statement ok
+PREPARE sjh_q AS SELECT count(*) FROM (SELECT * FROM sjh_x WHERE id = $1) x JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+
+query II
+SELECT (SELECT count(*) FROM sjh_off WHERE xi = 1), (SELECT count(*) FROM sjh_off WHERE xi = 2);
+----
+11	3
+
+query I
+EXECUTE sjh_q(1);
+----
+11
+
+query I
+EXECUTE sjh_q(2);
+----
+3
+
+query I
+EXECUTE sjh_q(1);
+----
+11
+
+# --- a probe whose LIMIT went into the scan as a TOP (mssql_order_pushdown): a filter would change which rows the
+# TOP picks -- no hint, no join filter sent (review of P3).
+statement ok
+SET mssql_order_pushdown = true;
+
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_off_top AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x JOIN (SELECT * FROM sjh.dbo.sjh_pt ORDER BY id LIMIT 3000) p ON p.g && x.g;
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+query II
+EXPLAIN SELECT count(*) FROM sjh_x x JOIN (SELECT * FROM sjh.dbo.sjh_pt ORDER BY id LIMIT 3000) p ON p.g && x.g;
+----
+physical_plan	<!REGEX>:.*Mssql Spatial Join Hint.*
+
+statement ok
+SELECT sjh_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sjh_on AS SELECT x.id AS xi, p.id AS pi FROM sjh_x x JOIN (SELECT * FROM sjh.dbo.sjh_pt ORDER BY id LIMIT 3000) p ON p.g && x.g;
+
+query IIIII
+SELECT (SELECT count(*) FROM sjh_off_top) > 0, (SELECT count(*) FROM (FROM sjh_on EXCEPT FROM sjh_off_top)), (SELECT count(*) FROM (FROM sjh_off_top EXCEPT FROM sjh_on)), sjh_sent('%TOP%3000%'), sjh_sent('%TOP%STEnvelope()%');
+----
+true	0	0	1	0
+
+statement ok
+RESET mssql_order_pushdown;
+
+# --- a volatile value between the join and the scan: computed per row that reaches it, so no hint.
+query II
+EXPLAIN SELECT p.id, p.r FROM sjh_x x JOIN (SELECT id, g, random() AS r FROM sjh.dbo.sjh_pt) p ON p.g && x.g;
+----
+physical_plan	<!REGEX>:.*Mssql Spatial Join Hint.*
+
+# --- an equality join on a spatial column (read as WKB, a BLOB a hash join keys on): the join's `=` / IN filter is
+# not sent -- the server has no `=` for geometry (403) -- and the join answers (review of P3).
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sjh_wkb (TYPE mssql, geometry_as 'wkb');
+
+statement ok
+CREATE TEMP TABLE sjh_keys AS SELECT g FROM sjh_wkb.dbo.sjh_pt WHERE id IN (5, 77, 901);
+
+query I
+SELECT count(*) FROM sjh_keys k JOIN sjh_wkb.dbo.sjh_pt p ON p.g = k.g;
+----
+3
+
+statement ok
+DETACH sjh_wkb;
+
+# --- the setting off: no hint in the plan.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+query II
+EXPLAIN SELECT count(*) FROM sjh_x x JOIN sjh.dbo.sjh_pt p ON p.g && x.g;
+----
+physical_plan	<!REGEX>:.*Mssql Spatial Join Hint.*
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+statement ok
+SELECT mssql_exec('sjh', 'DROP TABLE IF EXISTS dbo.sjh_pt');
