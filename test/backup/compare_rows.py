@@ -230,6 +230,10 @@ def main():
     parser.add_argument("--recovery", action="store_true",
                         help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
                              "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
+    parser.add_argument("--whole", default="",
+                        help="tables (schema.table, comma-separated) the set must compare whole: listed, not skipped, "
+                             "no column left out -- a version-gated cell that became unreadable fails, not passes with "
+                             "the rest (the review of #793)")
     parser.add_argument("--events", default="",
                         help="with --diff: a file of the schema events mssql_backup_schema_changes must give between "
                              "the full and the differential, one `change_type|name|partitions` a line of the objects "
@@ -292,11 +296,16 @@ def main():
             for s_, t_ in sorted(theirs - ours):
                 failures.append(f"{s_}.{t_}: in the RESTOREd database, not in the recovered catalog")
     statuses = {}
+    whole = {t for t in args.whole.split(",") if t}
+    listed = set()
     for t in tables:
         schema, table = t["schema_name"], t["table_name"]
         where = f"{schema}.{table}"
+        listed.add(where)
         if t["decodable"] in (False, "false"):
             print(f"  skip {where}: {t['reason']}")
+            if where in whole:
+                failures.append(f"{where}: to be compared whole, and skipped: {t['reason']}")
             continue
         columns = json.loads(t["columns"]) if isinstance(t["columns"], str) else t["columns"]
         cols = [c["name"] for c in columns if c["decodable"] and c["reason"] is None]
@@ -318,6 +327,8 @@ def main():
                 print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
                 continue
         left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
+        if where in whole and left_out:
+            failures.append(f"{where}: to be compared whole, and columns are left out ({left_out})")
         while True:
             if not cols:
                 failures.append(f"{where}: no column left to compare ({left_out})")
@@ -550,6 +561,8 @@ def main():
     if args.fuzzy:
         print(f"compare_rows: fuzzy_status of the tables compared: "
               f"{', '.join(f'{n} {k}' for k, n in sorted(statuses.items())) or 'none'}")
+    for w in sorted(whole - listed):
+        failures.append(f"{w}: to be compared whole, and not in the backup")
     if args.events:
         # The events are the reader's view of two catalogs, the same on every server version for the same script
         # (measured on 2022 and 2025; 2017 and 2019 by this check): what the importer applies before the rows.

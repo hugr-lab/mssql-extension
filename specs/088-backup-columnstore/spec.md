@@ -867,7 +867,11 @@ Costs follow E5§7, without its NCCI share.
      - an ordered CCI (`ORDER (k)`, 2022 on) over 150,000 rows out of order, a delete bitmap and a delta store beside
        it;
      - on 2025, a CCI of `json` documents and NULLs, and one of float32 and float16 vectors and NULLs.
-     The reader reads every column (json as JSON, the vectors as FLOAT[n]).
+     The reader reads every column (json as JSON, the vectors as FLOAT[n]). Each table is compared whole
+     (`compare_rows.py --whole`, the sh's WHOLE / WHOLE_2025): a table skipped, or a column left out, fails the set,
+     so a gated cell that became unreadable cannot pass with the rest (the review of #793). The script's header still
+     names QUIET_2025 beside QUIET_GATED (the review's nit): fixed with the next change under `gen/`, whose files key the
+     lane's stored backups, so as not to regenerate every version for a comment.
      - Measured locally: equal to the RESTOREd database on 2022 (149,850 rows) and on 2025 (155,850 rows, the bounds
        check of 7c included).
      - The json rows go in 100 a statement: 3,000 in one `INSERT ... SELECT` made 2025's server (the pinned image,

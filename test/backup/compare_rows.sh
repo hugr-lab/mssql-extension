@@ -31,6 +31,14 @@ QUIET_GATED="${QUIET_GATED-columnstore_gated_full}"  # 2022 and 2025: the versio
 QUIET_2025="${QUIET_2025-vector_full json_full}"
 OVERLAYS_CS="${OVERLAYS_CS-columnstore_more_over columnstore_rebuild_over}"
 OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over}"
+# Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
+# version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
+# WHOLE_2025 adds 2025's.
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered}"
+WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
+of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
+	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
+}
 QUIET_REQUIRED=""
 [ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_CS}"; QUIET_REQUIRED="${QUIET_CS}"; }
 [ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS}"
@@ -113,7 +121,12 @@ while IFS='|' read -r name files; do
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
 	fi
-	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" "${local_files}"; then
+	whole="$(of_set "${name}" "${WHOLE}")"
+	if [ "${VERSION}" = 2025 ]; then
+		more="$(of_set "${name}" "${WHOLE_2025}")"
+		whole="${whole}${whole:+${more:+,}}${more}"
+	fi
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --whole "${whole}" "${local_files}"; then
 		compared=$((compared + 1))
 	else
 		failed=$((failed + 1))
@@ -239,9 +252,6 @@ fi
 FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full}"
 FUZZY_OVERLAYS="${FUZZY_OVERLAYS-fuzzy_over}"
 FUZZY_FLAGGED_EQUAL="${FUZZY_FLAGGED_EQUAL-tail_window_full=dbo.rebuilt}"
-of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
-	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
-}
 fuzzy_compare() {	# $1 = what, then compare_rows.py's arguments
 	local what="$1"
 	shift
