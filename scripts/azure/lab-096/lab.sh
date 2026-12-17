@@ -56,9 +56,11 @@ SQL_TMP=""
 # ends normally; when it does not (Ctrl-C, an error), they are removed on the way out (issue #791).
 RUN_APP=""
 RUN_UPLOADS=""
+RUN_FILES="" # a function app run's request files: the function key's header among them
 PROBE_SETTING_NAMES="PROBE_PLATFORM PROBE_URL RESULT_URL SQL_SERVER SQL_DATABASE UAMI_CLIENT_ID EXT_URL CLI_URL SQL_URL"
 cleanup() {
-	rm -f "${SQL_TMP}"
+	# shellcheck disable=SC2086
+	rm -f "${SQL_TMP}" ${RUN_FILES}
 	if [ -n "${RUN_APP}" ]; then
 		# shellcheck disable=SC2086
 		az functionapp config appsettings delete -g "${LAB_RG}" -n "${RUN_APP}" --setting-names ${PROBE_SETTING_NAMES} >/dev/null 2>&1 || true
@@ -558,27 +560,38 @@ function_app_run() { # $1 = name, $2 = platform
 	local hdr out answer status secs attempt
 	hdr="$(mktemp)"
 	out="$(mktemp)"
+	RUN_FILES="${hdr} ${out}"
 	chmod 600 "${hdr}"
 	printf 'x-functions-key: %s\n' "${key}" >"${hdr}"
 	# An instance started before the settings changed answers 404 (none) or 409 (another run's): asked again. A 502 /
-	# 503 / no answer only when it came at once (the app restarting): the front end's 502 at 230 s leaves the probe
-	# running, and asking again would start a second one.
+	# 503 / 504 / no answer only when it came at once (the app restarting): the front end's 502 at 230 s leaves the
+	# probe running, and asking again would start a second one.
 	for attempt in $(seq 1 18); do
 		answer="$(curl -sS -m 240 -o "${out}" -w '%{http_code} %{time_total}' -X POST "https://${host}/api/probe?stamp=${RUN_STAMP}" -H @"${hdr}" || true)"
 		status="${answer%% *}"
 		secs="${answer##* }"
 		case "${status}" in
 		404 | 409) sleep 10 && continue ;;
-		502 | 503 | 000) [ "${secs%%.*}" -lt 30 ] && sleep 10 && continue ;;
+		502 | 503 | 504 | 000) [ "${secs%%.*}" -lt 30 ] && sleep 10 && continue ;;
 		esac
 		break
 	done
 	log "the function answered ${status} after ${secs} s"
 	tail -3 "${out}" >&2 || true
 	rm -f "${hdr}" "${out}"
-	# shellcheck disable=SC2086
-	quiet az functionapp config appsettings delete -g "${LAB_RG}" -n "$1" --setting-names ${PROBE_SETTING_NAMES}
-	RUN_APP=""
+	RUN_FILES=""
+	# A 200 is a probe that uploaded its report, and a gateway's answer that took its time one that may still run. A 500
+	# is a probe that ended without its report (Linux: the upload failed, or it was stopped at 220 s; Windows: the
+	# function failed), any other answer one that never started: no report will come (cleanup removes the settings and
+	# the uploads).
+	case "${status}" in
+	200) ;;
+	502 | 503 | 504 | 000) [ "${secs%%.*}" -ge 30 ] || die "${2}: the function app did not come up (${status}): no probe ran" ;;
+	500) die "${2}: the function answered 500: the probe ended without its report (its output above)" ;;
+	*) die "${2}: the function answered ${status}: no probe ran" ;;
+	esac
+	# The settings stay until the report is in (wait_result): removing them restarts the app, which would stop a probe
+	# still running behind the front end's 502 (a Windows probe has the 5 minutes of functionTimeout).
 }
 
 ml_up() {
@@ -779,15 +792,22 @@ wait_result() {
 			az storage blob download -c results -n "${RESULT_BLOB}" -f "${f}" -o none
 			cat "${f}"
 			rm -f "${f}"
-			# The run's uploads (the CLI and the extension: ~200 MB) are not kept; the report is.
+			# The run's uploads (the CLI and the extension: ~200 MB) are not kept; the report is. A function app's
+			# settings go now, when its probe is done.
 			az storage blob delete-batch -s artifacts --pattern "${RUN_STAMP}/*" -o none 2>/dev/null || true
 			RUN_UPLOADS=""
+			if [ -n "${RUN_APP}" ]; then
+				# shellcheck disable=SC2086
+				quiet az functionapp config appsettings delete -g "${LAB_RG}" -n "${RUN_APP}" --setting-names ${PROBE_SETTING_NAMES} ||
+					log "the run's settings on ${RUN_APP} were not removed (again on the way out)"
+				RUN_APP=""
+			fi
 			return 0
 		fi
 		sleep 10
 		waited=$((waited + 10))
 	done
-	die "no report after ${LAB_RUN_TIMEOUT} s (the run's uploads deleted; a late report stays in results/${RESULT_BLOB})"
+	die "no report after ${LAB_RUN_TIMEOUT} s (the run's uploads and settings removed; a late report stays in results/${RESULT_BLOB})"
 }
 
 # ------------------------------------------------------------------ status, artifacts
@@ -892,7 +912,8 @@ run)
 	expand "${component}" >/dev/null || exit 1
 	prepare_run "${component}"
 	"$(fn "${component}" run)"
-	[ "${component}" = cloudshell ] && exit 0
+	# cloudshell's paste reads the uploads: this script waits for its report as for any other, and deletes them then.
+	[ "${component}" != cloudshell ] || log "waiting while you paste: the uploads go once the report is in, or with this script"
 	wait_result
 	;;
 *) die "unknown command ${cmd}" ;;

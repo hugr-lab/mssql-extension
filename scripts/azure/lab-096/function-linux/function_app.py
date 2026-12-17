@@ -25,5 +25,11 @@ def probe(req: func.HttpRequest) -> func.HttpResponse:
     if not url.startswith(os.environ.get("LAB_ARTIFACTS", "https://invalid/")):
         return func.HttpResponse("PROBE_URL is not in the lab storage account", status_code=400)
     script = 'curl -fsSL "$PROBE_URL" -o /tmp/probe.sh && bash /tmp/probe.sh'
-    done = subprocess.run(["bash", "-c", script], env=dict(os.environ), capture_output=True, text=True, timeout=220)
-    return func.HttpResponse(done.stdout[-4000:] + done.stderr[-2000:], status_code=200, mimetype="text/plain")
+    # probe.sh ends with the report's upload: a status other than 0 is a probe that left no report (or none that ran),
+    # answered 500 so that lab.sh stops waiting for one; so is a probe stopped at 220 s (the front end's 230 s).
+    try:
+        done = subprocess.run(["bash", "-c", script], env=dict(os.environ), capture_output=True, text=True, timeout=220)
+    except subprocess.TimeoutExpired:
+        return func.HttpResponse("the probe was stopped at 220 s: no report", status_code=500, mimetype="text/plain")
+    status = 200 if done.returncode == 0 else 500
+    return func.HttpResponse(done.stdout[-4000:] + done.stderr[-2000:], status_code=status, mimetype="text/plain")
