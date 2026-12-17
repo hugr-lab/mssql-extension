@@ -2644,6 +2644,30 @@ static BuiltRecord CompressionInfoRecord(uint32_t kind, const std::string &ci, u
 	return b;
 }
 
+//! Spec 090 PR 4c (review of #797): a CI of `anchor` and a dictionary of `entries` entries of `entry_bytes` bytes each
+//! (E23: flags 0x06, the dictionary's offset and the CI's size, the anchor, then the dictionary: its count, each
+//! entry's end, the entries) -- a CI as large as a real page's.
+static std::string DictionaryCi(const std::string &anchor, size_t entries, size_t entry_bytes) {
+	std::string dictionary(2 + 2 * entries, '\0');
+	dictionary[0] = static_cast<char>(entries & 0xff);
+	dictionary[1] = static_cast<char>(entries >> 8);
+	for (size_t i = 0; i < entries; i++) {
+		const size_t stop = 2 + 2 * entries + (i + 1) * entry_bytes;
+		dictionary[2 + 2 * i] = static_cast<char>(stop & 0xff);
+		dictionary[3 + 2 * i] = static_cast<char>(stop >> 8);
+	}
+	for (size_t i = 0; i < entries; i++) {
+		dictionary += std::string(entry_bytes, static_cast<char>('a' + i % 26));
+	}
+	const size_t at = 7 + anchor.size(), size = at + dictionary.size();
+	std::string ci = std::string("\x06\x00\x00", 3);
+	ci.push_back(static_cast<char>(at & 0xff));
+	ci.push_back(static_cast<char>(at >> 8));
+	ci.push_back(static_cast<char>(size & 0xff));
+	ci.push_back(static_cast<char>(size >> 8));
+	return ci + anchor + dictionary;
+}
+
 //! Spec 090 PR 4c: a PAGE unit's pages under recovery -- the CI a COMPRESSION_INFO gives, a split's moves in PAGE form
 //! decoded against it, the render in PAGE form and back, a FORMAT_PAGE clearing it -- and the matrix's refusals.
 static void PageCompressionChecks() {
@@ -2797,6 +2821,177 @@ static void PageCompressionChecks() {
 			"an open delete's ghost moved by a split in PAGE form (its key prefix-coded): found there and undone, the "
 			"page's CI the copied one" +
 				(state.unrecoverable.empty() ? std::string() : ": " + state.unrecoverable.begin()->second));
+	}
+
+	// The review of #797, point 2: a split's moves into a page a FORMAT_PAGE laid out from an image that carries a CI
+	// (and no Copy_CompressionInfo after it) are decoded against the image's CI, as redo decodes them, not against the
+	// page's copy's older one: the moved ghost's key is noted, and undo finds it.
+	{
+		RecoveryPlan plan;
+		plan.units[UNIT] = u;
+		const std::string k_anchor = Cd(0x01, {CdInt(1000), "-"}, false);
+		const std::string old_anchor = Cd(0x01, {CdInt(2000), "-"}, false);	 // 01eb against it: k 2027, not 1003
+		auto anchor_ci = [](const std::string &a) {
+			std::string c = std::string("\x02\x00\x00", 3);
+			c.push_back(static_cast<char>((5 + a.size()) & 0xff));
+			c.push_back(static_cast<char>((5 + a.size()) >> 8));
+			return c + a;
+		};
+		const std::string k_ci = anchor_ci(k_anchor);
+		RecoveredPage source = paged_page({CdRowOf(1000, 5), CdRowOf(1003, 7)});
+		RecoveredPage older = paged_page({});
+		older.id = PagePointer{101, 1};
+		older.ci = anchor_ci(old_anchor);
+		older.header[2] |= 0x80;
+		std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 100), CopyOf(source, 9)},
+										   {RecoveredState::PageKey(1, 101), CopyOf(older, 9)}};
+		RecoveredPage imaged = paged_page({});
+		imaged.id = PagePointer{101, 1};
+		imaged.ci = k_ci;
+		imaged.header[2] |= 0x80;
+		std::vector<uint8_t> image;
+		const bool image_fits = imaged.Render(image);
+		const std::string split_begin = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
+		BuiltTail tail;
+		tail.Mark(10, log_op::BEGIN_XACT, 50);
+		tail.Add(11, Row(log_op::DELETE_ROWS, 0x13, 1, {AsBytes(CdRowOf(1003, 7))}), 50);  // ghosted, left open
+		tail.Add(12, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_begin)}), 51);
+		BuiltRecord laid = Row(log_op::FORMAT_PAGE, CLUSTERED, 0, {Bytes(image.begin(), image.end())});
+		laid.record.page = 101;
+		tail.Add(13, std::move(laid), 51);
+		BuiltRecord move =
+			Row(log_op::INSERT_ROWS, CLUSTERED, 0, {AsBytes(Cd(0x0d, {"01eb", CdInt(7)})), Bytes(), Four(0)});
+		move.bytes[61] = 0x10;
+		move.record.page = 101;
+		tail.Add(14, std::move(move), 51);
+		tail.Add(15, Row(log_op::DELETE_SPLIT, CLUSTERED, 1, {}, 0, 0, 1), 51);
+		tail.Mark(16, log_op::COMMIT_XACT, 51);
+		const RecoveredState state = RecoverBuilt(tail, copies, plan);
+		const auto moved_to = state.pages.find(RecoveredState::PageKey(1, 101));
+		const bool found = moved_to != state.pages.end() && moved_to->second.slots.size() == 1 &&
+						   moved_to->second.slots[0] == CdRowOf(1003, 7) && moved_to->second.ci == k_ci;
+		Check(image_fits && state.unrecoverable.empty() && found,
+			  "a split's move into a page laid out from an image with a CI: decoded against the image's CI (not the "
+			  "copy's), the ghost found there and undone" +
+				  (state.unrecoverable.empty() ? std::string() : ": " + state.unrecoverable.begin()->second));
+	}
+
+	// The review of #797, point 1: the CI kept for a split's moves is a split's, not every compressed page's. Each
+	// check runs a tail twice, with a CI of an anchor alone and with one of 3 KB, on a unit an open transaction
+	// changed; the difference in the most bytes the recovery reports is what the CIs' size costs.
+	{
+		RecoveryPlan plan;
+		plan.units[UNIT] = u;
+		const std::string big_ci = DictionaryCi(anchor, 100, 30);
+		constexpr uint32_t PAGES = 1200;
+		std::map<uint64_t, Page> copies;
+		for (uint32_t i = 0; i <= PAGES; i++) {
+			RecoveredPage page = paged_page({CdRowOf(static_cast<int32_t>(i), 1000)});
+			page.id = PagePointer{100 + i, 1};
+			copies[RecoveredState::PageKey(1, 100 + i)] = CopyOf(page, 9);
+		}
+		auto most = [&](BuiltTail &tail, bool &recovered) {
+			uint64_t bytes = 0;
+			const RecoveredState s =
+				RecoverBuilt(tail, copies, plan, [&](uint64_t b) { bytes = std::max<uint64_t>(bytes, b); });
+			recovered = s.unrecoverable.empty();
+			return bytes;
+		};
+		const uint64_t grown = PAGES * static_cast<uint64_t>(big_ci.size() - ci.size());
+
+		// Compress_Page (kind 1) on every page: no move follows one (measured), so none is kept beside the page's own
+		// CI -- the bytes grow by the CIs once (the pages' states), not twice.
+		auto compressed = [&](const std::string &each) {
+			BuiltTail tail;
+			tail.Mark(10, log_op::BEGIN_XACT, 60);
+			tail.Add(11, Row(log_op::DELETE_ROWS, 0x13, 0, {AsBytes(CdRowOf(0, 1000))}), 60);  // the unit held
+			for (uint32_t i = 1; i <= PAGES; i++) {
+				BuiltRecord c = CompressionInfoRecord(1, each);
+				c.record.page = 100 + i;
+				tail.Add(11 + i, std::move(c), 0);
+			}
+			return tail;
+		};
+		BuiltTail small_tail = compressed(ci), big_tail = compressed(big_ci);
+		bool small_ok = false, big_ok = false;
+		const uint64_t small = most(small_tail, small_ok), big = most(big_tail, big_ok);
+		Check(small_ok && big_ok && big - small < grown * 3 / 2,
+			  "Compress_Page on " + std::to_string(PAGES) + " pages: the bytes grow by their CIs once (" +
+				  std::to_string(big - small) + " for " + std::to_string(grown) + ")");
+
+		// FORMAT_PAGE images that carry a CI, by a load (no split): none kept beside the pages' own either.
+		auto imaged = [&](const std::string &each) {
+			BuiltTail tail;
+			tail.Mark(10, log_op::BEGIN_XACT, 60);
+			tail.Add(11, Row(log_op::DELETE_ROWS, 0x13, 0, {AsBytes(CdRowOf(0, 1000))}), 60);  // the unit held
+			tail.Mark(12, log_op::BEGIN_XACT, 61);
+			for (uint32_t i = 1; i <= PAGES; i++) {
+				RecoveredPage page = paged_page({});
+				page.id = PagePointer{100 + i, 1};
+				page.ci = each;
+				page.header[2] |= 0x80;
+				std::vector<uint8_t> image;
+				page.Render(image);
+				BuiltRecord laid = Row(log_op::FORMAT_PAGE, CLUSTERED, 0, {Bytes(image.begin(), image.end())});
+				laid.record.page = 100 + i;
+				tail.Add(12 + i, std::move(laid), 61);
+			}
+			tail.Mark(13 + PAGES, log_op::COMMIT_XACT, 61);
+			return tail;
+		};
+		BuiltTail small_images = imaged(ci), big_images = imaged(big_ci);
+		const uint64_t small_imaged = most(small_images, small_ok), big_imaged = most(big_images, big_ok);
+		Check(small_ok && big_ok && big_imaged - small_imaged < grown * 3 / 2,
+			  "a load's " + std::to_string(PAGES) +
+				  " pages laid out from images with a CI: the bytes grow by their CIs once (" +
+				  std::to_string(big_imaged - small_imaged) + " for " + std::to_string(grown) + ")");
+
+		// A split's Copy_CompressionInfo, its move, and an ordinary insert into the new page after them: the kept CI
+		// goes at the insert. Without the insert each split's stays (the page's next change may be a move still).
+		auto splits = [&](const std::string &each, bool insert_after) {
+			BuiltTail tail;
+			uint32_t at = 10;
+			tail.Mark(at++, log_op::BEGIN_XACT, 60);
+			tail.Add(at++, Row(log_op::DELETE_ROWS, 0x13, 0, {AsBytes(CdRowOf(0, 1000))}), 60);	 // the unit held
+			const std::string split_begin = std::string("S\0p\0l\0i\0t\0P\0a\0g\0e\0", 18);
+			for (uint32_t i = 1; i <= PAGES / 4; i++) {
+				const uint64_t split = 1000 + i, insert = 5000 + i;
+				const uint32_t page = 100 + PAGES + i;
+				tail.Add(at++, Row(log_op::BEGIN_XACT, 0, 0, {AsBytes(split_begin)}), split);
+				BuiltRecord laid = Row(log_op::FORMAT_PAGE, CLUSTERED, 0, {});
+				laid.record.page = page;
+				tail.Add(at++, std::move(laid), split);
+				BuiltRecord copied = CompressionInfoRecord(3, each);
+				copied.record.page = page;
+				tail.Add(at++, std::move(copied), 0);
+				BuiltRecord move =
+					Row(log_op::INSERT_ROWS, CLUSTERED, 0,
+						{AsBytes(Cd(0x01, {CdInt(static_cast<int32_t>(20000 + 2 * i)), ""})), Bytes(), Four(0)});
+				move.bytes[61] = 0x10;
+				move.record.page = page;
+				tail.Add(at++, std::move(move), split);
+				tail.Mark(at++, log_op::COMMIT_XACT, split);
+				if (insert_after) {
+					tail.Mark(at++, log_op::BEGIN_XACT, insert);
+					BuiltRecord row = Row(log_op::INSERT_ROWS, CLUSTERED, 1,
+										  {AsBytes(CdRowOf(static_cast<int32_t>(20001 + 2 * i), 1000))});
+					row.record.page = page;
+					tail.Add(at++, std::move(row), insert);
+					tail.Mark(at++, log_op::COMMIT_XACT, insert);
+				}
+			}
+			return tail;
+		};
+		const uint64_t kept = (PAGES / 4) * static_cast<uint64_t>(big_ci.size() - ci.size());
+		BuiltTail small_kept = splits(ci, false), big_kept = splits(big_ci, false);
+		BuiltTail small_gone = splits(ci, true), big_gone = splits(big_ci, true);
+		bool a = false, b = false, c = false, d = false;
+		const uint64_t with_kept = most(big_kept, a) - most(small_kept, b);
+		const uint64_t with_gone = most(big_gone, c) - most(small_gone, d);
+		Check(a && b && c && d && with_gone + kept / 2 < with_kept,
+			  "a split's kept CI goes at the new page's next ordinary record: " + std::to_string(with_gone) +
+				  " bytes for the CIs' size with an insert after each split, " + std::to_string(with_kept) +
+				  " without (" + std::to_string(kept) + " a copy of each)");
 	}
 }
 
