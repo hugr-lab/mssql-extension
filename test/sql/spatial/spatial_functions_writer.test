@@ -1,0 +1,478 @@
+# name: test/sql/spatial/spatial_functions_writer.test
+# description: Spec 094 P4 (D5, X5) -- spatial functions in a statement pushed whole: ST_IsEmpty as a value and a condition, ST_X / ST_Y as values (the server's NULL where DuckDB raises on a non-point, recorded; not in a condition, an UPDATE's SET or an INSERT ... SELECT), ST_GeometryType compared with its type names (by the stored value's WKB: an invalid shape and POINT EMPTY included); ST_NumPoints, ST_Area, ST_Length stay with DuckDB; a call qualified by a catalog or schema is never mapped. Every answer DuckDB's, a curve / FullGlobe NULL as DuckDB reads it
+# group: [spatial]
+
+require spatial
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sf (TYPE mssql);
+
+# DuckDB's answers: the same tables read by the scan path (the remote_pushdown ATTACH option).
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sf_off (TYPE mssql, remote_pushdown false);
+
+# Every shape kind, EMPTY ones, Z / M, an invalid bow tie, curves (NULL in DuckDB), NULL; geography with POINT EMPTY
+# and a FullGlobe (NULL in DuckDB). Points are ids 1 - 5.
+statement ok
+SELECT mssql_exec('sf', 'DROP TABLE IF EXISTS dbo.sf_g; DROP TABLE IF EXISTS dbo.sf_y; CREATE TABLE dbo.sf_g (id int NOT NULL PRIMARY KEY, g geometry NULL); CREATE TABLE dbo.sf_y (id int NOT NULL PRIMARY KEY, y geography NULL); INSERT INTO dbo.sf_g VALUES (1, geometry::STGeomFromText(''POINT (1.5 2.25)'', 0)), (2, geometry::STGeomFromText(''POINT (-10000000000 3)'', 4326)), (3, geometry::STGeomFromText(''POINT (1 2 3)'', 0)), (4, geometry::STGeomFromText(''POINT (1 2 3 4)'', 0)), (5, geometry::STGeomFromText(''POINT EMPTY'', 0)), (6, geometry::STGeomFromText(''LINESTRING (0.25 0.5, 7.125 3, -4 9.75)'', 0)), (7, geometry::STGeomFromText(''LINESTRING EMPTY'', 0)), (8, geometry::STGeomFromText(''POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 8 2, 8 8, 2 8, 2 2))'', 0)), (9, geometry::STGeomFromText(''POLYGON EMPTY'', 0)), (10, geometry::STGeomFromText(''MULTIPOINT ((1 2), (3 4))'', 0)), (11, geometry::STGeomFromText(''MULTIPOINT EMPTY'', 0)), (12, geometry::STGeomFromText(''MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))'', 0)), (13, geometry::STGeomFromText(''MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 6 5, 6 6, 5 5)))'', 0)), (14, geometry::STGeomFromText(''GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 2 2))'', 0)), (15, geometry::STGeomFromText(''GEOMETRYCOLLECTION EMPTY'', 0)), (16, geometry::STGeomFromText(''POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'', 0)), (17, geometry::STGeomFromText(''CIRCULARSTRING (0 0, 1 1, 2 0)'', 0)), (18, geometry::STGeomFromText(''CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))'', 0)), (19, NULL); INSERT INTO dbo.sf_y VALUES (101, geography::STGeomFromText(''POINT (13.4 52.5)'', 4326)), (102, geography::STGeomFromText(''LINESTRING (13.4 52.5, 2.35 48.86)'', 4326)), (103, geography::STGeomFromText(''POLYGON ((13 52, 14 52, 14 53, 13 53, 13 52))'', 4326)), (104, geography::STGeomFromText(''POINT EMPTY'', 4326)), (105, geography::STGeomFromText(''FULLGLOBE'', 4326)), (106, NULL), (107, geography::STGeomFromText(''MULTIPOINT EMPTY'', 4326))');
+
+# MULTIPOINT(EMPTY): a MULTIPOINT whose one member is an empty point -- stored bytes ending in the member's type
+# (test_ssclrt); and a table whose geometry column is named like it (one table goes unaliased, its columns bare).
+statement ok
+SELECT mssql_exec('sf', 'INSERT INTO dbo.sf_g VALUES (20, CAST(0x000000000104000000000000000002000000FFFFFFFFFFFFFFFF0400000000FFFFFFFF01 AS geometry)); DROP TABLE IF EXISTS dbo.sf_pt; CREATE TABLE dbo.sf_pt (id int NOT NULL PRIMARY KEY, sf_pt geometry NULL); INSERT INTO dbo.sf_pt VALUES (1, geometry::STGeomFromText(''POINT (3.5 4.25)'', 0))');
+
+statement ok
+SELECT mssql_invalidate_cache('sf');
+
+statement ok
+SELECT mssql_invalidate_cache('sf_off');
+
+statement ok
+CREATE OR REPLACE MACRO sf_free() AS (SELECT mssql_exec('sf', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sf[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO sf_sent(pattern) AS (SELECT count(*) FROM mssql_scan('sf', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sf[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+# --- ST_IsEmpty as a value (an ORDER BY ... LIMIT goes whole): every row, DuckDB's answer.
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id, ST_IsEmpty(g) AS e FROM sf.dbo.sf_g ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id, ST_IsEmpty(g) AS e FROM sf_off.dbo.sf_g ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk), (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%STIsEmpty()%TOP%') + sf_sent('%TOP%STIsEmpty()%') > 0;
+----
+20	0	0	true
+
+# The curves and the NULL: NULL; the empties true.
+query II
+SELECT list(id ORDER BY id) FILTER (WHERE e IS NULL), list(id ORDER BY id) FILTER (WHERE e) FROM sf_on;
+----
+[17, 18, 19]	[5, 7, 9, 11, 15, 20]
+
+# Geography: its own STIsEmpty(), a FullGlobe NULL.
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id, ST_IsEmpty(y) AS e FROM sf.dbo.sf_y ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id, ST_IsEmpty(y) AS e FROM sf_off.dbo.sf_y ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), (SELECT list(id ORDER BY id) FILTER (WHERE e IS NULL) FROM sf_on), sf_sent('%STIsEmpty()%sf_y%') > 0;
+----
+0	0	[105, 106]	true
+
+# --- ST_IsEmpty as a condition: `(… = 1)`.
+statement ok
+SELECT sf_free();
+
+query I
+SELECT list(id ORDER BY id) FROM (SELECT id FROM sf.dbo.sf_g WHERE ST_IsEmpty(g) ORDER BY id LIMIT 100);
+----
+[5, 7, 9, 11, 15, 20]
+
+query I
+SELECT list(id ORDER BY id) FROM (SELECT id FROM sf.dbo.sf_g WHERE NOT ST_IsEmpty(g) ORDER BY id LIMIT 100);
+----
+[1, 2, 3, 4, 6, 8, 10, 12, 13, 14, 16]
+
+query I
+SELECT sf_sent('%WHERE%STIsEmpty()%= 1%') >= 2;
+----
+true
+
+# --- ST_X / ST_Y as values of points: DuckDB's values, Z / M and POINT EMPTY included; geography by Long / Lat.
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id, ST_X(g) AS x, ST_Y(g) AS y FROM sf.dbo.sf_g WHERE id <= 5 ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id, ST_X(g) AS x, ST_Y(g) AS y FROM sf_off.dbo.sf_g WHERE id <= 5 ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk), (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%.STX%.STY%TOP%') + sf_sent('%TOP%.STX%.STY%') > 0;
+----
+5	0	0	true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id, ST_X(y) AS x, ST_Y(y) AS y FROM sf.dbo.sf_y WHERE id IN (101, 104, 106) ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id, ST_X(y) AS x, ST_Y(y) AS y FROM sf_off.dbo.sf_y WHERE id IN (101, 104, 106) ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), (SELECT x FROM sf_on WHERE id = 101), sf_sent('%.Long%.Lat%') > 0;
+----
+0	0	13.4	true
+
+# A column named like its unaliased table: the property goes qualified by the table's name (`[sf_pt].STX` would be
+# that table's column STX to T-SQL).
+statement ok
+SELECT sf_free();
+
+query II
+SELECT id, ST_X(sf_pt) FROM sf.dbo.sf_pt ORDER BY id LIMIT 10;
+----
+1	3.5
+
+query I
+SELECT sf_sent('%[sf_pt].[sf_pt].STX%') > 0;
+----
+true
+
+# Recorded (owner, 2026-12-17): a non-point is NULL on the server, where DuckDB raises.
+statement error
+SELECT id, ST_X(g) FROM sf_off.dbo.sf_g ORDER BY id LIMIT 100;
+----
+ST_X only supports POINT geometries
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_x AS SELECT id, ST_X(g) AS x FROM sf.dbo.sf_g ORDER BY id LIMIT 100;
+
+query II
+SELECT count(*), count(x) FROM sf_x;
+----
+20	4
+
+# A part DuckDB computes over keeps DuckDB's own call (OutputDiverges, as a division's NULL): it raises.
+statement error
+SELECT count(*), count(x) FROM (SELECT id, ST_X(g) AS x FROM sf.dbo.sf_g ORDER BY id LIMIT 100);
+----
+ST_X only supports POINT geometries
+
+# Not in a condition: there the NULL would change which rows come back; DuckDB runs it.
+statement ok
+SELECT sf_free();
+
+query I
+SELECT list(id ORDER BY id) FROM (SELECT id FROM sf.dbo.sf_g WHERE id <= 4 AND ST_X(g) > 1 ORDER BY id LIMIT 100);
+----
+[1]
+
+query I
+SELECT sf_sent('%.STX%');
+----
+0
+
+# --- Nor in a write (review of P4): an UPDATE's SET and an INSERT ... SELECT, one through a derived table, stay with
+# DuckDB, which raises on a non-point -- the server's NULL would be stored where DuckDB refuses. Nothing is written.
+statement ok
+SELECT mssql_exec('sf', 'DROP TABLE IF EXISTS dbo.sf_w; DROP TABLE IF EXISTS dbo.sf_w2; CREATE TABLE dbo.sf_w (id int NOT NULL PRIMARY KEY, g geometry NULL, x float NULL, e bit NULL); INSERT INTO dbo.sf_w (id, g) SELECT id, g FROM dbo.sf_g; CREATE TABLE dbo.sf_w2 (id int NOT NULL PRIMARY KEY, x float NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('sf');
+
+statement ok
+SELECT sf_free();
+
+# The control: a SET of a function that maps goes whole (the curves' NULL is DuckDB's).
+statement ok
+UPDATE sf.dbo.sf_w SET e = ST_IsEmpty(g);
+
+query I
+SELECT sf_sent('%UPDATE%STIsEmpty()%') > 0;
+----
+true
+
+query II
+SELECT count(e), sum(e::INT) FROM sf.dbo.sf_w;
+----
+17	6
+
+statement ok
+SELECT sf_free();
+
+statement error
+UPDATE sf.dbo.sf_w SET x = ST_X(g);
+----
+ST_X only supports POINT geometries
+
+statement error
+INSERT INTO sf.dbo.sf_w2 SELECT id, ST_X(g) FROM sf.dbo.sf_g;
+----
+ST_X only supports POINT geometries
+
+statement error
+INSERT INTO sf.dbo.sf_w2 SELECT id, x FROM (SELECT id, ST_X(g) AS x FROM sf.dbo.sf_g) d;
+----
+ST_X only supports POINT geometries
+
+query II
+SELECT (SELECT count(x) FROM sf.dbo.sf_w), (SELECT count(*) FROM sf.dbo.sf_w2);
+----
+0	0
+
+query I
+SELECT sf_sent('%.STX%');
+----
+0
+
+# --- A GEOMETRYCOLLECTION holding a curve (recorded, X5): NULL as DuckDB reads it, a non-empty GEOMETRYCOLLECTION to
+# the server. So a DELETE sent whole removes a row the SELECT previewing it (a scan, filtered in DuckDB) does not show.
+statement ok
+SELECT mssql_exec('sf', 'INSERT INTO dbo.sf_w (id, g) VALUES (21, geometry::STGeomFromText(''GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0), POINT (5 5))'', 0))');
+
+query I
+SELECT list(id ORDER BY id) FROM sf.dbo.sf_w WHERE NOT ST_IsEmpty(g);
+----
+[1, 2, 3, 4, 6, 8, 10, 12, 13, 14, 16]
+
+statement ok
+SELECT sf_free();
+
+statement ok
+DELETE FROM sf.dbo.sf_w WHERE NOT ST_IsEmpty(g);
+
+query I
+SELECT sf_sent('%DELETE%STIsEmpty()%') > 0;
+----
+true
+
+query I
+SELECT list(id ORDER BY id) FROM sf.dbo.sf_w;
+----
+[5, 7, 9, 11, 15, 17, 18, 19, 20]
+
+# --- ST_GeometryType compared with its type names: the stored value's WKB (an invalid bow tie a POLYGON, POINT
+# EMPTY a POINT, MULTIPOINT EMPTY a MULTIPOINT), a curve / FullGlobe / NULL out.
+# ST_GeometryType(g) = 'POINT'
+
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) = 'POINT' ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_g WHERE ST_GeometryType(g) = 'POINT' ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk) > 0, (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%STAsBinary(), 2, 4)%TOP%') + sf_sent('%TOP%STAsBinary(), 2, 4)%') > 0;
+----
+true	0	0	true
+
+# ST_GeometryType(g) <> 'POLYGON'
+
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) <> 'POLYGON' ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_g WHERE ST_GeometryType(g) <> 'POLYGON' ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk) > 0, (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%STAsBinary(), 2, 4)%TOP%') + sf_sent('%TOP%STAsBinary(), 2, 4)%') > 0;
+----
+true	0	0	true
+
+# 'MULTIPOINT' = ST_GeometryType(g)
+
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_g WHERE 'MULTIPOINT' = ST_GeometryType(g) ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_g WHERE 'MULTIPOINT' = ST_GeometryType(g) ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk) > 0, (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%STAsBinary(), 2, 4)%TOP%') + sf_sent('%TOP%STAsBinary(), 2, 4)%') > 0;
+----
+true	0	0	true
+
+# ST_GeometryType(g) IN ('LINESTRING', 'POLYGON', 'GEOMETRYCOLLECTION')
+
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) IN ('LINESTRING', 'POLYGON', 'GEOMETRYCOLLECTION') ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_g WHERE ST_GeometryType(g) IN ('LINESTRING', 'POLYGON', 'GEOMETRYCOLLECTION') ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk) > 0, (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%STAsBinary(), 2, 4)%TOP%') + sf_sent('%TOP%STAsBinary(), 2, 4)%') > 0;
+----
+true	0	0	true
+
+# ST_GeometryType(g) NOT IN ('POINT', 'MULTIPOINT')
+
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) NOT IN ('POINT', 'MULTIPOINT') ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_g WHERE ST_GeometryType(g) NOT IN ('POINT', 'MULTIPOINT') ORDER BY id LIMIT 100;
+
+query IIII
+SELECT (SELECT count(*) FROM sf_dk) > 0, (SELECT count(*) FROM (FROM sf_on EXCEPT FROM sf_dk)), (SELECT count(*) FROM (FROM sf_dk EXCEPT FROM sf_on)), sf_sent('%STAsBinary(), 2, 4)%TOP%') + sf_sent('%TOP%STAsBinary(), 2, 4)%') > 0;
+----
+true	0	0	true
+
+
+query I
+SELECT list(id ORDER BY id) FROM (SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) = 'POINT' ORDER BY id LIMIT 100);
+----
+[1, 2, 3, 4, 5]
+
+query I
+SELECT list(id ORDER BY id) FROM (SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) = 'POLYGON' ORDER BY id LIMIT 100);
+----
+[8, 9, 16]
+
+# Geography alike: POINT EMPTY a POINT, MULTIPOINT EMPTY a MULTIPOINT, a FullGlobe out.
+statement ok
+SELECT sf_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_y WHERE ST_GeometryType(y) = 'POINT' ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_y WHERE ST_GeometryType(y) = 'POINT' ORDER BY id LIMIT 100;
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM sf_on), (SELECT list(id ORDER BY id) FROM sf_dk);
+----
+[101, 104]	[101, 104]
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_on AS SELECT id FROM sf.dbo.sf_y WHERE ST_GeometryType(y) <> 'POINT' ORDER BY id LIMIT 100;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE sf_dk AS SELECT id FROM sf_off.dbo.sf_y WHERE ST_GeometryType(y) <> 'POINT' ORDER BY id LIMIT 100;
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM sf_on), (SELECT list(id ORDER BY id) FROM sf_dk);
+----
+[102, 103, 107]	[102, 103, 107]
+
+query I
+SELECT sf_sent('%sf_y%STAsBinary(), 2, 4)%') >= 2;
+----
+true
+
+# A name that is not one of its labels (DuckDB's comparison is exact): not sent, DuckDB answers -- no row.
+statement ok
+SELECT sf_free();
+
+query I
+SELECT count(*) FROM (SELECT id FROM sf.dbo.sf_g WHERE ST_GeometryType(g) = 'point' ORDER BY id LIMIT 100);
+----
+0
+
+query I
+SELECT sf_sent('%STAsBinary(), 2, 4)%');
+----
+0
+
+# Its value (the spatial extension's GEOMETRY_TYPE) and an ordering comparison stay with DuckDB.
+statement ok
+SELECT sf_free();
+
+query II
+SELECT id, ST_GeometryType(g)::VARCHAR FROM sf.dbo.sf_g WHERE id IN (5, 11, 16) ORDER BY id LIMIT 100;
+----
+5	POINT
+11	MULTIPOINT
+16	POLYGON
+
+query I
+SELECT sf_sent('%STAsBinary(), 2, 4)%');
+----
+0
+
+# --- ST_NumPoints, ST_Area, ST_Length stay with DuckDB (X5: an invalid shape, a polygon's length).
+statement ok
+SELECT sf_free();
+
+query III
+SELECT id, ST_NumPoints(g), ST_Area(g) FROM sf.dbo.sf_g WHERE id IN (8, 16) ORDER BY id LIMIT 100;
+----
+8	10	64.0
+16	5	0.0
+
+query I
+SELECT ST_Length(g) FROM sf.dbo.sf_g WHERE id = 8 ORDER BY id LIMIT 1;
+----
+0.0
+
+query I
+SELECT sf_sent('%STNumPoints%') + sf_sent('%STArea%') + sf_sent('%STLength%');
+----
+0
+
+# --- Only DuckDB's own functions map (IsBuiltinCall, review of P4): a call qualified by another catalog or schema is
+# not DuckDB's ST_*, and is never sent as the server's method -- DuckDB refuses it when it binds (at the pin it reads
+# `sf.dbo` as a column of a table `sf`); the error must be DuckDB's, as a server's refusal would leave no plan to count.
+# Without the check each of these ran on the server (measured). P2b's predicates check it too.
+statement ok
+SELECT sf_free();
+
+statement error
+SELECT id, sf.dbo.st_isempty(g) FROM sf.dbo.sf_g ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+statement error
+SELECT id, sf.dbo.st_x(g) FROM sf.dbo.sf_g WHERE id = 1 ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+statement error
+SELECT id FROM sf.dbo.sf_g WHERE sf.dbo.st_geometrytype(g) = 'POINT' ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+statement error
+SELECT id FROM sf.dbo.sf_g WHERE sf.dbo.st_intersects(g, g) ORDER BY id LIMIT 2;
+----
+<REGEX>:.*(Binder|Catalog) Error.*
+
+query I
+SELECT sf_sent('%STIsEmpty%') + sf_sent('%.STX%') + sf_sent('%STAsBinary(), 2, 4)%') + sf_sent('%STIntersects%');
+----
+0
+
+# --- mssql_spatial_pushdown off: nothing of these goes.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+SELECT sf_free();
+
+query I
+SELECT list(id ORDER BY id) FROM (SELECT id FROM sf.dbo.sf_g WHERE ST_IsEmpty(g) ORDER BY id LIMIT 100);
+----
+[5, 7, 9, 11, 15, 20]
+
+query I
+SELECT sf_sent('%STIsEmpty%');
+----
+0
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+statement ok
+SELECT mssql_exec('sf', 'DROP TABLE IF EXISTS dbo.sf_g; DROP TABLE IF EXISTS dbo.sf_y; DROP TABLE IF EXISTS dbo.sf_pt; DROP TABLE IF EXISTS dbo.sf_w; DROP TABLE IF EXISTS dbo.sf_w2');

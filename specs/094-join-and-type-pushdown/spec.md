@@ -702,12 +702,38 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
   order. They return to the list only if X5 compares them on multi-segment shapes with random
   coordinates, and DQ-1's kind of recorded difference is accepted for them.
 
+#### D5 as built (P4, 2026-12-17; measured in `measured/X5.md`, owner's calls the same day)
+
+X5 ran each candidate on every shape kind -- EMPTY ones, Z / M, invalid shapes, curves, geography -- against the
+spatial extension at the pin. What it decided (`mssql_node_writer_spatial.cpp`: `WriteSpatialFunction`,
+`WriteGeometryTypeTest`; `mssql_spatial_pushdown`):
+- **`ST_IsEmpty` maps**, as a value (a `bit`, DuckDB's BOOLEAN) and as a condition (`(… = 1)`): equal on every
+  shape, an invalid one included (`STIsEmpty()` takes it); a geography by its own method.
+- **`ST_X` / `ST_Y` map as values** (`.STX` / `.STY`, a geography's `.Long` / `.Lat`): equal on points, Z / M and
+  POINT EMPTY included. On a non-point DuckDB raises (`ST_X only supports POINT geometries`) and the server gives
+  NULL -- owner: recorded, as a division's NULL is (the `division` flag: not in a condition, not under COALESCE,
+  not in a part DuckDB computes over, nor in an UPDATE's SET or an INSERT … SELECT -- tested, review of P4). X5 also showed a raise in a CASE branch is not folded at compile time (Msg 245
+  only for a row reaching it); the owner chose the NULL.
+- **`ST_GeometryType` only compared with its type names** (`=`, `<>`, `IN`, `NOT IN`; the exact labels, anything
+  else not sent -- DuckDB answers): its value is the spatial extension's `GEOMETRY_TYPE`, which a vehicle cannot
+  declare. The type is read from the stored value's WKB (`SUBSTRING(c.STAsBinary(), 2, 4)`), which every shape has:
+  `STGeometryType()` refuses an invalid shape (6522) that DuckDB names. A POINT EMPTY's WKB is a MULTIPOINT's (both
+  types, measured), so an empty type-4 value is a POINT when its stored first shape is one (byte 27 = 0x01; not the
+  last byte, which a MULTIPOINT(EMPTY)'s empty member makes 0x01 -- review of P4).
+- **Not mapped** (owner): `ST_NumPoints` and `ST_Area` -- the server refuses an invalid shape (6522) DuckDB answers
+  for; `ST_Length` -- a polygon's perimeter there, 0 in DuckDB.
+- A curve / FullGlobe is NULL (its WKB type); a curve inside a collection is not caught (P2b's caveat, recorded).
+  The functions take a column, never a constant (DuckDB folds those), and only a builtin call -- unqualified or
+  `system.main` (`IsBuiltinCall`, shared with P1b; P2b's predicates check it too) -- never a schema's function of
+  the same name. A property (`.STX`, no parentheses) of an unaliased single table's column is qualified by the
+  table's name (`[t].STX` is table t's column STX to T-SQL).
+
 ## Experiments still to run
 
 | # | for | what |
 |---|---|---|
 | X4 | D3 | **Measured** 2026-12-17 (`measured/X4.md`; P2a built on it). The whole envelope form as one statement (guard, per-row `STGeomFromWKB(@env, G.STSrid)`, widening, the geography conversion) against DuckDB's spatial extension on boundary cases (points on a box's edges and corners, on a diagonal edge, touching shapes), rows far from the constant (the margin against the rows' magnitude), a FullGlobe and an invalid geography; its cost (plans, logical reads, 100k / 1M rows); for DQ-3 (b): the exact methods and `Filter` on the same cases, whether `WITH (INDEX(six))` ever evaluates `Filter` exactly, whether the `UNION ALL`'s first branch keeps the index, the parameterised `@wkb` form's plan |
-| X5 | D5 | each mapped function against DuckDB's (spatial extension) on X2's shapes and on multi-segment shapes with random coordinates, invalid ones and curves included |
+| X5 | D5 | **Measured** 2026-12-17 (`measured/X5.md`; P4 built on it). Each mapped function against DuckDB's (spatial extension) on X2's shapes and on multi-segment shapes with random coordinates, invalid ones and curves included |
 | X1c | D2 | how q travels (a `varbinary` parameter under `CAST(@q AS vector(n))`, else JSON text or 0xF5); cosine with zero-vector rows (the column, the constant, two columns), denormal-scale and huge-component rows, near-duplicate and near-parallel vectors (the euclidean and cosine bounds), under `<`, `>`, BETWEEN, ASC, DESC and NULLS FIRST, against DuckDB |
 | X1d | D2 | a float16 `vector(n)` column: `VECTOR_DISTANCE` against a float32 and a float16 q, the error against DuckDB's float32 over the read values |
 | X6 | D1 | run 2026-12-08 / 09: `measured/X6.md` |
@@ -724,7 +750,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | P2a | D3: spatial predicates with a constant as supersets (D0) in the scan's filters, SRID-blind, geography in its planar form, the EMPTY / non-finite cases not pushed; X4; DQ-3 (a), no index. As built above |
 | P2b | As built above. Owner, 2026-12-17: the 079 writer's `ST_*` predicates as the server's native methods (`STIntersects`, `STWithin`, `STContains`, `STTouches`, `STOverlaps`, `STEquals`, `STDisjoint`, `STDistance`, `STRelate` for covers), the constant rebuilt in the row's SRID, an invalid shape through `MakeValid()`, `ST_Crosses` not sent where its definition differs; X4's boundary differences recorded, as DQ-1. From main after P2a |
 | P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted. As built above: the spatial extension's own box rendered too, the operator for core `&&` only |
-| P4 | D5: the writer's spatial functions; X5 |
+| P4 | D5: the writer's spatial functions; X5. As built above: `ST_IsEmpty`, `ST_X` / `ST_Y` as values, `ST_GeometryType` in conditions |
 
 **Off switches.** Every shipped pushdown has one (`mssql_order_pushdown`, `mssql_remote_pushdown`,
 `mssql_dml_pushdown`, `mssql_scan_parameterize_filters`), and so does each part here. The neighbours are

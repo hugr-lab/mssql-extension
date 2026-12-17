@@ -76,6 +76,14 @@ bool ReadSpatialConstant(const ParsedExpression &expr, std::string &wkb, std::st
 //! vetoes by name (ST_Crosses).
 bool IsSpatialPredicateName(const std::string &lower_name);
 
+//! Spec 094 P4: a DuckDB name (lowercase) of a spatial function the writer maps (ST_X / ST_Y, ST_IsEmpty,
+//! ST_GeometryType -- the last in a condition only), or vetoes by name (ST_NumPoints, ST_Area, ST_Length: X5).
+bool IsSpatialFunctionName(const std::string &lower_name);
+
+//! A call in DuckDB's own namespace: unqualified, or the rewriter's "system".main -- never a schema's function
+//! of the same name (`dbo.st_x(g)`, a server UDF the writer must not replace with a method).
+bool IsBuiltinCall(const FunctionExpression &fn);
+
 //! Spec 094 P2b: one operand of a spatial predicate -- a geometry / geography column (a geography in its planar
 //! form) or a constant shape (a geometry parameter).
 struct SpatialShape {
@@ -572,6 +580,14 @@ private:
 	//! made valid (mssql_node_writer_spatial.cpp).
 	bool WriteSpatialPredicate(const FunctionExpression &fn, std::string &sql);
 	bool WriteSpatialShape(const ParsedExpression &expr, SpatialShape &out);
+	//! Spec 094 P4 (D5, X5): ST_X / ST_Y (NULL where DuckDB raises on a non-point: recorded as a division's NULL is,
+	//! vetoed in a condition) and ST_IsEmpty as values of a geometry / geography column, a curve / FullGlobe NULL.
+	bool WriteSpatialFunction(const FunctionExpression &fn, Operand &out);
+	//! ST_GeometryType(column) = / <> / IN / NOT IN type names, as a condition: the type from the stored value's WKB
+	//! (STGeometryType() refuses an invalid shape) -- POINT EMPTY by its stored first shape --, the names exactly the
+	//! spatial extension's labels (anything else not sent: DuckDB compares exactly, and answers it).
+	bool WriteGeometryTypeTest(const FunctionExpression &fn, const std::vector<const ParsedExpression *> &names,
+							   bool negated, std::string &sql);
 	//! The relation a spatial predicate's column operand belongs to: false for a column of a node around this one or a
 	//! subquery's result.
 	bool SpatialOperandRelation(const ParsedExpression &expr, idx_t &relation) const;
