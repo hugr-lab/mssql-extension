@@ -662,6 +662,13 @@ not fixed there.
     server has no operator for (403) -- dropped, as before P3;
   - no hint past a volatile expression between the join and the scan, as DuckDB's pushdown refuses;
   - the sink is parallel (each thread its own extent and rows).
+- **Gaps and costs (review of #798, oluies).**
+  - With the spatial extension loaded the hint stays out, and that extension's own join covers INNER and RIGHT only:
+    an `EXISTS` on a spatial predicate (a SEMI join) sends no box then, where without the extension it does. A
+    missed gain, not a wrong answer.
+  - The hint keeps the build side in its own `ColumnDataCollection` and the nested loop join stores it again: twice
+    the build side's memory while the query runs (buffer-managed, so it spills rather than fails). A large polygon
+    layer pays it.
 - **Cost (X7).** A 1% box over 1M points: 0.34 s -> 0.19 s. A box covering the table: 0.4 s -> 11 - 14.5 s, because
   the test's CPU cost makes the server pick a parallel plan, and a parallel plan returning many geometry values is
   slow on this Mac's emulated server even with no CLR filter (12 s). Owner, 2026-12-17: left as it is, no gain rule;

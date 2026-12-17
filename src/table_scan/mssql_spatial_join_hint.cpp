@@ -2,6 +2,7 @@
 
 #include "table_scan/mssql_spatial_join_hint.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
