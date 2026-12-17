@@ -149,6 +149,10 @@ struct ExpressionEncodeContext {
 	//! read the stored vector itself, not a comparison of the value DuckDB reads: a vector column's
 	//! comparison_differs does not apply. Not inherited by child().
 	bool vector_operand = false;
+	//! Spec 094 P2: the column reference being encoded is the operand of a server spatial method (STIsValid,
+	//! STEnvelope), which reads the stored shape itself, not a comparison of the value DuckDB reads. Not inherited
+	//! by child().
+	bool spatial_operand = false;
 	//! Spec 094 D0: the caller keeps the expression in the plan, so DuckDB applies it again, and takes a
 	//! superset result (ExpressionEncodeResult::superset) as such: ComplexFilterPushdown alone. Not inherited by
 	//! child(): only an AND or an OR hands it to its children, so any other parent refuses a superset.
@@ -156,6 +160,9 @@ struct ExpressionEncodeContext {
 	//! Spec 094 P1: VectorDistancePushdown, read by the caller (mssql_vector_pushdown, and the catalog reading a
 	//! float32 vector as its bytes); a vector distance is not pushed without it. Inherited by children.
 	bool vector_pushdown = false;
+	//! Spec 094 P2: mssql_spatial_pushdown, read by the caller; a spatial predicate is not pushed without it.
+	//! Inherited by children.
+	bool spatial_pushdown = false;
 
 	ExpressionEncodeContext(const std::vector<column_t> &col_ids, const std::vector<std::string> &col_names,
 							const std::vector<LogicalType> &col_types)
@@ -188,6 +195,7 @@ struct ExpressionEncodeContext {
 		ctx.resolver = resolver;
 		ctx.widening_casts = widening_casts;
 		ctx.vector_pushdown = vector_pushdown;
+		ctx.spatial_pushdown = spatial_pushdown;
 		return ctx;
 	}
 
@@ -436,6 +444,12 @@ private:
 	static bool EncodeDistanceComparison(const Expression &distance_side, ExpressionType comparison,
 										 const Expression &constant_side, const ExpressionEncodeContext &ctx,
 										 ExpressionEncodeResult &result);
+
+	//! Spec 094 P2 (D3): `expr` a spatial predicate of a geometry / geography column and a constant GEOMETRY
+	//! (SpatialPredicateOf). True when it is one: `result` then holds the superset (D0) -- the row's envelope
+	//! against the constant's extent -- or the refusal. False leaves it to the caller.
+	static bool EncodeSpatialPredicate(const BoundFunctionExpression &expr, const ExpressionEncodeContext &ctx,
+									   ExpressionEncodeResult &result);
 
 	/**
 	 * Encode an operator expression (+, -, *, /, etc.).

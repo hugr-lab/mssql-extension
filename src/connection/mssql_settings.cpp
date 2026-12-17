@@ -349,6 +349,16 @@ void RegisterMSSQLSettings(DBConfig &config) {
 							  "float32 vector(n) column to SQL Server as VECTOR_DISTANCE",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
 
+	// mssql_spatial_pushdown (spec 094 P2): a spatial predicate of a geometry / geography column and a constant
+	// (core `&&` / ST_Intersects_Extent, the spatial extension's ST_Intersects, ST_Within, ST_Contains, ST_Covers,
+	// ST_CoveredBy, ST_Touches, ST_Overlaps, ST_Crosses, ST_Equals, ST_DWithin) goes to the server as a superset
+	// DuckDB applies again (D0): the row's envelope against the constant's extent (D3, DQ-3 (a)). Read per
+	// statement, when the scan's filters are pushed. Off: DuckDB reads every row and decides alone.
+	config.AddExtensionOption("mssql_spatial_pushdown",
+							  "Push spatial predicates of a geometry / geography column and a constant to SQL "
+							  "Server, as the row's envelope against the constant's extent (DuckDB re-checks)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+
 	// mssql_pushdown_join_rows_threshold (spec 079 PR E1): a pushed join whose
 	// gain is not certain -- no aggregate / DISTINCT / LIMIT over it, a link
 	// that equates no unique key (many-to-many, CROSS) -- could send MORE rows
@@ -870,6 +880,10 @@ bool LoadJoinFilterPushdown(ClientContext &context) {
 
 bool LoadVectorPushdown(ClientContext &context) {
 	return MSSQLSettingBool(context, "mssql_vector_pushdown");
+}
+
+bool LoadSpatialPushdown(ClientContext &context) {
+	return MSSQLSettingBool(context, "mssql_spatial_pushdown");
 }
 
 bool LoadDmlPushdown(ClientContext &context) {

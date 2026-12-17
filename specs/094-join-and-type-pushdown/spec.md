@@ -7,7 +7,7 @@ as an approximate value, NULL shapes). DQ-1 and DQ-2
 were decided by the owner on 2026-11-24 for cosine, revisited after X1b (euclidean and dot are not exact
 either) and confirmed for all three on 2026-12-10, with X1c / X1d measured (`measured/X1c-X1d.md`): the guard,
 the server's order with no UNION ALL, and P1 split into P1a and P1b (below). DQ-2's 079 path (no TopN: the
-server's order and values) is the owner's of 2026-11-25. DQ-3 is open. From #515 (the umbrella): its runtime join filters (level 0),
+server's order and values) is the owner's of 2026-11-25. DQ-3 was decided on 2026-12-17: the envelope form only, no index (D3); the same day the owner split P2 -- a scan's spatial filter as that superset (P2a), the 079 writer's `ST_*` as the server's native methods (P2b, DQ-1's kind of recorded difference). From #515 (the umbrella): its runtime join filters (level 0),
 the vector pushdown (#363) and the spatial items, with the owner's direction of 2026-11-20 ("research
 what can be pushed, and filter hints such as a bbox to help spatial joins"). Measured: `measured/X1-X3.md`
 and `measured/X1b-X3b.md` (SQL Server 2025, a throwaway container) and `research/duckdb-side.md` (DuckDB at
@@ -503,22 +503,56 @@ is exact for each of them.
   geometry let through and a curve the server sees are the server's; DuckDB decides the rest.
 - **A scan filter only.** In a statement pushed whole (079) a spatial condition is vetoed: the form is a
   superset, and there is no re-check.
-- **The index: DQ-3 (open, the owner's call).** The envelope form uses no index (X2). An indexed form
-  would be the server's exact predicate or `Filter` against the constant itself, in the constant's SRID,
-  `UNION ALL` the envelope form for `g.STSrid <> @s`. It is safe only once X4 shows the indexed
-  predicate is a superset of DuckDB's on boundary cases, and that a forced index never evaluates `Filter`
-  exactly (an invalid candidate fails unguarded). Options:
-  - (a) P2 ships the envelope form alone: less on the wire, the server's work a full scan;
-  - (b) the indexed branch, added for `ST_Intersects` / `ST_Within` / `ST_Contains` / `ST_DWithin` after
-    X4. It never applies to `&&`: `Filter` against an envelope is narrower for a non-point row, e.g.
-    the line (0,0)-(10,10) against the box [8,20] x [0,2], whose boxes meet.
-    - Only (b) needs `sys.spatial_indexes` in the catalog, to know which column has an index. That is a
-      change to spec 084's metadata batch, so it belongs to (b), not to P2.
+- **The index: DQ-3, decided (owner, 2026-12-17): (a), the envelope form alone.** His words: «в любом случае
+  меньший объем передачи от сервера к duckdb выигрывает по сравнению со сканом. То есть предлагаю все внутри,
+  отдельно нам не нужно читать spatial_indexes», then, the options laid out again, «тогда давай a - только
+  прямоугольник - то есть bbox», and in this session «разобрались - прямоугольник», «делаем BBOX», «совсем не
+  обращаем внимание на индексы в sql server». Either way the filter runs on the server and DuckDB receives the
+  candidates only; the envelope form ships the boundary band more and spends a cheap comparison instead of an
+  exact method per row. No `Filter`, no exact method, no `sys.spatial_indexes`; spec 084's metadata batch is
+  unchanged. (The options were: (a) the envelope form alone; (b) an indexed branch -- the exact predicate or
+  `Filter` against the constant in its SRID, `UNION ALL` the envelope form for `g.STSrid <> @s`.)
 - **geography (owner, 2026-11-24): DuckDB's answer.** DuckDB reads a geography as `GEOMETRY('OGC:CRS84')`
   and compares it in the plane, so `G` converts the value to a planar geometry, longitude / latitude as
   DuckDB's (X3b: the server's planar form answers ids 1, 3, 5 as DuckDB, where its geodesic
   `STIntersects` answers 2, 3). A geography's spatial index is geodesic, so none is used. The encoder sees
   through the CRS-only cast DuckDB plans (research Q5).
+
+- **As built (P2a, 2026-12-17; X4, `measured/X4.md`).** `FilterEncoder::EncodeSpatialPredicate` (`table_scan/
+  filter_encoder.cpp`), dispatched from the function encoder; `mssql_spatial_pushdown`. The form changed from the one
+  above on X4's numbers:
+  - **The envelope compared as numbers, not as a geometry.** Building the constant per row
+    (`STGeomFromWKB(@env, G.STSrid)`) dominated: 21.8 s of CPU for 1M points (X4 section 4). The row's envelope's corner points 1 and 3 (opposite corners) are compared with the constant's extent,
+    four `float` parameters: SRID-blind with no geometry built. Which corner is the lower one is not documented
+    (3993 shapes: always point 1), so each bound is compared through both (`p1 <= x1 OR p3 <= x1`, ...): 1.7x the CPU of
+    trusting the order, never a lost row if it changes.
+  - **No margin.** With the exact extent the server's envelope test lost no row of 372 on and a hair outside the
+    extent's edges and corners, at magnitudes 0 - 1e15 and widths 1e-12 - 1e3; it keeps points one ulp outside
+    (it pads a point's or an axis-parallel line's envelope by 1e-7). DuckDB's predicate never held where its
+    extent test did not. A degenerate constant (a point, an axis-parallel line) needs no special form: its extent's
+    bounds are four numbers like any other. ST_DWithin's extent is grown by d and by 2^-40 of the coordinates'
+    magnitude (DuckDB's distance in doubles: a row it keeps at d by a rounding must not fall outside the box).
+  - **A point by its coordinates:** `STX` / `STY`, a geography's `Long` / `Lat` (the stored doubles DuckDB reads), 8x
+    cheaper than an envelope for a geometry point, 4x for a geography one; NULL for any other shape, which takes the
+    envelope.
+  - **The envelope in a scalar subquery** -- computed once (a geography's planar conversion 3x cheaper so), and the
+    only place a method that refuses an invalid shape is called. Measured: in a WHERE the server evaluated
+    `STGeometryType()` of an invalid geography in a CASE's later WHEN although an earlier WHEN (`STIsValid() = 0`)
+    decided the row (24144); a subquery in a WHEN is evaluated only for the rows that reach it (a bow tie, an invalid
+    geography passed). `STIsValid`, `STX` / `STY` and `Long` / `Lat` refuse no shape.
+  - **A FullGlobe is not sent** (its planar conversion fails, 24303): DuckDB reads it as NULL, so no predicate holds.
+    NULL and EMPTY rows have no envelope corners and are not sent either.
+  - **A geography valid on the sphere and invalid in the plane** -- a multipolygon across the antimeridian, whose parts
+    overlap there (24409) -- is let through: its planar form's validity is tested in the subquery and its envelope a
+    subquery deeper, where STEnvelope would fail (24144) (review of P2a).
+  - **Cost** (local server, the DuckDB CLI over loopback, pushdown off -> on): 1M points 0.33 -> 0.20 s, 100k polygons
+    1.0 -> 0.15 s, 100k geography points 0.04 -> 0.11 s; the server's CPU for the test over 1M points 0.95 s, over
+    100k polygons 1.4 s, over 100k geography points 0.10 s. Over a network the transfer saved counts for more (the owner's
+    priority, DQ-3).
+  - **The exact methods against DuckDB (X4, for P2b):** on 35 boundary rows and 6 constants, `STIntersects` missed 4 of
+    DuckDB's matches (a point on a line, a line along an edge, a collection's point on an edge) and added 2;
+    `STWithin` / `STTouches` differ on boundary points and 1e-300 coordinates; `STCrosses` is defined otherwise for an
+    area and a line (5); `STOverlaps`, `STEquals`, `STDistance <= d` agreed. Each fails on an invalid shape (6522).
 
 ### D4 (P3): a bbox hint for a spatial join
 
@@ -597,7 +631,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 
 | # | for | what |
 |---|---|---|
-| X4 | D3 | the whole envelope form as one statement (guard, per-row `STGeomFromWKB(@env, G.STSrid)`, widening, the geography conversion) against DuckDB's spatial extension on boundary cases (points on a box's edges and corners, on a diagonal edge, touching shapes), rows far from the constant (the margin against the rows' magnitude), a FullGlobe and an invalid geography; its cost (plans, logical reads, 100k / 1M rows); for DQ-3 (b): the exact methods and `Filter` on the same cases, whether `WITH (INDEX(six))` ever evaluates `Filter` exactly, whether the `UNION ALL`'s first branch keeps the index, the parameterised `@wkb` form's plan |
+| X4 | D3 | **Measured** 2026-12-17 (`measured/X4.md`; P2a built on it). The whole envelope form as one statement (guard, per-row `STGeomFromWKB(@env, G.STSrid)`, widening, the geography conversion) against DuckDB's spatial extension on boundary cases (points on a box's edges and corners, on a diagonal edge, touching shapes), rows far from the constant (the margin against the rows' magnitude), a FullGlobe and an invalid geography; its cost (plans, logical reads, 100k / 1M rows); for DQ-3 (b): the exact methods and `Filter` on the same cases, whether `WITH (INDEX(six))` ever evaluates `Filter` exactly, whether the `UNION ALL`'s first branch keeps the index, the parameterised `@wkb` form's plan |
 | X5 | D5 | each mapped function against DuckDB's (spatial extension) on X2's shapes and on multi-segment shapes with random coordinates, invalid ones and curves included |
 | X1c | D2 | how q travels (a `varbinary` parameter under `CAST(@q AS vector(n))`, else JSON text or 0xF5); cosine with zero-vector rows (the column, the constant, two columns), denormal-scale and huge-component rows, near-duplicate and near-parallel vectors (the euclidean and cosine bounds), under `<`, `>`, BETWEEN, ASC, DESC and NULLS FIRST, against DuckDB |
 | X1d | D2 | a float16 `vector(n)` column: `VECTOR_DISTANCE` against a float32 and a float16 q, the error against DuckDB's float32 over the read values |
@@ -612,7 +646,8 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | P0 | D1 as built: `FilterEncoder::EncodeJoinFilters` over the scan's dynamic filters (unwrapped; IN and equality as written; ranges where the server orders as DuckDB, a string's as UTF-8 bytes, a datetime2(7) bound rounded outward; a prefix range's bounds); `mssql_join_filter_pushdown`; X6; `test/sql/catalog/join_filter_pushdown.test` |
 | P1a | D0 and D2's scan path (owner, 2026-12-10: P1 split): the `vector(n)` parameter (VECTORTYPE or JSON); the superset result; the distance conditions in the scan's filters; the TOP N path with its parameters, DuckDB's TopN kept; the guard; float32 only; `mssql_vector_pushdown`; X1c, X1d |
 | P1b | D2 in the 079 vocabulary (cast to `real`): a result column (DuckDB's value over a hidden vector outside the guard) and an ORDER BY key in the server's order; X8. From main after P1a merges |
-| P2 | D3: spatial predicates with a constant as supersets (D0), SRID-blind, geography in its planar form, the EMPTY / degenerate / non-finite cases not pushed; X4; DQ-3 (and `sys.spatial_indexes` only with its option b) |
+| P2a | D3: spatial predicates with a constant as supersets (D0) in the scan's filters, SRID-blind, geography in its planar form, the EMPTY / non-finite cases not pushed; X4; DQ-3 (a), no index. As built above |
+| P2b | Owner, 2026-12-17: the 079 writer's `ST_*` predicates as the server's native methods (`STIntersects`, `STWithin`, `STContains`, `STTouches`, `STOverlaps`, `STEquals`, `STDisjoint`, `STDistance`, `STRelate` for covers), the constant rebuilt in the row's SRID, an invalid shape through `MakeValid()`, `ST_Crosses` not sent where its definition differs; X4's boundary differences recorded, as DQ-1. From main after P2a |
 | P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted |
 | P4 | D5: the writer's spatial functions; X5 |
 

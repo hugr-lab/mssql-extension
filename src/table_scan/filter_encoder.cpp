@@ -6,6 +6,7 @@
 // will be added in subsequent phases.
 
 #include "table_scan/filter_encoder.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
@@ -15,6 +16,7 @@
 #include "codec/sql_vector/vector_codec.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -63,6 +65,29 @@ namespace {
 // IS [NOT] NULL, NOT and the LIKE-pattern functions already encode as
 // conditions and must not be wrapped again. Used only in predicate position;
 // a boolean OPERAND (e.g. bit = bit) is never coerced (issue: bool pushdown).
+//! What a spatial predicate's matches imply (D3): that the two shapes' envelopes meet, or (ST_DWithin) that they
+//! come within its distance of each other.
+enum class SpatialPredicate { Meets, WithinDistance };
+
+//! The predicates pushed, by DuckDB's lowercase name: core's `&&` / st_intersects_extent and the spatial
+//! extension's. Never ST_Disjoint or a negation: their superset is every row.
+bool SpatialPredicateOf(const std::string &lower_name, SpatialPredicate &predicate) {
+	static const char *const MEETS[] = {
+		"st_intersects", "st_within", "st_contains",		  "st_covers", "st_coveredby", "st_touches", "st_overlaps",
+		"st_crosses",	 "st_equals", "st_intersects_extent", "&&"};
+	for (const auto *name : MEETS) {
+		if (lower_name == name) {
+			predicate = SpatialPredicate::Meets;
+			return true;
+		}
+	}
+	if (lower_name == "st_dwithin") {
+		predicate = SpatialPredicate::WithinDistance;
+		return true;
+	}
+	return false;
+}
+
 bool EncodesAsSearchCondition(const Expression &expr) {
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		return true;
@@ -80,9 +105,13 @@ bool EncodesAsSearchCondition(const Expression &expr) {
 	default:
 		break;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-		IsLikePatternFunction(expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName())) {
-		return true;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		// Spec 094 P2: a spatial predicate is sent as a search condition (its superset), never as a value.
+		SpatialPredicate predicate;
+		if (IsLikePatternFunction(name) || SpatialPredicateOf(StringUtil::Lower(name), predicate)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -1198,6 +1227,12 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeFunctionExpression: function=%s, args=%zu", func_name.c_str(),
 						   expr.GetChildren().size());
 
+	// Spec 094 P2 (D3): a spatial predicate of a column and a constant, as a superset (D0).
+	ExpressionEncodeResult spatial;
+	if (EncodeSpatialPredicate(expr, ctx, spatial)) {
+		return spatial;
+	}
+
 	// Check for LIKE pattern functions (prefix, suffix, contains)
 	if (IsLikePatternFunction(func_name)) {
 		if (expr.GetChildren().size() >= 2) {
@@ -1512,6 +1547,181 @@ bool FilterEncoder::EncodeDistanceComparison(const Expression &distance_side, Ex
 	result.supported = true;
 	result.superset = true;
 	MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceComparison: superset %s", result.sql.c_str());
+	return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Spec 094 P2 (D3): a spatial predicate of a column and a constant, as a superset (D0)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+//! The expression under DuckDB's casts between GEOMETRY types, which change only the CRS (a geography column,
+//! GEOMETRY('OGC:CRS84'), against a constant of none): the shape is the same, and every predicate here ignores
+//! the CRS, as DuckDB does.
+const Expression &UnderCrsCasts(const Expression &expr) {
+	const Expression *current = &expr;
+	while (current->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && BoundCastExpression::IsCast(*current)) {
+		const auto &child = BoundCastExpression::Child(current->Cast<BoundFunctionExpression>());
+		if (current->GetReturnType().id() != LogicalTypeId::GEOMETRY ||
+			child.GetReturnType().id() != LogicalTypeId::GEOMETRY) {
+			break;
+		}
+		current = &child;
+	}
+	return *current;
+}
+
+//! A constant GEOMETRY's 2D extent; false for NULL, EMPTY, a WKB DuckDB cannot read, or a non-finite extent --
+//! nothing to compare with, so nothing is pushed (D3).
+bool ExtentOfConstant(const Expression &expr, GeometryExtent &extent) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	const auto &wkb = StringValue::Get(value);
+	extent = GeometryExtent::Empty();
+	try {
+		Geometry::GetExtent(string_t(wkb.data(), static_cast<uint32_t>(wkb.size())), extent);
+	} catch (std::exception &) {
+		return false;
+	}
+	return extent.HasXY();
+}
+
+}  // namespace
+
+bool FilterEncoder::EncodeSpatialPredicate(const BoundFunctionExpression &expr, const ExpressionEncodeContext &ctx,
+										   ExpressionEncodeResult &result) {
+	SpatialPredicate predicate;
+	if (!SpatialPredicateOf(StringUtil::Lower(expr.Function().GetName().GetIdentifierName()), predicate)) {
+		return false;
+	}
+	const auto &children = expr.GetChildren();
+	const idx_t arity = predicate == SpatialPredicate::WithinDistance ? 3 : 2;
+	if (children.size() != arity || children[0]->GetReturnType().id() != LogicalTypeId::GEOMETRY ||
+		children[1]->GetReturnType().id() != LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	// From here on the call is a spatial predicate's: refused unless every step below takes it (the generic path
+	// has no mapping for it either).
+	result = {"", false};
+	const auto refuse = [&](const char *why) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeSpatialPredicate: %s", why);
+		return true;
+	};
+	if (!ctx.spatial_pushdown) {
+		return refuse("mssql_spatial_pushdown is off");
+	}
+	// One side a column of the scan, the other a constant, in either order: every predicate here implies the
+	// envelopes meet whichever side is which.
+	const auto &first = UnderCrsCasts(*children[0]);
+	const auto &second = UnderCrsCasts(*children[1]);
+	const bool first_constant = first.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+	const auto &column_side = first_constant ? second : first;
+	const auto &constant_side = first_constant ? first : second;
+	GeometryExtent extent;
+	if (!ExtentOfConstant(constant_side, extent)) {
+		return refuse("no constant with a finite extent (NULL, EMPTY, unreadable, or two columns)");
+	}
+	const auto cls = column_side.GetExpressionClass();
+	if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+		return refuse("the other side is not a column");
+	}
+	const auto *column = ColumnInfoOf(column_side, ctx);
+	const auto type_name = column ? StringUtil::Lower(column->sql_type_name) : std::string();
+	if (type_name != "geometry" && type_name != "geography") {
+		return refuse("not a geometry / geography column");
+	}
+	double x0 = extent.x_min;
+	double y0 = extent.y_min;
+	double x1 = extent.x_max;
+	double y1 = extent.y_max;
+	if (predicate == SpatialPredicate::WithinDistance) {
+		double d;
+		if (!ThresholdOf(*children[2], d) || d < 0) {
+			return refuse("ST_DWithin's distance is not a finite, non-negative constant");
+		}
+		// The distance between two shapes is at least their envelopes' L-infinity gap, so the extent grown by d
+		// on each side is met by every row within d. Grown a little more, by a margin relative to the
+		// coordinates: DuckDB's distance is computed in doubles (the spatial extension's own), and a row it keeps
+		// at d by a rounding must not fall outside the box by another.
+		const double scale = std::max({std::fabs(x0), std::fabs(x1), std::fabs(y0), std::fabs(y1), d, 1.0});
+		const double grow = d + scale * std::ldexp(1.0, -40);
+		x0 -= grow;
+		y0 -= grow;
+		x1 += grow;
+		y1 += grow;
+		if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) {
+			return refuse("ST_DWithin's grown extent is not finite");
+		}
+	}
+
+	const auto mark = ctx.params ? ctx.params->params.size() : 0;
+	auto column_ctx = ctx.child();
+	column_ctx.spatial_operand = true;
+	auto encoded = EncodeValueExpression(column_side, column_ctx);
+	if (!encoded.supported) {
+		if (ctx.params && ctx.params->params.size() > mark) {
+			ctx.params->params.resize(mark);
+		}
+		return refuse("the column is not rendered");
+	}
+	const auto &g = encoded.sql;
+	const bool geography = type_name == "geography";
+	// The row's envelope, computed once, in a scalar subquery. The envelope's corner points 1 and 3 are opposite;
+	// which is the lower one is not documented, so each bound is compared through both (X4: the order-free form,
+	// 1.7x the CPU of trusting the order measured).
+	const std::string e = "[__mssql_env].[e]";
+	const auto corner = [&](int point, const char *axis) {
+		return e + ".STPointN(" + std::to_string(point) + ").ST" + axis;
+	};
+	const auto px0 = DoubleOperand(x0, ctx);
+	const auto py0 = DoubleOperand(y0, ctx);
+	const auto px1 = DoubleOperand(x1, ctx);
+	const auto py1 = DoubleOperand(y1, ctx);
+	const auto meets = "(" + corner(1, "X") + " <= " + px1 + " OR " + corner(3, "X") + " <= " + px1 + ") AND (" +
+					   corner(1, "X") + " >= " + px0 + " OR " + corner(3, "X") + " >= " + px0 + ") AND (" +
+					   corner(1, "Y") + " <= " + py1 + " OR " + corner(3, "Y") + " <= " + py1 + ") AND (" +
+					   corner(1, "Y") + " >= " + py0 + " OR " + corner(3, "Y") + " >= " + py0 + ")";
+	// An invalid shape, which the server's methods refuse (6522 / 24144, X2), is let through for DuckDB to
+	// decide; a NULL or EMPTY shape's envelope has no corners, so it is not (every predicate here is false or NULL
+	// for it in DuckDB). A CASE, not AND / OR: the server does not promise to short-circuit those -- and in a
+	// WHERE it may still evaluate a WHEN's own method for a row an earlier WHEN decided (measured: STGeometryType
+	// on an invalid geography, 24144), so every method that refuses an invalid shape is inside the subquery,
+	// which it evaluates only for the rows that reach it. STX / Long / Lat and STIsValid refuse none.
+	std::string sql = "(CASE WHEN " + g + ".STIsValid() = 0 THEN 1";
+	// A point is compared by its coordinates, the stored doubles DuckDB reads: an envelope costs 8x the CPU for
+	// a geometry point, 4x for a geography one (X4). STX / Lat are NULL for any other shape.
+	const auto x = geography ? g + ".Long" : g + ".STX";
+	const auto y = geography ? g + ".Lat" : g + ".STY";
+	sql += " WHEN " + y + " IS NOT NULL THEN CASE WHEN " + x + " >= " + px0 + " AND " + x + " <= " + px1 + " AND " + y +
+		   " >= " + py0 + " AND " + y + " <= " + py1 + " THEN 1 ELSE 0 END";
+	const auto envelope_test = [&](const std::string &shape) {
+		return "(SELECT CASE WHEN " + meets + " THEN 1 ELSE 0 END FROM (SELECT " + shape +
+			   ".STEnvelope() AS [e]) AS [__mssql_env]) = 1";
+	};
+	if (!geography) {
+		sql += " WHEN " + envelope_test(g) + " THEN 1 ELSE 0 END = 1)";
+	} else {
+		// A geography in its planar form, longitude / latitude as DuckDB reads it (GEOMETRY('OGC:CRS84'), owner
+		// 2026-11-24) -- its own envelope methods are geodesic. A FullGlobe has none (24303): not sent, DuckDB reads
+		// it as NULL. A shape valid on the sphere can be invalid in the plane -- a multipolygon across the
+		// antimeridian, whose parts overlap there (24409) -- where STEnvelope fails (24144): let through, the
+		// envelope a subquery deeper, evaluated only for a planar form that is valid (review of P2a).
+		const std::string planar = "[__mssql_pl].[p]";
+		sql += " WHEN (SELECT CASE WHEN " + planar + ".STIsValid() = 0 THEN 1 WHEN " + envelope_test(planar) +
+			   " THEN 1 ELSE 0 END FROM (SELECT CASE WHEN " + g + ".STGeometryType() = 'FullGlobe' THEN NULL ELSE " +
+			   "geometry::STGeomFromWKB(" + g +
+			   ".STAsBinary(), 0) END AS [p]) AS [__mssql_pl]) = 1 THEN 1 ELSE 0 END = 1)";
+	}
+	result.sql = sql;
+	result.supported = true;
+	result.superset = true;
+	MSSQL_FILTER_DEBUG_LOG(1, "EncodeSpatialPredicate: superset %s", result.sql.c_str());
 	return true;
 }
 
@@ -1945,7 +2155,8 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 		if (!ctx.resolver->Resolve(expr, sql, column)) {
 			return {"", false};
 		}
-		if (column && column->comparison_differs && !ctx.null_test_operand && !ctx.vector_operand) {
+		if (column && column->comparison_differs && !ctx.null_test_operand && !ctx.vector_operand &&
+			!ctx.spatial_operand) {
 			return {"", false};	 // issue #514: compared as itself on the server, as text here
 		}
 		return {sql, true};
@@ -2004,7 +2215,8 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 
 	// Issue #514, as in Encode: a column read through a cast is not compared on the server.
 	if (ctx.mssql_columns && table_col_idx < ctx.mssql_columns->size() &&
-		(*ctx.mssql_columns)[table_col_idx].comparison_differs && !ctx.null_test_operand && !ctx.vector_operand) {
+		(*ctx.mssql_columns)[table_col_idx].comparison_differs && !ctx.null_test_operand && !ctx.vector_operand &&
+		!ctx.spatial_operand) {
 		MSSQL_FILTER_DEBUG_LOG(1, "EncodeColumnRef: column %llu compares unlike DuckDB, not pushed",
 							   (unsigned long long)table_col_idx);
 		return {"", false};

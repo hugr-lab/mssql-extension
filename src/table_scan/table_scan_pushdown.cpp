@@ -60,6 +60,8 @@ static ExpressionEncodeContext BuildEncodeContext(ClientContext &context, const 
 	// Spec 094 P1: a vector distance is pushed only under mssql_vector_pushdown, and only where the catalog
 	// reads a float32 vector as its bytes (review of #770).
 	ctx.vector_pushdown = VectorDistancePushdown(context, bind_data);
+	// Spec 094 P2: a spatial predicate under mssql_spatial_pushdown.
+	ctx.spatial_pushdown = LoadSpatialPushdown(context);
 	return ctx;
 }
 
