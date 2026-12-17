@@ -169,11 +169,6 @@ bool NodeWriter::WriteDmlFrom(const TableRef &target, const std::vector<const Ta
 	return true;
 }
 
-namespace {
-
-//! A constant geometry as the rewriter hands it over (it folds any constant GEOMETRY expression first): WKT text
-//! (`'POINT(1 2)'`), WKB (`X'…'`), `st_geomfromwkb(…)` of one, `CAST(… AS GEOMETRY[(crs)])`, `st_setcrs(…, 'crs')`,
-//! nested. `wkb` its bytes, `crs` the outermost CRS named (empty: none). False for anything else.
 bool ReadSpatialConstant(const ParsedExpression &expr, std::string &wkb, std::string &crs, std::string &why) {
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::CONSTANT: {
@@ -246,8 +241,6 @@ bool ReadSpatialConstant(const ParsedExpression &expr, std::string &wkb, std::st
 		return false;
 	}
 }
-
-}  // namespace
 
 bool NodeWriter::WriteSpatialConstant(const ParsedExpression &expr, const MSSQLColumnInfo &column, std::string &sql) {
 	if (column.duckdb_type.id() != LogicalTypeId::GEOMETRY) {
@@ -825,6 +818,7 @@ bool NodeWriter::WriteMergeAction(const MergeIntoAction &action, MergeActionCond
 }
 
 bool NodeWriter::WriteMerge(const MergeQueryNode &node) {
+	writing_merge_ = true;
 	if (!options_.merge) {
 		return Veto("MERGE on a platform without it");
 	}

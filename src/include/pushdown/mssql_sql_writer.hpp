@@ -192,6 +192,8 @@ struct SQLWriterOptions {
 	//! mssql_vector_pushdown on, and the catalog reading a float32 vector as its bytes (MSSQLCatalog::ReadsVectorBytes,
 	//! the scan's one answer too: set by the catalog).
 	bool vector_distances = false;
+	//! Spec 094 P2b: a spatial predicate may go to the server as its native method (mssql_spatial_pushdown).
+	bool spatial_predicates = false;
 	//! The session's default_order / default_null_order, resolved.
 	OrderType default_order = OrderType::ASCENDING;
 	OrderByNullType default_null_order_asc = OrderByNullType::NULLS_LAST;

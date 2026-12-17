@@ -276,6 +276,8 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		// Spec 094 P1b: the scan's answer (mssql::VectorDistancePushdown) for a statement pushed whole.
 		options.vector_distances = LoadVectorPushdown(*resolved[0].context) && ReadsVectorBytes();
 	}
+	// Spec 094 P2b: a spatial predicate as the server's method, in a SELECT and a DML pushed whole alike.
+	options.spatial_predicates = LoadSpatialPushdown(*resolved[0].context);
 	mssql::SQLWriter writer(options, [&](const BaseTableRef &ref, mssql::WriterTable &table) {
 		for (idx_t i = 0; i < refs.size(); i++) {
 			if (refs[i] != &ref) {
