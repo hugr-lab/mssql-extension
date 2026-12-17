@@ -138,6 +138,18 @@ public:
 			}
 			return options_.pushdown ? Render(*child) : std::string();
 		}
+		bool within_distance = false;
+		const bool spatial_predicate =
+			expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+			FilterEncoder::IsSpatialSupersetPredicate(
+				StringUtil::Lower(expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName()),
+				within_distance);
+		if (column_.IsSpatial() && !spatial_predicate &&
+			expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+			// A spatial column takes a spatial join's box alone: an equality / IN / range a hash join pushes (a
+			// geometry key) has no `=` on the server (403) -- it was never sent before P3 (review of P3).
+			return std::string();
+		}
 		switch (expr.GetExpressionType()) {
 		case ExpressionType::CONJUNCTION_AND: {
 			// A conjunct dropped makes the AND wider: still a superset.
@@ -176,6 +188,23 @@ public:
 		}
 		if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
 			auto &function = expr.Cast<BoundFunctionExpression>();
+			if (spatial_predicate) {
+				// Spec 094 P3: a spatial join's bounding-box hint, as P2a's envelope test -- a superset, which the
+				// join re-checks.
+				if (!options_.spatial) {
+					return std::string();
+				}
+				auto ctx = ctx_;
+				ctx.allow_superset = true;
+				ctx.spatial_pushdown = true;
+				const size_t mark = Mark();
+				auto result = FilterEncoder::EncodeExpression(expr, ctx);
+				if (!result.supported) {
+					Rollback(mark);
+					return std::string();
+				}
+				return result.sql;
+			}
 			if (function.Function().GetName() == TableFilterPrefixRangeFun::Name) {
 				return PrefixRangeBounds(function);
 			}
@@ -429,7 +458,7 @@ std::vector<std::string> FilterEncoder::EncodeJoinFilters(const TableFilterSet &
 			continue;  // the rowid, a column the scan does not know: the join decides alone
 		}
 		const auto &info = (*mssql_columns)[column];
-		if (info.comparison_differs) {
+		if (info.comparison_differs && !info.IsSpatial()) {
 			continue;  // sql_variant, json, a CLR type: the server compares them by other rules (#514)
 		}
 		if (entry.Filter().filter_type != TableFilterType::EXPRESSION_FILTER) {

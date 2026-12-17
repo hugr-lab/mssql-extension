@@ -495,12 +495,15 @@ static string BuildWhereClause(ClientContext &context, const TableFunctionInitIn
 	}
 
 	// 1b. Spec 094 P0: the filters a join pushed, as a superset of the rows it matches; what cannot be sent so is
-	// dropped, never armed client-side
-	if (split.split && split.join_filters && split.join_filters->HasFilters()) {
+	// dropped, never armed client-side. None under a TOP the scan sends (MSSQLOptimizer took the LIMIT / TopN above
+	// it): the server would pick the first N rows that pass the join's filter, not the first N rows (review of P3 --
+	// a filter pushed after DuckDB's own join-filter pass, which stops at a LIMIT, can reach such a scan)
+	if (split.split && split.join_filters && split.join_filters->HasFilters() && bind_data.top_n == 0) {
 		auto &catalog = Catalog::GetCatalog(context, Identifier(bind_data.context_name)).Cast<MSSQLCatalog>();
 		FilterEncoder::JoinFilterOptions options;
 		options.pushdown = LoadJoinFilterPushdown(context);
 		options.utf8_bytes = catalog.GetDmlCapabilities().utf8_collations;
+		options.spatial = LoadSpatialPushdown(context);
 		auto join_conditions = FilterEncoder::EncodeJoinFilters(
 			*split.join_filters, column_ids, bind_data.all_column_names, bind_data.all_types, &bind_data.mssql_columns,
 			parameterize ? &params : nullptr, LoadErrorOnDivisionByZero(context), options);

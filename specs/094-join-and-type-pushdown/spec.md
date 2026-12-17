@@ -631,6 +631,42 @@ not fixed there.
     decided, and with no index either way each box is one more envelope test a row on a full scan. A
     later step, once the cost of one box against N is measured.
 
+#### D4 as built (P3, 2026-12-17; measured in `measured/X7.md`)
+
+- **Two sources of the box, one renderer.** The spatial extension's own spatial join (INNER / RIGHT, every spatial
+  predicate) already pushes an optional `st_intersects_extent(column, <extent>)` into the probe scan, `ST_DWithin`'s
+  grown by `d`: research Q2 holds for core only. `EncodeJoinFilters` dropped it until P3. Now a spatial predicate in
+  the scan's dynamic filters goes through D3's arm (`JoinFilterOptions::spatial`, `ctx.allow_superset`), and a
+  spatial column takes nothing else from a join.
+- **The hint operator serves core only.** `MSSQL_SPATIAL_JOIN_HINT` (`table_scan/mssql_spatial_join_hint.cpp`,
+  `mssql::InsertSpatialJoinHints` from `MSSQLOptimizer::OptimizeRoot`) goes on a LogicalAnyJoin's build side when
+  the spatial extension is not loaded (`ExtensionIsLoaded("spatial")`). With it loaded, both would push the same
+  box and the scan would send two envelope tests.
+  - The predicates: D3's superset list (`FilterEncoder::IsSpatialSupersetPredicate`), the condition itself or a
+    conjunct of an AND. Only `&&` / `ST_Intersects_Extent` reach a blockwise join without the extension. One side a
+    `GEOMETRY` column of a `geometry` / `geography` catalog column (under DuckDB's CRS casts), the other over the
+    build side.
+  - The template is bound at planning (`Optimizer::BindScalarFunction`), its constant replaced at Finalize by a
+    LINESTRING of the extent's two corners (P2a reads only its extent).
+  - The operator is a pass-through sink: it folds each chunk's extent (`Geometry::GetExtent`; a value it cannot
+    read pushes nothing), keeps the rows in a `ColumnDataCollection`, and returns them as its source.
+- As D4 planned: INNER / SEMI / RIGHT / RIGHT_SEMI, the probe reached through projections and filters, one box, the
+  filter cleared at `GetGlobalSinkState`, nothing pushed for an empty / all-NULL build or with
+  `mssql_spatial_pushdown` off. A LEFT join from the DuckDB table is planned as a RIGHT join with the catalog table
+  probing, and is hinted.
+- **Review of P3** (a fresh reader, before the PR):
+  - no join filter at all goes to a scan MSSQLOptimizer pushed a TOP into (`BuildWhereClause`): the server would
+    pick the first N rows that pass it -- DuckDB's own join-filter pass stops at a LIMIT, but a filter pushed after
+    it (the hint, the spatial extension's) can reach such a scan; nor is the hint placed there;
+  - a spatial column renders spatial predicates only: a hash join on a geometry key pushes `=` / IN, which the
+    server has no operator for (403) -- dropped, as before P3;
+  - no hint past a volatile expression between the join and the scan, as DuckDB's pushdown refuses;
+  - the sink is parallel (each thread its own extent and rows).
+- **Cost (X7).** A 1% box over 1M points: 0.34 s -> 0.19 s. A box covering the table: 0.4 s -> 11 - 14.5 s, because
+  the test's CPU cost makes the server pick a parallel plan, and a parallel plan returning many geometry values is
+  slow on this Mac's emulated server even with no CLR filter (12 s). Owner, 2026-12-17: left as it is, no gain rule;
+  a `mssql_maxdop` setting instead, its own PR.
+
 ### D5 (P4): spatial functions in the 079 writer
 
 A function's value in a statement pushed whole has no re-check, and D3's superset does not carry over.
@@ -668,7 +704,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | X1c | D2 | how q travels (a `varbinary` parameter under `CAST(@q AS vector(n))`, else JSON text or 0xF5); cosine with zero-vector rows (the column, the constant, two columns), denormal-scale and huge-component rows, near-duplicate and near-parallel vectors (the euclidean and cosine bounds), under `<`, `>`, BETWEEN, ASC, DESC and NULLS FIRST, against DuckDB |
 | X1d | D2 | a float16 `vector(n)` column: `VECTOR_DISTANCE` against a float32 and a float16 q, the error against DuckDB's float32 over the read values |
 | X6 | D1 | run 2026-12-08 / 09: `measured/X6.md` |
-| X7 | D4 | DuckDB at the pin: a `LogicalExtensionOperator` pass-through sink before a blockwise NL join; the dynamic filter reaching the catalog scan's `init_global`; EXECUTE twice with different parameters, and an empty build; a LEFT and an ANTI spatial join left without a hint, their answers equal to the unhinted plan's; the cost of a box covering the table |
+| X7 | D4 | **Measured** 2026-12-17 (`measured/X7.md`; P3 built on it). DuckDB at the pin: a `LogicalExtensionOperator` pass-through sink before a blockwise NL join; the dynamic filter reaching the catalog scan's `init_global`; EXECUTE twice with different parameters, and an empty build; a LEFT and an ANTI spatial join left without a hint, their answers equal to the unhinted plan's; the cost of a box covering the table |
 | X8 | D2 | kNN on 100k / 1M `vector(1536)` real embeddings: wire, server CPU, wall against today's full read, the top-k overlap with DuckDB's; the prepared `$q` form's cost. **Measured** on 100k (`measured/X8.md`): the top 100 DuckDB's for all 100 queries; the writer 0.21 s and 1 KB against the full read's 0.93 s and 615 MB |
 
 ## PRs (each from main; P3 after P2, whose encoder arm for `st_intersects_extent` it renders through)
@@ -680,7 +716,7 @@ The candidates are `ST_X` / `ST_Y` (`.STX` / `.STY`), `ST_NumPoints`, `ST_IsEmpt
 | P1b | D2 in the 079 vocabulary (cast to `real`): a result column (DuckDB's value over a hidden vector outside the guard) and an ORDER BY key in the server's order; X8. From main after P1a merges |
 | P2a | D3: spatial predicates with a constant as supersets (D0) in the scan's filters, SRID-blind, geography in its planar form, the EMPTY / non-finite cases not pushed; X4; DQ-3 (a), no index. As built above |
 | P2b | As built above. Owner, 2026-12-17: the 079 writer's `ST_*` predicates as the server's native methods (`STIntersects`, `STWithin`, `STContains`, `STTouches`, `STOverlaps`, `STEquals`, `STDisjoint`, `STDistance`, `STRelate` for covers), the constant rebuilt in the row's SRID, an invalid shape through `MakeValid()`, `ST_Crosses` not sent where its definition differs; X4's boundary differences recorded, as DQ-1. From main after P2a |
-| P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted |
+| P3 | D4: the bbox hint operator (one box, the union extent), cleared each execution; X7, with a LEFT and an ANTI spatial join left unhinted. As built above: the spatial extension's own box rendered too, the operator for core `&&` only |
 | P4 | D5: the writer's spatial functions; X5 |
 
 **Off switches.** Every shipped pushdown has one (`mssql_order_pushdown`, `mssql_remote_pushdown`,

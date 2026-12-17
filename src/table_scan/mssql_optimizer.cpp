@@ -54,6 +54,7 @@
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
 #include "table_scan/function_mapping.hpp"
+#include "table_scan/mssql_spatial_join_hint.hpp"
 
 // Debug logging controlled by MSSQL_DEBUG environment variable
 static int GetOptimizerDebugLevel() {
@@ -1358,6 +1359,8 @@ void MSSQLOptimizer::PreOptimizeRoot(OptimizerExtensionInput &input, unique_ptr<
 
 void MSSQLOptimizer::OptimizeRoot(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	Optimize(input, plan);
+	// Spec 094 P3: a spatial join's bounding-box hint, now that each join's sides are fixed.
+	mssql::InsertSpatialJoinHints(input, plan);
 	// Whole-plan property, so it runs once at the root rather than per node.
 	MaterializeSharedConnectionScans(input.context, *plan);
 }

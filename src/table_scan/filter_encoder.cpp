@@ -1594,6 +1594,15 @@ bool ExtentOfConstant(const Expression &expr, GeometryExtent &extent) {
 
 }  // namespace
 
+bool FilterEncoder::IsSpatialSupersetPredicate(const std::string &lower_name, bool &within_distance) {
+	SpatialPredicate predicate;
+	if (!SpatialPredicateOf(lower_name, predicate)) {
+		return false;
+	}
+	within_distance = predicate == SpatialPredicate::WithinDistance;
+	return true;
+}
+
 bool FilterEncoder::EncodeSpatialPredicate(const BoundFunctionExpression &expr, const ExpressionEncodeContext &ctx,
 										   ExpressionEncodeResult &result) {
 	SpatialPredicate predicate;
