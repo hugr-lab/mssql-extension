@@ -796,11 +796,12 @@ wait_result() {
 			# settings go now, when its probe is done.
 			az storage blob delete-batch -s artifacts --pattern "${RUN_STAMP}/*" -o none 2>/dev/null || true
 			RUN_UPLOADS=""
-			if [ -n "${RUN_APP}" ]; then
-				# shellcheck disable=SC2086
-				quiet az functionapp config appsettings delete -g "${LAB_RG}" -n "${RUN_APP}" --setting-names ${PROBE_SETTING_NAMES} ||
-					log "the run's settings on ${RUN_APP} were not removed (again on the way out)"
+			# shellcheck disable=SC2086
+			if [ -z "${RUN_APP}" ] ||
+				quiet az functionapp config appsettings delete -g "${LAB_RG}" -n "${RUN_APP}" --setting-names ${PROBE_SETTING_NAMES}; then
 				RUN_APP=""
+			else
+				log "the run's settings on ${RUN_APP} were not removed (again on the way out)"
 			fi
 			return 0
 		fi
