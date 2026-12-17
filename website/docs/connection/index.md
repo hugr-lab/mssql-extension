@@ -54,11 +54,11 @@ Recognized query parameters:
 
 | Parameter | Values | Description |
 |---|---|---|
-| `encrypt` | `true`/`false`/`strict` | TLS (default: true). `strict` is TDS 8.0, see [Strict encryption](#strict-encryption-tds-80) |
+| `encrypt` (also `ssl`, `use_ssl`) | `true`/`false`/`strict` | TLS (default: true). `strict` is TDS 8.0, see [Strict encryption](#strict-encryption-tds-80) |
 | `trustservercertificate` | `true`/`false` | Accept the server certificate without verifying it (default: `false`, verify) |
-| `hostnameincertificate` | host name | Name the certificate must carry, when it differs from the host connected to |
-| `servercertificate` | file path | The one certificate the server may present, see [Pinning the server's certificate](#pinning-the-servers-certificate) |
-| `tlskeyexchange` | `any`/`pq`/a colon-separated group list | The TLS key exchange policy, see [Post-quantum key exchange](#post-quantum-key-exchange) |
+| `hostnameincertificate` (also `host_name_in_certificate`) | host name | Name the certificate must carry, when it differs from the host connected to |
+| `servercertificate` (also `server_certificate`) | file path | The one certificate the server may present, see [Pinning the server's certificate](#pinning-the-servers-certificate) |
+| `tlskeyexchange` (also `tls_key_exchange`) | `any`/`pq`/a colon-separated group list | The TLS key exchange policy, see [Post-quantum key exchange](#post-quantum-key-exchange) |
 | `catalog` | `true`/`false` | Catalog integration (default: true) |
 | `schema_filter` / `table_filter` | regex | Limit visible schemas / tables |
 | `datetime2_7_as` | `timestamp_ns`/`timestamp` | The type a `datetime2(7)` column is read as -- see [Types](../reading/types.md#datetime-types) |
@@ -127,6 +127,7 @@ ATTACH '' AS context_name (TYPE mssql, SECRET secret_name);
 | `TrustServerCertificate`    | (no alias; see TLS/SSL Configuration) |
 | `HostNameInCertificate`     | `HostnameInCertificate` (ODBC spelling), `Host Name In Certificate` (SqlClient) |
 | `ServerCertificate`         | `Server Certificate` (SqlClient) |
+| `TlsKeyExchange`            | `TLS Key Exchange` |
 | `Trusted_Connection`        | `Trusted Connection`, `TrustedConnection` (yes/true/SSPI/1 -> Kerberos on POSIX, SSPI on Windows; see [Kerberos.md](./kerberos.md)) |
 | `Integrated Security`       | `IntegratedSecurity`, `Integrated_Security` (same resolution as `Trusted_Connection`) |
 | `authenticator`             | `krb5` or `winsspi` (see [Kerberos.md](./kerberos.md)) |
@@ -168,15 +169,17 @@ troubleshooting (including WSL2 specifics), and SPN verification.
 
 ### TLS/SSL Configuration
 
-Three options, with the meanings and defaults of the Microsoft drivers (ODBC 18,
-`Microsoft.Data.SqlClient` 4.0, JDBC 10.2, `go-mssqldb`):
+Five options. `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` have the meanings and
+defaults of the Microsoft drivers (ODBC 18, `Microsoft.Data.SqlClient` 4.0, JDBC 10.2, `go-mssqldb`),
+except where the table says otherwise; `ServerCertificate` is SqlClient 5.1's; `TlsKeyExchange` is this
+extension's own:
 
 | ADO.NET key / URI parameter / secret field | Default | Meaning |
 |---|---|---|
-| `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `1`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`, `0`): no TLS at all, the login packet included, and the two options below are ignored. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. Any other value, an empty one, `on` and `off` included, is refused with the accepted words named; a typo no longer connects as `true`. |
-| `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. |
+| `Encrypt` / `encrypt` / `encrypt` (or the boolean `use_encrypt`) | `true` | `true` (also `yes`, `1`, `mandatory`): encrypt the session, TDS 7.4. `strict`: TDS 8.0, TLS before anything else is sent; see [Strict encryption](#strict-encryption-tds-80). `false` (also `no`, `0`): no TLS at all, the login packet included; `TrustServerCertificate` and `HostNameInCertificate` are then ignored, and `TlsKeyExchange` and `ServerCertificate` are refused. `optional` is refused: the Microsoft drivers' `Optional` still encrypts the login, and this extension's `false` does not. Any other value, an empty one, `on` and `off` included, is refused with the accepted words named; a typo no longer connects as `true`. |
+| `TrustServerCertificate` / `trustservercertificate` / `trust_server_certificate` | `false` | `false`: the server's certificate chain must validate against the platform trust store, and its subject must match the host connected to. `true`: any certificate is accepted; the channel is still encrypted, what is given up is knowing who is at the other end. In a connection string or URI the value is `yes` / `no` (also `true` / `false`, `1` / `0`); any other value is refused. `true` is refused beside `Encrypt=Strict`, which always verifies, and beside `ServerCertificate`. |
 | `TlsKeyExchange` / `tlskeyexchange` / `tls_key_exchange` | `any` | The TLS key exchange. `any`: what the server and OpenSSL agree on. `pq`: a post-quantum key exchange or no connection (needs `Encrypt=Strict`), see [Post-quantum key exchange](#post-quantum-key-exchange). A colon-separated list of group names (`x25519:secp384r1`): only these are offered, and the connection is made only on one of them. It is for a network device that drops a large TLS hello; unlike `pq` it does not require TLS 1.3. Refused with `Encrypt=false`. |
-| `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. It replaces the chain and name checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
+| `ServerCertificate` / `servercertificate` / `server_certificate` | none | An absolute path to a file (PEM, or DER / `.cer`) holding the one certificate the server may present, and nothing else. In a connection string also `Server Certificate`, as SqlClient spells it. The path must be absolute, the file a regular file of at most 1 MiB holding exactly one certificate, and it is read once, at ATTACH. It replaces the chain, name and date checks; see [Pinning the server's certificate](#pinning-the-servers-certificate). Refused with `Encrypt=false` and with `TrustServerCertificate=true`. |
 | `HostNameInCertificate` / `hostnameincertificate` / `host_name_in_certificate` | the host connected to | The name the certificate must carry when it differs from the address you connect to: an IP, an SSH tunnel to `localhost`, an alias the certificate was not issued for. After a login-time routing hop (Azure SQL redirect, Fabric) the routed host is checked, unless this is set, in which case it applies to every hop. When set, it is also the name sent to the server in the TLS handshake (SNI), so a proxy that routes by server name sees the server's name and not `localhost` or an address; only a DNS host name is ever sent as a server name: an IP address, a wildcard pattern (`*.example.com`) or a name that is not plain ASCII given here is not sent, and the host you connect to is used instead when it is a name. When you connect to an IP address and give no usable name here, no server name is sent at all. |
 
 ```sql
@@ -273,9 +276,16 @@ The extension brings its own OpenSSL (3.5 or later) on every platform and offers
   `SecP384r1MLKEM1024`. An administrator enables them like any other TLS curve (Group Policy, MDM, the
   TLS PowerShell cmdlets); the post does not say they are on by default. Not measured with this
   extension: a SQL Server on Windows agreeing on one of them is still to be run.
-- "OpenSSL's defaults" can be changed by the machine: an `openssl.cnf` with a `Groups` line under
-  `system_default` (RHEL and Fedora's crypto-policies write one) changes which groups this extension
-  offers. `TlsKeyExchange` overrides it.
+- "OpenSSL's defaults" can be changed by the machine. The extension's OpenSSL reads `/etc/ssl/openssl.cnf`
+  (or the file `OPENSSL_CONF` names), and a `Groups` line under `system_default` there changes which groups
+  it offers. On RHEL, its rebuilds and Fedora that file is a link to `/etc/pki/tls/openssl.cnf`, which
+  includes the system's crypto-policy, so the policy decides. **RHEL 9's default policy lists no ML-KEM
+  group** (9.9, December 2026), so there a strict connection offers none and stays classical; AlmaLinux
+  10's and Fedora's defaults list `X25519MLKEM768` first. `TlsKeyExchange` overrides the file:
+  `TlsKeyExchange=pq` (or a list) offers its groups whatever the policy says. Measured with the Linux
+  build against a server that accepts `X25519MLKEM768` only: AlmaLinux 10 and Fedora connected on it;
+  RHEL 9's `Groups` line, written into AlmaLinux 10's policy (the CI build's DuckDB CLI needs glibc 2.35,
+  RHEL 9 has 2.34), made the handshake fail, and `pq` connected under it.
 - The Schannel settings on the **client** machine (`Enable-TlsEccCurve`) do nothing for this extension.
 - For a server that cannot do this (2017, 2019), the traffic can only be protected from outside TDS: a
   tunnel whose own key exchange is post-quantum, or an upgrade.

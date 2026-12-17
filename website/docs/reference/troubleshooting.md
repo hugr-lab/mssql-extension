@@ -122,6 +122,9 @@ ML-KEM: OpenSSL 3.5 or later under SQL Server on Linux, the ML-KEM groups enable
   again with the option. The server may still lack the groups.
 - `SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db')` on a connection without the option
   shows what the server agrees on.
+- Under `Encrypt=Strict` without the option, a connection that stays classical against a server that has
+  ML-KEM may be the client machine's OpenSSL configuration: RHEL 9's default crypto-policy offers no ML-KEM
+  group. `TlsKeyExchange=pq` offers them whatever the policy says.
 
 See [Post-quantum key exchange](../connection/index.md#post-quantum-key-exchange).
 
@@ -139,6 +142,20 @@ TLS handshake failed: the server's certificate is not the one in ServerCertifica
   path to a file with the server's own certificate alone (no CA, no chain, no private key).
 
 See [Pinning the server's certificate](../connection/index.md#pinning-the-servers-certificate).
+
+### A connection string that worked is refused after upgrading
+
+These are refused when the options are read, before anything is dialled. Each used to connect, in a way
+that was not what it said:
+
+| Message begins | Cause and fix |
+|---|---|
+| `Encrypt must be true, false or strict` | Any other `Encrypt` word (`on`, `off`, an empty value, a typo such as `Strct`) used to be read as `true`. Write `true`, `false` or `strict` (also `yes` / `no`, `1` / `0`, `mandatory`). |
+| `Encrypt=Optional is not supported` | The Microsoft drivers' `Optional` still encrypts the login; this extension's `false` sends no TLS at all. Choose `false`, `true` or `strict`. |
+| `Encrypt=Strict always verifies the server's certificate and cannot be combined with TrustServerCertificate=true` | Remove `TrustServerCertificate`. For a certificate issued for another name use `HostNameInCertificate`; for a private CA name it in `SSL_CERT_FILE`; for a certificate with no CA pin it with `ServerCertificate`. |
+| `TlsKeyExchange=pq needs Encrypt=Strict` | SQL Server answers `Encrypt=true` (TDS 7.4) with TLS 1.2, which has no post-quantum key exchange. Add `Encrypt=Strict`, or drop the option. |
+
+See [TLS/SSL Configuration](../connection/index.md#tlsssl-configuration).
 
 ### Type Conversion Error
 
