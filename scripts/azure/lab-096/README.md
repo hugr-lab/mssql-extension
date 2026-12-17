@@ -23,7 +23,7 @@ cp lab.env.example lab.env          # the subscription's name; the rest has defa
 ./lab.sh status
 ```
 
-Needs `az` (2.6x or newer, logged in), `jq`, `python3`, `zip`, `openssl`, `gh` (for `artifacts`), and a DuckDB CLI with
+Needs `az` (2.6x or newer, logged in), `python3`, `zip`, `openssl`, `gh` (for `artifacts`), and a DuckDB CLI with
 the extension -- a local build (`build/release/duckdb`) or `LAB_DUCKDB` -- for `sql` / `grant`, which every `up` runs
 (each identity gets its database user there).
 
@@ -64,8 +64,14 @@ sight -- which is why `stop` deletes them; `status` lists such groups while they
 
 **What is kept where.** The storage key goes to `az` through its environment, not a command line. The probe and the
 artifacts are read through SAS URLs that last two hours (they stay in a job's environment, an app's settings, the
-deployment history until then); a run's uploads are deleted once its report is in. The function apps run a probe from
-the lab's storage account only. The probe sends no secret on a command line (a header from a file); its report holds
+deployment history until then); a run's uploads are deleted once its report is in. A function app takes the run's
+values (the probe, the extension and CLI, the SQL server, where the report goes) from app settings `lab.sh run` writes
+and removes after the run -- a run cut short or timed out too --, never from the request: its function key starts the
+probe this script configured, against the lab's server, and between runs nothing (issue #791). An app deployed before
+that reads the request still: `LAB_REDEPLOY=1 ./lab.sh up functions functions-windows` deploys the new code. On
+PowerShell 7 the Service Fabric endpoint is not asked: its certificate is pinned only under Windows PowerShell 5.1,
+which `launch.cmd` runs. `stop` and `down` remove the SQL firewall rules added for your address (by `sql`, `grant`,
+`up`, and `run`, which wakes the database first); `down arc` removes the Arc onboarding role it gave the VM. The probe sends no secret on a command line (a header from a file); its report holds
 no token, `IDENTITY_HEADER` or `MSI_SECRET`.
 
 ### Regions and sizes (measured on this subscription, 2026-12-14)

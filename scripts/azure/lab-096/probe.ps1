@@ -41,7 +41,7 @@ function Ask([string]$label, [string]$uri, [hashtable]$headers, [string]$method 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $call = @{ Uri = $uri; Headers = $headers; Method = $method; TimeoutSec = 20; UseBasicParsing = $true }
     if ($form) { $call.Body = $form }
-    if ($ps7) { $call.SkipHttpErrorCheck = $true; if ($env:IDENTITY_SERVER_THUMBPRINT) { $call.SkipCertificateCheck = $true } }
+    if ($ps7) { $call.SkipHttpErrorCheck = $true }
     try {
         $r = Invoke-WebRequest @call
         $status = [int]$r.StatusCode; $headersOut = $r.Headers; $content = [string]$r.Content
@@ -70,8 +70,13 @@ if ($env:IDENTITY_ENDPOINT -and $env:IDENTITY_SERVER_THUMBPRINT) {
     # Service Fabric (spec 096 rule 1): the endpoint's certificate pinned by thumbprint; header secret.
     $api = if ($env:IDENTITY_API_VERSION) { $env:IDENTITY_API_VERSION } else { '2019-07-01-preview' }
     # The endpoint's certificate is pinned by thumbprint. A script block as the callback runs on no runspace in
-    # Windows PowerShell's TLS thread (the request fails "on a send"): a compiled callback instead.
-    if (-not $ps7) {
+    # Windows PowerShell's TLS thread (the request fails "on a send"): a compiled callback instead. PowerShell 7's
+    # Invoke-WebRequest takes no such callback, and skipping the check would send the header secret to whatever answers
+    # (issue #791): there the endpoint is not asked. launch.cmd runs Windows PowerShell 5.1.
+    $pinned = $false
+    if ($ps7) {
+        Say "PowerShell 7: the endpoint's certificate cannot be pinned here, so it is not asked (run under Windows PowerShell 5.1)"
+    } else {
         try {
             Add-Type -TypeDefinition @"
 using System; using System.Net; using System.Net.Security; using System.Security.Cryptography.X509Certificates;
@@ -90,10 +95,11 @@ public static class LabPin {
 }
 "@
             [LabPin]::Enable($env:IDENTITY_SERVER_THUMBPRINT)
+            $pinned = $true
             Say "(the endpoint's certificate pinned to IDENTITY_SERVER_THUMBPRINT)"
-        } catch { Say "could not pin the endpoint's certificate: $($_.Exception.Message)" }
+        } catch { Say "could not pin the endpoint's certificate, so it is not asked: $($_.Exception.Message)" }
     }
-    Ask 'Service Fabric form' "$($env:IDENTITY_ENDPOINT)?api-version=$api&$q" @{ secret = $env:IDENTITY_HEADER }
+    if ($pinned) { Ask 'Service Fabric form' "$($env:IDENTITY_ENDPOINT)?api-version=$api&$q" @{ secret = $env:IDENTITY_HEADER } }
 } elseif ($env:IDENTITY_ENDPOINT -and $env:IDENTITY_HEADER) {
     Ask 'App Service form, system-assigned' "$($env:IDENTITY_ENDPOINT)?api-version=2019-08-01&$q" @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER }
     if ($env:UAMI_CLIENT_ID) {
