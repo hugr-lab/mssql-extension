@@ -537,7 +537,7 @@ log backups (R§8 phase 4 stays out).
     second is found in the copy by its object id and read as copied. Both are pinned in `compare_rows.sh` (2025: 26
     tables, 4607 rows, equal to RESTORE). *Since PR 4c* both are recovered, the inserted row with them, in the final
     schema and under the final name, and the pin is gone.
-  - **The fixture, `columnstore_window`** (held as ddl_window's, 2019 on). Its tail:
+  - **The fixture, `columnstore_window`** (held as ddl_window's, every version since the delete bitmap's redo). Its tail:
     - delta-store rows inserted, deleted and updated;
     - two REORGANIZEs, 5,000 and 60,000 rows;
     - a bulk load compressed directly (110,000 rows);
@@ -546,14 +546,29 @@ log backups (R§8 phase 4 stays out).
     - an open transaction's delta-store rows and bulk load (undone).
 
     Equal to its RESTORE on 2022 under FULL and under SIMPLE recovery, 419,578 rows each, `cs_bitmap` pinned
-    unrecoverable (`RECOVERY_UNRECOVERABLE`). On 2025 the committed set is equal too. Under SIMPLE the segments
+    unrecoverable (`RECOVERY_UNRECOVERABLE`) until its delete bitmap's redo (below), and every table since, cs_bitmap
+    among them (the committed 2025 set: 194,478 rows, none unrecoverable; the 100 rows its tail deleted gone). Under SIMPLE the segments
     are minimally logged: no LOB record of their content (75 row operations against 115 for the same REORGANIZE),
     yet the copy held them in this placement. A placement where the copy misses them is not produced.
-  - **2017.** Its syscsrowgroups is compressed (a guarded catalog unit), so restore mode recovers no CCI whose
-    rowgroups its tail changes until the ROW / PAGE redo. generate.sh skips the fixture there, and compare_rows.sh
-    adds it from 2019 (`RECOVERY_2019`). *Since PR 4c* pass 1 plans a PAGE-compressed catalog unit as any PAGE unit
-    (AddUnits); a 2017 CCI's fixture and its lane are the 097 session's next step, with the delete bitmap.
-  - **Left:** the delete bitmap on top of the PAGE redo, and 2017 with it.
+  - **2017.** Its syscsrowgroups is compressed (a guarded catalog unit), so restore mode recovered no CCI whose
+    rowgroups its tail changes until the ROW / PAGE redo, and generate.sh skipped the fixture there (compare_rows.sh's
+    `RECOVERY_2019`). Since PR 4c pass 1 plans a compressed catalog unit as any ROW / PAGE unit (AddUnits), so
+    generate.sh makes the fixture on every version and compare_rows.sh's RECOVERY compares it on every version (the
+    lane's: 2017's image does not start under emulation here).
+  - **The delete bitmap, built (2026-12-17, on PR 4c).** A clustered columnstore's delete bitmap is a clustered
+    rowstore of its own, keyed by (rowgroup, tuple), two int columns, PAGE-compressed. The model gives each partition its
+    bitmap's rowset and layout (`CatalogPartition::delete_bitmap`, `delete_bitmap_layout`: its own columns from
+    sysrscols, as `columnstore::DeleteBitmap` reads them), and AddUnits plans it as any PAGE clustered unit by that
+    layout (`cd`, `paged`, its key). One whose layout cannot be had is guarded for its records alone (exact as copied
+    where the tail holds none of them); the table's reason is not touched, so the scan reads it as it always has.
+    - A recovered scan's bitmap reader passes over a page the tail last laid out for no rows -- the interior page its
+      root's split leaves --, as the rowstore page loop does (`RecoveredPages::rowless`).
+    - Measured on `columnstore_window`'s `cs_bitmap_split`: its bitmap is one page at the copy, and 3,000 tuples in
+      the tail grow it to several. Without the skip it was refused under `fuzzy := 'error'`; with it, it is equal to
+      RESTORE.
+    - The committed 2025 set, regenerated with that table: 11 tables, 203,466 rows equal to RESTORE, none
+      unrecoverable.
+    - 2019, measured locally on the set before that table: its 10 tables equal.
   - *The split* (owner, 2026-12-10): the columnstore part is the 097 session's (#767, merged: a CCI's delta stores, the
     tuple mover's segments, and one coverage rule, `KeepsFromRecovery`: a unit guarded for its records alone that the
     tail holds no record of is exact as copied). ROW / PAGE and undo by key are this spec's other PRs. ADR / RCSI stay

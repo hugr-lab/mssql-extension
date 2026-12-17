@@ -17,4 +17,5 @@ INSERT INTO dbo.cs_bulk WITH (TABLOCK) SELECT id, v, s FROM dbo.src WHERE id <= 
 GO
 INSERT INTO dbo.cs_new_delta SELECT id, v, s FROM dbo.src WHERE id BETWEEN 5001 AND 5100 OPTION (MAXDOP 1);
 DELETE FROM dbo.cs_bitmap WHERE id % 50 = 1;
+DELETE FROM dbo.cs_bitmap_split WHERE id % 4 = 0;
 GO

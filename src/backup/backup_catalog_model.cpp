@@ -1388,6 +1388,7 @@ void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
 						r.delta_store = g.delta_store;
 						p.rowgroups.push_back(r);
 					}
+					p.delete_bitmap = ip.delete_bitmap;
 				}
 			}
 			ColumnstoreRowCount(t, index);
@@ -1478,6 +1479,27 @@ void ModelBuilder::DeltaStoreLayouts(CatalogTable &t) {
 			}
 			t.reason += std::string(t.reason.empty() ? "" : "; ") + "partition " + std::to_string(p.partition_number) +
 						" rowgroup " + std::to_string(g.id) + "'s delta store: " + why;
+		}
+		// Spec 090 PR 4: its delete bitmap's layout -- its own columns, (rowgroup, tuple), none of the table's -- as
+		// columnstore::DeleteBitmap reads it; what restore mode redoes and undoes its records by. One that cannot be
+		// had stays NO_LAYOUT and does not touch the table's reason: the scan reads the bitmap as it always has, and
+		// restore mode guards the unit (AddUnits names why).
+		auto rowset = p.delete_bitmap == 0 ? rowsets.end() : rowsets.find(p.delete_bitmap);
+		if (rowset == rowsets.end()) {
+			continue;
+		}
+		try {
+			RowsetLayout layout = tables_.LayoutOf(t.object_id, *rowset->second);
+			if (layout.columns.size() == 2) {
+				layout.table = t.schema_name + "." + t.name + "'s delete bitmap";
+				layout.rowset_id = 0;  // shared, as a partition's
+				if (t.layouts.empty() || !SameLayout(t.layouts.back(), layout)) {
+					t.layouts.push_back(std::move(layout));
+				}
+				p.delete_bitmap_layout = t.layouts.size() - 1;
+			}
+		} catch (FormatError &) {
+			// NO_LAYOUT: guarded by AddUnits
 		}
 	}
 }
