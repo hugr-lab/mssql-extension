@@ -68,8 +68,12 @@ jobs:
         run: |
           # Pin to a known-good release. llm-guard ships frequent breaking
           # changes; pinning keeps the scanner reproducible across runs.
+          # torch too: llm-guard leaves it open, and torch 2.16.0 (released
+          # 2026-12-17) breaks the transformers 4.51.3 it resolves to -- the
+          # model failed to load ("module 'torch.jit' has no attribute
+          # 'script'") and every PR's scan failed before reading a word.
           pip install --upgrade pip
-          pip install 'llm-guard==0.3.16'
+          pip install 'llm-guard==0.3.16' 'torch<2.16'
 
       - name: Cache HuggingFace model
         uses: actions/cache@v6
