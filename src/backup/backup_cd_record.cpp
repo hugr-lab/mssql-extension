@@ -983,7 +983,8 @@ CD_INLINE void CdRow::RebuildFromPage(const PageCompression &page, const CdValue
 		page.has_anchor && index < page.anchor.column_count && page.anchor.values[index].code != CD_NULL
 			? &page.anchor.values[index]
 			: nullptr;
-	if (anchor && (anchor->complex || anchor->code == CD_SYMBOL)) {
+	// A bit = 1 anchor (code 11) has no bytes, so a value EMPTY under it would read as a 0: not seen, refused.
+	if (anchor && (anchor->complex || anchor->code == CD_SYMBOL || anchor->code == CD_BIT_ONE)) {
 		RefuseNumber(layout.table, c.name, " has an anchor value the reader does not know (code ", anchor->code, ")");
 	}
 	const uint8_t *anchor_data = anchor ? page.anchor.data + anchor->offset : nullptr;

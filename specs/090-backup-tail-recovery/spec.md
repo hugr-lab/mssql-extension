@@ -626,6 +626,18 @@ log backups (R§8 phase 4 stays out).
       - The writer and the encoder are taken first, on a criterion of their own before redo leans on them: every
         record of the committed `cd` / `page` fixtures is decoded and written back against its page's CI, equal by
         bytes to its structural end (E26's prototype check).
+
+        *Built (2026-12-17).* `backup_cd_writer` (DuckDB-free): `WriteCdRecord` lays a record out by E22 (the unused
+        nibble 1, the cluster array, the long region's flags 0x01 and per-cluster counts, a back pointer, a version
+        tag, the 9-byte minimum); `CdRecordRowForm` puts a stored record in ROW form against its page's CI (as
+        `CdRow::RebuildFromPage` does); `PageEncoder` encodes a ROW-form record against a CI by E26's rule. One rule
+        E26 left open, measured: a value the page rebuilt (a symbol, a prefix, an anchor's EMPTY) takes the code of its
+        size, any other keeps its own; a value encoded as it is keeps its ROW code, a prefix-coded one takes its size's.
+        The criterion runs under `MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1`: every CD record the scan and the system-table
+        reader read is put in ROW form, encoded back and compared with the server's bytes. Met on 2022's `cd` /
+        `page` fixtures (90 tables, `page_over`'s 21 through the differential) and on every compressed table of the
+        committed fixtures (`datetime2`, `json`, `vector`, `xml` PAGE; `row_window`, `clr`, `variant` ... ROW); the
+        oracle lane sets the switch on every version.
       - Its fixture has a transaction open on PAGE tables, as 4b's has.
       - #767's delete bitmap (PAGE-compressed) and a 2017 CCI (whose `syscsrowgroups` is compressed) wait on 4c.
 - Then chain mode (DQ-52).

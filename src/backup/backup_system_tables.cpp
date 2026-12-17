@@ -1,6 +1,7 @@
 #include "backup/backup_system_tables.hpp"
 
 #include "backup/backup_cd_record.hpp"
+#include "backup/backup_cd_writer.hpp"
 #include "backup/backup_iam.hpp"
 
 #include <algorithm>
@@ -170,6 +171,9 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 			continue;  // a freed slot
 		}
 		ReadCdRecord(page.bytes.data(), PAGE_SIZE, slot_array, offset, what.c_str(), cd);
+		if (CdRoundTripChecked()) {	 // test-only (spec 090 PR 4c)
+			CheckCdRoundTrip(cd, ci.present ? &ci : nullptr, what.c_str());
+		}
 		auto next = std::upper_bound(offsets.begin(), offsets.end(), offset);
 		if (next != offsets.end() && static_cast<uint32_t>(offset) + cd.end > *next) {
 			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(offset) +

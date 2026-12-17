@@ -195,6 +195,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_catalog_model.cpp
     src/backup/backup_changes_function.cpp
     src/backup/backup_cd_record.cpp
+    src/backup/backup_cd_writer.cpp
     src/backup/backup_collation.cpp
     src/backup/backup_container.cpp
     src/backup/backup_crypto.cpp

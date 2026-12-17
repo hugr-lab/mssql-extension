@@ -903,6 +903,11 @@ jobs:
       - name: Backup SQL tests with recovery by page (make test-backup-by-page)
         run: make test-backup-by-page
 
+      # Spec 090 PR 4c: every backup SQL test again with each CD record read written back by the CD writer and the
+      # PAGE encoder and compared with the server's bytes. Counted as the lanes above.
+      - name: Backup SQL tests with CD records written back (make test-backup-cd-roundtrip)
+        run: make test-backup-cd-roundtrip
+
       - name: Upload Extension Artifact
         uses: actions/upload-artifact@v7
         with:
