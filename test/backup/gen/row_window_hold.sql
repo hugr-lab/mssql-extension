@@ -1,10 +1,11 @@
 -- Spec 090 PR 4b: run while generate.sh holds row_window's backup inside its last data pass: each table's changes
--- committed (row_window.sql lists them). Each is in the tail, after the tables' pages' copies.
+-- committed (row_window.sql lists them). Each is in the tail, after the tables' pages' copies. PR 4c: page_window's
+-- too (page_window_hold.sql, WINDOW_COMPRESSION PAGE), with the PAGE cases at the end.
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 SET LOCK_TIMEOUT 60000;
 GO
-USE bak_row_window;
+USE bak_$(WINDOW);
 GO
 WITH n AS (SELECT TOP (100) 5000 + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
 SELECT CAST(i AS int) AS i INTO #n FROM n;
@@ -118,4 +119,15 @@ DELETE FROM dbo.k_mixed WHERE v % 50 = 17;
 INSERT INTO dbo.k_mixed SELECT i % 3, CONCAT(N'š', i % 7), DATEADD(MILLISECOND, i, CAST('2020-01-01' AS datetime2(3))),
 	CAST(HASHBYTES('MD5', CONCAT('m', i)) AS uniqueidentifier), i FROM #n WHERE i <= 5006;
 DROP TABLE #n;
+GO
+-- PAGE alone (spec 090 PR 4c): rows appended to r_c past its keys fill new pages, which the server compresses in the
+-- tail (COMPRESSION_INFO Compress_Page); r_h's new rows land on pages with no CI, two of them grown past their page.
+IF '$(WINDOW_COMPRESSION)' = 'PAGE'
+BEGIN
+	;WITH n AS (SELECT TOP (1500) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+	INSERT INTO dbo.r_c SELECT CAST(100000 + i AS int), CAST(i AS int), CONCAT('pg', i % 7), CAST(i AS int) FROM n;
+	;WITH n AS (SELECT TOP (400) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+	INSERT INTO dbo.r_h SELECT CAST(20000 + i AS int), REPLICATE('q', 50), CAST(i AS int) FROM n;
+	UPDATE dbo.r_h SET s = REPLICATE('Q', 3000) WHERE id IN (20390, 20395);
+END;
 GO

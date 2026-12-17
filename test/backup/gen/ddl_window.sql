@@ -22,10 +22,10 @@
 --   page_altered       PAGE-compressed (its rows not redone: a guarded unit), a column added and no row changed: its
 --                      pages exact as copied, recovered in its final schema (spec 090 PR 4, KeepsFromRecovery)
 --   page_renamed       PAGE-compressed, sp_rename'd to page_renamed2, no row changed: recovered, as page_altered
---   page_rows_altered  PAGE-compressed, a row inserted and a column added: not covered, its schema changed in the
---                      tail, so unrecoverable (review of PR 2; of #767: kept once page_altered was recovered)
---   page_rows_renamed  PAGE-compressed, a row inserted and sp_rename'd to page_rows_renamed2: not covered, found in
---                      the copy by its object id and read as copied
+--   page_rows_altered  PAGE-compressed, a row inserted and a column added: recovered in its final schema since spec
+--                      090 PR 4c redoes a PAGE unit's records (unrecoverable before: review of PR 2, of #767)
+--   page_rows_renamed  PAGE-compressed, a row inserted and sp_rename'd to page_rows_renamed2: recovered under its final
+--                      name, as page_rows_altered
 --   static             never changed
 -- The signals between generate.sh and the sessions are in database dw_control, not backed up. Synthetic rows only
 -- (T4).

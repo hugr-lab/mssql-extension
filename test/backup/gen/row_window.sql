@@ -15,28 +15,35 @@
 --   r_h        a heap: rows grown past their page (forwarded: a CD record of type 4, the row a stub of type 2), a
 --              forwarded row grown again and shortened, deletes, inserts
 --   k_*        undo_keys.sql's tables of every key form: the hold's committed changes and the open transaction's on each
+-- Spec 090 PR 4c: page_window.sql runs this script with WINDOW page_window and WINDOW_COMPRESSION PAGE (its tables
+-- PAGE-compressed, the same names): the same tail on PAGE pages -- a split's moves into a page with a CI logged in PAGE
+-- form (byte 61 0x10) after a Copy_CompressionInfo, updates as MODIFY_COLUMNS 0x20 --, and under PAGE alone: rows
+-- appended to r_c, filling pages the server compresses in the tail (COMPRESSION_INFO Compress_Page), in the hold and
+-- inside the open transaction; r_h's new rows on pages with no CI (DML leaves a heap's new pages uncompressed) grown
+-- past their page (the review of #771's first point: a MODIFY_ROW on such a page).
+-- WINDOW and WINDOW_COMPRESSION come from generate.sh (row_window, ROW) or page_window.sql's :setvar.
 -- No GENERATE_SERIES (2022's) and no UTF-8 collation: every version runs it as written. The signals between generate.sh
--- and the sessions are in database rw_control, not backed up. Synthetic rows only (T4).
+-- and the sessions are in database $(WINDOW)_control, not backed up. Synthetic rows only (T4).
 SET NOCOUNT ON;
 GO
-IF DB_ID('bak_row_window') IS NOT NULL DROP DATABASE bak_row_window;
-IF DB_ID('rw_control') IS NOT NULL DROP DATABASE rw_control;
+IF DB_ID('bak_$(WINDOW)') IS NOT NULL DROP DATABASE bak_$(WINDOW);
+IF DB_ID('$(WINDOW)_control') IS NOT NULL DROP DATABASE $(WINDOW)_control;
 GO
-CREATE DATABASE rw_control;
+CREATE DATABASE $(WINDOW)_control;
 GO
-CREATE TABLE rw_control.dbo.phase (n int NOT NULL);
-INSERT INTO rw_control.dbo.phase VALUES (0);
-CREATE TABLE rw_control.dbo.opened (n int NOT NULL);
-INSERT INTO rw_control.dbo.opened VALUES (0);
+CREATE TABLE $(WINDOW)_control.dbo.phase (n int NOT NULL);
+INSERT INTO $(WINDOW)_control.dbo.phase VALUES (0);
+CREATE TABLE $(WINDOW)_control.dbo.opened (n int NOT NULL);
+INSERT INTO $(WINDOW)_control.dbo.opened VALUES (0);
 GO
-CREATE DATABASE bak_row_window;
-ALTER DATABASE bak_row_window SET RECOVERY FULL;
-ALTER DATABASE bak_row_window SET QUERY_STORE = OFF;
+CREATE DATABASE bak_$(WINDOW);
+ALTER DATABASE bak_$(WINDOW) SET RECOVERY FULL;
+ALTER DATABASE bak_$(WINDOW) SET QUERY_STORE = OFF;
 GO
-USE bak_row_window;
+USE bak_$(WINDOW);
 GO
 -- FULL from its first full backup on.
-BACKUP DATABASE bak_row_window TO DISK = '$(DIR)/row_window_chain.bak' WITH FORMAT, INIT;
+BACKUP DATABASE bak_$(WINDOW) TO DISK = '$(DIR)/$(WINDOW)_chain.bak' WITH FORMAT, INIT;
 GO
 CREATE TABLE dbo.r_c (k int NOT NULL PRIMARY KEY, a int NOT NULL, s varchar(60) NOT NULL, n int NULL);
 CREATE TABLE dbo.r_vk (k varchar(20) NOT NULL PRIMARY KEY, a int NOT NULL, s varchar(60) NOT NULL, n int NULL);
@@ -105,14 +112,15 @@ INSERT INTO dbo.k_mixed SELECT i % 3, CONCAT(N'š', i % 7), DATEADD(MILLISECOND,
 	CAST(HASHBYTES('MD5', CONCAT('m', i)) AS uniqueidentifier), i FROM #n WHERE i <= 300;
 DROP TABLE #n;
 GO
--- Every table ROW-compressed: its records rewritten as CD records.
+-- Every table compressed ($(WINDOW_COMPRESSION)): its records rewritten as CD records; under PAGE each page given a CI
+-- (an anchor and a dictionary), the heap's too (a heap is page-compressed by a rebuild alone, E26's follow-up).
 DECLARE @t sysname;
 DECLARE tables CURSOR LOCAL FAST_FORWARD FOR SELECT name FROM sys.tables WHERE schema_id = 1 ORDER BY name;
 OPEN tables;
 FETCH NEXT FROM tables INTO @t;
 WHILE @@FETCH_STATUS = 0
 BEGIN
-	EXEC (N'ALTER TABLE dbo.' + @t + N' REBUILD WITH (DATA_COMPRESSION = ROW)');
+	EXEC (N'ALTER TABLE dbo.' + @t + N' REBUILD WITH (DATA_COMPRESSION = $(WINDOW_COMPRESSION))');
 	FETCH NEXT FROM tables INTO @t;
 END;
 CLOSE tables;

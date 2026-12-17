@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_page_window|/var/opt/mssql/data/bak_page_window.mdf|D|PRIMARY|75497472|35184372080640|1|0|0|48D42362-A90D-4798-AB6E-06E158157C60|0|0|7274496|4096|1|NULL|44000000029600001|A01968BA-CFDA-4509-9B3C-ED4296C6B3DD|0|1|NULL|NULL
+bak_page_window_log|/var/opt/mssql/data/bak_page_window_log.ldf|L|NULL|8388608|2199023255552|2|0|0|C36E0D65-8606-4166-8FD8-B3E96B835C47|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

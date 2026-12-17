@@ -136,7 +136,8 @@ log backups (R§8 phase 4 stays out).
   a page's bytes, since its records are in ROW form. On `p_c` it was about twice; a dictionary symbol standing for a
   long value expands far more. The state is accounted by the bytes it holds (`RecoveredPage::MemoryBytes`, per
   record), as every state is. The by-page path is chosen on an estimate of 24 KB a changed page (`PAGE_STATE_BYTES`,
-  backup_opened.cpp), which 4c takes up for a PAGE unit: its copied pages' ROW-form size.
+  backup_opened.cpp), which 4c takes up for a PAGE unit: built as a fixed twice that (`PAGED_PAGE_STATE_BYTES`, the
+  ratio p_c measured), not each copy's ROW-form size, which would mean reading the pages before choosing.
 
 - **D10 — DDL in the tail is recovered, in the committed schema (owner, 2026-12-03).** A table whose schema
   changed while the backup ran is recovered too: in the schema it has at `LastLSN` when the DDL transaction
@@ -534,7 +535,8 @@ log backups (R§8 phase 4 stays out).
     `page_rows_renamed2`, each given a row in the tail beside the column added or the rename, are not covered. The
     first is unrecoverable, its schema changed, and the ATTACH describes the copy's columns under its final name; the
     second is found in the copy by its object id and read as copied. Both are pinned in `compare_rows.sh` (2025: 26
-    tables, 4607 rows, equal to RESTORE).
+    tables, 4607 rows, equal to RESTORE). *Since PR 4c* both are recovered, the inserted row with them, in the final
+    schema and under the final name, and the pin is gone.
   - **The fixture, `columnstore_window`** (held as ddl_window's, 2019 on). Its tail:
     - delta-store rows inserted, deleted and updated;
     - two REORGANIZEs, 5,000 and 60,000 rows;
@@ -549,7 +551,8 @@ log backups (R§8 phase 4 stays out).
     yet the copy held them in this placement. A placement where the copy misses them is not produced.
   - **2017.** Its syscsrowgroups is compressed (a guarded catalog unit), so restore mode recovers no CCI whose
     rowgroups its tail changes until the ROW / PAGE redo. generate.sh skips the fixture there, and compare_rows.sh
-    adds it from 2019 (`RECOVERY_2019`).
+    adds it from 2019 (`RECOVERY_2019`). *Since PR 4c* pass 1 plans a PAGE-compressed catalog unit as any PAGE unit
+    (AddUnits); a 2017 CCI's fixture and its lane are the 097 session's next step, with the delete bitmap.
   - **Left:** the delete bitmap on top of the PAGE redo, and 2017 with it.
   - *The split* (owner, 2026-12-10): the columnstore part is the 097 session's (#767, merged: a CCI's delta stores, the
     tuple mover's segments, and one coverage rule, `KeepsFromRecovery`: a unit guarded for its records alone that the
@@ -638,8 +641,29 @@ log backups (R§8 phase 4 stays out).
         `page` fixtures (90 tables, `page_over`'s 21 through the differential) and on every compressed table of the
         committed fixtures (`datetime2`, `json`, `vector`, `xml` PAGE; `row_window`, `clr`, `variant` ... ROW); the
         oracle lane sets the switch on every version.
+
+      *Built (2026-12-17), the redo.*
+      - `RecoveryUnit::paged` marks a PAGE rowset's in-row unit (`cd` too; AddUnits no longer guards it).
+      - `RecoveredPage::paged` and `ci` hold the page's state as D8 says. `FromCopy(copy, cd, paged)` keeps a copy's CI
+        and puts its records in ROW form (a stub kept whole). The render encodes each record against the CI (a stub,
+        CD type 2, written whole), its CI at offset 96 and the header's 0x80 set; with no CI it clears the flag.
+      - `COMPRESSION_INFO` (op 0x14) is redone by the LSN rule: kinds 1 and 3 set the CI (read first, so one that does
+        not read fails its unit there), 0 changes nothing; another kind, or one on a unit that is not a PAGE clustered
+        one, makes the unit unrecoverable. A FORMAT_PAGE with no image lays the page out with no CI, its flag clear; one
+        with an image takes the image's.
+      - A split's moves of byte 61 0x10 are decoded against the page's current CI (`CdRecordRowForm`); on a page with
+        no CI they make the unit unrecoverable.
+      - `CheckCdRecord` holds the matrix below for ROW and PAGE units, for redo and undo alike.
+      - The fixture is `page_window`: row_window's three scripts on PAGE tables (`:setvar WINDOW page_window`,
+        `WINDOW_COMPRESSION PAGE`, `:r`), with rows appended to `r_c` in the hold and in the open transaction, so that
+        pages are compressed in the tail, and rows of `r_h` on pages with no CI, grown past their page. On 2022 its tail
+        held 4 Compress_Page, 3 Copy_CompressionInfo, 2 Reset_PageModCnt, 3 INSERT_ROWS of 0x10, 231 MODIFY_COLUMNS of
+        0x20 and 126 heap MODIFY_ROW of 0x20 (51 on pages with no CI). Every one of its 27 tables was recovered equal to
+        `page_window_after` (the RESTORE's rows), as `row_window`'s are after its scripts took the variables.
+      - ddl_window's `page_rows_altered` / `page_rows_renamed2` are recovered (above).
       - Its fixture has a transaction open on PAGE tables, as 4b's has.
-      - #767's delete bitmap (PAGE-compressed) and a 2017 CCI (whose `syscsrowgroups` is compressed) wait on 4c.
+      - #767's delete bitmap (PAGE-compressed) and a 2017 CCI (whose `syscsrowgroups` is compressed) waited on 4c: the
+        097 session's next step (AddUnits' delete-bitmap branch is left guarded for it).
 - Then chain mode (DQ-52).
 
 ## Rules
@@ -681,7 +705,7 @@ CI, and a 0x20 record of a ROW rowset: none has been seen.
 | DELETE_ROWS, EXPUNGE_ROWS (and compensations) | either | 0x00 | either | by slot; a ghost is CD type 3 |
 | DELETE_SPLIT | either | — (a shorter fixed part) | either | by slot |
 | MODIFY_ROW (and its compensation) | ROW | 0x00 | no | ranges on the stored record (a stub's turning too, CD type 2) |
-| MODIFY_ROW | PAGE (a heap's) | 0x20 | yes | ranges on the record's ROW form (seen on a rebuilt heap's pages only) |
+| MODIFY_ROW | PAGE (a heap's) | 0x20 | either | ranges on the record's ROW form (seen on a rebuilt heap's pages, and on pages laid out in the tail with no CI: 51 of `page_window`'s 126 on 2022, the review of #771's first point) |
 | MODIFY_COLUMNS (and its compensation) | PAGE | 0x20 | either | ranges on the record's ROW form |
 | COMPRESSION_INFO | PAGE, clustered | — (no byte 61: a 52-byte fixed part) | — | sets the page's CI (above) |
 

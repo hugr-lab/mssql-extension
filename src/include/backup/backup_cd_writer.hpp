@@ -89,6 +89,27 @@ private:
 	std::vector<std::vector<uint8_t>> encoded_;	 // each value's PAGE bytes, kept until the record is laid out
 };
 
+//! A compression-information record held apart from its page (a page's state under recovery, a COMPRESSION_INFO's
+//! payload; spec 090 PR 4c): laid at offset 96 of a page of its own and read by ReadPageCompression, so the decoder and
+//! the encoder take it as they take a page's. Not copyable: its PageCompression points into its page.
+class LoneCompressionInfo {
+public:
+	LoneCompressionInfo() = default;
+	LoneCompressionInfo(const LoneCompressionInfo &) = delete;
+	LoneCompressionInfo &operator=(const LoneCompressionInfo &) = delete;
+
+	//! `size` bytes at `data`, a CI whole: a FormatError naming `what` when it does not read, or its own size is not
+	//! `size`.
+	void Read(const uint8_t *data, size_t size, const char *what);
+	const PageCompression &Info() const {
+		return info_;
+	}
+
+private:
+	std::vector<uint8_t> page_;
+	PageCompression info_;
+};
+
 //! `stored` -- a record of a PAGE page whose CI is `ci` (`ci.present`), or of a page with none -- in ROW form,
 //! appended to `out`; returns its structural length. Each value as the anchor and the dictionary make it (spec 086
 //! PR 2's RebuildFromPage); a value the page rebuilt takes the code of its size, any other keeps its own. `scratch`

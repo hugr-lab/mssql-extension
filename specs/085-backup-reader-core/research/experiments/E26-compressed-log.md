@@ -103,7 +103,7 @@ record's own (a `COMPRESSION_INFO`'s is 52); the byte was read only on the five 
 | byte 61 | records | 2022 | 2025 |
 |---|---|---|---|
 | `0x10` | a split's moves into a page of a PAGE rowset that has a CI: images in PAGE form | 3 | 3 |
-| `0x20` | every `MODIFY_COLUMNS` of a PAGE rowset, the heap's included: ranges in ROW form (the follow-up below found it on a PAGE heap's `MODIFY_ROW` too, on a page with a CI) | 10 | 6 |
+| `0x20` | every `MODIFY_COLUMNS` of a PAGE rowset, the heap's included: ranges in ROW form (the follow-up below found it on a PAGE heap's `MODIFY_ROW` too, on a page with a CI; spec 090 PR 4c's `page_window`, on pages with none as well) | 10 | 6 |
 | `0x00` | every other insert, delete and `MODIFY_ROW` of the tables' rows, and a ROW rowset's split moves | 1,579 | 1,555 |
 
 (Counted over the data and ghost contexts, PFS and index interior records aside.) By table, operation and whether a

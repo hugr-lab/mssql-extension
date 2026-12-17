@@ -2,6 +2,7 @@
 
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_cd_record.hpp"
+#include "backup/backup_cd_writer.hpp"
 #include "backup/backup_page_index.hpp"
 #include "backup/backup_record.hpp"
 #include "backup/backup_system_tables.hpp"
@@ -42,7 +43,7 @@ bool IsDataContext(uint8_t c) {
 bool IsRedone(uint8_t op) {
 	return op == log_op::FORMAT_PAGE || op == log_op::INSERT_ROWS || op == log_op::DELETE_ROWS ||
 		   op == log_op::MODIFY_ROW || op == log_op::MODIFY_COLUMNS || op == log_op::DELETE_SPLIT ||
-		   op == log_op::EXPUNGE_ROWS;
+		   op == log_op::EXPUNGE_ROWS || op == log_op::COMPRESSION_INFO;
 }
 
 bool IsUndone(uint8_t op) {
@@ -278,6 +279,7 @@ public:
 				NoteLaidOutIam(r);
 			}
 			Track(r);
+			NoteTailCi(r);
 			// A split's moves matter to undo only after an open transaction's first change of the unit (its record says
 			// where the row was then): noted from there on (review: a split-heavy tail kept every move).
 			if (r.op == log_op::INSERT_ROWS && r.has_page && r.has_allocation_unit &&
@@ -474,9 +476,16 @@ public:
 		}
 		std::sort(rendering.begin(), rendering.end());
 		for (uint64_t key : rendering) {
-			const auto &p = state_.pages.at(key);
-			if (!p.Render(rendered)) {
-				Fail(p.allocation_unit, "page " + p.id.ToString() + "'s records do not fit it after recovery");
+			auto &p = state_.pages.at(key);
+			std::string why;
+			if (!p.Render(rendered, &why)) {
+				Fail(p.allocation_unit,
+					 "page " + p.id.ToString() + "'s records " +
+						 (why.empty() ? "do not fit it" : "do not encode against its CI (" + why + ")") +
+						 " after recovery");
+			} else if (p.paged && !p.ci.empty()) {
+				p.rendered = rendered;	// encoded once: the heap path's render hands these (D8)
+				pages_bytes_ += rendered.capacity();
 			}
 		}
 		for (auto it = state_.pages.begin(); it != state_.pages.end();) {
@@ -759,7 +768,7 @@ private:
 
 	// The page's state under recovery, made from its copy when the copy is older than `lsn`; null when the copy is as
 	// new (nothing to redo) or the backup carries none. `cd`: its unit's records are CD records (RecoveryUnit::cd).
-	RecoveredPage *Base(uint16_t file, uint32_t page, bool *carried, bool cd) {
+	RecoveredPage *Base(uint16_t file, uint32_t page, bool *carried, bool cd, bool paged) {
 		const uint64_t key = RecoveredState::PageKey(file, page);
 		if (RecoveredPage *held = Resident(key)) {
 			*carried = true;
@@ -771,7 +780,7 @@ private:
 			return nullptr;
 		}
 		*carried = true;
-		RecoveredPage base = RecoveredPage::FromCopy(copy, cd);	 // a copy that does not read leaves no page behind
+		RecoveredPage base = RecoveredPage::FromCopy(copy, cd, paged);	// one that does not read leaves no page behind
 		auto &p = state_.pages[key];
 		p = std::move(base);
 		pages_bytes_ += p.MemoryBytes();
@@ -982,7 +991,7 @@ private:
 					return;	 // no state made for a record that is not this page's
 				}
 				try {
-					bp.page = RecoveredPage::FromCopy(copy, units_.at(unit).cd);
+					bp.page = RecoveredPage::FromCopy(copy, units_.at(unit).cd, units_.at(unit).paged);
 				} catch (FormatError &err) {
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + err.what());
 					return;
@@ -1033,10 +1042,14 @@ private:
 		if (state_.unrecoverable.count(unit)) {
 			return;
 		}
-		if (!page.Render(rendered_)) {
+		std::string why;
+		if (!page.Render(rendered_, &why)) {
 			// Named at the end, with the heap's (review: a cause here, before undo and the checks after the records,
 			// came ahead of theirs and stopped the unit's redo early).
 			render_failures_.emplace_back(key, std::make_pair(unit, page.id));
+			if (!why.empty()) {
+				render_failure_why_[key] = why;
+			}
 			return;
 		}
 		spill_->Emit(key, rendered_);
@@ -1063,7 +1076,12 @@ private:
 				  [](const std::pair<uint64_t, std::pair<uint64_t, PagePointer>> &x,
 					 const std::pair<uint64_t, std::pair<uint64_t, PagePointer>> &y) { return x.first < y.first; });
 		for (const auto &f : render_failures_) {
-			Fail(f.second.first, "page " + f.second.second.ToString() + "'s records do not fit it after recovery");
+			auto why = render_failure_why_.find(f.first);
+			Fail(f.second.first,
+				 "page " + f.second.second.ToString() + "'s records " +
+					 (why == render_failure_why_.end() ? std::string("do not fit it")
+													   : "do not encode against its CI (" + why->second + ")") +
+					 " after recovery");
 		}
 		for (const auto &e : emitted_) {
 			if (state_.unrecoverable.count(e.first)) {
@@ -1152,7 +1170,7 @@ private:
 				}
 				RecoveredPage base;
 				try {
-					base = RecoveredPage::FromCopy(copy, units_.at(unit).cd);
+					base = RecoveredPage::FromCopy(copy, units_.at(unit).cd, units_.at(unit).paged);
 				} catch (FormatError &e) {
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + e.what());
 					return;
@@ -1205,6 +1223,8 @@ private:
 			return "DELETE_SPLIT";
 		case log_op::EXPUNGE_ROWS:
 			return "EXPUNGE_ROWS";
+		case log_op::COMPRESSION_INFO:
+			return "COMPRESSION_INFO";
 		default:
 			return "operation " + std::to_string(op);
 		}
@@ -1270,29 +1290,115 @@ private:
 		return true;
 	}
 
-	// Spec 090 PR 4b (E26, the same on 2022 and 2025): the row records of a ROW-compressed unit redone and undone, as
-	// the matrix of § Rules' *Compressed rowsets* has them -- an INSERT_ROWS, DELETE_ROWS, MODIFY_ROW or EXPUNGE_ROWS
-	// whose fixed part's byte 61 is 0x00 (its images and ranges on the stored record, which is the ROW form), a
-	// DELETE_SPLIT (a shorter fixed part, by slot). A MODIFY_COLUMNS, which a ROW rowset was not seen to log, or
-	// another byte 61 (0x10, a split's moves into a PAGE page; 0x20, a PAGE rowset's ROW-form ranges) is refused.
+	// Spec 090 PR 4b / 4c (E26 and its follow-up, the same on 2022 and 2025): the row records of a compressed unit
+	// redone and undone, as the matrix of § Rules' *Compressed rowsets* has them, by the operation, the unit's level
+	// and the fixed part's byte 61. ROW: an INSERT_ROWS, DELETE_ROWS, MODIFY_ROW or EXPUNGE_ROWS of byte 61 0x00 (its
+	// images and ranges on the stored record, which is the ROW form). PAGE: an INSERT_ROWS of 0x00 (a ROW-form image)
+	// or 0x10 (a split's moves in PAGE form, decoded against the page's CI: checked where the page is, Apply), a
+	// DELETE_ROWS or EXPUNGE_ROWS of 0x00, a MODIFY_COLUMNS of 0x20 and a heap's MODIFY_ROW of 0x20 (ranges on the ROW
+	// form). Either: a DELETE_SPLIT (a shorter fixed part, by slot). Every other combination makes the unit
+	// unrecoverable (D7): none has been seen.
 	static void CheckCdRecord(const LogRecord &r, const RecoveryUnit &u) {
 		if (!u.cd) {
 			return;
 		}
-		if (r.op == log_op::MODIFY_COLUMNS) {
-			throw FormatError("a MODIFY_COLUMNS on a ROW-compressed rowset, which E26 did not see");
-		}
-		if (r.op == log_op::INSERT_ROWS || r.op == log_op::DELETE_ROWS || r.op == log_op::MODIFY_ROW ||
-			r.op == log_op::EXPUNGE_ROWS) {
+		const char *level = u.paged ? "PAGE" : "ROW";
+		auto byte61 = [&]() {
 			if (r.fixed_length < 62) {
-				throw FormatError("a row record of a ROW-compressed rowset with a fixed part of " +
-								  std::to_string(r.fixed_length) + " bytes, short of its byte 61");
+				throw FormatError(std::string("a row record of a ") + level +
+								  "-compressed rowset with a fixed part of " + std::to_string(r.fixed_length) +
+								  " bytes, short of its byte 61");
 			}
-			if (r.bytes[61] != 0) {
-				throw FormatError("a row record of a ROW-compressed rowset whose byte 61 is " +
-								  std::to_string(r.bytes[61]) + " (E26 saw 0 alone)");
+			return r.bytes[61];
+		};
+		auto refuse = [&](uint8_t b) {
+			throw FormatError(std::string("a ") + OpName(r.op) + " of a " + level + "-compressed " +
+							  (u.kind == RecoveryUnit::Kind::Heap ? "heap" : "clustered rowset") +
+							  " whose byte 61 is " + std::to_string(b) + " (E26 did not see it)");
+		};
+		switch (r.op) {
+		case log_op::INSERT_ROWS: {
+			const uint8_t b = byte61();
+			if (b != 0 && !(u.paged && b == 0x10 && u.kind == RecoveryUnit::Kind::Clustered)) {
+				refuse(b);
 			}
+			break;
 		}
+		case log_op::DELETE_ROWS:
+		case log_op::EXPUNGE_ROWS: {
+			const uint8_t b = byte61();
+			if (b != 0) {
+				refuse(b);
+			}
+			break;
+		}
+		case log_op::MODIFY_ROW: {
+			const uint8_t b = byte61();
+			if (u.paged ? !(b == 0x20 && u.kind == RecoveryUnit::Kind::Heap) : b != 0) {
+				refuse(b);
+			}
+			break;
+		}
+		case log_op::MODIFY_COLUMNS: {
+			if (!u.paged) {
+				throw FormatError("a MODIFY_COLUMNS on a ROW-compressed rowset, which E26 did not see");
+			}
+			const uint8_t b = byte61();
+			if (b != 0x20) {
+				refuse(b);
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	// Spec 090 PR 4c (§ Rules, COMPRESSION_INFO; E26): Compress_Page (kind 1) and Copy_CompressionInfo (3) give the
+	// page the CI they carry after the fixed part (u16 1, u16 length, the CI), which becomes its CI and sets its
+	// header's 0x80; Reset_PageModCnt (0) changes nothing a reader reads. Another kind or payload, or one on a page of
+	// a unit that is not a PAGE-compressed clustered rowset's (not seen: a heap's CI comes from a rebuild or a bulk
+	// load), is refused.
+	static void SetCompressionInfo(RecoveredPage &p, const LogRecord &r, const RecoveryUnit &u) {
+		if (!u.paged || u.kind != RecoveryUnit::Kind::Clustered) {
+			throw FormatError("a COMPRESSION_INFO on a page of a rowset that is not a PAGE-compressed clustered one");
+		}
+		if (r.fixed_length < 52 || r.length < 52) {
+			throw FormatError("a COMPRESSION_INFO with a fixed part of " + std::to_string(r.fixed_length) + " bytes");
+		}
+		const uint32_t kind = U32(r.bytes + 48);
+		if (kind == 0) {
+			return;	 // Reset_PageModCnt: the CI's modification count, which no reader decodes by
+		}
+		if (kind != 1 && kind != 3) {
+			throw FormatError("a COMPRESSION_INFO of kind " + std::to_string(kind) + " (E26 saw 0, 1 and 3)");
+		}
+		const size_t at = r.fixed_length;
+		if (r.length < at + 4 || U16(r.bytes + at) != 1) {
+			throw FormatError("a COMPRESSION_INFO whose payload does not start with its CI's length");
+		}
+		const size_t size = U16(r.bytes + at + 2);
+		if (r.length < at + 4 + size) {
+			throw FormatError("a COMPRESSION_INFO whose CI of " + std::to_string(size) + " bytes runs past it");
+		}
+		LoneCompressionInfo check;	// read now, so a CI that does not read fails the unit here, not at the render
+		check.Read(r.bytes + at + 4, size, "a COMPRESSION_INFO's CI");
+		p.ci.assign(reinterpret_cast<const char *>(r.bytes + at + 4), size);
+		p.header[2] |= 0x80;
+	}
+
+	// A record in PAGE form (a split's move, byte 61 0x10) in the ROW form a PAGE page's state holds, against `ci`.
+	static std::string RowForm(const LogElement &element, const PageCompression &ci) {
+		CdRecord stored;
+		ReadCdBytes(element.data, element.length, "a split's moved record", stored);
+		const uint8_t type = (stored.header >> 2) & 7;
+		if (type == CD_TYPE_STUB || type == CD_TYPE_GHOST_VERSION) {
+			return Bytes(element);	// no values: kept whole, as the render keeps it
+		}
+		std::vector<uint8_t> out;
+		std::vector<std::vector<uint8_t>> scratch;
+		CdRecordRowForm(stored, &ci, out, scratch, "a split's moved record");
+		return std::string(reinterpret_cast<const char *>(out.data()), out.size());
 	}
 
 	// Redo of one row record over its page (RedoRowRecord): no state of the recovery read or written.
@@ -1324,7 +1430,7 @@ private:
 					std::memcpy(image.bytes.data() + PAGE_SIZE - els[1].length, els[1].data, els[1].length);
 				}
 				image.header = ReadPageHeader(image.bytes.data());
-				p = RecoveredPage::FromCopy(image, u.cd);
+				p = RecoveredPage::FromCopy(image, u.cd, u.paged);
 				p.id = id;
 				p.formatted = true;
 			} else {
@@ -1333,18 +1439,30 @@ private:
 				// Measured on 2019 - 2025 over every fixture: one with no image carries no element.
 				need(els.empty(), "a FORMAT_PAGE image of a form not known");
 				const uint8_t type = r.context == CONTEXT_TEXT_MIX ? 3 : r.context == CONTEXT_TEXT_TREE ? 4 : 1;
-				p = RecoveredPage::Formatted(id, r.allocation_unit, type, r.lsn);
+				p = RecoveredPage::Formatted(id, r.allocation_unit, type, r.lsn);  // no CI: its 0x80 flag clear
 				p.cd = u.cd;
+				p.paged = u.paged;
 			}
 			break;
 		}
+		case log_op::COMPRESSION_INFO:
+			SetCompressionInfo(p, r, u);
+			break;
 		case log_op::INSERT_ROWS: {
 			// [row..., '', lock]: a split moves many rows in one record.
 			const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
+			// Spec 090 PR 4c: a split's moves into a page with a CI arrive in PAGE form (byte 61 0x10, E26), decoded
+			// against the page's current CI into the ROW form the page's state holds.
+			const bool page_form = u.paged && r.fixed_length >= 62 && r.bytes[61] == 0x10;
+			LoneCompressionInfo moved_ci;
+			if (page_form) {
+				need(!p.ci.empty(), "a split's moves in PAGE form (byte 61 0x10) into a page with no CI");
+				moved_ci.Read(reinterpret_cast<const uint8_t *>(p.ci.data()), p.ci.size(), "the page's CI");
+			}
 			for (size_t i = 0; i < rows; i++) {
 				const size_t k = s + i;
 				need(els[i].length <= MAX_RECORD_BYTES, "a record longer than a page");
-				std::string row = Bytes(els[i]);
+				std::string row = page_form ? RowForm(els[i], moved_ci.Info()) : Bytes(els[i]);
 				if (r.context == CONTEXT_CLUSTERED) {
 					const std::string row_key = u.key.empty() ? std::string() : KeyOf(u, row);
 					// A CD record whose key does not decode is refused, not taken for a unit with no key (spec 090
@@ -1467,12 +1585,17 @@ private:
 		const LogRecord r = h.View();
 		try {
 			CheckCdRecord(r, u);  // undone only in the forms redo takes (a record the copy holds was not redone)
+			if (u.paged && r.op == log_op::INSERT_ROWS && r.fixed_length >= 62 && r.bytes[61] == 0x10) {
+				// A split's moves belong to its own system transaction; one under way at LastLSN fails its unit first.
+				throw FormatError(
+					"a split's moves in PAGE form (byte 61 0x10) to undo, which no tail was seen to need");
+			}
 			const auto els = RowLogElements(r, "a row record of the log tail");
 			if (h.context == CONTEXT_CLUSTERED || h.context == CONTEXT_MARK_AS_GHOST) {
 				UndoClustered(h, u, els);
 			} else {
 				bool carried = false;
-				RecoveredPage *p = Base(h.file, h.page, &carried, u.cd);
+				RecoveredPage *p = Base(h.file, h.page, &carried, u.cd, u.paged);
 				if (!p) {
 					return;	 // a heap / LOB record on a page the backup does not carry: nothing of it to undo
 				}
@@ -1734,6 +1857,34 @@ private:
 	}
 
 	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
+	// Spec 090 PR 4c: a PAGE unit's page's CI as the tail gives it (Compress_Page, Copy_CompressionInfo), dropped when
+	// the page is laid out again; what NoteMoves decodes a split's PAGE-form moves against.
+	void NoteTailCi(const LogRecord &r) {
+		if (!r.has_page || !r.has_allocation_unit) {
+			return;
+		}
+		auto u = units_.find(r.allocation_unit);
+		if (u == units_.end() || !u->second.paged) {
+			return;
+		}
+		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
+		if (r.op == log_op::FORMAT_PAGE) {
+			tail_ci_.erase(key);
+			return;
+		}
+		if (r.op != log_op::COMPRESSION_INFO || r.fixed_length < 52 || r.length < r.fixed_length + 4) {
+			return;
+		}
+		const uint32_t kind = U32(r.bytes + 48);
+		const size_t size = U16(r.bytes + r.fixed_length + 2);
+		if ((kind != 1 && kind != 3) || r.length < r.fixed_length + 4 + size) {
+			return;	 // redo names it (SetCompressionInfo)
+		}
+		std::string &ci = tail_ci_[key];
+		moved_bytes_ += ci.empty() ? 64 + size : 0;
+		ci.assign(reinterpret_cast<const char *>(r.bytes + r.fixed_length + 4), size);
+	}
+
 	void NoteMoves(const LogRecord &r) {
 		auto u = units_.find(r.allocation_unit);
 		if (u == units_.end() || u->second.kind != RecoveryUnit::Kind::Clustered || u->second.key.empty()) {
@@ -1746,10 +1897,40 @@ private:
 			return;	 // redo names it (Fail)
 		}
 		const uint64_t to = RecoveredState::PageKey(r.file, r.page);
+		// Spec 090 PR 4c: a PAGE unit's moves in PAGE form (byte 61 0x10) read in their ROW form against the CI the
+		// tail gave the page before them (a Copy_CompressionInfo, E26), or the copy's: a key column's prefix or symbol
+		// is not its value. With neither the key is not noted, as for a record whose key does not read.
+		LoneCompressionInfo moved_ci;
+		bool page_form = u->second.paged && r.fixed_length >= 62 && r.bytes[61] == 0x10;
+		if (page_form) {
+			try {
+				auto ci = tail_ci_.find(to);
+				Page copy;
+				if (ci != tail_ci_.end()) {
+					moved_ci.Read(reinterpret_cast<const uint8_t *>(ci->second.data()), ci->second.size(),
+								  "a page's CI");
+				} else if (CopyOf(r.file, r.page, copy) == PageState::Present && (copy.header.type_flags & 0x80)) {
+					PageCompression copied;
+					ReadPageCompression(copy.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * copy.header.slot_count,
+										"a page's CI", copied);
+					moved_ci.Read(copy.bytes.data() + PAGE_HEADER_SIZE, copied.end - PAGE_HEADER_SIZE, "a page's CI");
+				} else {
+					return;
+				}
+			} catch (FormatError &) {
+				return;	 // redo names it
+			}
+		}
 		const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);
 		auto &keys = moved_[r.allocation_unit];
 		for (size_t i = 0; i < rows; i++) {
-			const std::string key = KeyOf(u->second, Bytes(els[i]));
+			std::string row;
+			try {
+				row = page_form ? RowForm(els[i], moved_ci.Info()) : Bytes(els[i]);
+			} catch (FormatError &) {
+				continue;  // redo names it
+			}
+			const std::string key = KeyOf(u->second, row);
 			if (key.empty()) {
 				continue;
 			}
@@ -1810,7 +1991,7 @@ private:
 		bool carried = false;
 		auto u = units_.find(unit);
 		return Base(static_cast<uint16_t>(key >> 32), static_cast<uint32_t>(key), &carried,
-					u != units_.end() && u->second.cd);
+					u != units_.end() && u->second.cd, u != units_.end() && u->second.paged);
 	}
 
 	// The key of a row undo looks for: refused when the record is shorter than the key (a damaged tail), so no key is
@@ -1966,6 +2147,11 @@ private:
 	std::unordered_map<uint64_t, std::vector<uint64_t>> emitted_;
 	//! Pages that did not fit when handed (key, unit, page): named at the end.
 	std::vector<std::pair<uint64_t, std::pair<uint64_t, PagePointer>>> render_failures_;
+	std::unordered_map<uint64_t, std::string> render_failure_why_;	// a page's record that did not encode, by page
+	// Spec 090 PR 4c: a PAGE unit's pages' latest CI from the tail (a COMPRESSION_INFO's, as the records are read), so
+	// a split's moves in PAGE form (0x10) are decoded against the CI they were encoded against before their key is
+	// noted (NoteMoves). A FORMAT_PAGE clears a page's. Counted in moved_bytes_.
+	std::unordered_map<uint64_t, std::string> tail_ci_;
 	//! Every page redo by page was done with -- handed, or dropped (another unit's, its unit given up, not fitting):
 	//! its state existed, as the heap's would at the end (the unbased judgment), and undo must not reach it.
 	std::unordered_set<uint64_t> handled_keys_;
@@ -2516,15 +2702,12 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 			guarded[auid] = name + ": a clustered columnstore (recovery of its rowgroups is not built)";
 			continue;
 		}
-		if (u.compression == 2) {
-			guarded[auid] = name + ": PAGE compression (redo of its records is not built)";
-			plan.guarded_by_records.insert(auid);
-			continue;
-		}
 		RecoveryUnit r;
 		// Spec 090 PR 4b: a ROW-compressed rowset's in-row records are CD records, redone in their stored form (E26);
-		// its LOB and row-overflow units are not compressed.
-		r.cd = u.compression == 1 && u.unit.type == 1;
+		// its LOB and row-overflow units are not compressed. PR 4c: a PAGE-compressed one's too, held in ROW form and
+		// rendered against its pages' CIs.
+		r.cd = (u.compression == 1 || u.compression == 2) && u.unit.type == 1;
+		r.paged = u.compression == 2 && u.unit.type == 1;
 		r.table = name;
 		r.object_id = t.object_id;
 		r.rowset_id = u.unit.owner_id;
@@ -2544,7 +2727,8 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 					throw FormatError("no partition of rowset " + std::to_string(u.unit.owner_id));
 				}
 				const RowsetLayout &layout = delta ? t.layouts[delta->layout] : t.Layout(*partition);
-				if (r.cd != (layout.compression == 1)) {
+				if (r.cd != (layout.compression == 1 || layout.compression == 2) ||
+					r.paged != (layout.compression == 2)) {
 					throw FormatError("its rowset's compression is " + std::to_string(u.compression) +
 									  ", its layout's " + std::to_string(layout.compression));
 				}
@@ -2725,9 +2909,10 @@ uint16_t StoredRecordLength(const uint8_t *page, uint16_t slot_count, uint16_t o
 	}
 }
 
-RecoveredPage RecoveredPage::FromCopy(const Page &copy, bool cd) {
+RecoveredPage RecoveredPage::FromCopy(const Page &copy, bool cd, bool paged) {
 	RecoveredPage p;
-	p.cd = cd;
+	p.cd = cd || paged;
+	p.paged = paged;
 	const uint8_t *bytes = copy.bytes.data();
 	std::memcpy(p.header.data(), bytes, RECOVERED_HEADER_BYTES);
 	p.id = copy.header.page_id;
@@ -2739,13 +2924,30 @@ RecoveredPage RecoveredPage::FromCopy(const Page &copy, bool cd) {
 		throw FormatError("page " + p.id.ToString() + " has " + std::to_string(count) + " slots, past a page");
 	}
 	p.slots.resize(count);
+	// Spec 090 PR 4c (D8): a PAGE page with a CI (header flag 0x80) keeps it, and its records in ROW form against it.
+	LoneCompressionInfo ci;
+	PageCompression page_ci;
+	if (paged && (copy.header.type_flags & 0x80)) {
+		const size_t slot_array = PAGE_SIZE - 2 * static_cast<size_t>(count);
+		ReadPageCompression(bytes, PAGE_SIZE, slot_array, "a page under recovery", page_ci);
+		p.ci.assign(reinterpret_cast<const char *>(bytes) + PAGE_HEADER_SIZE, page_ci.end - PAGE_HEADER_SIZE);
+	}
+	std::vector<uint8_t> row_form;
+	std::vector<std::vector<uint8_t>> scratch;
 	for (uint16_t i = 0; i < count; i++) {
 		const uint16_t offset = U16(bytes + PAGE_SIZE - 2 - 2 * static_cast<size_t>(i));
-		const uint16_t length = StoredRecordLength(bytes, count, offset, cd);
-		if (length) {
+		const uint16_t length = StoredRecordLength(bytes, count, offset, p.cd);
+		if (length && page_ci.present && ((bytes[offset] >> 2) & 7) != CD_TYPE_STUB) {
+			CdRecord stored;
+			ReadCdRecord(bytes, PAGE_SIZE, PAGE_SIZE - 2 * static_cast<size_t>(count), offset, "a page under recovery",
+						 stored);
+			row_form.clear();
+			CdRecordRowForm(stored, &page_ci, row_form, scratch, "a page under recovery");
+			p.slots[i].assign(reinterpret_cast<const char *>(row_form.data()), row_form.size());
+		} else if (length) {
 			p.slots[i].assign(reinterpret_cast<const char *>(bytes) + offset, length);
 		} else if (offset >= PAGE_HEADER_SIZE && offset < PAGE_SIZE - 2 * static_cast<size_t>(count) &&
-				   IsVersionGhost(bytes[offset], cd)) {
+				   IsVersionGhost(bytes[offset], p.cd)) {
 			// A version ghost (a row deleted under row versioning: no fixed part, E20): no row, an empty slot.
 		} else if (offset != 0) {
 			// A slot that points at a record that does not read: taken as empty, a row would go missing (review of
@@ -2773,25 +2975,77 @@ RecoveredPage RecoveredPage::Formatted(const PagePointer &id, uint64_t unit, uin
 	return p;
 }
 
-bool RecoveredPage::Render(std::vector<uint8_t> &out) const {
+bool RecoveredPage::Render(std::vector<uint8_t> &out, std::string *why) const {
 	// A page that does not fit with its ghosts is rendered without them: each a freed slot (offset 0), which every
 	// reader passes over. A ghost is no row, and nothing reads a slot number after recovery (a clustered row's
 	// _mssql_rid is its key). Undo leaves an undone insert as a ghost (review of #773), so a row an older undo grew
 	// back may need the room the server's own ghost cleanup would have given.
-	return RenderSlots(out, false) || RenderSlots(out, true);
+	if (!paged || ci.empty()) {
+		return RenderSlots(out, false, slots) || RenderSlots(out, true, slots);
+	}
+	if (!rendered.empty()) {
+		out = rendered;
+		return true;
+	}
+	// Spec 090 PR 4c (D8): a page with a CI is rendered in PAGE form against it, as the server's held the same records
+	// encoded the same way (E26); a forwarding stub is no record of values and is written whole.
+	std::vector<std::string> encoded(slots.size());
+	try {
+		LoneCompressionInfo lone;
+		lone.Read(reinterpret_cast<const uint8_t *>(ci.data()), ci.size(), "a page under recovery's CI");
+		PageEncoder encoder(lone.Info());
+		std::vector<uint8_t> bytes;
+		CdRecord row_form;
+		std::string padded;
+		for (size_t i = 0; i < slots.size(); i++) {
+			const std::string &rec = slots[i];
+			const uint8_t type = rec.empty() ? 0 : (static_cast<uint8_t>(rec[0]) >> 2) & 7;
+			if (rec.empty() || type == CD_TYPE_STUB || type == CD_TYPE_GHOST_VERSION) {
+				encoded[i] = rec;  // no values: written whole
+				continue;
+			}
+			// A logged image shorter than the 9 bytes a row record takes is read as padded to them.
+			const std::string *source = &rec;
+			if (rec.size() < 9) {
+				padded = rec;
+				padded.resize(9, '\0');
+				source = &padded;
+			}
+			ReadCdBytes(reinterpret_cast<const uint8_t *>(source->data()), source->size(), "a record under recovery",
+						row_form);
+			bytes.clear();
+			const size_t length = encoder.Encode(row_form, bytes, "a record under recovery");
+			encoded[i].assign(reinterpret_cast<const char *>(bytes.data()), length < 9 ? 9 : length);
+		}
+	} catch (FormatError &e) {
+		if (why) {
+			*why = e.what();  // a record that does not encode: the page is not rendered, its unit unrecoverable by it
+		}
+		return false;
+	}
+	return RenderSlots(out, false, encoded) || RenderSlots(out, true, encoded);
 }
 
-bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) const {
-	const size_t n = slots.size();
-	if (PAGE_HEADER_SIZE + 2 * n > PAGE_SIZE) {
+bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts,
+								const std::vector<std::string> &records) const {
+	const size_t n = records.size();
+	const bool with_ci = paged && !ci.empty();
+	if (PAGE_HEADER_SIZE + (with_ci ? ci.size() : 0) + 2 * n > PAGE_SIZE) {
 		return false;  // more slots than a page's slot array holds, empty ones too (fuzz_backup_recovery)
 	}
 	out.assign(PAGE_SIZE, 0);
 	std::memcpy(out.data(), header.data(), RECOVERED_HEADER_BYTES);
 	size_t at = PAGE_HEADER_SIZE;
+	if (with_ci) {
+		out[2] |= 0x80;
+		std::memcpy(out.data() + at, ci.data(), ci.size());
+		at += ci.size();
+	} else if (paged) {
+		out[2] &= static_cast<uint8_t>(~0x80);	// no CI: none claimed (a FORMAT_PAGE cleared it)
+	}
 	uint16_t ghosts = 0;
 	for (size_t i = 0; i < n; i++) {
-		const std::string &rec = slots[i];
+		const std::string &rec = records[i];
 		uint16_t offset = 0;
 		if (!rec.empty() && !(without_ghosts && IsGhost(rec, cd))) {
 			if (at + rec.size() + 2 * n > PAGE_SIZE) {
@@ -2818,7 +3072,8 @@ bool RecoveredPage::RenderSlots(std::vector<uint8_t> &out, bool without_ghosts) 
 }
 
 uint64_t RecoveredPage::MemoryBytes() const {
-	uint64_t bytes = sizeof(RecoveredPage) + slots.capacity() * sizeof(std::string);
+	uint64_t bytes = sizeof(RecoveredPage) + slots.capacity() * sizeof(std::string) +
+					 (ci.capacity() > 15 ? ci.capacity() : 0) + rendered.capacity();
 	for (const auto &s : slots) {
 		bytes += s.capacity() > 15 ? s.capacity() : 0;
 	}

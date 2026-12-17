@@ -143,6 +143,20 @@ bool IsRecordOfValues(const CdRecord &r) {
 
 }  // namespace
 
+void LoneCompressionInfo::Read(const uint8_t *data, size_t size, const char *what) {
+	constexpr size_t AT = 96;
+	if (size + AT > 8192) {
+		Fail(what, "a compression-information record of " + std::to_string(size) + " bytes, past a page");
+	}
+	page_.assign(8192, 0);
+	std::memcpy(page_.data() + AT, data, size);
+	ReadPageCompression(page_.data(), page_.size(), page_.size(), what, info_);
+	if (info_.end != AT + size) {
+		Fail(what, "a compression-information record of " + std::to_string(size) + " bytes that says it holds " +
+					   std::to_string(info_.end - AT));
+	}
+}
+
 size_t CdRecordRowForm(const CdRecord &stored, const PageCompression *ci, std::vector<uint8_t> &out,
 					   std::vector<std::vector<uint8_t>> &scratch, const char *what) {
 	if (!IsRecordOfValues(stored)) {
