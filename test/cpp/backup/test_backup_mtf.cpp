@@ -387,6 +387,20 @@ int main() {
 			Check(cut_sets == 2 && DataSetNumber(*second.Find("SSET")) == 2 &&
 					  ReadBackupSet(cut, second).backup_name == "sets_plain_2",
 				  "sets_plain cut after its second set: the two sets before the cut read");
+			// Cut inside its fourth set (a set being appended, its last block no SFMB): walked as far as it reads, the
+			// three whole sets read, the fourth refused by name (the review of #815).
+			MemoryAccess inside("sets_plain_inside.bak", bytes.data(), static_cast<size_t>(bounds[3].tail - mark));
+			uint32_t inside_sets = 0;
+			bool all_sets = true;
+			const auto third_whole = WalkMtfSet(inside, 3, &inside_sets, &all_sets);
+			Check(inside_sets == 3 && !all_sets && ReadBackupSet(inside, third_whole).backup_name == "sets_plain_3",
+				  "sets_plain cut inside its fourth set: its three whole sets read, the file marked not whole");
+			Check(ErrorOf([&] { WalkMtfSet(inside, 4); }).find("holds 3 whole backup sets, then is cut short") !=
+					  std::string::npos,
+				  "sets_plain cut inside its fourth set: position 4 refused by name");
+			MemoryAccess first_cut("sets_plain_first.bak", bytes.data(), static_cast<size_t>(bounds[0].tail - mark));
+			Check(!ErrorOf([&] { ReadBackupSet(first_cut, WalkMtfSet(first_cut, 1)); }).empty(),
+				  "cut inside its first set: refused, as a file cut short was");
 			// A list that does not ascend is no list: the file is walked whole, the set taken by its SSET.
 			Bytes swapped = bytes;
 			const size_t last = swapped.size() - mark;

@@ -130,7 +130,7 @@ static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const Op
 							  std::to_string(DataSetNumber(*sset)));
 		}
 	} else {
-		f->layout = WalkMtfSet(access, headers.position, &f->sets);
+		f->layout = WalkMtfSet(access, headers.position, &f->sets, &f->sets_known);
 	}
 	const RandomAccess &stream = f->Stream();
 	f->set = ReadBackupSet(stream, f->layout);
@@ -360,12 +360,14 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 					if (position == 1) {
 						sets = f->sets;
 						if (!f->sets_known) {
-							// A container whose last block lists no filemarks: its later sets cannot be placed.
+							// Its last block lists no filemarks and its sets past those read cannot be placed: a
+							// container's past its first, a plain file's past its last whole one (the review of #815).
 							whole = false;
-							unreadable.push_back({opened.Path(i),
-												  "its backup sets past the first: its last block lists no filemarks "
-												  "(a compressed file cut short, or a set still being appended), so "
-												  "only its first is read until a refresh reads it whole"});
+							unreadable.push_back(
+								{opened.Path(i), "its backup sets past the first " + std::to_string(f->sets) +
+													 ": its last block lists no filemarks (the file cut short, or "
+													 "a set still being appended), so only those are read until a "
+													 "refresh reads it whole"});
 						}
 					}
 					family.set = f->set;

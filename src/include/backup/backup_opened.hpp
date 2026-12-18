@@ -79,8 +79,9 @@ struct OpenedFamily {
 	BackupSetHeader set;
 	//! Spec 101: how many backup sets the file holds (NOINIT appends them); 1 when its last block lists none.
 	uint32_t sets = 1;
-	//! Whether `sets` is known: false for a container whose last block lists no filemarks (cut short, or a set still
-	//! being appended), whose first set alone is read. A plain file with no list is walked whole, its count exact.
+	//! Whether `sets` is every set of the file: false when its last block lists no filemarks (cut short, or a set still
+	//! being appended) and sets past those read cannot be placed -- a container's past its first, a plain file's past
+	//! its last whole one (its walk stopped at a block that did not read).
 	bool sets_known = true;
 	//! Any data or log stream carries media-format attribute 0x100 (BACKUP … WITH CHECKSUM, E2§7).
 	bool checksums = false;

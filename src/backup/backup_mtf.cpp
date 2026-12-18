@@ -260,8 +260,9 @@ static constexpr size_t SFMB_ROOM_AT = 52;
 static constexpr size_t SFMB_USED_AT = 56;
 static constexpr size_t SFMB_ENTRIES_AT = 60;
 
-//! The filemarks the SFMB at `at` lists, ascending, into `marks`; `full` whether its list fills its room. False when
-//! the block is no SFMB, or its counts do not fit it.
+//! The filemarks the SFMB at `at` lists, ascending, into `marks`; `full` whether its list fills the block (its room is
+//! the block's whole capacity, `(block_bytes - entries_at) / 8`, as measured: 503 at 4 KB, and every entry is used).
+//! False when the block is no SFMB, or its counts do not fit it.
 static bool ReadFilemarkList(const RandomAccess &file, uint64_t at, uint32_t block_bytes, std::vector<uint64_t> &marks,
 							 bool &full) {
 	// The header, the counts and a short list (2 to 6 entries at +72, as measured) in one read; a longer list after.
@@ -290,7 +291,8 @@ static bool ReadFilemarkList(const RandomAccess &file, uint64_t at, uint32_t blo
 	for (size_t i = 0; i < marks.size(); i++) {
 		marks[marks.size() - 1 - i] = e.U64(8 * i);	 // the latest first: ascending once reversed
 	}
-	full = used == room;
+	// The review of #815: a crafted SFMB claiming a room of 1 would count as full and make every block a hop.
+	full = used == room && room == (block_bytes - entries_at) / 8;
 	return true;
 }
 
@@ -308,14 +310,22 @@ std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block
 		return sets;
 	}
 	// A full list that does not reach the head: the oldest SFMB it keeps lists the ones before it, back to the head (a
-	// block read per ~250 sets). Each hop must go back; a list ending short of the head and not full is no list.
-	while (std::find(heads.begin(), heads.end(), marks.front()) == heads.end()) {
+	// block read per ~250 sets). Each hop must go back by a full list's worth; a list ending short of the head and not
+	// full is no list. The lists are joined once, oldest first.
+	std::vector<std::vector<uint64_t>> lists;
+	lists.push_back(std::move(marks));
+	while (std::find(heads.begin(), heads.end(), lists.back().front()) == heads.end()) {
 		std::vector<uint64_t> earlier;
-		if (!full || marks.front() % block_bytes != 0 || marks.front() >= last ||
-			!ReadFilemarkList(file, marks.front(), block_bytes, earlier, full) || earlier.back() >= marks.front()) {
+		const uint64_t oldest = lists.back().front();
+		if (!full || oldest % block_bytes != 0 || oldest >= last ||
+			!ReadFilemarkList(file, oldest, block_bytes, earlier, full) || earlier.back() >= oldest) {
 			return sets;
 		}
-		marks.insert(marks.begin(), earlier.begin(), earlier.end());
+		lists.push_back(std::move(earlier));
+	}
+	marks.clear();
+	for (auto list = lists.rbegin(); list != lists.rend(); ++list) {
+		marks.insert(marks.end(), list->begin(), list->end());
 	}
 	// Two filemarks a set, ascending, at block boundaries below the last block.
 	if (marks.size() % 2 != 0) {
@@ -356,30 +366,71 @@ static FormatError PastTheSets(const RandomAccess &file, uint32_t position, size
 					   (sets == 1 ? "" : "s") + ": position " + std::to_string(position) + " is not one of them");
 }
 
-MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets) {
+MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets, bool *all_sets) {
 	if (position == 0) {
 		throw FormatError("backup file \"" + file.Name() + "\": position 0: backup sets are numbered from 1");
 	}
 	MtfLayout layout = Walk(file, false, true);	 // the TAPE block: the soft filemark's size
 	const auto bounds = LocateMtfSets(file, layout.soft_filemark_bytes, {layout.blocks.front().end});
+	if (all_sets) {
+		*all_sets = true;
+	}
 	if (bounds.empty()) {
-		// No filemark list (a file cut short, or still being written): walked whole, as before, the set taken by its
-		// SSET -- the TAPE and the head SFMB, then the blocks from the set's SSET to the next set's.
-		MtfLayout whole = WalkMtf(file);
+		// No filemark list (a file cut short, or one a set is still being appended to): walked from its start as far as
+		// its blocks read, each set taken by its SSET -- the TAPE and the head SFMB, then the blocks from the set's
+		// SSET to the next set's. A set is whole once the walk reached its closing SFMB (two SFMBs a set after the
+		// head's); one cut short is named, never read (the review of #815: a log backup being appended to a NOINIT
+		// .trn).
+		MtfLayout whole;
+		whole.has_tape = true;
+		std::string cut;
+		try {
+			WalkRange(file, false, false, 0, file.Size(), whole);
+		} catch (FormatError &e) {
+			cut = e.what();
+		}
 		std::vector<size_t> ssets;
+		size_t marks = 0;  // the SFMBs after the head's
+		bool head = false;
 		for (size_t i = 0; i < whole.blocks.size(); i++) {
 			if (whole.blocks[i].type == "SSET") {
 				ssets.push_back(i);
+			} else if (whole.blocks[i].type == "SFMB") {
+				marks += head ? 1 : 0;
+				head = true;
 			}
 		}
-		if (sets) {
-			*sets = static_cast<uint32_t>(ssets.size());
-		}
-		if (ssets.size() <= 1 && position == 1) {
+		if (ssets.size() <= 1) {
+			// One set (or none): read as before, the file walked whole or refused with its walk's error.
+			if (!cut.empty()) {
+				throw FormatError(cut);
+			}
+			if (sets) {
+				*sets = 1;
+			}
+			if (position > 1) {
+				throw PastTheSets(file, position, 1);
+			}
 			return whole;
 		}
-		if (position > ssets.size()) {
-			throw PastTheSets(file, position, ssets.size());
+		// Several: a set is whole once its closing SFMB is reached, whether the walk then stopped at a block that did
+		// not read or at the end of a file cut at a block boundary.
+		const size_t complete = std::min(ssets.size(), marks / 2);
+		const bool every = cut.empty() && complete == ssets.size();
+		if (sets) {
+			*sets = static_cast<uint32_t>(complete);
+		}
+		if (all_sets) {
+			*all_sets = every;
+		}
+		if (position > complete) {
+			if (every) {
+				throw PastTheSets(file, position, complete);
+			}
+			throw FormatError(
+				"backup file \"" + file.Name() + "\" holds " + std::to_string(complete) + " whole backup set" +
+				(complete == 1 ? "" : "s") + ", then is cut short (or a set is still being written): " + "position " +
+				std::to_string(position) + " is not one of them" + (cut.empty() ? std::string() : " (" + cut + ")"));
 		}
 		MtfLayout set;
 		set.has_tape = whole.has_tape;

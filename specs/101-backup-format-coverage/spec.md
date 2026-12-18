@@ -95,10 +95,13 @@ Results:
     keeps lists the ones before it, one block read per ~250 sets, until the head (the review of part 1; E1's 260
     sets). A list short of the head that is not full is no list.
   - **No list in the last block** (a file cut short, or one still being written), or a list that does not ascend,
-    lies off the block boundaries or past the last block: as built, a plain file is walked whole from its start, as
-    085 walks it, and set *k* taken by its *k*-th SSET (a file cut inside a set fails the walk, as before); a
-    container is read at position 1 only, from its head as before, and a later position is refused by name. A file
-    cut at a set's end (its last block that set's closing SFMB) has a list, of the sets before the cut.
+    lies off the block boundaries or past the last block: a plain file is walked from its start as far as its blocks
+    read, and set *k* taken by its *k*-th SSET once the walk reached its closing SFMB (two SFMBs a set after the
+    head's); a set cut short is not one of its sets, and a position in it is refused by name (oluies's review of
+    #815: a log backup being appended to a NOINIT `.trn` must not drop the whole file from a history). A container is
+    read at position 1 only, from its head as before, and a later position is refused by name. A history names the
+    sets it could not place in its WARNING and reads the file again on refresh. A file cut at a set's end (its last
+    block that set's closing SFMB) has a list, of the sets before the cut.
   - The set found is checked: its SSET's data set number (u16 at +62) must be its position.
 - **D3 -- a differential in a file of several sets: both ways (owner, 2026-12-18; DQ-1 (c)).** `diff_position`
   (INTEGER, default 1) stands beside `diff :=` wherever `diff :=` is taken: the scan, the listings and ATTACH. A
@@ -140,6 +143,14 @@ Results:
     refresh (`HistoryFamily::whole_file`).
   - `position :=` / `diff_position :=` beside an attached backup's name, and `diff_position` with no `diff`, refused
     by name (they were ignored); a log version's refusal names its set by position.
+- **oluies's review of #815:**
+  - (1) A plain file with no list read up to its last whole set (D2), as the docs said; it was walked whole and failed
+    at a set being appended.
+  - (5) A list counts as full only when it fills its block (room = `(block − 72) / 8`, every entry used), so a
+    crafted SFMB claiming a room of 1 cannot make every block a hop; the lists are joined once.
+  - (6) The CHANGELOG's fix under `### Fixed`.
+  - (2) An unnamed position over a file of several sets, (3) a history's set count when set 1 does not read and (4)
+    locating the list once per file: see § Questions and § Later.
 - **Refused by name:**
   - a position past the sets (naming their count) or below 1;
   - `position :=` / `diff_position :=` beside an attached backup's name; `diff_position` (or the ATTACH option)

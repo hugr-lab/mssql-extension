@@ -145,10 +145,12 @@ std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block
 										const std::vector<uint64_t> &heads);
 //! Spec 101 D2: the blocks of set `position` (from 1) of a family file: TAPE, the head SFMB, then the set's own, from
 //! its SSET to the end of its closing SFMB -- the layout a file of that set alone has, whatever sets stand before or
-//! after it; only the set is walked (LocateMtfSets). A file with no filemark list is walked whole, as WalkMtf walks it,
-//! and the set taken from it by its SSET. `sets`, when given, is the file's count of sets. A position past them, or an
-//! SSET whose data set number (u16 at +62) is not the position, is a FormatError naming the file.
-MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets = nullptr);
+//! after it; only the set is walked (LocateMtfSets). A file with no filemark list is walked from its start as far as
+//! its blocks read, and the set taken from it by its SSET: a set whose closing SFMB the walk did not reach (a file cut
+//! short, or a set still being written) is not one of its sets. `sets`, when given, is the file's count of (whole)
+//! sets; `all_sets` false when the walk stopped short of the file's end. A position past them, or an SSET whose data
+//! set number (u16 at +62) is not the position, is a FormatError naming the file.
+MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets = nullptr, bool *all_sets = nullptr);
 //! Spec 101: the data set number of the SSET block `sset` (u16 at +62: RESTORE HEADERONLY's Position).
 uint32_t DataSetNumber(const MtfBlock &sset);
 
