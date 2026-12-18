@@ -28,6 +28,7 @@
 #pragma once
 
 #include "backup/backup_boot.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_record.hpp"
 
@@ -453,6 +454,13 @@ void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, con
 //! The pages the IAM chain of `unit` lists, in chain order (its single pages, then every page of its
 //! extents): each may hold none of the unit's rows (not live, an IAM page, an upper index level).
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit);
+//! UnitPages' two halves, for a caller that reserves the list's memory before it is made (spec 089's
+//! mssql_backup_changed_tables, review of #811): the IAM chain of `unit`, its page count checked against what the
+//! backup carries and the tail laid out (a FormatError, nothing made); the most pages UnitPages lists from it; the
+//! list.
+AuPages ReadUnitChain(const PageStore &store, const SysAllocUnit &unit);
+uint64_t UnitPagesBound(const PageStore &store, const SysAllocUnit &unit, const AuPages &chain);
+std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit, const AuPages &chain);
 //! Page `at` into `out` when it is a live level-0 data page (false otherwise); one naming another unit
 //! than `unit` is a FormatError naming `table`, as is a page the store refuses.
 bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const PagePointer &at, const std::string &table,

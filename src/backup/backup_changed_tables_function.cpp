@@ -7,9 +7,11 @@
 // history, so an importer reads the row changes of those alone, not of every table of a database. [DuckDB]
 //===----------------------------------------------------------------------===//
 
+#include "backup/backup_catalog_model.hpp"
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_function_common.hpp"
 #include "backup/backup_fuzzy.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_schema_changes.hpp"
 #include "backup/backup_system_tables.hpp"
@@ -96,6 +98,12 @@ struct TableWork {
 	std::atomic<size_t> pending{0};
 	//! Why its page lists could not be read: listed as changed, its pages unknown.
 	std::string unlisted;
+	//! The candidate list's reserved bytes, given back when its last unit is read.
+	uint64_t candidate_bytes = 0;
+	//! Under recovery, its verdict (Judge): made where the table is known to be listed -- by the task that prepares
+	//! it, or the one that reads its last unit -- so the verdicts are judged in parallel (review of #811).
+	bool judged = false;
+	std::string status, reason;	 // reason empty: none
 };
 
 struct Chunk {
@@ -111,6 +119,23 @@ struct ChangedTablesState : public GlobalTableFunctionState {
 	//! The older state's W (RecoveredBackup::watermark), or its tail's start without recovery (spec 089 D2).
 	Lsn watermark;
 	bool recovery = false;
+	//! Under recovery, whether the older state's tail counts (TailUnits): its recovery rewrites pages no later copy
+	//! need show -- a transaction open at its LastLSN undone (W below LastLSN), or, over the full a differential shares
+	//! (same_full), a page the differential does not hold. Else its redo of committed changes is what every later
+	//! copy holds, at LSNs below W (review of #811).
+	bool old_tail_counts = false;
+	//! A state's copy as the backup holds it: the tables its catalog read before recovery, and its whole model, built
+	//! the first time a table one recovery does not cover is judged against it (JudgeAsCopied), or why it could not be
+	//! -- once, under its lock: not std::call_once, whose flag a throwing callable can leave stuck on some targets
+	//! (backup_pass_search.cpp's PrimeTail; review of #811).
+	struct Copy {
+		const BootstrapTables *tables = nullptr;
+		std::mutex lock;
+		bool built = false;
+		std::shared_ptr<const CatalogModel> model;
+		std::string error;
+	};
+	Copy old_copy, new_copy;
 	std::vector<std::unique_ptr<TableWork>> tables;
 	std::atomic<size_t> next_table{0};
 	std::mutex lock;  // chunks, next_chunk, memory, held
@@ -179,24 +204,6 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 
 bool PageLess(const PagePointer &x, const PagePointer &y) {
 	return x.file != y.file ? x.file < y.file : x.page < y.page;
-}
-
-//! The pages the IAM chains of `t`'s base units (its in-row, LOB and row-overflow data; no nonclustered index's)
-//! list through `store`, sorted, each once.
-std::vector<PagePointer> TablePages(const PageStore &store, const CatalogTable &t) {
-	std::vector<PagePointer> pages;
-	for (const auto &u : t.units) {
-		if (u.index_id <= 1) {
-			auto unit = UnitPages(store, u.unit);
-			pages.insert(pages.end(), unit.begin(), unit.end());
-		}
-	}
-	std::sort(pages.begin(), pages.end(), PageLess);
-	pages.erase(
-		std::unique(pages.begin(), pages.end(),
-					[](const PagePointer &x, const PagePointer &y) { return x.file == y.file && x.page == y.page; }),
-		pages.end());
-	return pages;
 }
 
 //! Whether recovery set the allocation of page `p` in `stage` (its PFS byte, the tail's changes of it redone and
@@ -279,12 +286,14 @@ void FindTables(ChangedTablesState &state, const std::vector<SchemaChange> &chan
 //! candidate lists until their units are read -- changed by `delta`, and reserved with DuckDB (D17).
 void Account(ChangedTablesState &state, int64_t delta) {
 	std::lock_guard<std::mutex> guard(state.lock);
-	state.held = delta < 0 ? state.held - std::min<uint64_t>(state.held, static_cast<uint64_t>(-delta))
-						   : state.held + static_cast<uint64_t>(delta);
-	state.memory->Hold(state.held);	 // a shrink is never refused
+	const uint64_t held = delta < 0 ? state.held - std::min<uint64_t>(state.held, static_cast<uint64_t>(-delta))
+									: state.held + static_cast<uint64_t>(delta);
+	state.memory->Hold(held);  // a shrink is never refused; a growth refused leaves what is held as it was
+	state.held = held;
 }
 
-//! A task's page lists of one table, reserved while it holds them.
+//! A task's page lists of one table, reserved while it holds them: before each is made, at a bound of its size, then
+//! put right to what it holds (review of #811: they were made first, outside memory_limit until reserved).
 struct ListBytes {
 	explicit ListBytes(ChangedTablesState &state) : state(state) {}
 	~ListBytes() {
@@ -295,14 +304,55 @@ struct ListBytes {
 			}
 		}
 	}
-	void Add(const std::vector<PagePointer> &pages) {
-		const uint64_t more = pages.capacity() * sizeof(PagePointer);
-		Account(state, static_cast<int64_t>(more));
-		bytes += more;
+	//! `pages` page pointers reserved, before a list of them is made.
+	void Reserve(uint64_t pages) {
+		Change(static_cast<int64_t>(pages * sizeof(PagePointer)));
+	}
+	//! What was reserved for `reserved` page pointers put right to a list made with `capacity` of them.
+	void Settle(uint64_t reserved, uint64_t capacity) {
+		Change(static_cast<int64_t>(capacity * sizeof(PagePointer)) -
+			   static_cast<int64_t>(reserved * sizeof(PagePointer)));
 	}
 	ChangedTablesState &state;
 	uint64_t bytes = 0;
+
+private:
+	void Change(int64_t delta) {
+		Account(state, delta);
+		bytes = delta < 0 ? bytes - std::min<uint64_t>(bytes, static_cast<uint64_t>(-delta))
+						  : bytes + static_cast<uint64_t>(delta);
+	}
 };
+
+//! The pages the IAM chains of `t`'s base units (its in-row, LOB and row-overflow data; no nonclustered index's)
+//! list through `store`, sorted, each once. Reserved in `lists` before it is made: each chain read once and checked
+//! against what the backup carries (ReadUnitChain: a chain listing more is a FormatError, nothing made), the most
+//! pages its units list (UnitPagesBound), twice -- the list, and a unit's own list beside it while it is copied in --,
+//! put right once made.
+std::vector<PagePointer> TablePages(const PageStore &store, const CatalogTable &t, ListBytes &lists) {
+	std::vector<std::pair<const SysAllocUnit *, AuPages>> chains;
+	uint64_t count = 0;
+	for (const auto &u : t.units) {
+		if (u.index_id <= 1) {
+			chains.emplace_back(&u.unit, ReadUnitChain(store, u.unit));
+			count += UnitPagesBound(store, u.unit, chains.back().second);
+		}
+	}
+	lists.Reserve(2 * count);
+	std::vector<PagePointer> pages;
+	pages.reserve(static_cast<size_t>(count));
+	for (const auto &c : chains) {
+		auto unit = UnitPages(store, *c.first, c.second);
+		pages.insert(pages.end(), unit.begin(), unit.end());
+	}
+	std::sort(pages.begin(), pages.end(), PageLess);
+	pages.erase(
+		std::unique(pages.begin(), pages.end(),
+					[](const PagePointer &x, const PagePointer &y) { return x.file == y.file && x.page == y.page; }),
+		pages.end());
+	lists.Settle(2 * count, pages.capacity());
+	return pages;
+}
 
 //! Spec 089 D2, under recovery: whether a state's tail holds records of `table`'s base units, the pages they touch
 //! (estimated) added to `t.known`. The newer state's redo writes those pages past W; the older state's recovery may
@@ -320,22 +370,105 @@ void TailUnits(ClientContext &context, const OpenedCatalog &catalog, const Catal
 	}
 }
 
-//! Phase one for table `index`: what is known without reading a page, and the pages both states list that may have
-//! changed, cut into units of work. A table whose page lists cannot be read is listed as changed, with why (read the
-//! maximum: the other tables are listed).
-void Prepare(ClientContext &context, ChangedTablesState &state, size_t index) {
-	TableWork &t = *state.tables[index];
+//! The copy's whole model of a state, built once (JudgeAsCopied's: a table renamed in the tail is found by its id); a
+//! build that failed fails each later ask the same way, not built again. A file changed under the statement ends it.
+std::shared_ptr<const CatalogModel> CopyModel(ChangedTablesState::Copy &copy, const OpenedCatalog &catalog) {
+	std::lock_guard<std::mutex> guard(copy.lock);
+	if (!copy.built) {
+		try {
+			copy.model = std::make_shared<CatalogModel>(BuildCatalogModel(
+				*catalog.pages->store, *copy.tables,
+				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope()));
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			copy.error = e.what();
+		}
+		copy.built = true;
+	}
+	if (!copy.model) {
+		throw FormatError(copy.error);
+	}
+	return copy.model;
+}
+
+//! Spec 089 D2, under recovery: `t`'s recovery verdict in each state it is read in, as the scan gives it -- CoverageOf
+//! over its verdict alone (RecoveredTableOf with no pages), then, for a table one recovery does not cover, the copy's
+//! description against the final one (JudgeAsCopied; review of #811) -- "recovered", "unrecoverable" (a unit not
+//! exact, D7, or a table read as copied the tail described anew) or "not_recovered" (a guarded unit the tail changed,
+//! an internal table), and why, by state.
+void Judge(ClientContext &context, ChangedTablesState &state, TableWork &t) {
+	std::string unrecoverable, not_recovered;
+	auto judge = [&](const OpenedCatalog &catalog, const std::shared_ptr<const RecoveredBackup> &stage,
+					 ChangedTablesState::Copy &copy, const CatalogTable &table, const char *which) {
+		RecoveryCoverage coverage;
+		try {
+			const auto own = StatementRecoveredTable(context, catalog.opened, stage, table, false);
+			coverage = CoverageOf(*stage, own.get(), table);
+			if (!coverage.Covered() && coverage.unrecoverable.empty()) {
+				const auto model = CopyModel(copy, catalog);
+				JudgeAsCopied(coverage, FindByObject(*model, table.object_id), table);
+			}
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			coverage.unrecoverable = e.what();
+		}
+		auto add = [which](std::string &into, const std::string &why) {
+			if (!why.empty()) {
+				into += (into.empty() ? "" : "; ") + std::string(which) + ": " + why;
+			}
+		};
+		add(unrecoverable, coverage.unrecoverable);
+		add(not_recovered, coverage.not_recovered);
+	};
+	if (t.new_table) {
+		judge(*state.states.new_catalog, state.new_stage, state.new_copy, *t.new_table, "the newer state");
+	}
+	if (t.old_table && (!t.new_table || !t.reload)) {
+		judge(*state.states.old_catalog, state.old_stage, state.old_copy, *t.old_table, "the older state");
+	}
+	if (!unrecoverable.empty()) {
+		t.status = "unrecoverable";
+		t.reason = std::move(unrecoverable);
+	} else if (!not_recovered.empty()) {
+		t.status = "not_recovered";
+		t.reason = std::move(not_recovered);
+	} else {
+		t.status = "recovered";
+	}
+	t.judged = true;
+}
+
+//! Whether `t` is listed whatever its candidate pages say (MakeRows' rule less the pages read): with events, or with
+//! pages or tail records known.
+bool ListedSoFar(const TableWork &t) {
+	return !t.events.empty() || (t.new_table && (t.known > 0 || t.tail || !t.unlisted.empty()));
+}
+
+//! Judge on a task, beside the other tasks' recoveries: one whose reservation memory_limit refuses is left to MakeRows,
+//! which judges the tables left one at a time, as before the verdicts went to the tasks (review of #811).
+void JudgeOnTask(ClientContext &context, ChangedTablesState &state, TableWork &t) {
+	try {
+		Judge(context, state, t);
+	} catch (OutOfMemoryException &) {
+		t.judged = false;
+	}
+}
+
+//! What is known of `t` without reading a page, and the pages both states list that may have changed (its
+//! candidates, reserved). A table whose page lists cannot be read is listed as changed, with why (read the maximum:
+//! the other tables are listed).
+void PrepareLists(ClientContext &context, ChangedTablesState &state, TableWork &t) {
 	if (!t.new_table) {
 		return;	 // dropped: its events say it
 	}
 	ListBytes lists(state);
 	std::vector<PagePointer> new_pages, old_pages;
 	try {
-		new_pages = TablePages(*state.new_store, *t.new_table);
-		lists.Add(new_pages);
+		new_pages = TablePages(*state.new_store, *t.new_table, lists);
 		if (t.old_table) {
-			old_pages = TablePages(*state.old_store, *t.old_table);
-			lists.Add(old_pages);
+			old_pages = TablePages(*state.old_store, *t.old_table, lists);
 		}
 	} catch (FileChangedError &) {
 		throw;	// a file changed under the statement: no page of it is an answer
@@ -347,15 +480,20 @@ void Prepare(ClientContext &context, ChangedTablesState &state, size_t index) {
 		t.known = new_pages.size() + old_pages.size();	// the newer state's rows inserted, the older's deleted
 		return;
 	}
+	const uint64_t bound = std::min(new_pages.size(), old_pages.size());
+	lists.Reserve(bound);
 	std::vector<PagePointer> both;
+	both.reserve(static_cast<size_t>(bound));
 	std::set_intersection(new_pages.begin(), new_pages.end(), old_pages.begin(), old_pages.end(),
 						  std::back_inserter(both), PageLess);
-	lists.Add(both);
+	lists.Settle(bound, both.capacity());
 	// A page one table lists and the other does not: allocated or freed between them (rows put on it, or taken off).
 	t.known = (new_pages.size() - both.size()) + (old_pages.size() - both.size());
 	if (state.recovery) {
 		TailUnits(context, *state.states.new_catalog, *t.new_table, t);
-		TailUnits(context, *state.states.old_catalog, *t.old_table, t);
+		if (state.old_tail_counts) {
+			TailUnits(context, *state.states.old_catalog, *t.old_table, t);
+		}
 	}
 	if (state.states.written) {
 		// Spec 090 chain mode (C3): the step's own written set in place of the LSN read (the lists' difference, which
@@ -368,20 +506,46 @@ void Prepare(ClientContext &context, ChangedTablesState &state, size_t index) {
 	}
 	// The pages that may have changed: a differential's own when it lies over the older state's full (the rest are
 	// the full's, unchanged) -- and under recovery one whose allocation either recovery set; every page otherwise.
+	// Counted first, so the list is reserved at its size before it is made.
 	const PageIndex &own = state.states.new_catalog->pages->index;
-	for (const auto &p : both) {
+	auto may_change = [&](const PagePointer &p) {
 		PageLocation location;
-		if (!state.states.same_full || own.LocateOwn(p.file, p.page, location) ||
-			(state.recovery &&
-			 (AllocationRecovered(state.old_stage.get(), p) || AllocationRecovered(state.new_stage.get(), p)))) {
+		return !state.states.same_full || own.LocateOwn(p.file, p.page, location) ||
+			   (state.recovery &&
+				(AllocationRecovered(state.old_stage.get(), p) || AllocationRecovered(state.new_stage.get(), p)));
+	};
+	uint64_t count = 0;
+	for (const auto &p : both) {
+		count += may_change(p);
+	}
+	if (count == 0) {
+		return;
+	}
+	// Held until its last unit is read (ReadChunk); units are read before another table is prepared (Work).
+	Account(state, static_cast<int64_t>(count * sizeof(PagePointer)));
+	t.candidate_bytes = count * sizeof(PagePointer);
+	t.candidates.reserve(static_cast<size_t>(count));
+	const uint64_t made = t.candidates.capacity() * sizeof(PagePointer);
+	Account(state, static_cast<int64_t>(made) - static_cast<int64_t>(t.candidate_bytes));
+	t.candidate_bytes = made;
+	for (const auto &p : both) {
+		if (may_change(p)) {
 			t.candidates.push_back(p);
 		}
+	}
+}
+
+//! Phase one for table `index`: PrepareLists, the verdict of a table known to be listed (Judge), then its candidates
+//! cut into units of work -- after the verdict, so the task that reads its last unit sees whether it was judged.
+void Prepare(ClientContext &context, ChangedTablesState &state, size_t index) {
+	TableWork &t = *state.tables[index];
+	PrepareLists(context, state, t);
+	if (state.recovery && ListedSoFar(t)) {
+		JudgeOnTask(context, state, t);
 	}
 	if (t.candidates.empty()) {
 		return;
 	}
-	// Held until its last unit is read (ReadChunk); units are read before another table is prepared (Work).
-	Account(state, static_cast<int64_t>(t.candidates.capacity() * sizeof(PagePointer)));
 	t.pending.store((t.candidates.size() + CHUNK_PAGES - 1) / CHUNK_PAGES);
 	std::lock_guard<std::mutex> guard(state.lock);
 	for (size_t begin = 0; begin < t.candidates.size(); begin += CHUNK_PAGES) {
@@ -444,9 +608,12 @@ void ReadChunk(ClientContext &context, ChangedTablesState &state, const Chunk &c
 	}
 	t.changed.fetch_add(changed);
 	if (t.pending.fetch_sub(1) == 1) {
-		const uint64_t bytes = t.candidates.capacity() * sizeof(PagePointer);
 		std::vector<PagePointer>().swap(t.candidates);
-		Account(state, -static_cast<int64_t>(bytes));
+		Account(state, -static_cast<int64_t>(t.candidate_bytes));
+		// Its last unit: listed now only if a page changed, and judged here if Prepare did not.
+		if (state.recovery && !t.judged && t.changed.load() > 0) {
+			JudgeOnTask(context, state, t);
+		}
 	}
 }
 
@@ -454,53 +621,10 @@ Value Text(const std::string &s) {
 	return s.empty() ? Value(LogicalType::VARCHAR) : Value(s);
 }
 
-//! Spec 089 D2, under recovery: `t`'s recovery verdict in each state it is read in (CoverageOf over its verdict alone,
-//! RecoveredTableOf with no pages): "recovered", "unrecoverable" (a unit not exact, D7) or "not_recovered" (a guarded
-//! unit the tail changed, an internal table), and why, by state.
-void StatusOf(ClientContext &context, const ChangedTablesState &state, const TableWork &t, Value &status,
-			  Value &reason) {
-	std::string unrecoverable, not_recovered;
-	auto judge = [&](const OpenedCatalog &catalog, const std::shared_ptr<const RecoveredBackup> &stage,
-					 const CatalogTable &table, const char *which) {
-		RecoveryCoverage coverage;
-		try {
-			const auto own = StatementRecoveredTable(context, catalog.opened, stage, table, false);
-			coverage = CoverageOf(*stage, own.get(), table);
-		} catch (FileChangedError &) {
-			throw;
-		} catch (FormatError &e) {
-			coverage.unrecoverable = e.what();
-		}
-		auto add = [which](std::string &into, const std::string &why) {
-			if (!why.empty()) {
-				into += (into.empty() ? "" : "; ") + std::string(which) + ": " + why;
-			}
-		};
-		add(unrecoverable, coverage.unrecoverable);
-		add(not_recovered, coverage.not_recovered);
-	};
-	if (t.new_table) {
-		judge(*state.states.new_catalog, state.new_stage, *t.new_table, "the newer state");
-	}
-	if (t.old_table && (!t.new_table || !t.reload)) {
-		judge(*state.states.old_catalog, state.old_stage, *t.old_table, "the older state");
-	}
-	if (!unrecoverable.empty()) {
-		status = Value("unrecoverable");
-		reason = Value(unrecoverable);
-	} else if (!not_recovered.empty()) {
-		status = Value("not_recovered");
-		reason = Value(not_recovered);
-	} else {
-		status = Value("recovered");
-		reason = Value(LogicalType::VARCHAR);
-	}
-}
-
 //! The rows, once every table is prepared and every unit read: a table with row changes or schema events, in name
 //! order.
 void MakeRows(ClientContext &context, ChangedTablesState &state) {
-	std::vector<const TableWork *> listed;
+	std::vector<TableWork *> listed;
 	for (const auto &t : state.tables) {
 		const uint64_t pages = t->known + t->changed.load();
 		const bool row_changes = t->new_table && (pages > 0 || t->tail || !t->unlisted.empty());
@@ -508,10 +632,10 @@ void MakeRows(ClientContext &context, ChangedTablesState &state) {
 			listed.push_back(t.get());
 		}
 	}
-	std::sort(listed.begin(), listed.end(), [](const TableWork *a, const TableWork *b) {
+	std::sort(listed.begin(), listed.end(), [](TableWork *a, TableWork *b) {
 		return std::tie(a->schema_name, a->name, a->object_id) < std::tie(b->schema_name, b->name, b->object_id);
 	});
-	for (const TableWork *t : listed) {
+	for (TableWork *t : listed) {
 		const uint64_t pages = t->new_table ? t->known + t->changed.load() : 0;
 		vector<Value> row;
 		row.push_back(Value::INTEGER(t->object_id));
@@ -532,7 +656,13 @@ void MakeRows(ClientContext &context, ChangedTablesState &state) {
 		row.push_back(t->unlisted.empty() ? Value::BIGINT(static_cast<int64_t>(pages)) : Value(LogicalType::BIGINT));
 		Value status(LogicalType::VARCHAR), reason(LogicalType::VARCHAR);
 		if (state.recovery) {
-			StatusOf(context, state, *t, status, reason);
+			if (!t->judged) {
+				Judge(context, state, *t);	// one the tasks' memory left (JudgeOnTask), alone now
+			}
+			status = Value(t->status);
+			if (!t->reason.empty()) {
+				reason = Value(t->reason);
+			}
 		}
 		if (!t->unlisted.empty()) {
 			// Its pages unknown: listed as changed, est_pages NULL, why beside recovery's verdict.
@@ -560,12 +690,16 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		TwoStates &states = state->states;
 		if (data.recovery) {
 			// Both states as RESTORE gives them (spec 089 D2): their final catalogs, their allocation, the older one's
-			// W.
+			// W. Their copies' tables kept first, for a table one recovery does not cover (Judge).
+			state->old_copy.tables = states.old_catalog->tables;
+			state->new_copy.tables = states.new_catalog->tables;
 			state->old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
 			state->new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
 			states.old_whole = state->old_stage->model;
 			states.new_whole = state->new_stage->model;
 			state->watermark = state->old_stage->watermark;
+			const Lsn &old_last = states.old_catalog->opened.backup->Headers().Set().last_lsn;
+			state->old_tail_counts = states.same_full || !(old_last <= state->watermark);
 			state->old_store = state->old_stage->store.get();
 			state->new_store = state->new_stage->store.get();
 		} else {

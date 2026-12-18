@@ -108,21 +108,6 @@ CatalogScope TableScope(const std::string &schema, const std::string &table) {
 	return scope;
 }
 
-// The table `id` of `model`, an indexed view's included; null when it has none.
-const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
-	for (const auto &t : model.tables) {
-		if (t.object_id == id) {
-			return &t;
-		}
-	}
-	for (const auto &t : model.indexed_views) {
-		if (t.object_id == id) {
-			return &t;
-		}
-	}
-	return nullptr;
-}
-
 // Spec 090 restore mode, decided at bind: recovered when every base unit of the table is (D7: one recovery could not
 // make exact makes it unrecoverable) or is guarded with no record in the tail (KeepsFromRecovery: exact as copied, spec
 // 090 PR 4); one recovery does not cover -- a guarded unit the tail changed, an internal table's -- is read as copied,
@@ -166,14 +151,13 @@ void BindCoverage(ClientContext &context, ScanBindData &data, const BootstrapTab
 			data.function.c_str(), data.schema, data.table,
 			data.unrecoverable.empty() ? data.not_recovered : data.unrecoverable);
 	}
-	if (data.unrecoverable.empty() && !SameDescription(*copied, *data.entry)) {
-		// The tail changed how the table is described (an ALTER, a REBUILD, a TRUNCATE that gave the table new units)
-		// and recovery does not cover its rows: read as copied it is not what RESTORE gives, whatever D11 says of its
-		// rows (review of PR 2). A small table's TRUNCATE keeps its units and columns: D11's status decides, as in PR 1
-		// (review of #738).
-		data.unrecoverable = data.not_recovered + "; the backup's log tail changed its schema";
-		data.not_recovered.clear();
-	}
+	// The tail changed how the table is described and recovery does not cover its rows: read as copied it is not what
+	// RESTORE gives, whatever D11 says of its rows (review of PR 2). A small table's TRUNCATE keeps its units and
+	// columns: D11's status decides, as in PR 1 (review of #738). The change listing's status says the same (#811).
+	RecoveryCoverage judged = coverage;
+	JudgeAsCopied(judged, copied, *data.entry);
+	data.unrecoverable = judged.unrecoverable;
+	data.not_recovered = judged.not_recovered;
 	data.catalog->tables = copy_tables;
 	data.catalog->model = searched;
 	data.entry = copied;

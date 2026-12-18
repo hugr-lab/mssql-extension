@@ -378,6 +378,8 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 	// full.
 	const auto &old_backup = *states.old_catalog->opened.backup;
 	const auto &new_backup = *states.new_catalog->opened.backup;
+	// A log version as the older state is refused by name until spec 090's chain mode reads it (C2a), which gives it
+	// its own W (RecoveredBackup::watermark): its backup's TailStart is not where its state's changes start.
 	states.old_watermark = old_backup.Headers().Set().TailStart();
 	const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
 	states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==

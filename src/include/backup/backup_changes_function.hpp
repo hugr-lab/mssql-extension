@@ -28,7 +28,9 @@ void RegisterBackupChangedTablesFunction(ExtensionLoader &loader);
 //! Spec 089 D2: the pages a step from the older state to the newer one wrote past the older state's W, by allocation
 //! unit (SysAllocUnit::auid), when the pair knows them -- spec 090 chain mode's copy-on-write set of the newer state's
 //! redo over the older one (C3). Between states that share no such set (two data versions, a step across a base) the
-//! change functions read the newer state's page LSNs instead.
+//! change functions read the newer state's page LSNs instead. The set holds every page whose content differs between
+//! the two recovered states: a page a transaction open at the older state wrote (undone there) and the newer state
+//! keeps committed is in it, even when the newer state's redo writes it no more (review of #811).
 struct WrittenPages {
 	std::unordered_map<uint64_t, std::vector<PagePointer>> by_unit;
 };

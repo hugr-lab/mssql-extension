@@ -48,6 +48,9 @@ public:
 	bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const override {
 		return Get(key, out);
 	}
+	bool HoldsPage(uint64_t key) const override {
+		return Holds(key);
+	}
 	size_t Count() const {
 		return index_.size();
 	}

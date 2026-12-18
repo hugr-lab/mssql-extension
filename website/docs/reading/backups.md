@@ -930,7 +930,7 @@ computed definition or sparseness alone.
 
 ### Which tables changed
 
-`mssql_backup_changed_tables` lists the tables with any change between the same two states, one row each, so an
+`mssql_backup_changed_tables` lists the tables that may have changed between the same two states, one row each, so an
 importer reads the row changes of those alone rather than of every table of a database:
 
 ```sql
@@ -944,8 +944,11 @@ could not be listed) and, under `recovery := true`, `status` and
 `reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
 `not_recovered`), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
 both states list are read for their headers only -- a differential's own when it lies over the older state's full --
-and a page that one state lists and the other does not counts too; under recovery so does a table either state's
-log tail holds records of (its recovery may have rewritten it). A page written with no row changed (one a shrink
+and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
+log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy
+keeps otherwise (a transaction open at its end, or a differential over its full). `est_pages` counts those pages
+too. Under `recovery := true` the list is a superset of the tables whose rows differ between the two states as
+`RESTORE ... WITH RECOVERY` gives them. A page written with no row changed (one a shrink
 moved, one an open transaction changed) lists its table; `table_changes` then finds nothing in it.
 
 ### Row changes

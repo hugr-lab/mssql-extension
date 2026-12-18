@@ -95,6 +95,11 @@ def main():
                 failures.append(f"{a}-{b}: the tables: {rows.splitlines()[0] if rows else 'failed'}")
                 continue
             tables = [r["t"] for r in rows]
+            if "k" not in tables:
+                # The chain has dbo.k at every point: an empty or short list would pass with nothing compared (review
+                # of #811).
+                failures.append(f"{a}-{b}: the tables both states have do not include dbo.k: {tables}")
+                continue
             ok, listed = session.query(
                 f"SELECT name FROM mssql_backup_changed_tables('ch', start_version := {a}, end_version := {b}) "
                 "WHERE row_changes")

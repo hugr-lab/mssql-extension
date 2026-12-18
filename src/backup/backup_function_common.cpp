@@ -140,6 +140,35 @@ RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *
 	return coverage;
 }
 
+const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
+	for (const auto &t : model.tables) {
+		if (t.object_id == id) {
+			return &t;
+		}
+	}
+	for (const auto &t : model.indexed_views) {
+		if (t.object_id == id) {
+			return &t;
+		}
+	}
+	return nullptr;
+}
+
+void JudgeAsCopied(RecoveryCoverage &coverage, const CatalogTable *copied, const CatalogTable &final_table) {
+	if (coverage.Covered() || !coverage.unrecoverable.empty()) {
+		return;
+	}
+	if (!copied) {
+		coverage.unrecoverable = "it was made in the backup's log tail, and recovery does not recover it (" +
+								 coverage.not_recovered + "): the backup's copy holds none of it";
+	} else if (!SameDescription(*copied, final_table)) {
+		coverage.unrecoverable = coverage.not_recovered + "; the backup's log tail changed its schema";
+	} else {
+		return;
+	}
+	coverage.not_recovered.clear();
+}
+
 // Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
 // precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
 // changed no catalog row of are.

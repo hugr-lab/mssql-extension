@@ -8,6 +8,11 @@
 # (test/data/backup/chain: see mssql_backup_chain_feed.test), the committed samples and lob_changes. A page written
 # with no row changed (a clustered table's pages a shrink moved, an open transaction's pages) lists its table too; the
 # change listing then finds nothing. No SQL Server is needed.
+#
+# The superset is checked against the change listing, which shares the watermark: an error of W in both would pass
+# here. The independent check is mssql_backup_chain_feed.test, and compare_feed.py in the oracle lane: the older state
+# recovered, less the deletions, plus the insertions, equals the newer state recovered, each of which compare_rows
+# checks against RESTORE (review of #811).
 
 require mssql
 
@@ -161,3 +166,22 @@ query III
 SELECT (FROM lc_missed(1, 2)), (FROM lc_missed(1, 3)), (FROM lc_missed(2, 3))
 ----
 0	0	0
+
+# Two fulls under recovery (undo_keys: a base, then a full across an open transaction): no differential over the
+# older full, and no transaction open at the older state, so its tail does not count (review of #811). Every table
+# the newer full's open transaction changed is listed (its tail holds records of each), each recovered in both
+# states; the change listing then finds no row, recovery undoing the transaction: a superset, not the exact set.
+statement ok
+ATTACH 'test/data/backup/undo_keys/*.bak' AS uk (TYPE mssql_backup, history true, recovery true)
+
+query III
+SELECT count(*), count(*) FILTER (WHERE row_changes), count(*) FILTER (WHERE status = 'recovered')
+FROM uk.changed_tables(start_version := 1, end_version := 2) WHERE NOT is_ms_shipped
+----
+23	23	23
+
+query II
+SELECT (SELECT count(*) FROM uk.table_changes('dbo', 'k_varchar', start_version := 1, end_version := 2)),
+	(SELECT count(*) FROM uk.table_changes('dbo', 'k_guid', start_version := 1, end_version := 2))
+----
+0	0

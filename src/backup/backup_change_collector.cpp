@@ -1313,11 +1313,7 @@ private:
 
 	//! Whether `side`'s recovery rewrote page `key` (its table's recovered pages, or the catalog stage's beneath them).
 	static bool RecoveryHolds(const ScanBindData &side, uint64_t key) {
-		if (!side.recovered) {
-			return false;
-		}
-		static thread_local std::vector<uint8_t> bytes;	 // a hit's page, read again from the store if compared
-		return RecoveredOf(side).PageBytes(key, bytes);
+		return side.recovered && RecoveredOf(side).Holds(key);
 	}
 
 	//! Whether `side`'s recovery set page `key`'s allocation (its PFS byte, the tail's changes of it redone and
