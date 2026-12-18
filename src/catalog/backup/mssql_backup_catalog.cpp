@@ -143,7 +143,13 @@ std::string MSSQLBackupCatalog::StateKey(const BackupHistory &history, const mss
 		const auto &b = history.backups[i];
 		return BackupKey(b.set.backup_set_guid.ToString(), b.paths, b.sizes, b.version_tags);
 	};
-	return of(version.full) + (version.IsDifferential() ? '\x1d' + of(version.diff) : std::string());
+	std::string key = of(version.full) + (version.IsDifferential() ? '\x1d' + of(version.diff) : std::string());
+	// Spec 090 C1: a log version's path, every step (a log version that ends where its differential base does is
+	// another state's key).
+	for (const auto log : version.logs) {
+		key += '\x1e' + of(log);
+	}
+	return key;
 }
 
 std::string MSSQLBackupCatalog::StateKey(const AttachedBackup &backup) {
@@ -165,6 +171,10 @@ std::string MSSQLBackupCatalog::StateKey(const AttachedBackup &backup) {
 }
 
 std::string MSSQLBackupCatalog::Identity(const BackupHistory &history, const mssql::backup::HistoryVersion &version) {
+	if (version.IsLog()) {
+		// The state at a log backup's end, whichever base a refresh finds for it (a differential put in between).
+		return "log/" + history.Last(version).set.backup_set_guid.ToString();
+	}
 	std::string key = history.backups[version.full].set.backup_set_guid.ToString();
 	if (version.IsDifferential()) {
 		key += "/" + history.backups[version.diff].set.backup_set_guid.ToString();
@@ -304,9 +314,10 @@ std::shared_ptr<const AttachedBackup> MSSQLBackupCatalog::BackupAt(optional_ptr<
 	if (at.key.empty()) {
 		return StateOf(context, *versions, Resolve(*versions, context, at), at.strict_layout)->backup;
 	}
-	// Pinned at bind: the version of that key, wherever it is now among the versions.
+	// Pinned at bind: the version of that key, wherever it is now among the versions -- one that can be read (a log
+	// version has no state until chain mode reads it, and its key is its whole path).
 	for (const auto &v : versions->history->versions) {
-		if (StateKey(*versions->history, v) == at.key) {
+		if (BackupHistory::Readable(v) && StateKey(*versions->history, v) == at.key) {
 			return StateOf(context, *versions, v.number, at.strict_layout)->backup;
 		}
 	}
@@ -347,7 +358,7 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 	auto refreshed = std::make_shared<Versions>();
 	refreshed->history = reader_(context, *before->history);
 	const auto &versions = refreshed->history->versions;
-	refreshed->default_version = versions.back().number;
+	refreshed->default_version = refreshed->history->Latest().number;
 	if (!pinned_.empty()) {
 		// The version snapshot_version / snapshot_time chose, by its backups, wherever it is now.
 		bool found = false;
@@ -375,7 +386,9 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 		// that read one keeps it to its end.
 		std::set<std::string> kept;
 		for (const auto &v : versions) {
-			kept.insert(StateKey(*refreshed->history, v));
+			if (BackupHistory::Readable(v)) {  // a log version has no state yet
+				kept.insert(StateKey(*refreshed->history, v));
+			}
 		}
 		std::lock_guard<std::mutex> guard(lock_);
 		auto &slot = states_[default_key];

@@ -655,6 +655,74 @@ int main() {
 		cycling.Query("DETACH only_events");
 	}
 
+	{
+		// Spec 090 C1: a folder backups come into and leave. A log backup still being copied in, a file that is
+		// no backup and another database's newer full are left out, not the history; the log backup once whole is
+		// a version over the differential it ends with; one removed leaves the history.
+		const auto dir = std::filesystem::temp_directory_path() /
+						 ("mssql_backup_folder_" + std::to_string(reinterpret_cast<uintptr_t>(&db)));
+		std::filesystem::remove_all(dir);
+		std::filesystem::create_directories(dir);
+		std::filesystem::copy_file(DIR + "full.bak", dir / "a_full.bak");
+		std::filesystem::copy_file(DIR + "diff.bak", dir / "b_diff.bak");
+		{
+			std::ifstream whole(DIR + "log.trn", std::ios::binary);
+			std::vector<char> head(64 * 1024);
+			whole.read(head.data(), static_cast<std::streamsize>(head.size()));
+			std::ofstream partial(dir / "c_log.trn", std::ios::binary);
+			partial.write(head.data(), whole.gcount());
+		}
+		std::filesystem::copy_file("test/data/backup/README.md", dir / "d_notes.bak");
+		const std::string glob = InLiteral((dir / "*.[bt][ar][kn]").string());
+		auto attach = con.Query("ATTACH '" + glob + "' AS hf (TYPE mssql_backup, history true)");
+		Check(!attach->HasError(), "a folder with a log backup half copied and a file that is no backup attached " +
+									   (attach->HasError() ? attach->GetError() : ""));
+		Check(ScalarInt(con, "SELECT count(*) FROM hf.snapshots()") == 2, "the full and the differential");
+		std::filesystem::copy_file(DIR + "log.trn", dir / "c_log.trn",
+								   std::filesystem::copy_options::overwrite_existing);
+		std::filesystem::last_write_time(
+			dir / "c_log.trn", std::filesystem::last_write_time(dir / "c_log.trn") + std::chrono::seconds(20));
+		Check(ScalarInt(con, "SELECT versions FROM mssql_backup_refresh('hf')") == 3,
+			  "the log backup once whole: a version");
+		Check(ScalarInt(con,
+						"SELECT count(*) FROM hf.snapshots() WHERE backup_type = 'log' AND NOT is_default AND "
+						"diff_files IS NOT NULL") == 1,
+			  "over the differential it ends with, not the default");
+		std::filesystem::copy_file(DIR + "bulk_logged/bl_full.bak", dir / "e_other.bak");
+		Check(ScalarInt(con, "SELECT versions FROM mssql_backup_refresh('hf')") == 3 &&
+				  ScalarInt(con, "SELECT count(*) FROM hf.items") == 2500,
+			  "another database's newer full left out: the history keeps its database");
+		std::filesystem::remove(dir / "c_log.trn");
+		Check(ScalarInt(con, "SELECT versions FROM mssql_backup_refresh('hf')") == 2, "the log backup removed: gone");
+		con.Query("DETACH hf");
+		// A file removed between a listing and its open is not among the files -- when the caller says it is gone
+		// (ReadBackupHistory: a glob's file a listing made now no longer names); else its failure stands.
+		vector<std::string> gone;
+		auto source = ByteSource::Open(
+			context, {DIR + "full.bak", (dir / "removed.bak").string()}, [](const std::string &) { return true; },
+			gone);
+		Check(source->FileCount() == 1 && gone.size() == 1, "a file removed left out of the open, named");
+		gone.clear();
+		bool refused = false;
+		try {
+			ByteSource::Open(
+				context, {DIR + "full.bak", (dir / "removed.bak").string()}, [](const std::string &) { return false; },
+				gone);
+		} catch (std::exception &) {
+			refused = true;
+		}
+		Check(refused && gone.empty(), "a file that fails to open and is not gone fails the open");
+		std::string named_error;
+		try {
+			ReadBackupHistory(context, {DIR + "full.bak", (dir / "removed.bak").string()});
+		} catch (std::exception &e) {
+			named_error = e.what();
+		}
+		Check(named_error.find("removed.bak") != std::string::npos,
+			  "a history's file given by name and missing fails it, named");
+		std::filesystem::remove_all(dir);
+	}
+
 	if (failures) {
 		std::cout << failures << " check(s) failed" << std::endl;
 		return 1;

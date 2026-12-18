@@ -800,7 +800,12 @@ SELECT count(*) FROM b.dbo.orders AT (TIMESTAMP => TIMESTAMP '2026-11-17 15:30')
 ```
 
 Each full backup is a version, and so is each differential over a full among the files, numbered from
-1 in the order they finished (two in one second by their checkpoint LSN). `AT (VERSION => n)` reads
+1 in the order they finished (two in one second by their last LSN). So is each log backup reachable from
+one of them: its base is the nearest full or differential that ends at or before it, and from there the
+log backups run without a gap (each begins where the one before ends) up to it. Such a version is listed
+already and not yet read: reading the state at a log backup's end -- the log recovered over its base --
+is the next step, and until then `AT (VERSION => n)` of one is refused by name, while the default
+version and `AT (TIMESTAMP => t)` keep to the full and differential versions. `AT (VERSION => n)` reads
 the n-th; `AT (TIMESTAMP => t)` the last one finished at or before `t`, in whole seconds, compared with
 the backups' times as `RESTORE HEADERONLY` gives them: the server's local time, so a `TIMESTAMPTZ` is
 taken in the session's time zone, and the hour a clock is set back in is ambiguous. Two versions can be
@@ -818,20 +823,26 @@ each taking `version :=` or `as_of :=` (`FROM b.tables(version := 3)`). They are
 with no rows.
 
 `mssql_backup_snapshots('b')` -- or `b.snapshots()` -- lists the versions: `snapshot_id`,
-`snapshot_time` (the finish), `backup_type`, `is_copy_only`, `backup_start_date`, `checkpoint_lsn`, the
+`snapshot_time` (the finish), `backup_type` (`full`, `differential`, `log`), `is_copy_only`, `backup_start_date`, `checkpoint_lsn`, the
 backup set GUIDs, `recovery_fork_id`, `history_break` (another lineage than the version before -- another
 recovery fork or another family GUID: the database restored or recreated between them), `is_default`, `database_name` and the files (`full_files`,
-`diff_files`). It takes files too, with no `ATTACH`, reading each one's header only.
+`diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it). It takes
+files too, with no `ATTACH`, reading each one's header only.
 
 The `ATTACH` reads every file's header, one after another, and the default version's pages; nothing
-else until a version is read. Log backups are left out with a WARNING in `duckdb_logs`, as are a
-differential whose full is not among the files, a striped backup missing a file, a copy of a file
-beside it (the same backup, read once), and a file, filegroup or partial backup (it is no state of the
-whole database; the WARNING names its files). A backup left out because files of it are missing joins
-the history at the refresh that finds them, and so does an encrypted backup left out for want of its key
-once a secret holds it. Files of two databases (another name and family GUID), a file that is not a
-backup, and one the reader refuses (appended sets) refuse the whole `ATTACH`; a database
-recreated under its name is one history, with `history_break` where it was. A file that changed since
+else until a version is read. Left out with a WARNING in `duckdb_logs`: a log backup no base reaches
+(one before every full among the files, or past a gap in the log backups with no full or differential
+after the gap and before it; one across a restore's recovery fork point), a differential whose full is
+not among the files, a striped backup missing a file, a copy of a file beside it (the same backup, read
+once), a file, filegroup or partial backup (it is no state of the whole database; the WARNING names its
+files), a file that is not a backup the reader reads (one still being written or copied in, appended
+sets), and a backup of another database than the history's. A backup left out because files of it are
+missing joins the history at the refresh that finds them, and so does an encrypted backup left out for
+want of its key once a secret holds it, and a file read again once it is whole; a file removed between
+the folder's listing and its read is simply not among the files. The history's database is its newest
+full backup's (another name and family GUID is another database), and a refresh keeps it while backups
+of it are among the files; a database recreated under its name is one history, with `history_break`
+where it was. Only when no full backup of it can be read is the whole `ATTACH` refused. A file that changed since
 the `ATTACH` is refused when its version is read, until a refresh reads it again. New backups are
 taken in by `CALL b.refresh()` (`mssql_backup_refresh('b')`): the glob is expanded again and the headers
 of the new or changed files read (a file whose server gives no ETag or modification time is read every

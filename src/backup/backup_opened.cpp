@@ -277,12 +277,34 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	const auto expanded = ByteSource::Expand(context, vector<std::string>(paths.begin(), paths.end()));
 	std::vector<HistoryFamily> families;
 	std::vector<HistorySkipped> keyless;
+	std::vector<HistorySkipped> unreadable;
 	UnwrapCache unwrapped;	// one unwrap per (secret, certificate, blob) for the whole history
+	// Spec 090 C1: a file a glob listed whose open fails is gone -- a folder's retention between the listing and the
+	// open -- when a listing made now no longer names it. Asked of the listing, never of FileExists (httpfs answers
+	// false on any failed request), and never of a path given by name (its failure names it, as before).
+	const std::set<std::string> named(paths.begin(), paths.end());
+	std::unique_ptr<std::set<std::string>> listed_now;
+	auto removed = [&](const std::string &path) {
+		if (named.count(path)) {
+			return false;
+		}
+		if (!listed_now) {
+			try {
+				const auto again = ByteSource::Expand(context, vector<std::string>(paths.begin(), paths.end()));
+				listed_now.reset(new std::set<std::string>(again.begin(), again.end()));
+			} catch (std::exception &) {
+				return false;  // no listing now: the open's own failure stands
+			}
+		}
+		return listed_now->count(path) == 0;
+	};
 	for (size_t from = 0; from < expanded.size(); from += BATCH) {
 		const vector<std::string> batch(expanded.begin() + from,
 										expanded.begin() + std::min(expanded.size(), from + BATCH));
 		OpenedHeaders opened;
-		opened.own_files.reset(new StatementFiles(context, ByteSource::Open(context, batch)));
+		// A file removed since the listing is not among the files: nothing to say of it.
+		vector<std::string> gone;
+		opened.own_files.reset(new StatementFiles(context, ByteSource::Open(context, batch, removed, gone)));
 		opened.own_binding.reset(new FileBinding());
 		const auto &source = opened.own_files->Source();
 		opened.id = NextBackupId();
@@ -326,27 +348,34 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				// secret created since takes it: a file is read again unless it was read whole before.
 				keyless.push_back({opened.Path(i), ErrorData(e).RawMessage()});
 			} catch (FormatError &e) {
-				const std::string &path = opened.Path(i);
-				if (std::string(e.what()).find(path) != std::string::npos) {
-					throw;
-				}
-				throw FormatError("backup file \"" + path + "\": " + e.what());
+				// Spec 090 C1: a file that is no backup the reader reads -- one still being written or copied into
+				// a history's folder has no trailer yet -- is left out and named, the rest read; a refresh reads it
+				// again (only files read whole are kept).
+				unreadable.push_back({opened.Path(i), std::string("not read as a backup (") + e.what() +
+														  "): left out until a refresh reads it whole (a file "
+														  "still being written or copied in is read then)"});
 			}
 		}
 	}
 	BackupHistory history;
 	try {
-		history = BuildHistory(std::move(families));
+		history = BuildHistory(std::move(families), previous);
 	} catch (NoStateError &) {
-		if (keyless.empty()) {
-			throw;
+		if (!keyless.empty()) {
+			// Every full left out for want of a key: that is the cause, not "no full backup" (review of #670).
+			throw MissingBackupKey("backup files \"" + paths.front() + "\": no full backup among them can be read: " +
+								   std::to_string(keyless.size()) + " encrypted file(s) left out, \"" +
+								   keyless.front().path + "\": " + keyless.front().reason);
 		}
-		// Every full left out for want of a key: that is the cause, not "no full backup" (review of #670).
-		throw MissingBackupKey("backup files \"" + paths.front() + "\": no full backup among them can be read: " +
-							   std::to_string(keyless.size()) + " encrypted file(s) left out, \"" +
-							   keyless.front().path + "\": " + keyless.front().reason);
+		if (!unreadable.empty()) {
+			throw FormatError("backup files \"" + paths.front() +
+							  "\": no full backup among them can be read: " + std::to_string(unreadable.size()) +
+							  " file(s) left out, \"" + unreadable.front().path + "\": " + unreadable.front().reason);
+		}
+		throw;
 	}
 	history.skipped.insert(history.skipped.end(), keyless.begin(), keyless.end());
+	history.skipped.insert(history.skipped.end(), unreadable.begin(), unreadable.end());
 	return history;
 }
 
@@ -1921,7 +1950,8 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 
 uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext> context, const BackupAt &at,
 						const std::string &what) {
-	const uint64_t latest = history.versions.back().number;
+	const uint64_t count = history.versions.size();
+	const uint64_t latest = history.Latest().number;
 	if (!at.IsSet()) {
 		return latest;
 	}
@@ -1950,9 +1980,17 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 			}
 			number = as_number->GetValue<int64_t>();
 		}
-		if (number < 1 || static_cast<uint64_t>(number) > latest) {
+		if (number < 1 || static_cast<uint64_t>(number) > count) {
 			throw BinderException("%s has versions 1 to %llu, not %lld (mssql_backup_snapshots lists them)", what,
-								  (unsigned long long)latest, (long long)number);
+								  (unsigned long long)count, (long long)number);
+		}
+		const auto &version = history.versions[number - 1];
+		if (!BackupHistory::Readable(version)) {
+			// Spec 090 C1: listed, its base and path known; recovered by chain mode from C2a on.
+			throw BinderException(
+				"%s: version %lld is the state at the end of the log backup \"%s\", which is not read yet (spec 090 "
+				"chain mode); the full and differential versions are (mssql_backup_snapshots lists them)",
+				what, (long long)number, history.Last(version).paths.front());
 		}
 		return static_cast<uint64_t>(number);
 	}
@@ -1964,7 +2002,15 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 	if (when == timestamp_t::infinity()) {
 		return latest;
 	}
-	const auto &first = history.Last(history.versions.front()).set.backup_finish_date;
+	// The first version that can be read: a log version is not yet (BackupHistory::Readable).
+	const HistoryVersion *first_read = &history.versions.front();
+	for (const auto &v : history.versions) {
+		if (BackupHistory::Readable(v)) {
+			first_read = &v;
+			break;
+		}
+	}
+	const auto &first = history.Last(*first_read).set.backup_finish_date;
 	if (!when.IsFinite()) {
 		throw BinderException("%s: no version finished by %s (the first finished at %s)", what, cast.ToString(),
 							  first.ToString());

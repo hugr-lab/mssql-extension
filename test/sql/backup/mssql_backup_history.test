@@ -4,10 +4,11 @@
 #
 # The committed samples are one database's backups, all finished within two seconds: full.bak (a full),
 # four copy-only fulls taken after it (full_xpress, full_zstd, the stripes), diff.bak (a differential over
-# full.bak: 500 items inserted, every event with an id divisible by 7 deleted) and log.trn (a log backup,
-# left out). Ordered by finish, then checkpoint LSN. The order of states with a restore between them, a
-# differential without its full and a stripe missing a family are test_backup_history.cpp's. No SQL
-# Server is needed.
+# full.bak: 500 items inserted, every event with an id divisible by 7 deleted) and log.trn (a log backup
+# that ends where diff.bak does: a version over it, listed and not yet read, spec 090 C1). Ordered by
+# finish, then LastLSN. The order of states with a restore between them, a differential without its full,
+# a stripe missing a family and the chain's cases (holes, copy-only log backups, a full mid-chain) are
+# test_backup_history.cpp's. No SQL Server is needed.
 
 require mssql
 
@@ -41,6 +42,25 @@ SELECT * FROM mssql_backup_snapshots('test/data/backup/README.md');
 ----
 not an MTF backup file
 
+# Beside backups, a file that is no backup is left out, not the history (spec 090 C1: a folder files come into
+# half written); so are the backups of another database than the newest full's.
+query I
+SELECT count(*) FROM mssql_backup_snapshots(['test/data/backup/full.bak', 'test/data/backup/README.md']);
+----
+1
+
+# A file given by name that is not there fails the history, named (only a glob's file removed since its listing is
+# left out).
+statement error
+SELECT count(*) FROM mssql_backup_snapshots(['test/data/backup/full.bak', 'test/data/backup/no_such_c1.bak']);
+----
+no_such_c1.bak
+
+query TT
+SELECT database_name, full_files::VARCHAR FROM mssql_backup_snapshots(['test/data/backup/full.bak', 'test/data/backup/bulk_logged/bl_full.bak']);
+----
+bak_bulk_logged	[test/data/backup/bulk_logged/bl_full.bak]
+
 # ATTACH … history true: every backup the glob names, as one catalog's versions.
 statement ok
 ATTACH 'test/data/backup/*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true);
@@ -53,7 +73,19 @@ SELECT snapshot_id, backup_type FROM h.snapshots() WHERE is_default;
 query I
 SELECT count(*) FROM h.snapshots();
 ----
-6
+7
+
+# The log backup: a version over the differential it ends with, its path itself; not the default.
+query TTTTT
+SELECT backup_type, is_default, full_files::VARCHAR, diff_files::VARCHAR, log_files::VARCHAR FROM h.snapshots()
+WHERE snapshot_id = 7;
+----
+log	false	[test/data/backup/full.bak]	[test/data/backup/diff.bak]	[test/data/backup/log.trn]
+
+query I
+SELECT count(*) FROM h.snapshots() WHERE log_files IS NOT NULL;
+----
+1
 
 # Without AT the latest state; AT picks one, by number or by the time it finished.
 query II
@@ -82,15 +114,21 @@ SELECT count(*) FROM (SELECT id FROM h.items EXCEPT SELECT id FROM h.items AT (V
 ----
 500
 
+# A log version is named, not read yet (spec 090 chain mode, C2a).
 statement error
 SELECT count(*) FROM h.items AT (VERSION => 7);
 ----
-has versions 1 to 6, not 7
+version 7 is the state at the end of the log backup "test/data/backup/log.trn", which is not read yet
+
+statement error
+SELECT count(*) FROM h.items AT (VERSION => 8);
+----
+has versions 1 to 7, not 8
 
 statement error
 SELECT count(*) FROM h.items AT (VERSION => 0);
 ----
-has versions 1 to 6, not 0
+has versions 1 to 7, not 0
 
 statement error
 SELECT count(*) FROM h.items AT (VERSION => 1.6);
@@ -126,7 +164,7 @@ ATTACH OR REPLACE 'test/data/backup/*.[bt][ar][kn]' AS h (TYPE mssql_backup, his
 query I
 EXECUTE versions;
 ----
-6
+7
 
 statement error
 SELECT count(*) FROM h.items AT (TIMESTAMP => TIMESTAMP '2026-11-09 22:35:28');
@@ -169,7 +207,7 @@ CALL h.refresh();
 query II
 SELECT * FROM mssql_backup_refresh('h');
 ----
-6	6
+7	7
 
 statement error
 SELECT * FROM mssql_backup_refresh('nope');

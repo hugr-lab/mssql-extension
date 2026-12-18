@@ -1,7 +1,9 @@
 // Spec 085 task 24b (PR 4c-2, DQ-48): BuildHistory over synthetic headers -- the cases the committed
 // samples do not hold: a restore between two states (history_break), a differential whose full is not
 // among the files, a stripe missing a family, files of two databases, no full at all, and the order of
-// states finished within one second (by checkpoint LSN).
+// states finished within one second (by LastLSN, then checkpoint LSN). Spec 090 C1: log backups as
+// versions -- a base and a path for each, a copy-only one, a full mid-chain, a hole and a base past it,
+// a log backup before every base, another recovery fork, one ending where a differential does.
 
 #include <functional>
 #include <iostream>
@@ -64,9 +66,48 @@ HistoryFamily Backup(const std::string &path, BackupKind kind, uint8_t set, MtfD
 	f.set.backup_finish_date = finish;
 	f.set.checkpoint_lsn.vlf = 1;
 	f.set.checkpoint_lsn.block = lsn_block;
+	// A data backup's log runs from its checkpoint to past it, within the block.
+	f.set.first_lsn = f.set.checkpoint_lsn;
+	f.set.last_lsn = f.set.checkpoint_lsn;
+	f.set.last_lsn.slot = 5;
 	f.set.family_sequence_number = family;
 	f.set.family_count = families;
 	return f;
+}
+
+Lsn L(uint32_t block, uint16_t slot = 0) {
+	Lsn lsn;
+	lsn.vlf = 1;
+	lsn.block = block;
+	lsn.slot = slot;
+	return lsn;
+}
+
+//! A log backup of [first, last): its CheckpointLSN one for all, as a log backup's can equal its base's (E25 §1).
+HistoryFamily Log(const std::string &path, uint8_t set, MtfDate finish, uint32_t first, uint32_t last,
+				  bool copy_only = false, uint8_t fork = 1) {
+	auto f = Backup(path, BackupKind::Log, set, finish, 1, 0, fork);
+	f.set.first_lsn = L(first);
+	f.set.last_lsn = L(last);
+	f.set.is_copy_only = copy_only;
+	return f;
+}
+
+std::vector<std::string> PathOf(const BackupHistory &h, const HistoryVersion &v) {
+	std::vector<std::string> paths;
+	for (const auto log : v.logs) {
+		paths.push_back(h.backups[log].paths.front());
+	}
+	return paths;
+}
+
+std::string Reason(const BackupHistory &h, const std::string &path) {
+	for (const auto &s : h.skipped) {
+		if (s.path == path) {
+			return s.reason;
+		}
+	}
+	return std::string();
 }
 
 }  // namespace
@@ -104,7 +145,8 @@ int main() {
 			  "a stripe's families by sequence number");
 		Check(h.versions[4].IsDifferential() && h.backups[h.versions[4].full].paths.front() == "full2_a.bak",
 			  "a differential over its own full");
-		Check(h.skipped.size() == 2, "the log and the differential with no full left out");
+		Check(h.skipped.size() == 2 && Reason(h, "log.trn").find("past a hole") != std::string::npos,
+			  "the log (no log backup from its base to it) and the differential with no full left out");
 		Check(!h.versions[1].history_break, "one fork: no break");
 		Check(h.Version(0) == nullptr && h.Version(6) == nullptr && h.Version(5) == &h.versions[4], "versions 1 to 5");
 		Check(h.FinishedBy(At(30)) == &h.versions[3], "finished by 10:30: the last of that second");
@@ -181,14 +223,116 @@ int main() {
 		Check(BackupTypeName(fg2.set) == "file differential" && BackupTypeName(whole.set) == "differential",
 			  "a file differential named as HEADERONLY's type 6");
 	}
-	Check(ErrorOf([] {
-			  BuildHistory({Backup("a.bak", BackupKind::Full, 10, At(0), 1),
-							Backup("b.bak", BackupKind::Full, 20, At(1), 2, 0, 1, 8)});
-		  }).find("different databases") != std::string::npos,
-		  "files of two databases refused, named");
+	{
+		// Two databases among the files: the newest full's is the history's; a refresh keeps it when a full of
+		// the other comes later.
+		auto h = BuildHistory({Backup("a.bak", BackupKind::Full, 10, At(0), 1),
+							   Backup("b.bak", BackupKind::Full, 20, At(1), 2, 0, 1, 8)});
+		Check(h.versions.size() == 1 && h.Last(h.versions[0]).paths.front() == "b.bak" && h.database_name == "db8" &&
+				  Reason(h, "a.bak").find("a backup of another database (sales): the history is db8's") !=
+					  std::string::npos,
+			  "files of two databases: the newest full's read, the other's left out, named");
+		auto again = BuildHistory(
+			{Backup("a.bak", BackupKind::Full, 10, At(0), 1), Backup("b.bak", BackupKind::Full, 20, At(1), 2, 0, 1, 8),
+			 Backup("c.bak", BackupKind::Full, 30, At(2), 3)},
+			&h);
+		Check(again.versions.size() == 1 && again.database_name == "db8" && !Reason(again, "c.bak").empty(),
+			  "a refresh keeps its database when another's newer full comes");
+		Check(ErrorOf([&] {
+				  BuildHistory({Backup("a.bak", BackupKind::Full, 10, At(0), 1),
+								Backup("c.bak", BackupKind::Full, 30, At(2), 3)},
+							   &h);
+			  }).find("no full backup of db8 among them") != std::string::npos,
+			  "a refresh that finds no backup of its database refused, naming it: never another database");
+	}
 	Check(ErrorOf([] { BuildHistory({Backup("log.trn", BackupKind::Log, 12, At(15), 3)}); }).find("no full backup") !=
 			  std::string::npos,
 		  "no full among the files refused");
+
+	{
+		// Spec 090 C1: a chain. F1, a copy-only log and L1 in one second (one CheckpointLSN: LastLSN orders them),
+		// L2, D1 over F1, L3, F2 (not copy-only: the chain goes on), L4, L5, a hole where L6 was, L7, D2 over F2,
+		// L8; L0 before every base, one log of another fork, one across a fork point.
+		auto across = Log("lf.trn", 41, At(12), 91, 95, false, 2);
+		across.set.fork_point_lsn = L(92);
+		auto h = BuildHistory({
+			Log("l0.trn", 30, At(0), 1, 5),
+			Backup("f1.bak", BackupKind::Full, 10, At(0), 10),
+			Log("l1.trn", 11, At(1), 5, 20),
+			Log("c1.trn", 12, At(1), 5, 18, true),
+			Log("l2.trn", 13, At(2), 20, 30),
+			Backup("d1.bak", BackupKind::Differential, 14, At(3), 35, 10),
+			Log("l3.trn", 15, At(4), 30, 40),
+			Backup("f2.bak", BackupKind::Full, 16, At(5), 45),
+			Log("l4.trn", 17, At(6), 40, 50),
+			Log("l5.trn", 18, At(7), 50, 60),
+			Log("l7.trn", 19, At(9), 70, 80),
+			Backup("d2.bak", BackupKind::Differential, 20, At(10), 85, 16),
+			Log("l8.trn", 21, At(11), 80, 90),
+			Log("lx.trn", 40, At(12), 90, 95, false, 2),
+			across,
+		});
+		std::vector<std::string> last;
+		for (const auto &v : h.versions) {
+			last.push_back(h.Last(v).paths.front());
+		}
+		Check(last == std::vector<std::string>({"f1.bak", "c1.trn", "l1.trn", "l2.trn", "d1.bak", "l3.trn", "f2.bak",
+												"l4.trn", "l5.trn", "d2.bak", "l8.trn"}),
+			  "log versions among the others, by finish, then LastLSN (one CheckpointLSN)");
+		if (h.versions.size() == 11) {
+			auto base = [&](size_t i) {
+				const auto &v = h.versions[i];
+				return h.backups[v.full].paths.front() +
+					   (v.IsDifferential() ? "+" + h.backups[v.diff].paths.front() : std::string());
+			};
+			Check(h.versions[1].IsLog() && base(1) == "f1.bak" &&
+					  PathOf(h, h.versions[1]) == std::vector<std::string>({"c1.trn"}),
+				  "a copy-only log backup: a version over its base");
+			Check(PathOf(h, h.versions[3]) == std::vector<std::string>({"l1.trn", "l2.trn"}) && base(3) == "f1.bak",
+				  "a path through the log backups from the base, the copy-only one on none");
+			Check(base(5) == "f1.bak+d1.bak" && PathOf(h, h.versions[5]) == std::vector<std::string>({"l3.trn"}),
+				  "the nearest base: a differential");
+			Check(base(7) == "f2.bak" && PathOf(h, h.versions[7]) == std::vector<std::string>({"l4.trn"}) &&
+					  PathOf(h, h.versions[8]) == std::vector<std::string>({"l4.trn", "l5.trn"}),
+				  "a full mid-chain: the base of the log backups after it");
+			Check(base(10) == "f2.bak+d2.bak" && PathOf(h, h.versions[10]) == std::vector<std::string>({"l8.trn"}),
+				  "past a hole, a differential a base again");
+			Check(!h.versions[10].history_break, "one fork: no break");
+			Check(&h.Latest() == &h.versions[9] && h.FinishedBy(At(11)) == &h.versions[9] &&
+					  h.FinishedBy(At(4)) == &h.versions[4] && !BackupHistory::Readable(h.versions[10]),
+				  "a log version listed, not read: the latest readable is the last data state (until C2a)");
+		}
+		Check(Reason(h, "l7.trn").find("past a hole: no log backup among the files ends at LSN") != std::string::npos,
+			  "a log backup past a hole left out, named");
+		Check(Reason(h, "l0.trn").find("no full or differential backup among the files reaches") != std::string::npos,
+			  "a log backup before every base left out");
+		Check(!Reason(h, "lx.trn").empty() && Reason(h, "lf.trn").find("recovery fork point") != std::string::npos,
+			  "another fork's log backup, and one across a fork point, left out");
+	}
+	{
+		// A log backup that ends where a differential does (test/data/backup/log.trn and diff.bak): the same
+		// state; its base is the differential, its path itself; it comes after it.
+		auto d = Backup("d.bak", BackupKind::Differential, 11, At(1), 30, 10);
+		auto log = Log("l.trn", 12, At(1), 5, 30);
+		log.set.last_lsn = d.set.last_lsn;
+		log.set.checkpoint_lsn = d.set.checkpoint_lsn;
+		auto h = BuildHistory({log, d, Backup("f.bak", BackupKind::Full, 10, At(0), 10)});
+		Check(h.versions.size() == 3 && h.Last(h.versions[1]).paths.front() == "d.bak" && h.versions[2].IsLog() &&
+				  h.versions[2].diff != HistoryVersion::NONE &&
+				  PathOf(h, h.versions[2]) == std::vector<std::string>({"l.trn"}),
+			  "a log backup ending where a differential does: over it, after it");
+	}
+	{
+		// A striped log backup missing a family is left out, as any stripe.
+		auto h = BuildHistory({Backup("f.bak", BackupKind::Full, 10, At(0), 10), Log("l_1.trn", 11, At(1), 5, 20)});
+		auto half = Log("s_1.trn", 12, At(2), 20, 30);
+		half.set.family_count = 2;
+		auto h2 =
+			BuildHistory({Backup("f.bak", BackupKind::Full, 10, At(0), 10), Log("l_1.trn", 11, At(1), 5, 20), half});
+		Check(h.versions.size() == 2 && h2.versions.size() == 2 &&
+				  Reason(h2, "s_1.trn").find("2 files, 1 of them") != std::string::npos,
+			  "a striped log backup missing a family left out");
+	}
 
 	if (failures) {
 		std::cout << failures << " FAILED" << std::endl;

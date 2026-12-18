@@ -53,8 +53,31 @@ SELECT count(*) FROM mssql_backup_scan('test/data/backup/bulk_logged/bl_log_bulk
 ----
 is a log backup: it holds no data pages to read
 
-# A history leaves the log backups out: one version, the full.
-query IT
-SELECT snapshot_id, backup_type FROM mssql_backup_snapshots('test/data/backup/bulk_logged/*.[bt][ar][kn]');
+# Spec 090 C1: a history holds each log backup as a version over its base. The three log backups have the full's
+# CheckpointLSN (E25 §1) and finished within its second, so LastLSN orders them: the copy-only one first (its range
+# ends inside the next's), a version of its own and on no other's path; bl_log's path runs through bl_log_bulk.
+query ITTTT
+SELECT snapshot_id, backup_type, is_copy_only, is_default, log_files::VARCHAR
+FROM mssql_backup_snapshots('test/data/backup/bulk_logged/*.[bt][ar][kn]') ORDER BY snapshot_id;
 ----
-1	full
+1	full	false	true	NULL
+2	log	true	false	[test/data/backup/bulk_logged/bl_log_bulk_copy.trn]
+3	log	false	false	[test/data/backup/bulk_logged/bl_log_bulk.trn]
+4	log	false	false	[test/data/backup/bulk_logged/bl_log_bulk.trn, test/data/backup/bulk_logged/bl_log.trn]
+
+query I
+SELECT count(DISTINCT full_files::VARCHAR) FROM mssql_backup_snapshots('test/data/backup/bulk_logged/*.[bt][ar][kn]');
+----
+1
+
+# Listed, not read yet: chain mode recovers a log version from C2a on. Past every version, the full: the last one read
+# (is_default above).
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/bulk_logged/*.[bt][ar][kn]', 'dbo', 'loaded', version := 4);
+----
+version 4 is the state at the end of the log backup "test/data/backup/bulk_logged/bl_log.trn", which is not read yet
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_tables('test/data/backup/bulk_logged/*.[bt][ar][kn]', as_of := 'infinity'::TIMESTAMP);
+----
+true
