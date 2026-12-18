@@ -4,6 +4,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "pushdown/mssql_session_zone.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -28,6 +29,10 @@ constexpr int64_t LAST_NANOSECOND_YEAR = 2262;
 }  // namespace
 
 bool YearColumnOf(const MSSQLColumnInfo &column, YearColumn &out) {
+	return YearColumnOf(column, nullptr, out);
+}
+
+bool YearColumnOf(const MSSQLColumnInfo &column, ClientContext *context, YearColumn &out) {
 	const auto type = StringUtil::Lower(column.sql_type_name);
 	out = YearColumn();
 	if (type == "date") {
@@ -62,6 +67,10 @@ bool YearColumnOf(const MSSQLColumnInfo &column, YearColumn &out) {
 		out.first_year = 1900;
 		out.last_year = 2079;
 		return true;
+	}
+	if (type == "datetimeoffset" && context && column.duckdb_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+		out.declaration = "datetimeoffset(" + std::to_string(column.scale) + ")";
+		return SessionZoneYears(*context, out);
 	}
 	return false;
 }
@@ -171,7 +180,15 @@ bool YearSpansSql(const YearColumn &column, const std::string &column_sql, const
 			return false;
 		}
 	}
-	std::vector<std::string> parts;
+	// Each span's bounds first: a datetimeoffset's year can have no single start, which refuses the range before any
+	// bound is rendered (a rendered bound registers its parameter).
+	struct SpanBounds {
+		bool lower = false;
+		bool upper = false;
+		Value from;
+		Value below;
+	};
+	std::vector<SpanBounds> taken;
 	for (const auto &span : spans) {
 		// No value of the type lies in the span: it adds nothing to an OR.
 		if (span.first > column.last_year || span.last < column.first_year) {
@@ -179,14 +196,28 @@ bool YearSpansSql(const YearColumn &column, const std::string &column_sql, const
 		}
 		// A side is needed only where the type holds values past it: 1 January of `first` above the type's first
 		// value, of `last + 1` at or below its last.
-		const bool lower = span.first > column.first_year;
-		const bool upper = span.last < column.last_year;
-		std::string sql;
-		if (lower) {
-			sql = column_sql + " >= " + bound(YearStart(column, span.first));
+		SpanBounds bounds;
+		bounds.lower = span.first > column.first_year;
+		bounds.upper = span.last < column.last_year;
+		if (column.zone_year_start) {
+			if ((bounds.lower && !column.zone_year_start(span.first, bounds.from)) ||
+				(bounds.upper && !column.zone_year_start(span.last + 1, bounds.below))) {
+				return false;
+			}
+		} else {
+			bounds.from = bounds.lower ? YearStart(column, span.first) : Value();
+			bounds.below = bounds.upper ? YearStart(column, span.last + 1) : Value();
 		}
-		if (upper) {
-			const auto below = column_sql + " < " + bound(YearStart(column, span.last + 1));
+		taken.push_back(std::move(bounds));
+	}
+	std::vector<std::string> parts;
+	for (const auto &bounds : taken) {
+		std::string sql;
+		if (bounds.lower) {
+			sql = column_sql + " >= " + bound(bounds.from);
+		}
+		if (bounds.upper) {
+			const auto below = column_sql + " < " + bound(bounds.below);
 			sql = sql.empty() ? below : sql + " AND " + below;
 		}
 		if (sql.empty()) {

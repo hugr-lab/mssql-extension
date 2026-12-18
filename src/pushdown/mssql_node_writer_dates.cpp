@@ -6,9 +6,11 @@
 // (pushdown/mssql_year_range), so an index on it is sought: `year(x) = 2026` is `x >= '2026-01-01' AND x <
 // '2027-01-01'`. The other parts have no range and go as the function.
 //
-// Not taken: a datetimeoffset (DuckDB reads a TIMESTAMP WITH TIME ZONE, whose parts are the session TimeZone's, where
-// the server's are the stored offset's), a datetime2(7) read as TIMESTAMP_NS (a value past 2262 is NULL to DuckDB and
-// a year to the server: #806), a time part of a date (DATEPART(HOUR, date) is the server's 9810, DuckDB's 0).
+// A datetimeoffset's year compared with constants is a range too, its bounds the instants ICU casts local midnight to
+// in the session TimeZone (pushdown/mssql_session_zone): DuckDB reads a TIMESTAMP WITH TIME ZONE, whose parts are the
+// session TimeZone's, where the server's YEAR() is the stored offset's. Not taken: a datetimeoffset's part as a value,
+// a datetime2(7) read as TIMESTAMP_NS (a value past 2262 is NULL to DuckDB and a year to the server: #806), a time
+// part of a date (DATEPART(HOUR, date) is the server's 9810, DuckDB's 0).
 
 #include "pushdown/mssql_node_writer.hpp"
 
@@ -113,8 +115,8 @@ bool IntegerLiteralOf(const ParsedExpression &expr, int64_t &out) {
 	return literal.kind == LiteralKind::INTEGER && literal.TryGetInt64(out);
 }
 
-bool NodeWriter::DatePartColumn(const ParsedExpression &arg, DatePartSpecifier part, Operand &column,
-								YearColumn &years) {
+bool NodeWriter::DatePartColumn(const ParsedExpression &arg, DatePartSpecifier part, Operand &column, YearColumn &years,
+								ClientContext *zone_context) {
 	if (!WriteValue(arg, column)) {
 		return false;
 	}
@@ -122,7 +124,7 @@ bool NodeWriter::DatePartColumn(const ParsedExpression &arg, DatePartSpecifier p
 		return Veto("a date part of an expression " + arg.ToString());
 	}
 	const auto &info = *column.column;
-	if (!YearColumnOf(info, years)) {
+	if (!YearColumnOf(info, zone_context, years)) {
 		return Veto("a date part of a " + info.sql_type_name + " column");
 	}
 	if (info.duckdb_type.id() == LogicalTypeId::TIMESTAMP_NS) {
@@ -143,7 +145,8 @@ bool NodeWriter::WriteDatePart(const FunctionExpression &fn, Operand &out) {
 	}
 	Operand column;
 	YearColumn years;
-	if (!DatePartColumn(*arg, part, column, years)) {
+	// No zone: a datetimeoffset's part as a value is the session TimeZone's local time, not computed here.
+	if (!DatePartColumn(*arg, part, column, years, nullptr)) {
 		return false;
 	}
 	std::string value;
@@ -174,7 +177,8 @@ bool NodeWriter::WriteYearSpans(const ParsedExpression &arg, const std::vector<Y
 	written = false;
 	Operand column;
 	YearColumn years;
-	if (!DatePartColumn(arg, DatePartSpecifier::YEAR, column, years)) {
+	// A datetimeoffset's year: bounds ICU computes in the session TimeZone, through the rewrite's context.
+	if (!DatePartColumn(arg, DatePartSpecifier::YEAR, column, years, options_.context)) {
 		return false;
 	}
 	const auto bound = [&](const Value &value) { return TypedParameter(years.declaration, value); };

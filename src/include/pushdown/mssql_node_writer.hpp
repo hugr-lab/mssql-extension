@@ -601,11 +601,15 @@ private:
 	//! datetimeoffset (the session TimeZone's in DuckDB), not of a datetime2(7) read as TIMESTAMP_NS (#806)
 	//! (mssql_node_writer_dates.cpp).
 	bool WriteDatePart(const FunctionExpression &fn, Operand &out);
-	//! The column a date part takes, with its years; vetoes what WriteDatePart does not take.
-	bool DatePartColumn(const ParsedExpression &arg, DatePartSpecifier part, Operand &column, YearColumn &years);
+	//! The column a date part takes, with its years; vetoes what WriteDatePart does not take. A datetimeoffset only
+	//! with `zone_context` (its years the session TimeZone's, mssql_session_zone): the range, not a value.
+	bool DatePartColumn(const ParsedExpression &arg, DatePartSpecifier part, Operand &column, YearColumn &years,
+						ClientContext *zone_context);
 	//! #515: the year of `arg` within the spans as a range on the column, its bounds declared as the column is
-	//! (midnight on 1 January, exact there), so the server seeks an index on it. `written` false when no value of
-	//! the column's type lies in the spans: the caller writes the function form. False: vetoed.
+	//! (midnight on 1 January, exact there; a datetimeoffset's the instants local midnight is in the session
+	//! TimeZone), so the server seeks an index on it. `written` false when no value of the column's type lies in the
+	//! spans, or a datetimeoffset's year has no single start: the caller writes the function form (vetoed for a
+	//! datetimeoffset). False: vetoed.
 	bool WriteYearSpans(const ParsedExpression &arg, const std::vector<YearSpan> &spans, std::string &sql,
 						bool &written);
 	//! A constant of a declaration the vocabulary does not choose (a year bound): `@pN` or `CAST(literal AS …)`.

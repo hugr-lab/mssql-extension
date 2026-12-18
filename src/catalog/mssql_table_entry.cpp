@@ -17,6 +17,7 @@
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "mssql_functions.hpp"
+#include "pushdown/mssql_session_zone.hpp"
 #include "table_scan/table_scan.hpp"
 
 // Debug logging
@@ -166,9 +167,17 @@ TableFunction MSSQLTableEntry::GetScanFunction(ClientContext &context, unique_pt
 	// here gave plain VARCHAR after a SET while the cached entry still said
 	// MSSQL_NVARCHAR(n) -- a setting change applies through invalidation, as
 	// its documentation says.
+	bool has_timestamp_tz = false;
 	for (idx_t i = 0; i < mssql_columns_.size(); i++) {
 		catalog_bind_data->all_column_names.push_back(mssql_columns_[i].name);
 		catalog_bind_data->all_types.push_back(columns_.GetColumn(LogicalIndex(i)).Type());
+		has_timestamp_tz = has_timestamp_tz || catalog_bind_data->all_types.back().id() == LogicalTypeId::TIMESTAMP_TZ;
+	}
+	// A datetimeoffset's local time is ICU's: loaded here, before any expression over the column is bound (a cast
+	// bound before ICU is UTC), so what is pushed over it is computed as DuckDB computes it (mssql_session_zone).
+	if (has_timestamp_tz) {
+		mssql::RequireIcuForTimestampTz(context,
+										mssql_schema.name.GetIdentifierName() + "." + name.GetIdentifierName());
 	}
 
 	// Store extended column metadata for VARCHAR→NVARCHAR conversion (Spec 026)

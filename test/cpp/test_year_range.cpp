@@ -202,6 +202,48 @@ void TestNanosecondRounding() {
 	std::cout << "  PASS: TestNanosecondRounding" << std::endl;
 }
 
+//! A datetimeoffset's bounds come from the zone's resolver (ICU's, in the query's context: SessionZoneYears), here a
+//! stand-in at +01:00 that has no single start for 2027; without a context the column is not a year column.
+void TestSessionZoneBounds() {
+	YearColumn none;
+	ASSERT_TRUE(!YearColumnOf(Col("datetimeoffset", 3), none));
+	ASSERT_TRUE(!YearColumnOf(Col("datetimeoffset", 3), nullptr, none));
+
+	YearColumn zone;
+	zone.declaration = "datetimeoffset(3)";
+	zone.first_year = 1;
+	zone.last_year = 10000;
+	zone.zone_year_start = [](int64_t year, Value &start) {
+		if (year == 2027) {
+			return false;
+		}
+		const auto midnight = Timestamp::FromDatetime(Date::FromDate(static_cast<int32_t>(year), 1, 1), dtime_t(0));
+		start = Value::TIMESTAMPTZ(timestamp_tz_t(midnight.value - Interval::MICROS_PER_HOUR));
+		return true;
+	};
+	int rendered = 0;
+	const auto bound = [&](const Value &v) {
+		rendered++;
+		return "'" + v.ToString() + "'";
+	};
+	std::vector<YearSpan> spans;
+	std::string sql;
+	YearSpansOf(ExpressionType::COMPARE_EQUAL, 2025, spans);
+	ASSERT_TRUE(YearSpansSql(zone, "x", spans, bound, sql));
+	ASSERT_EQ(sql, std::string("(x >= '2024-12-31 23:00:00+00' AND x < '2025-12-31 23:00:00+00')"));
+	ASSERT_EQ(rendered, 2);
+	// 9999's upper side is 10000's start, a year the type holds east of UTC.
+	YearSpansOf(ExpressionType::COMPARE_LESSTHANOREQUALTO, 9999, spans);
+	ASSERT_TRUE(YearSpansSql(zone, "x", spans, bound, sql));
+	ASSERT_EQ(sql, std::string("(x < '9999-12-31 23:00:00+00')"));
+	// 2027 has no single start: the range is refused before any bound is rendered (each registers a parameter).
+	rendered = 0;
+	YearSpansIn({2025, 2026}, false, spans);
+	ASSERT_TRUE(!YearSpansSql(zone, "x", spans, bound, sql));
+	ASSERT_EQ(rendered, 0);
+	std::cout << "  PASS: TestSessionZoneBounds" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -210,6 +252,7 @@ int main() {
 	TestSpans();
 	TestSql();
 	TestNanosecondRounding();
+	TestSessionZoneBounds();
 	std::cout << "All year range tests passed" << std::endl;
 	return 0;
 }

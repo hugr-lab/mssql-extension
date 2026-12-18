@@ -75,7 +75,8 @@ Supported filter operations for pushdown:
 - **Mapped functions** inside predicates:
   - dates: `year`, `month`, `day`, `hour`, `minute`, `second` — not over a
     `datetimeoffset`, whose date parts the server takes in the value's own
-    offset and DuckDB in the session time zone. A **year compared with
+    offset and DuckDB in the session time zone (its year compared with
+    constants aside, below). A **year compared with
     constants** (`year(d) = 2026`, `extract(year FROM d) >= 2020`,
     `BETWEEN`, `IN`, `NOT IN`) is sent as a range on the column,
     `d >= '2026-01-01' AND d < '2027-01-01'`, so an index on `d` is sought;
@@ -91,7 +92,21 @@ Supported filter operations for pushdown:
     a microsecond before midnight, and the bounds follow it; its `month` and
     `day` are evaluated by DuckDB, since the server would take them from the
     unrounded value. `hour`, `minute`, `second` and `extract(…)` truncate in
-    DuckDB as on the server, and are pushed
+    DuckDB as on the server, and are pushed. A `datetimeoffset`'s **year
+    compared with constants** is sent as a range too, its bounds the instants
+    at which the year begins in the session time zone (`SET TimeZone`),
+    computed by DuckDB's ICU extension as DuckDB's own `year()` is:
+    `year(dto) = 2026` under `Europe/Berlin` is
+    `dto >= '2025-12-31 23:00 +00:00' AND dto < '2026-12-31 23:00 +00:00'`.
+    DuckDB evaluates it instead under a `Calendar` other than `gregorian`,
+    under `disable_timestamptz_casts`, and for a year whose start is not one
+    instant: where the zone's offset goes back within a day of it. Querying a
+    table with a `datetimeoffset` column loads ICU, as DuckDB does for a
+    `TIMESTAMP WITH TIME ZONE` function (a query sent whole loads it to write
+    the range); where it cannot be loaded, reading such a table is refused,
+    naming `icu`
+    ([#809](https://github.com/hugr-lab/mssql-extension/issues/809) would read
+    the column as a `TIMESTAMP` instead)
   - arithmetic: `+ - * %`, negation — over **exact numeric** operands whose
     result both sides compute identically. Left to DuckDB otherwise, so the
     answer is the one you would get without an attached server: a non-numeric
@@ -217,8 +232,10 @@ What goes to the server:
   `year`, `month`, `day`, `hour`, `minute`, `second` (and `date_part` /
   `extract` with one of them), as values `CAST(YEAR(d) AS bigint)` — DuckDB's
   `BIGINT` —, and a year compared with constants as a range on the column, as
-  in a filter above. Not of a `datetimeoffset` (the session time zone's in
-  DuckDB), of a `datetime2(7)` read as `TIMESTAMP_NS` (DuckDB rounds its `year` /
+  in a filter above (a `datetimeoffset`'s year compared with constants too, its
+  bounds the session time zone's). Not a `datetimeoffset`'s part as a value
+  (the session time zone's in DuckDB), of a `datetime2(7)` read as
+  `TIMESTAMP_NS` (DuckDB rounds its `year` /
   `month` / `day`, and reads a value past 2262 as `NULL`), or a
   time part of a `date` (the server refuses it). DuckDB's `hour` / `minute` /
   `second` / `date_part` of a `datetime2(0..3)` value outside 1677–2262 raise
