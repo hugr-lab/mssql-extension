@@ -32,6 +32,7 @@
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
+#include "pushdown/mssql_decimal_arithmetic.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
 #include "pushdown/mssql_vector_distance.hpp"
 #include "pushdown/mssql_year_range.hpp"
@@ -1294,6 +1295,11 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	}
 
 	std::string sql = ExpressionVocabulary::ApplyFunction(*mapping, encoded_args);
+	if (func_name == "*" && expr.GetReturnType().id() == LogicalTypeId::DECIMAL) {
+		// #515: a decimal product is the server's one digit wider, and DuckDB caps it at DECIMAL(18): cast to DuckDB's
+		// type, the same value and the same overflow (mssql_decimal_arithmetic).
+		sql = ExpressionVocabulary::Cast(sql, DecimalDeclaration(expr.GetReturnType()));
+	}
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeFunctionExpression: encoded %s -> %s", func_name.c_str(), sql.c_str());
 	return {sql, true};
 }

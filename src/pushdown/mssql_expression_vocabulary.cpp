@@ -736,14 +736,8 @@ bool DecimalArithmeticRefused(const std::string &name, const std::vector<Logical
 	const auto w2 = DecimalType::GetWidth(arg_types[1]);
 	const auto s1 = DecimalType::GetScale(arg_types[0]);
 	const auto s2 = DecimalType::GetScale(arg_types[1]);
-	// DuckDB types DECIMAL(w1,s1) * DECIMAL(w2,s2) as DECIMAL(w1 + w2,
-	// s1 + s2), but CAPS it at 18 when both factors fit 18 and the
-	// scale does too -- then raising an overflow where the server holds
-	// the value (99999999.99 squared in decimal(10,2)).
-	if (name == "*" && w1 <= 18 && w2 <= 18 && w1 + w2 > 18 && s1 + s2 < 18) {
-		why = "a decimal product DuckDB types as DECIMAL(18) not pushed (it overflows there first)";
-		return true;
-	}
+	// A product DuckDB caps at DECIMAL(18, s1 + s2) -- overflowing where the server's decimal(w1 + w2 + 1, …) holds
+	// the value -- is sent cast to DuckDB's type by the caller (#515, mssql_decimal_arithmetic): the same overflow.
 	// Past 38 digits the server reduces the result's SCALE, rounding the
 	// value, where DuckDB keeps it exact: decimal(19,4) * decimal(19,4) is
 	// decimal(38,7) there, DECIMAL(38,8) here (measured, PR C); the server's

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "catalog/mssql_column_info.hpp"
+#include "duckdb.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
@@ -552,9 +553,10 @@ int main() {
 	// Two levels down, and under QUALIFY's wrapper (a second level over s).
 	ExpectSortedInDuckDB("SELECT s.q FROM (SELECT d.q FROM (SELECT id / tiny AS q FROM t) d) s ORDER BY s.q LIMIT 1",
 						 "", "");
-	ExpectSortedInDuckDB("SELECT id, q FROM (SELECT id, id / tiny AS q FROM t) s QUALIFY row_number() OVER (ORDER BY id) "
-						 "<= 7 ORDER BY q DESC LIMIT 1",
-						 "", "");
+	ExpectSortedInDuckDB(
+		"SELECT id, q FROM (SELECT id, id / tiny AS q FROM t) s QUALIFY row_number() OVER (ORDER BY id) "
+		"<= 7 ORDER BY q DESC LIMIT 1",
+		"", "");
 	// ... and in a condition: a value only, never an operand outside its node.
 	ExpectVeto("SELECT s.q FROM (SELECT d.q FROM (SELECT id / tiny AS q FROM t) d) s WHERE s.q > 1");
 	// Beside a key the server's value is a value only.
@@ -584,14 +586,29 @@ int main() {
 		"SELECT TOP (1) [id] FROM [dbo].[t] WHERE (([amount] + @p0) > @p1)");  // a decimal: DuckDB computes it too
 	ExpectSql("SELECT id + 1 FROM t LIMIT 1", "SELECT TOP (1) ([id] + CAST(1 AS int)) AS [(id + 1)] FROM [dbo].[t]",
 			  false);
-	ExpectVeto("SELECT wide + wide FROM t LIMIT 1");				   // width 38: the server would round
-	ExpectVeto("SELECT mid * mid FROM t LIMIT 1");					   // p1 + p2 + 1 > 38: the server reduces the scale
-	ExpectVeto("SELECT amount * amount AS p FROM t LIMIT 1");		   // DuckDB's DECIMAL(18) product overflows first
-	ExpectVeto("SELECT id + amount FROM t LIMIT 1");				   // int + decimal: the promotions differ
-	ExpectVeto("SELECT id + 2.5 FROM t LIMIT 1");					   // not exact in int
-	ExpectVeto("SELECT name + 1 FROM t LIMIT 1");					   // not a number
-	ExpectVeto("SELECT amount % 2 FROM t LIMIT 1");					   // T-SQL % takes integers only (8117)
-	ExpectVeto("SELECT id FROM t WHERE amount * amount > 1 LIMIT 1");  // a decimal product's type differs
+	ExpectVeto("SELECT wide + wide FROM t LIMIT 1");  // width 38: the server would round
+	ExpectVeto("SELECT mid * mid FROM t LIMIT 1");	  // p1 + p2 + 1 > 38: the server reduces the scale
+	// #515: in DuckDB's type -- a product DuckDB caps at DECIMAL(18) cast to it, an int beside a decimal
+	// DECIMAL(10,0), 2.5 its own DECIMAL(2,1).
+	for (const auto &pushed : std::vector<std::pair<std::string, std::string>>{
+			 {"SELECT amount * amount AS p FROM t LIMIT 1", "DECIMAL(18,4)"},
+			 {"SELECT id + amount AS p FROM t LIMIT 1", "DECIMAL(13,2)"},
+			 {"SELECT id + 2.5 AS p FROM t LIMIT 1", "DECIMAL(12,1)"}}) {
+		WrittenQuery out;
+		std::string why;
+		if (!Write(pushed.first, out, why) || out.column_types[0].ToString() != pushed.second) {
+			std::cerr << "FAIL: " << pushed.first << " (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
+	ExpectSql("SELECT id FROM t WHERE amount * amount > 1 LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST(([amount] * [amount]) AS decimal(18,4)) > @p0)");
+	// A product of a value whose type the writer only guesses (a COALESCE with a constant, which DuckDB widens) is not
+	// cast to a guessed width (review of #515); nor an IN list whose common type passes 38 digits.
+	ExpectVeto("SELECT id FROM t WHERE coalesce(small, 1) * amount > 1 LIMIT 1");
+	ExpectVeto("SELECT id FROM t WHERE (coalesce(small, 1) + small) * amount > 1 LIMIT 1");
+	ExpectVeto("SELECT name + 1 FROM t LIMIT 1");	 // not a number
+	ExpectVeto("SELECT amount % 2 FROM t LIMIT 1");	 // T-SQL % takes integers only (8117)
 	ExpectVeto("SELECT -code FROM t LIMIT 1");
 	ExpectVeto("SELECT id + 1 AS x FROM t ORDER BY x LIMIT 1");	 // ORDER BY a computed column
 	ExpectVeto("SELECT id + 1 FROM t ORDER BY 1 LIMIT 1");
@@ -665,7 +682,8 @@ int main() {
 	ExpectVeto("SELECT CASE WHEN flag THEN NULL END AS c FROM t LIMIT 1");						  // no type at all
 	// COALESCE the same, through its NULL-consuming path (review of #761): DuckDB's rewriter folds a constants-only
 	// COALESCE before the writer, the parser here does not.
-	ExpectSql("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1", "SELECT TOP (1) COALESCE(NULL, @p0) AS [c] FROM [dbo].[t]");
+	ExpectSql("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE(NULL, @p0) AS [c] FROM [dbo].[t]");
 	ExpectParams("SELECT coalesce(NULL, 1) AS c FROM t LIMIT 1", "@p0 int");
 	ExpectParams("SELECT coalesce(1, 3000000000) AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
 	ExpectVeto("SELECT coalesce(NULL, NULL) AS c FROM t LIMIT 1");
@@ -679,7 +697,16 @@ int main() {
 			  "SELECT TOP (1) COALESCE([legacy], @p0) AS [COALESCE(legacy, 'x')] FROM [dbo].[t]");
 	ExpectServerCast("SELECT coalesce(legacy, 'x') FROM t LIMIT 1", "");
 	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE 2.0 END FROM t LIMIT 1");	// 2.0 widens DuckDB's type
-	ExpectVeto("SELECT id + 2.0 FROM t LIMIT 1");
+	{
+		// #515: 2.0 is DuckDB's DECIMAL(2,1), declared so: id + 2.0 is DECIMAL(12,1) on both sides.
+		WrittenQuery out;
+		std::string why;
+		if (!Write("SELECT id + 2.0 AS x FROM t LIMIT 1", out, why) ||
+			out.column_types[0] != LogicalType::DECIMAL(12, 1)) {
+			std::cerr << "FAIL: id + 2.0 (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
 	ExpectSql("SELECT id FROM t WHERE id = 2.0 LIMIT 1", "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([id] = @p0)");
 	ExpectSql("SELECT coalesce(name, 'none') AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) COALESCE([name], @p0) AS [c] FROM [dbo].[t]");
@@ -711,7 +738,10 @@ int main() {
 	ExpectSql("SELECT id FROM t WHERE id + 1 IS NULL LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (([id] + @p0) IS NULL)");
 	ExpectVeto("SELECT id FROM t WHERE name = code LIMIT 1");  // two collations: 468
-	ExpectVeto("SELECT id FROM t WHERE id = amount LIMIT 1");  // two types
+	// Two exact numeric types: compared exactly on both sides (#515).
+	ExpectSql("SELECT id FROM t WHERE id = amount LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([id] = [amount])");
+	ExpectVeto("SELECT id FROM t WHERE ratio = amount LIMIT 1");  // a double and a decimal
 	ExpectVeto("SELECT id FROM t WHERE name ILIKE 'x%' LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE name GLOB 'x*' LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE name LIKE 'x!%' ESCAPE '!' LIMIT 1");
@@ -1015,10 +1045,13 @@ int main() {
 		"SELECT t.id FROM t JOIN u ON t.id = u.t_id ORDER BY t.id",
 		"SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] INNER JOIN [dbo].[u] AS [r2] ON ([r1].[id] = [r2].[t_id]) "
 		"ORDER BY [r1].[id] ASC");
-	ExpectVeto("SELECT id FROM t JOIN u ON t.id = u.t_id");	  // id is in both
-	ExpectVeto("SELECT * FROM t JOIN u ON t.id = u.t_id");	  // two result columns named id
-	ExpectVeto("SELECT t.id FROM t JOIN u ON t.id = u.big");  // int = bigint: promotions differ
-	ExpectVeto("SELECT t.id FROM t JOIN t ON t.id = t.id");	  // two tables named t
+	ExpectVeto("SELECT id FROM t JOIN u ON t.id = u.t_id");	 // id is in both
+	ExpectVeto("SELECT * FROM t JOIN u ON t.id = u.t_id");	 // two result columns named id
+	// int = bigint: exact on both sides (#515).
+	ExpectSql(
+		"SELECT t.id FROM t JOIN u ON t.id = u.big",
+		"SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] INNER JOIN [dbo].[u] AS [r2] ON ([r1].[id] = [r2].[big])");
+	ExpectVeto("SELECT t.id FROM t JOIN t ON t.id = t.id");	 // two tables named t
 	ExpectVeto("SELECT t.id FROM t NATURAL JOIN u");
 	// SEMI / ANTI: EXISTS / NOT EXISTS ANDed to WHERE (not IN / NOT IN, which
 	// a NULL on the right would empty).
@@ -1073,7 +1106,16 @@ int main() {
 	ExpectSql("SELECT id FROM t WHERE -amount > 3 LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ((-[amount]) > @p0)");	// moved, but no overflow
 	ExpectVeto("SELECT id FROM t WHERE ratio + 1 > 5 LIMIT 1");	 // not moved, but a float sum is not pushed
-	ExpectVeto("SELECT -(amount + 700) AS x FROM t LIMIT 1");	 // the negation keeps the uncertainty
+	{
+		// #515: the constant is typed as DuckDB types it, so the negation has DuckDB's type too.
+		WrittenQuery out;
+		std::string why;
+		if (!Write("SELECT -(amount + 700) AS x FROM t LIMIT 1", out, why) ||
+			out.column_types[0] != LogicalType::DECIMAL(13, 2)) {
+			std::cerr << "FAIL: -(amount + 700) (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
 	{
 		WrittenQuery out;
 		std::string why;
@@ -1086,8 +1128,18 @@ int main() {
 	ExpectVeto("SELECT id FROM t WHERE id + 1 BETWEEN 2 AND 5 LIMIT 1");
 	ExpectSql("SELECT id FROM t WHERE id + id > 3 LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (([id] + [id]) > @p0)");
-	// A computed decimal carries DuckDB's type, or is not pushed.
-	ExpectVeto("SELECT amount + 700 AS a FROM t LIMIT 1");	// DECIMAL(13,2) there
+	// A computed decimal carries DuckDB's type, or is not pushed. #515: a literal is typed as DuckDB types it -- 700
+	// an INTEGER, DECIMAL(10,0) beside a decimal, declared `int` -- so `amount + 700` is DECIMAL(13,2) on both sides.
+	{
+		WrittenQuery out;
+		std::string why;
+		if (!Write("SELECT amount + 700 AS a FROM t LIMIT 1", out, why) ||
+			out.column_types[0] != LogicalType::DECIMAL(13, 2) || out.cast_types[0].id() != LogicalTypeId::INVALID ||
+			out.statement.find("([amount] + @p0) AS [a]") == std::string::npos) {
+			std::cerr << "FAIL: amount + 700 types (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
 	ExpectSql("SELECT id FROM t WHERE id + 1 > id LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (([id] + @p0) > [id])");  // beside a column: not moved
 	{
@@ -1100,17 +1152,75 @@ int main() {
 		}
 	}
 	{
-		// A product DuckDB types exactly (5 + 5 digits fit 18): the server's
-		// decimal(11,4) is read and cast to DuckDB's DECIMAL(10,4).
+		// #515: a decimal product is cast to DuckDB's type in the statement -- the server's decimal(11,4) is one
+		// digit wider -- and read as it, with no cast after the read.
 		WrittenQuery out;
 		std::string why;
 		if (!Write("SELECT small * small AS p FROM t LIMIT 1", out, why) ||
-			out.cast_types[0] != LogicalType::DECIMAL(10, 4) || out.column_types[0].id() != LogicalTypeId::INVALID) {
-			std::cerr << "FAIL: small * small is not cast back to DECIMAL(10,4) (" << why << ")\n";
+			out.column_types[0] != LogicalType::DECIMAL(10, 4) || out.cast_types[0].id() != LogicalTypeId::INVALID ||
+			out.statement.find("CAST(([small] * [small]) AS decimal(10,4)) AS [p]") == std::string::npos) {
+			std::cerr << "FAIL: small * small is not cast to DECIMAL(10,4) (" << why << ") " << out.statement << "\n";
 			failures++;
 		}
 	}
-	ExpectVeto("SELECT -(small * small) FROM t LIMIT 1");
+	{
+		// Its negation too, now its type is DuckDB's on the server.
+		WrittenQuery out;
+		std::string why;
+		if (!Write("SELECT -(small * small) AS n FROM t LIMIT 1", out, why) ||
+			out.column_types[0] != LogicalType::DECIMAL(10, 4)) {
+			std::cerr << "FAIL: -(small * small) (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
+	{
+		// #515: the writer's type of a value against DuckDB's own binder over the same columns -- literals beside
+		// exact numerics above all (an integer literal beside a decimal, a decimal literal's width, a negative one).
+		DuckDB db(nullptr);
+		Connection con(db);
+		con.Query(
+			"CREATE TABLE t (id INTEGER, amount DECIMAL(10,2), wide DECIMAL(38,10), mid DECIMAL(19,4), tiny "
+			"UTINYINT, small DECIMAL(5,2))");
+		const std::vector<std::string> exprs{
+			"amount + 1",		 "amount + 3000000000",	 "amount + 2.50", "amount * 2",
+			"small * 0.05",		 "tiny + 2.5",			 "id + 2.0",	  "1 - amount",
+			"amount - -1",		 "tiny * small",		 "mid + 1",		  "small * 1000000",
+			"id * amount",		 "amount + id + 1",		 "tiny + 1",	  "id - 3000000000",
+			"small * small * 2", "0.0001000000 * amount"};
+		int compared = 0;
+		for (const auto &expr : exprs) {
+			auto duck = con.Query("SELECT " + expr + " AS x FROM t");
+			WrittenQuery out;
+			std::string why;
+			if (duck->HasError() || !Write("SELECT " + expr + " AS x FROM t LIMIT 1", out, why)) {
+				continue;  // a veto, or nothing DuckDB binds: no type to compare
+			}
+			if (out.column_types[0].id() == LogicalTypeId::INVALID) {
+				continue;  // no type claimed: the server's describe types the column
+			}
+			compared++;
+			if (out.column_types[0] != duck->GetTypes()[0]) {
+				std::cerr << "FAIL: " << expr << ": ours " << out.column_types[0].ToString() << ", DuckDB "
+						  << duck->GetTypes()[0].ToString() << "\n";
+				failures++;
+			}
+		}
+		if (compared < 14) {
+			std::cerr << "FAIL: only " << compared << " literal shapes written\n";
+			failures++;
+		}
+	}
+	// Integers of two widths, an integer beside a decimal, a decimal literal: DuckDB's type (#515).
+	{
+		WrittenQuery out;
+		std::string why;
+		if (!Write("SELECT id + amount AS a, amount * 2 AS b, amount + 0.5 AS c FROM t LIMIT 1", out, why) ||
+			out.column_types[0] != LogicalType::DECIMAL(13, 2) || out.column_types[1] != LogicalType::DECIMAL(18, 2) ||
+			out.column_types[2] != LogicalType::DECIMAL(11, 2)) {
+			std::cerr << "FAIL: mixed exact types (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
 	// Doubles: compared, not computed -- + - * overflow on the server where
 	// DuckDB says inf (review of #396, one rule for both paths).
 	ExpectSql("SELECT id FROM t WHERE ratio > 1.5 LIMIT 1", "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([ratio] > @p0)");
@@ -1158,7 +1268,7 @@ int main() {
 	// ORDER BY without TOP in a derived table: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
 	ExpectSql("SELECT s.id FROM (SELECT id FROM t ORDER BY id) s",
 			  "SELECT [r1].[id] AS [id] FROM (SELECT [id] FROM [dbo].[t] ORDER BY [t].[id] ASC OFFSET 0 ROWS) AS [r1]");
-	ExpectVeto("SELECT s.a FROM (SELECT id FROM t) s(a)");			  // column aliases: not yet
+	ExpectVeto("SELECT s.a FROM (SELECT id FROM t) s(a)");	// column aliases: not yet
 	// A column read through a CAST cannot be keyed from outside; read bare it can.
 	ExpectSql(
 		"SELECT s.legacy FROM (SELECT legacy FROM t) s WHERE s.legacy = 'x'",
@@ -1256,15 +1366,15 @@ int main() {
 	// An integer constant outside int: BIGINT here, numeric(10,0) there
 	// (review of #399: only the upper bound was checked).
 	ExpectVeto("SELECT -3000000000 FROM t LIMIT 1");
-	ExpectVeto("SELECT 3000000000 FROM t LIMIT 1");									// two columns
+	ExpectVeto("SELECT 3000000000 FROM t LIMIT 1");	 // two columns
 	// An ORDER BY with no LIMIT in a subquery: `… OFFSET 0 ROWS` (1033 without it; the ORDER BY rule).
 	ExpectSql("SELECT id FROM t WHERE id IN (SELECT t_id FROM u ORDER BY t_id)",
 			  "SELECT [r1].[id] AS [id] FROM [dbo].[t] AS [r1] WHERE ([r1].[id] IN (SELECT [r2].[t_id] AS [t_id] FROM "
 			  "[dbo].[u] AS [r2] ORDER BY CASE WHEN [r2].[t_id] IS NULL THEN 1 ELSE 0 END, [r2].[t_id] ASC OFFSET 0 "
 			  "ROWS))");
-	ExpectVeto("SELECT id FROM t WHERE id > ANY (SELECT t_id FROM u)");				// not = ANY
-	ExpectVeto("SELECT id FROM t WHERE 0 < (SELECT max(u.t_id + t.id) FROM u)");	// an outer aggregate
-	ExpectVeto("SELECT sum((SELECT max(t_id) FROM u)) FROM t");						// 130 there
+	ExpectVeto("SELECT id FROM t WHERE id > ANY (SELECT t_id FROM u)");			  // not = ANY
+	ExpectVeto("SELECT id FROM t WHERE 0 < (SELECT max(u.t_id + t.id) FROM u)");  // an outer aggregate
+	ExpectVeto("SELECT sum((SELECT max(t_id) FROM u)) FROM t");					  // 130 there
 	ExpectSql(
 		"SELECT id FROM u WHERE label IN (SELECT legacy FROM t)",
 		"SELECT [r1].[id] AS [id] FROM [dbo].[u] AS [r1] WHERE ([r1].[label] IN (SELECT [r2].[legacy] AS [legacy] "

@@ -361,11 +361,35 @@ def esc(s):
 
 # --------------------------------------------------------------------------- gen
 
+#: `--duckdb-memory-limit`: a DuckDB size, checked before it reaches any SET.
+DUCKDB_SIZE = re.compile(r"^[0-9]+(\.[0-9]+)?\s*(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)$", re.IGNORECASE)
+
+
+def duckdb_limits(args):
+    """`SET memory_limit` / `SET threads` for every DuckDB session the harness starts (gen, load, each client's).
+
+    The sessions run with -no-init, so nothing from ~/.duckdbrc limits them; on a laptop a whole-database load or an
+    SF10 client session could otherwise take what the server next to it needs. Empty when neither flag is given.
+    """
+    s = []
+    memory_limit = getattr(args, "duckdb_memory_limit", None)
+    threads = getattr(args, "duckdb_threads", None)
+    if memory_limit:
+        if not DUCKDB_SIZE.match(memory_limit):
+            sys.exit(f"error: --duckdb-memory-limit {memory_limit!r} is not a size such as 8GB")
+        s.append(f"SET memory_limit = '{memory_limit}';")
+    if threads is not None:
+        if threads < 1:
+            sys.exit("error: --duckdb-threads must be at least 1")
+        s.append(f"SET threads = {int(threads)};")
+    return s
+
+
 def cmd_gen(args):
     out = pathlib.Path(args.data_dir) / f"sf{args.sf:g}"
     out.mkdir(parents=True, exist_ok=True)
     dbfile = out / "tpch.duckdb"
-    script = ["INSTALL tpch;", "LOAD tpch;", f"CALL dbgen(sf={args.sf});"]
+    script = duckdb_limits(args) + ["INSTALL tpch;", "LOAD tpch;", f"CALL dbgen(sf={args.sf});"]
     for t in TABLES:
         script.append(f"COPY {t} TO '{esc(str(out / (t + '.parquet')))}' (FORMAT parquet);")
     rc, text = run_cli(binary("A"), "\n".join(script) + "\n", {"password": ""}, database=str(dbfile))
@@ -536,7 +560,7 @@ def cmd_load(args):
     # and `trace` all address the same database.
     # No statement timeout: REORGANIZE and FULLSCAN statistics on a large lineitem
     # run for minutes.
-    s = ["LOAD mssql;", "SET mssql_query_timeout = 0;"]
+    s = duckdb_limits(args) + ["LOAD mssql;", "SET mssql_query_timeout = 0;"]
     s += recreate_database_statements(cfg, args)
     s.append(f"ATTACH '{esc(dsn(cfg, args.db, args.encrypt))}' AS t (TYPE mssql, remote_pushdown false);")
     s += create_table_statements(args)
@@ -601,9 +625,10 @@ def session_head(client, cfg, args):
     c = CLIENTS[client]
     # No statement timeout: at a large scale factor a query the server runs whole
     # may think for longer than the 30 s default before its first row.
-    return ["LOAD mssql;", "SET mssql_query_timeout = 0;",
-            f"ATTACH '{esc(dsn(cfg, args.db, args.encrypt))}' AS tpch (TYPE mssql{c['attach']});",
-            "USE tpch.dbo;"]
+    return duckdb_limits(args) + [
+        "LOAD mssql;", "SET mssql_query_timeout = 0;",
+        f"ATTACH '{esc(dsn(cfg, args.db, args.encrypt))}' AS tpch (TYPE mssql{c['attach']});",
+        "USE tpch.dbo;"]
 
 
 RUN_TIME = re.compile(r"Run Time \(s\): real ([0-9.]+)")
@@ -1120,7 +1145,7 @@ def write_oracle(cfg, args, data, out, queries, which):
     The paths go through esc() (issue #507 item 6): a --data-dir or --out
     holding a quote was a parse error.
     """
-    s = [f"CREATE VIEW {t} AS SELECT * FROM read_parquet('{esc(str(data / (t + '.parquet')))}');"
+    s = duckdb_limits(args) + [f"CREATE VIEW {t} AS SELECT * FROM read_parquet('{esc(str(data / (t + '.parquet')))}');"
          for t in TABLES]
     for q in queries:
         sql = read_query("duckdb", q, args.sf)
@@ -2705,7 +2730,7 @@ def drop_batch(target):
 def cmd_drop(args):
     """Drop the benchmark database: --db, or with --all every tpch_sf* database on the server."""
     cfg = server()
-    s = ["LOAD mssql;", "SET mssql_query_timeout = 0;",
+    s = duckdb_limits(args) + ["LOAD mssql;", "SET mssql_query_timeout = 0;",
          f"ATTACH '{esc(dsn(cfg, 'master', args.encrypt))}' AS m (TYPE mssql);"]
     if args.all:
         target = "SELECT name FROM sys.databases WHERE name LIKE N'tpch[_]sf%'"
@@ -2760,6 +2785,10 @@ def main():
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--warmup", type=int, default=1, help="untimed passes per session before the timed one")
     ap.add_argument("--timeout", type=int, default=7200, help="per session, seconds")
+    ap.add_argument("--duckdb-memory-limit", default=None,
+                    help="SET memory_limit in every DuckDB session the harness starts, e.g. 8GB")
+    ap.add_argument("--duckdb-threads", type=int, default=None,
+                    help="SET threads in every DuckDB session the harness starts")
     ap.add_argument("--out", default=str(HERE / "results"))
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--timings", default=None, help="report: the timings.csv to summarise")
