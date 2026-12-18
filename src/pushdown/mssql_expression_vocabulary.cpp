@@ -41,10 +41,28 @@ bool IsNaiveTimestampType(LogicalTypeId id) {
 	}
 }
 
+// The unit of a naive timestamp, in steps per second.
+int64_t NaiveTimestampSteps(LogicalTypeId id) {
+	switch (id) {
+	case LogicalTypeId::TIMESTAMP_SEC:
+		return 1;
+	case LogicalTypeId::TIMESTAMP_MS:
+		return 1000;
+	case LogicalTypeId::TIMESTAMP:
+		return 1000000;
+	default:
+		return 1000000000;
+	}
+}
+
 // A date-part extraction function: its result is invariant to the sub-second
-// precision an IsNaiveTimestampType->IsNaiveTimestampType cast changes, so
-// stripping that cast over the column argument and letting SQL Server apply the
-// extraction to the column's own DATETIME2 type is exact. This is the ONLY place
+// precision an IsNaiveTimestampType->IsNaiveTimestampType cast to a finer unit
+// changes, so stripping that cast over the column argument and letting SQL
+// Server apply the extraction to the column's own DATETIME2 type is exact. Not a
+// cast to a coarser unit: DuckDB 2.0 rounds it (half away from the epoch), so a
+// datetime2(7) read as TIMESTAMP_NS is in the next minute, day or year for
+// DuckDB in a unit's last half microsecond, where the server's part is the
+// stored value's (#515). This is the ONLY place
 // a temporal cast is stripped (spec 070 W1): in a comparison the same cast would
 // change which rows match (dt::DATE truncates the time; dt::TIME drops the date),
 // so a comparison operand keeps its cast and, being unencodable, falls to the
@@ -641,7 +659,8 @@ bool ExpressionVocabulary::IsDatePartFunction(const std::string &name) {
 }
 
 bool ExpressionVocabulary::IsNaiveTimestampCast(const LogicalType &source, const LogicalType &target) {
-	return IsNaiveTimestampType(target.id()) && IsNaiveTimestampType(source.id());
+	return IsNaiveTimestampType(target.id()) && IsNaiveTimestampType(source.id()) &&
+		   NaiveTimestampSteps(source.id()) <= NaiveTimestampSteps(target.id());
 }
 
 namespace {

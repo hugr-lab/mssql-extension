@@ -75,7 +75,23 @@ Supported filter operations for pushdown:
 - **Mapped functions** inside predicates:
   - dates: `year`, `month`, `day`, `hour`, `minute`, `second` — not over a
     `datetimeoffset`, whose date parts the server takes in the value's own
-    offset and DuckDB in the session time zone
+    offset and DuckDB in the session time zone. A **year compared with
+    constants** (`year(d) = 2026`, `extract(year FROM d) >= 2020`,
+    `BETWEEN`, `IN`, `NOT IN`) is sent as a range on the column,
+    `d >= '2026-01-01' AND d < '2027-01-01'`, so an index on `d` is sought;
+    `YEAR(d) = 2026` reads every row. The bounds are midnight on 1 January in
+    the column's own type (`date`, `datetime`, `smalldatetime`,
+    `datetime2(n)`), where midnight is exact; a year the type cannot hold
+    (`datetime` before 1753) is sent as `YEAR(…)`. DuckDB already turns
+    `year(d) = c` into such a range itself for a `date`, `datetime`,
+    `smalldatetime` or `datetime2(4..6)` column; the extension adds
+    `extract(year …)` and `datetime2(0..3)` / `datetime2(7)`. A
+    `datetime2(7)` read as `TIMESTAMP_NS` (the default) is rounded to the
+    microsecond by DuckDB's `year`, `month` and `day`, so its year turns half
+    a microsecond before midnight, and the bounds follow it; its `month` and
+    `day` are evaluated by DuckDB, since the server would take them from the
+    unrounded value. `hour`, `minute`, `second` and `extract(…)` truncate in
+    DuckDB as on the server, and are pushed
   - arithmetic: `+ - * %`, negation — over **exact numeric** operands whose
     result both sides compute identically. Left to DuckDB otherwise, so the
     answer is the one you would get without an attached server: a non-numeric
@@ -121,7 +137,8 @@ return different rows than DuckDB does (issue #242):
   DuckDB's `/` is always floating (`5/2 = 2.5`).
 - `date_diff`, `date_add`, `date_part` — their date-part argument is a T-SQL
   keyword, not a string literal. Write `year(col)` instead; DuckDB rewrites
-  `date_part('year', col)` to it anyway, and that form does push.
+  `date_part('year', col)` (`extract(year FROM col)`) to it anyway, and that
+  form does push.
 - `dayofweek`, `week` — `@@DATEFIRST`-dependent / non-ISO week numbering.
 - `%` on a `FLOAT`/`REAL` column — the operator itself maps, but T-SQL's
   modulo rejects approximate-numeric operands.
@@ -195,7 +212,18 @@ What goes to the server:
   frames; and `QUALIFY`;
 - subqueries in `FROM`, `IN` / `EXISTS` / scalar subqueries (correlated too),
   `WITH` (CTEs), and set operations nested in a subquery or a CTE (at a
-  statement's top level each side is pushed and DuckDB combines them).
+  statement's top level each side is pushed and DuckDB combines them);
+- date parts of a `date`, `datetime`, `smalldatetime` or `datetime2` column:
+  `year`, `month`, `day`, `hour`, `minute`, `second` (and `date_part` /
+  `extract` with one of them), as values `CAST(YEAR(d) AS bigint)` — DuckDB's
+  `BIGINT` —, and a year compared with constants as a range on the column, as
+  in a filter above. Not of a `datetimeoffset` (the session time zone's in
+  DuckDB), of a `datetime2(7)` read as `TIMESTAMP_NS` (DuckDB rounds its `year` /
+  `month` / `day`, and reads a value past 2262 as `NULL`), or a
+  time part of a `date` (the server refuses it). DuckDB's `hour` / `minute` /
+  `second` / `date_part` of a `datetime2(0..3)` value outside 1677–2262 raise
+  an error (they go through `TIMESTAMP_NS`); sent whole, the server answers
+  them.
 
 Anything without an exact T-SQL equivalent is left to DuckDB, and a
 statement that cannot go whole is split: each part that can is pushed on its
