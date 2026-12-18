@@ -832,7 +832,8 @@ files too, with no `ATTACH`, reading each one's header only.
 The `ATTACH` reads every file's header, one after another, and the default version's pages; nothing
 else until a version is read. Left out with a WARNING in `duckdb_logs`: a log backup no base reaches
 (one before every full among the files, or past a gap in the log backups with no full or differential
-after the gap and before it; one across a restore's recovery fork point), a differential whose full is
+after the gap and before it; one across a restore's recovery fork point, and those after it until a full
+or differential taken after the restore is among the files), a differential whose full is
 not among the files, a striped backup missing a file, a copy of a file beside it (the same backup, read
 once), a file, filegroup or partial backup (it is no state of the whole database; the WARNING names its
 files), a file that is not a backup the reader reads (one still being written or copied in, appended
@@ -852,10 +853,11 @@ rewritten makes its version a new one. A version named by number or time (or the
 its end, through the catalog or a file function on its name alike: a refresh meanwhile reaches the next
 query, in a transaction or not. `snapshot_version` / `snapshot_time` choose
 a version by its backups, which it stays across a refresh (if its files are gone, the latest is read,
-with a WARNING). A version's number is its place among the files, so a backup added that
-finished earlier than others (a full found for a differential left out, say) moves the later ones, and
-an importer resuming by number would skip it; one resuming by the files it applied, or by time with a
-look for versions that arrived late, does not. The headers are read 64 files at a time.
+with a WARNING). A version's number is its place among the versions of the files listed now, so a
+backup added that finished earlier than others (a full found for a differential left out, say) moves
+the later ones, as do log backups among the files, which are versions in that order too; an importer
+resuming by number would skip it, and one resuming by the files it applied, or by time with a look for
+versions that arrived late, does not. The headers are read 64 files at a time.
 
 | ATTACH option | Description |
 |---|---|
