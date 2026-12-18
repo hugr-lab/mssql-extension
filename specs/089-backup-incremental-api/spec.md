@@ -6,8 +6,8 @@ lake-mode reader and the Parquet export), which DQ-52 had already cut down; that
 085, 088 and 090 (restore mode built; chain mode planned there). Markers and source abbreviations as in
 085 (DuckLake as `DL/`, DuckDB as `DD/`); the owner's decisions as DQ-nn
 ([decisions.md](../085-backup-reader-core/decisions.md)). Reviewed on #802 (oluies, 2026-12-17): its twelve
-findings are folded in, each marked "review of #802"; so are those of its second review (2026-12-18),
-marked "second review of #802".
+findings are folded in, each marked "review of #802"; so are those of its second and third reviews (2026-12-18),
+marked "second review of #802" and "third review of #802".
 
 ## Summary
 
@@ -139,11 +139,15 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     removed and added again under its key) is dropped from the set: no statement touches its row, and
     `__history` does not log it. A keyless move stays, for its new rid, and is not logged either (D10).
   - **A TRUNCATE or a SWITCH OUT** (`table_truncated`, `partition_switched_out`) is applied first, as
-    DQ-49 says. The rows it removed come from the feed, which lists them on the removed side (the older
-    state's pages the table no longer lists) and marks each with its cause, `truncate` or `switch_out`
-    (`_mssql_cause`, § The change feed), by the rule the two events use: a rowset the table kept whose
-    pages a TRUNCATE dropped, of the whole table or of some partitions (`WITH (PARTITIONS …)`), and one
-    another table holds in Q. Rowsets, not partition numbers: `table_truncated` numbers partitions in Q
+    DQ-49 says. The rows it removed come from the feed, which marks each with its cause, `truncate` or
+    `switch_out` (`_mssql_cause`, § The change feed), by the rule the two events use: a rowset the table
+    kept whose pages a TRUNCATE dropped, of the whole table or of some partitions (`WITH (PARTITIONS …)`;
+    the signal is the rowset's allocation, its IAM chain or its first page another, `Truncated` in
+    `backup_schema_changes.cpp`), and one another table holds in Q. The feed lists **every** row P had in
+    such a rowset as removed, whether or not Q lists the same page ids again: a reload in the same step
+    often gets the freed pages back, and a row of P on such a page must not pair, by rid or by key, with
+    the reload's row that took its place. Q's rows in a truncated rowset are listed as added, none paired
+    (third review of #802). Rowsets, not partition numbers: `table_truncated` numbers partitions in Q
     and `partition_switched_out` in P, and a SPLIT or MERGE renumbers them. The marked rows are matched
     to the live rows by key, or by `_mssql_rid` in a keyless table. The partition function is never
     evaluated in the lake: DuckDB compares a string by its bytes, not under the column's collation, and
@@ -352,7 +356,7 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   | column | meaning |
   |---|---|
   | `_mssql_op` | `insert` / `update_preimage` / `update_postimage` / `delete` (DQ-47's names) |
-  | `_mssql_cause` | NULL, or `truncate` / `switch_out` / `reload`: the event behind a change |
+  | `_mssql_cause` | NULL, or the event behind a change: `truncate` / `switch_out` as the feed marks the rows (§ The change feed), `reload` for a table the step compares by D7 (a `table_reload`, a history break) |
   | `_mssql_backup_set`, `_mssql_lsn`, `_mssql_time` | Q's backup set, LastLSN and finish time |
   | the table's columns | the new values for `insert` / `update_postimage`, the old ones for `update_preimage` / `delete` |
 
@@ -503,9 +507,12 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
 - **`_mssql_cause`** on `table_changes`' rows: `truncate` or `switch_out` on a removed row whose
   rowset a TRUNCATE emptied or a SWITCH OUT took, by the rowset rule `schema_changes` reports
   `table_truncated` and `partition_switched_out` by; else NULL. The collector knows each page's rowset.
-  The applier takes those events' rows by it (D3), never by evaluating the partition function in the
-  lake, and never by partition number, which a SPLIT or MERGE in the step renumbers (second review of
-  #802).
+  Such a rowset is read whole on both sides, not page by page: every row P had in it is removed, every
+  row Q has in a truncated one added, and none of them paired, though a reload in the step may reuse the
+  freed page ids (third review of #802). The applier takes those events' rows by it (D3), never by
+  evaluating the partition function in the lake, and never by partition number, which a SPLIT or MERGE in
+  the step renumbers (second review of #802). Only these two values: `__history`'s `reload` is the
+  applier's (D10).
 - **Clustered columnstore row changes** (088 D7, the evidence measured on E11). Between two states the
   changed rows are:
   - the rows of rowgroups that appeared, disappeared or became TOMBSTONE;
@@ -719,7 +726,8 @@ D3's statements, a compaction and a re-attach on one, its files encrypted
   - a row deleted while another is updated to its values, in a keyless table (the tie: "as of" right);
   - keys updated only in case under a CI collation and only in trailing zero bytes in a binary key
     (`mirror` right; `accumulate` archives the old form, D3);
-  - a TRUNCATE and the same keys loaded again in one step (the purged rows kept, logged once, D3);
+  - a TRUNCATE and the same keys loaded again in one step (the purged rows kept, logged once, D3),
+    once on a small table whose reload is checked to reuse a freed page (third review of #802);
   - a SWITCH OUT and a partition TRUNCATE taken by `_mssql_cause` (D3): a string partitioning column
     under a CI collation, NULLs, RANGE LEFT and RIGHT, a SPLIT in the same step that renumbers the
     partitions; and a partition switched out to a table dropped in the same step (plain deletes, D3);
