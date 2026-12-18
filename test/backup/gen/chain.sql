@@ -9,6 +9,8 @@
 --              committed at c04) and T2's (open at c09, rolled back after it)
 --   h_load     an empty heap T0 loads WITH (TABLOCK) (page images) before c00's full: undone there, committed after; its
 --              pages the full's copies, which no differential over it holds
+--   t0_upd     a clustered table T0 updates in place before c00's full (undone there, committed after) and nothing writes
+--              again until c05's shrink: its changed rows' pages are the full's copies, in no differential before c06
 --   h          a heap: committed changes and T1's
 --   h_rebuild  a heap REBUILT at c04 and twice at c05: every row moved (a delete and an insert of each, DQ-47)
 --   h_shrink   a heap allocated past filler, moved by c05's shrink once filler is dropped
@@ -41,6 +43,7 @@ CREATE TABLE dbo.h_rebuild (id int NOT NULL, v int NOT NULL, pad char(100) NOT N
 CREATE TABLE dbo.h_shrink (id int NOT NULL, v int NOT NULL, pad char(100) NOT NULL);
 CREATE TABLE dbo.h_slots (id int NOT NULL, v int NOT NULL, note varchar(40) NOT NULL);
 CREATE TABLE dbo.h_load (id int NOT NULL, v int NOT NULL, pad char(100) NOT NULL);
+CREATE TABLE dbo.t0_upd (id int NOT NULL PRIMARY KEY, v int NOT NULL, pad char(100) NOT NULL);
 CREATE TABLE dbo.lob_t (id int NOT NULL PRIMARY KEY, doc varchar(max) NULL);
 CREATE TABLE dbo.quiet (id int NOT NULL PRIMARY KEY, v int NOT NULL);
 CREATE TABLE dbo.cci (id int NOT NULL, v int NOT NULL, s varchar(20) NOT NULL);
@@ -60,6 +63,8 @@ WITH n AS (SELECT TOP (40) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM 
 INSERT INTO dbo.lob_t SELECT i, CASE WHEN i % 4 = 0 THEN NULL WHEN i % 2 = 0 THEN REPLICATE(CAST(CONCAT('lob ', i, ' ') AS varchar(max)), 2000) ELSE CONCAT('short ', i) END FROM n;
 WITH n AS (SELECT TOP (100) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
 INSERT INTO dbo.quiet SELECT i, i FROM n;
+WITH n AS (SELECT TOP (300) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+INSERT INTO dbo.t0_upd SELECT i, i, 'u' FROM n;
 WITH n AS (SELECT TOP (3000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects a CROSS JOIN sys.all_objects b)
 INSERT INTO dbo.cci SELECT i, i % 97, CONCAT('c', i % 13) FROM n;
 GO

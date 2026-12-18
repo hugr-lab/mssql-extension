@@ -41,10 +41,17 @@ std::vector<Column> Columns() {
 			{"backup_type", LogicalType::VARCHAR},
 			{"is_copy_only", LogicalType::BOOLEAN},
 			{"backup_start_date", LogicalType::TIMESTAMP},
+			// Spec 089: the LSNs and the family GUID an importer's registry keeps per version, its last backup's (the
+			// differential's for a differential), in mssql_backup_info's order.
+			{"first_lsn", LogicalType::DECIMAL(25, 0)},
+			{"last_lsn", LogicalType::DECIMAL(25, 0)},
 			{"checkpoint_lsn", LogicalType::DECIMAL(25, 0)},
+			{"database_backup_lsn", LogicalType::DECIMAL(25, 0)},
+			{"differential_base_lsn", LogicalType::DECIMAL(25, 0)},
 			{"backup_set_guid", LogicalType::UUID},
 			{"differential_base_guid", LogicalType::UUID},
 			{"recovery_fork_id", LogicalType::UUID},
+			{"family_guid", LogicalType::UUID},
 			{"history_break", LogicalType::BOOLEAN},
 			{"is_default", LogicalType::BOOLEAN},
 			{"database_name", LogicalType::VARCHAR},
@@ -58,6 +65,11 @@ Value Timestamp(const MtfDate &d) {
 		return Value(LogicalType::TIMESTAMP);
 	}
 	return Value::TIMESTAMP(d.year, d.month, d.day, d.hour, d.minute, d.second, 0);
+}
+
+//! An LSN in RESTORE HEADERONLY's numeric form; NULL when zero (not recorded).
+Value LsnOrNull(const Lsn &lsn) {
+	return lsn.IsZero() ? Value(LogicalType::DECIMAL(25, 0)) : LsnValue(lsn);
 }
 
 Value Uuid(const Guid &guid) {
@@ -119,11 +131,16 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		row.push_back(Value(v.IsLog() ? "log" : v.IsDifferential() ? "differential" : "full"));
 		row.push_back(Value::BOOLEAN(last.is_copy_only));
 		row.push_back(Timestamp(last.backup_start_date));
-		row.push_back(last.checkpoint_lsn.IsZero() ? Value(LogicalType::DECIMAL(25, 0))
-												   : LsnValue(last.checkpoint_lsn));
+		row.push_back(LsnOrNull(last.first_lsn));
+		row.push_back(LsnOrNull(last.last_lsn));
+		row.push_back(LsnOrNull(last.checkpoint_lsn));
+		row.push_back(LsnOrNull(last.database_backup_lsn));
+		row.push_back(v.IsDifferential() && !v.IsLog() ? LsnOrNull(last.differential_base_lsn)
+													   : Value(LogicalType::DECIMAL(25, 0)));
 		row.push_back(Uuid(last.backup_set_guid));
 		row.push_back(v.IsDifferential() && !v.IsLog() ? Uuid(last.differential_base_guid) : Value(LogicalType::UUID));
 		row.push_back(Uuid(last.recovery_fork_id));
+		row.push_back(Uuid(last.family_guid));
 		row.push_back(Value::BOOLEAN(v.history_break));
 		row.push_back(Value::BOOLEAN(v.number == default_version));
 		row.push_back(last.database_name.empty() ? Value(LogicalType::VARCHAR) : Value(last.database_name));

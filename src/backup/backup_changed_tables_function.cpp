@@ -1,0 +1,696 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB MSSQL Extension
+//
+// backup/backup_changed_tables_function.cpp
+//
+// Spec 089 PR 1a (task 2): mssql_backup_changed_tables -- the tables with any change between two states of a backup
+// history, so an importer reads the row changes of those alone, not of every table of a database. [DuckDB]
+//===----------------------------------------------------------------------===//
+
+#include "backup/backup_changes_function.hpp"
+#include "backup/backup_function_common.hpp"
+#include "backup/backup_fuzzy.hpp"
+#include "backup/backup_opened.hpp"
+#include "backup/backup_schema_changes.hpp"
+#include "backup/backup_system_tables.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
+#include "mssql_function_docs.hpp"
+#include "mssql_reserved_bytes.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace duckdb {
+namespace mssql {
+namespace backup {
+
+namespace {
+
+constexpr const char *FUNCTION = "mssql_backup_changed_tables";
+
+//! Candidate pages a unit of work reads the headers of (as the change listing cuts its pages).
+constexpr size_t CHUNK_PAGES = 64;
+
+struct ChangedTablesBindData : public TableFunctionData {
+	vector<std::string> paths, diff;
+	Value start, end;
+	int8_t strict_layout = -1;	// spec 097 D2
+	bool recovery = false;		// the call's recovery :=, else an attached name's ATTACH option
+
+	unique_ptr<FunctionData> Copy() const override {
+		auto copy = make_uniq<ChangedTablesBindData>();
+		copy->paths = paths;
+		copy->diff = diff;
+		copy->start = start;
+		copy->end = end;
+		copy->strict_layout = strict_layout;
+		copy->recovery = recovery;
+		return std::move(copy);
+	}
+	bool Equals(const FunctionData &other_p) const override {
+		const auto &other = other_p.Cast<ChangedTablesBindData>();
+		auto same = [](const Value &a, const Value &b) {
+			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
+		};
+		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
+			   strict_layout == other.strict_layout && recovery == other.recovery;
+	}
+	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
+	bool SupportStatementCache() const override {
+		return false;
+	}
+};
+
+//! A table of either state, as the listing judges it.
+struct TableWork {
+	int32_t object_id = 0;	// the newer state's; the older's for a table the newer state no longer has
+	std::string schema_name, name, type;
+	bool is_ms_shipped = false;
+	const CatalogTable *new_table = nullptr;  // in the newer state's model; none: dropped
+	const CatalogTable *old_table = nullptr;  // in the older state's; none: created
+	//! Created, reloaded (schema_changes' table_reload), or across a history break: its content whole.
+	bool reload = false;
+	std::vector<std::string> events;  // its schema_changes change_types, in their order
+	//! Pages known changed without a read: the newer pages the older table does not list and the older pages the
+	//! newer table no longer lists; under recovery the pages the newer state's tail changes, estimated; a reload's
+	//! pages, both states'.
+	uint64_t known = 0;
+	//! The newer state's tail has records of its units (under recovery: its redo writes past W).
+	bool tail = false;
+	//! The pages both tables list that may have changed, their headers read by the units of work.
+	std::vector<PagePointer> candidates;
+	//! Those of them written at or past W, or whose liveness differs between the states.
+	std::atomic<uint64_t> changed{0};
+	//! Its units of work not yet read: the last one read lets `candidates` go.
+	std::atomic<size_t> pending{0};
+	//! Why its page lists could not be read: listed as changed, its pages unknown.
+	std::string unlisted;
+};
+
+struct Chunk {
+	size_t table = 0;
+	size_t begin = 0, end = 0;
+};
+
+struct ChangedTablesState : public GlobalTableFunctionState {
+	TwoStates states;
+	std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
+	const PageStore *old_store = nullptr;
+	const PageStore *new_store = nullptr;
+	//! The older state's W (RecoveredBackup::watermark), or its tail's start without recovery (spec 089 D2).
+	Lsn watermark;
+	bool recovery = false;
+	std::vector<std::unique_ptr<TableWork>> tables;
+	std::atomic<size_t> next_table{0};
+	std::mutex lock;  // chunks, next_chunk, memory, held
+	std::vector<Chunk> chunks;
+	size_t next_chunk = 0;
+	//! The candidate lists' memory, reserved with DuckDB as they are made.
+	std::unique_ptr<ReservedBytes> memory;
+	uint64_t held = 0;
+	std::atomic<size_t> active{0};
+	std::atomic<bool> finished{false};
+	vector<vector<Value>> rows;	 // made by the task that leaves last, which returns them
+	idx_t max_threads = 1;
+
+	idx_t MaxThreads() const override {
+		return max_threads;
+	}
+};
+
+struct ChangedTablesLocal : public LocalTableFunctionState {
+	bool entered = false;
+	bool done = false;
+	bool returns = false;  // the task that makes the rows and returns them
+	size_t next_row = 0;
+};
+
+vector<std::pair<std::string, LogicalType>> Columns() {
+	return {{"object_id", LogicalType::INTEGER},
+			{"schema_name", LogicalType::VARCHAR},
+			{"name", LogicalType::VARCHAR},
+			{"type", LogicalType::VARCHAR},
+			{"is_ms_shipped", LogicalType::BOOLEAN},
+			{"row_changes", LogicalType::BOOLEAN},
+			{"schema_events", LogicalType::LIST(LogicalType::VARCHAR)},
+			{"est_pages", LogicalType::BIGINT},
+			{"status", LogicalType::VARCHAR},
+			{"reason", LogicalType::VARCHAR}};
+}
+
+unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+							  vector<Identifier> &names) {
+	auto data = make_uniq<ChangedTablesBindData>();
+	data->paths = PathsOf(input.inputs[0], FUNCTION);
+	data->recovery = RecoveryParameterOf(context, input.named_parameters,
+										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
+	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
+	data->strict_layout = BackupAtOf(input.named_parameters, FUNCTION).strict_layout;
+	for (const auto &kv : input.named_parameters) {
+		if (kv.first == "start_version") {
+			data->start = kv.second;
+		} else if (kv.first == "end_version") {
+			data->end = kv.second;
+		}
+	}
+	if (!data->diff.empty() && (!data->start.IsNull() || !data->end.IsNull())) {
+		throw InvalidInputException(
+			"%s: diff := names its two states (the full, and the full with the differential): start_version / "
+			"end_version do not go beside it",
+			FUNCTION);
+	}
+	for (const auto &column : Columns()) {
+		names.emplace_back(column.first);
+		return_types.push_back(column.second);
+	}
+	return std::move(data);
+}
+
+bool PageLess(const PagePointer &x, const PagePointer &y) {
+	return x.file != y.file ? x.file < y.file : x.page < y.page;
+}
+
+//! The pages the IAM chains of `t`'s base units (its in-row, LOB and row-overflow data; no nonclustered index's)
+//! list through `store`, sorted, each once.
+std::vector<PagePointer> TablePages(const PageStore &store, const CatalogTable &t) {
+	std::vector<PagePointer> pages;
+	for (const auto &u : t.units) {
+		if (u.index_id <= 1) {
+			auto unit = UnitPages(store, u.unit);
+			pages.insert(pages.end(), unit.begin(), unit.end());
+		}
+	}
+	std::sort(pages.begin(), pages.end(), PageLess);
+	pages.erase(
+		std::unique(pages.begin(), pages.end(),
+					[](const PagePointer &x, const PagePointer &y) { return x.file == y.file && x.page == y.page; }),
+		pages.end());
+	return pages;
+}
+
+//! Whether recovery set the allocation of page `p` in `stage` (its PFS byte, the tail's changes of it redone and
+//! undone): a page whose liveness may differ from the copies'.
+bool AllocationRecovered(const RecoveredBackup *stage, const PagePointer &p) {
+	return stage && stage->pages.allocated.count(RecoveredPages::Key(p.file, p.page));
+}
+
+//! The tables of the two states, each with its events: every table of the newer state's model (an ATTACH's filters
+//! applied), and those of the older state's it no longer has. A table is the same table by its object id, by its name
+//! across a history break.
+void FindTables(ChangedTablesState &state, const std::vector<SchemaChange> &changes) {
+	const CatalogModel &new_model = state.states.new_catalog->Model();
+	const CatalogModel &old_model = state.states.old_catalog->Model();
+	const bool history_break = state.states.history_break;
+	std::map<int32_t, size_t> by_new_id, by_old_id;
+	std::map<std::pair<std::string, std::string>, const CatalogTable *> old_by_name;
+	for (const auto &t : old_model.tables) {
+		old_by_name[std::make_pair(t.schema_name, t.name)] = &t;
+	}
+	std::map<int32_t, const CatalogTable *> old_by_id;
+	for (const auto &t : old_model.tables) {
+		old_by_id[t.object_id] = &t;
+	}
+	std::map<const CatalogTable *, bool> matched;
+	for (const auto &t : new_model.tables) {
+		auto work = make_uniq<TableWork>();
+		work->object_id = t.object_id;
+		work->schema_name = t.schema_name;
+		work->name = t.name;
+		work->type = t.type;
+		work->is_ms_shipped = t.is_ms_shipped;
+		work->new_table = &t;
+		if (history_break) {
+			auto o = old_by_name.find(std::make_pair(t.schema_name, t.name));
+			work->old_table = o == old_by_name.end() ? nullptr : o->second;
+		} else {
+			auto o = old_by_id.find(t.object_id);
+			work->old_table = o == old_by_id.end() ? nullptr : o->second;
+		}
+		if (work->old_table) {
+			matched[work->old_table] = true;
+		}
+		work->reload = history_break || !work->old_table;
+		by_new_id[t.object_id] = state.tables.size();
+		state.tables.push_back(std::move(work));
+	}
+	for (const auto &t : old_model.tables) {
+		if (matched.count(&t)) {
+			continue;
+		}
+		auto work = make_uniq<TableWork>();
+		work->object_id = t.object_id;
+		work->schema_name = t.schema_name;
+		work->name = t.name;
+		work->type = t.type;
+		work->is_ms_shipped = t.is_ms_shipped;
+		work->old_table = &t;
+		by_old_id[t.object_id] = state.tables.size();
+		state.tables.push_back(std::move(work));
+	}
+	// A table's events: a drop is the older state's table's; every other event names the newer state's.
+	for (const auto &c : changes) {
+		if (c.object_type == "view") {
+			continue;
+		}
+		const bool dropped = c.change_type == "table_dropped";
+		const auto &ids = dropped ? by_old_id : by_new_id;
+		auto it = ids.find(c.object_id);
+		if (it == ids.end()) {
+			continue;  // an object of no listed table (an indexed view's, one an ATTACH's filters leave out)
+		}
+		TableWork &t = *state.tables[it->second];
+		t.events.push_back(c.change_type);
+		t.reload = t.reload || c.change_type == "table_reload" || c.change_type == "table_created";
+	}
+}
+
+//! The bytes the listing holds outside DuckDB's buffers -- the tables' page lists while a task compares them, the
+//! candidate lists until their units are read -- changed by `delta`, and reserved with DuckDB (D17).
+void Account(ChangedTablesState &state, int64_t delta) {
+	std::lock_guard<std::mutex> guard(state.lock);
+	state.held = delta < 0 ? state.held - std::min<uint64_t>(state.held, static_cast<uint64_t>(-delta))
+						   : state.held + static_cast<uint64_t>(delta);
+	state.memory->Hold(state.held);	 // a shrink is never refused
+}
+
+//! A task's page lists of one table, reserved while it holds them.
+struct ListBytes {
+	explicit ListBytes(ChangedTablesState &state) : state(state) {}
+	~ListBytes() {
+		if (bytes > 0) {
+			try {
+				Account(state, -static_cast<int64_t>(bytes));
+			} catch (...) {	 // NOLINT: a shrink is never refused; nothing may leave a destructor
+			}
+		}
+	}
+	void Add(const std::vector<PagePointer> &pages) {
+		const uint64_t more = pages.capacity() * sizeof(PagePointer);
+		Account(state, static_cast<int64_t>(more));
+		bytes += more;
+	}
+	ChangedTablesState &state;
+	uint64_t bytes = 0;
+};
+
+//! Spec 089 D2, under recovery: whether a state's tail holds records of `table`'s base units, the pages they touch
+//! (estimated) added to `t.known`. The newer state's redo writes those pages past W; the older state's recovery may
+//! have rewritten them (a transaction open at its LastLSN undone there and committed later: its pages the full's
+//! copies, which no differential over that full holds and no later record touches). Neither table's recovery is built
+//! here.
+void TailUnits(ClientContext &context, const OpenedCatalog &catalog, const CatalogTable &table, TableWork &t) {
+	const LogMap &map = catalog.opened.backup->TailMap(context);
+	const FuzzySummary &summary = StatementTail(context, catalog.opened);
+	for (uint64_t unit : BaseUnitsOf(table)) {
+		if (map.units.count(unit)) {
+			t.tail = true;
+			t.known += summary.ChangedPages(unit);
+		}
+	}
+}
+
+//! Phase one for table `index`: what is known without reading a page, and the pages both states list that may have
+//! changed, cut into units of work. A table whose page lists cannot be read is listed as changed, with why (read the
+//! maximum: the other tables are listed).
+void Prepare(ClientContext &context, ChangedTablesState &state, size_t index) {
+	TableWork &t = *state.tables[index];
+	if (!t.new_table) {
+		return;	 // dropped: its events say it
+	}
+	ListBytes lists(state);
+	std::vector<PagePointer> new_pages, old_pages;
+	try {
+		new_pages = TablePages(*state.new_store, *t.new_table);
+		lists.Add(new_pages);
+		if (t.old_table) {
+			old_pages = TablePages(*state.old_store, *t.old_table);
+			lists.Add(old_pages);
+		}
+	} catch (FileChangedError &) {
+		throw;	// a file changed under the statement: no page of it is an answer
+	} catch (FormatError &e) {
+		t.unlisted = e.what();
+		return;
+	}
+	if (t.reload || !t.old_table) {
+		t.known = new_pages.size() + old_pages.size();	// the newer state's rows inserted, the older's deleted
+		return;
+	}
+	std::vector<PagePointer> both;
+	std::set_intersection(new_pages.begin(), new_pages.end(), old_pages.begin(), old_pages.end(),
+						  std::back_inserter(both), PageLess);
+	lists.Add(both);
+	// A page one table lists and the other does not: allocated or freed between them (rows put on it, or taken off).
+	t.known = (new_pages.size() - both.size()) + (old_pages.size() - both.size());
+	if (state.recovery) {
+		TailUnits(context, *state.states.new_catalog, *t.new_table, t);
+		TailUnits(context, *state.states.old_catalog, *t.old_table, t);
+	}
+	if (state.states.written) {
+		// Spec 090 chain mode (C3): the step's own written set in place of the LSN read (the lists' difference, which
+		// a free that writes no data page makes, counted above).
+		for (uint64_t unit : BaseUnitsOf(*t.new_table)) {
+			auto w = state.states.written->by_unit.find(unit);
+			t.known += w == state.states.written->by_unit.end() ? 0 : w->second.size();
+		}
+		return;
+	}
+	// The pages that may have changed: a differential's own when it lies over the older state's full (the rest are
+	// the full's, unchanged) -- and under recovery one whose allocation either recovery set; every page otherwise.
+	const PageIndex &own = state.states.new_catalog->pages->index;
+	for (const auto &p : both) {
+		PageLocation location;
+		if (!state.states.same_full || own.LocateOwn(p.file, p.page, location) ||
+			(state.recovery &&
+			 (AllocationRecovered(state.old_stage.get(), p) || AllocationRecovered(state.new_stage.get(), p)))) {
+			t.candidates.push_back(p);
+		}
+	}
+	if (t.candidates.empty()) {
+		return;
+	}
+	// Held until its last unit is read (ReadChunk); units are read before another table is prepared (Work).
+	Account(state, static_cast<int64_t>(t.candidates.capacity() * sizeof(PagePointer)));
+	t.pending.store((t.candidates.size() + CHUNK_PAGES - 1) / CHUNK_PAGES);
+	std::lock_guard<std::mutex> guard(state.lock);
+	for (size_t begin = 0; begin < t.candidates.size(); begin += CHUNK_PAGES) {
+		Chunk c;
+		c.table = index;
+		c.begin = begin;
+		c.end = std::min(t.candidates.size(), begin + CHUNK_PAGES);
+		state.chunks.push_back(c);
+	}
+}
+
+//! Page `p`'s state in `store`; a copy that does not read (a pending page, one that does not verify) is no answer.
+bool FetchState(const PageStore &store, const PagePointer &p, Page &out, PageState &st) {
+	try {
+		st = store.Fetch(p.file, p.page, out);
+		return true;
+	} catch (FileChangedError &) {
+		throw;	// a file changed under the statement: no page of it is an answer
+	} catch (FormatError &) {
+		return false;
+	}
+}
+
+//! Whether candidate `p` changed between the states: written at or past W in the newer state, or live in one state
+//! and not the other. A copy that cannot be read counts as changed (the change listing reads it and says why).
+bool PageChanged(const ChangedTablesState &state, const PagePointer &p, Page &page) {
+	PageState newer;
+	if (!FetchState(*state.new_store, p, page, newer)) {
+		return true;
+	}
+	if (newer == PageState::Present) {
+		if (state.watermark <= page.header.lsn) {
+			return true;
+		}
+		// Not written since; live in both unless a recovery set its allocation (a bulk load undone in one state).
+		if (!state.recovery ||
+			(!AllocationRecovered(state.old_stage.get(), p) && !AllocationRecovered(state.new_stage.get(), p))) {
+			return false;
+		}
+	} else if (newer != PageState::NotLive) {
+		return true;  // pending: its rows are in the tail only
+	}
+	PageState older;
+	if (!FetchState(*state.old_store, p, page, older)) {
+		return true;
+	}
+	return (newer == PageState::NotLive) != (older == PageState::NotLive);
+}
+
+//! Phase two: one unit of candidate pages, their headers read.
+void ReadChunk(ClientContext &context, ChangedTablesState &state, const Chunk &c) {
+	TableWork &t = *state.tables[c.table];
+	Page page;
+	uint64_t changed = 0;
+	for (size_t i = c.begin; i < c.end; i++) {
+		if ((i & 15) == 0 && context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		changed += PageChanged(state, t.candidates[i], page);
+	}
+	t.changed.fetch_add(changed);
+	if (t.pending.fetch_sub(1) == 1) {
+		const uint64_t bytes = t.candidates.capacity() * sizeof(PagePointer);
+		std::vector<PagePointer>().swap(t.candidates);
+		Account(state, -static_cast<int64_t>(bytes));
+	}
+}
+
+Value Text(const std::string &s) {
+	return s.empty() ? Value(LogicalType::VARCHAR) : Value(s);
+}
+
+//! Spec 089 D2, under recovery: `t`'s recovery verdict in each state it is read in (CoverageOf over its verdict alone,
+//! RecoveredTableOf with no pages): "recovered", "unrecoverable" (a unit not exact, D7) or "not_recovered" (a guarded
+//! unit the tail changed, an internal table), and why, by state.
+void StatusOf(ClientContext &context, const ChangedTablesState &state, const TableWork &t, Value &status,
+			  Value &reason) {
+	std::string unrecoverable, not_recovered;
+	auto judge = [&](const OpenedCatalog &catalog, const std::shared_ptr<const RecoveredBackup> &stage,
+					 const CatalogTable &table, const char *which) {
+		RecoveryCoverage coverage;
+		try {
+			const auto own = StatementRecoveredTable(context, catalog.opened, stage, table, false);
+			coverage = CoverageOf(*stage, own.get(), table);
+		} catch (FileChangedError &) {
+			throw;
+		} catch (FormatError &e) {
+			coverage.unrecoverable = e.what();
+		}
+		auto add = [which](std::string &into, const std::string &why) {
+			if (!why.empty()) {
+				into += (into.empty() ? "" : "; ") + std::string(which) + ": " + why;
+			}
+		};
+		add(unrecoverable, coverage.unrecoverable);
+		add(not_recovered, coverage.not_recovered);
+	};
+	if (t.new_table) {
+		judge(*state.states.new_catalog, state.new_stage, *t.new_table, "the newer state");
+	}
+	if (t.old_table && (!t.new_table || !t.reload)) {
+		judge(*state.states.old_catalog, state.old_stage, *t.old_table, "the older state");
+	}
+	if (!unrecoverable.empty()) {
+		status = Value("unrecoverable");
+		reason = Value(unrecoverable);
+	} else if (!not_recovered.empty()) {
+		status = Value("not_recovered");
+		reason = Value(not_recovered);
+	} else {
+		status = Value("recovered");
+		reason = Value(LogicalType::VARCHAR);
+	}
+}
+
+//! The rows, once every table is prepared and every unit read: a table with row changes or schema events, in name
+//! order.
+void MakeRows(ClientContext &context, ChangedTablesState &state) {
+	std::vector<const TableWork *> listed;
+	for (const auto &t : state.tables) {
+		const uint64_t pages = t->known + t->changed.load();
+		const bool row_changes = t->new_table && (pages > 0 || t->tail || !t->unlisted.empty());
+		if (row_changes || !t->events.empty()) {
+			listed.push_back(t.get());
+		}
+	}
+	std::sort(listed.begin(), listed.end(), [](const TableWork *a, const TableWork *b) {
+		return std::tie(a->schema_name, a->name, a->object_id) < std::tie(b->schema_name, b->name, b->object_id);
+	});
+	for (const TableWork *t : listed) {
+		const uint64_t pages = t->new_table ? t->known + t->changed.load() : 0;
+		vector<Value> row;
+		row.push_back(Value::INTEGER(t->object_id));
+		row.push_back(Text(t->schema_name));
+		row.push_back(Text(t->name));
+		row.push_back(Text(t->type));
+		row.push_back(Value::BOOLEAN(t->is_ms_shipped));
+		row.push_back(Value::BOOLEAN(t->new_table && (pages > 0 || t->tail || !t->unlisted.empty())));
+		if (t->events.empty()) {
+			row.push_back(Value(LogicalType::LIST(LogicalType::VARCHAR)));
+		} else {
+			vector<Value> events;
+			for (const auto &e : t->events) {
+				events.emplace_back(e);
+			}
+			row.push_back(Value::LIST(LogicalType::VARCHAR, std::move(events)));
+		}
+		row.push_back(t->unlisted.empty() ? Value::BIGINT(static_cast<int64_t>(pages)) : Value(LogicalType::BIGINT));
+		Value status(LogicalType::VARCHAR), reason(LogicalType::VARCHAR);
+		if (state.recovery) {
+			StatusOf(context, state, *t, status, reason);
+		}
+		if (!t->unlisted.empty()) {
+			// Its pages unknown: listed as changed, est_pages NULL, why beside recovery's verdict.
+			const std::string why = "its pages are not listed: " + t->unlisted;
+			reason = Value(reason.IsNull() ? why : reason.ToString() + "; " + why);
+		}
+		row.push_back(status);
+		row.push_back(reason);
+		state.rows.push_back(std::move(row));
+	}
+}
+
+unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionInitInput &input) {
+	const auto &data = input.bind_data->Cast<ChangedTablesBindData>();
+	auto state = make_uniq<ChangedTablesState>();
+	state->recovery = data.recovery;
+	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
+	try {
+		state->states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
+									  data.start, data.end, FUNCTION, false, data.strict_layout);
+		if (state->states.same) {
+			state->finished = true;	 // one state: no change
+			return std::move(state);
+		}
+		TwoStates &states = state->states;
+		if (data.recovery) {
+			// Both states as RESTORE gives them (spec 089 D2): their final catalogs, their allocation, the older one's
+			// W.
+			state->old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
+			state->new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
+			states.old_whole = state->old_stage->model;
+			states.new_whole = state->new_stage->model;
+			state->watermark = state->old_stage->watermark;
+			state->old_store = state->old_stage->store.get();
+			state->new_store = state->new_stage->store.get();
+		} else {
+			state->watermark = states.old_watermark;
+			state->old_store = states.old_catalog->pages->store.get();
+			state->new_store = states.new_catalog->pages->store.get();
+		}
+		const ViewDefinition none = [](bool, const CatalogView &) { return std::string(); };
+		FindTables(*state, CompareCatalogs(states.old_catalog->Model(), states.new_catalog->Model(),
+										   states.history_break, none, states.old_whole.get(), states.new_whole.get()));
+	} catch (FormatError &e) {
+		throw InvalidInputException("%s: %s", FUNCTION, e.what());
+	}
+	state->memory = make_uniq<ReservedBytes>(BufferManager::GetBufferManager(context),
+											 std::string(FUNCTION) + ": the pages to read");
+	state->max_threads = std::max<idx_t>(1, context.db->NumberOfThreads());
+	return std::move(state);
+}
+
+unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext &, TableFunctionInitInput &,
+											  GlobalTableFunctionState *) {
+	return make_uniq<ChangedTablesLocal>();
+}
+
+//! A task's share of the work: tables to prepare, then units of pages, until none is left; the last task to leave
+//! makes the rows.
+void Work(ClientContext &context, ChangedTablesState &state, ChangedTablesLocal &local) {
+	try {
+		BindFiles bound_new(state.states.new_catalog->Binding());
+		BindFiles bound_old(state.states.old_catalog->Binding());
+		while (true) {
+			if (context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			// Units of pages before another table: the candidate lists held are those of the tables in hand, not of
+			// every table at once.
+			Chunk c;
+			bool have = false;
+			{
+				std::lock_guard<std::mutex> guard(state.lock);
+				if (state.next_chunk < state.chunks.size()) {
+					c = state.chunks[state.next_chunk++];
+					have = true;
+				}
+			}
+			if (have) {
+				ReadChunk(context, state, c);
+				continue;
+			}
+			const size_t t = state.next_table.fetch_add(1);
+			if (t >= state.tables.size()) {
+				break;
+			}
+			Prepare(context, state, t);
+		}
+		local.done = true;
+		// Every table is claimed and no unit is left to claim: a task still preparing one reads its own units. The last
+		// task to leave finds every one done.
+		if (state.active.fetch_sub(1) == 1 && !state.finished.exchange(true)) {
+			local.returns = true;
+			MakeRows(context, state);
+		}
+	} catch (FormatError &e) {
+		throw InvalidInputException("%s: %s", FUNCTION, e.what());
+	}
+}
+
+void Execute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+	auto &state = input.global_state->Cast<ChangedTablesState>();
+	auto &local = input.local_state->Cast<ChangedTablesLocal>();
+	if (!local.entered) {
+		local.entered = true;
+		if (state.finished) {
+			local.done = true;	// one state, or the work was done before this task came
+		} else {
+			state.active.fetch_add(1);
+		}
+	}
+	if (!local.done) {
+		Work(context, state, local);
+	}
+	idx_t count = 0;
+	if (local.returns) {
+		while (local.next_row < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+			const auto &row = state.rows[local.next_row++];
+			for (idx_t c = 0; c < row.size(); c++) {
+				output.data[c].SetValue(count, row[c]);
+			}
+			count++;
+		}
+	}
+	output.SetChildCardinality(count);
+}
+
+}  // namespace
+
+void RegisterBackupChangedTablesFunction(ExtensionLoader &loader) {
+	TableFunctionSet set(FUNCTION);
+	const vector<LogicalType> arguments{LogicalType(LogicalType::VARCHAR), LogicalType::LIST(LogicalType::VARCHAR)};
+	for (const auto &argument : arguments) {
+		TableFunction f(FUNCTION, {argument}, Execute, Bind, Init, InitLocal);
+		f.GetSignature().AddKeywordOnly("start_version", LogicalType::ANY, Value());
+		f.GetSignature().AddKeywordOnly("end_version", LogicalType::ANY, Value());
+		AddDiffParameter(f);
+		AddLayoutParameter(f);
+		AddRecoveryParameter(f);
+		set.AddFunction(f);
+	}
+	mssql::RegisterDocumentedFunction(
+		loader, std::move(set),
+		{{},
+		 "The tables with any change between two states of a SQL Server backup history, one row each: its object id, "
+		 "schema, name, type and is_ms_shipped; row_changes, whether some page of it was written between them (or "
+		 "allocated or freed); schema_events, its mssql_backup_schema_changes events; est_pages, about how many pages "
+		 "it differs by (a reload's both states'; NULL when its pages could not be listed, why in reason); and under "
+		 "recovery := true (else an attached backup's ATTACH "
+		 "option) status and reason, recovery's verdict on it in each state (recovered, unrecoverable, "
+		 "not_recovered). A table with neither row changes nor events is not listed. The states as "
+		 "mssql_backup_schema_changes takes them.",
+		 {"FROM mssql_backup_changed_tables('bk', start_version := 41, end_version := 42, recovery := true) WHERE "
+		  "NOT is_ms_shipped",
+		  "FROM mssql_backup_changed_tables('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')"},
+		 {"backup"}});
+}
+
+}  // namespace backup
+}  // namespace mssql
+}  // namespace duckdb

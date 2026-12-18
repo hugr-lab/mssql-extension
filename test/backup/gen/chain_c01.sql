@@ -13,6 +13,7 @@ BEGIN
 	SET @waited += 1;
 END;
 IF (SELECT COUNT(*) FROM bak_chain.dbo.h_load) <> 1200 OR (SELECT COUNT(*) FROM bak_chain.dbo.k WHERE id BETWEEN 4001 AND 4005) <> 5
+	OR (SELECT COUNT(*) FROM bak_chain.dbo.t0_upd WHERE v > 1000) <> 20
 	THROW 50006, 'chain: T0 ended without committing its changes', 1;
 GO
 USE bak_chain;

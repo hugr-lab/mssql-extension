@@ -14,6 +14,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -21,6 +22,16 @@ namespace mssql {
 namespace backup {
 
 void RegisterBackupChangesFunctions(ExtensionLoader &loader);
+//! Spec 089 PR 1a: mssql_backup_changed_tables (backup_changed_tables_function.cpp).
+void RegisterBackupChangedTablesFunction(ExtensionLoader &loader);
+
+//! Spec 089 D2: the pages a step from the older state to the newer one wrote past the older state's W, by allocation
+//! unit (SysAllocUnit::auid), when the pair knows them -- spec 090 chain mode's copy-on-write set of the newer state's
+//! redo over the older one (C3). Between states that share no such set (two data versions, a step across a base) the
+//! change functions read the newer state's page LSNs instead.
+struct WrittenPages {
+	std::unordered_map<uint64_t, std::vector<PagePointer>> by_unit;
+};
 
 //! The two states a change function compares (DQ-47): the full and the full with `diff_paths`, or
 //! versions `start_value` / `end_value` of the history of `paths` (an attached backup's or the files';
@@ -40,6 +51,8 @@ struct TwoStates {
 	//! attached backup's own): what a rowset's owner is found in, so a switch in from a table the filters
 	//! leave out is still a reload. None without filters.
 	std::shared_ptr<const CatalogModel> old_whole, new_whole;
+	//! The pages the step wrote, when the pair knows them (WrittenPages); none between data versions.
+	std::shared_ptr<const WrittenPages> written;
 };
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.

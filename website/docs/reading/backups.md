@@ -826,8 +826,10 @@ each taking `version :=` or `as_of :=` (`FROM b.tables(version := 3)`). They are
 with no rows.
 
 `mssql_backup_snapshots('b')` -- or `b.snapshots()` -- lists the versions: `snapshot_id`,
-`snapshot_time` (the finish), `backup_type` (`full`, `differential`, `log`), `is_copy_only`, `backup_start_date`, `checkpoint_lsn`, the
-backup set GUIDs, `recovery_fork_id`, `history_break` (another lineage than the version before -- another
+`snapshot_time` (the finish), `backup_type` (`full`, `differential`, `log`), `is_copy_only`, `backup_start_date`, the
+LSNs `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` and `differential_base_lsn` (of the version's last
+backup: a differential's own, a log version's log backup), the backup set GUIDs, `recovery_fork_id`, `family_guid`,
+`history_break` (another lineage than the version before -- another
 recovery fork or another family GUID: the database restored or recreated between them), `is_default`, `database_name` and the files (`full_files`,
 `diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it). It takes
 files too, with no `ATTACH`, reading each one's header only.
@@ -925,6 +927,26 @@ changes form. A columnstore's internal rowsets (delta stores, the delete bitmap)
 Partitions are matched by their data (rowset), not their number, which a `MERGE` or `SPLIT` moves. A table recreated under a new object id is a reload with no column events: compare its
 columns to know whether the lake's table still fits. Not events: a column's collation, identity,
 computed definition or sparseness alone.
+
+### Which tables changed
+
+`mssql_backup_changed_tables` lists the tables with any change between the same two states, one row each, so an
+importer reads the row changes of those alone rather than of every table of a database:
+
+```sql
+FROM b.changed_tables(start_version := 41, end_version := 42, recovery := true) WHERE NOT is_ms_shipped;
+```
+
+Each row is the table (`object_id`, `schema_name`, `name`, `type`, `is_ms_shipped`), `row_changes` (some page of it
+was written between the two states, or allocated or freed), `schema_events` (its `schema_changes` events),
+`est_pages` (about how many pages it differs by: a reload's both states'; NULL, with why in `reason`, when its pages
+could not be listed) and, under `recovery := true`, `status` and
+`reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
+`not_recovered`), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
+both states list are read for their headers only -- a differential's own when it lies over the older state's full --
+and a page that one state lists and the other does not counts too; under recovery so does a table either state's
+log tail holds records of (its recovery may have rewritten it). A page written with no row changed (one a shrink
+moved, one an open transaction changed) lists its table; `table_changes` then finds nothing in it.
 
 ### Row changes
 

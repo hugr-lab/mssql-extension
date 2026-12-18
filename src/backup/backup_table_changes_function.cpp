@@ -341,7 +341,7 @@ std::shared_ptr<const RecoveredTable> RecoverSide(ClientContext &context, const 
 	if (!coverage.Covered()) {
 		throw InvalidInputException(
 			"%s: %s.%s is %s in the %s state: %s. Under recovery := true only recovered states are compared "
-			"(recovery := false compares the copies as they are)",
+			"(mssql_backup_changed_tables says which tables; recovery := false compares the copies as they are)",
 			data.function, t.schema_name, t.name, coverage.unrecoverable.empty() ? "not recovered" : "unrecoverable",
 			which, coverage.unrecoverable.empty() ? coverage.not_recovered : coverage.unrecoverable);
 	}

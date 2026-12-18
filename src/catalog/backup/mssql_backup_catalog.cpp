@@ -84,6 +84,7 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 		{"transaction_records", "mssql_backup_transaction_records", versioned},
 		// recovery: NULL takes the ATTACH's option (spec 089 D2).
 		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version", "recovery"}},
+		{"changed_tables", "mssql_backup_changed_tables", {"start_version", "end_version", "recovery"}},
 		{"table_changes",
 		 "mssql_backup_table_changes",
 		 {"start_version", "end_version", "recovery"},

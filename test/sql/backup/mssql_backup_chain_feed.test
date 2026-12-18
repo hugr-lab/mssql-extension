@@ -5,7 +5,8 @@
 # test/data/backup/chain (test/backup/gen/chain.sql, SQL Server 2025; made by test/data/backup/generate.sh): one database
 # under FULL recovery changed point by point, a log backup at every point (left out of the history until spec 090's
 # chain mode) and these data versions:
-#   1  c00's full, taken while T0 held open a TABLOCK load of h_load and inserts into k (undone in this state)
+#   1  c00's full, taken while T0 held open a TABLOCK load of h_load, an update of t0_upd and inserts into k (undone in
+#      this state)
 #   2  c03's differential: T0 committed, k / h / lob_t changed, T1 open on k and h (its changes made before the
 #      differential's checkpoint, undone in this state; its deletes on another page of k than its updates)
 #   3  c06's differential: T1 committed, h_rebuild rebuilt three times, filler dropped and the file shrunk (heap rows
@@ -35,17 +36,39 @@ SELECT snapshot_id, backup_type FROM ch.snapshots() ORDER BY 1
 4	differential
 5	differential
 
+# Each version's LSNs (spec 089 PR 1a): FirstLSN is the oldest open transaction's BEGIN where one was open (T0 at 1, T1
+# at 2, T2 at 4), else the checkpoint; every differential's base is version 1's checkpoint; one database family.
+query IITTT
+SELECT snapshot_id, first_lsn < checkpoint_lsn, checkpoint_lsn < last_lsn,
+	CASE WHEN differential_base_lsn IS NULL THEN 'none' WHEN differential_base_lsn = (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 1) THEN 'v1' ELSE 'other' END,
+	CASE WHEN database_backup_lsn IS NULL THEN 'none' WHEN database_backup_lsn = (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 1) THEN 'v1' ELSE 'other' END
+FROM ch.snapshots() ORDER BY 1
+----
+1	true	true	none	none
+2	true	true	v1	v1
+3	false	true	v1	v1
+4	true	true	v1	v1
+5	false	true	v1	v1
+
+query I
+SELECT count(DISTINCT family_guid) FROM ch.snapshots()
+----
+1
+
 # The cases are there (each would vanish if the server wrote the page again later): T1's updated rows of k lie, in
 # version 3, on a page last written before version 2's CheckpointLSN -- T1 wrote it before c03's differential began, so
-# a bound at the older state's checkpoint (or its LastLSN) passes it over; and T0's load of h_load lies, in version 2,
-# on pages last written before version 1's CheckpointLSN -- changed before c00's full began, so in no differential.
-query II
+# a bound at the older state's checkpoint (or its LastLSN) passes it over; and T0's load of h_load and its update of
+# t0_upd lie, in version 2, on pages last written before version 1's CheckpointLSN -- changed before c00's full began,
+# so in no differential.
+query III
 SELECT (SELECT max(_mssql_page_lsn) FROM mssql_backup_scan('ch', 'dbo', 'k', version := 3) WHERE id <= 10)
 		< (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 2),
 	(SELECT max(_mssql_page_lsn) FROM mssql_backup_scan('ch', 'dbo', 'h_load', version := 2))
+		< (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 1),
+	(SELECT max(_mssql_page_lsn) FROM mssql_backup_scan('ch', 'dbo', 't0_upd', version := 2) WHERE id <= 20)
 		< (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 1)
 ----
-true	true
+true	true	true
 
 statement ok
 CREATE MACRO feed_check(t, a, b) AS TABLE
@@ -82,7 +105,7 @@ SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h')
 ----
-0	0	1-2:39/49 1-3:51/60 1-4:51/60 1-5:51/60 2-3:23/22 2-4:23/22 2-5:23/22 3-4:0/0 3-5:0/0 4-5:0/0
+0	0	1-2:39/49 1-3:51/60 1-4:51/60 1-5:51/60 2-3:13/12 2-4:13/12 2-5:13/12 3-4:0/0 3-5:0/0 4-5:0/0
 
 query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_load')
@@ -118,6 +141,11 @@ query IIT
 SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('quiet')
 ----
 0	0	1-2:0/0 1-3:0/0 1-4:0/0 1-5:0/0 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('t0_upd')
+----
+0	0	1-2:20/20 1-3:20/20 1-4:20/20 1-5:20/20 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
 
 # As the copies are read, the open transactions' changes are in the older copies already (dirty), so the pairs above
 # list none of them: T0's load and inserts at 1-2, T1's changes at 2-3.
