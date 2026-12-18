@@ -49,8 +49,8 @@ at or before X. This is 090's restore mode run over a chain.
   at X (E25 §4). A transaction undone in X that commits later leaves its pages at LSNs below X's end.
   A data backup's page copies, read without recovery, keep 089 need 2's `min(FirstLSN,
   CheckpointLSN)`.
-- **Points inside a log backup** (STOPAT) are possible later, except in a log backup with bulk-logged
-  data, which SQL Server restores only to its end. One snapshot per file needs neither.
+- **Points inside a log backup** (STOPAT): spec 090 D12's C5 (owner, 2026-12-18), except in a log backup
+  with bulk-logged data, which SQL Server restores only to its end. One snapshot per file needs neither.
 
 ## The import P → Q
 
@@ -176,7 +176,7 @@ older files.
 |---|---|
 | 085 fixes | 1 d |
 | 090 restore mode | 28 d (tasks 1–5) + ≈ 20 d (tasks 8–12, less their lake parts) |
-| chain mode | ≈ 22–24 d |
+| chain mode | ≈ 22–24 d; costed in spec 090 PR 5 at ≈ 25 d with C5 |
 | 089 | from 41.5 d to ≈ 13.5 d |
 
 - **Chain mode:**
@@ -205,4 +205,6 @@ older files.
 2. **The retention handshake.** Who holds P's older files until the lake passes them: the backup
    retention, the importer copying what it still needs, or the comparison by key as the fallback.
 3. **Pruning defaults** (N, M, K).
-4. **Points finer than a file** (STOPAT inside a log backup): not now.
+4. **Points finer than a file** (STOPAT inside a log backup): decided (owner, 2026-12-18).
+   `AT (TIMESTAMP => t)` stops at transaction commit time as STOPAT does, except inside a log backup
+   with bulk-logged data: spec 090 D12, PR 5's C5. The lake's snapshots stay one per file.

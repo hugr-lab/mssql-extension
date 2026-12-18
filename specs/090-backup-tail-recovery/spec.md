@@ -1,6 +1,6 @@
 # Spec 090: redo and undo of a backup's own log tail
 
-Status: **PR 1 (restore mode for a full) merged** as #724, 2026-12-04; **PR 2 (DDL in the tail) in review**, 2026-12-05 (§ PR plan below); draft of 2026-11-05. **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
+Status: **PR 1 (restore mode for a full) merged** as #724, 2026-12-04; **PR 2 (DDL in the tail) merged** as #738, 2026-12-06 (§ PR plan below); draft of 2026-11-05. **Chain mode** (log backups as versions, D12) planned 2026-12-18 as PR 5's parts C0-C5 (§ PR plan). **Revised by DQ-52** (2026-12-03, [files-as-base.md](files-as-base.md)): restore mode is the engine, extended over log backups (chain mode), so "never a chain of log backups" below no longer holds; lake mode (D4, D5, tasks 6–7, the lake parts of tasks 2, 3, 8 and 10, acceptance 3) is dropped, and with it the dependency on 089's lake mode. Depends on 085 (page store, log-tail reader) and 089 (lake
 mode, `base`, the changed set). Series overview: `../README.md`. Markers and source abbreviations as
 in 085; the owner's decisions as DQ-nn ([decisions.md](../085-backup-reader-core/decisions.md)).
 
@@ -61,6 +61,8 @@ log backups (R§8 phase 4 stays out).
   *Amended by PR 4b / 4c (E26)*: a ROW / PAGE rowset's records are redone in their ROW form, and PAGE compression adds an
   eighth operation (opcode 0x14), `LOP_COMPRESSION_INFO` (no transaction, slot -1, a 52-byte fixed part): `Compress_Page` and
   `Copy_CompressionInfo` set the page's CI, `Reset_PageModCnt` changes nothing a reader reads.
+  *Amended by D12* (chain mode): a bulk-operation page's layout and its type (MODIFY_HEADER at offset 1), and the
+  boot page's row, are redone too.
 
 - **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
   refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
@@ -83,7 +85,8 @@ log backups (R§8 phase 4 stays out).
 - **D5 — pending pages are resolved with allocation first (E6§4).** The rule order below; the
   inference is "absent means unchanged since the image", not "committed".
 
-- **D6 — files are ordered by `CheckpointLSN`** (E6§6.5), enforced by 089's chain check.
+- **D6 — files are ordered by `CheckpointLSN`** (E6§6.5), enforced by 089's chain check. *Amended by D12*: log
+  backups are ordered by continuity (FirstLSN = the previous LastLSN).
 
 - **D7 — what the engine does not cover is judged per table, never by refusing the file by default (owner,
   2026-11-28).** Recovery either makes a table exact (restore mode, a lake-mode full) or dirt-free (a loaded
@@ -315,6 +318,82 @@ log backups (R§8 phase 4 stays out).
       superset) and the row operations equal, and cuts at a LastLSN among the records.
     - Still: 097's in-order read-ahead on a table's spans; the table's records' copy by page is as large as its share of the tail (under memory pressure it
       evicts DuckDB's file cache: 96 S3 requests where 1, at 600 MB, when the hot table was redone by page).
+
+- **D12 — chain mode: log backups as versions, recovered as one log (owner, 2026-12-18; DQ-52,
+  [files-as-base.md](files-as-base.md)).**
+  - *Versions.* Every log backup of a history is a version. Its state is its base's, plus the log backups from
+    the base to it read as one log: redo to its LastLSN, then the transactions open there undone (RESTORE ...
+    WITH NORECOVERY along the path, WITH RECOVERY at the end). The base is the last full at or before it, with
+    that full's last differential at or before it.
+    - Log backups are ordered by continuity, not by CheckpointLSN: a log backup follows the one whose LastLSN is
+      its FirstLSN. A log backup's CheckpointLSN can equal its base's (E25 §1); D6 holds for data backups.
+    - A hole (no log backup starts at the previous one's LastLSN) ends that base's log versions. A differential
+      or a full past the hole is a base again (files-as-base § The chain's cases).
+    - A copy-only log backup is a version of its own, never on another's path.
+  - *One record stream.* The base's tail and the log backups are one stream of records in LSN order. Where two
+    files hold the same records, they are taken once: the first log backup overlaps the base's tail, and each log
+    backup starts at the previous one's LastLSN. A file is read as D11 reads a tail.
+    - A log backup can end between any two records: a Copy_CompressionInfo and the move after it, a split's moves.
+      Recovery's state per record (`tail_ci_`, the held moves, each page's layout and owner) therefore runs on
+      across files and is never reset at a file's end (097, 2026-12-18).
+  - *Each version's plan from its own catalog.* A version's catalog is pass 1's over its stream (PR 2: the
+    catalog's base tables redone as rows, the model read again from the redone pages). Its rows' plan is that
+    catalog's (`PlanRecovery`).
+    - A unit in an earlier version's plan and not in this one's keeps its pages' layout and owner, since another
+      unit can take those pages (`laid_out_at`, `owner`).
+    - A clustered columnstore's rowsets come and go across a chain (a delta store made, a delete bitmap at its
+      first delete, a TOMBSTONE's delta store dropped), so they too are each version's own.
+  - *Built over the previous version (C2b).* V+1's state is V's redone state, before its undo, plus the records
+    of V+1's log backup, then the transactions open at V+1's LastLSN undone. No file before V+1's log backup is
+    read again, and a transaction open at V's end that commits in V+1 is redone from where it began.
+    - "Exact as copied" (`KeepsFromRecovery`) becomes "exact as at V": a unit that no record of V+1's log
+      touches. A unit guarded at V for more than its records stays guarded.
+  - *A log backup's own pages.* Under BULK_LOGGED, a log backup carries the extents its bulk operations changed,
+    as they are at its end (HEADERONLY `HasBulkLoggedData`; E25 §5). They make a page store of its own.
+    - It is read for any unit (a columnstore's LOB unit included), and says which pages it supplied.
+    - No point inside such a log backup exists: SQL Server refuses STOPAT there.
+  - *What redo applies beyond D2* (C0, measured on E25's chain, 2022, log backups t1-t5):
+    - `MODIFY_HEADER`, 1,304 records.
+      - 1,298 of them change a page's previous / next page pointers (header offsets 8 and 16, six bytes), in
+        contexts LCX_HEAP, LCX_INDEX_LEAF and LCX_INDEX_INTERIOR. They are not redone. A unit's data and index
+        pages come through its IAM chain, never through these links. Two readers do follow links, and neither
+        needs these records. One is the IAM walk (`backup_iam.cpp`), over IAM pages: no MODIFY_HEADER of them is
+        in the chain. The other is sysallocunits' leaf chain (`backup_system_tables.cpp`), which under recovery
+        already stops past its first page and reads the rows through the IAM (review of #738).
+      - 6 change the type (offset 1, one byte) of a page laid out as a bulk-operation page, to data (5 records)
+        or index (1). Such a page is laid out by a FORMAT_PAGE in context 0x1d: 88 bytes, with no image. All 18
+        such records and these 6 are `t_new`'s clustered unit, from t2's 1,500 INSERT_ROWS (E25 §5 counted the
+        18 with CREATE INDEX's images; they carry none). They are redone: the 0x1d FORMAT_PAGE lays the page out,
+        and the MODIFY_HEADER sets its type. Passes 1-2 pass over context 0x1d today (`IsIgnoredContext`).
+    - The boot page: MODIFY_ROW on its one row, at offsets 36, 324, 336, 500, 524 and 744 (checkpoint LSNs and
+      counters). None of these is a field the reader reads: the version (+4), the name (+52, its length +308),
+      the compatibility level (+314), the collation (+392), the family GUID (+408) and `firstSysIndexes` (+516).
+      They are redone as a row of one slot all the same, so an ALTER DATABASE that changes a read field is
+      right. (E25 §5 lists boot-page updates among the records that change no table's page.)
+    - `FILE_HDR_MODIFY` (the file's size): not redone. The size is a lower bound that the liveness rule does not
+      stop at.
+    - GAM / SGAM `SET_BITS`: not redone. Liveness takes a page's recovered PFS byte first (`PageStore::IsLive`),
+      and a unit's extents come through its IAM chain, which pass 1 redoes. The lane (C4) checks this.
+    - Interior and nonclustered pages: their FORMAT_PAGE is noted (owner, LSN, `rowless`), as passes 1-2 note it
+      today; the page is not laid out, and its rows are not redone. The scan reads base rowsets' leaf pages.
+    - DIFF_MAP and ML_MAP pages (contexts 0x18 and 0x19), `CLEAR_GAM_BITS` among their records: not read.
+    - Passed over as D2 passes them: `INSYSXACT`, `SET_FREE_SPACE` (a PFS byte's free-space bits; liveness reads
+      only its allocation bit), `COUNT_DELTA`, `HOBT_DELTA`. `BULK_EXT_ALLOCATION` and `CREATE_ALLOCCHAIN` change
+      allocation bookkeeping only, under the GAM rule above.
+    - `ROOT_CHANGE`: sysallocunits' only, as PR 2 applies it (`RootChangeAsModify`).
+  - *The watermark.* Every recovered state carries W: the lower of its LastLSN (or stop point) and the first LSN
+    of the oldest transaction open there (E25 §4, files-as-base). It is `RecoveredBackup::watermark`: 089's PR 1a
+    adds it for restore mode, and chain mode fills it for log versions.
+  - *A point in time (C5; owner, 2026-12-18).* `AT (TIMESTAMP => t)` inside a log backup's range is the state
+    `RESTORE ... WITH STOPAT = t` gives.
+    - Redo runs to the last commit at or before t, and the transactions open there are undone; W is taken at
+      that point.
+    - The time is the commit time a COMMIT_XACT carries: the server's local time, as STOPAT and the history's
+      own times use.
+    - A t no log backup's range holds gives the last version finished by t, as today: one before the first
+      log backup past a full or differential, or past the last log backup.
+    - A t inside a log backup with bulk-logged data is refused by name, with the nearest points.
+    - `AT (VERSION)` and 089's snapshots stay one per file.
 
 ## PR plan
 
@@ -699,7 +778,52 @@ log backups (R§8 phase 4 stays out).
       - Its fixture has a transaction open on PAGE tables, as 4b's has.
       - #767's delete bitmap (PAGE-compressed) and a 2017 CCI (whose `syscsrowgroups` is compressed) waited on 4c: the
         097 session's next step (AddUnits' delete-bitmap branch is left guarded for it).
-- Then chain mode (DQ-52).
+- **PR 5 -- chain mode (D12)**, its parts each a PR from main (≈ 25 d): C0, C1, C2a and C2b in this order; C4
+  grows with C2 from C2a on; C3 after 089's PR 1a; C5 after C2a.
+  - **C0** -- D12 and its measurement (this text): 1 d.
+  - **C1, the history** (4.5 d):
+    - log backups as versions in `BackupHistory`. `BuildHistory` then leaves out only a log backup no version
+      reaches (one past a hole before any base past it, or an orphan), and `LogHistorySkipped` warns of it;
+    - the base selection and the continuity check;
+    - their rows in `mssql_backup_snapshots`. 089's PR 1a adds five LSN / GUID columns there, and whichever
+      merges second rebases;
+    - a scan of a log version refused by name until C2a.
+  - **C2a, a log version recovered** (5 d):
+    - the stream: the base's tail, then the log backups;
+    - a log map per log backup (D11);
+    - a log backup's extent page store;
+    - redo and undo as passes 1-2 do today, with D12's 0x1d layout and type change and the boot page;
+    - W.
+  - **C2b** (4-5 d): V+1 built over V's redone state, and the units that leave a plan.
+  - **C4, the chain oracle lane** (4 d): it grows with C2.
+    - One fixture generator, `chain`, in FULL recovery: a BACKUP LOG at every case point, a differential at some.
+      Log versions then also sit several log backups past their base (C2b's paths).
+    - 089's session writes it for its PR 1a, with its cases: a transaction open at P that commits before Q, a
+      heap REBUILD, two in one step, a shrink, the tuple mover and a REORGANIZE, a slot freed and filled again.
+    - This session adds a hole, a BULK_LOGGED window (the model switched for it, then back), a copy-only log
+      backup and a full mid-chain. 097 adds the columnstore cases.
+    - RESTORE ... WITH RECOVERY at every point (STOPAT points with C5): every version's tables equal to it.
+  - **C3, P -> Q over redo** (4 d), after 089's PR 1a, since it touches the change listing. Within one base, the
+    pages redo wrote past W(P) are Q's side, with P's version of each kept (copy-on-write), so no LSN scan is
+    needed; with them, as files-as-base says, the pages P's table listed and Q's no longer does.
+  - **C5, a point in time** (2-3 d): D12's last item.
+  - **The columnstore part** (the 097 session, after C2a): a clustered columnstore's units across log backups --
+    the tuple mover, delete bitmaps, delta stores. Its cases in `chain`:
+    - a tuple mover run between two log backups;
+    - a delete bitmap made inside one;
+    - a rowgroup compressed straight from a bulk load in a BULK_LOGGED log backup;
+    - a REORGANIZE;
+    - a delta store open across a log backup;
+    - a transaction open at a log backup's end that deletes through a bitmap and commits in the next.
+  - **With 089** (its change feed and applier):
+    - A recovered version is `OpenedBackup::Recovered` (the stage, with W) and `RecoveredTableOf` (a table).
+      Restore mode and chain mode are its two producers. 089's apply step holds a table's `RecoveredTable`
+      while that table's listings run.
+    - Chain mode's files: `backup_recovery`, `backup_history`, `backup_log_map`, `backup_log_tail` and the
+      extent store.
+    - 089's files: `backup_changes_function`, `backup_change_collector`, and `backup_snapshots_function`'s
+      columns.
+    - Before touching `backup_opened.{hpp,cpp}` or `generate.sh`, each tells the other.
 
 ## Rules
 
