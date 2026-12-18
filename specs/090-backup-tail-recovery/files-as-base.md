@@ -183,7 +183,7 @@ older files.
 | 085 fixes | 1 d |
 | 090 restore mode | 28 d (tasks 1–5) + ≈ 20 d (tasks 8–12, less their lake parts) |
 | chain mode | ≈ 22–24 d; costed in spec 090 PR 5 at ≈ 28–29 d with C5 and C6 |
-| 089 | from 41.5 d to ≈ 13.5 d (since revised whole: 66–69 d, DQ-53 and the review of #802) |
+| 089 | from 41.5 d to ≈ 13.5 d (since revised whole: 68–71 d, DQ-53 and the reviews of #802) |
 
 - **Chain mode:**
   - page store of a log backup: 1.5 d;
