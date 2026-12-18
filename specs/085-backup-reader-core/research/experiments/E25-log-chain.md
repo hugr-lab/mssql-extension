@@ -153,7 +153,11 @@ What does such a chain look like over a long window?
        are t1's 1,353 committed deletes and 5,700 of t3's ghosted ones.
    - **Whole page images under FULL recovery:**
      - the rebuild of `t_ck2` is 77 `FORMAT_PAGE` records and no row operation;
-     - `CREATE INDEX` is 48 more, plus 18 `LCX_BULK_OPERATION_PAGE` ones.
+     - `CREATE INDEX` is 48 more.
+     - 18 more are in context `LCX_BULK_OPERATION_PAGE` (0x1d). *Corrected by spec 090 C0 (2026-12-18; review of
+       #808):* they are not `CREATE INDEX`'s and carry no image. They are 88-byte `FORMAT_PAGE` records of
+       `t_new`'s clustered unit, from t2's 1,500 `INSERT_ROWS`, each page's type then set to data or index by a
+       `MODIFY_HEADER` at offset 1 (spec 090 D12).
    - **Allocation:**
      - `SET_BITS` on PFS / GAM / SGAM / IAM / DIFF_MAP, `SET_FREE_SPACE`, PFS `MODIFY_ROW`, IAM
        `FORMAT_PAGE`, `CLEAR_GAM_BITS`, `BULK_EXT_ALLOCATION`, `CREATE_ALLOCCHAIN`;

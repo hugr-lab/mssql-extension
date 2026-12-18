@@ -24,8 +24,9 @@ stale or pending pages to carry.
 ## A chain point's state
 
 **State(X)** = the base of X, plus redo of the log backups from the base to X, minus undo of the
-transactions open at X. The base is the last full at or before X, with that full's last differential
-at or before X. This is 090's restore mode run over a chain.
+transactions open at X. The base is the full or differential with the highest LastLSN at or below X's on
+X's recovery fork, and the path from it follows continuity (spec 090 D12, as C1 builds it). This is 090's
+restore mode run over a chain.
 
 - **What redo needs beyond 090 D2.** D2 covers seven row operations and the PFS byte on user tables'
   data and LOB pages, enough for a full's own tail. It ignores NC-index and interior pages,
@@ -93,7 +94,7 @@ lake is read except the importer's record of P, so an `accumulate` / `retain` ta
 | a log backup missing (a hole) | Wait at the last continuous point. A differential or a full past the hole closes it: that file is Q, and P → Q is ordinary (P is recovered from its own files; the hole is after it). Log backups apply again from the one whose range holds that file's LastLSN |
 | a differential | P → full + differential, a snapshot. When its LastLSN ≤ P, it is recorded as a closer base only |
 | a new full, not copy-only | The new base. When the lake is behind it: P → full, a snapshot. When the lake is ahead: recorded only. It does not break the log chain (E25 §1), so log backups keep applying |
-| a copy-only full | a state, usable as Q, never a differential's base |
+| a copy-only full | a state, usable as Q, never a differential's base; the log backups after it take it as their base when it is the nearest (spec 090 D12) |
 | a copy-only log backup | a state at its end, usable as Q, never needed for continuity: its range overlaps the next regular log backup's |
 | a history break (`history_break`: a restore, a new recovery fork) | P's chain does not reach Q. Q is compared with the lake by key (DQ-48's reload, with deletes in `mirror`), then Q is the base |
 | P's files gone (retention not kept) | the same comparison by key |
@@ -176,7 +177,7 @@ older files.
 |---|---|
 | 085 fixes | 1 d |
 | 090 restore mode | 28 d (tasks 1–5) + ≈ 20 d (tasks 8–12, less their lake parts) |
-| chain mode | ≈ 22–24 d; costed in spec 090 PR 5 at ≈ 25 d with C5 |
+| chain mode | ≈ 22–24 d; costed in spec 090 PR 5 at ≈ 28–29 d with C5 and C6 |
 | 089 | from 41.5 d to ≈ 13.5 d |
 
 - **Chain mode:**
