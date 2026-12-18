@@ -59,8 +59,10 @@ The import is `mssql_backup_schema_changes` and `mssql_backup_table_changes` (DQ
 recovered states.
 - **The pages compared:** Q's pages written after W(P), plus the pages P's table listed and Q's no
   longer does.
-- **The pairing:** with P's versions of those pages, by `_mssql_rid`. Moved heap rows pair by digest
-  (`LoneRows`).
+- **The pairing:** with P's versions of those pages, by `_mssql_rid` (`LoneRows` pairs a row that left
+  its page by its rid, partition by partition). A heap row whose rid changed (a REBUILD, a shrink) is a
+  delete and an insert (DQ-47); 089's `rid_moves` pairs such rows by their values (corrected 2026-12-17:
+  this said "by digest", which the code does not do).
 - **Pages a table lists but never wrote** (a SWITCH IN; 089 need 12's change of owner) are not in
   that set. The listing covers them as it does today: `schema_changes` names the switch, and the
   table's rows come in as a reload.
@@ -100,8 +102,8 @@ lake is read except the importer's record of P, so an `accumulate` / `retain` ta
 | P's files gone (retention not kept) | the same comparison by key |
 
 **Chain check.** Log backups are ordered by continuity (FirstLSN = the previous LastLSN), not by
-CheckpointLSN: a log backup's CheckpointLSN can equal its base's (E25 §1). 089's chain check (rule 3)
-and 090 D6 take a rule for them.
+CheckpointLSN: a log backup's CheckpointLSN can equal its base's (E25 §1). 090's chain mode (its continuity
+check) and 089's applier (its step 1, which replaced the chain check function, DQ-53) take this rule.
 
 **What the importer must keep:**
 - the files P's state needs: its base, and the log backups up to P;
@@ -130,13 +132,15 @@ older files.
     gives the import's commit time, not the source's.
 - **Pruning** runs at each new full, by a policy. For example: every snapshot for N days, one a day for
   M weeks, the snapshot of each full for K months.
-  - `ducklake_expire_snapshots` on the dropped snapshots, then `ducklake_merge_adjacent_files`,
-    `ducklake_rewrite_data_files` and `ducklake_cleanup_old_files`.
+  - `ducklake_expire_snapshots` on the dropped snapshots, then `ducklake_cleanup_old_files`. Compaction
+    (`ducklake_merge_adjacent_files`, `ducklake_rewrite_data_files`) stays DuckLake's own, on the lake's
+    schedule (DQ-33; 089 § Retention).
   - The imports rows stay, marked `expired`.
   - Snapshot retention is independent of the backup files' retention.
-- **DQ-49's modes are unchanged:** they act on the change listing. A keyless heap's moved row pairs
-  by digest, so it is not a delete and an insert, and `accumulate` gets no duplicate. Whether the lake
-  also follows its new `_mssql_rid` is open point 1.
+- **DQ-49's modes are unchanged:** they act on the change listing. A keyless heap's row whose rid
+  changed is a delete and an insert today, which in `accumulate` would duplicate it: 089's `rid_moves`
+  reports it as an update, linked to its old rid, so the lake follows it (open point 1, decided by
+  DQ-53).
 
 ## What changes in the specs
 
@@ -159,7 +163,8 @@ older files.
     the lake parts of tasks 2, 3, 8 and 10 (the pending-image serialisation, reflected records, the
     new `changed_pages` kinds, E6's lake cycles and the loaded-differential fixture), and acceptance
     3. Restore mode needs none of them.
-- **089:**
+- **089** (since revised as a whole, 2026-12-17, DQ-53: the change feed and its applier, in this
+  extension; [spec](../089-backup-incremental-api/spec.md). The list below is what DQ-52 cut first):
   - **no longer needed:**
     - the lake-mode reader: PR 1 tasks 2–7 (base inputs, lake-mode liveness, `changed_pages`,
       `allocation`, the hybrid LOB walk), and needs 3–4 and 6–10 in their lake form;
@@ -178,7 +183,7 @@ older files.
 | 085 fixes | 1 d |
 | 090 restore mode | 28 d (tasks 1–5) + ≈ 20 d (tasks 8–12, less their lake parts) |
 | chain mode | ≈ 22–24 d; costed in spec 090 PR 5 at ≈ 28–29 d with C5 and C6 |
-| 089 | from 41.5 d to ≈ 13.5 d |
+| 089 | from 41.5 d to ≈ 13.5 d (since revised whole: 68–71 d, DQ-53 and the reviews of #802) |
 
 - **Chain mode:**
   - page store of a log backup: 1.5 d;
@@ -195,7 +200,8 @@ older files.
 
 ## Open points (the owner's)
 
-1. **The delete path in the lake.**
+1. **The delete path in the lake.** Decided (DQ-53, 089 D4): by key, `_mssql_rid` on keyless tables only,
+   a moved row reported as an update.
    - With P from the files, `_mssql_page` is no longer what a delete needs (2026-11-05: DuckLake's
      DELETE by `_mssql_page`). A row is deleted by the table's key, or by `_mssql_rid` where there is
      no key.
@@ -203,8 +209,10 @@ older files.
      heap REBUILD.
    - Proposal: the listing reports a rid change of a keyless heap's row as a location-only update, so
      the lake follows it.
-2. **The retention handshake.** Who holds P's older files until the lake passes them: the backup
-   retention, the importer copying what it still needs, or the comparison by key as the fallback.
+2. **The retention handshake.** 089 reports, per table, the oldest file its P needs
+   (`mssql_backup_import_status`); who keeps it is still the owner's. Who holds P's older files until
+   the lake passes them: the backup retention, the importer copying what it still needs, or the
+   comparison by key as the fallback.
 3. **Pruning defaults** (N, M, K).
 4. **Points finer than a file** (STOPAT inside a log backup): decided (owner, 2026-12-18).
    `AT (TIMESTAMP => t)` stops at transaction commit time as STOPAT does, except inside a log backup

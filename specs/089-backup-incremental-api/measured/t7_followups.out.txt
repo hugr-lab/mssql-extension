@@ -1,0 +1,44 @@
+
+=== 1. TIMESTAMP -> TIMESTAMPTZ promotion: old rows under two readers' time zones
+  inline=0: epoch of the old row per reader time zone [('UTC', 1709208000.0), ('America/New_York', 1709226000.0), ('Asia/Tokyo', 1709175600.0)]
+  inline=100: epoch of the old row per reader time zone [('UTC', 1709208000.0), ('America/New_York', 1709226000.0), ('Asia/Tokyo', 1709175600.0)]
+
+=== 2. D3's step: rows the step's snapshot inserted and deleted
+  inlined: inserted [(4, 'v4*'), (11, 'v11')]; deleted [(4, 'v4')]
+           table_changes [('update_postimage', 4, 'v4*'), ('update_preimage', 4, 'v4'), ('insert', 11, 'v11')]
+  parquet: inserted [(4, 'v4*'), (11, 'v11')]; deleted [(4, 'v4')]
+           table_changes [('update_postimage', 4, 'v4*'), ('update_preimage', 4, 'v4'), ('insert', 11, 'v11')]
+
+=== 3. a step against a concurrent compaction of the same files; the conflict's text
+  delete_vs_merge_adjacent (inline=0): B committed; A refused:
+      TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.
+      Transaction conflict - attempting to delete from file with index "1" - but another transaction has compacted it
+  insert_vs_merge_adjacent (inline=0): B committed; A committed
+  head_vs_head (inline=0): B committed; A refused:
+      TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.
+      Transaction conflict - attempting to insert into table with index "1" - but another transaction has deleted from it
+  head_vs_head (inline=1000): B committed; A refused:
+      TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.
+      Transaction conflict - attempting to insert into table with index "1" - but another transaction has deleted inlined data from it
+
+=== 4. GEOMETRY('OGC:CRS84'): DuckDB's own table against DuckLake's
+  duckdb table:    [("GEOMETRY('OGC:CRS84')",)] [("GEOMETRY('OGC:CRS84')",)]
+  ducklake table:  [('GEOMETRY',)] [('GEOMETRY',)]
+  ducklake_column: [('g', 'geometry')]
+  ST_CRS: [(None,)] [('OGC:CRS84',)]
+
+=== 5. VARIANT and JSON, one value at a time
+  inline=0: 22 values; 3 problems; column types [('INTEGER',), ('VARIANT',)] [('INTEGER',), ('JSON',)]
+      ('12345678901234567890123::HUGEINT', "variant insert: Invalid Input Error: Type INT128 with value 12345678901234567890123 can't be cast because the value is out of range for ")
+      ('INTERVAL 3 DAY', "variant insert: Invalid Input Error: Can't convert VARIANT of type 'INTERVAL' to Parquet VARIANT")
+      ('200::UTINYINT', "variant want [('200', 'UINT8')] got [('200', 'INT16')]")
+  inline=1000: 22 values; 2 problems; column types [('INTEGER',), ('VARIANT',)] [('INTEGER',), ('JSON',)]
+      ('12345678901234567890123::HUGEINT', "variant insert: Invalid Input Error: Type INT128 with value 12345678901234567890123 can't be cast because the value is out of range for ")
+      ('INTERVAL 3 DAY', "variant insert: Invalid Input Error: Can't convert VARIANT of type 'INTERVAL' to Parquet VARIANT")
+
+=== 6. maintenance: snapshot changes and ducklake_table_changes over it
+  flush            snapshot 6->7; changes {'tables_deleted_from': ['1'], 'flushed_inlined': ['1']}; changes_made [('deleted_from_table:1,inline_flush:1',)]; ducklake_table_changes rows 0
+  merge adjacent   snapshot 7->8; changes {'merge_adjacent': ['1']}; changes_made [('merge_adjacent:1',)]; ducklake_table_changes rows 0
+  delete many      snapshot 8->9; changes {'tables_deleted_from': ['1']}; changes_made [('deleted_from_table:1',)]; ducklake_table_changes rows 96
+  rewrite deletes  snapshot 9->10; changes {'rewrite_delete': ['1']}; changes_made [('rewrite_delete:1',)]; ducklake_table_changes rows 0
+  set option       snapshot 10->10; changes {'rewrite_delete': ['1']}; changes_made [('rewrite_delete:1',)]; ducklake_table_changes rows None

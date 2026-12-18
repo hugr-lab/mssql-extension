@@ -86,8 +86,8 @@ log backups (R§8 phase 4 stays out).
   inference is "absent means unchanged since the image", not "committed".
 
 - **D6 — files are ordered by `CheckpointLSN`** (E6§6.5). *Amended by D12*: log backups are ordered by continuity
-  (FirstLSN = the previous LastLSN). Enforced by chain mode's continuity check (D12) and by 089's chain check (its
-  applier's step 1 in 089's revision, #802).
+  (FirstLSN = the previous LastLSN). Enforced by chain mode's continuity check (D12) and by 089's applier, its step 1
+  (DQ-53, which retired 089's chain check).
 
 - **D7 — what the engine does not cover is judged per table, never by refusing the file by default (owner,
   2026-11-28).** Recovery either makes a table exact (restore mode, a lake-mode full) or dirt-free (a loaded

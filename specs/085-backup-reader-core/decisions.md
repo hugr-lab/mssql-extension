@@ -81,6 +81,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-50 | the T-SQL of procedures, functions and triggers from a backup | **follow-up** (owner, 2026-11-17): listed with their definitions as views are, their changes in `schema_changes`; together with issue #210 (TYPE mssql) | follow-up, #210 |
 | DQ-51 | how a geometry / geography value is written | **decided** (owner, 2026-11-30, spec 093 G4 / G8): MS-SSCLRT built on the client by a vectorized kernel on every path, polygons included, as GDAL's driver does -- the bulk wire as varbinary(max) (the server refuses the UDT in COLMETADATA), the statement path as `CAST(0x… AS geometry)` until #515's RPC parameters (a UDT parameter, no cast); V by simple checks, H 0, geography rings oriented to the smaller polygon; `spatial_validate` adds `spatial`'s GEOS `ST_IsValid`, refused while `spatial` is not loaded; the SRID from the plan's CRS, else 0 | 093 T6 |
 | DQ-52 | the import of a log chain: what is the base | **decided in principle** (owner, 2026-12-03): the importer keeps the chain from the last full to the last log backup; one lake snapshot per applied file; an import is the row changes between two chain points, both recovered from the files (090's restore mode over the chain); supersedes R§6.2's lake-as-base for the import and 089 / 090's lake modes; E25; open: the delete path, the retention handshake, pruning defaults | 089, 090, 022–024 |
+| DQ-53 | where the import lives, and what 089 becomes | **decided** (owner, 2026-12-17): 089 revised into the change feed (row changes over recovered states, columnstore changes, changed tables, indexes and keys, rid moves) and an applier, `mssql_backup_apply`, in this extension; DuckLake first, Iceberg (Unity, OneLake) later; rows matched by key in the lake; mssql-ducklake 022–025 superseded | 089, 090, 022–025 |
 
 ## The questions
 
@@ -1050,6 +1051,55 @@ the lake's bytes. A log backup no longer waits for phase 4 (R§8).
 **Affects** 089 (PR 1's lake-mode reader dropped; the chain check given a rule for log backups; the export re-cut), 090 (restore
 mode first, then chain mode; lake mode dropped), 085 (the backup kind from SCIN, E25 §6), mssql-ducklake
 022–024.
+
+### DQ-53 — Where does the import live, and what does 089 become? — **DECIDED** (owner, 2026-12-17)
+
+**DECIDED: 089 is revised into the change feed and its applier, and the applier lives in this
+extension.** DuckLake is the first target. Iceberg targets (Unity Catalog, OneLake) come in a later
+version.
+
+- **089 revised** ([spec](../089-backup-incremental-api/spec.md), 2026-12-17). Of the 2026-11-05 draft
+  the lake-mode reader is dropped (DQ-52 had cut it), the chain check function is folded into the
+  applier's first step, and the Parquet export is deferred until a measurement asks for it. In its
+  place:
+  - the reader completes the change feed of DQ-47 / DQ-48: row changes over recovered states, clustered
+    columnstore row changes, `mssql_backup_changed_tables`, `mssql_backup_indexes`, the
+    `table_key_changed` event, `rid_moves`;
+  - an applier, `mssql_backup_apply(source, target)`, writes it into an attached DuckLake through
+    DuckDB's own SQL, one DuckLake transaction per source version, with DQ-49's modes and a registry in
+    the lake.
+- **The applier lives in mssql-extension** (owner: "очень много чего завязано на сам ридер бекапов").
+  This supersedes the owner's note of 2026-11-11 that the import is mssql-ducklake's (recorded in
+  mssql-ducklake's `specs/025-frozen-history/spec.md`). mssql-ducklake 022–025 (PRs #56, #57) are
+  superseded. What they settled and still holds is carried into 089: 022 D5's partition proposal,
+  DQ-08, DQ-16, DQ-22, DQ-23, DQ-25–27, DQ-30–33.
+- **Rows are matched by key in the lake** (DQ-52's open point 1). The key is the unique clustered index,
+  else the primary key or a unique index, each with NOT NULL key columns whose DuckDB type holds their
+  values one to one. A keyless table keeps `_mssql_rid`, and a row whose rid changed reaches the lake
+  as an update linked to its old rid (089's `rid_moves`, a pairing by values the reader does not do
+  today). There is no `_mssql_page` or `_mssql_lob` in the lake.
+- **Retired with the lake-mode reader**: DQ-01, DQ-05, DQ-06, DQ-09, DQ-12, DQ-15 (a lake's diff base:
+  P is read from the files), DQ-17, DQ-21 (one CALL replaces the PRAGMAs), DQ-34 and DQ-35 (the old
+  helpers' run ids and names). DQ-18 and DQ-24 wait with the export. DQ-14 becomes 089 D7's reload by
+  key. DQ-28 lost its reason (DuckLake writes every file itself) and is revisited by a test.
+- **The first load and the history log** (owner, the same day): `initial_load` defaults to
+  `'per_table'` (each table its own commit, the first point reached over several snapshots, resumable
+  by table), and a per-table `keep_history` log (every row change, append-only) is in v1 beside DQ-49's
+  modes.
+- **Review of #802** (oluies, 2026-12-17; folded into 089 the same day). A delete an `accumulate` /
+  `retain` table keeps leaves the row archived (`_mssql_deleted_at`), out of every later match, and an
+  update whose key changed is applied as a delete and an insert (089 D3); both refine DQ-49, and the
+  owner confirmed both on 2026-12-18. A change to `mirror` deletes the archived rows; a TRUNCATE or
+  SWITCH OUT is applied before the rows, as DQ-49 says; an update that changes no value is dropped.
+  `rid_moves` pairs rows by their values before their rids. A key change at the source, and a table's
+  steps into and out of `as_read`, go through D7's comparison. `__history` logs both rows of an update
+  and needs no baseline. Every commit of the applier updates one registry row, so two appliers always
+  conflict. Retention keeps a snapshot any rule keeps, through `mssql_backup_expire`. 089 PR 1 splits
+  into four PRs with a feed check of its own.
+- **Open, the owner's** (089 § Open points): the pruning defaults, and closing mssql-ducklake #56 / #57.
+
+**Affects** 089 (rewritten), 090 (chain mode: a version's recovered state built once per apply step),
+085 / 088 (the change feed's additions, built under 089), mssql-ducklake 022–025 (superseded).
 
 ## Settled during the consistency pass (no question)
 
