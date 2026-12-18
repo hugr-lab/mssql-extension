@@ -70,8 +70,9 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
 - **090 chain mode** (DQ-52, files-as-base § What changes): log backups as versions, their bulk-logged
   extents as a page store, redo of every page kind (catalog, page images, allocation), the base selection
   and the continuity check, the history holding log versions, W on every recovered state. Then `recovery`
-  on by default. This spec needs from it one more thing, stated in D2: within one call of the applier, a
-  version's recovered state is built once, not once per table.
+  on by default. Under way since 2026-12-18; its plan goes into spec 090, and its P → Q over redo comes
+  after this spec's PR 1a. This spec needs from it one more thing, stated in D2: within one call of the
+  applier, a version's recovered state is built once, not once per table.
 - **090's remaining guards**: ADR, RCSI and snapshot isolation (version tags), after the release. Until
   then a database with them on is recovered as any other, its version tags unmeasured (090, said in the
   user docs): no table is reported `unrecoverable` for them, so the applier's policy does not catch
@@ -90,14 +91,23 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   `recovery :=` (else the source ATTACH's option) and compares two **recovered** states. Within one base
   that is 090 restore mode on both sides; over log backups it is 090's chain mode, whose copy-on-write
   redo gives P and Q at once (files-as-base § The import). The pages compared are those written past
-  **W(P)**, the lower of P's checkpoint and the first LSN of the oldest transaction open at P (E25 §4),
-  not P's checkpoint alone as today (`old_checkpoint`): a transaction undone in P that commits later
-  leaves its pages at LSNs below P's checkpoint. 090's chain mode computes W for log versions; for
-  fulls and differentials it is built here (task 1). A recovered version is built once per apply
-  step and shared by the step's calls: `changed_tables`, `schema_changes` and every table's
-  `table_changes`. The cache holds it under the opened backup's estimate (085 D9; 090 D9's spill). A
-  table unrecoverable in either state is named in `changed_tables` (`status`, `reason`), and the applier's
-  policy decides. Under `strict` the step is refused. Under `as_read` the table is applied from the
+  **W(P)**, the lower of P's LastLSN and the first LSN of the oldest transaction open at P
+  (files-as-base, E25 §4), not P's checkpoint as today (`old_checkpoint`): a transaction undone in P
+  that commits later leaves its pages at LSNs below P's end. W is a field of the recovered version
+  (`RecoveredBackup::watermark`), set here for fulls and differentials (task 1) and by 090's chain mode
+  for log versions. A recovered version is built once per apply step and shared by the step's calls:
+  `changed_tables`, `schema_changes` and every table's `table_changes`. They go through 090's
+  `OpenedBackup::Recovered` and `RecoveredTableOf`:
+  - the catalog stage is kept in the opened backup's cache under its estimate (085 D9; 090 D9's spill);
+  - a table's recovered pages are kept only while a statement holds them (090 D11 step 1.5b). So the
+    step holds a table's `RecoveredTable` while that table's own calls run, and `RecoveredTableOf`
+    finds the held one (`live_tables_`). The step holds one table at a time, released before the
+    next, so a large step does not keep every changed table's pages at once (task 1; agreed with
+    090's chain mode, whose copy-on-write P and Q hand out the same type).
+
+  A table read as it is (`as_read`, below) compares the pages past P's `min(FirstLSN,
+  CheckpointLSN)`, as files-as-base keeps for copies read without recovery. A table unrecoverable in
+  either state is named in `changed_tables` (`status`, `reason`), and the applier's policy decides. Under `strict` the step is refused. Under `as_read` the table is applied from the
   copies as they are, and the registry marks its lake state `as_read`. A diff between a recovered state
   and one as read is not a change set, so both crossings compare by key (D7): the first `as_read` step
   compares Q as read with the lake's recovered P, and the first step whose Q is recoverable compares
@@ -193,14 +203,31 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   (`mirror` only), adds, type changes. At the pin a type change is accepted when DuckDB's widest type of
   the two is the new type (`TypePromotionIsAllowed` over `DefaultTryGetMaxLogicalTypeUnchecked`,
   `DL/storage/ducklake_table_entry.cpp:956-967` at `dcf71031`, `:1008-1019` at `08089b16`, the same
-  rule). That is wider than DQ-49 assumed ("integer widening and float32 to
-  float64 only"): a decimal widened, an integer to a wider integer or decimal. Which SQL Server changes
-  it covers is measured in task 10. The rest are rewritten as DQ-49 says (rename to `c__old`, add, `UPDATE`
-  with a cast, drop). In an `accumulate` / `retain` table, a cast that does not hold for every kept row
-  puts the new values in `<name>__v2`. Lake columns are all nullable (DQ-23); SQL Server's nullability,
-  default, identity and computed text go to the registry. A table renamed in the lake by hand keeps its
-  name (DQ-27). A table dropped at the source is dropped in a `mirror` table (older snapshots keep it) and
-  marked inactive otherwise.
+  rule). That is wider than DQ-49 assumed ("integer widening and float32 to float64 only"). Task 7
+  measured it, on rows in Parquet and inlined, older snapshots keeping the old type
+  ([measured/T7-ducklake.md](measured/T7-ducklake.md)):
+  - **accepted:**
+    - an integer to a wider integer, to a wide enough decimal, or to a float;
+    - a decimal whose integer digits and scale both do not shrink (past 18 digits too), or a decimal to
+      a float;
+    - `real` to `float`, and `bit` to an integer;
+    - `date` to `datetime2` or `datetimeoffset`;
+    - `datetime2(0-6)` to `datetime2(7)` or `datetimeoffset`;
+  - **refused:**
+    - a decimal change that loses integer digits (`decimal(10,2)` to `(10,4)` or `(11,4)`);
+    - a change to or from a string or binary;
+    - a narrowing;
+    - `datetime2(7)` to a lower scale or to `datetimeoffset`.
+
+  **A change into `datetimeoffset` is rewritten anyway.** DuckLake casts the old rows to `TIMESTAMPTZ`
+  when they are read, in the reader's `TimeZone`: one row read as three instants under UTC, New York
+  and Tokyo. SQL Server gives them the offset +00:00, so the rewrite's `UPDATE` casts them as UTC.
+  Which other SQL Server changes the rule covers is measured in task 10. The rest are rewritten as
+  DQ-49 says (rename to `c__old`, add, `UPDATE` with a cast, drop). In an `accumulate` / `retain`
+  table, a cast that does not hold for every kept row puts the new values in `<name>__v2`. Lake columns
+  are all nullable (DQ-23); SQL Server's nullability, default, identity and computed text go to the
+  registry. A table renamed in the lake by hand keeps its name (DQ-27). A table dropped at the source is
+  dropped in a `mirror` table (older snapshots keep it) and marked inactive otherwise.
 
 - **D6 — the lake's types are the reader's, through the DuckLake profile.** The reader's map (085 D6,
   093), less what DuckLake cannot hold:
@@ -210,8 +237,34 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   - no alias types but JSON (`:158-164`).
 
   The source ATTACH's `datetime2_7_as`, `geometry_as` and `json_as` options decide the rest, as for any
-  reader of the backup. Two points are to verify in task 7: a `geography` column's CRS through DuckLake's
-  GEOMETRY, and VARIANT and JSON values round-tripping through it. A type the reader keeps as its stored
+  reader of the backup. Task 7 measured two more limits
+  ([measured/T7-ducklake.md](measured/T7-ducklake.md)):
+  - **GEOMETRY loses its CRS.** DuckLake stores the type as `geometry`
+    (`DL/common/ducklake_types.cpp:202-203` at `08089b16`). So a `geography` column
+    (`GEOMETRY('OGC:CRS84')`) reads back as `GEOMETRY`, and `ST_CRS` returns NULL. The CRS goes to the
+    registry with the column, as a collation does, and the docs say so.
+  - **VARIANT holds what Parquet's VARIANT holds.** Measured on a column of mixed tags, as a sql_variant
+    column is, inlined and in Parquet: DuckLake refuses the whole write if one value is tagged
+    `TIMESTAMP_SEC`, `TIMESTAMP_MILIS`, `TIME_NANOS` or `TIMESTAMP_NANOS_TZ`, or is a `UINT64` of 2^63
+    or more. (A column of `TIMESTAMP_NANOS_TZ` alone is accepted, but a sql_variant column is never
+    one tag.) These tags come from:
+    - the reader, for a sql_variant's `datetime2(0)`, `datetime2(1-3)`, `time(7)` and
+      `datetimeoffset(7)` (`codec/variant/variant_envelope.cpp`, `EncodeInstant` / `EncodeTime`);
+    - `json_as := 'variant'`, for a JSON integer that is not negative (`codec/json/json_codec.cpp`,
+      `EmitDecimal`).
+
+    The profile retags them:
+    - the two timestamps as `TIMESTAMP_MICROS`, which is exact;
+    - `TIME_NANOS` and `TIMESTAMP_NANOS_TZ` as `TIME_MICROS` and `TIMESTAMP_MICROS_TZ`, dropping the
+      100 ns digit as the columns of those types are read;
+    - a `UINT64` of 2^63 or more as `DECIMAL(20,0)`, which is exact.
+
+    Once the rows are in Parquet, written there or flushed, DuckLake changes three tags but no value.
+    A `UINT8` (a sql_variant's `tinyint`, `variant_envelope.cpp:591-593`) comes back as an `INT16`, and a
+    `UINT64` as an `INT64`. A decimal keeps its scale but not its precision, which Parquet's VARIANT does
+    not carry: `decimal(9,2)` 3.25 comes back as `DECIMAL(3,2)`, `money` as `DECIMAL(38,4)`. Inlined
+    rows keep their tags until flushed. So the oracle lane compares a VARIANT by its value, not by its
+    tag. The reader's other tags, and JSON values, round-trip. A type the reader keeps as its stored
   bytes is a BLOB column (owner: no refusals by type).
 
 - **D7 — reloads and breaks compare by key.** A `table_reload` (a new object id under the name, a SWITCH
@@ -310,16 +363,38 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     one `head` row (in `config`: the last applied backup set and a commit counter). DuckLake lets two
     transactions that only insert into one table both commit, but a delete from a table conflicts with
     another's insert into it, and an UPDATE is both (`CheckForConflicts`,
-    `DL/storage/ducklake_transaction_state.cpp:281-304` at `dcf71031`; review of #802).
-  - A DuckLake conflict (a concurrent compaction) is retried up to `conflict_retries` (default 3).
-  - Users' writes to imported tables are refused by default (DQ-08), detected from DuckLake's snapshot
-    log since the last step: another author's snapshot that inserted into or deleted from a registered
-    table (`inserted_into_table`, `deleted_from_table`, `inlined_insert`, `inlined_delete`), dropped
-    it, or altered its columns from what the applier wrote: names, types or nullability (a user's SET
-    NOT NULL would fail the applier's NULLs, DQ-23). A partition, sort or
-    comment change is an `altered_table` too and stays allowed, as do a rename (DQ-27), an option
-    change and a compaction (`merge_adjacent`, `rewrite_delete`, `inline_flush`), which changes no row
-    (DQ-08; `:400-426`; review of #802). `foreign_writes := 'ignore'` accepts and records the rest.
+    `DL/storage/ducklake_transaction_state.cpp:228-371` at `08089b16`; review of #802). Task 7
+    measured it with rows in Parquet and inlined: two steps that each update `head` conflict, even
+    when neither changes a table. The loser's error says `Transaction conflict`.
+  - A DuckLake conflict is retried up to `conflict_retries` (default 3). Measured, a step conflicts
+    with:
+    - a concurrent `merge_adjacent_files` that rewrote a file the step deletes from;
+    - a flush of the inlined data of a table it deletes inlined rows from. The registry's `config`
+      is such a table while its `head` row is inlined, since every step updates that row;
+    - a partition or comment `ALTER` of a table it inserts into.
+
+    It does not conflict with a compaction of files it only inserts beside, nor with a table rename.
+  - Users' writes to imported tables are refused by default (DQ-08). They are detected from DuckLake's
+    snapshot log since the last step (`ducklake_snapshots()`' `changes`,
+    `DL/functions/ducklake_snapshots.cpp:95-136` at `08089b16`). A foreign write is another author's
+    snapshot that does one of these to a registered table:
+    - inserts into it or deletes from it (`tables_inserted_into`, `tables_deleted_from`,
+      `inlined_insert`, `inlined_delete`), with rows that `ducklake_table_changes` over that snapshot
+      lists;
+    - drops it (`tables_dropped`);
+    - alters its columns from what the applier wrote: names, types or nullability. A user's SET NOT
+      NULL would fail the applier's NULLs (DQ-23).
+
+    Task 7 showed why the row check is needed: a flush of inlined data also lists `tables_deleted_from`
+    (it writes inlined deletions out to delete files), and `ducklake_table_changes` over it is empty. Every
+    `ALTER`, a partition, sort or comment change included, is `tables_altered`, so the columns are
+    compared with the registry. Allowed, because they change no row:
+    - a partition, sort or comment change;
+    - a rename (DQ-27, logged as `tables_created`);
+    - an option change, which makes no snapshot;
+    - a compaction (`merge_adjacent`, `rewrite_delete`, `flushed_inlined`).
+
+    (DQ-08; review of #802.) `foreign_writes := 'ignore'` accepts and records the rest.
 
 ## The change feed (reader side)
 
@@ -496,8 +571,9 @@ The defaults N, M, K are the owner's (files-as-base open point 3).
 | mssql-ducklake 022–025 (PRs #56, #57) | superseded. Carried over: 022 D5's partition proposal (D12), DQ-08, DQ-22, DQ-23, DQ-25–27, DQ-30–33. The DQ-49 modes and D10's history replace 025's freeze by `_mssql_page`. What mssql-ducklake hosts is a DuckLake catalog, nothing more |
 
 DQ-28 (refuse encrypted lakes) lost its reason: the export and `ducklake_add_data_files` were what could
-not encrypt, and DuckLake now writes every file itself. An encrypted DuckLake is accepted if task 7's
-test passes.
+not encrypt, and DuckLake now writes every file itself. An encrypted DuckLake is accepted: task 7 ran
+D3's statements, a compaction and a re-attach on one, its files encrypted
+([measured/T7-ducklake.md](measured/T7-ducklake.md)).
 
 ## Later versions
 
@@ -549,8 +625,12 @@ test passes.
   true)` applied by rid (a move by `_mssql_old_rid`) equals RESTORE of Q by values, table by table
   (`EXCEPT ALL` both ways), and `changed_tables` lists every table that differs. The chains cover a
   transaction open at P that commits before Q (W(P)), a heap REBUILD, two in one step and a shrink
-  (moves), the tuple mover and a REORGANIZE (a CCI), and a heap slot freed and filled again; a fixture
-  that lacks one is extended (review of #802).
+  (moves), the tuple mover and a REORGANIZE (a CCI), and a heap slot freed and filled again. They are
+  points of one generator, `chain`, written in task 1 (review of #802). It runs in FULL recovery and
+  takes a BACKUP LOG at every point, so 090's chain mode reads the same fixture. A differential is taken
+  only at the points this spec compares, with runs of two or three log-only points between them, so
+  chain mode's paths over several log backups, and a transaction spanning two of them, are tested too
+  (090 D12).
 - **The oracle lane** applies each chain fixture and checks every step's lake against RESTORE of that
   point (`EXCEPT ALL` both ways, LOBs by digest, as `compare_rows`). The chains are the fulls and
   differentials of `load`, `schema_changes`, `history_break`, `columnstore_rebuild`, `lob_changes` and
@@ -568,8 +648,9 @@ test passes.
   - a TRUNCATE and the same keys loaded again in one step (the purged rows kept, logged once, D3);
   - `accumulate` changed to `mirror`: no archived row left (D3).
 - **Schema evolution**: every DDL case of `schema_changes.sql` and `ddl_window`, in every mode. A type
-  change DuckLake promotes is not rewritten (D5's measurement); a narrowing in `accumulate` goes to
-  `__v2`. With `keep_history`, "as of" before each DDL equals RESTORE over the columns it keeps (D10).
+  change DuckLake promotes is not rewritten, except one into `datetimeoffset` (D5); a narrowing in
+  `accumulate` goes to `__v2`. With `keep_history`, "as of" before each DDL equals RESTORE over the
+  columns it keeps (D10).
 - **Keys**: a keyless heap REBUILT and shrunk (rid moves, D4 (c)), in `mirror` and in `accumulate`
   (no duplicate); a key added and dropped (`table_key_changed`, a reload into and out of (c)); a unique
   clustered index holding a NULL key and a `time(7)` key (both (c)); a CCI through the tuple mover, with
@@ -602,9 +683,10 @@ Acceptance:
 (§ Testing; review of #802):
 
 - PR 1a, the recovered feed:
-  1. `recovery :=` on the three change functions, W(P) on a recovered full or differential (D2), D2's
-     per-step cache of a recovered version, the statuses; the feed check in the oracle lane, and the
-     fixtures it lacks — 8 d
+  1. `recovery :=` on the three change functions; W(P) on a recovered full or differential
+     (`RecoveredBackup::watermark`, D2); the step's recovered version shared through 090's
+     `OpenedBackup::Recovered` / `RecoveredTableOf`; the statuses; the feed check in the oracle lane,
+     and the `chain` fixture — 8 d
   2. `mssql_backup_changed_tables`; the new `mssql_backup_snapshots` columns — 4 d
 - PR 1b, the keys:
   3. `mssql_backup_indexes`, `bk.indexes()` (the model reads `sysidxstats` / `sysiscols`), the
@@ -619,9 +701,17 @@ Acceptance:
 **PR 2 — the applier, DuckLake profile** (after PR 1a–1c; until PR 1d a clustered columnstore table
 is applied by D7's comparison at each step that lists it: correct, slower)
 
-7. First, the test build with DuckLake (`MSSQL_TEST_DUCKLAKE`) and a quick check of what the design
-   assumes of it: D5's promotion rule, `MERGE` and `DELETE` over inlined data, D13's conflict rule,
-   GEOMETRY's CRS and VARIANT (D6), an encrypted lake (DQ-28) (review of #802) — 3 d
+7. First, the test build with DuckLake (`MSSQL_TEST_DUCKLAKE`). Its SQL tests carry task 7's checks
+   of what the design assumes of DuckLake (review of #802), run on 2026-12-18 against stock DuckDB
+   2.0.1 and DuckLake `08089b16` ([measured/T7-ducklake.md](measured/T7-ducklake.md)); they changed D5,
+   D6 and D13. The checks:
+   - D5's promotion rule;
+   - D3's statements over inlined data;
+   - D13's conflict rule and change kinds;
+   - GEOMETRY's CRS and VARIANT's tags (D6);
+   - an encrypted lake (DQ-28).
+
+   — 3 d
 8. The side connection (prototyped first), `mssql_backup_apply` / `_apply_plan` / `_import_status` /
    `mssql_backup_lake_snapshot`, the registry and its `head` row, version selection and `step`,
    retries, the refusals, foreign writes (D13) — 5 d
@@ -680,13 +770,16 @@ old-key version.
   at all: its version tags are unmeasured, and its tables are recovered and reported as recovered. Until
   090's guards land, the applier can only say so: in the docs, and in a WARNING when it can see the
   setting in the backup (to be located; 090 names a boot-page flag).
-- **DuckLake behaviours to confirm in task 7**, before the applier is built on them:
-  - DuckLake's real limits are wider than DQ-49 assumed (D5), and the promotion rule may change with
-    its pin;
-  - D13's conflict rule at the test pin (read at `dcf71031`);
-  - MERGE and DELETE over inlined data (DuckLake's data inlining is left at its default: the reason
-    022 D6 turned it off, deletes by page, is gone);
-  - GEOMETRY's CRS and VARIANT (D6).
+- **DuckLake behaviours the applier rests on**, checked at `08089b16` in task 7
+  ([measured/T7-ducklake.md](measured/T7-ducklake.md)):
+  - the promotion rule (D5);
+  - the conflict rule and the snapshot log's change kinds (D13);
+  - `MERGE`, `DELETE` and `UPDATE` over inlined, Parquet and mixed rows. DuckLake's data inlining is
+    left at its default: the reason 022 D6 turned it off, deletes by page, is gone;
+  - VARIANT's tags and GEOMETRY's CRS (D6).
+
+  Any of these may change with the pin, so the test build carries them as SQL tests (task 7) and runs
+  them on every bump.
 
 ## References
 
@@ -698,7 +791,10 @@ old-key version.
 - mssql-ducklake PR #56 (`7a1b80a`): 022 D3 (types), D5 (partitioning), D8 (provenance); PR #57: 025.
 - DuckLake at mssql-ducklake's pin `dcf71031`: `DL/storage/ducklake_merge_into.cpp`,
   `DL/storage/ducklake_table_entry.cpp:956-967,1463-1506`, `DL/common/ducklake_types.cpp`,
-  `DL/functions/ducklake_set_commit_message.cpp`.
+  `DL/functions/ducklake_set_commit_message.cpp`. At the test pin `08089b16`:
+  `DL/storage/ducklake_transaction_state.cpp:228-371` (conflicts),
+  `DL/functions/ducklake_snapshots.cpp:95-136` (change kinds), `DL/common/ducklake_types.cpp:202-203`;
+  task 7's checks ([measured/T7-ducklake.md](measured/T7-ducklake.md)).
 - Iceberg (checked 2026-12-17): duckdb.org/docs/2.0/core_extensions/iceberg/writing_to_iceberg;
   duckdb.org/2026/05/29/new-iceberg-features; unitycatalog.io/docs/how-to/iceberg-rest;
   learn.microsoft.com/en-us/fabric/onelake/table-apis/iceberg-table-apis-get-started.
