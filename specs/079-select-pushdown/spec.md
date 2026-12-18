@@ -51,7 +51,7 @@ EXECUTE_QUERY_NODE)`, said yes to every `SupportsPushdown` and logged every call
 | **the dry run's context** | the four `SupportsPushdown` overloads take **no `ClientContext`**; but the rewriter resolves every base table first through `Catalog::GetEntry(binder.context, …)`, i.e. our `MSSQLTableSet::GetEntry(context, …)` — on the **same thread**, before `SupportsPushdown(ref)`, in autocommit and inside a transaction (checked with `threads = 4`) | D1's column resolution reads the entries `GetEntry` resolved for this rewrite, recorded thread-locally — never a fresh lookup by name, which without a context would read the shared cache and miss the transaction's own layer (#380: a table the transaction created or altered) |
 | table functions | `range(3)` in the FROM is offered to `SupportsPushdown(ref)` | vetoed (D1 already says so) |
 | reference implementation | none in the DuckDB tree — only the base `Catalog` stubs | nothing to crib from |
-| `IS_REMOTE` side effects | `Catalog::CheckAmbiguousCatalogOrSchema` is skipped for a remote catalog (name resolution of `db.x`), and `DatabaseManager::GetRemoteCatalogCount() > 0` runs the rewriter on **every** statement in the process | D6 revised: `IS_REMOTE` follows the setting, read once at ATTACH |
+| `IS_REMOTE` side effects | `Catalog::CheckAmbiguousCatalogOrSchema` is skipped for a remote catalog (name resolution of `db.x`), and `DatabaseManager::GetRemoteCatalogCount() > 0` runs the rewriter on **every** statement in the process | D6 revised: `IS_REMOTE` follows the setting, read once at ATTACH; revised again 2026-12-17: a constant, see D6 |
 
 Premises that moved since the draft: `NOT IN` reaches the server since #367
 (AC-4 and D5's "NOT IN added" are done); #361 is merged (#368); #362 is still
@@ -615,6 +615,22 @@ No second binding: the writer types a constant from its peer as the binder
 would, and vetoes where it cannot know.
 
 ### D6 — setting and switches
+
+**Revised again 2026-12-17 (owner).** Read **per statement**, in the dry run (`MSSQLCatalog::RemotePushdownOn`
+in `WriteResolved`; the kept run cannot hand a DML back): this session's own `SET mssql_remote_pushdown`
+(a plain `SET` is the session's: `SetScope::SESSION`; a NULL is no SET), else the catalog's `remote_pushdown`
+ATTACH option, else `SET GLOBAL` -- "сессия - аттач - глобально", strictly: asked about DuckLake's metadata
+catalog (attached `remote_pushdown false`), the owner chose that a session's `SET … = true` turns it on there
+too. So every catalog answers `IS_REMOTE` and `EXECUTE_QUERY_NODE` (a constant, as the draft below wanted:
+`remote_catalog_count` stays consistent), and § 0.1's side effects -- the rewriter on every statement, the
+ambiguity check skipped, `main` as the default schema -- hold for every catalog. Why a session switch: whether a
+statement gains on the server depends on its indexes and the result's volume, which the extension cannot know
+(owner: no automatic rule); the docs recommend `SET mssql_remote_pushdown = false` to a user who finds a
+statement slower sent whole. `mssql_maxdop` (BIGINT, default 0) is read the same way (`MSSQLCatalog::Maxdop`,
+ATTACH option `maxdop`) and puts `OPTION (MAXDOP n)` on every statement the extension writes (the kept run here,
+the catalog scan, the staged UPDATE / DELETE / MERGE). Both are decided at planning: a prepared SELECT pushed whole
+keeps its `PREPARE`'s answer and hint (its vehicle registers no catalog read, so DuckDB does not bind it again);
+every other prepared statement is bound again at EXECUTE and follows the current values (measured, review of #801).
 
 **Revised 2026-09-23.** `mssql_remote_pushdown` (BOOLEAN) is read **once per
 catalog, at ATTACH**, and fixes that catalog's answer to **both** `IS_REMOTE`

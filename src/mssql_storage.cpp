@@ -15,6 +15,7 @@
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
+#include "query/mssql_query_hints.hpp"
 #include "tds/auth/auth_strategy_factory.hpp"
 #include "tds/tds_connection.hpp"
 
@@ -134,6 +135,7 @@ struct MSSQLAttachOptions {
 	bool lazy_validation = false;  // Spec 047 (US2): opt out of eager creds check
 	bool preload = false;		   // Issue #324: preload the catalog at ATTACH
 	int64_t min_connections = -1;  // Issue #324: ATTACH-level mssql_min_connections
+	int64_t maxdop = -1;		   // mssql_maxdop per catalog (owner, 2026-12-17)
 };
 }  // namespace
 
@@ -209,10 +211,18 @@ static bool TakeSwitchOption(const string &lower_name, const string &name, const
 		// Spec 093 T6: mssql_spatial_validate for this catalog's writes, over the setting.
 		out.spatial_validate = BooleanAttachOption(name, value) ? 1 : 0;
 	} else if (lower_name == "remote_pushdown") {
-		// Spec 079 PR E2: the catalog's own answer to the rewriter, over
-		// mssql_remote_pushdown -- what DuckLake's METADATA_PARAMETERS can
-		// reach (it forwards ATTACH options, not settings).
+		// Spec 079 PR E2: the catalog's own answer to the rewriter, over SET
+		// GLOBAL mssql_remote_pushdown and under the session's SET (D6, revised
+		// 2026-12-17) -- what DuckLake's METADATA_PARAMETERS can reach (it
+		// forwards ATTACH options, not settings).
 		out.remote_pushdown = BooleanAttachOption(name, value) ? 1 : 0;
+	} else if (lower_name == "maxdop") {
+		// mssql_maxdop for this catalog: over SET GLOBAL, under the session's SET.
+		out.maxdop = IntegerAttachOption(name, value);
+		if (out.maxdop < 0 || out.maxdop > mssql::MAX_MAXDOP) {
+			throw InvalidInputException("MSSQL ATTACH error: maxdop must be 0 (no hint) to %lld, got %lld",
+										(long long)mssql::MAX_MAXDOP, (long long)out.maxdop);
+		}
 	} else if (lower_name == "native_types") {
 		// mssql_catalog_native_types for this catalog only: the setting is
 		// GLOBAL, and DuckLake's METADATA_PARAMETERS reaches ATTACH options.
@@ -535,11 +545,9 @@ static MSSQLCatalogStartup BuildCatalogStartup(ClientContext &context, const MSS
 	startup.validate = !attach.lazy_validation;
 	startup.validation_timeout_seconds = validation_timeout_seconds;
 	startup.prewarm = !attach.lazy_validation;
-	if (attach.remote_pushdown >= 0) {
-		startup.remote_pushdown = attach.remote_pushdown == 1;
-	} else {
-		startup.remote_pushdown = MSSQLSettingBool(context, "mssql_remote_pushdown");
-	}
+	// Read per statement with the session's and the instance's settings (MSSQLCatalog::RemotePushdownOn / Maxdop).
+	startup.remote_pushdown = attach.remote_pushdown;
+	startup.maxdop = attach.maxdop;
 	startup.native_types = attach.native_types;
 	startup.spatial_validate = attach.spatial_validate;
 	startup.skip_on_error = attach.skip_on_error;

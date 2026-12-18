@@ -67,9 +67,11 @@ struct MSSQLCatalogStartup {
 	//! Open mssql_min_connections up front, concurrently (Prewarm). Off
 	//! under lazy_validation.
 	bool prewarm = false;
-	//! Spec 079: mssql_remote_pushdown as it stood at ATTACH -- this catalog's
-	//! answer to Supports(IS_REMOTE / EXECUTE_QUERY_NODE) for its life.
-	bool remote_pushdown = false;
+	//! Spec 079 D6 (revised 2026-12-17): the `remote_pushdown` ATTACH option, 1 / 0, -1 unset -- the middle rung
+	//! of MSSQLCatalog::RemotePushdownOn (the session's SET above it, SET GLOBAL below).
+	int8_t remote_pushdown = -1;
+	//! The `maxdop` ATTACH option, -1 unset -- the middle rung of MSSQLCatalog::Maxdop.
+	int64_t maxdop = -1;
 	//! Spec 092 D4: mssql_client_transcode (or the client_transcode ATTACH option,
 	//! which wins) as it stood at ATTACH. One catalog must not mix the two forms:
 	//! the raw-scan types and the describe cache would disagree.
@@ -502,9 +504,17 @@ public:
 	//===--------------------------------------------------------------------===//
 	// Remote pushdown (spec 079)
 	//===--------------------------------------------------------------------===//
-	//! IS_REMOTE and EXECUTE_QUERY_NODE exactly when mssql_remote_pushdown was on
-	//! at ATTACH (D6); never EXECUTE_STATEMENT or CONNECT.
+	//! IS_REMOTE and EXECUTE_QUERY_NODE always (D6, revised 2026-12-17: a session can turn pushdown on over the
+	//! ATTACH option, so the catalog is one the rewriter asks; RemotePushdownOn declines per statement in the dry
+	//! run); never EXECUTE_STATEMENT or CONNECT.
 	bool Supports(RemoteCapability capability) const override;
+	//! Whether a statement of this session goes to the rewriter (owner, 2026-12-17): the session's own
+	//! `SET mssql_remote_pushdown`, else the `remote_pushdown` ATTACH option, else SET GLOBAL.
+	bool RemotePushdownOn(ClientContext &context) const;
+	//! `OPTION (MAXDOP n)` for the statements this catalog writes, 0 for none (mssql::WithMaxdop): the session's
+	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Always 0 on Fabric / Synapse (not
+	//! measured there; a SET for a SQL Server catalog must not reach one attached beside it).
+	int64_t Maxdop(ClientContext &context) const;
 	//! The rewriter's dry run (D1). RemoteExecute cannot decline, so every
 	//! refusal happens here. The base class answers `true` to all four, which
 	//! would hand the rewriter statements this catalog cannot render.

@@ -19,11 +19,9 @@ require-env MSSQL_TESTDB_DSN
 require-env MSSQL_TEST_RUN
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS jfp (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS jfp (TYPE mssql, remote_pushdown false);
 
 # The scan's own path: remote pushdown would take a join it can write whole (both sides in the catalog).
-statement ok
-SET mssql_remote_pushdown = false;
 
 query I
 SELECT current_setting('mssql_join_filter_pushdown');

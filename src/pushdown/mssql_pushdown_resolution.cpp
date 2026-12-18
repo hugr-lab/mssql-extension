@@ -82,5 +82,16 @@ ResolvedTable FindResolvedTable(const MSSQLCatalog &catalog, const std::string &
 	return ResolvedTable();
 }
 
+shared_ptr<ClientContext> LastResolvingContext(const MSSQLCatalog &catalog) {
+	auto &notes = Notes();
+	for (auto it = notes.rbegin(); it != notes.rend(); ++it) {
+		// A note whose entry is gone may be an old catalog's at a reused address (DETACH, ATTACH).
+		if (it->catalog == &catalog && !it->entry.expired()) {
+			return it->context.lock();
+		}
+	}
+	return nullptr;
+}
+
 }  // namespace mssql
 }  // namespace duckdb

@@ -15,16 +15,10 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rcl_off (TYPE mssql, remote_pushdown false);
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rcl_off (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = true;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rcl_on (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS rcl_on (TYPE mssql, remote_pushdown true);
 
 statement ok
 SELECT mssql_exec('rcl_on', 'DROP TABLE IF EXISTS dbo.rcl_t;

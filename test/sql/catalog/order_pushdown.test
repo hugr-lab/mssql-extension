@@ -11,15 +11,13 @@ require-env MSSQL_TESTDB_DSN
 
 # The scan path's own behaviour: remote pushdown (on by default since spec
 # 079 PR E2) would take these statements whole.
-statement ok
-SET mssql_remote_pushdown = false;
 
 # =============================================================================
 # Setup: Create test table with various column types using DuckDB syntax
 # =============================================================================
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd_setup (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd_setup (TYPE mssql, remote_pushdown false);
 
 # Clean up any previous test table
 statement ok
@@ -61,7 +59,7 @@ DETACH opd_setup;
 
 # Default: pushdown disabled
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd1 (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd1 (TYPE mssql, remote_pushdown false);
 
 # Should work normally (ORDER BY done by DuckDB)
 query IT
@@ -87,7 +85,7 @@ statement ok
 SET mssql_order_pushdown = true;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd2 (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd2 (TYPE mssql, remote_pushdown false);
 
 # With pushdown enabled, ORDER BY should be pushed to SQL Server
 query IT
@@ -114,7 +112,7 @@ SET mssql_order_pushdown = false;
 
 # Global setting disabled, but ATTACH option enables it
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd3 (TYPE mssql, order_pushdown true);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd3 (TYPE mssql, order_pushdown true, remote_pushdown false);
 
 query IT
 SELECT id, name FROM opd3.dbo.order_pushdown_test ORDER BY id ASC;
@@ -136,7 +134,7 @@ statement ok
 SET mssql_order_pushdown = true;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd3b (TYPE mssql, order_pushdown false);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd3b (TYPE mssql, order_pushdown false, remote_pushdown false);
 
 query IT
 SELECT id, name FROM opd3b.dbo.order_pushdown_test ORDER BY id ASC;
@@ -168,7 +166,7 @@ SET mssql_order_pushdown = false;
 # =============================================================================
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd3y (TYPE mssql, order_pushdown 'yes');
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd3y (TYPE mssql, order_pushdown 'yes', remote_pushdown false);
 
 query II
 EXPLAIN SELECT id FROM opd3y.dbo.TestSimplePK ORDER BY id ASC;
@@ -179,7 +177,7 @@ statement ok
 DETACH opd3y;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd3n (TYPE mssql, order_pushdown 'no');
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd3n (TYPE mssql, order_pushdown 'no', remote_pushdown false);
 
 query II
 EXPLAIN SELECT id FROM opd3n.dbo.TestSimplePK ORDER BY id ASC;
@@ -194,7 +192,7 @@ DETACH opd3n;
 # =============================================================================
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd4 (TYPE mssql, order_pushdown true);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd4 (TYPE mssql, order_pushdown true, remote_pushdown false);
 
 # created_date is nullable: ASC NULLS FIRST is the server's own placement, so
 # this pushes with no emulation. (DuckDB's default NULLS LAST on a plain ORDER
@@ -490,7 +488,7 @@ DETACH opd4;
 
 # Create table with NOT NULL column
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd_nn (TYPE mssql, order_pushdown true);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd_nn (TYPE mssql, order_pushdown true, remote_pushdown false);
 
 statement ok
 DROP TABLE IF EXISTS opd_nn.dbo.order_pushdown_nn;
@@ -532,7 +530,7 @@ DETACH opd_nn;
 # =============================================================================
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd_prune (TYPE mssql, order_pushdown true);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd_prune (TYPE mssql, order_pushdown true, remote_pushdown false);
 
 # score is used only for ORDER BY, not in output — should be pruned after
 # pushdown. It is also the filtered column: the pruned scan must still apply
@@ -635,7 +633,7 @@ DETACH opd_prune;
 # =============================================================================
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd_join (TYPE mssql, order_pushdown true);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd_join (TYPE mssql, order_pushdown true, remote_pushdown false);
 
 # Create a local DuckDB table to join against
 statement ok
@@ -706,7 +704,7 @@ DETACH opd_join;
 
 # Final cleanup: drop test table
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS opd_cleanup (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS opd_cleanup (TYPE mssql, remote_pushdown false);
 
 statement ok
 DROP TABLE IF EXISTS opd_cleanup.dbo.order_pushdown_test;

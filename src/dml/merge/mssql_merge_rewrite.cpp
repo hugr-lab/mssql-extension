@@ -31,6 +31,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "pushdown/mssql_merge_shape.hpp"
 #include "query/mssql_identifier.hpp"
+#include "query/mssql_query_hints.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
 
@@ -848,8 +849,9 @@ unique_ptr<LogicalOperator> MergeRewriter::Rewrite() {
 	const auto from = " FROM (SELECT 1 AS d) AS d LEFT JOIN " + qualified_table + " AS t ON 1 = 0 WHERE 1 = 0";
 	target.create_sql = "SELECT " + select_list + " INTO " + QuoteIdentifier(target.src_name) + from +
 						" UNION ALL SELECT " + select_list + from;
-	target.merge_sql = "MERGE " + qualified_table + " AS [t] USING " + QuoteIdentifier(target.src_name) +
-					   " AS [s] ON " + on_sql + clauses + ";";
+	target.merge_sql = mssql::WithMaxdop("MERGE " + qualified_table + " AS [t] USING " +
+											 QuoteIdentifier(target.src_name) + " AS [s] ON " + on_sql + clauses + ";",
+										 catalog_.Maxdop(context_));
 	target.merge_request =
 		params_.params.empty() ? tds::Request(target.merge_sql) : params_.ExecuteSqlRequest(target.merge_sql);
 	target.runs_on_empty_source = kept.count(MergeActionCondition::WHEN_NOT_MATCHED_BY_SOURCE) > 0;

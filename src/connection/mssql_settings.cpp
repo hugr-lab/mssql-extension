@@ -9,6 +9,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
+#include "query/mssql_query_hints.hpp"
 
 namespace duckdb {
 
@@ -24,6 +25,18 @@ static void ValidatePositive(ClientContext &context, SetScope scope, Value &para
 	auto val = parameter.GetValue<int64_t>();
 	if (val < 1) {
 		throw InvalidInputException("Value must be >= 1, got: %lld", val);
+	}
+}
+
+// mssql_maxdop: 0 (no hint) to the server's highest MAXDOP.
+static void ValidateMaxdop(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto val = parameter.GetValue<int64_t>();
+	if (val < 0 || val > mssql::MAX_MAXDOP) {
+		throw InvalidInputException("mssql_maxdop must be 0 (no hint) to %lld, got: %lld", (long long)mssql::MAX_MAXDOP,
+									(long long)val);
 	}
 }
 
@@ -473,7 +486,7 @@ void RegisterMSSQLSettings(DBConfig &config) {
 
 	// Spec 080 D5: whether the remote-pushdown rewriter sends an UPDATE / DELETE
 	// it can render to the server as one statement (mssql_dml). Read per
-	// rewrite, unlike mssql_remote_pushdown (read at ATTACH): the switch for the
+	// rewrite, as mssql_remote_pushdown is: the switch for the
 	// DML half alone. Off, every UPDATE / DELETE takes the shipped path.
 	config.AddExtensionOption("mssql_dml_pushdown",
 							  "Send an UPDATE / DELETE the remote-pushdown rewriter can render to SQL Server as one "
@@ -655,15 +668,28 @@ void RegisterMSSQLSettings(DBConfig &config) {
 
 	// mssql_remote_pushdown - Spec 079: offer whole statements to DuckDB's
 	// remote-pushdown rewriter, which then runs what this catalog can render as
-	// one T-SQL statement on the server. Read once per catalog, at ATTACH: it
-	// fixes the catalog's answer to Supports(IS_REMOTE) and
-	// Supports(EXECUTE_QUERY_NODE) for its life -- DatabaseManager counts remote
-	// catalogs from IS_REMOTE at ATTACH and DETACH, so the answer must not change
-	// under it (spec 079 D6). On by default since PR E2.
+	// one T-SQL statement on the server. On by default since PR E2. Read per
+	// statement since D6's revision (owner, 2026-12-17): a SET in the session
+	// first, then the catalog's `remote_pushdown` ATTACH option, then SET GLOBAL
+	// (MSSQLCatalog::RemotePushdownOn) -- so every catalog answers
+	// Supports(IS_REMOTE / EXECUTE_QUERY_NODE), and the dry run declines. A plain
+	// SET is the session's (SetScope::SESSION).
 	config.AddExtensionOption("mssql_remote_pushdown",
-							  "Push whole SELECT statements to SQL Server through DuckDB's remote-pushdown rewriter; "
-							  "read at ATTACH (default: true)",
-							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+							  "Push whole statements to SQL Server through DuckDB's remote-pushdown rewriter; per "
+							  "statement: this session's SET, else the remote_pushdown ATTACH option, else SET GLOBAL "
+							  "(default: true)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::SESSION);
+
+	// mssql_maxdop (owner, 2026-12-17; spec 094 X7): `OPTION (MAXDOP n)` on the
+	// statements the extension writes -- a catalog scan, a statement pushed
+	// whole, a staged UPDATE / DELETE / MERGE; never a user's own SQL
+	// (mssql_scan, mssql_exec) or a metadata query. 0: no hint. Per statement:
+	// a SET in the session, then the catalog's `maxdop` ATTACH option, then SET
+	// GLOBAL (MSSQLCatalog::Maxdop).
+	config.AddExtensionOption("mssql_maxdop",
+							  "OPTION (MAXDOP n) on the statements the extension writes (0: no hint); per statement: "
+							  "this session's SET, else the maxdop ATTACH option, else SET GLOBAL (default: 0)",
+							  LogicalType::BIGINT, Value::BIGINT(0), ValidateMaxdop, SetScope::SESSION);
 
 	// mssql_backup_cache - Spec 085 D9 (task 22): a backup file function keeps what it opened -- the
 	// headers, the page index, the allocation map, the bootstrap tables -- in the DuckDB instance's
@@ -793,6 +819,23 @@ Value MSSQLSettingValue(ClientContext &context, const char *name) {
 
 bool MSSQLSettingBool(ClientContext &context, const char *name) {
 	return BooleanValue::Get(MSSQLSettingValue(context, name));
+}
+
+bool MSSQLSessionSetting(ClientContext &context, const char *name, Value &out) {
+	Value value;
+	auto lookup = context.TryGetCurrentSetting(name, value);
+	if (!lookup || lookup.GetScope() != SettingScope::LOCAL || value.IsNull()) {
+		return false;
+	}
+	out = SettingOrDefault(DBConfig::GetConfig(context), name, true, value);
+	return true;
+}
+
+Value MSSQLGlobalSetting(ClientContext &context, const char *name) {
+	auto &config = DBConfig::GetConfig(context);
+	Value value;
+	const bool found = static_cast<bool>(config.TryGetCurrentSetting(name, value));
+	return SettingOrDefault(config, name, found, value);
 }
 
 int64_t MSSQLSettingInt(ClientContext &context, const char *name) {

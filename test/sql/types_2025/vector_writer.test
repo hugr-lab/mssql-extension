@@ -19,7 +19,7 @@ require-env MSSQL_TEST_RUN
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS vw (TYPE mssql);
 
-# DuckDB's own answers: the same tables read by the scan path (remote_pushdown is fixed at ATTACH), every distance
+# DuckDB's own answers: the same tables read by the scan path (the remote_pushdown ATTACH option), every distance
 # computed here.
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS vw_off (TYPE mssql, remote_pushdown false);

@@ -15,17 +15,14 @@ require-env MSSQL_TESTDB_DSN
 # turns that off for the one catalog and leaves the user's catalogs as they are.
 
 statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS nto_on (TYPE mssql, remote_pushdown false);
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS nto_on (TYPE mssql);
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS nto_off (TYPE mssql, native_types false);
+ATTACH '{MSSQL_TESTDB_DSN}' AS nto_off (TYPE mssql, native_types false, remote_pushdown false);
 
 # A string, as METADATA_PARAMETERS (a MAP of VARCHAR) sends it.
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS nto_str (TYPE mssql, native_types 'no');
+ATTACH '{MSSQL_TESTDB_DSN}' AS nto_str (TYPE mssql, native_types 'no', remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('nto_on', $$
@@ -79,7 +76,7 @@ statement ok
 SET mssql_catalog_native_types = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS nto_forced (TYPE mssql, native_types 'true');
+ATTACH '{MSSQL_TESTDB_DSN}' AS nto_forced (TYPE mssql, native_types 'true', remote_pushdown false);
 
 query T
 SELECT data_type FROM duckdb_columns()
@@ -130,7 +127,7 @@ DETACH nto_push_on;
 
 # A string that is not a boolean is refused, naming the option.
 statement error
-ATTACH '{MSSQL_TESTDB_DSN}' AS nto_bad (TYPE mssql, native_types 'maybe');
+ATTACH '{MSSQL_TESTDB_DSN}' AS nto_bad (TYPE mssql, native_types 'maybe', remote_pushdown false);
 ----
 ATTACH option 'native_types' expects a boolean
 

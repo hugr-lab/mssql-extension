@@ -1,4 +1,5 @@
 #include "catalog/mssql_catalog.hpp"
+#include "query/mssql_query_hints.hpp"
 
 #include "catalog/mssql_catalog_debug.hpp"
 #include "catalog/mssql_table_entry.hpp"
@@ -105,7 +106,7 @@ MSSQLCatalog::PushdownTable MSSQLCatalog::ResolvePushdownTable(const BaseTableRe
 		}
 		auto entry = GetEntry(*context, CatalogType::TABLE_ENTRY, Identifier(schema), Identifier(name),
 							  OnEntryNotFound::RETURN_NULL);
-		if (!entry && startup_.remote_pushdown && schema == DEFAULT_SCHEMA) {
+		if (!entry && schema == DEFAULT_SCHEMA) {
 			entry = GetEntry(*context, CatalogType::TABLE_ENTRY, Identifier(default_schema_), Identifier(name),
 							 OnEntryNotFound::RETURN_NULL);
 		}
@@ -137,10 +138,37 @@ bool MSSQLCatalog::Supports(RemoteCapability capability) const {
 	switch (capability) {
 	case RemoteCapability::IS_REMOTE:
 	case RemoteCapability::EXECUTE_QUERY_NODE:
-		return startup_.remote_pushdown;
+		return true;
 	default:
 		return false;
 	}
+}
+
+bool MSSQLCatalog::RemotePushdownOn(ClientContext &context) const {
+	Value session;
+	if (MSSQLSessionSetting(context, "mssql_remote_pushdown", session)) {
+		return BooleanValue::Get(session);
+	}
+	if (startup_.remote_pushdown >= 0) {
+		return startup_.remote_pushdown == 1;
+	}
+	return BooleanValue::Get(MSSQLGlobalSetting(context, "mssql_remote_pushdown"));
+}
+
+int64_t MSSQLCatalog::Maxdop(ClientContext &context) const {
+	// Not measured on Fabric / Synapse, whose plans are their own: no hint there, whatever the session set -- a SET
+	// for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801).
+	if (GetDmlCapabilities().platform != mssql::DmlPlatform::SqlServer) {
+		return 0;
+	}
+	Value session;
+	if (MSSQLSessionSetting(context, "mssql_maxdop", session)) {
+		return BigIntValue::Get(session);
+	}
+	if (startup_.maxdop >= 0) {
+		return startup_.maxdop;
+	}
+	return BigIntValue::Get(MSSQLGlobalSetting(context, "mssql_maxdop"));
 }
 
 // Spec 079 D1: the expression overload is asked only about constructs that
@@ -251,6 +279,14 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 			types[i].push_back(column.Type());
 		}
 	}
+	// D6, revised 2026-12-17: whether this session's statements go at all -- its own SET, else the ATTACH option,
+	// else SET GLOBAL -- decided in the dry run only: the kept run cannot hand a DML back.
+	if (!context && !RemotePushdownOn(*resolved[0].context)) {
+		why =
+			"remote pushdown is off (this session's mssql_remote_pushdown, else the remote_pushdown ATTACH option, "
+			"else SET GLOBAL)";
+		return false;
+	}
 	// The session's settings are the context's: RemoteExecute's own, or, for
 	// the context-free hooks, the one that resolved the tables.
 	auto options = mssql::SQLWriterOptions::FromContext(*resolved[0].context);
@@ -310,10 +346,17 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		return false;
 	});
 	writer.SetWrittenUnqualified(WrittenUnqualified);
+	bool written;
 	if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
-		return writer.WriteInsert(node, insert_target, out, why);
+		written = writer.WriteInsert(node, insert_target, out, why);
+	} else {
+		written = dml ? writer.WriteDml(node, out, why) : writer.Write(node, out, why);
 	}
-	return dml ? writer.WriteDml(node, out, why) : writer.Write(node, out, why);
+	if (written && context) {
+		// mssql_maxdop on the statement as sent (the kept run), each pushed part its own statement.
+		out.statement = mssql::WithMaxdop(out.statement, Maxdop(*context));
+	}
+	return written;
 }
 
 // The dry run (D1): renderability only. Whether the node gains anything over
@@ -324,6 +367,14 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 bool MSSQLCatalog::SupportsPushdown(const QueryNode &node) {
 	mssql::WrittenQuery written;
 	string why;
+	// D6: off for this session -- before any branch below answers yes without resolving a table of its own (a node
+	// naming only a CTE of an enclosing scope, review of #801). The context is the one that resolved this catalog's
+	// tables for the statement; WriteResolved checks again with the tables' own.
+	auto resolving = mssql::LastResolvingContext(*this);
+	if (resolving && !RemotePushdownOn(*resolving)) {
+		MSSQL_CATALOG_DEBUG_LOG(1, "SupportsPushdown(node %s): no: remote pushdown is off", node.ToString().c_str());
+		return false;
+	}
 	if (node.type == QueryNodeType::UPDATE_QUERY_NODE || node.type == QueryNodeType::DELETE_QUERY_NODE ||
 		node.type == QueryNodeType::INSERT_QUERY_NODE || node.type == QueryNodeType::MERGE_QUERY_NODE) {
 		// Spec 080 D1: whole, or the shipped path -- never in parts (a refused
@@ -502,7 +553,10 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 		}
 		return DmlVehicleFor(written);
 	}
-	if (WritePushablePart(*node, written, context, {}, false)) {
+	// D6: off for this session -- the dry run should not have said yes, but nothing it left unchecked goes (review
+	// of #801): the node is handed back as itself, no part pushed. A DML cannot be (above: the dry run decided it).
+	const bool on = RemotePushdownOn(context);
+	if (on && WritePushablePart(*node, written, context, {}, false)) {
 		if (written.sorted_in_duckdb.empty()) {
 			return VehicleFor(written);
 		}
@@ -517,7 +571,9 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 	// path, which (unlike a pushed node) still takes the filters from ABOVE it
 	// (measured: an outer `id = 2` reaches the scan's WHERE through a UNION) --
 	// with every nested part that renders and gains pushed on its own.
-	PushNestedParts(context, *node, {});
+	if (on) {
+		PushNestedParts(context, *node, {});
+	}
 	RestoreTableNames(*node);
 	MSSQL_CATALOG_DEBUG_LOG(1, "RemoteExecute: handed back, parts pushed: %s", node->ToString().c_str());
 	auto statement = make_uniq<SelectStatement>();

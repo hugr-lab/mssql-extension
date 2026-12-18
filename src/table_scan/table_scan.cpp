@@ -36,6 +36,7 @@
 #include "mssql_functions.hpp"	// For backward compatibility with MSSQLCatalogScanBindData
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_query_executor.hpp"
+#include "query/mssql_query_hints.hpp"
 #include "query/mssql_result_stream.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
@@ -821,6 +822,9 @@ static unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &c
 	mssql::SqlParamSet params = bind_data.complex_filter_params;
 	const string where_clause = BuildWhereClause(context, input, bind_data, projection.column_ids, params, *result);
 	string query = BuildScanQuery(bind_data, projection.column_list, where_clause);
+	// mssql_maxdop: the session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL.
+	query = mssql::WithMaxdop(
+		query, Catalog::GetCatalog(context, Identifier(bind_data.context_name)).Cast<MSSQLCatalog>().Maxdop(context));
 
 	// Spec 083: with parameters, the statement goes as an RPC call of
 	// sp_executesql -- one fixed text per shape, the values bound as typed

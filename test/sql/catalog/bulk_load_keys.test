@@ -24,10 +24,7 @@ statement ok
 SET mssql_dml_pushdown = false;
 
 statement ok
-SET mssql_remote_pushdown = false;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS blk (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS blk (TYPE mssql, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('blk', $$

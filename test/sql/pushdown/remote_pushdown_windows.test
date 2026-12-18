@@ -15,20 +15,12 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 # The comparison catalog: pushdown off (on by default since PR E2).
-statement ok
-SET mssql_remote_pushdown = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rw_off (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS rw_off (TYPE mssql, remote_pushdown false);
 
 statement ok
-SET mssql_remote_pushdown = true;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rw_on (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rw_on (TYPE mssql, remote_pushdown true);
 
 # Ties in k (and a NULL k), NULL values, an int sum past int's range, a UTF-8
 # varchar (s) and a code-page varchar under a case-insensitive collation (c).
@@ -516,7 +508,7 @@ EXPLAIN SELECT id, lag(c) OVER (ORDER BY id) FROM rw_on.dbo.rw_t ORDER BY id LIM
 physical_plan	<REGEX>:.*LAG\(\[c\].*
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rw_cast (TYPE mssql, client_transcode false);
+ATTACH '{MSSQL_TESTDB_DSN}' AS rw_cast (TYPE mssql, client_transcode false, remote_pushdown true);
 
 query II
 EXPLAIN SELECT id, lag(c) OVER (ORDER BY id) FROM rw_cast.dbo.rw_t ORDER BY id LIMIT 100;

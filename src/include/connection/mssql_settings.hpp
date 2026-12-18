@@ -69,6 +69,11 @@ void RegisterMSSQLSettings(DBConfig &config);
 //! through these.
 Value MSSQLSettingValue(ClientContext &context, const char *name);
 bool MSSQLSettingBool(ClientContext &context, const char *name);
+//! The value this session SET itself (SET / SET SESSION in this connection), not NULL: the first rung of the
+//! session > ATTACH option > SET GLOBAL order (mssql_maxdop, mssql_remote_pushdown). False when it set none.
+bool MSSQLSessionSetting(ClientContext &context, const char *name, Value &out);
+//! The instance's value -- SET GLOBAL, else the registered default -- whatever the session set: that order's last rung.
+Value MSSQLGlobalSetting(ClientContext &context, const char *name);
 int64_t MSSQLSettingInt(ClientContext &context, const char *name);
 string MSSQLSettingString(ClientContext &context, const char *name);
 //! The same for the database's own (GLOBAL) value, where no ClientContext is at hand.

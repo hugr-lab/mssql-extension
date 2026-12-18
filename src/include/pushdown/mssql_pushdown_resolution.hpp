@@ -26,8 +26,8 @@ namespace mssql {
 //! the entries too, so a note can outlive the statement that wrote it. That is
 //! why a lookup always names the schema (the default one when the reference
 //! names none) and the kept run (RemoteExecute) looks the table up again with
-//! its own context. Written only for catalogs attached with
-//! mssql_remote_pushdown on.
+//! its own context. Written for every catalog: each is the rewriter's since
+//! spec 079 D6's revision (2026-12-17), which decides per statement.
 //!
 //! The context that resolved it is noted with it: the dry run has none of its
 //! own, and the statement's defaults (default_order, default_null_order) and
@@ -46,6 +46,11 @@ struct ResolvedTable {
 //! `catalog` (the exact spelling first, then any case), with the context that
 //! resolved it; empty when there is none or either is gone.
 ResolvedTable FindResolvedTable(const MSSQLCatalog &catalog, const std::string &schema, const std::string &table);
+
+//! The context that most recently resolved a table of `catalog` on this thread (the statement the rewriter is asking
+//! about: it asks a catalog only after resolving its tables), or null. For a node none of whose own tables is noted
+//! -- one naming only a CTE of an enclosing scope -- whose session settings still decide.
+shared_ptr<ClientContext> LastResolvingContext(const MSSQLCatalog &catalog);
 
 }  // namespace mssql
 }  // namespace duckdb

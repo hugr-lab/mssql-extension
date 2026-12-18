@@ -15,20 +15,12 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 # The comparison catalog: pushdown off (on by default since PR E2).
-statement ok
-SET mssql_remote_pushdown = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS ra_off (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS ra_off (TYPE mssql, remote_pushdown false);
 
 statement ok
-SET mssql_remote_pushdown = true;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS ra_on (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS ra_on (TYPE mssql, remote_pushdown true);
 
 # bigint values whose sum passes 2^63 (DuckDB sums into HUGEINT), a bit, a
 # float, a varchar under a case-insensitive code-page collation, an xml.

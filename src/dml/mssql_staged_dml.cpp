@@ -12,6 +12,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "mssql_counters.hpp"
 #include "query/mssql_identifier.hpp"
+#include "query/mssql_query_hints.hpp"
 #include "query/mssql_result_stream.hpp"
 #include "query/mssql_simple_query.hpp"
 
@@ -575,7 +576,9 @@ idx_t MSSQLStagedDml::Finalize(ClientContext &context) {
 												target_.schema_name, target_.table_name, created.error_message));
 			}
 		}
-		const auto sql = JoinStatementSql(target_, stage_name_, target_.returning ? out_name_ : string());
+		const auto sql = mssql::WithMaxdop(
+			JoinStatementSql(target_, stage_name_, target_.returning ? out_name_ : string()),
+			Catalog::GetCatalog(context, Identifier(target_.catalog_name)).Cast<MSSQLCatalog>().Maxdop(context));
 		auto result = MSSQLSimpleQuery::Execute(connection, sql, QueryTimeoutMs(target_));
 		if (!result.success) {
 			stage_.FailAndThrow(context, StringUtil::Format("MSSQL %s on '%s.%s' failed: %s", verb, target_.schema_name,
