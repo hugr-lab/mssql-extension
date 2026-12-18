@@ -16,9 +16,10 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS dzw (TYPE mssql, remote_pushdown true);
 
 # Instants about 1 January 2026 in UTC, Berlin (+01:00), New York (-05:00), Kolkata (+05:30); one stored at +05:00
 # (the server's YEAR() 2026, every zone here 2025); datetimeoffset's first and last instants (New York's 1 BC, year 1
-# to ICU; Tokyo's year 10000); 1500 in Berlin's local mean time (+00:53:28); NULL.
+# to ICU; Tokyo's year 10000); 1500 in Berlin's local mean time (+00:53:28); NULL; about the New Years Shanghai left
+# its local mean time (1901: +08:05:43 to +08:00, the clocks back) and Kathmandu moved to +05:45 (1986, a gap).
 statement ok
-SELECT mssql_exec('dz', 'DROP TABLE IF EXISTS dbo.dtoz; CREATE TABLE dbo.dtoz (id int NOT NULL PRIMARY KEY, dto datetimeoffset(3) NULL, dto0 datetimeoffset(0) NULL, dto7 datetimeoffset(7) NULL); CREATE INDEX dtoz_dto ON dbo.dtoz (dto); INSERT INTO dbo.dtoz (id, dto) VALUES (1, ''2025-12-31 22:59:59.999 +00:00''), (2, ''2025-12-31 23:00 +00:00''), (3, ''2025-12-31 23:30 +00:00''), (4, ''2026-01-01 00:30 +00:00''), (5, ''2026-01-01 04:30 +00:00''), (6, ''2026-01-01 05:30 +00:00''), (7, ''2025-12-31 18:00 +00:00''), (8, ''2025-12-31 18:45 +00:00''), (9, ''2026-01-01 00:30 +05:00''), (10, ''0001-01-01 00:00 +00:00''), (11, ''9999-12-31 23:59 +00:00''), (12, ''1499-12-31 23:30 +00:00''), (13, ''1500-01-01 00:00 +00:00''), (14, NULL), (15, ''2026-06-15 12:00 +02:00''); UPDATE dbo.dtoz SET dto0 = dto, dto7 = dto');
+SELECT mssql_exec('dz', 'DROP TABLE IF EXISTS dbo.dtoz; CREATE TABLE dbo.dtoz (id int NOT NULL PRIMARY KEY, dto datetimeoffset(3) NULL, dto0 datetimeoffset(0) NULL, dto7 datetimeoffset(7) NULL); CREATE INDEX dtoz_dto ON dbo.dtoz (dto); INSERT INTO dbo.dtoz (id, dto) VALUES (1, ''2025-12-31 22:59:59.999 +00:00''), (2, ''2025-12-31 23:00 +00:00''), (3, ''2025-12-31 23:30 +00:00''), (4, ''2026-01-01 00:30 +00:00''), (5, ''2026-01-01 04:30 +00:00''), (6, ''2026-01-01 05:30 +00:00''), (7, ''2025-12-31 18:00 +00:00''), (8, ''2025-12-31 18:45 +00:00''), (9, ''2026-01-01 00:30 +05:00''), (10, ''0001-01-01 00:00 +00:00''), (11, ''9999-12-31 23:59 +00:00''), (12, ''1499-12-31 23:30 +00:00''), (13, ''1500-01-01 00:00 +00:00''), (14, NULL), (15, ''2026-06-15 12:00 +02:00''), (16, ''1900-12-31 15:50 +00:00''), (17, ''1900-12-31 15:57 +00:00''), (18, ''1900-12-31 16:03 +00:00''), (19, ''1985-12-31 18:20 +00:00''), (20, ''1985-12-31 18:30 +00:00''), (21, ''1985-12-31 18:40 +00:00''); UPDATE dbo.dtoz SET dto0 = dto, dto7 = dto');
 
 statement ok
 SELECT mssql_invalidate_cache('dz');
@@ -46,7 +47,7 @@ false
 query II
 SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) BETWEEN 1600 AND 9000;
 ----
-10	60
+16	171
 
 query I
 SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'icu';
@@ -325,6 +326,51 @@ SELECT dtoz_sent('%[dto] >= @p_%') + dtoz_sent('%[dto] < @p_%');
 statement ok
 RESET disable_timestamptz_casts;
 
+# --- New Years with an offset change (review of #812). Asia/Shanghai went back from +08:05:43 to +08:00 a few
+# minutes before its 1901: the offset falls across the start, which is refused -- nothing sent, DuckDB's answer.
+statement ok
+SET TimeZone = 'Asia/Shanghai';
+
+statement ok
+SELECT dtoz_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) IN (1900, 1901)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) IN (1900, 1901));
+----
+true
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) IN (1900, 1901);
+----
+[16, 17, 18]
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_%') + dtoz_sent('%[dto] < @p_%');
+----
+0
+
+# Asia/Kathmandu moved from +05:30 to +05:45 at its midnight of 1986: a gap, the year starts at one instant -- sent.
+statement ok
+SET TimeZone = 'Asia/Kathmandu';
+
+statement ok
+SELECT dtoz_free();
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 1986;
+----
+[20, 21]
+
+query I
+SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) = 1986;
+----
+[20, 21]
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
 # --- The writer: each standalone, a statement pushed whole carrying the range; the answers are the scan's above.
 statement ok
 SELECT dtoz_free();
@@ -408,6 +454,39 @@ SELECT dtoz_sent('%[dto] >= @p_%') + dtoz_sent('%[dto] < @p_%');
 
 statement ok
 SET Calendar = 'gregorian';
+
+# --- A DML is not sent whole with a datetimeoffset's year: its kept run would read the session's zone again and
+# could not hand the statement back (review of #812). The shipped path's scan sends the range; the rows DuckDB's.
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+statement ok
+SELECT dtoz_free();
+
+query I
+UPDATE dzw.dbo.dtoz SET dto0 = dto0 WHERE year(dto) = 2026;
+----
+6
+
+query II
+SELECT dtoz_sent('%UPDATE%[dto] >= @p_%'), dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+0	true
+
+# A MERGE so turned away goes the staged way, which writes the condition once, at planning: the range, in its
+# MERGE (review of #812: it refused it as unwritable).
+statement ok
+SELECT dtoz_free();
+
+query I
+MERGE INTO dzw.dbo.dtoz t USING dzw.dbo.dtoz s ON t.id = s.id WHEN MATCHED AND year(t.dto) = 2026 THEN UPDATE SET dto0 = t.dto0;
+----
+6
+
+query I
+SELECT dtoz_sent('%MERGE%[t].[dto] >= @p_ AND [t].[dto] < @p_%') > 0;
+----
+true
 
 statement ok
 SELECT mssql_exec('dz', 'DROP TABLE IF EXISTS dbo.dtoz');

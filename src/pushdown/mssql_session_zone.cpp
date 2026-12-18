@@ -63,11 +63,15 @@ bool ZoneYearStart(ClientContext &context, int64_t year, Value &start) {
 	timestamp_t at;
 	timestamp_t before;
 	int64_t offset_before;
+	int64_t offset_at;
 	int64_t offset_after;
+	// The offset never going back across the start: a day before, at it, a day after (a +1 h and a -1 h within the
+	// day would cancel out over the day alone; review of #812).
 	if (!InstantOf(context, midnight, instant) || !LocalOf(context, instant, at) ||
 		!LocalOf(context, instant - 1, before) || at < midnight || before >= midnight ||
-		!OffsetAt(context, instant - AROUND_MICROS, offset_before) ||
-		!OffsetAt(context, instant + AROUND_MICROS, offset_after) || offset_after < offset_before) {
+		!OffsetAt(context, instant - AROUND_MICROS, offset_before) || !OffsetAt(context, instant, offset_at) ||
+		!OffsetAt(context, instant + AROUND_MICROS, offset_after) || offset_at < offset_before ||
+		offset_after < offset_at) {
 		return false;
 	}
 	start = Value::TIMESTAMPTZ(timestamp_tz_t(instant));

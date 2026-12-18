@@ -98,6 +98,10 @@ Supported filter operations for pushdown:
     computed by DuckDB's ICU extension as DuckDB's own `year()` is:
     `year(dto) = 2026` under `Europe/Berlin` is
     `dto >= '2025-12-31 23:00 +00:00' AND dto < '2026-12-31 23:00 +00:00'`.
+    An `UPDATE`, `DELETE`, `MERGE` or `INSERT … SELECT` with such a condition
+    is not sent to the server whole; the range still goes: in the `UPDATE` /
+    `DELETE`'s table scan, in the `MERGE`'s own statement, in the `INSERT`'s
+    `SELECT` sent alone.
     DuckDB evaluates it instead under a `Calendar` other than `gregorian`,
     under `disable_timestamptz_casts`, and for a year whose start is not one
     instant: where the zone's offset goes back within a day of it. Querying a

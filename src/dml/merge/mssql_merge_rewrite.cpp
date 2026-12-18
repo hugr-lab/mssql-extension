@@ -775,6 +775,9 @@ unique_ptr<LogicalOperator> MergeRewriter::Rewrite() {
 	ctx_.resolver = resolver_.get();
 	ctx_.params = &params_;
 	ctx_.division_by_zero_errors = LoadErrorOnDivisionByZero(context_);
+	// A datetimeoffset's year on the target: bounds ICU computes in the session TimeZone (#515). The staged rewrite
+	// runs once, at planning: no second run to disagree with (a MERGE sent whole leaves them out, review of #812).
+	ctx_.client_context = &context_;
 	ctx_.widening_casts = true;
 
 	// The clauses T-SQL has a form for, in its order.

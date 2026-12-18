@@ -177,8 +177,10 @@ bool NodeWriter::WriteYearSpans(const ParsedExpression &arg, const std::vector<Y
 	written = false;
 	Operand column;
 	YearColumn years;
-	// A datetimeoffset's year: bounds ICU computes in the session TimeZone, through the rewrite's context.
-	if (!DatePartColumn(arg, DatePartSpecifier::YEAR, column, years, options_.context)) {
+	// A datetimeoffset's year: bounds ICU computes in the session TimeZone, through the rewrite's context -- not in a
+	// DML sent whole (SQLWriterOptions::session_zone_dates).
+	if (!DatePartColumn(arg, DatePartSpecifier::YEAR, column, years,
+						options_.session_zone_dates ? options_.context : nullptr)) {
 		return false;
 	}
 	const auto bound = [&](const Value &value) { return TypedParameter(years.declaration, value); };
