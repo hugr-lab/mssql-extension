@@ -315,7 +315,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			// No start: the end state's full alone (DQ-47), version `end` itself when it is a full.
 			const auto &e = history->versions[end - 1];
 			for (const auto &v : history->versions) {
-				if (v.full == e.full && !v.IsDifferential()) {
+				if (v.full == e.full && !v.IsDifferential() && !v.IsLog()) {
 					start = v.number;
 				}
 			}

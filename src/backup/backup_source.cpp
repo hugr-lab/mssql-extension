@@ -1,5 +1,6 @@
 #include "backup/backup_source.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/open_file_info.hpp"
@@ -108,7 +109,9 @@ vector<std::string> ByteSource::Expand(ClientContext &context, const vector<std:
 	return expanded;
 }
 
-unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths) {
+unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vector<std::string> &paths,
+											 const std::function<bool(const std::string &path)> *removed,
+											 vector<std::string> *gone) {
 	const auto expanded = Expand(context, paths);
 	auto source = make_uniq<ByteSource>();
 	source->cache_ = &ExternalFileCache::Get(context);
@@ -117,12 +120,31 @@ unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std
 	for (const auto &path : expanded) {
 		File file;
 		file.path = path;
-		file.handle = shared_ptr<CachingFileHandle>(
-			caching.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ).release());
+		try {
+			file.handle = shared_ptr<CachingFileHandle>(
+				caching.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ).release());
+		} catch (std::exception &e) {
+			// Asked only when the open failed, and never of an interrupt: a file still there fails as it failed.
+			if (!removed || ErrorData(e).Type() == ExceptionType::INTERRUPT || !(*removed)(path)) {
+				throw;
+			}
+			gone->push_back(path);
+			continue;
+		}
 		file.size = file.handle->GetFileSize();
 		source->files_.push_back(std::move(file));
 	}
 	return source;
+}
+
+unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths) {
+	return OpenFiles(context, paths, nullptr, nullptr);
+}
+
+unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths,
+										const std::function<bool(const std::string &path)> &removed,
+										vector<std::string> &gone) {
+	return OpenFiles(context, paths, &removed, &gone);
 }
 
 const std::string &ByteSource::Path(size_t file) const {

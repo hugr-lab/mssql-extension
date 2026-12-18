@@ -5,6 +5,7 @@
 //
 // Spec 085 task 24b (PR 4c-2, DQ-48): mssql_backup_snapshots -- one row per version of a backup history:
 // an attached backup's (its catalog's history), or the files' (each one's header read, nothing else).
+// Spec 090 C1: a log version's row too, its base's files and its path's (log_files).
 //===----------------------------------------------------------------------===//
 
 #include "backup/backup_snapshots_function.hpp"
@@ -48,7 +49,8 @@ std::vector<Column> Columns() {
 			{"is_default", LogicalType::BOOLEAN},
 			{"database_name", LogicalType::VARCHAR},
 			{"full_files", LogicalType::LIST(LogicalType::VARCHAR)},
-			{"diff_files", LogicalType::LIST(LogicalType::VARCHAR)}};
+			{"diff_files", LogicalType::LIST(LogicalType::VARCHAR)},
+			{"log_files", LogicalType::LIST(LogicalType::VARCHAR)}};
 }
 
 Value Timestamp(const MtfDate &d) {
@@ -114,13 +116,13 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		vector<Value> row;
 		row.push_back(Value::BIGINT(static_cast<int64_t>(v.number)));
 		row.push_back(Timestamp(last.backup_finish_date));
-		row.push_back(Value(v.IsDifferential() ? "differential" : "full"));
+		row.push_back(Value(v.IsLog() ? "log" : v.IsDifferential() ? "differential" : "full"));
 		row.push_back(Value::BOOLEAN(last.is_copy_only));
 		row.push_back(Timestamp(last.backup_start_date));
 		row.push_back(last.checkpoint_lsn.IsZero() ? Value(LogicalType::DECIMAL(25, 0))
 												   : LsnValue(last.checkpoint_lsn));
 		row.push_back(Uuid(last.backup_set_guid));
-		row.push_back(v.IsDifferential() ? Uuid(last.differential_base_guid) : Value(LogicalType::UUID));
+		row.push_back(v.IsDifferential() && !v.IsLog() ? Uuid(last.differential_base_guid) : Value(LogicalType::UUID));
 		row.push_back(Uuid(last.recovery_fork_id));
 		row.push_back(Value::BOOLEAN(v.history_break));
 		row.push_back(Value::BOOLEAN(v.number == default_version));
@@ -128,6 +130,17 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		row.push_back(Files(full.paths));
 		row.push_back(v.IsDifferential() ? Files(history->backups[v.diff].paths)
 										 : Value(LogicalType::LIST(LogicalType::VARCHAR)));
+		if (v.IsLog()) {
+			// Its path's files in LSN order, a striped log backup's families side by side; its own last.
+			std::vector<std::string> paths;
+			for (const auto log : v.logs) {
+				const auto &files = history->backups[log].paths;
+				paths.insert(paths.end(), files.begin(), files.end());
+			}
+			row.push_back(Files(paths));
+		} else {
+			row.push_back(Value(LogicalType::LIST(LogicalType::VARCHAR)));
+		}
 		data->rows.push_back(std::move(row));
 	}
 	return std::move(data);
@@ -218,7 +231,7 @@ std::shared_ptr<const BackupHistory> HistoryOf(ClientContext &context, const std
 	}
 	auto read = std::make_shared<BackupHistory>(ReadBackupHistory(context, paths));
 	LogHistorySkipped(context, "the backups \"" + paths.front() + "\"", *read);
-	default_version = read->versions.back().number;
+	default_version = read->Latest().number;
 	return read;
 }
 
@@ -247,9 +260,12 @@ void RegisterBackupSnapshotsFunction(ExtensionLoader &loader) {
 		{{},
 		 "Lists the versions of a history of SQL Server backups, as ducklake_snapshots lists a lake's: each full "
 		 "backup, and each differential over a full among the files, a state of the database at its finish, "
-		 "numbered in that order. Takes the name of a backup attached with ATTACH … (TYPE mssql_backup) -- whose "
-		 "AT (VERSION => n) / AT (TIMESTAMP => t) read these versions -- or the files (a glob or a list), each "
-		 "read for its header only. Log backups are left out.",
+		 "numbered in that order. Each log backup a base reaches is a version too (backup_type 'log'): its base "
+		 "the nearest full or differential at or before its end (full_files, diff_files), then the log backups "
+		 "from there to it (log_files), continuous by LSN; such a version is listed, not yet read. Takes the "
+		 "name of a backup attached with ATTACH … (TYPE mssql_backup) -- whose AT (VERSION => n) / AT "
+		 "(TIMESTAMP => t) read these versions -- or the files (a glob or a list), each read for its header "
+		 "only.",
 		 {"SELECT snapshot_id, snapshot_time, backup_type FROM mssql_backup_snapshots('bk')",
 		  "SELECT * FROM mssql_backup_snapshots('s3://backups/sales/*.bak')"},
 		 {"backup"}});

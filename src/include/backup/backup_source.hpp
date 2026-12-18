@@ -13,6 +13,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_ranges.hpp"
 
@@ -115,6 +117,12 @@ public:
 	//! nothing is an error naming it), opened read-only. Duplicates are refused. The order is the
 	//! caller's; which file is which family is the MTF header's to say.
 	static unique_ptr<ByteSource> Open(ClientContext &context, const vector<std::string> &paths);
+	//! As Open, but a file whose open fails and that `removed` says is no longer there -- asked only then, never
+	//! of an interrupt -- is left out and named in `gone` (a history's folder: a file removed between the listing
+	//! and its open, spec 090 C1).
+	static unique_ptr<ByteSource> Open(ClientContext &context, const vector<std::string> &paths,
+									   const std::function<bool(const std::string &path)> &removed,
+									   vector<std::string> &gone);
 	//! `paths` expanded as Open expands them, opening nothing.
 	static vector<std::string> Expand(ClientContext &context, const vector<std::string> &paths);
 
@@ -156,6 +164,11 @@ private:
 		shared_ptr<CachingFileHandle> handle;
 		uint64_t size = 0;
 	};
+
+	//! The two Opens: `removed` null fails on any file that cannot be opened.
+	static unique_ptr<ByteSource> OpenFiles(ClientContext &context, const vector<std::string> &paths,
+											const std::function<bool(const std::string &path)> *removed,
+											vector<std::string> *gone);
 
 	//! `range` of `path` through `handle`, in requests of at most `piece` bytes one after another where `piece` is not
 	//! 0 (SerialPiece): at `piece`'s multiples where `aligned` (DuckDB's cache blocks), else from the range's start.

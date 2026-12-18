@@ -724,17 +724,19 @@ std::unique_ptr<OpenedHeaders> ReadBackupHeaders(const StatementFiles &files);
 FileBinding BindingFor(const OpenedHeaders &headers, const StatementFiles &files);
 
 //! The history of the backups on `paths` (task 24b, DQ-48): each file's header read, and nothing else --
-//! no page, no index -- ordered into versions (BuildHistory). FormatError naming the file that is not a
-//! backup this reader takes (encrypted, appended sets, …), or files of two databases.
+//! no page, no index -- ordered into versions (BuildHistory).
 //! `previous` (a refresh): a file it read, at the same path, size and version tag, is taken from it
-//! unread.
-//! Every file of `paths` an encrypted backup no mssql_backup_key secret holds the key of is left out (in
-//! `skipped`), unless no full is left: then a MissingBackupKey naming the first such file.
+//! unread, and its database stays the history's.
+//! Left out, in `skipped` (spec 090 C1: a folder backups come into and leave): a file that is no backup this
+//! reader takes (one still being written, encrypted, appended sets, …), and every encrypted backup no
+//! mssql_backup_key secret holds the key of -- unless no full is left: then a MissingBackupKey naming the first
+//! such encrypted file, else a FormatError naming the first other. A file removed since the listing is not
+//! among the files.
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
 								const BackupHistory *previous = nullptr);
-//! One WARNING per file `history` left out (`skipped`: a log, an orphan differential, a copy, an encrypted
-//! file with no key), as `reader` names the history: every reader of one logs them (review of #670), each
-//! message once in a query.
+//! One WARNING per file `history` left out (`skipped`: a log backup no base reaches, an orphan differential, a
+//! copy, a backup of another database, a file not read as a backup, an encrypted file with no key), as `reader`
+//! names the history: every reader of one logs them (review of #670), each message once in a query.
 void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history);
 
 //! A backup opened for one call (the tests, and nothing cached): ReadBackupHeaders over files opened
