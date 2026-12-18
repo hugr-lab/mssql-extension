@@ -1255,9 +1255,9 @@ void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, con
 	WarmUnits(store, units);
 }
 
-std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
+AuPages ReadUnitChain(const PageStore &store, const SysAllocUnit &unit) {
 	const RecoveredPages *recovered = store.Recovered();
-	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
+	AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
 	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
 	// carries (review of #549), and the list is built once at its size. Over recovered pages, its bits redone, a unit
 	// lists the extents the tail took too, each holding a page the tail laid out (the oracle lane's 2017 load_full:
@@ -1270,8 +1270,24 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 			std::to_string(store.PageCapacity()) +
 			(recovered ? " and the tail's " + std::to_string(8 * recovered->Meta().owner.size()) : std::string()));
 	}
-	std::vector<PagePointer> out(pages.single_pages.begin(), pages.single_pages.end());
-	out.reserve(static_cast<size_t>(pages.PageCount()));
+	return pages;
+}
+
+uint64_t UnitPagesBound(const PageStore &store, const SysAllocUnit &unit, const AuPages &chain) {
+	const RecoveredPages *recovered = store.Recovered();
+	const std::vector<PagePointer> *formatted = recovered ? recovered->Formatted(unit.auid) : nullptr;
+	return chain.PageCount() + (formatted ? formatted->size() : 0);
+}
+
+std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
+	return UnitPages(store, unit, ReadUnitChain(store, unit));
+}
+
+std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit, const AuPages &pages) {
+	const RecoveredPages *recovered = store.Recovered();
+	std::vector<PagePointer> out;
+	out.reserve(static_cast<size_t>(UnitPagesBound(store, unit, pages)));
+	out.insert(out.end(), pages.single_pages.begin(), pages.single_pages.end());
 	for (const auto &run : pages.extents) {
 		for (uint64_t e = run.first; e < static_cast<uint64_t>(run.first) + run.count; e++) {
 			for (uint32_t k = 0; k < 8; k++) {

@@ -507,7 +507,8 @@ What a function that reads a table's rows does with one that is not consistent i
 parameter, else the `fuzzy` option of `ATTACH … (TYPE mssql_backup)`, else the `mssql_backup_fuzzy`
 setting. `mssql_backup_scan` and an attached backup's tables take it; so do
 `mssql_backup_table_changes` / `_insertions` / `_deletions` (each of the two states' tables is checked
-against its own backup's tail) and `mssql_backup_catalog` (the base table it reads):
+against its own backup's tail; under `recovery` there is nothing to check: both states are what RESTORE gives)
+and `mssql_backup_catalog` (the base table it reads):
 
 | `fuzzy` | |
 |---|---|
@@ -623,8 +624,9 @@ records, when a statement first binds it -- a table nobody reads is never recove
 recovers at once only the tables whose schema the tail changed (to describe them as they are read); a listing under
 `recovery` (`mssql_backup_tables`, `bk.tables()`) recovers every table it lists, to say each one's status. What recovery holds
 counts against `memory_limit`.
-Under an `ATTACH … (recovery true)` the scans, the listings (`bk.tables()` and its `fuzzy_status`) and `bk.schema_changes()`
-read the recovered catalog and pages; the row change listing and the log listing read the backup's copies.
+Under an `ATTACH … (recovery true)` the scans, the listings (`bk.tables()` and its `fuzzy_status`), `bk.schema_changes()`
+and the row change listing (`bk.table_changes()`, [below](#row-changes)) read the recovered catalog
+and pages; the log listing reads the backup's copies.
 
 ### The log a backup carries
 
@@ -744,7 +746,7 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `diff` | A differential backup to read over the attached full ([above](#a-differential-over-its-full)) |
 | `history`, `snapshot_version`, `snapshot_time` | A history of backups ([below](#a-history-of-backups)) |
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
-| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them, in the schema it gives them ([above](#reading-a-table-as-restore-gives-it)); every function over its name too (`mssql_backup_scan`, the listings, `schema_changes`), unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
+| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them, in the schema it gives them ([above](#reading-a-table-as-restore-gives-it)); every function over its name too (`mssql_backup_scan`, the listings, `schema_changes`, `table_changes`), unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
 | `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
 | `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |
@@ -824,8 +826,10 @@ each taking `version :=` or `as_of :=` (`FROM b.tables(version := 3)`). They are
 with no rows.
 
 `mssql_backup_snapshots('b')` -- or `b.snapshots()` -- lists the versions: `snapshot_id`,
-`snapshot_time` (the finish), `backup_type` (`full`, `differential`, `log`), `is_copy_only`, `backup_start_date`, `checkpoint_lsn`, the
-backup set GUIDs, `recovery_fork_id`, `history_break` (another lineage than the version before -- another
+`snapshot_time` (the finish), `backup_type` (`full`, `differential`, `log`), `is_copy_only`, `backup_start_date`, the
+LSNs `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` and `differential_base_lsn` (of the version's last
+backup: a differential's own, a log version's log backup), the backup set GUIDs, `recovery_fork_id`, `family_guid`,
+`history_break` (another lineage than the version before -- another
 recovery fork or another family GUID: the database restored or recreated between them), `is_default`, `database_name` and the files (`full_files`,
 `diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it). It takes
 files too, with no `ATTACH`, reading each one's header only.
@@ -924,6 +928,29 @@ Partitions are matched by their data (rowset), not their number, which a `MERGE`
 columns to know whether the lake's table still fits. Not events: a column's collation, identity,
 computed definition or sparseness alone.
 
+### Which tables changed
+
+`mssql_backup_changed_tables` lists the tables that may have changed between the same two states, one row each, so an
+importer reads the row changes of those alone rather than of every table of a database:
+
+```sql
+FROM b.changed_tables(start_version := 41, end_version := 42, recovery := true) WHERE NOT is_ms_shipped;
+```
+
+Each row is the table (`object_id`, `schema_name`, `name`, `type`, `is_ms_shipped`), `row_changes` (some page of it
+was written between the two states, or allocated or freed), `schema_events` (its `schema_changes` events),
+`est_pages` (about how many pages it differs by: a reload's both states'; NULL, with why in `reason`, when its pages
+could not be listed) and, under `recovery := true`, `status` and
+`reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
+`not_recovered`), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
+both states list are read for their headers only -- a differential's own when it lies over the older state's full --
+and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
+log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy
+keeps otherwise (a transaction open at its end, or a differential over its full). `est_pages` counts those pages
+too. Under `recovery := true` the list is a superset of the tables whose rows differ between the two states as
+`RESTORE ... WITH RECOVERY` gives them. A page written with no row changed (one a shrink
+moved, one an open transaction changed) lists its table; `table_changes` then finds nothing in it.
+
 ### Row changes
 
 `mssql_backup_table_changes` gives a table's rows that changed between the same two states, as
@@ -942,10 +969,23 @@ A heap row forwarded to another page keeps its `_mssql_rid` (its place before it
 shrink or a rebuild moved has a new place, so it reads as a delete and an insert, as does a row deleted
 and inserted again. A clustered table's rows keep theirs wherever they move.
 
-Only what may have changed is read: the newer state's pages written since the older state's checkpoint
--- a differential's own pages, when it lies over the older state's full; every page's header otherwise
-(two fulls, or a full after a differential) -- each with its older version; and the older state's pages
-the table no longer has. On a page the two versions share, a record whose bytes lie unchanged at the
+Under `recovery := true` (else an attached backup's `recovery` option) both states are read as
+`RESTORE … WITH RECOVERY` leaves them ([above](#reading-a-table-as-restore-gives-it)): a transaction open at
+either backup's end is undone there, so neither its uncommitted rows nor the rows a backup copied before a
+change are listed, only what changed between the two restored databases. A transaction open at the older
+state and committed by the newer one is listed: the pages compared are those written since the older state's
+**watermark**, the lower of its LastLSN and the start of the oldest transaction its recovery undid, not since
+its checkpoint. A table that recovery cannot make exact in a state it is read in is refused by name, with the
+reason; `recovery := false` compares its copies as they are.
+
+```sql
+FROM mssql_backup_table_changes('b', 'dbo', 'orders', start_version := 41, end_version := 42, recovery := true);
+```
+
+Only what may have changed is read: the newer state's pages written since the older state's backup
+began (their LSN not below its FirstLSN or CheckpointLSN, whichever is lower) -- a differential's own pages,
+when it lies over the older state's full; every page's header otherwise (two fulls, or a full after a
+differential) -- each with its older version; and the older state's pages the table no longer has. On a page the two versions share, a record whose bytes lie unchanged at the
 same place is the same row, unchanged, and is passed over; the others are paired by `_mssql_rid` and
 compared as stored. A value stored off row changed in place rewrites only its LOB pages, not its row's
 page (measured on SQL Server 2022): when a table's LOB pages changed, its rows' value trees are walked

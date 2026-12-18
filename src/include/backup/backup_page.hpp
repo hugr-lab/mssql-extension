@@ -163,6 +163,8 @@ public:
 	virtual ~PageSource() {}
 	//! Page `key`'s bytes (PAGE_SIZE) into `out`; false, `out` untouched, when the source has no such page.
 	virtual bool PageBytes(uint64_t key, std::vector<uint8_t> &out) const = 0;
+	//! Whether the source has page `key`, nothing read.
+	virtual bool HoldsPage(uint64_t key) const = 0;
 };
 
 //! Spec 090 restore mode: the pages recovery rebuilt (8 KB each) and the allocation its PFS bytes changed, by page
@@ -215,6 +217,11 @@ struct RecoveredPages {
 			return true;
 		}
 		return base && base->PageBytes(key, out);
+	}
+	//! Whether page `key` is recovered here (kept, or in the source) or in the base: PageBytes with no copy made
+	//! (review of #811: a page compared by membership alone).
+	bool Holds(uint64_t key) const {
+		return pages.count(key) || (source && source->HoldsPage(key)) || (base && base->Holds(key));
 	}
 	//! The pages the tail laid out for unit `unit`, here or in the base; null when none.
 	const std::vector<PagePointer> *Formatted(uint64_t unit) const {

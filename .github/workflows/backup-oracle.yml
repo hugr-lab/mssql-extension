@@ -417,6 +417,13 @@ jobs:
           # families and the log backups included), so a list of its own here falls behind it.
           aws s3 cp --recursive --only-show-errors "${prefix}/${run}/" "${dir}/"
           VERSION=${{ matrix.version }} DUCKDB=cli/duckdb test/backup/compare_rows.sh "${dir}"
+      # Spec 089 PR 1a: the change feed over the chain fixture, DuckDB only, on the files the step above downloaded --
+      # for every pair of its data versions the older recovered state with the row changes applied equals the newer,
+      # and mssql_backup_changed_tables lists every table that changed; compare_rows.sh's RECOVERY / RECOVERY_OVERLAYS
+      # compare each recovered state with RESTORE.
+      - name: The change feed over the chain fixture (compare_feed.py)
+        if: ${{ !cancelled() }}
+        run: python3 -I test/backup/compare_feed.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"
 
   # Spec 085 task 25: the committed samples read through s3:// and https:// (an S3 server of the job's
   # own, RustFS on TLS, test/backup/compare_remote.sh) answer as the local files do. No R2, no secret.

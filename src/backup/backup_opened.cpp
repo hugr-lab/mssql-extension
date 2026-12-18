@@ -1591,8 +1591,18 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			}
 			out->redone = catalog.redone;
 			out->undone = catalog.undone;
+			// Spec 089 D2: W, below every transaction recovery undid -- and, for one open with no BEGIN in the tail,
+			// below the tail's start.
+			out->watermark = set.last_lsn;
 			for (const auto &t : map.transactions) {
-				out->open_transactions += !t.second.begin.IsZero() && t.second.Open();
+				if (!t.second.Open()) {
+					continue;
+				}
+				out->open_transactions += !t.second.begin.IsZero();
+				const Lsn &first = t.second.begin.IsZero() ? set.TailStart() : t.second.begin;
+				if (first <= out->watermark) {
+					out->watermark = first;
+				}
 			}
 			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
 		} catch (FileChangedError &e) {

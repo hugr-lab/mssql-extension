@@ -116,6 +116,7 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x17, "LCX_BOOT_PAGE_CKPT"},
 	{0x18, "LCX_DIFF_MAP"},
 	{0x19, "LCX_ML_MAP"},				// met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
+	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	// met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
 	{0x1d, "LCX_BULK_OPERATION_PAGE"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
 };
 

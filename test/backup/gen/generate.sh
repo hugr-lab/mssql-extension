@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -96,6 +96,12 @@
 # Copy_CompressionInfo, Compress_Page and Reset_PageModCnt in the tail, inside the open transaction too, a heap's rows
 # grown on pages with a CI and with none --; page_window_full compared in restore mode, page_window_after the RESTORE's
 # rows; every version; committed under test/data/backup/page_window;
+# chain.sql, spec 089 PR 1a's chain fixture: one database under FULL recovery changed point by point (chain_c00 ...
+# chain_c10), a BACKUP LOG at every point and a differential over c00's full at c03, c06, c09 and c10 -- transactions
+# open across points (T0's TABLOCK load at the full, T1 committed after c03, T2 rolled back after c09), a heap rebuilt
+# three times, a shrink, a heap's freed slots filled, a clustered columnstore's tuple mover -- so the change feed's
+# check compares every pair of its data versions and spec 090's chain mode reads its log backups; every version;
+# committed under test/data/backup/chain;
 # encrypted.sql, spec 087's matrix -- backup encryption of every algorithm, compression and CHECKSUM, striped, a
 # second certificate, a differential; TDE under AES_256 / AES_128, uncompressed and compressed (E4c), an encrypted
 # backup of a TDE database, the DEK rotated; a tiny TDE database three ways -- with the certificates exported
@@ -127,7 +133,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -450,6 +456,46 @@ for fixture in ${FIXTURES}; do
 		[ "${left}" = 0 ] || open_tail_failed "transaction did not end 60 s after it was asked to"
 		sets+=("open_tail_base|open_tail_base.bak" "open_tail_full|open_tail_full.bak" "open_tail_diff|open_tail_diff.bak")
 		overlays+=("open_tail_over|open_tail_base|open_tail_diff")
+		;;
+	chain)
+		# Spec 089 PR 1a (task 1): one database under FULL recovery changed point by point, a BACKUP LOG at every point and
+		# a differential at the points the change feed's check compares (chain.sql; committed under test/data/backup/chain
+		# by its generate.sh; run by default). T0, T1 and T2 run in the background, each holding a transaction open
+		# across points; the point scripts wait for them and signal them (THROW past 60 s). Their programs' output goes
+		# to logs in /tmp, shown when a point failed. Spec 090's chain mode appends its points after c10.
+		chain_failed() {	# $1 = the point
+			echo "ERROR: the chain fixture failed at $1; the background transactions' logs:" >&2
+			docker exec "${CONTAINER}" sh -c 'cat /tmp/chain_t0.log /tmp/chain_t1.log /tmp/chain_t2.log 2>/dev/null' >&2 ||
+				true
+			exit 1
+		}
+		chain_background() {	# $1 = t0, t1 or t2
+			docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_'"$1"'.log 2>&1' sh \
+				"${SQLCMD[@]}" -S localhost -U sa -b -i "/tmp/gen/chain_$1.sql"
+		}
+		run_sql chain.sql || chain_failed "its tables"
+		chain_background t0
+		for point in c00 c01; do
+			run_sql "chain_${point}.sql" || chain_failed "${point}"
+		done
+		chain_background t1
+		for point in c02 c03 c04 c05 c06 c07; do
+			run_sql "chain_${point}.sql" || chain_failed "${point}"
+		done
+		chain_background t2
+		for point in c08 c09 c10; do
+			run_sql "chain_${point}.sql" || chain_failed "${point}"
+		done
+		sets+=("chain_c00_full|chain_c00_full.bak")
+		for point in c00 c01 c02 c03 c04 c05 c06 c07 c08 c09 c10; do
+			case "${point}" in
+			c03 | c06 | c09 | c10)
+				sets+=("chain_${point}_diff|chain_${point}_diff.bak")
+				overlays+=("chain_${point}_over|chain_c00_full|chain_${point}_diff")
+				;;
+			esac
+			sets+=("chain_${point}_log|chain_${point}_log.trn")
+		done
 		;;
 	undo_keys)
 		# Spec 090 PR 4a: one transaction on tables of every key form held open across a full (committed under

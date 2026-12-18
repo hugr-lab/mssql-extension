@@ -56,14 +56,35 @@ bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &nam
 //! put in place of the copies' -- and the state returned. A FormatError names why it could not be read.
 std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
 													  const std::string &what);
-//! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
-//! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
-//! its D11 status says).
+//! Spec 090's rule for a table `t` of the final catalog `stage` holds, with its own recovery `own` (RecoveredTableOf;
+//! null when recovery plans none of its units): it is recovered when every base unit is (D7: one recovery could not
+//! make exact makes it unrecoverable) or is guarded with no record in the tail (KeepsFromRecovery: exact as copied,
+//! spec 090 PR 4); a unit recovery does not cover -- a guarded unit the tail changed, an internal table's -- leaves
+//! it read as copied, D11's status deciding. The scan's BindCoverage and the change listing's (spec 089 D2) rule.
+struct RecoveryCoverage {
+	std::string unrecoverable;	// why a base unit is not exact (D7): the first one's
+	std::string not_recovered;	// why recovery does not cover it: a guarded unit's, or an internal table
+	bool Covered() const {
+		return unrecoverable.empty() && not_recovered.empty();
+	}
+};
+RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t);
 //! Whether `a` and `b` describe a table alike for its scan: the same base units (a set) and columns (id, name, type,
 //! length, precision, scale, collation, computed, sparse) -- the copy's and the final catalog's of a table the tail
 //! changed no catalog row of.
 bool SameDescription(const CatalogTable &a, const CatalogTable &b);
-//! Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf), through the statement's files bound to the thread.
+//! The scan's rule for a table `final_table` one recovery does not cover (`coverage` not Covered(), nothing
+//! unrecoverable yet; review of PR 2): read as copied, it is what RESTORE gives only when the copy describes it as the
+//! final catalog does. So it is unrecoverable when the tail changed its description (an ALTER, a REBUILD, a TRUNCATE
+//! that gave it new units) or made it (`copied` null: the copy's model has no table of its object id). The scan and
+//! the change listing's statuses (review of #811).
+void JudgeAsCopied(RecoveryCoverage &coverage, const CatalogTable *copied, const CatalogTable &final_table);
+//! The table `id` of `model`, an indexed view's included; null when it has none.
+const CatalogTable *FindByObject(const CatalogModel &model, int32_t id);
+//! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
+//! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
+//! its D11 status says). Spec 090 D11: `t` recovered alone to say it (RecoveredTableOf), through the statement's files
+//! bound to the thread.
 std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
 						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t);
 //! Whether `t`'s RecoveryStatus is a status (recovered / unrecoverable) whatever its own recovery finds: the stage

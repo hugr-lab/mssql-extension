@@ -224,6 +224,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	mssql::backup::RegisterBackupSnapshotsFunction(loader);
 	mssql::backup::RegisterBackupTransactionsFunctions(loader);
 	mssql::backup::RegisterBackupChangesFunctions(loader);
+	mssql::backup::RegisterBackupChangedTablesFunction(loader);
 	mssql::backup::RegisterBackupTablesFunctions(loader);
 	mssql::backup::RegisterBackupScanFunction(loader);
 

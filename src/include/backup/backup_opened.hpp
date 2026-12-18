@@ -228,6 +228,14 @@ struct RecoveredBackup {
 	uint64_t redone = 0;
 	uint64_t undone = 0;
 	size_t open_transactions = 0;
+	//! Spec 089 D2: W of this state -- the lower of its LastLSN and the BEGIN of the oldest transaction open at it (one
+	//! recovery undoes). A page of a later state whose LSN lies below W holds what it holds here, so a change between
+	//! this state and a later one lies on a page written at W or past it (LastLSN is the next record's, not this
+	//! state's): a transaction undone here that commits later leaves its pages at LSNs below LastLSN (files-as-base,
+	//! E25 §4). A transaction open at LastLSN with no BEGIN in the tail began before it, somewhere unknown: W is then
+	//! no higher than the tail's start (BackupSetHeader::TailStart), as a copy read without recovery has it. Spec 090's
+	//! chain mode sets it for a log version.
+	Lsn watermark;
 	std::unique_ptr<PageStore> store;
 
 	uint64_t MemoryBytes() const;

@@ -59,5 +59,8 @@ OUT="${HERE}/xml" VERSION="${VERSION}" FIXTURES=xml "${HERE}/../../backup/gen/ge
 OUT="${HERE}/columnstore_window" VERSION="${VERSION}" FIXTURES=columnstore_window "${HERE}/../../backup/gen/generate.sh"
 # ROW-compressed tables changed in a backup's tail and by a transaction open at its end (spec 090 PR 4b, E26).
 OUT="${HERE}/row_window" VERSION="${VERSION}" FIXTURES=row_window "${HERE}/../../backup/gen/generate.sh"
+# One database changed point by point under FULL recovery, a log backup at every point and a differential at some,
+# transactions open across points: the change feed's chain (spec 089 PR 1a; spec 090's chain mode reads its logs).
+OUT="${HERE}/chain" VERSION="${VERSION}" FIXTURES=chain "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

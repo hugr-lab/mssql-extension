@@ -1769,7 +1769,13 @@ flowchart BT
   created, dropped, renamed or altered in the tail as RESTORE has it), and the plan `PlanRecovery` makes of that model
   kept (`RecoveredBackup::rows`): each user table is recovered alone, from its units' records, when a statement first
   binds it (`RecoveredTableOf`). The scan binds against the final catalog under
-  `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do.
+  `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do. So does
+  the row change listing (spec 089 PR 1a: `table_changes` / `_insertions` / `_deletions`), each state's table
+  recovered alone at init and read through its recovered store, the pages compared those written at or past the older
+  state's `RecoveredBackup::watermark` (W: the lower of its LastLSN and the BEGIN of the oldest transaction its
+  recovery undoes); `mssql_backup_changed_tables` names the tables to ask, from the pages' headers and the tables'
+  page lists, no row decoded, and `TwoStates::written` (`WrittenPages`) is where spec 090's chain mode hands it the
+  pages a step's redo wrote.
   ```mermaid
   flowchart LR
     plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: a delete bitmap of no layout, layout<br/>defining: the catalog rows a DDL changes"] --> run
