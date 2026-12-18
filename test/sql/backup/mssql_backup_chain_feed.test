@@ -160,6 +160,16 @@ ORDER BY 1
 h_load 1-2	0	1200
 k 2-3	0	25
 
+# chain_c05's DBCC SHRINKFILE logs LOP_INSYSXACT records in context 0x1C, which fn_dump_dblog names
+# LCX_UNLINKED_REORG_PAGE (the oracle lane's compare_rows --log, 2017 - 2025); no operation or context of the log is
+# left unnamed.
+query II
+SELECT count(*) FILTER (WHERE operation = 'LOP_INSYSXACT' AND context = 'LCX_UNLINKED_REORG_PAGE'),
+	count(*) FILTER (WHERE operation LIKE 'LOP\_0x%' ESCAPE '\' OR context LIKE 'LCX\_0x%' ESCAPE '\')
+FROM mssql_backup_transaction_records('test/data/backup/chain/chain_c05_log.trn')
+----
+22	0
+
 # The clustered columnstore is refused until spec 089 PR 1d.
 statement error
 SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'cci', start_version := 1, end_version := 5)
