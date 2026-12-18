@@ -1862,6 +1862,18 @@ flowchart BT
   pages are its IAM chain read through that store. A statement opens both backups' files, the
   differential's `FileBinding` naming the full's (`also`), so one `BindFiles` binds both.
 
+- **A log version** (spec 090 chain mode, C2a): a chain of `OpenedBackup`s, each log backup's over the
+  version before it on its path (`OpenLogOver`, `CheckLogOver`; `IsLogVersion`), a full or a differential
+  at the bottom -- each a cache entry keyed by every file below it, the files bound to the statement
+  through the chain's `also` links. A log backup's data section (BULK_LOGGED: the extents its minimally
+  logged operations wrote, which its log has no record of) is a page layer over its base's, as a
+  differential's is (`OpenPagesOptions::log_extents`, passes mapped by their headers); one with none adds
+  no pass. Its recovery reads its path (`RecoveryInputOf`): each file through its own log map, one record
+  stream in LSN order (`ChainRecordCursor`, each record once across the overlap with the base's tail), the
+  maps merged for the context (`MergeChainMaps`, with the carried pages taken as laid out -- `ChainMap`).
+  Read under recovery only (`BackupHistory::logs_readable`); a table recovery cannot make exact in it is
+  refused by name, never read as its base's copy.
+
 - **An attached backup** (spec 085 PR 4b, `src/catalog/backup/`) is a second `StorageExtension`
   beside `TYPE mssql`, sharing none of layers 1-4: its catalog type is `mssql_backup`, so the
   pool, `MSSQLOptimizer` and the remote-pushdown hooks never see it. Its state is an
@@ -1897,6 +1909,9 @@ flowchart LR
   st --> full["full's OpenedBackup<br/>(shared)"]
   st -. "a differential" .-> ov["overlay OpenedBackup<br/>(base = the full's)"]
   ov --> full
+  st -. "a log version (C2a)" .-> lv["log backup's OpenedBackup<br/>(base = the version before it)"]
+  lv -.-> ov
+  lv -.-> full
   hist --> snap["mssql_backup_snapshots<br/>bk.snapshots()"]
 ```
 

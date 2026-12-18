@@ -158,6 +158,11 @@ struct OpenPagesOptions {
 	//! Task 24 (D12): a differential's pages over these, its full's (chain checked by the caller):
 	//! its own passes win, liveness from the overlaid allocation pages. Must outlive the pages.
 	const PageIndex *base = nullptr;
+	//! Spec 090 C2a: a log backup's data section over `base` -- the version before it on a log version's path --, as
+	//! a differential's pages are over its full's: under BULK_LOGGED the extents its bulk operations changed, as the
+	//! log backup copied them, and their GAM intervals' allocation pages (spec 090 D12, measured on bulk_logged).
+	//! Its passes are mapped by their headers (PageIndexOptions::by_headers).
+	bool log_extents = false;
 	//! Spec 087 (TDE): the database's DEK, given the certificate's thumbprint and the wrapped key its boot page
 	//! holds (FCBFileDEK); the caller's selection of a secret (D3). Unset, a TDE backup is refused by name.
 	std::function<std::shared_ptr<const ContentKey>(const Thumbprint &, const std::vector<uint8_t> &)> tde_key;
@@ -241,6 +246,25 @@ struct RecoveredBackup {
 	uint64_t MemoryBytes() const;
 };
 
+//! Spec 090 C2a (D12): what a recovery of an entry reads -- a data backup's own tail, or a log version's path: its
+//! base's tail, then its log backups, each file through its own log map, one record stream (ChainRecordCursor).
+struct RecoveryInput {
+	std::vector<ChainFile> files;
+	//! What the recovery's context reads (RecoveryContext::map): the tail's, or the path's merged (MergeChainMaps) with
+	//! the layouts of the pages its log backups carry (OpenedBackup::ChainMap).
+	const LogMap *map = nullptr;
+	//! The base's FirstLSN and CheckpointLSN, the version's LastLSN.
+	TailBounds bounds;
+	//! Each file's D11 summary: a unit's changed pages, the sum of theirs (an estimate, ChangedPages).
+	std::vector<const FuzzySummary *> summaries;
+
+	uint64_t ChangedPages(uint64_t unit) const;
+	//! The records of `units` (and, `allocation`, the allocation records) along the files.
+	std::unique_ptr<ChainRecordCursor> Cursor(std::vector<uint64_t> units, bool allocation) const {
+		return std::unique_ptr<ChainRecordCursor>(new ChainRecordCursor(files, std::move(units), allocation));
+	}
+};
+
 //! Spec 090 PR 4: whether `unit`, a base unit of a table of `s`'s final catalog, keeps the table from being recovered
 //! -- read as copied, D11's status deciding: recovery plans it not (an internal table's), or it is guarded and the tail
 //! holds records of it. A guarded unit the tail never touched is exact as copied (the guards apply "with tail
@@ -313,10 +337,18 @@ public:
 	UnitPageCache &UnitPages() const {
 		return unit_pages_;
 	}
-	//! A differential's full, or none.
+	//! A differential's full, a log version's version before it (spec 090 C2a), or none.
 	const shared_ptr<OpenedBackup> &Base() const {
 		return base_;
 	}
+	//! Spec 090 C2a (D12): a log version -- a log backup's entry over the version before it on its path (its base: a
+	//! log version, or the full or differential the path starts from). Its pages are its base's, with its data section
+	//! (BULK_LOGGED's extents, OpenPagesOptions::log_extents) over them; its state is recovered over its path.
+	bool IsLogVersion() const;
+	//! Spec 090 C2a: what its recovery reads (RecoveryInput): its own tail, or its path's files. Each file's log is
+	//! read now when it is not (Fuzzy), through the statement's files bound to the thread; a TDE log is refused by
+	//! name.
+	RecoveryInput RecoveryInputOf(ClientContext &context) const;
 	//! Spec 087 D4: every key this entry has unwrapped -- its containers' (the backup's key, a compressed TDE
 	//! backup's DEK) and, once its pages are built, an uncompressed TDE backup's DEK -- still held by the secret
 	//! D3 selects, else refused by name. Asked by every statement that opens the entry (from the opened-file
@@ -450,6 +482,18 @@ private:
 	mutable std::shared_ptr<const RecoveredBackup> recovered_;
 	mutable std::string recovery_error_;
 	mutable std::unique_ptr<ReservedBytes> recovery_memory_;
+	//! Spec 090 C2a: a log version's path merged (ChainMap), built once and kept, its memory reserved with it.
+	const LogMap &ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const;
+	mutable std::mutex chain_lock_;
+	mutable std::unique_ptr<LogMap> chain_map_;
+	//! The pages its log backups' data sections carry whose last layout is that copy, by the unit their header names:
+	//! laid out for that unit's rows with no record of it (RecoveredPages::formatted), as a FORMAT_PAGE's page is.
+	mutable std::unordered_map<uint64_t, std::vector<PagePointer>> chain_extents_;
+	//! The units such a page of may hold rows of a transaction open at the version's end: its m_lsn at or after that
+	//! transaction's BEGIN (the oldest open one's; with no BEGIN on the path, its base's FirstLSN). A minimally logged
+	//! write has no record to undo it by (097), so the unit is unrecoverable -- by name, with why.
+	mutable std::map<uint64_t, std::string> chain_unsafe_;
+	mutable std::unique_ptr<ReservedBytes> chain_memory_;
 	//! Spec 090 D11: the tables recovered alone, by their planned units (recovery_lock_): the verdicts, kept, and the
 	//! tables with their pages while a statement holds them (step 1.5b); those being built.
 	mutable std::map<std::vector<uint64_t>, std::shared_ptr<const RecoveredTable>> recovered_tables_;
@@ -558,6 +602,9 @@ struct AttachedBackup {
 	}
 };
 
+//! Spec 090 C2a: a log version's log backups in path order, each a backup's files (its paths).
+using LogSteps = std::vector<std::vector<std::string>>;
+
 //! A version of a history (task 24b, DQ-48), as AT names one: `unit` "version" (a number) or "timestamp"
 //! (the last version finished by it); none when `unit` is empty -- the default version. `key`, set when a
 //! query over an attached backup is bound (PinAttachedVersion), names the version AT named then by its
@@ -570,6 +617,9 @@ struct BackupAt {
 	Value value;
 	std::string key;
 	int8_t strict_layout = -1;
+	//! Spec 090 C2a: the call's recovery (its recovery := or its ATTACH's): -1 none said, else 0 / 1. A log version is
+	//! read under recovery only (BackupHistory::logs_readable).
+	int8_t recovery = -1;
 	bool IsSet() const {
 		return !unit.empty();
 	}
@@ -577,7 +627,7 @@ struct BackupAt {
 	//! DuckDB's plan dedup sees).
 	bool Same(const BackupAt &other) const {
 		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key &&
-			   strict_layout == other.strict_layout;
+			   strict_layout == other.strict_layout && recovery == other.recovery;
 	}
 };
 
@@ -635,12 +685,14 @@ void PinAttachedVersion(ClientContext &context, const std::string &name, BackupA
 //! `wants_object` keeps, built now. FormatError naming the backup when it cannot be read. `recovery` (spec 090 PR 2,
 //! the ATTACH's option): the model is the final catalog's (OpenedBackup::Recovered, read now), the tables a
 //! RESTORE has at LastLSN.
+//! Spec 090 C2a: `logs`, a log version's log backups in path order (each a backup's files), each over the version
+//! before it; such a version is read under `recovery` only, and a recovery that fails fails its open, by name.
 std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
-	bool layout_given = false, bool recovery = false, bool sweep = false);
+	bool layout_given = false, bool recovery = false, bool sweep = false, const LogSteps &logs = LogSteps());
 //! Spec 097 task 6: the setting mssql_backup_sweep.
 bool SweepSetting(ClientContext &context);
 

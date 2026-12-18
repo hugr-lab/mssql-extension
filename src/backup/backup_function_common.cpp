@@ -91,6 +91,15 @@ bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &nam
 	return paths.size() == 1 && AttachedRecovery(context, paths.front());
 }
 
+void RequireRecoveryOfLogVersion(const OpenedCatalog &catalog, bool recovery, const std::string &function) {
+	if (!recovery && catalog.opened.backup->IsLogVersion()) {
+		throw InvalidInputException(
+			"%s: the version read is the state at the end of a log backup, read under recovery "
+			"only (recovery := false reads its base's pages, another time's)",
+			function);
+	}
+}
+
 std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
 													  const std::string &what) {
 	BindFiles bound(catalog.Binding());

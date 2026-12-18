@@ -376,6 +376,10 @@ struct PageIndexOptions {
 	//! Spec 097 task 10 (item 4): the bytes a ranked pass's GAM warm-up may bring into the file layer's cache ahead of
 	//! its chain at once, each read a cache block (`region_bytes`, else a group): its window of intervals. 0: no cap.
 	uint64_t warm_bytes = 0;
+	//! Spec 090 C2a: every pass mapped by its headers -- a log backup's data section (BULK_LOGGED: the extents its
+	//! bulk operations changed and their GAM intervals' allocation pages, measured on bulk_logged), whose extents are
+	//! its bulk-changed map's (ML_MAP), which neither a full's ranks nor a differential's DCM describe.
+	bool by_headers = false;
 };
 
 //! One pass of the index: mapped (ranked or by headers) or searched.

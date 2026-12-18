@@ -2495,6 +2495,10 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 	const uint32_t number = pass.number;
 	const bool first_of_full = number == 0 && options.full_backup;
 	bool mapped = false;
+	if (options.by_headers) {
+		pass.map = MapByHeaders(options, stream, data.data_offset, data.length, number);
+		return false;
+	}
 	if (first_of_full && single_family && !options.encrypted_pages &&
 		(!family_stream.container || PlacedByStride(family_stream, bounds, options))) {
 		// One plain family, or a container whose blocks the arithmetic places (D3): its pass 1 from its allocation
@@ -2618,7 +2622,7 @@ PageIndex BuildPageIndex(const std::vector<FamilyStream> &families, const PageIn
 	// By pass number, so Locate meets the later pass first going backwards.
 	std::stable_sort(index.passes_.begin(), index.passes_.end(),
 					 [](const IndexedPass &a, const IndexedPass &b) { return a.number < b.number; });
-	if (!options.full_backup && families.size() > 1 && !options.encrypted_pages) {
+	if (!options.full_backup && families.size() > 1 && !options.encrypted_pages && !options.by_headers) {
 		bool built = false;
 		try {
 			built = StripedDcmBuilder::Build(index, options);

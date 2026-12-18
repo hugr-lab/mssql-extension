@@ -324,6 +324,16 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			throw InvalidInputException("%s: start_version %llu is after end_version %llu", function,
 										(unsigned long long)start, (unsigned long long)end);
 		}
+		for (uint64_t bound : {start, end}) {
+			// Spec 090 C2a: a log version is readable under recovery (an ATTACH's recovery true), but the change
+			// listing between log versions is spec 090's C3 (P -> Q over redo), not built yet.
+			if (bound && history->versions[bound - 1].IsLog()) {
+				throw InvalidInputException(
+					"%s: version %llu is the state at the end of a log backup: changes between "
+					"log versions are not listed yet (spec 090 chain mode, C3)",
+					function, (unsigned long long)bound);
+			}
+		}
 		states.start = Value::BIGINT(static_cast<int64_t>(start));
 		states.end = Value::BIGINT(static_cast<int64_t>(end));
 		for (uint64_t v = start + 1; v <= end; v++) {

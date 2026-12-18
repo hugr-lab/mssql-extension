@@ -84,6 +84,11 @@ struct BackupHistory {
 	std::vector<HistoryBackup> backups;
 	std::vector<HistoryVersion> versions;
 	std::vector<HistorySkipped> skipped;
+	//! Spec 090 C2a (owner, 2026-12-18): log versions are read under recovery only -- their state is their path's
+	//! recovered -- so a history read for a reader under recovery (an ATTACH's recovery, a call's recovery := true)
+	//! reads them, and one read without lists them and refuses them by name, the default and AT (TIMESTAMP) choosing
+	//! among the full and differential versions (C1's).
+	bool logs_readable = false;
 
 	//! The backup a version's state ends with: its log backup, else its differential, else its full.
 	const HistoryBackup &Last(const HistoryVersion &version) const {
@@ -94,10 +99,9 @@ struct BackupHistory {
 	}
 	//! The version numbered `number`, or none.
 	const HistoryVersion *Version(uint64_t number) const;
-	//! Whether a version's state can be read: a log version's not yet -- spec 090's chain mode recovers it
-	//! from C2a on, which drops this. Until then a log version is listed and refused by name when named.
-	static bool Readable(const HistoryVersion &version) {
-		return !version.IsLog();
+	//! Whether a version's state can be read: a log version's under recovery only (logs_readable).
+	bool Readable(const HistoryVersion &version) const {
+		return !version.IsLog() || logs_readable;
 	}
 	//! The version read when none is named: the last readable one.
 	const HistoryVersion &Latest() const;

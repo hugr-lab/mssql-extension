@@ -24,6 +24,9 @@ uint64_t LogMap::MemoryBytes() const {
 	}
 	bytes += formats.size() * (sizeof(LogFormat) + 40) + formats.bucket_count() * sizeof(void *) +
 			 allocation.capacity() * sizeof(Lsn);
+	for (const auto &a : allocating) {
+		bytes += 48 + a.second.capacity() * sizeof(uint64_t);
+	}
 	return bytes;
 }
 
@@ -79,6 +82,12 @@ void LogMapBuilder::Add(const LogRecord &r) {
 	}
 	if (IsAllocationRecord(r)) {
 		map_.allocation.push_back(r.lsn);
+		if (r.transaction != 0) {
+			auto &units = map_.allocating[r.transaction];
+			if (std::find(units.begin(), units.end(), r.allocation_unit) == units.end()) {
+				units.push_back(r.allocation_unit);
+			}
+		}
 	}
 	LogMap::Unit &u = map_.units[r.allocation_unit];
 	u.records++;
@@ -349,6 +358,82 @@ bool MapRecordCursor::Next(LogRecord &out) {
 	out = first->current;
 	last_ = first;
 	return true;
+}
+
+ChainRecordCursor::ChainRecordCursor(std::vector<ChainFile> files, std::vector<uint64_t> units, bool allocation)
+	: files_(std::move(files)), units_(std::move(units)), allocation_(allocation) {}
+
+ChainRecordCursor::~ChainRecordCursor() = default;
+
+bool ChainRecordCursor::Next(LogRecord &out) {
+	while (at_ < files_.size()) {
+		const ChainFile &f = files_[at_];
+		if (!cursor_) {
+			cursor_.reset(new MapRecordCursor(*f.stream, *f.map, f.header_bytes, units_, allocation_));
+		}
+		if (cursor_->Next(out)) {
+			if (!f.from.IsZero() && Before(out.lsn, f.from)) {
+				continue;  // the file before it gave it (a log backup's start overlaps its base's tail)
+			}
+			if (f.until.IsZero() || Before(out.lsn, f.until)) {
+				return true;
+			}
+			// At or past its LastLSN: the next file's, as every record after it in LSN order.
+		}
+		cursor_.reset();
+		at_++;
+	}
+	return false;
+}
+
+LogMap MergeChainMaps(const std::vector<const LogMap *> &maps, const std::vector<Lsn> &from) {
+	LogMap merged;
+	for (size_t i = 0; i < maps.size(); i++) {
+		const LogMap *m = maps[i];
+		const Lsn start = i < from.size() ? from[i] : Lsn();
+		for (const auto &t : m->transactions) {
+			LogTransaction &into = merged.transactions[t.first];
+			const LogTransaction &from = t.second;
+			if (into.begin.IsZero() && !from.begin.IsZero()) {
+				into.begin = from.begin;
+				into.split = from.split;
+			}
+			if (!from.end.IsZero()) {
+				into.end = from.end;
+				into.committed = from.committed;
+			}
+			if (!from.undo_next.IsZero()) {
+				// The later file's last compensation record: ARIES's undo-next falls as a rollback goes on.
+				into.undo_next = from.undo_next;
+			}
+			if (into.last.IsZero() || Before(into.last, from.last)) {
+				into.last = from.last;
+			}
+			into.records += from.records;
+		}
+		for (const auto &f : m->formats) {
+			if (!start.IsZero() && Before(f.second.lsn, start)) {
+				continue;
+			}
+			auto it = merged.formats.find(f.first);
+			if (it == merged.formats.end() || Before(it->second.lsn, f.second.lsn)) {
+				merged.formats[f.first] = f.second;
+			}
+		}
+		for (const auto &u : m->units) {
+			merged.units[u.first].records += u.second.records;
+		}
+		for (const auto &a : m->allocating) {
+			auto &units = merged.allocating[a.first];
+			for (uint64_t u : a.second) {
+				if (std::find(units.begin(), units.end(), u) == units.end()) {
+					units.push_back(u);
+				}
+			}
+		}
+		merged.records += m->records;
+	}
+	return merged;
 }
 
 void ForEachUnitRecord(const RandomAccess &stream, const LogMap &map, size_t header_bytes, uint64_t unit,

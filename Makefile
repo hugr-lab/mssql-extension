@@ -731,6 +731,7 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_lob.cpp \
     test/cpp/backup/test_backup_lob_map.cpp \
     test/cpp/backup/test_backup_log_tail.cpp \
+    test/cpp/backup/test_backup_log_version.cpp \
     test/cpp/backup/test_backup_info.cpp \
     test/cpp/backup/test_backup_mtf.cpp \
     test/cpp/backup/test_backup_open_pass.cpp \

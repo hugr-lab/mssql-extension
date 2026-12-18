@@ -127,6 +127,14 @@ void BindCoverage(ClientContext &context, ScanBindData &data, const BootstrapTab
 	}
 	data.unrecoverable = coverage.unrecoverable;
 	data.not_recovered = coverage.not_recovered;
+	if (data.catalog->opened.backup->IsLogVersion()) {
+		// Spec 090 C2a (owner, 2026-12-18): a log version's copy is its base's, another time's -- refused by name under
+		// any fuzzy, never read as copied.
+		throw InvalidInputException(
+			"%s: %s.%s is not recovered in this log version (%s): its pages as copied are its base's, of another time",
+			data.function.c_str(), data.schema, data.table,
+			data.unrecoverable.empty() ? data.not_recovered : data.unrecoverable);
+	}
 	std::shared_ptr<const CatalogModel> searched = copy_model;
 	const CatalogTable *copied = FindByObject(*searched, data.entry->object_id);
 	if (!copied) {
@@ -183,6 +191,7 @@ void BindTable(ClientContext &context, ScanBindData &data, vector<Identifier> *n
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", data.function.c_str(), e.what());
 	}
+	RequireRecoveryOfLogVersion(*data.catalog, data.recovery, data.function);
 	// The copy's catalog, which a table recovery does not cover is bound against.
 	const BootstrapTables *copy_tables = data.catalog->tables;
 	const std::shared_ptr<const CatalogModel> copy_model = data.catalog->model;
@@ -283,6 +292,7 @@ unique_ptr<FunctionData> BindScan(ClientContext &context, const char *function, 
 	} else if (data->paths.size() == 1) {
 		data->recovery = AttachedRecovery(context, data->paths.front());
 	}
+	data->at.recovery = data->recovery ? 1 : 0;	 // spec 090 C2a: a log version under recovery only
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "max_threads" && !kv.second.IsNull()) {
 			if (kv.second.GetValue<int64_t>() < 1) {
@@ -388,6 +398,7 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	serializer.WritePropertyWithDefault<std::string>(116, "json_as", data.form_options.json_as);
 	serializer.WritePropertyWithDefault<int8_t>(117, "strict_layout", data.at.strict_layout, int8_t(-1));
 	serializer.WritePropertyWithDefault<bool>(118, "recovery", data.recovery, false);
+	serializer.WritePropertyWithDefault<int8_t>(119, "at_recovery", data.at.recovery, int8_t(-1));
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -411,6 +422,7 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->form_options.json_as = deserializer.ReadPropertyWithDefault<std::string>(116, "json_as");
 	data->at.strict_layout = deserializer.ReadPropertyWithExplicitDefault<int8_t>(117, "strict_layout", int8_t(-1));
 	data->recovery = deserializer.ReadPropertyWithExplicitDefault<bool>(118, "recovery", false);
+	data->at.recovery = deserializer.ReadPropertyWithExplicitDefault<int8_t>(119, "at_recovery", int8_t(-1));
 	{
 		SerialSideBySide serial(data->max_threads == 1);  // as BindScan opens it (the review of #725)
 		BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);

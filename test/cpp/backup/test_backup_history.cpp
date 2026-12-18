@@ -299,8 +299,13 @@ int main() {
 				  "past a hole, a differential a base again");
 			Check(!h.versions[10].history_break, "one fork: no break");
 			Check(&h.Latest() == &h.versions[9] && h.FinishedBy(At(11)) == &h.versions[9] &&
-					  h.FinishedBy(At(4)) == &h.versions[4] && !BackupHistory::Readable(h.versions[10]),
-				  "a log version listed, not read: the latest readable is the last data state (until C2a)");
+					  h.FinishedBy(At(4)) == &h.versions[4] && !h.Readable(h.versions[10]),
+				  "without recovery a log version is listed, not read: the latest is the last data state");
+			BackupHistory r = h;
+			r.logs_readable = true;	 // spec 090 C2a: read under recovery
+			Check(
+				r.Readable(r.versions[10]) && &r.Latest() == &r.versions[10] && r.FinishedBy(At(11)) == &r.versions[10],
+				"under recovery a log version is read: the latest is the last log backup's");
 		}
 		Check(Reason(h, "l7.trn").find("past a hole: no log backup among the files ends at LSN") != std::string::npos,
 			  "a log backup past a hole left out, named");

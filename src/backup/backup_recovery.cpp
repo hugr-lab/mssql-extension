@@ -46,6 +46,26 @@ bool IsRedone(uint8_t op) {
 		   op == log_op::EXPUNGE_ROWS || op == log_op::COMPRESSION_INFO;
 }
 
+// Spec 090 D12 (C2a): a page's header changed (LOP_MODIFY_HEADER, op 0x05; measured on the chain fixture, 2025, and
+// E25: a 62-byte fixed part, u16 @56 the header offset, its elements the bytes before and after) -- a page's
+// previous / next pointers (8, 16), its pminlen (14), its type (1: a bulk operation's page made a data or index page;
+// a page a shrink moved, its old place 0x13). Redone at any offset on a page recovery holds (owner, 2026-12-18): the
+// render sets the slot count, the free counts and the LSN after.
+constexpr uint8_t MODIFY_HEADER = 0x05;
+constexpr uint16_t MODIFY_HEADER_OFFSET_AT = 56;
+// A bulk operation's page (LCX_BULK_OPERATION_PAGE): laid out by a FORMAT_PAGE of no image (88 bytes), its rows then
+// inserted in its unit's own context and its type set by a MODIFY_HEADER (E25 §5 as corrected by D12).
+constexpr uint8_t CONTEXT_BULK_OPERATION_PAGE = 0x1d;
+
+// A record redo applies to a page of a planned unit: D2's seven row operations (and PAGE's eighth) on its rows'
+// contexts, a bulk operation's page laid out, and a page's header changed there or on such a page (D12).
+bool IsRedoneRecord(const LogRecord &r) {
+	if (IsDataContext(r.context)) {
+		return IsRedone(r.op) || r.op == MODIFY_HEADER;
+	}
+	return r.context == CONTEXT_BULK_OPERATION_PAGE && (r.op == log_op::FORMAT_PAGE || r.op == MODIFY_HEADER);
+}
+
 bool IsUndone(uint8_t op) {
 	return op == log_op::INSERT_ROWS || op == log_op::DELETE_ROWS || op == log_op::MODIFY_ROW ||
 		   op == log_op::MODIFY_COLUMNS;
@@ -313,7 +333,7 @@ public:
 			} else if (allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_page &&
 					   r.has_slot) {
 				RedoIam(r);
-			} else if (planned && IsRedone(r.op) && IsDataContext(r.context) && r.has_page && r.has_slot) {
+			} else if (planned && IsRedoneRecord(r) && r.has_page && r.has_slot) {
 				if (spill_) {
 					Defer(r);
 				} else {
@@ -1015,6 +1035,9 @@ private:
 				try {
 					bp.page = RecoveredPage::FromCopy(copy, units_.at(unit).cd, units_.at(unit).paged);
 				} catch (FormatError &err) {
+					if (r.op == MODIFY_HEADER) {
+						return;	 // no row changed: the page read as copied, as before C2a
+					}
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + err.what());
 					return;
 				}
@@ -1022,6 +1045,8 @@ private:
 				bp.page = RecoveredPage();
 				bp.page.id = PagePointer{r.page, r.file};
 				bp.page.allocation_unit = unit;
+			} else if (r.op == MODIFY_HEADER) {
+				return;	 // a page with no state nor copy: its header no row reads (an index's page, one freed)
 			} else {
 				unbased_.emplace(key, unit);  // judged at the end, by the page's allocation then
 				return;
@@ -1194,6 +1219,9 @@ private:
 				try {
 					base = RecoveredPage::FromCopy(copy, units_.at(unit).cd, units_.at(unit).paged);
 				} catch (FormatError &e) {
+					if (r.op == MODIFY_HEADER) {
+						return;	 // no row changed: the page read as copied, as before C2a
+					}
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + e.what());
 					return;
 				}
@@ -1203,6 +1231,8 @@ private:
 				p = &state_.pages[key];
 				p->id = PagePointer{r.page, r.file};
 				p->allocation_unit = unit;	// erased with its unit if the layout fails
+			} else if (r.op == MODIFY_HEADER) {
+				return;	 // a page with no state nor copy: its header no row reads (an index's page, one freed)
 			} else {
 				// No base: a page the copy holds free (the tail may free it before its end, its rows then no one's) or
 				// a zero copy the tail did not lay out first. Judged at the end, by the page's allocation then.
@@ -1429,7 +1459,8 @@ private:
 		// Only the operations that carry row-log elements: what follows a DELETE_SPLIT's fixed part is none (measured
 		// on 2025, a catalog page's split in ddl_window), nor is an EXPUNGE_ROWS' or a DELETE_ROWS' needed.
 		const bool with_elements = r.op == log_op::FORMAT_PAGE || r.op == log_op::INSERT_ROWS ||
-								   r.op == log_op::MODIFY_ROW || r.op == log_op::MODIFY_COLUMNS;
+								   r.op == log_op::MODIFY_ROW || r.op == log_op::MODIFY_COLUMNS ||
+								   r.op == MODIFY_HEADER;
 		const auto els = with_elements ? RowLogElements(r, "a row record of the log tail") : std::vector<LogElement>();
 		const size_t s = r.slot;
 		auto need = [](bool ok, const char *what) {
@@ -1463,6 +1494,24 @@ private:
 		case log_op::COMPRESSION_INFO:
 			SetCompressionInfo(p, r, u);
 			break;
+		case MODIFY_HEADER: {
+			// D12: the header's bytes at the offset as the record leaves them (its second element; the first is what
+			// they were).
+			need(r.fixed_length >= MODIFY_HEADER_OFFSET_AT + 2, "a MODIFY_HEADER with no header offset");
+			need(els.size() == 2 && els[0].length == els[1].length && els[1].length > 0,
+				 "a MODIFY_HEADER whose bytes before and after do not pair");
+			const size_t at = U16(r.bytes + MODIFY_HEADER_OFFSET_AT);
+			const size_t end = at + els[1].length;
+			need(end <= RECOVERED_HEADER_BYTES, "a MODIFY_HEADER past the page header");
+			// The page's identity -- its index id (6), its object id (24), its page id (32), its LSN (40) -- is not a
+			// field a header change was measured to set: refused by name, never a page made another unit's (review
+			// of C2a).
+			auto overlaps = [at, end](size_t from, size_t to) { return at < to && from < end; };
+			need(!overlaps(6, 8) && !overlaps(24, 28) && !overlaps(32, 50),
+				 "a MODIFY_HEADER of the page's identity (its index, object or page id, or its LSN)");
+			std::memcpy(p.header.data() + at, els[1].data, els[1].length);
+			break;
+		}
 		case log_op::INSERT_ROWS: {
 			// [row..., '', lock]: a split moves many rows in one record.
 			const size_t rows = els.size() >= 3 ? els.size() - 2 : std::min<size_t>(els.size(), 1);

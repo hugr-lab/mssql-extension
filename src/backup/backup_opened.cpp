@@ -551,7 +551,8 @@ static void ApplyTde(PageIndex &index, const OpenPagesOptions &options, const st
 std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const OpenPagesOptions &options) {
 	const auto &set = headers.Set();
 	const std::string &first = headers.Path(headers.families.front()->file);
-	if (set.kind == BackupKind::Log) {
+	const bool log_extents = set.kind == BackupKind::Log && options.log_extents && options.base;
+	if (set.kind == BackupKind::Log && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is a log backup: it holds no data pages to read");
 	}
 	const std::string partial = set.NotWholeDatabase();
@@ -566,7 +567,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 						  "\" is a differential backup: its pages are read over its full backup -- give the full "
 						  "as the path and this one as diff := '...'");
 	}
-	if (set.kind != BackupKind::Differential && options.base) {
+	if (set.kind != BackupKind::Differential && options.base && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is not a differential backup, so it is not read over another");
 	}
 	std::unique_ptr<OpenedPages> pages(new OpenedPages());
@@ -594,6 +595,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	// A differential's pass 1 is ranked from its own DCM (DQ-41 revisited) -- a striped one's searched, its
 	// extents the DCM set of its data files --, its later passes mapped by their headers (D4a).
 	index_options.full_backup = !options.base;
+	index_options.by_headers = log_extents;
 	index_options.trust_layout = options.trust_layout;
 	index_options.verify_checksums = options.verify_checksums;
 	if (options.search_memory) {
@@ -748,9 +750,11 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 		const idx_t budget = mssql::OperatorBudget(context);
 		options.warm_memory = budget == NumericLimits<idx_t>::Maximum() ? 0 : budget / 16;
 		if (base_) {
-			// A differential: its full's stages first (the statement's binding names both backups).
+			// A differential: its full's stages first (the statement's binding names both backups). Spec 090 C2a: a log
+			// version's, the version before it on its path; its data section over its base's pages.
 			base_->EnsureTables(context, sweep);
 			options.base = &base_->Pages().index;
+			options.log_extents = IsLogVersion();
 		}
 		const std::string path = headers_->Path(headers_->families.front()->file);
 		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
@@ -801,6 +805,190 @@ const LogMap &OpenedBackup::TailMap(ClientContext &context) const {
 	Fuzzy(context);	 // builds it, or throws why the tail is not read
 	std::lock_guard<std::mutex> guard(fuzzy_lock_);
 	return *log_map_;
+}
+
+//! a before b (an Lsn orders by operator<= alone).
+static bool Less(const Lsn &a, const Lsn &b) {
+	return !(b <= a);
+}
+
+bool OpenedBackup::IsLogVersion() const {
+	return base_ && headers_->Set().kind == BackupKind::Log;
+}
+
+uint64_t RecoveryInput::ChangedPages(uint64_t unit) const {
+	uint64_t pages = 0;
+	for (const FuzzySummary *s : summaries) {
+		pages += s->ChangedPages(unit);
+	}
+	return pages;
+}
+
+RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
+	// The path: the data version first (a full, or a differential: its own tail over its overlay, PR 3), then each log
+	// backup in path order, this one last.
+	std::vector<const OpenedBackup *> path;
+	for (const OpenedBackup *e = this;; e = e->base_.get()) {
+		path.push_back(e);
+		if (!e->IsLogVersion()) {
+			break;
+		}
+	}
+	std::reverse(path.begin(), path.end());
+	RecoveryInput input;
+	for (size_t i = 0; i < path.size(); i++) {
+		const OpenedBackup &e = *path[i];
+		const OpenedHeaders &headers = *e.headers_;
+		const auto &set = headers.Set();
+		const std::string tde = headers.TdeLogRefusal();
+		if (!tde.empty()) {
+			throw FormatError(tde + ": its log cannot be recovered");
+		}
+		input.summaries.push_back(&e.Fuzzy(context));  // the log read whole once, its map with it
+		ChainFile f;
+		f.stream = &headers.families.front()->Stream();
+		f.map = &e.TailMap(context);
+		f.header_bytes = LogBlockHeaderBytes(set.software_major);
+		if (path.size() > 1) {
+			// D12, *One record stream*: a log backup from the file before it's LastLSN (the first overlaps its base's
+			// tail), each file to its own LastLSN.
+			f.from = i == 0 ? Lsn() : path[i - 1]->headers_->Set().last_lsn;
+			f.until = set.last_lsn;
+		}
+		input.files.push_back(f);
+	}
+	const auto &data = path.front()->headers_->Set();
+	input.bounds.first = data.first_lsn;
+	input.bounds.last = headers_->Set().last_lsn;
+	input.bounds.checkpoint = data.checkpoint_lsn;
+	input.map = path.size() == 1 ? input.files.front().map : &ChainMap(context, path);
+	return input;
+}
+
+const LogMap &OpenedBackup::ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const {
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		if (chain_map_) {
+			return *chain_map_;
+		}
+	}
+	std::vector<const LogMap *> maps;
+	std::vector<Lsn> from;
+	for (size_t i = 0; i < path.size(); i++) {
+		maps.push_back(&path[i]->TailMap(context));
+		from.push_back(i == 0 ? Lsn() : path[i - 1]->headers_->Set().last_lsn);
+	}
+	std::unique_ptr<LogMap> merged(new LogMap(MergeChainMaps(maps, from)));
+	std::unordered_map<uint64_t, std::pair<uint64_t, Lsn>> carried;	 // page -> the unit and m_lsn its copy says
+	// The pages a log backup's data section carries (BULK_LOGGED): no record of its log lays them out (measured on
+	// bulk_logged: no FORMAT_PAGE nor row record of its 113 data pages), so the copy is their layout -- their unit the
+	// one its header names, at its m_lsn -- unless a later record lays them out again (097, 2026-12-18): a page an
+	// earlier FORMAT_PAGE gave another unit is the bulk operation's now. Its allocation pages are none of a unit's.
+	for (size_t i = 1; i < path.size(); i++) {
+		const PageIndex &index = path[i]->pages_->index;
+		const auto &set = path[i]->headers_->Set();
+		const std::string name = path[i]->headers_->Path(path[i]->headers_->families.front()->file);
+		std::vector<uint8_t> bytes;
+		for (size_t p = 0; p < index.PassCount(); p++) {
+			index.Pass(p).map.ForEachExtent([&](const ExtentId &extent) {
+				for (uint32_t unit = 0; unit < 8; unit++) {
+					const uint32_t page = extent.extent * 8 + unit;
+					PageLocation at;
+					if (!index.LocateOwn(extent.file, page, at) || !index.ReadPage(extent.file, page, bytes) ||
+						bytes.size() != PAGE_SIZE) {
+						continue;
+					}
+					const PageHeader header = ReadPageHeader(bytes.data());
+					if (header.version != 1 || header.page_id.file != extent.file || header.page_id.page != page) {
+						continue;  // a zero unit: no page of the extent there
+					}
+					if (!(header.lsn <= set.last_lsn)) {
+						// D12: a copy is the page as at its log backup's end; one past it would hold changes after its
+						// version (assumed never, measured on bulk_logged): its version refused, named.
+						throw FormatError("backup file \"" + name + "\": page " + header.page_id.ToString() +
+										  " of its data section is at LSN " + header.lsn.ToDecimal() +
+										  ", past the log backup's LastLSN " + set.last_lsn.ToDecimal());
+					}
+					if (Less(header.lsn, set.first_lsn)) {
+						// A page of a carried extent its bulk operation did not write (a whole extent is copied): its
+						// copy is the page as it was, not a layout of this log backup's (review of C2a).
+						continue;
+					}
+					const uint8_t type = header.type;
+					if (type != 1 && type != 2 && type != 3 && type != 4 && type != 10) {
+						continue;  // an allocation page (GAM, SGAM, PFS, DCM, BCM, the file header): no unit's
+					}
+					LogFormat f;
+					f.unit = header.AllocationUnit();
+					f.lsn = header.lsn;
+					f.rowless = type == 2 || type == 10;  // an index page above the leaves or of a nonclustered index
+					const uint64_t key = static_cast<uint64_t>(extent.file) << 32 | page;
+					auto it = merged->formats.find(key);
+					if (it == merged->formats.end() || !(f.lsn <= it->second.lsn)) {
+						merged->formats[key] = f;
+						if (!f.rowless) {
+							carried[key] = std::make_pair(f.unit, f.lsn);
+						}
+					}
+				}
+			});
+		}
+	}
+	// A page a later record laid out again (its format no longer the copy's) is that record's, not the copy's.
+	std::unordered_map<uint64_t, std::vector<PagePointer>> extents;
+	std::unordered_map<uint64_t, std::pair<Lsn, PagePointer>> newest;  // unit -> its newest carried page
+	for (const auto &c : carried) {
+		auto f = merged->formats.find(c.first);
+		if (f != merged->formats.end() && f->second.unit == c.second.first && c.second.second <= f->second.lsn &&
+			f->second.lsn <= c.second.second) {
+			PagePointer p;
+			p.file = static_cast<uint16_t>(c.first >> 32);
+			p.page = static_cast<uint32_t>(c.first);
+			extents[c.second.first].push_back(p);
+			auto n = newest.find(c.second.first);
+			if (n == newest.end() || Less(n->second.first, c.second.second)) {
+				newest[c.second.first] = std::make_pair(c.second.second, p);
+			}
+		}
+	}
+	// A transaction open at the version's end that allocated for a unit whose carried pages it may have written (one at
+	// or after its BEGIN; with no BEGIN on the path, the base's FirstLSN): a minimally logged write leaves no record to
+	// undo it by (097), so the unit is unrecoverable, named. Allocation records carry their transaction (review of
+	// C2a).
+	std::map<uint64_t, std::string> unsafe;
+	for (const auto &t : merged->transactions) {
+		if (!t.second.Open()) {
+			continue;
+		}
+		auto allocated = merged->allocating.find(t.first);
+		if (allocated == merged->allocating.end()) {
+			continue;
+		}
+		const Lsn begin = t.second.begin.IsZero() ? path.front()->headers_->Set().first_lsn : t.second.begin;
+		for (uint64_t u : allocated->second) {
+			auto n = newest.find(u);
+			if (n == newest.end() || Less(n->second.first, begin) || unsafe.count(u)) {
+				continue;
+			}
+			unsafe.emplace(u, "page " + n->second.second.ToString() +
+								  ", written by a minimally logged operation (a log " +
+								  "backup's data section) at LSN " + n->second.first.ToDecimal() +
+								  ", may hold rows of a transaction open at the version's end (begun at " +
+								  begin.ToDecimal() + ", it allocated for the table), which no record lets undo");
+		}
+	}
+	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(
+		BufferManager::GetBufferManager(*context.db),
+		"backup file \"" + headers_->Path(headers_->families.front()->file) + "\": its log version's path"));
+	memory->Hold(merged->MemoryBytes() + carried.size() * 16);
+	std::lock_guard<std::mutex> guard(chain_lock_);
+	if (!chain_map_) {
+		chain_map_ = std::move(merged);
+		chain_extents_ = std::move(extents);
+		chain_unsafe_ = std::move(unsafe);
+		chain_memory_ = std::move(memory);
+	}
+	return *chain_map_;
 }
 
 namespace {
@@ -957,6 +1145,12 @@ bool OpenedBackup::HoldsReservations() const {
 	for (ColumnstoreSlot *slot : {&columnstore_, &recovered_columnstore_}) {
 		std::lock_guard<std::mutex> guard(slot->lock);
 		if (slot->memory) {
+			return true;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		if (chain_memory_) {
 			return true;
 		}
 	}
@@ -1223,15 +1417,11 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 	guard.unlock();
 	try {
 		try {
-			const auto &set = headers_->Set();
-			const auto &family = *headers_->families.front();
-			const LogMap &map = TailMap(context);
-			const size_t header = LogBlockHeaderBytes(set.software_major);
+			// Spec 090 C2a: a log version's, its path's files (D12, one record stream).
+			const RecoveryInput input = RecoveryInputOf(context);
+			const LogMap &map = *input.map;
 			const PageStore &store = *pages_->store;
-			TailBounds bounds;
-			bounds.first = set.first_lsn;
-			bounds.last = set.last_lsn;
-			bounds.checkpoint = set.checkpoint_lsn;
+			const TailBounds &bounds = input.bounds;
 			RecoveryPlan plan;
 			for (uint64_t u : key) {
 				plan.units[u] = stage->rows->units.at(u);
@@ -1241,10 +1431,10 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			for (const auto &d : plan.defining) {
 				read.push_back(d.first);
 			}
-			const uint64_t reading = MapRecordCursor::MemoryBound(false);  // its sources' blocks, before it reads
+			const uint64_t reading = ChainRecordCursor::MemoryBound(false);	 // its sources' blocks, before it reads
 			memory->Hold(reading);
-			MapRecordCursor cursor(family.Stream(), map, header, read, false);
-			const LogRecordSource next = [&cursor](LogRecord &r) { return cursor.Next(r); };
+			const auto cursor = input.Cursor(read, false);
+			const LogRecordSource next = [&cursor](LogRecord &r) { return cursor->Next(r); };
 			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &page_out, bool whatever_allocated) {
 				return whatever_allocated ? store.FetchAsCopied(file, page, page_out)
 										  : store.Fetch(file, page, page_out);
@@ -1261,11 +1451,10 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			// The instance's: the spilled pages go with the table into the entry (out->spilled), which outlives the
 			// statement and its connection (mssql_reserved_bytes.hpp).
 			BufferManager &buffers = BufferManager::GetBufferManager(*context.db);
-			const FuzzySummary &summary = Fuzzy(context);
 			uint64_t changed = 0;
 			uint64_t changed_bytes = 0;	 // their states' estimate: a PAGE unit's at PAGED_PAGE_STATE_BYTES
 			for (uint64_t u : key) {
-				const uint64_t pages = summary.ChangedPages(u);	 // estimated (PageSketch)
+				const uint64_t pages = input.ChangedPages(u);  // estimated (PageSketch), each file's summed
 				changed += pages;
 				changed_bytes += pages * (plan.units.at(u).paged ? PAGED_PAGE_STATE_BYTES : PAGE_STATE_BYTES);
 			}
@@ -1316,6 +1505,22 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			for (auto &f : state.formatted) {
 				if (std::binary_search(key.begin(), key.end(), f.first)) {
 					out->pages.formatted[f.first] = std::move(f.second);
+				}
+			}
+			if (IsLogVersion()) {
+				// Spec 090 C2a: its units' pages its log backups carry, laid out with no record (as the stage's): a
+				// table's own list is asked before the stage's (RecoveredPages::Formatted), so it holds them too.
+				std::lock_guard<std::mutex> chain(chain_lock_);
+				for (uint64_t u : key) {
+					auto e = chain_extents_.find(u);
+					if (e != chain_extents_.end()) {
+						auto &to = out->pages.formatted[u];
+						to.insert(to.end(), e->second.begin(), e->second.end());
+					}
+					auto unsafe = chain_unsafe_.find(u);
+					if (unsafe != chain_unsafe_.end()) {
+						out->unrecoverable.emplace(u, stage->rows->units.at(u).table + ": " + unsafe->second);
+					}
 				}
 			}
 			for (auto &u : state.unrecoverable) {
@@ -1411,9 +1616,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 	const auto &set = headers_->Set();
 	const auto &family = *headers_->families.front();
 	const std::string path = headers_->Path(family.file);
-	if (set.kind == BackupKind::Log) {
+	if (set.kind == BackupKind::Log && !IsLogVersion()) {
 		recovery_error_ = "backup file \"" + path + "\": restore mode recovers a data backup's own tail; a log " +
-						  "backup is not a state of the database";
+						  "backup alone is not a state of the database (a log version's path is: spec 090 D12)";
 		throw FormatError(recovery_error_);
 	}
 	const std::string tde = headers_->TdeLogRefusal();
@@ -1435,14 +1640,12 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			// Spec 090 PR 2 (D10), D11: pass 1 recovers the catalog's base tables and the allocation (the IAM pages'
 			// bits, the PFS bytes) -- their records alone, read again through the tail's log map --; the final catalog
 			// is read over them. A table's rows are recovered alone, when a statement binds it (RecoveredTableOf).
-			const LogMap &map = TailMap(context);  // the tail read once, whole, with its summary
-			const size_t header = LogBlockHeaderBytes(set.software_major);
+			// Spec 090 C2a: a log version's, its path's files (D12, one record stream).
+			const RecoveryInput input = RecoveryInputOf(context);  // each tail read once, whole, with its summary
+			const LogMap &map = *input.map;
 			memory->Hold(LOG_CURSOR_BYTES);
 			const PageStore &store = *pages_->store;
-			TailBounds bounds;
-			bounds.first = set.first_lsn;
-			bounds.last = set.last_lsn;
-			bounds.checkpoint = set.checkpoint_lsn;
+			const TailBounds &bounds = input.bounds;
 			uint64_t held = 0;	// what is held beside the state as it grows
 			auto grow = [&context, &memory, &held](uint64_t bytes) {
 				if (context.IsInterrupted()) {
@@ -1493,10 +1696,10 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			for (const auto &g : catalog_plan.guarded) {
 				catalog_units.push_back(g.first);  // not recovered, but whether the tail changed its rows is told
 			}
-			held = MapRecordCursor::MemoryBound(true);	// its sources' blocks, before it reads, beside the state
+			held = ChainRecordCursor::MemoryBound(true);  // its sources' blocks, before it reads, beside the state
 			memory->Hold(LOG_CURSOR_BYTES + held);
-			MapRecordCursor catalog_cursor(family.Stream(), map, header, catalog_units, true);
-			const LogRecordSource catalog_next = [&catalog_cursor](LogRecord &r) { return catalog_cursor.Next(r); };
+			const auto catalog_cursor = input.Cursor(catalog_units, true);
+			const LogRecordSource catalog_next = [&catalog_cursor](LogRecord &r) { return catalog_cursor->Next(r); };
 			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
 				return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
 			};
@@ -1504,6 +1707,15 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			ctx.map = &map;
 			RecoveredState catalog = RecoverRecords(catalog_next, fetch, bounds, catalog_plan, grow, &ctx);
 			render(catalog, out->pages);  // pass 1's parsed pages given back as rendered
+			if (IsLogVersion()) {
+				// Spec 090 C2a: the pages its log backups carry, laid out with no record (097's point 1): a unit made
+				// in a bulk-logged window has its IAM page laid out there, so its chain ends before them.
+				std::lock_guard<std::mutex> chain(chain_lock_);
+				for (const auto &u : chain_extents_) {
+					auto &to = out->pages.formatted[u.first];
+					to.insert(to.end(), u.second.begin(), u.second.end());
+				}
+			}
 			// A catalog table pass 1 could not recover -- a unit of it failed, or a guarded one whose rows the tail
 			// changed (one it did not change is exact as copied) -- is read as copied where the DDL guard covers it
 			// (each table's recovery names the tables its changes touch); any other is refused where the final catalog
@@ -1645,9 +1857,14 @@ void OpenedBackup::ReleaseReservations() const {
 	std::unique_ptr<ReservedBytes> recovered_columnstore;
 	std::unique_ptr<ReservedBytes> recovery;
 	std::unique_ptr<ReservedBytes> tables;
+	std::unique_ptr<ReservedBytes> chain;
 	{
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
 		tail = std::move(fuzzy_memory_);
+	}
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		chain = std::move(chain_memory_);
 	}
 	{
 		std::lock_guard<std::mutex> guard(columnstore_.lock);
@@ -1776,6 +1993,12 @@ bool OpenedBackup::Reweigh() {
 			bytes += t.second->MemoryBytes();
 		}
 	}
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		if (chain_map_) {
+			bytes += chain_map_->MemoryBytes();
+		}
+	}
 	bytes += fuzziness_.MemoryBytes();
 	return estimate_.exchange(bytes, std::memory_order_relaxed) != bytes;
 }
@@ -1843,6 +2066,31 @@ size_t UnitPageCache::MemoryBytes() {
 		bytes += sizeof(unit) + unit.second->capacity() * sizeof(PagePointer);
 	}
 	return bytes;
+}
+
+//! Spec 090 C2a: `log` continues the path of the version `below` ends (a full or differential, or a log version): a log
+//! backup of the same database and recovery fork that begins at or before where `below` ends and ends at or past it
+//! (C1's history chose the path; this checks the files opened are its).
+static void CheckLogOver(const OpenedHeaders &below, const OpenedHeaders &log) {
+	const auto &b = below.Set();
+	const auto &l = log.Set();
+	const std::string below_name = "\"" + below.Path(below.families.front()->file) + "\"";
+	const std::string log_name = "\"" + log.Path(log.families.front()->file) + "\"";
+	if (l.kind != BackupKind::Log) {
+		throw FormatError(log_name + " is not a log backup, so it is not on a log version's path");
+	}
+	if (!b.family_guid.IsZero() && !l.family_guid.IsZero() && b.family_guid.bytes != l.family_guid.bytes) {
+		throw FormatError("the log backup " + log_name + " is of another database than " + below_name);
+	}
+	if (b.recovery_fork_id.bytes != l.recovery_fork_id.bytes || l.HasForkPoint()) {
+		throw FormatError("the log backup " + log_name + " is not on the recovery fork of " + below_name +
+						  ": a restore lies between them");
+	}
+	if (!(l.first_lsn <= b.last_lsn) || !(b.last_lsn <= l.last_lsn)) {
+		throw FormatError("the log backup " + log_name + " (LSN " + l.first_lsn.ToDecimal() + " to " +
+						  l.last_lsn.ToDecimal() + ") does not continue " + below_name + ", which ends at " +
+						  b.last_lsn.ToDecimal());
+	}
 }
 
 void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff) {
@@ -1921,11 +2169,11 @@ static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBac
 }
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
-										  const std::vector<std::string> &diff, bool strict_layout);
+										  const std::vector<std::string> &diff, bool strict_layout,
+										  const LogSteps &logs = LogSteps());
 
 void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history, const HistoryVersion &version,
 					   const std::string &name, bool attached) {
-	const OpenedBackup *full = opened.Base() ? opened.Base().get() : &opened;
 	auto check = [&](const OpenedBackup &backup, const HistoryBackup &expected) {
 		const auto &headers = backup.Headers();
 		for (size_t i = 0; i < expected.paths.size(); i++) {
@@ -1952,9 +2200,16 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 			}
 		}
 	};
+	// Spec 090 C2a: a log version's log backups, the last first, each over the one before it on its path.
+	const OpenedBackup *data = &opened;
+	for (size_t i = version.logs.size(); i-- > 0;) {
+		check(*data, history.backups[version.logs[i]]);
+		data = data->Base().get();
+	}
+	const OpenedBackup *full = data->Base() ? data->Base().get() : data;
 	check(*full, history.backups[version.full]);
 	if (version.IsDifferential()) {
-		check(opened, history.backups[version.diff]);
+		check(*data, history.backups[version.diff]);
 	}
 }
 
@@ -1995,11 +2250,12 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 								  (unsigned long long)count, (long long)number);
 		}
 		const auto &version = history.versions[number - 1];
-		if (!BackupHistory::Readable(version)) {
-			// Spec 090 C1: listed, its base and path known; recovered by chain mode from C2a on.
+		if (!history.Readable(version)) {
+			// Spec 090 C2a (owner, 2026-12-18): its state is its path's recovered, so it is read under recovery only.
 			throw BinderException(
-				"%s: version %lld is the state at the end of the log backup \"%s\", which is not read yet (spec 090 "
-				"chain mode); the full and differential versions are (mssql_backup_snapshots lists them)",
+				"%s: version %lld is the state at the end of the log backup \"%s\", read under recovery only (an "
+				"ATTACH with recovery true; over files, a scan's or a listing's recovery := true); without it the full "
+				"and differential versions are (mssql_backup_snapshots lists them)",
 				what, (long long)number, history.Last(version).paths.front());
 		}
 		return static_cast<uint64_t>(number);
@@ -2012,10 +2268,10 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 	if (when == timestamp_t::infinity()) {
 		return latest;
 	}
-	// The first version that can be read: a log version is not yet (BackupHistory::Readable).
+	// The first version that can be read: a log version under recovery only (BackupHistory::Readable).
 	const HistoryVersion *first_read = &history.versions.front();
 	for (const auto &v : history.versions) {
-		if (BackupHistory::Readable(v)) {
+		if (history.Readable(v)) {
 			first_read = &v;
 			break;
 		}
@@ -2119,7 +2375,8 @@ void ResolveLayout(ClientContext &context, const vector<std::string> &paths, Bac
 }
 
 //! The version `at` names in the history of the files on `paths`: its full and differential paths into
-//! `paths` / `diff`, the history and the version kept to check the files opened next against them.
+//! `paths` / `diff` -- a log version's log backups into `logs` (spec 090 C2a) --, the history and the version kept to
+//! check the files opened next against them.
 struct ChosenVersion {
 	BackupHistory history;
 	HistoryVersion version;
@@ -2127,7 +2384,7 @@ struct ChosenVersion {
 };
 
 static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::string> &paths,
-									std::vector<std::string> &diff, const BackupAt &at) {
+									std::vector<std::string> &diff, LogSteps &logs, const BackupAt &at) {
 	if (!diff.empty()) {
 		throw BinderException(
 			"mssql backup: version := / as_of := pick a version of the files' history: diff := "
@@ -2136,12 +2393,16 @@ static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::str
 	ChosenVersion chosen;
 	chosen.name = "the backups \"" + paths.front() + "\"";
 	chosen.history = ReadBackupHistory(context, paths);
+	chosen.history.logs_readable = at.recovery == 1;  // spec 090 C2a: a log version under recovery only
 	LogHistorySkipped(context, chosen.name, chosen.history);
 	const auto number = ResolveVersion(chosen.history, context, at, chosen.name);
 	chosen.version = chosen.history.versions[number - 1];
 	paths = chosen.history.backups[chosen.version.full].paths;
 	if (chosen.version.IsDifferential()) {
 		diff = chosen.history.backups[chosen.version.diff].paths;
+	}
+	for (size_t step : chosen.version.logs) {
+		logs.push_back(chosen.history.backups[step].paths);
 	}
 	return chosen;
 }
@@ -2163,8 +2424,9 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 	}
 	if (at.IsSet()) {
 		// The files opened must be the ones the history chose (review of #579: one replaced meanwhile).
-		const auto chosen = PathsOfVersion(context, paths, diff, at);
-		auto opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
+		LogSteps logs;
+		const auto chosen = PathsOfVersion(context, paths, diff, logs, at);
+		auto opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), logs);
 		CheckVersionFiles(*opened.backup, chosen.history, chosen.version, chosen.name, false);
 		return opened;
 	}
@@ -2253,8 +2515,56 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 	return opened;
 }
 
+//! Spec 090 C2a: the log backup on `log` over `below` -- the version before it on a log version's path, opened for the
+//! statement --: its own files, its entry in the ObjectCache keyed by every file of the path (the version below its
+//! base), its place on the path checked (CheckLogOver). As a differential over its full (OpenOverlay).
+static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement below,
+									  const std::vector<std::string> &log) {
+	const bool strict = below.backup->StrictLayout();
+	OpenedForStatement opened;
+	opened.files.reset(
+		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(log.begin(), log.end()))));
+	auto &cache = ObjectCache::GetObjectCache(context);
+	const std::string log_key = CacheKey(*opened.files, strict);
+	if (!below.cache_key.empty() && !log_key.empty()) {
+		opened.cache_key = "mssql_backup_log:" + below.cache_key + '\x1d' + log_key;
+		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
+		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
+			opened.backup = nullptr;
+		}
+	}
+	if (opened.backup && opened.backup->Base() != below.backup) {
+		// Built over another entry of the version below (evicted since and built again): the statement's chain binds
+		// every level of the one it opened, so this one is built anew over it and replaces the cached one (an
+		// overlay's adopts its full's instead, OpenOverlay, which has no deeper level to bind; review of C2a).
+		opened.backup = nullptr;
+	}
+	if (!opened.backup) {
+		auto headers = ReadBackupHeaders(*opened.files);
+		CheckLogOver(below.backup->Headers(), *headers);
+		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), below.backup, strict);
+		if (!opened.cache_key.empty()) {
+			opened.backup->Reweigh();
+			PutInCache(cache, opened.cache_key, opened.backup);
+		}
+	}
+	opened.binding = BindingFor(opened.backup->Headers(), *opened.files);
+	opened.base.reset(new OpenedForStatement(std::move(below)));
+	opened.binding.also = &opened.base->binding;
+	return opened;
+}
+
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
-										  const std::vector<std::string> &diff, bool strict_layout) {
+										  const std::vector<std::string> &diff, bool strict_layout,
+										  const LogSteps &logs) {
+	if (!logs.empty()) {
+		// Spec 090 C2a: a log version, its log backups each over the version before it.
+		OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout);
+		for (const auto &log : logs) {
+			opened = OpenLogOver(context, std::move(opened), log);
+		}
+		return opened;
+	}
 	if (!diff.empty()) {
 		return OpenOverlay(context, OpenBackupFiles(context, paths, std::vector<std::string>(), strict_layout), diff);
 	}
@@ -2370,8 +2680,9 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 	}
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
 	if (at.IsSet()) {
-		const auto chosen = PathsOfVersion(context, paths, diff, at);
-		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
+		LogSteps logs;
+		const auto chosen = PathsOfVersion(context, paths, diff, logs, at);
+		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), logs);
 		CheckVersionFiles(*catalog->opened.backup, chosen.history, chosen.version, chosen.name, false);
 	} else {
 		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
@@ -2400,13 +2711,18 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery, bool sweep) {
+	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery, bool sweep,
+	const LogSteps &logs) {
+	if (!logs.empty() && !recovery) {
+		// Spec 090 C2a (owner, 2026-12-18): a log version's state is its path's recovered; never its base's copy.
+		throw FormatError("a log version is read under recovery only (ATTACH ... recovery true)");
+	}
 	auto attached = std::make_shared<AttachedBackup>();
 	attached->name = name;
 	attached->layout_given = layout_given;
 	attached->sweep = sweep;
 	attached->wants_schema = std::move(wants_schema);
-	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout);
+	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout, logs);
 	BindFiles bound(opened.binding);
 	opened.backup->EnsureTables(context, sweep);
 	if (!opened.cache_key.empty() && opened.backup->Reweigh()) {
@@ -2435,6 +2751,10 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 			} catch (FileChangedError &) {
 				throw;
 			} catch (FormatError &) {
+				if (!logs.empty()) {
+					// Spec 090 C2a: a log version has no copy's catalog of its own time to fall back to.
+					throw;
+				}
 				stage = nullptr;  // kept by the entry, said again where a statement asks for recovery
 			}
 		}
@@ -2468,8 +2788,9 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 		}
 	} catch (FormatError &e) {
 		throw FormatError("backup file \"" + paths.front() + "\"" +
-						  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") + ": " +
-						  WithoutPrefix(e));
+						  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") +
+						  (logs.empty() ? std::string() : " and the log backups to \"" + logs.back().front() + "\"") +
+						  ": " + WithoutPrefix(e));
 	}
 	// The schemas a listing of the attached backup shows are the filter's too.
 	FilterModel(*model, nullptr, attached->wants_schema);

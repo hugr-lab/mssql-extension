@@ -804,10 +804,17 @@ SELECT count(*) FROM b.dbo.orders AT (TIMESTAMP => TIMESTAMP '2026-11-17 15:30')
 Each full backup is a version, and so is each differential over a full among the files, numbered from
 1 in the order they finished (two in one second by their last LSN). So is each log backup reachable from
 one of them: its base is the nearest full or differential that ends at or before it, and from there the
-log backups run without a gap (each begins where the one before ends) up to it. Such a version is listed
-already and not yet read: reading the state at a log backup's end -- the log recovered over its base --
-is the next step, and until then `AT (VERSION => n)` of one is refused by name, while the default
-version and `AT (TIMESTAMP => t)` keep to the full and differential versions. `AT (VERSION => n)` reads
+log backups run without a gap (each begins where the one before ends) up to it. Its state is the one
+`RESTORE … WITH NORECOVERY` of its base and each log backup of its path, `WITH RECOVERY` at the last,
+gives: the log of the path redone over the base's pages, one log across the files, and the transactions
+open at its end undone (see [Reading a table as RESTORE gives it](#reading-a-table-as-restore-gives-it)).
+So it is read under recovery only -- an attached history's `recovery true`, or over files a scan's or a
+listing's `recovery := true` --, and then the default version and `AT (TIMESTAMP => t)` reach it too (when
+the latest cannot be recovered, a TDE database's log, the default is the latest full or differential, with a
+WARNING); without recovery it is listed and refused by name, and they keep to the full and differential
+versions. A table recovery cannot make exact in it is refused by name, never read as its base's copy. A log backup taken under `BULK_LOGGED` carries
+the pages its minimally logged operations wrote (`SELECT … INTO`, `INSERT … WITH (TABLOCK)`), which its log
+has no record of: they are read from it, as a differential's pages are over its full. `AT (VERSION => n)` reads
 the n-th -- a place among the versions of the files listed now, not a name to keep (to name a state
 later keep its backups, as `snapshot_version` does: below); `AT (TIMESTAMP => t)` the last one finished
 at or before `t`, in whole seconds, compared with the backups' times as `RESTORE HEADERONLY` gives them:

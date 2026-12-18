@@ -1,0 +1,112 @@
+# name: test/sql/backup/mssql_backup_log_version.test
+# description: a log version recovered: its base, then the log backups of its path read as one log (spec 090 C2a, D12)
+# group: [mssql]
+#
+# test/data/backup/bulk_logged (test/backup/gen/bulk_logged.sql, SQL Server 2022): bl_full (base: 2000 rows, heap
+# empty); a bulk-logged window -- SELECT ... INTO dbo.loaded (2500 rows) and INSERT INTO dbo.heap WITH (TABLOCK) (2500
+# rows), both minimally logged, their pages carried only by the log backups' data sections, and an UPDATE of every
+# tenth base row ('(bulk window)'), fully logged --; bl_log_bulk_copy (a copy-only log backup of the window,
+# compressed) and bl_log_bulk (its log backup); then an UPDATE of every seventh base row ('(after)') and bl_log.
+# Versions: 1 the full, 2 bl_log_bulk_copy (its own), 3 bl_log_bulk, 4 bl_log over bl_log_bulk. A log version is read
+# under recovery only (owner, 2026-12-18); without it, mssql_backup_bulk_logged.test.
+
+require mssql
+
+statement ok
+ATTACH 'test/data/backup/bulk_logged/*.[bt][ar][kn]' AS bl (TYPE mssql_backup, history true, recovery true);
+
+# Under recovery the latest version is the last log backup's (is_default).
+query ITT
+SELECT snapshot_id, backup_type, is_default FROM bl.snapshots() ORDER BY snapshot_id;
+----
+1	full	false
+2	log	false
+3	log	false
+4	log	true
+
+# The full: no load yet.
+query II
+SELECT (SELECT count(*) FROM bl.dbo.base AT (VERSION => 1)), (SELECT count(*) FROM bl.dbo.heap AT (VERSION => 1));
+----
+2000	0
+
+# Each log version: the bulk loads' rows from the log backups' own pages (no record of them in the log), the
+# window's UPDATE redone; the copy-only log backup a version of its own, the same state.
+query IIIII
+SELECT 2, (SELECT count(*) FROM bl.dbo.loaded AT (VERSION => 2)), (SELECT count(*) FROM bl.dbo.heap AT (VERSION => 2)),
+       (SELECT count(*) FROM bl.dbo.base AT (VERSION => 2) WHERE v LIKE '% (bulk window)%'),
+       (SELECT count(*) FROM bl.dbo.base AT (VERSION => 2) WHERE v LIKE '% (after)')
+UNION ALL
+SELECT 3, (SELECT count(*) FROM bl.dbo.loaded AT (VERSION => 3)), (SELECT count(*) FROM bl.dbo.heap AT (VERSION => 3)),
+       (SELECT count(*) FROM bl.dbo.base AT (VERSION => 3) WHERE v LIKE '% (bulk window)%'),
+       (SELECT count(*) FROM bl.dbo.base AT (VERSION => 3) WHERE v LIKE '% (after)')
+UNION ALL
+SELECT 4, (SELECT count(*) FROM bl.dbo.loaded AT (VERSION => 4)), (SELECT count(*) FROM bl.dbo.heap AT (VERSION => 4)),
+       (SELECT count(*) FROM bl.dbo.base AT (VERSION => 4) WHERE v LIKE '% (bulk window)%'),
+       (SELECT count(*) FROM bl.dbo.base AT (VERSION => 4) WHERE v LIKE '% (after)')
+ORDER BY 1;
+----
+2	2500	2500	200	0
+3	2500	2500	200	0
+4	2500	2500	200	285
+
+# Without AT: the latest, version 4.
+query II
+SELECT count(*), sum(CASE WHEN v LIKE '% (after)' THEN 1 ELSE 0 END) FROM bl.dbo.base;
+----
+2000	285
+
+# The loaded rows as written: 'loaded <i> ' and 150 x.
+query ITI
+SELECT id, left(v, 12), length(v) FROM bl.dbo.loaded AT (VERSION => 4) WHERE id IN (1, 2500) ORDER BY id;
+----
+1	loaded 1 xxx	159
+2500	loaded 2500 	162
+
+# The tables listing of a log version: the tables its recovered catalog holds.
+query T
+SELECT table_name FROM bl.tables(version := 3) WHERE NOT is_ms_shipped ORDER BY table_name;
+----
+base
+heap
+loaded
+
+# Over the files, a log version with recovery := true; without it, refused by name.
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/bulk_logged/*.[bt][ar][kn]', 'dbo', 'loaded', version := 4,
+                                       recovery := true);
+----
+2500
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/bulk_logged/*.[bt][ar][kn]', 'dbo', 'loaded', version := 4,
+                                       recovery := false);
+----
+read under recovery only
+
+# Over the attached name with recovery := false: its pages as copied are its base's, another time's -- refused.
+statement error
+SELECT count(*) FROM mssql_backup_scan('bl', 'dbo', 'base', version := 4, recovery := false);
+----
+read under recovery only
+
+# The change listing between log versions is spec 090's C3, refused by name until then.
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('bl', 'dbo', 'base', start_version := 3, end_version := 4);
+----
+changes between log versions are not listed yet
+
+statement ok
+DETACH bl
+
+# The samples: log.trn ends where diff.bak does (no change between them), so its version over the differential holds
+# the differential's rows.
+statement ok
+ATTACH 'test/data/backup/*.[bt][ar][kn]' AS h (TYPE mssql_backup, history true, recovery true);
+
+query TTI
+SELECT (SELECT backup_type FROM h.snapshots() WHERE is_default),
+       (SELECT count(*) FROM h.items) = (SELECT count(*) FROM h.items AT (VERSION => 6)),
+       (SELECT count(*) FROM (SELECT id FROM h.items EXCEPT SELECT id FROM h.items AT (VERSION => 6)));
+----
+log	true	0
