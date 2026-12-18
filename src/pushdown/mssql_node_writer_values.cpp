@@ -384,6 +384,11 @@ bool NodeWriter::WriteFunctionValue(const FunctionExpression &fn, Operand &out) 
 	if (IsSpatialFunctionName(StringUtil::Lower(name))) {
 		return WriteSpatialFunction(fn, out);
 	}
+	DatePartSpecifier part;
+	const ParsedExpression *part_arg = nullptr;
+	if (DatePartCallOf(fn, part, part_arg)) {
+		return WriteDatePart(fn, out);
+	}
 	AggregateKind aggregate;
 	if (AggregateFor(name, aggregate)) {
 		return WriteAggregateCall(fn, aggregate, out);
@@ -928,6 +933,26 @@ bool NodeWriter::WriteComparison(const ComparisonExpression &cmp, std::string &s
 									 {left ? &cmp.Right() : &cmp.Left()},
 									 cmp.GetExpressionType() == ExpressionType::COMPARE_NOTEQUAL, sql);
 	}
+	// #515: a year against a constant, as a range on the column (an index on it is sought).
+	for (int side = 0; side < 2; side++) {
+		const auto &call = side == 0 ? cmp.Left() : cmp.Right();
+		const auto &other = side == 0 ? cmp.Right() : cmp.Left();
+		const auto comparison = side == 0 ? cmp.GetExpressionType() : FlipComparisonExpression(cmp.GetExpressionType());
+		const ParsedExpression *arg = nullptr;
+		int64_t constant;
+		std::vector<YearSpan> spans;
+		if (YearCallArgument(call, arg) && IntegerLiteralOf(other, constant) &&
+			YearSpansOf(comparison, constant, spans)) {
+			bool written;
+			if (!WriteYearSpans(*arg, spans, sql, written)) {
+				return false;
+			}
+			if (written) {
+				return true;
+			}
+			break;
+		}
+	}
 	Operand left;
 	Operand right;
 	if (!WriteValue(cmp.Left(), left) || !WriteValue(cmp.Right(), right)) {
@@ -957,6 +982,29 @@ bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 	}
 	if (children.size() < 2 || !ExpressionVocabulary::InListFits(children.size() - 1)) {
 		return Veto("an IN list of " + std::to_string(children.size() - 1) + " items");
+	}
+	// #515: a year in a list of integers, as ranges on the column (NOT IN as the years around them).
+	const ParsedExpression *year_arg = nullptr;
+	if (YearCallArgument(*children[0], year_arg)) {
+		std::vector<int64_t> years;
+		for (idx_t i = 1; i < children.size(); i++) {
+			int64_t year;
+			if (!IntegerLiteralOf(*children[i], year)) {
+				break;
+			}
+			years.push_back(year);
+		}
+		std::vector<YearSpan> spans;
+		if (years.size() == children.size() - 1 &&
+			YearSpansIn(years, op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN, spans)) {
+			bool written;
+			if (!WriteYearSpans(*year_arg, spans, sql, written)) {
+				return false;
+			}
+			if (written) {
+				return true;
+			}
+		}
 	}
 	Operand operand;
 	if (!WriteValue(*children[0], operand)) {
@@ -988,6 +1036,21 @@ bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 }
 
 bool NodeWriter::WriteBetween(const BetweenExpression &between, std::string &sql) {
+	// #515: a year between two integers, as a range on the column.
+	const ParsedExpression *year_arg = nullptr;
+	int64_t low;
+	int64_t high;
+	std::vector<YearSpan> spans;
+	if (YearCallArgument(between.Input(), year_arg) && IntegerLiteralOf(between.LowerBound(), low) &&
+		IntegerLiteralOf(between.UpperBound(), high) && YearSpansBetween(low, true, high, true, spans)) {
+		bool written;
+		if (!WriteYearSpans(*year_arg, spans, sql, written)) {
+			return false;
+		}
+		if (written) {
+			return true;
+		}
+	}
 	Operand input;
 	if (!WriteValue(between.Input(), input)) {
 		return false;

@@ -16,11 +16,13 @@
 
 #include "catalog/mssql_column_info.hpp"
 #include "pushdown/mssql_sql_writer.hpp"
+#include "pushdown/mssql_year_range.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 
 #include <deque>
 
+#include "duckdb/common/enums/date_part_specifier.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -83,6 +85,17 @@ bool IsSpatialFunctionName(const std::string &lower_name);
 //! A call in DuckDB's own namespace: unqualified, or the rewriter's "system".main -- never a schema's function
 //! of the same name (`dbo.st_x(g)`, a server UDF the writer must not replace with a method).
 bool IsBuiltinCall(const FunctionExpression &fn);
+
+//! #515: a date-part call the writer maps -- year / month / day / hour / minute / second (`dayofmonth` too), or
+//! date_part / datepart with a constant part naming one -- and its argument. False for anything else, a call
+//! qualified by a schema included.
+bool DatePartCallOf(const FunctionExpression &fn, DatePartSpecifier &part, const ParsedExpression *&arg);
+
+//! #515: the argument of `year(x)` / `date_part('year', x)` / `extract(year FROM x)`; false for anything else.
+bool YearCallArgument(const ParsedExpression &expr, const ParsedExpression *&arg);
+
+//! #515: an integer literal (`2026`, `-5`).
+bool IntegerLiteralOf(const ParsedExpression &expr, int64_t &out);
 
 //! Spec 094 P2b: one operand of a spatial predicate -- a geometry / geography column (a geography in its planar
 //! form) or a constant shape (a geometry parameter).
@@ -583,6 +596,20 @@ private:
 	//! Spec 094 P4 (D5, X5): ST_X / ST_Y (NULL where DuckDB raises on a non-point: recorded as a division's NULL is,
 	//! vetoed in a condition) and ST_IsEmpty as values of a geometry / geography column, a curve / FullGlobe NULL.
 	bool WriteSpatialFunction(const FunctionExpression &fn, Operand &out);
+	//! #515: a date part of a date / datetime / smalldatetime / datetime2 column as a value, BIGINT as DuckDB's:
+	//! `CAST(YEAR(x) AS bigint)`, MONTH / DAY, DATEPART(HOUR | MINUTE | SECOND, x) -- not of a date (9810), not of a
+	//! datetimeoffset (the session TimeZone's in DuckDB), not of a datetime2(7) read as TIMESTAMP_NS (#806)
+	//! (mssql_node_writer_dates.cpp).
+	bool WriteDatePart(const FunctionExpression &fn, Operand &out);
+	//! The column a date part takes, with its years; vetoes what WriteDatePart does not take.
+	bool DatePartColumn(const ParsedExpression &arg, DatePartSpecifier part, Operand &column, YearColumn &years);
+	//! #515: the year of `arg` within the spans as a range on the column, its bounds declared as the column is
+	//! (midnight on 1 January, exact there), so the server seeks an index on it. `written` false when no value of
+	//! the column's type lies in the spans: the caller writes the function form. False: vetoed.
+	bool WriteYearSpans(const ParsedExpression &arg, const std::vector<YearSpan> &spans, std::string &sql,
+						bool &written);
+	//! A constant of a declaration the vocabulary does not choose (a year bound): `@pN` or `CAST(literal AS …)`.
+	std::string TypedParameter(const std::string &declaration, const Value &value);
 	//! ST_GeometryType(column) = / <> / IN / NOT IN type names, as a condition: the type from the stored value's WKB
 	//! (STGeometryType() refuses an invalid shape) -- POINT EMPTY by its stored first shape --, the names exactly the
 	//! spatial extension's labels (anything else not sent: DuckDB compares exactly, and answers it).

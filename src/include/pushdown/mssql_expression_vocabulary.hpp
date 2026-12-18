@@ -125,8 +125,9 @@ public:
 	static bool IsTransparentCast(const LogicalType &source, const LogicalType &target);
 	//! The date-part extractors of the function table.
 	static bool IsDatePartFunction(const std::string &name);
-	//! A cast between naive-timestamp precisions, which a date part does not
-	//! see (spec 070 W1): strippable under a date-part function only.
+	//! A cast between naive-timestamp precisions to the same or a finer unit,
+	//! which a date part does not see (spec 070 W1): strippable under a
+	//! date-part function only. One to a coarser unit rounds (#515).
 	static bool IsNaiveTimestampCast(const LogicalType &source, const LogicalType &target);
 	//! The mapping for `name` applied to arguments of `arg_types`, or null with
 	//! the reason: unmapped, wrong arity, `%` on a non-integer (8117), a date

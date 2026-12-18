@@ -14,6 +14,7 @@
 #include "codec/datetime_codec.hpp"
 #include "codec/literal_format.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
+#include "duckdb/common/enums/date_part_specifier.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/geometry.hpp"
@@ -33,6 +34,7 @@
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
 #include "pushdown/mssql_vector_distance.hpp"
+#include "pushdown/mssql_year_range.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/function_mapping.hpp"
@@ -1734,6 +1736,119 @@ bool FilterEncoder::EncodeSpatialPredicate(const BoundFunctionExpression &expr, 
 	return true;
 }
 
+//===----------------------------------------------------------------------===//
+// #515: a year compared with constants, as a range on the column
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+//! `year(x)` (or `date_part('year', x)`) of a date / datetime / smalldatetime / datetime2 column of the scan: the
+//! column's expression -- DuckDB's precision cast over a datetime2 stripped, as for any date part -- and its years.
+//! DuckDB's own MonotonePreimageRule already turns `year(x) <op> c` into a range for a DATE / TIMESTAMP column; what
+//! reaches here is the rest: `extract(year …)`, and a datetime2 read as TIMESTAMP_MS / TIMESTAMP_NS.
+bool YearCallOf(const Expression &expr, const ExpressionEncodeContext &ctx, const Expression *&column_expr,
+				YearColumn &column) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	const auto &fn = expr.Cast<BoundFunctionExpression>();
+	const auto name = StringUtil::Lower(fn.Function().GetName().GetIdentifierName());
+	const auto &children = fn.GetChildren();
+	const Expression *arg = nullptr;
+	bool rounded = false;
+	if (name == "year" && children.size() == 1) {
+		arg = children[0].get();
+	} else if ((name == "date_part" || name == "datepart") && children.size() == 2 &&
+			   children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		const auto &part = children[0]->Cast<BoundConstantExpression>().GetValue();
+		DatePartSpecifier specifier;
+		if (part.IsNull() || part.type().id() != LogicalTypeId::VARCHAR ||
+			!TryGetDatePartSpecifier(StringValue::Get(part), specifier) || specifier != DatePartSpecifier::YEAR) {
+			return false;
+		}
+		arg = children[1].get();
+	} else {
+		return false;
+	}
+	if (BoundCastExpression::IsCast(*arg)) {
+		const auto &cast_fn = arg->Cast<BoundFunctionExpression>();
+		const auto &cast_child = BoundCastExpression::Child(cast_fn);
+		const auto &source = cast_child.GetReturnType();
+		const auto &target = BoundCastExpression::TargetType(cast_fn);
+		// TIMESTAMP_NS to TIMESTAMP rounds: YearColumn::rounds_from_nanoseconds moves the bounds with it.
+		const bool rounds = source.id() == LogicalTypeId::TIMESTAMP_NS && target.id() == LogicalTypeId::TIMESTAMP;
+		if (!rounds && !ExpressionVocabulary::IsNaiveTimestampCast(source, target)) {
+			return false;
+		}
+		rounded = rounds;
+		arg = &cast_child;
+	}
+	const auto *info = ColumnRefInfo(*arg, ctx);
+	if (!info || !YearColumnOf(*info, column)) {
+		return false;
+	}
+	if (!rounded) {
+		// date_part / extract bind TIMESTAMP_NS itself and truncate: the year of the stored value, midnight bounds.
+		column.rounds_from_nanoseconds = false;
+	}
+	column_expr = arg;
+	return true;
+}
+
+//! A non-NULL integer constant.
+bool YearConstantOf(const Expression &expr, int64_t &out) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || !value.type().IsIntegral()) {
+		return false;
+	}
+	const auto as_bigint = value.DefaultTryCastAs(LogicalType::BIGINT, nullptr, true);
+	if (!as_bigint) {
+		return false;
+	}
+	out = as_bigint->GetValue<int64_t>();
+	return true;
+}
+
+//! The column within the years, its bounds declared as the column is (midnight is exact in each declaration).
+bool EncodeYearSpans(const Expression &column_expr, const YearColumn &column, const std::vector<YearSpan> &spans,
+					 const ExpressionEncodeContext &ctx, ExpressionEncodeResult &out) {
+	auto column_ctx = ctx.child();
+	const auto column_sql = EncodeValueExpression(column_expr, column_ctx);
+	if (!column_sql.supported) {
+		return false;
+	}
+	const auto bound = [&](const Value &value) -> std::string {
+		const auto literal = ExpressionVocabulary::ValueToSQLLiteral(value, value.type());
+		if (ctx.params && ctx.params->params.size() < SqlParamSet::MAX_PARAMS) {
+			return "@" + ctx.params->Add(column.declaration, literal, value);
+		}
+		return "CAST(" + literal + " AS " + column.declaration + ")";
+	};
+	std::string sql;
+	if (!YearSpansSql(column, column_sql.sql, spans, bound, sql)) {
+		return false;
+	}
+	MSSQL_FILTER_DEBUG_LOG(2, "EncodeYearSpans: %s", sql.c_str());
+	out = {sql, true};
+	return true;
+}
+
+//! `year(x) <comparison> c`.
+bool EncodeYearComparison(const Expression &year_side, ExpressionType comparison, const Expression &constant_side,
+						  const ExpressionEncodeContext &ctx, ExpressionEncodeResult &out) {
+	const Expression *column_expr = nullptr;
+	YearColumn column;
+	int64_t constant;
+	std::vector<YearSpan> spans;
+	return YearCallOf(year_side, ctx, column_expr, column) && YearConstantOf(constant_side, constant) &&
+		   YearSpansOf(comparison, constant, spans) && EncodeYearSpans(*column_expr, column, spans, ctx, out);
+}
+
+}  // namespace
+
 ExpressionEncodeResult FilterEncoder::EncodeComparisonExpression(const BoundFunctionExpression &expr,
 																 const ExpressionEncodeContext &ctx) {
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeComparisonExpression: type=%d", (int)expr.GetExpressionType());
@@ -1747,6 +1862,13 @@ ExpressionEncodeResult FilterEncoder::EncodeComparisonExpression(const BoundFunc
 		EncodeDistanceComparison(right, FlipComparisonExpression(expr.GetExpressionType()), left, ctx,
 								 distance_result)) {
 		return distance_result;
+	}
+
+	// #515: a year against a constant, as a range on the column (an index on it is sought).
+	ExpressionEncodeResult year_result;
+	if (EncodeYearComparison(left, expr.GetExpressionType(), right, ctx, year_result) ||
+		EncodeYearComparison(right, FlipComparisonExpression(expr.GetExpressionType()), left, ctx, year_result)) {
+		return year_result;
 	}
 
 	// Check for rowid equality: rowid = value (Spec 001-pk-rowid-semantics)
@@ -1921,6 +2043,26 @@ ExpressionEncodeResult FilterEncoder::EncodeOperatorExpression(const BoundOperat
 		for (idx_t i = 1; i < children.size(); i++) {
 			list.push_back(children[i].get());
 		}
+		// #515: a year in a list of constants, as ranges on the column (NOT IN as the years around them).
+		{
+			const Expression *column_expr = nullptr;
+			YearColumn column;
+			std::vector<int64_t> years;
+			for (auto item : list) {
+				int64_t year;
+				if (!YearConstantOf(*item, year)) {
+					break;
+				}
+				years.push_back(year);
+			}
+			std::vector<YearSpan> spans;
+			ExpressionEncodeResult year_result;
+			if (years.size() == list.size() && YearCallOf(*children[0], ctx, column_expr, column) &&
+				YearSpansIn(years, expr.GetExpressionType() == ExpressionType::COMPARE_NOT_IN, spans) &&
+				EncodeYearSpans(*column_expr, column, spans, ctx, year_result)) {
+				return year_result;
+			}
+		}
 		if (!LossyOperandsPushable(*children[0], list, ctx)) {
 			MSSQL_FILTER_DEBUG_LOG(1, "EncodeOperatorExpression: IN over a lossy-read column and another value");
 			return {"", false};
@@ -2059,6 +2201,23 @@ ExpressionEncodeResult FilterEncoder::EncodeBetweenExpression(const BoundFunctio
 			return {"", false};
 		}
 		return {"(" + lower_distance.sql + " AND " + upper_distance.sql + ")", true, true};
+	}
+
+	// #515: a year between two constants, as a range on the column.
+	{
+		const Expression *column_expr = nullptr;
+		YearColumn column;
+		int64_t low;
+		int64_t high;
+		std::vector<YearSpan> spans;
+		ExpressionEncodeResult year_result;
+		if (YearCallOf(BoundBetweenExpression::Input(expr), ctx, column_expr, column) &&
+			YearConstantOf(BoundBetweenExpression::LowerBound(expr), low) &&
+			YearConstantOf(BoundBetweenExpression::UpperBound(expr), high) &&
+			YearSpansBetween(low, lower_inclusive, high, upper_inclusive, spans) &&
+			EncodeYearSpans(*column_expr, column, spans, ctx, year_result)) {
+			return year_result;
+		}
 	}
 
 	if (!LossyOperandsPushable(BoundBetweenExpression::Input(expr),

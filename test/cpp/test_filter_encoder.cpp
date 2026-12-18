@@ -128,22 +128,35 @@ unique_ptr<Expression> Call2(const std::string &name, const LogicalType &lhs_typ
 }  // namespace
 
 //==============================================================================
-// Test: the spec 070 W1 headline — year(dt) pushes through the implicit
-// TIMESTAMP_NS -> TIMESTAMP precision cast DuckDB puts over a DATETIME2 column.
+// Test: the spec 070 W1 headline -- year(dt) pushes through the implicit cast
+// DuckDB puts over a DATETIME2 column read in a coarser unit (TIMESTAMP_MS ->
+// TIMESTAMP is exact). Not through one to a coarser unit: DuckDB 2.0 rounds
+// TIMESTAMP_NS -> TIMESTAMP to the microsecond, so its year of 2025-12-31
+// 23:59:59.9999999 is 2026, and YEAR() of the stored value would answer
+// otherwise (#515; a year compared with constants goes as a range there, which
+// needs the column's metadata this fixture has not).
 //==============================================================================
 static void TestDatePartOverPrecisionCast() {
 	std::cout << "  TestDatePartOverPrecisionCast..." << std::endl;
 	Fixture fx;
 	auto ctx = fx.Context();
 
-	// year(CAST(dt AS TIMESTAMP)) = 2024
-	auto cast = BoundCastExpression::AddDefaultCastToType(ColRef(fx, COL_DT), LogicalType::TIMESTAMP);
+	// year(CAST(dt AS TIMESTAMP)) = 2024, dt a TIMESTAMP_MS: stripped.
+	auto ms_column = make_uniq<BoundColumnRefExpression>(LogicalType::TIMESTAMP_MS,
+														 ColumnBinding(TableIndex(0), ProjectionIndex(COL_DT)));
+	auto cast = BoundCastExpression::AddDefaultCastToType(std::move(ms_column), LogicalType::TIMESTAMP);
 	ASSERT_TRUE(BoundCastExpression::IsCast(*cast));
 	auto year = Call1("year", LogicalType::TIMESTAMP, LogicalType::BIGINT, std::move(cast));
 	auto cmp =
 		BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(year), Const(Value::BIGINT(2024)));
-
 	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(*cmp, ctx), "(YEAR([dt]) = 2024)");
+
+	// The same over the fixture's TIMESTAMP_NS: the cast rounds, so it stays and nothing is pushed.
+	auto ns_cast = BoundCastExpression::AddDefaultCastToType(ColRef(fx, COL_DT), LogicalType::TIMESTAMP);
+	auto ns_year = Call1("year", LogicalType::TIMESTAMP, LogicalType::BIGINT, std::move(ns_cast));
+	auto ns_cmp = BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(ns_year),
+													Const(Value::BIGINT(2024)));
+	ASSERT_REFUSED(FilterEncoder::EncodeSearchCondition(*ns_cmp, ctx));
 }
 
 //==============================================================================
@@ -463,10 +476,11 @@ static void TestParameterSinkDeclaresFromColumn() {
 
 	// a constant with no column peer (inside an expression) is declared from
 	// its own type; a NULL stays a literal and registers nothing
-	auto year = Call1("year", LogicalType::TIMESTAMP_NS, LogicalType::BIGINT, ColRef(fx, COL_DT));
+	// (month: a year against a constant is a range on the column instead, #515)
+	auto month = Call1("month", LogicalType::TIMESTAMP_NS, LogicalType::BIGINT, ColRef(fx, COL_DT));
 	auto yc =
-		BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(year), Const(Value::BIGINT(2024)));
-	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(*yc, ctx), "(YEAR([dt]) = @p3)");
+		BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(month), Const(Value::BIGINT(5)));
+	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(*yc, ctx), "(MONTH([dt]) = @p3)");
 	ASSERT_TRUE(params.params[3].declaration == "bigint");
 	ASSERT_TRUE(params.params.size() == 4);
 
@@ -483,7 +497,7 @@ static void TestParameterSinkDeclaresFromColumn() {
 	}
 
 	ASSERT_TRUE(params.ExecuteSqlBatch("SELECT 1") ==
-				"DECLARE @p0 varchar(20) = N'ab', @p1 int = 5, @p2 bigint = 3000000000, @p3 bigint = 2024;\n"
+				"DECLARE @p0 varchar(20) = N'ab', @p1 int = 5, @p2 bigint = 3000000000, @p3 bigint = 5;\n"
 				"EXEC sp_executesql N'SELECT 1', N'@p0 varchar(20), @p1 int, @p2 bigint, @p3 bigint', "
 				"@p0 = @p0, @p1 = @p1, @p2 = @p2, @p3 = @p3");
 }
@@ -638,12 +652,14 @@ static void TestDatetimeAgainstOtherValuesRefused() {
 			*BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, ColRef(fx, COL_DT), ColRef(fx, COL_D)),
 			both_ctx),
 		"([dt] = [d])");
+	// A year compared with a constant: a range on the column (#515), its bounds in the column's own type.
 	auto year = Call1("year", LogicalType::TIMESTAMP, LogicalType::BIGINT, ColRef(fx, COL_DT));
 	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(
 				   *BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(year),
 													  Const(Value::BIGINT(2026))),
 				   ctx),
-			   "(YEAR([dt]) = 2026)");
+			   "([dt] >= CAST(CAST('2026-01-01T00:00:00.0000000' AS DATETIME2(7)) AS datetime) AND [dt] < "
+			   "CAST(CAST('2027-01-01T00:00:00.0000000' AS DATETIME2(7)) AS datetime))");
 	ASSERT_SQL(
 		FilterEncoder::EncodeSearchCondition(
 			*BoundComparisonExpression::Create(ExpressionType::COMPARE_GREATERTHAN, ColRef(fx, COL_D), Const(c)), ctx),
@@ -709,12 +725,20 @@ static void TestColumnResolver() {
 	ASSERT_TRUE(params.params[0].declaration == "varchar(20)");
 
 	// children inherit it: a reference under a function
+	auto month = Call1("month", LogicalType::TIMESTAMP, LogicalType::BIGINT, RelRef(1, 2, LogicalType::TIMESTAMP));
+	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(
+				   *BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(month),
+													  Const(Value::BIGINT(5))),
+				   ctx),
+			   "(MONTH([t].[dt]) = @p1)");
+	// a year against a constant is a range on the resolved column, its bounds declared as it is (#515)
 	auto year = Call1("year", LogicalType::TIMESTAMP, LogicalType::BIGINT, RelRef(1, 2, LogicalType::TIMESTAMP));
 	ASSERT_SQL(FilterEncoder::EncodeSearchCondition(
 				   *BoundComparisonExpression::Create(ExpressionType::COMPARE_EQUAL, std::move(year),
 													  Const(Value::BIGINT(2026))),
 				   ctx),
-			   "(YEAR([t].[dt]) = @p1)");
+			   "([t].[dt] >= @p2 AND [t].[dt] < @p3)");
+	ASSERT_TRUE(params.params[2].declaration == "datetime" && params.params[3].declaration == "datetime");
 
 	// #426: a datetime column against a datetime2 one is refused, whichever
 	// relation each comes from

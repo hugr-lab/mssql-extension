@@ -1,0 +1,385 @@
+# name: test/sql/pushdown/date_part_pushdown.test
+# description: #515 -- a year compared with constants goes to the server as a half-open range on the column (an index on it is sought), its bounds midnight on 1 January declared as the column is; the other date parts as the server's functions. The catalog scan's filters (what DuckDB's own MonotonePreimageRule leaves: extract(year …), datetime2 read as TIMESTAMP_MS / TIMESTAMP_NS) and the remote-pushdown writer (a value as CAST(YEAR(x) AS bigint), a condition as the range). Every answer DuckDB's
+# group: [pushdown]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dp (TYPE mssql, remote_pushdown false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dw (TYPE mssql, remote_pushdown true);
+
+# Each column at a year's edges on both sides, its type's first and last year, and NULL. d27 stays inside
+# TIMESTAMP_NS's range (#806 is that range's own issue).
+statement ok
+SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_t; CREATE TABLE dbo.dpq_t (id int NOT NULL PRIMARY KEY, d date NULL, dt datetime NULL, sdt smalldatetime NULL, d23 datetime2(3) NULL, d27 datetime2(7) NULL, dto datetimeoffset(3) NULL); CREATE INDEX dpq_t_d23 ON dbo.dpq_t (d23); INSERT INTO dbo.dpq_t VALUES (1, ''2025-12-31'', ''2025-12-31 23:59:59.997'', ''2025-12-31 23:59'', ''2025-12-31 23:59:59.999'', ''2025-12-31 23:59:59.9999999'', ''2025-12-31 23:00 -05:00''), (2, ''2026-01-01'', ''2026-01-01 00:00'', ''2026-01-01 00:00'', ''2026-01-01 00:00'', ''2026-01-01 00:00'', ''2026-01-01 00:30 +02:00''), (3, ''2026-12-31'', ''2026-12-31 23:59:59.997'', ''2026-12-31 23:59'', ''2026-12-31 23:59:59.999'', ''2026-12-31 23:59:59.9999999'', ''2026-12-31 23:30 -05:00''), (4, ''2027-01-01'', ''2027-01-01 00:00'', ''2027-01-01 00:00'', ''2027-01-01 00:00'', ''2027-01-01 00:00'', ''2027-01-01 00:00 +00:00''), (5, NULL, NULL, NULL, NULL, NULL, NULL), (6, ''0001-01-01'', ''1753-01-01 00:00'', ''1900-01-01 00:00'', ''0001-01-01 00:00'', ''1700-01-01 00:00'', ''0001-01-01 00:00 +00:00''), (7, ''9999-12-31'', ''9999-12-31 23:59:59.997'', ''2079-06-06 23:59'', ''9999-12-31 23:59:59.999'', ''2262-01-01 00:00'', ''9999-12-31 23:59 +00:00'')');
+
+statement ok
+SELECT mssql_invalidate_cache('dp');
+
+statement ok
+SELECT mssql_invalidate_cache('dw');
+
+# DuckDB's answers: the rows read whole, filtered here.
+statement ok
+CREATE OR REPLACE TEMP TABLE dpq_local AS SELECT * FROM dp.dbo.dpq_t;
+
+statement ok
+CREATE OR REPLACE MACRO dpq_free() AS (SELECT mssql_exec('dp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dpq[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO dpq_sent(pattern) AS (SELECT count(*) FROM mssql_scan('dp', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dpq[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+# --- The catalog scan: a datetime2(3) is read as TIMESTAMP_MS, which DuckDB's preimage rule does not take. Every
+# comparison, BETWEEN, IN and NOT IN: the range, no YEAR() sent. (DuckDB's date_part / extract over a TIMESTAMP_MS
+# binds its TIMESTAMP_NS form and raises outside 1677 - 2262, so year() is what this table is asked in DuckDB.)
+statement ok
+SELECT dpq_free();
+
+query IIIIIIIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) = 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) <> 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) > 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) >= 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) < 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) <= 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE 2026 = year(d23)),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) BETWEEN 2026 AND 2027),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) IN (2025, 2027, 9999)),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) NOT IN (2026, 2027)),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d23) = 1);
+----
+[2, 3]	[1, 4, 6, 7]	[4, 7]	[2, 3, 4, 7]	[1, 6]	[1, 2, 3, 6]	[2, 3]	[2, 3, 4]	[1, 4, 7]	[1, 6, 7]	[6]
+
+query IIIIIIIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) = 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) <> 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) > 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) >= 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) < 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) <= 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE 2026 = year(d23)),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) BETWEEN 2026 AND 2027),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) IN (2025, 2027, 9999)),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) NOT IN (2026, 2027)),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d23) = 1);
+----
+[2, 3]	[1, 4, 6, 7]	[4, 7]	[2, 3, 4, 7]	[1, 6]	[1, 2, 3, 6]	[2, 3]	[2, 3, 4]	[1, 4, 7]	[1, 6, 7]	[6]
+
+# The bounds are datetime2(3) parameters, the column bare; year 1 has no lower bound, 9999 no upper.
+query IIII
+SELECT dpq_sent('%YEAR(%d23%') = 0, dpq_sent('%@p0 datetime2(3), @p1 datetime2(3)%([d23] >= @p0 AND [d23] < @p1)%') > 0, dpq_sent('%([d23] < @p0)%') > 0, dpq_sent('%OR ([d23] >= @p_))%') > 0;
+----
+true	true	true	true
+
+# --- Each type its own declaration and edges: datetime from 1753, smalldatetime 1900 - 2079, date 1 - 9999, a
+# datetime2(7) read as TIMESTAMP_NS. extract(year …) is what DuckDB does not rewrite into a range itself. DuckDB's
+# year of a TIMESTAMP_NS is that of the value rounded to the microsecond (half away from the epoch): 2025-12-31
+# 23:59:59.9999999 is in 2026, and the bounds are 500 ns before midnight.
+statement ok
+SELECT dpq_free();
+
+query IIIIIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM dt) = 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM dt) = 1753),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM dt) = 1500),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM dt) > 1500),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM sdt) = 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM sdt) >= 2079),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM d) = 9999),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d27) = 2026),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(d27) <> 2026);
+----
+[2, 3]	[6]	NULL	[1, 2, 3, 4, 6, 7]	[2, 3]	[7]	[7]	[1, 2]	[3, 4, 6, 7]
+
+query IIIIIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM dt) = 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM dt) = 1753),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM dt) = 1500),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM dt) > 1500),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM sdt) = 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM sdt) >= 2079),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE extract(year FROM d) = 9999),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d27) = 2026),
+ (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(d27) <> 2026);
+----
+[2, 3]	[6]	NULL	[1, 2, 3, 4, 6, 7]	[2, 3]	[7]	[7]	[1, 2]	[3, 4, 6, 7]
+
+# datetime and smalldatetime bounds in their own types (midnight is exact there); 1753 needs no lower bound, a year
+# past the type is the function as before (exact), > 1500 every value.
+query IIIIIIII
+SELECT dpq_sent('%@p0 datetime, @p1 datetime)%([dt] >= @p0 AND [dt] < @p1)%') > 0, dpq_sent('%@p0 datetime)%([dt] < @p0)%') > 0, dpq_sent('%YEAR([dt]) = @p0%') > 0, dpq_sent('%([dt] = [dt])%') > 0, dpq_sent('%@p0 smalldatetime, @p1 smalldatetime)%([sdt] >= @p0 AND [sdt] < @p1)%') > 0, dpq_sent('%@p0 smalldatetime)%([sdt] >= @p0)%') > 0, dpq_sent('%@p0 date)%([d] >= @p0)%') > 0, dpq_sent('%@p0 datetime2(7), @p1 datetime2(7)%(([d27] < @p0) OR ([d27] >= @p1))%') > 0;
+----
+true	true	true	true	true	true	true	true
+
+# Another part of a datetime2(7) read as TIMESTAMP_NS has no range, and the server's would be the stored value's, not
+# the rounded one's: it stays in DuckDB.
+statement ok
+SELECT dpq_free();
+
+query I
+SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE month(d27) = 1;
+----
+[1, 2, 3, 4, 6, 7]
+
+query I
+SELECT dpq_sent('%MONTH([d27])%');
+----
+0
+
+# A datetimeoffset's year is the session TimeZone's in DuckDB: not sent.
+statement ok
+SELECT dpq_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(dto) = 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(dto) = 2026);
+----
+true
+
+query I
+SELECT dpq_sent('%[dto]%>=%') + dpq_sent('%YEAR([dto])%');
+----
+0
+
+# Parameters off: the bounds are literals cast to the column's type.
+statement ok
+SET mssql_scan_parameterize_filters = false;
+
+statement ok
+SELECT dpq_free();
+
+query I
+SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE extract(year FROM dt) = 2026;
+----
+[2, 3]
+
+query I
+SELECT dpq_sent('%([dt] >= CAST(% AS datetime) AND [dt] < CAST(% AS datetime))%') > 0;
+----
+true
+
+statement ok
+RESET mssql_scan_parameterize_filters;
+
+# --- The writer: a statement pushed whole. A year compared with constants is the range, a date part as a value
+# CAST(… AS bigint), BIGINT as DuckDB's.
+statement ok
+SELECT dpq_free();
+
+# Each standalone (a statement pushed whole), then DuckDB's count over the rows read whole.
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(dt) = 2026;
+----
+2
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(d23) BETWEEN 2026 AND 2027;
+----
+3
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(sdt) IN (2025, 2079);
+----
+2
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(d) NOT IN (2026);
+----
+4
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(dt) > 1500;
+----
+6
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(dt) = 1500;
+----
+0
+
+query IIIIII
+SELECT
+ (SELECT count(*) FROM dpq_local WHERE year(dt) = 2026),
+ (SELECT count(*) FROM dpq_local WHERE year(d23) BETWEEN 2026 AND 2027),
+ (SELECT count(*) FROM dpq_local WHERE year(sdt) IN (2025, 2079)),
+ (SELECT count(*) FROM dpq_local WHERE year(d) NOT IN (2026)),
+ (SELECT count(*) FROM dpq_local WHERE year(dt) > 1500),
+ (SELECT count(*) FROM dpq_local WHERE year(dt) = 1500);
+----
+2	3	2	4	6	0
+
+# Sent whole (COUNT on the server), each the range -- or the function where no year of the type is in it.
+query IIIIII
+SELECT dpq_sent('%COUNT%([dt] >= @p% AND [dt] < @p%)%') > 0, dpq_sent('%COUNT%([d23] >= @p% AND [d23] < @p%)%') > 0, dpq_sent('%COUNT%(([sdt] >= @p% AND [sdt] < @p%) OR ([sdt] >= @p%))%') > 0, dpq_sent('%COUNT%NOT ([d] >= @p% AND [d] < @p%)%') > 0, dpq_sent('%COUNT%([dt] = [dt])%') > 0, dpq_sent('%COUNT%CAST(YEAR([dt]) AS bigint) = @p%') > 0;
+----
+true	true	true	true	true	true
+
+# Values: every part the writer maps, ordered by one, grouped by one through a derived table. Every row: the server's
+# hour / second of the datetime2(3) in years 1 and 9999, where DuckDB raises (below).
+statement ok
+SELECT dpq_free();
+
+query IIIIIIII
+SELECT id, year(d), month(dt), day(sdt), hour(d23), minute(dt), second(d23), dayofmonth(d) FROM dw.dbo.dpq_t ORDER BY year(dt) NULLS LAST, id;
+----
+6	1	1	1	0	0	0	1
+1	2025	12	31	23	59	59	31
+2	2026	1	1	0	0	0	1
+3	2026	12	31	23	59	59	31
+4	2027	1	1	0	0	0	1
+7	9999	12	6	23	59	59	31
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# DuckDB's answers for rows 1 - 5. Rows 6 and 7 hold a datetime2(3) of years 1 and 9999: DuckDB's hour / minute /
+# second / date_part of a TIMESTAMP_MS (or TIMESTAMP_S) bind its TIMESTAMP_NS form and raise outside 1677 - 2262
+# (year / month / day bind TIMESTAMP and do not); sent whole, the server answers them (recorded above).
+query IIIIIIII
+SELECT id, year(d), month(dt), day(sdt), hour(d23), minute(dt), second(d23), dayofmonth(d) FROM dpq_local WHERE id <= 5 ORDER BY year(dt) NULLS LAST, id;
+----
+1	2025	12	31	23	59	59	31
+2	2026	1	1	0	0	0	1
+3	2026	12	31	23	59	59	31
+4	2027	1	1	0	0	0	1
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+statement error
+SELECT hour(d23) FROM dpq_local WHERE id = 6;
+----
+<REGEX>:.*Could not convert Timestamp to higher precision.*
+
+query II
+SELECT y, count(*) FROM (SELECT extract(year FROM dt) AS y FROM dw.dbo.dpq_t) d GROUP BY y ORDER BY y NULLS LAST;
+----
+1753	1
+2025	1
+2026	2
+2027	1
+9999	1
+NULL	1
+
+query IIII
+SELECT dpq_sent('%CAST(YEAR([d]) AS bigint)%CAST(DATEPART(HOUR, [d23]) AS bigint)%ORDER BY%CAST(YEAR([dt]) AS bigint)%') > 0, dpq_sent('%CAST(DAY([d]) AS bigint)%') > 0, dpq_sent('%GROUP BY%') > 0, dpq_sent('%SELECT [dt] FROM%') = 0;
+----
+true	true	true	true
+
+# Not sent whole: a datetimeoffset's part (the session TimeZone's), a datetime2(7) read as TIMESTAMP_NS (#806), a time
+# part of a date (the server's 9810), a part the writer does not map. DuckDB answers each.
+statement ok
+SELECT dpq_free();
+
+query II
+SELECT id, year(d27) FROM dw.dbo.dpq_t WHERE id < 5 ORDER BY id;
+----
+1	2026
+2	2026
+3	2027
+4	2027
+
+query II
+SELECT id, hour(d) FROM dw.dbo.dpq_t WHERE id < 5 ORDER BY id;
+----
+1	0
+2	0
+3	0
+4	0
+
+query II
+SELECT id, quarter(d) FROM dw.dbo.dpq_t WHERE id < 5 ORDER BY id;
+----
+1	4
+2	1
+3	4
+4	1
+
+query I
+SELECT count(*) FROM (SELECT id, year(dto) FROM dw.dbo.dpq_t WHERE id < 5 EXCEPT SELECT id, year(dto) FROM dpq_local);
+----
+0
+
+query I
+SELECT dpq_sent('%YEAR([dto])%') + dpq_sent('%YEAR([d27])%') + dpq_sent('%HOUR, [d]%') + dpq_sent('%QUARTER%');
+----
+0
+
+# --- Every year of the type under NOT: a range that holds every value is `x = x`, UNKNOWN for NULL as the comparison
+# is, so NOT keeps the NULL row out (an `IS NOT NULL` would be FALSE there, and NOT of it TRUE). Row 5 is NULL.
+statement ok
+SELECT dpq_free();
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(sdt) NOT BETWEEN 1900 AND 2079), (SELECT list(id ORDER BY id) FROM dpq_local WHERE year(sdt) NOT BETWEEN 1900 AND 2079);
+----
+NULL	NULL
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE year(sdt) NOT BETWEEN 1900 AND 2079;
+----
+0
+
+query I
+SELECT count(*) FROM dw.dbo.dpq_t WHERE NOT (year(dt) > 1500);
+----
+0
+
+query II
+SELECT dpq_sent('%COUNT%NOT ([sdt] = [sdt])%') > 0, dpq_sent('%COUNT%NOT ([dt] = [dt])%') > 0;
+----
+true	true
+
+# --- A datetime2(7) read as TIMESTAMP_NS at its edges: late 1677 (read, year 1677), and either side of the epoch,
+# where DuckDB's rounding to the microsecond goes half away from it -- .9999995 stays in 1969, .9999996 is 1970.
+# date_part / extract bind TIMESTAMP_NS and truncate: no rounding there, midnight bounds.
+statement ok
+SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_ns; CREATE TABLE dbo.dpq_ns (id int NOT NULL PRIMARY KEY, d27 datetime2(7) NULL); INSERT INTO dbo.dpq_ns VALUES (1, ''1677-10-01''), (2, ''1678-06-01''), (3, ''1969-12-31 23:59:59.9999995''), (4, ''1969-12-31 23:59:59.9999996''), (5, ''1970-01-01''), (6, NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('dp');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dpq_ns_local AS SELECT * FROM dp.dbo.dpq_ns;
+
+statement ok
+SELECT dpq_free();
+
+query IIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns WHERE year(d27) >= 1678),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns WHERE year(d27) <> 1677),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns WHERE year(d27) = 1677),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns WHERE year(d27) = 1970),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns WHERE year(d27) < 1970),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns WHERE extract(year FROM d27) = 1970);
+----
+[2, 3, 4, 5]	[2, 3, 4, 5]	[1]	[4, 5]	[1, 2, 3]	[5]
+
+query IIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dpq_ns_local WHERE year(d27) >= 1678),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_local WHERE year(d27) <> 1677),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_local WHERE year(d27) = 1677),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_local WHERE year(d27) = 1970),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_local WHERE year(d27) < 1970),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_local WHERE extract(year FROM d27) = 1970);
+----
+[2, 3, 4, 5]	[2, 3, 4, 5]	[1]	[4, 5]	[1, 2, 3]	[5]
+
+# Ranges, no YEAR(): the bounds 400 ns before midnight at or before the epoch, at midnight for extract.
+query II
+SELECT dpq_sent('%YEAR(%d27%'), dpq_sent('%datetime2(7)%[d27] >= @p0%') > 0;
+----
+0	true
+
+statement ok
+SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_ns');
+
+statement ok
+SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_t');

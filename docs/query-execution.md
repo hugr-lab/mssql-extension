@@ -50,11 +50,13 @@ SQL Server keys its plan cache on the statement text and the declarations, so ev
 | Category | DuckDB Functions | SQL Server Equivalent |
 |---|---|---|
 | String | `lower`, `upper`, `trim`, `ltrim`, `rtrim` | `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM` |
-| Date extraction | `year`, `month`, `day`, `hour`, `minute`, `second` | `YEAR`, `MONTH`, `DAY`, `DATEPART(...)` |
+| Date extraction | `year`, `month`, `day`, `hour`, `minute`, `second` | `YEAR`, `MONTH`, `DAY`, `DATEPART(...)`; a year compared with constants as a range on the column (below) |
 | Arithmetic | `+`, `-`, `*`, `%` | Same operators |
 | Pattern | prefix, suffix, contains | `LIKE 'pattern%'`, `LIKE '%pattern'`, `LIKE '%pattern%'` |
 
 **LIKE pattern escaping**: `%` → `[%]`, `_` → `[_]`, `[` → `[[]` (SQL Server bracket syntax).
+
+**A year compared with constants** (#515; `pushdown/mssql_year_range`, shared with the remote-pushdown writer): `year(x)` (or `date_part('year', x)`) `=` / `<>` / `<` / `<=` / `>` / `>=` a constant, `BETWEEN`, `IN` and `NOT IN` go as a half-open range on the column, `x >= @lo AND x < @hi`, its bounds midnight on 1 January declared in the column's own type (`date`, `datetime`, `smalldatetime`, `datetime2(n)`: midnight is exact in each, where a closed `'…-12-31 23:59:59.999'` rounds into the next day in `datetime` / `smalldatetime`), so the server seeks an index on x; `YEAR(x)` reads every row. A side past the type's years is dropped (`x = x` if both are: UNKNOWN for NULL as the comparison is, where `IS NOT NULL` is FALSE and a NOT -- NOT BETWEEN, a MERGE action -- would make it TRUE), and a year no value of the type can have keeps the function form (exact, where the function itself is pushed). DuckDB's own `MonotonePreimageRule` already gives a range for `year(x)` of a DATE / TIMESTAMP column; this covers what it leaves (`extract(year …)`, which reaches the scan as `year` after it ran; a `datetime2(0..3)` read as TIMESTAMP_S / TIMESTAMP_MS, under a cast). A `datetime2(7)` read as TIMESTAMP_NS (1677-09-21 to 2262-04-11, `first_year` 1677): DuckDB's `year()` / `month()` / `day()` bind TIMESTAMP through a cast that rounds (half away from the epoch), so under `year()` its year turns 500 ns before midnight (400 ns at or before the epoch) and the bounds are there (`YearColumn::rounds_from_nanoseconds`), and `month()` / `day()` are not pushed (the cast is no longer stripped: `IsNaiveTimestampCast` takes a cast to a finer unit only). `hour` / `minute` / `second` and `date_part` / `extract` bind TIMESTAMP_NS and truncate as the server does: pushed as before, and `extract(year …)` has midnight bounds. Not a `datetimeoffset` (the session TimeZone's year in DuckDB).
 
 **Deliberately NOT mapped** (issue #242, spec 070 W1) — these are applied
 client-side by DuckDB, which is the correct answer, not a missing feature:

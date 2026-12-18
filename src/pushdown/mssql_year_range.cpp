@@ -1,0 +1,197 @@
+#include "pushdown/mssql_year_range.hpp"
+
+#include "catalog/mssql_column_info.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+
+#include <algorithm>
+#include <limits>
+
+namespace duckdb {
+namespace mssql {
+
+namespace {
+
+constexpr int64_t OPEN_BELOW = std::numeric_limits<int64_t>::min();
+constexpr int64_t OPEN_ABOVE = std::numeric_limits<int64_t>::max();
+
+//! Past every server type's years by a margin: a constant beyond it compares alike with every value, which the
+//! function form says without a range.
+constexpr int64_t YEAR_CONSTANT_LIMIT = 100000;
+
+}  // namespace
+
+bool YearColumnOf(const MSSQLColumnInfo &column, YearColumn &out) {
+	const auto type = StringUtil::Lower(column.sql_type_name);
+	out = YearColumn();
+	if (type == "date") {
+		out.declaration = "date";
+		out.is_date = true;
+		out.first_year = 1;
+		out.last_year = 9999;
+		return true;
+	}
+	if (type == "datetime2") {
+		out.declaration = "datetime2(" + std::to_string(column.scale) + ")";
+		out.first_year = 1;
+		out.last_year = 9999;
+		if (column.duckdb_type.id() == LogicalTypeId::TIMESTAMP_NS) {
+			// TIMESTAMP_NS reads 1677-09-21 to 2262-04-11: no bound below 1678 or past 2262 (1677's would not fit),
+			// and none is needed -- a value outside is NULL to DuckDB (#806's).
+			out.rounds_from_nanoseconds = true;
+			out.first_year = 1677;
+			out.last_year = 2262;
+		}
+		return true;
+	}
+	if (type == "datetime") {
+		out.declaration = "datetime";
+		out.first_year = 1753;
+		out.last_year = 9999;
+		return true;
+	}
+	if (type == "smalldatetime") {
+		// 1900-01-01 to 2079-06-06 23:59: 1 January 2079 is the last it holds.
+		out.declaration = "smalldatetime";
+		out.first_year = 1900;
+		out.last_year = 2079;
+		return true;
+	}
+	return false;
+}
+
+bool YearSpansOf(ExpressionType comparison, int64_t constant, std::vector<YearSpan> &out) {
+	out.clear();
+	if (constant <= -YEAR_CONSTANT_LIMIT || constant >= YEAR_CONSTANT_LIMIT) {
+		return false;
+	}
+	switch (comparison) {
+	case ExpressionType::COMPARE_EQUAL:
+		out.push_back({constant, constant});
+		return true;
+	case ExpressionType::COMPARE_NOTEQUAL:
+		out.push_back({OPEN_BELOW, constant - 1});
+		out.push_back({constant + 1, OPEN_ABOVE});
+		return true;
+	case ExpressionType::COMPARE_LESSTHAN:
+		out.push_back({OPEN_BELOW, constant - 1});
+		return true;
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		out.push_back({OPEN_BELOW, constant});
+		return true;
+	case ExpressionType::COMPARE_GREATERTHAN:
+		out.push_back({constant + 1, OPEN_ABOVE});
+		return true;
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		out.push_back({constant, OPEN_ABOVE});
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool YearSpansBetween(int64_t low, bool low_inclusive, int64_t high, bool high_inclusive, std::vector<YearSpan> &out) {
+	out.clear();
+	if (low <= -YEAR_CONSTANT_LIMIT || low >= YEAR_CONSTANT_LIMIT || high <= -YEAR_CONSTANT_LIMIT ||
+		high >= YEAR_CONSTANT_LIMIT) {
+		return false;
+	}
+	const int64_t first = low_inclusive ? low : low + 1;
+	const int64_t last = high_inclusive ? high : high - 1;
+	if (first > last) {
+		return false;
+	}
+	out.push_back({first, last});
+	return true;
+}
+
+bool YearSpansIn(std::vector<int64_t> constants, bool negated, std::vector<YearSpan> &out) {
+	out.clear();
+	if (constants.empty()) {
+		return false;
+	}
+	for (auto constant : constants) {
+		if (constant <= -YEAR_CONSTANT_LIMIT || constant >= YEAR_CONSTANT_LIMIT) {
+			return false;
+		}
+	}
+	std::sort(constants.begin(), constants.end());
+	constants.erase(std::unique(constants.begin(), constants.end()), constants.end());
+	if (!negated) {
+		for (auto constant : constants) {
+			out.push_back({constant, constant});
+		}
+		return true;
+	}
+	// The years around the list: below the first, between neighbours, above the last.
+	int64_t next = OPEN_BELOW;
+	for (auto constant : constants) {
+		if (next == OPEN_BELOW || next <= constant - 1) {
+			out.push_back({next, constant - 1});
+		}
+		next = constant + 1;
+	}
+	out.push_back({next, OPEN_ABOVE});
+	return true;
+}
+
+Value YearStart(const YearColumn &column, int64_t year) {
+	const auto day = Date::FromDate(static_cast<int32_t>(year), 1, 1);
+	if (column.is_date) {
+		return Value::DATE(day);
+	}
+	const auto midnight = Timestamp::FromDatetime(day, dtime_t(0));
+	if (!column.rounds_from_nanoseconds) {
+		return Value::TIMESTAMP(midnight);
+	}
+	// TryCastTimestampBase: ns / 500, one more away from zero, halved -- so B - 500 ns rounds up into B after the
+	// epoch, and only B - 499 ns (the 100 ns grid's B - 400) at or before it.
+	const int64_t nanos = midnight.value * Interval::NANOS_PER_MICRO;
+	return Value::TIMESTAMPNS(timestamp_ns_t(nanos - (nanos > 0 ? 500 : 400)));
+}
+
+bool YearSpansSql(const YearColumn &column, const std::string &column_sql, const std::vector<YearSpan> &spans,
+				  const std::function<std::string(const Value &)> &bound, std::string &out) {
+	std::vector<std::string> parts;
+	for (const auto &span : spans) {
+		// No value of the type lies in the span: it adds nothing to an OR.
+		if (span.first > column.last_year || span.last < column.first_year) {
+			continue;
+		}
+		// A side is needed only where the type holds values past it: 1 January of `first` above the type's first
+		// value, of `last + 1` at or below its last.
+		const bool lower = span.first > column.first_year;
+		const bool upper = span.last < column.last_year;
+		std::string sql;
+		if (lower) {
+			sql = column_sql + " >= " + bound(YearStart(column, span.first));
+		}
+		if (upper) {
+			const auto below = column_sql + " < " + bound(YearStart(column, span.last + 1));
+			sql = sql.empty() ? below : sql + " AND " + below;
+		}
+		if (sql.empty()) {
+			// Every value of the type: true, and UNKNOWN for NULL as year(x) <op> c is -- not `IS NOT NULL`, which is
+			// FALSE there, so a NOT (NOT BETWEEN, a MERGE action's NOT) or a bit value would turn it into TRUE / 0.
+			sql = column_sql + " = " + column_sql;
+		}
+		parts.push_back("(" + sql + ")");
+	}
+	if (parts.empty()) {
+		return false;
+	}
+	if (parts.size() == 1) {
+		out = parts[0];
+		return true;
+	}
+	std::string joined;
+	for (const auto &part : parts) {
+		joined += joined.empty() ? part : " OR " + part;
+	}
+	out = "(" + joined + ")";
+	return true;
+}
+
+}  // namespace mssql
+}  // namespace duckdb

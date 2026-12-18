@@ -322,6 +322,7 @@ set(EXTENSION_SOURCES
     src/table_scan/mssql_optimizer.cpp
     src/pushdown/mssql_expression_vocabulary.cpp
     src/pushdown/mssql_vector_distance.cpp
+    src/pushdown/mssql_year_range.cpp
     src/pushdown/mssql_node_writer.cpp
     src/pushdown/mssql_node_writer_aggregates.cpp
     src/pushdown/mssql_node_writer_from.cpp
@@ -333,6 +334,7 @@ set(EXTENSION_SOURCES
     src/pushdown/mssql_node_writer_subqueries.cpp
     src/pushdown/mssql_node_writer_values.cpp
     src/pushdown/mssql_node_writer_vectors.cpp
+    src/pushdown/mssql_node_writer_dates.cpp
     src/pushdown/mssql_node_writer_spatial.cpp
     src/pushdown/mssql_node_writer_windows.cpp
     src/pushdown/mssql_order_term.cpp
