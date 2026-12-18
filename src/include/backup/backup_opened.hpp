@@ -238,8 +238,9 @@ struct RecoveredBackup {
 	//! this state and a later one lies on a page written at W or past it (LastLSN is the next record's, not this
 	//! state's): a transaction undone here that commits later leaves its pages at LSNs below LastLSN (files-as-base,
 	//! E25 §4). A transaction open at LastLSN with no BEGIN in the tail began before it, somewhere unknown: W is then
-	//! no higher than the tail's start (BackupSetHeader::TailStart), as a copy read without recovery has it. Spec 090's
-	//! chain mode sets it for a log version.
+	//! no higher than the tail's start (BackupSetHeader::TailStart), as a copy read without recovery has it. Spec 090
+	//! C2a: a log version's over its path's merged map -- its own LastLSN, and with no BEGIN on the path its base's
+	//! tail's start.
 	Lsn watermark;
 	std::unique_ptr<PageStore> store;
 

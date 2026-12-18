@@ -110,3 +110,26 @@ SELECT (SELECT backup_type FROM h.snapshots() WHERE is_default),
        (SELECT count(*) FROM (SELECT id FROM h.items EXCEPT SELECT id FROM h.items AT (VERSION => 6)));
 ----
 log	true	0
+
+statement ok
+DETACH h
+
+# The chain fixture (089's, test/data/backup/chain, SQL Server 2025): a full, log backups at every point, differentials
+# at some, REBUILDs, a shrink, transactions open across points. Every version's user tables are recovered -- none
+# refused; their rows against RESTORE at every point are the oracle lane's (spec 090 C4).
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+query II
+SELECT count(*), count(*) FILTER (WHERE backup_type = 'log') FROM ch.snapshots();
+----
+16	11
+
+loop v 1 17
+
+query I
+SELECT count(*) FROM ch.tables(version := {v}) WHERE NOT is_ms_shipped AND fuzzy_status IS DISTINCT FROM 'recovered';
+----
+0
+
+endloop

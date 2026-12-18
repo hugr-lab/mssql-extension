@@ -301,6 +301,31 @@ int main() {
 			  "a log version's state key, from its opened chain, is the history's");
 		Check(attached->model && attached->model->FindTable("dbo", "loaded") != nullptr,
 			  "its catalog is the recovered one: the table made in the window is there");
+		// W (spec 089 D2) over the path: no transaction open at bl_log's end, so its LastLSN.
+		const auto stage = attached->backup->RecoveredIfBuilt();
+		const Lsn last = history.Last(v).set.last_lsn;
+		Check(stage && stage->watermark <= last && last <= stage->watermark,
+			  "its watermark is its own LastLSN (no transaction open at its end)");
+	}
+	{
+		// The chain fixture's version 2, chain_c00_log over chain_c00_full: T0 (089's) is open across both, committed
+		// at c01, so W is its BEGIN -- below the version's LastLSN, at or past the base's FirstLSN (its tail holds it).
+		auto history = ReadBackupHistory(context, {"test/data/backup/chain/chain_c*.[bt][ar][kn]"});
+		history.logs_readable = true;
+		const auto &v = history.versions[1];
+		LogSteps logs;
+		for (size_t step : v.logs) {
+			logs.push_back(history.backups[step].paths);
+		}
+		auto attached = OpenAttachedBackup(context, "ch", history.backups[v.full].paths, nullptr, nullptr, {}, false,
+										   false, true, false, logs);
+		const auto stage = attached->backup->RecoveredIfBuilt();
+		const Lsn last = history.Last(v).set.last_lsn;
+		const Lsn base_first = history.backups[v.full].set.first_lsn;
+		Check(
+			v.IsLog() && stage && !(last <= stage->watermark) && base_first <= stage->watermark,
+			"a transaction open at the version's end lowers its watermark to its BEGIN, over the path's merged map: " +
+				(stage ? stage->watermark.ToDecimal() : std::string("none")) + " < " + last.ToDecimal());
 	}
 
 	if (failures) {

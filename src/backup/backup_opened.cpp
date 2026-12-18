@@ -1804,14 +1804,20 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			out->redone = catalog.redone;
 			out->undone = catalog.undone;
 			// Spec 089 D2: W, below every transaction recovery undid -- and, for one open with no BEGIN in the tail,
-			// below the tail's start.
+			// below the tail's start. Spec 090 C2a: a log version's over its path's merged map, its LastLSN its own and
+			// the tail its base's (a transaction open with no BEGIN on the path began before the base's tail).
+			const OpenedBackup *data_version = this;
+			while (data_version->IsLogVersion()) {
+				data_version = data_version->base_.get();
+			}
+			const Lsn tail_start = data_version->headers_->Set().TailStart();
 			out->watermark = set.last_lsn;
 			for (const auto &t : map.transactions) {
 				if (!t.second.Open()) {
 					continue;
 				}
 				out->open_transactions += !t.second.begin.IsZero();
-				const Lsn &first = t.second.begin.IsZero() ? set.TailStart() : t.second.begin;
+				const Lsn &first = t.second.begin.IsZero() ? tail_start : t.second.begin;
 				if (first <= out->watermark) {
 					out->watermark = first;
 				}
