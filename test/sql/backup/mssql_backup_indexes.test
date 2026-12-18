@@ -124,6 +124,31 @@ WHERE table_name LIKE 'c\_%' ESCAPE '\' GROUP BY ALL ORDER BY 2, 1
 1	c_repick	cx_c_repick
 2	c_repick	pk_c_repick
 
+# The key changes as schema events (table_key_changed, after a table's column events): the key's columns in each
+# state, an empty list keyless, and which index each key is. A renamed key column, or a key re-created on the same
+# columns, is none; nor is an index that is no key (c_quiet). changed_tables lists them among a table's events.
+query TTTTT
+SELECT change_type, name, key_columns, old_key_columns, coalesce(reason, '-') FROM kk.schema_changes(start_version := 1, end_version := 2)
+WHERE NOT is_ms_shipped ORDER BY name, change_type
+----
+table_key_changed	c_add_pk	[id]	[]	the key is the primary key pk_c_add_pk, was none
+table_key_changed	c_disable	[]	[id]	the key is none, was the unique index ux_c_disable
+table_key_changed	c_drop_pk	[]	[id]	the key is none, was the primary key pk_c_drop_pk
+column_nullability_changed	c_not_null	NULL	NULL	-
+table_key_changed	c_not_null	[id]	[]	the key is the unique index ux_c_not_null, was none
+column_renamed	c_rename	NULL	NULL	-
+table_key_changed	c_repick	[c]	[a]	the key is the primary key pk_c_repick, was the clustered index cx_c_repick
+
+query TT
+SELECT name, schema_events FROM kk.changed_tables(start_version := 1, end_version := 2)
+WHERE NOT is_ms_shipped AND list_contains(schema_events, 'table_key_changed') ORDER BY name
+----
+c_add_pk	[table_key_changed]
+c_disable	[table_key_changed]
+c_drop_pk	[table_key_changed]
+c_not_null	[column_nullability_changed, table_key_changed]
+c_repick	[table_key_changed]
+
 query TT
 SELECT index_name, type FROM mssql_backup_indexes('kk', 'dbo', 'c_quiet', version := 2) ORDER BY index_id
 ----

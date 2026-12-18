@@ -235,8 +235,10 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     clustered columnstore with no usable unique B-tree key is keyless too: the tuple mover renumbers its
     rows (088 D3), so a compressed delta store's rows are moves.
 
-  A key change at the source (`table_key_changed`, § The change feed) re-picks the key, and that step
-  applies the table by D7's comparison, whatever the old and new kinds: the feed pairs by rid, and the
+  A key change at the source (`table_key_changed`, § The change feed: another set of key columns, or a key
+  column of another type, whose values the lake's need not equal) re-picks the key, and that step
+  applies the table by D7's comparison, whatever the old and new kinds; so does every `table_reload`, which
+  has no key event of its own (PR 1b): the feed pairs by rid, and the
   lake's rows were matched by the old key. D7 matches by the new key only when the table's live rows
   hold it unique and with no NULL, which one query checks first (archived rows take no part, D3; a key
   column added in the step is NULL in them); else it matches by values (review of #802).
@@ -494,7 +496,9 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   (`backup_catalog_model.cpp`). The attached catalog shows the same through `bk.indexes()`, as
   `bk.snapshots()` does (owner: the catalog is the primary interface).
 - **`schema_changes` events `table_key_changed`**: the key D4 would pick in Q differs from P's, with the
-  old and new key columns.
+  old and new key columns (PR 1b: `key_columns` / `old_key_columns`, compared as sets of column ids, so a
+  renamed key column or a key re-created on the same columns is none; `changed_tables` lists it among a
+  table's events).
 - **`rid_moves := true`** on `table_changes`: the changed rows are paired by their values first, then
   the rest by `_mssql_rid`. So a row that moved (a heap row a REBUILD or a shrink moved, even onto a page
   another row left in the same step; a CCI tuple the tuple mover renumbered) is one move, not an update

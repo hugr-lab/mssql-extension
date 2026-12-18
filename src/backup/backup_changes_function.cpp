@@ -49,7 +49,10 @@ std::vector<std::pair<const char *, LogicalType>> Columns() {
 			{"definition", LogicalType::VARCHAR},
 			{"old_definition", LogicalType::VARCHAR},
 			{"partitions", LogicalType::LIST(LogicalType::INTEGER)},
-			{"reason", LogicalType::VARCHAR}};
+			{"reason", LogicalType::VARCHAR},
+			// Spec 089 PR 1b: table_key_changed's key columns in each state (an empty list: keyless).
+			{"key_columns", LogicalType::LIST(LogicalType::VARCHAR)},
+			{"old_key_columns", LogicalType::LIST(LogicalType::VARCHAR)}};
 }
 
 //! A bound of the range: a version's number (an integer, a whole decimal, or a string that reads as one,
@@ -178,6 +181,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
 		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 		std::shared_ptr<const CatalogModel> old_model;
+		// Spec 089 PR 1b: where each state's indexes are read (table_key_changed): its store and tables, the copy's
+		// for one state's copy, a recovered stage's under recovery.
+		const PageStore *old_index_store = nullptr;
+		const BootstrapTables *old_index_tables = nullptr;
 		if (data.recovery) {
 			// Both models whole (RecoverCatalog keeps an attached backup's filters; the rows are filtered below).
 			if (states.same) {
@@ -185,10 +192,14 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				// whole model, read before RecoverCatalog turns the catalog's tables to the final ones.
 				states.old_catalog = states.new_catalog;
 				old_model = WholeModel(*states.new_catalog, FUNCTION);
+				old_index_store = states.new_catalog->pages->store.get();
+				old_index_tables = states.new_catalog->tables;
 			} else {
 				old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
 				states.old_catalog->model = old_stage->model;
 				states.old_whole = old_stage->model;
+				old_index_store = old_stage->store.get();
+				old_index_tables = old_stage->tables.get();
 			}
 			new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
 			states.new_catalog->model = new_stage->model;
@@ -200,6 +211,19 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		const auto &new_catalog = states.new_catalog;
 		if (!old_model) {
 			old_model = old_catalog->model;
+		}
+		if (!old_index_store) {
+			old_index_store = old_catalog->pages->store.get();
+			old_index_tables = old_catalog->tables;
+		}
+		// Not across a history break, where every table reloads and no key event is made.
+		IndexCatalog old_indexes, new_indexes;
+		if (!states.history_break) {
+			old_indexes = ReadStateIndexes(*old_catalog, *old_index_store, *old_index_tables, "the older state's");
+			new_indexes =
+				new_stage ? ReadStateIndexes(*new_catalog, *new_stage->store, *new_stage->tables, "the newer state's")
+						  : ReadStateIndexes(*new_catalog, *new_catalog->pages->store, *new_catalog->tables,
+											 "the newer state's");
 		}
 		const Value &start_number = states.start;
 		const Value &end_number = states.end;
@@ -231,8 +255,10 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				wants = attached->objects;
 			}
 		}
-		for (const auto &c : CompareCatalogs(*old_model, new_catalog->Model(), history_break, definition,
-											 states.old_whole.get(), states.new_whole.get())) {
+		for (const auto &c :
+			 CompareCatalogs(*old_model, new_catalog->Model(), history_break, definition, states.old_whole.get(),
+							 states.new_whole.get(), history_break ? nullptr : &old_indexes,
+							 history_break ? nullptr : &new_indexes)) {
 			if (wants && !(*wants)(c.schema_name, c.name) &&
 				(c.old_name.empty() || !(*wants)(c.old_schema_name, c.old_name))) {
 				continue;
@@ -269,6 +295,18 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				row.push_back(Value::LIST(LogicalType::INTEGER, std::move(numbers)));
 			}
 			row.push_back(Text(c.reason));
+			auto names = [&c](const std::vector<std::string> &list, bool judged) {
+				if (!c.has_keys || !judged) {
+					return Value(LogicalType::LIST(LogicalType::VARCHAR));
+				}
+				vector<Value> values;
+				for (const auto &n : list) {
+					values.emplace_back(n);
+				}
+				return Value::LIST(LogicalType::VARCHAR, std::move(values));
+			};
+			row.push_back(names(c.key_columns, c.key_judged));
+			row.push_back(names(c.old_key_columns, c.old_key_judged));
 			state->rows.push_back(std::move(row));
 		}
 	} catch (FormatError &e) {
@@ -463,7 +501,10 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		 "before the rows: tables created, dropped, renamed, truncated, a partition switched out, or to "
 		 "reload (recreated under a new object id, a partition switched in, the database restored between the "
 		 "two), columns added, dropped, renamed, retyped or "
-		 "of another nullability, views created, dropped, renamed, redefined (their T-SQL old and new), indexed "
+		 "of another nullability, a table's key changed (table_key_changed: the key spec 089 D4 picks, "
+		 "mssql_backup_indexes' is_row_key, on other columns or of another type -- key_columns and old_key_columns "
+		 "name them, NULL for every other event, an empty list keyless), views created, dropped, renamed, redefined "
+		 "(their T-SQL old and new), indexed "
 		 "or unindexed -- compared by object id and column id, so a rename is a rename. Every table is compared, "
 		 "the system (type S) and internal (IT) ones too: type and is_ms_shipped tell them from the user's. "
 		 "The states are versions "
@@ -476,6 +517,18 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')",
 		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', recovery := true)"},
 		 {"backup"}});
+}
+
+IndexCatalog ReadStateIndexes(const OpenedCatalog &catalog, const PageStore &store, const BootstrapTables &tables,
+							  const char *which) {
+	BindFiles bound(catalog.Binding());
+	try {
+		return ReadIndexCatalog(store, tables);
+	} catch (FileChangedError &) {
+		throw;	// a file changed under the statement, said as such
+	} catch (FormatError &e) {
+		throw FormatError(std::string(which) + " indexes (sysidxstats, sysiscols): " + e.what());
+	}
 }
 
 }  // namespace backup

@@ -721,8 +721,20 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			state->new_store = states.new_catalog->pages->store.get();
 		}
 		const ViewDefinition none = [](bool, const CatalogView &) { return std::string(); };
+		// Spec 089 PR 1b: the states' indexes, so a key change is one of a table's events (table_key_changed): through
+		// the stores and tables the models were read through (RecoverCatalog's under recovery). None across a history
+		// break, where every table reloads.
+		IndexCatalog old_indexes, new_indexes;
+		if (!states.history_break) {
+			old_indexes = ReadStateIndexes(*states.old_catalog, *state->old_store, *states.old_catalog->tables,
+										   "the older state's");
+			new_indexes = ReadStateIndexes(*states.new_catalog, *state->new_store, *states.new_catalog->tables,
+										   "the newer state's");
+		}
 		FindTables(*state, CompareCatalogs(states.old_catalog->Model(), states.new_catalog->Model(),
-										   states.history_break, none, states.old_whole.get(), states.new_whole.get()));
+										   states.history_break, none, states.old_whole.get(), states.new_whole.get(),
+										   states.history_break ? nullptr : &old_indexes,
+										   states.history_break ? nullptr : &new_indexes));
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FUNCTION, e.what());
 	}

@@ -980,11 +980,12 @@ FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sa
 | `partition_switched_out` | a partition's rows moved to another table that the newer state still has (a sliding window's `SWITCH OUT`), by its old partition number |
 | `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
 | `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability |
+| `table_key_changed` | the key an import matches the table's rows by (`mssql_backup_indexes`' `is_row_key`, spec 089 D4) is another set of columns, or one of its columns has another type (the values an import holds may no longer match): `key_columns` and `old_key_columns` name the key's columns (as stored) in key order -- an empty list for a table with none, NULL for every other event and for a state whose index rows a copy taken under writes holds twice (its key not judged) -- and `reason` says which index each key is. A key re-created on the same columns, or a key column renamed, is none. A table reloaded (`table_reload`) re-picks its key anyway: one recreated under a new object id, or across a history break, has no key event |
 | `view_created`, `view_dropped`, `view_renamed`, `view_definition_changed`, `view_indexed`, `view_unindexed` | with the old and new T-SQL, which the lake keeps though it cannot run it |
 
 The rows come in the order an importer applies them: the tables' reloads and drops, then each kept
-table's rename, truncation, switch and columns (renames, drops, additions, type and nullability changes),
-then the tables created, then the views. `start_version` / `end_version` take a version's number or a
+table's rename, truncation, switch, columns (renames, drops, additions, type and nullability changes) and
+key change, then the tables created, then the views. `start_version` / `end_version` take a version's number or a
 time; with neither, the default version against its full alone. One state gives no rows, not an error,
 so an importer can ask on every backup. An index rebuild, a partition `MERGE` or `SPLIT` and a switch to
 a table since dropped are no event: their pages are written anew, or their rows are gone, and the row

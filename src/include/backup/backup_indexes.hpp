@@ -91,6 +91,7 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 struct RowKey {
 	int32_t index_id = -1;	// -1: none
 	std::string index_name;
+	std::string kind;			   // "clustered primary key", "clustered index", "primary key" or "unique index"
 	std::vector<int32_t> columns;  // column ids, by key ordinal
 	//! Each unique B-tree index that cannot be the key, and why, by index id.
 	std::map<int32_t, std::string> unusable;

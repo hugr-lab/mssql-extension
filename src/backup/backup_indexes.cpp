@@ -169,6 +169,8 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 		layout.table = name;
 		return tables.InRowUnit(layout.rowset_id, name);
 	};
+	// Both tables warmed together where that pays (a remote file: spec 097 task 5), not one round each.
+	WarmSystemTables(store, tables, {"sysidxstats", "sysiscols"});
 	std::map<std::pair<int32_t, int32_t>, CatalogIndex> indexes;
 	RowsetLayout idx;
 	const SysAllocUnit idx_unit = open("sysidxstats", idx);
@@ -291,6 +293,9 @@ RowKey PickRowKey(const CatalogTable &table, const std::vector<CatalogIndex> &in
 	if (pick) {
 		key.index_id = pick->first->index_id;
 		key.index_name = pick->first->name;
+		key.kind = pick->first->type == 1 ? (pick->first->is_primary_key ? "clustered primary key" : "clustered index")
+				   : pick->first->is_primary_key ? "primary key"
+												 : "unique index";
 		for (const auto &c : pick->first->key_columns) {
 			key.columns.push_back(c.column_id);
 		}

@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "backup/backup_indexes.hpp"
 #include "backup/backup_opened.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -34,6 +35,11 @@ void RegisterBackupChangedTablesFunction(ExtensionLoader &loader);
 struct WrittenPages {
 	std::unordered_map<uint64_t, std::vector<PagePointer>> by_unit;
 };
+
+//! Spec 089 PR 1b: a state's indexes (ReadIndexCatalog) through its catalog's files, a failure naming the state
+//! (`which`: "the older state's"): without them no key change could be told, so the call fails rather than miss one.
+IndexCatalog ReadStateIndexes(const OpenedCatalog &catalog, const PageStore &store, const BootstrapTables &tables,
+							  const char *which);
 
 //! The two states a change function compares (DQ-47): the full and the full with `diff_paths`, or
 //! versions `start_value` / `end_value` of the history of `paths` (an attached backup's or the files';

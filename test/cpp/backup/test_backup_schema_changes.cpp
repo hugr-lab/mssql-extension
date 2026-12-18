@@ -76,6 +76,26 @@ CatalogView View(int32_t id, const std::string &name, const std::string &modifie
 
 const ViewDefinition DEFINITION = [](bool, const CatalogView &v) { return v.definition.text; };
 
+// Spec 089 PR 1b: an index of table `object` keyed by `columns` (column ids, in key order).
+CatalogIndex Index(int32_t object, int32_t id, const std::string &name, uint8_t type, bool unique, bool pk,
+				   std::vector<int32_t> columns) {
+	CatalogIndex i;
+	i.object_id = object;
+	i.index_id = id;
+	i.name = name;
+	i.type = type;
+	i.is_unique = unique;
+	i.is_primary_key = pk;
+	int32_t ordinal = 1;
+	for (const auto c : columns) {
+		CatalogIndexColumn k;
+		k.column_id = c;
+		k.key_ordinal = ordinal++;
+		i.key_columns.push_back(k);
+	}
+	return i;
+}
+
 std::vector<std::string> Types(const std::vector<SchemaChange> &changes) {
 	std::vector<std::string> out;
 	for (const auto &c : changes) {
@@ -500,6 +520,124 @@ int main() {
 		same.tables.push_back(Table(10, "dbo", "t", 100, {Column(1, "id", "int", 56, false)}));
 		same.views.push_back(View(40, "v", "m1", "SELECT 1"));
 		Check(CompareCatalogs(same, same, false, DEFINITION).empty(), "one state: no change");
+	}
+
+	std::cout << "the key an import matches rows by (spec 089 D4, PR 1b)" << std::endl;
+	{
+		// (a) the unique clustered index over a nonclustered primary key.
+		auto t = Table(
+			10, "dbo", "t", 100,
+			{Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false), Column(3, "c", "int", 56, false)});
+		std::vector<CatalogIndex> indexes = {Index(10, 1, "cx", 1, true, false, {1, 2}),
+											 Index(10, 2, "pk", 2, true, true, {3})};
+		auto key = PickRowKey(t, indexes);
+		Check(key.index_name == "cx" && key.kind == "clustered index" && key.columns == std::vector<int32_t>({1, 2}),
+			  "(a) the unique clustered index before the primary key");
+		indexes[0].is_unique = false;
+		key = PickRowKey(t, indexes);
+		Check(key.index_name == "pk" && key.kind == "primary key",
+			  "(b) the primary key when the clustered index is not unique");
+		indexes[1].is_disabled = true;
+		key = PickRowKey(t, indexes);
+		Check(!key.Found() && key.unusable.count(2) && key.unusable.at(2) == "it is disabled",
+			  "a disabled primary key: no key, and why");
+		// The rowid choice's order among unique indexes: the single identity column first, then the fewest columns.
+		auto u = Table(
+			20, "dbo", "u", 200,
+			{Column(1, "id", "int", 56, false), Column(2, "a", "int", 56, false), Column(3, "b", "int", 56, false)});
+		u.columns[0].is_identity = true;
+		std::vector<CatalogIndex> unique = {Index(20, 2, "ux_ab", 2, true, false, {2, 3}),
+											Index(20, 3, "ux_id", 2, true, false, {1})};
+		Check(PickRowKey(u, unique).index_name == "ux_id", "the identity column's unique index first");
+		// Not a candidate: a nullable key column, a computed column not persisted, a datetime2(7), a sql_variant.
+		auto n = Table(30, "dbo", "n", 300, {Column(1, "k", "int", 56, true)});
+		key = PickRowKey(n, {Index(30, 1, "cx", 1, true, false, {1})});
+		Check(!key.Found() && key.unusable.at(1).find("nullable") != std::string::npos, "a nullable key column");
+		auto computed =
+			Table(40, "dbo", "computed", 400, {Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false)});
+		computed.columns[1].is_computed = true;
+		key = PickRowKey(computed, {Index(40, 2, "ux_b", 2, true, false, {2})});
+		Check(!key.Found() && key.unusable.at(2).find("not stored") != std::string::npos,
+			  "a computed column that is not persisted");
+		computed.columns[1].is_persisted = true;
+		Check(PickRowKey(computed, {Index(40, 2, "ux_b", 2, true, false, {2})}).Found(), "a persisted one is stored");
+		auto dt = Table(50, "dbo", "dt", 500, {Column(1, "k", "datetime2", 42, false)});
+		dt.columns[0].scale = 7;
+		key = PickRowKey(dt, {Index(50, 1, "pk", 1, true, true, {1})});
+		Check(!key.Found() && key.unusable.at(1).find("datetime2(7)") != std::string::npos, "a datetime2(7) key");
+		dt.columns[0].scale = 3;
+		Check(PickRowKey(dt, {Index(50, 1, "pk", 1, true, true, {1})}).Found(), "a datetime2(3) key");
+		auto variant = Table(60, "dbo", "variant", 600, {Column(1, "k", "sql_variant", 98, false)});
+		Check(!PickRowKey(variant, {Index(60, 1, "pk", 1, true, true, {1})}).Found(), "a sql_variant key");
+		// A doubted table (its index rows twice in a fuzzy copy) picks none.
+		key = PickRowKey(t, {Index(10, 1, "cx", 1, true, false, {1, 2})}, "twice");
+		Check(!key.Found() && key.unusable.at(1) == "twice", "a doubted table's key not judged");
+	}
+	{
+		// table_key_changed: a primary key added, one re-created on the same columns (none), a key column renamed
+		// (none), the clustered index dropped beside a primary key (re-picked), after the column events.
+		CatalogModel old_model, new_model;
+		old_model.tables.push_back(Table(10, "dbo", "add_pk", 100, {Column(1, "id", "int", 56, false)}));
+		old_model.tables.push_back(Table(20, "dbo", "same", 200, {Column(1, "id", "int", 56, false)}));
+		old_model.tables.push_back(Table(30, "dbo", "renamed", 300, {Column(1, "id", "int", 56, false)}));
+		old_model.tables.push_back(
+			Table(40, "dbo", "repick", 400, {Column(1, "a", "int", 56, false), Column(2, "c", "int", 56, false)}));
+		new_model = old_model;
+		new_model.tables[2].columns[0].name = "rid";
+		IndexCatalog old_indexes, new_indexes;
+		old_indexes.by_object[20] = {Index(20, 1, "pk_same", 1, true, true, {1})};
+		old_indexes.by_object[30] = {Index(30, 1, "pk_renamed", 1, true, true, {1})};
+		old_indexes.by_object[40] = {Index(40, 1, "cx", 1, true, false, {1}), Index(40, 2, "pk", 2, true, true, {2})};
+		new_indexes.by_object[10] = {Index(10, 2, "pk_add", 2, true, true, {1})};
+		new_indexes.by_object[20] = {Index(20, 2, "ux_same", 2, true, false, {1})};
+		new_indexes.by_object[30] = {Index(30, 1, "pk_renamed_2", 1, true, true, {1})};
+		new_indexes.by_object[40] = {Index(40, 2, "pk", 2, true, true, {2})};
+		const auto changes =
+			CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes);
+		const std::vector<std::string> want = {"table_key_changed:add_pk", "column_renamed:1",
+											   "table_key_changed:repick"};
+		Check(Types(changes) == want, "key changes by column set, after the column events");
+		if (Types(changes) != want) {
+			Print(changes);
+		}
+		if (changes.size() == want.size()) {
+			Check(changes[0].has_keys && changes[0].key_columns == std::vector<std::string>({"id"}) &&
+					  changes[0].old_key_columns.empty() &&
+					  changes[0].reason == "the key is the primary key pk_add, was none",
+				  "a key added: its columns, none before, the reason");
+			Check(changes[2].key_columns == std::vector<std::string>({"c"}) &&
+					  changes[2].old_key_columns == std::vector<std::string>({"a"}),
+				  "a key re-picked: the new and the old columns");
+		}
+		Check(CompareCatalogs(old_model, new_model, false, DEFINITION).size() == 1, "no indexes given: no key events");
+		// A key column of another type on the same columns; one state's index rows doubted (that side not judged);
+		// both doubted (nothing known: none).
+		auto retyped = new_model;
+		retyped.tables[1].columns[0].type_name = retyped.tables[1].columns[0].system_type_name = "bigint";
+		retyped.tables[1].columns[0].system_type_id = 127;
+		auto same_ids = new_indexes;
+		same_ids.by_object[20] = {Index(20, 1, "pk_same", 1, true, true, {1})};
+		auto keyed = CompareCatalogs(old_model, retyped, false, DEFINITION, nullptr, nullptr, &old_indexes, &same_ids);
+		bool found = false;
+		for (const auto &k : keyed) {
+			if (k.change_type == "table_key_changed" && k.name == "same") {
+				found = k.reason.find("changed type, int to bigint") != std::string::npos;
+			}
+		}
+		Check(found, "a key column of another type is a key change");
+		auto doubted = new_indexes;
+		doubted.doubtful[10] = "twice";
+		auto one = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &doubted);
+		Check(!one.empty() && one[0].name == "add_pk" && !one[0].key_judged && one[0].old_key_judged &&
+				  one[0].reason == "the key is not judged (twice), was none",
+			  "one state doubted: the event, that side not judged");
+		auto both_old = old_indexes;
+		both_old.doubtful[10] = "twice";
+		auto both = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &both_old, &doubted);
+		Check(both.empty() || both[0].name != "add_pk", "both states doubted: none");
+		Check(CompareCatalogs(old_model, new_model, true, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes)
+					  .size() == 4,
+			  "across a history break every table reloads, no key events");
 	}
 
 	if (failures) {
