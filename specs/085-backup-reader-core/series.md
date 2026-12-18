@@ -22,10 +22,10 @@ experiment ran on; **(unverified)** = inferred or never observed.
 | [086](../086-backup-row-formats-and-types/spec.md) | row formats and types | ROW and PAGE compression, sparse, `xml`, the 2025 `json` spike (`sql_variant`, spatial, `hierarchyid`, `vector`: spec 093, both paths, 2026-11-13) | 085 | 25 d, 5 wk + `json` spike 1–2 wk | medium (ROW / PAGE known only through DbReader's facts); high for `json` |
 | [087](../087-backup-encryption/spec.md) | encryption and TDE | the `mssql_backup_key` secret, selection by scope then thumbprint, encrypted containers, TDE pages | 085 | 16.5 d, 3–3.5 wk + E10 spike | low–medium; the TDE log tail is open |
 | [088](../088-backup-columnstore/spec.md) | columnstore | E5's decoder in C++: segments, dictionaries, VLD, rowgroups, delete bitmaps, delta stores, archive | 085 (+ CD integers from 086 PR 1) | 37.5 d, 6–9 wk | medium (version drift) |
-| [089](../089-backup-incremental-api/spec.md) | the change feed and its applier | **revised 2026-12-17 (DQ-53)**: the change feed completed (row changes over recovered states, clustered columnstore changes, changed tables, indexes and keys, rid moves) and `mssql_backup_apply`, which writes it into a DuckLake, one snapshot per source version, with DQ-49's modes; Iceberg later. Was: the lake-mode reader and the Parquet export (41.5 d) | 085, 088, 090 | 63–66 d | medium |
+| [089](../089-backup-incremental-api/spec.md) | the change feed and its applier | **revised 2026-12-17 (DQ-53)**: the change feed completed (row changes over recovered states, clustered columnstore changes, changed tables, indexes and keys, rid moves) and `mssql_backup_apply`, which writes it into a DuckLake, one snapshot per source version, with DQ-49's modes; Iceberg later. Was: the lake-mode reader and the Parquet export (41.5 d) | 085, 088, 090 | 66–69 d | medium |
 | [090](../090-backup-tail-recovery/spec.md) | tail recovery | redo and undo of a backup's own log tail, restore mode and lake mode, pending pages with the allocation-first rule, stale pages with variant 1, the allocation images of the recovered state | 085 (089 until DQ-52) | 58.5 d, 10–12 wk | medium |
 
-**Total ≈ 264–266 working days since 2026-11-13 (with 089 at its old 41.5 d; revised to 63–66 d on 2026-12-17, DQ-53), about 53 weeks for one developer (274.5–276.5, 55 weeks, before 086's shared types moved to spec 093); about 37 weeks with two** (085's
+**Total ≈ 264–266 working days since 2026-11-13 (with 089 at its old 41.5 d; revised to 63–66 d on 2026-12-17, DQ-53, and to 66–69 d after its review on #802), about 53 weeks for one developer (274.5–276.5, 55 weeks, before 086's shared types moved to spec 093); about 37 weeks with two** (085's
 84.5–86.5 days (79 before PR 2 was split in five, owner 2026-11-10), then track A's 89 days beside track B's 101, 089's docs day included; see below). The
 `json` decoder (086 PR 6, ~3 d, only if E9 passes), the spikes E9 and E10, and spec 091 (SQL Server
 code pages, generated tables and vectorized kernels), which 085 PR 2 needs, are outside the total;
@@ -104,8 +104,8 @@ types beside them → 089 → 090. The dependencies above still hold (088 needs 
 
 **Revised again, 2026-12-03 and 2026-12-17 (DQ-52, DQ-53).** The files are the base, so 090 no longer
 needs 089. 090's restore mode was built first (PR 1–4c, merged by 2026-12-17), and its chain mode comes
-next. 089 is now the change feed and its applier. Its PR 1 (the feed) and PR 2 (the DuckLake applier) do
-not wait for chain mode: on fulls and differentials the lake follows the differentials' cadence, and log
+next. 089 is now the change feed and its applier. Its PR 1 (the feed, as four PRs since the review of #802)
+and PR 2 (the DuckLake applier) do not wait for chain mode: on fulls and differentials the lake follows the differentials' cadence, and log
 backups join as versions when chain mode lands.
 
 Each PR merges before the next opens (no stacked PRs).

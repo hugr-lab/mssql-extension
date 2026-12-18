@@ -1086,6 +1086,16 @@ version.
   `'per_table'` (each table its own commit, the first point reached over several snapshots, resumable
   by table), and a per-table `keep_history` log (every row change, append-only) is in v1 beside DQ-49's
   modes.
+- **Review of #802** (oluies, 2026-12-17; folded into 089 the same day). A delete an `accumulate` /
+  `retain` table keeps leaves the row archived (`_mssql_deleted_at`), out of every later match, and an
+  update whose key changed is applied as a delete and an insert (089 D3); both refine DQ-49, and the
+  owner confirmed both on 2026-12-18. A change to `mirror` deletes the archived rows; a TRUNCATE or
+  SWITCH OUT is applied before the rows, as DQ-49 says; an update that changes no value is dropped.
+  `rid_moves` pairs rows by their values before their rids. A key change at the source, and a table's
+  steps into and out of `as_read`, go through D7's comparison. `__history` logs both rows of an update
+  and needs no baseline. Every commit of the applier updates one registry row, so two appliers always
+  conflict. Retention keeps a snapshot any rule keeps, through `mssql_backup_expire`. 089 PR 1 splits
+  into four PRs with a feed check of its own.
 - **Open, the owner's** (089 § Open points): the pruning defaults, and closing mssql-ducklake #56 / #57.
 
 **Affects** 089 (rewritten), 090 (chain mode: a version's recovered state built once per apply step),
