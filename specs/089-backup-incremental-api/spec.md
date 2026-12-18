@@ -6,7 +6,8 @@ lake-mode reader and the Parquet export), which DQ-52 had already cut down; that
 085, 088 and 090 (restore mode built; chain mode planned there). Markers and source abbreviations as in
 085 (DuckLake as `DL/`, DuckDB as `DD/`); the owner's decisions as DQ-nn
 ([decisions.md](../085-backup-reader-core/decisions.md)). Reviewed on #802 (oluies, 2026-12-17): its twelve
-findings are folded in, each marked "review of #802".
+findings are folded in, each marked "review of #802"; so are those of its second review (2026-12-18),
+marked "second review of #802".
 
 ## Summary
 
@@ -93,10 +94,13 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   redo gives P and Q at once (files-as-base § The import). The pages compared are those written past
   **W(P)**, the lower of P's LastLSN and the first LSN of the oldest transaction open at P
   (files-as-base, E25 §4), not P's checkpoint as today (`old_checkpoint`): a transaction undone in P
-  that commits later leaves its pages at LSNs below P's end. W is a field of the recovered version
-  (`RecoveredBackup::watermark`), set here for fulls and differentials (task 1) and by 090's chain mode
-  for log versions. A recovered version is built once per apply step and shared by the step's calls:
-  `changed_tables`, `schema_changes` and every table's `table_changes`. They go through 090's
+  that commits later leaves its pages at LSNs below P's end. A transaction open at P whose BEGIN the
+  tail does not hold lowers W to the tail's start, `min(FirstLSN, CheckpointLSN)`. LastLSN is the next
+  record's LSN, so a page is compared when its LSN is W or more (PR 1a). W is a field of the recovered
+  version (`RecoveredBackup::watermark`), set here for fulls and differentials (task 1) and by 090's
+  chain mode for log versions. A recovered version is built once per apply step and shared by the
+  step's calls: `changed_tables`, `schema_changes` and every table's `table_changes`. A table that lags
+  behind the step moves from its own P (D8), recovered once per step too. The calls go through 090's
   `OpenedBackup::Recovered` and `RecoveredTableOf`:
   - the catalog stage is kept in the opened backup's cache under its estimate (085 D9; 090 D9's spill);
   - a table's recovered pages are kept only while a statement holds them (090 D11 step 1.5b). So the
@@ -119,13 +123,14 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   of #575):
   - **A table with a key** (D4 (a), (b)): the feed's pairing is set aside. Its removed rows (deletes and
     `update_preimage`s) and added rows (inserts and `update_postimage`s) are matched by D4's key: a key
-    on both sides is an **update** (a row deleted and inserted again, a heap row the server moved), a
-    key removed only a **delete**, judged by the mode, a key added only an **insert**. So an update
-    whose key changed is a delete of the old key and an insert of the new one. The feed pairs by rid,
-    and in a heap a slot freed by a delete and filled by an insert in the same step pairs the two rows
-    as an update: kept as one, `accumulate` would overwrite the deleted row. Hence a real `UPDATE … SET
-    pk = …` leaves its old-key version archived in `accumulate` / `retain` (`__history` logs both rows,
-    D10), and a swap or a chain of keys inside one step comes out right in every mode (review of #802).
+    on both sides is an **update** (a row deleted and inserted again, D3's limit below; a heap row the
+    server moved), a key removed only a **delete**, judged by the mode, a key added only an **insert**.
+    So an update whose key changed is a delete of the old key and an insert of the new one. The feed
+    pairs by rid, and in a heap a slot freed by a delete and filled by an insert in the same step pairs
+    the two rows as an update: kept as one, `accumulate` would overwrite the deleted row. Hence a real
+    `UPDATE … SET pk = …` leaves its old-key version archived in `accumulate` / `retain` (`__history`
+    logs both rows, D10), and a swap or a chain of keys inside one step comes out right in every mode
+    (review of #802).
   - **A keyless table** (D4 (c)): the feed's pairs, under `rid_moves` (asked for on keyless tables
     only), are the updates: a pair at one rid updates the lake row at that rid, a **move**
     (`_mssql_old_rid` set, the values equal) the lake row at its old rid. A lone row is a delete,
@@ -134,11 +139,28 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     removed and added again under its key) is dropped from the set: no statement touches its row, and
     `__history` does not log it. A keyless move stays, for its new rid, and is not logged either (D10).
   - **A TRUNCATE or a SWITCH OUT** (`table_truncated`, `partition_switched_out`) is applied first, as
-    DQ-49 says. The live rows it removed (the whole table, or those of the switched-out partitions by
-    the partition function's boundaries) are deleted in `mirror` and archived otherwise, logged once
-    with their cause (D10), and taken out of the set's removed side, where the feed lists them (the
-    older state's pages the table no longer lists). Q's rows there are then inserts, so a table
-    truncated and loaded again with the same keys keeps its purged rows in `accumulate` / `retain`.
+    DQ-49 says. The rows it removed come from the feed, which lists them on the removed side (the older
+    state's pages the table no longer lists) and marks each with its cause, `truncate` or `switch_out`
+    (`_mssql_cause`, § The change feed), by the rule the two events use: a rowset the table kept whose
+    pages a TRUNCATE dropped, of the whole table or of some partitions (`WITH (PARTITIONS …)`), and one
+    another table holds in Q. Rowsets, not partition numbers: `table_truncated` numbers partitions in Q
+    and `partition_switched_out` in P, and a SPLIT or MERGE renumbers them. The marked rows are matched
+    to the live rows by key, or by `_mssql_rid` in a keyless table. The partition function is never
+    evaluated in the lake: DuckDB compares a string by its bytes, not under the column's collation, and
+    NULLs (in the leftmost partition, or with a NULL boundary under RANGE RIGHT), RANGE LEFT against
+    RIGHT and a SPLIT or MERGE in the same step would pick other rows, which `mirror` deletes for good
+    (second review of #802). Those rows are deleted in `mirror` and archived otherwise, logged once with
+    their cause (D10), and taken out of the set's removed side. Q's rows there are then inserts, so a
+    table truncated and loaded again with the same keys keeps its purged rows in `accumulate` /
+    `retain`. Two cases the feed does not tell apart:
+    - a row an update moved out of a partition before the partition was switched out in the same step
+      is marked with that partition's rows, so `accumulate` / `retain` archive its old version under the
+      switch, and its new version is an insert;
+    - a partition switched out to a table dropped in the same step (a sliding window's staging table)
+      raises no event: its rowset is no table's in Q, as a rebuilt or merged one's is not, so its rows
+      are plain deletes, archived with no cause, and a reload of their keys in the step is D3's limit.
+
+    `mirror` ends right in both.
 
   Then:
   1. the deletes, by the mode: `DELETE FROM lake.t WHERE <key> IN (…)` for those it applies, and
@@ -163,15 +185,31 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   IS NOT NULL`, logged as no change: the source changed nothing) and drops the column; the live rows
   already equal the source, so no comparison is needed (review of #802).
 
-  **A limit, keyless tables in `accumulate` / `retain`**: inside one step a heap slot freed by a delete
-  and filled by an insert pairs the two rows by rid, and with no key nothing tells that from an update.
-  The deleted row is overwritten. A row that moved (a REBUILD, a shrink, even onto a page freed in the
-  same step) is paired by its values first (`rid_moves`, § The change feed), so moves do not cause it;
-  a row both moved and changed in one step is a delete and an insert, which archives its old version.
+  **A limit of `accumulate` / `retain`: a row deleted and replaced inside one step reads as an
+  update**, and is overwritten instead of archived. Without the log records nothing tells the two apart:
+  - in a table with a key, a key deleted and inserted again in one step (a purge, then a reload of the
+    same ids before the next backup) is on both sides, so an update (second review of #802);
+  - in a keyless table, a heap slot freed by a delete and filled by an insert pairs the two rows by rid.
+    A row that moved (a REBUILD, a shrink, even onto a page freed in the same step) is paired by its
+    values first (`rid_moves`, § The change feed), so moves do not cause it; a row both moved and
+    changed in one step is a delete and an insert, which archives its old version.
+
   `keep_history` keeps the overwritten row as the update's preimage (D10). `accumulate` / `retain` on a
-  keyless table gives a WARNING when configured, naming this and the ways out: `keep_history`, or a
-  unique key at the source. (Over log backups the records would tell a delete and an insert from a
-  modification; using them is not planned.)
+  table not in `keep_history` gives a WARNING when configured, naming this and the ways out:
+  `keep_history`, and for a keyless table a unique key at the source. (Over log backups the records would
+  tell a delete and an insert from a modification; using them is not planned.)
+
+  The value pairing has a tie of its own, which archives the wrong row rather than none: a row deleted
+  while another is updated to its values archives the other's old values (§ The change feed).
+  `keep_history` logs the same delete, so there only "as of" is right, as multisets.
+
+  The converse comes from comparison rules. SQL Server compares a string key ignoring trailing spaces,
+  and under an insensitive collation case, accents, kana type or width too, and a binary key with the
+  shorter value padded by zero bytes (`0x01 = 0x0100`); the lake matches bytes. So a key updated only in
+  those (`'abc'` → `'ABC'` under a CI collation, `'abc'` → `'abc '`, `0x01` → `0x0100`) is a delete of
+  the old form and an insert of the new one: `mirror` ends right, `accumulate` / `retain` archive the
+  old form, which the source never deleted, and `__history` logs a delete and an insert (second review
+  of #802).
 
 - **D4 — rows are matched by key, never by page.** The lake has no `_mssql_page` and no `_mssql_lob`
   (DQ-52's open point 1, decided here). Per table, the first that applies:
@@ -285,6 +323,19 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   the next step its recovery covers, or at the next full, and one applied `as_read` heals there by D7
   (D2). The step's snapshot is still one per source version. This is also what a target without
   multi-table commits needs (§ Later versions).
+
+  So one step can need several Ps: its own, and for each lagging table the version it was last applied
+  at (second review of #802). Each is a recovered version as the step's P is, built once per step and
+  shared by the tables that move from it (D2):
+  - a full or a differential: restore mode of its files (a differential with its full);
+  - a log version in Q's base: chain mode, which keeps that P's version of each page its redo writes up
+    to Q (090 D12's C3). Whether one redo pass keeps several Ps is chain mode's choice;
+  - a log version before a newer full: recovered as its own version, and Q's pages compared with it
+    past W(P) by their LSNs, as between two fulls (files-as-base).
+
+  The lagging tables are applied grouped by their P, so a P's recovered pages are held only while its
+  tables' calls run, as D2 holds the step's. A P whose files are gone is D7's lost P: the table is
+  compared by key.
 
 - **D9 — targets are profiles; DuckLake first.** The applier checks the target catalog's type. In this
   spec: `ducklake`, including one whose metadata lives in SQL Server through mssql-ducklake. Any other
@@ -408,14 +459,14 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   recovered. Under it, a table one recovery could not cover is an error naming the table and the reason.
   The applier learns of it from `changed_tables` first.
 - **`mssql_backup_changed_tables(name | path, start_version, end_version [, recovery])`**: one row per
-  table with any change between the two states.
+  table that may have changed between the two states: a superset, never missing one.
 
   | column | meaning |
   |---|---|
   | `object_id`, `schema_name`, `name`, `type` | the table |
-  | `row_changes` | BOOLEAN: some page of it was written past W(P), or a LOB page under it (DQ-47's off-row rule) |
+  | `row_changes` | BOOLEAN: its rows may have changed. Some page of it was written past W(P), or a LOB page under it (DQ-47's off-row rule); under `recovery`, also when a unit of it has records in either state's tail, since P's own recovery rewrites pages too (PR 1a) |
   | `schema_events` | LIST: its `schema_changes` events |
-  | `est_pages` | the pages to compare |
+  | `est_pages` | the pages to compare; NULL, with the reason, when an IAM chain cannot be read |
   | `status`, `reason` | the recovery's verdict on either side (D2) |
 
   The changed pages come from what the feed already knows: the differential's own pages, the pages
@@ -442,11 +493,19 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   (`PairPartition`). A partitioning of the changed rows, lone or paired by rid, by a digest of their
   values (`mssql_backup_change_hash`'s), spilled as `LoneRows`' is, pairs a digest's old and new rows in
   rid order. A multiset tie (identical rows) pairs any old row with any new one, which is the same lake
-  state; so does an update whose new values equal a row deleted in the same step, which pairs as a move
-  and leaves the update's old version as the delete. A pair at two rids is reported as an
-  `update_preimage` / `update_postimage` with equal values. Every row gets a column `_mssql_old_rid`
-  (NULL unless the row is the postimage of a move), which the applier matches on (D3). Default false,
-  DQ-47's behaviour.
+  state. An update whose new values equal a row deleted in the same step (A (x) deleted while B goes
+  from y to x) pairs as a move A → B and leaves B's old version, y, as the delete: the same lake state
+  in `mirror`, but in `accumulate` / `retain` the archive and `__history` name y, which the source never
+  deleted, instead of x. "As of" stays right as multisets (D3's limit; second review of #802). A pair at
+  two rids is reported as an `update_preimage` / `update_postimage` with equal values. Every row gets a
+  column `_mssql_old_rid` (NULL unless the row is the postimage of a move), which the applier matches on
+  (D3). Default false, DQ-47's behaviour.
+- **`_mssql_cause`** on `table_changes`' rows: `truncate` or `switch_out` on a removed row whose
+  rowset a TRUNCATE emptied or a SWITCH OUT took, by the rowset rule `schema_changes` reports
+  `table_truncated` and `partition_switched_out` by; else NULL. The collector knows each page's rowset.
+  The applier takes those events' rows by it (D3), never by evaluating the partition function in the
+  lake, and never by partition number, which a SPLIT or MERGE in the step renumbers (second review of
+  #802).
 - **Clustered columnstore row changes** (088 D7, the evidence measured on E11). Between two states the
   changed rows are:
   - the rows of rowgroups that appeared, disappeared or became TOMBSTONE;
@@ -489,7 +548,7 @@ SELECT * FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-17 10:00'); 
 | `tables`, `schemas` | all user tables (`NOT is_ms_shipped`) | patterns, fixed at the first call; a table added later starts with an initial load at the next step |
 | `modes`, `retain`, `keep_history` | `mirror`, none, none | D10; stored in the registry; changed later by passing them again (`accumulate` → `mirror` deletes the archived rows, D3) |
 | `step` | `'each'` | the cadence (§ The operating model; step 1 below), with D10's WARNING |
-| `until` | the newest | the last version to apply (a time or a backup set) |
+| `until` | the newest | the last version to apply (a backup set, or a time: the last file finished by then, since the lake steps by files) |
 | `refresh` | true | `mssql_backup_refresh(source)` first |
 | `unrecoverable` | `'skip'` | owner 2026-11-28; D2, D8 |
 | `initial_load` | `'per_table'` | D11 |
@@ -600,14 +659,18 @@ D3's statements, a compaction and a re-attach on one, its files encrypted
     shortcut (OneLake virtualises it as Delta).
 - **The Parquet export** (the old PR 2), if task 13's measurement shows DuckLake's writer limits the
   initial load of a large database. It would be written then over versions, not `since_lsn`.
-- **Points finer than a file** (STOPAT inside a log backup): not planned (files-as-base open point 4).
+- **Lake snapshots finer than a file.** The reader gets points inside a log backup with 090 D12's C5
+  (#808; owner, 2026-12-18): `AT (TIMESTAMP => t)` gives the state `RESTORE … WITH STOPAT = t` gives,
+  except inside a log backup with bulk-logged data (files-as-base open point 4). The applier still
+  steps by files: `until := <time>` and `mssql_backup_lake_snapshot` resolve a time to the last file
+  finished by it, and a snapshot per point inside a file is not planned (second review of #802).
 - **More than one source database per lake** (DQ-22): later, with a schema prefix.
 
 ## Resources
 
 | component | grows with | home or bound |
 |---|---|---|
-| a step's recovered P and Q | the pages the step's redo writes; one recovery per version (D2) | 090 D9's buffer-managed page states, cached under the opened backup's estimate, spilled past their budget |
+| a step's recovered Ps and Q | the pages the step's redo writes; one recovery per version (D2), and one per older P a lagging table needs (D8) | 090 D9's buffer-managed page states, cached under the opened backup's estimate, spilled past their budget |
 | a table's net change set (D3) | its changed rows | a DuckDB temporary table: buffer-managed, spills to `temp_directory` |
 | `rid_moves`' value pairing (heaps, CCI) | rows unpaired by rid | a second partitioning by value digest, spilled to `temp_directory` as `LoneRows`' partitions are |
 | the initial load | the table | DuckLake's writer under `memory_limit`; the scan's reservations (085 D17) |
@@ -633,19 +696,33 @@ D3's statements, a compaction and a re-attach on one, its files encrypted
   (090 D12).
 - **The oracle lane** applies each chain fixture and checks every step's lake against RESTORE of that
   point (`EXCEPT ALL` both ways, LOBs by digest, as `compare_rows`). The chains are the fulls and
-  differentials of `load`, `schema_changes`, `history_break`, `columnstore_rebuild`, `lob_changes` and
-  `switch_in` now, and E25's log chain as a generated fixture once 090's chain mode is in. A
+  differentials of `load`, `schema_changes`, `history_break`, `columnstore_rebuild`, `lob_changes`,
+  `switch_in` and `chain` now, and `chain`'s log backups once 090's chain mode is in. `schema_changes`,
+  `history_break`, `lob_changes` and `switch_in` are not in `generate.sh`'s default `FIXTURES`, which
+  the lane uses, so task 13 adds them and checks their sets on every version (the lane's per-set
+  compares then run on them too). Measured on 2022 on 2026-12-18, one fixture per run: 10–17 s each with
+  the server's start, which the lane pays once; 45 MB together (second review of #802). A
   route-independent check: applying every version and applying `step := 'latest'` leave equal mirror
   tables.
 - **Modes**: a purge fixture (rows deleted by age, a TRUNCATE, a SWITCH OUT of the oldest partition):
-  - `accumulate` keeps every purged row;
+  - `accumulate` keeps every purged row, except those D3's limit overwrites;
   - `retain` keeps the old ones and applies newer deletes;
   - `__history` holds every change with its cause, and "as of" each earlier point equals RESTORE of
     it;
   - `mirror` equals RESTORE;
   - a keyless heap purged and its freed slots filled by inserts, in a later version (the archived rows
-    kept, D3) and in the same one (D3's limit: the deleted row in `__history`, the WARNING);
+    kept, D3) and in the same one (D3's limit: the deleted row overwritten; in `__history` with
+    `keep_history`, the WARNING without it);
+  - a table with a key purged and the same keys inserted again with other values, in a later version
+    (the archived rows kept) and in the same one (D3's limit: an update; the old version in `__history`
+    with `keep_history`, the WARNING without it);
+  - a row deleted while another is updated to its values, in a keyless table (the tie: "as of" right);
+  - keys updated only in case under a CI collation and only in trailing zero bytes in a binary key
+    (`mirror` right; `accumulate` archives the old form, D3);
   - a TRUNCATE and the same keys loaded again in one step (the purged rows kept, logged once, D3);
+  - a SWITCH OUT and a partition TRUNCATE taken by `_mssql_cause` (D3): a string partitioning column
+    under a CI collation, NULLs, RANGE LEFT and RIGHT, a SPLIT in the same step that renumbers the
+    partitions; and a partition switched out to a table dropped in the same step (plain deletes, D3);
   - `accumulate` changed to `mirror`: no archived row left (D3).
 - **Schema evolution**: every DDL case of `schema_changes.sql` and `ddl_window`, in every mode. A type
   change DuckLake promotes is not rewritten, except one into `datetimeoffset` (D5); a narrowing in
@@ -692,7 +769,8 @@ Acceptance:
   3. `mssql_backup_indexes`, `bk.indexes()` (the model reads `sysidxstats` / `sysiscols`), the
      `table_key_changed` event — 4 d
 - PR 1c, the moves:
-  4. `rid_moves`: the pairing by values first, then by rid; `_mssql_old_rid` — 4 d
+  4. `rid_moves`: the pairing by values first, then by rid; `_mssql_old_rid`; `_mssql_cause`
+     (second review of #802) — 4.5 d
   5. By-value comparison where layouts differ: check, fix if needed — 1–2 d
 - PR 1d, clustered columnstore:
   6. Clustered columnstore row changes (rowgroups, delete bitmap, delta stores, pairing by key or
@@ -717,15 +795,17 @@ is applied by D7's comparison at each step that lists it: correct, slower)
    retries, the refusals, foreign writes (D13) — 5 d
 9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
    the registry's columns and views — 6 d
-10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first,
-    DELETE / archive + MERGE by key or `_mssql_rid` / `_mssql_old_rid`, `_mssql_deleted_at` (D3, D4),
-    the modes and their changes, reloads, key changes and breaks (D7, by
-    key or by values), the `unrecoverable` policy and `as_read`'s healing; the promotion measurement of
-    D5 — 8 d
+10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by
+    `_mssql_cause`), DELETE / archive + MERGE by key or `_mssql_rid` / `_mssql_old_rid`,
+    `_mssql_deleted_at` (D3, D4), the modes and their changes, reloads, key changes and breaks (D7, by
+    key or by values), the `unrecoverable` policy, `as_read`'s healing and the lagging tables' own Ps
+    (D8, second review of #802); the promotion measurement of D5 — 8.5 d
 11. `keep_history` (D10) — 2 d
 12. Initial load (D11), both `initial_load` forms — 2 d
-13. The oracle lane over the chains; the mode, evolution, key, failure and unrecoverable tests; the
-    initial-load measurement that decides the export — 5 d
+13. The oracle lane over the chains, with the four chain fixtures `generate.sh` does not make by
+    default, checked on every version; the mode, evolution, key, failure and unrecoverable tests, the
+    purge fixture's cases of the second review of #802 among them; the initial-load measurement that
+    decides the export — 6 d
 
 **PR 3 — retention**
 
@@ -736,7 +816,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
 15. Docs: README, `DATAMODEL.md` (the import flow and its diagram), `CLAUDE_FUNCTIONS.md`, CLAUDE.md,
     CHANGELOG — 2 d
 
-**Total ≈ 66–69 days** (PR 1 29–32 over four PRs, PR 2 31, PR 3 4, docs 2), on top of 090's chain
+**Total ≈ 68–71 days** (PR 1 29.5–32.5 over four PRs, PR 2 32.5, PR 3 4, docs 2), on top of 090's chain
 mode (≈ 22–24 d, files-as-base). PR 2 does not wait for chain mode: on fulls and differentials it
 mirrors at the differentials' cadence, and log backups join as versions when chain mode lands, with no
 change to the applier. For comparison, the 2026-11-05 draft costed 41.5 d here, and mssql-ducklake's 022–024 117 d (PR #56 at
@@ -761,8 +841,10 @@ old-key version.
 - **Keyless tables are costly on moves**: a heap REBUILD, a shrink, or a CCI's tuple mover rewrites that
   lake table's moved rows (D4 (c)). It is correct, named in a WARNING, and avoided by a unique key at the
   source.
-- **Keyless tables in `accumulate` / `retain` can lose a row to a slot an insert reuses inside one
-  step** (D3's limit). Named in a WARNING when configured; `keep_history` keeps the row.
+- **`accumulate` / `retain` can lose a row deleted and replaced inside one step** (D3's limit): a key
+  deleted and inserted again, a heap slot an insert reuses. Named in a WARNING when configured;
+  `keep_history` keeps the row. A string key changed only in case or trailing spaces archives its old
+  spelling (D3).
 - **Value pairing** reads every row of the rowgroups that appeared and went; a REORGANIZE of a large
   partition is a large step.
 - **Real-world coverage** rests on 090's guards. A TDE log tail is refused (087 E10), and its tables
