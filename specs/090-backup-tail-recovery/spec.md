@@ -483,8 +483,10 @@ log backups (R§8 phase 4 stays out).
     - Redo runs from the base up to the stop, that record left out, and the transactions open there are undone:
       STOPAT's rule. The records between the last commit at or before t and the stop are redone, then undone, so
       the rows are those of a stop at that last commit (review of #808). W is taken at the stop.
-    - No commit later than t on the fork: the newest version of the fork that a base reaches. No commit lies
-      between t and its end, so it is the state at t.
+    - No commit later than t on the fork: the newest version of the fork that a base reaches. No commit among the
+      files lies between t and its end, so it is the state at t as far as the files go. When t is past that
+      version's finish, the database may have changed after its last backup present: a WARNING says so (review of
+      #808), as RESTORE finds a STOPAT past the end of the log.
     - A stop no base reaches (t before every base's end, or a hole before the stop, or the stop only in a data
       backup's tail): the last version finished by t, as today, with a WARNING saying why the point is not exact.
     - The time is the commit time a COMMIT_XACT carries: the server's local time, as STOPAT and the history's own
@@ -500,8 +502,8 @@ log backups (R§8 phase 4 stays out).
     - The default version is the head, the last version in order (`Latest()`, as today; the log versions among
       them from C2a), unless `snapshot_version` / `snapshot_time` choose another: kept by its backups, and when
       they are gone the latest, with a WARNING, as today.
-    - Nothing watches the folder. Each version's state records its last access. At a statement's first touch of
-      the catalog (its bind), when the last check is older than the TTL:
+    - Nothing watches the folder. Each version's state records its last access. At a transaction's first touch of
+      the catalog (its first bind; below), when the last check is older than the TTL:
       - every version's state untouched for longer than the TTL is dropped, the head's included: its catalog and
         its stages (C2b), built again at its next read. A state a transaction reading it holds stays until no such
         transaction is open, as today. The files' entries in the opened-file cache (header, page index, log map)
@@ -513,12 +515,23 @@ log backups (R§8 phase 4 stays out).
       it" (085 PR 4c-2) for a `history true` ATTACH. An idle catalog thus gives its memory back, and its head's
       first read after the TTL builds its stages again along its path: intended; a TTL longer than the gaps
       between reads keeps them.
+    - A transaction keeps the history its first touch saw: the versions, their numbers and the head, as DuckDB's
+      catalogs (and a DuckLake's snapshots) keep a transaction's view, and as `MSSQLTransactionMetadata` keeps the
+      TDS catalog's (review of #808). So the check runs at a transaction's first touch of the catalog, an
+      autocommit statement being a transaction of its own, never between two statements of one transaction; a
+      check or a refresh made meanwhile by another transaction reaches it only at its next transaction. Its own
+      `CALL b.refresh()` is seen by its next statement, as its own act. This replaces 085 PR 4c-2's "a
+      transaction keeps no versions, so its next statement reads a refresh made meanwhile". C6's tests take two
+      statements of one transaction across a TTL and across another connection's refresh.
     - The TTL: setting `mssql_backup_cache_ttl`, in seconds as `mssql_catalog_cache_ttl`, 300 (5 minutes) by
       default, and ATTACH option `cache_ttl` over it. It drives both the eviction and the listing; 0 turns both
       off (a refresh by `CALL b.refresh()` only, the states kept while the history has them, as today). It is read
       by a `history true` ATTACH only: a backup attached without `history` is one version, never listed again.
       `CALL b.refresh()` still checks at once. C6's PR adds the setting's row to CLAUDE_SETTINGS.md and the
       option to CLAUDE_FUNCTIONS.md's ATTACH row.
+    - *A change of meaning* (review of #808): a `history true` ATTACH, which today stays as it was until `CALL
+      b.refresh()`, takes new backups in on its own and moves its head once the TTL has passed. That is C6's point;
+      C6's PR records it in the CHANGELOG, and `cache_ttl 0` keeps today's behaviour.
     - On S3 a check is one LIST: the listing's size and ETag go into the open in place of a HEAD per file, and a
       file whose size and ETag are unchanged keeps its header.
     - The versions renumber at a check (*Version numbers*, above). A file that a state reads and that changed or
@@ -949,8 +962,8 @@ log backups (R§8 phase 4 stays out).
   - **C5, a point in time** (2-3 d): D12's item. Its PR records the change of `AT (TIMESTAMP)`'s meaning in
     CLAUDE_FUNCTIONS.md and the CHANGELOG.
   - **C6, a backup folder as a catalog** (3-4 d), after C2b: D12's last item. The TTL setting and ATTACH option,
-    each version's last access, the check at a statement's first touch (eviction, then the listing), the S3
-    listing's size and ETag into the open, the head as the default.
+    each version's last access, the check at a transaction's first touch (eviction, then the listing), the
+    version list kept per transaction, the S3 listing's size and ETag into the open, the head as the default.
   - **The columnstore part** (the 097 session, after C2a): a clustered columnstore's units across log backups --
     the tuple mover, delete bitmaps, delta stores. Its cases in `chain` (the tuple mover and a REORGANIZE are
     089's, above):
