@@ -47,5 +47,10 @@ struct ResolvedTable {
 //! resolved it; empty when there is none or either is gone.
 ResolvedTable FindResolvedTable(const MSSQLCatalog &catalog, const std::string &schema, const std::string &table);
 
+//! The context that most recently resolved a table of `catalog` on this thread (the statement the rewriter is asking
+//! about: it asks a catalog only after resolving its tables), or null. For a node none of whose own tables is noted
+//! -- one naming only a CTE of an enclosing scope -- whose session settings still decide.
+shared_ptr<ClientContext> LastResolvingContext(const MSSQLCatalog &catalog);
+
 }  // namespace mssql
 }  // namespace duckdb

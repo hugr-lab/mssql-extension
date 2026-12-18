@@ -237,5 +237,70 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS md_str (TYPE mssql, maxdop '1');
 statement ok
 DETACH md_str;
 
+# --- Never on Fabric / Synapse (review of #801): a session SET for a SQL Server catalog does not reach one attached
+# beside it (Fabric emulated: mssql_test_dml_platform at ATTACH). Scans, kept off the rewriter.
+statement ok
+SET mssql_test_dml_platform = 'fabric';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mdf (TYPE mssql);
+
+statement ok
+RESET mssql_test_dml_platform;
+
+statement ok
+SET mssql_maxdop = 2;
+
+statement ok
+SET mssql_remote_pushdown = false;
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM mdf.dbo.md_t WHERE id > 95;
+----
+5
+
+query I
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%');
+----
+0
+
+query I
+SELECT count(*) FROM md.dbo.md_t WHERE id > 95;
+----
+5
+
+query I
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP 2)');
+----
+1
+
+statement ok
+DETACH mdf;
+
+# --- mssql_remote_pushdown = false holds for every node, one naming only a CTE of an enclosing scope too: nothing goes
+# whole, the scans alone. A guard: the dry run now checks the setting before any branch (review of #801); the CTE's
+# body was refused here before too, the path it closes needing a table the dry run could not resolve.
+statement ok
+SELECT md_free();
+
+query I
+SELECT (WITH c AS (SELECT id, g FROM md.dbo.md_t) SELECT count(*) FROM c WHERE id IN (SELECT id FROM c WHERE g = 0)) = (SELECT count(*) FROM md.dbo.md_t WHERE g = 0);
+----
+true
+
+query I
+SELECT md_sent('%COUNT_BIG%') + md_sent('%IN (SELECT%');
+----
+0
+
+statement ok
+RESET mssql_remote_pushdown;
+
+statement ok
+RESET mssql_maxdop;
+
 statement ok
 SELECT mssql_exec('md', 'DROP TABLE IF EXISTS dbo.md_t; DROP TABLE IF EXISTS dbo.md_t2');

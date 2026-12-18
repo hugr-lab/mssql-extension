@@ -512,7 +512,8 @@ public:
 	//! `SET mssql_remote_pushdown`, else the `remote_pushdown` ATTACH option, else SET GLOBAL.
 	bool RemotePushdownOn(ClientContext &context) const;
 	//! `OPTION (MAXDOP n)` for the statements this catalog writes, 0 for none (mssql::WithMaxdop): the session's
-	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL.
+	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Always 0 on Fabric / Synapse (not
+	//! measured there; a SET for a SQL Server catalog must not reach one attached beside it).
 	int64_t Maxdop(ClientContext &context) const;
 	//! The rewriter's dry run (D1). RemoteExecute cannot decline, so every
 	//! refusal happens here. The base class answers `true` to all four, which

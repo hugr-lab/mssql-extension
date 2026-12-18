@@ -156,6 +156,11 @@ bool MSSQLCatalog::RemotePushdownOn(ClientContext &context) const {
 }
 
 int64_t MSSQLCatalog::Maxdop(ClientContext &context) const {
+	// Not measured on Fabric / Synapse, whose plans are their own: no hint there, whatever the session set -- a SET
+	// for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801).
+	if (GetDmlCapabilities().platform != mssql::DmlPlatform::SqlServer) {
+		return 0;
+	}
 	Value session;
 	if (MSSQLSessionSetting(context, "mssql_maxdop", session)) {
 		return BigIntValue::Get(session);
@@ -362,6 +367,14 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 bool MSSQLCatalog::SupportsPushdown(const QueryNode &node) {
 	mssql::WrittenQuery written;
 	string why;
+	// D6: off for this session -- before any branch below answers yes without resolving a table of its own (a node
+	// naming only a CTE of an enclosing scope, review of #801). The context is the one that resolved this catalog's
+	// tables for the statement; WriteResolved checks again with the tables' own.
+	auto resolving = mssql::LastResolvingContext(*this);
+	if (resolving && !RemotePushdownOn(*resolving)) {
+		MSSQL_CATALOG_DEBUG_LOG(1, "SupportsPushdown(node %s): no: remote pushdown is off", node.ToString().c_str());
+		return false;
+	}
 	if (node.type == QueryNodeType::UPDATE_QUERY_NODE || node.type == QueryNodeType::DELETE_QUERY_NODE ||
 		node.type == QueryNodeType::INSERT_QUERY_NODE || node.type == QueryNodeType::MERGE_QUERY_NODE) {
 		// Spec 080 D1: whole, or the shipped path -- never in parts (a refused
@@ -540,7 +553,10 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 		}
 		return DmlVehicleFor(written);
 	}
-	if (WritePushablePart(*node, written, context, {}, false)) {
+	// D6: off for this session -- the dry run should not have said yes, but nothing it left unchecked goes (review
+	// of #801): the node is handed back as itself, no part pushed. A DML cannot be (above: the dry run decided it).
+	const bool on = RemotePushdownOn(context);
+	if (on && WritePushablePart(*node, written, context, {}, false)) {
 		if (written.sorted_in_duckdb.empty()) {
 			return VehicleFor(written);
 		}
@@ -555,7 +571,9 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 	// path, which (unlike a pushed node) still takes the filters from ABOVE it
 	// (measured: an outer `id = 2` reaches the scan's WHERE through a UNION) --
 	// with every nested part that renders and gains pushed on its own.
-	PushNestedParts(context, *node, {});
+	if (on) {
+		PushNestedParts(context, *node, {});
+	}
 	RestoreTableNames(*node);
 	MSSQL_CATALOG_DEBUG_LOG(1, "RemoteExecute: handed back, parts pushed: %s", node->ToString().c_str());
 	auto statement = make_uniq<SelectStatement>();
