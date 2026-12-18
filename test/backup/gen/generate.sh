@@ -959,11 +959,12 @@ for fixture in ${FIXTURES}; do
 		sets+=("columnstore_window_full|columnstore_window_full.bak")
 		;;
 	row_window | page_window)
-		# Spec 090 PR 4b: ROW-compressed tables changed in a backup's tail, made as columnstore_window's is -- the backup
-		# written into a FIFO this script reads, held inside its last data pass while row_window_hold.sql commits its
-		# changes, and row_window_open.sql's transaction, begun right after, open across the backup's end -- then
-		# row_window_after, a full once that transaction rolled back (nothing changed since: the RESTORE's rows). Run by
-		# default: the oracle lane compares row_window_full in restore mode (compare_rows.sh RECOVERY).
+		# Spec 090 PR 4b: ROW-compressed tables (page_window, PR 4c: PAGE) changed in a backup's tail, made as
+		# columnstore_window's is -- the backup written into a FIFO this script reads, held inside its last data pass
+		# while ${fixture}_hold.sql commits its changes, and ${fixture}_open.sql's transaction, begun right after, open
+		# across the backup's end -- then ${fixture}_after, a full once that transaction rolled back (nothing changed
+		# since: the RESTORE's rows). Run by default: the oracle lane compares ${fixture}_full in restore mode
+		# (compare_rows.sh RECOVERY).
 		rw_failed() {	# $1 = what went wrong
 			echo "ERROR: the ${fixture} fixture $1; its logs:" >&2
 			docker exec "${CONTAINER}" sh -c "cat /tmp/${fixture}_*.log 2>/dev/null" >&2 || true
@@ -992,7 +993,7 @@ for fixture in ${FIXTURES}; do
 		log_at="$(docker exec "${CONTAINER}" sh -c "grep -obUa MQTL '${DIR}/${fixture}_trial.bak' | awk -F: '\$1 % 4 == 0 { print \$1; exit }'")"
 		docker exec "${CONTAINER}" rm -f "${DIR}/${fixture}_trial.bak" "${DIR}/${fixture}_chain.bak"
 		# Two holds, as columnstore_window's: 512 KiB in (the first data pass), where the filler is changed so the second
-		# pass copies its extents again, then 256 KiB past the second pass's start, where row_window_hold.sql runs, the
+		# pass copies its extents again, then 256 KiB past the second pass's start, where ${fixture}_hold.sql runs, the
 		# tables' pages copied already. 2017 copies the data once: one hold, 512 KiB before its log.
 		if [ -n "${pass2}" ]; then
 			hold1=8
@@ -1020,7 +1021,7 @@ for fixture in ${FIXTURES}; do
 			docker exec "${CONTAINER}" test -e "${DIR}/${fixture}.h${hold}" || rw_failed "reader did not reach hold ${hold} in 60 s"
 			[ "$(scalar "${backing_up}" || true)" = 1 ] || rw_failed "backup was not running at hold ${hold}"
 			if [ "${hold}" = 2 ] || [ -z "${pass2}" ]; then
-				rw_before_hold="$(rw_lsn)" || rw_failed "could not read the log's end before row_window_hold.sql"
+				rw_before_hold="$(rw_lsn)" || rw_failed "could not read the log's end before ${fixture}_hold.sql"
 				run_sql "${fixture}_hold.sql"
 				docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c "\"\$@\" >/tmp/${fixture}_open.log 2>&1" sh \
 					"${SQLCMD[@]}" -S localhost -U sa -b -v GEN=/tmp/gen WINDOW=row_window WINDOW_COMPRESSION=ROW -i "/tmp/gen/${fixture}_open.sql"
@@ -1038,16 +1039,16 @@ for fixture in ${FIXTURES}; do
 			rw_failed "backup said more than its FIFO's size error"
 		fi
 		sql -Q "RESTORE VERIFYONLY FROM DISK = '${DIR}/${fixture}_full.bak'" >/dev/null || rw_failed "backup does not verify"
-		# The window, as columnstore_window's: row_window_hold.sql's changes after the last data pass's checkpoint, else
-		# the copy holds them and the set tests no redo of ROW records. Refused: a lane that missed it would pass
-		# without the case.
+		# The window, as columnstore_window's: ${fixture}_hold.sql's changes after the last data pass's checkpoint, else
+		# the copy holds them and the set tests no redo of ROW (page_window: PAGE) records. Refused: a lane that missed
+		# it would pass without the case.
 		rw_checkpoint="$(sql -Q "SET NOCOUNT ON; RESTORE HEADERONLY FROM DISK = '${DIR}/${fixture}_full.bak'" -s '|' -W |
 			awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "CheckpointLSN") c = i } NR == 3 && c { print $c }')"
 		for v in "${rw_checkpoint}" "${rw_before_hold}"; do
 			[[ "${v}" =~ ^[0-9]+$ ]] || rw_failed "an LSN of its window check is not a number: '${v}'"
 		done
 		rw_lsn_le "${rw_checkpoint}" "${rw_before_hold}" ||
-			rw_failed "missed its window: its last data pass checkpointed at ${rw_checkpoint}, after row_window_hold.sql began (${rw_before_hold}); generate it again"
+			rw_failed "missed its window: its last data pass checkpointed at ${rw_checkpoint}, after ${fixture}_hold.sql began (${rw_before_hold}); generate it again"
 		echo ">> ${fixture}: the window held (CheckpointLSN ${rw_checkpoint})"
 		sql -Q "UPDATE ${fixture}_control.dbo.phase SET n = 3" >/dev/null
 		rw_wait "SELECT CASE WHEN (SELECT n FROM ${fixture}_control.dbo.opened) = 2 THEN 1 ELSE 0 END" ||
