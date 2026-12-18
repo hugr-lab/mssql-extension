@@ -817,11 +817,21 @@ bool OpenedBackup::IsLogVersion() const {
 }
 
 uint64_t RecoveryInput::ChangedPages(uint64_t unit) const {
-	uint64_t pages = 0;
-	for (const FuzzySummary *s : summaries) {
-		pages += s->ChangedPages(unit);
+	if (summaries.size() == 1) {
+		return summaries.front()->ChangedPages(unit);
 	}
-	return pages;
+	// The files' sketches united (review of #814): a page changed in many log backups, or in the overlap of the first
+	// with its base's tail, is counted once; bounded by the row changes, as one summary's estimate is.
+	PageSketch pages;
+	uint64_t row_changes = 0;
+	for (const FuzzySummary *s : summaries) {
+		auto it = s->units.find(unit);
+		if (it != s->units.end()) {
+			pages.Merge(it->second.pages);
+			row_changes += it->second.row_changes;
+		}
+	}
+	return std::min<uint64_t>(pages.Estimate(), row_changes);
 }
 
 RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {

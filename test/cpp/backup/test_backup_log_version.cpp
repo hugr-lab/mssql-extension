@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "backup/backup_fuzzy.hpp"
 #include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_opened.hpp"
@@ -265,6 +266,28 @@ int main() {
 			  "a transaction begun in one file and committed in the next");
 		Check(m.transactions.at(8).Open() && m.transactions.at(8).begin.block == 11, "one left open stays open");
 		Check(m.formats.at(42).unit == 200, "a page's layout is the later file's");
+
+		// PageSketch::Merge: a union (review of #814: a page changed in several files counted once) -- exact while few,
+		// the sketch's estimate past them.
+		PageSketch small_a, small_b, large_a, large_b;
+		for (uint64_t p = 1; p <= 40; p++) {
+			small_a.Add(p);
+		}
+		for (uint64_t p = 20; p <= 60; p++) {
+			small_b.Add(p);
+		}
+		small_a.Merge(small_b);
+		Check(small_a.Estimate() == 60, "a union of few pages, exact: " + std::to_string(small_a.Estimate()));
+		for (uint64_t p = 1; p <= 5000; p++) {
+			large_a.Add(p);
+		}
+		for (uint64_t p = 2501; p <= 7500; p++) {
+			large_b.Add(p);
+		}
+		large_a.Merge(large_b);
+		const uint64_t union_estimate = large_a.Estimate();
+		Check(union_estimate > 6750 && union_estimate < 8250,
+			  "a union of many pages within 10% of 7,500, not their sum: " + std::to_string(union_estimate));
 
 		// Rolled back in the later file; an allocation for a unit in each; a layout before a file's start not taken
 		// from it (a log backup's start before its base's FirstLSN, review of C2a).

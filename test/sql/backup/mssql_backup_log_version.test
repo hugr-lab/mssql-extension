@@ -90,11 +90,20 @@ SELECT count(*) FROM mssql_backup_scan('bl', 'dbo', 'base', version := 4, recove
 ----
 read under recovery only
 
-# The change listing between log versions is spec 090's C3, refused by name until then.
+# The change listing between log versions is spec 090's C3, refused by name until then when a bound names one by its
+# number; a bound left unset or given as a time is resolved among the full and differential versions, as before log
+# versions were read (review of #814): here the full alone, one state, no change.
 statement error
 SELECT count(*) FROM mssql_backup_table_changes('bl', 'dbo', 'base', start_version := 3, end_version := 4);
 ----
 changes between log versions are not listed yet
+
+query II
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('bl', 'dbo', 'base', start_version := 1)),
+       (SELECT count(*) FROM mssql_backup_table_changes('bl', 'dbo', 'base', start_version := 1,
+                                                        end_version := 'infinity'::TIMESTAMP));
+----
+0	0
 
 statement ok
 DETACH bl
@@ -133,3 +142,74 @@ SELECT count(*) FROM ch.tables(version := {v}) WHERE NOT is_ms_shipped AND fuzzy
 0
 
 endloop
+
+# T1 (chain_t1.sql) changes k (clustered) and h (a heap) -- ten rows updated, three deleted, two inserted -- after c01,
+# stays open across c02's log backup and c03's differential, and commits in c04's log backup. Version 4 (c00's full,
+# then c00-c02's log backups): T1 open at its end, its records in c02's log backup, undone. Version 6 (c03's
+# differential, then its log backup): open too, its records in the differential's tail, undone. Version 7 (c03's
+# differential, then c04's log backup): T1's records begin in the differential's tail and its COMMIT is in the log
+# backup, redone and not undone. Each version's tables equal RESTORE ... NORECOVERY along its
+# path, WITH RECOVERY at its end, row for row (measured 2026-12-18 on a 2025 server, every log version of this history
+# and of bulk_logged; the oracle lane's, spec 090 C4).
+query IIII
+SELECT 4, count(*) FILTER (WHERE id IN (5001, 5002)), count(*) FILTER (WHERE id BETWEEN 1300 AND 1302),
+       count(*) FILTER (WHERE note LIKE '% t1') FROM ch.dbo.k AT (VERSION => 4)
+UNION ALL
+SELECT 6, count(*) FILTER (WHERE id IN (5001, 5002)), count(*) FILTER (WHERE id BETWEEN 1300 AND 1302),
+       count(*) FILTER (WHERE note LIKE '% t1') FROM ch.dbo.k AT (VERSION => 6)
+UNION ALL
+SELECT 7, count(*) FILTER (WHERE id IN (5001, 5002)), count(*) FILTER (WHERE id BETWEEN 1300 AND 1302),
+       count(*) FILTER (WHERE note LIKE '% t1') FROM ch.dbo.k AT (VERSION => 7)
+ORDER BY 1;
+----
+4	0	3	0
+6	0	3	0
+7	2	0	10
+
+query IIII
+SELECT 4, count(*) FILTER (WHERE id IN (5001, 5002)), count(*) FILTER (WHERE id BETWEEN 1300 AND 1302),
+       count(*) FILTER (WHERE note LIKE '% t1') FROM ch.dbo.h AT (VERSION => 4)
+UNION ALL
+SELECT 7, count(*) FILTER (WHERE id IN (5001, 5002)), count(*) FILTER (WHERE id BETWEEN 1300 AND 1302),
+       count(*) FILTER (WHERE note LIKE '% t1') FROM ch.dbo.h AT (VERSION => 7)
+ORDER BY 1;
+----
+4	0	3	0
+7	2	0	10
+
+# The change listing with no end bound over a history read under recovery: to the latest full or differential version
+# (15, c10's differential: its latest version, 16, is a log version's), as a time past every version gives.
+query TT
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1)) =
+       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 15)),
+       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1)) > 0;
+----
+true	true
+
+query T
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1,
+                                                        end_version := 'infinity'::TIMESTAMP)) =
+       (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 1, end_version := 15));
+----
+true
+
+# A log version named by its number as a bound is refused before the bounds are compared.
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 4);
+----
+changes between log versions are not listed yet
+
+statement ok
+DETACH ch
+
+# snapshot_version pinning a log version (4: c00's full, then c00-c02's log backups): with no end bound the change
+# listing ends at the full or differential version before it (1, the full), not at the history's latest.
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS ch4 (TYPE mssql_backup, history true, recovery true,
+                                                             snapshot_version 4);
+
+query II
+SELECT (SELECT backup_type FROM ch4.snapshots() WHERE is_default),
+       (SELECT count(*) FROM mssql_backup_table_changes('ch4', 'dbo', 'k', start_version := 1));
+----
+log	0

@@ -409,7 +409,7 @@ LogMap MergeChainMaps(const std::vector<const LogMap *> &maps, const std::vector
 			if (into.last.IsZero() || Before(into.last, from.last)) {
 				into.last = from.last;
 			}
-			into.records += from.records;
+			into.records += from.records;  // a count only: the overlap with the base's tail is counted twice
 		}
 		for (const auto &f : m->formats) {
 			if (!start.IsZero() && Before(f.second.lsn, start)) {

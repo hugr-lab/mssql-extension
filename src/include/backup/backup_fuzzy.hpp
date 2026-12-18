@@ -52,12 +52,16 @@ struct CatalogTable;
 class PageSketch {
 public:
 	void Add(uint64_t page);
+	//! Spec 090 C2a (review of #814): `other`'s pages taken in too, as if each had been added here -- a union, so a
+	//! log version's files estimate a page they all change once.
+	void Merge(const PageSketch &other);
 	uint64_t Estimate() const;
 	size_t MemoryBytes() const {
 		return exact_.capacity() * sizeof(uint64_t) + registers_.capacity();
 	}
 
 private:
+	void AddHash(uint64_t hash);
 	std::vector<uint64_t> exact_;	  // the pages' hashes while there are few
 	std::vector<uint8_t> registers_;  // then the sketch's
 };

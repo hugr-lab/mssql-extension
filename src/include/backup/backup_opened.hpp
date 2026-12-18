@@ -256,7 +256,8 @@ struct RecoveryInput {
 	const LogMap *map = nullptr;
 	//! The base's FirstLSN and CheckpointLSN, the version's LastLSN.
 	TailBounds bounds;
-	//! Each file's D11 summary: a unit's changed pages, the sum of theirs (an estimate, ChangedPages).
+	//! Each file's D11 summary: a unit's changed pages, their sketches united (PageSketch::Merge, an estimate bounded
+	//! by the row changes, ChangedPages).
 	std::vector<const FuzzySummary *> summaries;
 
 	uint64_t ChangedPages(uint64_t unit) const;
