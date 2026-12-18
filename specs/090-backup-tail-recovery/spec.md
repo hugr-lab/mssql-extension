@@ -344,8 +344,12 @@ log backups (R§8 phase 4 stays out).
     - A clustered columnstore's rowsets come and go across a chain (a delta store made, a delete bitmap at its
       first delete, a TOMBSTONE's delta store dropped), so they too are each version's own.
   - *Built over the previous version (C2b).* V+1's state is V's redone state, before its undo, plus the records
-    of V+1's log backup, then the transactions open at V+1's LastLSN undone. No file before V+1's log backup is
-    read again, and a transaction open at V's end that commits in V+1 is redone from where it began.
+    of V+1's log backup, then the transactions open at V+1's LastLSN undone. A transaction open at V's end that
+    commits in V+1 has its records up to V's end in V's redone state; V+1 redoes the rest, and it is not undone.
+    - Redo reads no file before V+1's log backup again. Undo does: a transaction open at V+1's end may have
+      begun several log backups back, and its records are read back through the log maps of the files that
+      hold them, from its first LSN on (the oldest such is W), as D11 reads records again at their LSN. No copy
+      of them is kept across versions (097, 2026-12-18).
     - "Exact as copied" (`KeepsFromRecovery`) becomes "exact as at V": a unit that no record of V+1's log
       touches. A unit guarded at V for more than its records stays guarded.
   - *A log backup's own pages.* Under BULK_LOGGED, a log backup carries the extents its bulk operations changed,
@@ -798,21 +802,21 @@ log backups (R§8 phase 4 stays out).
   - **C4, the chain oracle lane** (4 d): it grows with C2.
     - One fixture generator, `chain`, in FULL recovery: a BACKUP LOG at every case point, a differential at some.
       Log versions then also sit several log backups past their base (C2b's paths).
-    - 089's session writes it for its PR 1a, with its cases: a transaction open at P that commits before Q, a
-      heap REBUILD, two in one step, a shrink, the tuple mover and a REORGANIZE, a slot freed and filled again.
+    - One owner per case. 089's session writes the generator for its PR 1a, with its cases: a transaction open
+      at P that commits before Q, a heap REBUILD, two in one step, a shrink, the tuple mover and a REORGANIZE,
+      a slot freed and filled again. Its points take a BACKUP LOG too, so chain mode's lane reads the same cases.
     - This session adds a hole, a BULK_LOGGED window (the model switched for it, then back), a copy-only log
-      backup and a full mid-chain. 097 adds the columnstore cases.
+      backup and a full mid-chain. 097 adds the other columnstore cases (below).
     - RESTORE ... WITH RECOVERY at every point (STOPAT points with C5): every version's tables equal to it.
   - **C3, P -> Q over redo** (4 d), after 089's PR 1a, since it touches the change listing. Within one base, the
     pages redo wrote past W(P) are Q's side, with P's version of each kept (copy-on-write), so no LSN scan is
     needed; with them, as files-as-base says, the pages P's table listed and Q's no longer does.
   - **C5, a point in time** (2-3 d): D12's last item.
   - **The columnstore part** (the 097 session, after C2a): a clustered columnstore's units across log backups --
-    the tuple mover, delete bitmaps, delta stores. Its cases in `chain`:
-    - a tuple mover run between two log backups;
-    - a delete bitmap made inside one;
+    the tuple mover, delete bitmaps, delta stores. Its cases in `chain` (the tuple mover and a REORGANIZE are
+    089's, above):
+    - a delete bitmap made inside one log backup;
     - a rowgroup compressed straight from a bulk load in a BULK_LOGGED log backup;
-    - a REORGANIZE;
     - a delta store open across a log backup;
     - a transaction open at a log backup's end that deletes through a bitmap and commits in the next.
   - **With 089** (its change feed and applier):
