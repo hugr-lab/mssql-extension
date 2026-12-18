@@ -219,7 +219,8 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   (DQ-52's open point 1, decided here). Per table, the first that applies:
   - (a) the clustered index, when it is unique;
   - (b) else the primary key, or a unique index or constraint that is not filtered or disabled;
-  - in both, only when every key column is NOT NULL (a unique index admits one NULL key, which
+  - in both, only when every key column is stored (a computed column that is not persisted has no value the
+    reader reads: PR 1b), NOT NULL (a unique index admits one NULL key, which
     `MERGE … ON t.k = s.k` never matches) and its DuckDB type holds its values one to one. The rule is
     the `TYPE mssql` path's `IsRoundTripExactForKey` (spec 077 W1, `catalog/mssql_rowid_key_choice.hpp`)
     over the reader's types: a `time(7)` or `datetimeoffset(7)` key, or a `datetime2(7)` key read as
@@ -479,15 +480,19 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   events is not listed.
 - **`mssql_backup_indexes(name | path [, schema, table])`** and `bk.indexes()`: `sys.indexes` with
   `sys.index_columns`, for D4's key pick:
-  - the index: `index_id`, `name`, `type` (heap / clustered / nonclustered / clustered columnstore /
-    nonclustered columnstore);
-  - its flags: `is_unique`, `is_primary_key`, `is_unique_constraint`, `has_filter`, `is_disabled`;
-  - `key_columns` (column id, name, descending), `included_columns`.
+  - the index: `index_id`, `index_name`, `type` (heap / clustered / nonclustered / xml / spatial /
+    clustered columnstore / nonclustered columnstore);
+  - its flags: `is_unique`, `is_primary_key`, `is_unique_constraint`, `has_filter`, `is_disabled`,
+    `is_hypothetical`;
+  - `key_columns` (column id, name, descending), `included_columns` (column id, name);
+  - D4's pick: `is_row_key`, and `row_key_reason` for a unique index that cannot be the key. The reader
+    picks the key, so the applier and `table_key_changed` share one rule (PR 1b, `PickRowKey`).
 
-  Read from `sysidxstats` and `sysiscols`. The catalog model reads neither for indexes today (only
-  `sysiscols` for a partitioning column, `backup_catalog_model.cpp`), though both are readable raw
-  through `mssql_backup_catalog`, so the model gains them. The attached catalog shows the same through
-  `bk.indexes()`, as `bk.snapshots()` does (owner: the catalog is the primary interface).
+  Read from `sysidxstats` and `sysiscols` with the bits `sys.indexes` and `sys.index_columns` read
+  (their definitions). Not with the catalog model, which every scan builds, but when asked for
+  (`ReadIndexCatalog`, PR 1b): the model reads `sysiscols` only for a partitioning column
+  (`backup_catalog_model.cpp`). The attached catalog shows the same through `bk.indexes()`, as
+  `bk.snapshots()` does (owner: the catalog is the primary interface).
 - **`schema_changes` events `table_key_changed`**: the key D4 would pick in Q differs from P's, with the
   old and new key columns.
 - **`rid_moves := true`** on `table_changes`: the changed rows are paired by their values first, then

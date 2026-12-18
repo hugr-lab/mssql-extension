@@ -355,6 +355,28 @@ SELECT table_name, column_name, state, reason
 FROM mssql_backup_columns('/backups/sales_full.bak') WHERE state <> 'converted' OR reason IS NOT NULL;
 ```
 
+`mssql_backup_indexes(path [, schema [, table]])` lists every index of every table, one row each, as
+`sys.indexes` and `sys.index_columns` give them (a heap's row included): `schema_name`, `table_name`,
+`object_id`, `index_id`, `index_name`, `type` (`heap`, `clustered`, `nonclustered`, `xml`, `spatial`,
+`clustered columnstore`, `nonclustered columnstore`, `nonclustered hash`), `is_unique`, `is_primary_key`,
+`is_unique_constraint`, `has_filter`, `is_disabled`, `is_hypothetical`, `key_columns` (each its `column_id`,
+`name`, `duckdb_name` -- the name the scan reads it under -- and `is_descending`, in key order) and
+`included_columns` (a columnstore's columns among them, as the server lists them). `is_row_key` marks the index whose key identifies the table's rows in an import (spec 089 D4): a unique
+clustered index, else the primary key, else the unique index the rowid choice of `TYPE mssql` orders first
+-- never a filtered, disabled or hypothetical one, nor one with a key column not stored (a computed column that is
+not persisted), nullable, or of a type read rounded (`time(7)`, `datetimeoffset(7)`, `datetime2(7)`) or unlike the
+server compares it (`sql_variant`, `hierarchyid`, a CLR type); `row_key_reason` says why a unique index is not
+it. A copy taken under writes can hold a table's index rows twice (a page split while it was read): that table's
+first rows are listed and its key not picked, with the reason. A table with no such index has
+no row key: an import matches its rows by `_mssql_rid`. Under `recovery := true` the indexes are the final
+catalog's (an index made or dropped in the backup's log tail); over a history, `version :=` / `as_of :=` pick
+the state, and `b.indexes()` is the attached catalog's own:
+
+```sql
+SELECT table_name, index_name, key_columns
+FROM b.indexes() WHERE is_row_key;
+```
+
 A filter on `schema_name`, `table_name` or `view_name` -- `=` a name, `IN` a list, or an `OR` of
 those -- makes the listings (and `mssql_backup_columns`) describe only the objects it names: on a
 database of thousands of tables, `WHERE table_name = 'orders'` reads the system tables but builds
@@ -374,7 +396,8 @@ stores its rows), with its `shape`, `compression`, `row_count`, and `decodable` 
 The oracle lane compares both with the server's own catalog of the same database (`sys.tables`,
 `sys.columns`, `sys.sql_modules`): per table its id, shape, partitions, rows and dates, per column
 its name, type, length, precision, scale, collation and flags, per view its definition (length and
-SHA-256), on backups made by SQL Server 2017 to 2025.
+SHA-256), on backups made by SQL Server 2017 to 2025; and `mssql_backup_indexes` with `sys.indexes` and
+`sys.index_columns`, per index its name, type, flags, key and included columns.
 
 ### System and internal tables
 

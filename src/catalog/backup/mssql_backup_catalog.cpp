@@ -80,6 +80,7 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 		{"tables", "mssql_backup_tables", versioned},
 		{"views", "mssql_backup_views", versioned},
 		{"columns", "mssql_backup_columns", versioned},
+		{"indexes", "mssql_backup_indexes", versioned},
 		{"transactions", "mssql_backup_transactions", versioned},
 		{"transaction_records", "mssql_backup_transaction_records", versioned},
 		// recovery: NULL takes the ATTACH's option (spec 089 D2).

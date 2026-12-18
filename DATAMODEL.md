@@ -1776,7 +1776,11 @@ flowchart BT
   state's `RecoveredBackup::watermark` (W: the lower of its LastLSN and the BEGIN of the oldest transaction its
   recovery undoes); `mssql_backup_changed_tables` names the tables to ask, from the pages' headers and the tables'
   page lists, no row decoded, and `TwoStates::written` (`WrittenPages`) is where spec 090's chain mode hands it the
-  pages a step's redo wrote.
+  pages a step's redo wrote. A table's indexes are read beside the model, not into it (spec 089 PR 1b:
+  `ReadIndexCatalog`, `backup_indexes`, DuckDB-free): sysidxstats and sysiscols streamed, only the listed tables'
+  rows kept, through the recovered stage's store under `recovery`, so a scan, which builds the model every
+  statement, reads neither; `PickRowKey` is spec 089 D4's key -- the column set an import matches a table's rows by
+  -- which `mssql_backup_indexes` lists and the key-change event compares.
   ```mermaid
   flowchart LR
     plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: a delete bitmap of no layout, layout<br/>defining: the catalog rows a DDL changes"] --> run

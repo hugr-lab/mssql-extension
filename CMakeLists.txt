@@ -204,6 +204,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_type_forms.cpp
     src/backup/backup_history.cpp
     src/backup/backup_iam.cpp
+    src/backup/backup_indexes.cpp
     src/backup/backup_lob.cpp
     src/backup/backup_lob_map.cpp
     src/backup/backup_info_function.cpp
