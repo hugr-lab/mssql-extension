@@ -13,7 +13,9 @@
 #   - a double product: inf in DuckDB, error 8115 on the server near 1e154;
 #   - a decimal product DuckDB types as DECIMAL(18): DuckDB overflows first,
 #     where the server returned rows.
-# Each now stays with DuckDB, which answers as it does locally.
+# The first two stay with DuckDB, which answers as it does locally. The third is
+# sent cast to DuckDB's type (#515), so the server overflows where DuckDB does
+# (8115; owner 2026-12-18: it may meet a row DuckDB never computes).
 
 require mssql
 
@@ -40,6 +42,15 @@ SELECT id FROM fat.dbo.fat_t WHERE f * f > f ORDER BY id;
 
 statement error
 SELECT id FROM fat.dbo.fat_t WHERE v * v > 1 ORDER BY id;
+----
+<REGEX>:.*SQL Server error \[8115.*
+
+# DuckDB itself, over the rows read whole, overflows alike.
+statement ok
+CREATE TEMP TABLE fat_local AS SELECT * FROM fat.dbo.fat_t;
+
+statement error
+SELECT id FROM fat_local WHERE v * v > 1 ORDER BY id;
 ----
 Overflow in multiplication of DECIMAL(18)
 

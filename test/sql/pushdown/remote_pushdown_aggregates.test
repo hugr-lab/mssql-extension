@@ -245,8 +245,8 @@ EXPLAIN SELECT id, ratio + ratio AS r FROM ra_on.dbo.ra_t ORDER BY id LIMIT 5;
 ----
 physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
 
-# A decimal product DuckDB types exactly is read and cast to DuckDB's type:
-# DECIMAL(10,4), where the server says decimal(11,4).
+# A decimal product is sent cast to DuckDB's type (#515): DECIMAL(10,4), where the server says
+# decimal(11,4) -- the same value, and the same overflow.
 statement ok
 CREATE TEMP TABLE p_on AS SELECT id, small * small AS p FROM ra_on.dbo.ra_t ORDER BY id LIMIT 5;
 
@@ -256,7 +256,7 @@ CREATE TEMP TABLE p_off AS SELECT id, small * small AS p FROM ra_off.dbo.ra_t OR
 query II
 EXPLAIN SELECT id, small * small AS p FROM ra_on.dbo.ra_t ORDER BY id LIMIT 5;
 ----
-physical_plan	<REGEX>:.*\(\[small\] \* \[small\]\) AS \[p\].*
+physical_plan	<REGEX>:.*CAST\(\(\[small\] \* \[small\]\) AS decimal\(10,4\)\) AS \[p\].*
 
 query IRT
 SELECT id, p, typeof(p) FROM p_on ORDER BY id;
@@ -286,12 +286,26 @@ SELECT id FROM ra_on.dbo.ra_t WHERE tiny - 5 > 3 ORDER BY id LIMIT 5;
 2
 4
 
-# A decimal whose DuckDB type the writer cannot tell is not a pushed result
-# column: `amount + 700` is DECIMAL(13,2) in DuckDB, decimal(11,2) there.
+# `amount + 700` is DECIMAL(13,2) in DuckDB: the literal is an INTEGER, DECIMAL(10,0) beside a decimal. Typed and
+# declared so (#515: `@p int`, not the column's decimal(10,2)), the server's result is decimal(13,2) too: a pushed
+# result column of DuckDB's type.
 query II
 EXPLAIN SELECT id, amount + 700 AS a FROM ra_on.dbo.ra_t ORDER BY id LIMIT 5;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*\(\[amount\] \+ @p0\) AS \[a\].*
+
+statement ok
+CREATE TEMP TABLE a700_on AS SELECT id, amount + 700 AS a FROM ra_on.dbo.ra_t ORDER BY id LIMIT 5;
+
+query T
+SELECT typeof(a) FROM a700_on LIMIT 1;
+----
+DECIMAL(13,2)
+
+query I
+SELECT count(*) FROM (SELECT * FROM a700_on EXCEPT SELECT id, amount + 700 FROM ra_off.dbo.ra_t ORDER BY id LIMIT 5);
+----
+0
 
 query T
 SELECT typeof(amount + 700) FROM ra_on.dbo.ra_t LIMIT 1;

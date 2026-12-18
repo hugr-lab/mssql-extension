@@ -584,8 +584,8 @@ private:
 	bool WriteNegation(const FunctionExpression &fn, const Operand &operand, Operand &out);
 	bool WriteBinaryArithmetic(const FunctionExpression &fn, Operand &left, Operand &right, Operand &out);
 	bool BindArithmeticConstant(const FunctionExpression &fn, Operand &left, Operand &right);
-	bool TypeDecimalSum(const Operand &left, const Operand &right, bool with_constant, Operand &out);
-	bool TypeDecimalProduct(const Operand &left, const Operand &right, bool with_constant, Operand &out);
+	//! #515: a numeric literal as DuckDB types it on its own (INTEGER / BIGINT / DECIMAL(w,s)), declared so.
+	bool BindOwnTypedConstant(Operand &constant);
 	//! WritePredicateImpl by the expression's class.
 	bool WriteConjunction(const ParsedExpression &expr, std::string &sql);
 	bool WriteFunctionPredicate(const FunctionExpression &fn, std::string &sql);

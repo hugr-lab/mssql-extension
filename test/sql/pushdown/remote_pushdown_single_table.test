@@ -418,17 +418,28 @@ SELECT id, tiny + 1 FROM rp_off.dbo.rp_t ORDER BY id LIMIT 1;
 ----
 <REGEX>:.*Overflow.*
 
-# Vetoes: mixed types (the promotions differ), a decimal product compared
-# (its type differs), % on a decimal (T-SQL rejects it).
+# #515: an int beside a decimal in DuckDB's type (int is DECIMAL(10,0) there, as on the server), a decimal product
+# cast to DuckDB's type (the server's is one digit wider): sent, the same rows. Vetoed: % on a decimal (T-SQL
+# rejects it).
 query II
 EXPLAIN SELECT id, n + amount FROM rp_on.dbo.rp_t ORDER BY id LIMIT 1;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*\(\[n\] \+ \[amount\]\).*
+
+query I
+SELECT (SELECT list(n + amount ORDER BY id) FROM rp_on.dbo.rp_t) IS NOT DISTINCT FROM (SELECT list(n + amount ORDER BY id) FROM rp_off.dbo.rp_t);
+----
+true
 
 query II
 EXPLAIN SELECT id FROM rp_on.dbo.rp_t WHERE amount * amount > 1 ORDER BY id LIMIT 1;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*CAST\(\(\[amount\] \* \[amount\]\) AS decimal\(18,4\)\).*
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM rp_on.dbo.rp_t WHERE amount * amount > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM rp_off.dbo.rp_t WHERE amount * amount > 1);
+----
+true
 
 query II
 EXPLAIN SELECT id, amount % 2 FROM rp_on.dbo.rp_t ORDER BY id LIMIT 1;

@@ -116,14 +116,22 @@ Supported filter operations for pushdown:
     answer is the one you would get without an attached server: a non-numeric
     operand (`date_col + 1` is a date in DuckDB, error 206 in T-SQL); `+ - *`
     on a `float`/`real` (SQL Server has no infinity, so it raises where DuckDB
-    returns `inf`); a `decimal` product DuckDB types as `DECIMAL(18)` and
-    overflows before the server would; a `decimal` result whose server
+    returns `inf`); a `decimal` result whose server
     precision passes 38 digits (the server rounds the scale, DuckDB keeps it
     exact); and `%` under `SET error_on_division_by_zero = false` (DuckDB
     answers `NULL` for `x % 0`, the server raises 8134). A `money` / `smallmoney`
     operand is sent as the `DECIMAL(19,4)` / `DECIMAL(10,4)` DuckDB reads it as:
     the server's `money` arithmetic stays `money` and overflows where DuckDB's
-    decimal does not
+    decimal does not. Operands of **different exact types** — an integer
+    beside a `decimal`, `decimal`s of two widths, integers of two widths — are
+    computed in DuckDB's type: the server's is the same for `+` / `-`, and a
+    `decimal` product is sent as `CAST(a * b AS decimal(w, s))`, DuckDB's type
+    (the server's would be one digit wider, and DuckDB caps a product of two
+    18-digit decimals at `DECIMAL(18, s)`). Where the value does not fit that
+    type both sides raise an overflow; the server may raise it for a row
+    DuckDB would have filtered out before computing it. A constant beside
+    them is typed as DuckDB types it (`1 - d` is `DECIMAL(16,2)` for a
+    `decimal(15,2)` `d`). Comparisons of two exact types are sent too
   - substring matching: a simple `LIKE` or `GLOB` (which DuckDB rewrites into
     `prefix`/`suffix`/`contains`) translates to T-SQL `LIKE` with a constant
     pattern, including leading-wildcard forms. SQL Server evaluates it under

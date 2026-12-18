@@ -396,11 +396,11 @@ EXPLAIN SELECT a.id FROM rj_on.dbo.rj_a a JOIN rj_off.dbo.rj_b b ON b.a_id = a.i
 ----
 physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
 
-# int = bigint: DuckDB and the server promote differently.
+# int = bigint: exact on both sides (#515: two exact numeric types compared), sent.
 query II
 EXPLAIN SELECT a.id FROM rj_on.dbo.rj_a a JOIN rj_on.dbo.rj_b b ON b.wide = a.id;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*INNER JOIN \[dbo\]\.\[rj_b\] AS \[r2\] ON \(\[r2\]\.\[wide\] = \[r1\]\.\[id\]\).*
 
 query I
 SELECT a.id FROM rj_on.dbo.rj_a a JOIN rj_on.dbo.rj_b b ON b.wide = a.id ORDER BY a.id;

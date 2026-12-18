@@ -1207,8 +1207,11 @@ Invariants:
   (`column_types`). The describe remains the init-time shape check. A
   computed column has DuckDB's type or is not pushed (PR D full review): where
   the wire's differs -- an integer `sum`, `decimal(38,0)` there and HUGEINT
-  here; a decimal product -- the value is cast back in a projection
-  `RemoteExecute` puts over the vehicle.
+  here -- the value is cast back in a projection
+  `RemoteExecute` puts over the vehicle. A decimal product is cast to
+  DuckDB's type in the statement itself (`CAST(a * b AS decimal(w, s))`,
+  #515, `pushdown/mssql_decimal_arithmetic`): the server's type is one digit
+  wider, and the cast keeps it composable and overflowing where DuckDB does.
 - **A vector distance is restored over the vehicle** (spec 094 P1b). A
   distance result column is the server's value inside the guard and NULL
   outside it, where the server's float32 arithmetic is not DuckDB's; for those

@@ -4,6 +4,7 @@
 
 #include "catalog/mssql_column_info.hpp"
 #include "codec/target_string_type.hpp"
+#include "pushdown/mssql_decimal_arithmetic.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
 #include "pushdown/mssql_order_term.hpp"
 #include "query/mssql_identifier.hpp"
@@ -774,61 +775,63 @@ bool NodeWriter::WriteNegation(const FunctionExpression &fn, const Operand &oper
 	return true;
 }
 
-// A constant operand of `+ - * %` typed from the other one.
+//! #515: a numeric literal DuckDB types on its own beside `peer` -- an integer literal beside a decimal (INTEGER /
+//! BIGINT: `1 - d` is DECIMAL(16,2) for a DECIMAL(15,2) d), a decimal literal beside any exact numeric (its own
+//! DECIMAL(digits, fraction digits): `tiny + 2.0` is DECIMAL(5,1)). An integer literal beside an integer takes that
+//! integer's type where it fits (DuckDB's integer literal): BindConstant's exact trip.
+static bool TakesItsOwnType(const Operand &peer, const Operand &constant) {
+	if (peer.kind != ComparableKind::ExactNumeric || !IsArithmeticType(peer.type) ||
+		constant.constant->GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	const auto kind = constant.constant->Cast<ConstantExpression>().GetLiteral().kind;
+	return kind == LiteralKind::NUMERIC || (kind == LiteralKind::INTEGER && peer.type.id() == LogicalTypeId::DECIMAL);
+}
+
+bool NodeWriter::BindOwnTypedConstant(Operand &constant) {
+	const auto &literal = constant.constant->Cast<ConstantExpression>().GetLiteral();
+	const Value value = literal.ToValue();
+	// A literal past BIGINT (HUGEINT), or one with an exponent (DOUBLE): no exact numeric the server types as DuckDB.
+	if (value.IsNull() || !IsArithmeticType(value.type()) || !codec::ServerHoldsValue(value)) {
+		return Veto("constant " + literal.text + " of type " + value.type().ToString() + " in arithmetic");
+	}
+	// Declared as DuckDB types it, so the server's result type follows the same rules (ExactArithmeticOf).
+	const size_t before = params_->params.size();
+	constant.sql = Parameter(nullptr, value);
+	if (params_->params.size() == before) {
+		std::string declaration;
+		try {
+			declaration = DeclarationForValue("p", value.type(), value);
+		} catch (const std::exception &) {
+			return Veto("constant " + value.ToString() + " has no T-SQL type");
+		}
+		constant.sql = ExpressionVocabulary::Cast(constant.sql, declaration);
+	}
+	constant.type = value.type();
+	constant.kind = ComparableKind::ExactNumeric;
+	constant.constant = nullptr;
+	return true;
+}
+
+// A constant operand of `+ - * %` typed as DuckDB types it: from the other one, or its own (TakesItsOwnType).
 bool NodeWriter::BindArithmeticConstant(const FunctionExpression &fn, Operand &left, Operand &right) {
 	if (left.constant && right.constant) {
 		return Veto("arithmetic on two constants " + fn.ToString());
 	}
-	if (left.constant && !BindConstant(right, left, true)) {
+	const bool modulo = fn.FunctionName().GetIdentifierName() == "%";
+	const auto bind = [&](const Operand &peer, Operand &constant) {
+		if (!modulo && TakesItsOwnType(peer, constant)) {
+			return BindOwnTypedConstant(constant);
+		}
+		return BindConstant(peer, constant, true);
+	};
+	if (left.constant && !bind(right, left)) {
 		return false;
 	}
-	if (right.constant && !BindConstant(left, right, true)) {
+	if (right.constant && !bind(left, right)) {
 		return false;
 	}
 	return true;
-}
-
-// DECIMAL(w,s) +/- DECIMAL(w,s) is DECIMAL(w+1,s) on both (measured) --
-// below 38. At 38 the server's result would need 39 digits, and past 38
-// it reduces the SCALE (rounding the value) where DuckDB stays exact.
-bool NodeWriter::TypeDecimalSum(const Operand &left, const Operand &right, bool with_constant, Operand &out) {
-	const auto width = DecimalType::GetWidth(left.type);
-	if (width >= 38) {
-		return Veto("decimal arithmetic at width 38");
-	}
-	out.type = LogicalType::DECIMAL(width + 1, DecimalType::GetScale(left.type));
-	// A constant beside it is typed by DuckDB's literal rules, not the
-	// column's: `v + 700` is DECIMAL(13,2) there.
-	out.type_uncertain = with_constant || left.type_uncertain || right.type_uncertain;
-	// Over operands cast back after the read (a product) the server's width
-	// grows from THEIR wider types: the sum is cast back too.
-	out.result_type = out.type;
-	out.cast_result = left.cast_result || right.cast_result;
-	return true;
-}
-
-// A product. FunctionFor has refused the ones DuckDB caps at
-// DECIMAL(18) -- overflowing where the server's decimal(w1 + w2 + 1, …)
-// holds the value (99999999.99 squared in DECIMAL(10,2)) -- and the ones
-// past the server's 38 digits. What is left DuckDB types exactly as
-// DECIMAL(w1 + w2, s1 + s2): the server's value, read and cast to it.
-bool NodeWriter::TypeDecimalProduct(const Operand &left, const Operand &right, bool with_constant, Operand &out) {
-	const auto width = DecimalType::GetWidth(left.type);
-	const auto scale = DecimalType::GetScale(left.type);
-	if (2 * width > 38) {
-		return Veto("a decimal product past 38 digits");
-	}
-	out.type = LogicalType::DECIMAL(2 * width, 2 * scale);
-	out.result_type = out.type;
-	out.cast_result = true;
-	out.type_uncertain = with_constant || left.type_uncertain || right.type_uncertain;
-	return true;
-}
-
-//! Both operands exact numerics DuckDB computes on, of one type.
-static bool AreExactNumericsOfOneType(const Operand &left, const Operand &right) {
-	return left.kind == ComparableKind::ExactNumeric && right.kind == ComparableKind::ExactNumeric &&
-		   IsArithmeticType(left.type) && left.type == right.type;
 }
 
 bool NodeWriter::WriteBinaryArithmetic(const FunctionExpression &fn, Operand &left, Operand &right, Operand &out) {
@@ -842,13 +845,16 @@ bool NodeWriter::WriteBinaryArithmetic(const FunctionExpression &fn, Operand &le
 	// included) -- near 1e154 for a product, 1.8e308 for a sum. FunctionFor
 	// refuses + - * over a float for both paths (review of #396); a double
 	// falls through to the exact-numeric check below and is vetoed.
-	// Same type on both sides, or the promotions differ: DuckDB widens
-	// smallint + int to INTEGER, the server by its own precedence.
-	if (!AreExactNumericsOfOneType(left, right)) {
+	if (left.kind != ComparableKind::ExactNumeric || right.kind != ComparableKind::ExactNumeric ||
+		!IsArithmeticType(left.type) || !IsArithmeticType(right.type)) {
 		return Veto("arithmetic over " + left.type.ToString() + " and " + right.type.ToString());
 	}
-	// MoveConstantsRule (integral types only; `%` not among its operators).
-	out.moves_constant = with_constant && name != "%" && IntegerRank(left.type.id()) > 0;
+	// #515: two exact numerics of different types are typed as DuckDB types them (ExactArithmeticOf) -- but not a `%`
+	// (the server's takes integers of one type here), nor a value cast back after the read, whose server type is not
+	// its DuckDB one.
+	if (left.type != right.type && (name == "%" || left.cast_result || right.cast_result)) {
+		return Veto("arithmetic over " + left.type.ToString() + " and " + right.type.ToString());
+	}
 	std::string why;
 	auto mapping =
 		ExpressionVocabulary::FunctionFor(name, {left.type, right.type}, why, options_.division_by_zero_errors);
@@ -857,12 +863,38 @@ bool NodeWriter::WriteBinaryArithmetic(const FunctionExpression &fn, Operand &le
 	}
 	out.sql = ExpressionVocabulary::ApplyFunction(*mapping, {left.sql, right.sql});
 	out.kind = ComparableKind::ExactNumeric;
-	if (left.type.id() != LogicalTypeId::DECIMAL) {
+	// The constants are typed as DuckDB types them (BindArithmeticConstant): no uncertainty of their own.
+	out.type_uncertain = left.type_uncertain || right.type_uncertain;
+	if (name == "%") {
 		out.type = left.type;
 		return true;
 	}
-	return name == "+" || name == "-" ? TypeDecimalSum(left, right, with_constant, out)
-									  : TypeDecimalProduct(left, right, with_constant, out);
+	ExactArithmetic typed;
+	if (!ExactArithmeticOf(name, left.type, right.type, typed, why)) {
+		return Veto(why);
+	}
+	if (typed.cast && (left.type_uncertain || right.type_uncertain)) {
+		// The cast's width is computed from DuckDB's types: one the writer only guesses (a CASE / COALESCE with a
+		// constant, which DuckDB widens: `coalesce(rate, 1)` is DECIMAL(19,9) for a DECIMAL(10,9) rate) would cap a
+		// product DuckDB does not cap, and the server would overflow where DuckDB answers (review of #515).
+		return Veto("a decimal product of a value whose DuckDB type is not known");
+	}
+	out.type = typed.type;
+	if (typed.cast) {
+		// A decimal product: the server's is one digit wider, DuckDB's capped at 18 -- the same value in DuckDB's
+		// type, and the same overflow (8115 there; owner 2026-12-18: the server may meet it on a row DuckDB never
+		// computes).
+		out.sql = ExpressionVocabulary::Cast(out.sql, typed.declaration);
+	}
+	// MoveConstantsRule (integral types only; `%` not among its operators).
+	out.moves_constant = with_constant && IntegerRank(out.type.id()) > 0;
+	if (out.type.id() == LogicalTypeId::DECIMAL) {
+		// Over operands cast back after the read (of one type here) the server's width grows from THEIR types: the
+		// result is cast back too.
+		out.result_type = out.type;
+		out.cast_result = left.cast_result || right.cast_result;
+	}
+	return true;
 }
 
 //! The binary operators WriteArithmetic takes.
@@ -899,6 +931,14 @@ bool NodeWriter::BindPair(Operand &left, Operand &right, const std::string &what
 	}
 	if (right.constant) {
 		return BindConstant(left, right);
+	}
+	// #515: exact numerics of two types (an integer and a decimal, decimals of two scales) compare exactly on both
+	// sides, where DuckDB's common type holds both.
+	if (left.kind == ComparableKind::ExactNumeric && right.kind == ComparableKind::ExactNumeric &&
+		left.type != right.type && IsArithmeticType(left.type) && IsArithmeticType(right.type) &&
+		!left.type_uncertain && !right.type_uncertain) {
+		std::string why;
+		return ExactComparisonOf(left.type, right.type, why) || Veto(why + " " + what);
 	}
 	// Value against value: one type, or DuckDB and the server promote
 	// differently; two strings only as columns of one collation -- two
@@ -1014,6 +1054,7 @@ bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 		return Veto("IN over a constant");
 	}
 	std::vector<std::string> items;
+	std::vector<LogicalType> item_types{operand.type};
 	for (idx_t i = 1; i < children.size(); i++) {
 		Operand item;
 		if (!WriteValue(*children[i], item)) {
@@ -1030,6 +1071,12 @@ bool NodeWriter::WriteIn(const OperatorExpression &op, std::string &sql) {
 			return false;
 		}
 		items.push_back(item.sql);
+		item_types.push_back(item.type);
+	}
+	// DuckDB casts the operand and the items to one common type, not pairwise (review of #515).
+	std::string why;
+	if (!ExactComparisonOf(item_types, why)) {
+		return Veto(why + " " + op.ToString());
 	}
 	sql = ExpressionVocabulary::In(operand.sql, items, op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN);
 	return true;
@@ -1070,6 +1117,11 @@ bool NodeWriter::WriteBetween(const BetweenExpression &between, std::string &sql
 	Operand peer = input;
 	if (!BindPair(peer, lower, between.ToString()) || !BindPair(peer, upper, between.ToString())) {
 		return false;
+	}
+	// DuckDB casts the three to one common type, not pairwise (review of #515).
+	std::string why;
+	if (!ExactComparisonOf({input.type, lower.type, upper.type}, why)) {
+		return Veto(why + " " + between.ToString());
 	}
 	sql = ExpressionVocabulary::Between(input.sql, lower.sql, upper.sql, true, true);
 	return true;
