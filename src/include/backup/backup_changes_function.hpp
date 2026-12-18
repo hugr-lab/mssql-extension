@@ -63,7 +63,7 @@ struct TwoStates {
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, int8_t strict_layout = -1, uint32_t position = 1,
-						uint32_t diff_position = 1);
+						uint32_t diff_position = 1, bool position_given = false, bool diff_position_given = false);
 
 }  // namespace backup
 }  // namespace mssql

@@ -635,6 +635,9 @@ struct BackupAt {
 	//! differential's (RESTORE's FILE = n, from 1). A history's version carries its backups' own.
 	uint32_t position = 1;
 	uint32_t diff_position = 1;
+	//! Whether the call named them: a file of several sets read with none named WARNs once (the review of #815).
+	bool position_given = false;
+	bool diff_position_given = false;
 	bool IsSet() const {
 		return !unit.empty();
 	}
@@ -811,6 +814,11 @@ FileBinding BindingFor(const OpenedHeaders &headers, const StatementFiles &files
 //! among the files.
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
 								const BackupHistory *previous = nullptr);
+//! Spec 101 (the review of #815): a WARNING, once per query, when the files `headers` holds several backup sets and the
+//! call named no `parameter` (position / diff_position): RESTORE's default, the first, is read, and nothing else says
+//! the file holds more. `reader` names the call.
+void WarnUnnamedBackupSet(ClientContext &context, const OpenedHeaders &headers, bool given, const char *parameter,
+						  const std::string &reader);
 //! One WARNING per file `history` left out (`skipped`: a log backup no base reaches, an orphan differential, a
 //! copy, a backup of another database, a file not read as a backup, an encrypted file with no key), as `reader`
 //! names the history: every reader of one logs them (review of #670), each message once in a query.

@@ -56,6 +56,8 @@ LogicalType FileType() {
 std::vector<Column> Columns() {
 	const auto LSN = LogicalType::DECIMAL(25, 0);
 	return {{"position", LogicalType::INTEGER},
+			// Spec 101 (the review of #815): how many backup sets the files hold (NOINIT appends them).
+			{"backup_sets", LogicalType::INTEGER},
 			{"backup_type", LogicalType::VARCHAR},
 			{"is_copy_only", LogicalType::BOOLEAN},
 			{"backup_set_guid", LogicalType::UUID},
@@ -227,6 +229,7 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 	const Value no_int(LogicalType::INTEGER);
 	std::vector<Value> row;
 	row.push_back(Value::INTEGER(set.position));
+	row.push_back(Value::INTEGER(static_cast<int32_t>(first.sets)));
 	row.push_back(Value(BackupTypeName(set)));
 	row.push_back(Value::BOOLEAN(set.is_copy_only));
 	row.push_back(GuidValue(set.backup_set_guid));

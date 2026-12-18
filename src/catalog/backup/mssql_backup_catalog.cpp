@@ -794,6 +794,7 @@ struct BackupAttachOptions {
 	int8_t sweep = -1;			 // spec 097 task 6: -1 = the setting mssql_backup_sweep, read at ATTACH
 	uint32_t position = 1;		 // spec 101 D1: which backup set of the files
 	uint32_t diff_position = 1;	 // spec 101 D3: which backup set of the differential's files
+	bool position_given = false, diff_position_given = false;
 };
 
 typedef std::function<bool(const std::string &)> WantsSchema;
@@ -922,6 +923,7 @@ bool TakeOption(const string &name, const std::string &key, const Value &value, 
 			n = static_cast<uint32_t>(given);
 		}
 		(key == "position" ? o.position : o.diff_position) = n;
+		(key == "position" ? o.position_given : o.diff_position_given) = !value.IsNull();
 	} else if (IsFilterOption(key)) {
 		TakeFilter(name, key, value, o);
 	} else {
@@ -1104,6 +1106,14 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			attached = mssql::backup::OpenAttachedBackup(context, name, {info.path}, wants_schema, wants_object, o.diff,
 														 strict_layout, o.strict_layout >= 0, o.recovery, sweep,
 														 o.position, o.diff_position);
+			// Spec 101 (the review of #815): a file of several sets attached with no position named says so.
+			const std::string reader = "ATTACH " + name + " (TYPE mssql_backup)";
+			const auto &full = attached->backup->Base() ? *attached->backup->Base() : *attached->backup;
+			mssql::backup::WarnUnnamedBackupSet(context, full.Headers(), o.position_given, "position", reader);
+			if (attached->backup->Base()) {
+				mssql::backup::WarnUnnamedBackupSet(context, attached->backup->Headers(), o.diff_position_given,
+													"diff_position", reader);
+			}
 			history = HistoryOfAttached(*attached);
 		}
 		MSSQLBackupCatalog::Opener opener =

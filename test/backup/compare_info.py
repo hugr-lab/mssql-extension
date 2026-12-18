@@ -429,6 +429,10 @@ def main():
             returned_file_columns |= set(f)
         compare_set(c, name, files, info[0], file_rows, golden["headeronly"], golden["labelonly"],
                     golden["filelistonly"])
+        # Spec 101: how many sets the files hold -- 1 where positions.txt names none of theirs, else the highest
+        # position it names for the same files (the generator lists each file's last set).
+        expected_sets = max([positions[n] for n, f in sets if f == file_list and n in positions] or [1])
+        c.check(name, "backup_sets", column(info[0], "backup_sets", name, c.columns), str(expected_sets))
         # The backup's trailer and the server that made it (server.txt) agree: a check of the
         # reader's version field. That the server is the version asked for is --expect-major's.
         if "server.txt" in texts:

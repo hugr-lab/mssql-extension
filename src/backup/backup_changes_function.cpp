@@ -82,6 +82,7 @@ struct ChangesBindData : public TableFunctionData {
 	Value start, end;
 	int8_t strict_layout = -1;				   // spec 097 D2
 	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3
+	bool position_given = false, diff_position_given = false;
 	//! Spec 090 PR 2 (D10, owner 2026-12-03): the states as RESTORE gives them -- one state's copy against its final
 	//! catalog (what the tail's committed DDL changed), two states each recovered. The call's, else an attached name's.
 	bool recovery = false;
@@ -96,6 +97,8 @@ struct ChangesBindData : public TableFunctionData {
 		copy->strict_layout = strict_layout;
 		copy->position = position;
 		copy->diff_position = diff_position;
+		copy->position_given = position_given;
+		copy->diff_position_given = diff_position_given;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -130,6 +133,8 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->strict_layout = call.strict_layout;
 	data->position = call.position;
 	data->diff_position = call.diff_position;
+	data->position_given = call.position_given;
+	data->diff_position_given = call.diff_position_given;
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -167,9 +172,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	auto state = make_uniq<ChangesState>();
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
-		auto states =
-			OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start,
-						  data.end, FUNCTION, data.recovery, data.strict_layout, data.position, data.diff_position);
+		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
+									data.start, data.end, FUNCTION, data.recovery, data.strict_layout, data.position,
+									data.diff_position, data.position_given, data.diff_position_given);
 		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
 		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 		std::shared_ptr<const CatalogModel> old_model;
@@ -290,13 +295,15 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
 						const char *function, bool open_same, int8_t strict_layout, uint32_t position,
-						uint32_t diff_position) {
+						uint32_t diff_position, bool position_given, bool diff_position_given) {
 	TwoStates states;
 	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
 	layout.strict_layout = strict_layout;
 	if (!diff_paths.empty()) {
 		// The full, and the full with the differential (spec 101: the sets the call names).
 		layout.position = position;
+		layout.position_given = position_given;
+		layout.diff_position_given = diff_position_given;
 		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout);
 		layout.diff_position = diff_position;
 		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout);
@@ -400,6 +407,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			// Spec 101 D4: the sets of their files the version's backups are.
 			BackupAt sets = layout;
 			sets.position = history->backups[v.full].position;
+			sets.position_given = sets.diff_position_given = true;	// the history named them
 			if (v.IsDifferential()) {
 				diff = history->backups[v.diff].paths;
 				sets.diff_position = history->backups[v.diff].position;

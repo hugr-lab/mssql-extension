@@ -28,6 +28,51 @@ ORDER BY 1
 6	2	sets_stripe_2	differential	bak_sets
 7	2	sets_zstd_2	differential	bak_sets
 
+# backup_sets: how many sets the files hold (the review of #815), whichever position is read.
+query IIII
+SELECT (SELECT backup_sets FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 3)),
+	(SELECT backup_sets FROM mssql_backup_info('test/data/backup/sets/sets_comp.bak')),
+	(SELECT backup_sets FROM mssql_backup_info(['test/data/backup/sets/sets_stripe_1.bak', 'test/data/backup/sets/sets_stripe_2.bak'], position := 2)),
+	(SELECT backup_sets FROM mssql_backup_info('test/data/backup/full_xpress.bak'))
+----
+4	3	2	1
+
+# A file of several sets read with no position named says so, once, in a WARNING: the first set is read, as RESTORE
+# reads FILE = 1. Naming position := 1 says that set is the one meant; a history's versions name theirs.
+statement ok
+SET enable_logging = true;
+
+statement ok
+SET logging_sink = 'memory';
+
+statement ok
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed');
+
+query II
+SELECT count(DISTINCT message), bool_and(message LIKE '%"test/data/backup/sets/sets_plain.bak" holds 4 backup sets (appended with NOINIT); with no position := its first is read%') FROM duckdb_logs WHERE message LIKE '%backup sets (appended%';
+----
+1	true
+
+statement ok
+CALL truncate_duckdb_logs();
+
+statement ok
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed', position := 1, diff := 'test/data/backup/sets/sets_plain.bak', diff_position := 2);
+
+statement ok
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/sets/*.bak', 'dbo', 'keyed', version := 2);
+
+statement ok
+SELECT * FROM mssql_backup_info('test/data/backup/full_xpress.bak');
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%backup sets (appended%';
+----
+0
+
+statement ok
+SET enable_logging = false;
+
 # A position past the sets, or below 1, is refused by name: the file's count of sets is its last filemark list's.
 statement error
 SELECT * FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 5)

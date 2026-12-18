@@ -433,6 +433,40 @@ public:
 	std::set<std::string> given;
 };
 
+void WarnUnnamedBackupSet(ClientContext &context, const OpenedHeaders &headers, bool given, const char *parameter,
+						  const std::string &reader) {
+	const uint32_t sets = headers.families.front()->sets;
+	if (given || sets <= 1) {
+		return;
+	}
+	const std::string message = reader + ": \"" + headers.Path(headers.families.front()->file) + "\" holds " +
+								std::to_string(sets) + " backup sets (appended with NOINIT); with no " + parameter +
+								" := its first is read, as RESTORE reads FILE = 1. " + parameter +
+								" := n reads another, " + parameter +
+								" := 1 says this one (mssql_backup_info, position := "
+								"n, describes each)";
+	auto &state = *context.registered_state->GetOrCreate<HistoryWarningsGiven>("mssql_backup_history_warnings");
+	{
+		std::lock_guard<std::mutex> guard(state.lock);
+		if (!state.given.insert(message).second) {
+			return;
+		}
+	}
+	DUCKDB_LOG_WARNING(context, "%s", message);
+}
+
+//! The files of `opened` -- a backup, or a differential over its full -- whose sets the call named no position of.
+static void WarnUnnamedSets(ClientContext &context, const OpenedForStatement &opened, const BackupAt &at,
+							const std::vector<std::string> &paths) {
+	const std::string reader = "mssql backup \"" + paths.front() + "\"";
+	if (opened.base) {
+		WarnUnnamedBackupSet(context, opened.base->backup->Headers(), at.position_given, "position", reader);
+		WarnUnnamedBackupSet(context, opened.backup->Headers(), at.diff_position_given, "diff_position", reader);
+	} else {
+		WarnUnnamedBackupSet(context, opened.backup->Headers(), at.position_given, "position", reader);
+	}
+}
+
 void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history) {
 	if (history.skipped.empty()) {
 		return;
@@ -2374,6 +2408,7 @@ BackupAt BackupAtOf(const named_argument_map_t &named, const char *function) {
 									  kv.first, (long long)n);
 			}
 			(kv.first == "position" ? at.position : at.diff_position) = static_cast<uint32_t>(n);
+			(kv.first == "position" ? at.position_given : at.diff_position_given) = true;
 			continue;
 		}
 		if ((kv.first != "version" && kv.first != "as_of") || kv.second.IsNull()) {
@@ -2526,7 +2561,9 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 		CheckVersionFiles(*opened.backup, chosen.history, chosen.version, chosen.name, false);
 		return opened;
 	}
-	return OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position, at.diff_position);
+	auto opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position, at.diff_position);
+	WarnUnnamedSets(context, opened, at, paths);
+	return opened;
 }
 
 void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
@@ -2789,6 +2826,7 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 	} else {
 		catalog->opened =
 			OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), at.position, at.diff_position);
+		WarnUnnamedSets(context, catalog->opened, at, paths);
 	}
 	TakeStages(context, *catalog);
 	auto model = std::make_shared<CatalogModel>();

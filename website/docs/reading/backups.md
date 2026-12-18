@@ -120,6 +120,10 @@ version's positions beside its files (`full_position`, `diff_position`, `log_pos
 in the same file is left out of the history with a WARNING that names it by its path and position.
 `position :=` does not go beside `version :=`: a history picks the sets.
 
+With no `position :=`, a file of several sets reads its first, as `RESTORE` reads `FILE = 1`, and a WARNING says how
+many the file holds, once per query; naming `position := 1` says that set is the one meant. `mssql_backup_info`'s
+`backup_sets` gives the count.
+
 SQL Server keeps a file's sets alike: it refuses to append a compressed set to uncompressed media or the reverse,
 and any set to an encrypted media set.
 
@@ -130,6 +134,7 @@ and any set to an encrypted media set.
 | column | type | meaning |
 |---|---|---|
 | `position` | `INTEGER` | the backup set's position on the media (RESTORE's `FILE = n`) |
+| `backup_sets` | `INTEGER` | how many backup sets the files hold (`BACKUP … WITH NOINIT` appends them; RESTORE HEADERONLY lists each) |
 | `backup_type` | `VARCHAR` | `full`, `differential` or `log`; `file` / `file differential` for a file, filegroup or partial backup (one that leaves data files out: HEADERONLY's types 4 / 6, and 7 / 8 not told apart from them) |
 | `is_copy_only` | `BOOLEAN` | `BACKUP … WITH COPY_ONLY` |
 | `backup_set_guid` | `UUID` | the backup set's GUID |

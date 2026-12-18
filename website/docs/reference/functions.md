@@ -266,7 +266,8 @@ SELECT * FROM mssql_backup_info(['/backups/s1.bak', '/backups/s2.bak']);
 
 `position` is the backup set on the media, RESTORE's `FILE = n`: a file written with `NOINIT` holds several (see
 [Files of several backup sets](../reading/backups.md#files-of-several-backup-sets)); every backup function takes it,
-and `diff_position` beside `diff`. `reread := true` makes a prepared statement read the file again on every
+and `diff_position` beside `diff`. `backup_sets` says how many the files hold; with no `position` given, a file of
+several gives a WARNING. `reread := true` makes a prepared statement read the file again on every
 `EXECUTE`.
 
 ### mssql_backup_tables() / mssql_backup_views()

@@ -85,7 +85,10 @@ Results:
     - `mssql_backup_info`, `_schemas`, `_tables`, `_views`, `_columns`, `_catalog`, `_scan`;
     - `mssql_backup_transactions`, `_transaction_records`, `_schema_changes`, `_table_changes` over a path;
     - `ATTACH … (TYPE mssql_backup, position n)`.
-  - Position 1 of a file of several sets reads its first set: no refusal.
+  - Position 1 of a file of several sets reads its first set: no refusal. *Amended by oluies's review of #815, the
+    owner's (c), 2026-12-18:* with no `position :=` named, a file of several sets WARNs once per query (its count,
+    and that the first is read as RESTORE's FILE = 1 is), and `mssql_backup_info` gains `backup_sets`, the count.
+    An explicit `position := 1`, an ATTACH's `position` option and a history's versions do not WARN.
   - A position past the last set is refused by name, naming how many sets the file holds. So is a position below 1.
 - **D2 -- the sets located from the filemark list.** One read of the file's last block, the SFMB naming every
   filemark, places every set: set *k* runs from one block after filemark 2k-2 to filemark 2k-1. Only the set read
@@ -149,8 +152,9 @@ Results:
   - (5) A list counts as full only when it fills its block (room = `(block − 72) / 8`, every entry used), so a
     crafted SFMB claiming a room of 1 cannot make every block a hop; the lists are joined once.
   - (6) The CHANGELOG's fix under `### Fixed`.
-  - (2) An unnamed position over a file of several sets, (3) a history's set count when set 1 does not read and (4)
-    locating the list once per file: see § Questions and § Later.
+  - (2) An unnamed position over a file of several sets: both a WARNING and `backup_sets` (owner, 2026-12-18; D1).
+  - (3) A history's set count when set 1 does not read, and (4) locating the list once per file and reusing a grown
+    file's sets on refresh: a separate PR after this one (owner, 2026-12-18).
 - **Refused by name:**
   - a position past the sets (naming their count) or below 1;
   - `position :=` / `diff_position :=` beside an attached backup's name; `diff_position` (or the ATTACH option)
