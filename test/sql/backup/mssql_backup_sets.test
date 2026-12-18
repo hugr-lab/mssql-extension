@@ -81,6 +81,18 @@ SELECT string_agg(table_name, ',' ORDER BY table_name) FROM mssql_backup_tables(
 ----
 heap,keyed
 
+# The change listings take the pair too: a full and its differential of one file.
+query TT
+SELECT name, row_changes FROM mssql_backup_changed_tables('test/data/backup/sets/sets_plain.bak', diff := 'test/data/backup/sets/sets_plain.bak', diff_position := 2) WHERE type = 'U' ORDER BY name
+----
+heap	true
+keyed	true
+
+query T
+SELECT string_agg(DISTINCT change_type, ',' ORDER BY change_type) FROM mssql_backup_table_changes('test/data/backup/sets/sets_plain.bak', 'dbo', 'heap', diff := 'test/data/backup/sets/sets_plain.bak', diff_position := 2)
+----
+insert
+
 # A log backup's records at its position, a differential refused where a full is needed: by its set.
 query I
 SELECT count(*) > 0 FROM mssql_backup_transaction_records('test/data/backup/sets/sets_plain.bak', position := 3)
