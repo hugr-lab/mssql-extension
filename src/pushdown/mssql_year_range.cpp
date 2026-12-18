@@ -20,6 +20,11 @@ constexpr int64_t OPEN_ABOVE = std::numeric_limits<int64_t>::max();
 //! function form says without a range.
 constexpr int64_t YEAR_CONSTANT_LIMIT = 100000;
 
+//! TIMESTAMP_NS reads 1677-09-21 to 2262-04-11: the years it holds values of, and those whose 1 January it holds.
+constexpr int64_t FIRST_READ_NANOSECOND_YEAR = 1677;
+constexpr int64_t FIRST_NANOSECOND_YEAR = 1678;
+constexpr int64_t LAST_NANOSECOND_YEAR = 2262;
+
 }  // namespace
 
 bool YearColumnOf(const MSSQLColumnInfo &column, YearColumn &out) {
@@ -37,11 +42,11 @@ bool YearColumnOf(const MSSQLColumnInfo &column, YearColumn &out) {
 		out.first_year = 1;
 		out.last_year = 9999;
 		if (column.duckdb_type.id() == LogicalTypeId::TIMESTAMP_NS) {
-			// TIMESTAMP_NS reads 1677-09-21 to 2262-04-11: no bound below 1678 or past 2262 (1677's would not fit),
-			// and none is needed -- a value outside is NULL to DuckDB (#806's).
+			// The server's years, not TIMESTAMP_NS's: a value outside 1677-09-21 .. 2262-04-11 is NULL to DuckDB
+			// whatever is sent (#806), so the range keeps out what YEAR(x) <op> c keeps out -- a side dropped at
+			// 1677 / 2262 let the server's 3000-01-01 through `year(x) = 2262`.
 			out.rounds_from_nanoseconds = true;
-			out.first_year = 1677;
-			out.last_year = 2262;
+			out.reads_nanoseconds = true;
 		}
 		return true;
 	}
@@ -142,7 +147,8 @@ Value YearStart(const YearColumn &column, int64_t year) {
 		return Value::DATE(day);
 	}
 	const auto midnight = Timestamp::FromDatetime(day, dtime_t(0));
-	if (!column.rounds_from_nanoseconds) {
+	if (!column.rounds_from_nanoseconds || year < FIRST_NANOSECOND_YEAR || year > LAST_NANOSECOND_YEAR) {
+		// Outside TIMESTAMP_NS the values about the bound read as NULL: no rounding to follow, midnight.
 		return Value::TIMESTAMP(midnight);
 	}
 	// TryCastTimestampBase: ns / 500, one more away from zero, halved -- so B - 500 ns rounds up into B after the
@@ -153,6 +159,18 @@ Value YearStart(const YearColumn &column, int64_t year) {
 
 bool YearSpansSql(const YearColumn &column, const std::string &column_sql, const std::vector<YearSpan> &spans,
 				  const std::function<std::string(const Value &)> &bound, std::string &out) {
+	if (column.reads_nanoseconds) {
+		// Spans wholly outside TIMESTAMP_NS hold only values DuckDB reads as NULL, where its year(x) <op> c is NULL:
+		// the server's rows there would come back. Left to DuckDB whole: dropping one such span from an OR would
+		// change a NOT of it.
+		bool meets = false;
+		for (const auto &span : spans) {
+			meets = meets || (span.last >= FIRST_READ_NANOSECOND_YEAR && span.first <= LAST_NANOSECOND_YEAR);
+		}
+		if (!meets) {
+			return false;
+		}
+	}
 	std::vector<std::string> parts;
 	for (const auto &span : spans) {
 		// No value of the type lies in the span: it adds nothing to an OR.

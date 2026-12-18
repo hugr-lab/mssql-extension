@@ -31,15 +31,20 @@ struct YearColumn {
 	//! date, datetime, smalldatetime, datetime2(n): what a bound is declared as.
 	std::string declaration;
 	bool is_date = false;
-	//! The years the type's values (as DuckDB reads them) fall in: no value lies before 1 January of first_year + 1
-	//! but in first_year, none after the last 1 January but in last_year; 1 January of every year between is a value.
+	//! The years the server's type holds -- not the narrower ones DuckDB reads (TIMESTAMP_NS): the range must keep
+	//! out every stored value YEAR(x) <op> c keeps out. No value lies before 1 January of first_year + 1 but in
+	//! first_year, none after the last 1 January but in last_year; 1 January of every year between is a value.
 	int64_t first_year = 0;
 	int64_t last_year = 0;
 	//! A datetime2(7) read as TIMESTAMP_NS (1677 - 2262: a value outside is NULL to DuckDB, #806's), under DuckDB's
 	//! cast to TIMESTAMP, which rounds to the microsecond (half away from the epoch): year() / month() / day() bind
-	//! that cast, so their year turns half a microsecond before midnight, and the bounds follow. The caller clears it
-	//! where no such cast is (date_part / extract bind TIMESTAMP_NS and truncate).
+	//! that cast, so their year turns half a microsecond before midnight, and the bounds follow -- inside
+	//! TIMESTAMP_NS; a bound outside it is midnight. The caller clears it where no such cast is (date_part / extract
+	//! bind TIMESTAMP_NS and truncate).
 	bool rounds_from_nanoseconds = false;
+	//! Read as TIMESTAMP_NS (kept where the caller clears the rounding): spans that miss 1677 - 2262 hold no value
+	//! DuckDB reads, so YearSpansSql leaves them to DuckDB rather than return the server's rows there as NULL.
+	bool reads_nanoseconds = false;
 };
 
 //! A date, datetime, smalldatetime or datetime2 column; false for any other (datetimeoffset: a year there is the
@@ -66,13 +71,14 @@ bool YearSpansIn(std::vector<int64_t> constants, bool negated, std::vector<YearS
 
 //! Where the year begins for DuckDB, as the column's constant: midnight on 1 January as a DATE or a TIMESTAMP; for a
 //! column read as TIMESTAMP_NS the first value DuckDB rounds into it, a TIMESTAMP_NS 500 ns before (400 ns at or
-//! before the epoch, which rounds away from it).
+//! before the epoch, which rounds away from it) -- a TIMESTAMP at midnight for a year whose 1 January TIMESTAMP_NS
+//! does not hold (before 1678, after 2262).
 Value YearStart(const YearColumn &column, int64_t year);
 
 //! The column within the spans, in T-SQL over `column_sql`: each span `(x >= b1 AND x < b2)`, a side the type cannot
 //! pass dropped (`x = x` if both are: UNKNOWN for NULL, as the comparison is), the spans OR-ed. `bound` renders 1
 //! January of a year (YearStart) as a constant of the column's declaration. False when no value of the type lies in any
-//! span: the caller keeps the function form, which is exact.
+//! span, or (read as TIMESTAMP_NS) no value DuckDB reads: the caller keeps the function form, which is exact.
 bool YearSpansSql(const YearColumn &column, const std::string &column_sql, const std::vector<YearSpan> &spans,
 				  const std::function<std::string(const Value &)> &bound, std::string &out);
 

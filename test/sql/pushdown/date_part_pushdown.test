@@ -381,5 +381,60 @@ SELECT dpq_sent('%YEAR(%d27%'), dpq_sent('%datetime2(7)%[d27] >= @p0%') > 0;
 statement ok
 SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_ns');
 
+# Past TIMESTAMP_NS: the server's 1500 and 3000 read as NULL, so their year() is NULL to DuckDB and they are not its
+# rows. A span reaching 1677 or 2262 keeps both sides, as YEAR() kept them out (review of #807: a side dropped there
+# let them through), and spans wholly outside 1677 - 2262 stay in DuckDB. A span running on past them, or a NOT of
+# one, lets them through as the server's YEAR() did before (#806): `id` holds them out of the one-sided spans here.
+statement ok
+SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_ns_edge; CREATE TABLE dbo.dpq_ns_edge (id int NOT NULL PRIMARY KEY, d27 datetime2(7) NULL); INSERT INTO dbo.dpq_ns_edge VALUES (1, ''1500-06-01''), (2, ''1677-10-01''), (3, ''2262-01-01''), (4, ''3000-01-01''), (5, NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('dp');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dpq_ns_edge_local AS SELECT * FROM dp.dbo.dpq_ns_edge;
+
+statement ok
+SELECT dpq_free();
+
+query IIIIIIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) = 1677),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) = 2262),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) BETWEEN 1677 AND 2262),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) IN (1677, 2262)),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) <= 2262 AND id > 1),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) >= 1677 AND id < 4),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE extract(year FROM d27) = 2262),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) = 3000),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) > 2262),
+ (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_ns_edge WHERE year(d27) < 1677);
+----
+[2]	[3]	[2, 3]	[2, 3]	[2, 3]	[2, 3]	[3]	NULL	NULL	NULL
+
+# Both sides sent, no YEAR().
+query II
+SELECT dpq_sent('%dpq_ns_edge%[d27] >= @p_ AND [d27] < @p_%') > 0, dpq_sent('%YEAR(%d27%');
+----
+true	0
+
+query IIIIIIIIII
+SELECT
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) = 1677),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) = 2262),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) BETWEEN 1677 AND 2262),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) IN (1677, 2262)),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) <= 2262 AND id > 1),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) >= 1677 AND id < 4),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE extract(year FROM d27) = 2262),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) = 3000),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) > 2262),
+ (SELECT list(id ORDER BY id) FROM dpq_ns_edge_local WHERE year(d27) < 1677);
+----
+[2]	[3]	[2, 3]	[2, 3]	[2, 3]	[2, 3]	[3]	NULL	NULL	NULL
+
+statement ok
+SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_ns_edge');
+
 statement ok
 SELECT mssql_exec('dp', 'DROP TABLE IF EXISTS dbo.dpq_t');

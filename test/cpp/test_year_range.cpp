@@ -67,11 +67,12 @@ void TestYearColumns() {
 	ASSERT_EQ(YearsOf(Col("smalldatetime")).last_year, 2079);
 	ASSERT_EQ(YearsOf(Col("datetime2", 3)).declaration, std::string("datetime2(3)"));
 	ASSERT_TRUE(!YearsOf(Col("datetime2", 3)).rounds_from_nanoseconds);
-	// datetime2(7) read as TIMESTAMP_NS: DuckDB's rounding, the years TIMESTAMP_NS holds whole.
+	// datetime2(7) read as TIMESTAMP_NS: DuckDB's rounding, but the server's years (a value outside TIMESTAMP_NS
+	// is NULL to DuckDB; the range must keep it out as YEAR() does).
 	const auto ns = YearsOf(Col("datetime2", 7));
 	ASSERT_TRUE(ns.rounds_from_nanoseconds);
-	ASSERT_EQ(ns.first_year, 1677);
-	ASSERT_EQ(ns.last_year, 2262);
+	ASSERT_EQ(ns.first_year, 1);
+	ASSERT_EQ(ns.last_year, 9999);
 	// Read as TIMESTAMP (truncated): no rounding, the type's own years.
 	const auto us = YearsOf(Col("datetime2", 7, MSSQLDatetime2Read::Microseconds));
 	ASSERT_TRUE(!us.rounds_from_nanoseconds);
@@ -162,12 +163,38 @@ void TestNanosecondRounding() {
 		Timestamp::FromDatetime(Date::FromDate(1969, 1, 1), dtime_t(0)).value * Interval::NANOS_PER_MICRO;
 	ASSERT_EQ(before.GetValue<timestamp_ns_t>().value, midnight_1969 - 400);
 	ASSERT_EQ(YearStart(ns, 1970).GetValue<timestamp_ns_t>().value, int64_t(-400));
-	// TIMESTAMP_NS reads late 1677: a span from 1678 keeps its lower bound, from 1677 needs none.
+	// A year whose 1 January TIMESTAMP_NS does not hold: midnight, a TIMESTAMP (the values about it read as NULL).
+	ASSERT_TRUE(YearStart(ns, 1677).type().id() == LogicalTypeId::TIMESTAMP);
+	ASSERT_TRUE(YearStart(ns, 1678).type().id() == LogicalTypeId::TIMESTAMP_NS);
+	ASSERT_TRUE(YearStart(ns, 2262).type().id() == LogicalTypeId::TIMESTAMP_NS);
+	ASSERT_TRUE(YearStart(ns, 2263).type().id() == LogicalTypeId::TIMESTAMP);
+	// Spans at TIMESTAMP_NS's edges keep both sides: the server's 1500 / 3000 stay out, as under YEAR().
 	std::vector<YearSpan> spans;
 	YearSpansOf(ExpressionType::COMPARE_GREATERTHANOREQUALTO, 1678, spans);
 	ASSERT_EQ(Sql(ns, spans), std::string("(x >= '1677-12-31 23:59:59.9999996')"));
 	YearSpansOf(ExpressionType::COMPARE_GREATERTHANOREQUALTO, 1677, spans);
-	ASSERT_EQ(Sql(ns, spans), std::string("(x = x)"));
+	ASSERT_EQ(Sql(ns, spans), std::string("(x >= '1677-01-01 00:00:00')"));
+	YearSpansOf(ExpressionType::COMPARE_EQUAL, 1677, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("(x >= '1677-01-01 00:00:00' AND x < '1677-12-31 23:59:59.9999996')"));
+	YearSpansOf(ExpressionType::COMPARE_EQUAL, 2262, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("(x >= '2261-12-31 23:59:59.9999995' AND x < '2263-01-01 00:00:00')"));
+	YearSpansOf(ExpressionType::COMPARE_LESSTHANOREQUALTO, 2262, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("(x < '2263-01-01 00:00:00')"));
+	YearSpansBetween(1677, true, 2262, true, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("(x >= '1677-01-01 00:00:00' AND x < '2263-01-01 00:00:00')"));
+	// Spans wholly outside TIMESTAMP_NS: no value DuckDB reads, left to DuckDB (the server's rows would read NULL).
+	YearSpansOf(ExpressionType::COMPARE_EQUAL, 3000, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("<none>"));
+	YearSpansOf(ExpressionType::COMPARE_GREATERTHAN, 2262, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("<none>"));
+	YearSpansOf(ExpressionType::COMPARE_LESSTHAN, 1677, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("<none>"));
+	YearSpansIn({1500, 9999}, false, spans);
+	ASSERT_EQ(Sql(ns, spans), std::string("<none>"));
+	// Not for a column read otherwise: datetime2(7) as TIMESTAMP holds 3000.
+	YearSpansOf(ExpressionType::COMPARE_EQUAL, 3000, spans);
+	ASSERT_EQ(Sql(YearsOf(Col("datetime2", 7, MSSQLDatetime2Read::Microseconds)), spans),
+			  std::string("(x >= '3000-01-01 00:00:00' AND x < '3001-01-01 00:00:00')"));
 	// Without the rounding: midnight.
 	const auto plain = YearStart(YearsOf(Col("datetime2", 3)), 2026);
 	ASSERT_TRUE(plain.type().id() == LogicalTypeId::TIMESTAMP);
