@@ -817,7 +817,7 @@ is applied by D7's comparison at each step that lists it: correct, slower)
     CHANGELOG — 2 d
 
 **Total ≈ 68–71 days** (PR 1 29.5–32.5 over four PRs, PR 2 32.5, PR 3 4, docs 2), on top of 090's chain
-mode (≈ 22–24 d, files-as-base). PR 2 does not wait for chain mode: on fulls and differentials it
+mode (spec 090 D12: ≈ 28–29 d with C5 and C6, #808; files-as-base costed 22–24 d). PR 2 does not wait for chain mode: on fulls and differentials it
 mirrors at the differentials' cadence, and log backups join as versions when chain mode lands, with no
 change to the applier. For comparison, the 2026-11-05 draft costed 41.5 d here, and mssql-ducklake's 022–024 117 d (PR #56 at
 `7a1b80a`; 025 not costed).

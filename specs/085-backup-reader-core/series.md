@@ -130,7 +130,7 @@ Each PR merges before the next opens (no stacked PRs).
 | 1c: tail recovery | 9–12 wk, med (E3, E6) | 10–12 wk | 090 | about a week of it (the log reader) is in 085; guard extensions listed separately (ROW and PAGE 2–3, ADR / RCSI 3–4, DDL 1–2 wk) |
 | 2: mssql-ducklake import | 3–4 wk, med | 68–71 d, ≈ 14 wk | 089 | the importer is 089's applier, in this extension since DQ-53, with the change feed it needs (mssql-ducklake 022–024, 18.5–23.5 wk, superseded) |
 | 3: columnstore | 5–8 wk, med (E5) | 6–9 wk | 088 | E11 (columnstore in differentials) added, NCCI dropped |
-| 4: log backups | 3–6 mo, high | 090's chain mode, ≈ 22–24 d (files-as-base) | 090, 089 | log backups as versions of a history, recovered as one log (DQ-52); 089's applier takes them as it takes differentials. CDC stays out |
+| 4: log backups | 3–6 mo, high | 090's chain mode: spec 090 D12, ≈ 28–29 d with C5 and C6 (#808) | 090, 089 | log backups as versions of a history, recovered as one log (DQ-52); 089's applier takes them as it takes differentials. CDC stays out |
 | 5: QAT_DEFLATE, 2025 `json` | open | `json`: 086's spike; QAT: none | 086 | QAT_DEFLATE is refused by name |
 
 ## What mssql-ducklake consumes from each
