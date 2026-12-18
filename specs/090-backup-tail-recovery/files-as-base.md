@@ -24,8 +24,9 @@ stale or pending pages to carry.
 ## A chain point's state
 
 **State(X)** = the base of X, plus redo of the log backups from the base to X, minus undo of the
-transactions open at X. The base is the last full at or before X, with that full's last differential
-at or before X. This is 090's restore mode run over a chain.
+transactions open at X. The base is the full or differential with the highest LastLSN at or below X's on
+X's recovery fork, and the path from it follows continuity (spec 090 D12, as C1 builds it). This is 090's
+restore mode run over a chain.
 
 - **What redo needs beyond 090 D2.** D2 covers seven row operations and the PFS byte on user tables'
   data and LOB pages, enough for a full's own tail. It ignores NC-index and interior pages,
@@ -49,8 +50,8 @@ at or before X. This is 090's restore mode run over a chain.
   at X (E25 §4). A transaction undone in X that commits later leaves its pages at LSNs below X's end.
   A data backup's page copies, read without recovery, keep 089 need 2's `min(FirstLSN,
   CheckpointLSN)`.
-- **Points inside a log backup** (STOPAT) are possible later, except in a log backup with bulk-logged
-  data, which SQL Server restores only to its end. One snapshot per file needs neither.
+- **Points inside a log backup** (STOPAT): spec 090 D12's C5 (owner, 2026-12-18), except in a log backup
+  with bulk-logged data, which SQL Server restores only to its end. One snapshot per file needs neither.
 
 ## The import P → Q
 
@@ -93,7 +94,7 @@ lake is read except the importer's record of P, so an `accumulate` / `retain` ta
 | a log backup missing (a hole) | Wait at the last continuous point. A differential or a full past the hole closes it: that file is Q, and P → Q is ordinary (P is recovered from its own files; the hole is after it). Log backups apply again from the one whose range holds that file's LastLSN |
 | a differential | P → full + differential, a snapshot. When its LastLSN ≤ P, it is recorded as a closer base only |
 | a new full, not copy-only | The new base. When the lake is behind it: P → full, a snapshot. When the lake is ahead: recorded only. It does not break the log chain (E25 §1), so log backups keep applying |
-| a copy-only full | a state, usable as Q, never a differential's base |
+| a copy-only full | a state, usable as Q, never a differential's base; the log backups after it take it as their base when it is the nearest (spec 090 D12) |
 | a copy-only log backup | a state at its end, usable as Q, never needed for continuity: its range overlaps the next regular log backup's |
 | a history break (`history_break`: a restore, a new recovery fork) | P's chain does not reach Q. Q is compared with the lake by key (DQ-48's reload, with deletes in `mirror`), then Q is the base |
 | P's files gone (retention not kept) | the same comparison by key |
@@ -176,7 +177,7 @@ older files.
 |---|---|
 | 085 fixes | 1 d |
 | 090 restore mode | 28 d (tasks 1–5) + ≈ 20 d (tasks 8–12, less their lake parts) |
-| chain mode | ≈ 22–24 d |
+| chain mode | ≈ 22–24 d; costed in spec 090 PR 5 at ≈ 28–29 d with C5 and C6 |
 | 089 | from 41.5 d to ≈ 13.5 d |
 
 - **Chain mode:**
@@ -205,4 +206,6 @@ older files.
 2. **The retention handshake.** Who holds P's older files until the lake passes them: the backup
    retention, the importer copying what it still needs, or the comparison by key as the fallback.
 3. **Pruning defaults** (N, M, K).
-4. **Points finer than a file** (STOPAT inside a log backup): not now.
+4. **Points finer than a file** (STOPAT inside a log backup): decided (owner, 2026-12-18).
+   `AT (TIMESTAMP => t)` stops at transaction commit time as STOPAT does, except inside a log backup
+   with bulk-logged data: spec 090 D12, PR 5's C5. The lake's snapshots stay one per file.
