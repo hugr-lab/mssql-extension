@@ -124,9 +124,10 @@ int main() {
 			  "a prepared statement keeps its row (" + after_kept + "); with reread := true it reads again (" +
 				  after_fresh + ")");
 	}
+	// Spec 101: a position past the files' sets is refused by name, naming their count.
 	Check(ErrorOf(con, "SELECT * FROM mssql_backup_info('" + dir + "/set_*.bak', position := 2)")
-				  .find("not supported yet") != std::string::npos,
-		  "position := 2 is refused by name");
+				  .find("holds 1 backup set: position 2 is not one of them") != std::string::npos,
+		  "position := 2 past a file of one set is refused by name");
 	Check(ErrorOf(con, "SELECT * FROM mssql_backup_info(NULL::VARCHAR)").find("the path is NULL") != std::string::npos,
 		  "a NULL path is refused by name");
 	Check(ErrorOf(con, "SELECT * FROM mssql_backup_info('" + dir + "/none_*.bak')").find("none_") != std::string::npos,

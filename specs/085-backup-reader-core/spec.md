@@ -496,7 +496,7 @@ Common named parameters of every function, and ATTACH options of the same names:
 | parameter | default | meaning |
 |---|---|---|
 | (path) | — | one file, a glob, or a `LIST(VARCHAR)`: the families (stripes) of **one** media set. Every family is required: an incomplete set is refused naming the missing `FamilySequenceNumber`s (E2 R9) |
-| `position` | 1 | the backup set on the media, as RESTORE's `FILE = n` (appended sets; unverified: never produced) |
+| `position` | 1 | the backup set on the media, as RESTORE's `FILE = n` (appended sets). *Amended by spec 101 part 1*: read on every function, measured (E1), with `diff_position` beside `diff` |
 | `diff` | none | a differential to overlay (D12) |
 | `fuzzy` | setting `mssql_backup_fuzzy` = `'warn'` | D11 |
 | `unsupported_version` | false | D14 |
@@ -1902,7 +1902,8 @@ cost.
   snapshots with `backup_finish_date` (R§6.2) and refuses every apply by LSN until the fork id is
   read (089 D7), so each version of the matrix re-checks them against HEADERONLY before it is
   accepted (D14).
-- **Appended backup sets** (`position`) were never produced.
+- **Appended backup sets** (`position`) were never produced. *Amended by spec 101 part 1*: produced and read (E1,
+  fixture `sets`).
 - **Partitioning not covered by E7** (E7§7): RANGE LEFT SPLIT / MERGE, an `ALL TO` scheme after a
   SPLIT, PAGE compression per partition, boundary types beyond those listed above, a computed
   partitioning column. Each gets a fixture before it is trusted.

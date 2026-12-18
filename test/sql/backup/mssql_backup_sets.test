@@ -1,0 +1,180 @@
+# name: test/sql/backup/mssql_backup_sets.test
+# description: Spec 101 part 1: files holding several backup sets (BACKUP … WITH NOINIT), each read by its position --
+#              RESTORE's FILE = n -- in plain media, a compressed container of three set bodies, two families and
+#              ZSTD: position := and diff_position := on the functions, the ATTACH options, and a history that takes
+#              every set as a backup of its own. The rows and logs are compared with RESTORE … WITH FILE = n in the
+#              oracle lane (compare_rows.sh's QUIET_SETS / OVERLAYS_SETS). No SQL Server.
+# group: [sql]
+
+require mssql
+
+# Every set as RESTORE HEADERONLY … WITH FILE = n lists it (the golden: test/data/backup/sets/*.headeronly.txt,
+# compare_info.py).
+query IITTT
+SELECT 1, position, backup_name, backup_type, database_name FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak')
+UNION ALL SELECT 2, position, backup_name, backup_type, database_name FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 2)
+UNION ALL SELECT 3, position, backup_name, backup_type, database_name FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 3)
+UNION ALL SELECT 4, position, backup_name, backup_type, database_name FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 4)
+UNION ALL SELECT 5, position, backup_name, backup_type, database_name FROM mssql_backup_info('test/data/backup/sets/sets_comp.bak', position := 3)
+UNION ALL SELECT 6, position, backup_name, backup_type, database_name FROM mssql_backup_info(['test/data/backup/sets/sets_stripe_1.bak', 'test/data/backup/sets/sets_stripe_2.bak'], position := 2)
+UNION ALL SELECT 7, position, backup_name, backup_type, database_name FROM mssql_backup_info('test/data/backup/sets/sets_zstd.bak', position := 2)
+ORDER BY 1
+----
+1	1	sets_plain_1	full	bak_sets
+2	2	sets_plain_2	differential	bak_sets
+3	3	sets_plain_3	log	bak_sets
+4	4	sets_plain_4	full	bak_sets_other
+5	3	sets_comp_3	log	bak_sets
+6	2	sets_stripe_2	differential	bak_sets
+7	2	sets_zstd_2	differential	bak_sets
+
+# A position past the sets, or below 1, is refused by name: the file's count of sets is its last filemark list's.
+statement error
+SELECT * FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 5)
+----
+holds 4 backup sets: position 5 is not one of them
+
+statement error
+SELECT * FROM mssql_backup_info('test/data/backup/sets/sets_comp.bak', position := 4)
+----
+holds 3 backup sets: position 4 is not one of them
+
+statement error
+SELECT * FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', position := 0)
+----
+backup sets are numbered from 1
+
+# A file of one set: position 1 only.
+statement error
+SELECT * FROM mssql_backup_info('test/data/backup/full_xpress.bak', position := 2)
+----
+holds 1 backup set: position 2 is not one of them
+
+# The rows: a set's own, a later full of another database, and a full and its differential of one file.
+query TII
+SELECT 'plain 1 keyed', count(*), count(*) FILTER (v LIKE '% p2') FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed')
+UNION ALL SELECT 'plain 1 heap', count(*), count(*) FILTER (id > 100000) FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'heap')
+UNION ALL SELECT 'plain 1+2 keyed', count(*), count(*) FILTER (v LIKE '% p2') FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed', diff := 'test/data/backup/sets/sets_plain.bak', diff_position := 2)
+UNION ALL SELECT 'plain 1+2 heap', count(*), count(*) FILTER (id > 100000) FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'heap', diff := 'test/data/backup/sets/sets_plain.bak', diff_position := 2)
+UNION ALL SELECT 'plain 4 other', count(*), count(*) FILTER (v = 'other') FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'other', position := 4)
+UNION ALL SELECT 'comp 1+2 heap', count(*), count(*) FILTER (id > 200000) FROM mssql_backup_scan('test/data/backup/sets/sets_comp.bak', 'dbo', 'heap', diff := 'test/data/backup/sets/sets_comp.bak', diff_position := 2)
+UNION ALL SELECT 'stripe 1+2 keyed', count(*), count(*) FILTER (v LIKE '% s2') FROM mssql_backup_scan(['test/data/backup/sets/sets_stripe_1.bak', 'test/data/backup/sets/sets_stripe_2.bak'], 'dbo', 'keyed', diff := ['test/data/backup/sets/sets_stripe_1.bak', 'test/data/backup/sets/sets_stripe_2.bak'], diff_position := 2)
+UNION ALL SELECT 'zstd 1+2 keyed', count(*), count(*) FILTER (v LIKE '% z2') FROM mssql_backup_scan('test/data/backup/sets/sets_zstd.bak', 'dbo', 'keyed', diff := 'test/data/backup/sets/sets_zstd.bak', diff_position := 2)
+----
+plain 1 keyed	2000	0
+plain 1 heap	2000	0
+plain 1+2 keyed	2000	200
+plain 1+2 heap	2300	300
+plain 4 other	100	100
+comp 1+2 heap	2500	200
+stripe 1+2 keyed	1715	132
+zstd 1+2 keyed	1715	101
+
+# The listings take the set too: the other database's table at position 4, the set's own tables at 1.
+query T
+SELECT table_name FROM mssql_backup_tables('test/data/backup/sets/sets_plain.bak', position := 4) WHERE type = 'U'
+----
+other
+
+query T
+SELECT string_agg(table_name, ',' ORDER BY table_name) FROM mssql_backup_tables('test/data/backup/sets/sets_plain.bak') WHERE type = 'U'
+----
+heap,keyed
+
+# A log backup's records at its position, a differential refused where a full is needed: by its set.
+query I
+SELECT count(*) > 0 FROM mssql_backup_transaction_records('test/data/backup/sets/sets_plain.bak', position := 3)
+----
+true
+
+statement error
+SELECT * FROM mssql_backup_tables('test/data/backup/sets/sets_plain.bak', position := 2)
+----
+is a differential backup
+
+# version := picks from the files' history, every set of every file: position := does not go beside it.
+statement error
+SELECT * FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed', version := 1, position := 2)
+----
+position := / diff_position := do not go beside them
+
+# The history: every set a backup of its own, the other database's named by its position and left out.
+query IITIIT
+SELECT snapshot_id, full_position, backup_type, diff_position, len(full_files), log_positions::VARCHAR
+FROM mssql_backup_snapshots('test/data/backup/sets/*.bak') ORDER BY 1
+----
+1	1	full	NULL	1	NULL
+2	1	differential	2	1	NULL
+3	1	log	2	1	[3]
+4	1	full	NULL	1	NULL
+5	1	differential	2	1	NULL
+6	1	log	2	1	[3]
+7	1	full	NULL	2	NULL
+8	1	differential	2	2	NULL
+9	1	full	NULL	1	NULL
+10	1	differential	2	1	NULL
+
+# A differential version of the history reads its full and differential from their positions.
+query II
+SELECT count(*), count(*) FILTER (id > 100000) FROM mssql_backup_scan('test/data/backup/sets/*.bak', 'dbo', 'heap', version := 2)
+----
+2300	300
+
+# ATTACH: position and diff_position, as the functions take them.
+statement ok
+ATTACH 'test/data/backup/sets/sets_plain.bak' AS other_set (TYPE mssql_backup, position 4)
+
+query I
+SELECT count(*) FROM other_set.dbo.other
+----
+100
+
+statement ok
+ATTACH 'test/data/backup/sets/sets_comp.bak' AS comp_pair (TYPE mssql_backup, diff 'test/data/backup/sets/sets_comp.bak', diff_position 2)
+
+query II
+SELECT count(*), count(*) FILTER (id > 200000) FROM comp_pair.dbo.heap
+----
+2500	200
+
+statement error
+ATTACH 'test/data/backup/sets/sets_plain.bak' AS bad (TYPE mssql_backup, position 0)
+----
+backup sets are numbered from 1
+
+statement error
+ATTACH 'test/data/backup/sets/*.bak' AS bad (TYPE mssql_backup, history true, position 2)
+----
+position / diff_position do not go beside history
+
+# Where a position would not apply it is refused, not ignored: beside an attached backup's name (its ATTACH says which
+# sets), and diff_position with no differential.
+statement error
+SELECT count(*) FROM mssql_backup_scan('other_set', 'dbo', 'other', position := 2)
+----
+is an attached backup: give position / diff_position to its ATTACH
+
+statement error
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed', diff_position := 2)
+----
+diff_position := names a backup set of the differential's files: it goes with diff :=
+
+# A function with no diff := has no diff_position either.
+statement error
+SELECT * FROM mssql_backup_info('test/data/backup/sets/sets_plain.bak', diff_position := 2)
+----
+Invalid named parameter "diff_position"
+
+statement error
+ATTACH 'test/data/backup/sets/sets_plain.bak' AS bad (TYPE mssql_backup, diff_position 2)
+----
+diff_position names a backup set of the differential's files: it goes with diff
+
+# An attached history: every set of every file a version.
+statement ok
+ATTACH 'test/data/backup/sets/*.bak' AS sets_history (TYPE mssql_backup, history true)
+
+query II
+SELECT count(*), count(*) FILTER (id > 200000) FROM sets_history.dbo.heap AT (VERSION => 5)
+----
+2500	200

@@ -58,10 +58,12 @@ struct TwoStates {
 };
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.
-//! `strict_layout`: the call's strict_layout := (spec 097 D2; -1 not given).
+//! `strict_layout`: the call's strict_layout := (spec 097 D2; -1 not given). `position` / `diff_position`: the call's
+//! (spec 101 D1 / D3), the backup sets of `paths` and `diff_paths`; a history's versions carry their own.
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
-						const char *function, bool open_same, int8_t strict_layout = -1);
+						const char *function, bool open_same, int8_t strict_layout = -1, uint32_t position = 1,
+						uint32_t diff_position = 1);
 
 }  // namespace backup
 }  // namespace mssql

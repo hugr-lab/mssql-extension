@@ -435,12 +435,16 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 		if (layout.soft_filemark_bytes == 0) {
 			throw FormatError("backup file \"" + file.Name() + "\": a container's data set with no block size");
 		}
-		set.backup_size = msls.offset + layout.soft_filemark_bytes;
+		// Spec 101 (E1): the media's head filemark is the first set's alone -- a later set's BackupSize is its MSLS
+		// offset in its own data set, with no filemark added.
+		set.backup_size = msls.offset + (set.position == 1 ? layout.soft_filemark_bytes : 0);
 	} else {
-		if (msls.offset < layout.soft_filemark_bytes) {
-			throw FormatError("backup file \"" + file.Name() + "\": its MSLS block lies inside the first filemark");
+		// MSLS - SSET, and the media's head filemark for the first set (MSLS - SSET + filemark, SSET at two
+		// filemarks: MSLS less the head's). Spec 101 (E1): a later set's from its own SSET, equal to HEADERONLY's.
+		if (msls.offset < sset.offset) {
+			throw FormatError("backup file \"" + file.Name() + "\": its MSLS block lies before its SSET");
 		}
-		set.backup_size = msls.offset - layout.soft_filemark_bytes;
+		set.backup_size = msls.offset - sset.offset + (set.position == 1 ? layout.soft_filemark_bytes : 0);
 	}
 	ReadTrailer(file, msls, set);
 	// The files as the backup began: what FILELISTONLY lists. Their sizes are the start's; the

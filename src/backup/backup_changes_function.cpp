@@ -80,7 +80,8 @@ struct ChangesBindData : public TableFunctionData {
 	vector<std::string> paths;
 	vector<std::string> diff;
 	Value start, end;
-	int8_t strict_layout = -1;	// spec 097 D2
+	int8_t strict_layout = -1;				   // spec 097 D2
+	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3
 	//! Spec 090 PR 2 (D10, owner 2026-12-03): the states as RESTORE gives them -- one state's copy against its final
 	//! catalog (what the tail's committed DDL changed), two states each recovered. The call's, else an attached name's.
 	bool recovery = false;
@@ -93,6 +94,8 @@ struct ChangesBindData : public TableFunctionData {
 		copy->start = start;
 		copy->end = end;
 		copy->strict_layout = strict_layout;
+		copy->position = position;
+		copy->diff_position = diff_position;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -102,7 +105,8 @@ struct ChangesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
-			   strict_layout == other.strict_layout && recovery == other.recovery;
+			   strict_layout == other.strict_layout && position == other.position &&
+			   diff_position == other.diff_position && recovery == other.recovery;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -122,7 +126,10 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->recovery = RecoveryParameterOf(context, input.named_parameters,
 										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
-	data->strict_layout = BackupAtOf(input.named_parameters, FUNCTION).strict_layout;
+	const auto call = BackupAtOf(input.named_parameters, FUNCTION);
+	data->strict_layout = call.strict_layout;
+	data->position = call.position;
+	data->diff_position = call.diff_position;
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -160,8 +167,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	auto state = make_uniq<ChangesState>();
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
-		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									data.start, data.end, FUNCTION, data.recovery, data.strict_layout);
+		auto states =
+			OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start,
+						  data.end, FUNCTION, data.recovery, data.strict_layout, data.position, data.diff_position);
 		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
 		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 		std::shared_ptr<const CatalogModel> old_model;
@@ -281,15 +289,25 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
-						const char *function, bool open_same, int8_t strict_layout) {
+						const char *function, bool open_same, int8_t strict_layout, uint32_t position,
+						uint32_t diff_position) {
 	TwoStates states;
 	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
 	layout.strict_layout = strict_layout;
 	if (!diff_paths.empty()) {
-		// The full, and the full with the differential.
+		// The full, and the full with the differential (spec 101: the sets the call names).
+		layout.position = position;
 		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout);
+		layout.diff_position = diff_position;
 		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout);
 	} else {
+		if (position != 1 || diff_position != 1) {
+			throw BinderException(
+				"%s: start_version := / end_version := pick versions of the files' history, every "
+				"backup set of every file among them: position := / diff_position := go with "
+				"diff := only",
+				function);
+		}
 		// The history read once: its versions are opened by their files, checked against this read
 		// (review: three reads of every header, which could disagree).
 		uint64_t default_version = 0;
@@ -379,11 +397,15 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			const auto &v = history->versions[number - 1];
 			const auto &full = history->backups[v.full].paths;
 			std::vector<std::string> diff;
+			// Spec 101 D4: the sets of their files the version's backups are.
+			BackupAt sets = layout;
+			sets.position = history->backups[v.full].position;
 			if (v.IsDifferential()) {
 				diff = history->backups[v.diff].paths;
+				sets.diff_position = history->backups[v.diff].position;
 			}
 			std::shared_ptr<OpenedCatalog> catalog(
-				OpenBackupCatalog(context, full, true, CatalogScope(), diff, layout).release());
+				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets).release());
 			CheckVersionFiles(*catalog->opened.backup, *history, v, "the backups \"" + paths.front() + "\"", false);
 			return catalog;
 		};

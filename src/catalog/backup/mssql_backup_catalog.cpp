@@ -789,9 +789,11 @@ struct BackupAttachOptions {
 	mssql::backup::TypeFormOptions form_options;  // spec 093 T8 / T8c: "" = the default
 	bool history_mode = false;
 	mssql::backup::BackupAt default_at;
-	int8_t strict_layout = -1;	// spec 097 D2: -1 = the setting mssql_backup_strict_layout, read at ATTACH
-	bool recovery = false;		// spec 090: its tables read in restore mode
-	int8_t sweep = -1;			// spec 097 task 6: -1 = the setting mssql_backup_sweep, read at ATTACH
+	int8_t strict_layout = -1;	 // spec 097 D2: -1 = the setting mssql_backup_strict_layout, read at ATTACH
+	bool recovery = false;		 // spec 090: its tables read in restore mode
+	int8_t sweep = -1;			 // spec 097 task 6: -1 = the setting mssql_backup_sweep, read at ATTACH
+	uint32_t position = 1;		 // spec 101 D1: which backup set of the files
+	uint32_t diff_position = 1;	 // spec 101 D3: which backup set of the differential's files
 };
 
 typedef std::function<bool(const std::string &)> WantsSchema;
@@ -907,6 +909,19 @@ bool TakeOption(const string &name, const std::string &key, const Value &value, 
 		o.sweep = value.IsNull() ? -1 : (BooleanOption(name, key, value) ? 1 : 0);
 	} else if (key == "diff") {
 		TakeDiff(value, o);
+	} else if (key == "position" || key == "diff_position") {
+		// Spec 101 D1 / D3: RESTORE's FILE = n, from 1; NULL the first.
+		uint32_t n = 1;
+		if (!value.IsNull()) {
+			const int64_t given = value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+			if (given < 1 || given > 65535) {
+				throw InvalidInputException(
+					"ATTACH %s (TYPE mssql_backup): %s %lld: backup sets are numbered from 1 (RESTORE's FILE = n)",
+					name, key, (long long)given);
+			}
+			n = static_cast<uint32_t>(given);
+		}
+		(key == "position" ? o.position : o.diff_position) = n;
 	} else if (IsFilterOption(key)) {
 		TakeFilter(name, key, value, o);
 	} else {
@@ -930,7 +945,8 @@ BackupAttachOptions ReadAttachOptions(const string &name, AttachOptions &options
 		throw InvalidInputException(
 			"ATTACH %s (TYPE mssql_backup): '%s' is not an option of an attached backup "
 			"(schema_filter, table_filter, schema_exclude, table_exclude, diff, history, snapshot_version, "
-			"snapshot_time, fuzzy, recovery, geometry_as, datetime2_7_as, json_as, strict_layout, sweep)",
+			"snapshot_time, fuzzy, recovery, geometry_as, datetime2_7_as, json_as, strict_layout, sweep, position, "
+			"diff_position)",
 			name, option.first);
 	}
 	return o;
@@ -965,6 +981,7 @@ std::shared_ptr<BackupHistory> HistoryOfAttached(const AttachedBackup &attached)
 			const auto &key = headers.files[family->file];
 			mssql::backup::HistoryFamily f;
 			f.path = key.path;
+			f.position = headers.position;
 			f.size = key.size;
 			f.version_tag = key.version;
 			f.set = family->set;
@@ -1004,8 +1021,10 @@ MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const Wants
 			logs.push_back(versions.backups[step].paths);
 		}
 		try {
-			auto opened = mssql::backup::OpenAttachedBackup(c, catalog_name, full, wants_schema, wants_object, over,
-															strict_layout, layout_given, recovery, sweep, logs);
+			auto opened = mssql::backup::OpenAttachedBackup(
+				c, catalog_name, full, wants_schema, wants_object, over, strict_layout, layout_given, recovery, sweep,
+				versions.backups[version.full].position,
+				version.IsDifferential() ? versions.backups[version.diff].position : 1, logs);
 			// The files as the history read them (PR 4b's promise, from the ATTACH or the refresh, not
 			// from the version's open).
 			mssql::backup::CheckVersionFiles(*opened->backup, versions, version, catalog_name, true);
@@ -1057,6 +1076,18 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			"lays each differential among its files over its own full",
 			name);
 	}
+	if (o.diff.empty() && o.diff_position != 1) {
+		throw InvalidInputException(
+			"ATTACH %s (TYPE mssql_backup): diff_position names a backup set of the "
+			"differential's files: it goes with diff",
+			name);
+	}
+	if (o.history_mode && (o.position != 1 || o.diff_position != 1)) {
+		throw InvalidInputException(
+			"ATTACH %s (TYPE mssql_backup): position / diff_position do not go beside history: the history "
+			"takes every backup set of every file as a backup of its own",
+			name);
+	}
 	const std::string catalog_name = name;
 	// Spec 097 D2: the option, else the setting at the ATTACH; every version and refresh of the catalog keeps it.
 	mssql::backup::BackupAt layout;
@@ -1071,7 +1102,8 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			history = ReadAttachHistory(context, name, info.path, o.recovery);
 		} else {
 			attached = mssql::backup::OpenAttachedBackup(context, name, {info.path}, wants_schema, wants_object, o.diff,
-														 strict_layout, o.strict_layout >= 0, o.recovery, sweep);
+														 strict_layout, o.strict_layout >= 0, o.recovery, sweep,
+														 o.position, o.diff_position);
 			history = HistoryOfAttached(*attached);
 		}
 		MSSQLBackupCatalog::Opener opener =

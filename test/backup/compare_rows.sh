@@ -28,9 +28,13 @@ OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over sparse_over clr_type
 # (spec 086 PR 6) on 2025's. Not added to a QUIET='' / OVERLAYS='' (nothing compared).
 QUIET_CS="${QUIET_CS-columnstore_full columnstore_more_full columnstore_rebuild_full}"
 QUIET_GATED="${QUIET_GATED-columnstore_gated_full}"  # 2022 and 2025: the version-gated columnstore cells (task 8)
-QUIET_2025="${QUIET_2025-vector_full json_full}"
+QUIET_2025="${QUIET_2025-vector_full json_full sets_zstd_1}"
 OVERLAYS_CS="${OVERLAYS_CS-columnstore_more_over columnstore_rebuild_over}"
-OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over}"
+OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over sets_zstd_over}"
+# Spec 101 part 1 on every version: files of several backup sets, each set restored WITH FILE = n (positions.txt) --
+# a later full, another database's, and every pair of one file.
+QUIET_SETS="${QUIET_SETS-sets_plain_1 sets_plain_4 sets_comp_1 sets_stripe_1}"
+OVERLAYS_SETS="${OVERLAYS_SETS-sets_plain_over sets_comp_over sets_stripe_over}"
 # Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
 # version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
 # WHOLE_2025 adds 2025's.
@@ -40,8 +44,8 @@ of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
 	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
 }
 QUIET_REQUIRED=""
-[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_CS}"; QUIET_REQUIRED="${QUIET_CS}"; }
-[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS}"
+[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_CS} ${QUIET_SETS}"; QUIET_REQUIRED="${QUIET_CS} ${QUIET_SETS}"; }
+[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS} ${OVERLAYS_SETS}"
 if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
 	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_GATED}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_GATED}"; }
 fi
@@ -98,6 +102,12 @@ docker exec -u 0 "${CONTAINER}" sh -c "if id mssql >/dev/null 2>&1; then chown m
 
 failed=0
 compared=0
+# Spec 101: a set read by its position in files of several (positions.txt, name|n), 1 for any other.
+position_of() {
+	local n=""
+	[ ! -f "${DIR}/positions.txt" ] || n="$(awk -F'|' -v n="$1" '$1 == n { print $2 }' "${DIR}/positions.txt")"
+	echo "${n:-1}"
+}
 while IFS='|' read -r name files; do
 	case " ${QUIET} " in *" ${name} "*) ;; *) continue ;; esac
 	echo ">> ${name}"
@@ -114,7 +124,8 @@ while IFS='|' read -r name files; do
 	# rows after its header and dashes, separated by |.
 	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
 		"${DIR}/${name}.filelistonly.txt")"
-	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}" 2>&1)"; then
+	position="$(position_of "${name}")"
+	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH FILE = ${position}, REPLACE, RECOVERY${moves}" 2>&1)"; then
 		echo "ERROR: RESTORE of ${name} failed:" >&2
 		echo "${restored}" | tail -5 >&2
 		failed=$((failed + 1))
@@ -126,7 +137,8 @@ while IFS='|' read -r name files; do
 		more="$(of_set "${name}" "${WHOLE_2025}")"
 		whole="${whole}${whole:+${more:+,}}${more}"
 	fi
-	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --whole "${whole}" "${local_files}"; then
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --position "${position}" --whole "${whole}" \
+		"${local_files}"; then
 		compared=$((compared + 1))
 	else
 		failed=$((failed + 1))
@@ -208,7 +220,10 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		diff_files="${local_files}"
 		moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
 			"${DIR}/${full}.filelistonly.txt")"
-		if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${diff_from} WITH RECOVERY" 2>&1)"; then
+		full_position="$(position_of "${full}")"
+		diff_position="$(position_of "${diff}")"
+		positions=(--position "${full_position}" --diff-position "${diff_position}")
+		if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH FILE = ${full_position}, REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${diff_from} WITH FILE = ${diff_position}, RECOVERY" 2>&1)"; then
 			echo "ERROR: RESTORE of ${name} failed:" >&2
 			echo "${restored}" | tail -5 >&2
 			failed=$((failed + 1))
@@ -220,7 +235,8 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		# backups: a golden changed alone regenerates nothing.
 		events=()
 		[ ! -f "${HERE}/events/${name}.events" ] || events=(--events "${HERE}/events/${name}.events")
-		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" ${events[@]+"${events[@]}"} --diff "${diff_files}" "${full_files}"; then
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" ${events[@]+"${events[@]}"} "${positions[@]}" \
+			--diff "${diff_files}" "${full_files}"; then
 			compared=$((compared + 1))
 		else
 			failed=$((failed + 1))
@@ -228,8 +244,8 @@ if [ -f "${DIR}/overlays.txt" ]; then
 		case " ${DATETIME2_TIMESTAMP_OVER} " in
 		*" ${name} "*)
 			echo ">> ${name} (datetime2_7_as 'timestamp')"
-			if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --datetime2-7-as timestamp --diff "${diff_files}" \
-				"${full_files}"; then
+			if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --datetime2-7-as timestamp "${positions[@]}" \
+				--diff "${diff_files}" "${full_files}"; then
 				compared=$((compared + 1))
 			else
 				failed=$((failed + 1))
@@ -414,7 +430,7 @@ while IFS='|' read -r name files; do
 	done
 	# No database is restored for it: the session attaches master.
 	if MSSQL_ROWS_DATABASE=master python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --log "${server_files}" \
-		"${local_files}"; then
+		--position "$(position_of "${name}")" "${local_files}"; then
 		compared=$((compared + 1))
 	else
 		echo "ERROR: ${name}: its log differs from fn_dump_dblog's" >&2

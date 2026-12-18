@@ -90,14 +90,14 @@ using SetGuid = std::array<uint8_t, 16>;
 //! and family, read once; the copies named in `history.skipped`. `all` is sorted by family and path.
 static std::vector<HistoryFamily> WithoutCopies(std::vector<HistoryFamily> &all, BackupHistory &history) {
 	std::sort(all.begin(), all.end(), [](const HistoryFamily &a, const HistoryFamily &b) {
-		return std::make_tuple(a.set.family_sequence_number, a.path) <
-			   std::make_tuple(b.set.family_sequence_number, b.path);
+		return std::make_tuple(a.set.family_sequence_number, a.path, a.position) <
+			   std::make_tuple(b.set.family_sequence_number, b.path, b.position);
 	});
 	std::vector<HistoryFamily> group;
 	for (auto &f : all) {
 		if (!group.empty() && group.back().set.family_sequence_number == f.set.family_sequence_number) {
 			history.skipped.push_back(
-				{f.path, "a copy of \"" + group.back().path + "\" (the same backup set and family)"});
+				{f.Name(), "a copy of \"" + group.back().Name() + "\" (the same backup set and family)"});
 			continue;
 		}
 		group.push_back(std::move(f));
@@ -138,12 +138,13 @@ static void AddBackups(std::vector<HistoryFamily> &families, BackupHistory &hist
 		const auto &first = group.front();
 		const std::string why = WhyNoState(group);
 		if (!why.empty()) {
-			history.skipped.push_back({first.path, why});
+			history.skipped.push_back({first.Name(), why});
 			continue;
 		}
 		HistoryBackup backup;
 		for (const auto &f : group) {
 			backup.paths.push_back(f.path);
+			backup.position = f.position;
 			backup.sizes.push_back(f.size);
 			backup.version_tags.push_back(f.version_tag);
 		}
@@ -186,8 +187,8 @@ static void KeepOneDatabase(BackupHistory &history, const BackupHistory *previou
 			kept.push_back(std::move(b));
 			continue;
 		}
-		history.skipped.push_back({b.paths.front(), "a backup of another database (" + b.set.database_name +
-														"): the history is " + history.database_name + "'s"});
+		history.skipped.push_back({b.Name(), "a backup of another database (" + b.set.database_name +
+												 "): the history is " + history.database_name + "'s"});
 	}
 	history.backups = std::move(kept);
 }
@@ -210,9 +211,9 @@ static void AddVersions(BackupHistory &history) {
 		}
 		auto base = fulls.find(set.differential_base_guid.bytes);
 		if (base == fulls.end()) {
-			history.skipped.push_back({history.backups[i].paths.front(),
-									   "a differential whose full backup (backup set " +
-										   set.differential_base_guid.ToString() + ") is not among the files"});
+			history.skipped.push_back({history.backups[i].Name(), "a differential whose full backup (backup set " +
+																	  set.differential_base_guid.ToString() +
+																	  ") is not among the files"});
 			continue;
 		}
 		HistoryVersion v;
@@ -243,7 +244,7 @@ static void AddLogVersions(BackupHistory &history) {
 	const size_t states = history.versions.size();	// the full and differential states
 	for (size_t i = 0; i < history.backups.size(); i++) {
 		const auto &set = history.backups[i].set;
-		const std::string &path = history.backups[i].paths.front();
+		const std::string path = history.backups[i].Name();
 		if (set.kind != BackupKind::Log) {
 			continue;
 		}
@@ -283,7 +284,7 @@ static void AddLogVersions(BackupHistory &history) {
 			if (previous == ending.end()) {
 				history.skipped.push_back(
 					{path, "a log backup past a hole: no log backup among the files ends at LSN " + begins.ToDecimal() +
-							   ", where \"" + history.backups[steps.front()].paths.front() +
+							   ", where \"" + history.backups[steps.front()].Name() +
 							   "\" begins, and no full or differential backup lies between them"});
 				hole = true;
 				break;

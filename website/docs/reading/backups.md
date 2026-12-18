@@ -36,6 +36,9 @@ FROM mssql_backup_info('/backups/sales_full.bak');
   read alike.
 - **Striped backups** (`BACKUP … TO DISK = 'a.bak', DISK = 'b.bak'`): pass every file of the set,
   as a list or a glob, in any order.
+- **Files holding several backup sets** (`BACKUP … WITH NOINIT`, the default for a file that exists, as maintenance
+  plans write them), plain, compressed or striped: each set by its position, RESTORE's `FILE = n`
+  ([below](#files-of-several-backup-sets)).
 - **Encrypted backups** (`BACKUP … WITH ENCRYPTION`, AES 128 / 192 / 256 and `TRIPLE_DES_3KEY`) and
   **backups of a TDE database**, compressed or not, with the certificate's key given as a secret: see
   [Encrypted and TDE backups](#encrypted-and-tde-backups).
@@ -71,8 +74,9 @@ Each of these is refused by name, before any value is returned:
 - **An encrypted or TDE backup whose key no secret holds**, for reading (see
   [Encrypted and TDE backups](#encrypted-and-tde-backups)); `mssql_backup_info` describes it from what it
   says in clear, and a history leaves it out with a WARNING.
-- **A file holding more than one backup set** (appended with `NOINIT`), even with `position = 1`;
-  and any `position` other than `1`.
+- **A `position` past the file's backup sets** (or below 1): the error names how many it holds. A file whose last
+  block lists no filemarks (cut short, or still being written) is read up to its last whole set when it is plain;
+  a compressed one only at position 1.
 - **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
   database): refused naming the container's flag word.
 - **A database file of a type other than data or log** in the file list (FILESTREAM, full-text):
@@ -85,6 +89,39 @@ Each of these is refused by name, before any value is returned:
 - **A file that is not a well-formed backup.** The headers the reader uses are checked (their
   checksums, lengths and offsets), and one that does not fit is an error naming the file, not a
   guess.
+
+## Files of several backup sets
+
+`BACKUP … WITH NOINIT` appends a backup set to a file that exists: a full, its differentials and log backups, even
+another database's, one after another in one file. Each set is read by its position, `RESTORE`'s `FILE = n`:
+`position :=` on every function that takes backup files, and `diff_position :=` for the differential's files beside
+`diff :=` (the same file or others). `ATTACH … (TYPE mssql_backup)` takes `position` and `diff_position` as options.
+The sets are found from the filemark list in the file's last block, so a set deep in a large file is reached with
+no walk through the ones before it; a file of hundreds of sets (a log backup appended every few minutes) reads one
+more block per 250 sets. `position :=` does not go beside an attached backup's name: its ATTACH says which sets.
+
+```sql
+-- What the file holds: RESTORE HEADERONLY lists the sets; here, one at a time
+SELECT position, backup_type, backup_name, last_lsn
+FROM mssql_backup_info('/backups/sales.bak', position := 2);
+
+-- The full at position 1 with the differential at position 2 of the same file
+SELECT count(*)
+FROM mssql_backup_scan('/backups/sales.bak', 'dbo', 'orders',
+                       diff := '/backups/sales.bak', diff_position := 2);
+
+ATTACH '/backups/sales.bak' AS sales_pair
+  (TYPE mssql_backup, diff '/backups/sales.bak', diff_position 2);
+```
+
+A history (`mssql_backup_snapshots`, `ATTACH … (history true)`, `version :=`) takes every set of every file as a
+backup of its own and pairs fulls, differentials and log backups itself; `mssql_backup_snapshots` lists each
+version's positions beside its files (`full_position`, `diff_position`, `log_positions`). A set of another database
+in the same file is left out of the history with a WARNING that names it by its path and position.
+`position :=` does not go beside `version :=`: a history picks the sets.
+
+SQL Server keeps a file's sets alike: it refuses to append a compressed set to uncompressed media or the reverse,
+and any set to an encrypted media set.
 
 ## Columns
 
@@ -838,7 +875,9 @@ LSNs `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` and `diffe
 backup: a differential's own, a log version's log backup), the backup set GUIDs, `recovery_fork_id`, `family_guid`,
 `history_break` (another lineage than the version before -- another
 recovery fork or another family GUID: the database restored or recreated between them), `is_default`, `database_name` and the files (`full_files`,
-`diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it). It takes
+`diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it), and each one's backup
+set in its files (`full_position`, `diff_position`, `log_positions`: see
+[Files of several backup sets](#files-of-several-backup-sets)). It takes
 files too, with no `ATTACH`, reading each one's header only.
 
 The `ATTACH` reads every file's header, one after another, and the default version's pages; nothing

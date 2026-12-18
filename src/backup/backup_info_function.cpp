@@ -410,17 +410,6 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		if (kv.first == "reread") {
 			data->reread = !kv.second.IsNull() && kv.second.GetValue<bool>();
 		}
-		if (kv.first == "position") {
-			if (kv.second.IsNull()) {
-				throw InvalidInputException("mssql_backup_info: position is NULL (the first backup set is 1)");
-			}
-			if (kv.second.GetValue<int32_t>() != 1) {
-				throw InvalidInputException(
-					"mssql_backup_info: position %s: reading a backup set other than the first (an appended set) is "
-					"not supported yet",
-					kv.second.ToString());
-			}
-		}
 	}
 	for (const auto &column : Columns()) {
 		names.emplace_back(column.name);
@@ -530,7 +519,6 @@ void RegisterBackupInfoFunction(ExtensionLoader &loader) {
 	for (const auto &argument : arguments) {
 		TableFunction f("mssql_backup_info", {argument}, Execute, Bind, Init);
 		f.projection_pushdown = true;  // D11's columns cost the log tail's read (Init)
-		f.GetSignature().AddKeywordOnly("position", LogicalType::INTEGER, Value::INTEGER(1));
 		f.GetSignature().AddKeywordOnly("reread", LogicalType::BOOLEAN, Value::BOOLEAN(false));
 		AddVersionParameters(f);
 		set.AddFunction(f);

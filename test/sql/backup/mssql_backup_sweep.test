@@ -104,4 +104,4 @@ maybe
 statement error
 ATTACH 'test/data/backup/full_xpress.bak' AS sw (TYPE mssql_backup, sweeep true);
 ----
-strict_layout, sweep)
+strict_layout, sweep, position, diff_position)

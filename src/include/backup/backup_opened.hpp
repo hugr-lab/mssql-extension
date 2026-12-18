@@ -74,8 +74,14 @@ struct OpenedFamily {
 	//! cache's entry), D4 selecting again before a cached entry is used.
 	ContainerKeys keys;
 	std::unique_ptr<ContainerStream> data_set;
+	//! The blocks of its backup set alone (spec 101 D2: WalkMtfSet, a container's set by LocateFilemarks).
 	MtfLayout layout;
 	BackupSetHeader set;
+	//! Spec 101: how many backup sets the file holds (NOINIT appends them); 1 when its last block lists none.
+	uint32_t sets = 1;
+	//! Whether `sets` is known: false for a container whose last block lists no filemarks (cut short, or a set still
+	//! being appended), whose first set alone is read. A plain file with no list is walked whole, its count exact.
+	bool sets_known = true;
 	//! Any data or log stream carries media-format attribute 0x100 (BACKUP … WITH CHECKSUM, E2§7).
 	bool checksums = false;
 
@@ -94,6 +100,8 @@ struct BackupFileKey {
 struct OpenedHeaders {
 	//! This backup among every one opened: what its files' bindings name (FileBinding::backup).
 	uint64_t id = 0;
+	//! Spec 101 D1: which backup set of its files it is (RESTORE's FILE = n, from 1): the same in every family.
+	uint32_t position = 1;
 	//! Its files by number, in the order they were opened.
 	std::vector<BackupFileKey> files;
 	//! A backup opened for one call keeps its statement's files, and reads through them on any thread
@@ -622,6 +630,10 @@ struct BackupAt {
 	//! Spec 090 C2a: the call's recovery (its recovery := or its ATTACH's): -1 none said, else 0 / 1. A log version is
 	//! read under recovery only (BackupHistory::logs_readable).
 	int8_t recovery = -1;
+	//! Spec 101 D1 / D3: the call's `position :=` and `diff_position :=`, which backup set of its files and of its
+	//! differential's (RESTORE's FILE = n, from 1). A history's version carries its backups' own.
+	uint32_t position = 1;
+	uint32_t diff_position = 1;
 	bool IsSet() const {
 		return !unit.empty();
 	}
@@ -629,7 +641,8 @@ struct BackupAt {
 	//! DuckDB's plan dedup sees).
 	bool Same(const BackupAt &other) const {
 		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key &&
-			   strict_layout == other.strict_layout && recovery == other.recovery;
+			   strict_layout == other.strict_layout && recovery == other.recovery && position == other.position &&
+			   diff_position == other.diff_position;
 	}
 };
 
@@ -694,7 +707,8 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
 	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
-	bool layout_given = false, bool recovery = false, bool sweep = false, const LogSteps &logs = LogSteps());
+	bool layout_given = false, bool recovery = false, bool sweep = false, uint32_t position = 1,
+	uint32_t diff_position = 1, const LogSteps &logs = LogSteps());
 //! Spec 097 task 6: the setting mssql_backup_sweep.
 bool SweepSetting(ClientContext &context);
 
@@ -776,12 +790,12 @@ void FilterModel(CatalogModel &model,
 //! what a rowset's owner is found in (review of #580). `what` names the backup in a FormatError.
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what);
 
-//! The headers of the backup whose files `files` opened, read through them: one backup set per file
-//! (an appended set is refused), the same backup set GUID in every family, and for plain families
+//! The headers of the backup whose files `files` opened, read through them: backup set `position` of each file
+//! (spec 101: NOINIT appends sets), the same backup set GUID in every family, and for plain families
 //! every FamilySequenceNumber of the media set's FamilyCount present once (E2 R9: a missing one is
 //! named); a compressed family's media fields come from its container's header (ReadContainerTape).
 //! An encrypted backup is refused (spec 087). Keeps no reference to `files`.
-std::unique_ptr<OpenedHeaders> ReadBackupHeaders(const StatementFiles &files);
+std::unique_ptr<OpenedHeaders> ReadBackupHeaders(const StatementFiles &files, uint32_t position = 1);
 //! `files`' binding to `headers` (each of the backup's files to the statement file of its path).
 FileBinding BindingFor(const OpenedHeaders &headers, const StatementFiles &files);
 
@@ -803,7 +817,8 @@ void LogHistorySkipped(ClientContext &context, const std::string &reader, const 
 
 //! A backup opened for one call (the tests, and nothing cached): ReadBackupHeaders over files opened
 //! from `paths`, which the headers keep (own_files) and read through on any thread.
-std::unique_ptr<OpenedHeaders> OpenBackupHeaders(ClientContext &context, const std::vector<std::string> &paths);
+std::unique_ptr<OpenedHeaders> OpenBackupHeaders(ClientContext &context, const std::vector<std::string> &paths,
+												 uint32_t position = 1);
 
 }  // namespace backup
 }  // namespace mssql

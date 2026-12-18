@@ -42,9 +42,8 @@ static constexpr uint32_t SEEK_RECORD_KIND = 0x00010001;  // u32 @24 (constant)
 static constexpr uint64_t TAIL_RECORD_BYTES = 16;
 // An SFMB (MTF's soft filemark, a DBLK with the common header's checksum): u32 the entries it has room for at +52,
 // u32 those used at +56, u32 where they start at +60 (72), then u64 entries, the byte offsets of the filemarks
-// before it, the latest first (measured on 133 containers of every kind, at 4 to 64 KB, 2022 / 2025, 2026-11-29).
-static constexpr size_t SFMB_USED_AT = 56;
-static constexpr size_t SFMB_ENTRIES_AT = 60;
+// before it, the latest first (measured on 133 containers of every kind, at 4 to 64 KB, 2022 / 2025, 2026-11-29); read
+// by LocateMtfSets.
 static constexpr size_t MTF_HEADER_CHECKSUM_AT = 50;
 // The blocks after the last seek entry (the trailer) that OpenChainFromTail walks to the chain's
 // end: the trailer is a few blocks (2 to 6 seen); a crafted tail must not make it a full walk.
@@ -269,42 +268,39 @@ static bool IsSfmb(const RandomAccess &file, uint64_t at) {
 	return IsSfmbHeader(h);
 }
 
-ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size) {
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position) {
 	ContainerFilemarks marks;
 	marks.block_size = block_size;
-	const uint64_t size = file.Size();
-	// The last block is the last SFMB, whose entries are the tail's SFMB and the head's (the latest first): its header,
-	// counts and entries (at +72, as seen) in one read.
-	static constexpr size_t LAST_SFMB_READ = 88;
-	if (size % block_size == 0 && size >= 4 * static_cast<uint64_t>(block_size)) {
-		const uint64_t last = size - block_size;
-		uint8_t h[LAST_SFMB_READ];
-		file.ReadAt(last, h, sizeof(h));
-		ByteReader c(h, sizeof(h), "the last SFMB", last);
-		const uint64_t used = c.U32(SFMB_USED_AT);
-		const uint64_t entries_at = c.U32(SFMB_ENTRIES_AT);
-		if (IsSfmbHeader(h) && used == 2 && entries_at >= SFMB_ENTRIES_AT + 4 && entries_at + 16 <= block_size) {
-			uint8_t far[16];
-			// The entries from the read when it holds them, else read: a pointer past `h` is not formed (UBSan, the
-			// container's fuzz harness: `h + entries_at` past the array is undefined, though it was never read).
-			const uint8_t *e = far;
-			if (entries_at + 16 > sizeof(h)) {
-				file.ReadAt(last + entries_at, far, sizeof(far));
-			} else {
-				e = h + entries_at;
-			}
-			ByteReader r(e, 16, "the last SFMB's entries", last + entries_at);
-			const uint64_t tail = r.U64(0);
-			const uint64_t head = r.U64(8);
-			// The head one block in, or two (an encrypted, stored container's media label is a block long), as
-			// measured; the tail a block boundary between it and the last.
-			if ((head == block_size || head == 2 * static_cast<uint64_t>(block_size)) && tail % block_size == 0 &&
-				head < tail && tail < last && IsSfmb(file, head) && IsSfmb(file, tail)) {
-				marks.head = head;
-				marks.tail = tail;
-				return marks;
-			}
+	if (position == 0) {
+		throw FormatError("backup file \"" + file.Name() + "\": position 0: backup sets are numbered from 1");
+	}
+	// The last block is the last SFMB, whose entries are every filemark before it: the head's, then two a set (spec
+	// 101 D2) -- the head one block in, or two (an encrypted, stored container's media label is a block long).
+	const auto sets = LocateMtfSets(file, block_size, {block_size, 2 * static_cast<uint64_t>(block_size)});
+	if (!sets.empty()) {
+		marks.sets = static_cast<uint32_t>(sets.size());
+		if (position > sets.size()) {
+			throw FormatError("backup file \"" + file.Name() + "\" holds " + std::to_string(sets.size()) +
+							  " backup set" + (sets.size() == 1 ? "" : "s") + ": position " + std::to_string(position) +
+							  " is not one of them");
 		}
+		const auto &set = sets[position - 1];
+		if (IsSfmb(file, set.before) && IsSfmb(file, set.tail)) {
+			marks.head = set.before;
+			marks.tail = set.tail;
+			marks.listed = true;
+			return marks;
+		}
+		if (position > 1) {
+			throw FormatError(Where(file, set.before) + ": backup set " + std::to_string(position) +
+							  "'s filemarks are not SFMBs where the file's last SFMB lists them");
+		}
+		marks.sets = 1;
+	} else if (position > 1) {
+		throw FormatError("backup file \"" + file.Name() +
+						  "\": no filemark list in its last block (cut short, or still being written): only its first "
+						  "backup set is read, not position " +
+						  std::to_string(position));
 	}
 	// No last SFMB naming them (a file cut short): the head's SFMB is the first SFMB at a block boundary after the
 	// header -- one block in for a compressed container, two for an encrypted, stored one.

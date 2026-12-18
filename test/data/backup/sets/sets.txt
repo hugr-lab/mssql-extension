@@ -1,0 +1,11 @@
+sets_plain_1|sets_plain.bak
+sets_plain_2|sets_plain.bak
+sets_plain_3|sets_plain.bak
+sets_plain_4|sets_plain.bak
+sets_comp_1|sets_comp.bak
+sets_comp_2|sets_comp.bak
+sets_comp_3|sets_comp.bak
+sets_stripe_1|sets_stripe_1.bak,sets_stripe_2.bak
+sets_stripe_2|sets_stripe_1.bak,sets_stripe_2.bak
+sets_zstd_1|sets_zstd.bak
+sets_zstd_2|sets_zstd.bak

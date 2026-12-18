@@ -411,6 +411,8 @@ def main():
     if "sets.txt" not in texts:
         sys.exit(f"compare_catalog: no sets.txt in {base}")
     sets = [line.split("|") for line in texts["sets.txt"].splitlines() if line.strip()]
+    # Spec 101: a set by its position in files of several (positions.txt, name|n); every other set is the first.
+    positions = dict(line.split("|") for line in texts.get("positions.txt", "").splitlines() if line.strip())
 
     c = Comparison()
     compared = 0
@@ -421,6 +423,8 @@ def main():
             # the backup ran named on the objects that need it), or is refused by name for such a page
             # of a base table the model is built from --, never a crash or an unnamed error.
             arg = "[" + ", ".join(sql_string(f"{base}/{f}") for f in file_list.split(",")) + "]"
+            if positions.get(name, "1") != "1":
+                arg += f", position := {int(positions[name])}"
             kind = db.query(f"SELECT backup_type FROM mssql_backup_info({arg})")[0]["backup_type"]
             if kind == "full":
                 for function in ("mssql_backup_tables", "mssql_backup_views"):

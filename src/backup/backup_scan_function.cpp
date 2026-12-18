@@ -399,6 +399,8 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	serializer.WritePropertyWithDefault<int8_t>(117, "strict_layout", data.at.strict_layout, int8_t(-1));
 	serializer.WritePropertyWithDefault<bool>(118, "recovery", data.recovery, false);
 	serializer.WritePropertyWithDefault<int8_t>(119, "at_recovery", data.at.recovery, int8_t(-1));
+	serializer.WritePropertyWithDefault<uint32_t>(120, "position", data.at.position, 1);
+	serializer.WritePropertyWithDefault<uint32_t>(121, "diff_position", data.at.diff_position, 1);
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -423,6 +425,8 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->at.strict_layout = deserializer.ReadPropertyWithExplicitDefault<int8_t>(117, "strict_layout", int8_t(-1));
 	data->recovery = deserializer.ReadPropertyWithExplicitDefault<bool>(118, "recovery", false);
 	data->at.recovery = deserializer.ReadPropertyWithExplicitDefault<int8_t>(119, "at_recovery", int8_t(-1));
+	data->at.position = deserializer.ReadPropertyWithExplicitDefault<uint32_t>(120, "position", 1);
+	data->at.diff_position = deserializer.ReadPropertyWithExplicitDefault<uint32_t>(121, "diff_position", 1);
 	{
 		SerialSideBySide serial(data->max_threads == 1);  // as BindScan opens it (the review of #725)
 		BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);

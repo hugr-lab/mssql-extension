@@ -120,7 +120,10 @@ void ReadChangesArguments(ClientContext &context, TableChangesBindData &data, Ta
 	data.recovery = RecoveryParameterOf(context, input.named_parameters,
 										std::vector<std::string>(data.paths.begin(), data.paths.end()));
 	data.diff = DiffPathsOf(input.named_parameters, data.function);
-	data.strict_layout = BackupAtOf(input.named_parameters, data.function).strict_layout;
+	const auto call = BackupAtOf(input.named_parameters, data.function);
+	data.strict_layout = call.strict_layout;
+	data.position = call.position;
+	data.diff_position = call.diff_position;
 	if (input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
 		throw InvalidInputException("%s: the schema and the table must not be NULL", data.function);
 	}
@@ -235,7 +238,7 @@ void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 	try {
 		data.states = OpenTwoStates(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
 									std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start, data.end,
-									data.function, true, data.strict_layout);
+									data.function, true, data.strict_layout, data.position, data.diff_position);
 		if (data.recovery) {
 			RecoverStates(context, data);
 		}
