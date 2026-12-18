@@ -806,10 +806,11 @@ log backups run without a gap (each begins where the one before ends) up to it. 
 already and not yet read: reading the state at a log backup's end -- the log recovered over its base --
 is the next step, and until then `AT (VERSION => n)` of one is refused by name, while the default
 version and `AT (TIMESTAMP => t)` keep to the full and differential versions. `AT (VERSION => n)` reads
-the n-th; `AT (TIMESTAMP => t)` the last one finished at or before `t`, in whole seconds, compared with
-the backups' times as `RESTORE HEADERONLY` gives them: the server's local time, so a `TIMESTAMPTZ` is
-taken in the session's time zone, and the hour a clock is set back in is ambiguous. Two versions can be
-read in one query. A version this catalog does not have is an error, also when the catalog is only on
+the n-th -- a place among the versions of the files listed now, not a name to keep (to name a state
+later keep its backups, as `snapshot_version` does: below); `AT (TIMESTAMP => t)` the last one finished
+at or before `t`, in whole seconds, compared with the backups' times as `RESTORE HEADERONLY` gives them:
+the server's local time, so a `TIMESTAMPTZ` is taken in the session's time zone, and the hour a clock is
+set back in is ambiguous. Two versions can be read in one query. A version this catalog does not have is an error, also when the catalog is only on
 the `search_path`. A version's catalog is built at its first read and kept while the history has the
 version (a refresh that no longer finds its files lets it go, once no transaction reading it is open);
 while the opened-file cache keeps it, the full a day's differentials lie over is indexed once for all of
