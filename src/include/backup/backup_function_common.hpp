@@ -56,6 +56,19 @@ bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &nam
 //! put in place of the copies' -- and the state returned. A FormatError names why it could not be read.
 std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
 													  const std::string &what);
+//! Spec 090's rule for a table `t` of the final catalog `stage` holds, with its own recovery `own` (RecoveredTableOf;
+//! null when recovery plans none of its units): it is recovered when every base unit is (D7: one recovery could not
+//! make exact makes it unrecoverable) or is guarded with no record in the tail (KeepsFromRecovery: exact as copied,
+//! spec 090 PR 4); a unit recovery does not cover -- a guarded unit the tail changed, an internal table's -- leaves
+//! it read as copied, D11's status deciding. The scan's BindCoverage and the change listing's (spec 089 D2) rule.
+struct RecoveryCoverage {
+	std::string unrecoverable;	// why a base unit is not exact (D7): the first one's
+	std::string not_recovered;	// why recovery does not cover it: a guarded unit's, or an internal table
+	bool Covered() const {
+		return unrecoverable.empty() && not_recovered.empty();
+	}
+};
+RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t);
 //! Restore mode's word for a table of the final catalog `t` in `stage`: "recovered" when every base unit is,
 //! "unrecoverable" when one is not exact (D7), "" when recovery does not cover it (a guarded or an uncovered table:
 //! its D11 status says).

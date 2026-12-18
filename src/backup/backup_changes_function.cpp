@@ -373,11 +373,12 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		states.old_catalog = open(start);
 		states.new_catalog = open(end);
 	}
-	// What the older state holds as of: its last backup's checkpoint (a page written since is past it);
-	// and whether the newer state is a differential over the older state's own full.
+	// What the older state holds as of, its copies read as they are (spec 089 D2): the start of its last backup's tail
+	// -- a page written since is not below it; and whether the newer state is a differential over the older state's own
+	// full.
 	const auto &old_backup = *states.old_catalog->opened.backup;
 	const auto &new_backup = *states.new_catalog->opened.backup;
-	states.old_checkpoint = old_backup.Headers().Set().checkpoint_lsn;
+	states.old_watermark = old_backup.Headers().Set().TailStart();
 	const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
 	states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==
 												old_full.Headers().Set().backup_set_guid.bytes;

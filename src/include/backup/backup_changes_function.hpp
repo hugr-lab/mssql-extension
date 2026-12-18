@@ -30,8 +30,12 @@ struct TwoStates {
 	Value start = Value(LogicalType::BIGINT), end = Value(LogicalType::BIGINT);	 // NULL for diff :=
 	bool same = false;															 // one state: no change
 	bool history_break = false;	 // the database restored or recreated between them
-	Lsn old_checkpoint;			 // the older state's last backup's checkpoint
-	bool same_full = false;		 // the newer state a differential over the older state's full
+	//! Spec 089 D2: what the older state holds as of -- a page of the newer state whose LSN lies below this holds what
+	//! the older state does. The copies as read: the start of the older state's last backup's tail
+	//! (BackupSetHeader::TailStart). Under recovery the caller puts in its recovered version's W
+	//! (RecoveredBackup::watermark).
+	Lsn old_watermark;
+	bool same_full = false;	 // the newer state a differential over the older state's full
 	//! Every object's models where an ATTACH's filters narrow the states' (OpenBackupCatalog gives the
 	//! attached backup's own): what a rowset's owner is found in, so a switch in from a table the filters
 	//! leave out is still a reload. None without filters.

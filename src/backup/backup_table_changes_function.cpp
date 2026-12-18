@@ -116,6 +116,9 @@ struct TableChangesLocal : public LocalTableFunctionState {
 //! The call's arguments: the files, the table, the two versions.
 void ReadChangesArguments(ClientContext &context, TableChangesBindData &data, TableFunctionBindInput &input) {
 	data.paths = PathsOf(input.inputs[0], data.function);
+	// Spec 089 D2: the call's recovery :=, else an attached name's ATTACH option.
+	data.recovery = RecoveryParameterOf(context, input.named_parameters,
+										std::vector<std::string>(data.paths.begin(), data.paths.end()));
 	data.diff = DiffPathsOf(input.named_parameters, data.function);
 	data.strict_layout = BackupAtOf(input.named_parameters, data.function).strict_layout;
 	if (input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
@@ -210,12 +213,32 @@ void FindOldTable(TableChangesBindData &data) {
 	}
 }
 
+//! Spec 089 D2: both states as RESTORE ... WITH RECOVERY leaves them -- each one's catalog stage read (once per
+//! opened backup: OpenedBackup::Recovered), its final catalog put in place of the copy's, so the table and its columns
+//! are found as they are at LastLSN -- and the older one's W, past which a page is compared. A rowset's owner is
+//! found in the final catalogs whole (a switch in from a table an ATTACH's filters leave out), as schema_changes finds
+//! it. The tables' own recovery is the init's (RecoverSide).
+void RecoverStates(ClientContext &context, TableChangesBindData &data) {
+	TwoStates &states = data.states;
+	data.new_stage = RecoverCatalog(context, *states.new_catalog, data.function);
+	if (states.same) {
+		return;
+	}
+	states.new_whole = data.new_stage->model;
+	data.old_stage = RecoverCatalog(context, *states.old_catalog, data.function);
+	states.old_whole = data.old_stage->model;
+	states.old_watermark = data.old_stage->watermark;
+}
+
 //! The two states opened, and the table found in each.
 void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 	try {
 		data.states = OpenTwoStates(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
 									std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start, data.end,
 									data.function, true, data.strict_layout);
+		if (data.recovery) {
+			RecoverStates(context, data);
+		}
 		FindNewTable(data);
 		if (!data.states.same) {
 			FindOldTable(data);
@@ -230,8 +253,8 @@ void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 //! checks the one it reads -- a WARNING each under 'warn', refused by name under 'error'. One state: nothing
 //! is read, nothing checked. At init, as the scan's: a DESCRIBE reads no tail (review of #591).
 void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data) {
-	if (data.states.same) {
-		return;
+	if (data.states.same || data.recovery) {
+		return;	 // under recovery both states are what RESTORE gives, or the call is refused (RecoverSide)
 	}
 	std::string fuzzy = data.fuzzy;
 	if (fuzzy.empty() && data.paths.size() == 1) {
@@ -255,17 +278,24 @@ void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data)
 //! deleted -- so it is refused whatever fuzzy := says, and said so. A zero copy (2017) is told from a
 //! misplaced one by the tail of the state that holds it: the state whose page store met the page (both
 //! states have the same page numbers; review of #607), named in the message.
-[[noreturn]] void ThrowChangesError(ClientContext &context, const TableChangesBindData &data, const FormatError &e) {
+//! `global`, when given: the call's sides, whose stores are a recovered state's under recovery (spec 089 D2).
+[[noreturn]] void ThrowChangesError(ClientContext &context, const TableChangesBindData &data, const FormatError &e,
+									const TableChangesState *global = nullptr) {
 	std::string what = e.what();
 	const auto *pending_page = dynamic_cast<const PendingPageError *>(&e);
 	const auto *zero = dynamic_cast<const ZeroCopyError *>(&e);
 	const PageStore *store = pending_page ? pending_page->store : zero ? zero->store : nullptr;
+	// Whether `store` is a state's: its copies', or its side's (a recovered table's store).
+	auto holds = [store](const std::shared_ptr<OpenedCatalog> &catalog, const std::unique_ptr<ChangeSide> *side) {
+		return store && ((catalog && catalog->pages->store.get() == store) ||
+						 (side && *side && &(*side)->data.Store() == store));
+	};
 	const OpenedCatalog *state = nullptr;
 	const char *which = "";
-	if (store && data.states.new_catalog && data.states.new_catalog->pages->store.get() == store) {
+	if (holds(data.states.new_catalog, global ? &global->new_side : nullptr)) {
 		state = data.states.new_catalog.get();
 		which = " (the newer state)";
-	} else if (store && data.states.old_catalog && data.states.old_catalog->pages->store.get() == store) {
+	} else if (holds(data.states.old_catalog, global ? &global->old_side : nullptr)) {
 		state = data.states.old_catalog.get();
 		which = " (the older state)";
 	}
@@ -295,6 +325,27 @@ void CheckChangesFuzzy(ClientContext &context, const TableChangesBindData &data)
 			data.function, data.schema, data.table, which, what);
 	}
 	throw InvalidInputException("%s: %s%s", data.function, what, which);
+}
+
+//! Spec 089 D2: under recovery, `t` (the table in `stage`'s final catalog) recovered alone in one state -- as the scan
+//! binds one (StatementRecoveredTable: its pages held by the call's state while it runs, and found by any other
+//! statement that holds them meanwhile) -- and refused by name when recovery does not cover it there (CoverageOf: a
+//! unit not exact, D7; a guarded unit the tail changed; an internal table): under recovery := true only recovered
+//! states are compared. Through the statement's files, bound to the thread by the caller.
+std::shared_ptr<const RecoveredTable> RecoverSide(ClientContext &context, const TableChangesBindData &data,
+												  const OpenedCatalog &catalog,
+												  const std::shared_ptr<const RecoveredBackup> &stage,
+												  const CatalogTable &t, const char *which) {
+	auto own = StatementRecoveredTable(context, catalog.opened, stage, t);
+	const RecoveryCoverage coverage = CoverageOf(*stage, own.get(), t);
+	if (!coverage.Covered()) {
+		throw InvalidInputException(
+			"%s: %s.%s is %s in the %s state: %s. Under recovery := true only recovered states are compared "
+			"(recovery := false compares the copies as they are)",
+			data.function, t.schema_name, t.name, coverage.unrecoverable.empty() ? "not recovered" : "unrecoverable",
+			which, coverage.unrecoverable.empty() ? coverage.not_recovered : coverage.unrecoverable);
+	}
+	return own;
 }
 
 //! The newer state's columns the older state's table reads too: staged from it, cast to the newer's types.
@@ -356,16 +407,27 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 	try {
 		BindFiles bound_new(data.states.new_catalog->Binding());
 		BindFiles bound_old(data.states.old_catalog->Binding());
-		state->new_side = make_uniq<ChangeSide>(MakeSide(data.states.new_catalog, *data.new_table));
-		if (data.old_table && !data.all_inserts) {
-			state->old_side = make_uniq<ChangeSide>(MakeSide(data.states.old_catalog, *data.old_table));
+		const bool old_read = data.old_table && !data.all_inserts;
+		std::shared_ptr<const RecoveredTable> new_own, old_own;
+		if (data.recovery) {
+			new_own = RecoverSide(context, data, *data.states.new_catalog, data.new_stage, *data.new_table, "newer");
+			if (old_read) {
+				old_own =
+					RecoverSide(context, data, *data.states.old_catalog, data.old_stage, *data.old_table, "older");
+			}
+		}
+		state->new_side =
+			make_uniq<ChangeSide>(MakeSide(data.states.new_catalog, *data.new_table, data.new_stage, new_own));
+		if (old_read) {
+			state->old_side =
+				make_uniq<ChangeSide>(MakeSide(data.states.old_catalog, *data.old_table, data.old_stage, old_own));
 		}
 		state->memory = make_uniq<CollectMemory>(BufferManager::GetBufferManager(context), data.function);
 		const bool sha256 = StringUtil::CIEquals(MSSQLSettingString(context, "mssql_backup_change_hash"), "sha256");
 		state->collector =
 			make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), *state->memory, sha256);
 	} catch (FormatError &e) {
-		ThrowChangesError(context, data, e);
+		ThrowChangesError(context, data, e, state.get());
 	}
 	auto &buffers = BufferManager::GetBufferManager(context);
 	// DuckDB's `threads`, but no more tasks than a quarter of the operator budget (memory_limit, or
@@ -500,8 +562,8 @@ unique_ptr<LocalTableFunctionState> TableChangesInitLocal(ExecutionContext &exec
 		return std::move(local);
 	}
 	ClientContext *context = &execution.client;
-	auto fetch_for = [context](const OpenedCatalog &catalog) {
-		const PageStore *store = catalog.pages->store.get();
+	auto fetch_for = [context](const ChangeSide &side) {
+		const PageStore *store = &side.data.Store();  // a recovered state's under recovery (spec 089 D2)
 		auto fetched = std::make_shared<uint32_t>(0);
 		return LobPageFetch([store, context, fetched](const PagePointer &at, Page &out) {
 			if ((++*fetched & 255) == 0 && context->IsInterrupted()) {
@@ -514,11 +576,11 @@ unique_ptr<LocalTableFunctionState> TableChangesInitLocal(ExecutionContext &exec
 	local->task = global.collector->NewTask();
 	local->new_stager = make_uniq<RecordStager>(*data.new_table, data.columns.column_ids, data.forms);
 	local->new_stager->LimitBytes(global.chunk_allowance[0], global.virtual_row);
-	local->new_fetch = fetch_for(*data.states.new_catalog);
+	local->new_fetch = fetch_for(*global.new_side);
 	if (data.old_table && !data.all_inserts) {
 		local->old_stager = make_uniq<RecordStager>(*data.old_table, data.old_staged, data.forms);
 		local->old_stager->LimitBytes(global.chunk_allowance[1], global.virtual_row);
-		local->old_fetch = fetch_for(*data.states.old_catalog);
+		local->old_fetch = fetch_for(*global.old_side);
 		local->old_values.Initialize(Allocator::DefaultAllocator(), local->old_stager->Types());
 	}
 	return std::move(local);
@@ -533,7 +595,7 @@ struct ChangeRowReader {
 		: side(side),
 		  cursor(cursor),
 		  layout(layout),
-		  store(*side.data.catalog->pages->store),
+		  store(side.data.Store()),
 		  name(side.data.schema + "." + side.data.table),
 		  needed(std::move(needed_p)) {}
 
@@ -781,7 +843,7 @@ void TableChangesExecute(ClientContext &context, TableFunctionInput &input, Data
 		}
 		StageChanges(context, data, global, local, output);
 	} catch (FormatError &e) {
-		ThrowChangesError(context, data, e);
+		ThrowChangesError(context, data, e, &global);
 	} catch (ReservationInterrupted &) {
 		throw InterruptException();
 	} catch (ReservationRefused &e) {
@@ -810,6 +872,7 @@ TableFunction MakeTableChangesFunction(const char *name, const LogicalType &path
 	AddDiffParameter(f);
 	AddLayoutParameter(f);
 	AddFuzzyParameter(f);
+	AddRecoveryParameter(f);  // spec 089 D2
 	// Spec 093 T8 / T8c: as mssql_backup_scan's.
 	f.GetSignature().AddKeywordOnly("geometry_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	f.GetSignature().AddKeywordOnly("datetime2_7_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
@@ -834,7 +897,10 @@ void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<L
 		 "versions (a differential's own pages when it lies over the older state's full), and the older state's "
 		 "pages the table no longer has; rows paired by _mssql_rid and compared as stored; when LOB pages changed, "
 		 "every row's value tree is walked too. A created or reloaded table: its rows inserted. The states as "
-		 "mssql_backup_schema_changes takes them."},
+		 "mssql_backup_schema_changes takes them. Under recovery := true (else an attached backup's ATTACH option) "
+		 "both states as RESTORE ... WITH RECOVERY leaves them, the pages written past the older one's watermark "
+		 "compared (the lower of its LastLSN and its oldest open transaction's BEGIN); a table recovery does not cover "
+		 "in a state it is read in is refused by name."},
 		{"mssql_backup_table_insertions", TableInsertionsBind,
 		 "The rows an importer inserts for a table between two states of a backup history: the inserts and the "
 		 "updates' new rows (mssql_backup_table_changes' insert and update_postimage)."},
@@ -850,7 +916,8 @@ void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<L
 			loader, std::move(changes),
 			{{},
 			 c.description,
-			 {std::string("FROM ") + c.name + "('bk', 'dbo', 'orders', start_version := 41, end_version := 42)",
+			 {std::string("FROM ") + c.name +
+				  "('bk', 'dbo', 'orders', start_version := 41, end_version := 42, recovery := true)",
 			  std::string("FROM ") + c.name +
 				  "('/backups/sales_full.bak', 'dbo', 'orders', diff := '/backups/sales_diff.bak')"},
 			 {"backup"}});

@@ -113,6 +113,33 @@ std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, Op
 	return stage;
 }
 
+RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t) {
+	RecoveryCoverage coverage;
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		auto u = stage.unrecoverable.find(unit);
+		const bool mine = own && own->unrecoverable.count(unit);
+		if (u != stage.unrecoverable.end() || mine) {
+			const std::string &why = mine ? own->unrecoverable.at(unit) : u->second;
+			coverage.unrecoverable = coverage.unrecoverable.empty() ? why : coverage.unrecoverable;
+			covered = false;
+			continue;
+		}
+		if (!KeepsFromRecovery(stage, unit)) {
+			continue;  // planned, or guarded with no record in the tail: exact as copied (spec 090 PR 4)
+		}
+		auto g = stage.guarded.find(unit);
+		if (g != stage.guarded.end()) {
+			coverage.not_recovered = coverage.not_recovered.empty() ? g->second : coverage.not_recovered;
+		}
+		covered = false;
+	}
+	if (!covered && coverage.unrecoverable.empty() && coverage.not_recovered.empty()) {
+		coverage.not_recovered = "restore mode does not recover an internal table";
+	}
+	return coverage;
+}
+
 // Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
 // precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
 // changed no catalog row of are.
@@ -138,17 +165,13 @@ bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
 
 std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
 						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t) {
-	const RecoveredBackup &s = *stage;
 	// Honest: recovered (owner 2026-12-06); its verdict alone when the entry keeps it, no pages (step 1.5b).
 	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
-	bool covered = true;
-	for (uint64_t unit : BaseUnitsOf(t)) {
-		if (s.unrecoverable.count(unit) || (table && table->unrecoverable.count(unit))) {
-			return "unrecoverable";
-		}
-		covered = covered && !KeepsFromRecovery(s, unit);
+	const RecoveryCoverage coverage = CoverageOf(*stage, table.get(), t);
+	if (!coverage.unrecoverable.empty()) {
+		return "unrecoverable";
 	}
-	return covered ? "recovered" : std::string();
+	return coverage.Covered() ? "recovered" : std::string();
 }
 
 bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {

@@ -623,9 +623,9 @@ const PageOwner *FindOwner(const PageOwners &owners, uint16_t file, uint32_t pag
 //! the data row's page and LSN untouched -- the data pages alone would miss it, so a row whose value tree
 //! touches one of these is compared by its values too.
 std::vector<uint64_t> ChangedOffRowPages(const ChangeSide &now, const std::function<bool(const PagePointer &)> &changed,
-										 const Lsn &checkpoint) {
-	std::vector<uint64_t> pages;  // PageKeyOf, sorted
-	const PageStore &store = *now.data.catalog->pages->store;
+										 const Lsn &watermark) {
+	std::vector<uint64_t> pages;				// PageKeyOf, sorted
+	const PageStore &store = now.data.Store();	// the recovered state's under recovery (spec 089 D2)
 	Page page;
 	for (const auto &u : now.data.entry->units) {
 		if (u.unit.type != 2 && u.unit.type != 3) {
@@ -639,7 +639,7 @@ std::vector<uint64_t> ChangedOffRowPages(const ChangeSide &now, const std::funct
 			if (!store.Read(p.file, p.page, page)) {
 				continue;
 			}
-			if (!(page.header.lsn <= checkpoint)) {
+			if (watermark <= page.header.lsn) {	 // not below it: possibly written since (spec 089 D2)
 				pages.push_back(PageKeyOf(p.file, p.page));
 			}
 		}
@@ -1002,12 +1002,21 @@ private:
 
 }  // namespace
 
-ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry) {
+ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
+					const std::shared_ptr<const RecoveredBackup> &stage,
+					const std::shared_ptr<const RecoveredTable> &table) {
 	ChangeSide side;
 	side.data.catalog = catalog;
 	side.data.entry = &entry;
 	side.data.schema = entry.schema_name;
 	side.data.table = entry.name;
+	if (stage) {
+		// Before the cursors: a recovered unit's pages are listed through the recovered store (ListUnitPages).
+		side.data.recovery = true;
+		side.data.stage = stage;
+		side.data.table_recovery = table;
+		side.data.recovered = true;
+	}
 	for (const auto &p : entry.partitions) {
 		side.cursors.push_back(BuildPartition(side.data, p));
 	}
@@ -1043,7 +1052,7 @@ struct CollectWork {
 //! The changes of the table between the two states (DQ-47). Built at InitGlobal; its pages are claimed a
 //! unit at a time by DuckDB's tasks of the call (`CollectUnit`, inside a BindFiles of both states), as the
 //! scan's are, and each unit's changes returned by its task; the last task to find no unit left pairs
-//! what every unit left (`PairPartition`). Each newer-state page that changed since the older state's checkpoint
+//! what every unit left (`PairPartition`). Each newer-state page written past the older state's watermark (spec 089 D2)
 //! (one the differential holds, when it lies over the older state's full) is read with its older version,
 //! the records both hold unchanged at one offset skipped (the same bytes: one row, unchanged) and the
 //! others paired by _mssql_rid; the older state's pages the newer table no longer has give their rows; a
@@ -1057,7 +1066,7 @@ public:
 		  now_(now),
 		  before_(before),
 		  memory_(memory),
-		  new_store_(*now.data.catalog->pages->store),
+		  new_store_(now.data.Store()),
 		  name_(data.schema + "." + data.table),
 		  sha256_(sha256) {
 		new_fetch_ = FetchOf(new_store_);
@@ -1073,7 +1082,7 @@ public:
 			memory_.Add(work_.size() * sizeof(CollectWork));
 			return;
 		}
-		old_store_ = before->data.catalog->pages->store.get();
+		old_store_ = &before->data.Store();
 		old_fetch_ = FetchOf(*old_store_);
 		for (const auto &c : data.new_table->columns) {
 			newer_columns_.push_back(c.column_id);
@@ -1091,7 +1100,7 @@ public:
 				form_.by_value = form_.by_value || layout.compression == 2 || layout.sparse;
 			}
 		}
-		checkpoint_ = data.states.old_checkpoint;
+		watermark_ = data.states.old_watermark;
 		old_owners_ = OwnersOf(*before);
 		const PageOwners new_owners = OwnersOf(now);
 		// Held for the call: the work list and the older state's owners (and, briefly, the newer's).
@@ -1108,7 +1117,7 @@ public:
 		}
 		memory_.Release(new_owners.size() * sizeof(PageOwner));
 		changed_lob_ = ChangedOffRowPages(
-			now, [this](const PagePointer &p) { return MayHaveChanged(p); }, checkpoint_);
+			now, [this](const PagePointer &p) { return MayHaveChanged(p); }, watermark_);
 		memory_.Add(work_.size() * sizeof(CollectWork) + changed_lob_.size() * sizeof(uint64_t));
 		lob_changed_ = !changed_lob_.empty();
 		// The rows left unpaired: at most every row of both states (an index rebuilt moves them all), about
@@ -1274,13 +1283,71 @@ private:
 	}
 
 	//! Changed since the older state: a page the differential holds when it lies over the older state's full
-	//! (the rest is the full's, unchanged), every page otherwise; then by its LSN.
-	bool MayHaveChanged(const PagePointer &p) const {
+	//! (the rest is the full's, unchanged), every page otherwise; then by its LSN. Under recovery (spec 089 D2) the
+	//! older state is not the full's copy, nor the newer the differential's: also a page either state's recovery
+	//! rewrote (the newer state's tail may change a page the differential does not hold), one whose allocation either
+	//! recovery set, and -- `data_page` -- a page of the table the older state does not list (a bulk load by a
+	//! transaction undone there, committed by the newer state: its pages the full's copies, which no differential
+	//! holds).
+	bool MayHaveChanged(const PagePointer &p, bool data_page = false) const {
 		if (!data_.states.same_full) {
 			return true;
 		}
 		PageLocation location;
-		return now_.data.catalog->pages->index.LocateOwn(p.file, p.page, location);
+		if (now_.data.catalog->pages->index.LocateOwn(p.file, p.page, location)) {
+			return true;
+		}
+		if (!data_.recovery) {
+			return false;
+		}
+		const uint64_t key = RecoveredPages::Key(p.file, p.page);
+		return RecoveryHolds(now_.data, key) || (before_ && RecoveryHolds(before_->data, key)) ||
+			   AllocationRecovered(now_.data, key) || (before_ && AllocationRecovered(before_->data, key)) ||
+			   (data_page && before_ && !FindOwner(old_owners_, p.file, p.page));
+	}
+
+	//! The pages `side`'s recovery holds: its table's, over the catalog stage's.
+	static const RecoveredPages &RecoveredOf(const ScanBindData &side) {
+		return side.table_recovery ? side.table_recovery->pages : side.stage->pages;
+	}
+
+	//! Whether `side`'s recovery rewrote page `key` (its table's recovered pages, or the catalog stage's beneath them).
+	static bool RecoveryHolds(const ScanBindData &side, uint64_t key) {
+		if (!side.recovered) {
+			return false;
+		}
+		static thread_local std::vector<uint8_t> bytes;	 // a hit's page, read again from the store if compared
+		return RecoveredOf(side).PageBytes(key, bytes);
+	}
+
+	//! Whether `side`'s recovery set page `key`'s allocation (its PFS byte, the tail's changes of it redone and
+	//! undone).
+	static bool AllocationRecovered(const ScanBindData &side, uint64_t key) {
+		return side.recovered && RecoveredOf(side).Meta().allocated.count(key);
+	}
+
+	//! Page `p` of `side`'s partition `partition` read, false when it holds none of the table's rows
+	//! (ReadUnitDataPage). Under recovery a page the backup took into use and recovery holds no state of, which the
+	//! tail last laid out for no rows (RecoveredPages::rowless: an index's interior page a split laid out), holds none:
+	//! passed over, as the recovered scan passes it over, not refused as a page whose rows are in the tail only.
+	bool ReadSidePage(const ChangeSide &side, size_t partition, const PagePointer &p, Page &out) const {
+		const PageStore &store = side.data.Store();
+		try {
+			try {
+				return ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, out);
+			} catch (ZeroCopyError &e) {
+				if (!side.data.recovered) {
+					throw;	// ThrowChangesError asks the tail about it
+				}
+				ThrowPendingOrFormat(context_, side.data.catalog->opened, e);
+			}
+		} catch (PendingPageError &e) {
+			if (!side.data.recovered || dynamic_cast<UnreadablePageError *>(&e) ||
+				!store.Recovered()->Meta().rowless.count(RecoveredPages::Key(p.file, p.page))) {
+				throw;
+			}
+		}
+		return false;
 	}
 
 	[[noreturn]] void Duplicate(const std::string &where) const {
@@ -1313,7 +1380,6 @@ private:
 
 	std::vector<ValueDigest> HashesOf(bool old_state, size_t partition, const PagePointer &p, uint16_t slot) const {
 		const ChangeSide &side = old_state ? *before_ : now_;
-		const PageStore &store = old_state ? *old_store_ : new_store_;
 		OffRowCheck check;
 		check.fetch = old_state ? &old_fetch_ : &new_fetch_;
 		check.units = side.cursors[partition].off_row;
@@ -1323,7 +1389,7 @@ private:
 		check.older_columns = &older_columns_;
 		static thread_local Page one_page;	// kept by the thread: no page allocated a value
 		std::vector<PageRow> one;
-		if (ReadUnitDataPage(store, *side.cursors[partition].unit, p, name_, one_page)) {
+		if (ReadSidePage(side, partition, p, one_page)) {
 			ReadPageRows(side.data, side.cursors[partition], one_page, one, &check, slot, nullptr, &form_);
 		}
 		return one.empty() ? std::vector<ValueDigest>() : one.front().hashes;
@@ -1382,7 +1448,7 @@ private:
 
 	//! Created, or to reload: every row of the newer state inserted.
 	void InsertAll(CollectTask &task, const CollectWork &w) {
-		if (!ReadUnitDataPage(new_store_, *now_.cursors[w.partition].unit, w.page, name_, task.page)) {
+		if (!ReadSidePage(now_, w.partition, w.page, task.page)) {
 			return;
 		}
 		ReadPageRows(now_.data, now_.cursors[w.partition], task.page, task.rows, nullptr, -1, nullptr, &form_);
@@ -1393,7 +1459,7 @@ private:
 
 	//! An older page the newer table no longer has: its rows, to pair across the table.
 	void OldOnly(CollectTask &task, const CollectWork &w) {
-		if (!ReadUnitDataPage(*old_store_, *before_->cursors[w.partition].unit, w.page, name_, task.page)) {
+		if (!ReadSidePage(*before_, w.partition, w.page, task.page)) {
 			return;
 		}
 		const OffRowCheck mask_only = MaskOnly(w.partition);
@@ -1412,7 +1478,7 @@ private:
 		if (!owner) {
 			return;
 		}
-		if (!read && !ReadUnitDataPage(new_store_, *now_.cursors[w.partition].unit, w.page, name_, task.page)) {
+		if (!read && !ReadSidePage(now_, w.partition, w.page, task.page)) {
 			return;
 		}
 		OffRowCheck check = NewCheck(w.partition);
@@ -1430,14 +1496,14 @@ private:
 	void Compare(CollectTask &task, const CollectWork &w) {
 		const size_t i = w.partition;
 		const PagePointer &p = w.page;
-		if (!MayHaveChanged(p)) {
+		if (!MayHaveChanged(p, true)) {
 			if (lob_changed_) {
 				Unwritten(task, w, false);
 			}
 			return;
 		}
-		const bool live = ReadUnitDataPage(new_store_, *now_.cursors[i].unit, p, name_, task.page);
-		if (live && task.page.header.lsn <= checkpoint_) {
+		const bool live = ReadSidePage(now_, i, p, task.page);
+		if (live && !(watermark_ <= task.page.header.lsn)) {
 			if (lob_changed_) {
 				Unwritten(task, w, true);
 			}
@@ -1450,7 +1516,7 @@ private:
 		const PageOwner *owner = FindOwner(old_owners_, p.file, p.page);
 		if (owner) {
 			old_partition = owner->partition;
-			old_live = ReadUnitDataPage(*old_store_, *before_->cursors[old_partition].unit, p, name_, task.old_page);
+			old_live = ReadSidePage(*before_, old_partition, p, task.old_page);
 		}
 		// The records both versions hold unchanged are skipped (no _mssql_rid built for them) -- unless a
 		// value stored off row may have changed under one (its record the same, its LOB pages not).
@@ -1513,7 +1579,7 @@ private:
 	ValueForm form_;									  // how rows are compared by value (ReadPageRows)
 	std::string name_;
 	bool sha256_;
-	Lsn checkpoint_;
+	Lsn watermark_;
 	LobPageFetch new_fetch_, old_fetch_;
 	PageOwners old_owners_;
 	std::vector<uint64_t> changed_lob_;	 // PageKeyOf, sorted

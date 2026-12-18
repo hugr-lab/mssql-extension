@@ -1,0 +1,139 @@
+# name: test/sql/backup/mssql_backup_chain_feed.test
+# description: Spec 089 PR 1a: the change feed's check on the chain fixture -- each recovered state with its row changes under recovery := true applied by _mssql_rid equals the next, for every pair of its data versions
+# group: [mssql]
+#
+# test/data/backup/chain (test/backup/gen/chain.sql, SQL Server 2025; made by test/data/backup/generate.sh): one database
+# under FULL recovery changed point by point, a log backup at every point (left out of the history until spec 090's
+# chain mode) and these data versions:
+#   1  c00's full, taken while T0 held open a TABLOCK load of h_load and inserts into k (undone in this state)
+#   2  c03's differential: T0 committed, k / h / lob_t changed, T1 open on k and h (its changes made before the
+#      differential's checkpoint, undone in this state; its deletes on another page of k than its updates)
+#   3  c06's differential: T1 committed, h_rebuild rebuilt three times, filler dropped and the file shrunk (heap rows
+#      moved: h, h_shrink, h_slots, h_load, control)
+#   4  c09's differential: h_slots' freed slots filled, cci compressed by a REORGANIZE, T2 open on k and h_slots
+#   5  c10's differential: T2 rolled back, so equal to version 4 recovered
+# Each differential lies over c00's full. The check (spec 089 § Testing): version a recovered, its rows less those
+# table_deletions(a, b) names (by _mssql_rid) and with those table_insertions(a, b) gives, equals version b recovered,
+# row for row with _mssql_rid; and every row table_deletions names is one of version a's. The oracle lane compares each
+# recovered state with RESTORE on every version (compare_rows.sh's RECOVERY and RECOVERY_OVERLAYS). cci, a clustered columnstore, is refused by the change functions
+# until spec 089 PR 1d. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+ATTACH 'test/data/backup/chain/*.bak' AS ch (TYPE mssql_backup, history true, recovery true)
+
+query IT
+SELECT snapshot_id, backup_type FROM ch.snapshots() ORDER BY 1
+----
+1	full
+2	differential
+3	differential
+4	differential
+5	differential
+
+# The cases are there (each would vanish if the server wrote the page again later): T1's updated rows of k lie, in
+# version 3, on a page last written before version 2's CheckpointLSN -- T1 wrote it before c03's differential began, so
+# a bound at the older state's checkpoint (or its LastLSN) passes it over; and T0's load of h_load lies, in version 2,
+# on pages last written before version 1's CheckpointLSN -- changed before c00's full began, so in no differential.
+query II
+SELECT (SELECT max(_mssql_page_lsn) FROM mssql_backup_scan('ch', 'dbo', 'k', version := 3) WHERE id <= 10)
+		< (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 2),
+	(SELECT max(_mssql_page_lsn) FROM mssql_backup_scan('ch', 'dbo', 'h_load', version := 2))
+		< (SELECT checkpoint_lsn FROM ch.snapshots() WHERE snapshot_id = 1)
+----
+true	true
+
+statement ok
+CREATE MACRO feed_check(t, a, b) AS TABLE
+WITH p AS (SELECT *, _mssql_rid FROM mssql_backup_scan('ch', 'dbo', t, version := a)),
+	q AS (SELECT *, _mssql_rid FROM mssql_backup_scan('ch', 'dbo', t, version := b)),
+	del AS (SELECT * EXCLUDE (change_type) FROM mssql_backup_table_deletions('ch', 'dbo', t, start_version := a, end_version := b)),
+	ins AS (SELECT * EXCLUDE (change_type) FROM mssql_backup_table_insertions('ch', 'dbo', t, start_version := a, end_version := b)),
+	applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) UNION ALL SELECT * FROM ins)
+SELECT (SELECT count(*) FROM del) AS deleted, (SELECT count(*) FROM ins) AS inserted,
+	(SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray,
+	(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied)) AS differ
+
+# Every pair of the five versions, consecutive or not.
+statement ok
+CREATE MACRO feed_pairs(t) AS TABLE
+SELECT 1 AS a, 2 AS b, * FROM feed_check(t, 1, 2) UNION ALL SELECT 1, 3, * FROM feed_check(t, 1, 3)
+UNION ALL SELECT 1, 4, * FROM feed_check(t, 1, 4) UNION ALL SELECT 1, 5, * FROM feed_check(t, 1, 5)
+UNION ALL SELECT 2, 3, * FROM feed_check(t, 2, 3) UNION ALL SELECT 2, 4, * FROM feed_check(t, 2, 4)
+UNION ALL SELECT 2, 5, * FROM feed_check(t, 2, 5) UNION ALL SELECT 3, 4, * FROM feed_check(t, 3, 4)
+UNION ALL SELECT 3, 5, * FROM feed_check(t, 3, 5) UNION ALL SELECT 4, 5, * FROM feed_check(t, 4, 5)
+
+# Per table (one query each: a statement's change functions each hold their chunks' reservations, D17): no row deleted
+# that the older state does not hold, no difference after the changes are applied, and the
+# changes of each pair (deleted/inserted, an update one of each). k 2-3: T1's ten updates, three deletes and two inserts,
+# its pages written below c03's checkpoint (the older state's watermark lists them); k 3-4 and 4-5: none (T2 undone at
+# 4, rolled back by 5). h_load 1-2: T0's load, undone at 1, its pages the full's copies. A heap's rows moved by a
+# rebuild or a shrink are deleted and inserted (spec 089 PR 1c pairs them as moves); h_slots 3-4: a hundred deleted and
+# a hundred inserted into their slots, paired by place as updates.
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('control')
+----
+0	0	1-2:1/1 1-3:1/1 1-4:1/1 1-5:1/1 2-3:1/1 2-4:1/1 2-5:1/1 3-4:0/0 3-5:1/1 4-5:1/1
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h')
+----
+0	0	1-2:39/49 1-3:51/60 1-4:51/60 1-5:51/60 2-3:23/22 2-4:23/22 2-5:23/22 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_load')
+----
+0	0	1-2:0/1200 1-3:0/1200 1-4:0/1200 1-5:0/1200 2-3:1200/1200 2-4:1200/1200 2-5:1200/1200 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_rebuild')
+----
+0	0	1-2:0/0 1-3:1000/1000 1-4:1000/1000 1-5:1000/1000 2-3:1000/1000 2-4:1000/1000 2-5:1000/1000 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_shrink')
+----
+0	0	1-2:0/0 1-3:448/448 1-4:448/448 1-5:448/448 2-3:448/448 2-4:448/448 2-5:448/448 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('h_slots')
+----
+0	0	1-2:0/0 1-3:1000/1000 1-4:1000/1000 1-5:1000/1000 2-3:1000/1000 2-4:1000/1000 2-5:1000/1000 3-4:100/100 3-5:100/100 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('k')
+----
+0	0	1-2:39/54 1-3:51/65 1-4:51/65 1-5:51/65 2-3:13/12 2-4:13/12 2-5:13/12 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('lob_t')
+----
+0	0	1-2:15/15 1-3:15/15 1-4:15/15 1-5:15/15 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
+
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('quiet')
+----
+0	0	1-2:0/0 1-3:0/0 1-4:0/0 1-5:0/0 2-3:0/0 2-4:0/0 2-5:0/0 3-4:0/0 3-5:0/0 4-5:0/0
+
+# As the copies are read, the open transactions' changes are in the older copies already (dirty), so the pairs above
+# list none of them: T0's load and inserts at 1-2, T1's changes at 2-3.
+query TII
+SELECT 'h_load 1-2', (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'h_load', start_version := 1, end_version := 2, recovery := false, fuzzy := 'ignore')),
+	(SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'h_load', start_version := 1, end_version := 2))
+UNION ALL
+SELECT 'k 2-3', (SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 2, end_version := 3, recovery := false, fuzzy := 'ignore')),
+	(SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'k', start_version := 2, end_version := 3))
+ORDER BY 1
+----
+h_load 1-2	0	1200
+k 2-3	0	25
+
+# The clustered columnstore is refused until spec 089 PR 1d.
+statement error
+SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'cci', start_version := 1, end_version := 5)
+----
+is a clustered columnstore, whose row changes are not listed yet

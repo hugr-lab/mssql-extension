@@ -82,18 +82,19 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 		{"columns", "mssql_backup_columns", versioned},
 		{"transactions", "mssql_backup_transactions", versioned},
 		{"transaction_records", "mssql_backup_transaction_records", versioned},
-		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version"}},
+		// recovery: NULL takes the ATTACH's option (spec 089 D2).
+		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version", "recovery"}},
 		{"table_changes",
 		 "mssql_backup_table_changes",
-		 {"start_version", "end_version"},
+		 {"start_version", "end_version", "recovery"},
 		 {"schema_name", "table_name"}},
 		{"table_insertions",
 		 "mssql_backup_table_insertions",
-		 {"start_version", "end_version"},
+		 {"start_version", "end_version", "recovery"},
 		 {"schema_name", "table_name"}},
 		{"table_deletions",
 		 "mssql_backup_table_deletions",
-		 {"start_version", "end_version"},
+		 {"start_version", "end_version", "recovery"},
 		 {"schema_name", "table_name"}}};
 	for (const auto &m : MACROS) {
 		std::string sql = std::string("FROM ") + m.function + "(" + literal;

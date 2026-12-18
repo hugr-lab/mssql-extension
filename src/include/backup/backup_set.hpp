@@ -176,6 +176,11 @@ struct BackupSetHeader {
 	const Guid &FirstRecoveryForkId() const;
 	//! HEADERONLY's ForkPointLSN: set only for a log backup that spans the fork point.
 	bool HasForkPoint() const;
+	//! Spec 089 D2: where a data backup's log tail starts, min(FirstLSN, CheckpointLSN): a page of a later state whose
+	//! LSN lies below it holds what this backup's copy of it holds (nothing written since it was copied).
+	const Lsn &TailStart() const {
+		return checkpoint_lsn <= first_lsn ? checkpoint_lsn : first_lsn;
+	}
 };
 
 //! The backup set described by one family file's blocks. Refuses by name a file whose blocks or
