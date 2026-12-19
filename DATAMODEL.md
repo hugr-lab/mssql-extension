@@ -1787,7 +1787,8 @@ flowchart BT
   100 ms slices for another statement building it; a `FormatError` kept as its error, a file change or a pending page
   not; reserved by `ReservedBytes` as it grows and handed to the opened-file cache's estimate, `StatementRecovered`),
   runs `RecoverRecords` (`backup_recovery`, DuckDB-free) through the tail's log map (spec 090 PR 2 D10, PR 3 D11):
-  pass 1 with `PlanCatalogRecovery` (the catalog's base tables, the IAM pages' bits, the PFS bytes: their records
+  pass 1 with `PlanCatalogRecovery` (the catalog's base tables, the IAM pages' bits, the PFS bytes, and since C4 the
+  boot page's row -- a heap's of one slot, `BOOT_PAGE_UNIT`, its records among the allocation ones: their records
   alone, `MapRecordCursor`), the final catalog then read over its pages (`RecoveredBackup::tables` / `model`: a table
   created, dropped, renamed or altered in the tail as RESTORE has it), and the plan `PlanRecovery` makes of that model
   kept (`RecoveredBackup::rows`): each user table is recovered alone, from its units' records, when a statement first
@@ -1912,6 +1913,8 @@ flowchart BT
   down or the whole path) and reads only the files after it; a data version keeps none. A carried page's header fields are kept
   from the pass's mapping (`PassMap::pages`), so `ChainMap` does not read the pages again, and a cached
   log entry over another entry of the same files below adopts that chain (`AdoptChain`).
+  Its boot page is its base's redone through the path (C4: an
+  ALTER DATABASE's rename, level or collation), checked against its own trailer after recovery, not at open.
 
 - **An attached backup** (spec 085 PR 4b, `src/catalog/backup/`) is a second `StorageExtension`
   beside `TYPE mssql`, sharing none of layers 1-4: its catalog type is `mssql_backup`, so the
@@ -2076,7 +2079,8 @@ flowchart LR
   kind (msdb's type letter, +87: the streams cannot tell a log backup that carries bulk-logged
   extents from a full), the LSNs, dates, version, compatibility level, collation (its TDS form, named through spec 091's collation
   table), fork ids, recovery model, `BackupSize` and `CompressedBackupSize` (+344); its offsets are
-  spec 085 § Rules. The boot page cross-checks them once the page store exists (task 11).
+  spec 085 § Rules. The boot page cross-checks them once the page store exists (task 11); a log version's (spec 090
+  C4), which a log backup carries no copy of, once recovery has redone its base's (`OpenedBackup::Recovered`).
 - **Pages (built for PR 2).** `PageIndex` maps where each page's latest copy lies: a pass ranked
   from its allocation pages, or as runs where the order breaks. A full backup's first pass is ranked
   from its GAMs (one plain family; a file of four GAM intervals or more has them read side by side ahead of the chain,

@@ -389,6 +389,68 @@ for want in ${RECOVERY_OVERLAYS}; do
 	sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 done
+# Spec 090 C4: log versions against RESTORE along their path -- chains.txt's (name|full,log,log,...): version k the
+# full and the log backups before the k-th WITH NORECOVERY, it WITH RECOVERY (k = 1 the full alone), read with
+# recovery := true over every file of the chain, version := k. boot_change: ALTER DATABASE's changes of the boot
+# page's fields between its log backups (a level, a name, a collation), each version's boot page redone and checked
+# against its own trailer. RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change}"
+for want in ${RECOVERY_CHAIN}; do
+	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
+	if [ -z "${chain}" ]; then
+		echo "ERROR: ${want} is not a chain of ${DIR}/chains.txt" >&2
+		failed=$((failed + 1))
+		continue
+	fi
+	IFS=, read -r -a members <<<"${chain}"
+	froms=()
+	chain_files=""
+	missing=0
+	for m in "${members[@]}"; do
+		if [ -z "$(set_files "${m}")" ]; then
+			echo "ERROR: ${want}: ${m} is not in sets.txt" >&2
+			missing=1
+			break
+		fi
+		stage_set "${m}"
+		froms+=("${from} WITH FILE = $(position_of "${m}"),")
+		# Each file once (a file of several sets holds several members; the history reads them all).
+		IFS=, read -r -a parts <<<"${local_files}"
+		for f in "${parts[@]}"; do
+			case ",${chain_files}," in *",${f},"*) ;; *) chain_files="${chain_files:+${chain_files},}${f}" ;; esac
+		done
+	done
+	if [ "${missing}" = 1 ]; then
+		failed=$((failed + 1))
+		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
+		continue
+	fi
+	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
+		"${DIR}/${members[0]}.filelistonly.txt")"
+	for ((k = 1; k <= ${#members[@]}; k++)); do
+		echo ">> ${want} version ${k} (${members[k - 1]}, recovery)"
+		# froms[i]: "<FROM clause> WITH FILE = n," -- the set by its position (positions.txt), the options after it.
+		restore="RESTORE DATABASE cmp FROM ${froms[0]} REPLACE, $([ "${k}" = 1 ] && echo RECOVERY || echo NORECOVERY)${moves}"
+		for ((i = 1; i < k; i++)); do
+			restore="${restore}; RESTORE LOG cmp FROM ${froms[i]} $([ "${i}" = $((k - 1)) ] && echo RECOVERY || echo NORECOVERY)"
+		done
+		if ! restored="$(sql -Q "${restore}" 2>&1)"; then
+			echo "ERROR: RESTORE of ${want} version ${k} failed:" >&2
+			echo "${restored}" | tail -5 >&2
+			failed=$((failed + 1))
+			sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
+			continue
+		fi
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --version "${k}" \
+			--unrecoverable "$(of_set "${want}_${k}" "${RECOVERY_UNRECOVERABLE}")" "${chain_files}"; then
+			compared=$((compared + 1))
+		else
+			failed=$((failed + 1))
+		fi
+		sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
+	done
+	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
+done
 for want in ${FUZZY_OVERLAYS}; do
 	pair="$(awk -F'|' -v n="${want}" '$1 == n { print $2 "|" $3 }' "${DIR}/overlays.txt" 2>/dev/null || true)"
 	full="${pair%%|*}"

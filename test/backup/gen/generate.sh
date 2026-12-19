@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain sets sets_many keys stripe_tail stripe_log_short"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change undo_keys row_window page_window chain sets sets_many keys stripe_tail stripe_log_short"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -23,7 +23,10 @@
 # taken while three sessions commit and one transaction stays open; fuzzy_over pairs the last with the first);
 # bulk_logged.sql, log backups whose log holds bulk-logged changes, which carry the changed extents as a data stream
 # (E25: bl_full, bl_log_bulk_copy, bl_log_bulk, bl_log; committed under test/data/backup/bulk_logged, made by its
-# generate.sh); sets.sql, files holding several backup sets, appended with NOINIT (spec 101 part 1: plain, compressed,
+# generate.sh); boot_change.sql, log backups across ALTER DATABASE's changes of the boot page's fields -- a
+# compatibility level, a name, a collation, then the name and the level back (spec 090 C4: bc_full, bc_log_level,
+# bc_log_name, bc_log_collation, bc_log_back, chained in chains.txt; committed under test/data/backup/boot_change, made by
+# its generate.sh); sets.sql, files holding several backup sets, appended with NOINIT (spec 101 part 1: plain, compressed,
 # striped and, on 2025, ZSTD media, each set by its position -- positions.txt --, the pairs as sets_*_over; committed
 # under test/data/backup/sets, made by its generate.sh); sets_many.sql, 260 log backups in one file, more sets than its
 # last SFMB lists (sets 1, 9 and 260 compared; not committed);
@@ -137,8 +140,9 @@
 #
 # Writes into OUT: the backups, <set>.headeronly.txt / .labelonly.txt / .filelistonly.txt, sets.txt
 # (one line per backup set: name|file[,file] -- what test/backup/compare_info.py reads), positions.txt (name|n: a set
-# read by its position in files of several, spec 101; its HEADERONLY / FILELISTONLY taken WITH FILE = n) and
-# server.txt (the server's version). What a version lacks is not generated: MS_XPRESS is asked for
+# read by its position in files of several, spec 101; its HEADERONLY / FILELISTONLY taken WITH FILE = n),
+# chains.txt (name|set,set,...: a full and the log backups after it in order, whose log versions compare_rows.sh's
+# RECOVERY_CHAIN restores one by one, spec 090 C4) and server.txt (the server's version). What a version lacks is not generated: MS_XPRESS is asked for
 # by name from 2022 (before, plain WITH COMPRESSION, the same algorithm), ZSTD from 2025.
 #
 # It starts a container of its own (CONTAINER, default mssql-bak-gen; refused if one of that name
@@ -149,7 +153,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain sets sets_many keys stripe_tail stripe_log_short}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change undo_keys row_window page_window chain sets sets_many keys stripe_tail stripe_log_short}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -298,6 +302,7 @@ sets=()
 extras=()
 overlays=()	# name|full set|differential set: what compare_rows restores as a pair
 positions=()	# name|n: a set other than its files' first (spec 101: RESTORE's FILE = n), positions.txt
+chains=()	# name|set,set,...: a full and its log backups in order, chains.txt (spec 090 C4)
 for fixture in ${FIXTURES}; do
 	if [ "${fixture}" = large ]; then
 		# Its 4.4 GB data file beside the others' databases and backups is close to a runner's disk:
@@ -1233,6 +1238,23 @@ for fixture in ${FIXTURES}; do
 		fi
 		sets+=("bl_full|bl_full.bak" "bl_log_bulk_copy|bl_log_bulk_copy.trn" "bl_log_bulk|bl_log_bulk.trn" "bl_log|bl_log.trn")
 		;;
+	boot_change)
+		# Spec 090 C4: log backups across ALTER DATABASE's changes of the boot page's fields. Each log backup's trailer
+		# must say the change, or the case is not there: refused (a server that took one of them otherwise).
+		got="$(scalar "SELECT CONCAT(MAX(CASE WHEN name = 'bc_log_level' THEN CONCAT(database_name, '/', compatibility_level)
+			END), '|', MAX(CASE WHEN name = 'bc_log_name' THEN database_name END), '|', MAX(CASE WHEN name = 'bc_log_collation'
+			THEN collation_name END), '|', MAX(CASE WHEN name = 'bc_log_back' THEN CONCAT(database_name, '/',
+			IIF(compatibility_level = d.model, 'model', 'other')) END)) FROM msdb.dbo.backupset CROSS JOIN
+			(SELECT compatibility_level AS model FROM sys.databases WHERE name = 'model') d WHERE name LIKE 'bc[_]log[_]%'")"
+		if [ "${got}" != "bak_boot_change/130|bak_boot_renamed|Cyrillic_General_100_CI_AS|bak_boot_change/model" ]; then
+			echo "ERROR: the boot_change fixture: its log backups record '${got}', not the level, the name, the collation" \
+				"and both back" >&2
+			exit 1
+		fi
+		sets+=("bc_full|bc_full.bak" "bc_log_level|bc_log_level.trn" "bc_log_name|bc_log_name.trn"
+			"bc_log_collation|bc_log_collation.trn" "bc_log_back|bc_log_back.trn")
+		chains+=("boot_change|bc_full,bc_log_level,bc_log_name,bc_log_collation,bc_log_back")
+		;;
 	sets)
 		# Spec 101 part 1: files of several backup sets (NOINIT), each set its own entry by position; a file's sets
 		# share its files. The ZSTD file on 2025 only (sets.sql).
@@ -1433,6 +1455,10 @@ done
 : >"${OUT}/overlays.txt"
 for entry in "${overlays[@]+"${overlays[@]}"}"; do
 	echo "${entry}" >>"${OUT}/overlays.txt"
+done
+: >"${OUT}/chains.txt"
+for entry in "${chains[@]+"${chains[@]}"}"; do
+	echo "${entry}" >>"${OUT}/chains.txt"
 done
 
 echo ">> done: $(wc -l <"${OUT}/sets.txt" | tr -d ' ') sets in ${OUT}"

@@ -1002,7 +1002,12 @@ bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 			Page boot_page;
 			pages->store->ReadLive(1, 9, boot_page, "the boot page");
 			const BootPage boot = ReadBootPage(boot_page);
-			CheckBootAgainstSet(boot, headers_->Set());
+			if (!IsLogVersion()) {
+				// Spec 090 C4: a log version's boot page here is its base's -- a log backup carries no copy of it --,
+				// older than its own set when an ALTER DATABASE between them changed a field: checked once recovery
+				// redid it (Recovered).
+				CheckBootAgainstSet(boot, headers_->Set());
+			}
 			*tables = ReadBootstrapTables(*pages->store, boot);
 		} catch (FormatError &e) {
 			throw FormatError("backup file \"" + headers_->Path(headers_->families.front()->file) +
@@ -1928,7 +1933,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			RecoveryPlan catalog_plan = PlanCatalogRecovery(model);
 			std::vector<uint64_t> catalog_units;
 			for (const auto &u : catalog_plan.units) {
-				catalog_units.push_back(u.first);
+				if (u.first != BOOT_PAGE_UNIT) {  // its records come among the allocation records (IsBootPageRecord)
+					catalog_units.push_back(u.first);
+				}
 			}
 			for (const auto &g : catalog_plan.guarded) {
 				catalog_units.push_back(g.first);  // not recovered, but whether the tail changed its rows is told
@@ -2100,7 +2107,22 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
 			Page boot_page;
 			over_catalog.ReadLive(1, 9, boot_page, "the boot page");
-			out->tables.reset(new BootstrapTables(ReadBootstrapTables(over_catalog, ReadBootPage(boot_page))));
+			const BootPage boot = ReadBootPage(boot_page);
+			if (IsLogVersion()) {
+				// Spec 090 C4: a log version's boot page as redone, against its own set (EnsureTables leaves it: the
+				// page there is its base's).
+				try {
+					CheckBootAgainstSet(boot, set);
+				} catch (FormatError &e) {
+					// The recovery's own catch names the file.
+					auto failed = catalog.unrecoverable.find(BOOT_PAGE_UNIT);
+					throw FormatError("backup: " + WithoutPrefix(e) +
+									  (failed == catalog.unrecoverable.end()
+										   ? std::string()
+										   : " (its records were not redone: " + failed->second + ")"));
+				}
+			}
+			out->tables.reset(new BootstrapTables(ReadBootstrapTables(over_catalog, boot)));
 			auto final_model = std::make_shared<CatalogModel>(BuildCatalogModel(
 				over_catalog, *out->tables,
 				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope()));

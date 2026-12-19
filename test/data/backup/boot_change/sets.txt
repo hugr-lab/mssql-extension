@@ -1,0 +1,5 @@
+bc_full|bc_full.bak
+bc_log_level|bc_log_level.trn
+bc_log_name|bc_log_name.trn
+bc_log_collation|bc_log_collation.trn
+bc_log_back|bc_log_back.trn

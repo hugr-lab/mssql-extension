@@ -1,0 +1,96 @@
+# name: test/sql/backup/mssql_backup_boot_change.test
+# description: log versions across ALTER DATABASE's changes of the boot page's fields -- the boot page's row redone (spec 090 C4)
+# group: [mssql]
+#
+# test/data/backup/boot_change (test/backup/gen/boot_change.sql, SQL Server 2025): bc_full (dbo.t, 500 rows); then a
+# log backup after each change -- bc_log_level (COMPATIBILITY_LEVEL 130; every fifth row ' level'), bc_log_name (MODIFY
+# NAME bak_boot_renamed; rows 501-600 inserted, every seventh deleted), bc_log_collation (COLLATE
+# Cyrillic_General_100_CI_AS; dbo.t_after made after it, its varchar in code page 1251, and dbo.t.n set on every third
+# row), bc_log_back (the name and the level back; rows past 550 deleted, every fourth t_after row ' back'). A log
+# backup carries no copy of the boot page: a log version's is its base's redone through the log, and checked against
+# the log backup's trailer, which records the database's name, level and collation at its end. Before the redo every
+# version after the first change was refused ("the boot page and the backup set's trailer disagree"). Each version's
+# rows here are the RESTORE's (compare_rows.sh's RECOVERY_CHAIN, measured on 2022 and 2025).
+
+require mssql
+
+statement ok
+ATTACH 'test/data/backup/boot_change/*.[bt][ar][kn]' AS bc (TYPE mssql_backup, history true, recovery true);
+
+# Each version's database name as its trailer records it: the rename and its return.
+query ITTT
+SELECT snapshot_id, backup_type, database_name, is_default FROM bc.snapshots() ORDER BY snapshot_id;
+----
+1	full	bak_boot_change	false
+2	log	bak_boot_change	false
+3	log	bak_boot_renamed	false
+4	log	bak_boot_renamed	false
+5	log	bak_boot_change	true
+
+# Every version read: its rows, the boot page redone through each change.
+query IIIIII
+SELECT 1, count(*), count(*) FILTER (WHERE v LIKE '% level'), count(*) FILTER (WHERE id > 500), count(n), max(id)
+FROM bc.dbo.t AT (VERSION => 1)
+UNION ALL
+SELECT 2, count(*), count(*) FILTER (WHERE v LIKE '% level'), count(*) FILTER (WHERE id > 500), count(n), max(id)
+FROM bc.dbo.t AT (VERSION => 2)
+UNION ALL
+SELECT 3, count(*), count(*) FILTER (WHERE v LIKE '% level'), count(*) FILTER (WHERE id > 500), count(n), max(id)
+FROM bc.dbo.t AT (VERSION => 3)
+UNION ALL
+SELECT 4, count(*), count(*) FILTER (WHERE v LIKE '% level'), count(*) FILTER (WHERE id > 500), count(n), max(id)
+FROM bc.dbo.t AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), count(*) FILTER (WHERE v LIKE '% level'), count(*) FILTER (WHERE id > 500), count(n), max(id)
+FROM bc.dbo.t AT (VERSION => 5)
+ORDER BY 1;
+----
+1	500	0	0	0	500
+2	500	100	0	0	500
+3	515	86	86	0	600
+4	515	86	86	172	600
+5	472	86	43	157	550
+
+# The table made after the collation change: not in the versions before it.
+statement error
+SELECT count(*) FROM bc.dbo.t_after AT (VERSION => 3);
+----
+does not exist at version 3
+
+query III
+SELECT 4, count(*), count(*) FILTER (WHERE v LIKE '% back') FROM bc.dbo.t_after AT (VERSION => 4)
+UNION ALL
+SELECT 5, count(*), count(*) FILTER (WHERE v LIKE '% back') FROM bc.dbo.t_after AT (VERSION => 5)
+ORDER BY 1;
+----
+4	200	0
+5	200	50
+
+# Its varchar under the new default collation, decoded from code page 1251; the existing nvarchar column as written.
+query IT
+SELECT id, v FROM bc.dbo.t_after WHERE id IN (1, 4, 31, 32) ORDER BY id;
+----
+1	Бз 1
+4	Дь 4 back
+31	Ящ 31
+32	Аа 32 back
+
+query IT
+SELECT id, n FROM bc.dbo.t AT (VERSION => 4) WHERE id IN (3, 6) ORDER BY id;
+----
+3	Ж 3
+6	Ж 6
+
+# The table functions over the same files, a version by its number.
+query T
+SELECT table_name FROM mssql_backup_tables('test/data/backup/boot_change/*.[bt][ar][kn]', version := 4,
+	recovery := true) WHERE type = 'U' ORDER BY table_name;
+----
+t
+t_after
+
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/boot_change/*.[bt][ar][kn]', 'dbo', 't_after', version := 4,
+	recovery := true);
+----
+200

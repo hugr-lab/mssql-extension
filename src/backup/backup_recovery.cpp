@@ -370,6 +370,12 @@ public:
 			if (!Less(r.lsn, bounds.last)) {
 				break;	// what RESTORE stops at: the backup's LastLSN
 			}
+			if (r.has_allocation_unit && r.allocation_unit == BOOT_PAGE_UNIT && r.has_slot && IsBootPageRecord(r) &&
+				units_.count(BOOT_PAGE_UNIT)) {
+				// Spec 090 C4 (D12): the boot page's row, its one slot, redone and undone as a heap's row is, whatever
+				// its context (an ALTER DATABASE's, a checkpoint's, the next object id's: IsBootPageRecord).
+				r.context = CONTEXT_HEAP;
+			}
 			reached_ = r.lsn;
 			failing_now_ = r.lsn;  // a unit given up now gives up its redo from here on (Skipped)
 			failing_from_ = &failing_now_;
@@ -1702,7 +1708,9 @@ private:
 	// A PFS record whose contents do not parse: the pages it stands for are not known, so the unit it names is not
 	// recovered (a unit recovery does not hold: nothing).
 	void FailPfs(const LogRecord &r, const FormatError &e) {
-		if (r.has_allocation_unit && units_.count(r.allocation_unit)) {
+		// Spec 090 C4: a PFS record names the boot page's unit (BOOT_PAGE_UNIT, the allocation pages'), whose row it
+		// does not change.
+		if (r.has_allocation_unit && r.allocation_unit != BOOT_PAGE_UNIT && units_.count(r.allocation_unit)) {
 			Fail(r.allocation_unit, "the PFS record at " + r.lsn.ToDecimal() + ": " + e.what());
 		}
 	}
@@ -3514,6 +3522,13 @@ RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
 			AddUnits(t, plan);
 		}
 	}
+	// Spec 090 C4 (D12): the boot page's row, of one slot, a heap's: its MODIFY_ROWs redone at their offsets, an open
+	// transaction's undone from their before images, so an ALTER DATABASE's rename, level or collation is in the final
+	// catalog's boot page (measured: offsets 52 and 308 the name and its length, 314 the level, 392 the collation).
+	RecoveryUnit boot;
+	boot.kind = RecoveryUnit::Kind::Heap;
+	boot.table = "the boot page";
+	plan.units.emplace(BOOT_PAGE_UNIT, std::move(boot));
 	return plan;
 }
 

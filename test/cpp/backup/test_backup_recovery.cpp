@@ -512,7 +512,9 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 		const RecoveredState a = RecoverTail(store, whole, bounds, plan, nullptr);
 		std::vector<uint64_t> units;
 		for (const auto &u : plan.units) {
-			units.push_back(u.first);
+			if (u.first != BOOT_PAGE_UNIT) {  // as OpenedBackup::Recovered: its records come among the allocation ones
+				units.push_back(u.first);
+			}
 		}
 		for (const auto &d : plan.defining) {
 			units.push_back(d.first);
