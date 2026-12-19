@@ -183,6 +183,11 @@ struct BackupSetHeader {
 	}
 };
 
+//! Spec 101: the backup set GUID of the SSET block whose header `bytes` start with (16 bytes at +100, as ReadBackupSet
+//! reads it), and its data set number (u16 at +62): false when they are no SSET's -- its type, its common header's
+//! checksum -- or too short for both. What a refresh checks a set read before by (oluies's review of #815, (4)).
+bool ReadSsetIdentity(const uint8_t *bytes, size_t size, Guid &guid, uint32_t &position);
+
 //! The backup set described by one family file's blocks. Refuses by name a file whose blocks or
 //! records are not where the format puts them (no SSET, no trailer MQCI, a SCIN too short).
 BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout);

@@ -368,94 +368,92 @@ static FormatError PastTheSets(const RandomAccess &file, uint32_t position, size
 					   (sets == 1 ? "" : "s") + ": position " + std::to_string(position) + " is not one of them");
 }
 
-MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets, bool *all_sets) {
+MtfFileSets LocateMtfFileSets(const RandomAccess &file) {
+	MtfFileSets sets;
+	sets.tape = Walk(file, false, true);  // the TAPE block: the soft filemark's size
+	sets.bounds = LocateMtfSets(file, sets.tape.soft_filemark_bytes, {sets.tape.blocks.front().end});
+	if (!sets.bounds.empty()) {
+		sets.count = static_cast<uint32_t>(sets.bounds.size());
+		return sets;
+	}
+	// No filemark list (a file cut short, or one a set is still being appended to): walked from its start as far as
+	// its blocks read, each set taken by its SSET -- the TAPE and the head SFMB, then the blocks from the set's SSET to
+	// the next set's. A set is whole once the walk reached its closing SFMB (two SFMBs a set after the head's); one cut
+	// short is named, never read (the review of #815: a log backup being appended to a NOINIT .trn).
+	MtfLayout &whole = sets.walked;
+	whole.has_tape = true;
+	try {
+		WalkRange(file, false, false, 0, file.Size(), whole);
+	} catch (FormatError &e) {
+		sets.cut = e.what();
+	}
+	size_t marks = 0;  // the SFMBs after the head's
+	bool head = false;
+	for (size_t i = 0; i < whole.blocks.size(); i++) {
+		if (whole.blocks[i].type == "SSET") {
+			sets.ssets.push_back(i);
+		} else if (whole.blocks[i].type == "SFMB") {
+			marks += head ? 1 : 0;
+			head = true;
+		}
+	}
+	if (sets.ssets.size() <= 1 && (sets.cut.empty() || sets.ssets.empty() || marks / 2 < 1)) {
+		// One set (or none): read as before, the file walked whole or refused with its walk's error. A walk cut after
+		// the one set's closing SFMB is not that: a second set is being appended, its SSET not whole yet -- the first
+		// set is read, as the sets of a file of several are (the re-review of #815).
+		if (!sets.cut.empty()) {
+			throw FormatError(sets.cut);
+		}
+		sets.walked_whole = true;
+		sets.count = 1;
+		return sets;
+	}
+	// Several (or one, then a cut): a set is whole once its closing SFMB is reached, whether the walk then stopped at a
+	// block that did not read or at the end of a file cut at a block boundary.
+	const size_t complete = std::min(sets.ssets.size(), marks / 2);
+	sets.count = static_cast<uint32_t>(complete);
+	sets.all = sets.cut.empty() && complete == sets.ssets.size();
+	return sets;
+}
+
+static void CheckPosition(const RandomAccess &file, const MtfFileSets &sets, uint32_t position) {
 	if (position == 0) {
 		throw FormatError("backup file \"" + file.Name() + "\": position 0: backup sets are numbered from 1");
 	}
-	MtfLayout layout = Walk(file, false, true);	 // the TAPE block: the soft filemark's size
-	const auto bounds = LocateMtfSets(file, layout.soft_filemark_bytes, {layout.blocks.front().end});
-	if (all_sets) {
-		*all_sets = true;
+	if (position <= sets.count) {
+		return;
 	}
-	if (bounds.empty()) {
-		// No filemark list (a file cut short, or one a set is still being appended to): walked from its start as far as
-		// its blocks read, each set taken by its SSET -- the TAPE and the head SFMB, then the blocks from the set's
-		// SSET to the next set's. A set is whole once the walk reached its closing SFMB (two SFMBs a set after the
-		// head's); one cut short is named, never read (the review of #815: a log backup being appended to a NOINIT
-		// .trn).
-		MtfLayout whole;
-		whole.has_tape = true;
-		std::string cut;
-		try {
-			WalkRange(file, false, false, 0, file.Size(), whole);
-		} catch (FormatError &e) {
-			cut = e.what();
+	if (sets.all) {
+		throw PastTheSets(file, position, sets.count);
+	}
+	throw FormatError(
+		"backup file \"" + file.Name() + "\" holds " + std::to_string(sets.count) + " whole backup set" +
+		(sets.count == 1 ? "" : "s") + ", then is cut short (or a set is still being written): " + "position " +
+		std::to_string(position) + " is not one of them" + (sets.cut.empty() ? std::string() : " (" + sets.cut + ")"));
+}
+
+MtfLayout WalkMtfSet(const RandomAccess &file, const MtfFileSets &sets, uint32_t position) {
+	CheckPosition(file, sets, position);
+	if (sets.bounds.empty()) {
+		if (sets.walked_whole) {
+			return sets.walked;
 		}
-		std::vector<size_t> ssets;
-		size_t marks = 0;  // the SFMBs after the head's
-		bool head = false;
-		for (size_t i = 0; i < whole.blocks.size(); i++) {
-			if (whole.blocks[i].type == "SSET") {
-				ssets.push_back(i);
-			} else if (whole.blocks[i].type == "SFMB") {
-				marks += head ? 1 : 0;
-				head = true;
-			}
-		}
-		if (ssets.size() <= 1 && (cut.empty() || ssets.empty() || marks / 2 < 1)) {
-			// One set (or none): read as before, the file walked whole or refused with its walk's error. A walk cut
-			// after the one set's closing SFMB is not that: a second set is being appended, its SSET not whole yet --
-			// the first set is read, as the sets of a file of several are (the re-review of #815).
-			if (!cut.empty()) {
-				throw FormatError(cut);
-			}
-			if (sets) {
-				*sets = 1;
-			}
-			if (position > 1) {
-				throw PastTheSets(file, position, 1);
-			}
-			return whole;
-		}
-		// Several (or one, then a cut): a set is whole once its closing SFMB is reached, whether the walk then stopped
-		// at a block that did not read or at the end of a file cut at a block boundary.
-		const size_t complete = std::min(ssets.size(), marks / 2);
-		const bool every = cut.empty() && complete == ssets.size();
-		if (sets) {
-			*sets = static_cast<uint32_t>(complete);
-		}
-		if (all_sets) {
-			*all_sets = every;
-		}
-		if (position > complete) {
-			if (every) {
-				throw PastTheSets(file, position, complete);
-			}
-			throw FormatError(
-				"backup file \"" + file.Name() + "\" holds " + std::to_string(complete) + " whole backup set" +
-				(complete == 1 ? "" : "s") + ", then is cut short (or a set is still being written): " + "position " +
-				std::to_string(position) + " is not one of them" + (cut.empty() ? std::string() : " (" + cut + ")"));
-		}
+		const MtfLayout &whole = sets.walked;
 		MtfLayout set;
 		set.has_tape = whole.has_tape;
 		set.soft_filemark_bytes = whole.soft_filemark_bytes;
-		for (size_t i = 0; i < ssets.front(); i++) {
+		for (size_t i = 0; i < sets.ssets.front(); i++) {
 			set.blocks.push_back(whole.blocks[i]);	// TAPE and the head SFMB
 		}
-		const size_t end = position < ssets.size() ? ssets[position] : whole.blocks.size();
-		for (size_t i = ssets[position - 1]; i < end; i++) {
-			set.blocks.push_back(std::move(whole.blocks[i]));
+		const size_t end = position < sets.ssets.size() ? sets.ssets[position] : whole.blocks.size();
+		for (size_t i = sets.ssets[position - 1]; i < end; i++) {
+			set.blocks.push_back(whole.blocks[i]);
 		}
 		CheckSetNumber(file, set, position);
 		return set;
 	}
-	if (sets) {
-		*sets = static_cast<uint32_t>(bounds.size());
-	}
-	if (position > bounds.size()) {
-		throw PastTheSets(file, position, bounds.size());
-	}
-	const auto &b = bounds[position - 1];
+	MtfLayout layout = sets.tape;
+	const auto &b = sets.bounds[position - 1];
 	const uint64_t end = b.close + layout.soft_filemark_bytes;
 	if (position == 1) {
 		WalkRange(file, false, false, layout.blocks.front().end, end, layout);
@@ -466,6 +464,43 @@ MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets
 	}
 	CheckSetNumber(file, layout, position);
 	return layout;
+}
+
+MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets, bool *all_sets) {
+	if (position == 0) {
+		throw FormatError("backup file \"" + file.Name() + "\": position 0: backup sets are numbered from 1");
+	}
+	const auto located = LocateMtfFileSets(file);
+	if (sets) {
+		*sets = located.count;
+	}
+	if (all_sets) {
+		*all_sets = located.all;
+	}
+	return WalkMtfSet(file, located, position);
+}
+
+std::vector<uint8_t> SsetHeaderOf(const RandomAccess &file, const MtfFileSets &sets, uint32_t position) {
+	CheckPosition(file, sets, position);
+	if (sets.bounds.empty()) {
+		const auto &blocks = sets.walked.blocks;
+		if (!sets.walked_whole) {
+			return blocks[sets.ssets[position - 1]].header;
+		}
+		for (const auto &block : blocks) {
+			if (block.type == "SSET") {
+				return block.header;
+			}
+		}
+		throw FormatError("backup file \"" + file.Name() + "\": backup set 1 has no SSET");
+	}
+	const uint64_t at = sets.bounds[position - 1].before + sets.tape.soft_filemark_bytes;
+	MtfBlock block = ReadBlockHeader(file, at, false, sets.tape);
+	if (block.type != "SSET") {
+		throw FormatError(Where(file, at) + ": backup set " + std::to_string(position) + " starts with " + block.type +
+						  ", not SSET");
+	}
+	return std::move(block.header);
 }
 
 MtfLayout WalkMtfTape(const RandomAccess &tape) {

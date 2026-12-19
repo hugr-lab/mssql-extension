@@ -118,7 +118,9 @@ Results:
   - `mssql_backup_snapshots` gives each version's positions beside its files: `full_position`, `diff_position`,
     `log_positions` (one beside each of `log_files`).
   - The refresh reads a file again when its size or version tag changed. An appended set changes both, so the
-    refresh reads its sets again: all of them, since the last block moved.
+    refresh locates its sets again. *Amended by the follow-up of #815 (oluies's review, (4)):* a set read before
+    is kept when its SSET, read where the file now places it, carries the backup set GUID it had; only the others
+    are opened.
 - **D5 -- the opened-file cache.** An opened backup's key is its files and its position. Two positions of one file
   are two entries; they share DuckDB's file handles and its external file cache, nothing of ours.
 - **D6 -- nothing else changes.** A set's pages, log tail, recovery and columnstore are read as a file of one set's
@@ -195,6 +197,46 @@ Results:
     their logs by `compare_rows.sh`, measured on 2025: 207 fields, 0 differences; 71, 19 and 19 records equal to
     `fn_dump_dblog`.
   - The oracle lane runs it on 2017-2022 on the PR.
+
+## Follow-up of part 1 -- oluies's findings 3 and 4 on #815 (as built, 2026-12-19)
+
+- **(3) A history's count of a file's sets is the file's.** It came from the first set's open, so a first set that
+  did not read -- a damaged block -- left the count at 1 and the sets after it untried, and a history over that
+  file alone found no full backup. The sets are located before any set is read (`LocateFamilySets`), and each set
+  that does not read is left out by its own name, the others read.
+- **(4) A file's sets are located once, and a refresh keeps what it read.**
+  - `MtfFileSets` (`LocateMtfFileSets`): a plain file's TAPE and its list's bounds, or, with no list, its walk and
+    its SSETs. `WalkMtfSet(file, sets, position)` walks set `position` from them; with no list each position walked
+    the whole file again.
+  - A container's header, keys, media label and list (`LocateContainerSets`) are read once, and
+    `LocateFilemarks(file, block, sets, position)` places a set from the list. Its count is the list's (1 and not
+    known with none); no set's filemarks are probed for it, as each open checks its own set's.
+  - A refresh keeps a set read before when its SSET carries the same GUID and data set number where the file now
+    places it, and the file is the same family of the same media set (`SameSet`). The family check compares the
+    TAPE's media family id and the RAID stream's media set GUID, family number and count (`MediaOf`): a striped
+    set's families share their SSET's GUID. For a plain file that is one read of the SSET's header (`SsetHeaderOf`), from the walk
+    when there is no list. For a container it is the chain's first block, decoded alone (`ReadChainHead`); its data
+    set starts with its SSET. `ReadSsetIdentity` checks the block's type and its common header's checksum. A set
+    whose SSET does not read or differs is opened.
+- **Tests.**
+  - C++: each set's SSET GUID from the list, from the walk and from a container's first chain block, equal to its
+    opened header's. In a history: a file whose first set's SSET is broken reads sets 2-4 and names set 1. A file of
+    two sets grown to three keeps both by their GUIDs; its first set's VOLB is broken in the grown file, which an
+    open would refuse. A set whose GUID changed is read again. A file of two sets that grows into one with no filemark
+    list (cut inside a fourth) keeps the two from the walk's SSETs: the sets read before are marked, and the marks
+    stay. A container (`sets_comp.bak`) grown from two sets
+    to three keeps the first, whose last chain block is zeroed so that an open would refuse it. A striped family
+    overwritten by its sibling is refreshed as a first read of the files reads it; with the family check removed,
+    that test fails.
+  - SQL: `mssql_backup_snapshots` over a file whose first set is broken: its version is the full at position 4,
+    and set 1 is named. It ran in all three lanes.
+- **A fresh-context review** of the change found no crash or parsing bug. Its four points are in the text above:
+  the family check, a container's count from its list (locating its sets no longer probes set 1's filemarks; each open checks its own
+  set's), the "past the
+  first N" WARNING said only once a set of the file is read, and the tests of the container and no-list branches.
+- **Measured against the code before:** the history tests fail on main's `backup_opened.cpp`. The broken first set
+  gives "no full backup among them can be read". The grown file is refused at its refresh, its first set opened
+  again.
 
 ## Questions for the owner
 

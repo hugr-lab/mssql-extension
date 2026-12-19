@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <set>
@@ -82,36 +83,82 @@ static uint64_t NextBackupId() {
 	return next.fetch_add(1);
 }
 
+//! A family file's sets, located once for every set opened of it (oluies's review of #815: (3) a history's count of
+//! them is the file's, not its first set's open; (4) a position does not locate them again). A container's header, its
+//! keys and its media label are read once with them.
+struct FamilySets {
+	bool container = false;
+	ContainerHeader header;
+	ContainerKeys keys;
+	BlockDecoder decoder;
+	BlockDecoder prefix_decoder;
+	std::vector<uint8_t> tape;
+	uint32_t block_size = 0;
+	std::vector<MtfSetBounds> bounds;  // a container's (LocateContainerSets)
+	MtfFileSets plain;
+	//! The file's count of sets, and whether they are all of them: a plain file's as OpenedFamily::sets / sets_known
+	//! give it; a container's its list's, or 1 and not known with none.
+	uint32_t count = 1;
+	bool known = true;
+};
+
+//! File `file` of `headers`, as a family reads it.
+static std::unique_ptr<BoundFile> FamilyFile(const OpenedHeaders &headers, size_t file) {
+	const auto &key = headers.files[file];
+	return std::unique_ptr<BoundFile>(new BoundFile(headers.id, file, key.path, key.size, headers.own_binding.get()));
+}
+
 //! `cache`: the unwraps of this open, so a striped set's families (one wrapped key) cost one unwrap a layer.
-static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const OpenedHeaders &headers, size_t file,
-												UnwrapCache *cache) {
+static FamilySets LocateFamilySets(ClientContext &context, const OpenedHeaders &headers, size_t file,
+								   UnwrapCache *cache) {
+	FamilySets located;
+	const auto access = FamilyFile(headers, file);
+	const std::string &path = headers.files[file].path;
+	if (!IsContainer(*access)) {
+		located.plain = LocateMtfFileSets(*access);
+		located.count = located.plain.count;
+		located.known = located.plain.all;
+		return located;
+	}
+	located.container = true;
+	located.header = ReadContainerHeader(*access);
+	if (located.header.encrypted) {
+		// Spec 087 D3: the secret whose scope and thumbprint select it; its private key unwraps the
+		// backup's key (a named error when none does).
+		located.keys.backup = SelectContentKey(context, path, located.header.encryptor_thumbprint,
+											   located.header.wrapped_key, "a backup", cache);
+	}
+	if (located.header.tde) {
+		// E4c: a TDE database's compressed backup -- its blocks under the DEK the header keeps wrapped.
+		located.keys.dek = SelectContentKey(context, path, located.header.tde_thumbprint, located.header.wrapped_dek,
+											"a backup of a TDE database, its DEK", cache);
+	}
+	located.decoder = DecoderFor(located.header.algorithm);
+	located.prefix_decoder = PrefixDecoderFor(located.header.algorithm);
+	// The container's layout is in the backup's blocks, which its media label names (BLOCKSIZE: 64 KB for a
+	// BACKUP TO URL, 2026-11-29): read before the chain.
+	located.tape = ReadContainerTape(*access, located.decoder, located.keys, located.header.tde);
+	located.block_size = ContainerBlockSize(located.tape);
+	// The count is the list's, no set's filemarks probed: an open checks its own set's (LocateFilemarks).
+	located.bounds = LocateContainerSets(*access, located.block_size);
+	located.count = located.bounds.empty() ? 1 : static_cast<uint32_t>(located.bounds.size());
+	located.known = !located.bounds.empty();
+	return located;
+}
+
+//! Set `headers.position` of file `file`, its sets `located` (LocateFamilySets).
+static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, size_t file, const FamilySets &located) {
 	std::unique_ptr<OpenedFamily> f(new OpenedFamily());
 	f->file = file;
-	const auto &key = headers.files[file];
-	f->access.reset(new BoundFile(headers.id, file, key.path, key.size, headers.own_binding.get()));
+	f->access = FamilyFile(headers, file);
 	const RandomAccess &access = *f->access;
-	if (IsContainer(access)) {
+	if (located.container) {
 		f->container = true;
-		f->container_header = ReadContainerHeader(access);
-		if (f->container_header.encrypted) {
-			// Spec 087 D3: the secret whose scope and thumbprint select it; its private key unwraps the
-			// backup's key (a named error when none does).
-			f->keys.backup = SelectContentKey(context, key.path, f->container_header.encryptor_thumbprint,
-											  f->container_header.wrapped_key, "a backup", cache);
-		}
-		if (f->container_header.tde) {
-			// E4c: a TDE database's compressed backup -- its blocks under the DEK the header keeps wrapped.
-			f->keys.dek =
-				SelectContentKey(context, key.path, f->container_header.tde_thumbprint, f->container_header.wrapped_dek,
-								 "a backup of a TDE database, its DEK", cache);
-		}
-		f->decoder = DecoderFor(f->container_header.algorithm);
-		f->prefix_decoder = PrefixDecoderFor(f->container_header.algorithm);
-		// The container's layout is in the backup's blocks, which its media label names (BLOCKSIZE: 64 KB for a
-		// BACKUP TO URL, 2026-11-29): read before the chain.
-		auto tape = ReadContainerTape(access, f->decoder, f->keys, f->container_header.tde);
-		const uint32_t block_size = ContainerBlockSize(tape);
-		const auto marks = LocateFilemarks(access, block_size, headers.position);
+		f->container_header = located.header;
+		f->keys = located.keys;
+		f->decoder = located.decoder;
+		f->prefix_decoder = located.prefix_decoder;
+		const auto marks = LocateFilemarks(access, located.block_size, located.bounds, headers.position);
 		f->sets = marks.sets;
 		f->sets_known = marks.listed;
 		// DQ-41: the chain located from the file's tail, walked only where it is read; a tail of
@@ -120,9 +167,9 @@ static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const Op
 			f->chain = WalkChain(access, marks);
 			f->seek = ReadSeekIndex(access, f->chain);
 		}
-		f->tape = std::move(tape);
+		f->tape = located.tape;
 		f->data_set.reset(new ContainerStream(access, f->chain, f->decoder, f->keys));
-		f->layout = WalkMtfDataSet(*f->data_set, block_size);
+		f->layout = WalkMtfDataSet(*f->data_set, located.block_size);
 		const MtfBlock *sset = f->layout.Find("SSET");
 		if (sset && DataSetNumber(*sset) != headers.position) {
 			throw FormatError("backup file \"" + access.Name() + "\": backup set " + std::to_string(headers.position) +
@@ -130,7 +177,9 @@ static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const Op
 							  std::to_string(DataSetNumber(*sset)));
 		}
 	} else {
-		f->layout = WalkMtfSet(access, headers.position, &f->sets, &f->sets_known);
+		f->layout = WalkMtfSet(access, located.plain, headers.position);
+		f->sets = located.count;
+		f->sets_known = located.known;
 	}
 	const RandomAccess &stream = f->Stream();
 	f->set = ReadBackupSet(stream, f->layout);
@@ -185,7 +234,8 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files, uint
 	files.FetchEdges(all);
 	for (size_t i = 0; i < opened->files.size(); i++) {
 		try {
-			opened->families.push_back(OpenFamily(files.Context(), *opened, i, &unwrapped));
+			opened->families.push_back(
+				OpenFamily(*opened, i, LocateFamilySets(files.Context(), *opened, i, &unwrapped)));
 		} catch (FormatError &e) {
 			// Name the file where the parser below could not (a ByteReader knows offsets only).
 			const std::string &path = opened->Path(i);
@@ -267,6 +317,48 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files, uint
 	families = std::move(ordered);
 }
 
+//! The media fields of the family file `access`, its sets `located` (its TAPE, a container's media label): which family
+//! of which media set it is. False when they do not read.
+static bool MediaOf(const RandomAccess &access, const FamilySets &located, BackupSetHeader &media) {
+	try {
+		if (located.container) {
+			MemoryAccess label(access.Name() + " (media label)", located.tape.data(), located.tape.size());
+			ReadMediaFields(label, WalkMtfTape(label), media);
+		} else {
+			ReadMediaFields(access, located.plain.tape, media);
+		}
+		return true;
+	} catch (FormatError &) {
+		return false;
+	}
+}
+
+//! Whether set `position` of `access` -- its sets `located`, its media fields `media` -- is the set `before` describes:
+//! the same family of the same media set, and its SSET, read where the file now places it, carries `before`'s backup
+//! set GUID and position (oluies's review of #815, (4); the families of a striped set share their SSET's GUID, so the
+//! family is compared too). False when it does not read.
+static bool SameSet(const RandomAccess &access, const FamilySets &located, const BackupSetHeader &media,
+					uint32_t position, const BackupSetHeader &before) {
+	if (before.backup_set_guid.IsZero() || media.media_family_id != before.media_family_id ||
+		media.media_set_guid.bytes != before.media_set_guid.bytes ||
+		media.family_sequence_number != before.family_sequence_number || media.family_count != before.family_count) {
+		return false;
+	}
+	try {
+		const auto sset =
+			located.container
+				? ReadChainHead(access, LocateFilemarks(access, located.block_size, located.bounds, position),
+								located.decoder, located.keys)
+				: SsetHeaderOf(access, located.plain, position);
+		Guid found;
+		uint32_t number = 0;
+		return ReadSsetIdentity(sset.data(), sset.size(), found, number) && number == position &&
+			   found.bytes == before.backup_set_guid.bytes;
+	} catch (FormatError &) {
+		return false;  // opened instead, which names what does not read
+	}
+}
+
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
 								const BackupHistory *previous) {
 	std::map<std::string, std::vector<const HistoryFamily *>> known;  // every set read of a file (spec 101 D4)
@@ -330,7 +422,7 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				was->second.front()->whole_file) {
 				kept[i] = &was->second;
 			} else {
-				read.push_back(i);	// a set appended since changes the file's size and tag: every set read again
+				read.push_back(i);	// a set appended since changes the file's size and tag: its sets located again
 			}
 		}
 		// The batch's files to read, their heads and tails one round (spec 097 task 5).
@@ -342,38 +434,26 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				}
 				continue;
 			}
-			// Spec 101 D4: every backup set of the file, each its own family of the history; the count is the first
-			// set's open's (the file's filemark list). A file not read whole is read again by a refresh.
-			uint32_t sets = 1;
+			// Spec 101 D4: every backup set of the file, each its own family of the history, the file's sets located
+			// once (oluies's review of #815): their count is the file's, so a set that does not read leaves the sets
+			// after it read (3). A set read before is taken as it was when the SSET where the file now places it is the
+			// same backup set, by its GUID, of the same family (4): a file appended to reads its new sets, not every
+			// set again. A file not read whole is read again by a refresh.
+			std::map<uint32_t, const HistoryFamily *> before;
+			auto was = known.find(opened.Path(i));
+			if (was != known.end()) {
+				for (const auto *f : was->second) {
+					before[f->position] = f;
+				}
+			}
 			bool whole = true;
 			const size_t first = families.size();
-			for (uint32_t position = 1; position <= sets; position++) {
-				const std::string name = BackupSetName(opened.Path(i), position);
+			// `read`, or the set (or the whole file) named `name` left out and named, the rest read.
+			auto attempt = [&](const std::string &name, const std::function<void()> &read) {
 				try {
-					HistoryFamily family;
-					family.path = opened.Path(i);
-					family.position = position;
-					family.size = opened.files[i].size;
-					family.version_tag = opened.files[i].version;
-					opened.position = position;
-					auto f = OpenFamily(context, opened, i, &unwrapped);
-					if (position == 1) {
-						sets = f->sets;
-						if (!f->sets_known) {
-							// Its last block lists no filemarks and its sets past those read cannot be placed: a
-							// container's past its first, a plain file's past its last whole one (the review of #815).
-							whole = false;
-							unreadable.push_back(
-								{opened.Path(i), "its backup sets past the first " + std::to_string(f->sets) +
-													 ": its last block lists no filemarks (the file cut short, or "
-													 "a set still being appended), so only those are read until a "
-													 "refresh reads it whole"});
-						}
-					}
-					family.set = f->set;
-					families.push_back(std::move(family));
+					read();
+					return true;
 				} catch (MissingBackupKey &e) {
-					whole = false;
 					// An encrypted file no secret holds the key of is left out, as a log is, and named (review of #670,
 					// owner 2026-11-28: read the utmost -- the rest of the history is read). A refresh that finds the
 					// secret created since takes it: a file is read again unless it was read whole before.
@@ -382,10 +462,51 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 					// Spec 090 C1: a file that is no backup the reader reads -- one still being written or copied into
 					// a history's folder has no trailer yet -- is left out and named, the rest read; a refresh reads it
 					// again (only files read whole are kept).
-					whole = false;
 					unreadable.push_back({name, std::string("not read as a backup (") + e.what() +
 													"): left out until a refresh reads it whole (a file "
 													"still being written or copied in is read then)"});
+				}
+				whole = false;
+				return false;
+			};
+			FamilySets located;
+			if (!attempt(opened.Path(i), [&]() { located = LocateFamilySets(context, opened, i, &unwrapped); })) {
+				continue;
+			}
+			const auto access = FamilyFile(opened, i);
+			BackupSetHeader media;
+			const bool media_read = !before.empty() && MediaOf(*access, located, media);
+			// No whole set at all: position 1's open names why.
+			for (uint32_t position = 1; position <= std::max<uint32_t>(located.count, 1); position++) {
+				HistoryFamily family;
+				family.path = opened.Path(i);
+				family.position = position;
+				family.size = opened.files[i].size;
+				family.version_tag = opened.files[i].version;
+				auto read_before = before.find(position);
+				if (read_before != before.end() && media_read &&
+					SameSet(*access, located, media, position, read_before->second->set)) {
+					family.set = read_before->second->set;
+					families.push_back(std::move(family));
+					continue;
+				}
+				attempt(BackupSetName(opened.Path(i), position), [&]() {
+					opened.position = position;
+					family.set = OpenFamily(opened, i, located)->set;
+					families.push_back(std::move(family));
+				});
+			}
+			if (!located.known) {
+				// Its last block lists no filemarks and its sets past those read cannot be placed: a container's past
+				// its first, a plain file's past its last whole one (the review of #815). Said once a set of it is
+				// read: a file none of whose sets read is named by its sets' errors.
+				whole = false;
+				if (families.size() > first) {
+					unreadable.push_back({opened.Path(i), "its backup sets past the first " +
+															  std::to_string(located.count) +
+															  ": its last block lists no filemarks (the file cut "
+															  "short, or a set still being appended), so only those "
+															  "are read until a refresh reads it whole"});
 				}
 			}
 			opened.position = 1;
