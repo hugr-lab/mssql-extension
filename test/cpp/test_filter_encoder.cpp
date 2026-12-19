@@ -1372,19 +1372,35 @@ int main() {
 		ASSERT_TRUE(ExpressionVocabulary::FunctionFor("%", {LogicalType::INTEGER, LogicalType::INTEGER}, why));
 		ASSERT_TRUE(!ExpressionVocabulary::FunctionFor("%", {LogicalType::INTEGER, LogicalType::INTEGER}, why,
 													   /*division_by_zero_errors=*/false));
+		// A product DuckDB caps at DECIMAL(18) is sent, cast to it by the caller (#515): the same overflow.
 		ASSERT_TRUE(
-			!ExpressionVocabulary::FunctionFor("*", {LogicalType::DECIMAL(10, 2), LogicalType::DECIMAL(10, 2)}, why));
+			ExpressionVocabulary::FunctionFor("*", {LogicalType::DECIMAL(10, 2), LogicalType::DECIMAL(10, 2)}, why));
 		ASSERT_TRUE(
 			ExpressionVocabulary::FunctionFor("*", {LogicalType::DECIMAL(9, 2), LogicalType::DECIMAL(9, 2)}, why));
 		ASSERT_TRUE(ExpressionVocabulary::FunctionFor("*", {LogicalType::INTEGER, LogicalType::INTEGER}, why));
 		// DuckDB caps at 18 only while the scale fits: (18,10)^2 is DECIMAL(36,20).
 		ASSERT_TRUE(
 			ExpressionVocabulary::FunctionFor("*", {LogicalType::DECIMAL(18, 10), LogicalType::DECIMAL(18, 10)}, why));
-		// Past 38 digits the server rounds the scale.
+		// Past 38 digits the server rounds the scale (measured): a product of more than 6 digits of scale, a sum whose
+		// scale and integral part pass 38 digits...
 		ASSERT_TRUE(
 			!ExpressionVocabulary::FunctionFor("*", {LogicalType::DECIMAL(19, 4), LogicalType::DECIMAL(19, 4)}, why));
 		ASSERT_TRUE(
-			!ExpressionVocabulary::FunctionFor("+", {LogicalType::DECIMAL(38, 10), LogicalType::DECIMAL(38, 10)}, why));
+			!ExpressionVocabulary::FunctionFor("+", {LogicalType::DECIMAL(38, 0), LogicalType::DECIMAL(38, 6)}, why));
+		// ... but not a product of at most 6 (q14's 100.00 * sum(…)), nor a sum whose two fit (DECIMAL(38,10) on both
+		// sides).
+		ASSERT_TRUE(
+			ExpressionVocabulary::FunctionFor("*", {LogicalType::DECIMAL(5, 2), LogicalType::DECIMAL(38, 4)}, why));
+		ASSERT_TRUE(
+			ExpressionVocabulary::FunctionFor("+", {LogicalType::DECIMAL(38, 10), LogicalType::DECIMAL(38, 10)}, why));
+		// An integer the server holds in another range -- reached through DuckDB's widening casts in the scan's
+		// filters (HUGEINT for a literal past BIGINT, an explicit cast to an unsigned type) -- is not computed there;
+		// tinyint is UTINYINT's range (review of #515).
+		ASSERT_TRUE(!ExpressionVocabulary::FunctionFor("*", {LogicalType::HUGEINT, LogicalType::HUGEINT}, why));
+		ASSERT_TRUE(!ExpressionVocabulary::FunctionFor("-", {LogicalType::USMALLINT, LogicalType::USMALLINT}, why));
+		ASSERT_TRUE(!ExpressionVocabulary::FunctionFor("+", {LogicalType::UBIGINT, LogicalType::UBIGINT}, why));
+		ASSERT_TRUE(ExpressionVocabulary::FunctionFor("+", {LogicalType::UTINYINT, LogicalType::UTINYINT}, why));
+		ASSERT_TRUE(ExpressionVocabulary::FunctionFor("+", {LogicalType::BIGINT, LogicalType::BIGINT}, why));
 		ASSERT_TRUE(
 			ExpressionVocabulary::FunctionFor("+", {LogicalType::DECIMAL(10, 2), LogicalType::DECIMAL(10, 2)}, why));
 	}
