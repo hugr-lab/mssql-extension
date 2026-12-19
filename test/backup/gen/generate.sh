@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain sets sets_many keys"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain sets sets_many keys stripe_tail"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -27,6 +27,10 @@
 # striped and, on 2025, ZSTD media, each set by its position -- positions.txt --, the pairs as sets_*_over; committed
 # under test/data/backup/sets, made by its generate.sh); sets_many.sql, 260 log backups in one file, more sets than its
 # last SFMB lists (sets 1, 9 and 260 compared; not committed);
+# stripe_tail.sql, a striped set's log tail (spec 101 part 4): a transaction held open across a full striped over two
+# files, a compressed one over three and a log backup over two, after changes committed inside the tail -- a tail of
+# about 1 MB over several small VLFs, every family holding units of each (run by default, its fulls compared under
+# recovery; committed under test/data/backup/stripe_tail, made by its generate.sh);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
 # _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
 # of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
@@ -140,7 +144,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain sets sets_many keys}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain sets sets_many keys stripe_tail}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1252,6 +1256,36 @@ for fixture in ${FIXTURES}; do
 			sets+=("sets_many_${n}|sets_many.trn")
 			positions+=("sets_many_${n}|${n}")
 		done
+		;;
+	stripe_tail)
+		# Spec 101 part 4: a striped set's tail (stripe_tail.sql). The transaction held open in the background, as
+		# open_tail's, its program's output to a log in /tmp, shown when it did not run.
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/stripe_tail.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/stripe_tail_open.sql
+		stripe_tail_failed() {	# $1 = what went wrong
+			echo "ERROR: the stripe_tail fixture $1; its log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/stripe_tail.log >&2 || true
+			exit 1
+		}
+		# Its 40 updates come after its 400 inserts: both made, the backups may start.
+		opened=""
+		for _ in $(seq 1 60); do
+			opened="$(scalar "SELECT COUNT(*) FROM bak_stripe_tail.dbo.wide WITH (READUNCOMMITTED) WHERE id > 1000 OR pad = 'open update'" || true)"
+			[ "${opened}" = 440 ] && break
+			sleep 1
+		done
+		[ "${opened}" = 440 ] || stripe_tail_failed "transaction did not make its changes in 60 s"
+		run_sql stripe_tail_backup.sql
+		left=""
+		for _ in $(seq 1 60); do
+			left="$(scalar "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE database_id = DB_ID('bak_stripe_tail') AND session_id <> @@SPID" || true)"
+			[ "${left}" = 0 ] && break
+			sleep 1
+		done
+		[ "${left}" = 0 ] || stripe_tail_failed "transaction did not end 60 s after it was asked to"
+		sets+=("stripe_tail_base|stripe_tail_base.bak" "stripe_tail|stripe_tail_1.bak,stripe_tail_2.bak"
+			"stripe_tail_x|stripe_tail_x_1.bak,stripe_tail_x_2.bak,stripe_tail_x_3.bak"
+			"stripe_tail_log|stripe_tail_log_1.trn,stripe_tail_log_2.trn")
 		;;
 	history_break)
 		# A full restored over its database between two fulls (review of #612): a new recovery fork.

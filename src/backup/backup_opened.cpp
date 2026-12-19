@@ -638,6 +638,33 @@ std::string OpenedHeaders::TdeLogRefusal() const {
 		   "), encrypted, and not decrypted yet (spec 087 E10)";
 }
 
+const RandomAccess &OpenedHeaders::LogStream() const {
+	if (families.size() == 1) {
+		return families.front()->Stream();
+	}
+	// Spec 101 part 4 (E2): made at the first read of the log, not at the open -- a family's MSTL blocks, one a VLF of
+	// its log, are read only by what reads the log.
+	std::lock_guard<std::mutex> guard(striped_lock_);
+	if (!striped_) {
+		std::vector<const RandomAccess *> streams;
+		std::vector<const MtfLayout *> layouts;
+		for (const auto &f : families) {
+			streams.push_back(&f->Stream());
+			layouts.push_back(&f->layout);
+		}
+		striped_.reset(new StripedLog(std::move(streams), std::move(layouts)));
+	}
+	return *striped_;
+}
+
+LogTailReader OpenedHeaders::LogTail() const {
+	const size_t header = LogBlockHeaderBytes(Set().software_major);
+	if (families.size() == 1) {
+		return LogTailReader(families.front()->Stream(), families.front()->layout, header);
+	}
+	return LogTailReader(static_cast<const StripedLog &>(LogStream()), header);
+}
+
 std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths) {
 	OpenedHeaders opened;
 	opened.own_files.reset(
@@ -1064,7 +1091,7 @@ RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
 		}
 		input.summaries.push_back(&e.Fuzzy(context));  // the log read whole once, its map with it
 		ChainFile f;
-		f.stream = &headers.families.front()->Stream();
+		f.stream = &headers.LogStream();  // a striped set's families dealt back into log order (spec 101 part 4)
 		f.map = &e.TailMap(context);
 		f.header_bytes = LogBlockHeaderBytes(set.software_major);
 		if (path.size() > 1) {
@@ -1230,7 +1257,8 @@ UnitRecords OpenedBackup::UnitRecordsOf(ClientContext &context) const {
 		ReservedBytes memory(BufferManager::GetBufferManager(context), "backup file \"" + headers_->Path(family.file) +
 																		   "\": a table's log records for its status");
 		memory.Hold(MapRecordCursor::MemoryBound(false));  // the judgement's own memory its caller holds (ShowingHold)
-		MapRecordCursor cursor(family.Stream(), map, LogBlockHeaderBytes(headers_->Set().software_major), units, false);
+		MapRecordCursor cursor(headers_->LogStream(), map, LogBlockHeaderBytes(headers_->Set().software_major), units,
+							   false);
 		LogRecord r;
 		uint64_t read = 0;
 		while (cursor.Next(r)) {
@@ -1248,7 +1276,7 @@ RecordStream OpenedBackup::TailRecordsOf(ClientContext &context) const {
 		ReservedBytes memory(BufferManager::GetBufferManager(context),
 							 "backup file \"" + headers_->Path(family.file) + "\": its log tail for its status");
 		memory.Hold(LOG_CURSOR_BYTES);	// the judgement's own memory its caller holds (ShowingHold)
-		LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(headers_->Set().software_major));
+		LogTailReader tail = headers_->LogTail();
 		LogTailCursor cursor(tail);
 		LogRecord r;
 		uint64_t read = 0;
@@ -1297,7 +1325,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	try {
 		const auto &set = headers_->Set();
 		try {
-			LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(set.software_major));
+			LogTailReader tail = headers_->LogTail();
 			// The cursor's chunk first, then the summary as it grows (D17; review of #591: built on the heap
 			// before anything charged for it). A log backup's whole log is read here: Ctrl-C ends it.
 			memory->Hold(LOG_CURSOR_BYTES);

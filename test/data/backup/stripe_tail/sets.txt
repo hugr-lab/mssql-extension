@@ -1,0 +1,4 @@
+stripe_tail_base|stripe_tail_base.bak
+stripe_tail|stripe_tail_1.bak,stripe_tail_2.bak
+stripe_tail_x|stripe_tail_x_1.bak,stripe_tail_x_2.bak,stripe_tail_x_3.bak
+stripe_tail_log|stripe_tail_log_1.trn,stripe_tail_log_2.trn

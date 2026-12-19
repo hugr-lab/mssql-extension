@@ -183,5 +183,69 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		} catch (FormatError &) {
 		}
 	}
+	// Spec 101 part 4: a striped set's log -- the input's first MSTL_HEADER_BYTES an MSTL block, whatever range it
+	// says, the rest the units its families hold: as one family (a stream of every unit) and as two (the first family's
+	// units, then the second's, each stream its share exactly, so the read is reached; a range the input cannot hold is
+	// laid out as one stream of what there is, which the shares refuse) -- read by a tail cursor, and read back whole
+	// and in odd pieces alike.
+	if (size >= MSTL_HEADER_BYTES + 2) {
+		MemoryAccess file("fuzz.bak", data, size);
+		const uint64_t body = size - MSTL_HEADER_BYTES - 2;	 // after the stream's 2-byte lead-in
+		LogRange range;
+		uint64_t units = 0, unit = 1;
+		try {
+			if (ReadLogRange(data, "fuzz", range)) {
+				unit = range.unit;
+				units = (range.end - range.start + unit - 1) / unit;
+			}
+		} catch (FormatError &) {
+		}
+		for (uint32_t families = 1; families <= 2; families++) {
+			std::vector<MtfLayout> layouts(families);
+			uint64_t at = MSTL_HEADER_BYTES;
+			for (uint32_t f = 0; f < families; f++) {
+				MtfBlock mstl;
+				mstl.type = "MSTL";
+				mstl.offset = 0;
+				mstl.header.assign(data, data + MSTL_HEADER_BYTES);
+				const uint64_t share = units > f ? (units - f - 1) / families + 1 : 0;
+				const bool fits = units && units <= body / unit;
+				MtfStream stream;
+				stream.id = "MQTL";
+				stream.data_offset = at;
+				stream.length = fits ? 2 + share * unit : (f == 0 ? body + 2 : 0);
+				if (stream.length) {
+					mstl.streams.push_back(stream);
+					at += share * unit;	 // the next family's lead-in overlaps this one's last bytes: it is not log
+				}
+				layouts[f].blocks.push_back(mstl);
+			}
+			try {
+				std::vector<const RandomAccess *> streams(families, &file);
+				std::vector<const MtfLayout *> layout_of;
+				for (const auto &l : layouts) {
+					layout_of.push_back(&l);
+				}
+				StripedLog log(streams, layout_of);
+				std::vector<uint8_t> whole(static_cast<size_t>(std::min<uint64_t>(log.Size(), 1u << 20)));
+				log.ReadAt(0, whole.data(), whole.size());
+				std::vector<uint8_t> part(whole.size());
+				for (size_t p = 0; p < whole.size(); p += 509) {
+					const size_t count = std::min<size_t>(777, whole.size() - p);
+					log.ReadAt(p, part.data() + p, count);
+				}
+				if (part != whole) {
+					abort();
+				}
+				LogTailReader tail(log, LogBlockHeaderBytes(16));
+				LogTailCursor cursor(tail);
+				LogRecord r;
+				while (cursor.Next(r)) {
+					Visit(r);
+				}
+			} catch (FormatError &) {
+			}
+		}
+	}
 	return 0;
 }

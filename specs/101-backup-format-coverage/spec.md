@@ -303,8 +303,9 @@ Results:
   Reading FILESTREAM values and memory-optimized tables is a later spec of its own.
 - **Part 3 -- QAT_DEFLATE.** Measure the container's flag word and a block's payload in software mode on 2022. If
   the payload is deflate (raw or zlib), decode it with DuckDB's bundled miniz; otherwise specify what it is.
-  Fixture: every form of `compression_*` under QAT_DEFLATE beside MS_XPRESS.
-- **Part 4 -- a striped set's log tail** (after spec 090's C2a merges: it reads the log through `LogRuns` /
+  Fixture: every form of `compression_*` under QAT_DEFLATE beside MS_XPRESS. *Measured 2026-12-19: no SQL Server on
+  Linux writes it* (§ Part 3 measured) -- a sample needs SQL Server on Windows; the owner decides how one is made.
+- **Part 4 -- a striped set's log tail** (*built 2026-12-19*: E2, § Part 4 as built) (after spec 090's C2a merges: it reads the log through `LogRuns` /
   `ReadLogBlockAt`, which this part changes). First, the experiment against fn_dump_dblog over a striped set:
   - how the families cut the tail;
   - padding sectors;
@@ -316,6 +317,91 @@ Results:
   container's or the database's key unwraps, measured against fn_dump_dblog over a TDE database's full and log
   backups. Recovery and log versions then work for TDE databases as for any other.
 
+## Part 3 measured (2026-12-19): QAT_DEFLATE is not written on Linux
+
+On a throwaway container of 2022 (16.0.4305.5) and of 2025 (17.0.5035.5), the pinned images:
+- `sys.dm_server_accelerator_status`: accelerator QAT, mode NONE, `mode_reason_desc`
+  `NONE_HARDWARE_OFFLOAD_LINUX_NOT_SUPPORTED`, `accelerator_hardware_detected` 0, no library version.
+- `ALTER SERVER CONFIGURATION SET HARDWARE_OFFLOAD = ON (ACCELERATOR = QAT, MODE = SOFTWARE)` is taken (configuration 0x1,
+  mode 0x1) and in use after a restart (`config_in_use` 1), the mode still NONE for the same reason.
+- `BACKUP DATABASE … WITH COMPRESSION (ALGORITHM = QAT_DEFLATE)`: error 17441, *This operation requires Intel(R)
+  QuickAssist Technology (QAT) libraries to be loaded*, before and after the restart, on both.
+
+So a QAT_DEFLATE backup comes only from SQL Server 2022+ on Windows (its software mode needs QATzip / ISA-L, which
+the Windows build loads), and no fixture can be made by generate.sh, whose servers are Linux containers. Part 3 waits
+for a sample made on Windows -- synthetic, by a script of ours (T4) -- and the owner's choice of how. It stays refused
+by name meanwhile.
+
+## E2 -- a striped set's log (2026-12-19, SQL Server 2022 16.0.4305.5; 2019 15.0.4500.2 and 2025 17.0.5035.5 too)
+
+Backups taken under a workload (the load fixture's, three sessions) and with a transaction held open (the stripe_tail
+fixture), striped over one to four files, plain and compressed, with `MAXTRANSFERSIZE` 64 KB / `BUFFERCOUNT` 2 and with
+the defaults, of a database with 32 MB VLFs and of one with 0.5-1 MB VLFs (so a tail crosses VLFs); the families'
+sectors matched against the log file's (`sys.dm_db_log_info` gives each VLF's offset in it), and the reader's records
+against `fn_dump_dblog` over the same files.
+- **Each family carries one MSTL block per VLF of the log**, the same bytes in every family, then an MQTL stream. The
+  MSTL's fields: u32 @56 the unit (65536 in every backup measured), u64 @60 / @68 the range's start and end as offsets in
+  the log file, u32 @92 the VLF's sequence number, u32 @96 its size, u64 @104 its offset in the log file. MSTL blocks of
+  VLF 0 (with no such range) describe the data files' ranges, not log. A set of one family has them too.
+- **The range is cut into units of that size, dealt in turn from the first family**: unit j to family j mod N (by
+  FamilySequenceNumber), its (j div N)-th unit in that family's MQTL stream for the range (after the stream's 2-byte
+  lead-in, 0). Each VLF starts again at the first family. The range's last unit is padded with zeros to the unit; a family
+  with no unit of a range has its MSTL block and no MQTL stream (`d2_full`: a tail of one unit, the second family none).
+  A unit does not follow block boundaries: a log block runs on in the next family. The "padding sectors" spec 090 D11
+  noted (2026-12-06) are the log's own sectors of spaces (a char(2000) row's), matched where they were not; units are
+  64 KB whatever `MAXTRANSFERSIZE` is.
+- **The range**: the first VLF's from the tail's first block (FirstLSN's), every later one's from sector 16 (its 8 KB
+  header) to its end, the last to the block at LastLSN (excluded). A log backup is laid out the same way.
+- **Put back by this rule, the log is the log file's byte for byte**: nine fulls of one to four families (a tail of 32 to
+  1981 sectors over one or two VLFs), and two striped log backups of 14 and 18 VLFs whose blocks chain without a gap
+  (675k and 957k records).
+- **The reader before part 4** read the first family's streams alone: a tail longer than one unit failed with an error
+  naming a log block (`two records at 8224`), the next family's part of a block read as the rest of it.
+
+## Part 4 as built (2026-12-19)
+
+- `StripedLog` (backup_log_tail, DuckDB-free): a `RandomAccess` over the families' streams (a container's data set, so
+  compressed and encrypted families alike), from their MSTL blocks (`ReadLogRange`) -- every family's list the same,
+  each range's stream holding exactly its share of units, else a FormatError naming the family's file. The walk keeps
+  an MSTL's first 112 bytes with its header (`MSTL_HEADER_BYTES`), so the ranges cost no read of their own (a remote
+  log backup of hundreds of VLFs: no read a VLF and family). An empty range (start = end: not seen, but a tail whose
+  LastLSN opens a VLF could name one) is taken when no family holds a unit of it, and passed over. Its address space
+  is the ranges one after another; a read of more units than families reads each family's units of a range at once
+  and deals them out (one request a family, not one a unit, where nothing reads ahead); `ReadInOrder` asks each
+  family to read its own parts in order (`StripedReadsAhead`) with a share of one stream's bound
+  (`RandomAccess::ReadInOrderAmong`: `BoundFile`'s waves a `readers`-th as long, at least a piece), so a striped log
+  holds no more ahead than one file would. Per family the reads never go back because a unit (64 KB) is longer than
+  any log block (60 KB). `LogTailReader(const StripedLog &, …)` takes its ranges as the spans. A read's errors name
+  an offset in this address space (its name says so: "x_1.bak (the log of its 2 families, in log order)").
+- `OpenedHeaders::LogStream()` / `LogTail()`: the first family's stream and MQTL streams for a set of one family, as
+  before; the `StripedLog`, made at the first read of the log under a lock, for several. Every reader of the log goes
+  through them: D11's summary (`Fuzzy`), `TailRecordsOf`, `UnitRecordsOf` (the log map's positions are offsets in
+  `LogStream()`), restore mode's `RecoveryInput` (a log version's chain: a striped log backup's `ChainFile.stream`),
+  and the record listing. `LogRuns`, `ReadLogBlockAt`, `LogTailCursor`, `MapRecordCursor` and `ChainFile` are
+  unchanged (sent to spec 090's session first).
+- A set of one family keeps its old path (its MQTL streams in file order, padding ended by a zero header): measured on
+  every version by the oracle lane. The MSTL rule holds for one family too (E2), not used there.
+- Tests: C++ (`test_backup_log_tail`): a synthetic striped log of three families and three ranges (one padded, one
+  empty) read whole and in pieces across units, families and ranges (a few units, and more than the families), the
+  ranges kept by the walk and read alike, its reads ahead per family with their share, and the refusals: a range
+  that differs, a stream short, long or missing, an encrypted one, one or an MSTL past the file's end, a unit not in
+  sectors, a range past its VLF, ranges out of order, none, no families or not a layout each. The fixture read
+  through `StripedLog` (2650 records, `fn_dump_dblog`'s count and bounds) where the first family alone fails. SQL
+  (`mssql_backup_stripe_tail.test`, three lanes): the records of the plain, compressed and log backups (fn_dump_dblog's
+  counts and bounds), the transactions, D11's status, restore mode over both fulls (210 rows, the database's after the
+  rollback), a log version over a striped log backup, and a family with a moved range refused by name. Fuzz
+  (`fuzz_backup_log`): an MSTL block and its units as one family and as two, laid out to the shares the range gives
+  so the read is reached; a seed from log.trn's.
+- The review (fresh context): no correctness bug; the read-ahead bound shared, the ranges kept by the walk, reads
+  coalesced, an empty range taken, the comments and the claims above corrected, the fixture's poll waiting for the
+  open transaction's updates too (the committed fixture has them all: 400 inserts, 40 updates). Not changed: errors
+  name the striped address space's offset, not a family's file and offset -- the cursor and `ReadLogBlockAt` compose
+  them, and mapping them is a change to spec 090's functions.
+- The oracle lane: the fixture is generated on every version (run by default), its fulls compared under recovery with
+  RESTORE (`compare_rows.sh` RECOVERY), every set's log with `fn_dump_dblog` (LOG_SETS). Run locally on 2022: six sets
+  equal. On 2019 and 2025 (throwaway containers) the three striped sets equal `fn_dump_dblog` record for record and the
+  recovered table the database's; 2017's image does not start under emulation here -- the lane's.
+
 ## Tasks
 
 1. Part 1 (≈ 4 d), **done 2026-12-18** (§ Part 1 as built):
@@ -326,8 +412,9 @@ Results:
    - D3 per DQ-1;
    - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
 2. Part 2: measure, then specify and build step 1 (≈ 1-2 d).
-3. Part 3: measure, then build (≈ 2-3 d).
-4. Part 4, after C2a (≈ 1 w).
+3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); waits for a
+   sample from Windows.
+4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).
 5. Part 5, after C2a (estimate after E10 is read again).
 
 ## References

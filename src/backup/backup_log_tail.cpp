@@ -198,6 +198,252 @@ LogTailReader::LogTailReader(const RandomAccess &stream, const MtfLayout &layout
 	}
 }
 
+LogTailReader::LogTailReader(const StripedLog &log, size_t block_header) : stream_(log), block_header_(block_header) {
+	for (const auto &r : log.Ranges()) {
+		spans_.push_back(Span{r.at, r.length});
+		bytes_ += r.length;
+	}
+}
+
+bool ReadLogRange(const uint8_t *bytes, const std::string &where, LogRange &out) {
+	ByteReader r(bytes, MSTL_HEADER_BYTES, "an MSTL block");
+	LogRange range;
+	range.vlf = r.U32(92);
+	if (range.vlf == 0) {
+		return false;
+	}
+	range.unit = r.U32(56);
+	range.start = r.U64(60);
+	range.end = r.U64(68);
+	range.vlf_size = r.U32(96);
+	range.vlf_begin = r.U64(104);
+	const std::string vlf = "VLF " + std::to_string(range.vlf) + "'s log range";
+	if (range.unit == 0 || range.unit % SECTOR != 0) {
+		throw FormatError(where + ": " + vlf + " is cut into units of " + std::to_string(range.unit) +
+						  " bytes, not a whole number of sectors");
+	}
+	// An empty range (start = end: not seen, but a tail whose LastLSN opens a VLF could name it) is taken; its
+	// families must hold no unit of it.
+	if (range.end < range.start || range.start < range.vlf_begin || range.end - range.vlf_begin > range.vlf_size ||
+		(range.start - range.vlf_begin) % SECTOR != 0 || (range.end - range.vlf_begin) % SECTOR != 0) {
+		throw FormatError(where + ": " + vlf + ", " + std::to_string(range.start) + " .. " + std::to_string(range.end) +
+						  ", is not in sectors within the VLF's " + std::to_string(range.vlf_size) + " bytes at " +
+						  std::to_string(range.vlf_begin));
+	}
+	out = range;
+	return true;
+}
+
+StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<const MtfLayout *> layouts)
+	: streams_(std::move(streams)) {
+	const size_t n = streams_.size();
+	if (n == 0 || layouts.size() != n) {
+		throw FormatError("a striped set's log: " + std::to_string(n) + " families and " +
+						  std::to_string(layouts.size()) + " layouts");
+	}
+	name_ = streams_.front()->Name() + " (the log of its " + std::to_string(n) + " families, in log order)";
+	// Each family's ranges in file order, with its MQTL stream for each (null where it holds no unit).
+	std::vector<std::vector<std::pair<LogRange, const MtfStream *>>> listed(n);
+	for (size_t f = 0; f < n; f++) {
+		const RandomAccess &file = *streams_[f];
+		const std::string where = "backup file \"" + file.Name() + "\"";
+		for (const auto &block : layouts[f]->blocks) {
+			if (block.type != "MSTL") {
+				continue;
+			}
+			// The range as the walk kept it with the block's header; read here only for a layout made otherwise.
+			uint8_t read[MSTL_HEADER_BYTES];
+			const uint8_t *bytes = block.header.data();
+			if (block.header.size() < MSTL_HEADER_BYTES) {
+				if (block.offset > file.Size() || file.Size() - block.offset < MSTL_HEADER_BYTES) {
+					throw FormatError(where + ": the MSTL block at " + std::to_string(block.offset) +
+									  " runs past the file's end");
+				}
+				file.ReadAt(block.offset, read, MSTL_HEADER_BYTES);
+				bytes = read;
+			}
+			LogRange range;
+			if (!ReadLogRange(bytes, where + ", the MSTL block at " + std::to_string(block.offset), range)) {
+				continue;
+			}
+			const MtfStream *units = block.Stream("MQTL");
+			if (units && units->length <= 2) {
+				units = nullptr;
+			}
+			if (units && units->encryption != 0) {
+				throw FormatError(where + ": an encrypted log stream (spec 087)");
+			}
+			if (units && (units->data_offset > file.Size() || file.Size() - units->data_offset < units->length)) {
+				throw FormatError(where + ": a log stream at " + std::to_string(units->data_offset) +
+								  " runs past the file's end");
+			}
+			listed[f].emplace_back(range, units);
+		}
+	}
+	const std::string first = "backup file \"" + streams_.front()->Name() + "\"";
+	if (listed.front().empty()) {
+		throw FormatError(first + ": a striped set whose log names no range (no MSTL block of a VLF)");
+	}
+	auto same = [](const LogRange &a, const LogRange &b) {
+		return a.unit == b.unit && a.start == b.start && a.end == b.end && a.vlf == b.vlf && a.vlf_size == b.vlf_size &&
+			   a.vlf_begin == b.vlf_begin;
+	};
+	for (size_t i = 0; i < listed.front().size(); i++) {
+		const LogRange &log = listed.front()[i].first;
+		if (i > 0) {
+			const LogRange &before = listed.front()[i - 1].first;
+			if (log.vlf < before.vlf || (log.vlf == before.vlf && log.start < before.end)) {
+				throw FormatError(first + ": VLF " + std::to_string(log.vlf) + "'s log range follows VLF " +
+								  std::to_string(before.vlf) + "'s, not in log order");
+			}
+		}
+		Range range;
+		range.log = log;
+		range.at = size_;
+		range.length = log.end - log.start;
+		range.units_at.assign(n, 0);
+		const uint64_t count = (range.length + log.unit - 1) / log.unit;
+		for (size_t f = 0; f < n; f++) {
+			const std::string where = "backup file \"" + streams_[f]->Name() + "\"";
+			if (listed[f].size() != listed.front().size() || !same(listed[f][i].first, log)) {
+				throw FormatError(where + ": its log ranges (MSTL blocks) are not those of " + first +
+								  ", the set's first family");
+			}
+			// Unit j is family j mod n's: this family's share of the range's units, the last padded.
+			const uint64_t share = count > f ? (count - f - 1) / n + 1 : 0;
+			const MtfStream *units = listed[f][i].second;
+			const uint64_t held = units ? units->length - 2 : 0;
+			if (held != share * log.unit) {
+				throw FormatError(where + ": VLF " + std::to_string(log.vlf) + "'s log stream holds " +
+								  std::to_string(held) + " bytes, not its " + std::to_string(share) + " units of " +
+								  std::to_string(log.unit) + " (a range of " + std::to_string(count) +
+								  " units dealt to " + std::to_string(n) + " families)");
+			}
+			if (units) {
+				range.units_at[f] = units->data_offset + 2;	 // past the 2-byte lead-in (§ Rules, MTF)
+			}
+		}
+		if (range.length) {	 // an empty range holds nothing to read
+			size_ += range.length;
+			ranges_.push_back(std::move(range));
+		}
+	}
+}
+
+const StripedLog::Range &StripedLog::RangeAt(uint64_t offset) const {
+	auto next =
+		std::upper_bound(ranges_.begin(), ranges_.end(), offset, [](uint64_t at, const Range &r) { return at < r.at; });
+	return *(next - 1);	 // offset < size_, so a range starts at or before it
+}
+
+StripedLog::Piece StripedLog::Locate(uint64_t offset, uint64_t count) const {
+	const Range &r = RangeAt(offset);
+	const uint64_t pos = offset - r.at;
+	const uint64_t unit = r.log.unit;
+	const uint64_t j = pos / unit;
+	const uint64_t within = pos % unit;
+	const size_t n = streams_.size();
+	Piece piece;
+	piece.family = static_cast<size_t>(j % n);
+	piece.at = r.units_at[piece.family] + (j / n) * unit + within;
+	piece.length = std::min(count, std::min(unit - within, r.length - pos));
+	return piece;
+}
+
+void StripedLog::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
+	if (offset > size_ || count > size_ - offset) {
+		throw FormatError("backup file \"" + name_ + "\": a read of " + std::to_string(count) + " bytes at " +
+						  std::to_string(offset) + " runs past the log's " + std::to_string(size_) + " bytes");
+	}
+	const uint64_t n = streams_.size();
+	std::vector<uint8_t> held;
+	while (count) {
+		const Range &r = RangeAt(offset);
+		const uint64_t unit = r.log.unit;
+		const uint64_t pos = offset - r.at;
+		const uint64_t take = std::min<uint64_t>(count, r.length - pos);
+		const uint64_t first = pos / unit, last = (pos + take - 1) / unit;
+		if (last - first < n) {
+			// A family holds one unit of it at most: each piece read where it lies.
+			for (uint64_t at = offset; at < offset + take;) {
+				const Piece piece = Locate(at, offset + take - at);
+				streams_[piece.family]->ReadAt(piece.at, dest + (at - offset), piece.length);
+				at += piece.length;
+			}
+		} else {
+			// A family's units of it lie one after another in its stream: one read a family, dealt out unit by unit
+			// (a remote family not read ahead pays a request a family, not one a unit).
+			for (uint64_t f = 0; f < n; f++) {
+				const uint64_t j0 = first + (f + n - first % n) % n;  // its first unit at or after `first`
+				const uint64_t j1 = last - (last % n + n - f) % n;	  // its last at or before `last`
+				const uint64_t from = j0 == first ? pos % unit : 0;
+				const uint64_t until = j1 == last ? (pos + take - 1) % unit + 1 : unit;
+				const uint64_t length = (j1 / n - j0 / n) * unit + until - from;
+				held.resize(static_cast<size_t>(length));
+				streams_[f]->ReadAt(r.units_at[f] + (j0 / n) * unit + from, held.data(), static_cast<size_t>(length));
+				for (uint64_t j = j0; j <= j1; j += n) {
+					const uint64_t lo = j == first ? pos % unit : 0;
+					const uint64_t hi = j == last ? (pos + take - 1) % unit + 1 : unit;
+					std::memcpy(dest + (j * unit + lo - pos), held.data() + ((j / n - j0 / n) * unit + lo - from),
+								static_cast<size_t>(hi - lo));
+				}
+			}
+		}
+		offset += take;
+		dest += take;
+		count -= static_cast<size_t>(take);
+	}
+}
+
+//! A striped log's reads ahead: each family's own, told the parts of the log its stream holds, in order, and given a
+//! share of one stream's bound (ReadInOrderAmong), so the set together reads no further ahead than one file would.
+//! "In order" per family holds because a unit (64 KB) is longer than any log block (60 KB): the cursor's re-read of a
+//! block a chunk cut goes back within one unit, never into a family's earlier one.
+class StripedReadsAhead : public InOrderReads {
+public:
+	StripedReadsAhead(const StripedLog &log, uint64_t from, uint64_t to) : log_(log), ahead_(log.streams_.size()) {
+		const size_t n = log.streams_.size();
+		std::vector<uint64_t> low(n, UINT64_MAX), high(n, 0);
+		for (uint64_t at = from; at < to;) {
+			const auto piece = log.Locate(at, to - at);
+			low[piece.family] = std::min(low[piece.family], piece.at);
+			high[piece.family] = std::max(high[piece.family], piece.at + piece.length);
+			at += piece.length;
+		}
+		uint32_t readers = 0;
+		for (size_t f = 0; f < n; f++) {
+			readers += low[f] < high[f] ? 1 : 0;
+		}
+		for (size_t f = 0; f < n; f++) {
+			if (low[f] < high[f]) {
+				ahead_[f] = log.streams_[f]->ReadInOrderAmong(low[f], high[f], readers);
+			}
+		}
+	}
+	void Before(uint64_t offset, uint64_t count) override {
+		const uint64_t end = std::min(offset + count, log_.size_);
+		for (uint64_t at = offset; at < end;) {
+			const auto piece = log_.Locate(at, end - at);
+			if (ahead_[piece.family]) {
+				ahead_[piece.family]->Before(piece.at, piece.length);
+			}
+			at += piece.length;
+		}
+	}
+
+private:
+	const StripedLog &log_;
+	std::vector<std::unique_ptr<InOrderReads>> ahead_;
+};
+
+std::unique_ptr<InOrderReads> StripedLog::ReadInOrder(uint64_t from, uint64_t to) const {
+	to = std::min(to, size_);
+	if (from >= to) {
+		return nullptr;
+	}
+	return std::unique_ptr<InOrderReads>(new StripedReadsAhead(*this, from, to));
+}
+
 std::vector<LogElement> RowLogElements(const LogRecord &record, const std::string &where) {
 	std::vector<LogElement> elements;
 	const size_t fixed = record.fixed_length;

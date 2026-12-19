@@ -141,7 +141,10 @@ static MtfBlock ReadBlockHeader(const RandomAccess &file, uint64_t offset, bool 
 		throw FormatError(Where(file, offset) + ": the " + block.type + " block's first stream (" +
 						  std::to_string(block.first_event) + ") lies inside its own header");
 	}
-	const size_t header_size = (block.first_event == 0 || !KeepsHeader(block.type)) ? DBLK_HEADER : block.first_event;
+	size_t header_size = (block.first_event == 0 || !KeepsHeader(block.type)) ? DBLK_HEADER : block.first_event;
+	if (block.type == "MSTL" && block.first_event >= MSTL_HEADER_BYTES) {
+		header_size = MSTL_HEADER_BYTES;  // its log range, read with the header (spec 101 part 4)
+	}
 	block.header =
 		header_size == DBLK_HEADER ? std::move(common) : ReadExact(file, offset, header_size, "a descriptor block");
 	return block;

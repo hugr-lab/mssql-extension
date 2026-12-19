@@ -35,7 +35,9 @@ FROM mssql_backup_info('/backups/sales_full.bak');
   backup the disk's sector size. `MAXTRANSFERSIZE`, `BUFFERCOUNT` and `MIRROR TO` copies
   read alike.
 - **Striped backups** (`BACKUP … TO DISK = 'a.bak', DISK = 'b.bak'`): pass every file of the set,
-  as a list or a glob, in any order.
+  as a list or a glob, in any order. Their log too -- a full's or a differential's tail, a log backup's whole log --,
+  which SQL Server splits between the files in 64 KB units: it is put back from all of them, for restore mode, the
+  fuzzy status and the log functions alike.
 - **Files holding several backup sets** (`BACKUP … WITH NOINIT`, the default for a file that exists, as maintenance
   plans write them), plain, compressed or striped: each set by its position, RESTORE's `FILE = n`
   ([below](#files-of-several-backup-sets)).
@@ -757,7 +759,8 @@ The oracle lane compares every record with `fn_dump_dblog` over the same files o
 
 Over object storage the log is read ahead of its parsing: two waves of up to 128 MiB each (a sixteenth of
 `memory_limit` at most), the next fetched while this one is parsed and held in DuckDB's external file cache until
-the reads pass it, whatever the log's length. It needs a remote file whose reads that cache keeps (on by default);
+the reads pass it, whatever the log's length; a striped backup's files share those two waves, each a
+part of them (at least a 2 MiB piece each). It needs a remote file whose reads that cache keeps (on by default);
 with the cache off, DuckDB's `threads` at 1, or a scan's `max_threads := 1`, the log is read one chunk at a time. Measured on a 531 MB log
 backup behind 100 ms each way: its transactions listed in 4.8 s, 31.6 s before.
 The waves stay pinned while a consumer of `mssql_backup_transaction_records` is slow between its chunks: up to an

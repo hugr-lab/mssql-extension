@@ -231,6 +231,8 @@ public:
 	//! file (its ReadInOrder), told where the chain's reads start as they move on (FileAtOrBefore); null where the file
 	//! reads nothing ahead.
 	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
+	//! Spec 101 part 4: as ReadInOrder, the file asked for a `readers`-th of its read ahead (a striped log's family).
+	std::unique_ptr<InOrderReads> ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const override;
 	//! The chain as the stream was made (its checkpoints bound the spans; nothing adds to them).
 	BlockChain Chain() const {
 		return chain_;

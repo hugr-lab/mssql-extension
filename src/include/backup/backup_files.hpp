@@ -153,6 +153,9 @@ public:
 	//! Else null. Lives in the statement that read it, on the thread whose files are bound; going, it cancels the
 	//! fetches not started and waits for the others (at most one piece a thread of the pool).
 	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
+	//! Spec 101 part 4: as ReadInOrder, its waves a `readers`-th as long (at least a piece), for a family of a striped
+	//! log read beside the others.
+	std::unique_ptr<InOrderReads> ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const override;
 
 private:
 	const FileBinding &Binding() const;
