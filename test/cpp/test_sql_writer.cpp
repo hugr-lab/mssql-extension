@@ -628,6 +628,19 @@ int main() {
 	ExpectVeto("SELECT amount + '0.1' AS x FROM t LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE amount * '2' > 1 LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE id + '5' > 1 LIMIT 1");
+	// ... or where an overload over a temporal type makes the call ambiguous, a binder error (reviews of #817).
+	ExpectVeto("SELECT '5' - id AS x FROM t LIMIT 1");	   // -(DATE, INTEGER)
+	ExpectVeto("SELECT big * '5' AS x FROM u LIMIT 1");	   // *(BIGINT, INTERVAL)
+	ExpectVeto("SELECT '5' * big AS x FROM u LIMIT 1");	   // *(INTERVAL, BIGINT)
+	ExpectVeto("SELECT '5' / id AS x FROM t LIMIT 1");	   // /(INTERVAL, DOUBLE)
+	ExpectVeto("SELECT '5' / ratio AS x FROM t LIMIT 1");  // beside a double too
+	// Bound as the peer's type there (`x / '5'` as DOUBLE): sent.
+	ExpectSql("SELECT id - '5' AS x FROM t LIMIT 1", "SELECT TOP (1) ([id] - @p0) AS [x] FROM [dbo].[t]");
+	ExpectSql("SELECT '5' * id AS x FROM t LIMIT 1", "SELECT TOP (1) (@p0 * [id]) AS [x] FROM [dbo].[t]");
+	ExpectSql("SELECT big + '5' AS x FROM u LIMIT 1", "SELECT TOP (1) ([big] + @p0) AS [x] FROM [dbo].[u]");
+	ExpectSql("SELECT '5' - big AS x FROM u LIMIT 1", "SELECT TOP (1) (@p0 - [big]) AS [x] FROM [dbo].[u]");
+	ExpectSql("SELECT id / '5' AS x FROM t LIMIT 1",
+			  "SELECT TOP (1) (CAST([id] AS float) / NULLIF(CAST(@p0 AS float), 0)) AS [x] FROM [dbo].[t]");
 	// #515: in DuckDB's type -- a product DuckDB caps at DECIMAL(18) cast to it, an int beside a decimal
 	// DECIMAL(10,0), 2.5 its own DECIMAL(2,1).
 	for (const auto &pushed : std::vector<std::pair<std::string, std::string>>{

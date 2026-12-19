@@ -212,6 +212,72 @@ SELECT typeof(v), (SELECT list((id, v) ORDER BY id) FROM str_int_on) IS NOT DIST
 ----
 INTEGER	true	true
 
+# Every other form an overload over a temporal type makes ambiguous is a binder error here, not an answer from the
+# server: `'5' - i` (-(DATE, INTEGER)), `b * '5'` (*(BIGINT, INTERVAL)), `'5' / i` (/(INTERVAL, DOUBLE)).
+statement error
+SELECT '5' - i FROM dcw.dbo.dect ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT '5' - i FROM dect_local ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT b * '5' FROM dcw.dbo.dect ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT b * '5' FROM dect_local ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT '5' / i FROM dcw.dbo.dect ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT '5' / i FROM dect_local ORDER BY id LIMIT 1;
+----
+Binder Error
+
+# `'5' - b` is BIGINT in DuckDB as on the server: sent.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE str_big_on AS SELECT id, '5' - b AS v FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+query III
+SELECT typeof(v), (SELECT list((id, v) ORDER BY id) FROM str_big_on) IS NOT DISTINCT FROM (SELECT list((id, '5' - b) ORDER BY id) FROM dect_local), dect_sent('% - [b])%') > 0 FROM str_big_on LIMIT 1;
+----
+BIGINT	true	true
+
+# `+` beside a smallint, a bigint, a tinyint (UTINYINT), and `%` beside an int, are the column's type in DuckDB as on
+# the server: sent, over the rows where they fit.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE str_add_on AS SELECT id, s + '5' AS a, b + '5' AS c, t + '5' AS e, i % '5' AS m FROM dcw.dbo.dect WHERE id IN (2, 4, 5, 6) ORDER BY id LIMIT 10;
+
+query IIIIIII
+SELECT typeof(a), typeof(c), typeof(e), typeof(m), (SELECT list((id, a, c, e, m) ORDER BY id) FROM str_add_on) IS NOT DISTINCT FROM (SELECT list((id, s + '5', b + '5', t + '5', i % '5') ORDER BY id) FROM dect_local WHERE id IN (2, 4, 5, 6)), dect_sent('%([s] + %') > 0, dect_sent('%([i] %') > 0 FROM str_add_on LIMIT 1;
+----
+SMALLINT	BIGINT	UTINYINT	INTEGER	true	true	true
+
+# Past the type both overflow: tinyint 255 + 5 is the server's 8115, DuckDB's UINT8 overflow.
+statement error
+SELECT t + '5' FROM dcw.dbo.dect WHERE id = 1 ORDER BY id LIMIT 1;
+----
+
+statement error
+SELECT t + '5' FROM dect_local WHERE id = 1 ORDER BY id LIMIT 1;
+----
+
 # The scan's filters: DuckDB widens a product's factors to its width when their internal types differ; the factors go
 # as they are only where the server computes them in DuckDB's type (a column, a product cast to it) and one stays a
 # decimal (review of #817). `(i + d) * r`: the sum is one digit wider on the server, whose product would pass 38 digits

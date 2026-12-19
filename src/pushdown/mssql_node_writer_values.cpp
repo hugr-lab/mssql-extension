@@ -653,6 +653,12 @@ bool NodeWriter::WriteCase(const CaseExpression &expr, Operand &out) {
 	return true;
 }
 
+//! A string literal (`'5'`), not a typed one.
+static bool IsStringLiteral(const ParsedExpression &expr) {
+	return expr.GetExpressionClass() == ExpressionClass::CONSTANT &&
+		   expr.Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING;
+}
+
 bool NodeWriter::WriteDivide(const FunctionExpression &fn, Operand &out) {
 	std::vector<Operand> operands(2);
 	for (idx_t i = 0; i < 2; i++) {
@@ -662,6 +668,11 @@ bool NodeWriter::WriteDivide(const FunctionExpression &fn, Operand &out) {
 	}
 	if (operands[0].constant && operands[1].constant) {
 		return Veto("division of two constants " + fn.ToString());
+	}
+	if (operands[0].constant && IsStringLiteral(*operands[0].constant)) {
+		// `'5' / x` is a binder error beside every number but a FLOAT (ambiguous with `/(INTERVAL, DOUBLE)`), and a
+		// FLOAT beside one (measured on 2.0.1); `x / '5'` is DOUBLE, as written here (review of #817).
+		return Veto("string constant " + operands[0].constant->ToString() + " divided");
 	}
 	if (predicate_depth_ > 0) {
 		// A zero divisor gives inf / NaN here and NULL there: recorded for a
@@ -814,22 +825,38 @@ bool NodeWriter::BindOwnTypedConstant(Operand &constant) {
 	return true;
 }
 
+//! Whether DuckDB binds a string literal in `op` beside the exact numeric `peer` as the peer's type, as BindConstant
+//! types it (measured on 2.0.1 over SMALLINT, INTEGER, BIGINT, UTINYINT and DECIMAL, the literal on either side of
+//! `+ - * %`). Where an overload over a temporal type matches the peer as well, the call is ambiguous, a binder error:
+//! `i + '5'` (`+(INTEGER, DATE)`) and `'5' + i` (`+(DATE, INTEGER)`), `'5' - i` (`-(DATE, INTEGER)`), `b * '5'`
+//! (`*(BIGINT, INTERVAL)`) and `'5' * b` (`*(INTERVAL, BIGINT)`); beside a decimal DuckDB computes in DOUBLE
+//! (`d + '0.1'` is 0.15000000000000002 for 0.05) or refuses (`d * '2'`). The server computes each exactly in the
+//! peer's type (reviews of #817). Any other type is not taken.
+static bool StringLiteralTakesPeerType(const std::string &op, const LogicalType &peer, bool literal_left) {
+	switch (peer.id()) {
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::SMALLINT:
+		return true;
+	case LogicalTypeId::INTEGER:
+		return op != "+" && !(op == "-" && literal_left);
+	case LogicalTypeId::BIGINT:
+		return op != "*";
+	default:
+		return false;
+	}
+}
+
 // A constant operand of `+ - * %` typed as DuckDB types it: from the other one, or its own (TakesItsOwnType).
 bool NodeWriter::BindArithmeticConstant(const FunctionExpression &fn, Operand &left, Operand &right) {
 	if (left.constant && right.constant) {
 		return Veto("arithmetic on two constants " + fn.ToString());
 	}
-	const bool modulo = fn.FunctionName().GetIdentifierName() == "%";
-	const auto bind = [&](const Operand &peer, Operand &constant) {
-		// A string literal beside an integer DuckDB binds as that integer (`i - '5'` is INTEGER), as BindConstant types
-		// it; beside a decimal it computes in DOUBLE (`d + '0.1'` is 0.15000000000000002 for 0.05) or refuses
-		// (`d * '2'`), and `i + '5'` is ambiguous with `+(INTEGER, DATE)`, a binder error -- where the server would
-		// compute exactly in the peer's type (review of #817; measured on 2.0.1).
-		if (peer.kind == ComparableKind::ExactNumeric &&
-			constant.constant->GetExpressionClass() == ExpressionClass::CONSTANT &&
-			constant.constant->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
-			(peer.type.id() == LogicalTypeId::DECIMAL || fn.FunctionName().GetIdentifierName() == "+")) {
-			return Veto("string constant " + constant.constant->ToString() + " in arithmetic beside " +
+	const auto &name = fn.FunctionName().GetIdentifierName();
+	const bool modulo = name == "%";
+	const auto bind = [&](const Operand &peer, Operand &constant, bool constant_left) {
+		if (peer.kind == ComparableKind::ExactNumeric && IsStringLiteral(*constant.constant) &&
+			!StringLiteralTakesPeerType(name, peer.type, constant_left)) {
+			return Veto("string constant " + constant.constant->ToString() + " in " + name + " beside " +
 						peer.type.ToString());
 		}
 		if (!modulo && TakesItsOwnType(peer, constant)) {
@@ -837,10 +864,10 @@ bool NodeWriter::BindArithmeticConstant(const FunctionExpression &fn, Operand &l
 		}
 		return BindConstant(peer, constant, true);
 	};
-	if (left.constant && !bind(right, left)) {
+	if (left.constant && !bind(right, left, true)) {
 		return false;
 	}
-	if (right.constant && !bind(left, right)) {
+	if (right.constant && !bind(left, right, false)) {
 		return false;
 	}
 	return true;
