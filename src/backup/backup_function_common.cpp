@@ -250,6 +250,33 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 	return coverage.Covered() ? "recovered" : std::string();
 }
 
+bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
+					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows) {
+	if (t.shape == TableShape::Columnstore || !t.row_count_known || !stage->rows || !stage->row_counts) {
+		return false;
+	}
+	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
+	if (!table || !CoverageOf(*stage, table.get(), t).Covered()) {
+		return false;
+	}
+	int64_t sum = t.row_count;
+	for (const auto &u : t.units) {
+		if (u.index_id > 1 || u.unit.type != 1) {
+			continue;  // a nonclustered index's, a LOB or row-overflow unit: no rows of their own
+		}
+		auto d = table->row_delta.find(u.unit.auid);
+		if (d != table->row_delta.end()) {
+			sum += d->second;
+		}
+		auto logged = stage->rows_logged.find(u.unit.owner_id);
+		if (logged != stage->rows_logged.end()) {
+			sum += logged->second;
+		}
+	}
+	rows = sum;
+	return true;
+}
+
 bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {
 	bool covered = true;
 	for (uint64_t unit : BaseUnitsOf(t)) {

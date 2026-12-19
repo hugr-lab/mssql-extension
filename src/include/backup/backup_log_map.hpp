@@ -70,6 +70,7 @@ struct LogMap {
 	//! The records of the allocation pages recovery redoes beside any unit's rows, in log order: a PFS byte (MODIFY_ROW
 	//! in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) and its layout (FORMAT_PAGE in context 0x0a).
 	//! Spec 090 C4: and the boot page's row (IsBootPageRecord), which pass 1 redoes too.
+	//! Spec 090 (row counts): and the counters a LOP_HOBT_DELTA logs (IsRowCountRecord), which pass 1 reads.
 	std::vector<Lsn> allocation;
 	//! By allocation unit (LogRecord::allocation_unit): the spans of blocks holding its records, in log order, and how
 	//! many records it has.
@@ -115,6 +116,10 @@ bool IsAllocationRecord(const LogRecord &r);
 //! LCX_OBJECT_ID, the next object id). Among LogMap::allocation's records, so pass 1 reads them with the allocation
 //! records: the unit they name (BOOT_PAGE_UNIT) is the allocation pages' too, its spans the whole log's.
 bool IsBootPageRecord(const LogRecord &r);
+//! Spec 090 (row counts): whether `r` is a LOP_HOBT_DELTA (0x8c) -- a rowset's counters changed in memory (its
+//! rowset id at @24; kind @32, 2 its rows, @40 how many: measured on 2019 - 2025, a rebuild's rows) --, which names no
+//! unit's page: among LogMap::allocation's records, so pass 1 reads it.
+bool IsRowCountRecord(const LogRecord &r);
 
 //! Whether `r` is the BEGIN_XACT of a page split's system transaction (its name SplitPage, UTF-16).
 bool IsSplitBegin(const LogRecord &r);

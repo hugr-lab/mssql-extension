@@ -190,6 +190,11 @@ struct RecoveryPlan {
 	std::unordered_set<uint64_t> guarded_by_records;
 	//! The IAM pages' bits redone and undone too (SET_BITS in LCX_IAM, any unit's): pass 1, the catalog's (PR 2).
 	bool allocation = false;
+	//! Spec 090 (row counts): pass 1's sysrowsets in-row unit, and its rows' rowsetid and rcrows offsets
+	//! (BootstrapLayout): the row counts the log sets (RecoveredState::row_count_base). 0: none.
+	uint64_t row_counts_unit = 0;
+	uint16_t rowset_id_at = 0;
+	uint16_t row_count_at = 0;
 };
 
 //! What recovering a backup's own tail produced (restore mode).
@@ -220,6 +225,16 @@ struct RecoveredState {
 	std::unordered_set<uint64_t> changed_guarded;
 	//! The units recovery could not make exact, each with why: their tables are `unrecoverable` (D7).
 	std::map<uint64_t, std::string> unrecoverable;
+	//! Spec 090 (row counts, measured on 2019, 2022 and 2025): a rowset's count is what the log last set it to in its
+	//! sysrowsets row (rcrows) -- a checkpoint's LOP_COUNT_DELTA writes the count it kept, a new rowset's row comes
+	//! with one, a change of the row sets one --, then the rows inserted and deleted after it, as RESTORE counts them.
+	//! Pass 1: by rowset, the LSN of the last record that set it (none in the stream: the copy's count stands, every
+	//! row the stream changes after it), and the rows a LOP_HOBT_DELTA logs for it after that (a rebuild's, whose pages
+	//! are logged as images), a transaction's open at LastLSN left out. The rows' pass: by in-row unit, the rows its
+	//! records insert and delete after its rowset's LSN, those undone taken back.
+	std::unordered_map<uint64_t, Lsn> row_count_base;
+	std::unordered_map<uint64_t, int64_t> rows_logged;
+	std::unordered_map<uint64_t, int64_t> row_delta;
 	uint64_t redone = 0;
 	uint64_t undone = 0;
 	size_t open_transactions = 0;
@@ -325,6 +340,8 @@ struct RecoveryContext {
 	//! Step 1.5b: the records redo needs kept there by page and the pages redone one at a time, the recovered pages
 	//! handed there (the state's `pages` then empty). Not for pass 1 (its IAM pages stay on the heap).
 	PageSpill *spill = nullptr;
+	//! The rows' pass: pass 1's RecoveredState::row_count_base, the rows after which a unit's records count.
+	const std::unordered_map<uint64_t, Lsn> *row_count_base = nullptr;
 };
 RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetch, const TailBounds &bounds,
 							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,

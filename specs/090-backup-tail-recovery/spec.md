@@ -160,6 +160,36 @@ log backups (R§8 phase 4 stays out).
   against this one), the two-state form, each state recovered; acceptance: PR 2's `ddl_window` listing against the
   server's catalog before and after.
 
+- **Row counts (owner, 2026-12-19; measured on 2019, 2022 and 2025).** Under recovery a table's `row_count` is
+  RESTORE's (`sys.partitions`), not the catalog's as copied. SQL Server keeps a rowset's count in memory and writes it
+  into its sysrowsets row (rcrows, offset 31) at a checkpoint: a LOP_COUNT_DELTA of kind 1 (@48), the rowset at @56 and
+  the count itself at @80 -- not a delta -- at the row offset @88 (kind 0 is sysallocunits' page counters, 2
+  sysrscols', 3 another unit's pages). Between checkpoints no record holds the count: RESTORE counts the rows the row
+  records insert and delete, and a LOP_HOBT_DELTA (0x8c: the rowset at @24, kind @32, 2 the rows, at @40) logs the rows
+  an operation wrote as page images (a REBUILD's, a TABLOCK load's). So:
+  - pass 1 redoes a kind-1 COUNT_DELTA as the MODIFY_ROW of eight bytes it is and notes, by rowset, the LSN of the
+    last record that set its count (a COUNT_DELTA, its sysrowsets row inserted, the row changed where its count is:
+    `row_count_base`; not a change by a transaction open at LastLSN, which undo reverts), and sums the HOBT_DELTA
+    rows after it (`rows_logged`; a transaction's open at LastLSN taken back from the count it is in, or left out; a
+    rollback logs the opposite HOBT_DELTA -- measured on 2025, a TABLOCK load of 1,000 rows rolled back after a
+    checkpoint: +1000, then -1000 --, so one that ended counts as logged). HOBT_DELTA records come among the log map's
+    allocation records. The base and the counts stand only where pass 1 recovered sysrowsets (not given up, guarded
+    or read as copied: `RecoveredBackup::row_counts`), and a kind-1 COUNT_DELTA in a transaction is passed over;
+  - a table's recovery counts, by in-row unit, the rows its records insert and delete after its rowset's base
+    (`row_delta`): an INSERT_ROWS / DELETE_ROWS of a primary record or a forwarding stub is a row, of a forwarded
+    record, a ghost or an index record not, a MARK_AS_GHOST delete a row deleted when what it ghosts is one; a
+    compensation's DELETE_ROWS logs no image and is a row deleted unless it undoes an insert of no row (its undo-next
+    LSN is the record before that insert: the insert noted by its own previous LSN, before the base too); a split's
+    moves count nothing; each record undone takes its rows back, whether counted or in the count a checkpoint wrote
+    while its transaction ran;
+  - the listing's `row_count` is the final catalog's rcrows plus both (`RecoveredRowCount`), for a table recovery
+    covers; a clustered columnstore's stays its rowgroups'. Both are in the redo stage (C2b). Not yet: a partition's
+    `rows` in `partitions`, an indexed view's `row_count` and an attached table's cardinality stay the catalog's.
+  Checked: the fixtures' recovered tables (restore mode, differentials, every log version of `chain` and
+  `bulk_logged`) list the rows they read; a rolled-back TABLOCK load and REBUILD equal RESTORE's (2025); RESTORE's
+  `sys.dm_db_partition_stats` in the oracle lane (`compare_rows.py --recovery`), and locally on 2025 for `chain`'s
+  full and differentials, `tail_window`, `undo_keys` and `ddl_window`.
+
 - **D11 — navigate the log, never copy the backup (owner, 2026-12-06; revises D8's stored page states and D9).**
   Recovery keeps in memory what tells it where to read, not what the backup already holds: no copy of a page, no
   recovered page kept for a table nobody reads, no index of a table's rows. Built lazily, buffer-managed, spilling

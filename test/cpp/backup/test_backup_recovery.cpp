@@ -1992,6 +1992,51 @@ static void BootPageChecks() {
 		  "a record on 1:9 with no slot gives the boot page up, by name");
 }
 
+// Spec 090 (row counts): the rows' pass counts the rows a unit's records insert and delete -- a primary record a row,
+// a forwarded record not --, a compensation's imageless delete a row unless it undoes an insert of no row (its
+// undo-next LSN is the record before that insert's), the records undone taken back.
+static void RowCountChecks() {
+	std::cout << "Recovery of a built tail: the rows a unit's records count" << std::endl;
+	RecoveryPlan plan;
+	plan.units[UNIT].table = "dbo.h";
+	plan.units[UNIT].rowset_id = 1;
+	std::string forwarded = IntRow(2);
+	forwarded[0] = static_cast<char>(0x10 | (RECORD_FORWARDED << 1));
+	auto count = [](const RecoveredState &s) {
+		auto it = s.row_delta.find(UNIT);
+		return it == s.row_delta.end() ? 0 : it->second;
+	};
+	// T60: a row inserted (3), a forwarded record inserted (4: a row moved, no row), both rolled back -- the
+	// compensations log no image: 6 undoes 4 (its undo-next 3, the record before 4), 7 undoes 3 (undo-next 2).
+	BuiltTail rolled;
+	rolled.Mark(2, log_op::BEGIN_XACT, 60);
+	rolled.Add(3, Row(log_op::INSERT_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 60, 0, At(2));
+	BuiltRecord moved = Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(forwarded)});
+	rolled.Add(4, std::move(moved), 60, 0, At(3));
+	rolled.Add(6, Row(log_op::DELETE_ROWS, 0x01, 1, {}), 60, LogRecord::COMPENSATION, At(3));
+	rolled.Add(7, Row(log_op::DELETE_ROWS, 0x01, 0, {}), 60, LogRecord::COMPENSATION, At(2));
+	rolled.Mark(8, log_op::ABORT_XACT, 60);
+	const RecoveredState r = RecoverBuilt(rolled, {}, plan);
+	Check(count(r) == 0,
+		  "a rolled-back insert and a rolled-back forwarding count nothing: " + std::to_string(count(r)));
+	// T61: two rows inserted and left open at LastLSN: undone, taken back.
+	BuiltTail open;
+	open.Mark(2, log_op::BEGIN_XACT, 61);
+	open.Add(3, Row(log_op::INSERT_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 61, 0, At(2));
+	open.Add(4, Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(IntRow(2))}), 61, 0, At(3));
+	const RecoveredState o = RecoverBuilt(open, {}, plan);
+	Check(count(o) == 0, "rows inserted by a transaction open at LastLSN are taken back: " + std::to_string(count(o)));
+	// T62: committed -- a row deleted (a primary record), one made a ghost, two inserted.
+	BuiltTail done;
+	done.Mark(2, log_op::BEGIN_XACT, 62);
+	done.Add(3, Row(log_op::INSERT_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 62, 0, At(2));
+	done.Add(4, Row(log_op::INSERT_ROWS, 0x01, 1, {AsBytes(IntRow(2))}), 62, 0, At(3));
+	done.Add(5, Row(log_op::DELETE_ROWS, 0x01, 0, {AsBytes(IntRow(1))}), 62, 0, At(4));
+	done.Mark(6, log_op::COMMIT_XACT, 62);
+	const RecoveredState d = RecoverBuilt(done, {}, plan);
+	Check(count(d) == 1, "two rows inserted and one deleted, committed: +1, " + std::to_string(count(d)));
+}
+
 // Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end
 // a transaction RESTORE rolls back, a FORMAT_PAGE there move a page's owner.
 static void MapBoundChecks() {
@@ -3314,6 +3359,7 @@ int main() {
 	RecoveryChecks();
 	StageFailedCopyChecks();
 	BootPageChecks();
+	RowCountChecks();
 	MapBoundChecks();
 	KeyChecks();
 	RowCompressionChecks();

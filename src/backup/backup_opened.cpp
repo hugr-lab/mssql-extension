@@ -1627,7 +1627,7 @@ void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<Ope
 uint64_t RecoveredBackup::MemoryBytes() const {
 	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
 					 pages.owner.size() * 40 + pages.laid_out_at.size() * 48 + pages.rowless.size() * 32 +
-					 pages.laid_out.size() * 24 + units.size() * 32;
+					 pages.laid_out.size() * 24 + units.size() * 32 + (row_count_base.size() + rows_logged.size()) * 48;
 	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1660,7 +1660,8 @@ bool KeepsFromRecovery(const RecoveredBackup &s, uint64_t unit) {
 }
 
 uint64_t RecoveredTable::MemoryBytes() const {
-	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + (spilled ? spilled->IndexBytes() : 0);
+	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + (spilled ? spilled->IndexBytes() : 0) +
+					 row_delta.size() * 48;
 	for (const auto &f : pages.formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -1770,6 +1771,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			RecoveryContext ctx;
 			ctx.map = &map;
 			ctx.allocated = &stage->pages.allocated;
+			ctx.row_count_base = &stage->row_count_base;  // spec 090 (row counts): the rows counted after it
 			// Step 1.5b: the path by the table's size (owner, 2026-12-07; measured). The pages the tail changed (the
 			// summary's estimate, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory
 			// limit, redo in log order on the heap -- no copy of the records, nothing evicted --; past it, the records
@@ -1860,6 +1862,11 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 			out->redone = state.redone;
 			out->undone = state.undone;
 			out->open_transactions = state.open_transactions;
+			for (const auto &d : state.row_delta) {
+				if (std::binary_search(key.begin(), key.end(), d.first)) {
+					out->row_delta.emplace(d.first, d.second);
+				}
+			}
 			DUCKDB_LOG_DEBUG(context,
 							 "mssql_backup: %s.%s recovered (%llu records redone, %llu undone, %llu units given up)",
 							 t.schema_name, t.name, static_cast<unsigned long long>(state.redone),
@@ -1892,6 +1899,7 @@ std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
 		auto verdict = std::make_shared<RecoveredTable>();
 		verdict->stage = stage;
 		verdict->unrecoverable = out->unrecoverable;
+		verdict->row_delta = out->row_delta;
 		verdict->redone = out->redone;
 		verdict->undone = out->undone;
 		verdict->open_transactions = out->open_transactions;
@@ -2224,6 +2232,16 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				it = kept ? std::next(it) : plan.defining.erase(it);
 			}
 			out->unrecoverable = std::move(catalog.unrecoverable);	// an IAM's unit, a catalog table
+			// Spec 090 (row counts): known only where pass 1 recovered sysrowsets -- its rcrows redone to the bases
+			// noted --, not where it was given up, guarded or read as copied (review).
+			const uint64_t counts_unit = catalog_plan.row_counts_unit;
+			out->row_counts = counts_unit && !out->unrecoverable.count(counts_unit) &&
+							  !catalog_plan.guarded.count(counts_unit) && !out->pages.as_copied.count(counts_unit) &&
+							  !out->pages.unrecovered.count(counts_unit);
+			if (out->row_counts) {
+				out->row_count_base = std::move(catalog.row_count_base);
+				out->rows_logged = std::move(catalog.rows_logged);
+			}
 			out->guarded = plan.guarded;
 			for (auto &g : catalog_plan.guarded) {
 				out->guarded.emplace(g.first, std::move(g.second));

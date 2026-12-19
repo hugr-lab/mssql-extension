@@ -104,6 +104,14 @@ std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &ope
 //! gave one of its base units up, or covers every one (planned, none guarded). Else ("" unless its own recovery gives
 //! a unit up) only the recovery says (review of #743).
 bool RecoveryStatusIsSet(const RecoveredBackup &stage, const CatalogTable &t);
+//! Spec 090 (row counts): a rowstore table's rows as RESTORE ... WITH RECOVERY counts them (sys.partitions), into
+//! `rows`: each in-row rowset's count as the log last set it (the final catalog's rcrows, `t.row_count`), the rows a
+//! LOP_HOBT_DELTA logged after that, and the rows the table's records inserted and deleted after it, undone ones taken
+//! back -- `t` recovered alone to count them (RecoveredTableOf). False when recovery does not make it exact (its
+//! status not "recovered"), for a clustered columnstore (its rowgroups count it), or when its count is not known: the
+//! catalog's count then stands.
+bool RecoveredRowCount(ClientContext &context, const OpenedForStatement &opened,
+					   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, int64_t &rows);
 //! The status, in the backup whose log tail is `tail` and pages `pages`, of the table whose rows are in
 //! `units` (BaseUnitsOf the table: a user table's or a system one's, all described by the model), acted
 //! on as `mode` says: one that is not consistent gets one WARNING in duckdb_logs (warn) or is refused by

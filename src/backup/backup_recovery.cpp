@@ -11,6 +11,7 @@
 #include <cstring>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <unordered_set>
 
@@ -80,6 +81,8 @@ bool IsUndone(uint8_t op) {
 // that turns TDE on, its log version recovered equal to the database).
 constexpr uint8_t ROOT_CHANGE = 0x13;
 constexpr uint8_t ENCRYPT_PAGE = 0x15;
+// Spec 090 (row counts): a rowset's counters changed in memory (IsRowCountRecord).
+constexpr uint8_t HOBT_DELTA = 0x8c;
 
 bool IsIgnoredOnRows(uint8_t op) {
 	return op == 0x05 || op == log_op::SET_BITS || op == 0x0a || op == 0x12 || op == ROOT_CHANGE || op == 0x16 ||
@@ -133,6 +136,44 @@ uint8_t RecordType(const std::string &record, bool cd) {
 	}
 	const uint8_t b = static_cast<uint8_t>(record[0]);
 	return static_cast<uint8_t>(cd ? (b >> 2) & 7 : (b >> 1) & 7);
+}
+
+// Spec 090 (row counts): the rows a row record of an in-row unit inserts (+1) or deletes (-1) as SQL Server counts a
+// rowset's rows -- a primary record or a forwarding stub is a row; a forwarded record (a stub's row, moved), a ghost,
+// an index record are not --, and a row made a ghost (MARK_AS_GHOST) is a row deleted. 0 for any other record.
+int RowsChanged(const LogRecord &r, bool cd) {
+	const bool ghosting = r.op == log_op::DELETE_ROWS && r.context == CONTEXT_MARK_AS_GHOST;
+	if (!ghosting && ((r.op != log_op::INSERT_ROWS && r.op != log_op::DELETE_ROWS) ||
+					  (r.context != CONTEXT_HEAP && r.context != CONTEXT_CLUSTERED))) {
+		return 0;
+	}
+	std::vector<LogElement> els;
+	try {
+		els = RowLogElements(r, "a row record of the log tail");
+	} catch (FormatError &) {
+		return 0;  // redo names it
+	}
+	if (els.empty() || els[0].length == 0) {
+		// A compensation's delete logs no image (measured: a heap's rollback of its insert, 2025): the row an insert
+		// made. CountRows takes back the exception, an insert of no row (a forwarded record). A row made a ghost with
+		// no image: a row.
+		return r.op == log_op::DELETE_ROWS ? -1 : 0;
+	}
+	const uint8_t b = els[0].data[0];
+	const uint8_t type = static_cast<uint8_t>(cd ? (b >> 2) & 7 : (b >> 1) & 7);
+	// A row made a ghost is counted by what it was: a forwarded record ghosted beside its stub (row versioning) is not
+	// a row.
+	const bool row =
+		cd ? type == CD_TYPE_PRIMARY || type == CD_TYPE_STUB : type == RECORD_PRIMARY || type == RECORD_FORWARDING_STUB;
+	return row ? (r.op == log_op::INSERT_ROWS ? 1 : -1) : 0;
+}
+
+uint64_t U64(const uint8_t *p) {
+	uint64_t v = 0;
+	for (int i = 7; i >= 0; i--) {
+		v = (v << 8) | p[i];
+	}
+	return v;
 }
 
 bool IsGhost(const std::string &record, bool cd) {
@@ -296,7 +337,7 @@ private:
 
 // What a redo stage begins and ends with, and its form's version: a stage of another form is not read.
 constexpr uint32_t STAGE_MAGIC = 0x53324332;  // "2C2S"
-constexpr uint32_t STAGE_FORM = 2;
+constexpr uint32_t STAGE_FORM = 3;
 
 class Recovery {
 	friend void backup::RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit);
@@ -304,12 +345,17 @@ class Recovery {
 
 public:
 	Recovery(const PageFetch &fetch, const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
-			 const LogMap *map, const std::unordered_map<uint64_t, bool> *allocated, PageSpill *spill)
+			 const LogMap *map, const std::unordered_map<uint64_t, bool> *allocated, PageSpill *spill,
+			 const std::unordered_map<uint64_t, Lsn> *row_count_base = nullptr)
 		: fetch_(fetch),
 		  units_(plan.units),
 		  defining_(plan.defining),
 		  guarded_(plan.guarded),
 		  allocation_(plan.allocation),
+		  row_counts_unit_(plan.row_counts_unit),
+		  rowset_id_at_(plan.rowset_id_at),
+		  row_count_at_(plan.row_count_at),
+		  row_count_base_(row_count_base),
 		  grow_(grow),
 		  map_(map),
 		  seed_allocated_(allocated),
@@ -373,6 +419,17 @@ public:
 		while (next(r)) {
 			if (!Less(r.lsn, bounds.last)) {
 				break;	// what RESTORE stops at: the backup's LastLSN
+			}
+			// Spec 090 (row counts): pass 1 notes where the log set each rowset's count and the rows it logs; the
+			// rows' pass counts the rows each record inserts and deletes after that.
+			if (allocation_) {
+				if (r.op == HOBT_DELTA) {
+					NoteLoggedRows(r);
+				} else if (row_counts_unit_ && r.has_allocation_unit && r.allocation_unit == row_counts_unit_) {
+					NoteRowCountSet(r);	 // a COUNT_DELTA rewritten into the MODIFY_ROW it is
+				}
+			} else {
+				CountRows(r);
 			}
 			reached_ = r.lsn;
 			failing_now_ = r.lsn;  // a unit given up now gives up its redo from here on (Skipped)
@@ -549,11 +606,13 @@ public:
 				continue;
 			}
 			Undo(*h);
+			UncountRows(*h);
 			// A large open transaction reserved for and interruptible as redo is (each page's growth counted, Grew).
 			if (++undone_records % 256 == 0) {
 				Grow();
 			}
 		}
+		FinishLoggedRows();
 		// A page changed with no base it could be redone over, allocated at the end (by the tail's PFS bytes, else
 		// its copy's): its rows are not known.
 		for (const auto &u : unbased_) {
@@ -736,6 +795,19 @@ public:
 		SaveSet(w, copies_read_);
 		SaveSet(w, pfs_read_);
 		SaveSet(w, gam_read_);
+		// Spec 090 (row counts): pass 1's bases and the HOBT_DELTA rows read so far (FinishLoggedRows sums them).
+		w.Put<uint64_t>(state_.row_count_base.size());
+		for (const auto &e : state_.row_count_base) {
+			w.Put(e.first);
+			w.PutLsn(e.second);
+		}
+		w.Put<uint64_t>(logged_rows_.size());
+		for (const auto &l : logged_rows_) {
+			w.Put(l.rowset);
+			w.PutLsn(l.lsn);
+			w.Put(l.transaction);
+			w.Put(static_cast<uint64_t>(l.rows));
+		}
 		w.Put<uint64_t>(failed_from_.size());
 		for (const auto &e : failed_from_) {
 			w.Put(e.first);
@@ -882,6 +954,18 @@ public:
 		LoadSet(in, copies_read_);
 		LoadSet(in, pfs_read_);
 		LoadSet(in, gam_read_);
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t rowset = in.Get<uint64_t>();
+			state_.row_count_base[rowset] = in.GetLsn();
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			LoggedRows l;
+			l.rowset = in.Get<uint64_t>();
+			l.lsn = in.GetLsn();
+			l.transaction = in.Get<uint64_t>();
+			l.rows = static_cast<int64_t>(in.Get<uint64_t>());
+			logged_rows_.push_back(l);
+		}
 		for (uint64_t n = in.Count(); n; n--) {
 			const uint64_t unit = in.Get<uint64_t>();
 			failed_from_[unit] = in.GetLsn();
@@ -1178,7 +1262,10 @@ private:
 				 state_.rowless.size()) *
 					32 +
 				state_.owner.size() * 40 + state_.formatted.size() * 64 + formatted_entries_ * sizeof(PagePointer) +
-				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96;	// split moves' bytes: held_bytes_
+				(unbegun_.size() + unundoable_.size() + split_moves_.size()) * 96 +	 // split moves' bytes: held_bytes_
+				// Spec 090 (row counts): the bases, the HOBT_DELTA rows read, the units' counts, the inserts of no row.
+				(state_.row_count_base.size() + state_.row_delta.size() + no_row_inserts_.size()) * 48 +
+				logged_rows_.size() * sizeof(LoggedRows);
 			// Step 1.5b's bookkeeping: the pages handed (by unit and as a set), the bucket's pages under redo.
 			const uint64_t spilling = handled_keys_.size() * 112 + bucket_bytes_ + (spill_ ? spill_->HeapBytes() : 0);
 			grow_(pages_bytes_ + held_bytes_ + moved_bytes_ + maps + spilling);
@@ -1876,6 +1963,157 @@ private:
 	// columns (E6, E27: its fixed columns in key order, a null bitmap of them, its variable ones, the uniquifier last).
 	static std::string IndexKey(const RecoveryUnit &u, const LogElement &e) {
 		return RecoveryIndexKey(u, e.data, e.length);
+	}
+
+	// ------------------------------------------------------------------ row counts (spec 090)
+	static constexpr uint8_t COUNT_DELTA = 0x12;
+
+	// A LOP_HOBT_DELTA's rows (kind 2 at @32, how many at @40), by its rowset (@24): kept for FinishLoggedRows.
+	void NoteLoggedRows(const LogRecord &r) {
+		if (r.length < 48 || U32(r.bytes + 32) != 2) {
+			return;	 // a page counter's (kind 0), or not read whole
+		}
+		LoggedRows l;
+		l.rowset = U64(r.bytes + 24);
+		l.lsn = r.lsn;
+		l.transaction = r.transaction;
+		l.rows = static_cast<int64_t>(U64(r.bytes + 40));
+		logged_rows_.push_back(l);
+	}
+
+	// A record of sysrowsets that sets a rowset's count: a checkpoint's LOP_COUNT_DELTA (kind 1 at @48, the rowset at
+	// @56, the count at @80, written at the row's offset @88: measured on 2019 - 2025), rewritten into the MODIFY_ROW
+	// of eight bytes it is, so redo writes the count into the row; a new rowset's row inserted (its count with it); a
+	// row changed where its count is. Its LSN noted as the rowset's base (RecoveredState::row_count_base), whether redo
+	// applies it or the copy holds it already.
+	void NoteRowCountSet(LogRecord &r) {
+		uint64_t rowset = 0;
+		if (r.op == COUNT_DELTA) {
+			if (r.length < 96 || U32(r.bytes + 48) != 1 || U32(r.bytes + 88) != row_count_at_ || r.transaction ||
+				!units_.count(row_counts_unit_)) {
+				// Another catalog table's counters, a field not the count, one in a transaction (a checkpoint's has
+				// none), sysrowsets not recovered (guarded): passed over as before (not seen).
+				return;
+			}
+			rowset = U64(r.bytes + 56);
+			modify_.assign(reinterpret_cast<const char *>(r.bytes), 56);
+			modify_.resize(84, '\0');
+			auto *b = reinterpret_cast<uint8_t *>(&modify_[0]);
+			b[22] = log_op::MODIFY_ROW;
+			PutU16(b + 56, row_count_at_);
+			PutU16(b + 58, 8);
+			PutU16(b + 60, 2);	// the row-log contents at the fixed length (60): two elements of 8 bytes
+			PutU16(b + 62, 8);
+			PutU16(b + 64, 8);
+			std::memcpy(b + 76, r.bytes + 80, 8);  // the after image (the before image, never undone, zeros)
+			r.op = log_op::MODIFY_ROW;
+			r.bytes = b;
+			r.length = 84;
+			r.fixed_length = 60;
+		} else if (r.op == log_op::INSERT_ROWS && !IsSplitTransaction(r.transaction)) {
+			try {
+				const auto els = RowLogElements(r, "a sysrowsets row inserted");
+				if (!els.empty() && els[0].length >= static_cast<size_t>(rowset_id_at_) + 8) {
+					rowset = U64(els[0].data + rowset_id_at_);
+				}
+			} catch (FormatError &) {
+				return;	 // redo names it
+			}
+		} else if (r.op == log_op::MODIFY_ROW && r.fixed_length >= 60) {
+			const uint16_t offset = U16(r.bytes + 56), size = U16(r.bytes + 58);
+			if (offset >= row_count_at_ + 8 || offset + size <= row_count_at_) {
+				return;	 // not its count
+			}
+			try {
+				const auto els = RowLogElements(r, "a sysrowsets row changed");
+				if (els.size() > 2 && els[2].length >= 9) {
+					rowset = U64(els[2].data + 1);	// its key element: the rowsetid after the status byte
+				}
+			} catch (FormatError &) {
+				return;
+			}
+		}
+		if (rowset && r.transaction && map_ && BegunOpen(r.transaction)) {
+			rowset = 0;	 // a change undone at LastLSN (a TRUNCATE left open): the count it set does not stand
+		}
+		if (rowset) {
+			auto &base = state_.row_count_base[rowset];
+			if (base.IsZero() || Less(base, r.lsn)) {
+				base = r.lsn;
+			}
+		}
+	}
+
+	// The rows' pass: the rows a record of an in-row unit inserts or deletes after its rowset's base, a split's moves
+	// passed over (RowsChanged).
+	void CountRows(const LogRecord &r) {
+		if ((r.op != log_op::INSERT_ROWS && r.op != log_op::DELETE_ROWS) || !r.has_allocation_unit) {
+			return;
+		}
+		auto u = units_.find(r.allocation_unit);
+		if (u == units_.end() || u->second.kind == RecoveryUnit::Kind::Lob || IsSplitTransaction(r.transaction)) {
+			return;
+		}
+		int rows = RowsChanged(r, u->second.cd);
+		// A compensation names as its undo-next LSN the record before the one it undoes (ARIES; LogRecord::previous):
+		// an insert of no row (a forwarded record) is noted by its own previous, before the base too, so the
+		// compensation that undoes it -- which logs no image -- counts nothing (review).
+		auto key_of = [](uint64_t transaction, const Lsn &l) {
+			return std::make_tuple(transaction, (static_cast<uint64_t>(l.vlf) << 32) | l.block,
+								   static_cast<uint32_t>(l.slot));
+		};
+		if (r.op == log_op::INSERT_ROWS && rows == 0 && r.transaction) {
+			no_row_inserts_.insert(key_of(r.transaction, r.previous));
+		} else if (r.op == log_op::DELETE_ROWS && (r.flags & LogRecord::COMPENSATION) &&
+				   no_row_inserts_.count(key_of(r.transaction, r.previous))) {
+			rows = 0;
+		}
+		if (row_count_base_) {
+			auto b = row_count_base_->find(u->second.rowset_id);
+			if (b != row_count_base_->end() && !Less(b->second, r.lsn)) {
+				return;	 // in the count the log set after it
+			}
+		}
+		if (rows) {
+			state_.row_delta[r.allocation_unit] += rows;
+		}
+	}
+
+	// A record undone: its rows taken back, whether counted after the base or in the count the log set before it (an
+	// open transaction's rows are in the count a checkpoint wrote while it ran).
+	void UncountRows(const HeldRecord &h) {
+		if (allocation_ || (h.op != log_op::INSERT_ROWS && h.op != log_op::DELETE_ROWS)) {
+			return;
+		}
+		auto u = units_.find(h.unit);
+		if (u == units_.end() || u->second.kind == RecoveryUnit::Kind::Lob || IsSplitTransaction(h.transaction)) {
+			return;
+		}
+		const int rows = RowsChanged(h.View(), u->second.cd);
+		if (rows) {
+			state_.row_delta[h.unit] -= rows;
+		}
+	}
+
+	// Pass 1's HOBT_DELTA rows after each rowset's base. A transaction's open at LastLSN is undone: its rows are in no
+	// count but the one a checkpoint set while it ran (a TABLOCK load's, measured on the chain fixture's T0), taken
+	// back from it.
+	void FinishLoggedRows() {
+		for (const auto &l : logged_rows_) {
+			if (BegunOpen(l.transaction)) {
+				auto set = state_.row_count_base.find(l.rowset);
+				if (set != state_.row_count_base.end() && !Less(set->second, l.lsn)) {
+					state_.rows_logged[l.rowset] -= l.rows;
+				}
+				continue;
+			}
+			auto b = state_.row_count_base.find(l.rowset);
+			if (b != state_.row_count_base.end() && !Less(b->second, l.lsn)) {
+				continue;
+			}
+			state_.rows_logged[l.rowset] += l.rows;
+		}
+		logged_rows_.clear();
 	}
 
 	// LOP_ROOT_CHANGE on sysallocunits' rows, a planned unit of pass 1 (review of PR 2): a hobt's root, first page or
@@ -2813,6 +3051,12 @@ private:
 	const std::map<uint64_t, DefiningUnit> &defining_;
 	const std::map<uint64_t, std::string> &guarded_;
 	const bool allocation_;
+	//! Spec 090 (row counts): pass 1's sysrowsets unit and its rows' offsets (RecoveryPlan); the rows' pass's bases
+	//! (pass 1's RecoveredState::row_count_base).
+	const uint64_t row_counts_unit_;
+	const uint16_t rowset_id_at_;
+	const uint16_t row_count_at_;
+	const std::unordered_map<uint64_t, Lsn> *row_count_base_;
 	std::unordered_multimap<uint64_t, uint64_t> by_rowset_;
 	std::unordered_multimap<int32_t, uint64_t> by_object_;
 	//! The transactions whose catalog changes NoteDefining judged (keyed, or counters only), for their compensation
@@ -2833,7 +3077,18 @@ private:
 	// (page, unit): every unit that changed the page with no base, each judged (review of step 1.5b: the first unit
 	// alone let another escape its verdict, and redo by page meets a page's records in another order across units).
 	std::set<std::pair<uint64_t, uint64_t>> unbased_;
-	std::string modify_;  // the record RootChangeAsModify rewrote, while it is visited
+	std::string modify_;  // the record RootChangeAsModify or NoteRowCountSet rewrote, while it is visited
+	//! Spec 090 (row counts): pass 1's HOBT_DELTA rows as read (FinishLoggedRows sums them).
+	struct LoggedRows {
+		uint64_t rowset;
+		Lsn lsn;
+		uint64_t transaction;
+		int64_t rows;
+	};
+	std::vector<LoggedRows> logged_rows_;
+	//! The rows' pass: the inserts of no row (a forwarded record), by (transaction, LSN), for the compensations that
+	//! undo them (which log no image: CountRows).
+	std::set<std::tuple<uint64_t, uint64_t, uint32_t>> no_row_inserts_;
 	std::unordered_map<uint64_t, std::vector<HeldRecord>> held_;
 	std::unordered_set<uint64_t> held_units_;  // the units an open transaction's record was held for (NoteMoves)
 	//! Where the tail's splits moved each planned clustered unit's rows (unit -> key -> pages, in LSN order): what undo
@@ -3547,6 +3802,17 @@ RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
 		if (t.type == "S") {
 			AddUnits(t, plan);
 		}
+		if (t.type == "S" && t.name == "sysrowsets") {
+			// Spec 090 (row counts): where the log sets a rowset's count (RecoveredState::row_count_base).
+			for (const auto &u : t.units) {
+				if (u.index_id <= 1 && u.unit.type == 1) {
+					const RowsetLayout &literal = BootstrapLayout("sysrowsets");
+					plan.row_counts_unit = u.unit.auid;
+					plan.rowset_id_at = static_cast<uint16_t>(literal.columns[literal.IndexOf("rowsetid")].offset);
+					plan.row_count_at = static_cast<uint16_t>(literal.columns[literal.IndexOf("rcrows")].offset);
+				}
+			}
+		}
 	}
 	// Spec 090 C4 (D12): the boot page's row, of one slot, a heap's: its MODIFY_ROWs redone at their offsets, an open
 	// transaction's undone from their before images, so an ALTER DATABASE's rename, level or collation is in the final
@@ -3837,7 +4103,8 @@ uint64_t RecoveredState::MemoryBytes() const {
 		bytes += 32 + p.second.MemoryBytes();
 	}
 	bytes += allocated.size() * 32 + owner.size() * 40 + laid_out_at.size() * 48 + rowless.size() * 32 +
-			 laid_out_iam.size() * 24 + changed_guarded.size() * 24;
+			 laid_out_iam.size() * 24 + changed_guarded.size() * 24 +
+			 (row_count_base.size() + rows_logged.size() + row_delta.size()) * 48;
 	for (const auto &f : formatted) {
 		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
 	}
@@ -3859,7 +4126,7 @@ RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetc
 							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
 							  const RecoveryContext *context) {
 	Recovery recovery(fetch, plan, grow, context ? context->map : nullptr, context ? context->allocated : nullptr,
-					  context ? context->spill : nullptr);
+					  context ? context->spill : nullptr, context ? context->row_count_base : nullptr);
 	return recovery.Run(next, bounds);
 }
 
