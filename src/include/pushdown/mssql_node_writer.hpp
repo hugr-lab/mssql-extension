@@ -148,6 +148,10 @@ struct Operand {
 	//! DECIMAL(13,2) there, decimal(11,2) on the server). Fine in a condition,
 	//! not as a result column.
 	bool type_uncertain = false;
+	//! #515: a constant typed as its own literal (BindOwnTypedConstant), the narrowest DECIMAL holding it
+	//! (`0.0001000000` decimal(4,4)) -- what a product past 38 digits is computed over on the server; INVALID
+	//! otherwise.
+	LogicalType own_digits;
 	//! An integer `x + c`, `x - c`, `x * c` or `-x`: DuckDB's optimizer moves
 	//! the constant across a comparison with a constant (MoveConstantsRule, on
 	//! integral types; MoveUnaryMinusRule: `t - 5 > 3` is `t > 8` there) and
@@ -549,8 +553,14 @@ private:
 	//! from the first operand that has one, a NULL constant kept as NULL.
 	bool Unify(std::vector<Operand> &operands, Operand &result, bool consumes_null = false);
 	//! Two operands compared: a constant is typed from the other; two values
-	//! must have one type, and two strings one collation (else 468).
-	bool BindPair(Operand &left, Operand &right, const std::string &what);
+	//! must have one type, and two strings one collation (else 468). Exact
+	//! numerics of two types compare as DuckDB does; past 38 digits only with
+	//! `casts_by_caller`, the caller then casting every value it compares
+	//! (CastToComparisonType, #515).
+	bool BindPair(Operand &left, Operand &right, const std::string &what, bool casts_by_caller = false);
+	//! #515: exact numerics compared in DuckDB's common type past 38 digits (ExactComparisonCast): each value not
+	//! already of it cast to it. Nothing within 38 digits, or for values of one type.
+	static void CastToComparisonType(const std::vector<Operand *> &operands);
 	bool WriteIn(const OperatorExpression &op, std::string &sql);
 	bool WriteBetween(const BetweenExpression &between, std::string &sql);
 	bool WriteLike(const FunctionExpression &fn, std::string &sql);
@@ -584,8 +594,8 @@ private:
 	bool WriteNegation(const FunctionExpression &fn, const Operand &operand, Operand &out);
 	bool WriteBinaryArithmetic(const FunctionExpression &fn, Operand &left, Operand &right, Operand &out);
 	bool BindArithmeticConstant(const FunctionExpression &fn, Operand &left, Operand &right);
-	bool TypeDecimalSum(const Operand &left, const Operand &right, bool with_constant, Operand &out);
-	bool TypeDecimalProduct(const Operand &left, const Operand &right, bool with_constant, Operand &out);
+	//! #515: a numeric literal as DuckDB types it on its own (INTEGER / BIGINT / DECIMAL(w,s)), declared so.
+	bool BindOwnTypedConstant(Operand &constant);
 	//! WritePredicateImpl by the expression's class.
 	bool WriteConjunction(const ParsedExpression &expr, std::string &sql);
 	bool WriteFunctionPredicate(const FunctionExpression &fn, std::string &sql);

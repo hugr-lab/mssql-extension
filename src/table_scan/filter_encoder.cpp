@@ -32,6 +32,7 @@
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
+#include "pushdown/mssql_decimal_arithmetic.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
 #include "pushdown/mssql_vector_distance.hpp"
 #include "pushdown/mssql_year_range.hpp"
@@ -796,6 +797,8 @@ FilterEncoderResult FilterEncoder::Encode(const TableFilterSet *filters, const s
 	ctx.mssql_columns = mssql_columns;
 	ctx.params = params;
 	ctx.division_by_zero_errors = division_by_zero_errors;
+	// #515: DuckDB's exact widening casts, as BuildEncodeContext (the dry run) writes them.
+	ctx.widening_casts = true;
 	std::vector<std::string> where_conditions;
 
 	// Virtual/special column identifiers start at 2^63
@@ -1223,6 +1226,50 @@ ExpressionEncodeResult FilterEncoder::EncodeExpressionImpl(const Expression &exp
 	}
 }
 
+//! The child of a cast of a decimal product's factor to a DECIMAL of the same scale and no less width -- the value
+//! unchanged --, else `arg`. Only a decimal or an integer the server holds in DuckDB's range
+//! (ArithmeticOperandRefused's), and only a child the server computes in DuckDB's own type: a column, or a decimal
+//! product (cast to DuckDB's type below). Not a `+ -`, whose sum the server types one digit wider than DuckDB (review
+//! of #817: `(i + d) * r` would pass 38 digits there and round the scale).
+static const Expression *ScaleKeepingCastChild(const Expression &arg) {
+	if (!BoundCastExpression::IsCast(arg)) {
+		return &arg;
+	}
+	const auto &cast_fn = arg.Cast<BoundFunctionExpression>();
+	const auto &target = BoundCastExpression::TargetType(cast_fn);
+	const auto &child = BoundCastExpression::Child(cast_fn);
+	const auto &source = child.GetReturnType();
+	if (BoundCastExpression::IsTryCast(cast_fn) || target.id() != LogicalTypeId::DECIMAL) {
+		return &arg;
+	}
+	const auto child_class = child.GetExpressionClass();
+	const bool decimal_product =
+		child_class == ExpressionClass::BOUND_FUNCTION && !BoundCastExpression::IsCast(child) &&
+		child.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName() == "*" &&
+		source.id() == LogicalTypeId::DECIMAL;
+	if (child_class != ExpressionClass::BOUND_COLUMN_REF && child_class != ExpressionClass::BOUND_REF &&
+		!decimal_product) {
+		return &arg;
+	}
+	switch (source.id()) {
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+		break;
+	default:
+		return &arg;
+	}
+	uint8_t width;
+	uint8_t scale;
+	if (!source.GetDecimalProperties(width, scale) || scale != DecimalType::GetScale(target) ||
+		width > DecimalType::GetWidth(target)) {
+		return &arg;
+	}
+	return &child;
+}
+
 ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFunctionExpression &expr,
 															   const ExpressionEncodeContext &ctx) {
 	const std::string &func_name = expr.Function().GetName().GetIdentifierName();
@@ -1245,9 +1292,28 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 		return {"", false};
 	}
 
-	std::vector<LogicalType> arg_types;
+	std::vector<const Expression *> args;
 	for (const auto &child : expr.GetChildren()) {
-		arg_types.push_back(child->GetReturnType());
+		args.push_back(child.get());
+	}
+	if (func_name == "*" && args.size() == 2 && expr.GetReturnType().id() == LogicalTypeId::DECIMAL) {
+		// #515, review of #817: DuckDB widens the factors of a decimal product to its result's width when their
+		// internal types differ (DecimalMultiplyResolveTypes: BIGINT * DECIMAL(18,10) as DECIMAL(37,0) *
+		// DECIMAL(37,10)), which on the server would pass 38 digits and round the scale. The factors as they are,
+		// when the server keeps the product's scale with them: the same value, cast to DuckDB's type below.
+		// At least one factor stays a decimal: two integers multiply as an integer on the server, which overflows at
+		// 2^31 where DuckDB's DECIMAL(18, 0) does not (review of #817: `CAST(qty AS DECIMAL(18,0)) * price`).
+		const Expression *factors[2] = {ScaleKeepingCastChild(*args[0]), ScaleKeepingCastChild(*args[1])};
+		if ((factors[0] != args[0] || factors[1] != args[1]) &&
+			(factors[0]->GetReturnType().id() == LogicalTypeId::DECIMAL ||
+			 factors[1]->GetReturnType().id() == LogicalTypeId::DECIMAL) &&
+			mssql::ServerKeepsScale("*", factors[0]->GetReturnType(), factors[1]->GetReturnType())) {
+			args = {factors[0], factors[1]};
+		}
+	}
+	std::vector<LogicalType> arg_types;
+	for (const auto *arg : args) {
+		arg_types.push_back(arg->GetReturnType());
 	}
 	std::string why;
 	const FunctionMapping *mapping =
@@ -1261,8 +1327,7 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	auto child_ctx = ctx.child();
 	const bool datepart = ExpressionVocabulary::IsDatePartFunction(func_name);
 	std::vector<std::string> encoded_args;
-	for (const auto &child : expr.GetChildren()) {
-		const Expression *arg = child.get();
+	for (const Expression *arg : args) {
 		// Spec 070 W1: strip the implicit precision cast DuckDB puts over a
 		// DATETIME2 column when a date-part function takes it (year() takes
 		// TIMESTAMP, the column is TIMESTAMP_NS). SQL Server's YEAR([col])
@@ -1294,6 +1359,11 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	}
 
 	std::string sql = ExpressionVocabulary::ApplyFunction(*mapping, encoded_args);
+	if (func_name == "*" && expr.GetReturnType().id() == LogicalTypeId::DECIMAL) {
+		// #515: a decimal product is the server's one digit wider, and DuckDB caps it at DECIMAL(18): cast to DuckDB's
+		// type, the same value and the same overflow (mssql_decimal_arithmetic).
+		sql = ExpressionVocabulary::Cast(sql, DecimalDeclaration(expr.GetReturnType()));
+	}
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeFunctionExpression: encoded %s -> %s", func_name.c_str(), sql.c_str());
 	return {sql, true};
 }

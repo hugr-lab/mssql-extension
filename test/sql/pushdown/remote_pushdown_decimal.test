@@ -1,0 +1,466 @@
+# name: test/sql/pushdown/remote_pushdown_decimal.test
+# description: #515 -- arithmetic and comparisons over exact numerics of different types sent to SQL Server: an integer beside a decimal, decimals of two widths, integers of two widths, literals typed as DuckDB types them (an integer literal beside a decimal INTEGER, a decimal literal its own DECIMAL), a decimal product as CAST(a * b AS decimal(w, s)) in DuckDB's type (the server's is one digit wider, DuckDB caps at 18), in a statement sent whole and in the catalog scan's filters. Past 38 digits as DuckDB keeps them, DECIMAL(38, s): a product of at most 6 digits of scale (a constant's own digits counted), `+ -` and comparisons with DuckDB's casts of the operands; a product of more scale not sent. Every answer and type DuckDB's over the rows read whole; an overflow raised on both sides.
+# group: [pushdown]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dcs (TYPE mssql, remote_pushdown false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dcw (TYPE mssql, remote_pushdown true);
+
+# TPC-H's lineitem shapes: price, discount, tax decimal(15,2), quantity decimal(15,2); integers of every width; a
+# decimal(5,2), a decimal(38,2); a NULL row.
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect; CREATE TABLE dbo.dect (id int NOT NULL PRIMARY KEY, p decimal(15,2) NULL, d decimal(15,2) NULL, x decimal(15,2) NULL, qty decimal(15,2) NULL, b bigint NULL, i int NULL, s smallint NULL, t tinyint NULL, w decimal(5,2) NULL, big decimal(38,2) NULL, rate decimal(10,9) NULL, amt decimal(12,2) NULL); INSERT INTO dbo.dect (id, p, d, x, qty, b, i, s, t, w, big) VALUES (1, 901.00, 0.05, 0.08, 17, 3000000000, 7, 30, 255, 1.25, 12345678901234567890.12), (2, 1802.70, 0.06, 0.02, 36, -5, -100000, -32768, 0, 999.99, 1.00), (3, 21168.23, 0.04, 0.02, 8, 9223372036854775807, 2000000000, 32767, 1, -999.99, -0.01), (4, 45983.16, 0.09, 0.06, 28, 0, 0, 0, 7, 0.00, 0), (5, 13309.60, 0.10, 0.02, 24, 12, 12, 12, 12, 12.00, 12), (6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); UPDATE dbo.dect SET rate = 0.123456789, amt = 10.00 WHERE id = 1; UPDATE dbo.dect SET amt = 50000000.00 WHERE id = 2; DROP TABLE IF EXISTS dbo.dect_ov; CREATE TABLE dbo.dect_ov (id int NOT NULL PRIMARY KEY, q decimal(10,2) NOT NULL); INSERT INTO dbo.dect_ov VALUES (1, 1.50), (2, 99999999.99)');
+
+statement ok
+SELECT mssql_invalidate_cache('dcs');
+
+statement ok
+SELECT mssql_invalidate_cache('dcw');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dect_local AS SELECT * FROM dcs.dbo.dect;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dect_ov_local AS SELECT * FROM dcs.dbo.dect_ov;
+
+statement ok
+CREATE OR REPLACE MACRO dect_free() AS (SELECT mssql_exec('dcs', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dect%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO dect_sent(pattern) AS (SELECT count(*) FROM mssql_scan('dcs', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dect%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+statement ok
+SELECT dect_free();
+
+# --- TPC-H q01's sums, sent whole: the products cast to DuckDB's DECIMAL(18,4) / DECIMAL(18,6), the sums DECIMAL(38,s).
+statement ok
+CREATE OR REPLACE TEMP TABLE q01_on AS SELECT sum(qty) AS sum_qty, sum(p) AS sum_base, sum(p * (1 - d)) AS sum_disc, sum(p * (1 - d) * (1 + x)) AS sum_charge, count(*) AS n FROM dcw.dbo.dect;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE q01_local AS SELECT sum(qty) AS sum_qty, sum(p) AS sum_base, sum(p * (1 - d)) AS sum_disc, sum(p * (1 - d) * (1 + x)) AS sum_charge, count(*) AS n FROM dect_local;
+
+query IIIII
+SELECT * FROM q01_on;
+----
+113.00	83164.69	76695.3044	79954.354512	6
+
+query I
+SELECT count(*) FROM (SELECT * FROM q01_on EXCEPT SELECT * FROM q01_local);
+----
+0
+
+query IIII
+SELECT typeof(sum_disc), typeof(sum_charge), (SELECT typeof(sum_disc) FROM q01_local LIMIT 1), (SELECT typeof(sum_charge) FROM q01_local LIMIT 1) FROM q01_on;
+----
+DECIMAL(38,4)	DECIMAL(38,6)	DECIMAL(38,4)	DECIMAL(38,6)
+
+query II
+SELECT dect_sent('%SUM(CAST(([p] * (@p_ - [d])) AS decimal(18,4)))%'), dect_sent('%CAST((CAST(([p] * (@p_ - [d])) AS decimal(18,4)) * (@p_ + [x])) AS decimal(18,6))%');
+----
+1	1
+
+# --- q06 / q11's shapes: a product of two decimals, of a decimal and a bigint (DECIMAL(34,2), not capped).
+statement ok
+CREATE OR REPLACE TEMP TABLE q06_on AS SELECT sum(p * d) AS v FROM dcw.dbo.dect WHERE d BETWEEN 0.05 AND 0.07 AND qty < 24;
+
+query I
+SELECT (SELECT v FROM q06_on) IS NOT DISTINCT FROM (SELECT sum(p * d) FROM dect_local WHERE d BETWEEN 0.05 AND 0.07 AND qty < 24);
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE q11_on AS SELECT sum(p * b) AS v FROM dcw.dbo.dect WHERE b < 4000000000;
+
+query II
+SELECT v, typeof(v) FROM q11_on;
+----
+2703000150701.70	DECIMAL(38,2)
+
+query I
+SELECT (SELECT v FROM q11_on) = (SELECT sum(p * b) FROM dect_local WHERE b < 4000000000);
+----
+true
+
+query II
+SELECT dect_sent('%SUM(CAST(([p] * [d]) AS decimal(18,4)))%') > 0, dect_sent('%SUM(CAST(([p] * [b]) AS decimal(34,2)))%') > 0;
+----
+true	true
+
+# --- Values of every mix as result columns (ORDER BY ... LIMIT: sent whole), against DuckDB's, types included.
+statement ok
+CREATE OR REPLACE TEMP TABLE mix_on AS SELECT id, s + i AS si, t * s AS ts, b - i AS bi, w + 1 AS w1, w * 2 AS w2, t + 2.5 AS t25, p * 0.05 AS p05, w + t AS wt, w * b AS wb, 1 - d AS one_d FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE mix_local AS SELECT id, s + i AS si, t * s AS ts, b - i AS bi, w + 1 AS w1, w * 2 AS w2, t + 2.5 AS t25, p * 0.05 AS p05, w + t AS wt, w * b AS wb, 1 - d AS one_d FROM dect_local ORDER BY id LIMIT 10;
+
+query I
+SELECT count(*) FROM (SELECT * FROM mix_on EXCEPT SELECT * FROM mix_local);
+----
+0
+
+query I
+SELECT count(*) FROM mix_on;
+----
+6
+
+query I
+SELECT count(*) FROM (SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = 'mix_on' EXCEPT SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = 'mix_local');
+----
+0
+
+query IIIIIII
+SELECT typeof(si), typeof(ts), typeof(w1), typeof(w2), typeof(t25), typeof(p05), typeof(wb) FROM mix_on LIMIT 1;
+----
+INTEGER	SMALLINT	DECIMAL(13,2)	DECIMAL(15,2)	DECIMAL(5,1)	DECIMAL(18,4)	DECIMAL(24,2)
+
+query I
+SELECT dect_sent('%TOP%[s] + [i]%') > 0;
+----
+true
+
+# --- Comparisons of two exact types, sent whole.
+statement ok
+CREATE OR REPLACE TEMP TABLE cmp_on AS SELECT id FROM dcw.dbo.dect WHERE p > d * 2 AND b < p AND i >= w ORDER BY id LIMIT 100;
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM cmp_on) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE p > d * 2 AND b < p AND i >= w);
+----
+true
+
+query III
+SELECT dect_sent('%TOP%[p] > CAST(([d] * @p_) AS decimal(18,2))%') > 0, dect_sent('%TOP%[b] < [p]%') > 0, dect_sent('%TOP%[i] >= [w]%') > 0;
+----
+true	true	true
+
+query I
+SELECT count(*) FROM dcw.dbo.dect WHERE qty * 100 > p * d;
+----
+3
+
+query I
+SELECT count(*) FROM dect_local WHERE qty * 100 > p * d;
+----
+3
+
+# A CASE / COALESCE with a constant: DuckDB widens its type (coalesce(rate, 1) is DECIMAL(19,9) for a DECIMAL(10,9)
+# rate), which the writer does not know -- a product of it is not cast to a guessed width (review of #515): no 8115
+# where DuckDB answers.
+query I
+SELECT count(*) FROM dcw.dbo.dect WHERE COALESCE(rate, 1) * amt > 1000000;
+----
+1
+
+query I
+SELECT count(*) FROM dect_local WHERE COALESCE(rate, 1) * amt > 1000000;
+----
+1
+
+query I
+SELECT dect_sent('%COUNT_BIG%CAST(([qty] * @p_) AS decimal(18,2)) > CAST(([p] * [d]) AS decimal(18,4))%') > 0;
+----
+true
+
+# A string literal beside a decimal: DuckDB computes in DOUBLE (`d + '0.1'` is 0.15000000000000002 for 0.05); beside an
+# integer `+` is a binder error (`+(INTEGER, DATE)` ties), `-` is the integer's own type -- the server would compute
+# the first two exactly in the column's type, so they are not sent (review of #817). Statements that go whole
+# (ORDER BY ... LIMIT, an aggregate), so the writer is asked.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE str_on AS SELECT id, d + '0.1' AS v FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+query II
+SELECT typeof(v), (SELECT list((id, v) ORDER BY id) FROM str_on) IS NOT DISTINCT FROM (SELECT list((id, d + '0.1') ORDER BY id) FROM dect_local) FROM str_on LIMIT 1;
+----
+DOUBLE	true
+
+query II
+SELECT (SELECT count(*) FROM dcw.dbo.dect WHERE d + '0.1' = 0.15), (SELECT count(*) FROM dect_local WHERE d + '0.1' = 0.15);
+----
+0	0
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE d + '0.1' = 0.15) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE d + '0.1' = 0.15), dect_sent('%[d] + %');
+----
+true	0
+
+statement error
+SELECT i + '5' FROM dcw.dbo.dect ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT i + '5' FROM dect_local ORDER BY id LIMIT 1;
+----
+Binder Error
+
+# `i - '5'` is INTEGER in DuckDB as on the server: sent.
+statement ok
+CREATE OR REPLACE TEMP TABLE str_int_on AS SELECT id, i - '5' AS v FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+query III
+SELECT typeof(v), (SELECT list((id, v) ORDER BY id) FROM str_int_on) IS NOT DISTINCT FROM (SELECT list((id, i - '5') ORDER BY id) FROM dect_local), dect_sent('%([i] - %') > 0 FROM str_int_on LIMIT 1;
+----
+INTEGER	true	true
+
+# The scan's filters: DuckDB widens a product's factors to its width when their internal types differ; the factors go
+# as they are only where the server computes them in DuckDB's type (a column, a product cast to it) and one stays a
+# decimal (review of #817). `(i + d) * r`: the sum is one digit wider on the server, whose product would pass 38 digits
+# and round 0.00000000001 to 0 -- not sent. `CAST(qty AS DECIMAL(18,0)) * price`: two integers multiply as int on the
+# server, overflowing at 2^31 where DuckDB's DECIMAL(18,0) does not -- the casts kept.
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect_strip; CREATE TABLE dbo.dect_strip (id int NOT NULL PRIMARY KEY, i int NOT NULL, d decimal(15,2) NOT NULL, r decimal(21,9) NOT NULL, qty int NOT NULL, price int NOT NULL); INSERT INTO dbo.dect_strip VALUES (1, 0, 0.01, 0.000000001, 50000, 50000), (2, 1, 1.00, 1.000000000, 10, 10), (3, 0, 0.00, 5.000000000, 1, 1)');
+
+statement ok
+SELECT mssql_invalidate_cache('dcs');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dect_strip_local AS SELECT * FROM dcs.dbo.dect_strip;
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect_strip WHERE (i + d) * r > 0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_strip_local WHERE (i + d) * r > 0);
+----
+true
+
+query I
+SELECT list(id ORDER BY id) FROM dcs.dbo.dect_strip WHERE (i + d) * r > 0;
+----
+[1, 2]
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect_strip WHERE CAST(qty AS DECIMAL(18,0)) * price > 1000000) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_strip_local WHERE CAST(qty AS DECIMAL(18,0)) * price > 1000000);
+----
+true
+
+# --- An overflow is raised on both sides: 99999999.99 squared passes DuckDB's DECIMAL(18,4) (8115 on the server, the
+# product cast to it).
+statement error
+SELECT sum(q * q) FROM dcw.dbo.dect_ov;
+----
+<REGEX>:.*SQL Server error \[8115.*
+
+statement error
+SELECT sum(q * q) FROM dect_ov_local;
+----
+<REGEX>:.*Overflow in multiplication.*
+
+query I
+SELECT sum(q * q) FROM dcw.dbo.dect_ov WHERE id = 1;
+----
+2.2500
+
+# --- Past 38 digits (#515), as DuckDB keeps them: its DECIMAL(38, s). A product of at most 6 digits of scale keeps it
+# on the server too: sent, nothing cast.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE big_w_on AS SELECT sum(big * w) AS v FROM dcw.dbo.dect;
+
+query II
+SELECT v, typeof(v) FROM big_w_on;
+----
+15432098626543211016.6399	DECIMAL(38,4)
+
+query I
+SELECT (SELECT v FROM big_w_on) = (SELECT sum(big * w) FROM dect_local);
+----
+true
+
+query I
+SELECT dect_sent('%SUM(([big] * [w]))%') > 0;
+----
+true
+
+# A constant's own digits: q11's sum(…) * 0.0001000000 (DECIMAL(11,10) to DuckDB, DECIMAL(38,12) the product) computed
+# over decimal(4,4) and cast to DuckDB's type; and compared with sum(…) in DuckDB's DECIMAL(38,12), each side cast to it.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE q11_threshold_on AS SELECT sum(big) * 0.0001000000 AS v FROM dcw.dbo.dect;
+
+query II
+SELECT v, typeof(v) FROM q11_threshold_on;
+----
+1234567890123456.790311000000	DECIMAL(38,12)
+
+query I
+SELECT (SELECT v FROM q11_threshold_on) = (SELECT sum(big) * 0.0001000000 FROM dect_local);
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE q11_having_on AS SELECT id FROM dcw.dbo.dect GROUP BY id HAVING sum(big) > sum(big) * 0.0001000000 ORDER BY id LIMIT 10;
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM q11_having_on) = (SELECT list(id ORDER BY id) FROM (SELECT id FROM dect_local GROUP BY id HAVING sum(big) > sum(big) * 0.0001000000));
+----
+true
+
+query II
+SELECT dect_sent('%CAST((SUM([big]) * CAST(@p_ AS decimal(4,4))) AS decimal(38,12))%') > 0, dect_sent('%CAST(SUM([big]) AS decimal(38,12)) > CAST((SUM([big]) * CAST(@p_ AS decimal(4,4))) AS decimal(38,12))%') > 0;
+----
+true	true
+
+# `+ -` whose scale and integral part pass 38 digits: both operands cast to DuckDB's DECIMAL(38, s), as DuckDB casts
+# them; a comparison so too.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE big_rate_on AS SELECT id, big + rate AS v, big - rate AS m FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+query III
+SELECT typeof(v), typeof(m), (SELECT list((id, v, m) ORDER BY id) FROM big_rate_on) = (SELECT list((id, big + rate, big - rate) ORDER BY id) FROM dect_local) FROM big_rate_on LIMIT 1;
+----
+DECIMAL(38,9)	DECIMAL(38,9)	true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE big_gt_rate_on AS SELECT id FROM dcw.dbo.dect WHERE big > rate ORDER BY id LIMIT 10;
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM big_gt_rate_on) = (SELECT list(id ORDER BY id) FROM dect_local WHERE big > rate);
+----
+true
+
+query II
+SELECT dect_sent('%(CAST([big] AS decimal(38,9)) + CAST([rate] AS decimal(38,9)))%') > 0, dect_sent('%(CAST([big] AS decimal(38,9)) > CAST([rate] AS decimal(38,9)))%') > 0;
+----
+true	true
+
+# An operand DuckDB's DECIMAL(38,9) does not hold (30 integral digits): DuckDB's cast fails, the server's 8115.
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect_huge; CREATE TABLE dbo.dect_huge (id int NOT NULL PRIMARY KEY, big decimal(38,2) NOT NULL, rate decimal(10,9) NOT NULL); INSERT INTO dbo.dect_huge VALUES (1, 100000000000000000000000000000.00, 0.5)');
+
+statement ok
+SELECT mssql_invalidate_cache('dcw');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dect_huge_local AS SELECT * FROM dcs.dbo.dect_huge;
+
+statement error
+SELECT big + rate FROM dect_huge_local;
+----
+<REGEX>:.*(out of range|Could not cast).*
+
+statement error
+SELECT big + rate FROM dcw.dbo.dect_huge ORDER BY id LIMIT 1;
+----
+<REGEX>:.*SQL Server error \[8115.*
+
+statement error
+SELECT count(*) FROM dect_huge_local WHERE big > rate;
+----
+<REGEX>:.*(out of range|Could not cast).*
+
+statement error
+SELECT count(*) FROM dcw.dbo.dect_huge WHERE big > rate;
+----
+<REGEX>:.*SQL Server error \[8115.*
+
+# A product past 38 digits of more than 6 digits of scale: the server would round it -- not sent, DuckDB's answer.
+statement ok
+SELECT dect_free();
+
+query I
+SELECT (SELECT sum(big * rate) FROM dcw.dbo.dect) = (SELECT sum(big * rate) FROM dect_local);
+----
+true
+
+query I
+SELECT dect_sent('%[big] * [rate]%');
+----
+0
+
+# --- The catalog scan's filters: a capped product cast to DuckDB's type.
+statement ok
+SELECT dect_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE p * d > 900) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE p * d > 900);
+----
+true
+
+query I
+SELECT dect_sent('%CAST(([p] * [d]) AS decimal(18,4))%') > 0;
+----
+true
+
+statement error
+SELECT count(*) FROM dcs.dbo.dect_ov WHERE q * q > 0;
+----
+<REGEX>:.*SQL Server error \[8115.*
+
+# Past 38 digits in the scan's filters: a product of at most 6 digits of scale, a sum whose scale and integral part fit.
+statement ok
+SELECT dect_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE big * w > 1000) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE big * w > 1000);
+----
+true
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE big + big > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE big + big > 1);
+----
+true
+
+# DuckDB widens a product's factors to its result's width when their internal types differ (BIGINT * DECIMAL(10,9) as
+# DECIMAL(29,0) * DECIMAL(29,9)): sent as the factors are, where the server keeps the scale with them, the product
+# cast to DuckDB's type (review of #817; with the casts the server's product would pass 38 digits).
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE b * rate > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE b * rate > 1);
+----
+true
+
+query III
+SELECT dect_sent('%CAST(([big] * [w]) AS decimal(38,4))%') > 0, dect_sent('%([big] + [big])%') > 0, dect_sent('%CAST(([b] * [rate]) AS decimal(29,9))%') > 0;
+----
+true	true	true
+
+# DuckDB's widening casts of integers in the scan's filters: smallint + int in INTEGER, int = bigint in BIGINT.
+statement ok
+SELECT dect_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE s + i > 0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE s + i > 0);
+----
+true
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE i = b) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE i = b);
+----
+true
+
+query II
+SELECT dect_sent('%(CAST([s] AS int) + [i])%') > 0, dect_sent('%(CAST([i] AS bigint) = [b])%') > 0;
+----
+true	true
+
+# An integer the server holds in another range is not computed there: HUGEINT (a literal past BIGINT) overflows at
+# 1.7e38 in DuckDB, decimal(38,0) at 10^38 on the server.
+statement ok
+SELECT dect_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE i * 100000000000000000000 > 0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE i * 100000000000000000000 > 0);
+----
+true
+
+query I
+SELECT dect_sent('%[i]%* @p_%');
+----
+0
+
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect; DROP TABLE IF EXISTS dbo.dect_ov; DROP TABLE IF EXISTS dbo.dect_huge; DROP TABLE IF EXISTS dbo.dect_strip');

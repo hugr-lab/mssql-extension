@@ -143,8 +143,8 @@ struct ExpressionEncodeContext {
 	// wider integer or to a decimal that holds it, a decimal to a wider one --
 	// as CAST(... AS ...) instead of refusing it. The staged MERGE sets it: its
 	// values mix the target's columns with the source's wider types
-	// (`t.v + len(...)` is `CAST(v AS BIGINT) + ...`). The scan path leaves it
-	// off. Inherited by children.
+	// (`t.v + len(...)` is `CAST(v AS BIGINT) + ...`). The scan path sets it too
+	// (#515: DuckDB casts an integer beside a decimal, a narrower decimal beside a wider one). Inherited by children.
 	bool widening_casts = false;
 	//! The column reference being encoded is the direct operand of IS [NOT] NULL, which a column
 	//! read through a cast answers the same on the server: the cast is NULL exactly when the column

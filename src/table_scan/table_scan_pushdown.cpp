@@ -64,6 +64,9 @@ static ExpressionEncodeContext BuildEncodeContext(ClientContext &context, const 
 	ctx.vector_pushdown = VectorDistancePushdown(context, bind_data);
 	// Spec 094 P2: a spatial predicate under mssql_spatial_pushdown.
 	ctx.spatial_pushdown = LoadSpatialPushdown(context);
+	// #515: DuckDB's own exact widening casts (an integer beside a decimal, a narrower decimal beside a wider one, as
+	// DuckDB's binder casts them for `+ - *` and comparisons) written as the server's CAST.
+	ctx.widening_casts = true;
 	return ctx;
 }
 

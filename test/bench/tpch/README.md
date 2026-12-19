@@ -13,6 +13,7 @@ Other commands:
 - `trace`: what each client sends to the server, read from `sys.dm_exec_query_stats`;
 - `drop`: remove the test databases;
 - `--strings spec|nvarchar|utf8` and `--collation`: the string schema.
+- `--duckdb-memory-limit 8GB` and `--duckdb-threads 4`: `SET memory_limit` / `SET threads` at the head of every DuckDB session the harness starts (`gen`, `load`, each client's). The sessions run with `-no-init`, so nothing else limits them; on a laptop beside the server, give both.
 
 `queries/duckdb/` holds DuckDB's own TPC-H texts (`tpch_queries()`). `queries/tsql/` holds the same queries in T-SQL:
 - `substring(x, a, b)`, `year(x)` and `TOP n` replace DuckDB's spellings;
