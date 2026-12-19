@@ -2165,8 +2165,10 @@ size_t UnitPageCache::MemoryBytes() {
 static void CheckLogOver(const OpenedHeaders &below, const OpenedHeaders &log) {
 	const auto &b = below.Set();
 	const auto &l = log.Set();
-	const std::string below_name = "\"" + below.Path(below.families.front()->file) + "\"";
-	const std::string log_name = "\"" + log.Path(log.families.front()->file) + "\"";
+	// By its set (`path (position k)` past 1): one file can hold the full, the differential and the log backups.
+	const std::string below_name =
+		"\"" + BackupSetName(below.Path(below.families.front()->file), below.position) + "\"";
+	const std::string log_name = "\"" + BackupSetName(log.Path(log.families.front()->file), log.position) + "\"";
 	if (l.kind != BackupKind::Log) {
 		throw FormatError(log_name + " is not a log backup, so it is not on a log version's path");
 	}
@@ -2187,8 +2189,8 @@ static void CheckLogOver(const OpenedHeaders &below, const OpenedHeaders &log) {
 void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff) {
 	const auto &f = full.Set();
 	const auto &d = diff.Set();
-	const std::string full_name = "\"" + full.Path(full.families.front()->file) + "\"";
-	const std::string diff_name = "\"" + diff.Path(diff.families.front()->file) + "\"";
+	const std::string full_name = "\"" + BackupSetName(full.Path(full.families.front()->file), full.position) + "\"";
+	const std::string diff_name = "\"" + BackupSetName(diff.Path(diff.families.front()->file), diff.position) + "\"";
 	auto kind = [](BackupKind k) {
 		return k == BackupKind::Full ? "a full" : k == BackupKind::Differential ? "a differential" : "a log";
 	};
@@ -2516,7 +2518,7 @@ static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::str
 		chosen.diff_position = chosen.history.backups[chosen.version.diff].position;
 	}
 	for (size_t step : chosen.version.logs) {
-		logs.push_back(chosen.history.backups[step].paths);
+		logs.push_back({chosen.history.backups[step].paths, chosen.history.backups[step].position});
 	}
 	return chosen;
 }
@@ -2651,14 +2653,13 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 //! Spec 090 C2a: the log backup on `log` over `below` -- the version before it on a log version's path, opened for the
 //! statement --: its own files, its entry in the ObjectCache keyed by every file of the path (the version below its
 //! base), its place on the path checked (CheckLogOver). As a differential over its full (OpenOverlay).
-static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement below,
-									  const std::vector<std::string> &log) {
+static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement below, const LogStep &log) {
 	const bool strict = below.backup->StrictLayout();
 	OpenedForStatement opened;
-	opened.files.reset(
-		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(log.begin(), log.end()))));
+	opened.files.reset(new StatementFiles(
+		context, ByteSource::Open(context, vector<std::string>(log.paths.begin(), log.paths.end()))));
 	auto &cache = ObjectCache::GetObjectCache(context);
-	const std::string log_key = CacheKey(*opened.files, strict);
+	const std::string log_key = CacheKey(*opened.files, strict, log.position);
 	if (!below.cache_key.empty() && !log_key.empty()) {
 		opened.cache_key = "mssql_backup_log:" + below.cache_key + '\x1d' + log_key;
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
@@ -2673,7 +2674,7 @@ static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement
 		opened.backup = nullptr;
 	}
 	if (!opened.backup) {
-		auto headers = ReadBackupHeaders(*opened.files);
+		auto headers = ReadBackupHeaders(*opened.files, log.position);
 		CheckLogOver(below.backup->Headers(), *headers);
 		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), below.backup, strict);
 		if (!opened.cache_key.empty()) {
@@ -2930,7 +2931,9 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	} catch (FormatError &e) {
 		throw FormatError("backup file \"" + paths.front() + "\"" +
 						  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") +
-						  (logs.empty() ? std::string() : " and the log backups to \"" + logs.back().front() + "\"") +
+						  (logs.empty() ? std::string()
+										: " and the log backups to \"" +
+											  BackupSetName(logs.back().paths.front(), logs.back().position) + "\"") +
 						  ": " + WithoutPrefix(e));
 	}
 	// The schemas a listing of the attached backup shows are the filter's too.

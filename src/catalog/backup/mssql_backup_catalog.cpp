@@ -1020,7 +1020,7 @@ MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const Wants
 		// Spec 090 C2a: a log version's log backups, in path order, each over the version before it.
 		mssql::backup::LogSteps logs;
 		for (size_t step : version.logs) {
-			logs.push_back(versions.backups[step].paths);
+			logs.push_back({versions.backups[step].paths, versions.backups[step].position});
 		}
 		try {
 			auto opened = mssql::backup::OpenAttachedBackup(

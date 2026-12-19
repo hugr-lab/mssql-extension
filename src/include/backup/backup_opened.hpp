@@ -614,8 +614,13 @@ struct AttachedBackup {
 	}
 };
 
-//! Spec 090 C2a: a log version's log backups in path order, each a backup's files (its paths).
-using LogSteps = std::vector<std::vector<std::string>>;
+//! Spec 090 C2a: a log version's log backups in path order, each a backup's files (its paths) and, spec 101, its
+//! backup set in them (a .trn that NOINIT appends every log backup to holds them all).
+struct LogStep {
+	std::vector<std::string> paths;
+	uint32_t position = 1;
+};
+using LogSteps = std::vector<LogStep>;
 
 //! A version of a history (task 24b, DQ-48), as AT names one: `unit` "version" (a number) or "timestamp"
 //! (the last version finished by it); none when `unit` is empty -- the default version. `key`, set when a

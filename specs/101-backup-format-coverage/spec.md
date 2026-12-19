@@ -136,6 +136,9 @@ Results:
   - The parameters: `AddLayoutParameter` adds `position`, `AddDiffParameter` adds `diff_position`. The change
     listings carry them (`OpenTwoStates`), with `diff :=` only.
   - ATTACH: the `position` and `diff_position` options, not beside `history`.
+  - Spec 090 C2a's log versions (rebased onto it, 2026-12-19): a `LogSteps` entry is a log backup's paths and its
+    position (`LogStep`), so `OpenLogOver` opens each step at its set (`ReadBackupHeaders`, `CacheKey`) and a log
+    version's path can run through one `.trn` that NOINIT appends every log backup to.
   - `backup_set`: BackupSize by E1's rule.
   - The two refusals that read "not supported yet" (`backup_opened`, `backup_page_index`) are gone.
 - **The review of part 1** (a fresh-context review, 2026-12-18; single-set files found to read as before):

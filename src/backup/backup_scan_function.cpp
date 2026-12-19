@@ -401,6 +401,10 @@ void Serialize(Serializer &serializer, const optional_ptr<FunctionData> bind_dat
 	serializer.WritePropertyWithDefault<int8_t>(119, "at_recovery", data.at.recovery, int8_t(-1));
 	serializer.WritePropertyWithDefault<uint32_t>(120, "position", data.at.position, 1);
 	serializer.WritePropertyWithDefault<uint32_t>(121, "diff_position", data.at.diff_position, 1);
+	// Whether the call named them: a plan deserialized must not say "with no position := its first is read" over a
+	// call that named one (review of the rebase onto C2a).
+	serializer.WritePropertyWithDefault<bool>(122, "position_given", data.at.position_given, false);
+	serializer.WritePropertyWithDefault<bool>(123, "diff_position_given", data.at.diff_position_given, false);
 }
 
 unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunction &) {
@@ -427,6 +431,9 @@ unique_ptr<FunctionData> Deserialize(Deserializer &deserializer, BoundTableFunct
 	data->at.recovery = deserializer.ReadPropertyWithExplicitDefault<int8_t>(119, "at_recovery", int8_t(-1));
 	data->at.position = deserializer.ReadPropertyWithExplicitDefault<uint32_t>(120, "position", 1);
 	data->at.diff_position = deserializer.ReadPropertyWithExplicitDefault<uint32_t>(121, "diff_position", 1);
+	data->at.position_given = deserializer.ReadPropertyWithExplicitDefault<bool>(122, "position_given", false);
+	data->at.diff_position_given =
+		deserializer.ReadPropertyWithExplicitDefault<bool>(123, "diff_position_given", false);
 	{
 		SerialSideBySide serial(data->max_threads == 1);  // as BindScan opens it (the review of #725)
 		BindTable(deserializer.Get<ClientContext &>(), *data, nullptr);

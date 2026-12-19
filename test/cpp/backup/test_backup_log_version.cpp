@@ -315,10 +315,10 @@ int main() {
 		const auto &v = history.versions.back();
 		LogSteps logs;
 		for (size_t step : v.logs) {
-			logs.push_back(history.backups[step].paths);
+			logs.push_back({history.backups[step].paths, history.backups[step].position});
 		}
 		auto attached = OpenAttachedBackup(context, "bl", history.backups[v.full].paths, nullptr, nullptr, {}, false,
-										   false, true, false, logs);
+										   false, true, false, history.backups[v.full].position, 1, logs);
 		Check(v.IsLog() && attached->backup->IsLogVersion() &&
 				  MSSQLBackupCatalog::StateKey(*attached) == MSSQLBackupCatalog::StateKey(history, v),
 			  "a log version's state key, from its opened chain, is the history's");
@@ -338,10 +338,10 @@ int main() {
 		const auto &v = history.versions[1];
 		LogSteps logs;
 		for (size_t step : v.logs) {
-			logs.push_back(history.backups[step].paths);
+			logs.push_back({history.backups[step].paths, history.backups[step].position});
 		}
 		auto attached = OpenAttachedBackup(context, "ch", history.backups[v.full].paths, nullptr, nullptr, {}, false,
-										   false, true, false, logs);
+										   false, true, false, history.backups[v.full].position, 1, logs);
 		const auto stage = attached->backup->RecoveredIfBuilt();
 		const Lsn last = history.Last(v).set.last_lsn;
 		const Lsn base_first = history.backups[v.full].set.first_lsn;
