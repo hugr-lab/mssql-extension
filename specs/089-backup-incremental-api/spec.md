@@ -532,6 +532,26 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   so one value is one digest in row or off row and in any record form (measured on `moves.sql`: a heap
   REBUILD, a shrink, a PAGE heap rebuilt, a heap rebuilt into ROW form, values off row and in row, a SPLIT's
   rows -- every one a move).
+  Review of #823 (owner, 2026-12-19: the memory bounded by DuckDB's own spilling structures, nothing of a
+  table held whole). The pairing by value is two passes:
+  1. the changed rows go to DuckDB's radix partitions (spilled) by their (digest, rid), so a value's rows
+     spread as rids do however many share it; a partition is taken whole (bounded by the partitions' count, as
+     the pairing by rid is), and a row both states hold at one rid with one value dropped as none;
+  2. the rest go to two DuckDB `Sort`s, one per state, by (digest, rid) -- external past the operator budget,
+     their runs in the buffer manager's blocks, evicted to `temp_directory` -- and are read back side by side a
+     chunk at a time: within a value the k-th older row pairs with the k-th newer, the same pairs as before,
+     the rest paired by rid.
+
+  Measured on `moves.sql`'s `h_dups` (12,000 rows of three values rebuilt: 11,990 moves) under
+  `operator_memory_limit = '1MB'` with `debug_force_external`. Where `_mssql_rid` is a unique clustered key
+  both states form alike, equal values are one rid and the value pairing is skipped: the listing is then the
+  one without `rid_moves`, a row whose record bytes differ with its values the same included (an update of
+  equal values there, as without it). The collector's own
+  bookkeeping no longer holds an entry a page: its work list is read off the partitions' page lists as units
+  claim it, and the page owners are kept by extent (two bytes or so a page, where the work list and the owners
+  were some 60). What still grows with the table: the scan's page lists (8 bytes a page and state, the
+  attached backup's model), and the temp space of the rows that moved -- a REBUILD of a whole heap moves every
+  row, about a hundred bytes each spilled.
 - **`_mssql_cause`** on `table_changes`' rows: `truncate` or `switch_out` on a removed row whose
   rowset a TRUNCATE emptied or a SWITCH OUT took, by the rowset rule `schema_changes` reports
   `table_truncated` and `partition_switched_out` by; else NULL. The collector knows each page's rowset.
@@ -552,7 +572,33 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
     Nothing in the catalog tells it from rows deleted and inserted in place, so it is no `table_truncated`
     and its rows pair by place: D3's limit (a row deleted and replaced inside one step reads as an update),
     not a wrong mirror. Measured with the reload first in the step; after a shrink the reload went
-    elsewhere and the truncation was seen.
+    elsewhere and the truncation was seen. Whether it happens is the server's allocation: in the oracle lane
+    the same script's reload took the freed page on 2017 and 2019 and not on 2022 and 2025.
+  - Review of #823 (owner, 2026-12-19: through the log, now): where the history holds the log between the two
+    states, the TRUNCATEs are read from it. Measured with fn_dblog on 2017, 2019, 2022 and 2025: a TRUNCATE
+    logs in one transaction a `LOP_HOBT_DDL` ALTER_HOBT naming each rowset it empties (a 36-byte fixed part:
+    u32 @24 the object part, u16 @28 the index part, u16 @30 the partition part, u32 @32 the action, 2) and a
+    `SET_BITS` in an IAM context clearing the extents it frees of the rowset's units, and modifies the rowset's
+    rows of sys.sysrowsets and sys.sysallocunits -- `TRUNCATE ... WITH (PARTITIONS)` too, and one inside an
+    explicit transaction (named `user_transaction`, not `TRUNCATE TABLE`: the name decides nothing). An
+    `ALTER COLUMN` logs the HOBT_DDL alone, a `DELETE` that frees extents the SET_BITS alone; a REBUILD, a DROP
+    TABLE and a partition MERGE log both, but delete the rowset's rows of sys.sysrowsets and sys.sysallocunits
+    in that transaction (measured on `moves.sql`'s log), which a TRUNCATE never does. So: a committed
+    transaction with both kinds for a rowset's unit and no such deletion is its TRUNCATE (`backup_log_truncates`:
+    `TruncateScanner` streams each backup's records once -- a log backup's whole log, a data backup's tail --
+    holding only the transactions open at once, its result kept beside the backup's entry in the opened-file
+    cache; `LoggedTruncates::Merge` puts a transaction's parts together across two log backups). The backups
+    read are the history's of the newer state's database and recovery fork whose LSNs reach past the older
+    state's LastLSN and begin before the newer state's (its log backups, the later data backups' tails), or
+    `diff :=`'s tail; a commit counts in [older LastLSN, newer LastLSN) (a LastLSN is the record after its
+    state's), and only a transaction some backup read holds the BEGIN of (a part alone may lack the deletion
+    that makes it a REBUILD). Such a rowset is `table_truncated` and read whole whatever its units say; one gone
+    since (merged into another, `moves.sql`'s `p_part`) is read whole too, with no event (no newer partition is
+    it) -- but one switched out keeps `switch_out` (a sliding window truncates its staging table after the
+    SWITCH: the same rowset and units). Without the log between them (two data backups) the limit above stands;
+    a TRUNCATE in one transaction with a REBUILD or a DROP is left to the units, one rolled back to a savepoint
+    (its extents set again in compensation records) is none, and one transaction that runs an ALTER COLUMN and
+    a DELETE freeing the same rowset's extents reads as a TRUNCATE -- the rowset read whole, the feed exact.
 - **Clustered columnstore row changes** (088 D7, the evidence measured on E11). Between two states the
   changed rows are:
   - the rows of rowgroups that appeared, disappeared or became TOMBSTONE;
@@ -569,7 +615,11 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   is checked first, and the comparison is fixed if not. PR 1c: it did not (`moves.sql`'s `c_alter`, a
   size-of-data `ALTER COLUMN` then a REBUILD, and `c_rowcomp`, rebuilt into ROW form: every row an
   update with equal values); rows are now compared by value whenever the two states' rowsets lay records
-  out in more than one form (compression, or any physical column's place).
+  out in more than one form (compression, or any physical column's place). Review of #823 (nit 4, rejected):
+  comparing only the columns both states share would spare a metadata-only ADD COLUMN the comparison by value,
+  but a REBUILD in the same step rewrites every record with the added column in its column count and null
+  bitmap, the shared columns' places unchanged -- by bytes every rebuilt row would be an update of equal values,
+  the case this fixed.
 
 ## The applier (surface)
 

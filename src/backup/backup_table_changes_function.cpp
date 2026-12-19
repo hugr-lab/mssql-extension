@@ -215,7 +215,8 @@ void FindOldTable(TableChangesBindData &data) {
 		const CatalogModel &old_whole = data.states.old_whole ? *data.states.old_whole : old_model;
 		const CatalogModel &new_whole =
 			data.states.new_whole ? *data.states.new_whole : data.states.new_catalog->Model();
-		const WholeRowsets whole = WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole);
+		const WholeRowsets whole =
+			WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole, data.states.truncates.get());
 		data.truncated_rowsets = whole.truncated;
 		data.switched_out_rowsets = whole.switched_out;
 	}
@@ -958,9 +959,12 @@ void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<L
 		 "pages changed, every row's value tree is walked too. rid_moves := true pairs the changed rows by their "
 		 "values "
 		 "first, then by _mssql_rid: a row a REBUILD or a shrink moved is an update_preimage at its older rid and an "
-		 "update_postimage whose _mssql_old_rid names it. A rowset a TRUNCATE emptied or a SWITCH OUT took is read "
+		 "update_postimage whose _mssql_old_rid names it; each value's rows streamed through DuckDB's sort, "
+		 "which spills past the operator budget. A rowset a TRUNCATE emptied or a SWITCH OUT took is read "
 		 "whole: its older rows deleted, _mssql_cause 'truncate' or 'switch_out', a truncated one's newer rows "
-		 "inserted, none paired with another row. A created or reloaded table: its rows inserted. The states as "
+		 "inserted, none paired with another row; where the history holds the log between the states, a TRUNCATE "
+		 "is read from it too (one whose reload took back the page it freed leaves the catalog as it was). A "
+		 "created or reloaded table: its rows inserted. The states as "
 		 "mssql_backup_schema_changes takes them. Under recovery := true (else an attached backup's ATTACH option) "
 		 "both states as RESTORE ... WITH RECOVERY leaves them, the pages written past the older one's watermark "
 		 "compared (the lower of its LastLSN and its oldest open transaction's BEGIN); a table recovery does not cover "

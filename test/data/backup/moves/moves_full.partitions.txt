@@ -3,6 +3,7 @@ schema_name|table_name|partition_number|filegroup|rows|compression
 dbo|c_alter|1|PRIMARY|300|NONE
 dbo|c_rowcomp|1|PRIMARY|300|NONE
 dbo|filler|1|PRIMARY|400|NONE
+dbo|h_dups|1|PRIMARY|12000|NONE
 dbo|h_lob|1|PRIMARY|20|NONE
 dbo|h_page|1|PRIMARY|500|PAGE
 dbo|h_quiet|1|PRIMARY|100|NONE

@@ -742,7 +742,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 										   states.history_break, none, states.old_whole.get(), states.new_whole.get(),
 										   states.history_break ? nullptr : &old_indexes,
 										   states.history_break ? nullptr : &new_indexes,
-										   data.has_keys ? &data.keys : nullptr));
+										   data.has_keys ? &data.keys : nullptr, states.truncates.get()));
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FUNCTION, e.what());
 	}

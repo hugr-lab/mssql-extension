@@ -3,6 +3,7 @@ schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_uniq
 dbo|c_alter|1|pk_c_alter|1|1|1|0|0|0|0|1|NULL
 dbo|c_rowcomp|1|pk_c_rowcomp|1|1|1|0|0|0|0|1|NULL
 dbo|filler|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|h_dups|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_lob|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_page|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_quiet|0|NULL|0|0|0|0|0|0|0|NULL|NULL

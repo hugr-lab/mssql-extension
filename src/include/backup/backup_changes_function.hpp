@@ -10,6 +10,7 @@
 #pragma once
 
 #include "backup/backup_indexes.hpp"
+#include "backup/backup_log_truncates.hpp"
 #include "backup/backup_opened.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -61,6 +62,11 @@ struct TwoStates {
 	std::shared_ptr<const CatalogModel> old_whole, new_whole;
 	//! The pages the step wrote, when the pair knows them (WrittenPages); none between data versions.
 	std::shared_ptr<const WrittenPages> written;
+	//! Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold (LoggedTruncates) -- a history's
+	//! backups whose LSNs reach past the older state's LastLSN and begin before the newer state's (its log backups, the
+	//! later data backups' tails), or diff :='s tail --, read once per backup (its records streamed, kept beside its
+	//! entry in the opened-file cache). None across a history break, nor for one state.
+	std::shared_ptr<const LoggedTruncates> truncates;
 };
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.

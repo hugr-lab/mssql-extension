@@ -6,6 +6,8 @@ dbo|c_alter|3|w|char|sys|175|20|0|0|SQL_Latin1_General_CP1_CI_AS|0|0|0|0|0|0
 dbo|c_rowcomp|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|c_rowcomp|2|v|varchar|sys|167|30|0|0|SQL_Latin1_General_CP1_CI_AS|0|0|0|0|0|0
 dbo|filler|1|c|char|sys|175|8000|0|0|SQL_Latin1_General_CP1_CI_AS|0|0|0|0|0|0
+dbo|h_dups|1|v|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|h_dups|2|w|char|sys|175|8|0|0|SQL_Latin1_General_CP1_CI_AS|0|0|0|0|0|0
 dbo|h_lob|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|h_lob|2|doc|varchar|sys|167|-1|0|0|SQL_Latin1_General_CP1_CI_AS|1|0|0|0|0|0
 dbo|h_page|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0

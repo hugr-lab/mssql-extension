@@ -3,17 +3,20 @@ moves*.sql), DuckDB only.
 
     python3 -I test/backup/compare_feed.py --duckdb build/release/duckdb /tmp/bak/2022
 
-DIR holds generate.sh's output for one version (chain_c00_full.bak and chain_cNN_diff.bak, moves_full.bak and
-moves_diff.bak among others). Each fixture's data versions are attached as one history under recovery. For every pair of
-them, consecutive or not, and every table both states have (a clustered columnstore excluded until spec 089 PR 1d), the
-listing taken both ways, with rid_moves := true and without:
+DIR holds generate.sh's output for one version (chain_c00_full.bak and chain_cNN_diff.bak, moves_full.bak, moves_log.trn
+and moves_diff.bak among others). Each fixture's backups are attached as one history under recovery -- the chain's data
+backups, the moves fixture's with its log backup, which says what the step's TRUNCATEs emptied (review of #823). For
+every pair of its data versions, consecutive or not, and every table both states have (a clustered columnstore excluded
+until spec 089 PR 1d), the listing taken both ways, with rid_moves := true and without:
 - the older recovered state, less the rows the deletions (delete, update_preimage) name by _mssql_rid, plus the
   insertions (insert, update_postimage), equals the newer recovered state, row for row with _mssql_rid (EXCEPT ALL both
   ways);
 - every row the deletions name is one of the older state's;
 - every move (an update_postimage with _mssql_old_rid) names a preimage of the same values at that rid, one of the older
   state's rows, never its own rid; a cause (_mssql_cause) only on a delete;
-- mssql_backup_changed_tables lists every table whose rows changed (spec 089 acceptance 4).
+- mssql_backup_changed_tables lists every table whose rows changed (spec 089 acceptance 4);
+- the moves fixture's rows of rowsets read whole carry their cause, as many as each TRUNCATE and SWITCH OUT took (the
+  log tells a truncate whatever the server's allocation did on this version: review of #823).
 compare_rows.sh compares each recovered state with RESTORE (its RECOVERY and RECOVERY_OVERLAYS lists), so together the
 feed carries RESTORE of the older state to RESTORE of the newer (spec 089 § Testing, acceptance 1). Whether the chain
 holds the watermark's case -- T1's updated rows of k on a page written before version 2's CheckpointLSN, which a later
@@ -27,12 +30,25 @@ import os
 import subprocess
 import sys
 
-# Each fixture: its files' prefix, a table every version has (an empty or short list would pass with nothing compared;
-# review of #811), and the rid_moves values checked.
+# Each fixture: its files' prefix, the files of its history (the chain's logs are spec 090's chain mode, read apart), a
+# table every version has (an empty or short list would pass with nothing compared; review of #811), and the rid_moves
+# values checked.
 FIXTURES = (
-    ("chain", "k", ("false", "true")),
-    ("moves", "h_rebuild", ("false", "true")),
+    ("chain", "chain_*.bak", "k", ("false", "true")),
+    ("moves", "moves_*.[bt][ar]?", "h_rebuild", ("false", "true")),
 )
+
+# The moves fixture's rows deleted for a cause between its first and last data versions, by table (moves_changes.sql:
+# p_part's partition 2 truncated, then merged away, 3 switched out; p_str's first partition, t_nu, t_trunc -- its reload
+# on the page it freed -- and t_trunc_ck truncated).
+MOVES_CAUSES = {
+    ("p_part", "switch_out"): 100,
+    ("p_part", "truncate"): 100,
+    ("p_str", "truncate"): 9,
+    ("t_nu", "truncate"): 40,
+    ("t_trunc", "truncate"): 10,
+    ("t_trunc_ck", "truncate"): 10,
+}
 
 
 def sql_string(s):
@@ -40,12 +56,12 @@ def sql_string(s):
 
 
 class Session:
-    def __init__(self, binary, directory, prefix):
+    def __init__(self, binary, directory, files):
         self.binary = binary
         self.preamble = (".output /dev/null\n"
                          "SET enable_logging = false;\n"
                          "SET memory_limit = '4GB';\n"
-                         f"ATTACH {sql_string(os.path.join(directory, prefix + '_*.bak'))} AS ch "
+                         f"ATTACH {sql_string(os.path.join(directory, files))} AS ch "
                          "(TYPE mssql_backup, history true, recovery true);\n"
                          ".output\n")
 
@@ -90,12 +106,13 @@ def feed_check(table, a, b, rid_moves):
             "(SELECT count(*) FROM c WHERE _mssql_cause IS NOT NULL AND change_type <> 'delete') AS bad_causes")
 
 
-def check_fixture(binary, directory, prefix, anchor, modes, failures):
+def check_fixture(binary, directory, prefix, files, anchor, modes, failures):
     """The fixture's pairs into `failures`; the number compared, or None when the directory has no such fixture."""
     if not glob.glob(os.path.join(directory, prefix + "_*.bak")):
         return None
-    session = Session(binary, directory, prefix)
-    ok, versions = session.query("SELECT snapshot_id AS v FROM ch.snapshots() ORDER BY 1")
+    session = Session(binary, directory, files)
+    # Its data versions: a log version is no bound of a listing until spec 090's C3.
+    ok, versions = session.query("SELECT snapshot_id AS v FROM ch.snapshots() WHERE backup_type <> 'log' ORDER BY 1")
     if not ok:
         failures.append(f"{prefix}: the versions: {versions}")
         return 0
@@ -140,6 +157,24 @@ def check_fixture(binary, directory, prefix, anchor, modes, failures):
                         failures.append(f"{note}, and mssql_backup_changed_tables does not list it")
                     else:
                         print(f"  ok   {note}")
+    if prefix == "moves" and len(versions) >= 2:
+        a, b = versions[0], versions[-1]
+        counted = {}
+        for table in sorted({t for t, _ in MOVES_CAUSES}):
+            ok, rows = session.query(
+                f"SELECT _mssql_cause AS cause, count(*) AS n FROM mssql_backup_table_deletions('ch', 'dbo', "
+                f"{sql_string(table)}, start_version := {a}, end_version := {b}) WHERE _mssql_cause IS NOT NULL "
+                "GROUP BY ALL")
+            if not ok:
+                failures.append(f"moves {a}-{b} {table}: the causes: {rows.splitlines()[0] if rows else 'failed'}")
+                continue
+            for r in rows:
+                counted[(table, r["cause"])] = int(r["n"])
+        if counted != MOVES_CAUSES:
+            failures.append(f"moves {a}-{b}: the rows deleted for a cause are {sorted(counted.items())}, expected "
+                            f"{sorted(MOVES_CAUSES.items())}")
+        else:
+            print(f"  ok   moves {a}-{b}: causes " + ", ".join(f"{t} {c} {n}" for (t, c), n in sorted(counted.items())))
     if prefix == "chain":
         ok, guard = session.query(
             "SELECT (SELECT max(_mssql_page_lsn) FROM mssql_backup_scan('ch', 'dbo', 'k', version := 3) WHERE id <= 10) "
@@ -157,8 +192,8 @@ def main():
     args = parser.parse_args()
     failures = []
     pairs = 0
-    for prefix, anchor, modes in FIXTURES:
-        compared = check_fixture(args.duckdb, args.dir, prefix, anchor, modes, failures)
+    for prefix, files, anchor, modes in FIXTURES:
+        compared = check_fixture(args.duckdb, args.dir, prefix, files, anchor, modes, failures)
         if compared is None:
             # Both are run by default on every version: a fixture missing is a generator that did not run it.
             failures.append(f"{prefix}: no fixture in {args.dir} ({prefix}_*.bak)")

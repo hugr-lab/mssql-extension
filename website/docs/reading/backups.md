@@ -1073,7 +1073,10 @@ changed is still a delete and an insert, and identical rows pair any with any (t
 while another is updated to its values pairs as a move of the deleted one, and the other's old values are
 the delete. It costs more than the pairing by place: every changed row's values are decoded, its values
 stored off row read whole, and the rows kept by their values' digests before they are paired, in partitions
-DuckDB writes to its `temp_directory` past `memory_limit`:
+and sorts DuckDB writes to its `temp_directory` past `memory_limit` (or `operator_memory_limit`), so a table
+of many identical rows rebuilt is paired without holding a value's rows. A table keyed by a unique clustered
+index pays nothing for it: equal values there are one key, so no row moves to another, and its listing is the one
+without `rid_moves`:
 
 ```sql
 FROM b.table_changes('dbo', 'events_heap', start_version := 41, end_version := 42, rid_moves := true);
@@ -1086,7 +1089,9 @@ them is paired with another row, though a reload may take the pages the `TRUNCAT
 switched out to a table since dropped is plain deletes. One case the catalog cannot tell: a small table
 truncated and loaded again whose reload takes back the very page it started on (its first page, its rowset
 and its row count all as before) reads as rows deleted and inserted in place -- no `table_truncated`, the
-rows paired by place (measured on SQL Server 2025).
+rows paired by place (measured on SQL Server 2025) -- unless the history holds the log backups between the two
+states: the `TRUNCATE` is then read from the log, and the partition is read whole as any other truncated one.
+Each backup's log is read once for this (its records streamed, the result kept with the backup in the cache).
 
 Under `recovery := true` (else an attached backup's `recovery` option) both states are read as
 `RESTORE … WITH RECOVERY` leaves them ([above](#reading-a-table-as-restore-gives-it)): a transaction open at

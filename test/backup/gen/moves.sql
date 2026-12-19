@@ -1,5 +1,6 @@
 -- Spec 089 PR 1c: rows that move between two states, and rowsets a TRUNCATE empties or a SWITCH OUT takes -- the full
--- (moves_full); moves_changes.sql changes it and takes a differential (moves_over). mssql_backup_table_changes pairs
+-- (moves_full); moves_changes.sql changes it, takes a log backup (moves_log: the step's TRUNCATEs read from the log,
+-- review of #823) and a differential (moves_over). mssql_backup_table_changes pairs
 -- a moved row by its values under rid_moves := true, and marks the rows of a rowset read whole by _mssql_cause. Run by
 -- default, so the oracle lane compares both states with RESTORE and the feed over the pair (compare_feed.py) on every
 -- version; 2025's committed under test/data/backup/moves (made by its generate.sh). Compressed: small. Synthetic values
@@ -10,6 +11,9 @@ GO
 IF DB_ID('bak_moves') IS NOT NULL DROP DATABASE bak_moves;
 GO
 CREATE DATABASE bak_moves;
+GO
+-- Under FULL recovery, so moves_log holds the step's records (its chain starts at moves_full).
+ALTER DATABASE bak_moves SET RECOVERY FULL;
 GO
 USE bak_moves;
 GO
@@ -24,6 +28,9 @@ CREATE TABLE dbo.h_lob (id int NOT NULL, doc varchar(max) NULL);
 CREATE TABLE dbo.h_page (id int NOT NULL, v varchar(40) NOT NULL) WITH (DATA_COMPRESSION = PAGE);
 CREATE TABLE dbo.h_row (id int NOT NULL, v varchar(40) NOT NULL, d decimal(18, 2) NULL);
 CREATE TABLE dbo.h_quiet (id int NOT NULL, v int NOT NULL);
+-- Review of #823: a heap of few values over many rows, rebuilt -- every row of a value one group of the value pairing,
+-- which streams through DuckDB's sort rather than holding a value's rows.
+CREATE TABLE dbo.h_dups (v int NOT NULL, w char(8) NOT NULL);
 -- A small heap and a clustered table TRUNCATEd and loaded again in one step (the reload may take the freed page: the
 -- rows still are none of the old ones), and a non-unique clustered index (its uniquifiers start again).
 CREATE TABLE dbo.t_trunc (id int NOT NULL, v int NOT NULL);
@@ -67,6 +74,10 @@ WITH n AS (SELECT TOP (300) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i
 INSERT INTO dbo.h_row SELECT i, 'row ' + CAST(i AS varchar(10)), CASE WHEN i % 7 = 0 THEN NULL ELSE i * 1.25 END FROM n;
 WITH n AS (SELECT TOP (100) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i FROM sys.all_objects)
 INSERT INTO dbo.h_quiet SELECT i, i FROM n;
+-- 12,000 rows of three values: 10,000 of one, 1,900 of another, 100 of a third.
+WITH n AS (SELECT TOP (12000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i
+		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT INTO dbo.h_dups SELECT CASE WHEN i < 10000 THEN 1 WHEN i < 11900 THEN 2 ELSE 3 END, 'dup' FROM n;
 WITH n AS (SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
 INSERT INTO dbo.t_trunc SELECT i, i * 10 FROM n;
 WITH n AS (SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)

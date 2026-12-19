@@ -39,6 +39,11 @@ constexpr uint8_t EXPUNGE_ROWS = 0x0d;
 //! A PAGE rowset's page given a compression-information record (E26: LOP_COMPRESSION_INFO, context LCX_CLUSTERED, of no
 //! transaction, slot -1, a 52-byte fixed part, its kind u32 @48).
 constexpr uint8_t COMPRESSION_INFO = 0x14;
+//! A rowset's description changed (LOP_HOBT_DDL, of the transaction; a 36-byte fixed part: u32 @24 the rowset's object
+//! part, u16 @28 its index part, u16 @30 its partition part, u32 @32 the action -- 2, ALTER_HOBT; measured with
+//! fn_dblog on 2017, 2019, 2022 and 2025: a TRUNCATE logs it for each rowset it empties, an ALTER COLUMN too, a DELETE
+//! does not).
+constexpr uint8_t HOBT_DDL = 0x89;
 constexpr uint8_t BEGIN_XACT = 0x80;
 constexpr uint8_t COMMIT_XACT = 0x81;
 constexpr uint8_t ABORT_XACT = 0x82;

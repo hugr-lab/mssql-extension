@@ -1,14 +1,17 @@
--- Spec 089 PR 1c: moves.sql's tables changed, then a differential over moves_full (moves_over).
+-- Spec 089 PR 1c: moves.sql's tables changed, then a log backup (moves_log) and a differential over moves_full
+-- (moves_over).
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO
 USE bak_moves;
 GO
 -- Emptied and loaded again before anything else frees or takes a page, so the reload takes the page the TRUNCATE freed
--- (the SQL tests check it): the old rows deleted (truncate), the new ones inserted, none paired by their place.
+-- (the SQL tests check it), with other values: its units then say nothing of the TRUNCATE (but the first IAM page, which
+-- a shrink moves too), the log does (moves_log) -- the old rows deleted (truncate), the new ones inserted; without the
+-- log they pair by their place, updates (review of #823).
 TRUNCATE TABLE dbo.t_trunc;
 WITH n AS (SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
-INSERT INTO dbo.t_trunc SELECT i, i * 10 FROM n;
+INSERT INTO dbo.t_trunc SELECT i, i * 10 + 1 FROM n;
 GO
 -- Then, before anything allocates pages past h_shrink: the filler dropped and the file shrunk, h_shrink's pages moved into
 -- its room.
@@ -36,6 +39,10 @@ ALTER TABLE dbo.h_lob REBUILD;
 ALTER TABLE dbo.h_page REBUILD WITH (DATA_COMPRESSION = PAGE);
 ALTER TABLE dbo.h_row REBUILD WITH (DATA_COMPRESSION = ROW);
 UPDATE dbo.h_quiet SET v = v + 1000 WHERE id % 10 = 0;
+-- Every row moved; ten of the first value gone, five of the third added.
+DELETE TOP (10) FROM dbo.h_dups WHERE v = 1;
+ALTER TABLE dbo.h_dups REBUILD;
+INSERT INTO dbo.h_dups VALUES (3, 'dup'), (3, 'dup'), (3, 'dup'), (3, 'dup'), (3, 'dup');
 GO
 -- A clustered table and a non-unique clustered index emptied and loaded again (the same keys, one value changed; the same
 -- rows, their uniquifiers started anew): deleted and inserted, not paired by key.
@@ -56,6 +63,9 @@ ALTER TABLE dbo.p_part SWITCH PARTITION 4 TO dbo.p_gone;
 DROP TABLE dbo.p_gone;
 ALTER PARTITION SCHEME ps_moves NEXT USED [PRIMARY];
 ALTER PARTITION FUNCTION pf_moves () SPLIT RANGE (50);
+-- Review of #823: a MERGE beside the SPLIT -- the partition truncated and loaded again (100-199) merged with the one
+-- below it (50-99): their rows in one rowset.
+ALTER PARTITION FUNCTION pf_moves () MERGE RANGE (100);
 -- The first partition of p_str (NULL to 'g', either case) emptied.
 TRUNCATE TABLE dbo.p_str WITH (PARTITIONS (1));
 GO
@@ -64,6 +74,8 @@ ALTER INDEX ALL ON dbo.c_alter REBUILD;
 ALTER INDEX ALL ON dbo.c_rowcomp REBUILD WITH (DATA_COMPRESSION = ROW);
 GO
 CHECKPOINT;
+GO
+BACKUP LOG bak_moves TO DISK = '$(DIR)/moves_log.trn' WITH FORMAT, INIT, CHECKSUM, NAME = 'moves_log';
 GO
 BACKUP DATABASE bak_moves TO DISK = '$(DIR)/moves_diff.bak' WITH FORMAT, INIT, CHECKSUM, COMPRESSION, DIFFERENTIAL, NAME = 'moves_diff';
 GO

@@ -1,2 +1,3 @@
 moves_full|moves_full.bak
+moves_log|moves_log.trn
 moves_diff|moves_diff.bak
