@@ -39,6 +39,11 @@ vector<std::string> DiffPathsOf(const named_argument_map_t &named, const char *f
 //! The `diff` keyword parameter, on a function's signature.
 void AddDiffParameter(TableFunction &function);
 
+//! Spec 090 C2a (owner, 2026-12-18): a log version is read under recovery only -- its state is its path's recovered,
+//! its pages as copied are its base's, another time's. An InvalidInputException naming `function` when `catalog`'s
+//! version is one and `recovery` is off (a call's recovery := false over an ATTACH with recovery true).
+void RequireRecoveryOfLogVersion(const OpenedCatalog &catalog, bool recovery, const std::string &function);
+
 //! D11's `fuzzy` (task 27): `given` ('warn', 'error' or 'ignore', any case), or when empty the setting
 //! mssql_backup_fuzzy. Anything else is an InvalidInputException naming `function`.
 FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const char *function);

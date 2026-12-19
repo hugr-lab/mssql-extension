@@ -114,11 +114,11 @@ SELECT count(*) FROM (SELECT id FROM h.items EXCEPT SELECT id FROM h.items AT (V
 ----
 500
 
-# A log version is named, not read yet (spec 090 chain mode, C2a).
+# A log version is named: read under recovery only (spec 090 C2a), and h is attached without it.
 statement error
 SELECT count(*) FROM h.items AT (VERSION => 7);
 ----
-version 7 is the state at the end of the log backup "test/data/backup/log.trn", which is not read yet
+version 7 is the state at the end of the log backup "test/data/backup/log.trn", read under recovery only
 
 statement error
 SELECT count(*) FROM h.items AT (VERSION => 8);

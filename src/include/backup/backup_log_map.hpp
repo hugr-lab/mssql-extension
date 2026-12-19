@@ -77,6 +77,9 @@ struct LogMap {
 		uint64_t records = 0;
 	};
 	std::unordered_map<uint64_t, Unit> units;
+	//! Spec 090 C2a: by transaction, the units whose allocation records (IsAllocationRecord) it wrote -- what a
+	//! minimally logged write of it leaves in the log (its rows' pages carried by a log backup, no record of them).
+	std::unordered_map<uint64_t, std::vector<uint64_t>> allocating;
 	uint64_t records = 0;
 
 	uint64_t MemoryBytes() const;
@@ -135,6 +138,49 @@ private:
 	std::vector<Source *> heap_;
 	Source *last_ = nullptr;  // the source whose record Next gave last: advanced at the next call
 };
+
+//! Spec 090 C2a (D12): one file of a log version's path -- its base's data backup (the tail) or a log backup --, its
+//! records read again through its own log map: those at or past `from` and before `until` (zero: no bound).
+struct ChainFile {
+	const RandomAccess *stream = nullptr;
+	const LogMap *map = nullptr;
+	size_t header_bytes = 0;
+	//! The file before it's LastLSN: a log backup begins at the previous one's LastLSN, the first one at or before its
+	//! base's (the records the base's tail already gave are not given twice). Zero for the first file.
+	Lsn from;
+	//! Its own LastLSN: a record at or past it is the next file's (or no version's).
+	Lsn until;
+};
+
+//! Spec 090 C2a (D12, *One record stream*): the records of a log version's path in LSN order, each once -- each file's
+//! through its own map (MapRecordCursor, its units' spans and, asked, the allocation records), the files in path order
+//! -- so one recovery runs across the files, its state per record carried from one file into the next. A file's cursor
+//! is made when the one before it is done: one is held at a time (MemoryBound).
+class ChainRecordCursor {
+public:
+	ChainRecordCursor(std::vector<ChainFile> files, std::vector<uint64_t> units, bool allocation);
+	~ChainRecordCursor();
+	bool Next(LogRecord &out);
+	static uint64_t MemoryBound(bool allocation) {
+		return MapRecordCursor::MemoryBound(allocation);
+	}
+
+private:
+	std::vector<ChainFile> files_;
+	std::vector<uint64_t> units_;
+	bool allocation_ = false;
+	size_t at_ = 0;
+	std::unique_ptr<MapRecordCursor> cursor_;
+};
+
+//! Spec 090 C2a: the log map of a log version's path for its recovery's context (RecoveryContext::map) -- `maps` in
+//! path order, the base's first: each transaction as the files together say it (its BEGIN from the first file that
+//! holds one, its end and outcome from the last; a transaction's id is the database's, one across the files), each
+//! page's last layout (the latest FORMAT_PAGE of any file), and each unit's record count (no spans: records are read
+//! through each file's own map, ChainRecordCursor), and the units each transaction allocated for. No runs and no
+//! allocation records. `from`, when given, each file's ChainFile::from: a layout before it is not taken from that file
+//! (a log backup's start can lie before its base's FirstLSN, a layout there older than the base's copies).
+LogMap MergeChainMaps(const std::vector<const LogMap *> &maps, const std::vector<Lsn> &from = std::vector<Lsn>());
 
 //! Every record of allocation unit `unit`, read again from `stream` through `map` (its spans' blocks, their other
 //! units' records passed over), in log order. A block the runs do not hold, or that is not where the first pass

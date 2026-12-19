@@ -638,6 +638,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		TypeFormsOf(TypeFormOptionsOf(context, input.named_parameters, data->paths, FunctionName(L)), FunctionName(L));
 	data->recovery = RecoveryParameterOf(context, input.named_parameters,
 										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
+	data->at.recovery = data->recovery ? 1 : 0;	 // spec 090 C2a: a log version under recovery only
 	if (L == Listing::Columns && input.inputs.size() > 1) {
 		data->by_schema = true;
 		data->schema = NameArgument(input.inputs[1], "schema");
@@ -821,6 +822,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		state->catalog =
 			OpenBackupCatalog(context, std::vector<std::string>(data.paths.begin(), data.paths.end()), true, data.scope,
 							  std::vector<std::string>(data.diff.begin(), data.diff.end()), data.at);
+		RequireRecoveryOfLogVersion(*state->catalog, data.recovery, FunctionName(data.listing));
 		if (data.recovery) {
 			// Spec 090 PR 2 (D10): the final catalog's objects -- a table created in the tail listed, one dropped not.
 			state->stage = RecoverCatalog(context, *state->catalog, FunctionName(data.listing));
@@ -852,7 +854,11 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 //! when it cannot be read (TailOrWarn: the status columns NULL).
 const FuzzySummary *Fuzzy(ClientContext &context, const CatalogListBindData &data, CatalogListState &state) {
 	if (!state.fuzzy_read) {
-		state.fuzzy = TailOrWarn(context, state.catalog->opened, FunctionName(data.listing));
+		// Spec 090 C2a: a log version has no copy of its own time for D11's status to judge (its last log backup's
+		// records against its base's pages say nothing): raw_status NULL, its status recovery's.
+		state.fuzzy = state.catalog->opened.backup->IsLogVersion()
+						  ? nullptr
+						  : TailOrWarn(context, state.catalog->opened, FunctionName(data.listing));
 		state.fuzzy_read = true;
 	}
 	return state.fuzzy;

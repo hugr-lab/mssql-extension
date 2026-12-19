@@ -312,7 +312,29 @@ void SketchRegister(std::vector<uint8_t> &registers, uint64_t hash) {
 }  // namespace
 
 void PageSketch::Add(uint64_t page) {
-	const uint64_t hash = Mix(page);
+	AddHash(Mix(page));
+}
+
+void PageSketch::Merge(const PageSketch &other) {
+	if (other.registers_.empty()) {
+		for (uint64_t h : other.exact_) {
+			AddHash(h);
+		}
+		return;
+	}
+	if (registers_.empty()) {
+		registers_.assign(SKETCH_REGISTERS, 0);
+		for (uint64_t h : exact_) {
+			SketchRegister(registers_, h);
+		}
+		std::vector<uint64_t>().swap(exact_);
+	}
+	for (size_t i = 0; i < SKETCH_REGISTERS; i++) {
+		registers_[i] = std::max(registers_[i], other.registers_[i]);
+	}
+}
+
+void PageSketch::AddHash(uint64_t hash) {
 	if (registers_.empty()) {
 		if (std::find(exact_.begin(), exact_.end(), hash) != exact_.end()) {
 			return;

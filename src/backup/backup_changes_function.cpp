@@ -304,13 +304,29 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			RequireLayout(context, paths.front(), strict, given, layout);
 		}
 		const std::string what = std::string(function) + ": " + paths.front();
+		// Spec 090 C2a (review of #814): a history read under recovery reaches log versions by default and by time,
+		// and the change listing between log versions is C3's. Until then a bound not named by its number -- unset,
+		// or a time -- is resolved among the full and differential versions, as before log versions were read; one
+		// named by its number that is a log version is refused by name (below).
+		BackupHistory data_only = *history;
+		data_only.logs_readable = false;
+		BackupHistory by_number = *history;	 // a log version named by its number is found, then refused (C3)
+		by_number.logs_readable = true;
+		auto resolve = [&](const BackupAt &at, const std::string &which) {
+			return ResolveVersion(at.unit == "version" ? by_number : data_only, &context, at, what + which);
+		};
 		const BackupAt end_at = BoundOf(end_value);
-		const uint64_t end =
-			end_at.IsSet() ? ResolveVersion(*history, &context, end_at, what + ", end_version") : default_version;
+		// Unset: the default version, or -- a log version, the latest or one snapshot_version pinned -- the full or
+		// differential version before it.
+		uint64_t data_default = default_version;
+		while (data_default > 1 && history->versions[data_default - 1].IsLog()) {
+			data_default--;
+		}
+		const uint64_t end = end_at.IsSet() ? resolve(end_at, ", end_version") : data_default;
 		uint64_t start = 0;
 		const BackupAt start_at = BoundOf(start_value);
 		if (start_at.IsSet()) {
-			start = ResolveVersion(*history, &context, start_at, what + ", start_version");
+			start = resolve(start_at, ", start_version");
 		} else {
 			// No start: the end state's full alone (DQ-47), version `end` itself when it is a full.
 			const auto &e = history->versions[end - 1];
@@ -318,6 +334,16 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				if (v.full == e.full && !v.IsDifferential() && !v.IsLog()) {
 					start = v.number;
 				}
+			}
+		}
+		for (uint64_t bound : {start, end}) {
+			// Spec 090 C2a: a log version is readable under recovery (an ATTACH's recovery true), but the change
+			// listing between log versions is spec 090's C3 (P -> Q over redo), not built yet.
+			if (bound && history->versions[bound - 1].IsLog()) {
+				throw InvalidInputException(
+					"%s: version %llu is the state at the end of a log backup: changes between "
+					"log versions are not listed yet (spec 090 chain mode, C3)",
+					function, (unsigned long long)bound);
 			}
 		}
 		if (start > end) {
@@ -378,8 +404,9 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 	// full.
 	const auto &old_backup = *states.old_catalog->opened.backup;
 	const auto &new_backup = *states.new_catalog->opened.backup;
-	// A log version as the older state is refused by name until spec 090's chain mode reads it (C2a), which gives it
-	// its own W (RecoveredBackup::watermark): its backup's TailStart is not where its state's changes start.
+	// A log version at either bound is refused by name after resolution (above) until spec 090's C3 lists changes
+	// between log versions: its own W (RecoveredBackup::watermark, C2a) is where its state's changes start, not its
+	// backup's TailStart.
 	states.old_watermark = old_backup.Headers().Set().TailStart();
 	const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
 	states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==

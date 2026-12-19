@@ -295,6 +295,41 @@ static void RecordChecks() {
 		Check(!Undo(p, Row(log_op::MODIFY_ROW, HEAP, 1, {Four(0), Four(1)}, 4, 4)).empty(),
 			  "a modify undone on an empty slot is refused");
 	}
+
+	std::cout << "A page's header changed, a bulk operation's page laid out (spec 090 D12, C2a)" << std::endl;
+	{
+		// MODIFY_HEADER (op 0x05): the bytes after (its second element) at the header offset @56 -- a type (1), a next
+		// page (16) --, the page's rows untouched; a pair that does not match, or bytes past the header, refused.
+		constexpr uint8_t MODIFY_HEADER = 0x05;
+		RecoveredPage p = DataPage({IntRow(1)});
+		Check(Redo(p, Row(MODIFY_HEADER, HEAP, 0, {Bytes{0x01}, Bytes{0x13}}, 1), heap).empty() && p.header[1] == 0x13,
+			  "a page's type set (a shrink's old place, 0x13)");
+		const Bytes next = {0x2a, 0, 0, 0, 1, 0};
+		Check(Redo(p, Row(MODIFY_HEADER, HEAP, 0, {Bytes(6, 0), next}, 16), heap).empty() && p.header[16] == 0x2a &&
+				  p.header[20] == 1,
+			  "a page's next pointer set (its six bytes)");
+		Check(Redo(p, Row(MODIFY_HEADER, HEAP, 0, {Bytes{1}, Bytes{2, 3}}, 1), heap).find("do not pair") !=
+				  std::string::npos,
+			  "bytes before and after of two lengths refused");
+		Check(Redo(p, Row(MODIFY_HEADER, HEAP, 0, {Bytes{0, 0}, Bytes{1, 1}}, 95), heap).find("past the page header") !=
+				  std::string::npos,
+			  "bytes past the 96-byte header refused");
+		for (uint16_t identity : {6, 24, 32, 40}) {
+			Check(Redo(p, Row(MODIFY_HEADER, HEAP, 0, {Bytes{0, 0}, Bytes{1, 1}}, identity), heap)
+						  .find("the page's identity") != std::string::npos,
+				  "a change of the page's identity at offset " + std::to_string(identity) + " refused");
+		}
+		Check(Ints(p) == "1", "its rows untouched: " + Ints(p));
+
+		// A bulk operation's page (LCX_BULK_OPERATION_PAGE, 0x1d): its FORMAT_PAGE of no image lays out an empty data
+		// page; its rows are inserted in its unit's context, its type then set by a MODIFY_HEADER.
+		RecoveredPage b = DataPage({IntRow(9)});
+		Check(Redo(b, Row(log_op::FORMAT_PAGE, 0x1d, 0, {}), heap).empty() && b.slots.empty() && b.header[1] == 1,
+			  "a bulk operation's page laid out empty, a data page");
+		Check(Redo(b, Row(log_op::INSERT_ROWS, HEAP, 0, {AsBytes(IntRow(5))}), heap).empty() &&
+				  Redo(b, Row(MODIFY_HEADER, 0x1d, 0, {Bytes{0x01}, Bytes{0x01}}, 1), heap).empty() && Ints(b) == "5",
+			  "its rows inserted, its type set: " + Ints(b));
+	}
 }
 
 // ---------------------------------------------------------------- the committed fixtures
@@ -1105,11 +1140,19 @@ static void RecoveryChecks() {
 			  "an operation of unknown effect on the rows: unrecoverable");
 		BuiltTail ignored;
 		ignored.Mark(2, log_op::BEGIN_XACT, 24);
-		ignored.Add(3, Row(0x05, CLUSTERED, 0, {}), 24);							  // MODIFY_HEADER
-		ignored.Add(4, Row(log_op::INSERT_ROWS, 0x04, 0, {AsBytes(IntRow(9))}), 24);  // an interior page's row
-		ignored.Mark(5, log_op::COMMIT_XACT, 24);
-		Check(RecoverBuilt(ignored, copies, clustered_plan).unrecoverable.empty(),
-			  "MODIFY_HEADER and an interior page's row change are ignored");
+		// MODIFY_HEADER, a page's next pointer (spec 090 D12, C2a: redone at its offset, no row changed); an operation
+		// D2 passes over on the rows (0x8c); an interior page's row.
+		ignored.Add(3, Row(0x05, CLUSTERED, 0, {Bytes(6, 0), Bytes{0x2a, 0, 0, 0, 1, 0}}, 16), 24);
+		ignored.Add(4, Row(0x8c, CLUSTERED, 0, {}), 24);
+		ignored.Add(5, Row(log_op::INSERT_ROWS, 0x04, 0, {AsBytes(IntRow(9))}), 24);  // an interior page's row
+		ignored.Mark(6, log_op::COMMIT_XACT, 24);
+		const RecoveredState ig = RecoverBuilt(ignored, copies, clustered_plan);
+		auto ig_page = ig.pages.find(RecoveredState::PageKey(1, 100));
+		Check(ig.unrecoverable.empty() && PageInts(ig) == "1,3" && ig_page != ig.pages.end() &&
+				  ig_page->second.header[16] == 0x2a,
+			  "MODIFY_HEADER redone with no row changed (its next pointer set), an ignored operation and an "
+			  "interior page's row change passed over: " +
+				  PageInts(ig));
 		BuiltTail context;
 		context.Mark(2, log_op::BEGIN_XACT, 25);
 		context.Add(3, Row(log_op::INSERT_ROWS, 0x0d, 0, {AsBytes(IntRow(9))}), 25);

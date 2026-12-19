@@ -61,8 +61,8 @@ log backups (R§8 phase 4 stays out).
   *Amended by PR 4b / 4c (E26)*: a ROW / PAGE rowset's records are redone in their ROW form, and PAGE compression adds an
   eighth operation (opcode 0x14), `LOP_COMPRESSION_INFO` (no transaction, slot -1, a 52-byte fixed part): `Compress_Page` and
   `Copy_CompressionInfo` set the page's CI, `Reset_PageModCnt` changes nothing a reader reads.
-  *Amended by D12* (chain mode): a bulk-operation page's layout and its type (MODIFY_HEADER at offset 1), and the
-  boot page's row, are redone too.
+  *Amended by D12* (chain mode): a bulk-operation page's layout (FORMAT_PAGE in context 0x1d) and a page's header
+  (MODIFY_HEADER, any offset, C2a), and the boot page's row (not yet), are redone too.
 
 - **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
   refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
@@ -430,32 +430,59 @@ log backups (R§8 phase 4 stays out).
     They make a page store of its own.
     - They are copies, as a data backup's pages are, and D1 applies to them (review of #808). A page's starting
       copy is the one with the highest page LSN among its base's copy and the stores of the log backups on the
-      path, its own log backup's included. Redo then applies the records newer than that copy, the same log
-      backup's included. A page in no store starts from its base's copy, as before.
+      path, its own log backup's included -- the outermost layer's, each copied after the layers below it (as
+      built: the store over its base, its own copy winning). Redo then applies the records newer than that copy,
+      the same log backup's included. A page in no store starts from its base's copy, as before.
     - A copy's page LSN is taken to be at most its log backup's LastLSN (the log backed up past the extents'
-      copy), or the store would hold changes past its version. C2a checks it on every copy it reads, and a copy past
-      it fails its version by name.
+      copy), or the store would hold changes past its version. C2a checks it on every page of the store as it takes
+      their layouts (`ChainMap`), and a copy past it fails its version by name.
     - The store is read for any unit (a columnstore's LOB unit included), and says which pages it supplied.
+    - *As built (C2a), measured on bulk_logged's bl_log_bulk (2022):* its data section (MSDA / MQDA) is laid out
+      as a data backup's pass, one 64 KB group an extent, zero units where a page is not -- 113 data pages of the
+      two loaded tables and their GAM interval's allocation pages (file header, PFS, GAM, SGAM, DIFF_MAP, ML_MAP);
+      its extents are its ML_MAP's, so its passes are mapped by their headers (`OpenPagesOptions::log_extents`)
+      and it is a page layer over its base's, as a differential's pages are over its full's (its own win; at or
+      below its LastLSN, every copy's m_lsn, measured; no record of its log lies above one).
+    - No record of its log touches those data pages (no FORMAT_PAGE, no row operation: minimal logging), so the copy
+      is their layout (097, 2026-12-18): their unit the one the page's header names, at its m_lsn, unless a later
+      record lays them out again (`OpenedBackup::ChainMap`), and they are that unit's laid-out pages
+      (RecoveredPages::formatted): a unit made in the window has its IAM page laid out there, its chain ending
+      before them. "As copied" (KeepsFromRecovery) reads through the layered store, so a unit the store supplies
+      reads at the store's state.
+    - A transaction open at the version's end that wrote such pages cannot be undone (no record of its rows): a unit
+      it allocated for (its allocation records carry it: `LogMap::allocating`) whose carried pages lie at or after its
+      BEGIN is unrecoverable, named (097; the review of C2a narrowed it from any open transaction) -- unless its undo
+      drops the unit from the catalog, the table then not in the version's. A page of a carried extent older than its
+      log backup's FirstLSN is a page the bulk operation did not write: read as carried, not taken as a layout. A
+      fixture of a log backup taken during a bulk load (C4) checks the rule.
     - No point inside such a log backup exists: SQL Server refuses STOPAT there.
   - *What redo applies beyond D2* (C0, measured on E25's chain, 2022, log backups t1-t5):
     - `MODIFY_HEADER`, 1,304 records.
       - 1,298 of them change a page's previous / next page pointers (header offsets 8 and 16, six bytes), in
-        contexts LCX_HEAP, LCX_INDEX_LEAF and LCX_INDEX_INTERIOR. They are not redone. A unit's data and index
-        pages come through its IAM chain, never through these links. Two readers do follow links, and neither
-        needs these records. One is the IAM walk (`backup_iam.cpp`), over IAM pages: no MODIFY_HEADER of them is
+        contexts LCX_HEAP, LCX_INDEX_LEAF and LCX_INDEX_INTERIOR. *Revised by C2a (owner, 2026-12-18): every
+        MODIFY_HEADER is redone, at its offset (u16 @56 of its 62-byte fixed part, its second element the bytes
+        after), on a page recovery holds -- a page with no state and no copy (an index's, one freed) is passed over,
+        no row read from it --, so a header field that is not listed here is right too: the chain fixture's DBCC
+        SHRINKFILE (089's c05, 2025) logs offsets 1 (a moved page's old place made type 0x13), 8, 14 (pminlen) and 16.
+        The render sets the slot count, the free counts and the LSN after.* No reader needs the links: a unit's data
+        and index pages come through its IAM chain, never through these links. Two readers do follow links, and
+        neither needs these records. One is the IAM walk (`backup_iam.cpp`), over IAM pages: no MODIFY_HEADER of them is
         in the chain. The other is sysallocunits' leaf chain (`backup_system_tables.cpp`): under recovery it is
         followed only while each page is a level-0 data page of sysallocunits' own unit, it ends at the first that is
         not, and when it lists other pages than the IAM chain the rows are read through the IAM (review of #738).
       - 6 change the type (offset 1, one byte) of a page laid out as a bulk-operation page, to data (5 records)
         or index (1). Such a page is laid out by a FORMAT_PAGE in context 0x1d: 88 bytes, with no image. All 18
         such records and these 6 are `t_new`'s clustered unit, from t2's 1,500 INSERT_ROWS (E25 §5 counted the
-        18 with CREATE INDEX's images; they carry none). They are redone: the 0x1d FORMAT_PAGE lays the page out,
-        and the MODIFY_HEADER sets its type. Passes 1-2 pass over context 0x1d today (`IsIgnoredContext`).
+        18 with CREATE INDEX's images; they carry none). They are redone (C2a): the 0x1d FORMAT_PAGE lays the page
+        out as an empty data page, its rows are inserted in its unit's context, and the MODIFY_HEADER sets its type
+        (`IsRedoneRecord`). The chain fixture's c12 brings such a load; until then built records test it.
     - The boot page: MODIFY_ROW on its one row, at offsets 36, 324, 336, 500, 524 and 744 (checkpoint LSNs and
       counters). None of these is a field the reader reads: the version (+4), the name (+52, its length +308),
       the compatibility level (+314), the collation (+392), the family GUID (+408) and `firstSysIndexes` (+516).
-      They are redone as a row of one slot all the same, so an ALTER DATABASE that changes a read field is
-      right. (E25 §5 lists boot-page updates among the records that change no table's page.)
+      They are to be redone as a row of one slot all the same, so an ALTER DATABASE that changes a read field is
+      right -- not in C2a: the boot page stays as copied until a fixture changes a read field (a rename, a
+      compatibility level; with C4's), since a wrong redo there would fail every recovery. (E25 §5 lists boot-page
+      updates among the records that change no table's page.)
     - `FILE_HDR_MODIFY` (the file's size): not redone. The size is a lower bound that the liveness rule does not
       stop at.
     - GAM / SGAM `SET_BITS`: not redone. Liveness takes a page's recovered PFS byte first (`PageStore::IsLive`),
@@ -933,7 +960,7 @@ log backups (R§8 phase 4 stays out).
     - their rows in `mssql_backup_snapshots` (`backup_type` `log`, a last column `log_files`). 089's PR 1a adds
       five LSN / GUID columns there, and whichever merges second rebases;
     - a log version refused by name until C2a; the default and `AT (TIMESTAMP)` over the data versions.
-  - **C2a, a log version recovered** (5 d):
+  - **C2a, a log version recovered** (5 d; built 2026-12-18, D12's items as built):
     - the stream: the base's tail, then the log backups;
     - a log map per log backup (D11);
     - a log backup's extent page store;
