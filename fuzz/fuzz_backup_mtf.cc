@@ -4,7 +4,8 @@
 // MTF walk (descriptor blocks, checksums, streams to their SPAD), the backup set's header fields
 // (TAPE / SSET / VOLB / the trailer's SCIN, SFGI and SFIN records), and the TAPE-only walk a
 // compressed container's media label takes, and (spec 101) a set of a file of several, placed by the filemark
-// list of its last block. Every malformed input must end in a FormatError;
+// list of its last block, and its SSET's identity read where it is placed. Every malformed input must end in a
+// FormatError;
 // any sanitizer report, signal or other exception is a real bug.
 
 #include <cstddef>
@@ -48,6 +49,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			g_sink += sets + set.backup_size;
 		} catch (FormatError &) {
 		}
+	}
+	// The review of #815, (4): the sets located once, and each one's SSET read where they place it -- the identity a
+	// refresh checks a set read before by.
+	try {
+		const auto located = LocateMtfFileSets(file);
+		for (uint32_t position = 1; position <= 3; position++) {
+			try {
+				const auto sset = SsetHeaderOf(file, located, position);
+				Guid guid;
+				uint32_t number = 0;
+				if (ReadSsetIdentity(sset.data(), sset.size(), guid, number)) {
+					g_sink += number + guid.bytes[0];
+				}
+			} catch (FormatError &) {
+			}
+		}
+	} catch (FormatError &) {
 	}
 	for (const uint32_t block : {512u, 4096u}) {
 		try {

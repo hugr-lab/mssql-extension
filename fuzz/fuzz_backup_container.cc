@@ -64,6 +64,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		g_sink += set.family_count;
 	} catch (FormatError &) {
 	}
+	// The review of #815, (4): the sets located once, and each one's chain's first block decoded alone -- the SSET
+	// identity a refresh checks a set read before by.
+	try {
+		const auto sets = LocateContainerSets(file, block_size);
+		for (uint32_t position = 1; position <= 2; position++) {
+			try {
+				const auto head = ReadChainHead(file, LocateFilemarks(file, block_size, sets, position), decoder);
+				Guid guid;
+				uint32_t number = 0;
+				if (ReadSsetIdentity(head.data(), head.size(), guid, number)) {
+					g_sink += number + guid.bytes[0];
+				}
+			} catch (FormatError &) {
+			}
+		}
+	} catch (FormatError &) {
+	}
 	// Spec 101: a later set of a container of several too, placed by the last SFMB's filemark list.
 	for (int located = 0; located < 4; located++) {
 		try {

@@ -300,6 +300,24 @@ FROM (SELECT DISTINCT message FROM duckdb_logs)
 ----
 1	1
 
+# oluies's review of #815, (3): a file whose first set does not read (its SSET's type broken here, at offset 8192) keeps
+# its own count of sets, so a history reads the others -- position 4, another database's full, is its version, the
+# differential and log of bak_sets at 2 and 3 are left out as another database's -- and names the first. The count
+# came from the first set's open, so the whole file was left out ("no full backup among them can be read").
+statement ok
+COPY (SELECT content[1:8192] || 'X'::BLOB || content[8194:] FROM read_blob('test/data/backup/sets/sets_plain.bak')) TO '{TEST_DIR}/sets_first_broken.bak' (FORMAT blob);
+
+query IIT
+SELECT snapshot_id, full_position, backup_type FROM mssql_backup_snapshots('{TEST_DIR}/sets_first_broken.bak')
+----
+1	4	full
+
+query I
+SELECT count(*) FROM (SELECT DISTINCT message FROM duckdb_logs)
+WHERE message LIKE '%sets_first_broken.bak%not read as a backup (%at offset 8192: no valid descriptor block%'
+----
+1
+
 statement ok
 SET enable_logging = false;
 

@@ -380,6 +380,25 @@ void ReadMediaFields(const RandomAccess &file, const MtfLayout &layout, BackupSe
 	}
 }
 
+bool ReadSsetIdentity(const uint8_t *bytes, size_t size, Guid &guid, uint32_t &position) {
+	static constexpr size_t CHECKSUM_AT = 50;
+	static constexpr size_t GUID_AT = 100;
+	if (size < GUID_AT + 16 || std::memcmp(bytes, "SSET", 4) != 0) {
+		return false;
+	}
+	uint16_t sum = 0;
+	for (size_t i = 0; i < CHECKSUM_AT; i += 2) {
+		sum ^= static_cast<uint16_t>(bytes[i] | (bytes[i + 1] << 8));
+	}
+	ByteReader r(bytes, size, "an SSET block", 0);
+	if (sum != r.U16(CHECKSUM_AT)) {
+		return false;
+	}
+	guid = ReadGuid(r, GUID_AT);
+	position = r.U16(62);
+	return true;
+}
+
 BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout) {
 	BackupSetHeader set;
 	set.soft_filemark_bytes = layout.soft_filemark_bytes;

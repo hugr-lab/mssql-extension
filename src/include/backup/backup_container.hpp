@@ -137,6 +137,13 @@ struct ContainerFilemarks {
 	bool listed = false;
 };
 ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position = 1);
+//! The sets of a container's file (LocateMtfSets, its head filemark one or two blocks in): empty when its last block
+//! lists none.
+std::vector<MtfSetBounds> LocateContainerSets(const RandomAccess &file, uint32_t block_size);
+//! LocateFilemarks from `sets`, the file's LocateContainerSets, located once for every set read of it (oluies's review
+//! of #815, (4)).
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, const std::vector<MtfSetBounds> &sets,
+								   uint32_t position);
 
 //! The chain of `file`, one block after its head SFMB (`marks`), walked header by header (the payloads are skipped,
 //! not read). Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against the file
@@ -179,6 +186,11 @@ using BlockDecoder =
 //! (`header.tde`, E4c) keeps its label at 0x438.
 std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder,
 									   const ContainerKeys &keys = ContainerKeys(), bool tde = false);
+//! The output of the first block of the chain `marks` place (one block after their head), decrypted with `keys` and
+//! decoded: where the set's data set starts, its SSET first. What a refresh asks of a container's set read before
+//! (oluies's review of #815, (4)), its chain not located.
+std::vector<uint8_t> ReadChainHead(const RandomAccess &file, const ContainerFilemarks &marks,
+								   const BlockDecoder &decoder, const ContainerKeys &keys = ContainerKeys());
 
 //! The data set as a RandomAccess over the container: a read finds its blocks through the chain
 //! and decodes them (stored blocks are copied; compressed ones go to `decoder`, which may be

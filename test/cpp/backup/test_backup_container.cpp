@@ -23,6 +23,7 @@
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_pass_search.hpp"
 #include "backup/backup_set.hpp"
+#include "backup/backup_xpress.hpp"
 #include "mtf_builder.hpp"
 
 using namespace duckdb::mssql::backup;
@@ -1249,6 +1250,13 @@ int main() {
 			Check(false, "sets_comp.bak: read (run from the repository's root)");
 		} else {
 			MemoryAccess f("sets_comp.bak", bytes.data(), bytes.size());
+			const BlockDecoder xpress = [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
+				XpressHuffmanDecode(in, in_size, out, out_size);
+			};
+			Check(ReadContainerHeader(f).algorithm == CompressionAlgorithm::MsXpress, "sets_comp: MS_XPRESS");
+			const auto sets = LocateContainerSets(f, 4096);
+			Check(sets.size() == 3 && LocateFilemarks(f, 4096, sets, 2).head == LocateFilemarks(f, 4096, 2).head,
+				  "sets_comp: the sets located once place a set as locating them again does");
 			uint64_t previous_tail = 0;
 			for (uint32_t p = 1; p <= 3; p++) {
 				const auto marks = LocateFilemarks(f, 4096, p);
@@ -1261,6 +1269,20 @@ int main() {
 						  walked.logical_size == located.logical_size && walked.end <= marks.tail,
 					  "sets_comp set " + std::to_string(p) +
 						  ": its chain one block after the filemark before it, located from its tail as walked");
+				// oluies's review of #815, (4): the chain's first block decoded alone starts with the set's SSET, its
+				// GUID the one the data set's SSET gives (what a refresh checks a set read before by).
+				const auto head = ReadChainHead(f, marks, xpress, ContainerKeys());
+				ContainerStream data(f, located, xpress);
+				const auto set_layout = WalkMtfDataSet(data, 4096);
+				const MtfBlock *sset = set_layout.Find("SSET");
+				Guid guid;
+				uint32_t number = 0;
+				Guid expected;
+				uint32_t expected_number = 0;
+				Check(sset && ReadSsetIdentity(head.data(), head.size(), guid, number) &&
+						  ReadSsetIdentity(sset->header.data(), sset->header.size(), expected, expected_number) &&
+						  number == p && expected_number == p && guid.bytes == expected.bytes && !guid.IsZero(),
+					  "sets_comp set " + std::to_string(p) + ": its chain's first block gives its SSET's GUID");
 				previous_tail = marks.tail;
 			}
 			Check(ErrorOf([&]() { LocateFilemarks(f, 4096, 4); }).find("holds 3 backup sets: position 4") !=
