@@ -1780,7 +1780,9 @@ flowchart BT
   `ReadIndexCatalog`, `backup_indexes`, DuckDB-free): sysidxstats and sysiscols streamed, only the listed tables'
   rows kept, through the recovered stage's store under `recovery`, so a scan, which builds the model every
   statement, reads neither; `PickRowKey` is spec 089 D4's key -- the column set an import matches a table's rows by
-  -- which `mssql_backup_indexes` lists and the key-change event compares.
+  -- which `mssql_backup_indexes` lists and the key-change event compares. The importer's key is kept across states
+  (review of #816): given (`keys :=`), the event fires when it is no longer a usable candidate's exact column set
+  in the newer state, not when D4 alone would pick another there; a table not given compares each state's pick.
   ```mermaid
   flowchart LR
     plan["PlanRecovery(model)<br/>units: user tables' base rowsets (heap / clustered key / LOB)<br/>guarded: a delete bitmap of no layout, layout<br/>defining: the catalog rows a DDL changes"] --> run

@@ -1,16 +1,24 @@
 schema_name|table_name|index_id|index_name|type|is_unique|is_primary_key|is_unique_constraint|has_filter|is_disabled|is_hypothetical|key_columns|included_columns
 -----------|----------|--------|----------|----|---------|--------------|--------------------|----------|-----------|---------------|-----------|----------------
 dbo|c_add_pk|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|c_cluster|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|c_cluster|2|pk_c_cluster|2|1|1|0|0|0|0|1|NULL
 dbo|c_disable|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|c_disable|2|ux_c_disable|2|1|0|0|0|0|0|1|NULL
 dbo|c_drop_pk|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|c_drop_pk|2|pk_c_drop_pk|2|1|1|0|0|0|0|1|NULL
+dbo|c_given|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|c_given|2|ux_c_given_b|2|1|0|0|0|0|0|2|NULL
+dbo|c_given|3|ux_c_given_a|2|1|0|0|0|0|0|1|NULL
 dbo|c_not_null|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|c_not_null|2|ux_c_not_null|2|1|0|0|0|0|0|1|NULL
 dbo|c_quiet|1|pk_c_quiet|1|1|1|0|0|0|0|1|NULL
 dbo|c_rename|1|pk_c_rename|1|1|1|0|0|0|0|1|NULL
 dbo|c_repick|1|cx_c_repick|1|1|0|0|0|0|0|1|NULL
 dbo|c_repick|2|pk_c_repick|2|1|1|0|0|0|0|2|NULL
+dbo|c_sticky|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|c_sticky|2|ux_c_sticky_a|2|1|0|0|0|0|0|1|NULL
+dbo|c_sticky|3|ux_c_sticky_b|2|1|0|0|0|0|0|2|NULL
 dbo|f_cci|1|cci_f_cci|5|0|0|0|0|0|0|NULL|1,2
 dbo|f_cci|2|ux_f_cci|2|1|0|0|0|0|0|1|NULL
 dbo|f_clustered_over_pk|1|cx_f_clustered_over_pk|1|1|0|0|0|0|0|1,2 desc|NULL

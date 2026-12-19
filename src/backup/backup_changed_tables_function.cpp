@@ -51,9 +51,14 @@ struct ChangedTablesBindData : public TableFunctionData {
 	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3
 	bool position_given = false, diff_position_given = false;
 	bool recovery = false;	// the call's recovery :=, else an attached name's ATTACH option
+	//! Spec 089 D4 (review of #816): the call's `keys :=`, the key each table is matched by (schema_events).
+	bool has_keys = false;
+	KeptKeys keys;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<ChangedTablesBindData>();
+		copy->has_keys = has_keys;
+		copy->keys = keys;
 		copy->paths = paths;
 		copy->diff = diff;
 		copy->start = start;
@@ -73,7 +78,8 @@ struct ChangedTablesBindData : public TableFunctionData {
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
 			   strict_layout == other.strict_layout && position == other.position &&
-			   diff_position == other.diff_position && recovery == other.recovery;
+			   diff_position == other.diff_position && recovery == other.recovery && has_keys == other.has_keys &&
+			   keys == other.keys;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -194,6 +200,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->diff_position = call.diff_position;
 	data->position_given = call.position_given;
 	data->diff_position_given = call.diff_position_given;
+	data->has_keys = KeptKeysOf(input.named_parameters, FUNCTION, data->keys);
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -734,7 +741,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		FindTables(*state, CompareCatalogs(states.old_catalog->Model(), states.new_catalog->Model(),
 										   states.history_break, none, states.old_whole.get(), states.new_whole.get(),
 										   states.history_break ? nullptr : &old_indexes,
-										   states.history_break ? nullptr : &new_indexes));
+										   states.history_break ? nullptr : &new_indexes,
+										   data.has_keys ? &data.keys : nullptr));
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FUNCTION, e.what());
 	}
@@ -831,6 +839,7 @@ void RegisterBackupChangedTablesFunction(ExtensionLoader &loader) {
 		AddDiffParameter(f);
 		AddLayoutParameter(f);
 		AddRecoveryParameter(f);
+		AddKeptKeysParameter(f);
 		set.AddFunction(f);
 	}
 	mssql::RegisterDocumentedFunction(
@@ -842,8 +851,8 @@ void RegisterBackupChangedTablesFunction(ExtensionLoader &loader) {
 		 "it differs by (a reload's both states'; NULL when its pages could not be listed, why in reason); and under "
 		 "recovery := true (else an attached backup's ATTACH "
 		 "option) status and reason, recovery's verdict on it in each state (recovered, unrecoverable, "
-		 "not_recovered). A table with neither row changes nor events is not listed. The states as "
-		 "mssql_backup_schema_changes takes them.",
+		 "not_recovered). A table with neither row changes nor events is not listed. The states, and keys := (the key "
+		 "an importer holds, for table_key_changed), as mssql_backup_schema_changes takes them.",
 		 {"FROM mssql_backup_changed_tables('bk', start_version := 41, end_version := 42, recovery := true) WHERE "
 		  "NOT is_ms_shipped",
 		  "FROM mssql_backup_changed_tables('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')"},

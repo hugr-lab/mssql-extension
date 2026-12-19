@@ -312,7 +312,9 @@ SELECT column_name, sql_type, system_type, state FROM mssql_backup_columns('/bac
 Every index of every table in a SQL Server backup (a heap's row included), one row each, as `sys.indexes` and
 `sys.index_columns` give them: type, flags, key and included columns; `is_row_key` marks the key an import matches
 the table's rows by (spec 089 D4) and `row_key_reason` says why a unique index cannot be it. Optionally one
-schema's or one table's; `version :=` / `as_of :=` over a history, `recovery := true` for the final catalog's.
+schema's or one table's; `version :=` / `as_of :=` over a history, `recovery := true` for the final catalog's
+(the reliable form: without it the copy's system tables, which a backup taken while indexes were being changed can
+hold stale).
 Attached, the same listing is `bk.indexes()`. See [Backup Files](../reading/backups.md#tables-and-views).
 
 **Signature:** `mssql_backup_indexes(path VARCHAR | VARCHAR[] [, schema VARCHAR [, table VARCHAR]]) -> TABLE(schema_name VARCHAR, table_name VARCHAR, object_id INTEGER, index_id INTEGER, index_name VARCHAR, type VARCHAR, is_unique BOOLEAN, is_primary_key BOOLEAN, is_unique_constraint BOOLEAN, has_filter BOOLEAN, is_disabled BOOLEAN, is_hypothetical BOOLEAN, key_columns STRUCT(column_id INTEGER, name VARCHAR, duckdb_name VARCHAR, is_descending BOOLEAN)[], included_columns STRUCT(column_id INTEGER, name VARCHAR, duckdb_name VARCHAR)[], is_row_key BOOLEAN, row_key_reason VARCHAR)`

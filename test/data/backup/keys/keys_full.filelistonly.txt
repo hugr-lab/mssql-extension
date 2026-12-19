@@ -1,4 +1,4 @@
 LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
 -----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
-bak_keys|/var/opt/mssql/data/bak_keys.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|17234A7F-28A4-469D-B089-F29ECDE14A2A|0|0|6553600|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
-bak_keys_log|/var/opt/mssql/data/bak_keys_log.ldf|L|NULL|8388608|2199023255552|2|0|0|77DD6E18-5A81-485C-9A40-CFA63CFE92C3|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_keys|/var/opt/mssql/data/bak_keys.mdf|D|PRIMARY|8388608|35184372080640|1|0|0|D772D408-CB94-49DF-8CCF-BEEAAE6F433D|0|0|7208960|4096|1|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL
+bak_keys_log|/var/opt/mssql/data/bak_keys_log.ldf|L|NULL|8388608|2199023255552|2|0|0|9BCB2C3F-2914-4D5E-BFEE-7D03AC1AD9BA|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

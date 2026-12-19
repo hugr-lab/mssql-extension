@@ -101,8 +101,16 @@ struct RowKey {
 };
 //! `doubt`: why the table's index rows are not to be trusted (IndexCatalog::doubtful): no key picked, each unique
 //! B-tree index unusable for it.
+//! `kept`: a key's column ids, in any order -- the one the importer matches the table by (keys :=, review of #816).
+//! While a candidate is keyed on exactly those columns, the key is kept -- that candidate, the first in the order
+//! above when several are --, however the order ranks the others: a unique index added or made again under another
+//! index id moves no key. Else the pick above.
 RowKey PickRowKey(const CatalogTable &table, const std::vector<CatalogIndex> &indexes,
-				  const std::string &doubt = std::string());
+				  const std::string &doubt = std::string(), const std::vector<int32_t> *kept = nullptr);
+
+//! The key an importer matches each table's rows by (spec 089 D4, review of #816; the change listings' `keys :=`):
+//! by the older state's object id, the key's column ids -- none for a keyless table, matched by _mssql_rid.
+typedef std::map<int32_t, std::vector<int32_t>> KeptKeys;
 
 }  // namespace backup
 }  // namespace mssql

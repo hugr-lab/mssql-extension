@@ -60,21 +60,16 @@ mssql::RowIdKeyColumn KeyColumnOf(const CatalogColumn &c) {
 	return k;
 }
 
-// Why `index` cannot be `table`'s key (D4), or "" when it can; `columns` its key columns as the rule takes them.
-std::string Unusable(const CatalogTable &table, const CatalogIndex &index,
-					 std::vector<mssql::RowIdKeyColumn> &columns) {
-	if (index.has_filter) {
-		return "it is filtered: rows outside its filter are not unique by it";
-	}
-	if (index.is_disabled) {
-		return "it is disabled";
-	}
-	if (index.is_hypothetical) {
-		return "it is hypothetical";
-	}
-	if (index.key_columns.empty()) {
-		return "it has no key columns";
-	}
+// Why `index` cannot be `table`'s key (D4), or "" when it can; `candidate` its key columns as the rule takes them.
+// The decision is the TYPE mssql path's (rowid_key_detail::Unusable), in an import's words; between its index faults
+// and its column faults, the two checks of the backup's own: a key column the table does not hold, one the reader
+// does not read.
+std::string Unusable(const CatalogTable &table, const CatalogIndex &index, mssql::RowIdKeyCandidate &candidate) {
+	candidate.has_filter = index.has_filter;
+	candidate.is_disabled = index.is_disabled;
+	candidate.is_hypothetical = index.is_hypothetical;
+	const CatalogIndexColumn *missing = nullptr;
+	const CatalogColumn *not_stored = nullptr;
 	for (const auto &k : index.key_columns) {
 		const CatalogColumn *column = nullptr;
 		for (const auto &c : table.columns) {
@@ -84,42 +79,58 @@ std::string Unusable(const CatalogTable &table, const CatalogIndex &index,
 			}
 		}
 		if (!column) {
-			return "its key column " + std::to_string(k.column_id) + " is not among the table's columns";
+			missing = missing ? missing : &k;
+			continue;
 		}
-		columns.push_back(KeyColumnOf(*column));
-		columns.back().key_ordinal = k.key_ordinal;
-	}
-	for (const auto &k : index.key_columns) {
-		for (const auto &c : table.columns) {
-			if (c.column_id == k.column_id && ((c.is_computed && !c.is_persisted) || c.is_column_set)) {
-				return "its key column '" + c.name + "' is not stored (" +
-					   (c.is_column_set ? std::string("a column set") : "a computed column that is not persisted") +
-					   "): the reader does not read it";
-			}
+		if (!not_stored && ((column->is_computed && !column->is_persisted) || column->is_column_set)) {
+			not_stored = column;
 		}
+		candidate.columns.push_back(KeyColumnOf(*column));
+		candidate.columns.back().key_ordinal = k.key_ordinal;
 	}
-	for (const auto &c : columns) {
-		if (c.is_nullable) {
-			return "its key column '" + c.name +
-				   "' is nullable: a unique index admits one NULL key, which a match by key never finds";
-		}
+	const auto rejection = mssql::rowid_key_detail::Unusable(candidate);
+	switch (rejection.fault) {
+	case mssql::RowIdKeyFault::Filtered:
+		return "it is filtered: rows outside its filter are not unique by it";
+	case mssql::RowIdKeyFault::Disabled:
+		return "it is disabled";
+	case mssql::RowIdKeyFault::Hypothetical:
+		return "it is hypothetical";
+	case mssql::RowIdKeyFault::NotUnique:  // not a candidate: PickRowKey asks only of unique indexes
+		return "it is not unique";
+	default:
+		break;
 	}
-	for (const auto &c : columns) {
-		switch (mssql::IsRoundTripExactForKey(c.type_name, c.scale, c.comparison_differs, c.datetime2_truncated)) {
-		case mssql::KeyFidelity::Exact:
-			break;
-		case mssql::KeyFidelity::NotRead:
-			return "its key column '" + c.name + "' has type " + c.type_name +
-				   ", whose value as read is not what the server compares";
-		case mssql::KeyFidelity::NotRoundTrip:
-			return "its key column '" + c.name + "' has type " + c.type_name + "(7)" +
-				   (c.datetime2_truncated ? ", read rounded to the microsecond as TIMESTAMP and NULL past 2262 as "
-											"TIMESTAMP_NS"
-										  : ", read rounded to the microsecond") +
-				   ": two keys may read alike";
-		}
+	if (index.key_columns.empty()) {
+		return "it has no key columns";
 	}
-	return std::string();
+	if (missing) {	// the candidate lacks it: before its column faults (or its NoColumns, every column missing)
+		return "its key column " + std::to_string(missing->column_id) + " is not among the table's columns";
+	}
+	// Before the column faults: a computed column that is not persisted is nullable as the catalog types it.
+	if (not_stored) {
+		return "its key column '" + not_stored->name + "' is not stored (" +
+			   (not_stored->is_column_set ? std::string("a column set") : "a computed column that is not persisted") +
+			   "): the reader does not read it";
+	}
+	if (rejection.fault == mssql::RowIdKeyFault::None) {
+		return std::string();
+	}
+	const auto &c = candidate.columns[static_cast<size_t>(rejection.column)];
+	switch (rejection.fault) {
+	case mssql::RowIdKeyFault::Nullable:
+		return "its key column '" + c.name +
+			   "' is nullable: a unique index admits one NULL key, which a match by key never finds";
+	case mssql::RowIdKeyFault::NotRead:
+		return "its key column '" + c.name + "' has type " + c.type_name +
+			   ", whose value as read is not what the server compares";
+	default:  // NotRoundTrip
+		return "its key column '" + c.name + "' has type " + c.type_name + "(7)" +
+			   (c.datetime2_truncated ? ", read rounded to the microsecond as TIMESTAMP and NULL past 2262 as "
+										"TIMESTAMP_NS"
+									  : ", read rounded to the microsecond") +
+			   ": two keys may read alike";
+	}
 }
 
 }  // namespace
@@ -250,9 +261,11 @@ IndexCatalog ReadIndexCatalog(const PageStore &store, const BootstrapTables &tab
 	return out;
 }
 
-RowKey PickRowKey(const CatalogTable &table, const std::vector<CatalogIndex> &indexes, const std::string &doubt) {
+RowKey PickRowKey(const CatalogTable &table, const std::vector<CatalogIndex> &indexes, const std::string &doubt,
+				  const std::vector<int32_t> *kept) {
 	RowKey key;
-	std::vector<std::pair<const CatalogIndex *, mssql::RowIdKeyCandidate>> usable;
+	typedef std::pair<const CatalogIndex *, mssql::RowIdKeyCandidate> Usable;
+	std::vector<Usable> usable;
 	for (const auto &index : indexes) {
 		if (!index.is_unique || (index.type != 1 && index.type != 2)) {
 			continue;  // not a unique B-tree index: no candidate (a columnstore's, an xml or spatial index's)
@@ -266,29 +279,56 @@ RowKey PickRowKey(const CatalogTable &table, const std::vector<CatalogIndex> &in
 		candidate.index_name = index.name;
 		candidate.is_primary_key = index.is_primary_key;
 		candidate.is_unique = true;
-		const std::string why = Unusable(table, index, candidate.columns);
+		const std::string why = Unusable(table, index, candidate);
 		if (!why.empty()) {
 			key.unusable[index.index_id] = why;
 			continue;
 		}
 		usable.emplace_back(&index, std::move(candidate));
 	}
-	const std::pair<const CatalogIndex *, mssql::RowIdKeyCandidate> *pick = nullptr;
-	for (const auto &u : usable) {	// (a) the clustered index
-		if (u.first->type == 1) {
-			pick = &u;
+	// D4's order over `among`: (a) the clustered index, (b) the primary key, else the rowid choice's order.
+	auto choose = [](const std::vector<const Usable *> &among) -> const Usable * {
+		for (const auto *u : among) {
+			if (u->first->type == 1) {
+				return u;
+			}
 		}
+		for (const auto *u : among) {
+			if (u->first->is_primary_key) {
+				return u;
+			}
+		}
+		const Usable *pick = nullptr;
+		for (const auto *u : among) {
+			if (!pick || mssql::rowid_key_detail::Before(u->second, pick->second)) {
+				pick = u;
+			}
+		}
+		return pick;
+	};
+	const Usable *pick = nullptr;
+	if (kept) {	 // the key kept while a candidate is on exactly its columns (review of #816)
+		std::vector<int32_t> want(*kept);
+		std::sort(want.begin(), want.end());
+		std::vector<const Usable *> same;
+		for (const auto &u : usable) {
+			std::vector<int32_t> ids;
+			for (const auto &c : u.first->key_columns) {
+				ids.push_back(c.column_id);
+			}
+			std::sort(ids.begin(), ids.end());
+			if (ids == want) {
+				same.push_back(&u);
+			}
+		}
+		pick = choose(same);
 	}
-	for (size_t i = 0; !pick && i < usable.size(); i++) {  // (b) the primary key
-		if (usable[i].first->is_primary_key) {
-			pick = &usable[i];
+	if (!pick) {
+		std::vector<const Usable *> all;
+		for (const auto &u : usable) {
+			all.push_back(&u);
 		}
-	}
-	for (const auto &u : usable) {	// else the rowid choice's order
-		if (!pick || (!pick->first->is_primary_key && pick->first->type != 1 &&
-					  mssql::rowid_key_detail::Before(u.second, pick->second))) {
-			pick = &u;
-		}
+		pick = choose(all);
 	}
 	if (pick) {
 		key.index_id = pick->first->index_id;

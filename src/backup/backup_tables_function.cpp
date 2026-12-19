@@ -1147,14 +1147,15 @@ void RegisterBackupTablesFunctions(ExtensionLoader &loader) {
 		 "'orders')"});
 	Register<Listing::Indexes>(
 		loader,
-		"Lists the indexes of the user tables in a SQL Server backup (.bak), one row each, as sys.indexes and "
-		"sys.index_columns give them (a heap's row included): type, unique, primary key, unique constraint, "
-		"filtered, disabled, hypothetical, the key columns with their direction, the included columns -- read from "
-		"sysidxstats and sysiscols, the final catalog's under recovery := true. is_row_key marks the index whose key "
-		"spec 089 D4 matches the table's rows by in an import (a unique clustered index, else the primary key, else "
-		"a unique index; every key column NOT NULL and read one to one); row_key_reason says why a unique index "
-		"cannot be it. Optionally one schema's or one table's. The path is one file, a glob, or a list: every family "
-		"of one media set.",
+		"Lists the indexes of every table in a SQL Server backup (.bak), the system and internal ones too, one row "
+		"each, as sys.indexes and sys.index_columns give them (a heap's row included): type, unique, primary key, "
+		"unique constraint, filtered, disabled, hypothetical, the key columns with their direction, the included "
+		"columns -- read from sysidxstats and sysiscols: the copy's, which a backup taken under DDL can hold stale "
+		"(mssql_backup_tables' fuzzy_status of them says so), or the final catalog's under recovery := true, the "
+		"reliable form. is_row_key marks the index whose key spec 089 D4 matches the table's rows by in an import "
+		"built at this version (a unique clustered index, else the primary key, else a unique index; every key "
+		"column NOT NULL and read one to one); row_key_reason says why a unique index cannot be it. Optionally one "
+		"schema's or one table's. The path is one file, a glob, or a list: every family of one media set.",
 		{"SELECT table_name, index_name, type, key_columns FROM mssql_backup_indexes('/backups/sales_full.bak')",
 		 "SELECT table_name, index_name FROM mssql_backup_indexes('/backups/sales_full.bak') WHERE is_row_key",
 		 "SELECT index_name, is_unique, row_key_reason FROM mssql_backup_indexes('/backups/sales_full.bak', 'sales', "

@@ -111,10 +111,14 @@ WHERE table_name LIKE 'c\_%' ESCAPE '\' GROUP BY ALL ORDER BY 2, 1
 ----
 1	c_add_pk	-
 2	c_add_pk	pk_c_add_pk
+1	c_cluster	pk_c_cluster
+2	c_cluster	cx_c_cluster
 1	c_disable	ux_c_disable
 2	c_disable	-
 1	c_drop_pk	pk_c_drop_pk
 2	c_drop_pk	-
+1	c_given	ux_c_given_b
+2	c_given	ux_c_given_b
 1	c_not_null	-
 2	c_not_null	ux_c_not_null
 1	c_quiet	pk_c_quiet
@@ -123,31 +127,110 @@ WHERE table_name LIKE 'c\_%' ESCAPE '\' GROUP BY ALL ORDER BY 2, 1
 2	c_rename	pk_c_rename_2
 1	c_repick	cx_c_repick
 2	c_repick	pk_c_repick
+1	c_sticky	ux_c_sticky_a
+2	c_sticky	ux_c_sticky_b
 
 # The key changes as schema events (table_key_changed, after a table's column events): the key's columns in each
 # state, an empty list keyless, and which index each key is. A renamed key column, or a key re-created on the same
-# columns, is none; nor is an index that is no key (c_quiet). changed_tables lists them among a table's events.
+# columns, is none; nor is an index that is no key (c_quiet). With no keys := given, each state's D4 pick: c_sticky
+# (its index on a made again under a higher id) and c_cluster (a unique clustered index added beside its primary
+# key) move, c_given (another unique index dropped) does not. changed_tables lists them among a table's events.
 query TTTTT
-SELECT change_type, name, key_columns, old_key_columns, coalesce(reason, '-') FROM kk.schema_changes(start_version := 1, end_version := 2)
+SELECT change_type, name, list_transform(key_columns, lambda k: k.name), list_transform(old_key_columns, lambda k: k.name),
+	coalesce(reason, '-')
+FROM kk.schema_changes(start_version := 1, end_version := 2)
 WHERE NOT is_ms_shipped ORDER BY name, change_type
 ----
 table_key_changed	c_add_pk	[id]	[]	the key is the primary key pk_c_add_pk, was none
+table_key_changed	c_cluster	[a]	[id]	the key is the clustered index cx_c_cluster, was the primary key pk_c_cluster
 table_key_changed	c_disable	[]	[id]	the key is none, was the unique index ux_c_disable
 table_key_changed	c_drop_pk	[]	[id]	the key is none, was the primary key pk_c_drop_pk
 column_nullability_changed	c_not_null	NULL	NULL	-
 table_key_changed	c_not_null	[id]	[]	the key is the unique index ux_c_not_null, was none
 column_renamed	c_rename	NULL	NULL	-
 table_key_changed	c_repick	[c]	[a]	the key is the primary key pk_c_repick, was the clustered index cx_c_repick
+table_key_changed	c_sticky	[b]	[a]	the key is the unique index ux_c_sticky_b, was the unique index ux_c_sticky_a
+
+# A key column as the lake addresses it: its id, its stored name, the name the scan reads it under.
+query TT
+SELECT key_columns, old_key_columns FROM kk.schema_changes(start_version := 1, end_version := 2) WHERE name = 'c_repick'
+----
+[{'column_id': 2, 'name': c, 'duckdb_name': c}]	[{'column_id': 1, 'name': a, 'duckdb_name': a}]
 
 query TT
 SELECT name, schema_events FROM kk.changed_tables(start_version := 1, end_version := 2)
 WHERE NOT is_ms_shipped AND list_contains(schema_events, 'table_key_changed') ORDER BY name
 ----
 c_add_pk	[table_key_changed]
+c_cluster	[table_key_changed]
 c_disable	[table_key_changed]
 c_drop_pk	[table_key_changed]
 c_not_null	[column_nullability_changed, table_key_changed]
 c_repick	[table_key_changed]
+c_sticky	[table_key_changed]
+
+# keys := the key an importer matches a table by (review of #816), kept while a usable index of the newer state is
+# on exactly its columns: c_sticky's on a and c_cluster's on id, no event though D4 alone picks another there.
+statement ok
+SET VARIABLE kept = (SELECT map_from_entries(list((object_id, [1])))
+	FROM mssql_backup_tables('kk', version := 1) WHERE table_name IN ('c_sticky', 'c_cluster'))
+
+query T
+SELECT name FROM kk.schema_changes(start_version := 1, end_version := 2, keys := getvariable('kept'))
+WHERE change_type = 'table_key_changed' ORDER BY name
+----
+c_add_pk
+c_disable
+c_drop_pk
+c_not_null
+c_repick
+
+query I
+SELECT count(*) FROM kk.changed_tables(start_version := 1, end_version := 2, keys := getvariable('kept'))
+WHERE name IN ('c_sticky', 'c_cluster') AND list_contains(schema_events, 'table_key_changed')
+----
+0
+
+# The key given may be older than the older state's own pick: c_given matched by a (the older state's D4 pick is b).
+# The newer state drops the index on a: the event, from that key. Without it, none (b is a key in both). Kept by
+# keys := on b, none; a NULL entry is no entry; a column id below 1 refused.
+statement ok
+SET VARIABLE c_given = (SELECT object_id FROM mssql_backup_tables('kk', version := 1) WHERE table_name = 'c_given')
+
+query TTT
+SELECT list_transform(key_columns, lambda k: k.name), list_transform(old_key_columns, lambda k: k.name), reason
+FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [1]})
+WHERE change_type = 'table_key_changed' AND name = 'c_given'
+----
+[b]	[a]	the key is the unique index ux_c_given_b, was the unique index ux_c_given_a
+
+query T
+SELECT schema_events FROM kk.changed_tables(start_version := 1, end_version := 2,
+	keys := MAP {getvariable('c_given'): [1]}) WHERE name = 'c_given'
+----
+[table_key_changed]
+
+query I
+SELECT count(*) FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [2]})
+WHERE change_type = 'table_key_changed' AND name = 'c_given'
+----
+0
+
+query I
+SELECT count(*) FROM kk.schema_changes(start_version := 1, end_version := 2,
+	keys := MAP {getvariable('c_given'): NULL::INTEGER[]}) WHERE change_type = 'table_key_changed'
+----
+7
+
+statement error
+SELECT * FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [1, NULL]})
+----
+keys := gives object
+
+statement error
+SELECT * FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [0]})
+----
+a key is its columns' ids, from 1
 
 query TT
 SELECT index_name, type FROM mssql_backup_indexes('kk', 'dbo', 'c_quiet', version := 2) ORDER BY index_id

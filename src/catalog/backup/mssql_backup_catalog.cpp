@@ -83,9 +83,9 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 		{"indexes", "mssql_backup_indexes", versioned},
 		{"transactions", "mssql_backup_transactions", versioned},
 		{"transaction_records", "mssql_backup_transaction_records", versioned},
-		// recovery: NULL takes the ATTACH's option (spec 089 D2).
-		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version", "recovery"}},
-		{"changed_tables", "mssql_backup_changed_tables", {"start_version", "end_version", "recovery"}},
+		// recovery: NULL takes the ATTACH's option (spec 089 D2). keys: the key each table is matched by (D4).
+		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version", "recovery", "keys"}},
+		{"changed_tables", "mssql_backup_changed_tables", {"start_version", "end_version", "recovery", "keys"}},
 		{"table_changes",
 		 "mssql_backup_table_changes",
 		 {"start_version", "end_version", "recovery"},

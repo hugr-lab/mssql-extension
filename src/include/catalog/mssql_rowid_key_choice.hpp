@@ -62,10 +62,27 @@ struct RowIdKeyCandidate {
 
 enum class RowIdKeySource : uint8_t { NONE, PRIMARY_KEY, UNIQUE_INDEX };
 
+//! Which rule a candidate fails (Unusable), for a caller that words its own reason: spec 089's import key (the
+//! backup reader's PickRowKey) asks the same question in other words.
+enum class RowIdKeyFault : uint8_t {
+	None,
+	NotUnique,
+	Filtered,
+	Disabled,
+	Hypothetical,
+	NoColumns,
+	Nullable,	  //!< key column `column` is nullable
+	NotRead,	  //!< key column `column`'s value as read is not what the server compares
+	NotRoundTrip  //!< key column `column` is read rounded
+};
+
 struct RowIdKeyRejection {
 	std::string index_name;
 	bool is_primary_key = false;
 	std::string reason;
+	RowIdKeyFault fault = RowIdKeyFault::None;
+	//! The key column the fault is in (Nullable, NotRead, NotRoundTrip): its position in the candidate's columns.
+	int32_t column = -1;
 	//! The key EXISTS and is unique, but a rowid literal cannot match one of its
 	//! columns (#354, #358). The refusal words this differently from "no usable
 	//! key": telling the user to add an index they already have is wrong.
@@ -169,26 +186,35 @@ inline RowIdKeyRejection Unusable(const RowIdKeyCandidate &c) {
 	r.is_primary_key = c.is_primary_key;
 	if (!c.is_unique) {
 		r.reason = "it is not unique";
+		r.fault = RowIdKeyFault::NotUnique;
 	} else if (c.has_filter) {
 		r.reason = "it is a filtered index, so rows outside its filter are unaddressable";
+		r.fault = RowIdKeyFault::Filtered;
 	} else if (c.is_disabled) {
 		r.reason = "it is disabled";
+		r.fault = RowIdKeyFault::Disabled;
 	} else if (c.is_hypothetical) {
 		r.reason = "it is hypothetical";
+		r.fault = RowIdKeyFault::Hypothetical;
 	} else if (c.columns.empty()) {
 		r.reason = "it has no key columns";
+		r.fault = RowIdKeyFault::NoColumns;
 	}
 	if (!r.reason.empty()) {
 		return r;
 	}
-	for (const auto &col : c.columns) {
+	for (size_t i = 0; i < c.columns.size(); i++) {
+		const auto &col = c.columns[i];
 		if (col.is_nullable) {
 			r.reason = "its key column '" + col.name +
 					   "' is nullable, and a row keyed by NULL cannot be addressed: = NULL matches nothing";
+			r.fault = RowIdKeyFault::Nullable;
+			r.column = static_cast<int32_t>(i);
 			return r;
 		}
 	}
-	for (const auto &col : c.columns) {
+	for (size_t i = 0; i < c.columns.size(); i++) {
+		const auto &col = c.columns[i];
 		switch (IsRoundTripExactForKey(col.type_name, col.scale, col.comparison_differs, col.datetime2_truncated)) {
 		case KeyFidelity::Exact:
 			break;
@@ -197,12 +223,16 @@ inline RowIdKeyRejection Unusable(const RowIdKeyCandidate &c) {
 				"its key column '" + col.name + "' has type " + col.type_name +
 				", which the server compares unlike DuckDB's read of it and cannot identify its row (see issue #354)";
 			r.unmatchable = true;
+			r.fault = RowIdKeyFault::NotRead;
+			r.column = static_cast<int32_t>(i);
 			return r;
 		case KeyFidelity::NotRoundTrip:
 			r.reason = "its key column '" + col.name + "' has type " +
 					   SpelledKeyType(col.type_name, col.scale, col.datetime2_truncated) +
 					   ", which no rowid literal can match (see issue #358)";
 			r.unmatchable = true;
+			r.fault = RowIdKeyFault::NotRoundTrip;
+			r.column = static_cast<int32_t>(i);
 			return r;
 		}
 	}

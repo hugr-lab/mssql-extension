@@ -1,11 +1,14 @@
 # Spec 089 PR 1b: the schema events of keys_over (keys.sql's full, then keys_changes.sql's differential), the
 # objects not ms-shipped, ordered by name: change_type|name|partitions. compare_rows.sh checks them on every version
 # (the oracle lane). Kept out of gen/, whose files key the lane's stored backups. mssql_backup_indexes.test pins the
-# committed 2025 pair with the key columns and reasons.
+# committed 2025 pair with the key columns and reasons. No keys := given: each state's D4 pick (c_cluster's and
+# c_sticky's moved; c_given's not).
 table_key_changed|c_add_pk|NULL
+table_key_changed|c_cluster|NULL
 table_key_changed|c_disable|NULL
 table_key_changed|c_drop_pk|NULL
 column_nullability_changed|c_not_null|NULL
 table_key_changed|c_not_null|NULL
 column_renamed|c_rename|NULL
 table_key_changed|c_repick|NULL
+table_key_changed|c_sticky|NULL

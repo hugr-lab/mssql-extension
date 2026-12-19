@@ -2,10 +2,16 @@ schema_name|table_name|column_id|column_name|type_name|type_schema|system_type_i
 -----------|----------|---------|-----------|---------|-----------|--------------|----------|---------|-----|--------------|-----------|-----------|-----------|---------|-------------|-------------
 dbo|c_add_pk|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|c_add_pk|2|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
+dbo|c_cluster|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|c_cluster|2|a|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|c_cluster|3|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|c_disable|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|c_disable|2|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|c_drop_pk|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|c_drop_pk|2|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
+dbo|c_given|1|a|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|c_given|2|b|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|c_given|3|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|c_not_null|1|id|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|c_not_null|2|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|c_quiet|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
@@ -15,6 +21,9 @@ dbo|c_rename|2|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|c_repick|1|a|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|c_repick|2|c|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|c_repick|3|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
+dbo|c_sticky|1|a|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|c_sticky|2|b|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
+dbo|c_sticky|3|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|f_cci|1|id|int|sys|56|4|10|0|NULL|0|0|0|0|0|0
 dbo|f_cci|2|v|int|sys|56|4|10|0|NULL|1|0|0|0|0|0
 dbo|f_clustered_over_pk|1|a|int|sys|56|4|10|0|NULL|0|0|0|0|0|0

@@ -53,12 +53,19 @@ struct SchemaChange {
 	//! partitions whose rows got new keys -- advisory, since the row changes read any reload's newer state whole
 	//! (IsReload); empty (the function's NULL) for a reload of the whole table and every other event.
 	std::vector<int32_t> partitions;
-	//! table_key_changed's (spec 089 PR 1b): the names of the key's columns spec 089 D4 picks in each state, in key
-	//! order (none: keyless), and in `reason` which index each is. A state whose index rows the copy holds twice is not
-	//! judged (IndexCatalog::doubtful): its list NULL, not empty -- no key is known there, which is not "keyless".
+	//! A key column of table_key_changed: its id and, in its state's table, its stored name and the name the scan
+	//! reads it under (CatalogColumn::DuckDBName: a case-insensitive clash renamed), which the lake's column has.
+	//! An id the table does not hold (a key given by the caller) has no names.
+	struct KeyColumn {
+		int32_t column_id = 0;
+		std::string name, duckdb_name;
+	};
+	//! table_key_changed's (spec 089 PR 1b): the columns of the key in each state, in key order (none: keyless),
+	//! and in `reason` which index each is. A state whose index rows the copy holds twice is not judged
+	//! (IndexCatalog::doubtful): its list NULL, not empty -- no key is known there, which is not "keyless".
 	bool has_keys = false;
 	bool key_judged = true, old_key_judged = true;
-	std::vector<std::string> key_columns, old_key_columns;
+	std::vector<KeyColumn> key_columns, old_key_columns;
 };
 
 //! The text of a view's definition in the old (`old_state`) or new state, or a FormatError's reason.
@@ -78,18 +85,22 @@ using ViewDefinition = std::function<std::string(bool old_state, const CatalogVi
 //! narrowed by an ATTACH's filters (review of #580: a partition switched in from a table they leave out
 //! is still a reload); none: the models compared.
 //! `old_indexes` / `new_indexes` (spec 089 PR 1b): the states' indexes (ReadIndexCatalog); with both, a table both
-//! states hold whose D4 key (PickRowKey) is another set of columns in each -- or the same columns, one of them of
-//! another type (the lake's key values may not match the newer ones) -- is a `table_key_changed`, after its column
-//! events: the importer re-picks its key and compares the table by key (089 D4, D7). An index replaced by another on
-//! the same columns, or renamed, is none. A state whose index rows the copy holds twice is not judged: one such state
-//! is an event with that side unknown, both none. A table reloaded under a new object id, and every table across a
-//! history break, has no key event: a reload re-picks its key anyway.
+//! states hold gets a `table_key_changed`, after its column events, when its key in the newer state is another set of
+//! columns, or the same columns, one of another type (the lake's key values may not match the newer ones): the
+//! importer re-keys the table and compares it by key (089 D4, D7). `kept_keys` gives the key the importer matches a
+//! table by: the newer state keeps it while a usable candidate is keyed on exactly its columns (review of #816: a
+//! unique index added or made again moves no key), else its D4 pick. A table it does not give is compared by each
+//! state's D4 pick (PickRowKey). An index replaced by another on the same columns, or renamed, is none. A state whose
+//! index rows the copy holds twice is not judged: one such state is an event with that side unknown, both none --
+//! but the older state's key is known when `kept_keys` gives it. A table reloaded under a new object id, and every
+//! table across a history break, has no key event: a reload re-picks its key anyway.
 std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const CatalogModel &new_model,
 										  bool history_break, const ViewDefinition &definition,
 										  const CatalogModel *old_owners = nullptr,
 										  const CatalogModel *new_owners = nullptr,
 										  const IndexCatalog *old_indexes = nullptr,
-										  const IndexCatalog *new_indexes = nullptr);
+										  const IndexCatalog *new_indexes = nullptr,
+										  const KeptKeys *kept_keys = nullptr);
 
 }  // namespace backup
 }  // namespace mssql

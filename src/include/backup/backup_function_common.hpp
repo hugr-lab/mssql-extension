@@ -13,6 +13,7 @@
 
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_fuzzy.hpp"
+#include "backup/backup_indexes.hpp"
 #include "backup/backup_lsn.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_page.hpp"
@@ -50,6 +51,13 @@ FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const ch
 //! The `fuzzy :=` keyword parameter (VARCHAR), on a function's signature; its value as given, "" when absent.
 void AddFuzzyParameter(TableFunction &function);
 std::string FuzzyParameterOf(const named_argument_map_t &named, const char *function);
+//! Spec 089 D4 (review of #816): `keys := MAP(INTEGER, INTEGER[])` on the change listings -- the key an importer
+//! matches each table by, by the older state's object id (KeptKeys).
+void AddKeptKeysParameter(TableFunction &function);
+//! The call's `keys :=` into `keys`; false when not given or NULL. A NULL entry is no entry (the table's key is
+//! then each state's D4 pick); a column id NULL or below 1 is an InvalidInputException naming `function`; one named
+//! twice is kept once, in the order given.
+bool KeptKeysOf(const named_argument_map_t &named, const char *function, KeptKeys &keys);
 //! Spec 090: `recovery := BOOLEAN` on a function that reads a backup's catalog or rows.
 void AddRecoveryParameter(TableFunction &function);
 //! The call's `recovery :=`, else -- the call naming one attached backup -- its ATTACH's `recovery` (owner,

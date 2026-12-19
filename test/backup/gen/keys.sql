@@ -77,6 +77,20 @@ CREATE UNIQUE INDEX ux_c_disable ON dbo.c_disable (id);
 -- No key change: the changes rename the key column and its index, and add a nonclustered index to another.
 CREATE TABLE dbo.c_rename (id int NOT NULL CONSTRAINT pk_c_rename PRIMARY KEY, v int NULL);
 CREATE TABLE dbo.c_quiet (id int NOT NULL CONSTRAINT pk_c_quiet PRIMARY KEY, v int NULL);
+-- The key an importer holds (review of #816): kept, given by keys :=, while a usable index is on exactly its columns;
+-- without keys :=, each state's D4 pick.
+-- Two unique indexes on a heap, keyed by ux_c_sticky_a (the lower id); the changes make it again under a higher id
+-- (ux_c_sticky_a2), so D4 alone picks ux_c_sticky_b then.
+CREATE TABLE dbo.c_sticky (a int NOT NULL, b int NOT NULL, v int NULL);
+CREATE UNIQUE INDEX ux_c_sticky_a ON dbo.c_sticky (a);
+CREATE UNIQUE INDEX ux_c_sticky_b ON dbo.c_sticky (b);
+-- A nonclustered primary key; the changes add a unique clustered index, D4's (a) alone.
+CREATE TABLE dbo.c_cluster (id int NOT NULL CONSTRAINT pk_c_cluster PRIMARY KEY NONCLUSTERED, a int NOT NULL, v int NULL);
+-- Keyed by ux_c_given_b (the lower id); the changes drop ux_c_given_a: no event for that key, one for a key on a
+-- the importer gives (keys :=).
+CREATE TABLE dbo.c_given (a int NOT NULL, b int NOT NULL, v int NULL);
+CREATE UNIQUE INDEX ux_c_given_b ON dbo.c_given (b);
+CREATE UNIQUE INDEX ux_c_given_a ON dbo.c_given (a);
 GO
 -- A few rows in each.
 DECLARE @i int = 1;
@@ -105,6 +119,9 @@ BEGIN
 	INSERT INTO dbo.c_disable VALUES (@i, @i);
 	INSERT INTO dbo.c_rename VALUES (@i, @i);
 	INSERT INTO dbo.c_quiet VALUES (@i, @i);
+	INSERT INTO dbo.c_sticky VALUES (@i, @i + 100, @i);
+	INSERT INTO dbo.c_cluster VALUES (@i, @i + 100, @i);
+	INSERT INTO dbo.c_given VALUES (@i, @i + 100, @i);
 	SET @i += 1;
 END;
 GO

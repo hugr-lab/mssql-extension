@@ -26,6 +26,16 @@ namespace {
 
 constexpr const char *FUNCTION = "mssql_backup_schema_changes";
 
+//! A key's columns: each one's id, stored name and the name the scan reads it under (review of #816: on a
+//! case-sensitive database `ID` and `id` are two columns, which the lake's names tell apart).
+LogicalType KeyColumnsType() {
+	child_list_t<LogicalType> fields;
+	fields.emplace_back("column_id", LogicalType::INTEGER);
+	fields.emplace_back("name", LogicalType::VARCHAR);
+	fields.emplace_back("duckdb_name", LogicalType::VARCHAR);
+	return LogicalType::LIST(LogicalType::STRUCT(std::move(fields)));
+}
+
 std::vector<std::pair<const char *, LogicalType>> Columns() {
 	return {{"start_version", LogicalType::BIGINT},
 			{"end_version", LogicalType::BIGINT},
@@ -51,8 +61,8 @@ std::vector<std::pair<const char *, LogicalType>> Columns() {
 			{"partitions", LogicalType::LIST(LogicalType::INTEGER)},
 			{"reason", LogicalType::VARCHAR},
 			// Spec 089 PR 1b: table_key_changed's key columns in each state (an empty list: keyless).
-			{"key_columns", LogicalType::LIST(LogicalType::VARCHAR)},
-			{"old_key_columns", LogicalType::LIST(LogicalType::VARCHAR)}};
+			{"key_columns", KeyColumnsType()},
+			{"old_key_columns", KeyColumnsType()}};
 }
 
 //! A bound of the range: a version's number (an integer, a whole decimal, or a string that reads as one,
@@ -89,10 +99,15 @@ struct ChangesBindData : public TableFunctionData {
 	//! Spec 090 PR 2 (D10, owner 2026-12-03): the states as RESTORE gives them -- one state's copy against its final
 	//! catalog (what the tail's committed DDL changed), two states each recovered. The call's, else an attached name's.
 	bool recovery = false;
+	//! Spec 089 D4 (review of #816): the call's `keys :=`, the key each table is matched by.
+	bool has_keys = false;
+	KeptKeys keys;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<ChangesBindData>();
 		copy->recovery = recovery;
+		copy->has_keys = has_keys;
+		copy->keys = keys;
 		copy->paths = paths;
 		copy->diff = diff;
 		copy->start = start;
@@ -112,7 +127,8 @@ struct ChangesBindData : public TableFunctionData {
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
 			   strict_layout == other.strict_layout && position == other.position &&
-			   diff_position == other.diff_position && recovery == other.recovery;
+			   diff_position == other.diff_position && recovery == other.recovery && has_keys == other.has_keys &&
+			   keys == other.keys;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -138,6 +154,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->diff_position = call.diff_position;
 	data->position_given = call.position_given;
 	data->diff_position_given = call.diff_position_given;
+	data->has_keys = KeptKeysOf(input.named_parameters, FUNCTION, data->keys);
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -258,7 +275,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		for (const auto &c :
 			 CompareCatalogs(*old_model, new_catalog->Model(), history_break, definition, states.old_whole.get(),
 							 states.new_whole.get(), history_break ? nullptr : &old_indexes,
-							 history_break ? nullptr : &new_indexes)) {
+							 history_break ? nullptr : &new_indexes, data.has_keys ? &data.keys : nullptr)) {
 			if (wants && !(*wants)(c.schema_name, c.name) &&
 				(c.old_name.empty() || !(*wants)(c.old_schema_name, c.old_name))) {
 				continue;
@@ -295,15 +312,20 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				row.push_back(Value::LIST(LogicalType::INTEGER, std::move(numbers)));
 			}
 			row.push_back(Text(c.reason));
-			auto names = [&c](const std::vector<std::string> &list, bool judged) {
+			auto names = [&c](const std::vector<SchemaChange::KeyColumn> &list, bool judged) {
+				const LogicalType type = KeyColumnsType();
 				if (!c.has_keys || !judged) {
-					return Value(LogicalType::LIST(LogicalType::VARCHAR));
+					return Value(type);
 				}
 				vector<Value> values;
-				for (const auto &n : list) {
-					values.emplace_back(n);
+				for (const auto &k : list) {
+					child_list_t<Value> f;
+					f.emplace_back("column_id", Value::INTEGER(k.column_id));
+					f.emplace_back("name", Text(k.name));
+					f.emplace_back("duckdb_name", Text(k.duckdb_name));
+					values.push_back(Value::STRUCT(std::move(f)));
 				}
-				return Value::LIST(LogicalType::VARCHAR, std::move(values));
+				return Value::LIST(ListType::GetChildType(type), std::move(values));
 			};
 			row.push_back(names(c.key_columns, c.key_judged));
 			row.push_back(names(c.old_key_columns, c.old_key_judged));
@@ -492,6 +514,7 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		AddDiffParameter(f);
 		AddLayoutParameter(f);
 		AddRecoveryParameter(f);
+		AddKeptKeysParameter(f);
 		set.AddFunction(f);
 	}
 	mssql::RegisterDocumentedFunction(
@@ -501,9 +524,12 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		 "before the rows: tables created, dropped, renamed, truncated, a partition switched out, or to "
 		 "reload (recreated under a new object id, a partition switched in, the database restored between the "
 		 "two), columns added, dropped, renamed, retyped or "
-		 "of another nullability, a table's key changed (table_key_changed: the key spec 089 D4 picks, "
-		 "mssql_backup_indexes' is_row_key, on other columns or of another type -- key_columns and old_key_columns "
-		 "name them, NULL for every other event, an empty list keyless), views created, dropped, renamed, redefined "
+		 "of another nullability, a table's key changed (table_key_changed: the key an import matches the table by "
+		 "-- each state's spec 089 D4 pick, mssql_backup_indexes' is_row_key -- on other columns in the newer state, "
+		 "or a column of it of another type; keys := MAP {object_id: [column ids]} gives the key an importer holds, "
+		 "kept while a usable unique index of the newer state is on exactly its columns, else that state's D4 pick; "
+		 "key_columns and old_key_columns list them (column_id, name, duckdb_name), NULL for every other event, "
+		 "an empty list keyless), views created, dropped, renamed, redefined "
 		 "(their T-SQL old and new), indexed "
 		 "or unindexed -- compared by object id and column id, so a rename is a rename. Every table is compared, "
 		 "the system (type S) and internal (IT) ones too: type and is_ms_shipped tell them from the user's. "
@@ -515,7 +541,9 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		 {"SELECT change_type, name, column_name FROM mssql_backup_schema_changes('bk', start_version := 3, "
 		  "end_version := 7)",
 		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')",
-		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', recovery := true)"},
+		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', recovery := true)",
+		  "SELECT name, key_columns, reason FROM mssql_backup_schema_changes('bk', start_version := 3, end_version := "
+		  "7, keys := MAP {1977058079: [1]}) WHERE change_type = 'table_key_changed'"},
 		 {"backup"}});
 }
 
