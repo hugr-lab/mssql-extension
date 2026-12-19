@@ -177,7 +177,7 @@ bool NodeWriter::WriteValueWindow(const WindowExpression &window, const WindowOv
 		}
 	}
 	Operand value;
-	if (!Unify(operands, value)) {
+	if (!Unify(operands, value, UnifyForm::WindowDefault)) {
 		return false;
 	}
 	const char *function = type == ExpressionType::WINDOW_LAG			? "LAG("

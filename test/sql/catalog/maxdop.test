@@ -1,5 +1,5 @@
 # name: test/sql/catalog/maxdop.test
-# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET. Only on a server documented to take it (SQL Server, Azure SQL Database, Managed Instance, a SQL database in Fabric, by EngineEdition): never on Fabric's Warehouse / Synapse, a WARNING once per catalog instead; an EngineEdition the ATTACH did not read is read once, on the first connection the pool opens after it (mssql_test_skip_server_properties), never at a statement
+# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET. Only on a server documented to take it (SQL Server, Azure SQL Database, Managed Instance, a SQL database in Fabric, by EngineEdition): never on Fabric's Warehouse / Synapse, a WARNING once per catalog for each reason instead (a server that does not take it, an EngineEdition not known); an EngineEdition the ATTACH did not read is read once, on the first connection the pool opens after it (mssql_test_skip_server_properties), never at a statement
 # group: [catalog]
 
 require mssql
@@ -364,7 +364,8 @@ SELECT count(*) FILTER (WHERE message LIKE '%mdf2: mssql_maxdop = 2 not sent:%Mi
 # --- An ATTACH that read no EngineEdition (mssql_test_skip_server_properties: as when it had no connection) reads it on
 # the first connection the pool opens after it, and the hint goes; nothing reads it at a statement (owner, review of
 # #818). mdl: the ATTACH's connection not kept (mssql_connection_cache false), so the scan opens one. mdk: a pool of one
-# connection, the ATTACH's, so none is opened: no hint, and the WARNING.
+# connection, the ATTACH's, so none is opened: no hint, and the WARNING saying why -- the EngineEdition not
+# known, and what reads it (a reason WARNed once per catalog, apart from a server that does not take the hint).
 statement ok
 SET mssql_test_skip_server_properties = true;
 
@@ -419,7 +420,7 @@ SELECT count(*) FROM mdk.dbo.md_t WHERE id > 92;
 8
 
 query II
-SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%'), (SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mdk: mssql_maxdop = 2 not sent: OPTION (MAXDOP n) is documented for SQL Server, Azure SQL Database, Managed Instance and a SQL database in Fabric only, and this is a server whose EngineEdition is unknown');
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%'), (SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mdk: mssql_maxdop = 2 not sent: OPTION (MAXDOP n) is documented for SQL Server, Azure SQL Database, Managed Instance and a SQL database in Fabric only, and the server''s EngineEdition is not known: the ATTACH did not read it. The first connection the pool opens after the ATTACH reads it, and so does an UPDATE / DELETE / MERGE planned on the catalog');
 ----
 0	1
 

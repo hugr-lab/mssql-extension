@@ -334,11 +334,14 @@ bool NodeWriter::WriteCoalesceOrNullIf(const OperatorExpression &op, Operand &ou
 	if (operands.empty()) {
 		return Veto("value " + op.ToString());
 	}
-	if (!Unify(operands, out, true)) {
+	if (!Unify(operands, out, null_if ? UnifyForm::NullIf : UnifyForm::Coalesce)) {
 		return false;
 	}
 	const auto args = SqlOf(operands);
-	out.sql = null_if ? ExpressionVocabulary::NullIf(args[0], args[1]) : ExpressionVocabulary::Coalesce(args);
+	// T-SQL's COALESCE takes two operands at least; DuckDB's of one is that operand (review).
+	out.sql = null_if			 ? ExpressionVocabulary::NullIf(args[0], args[1])
+			  : args.size() == 1 ? args[0]
+								 : ExpressionVocabulary::Coalesce(args);
 	return true;
 }
 
@@ -367,7 +370,7 @@ bool NodeWriter::WriteNullIfFunction(const FunctionExpression &fn, Operand &out)
 	if (operands[0].constant) {
 		return Veto("nullif of a constant");
 	}
-	if (!Unify(operands, out, true)) {
+	if (!Unify(operands, out, UnifyForm::NullIf)) {
 		return false;
 	}
 	out.sql = ExpressionVocabulary::NullIf(operands[0].sql, operands[1].sql);
@@ -529,24 +532,25 @@ bool NodeWriter::BindBranchConstants(std::vector<Operand> &operands, const Opera
 	return true;
 }
 
-//! A constant branch beside a decimal: DuckDB's type is its literal rules'
-//! (`COALESCE(v, 700)` is DECIMAL(12,2) there, decimal(10,2) here).
-//! An integer SUM is HUGEINT in DuckDB whatever the constant: known.
-//! A DECIMAL(38, s) stays DECIMAL(38, s): the width is capped.
-static bool ConstantMovesDecimalType(const Operand &peer) {
-	return peer.type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(peer.type) < 38 &&
+//! A constant branch of a CASE / COALESCE beside a decimal that UnifyExactNumerics does not take (one cast back after
+//! the read): DuckDB's type follows its literal rules (`COALESCE(v, 700)` is DECIMAL(12,2) there, decimal(10,2)
+//! here). An integer SUM is HUGEINT in DuckDB whatever the constant: known. A DECIMAL(38, s) stays DECIMAL(38, s): the
+//! width is capped. NULLIF and a LAG / LEAD default are of their first operand's type on both sides.
+static bool ConstantMovesDecimalType(const Operand &peer, UnifyForm form) {
+	return (form == UnifyForm::Case || form == UnifyForm::Coalesce) && peer.type.id() == LogicalTypeId::DECIMAL &&
+		   DecimalType::GetWidth(peer.type) < 38 &&
 		   !(peer.cast_result && peer.result_type.id() != LogicalTypeId::DECIMAL);
 }
 
 //! The unified value: the peer's type, and what any branch makes of it.
 static void UnifiedResult(const std::vector<Operand> &operands, const Operand &peer, bool typed_constant,
-						  Operand &result) {
+						  UnifyForm form, Operand &result) {
 	result = Operand();
 	result.type = peer.type;
 	result.kind = peer.kind;
 	result.result_type = peer.result_type;
 	result.cast_result = peer.cast_result;
-	result.type_uncertain = typed_constant && ConstantMovesDecimalType(peer);
+	result.type_uncertain = typed_constant && ConstantMovesDecimalType(peer, form);
 	for (auto &operand : operands) {
 		result.approximate = result.approximate || operand.approximate;
 		result.type_uncertain = result.type_uncertain || operand.type_uncertain;
@@ -584,11 +588,143 @@ static bool IntegerLiteralsType(const std::vector<Operand> &operands, LogicalTyp
 	return any;
 }
 
-bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, bool consumes_null) {
-	if (consumes_null && AnyDivision(operands)) {
+//! A constant branch's type as DuckDB's binder takes it into a CASE / COALESCE's type
+//! (ExpressionBinder::GetExpressionReturnType): NULL; an integer literal INTEGER_LITERAL, which takes a peer integer's
+//! type where it fits; a decimal literal its own DECIMAL (a DOUBLE with an exponent); a string literal STRING_LITERAL.
+//! False for a typed or a boolean literal.
+static bool BranchConstantType(const ParsedExpression &constant, LogicalType &type) {
+	if (constant.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		return false;
+	}
+	auto &literal = constant.Cast<ConstantExpression>().GetLiteral();
+	if (literal.IsNull()) {
+		type = LogicalType::SQLNULL;
+		return true;
+	}
+	switch (literal.kind) {
+	case LiteralKind::INTEGER: {
+		const auto value = literal.ToValue();
+		type = value.type().IsIntegral() ? LogicalType::INTEGER_LITERAL(value) : value.type();
+		return true;
+	}
+	case LiteralKind::NUMERIC:
+		type = literal.ToValue().type();
+		return true;
+	case LiteralKind::STRING:
+		type = LogicalType(LogicalTypeId::STRING_LITERAL);
+		return true;
+	default:
+		return false;
+	}
+}
+
+//! A branch's place in DuckDB's fold of a CASE / COALESCE's type: a CASE from its ELSE (the last operand here), then
+//! its THENs in order; a COALESCE in order.
+static std::vector<idx_t> FoldOrder(idx_t count, UnifyForm form) {
+	std::vector<idx_t> order;
+	if (form == UnifyForm::Case) {
+		order.push_back(count - 1);
+	}
+	for (idx_t i = 0; i < count; i++) {
+		if (form != UnifyForm::Case || i + 1 < count) {
+			order.push_back(i);
+		}
+	}
+	return order;
+}
+
+bool NodeWriter::UnifyExactNumerics(std::vector<Operand> &operands, Operand &result, UnifyForm form, bool &applies) {
+	applies = false;
+	if ((form != UnifyForm::Case && form != UnifyForm::Coalesce) || !FirstTyped(operands)) {
+		return true;
+	}
+	std::vector<LogicalType> types;
+	for (auto &operand : operands) {
+		types.emplace_back();
+		if (operand.constant) {
+			if (!BranchConstantType(*operand.constant, types.back())) {
+				return true;
+			}
+		} else if (operand.kind != ComparableKind::ExactNumeric || !IsArithmeticType(operand.type) ||
+				   operand.cast_result || operand.type_uncertain) {
+			// A guessed type would make the fold's a guess too: the old path keeps the uncertainty.
+			return true;
+		} else {
+			types.back() = operand.type;
+		}
+	}
+	applies = true;
+	const auto order = FoldOrder(operands.size(), form);
+	LogicalType type = types[order[0]];
+	for (idx_t i = 1; i < order.size(); i++) {
+		const auto &next = types[order[i]];
+		const bool combined = options_.context ? LogicalType::TryGetMaxLogicalType(*options_.context, type, next, type)
+											   : LogicalType::DefaultTryGetMaxLogicalTypeUnchecked(type, next, type);
+		if (!combined) {
+			// DuckDB's binder error ("Cannot mix values of type …"), which it raises itself.
+			return Veto("branches of " + type.ToString() + " and " + next.ToString());
+		}
+	}
+	type = LogicalType::NormalizeType(type);
+	if (!IsArithmeticType(type)) {
+		// HUGEINT (a literal past BIGINT), DOUBLE (one with an exponent): no exact numeric the server computes alike.
+		return Veto("a CASE / COALESCE of type " + type.ToString());
+	}
+	const auto declaration = DeclarationForValue("p", type, Value());
+	result = Operand();
+	result.type = type;
+	result.kind = ComparableKind::ExactNumeric;
+	for (auto &operand : operands) {
+		result.approximate = result.approximate || operand.approximate;
+		result.division = result.division || operand.division;
+		if (!operand.constant) {
+			if (operand.type != type) {
+				operand.sql = ExpressionVocabulary::Cast(operand.sql, declaration);
+				operand.type = type;
+			}
+			continue;
+		}
+		auto &literal = operand.constant->Cast<ConstantExpression>().GetLiteral();
+		if (literal.IsNull()) {
+			operand.sql = "NULL";
+			operand.constant = nullptr;
+			continue;
+		}
+		// The constant in DuckDB's type, as its binder casts it -- a decimal past T's scale rounded half away from zero
+		// (`coalesce(d38_0, 0.5)` is 1 there; review of #825), a string as StringLiteralFor reads one --, sent so.
+		Value value;
+		if (literal.kind == LiteralKind::STRING) {
+			if (!StringLiteralFor(ComparableKind::ExactNumeric, type, *operand.constant, value)) {
+				return false;
+			}
+		} else {
+			auto cast_value = literal.ToValue().DefaultTryCastAs(type);
+			if (!cast_value) {
+				// An overflow in DuckDB's cast: the query stays DuckDB's.
+				return Veto("constant " + literal.text + " does not fit " + type.ToString());
+			}
+			value = std::move(*cast_value);
+		}
+		operand.sql = TypedParameter(declaration, value);
+		operand.type = type;
+		operand.kind = ComparableKind::ExactNumeric;
+		operand.constant = nullptr;
+	}
+	return true;
+}
+
+bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, UnifyForm form) {
+	if ((form == UnifyForm::Coalesce || form == UnifyForm::NullIf) && AnyDivision(operands)) {
 		// COALESCE(x / 0, -1) is -1 there, inf here: the recorded NULL would
 		// become a wrong value.
 		return Veto("a division under COALESCE / NULLIF");
+	}
+	bool exact_numerics;
+	if (!UnifyExactNumerics(operands, result, form, exact_numerics)) {
+		return false;
+	}
+	if (exact_numerics) {
+		return true;
 	}
 	const Operand *peer = FirstTyped(operands);
 	Operand literals;
@@ -616,7 +752,7 @@ bool NodeWriter::Unify(std::vector<Operand> &operands, Operand &result, bool con
 	if (!BindBranchConstants(operands, typed_peer, typed_constant)) {
 		return false;
 	}
-	UnifiedResult(operands, typed_peer, typed_constant, result);
+	UnifiedResult(operands, typed_peer, typed_constant, form, result);
 	return true;
 }
 
@@ -638,7 +774,7 @@ bool NodeWriter::WriteCase(const CaseExpression &expr, Operand &out) {
 	if (!WriteValue(expr.Else(), branches.back())) {
 		return false;
 	}
-	if (!Unify(branches, out)) {
+	if (!Unify(branches, out, UnifyForm::Case)) {
 		return false;
 	}
 	for (auto &branch : branches) {
@@ -670,8 +806,8 @@ bool NodeWriter::WriteDivide(const FunctionExpression &fn, Operand &out) {
 		return Veto("division of two constants " + fn.ToString());
 	}
 	if (operands[0].constant && IsStringLiteral(*operands[0].constant)) {
-		// `'5' / x` is a binder error beside every number but a FLOAT (ambiguous with `/(INTERVAL, DOUBLE)`), and a
-		// FLOAT beside one (measured on 2.0.1); `x / '5'` is DOUBLE, as written here (review of #817).
+		// DuckDB refuses `'5' / x` beside any number but a FLOAT: `/(INTERVAL, DOUBLE)` matches it as well as
+		// `/(DOUBLE, DOUBLE)` (measured on 2.0.1). A FLOAT is not divided here. `x / '5'` is DOUBLE, as written below.
 		return Veto("string constant " + operands[0].constant->ToString() + " divided");
 	}
 	if (predicate_depth_ > 0) {
@@ -910,10 +1046,10 @@ bool NodeWriter::WriteBinaryArithmetic(const FunctionExpression &fn, Operand &le
 					(read_as_other(left) ? left.result_type : right.result_type).ToString());
 	}
 	if ((typed.cast || typed.past_38) && (left.type_uncertain || right.type_uncertain)) {
-		// What is sent is computed from DuckDB's types: one the writer only guesses (a CASE / COALESCE with a constant,
-		// which DuckDB widens: `coalesce(rate, 1)` is DECIMAL(19,9) for a DECIMAL(10,9) rate) would cap a product
-		// DuckDB does not cap, or past 38 digits miss DuckDB's casts of a wider operand, and the server would overflow
-		// where DuckDB answers or answer where DuckDB overflows (review of #515).
+		// What is sent is computed from DuckDB's types: one the writer only guesses (a CASE / COALESCE with a constant
+		// over a value cast back after the read, which DuckDB may widen) would cap a product DuckDB does not cap, or
+		// past 38 digits miss DuckDB's casts of a wider operand, and the server would overflow where DuckDB answers or
+		// answer where DuckDB overflows (review of #515).
 		return Veto("decimal arithmetic over a value whose DuckDB type is not known");
 	}
 	if (typed.past_38 && (left.cast_result || right.cast_result)) {
