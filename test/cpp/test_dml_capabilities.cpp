@@ -74,6 +74,18 @@ int main() {
 	CHECK(!dw.keyless_dml && !dw.stage_bulk, "…and takes none of the new forms");
 	CHECK(!DmlCapabilities::Resolve(DmlPlatform::Fabric, 6, 12).IsSynapse(), "the host test's Fabric stands");
 
+	// EngineEdition 11 -- Fabric's Warehouse or Synapse serverless -- under a host the host test does not place:
+	// Fabric's forms, a serverless pool refusing DML on its own (owner, review of #818); the host test's Synapse
+	// stands over it.
+	auto alias11 = DmlCapabilities::Resolve(DmlPlatform::SqlServer, 11, 12);
+	CHECK(alias11.platform == DmlPlatform::Fabric, "EngineEdition 11 under an alias takes Fabric's forms");
+	CHECK(alias11.merge && alias11.stage_bulk && alias11.keyless_dml, "…MERGE, the stage, keyless DML");
+	CHECK(!alias11.update_from_join && !alias11.output_into_table, "…and no FROM ... JOIN, no OUTPUT ... INTO");
+	CHECK(DmlCapabilities::Resolve(DmlPlatform::Synapse, 11, 12).IsSynapse(), "the host test's Synapse with 11 stands");
+	auto fabric_db = DmlCapabilities::Resolve(DmlPlatform::SqlServer, 12, 12);
+	CHECK(fabric_db.platform == DmlPlatform::SqlServer && fabric_db.update_from_join && fabric_db.output_into_table,
+		  "a SQL database in Fabric (12) keeps SQL Server's forms");
+
 	// Spec 094 P0: the _UTF8 collations a join's string range is sent through.
 	CHECK(s19.utf8_collations && s22.utf8_collations, "SQL Server 2019 and later have the _UTF8 collations");
 	CHECK(!DmlCapabilities::Resolve(DmlPlatform::SqlServer, 3, 14).utf8_collations, "SQL Server 2017 has none");

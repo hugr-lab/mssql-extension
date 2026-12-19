@@ -628,8 +628,10 @@ statement gains on the server depends on its indexes and the result's volume, wh
 (owner: no automatic rule); the docs recommend `SET mssql_remote_pushdown = false` to a user who finds a
 statement slower sent whole. `mssql_maxdop` (BIGINT, default 0) is read the same way (`MSSQLCatalog::Maxdop`,
 ATTACH option `maxdop`) and puts `OPTION (MAXDOP n)` on every statement the extension writes (the kept run here,
-the catalog scan, the staged UPDATE / DELETE / MERGE). Both are decided at planning: a prepared SELECT pushed whole
-keeps its `PREPARE`'s answer and hint (its vehicle registers no catalog read, so DuckDB does not bind it again);
+the catalog scan, the staged UPDATE / DELETE / MERGE) where the server is documented to take it -- SQL Server,
+Azure SQL Database, Managed Instance, a SQL database in Fabric by `SERVERPROPERTY('EngineEdition')`, a
+WARNING elsewhere (owner, 2026-12-19; 12 in the review of #818). Both are decided at planning: a prepared
+SELECT pushed whole keeps its `PREPARE`'s answer and hint (its vehicle registers no catalog read, so DuckDB does not bind it again);
 every other prepared statement is bound again at EXECUTE and follows the current values (measured, review of #801).
 
 **Revised 2026-09-23.** `mssql_remote_pushdown` (BOOLEAN) is read **once per

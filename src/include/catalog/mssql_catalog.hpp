@@ -99,6 +99,25 @@ struct MSSQLCatalogStartup {
 	//! that platform, so its DML forms run against a SQL Server; empty = the
 	//! host test decides.
 	string dml_platform;
+	//! TEST ONLY (review of #818): mssql_test_skip_server_properties as it stood at ATTACH -- the ATTACH query's
+	//! EngineEdition and ProductMajorVersion are dropped, as when it had no connection, so the read on the first
+	//! connection opened after it (MSSQLServerProperties) runs against a SQL Server.
+	bool skip_server_properties = false;
+};
+
+//! SERVERPROPERTY('EngineEdition') and ProductMajorVersion of the server behind a catalog, -1 each until read: by the
+//! ATTACH query or, when it did not read them (no connection -- a lazy ATTACH before the server was up -- or its query
+//! failed), once, on the first connection the pool opens after it (the pool's factory, `read_on_connect`), or by
+//! EnsureServerProperties before a DML. Shared with the factory, which holds no pointer to the catalog (owner, review
+//! of #818: no read at a statement, no retry).
+struct MSSQLServerProperties {
+	std::atomic<int32_t> engine_edition{-1};
+	std::atomic<int32_t> product_major_version{-1};
+	//! Whether the two were read.
+	std::atomic<bool> read{false};
+	//! Set once the ATTACH's own read is done; the first connection opened after it clears it and reads them, if
+	//! they are unread.
+	std::atomic<bool> read_on_connect{false};
 };
 
 class MSSQLCatalog : public Catalog {
@@ -388,6 +407,13 @@ public:
 	//! they cannot be read, refuse rather than take the server for SQL Server.
 	void EnsureServerProperties(ClientContext &context, const char *verb);
 
+	//! Whether this catalog's platform comes from its EngineEdition: no mssql_test_dml_platform emulation, and a host
+	//! the host test does not place as Fabric or Synapse (DmlCapabilities::Resolve then decides by 6 / 11).
+	bool PlatformFromEngineEdition() const {
+		return startup_.dml_platform.empty() && connection_info_ && !connection_info_->IsFabricEndpoint() &&
+			   !connection_info_->IsSynapseEndpoint();
+	}
+
 	//! Did this server grant the LOGIN7 UTF8SUPPORT feature (issue #225)?
 	//! Every connection in the pool asks for the same thing, so one observation
 	//! answers for all of them; it is taken from an already-logged-in pooled
@@ -512,9 +538,13 @@ public:
 	//! `SET mssql_remote_pushdown`, else the `remote_pushdown` ATTACH option, else SET GLOBAL.
 	bool RemotePushdownOn(ClientContext &context) const;
 	//! `OPTION (MAXDOP n)` for the statements this catalog writes, 0 for none (mssql::WithMaxdop): the session's
-	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Always 0 on Fabric / Synapse (not
-	//! measured there; a SET for a SQL Server catalog must not reach one attached beside it).
-	int64_t Maxdop(ClientContext &context) const;
+	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Only on a server documented to take
+	//! the hint (mssql::MaxdopSupportOf: SQL Server, Azure SQL Database, Managed Instance, a SQL database in Fabric,
+	//! by EngineEdition): never on Fabric's Warehouse / SQL analytics endpoint or Synapse, by the host test or
+	//! EngineEdition -- a SET for a SQL Server catalog must not reach one attached beside it. An EngineEdition not
+	//! read (MSSQLServerProperties) takes no hint. A hint not sent is a WARNING, once per catalog, claimed only where
+	//! the log takes it (a log turned on later still says it).
+	int64_t Maxdop(ClientContext &context);
 	//! The rewriter's dry run (D1). RemoteExecute cannot decline, so every
 	//! refusal happens here. The base class answers `true` to all four, which
 	//! would hand the rewriter statements this catalog cannot render.
@@ -674,6 +704,8 @@ private:
 	// Issue #225: -1 = not observed yet, 0 = declined, 1 = granted.
 	std::atomic<int8_t> utf8_support_acked_{-1};
 	std::atomic<bool> login_warning_logged_{false};	 // see ClaimLoginWarning()
+	//! Maxdop's WARNING (a server that does not take the hint), once per catalog.
+	std::atomic<bool> maxdop_warning_logged_{false};
 
 	//===----------------------------------------------------------------------===//
 	// Internal Methods
@@ -730,12 +762,9 @@ private:
 	//! (issue #331): 0 OFF, 1 ON, 2/3 in transition; -1 when the probe did not
 	//! run (catalog false, no connection) or the row was not visible.
 	int32_t snapshot_isolation_state_ = -1;
-	//! SERVERPROPERTY('EngineEdition') / ('ProductMajorVersion'), read with the
-	//! collation at ATTACH (spec 080 D0); -1 when not read.
-	std::atomic<int32_t> engine_edition_{-1};
-	std::atomic<int32_t> product_major_version_{-1};
-	//! Whether the two were read (the ATTACH query, or EnsureServerProperties).
-	std::atomic<bool> server_properties_read_{false};
+	//! SERVERPROPERTY('EngineEdition') / ('ProductMajorVersion'), read with the collation at ATTACH (spec 080 D0),
+	//! else on the first connection after it; shared with the pool's factory.
+	std::shared_ptr<MSSQLServerProperties> server_properties_ = std::make_shared<MSSQLServerProperties>();
 	std::mutex server_properties_mutex_;
 	string database_collation_;	 // Database default collation
 	string default_schema_;		 // Default schema: `default_schema` option, else "dbo"

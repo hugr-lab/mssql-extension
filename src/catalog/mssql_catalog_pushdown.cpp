@@ -5,6 +5,7 @@
 #include "catalog/mssql_table_entry.hpp"
 #include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -155,20 +156,47 @@ bool MSSQLCatalog::RemotePushdownOn(ClientContext &context) const {
 	return BooleanValue::Get(MSSQLGlobalSetting(context, "mssql_remote_pushdown"));
 }
 
-int64_t MSSQLCatalog::Maxdop(ClientContext &context) const {
-	// Not measured on Fabric / Synapse, whose plans are their own: no hint there, whatever the session set -- a SET
-	// for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801).
-	if (GetDmlCapabilities().platform != mssql::DmlPlatform::SqlServer) {
-		return 0;
-	}
+int64_t MSSQLCatalog::Maxdop(ClientContext &context) {
+	int64_t maxdop;
 	Value session;
 	if (MSSQLSessionSetting(context, "mssql_maxdop", session)) {
-		return BigIntValue::Get(session);
+		maxdop = BigIntValue::Get(session);
+	} else if (startup_.maxdop >= 0) {
+		maxdop = startup_.maxdop;
+	} else {
+		maxdop = BigIntValue::Get(MSSQLGlobalSetting(context, "mssql_maxdop"));
 	}
-	if (startup_.maxdop >= 0) {
-		return startup_.maxdop;
+	if (maxdop <= 0) {
+		return 0;
 	}
-	return BigIntValue::Get(MSSQLGlobalSetting(context, "mssql_maxdop"));
+	// Only where the hint is documented (mssql::MaxdopSupportOf): never on Fabric's Warehouse / Synapse, whatever the
+	// session set -- a SET for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801).
+	// The host test (or mssql_test_dml_platform) places those first; any other server by its EngineEdition, read at
+	// ATTACH or on the first connection after it (MSSQLServerProperties). Not read, it takes no hint.
+	const auto edition = mssql::EngineEditionOf(server_properties_->engine_edition.load());
+	string server;
+	const auto platform = GetDmlCapabilities().platform;
+	if (platform == mssql::DmlPlatform::Fabric) {
+		// EngineEdition 11 under an alias takes Fabric's forms (DmlCapabilities::Resolve) and may be Synapse
+		// serverless: named as it reports.
+		server = PlatformFromEngineEdition() ? mssql::EngineEditionName(edition)
+											 : "a Microsoft Fabric Warehouse or SQL analytics endpoint";
+	} else if (platform == mssql::DmlPlatform::Synapse) {
+		server = "Azure Synapse";
+	} else if (mssql::MaxdopSupportOf(edition) == mssql::MaxdopSupport::TAKEN) {
+		return maxdop;
+	} else {
+		server = mssql::EngineEditionName(edition);
+	}
+	// Once per catalog, claimed only where the log takes it: a log turned on later still says it.
+	if (Logger::Get(context).ShouldLog(DefaultLogType::NAME, LogLevel::LOG_WARNING) &&
+		!maxdop_warning_logged_.exchange(true, std::memory_order_relaxed)) {
+		DUCKDB_LOG_WARNING(context,
+						   "mssql %s: mssql_maxdop = %lld not sent: OPTION (MAXDOP n) is documented for SQL Server, "
+						   "Azure SQL Database, Managed Instance and a SQL database in Fabric only, and this is %s",
+						   GetName().GetIdentifierName(), static_cast<long long>(maxdop), server);
+	}
+	return 0;
 }
 
 // Spec 079 D1: the expression overload is asked only about constructs that

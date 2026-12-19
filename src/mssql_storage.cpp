@@ -559,6 +559,7 @@ static MSSQLCatalogStartup BuildCatalogStartup(ClientContext &context, const MSS
 	startup.datetime2_read = datetime2_read;  // decided before the network
 	startup.geometry_as = attach.geometry_as;
 	startup.dml_platform = StringUtil::Lower(MSSQLSettingString(context, "mssql_test_dml_platform"));
+	startup.skip_server_properties = MSSQLSettingBool(context, "mssql_test_skip_server_properties");
 	return startup;
 }
 
