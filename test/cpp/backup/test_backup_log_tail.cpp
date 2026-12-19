@@ -19,6 +19,7 @@
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_mtf.hpp"
+#include "fuzzy_reference.hpp"
 
 using namespace duckdb::mssql::backup;
 
@@ -89,6 +90,48 @@ std::vector<uint8_t> Block(uint16_t records, uint16_t fixed, uint16_t header = 7
 }  // namespace
 
 int main() {
+	std::cout << "Spec 090 D11: a tail's runs, a block read again at its LSN" << std::endl;
+	{
+		LogRuns runs;
+		runs.Add(5, 16, 1000, 4096);  // blocks 16-23
+		runs.Add(5, 24, 5096, 512);	  // follows: one run, blocks 16-24
+		runs.Add(5, 30, 5608, 512);	  // a gap in the ids: a run of its own
+		runs.Add(6, 16, 6120, 1024);  // the next VLF: its own
+		Check(runs.Runs().size() == 3 && runs.Runs()[0].length == 4608,
+			  "a block that follows the run's last grows it; a gap or a new VLF starts one");
+		Check(runs.Find(5, 16) == &runs.Runs()[0] && runs.Find(5, 24) == &runs.Runs()[0] &&
+				  runs.Find(5, 25) == nullptr && runs.Find(5, 30) == &runs.Runs()[1] &&
+				  runs.Find(6, 17) == &runs.Runs()[2] && runs.Find(6, 18) == nullptr && runs.Find(4, 16) == nullptr,
+			  "a block found in its run, none outside every run");
+		// Two blocks in a crafted file: read again where the runs say; runs one sector off are named.
+		std::vector<uint8_t> bytes(4096, 0);
+		auto put = [&](size_t at, uint32_t vlf, uint32_t id) {
+			const auto b = Block(1, 40);
+			std::copy(b.begin(), b.end(), bytes.begin() + at);
+			for (int k = 0; k < 4; k++) {
+				bytes[at + 12 + k] = static_cast<uint8_t>(vlf >> (8 * k));
+				bytes[at + 16 + k] = static_cast<uint8_t>(id >> (8 * k));
+			}
+		};
+		put(1024, 7, 100);
+		put(1536, 7, 101);
+		MemoryAccess file("crafted", bytes.data(), bytes.size());
+		LogRuns good;
+		good.Add(7, 100, 1024, 512);
+		good.Add(7, 101, 1536, 512);
+		std::vector<uint8_t> block;
+		LogRecord r;
+		Check(ReadLogRecordAt(file, good, 72, Lsn{7, 101, 1}, block, r) && r.lsn.block == 101 && r.lsn.slot == 1 &&
+				  !ReadLogRecordAt(file, good, 72, Lsn{7, 101, 2}, block, r) &&
+				  !ReadLogRecordAt(file, good, 72, Lsn{7, 102, 1}, block, r),
+			  "a record read again at its LSN; none at a slot or a block it does not hold");
+		LogRuns off;
+		off.Add(7, 100, 1536, 1024);
+		Check(ErrorOf([&] {
+				  ReadLogBlockAt(file, off, 72, 7, 100, block);
+			  }).find("not VLF 7 block 100 as the tail's first read found it there") != std::string::npos,
+			  "runs that are not the stream's: named, not read as the block");
+	}
 	std::cout << "log.trn (fn_dump_dblog's counts)" << std::endl;
 	{
 		const auto records = RecordsOf("log.trn");
@@ -167,6 +210,130 @@ int main() {
 			ordered = ordered && records[i - 1].lsn <= records[i].lsn && !(records[i].lsn <= records[i - 1].lsn);
 		}
 		Check(ordered, "in strictly increasing LSN order");
+	}
+	{
+		// Spec 097 task 5: the cursor asks its stream once to read the tail in order, from its first chunk to the last
+		// stream's end, and tells it where before each chunk it reads.
+		struct Told : public InOrderReads {
+			std::vector<std::pair<uint64_t, uint64_t>> &into;
+			explicit Told(std::vector<std::pair<uint64_t, uint64_t>> &into_p) : into(into_p) {}
+			void Before(uint64_t offset, uint64_t count) override {
+				into.emplace_back(offset, count);
+			}
+		};
+		struct Recording : public RandomAccess {
+			const RandomAccess &inner;
+			mutable std::vector<std::pair<uint64_t, uint64_t>> asked;	// ReadInOrder's [from, to)
+			mutable std::vector<std::pair<uint64_t, uint64_t>> events;	// Before's (1) and ReadAt's (2), in turn
+			mutable std::vector<std::pair<uint64_t, uint64_t>> told;
+			mutable std::vector<std::pair<uint64_t, uint64_t>> read;
+			mutable std::vector<int> order;
+			explicit Recording(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				read.emplace_back(offset, count);
+				order.push_back(2);
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+			std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override {
+				asked.emplace_back(from, to);
+				struct Ordered : public Told {
+					std::vector<int> &order;
+					Ordered(std::vector<std::pair<uint64_t, uint64_t>> &into_p, std::vector<int> &order_p)
+						: Told(into_p), order(order_p) {}
+					void Before(uint64_t offset, uint64_t count) override {
+						order.push_back(1);
+						Told::Before(offset, count);
+					}
+				};
+				return std::unique_ptr<InOrderReads>(new Ordered(told, order));
+			}
+		};
+		const auto bytes = ReadAll(DIR + "log.trn");
+		MemoryAccess plain("log.trn", bytes.data(), bytes.size());
+		Recording file(plain);
+		const auto layout = WalkMtf(plain);
+		uint64_t first = 0, last = 0;
+		for (const auto &block : layout.blocks) {
+			for (const auto &s : block.streams) {
+				if (s.id == "MQTL" && s.length > 2) {
+					first = first ? first : s.data_offset + 2;
+					last = s.data_offset + s.length;
+				}
+			}
+		}
+		LogTailReader tail(file, layout, LogBlockHeaderBytes(16));
+		std::vector<LogRecord> told_records;
+		tail.ForEach([&](const LogRecord &r) { told_records.push_back(r); });
+		bool each_told =
+			!file.read.empty() && file.told.size() == file.read.size() && file.order.size() == 2 * file.read.size();
+		for (size_t i = 0; each_told && i < file.read.size(); i++) {
+			each_told = file.order[2 * i] == 1 && file.order[2 * i + 1] == 2 &&
+						file.told[i].first == file.read[i].first && file.told[i].second == file.read[i].second &&
+						(i == 0 || file.told[i].first >= file.told[i - 1].first);
+		}
+		Check(file.asked.size() == 1 && file.asked[0].first == first && file.asked[0].second == last,
+			  "the tail read in order once, from its first stream's log to its last's end");
+		Check(each_told,
+			  "each chunk told before it is read (" + std::to_string(file.read.size()) + "), never going back");
+		const auto records = RecordsOf("log.trn");
+		bool same = told_records.size() == records.size();
+		for (size_t i = 0; same && i < records.size(); i++) {
+			same = LsnOf(told_records[i]) == LsnOf(records[i]) && told_records[i].op == records[i].op;
+		}
+		Check(same, "the same records (" + std::to_string(told_records.size()) + ")");
+		// What the stream holds read ahead is let go at the tail's end, or when a reader that stops early says so.
+		struct Held : public RandomAccess {
+			const RandomAccess &inner;
+			mutable int alive = 0;
+			explicit Held(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+			std::unique_ptr<InOrderReads> ReadInOrder(uint64_t, uint64_t) const override {
+				struct Counted : public InOrderReads {
+					int &alive;
+					explicit Counted(int &alive_p) : alive(alive_p) {
+						alive++;
+					}
+					~Counted() override {
+						alive--;
+					}
+					void Before(uint64_t, uint64_t) override {}
+				};
+				return std::unique_ptr<InOrderReads>(new Counted(alive));
+			}
+		} held(plain);
+		LogTailReader held_tail(held, layout, LogBlockHeaderBytes(16));
+		{
+			LogTailCursor cursor(held_tail);
+			LogRecord r;
+			const bool first = cursor.Next(r);
+			const bool holding = held.alive == 1;
+			while (cursor.Next(r)) {
+			}
+			Check(first && holding && held.alive == 0, "the tail read to its end: its reads ahead let go");
+		}
+		{
+			LogTailCursor cursor(held_tail);
+			LogRecord r;
+			const bool first = cursor.Next(r);
+			const bool holding = held.alive == 1;
+			cursor.StopReadingAhead();
+			Check(first && holding && held.alive == 0,
+				  "a reader that stops early: its reads ahead let go when it says so");
+		}
 	}
 	std::cout << "full.bak (a quiet backup: its checkpoint only)" << std::endl;
 	{
@@ -438,9 +605,10 @@ int main() {
 										  record(7, log_op::COMMIT_XACT, 0, 0, {})};
 		records[0].has_page = records[5].has_page = false;
 		const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
+		const fuzzy_reference::Pairs pairs = fuzzy_reference::PairsOf(records, summary);
 		auto changed = [&](uint32_t page) {
-			auto unit = summary.units.find(au);
-			return unit != summary.units.end() && unit->second.finished.count(uint64_t(1) << 32 | page) != 0;
+			auto unit = pairs.units.find(au);
+			return unit != pairs.units.end() && unit->second.finished.count(uint64_t(1) << 32 | page) != 0;
 		};
 		Check(changed(432) && !changed(433),
 			  "a FORMAT_PAGE with its page's image (a bulk load's): counted; an empty one: not");
@@ -487,7 +655,8 @@ int main() {
 			record(6, log_op::SET_BITS, 602, 0), record(7, log_op::SET_BITS, 602, 1),
 			record(8, log_op::SET_BITS, 424, 1), record(9, log_op::ABORT_XACT, 0, 0)};
 		const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
-		const auto &unit = summary.units.at(au);
+		const fuzzy_reference::Pairs pairs = fuzzy_reference::PairsOf(records, summary);
+		const auto &unit = pairs.units.at(au);
 		auto truncated = unit.finished.find(uint64_t(1) << 32 | 424);
 		Check(truncated != unit.finished.end() && truncated->second.size() == 1 &&
 				  truncated->second[0].oldest.block == 4 && truncated->second[0].newest.block == 8 &&
@@ -500,6 +669,47 @@ int main() {
 		Check(grown != unit.finished.end() && grown->second.size() == 1 && grown->second[0].newest.block == 7 &&
 				  !grown->second[0].regained,
 			  "an IAM page formatted in the tail: widened, but not regained");
+		// Spec 090 D11 (2026-12-08): the summary keeps no change per page; ShowingOf, judging the records, says what
+		// the changes made whole say -- for copies before, between and after the records, and pages not live or
+		// pending.
+		const RecordStream stream = [&records](const std::function<void(const LogRecord &)> &each) {
+			for (const auto &r : records) {
+				each(r);
+			}
+		};
+		bool same = true;
+		std::string why;
+		for (uint32_t at = 0; at <= 10 && same; at++) {
+			for (int kind = 0; kind < 3 && same; kind++) {
+				const CopyLookup copies = [&](uint64_t, Lsn &lsn) {
+					lsn.vlf = 1;
+					lsn.block = at;
+					lsn.slot = 1;
+					return kind == 0 ? PageState::Present : kind == 1 ? PageState::NotLive : PageState::Pending;
+				};
+				why = fuzzy_reference::ShowingDiffers(ShowingOf(summary, nullptr, stream, copies, 0, true),
+													  fuzzy_reference::ShowingOfPairs(pairs, summary, copies), true);
+				same = why.empty();
+			}
+		}
+		Check(same, "ShowingOf over the records as the changes made whole say, every copy" +
+						(why.empty() ? std::string() : ": " + why));
+		const auto page = [](uint32_t p) { return uint64_t(1) << 32 | p; };
+		Check(summary.ChangedPages(au) == 2 && summary.units.at(au).iam_pages.size() == 2 &&
+				  summary.IsIamPage(au, page(424)) && summary.IsIamPage(au, page(602)) &&
+				  summary.IsIamPage(au, page(431)),
+			  "the summary: the pages the unit's changes touch counted (424, 602), its IAM pages kept (431's set "
+			  "apart, review of #748)");
+		// An allocation alone names no unit (review of #748: its records were read for a status that learns nothing),
+		// and the estimate is bounded by the unit's row changes.
+		const std::vector<LogRecord> allocation = {record(2, log_op::BEGIN_XACT, 0, 0),
+												   record(3, log_op::SET_BITS, 431, 1),
+												   record(4, log_op::COMMIT_XACT, 0, 0)};
+		const FuzzySummary allocated = SummarizeLogRecords(allocation, first, last, checkpoint);
+		Check(allocated.units.empty() && allocated.IsIamPage(au, page(431)) && allocated.ChangedPages(au) == 0,
+			  "an allocation alone: no unit, its IAM page kept apart");
+		Check(summary.units.at(au).row_changes == 2 && summary.ChangedPages(au) <= summary.units.at(au).row_changes,
+			  "a unit's row changes counted, the estimate never past them");
 	}
 	std::cout << "each log block follows the one before it, across the streams (review of #591)" << std::endl;
 	{

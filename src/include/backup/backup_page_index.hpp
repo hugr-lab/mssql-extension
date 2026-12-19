@@ -19,6 +19,9 @@
 
 #pragma once
 
+#include "backup/backup_bytes.hpp"
+#include "backup/backup_container.hpp"
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_mtf.hpp"
 
 #include <atomic>
@@ -132,7 +135,8 @@ public:
 
 private:
 	friend PassMap BuildPassMap(const RandomAccess &, uint64_t, uint64_t, uint32_t);
-	friend bool BuildRankedPassMap(const RandomAccess &, uint64_t, uint64_t, PassMap &, uint64_t *, bool);
+	friend bool BuildRankedPassMap(const RandomAccess &, uint64_t, uint64_t, PassMap &, uint64_t *, bool, uint64_t,
+								   uint64_t);
 	friend bool CheckDifferentialRanks(const RandomAccess &, const PassMap &, const std::vector<const PassMap *> &,
 									   uint64_t *);
 	friend class PassMapBuilder;
@@ -219,8 +223,11 @@ PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t lengt
 //! in the same group as its GAM) that are allocated or hold an allocation page (DQ-41 revisited); an
 //! interval whose first extent it does not carry changed in nothing and carries nothing; each file's
 //! last extent is checked where its rank puts it.
+//! `warm_bytes` / `block_bytes`: a full's GAM warm-up ahead of the chain (spec 097 task 10, item 4) brings at most
+//! `warm_bytes` into the file layer's cache at once, each read a block of `block_bytes` (else a group); 0: no cap.
 bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, PassMap &map,
-						uint64_t *groups_read = nullptr, bool differential = false);
+						uint64_t *groups_read = nullptr, bool differential = false, uint64_t warm_bytes = 0,
+						uint64_t block_bytes = 0);
 
 //! A differential's pass 1 ranked from its DCM (`first`, BuildRankedPassMap's), checked where the database
 //! changed while the backup ran. Its ranks come from each interval's GAM and DCM as pass 1 copied them; the
@@ -235,6 +242,54 @@ bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t le
 //! given, counts the groups it read.
 bool CheckDifferentialRanks(const RandomAccess &stream, const PassMap &first, const std::vector<const PassMap *> &later,
 							uint64_t *groups_read = nullptr);
+
+//! SQL Server's page checksum (PAGE_VERIFY CHECKSUM, m_flagBits 0x0200, stored at +60) of an 8 KB page: per
+//! 512-byte sector the XOR of its 32-bit little-endian words (the checksum's own word taken as 0), rotated left
+//! by 15 minus the sector's number, the sectors XORed together. Checked on the committed samples' pages
+//! (514 of 514). DuckDB-free.
+uint32_t PageChecksum(const uint8_t *page);
+
+//! A TDE page whose plaintext does not verify after its decryption: its checksum (when its header says it has
+//! one) is not the decrypted page's -- a page under another DEK (a backup taken while the key was regenerated),
+//! or a damaged or crafted one (review of #670). Its rows are not read: PageStore makes it an
+//! UnreadablePageError, which the readers pass over as they do a Pending page.
+class PageVerifyError : public FormatError {
+public:
+	PageVerifyError(const std::string &message, uint16_t file_, uint32_t page_)
+		: FormatError(message), file(file_), page(page_) {}
+	uint16_t file;
+	uint32_t page;
+};
+
+//! The eight units of an extent as one read of its copy gave them (PageIndex::ReadExtent): page `first + k` at
+//! `units` + k × 8 KB, decrypted as ReadPage decrypts it; `failed[k]` why unit k's decryption failed, said for that
+//! page alone when it is read -- `unreadable[k]` when it did not verify (a PageVerifyError), else a FormatError.
+struct ExtentCopy {
+	uint16_t file = 0;
+	uint32_t first = 0;
+	bool copied = false;  // a pass carries the extent
+	std::vector<uint8_t> units;
+	std::string failed[8];
+	bool unreadable[8] = {};
+	//! The copy came from the chain's next block, with no search (ReadNextBlock): for the tests and counters.
+	bool by_next_block = false;
+	//! Where its copy was a searched container pass's block (spec 097 D8): the index and pass that read it, and the
+	//! chain's next block, which a reader of the next extent tries before a search. NO_NEXT otherwise.
+	static constexpr uint64_t NO_NEXT = ~uint64_t(0);
+	uint64_t index = 0;
+	size_t pass = 0;
+	uint64_t next_block = NO_NEXT;
+};
+
+//! Spec 097 task 4 part 2: where PageIndex::PrefetchExtent read last, as an ExtentCopy keeps it for ReadExtent: the
+//! index and pass whose block it read, the extent, and the chain's next block after it (NO_NEXT: none).
+struct PrefetchCursor {
+	uint64_t index = 0;
+	size_t pass = 0;
+	uint16_t file = 0;
+	uint32_t first = 0;
+	uint64_t next_block = ExtentCopy::NO_NEXT;
+};
 
 //! Where a page's latest copy lies.
 struct PageLocation {
@@ -259,6 +314,10 @@ struct ContainerFamily {
 	const std::vector<SeekEntry> *seek = nullptr;
 	uint64_t chain_end = 0;
 	std::function<void(const uint8_t *, size_t, uint8_t *, size_t)> decoder;
+	//! Spec 097 D8: a block's first bytes only (ContainerPassMedium's search); empty: the whole block is decoded.
+	std::function<void(const uint8_t *, size_t, uint8_t *, size_t)> prefix_decoder;
+	//! Spec 087: an encrypted container's content keys (its blocks decrypted before they are decoded).
+	ContainerKeys keys;
 };
 
 //! One media family's data: its stream (a family file, or a container's data set) and its walk;
@@ -299,6 +358,28 @@ struct PageIndexOptions {
 	PassMapper mapper;
 	//! The backup's data files (SFIN), by id (a differential's: what a striped one's DCM set is built over).
 	std::vector<uint16_t> data_files;
+	//! Spec 087: an uncompressed TDE backup's pages are encrypted past their 96-byte header (E4), its GAM / DCM
+	//! bitmaps included, so its passes are never ranked from them (searched, or mapped by their headers; review
+	//! of 087: the ranks read ciphertext as bitmaps and relied on their checks to reject it). `page_key`, its
+	//! DEK when known before the build (its data files' SFIN, D10), is the index's from the start.
+	bool encrypted_pages = false;
+	std::shared_ptr<const ContentKey> page_key;
+	//! Spec 097 (owner, 2026-12-01): every page ReadPage takes from a container's data set (a compressed or
+	//! encrypted backup's) is checked against its checksum when its header says it has one, a mismatch the backup's
+	//! error, named (no fallback). Set under strict_layout, the importer's mode; a plain family's pages are not.
+	bool verify_checksums = false;
+	//! Spec 097 task 5: the samples each pass's search keeps at most (PassSearch::SetMaxSamples); 0: its default.
+	size_t search_samples = 0;
+	//! Spec 097 task 6: a remote file's cache block, by which a searched container pass counts what its reads touched
+	//! (PassSearch::SetRegionBytes); 0: none counted.
+	uint64_t region_bytes = 0;
+	//! Spec 097 task 10 (item 4): the bytes a ranked pass's GAM warm-up may bring into the file layer's cache ahead of
+	//! its chain at once, each read a cache block (`region_bytes`, else a group): its window of intervals. 0: no cap.
+	uint64_t warm_bytes = 0;
+	//! Spec 090 C2a: every pass mapped by its headers -- a log backup's data section (BULK_LOGGED: the extents its
+	//! bulk operations changed and their GAM intervals' allocation pages, measured on bulk_logged), whose extents are
+	//! its bulk-changed map's (ML_MAP), which neither a full's ranks nor a differential's DCM describe.
+	bool by_headers = false;
 };
 
 //! One pass of the index: mapped (ranked or by headers) or searched.
@@ -317,6 +398,9 @@ struct IndexedPass {
 	PassMap map;  // when not searched, or once its search gave up (fell_back)
 	std::unique_ptr<PassSearch> search;
 	bool by_block = false;	// the search's positions are a container's block offsets
+	//! A full's pass 1 of one family: it carries every allocated extent of its files (E12), so the extents of a table
+	//! are as many of its groups (PageIndex::SweepWanted, spec 097 task 10 item 5).
+	bool carries_all = false;
 	//! A differential's pass 1 ranked from its GAM and DCM pages, not mapped by its headers (DQ-41
 	//! revisited), checked where the database changed while the backup ran (CheckDifferentialRanks).
 	bool from_dcm = false;
@@ -354,6 +438,29 @@ public:
 	//! The 8 KB at `page`'s location into `out`: false when no pass carries it (`expected` as for
 	//! Locate). Its header is the caller's to check (a ranked pass may locate a zero unit, E12).
 	bool ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected = false) const;
+	//! Spec 097 D8: the extent holding `page`, its eight units from one read of its copy (a family file's 64 KB, a
+	//! container block's group decoded once, a strict stream's 64 KB) into `out`; false when no pass carries it
+	//! (`expected` as for Locate). Each unit is the bytes ReadPage gives its page (one group per extent in every
+	//! pass, E12), checked by the caller (PageStore).
+	bool ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected = false) const;
+	//! Spec 097 task 4 part 2 (the scan's read-ahead): the bytes ReadExtent reads for the extent holding `page`, read
+	//! through the file layer and not decoded, so that a ReadExtent of it reads them from the file layer's cache.
+	//! Located as ReadExtent locates it: the chain's block after `cursor`'s when that is sure to be its latest copy and
+	//! its first page's header does not name another extent, else the search (its probes and windows kept as samples,
+	//! so ReadExtent finds it with no read). A family file's 64 KB; a searched container pass's block; nothing for
+	//! extents read through a container's data set (strict_layout, a pass mapped by its headers: the stream's walk
+	//! decodes). Never `expected`: an extent not found is ReadExtent's to look for. A FormatError is the caller's to
+	//! drop -- ReadExtent meets it again and says it.
+	void PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const;
+	//! Spec 087 (TDE): the database's DEK; ReadPage then decrypts this backup's own pages (not the base's,
+	//! which has its own): AES-CBC over bytes [96:8192], IV = u32 page id || u16 file id || 10 zero bytes (E4),
+	//! every page but the boot page (13) and the file header (15), which TDE leaves in clear, and a zero unit.
+	void SetPageKey(std::shared_ptr<const ContentKey> key) {
+		page_key_ = std::move(key);
+	}
+	bool Encrypted() const {
+		return page_key_ != nullptr;
+	}
 
 	size_t PassCount() const {
 		return passes_.size();
@@ -390,6 +497,20 @@ public:
 		return families_.size();
 	}
 	size_t MemoryBytes() const;
+	//! Spec 097 task 6 (*Many tables*): the searched passes of a container that a sweep may read (PassSearch::Sweep):
+	//! this index's and its base's (a differential's full), not swept and not given up.
+	std::vector<const IndexedPass *> SweepablePasses() const;
+	//! Spec 097 task 6: whether `pass` (one of SweepablePasses) is wanted swept: half of its cache blocks hold what its
+	//! reads have touched and the groups of extents `wanted` (PassSearch::CoveredShare) -- read whole as parallel
+	//! ranges, it then costs at most twice what its readers want, and spares their probes --, and its groups fit the
+	//! samples' cap, so a sweep places every one. May read the pass's tail (CoveredShare). A pass that carries every
+	//! allocated extent (`carries_all`) is wanted too where `wanted` (allocated extents, each once) are half its groups
+	//! (spec 097 task 10, item 5).
+	static bool SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted);
+	//! Spec 097 task 6: the cache blocks the groups of `wanted` lie in that no read of a sweepable pass has touched
+	//! (PassSearch::RegionsUnread): what reading them one after another costs in rounds of fetches. May read a pass's
+	//! tail.
+	uint64_t RegionsUnread(const std::vector<ExtentId> &wanted) const;
 
 private:
 	friend PageIndex BuildPageIndex(const std::vector<FamilyStream> &, const PageIndexOptions &);
@@ -400,6 +521,27 @@ private:
 	//! Pass `i` mapped by its headers, its search given up (under fallback_lock_ inside).
 	void FallBack(size_t i) const;
 	bool LocateOnce(uint16_t file, uint32_t page, PageLocation &location) const;
+	//! ReadExtent's first try (spec 097 D8): extent `first` of `file` from the chain's block after the one `out` last
+	//! read, when that is sure to be its latest copy and its group names it.
+	bool ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const;
+	//! Whether the block after the one last read in pass `p` (its index in passes_) may be `extent`'s latest copy with
+	//! no search: the index's one family, a searched container pass, no later pass carrying the extent (a later pass
+	//! mapped by its headers answers at once; a searched one would search, so false).
+	bool NextBlockMayHold(size_t p, const ExtentId &extent) const;
+	//! PrefetchExtent's first try, as ReadNextBlock is ReadExtent's.
+	bool PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor &cursor) const;
+	//! The group of the block a resync located `at` (extent `first` of `file`) into `units` (`next` its chain's next
+	//! block), its pass's index in `pass_index`; false when its whole decode refuses it or its pages contradict it --
+	//! the pass then mapped by its headers (FallBack), so locating the extent again reads it from the map.
+	bool DecodeLocatedGroup(const PageLocation &at, uint16_t file, uint32_t first, std::vector<uint8_t> &units,
+							uint64_t *next, size_t &pass_index) const;
+	//! Whether `location` is a block of a pass mapped by its headers since: a thread's last location of an extent
+	//! (LocateOnce) is then stale.
+	bool BlockOfFallenPass(const PageLocation &location) const;
+	//! ReadExtent's decryption of `out`'s units (TDE), each unit's failure kept for its page; with `verify`, each unit
+	//! first checked against its checksum as ReadPage checks a page read through a container under strict_layout
+	//! (review of #699: the scan reads through ReadExtent).
+	void DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) const;
 
 	std::vector<FamilyStream> families_;
 	//! PageIndexOptions::mapper, for FallBack.
@@ -408,8 +550,28 @@ private:
 	uint64_t id_ = 0;
 	mutable std::vector<IndexedPass> passes_;
 	mutable std::unique_ptr<std::mutex> fallback_lock_;
+	//! `page` decrypted in place when the database is TDE (SetPageKey) and the page says it is encrypted,
+	//! its header then the server's for a page in clear (E4c). A PageVerifyError names (`file`:`id`), the page
+	//! asked for, not the header's claim in the bytes that failed.
+	void DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const;
+	//! PageIndexOptions::verify_checksums: `page` (`file`:`id` asked for, PAGE_SIZE bytes), read from family `family`,
+	//! checked against its checksum when it is a page that says it has one (not a pad); a PageVerifyError naming it
+	//! when it does not verify -- an unreadable page, passed over with a WARNING as a TDE page that does not decrypt
+	//! is, refused under fuzzy := 'error' (owner, 2026-12-01; review of #699).
+	void VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const;
+	std::shared_ptr<const ContentKey> page_key_;
+	bool verify_checksums_ = false;
 	const PageIndex *base_ = nullptr;
 };
+
+//! Spec 097 task 6: the DuckDB layer's automatic sweep of `index`'s sweepable passes that SweepWanted(`wanted`), where
+//! it pays (warm-ups pay, the file is remote): true when it swept one. Set once at load. It raises nothing but an
+//! interrupt, which its callers let through (WarmUnits: the second review of #736).
+typedef bool (*PassSweeper)(const PageIndex &index, const std::vector<ExtentId> &wanted);
+void SetPassSweeper(PassSweeper sweeper);
+//! The sweeper set (none: nothing swept) asked for `index` and `wanted`: a reader about to fetch the groups of `wanted`
+//! -- the open's catalog tables --, or, with none, a statement opening an index read before. True when it swept.
+bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted);
 
 //! Every data pass of every family (each MSDA block's MQDA stream), ordered by pass number: a full
 //! backup's pass 1 ranked or searched, as `options` and the families say; every other pass by its

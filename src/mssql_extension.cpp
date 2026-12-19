@@ -1,7 +1,9 @@
 #include "mssql_extension.hpp"
 #include "azure/azure_test_function.hpp"
 #include "backup/backup_changes_function.hpp"
+#include "backup/backup_files.hpp"
 #include "backup/backup_info_function.hpp"
+#include "backup/backup_key_secret.hpp"
 #include "backup/backup_scan_function.hpp"
 #include "backup/backup_snapshots_function.hpp"
 #include "backup/backup_tables_function.hpp"
@@ -212,10 +214,17 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterMSSQLCopyFunctions(loader);
 
 	// Spec 085: the backup reader's functions (mssql_backup_info).
+	// Spec 097 D8: the reader's side-by-side reads (a system table's extents) on DuckDB's ASYNC pool.
+	mssql::backup::SetSideBySideRunner(&mssql::backup::RunOnAsyncPool);
+	mssql::backup::SetWarmUpGate(&mssql::backup::StatementWarmUpsPay);	// spec 097 task 5: warm-ups where they pay
+	mssql::backup::SetWarmUpErrorSink(&mssql::backup::LogWarmUpError);	// a warm-up's lost round seen (review of #725)
+	mssql::backup::SetPassSweeper(&mssql::backup::SweepWherePays);		// spec 097 task 6: a pass swept where it pays
+	mssql::backup::RegisterBackupKeySecret(loader);						// spec 087: key material only through a secret
 	mssql::backup::RegisterBackupInfoFunction(loader);
 	mssql::backup::RegisterBackupSnapshotsFunction(loader);
 	mssql::backup::RegisterBackupTransactionsFunctions(loader);
 	mssql::backup::RegisterBackupChangesFunctions(loader);
+	mssql::backup::RegisterBackupChangedTablesFunction(loader);
 	mssql::backup::RegisterBackupTablesFunctions(loader);
 	mssql::backup::RegisterBackupScanFunction(loader);
 

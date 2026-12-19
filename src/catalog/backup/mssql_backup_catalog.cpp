@@ -8,6 +8,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "catalog/backup/mssql_backup_catalog.hpp"
+#include "backup/backup_key_secret.hpp"
+#include "duckdb/common/error_data.hpp"
 
 #include "backup/backup_function_common.hpp"
 
@@ -49,9 +51,9 @@ using mssql::backup::CatalogTable;
 MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 									   std::shared_ptr<const BackupHistory> history, mssql::backup::BackupAt default_at,
 									   uint64_t default_version, std::shared_ptr<const AttachedBackup> default_backup,
-									   Opener opener, Reader reader, std::string geometry_as)
+									   Opener opener, Reader reader, mssql::backup::TypeFormOptions form_options)
 	: Catalog(db), name_(std::move(name)), opener_(std::move(opener)), reader_(std::move(reader)) {
-	geometry_as_ = std::move(geometry_as);	// before the first state's tables are built, below
+	form_options_ = std::move(form_options);  // before the first state's tables are built, below
 	// The file functions on the catalog's name as its own table functions (DuckLake's `db.snapshots()`),
 	// parsed once for every schema of every version.
 	std::string literal = "'";
@@ -80,18 +82,20 @@ MSSQLBackupCatalog::MSSQLBackupCatalog(AttachedDatabase &db, std::string name,
 		{"columns", "mssql_backup_columns", versioned},
 		{"transactions", "mssql_backup_transactions", versioned},
 		{"transaction_records", "mssql_backup_transaction_records", versioned},
-		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version"}},
+		// recovery: NULL takes the ATTACH's option (spec 089 D2).
+		{"schema_changes", "mssql_backup_schema_changes", {"start_version", "end_version", "recovery"}},
+		{"changed_tables", "mssql_backup_changed_tables", {"start_version", "end_version", "recovery"}},
 		{"table_changes",
 		 "mssql_backup_table_changes",
-		 {"start_version", "end_version"},
+		 {"start_version", "end_version", "recovery"},
 		 {"schema_name", "table_name"}},
 		{"table_insertions",
 		 "mssql_backup_table_insertions",
-		 {"start_version", "end_version"},
+		 {"start_version", "end_version", "recovery"},
 		 {"schema_name", "table_name"}},
 		{"table_deletions",
 		 "mssql_backup_table_deletions",
-		 {"start_version", "end_version"},
+		 {"start_version", "end_version", "recovery"},
 		 {"schema_name", "table_name"}}};
 	for (const auto &m : MACROS) {
 		std::string sql = std::string("FROM ") + m.function + "(" + literal;
@@ -141,7 +145,13 @@ std::string MSSQLBackupCatalog::StateKey(const BackupHistory &history, const mss
 		const auto &b = history.backups[i];
 		return BackupKey(b.set.backup_set_guid.ToString(), b.paths, b.sizes, b.version_tags);
 	};
-	return of(version.full) + (version.IsDifferential() ? '\x1d' + of(version.diff) : std::string());
+	std::string key = of(version.full) + (version.IsDifferential() ? '\x1d' + of(version.diff) : std::string());
+	// Spec 090 C1: a log version's path, every step (a log version that ends where its differential base does is
+	// another state's key).
+	for (const auto log : version.logs) {
+		key += '\x1e' + of(log);
+	}
+	return key;
 }
 
 std::string MSSQLBackupCatalog::StateKey(const AttachedBackup &backup) {
@@ -158,11 +168,38 @@ std::string MSSQLBackupCatalog::StateKey(const AttachedBackup &backup) {
 		}
 		return BackupKey(headers.Set().backup_set_guid.ToString(), paths, sizes, tags);
 	};
-	const auto &opened = *backup.backup;
-	return opened.Base() ? of(*opened.Base()) + '\x1d' + of(opened) : of(opened);
+	// Spec 090 C2a: a log version's chain, its log backups from the top down to the data version below them, keyed as
+	// the history keys it (StateKey above): the data version, then each log backup in path order.
+	std::vector<const mssql::backup::OpenedBackup *> logs;
+	const mssql::backup::OpenedBackup *data = backup.backup.get();
+	while (data->IsLogVersion()) {
+		logs.push_back(data);
+		data = data->Base().get();
+	}
+	std::string key = data->Base() ? of(*data->Base()) + '\x1d' + of(*data) : of(*data);
+	for (auto it = logs.rbegin(); it != logs.rend(); ++it) {
+		key += '\x1e' + of(**it);
+	}
+	return key;
+}
+
+//! Spec 090 C2a: the latest full or differential version -- the default when the latest version, a log version's,
+//! cannot be recovered (a TDE database's log, a log not read whole): the catalog is kept, that version refused by name
+//! where it is read (review of C2a: the ATTACH itself failed).
+static uint64_t LatestDataVersion(const BackupHistory &history) {
+	for (auto v = history.versions.rbegin(); v != history.versions.rend(); ++v) {
+		if (!v->IsLog()) {
+			return v->number;
+		}
+	}
+	return history.versions.back().number;	// none: BuildHistory refuses a history with no full
 }
 
 std::string MSSQLBackupCatalog::Identity(const BackupHistory &history, const mssql::backup::HistoryVersion &version) {
+	if (version.IsLog()) {
+		// The state at a log backup's end, whichever base a refresh finds for it (a differential put in between).
+		return "log/" + history.Last(version).set.backup_set_guid.ToString();
+	}
 	std::string key = history.backups[version.full].set.backup_set_guid.ToString();
 	if (version.IsDifferential()) {
 		key += "/" + history.backups[version.diff].set.backup_set_guid.ToString();
@@ -200,7 +237,7 @@ std::string MSSQLBackupCatalog::Pin(ClientContext &context, const mssql::backup:
 	// of them (review of #580's merge).
 	const auto versions = CurrentVersions();
 	const auto number = Resolve(*versions, &context, at);
-	StateOf(&context, *versions, number);
+	StateOf(&context, *versions, number, at.strict_layout);
 	return StateKey(*versions->history, versions->history->versions[number - 1]);
 }
 
@@ -234,14 +271,15 @@ unique_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::MakeState(std::shared_
 	for (const auto &t : model.tables) {
 		auto schema = state->schemas.find(t.schema_name);
 		if (schema != state->schemas.end()) {
-			schema->second->AddTable(t);
+			schema->second->AddTable(state->backup->DescribedAs(t));
 		}
 	}
 	return state;
 }
 
 std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::StateOf(optional_ptr<ClientContext> context,
-																	   const Versions &versions, uint64_t version) {
+																	   const Versions &versions, uint64_t version,
+																	   int8_t call_layout) {
 	const auto &history = *versions.history;
 	const auto &entry = history.versions[version - 1];
 	const std::string key = StateKey(history, entry);
@@ -270,7 +308,7 @@ std::shared_ptr<MSSQLBackupCatalog::State> MSSQLBackupCatalog::StateOf(optional_
 			throw InternalException("%s: version %llu of the backup is first read without a client context", name_,
 									(unsigned long long)version);
 		}
-		std::shared_ptr<State> state(MakeState(opener_(*context, history, entry)));
+		std::shared_ptr<State> state(MakeState(opener_(*context, history, entry, call_layout)));
 		std::lock_guard<std::mutex> guard(lock_);
 		auto &slot = states_[key];
 		if (!slot) {
@@ -299,12 +337,13 @@ std::shared_ptr<const AttachedBackup> MSSQLBackupCatalog::BackupAt(optional_ptr<
 																   const mssql::backup::BackupAt &at) {
 	const auto versions = CurrentVersions();
 	if (at.key.empty()) {
-		return StateOf(context, *versions, Resolve(*versions, context, at))->backup;
+		return StateOf(context, *versions, Resolve(*versions, context, at), at.strict_layout)->backup;
 	}
-	// Pinned at bind: the version of that key, wherever it is now among the versions.
+	// Pinned at bind: the version of that key, wherever it is now among the versions -- one that can be read (a log
+	// version has no state until chain mode reads it, and its key is its whole path).
 	for (const auto &v : versions->history->versions) {
-		if (StateKey(*versions->history, v) == at.key) {
-			return StateOf(context, *versions, v.number)->backup;
+		if (versions->history->Readable(v) && StateKey(*versions->history, v) == at.key) {
+			return StateOf(context, *versions, v.number, at.strict_layout)->backup;
 		}
 	}
 	// Dropped by a refresh since: still read while the query or the catalog holds its state.
@@ -344,7 +383,7 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 	auto refreshed = std::make_shared<Versions>();
 	refreshed->history = reader_(context, *before->history);
 	const auto &versions = refreshed->history->versions;
-	refreshed->default_version = versions.back().number;
+	refreshed->default_version = refreshed->history->Latest().number;
 	if (!pinned_.empty()) {
 		// The version snapshot_version / snapshot_time chose, by its backups, wherever it is now.
 		bool found = false;
@@ -364,7 +403,23 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 	// The default version's entries now, so a lookup without AT never opens a backup under the swap -- put in
 	// the catalog's states with the versions it publishes: StateOf may answer from the refreshing query's own
 	// states without touching the catalog's (a version it read, dropped by another refresh, back since).
-	const auto default_state = StateOf(&context, *refreshed, refreshed->default_version);
+	std::shared_ptr<State> default_state;
+	try {
+		default_state = StateOf(&context, *refreshed, refreshed->default_version);
+	} catch (InvalidInputException &e) {
+		const auto &latest = refreshed->history->versions[refreshed->default_version - 1];
+		if (!latest.IsLog() || !pinned_.empty()) {
+			throw;
+		}
+		// Spec 090 C2a: the latest, a log version, cannot be recovered: the latest full or differential instead.
+		DUCKDB_LOG_WARNING(
+			context,
+			"mssql_backup_refresh: %s's latest version, at the end of a log backup, is not read (%s): the "
+			"latest full or differential version is read without AT",
+			name_, ErrorData(e).RawMessage());
+		refreshed->default_version = LatestDataVersion(*refreshed->history);
+		default_state = StateOf(&context, *refreshed, refreshed->default_version);
+	}
 	const std::string default_key =
 		StateKey(*refreshed->history, refreshed->history->versions[refreshed->default_version - 1]);
 	{
@@ -372,7 +427,9 @@ std::pair<uint64_t, uint64_t> MSSQLBackupCatalog::Refresh(ClientContext &context
 		// that read one keeps it to its end.
 		std::set<std::string> kept;
 		for (const auto &v : versions) {
-			kept.insert(StateKey(*refreshed->history, v));
+			if (refreshed->history->Readable(v)) {	// a log version is read under recovery only
+				kept.insert(StateKey(*refreshed->history, v));
+			}
 		}
 		std::lock_guard<std::mutex> guard(lock_);
 		auto &slot = states_[default_key];
@@ -516,7 +573,7 @@ MSSQLBackupCatalog &MSSQLBackupSchemaEntry::BackupCatalog() const {
 
 void MSSQLBackupSchemaEntry::AddTable(const CatalogTable &table) {
 	auto columns = mssql::backup::ScanColumnsOf(
-		table, mssql::backup::TypeFormsOf(BackupCatalog().GeometryAs(), "the attached backup's geometry_as"));
+		table, mssql::backup::TypeFormsOf(BackupCatalog().FormOptions(), "ATTACH " + BackupCatalog().GetName()));
 	CreateTableInfo info;
 	info.SetTableName(Identifier(table.name));
 	for (size_t i = 0; i < columns.names.size(); i++) {
@@ -609,10 +666,10 @@ unique_ptr<BaseStatistics> MSSQLBackupTableEntry::GetStatistics(ClientContext &,
 TableFunction MSSQLBackupTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	const auto &backup = schema.Cast<MSSQLBackupSchemaEntry>().Backup();
 	// The version by its key: a plan run or deserialized after a refresh reads this one.
-	return mssql::backup::AttachedScanFunction(context, *this, backup, MSSQLBackupCatalog::StateKey(*backup),
-											   schema_name_, table_name_,
-											   ParentCatalog().Cast<MSSQLBackupCatalog>().Fuzzy(),
-											   ParentCatalog().Cast<MSSQLBackupCatalog>().GeometryAs(), bind_data);
+	return mssql::backup::AttachedScanFunction(
+		context, *this, backup, MSSQLBackupCatalog::StateKey(*backup), schema_name_, table_name_,
+		ParentCatalog().Cast<MSSQLBackupCatalog>().Fuzzy(), ParentCatalog().Cast<MSSQLBackupCatalog>().Recovery(),
+		ParentCatalog().Cast<MSSQLBackupCatalog>().FormOptions(), bind_data);
 }
 
 TableStorageInfo MSSQLBackupTableEntry::GetStorageInfo(ClientContext &) {
@@ -672,12 +729,20 @@ std::shared_ptr<const AttachedBackup> mssql::backup::FindAttachedBackup(ClientCo
 	return catalog.Cast<MSSQLBackupCatalog>().BackupAt(context, at);
 }
 
-std::string mssql::backup::AttachedGeometryAs(ClientContext &context, const std::string &name) {
+mssql::backup::TypeFormOptions mssql::backup::AttachedTypeFormOptions(ClientContext &context, const std::string &name) {
 	auto db = DatabaseManager::Get(context).GetDatabase(Identifier(name));
 	if (!db || db->GetCatalog().GetCatalogType() != MSSQLBackupCatalog::TYPE) {
-		return std::string();
+		return TypeFormOptions();
 	}
-	return db->GetCatalog().Cast<MSSQLBackupCatalog>().GeometryAs();
+	return db->GetCatalog().Cast<MSSQLBackupCatalog>().FormOptions();
+}
+
+bool mssql::backup::AttachedRecovery(ClientContext &context, const std::string &name) {
+	auto db = DatabaseManager::Get(context).GetDatabase(Identifier(name));
+	if (!db || db->GetCatalog().GetCatalogType() != MSSQLBackupCatalog::TYPE) {
+		return false;
+	}
+	return db->GetCatalog().Cast<MSSQLBackupCatalog>().Recovery();
 }
 
 std::string mssql::backup::AttachedFuzzy(ClientContext &context, const std::string &name) {
@@ -686,6 +751,17 @@ std::string mssql::backup::AttachedFuzzy(ClientContext &context, const std::stri
 		return std::string();
 	}
 	return db->GetCatalog().Cast<MSSQLBackupCatalog>().Fuzzy();
+}
+
+bool mssql::backup::AttachedLayout(ClientContext &context, const std::string &name, bool &strict, bool &given) {
+	auto db = DatabaseManager::Get(context).GetDatabase(Identifier(name));
+	if (!db || db->GetCatalog().GetCatalogType() != MSSQLBackupCatalog::TYPE) {
+		return false;
+	}
+	const auto &catalog = db->GetCatalog().Cast<MSSQLBackupCatalog>();
+	strict = catalog.StrictLayout();
+	given = catalog.LayoutGiven();
+	return true;
 }
 
 void mssql::backup::PinAttachedVersion(ClientContext &context, const std::string &name, BackupAt &at) {
@@ -709,10 +785,13 @@ struct BackupAttachOptions {
 	std::shared_ptr<MSSQLCatalogFilter> filter = std::make_shared<MSSQLCatalogFilter>();
 	std::shared_ptr<MSSQLCatalogFilter> exclude = std::make_shared<MSSQLCatalogFilter>();
 	std::vector<std::string> diff;
-	std::string fuzzy;		  // D11 (task 27): "" = the setting
-	std::string geometry_as;  // spec 093 T8: "" = 'geometry'
+	std::string fuzzy;							  // D11 (task 27): "" = the setting
+	mssql::backup::TypeFormOptions form_options;  // spec 093 T8 / T8c: "" = the default
 	bool history_mode = false;
 	mssql::backup::BackupAt default_at;
+	int8_t strict_layout = -1;	// spec 097 D2: -1 = the setting mssql_backup_strict_layout, read at ATTACH
+	bool recovery = false;		// spec 090: its tables read in restore mode
+	int8_t sweep = -1;			// spec 097 task 6: -1 = the setting mssql_backup_sweep, read at ATTACH
 };
 
 typedef std::function<bool(const std::string &)> WantsSchema;
@@ -776,22 +855,56 @@ void TakeFilter(const string &name, const std::string &key, const Value &value, 
 	}
 }
 
+//! A boolean option: a BOOLEAN, or a string (DuckLake's METADATA_PARAMETERS sends one, issue #325) or any other value
+//! DuckDB's cast reads as one; else refused naming the option (DuckDB's own cast error names none, review of #724).
+bool BooleanOption(const string &name, const std::string &key, const Value &value) {
+	const auto result = value.DefaultTryCastAs(LogicalType::BOOLEAN);
+	if (!result) {
+		throw InvalidInputException(
+			"ATTACH %s (TYPE mssql_backup): %s expects a boolean (true/false, yes/no, 1/0), got '%s'", name, key,
+			value.ToString());
+	}
+	return BooleanValue::Get(*result);
+}
+
 //! One option taken: false for one that is not an attached backup's.
 bool TakeOption(const string &name, const std::string &key, const Value &value, BackupAttachOptions &o) {
 	if (key == "history") {
-		// Task 24b (DQ-48): every backup the path names, as one catalog's versions. A string too, as the
-		// other boolean ATTACH options take one (DuckLake's METADATA_PARAMETERS, issue #325).
-		o.history_mode = !value.IsNull() && value.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		// Task 24b (DQ-48): every backup the path names, as one catalog's versions.
+		o.history_mode = !value.IsNull() && BooleanOption(name, key, value);
 	} else if (key == "snapshot_version" || key == "snapshot_time") {
 		TakeDefaultVersion(name, key, value, o);
 	} else if (key == "fuzzy") {
 		TakeFuzzy(name, value, o);
+	} else if (key == "recovery") {
+		// Spec 090: the tables read as RESTORE ... WITH RECOVERY gives them.
+		if (!value.IsNull()) {
+			o.recovery = BooleanOption(name, key, value);
+		}
 	} else if (key == "geometry_as") {
 		// Spec 093 T8: TYPE mssql's option, checked now.
-		o.geometry_as = value.IsNull()
-							? std::string()
-							: mssql::backup::GeometryAsGiven(
-								  value.ToString(), ("ATTACH " + name + " (TYPE mssql_backup): geometry_as").c_str());
+		o.form_options.geometry_as =
+			value.IsNull() ? std::string()
+						   : mssql::backup::GeometryAsGiven(
+								 value.ToString(), ("ATTACH " + name + " (TYPE mssql_backup): geometry_as").c_str());
+	} else if (key == "json_as") {
+		// Spec 086 PR 6: 'json' (the default) or 'variant', checked now.
+		o.form_options.json_as =
+			value.IsNull() ? std::string()
+						   : mssql::backup::JsonAsGiven(value.ToString(),
+														("ATTACH " + name + " (TYPE mssql_backup): json_as").c_str());
+	} else if (key == "datetime2_7_as") {
+		// Spec 093 T8c: TYPE mssql's option, checked now; unset, the setting at ATTACH (below).
+		o.form_options.datetime2_7_as =
+			value.IsNull() ? std::string()
+						   : mssql::backup::Datetime2AsGiven(
+								 value.ToString(), ("ATTACH " + name + " (TYPE mssql_backup): datetime2_7_as").c_str());
+	} else if (key == "strict_layout") {
+		// Spec 097 D2: DQ-41's walk for this catalog's containers, not resync.
+		o.strict_layout = value.IsNull() ? -1 : (BooleanOption(name, key, value) ? 1 : 0);
+	} else if (key == "sweep") {
+		// Spec 097 task 6: the backup's searched passes read whole when it is opened.
+		o.sweep = value.IsNull() ? -1 : (BooleanOption(name, key, value) ? 1 : 0);
 	} else if (key == "diff") {
 		TakeDiff(value, o);
 	} else if (IsFilterOption(key)) {
@@ -817,7 +930,7 @@ BackupAttachOptions ReadAttachOptions(const string &name, AttachOptions &options
 		throw InvalidInputException(
 			"ATTACH %s (TYPE mssql_backup): '%s' is not an option of an attached backup "
 			"(schema_filter, table_filter, schema_exclude, table_exclude, diff, history, snapshot_version, "
-			"snapshot_time, fuzzy, geometry_as)",
+			"snapshot_time, fuzzy, recovery, geometry_as, datetime2_7_as, json_as, strict_layout, sweep)",
 			name, option.first);
 	}
 	return o;
@@ -861,24 +974,38 @@ std::shared_ptr<BackupHistory> HistoryOfAttached(const AttachedBackup &attached)
 	return std::make_shared<BackupHistory>(mssql::backup::BuildHistory(std::move(families)));
 }
 
-std::shared_ptr<BackupHistory> ReadAttachHistory(ClientContext &context, const string &name, const string &path) {
+std::shared_ptr<BackupHistory> ReadAttachHistory(ClientContext &context, const string &name, const string &path,
+												 bool recovery) {
 	auto history = std::make_shared<BackupHistory>(mssql::backup::ReadBackupHistory(context, {path}));
-	for (const auto &skipped : history->skipped) {
-		DUCKDB_LOG_WARNING(context, "ATTACH %s (TYPE mssql_backup): \"%s\" is left out of the history: %s", name,
-						   skipped.path, skipped.reason);
-	}
+	history->logs_readable = recovery;	// spec 090 C2a: log versions read under recovery only
+	mssql::backup::LogHistorySkipped(context, "ATTACH " + name + " (TYPE mssql_backup)", *history);
 	return history;
 }
 
 MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const WantsSchema &wants_schema,
-									const WantsObject &wants_object) {
-	return [catalog_name, wants_schema, wants_object](ClientContext &c, const BackupHistory &versions,
-													  const mssql::backup::HistoryVersion &version) {
+									const WantsObject &wants_object, bool strict_layout, bool layout_given,
+									bool recovery, bool sweep) {
+	return [catalog_name, wants_schema, wants_object, strict_layout, layout_given, recovery, sweep](
+			   ClientContext &c, const BackupHistory &versions, const mssql::backup::HistoryVersion &version,
+			   int8_t call_layout) {
+		// Spec 097 D2 (review of PR 1): a version opened after the setting turned strict is refused before a page is
+		// read, as its tables' scans are, unless the call that opens it said strict_layout := false; a call asking
+		// for the other layout likewise. By the values the ATTACH resolved, not through the catalog: an ATTACH OR
+		// REPLACE runs this beside the old one.
+		mssql::backup::BackupAt call;
+		call.strict_layout = call_layout;
+		mssql::backup::RequireLayout(c, catalog_name, strict_layout, layout_given, call);
 		const auto &full = versions.backups[version.full].paths;
 		const std::vector<std::string> over =
 			version.IsDifferential() ? versions.backups[version.diff].paths : std::vector<std::string>();
+		// Spec 090 C2a: a log version's log backups, in path order, each over the version before it.
+		mssql::backup::LogSteps logs;
+		for (size_t step : version.logs) {
+			logs.push_back(versions.backups[step].paths);
+		}
 		try {
-			auto opened = mssql::backup::OpenAttachedBackup(c, catalog_name, full, wants_schema, wants_object, over);
+			auto opened = mssql::backup::OpenAttachedBackup(c, catalog_name, full, wants_schema, wants_object, over,
+															strict_layout, layout_given, recovery, sweep, logs);
 			// The files as the history read them (PR 4b's promise, from the ATTACH or the refresh, not
 			// from the version's open).
 			mssql::backup::CheckVersionFiles(*opened->backup, versions, version, catalog_name, true);
@@ -891,18 +1018,19 @@ MSSQLBackupCatalog::Opener OpenerOf(const std::string &catalog_name, const Wants
 }
 
 //! mssql_backup_refresh's reader of a history's glob.
-MSSQLBackupCatalog::Reader ReaderOf(const std::string &catalog_name, const std::string &path) {
+MSSQLBackupCatalog::Reader ReaderOf(const std::string &catalog_name, const std::string &path, bool recovery) {
 	const std::vector<std::string> paths{path};
-	return [paths, catalog_name](ClientContext &c, const BackupHistory &previous) {
+	return [paths, catalog_name, recovery](ClientContext &c, const BackupHistory &previous) {
 		try {
 			auto read = std::make_shared<BackupHistory>(mssql::backup::ReadBackupHistory(c, paths, &previous));
-			for (const auto &skipped : read->skipped) {
-				DUCKDB_LOG_WARNING(c, "%s (TYPE mssql_backup): \"%s\" is left out of the history: %s", catalog_name,
-								   skipped.path, skipped.reason);
-			}
+			read->logs_readable = recovery;
+			mssql::backup::LogHistorySkipped(c, catalog_name + " (TYPE mssql_backup)", *read);
 			return std::shared_ptr<const BackupHistory>(std::move(read));
 		} catch (mssql::backup::FormatError &e) {
 			throw InvalidInputException("mssql_backup_refresh: %s: %s", catalog_name, e.what());
+		} catch (mssql::backup::MissingBackupKey &e) {
+			throw mssql::backup::MissingBackupKey("mssql_backup_refresh: " + catalog_name + ": " +
+												  ErrorData(e).RawMessage());
 		}
 	};
 }
@@ -912,7 +1040,11 @@ MSSQLBackupCatalog::Reader ReaderOf(const std::string &catalog_name, const std::
 static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>, ClientContext &context,
 											 AttachedDatabase &db, const string &name, AttachInfo &info,
 											 AttachOptions &options) {
-	const BackupAttachOptions o = ReadAttachOptions(name, options);
+	BackupAttachOptions o = ReadAttachOptions(name, options);
+	if (o.form_options.datetime2_7_as.empty()) {
+		// Spec 093 T8c: the setting as TYPE mssql reads it, once per catalog at ATTACH.
+		o.form_options.datetime2_7_as = mssql::backup::Datetime2AsSetting(context);
+	}
 	// Always read-only (D1): DuckDB's own check refuses every write before the catalog sees it.
 	db.SetReadOnlyDatabase();
 
@@ -926,36 +1058,63 @@ static unique_ptr<Catalog> MSSQLBackupAttach(optional_ptr<StorageExtensionInfo>,
 			name);
 	}
 	const std::string catalog_name = name;
+	// Spec 097 D2: the option, else the setting at the ATTACH; every version and refresh of the catalog keeps it.
+	mssql::backup::BackupAt layout;
+	layout.strict_layout = o.strict_layout;
+	const bool strict_layout = mssql::backup::StrictLayoutOf(context, layout);
+	// Spec 097 task 6: the option, else the setting at the ATTACH, for every version the catalog opens.
+	const bool sweep = o.sweep >= 0 ? o.sweep > 0 : mssql::backup::SweepSetting(context);
 	try {
 		std::shared_ptr<BackupHistory> history;
 		std::shared_ptr<const AttachedBackup> attached;
 		if (o.history_mode) {
-			history = ReadAttachHistory(context, name, info.path);
+			history = ReadAttachHistory(context, name, info.path, o.recovery);
 		} else {
-			attached =
-				mssql::backup::OpenAttachedBackup(context, name, {info.path}, wants_schema, wants_object, o.diff);
+			attached = mssql::backup::OpenAttachedBackup(context, name, {info.path}, wants_schema, wants_object, o.diff,
+														 strict_layout, o.strict_layout >= 0, o.recovery, sweep);
 			history = HistoryOfAttached(*attached);
 		}
-		MSSQLBackupCatalog::Opener opener = OpenerOf(catalog_name, wants_schema, wants_object);
-		const uint64_t default_version =
+		MSSQLBackupCatalog::Opener opener =
+			OpenerOf(catalog_name, wants_schema, wants_object, strict_layout, o.strict_layout >= 0, o.recovery, sweep);
+		uint64_t default_version =
 			mssql::backup::ResolveVersion(*history, context, o.default_at, "ATTACH " + name + " (TYPE mssql_backup)");
 		// The backup opened is the default version's only when their files say so (review of #579: under a
 		// clock set back, the latest by finish need not be the backup attached).
 		if (!attached || MSSQLBackupCatalog::StateKey(*attached) !=
 							 MSSQLBackupCatalog::StateKey(*history, history->versions[default_version - 1])) {
-			attached = opener(context, *history, history->versions[default_version - 1]);
+			try {
+				attached = opener(context, *history, history->versions[default_version - 1], o.strict_layout);
+			} catch (InvalidInputException &e) {
+				if (!history->versions[default_version - 1].IsLog() || o.default_at.IsSet()) {
+					throw;
+				}
+				// Spec 090 C2a: the latest, a log version, cannot be recovered (a TDE database's log, a log not read
+				// whole): the ATTACH is kept with the latest full or differential as its default, and that version is
+				// refused by name where it is read (review of C2a).
+				DUCKDB_LOG_WARNING(
+					context,
+					"ATTACH %s (TYPE mssql_backup): the latest version, at the end of a log backup, is not "
+					"read (%s): the latest full or differential version is the default",
+					name, ErrorData(e).RawMessage());
+				default_version = LatestDataVersion(*history);
+				attached = opener(context, *history, history->versions[default_version - 1], o.strict_layout);
+			}
 		}
 		MSSQLBackupCatalog::Reader reader;
 		if (o.history_mode) {
-			reader = ReaderOf(catalog_name, info.path);
+			reader = ReaderOf(catalog_name, info.path, o.recovery);
 		}
 		auto catalog =
 			make_uniq<MSSQLBackupCatalog>(db, catalog_name, std::move(history), o.default_at, default_version,
-										  std::move(attached), std::move(opener), std::move(reader), o.geometry_as);
+										  std::move(attached), std::move(opener), std::move(reader), o.form_options);
 		catalog->SetFuzzy(o.fuzzy);
+		catalog->SetRecovery(o.recovery);
+		catalog->SetLayout(strict_layout, o.strict_layout >= 0);
 		return std::move(catalog);
 	} catch (mssql::backup::FormatError &e) {
 		throw InvalidInputException("ATTACH %s (TYPE mssql_backup): %s", name, e.what());
+	} catch (mssql::backup::MissingBackupKey &e) {
+		throw mssql::backup::MissingBackupKey("ATTACH " + name + " (TYPE mssql_backup): " + ErrorData(e).RawMessage());
 	}
 }
 

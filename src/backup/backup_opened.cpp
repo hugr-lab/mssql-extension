@@ -1,9 +1,14 @@
 #include "backup/backup_opened.hpp"
 
+#include "backup/backup_key_secret.hpp"
+
 #include "backup/backup_boot.hpp"
 #include "backup/backup_function_common.hpp"
+#include "backup/backup_iam.hpp"
+#include "backup/backup_pass_search.hpp"
 #include "backup/backup_xpress.hpp"
 #include "backup/backup_zstd.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -12,6 +17,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <algorithm>
@@ -19,10 +25,19 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <mutex>
+#include <set>
 
 namespace duckdb {
 namespace mssql {
 namespace backup {
+
+// Spec 087 (TDE): what a page TDE leaves in clear is told by its header -- version 1, then the type: the
+// boot page (13) and the file header (15) are not encrypted, nor the 96-byte header of any page.
+static constexpr uint8_t TDE_PAGE_VERSION = 1;
+static constexpr uint8_t TDE_PAGE_BOOT = 13;
+static constexpr uint8_t TDE_PAGE_FILE_HEADER = 15;
+static constexpr size_t TDE_PAGE_HEADER = 96;
 
 static constexpr uint16_t MEDIA_ATTRIBUTE_CHECKSUM = 0x100;
 
@@ -48,12 +63,28 @@ static BlockDecoder DecoderFor(CompressionAlgorithm algorithm) {
 	}
 }
 
+// Spec 097 D8: a block's first `out_size` bytes only (a search reads a block's extent from its first page's header).
+// MS_XPRESS only: zstd decodes a 64 KB frame's one block whole whatever is asked of it (measured: no gain), so a
+// ZSTD block is decoded whole, its frame checked as ZstdDecode checks it.
+static BlockDecoder PrefixDecoderFor(CompressionAlgorithm algorithm) {
+	switch (algorithm) {
+	case CompressionAlgorithm::MsXpress:
+		return [](const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size) {
+			XpressHuffmanDecodePrefix(in, in_size, out, out_size);
+		};
+	default:
+		return BlockDecoder();
+	}
+}
+
 static uint64_t NextBackupId() {
 	static std::atomic<uint64_t> next{1};
 	return next.fetch_add(1);
 }
 
-static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, size_t file) {
+//! `cache`: the unwraps of this open, so a striped set's families (one wrapped key) cost one unwrap a layer.
+static std::unique_ptr<OpenedFamily> OpenFamily(ClientContext &context, const OpenedHeaders &headers, size_t file,
+												UnwrapCache *cache) {
 	std::unique_ptr<OpenedFamily> f(new OpenedFamily());
 	f->file = file;
 	const auto &key = headers.files[file];
@@ -63,18 +94,33 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 		f->container = true;
 		f->container_header = ReadContainerHeader(access);
 		if (f->container_header.encrypted) {
-			throw FormatError("backup file \"" + access.Name() +
-							  "\" is an encrypted backup: reading one is spec 087's, not supported yet");
+			// Spec 087 D3: the secret whose scope and thumbprint select it; its private key unwraps the
+			// backup's key (a named error when none does).
+			f->keys.backup = SelectContentKey(context, key.path, f->container_header.encryptor_thumbprint,
+											  f->container_header.wrapped_key, "a backup", cache);
 		}
-		// DQ-41: the chain located from the file's tail, walked only where it is read; a tail of
-		// another layout is walked whole.
-		if (!OpenChainFromTail(access, f->chain, f->seek)) {
-			f->chain = WalkChain(access);
-			f->seek = ReadSeekIndex(access, f->chain);
+		if (f->container_header.tde) {
+			// E4c: a TDE database's compressed backup -- its blocks under the DEK the header keeps wrapped.
+			f->keys.dek =
+				SelectContentKey(context, key.path, f->container_header.tde_thumbprint, f->container_header.wrapped_dek,
+								 "a backup of a TDE database, its DEK", cache);
 		}
 		f->decoder = DecoderFor(f->container_header.algorithm);
-		f->data_set.reset(new ContainerStream(access, f->chain, f->decoder));
-		f->layout = WalkMtfDataSet(*f->data_set);
+		f->prefix_decoder = PrefixDecoderFor(f->container_header.algorithm);
+		// The container's layout is in the backup's blocks, which its media label names (BLOCKSIZE: 64 KB for a
+		// BACKUP TO URL, 2026-11-29): read before the chain.
+		auto tape = ReadContainerTape(access, f->decoder, f->keys, f->container_header.tde);
+		const uint32_t block_size = ContainerBlockSize(tape);
+		const auto marks = LocateFilemarks(access, block_size);
+		// DQ-41: the chain located from the file's tail, walked only where it is read; a tail of
+		// another layout is walked whole.
+		if (!OpenChainFromTail(access, marks, f->chain, f->seek)) {
+			f->chain = WalkChain(access, marks);
+			f->seek = ReadSeekIndex(access, f->chain);
+		}
+		f->tape = std::move(tape);
+		f->data_set.reset(new ContainerStream(access, f->chain, f->decoder, f->keys));
+		f->layout = WalkMtfDataSet(*f->data_set, block_size);
 	} else {
 		f->layout = WalkMtf(access);
 	}
@@ -86,8 +132,8 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 	}
 	f->set = ReadBackupSet(stream, f->layout);
 	if (f->container) {
-		// The container keeps its media label in its header, outside its data set.
-		auto tape = ReadContainerTape(access, f->decoder);
+		// The container keeps its media label in its header, outside its data set (read at the open, above).
+		const auto &tape = f->tape;
 		MemoryAccess label(access.Name() + " (media label)", tape.data(), tape.size());
 		ReadMediaFields(label, WalkMtfTape(label), f->set);
 	}
@@ -127,9 +173,15 @@ static void FillHeaders(OpenedHeaders *opened, const StatementFiles &files) {
 	}
 	const FileBinding binding = IdentityBinding(*opened, files);
 	BindFiles bound(binding);
+	UnwrapCache unwrapped;
+	std::vector<size_t> all(opened->files.size());
+	for (size_t i = 0; i < all.size(); i++) {
+		all[i] = i;
+	}
+	files.FetchEdges(all);
 	for (size_t i = 0; i < opened->files.size(); i++) {
 		try {
-			opened->families.push_back(OpenFamily(*opened, i));
+			opened->families.push_back(OpenFamily(files.Context(), *opened, i, &unwrapped));
 		} catch (FormatError &e) {
 			// Name the file where the parser below could not (a ByteReader knows offsets only).
 			const std::string &path = opened->Path(i);
@@ -224,11 +276,35 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 	constexpr size_t BATCH = 64;
 	const auto expanded = ByteSource::Expand(context, vector<std::string>(paths.begin(), paths.end()));
 	std::vector<HistoryFamily> families;
+	std::vector<HistorySkipped> keyless;
+	std::vector<HistorySkipped> unreadable;
+	UnwrapCache unwrapped;	// one unwrap per (secret, certificate, blob) for the whole history
+	// Spec 090 C1: a file a glob listed whose open fails is gone -- a folder's retention between the listing and the
+	// open -- when a listing made now no longer names it. Asked of the listing, never of FileExists (httpfs answers
+	// false on any failed request), and never of a path given by name (its failure names it, as before).
+	const std::set<std::string> named(paths.begin(), paths.end());
+	std::unique_ptr<std::set<std::string>> listed_now;
+	auto removed = [&](const std::string &path) {
+		if (named.count(path)) {
+			return false;
+		}
+		if (!listed_now) {
+			try {
+				const auto again = ByteSource::Expand(context, vector<std::string>(paths.begin(), paths.end()));
+				listed_now.reset(new std::set<std::string>(again.begin(), again.end()));
+			} catch (std::exception &) {
+				return false;  // no listing now: the open's own failure stands
+			}
+		}
+		return listed_now->count(path) == 0;
+	};
 	for (size_t from = 0; from < expanded.size(); from += BATCH) {
 		const vector<std::string> batch(expanded.begin() + from,
 										expanded.begin() + std::min(expanded.size(), from + BATCH));
 		OpenedHeaders opened;
-		opened.own_files.reset(new StatementFiles(context, ByteSource::Open(context, batch)));
+		// A file removed since the listing is not among the files: nothing to say of it.
+		vector<std::string> gone;
+		opened.own_files.reset(new StatementFiles(context, ByteSource::Open(context, batch, removed, gone)));
 		opened.own_binding.reset(new FileBinding());
 		const auto &source = opened.own_files->Source();
 		opened.id = NextBackupId();
@@ -240,11 +316,23 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 			opened.files.push_back(std::move(key));
 		}
 		*opened.own_binding = IdentityBinding(opened, *opened.own_files);
+		// A refresh takes a file read before as it was when its size and version tag are (nothing of it read).
+		std::vector<const HistoryFamily *> kept(opened.files.size(), nullptr);
+		std::vector<size_t> read;
 		for (size_t i = 0; i < opened.files.size(); i++) {
 			auto was = known.find(opened.Path(i));
 			if (was != known.end() && was->second->size == opened.files[i].size &&
 				was->second->version_tag == opened.files[i].version && !opened.files[i].version.empty()) {
-				families.push_back(*was->second);
+				kept[i] = was->second;
+			} else {
+				read.push_back(i);
+			}
+		}
+		// The batch's files to read, their heads and tails one round (spec 097 task 5).
+		opened.own_files->FetchEdges(read);
+		for (size_t i = 0; i < opened.files.size(); i++) {
+			if (kept[i]) {
+				families.push_back(*kept[i]);
 				continue;
 			}
 			try {
@@ -252,18 +340,145 @@ BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::s
 				family.path = opened.Path(i);
 				family.size = opened.files[i].size;
 				family.version_tag = opened.files[i].version;
-				family.set = OpenFamily(opened, i)->set;
+				family.set = OpenFamily(context, opened, i, &unwrapped)->set;
 				families.push_back(std::move(family));
+			} catch (MissingBackupKey &e) {
+				// An encrypted file no secret holds the key of is left out, as a log is, and named (review of #670,
+				// owner 2026-11-28: read the utmost -- the rest of the history is read). A refresh that finds the
+				// secret created since takes it: a file is read again unless it was read whole before.
+				keyless.push_back({opened.Path(i), ErrorData(e).RawMessage()});
 			} catch (FormatError &e) {
-				const std::string &path = opened.Path(i);
-				if (std::string(e.what()).find(path) != std::string::npos) {
-					throw;
-				}
-				throw FormatError("backup file \"" + path + "\": " + e.what());
+				// Spec 090 C1: a file that is no backup the reader reads -- one still being written or copied into
+				// a history's folder has no trailer yet -- is left out and named, the rest read; a refresh reads it
+				// again (only files read whole are kept).
+				unreadable.push_back({opened.Path(i), std::string("not read as a backup (") + e.what() +
+														  "): left out until a refresh reads it whole (a file "
+														  "still being written or copied in is read then)"});
 			}
 		}
 	}
-	return BuildHistory(std::move(families));
+	BackupHistory history;
+	try {
+		history = BuildHistory(std::move(families), previous);
+	} catch (NoStateError &) {
+		if (!keyless.empty()) {
+			// Every full left out for want of a key: that is the cause, not "no full backup" (review of #670).
+			throw MissingBackupKey("backup files \"" + paths.front() + "\": no full backup among them can be read: " +
+								   std::to_string(keyless.size()) + " encrypted file(s) left out, \"" +
+								   keyless.front().path + "\": " + keyless.front().reason);
+		}
+		if (!unreadable.empty()) {
+			throw FormatError("backup files \"" + paths.front() +
+							  "\": no full backup among them can be read: " + std::to_string(unreadable.size()) +
+							  " file(s) left out, \"" + unreadable.front().path + "\": " + unreadable.front().reason);
+		}
+		throw;
+	}
+	history.skipped.insert(history.skipped.end(), keyless.begin(), keyless.end());
+	history.skipped.insert(history.skipped.end(), unreadable.begin(), unreadable.end());
+	return history;
+}
+
+//! The WARNINGs LogHistorySkipped gave in the query running: a statement that reads one history twice -- a
+//! bind and its init (mssql_backup_info), the records and then their catalog (mssql_backup_transactions) --
+//! says each once.
+class HistoryWarningsGiven : public ClientContextState {
+public:
+	void QueryBegin(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		given.clear();
+	}
+	void QueryEnd(ClientContext &) override {
+		std::lock_guard<std::mutex> guard(lock);
+		given.clear();
+	}
+	std::mutex lock;
+	std::set<std::string> given;
+};
+
+void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history) {
+	if (history.skipped.empty()) {
+		return;
+	}
+	auto &state = *context.registered_state->GetOrCreate<HistoryWarningsGiven>("mssql_backup_history_warnings");
+	for (const auto &skipped : history.skipped) {
+		const std::string message = reader + ": \"" + skipped.path + "\" is left out of the history: " + skipped.reason;
+		{
+			std::lock_guard<std::mutex> guard(state.lock);
+			if (!state.given.insert(message).second) {
+				continue;
+			}
+		}
+		DUCKDB_LOG_WARNING(context, "%s", message);
+	}
+}
+
+bool OpenedHeaders::Tde(Thumbprint *thumbprint) const {
+	for (const auto &f : families) {
+		if (f->container && f->container_header.tde) {
+			if (thumbprint) {
+				*thumbprint = f->container_header.tde_thumbprint;
+			}
+			return true;
+		}
+	}
+	for (const auto &file : Set().files) {
+		if (file.tde) {
+			if (thumbprint) {
+				*thumbprint = file.tde_thumbprint;
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
+std::string OpenedHeaders::TdeLogRefusal() const {
+	Thumbprint certificate;
+	if (!Tde(&certificate)) {
+		return std::string();
+	}
+	// E4c: the log of every TDE fixture is ciphertext in its backup, the compressed form's too (its stream
+	// decrypted under the DEK, the log blocks still fail their checks); how it is encrypted is E10's.
+	return "backup file \"" + Path(families.front()->file) +
+		   "\": its log is a TDE database's (the DEK wrapped by the certificate " + ThumbprintHex(certificate) +
+		   "), encrypted, and not decrypted yet (spec 087 E10)";
+}
+
+std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths) {
+	OpenedHeaders opened;
+	opened.own_files.reset(
+		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(paths.begin(), paths.end()))));
+	opened.own_binding.reset(new FileBinding());
+	const auto &source = opened.own_files->Source();
+	opened.id = NextBackupId();
+	for (size_t i = 0; i < source.FileCount(); i++) {
+		BackupFileKey key;
+		key.path = source.Path(i);
+		key.size = source.FileSize(i);
+		key.version = source.VersionTag(i);
+		opened.files.push_back(std::move(key));
+	}
+	*opened.own_binding = IdentityBinding(opened, *opened.own_files);
+	std::vector<ClearFileHeader> out;
+	for (size_t i = 0; i < opened.files.size(); i++) {
+		ClearFileHeader h;
+		h.path = opened.Path(i);
+		BoundFile access(opened.id, i, h.path, opened.files[i].size, opened.own_binding.get());
+		try {
+			if (IsContainer(access)) {
+				h.container = true;
+				h.header = ReadContainerHeader(access);
+			}
+		} catch (FormatError &e) {
+			if (std::string(e.what()).find(h.path) != std::string::npos) {
+				throw;
+			}
+			throw FormatError("backup file \"" + h.path + "\": " + e.what());
+		}
+		out.push_back(std::move(h));
+	}
+	return out;
 }
 
 std::unique_ptr<OpenedHeaders> ReadBackupHeaders(const StatementFiles &files) {
@@ -300,10 +515,44 @@ std::unique_ptr<OpenedPages> OpenBackupPages(ClientContext &, const OpenedHeader
 	return OpenBackupPages(headers, options);
 }
 
+//! Spec 087 (TDE): a database under TDE is told by its boot page (9, 1), which TDE leaves in clear: at 912
+//! (2025, E4b) u32 20, the certificate's thumbprint, u32 the wrapped DEK's length (the modulus: 256 to 512),
+//! the wrapped DEK. Its DEK, from `options.tde_key`, then decrypts the index's own pages as they are read --
+//! before the allocation map reads its GAM / PFS / IAM pages, encrypted too (E4§3).
+static void ApplyTde(PageIndex &index, const OpenPagesOptions &options, const std::string &path) {
+	static constexpr size_t FCB_FILE_DEK = 912;
+	if (index.Encrypted()) {
+		return;	 // its DEK from the SFIN, before the index was built
+	}
+	std::vector<uint8_t> boot;
+	if (!index.ReadPage(1, 9, boot, true) || boot.size() != PAGE_SIZE || boot[0] != TDE_PAGE_VERSION ||
+		boot[1] != TDE_PAGE_BOOT) {
+		return;
+	}
+	ByteReader r(boot.data(), boot.size(), "the boot page's FCBFileDEK");
+	const uint32_t wrapped = r.U32(FCB_FILE_DEK + 24);
+	if (r.U32(FCB_FILE_DEK) != 20 || wrapped < 256 || wrapped > 512 || FCB_FILE_DEK + 28 + wrapped > PAGE_SIZE) {
+		return;
+	}
+	Thumbprint thumbprint{};
+	std::memcpy(thumbprint.data(), boot.data() + FCB_FILE_DEK + 4, 20);
+	if (std::all_of(thumbprint.begin(), thumbprint.end(), [](uint8_t b) { return b == 0; })) {
+		return;
+	}
+	if (!options.tde_key) {
+		throw FormatError("backup file \"" + path + "\" is of a TDE database (its DEK wrapped by the certificate " +
+						  ThumbprintHex(thumbprint) +
+						  "): its pages need the certificate's key, a mssql_backup_key secret");
+	}
+	const std::vector<uint8_t> blob(boot.begin() + FCB_FILE_DEK + 28, boot.begin() + FCB_FILE_DEK + 28 + wrapped);
+	index.SetPageKey(options.tde_key(thumbprint, blob));
+}
+
 std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const OpenPagesOptions &options) {
 	const auto &set = headers.Set();
 	const std::string &first = headers.Path(headers.families.front()->file);
-	if (set.kind == BackupKind::Log) {
+	const bool log_extents = set.kind == BackupKind::Log && options.log_extents && options.base;
+	if (set.kind == BackupKind::Log && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is a log backup: it holds no data pages to read");
 	}
 	const std::string partial = set.NotWholeDatabase();
@@ -318,7 +567,7 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 						  "\" is a differential backup: its pages are read over its full backup -- give the full "
 						  "as the path and this one as diff := '...'");
 	}
-	if (set.kind != BackupKind::Differential && options.base) {
+	if (set.kind != BackupKind::Differential && options.base && !log_extents) {
 		throw FormatError("backup file \"" + first + "\" is not a differential backup, so it is not read over another");
 	}
 	std::unique_ptr<OpenedPages> pages(new OpenedPages());
@@ -336,6 +585,8 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 			c.seek = &f.seek;
 			c.chain_end = f.chain.end;
 			c.decoder = f.decoder;
+			c.prefix_decoder = f.prefix_decoder;
+			c.keys = f.keys;
 			s.container = &c;
 		}
 		pages->streams.push_back(s);
@@ -344,7 +595,17 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	// A differential's pass 1 is ranked from its own DCM (DQ-41 revisited) -- a striped one's searched, its
 	// extents the DCM set of its data files --, its later passes mapped by their headers (D4a).
 	index_options.full_backup = !options.base;
+	index_options.by_headers = log_extents;
 	index_options.trust_layout = options.trust_layout;
+	index_options.verify_checksums = options.verify_checksums;
+	if (options.search_memory) {
+		// A family's pass 1 is the one searched (D4a): the share split between the families; a share that holds no
+		// sample is the least cap (SetMaxSamples), not none -- 0 would leave the default, the largest.
+		index_options.search_samples = std::max<size_t>(
+			1, static_cast<size_t>(options.search_memory / headers.families.size() / PassSearch::SampleBytes()));
+	}
+	index_options.region_bytes = options.region_bytes;
+	index_options.warm_bytes = options.warm_memory;
 	index_options.mapper = BoundPassMapper();
 	std::vector<uint16_t> data_files;
 	std::vector<uint16_t> marked_removed;
@@ -362,12 +623,31 @@ std::unique_ptr<OpenedPages> OpenBackupPages(const OpenedHeaders &headers, const
 	// By id, as a pass orders its extents.
 	index_options.data_files = data_files;
 	std::sort(index_options.data_files.begin(), index_options.data_files.end());
+	// Spec 087: an uncompressed TDE backup -- a data file's SFIN names its DEK (D10), and no family is a
+	// container (the server decrypts pages before it compresses them, E4c) -- is indexed with its DEK from the
+	// start, and never from its encrypted allocation bitmaps (review of 087).
+	const bool any_container =
+		std::any_of(pages->streams.begin(), pages->streams.end(), [](const FamilyStream &s) { return s.container; });
+	for (const auto &file : set.files) {
+		if (file.type == 'D' && file.tde && !any_container) {
+			index_options.encrypted_pages = true;
+			if (!options.tde_key) {
+				throw FormatError("backup file \"" + first +
+								  "\" is of a TDE database (its DEK wrapped by the certificate " +
+								  ThumbprintHex(file.tde_thumbprint) +
+								  "): its pages need the certificate's key, a mssql_backup_key secret");
+			}
+			index_options.page_key = options.tde_key(file.tde_thumbprint, file.wrapped_dek);
+			break;
+		}
+	}
 	try {
 		pages->index = BuildPageIndex(pages->streams, index_options);
 		// D12: a page the differential does not carry is its full's; liveness is then the overlaid
 		// allocation pages' (the map below reads them through the index), never the full's alone -- a
 		// naive overlay doubled every row after a shrink (E2 apply_diff).
 		pages->index.SetBase(options.base);
+		ApplyTde(pages->index, options, first);
 		// A file marked removed (SFIN flag 0x20, a hint: DatabaseFile::marked_removed) is one only when
 		// the backup carries no page 0 of it -- asked as an expected page, so a searched pass is mapped
 		// rather than trusted --; else it is a live file, read as any other (its id reused by a later ADD
@@ -403,10 +683,34 @@ static std::string WithoutPrefix(const FormatError &e) {
 	return why;
 }
 
-OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base)
-	: headers_(std::move(headers)), base_(std::move(base)) {}
+OpenedBackup::OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base, bool strict_layout)
+	: headers_(std::move(headers)), base_(std::move(base)), strict_layout_(strict_layout) {}
 
-bool OpenedBackup::EnsureTables(ClientContext &context) {
+bool SweepSetting(ClientContext &context) {
+	return MSSQLSettingBool(context, "mssql_backup_sweep");
+}
+
+//! Spec 097 task 6: a remote file's cache block as DuckDB's external file cache fetches it (its setting), by which a
+//! searched pass counts what its reads touched.
+static uint64_t RegionBytes(ClientContext &context) {
+	Value value;
+	if (context.TryGetCurrentSetting("external_file_cache_remote_max_block_size", value) && !value.IsNull()) {
+		return value.GetValue<uint64_t>();
+	}
+	return 0;
+}
+
+void OpenedBackup::SweepBuilt(ClientContext &context, bool sweep) {
+	// Its passes and its full's (SweepablePasses).
+	if (sweep) {
+		SweepSearchedPasses(context, pages_->index);
+	} else {
+		// Between statements: what the statements before read, half a pass's cache blocks, sweeps the rest.
+		SweepWhenWanted(pages_->index, std::vector<ExtentId>());
+	}
+}
+
+bool OpenedBackup::EnsureTables(ClientContext &context, bool sweep) {
 	std::unique_lock<std::mutex> guard(lock_);
 	while (building_) {
 		// Another statement builds them: wait for it in slices, so an interrupt still ends this one.
@@ -416,20 +720,58 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		}
 	}
 	if (tables_) {
+		guard.unlock();
+		SweepBuilt(context, sweep);
 		return false;
 	}
 	building_ = true;
 	guard.unlock();
 	std::unique_ptr<OpenedPages> pages;
 	std::unique_ptr<BootstrapTables> tables(new BootstrapTables());
+	Thumbprint dek_thumbprint{};
+	std::shared_ptr<const ContentKey> dek_key;
 	try {
 		OpenPagesOptions options;
+		// Spec 097 D1 / D2: a container's passes searched by resync unless the backup was opened strict.
+		options.trust_layout = !strict_layout_;
+		// Spec 097 (owner, 2026-12-01): and under strict_layout every page read through a container verified.
+		options.verify_checksums = strict_layout_;
+		// Spec 097 task 5 (owner, 2026-12-02): the blocks the searches place are kept lazily as their samples, as many
+		// as 1/64 of DuckDB's memory limit holds (16 MB of 1 GB: ~100 K blocks, 6.5 GB of a pass at one a block),
+		// thinned over the pass past it; the entry's estimate counts them as the next statement opens it (Reweigh), so
+		// the buffer pool can evict the entry. With no limit (memory_limit -1) the search's own cap (PassSearch's
+		// MAX_SAMPLES): a share of no limit is none.
+		const idx_t max_memory = BufferManager::GetBufferManager(context).GetMaxMemory();
+		options.search_memory = max_memory == NumericLimits<idx_t>::Maximum() ? 0 : max_memory / 64;
+		// Spec 097 task 10 (item 4): a ranked pass's GAM warm-up brings at most 1/16 of the operator budget into the
+		// file layer's cache ahead of its chain at once -- blocks the buffer pool may evict, which the chain reads
+		// again right after. The samples above stay on memory_limit: they are the entry's, which every connection reads
+		// (spec 099 D9, DQ-6); the warm-up is this statement's.
+		const idx_t budget = mssql::OperatorBudget(context);
+		options.warm_memory = budget == NumericLimits<idx_t>::Maximum() ? 0 : budget / 16;
 		if (base_) {
-			// A differential: its full's stages first (the statement's binding names both backups).
-			base_->EnsureTables(context);
+			// A differential: its full's stages first (the statement's binding names both backups). Spec 090 C2a: a log
+			// version's, the version before it on its path; its data section over its base's pages.
+			base_->EnsureTables(context, sweep);
 			options.base = &base_->Pages().index;
+			options.log_extents = IsLogVersion();
 		}
+		const std::string path = headers_->Path(headers_->families.front()->file);
+		// The DEK kept for this build, published with its stages when the build succeeds (review of #692: a build that
+		// failed after the unwrap left its origin behind, and a rebuild freed the key a concurrent check read).
+		options.tde_key = [&context, path, &dek_thumbprint, &dek_key](const Thumbprint &thumbprint,
+																	  const std::vector<uint8_t> &wrapped) {
+			auto key = SelectContentKey(context, path, thumbprint, wrapped, "a backup of a TDE database, its DEK");
+			dek_thumbprint = thumbprint;
+			dek_key = key;
+			return key;
+		};
+		options.region_bytes = RegionBytes(context);
 		pages = OpenBackupPages(*headers_, options);
+		if (sweep) {
+			// Before the boot page: the catalog's reads then find every block placed, and fetched.
+			SweepSearchedPasses(context, pages->index);
+		}
 		try {
 			Page boot_page;
 			pages->store->ReadLive(1, 9, boot_page, "the boot page");
@@ -447,11 +789,279 @@ bool OpenedBackup::EnsureTables(ClientContext &context) {
 		throw;
 	}
 	guard.lock();
+	if (dek_key && !tde_dek_held_.load(std::memory_order_acquire)) {
+		tde_dek_thumbprint_ = dek_thumbprint;
+		tde_dek_key_ = std::move(dek_key);
+		tde_dek_held_.store(true, std::memory_order_release);
+	}
 	pages_ = std::move(pages);
 	tables_ = std::move(tables);
 	building_ = false;
 	built_.notify_all();
 	return true;
+}
+
+const LogMap &OpenedBackup::TailMap(ClientContext &context) const {
+	Fuzzy(context);	 // builds it, or throws why the tail is not read
+	std::lock_guard<std::mutex> guard(fuzzy_lock_);
+	return *log_map_;
+}
+
+//! a before b (an Lsn orders by operator<= alone).
+static bool Less(const Lsn &a, const Lsn &b) {
+	return !(b <= a);
+}
+
+bool OpenedBackup::IsLogVersion() const {
+	return base_ && headers_->Set().kind == BackupKind::Log;
+}
+
+uint64_t RecoveryInput::ChangedPages(uint64_t unit) const {
+	if (summaries.size() == 1) {
+		return summaries.front()->ChangedPages(unit);
+	}
+	// The files' sketches united (review of #814): a page changed in many log backups, or in the overlap of the first
+	// with its base's tail, is counted once; bounded by the row changes, as one summary's estimate is.
+	PageSketch pages;
+	uint64_t row_changes = 0;
+	for (const FuzzySummary *s : summaries) {
+		auto it = s->units.find(unit);
+		if (it != s->units.end()) {
+			pages.Merge(it->second.pages);
+			row_changes += it->second.row_changes;
+		}
+	}
+	return std::min<uint64_t>(pages.Estimate(), row_changes);
+}
+
+RecoveryInput OpenedBackup::RecoveryInputOf(ClientContext &context) const {
+	// The path: the data version first (a full, or a differential: its own tail over its overlay, PR 3), then each log
+	// backup in path order, this one last.
+	std::vector<const OpenedBackup *> path;
+	for (const OpenedBackup *e = this;; e = e->base_.get()) {
+		path.push_back(e);
+		if (!e->IsLogVersion()) {
+			break;
+		}
+	}
+	std::reverse(path.begin(), path.end());
+	RecoveryInput input;
+	for (size_t i = 0; i < path.size(); i++) {
+		const OpenedBackup &e = *path[i];
+		const OpenedHeaders &headers = *e.headers_;
+		const auto &set = headers.Set();
+		const std::string tde = headers.TdeLogRefusal();
+		if (!tde.empty()) {
+			throw FormatError(tde + ": its log cannot be recovered");
+		}
+		input.summaries.push_back(&e.Fuzzy(context));  // the log read whole once, its map with it
+		ChainFile f;
+		f.stream = &headers.families.front()->Stream();
+		f.map = &e.TailMap(context);
+		f.header_bytes = LogBlockHeaderBytes(set.software_major);
+		if (path.size() > 1) {
+			// D12, *One record stream*: a log backup from the file before it's LastLSN (the first overlaps its base's
+			// tail), each file to its own LastLSN.
+			f.from = i == 0 ? Lsn() : path[i - 1]->headers_->Set().last_lsn;
+			f.until = set.last_lsn;
+		}
+		input.files.push_back(f);
+	}
+	const auto &data = path.front()->headers_->Set();
+	input.bounds.first = data.first_lsn;
+	input.bounds.last = headers_->Set().last_lsn;
+	input.bounds.checkpoint = data.checkpoint_lsn;
+	input.map = path.size() == 1 ? input.files.front().map : &ChainMap(context, path);
+	return input;
+}
+
+const LogMap &OpenedBackup::ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const {
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		if (chain_map_) {
+			return *chain_map_;
+		}
+	}
+	std::vector<const LogMap *> maps;
+	std::vector<Lsn> from;
+	for (size_t i = 0; i < path.size(); i++) {
+		maps.push_back(&path[i]->TailMap(context));
+		from.push_back(i == 0 ? Lsn() : path[i - 1]->headers_->Set().last_lsn);
+	}
+	std::unique_ptr<LogMap> merged(new LogMap(MergeChainMaps(maps, from)));
+	std::unordered_map<uint64_t, std::pair<uint64_t, Lsn>> carried;	 // page -> the unit and m_lsn its copy says
+	// The pages a log backup's data section carries (BULK_LOGGED): no record of its log lays them out (measured on
+	// bulk_logged: no FORMAT_PAGE nor row record of its 113 data pages), so the copy is their layout -- their unit the
+	// one its header names, at its m_lsn -- unless a later record lays them out again (097, 2026-12-18): a page an
+	// earlier FORMAT_PAGE gave another unit is the bulk operation's now. Its allocation pages are none of a unit's.
+	for (size_t i = 1; i < path.size(); i++) {
+		const PageIndex &index = path[i]->pages_->index;
+		const auto &set = path[i]->headers_->Set();
+		const std::string name = path[i]->headers_->Path(path[i]->headers_->families.front()->file);
+		std::vector<uint8_t> bytes;
+		for (size_t p = 0; p < index.PassCount(); p++) {
+			index.Pass(p).map.ForEachExtent([&](const ExtentId &extent) {
+				for (uint32_t unit = 0; unit < 8; unit++) {
+					const uint32_t page = extent.extent * 8 + unit;
+					PageLocation at;
+					if (!index.LocateOwn(extent.file, page, at) || !index.ReadPage(extent.file, page, bytes) ||
+						bytes.size() != PAGE_SIZE) {
+						continue;
+					}
+					const PageHeader header = ReadPageHeader(bytes.data());
+					if (header.version != 1 || header.page_id.file != extent.file || header.page_id.page != page) {
+						continue;  // a zero unit: no page of the extent there
+					}
+					if (!(header.lsn <= set.last_lsn)) {
+						// D12: a copy is the page as at its log backup's end; one past it would hold changes after its
+						// version (assumed never, measured on bulk_logged): its version refused, named.
+						throw FormatError("backup file \"" + name + "\": page " + header.page_id.ToString() +
+										  " of its data section is at LSN " + header.lsn.ToDecimal() +
+										  ", past the log backup's LastLSN " + set.last_lsn.ToDecimal());
+					}
+					if (Less(header.lsn, set.first_lsn)) {
+						// A page of a carried extent its bulk operation did not write (a whole extent is copied): its
+						// copy is the page as it was, not a layout of this log backup's (review of C2a).
+						continue;
+					}
+					const uint8_t type = header.type;
+					if (type != 1 && type != 2 && type != 3 && type != 4 && type != 10) {
+						continue;  // an allocation page (GAM, SGAM, PFS, DCM, BCM, the file header): no unit's
+					}
+					LogFormat f;
+					f.unit = header.AllocationUnit();
+					f.lsn = header.lsn;
+					f.rowless = type == 2 || type == 10;  // an index page above the leaves or of a nonclustered index
+					const uint64_t key = static_cast<uint64_t>(extent.file) << 32 | page;
+					auto it = merged->formats.find(key);
+					if (it == merged->formats.end() || !(f.lsn <= it->second.lsn)) {
+						merged->formats[key] = f;
+						if (!f.rowless) {
+							carried[key] = std::make_pair(f.unit, f.lsn);
+						}
+					}
+				}
+			});
+		}
+	}
+	// A page a later record laid out again (its format no longer the copy's) is that record's, not the copy's.
+	std::unordered_map<uint64_t, std::vector<PagePointer>> extents;
+	std::unordered_map<uint64_t, std::pair<Lsn, PagePointer>> newest;  // unit -> its newest carried page
+	for (const auto &c : carried) {
+		auto f = merged->formats.find(c.first);
+		if (f != merged->formats.end() && f->second.unit == c.second.first && c.second.second <= f->second.lsn &&
+			f->second.lsn <= c.second.second) {
+			PagePointer p;
+			p.file = static_cast<uint16_t>(c.first >> 32);
+			p.page = static_cast<uint32_t>(c.first);
+			extents[c.second.first].push_back(p);
+			auto n = newest.find(c.second.first);
+			if (n == newest.end() || Less(n->second.first, c.second.second)) {
+				newest[c.second.first] = std::make_pair(c.second.second, p);
+			}
+		}
+	}
+	// A transaction open at the version's end that allocated for a unit whose carried pages it may have written (one at
+	// or after its BEGIN; with no BEGIN on the path, the base's FirstLSN): a minimally logged write leaves no record to
+	// undo it by (097), so the unit is unrecoverable, named. Allocation records carry their transaction (review of
+	// C2a).
+	std::map<uint64_t, std::string> unsafe;
+	for (const auto &t : merged->transactions) {
+		if (!t.second.Open()) {
+			continue;
+		}
+		auto allocated = merged->allocating.find(t.first);
+		if (allocated == merged->allocating.end()) {
+			continue;
+		}
+		const Lsn begin = t.second.begin.IsZero() ? path.front()->headers_->Set().first_lsn : t.second.begin;
+		for (uint64_t u : allocated->second) {
+			auto n = newest.find(u);
+			if (n == newest.end() || Less(n->second.first, begin) || unsafe.count(u)) {
+				continue;
+			}
+			unsafe.emplace(u, "page " + n->second.second.ToString() +
+								  ", written by a minimally logged operation (a log " +
+								  "backup's data section) at LSN " + n->second.first.ToDecimal() +
+								  ", may hold rows of a transaction open at the version's end (begun at " +
+								  begin.ToDecimal() + ", it allocated for the table), which no record lets undo");
+		}
+	}
+	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(
+		BufferManager::GetBufferManager(*context.db),
+		"backup file \"" + headers_->Path(headers_->families.front()->file) + "\": its log version's path"));
+	memory->Hold(merged->MemoryBytes() + carried.size() * 16);
+	std::lock_guard<std::mutex> guard(chain_lock_);
+	if (!chain_map_) {
+		chain_map_ = std::move(merged);
+		chain_extents_ = std::move(extents);
+		chain_unsafe_ = std::move(unsafe);
+		chain_memory_ = std::move(memory);
+	}
+	return *chain_map_;
+}
+
+namespace {
+//! What ShowingOf holds of a page while it judges a pass: its copy's state and LSN, in a hash map.
+constexpr uint64_t SHOWING_PAGE_BYTES = 64;
+}  // namespace
+
+uint64_t OpenedBackup::ShowingPageBudget(ClientContext &context) {
+	// With no limit (memory_limit -1) no bound: a share of no limit is none (review: a sixteenth of it was reserved).
+	// The statement's operator budget (spec 099 D9).
+	const idx_t budget = mssql::OperatorBudget(context);
+	if (budget == NumericLimits<idx_t>::Maximum()) {
+		return 0;
+	}
+	return std::max<uint64_t>(16ull << 20, budget / 16) / SHOWING_PAGE_BYTES;
+}
+
+std::function<void(uint64_t)> OpenedBackup::ShowingHold(ClientContext &context, ReservedBytes &memory) {
+	return [&context, &memory](uint64_t bytes) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		memory.Hold(bytes);
+	};
+}
+
+UnitRecords OpenedBackup::UnitRecordsOf(ClientContext &context) const {
+	const LogMap &map = TailMap(context);
+	return [this, &context, &map](const std::vector<uint64_t> &units,
+								  const std::function<void(const LogRecord &)> &each) {
+		const auto &family = *headers_->families.front();
+		ReservedBytes memory(BufferManager::GetBufferManager(context), "backup file \"" + headers_->Path(family.file) +
+																		   "\": a table's log records for its status");
+		memory.Hold(MapRecordCursor::MemoryBound(false));  // the judgement's own memory its caller holds (ShowingHold)
+		MapRecordCursor cursor(family.Stream(), map, LogBlockHeaderBytes(headers_->Set().software_major), units, false);
+		LogRecord r;
+		uint64_t read = 0;
+		while (cursor.Next(r)) {
+			if (++read % SHOWING_POLL_RECORDS == 0 && context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			each(r);
+		}
+	};
+}
+
+RecordStream OpenedBackup::TailRecordsOf(ClientContext &context) const {
+	return [this, &context](const std::function<void(const LogRecord &)> &each) {
+		const auto &family = *headers_->families.front();
+		ReservedBytes memory(BufferManager::GetBufferManager(context),
+							 "backup file \"" + headers_->Path(family.file) + "\": its log tail for its status");
+		memory.Hold(LOG_CURSOR_BYTES);	// the judgement's own memory its caller holds (ShowingHold)
+		LogTailReader tail(family.Stream(), family.layout, LogBlockHeaderBytes(headers_->Set().software_major));
+		LogTailCursor cursor(tail);
+		LogRecord r;
+		uint64_t read = 0;
+		while (cursor.Next(r)) {
+			if (++read % SHOWING_POLL_RECORDS == 0 && context.IsInterrupted()) {
+				throw InterruptException();
+			}
+			each(r);
+		}
+	};
 }
 
 const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) const {
@@ -472,12 +1082,19 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	if (!fuzzy_error_.empty()) {
 		throw FormatError(fuzzy_error_);
 	}
+	const std::string tde = headers_->TdeLogRefusal();
+	if (!tde.empty()) {
+		// Spec 087 D9: not parsed, so its fuzzy status is unknown -- said by name, kept like any tail's error.
+		fuzzy_error_ = tde + ": its fuzzy status is unknown";
+		throw FormatError(fuzzy_error_);
+	}
 	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
 	const auto &family = *headers_->families.front();
 	std::unique_ptr<ReservedBytes> memory(
-		new ReservedBytes(BufferManager::GetBufferManager(context),
+		new ReservedBytes(BufferManager::GetBufferManager(*context.db),
 						  "backup file \"" + headers_->Path(family.file) + "\": its log tail's summary"));
 	std::unique_ptr<FuzzySummary> summary;
+	std::unique_ptr<LogMap> map(new LogMap());
 	fuzzy_building_ = true;
 	guard.unlock();
 	try {
@@ -487,13 +1104,15 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 			// The cursor's chunk first, then the summary as it grows (D17; review of #591: built on the heap
 			// before anything charged for it). A log backup's whole log is read here: Ctrl-C ends it.
 			memory->Hold(LOG_CURSOR_BYTES);
-			summary.reset(new FuzzySummary(SummarizeLogTail(tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn,
-															[&context, &memory](uint64_t bytes) {
-																if (context.IsInterrupted()) {
-																	throw InterruptException();
-																}
-																memory->Hold(LOG_CURSOR_BYTES + bytes);
-															})));
+			summary.reset(new FuzzySummary(SummarizeLogTail(
+				tail, set.first_lsn, set.last_lsn, set.checkpoint_lsn,
+				[&context, &memory](uint64_t bytes) {
+					if (context.IsInterrupted()) {
+						throw InterruptException();
+					}
+					memory->Hold(LOG_CURSOR_BYTES + bytes);
+				},
+				map.get())));
 		} catch (FileChangedError &e) {
 			// A short read: the file changed under the statement, which may not hold for the next one. Not kept.
 			throw FileChangedError("backup file \"" + headers_->Path(family.file) +
@@ -507,7 +1126,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 			guard.unlock();
 			throw FormatError(why);
 		}
-		memory->Hold(summary->MemoryBytes());  // the cursor gone
+		memory->Hold(summary->MemoryBytes() + map->MemoryBytes());	// the cursor gone
 	} catch (...) {
 		guard.lock();
 		fuzzy_building_ = false;
@@ -516,6 +1135,7 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	}
 	guard.lock();
 	fuzzy_ = std::move(summary);
+	log_map_ = std::move(map);
 	fuzzy_memory_ = std::move(memory);
 	fuzzy_building_ = false;
 	fuzzy_built_.notify_all();
@@ -525,55 +1145,761 @@ const FuzzySummary &OpenedBackup::Fuzzy(ClientContext &context, bool *built) con
 	return *fuzzy_;
 }
 
-bool OpenedBackup::HoldsTailReservation() const {
-	std::lock_guard<std::mutex> guard(fuzzy_lock_);
-	return fuzzy_memory_ != nullptr;
+bool OpenedBackup::HoldsReservations() const {
+	{
+		std::lock_guard<std::mutex> guard(fuzzy_lock_);
+		if (fuzzy_memory_) {
+			return true;
+		}
+	}
+	for (ColumnstoreSlot *slot : {&columnstore_, &recovered_columnstore_}) {
+		std::lock_guard<std::mutex> guard(slot->lock);
+		if (slot->memory) {
+			return true;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		if (chain_memory_) {
+			return true;
+		}
+	}
+	std::lock_guard<std::mutex> guard(recovery_lock_);
+	if (recovery_memory_) {
+		return true;
+	}
+	std::lock_guard<std::mutex> tables(tables_memory_lock_);
+	return tables_memory_ != nullptr;
+}
+
+//! An upper bound of what reading a clustered columnstore's metadata holds at once (D17: reserved before it is read,
+//! the review of #719): its three base tables read side by side, each as decoded rows -- a value per column of every
+//! record its pages can hold, at the record's least size (its header, fixed part, column count and null bitmap) --
+//! with their pages' bytes for the values' heap, and the window of extents its read holds (32 at most). The pages are
+//! counted from the tables' IAM chains (their IAM pages only), walked side by side. A table the bootstrap tables
+//! cannot place, or whose chain lists more pages than the backup carries, counts nothing: its read throws, named.
+static uint64_t ColumnstoreReadBound(const PageStore &store, const BootstrapTables &tables) {
+	constexpr uint64_t EXTENT_BYTES = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+	const char *const names[] = {"syscsrowgroups", "syscscolsegments", "syscsdictionaries"};
+	uint64_t bounds[3] = {0, 0, 0};
+	std::vector<std::function<void()>> jobs;
+	for (size_t k = 0; k < 3; k++) {
+		jobs.push_back([&, k]() {
+			try {
+				const SysObject *object = tables.SystemObject(names[k]);
+				if (!object) {
+					return;
+				}
+				const RowsetLayout layout = tables.BaseLayout(object->id);
+				const SysAllocUnit *unit = tables.FindInRowUnit(layout.rowset_id);
+				if (!unit) {
+					return;
+				}
+				const AuPages chain = ReadIamChain(store, unit->first_iam, unit->auid);
+				const uint64_t pages = chain.PageCount();
+				if (pages > store.PageCapacity()) {
+					return;	 // the read refuses it by name (UnitPages)
+				}
+				uint64_t fixed_end = 4;
+				for (const auto &c : layout.columns) {
+					fixed_end = std::max<uint64_t>(fixed_end, c.offset > 0 ? static_cast<uint64_t>(c.offset) + 1 : 0);
+				}
+				const uint64_t least = fixed_end + 2 + (layout.columns.size() + 7) / 8;
+				const uint64_t rows = pages * (PAGE_SIZE / least + 1);
+				uint64_t extents = chain.single_pages.empty() ? 0 : 1;
+				for (const auto &run : chain.extents) {
+					extents += run.count;
+				}
+				bounds[k] = pages * PAGE_SIZE +
+							rows * (sizeof(SystemRow) + layout.columns.size() * sizeof(SystemValue)) +
+							std::min<uint64_t>(32, extents) * EXTENT_BYTES;
+			} catch (FormatError &) {
+				return;	 // raised by the read itself, named
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	return bounds[0] + bounds[1] + bounds[2];
+}
+
+std::shared_ptr<const columnstore::ColumnstoreMetadata> OpenedBackup::Columnstore(ClientContext &context, bool *built,
+																				  const RecoveredBackup *stage) const {
+	if (built) {
+		*built = false;
+	}
+	ColumnstoreSlot &slot = stage ? recovered_columnstore_ : columnstore_;
+	std::unique_lock<std::mutex> guard(slot.lock);
+	while (slot.building) {
+		// Another statement reads it: wait for it in slices, so an interrupt still ends this one.
+		slot.built.wait_for(guard, std::chrono::milliseconds(100));
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	}
+	if (slot.metadata) {
+		return slot.metadata;
+	}
+	if (!slot.error.empty()) {
+		throw FormatError(slot.error);
+	}
+	if (!pages_ || !tables_) {
+		throw InternalException("backup: the columnstore metadata asked of an entry with no pages (EnsureTables)");
+	}
+	// The stage's pages and tables: restore mode's catalog, the rowgroups a tail's tuple mover made among them.
+	const PageStore &store = stage ? *stage->store : *pages_->store;
+	const BootstrapTables &tables = stage ? *stage->tables : *tables_;
+	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
+	std::unique_ptr<ReservedBytes> memory(
+		new ReservedBytes(BufferManager::GetBufferManager(*context.db),
+						  "backup file \"" + headers_->Path(headers_->families.front()->file) +
+							  "\": its columnstore metadata" + (stage ? " as recovered" : "")));
+	std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+	slot.building = true;
+	guard.unlock();
+	try {
+		try {
+			// Reserved before it is read (D17): a bound from the tables' page counts, then what is kept.
+			memory->Hold(ColumnstoreReadBound(store, tables));
+			metadata = std::make_shared<const columnstore::ColumnstoreMetadata>(
+				columnstore::ColumnstoreMetadata::Read(store, tables, true));
+		} catch (FileChangedError &) {
+			throw;	// the file changed under the statement, which may not hold for the next one: not kept
+		} catch (PendingPageError &) {
+			throw;	// the scan's policy decides, statement by statement: not kept
+		} catch (ZeroCopyError &) {
+			throw;	// likewise (the review of #719: a FormatError, so it was kept for the entry's life)
+		} catch (FormatError &e) {
+			guard.lock();
+			slot.error = e.what();	// the metadata does not change under the entry: told again, not read
+			guard.unlock();
+			throw;
+		}
+		memory->Hold(metadata->MemoryBytes());	// memory the pool cannot give: refused by name, nothing kept
+	} catch (...) {
+		guard.lock();
+		slot.building = false;
+		slot.built.notify_all();
+		throw;
+	}
+	guard.lock();
+	slot.metadata = std::move(metadata);
+	slot.memory = std::move(memory);
+	slot.building = false;
+	slot.built.notify_all();
+	if (built) {
+		*built = true;
+	}
+	return slot.metadata;
 }
 
 void PutInCache(ObjectCache &cache, const std::string &key, const shared_ptr<OpenedBackup> &backup) {
 	// A summary the entry still holds reserved is weighed in first, so the cache's reservation counts it, and
 	// given back after (review: an entry put by a later statement, an attached one with the setting turned
 	// back on, was charged twice).
-	const bool holds = backup->HoldsTailReservation();
+	const bool holds = backup->HoldsReservations();
 	if (holds) {
 		backup->Reweigh();
 	}
 	cache.Put(key, backup);
 	if (holds) {
-		backup->ReleaseTailReservation();
+		backup->ReleaseReservations();
 	}
 }
 
-void OpenedBackup::ReleaseTailReservation() const {
-	std::unique_ptr<ReservedBytes> memory;
+uint64_t RecoveredBackup::MemoryBytes() const {
+	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + pages.allocated.size() * 32 +
+					 pages.owner.size() * 40 + pages.laid_out_at.size() * 48 + pages.rowless.size() * 32 +
+					 pages.laid_out.size() * 24 + units.size() * 32;
+	for (const auto &f : pages.formatted) {
+		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
+	}
+	if (tables) {
+		// As the entry's estimate counts the copies' (Reweigh), and a table's description in the model.
+		bytes += (tables->allocation_units.size() + tables->rowsets.size() + tables->objects.size() +
+				  tables->columns.size() + tables->rscols.size()) *
+				 256;
+	}
+	if (model) {
+		bytes += (model->tables.size() + model->indexed_views.size()) * 4096;
+	}
+	if (rows) {
+		bytes += rows->units.size() * 160 + rows->defining.size() * 96 + rows->guarded.size() * 160;
+	}
+	for (const auto &u : unrecoverable) {
+		bytes += 64 + u.second.capacity();
+	}
+	for (const auto &u : guarded) {
+		bytes += 64 + u.second.capacity();
+	}
+	return bytes + untouched.size() * 32;
+}
+
+bool KeepsFromRecovery(const RecoveredBackup &s, uint64_t unit) {
+	if (s.guarded.count(unit)) {
+		return !s.untouched.count(unit);
+	}
+	return !s.units.count(unit);
+}
+
+uint64_t RecoveredTable::MemoryBytes() const {
+	uint64_t bytes = sizeof(*this) + pages.pages.size() * (PAGE_SIZE + 64) + (spilled ? spilled->IndexBytes() : 0);
+	for (const auto &f : pages.formatted) {
+		bytes += 64 + f.second.capacity() * sizeof(PagePointer);
+	}
+	for (const auto &u : unrecoverable) {
+		bytes += 64 + u.second.size();
+	}
+	return bytes;
+}
+
+//! Spec 090 D11 step 1.5b: what a page's state under recovery holds on the heap at most (its records as strings, its
+//! header: about 1.5 pages measured on long_tail, up to 3 for short rows: review).
+static constexpr uint64_t PAGE_STATE_BYTES = 24ull << 10;
+//! Spec 090 PR 4c (D9 as amended): a PAGE-compressed unit's page holds its records in ROW form, about twice the PAGE
+//! form on E26's p_c (a dictionary symbol for a long value expands more): its state taken at twice the estimate.
+static constexpr uint64_t PAGED_PAGE_STATE_BYTES = 2 * PAGE_STATE_BYTES;
+
+std::shared_ptr<const RecoveredTable> OpenedBackup::RecoveredTableOf(
+	ClientContext &context, const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t, bool *built,
+	bool pages) const {
+	if (built) {
+		*built = false;
+	}
+	std::vector<uint64_t> key;
+	for (const auto &u : t.units) {
+		if (stage->rows && stage->rows->units.count(u.unit.auid)) {
+			key.push_back(u.unit.auid);
+		}
+	}
+	std::sort(key.begin(), key.end());
+	key.erase(std::unique(key.begin(), key.end()), key.end());
+	if (key.empty()) {
+		return nullptr;	 // recovery plans none of its units: read as copied
+	}
+	const std::vector<uint64_t> base = BaseUnitsOf(t);
+	for (uint64_t u : base) {
+		if (stage->guarded.count(u) && KeepsFromRecovery(*stage, u)) {
+			// A unit guarded and changed by the tail: the table is read as copied whatever its other units' recovery
+			// would say (BindCoverage), so none of them is recovered (spec 090 PR 4: a clustered columnstore whose
+			// delete bitmap, of no layout its catalog describes, the tail changed).
+			return nullptr;
+		}
+	}
+	const std::string path = headers_->Path(headers_->families.front()->file);
+	const std::string what = "backup file \"" + path + "\": the recovery of " + t.schema_name + "." + t.name;
+	std::unique_lock<std::mutex> guard(recovery_lock_);
+	while (tables_building_.count(key)) {
+		recovery_built_.wait_for(guard, std::chrono::milliseconds(100));
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	}
+	auto live = live_tables_.find(key);
+	if (live != live_tables_.end()) {
+		if (auto table = live->second.lock()) {
+			return table;  // a statement holds it, its pages with it
+		}
+		live_tables_.erase(live);
+	}
+	auto found = recovered_tables_.find(key);
+	const bool known = found != recovered_tables_.end();  // read under recovery_lock_ (review of step 1.5b: a race)
+	bool copied = known && found->second->unrecoverable.size() == key.size();
+	for (size_t i = 0; known && !copied && i < base.size(); i++) {
+		// BindCoverage's rule: a base unit given up -- by the table's recovery or the stage's --, guarded and changed
+		// by the tail, or not planned (KeepsFromRecovery) makes the table read as copied; with its verdict known
+		// nothing else is asked of it.
+		const uint64_t u = base[i];
+		copied = found->second->unrecoverable.count(u) || stage->unrecoverable.count(u) || KeepsFromRecovery(*stage, u);
+	}
+	if (known && (!pages || copied)) {
+		// The verdict alone: a listing's status, or a table read as copied -- one of its base units recovery could not
+		// make exact (D7) or does not cover (BindCoverage), or none of its units -- whose pages no scan asks for
+		// (review of #743: a table with one unit given up of several, or one guarded, was recovered again at every
+		// bind).
+		return found->second;
+	}
+	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
+	std::unique_ptr<ReservedBytes> memory(new ReservedBytes(BufferManager::GetBufferManager(*context.db), what));
+	auto out = std::make_shared<RecoveredTable>();
+	out->stage = stage;
+	std::shared_ptr<const RecoveredTable> found_verdict;  // what the entry keeps of it
+	tables_building_.insert(key);
+	guard.unlock();
+	try {
+		try {
+			// Spec 090 C2a: a log version's, its path's files (D12, one record stream).
+			const RecoveryInput input = RecoveryInputOf(context);
+			const LogMap &map = *input.map;
+			const PageStore &store = *pages_->store;
+			const TailBounds &bounds = input.bounds;
+			RecoveryPlan plan;
+			for (uint64_t u : key) {
+				plan.units[u] = stage->rows->units.at(u);
+			}
+			plan.defining = stage->rows->defining;
+			std::vector<uint64_t> read = key;
+			for (const auto &d : plan.defining) {
+				read.push_back(d.first);
+			}
+			const uint64_t reading = ChainRecordCursor::MemoryBound(false);	 // its sources' blocks, before it reads
+			memory->Hold(reading);
+			const auto cursor = input.Cursor(read, false);
+			const LogRecordSource next = [&cursor](LogRecord &r) { return cursor->Next(r); };
+			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &page_out, bool whatever_allocated) {
+				return whatever_allocated ? store.FetchAsCopied(file, page, page_out)
+										  : store.Fetch(file, page, page_out);
+			};
+			RecoveryContext ctx;
+			ctx.map = &map;
+			ctx.allocated = &stage->pages.allocated;
+			// Step 1.5b: the path by the table's size (owner, 2026-12-07; measured). The pages the tail changed (the
+			// summary's estimate, by unit), their states at PAGE_STATE_BYTES each: within an eighth of the memory
+			// limit, redo in log order on the heap -- no copy of the records, nothing evicted --; past it, the records
+			// redo needs kept by page in DuckDB's buffer-managed memory and the pages redone one at a time (a hot
+			// table's records touch its pages at random: an LRU of their states thrashed), the heap holding the pages
+			// undo may reach.
+			// The instance's: the spilled pages go with the table into the entry (out->spilled), which outlives the
+			// statement and its connection (mssql_reserved_bytes.hpp).
+			BufferManager &buffers = BufferManager::GetBufferManager(*context.db);
+			uint64_t changed = 0;
+			uint64_t changed_bytes = 0;	 // their states' estimate: a PAGE unit's at PAGED_PAGE_STATE_BYTES
+			for (uint64_t u : key) {
+				const uint64_t pages = input.ChangedPages(u);  // estimated (PageSketch), each file's summed
+				changed += pages;
+				changed_bytes += pages * (plan.units.at(u).paged ? PAGED_PAGE_STATE_BYTES : PAGE_STATE_BYTES);
+			}
+			// MSSQL_TEST_BACKUP_BY_PAGE=1 (test-only): by page for every table, so the suites run through it too
+			// (read once per process).
+			static const bool forced = [] {
+				const char *v = std::getenv("MSSQL_TEST_BACKUP_BY_PAGE");
+				return v && std::string(v) == "1";
+			}();
+			// Past an eighth of the operator budget (spec 099 D9, the external hash join's analogue).
+			const uint64_t budget = mssql::OperatorBudget(context);
+			const bool by_page = forced || changed_bytes > std::max<uint64_t>(16ull << 20, budget / 8);
+			std::unique_ptr<RecoverySpill> spill;
+			if (by_page) {
+				// Its buckets as many as keep one bucket's pages' states within budget: a page's records are streamed,
+				// so a page changed ten million times costs its state alone (review).
+				spill.reset(new RecoverySpill(buffers, budget, changed_bytes));
+				ctx.spill = spill.get();
+				DUCKDB_LOG_DEBUG(context, "mssql_backup: %s.%s recovered by page (%llu changed pages, %llu buckets)",
+								 t.schema_name, t.name, static_cast<unsigned long long>(changed),
+								 static_cast<unsigned long long>(spill->Buckets()));
+			}
+			auto grow = [&context, &memory, reading](uint64_t bytes) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				memory->Hold(reading + bytes);
+			};
+			RecoveredState state = RecoverRecords(next, fetch, bounds, plan, grow, &ctx);
+			// The recovered pages, rendered, in DuckDB's buffer-managed memory: handed there by RecoverRecords by page,
+			// else rendered from its heap here, each state given back as it goes (a page that did not fit made its unit
+			// unrecoverable: none of its pages kept).
+			std::shared_ptr<SpilledPages> spilled;
+			if (spill) {
+				spilled = spill->Pages();
+			} else {
+				spilled = std::make_shared<SpilledPages>(buffers);
+				std::vector<uint8_t> rendered;
+				for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
+					if (it->second.Render(rendered)) {
+						spilled->Put(it->first, rendered.data(), rendered.size());
+					}
+				}
+				spilled->Seal();
+			}
+			out->spilled = spilled;
+			out->pages.source = std::move(spilled);
+			for (auto &f : state.formatted) {
+				if (std::binary_search(key.begin(), key.end(), f.first)) {
+					out->pages.formatted[f.first] = std::move(f.second);
+				}
+			}
+			if (IsLogVersion()) {
+				// Spec 090 C2a: its units' pages its log backups carry, laid out with no record (as the stage's): a
+				// table's own list is asked before the stage's (RecoveredPages::Formatted), so it holds them too.
+				std::lock_guard<std::mutex> chain(chain_lock_);
+				for (uint64_t u : key) {
+					auto e = chain_extents_.find(u);
+					if (e != chain_extents_.end()) {
+						auto &to = out->pages.formatted[u];
+						to.insert(to.end(), e->second.begin(), e->second.end());
+					}
+					auto unsafe = chain_unsafe_.find(u);
+					if (unsafe != chain_unsafe_.end()) {
+						out->unrecoverable.emplace(u, stage->rows->units.at(u).table + ": " + unsafe->second);
+					}
+				}
+			}
+			for (auto &u : state.unrecoverable) {
+				if (std::binary_search(key.begin(), key.end(), u.first)) {
+					out->unrecoverable.emplace(u.first, std::move(u.second));  // another table's verdict is its own
+				}
+			}
+			out->pages.base = &stage->pages;
+			out->redone = state.redone;
+			out->undone = state.undone;
+			out->open_transactions = state.open_transactions;
+			DUCKDB_LOG_DEBUG(context,
+							 "mssql_backup: %s.%s recovered (%llu records redone, %llu undone, %llu units given up)",
+							 t.schema_name, t.name, static_cast<unsigned long long>(state.redone),
+							 static_cast<unsigned long long>(state.undone),
+							 static_cast<unsigned long long>(out->unrecoverable.size()));
+			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+		} catch (FileChangedError &e) {
+			throw FileChangedError(what + ": " + WithoutPrefix(e));
+		} catch (FormatError &e) {
+			// A page with no copy of its own, or one that does not verify, is not kept (the next statement tries
+			// again). Anything else is this table's alone: its verdict, unrecoverable with why, kept -- the listing,
+			// the ATTACH and the other tables go on (D7; review).
+			if (dynamic_cast<PendingPageError *>(&e) || dynamic_cast<ZeroCopyError *>(&e)) {
+				throw;
+			}
+			const std::string why = what + ": " + WithoutPrefix(e);
+			out->pages = RecoveredPages();
+			out->spilled.reset();
+			out->pages.base = &stage->pages;
+			out->unrecoverable.clear();
+			for (uint64_t u : key) {
+				out->unrecoverable.emplace(u, why);
+			}
+			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+		}
+		// The table's heap reserved while it lives (its own: let go with it, step 1.5b); its verdict kept with the
+		// entry, in the verdicts' one reservation, at their exact sum.
+		memory->Hold(out->MemoryBytes());
+		out->memory = std::move(memory);
+		auto verdict = std::make_shared<RecoveredTable>();
+		verdict->stage = stage;
+		verdict->unrecoverable = out->unrecoverable;
+		verdict->redone = out->redone;
+		verdict->undone = out->undone;
+		verdict->open_transactions = out->open_transactions;
+		std::lock_guard<std::mutex> m(tables_memory_lock_);
+		if (!tables_memory_) {
+			tables_memory_.reset(new ReservedBytes(BufferManager::GetBufferManager(*context.db),
+												   "backup file \"" + path + "\": its recovered tables"));
+		}
+		if (!known) {
+			tables_memory_->Hold(tables_bytes_ + verdict->MemoryBytes());
+			tables_bytes_ += verdict->MemoryBytes();
+		}
+		found_verdict = std::move(verdict);
+	} catch (...) {
+		guard.lock();
+		tables_building_.erase(key);
+		recovery_built_.notify_all();
+		throw;
+	}
+	guard.lock();
+	recovered_tables_[key] = std::move(found_verdict);
+	live_tables_[key] = out;
+	tables_building_.erase(key);
+	recovery_built_.notify_all();
+	if (built) {
+		*built = true;
+	}
+	return out;
+}
+
+std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &context, const CatalogModel &model,
+															   bool *built) const {
+	if (built) {
+		*built = false;
+	}
+	std::unique_lock<std::mutex> guard(recovery_lock_);
+	while (recovery_building_) {
+		// Another statement recovers it: wait for it in slices, so an interrupt still ends this one.
+		recovery_built_.wait_for(guard, std::chrono::milliseconds(100));
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+	}
+	if (recovered_) {
+		return recovered_;
+	}
+	if (!recovery_error_.empty()) {
+		throw FormatError(recovery_error_);
+	}
+	const auto &set = headers_->Set();
+	const auto &family = *headers_->families.front();
+	const std::string path = headers_->Path(family.file);
+	if (set.kind == BackupKind::Log && !IsLogVersion()) {
+		recovery_error_ = "backup file \"" + path + "\": restore mode recovers a data backup's own tail; a log " +
+						  "backup alone is not a state of the database (a log version's path is: spec 090 D12)";
+		throw FormatError(recovery_error_);
+	}
+	const std::string tde = headers_->TdeLogRefusal();
+	if (!tde.empty()) {
+		recovery_error_ = tde + ": its tail cannot be recovered";
+		throw FormatError(recovery_error_);
+	}
+	if (!pages_ || !tables_) {
+		throw InternalException("backup: recovery asked of an entry with no pages (EnsureTables)");
+	}
+	// Made before the build is marked: nothing may throw between the mark and the try that clears it.
+	std::unique_ptr<ReservedBytes> memory(
+		new ReservedBytes(BufferManager::GetBufferManager(*context.db), "backup file \"" + path + "\": its recovery"));
+	auto out = std::make_shared<RecoveredBackup>();
+	recovery_building_ = true;
+	guard.unlock();
+	try {
+		try {
+			// Spec 090 PR 2 (D10), D11: pass 1 recovers the catalog's base tables and the allocation (the IAM pages'
+			// bits, the PFS bytes) -- their records alone, read again through the tail's log map --; the final catalog
+			// is read over them. A table's rows are recovered alone, when a statement binds it (RecoveredTableOf).
+			// Spec 090 C2a: a log version's, its path's files (D12, one record stream).
+			const RecoveryInput input = RecoveryInputOf(context);  // each tail read once, whole, with its summary
+			const LogMap &map = *input.map;
+			memory->Hold(LOG_CURSOR_BYTES);
+			const PageStore &store = *pages_->store;
+			const TailBounds &bounds = input.bounds;
+			uint64_t held = 0;	// what is held beside the state as it grows
+			auto grow = [&context, &memory, &held](uint64_t bytes) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				memory->Hold(LOG_CURSOR_BYTES + held + bytes);
+			};
+			// Each page's state given back as it is rendered; while it runs both forms are reserved for (the state as
+			// it was, the rendered pages as they will be), the estimate taken back to the result's after it.
+			auto render = [&memory, &held](RecoveredState &state, RecoveredPages &into) {
+				memory->Hold(LOG_CURSOR_BYTES + held + state.MemoryBytes() + state.pages.size() * (PAGE_SIZE + 64));
+				std::vector<uint8_t> rendered;
+				// A page that does not fit was made unrecoverable by RecoverTail.
+				for (auto it = state.pages.begin(); it != state.pages.end(); it = state.pages.erase(it)) {
+					if (it->second.Render(rendered)) {
+						into.pages[it->first] = rendered;
+					}
+				}
+				for (auto &f : state.formatted) {
+					auto &to = into.formatted[f.first];
+					to.insert(to.end(), f.second.begin(), f.second.end());
+				}
+				for (const auto &o : state.owner) {
+					into.owner[o.first] = o.second;
+				}
+				for (const auto &o : state.laid_out_at) {
+					into.laid_out_at[o.first] = o.second;
+				}
+				into.laid_out.insert(state.laid_out_iam.begin(), state.laid_out_iam.end());
+				into.rowless.insert(state.rowless.begin(), state.rowless.end());
+				into.allocated = std::move(state.allocated);
+				// Given back once merged: pass 1's state outlives the render for its unrecoverable units only, and
+				// `held` counts the merged copies (review of PR 2: a bulk load's FORMAT_PAGEs, tens of MB,
+				// unaccounted).
+				decltype(state.formatted)().swap(state.formatted);
+				decltype(state.owner)().swap(state.owner);
+				decltype(state.laid_out_at)().swap(state.laid_out_at);
+				decltype(state.laid_out_iam)().swap(state.laid_out_iam);
+				decltype(state.rowless)().swap(state.rowless);
+				decltype(state.allocated)().swap(state.allocated);
+			};
+			// Pass 1: the catalog and the allocation, over the copies.
+			RecoveryPlan catalog_plan = PlanCatalogRecovery(model);
+			std::vector<uint64_t> catalog_units;
+			for (const auto &u : catalog_plan.units) {
+				catalog_units.push_back(u.first);
+			}
+			for (const auto &g : catalog_plan.guarded) {
+				catalog_units.push_back(g.first);  // not recovered, but whether the tail changed its rows is told
+			}
+			held = ChainRecordCursor::MemoryBound(true);  // its sources' blocks, before it reads, beside the state
+			memory->Hold(LOG_CURSOR_BYTES + held);
+			const auto catalog_cursor = input.Cursor(catalog_units, true);
+			const LogRecordSource catalog_next = [&catalog_cursor](LogRecord &r) { return catalog_cursor->Next(r); };
+			const PageFetch fetch = [&store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+				return whatever_allocated ? store.FetchAsCopied(file, page, out) : store.Fetch(file, page, out);
+			};
+			RecoveryContext ctx;
+			ctx.map = &map;
+			RecoveredState catalog = RecoverRecords(catalog_next, fetch, bounds, catalog_plan, grow, &ctx);
+			render(catalog, out->pages);  // pass 1's parsed pages given back as rendered
+			if (IsLogVersion()) {
+				// Spec 090 C2a: the pages its log backups carry, laid out with no record (097's point 1): a unit made
+				// in a bulk-logged window has its IAM page laid out there, so its chain ends before them.
+				std::lock_guard<std::mutex> chain(chain_lock_);
+				for (const auto &u : chain_extents_) {
+					auto &to = out->pages.formatted[u.first];
+					to.insert(to.end(), u.second.begin(), u.second.end());
+				}
+			}
+			// A catalog table pass 1 could not recover -- a unit of it failed, or a guarded one whose rows the tail
+			// changed (one it did not change is exact as copied) -- is read as copied where the DDL guard covers it
+			// (each table's recovery names the tables its changes touch); any other is refused where the final catalog
+			// reads it,
+			// every unit of it (its LOB and row-overflow units too).
+			{
+				const auto defining = PlanDefining(model);
+				std::map<uint64_t, std::string> failed(catalog.unrecoverable.begin(), catalog.unrecoverable.end());
+				for (const auto &g : catalog_plan.guarded) {
+					if (catalog.changed_guarded.count(g.first)) {
+						failed.emplace(g.first, g.second);
+					}
+				}
+				for (const auto &t : model.tables) {
+					if (t.type != "S") {
+						continue;
+					}
+					std::string why;
+					bool covered = false;
+					for (const auto &u : t.units) {
+						auto f = failed.find(u.unit.auid);
+						if (f != failed.end()) {
+							why = why.empty() ? f->second : why;
+							covered = covered || defining.count(u.unit.auid);
+						}
+					}
+					if (why.empty()) {
+						continue;
+					}
+					for (const auto &u : t.units) {
+						if (covered) {
+							out->pages.as_copied.insert(u.unit.auid);
+						} else {
+							out->pages.unrecovered.emplace(u.unit.auid, why);
+						}
+					}
+				}
+			}
+			held = out->pages.pages.size() * (PAGE_SIZE + 64) + out->pages.owner.size() * 40 +
+				   out->pages.laid_out_at.size() * 48;
+			memory->Hold(LOG_CURSOR_BYTES + held);
+			// The final catalog, read through the recovered pages.
+			PageStore over_catalog(pages_->index, *pages_->allocation, &out->pages);
+			Page boot_page;
+			over_catalog.ReadLive(1, 9, boot_page, "the boot page");
+			out->tables.reset(new BootstrapTables(ReadBootstrapTables(over_catalog, ReadBootPage(boot_page))));
+			auto final_model = std::make_shared<CatalogModel>(BuildCatalogModel(
+				over_catalog, *out->tables,
+				[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, CatalogScope()));
+			out->model = final_model;
+			held = out->MemoryBytes();	// the rendered pages and the final catalog, its tables and model
+			memory->Hold(LOG_CURSOR_BYTES + held);
+			// The rows' plan of the final catalog's tables, each recovered alone (RecoveredTableOf). A catalog unit
+			// pass 1 could not recover keeps D10's floor: a change of its rows names the tables it describes
+			// unrecoverable (NoteDefining), so its records are read beside each table's.
+			out->rows.reset(new RecoveryPlan(PlanRecovery(*final_model)));
+			RecoveryPlan &plan = *out->rows;
+			for (auto it = plan.defining.begin(); it != plan.defining.end();) {
+				const bool kept = catalog.unrecoverable.count(it->first) || catalog_plan.guarded.count(it->first);
+				it = kept ? std::next(it) : plan.defining.erase(it);
+			}
+			out->unrecoverable = std::move(catalog.unrecoverable);	// an IAM's unit, a catalog table
+			out->guarded = plan.guarded;
+			for (auto &g : catalog_plan.guarded) {
+				out->guarded.emplace(g.first, std::move(g.second));
+			}
+			// Spec 090 PR 4: a unit guarded for its records alone that the tail holds none of is exact as copied
+			// (KeepsFromRecovery) -- while the final catalog describes its table as RESTORE does: not once pass 1 left
+			// a defining unit as copied (D10's floor, `plan.defining`), whose DDL a table recovered alone would see
+			// (NoteDefining) and one read as copied would not.
+			if (plan.defining.empty()) {
+				for (const RecoveryPlan *p : {&plan, &catalog_plan}) {
+					for (uint64_t u : p->guarded_by_records) {
+						if (!map.units.count(u)) {
+							out->untouched.insert(u);  // no record of it in the tail
+						}
+					}
+				}
+			}
+			for (const auto &u : plan.units) {
+				out->units.insert(u.first);
+			}
+			for (const auto &u : catalog_plan.units) {
+				out->units.insert(u.first);	 // the catalog's own tables, recovered by pass 1
+			}
+			out->redone = catalog.redone;
+			out->undone = catalog.undone;
+			// Spec 089 D2: W, below every transaction recovery undid -- and, for one open with no BEGIN in the tail,
+			// below the tail's start. Spec 090 C2a: a log version's over its path's merged map, its LastLSN its own and
+			// the tail its base's (a transaction open with no BEGIN on the path began before the base's tail).
+			const OpenedBackup *data_version = this;
+			while (data_version->IsLogVersion()) {
+				data_version = data_version->base_.get();
+			}
+			const Lsn tail_start = data_version->headers_->Set().TailStart();
+			out->watermark = set.last_lsn;
+			for (const auto &t : map.transactions) {
+				if (!t.second.Open()) {
+					continue;
+				}
+				out->open_transactions += !t.second.begin.IsZero();
+				const Lsn &first = t.second.begin.IsZero() ? tail_start : t.second.begin;
+				if (first <= out->watermark) {
+					out->watermark = first;
+				}
+			}
+			out->store.reset(new PageStore(pages_->index, *pages_->allocation, &out->pages));
+		} catch (FileChangedError &e) {
+			throw FileChangedError("backup file \"" + path + "\": its log tail: " + WithoutPrefix(e));
+		} catch (FormatError &e) {
+			// The tail and the copies do not change while the files do not: kept, not read again. A page with no copy
+			// of its own, or one that does not verify or decrypt, is not kept (as Columnstore() keeps none):
+			// RecoverTail's CopyOf takes them as pages with no base, so one reaching here is thrown as it is, the next
+			// statement trying again.
+			if (dynamic_cast<PendingPageError *>(&e) || dynamic_cast<ZeroCopyError *>(&e)) {
+				throw;
+			}
+			const std::string why = "backup file \"" + path + "\": its recovery: " + WithoutPrefix(e);
+			guard.lock();
+			recovery_error_ = why;
+			guard.unlock();
+			throw FormatError(why);
+		}
+		memory->Hold(out->MemoryBytes());  // the cursor gone
+	} catch (...) {
+		guard.lock();
+		recovery_building_ = false;
+		recovery_built_.notify_all();
+		throw;
+	}
+	guard.lock();
+	recovered_ = out;
+	recovery_memory_ = std::move(memory);
+	recovery_building_ = false;
+	recovery_built_.notify_all();
+	if (built) {
+		*built = true;
+	}
+	return recovered_;
+}
+
+void OpenedBackup::ReleaseReservations() const {
+	std::unique_ptr<ReservedBytes> tail;
+	std::unique_ptr<ReservedBytes> columnstore;
+	std::unique_ptr<ReservedBytes> recovered_columnstore;
+	std::unique_ptr<ReservedBytes> recovery;
+	std::unique_ptr<ReservedBytes> tables;
+	std::unique_ptr<ReservedBytes> chain;
 	{
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
-		memory = std::move(fuzzy_memory_);
+		tail = std::move(fuzzy_memory_);
 	}
-	// Given back outside the lock (FreeReservedMemory only adjusts a counter).
-}
-
-ReservedBytes::~ReservedBytes() {
-	if (reserved_) {
-		buffers_.FreeReservedMemory(reserved_);
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		chain = std::move(chain_memory_);
 	}
-}
-
-void ReservedBytes::Hold(uint64_t bytes) {
-	const uint64_t target = (bytes + STEP - 1) / STEP * STEP;
-	if (target < reserved_) {
-		buffers_.FreeReservedMemory(reserved_ - target);
-		reserved_ = target;
+	{
+		std::lock_guard<std::mutex> guard(columnstore_.lock);
+		columnstore = std::move(columnstore_.memory);
 	}
-	while (reserved_ < target) {
-		try {
-			buffers_.ReserveMemory(STEP);
-		} catch (OutOfMemoryException &e) {
-			throw OutOfMemoryException("%s (%s) passes what DuckDB's memory_limit leaves: %s", what_,
-									   StringUtil::BytesToHumanReadableString(bytes), ErrorData(e).RawMessage());
-		}
-		reserved_ += STEP;
+	{
+		std::lock_guard<std::mutex> guard(recovered_columnstore_.lock);
+		recovered_columnstore = std::move(recovered_columnstore_.memory);
 	}
+	{
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		recovery = std::move(recovery_memory_);
+	}
+	{
+		std::lock_guard<std::mutex> guard(tables_memory_lock_);
+		tables = std::move(tables_memory_);
+		tables_bytes_ = 0;
+	}
+	// Given back outside the locks (FreeReservedMemory only adjusts a counter).
 }
 
 const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStatement &opened) {
@@ -587,9 +1913,46 @@ const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStateme
 	return tail;
 }
 
+std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
+																			 const OpenedForStatement &opened,
+																			 const RecoveredBackup *stage) {
+	bool built = false;
+	auto metadata = opened.backup->Columnstore(context, &built, stage);
+	if (built && !opened.cache_key.empty()) {
+		// As the tail's summary: the cache's reservation counts it from here, not held twice.
+		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
+	}
+	return metadata;
+}
+
+std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
+														  const CatalogModel &model) {
+	bool built = false;
+	auto recovered = opened.backup->Recovered(context, model, &built);
+	if (built && !opened.cache_key.empty()) {
+		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
+	}
+	return recovered;
+}
+
+std::shared_ptr<const RecoveredTable> StatementRecoveredTable(ClientContext &context, const OpenedForStatement &opened,
+															  const std::shared_ptr<const RecoveredBackup> &stage,
+															  const CatalogTable &t, bool pages) {
+	bool built = false;
+	auto table = opened.backup->RecoveredTableOf(context, stage, t, &built, pages);
+	if (built && !opened.cache_key.empty()) {
+		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
+	}
+	return table;
+}
+
 const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement &opened, const char *function) {
 	try {
 		return &StatementTail(context, opened);
+	} catch (FileChangedError &e) {
+		// An error, as everywhere in the reader: no page of a file that changed under the statement is an answer, so
+		// no row of it is given with a status unknown (review of #755); worded with the function's name.
+		throw InvalidInputException("%s: %s", function, e.what());
 	} catch (FormatError &e) {
 		DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
 						   e.what());
@@ -628,7 +1991,28 @@ bool OpenedBackup::Reweigh() {
 		// Never held for a tail's read (Fuzzy reads outside it): a weigh does not wait for one.
 		std::lock_guard<std::mutex> guard(fuzzy_lock_);
 		if (fuzzy_) {
-			bytes += fuzzy_->MemoryBytes();
+			bytes += fuzzy_->MemoryBytes() + (log_map_ ? log_map_->MemoryBytes() : 0);
+		}
+	}
+	for (ColumnstoreSlot *slot : {&columnstore_, &recovered_columnstore_}) {
+		std::lock_guard<std::mutex> guard(slot->lock);
+		if (slot->metadata) {
+			bytes += slot->metadata->MemoryBytes();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		if (recovered_) {
+			bytes += recovered_->MemoryBytes();
+		}
+		for (const auto &t : recovered_tables_) {
+			bytes += t.second->MemoryBytes();
+		}
+	}
+	{
+		std::lock_guard<std::mutex> guard(chain_lock_);
+		if (chain_map_) {
+			bytes += chain_map_->MemoryBytes();
 		}
 	}
 	bytes += fuzziness_.MemoryBytes();
@@ -638,7 +2022,7 @@ bool OpenedBackup::Reweigh() {
 //! Every file's path, size and version tag, in path order: the same files, unchanged, whatever order
 //! or glob named them. Empty when a file has no version tag: an overwrite of the same size could not
 //! be told from it, so such a backup is not cached.
-static std::string CacheKey(const StatementFiles &files) {
+static std::string CacheKey(const StatementFiles &files, bool strict_layout) {
 	std::vector<std::string> parts;
 	const auto &source = files.Source();
 	for (size_t i = 0; i < source.FileCount(); i++) {
@@ -649,7 +2033,8 @@ static std::string CacheKey(const StatementFiles &files) {
 		parts.push_back(source.Path(i) + '\x1f' + std::to_string(source.FileSize(i)) + '\x1f' + version);
 	}
 	std::sort(parts.begin(), parts.end());
-	std::string key = "mssql_backup:";
+	// Spec 097 D2: the two layouts index the same files differently.
+	std::string key = strict_layout ? "mssql_backup_strict:" : "mssql_backup:";
 	for (const auto &part : parts) {
 		key += part;
 		key += '\x1e';
@@ -658,11 +2043,7 @@ static std::string CacheKey(const StatementFiles &files) {
 }
 
 static bool BackupCacheOn(ClientContext &context) {
-	Value value;
-	if (context.TryGetCurrentSetting("mssql_backup_cache", value) && !value.IsNull()) {
-		return BooleanValue::Get(value.DefaultCastAs(LogicalType::BOOLEAN));
-	}
-	return true;
+	return MSSQLSettingBool(context, "mssql_backup_cache");
 }
 
 std::shared_ptr<const std::vector<PagePointer>> UnitPageCache::Get(
@@ -681,13 +2062,51 @@ std::shared_ptr<const std::vector<PagePointer>> UnitPageCache::Get(
 	return units_.emplace(auid, std::move(built)).first->second;
 }
 
+uint64_t UnitPageCache::PageCount(uint64_t auid, const std::function<uint64_t()> &count) {
+	{
+		std::lock_guard<std::mutex> guard(lock_);
+		auto found = counts_.find(auid);
+		if (found != counts_.end()) {
+			return found->second;
+		}
+	}
+	const uint64_t counted = count();  // outside the lock, as Get builds
+	std::lock_guard<std::mutex> guard(lock_);
+	return counts_.emplace(auid, counted).first->second;
+}
+
 size_t UnitPageCache::MemoryBytes() {
 	std::lock_guard<std::mutex> guard(lock_);
-	size_t bytes = 0;
+	size_t bytes = counts_.size() * (sizeof(uint64_t) * 2 + sizeof(void *));
 	for (const auto &unit : units_) {
 		bytes += sizeof(unit) + unit.second->capacity() * sizeof(PagePointer);
 	}
 	return bytes;
+}
+
+//! Spec 090 C2a: `log` continues the path of the version `below` ends (a full or differential, or a log version): a log
+//! backup of the same database and recovery fork that begins at or before where `below` ends and ends at or past it
+//! (C1's history chose the path; this checks the files opened are its).
+static void CheckLogOver(const OpenedHeaders &below, const OpenedHeaders &log) {
+	const auto &b = below.Set();
+	const auto &l = log.Set();
+	const std::string below_name = "\"" + below.Path(below.families.front()->file) + "\"";
+	const std::string log_name = "\"" + log.Path(log.families.front()->file) + "\"";
+	if (l.kind != BackupKind::Log) {
+		throw FormatError(log_name + " is not a log backup, so it is not on a log version's path");
+	}
+	if (!b.family_guid.IsZero() && !l.family_guid.IsZero() && b.family_guid.bytes != l.family_guid.bytes) {
+		throw FormatError("the log backup " + log_name + " is of another database than " + below_name);
+	}
+	if (b.recovery_fork_id.bytes != l.recovery_fork_id.bytes || l.HasForkPoint()) {
+		throw FormatError("the log backup " + log_name + " is not on the recovery fork of " + below_name +
+						  ": a restore lies between them");
+	}
+	if (!(l.first_lsn <= b.last_lsn) || !(b.last_lsn <= l.last_lsn)) {
+		throw FormatError("the log backup " + log_name + " (LSN " + l.first_lsn.ToDecimal() + " to " +
+						  l.last_lsn.ToDecimal() + ") does not continue " + below_name + ", which ends at " +
+						  b.last_lsn.ToDecimal());
+	}
 }
 
 void CheckDifferentialBase(const OpenedHeaders &full, const OpenedHeaders &diff) {
@@ -745,6 +2164,8 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 				key.path, name, name);
 		}
 	}
+	// D4: a DROP SECRET takes effect at the next statement on an attached backup too.
+	backup->RequireKeysHeld(context);
 	opened.backup = backup;
 	// Re-measured and put again by the statement (OpenBackupCatalog) only while the cache is on.
 	opened.cache_key = BackupCacheOn(context) ? cache_key : std::string();
@@ -758,15 +2179,17 @@ static OpenedForStatement OpenHeld(ClientContext &context, const shared_ptr<Open
 
 //! The attached backup's files opened for this statement, each checked to be as its ATTACH opened it.
 static OpenedForStatement OpenAttached(ClientContext &context, const AttachedBackup &attached) {
-	return OpenHeld(context, attached.backup, attached.cache_key, attached.name);
+	OpenedForStatement opened = OpenHeld(context, attached.backup, attached.cache_key, attached.name);
+	opened.sweep = attached.sweep ? 1 : 0;	// its ATTACH's, not the setting now
+	return opened;
 }
 
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
-										  const std::vector<std::string> &diff);
+										  const std::vector<std::string> &diff, bool strict_layout,
+										  const LogSteps &logs = LogSteps());
 
 void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history, const HistoryVersion &version,
 					   const std::string &name, bool attached) {
-	const OpenedBackup *full = opened.Base() ? opened.Base().get() : &opened;
 	auto check = [&](const OpenedBackup &backup, const HistoryBackup &expected) {
 		const auto &headers = backup.Headers();
 		for (size_t i = 0; i < expected.paths.size(); i++) {
@@ -793,15 +2216,23 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 			}
 		}
 	};
+	// Spec 090 C2a: a log version's log backups, the last first, each over the one before it on its path.
+	const OpenedBackup *data = &opened;
+	for (size_t i = version.logs.size(); i-- > 0;) {
+		check(*data, history.backups[version.logs[i]]);
+		data = data->Base().get();
+	}
+	const OpenedBackup *full = data->Base() ? data->Base().get() : data;
 	check(*full, history.backups[version.full]);
 	if (version.IsDifferential()) {
-		check(opened, history.backups[version.diff]);
+		check(*data, history.backups[version.diff]);
 	}
 }
 
 uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext> context, const BackupAt &at,
 						const std::string &what) {
-	const uint64_t latest = history.versions.back().number;
+	const uint64_t count = history.versions.size();
+	const uint64_t latest = history.Latest().number;
 	if (!at.IsSet()) {
 		return latest;
 	}
@@ -830,9 +2261,18 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 			}
 			number = as_number->GetValue<int64_t>();
 		}
-		if (number < 1 || static_cast<uint64_t>(number) > latest) {
+		if (number < 1 || static_cast<uint64_t>(number) > count) {
 			throw BinderException("%s has versions 1 to %llu, not %lld (mssql_backup_snapshots lists them)", what,
-								  (unsigned long long)latest, (long long)number);
+								  (unsigned long long)count, (long long)number);
+		}
+		const auto &version = history.versions[number - 1];
+		if (!history.Readable(version)) {
+			// Spec 090 C2a (owner, 2026-12-18): its state is its path's recovered, so it is read under recovery only.
+			throw BinderException(
+				"%s: version %lld is the state at the end of the log backup \"%s\", read under recovery only (an "
+				"ATTACH with recovery true; over files, a scan's or a listing's recovery := true); without it the full "
+				"and differential versions are (mssql_backup_snapshots lists them)",
+				what, (long long)number, history.Last(version).paths.front());
 		}
 		return static_cast<uint64_t>(number);
 	}
@@ -844,7 +2284,15 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 	if (when == timestamp_t::infinity()) {
 		return latest;
 	}
-	const auto &first = history.Last(history.versions.front()).set.backup_finish_date;
+	// The first version that can be read: a log version under recovery only (BackupHistory::Readable).
+	const HistoryVersion *first_read = &history.versions.front();
+	for (const auto &v : history.versions) {
+		if (history.Readable(v)) {
+			first_read = &v;
+			break;
+		}
+	}
+	const auto &first = history.Last(*first_read).set.backup_finish_date;
 	if (!when.IsFinite()) {
 		throw BinderException("%s: no version finished by %s (the first finished at %s)", what, cast.ToString(),
 							  first.ToString());
@@ -872,6 +2320,10 @@ uint64_t ResolveVersion(const BackupHistory &history, optional_ptr<ClientContext
 
 BackupAt BackupAtOf(const named_argument_map_t &named, const char *function) {
 	BackupAt at;
+	auto strict = named.find("strict_layout");
+	if (strict != named.end() && !strict->second.IsNull()) {
+		at.strict_layout = BooleanValue::Get(strict->second) ? 1 : 0;
+	}
 	for (const auto &kv : named) {
 		if ((kv.first != "version" && kv.first != "as_of") || kv.second.IsNull()) {
 			continue;
@@ -889,10 +2341,58 @@ void AddVersionParameters(TableFunction &function) {
 	// ANY, so the value reaches ResolveVersion as given (a BIGINT parameter would round 1.6 to 2 first).
 	function.GetSignature().AddKeywordOnly("version", LogicalType::ANY, Value());
 	function.GetSignature().AddKeywordOnly("as_of", LogicalType::TIMESTAMP, Value(LogicalType::TIMESTAMP));
+	AddLayoutParameter(function);
+}
+
+void AddLayoutParameter(TableFunction &function) {
+	function.GetSignature().AddKeywordOnly("strict_layout", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+}
+
+bool StrictLayoutOf(ClientContext &context, const BackupAt &at) {
+	if (at.strict_layout >= 0) {
+		return at.strict_layout == 1;
+	}
+	return MSSQLSettingBool(context, "mssql_backup_strict_layout");
+}
+
+void RequireLayout(ClientContext &context, const std::string &name, bool strict, bool given, const BackupAt &at) {
+	if (at.strict_layout >= 0) {
+		if ((at.strict_layout == 1) != strict) {
+			throw InvalidInputException(
+				"mssql backup: %s is an attached backup read with strict_layout %s: give "
+				"strict_layout to its ATTACH",
+				name, strict ? "true" : "false");
+		}
+		return;
+	}
+	if (!strict && !given && MSSQLSettingBool(context, "mssql_backup_strict_layout")) {
+		// Review of PR 1: the setting turned on after the ATTACH took its false. Read on by resync, the session's
+		// hardening would be a silent no-op for this catalog.
+		throw InvalidInputException(
+			"mssql backup: %s is an attached backup read with strict_layout false (the setting "
+			"mssql_backup_strict_layout at its ATTACH), and the setting is true now: DETACH %s and ATTACH it again, "
+			"or give strict_layout to its ATTACH",
+			name, name);
+	}
+}
+
+void RequireAttachedLayout(ClientContext &context, const AttachedBackup &attached, const std::string &name,
+						   const BackupAt &at) {
+	RequireLayout(context, name, attached.backup->StrictLayout(), attached.layout_given, at);
+}
+
+void ResolveLayout(ClientContext &context, const vector<std::string> &paths, BackupAt &at) {
+	bool strict = false;
+	bool given = false;
+	if (at.strict_layout >= 0 || (paths.size() == 1 && AttachedLayout(context, paths.front(), strict, given))) {
+		return;
+	}
+	at.strict_layout = StrictLayoutOf(context, at) ? 1 : 0;
 }
 
 //! The version `at` names in the history of the files on `paths`: its full and differential paths into
-//! `paths` / `diff`, the history and the version kept to check the files opened next against them.
+//! `paths` / `diff` -- a log version's log backups into `logs` (spec 090 C2a) --, the history and the version kept to
+//! check the files opened next against them.
 struct ChosenVersion {
 	BackupHistory history;
 	HistoryVersion version;
@@ -900,7 +2400,7 @@ struct ChosenVersion {
 };
 
 static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::string> &paths,
-									std::vector<std::string> &diff, const BackupAt &at) {
+									std::vector<std::string> &diff, LogSteps &logs, const BackupAt &at) {
 	if (!diff.empty()) {
 		throw BinderException(
 			"mssql backup: version := / as_of := pick a version of the files' history: diff := "
@@ -909,11 +2409,16 @@ static ChosenVersion PathsOfVersion(ClientContext &context, std::vector<std::str
 	ChosenVersion chosen;
 	chosen.name = "the backups \"" + paths.front() + "\"";
 	chosen.history = ReadBackupHistory(context, paths);
+	chosen.history.logs_readable = at.recovery == 1;  // spec 090 C2a: a log version under recovery only
+	LogHistorySkipped(context, chosen.name, chosen.history);
 	const auto number = ResolveVersion(chosen.history, context, at, chosen.name);
 	chosen.version = chosen.history.versions[number - 1];
 	paths = chosen.history.backups[chosen.version.full].paths;
 	if (chosen.version.IsDifferential()) {
 		diff = chosen.history.backups[chosen.version.diff].paths;
+	}
+	for (size_t step : chosen.version.logs) {
+		logs.push_back(chosen.history.backups[step].paths);
 	}
 	return chosen;
 }
@@ -929,31 +2434,75 @@ OpenedForStatement OpenBackup(ClientContext &context, const std::vector<std::str
 				throw InvalidInputException("mssql backup: %s is an attached backup: give diff := to its ATTACH",
 											attached->name);
 			}
+			RequireAttachedLayout(context, *attached, paths.front(), at);
 			return OpenAttached(context, *attached);
 		}
 	}
 	if (at.IsSet()) {
 		// The files opened must be the ones the history chose (review of #579: one replaced meanwhile).
-		const auto chosen = PathsOfVersion(context, paths, diff, at);
-		auto opened = OpenBackupFiles(context, paths, diff);
+		LogSteps logs;
+		const auto chosen = PathsOfVersion(context, paths, diff, logs, at);
+		auto opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), logs);
 		CheckVersionFiles(*opened.backup, chosen.history, chosen.version, chosen.name, false);
 		return opened;
 	}
-	return OpenBackupFiles(context, paths, diff);
+	return OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
+}
+
+void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
+	// An overlay reads through its full's keys too: a moved one there is the overlay's miss as well (review of #692).
+	if (base_) {
+		base_->RequireKeysHeld(context);
+	}
+	const OpenedHeaders &headers = *headers_;
+	for (const auto &f : headers.families) {
+		if (f->keys.backup) {
+			RequireBackupKeySecret(context, headers.Path(f->file), f->container_header.encryptor_thumbprint, "a backup",
+								   f->keys.backup.get());
+		}
+		if (f->keys.dek) {
+			RequireBackupKeySecret(context, headers.Path(f->file), f->container_header.tde_thumbprint,
+								   "a backup of a TDE database, its DEK", f->keys.dek.get());
+		}
+	}
+	if (tde_dek_held_.load(std::memory_order_acquire)) {
+		RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), tde_dek_thumbprint_,
+							   "a backup of a TDE database, its DEK", tde_dek_key_.get());
+	}
+}
+
+//! D4 / D13 on a cached entry of files opened by path: its keys still held by the secrets D3 selects (D4's refusal
+//! when none does), true. A key unwrapped under a secret D3 no longer selects (renamed, moved, outranked) is a miss
+//! here, not a refusal (review of #692: there is nothing to DETACH): the entry dropped, false, so the files are opened
+//! again through the secret selected now. An attached backup refuses instead (OpenHeld).
+static bool KeysStillHeld(ClientContext &context, ObjectCache &cache, const std::string &key,
+						  const OpenedBackup &backup) {
+	try {
+		backup.RequireKeysHeld(context);
+		return true;
+	} catch (HeldKeyMovedError &) {
+		cache.Delete(key);
+		return false;
+	}
 }
 
 //! The differential on `diff` over `full` (opened for the statement): its own files, its entry in the
 //! ObjectCache keyed by both backups' files (the full's stages its base), its chain checked.
 static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement full,
 									  const std::vector<std::string> &diff) {
+	// An overlay's differential follows its full's layout (spec 097 D2).
+	const bool strict = full.backup->StrictLayout();
 	OpenedForStatement opened;
 	opened.files.reset(
 		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(diff.begin(), diff.end()))));
 	auto &cache = ObjectCache::GetObjectCache(context);
-	const std::string diff_key = CacheKey(*opened.files);
+	const std::string diff_key = CacheKey(*opened.files, strict);
 	if (!full.cache_key.empty() && !diff_key.empty()) {
 		opened.cache_key = "mssql_backup_overlay:" + full.cache_key + '\x1d' + diff_key;
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
+		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
+			opened.backup = nullptr;
+		}
 	}
 	if (opened.backup && opened.backup->Base() != full.backup) {
 		// The overlay's entry outlived the full's (each is evicted on its own) or was put by another
@@ -970,7 +2519,7 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 	if (!opened.backup) {
 		auto headers = ReadBackupHeaders(*opened.files);
 		CheckDifferentialBase(full.backup->Headers(), *headers);
-		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), full.backup);
+		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), full.backup, strict);
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);
@@ -982,10 +2531,58 @@ static OpenedForStatement OpenOverlay(ClientContext &context, OpenedForStatement
 	return opened;
 }
 
+//! Spec 090 C2a: the log backup on `log` over `below` -- the version before it on a log version's path, opened for the
+//! statement --: its own files, its entry in the ObjectCache keyed by every file of the path (the version below its
+//! base), its place on the path checked (CheckLogOver). As a differential over its full (OpenOverlay).
+static OpenedForStatement OpenLogOver(ClientContext &context, OpenedForStatement below,
+									  const std::vector<std::string> &log) {
+	const bool strict = below.backup->StrictLayout();
+	OpenedForStatement opened;
+	opened.files.reset(
+		new StatementFiles(context, ByteSource::Open(context, vector<std::string>(log.begin(), log.end()))));
+	auto &cache = ObjectCache::GetObjectCache(context);
+	const std::string log_key = CacheKey(*opened.files, strict);
+	if (!below.cache_key.empty() && !log_key.empty()) {
+		opened.cache_key = "mssql_backup_log:" + below.cache_key + '\x1d' + log_key;
+		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
+		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
+			opened.backup = nullptr;
+		}
+	}
+	if (opened.backup && opened.backup->Base() != below.backup) {
+		// Built over another entry of the version below (evicted since and built again): the statement's chain binds
+		// every level of the one it opened, so this one is built anew over it and replaces the cached one (an
+		// overlay's adopts its full's instead, OpenOverlay, which has no deeper level to bind; review of C2a).
+		opened.backup = nullptr;
+	}
+	if (!opened.backup) {
+		auto headers = ReadBackupHeaders(*opened.files);
+		CheckLogOver(below.backup->Headers(), *headers);
+		opened.backup = make_shared_ptr<OpenedBackup>(std::move(headers), below.backup, strict);
+		if (!opened.cache_key.empty()) {
+			opened.backup->Reweigh();
+			PutInCache(cache, opened.cache_key, opened.backup);
+		}
+	}
+	opened.binding = BindingFor(opened.backup->Headers(), *opened.files);
+	opened.base.reset(new OpenedForStatement(std::move(below)));
+	opened.binding.also = &opened.base->binding;
+	return opened;
+}
+
 static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vector<std::string> &paths,
-										  const std::vector<std::string> &diff) {
+										  const std::vector<std::string> &diff, bool strict_layout,
+										  const LogSteps &logs) {
+	if (!logs.empty()) {
+		// Spec 090 C2a: a log version, its log backups each over the version before it.
+		OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout);
+		for (const auto &log : logs) {
+			opened = OpenLogOver(context, std::move(opened), log);
+		}
+		return opened;
+	}
 	if (!diff.empty()) {
-		return OpenOverlay(context, OpenBackupFiles(context, paths, std::vector<std::string>()), diff);
+		return OpenOverlay(context, OpenBackupFiles(context, paths, std::vector<std::string>(), strict_layout), diff);
 	}
 	OpenedForStatement opened;
 	opened.files.reset(
@@ -995,11 +2592,14 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 	// hit: a file rewritten in place at the same size whose modification time reads as before is taken for
 	// the cached one (owner, review of #567; documented, `mssql_backup_cache = false` the way out).
 	if (BackupCacheOn(context)) {
-		opened.cache_key = CacheKey(*opened.files);
+		opened.cache_key = CacheKey(*opened.files, strict_layout);
 		opened.backup = cache.Get<OpenedBackup>(opened.cache_key);
+		if (opened.backup && !KeysStillHeld(context, cache, opened.cache_key, *opened.backup)) {
+			opened.backup = nullptr;
+		}
 	}
 	if (!opened.backup) {
-		opened.backup = make_shared_ptr<OpenedBackup>(ReadBackupHeaders(*opened.files));
+		opened.backup = make_shared_ptr<OpenedBackup>(ReadBackupHeaders(*opened.files), nullptr, strict_layout);
 		if (!opened.cache_key.empty()) {
 			opened.backup->Reweigh();
 			PutInCache(cache, opened.cache_key, opened.backup);
@@ -1013,7 +2613,10 @@ static OpenedForStatement OpenBackupFiles(ClientContext &context, const std::vec
 static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	auto &opened = catalog.opened;
 	BindFiles bound(opened.binding);
-	opened.backup->EnsureTables(context);
+	// Spec 097 task 6: an attached backup as its ATTACH said; a call's under the setting, where the opened-file cache
+	// keeps what the sweep placed (a backup opened anew each call would be read whole each call).
+	opened.backup->EnsureTables(
+		context, opened.sweep >= 0 ? opened.sweep > 0 : !opened.cache_key.empty() && SweepSetting(context));
 	// What it holds grows as statements read it (the stages just built, the searches' samples, GAM
 	// intervals, the units' page lists): measured at every open, outside the cache's lock, and put
 	// again when it changed, the reservation being taken at a Put.
@@ -1034,8 +2637,32 @@ std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
 	catalog->opened = OpenAttached(context, attached);
 	TakeStages(context, *catalog);
-	catalog->model = attached.model;
+	// The copy's model, as the copy's tables TakeStages gave; RecoverCatalog turns to the final one.
+	catalog->model = attached.copied_model ? attached.copied_model : attached.model;
+	catalog->attached_final = attached.copied_model ? attached.model : nullptr;
+	catalog->wants_schema = attached.wants_schema;
+	catalog->objects = attached.objects;
 	return catalog;
+}
+
+void FilterModel(CatalogModel &model,
+				 const std::shared_ptr<const std::function<bool(const std::string &, const std::string &)>> &objects,
+				 const std::function<bool(const std::string &)> &wants_schema) {
+	if (objects) {
+		const auto &wants = *objects;
+		auto out_t = [&](const CatalogTable &t) { return !wants(t.schema_name, t.name); };
+		model.tables.erase(std::remove_if(model.tables.begin(), model.tables.end(), out_t), model.tables.end());
+		model.indexed_views.erase(std::remove_if(model.indexed_views.begin(), model.indexed_views.end(), out_t),
+								  model.indexed_views.end());
+		model.views.erase(std::remove_if(model.views.begin(), model.views.end(),
+										 [&](const CatalogView &v) { return !wants(v.schema_name, v.name); }),
+						  model.views.end());
+	}
+	if (wants_schema) {
+		model.schemas.erase(std::remove_if(model.schemas.begin(), model.schemas.end(),
+										   [&](const CatalogSchema &s) { return !wants_schema(s.name); }),
+							model.schemas.end());
+	}
 }
 
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what) {
@@ -1063,16 +2690,18 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 				throw InvalidInputException("mssql backup: %s is an attached backup: give diff := to its ATTACH",
 											attached->name);
 			}
+			RequireAttachedLayout(context, *attached, paths.front(), at);
 			return OpenAttachedCatalog(context, *attached);
 		}
 	}
 	std::unique_ptr<OpenedCatalog> catalog(new OpenedCatalog());
 	if (at.IsSet()) {
-		const auto chosen = PathsOfVersion(context, paths, diff, at);
-		catalog->opened = OpenBackupFiles(context, paths, diff);
+		LogSteps logs;
+		const auto chosen = PathsOfVersion(context, paths, diff, logs, at);
+		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at), logs);
 		CheckVersionFiles(*catalog->opened.backup, chosen.history, chosen.version, chosen.name, false);
 	} else {
-		catalog->opened = OpenBackupFiles(context, paths, diff);
+		catalog->opened = OpenBackupFiles(context, paths, diff, StrictLayoutOf(context, at));
 	}
 	TakeStages(context, *catalog);
 	auto model = std::make_shared<CatalogModel>();
@@ -1098,13 +2727,20 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff) {
+	const std::vector<std::string> &diff, bool strict_layout, bool layout_given, bool recovery, bool sweep,
+	const LogSteps &logs) {
+	if (!logs.empty() && !recovery) {
+		// Spec 090 C2a (owner, 2026-12-18): a log version's state is its path's recovered; never its base's copy.
+		throw FormatError("a log version is read under recovery only (ATTACH ... recovery true)");
+	}
 	auto attached = std::make_shared<AttachedBackup>();
 	attached->name = name;
+	attached->layout_given = layout_given;
+	attached->sweep = sweep;
 	attached->wants_schema = std::move(wants_schema);
-	OpenedForStatement opened = OpenBackupFiles(context, paths, diff);
+	OpenedForStatement opened = OpenBackupFiles(context, paths, diff, strict_layout, logs);
 	BindFiles bound(opened.binding);
-	opened.backup->EnsureTables(context);
+	opened.backup->EnsureTables(context, sweep);
 	if (!opened.cache_key.empty() && opened.backup->Reweigh()) {
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
@@ -1115,18 +2751,65 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	}
 	auto model = std::make_shared<CatalogModel>();
 	try {
-		*model = BuildCatalogModel(
-			*opened.backup->Pages().store, opened.backup->Tables(),
-			[](const SqlVariant &v, const std::string &what) { (void)SqlVariantValue(v, what); }, scope);
+		const BoundaryCheck check = [](const SqlVariant &v, const std::string &what) {
+			(void)SqlVariantValue(v, what);
+		};
+		// A backup whose tail recovery refuses -- a TDE log, a tail not read whole, a final catalog that does not read
+		// -- is described by the copy's catalog, as before PR 2: the ATTACH succeeds and what reads it under recovery
+		// is refused by name, with why (review of #738: the ATTACH itself failed).
+		std::shared_ptr<CatalogModel> whole;
+		std::shared_ptr<const RecoveredBackup> stage;
+		if (recovery) {
+			whole = std::make_shared<CatalogModel>(
+				BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, CatalogScope()));
+			try {
+				stage = StatementRecovered(context, opened, *whole);
+			} catch (FileChangedError &) {
+				throw;
+			} catch (FormatError &) {
+				if (!logs.empty()) {
+					// Spec 090 C2a: a log version has no copy's catalog of its own time to fall back to.
+					throw;
+				}
+				stage = nullptr;  // kept by the entry, said again where a statement asks for recovery
+			}
+		}
+		if (stage) {
+			// Spec 090 PR 2: the final catalog (recovered over the copies' whole model), less what the filters leave
+			// out -- the objects the ATTACH keeps, as a model built for its scope holds them; the copy's beside it, for
+			// a call's recovery := false.
+			*model = *stage->model;
+			FilterModel(*model, scope.objects, nullptr);
+			std::unordered_map<int32_t, const CatalogTable *> copied;
+			for (const auto &c : whole->tables) {
+				copied.emplace(c.object_id, &c);
+			}
+			for (const auto &t : model->tables) {
+				auto c = copied.find(t.object_id);
+				// Only where the copy's description is not the final one does the verdict change the entry: a table
+				// alike in both is described the same either way, and not recovered here (review: ATTACH recovered
+				// every table).
+				if (c != copied.end() && !SameDescription(*c->second, t) &&
+					RecoveryStatus(context, opened, stage, t) != "recovered") {
+					CatalogTable as_copied = *c->second;
+					as_copied.schema_name = t.schema_name;
+					as_copied.name = t.name;
+					attached->read_as_copied.emplace(t.object_id, std::move(as_copied));
+				}
+			}
+			FilterModel(*whole, scope.objects, attached->wants_schema);
+			attached->copied_model = std::move(whole);
+		} else {
+			*model = BuildCatalogModel(*opened.backup->Pages().store, opened.backup->Tables(), check, scope);
+		}
 	} catch (FormatError &e) {
 		throw FormatError("backup file \"" + paths.front() + "\"" +
-						  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") + ": " +
-						  WithoutPrefix(e));
+						  (diff.empty() ? std::string() : " with the differential \"" + diff.front() + "\"") +
+						  (logs.empty() ? std::string() : " and the log backups to \"" + logs.back().front() + "\"") +
+						  ": " + WithoutPrefix(e));
 	}
 	// The schemas a listing of the attached backup shows are the filter's too.
-	model->schemas.erase(std::remove_if(model->schemas.begin(), model->schemas.end(),
-										[&](const CatalogSchema &s) { return !attached->WantsSchema(s.name); }),
-						 model->schemas.end());
+	FilterModel(*model, nullptr, attached->wants_schema);
 	attached->backup = opened.backup;
 	attached->cache_key = opened.cache_key;
 	attached->objects = scope.objects;

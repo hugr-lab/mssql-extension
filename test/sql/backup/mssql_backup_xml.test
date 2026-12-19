@@ -1,0 +1,151 @@
+# name: test/sql/backup/mssql_backup_xml.test
+# description: Spec 086 PR 4: xml read from a backup -- its stored MS-BINXML form rendered to the text the server
+#              gives for CAST(x AS nvarchar(max)), a VARCHAR as TYPE mssql reads the column. test/data/backup/xml
+#              (xml.sql, SQL Server 2022): untyped documents and fragments of every node kind, escapes, namespaces,
+#              whitespace, Unicode, lengths across the size prefixes, nesting to the limit, FOR XML; typed xml under a
+#              schema collection (decimal, double, float, boolean, base64, hex, dates with and without an offset);
+#              in row, off row, ROW, PAGE, sparse; changed in place; a full and a differential. Each table's values
+#              compared with the server's own text of the restored backup (an md5 of them in id order). No SQL Server.
+# group: [sql]
+
+require mssql
+
+query II
+SELECT typeof(x), count(*) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_corpus') GROUP BY 1;
+----
+VARCHAR	70
+
+query I
+SELECT DISTINCT duckdb_type || ' ' || state FROM mssql_backup_columns('test/data/backup/xml/xml_full.bak') WHERE sql_type = 'xml';
+----
+VARCHAR converted
+
+# The server's forms, by example.
+query II
+SELECT id, x FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_corpus', fuzzy := 'ignore')
+WHERE id IN (1, 7, 9, 13, 16, 19, 21, 27, 33, 35) ORDER BY id;
+----
+1	<a/>
+7	<a>&lt;&gt;&amp;"'</a>
+9	<a v="tab&#x09;nl&#x0A;cr&#x0D;"/>
+13	<a>&lt;raw&gt; &amp; stuff</a>
+16	<a><?pi2 ?><?pi3 spaced  data ?></a>
+19	<p:a xmlns:p="urn:p"><p:b/></p:a>
+21	<a xmlns="urn:d"><b xmlns=""/></a>
+27	<a xml:space="preserve"> &#x20;<b/> &#x20;</a>
+33	<a/><b/>text
+35	(empty)
+
+query II
+SELECT id, x FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_typed', fuzzy := 'ignore')
+WHERE id IN (4, 5, 11, 21, 23) ORDER BY id;
+----
+4	<r xmlns="urn:t"><d>0</d><d>1.5</d><d>-0.0001</d><d>1234567890123456789.123456789</d><d>0.5</d><d>100</d></r>
+5	<r xmlns="urn:t"><f>0.0E0</f><f>-0.0E0</f><f>1</f><f>1.5</f><f>1.0E300</f><f>-1.5E-300</f><f>INF</f><f>-INF</f><f>0.1</f><f>1.23456789012E11</f></r>
+11	<r xmlns="urn:t"><b64>AQL/</b64><b64></b64><hex>01FF</hex><hex>ABCDEF</hex></r>
+21	<r xmlns="urn:t"><dt>2024-01-02T23:30:00-02:00</dt><dt>2024-01-01T00:30:00+14:00</dt><da>2024-12-31-05:00</da><da>2024-01-01+14:00</da><t>23:30:00+05:00</t><t>00:15:00-14:00</t></r>
+23	<r xmlns="urn:t"><f>0.0000123456789012345</f><f>0.0000333333333333333</f><f>0.0000987654321</f><f>0.000123456789012346</f><f>0.0001</f><fl>0.00001234567</fl><fl>0.00003333333</fl><fl>0.0001234567</fl><fl>0.00009999999</fl></r>
+
+# An attached backup reads the same.
+statement ok
+ATTACH 'test/data/backup/xml/xml_full.bak' AS bk_xml (TYPE mssql_backup, fuzzy 'ignore');
+
+query I
+SELECT x FROM bk_xml.dbo.x_mod WHERE id = 1;
+----
+<a><b>1</b><c/><d>new</d></a>
+
+statement ok
+DETACH bk_xml;
+
+# Every table, against the server's text of the restored full, then of the full and the differential.
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_corpus', fuzzy := 'ignore');
+----
+a91b0089801ae9630484937525ca8aea	69
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_typed', fuzzy := 'ignore');
+----
+ed6d89a150ac575e5659c0a226fe5957	22
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_typed_doc', fuzzy := 'ignore');
+----
+b266860b67718ba6ca35e8def06757fb	2
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_rows', fuzzy := 'ignore');
+----
+51e4afb6a5b8e6f0879030152e994c7a	3000
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_out', fuzzy := 'ignore');
+----
+2ed1359e4e03eb3f929d9a774fee8f3b	39
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_big', fuzzy := 'ignore');
+----
+ab1acdb0322242d7a08d0d7934df189b	2
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_row', fuzzy := 'ignore');
+----
+a91b0089801ae9630484937525ca8aea	69
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_page', fuzzy := 'ignore');
+----
+51e4afb6a5b8e6f0879030152e994c7a	3000
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_sparse', fuzzy := 'ignore');
+----
+0edc6a71c22462bac0505c173f305a45	2
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_mod', fuzzy := 'ignore');
+----
+0c70f11a77e0677d1514a6b714e81adb	5
+
+query II
+SELECT md5(string_agg(xn, chr(30) ORDER BY id)), count(xn) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_added', fuzzy := 'ignore');
+----
+5fac66d06c853f9ca98240c326695d13	1
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_corpus', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+429a4fb602c64958819a46178eac8175	69
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_typed', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+c3a5d57121540def275ce9d6263178dc	22
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_rows', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+b00caf1dd806ccc51134dc7de2b8d7e2	2941
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_mod', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+5ecde7d864436ec84534a42a04923a83	5
+
+query II
+SELECT md5(string_agg(xn, chr(30) ORDER BY id)), count(xn) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_added', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+a88da2f3576dbc054f69251bcd109856	11
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_page', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+59bdead7788372e27550b59284c8344e	3000
+
+query II
+SELECT md5(string_agg(x, chr(30) ORDER BY id)), count(x) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_big', diff := 'test/data/backup/xml/xml_diff.bak', fuzzy := 'ignore');
+----
+494198b3bb7528992f21c4849c2999dd	2
+

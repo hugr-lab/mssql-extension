@@ -6,12 +6,18 @@
 // will be added in subsequent phases.
 
 #include "table_scan/filter_encoder.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_rowid_key_choice.hpp"
 #include "codec/datetime_codec.hpp"
+#include "codec/literal_format.hpp"
+#include "codec/sql_vector/vector_codec.hpp"
+#include "duckdb/common/enums/date_part_specifier.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -27,6 +33,8 @@
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "pushdown/mssql_expression_vocabulary.hpp"
+#include "pushdown/mssql_vector_distance.hpp"
+#include "pushdown/mssql_year_range.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/function_mapping.hpp"
@@ -52,6 +60,29 @@ namespace duckdb {
 namespace mssql {
 
 namespace {
+//! What a spatial predicate's matches imply (D3): that the two shapes' envelopes meet, or (ST_DWithin) that they
+//! come within its distance of each other.
+enum class SpatialPredicate { Meets, WithinDistance };
+
+//! The predicates pushed, by DuckDB's lowercase name: core's `&&` / st_intersects_extent and the spatial
+//! extension's. Never ST_Disjoint or a negation: their superset is every row.
+bool SpatialPredicateOf(const std::string &lower_name, SpatialPredicate &predicate) {
+	static const char *const MEETS[] = {
+		"st_intersects", "st_within", "st_contains",		  "st_covers", "st_coveredby", "st_touches", "st_overlaps",
+		"st_crosses",	 "st_equals", "st_intersects_extent", "&&"};
+	for (const auto *name : MEETS) {
+		if (lower_name == name) {
+			predicate = SpatialPredicate::Meets;
+			return true;
+		}
+	}
+	if (lower_name == "st_dwithin") {
+		predicate = SpatialPredicate::WithinDistance;
+		return true;
+	}
+	return false;
+}
+
 // Does this expression already encode to a T-SQL search condition (a predicate
 // valid after WHERE), as opposed to a bit-valued expression? A BOOLEAN column,
 // constant or cast is a VALUE — `WHERE [b]` is a syntax error (SQL Server 4145),
@@ -76,9 +107,13 @@ bool EncodesAsSearchCondition(const Expression &expr) {
 	default:
 		break;
 	}
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-		IsLikePatternFunction(expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName())) {
-		return true;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
+		// Spec 094 P2: a spatial predicate is sent as a search condition (its superset), never as a value.
+		SpatialPredicate predicate;
+		if (IsLikePatternFunction(name) || SpatialPredicateOf(StringUtil::Lower(name), predicate)) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -253,6 +288,20 @@ std::string FilterEncoder::EncodeConstantValue(const Value &value, const Logical
 		MSSQL_FILTER_DEBUG_LOG(2, "EncodeConstantValue: literal %s", sql.c_str());
 	}
 	return sql;
+}
+
+static const MSSQLColumnInfo *ColumnInfoOf(const Expression &expr_in, const ExpressionEncodeContext &ctx);
+
+// Whether an expression reads a char(n) / nchar(n) column anywhere in it (a CASE's branch, a COALESCE's argument).
+static bool HoldsBlankPaddedColumn(const Expression &expr, const ExpressionEncodeContext &ctx) {
+	const auto *column = ColumnInfoOf(expr, ctx);
+	if (column) {
+		return column->IsBlankPadded();
+	}
+	bool holds = false;
+	ExpressionIterator::EnumerateChildren(
+		expr, [&](const Expression &child) { holds = holds || HoldsBlankPaddedColumn(child, ctx); });
+	return holds;
 }
 
 // The SQL Server column an expression IS, when it is a plain reference to
@@ -469,6 +518,133 @@ static bool ReadsLossyColumn(const Expression &expr, const ExpressionEncodeConte
 	ExpressionIterator::EnumerateChildren(
 		expr, [&](const Expression &child) { reads = reads || ReadsLossyColumn(child, ctx); });
 	return reads;
+}
+
+//! Issue #639: how the server compares two values of a DuckDB type unlike DuckDB. A uniqueidentifier
+//! (UUID) is ordered by the server's own byte groups (bytes 10-15 first; measured: `g > k` found 923 rows
+//! where DuckDB finds 999), so only its equality is DuckDB's. A binary / varbinary (BLOB) is compared with
+//! the shorter value padded by zero bytes (`0x01 = 0x0100` is true; measured); DuckDB's comparison is the
+//! padded one with the lengths deciding a tie (ComparisonSql).
+enum class ServerComparison : uint8_t {
+	Like,		   //!< as DuckDB compares
+	EqualityOnly,  //!< `=` / `<>` / IN as DuckDB, no order
+	LengthPinned   //!< every comparison, with the lengths deciding a tie
+};
+
+static ServerComparison ServerComparisonOf(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::UUID:
+		return ServerComparison::EqualityOnly;
+	case LogicalTypeId::BLOB:
+		return ServerComparison::LengthPinned;
+	default:
+		return ServerComparison::Like;
+	}
+}
+
+static bool IsEqualityComparison(ExpressionType type) {
+	return type == ExpressionType::COMPARE_EQUAL || type == ExpressionType::COMPARE_NOTEQUAL;
+}
+
+//! Whether `left type right` of values of `type` may be sent at all (ComparisonSql renders it).
+static bool ServerComparesLike(const LogicalType &type, ExpressionType comparison) {
+	return ServerComparisonOf(type) != ServerComparison::EqualityOnly || IsEqualityComparison(comparison);
+}
+
+//! `left op right` as DuckDB decides it, for a comparison ServerComparesLike admits. For a binary: where
+//! the padded values differ the server's order is DuckDB's (the first difference is a byte both hold, or a
+//! non-zero byte of the longer one against the shorter's padding: the longer is greater on both sides);
+//! where they tie, the longer value -- trailing zero bytes -- is the greater in DuckDB. So `=` is the tie
+//! with equal lengths, `>` a greater padded value or a tie with a longer one (`a >= b AND (a > b OR
+//! DATALENGTH(a) > DATALENGTH(b))`), and so on; a NULL side is unknown, as DuckDB's.
+static std::string ComparisonSql(const LogicalType &type, ExpressionType comparison, const std::string &op,
+								 const std::string &left, const std::string &right) {
+	if (ServerComparisonOf(type) != ServerComparison::LengthPinned) {
+		return ExpressionVocabulary::Comparison(op, left, right);
+	}
+	const std::string left_length = "DATALENGTH(" + left + ")";
+	const std::string right_length = "DATALENGTH(" + right + ")";
+	switch (comparison) {
+	case ExpressionType::COMPARE_EQUAL:
+		return "(" + left + " = " + right + " AND " + left_length + " = " + right_length + ")";
+	case ExpressionType::COMPARE_NOTEQUAL:
+		return "(" + left + " <> " + right + " OR " + left_length + " <> " + right_length + ")";
+	default: {
+		const bool greater = comparison == ExpressionType::COMPARE_GREATERTHAN ||
+							 comparison == ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+		std::string length_op;
+		ExpressionVocabulary::ComparisonOperator(comparison, length_op);
+		// A plain range first, so the server can seek on it; the lengths decide inside the tie.
+		return "(" + left + (greater ? " >= " : " <= ") + right + " AND (" + left + (greater ? " > " : " < ") + right +
+			   " OR " + left_length + length_op + right_length + "))";
+	}
+	}
+}
+
+//! `operand IN (items)` / NOT IN as DuckDB decides it for values of `type`: a binary's as its pinned
+//! equalities (an OR; NOT IN an AND of the inequalities), anything else as the server's IN.
+static std::string InSql(const LogicalType &type, const std::string &operand, const std::vector<std::string> &items,
+						 bool negated) {
+	if (ServerComparisonOf(type) != ServerComparison::LengthPinned) {
+		return ExpressionVocabulary::In(operand, items, negated);
+	}
+	std::vector<std::string> terms;
+	for (const auto &item : items) {
+		terms.push_back(ComparisonSql(type, negated ? ExpressionType::COMPARE_NOTEQUAL : ExpressionType::COMPARE_EQUAL,
+									  negated ? " <> " : " = ", operand, item));
+	}
+	return ExpressionVocabulary::Conjunction(terms, negated);
+}
+
+//! Issue #635: two string columns of different collations meeting in a comparison are the server's error
+//! 468 ("Cannot resolve the collation conflict"), so such a comparison stays with DuckDB. The operands are
+//! read through the no-op casts DuckDB puts over a column (ColumnInfoOf: MSSQL_VARCHAR(n) of two lengths, or
+//! nvarchar beside varchar, get one), in any order; a constant takes its peer's collation and is left out.
+//! A CASE carries its THEN / ELSE branches' collation (review of #647: `CASE WHEN c THEN v ELSE w END < u`
+//! is the same 468), so its branches are operands too, through the cast DuckDB puts over it.
+//! An operand whose collation is not known here (a staged MERGE's CTAS-typed #src column, declared
+//! COLLATE DATABASE_DEFAULT) does not refuse: only two known, different collations do, which is the 468.
+static bool AgreesOnCollation(const Expression &operand_in, const std::string *&collation,
+							  const ExpressionEncodeContext &ctx) {
+	const Expression *operand = &operand_in;
+	while (operand->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && BoundCastExpression::IsCast(*operand)) {
+		operand = &BoundCastExpression::Child(operand->Cast<BoundFunctionExpression>());
+	}
+	if (operand->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+		const auto &branches = operand->Cast<BoundCaseExpression>();
+		for (const auto &check : branches.CaseChecks()) {
+			if (!AgreesOnCollation(*check.then_expr, collation, ctx)) {
+				return false;
+			}
+		}
+		return AgreesOnCollation(branches.Else(), collation, ctx);
+	}
+	const MSSQLColumnInfo *column = ColumnInfoOf(*operand, ctx);
+	if (!column || column->collation_name.empty()) {
+		return true;
+	}
+	if (!collation) {
+		collation = &column->collation_name;
+		return true;
+	}
+	return *collation == column->collation_name;
+}
+
+static bool StringOperandsShareCollation(const Expression &subject, const vector<const Expression *> &others,
+										 const ExpressionEncodeContext &ctx) {
+	if (subject.GetReturnType().id() != LogicalTypeId::VARCHAR) {
+		return true;
+	}
+	const std::string *collation = nullptr;
+	if (!AgreesOnCollation(subject, collation, ctx)) {
+		return false;
+	}
+	for (auto other : others) {
+		if (!AgreesOnCollation(*other, collation, ctx)) {
+			return false;
+		}
+	}
+	return true;
 }
 
 //! Issue #426: a column DuckDB does not read exactly is compared on the server
@@ -767,7 +943,8 @@ ExpressionEncodeResult FilterEncoder::EncodeConstantComparison(const LegacyConst
 															   const std::string &column_name,
 															   const LogicalType &column_type) {
 	std::string op;
-	if (!GetComparisonOperator(filter.comparison_type, op) || !codec::datetime::ServerHoldsTemporal(filter.constant)) {
+	if (!GetComparisonOperator(filter.comparison_type, op) || !codec::ServerHoldsValue(filter.constant) ||
+		!ServerComparesLike(column_type, filter.comparison_type)) {	 // #639
 		return {"", false};
 	}
 
@@ -782,7 +959,8 @@ ExpressionEncodeResult FilterEncoder::EncodeConstantComparison(const LegacyConst
 	auto constant_ctx = ctx;
 	constant_ctx.constant_comparison = filter.comparison_type;
 	std::string sql =
-		column_name + op + EncodeConstantValue(filter.constant, column_type, constant_ctx, ctx.filter_column_info);
+		ComparisonSql(column_type, filter.comparison_type, op, column_name,
+					  EncodeConstantValue(filter.constant, column_type, constant_ctx, ctx.filter_column_info));
 	return {sql, true};
 }
 
@@ -798,7 +976,7 @@ ExpressionEncodeResult FilterEncoder::EncodeInFilter(const LegacyInFilter &filte
 													 const LogicalType &column_type,
 													 const ExpressionEncodeContext &ctx) {
 	for (auto &value : filter.values) {
-		if (!codec::datetime::ServerHoldsTemporal(value)) {
+		if (!codec::ServerHoldsValue(value)) {
 			return {"", false};
 		}
 	}
@@ -822,17 +1000,13 @@ ExpressionEncodeResult FilterEncoder::EncodeInFilter(const LegacyInFilter &filte
 		}
 		return {ExpressionVocabulary::Conjunction(ranges, false), true};
 	}
-	std::string sql = column_name + " IN (";
+	std::vector<std::string> items;
 	for (idx_t i = 0; i < filter.values.size(); i++) {
-		if (i > 0) {
-			sql += ", ";
-		}
-		sql += IsDatetimeColumn(ctx.filter_column_info)
-				   ? EncodeConstantValue(filter.values[i], column_type, item_ctx, ctx.filter_column_info)
-				   : ValueToSQLLiteral(filter.values[i], column_type);
+		items.push_back(IsDatetimeColumn(ctx.filter_column_info)
+							? EncodeConstantValue(filter.values[i], column_type, item_ctx, ctx.filter_column_info)
+							: ValueToSQLLiteral(filter.values[i], column_type));
 	}
-	sql += ")";
-	return {sql, true};
+	return {InSql(column_type, column_name, items, false), true};  // #639: a binary's as pinned equalities
 }
 
 ExpressionEncodeResult FilterEncoder::EncodeConjunctionAnd(const LegacyConjunctionAndFilter &filter,
@@ -914,6 +1088,18 @@ ExpressionEncodeResult FilterEncoder::EncodeSearchCondition(const Expression &ex
 	return result;
 }
 
+ExpressionEncodeResult FilterEncoder::EncodeValue(const Expression &expr, const ExpressionEncodeContext &ctx) {
+	auto result = EncodeExpression(expr, ctx);
+	if (result.supported) {
+		SqlOperand operand;
+		operand.sql = result.sql;
+		operand.is_condition = EncodesAsSearchCondition(expr);
+		operand.type = expr.GetReturnType();
+		result.sql = ExpressionVocabulary::AsValue(operand);
+	}
+	return result;
+}
+
 //------------------------------------------------------------------------------
 // Expression Encoding
 //------------------------------------------------------------------------------
@@ -929,6 +1115,11 @@ ExpressionEncodeResult FilterEncoder::EncodeExpression(const Expression &expr, c
 	// different text per value for nothing. Roll them back on refusal.
 	const size_t mark = ctx.params ? ctx.params->params.size() : 0;
 	auto result = EncodeExpressionImpl(expr, ctx);
+	// Spec 094 D0: a superset where the caller takes the result as exact (a mandatory TableFilter, a MERGE's
+	// condition, any parent but AND / OR) would lose rows: refused.
+	if (result.supported && result.superset && !ctx.allow_superset) {
+		result = {"", false};
+	}
 	if (!result.supported && ctx.params && ctx.params->params.size() > mark) {
 		ctx.params->params.resize(mark);
 	}
@@ -1038,6 +1229,12 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeFunctionExpression: function=%s, args=%zu", func_name.c_str(),
 						   expr.GetChildren().size());
 
+	// Spec 094 P2 (D3): a spatial predicate of a column and a constant, as a superset (D0).
+	ExpressionEncodeResult spatial;
+	if (EncodeSpatialPredicate(expr, ctx, spatial)) {
+		return spatial;
+	}
+
 	// Check for LIKE pattern functions (prefix, suffix, contains)
 	if (IsLikePatternFunction(func_name)) {
 		if (expr.GetChildren().size() >= 2) {
@@ -1085,6 +1282,14 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 			MSSQL_FILTER_DEBUG_LOG(1, "EncodeFunctionExpression: argument encoding failed for %s", func_name.c_str());
 			return {"", false};
 		}
+		if (func_name == "+" || func_name == "-" || func_name == "*") {
+			// A money column computed in the DECIMAL DuckDB reads it as, not in money (#653; `/` is not mapped).
+			const auto *column = ColumnInfoOf(*arg, ctx);
+			if (column) {
+				result.sql =
+					ExpressionVocabulary::ArithmeticOperand(result.sql, arg->GetReturnType(), column->sql_type_name);
+			}
+		}
 		encoded_args.push_back(result.sql);
 	}
 
@@ -1093,12 +1298,581 @@ ExpressionEncodeResult FilterEncoder::EncodeFunctionExpression(const BoundFuncti
 	return {sql, true};
 }
 
+//===----------------------------------------------------------------------===//
+// Spec 094 P1 (D2): a vector distance compared with a constant, as a superset (D0)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+//! A double for the server: a `float` parameter (exact), or its 17-digit literal.
+std::string DoubleOperand(double value, const ExpressionEncodeContext &ctx) {
+	const auto literal =
+		codec::FormatSqlLiteral(Value::DOUBLE(value), LogicalType::DOUBLE, codec::LiteralContext::Filter);
+	if (ctx.params && ctx.params->params.size() < SqlParamSet::MAX_PARAMS) {
+		return "@" + ctx.params->Add("float", literal, Value::DOUBLE(value));
+	}
+	return literal;
+}
+
+//! One argument of the distance: a float32 vector(n) column of the scan, or a constant FLOAT[n].
+struct DistanceOperand {
+	std::string sql;
+	bool is_column = false;
+	VectorConstantFacts facts;	// a constant's
+};
+
+bool EncodeDistanceOperand(const Expression &arg, idx_t dimensions, const ExpressionEncodeContext &ctx,
+						   DistanceOperand &out) {
+	if (arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		const auto &value = arg.Cast<BoundConstantExpression>().GetValue();
+		if (!VectorConstantFactsOf(value, out.facts)) {
+			return false;
+		}
+		const auto declaration = "vector(" + std::to_string(dimensions) + ")";
+		const auto literal = codec::sql_vector::FormatLiteral(value, "");
+		if (ctx.params && ctx.params->params.size() < SqlParamSet::MAX_PARAMS) {
+			out.sql = "@" + ctx.params->Add(declaration, literal, value);
+		} else {
+			out.sql = "CAST(" + literal + " AS " + declaration + ")";
+		}
+		out.is_column = false;
+		return true;
+	}
+	const auto cls = arg.GetExpressionClass();
+	if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceOperand: class %d (%s)", (int)cls, arg.ToString().c_str());
+		return false;
+	}
+	// A float32 vector(n) only: a float16 one is refused against a float32 q (42243) and is off by its
+	// rounding against a float16 one (X1d).
+	const auto *column = ColumnInfoOf(arg, ctx);
+	if (!column || StringUtil::Lower(column->sql_type_name) != "vector" || column->scale != 0) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceOperand: column %s type '%s' scale %d", arg.ToString().c_str(),
+							   column ? column->sql_type_name.c_str() : "?", column ? (int)column->scale : -1);
+		return false;
+	}
+	auto column_ctx = ctx.child();
+	column_ctx.vector_operand = true;
+	auto encoded = EncodeValueExpression(arg, column_ctx);
+	if (!encoded.supported) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceOperand: column %s not rendered", arg.ToString().c_str());
+		return false;
+	}
+	out.sql = encoded.sql;
+	out.is_column = true;
+	return true;
+}
+
+//! The bound side of the comparison as a double; false for anything but a non-NULL numeric constant.
+bool ThresholdOf(const Expression &constant_side, double &threshold) {
+	if (constant_side.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &value = constant_side.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || !value.type().IsNumeric()) {
+		return false;
+	}
+	const auto as_double = value.DefaultTryCastAs(LogicalType::DOUBLE, nullptr, true);
+	if (!as_double) {
+		return false;
+	}
+	threshold = as_double->GetValue<double>();
+	return std::isfinite(threshold);
+}
+
+}  // namespace
+
+bool FilterEncoder::EncodeDistanceComparison(const Expression &distance_side, ExpressionType comparison,
+											 const Expression &constant_side, const ExpressionEncodeContext &ctx,
+											 ExpressionEncodeResult &result) {
+	VectorDistanceCall call;
+	if (!MatchVectorDistanceCall(distance_side, call)) {
+		return false;
+	}
+	// From here on the comparison is a distance's: refused unless every step below takes it (the generic
+	// path has no mapping for it either).
+	result = {"", false};
+	const auto refuse = [&](const char *why) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceComparison: %s", why);
+		return true;
+	};
+	if (!ctx.vector_pushdown) {
+		return refuse("mssql_vector_pushdown is off, or the catalog reads a vector as text");
+	}
+	// Only the ordered comparisons have a superset form: `=` / `<>` against DuckDB's NaN (a zero vector's
+	// cosine) and the server's 1.0 have none (D2).
+	bool upper;
+	switch (comparison) {
+	case ExpressionType::COMPARE_LESSTHAN:
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		upper = true;
+		break;
+	case ExpressionType::COMPARE_GREATERTHAN:
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		upper = false;
+		break;
+	default:
+		return refuse("not an ordered comparison");
+	}
+	double threshold;
+	if (!ThresholdOf(constant_side, threshold)) {
+		return refuse("the threshold is not a numeric constant");
+	}
+	// The dot product is VECTOR_DISTANCE('dot') negated: `ip < r` is `dot > -r`.
+	std::string op;
+	ExpressionType server_comparison = comparison;
+	if (call.negated) {
+		server_comparison = FlipComparisonExpression(comparison);
+		threshold = -threshold;
+		upper = !upper;
+	}
+	if (!GetComparisonOperator(server_comparison, op)) {
+		return refuse("no operator");
+	}
+	// A euclidean distance is never negative: a negative threshold is all rows or none, nothing to push.
+	if (call.metric == VectorMetric::Euclidean && threshold < 0) {
+		return refuse("a negative euclidean threshold");
+	}
+
+	const auto mark = ctx.params ? ctx.params->params.size() : 0;
+	const auto rollback = [&](const char *why) {
+		if (ctx.params && ctx.params->params.size() > mark) {
+			ctx.params->params.resize(mark);
+		}
+		return refuse(why);
+	};
+	DistanceOperand left;
+	DistanceOperand right;
+	if (!EncodeDistanceOperand(*call.left, call.dimensions, ctx, left) ||
+		!EncodeDistanceOperand(*call.right, call.dimensions, ctx, right)) {
+		return rollback("an argument is neither a float32 vector column nor a constant FLOAT[n]");
+	}
+	if (!left.is_column && !right.is_column) {
+		return rollback("two constants (DuckDB folds them)");
+	}
+	const VectorConstantFacts *q = !left.is_column ? &left.facts : !right.is_column ? &right.facts : nullptr;
+	VectorGuard guard;
+	if (!VectorGuardFor(call.metric, call.dimensions, q, guard)) {
+		return rollback("the constant lies outside the range the server computes as DuckDB");
+	}
+
+	// The guard: a row whose largest magnitude lies outside [lo, hi] is kept, not computed (X1c: 8115, or a
+	// cosine of 1.0 / 0.0). VECTOR_NORM(norminf) never fails.
+	const auto lo = guard.lo > 0 ? DoubleOperand(guard.lo, ctx) : std::string();
+	const auto hi = DoubleOperand(guard.hi, ctx);
+	std::string null_tests;
+	std::string inside;
+	for (const auto *operand : {&left, &right}) {
+		if (!operand->is_column) {
+			continue;
+		}
+		null_tests += " WHEN " + operand->sql + " IS NULL THEN 0";
+		const auto norm = "VECTOR_NORM(" + operand->sql + ", 'norminf')";
+		const auto range = lo.empty() ? norm + " <= " + hi : norm + " BETWEEN " + lo + " AND " + hi;
+		inside += inside.empty() ? range : " AND " + range;
+	}
+	const auto distance =
+		std::string("VECTOR_DISTANCE('") + VectorMetricName(call.metric) + "', " + left.sql + ", " + right.sql + ")";
+	// The server's double arithmetic of the bound adds a few of its own roundings: these terms widen it.
+	const double slack = std::ldexp(1.0, -40);
+	const double u = FLOAT32_UNIT_ROUNDOFF;
+	// Every number of the condition first: one that is not finite (a threshold near DBL_MAX, squared) is not
+	// sent -- a literal of it cannot be written, and nothing is to be gained from it.
+	double threshold_term = 0;	// cosine: the widened threshold; dot / euclidean: the constant part
+	double k = 0;				// dot / euclidean: the factor of the norms' term
+	double under = 0;			// euclidean: the absolute term
+	switch (call.metric) {
+	case VectorMetric::Cosine: {
+		const double bound = CosineBound(call.dimensions) * (1 + slack);
+		threshold_term =
+			upper ? std::nextafter(threshold + bound, HUGE_VAL) : std::nextafter(threshold - bound, -HUGE_VAL);
+		break;
+	}
+	case VectorMetric::Dot: {
+		const double bound = UnderflowTerm(call.dimensions) * (1 + slack);
+		threshold_term =
+			upper ? std::nextafter(threshold + bound, HUGE_VAL) : std::nextafter(threshold - bound, -HUGE_VAL);
+		k = DotFactor(call.dimensions) * (1 + slack);
+		break;
+	}
+	case VectorMetric::Euclidean: {
+		// On the squares, each side's float32 square root undone: d < r gives S < r^2 / (1 - u)^2, the
+		// server's S within k (|a| + |b|)^2 + U of it, its d^2 within (1 + u)^2 of S (and the mirror for >).
+		const double r2 = threshold * threshold;
+		threshold_term = upper ? r2 * (1 + u) * (1 + u) / ((1 - u) * (1 - u)) * (1 + slack)
+							   : r2 * (1 - u) * (1 - u) / ((1 + u) * (1 + u)) * (1 - slack);
+		const double grow = upper ? (1 + u) * (1 + u) * (1 + slack) : 1 + slack;
+		k = SquaredEuclideanFactor(call.dimensions) * grow;
+		under = UnderflowTerm(call.dimensions) * grow;
+		break;
+	}
+	}
+	if (!std::isfinite(threshold_term) || !std::isfinite(k) || !std::isfinite(under)) {
+		return rollback("a bound of the condition is not finite");
+	}
+	// Upper bounds of |a| and |b|: a constant's norm from its elements; a column's sqrt(n) |v|inf, which
+	// VECTOR_NORM(norminf) gives exactly and never fails (the server's norm2 can overflow, X1c, and may
+	// underflow, which would shrink the bound).
+	const double root_n = std::nextafter(std::sqrt(static_cast<double>(call.dimensions)), HUGE_VAL);
+	std::string root_n_sql;
+	const auto norm = [&](const DistanceOperand &operand) {
+		if (!operand.is_column) {
+			return DoubleOperand(operand.facts.norm2 * (1 + slack), ctx);
+		}
+		if (root_n_sql.empty()) {
+			root_n_sql = DoubleOperand(root_n, ctx);
+		}
+		return root_n_sql + " * VECTOR_NORM(" + operand.sql + ", 'norminf')";
+	};
+	std::string condition;
+	switch (call.metric) {
+	case VectorMetric::Cosine:
+		condition = distance + op + DoubleOperand(threshold_term, ctx);
+		break;
+	case VectorMetric::Dot:
+		// |DuckDB - server| <= k |a| |b| + U.
+		condition = distance + op + DoubleOperand(threshold_term, ctx) + (upper ? " + " : " - ") +
+					DoubleOperand(k, ctx) + " * " + norm(left) + " * " + norm(right);
+		break;
+	case VectorMetric::Euclidean: {
+		const auto sign = upper ? " + " : " - ";
+		condition = "SQUARE(" + distance + ")" + op + DoubleOperand(threshold_term, ctx) + sign +
+					DoubleOperand(k, ctx) + " * SQUARE(" + norm(left) + " + " + norm(right) + ")" + sign +
+					DoubleOperand(under, ctx);
+		break;
+	}
+	}
+	// A CASE, not AND / OR: the server does not promise to short-circuit those, and the distance must not be
+	// computed outside the guard.
+	result.sql =
+		"(CASE" + null_tests + " WHEN NOT (" + inside + ") THEN 1 WHEN " + condition + " THEN 1 ELSE 0 END = 1)";
+	result.supported = true;
+	result.superset = true;
+	MSSQL_FILTER_DEBUG_LOG(1, "EncodeDistanceComparison: superset %s", result.sql.c_str());
+	return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Spec 094 P2 (D3): a spatial predicate of a column and a constant, as a superset (D0)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+//! The expression under DuckDB's casts between GEOMETRY types, which change only the CRS (a geography column,
+//! GEOMETRY('OGC:CRS84'), against a constant of none): the shape is the same, and every predicate here ignores
+//! the CRS, as DuckDB does.
+const Expression &UnderCrsCasts(const Expression &expr) {
+	const Expression *current = &expr;
+	while (current->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION && BoundCastExpression::IsCast(*current)) {
+		const auto &child = BoundCastExpression::Child(current->Cast<BoundFunctionExpression>());
+		if (current->GetReturnType().id() != LogicalTypeId::GEOMETRY ||
+			child.GetReturnType().id() != LogicalTypeId::GEOMETRY) {
+			break;
+		}
+		current = &child;
+	}
+	return *current;
+}
+
+//! A constant GEOMETRY's 2D extent; false for NULL, EMPTY, a WKB DuckDB cannot read, or a non-finite extent --
+//! nothing to compare with, so nothing is pushed (D3).
+bool ExtentOfConstant(const Expression &expr, GeometryExtent &extent) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || value.type().id() != LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	const auto &wkb = StringValue::Get(value);
+	extent = GeometryExtent::Empty();
+	try {
+		Geometry::GetExtent(string_t(wkb.data(), static_cast<uint32_t>(wkb.size())), extent);
+	} catch (std::exception &) {
+		return false;
+	}
+	return extent.HasXY();
+}
+
+}  // namespace
+
+bool FilterEncoder::IsSpatialSupersetPredicate(const std::string &lower_name, bool &within_distance) {
+	SpatialPredicate predicate;
+	if (!SpatialPredicateOf(lower_name, predicate)) {
+		return false;
+	}
+	within_distance = predicate == SpatialPredicate::WithinDistance;
+	return true;
+}
+
+bool FilterEncoder::EncodeSpatialPredicate(const BoundFunctionExpression &expr, const ExpressionEncodeContext &ctx,
+										   ExpressionEncodeResult &result) {
+	SpatialPredicate predicate;
+	if (!SpatialPredicateOf(StringUtil::Lower(expr.Function().GetName().GetIdentifierName()), predicate)) {
+		return false;
+	}
+	const auto &children = expr.GetChildren();
+	const idx_t arity = predicate == SpatialPredicate::WithinDistance ? 3 : 2;
+	if (children.size() != arity || children[0]->GetReturnType().id() != LogicalTypeId::GEOMETRY ||
+		children[1]->GetReturnType().id() != LogicalTypeId::GEOMETRY) {
+		return false;
+	}
+	// From here on the call is a spatial predicate's: refused unless every step below takes it (the generic path
+	// has no mapping for it either).
+	result = {"", false};
+	const auto refuse = [&](const char *why) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeSpatialPredicate: %s", why);
+		return true;
+	};
+	if (!ctx.spatial_pushdown) {
+		return refuse("mssql_spatial_pushdown is off");
+	}
+	// One side a column of the scan, the other a constant, in either order: every predicate here implies the
+	// envelopes meet whichever side is which.
+	const auto &first = UnderCrsCasts(*children[0]);
+	const auto &second = UnderCrsCasts(*children[1]);
+	const bool first_constant = first.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+	const auto &column_side = first_constant ? second : first;
+	const auto &constant_side = first_constant ? first : second;
+	GeometryExtent extent;
+	if (!ExtentOfConstant(constant_side, extent)) {
+		return refuse("no constant with a finite extent (NULL, EMPTY, unreadable, or two columns)");
+	}
+	const auto cls = column_side.GetExpressionClass();
+	if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF) {
+		return refuse("the other side is not a column");
+	}
+	const auto *column = ColumnInfoOf(column_side, ctx);
+	const auto type_name = column ? StringUtil::Lower(column->sql_type_name) : std::string();
+	if (type_name != "geometry" && type_name != "geography") {
+		return refuse("not a geometry / geography column");
+	}
+	double x0 = extent.x_min;
+	double y0 = extent.y_min;
+	double x1 = extent.x_max;
+	double y1 = extent.y_max;
+	if (predicate == SpatialPredicate::WithinDistance) {
+		double d;
+		if (!ThresholdOf(*children[2], d) || d < 0) {
+			return refuse("ST_DWithin's distance is not a finite, non-negative constant");
+		}
+		// The distance between two shapes is at least their envelopes' L-infinity gap, so the extent grown by d
+		// on each side is met by every row within d. Grown a little more, by a margin relative to the
+		// coordinates: DuckDB's distance is computed in doubles (the spatial extension's own), and a row it keeps
+		// at d by a rounding must not fall outside the box by another.
+		const double scale = std::max({std::fabs(x0), std::fabs(x1), std::fabs(y0), std::fabs(y1), d, 1.0});
+		const double grow = d + scale * std::ldexp(1.0, -40);
+		x0 -= grow;
+		y0 -= grow;
+		x1 += grow;
+		y1 += grow;
+		if (!std::isfinite(x0) || !std::isfinite(y0) || !std::isfinite(x1) || !std::isfinite(y1)) {
+			return refuse("ST_DWithin's grown extent is not finite");
+		}
+	}
+
+	const auto mark = ctx.params ? ctx.params->params.size() : 0;
+	auto column_ctx = ctx.child();
+	column_ctx.spatial_operand = true;
+	auto encoded = EncodeValueExpression(column_side, column_ctx);
+	if (!encoded.supported) {
+		if (ctx.params && ctx.params->params.size() > mark) {
+			ctx.params->params.resize(mark);
+		}
+		return refuse("the column is not rendered");
+	}
+	const auto &g = encoded.sql;
+	const bool geography = type_name == "geography";
+	// The row's envelope, computed once, in a scalar subquery. The envelope's corner points 1 and 3 are opposite;
+	// which is the lower one is not documented, so each bound is compared through both (X4: the order-free form,
+	// 1.7x the CPU of trusting the order measured).
+	const std::string e = "[__mssql_env].[e]";
+	const auto corner = [&](int point, const char *axis) {
+		return e + ".STPointN(" + std::to_string(point) + ").ST" + axis;
+	};
+	const auto px0 = DoubleOperand(x0, ctx);
+	const auto py0 = DoubleOperand(y0, ctx);
+	const auto px1 = DoubleOperand(x1, ctx);
+	const auto py1 = DoubleOperand(y1, ctx);
+	const auto meets = "(" + corner(1, "X") + " <= " + px1 + " OR " + corner(3, "X") + " <= " + px1 + ") AND (" +
+					   corner(1, "X") + " >= " + px0 + " OR " + corner(3, "X") + " >= " + px0 + ") AND (" +
+					   corner(1, "Y") + " <= " + py1 + " OR " + corner(3, "Y") + " <= " + py1 + ") AND (" +
+					   corner(1, "Y") + " >= " + py0 + " OR " + corner(3, "Y") + " >= " + py0 + ")";
+	// An invalid shape, which the server's methods refuse (6522 / 24144, X2), is let through for DuckDB to
+	// decide; a NULL or EMPTY shape's envelope has no corners, so it is not (every predicate here is false or NULL
+	// for it in DuckDB). A CASE, not AND / OR: the server does not promise to short-circuit those -- and in a
+	// WHERE it may still evaluate a WHEN's own method for a row an earlier WHEN decided (measured: STGeometryType
+	// on an invalid geography, 24144), so every method that refuses an invalid shape is inside the subquery,
+	// which it evaluates only for the rows that reach it. STX / Long / Lat and STIsValid refuse none.
+	std::string sql = "(CASE WHEN " + g + ".STIsValid() = 0 THEN 1";
+	// A point is compared by its coordinates, the stored doubles DuckDB reads: an envelope costs 8x the CPU for
+	// a geometry point, 4x for a geography one (X4). STX / Lat are NULL for any other shape.
+	const auto x = geography ? g + ".Long" : g + ".STX";
+	const auto y = geography ? g + ".Lat" : g + ".STY";
+	sql += " WHEN " + y + " IS NOT NULL THEN CASE WHEN " + x + " >= " + px0 + " AND " + x + " <= " + px1 + " AND " + y +
+		   " >= " + py0 + " AND " + y + " <= " + py1 + " THEN 1 ELSE 0 END";
+	const auto envelope_test = [&](const std::string &shape) {
+		return "(SELECT CASE WHEN " + meets + " THEN 1 ELSE 0 END FROM (SELECT " + shape +
+			   ".STEnvelope() AS [e]) AS [__mssql_env]) = 1";
+	};
+	if (!geography) {
+		sql += " WHEN " + envelope_test(g) + " THEN 1 ELSE 0 END = 1)";
+	} else {
+		// A geography in its planar form, longitude / latitude as DuckDB reads it (GEOMETRY('OGC:CRS84'), owner
+		// 2026-11-24) -- its own envelope methods are geodesic. A FullGlobe has none (24303): not sent, DuckDB reads
+		// it as NULL. A shape valid on the sphere can be invalid in the plane -- a multipolygon across the
+		// antimeridian, whose parts overlap there (24409) -- where STEnvelope fails (24144): let through, the
+		// envelope a subquery deeper, evaluated only for a planar form that is valid (review of P2a).
+		const std::string planar = "[__mssql_pl].[p]";
+		sql += " WHEN (SELECT CASE WHEN " + planar + ".STIsValid() = 0 THEN 1 WHEN " + envelope_test(planar) +
+			   " THEN 1 ELSE 0 END FROM (SELECT CASE WHEN " + g + ".STGeometryType() = 'FullGlobe' THEN NULL ELSE " +
+			   "geometry::STGeomFromWKB(" + g +
+			   ".STAsBinary(), 0) END AS [p]) AS [__mssql_pl]) = 1 THEN 1 ELSE 0 END = 1)";
+	}
+	result.sql = sql;
+	result.supported = true;
+	result.superset = true;
+	MSSQL_FILTER_DEBUG_LOG(1, "EncodeSpatialPredicate: superset %s", result.sql.c_str());
+	return true;
+}
+
+//===----------------------------------------------------------------------===//
+// #515: a year compared with constants, as a range on the column
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+//! `year(x)` (or `date_part('year', x)`) of a date / datetime / smalldatetime / datetime2 / datetimeoffset column of
+//! the scan: the column's expression -- DuckDB's precision cast over a datetime2 stripped, as for any date part -- and
+//! its years. DuckDB's own MonotonePreimageRule already turns `year(x) <op> c` into a range for a DATE / TIMESTAMP
+//! column; what reaches here is the rest: `extract(year …)`, a datetime2 read as TIMESTAMP_MS / TIMESTAMP_NS, and a
+//! datetimeoffset (ICU's year, which the rule does not take).
+bool YearCallOf(const Expression &expr, const ExpressionEncodeContext &ctx, const Expression *&column_expr,
+				YearColumn &column) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	const auto &fn = expr.Cast<BoundFunctionExpression>();
+	const auto name = StringUtil::Lower(fn.Function().GetName().GetIdentifierName());
+	const auto &children = fn.GetChildren();
+	const Expression *arg = nullptr;
+	bool rounded = false;
+	if (name == "year" && children.size() == 1) {
+		arg = children[0].get();
+	} else if ((name == "date_part" || name == "datepart") && children.size() == 2 &&
+			   children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		const auto &part = children[0]->Cast<BoundConstantExpression>().GetValue();
+		DatePartSpecifier specifier;
+		if (part.IsNull() || part.type().id() != LogicalTypeId::VARCHAR ||
+			!TryGetDatePartSpecifier(StringValue::Get(part), specifier) || specifier != DatePartSpecifier::YEAR) {
+			return false;
+		}
+		arg = children[1].get();
+	} else {
+		return false;
+	}
+	if (BoundCastExpression::IsCast(*arg)) {
+		const auto &cast_fn = arg->Cast<BoundFunctionExpression>();
+		const auto &cast_child = BoundCastExpression::Child(cast_fn);
+		const auto &source = cast_child.GetReturnType();
+		const auto &target = BoundCastExpression::TargetType(cast_fn);
+		// TIMESTAMP_NS to TIMESTAMP rounds: YearColumn::rounds_from_nanoseconds moves the bounds with it.
+		const bool rounds = source.id() == LogicalTypeId::TIMESTAMP_NS && target.id() == LogicalTypeId::TIMESTAMP;
+		if (!rounds && !ExpressionVocabulary::IsNaiveTimestampCast(source, target)) {
+			return false;
+		}
+		rounded = rounds;
+		arg = &cast_child;
+	}
+	const auto *info = ColumnRefInfo(*arg, ctx);
+	// A datetimeoffset's year (ICU's, over the TIMESTAMP WITH TIME ZONE itself) is the session TimeZone's: its bounds
+	// need the query's context.
+	if (!info || !YearColumnOf(*info, ctx.client_context, column)) {
+		return false;
+	}
+	if (!rounded) {
+		// date_part / extract bind TIMESTAMP_NS itself and truncate: the year of the stored value, midnight bounds.
+		column.rounds_from_nanoseconds = false;
+	}
+	column_expr = arg;
+	return true;
+}
+
+//! A non-NULL integer constant.
+bool YearConstantOf(const Expression &expr, int64_t &out) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+		return false;
+	}
+	const auto &value = expr.Cast<BoundConstantExpression>().GetValue();
+	if (value.IsNull() || !value.type().IsIntegral()) {
+		return false;
+	}
+	const auto as_bigint = value.DefaultTryCastAs(LogicalType::BIGINT, nullptr, true);
+	if (!as_bigint) {
+		return false;
+	}
+	out = as_bigint->GetValue<int64_t>();
+	return true;
+}
+
+//! The column within the years, its bounds declared as the column is (midnight is exact in each declaration).
+bool EncodeYearSpans(const Expression &column_expr, const YearColumn &column, const std::vector<YearSpan> &spans,
+					 const ExpressionEncodeContext &ctx, ExpressionEncodeResult &out) {
+	auto column_ctx = ctx.child();
+	const auto column_sql = EncodeValueExpression(column_expr, column_ctx);
+	if (!column_sql.supported) {
+		return false;
+	}
+	const auto bound = [&](const Value &value) -> std::string {
+		const auto literal = ExpressionVocabulary::ValueToSQLLiteral(value, value.type());
+		if (ctx.params && ctx.params->params.size() < SqlParamSet::MAX_PARAMS) {
+			return "@" + ctx.params->Add(column.declaration, literal, value);
+		}
+		return "CAST(" + literal + " AS " + column.declaration + ")";
+	};
+	std::string sql;
+	if (!YearSpansSql(column, column_sql.sql, spans, bound, sql)) {
+		return false;
+	}
+	MSSQL_FILTER_DEBUG_LOG(2, "EncodeYearSpans: %s", sql.c_str());
+	out = {sql, true};
+	return true;
+}
+
+//! `year(x) <comparison> c`.
+bool EncodeYearComparison(const Expression &year_side, ExpressionType comparison, const Expression &constant_side,
+						  const ExpressionEncodeContext &ctx, ExpressionEncodeResult &out) {
+	const Expression *column_expr = nullptr;
+	YearColumn column;
+	int64_t constant;
+	std::vector<YearSpan> spans;
+	return YearCallOf(year_side, ctx, column_expr, column) && YearConstantOf(constant_side, constant) &&
+		   YearSpansOf(comparison, constant, spans) && EncodeYearSpans(*column_expr, column, spans, ctx, out);
+}
+
+}  // namespace
+
 ExpressionEncodeResult FilterEncoder::EncodeComparisonExpression(const BoundFunctionExpression &expr,
 																 const ExpressionEncodeContext &ctx) {
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeComparisonExpression: type=%d", (int)expr.GetExpressionType());
 
 	const auto &left = BoundComparisonExpression::Left(expr);
 	const auto &right = BoundComparisonExpression::Right(expr);
+
+	// Spec 094 P1: a vector distance against a constant, a superset (D0).
+	ExpressionEncodeResult distance_result;
+	if (EncodeDistanceComparison(left, expr.GetExpressionType(), right, ctx, distance_result) ||
+		EncodeDistanceComparison(right, FlipComparisonExpression(expr.GetExpressionType()), left, ctx,
+								 distance_result)) {
+		return distance_result;
+	}
+
+	// #515: a year against a constant, as a range on the column (an index on it is sought).
+	ExpressionEncodeResult year_result;
+	if (EncodeYearComparison(left, expr.GetExpressionType(), right, ctx, year_result) ||
+		EncodeYearComparison(right, FlipComparisonExpression(expr.GetExpressionType()), left, ctx, year_result)) {
+		return year_result;
+	}
 
 	// Check for rowid equality: rowid = value (Spec 001-pk-rowid-semantics)
 	if (expr.GetExpressionType() == ExpressionType::COMPARE_EQUAL && ctx.HasPKInfo()) {
@@ -1124,6 +1898,17 @@ ExpressionEncodeResult FilterEncoder::EncodeComparisonExpression(const BoundFunc
 
 	if (!LossyOperandsPushable(left, {&right}, ctx) && !LossyOperandsPushable(right, {&left}, ctx)) {
 		MSSQL_FILTER_DEBUG_LOG(1, "EncodeComparisonExpression: a lossy-read column against another value");
+		return {"", false};
+	}
+	// #639: a uniqueidentifier's order is not DuckDB's: only its equality is sent (a binary's every
+	// comparison is, in DuckDB's terms: ComparisonSql).
+	if (!ServerComparesLike(left.GetReturnType(), expr.GetExpressionType())) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeComparisonExpression: the server orders %s otherwise",
+							   left.GetReturnType().ToString().c_str());
+		return {"", false};
+	}
+	if (!StringOperandsShareCollation(left, {&right}, ctx)) {  // #635
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeComparisonExpression: string columns of two collations (468)");
 		return {"", false};
 	}
 
@@ -1170,7 +1955,8 @@ ExpressionEncodeResult FilterEncoder::EncodeComparisonExpression(const BoundFunc
 		return {"", false};
 	}
 
-	std::string sql = ExpressionVocabulary::Comparison(op, left_result.sql, right_result.sql);
+	std::string sql =
+		ComparisonSql(left.GetReturnType(), expr.GetExpressionType(), op, left_result.sql, right_result.sql);
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeComparisonExpression: encoded -> %s", sql.c_str());
 	return {sql, true};
 }
@@ -1260,8 +2046,32 @@ ExpressionEncodeResult FilterEncoder::EncodeOperatorExpression(const BoundOperat
 		for (idx_t i = 1; i < children.size(); i++) {
 			list.push_back(children[i].get());
 		}
+		// #515: a year in a list of constants, as ranges on the column (NOT IN as the years around them).
+		{
+			const Expression *column_expr = nullptr;
+			YearColumn column;
+			std::vector<int64_t> years;
+			for (auto item : list) {
+				int64_t year;
+				if (!YearConstantOf(*item, year)) {
+					break;
+				}
+				years.push_back(year);
+			}
+			std::vector<YearSpan> spans;
+			ExpressionEncodeResult year_result;
+			if (years.size() == list.size() && YearCallOf(*children[0], ctx, column_expr, column) &&
+				YearSpansIn(years, expr.GetExpressionType() == ExpressionType::COMPARE_NOT_IN, spans) &&
+				EncodeYearSpans(*column_expr, column, spans, ctx, year_result)) {
+				return year_result;
+			}
+		}
 		if (!LossyOperandsPushable(*children[0], list, ctx)) {
 			MSSQL_FILTER_DEBUG_LOG(1, "EncodeOperatorExpression: IN over a lossy-read column and another value");
+			return {"", false};
+		}
+		if (!StringOperandsShareCollation(*children[0], list, ctx)) {  // #635
+			MSSQL_FILTER_DEBUG_LOG(1, "EncodeOperatorExpression: IN over string columns of two collations (468)");
 			return {"", false};
 		}
 		auto operand_ctx = ctx.child();
@@ -1306,7 +2116,7 @@ ExpressionEncodeResult FilterEncoder::EncodeOperatorExpression(const BoundOperat
 			}
 			items.push_back(item_result.sql);
 		}
-		std::string sql = ExpressionVocabulary::In(operand_result.sql, items, negated);
+		std::string sql = InSql(children[0]->GetReturnType(), operand_result.sql, items, negated);	// #639
 		MSSQL_FILTER_DEBUG_LOG(2, "EncodeOperatorExpression: encoded -> %s", sql.c_str());
 		return {sql, true};
 	}
@@ -1320,6 +2130,13 @@ ExpressionEncodeResult FilterEncoder::EncodeOperatorExpression(const BoundOperat
 ExpressionEncodeResult FilterEncoder::EncodeCaseExpression(const BoundCaseExpression &expr,
 														   const ExpressionEncodeContext &ctx) {
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeCaseExpression: case_checks=%zu", expr.CaseChecks().size());
+
+	// Branches of two collations leave the CASE's own unresolved: the server's 457 wherever it is used,
+	// IS NULL included (review of #647).
+	if (!StringOperandsShareCollation(expr, {}, ctx)) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeCaseExpression: string branches of two collations (457)");
+		return {"", false};
+	}
 
 	auto child_ctx = ctx.child();
 	std::vector<std::string> whens;
@@ -1371,10 +2188,58 @@ ExpressionEncodeResult FilterEncoder::EncodeBetweenExpression(const BoundFunctio
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeBetweenExpression: lower_inclusive=%s, upper_inclusive=%s",
 						   lower_inclusive ? "true" : "false", upper_inclusive ? "true" : "false");
 
+	// Spec 094 P1: a vector distance between two constants is its two comparisons, each a superset (D0).
+	ExpressionEncodeResult lower_distance;
+	if (EncodeDistanceComparison(
+			BoundBetweenExpression::Input(expr),
+			lower_inclusive ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_GREATERTHAN,
+			BoundBetweenExpression::LowerBound(expr), ctx, lower_distance)) {
+		ExpressionEncodeResult upper_distance;
+		if (!lower_distance.supported ||
+			!EncodeDistanceComparison(
+				BoundBetweenExpression::Input(expr),
+				upper_inclusive ? ExpressionType::COMPARE_LESSTHANOREQUALTO : ExpressionType::COMPARE_LESSTHAN,
+				BoundBetweenExpression::UpperBound(expr), ctx, upper_distance) ||
+			!upper_distance.supported) {
+			return {"", false};
+		}
+		return {"(" + lower_distance.sql + " AND " + upper_distance.sql + ")", true, true};
+	}
+
+	// #515: a year between two constants, as a range on the column.
+	{
+		const Expression *column_expr = nullptr;
+		YearColumn column;
+		int64_t low;
+		int64_t high;
+		std::vector<YearSpan> spans;
+		ExpressionEncodeResult year_result;
+		if (YearCallOf(BoundBetweenExpression::Input(expr), ctx, column_expr, column) &&
+			YearConstantOf(BoundBetweenExpression::LowerBound(expr), low) &&
+			YearConstantOf(BoundBetweenExpression::UpperBound(expr), high) &&
+			YearSpansBetween(low, lower_inclusive, high, upper_inclusive, spans) &&
+			EncodeYearSpans(*column_expr, column, spans, ctx, year_result)) {
+			return year_result;
+		}
+	}
+
 	if (!LossyOperandsPushable(BoundBetweenExpression::Input(expr),
 							   {&BoundBetweenExpression::LowerBound(expr), &BoundBetweenExpression::UpperBound(expr)},
 							   ctx)) {
 		MSSQL_FILTER_DEBUG_LOG(1, "EncodeBetweenExpression: a lossy-read column against another value");
+		return {"", false};
+	}
+	// #639: a uniqueidentifier's order is not the server's.
+	const auto &between_type = BoundBetweenExpression::Input(expr).GetReturnType();
+	if (ServerComparisonOf(between_type) == ServerComparison::EqualityOnly) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeBetweenExpression: the server orders the input otherwise");
+		return {"", false};
+	}
+	if (!StringOperandsShareCollation(
+			BoundBetweenExpression::Input(expr),
+			{&BoundBetweenExpression::LowerBound(expr), &BoundBetweenExpression::UpperBound(expr)},
+			ctx)) {	 // #635
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeBetweenExpression: string columns of two collations (468)");
 		return {"", false};
 	}
 
@@ -1431,8 +2296,24 @@ ExpressionEncodeResult FilterEncoder::EncodeBetweenExpression(const BoundFunctio
 		return {"", false};
 	}
 
-	std::string sql = ExpressionVocabulary::Between(input_result.sql, lower_result.sql, upper_result.sql,
-													lower_inclusive, upper_inclusive);
+	std::string sql;
+	if (ServerComparisonOf(between_type) == ServerComparison::LengthPinned) {
+		// #639: a binary's bounds as its exact comparisons.
+		const auto lower_type =
+			lower_inclusive ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_GREATERTHAN;
+		const auto upper_type =
+			upper_inclusive ? ExpressionType::COMPARE_LESSTHANOREQUALTO : ExpressionType::COMPARE_LESSTHAN;
+		std::string lower_op, upper_op;
+		GetComparisonOperator(lower_type, lower_op);
+		GetComparisonOperator(upper_type, upper_op);
+		sql = ExpressionVocabulary::Conjunction(
+			{ComparisonSql(between_type, lower_type, lower_op, input_result.sql, lower_result.sql),
+			 ComparisonSql(between_type, upper_type, upper_op, input_result.sql, upper_result.sql)},
+			true);
+	} else {
+		sql = ExpressionVocabulary::Between(input_result.sql, lower_result.sql, upper_result.sql, lower_inclusive,
+											upper_inclusive);
+	}
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeBetweenExpression: encoded -> %s", sql.c_str());
 	return {sql, true};
 }
@@ -1445,7 +2326,8 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 		if (!ctx.resolver->Resolve(expr, sql, column)) {
 			return {"", false};
 		}
-		if (column && column->comparison_differs && !ctx.null_test_operand) {
+		if (column && column->comparison_differs && !ctx.null_test_operand && !ctx.vector_operand &&
+			!ctx.spatial_operand) {
 			return {"", false};	 // issue #514: compared as itself on the server, as text here
 		}
 		return {sql, true};
@@ -1504,7 +2386,8 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 
 	// Issue #514, as in Encode: a column read through a cast is not compared on the server.
 	if (ctx.mssql_columns && table_col_idx < ctx.mssql_columns->size() &&
-		(*ctx.mssql_columns)[table_col_idx].comparison_differs && !ctx.null_test_operand) {
+		(*ctx.mssql_columns)[table_col_idx].comparison_differs && !ctx.null_test_operand && !ctx.vector_operand &&
+		!ctx.spatial_operand) {
 		MSSQL_FILTER_DEBUG_LOG(1, "EncodeColumnRef: column %llu compares unlike DuckDB, not pushed",
 							   (unsigned long long)table_col_idx);
 		return {"", false};
@@ -1518,10 +2401,11 @@ ExpressionEncodeResult FilterEncoder::EncodeColumnRef(const BoundColumnRefExpres
 
 ExpressionEncodeResult FilterEncoder::EncodeConstant(const BoundConstantExpression &expr,
 													 const ExpressionEncodeContext &ctx) {
-	if (!codec::datetime::ServerHoldsTemporal(expr.GetValue())) {
+	if (!codec::ServerHoldsValue(expr.GetValue())) {
 		// Issue #447: 'infinity', a year past 9999 -- no server value equals or
 		// bounds it as DuckDB's does, and as a parameter it would be refused.
-		// The filter stays with DuckDB, whose answer it is.
+		// The filter stays with DuckDB, whose answer it is. So does a float's
+		// NaN / infinity, which no literal says (review of #766).
 		return {"", false};
 	}
 	std::string sql = EncodeConstantValue(expr.GetValue(), expr.GetReturnType(), ctx, ctx.constant_peer);
@@ -1542,12 +2426,16 @@ ExpressionEncodeResult FilterEncoder::EncodeConjunctionExpression(const BoundCon
 	bool is_and = (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND);
 
 	auto child_ctx = ctx.child();
+	// Spec 094 D0: AND and OR pass a superset up (either one with a superset child is one); nothing else does.
+	child_ctx.allow_superset = ctx.allow_superset;
 	std::vector<std::string> conditions;
 	bool all_supported = true;
+	bool any_superset = false;
 
 	for (const auto &child : expr.GetChildren()) {
 		// Each conjunct is predicate position — a bare bit child needs `= 1`.
 		auto result = EncodeSearchCondition(*child, child_ctx);
+		any_superset = any_superset || (result.supported && result.superset);
 		if (is_and) {
 			// AND: partial pushdown allowed - skip unsupported children
 			if (result.supported && !result.sql.empty()) {
@@ -1572,7 +2460,7 @@ ExpressionEncodeResult FilterEncoder::EncodeConjunctionExpression(const BoundCon
 
 	std::string sql = ExpressionVocabulary::Conjunction(conditions, is_and);
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeConjunctionExpression: encoded -> %s", sql.c_str());
-	return {sql, all_supported};
+	return {sql, all_supported, any_superset};
 }
 
 ExpressionEncodeResult FilterEncoder::EncodeLikePattern(const std::string &function_name, const Expression &column_expr,
@@ -1613,9 +2501,17 @@ ExpressionEncodeResult FilterEncoder::EncodeLikePattern(const std::string &funct
 	// Spec 076: the pattern is compared with the column, so it is declared from
 	// it (a varchar column keeps a seekable prefix pattern); without a sink this
 	// is the N'...' literal it always was.
-	std::string like_pattern =
-		EncodeConstantValue(Value(pattern_text), LogicalType::VARCHAR, child_ctx, ColumnInfoOf(column_expr, ctx));
-	std::string sql = ExpressionVocabulary::Like(column_result.sql, like_pattern);
+	const auto *column = ColumnInfoOf(column_expr, ctx);
+	// A value computed from a char(n) / nchar(n) column -- a CASE over it -- keeps the padding on the server, whatever
+	// type the server's precedence gives it, and DuckDB's value has none; a bare column's is trimmed (RTRIM below), a
+	// computed one's cannot be, since its other branches may end in blanks of their own (review of #714; NodeWriter
+	// vetoes it too, CheckStringBranch).
+	if (!column && HoldsBlankPaddedColumn(column_expr, ctx)) {
+		MSSQL_FILTER_DEBUG_LOG(1, "EncodeLikePattern: a value computed from a char(n) / nchar(n) column");
+		return {"", false};
+	}
+	std::string like_pattern = EncodeConstantValue(Value(pattern_text), LogicalType::VARCHAR, child_ctx, column);
+	std::string sql = ExpressionVocabulary::Like(column_result.sql, like_pattern, column && column->IsBlankPadded());
 
 	MSSQL_FILTER_DEBUG_LOG(2, "EncodeLikePattern: encoded -> %s", sql.c_str());
 	return {sql, true};
@@ -1657,12 +2553,12 @@ ExpressionEncodeResult FilterEncoder::EncodeRowidEquality(const Expression &valu
 	auto &const_expr = value_expr.Cast<BoundConstantExpression>();
 	// Issue #447: a key value SQL Server cannot hold matches no row; the filter
 	// stays with DuckDB, as any other comparison with one does.
-	if (!codec::datetime::ServerHoldsTemporal(const_expr.GetValue())) {
+	if (!codec::ServerHoldsValue(const_expr.GetValue())) {
 		return {"", false};
 	}
 	if (const_expr.GetValue().type().id() == LogicalTypeId::STRUCT && !const_expr.GetValue().IsNull()) {
 		for (auto &child : StructValue::GetChildren(const_expr.GetValue())) {
-			if (!codec::datetime::ServerHoldsTemporal(child)) {
+			if (!codec::ServerHoldsValue(child)) {
 				return {"", false};
 			}
 		}
@@ -1688,20 +2584,21 @@ ExpressionEncodeResult FilterEncoder::EncodeRowidEquality(const Expression &valu
 			if (i > 0) {
 				sql += " AND ";
 			}
-			sql += mssql::QuoteIdentifier((*ctx.pk_column_names)[i]);
-			sql += " = ";
-			sql += EncodeKeyConstant(children[i], (*ctx.pk_column_types)[i], ctx,
-									 ColumnInfoByName((*ctx.pk_column_names)[i], ctx));
+			// #639: a binary key component's length pinned.
+			sql += ComparisonSql((*ctx.pk_column_types)[i], ExpressionType::COMPARE_EQUAL, " = ",
+								 mssql::QuoteIdentifier((*ctx.pk_column_names)[i]),
+								 EncodeKeyConstant(children[i], (*ctx.pk_column_types)[i], ctx,
+												   ColumnInfoByName((*ctx.pk_column_names)[i], ctx)));
 		}
 		sql += ")";
 		MSSQL_FILTER_DEBUG_LOG(2, "EncodeRowidEquality: composite PK -> %s", sql.c_str());
 		return {sql, true};
 	} else {
 		// Scalar PK: rowid = value
-		std::string sql = mssql::QuoteIdentifier((*ctx.pk_column_names)[0]);
-		sql += " = ";
-		sql += EncodeKeyConstant(const_expr.GetValue(), (*ctx.pk_column_types)[0], ctx,
-								 ColumnInfoByName((*ctx.pk_column_names)[0], ctx));
+		std::string sql = ComparisonSql((*ctx.pk_column_types)[0], ExpressionType::COMPARE_EQUAL, " = ",
+										mssql::QuoteIdentifier((*ctx.pk_column_names)[0]),
+										EncodeKeyConstant(const_expr.GetValue(), (*ctx.pk_column_types)[0], ctx,
+														  ColumnInfoByName((*ctx.pk_column_names)[0], ctx)));
 		MSSQL_FILTER_DEBUG_LOG(2, "EncodeRowidEquality: scalar PK -> %s", sql.c_str());
 		return {sql, true};
 	}

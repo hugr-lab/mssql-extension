@@ -1,6 +1,7 @@
 #include "copy/target_resolver.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "catalog/mssql_column_names.hpp"
+#include "codec/clr/spatial_codec.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/sql_vector/vector_codec.hpp"
 #include "codec/variant/variant_write.hpp"
@@ -21,6 +22,7 @@
 #include "tds/tds_connection.hpp"
 #include "tds/tds_types.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -149,6 +151,9 @@ bool BCPColumnMetadata::IsFixedLength() const {
 string BCPColumnMetadata::GetSQLServerTypeDeclaration() const {
 	if (IsVector()) {
 		return "vector(" + std::to_string(vector_dims) + (vector_element_type == 1 ? ", float16)" : ")");
+	}
+	if (IsSpatial()) {
+		return spatial == SpatialKind::Geography ? "geography" : "geometry";  // spec 093 T6
 	}
 	switch (tds_type_token) {
 	case tds::TDS_TYPE_BITN:
@@ -722,131 +727,115 @@ void TargetResolver::DropTable(tds::TdsConnection &conn, const BCPCopyTarget &ta
 // IsTypeCompatible - Helper to check type compatibility
 //===----------------------------------------------------------------------===//
 
-static bool IsTypeCompatible(const LogicalType &source_type, const string &target_type_name) {
-	// Normalize target type name to lowercase for comparison
-	string target_lower = StringUtil::Lower(target_type_name);
+//! A source type and the SQL Server types (lowercase, as sys.types names them) a COPY may write it into.
+struct CompatibleTargets {
+	LogicalTypeId source;
+	vector<string> targets;
+};
 
-	if (target_lower == "sql_variant") {
-		// Spec 093 T2: the envelope's base type comes from a VARIANT value's tag (D3); another source
-		// is a type mismatch here -- cast it to VARIANT in the COPY's query.
-		return source_type.id() == LogicalTypeId::VARIANT;
-	}
-	switch (source_type.id()) {
-	case LogicalTypeId::VARIANT:
-		return false;  // only into a sql_variant column (above)
-
-	case LogicalTypeId::BOOLEAN:
-		return target_lower == "bit";
-
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::UTINYINT:
-		return target_lower == "tinyint" || target_lower == "smallint" || target_lower == "int" ||
-			   target_lower == "bigint";
-
-	case LogicalTypeId::SMALLINT:
-		return target_lower == "smallint" || target_lower == "int" || target_lower == "bigint" ||
-			   target_lower == "tinyint";
-
-	case LogicalTypeId::INTEGER:
-		return target_lower == "int" || target_lower == "bigint" || target_lower == "smallint" ||
-			   target_lower == "tinyint";
-
-	case LogicalTypeId::BIGINT:
+//! Every source type a COPY into an existing table takes, with its targets. A source type with no row
+//! is REFUSED, not waved through: admitting the unknown was how INTERVAL reached an encoder that throws
+//! an INTERNAL Error (issue #238), and how nested types were "allowed" with no evidence anyone had
+//! tried. The refusal is at bind time with the pair named; the fix on the user's side is an explicit
+//! cast. UHUGEINT is deliberately NOT here: advertising it would pass bind and then die in the decimal
+//! encoder, whose widening has no UINT128 arm -- the user-side fix is a cast to HUGEINT or DECIMAL. A
+//! VARIANT has no row either: it goes only into a sql_variant column (IsTypeCompatible).
+static const vector<CompatibleTargets> &CompatibleTargetTable() {
+	static const vector<string> integers = {"tinyint", "smallint", "int", "bigint"};
+	static const vector<string> decimals = {"decimal", "numeric", "money", "smallmoney"};
+	static const vector<string> floats = {"real", "float"};
+	static const vector<string> binaries = {"varbinary", "binary", "image"};
+	// Spec 093 T6: a GEOMETRY (or a BLOB of WKB, or of stored bytes under geometry_as 'native') into a spatial
+	// column, as MS-SSCLRT built on the client.
+	static const vector<string> spatial_or_binaries = {"varbinary", "binary", "image", "geometry", "geography"};
+	static const vector<string> timestamps = {"datetime2", "datetime", "smalldatetime"};
+	static const vector<CompatibleTargets> table = {
+		{LogicalTypeId::BOOLEAN, {"bit"}},
+		{LogicalTypeId::TINYINT, integers},
+		{LogicalTypeId::UTINYINT, integers},
+		{LogicalTypeId::SMALLINT, integers},
+		{LogicalTypeId::INTEGER, integers},
 		// Issue #153. Narrowing is allowed because the encoder performs it with a
 		// range check and refuses the row that does not fit — the same answer SQL
 		// Server gives, arrived at before the batch is sent rather than by
 		// aborting it mid-stream. DuckDB defaults integer arithmetic to BIGINT, so
 		// refusing this made appending to an `int` column need REPLACE=true and a
 		// schema change the user did not want.
-		return target_lower == "bigint" || target_lower == "int" || target_lower == "smallint" ||
-			   target_lower == "tinyint";
-
-	case LogicalTypeId::UBIGINT:
+		{LogicalTypeId::BIGINT, integers},
+		{LogicalTypeId::USMALLINT, {"smallint", "int", "bigint"}},
+		{LogicalTypeId::UINTEGER, {"int", "bigint"}},
 		// UBIGINT travels as DECIMAL(20,0) on the wire, so the decimal family
 		// takes it natively — refusing `decimal` here made the column CTAS
 		// itself creates from a UBIGINT source unappendable, and left D4's
 		// UINT64 columnar arm dead code for existing targets (caught by the
 		// spec 064 review's added test, not by the review itself). The integer
-		// narrowing arms above still do not apply: the wire form is not an
+		// narrowing rows above still do not apply: the wire form is not an
 		// integer. A value too big for the target's precision is refused per
 		// value by the #177 mantissa guard, the same answer BIGINT narrowing
 		// gives.
-		return target_lower == "bigint" || target_lower == "decimal" || target_lower == "numeric" ||
-			   target_lower == "money" || target_lower == "smallmoney";
-
-	case LogicalTypeId::FLOAT:
-		return target_lower == "real" || target_lower == "float";
-
-	case LogicalTypeId::DOUBLE:
-		return target_lower == "float" || target_lower == "real";
-
-	case LogicalTypeId::USMALLINT:
-		return target_lower == "int" || target_lower == "bigint" || target_lower == "smallint";
-
-	case LogicalTypeId::UINTEGER:
-		return target_lower == "bigint" || target_lower == "int";
-
-	case LogicalTypeId::DECIMAL:
-	case LogicalTypeId::HUGEINT:
-		// UHUGEINT is deliberately NOT here: advertising it would pass bind and
-		// then die in the decimal encoder, whose widening has no UINT128 arm —
-		// exactly the INTERNAL-error shape this default:false exists to remove.
-		// The user-side fix is an explicit cast to HUGEINT or DECIMAL.
-		return target_lower == "decimal" || target_lower == "numeric" || target_lower == "money" ||
-			   target_lower == "smallmoney";
-
-	case LogicalTypeId::VARCHAR:
+		{LogicalTypeId::UBIGINT, {"bigint", "decimal", "numeric", "money", "smallmoney"}},
+		{LogicalTypeId::FLOAT, floats},
+		{LogicalTypeId::DOUBLE, floats},
+		{LogicalTypeId::DECIMAL, decimals},
+		{LogicalTypeId::HUGEINT, decimals},
 		// `json` belongs here for the same reason `xml` does: the server takes
 		// a string for it and validates the content itself. Without it a COPY
 		// into an existing table with a JSON column was refused at bind while
 		// an INSERT into the same column worked, which is the kind of split
 		// nobody can guess (issue #296 self-review).
-		return target_lower == "varchar" || target_lower == "nvarchar" || target_lower == "char" ||
-			   target_lower == "nchar" || target_lower == "text" || target_lower == "ntext" || target_lower == "xml" ||
-			   target_lower == "json";
-
-	case LogicalTypeId::BLOB:
-		return target_lower == "varbinary" || target_lower == "binary" || target_lower == "image";
-
-	case LogicalTypeId::GEOMETRY:
+		{LogicalTypeId::VARCHAR, {"varchar", "nvarchar", "char", "nchar", "text", "ntext", "xml", "json"}},
+		{LogicalTypeId::BLOB, spatial_or_binaries},
 		// A GEOMETRY vector's payload is standard WKB (verified byte-identical to
 		// ST_AsWKB output), and it landed in varbinary through the VarString arm
-		// long before this switch had a default. Refusing it here was a spec 064
-		// review-caught regression, not a cleanup.
-		return target_lower == "varbinary" || target_lower == "binary" || target_lower == "image";
-
-	case LogicalTypeId::UUID:
-		return target_lower == "uniqueidentifier";
-
-	case LogicalTypeId::ARRAY:
+		// long before this table refused the unknown. Refusing it here was a spec
+		// 064 review-caught regression, not a cleanup.
+		{LogicalTypeId::GEOMETRY, spatial_or_binaries},
+		{LogicalTypeId::UUID, {"uniqueidentifier"}},
 		// Spec 093 T3: a FLOAT[n] into a vector column; the dimensions are the encoder's to check (the
-		// target's are not in its name). A DOUBLE[n] is a mismatch: the cast to FLOAT[n] is the user's.
-		return target_lower == "vector" && ArrayType::GetChildType(source_type).id() == LogicalTypeId::FLOAT;
+		// target's are not in its name). Only a FLOAT[n]: IsTypeCompatible asks the child type.
+		{LogicalTypeId::ARRAY, {"vector"}},
+		{LogicalTypeId::DATE, {"date", "datetime", "datetime2", "smalldatetime"}},
+		{LogicalTypeId::TIME, {"time"}},
+		{LogicalTypeId::TIMESTAMP, timestamps},
+		{LogicalTypeId::TIMESTAMP_MS, timestamps},
+		{LogicalTypeId::TIMESTAMP_NS, timestamps},
+		{LogicalTypeId::TIMESTAMP_SEC, timestamps},
+		{LogicalTypeId::TIMESTAMP_TZ, {"datetimeoffset"}},
+	};
+	return table;
+}
 
-	case LogicalTypeId::DATE:
-		return target_lower == "date" || target_lower == "datetime" || target_lower == "datetime2" ||
-			   target_lower == "smalldatetime";
+//! The targets of a source type, or null for one a COPY does not take.
+static const vector<string> *CompatibleTargetsOf(LogicalTypeId source) {
+	for (auto &row : CompatibleTargetTable()) {
+		if (row.source == source) {
+			return &row.targets;
+		}
+	}
+	return nullptr;
+}
 
-	case LogicalTypeId::TIME:
-		return target_lower == "time";
+static bool IsTypeCompatible(const LogicalType &source_type, const string &target_type_name) {
+	// Normalize target type name to lowercase for comparison
+	const string target_lower = StringUtil::Lower(target_type_name);
 
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::TIMESTAMP_SEC:
-		return target_lower == "datetime2" || target_lower == "datetime" || target_lower == "smalldatetime";
-
-	case LogicalTypeId::TIMESTAMP_TZ:
-		return target_lower == "datetimeoffset";
-
-	default:
-		// An unknown source type is REFUSED, not waved through. `return true`
-		// here was how INTERVAL reached an encoder that throws an INTERNAL Error
-		// (issue #238), and how nested types were "allowed" with no evidence
-		// anyone had tried. The refusal is at bind time with the pair named;
-		// the fix on the user's side is an explicit cast.
+	if (target_lower == "sql_variant") {
+		// Spec 093 T2: the envelope's base type comes from a VARIANT value's tag (D3); another source
+		// is a type mismatch here -- cast it to VARIANT in the COPY's query.
+		return source_type.id() == LogicalTypeId::VARIANT;
+	}
+	// A DOUBLE[n] is a mismatch for a vector column: the cast to FLOAT[n] is the user's.
+	if (source_type.id() == LogicalTypeId::ARRAY && ArrayType::GetChildType(source_type).id() != LogicalTypeId::FLOAT) {
 		return false;
 	}
+	const auto *targets = CompatibleTargetsOf(source_type.id());
+	return targets && std::find(targets->begin(), targets->end(), target_lower) != targets->end();
+}
+
+//! Spec 093 T6 (D6 § Write): the SRID a spatial column's values take from a source of `type` -- its CRS's, or
+//! `fallback` for a type with none. A CRS that names no SRID is refused by name, before anything is sent.
+static uint32_t SpatialSridOf(const LogicalType &type, uint32_t fallback, const string &column) {
+	return mssql::codec::spatial::ColumnSridOf(type, fallback, column);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1090,6 +1079,7 @@ static uint16_t SQLServerTypeMaxLength(const string &type_name, int16_t max_leng
 
 //===----------------------------------------------------------------------===//
 // BCPColumnMetadata::FromServerColumn
+
 namespace {
 
 //! Can the bulk-load wire carry a column of this SQL Server type?
@@ -1128,7 +1118,7 @@ namespace {
 //! for these types.
 bool BulkWireCanCarry(const string &type_name) {
 	if (MSSQLColumnInfo::IsSpatialType(type_name)) {
-		return false;
+		return true;  // spec 093 T6: MS-SSCLRT built on the client, varbinary(max) under a declared geometry
 	}
 	const string lower = StringUtil::Lower(type_name);
 	if (lower == "timestamp" || lower == "rowversion") {
@@ -1220,6 +1210,23 @@ BCPColumnMetadata BCPColumnMetadata::FromServerColumn(const string &name, const 
 		col.max_length = static_cast<uint16_t>(max_length);
 		col.scale = 0;
 		col.duckdb_type = mssql::codec::sql_vector::FloatArrayType(col.vector_dims);
+	} else if (type_lower == "geometry" || type_lower == "geography") {
+		// Spec 093 T6 (DQ-51): the value's MS-SSCLRT bytes, built on the client, as varbinary(max) under the
+		// declared type (G4: INSERT BULK takes them, checking their structure). SRID: geometry 0, geography
+		// 4326, until the caller sets the source's (D6 § Write).
+		const bool geography = type_lower == "geography";
+		col.spatial = geography ? BCPColumnMetadata::SpatialKind::Geography : BCPColumnMetadata::SpatialKind::Geometry;
+		col.srid = geography ? 4326 : 0;
+		// varbinary(max) in COLMETADATA, the one form the server takes for a UDT column: it refuses a client's
+		// UDT (0xF0) there in each of UDT_INFO's forms tried (the server's own, without the assembly name, the
+		// RPC form, the assembly name alone; with and without the database's name) and a varbinary(8000), all
+		// with "Invalid column type from bcp client" (measured 2026-11-30, G4). SqlBulkCopy sends a UDT column
+		// as varbinary too.
+		col.tds_type_token = tds::TDS_TYPE_BIGVARBINARY;
+		col.max_length = 0xFFFF;  // and max: varbinary(8000) is refused alike for a UDT column
+		col.precision = 0;
+		col.scale = 0;
+		col.duckdb_type = geography ? LogicalType::GEOMETRY("OGC:CRS84") : LogicalType::GEOMETRY();
 	} else if (type_lower == "sql_variant") {
 		// Spec 093 T2 (D3): a VARIANT, written as SSVARIANT envelopes (S2: INSERT BULK takes them). A
 		// string base value carries `collation_name`'s collation -- the callers give the database's
@@ -1373,6 +1380,18 @@ vector<BCPColumnMetadata> TargetResolver::GenerateColumnMetadata(const vector<Lo
 		}
 		col.nullable = true;  // All columns nullable by default for COPY
 
+		// Spec 093 T6: a GEOMETRY creates geometry (DQ-45, any CRS: a geography table is the user's to create),
+		// its values the write kernel's MS-SSCLRT in the SRID of the CRS.
+		if (source_types[i].id() == LogicalTypeId::GEOMETRY) {
+			col.spatial = BCPColumnMetadata::SpatialKind::Geometry;
+			col.srid = SpatialSridOf(source_types[i], 0, source_names[i]);
+			col.tds_type_token = tds::TDS_TYPE_BIGVARBINARY;
+			col.max_length = 0xFFFF;
+			col.server_type_name = "geometry";
+			columns.push_back(std::move(col));
+			continue;
+		}
+
 		// Spec 093 T3: a FLOAT[n] creates vector(n) (FormatDdlTypeName), loaded as its bytes.
 		if (mssql::codec::sql_vector::IsVectorType(source_types[i])) {
 			mssql::codec::sql_vector::FormatDdlTypeName(source_types[i]);  // n within 1..1998
@@ -1523,6 +1542,8 @@ string TargetResolver::GetSQLServerTypeDeclaration(const LogicalType &duckdb_typ
 	}
 
 	switch (duckdb_type.id()) {
+	case LogicalTypeId::GEOMETRY:
+		return "geometry";	// spec 093 T6 (DQ-45): any CRS, the SRID in each value
 	case LogicalTypeId::ARRAY:
 		return codec::sql_vector::FormatDdlTypeName(duckdb_type);  // spec 093 T3: FLOAT[n] -> vector(n)
 	case LogicalTypeId::VARIANT:

@@ -151,11 +151,12 @@ UPDATE drr.dbo.drr_g SET v = 1 RETURNING id, g IS NOT NULL;
 
 # --- refused by name, nothing sent (issue #440) ----------------------------
 
-# A SET column INSERT BULK cannot carry into the stage RETURNING runs through.
-statement error
-UPDATE drr.dbo.drr_g SET g = NULL RETURNING id;
+# A geometry SET column rides the stage RETURNING runs through since spec 093 T6 (the write kernel's bytes on
+# the bulk wire).
+query II
+UPDATE drr.dbo.drr_g SET g = 'POINT(5 6)'::GEOMETRY RETURNING id, g::VARCHAR;
 ----
-cannot be bulk-loaded into the #stage table
+1	POINT (5 6)
 
 # A table with no key that cannot be keyed by all its columns either (xml).
 statement ok

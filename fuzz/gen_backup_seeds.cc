@@ -6,7 +6,9 @@
 //       src/backup/backup_mtf.cpp src/backup/backup_page_index.cpp src/backup/backup_pass_search.cpp \
 //       src/backup/backup_allocation.cpp src/backup/backup_record.cpp src/backup/backup_page.cpp \
 //       src/backup/backup_container.cpp src/backup/backup_xpress.cpp src/backup/backup_system_tables.cpp \
-//       src/backup/backup_iam.cpp src/backup/backup_cd_record.cpp -o /tmp/gen_backup_seeds && /tmp/gen_backup_seeds fuzz/corpus   # from the root
+//       src/backup/backup_iam.cpp src/backup/backup_cd_record.cpp src/backup/backup_crypto.cpp \
+//       src/backup/backup_set.cpp -I<openssl>/include <openssl>/lib/libcrypto.a -o /tmp/gen_backup_seeds \
+//       && /tmp/gen_backup_seeds fuzz/corpus   # from the root (OpenSSL: build/release/vcpkg_installed/<triplet>)
 //
 // backup_mtf: the builder's image as a full, a log, a differential, a forked and an ANSI-string backup.
 // backup_container: a full backup whose pass is real pages, in an MSSQLBAK container laid out as E13
@@ -22,6 +24,15 @@
 // backup_lob (fuzz_backup_lob's format): every off-row form over synthetic text pages -- an in-row root
 // over an INTERNAL node, a last leaf holding more than claimed, row-overflow, root pointers to a LARGE_ROOT,
 // a SMALL_ROOT and a NULL root -- and a map.
+// Spec 087 (task 8): backup_enc_chain -- the backup_container seed in each encrypted form (flags 0x87: blocks
+// 0x31 under the harness's backup key; 0xAB: a TDE database's compressed backup, blocks 0x61 under its DEK, the
+// DEK's fields at 0x214, the label at 0x438; 0x2F: blocks 0x71 under both), and one whose data pages are TDE
+// pages (flag 0x0800, [96:8192] under the DEK). backup_keyblob: a PLAINTEXTKEYBLOB of each algorithm.
+// backup_pvk: a 1024-bit RSA key generated here as a PVK (after its magic, which the harness writes), not
+// encrypted and encrypted under "password" -- a new key on every run of this program.
+// Spec 090 PR 1: backup_recovery (fuzz_backup_recovery's format: options, a page's head and slot array, row log
+// records) -- a heap's redo, a clustered page's (an insert, a ghost and its re-insert, modifies by key, a split's
+// delete, an expunge), a page laid out from its image, a LOB page's, and a heap's physical undo.
 
 #include <array>
 #include <cstdint>
@@ -35,11 +46,18 @@
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_page_index.hpp"
 #include "backup/backup_system_tables.hpp"
 #include "mtf_builder.hpp"
+
+#include <openssl/bn.h>
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/rsa.h>
 
 using namespace duckdb::mssql::backup;
 using namespace mtf_builder;
@@ -86,7 +104,12 @@ static Bytes RealPage(uint32_t page, uint32_t size) {
 //! an MSSQLBAK container laid out as E13 found them: the pass's units on a block boundary, one
 //! 64 KB block per extent group, seek index entries at the pass's end and at MSLS, the media label
 //! at 0x1E0 and the tail.
-static Bytes Container(const std::vector<uint32_t> &extents) {
+static void EncryptCbc(const Bytes &key, const uint8_t *iv, uint8_t *data, size_t size);
+static Bytes Aes256Key(uint8_t byte);
+
+//! `tde_pages` (spec 087): its data pages as a TDE database's (fuzz_backup_enc_chain's page key): m_flagBits
+//! 0x0800 and [96:8192] under the DEK, IV = the page id, its file id, zeros.
+static Bytes Container(const std::vector<uint32_t> &extents, bool tde_pages = false) {
 	Options o;
 	o.align_blocks = true;
 	o.mqda_bytes = 2 + extents.size() * 65536;
@@ -107,6 +130,13 @@ static Bytes Container(const std::vector<uint32_t> &extents) {
 	for (uint32_t e : extents) {
 		for (uint32_t k = 0; k < 8; k++) {
 			Bytes page = e == 0xFFFFFFFFu ? Bytes(8192, 0) : RealPage(e * 8 + k, size);
+			if (tde_pages && page[0] == 1 && page[1] == 1) {
+				uint8_t iv[16] = {};
+				std::memcpy(iv, &page[32], 4);
+				std::memcpy(iv + 4, &page[36], 2);
+				page[5] |= 0x08;
+				EncryptCbc(Aes256Key(0x22), iv, &page[96], 8192 - 96);
+			}
 			o.mqda_content.insert(o.mqda_content.end(), page.begin(), page.end());
 		}
 	}
@@ -167,14 +197,189 @@ static Bytes Container(const std::vector<uint32_t> &extents) {
 	Put32(record, 4, static_cast<uint32_t>(entries.size()));
 	Put32(record, 8, static_cast<uint32_t>(file.size() - index_at - 8));
 	file.insert(file.end(), record.begin(), record.end());
+	const uint64_t tail_at = file.size();
 	Bytes sfmb(4096, 0);
 	PutTag(sfmb, 0, "SFMB");
+	Put16(sfmb, 50, Xor16(sfmb, 0, 50));
 	file.insert(file.end(), sfmb.begin(), sfmb.end());
 	Bytes eset(4096, 0);
 	Header(eset, 0, 0x23, 512, 512);
 	file.insert(file.end(), eset.begin(), eset.end());
-	file.insert(file.end(), sfmb.begin(), sfmb.end());
+	// The last SFMB names the tail's and the head's (u32 room at +52, used at +56, the entries' offset at +60, u64
+	// each, the latest first), as every container's does.
+	Bytes last = sfmb;
+	Put32(last, 52, 503);
+	Put32(last, 56, 2);
+	Put32(last, 60, 72);
+	for (int i = 0; i < 8; i++) {
+		last[72 + i] = static_cast<uint8_t>(tail_at >> (8 * i));
+		last[80 + i] = static_cast<uint8_t>(uint64_t(4096) >> (8 * i));
+	}
+	file.insert(file.end(), last.begin(), last.end());
 	return file;
+}
+
+// Spec 087: the keys fuzz_backup_enc_chain decrypts with (AES-256: 32 bytes of 0x11 for the backup's, of 0x22
+// for the DEK).
+static Bytes Aes256Key(uint8_t byte) {
+	return Bytes(32, byte);
+}
+
+//! `size` bytes at `data` encrypted in place, AES-256-CBC, no padding (the inverse of DecryptCbc).
+static void EncryptCbc(const Bytes &key, const uint8_t *iv, uint8_t *data, size_t size) {
+	EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+	int n = 0;
+	if (!ctx || EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), nullptr, key.data(), iv) != 1 ||
+		EVP_CIPHER_CTX_set_padding(ctx, 0) != 1 ||
+		EVP_EncryptUpdate(ctx, data, &n, data, static_cast<int>(size)) != 1 || static_cast<size_t>(n) != size) {
+		std::fprintf(stderr, "EncryptCbc failed\n");
+		std::exit(1);
+	}
+	EVP_CIPHER_CTX_free(ctx);
+}
+
+//! A block's payload (`at`, after its header) encrypted as a container's encrypted kinds are: its IV at the
+//! header's [4:20], its length on disk at [20:24] (the plaintext rounded up to 16, the caller's padding),
+//! under the DEK first and the backup's key outside it.
+static void EncryptBlock(Bytes &file, size_t header, size_t disk, bool backup_layer, bool dek_layer, uint32_t n) {
+	for (size_t i = 0; i < 16; i++) {
+		file[header + 4 + i] = static_cast<uint8_t>(0x40 + i + n * 7);
+	}
+	Put32(file, header + 20, static_cast<uint32_t>(disk));
+	if (dek_layer) {
+		EncryptCbc(Aes256Key(0x22), &file[header + 4], &file[header + 28], disk);
+	}
+	if (backup_layer) {
+		EncryptCbc(Aes256Key(0x11), &file[header + 4], &file[header + 28], disk);
+	}
+}
+
+//! Container()'s file in an encrypted form (spec 087): `flags` 0x87 (BACKUP … WITH ENCRYPTION, ZSTD: the
+//! harness's copying decoder), 0xAB (a TDE database's compressed backup, ZSTD) or 0x2F (both; MS_XPRESS by its
+//! flags, the harness copies whatever the algorithm). Its stored blocks become "compressed" ones of the same
+//! bytes (every cut of Container() is on a 512-byte boundary, so each block's output is its payload), each
+//! encrypted; the encryptor's fields at 0x14 and the DEK's at 0x214 hold fixed bytes (the harness does not
+//! unwrap: its keys are fixed).
+static Bytes EncryptedContainer(Bytes file, uint32_t flags) {
+	const bool backup_layer = (flags & 0x4) != 0;
+	const bool tde = (flags & 0x28) == 0x28;
+	const uint8_t kind = backup_layer && tde ? 0x71 : tde ? 0x61 : 0x31;
+	Put32(file, 0x0C, flags);
+	// The media label: its block at 0x1E0, moved to 0x438 for TDE (the DEK's fields take 0x214 .. 0x3B0).
+	const size_t tape_bytes = file[0x1E0 + 2] | (file[0x1E0 + 3] << 8);
+	Bytes label(file.begin() + 0x1E0 + 28, file.begin() + 0x1E0 + 28 + tape_bytes);
+	std::fill(file.begin() + 0x1E0, file.begin() + 0x1E0 + 28 + tape_bytes, 0);
+	const size_t label_at = tde ? 0x438 : 0x1E0;
+	const size_t label_disk = (tape_bytes + 15) / 16 * 16;
+	if (label_at + 28 + label_disk > 4096) {
+		std::fprintf(stderr, "EncryptedContainer: the label does not fit the header\n");
+		std::exit(1);
+	}
+	Header(file, label_at, kind, 4096, tape_bytes);
+	std::copy(label.begin(), label.end(), file.begin() + label_at + 28);
+	EncryptBlock(file, label_at, label_disk, backup_layer, tde, 0);
+	if (backup_layer) {
+		Put32(file, 0x14, 20);
+		std::fill(file.begin() + 0x18, file.begin() + 0x2C, 0xAB);
+		Put32(file, 0x2C, 384);
+		std::fill(file.begin() + 0x30, file.begin() + 0x30 + 384, 0xCD);
+	}
+	if (tde) {
+		Put32(file, 0x214, 20);
+		std::fill(file.begin() + 0x218, file.begin() + 0x22C, 0xEF);
+		Put32(file, 0x22C, 384);
+		std::fill(file.begin() + 0x230, file.begin() + 0x230 + 384, 0x5A);
+	}
+	// The chain: every stored block from 0x2000 to the seek index (whose first byte, 44, is no kind).
+	size_t at = 0x2000;
+	for (uint32_t n = 1; file[at] == 0x23; n++) {
+		const size_t payload = file[at + 2] | (file[at + 3] << 8) ? (file[at + 2] | (file[at + 3] << 8)) : 65536;
+		if (payload % 512 != 0) {
+			std::fprintf(stderr, "EncryptedContainer: a block of %zu bytes, not whole 512-byte units\n", payload);
+			std::exit(1);
+		}
+		Header(file, at, kind, payload, payload);
+		EncryptBlock(file, at, payload, backup_layer, tde, n);
+		at += 28 + payload;
+	}
+	return file;
+}
+
+//! A PLAINTEXTKEYBLOB (E4b: 44 bytes): bType 8, version 2, aiKeyAlg, u32 the key's length, the key, zeros.
+static Bytes KeyBlob(uint32_t algorithm, uint32_t length) {
+	Bytes b(44, 0);
+	b[0] = 8;
+	b[1] = 2;
+	Put32(b, 4, algorithm);
+	Put32(b, 8, length);
+	for (uint32_t i = 0; i < length; i++) {
+		b[12 + i] = static_cast<uint8_t>(0x30 + i);
+	}
+	return b;
+}
+
+static void PutBn(Bytes &out, const BIGNUM *bn, size_t size) {
+	const size_t at = out.size();
+	out.resize(at + size);
+	BN_bn2lebinpad(bn, &out[at], static_cast<int>(size));
+}
+
+//! A generated 1024-bit RSA key as a PVK, its bytes after the magic (fuzz_backup_pvk writes it): reserved,
+//! key type 1 (KEYEXCHANGE), encrypted, the salt's and the key's lengths, the salt, then the BLOBHEADER
+//! (PRIVATEKEYBLOB, version 2, CALG_RSA_KEYX) and, RC4-encrypted under SHA1(salt || password)[:16] when
+//! `password` is not empty, "RSA2", the bit length, the exponent, and the components little-endian.
+static Bytes PvkSeed(const std::string &password) {
+	EVP_PKEY *pkey = EVP_RSA_gen(1024);
+	BIGNUM *n = nullptr, *e = nullptr, *d = nullptr, *p = nullptr, *q = nullptr, *dp = nullptr, *dq = nullptr,
+		   *qi = nullptr;
+	if (!pkey || !EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_N, &n) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_E, &e) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_D, &d) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_FACTOR1, &p) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_FACTOR2, &q) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_EXPONENT1, &dp) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_EXPONENT2, &dq) ||
+		!EVP_PKEY_get_bn_param(pkey, OSSL_PKEY_PARAM_RSA_COEFFICIENT1, &qi)) {
+		std::fprintf(stderr, "PvkSeed: no RSA key\n");
+		std::exit(1);
+	}
+	Bytes blob = {7, 2, 0, 0, 0, 0xA4, 0, 0};  // BLOBHEADER: PRIVATEKEYBLOB, 2, reserved, CALG_RSA_KEYX
+	Bytes body = {'R', 'S', 'A', '2'};
+	Bytes word(4, 0);
+	Put32(word, 0, 1024);
+	body.insert(body.end(), word.begin(), word.end());
+	Put32(word, 0, static_cast<uint32_t>(BN_get_word(e)));
+	body.insert(body.end(), word.begin(), word.end());
+	PutBn(body, n, 128);
+	PutBn(body, p, 64);
+	PutBn(body, q, 64);
+	PutBn(body, dp, 64);
+	PutBn(body, dq, 64);
+	PutBn(body, qi, 64);
+	PutBn(body, d, 128);
+	Bytes salt(password.empty() ? 0 : 16);
+	if (!salt.empty()) {
+		RAND_bytes(salt.data(), static_cast<int>(salt.size()));
+		Bytes material(salt);
+		material.insert(material.end(), password.begin(), password.end());
+		uint8_t digest[20];
+		unsigned int size = 0;
+		EVP_Digest(material.data(), material.size(), digest, &size, EVP_sha1(), nullptr);
+		Rc4(digest, 16, body.data(), body.size());
+	}
+	blob.insert(blob.end(), body.begin(), body.end());
+	Bytes pvk(20, 0);  // after the magic: reserved, key type, encrypted, salt length, key length
+	Put32(pvk, 4, 1);
+	Put32(pvk, 8, password.empty() ? 0 : 1);
+	Put32(pvk, 12, static_cast<uint32_t>(salt.size()));
+	Put32(pvk, 16, static_cast<uint32_t>(blob.size()));
+	pvk.insert(pvk.end(), salt.begin(), salt.end());
+	pvk.insert(pvk.end(), blob.begin(), blob.end());
+	for (BIGNUM *b : {n, e, d, p, q, dp, dq, qi}) {
+		BN_clear_free(b);
+	}
+	EVP_PKEY_free(pkey);
+	return pvk;
 }
 
 static Bytes Xpress(size_t literals) {
@@ -423,10 +628,10 @@ static Bytes LeafPage() {
 	return TextPage(100, {Fragment(3, HELLO), Fragment(3, ABC)});
 }
 
-//! An in-row root (kind 5) of `level` whose links (cumulative, page, slot) name file 1.
+//! An in-row root (kind 4) of `level` whose links (cumulative, page, slot) name file 1.
 static Bytes InRowRoot(uint8_t level, const std::vector<std::array<uint32_t, 3>> &links) {
 	Bytes root(12 + 12 * links.size(), 0);
-	root[0] = 5;
+	root[0] = 4;
 	root[2] = level;
 	for (size_t i = 0; i < links.size(); i++) {
 		Put32(root, 12 + 12 * i, links[i][0]);
@@ -502,8 +707,233 @@ static void LobSeeds() {
 	Write("backup_lob", "map", map);
 }
 
+// ---------------------------------------------------------------- backup_recovery (spec 090 PR 1)
+//! A FixedVar record of one int column: status A 0x10 (a null bitmap), its fixed part's end, the int, its column
+//! count and null bitmap.
+static Bytes IntRow(uint32_t v) {
+	Bytes r = {0x10, 0x00, 0x08, 0x00, 0, 0, 0, 0, 0x01, 0x00, 0x00};
+	Put32(r, 4, v);
+	return r;
+}
+
+//! A row log record as fuzz_backup_recovery takes it: a u16 length, then op, context, u16 slot, u16 fixed-part
+//! length, the fixed part (MODIFY_ROW's offset @56 and size @58, DELETE_SPLIT's row count @54) and its elements
+//! (a u16 count, the u16 lengths, each element 4-aligned).
+static Bytes RowLog(uint8_t op, uint8_t context, uint16_t slot, const std::vector<Bytes> &elements, uint16_t offset = 0,
+					uint16_t size = 0, uint16_t split_rows = 0) {
+	const uint16_t fixed = 62;
+	Bytes rec(fixed, 0);
+	Put16(rec, 54, split_rows);
+	Put16(rec, 56, offset);
+	Put16(rec, 58, size);
+	Bytes counts(2 + 2 * elements.size(), 0);
+	Put16(counts, 0, static_cast<uint16_t>(elements.size()));
+	for (size_t i = 0; i < elements.size(); i++) {
+		Put16(counts, 2 + 2 * i, static_cast<uint16_t>(elements[i].size()));
+	}
+	rec.insert(rec.end(), counts.begin(), counts.end());
+	while (rec.size() % 4) {
+		rec.push_back(0);
+	}
+	for (const auto &e : elements) {
+		rec.insert(rec.end(), e.begin(), e.end());
+		while (rec.size() % 4) {
+			rec.push_back(0);
+		}
+	}
+	Bytes out(8, 0);
+	Put16(out, 0, static_cast<uint16_t>(6 + rec.size()));
+	out[2] = op;
+	out[3] = context;
+	Put16(out, 4, slot);
+	Put16(out, 6, fixed);
+	out.insert(out.end(), rec.begin(), rec.end());
+	return out;
+}
+
+//! fuzz_backup_recovery's input: options, the page as its head (header and records) and its slot array, records.
+// fuzz_backup_recovery's tail mode (options bit 3): a record led by its transaction and flags.
+static Bytes TailLog(uint8_t op, uint8_t context, uint16_t slot, uint8_t transaction, uint8_t flags,
+					 const std::vector<Bytes> &elements, uint16_t offset = 0, uint16_t size = 0) {
+	Bytes row = RowLog(op, context, slot, elements, offset, size);	// u16 n, op, context, slot, fixed, bytes
+	Bytes out(row.begin(), row.begin() + 8);
+	Put16(out, 0, static_cast<uint16_t>(row.size()));  // n: the 8 bytes after it and the record
+	out.push_back(transaction);
+	out.push_back(flags);
+	out.insert(out.end(), row.begin() + 8, row.end());
+	return out;
+}
+
+// Its property mode (bit 4): a descriptor -- kind (0 insert, 1 delete, 2 modify), slot, offset, then its bytes.
+static Bytes Descriptor(uint8_t kind, uint8_t slot, uint8_t offset, const Bytes &bytes) {
+	Bytes out = {kind, slot, offset, static_cast<uint8_t>(bytes.size())};
+	out.insert(out.end(), bytes.begin(), bytes.end());
+	return out;
+}
+
+static Bytes RecoveryInput(uint8_t options, const Bytes &page, const std::vector<Bytes> &records) {
+	const uint16_t slots = static_cast<uint16_t>(page[22] | (page[23] << 8));
+	size_t head = 96;
+	for (uint16_t s = 0; s < slots; s++) {
+		const size_t at = static_cast<size_t>(page[8190 - 2 * s] | (page[8191 - 2 * s] << 8));
+		head = std::max<size_t>(head, at + 64);	 // past each record (the seeds' records are short)
+	}
+	head = std::min<size_t>(head, 8192 - 2 * slots);
+	Bytes out = {options};
+	Bytes h(2, 0);
+	Put16(h, 0, static_cast<uint16_t>(head));
+	out.insert(out.end(), h.begin(), h.end());
+	out.insert(out.end(), page.begin(), page.begin() + static_cast<std::ptrdiff_t>(head));
+	Put16(h, 0, static_cast<uint16_t>(2 * slots));
+	out.insert(out.end(), h.begin(), h.end());
+	out.insert(out.end(), page.end() - 2 * slots, page.end());
+	for (const auto &r : records) {
+		out.insert(out.end(), r.begin(), r.end());
+	}
+	return out;
+}
+
+static void RecoverySeeds() {
+	const uint8_t FORMAT = 0x01, INSERT = 0x02, DELETE = 0x03, MODIFY = 0x04, COLUMNS = 0x06, SPLIT = 0x0b,
+				  EXPUNGE = 0x0d;
+	const uint8_t HEAP = 0x01, CLUSTERED = 0x02, TEXT_MIX = 0x05, GHOST = 0x13;
+	const Bytes lock = {0, 0, 0, 0};
+	auto four = [](uint32_t v) {
+		Bytes b(4, 0);
+		Put32(b, 0, v);
+		return b;
+	};
+	auto key = [&](uint32_t v) {
+		Bytes k = {0x16};
+		const Bytes f = four(v);
+		k.insert(k.end(), f.begin(), f.end());
+		k.push_back(0x01);
+		k.push_back(0x00);
+		k.push_back(0x00);
+		return k;
+	};
+	// Redo on a heap: rows inserted into an empty page, one modified, one deleted.
+	Write("backup_recovery", "heap_redo",
+		  RecoveryInput(0, RecordPage({}),
+						{RowLog(INSERT, HEAP, 0, {IntRow(1)}), RowLog(INSERT, HEAP, 1, {IntRow(2)}),
+						 RowLog(MODIFY, HEAP, 0, {four(1), four(7)}, 4, 4), RowLog(DELETE, HEAP, 1, {IntRow(2)})}));
+	// Redo on a clustered page keyed by the int: an insert between two rows, a delete ghosting a row, the row
+	// re-inserted over its own ghost, a modify by key, a MODIFY_COLUMNS, a split's delete and an expunge.
+	Bytes offsets(4, 0);
+	Put16(offsets, 0, 4);
+	Put16(offsets, 2, 4);
+	Bytes lengths(2, 0);
+	Put16(lengths, 0, 4);
+	Write(
+		"backup_recovery", "clustered_redo",
+		RecoveryInput(1, RecordPage({IntRow(1), IntRow(3)}),
+					  {RowLog(INSERT, CLUSTERED, 1, {IntRow(2), Bytes(), lock}), RowLog(DELETE, GHOST, 0, {IntRow(1)}),
+					   RowLog(INSERT, CLUSTERED, 0, {IntRow(1), Bytes(), lock}),
+					   RowLog(MODIFY, CLUSTERED, 2, {four(3), four(3), key(3)}, 4, 4),
+					   RowLog(COLUMNS, CLUSTERED, 1, {offsets, lengths, key(2), Bytes(), four(2), four(2)}),
+					   RowLog(SPLIT, CLUSTERED, 2, {}, 0, 0, 1), RowLog(EXPUNGE, CLUSTERED, 0, {})}));
+	// A page laid out by FORMAT_PAGE from its image: its head and its slot array (the last page of a bulk load).
+	Bytes image = RecordPage({IntRow(5)});
+	Bytes image_head(image.begin(), image.begin() + 96 + 11);
+	Bytes image_slots(image.end() - 2, image.end());
+	Write(
+		"backup_recovery", "format_image",
+		RecoveryInput(0, RecordPage({}),
+					  {RowLog(FORMAT, HEAP, 0xFFFF, {image_head, image_slots}), RowLog(INSERT, HEAP, 1, {IntRow(6)})}));
+	// A LOB page laid out empty, a fragment inserted and rewritten in place.
+	Write("backup_recovery", "lob_redo",
+		  RecoveryInput(2, TextPage(100, {}),
+						{RowLog(FORMAT, TEXT_MIX, 0xFFFF, {}), RowLog(INSERT, TEXT_MIX, 0, {Fragment(3, HELLO)}),
+						 RowLog(MODIFY, TEXT_MIX, 0, {Bytes(HELLO.begin(), HELLO.begin() + 3), ABC}, 14, 3)}));
+	// Physical undo on a heap: an insert taken back, a delete put back, a modify reverted.
+	Write("backup_recovery", "heap_undo",
+		  RecoveryInput(4, RecordPage({IntRow(1), IntRow(9)}),
+						{RowLog(INSERT, HEAP, 1, {IntRow(9)}), RowLog(DELETE, HEAP, 2, {IntRow(4)}),
+						 RowLog(MODIFY, HEAP, 0, {four(0), four(1)}, 4, 4)}));
+	// Review of #724: whole tails through RecoverRecords. A heap: a committed insert, an open one, a PFS byte each.
+	const uint8_t BEGIN = 0x80, COMMIT = 0x81, PFS = 0x0b;
+	Write("backup_recovery", "tail_heap",
+		  RecoveryInput(
+			  0x08, RecordPage({IntRow(1)}),
+			  {TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(INSERT, HEAP, 1, 1, 0, {IntRow(2)}),
+			   TailLog(MODIFY, PFS, 1, 1, 2, {Bytes(1, 0), Bytes(1, 0x40)}, 104, 1), TailLog(COMMIT, 0, 0, 1, 0, {}),
+			   TailLog(BEGIN, 0, 0, 2, 0, {}), TailLog(INSERT, HEAP, 2, 2, 0, {IntRow(3)}),
+			   TailLog(MODIFY, PFS, 1, 2, 2, {Bytes(1, 0), Bytes(1, 0x40)}, 105, 1)}));
+	// A clustered index: an open delete ghosting a row, a rollback under way (an insert and its compensation), a
+	// split under way, and a catalog row naming the unit changed.
+	Bytes au_key = {0x16, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x01};
+	Write("backup_recovery", "tail_clustered",
+		  RecoveryInput(0x09, RecordPage({IntRow(1), IntRow(3)}),
+						{TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(DELETE, GHOST, 1, 1, 0, {IntRow(3)}),
+						 TailLog(INSERT, CLUSTERED, 2, 1, 0, {IntRow(5), Bytes(), lock}),
+						 TailLog(DELETE, CLUSTERED, 2, 1, 0x11, {IntRow(5)}), TailLog(BEGIN, 0, 0, 2, 0, {}),
+						 TailLog(SPLIT, CLUSTERED, 1, 2, 0, {}), TailLog(BEGIN, 0, 0, 3, 0, {}),
+						 TailLog(MODIFY, CLUSTERED, 0, 3, 4, {four(0), four(1), au_key}, 20, 4),
+						 TailLog(COMMIT, 0, 0, 3, 0, {})}));
+	// The redo-then-undo property on a heap: an insert, a modify of a row, a delete of another.
+	Write("backup_recovery", "property_heap",
+		  RecoveryInput(0x10, RecordPage({IntRow(1), IntRow(2)}),
+						{Descriptor(0, 2, 0, IntRow(3)), Descriptor(2, 0, 4, four(7)), Descriptor(1, 1, 0, {})}));
+	// Spec 090 PR 4a: a key of variable columns (kind 3 with bit 7: a nullable varbinary, the record's second variable
+	// column; a bit at 4, bit 1; a uniquifier, its first), an open transaction's modify, ghosting delete and insert
+	// undone by it. A record: the bits at 4, an int at 5, four columns' null bitmap, two variable columns.
+	auto var_row = [](uint8_t bits, uint32_t v, uint32_t uniquifier, const Bytes &key) {
+		Bytes r = {0x30, 0x00, 0x09, 0x00, bits, 0, 0, 0, 0, 0x04, 0x00, 0x00, 0x02, 0x00, 0, 0, 0, 0};
+		Put32(r, 5, v);
+		const uint16_t uniq_end = static_cast<uint16_t>(r.size() + (uniquifier ? 4 : 0));
+		Put16(r, 14, uniq_end);
+		Put16(r, 16, static_cast<uint16_t>(uniq_end + key.size()));
+		if (uniquifier) {
+			Bytes u(4, 0);
+			Put32(u, 0, uniquifier);
+			r.insert(r.end(), u.begin(), u.end());
+		}
+		r.insert(r.end(), key.begin(), key.end());
+		return r;
+	};
+	// Its key element: the bit byte, the three key columns' null bitmap, the varbinary and the uniquifier (E27).
+	auto var_key = [](uint8_t bit, uint32_t uniquifier, const Bytes &key) {
+		Bytes e = {0x36, static_cast<uint8_t>(bit << 0), 0x03, 0x00, 0x00, 0x02, 0x00, 0, 0, 0, 0};
+		Put16(e, 7, static_cast<uint16_t>(e.size() + key.size()));
+		Put16(e, 9, static_cast<uint16_t>(e.size() + key.size() + 4));
+		e.insert(e.end(), key.begin(), key.end());
+		Bytes u(4, 0);
+		Put32(u, 0, uniquifier);
+		e.insert(e.end(), u.begin(), u.end());
+		return e;
+	};
+	const Bytes k1 = {0x09}, k2 = {0x05, 0x00}, k3 = {0x01};
+	// Spec 090 PR 4b (bit 5): ROW-compressed. A CD record of an int k and an int v of 1000 (E22: header 0x01, two
+	// columns, codes 2 and 3, k's sign-flipped byte, v's two), padded to 9 bytes; a ghost's header 0x0d; a modify's key
+	// element a CD record of k alone (E26: 19 01 12 ..).
+	auto cd_row = [](uint8_t k, uint8_t header) {
+		return Bytes{header, 0x02, 0x32, static_cast<uint8_t>(0x80 | k), 0x83, 0xe8, 0, 0, 0};
+	};
+	auto cd_key = [](uint8_t k) { return Bytes{0x19, 0x01, 0x12, static_cast<uint8_t>(0x80 | k)}; };
+	const Bytes v1000 = {0x83, 0xe8}, v1001 = {0x83, 0xe9};
+	Write("backup_recovery", "cd_redo",
+		  RecoveryInput(0x21, RecordPage({cd_row(1, 0x01), cd_row(3, 0x01)}),
+						{RowLog(INSERT, CLUSTERED, 1, {cd_row(2, 0x01), Bytes(), lock}),
+						 RowLog(DELETE, GHOST, 0, {cd_row(1, 0x01)}),
+						 RowLog(INSERT, CLUSTERED, 0, {cd_row(1, 0x01), Bytes(), lock}),
+						 RowLog(MODIFY, CLUSTERED, 2, {v1000, v1001, cd_key(3)}, 4, 2)}));
+	Write("backup_recovery", "tail_cd_row",
+		  RecoveryInput(
+			  0x29, RecordPage({cd_row(1, 0x01), cd_row(3, 0x01)}),
+			  {TailLog(BEGIN, 0, 0, 1, 0, {}), TailLog(MODIFY, CLUSTERED, 0, 1, 0, {v1000, v1001, cd_key(1)}, 4, 2),
+			   TailLog(DELETE, GHOST, 1, 1, 0, {cd_row(3, 0x01)}),
+			   TailLog(INSERT, CLUSTERED, 2, 1, 0, {cd_row(4, 0x01), Bytes(), lock})}));
+	Write("backup_recovery", "tail_variable_key",
+		  RecoveryInput(0x8b, RecordPage({var_row(0x02, 1, 0, k1), var_row(0x00, 2, 1, k1), var_row(0x02, 3, 0, k2)}),
+						{TailLog(BEGIN, 0, 0, 1, 0, {}),
+						 TailLog(MODIFY, CLUSTERED, 1, 1, 0, {four(2), four(7), var_key(0, 1, k1)}, 5, 4),
+						 TailLog(DELETE, GHOST, 2, 1, 0, {var_row(0x02, 3, 0, k2)}),
+						 TailLog(INSERT, CLUSTERED, 3, 1, 0, {var_row(0x00, 4, 0, k3), Bytes(), lock})}));
+}
+
 int main(int argc, char **argv) {
 	out_dir = argc > 1 ? argv[1] : "fuzz/corpus";
+	RecoverySeeds();
 	Options full;
 	Write("backup_mtf", "full.mtf", BuildImage(full));
 	Options log;
@@ -519,7 +949,20 @@ int main(int argc, char **argv) {
 	ansi.string_type = 1;
 	Write("backup_mtf", "ansi.mtf", BuildImage(ansi));
 
-	Write("backup_container", "pages.container", Container({0, 1, 2, 3, 0xFFFFFFFFu, 5}));
+	const Bytes container = Container({0, 1, 2, 3, 0xFFFFFFFFu, 5});
+	Write("backup_container", "pages.container", container);
+	// Spec 087 (task 8).
+	Write("backup_enc_chain", "encrypted_zstd.container", EncryptedContainer(container, 0x87));
+	Write("backup_enc_chain", "tde_zstd.container", EncryptedContainer(container, 0xAB));
+	Write("backup_enc_chain", "tde_encrypted.container", EncryptedContainer(container, 0x2F));
+	Write("backup_enc_chain", "tde_pages.container",
+		  EncryptedContainer(Container({0, 1, 2, 3, 0xFFFFFFFFu, 5}, true), 0xAB));
+	Write("backup_keyblob", "aes_128", KeyBlob(0x660E, 16));
+	Write("backup_keyblob", "aes_192", KeyBlob(0x660F, 24));
+	Write("backup_keyblob", "aes_256", KeyBlob(0x6610, 32));
+	Write("backup_keyblob", "triple_des_3key", KeyBlob(0x6603, 24));
+	Write("backup_pvk", "rsa1024_plain", PvkSeed(""));
+	Write("backup_pvk", "rsa1024_password", PvkSeed("password"));
 
 	Write("backup_xpress", "literals_300", Xpress(300));
 	Write("backup_xpress", "literals_4096", Xpress(4096));
@@ -623,6 +1066,34 @@ int main(int argc, char **argv) {
 	RecordColumn added = {56, 0, 10, 11};
 	added.flags = 4 | 8 | (4 << 4);	 // added after the records, with a 4-byte default
 	bits.push_back(added);
+	// Spec 086 PR 3, E24's records (2025): sparse columns of hbcolid 3 - 28 (bit 7 of the bit byte) between r1
+	// (variable column 0) and r2 (1); a vector of one entry, one of empty values and padded ones, one holding an
+	// in-row LOB root.
+	std::vector<RecordColumn> sparse = {{56, 0, 4, 1}, {167, 10, -1, 2}};
+	for (int32_t id = 3; id <= 28; id++) {
+		RecordColumn c = {56, 0, 0, 0, 0x80};
+		if (id == 3) {
+			c.xtype = 104;
+		} else if (id == 22) {
+			c = {175, 6, 0, 0, 0x80};
+		} else if (id == 23 || id == 28) {
+			c = {167, id == 23 ? 20u : 0u, 0, 0, 0x80};
+		} else if (id == 25) {
+			c = {231, 40, 0, 0, 0x80};
+		} else if (id == 26) {
+			c = {173, 5, 0, 0, 0x80};
+		} else if (id == 27) {
+			c = {165, 20, 0, 0, 0x80};
+		}
+		sparse.push_back(c);
+	}
+	sparse.push_back({231, 20, -2, 3});
+	Write("backup_record", "sparse",
+		  RecordInput(sparse, RecordPage({Hex("300008000300000003003601001b800500010006000c0007000000"),
+										  Hex("300008000400000003000601003280050005001600170019001a001b001e001e001e"
+											  "00230023002020202020200000000000"),
+										  Hex("300008000600000003007e01003b80050001001c002c80040000a001000000e14a"
+											  "0000681f00007901000001000000102700007801000001000000")})));
 	Write("backup_record", "bits_added",
 		  RecordInput(bits, RecordPage({Hex("50000a005505000000010a0000000000000000000000e20300000000"),
 										Hex("50000a00aa05000000000a0005000000000000000000e20300000000")})));

@@ -21,6 +21,12 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_SECRET
+
+require-env MSSQL_TEST_DB
+
+require-env MSSQL_TEST_RUN
+
 # =============================================================================
 # Setup: Create test tables in dbo and a separate schema
 # =============================================================================
@@ -214,9 +220,9 @@ statement ok
 CREATE SECRET cfs_secret_tf (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
-    database 'TestDB',
+    database '{MSSQL_TEST_DB}',
     user '{MSSQL_TEST_USER}',
     password '{MSSQL_TEST_PASS}',
     table_filter '^cfs_orders$'
@@ -249,9 +255,9 @@ statement ok
 CREATE SECRET cfs_secret_sf (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
-    database 'TestDB',
+    database '{MSSQL_TEST_DB}',
     user '{MSSQL_TEST_USER}',
     password '{MSSQL_TEST_PASS}',
     schema_filter '^dbo$'
@@ -284,9 +290,9 @@ statement ok
 CREATE SECRET cfs_secret_both (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
-    database 'TestDB',
+    database '{MSSQL_TEST_DB}',
     user '{MSSQL_TEST_USER}',
     password '{MSSQL_TEST_PASS}',
     schema_filter '^dbo$',
@@ -343,9 +349,9 @@ statement ok
 CREATE SECRET cfs_secret_override (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
-    database 'TestDB',
+    database '{MSSQL_TEST_DB}',
     user '{MSSQL_TEST_USER}',
     password '{MSSQL_TEST_PASS}',
     table_filter '^cfs_orders$'
@@ -466,9 +472,9 @@ statement ok
 CREATE SECRET cfs_secret_alt (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
-    trust_server_certificate true,
+    {MSSQL_TEST_TLS_SECRET},
     port {MSSQL_TEST_PORT},
-    database 'TestDB',
+    database '{MSSQL_TEST_DB}',
     user '{MSSQL_TEST_USER}',
     password '{MSSQL_TEST_PASS}',
     table_filter '^(cfs_orders|cfs_products)$'

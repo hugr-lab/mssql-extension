@@ -24,6 +24,7 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,7 @@ namespace duckdb {
 
 class BaseTableRef;
 class ClientContext;
+class ParsedExpression;
 class QueryNode;
 struct MSSQLColumnInfo;
 
@@ -118,6 +120,27 @@ struct WrittenQuery {
 	//! A pushed INSERT ... SELECT names the target's identity column: the
 	//! vehicle brackets the statement with SET IDENTITY_INSERT (spec 077 W2).
 	bool identity_insert = false;
+	//! The ORDER BY rule (owner, 2026-10-21; SQLWriterOptions::sort_in_duckdb): the node's ORDER BY, a key of which
+	//! the server orders otherwise, was left out of the statement, and its LIMIT / OFFSET with it. DuckDB sorts the
+	//! vehicle's rows by these result columns and then applies the node's LIMIT. Empty: the statement is the node.
+	struct SortKey {
+		idx_t position;	 // 1-based, among the result columns
+		OrderType type;
+		OrderByNullType null_order;
+	};
+	std::vector<SortKey> sorted_in_duckdb;
+	//! Spec 094 P1b: a vector distance as a result column is the server's value inside the guard and NULL outside it;
+	//! for those rows DuckDB computes its own, over hidden result columns holding their vectors (after every result
+	//! column: `column_names` from `visible_columns` on), by `value` -- the query's own call, its column arguments
+	//! renamed to the hidden columns. MSSQLCatalog::VehicleFor projects them away.
+	struct RestoredColumn {
+		idx_t position;	 // 0-based, among the result columns
+		std::vector<std::string> hidden;
+		std::shared_ptr<ParsedExpression> value;
+	};
+	std::vector<RestoredColumn> restored;
+	//! The result columns DuckDB sees, the hidden ones after them; INVALID: every column is one.
+	idx_t visible_columns = DConstants::INVALID_INDEX;
 
 	//! "@p1 int, @p2 varchar(50)" -- empty without parameters.
 	std::string Declarations() const;
@@ -134,6 +157,17 @@ struct SQLWriterOptions {
 	bool client_transcode = true;
 	//! mssql_scan_parameterize_filters: constants as @pN, or literals.
 	bool parameterize = true;
+	//! Spec 093 T6: the session (for spatial_validate's validator, bound only when a spatial constant is written)
+	//! and the catalog's spatial_validate ATTACH option (-1 unset).
+	ClientContext *context = nullptr;  // the resolved tables' context, alive for the rewrite
+	int8_t spatial_validate = -1;
+	//! #515: a datetimeoffset's year bounds, which are the session's (its TimeZone, Calendar,
+	//! disable_timestamptz_casts, through ICU in `context`). Not in a DML sent whole: its kept run
+	//! writes it again and cannot hand it back, so a zone changed between the two runs (a concurrent
+	//! SET GLOBAL TimeZone) would fail the statement (review of #812). The shipped path sends the
+	//! range instead: an UPDATE / DELETE's scan (ComplexFilterPushdown), a staged MERGE's condition,
+	//! an INSERT's SELECT pushed alone.
+	bool session_zone_dates = true;
 	//! DuckDB's (deprecated) error_on_division_by_zero: false makes `x % 0`
 	//! NULL here where the server raises 8134, so `%` is then not pushed.
 	bool division_by_zero_errors = true;
@@ -152,6 +186,21 @@ struct SQLWriterOptions {
 	//! Spec 080 D0 / PR 4a: the platform has T-SQL MERGE (DmlCapabilities::merge);
 	//! without it a MERGE is not pushed and keeps DuckDB's native path.
 	bool merge = true;
+	//! The ORDER BY rule: a SELECT the catalog pushes as a vehicle of its own (a statement, or a part of one) may
+	//! leave an ORDER BY the server would order otherwise to DuckDB, which sorts the vehicle's rows
+	//! (WrittenQuery::sorted_in_duckdb). Only that node's own ORDER BY: inside one statement there is no DuckDB in
+	//! between, so a derived table's must be the server's or the statement is not pushed. Off for DML (an INSERT's
+	//! SELECT with TOP must order on the server).
+	bool sort_in_duckdb = false;
+	//! The platform has OFFSET / FETCH: not Synapse's dedicated pools. Without it an OFFSET is not pushed, nor an
+	//! ORDER BY with no LIMIT in a nested node, which T-SQL takes only as `… OFFSET 0 ROWS` (1033).
+	bool offset_fetch = true;
+	//! Spec 094 P1b: a vector distance may go to the server, as a result column or an ORDER BY key of a SELECT --
+	//! mssql_vector_pushdown on, and the catalog reading a float32 vector as its bytes (MSSQLCatalog::ReadsVectorBytes,
+	//! the scan's one answer too: set by the catalog).
+	bool vector_distances = false;
+	//! Spec 094 P2b: a spatial predicate may go to the server as its native method (mssql_spatial_pushdown).
+	bool spatial_predicates = false;
 	//! The session's default_order / default_null_order, resolved.
 	OrderType default_order = OrderType::ASCENDING;
 	OrderByNullType default_null_order_asc = OrderByNullType::NULLS_LAST;
@@ -202,7 +251,10 @@ public:
 	//! CROSS link: each sends fewer rows than the tables' (or their first N).
 	//! `probe` tells a CTE reference from a table of that name (see
 	//! SetWrittenUnqualified); unset, the name as it stands decides.
-	static bool PushesMoreThanScan(const QueryNode &node, const QualificationProbe *probe = nullptr);
+	//! `root_order_and_limit` false: the node's own ORDER BY and LIMIT / OFFSET count for nothing -- a vehicle
+	//! DuckDB sorts and cuts above (the ORDER BY rule) gains only what the rest of the node does.
+	static bool PushesMoreThanScan(const QueryNode &node, const QualificationProbe *probe = nullptr,
+								   bool root_order_and_limit = true);
 
 private:
 	SQLWriterOptions options_;

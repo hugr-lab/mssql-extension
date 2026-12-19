@@ -20,10 +20,7 @@ require-env MSSQL_TESTDB_DSN
 # carries no DuckDB-side constraints.
 
 statement ok
-SET mssql_remote_pushdown = false;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rcs (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS rcs (TYPE mssql, remote_pushdown false);
 
 # The table is EMPTY when the catalog loads it, so the count the entry carries
 # is 0; rows then arrive behind the catalog's back. The planner reads the

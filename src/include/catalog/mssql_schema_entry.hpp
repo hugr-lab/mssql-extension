@@ -64,6 +64,8 @@ public:
 	//! oid can only belong to an entry already built, so it is answered from those. Anything else
 	//! lists the schema, as before. DuckDB re-checks every entry this hands back.
 	void Scan(ClientContext &context, SchemaScanInfo &info) override;
+	//! Scan(context, info)'s body, under MSSQLCatalog::ListGuarded (issue #752).
+	void ScanUnguarded(ClientContext &context, SchemaScanInfo &info);
 	//! Issue #412: DuckDB's "did you mean" hint for a missing table reads entry
 	//! names only, and the default walks Scan, which loads every column of the
 	//! catalog. This one compares table names, from the cache or one

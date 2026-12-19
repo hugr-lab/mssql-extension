@@ -1,0 +1,4 @@
+bl_full|bl_full.bak
+bl_log_bulk_copy|bl_log_bulk_copy.trn
+bl_log_bulk|bl_log_bulk.trn
+bl_log|bl_log.trn

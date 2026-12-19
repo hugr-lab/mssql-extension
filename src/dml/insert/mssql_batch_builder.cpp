@@ -1,7 +1,9 @@
 #include "dml/insert/mssql_batch_builder.hpp"
+#include "catalog/mssql_column_info.hpp"
 #include "dml/insert/mssql_insert_statement.hpp"
 #include "dml/insert/mssql_value_serializer.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
 
@@ -14,6 +16,7 @@ MSSQLBatchBuilder::MSSQLBatchBuilder(const MSSQLInsertTarget &target, const MSSQ
 	  pending_row_count_(0),
 	  current_row_offset_(0),
 	  batch_count_(0),
+	  byte_limit_(config.max_sql_bytes),
 	  base_sql_size_(0),
 	  rows_per_statement_(config.RowsPerStatement(target.insert_column_indices.size())) {
 	// Pre-allocate for typical batch sizes
@@ -73,11 +76,12 @@ vector<string> MSSQLBatchBuilder::SerializeRow(DataChunk &chunk, idx_t row_index
 		auto &vector = chunk.data[col_idx];
 		auto literal = MSSQLValueSerializer::SerializeFromVector(vector, row_index, col.duckdb_type, col.name);
 
-		// A spatial target needs the server's WKB reader around the literal:
-		// a bare 0x value is read as SQL Server's own Spatial Type Binary
-		// Format, not as the OGC WKB a DuckDB GEOMETRY carries. Returns the
-		// literal untouched for every other column type.
-		literal = MSSQLValueSerializer::WrapSpatialLiteral(literal, col.mssql_type);
+		// Spec 093 T6: a spatial target takes the write kernel's bytes, CAST to the column's type -- the same bytes
+		// the bulk wire sends, so a row is stored alike on either side of the threshold.
+		if (MSSQLColumnInfo::IsSpatialType(col.mssql_type)) {
+			literal = MSSQLValueSerializer::SpatialLiteral(vector.GetValue(row_index), col.mssql_type, col.srid,
+														   col.spatial_native, col.name, col.validator);
+		}
 
 		// XML columns: reject if serialized literal exceeds SQL Server's TDS buffer limit
 		if (col.mssql_type == "xml" && literal.size() > 4096) {
@@ -125,8 +129,8 @@ bool MSSQLBatchBuilder::AddRow(DataChunk &chunk, idx_t row_index) {
 									static_cast<unsigned long long>(config_.max_sql_bytes));
 	}
 
-	// Check if adding this row would exceed byte limit
-	if (current_sql_bytes_ + row_sql_size > config_.max_sql_bytes && pending_row_count_ > 0) {
+	// Check if adding this row would exceed byte limit (max_sql_bytes, or the operator budget's share: spec 099 D10)
+	if (current_sql_bytes_ + row_sql_size > byte_limit_ && pending_row_count_ > 0) {
 		return false;  // Batch full, caller should flush
 	}
 
@@ -135,6 +139,23 @@ bool MSSQLBatchBuilder::AddRow(DataChunk &chunk, idx_t row_index) {
 	// own and keeps the plan (spec 062 W1b).
 	if (pending_row_count_ >= rows_per_statement_) {
 		return false;  // Batch full, caller should flush
+	}
+
+	// Spec 099 D10 (e): the batch's text with this row reserved -- a new batch's first row gives the last batch's
+	// back. Refused with rows pending, the batch closes here; the first row alone is the floor (D11).
+	if (memory_) {
+		std::string why;
+		const idx_t text = current_sql_bytes_ + row_sql_size;
+		if (!memory_->TryHold(text, text, why)) {
+			if (pending_row_count_ > 0) {
+				return false;
+			}
+			throw OutOfMemoryException(
+				"MSSQL: INSERT into %s.%s: the row at offset %llu needs %s of statement text in "
+				"flight, more than DuckDB's memory_limit leaves: %s",
+				target_.schema_name, target_.table_name, static_cast<unsigned long long>(current_row_offset_),
+				StringUtil::BytesToHumanReadableString(text * mssql::BatchTextMemory::COPIES), why);
+		}
 	}
 
 	// Add row to current batch
@@ -157,6 +178,12 @@ idx_t MSSQLBatchBuilder::GetPendingRowCount() const {
 //===----------------------------------------------------------------------===//
 // Batch Flushing
 //===----------------------------------------------------------------------===//
+
+void MSSQLBatchBuilder::AccountMemory(BufferManager &buffers, uint64_t budget) {
+	memory_.reset(new mssql::BatchTextMemory(buffers, budget, config_.max_sql_bytes,
+											 "MSSQL: an INSERT's statement text in flight"));
+	byte_limit_ = memory_->Limit();
+}
 
 void MSSQLBatchBuilder::UseOutputInto() {
 	output_into_ = true;

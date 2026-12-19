@@ -67,9 +67,11 @@ struct MSSQLCatalogStartup {
 	//! Open mssql_min_connections up front, concurrently (Prewarm). Off
 	//! under lazy_validation.
 	bool prewarm = false;
-	//! Spec 079: mssql_remote_pushdown as it stood at ATTACH -- this catalog's
-	//! answer to Supports(IS_REMOTE / EXECUTE_QUERY_NODE) for its life.
-	bool remote_pushdown = false;
+	//! Spec 079 D6 (revised 2026-12-17): the `remote_pushdown` ATTACH option, 1 / 0, -1 unset -- the middle rung
+	//! of MSSQLCatalog::RemotePushdownOn (the session's SET above it, SET GLOBAL below).
+	int8_t remote_pushdown = -1;
+	//! The `maxdop` ATTACH option, -1 unset -- the middle rung of MSSQLCatalog::Maxdop.
+	int64_t maxdop = -1;
 	//! Spec 092 D4: mssql_client_transcode (or the client_transcode ATTACH option,
 	//! which wins) as it stood at ATTACH. One catalog must not mix the two forms:
 	//! the raw-scan types and the describe cache would disagree.
@@ -87,6 +89,11 @@ struct MSSQLCatalogStartup {
 	//! settings, and the setting is GLOBAL: turning it off for a metadata
 	//! catalog must not change the user's own catalogs.
 	int8_t native_types = -1;
+	//! Spec 093 T6: the spatial_validate ATTACH option, 1 / 0 over mssql_spatial_validate, -1 unset.
+	int8_t spatial_validate = -1;
+	//! Issue #752: the skip_on_error ATTACH option -- a listing of this catalog whose metadata cannot be read
+	//! goes on without it, with a WARNING, instead of failing (MSSQLCatalog::ListGuarded).
+	bool skip_on_error = false;
 	//! TEST ONLY (spec 080): mssql_test_dml_platform as it stood at ATTACH --
 	//! "fabric" / "synapse" / "sqlserver" make GetDmlCapabilities answer for
 	//! that platform, so its DML forms run against a SQL Server; empty = the
@@ -265,6 +272,20 @@ public:
 	vector<reference<SchemaCatalogEntry>> GetSchemasForScan(ClientContext &context,
 															const SchemaScanFilters &filters) override;
 
+	//! Issue #752: runs `list`, a listing of this catalog (its schemas, a schema's tables). DuckDB's listings of
+	//! every catalog -- duckdb_tables(), SHOW ALL TABLES, information_schema, a binder's "did you mean" -- walk
+	//! them in one loop that one failure ends, so a catalog whose metadata could not be read (a server out of
+	//! reach, a lost connection, a metadata query that failed: an IO or connection error) failed all of them.
+	//! Such a failure is rethrown naming the ways out -- DETACH, or the skip_on_error ATTACH option --, or under
+	//! skip_on_error logged as a WARNING and the rest of the catalog's listing skipped for the query: what was
+	//! listed before it stays. Statements that list this catalog alone (SHOW TABLES FROM it, EXPORT DATABASE,
+	//! COPY FROM DATABASE) cannot be told from the others here and are skipped alike. Anything else passes as it
+	//! is: an interrupt, an internal error, and any failure in a transaction on this catalog's pinned connection
+	//! (which it may have cost the transaction).
+	void ListGuarded(ClientContext &context, const std::function<void()> &list);
+	//! ScanSchemas' body, under ListGuarded.
+	void ScanSchemasUnguarded(ClientContext &context, const std::function<void(SchemaCatalogEntry &)> &callback);
+
 	optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
 
 	//===----------------------------------------------------------------------===//
@@ -393,6 +414,10 @@ public:
 		return startup_.datetime2_read;
 	}
 	//! What this catalog reads geometry / geography as (spec 093 T5). Fixed at ATTACH.
+	//! Spec 093 T6: the spatial_validate ATTACH option (1 / 0), -1 when unset (the setting decides).
+	int8_t SpatialValidateOption() const {
+		return startup_.spatial_validate;
+	}
 	tds::GeometryAs GeometryAs() const {
 		return startup_.geometry_as;
 	}
@@ -402,6 +427,21 @@ public:
 		if (utf8_support_acked_.load(std::memory_order_relaxed) < 0) {
 			utf8_support_acked_.store(acked ? 1 : 0, std::memory_order_relaxed);
 		}
+	}
+	//! Spec 094 P1 (review of #770): does this catalog read a float32 vector(n) as the bytes it is stored in --
+	//! every login so far granted VECTORSUPPORT? Without it a float32 vector arrives as JSON text of 8 significant
+	//! digits, about 1.5 % of its elements one ulp from the stored value (V2), so DuckDB's distance is not
+	//! computed from the server's inputs and D2's bounds do not cover the two. False before any login and after
+	//! one that was not granted it (mssql_vector_support false at ATTACH, a server that does not grant it).
+	bool ReadsVectorBytes() const {
+		return vector_support_seen_->load(std::memory_order_relaxed) == 1;
+	}
+
+	//! Spec 098: true for the FIRST caller, false ever after. A login's warning (a strict login the server
+	//! acknowledged as another TDS version than 8.0) is logged once for the catalog, not once per pooled
+	//! connection: they all say the same thing.
+	bool ClaimLoginWarning() {
+		return !login_warning_logged_.exchange(true, std::memory_order_relaxed);
 	}
 
 	//! Spec 060: the collation to give varchar columns a statement is about to
@@ -464,9 +504,17 @@ public:
 	//===--------------------------------------------------------------------===//
 	// Remote pushdown (spec 079)
 	//===--------------------------------------------------------------------===//
-	//! IS_REMOTE and EXECUTE_QUERY_NODE exactly when mssql_remote_pushdown was on
-	//! at ATTACH (D6); never EXECUTE_STATEMENT or CONNECT.
+	//! IS_REMOTE and EXECUTE_QUERY_NODE always (D6, revised 2026-12-17: a session can turn pushdown on over the
+	//! ATTACH option, so the catalog is one the rewriter asks; RemotePushdownOn declines per statement in the dry
+	//! run); never EXECUTE_STATEMENT or CONNECT.
 	bool Supports(RemoteCapability capability) const override;
+	//! Whether a statement of this session goes to the rewriter (owner, 2026-12-17): the session's own
+	//! `SET mssql_remote_pushdown`, else the `remote_pushdown` ATTACH option, else SET GLOBAL.
+	bool RemotePushdownOn(ClientContext &context) const;
+	//! `OPTION (MAXDOP n)` for the statements this catalog writes, 0 for none (mssql::WithMaxdop): the session's
+	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Always 0 on Fabric / Synapse (not
+	//! measured there; a SET for a SQL Server catalog must not reach one attached beside it).
+	int64_t Maxdop(ClientContext &context) const;
 	//! The rewriter's dry run (D1). RemoteExecute cannot decline, so every
 	//! refusal happens here. The base class answers `true` to all four, which
 	//! would hand the rewriter statements this catalog cannot render.
@@ -625,6 +673,7 @@ private:
 
 	// Issue #225: -1 = not observed yet, 0 = declined, 1 = granted.
 	std::atomic<int8_t> utf8_support_acked_{-1};
+	std::atomic<bool> login_warning_logged_{false};	 // see ClaimLoginWarning()
 
 	//===----------------------------------------------------------------------===//
 	// Internal Methods
@@ -659,6 +708,9 @@ private:
 	// mssql_attach_validation_timeout without a second factory (review of #386:
 	// validation goes through the pool).
 	std::shared_ptr<std::atomic<int>> connect_timeout_;
+	// ReadsVectorBytes: -1 no login yet, 1 every login granted VECTORSUPPORT, 0 one was not. Written by the
+	// factory every login goes through (the ATTACH's validation and prewarm included), so shared with it.
+	std::shared_ptr<std::atomic<int8_t>> vector_support_seen_;
 	bool catalog_enabled_;				 // Catalog integration enabled
 	MSSQLCatalogFilter catalog_filter_;	 // Regex visibility filter
 	// Connection pool (per-catalog, spec 047). shared_ptr, but the catalog holds

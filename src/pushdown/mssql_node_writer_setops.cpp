@@ -38,10 +38,6 @@ bool NodeWriter::WriteSetOperationMembers(const SetOperationNode &node, const ch
 			ordered = ordered || modifier->type == ResultModifierType::ORDER_MODIFIER;
 			limited = limited || modifier->type == ResultModifierType::LIMIT_MODIFIER;
 		}
-		if (ordered && !limited) {
-			// 1033 there, as in a derived table; DuckDB promises no order.
-			return Veto("an ORDER BY without LIMIT in a set operation's member");
-		}
 		// Its children are aliased past nothing of this node: a correlated
 		// column is the enclosing node's.
 		children.push_back(make_uniq<NodeWriter>(*this, child_outs[c], Correlated()));

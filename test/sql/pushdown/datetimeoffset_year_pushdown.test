@@ -1,0 +1,492 @@
+# name: test/sql/pushdown/datetimeoffset_year_pushdown.test
+# description: #515 -- a datetimeoffset's year compared with constants goes to the server as a half-open range on the column, its bounds the instants ICU casts local midnight on 1 January to in the session TimeZone (DuckDB's year of a TIMESTAMP WITH TIME ZONE is the session zone's, the server's YEAR() the stored offset's), in the catalog scan's filters and in a statement pushed whole. Binding a table with a datetimeoffset column loads ICU. Every answer DuckDB's over the rows read whole, in five zones; under another Calendar the year stays DuckDB's.
+# group: [pushdown]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dz (TYPE mssql, remote_pushdown false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dzw (TYPE mssql, remote_pushdown true);
+
+# Instants about 1 January 2026 in UTC, Berlin (+01:00), New York (-05:00), Kolkata (+05:30); one stored at +05:00
+# (the server's YEAR() 2026, every zone here 2025); datetimeoffset's first and last instants (New York's 1 BC, year 1
+# to ICU; Tokyo's year 10000); 1500 in Berlin's local mean time (+00:53:28); NULL; about the New Years Shanghai left
+# its local mean time (1901: +08:05:43 to +08:00, the clocks back) and Kathmandu moved to +05:45 (1986, a gap).
+statement ok
+SELECT mssql_exec('dz', 'DROP TABLE IF EXISTS dbo.dtoz; CREATE TABLE dbo.dtoz (id int NOT NULL PRIMARY KEY, dto datetimeoffset(3) NULL, dto0 datetimeoffset(0) NULL, dto7 datetimeoffset(7) NULL); CREATE INDEX dtoz_dto ON dbo.dtoz (dto); INSERT INTO dbo.dtoz (id, dto) VALUES (1, ''2025-12-31 22:59:59.999 +00:00''), (2, ''2025-12-31 23:00 +00:00''), (3, ''2025-12-31 23:30 +00:00''), (4, ''2026-01-01 00:30 +00:00''), (5, ''2026-01-01 04:30 +00:00''), (6, ''2026-01-01 05:30 +00:00''), (7, ''2025-12-31 18:00 +00:00''), (8, ''2025-12-31 18:45 +00:00''), (9, ''2026-01-01 00:30 +05:00''), (10, ''0001-01-01 00:00 +00:00''), (11, ''9999-12-31 23:59 +00:00''), (12, ''1499-12-31 23:30 +00:00''), (13, ''1500-01-01 00:00 +00:00''), (14, NULL), (15, ''2026-06-15 12:00 +02:00''), (16, ''1900-12-31 15:50 +00:00''), (17, ''1900-12-31 15:57 +00:00''), (18, ''1900-12-31 16:03 +00:00''), (19, ''1985-12-31 18:20 +00:00''), (20, ''1985-12-31 18:30 +00:00''), (21, ''1985-12-31 18:40 +00:00''); UPDATE dbo.dtoz SET dto0 = dto, dto7 = dto');
+
+statement ok
+SELECT mssql_invalidate_cache('dz');
+
+statement ok
+SELECT mssql_invalidate_cache('dzw');
+
+# The statements the server cached for this table (mssql_scan and mssql_exec bind no catalog table).
+statement ok
+CREATE OR REPLACE MACRO dtoz_free() AS (SELECT mssql_exec('dz', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dtoz%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO dtoz_sent(pattern) AS (SELECT count(*) FROM mssql_scan('dz', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dtoz%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+statement ok
+SELECT dtoz_free();
+
+# The runner starts DuckDB without its extensions: ICU is not loaded until a datetimeoffset needs it. A statement
+# sent whole binds no table: writing its range loads ICU (the years 1600 - 9000 hold the same rows in every zone).
+query I
+SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'icu';
+----
+false
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) BETWEEN 1600 AND 9000;
+----
+16	171
+
+query I
+SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'icu';
+----
+true
+
+query I
+SELECT dtoz_sent('%COUNT%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dtoz_local AS SELECT * FROM dz.dbo.dtoz;
+
+# --- The catalog scan: each predicate against DuckDB over the rows read whole. A view is bound at each query, so in
+# the zone of the moment.
+statement ok
+CREATE OR REPLACE TEMP VIEW dtoz_agree AS SELECT
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) = 2026) AS eq,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) <> 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) <> 2026) AS ne,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) < 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) < 2026) AS lt,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) >= 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) >= 2026) AS ge,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) BETWEEN 2025 AND 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) BETWEEN 2025 AND 2026) AS btw,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) IN (1500, 2026)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) IN (1500, 2026)) AS in_list,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) NOT IN (2025, 2026)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) NOT IN (2025, 2026)) AS not_in,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE NOT (year(dto) = 2026)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE NOT (year(dto) = 2026)) AS not_eq,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE extract(year FROM dto) = 2025) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE extract(year FROM dto) = 2025) AS ext,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE date_part('year', dto) > 2025) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE date_part('year', dto) > 2025) AS dp,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) = 1) AS first,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 9999) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) = 9999) AS y9999,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) >= 10000) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) >= 10000) AS y10000,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 1499) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) = 1499) AS y1499,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto0) = 2026) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto0) = 2026) AS scale0,
+ (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto7) IN (2025, 2026)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto7) IN (2025, 2026)) AS scale7;
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SET TimeZone = 'UTC';
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+statement ok
+SET TimeZone = 'Asia/Kolkata';
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+# Ranges were sent, never the server's YEAR() (its year is the stored offset's).
+query II
+SELECT dtoz_sent('%[dto] >= @p_%') > 0, dtoz_sent('%YEAR(%');
+----
+true	0
+
+# The zones' answers differ: year 2026 in each.
+statement ok
+SET TimeZone = 'UTC';
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 2026;
+----
+[4, 5, 6, 15]
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 2026;
+----
+[2, 3, 4, 5, 6, 15]
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 2026;
+----
+[6, 15]
+
+statement ok
+SET TimeZone = 'Asia/Kolkata';
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 2026;
+----
+[1, 2, 3, 4, 5, 6, 8, 9, 15]
+
+# Each shape on its own goes as a range (the agreement above holds where nothing is sent too).
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto) <> 2026;
+
+query I
+SELECT dtoz_sent('%([dto] < @p_) OR ([dto] >= @p_)%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto) < 2026;
+
+query I
+SELECT dtoz_sent('%WHERE%([dto] < @p_)%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto) >= 2026;
+
+query I
+SELECT dtoz_sent('%WHERE%([dto] >= @p_)%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto) BETWEEN 2025 AND 2026;
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto) IN (1500, 2026);
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%OR%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto) NOT IN (2025, 2026);
+
+query I
+SELECT dtoz_sent('%[dto] < @p_%OR%[dto] >= @p_%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+# (DuckDB may turn NOT (=) into <> before the scan sees it.)
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE NOT (year(dto) = 2026);
+
+query I
+SELECT dtoz_sent('%NOT%[dto] >= @p_ AND [dto] < @p_%') + dtoz_sent('%([dto] < @p_) OR ([dto] >= @p_)%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE extract(year FROM dto) = 2025;
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE date_part('year', dto) > 2025;
+
+query I
+SELECT dtoz_sent('%WHERE%([dto] >= @p_)%') > 0;
+----
+true
+
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SELECT count(*) FROM dz.dbo.dtoz WHERE year(dto0) = 2026 AND year(dto7) = 2026;
+
+query II
+SELECT dtoz_sent('%datetimeoffset(0)%[dto0] >= @p_ AND [dto0] < @p_%') > 0, dtoz_sent('%datetimeoffset(7)%[dto7] >= @p_ AND [dto7] < @p_%') > 0;
+----
+true	true
+
+# As literals (mssql_scan_parameterize_filters = false): CAST(… AS datetimeoffset(n)).
+statement ok
+SET mssql_scan_parameterize_filters = false;
+
+statement ok
+SELECT dtoz_free();
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+query II
+SELECT dtoz_sent('%[dto] >= CAST(%') > 0, dtoz_sent('%[dto] >= @p_%');
+----
+true	0
+
+statement ok
+RESET mssql_scan_parameterize_filters;
+
+# disable_timestamptz_casts refuses ICU's casts, which give the bounds (not its year()): nothing sent, the answers
+# alike, and no error.
+statement ok
+SET disable_timestamptz_casts = true;
+
+statement ok
+SELECT dtoz_free();
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) = 2026;
+----
+6	35
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_%') + dtoz_sent('%[dto] < @p_%');
+----
+0
+
+statement ok
+RESET disable_timestamptz_casts;
+
+# --- New Years with an offset change (review of #812). Asia/Shanghai went back from +08:05:43 to +08:00 a few
+# minutes before its 1901: the offset falls across the start, which is refused -- nothing sent, DuckDB's answer.
+statement ok
+SET TimeZone = 'Asia/Shanghai';
+
+statement ok
+SELECT dtoz_free();
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) IN (1900, 1901)) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) IN (1900, 1901));
+----
+true
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) IN (1900, 1901);
+----
+[16, 17, 18]
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_%') + dtoz_sent('%[dto] < @p_%');
+----
+0
+
+# Asia/Kathmandu moved from +05:30 to +05:45 at its midnight of 1986: a gap, the year starts at one instant -- sent.
+statement ok
+SET TimeZone = 'Asia/Kathmandu';
+
+statement ok
+SELECT dtoz_free();
+
+query I
+SELECT list(id ORDER BY id) FROM dz.dbo.dtoz WHERE year(dto) = 1986;
+----
+[20, 21]
+
+query I
+SELECT list(id ORDER BY id) FROM dtoz_local WHERE year(dto) = 1986;
+----
+[20, 21]
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
+# --- The writer: each standalone, a statement pushed whole carrying the range; the answers are the scan's above.
+statement ok
+SELECT dtoz_free();
+
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) = 2026;
+----
+4	30
+
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) = 2026;
+----
+6	35
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) = 2026;
+----
+2	21
+
+# 0001-01-01 00:00 UTC is 1 BC in New York, year 1 to ICU: no lower side.
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) = 1;
+----
+1	10
+
+statement ok
+SET TimeZone = 'Asia/Kolkata';
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) IN (2026);
+----
+9	53
+
+# Tokyo holds years 1 to 10000: both edges, under NOT.
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+query II
+SELECT count(*), sum(id) FROM dzw.dbo.dtoz WHERE year(dto) NOT BETWEEN 2 AND 9999;
+----
+2	21
+
+query II
+SELECT count(*), sum(id) FROM dtoz_local WHERE year(dto) NOT BETWEEN 2 AND 9999;
+----
+2	21
+
+query II
+SELECT dtoz_sent('%COUNT%[dto] >= @p_%') > 0, dtoz_sent('%YEAR(%');
+----
+true	0
+
+# --- Another calendar's years are not these: the year stays DuckDB's (nothing sent for it), the answers alike.
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+statement ok
+SET Calendar = 'japanese';
+
+statement ok
+SELECT dtoz_free();
+
+query IIIIIIIIIIIIIIII
+SELECT * FROM dtoz_agree;
+----
+true	true	true	true	true	true	true	true	true	true	true	true	true	true	true	true
+
+query I
+SELECT dtoz_sent('%[dto] >= @p_%') + dtoz_sent('%[dto] < @p_%');
+----
+0
+
+statement ok
+SET Calendar = 'gregorian';
+
+# --- A DML is not sent whole with a datetimeoffset's year: its kept run would read the session's zone again and
+# could not hand the statement back (review of #812). The shipped path's scan sends the range; the rows DuckDB's.
+statement ok
+SET TimeZone = 'Europe/Berlin';
+
+statement ok
+SELECT dtoz_free();
+
+query I
+UPDATE dzw.dbo.dtoz SET dto0 = dto0 WHERE year(dto) = 2026;
+----
+6
+
+query II
+SELECT dtoz_sent('%UPDATE%[dto] >= @p_%'), dtoz_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+0	true
+
+# A MERGE so turned away goes the staged way, which writes the condition once, at planning: the range, in its
+# MERGE (review of #812: it refused it as unwritable).
+statement ok
+SELECT dtoz_free();
+
+query I
+MERGE INTO dzw.dbo.dtoz t USING dzw.dbo.dtoz s ON t.id = s.id WHEN MATCHED AND year(t.dto) = 2026 THEN UPDATE SET dto0 = t.dto0;
+----
+6
+
+query I
+SELECT dtoz_sent('%MERGE%[t].[dto] >= @p_ AND [t].[dto] < @p_%') > 0;
+----
+true
+
+statement ok
+SELECT mssql_exec('dz', 'DROP TABLE IF EXISTS dbo.dtoz');

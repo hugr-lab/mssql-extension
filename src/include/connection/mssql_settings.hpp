@@ -59,6 +59,25 @@ struct MSSQLStatisticsConfig {
 
 // Register all MSSQL pool settings with DuckDB
 void RegisterMSSQLSettings(ExtensionLoader &loader);
+//! The same into a database's config: what a C++ test that runs the extension's code in a DuckDB without it
+//! loaded calls, since a setting is read only as registered (MSSQLSettingValue).
+void RegisterMSSQLSettings(DBConfig &config);
+
+//! The value of the registered setting `name` as `context` reads it, in the setting's type and never NULL:
+//! its registered default when it is not set or set to NULL (`SET x = NULL` works as `RESET x`; DuckDB stores the
+//! NULL, and a value given at open is stored with no validation). Every read of an mssql_* setting goes
+//! through these.
+Value MSSQLSettingValue(ClientContext &context, const char *name);
+bool MSSQLSettingBool(ClientContext &context, const char *name);
+//! The value this session SET itself (SET / SET SESSION in this connection), not NULL: the first rung of the
+//! session > ATTACH option > SET GLOBAL order (mssql_maxdop, mssql_remote_pushdown). False when it set none.
+bool MSSQLSessionSetting(ClientContext &context, const char *name, Value &out);
+//! The instance's value -- SET GLOBAL, else the registered default -- whatever the session set: that order's last rung.
+Value MSSQLGlobalSetting(ClientContext &context, const char *name);
+int64_t MSSQLSettingInt(ClientContext &context, const char *name);
+string MSSQLSettingString(ClientContext &context, const char *name);
+//! The same for the database's own (GLOBAL) value, where no ClientContext is at hand.
+bool MSSQLSettingBool(const DBConfig &config, const char *name);
 
 // Load current pool configuration from context settings
 MSSQLPoolConfig LoadPoolConfig(ClientContext &context);
@@ -86,6 +105,12 @@ bool LoadDmlPushdown(ClientContext &context);
 
 //! Spec 076: pushed filter constants as sp_executesql parameters (default true).
 bool LoadScanParameterizeFilters(ClientContext &context);
+//! Spec 094 P0: mssql_join_filter_pushdown, a join's filters sent to the server (default true).
+bool LoadJoinFilterPushdown(ClientContext &context);
+//! Spec 094 P1: mssql_vector_pushdown (default true).
+bool LoadVectorPushdown(ClientContext &context);
+//! Spec 094 P2: mssql_spatial_pushdown (default true).
+bool LoadSpatialPushdown(ClientContext &context);
 //! mssql_pushdown_join_rows_threshold (spec 079 PR E1).
 int64_t LoadPushdownJoinRowsThreshold(ClientContext &context);
 //! mssql_pushdown_min_rows (spec 079 PR E2).

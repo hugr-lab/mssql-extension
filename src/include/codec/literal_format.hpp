@@ -48,6 +48,15 @@ size_t EstimateLiteralSize(const LogicalType &type);
 // every write path's error takes (issue #460); an empty name adds nothing.
 [[noreturn]] void ThrowNamingColumn(const InvalidInputException &ex, const std::string &name);
 
+// Whether SQL Server can hold the value at all: not a DATE / TIMESTAMP* it has
+// no day for, nor a TIME of 24:00:00 or past (issue #447,
+// datetime::ServerHoldsTemporal); not a FLOAT / DOUBLE NaN or infinity (its
+// float has neither, and FormatSqlLiteral refuses one). A pushed comparison
+// with such a constant stays with DuckDB, and a join's filter with one is
+// dropped (review of #766: the join's key failed the query). True for NULL and
+// for any other type.
+bool ServerHoldsValue(const Value &value);
+
 }  // namespace codec
 }  // namespace mssql
 }  // namespace duckdb

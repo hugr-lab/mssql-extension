@@ -58,8 +58,13 @@ struct TableChangesBindData : public TableFunctionData {
 	vector<std::string> paths, diff;
 	std::string schema, table;
 	Value start, end;
-	std::string fuzzy;	// D11: fuzzy := as given, else the ATTACH's option; "" = the setting
-	TypeForms forms;	// spec 093 T8: geometry_as := as given, else the ATTACH's option
+	int8_t strict_layout = -1;	// spec 097 D2: strict_layout := as given
+	std::string fuzzy;			// D11: fuzzy := as given, else the ATTACH's option; "" = the setting
+	TypeForms forms;			// spec 093 T8: geometry_as := as given, else the ATTACH's option
+	//! Spec 089 D2: `recovery :=` as given, else the ATTACH's option: both states as RESTORE ... WITH RECOVERY leaves
+	//! them, compared past the older one's W; their catalog stages (OpenedBackup::Recovered), read at bind.
+	bool recovery = false;
+	std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 	ChangeListing listing = ChangeListing::All;
 	const char *function = CHANGES_FUNCTION;  // ChangesFunction(listing)
 	TwoStates states;
@@ -78,8 +83,12 @@ struct TableChangesBindData : public TableFunctionData {
 		copy->table = table;
 		copy->start = start;
 		copy->end = end;
+		copy->strict_layout = strict_layout;
 		copy->fuzzy = fuzzy;
 		copy->forms = forms;
+		copy->recovery = recovery;
+		copy->old_stage = old_stage;
+		copy->new_stage = new_stage;
 		copy->listing = listing;
 		copy->function = function;
 		copy->states = states;
@@ -97,8 +106,8 @@ struct TableChangesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && schema == other.schema && table == other.table &&
-			   same(start, other.start) && same(end, other.end) && fuzzy == other.fuzzy && forms == other.forms &&
-			   listing == other.listing;
+			   same(start, other.start) && same(end, other.end) && strict_layout == other.strict_layout &&
+			   fuzzy == other.fuzzy && forms == other.forms && recovery == other.recovery && listing == other.listing;
 	}
 	//! Every EXECUTE binds again: the files are read at bind.
 	bool SupportStatementCache() const override {
@@ -153,8 +162,12 @@ private:
 	uint64_t reserved_ = 0;
 };
 
-//! One state's side of a table, read as the scan reads it: its partitions' cursors.
-ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry);
+//! One state's side of a table, read as the scan reads it: its partitions' cursors. Spec 089 D2: with `stage`, the
+//! table recovered (its pages read through `table`'s store, or the stage's when recovery plans none of its units and
+//! none keeps it from being recovered), as a recovered scan reads it.
+ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
+					const std::shared_ptr<const RecoveredBackup> &stage = nullptr,
+					const std::shared_ptr<const RecoveredTable> &table = nullptr);
 
 //! A task's buffers, reused unit to unit (backup_change_collector.cpp).
 struct CollectTask;

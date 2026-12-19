@@ -18,19 +18,10 @@ require-env MSSQL_TESTDB_DSN
 
 # The comparison catalog: pushdown off (on by default since PR E2).
 statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rc_off (TYPE mssql, remote_pushdown false);
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rc_off (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = true;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rc_on (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rc_on (TYPE mssql, remote_pushdown true);
 
 statement ok
 SELECT mssql_exec('rc_off', 'DROP VIEW IF EXISTS dbo.rc_v; DROP TABLE IF EXISTS dbo.rc_t;
@@ -228,7 +219,7 @@ SELECT mssql_exec('rc_off', 'ALTER TABLE dbo.rc_t ALTER COLUMN g int NOT NULL; E
 statement error
 SELECT g, count(*) FROM rc_on.dbo.rc_t WHERE g > 3 GROUP BY g ORDER BY g LIMIT 10;
 ----
-<REGEX>:.*mssql_scan_params_unsafe: the statement returned.*statement: SELECT.*call mssql_invalidate_cache\(\).*
+<REGEX>:.*mssql_scan_params_unsafe: the statement's result does not fit the columns declared for it: column 1 "g" .*Statement: SELECT.*call mssql_invalidate_cache\(\).*
 
 statement ok
 SELECT mssql_invalidate_cache('rc_on'), mssql_invalidate_cache('rc_off');
@@ -338,11 +329,7 @@ physical_plan	<REGEX>:.*COUNT_BIG.*
 statement ok
 COMMIT;
 
-# The default: on (PR E2). A catalog attached with the setting untouched
-# answers the rewriter.
-statement ok
-RESET mssql_remote_pushdown;
-
+# The default: on (PR E2). A catalog attached with nothing set answers the rewriter.
 query I
 SELECT current_setting('mssql_remote_pushdown');
 ----
@@ -359,38 +346,89 @@ EXPLAIN SELECT g, count(*) FROM rc_default.dbo.rc_t GROUP BY g ORDER BY g LIMIT 
 ----
 physical_plan	<REGEX>:.*COUNT_BIG.*
 
-statement ok
-DETACH rc_default;
-
-# The ATTACH option `remote_pushdown` wins over the setting for its catalog
-# -- what DuckLake's METADATA_PARAMETERS can reach (a string: '1' / 'no' too).
+# D6, revised 2026-12-17 (owner): read per statement -- this session's SET, else the catalog's `remote_pushdown`
+# ATTACH option (what DuckLake's METADATA_PARAMETERS can reach; a string: '1' / 'no' too), else SET GLOBAL.
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS rc_opt_off (TYPE mssql, remote_pushdown 'false');
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rc_opt_on (TYPE mssql, remote_pushdown true);
 
 query II
 EXPLAIN SELECT g, count(*) FROM rc_opt_off.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
 ----
 physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
 
+# SET GLOBAL: a catalog without the option follows it, already attached or not; the option wins over it.
 statement ok
-SET mssql_remote_pushdown = false;
+SET GLOBAL mssql_remote_pushdown = false;
 
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rc_opt_on (TYPE mssql, remote_pushdown true);
+query II
+EXPLAIN SELECT g, count(*) FROM rc_default.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
 
 query II
 EXPLAIN SELECT g, count(*) FROM rc_opt_on.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
 ----
 physical_plan	<REGEX>:.*COUNT_BIG.*
 
+# The session's SET (a plain SET is the session's) wins over both: false turns every catalog off ...
+statement ok
+SET mssql_remote_pushdown = false;
+
+query II
+EXPLAIN SELECT g, count(*) FROM rc_opt_on.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+
+# ... and true every one on, a catalog attached with the option off and one under SET GLOBAL false too.
+statement ok
+SET SESSION mssql_remote_pushdown = true;
+
+query II
+EXPLAIN SELECT g, count(*) FROM rc_opt_off.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*COUNT_BIG.*
+
+query II
+EXPLAIN SELECT g, count(*) FROM rc_default.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*COUNT_BIG.*
+
+# A NULL is no SET (issue #778): the option, then SET GLOBAL, decide again.
+statement ok
+SET mssql_remote_pushdown = NULL;
+
+query II
+EXPLAIN SELECT g, count(*) FROM rc_opt_off.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+
+query II
+EXPLAIN SELECT g, count(*) FROM rc_default.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+
+statement ok
+RESET mssql_remote_pushdown;
+
+statement ok
+RESET GLOBAL mssql_remote_pushdown;
+
+query II
+EXPLAIN SELECT g, count(*) FROM rc_default.dbo.rc_t GROUP BY g ORDER BY g LIMIT 10;
+----
+physical_plan	<REGEX>:.*COUNT_BIG.*
+
+statement ok
+DETACH rc_default;
+
 statement ok
 DETACH rc_opt_on;
 
 statement ok
 DETACH rc_opt_off;
-
-statement ok
-RESET mssql_remote_pushdown;
 
 statement ok
 RESET mssql_pushdown_min_rows;

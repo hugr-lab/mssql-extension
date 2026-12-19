@@ -48,7 +48,12 @@ void ColumnStaging::GrowPayload(idx_t needed, bool exact) {
 	}
 	if (exact) {
 		// Exactly `needed`, of which only the staged bytes are copied: std::vector's own growth would
-		// double the capacity and copy the whole old size (review of PR 3 S4).
+		// double the capacity and copy the whole old size (review of PR 3 S4). Both are held while it copies.
+		const idx_t old_capacity = buffer.capacity();
+		if (memory && memory->hook) {
+			memory->hook->Grow(needed);	 // spec 099 D1: before it is allocated; throws to refuse
+			memory->reported += needed;
+		}
 		PayloadBuffer next;
 		next.reserve(needed);
 		next.resize(needed);
@@ -56,6 +61,11 @@ void ColumnStaging::GrowPayload(idx_t needed, bool exact) {
 			std::memcpy(next.data(), buffer.data(), payload_used);
 		}
 		buffer.swap(next);
+		next = PayloadBuffer();
+		if (memory && memory->hook && old_capacity > 0) {
+			memory->hook->Shrink(old_capacity);
+			memory->reported -= old_capacity;
+		}
 		if (needed > payload_bound) {
 			payload_bound = 0;
 			payload_bounded = false;
@@ -84,7 +94,21 @@ void ColumnStaging::GrowPayload(idx_t needed, bool exact) {
 		target = payload_bound;
 		payload_bounded = true;
 	}
+	// Spec 099 D1: reserved before it is allocated -- the new buffer whole, the old one held beside it while it is
+	// copied, then given back --, and allocated exactly (reserve, not resize alone: std::vector's own growth may take
+	// more than `target`).
+	const idx_t capacity = buffer.capacity();
+	const bool accounted = target > capacity && memory && memory->hook;
+	if (accounted) {
+		memory->hook->Grow(target);	 // throws to refuse: the buffer as it was
+		memory->reported += target;
+	}
+	buffer.reserve(target);
 	buffer.resize(target);
+	if (accounted && capacity > 0) {
+		memory->hook->Shrink(capacity);
+		memory->reported -= capacity;
+	}
 }
 
 }  // namespace staging

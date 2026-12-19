@@ -1,0 +1,2 @@
+page_window_full|page_window_full.bak
+page_window_after|page_window_after.bak

@@ -1,7 +1,7 @@
 <!-- METRICS-BADGES:START -->
 
 [![CI](https://github.com/hugr-lab/mssql-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/hugr-lab/mssql-extension/actions/workflows/ci.yml)
-[![DuckDB](https://img.shields.io/static/v1?label=duckdb&message=v1.4.1%2B&color=blue)](https://github.com/duckdb/duckdb/releases)
+[![DuckDB](https://img.shields.io/static/v1?label=duckdb&message=v2.0&color=blue)](https://github.com/duckdb/duckdb/releases)
 [![Latest release](https://img.shields.io/github/v/release/hugr-lab/mssql-extension?label=release&color=blue)](https://github.com/hugr-lab/mssql-extension/releases/latest)
 [![Community downloads per week](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fcommunity-extensions.duckdb.org%2Fdownloads-last-week.json&query=%24.mssql&label=downloads%2Fweek&color=brightgreen)](https://duckdb.org/community_extensions/download_metrics)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -63,7 +63,8 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 - Row-count estimates reported to the DuckDB optimizer, so join order around an MSSQL scan is planned rather than guessed
 - Row identity (`rowid`) for tables with a primary key or a usable unique index, which is what `UPDATE`/`DELETE` target rows by
 - Connection pooling with configurable limits and automatic session reset
-- TLS with the server certificate verified by default; `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` mean what they mean in the Microsoft drivers
+- TLS with the server certificate verified by default; `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` follow the Microsoft drivers, with three refusals where the drivers would connect: `Encrypt=Optional`, an unknown `Encrypt` word, and `TrustServerCertificate=true` beside `Encrypt=Strict`. One difference goes the other way: `Encrypt=false` means no TLS at all, the login included, where the drivers' `false` still encrypts the login
+- TDS 8.0 strict encryption (`Encrypt=Strict`, SQL Server 2022+), pinning the server's certificate (`ServerCertificate`), and a post-quantum key exchange policy (`TlsKeyExchange=pq`, which needs a server whose TLS library has ML-KEM; no SQL Server image ships one yet); `mssql_pool_stats()` shows what each connection negotiated ([TLS](https://hugr-lab.github.io/mssql-extension/connection/#tlsssl-configuration))
 - Full DML support: INSERT (with RETURNING), UPDATE, DELETE — every statement atomic; an INSERT above 1000 rows loads through the BCP protocol
 - CREATE TABLE AS SELECT (CTAS) with streaming and type mapping
 - High-performance COPY TO via TDS BulkLoadBCP protocol
@@ -74,7 +75,7 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 - [Kerberos / Windows SSPI integrated authentication](Kerberos.md) — POSIX (`kinit` / keytab / raw credentials) and Windows (current logon session via `secur32.dll`)
 - Custom `Application Name` propagated to SQL Server `APP_NAME()` / `sys.dm_exec_sessions.program_name`
 - ATTACH-time credential validation (opt-out via `lazy_validation true`)
-- **SQL Server backup files without SQL Server**: `mssql_backup_info('/backups/db.bak')` reports what `RESTORE HEADERONLY` / `LABELONLY` / `FILELISTONLY` do, read from the file alone through DuckDB's file system (local, `s3://`, `https://`) — full, differential and log backups, compressed (`MS_XPRESS`, `ZSTD`) and striped; compared with `RESTORE`'s own answers on SQL Server 2025 samples in CI, and on each version's backups from 2017 to 2025 when the oracle lane runs. `mssql_backup_tables` / `mssql_backup_views` list a full backup's tables (columns, types) and views, `mssql_backup_catalog` its system base tables as stored, and `mssql_backup_scan` reads a table's rows — values stored off row (`text` / `ntext` / `image`, long MAX values, row-overflow) included — in parallel, compared with `RESTORE` table by table; a backup taken under writes says which tables differ from a `RESTORE` (`fuzzy_status`), and `mssql_backup_transactions` / `mssql_backup_transaction_records` read the log it carries ([backup files](https://hugr-lab.github.io/mssql-extension/reading/backups/))
+- **SQL Server backup files without SQL Server**: `mssql_backup_info('/backups/db.bak')` reports what `RESTORE HEADERONLY` / `LABELONLY` / `FILELISTONLY` do, read from the file alone through DuckDB's file system (local, `s3://`, `https://`) — full, differential and log backups, compressed (`MS_XPRESS`, `ZSTD`) and striped, encrypted (`WITH ENCRYPTION`) and of TDE databases (the certificate's key given as an `mssql_backup_key` secret); compared with `RESTORE`'s own answers on SQL Server 2025 samples in CI, and on each version's backups from 2017 to 2025 when the oracle lane runs (encrypted and TDE backups: measured on 2019, 2022 and 2025, not yet in the lane). `mssql_backup_tables` / `mssql_backup_views` list a full backup's tables (columns, types) and views, `mssql_backup_catalog` its system base tables as stored, and `mssql_backup_scan` reads a table's rows — values stored off row (`text` / `ntext` / `image`, long MAX values, row-overflow) included — in parallel, compared with `RESTORE` table by table; a backup taken under writes says which tables differ from a `RESTORE` (`fuzzy_status`), and `mssql_backup_transactions` / `mssql_backup_transaction_records` read the log it carries ([backup files](https://hugr-lab.github.io/mssql-extension/reading/backups/))
 - **Experimental**: ORDER BY pushdown to SQL Server (opt-in via `mssql_order_pushdown` setting)
 
 > **A note on string comparisons.** A pushed predicate is evaluated by SQL
@@ -84,8 +85,8 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 > the same holds for **`GROUP BY`, `DISTINCT`, `count(DISTINCT …)`, join keys,
 > `PARTITION BY` and a nested `UNION`'s deduplication**, which used to run in DuckDB:
 > on `SQL_Latin1_General_CP1_CI_AS`, SQL Server's installation default, `'a'`
-> and `'A'` are one group. `SET mssql_remote_pushdown = false;` before
-> `ATTACH`, or the ATTACH option `remote_pushdown false`, keeps DuckDB's
+> and `'A'` are one group. `SET mssql_remote_pushdown = false;` (for the
+> session), or the ATTACH option `remote_pushdown false`, keeps DuckDB's
 > equality for those. The predicate rule applies to
 > `UPDATE` and `DELETE` too, where it changes which rows are *modified*. It
 > also means a predicate that pushes and the same predicate evaluated locally can disagree
@@ -98,8 +99,10 @@ architecture), [docs/](docs/) (internals), [docs/TESTING.md](docs/TESTING.md),
 
 ### Prerequisites
 
-- DuckDB v1.4.1 or later (minimum supported version)
-- SQL Server 2019 or later accessible on network
+- DuckDB 2.0 (DuckDB 1.5.x: the extension's 0.2.x releases; DuckDB 1.4.x: 0.1.17)
+- SQL Server 2019 or later accessible on network (tested in CI on 2022 and 2025). Older versions back to SQL Server
+  2012 speak the same protocol (TDS 7.4) and may work, but they are not tested or supported; SQL Server 2012 to 2016
+  are past the end of Microsoft's support as well.
 
 ### Step 1: Install Extension
 

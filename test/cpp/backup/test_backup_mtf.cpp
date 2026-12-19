@@ -151,6 +151,34 @@ int main() {
 			  "a log backup whose first LSN is the fork point spans the fork");
 	}
 	{
+		// The trailer's type letter decides (E25): a log backup whose log holds bulk-logged changes carries their
+		// extents as an MSDA block, and its SSET says 0x4 as a full's does.
+		Options o;
+		o.type_letter = 'L';
+		auto image = BuildImage(o);
+		MemoryAccess file("bulk.trn", image.data(), image.size());
+		auto set = ReadBackupSet(file, WalkMtf(file));
+		Check(set.kind == BackupKind::Log && BackupTypeName(set) == "log",
+			  "a backup with an MSDA block and SCIN's letter L is a log backup");
+		o.type_letter = 'I';
+		image = BuildImage(o);
+		MemoryAccess diff("diff_letter.bak", image.data(), image.size());
+		set = ReadBackupSet(diff, WalkMtf(diff));
+		Check(set.kind == BackupKind::Differential && set.differential_base_lsn.ToDecimal() == "46000000010000001",
+			  "the letter I makes a differential, its base read from SCIN, with no SSET 0x8");
+		o.type_letter = 'D';
+		o.sset_attributes = 0x8;
+		image = BuildImage(o);
+		MemoryAccess full("full_letter.bak", image.data(), image.size());
+		set = ReadBackupSet(full, WalkMtf(full));
+		Check(set.kind == BackupKind::Full && set.differential_base_lsn.IsZero(), "the letter D wins over SSET 0x8");
+		o.type_letter = 'X';
+		image = BuildImage(o);
+		MemoryAccess unknown("unknown_letter.bak", image.data(), image.size());
+		set = ReadBackupSet(unknown, WalkMtf(unknown));
+		Check(set.kind == BackupKind::Differential, "an unknown letter leaves the streams' kind (SSET 0x8 here)");
+	}
+	{
 		Options o;
 		o.forked = true;
 		auto image = BuildImage(o);

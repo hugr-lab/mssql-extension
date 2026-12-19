@@ -42,3 +42,40 @@ named-instance resolution is disabled
 
 statement ok
 SET mssql_named_instance_resolution=true;
+
+# An explicit port beside a named instance wins, as in SqlClient, and is said (#513, umbrella #515): the
+# connection goes to the port and the instance name is not looked up. lazy_validation: nothing is dialled.
+statement ok
+SET enable_logging = true;
+
+statement ok
+ATTACH 'Server=127.0.0.1\SQLEXPRESS,1;Database=db;User Id=u;Password=p' AS ni_port (TYPE mssql, lazy_validation true);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%named instance ''127.0.0.1\SQLEXPRESS'' is not looked up: an explicit port 1 was given%';
+----
+1
+
+statement ok
+DETACH ni_port;
+
+# The secret form: host 'h\instance' beside a port.
+statement ok
+CREATE SECRET ni_port_secret (TYPE mssql, host '127.0.0.1\SQLEXPRESS', port 2, database 'db', user 'u', password 'p');
+
+statement ok
+ATTACH '' AS ni_port_secret_db (TYPE mssql, SECRET ni_port_secret, lazy_validation true);
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%named instance ''127.0.0.1\SQLEXPRESS'' is not looked up: an explicit port 2 was given%';
+----
+1
+
+statement ok
+DETACH ni_port_secret_db;
+
+statement ok
+DROP SECRET ni_port_secret;
+
+statement ok
+SET enable_logging = false;

@@ -70,6 +70,12 @@ namespace duckdb {
 // row, and the whole-catalog load takes its counts from one pass over
 // sys.dm_db_partition_stats instead (BuildBulkMetadataBatch).
 //
+// Issue #752: OBJECTPROPERTYEX(..., 'Cardinality') is asked of a table only. On SQL Server 2012 SP4 the call ends
+// the session for any view (severity 20, "the session is in the kill state"), and of a plain view the versions that
+// answer it give NULL. An indexed view's count comes from its clustered index's partitions, the same number
+// (measured on 2022: 37 = 37); the subquery runs for that row alone (a table's lookup reads no sysrowsets). A plain
+// view keeps 0. ROW_COUNT_EXPRESSION is that, over `o` (sys.objects) and `i` (its index 0 / 1, LEFT JOINed).
+//
 // Dropping the count instead was tried and rejected: it is what gives the
 // planner its cardinality (MSSQLCatalogScanCardinality reads the catalog's copy
 // first), and scan_cardinality.test catches its loss. sys.sysindexes is equally
@@ -114,10 +120,15 @@ WHERE o.type IN ('U', 'V')
 // reads a call on a catalog with keys and constraints: 1.86 ms / 986 reads for
 // one table of a 200k-object catalog, against 0.18 + 0.21 ms / 42 + 8 reads as
 // two statements.
+#define ROW_COUNT_EXPRESSION                                                                      \
+	"CAST(CASE WHEN o.type = 'U' THEN ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0) "   \
+	"WHEN o.type = 'V' AND i.index_id = 1 THEN ISNULL((SELECT SUM(p.rows) FROM sys.partitions p " \
+	"WHERE p.object_id = o.object_id AND p.index_id = 1), 0) ELSE 0 END AS BIGINT)"
+
 static const char *SINGLE_TABLE_OBJECT_SQL_TEMPLATE = R"(
 SELECT
     o.type AS object_type,
-    CAST(ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0) AS BIGINT) AS approx_rows,
+    )" ROW_COUNT_EXPRESSION R"( AS approx_rows,
     ISNULL(i.type, 0) AS index_type,
     CASE WHEN ps.data_space_id IS NULL THEN 0 ELSE 1 END AS is_partitioned,
     o.name AS object_name,
@@ -152,9 +163,9 @@ WHERE o.object_id = OBJECT_ID(QUOTENAME(@s) + N'.' + QUOTENAME(@t))
 // -- the pass covers the whole database whatever the filters say -- and only
 // where it is allowed (not Fabric / Synapse). The DMV needs VIEW DATABASE
 // STATE, which OBJECTPROPERTYEX does not: without it, or on any error, @rc
-// stays empty and every object takes the OBJECTPROPERTYEX branch, so a
-// db_datareader-only login keeps its catalog. A view has no partition rows and takes that branch too; an
-// indexed view agrees either way (measured), a memory-optimized table has no
+// stays empty and every object takes ROW_COUNT_EXPRESSION, so a
+// db_datareader-only login keeps its catalog. A plain view has no partition rows and takes it too (0); an
+// indexed view's count agrees either way (measured), a memory-optimized table has no
 // index 0/1 row and reads 0 from OBJECTPROPERTYEX as it always did. A deadlock
 // victim (1205) and a held lock (1222, MetadataRequest) are rethrown, for
 // RunMetadataQuerySets to rerun the batch.
@@ -168,7 +179,7 @@ static const char *BULK_SCHEMA_EXCLUSIONS = R"(s.schema_id NOT IN (3, 4)
 
 static string BuildBulkMetadataBatch(const string &scope, bool rc_pass) {
 	string batch;
-	string row_count = "CAST(ISNULL(OBJECTPROPERTYEX(o.object_id, 'Cardinality'), 0) AS BIGINT)";
+	string row_count = ROW_COUNT_EXPRESSION;  // issue #752: OBJECTPROPERTYEX of a table only
 	string rc_join;
 	if (rc_pass) {
 		batch += R"(DECLARE @rc TABLE (object_id int PRIMARY KEY, rows_ bigint);
@@ -1009,14 +1020,14 @@ void MSSQLMetadataCache::LoadObjectsAndColumnsLocked(optional_ptr<ClientContext>
 	// costs the same whatever is listed (review of #417).
 	bool narrowed = false;
 	if (filter_ && filter_->HasSchemaFilter()) {
-		string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetSchemaPattern(), "s.name");
+		string like_clause = NamePrefilterLocked(filter_->GetSchemaPattern(), "s.name");
 		if (!like_clause.empty()) {
 			scope += " AND " + like_clause;
 			narrowed = true;
 		}
 	}
 	if (filter_ && filter_->HasTableFilter()) {
-		string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetTablePattern(), "o.name");
+		string like_clause = NamePrefilterLocked(filter_->GetTablePattern(), "o.name");
 		if (!like_clause.empty()) {
 			scope += " AND " + like_clause;
 			narrowed = true;
@@ -1362,7 +1373,7 @@ void MSSQLMetadataCache::EnsureSchemasLoadedLocked(optional_ptr<ClientContext> c
 		string schema_sql = SCHEMA_DISCOVERY_SQL;
 		// Push schema filter to SQL Server if convertible to LIKE
 		if (filter_ && filter_->HasSchemaFilter()) {
-			string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetSchemaPattern(), "s.name");
+			string like_clause = NamePrefilterLocked(filter_->GetSchemaPattern(), "s.name");
 			if (!like_clause.empty()) {
 				schema_sql += " AND " + like_clause;
 				CACHE_DEBUG(1, "EnsureSchemasLoaded — server-side schema filter: %s", like_clause.c_str());
@@ -1578,11 +1589,22 @@ CacheLoadState MSSQLMetadataCache::GetColumnsState(const string &schema_name, co
 // Internal Loading Methods
 //===----------------------------------------------------------------------===//
 
+string MSSQLMetadataCache::NamePrefilterLocked(const string &pattern, const char *column) const {
+	// Issue #696: the regex is case-insensitive on the client; the LIKE / IN that narrows the server's list
+	// compares under the database's collation. Sent only where that folds ASCII case, so it is never narrower than
+	// the regex: on a case-sensitive or binary database (or one whose collation is unknown) the catalog is listed
+	// whole and the regex alone filters it, slower but every matching name kept.
+	if (!MSSQLCatalogFilter::CollationFoldsAsciiCase(database_collation_)) {
+		return string();
+	}
+	return MSSQLCatalogFilter::TryRegexToSQLLike(pattern, column);
+}
+
 void MSSQLMetadataCache::LoadSchemas(optional_ptr<ClientContext> context, tds::TdsConnection &connection) {
 	string sql = SCHEMA_DISCOVERY_SQL;
 	// Push schema filter to SQL Server if convertible to LIKE
 	if (filter_ && filter_->HasSchemaFilter()) {
-		string like_clause = MSSQLCatalogFilter::TryRegexToSQLLike(filter_->GetSchemaPattern(), "s.name");
+		string like_clause = NamePrefilterLocked(filter_->GetSchemaPattern(), "s.name");
 		if (!like_clause.empty()) {
 			sql += " AND " + like_clause;
 		}

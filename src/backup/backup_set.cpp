@@ -3,6 +3,7 @@
 #include "backup/backup_bytes.hpp"
 
 #include <cstdio>
+#include <cstring>
 
 namespace duckdb {
 namespace mssql {
@@ -16,12 +17,15 @@ static constexpr size_t MAX_RAID_STREAM = 4096;
 static constexpr size_t SCIN_MIN = 270;
 // CompressedBackupSize, a u64 past the fixed part (444-byte SCIN records in 2025; a shorter one has none).
 static constexpr size_t SCIN_COMPRESSED_SIZE_AT = 344;
+// The backup's type as msdb.backupset.type's letter (spec 085 § Rules, SCIN +87; E25: D full, I differential, L log;
+// F / G file and P / Q partial as msdb documents them).
+static constexpr size_t SCIN_TYPE_AT = 87;
 // An SFIN's fixed part ends at +202 (UniqueId).
 static constexpr size_t SFIN_MIN = 202;
 static constexpr uint32_t SFIN_REMOVED = 0x20;
 static constexpr uint32_t SFIN_PRESENT = 0x4;
-// A compressed container's soft filemark (spec 085 § Rules, MSSQLBAK).
-static constexpr uint64_t CONTAINER_SOFT_FILEMARK = 4096;
+// Spec 087 D10: a TDE data file's DEK in its SFIN (DatabaseFile::tde).
+static constexpr size_t SFIN_TDE_AT = 452;
 
 std::string Lsn::ToDecimal() const {
 	if (IsZero()) {
@@ -261,6 +265,26 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 				set.compressed_backup_size = record.U64(SCIN_COMPRESSED_SIZE_AT);
 				set.has_compressed_backup_size = true;
 			}
+			// The kind as the server records it. The streams tell it apart only while a log backup has no data
+			// stream, and one whose log holds bulk-logged changes carries their extents as one (E25: it read as a
+			// full). An unknown letter leaves the streams' kind.
+			switch (record.U8(SCIN_TYPE_AT)) {
+			case 'D':
+			case 'F':
+			case 'P':
+				set.kind = BackupKind::Full;
+				break;
+			case 'I':
+			case 'G':
+			case 'Q':
+				set.kind = BackupKind::Differential;
+				break;
+			case 'L':
+				set.kind = BackupKind::Log;
+				break;
+			default:
+				break;
+			}
 			set.server_version = record.U32(24);
 			set.compatibility_level = record.U8(91);
 			set.database_version = record.U16(94);
@@ -315,6 +339,16 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			f.max_size_bytes = record.U64(86);
 			f.create_lsn = ReadLsn(record, 138);
 			f.unique_id = ReadGuid(record, 186);
+			// The DEK at +452 was measured on 2025 only (D10): a record that does not hold one in that form is
+			// read as naming none (review of 087), never refused -- the boot page names the DEK too (ApplyTde).
+			const uint32_t wrapped = length >= SFIN_TDE_AT + 28 ? record.U32(SFIN_TDE_AT + 24) : 0;
+			if (length >= SFIN_TDE_AT + 28 && record.U32(SFIN_TDE_AT) == 20 && wrapped >= 128 && wrapped <= 1024 &&
+				SFIN_TDE_AT + 28 + wrapped <= length) {
+				f.tde = true;
+				std::memcpy(f.tde_thumbprint.data(), record.Bytes(SFIN_TDE_AT + 4, 20), 20);
+				const uint8_t *blob = record.Bytes(SFIN_TDE_AT + 28, wrapped);
+				f.wrapped_dek.assign(blob, blob + wrapped);
+			}
 			set.files.push_back(std::move(f));
 		}
 		at += length;
@@ -360,7 +394,8 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 	ByteReader s(sset.header.data(), sset.header.size(), "the SSET block", sset.offset);
 	set.sset_attributes = s.U32(52);
 	// 0x8 marks a differential; a full and a log backup both carry 0x4, and a log backup is the one
-	// with no data stream (no MSDA block, spec 085 § Rules, MTF).
+	// with no data stream (no MSDA block, spec 085 § Rules, MTF) -- unless its log holds bulk-logged
+	// changes, whose extents it carries as one. The trailer's SCIN letter settles it (ReadTrailer).
 	bool has_log_stream = false;
 	for (const auto &block : layout.blocks) {
 		has_log_stream = has_log_stream || block.Stream("MQTL") != nullptr;
@@ -393,11 +428,14 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 
 	const auto &msls = Require(file, layout, "MSLS");
 	if (!layout.has_tape) {
-		// A compressed container's soft filemark is 4 KB (its plain SFMB at 0x1000, the chain at
-		// 0x2000): BackupSize is the MSLS offset in the data set plus it, the same rule as a
-		// family file's (MSLS - SSET + filemark, SSET at two filemarks). Not the data set's length:
-		// a busy backup's MSLS block is longer than 4 KB (E3 r1: 6 KB).
-		set.backup_size = msls.offset + CONTAINER_SOFT_FILEMARK;
+		// A compressed container's soft filemark is its block size (its media label's, which the caller puts in the
+		// data set's layout: its plain SFMB one block in, the chain at two): BackupSize is the MSLS offset in the
+		// data set plus it, the same rule as a family file's (MSLS - SSET + filemark, SSET at two filemarks). Not the
+		// data set's length: a busy backup's MSLS block is longer than 4 KB (E3 r1: 6 KB).
+		if (layout.soft_filemark_bytes == 0) {
+			throw FormatError("backup file \"" + file.Name() + "\": a container's data set with no block size");
+		}
+		set.backup_size = msls.offset + layout.soft_filemark_bytes;
 	} else {
 		if (msls.offset < layout.soft_filemark_bytes) {
 			throw FormatError("backup file \"" + file.Name() + "\": its MSLS block lies inside the first filemark");

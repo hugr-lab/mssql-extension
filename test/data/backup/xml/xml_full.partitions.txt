@@ -1,0 +1,13 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|x_added|1|PRIMARY|301|NONE
+dbo|x_big|1|PRIMARY|2|NONE
+dbo|x_corpus|1|PRIMARY|70|NONE
+dbo|x_mod|1|PRIMARY|5|NONE
+dbo|x_out|1|PRIMARY|40|NONE
+dbo|x_page|1|PRIMARY|3000|PAGE
+dbo|x_row|1|PRIMARY|70|ROW
+dbo|x_rows|1|PRIMARY|3000|NONE
+dbo|x_sparse|1|PRIMARY|3|NONE
+dbo|x_typed|1|PRIMARY|23|NONE
+dbo|x_typed_doc|1|PRIMARY|2|NONE

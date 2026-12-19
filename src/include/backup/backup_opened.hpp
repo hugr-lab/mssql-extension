@@ -23,20 +23,27 @@
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_open_pass.hpp"
 #include "backup/backup_page.hpp"
+#include "backup/backup_page_spill.hpp"
+#include "backup/backup_recovery.hpp"
 #include "backup/backup_set.hpp"
 #include "backup/backup_source.hpp"
 #include "backup/backup_system_tables.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "mssql_reserved_bytes.hpp"
 
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -55,9 +62,17 @@ struct OpenedFamily {
 	std::unique_ptr<BoundFile> access;
 	bool container = false;
 	ContainerHeader container_header;
+	//! A container's media label (ReadContainerTape): read at the open, for its block size and its media fields.
+	std::vector<uint8_t> tape;
 	BlockChain chain;
 	std::vector<SeekEntry> seek;
 	BlockDecoder decoder;
+	//! Spec 097 D8: the first bytes of a block's output only, for a search that reads a block's extent.
+	BlockDecoder prefix_decoder;
+	//! Spec 087: an encrypted container's content keys -- the backup's, and a TDE database's DEK when its backup
+	//! is compressed (E4c) -- unwrapped by the secrets D3 selected; zeroised with the family (the opened-file
+	//! cache's entry), D4 selecting again before a cached entry is used.
+	ContainerKeys keys;
 	std::unique_ptr<ContainerStream> data_set;
 	MtfLayout layout;
 	BackupSetHeader set;
@@ -98,7 +113,23 @@ struct OpenedHeaders {
 	bool Compressed() const {
 		return families.front()->container;
 	}
+	//! Spec 087: a TDE database's backup -- its container header names the DEK (a compressed one, E4c) or an
+	//! SFIN of its data files does (D10) -- and, when it is, the certificate's thumbprint that wraps the DEK.
+	bool Tde(Thumbprint *thumbprint = nullptr) const;
+	//! Spec 087 D9: why the log of a TDE database's backup is not read (encrypted, E10), naming the DEK's
+	//! certificate; empty for any other backup. Every reader of the log (the summary, the record listing)
+	//! refuses with it instead of parsing ciphertext.
+	std::string TdeLogRefusal() const;
 };
+
+//! Spec 087 D10: what a file of a backup says in clear, read without a key -- whether it is a container, and
+//! its header (the flags, the encryptor's and the DEK's thumbprints). Nothing past the header is read.
+struct ClearFileHeader {
+	std::string path;
+	bool container = false;
+	ContainerHeader header;
+};
+std::vector<ClearFileHeader> ReadClearHeaders(ClientContext &context, const std::vector<std::string> &paths);
 
 //! Stages 2 and 3 of an opened backup (spec 085 § Data structures, task 11b): where each page's
 //! latest copy lies (the page index, D4a, DQ-41) and which pages are live (the allocation map), and
@@ -114,9 +145,27 @@ struct OpenedPages {
 struct OpenPagesOptions {
 	//! DQ-41: a container's pass searched by resync from any offset (trusted row data only).
 	bool trust_layout = false;
+	//! Spec 097 task 6: PageIndexOptions::region_bytes (a remote file's cache block); 0: none counted.
+	uint64_t region_bytes = 0;
+	//! Spec 097 (owner, 2026-12-01): PageIndexOptions::verify_checksums, set under strict_layout.
+	bool verify_checksums = false;
+	//! Spec 097 task 5: the bytes the searches' samples may take, all passes together (0: PassSearch's default cap);
+	//! a share of DuckDB's memory limit. Their memory counts in the cache entry's estimate (Reweigh, as a statement
+	//! opens it).
+	uint64_t search_memory = 0;
+	//! Spec 097 task 10 (item 4): PageIndexOptions::warm_bytes; a share of DuckDB's memory limit, 0: no cap.
+	uint64_t warm_memory = 0;
 	//! Task 24 (D12): a differential's pages over these, its full's (chain checked by the caller):
 	//! its own passes win, liveness from the overlaid allocation pages. Must outlive the pages.
 	const PageIndex *base = nullptr;
+	//! Spec 090 C2a: a log backup's data section over `base` -- the version before it on a log version's path --, as
+	//! a differential's pages are over its full's: under BULK_LOGGED the extents its bulk operations changed, as the
+	//! log backup copied them, and their GAM intervals' allocation pages (spec 090 D12, measured on bulk_logged).
+	//! Its passes are mapped by their headers (PageIndexOptions::by_headers).
+	bool log_extents = false;
+	//! Spec 087 (TDE): the database's DEK, given the certificate's thumbprint and the wrapped key its boot page
+	//! holds (FCBFileDEK); the caller's selection of a secret (D3). Unset, a TDE backup is refused by name.
+	std::function<std::shared_ptr<const ContentKey>(const Thumbprint &, const std::vector<uint8_t> &)> tde_key;
 };
 
 //! The pages of the full backup `headers` holds, or of a differential over its full's
@@ -138,34 +187,113 @@ public:
 	//! The unit's list, `build`'s answer the first time it is asked for.
 	std::shared_ptr<const std::vector<PagePointer>> Get(uint64_t auid,
 														const std::function<std::vector<PagePointer>()> &build);
+	//! The pages a unit's IAM chain lists, counted (`count`'s answer the first time): an off-row unit's size, which
+	//! sizes the scan's units (spec 097 D8, UnitPagesOf) with no list kept and no chain walked again (review of #711).
+	uint64_t PageCount(uint64_t auid, const std::function<uint64_t()> &count);
 	size_t MemoryBytes();
 
 private:
 	std::mutex lock_;
 	std::unordered_map<uint64_t, std::shared_ptr<const std::vector<PagePointer>>> units_;
+	std::unordered_map<uint64_t, uint64_t> counts_;
 };
 
-//! Memory the reader allocates itself -- the log tail's summary, the chunk its cursor reads (D17) -- held
-//! against DuckDB's memory_limit (BufferManager::ReserveMemory) in steps of STEP, and given back by Hold(0)
-//! or the destructor (DuckDB resets its attached databases and its ObjectCache before its buffer manager).
-//! One holder grows it: not thread-safe. Past what DuckDB can give, an OutOfMemoryException naming `what`.
-class ReservedBytes {
-public:
-	static constexpr uint64_t STEP = 4ull << 20;
-	ReservedBytes(BufferManager &buffers, std::string what) : buffers_(buffers), what_(std::move(what)) {}
-	~ReservedBytes();
-	ReservedBytes(const ReservedBytes &) = delete;
-	ReservedBytes &operator=(const ReservedBytes &) = delete;
-	//! Holds `bytes`, rounded up to a step: grown or shrunk to it.
-	void Hold(uint64_t bytes);
-	uint64_t Held() const {
-		return reserved_;
-	}
+//! Memory the reader allocates itself -- the log tail's summary, the chunk its cursor reads (D17) -- held against
+//! DuckDB's memory_limit: mssql::ReservedBytes, shared with the TDS paths since spec 099.
+using mssql::ReservedBytes;
 
-private:
-	BufferManager &buffers_;
-	std::string what_;
-	uint64_t reserved_ = 0;
+//! Spec 090 restore mode: what recovering a full backup's own tail gave (OpenedBackup::Recovered) -- its pages as
+//! RESTORE ... WITH RECOVERY leaves them, read through `store` (the entry's index and allocation, with `pages`
+//! before the copies), the pages the tail laid out by allocation unit (beside the units' IAM chains, which stop at an
+//! IAM page the tail laid out), and the units it could not make exact (D7), each with why.
+struct RecoveredBackup {
+	//! The pages recovered, the allocation the tail set, each laid-out page's unit, the pages laid out by unit.
+	RecoveredPages pages;
+	//! Spec 090 PR 2 (D10): the catalog as RESTORE gives it -- its base tables read over the pages pass 1 recovered,
+	//! the model built from them: a table created, dropped, renamed or altered by a transaction the tail commits is
+	//! here as it is at LastLSN.
+	std::unique_ptr<BootstrapTables> tables;
+	std::shared_ptr<const CatalogModel> model;
+	//! The units recovery plans (the catalog's and the rows' RecoveryPlan::units): a table any of whose base units is
+	//! not among them -- an internal table, a guarded one -- is read as the backup copied it, in the copy's catalog,
+	//! with D11's status.
+	std::unordered_set<uint64_t> units;
+	//! The catalog's units pass 1 could not make exact, each with why (D7); a table's own are its RecoveredTable's.
+	std::map<uint64_t, std::string> unrecoverable;
+	//! Spec 090 D11: the plan of the final catalog's tables (PlanRecovery; its defining units those pass 1 could not
+	//! recover), a table's recovery takes its units' from (OpenedBackup::RecoveredTableOf).
+	std::unique_ptr<RecoveryPlan> rows;
+	//! The units of the tables recovery does not cover (RecoveryPlan::guarded: ROW / PAGE, a columnstore's delete
+	//! bitmap, a layout), each with why: read as copied, D11's status deciding (spec 090's guards apply "with tail
+	//! records").
+	std::map<uint64_t, std::string> guarded;
+	//! Spec 090 PR 4: those of them the tail holds no record of (none in its log map, an allocation record filed under
+	//! the unit included): exact as copied, they keep no table from being recovered (KeepsFromRecovery).
+	std::unordered_set<uint64_t> untouched;
+	uint64_t redone = 0;
+	uint64_t undone = 0;
+	size_t open_transactions = 0;
+	//! Spec 089 D2: W of this state -- the lower of its LastLSN and the BEGIN of the oldest transaction open at it (one
+	//! recovery undoes). A page of a later state whose LSN lies below W holds what it holds here, so a change between
+	//! this state and a later one lies on a page written at W or past it (LastLSN is the next record's, not this
+	//! state's): a transaction undone here that commits later leaves its pages at LSNs below LastLSN (files-as-base,
+	//! E25 §4). A transaction open at LastLSN with no BEGIN in the tail began before it, somewhere unknown: W is then
+	//! no higher than the tail's start (BackupSetHeader::TailStart), as a copy read without recovery has it. Spec 090
+	//! C2a: a log version's over its path's merged map -- its own LastLSN, and with no BEGIN on the path its base's
+	//! tail's start.
+	Lsn watermark;
+	std::unique_ptr<PageStore> store;
+
+	uint64_t MemoryBytes() const;
+};
+
+//! Spec 090 C2a (D12): what a recovery of an entry reads -- a data backup's own tail, or a log version's path: its
+//! base's tail, then its log backups, each file through its own log map, one record stream (ChainRecordCursor).
+struct RecoveryInput {
+	std::vector<ChainFile> files;
+	//! What the recovery's context reads (RecoveryContext::map): the tail's, or the path's merged (MergeChainMaps) with
+	//! the layouts of the pages its log backups carry (OpenedBackup::ChainMap).
+	const LogMap *map = nullptr;
+	//! The base's FirstLSN and CheckpointLSN, the version's LastLSN.
+	TailBounds bounds;
+	//! Each file's D11 summary: a unit's changed pages, their sketches united (PageSketch::Merge, an estimate bounded
+	//! by the row changes, ChangedPages).
+	std::vector<const FuzzySummary *> summaries;
+
+	uint64_t ChangedPages(uint64_t unit) const;
+	//! The records of `units` (and, `allocation`, the allocation records) along the files.
+	std::unique_ptr<ChainRecordCursor> Cursor(std::vector<uint64_t> units, bool allocation) const {
+		return std::unique_ptr<ChainRecordCursor>(new ChainRecordCursor(files, std::move(units), allocation));
+	}
+};
+
+//! Spec 090 PR 4: whether `unit`, a base unit of a table of `s`'s final catalog, keeps the table from being recovered
+//! -- read as copied, D11's status deciding: recovery plans it not (an internal table's), or it is guarded and the tail
+//! holds records of it. A guarded unit the tail never touched is exact as copied (the guards apply "with tail
+//! records"). The one rule the scan (BindCoverage), RecoveredTableOf and the listing's status ask.
+bool KeepsFromRecovery(const RecoveredBackup &s, uint64_t unit);
+
+//! Spec 090 D11: one table recovered alone, at the first statement that binds it under recovery
+//! (OpenedBackup::RecoveredTableOf): its units' records read through the log map, redone over the copies and the open
+//! transactions' undone, over the catalog stage -- its pages lie over the stage's (RecoveredPages::base).
+struct RecoveredTable {
+	std::shared_ptr<const RecoveredBackup> stage;  // what its pages lie over, kept alive
+	//! Spec 090 D11 step 1.5b: its changed pages in DuckDB's buffer-managed memory (`spilled`, pages.source), alive
+	//! while a statement holds the table (a backup is read once in the main cases: owner 2026-12-06); null in a verdict
+	//! kept by the entry (OpenedBackup::RecoveredTableOf), which says only what recovery could not make exact.
+	RecoveredPages pages;
+	std::shared_ptr<const SpilledPages> spilled;
+	//! Its units recovery could not make exact, each with why (D7).
+	std::map<uint64_t, std::string> unrecoverable;
+	std::unique_ptr<PageStore> store;
+	uint64_t redone = 0;
+	uint64_t undone = 0;
+	size_t open_transactions = 0;
+	//! What it holds on the heap (the pages' index, the layouts), reserved while it lives (the blocks are the buffer
+	//! manager's).
+	std::unique_ptr<ReservedBytes> memory;
+
+	uint64_t MemoryBytes() const;
 };
 
 //! Stages 1-4 but the model, held for every statement that opens the same files (spec 085 D9, task
@@ -176,8 +304,14 @@ private:
 class OpenedBackup : public ObjectCacheEntry {
 public:
 	//! `base`: a differential's full (task 24, D12), whose stages this one's pages lie over; its chain is
-	//! checked by the caller (CheckDifferentialBase).
-	explicit OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base = nullptr);
+	//! checked by the caller (CheckDifferentialBase). `strict_layout` (spec 097 D2): a container's passes found
+	//! by DQ-41's walk, not by resync; an overlay's is its full's.
+	explicit OpenedBackup(std::unique_ptr<OpenedHeaders> headers, shared_ptr<OpenedBackup> base = nullptr,
+						  bool strict_layout = false);
+	//! Spec 097 D2: how its containers' passes are found (part of its ObjectCache key).
+	bool StrictLayout() const {
+		return strict_layout_;
+	}
 
 	const OpenedHeaders &Headers() const {
 		return *headers_;
@@ -185,7 +319,10 @@ public:
 	//! Stages 2-4, built now when they are not; true when this call built them. A second statement
 	//! waits for the first's build, asking `context` for an interrupt meanwhile. FormatError naming the
 	//! backup when they cannot be (a log backup, a differential); asked again, they are tried again.
-	bool EnsureTables(ClientContext &context);
+	//! Spec 097 task 6: `sweep` (mssql_backup_sweep, an ATTACH's sweep): its searched passes -- and its full's --
+	//! swept (SweepSearchedPasses) before the bootstrap tables are read, or now when they were. Without it, stages
+	//! built before are swept where their reads cover half a pass and the sweep pays (SweepWhenWanted).
+	bool EnsureTables(ClientContext &context, bool sweep = false);
 	//! Measures what the entry holds now (the searches' samples, the GAM intervals and PFS pages grow
 	//! as statements read) and keeps it for GetEstimatedCacheMemory; true when it changed. Never called
 	//! under the ObjectCache's lock: the measures take the index's and the searches' locks, and a
@@ -202,10 +339,23 @@ public:
 	UnitPageCache &UnitPages() const {
 		return unit_pages_;
 	}
-	//! A differential's full, or none.
+	//! A differential's full, a log version's version before it (spec 090 C2a), or none.
 	const shared_ptr<OpenedBackup> &Base() const {
 		return base_;
 	}
+	//! Spec 090 C2a (D12): a log version -- a log backup's entry over the version before it on its path (its base: a
+	//! log version, or the full or differential the path starts from). Its pages are its base's, with its data section
+	//! (BULK_LOGGED's extents, OpenPagesOptions::log_extents) over them; its state is recovered over its path.
+	bool IsLogVersion() const;
+	//! Spec 090 C2a: what its recovery reads (RecoveryInput): its own tail, or its path's files. Each file's log is
+	//! read now when it is not (Fuzzy), through the statement's files bound to the thread; a TDE log is refused by
+	//! name.
+	RecoveryInput RecoveryInputOf(ClientContext &context) const;
+	//! Spec 087 D4: every key this entry has unwrapped -- its containers' (the backup's key, a compressed TDE
+	//! backup's DEK) and, once its pages are built, an uncompressed TDE backup's DEK -- still held by the secret
+	//! D3 selects, else refused by name. Asked by every statement that opens the entry (from the opened-file
+	//! cache, as an attached backup); its base is asked by the base's own open.
+	void RequireKeysHeld(ClientContext &context) const;
 	//! Stage 5 (D11, task 27): what the backup's log tail says, read now when it is not -- family 1's
 	//! MQTL streams (the tail is in that family only, E2§6), through the statement's files bound to the
 	//! thread -- and kept. Read outside the entry's locks; a second statement waits for the first's read in
@@ -215,13 +365,68 @@ public:
 	//! interrupt, or memory DuckDB cannot give, keeps nothing. Meaningful for a data backup (a log backup's
 	//! records are its whole content, not a tail). `built`: whether this call read it.
 	//! The summary's memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and
-	//! held by the entry (ReleaseTailReservation).
+	//! held by the entry (ReleaseReservations).
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
-	//! Gives back what the summary holds reserved: once the opened-file cache holds the entry, whose estimate
-	//! counts the summary (Reweigh), it is the cache's reservation. An entry not cached keeps it for its life.
-	void ReleaseTailReservation() const;
-	//! Whether the entry still holds its summary's memory reserved (ReleaseTailReservation not yet called).
-	bool HoldsTailReservation() const;
+	//! Spec 090 D11: the tail's log map, built by Fuzzy's pass and kept with its summary (reserved with it).
+	const LogMap &TailMap(ClientContext &context) const;
+	//! Spec 090 D11 (2026-12-08): what D11's status reads (ShowingOf) -- some units' records through the tail's log
+	//! map, or the whole tail's -- in log order, through the statement's files bound to the thread: the cursor's
+	//! blocks and the judge's pages (ShowingPageBudget) reserved with DuckDB while it reads, an interrupt asked every
+	//! 4,096 records.
+	UnitRecords UnitRecordsOf(ClientContext &context) const;
+	RecordStream TailRecordsOf(ClientContext &context) const;
+	//! The pages whose copies' states a status holds at once (SHOWING_PAGE_BYTES each): a sixteenth of
+	//! memory_limit, 16 MB at least; past it ShowingOf reads the records again in passes. 0 (no bound) with no limit.
+	static uint64_t ShowingPageBudget(ClientContext &context);
+	//! ShowingOf's `hold`: what the judgement holds reserved in `memory` as it grows (D17), an interrupt asked.
+	static std::function<void(uint64_t)> ShowingHold(ClientContext &context, ReservedBytes &memory);
+	//! Spec 088 task 7b: a clustered columnstore's metadata -- syscsrowgroups, syscscolsegments, syscsdictionaries
+	//! -- read at the first scan of one, through the statement's files, and kept for the entry's life (the files do
+	//! not change under it). Its memory is reserved with DuckDB before it is read, by a bound from the three tables'
+	//! IAM chains, then at the size kept (D17, ReservedBytes): memory the pool cannot give refuses the scan by name.
+	//! A FormatError of the metadata is kept and thrown again; a pending or zero-copied page and a changed file are
+	//! not (the scan's policy decides, statement by statement). A second statement waits for the first's read in
+	//! 100 ms slices that ask `context` for an interrupt. `built`: whether this call read it.
+	//! Spec 090 PR 4: `stage` (this entry's Recovered) reads it over restore mode's catalog instead -- the stage's
+	//! pages and tables, the rowgroups, segments and dictionaries as RESTORE gives them --, kept beside the copy's.
+	std::shared_ptr<const columnstore::ColumnstoreMetadata> Columnstore(ClientContext &context, bool *built = nullptr,
+																		const RecoveredBackup *stage = nullptr) const;
+	//! Spec 090 D11: table `t` of the final catalog (`stage`'s) recovered alone: its units' records, through the tail's
+	//! log map, over the catalog stage. Its pages live while a statement holds it (step 1.5b: a statement after
+	//! recovers it again); what recovery could not make exact is kept with the entry, so `pages` false (a listing's
+	//! status) answers from it with no pages when it is known. A statement waits for another's build in 100 ms slices
+	//! that ask for an interrupt. Null when recovery plans none of `t`'s units (a guarded or an internal table: read as
+	//! copied). Through the statement's files bound to the thread.
+	std::shared_ptr<const RecoveredTable> RecoveredTableOf(ClientContext &context,
+														   const std::shared_ptr<const RecoveredBackup> &stage,
+														   const CatalogTable &t, bool *built = nullptr,
+														   bool pages = true) const;
+	//! Spec 090 restore mode (D1, D10, D11): the catalog stage -- the catalog's base tables and the allocation
+	//! recovered from their records alone, read again through the tail's log map (TailMap), the final catalog read
+	//! over them, the rows' plan of its tables (each recovered alone: RecoveredTableOf) -- built at the first statement
+	//! that asks, through its files bound to the thread, and kept (the tail does not change under the entry). `model`
+	//! is the copy's whole catalog model. A full backup or a differential over its full (PR 3); a log backup refused.
+	//! As Fuzzy: one build at a time, the others waiting in 100 ms slices that ask for an interrupt; a FormatError kept
+	//! and thrown again, a pending or zero-copied page and a changed file not; its memory reserved as it grows (D17)
+	//! and given back with the other stages' (ReleaseReservations).
+	std::shared_ptr<const RecoveredBackup> Recovered(ClientContext &context, const CatalogModel &model,
+													 bool *built = nullptr) const;
+	//! The recovered state a statement already built; null when none did. A recovery that failed throws its kept error
+	//! here, so a scan does not build the whole catalog model that only a build needs to hear it (review of #724).
+	std::shared_ptr<const RecoveredBackup> RecoveredIfBuilt() const {
+		std::lock_guard<std::mutex> guard(recovery_lock_);
+		if (!recovery_error_.empty()) {
+			throw FormatError(recovery_error_);
+		}
+		return recovered_;	// set only once built
+	}
+	//! Gives back what the stages hold reserved (the tail's summary, the columnstore metadata, the recovered state):
+	//! once the opened-file
+	//! cache holds the entry, whose estimate counts them (Reweigh), it is the cache's reservation. An entry not
+	//! cached keeps them for its life.
+	void ReleaseReservations() const;
+	//! Whether the entry still holds a stage's memory reserved (ReleaseReservations not yet called).
+	bool HoldsReservations() const;
 	//! The tables' D11 status over this backup's tail and its own pages, kept per unit (FuzzinessMemo).
 	FuzzinessMemo &Fuzziness() const {
 		return fuzziness_;
@@ -239,8 +444,12 @@ public:
 	}
 
 private:
+	//! Spec 097 task 6: built stages swept as EnsureTables says, its full's first.
+	void SweepBuilt(ClientContext &context, bool sweep);
+
 	std::unique_ptr<OpenedHeaders> headers_;
 	shared_ptr<OpenedBackup> base_;
+	bool strict_layout_ = false;
 	std::mutex lock_;
 	std::condition_variable built_;
 	bool building_ = false;
@@ -251,15 +460,62 @@ private:
 	mutable std::condition_variable fuzzy_built_;
 	mutable bool fuzzy_building_ = false;
 	mutable std::unique_ptr<FuzzySummary> fuzzy_;
+	mutable std::unique_ptr<LogMap> log_map_;
 	//! Why the tail was not read, when it could not be (a FormatError's text): thrown again.
 	mutable std::string fuzzy_error_;
-	//! The summary's memory reserved with DuckDB, until ReleaseTailReservation (fuzzy_lock_).
+	//! The summary's memory reserved with DuckDB, until ReleaseReservations (fuzzy_lock_).
 	mutable std::unique_ptr<ReservedBytes> fuzzy_memory_;
+	//! A columnstore metadata read once and kept (Columnstore).
+	struct ColumnstoreSlot {
+		std::mutex lock;
+		std::condition_variable built;
+		bool building = false;
+		std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+		std::string error;	// why it was not read (a FormatError's text): thrown again
+		//! Its memory reserved with DuckDB, until ReleaseReservations (`lock`).
+		std::unique_ptr<ReservedBytes> memory;
+	};
+	//! The copy's, and (spec 090 PR 4) restore mode's, over the stage (recovered_).
+	mutable ColumnstoreSlot columnstore_;
+	mutable ColumnstoreSlot recovered_columnstore_;
+	mutable std::mutex recovery_lock_;
+	mutable std::condition_variable recovery_built_;
+	mutable bool recovery_building_ = false;
+	mutable std::shared_ptr<const RecoveredBackup> recovered_;
+	mutable std::string recovery_error_;
+	mutable std::unique_ptr<ReservedBytes> recovery_memory_;
+	//! Spec 090 C2a: a log version's path merged (ChainMap), built once and kept, its memory reserved with it.
+	const LogMap &ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const;
+	mutable std::mutex chain_lock_;
+	mutable std::unique_ptr<LogMap> chain_map_;
+	//! The pages its log backups' data sections carry whose last layout is that copy, by the unit their header names:
+	//! laid out for that unit's rows with no record of it (RecoveredPages::formatted), as a FORMAT_PAGE's page is.
+	mutable std::unordered_map<uint64_t, std::vector<PagePointer>> chain_extents_;
+	//! The units such a page of may hold rows of a transaction open at the version's end: its m_lsn at or after that
+	//! transaction's BEGIN (the oldest open one's; with no BEGIN on the path, its base's FirstLSN). A minimally logged
+	//! write has no record to undo it by (097), so the unit is unrecoverable -- by name, with why.
+	mutable std::map<uint64_t, std::string> chain_unsafe_;
+	mutable std::unique_ptr<ReservedBytes> chain_memory_;
+	//! Spec 090 D11: the tables recovered alone, by their planned units (recovery_lock_): the verdicts, kept, and the
+	//! tables with their pages while a statement holds them (step 1.5b); those being built.
+	mutable std::map<std::vector<uint64_t>, std::shared_ptr<const RecoveredTable>> recovered_tables_;
+	mutable std::map<std::vector<uint64_t>, std::weak_ptr<const RecoveredTable>> live_tables_;
+	mutable std::set<std::vector<uint64_t>> tables_building_;
+	//! What the verdicts kept since the entry last gave its reservations back hold: one reservation for them all, at
+	//! their exact sum (tables_memory_lock_; review: one per table, each rounded to a step, reserved 4 MiB a table).
+	mutable std::mutex tables_memory_lock_;
+	mutable std::unique_ptr<ReservedBytes> tables_memory_;
+	mutable uint64_t tables_bytes_ = 0;
 	mutable FuzzinessMemo fuzziness_;
 	//! Held from a Reweigh's measure to its publication (review of #591: two at once could publish the
 	//! older, smaller measure last, the entry charged for less than it held).
 	std::mutex weigh_lock_;
 	std::atomic<size_t> estimate_{0};
+	//! The certificate that wraps an uncompressed TDE backup's DEK, set by the build that unwrapped it (before
+	//! tde_dek_held_, released; read after it, acquired).
+	Thumbprint tde_dek_thumbprint_{};
+	std::shared_ptr<const ContentKey> tde_dek_key_;	 // and the key, whose origin D13 checks
+	std::atomic<bool> tde_dek_held_{false};
 };
 
 //! `backup` put in the instance's ObjectCache under `key`, its estimate measured first when it still holds
@@ -278,15 +534,35 @@ struct OpenedForStatement {
 	//! The ObjectCache key of the backup, empty when it is not cached (mssql_backup_cache off, or a file
 	//! with no version tag).
 	std::string cache_key;
+	//! Spec 097 task 6: an attached backup's sweep (its ATTACH's); -1: the setting mssql_backup_sweep, read by the
+	//! statement.
+	int8_t sweep = -1;
 };
+
+//! OpenedBackup::Recovered of the statement's backup, put back in the opened-file cache when this call built it: the
+//! cache's reservation counts it from there (as StatementTail does the summary's).
+//! Spec 090 D11: OpenedBackup::RecoveredTableOf for a statement: a table built here hands the entry back to the
+//! opened-file cache (its reservation given back, its memory weighed in), as StatementRecovered does.
+std::shared_ptr<const RecoveredTable> StatementRecoveredTable(ClientContext &context, const OpenedForStatement &opened,
+															  const std::shared_ptr<const RecoveredBackup> &stage,
+															  const CatalogTable &t, bool pages = true);
+std::shared_ptr<const RecoveredBackup> StatementRecovered(ClientContext &context, const OpenedForStatement &opened,
+														  const CatalogModel &model);
 
 //! `backup`'s log tail (stage 5, OpenedBackup::Fuzzy), read through the statement's files bound to the
 //! thread; when it cannot be read, none, and one WARNING in duckdb_logs naming `function` and why: a
 //! listing's status columns are NULL then, its other columns read (D13: refused at the narrowest scope).
+//! A file that changed under the statement is an error naming `function` (InvalidInputException), as everywhere
+//! in the reader: no page of it is an answer (review of #755).
 const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement &opened, const char *function);
 //! `opened`'s log tail (OpenedBackup::Fuzzy); a summary just read is weighed into its cache entry (put
 //! again when its measure changed), as the other stages are.
 const FuzzySummary &StatementTail(ClientContext &context, const OpenedForStatement &opened);
+//! `opened`'s columnstore metadata (OpenedBackup::Columnstore), weighed into its cache entry when just read, as the
+//! tail's summary is (StatementTail).
+std::shared_ptr<const columnstore::ColumnstoreMetadata> StatementColumnstore(ClientContext &context,
+																			 const OpenedForStatement &opened,
+																			 const RecoveredBackup *stage = nullptr);
 
 //! A backup attached as a catalog (ATTACH … (TYPE mssql_backup), task 23): what its ATTACH opened, held
 //! for its life -- the opened backup (the ObjectCache's entry, which stays alive while attached even if
@@ -297,37 +573,70 @@ struct AttachedBackup {
 	shared_ptr<OpenedBackup> backup;
 	std::string cache_key;	// the ObjectCache's, empty when not cached
 	std::shared_ptr<const CatalogModel> model;
+	//! Spec 090 PR 2: under its ATTACH's `recovery`, `model` is the final catalog's (its entries are) and this the
+	//! copy's, filtered alike, which a call's `recovery := false` reads; null without it (`model` is the copy's).
+	std::shared_ptr<const CatalogModel> copied_model;
+	//! Under `recovery`: the tables recovery does not cover (unrecoverable, guarded, internal) as the copy describes
+	//! them, under their final names (by object id): such a table is read as copied, in the copy's schema
+	//! (BindCoverage), so its entry's columns are those (review of PR 2: an ALTER in the tail).
+	std::map<int32_t, CatalogTable> read_as_copied;
 	//! The ATTACH's schema_filter and schema_exclude; none: every schema.
 	std::function<bool(const std::string &schema)> wants_schema;
 	//! Its table_filter and table_exclude too (the model was built for them); none: every object.
 	std::shared_ptr<const std::function<bool(const std::string &schema, const std::string &object)>> objects;
+	//! Spec 097 D2: its ATTACH named strict_layout (its layout is `backup->StrictLayout()`); else it took the setting
+	//! mssql_backup_strict_layout at the ATTACH.
+	bool layout_given = false;
+	//! Spec 097 task 6: its ATTACH's sweep, else the setting mssql_backup_sweep at the ATTACH: the backup's searched
+	//! passes read whole when it is opened (the ATTACH's, a version's of a history).
+	bool sweep = false;
 
 	bool WantsSchema(const std::string &schema) const {
 		return !wants_schema || wants_schema(schema);
+	}
+	//! What table `t` of `model` is read as: its copy's description where recovery does not cover it.
+	const CatalogTable &DescribedAs(const CatalogTable &t) const {
+		auto c = read_as_copied.find(t.object_id);
+		return c != read_as_copied.end() ? c->second : t;
 	}
 	bool WantsObject(const std::string &schema, const std::string &object) const {
 		return !objects || (*objects)(schema, object);
 	}
 };
 
+//! Spec 090 C2a: a log version's log backups in path order, each a backup's files (its paths).
+using LogSteps = std::vector<std::vector<std::string>>;
+
 //! A version of a history (task 24b, DQ-48), as AT names one: `unit` "version" (a number) or "timestamp"
 //! (the last version finished by it); none when `unit` is empty -- the default version. `key`, set when a
 //! query over an attached backup is bound (PinAttachedVersion), names the version AT named then by its
 //! backups and files (the catalog's StateKey), and wins: a plan run or deserialized after a refresh reads
 //! that version, whatever its number now (owner, 2026-11-19).
+//! Spec 097 D2: the call's `strict_layout :=` rides along, how the files it names are to be opened: -1 not given
+//! (the ATTACH option, then the setting mssql_backup_strict_layout), else 0 / 1.
 struct BackupAt {
 	std::string unit;
 	Value value;
 	std::string key;
+	int8_t strict_layout = -1;
+	//! Spec 090 C2a: the call's recovery (its recovery := or its ATTACH's): -1 none said, else 0 / 1. A log version is
+	//! read under recovery only (BackupHistory::logs_readable).
+	int8_t recovery = -1;
 	bool IsSet() const {
 		return !unit.empty();
 	}
 	//! The same version named: a bind data's Equals (two scans of two versions are never one, whatever
 	//! DuckDB's plan dedup sees).
 	bool Same(const BackupAt &other) const {
-		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key;
+		return unit == other.unit && (!IsSet() || value == other.value) && key == other.key &&
+			   strict_layout == other.strict_layout && recovery == other.recovery;
 	}
 };
+
+//! Spec 097 D2: whether the files a call opens are read under DQ-41's strict layout -- the call's
+//! `strict_layout :=` when given, else the setting mssql_backup_strict_layout (default false: resync, D1). An
+//! attached backup's is its ATTACH's (OpenAttachedBackup).
+bool StrictLayoutOf(ClientContext &context, const BackupAt &at);
 
 //! The version `at` names in `history` (the latest when none). A BinderException naming `what` when
 //! there is none: a number out of range, a time before the first version finished, another unit.
@@ -342,10 +651,12 @@ void CheckVersionFiles(const OpenedBackup &opened, const BackupHistory &history,
 					   const std::string &name, bool attached);
 
 //! The file functions' `version :=` (ANY: a whole number, checked by ResolveVersion) / `as_of :=` (an attached backup's
-//! or a set of files' version).
+//! or a set of files' version), and `strict_layout :=` (spec 097 D2).
 BackupAt BackupAtOf(const named_argument_map_t &named, const char *function);
 //! Those keyword parameters, on a function's signature.
 void AddVersionParameters(TableFunction &function);
+//! `strict_layout :=` alone (spec 097 D2), for a function that opens files but takes no version.
+void AddLayoutParameter(TableFunction &function);
 
 //! The backup attached as `name` (a catalog of TYPE mssql_backup), or none: its version `at` names (by its
 //! key when pinned), its default version when none. [the catalog layer]
@@ -355,9 +666,13 @@ std::shared_ptr<const AttachedBackup> FindAttachedBackup(ClientContext &context,
 //! catalog): what a file function named by it does with a table that is not consistent, after its own
 //! fuzzy := and before the setting (review of #591). [the catalog layer]
 std::string AttachedFuzzy(ClientContext &context, const std::string &name);
-//! The `geometry_as` ATTACH option of the backup attached as `name` (spec 093 T8), "" when `name` is none or
-//! it was not given. [the catalog layer]
-std::string AttachedGeometryAs(ClientContext &context, const std::string &name);
+//! Spec 090: the `recovery` ATTACH option of the backup attached as `name` (false when none, or `name` is no such
+//! catalog): a scan named by it reads in restore mode unless its own recovery := says. [the catalog layer]
+bool AttachedRecovery(ClientContext &context, const std::string &name);
+//! Spec 097 D2: when `name` is an attached backup, its layout -- `strict` (its every version opened under the chain
+//! walk) and `given` (its ATTACH named strict_layout; else it took the setting at the ATTACH) -- and true; false when
+//! it is none. Asks the catalog alone, by the name the call wrote: no version is opened. [the catalog layer]
+bool AttachedLayout(ClientContext &context, const std::string &name, bool &strict, bool &given);
 //! The key a version of an attached backup's history is pinned by (BackupAt::key): its backups and their
 //! files. A caller that resolved numbers in one `history` (the catalog's versions it read) opens them by
 //! these keys, so a refresh between two opens cannot renumber one of them (review of #580's merge).
@@ -369,12 +684,19 @@ void PinAttachedVersion(ClientContext &context, const std::string &name, BackupA
 
 //! The backup on `paths` opened for an ATTACH as `name`: OpenBackup's shared stages (the ObjectCache's
 //! entry when there is one, never another attached backup's name) and the model of the tables and views
-//! `wants_object` keeps, built now. FormatError naming the backup when it cannot be read.
+//! `wants_object` keeps, built now. FormatError naming the backup when it cannot be read. `recovery` (spec 090 PR 2,
+//! the ATTACH's option): the model is the final catalog's (OpenedBackup::Recovered, read now), the tables a
+//! RESTORE has at LastLSN.
+//! Spec 090 C2a: `logs`, a log version's log backups in path order (each a backup's files), each over the version
+//! before it; such a version is read under `recovery` only, and a recovery that fails fails its open, by name.
 std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 	ClientContext &context, const std::string &name, const std::vector<std::string> &paths,
 	std::function<bool(const std::string &schema)> wants_schema,
 	std::function<bool(const std::string &schema, const std::string &object)> wants_object,
-	const std::vector<std::string> &diff = std::vector<std::string>());
+	const std::vector<std::string> &diff = std::vector<std::string>(), bool strict_layout = false,
+	bool layout_given = false, bool recovery = false, bool sweep = false, const LogSteps &logs = LogSteps());
+//! Spec 097 task 6: the setting mssql_backup_sweep.
+bool SweepSetting(ClientContext &context);
 
 //! The backup on `paths` (paths or globs: the families of one media set): its files opened for this
 //! statement and its headers taken from the DuckDB instance's ObjectCache when `mssql_backup_cache`
@@ -406,6 +728,11 @@ struct OpenedCatalog {
 	std::shared_ptr<const CatalogModel> model;
 	//! The opened backup's (owned by `opened.backup`).
 	UnitPageCache *unit_pages = nullptr;
+	//! An attached backup's (OpenAttachedCatalog; `model` is then its copy's model): its final model under its
+	//! ATTACH's recovery, and its filters, which RecoverCatalog keeps (spec 090 PR 2).
+	std::shared_ptr<const CatalogModel> attached_final;
+	std::function<bool(const std::string &schema)> wants_schema;
+	std::shared_ptr<const std::function<bool(const std::string &schema, const std::string &object)>> objects;
 	const CatalogModel &Model() const {
 		return *model;
 	}
@@ -425,6 +752,26 @@ std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const s
 												 const BackupAt &at = BackupAt());
 //! The catalog of `attached` for one statement: its files opened again and checked, its model.
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached);
+//! Spec 097 D2: an attached backup -- `name` as the call names it -- whose layout is `strict` (`given`: its ATTACH
+//! named strict_layout, else it took the setting then), read by a call `at`: a call's strict_layout := asking for the
+//! other layout is refused by name; with none asked, a backup whose ATTACH took the setting's false is refused by name
+//! while the setting is true now (review of PR 1: the unsafe direction is never silent). One attached strict reads on,
+//! as does one whose ATTACH said false (the ATTACH's option wins over the setting, D2), and a call's own
+//! strict_layout := false reads it. Also asked by the catalog before it opens a version (its Opener).
+void RequireLayout(ClientContext &context, const std::string &name, bool strict, bool given, const BackupAt &at);
+//! RequireLayout of `attached` by its own layout -- never looked up again by name, which a rename, a DETACH or an
+//! ATTACH OR REPLACE since may have given to another catalog or to none (review of the PR 1 fixes).
+void RequireAttachedLayout(ClientContext &context, const AttachedBackup &attached, const std::string &name,
+						   const BackupAt &at);
+//! Spec 097 D2 (review of PR 1): `at`'s strict_layout resolved now -- the setting's value when the call gave none --
+//! for files a plan serializes, so a plan deserialized elsewhere reads them as it was bound (fail-safe). Left unset
+//! for an attached name, whose layout is its ATTACH's.
+void ResolveLayout(ClientContext &context, const vector<std::string> &paths, BackupAt &at);
+//! `model` less the objects `objects` leaves out and the schemas `wants_schema` does (an ATTACH's filters; either may
+//! be empty: none).
+void FilterModel(CatalogModel &model,
+				 const std::shared_ptr<const std::function<bool(const std::string &, const std::string &)>> &objects,
+				 const std::function<bool(const std::string &)> &wants_schema);
 //! The model of every object of `catalog` (opened for the statement), whatever an ATTACH's filters keep:
 //! what a rowset's owner is found in (review of #580). `what` names the backup in a FormatError.
 std::shared_ptr<const CatalogModel> WholeModel(const OpenedCatalog &catalog, const std::string &what);
@@ -439,12 +786,20 @@ std::unique_ptr<OpenedHeaders> ReadBackupHeaders(const StatementFiles &files);
 FileBinding BindingFor(const OpenedHeaders &headers, const StatementFiles &files);
 
 //! The history of the backups on `paths` (task 24b, DQ-48): each file's header read, and nothing else --
-//! no page, no index -- ordered into versions (BuildHistory). FormatError naming the file that is not a
-//! backup this reader takes (encrypted, appended sets, …), or files of two databases.
+//! no page, no index -- ordered into versions (BuildHistory).
 //! `previous` (a refresh): a file it read, at the same path, size and version tag, is taken from it
-//! unread.
+//! unread, and its database stays the history's.
+//! Left out, in `skipped` (spec 090 C1: a folder backups come into and leave): a file that is no backup this
+//! reader takes (one still being written, encrypted, appended sets, …), and every encrypted backup no
+//! mssql_backup_key secret holds the key of -- unless no full is left: then a MissingBackupKey naming the first
+//! such encrypted file, else a FormatError naming the first other. A file removed since the listing is not
+//! among the files.
 BackupHistory ReadBackupHistory(ClientContext &context, const std::vector<std::string> &paths,
 								const BackupHistory *previous = nullptr);
+//! One WARNING per file `history` left out (`skipped`: a log backup no base reaches, an orphan differential, a
+//! copy, a backup of another database, a file not read as a backup, an encrypted file with no key), as `reader`
+//! names the history: every reader of one logs them (review of #670), each message once in a query.
+void LogHistorySkipped(ClientContext &context, const std::string &reader, const BackupHistory &history);
 
 //! A backup opened for one call (the tests, and nothing cached): ReadBackupHeaders over files opened
 //! from `paths`, which the headers keep (own_files) and read through on any thread.

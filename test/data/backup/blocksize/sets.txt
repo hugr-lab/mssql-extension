@@ -1,0 +1,7 @@
+bs_full_4k|bs_full_4k.bak
+bs_full_16k|bs_full_16k.bak
+bs_full_64k|bs_full_64k.bak
+bs_zstd_64k|bs_zstd_64k.bak
+bs_stripe_64k|bs_stripe_64k_1.bak,bs_stripe_64k_2.bak
+bs_diff_64k|bs_diff_64k.bak
+bs_log_64k|bs_log_64k.trn

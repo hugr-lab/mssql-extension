@@ -1,0 +1,148 @@
+# name: test/sql/catalog/spatial_extent_pushdown.test
+# description: Spec 094 P2 (D3, DQ-3 (a)) -- core's `&&` / ST_Intersects_Extent of a geometry / geography column and a constant goes to the server as the row's envelope against the constant's extent, a superset DuckDB applies again; no spatial extension needed (test/sql/spatial/spatial_pushdown.test has every predicate)
+# group: [catalog]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sxp (TYPE mssql);
+
+# Points on the box's edges and corners and a hair outside, shapes across and beside it, a bow tie (invalid: let
+# through, DuckDB decides), mixed SRIDs (DuckDB is SRID-blind), POINT EMPTY, NULL; a geography table beside it.
+statement ok
+SELECT mssql_exec('sxp', 'DROP TABLE IF EXISTS dbo.sxp_g; CREATE TABLE dbo.sxp_g (id int NOT NULL PRIMARY KEY, g geometry NULL); INSERT INTO dbo.sxp_g VALUES (1, geometry::STGeomFromText(''POINT (5 5)'', 0)), (2, geometry::STGeomFromText(''POINT (0 0)'', 0)), (3, geometry::STGeomFromText(''POINT (10 5)'', 0)), (4, geometry::STGeomFromText(''POINT (10.000000000000002 5)'', 0)), (5, geometry::STGeomFromText(''LINESTRING (-5 5, 15 5)'', 0)), (6, geometry::STGeomFromText(''LINESTRING (10 10, 20 20)'', 0)), (7, geometry::STGeomFromText(''POLYGON ((10.5 0, 20 0, 20 10, 10.5 10, 10.5 0))'', 0)), (8, geometry::STGeomFromText(''POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'', 0)), (9, geometry::STGeomFromText(''POINT (5 5)'', 4326)), (10, geometry::STGeomFromText(''POINT EMPTY'', 0)), (11, NULL), (12, geometry::STGeomFromText(''MULTIPOINT ((-3 -3), (30 30))'', 0)), (13, geometry::STGeomFromText(''POINT (1e15 1e15)'', 0))');
+
+statement ok
+SELECT mssql_exec('sxp', 'DROP TABLE IF EXISTS dbo.sxp_y; CREATE TABLE dbo.sxp_y (id int NOT NULL PRIMARY KEY, y geography NULL); INSERT INTO dbo.sxp_y VALUES (1, geography::STGeomFromText(''POINT (10 50)'', 4326)), (2, geography::STGeomFromText(''POINT (0 0)'', 4326)), (3, geography::STGeomFromText(''LINESTRING (-20 40, 40 40)'', 4326)), (4, geography::STGeomFromText(''FULLGLOBE'', 4326)), (5, NULL), (6, geography::STGeomFromText(''POLYGON ((0 0, 10 10, 10 0, 0 10, 0 0))'', 4326)), (7, geography::STGeomFromText(''POINT (20 60)'', 4326)), (8, geography::STGeomFromText(''MULTIPOLYGON (((170 0, -170 0, -170 10, 170 10, 170 0)), ((0 0, 10 0, 10 10, 0 10, 0 0)))'', 4326)), (9, geography::STGeomFromText(''POINT EMPTY'', 4326))');
+
+statement ok
+SELECT mssql_invalidate_cache('sxp');
+
+statement ok
+CREATE OR REPLACE MACRO sxp_free() AS (SELECT mssql_exec('sxp', 'DECLARE @h varbinary(64); DECLARE c CURSOR LOCAL FAST_FORWARD FOR SELECT cp.plan_handle FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sxp[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID(); OPEN c; FETCH NEXT FROM c INTO @h; WHILE @@FETCH_STATUS = 0 BEGIN DBCC FREEPROCCACHE(@h) WITH NO_INFOMSGS; FETCH NEXT FROM c INTO @h; END; CLOSE c; DEALLOCATE c;'));
+
+statement ok
+CREATE OR REPLACE MACRO sxp_sent(pattern) AS (SELECT count(*) FROM mssql_scan('sxp', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%sxp[_]%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+# The box [0, 10] x [0, 10], either argument order, `&&` and its name; every row on or across its edges, the bow tie
+# (DuckDB's envelope test meets it), the SRID 4326 point; not the points a hair outside, the far ones, EMPTY, NULL.
+statement ok
+SELECT sxp_free();
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY;
+----
+[1, 2, 3, 5, 6, 8, 9, 12]
+
+query I
+SELECT sxp_sent('%STEnvelope()%');
+----
+1
+
+statement ok
+SELECT sxp_free();
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g WHERE ST_Intersects_Extent('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY, g);
+----
+[1, 2, 3, 5, 6, 8, 9, 12]
+
+query I
+SELECT sxp_sent('%STEnvelope()%');
+----
+1
+
+# The superset stays in the plan, so DuckDB applies the predicate again above the scan.
+query II
+EXPLAIN SELECT id FROM sxp.dbo.sxp_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY;
+----
+physical_plan	<REGEX>:.*Filter.*&&.*MSSQL_CATALOG_SCAN.*
+
+# A point constant (a degenerate extent), and a far one.
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g WHERE g && 'POINT (5 5)'::GEOMETRY;
+----
+[1, 5, 8, 9, 12]
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g WHERE g && 'POINT (1e15 1e15)'::GEOMETRY;
+----
+[13]
+
+# --- a geography column: its planar form (longitude / latitude, as DuckDB reads it); a point by Long / Lat, a
+# FullGlobe (NULL in DuckDB) not sent, an invalid one let through, and so is 8, valid on the sphere and not in the
+# plane (a multipolygon across the antimeridian: its envelope would fail there, 24144); POINT EMPTY never meets.
+statement ok
+SELECT sxp_free();
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_y WHERE y && 'POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))'::GEOMETRY;
+----
+[1, 3, 7]
+
+query I
+SELECT sxp_sent('%STGeomFromWKB(%STAsBinary(), 0)%[__mssql_pl]%');
+----
+1
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_y WHERE y && 'POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))'::GEOMETRY;
+----
+[2, 6, 8]
+
+# --- the same answers with mssql_spatial_pushdown off, and nothing sent with the envelope test.
+statement ok
+SET mssql_spatial_pushdown = false;
+
+statement ok
+SELECT sxp_free();
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g WHERE g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY;
+----
+[1, 2, 3, 5, 6, 8, 9, 12]
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_y WHERE y && 'POLYGON ((0 40, 20 40, 20 60, 0 60, 0 40))'::GEOMETRY;
+----
+[1, 3, 7]
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_y WHERE y && 'POLYGON ((0 0, 20 0, 20 20, 0 20, 0 0))'::GEOMETRY;
+----
+[2, 6, 8]
+
+query I
+SELECT sxp_sent('%STEnvelope()%');
+----
+0
+
+statement ok
+RESET mssql_spatial_pushdown;
+
+# --- never sent: an EMPTY constant, a negation. (`list()` keeps each statement on the scan path: a statement the
+# remote-pushdown writer takes whole sends `&&` as the server's envelope test instead, spec 094 P2b.)
+statement ok
+SELECT sxp_free();
+
+query I
+SELECT list(id) FROM sxp.dbo.sxp_g WHERE g && 'POINT EMPTY'::GEOMETRY;
+----
+NULL
+
+query I
+SELECT list(id ORDER BY id) FROM sxp.dbo.sxp_g a WHERE NOT (g && 'POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0))'::GEOMETRY);
+----
+[4, 7, 10, 13]
+
+query I
+SELECT sxp_sent('%STEnvelope()%');
+----
+0
+
+statement ok
+SELECT mssql_exec('sxp', 'DROP TABLE IF EXISTS dbo.sxp_g; DROP TABLE IF EXISTS dbo.sxp_y');

@@ -1,4 +1,5 @@
 #include "catalog/mssql_table_options.hpp"
+#include "connection/mssql_settings.hpp"
 #include "query/mssql_identifier.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -24,10 +25,7 @@ static MSSQLTableKind ParseTableKind(const string &value) {
 
 MSSQLTableOptions MSSQLTableOptions::FromSettings(ClientContext &context) {
 	MSSQLTableOptions options;
-	Value setting;
-	if (context.TryGetCurrentSetting("mssql_default_table_kind", setting) && !setting.IsNull()) {
-		options.kind = ParseTableKind(setting.ToString());
-	}
+	options.kind = ParseTableKind(MSSQLSettingString(context, "mssql_default_table_kind"));
 	return options;
 }
 

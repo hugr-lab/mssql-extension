@@ -19,7 +19,8 @@ binary is undocumented; it is a research task with a gate, not a promise (R§2, 
 ## Scope
 
 In: ROW compression (the CD record format), PAGE compression (anchor and dictionary), sparse columns
-and the column set, `xml` (MS-BINXML → text), and the `json` research spike. The double-byte code pages
+(the column set itself is not read: D7, its sparse columns are read one by one), `xml` (MS-BINXML → text),
+and the `json` research spike. The double-byte code pages
 (932, 936, 949, 950) moved to 085 PR 2d (D9). `sql_variant`, `vector`, `hierarchyid`, `geometry` and
 `geography` moved to spec 093 (2026-11-13).
 
@@ -102,8 +103,9 @@ and page-dictionary records (090's follow-up).
   as stated (DQ-20).
 
 - **D7 — the column set.** Sparse columns are decoded individually. A `COLUMN_SET` column (an `xml`
-  computed over the sparse values, not stored) is generated in the server's text form only if the
-  oracle confirms it byte for byte; otherwise it is refused when projected.
+  computed over the sparse values, not stored) is read as a computed column that is not persisted:
+  `not_stored`, left out of `SELECT *`, refused by name when named (owner, 2026-11-24: decision A; the
+  server's text form, with its XML serialisation of every type, is not generated).
 
 - **D8 — `json` is a research task with a gate.** A spike (E9, below) decodes controlled values and
   compares them with `CAST(j AS nvarchar(max))`. The decoder ships only when every value of the
@@ -204,9 +206,11 @@ D9); their facts below are kept for the record and are 093's starting point.*
 ### Sparse columns
 
 The sparse vector is the trailing complex variable column whose first u16 is 5 (X§4): u16 kind, u16
-n, n × u16 column id (`syscolpars.colid`), n × u16 end offset, then the values in their FixedVar
-on-disk form. A sparse column absent from the vector is NULL. Sparse columns are never data-compressed
-(W§6), so a sparse table is FixedVar.
+n, n × u16 column id (`sysrscols.hbcolid`, E24: not `syscolpars.colid`), n × u16 end offset, then the
+values in their FixedVar on-disk form. A sparse column absent from the vector is NULL. Sparse columns are
+never data-compressed (W§6; E24: refused, 10622 / 11418), so a sparse table is FixedVar. E24
+(`measured/E24-sparse.md`) has the rest: where the vector lies, bit 15 of an entry's end, and what ALTER
+leaves in rows written before.
 
 ### `json`: the research spike (E9)
 
@@ -264,7 +268,7 @@ format dates from 2008, so a 2017 failure points at a layout difference, not a n
 
 Acceptance:
 1. Every fixture column of every version in the matrix equals the oracle, or is refused by name with
-   the reason the oracle found.
+   the reason the oracle found. A column set is outside the comparison: it is not read, by D7.
 2. ROW and PAGE versions of a table equal its uncompressed version, `_mssql_rid` included (085 D8's
    uncompressed key bytes).
 3. (Moved to spec 093: `sql_variant`.)
@@ -371,15 +375,60 @@ text. What it found:
 
 **PR 3 — sparse**
 
-7. Sparse vector and the column set (D7) — 1.5 d
+7. Sparse vector (the column set decided as not read: D7, decision A) — 1.5 d
 8. – 10., 12. (Moved to spec 093, 2026-11-13: `sql_variant`, `vector`, `hierarchyid` and their fuzz
     harnesses and fixtures.)
 11. (Moved to 085 PR 2d: the double-byte code pages, D9.)
 
-**PR 4 — `xml`**
+*PR 3 as built (2026-11-24).* E24 first (`measured/E24-sparse.md`): nine tables on SQL Server 2019 and 2025,
+DBCC PAGE, D1's clean room; every sparse value of every record placed where the server says. What it found
+beyond X§4:
+- **Where:** the last variable column, after the regular ones stored (their NULL and empty trailing ones are
+  left out first, so it can be variable column 0), or before a forwarded record's back pointer; a uniquifier of
+  0 is not stored either, so the vector can take its index. Its tag decides where the null bitmap says no
+  regular column is stored at that index; where the bitmap says one is (an empty value's null bit is clear:
+  review of #626), a tagged column is the vector only if every id is a sparse column's of the layout and its
+  last value ends at its end; one that fails is read as that regular column only when it is a LOB root pointer's
+  16 bytes, and refused by name at any other size (E24, "What the reader does").
+- **The ids** are `sysrscols.hbcolid`: after `ALTER COLUMN … ADD SPARSE` a column's value is under a new one,
+  and after `DROP SPARSE` or a dropped column the old entries stay under the dropped column's.
+- **Bit 15** of an entry's end marks an off-row value: an in-row LOB root, a row-overflow pointer.
+- **A sparse column** has status `0x100`, offset 0 and no null bit in `sysrscols`, and no bit in the record's
+  null bitmap; it takes no DEFAULT (1791).
 
-13. MS-BINXML reader and text renderer, typed values — 5 d
-14. `fuzz_backup_binxml`; fixtures — 1 d
+`backup_system_tables`: `IndexSparse` (the layout's `sparse` flag, the null bit at each variable index, the
+sorted `sparse_hbcolids` of its live and dropped sparse columns), `FindSparseVector` (every part bounded, and the
+two stricter checks above where the bitmap says a regular column is stored there; once per record, in
+`RowRecord::Fixed`, which then counts the vector out of the regular columns), `SparseVector::Find` (a binary search on the ids) and `LocateValue`'s sparse arm (a
+fixed type's entry checked to be its width). The stager maps a sparse column of any type that is not fixed into
+`_mssql_lob` (as `LocateValue` reads it); the change listing compares a sparse table's rows by their values (`ValueForm::by_value`), so a
+rewrite by `ALTER` is no change. Also found and fixed: a nullable char / binary under ANSI_PADDING OFF holding
+`''` / `0x` is one pad byte (DATALENGTH 1), which the reader trimmed to none. Tests: `test_backup_rows` (E24's
+records, the refusals), `fuzz_backup_record` (a sparse bit in the layout, E24's seed), the fixture `sparse.sql`
+(+ `sparse_changes.sql`, committed under `test/data/backup/sparse`, `mssql_backup_sparse.test`); against
+RESTORE on 2025: `compare_rows` 10 tables, 5,648 rows, the overlay 5,907, 0 failures; `compare_catalog` 17,599
+fields, 0 differences; the change listing equal to the two scans' differences on every table. Those counts are
+the first fixture's: the review of #626 added 46 rows (4 in `types_sparse`, 40 in `heap_sparse`, 2 in
+`uniq_sparse`) and the committed fixture was regenerated; `compare_rows` was run again on it against RESTORE on
+2019, 2022 and 2025, 0 failures for the full backup and the overlay (PR #626's review reply). The second
+review fix regenerated it once more on 2025: 13 tables, 0 failures against RESTORE (commit `cad9e6e2`). The row
+counts of the two later runs were not recorded.
+
+**PR 4 — `xml`** (built 2026-11-30: `src/codec/xml/binxml`, the Xml kernel; fixture `test/backup/gen/xml.sql`)
+
+13. MS-BINXML reader and text renderer, typed values — 5 d. **Done.** [MS-BINXML] 9.0 for the grammar; the
+    server's text measured on SQL Server 2022 against `CAST(x AS nvarchar(max))` of the restored fixture, every
+    value equal (6516, a differential's too). Measured: an untyped column stores every value as text
+    (`SQL-NVARCHAR`), whatever made it (FOR XML … TYPE over every SQL type, `sql:variable` / `sql:column`,
+    `.modify()`, `xs:` constructors); a typed one stores `XSD-DECIMAL` (every integer and decimal type), `SQL-FLOAT`
+    / `SQL-REAL`, `XSD-BOOLEAN`, `XSD-BASE64` / `XSD-BINHEX` and version 2's dates (`0x7A`-`0x7F`, the time stored
+    in UTC: a date with an offset keeps it, [MS-BINXML] 2.4.3 notwithstanding). Forms: `<a/>`; text escapes
+    `&amp; &lt; &gt; &#x0D;`, attribute escapes also `&quot; &#x09; &#x0A;`; a whitespace-only text node's last
+    character a reference; a PI written `<?t data?>` even with no data; a double / float as XQuery casts it
+    (between 1e-6 and 1e6 a decimal of 15 / 7 digits, else `m.mE±x`, `0.0E0`), the range decided on the value
+    rounded to those digits; an empty string leaves its element empty, an empty base64 does not. Every other
+    token of the grammar (the SQL-typed ones, DOCTYPE) is refused as a form not seen: NULL with a WARNING.
+14. `fuzz_backup_binxml`; fixtures — 1 d. **Done** as `fuzz_binxml` (DuckDB-free), `test/data/backup/xml`.
 
 **PR 5 — spatial** (moved to spec 093 T5 / T8, 2026-11-13)
 
@@ -389,6 +438,20 @@ text. What it found:
 
 17. E9 spike — 5–10 d (timeboxed, not in the total)
 18. Decoder, `fuzz_backup_json`, fixtures — 3 d (only after the gate)
+
+*PR 6 as built (2026-11-27).* E9's gate passed (432 / 432); E9b (`measured/E9-json.md`) measured the rest
+-- a node's flag byte its spare slots, the key and decimal forms, the defaulted column, and (J1) that the
+server sends the text over the wire, JSONSUPPORT granted or not, so the binary form is a backup's alone.
+The decoder is a codec family (owner: the type's code belongs in `src/codec`), `src/codec/json/`:
+`json_binary` (DuckDB-free: `JsonDocument`, `RenderJsonText`, `UnescapeJsonKey`; `fuzz_json_binary`,
+`test_json_binary`) and `json_codec` (the staged kernel `FinalizeKernel::Json` and the per-value
+`DecodeFromTds`, as every family's), reached by `ColumnMetadata::json_disk_form`, which the backup
+reader sets. A column reads as `JSON` (its server's text, TYPE mssql's D7) or, under `json_as
+'variant'` (a call parameter and an ATTACH option, like `geometry_as`), a `VARIANT` built in one pass the
+way DuckDB's JSON -> VARIANT builds it from that text (owner, 2026-11-27: DuckDB's semantics -- an integer
+UINT64 / INT64, any other number DOUBLE, keys unescaped and sorted). A value no document is NULL with one
+WARNING per column. Fixture `json` (2025 only); the oracle lane compares it with RESTORE through TYPE
+mssql (`json_full`, `json_over` on 2025).
 
 **Across PRs**
 

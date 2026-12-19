@@ -237,8 +237,11 @@ MtfLayout WalkMtfTape(const RandomAccess &tape) {
 	return Walk(tape, false, true);
 }
 
-MtfLayout WalkMtfDataSet(const RandomAccess &stream) {
-	return Walk(stream, true);
+MtfLayout WalkMtfDataSet(const RandomAccess &stream, uint32_t block_size) {
+	auto layout = Walk(stream, true);
+	// No TAPE of its own: the soft filemark is its container's block size (ContainerBlockSize).
+	layout.soft_filemark_bytes = block_size;
+	return layout;
 }
 
 std::vector<uint8_t> ReadStreamData(const RandomAccess &file, const MtfStream &stream, size_t max_bytes) {

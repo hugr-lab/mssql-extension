@@ -487,7 +487,8 @@ def primary_key_statements(args):
 
     NONCLUSTERED, because the clustered slot is the columnstore index. After
     the load, because a clustered columnstore CARRYING a nonclustered index
-    refuses the parallel bulk writers the load depends on (CLAUDE.md, spec 062:
+    refuses the parallel bulk writers the load depends on (CLAUDE_SETTINGS.md, the
+    `mssql_insert_use_bcp` row, spec 062:
     the extra writer times out mid-stream and the whole INSERT rolls back).
     The rowstore layout keeps its clustered primary key from the CREATE, where
     it costs the load nothing.
@@ -1553,9 +1554,9 @@ SAME_TESTS = [
     ("a count the client padded", "BIGINT", "1478493", "1478493.0", True),
     # ---- DOUBLE columns: the tolerance, and only here -----------------------
     # DuckDB returns avg(decimal) and decimal/decimal as DOUBLE -- q01's
-    # avg_qty / avg_price / avg_disc and q08's mkt_share -- and CLAUDE.md
-    # records that the extension's pushed CAST(SUM(x) AS float) / COUNT_BIG(x)
-    # differs in its last bits BY DESIGN.
+    # avg_qty / avg_price / avg_disc and q08's mkt_share -- and CLAUDE_SETTINGS.md
+    # (the `mssql_remote_pushdown` row) records that the extension's pushed
+    # CAST(SUM(x) AS float) / COUNT_BIG(x) differs in its last bits BY DESIGN.
     ("two DOUBLEs one ulp apart (q01 avg_qty)", "DOUBLE",
      "25.522005853257337", "25.522005853257333", True),
     ("two DOUBLEs one ulp apart (q08 mkt_share)", "DOUBLE",

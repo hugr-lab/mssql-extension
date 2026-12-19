@@ -80,13 +80,19 @@ struct ChangesBindData : public TableFunctionData {
 	vector<std::string> paths;
 	vector<std::string> diff;
 	Value start, end;
+	int8_t strict_layout = -1;	// spec 097 D2
+	//! Spec 090 PR 2 (D10, owner 2026-12-03): the states as RESTORE gives them -- one state's copy against its final
+	//! catalog (what the tail's committed DDL changed), two states each recovered. The call's, else an attached name's.
+	bool recovery = false;
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<ChangesBindData>();
+		copy->recovery = recovery;
 		copy->paths = paths;
 		copy->diff = diff;
 		copy->start = start;
 		copy->end = end;
+		copy->strict_layout = strict_layout;
 		return std::move(copy);
 	}
 	bool Equals(const FunctionData &other_p) const override {
@@ -95,7 +101,8 @@ struct ChangesBindData : public TableFunctionData {
 		auto same = [](const Value &a, const Value &b) {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
-		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end);
+		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
+			   strict_layout == other.strict_layout && recovery == other.recovery;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -108,11 +115,14 @@ struct ChangesState : public GlobalTableFunctionState {
 	idx_t next = 0;
 };
 
-unique_ptr<FunctionData> Bind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &return_types,
 							  vector<Identifier> &names) {
 	auto data = make_uniq<ChangesBindData>();
 	data->paths = PathsOf(input.inputs[0], FUNCTION);
+	data->recovery = RecoveryParameterOf(context, input.named_parameters,
+										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
+	data->strict_layout = BackupAtOf(input.named_parameters, FUNCTION).strict_layout;
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -151,12 +161,33 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
 		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									data.start, data.end, FUNCTION, false);
-		if (states.same) {
+									data.start, data.end, FUNCTION, data.recovery, data.strict_layout);
+		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
+		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
+		std::shared_ptr<const CatalogModel> old_model;
+		if (data.recovery) {
+			// Both models whole (RecoverCatalog keeps an attached backup's filters; the rows are filtered below).
+			if (states.same) {
+				// One state: its copy against its final catalog -- what the tail's committed DDL changed. The copy's
+				// whole model, read before RecoverCatalog turns the catalog's tables to the final ones.
+				states.old_catalog = states.new_catalog;
+				old_model = WholeModel(*states.new_catalog, FUNCTION);
+			} else {
+				old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
+				states.old_catalog->model = old_stage->model;
+				states.old_whole = old_stage->model;
+			}
+			new_stage = RecoverCatalog(context, *states.new_catalog, FUNCTION);
+			states.new_catalog->model = new_stage->model;
+			states.new_whole = new_stage->model;
+		} else if (states.same) {
 			return std::move(state);  // one state: no change (DQ-47: an empty set, not an error)
 		}
 		const auto &old_catalog = states.old_catalog;
 		const auto &new_catalog = states.new_catalog;
+		if (!old_model) {
+			old_model = old_catalog->model;
+		}
 		const Value &start_number = states.start;
 		const Value &end_number = states.end;
 		const bool history_break = states.history_break;
@@ -170,16 +201,29 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 								  std::to_string(MAX_CALL_OFF_ROW_BYTES) + " bytes in all");
 			}
 			const auto &catalog = old_state ? *old_catalog : *new_catalog;
+			const auto &stage = old_state ? old_stage : new_stage;
 			BindFiles bound(catalog.Binding());
-			auto text =
-				ReadModuleDefinition(*catalog.pages->store, view.definition, "the definition of view " + view.name);
+			auto text = ReadModuleDefinition(stage ? *stage->store : *catalog.pages->store, view.definition,
+											 "the definition of view " + view.name);
 			if (off_row) {
 				off_row_bytes += text.size();
 			}
 			return text;
 		};
-		for (const auto &c : CompareCatalogs(old_catalog->Model(), new_catalog->Model(), history_break, definition,
+		// Under recovery the two models are whole: an attached backup's filters keep the objects they keep.
+		std::shared_ptr<const std::function<bool(const std::string &, const std::string &)>> wants;
+		if (data.recovery && paths.size() == 1) {
+			const auto attached = FindAttachedBackup(context, paths.front());
+			if (attached) {
+				wants = attached->objects;
+			}
+		}
+		for (const auto &c : CompareCatalogs(*old_model, new_catalog->Model(), history_break, definition,
 											 states.old_whole.get(), states.new_whole.get())) {
+			if (wants && !(*wants)(c.schema_name, c.name) &&
+				(c.old_name.empty() || !(*wants)(c.old_schema_name, c.old_name))) {
+				continue;
+			}
 			vector<Value> row;
 			row.push_back(start_number);
 			row.push_back(end_number);
@@ -237,33 +281,69 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
-						const char *function, bool open_same) {
+						const char *function, bool open_same, int8_t strict_layout) {
 	TwoStates states;
+	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
+	layout.strict_layout = strict_layout;
 	if (!diff_paths.empty()) {
 		// The full, and the full with the differential.
-		states.old_catalog = OpenBackupCatalog(context, paths);
-		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths);
+		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout);
+		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout);
 	} else {
 		// The history read once: its versions are opened by their files, checked against this read
 		// (review: three reads of every header, which could disagree).
 		uint64_t default_version = 0;
 		bool attached = false;
 		const auto history = HistoryOf(context, paths, default_version, &attached);
+		bool strict = false;
+		bool given = false;
+		if (attached && AttachedLayout(context, paths.front(), strict, given)) {
+			// Spec 097 D2 (review of PR 1): the attached backup's layout, whatever states the bounds pick -- none
+			// opened for one state. The ATTACH's, the same for every version: asked of the catalog the name finds
+			// now, as HistoryOf found it; each version opened below is checked by its own layout too.
+			RequireLayout(context, paths.front(), strict, given, layout);
+		}
 		const std::string what = std::string(function) + ": " + paths.front();
+		// Spec 090 C2a (review of #814): a history read under recovery reaches log versions by default and by time,
+		// and the change listing between log versions is C3's. Until then a bound not named by its number -- unset,
+		// or a time -- is resolved among the full and differential versions, as before log versions were read; one
+		// named by its number that is a log version is refused by name (below).
+		BackupHistory data_only = *history;
+		data_only.logs_readable = false;
+		BackupHistory by_number = *history;	 // a log version named by its number is found, then refused (C3)
+		by_number.logs_readable = true;
+		auto resolve = [&](const BackupAt &at, const std::string &which) {
+			return ResolveVersion(at.unit == "version" ? by_number : data_only, &context, at, what + which);
+		};
 		const BackupAt end_at = BoundOf(end_value);
-		const uint64_t end =
-			end_at.IsSet() ? ResolveVersion(*history, &context, end_at, what + ", end_version") : default_version;
+		// Unset: the default version, or -- a log version, the latest or one snapshot_version pinned -- the full or
+		// differential version before it.
+		uint64_t data_default = default_version;
+		while (data_default > 1 && history->versions[data_default - 1].IsLog()) {
+			data_default--;
+		}
+		const uint64_t end = end_at.IsSet() ? resolve(end_at, ", end_version") : data_default;
 		uint64_t start = 0;
 		const BackupAt start_at = BoundOf(start_value);
 		if (start_at.IsSet()) {
-			start = ResolveVersion(*history, &context, start_at, what + ", start_version");
+			start = resolve(start_at, ", start_version");
 		} else {
 			// No start: the end state's full alone (DQ-47), version `end` itself when it is a full.
 			const auto &e = history->versions[end - 1];
 			for (const auto &v : history->versions) {
-				if (v.full == e.full && !v.IsDifferential()) {
+				if (v.full == e.full && !v.IsDifferential() && !v.IsLog()) {
 					start = v.number;
 				}
+			}
+		}
+		for (uint64_t bound : {start, end}) {
+			// Spec 090 C2a: a log version is readable under recovery (an ATTACH's recovery true), but the change
+			// listing between log versions is spec 090's C3 (P -> Q over redo), not built yet.
+			if (bound && history->versions[bound - 1].IsLog()) {
+				throw InvalidInputException(
+					"%s: version %llu is the state at the end of a log backup: changes between "
+					"log versions are not listed yet (spec 090 chain mode, C3)",
+					function, (unsigned long long)bound);
 			}
 		}
 		if (start > end) {
@@ -280,7 +360,14 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				// By its key in the history read above, not its number: a refresh meanwhile renumbers them.
 				BackupAt at = Version(number);
 				at.key = AttachedStateKey(*history, number);
+				at.strict_layout = layout.strict_layout;  // the call's, for a version opened now (the catalog's Opener)
 				const auto backup = FindAttachedBackup(context, paths.front(), at);
+				if (!backup) {
+					// Detached since HistoryOf read its versions (review of 097 PR 1).
+					throw InvalidInputException("%s: %s is no longer attached: run the statement again", function,
+												paths.front());
+				}
+				RequireAttachedLayout(context, *backup, paths.front(), layout);
 				std::shared_ptr<OpenedCatalog> catalog(OpenAttachedCatalog(context, *backup).release());
 				// Every object's model: what rowset owners are found in, between two states only.
 				if (backup->objects && start != end) {
@@ -296,7 +383,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				diff = history->backups[v.diff].paths;
 			}
 			std::shared_ptr<OpenedCatalog> catalog(
-				OpenBackupCatalog(context, full, true, CatalogScope(), diff).release());
+				OpenBackupCatalog(context, full, true, CatalogScope(), diff, layout).release());
 			CheckVersionFiles(*catalog->opened.backup, *history, v, "the backups \"" + paths.front() + "\"", false);
 			return catalog;
 		};
@@ -312,11 +399,15 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		states.old_catalog = open(start);
 		states.new_catalog = open(end);
 	}
-	// What the older state holds as of: its last backup's checkpoint (a page written since is past it);
-	// and whether the newer state is a differential over the older state's own full.
+	// What the older state holds as of, its copies read as they are (spec 089 D2): the start of its last backup's tail
+	// -- a page written since is not below it; and whether the newer state is a differential over the older state's own
+	// full.
 	const auto &old_backup = *states.old_catalog->opened.backup;
 	const auto &new_backup = *states.new_catalog->opened.backup;
-	states.old_checkpoint = old_backup.Headers().Set().checkpoint_lsn;
+	// A log version at either bound is refused by name after resolution (above) until spec 090's C3 lists changes
+	// between log versions: its own W (RecoveredBackup::watermark, C2a) is where its state's changes start, not its
+	// backup's TailStart.
+	states.old_watermark = old_backup.Headers().Set().TailStart();
 	const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
 	states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==
 												old_full.Headers().Set().backup_set_guid.bytes;
@@ -331,6 +422,8 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		f.GetSignature().AddKeywordOnly("start_version", LogicalType::ANY, Value());
 		f.GetSignature().AddKeywordOnly("end_version", LogicalType::ANY, Value());
 		AddDiffParameter(f);
+		AddLayoutParameter(f);
+		AddRecoveryParameter(f);
 		set.AddFunction(f);
 	}
 	mssql::RegisterDocumentedFunction(
@@ -346,10 +439,12 @@ void RegisterBackupChangesFunctions(ExtensionLoader &loader) {
 		 "The states are versions "
 		 "of an attached history or of the files (start_version / end_version: a number, or a time; by default "
 		 "the default version, and its full alone; NULL for diff :=), or a full and the differential diff := names. "
-		 "One state: no rows.",
+		 "One state: no rows -- but under recovery := true (spec 090) one full backup's copied catalog against the one "
+		 "its log tail's committed DDL leaves.",
 		 {"SELECT change_type, name, column_name FROM mssql_backup_schema_changes('bk', start_version := 3, "
 		  "end_version := 7)",
-		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')"},
+		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sales_diff.bak')",
+		  "FROM mssql_backup_schema_changes('/backups/sales_full.bak', recovery := true)"},
 		 {"backup"}});
 }
 

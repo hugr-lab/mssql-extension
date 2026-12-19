@@ -44,8 +44,12 @@ struct CdWalk {
 };
 
 //! The record's kind from its header's type: true when the record is all read (a forwarding stub, a
-//! version ghost), which hold no values.
-bool ReadCdKind(const CdWalk &w, uint8_t type, bool tagged, size_t tag, CdRecord &out) {
+//! version ghost), which hold no values. `key_element`: a modify's key element, of CD type 6 alone.
+bool ReadCdKind(const CdWalk &w, uint8_t type, bool tagged, size_t tag, CdRecord &out, bool key_element) {
+	if (key_element != (type == CD_TYPE_INDEX)) {
+		throw FormatError(w.Here() + " is of record type " + std::to_string(type) + ", " +
+						  (key_element ? "not a key element's (6)" : "which the reader does not know"));
+	}
 	switch (type) {
 	case CD_TYPE_STUB:
 		// Not a CD record: the RID it forwards to (E22: header 0x09).
@@ -66,6 +70,7 @@ bool ReadCdKind(const CdWalk &w, uint8_t type, bool tagged, size_t tag, CdRecord
 		out.kind = CdRecord::Kind::Ghost;
 		return false;
 	case CD_TYPE_PRIMARY:
+	case CD_TYPE_INDEX:
 		out.kind = CdRecord::Kind::Row;
 		return false;
 	case CD_TYPE_FORWARDED:
@@ -192,14 +197,14 @@ size_t ReadCdLongRegion(const CdWalk &w, size_t at, size_t longs, size_t cluster
 
 }  // namespace
 
-void ReadCdRecord(const uint8_t *page, size_t page_size, size_t slot_array, uint16_t offset, const char *what,
-				  CdRecord &out, bool padded) {
-	if (offset < 96 || slot_array > page_size || offset >= slot_array) {
-		throw FormatError(Where(what, offset) + " lies outside the page's records");
-	}
-	out.data = page + offset;
+namespace {
+
+//! A CD record of `limit` bytes at `data` (ReadCdRecord's and ReadCdBytes' walk; `offset` where it lies, for errors).
+void ReadCdAt(const uint8_t *data, size_t limit, uint16_t offset, const char *what, CdRecord &out, bool padded,
+			  bool key_element) {
+	out.data = data;
 	out.offset = offset;
-	out.limit = static_cast<uint16_t>(slot_array - offset);
+	out.limit = static_cast<uint16_t>(limit);
 	out.values.clear();
 	out.column_count = 0;
 	const uint8_t *d = out.data;
@@ -213,7 +218,7 @@ void ReadCdRecord(const uint8_t *page, size_t page_size, size_t slot_array, uint
 	const bool tagged = (out.header & CD_VERSION_TAG) != 0;
 	const size_t tag = tagged ? CD_VERSION_TAG_BYTES : 0;
 	const uint8_t type = (out.header >> 2) & 7;
-	if (ReadCdKind(w, type, tagged, tag, out)) {
+	if (ReadCdKind(w, type, tagged, tag, out, key_element)) {
 		return;
 	}
 	size_t pos = 1;
@@ -253,6 +258,23 @@ void ReadCdRecord(const uint8_t *page, size_t page_size, size_t slot_array, uint
 	if (type == CD_TYPE_GHOST_FORWARDED) {
 		out.kind = CdRecord::Kind::Ghost;  // no row: the row it was is deleted (E23)
 	}
+}
+
+}  // namespace
+
+void ReadCdRecord(const uint8_t *page, size_t page_size, size_t slot_array, uint16_t offset, const char *what,
+				  CdRecord &out, bool padded) {
+	if (offset < 96 || slot_array > page_size || offset >= slot_array) {
+		throw FormatError(Where(what, offset) + " lies outside the page's records");
+	}
+	ReadCdAt(page + offset, slot_array - offset, offset, what, out, padded, false);
+}
+
+void ReadCdBytes(const uint8_t *data, size_t size, const char *what, CdRecord &out, bool key_element) {
+	if (size > 0xFFFF) {
+		throw FormatError(Where(what, 0) + " is longer than a page");
+	}
+	ReadCdAt(data, size, 0, what, out, !key_element, key_element);
 }
 
 //===----------------------------------------------------------------------===//
@@ -875,7 +897,14 @@ CD_INLINE void CdRow::StageBytes(const Staging &s) {
 			if (s.size > s.c.length) {
 				RefusePast(s.layout.table, s.c.name, s.size, s.c.length);
 			}
-			StoreAsIs(s);  // nullable, under ANSI_PADDING OFF: stored and read as given (E22)
+			if (s.size == 0) {
+				// '' / 0x stored with no bytes, read as the server reads it: one space / zero byte (DATALENGTH
+				// 1; review of #626, the cd fixture's padoff_row against RESTORE), as Unpadded leaves the
+				// uncompressed record's padded value
+				StorePadded(s, s.c.xtype == XTYPE_CHAR ? 0x20 : 0, 1);
+			} else {
+				StoreAsIs(s);  // nullable, under ANSI_PADDING OFF: stored and read as given (E22)
+			}
 		} else {
 			StorePadded(s, s.c.xtype == XTYPE_CHAR ? 0x20 : 0, s.c.length);
 		}
@@ -954,7 +983,8 @@ CD_INLINE void CdRow::RebuildFromPage(const PageCompression &page, const CdValue
 		page.has_anchor && index < page.anchor.column_count && page.anchor.values[index].code != CD_NULL
 			? &page.anchor.values[index]
 			: nullptr;
-	if (anchor && (anchor->complex || anchor->code == CD_SYMBOL)) {
+	// A bit = 1 anchor (code 11) has no bytes, so a value EMPTY under it would read as a 0: not seen, refused.
+	if (anchor && (anchor->complex || anchor->code == CD_SYMBOL || anchor->code == CD_BIT_ONE)) {
 		RefuseNumber(layout.table, c.name, " has an anchor value the reader does not know (code ", anchor->code, ")");
 	}
 	const uint8_t *anchor_data = anchor ? page.anchor.data + anchor->offset : nullptr;

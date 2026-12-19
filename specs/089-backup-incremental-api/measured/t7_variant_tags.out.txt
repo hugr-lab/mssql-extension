@@ -1,0 +1,178 @@
+
+=== 1. each value written alone (a column of one tag)
+     time(7)                                  refused: Invalid Input Error: Can't convert VARIANT of type 'TIME_NANOS' to Parquet VARIANT
+     datetime2(0)                             refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_SEC' to Parquet VARIANT
+     datetime2(1-3)                           refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_MILIS' to Parquet VARIANT
+     json integer 2^63                        refused: Invalid Input Error: Type UINT64 with value 9223372036854775808 can't be cast because the 
+     json integer 2^64-1                      refused: Invalid Input Error: Type UINT64 with value 18446744073709551615 can't be cast because the
+  inline=0, as written:
+     bit                                      BOOL_TRUE              -> BOOL_TRUE             
+     tinyint                                  UINT8                  -> INT16                    <-- tag differs
+     smallint                                 INT16                  -> INT16                 
+     int                                      INT32                  -> INT32                 
+     bigint                                   INT64                  -> INT64                 
+     real                                     FLOAT                  -> FLOAT                 
+     float                                    DOUBLE                 -> DOUBLE                
+     decimal(9,2)                             DECIMAL(9, 2)          -> DECIMAL(9, 2)         
+     smallmoney                               DECIMAL(10, 4)         -> DECIMAL(10, 4)        
+     decimal(18,4)                            DECIMAL(18, 4)         -> DECIMAL(18, 4)        
+     money                                    DECIMAL(19, 4)         -> DECIMAL(19, 4)        
+     decimal(25,3)                            DECIMAL(25, 3)         -> DECIMAL(25, 3)        
+     decimal(38,0)                            DECIMAL(38, 0)         -> DECIMAL(38, 0)        
+     nvarchar                                 VARCHAR                -> VARCHAR               
+     varbinary                                BLOB                   -> BLOB                  
+     uniqueidentifier                         UUID                   -> UUID                  
+     date                                     DATE                   -> DATE                  
+     time(0-6)                                TIME_MICROS            -> TIME_MICROS           
+     datetime, smalldatetime, datetime2(4-6)  TIMESTAMP_MICROS       -> TIMESTAMP_MICROS      
+     datetime2(7)                             TIMESTAMP_NANOS        -> TIMESTAMP_NANOS       
+     datetimeoffset(0-6)                      TIMESTAMP_MICROS_TZ    -> TIMESTAMP_MICROS_TZ   
+     datetimeoffset(7)                        TIMESTAMP_NANOS_TZ     -> TIMESTAMP_NANOS_TZ    
+     json integer >= 0                        UINT64                 -> INT64                    <-- tag differs
+     json integer 2^63-1                      UINT64                 -> INT64                    <-- tag differs
+     retag of 2^63..2^64-1                    DECIMAL(20, 0)         -> DECIMAL(20, 0)        
+     time(7)                                  refused: Invalid Input Error: Can't convert VARIANT of type 'TIME_NANOS' to Parquet VARIANT
+     datetime2(0)                             refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_SEC' to Parquet VARIANT
+     datetime2(1-3)                           refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_MILIS' to Parquet VARIANT
+     datetimeoffset(7)                        refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_NANOS_TZ' to Parquet VARIANT
+     json integer 2^63                        refused: Invalid Input Error: Type UINT64 with value 9223372036854775808 can't be cast because the 
+     json integer 2^64-1                      refused: Invalid Input Error: Type UINT64 with value 18446744073709551615 can't be cast because the
+  inline=1000, as written:
+     bit                                      BOOL_TRUE              -> BOOL_TRUE             
+     tinyint                                  UINT8                  -> UINT8                 
+     smallint                                 INT16                  -> INT16                 
+     int                                      INT32                  -> INT32                 
+     bigint                                   INT64                  -> INT64                 
+     real                                     FLOAT                  -> FLOAT                 
+     float                                    DOUBLE                 -> DOUBLE                
+     decimal(9,2)                             DECIMAL(9, 2)          -> DECIMAL(9, 2)         
+     smallmoney                               DECIMAL(10, 4)         -> DECIMAL(10, 4)        
+     decimal(18,4)                            DECIMAL(18, 4)         -> DECIMAL(18, 4)        
+     money                                    DECIMAL(19, 4)         -> DECIMAL(19, 4)        
+     decimal(25,3)                            DECIMAL(25, 3)         -> DECIMAL(25, 3)        
+     decimal(38,0)                            DECIMAL(38, 0)         -> DECIMAL(38, 0)        
+     nvarchar                                 VARCHAR                -> VARCHAR               
+     varbinary                                BLOB                   -> BLOB                  
+     uniqueidentifier                         UUID                   -> UUID                  
+     date                                     DATE                   -> DATE                  
+     time(0-6)                                TIME_MICROS            -> TIME_MICROS           
+     datetime, smalldatetime, datetime2(4-6)  TIMESTAMP_MICROS       -> TIMESTAMP_MICROS      
+     datetime2(7)                             TIMESTAMP_NANOS        -> TIMESTAMP_NANOS       
+     datetimeoffset(0-6)                      TIMESTAMP_MICROS_TZ    -> TIMESTAMP_MICROS_TZ   
+     json integer >= 0                        UINT64                 -> UINT64                
+     json integer 2^63-1                      UINT64                 -> UINT64                
+     retag of 2^63..2^64-1                    DECIMAL(20, 0)         -> DECIMAL(20, 0)        
+  inline=1000, after a flush:
+     bit                                      BOOL_TRUE              -> BOOL_TRUE             
+     tinyint                                  UINT8                  -> INT16                    <-- tag differs
+     smallint                                 INT16                  -> INT16                 
+     int                                      INT32                  -> INT32                 
+     bigint                                   INT64                  -> INT64                 
+     real                                     FLOAT                  -> FLOAT                 
+     float                                    DOUBLE                 -> DOUBLE                
+     decimal(9,2)                             DECIMAL(9, 2)          -> DECIMAL(3, 2)            <-- tag differs
+     smallmoney                               DECIMAL(10, 4)         -> DECIMAL(8, 4)            <-- tag differs
+     decimal(18,4)                            DECIMAL(18, 4)         -> DECIMAL(18, 4)        
+     money                                    DECIMAL(19, 4)         -> DECIMAL(38, 4)           <-- tag differs
+     decimal(25,3)                            DECIMAL(25, 3)         -> DECIMAL(38, 3)           <-- tag differs
+     decimal(38,0)                            DECIMAL(38, 0)         -> DECIMAL(38, 0)        
+     nvarchar                                 VARCHAR                -> VARCHAR               
+     varbinary                                BLOB                   -> BLOB                  
+     uniqueidentifier                         UUID                   -> UUID                  
+     date                                     DATE                   -> DATE                  
+     time(0-6)                                TIME_MICROS            -> TIME_MICROS           
+     datetime, smalldatetime, datetime2(4-6)  TIMESTAMP_MICROS       -> TIMESTAMP_MICROS      
+     datetime2(7)                             TIMESTAMP_NANOS        -> TIMESTAMP_NANOS       
+     datetimeoffset(0-6)                      TIMESTAMP_MICROS_TZ    -> TIMESTAMP_MICROS_TZ   
+     json integer >= 0                        UINT64                 -> INT64                    <-- tag differs
+     json integer 2^63-1                      UINT64                 -> INT64                    <-- tag differs
+     retag of 2^63..2^64-1                    DECIMAL(20, 0)         -> DECIMAL(38, 0)           <-- tag differs
+
+=== 2. the values written together (a sql_variant column), and each refused tag beside an INT32
+     beside an INT32, time(7)                      refused: Invalid Input Error: Can't convert VARIANT of type 'TIME_NANOS' to Parquet VARIA
+     beside an INT32, datetime2(0)                 refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_SEC' to Parquet VA
+     beside an INT32, datetime2(1-3)               refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_MILIS' to Parquet 
+     beside an INT32, datetimeoffset(7)            refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_NANOS_TZ' to Parqu
+     beside an INT32, json integer 2^63            refused: Invalid Input Error: Type UINT64 with value 9223372036854775808 can't be cast be
+     beside an INT32, json integer 2^64-1          refused: Invalid Input Error: Type UINT64 with value 18446744073709551615 can't be cast b
+  inline=0, the other 24 written together, as written:
+     bit                                      BOOL_TRUE              -> BOOL_TRUE             
+     tinyint                                  UINT8                  -> INT16                    <-- tag differs
+     smallint                                 INT16                  -> INT16                 
+     int                                      INT32                  -> INT32                 
+     bigint                                   INT64                  -> INT64                 
+     real                                     FLOAT                  -> FLOAT                 
+     float                                    DOUBLE                 -> DOUBLE                
+     decimal(9,2)                             DECIMAL(9, 2)          -> DECIMAL(3, 2)            <-- tag differs
+     smallmoney                               DECIMAL(10, 4)         -> DECIMAL(8, 4)            <-- tag differs
+     decimal(18,4)                            DECIMAL(18, 4)         -> DECIMAL(18, 4)        
+     money                                    DECIMAL(19, 4)         -> DECIMAL(38, 4)           <-- tag differs
+     decimal(25,3)                            DECIMAL(25, 3)         -> DECIMAL(38, 3)           <-- tag differs
+     decimal(38,0)                            DECIMAL(38, 0)         -> DECIMAL(38, 0)        
+     nvarchar                                 VARCHAR                -> VARCHAR               
+     varbinary                                BLOB                   -> BLOB                  
+     uniqueidentifier                         UUID                   -> UUID                  
+     date                                     DATE                   -> DATE                  
+     time(0-6)                                TIME_MICROS            -> TIME_MICROS           
+     datetime, smalldatetime, datetime2(4-6)  TIMESTAMP_MICROS       -> TIMESTAMP_MICROS      
+     datetime2(7)                             TIMESTAMP_NANOS        -> TIMESTAMP_NANOS       
+     datetimeoffset(0-6)                      TIMESTAMP_MICROS_TZ    -> TIMESTAMP_MICROS_TZ   
+     json integer >= 0                        UINT64                 -> INT64                    <-- tag differs
+     json integer 2^63-1                      UINT64                 -> INT64                    <-- tag differs
+     retag of 2^63..2^64-1                    DECIMAL(20, 0)         -> DECIMAL(38, 0)           <-- tag differs
+     beside an INT32, time(7)                      refused: Invalid Input Error: Can't convert VARIANT of type 'TIME_NANOS' to Parquet VARIA
+     beside an INT32, datetime2(0)                 refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_SEC' to Parquet VA
+     beside an INT32, datetime2(1-3)               refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_MILIS' to Parquet 
+     beside an INT32, datetimeoffset(7)            refused: Invalid Input Error: Can't convert VARIANT of type 'TIMESTAMP_NANOS_TZ' to Parqu
+     beside an INT32, json integer 2^63            refused: Invalid Input Error: Type UINT64 with value 9223372036854775808 can't be cast be
+     beside an INT32, json integer 2^64-1          refused: Invalid Input Error: Type UINT64 with value 18446744073709551615 can't be cast b
+  inline=1000, the other 24 written together, as written:
+     bit                                      BOOL_TRUE              -> BOOL_TRUE             
+     tinyint                                  UINT8                  -> UINT8                 
+     smallint                                 INT16                  -> INT16                 
+     int                                      INT32                  -> INT32                 
+     bigint                                   INT64                  -> INT64                 
+     real                                     FLOAT                  -> FLOAT                 
+     float                                    DOUBLE                 -> DOUBLE                
+     decimal(9,2)                             DECIMAL(9, 2)          -> DECIMAL(9, 2)         
+     smallmoney                               DECIMAL(10, 4)         -> DECIMAL(10, 4)        
+     decimal(18,4)                            DECIMAL(18, 4)         -> DECIMAL(18, 4)        
+     money                                    DECIMAL(19, 4)         -> DECIMAL(19, 4)        
+     decimal(25,3)                            DECIMAL(25, 3)         -> DECIMAL(25, 3)        
+     decimal(38,0)                            DECIMAL(38, 0)         -> DECIMAL(38, 0)        
+     nvarchar                                 VARCHAR                -> VARCHAR               
+     varbinary                                BLOB                   -> BLOB                  
+     uniqueidentifier                         UUID                   -> UUID                  
+     date                                     DATE                   -> DATE                  
+     time(0-6)                                TIME_MICROS            -> TIME_MICROS           
+     datetime, smalldatetime, datetime2(4-6)  TIMESTAMP_MICROS       -> TIMESTAMP_MICROS      
+     datetime2(7)                             TIMESTAMP_NANOS        -> TIMESTAMP_NANOS       
+     datetimeoffset(0-6)                      TIMESTAMP_MICROS_TZ    -> TIMESTAMP_MICROS_TZ   
+     json integer >= 0                        UINT64                 -> UINT64                
+     json integer 2^63-1                      UINT64                 -> UINT64                
+     retag of 2^63..2^64-1                    DECIMAL(20, 0)         -> DECIMAL(20, 0)        
+  inline=1000, after a flush:
+     bit                                      BOOL_TRUE              -> BOOL_TRUE             
+     tinyint                                  UINT8                  -> INT16                    <-- tag differs
+     smallint                                 INT16                  -> INT16                 
+     int                                      INT32                  -> INT32                 
+     bigint                                   INT64                  -> INT64                 
+     real                                     FLOAT                  -> FLOAT                 
+     float                                    DOUBLE                 -> DOUBLE                
+     decimal(9,2)                             DECIMAL(9, 2)          -> DECIMAL(3, 2)            <-- tag differs
+     smallmoney                               DECIMAL(10, 4)         -> DECIMAL(8, 4)            <-- tag differs
+     decimal(18,4)                            DECIMAL(18, 4)         -> DECIMAL(18, 4)        
+     money                                    DECIMAL(19, 4)         -> DECIMAL(38, 4)           <-- tag differs
+     decimal(25,3)                            DECIMAL(25, 3)         -> DECIMAL(38, 3)           <-- tag differs
+     decimal(38,0)                            DECIMAL(38, 0)         -> DECIMAL(38, 0)        
+     nvarchar                                 VARCHAR                -> VARCHAR               
+     varbinary                                BLOB                   -> BLOB                  
+     uniqueidentifier                         UUID                   -> UUID                  
+     date                                     DATE                   -> DATE                  
+     time(0-6)                                TIME_MICROS            -> TIME_MICROS           
+     datetime, smalldatetime, datetime2(4-6)  TIMESTAMP_MICROS       -> TIMESTAMP_MICROS      
+     datetime2(7)                             TIMESTAMP_NANOS        -> TIMESTAMP_NANOS       
+     datetimeoffset(0-6)                      TIMESTAMP_MICROS_TZ    -> TIMESTAMP_MICROS_TZ   
+     json integer >= 0                        UINT64                 -> INT64                    <-- tag differs
+     json integer 2^63-1                      UINT64                 -> INT64                    <-- tag differs
+     retag of 2^63..2^64-1                    DECIMAL(20, 0)         -> DECIMAL(38, 0)           <-- tag differs

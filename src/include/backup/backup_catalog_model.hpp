@@ -148,6 +148,19 @@ struct CatalogColumn {
 	ModuleDefinition definition;
 };
 
+//! A clustered columnstore's rowgroup (spec 088: syscsrowgroups, columnstore/cs_catalog).
+struct CatalogRowgroup {
+	static constexpr size_t NO_LAYOUT = static_cast<size_t>(-1);
+	int32_t id = 0;
+	uint8_t state = 0;		   // status & 0xFF: 0 invisible, 1 open, 2 closed, 3 compressed, 4 tombstone
+	int64_t rows = 0;		   // a compressed one's rows, its delta store's rcrows for one that has one
+	uint64_t delta_store = 0;  // ds_hobtid: an OPEN / CLOSED / TOMBSTONE one's delta store rowset, 0 none
+	//! An OPEN / CLOSED one's delta store layout (spec 088 task 6), an index into CatalogTable::layouts, checked as a
+	//! partition's is (declared types, unpadded columns, added columns' defaults); NO_LAYOUT for any other, and for
+	//! one whose layout failed its checks (the table's reason says why).
+	size_t layout = NO_LAYOUT;
+};
+
 struct CatalogPartition {
 	uint64_t rowset_id = 0;
 	int32_t partition_number = 0;
@@ -161,8 +174,18 @@ struct CatalogPartition {
 	int16_t filegroup_id = 0;  // its in-row unit's (= the scheme's destination, E7)
 	std::string filegroup;	   // its name (sysclsobjs class 31), "" when not listed
 	//! Its layout, an index into CatalogTable::layouts (CatalogTable::Layout); only when the table is
-	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH).
+	//! decodable. Rows are decoded per rowset: partitions may differ (in compression, after a SWITCH). A clustered
+	//! columnstore's partition has none (its rowset is no rowstore: CatalogTable::Layout refuses it), its delta
+	//! stores theirs (CatalogRowgroup::layout).
 	size_t layout = 0;
+	//! A clustered columnstore's rowgroups, by id (spec 088); empty for any other table.
+	std::vector<CatalogRowgroup> rowgroups;
+	//! A clustered columnstore's delete bitmap (sysrowsets ownertype 2, 0 none) and its layout, an index into
+	//! CatalogTable::layouts: its own two int columns, (rowgroup, tuple), its key (spec 090 PR 4: restore mode redoes
+	//! and undoes its PAGE-compressed records by it). CatalogRowgroup::NO_LAYOUT for none, or one whose layout could
+	//! not be had -- not the table's reason: the scan reads the bitmap as it always has; restore mode guards it.
+	uint64_t delete_bitmap = 0;
+	size_t delete_bitmap_layout = CatalogRowgroup::NO_LAYOUT;
 };
 
 //! A partition function's boundary as sysobjvalues holds it: a sql_variant, or NULL (a legal
@@ -286,9 +309,11 @@ struct CatalogModel {
 };
 
 //! A type as T-SQL declares it: a system type with its length, precision or scale (nchar / nvarchar
-//! counted in characters); an alias or a CLR type by its own name.
+//! counted in characters); an alias or a CLR type by its own name. `user_type_id` tells SQL Server 2025's
+//! vector (255), written `vector(n)`, from an alias type that is only named vector (review of #652): no
+//! default, so a caller says which type it describes (0: a system type, or a type that cannot be a vector).
 std::string SqlTypeText(const std::string &type_name, const std::string &system_type_name, uint8_t system_type_id,
-						int16_t max_length, uint8_t precision, uint8_t scale);
+						int16_t max_length, uint8_t precision, uint8_t scale, int32_t user_type_id);
 
 //! The most bytes of one module's text the catalog reads (a view's definition is nvarchar(max)).
 static constexpr uint64_t MAX_MODULE_TEXT_BYTES = 64ull << 20;
@@ -383,16 +408,21 @@ struct CatalogScope {
 //! Sets each column's duckdb_name (CatalogColumn), in the table's order.
 void AssignDuckDBNames(std::vector<CatalogColumn> &columns);
 
+//! Spec 097 task 5 (the second review of #725): the base tables the model warms in one round before it reads them --
+//! sysobjvalues where the scope needs the modules' texts, syscsrowgroups where it describes a columnstore, and where
+//! `classes` (sysclsobjs) lists a partition scheme the partitioning tables ReadPartitionCatalog reads then
+//! (sysobjvalues, systypedsubobjs, syssingleobjrefs, sysiscols).
+std::vector<std::string> ModelWarmTables(const SystemTable &classes, bool texts_needed, bool columnstore_needed);
+
 //! The catalog model of the database whose base tables are `tables`, its other system tables read
 //! through `store`. What one object's rows get wrong is named on that object (D13): a table the scan
 //! cannot read -- its schema or a column's type not in the catalog, an added column's default it
 //! cannot use, a feature not read yet -- is listed with `decodable` false and its reason; a
-//! definition that cannot be read is Unreadable with its reason. Coarser than D13 for now: a sparse
-//! column or an unusable default refuses the table, not the column (the scan's column-level refusal
-//! is PR 2d's). A FormatError only for what the model as a whole rests on (a system table missing,
-//! a malformed row of sysclsobjs or sysscalartypes).
-//! Only the tables and views `scope` asks for are described and listed: their columns, layouts,
-//! defaults, partitioning and definitions are the per-object cost; the system tables are read whole.
+//! definition that cannot be read is Unreadable with its reason. Coarser than D13 for now: an unusable
+//! default refuses the table, not the column. A FormatError only for what the model as a whole rests on (a system table
+//! missing, a malformed row of sysclsobjs or sysscalartypes). Only the tables and views `scope` asks for are described
+//! and listed: their columns, layouts, defaults, partitioning and definitions are the per-object cost; the system
+//! tables are read whole.
 CatalogModel BuildCatalogModel(const PageStore &store, const BootstrapTables &tables,
 							   const BoundaryCheck &check = BoundaryCheck(),
 							   const CatalogScope &scope = CatalogScope());

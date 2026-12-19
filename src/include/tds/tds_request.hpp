@@ -18,6 +18,10 @@ struct Request {
 	std::string sql;
 	//! RPCReqBatch: proc id or name, option flags, parameters. Empty for a batch.
 	std::vector<uint8_t> rpc_body;
+	//! Spec 094 P1: the same call with its float32 vector(n) parameters as VECTORTYPE (0xF5), their bytes. A session
+	//! sends it only when the server acknowledged VECTORSUPPORT (TdsConnection::ExecuteRequest); `rpc_body` sends them
+	//! as their JSON text, which the server converts to the declared type. Empty when there is no such parameter.
+	std::vector<uint8_t> rpc_body_vector;
 
 	Request() = default;
 	Request(std::string sql_p) : sql(std::move(sql_p)) {}  // NOLINT: implicit by design
@@ -33,8 +37,17 @@ struct Request {
 		return !rpc_body.empty();
 	}
 
+	//! The RPC body a session sends, given the VECTORSUPPORT version its server acknowledged (0: none):
+	//! `rpc_body_vector` where there is one and the feature was granted, else `rpc_body`; nullptr for a batch.
+	const std::vector<uint8_t> *BodyFor(uint8_t vector_support_version) const {
+		if (!rpc_body_vector.empty() && vector_support_version > 0) {
+			return &rpc_body_vector;
+		}
+		return IsRpc() ? &rpc_body : nullptr;
+	}
+
 	bool operator==(const Request &other) const {
-		return sql == other.sql && rpc_body == other.rpc_body;
+		return sql == other.sql && rpc_body == other.rpc_body && rpc_body_vector == other.rpc_body_vector;
 	}
 };
 

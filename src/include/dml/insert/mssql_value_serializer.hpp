@@ -6,6 +6,13 @@
 #include "duckdb/common/types/vector.hpp"
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 //===----------------------------------------------------------------------===//
 // MSSQLValueSerializer - Thin wrapper around the codec literal layer
@@ -52,31 +59,14 @@ public:
 	// @return Estimated byte size of serialized literal
 	static idx_t EstimateSerializedSize(const Value &value, const LogicalType &type);
 
-	// Wrap an already-rendered literal for a SPATIAL target column, and return
-	// it unchanged for every other column type.
-	//
-	// A DuckDB GEOMETRY vector carries OGC WKB, and the codec renders it as the
-	// `0x<hex>` a varbinary target wants. A `geometry` / `geography` column wants
-	// something else: SQL Server reads a bare binary value for one of those as
-	// its OWN Spatial Type Binary Format, and rejects our WKB with
-	// `24210: Geometry type with an unexpected version of 0 received`. The two
-	// encodings of POINT(3 4) differ in their heads —
-	// WKB `0x01 01000000 <16 bytes>` against internal
-	// `0xe6100000 01 0c <the same 16 bytes>` — so this is a format mismatch, not
-	// a cast the server could do for us. `STGeomFromWKB` is the server-side
-	// reader for the form we have.
-	//
-	// The SRID is the part we cannot know: WKB, which the read path gives
-	// (decoded on the client since spec 093 T5), does not carry one, so a value
-	// that has made the round trip has already lost it (T6 takes it from the
-	// CRS). `geometry` takes 0, the planar "undefined" SRID. `geography`
-	// REFUSES 0 (error 24204) and is given 4326 / WGS 84, which is the only
-	// defensible default and is documented as an assumption rather than a fact
-	// about the data.
-	//
-	// @param literal   the rendered literal; "NULL" is returned untouched
-	// @param mssql_type the TARGET column's SQL Server type name
-	static string WrapSpatialLiteral(const string &literal, const string &mssql_type);
+	// Spec 093 T6 (DQ-51): the literal of a value for a geometry / geography column -- the MS-SSCLRT bytes the
+	// write kernel builds from the GEOMETRY's WKB (or a BLOB of WKB; with `native`, a BLOB of the server's stored
+	// bytes, as they are), as `CAST(0x<bytes> AS geometry | geography)`: the server takes its own form so (G7) and
+	// stores the same bytes the bulk wire would. NULL for a NULL. Until #515 moves row DML to RPC parameters, where
+	// a UDT-typed parameter takes the bytes with no cast. A value the kernel refuses throws, naming `column`.
+	static string SpatialLiteral(const Value &value, const string &mssql_type, uint32_t srid, bool native,
+								 const string &column,
+								 const shared_ptr<mssql::codec::spatial::SpatialValidator> &validator = nullptr);
 
 	//===----------------------------------------------------------------------===//
 	// Identifier Escaping

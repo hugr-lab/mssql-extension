@@ -1,10 +1,15 @@
 #include "backup/backup_system_tables.hpp"
 
 #include "backup/backup_cd_record.hpp"
+#include "backup/backup_cd_writer.hpp"
 #include "backup/backup_iam.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <initializer_list>
+#include <limits>
+#include <map>
+#include <mutex>
 #include <set>
 
 namespace duckdb {
@@ -99,6 +104,49 @@ uint16_t SlotOffset(const Page &page, uint16_t slot) {
 	return static_cast<uint16_t>(page.bytes[at] | (page.bytes[at + 1] << 8));
 }
 
+// CheckedSlotOffsets' body.
+std::vector<uint16_t> SlotOffsets(const Page &page, const std::string &what, bool cd_records) {
+	if (page.bytes.size() != PAGE_SIZE) {
+		throw FormatError("backup: " + what + " holds " + std::to_string(page.bytes.size()) + " bytes, not a page's " +
+						  std::to_string(PAGE_SIZE));
+	}
+	if (static_cast<size_t>(page.header.slot_count) * 2 + PAGE_HEADER_SIZE > PAGE_SIZE) {
+		throw FormatError("backup: " + what + " has " + std::to_string(page.header.slot_count) +
+						  " slots, more than an 8 KB page holds");
+	}
+	std::vector<uint16_t> by_slot(page.header.slot_count, 0);
+	std::vector<uint16_t> live;
+	live.reserve(page.header.slot_count);
+	for (uint16_t s = 0; s < page.header.slot_count; s++) {
+		const uint16_t offset = SlotOffset(page, s);
+		if (offset >= PAGE_HEADER_SIZE) {
+			by_slot[s] = offset;
+			live.push_back(offset);
+		}
+	}
+	// Two slots at one record would hand it out twice (and a crafted page could alias every slot).
+	std::sort(live.begin(), live.end());
+	if (std::adjacent_find(live.begin(), live.end()) != live.end()) {
+		throw FormatError("backup: " + what + " has two slots pointing to one record");
+	}
+	if (cd_records) {
+		return by_slot;	 // a CD record's end is checked as it is read (CompressedPageRows, the scan)
+	}
+	// Records lie apart: a FixedVar record ends at or before the next record's start (its variable
+	// columns are bounded by the slot array alone otherwise, so one could take the next record's bytes
+	// as its own value; review of #549).
+	for (size_t i = 0; i + 1 < live.size(); i++) {
+		const RecordView record =
+			ReadRecord(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count, live[i], what.c_str());
+		const uint32_t end = static_cast<uint32_t>(live[i]) + record.End();
+		if (record.End() != 0 && end > live[i + 1]) {
+			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(live[i]) +
+							  " that runs past the next record's start (" + std::to_string(live[i + 1]) + ")");
+		}
+	}
+	return by_slot;
+}
+
 //! The rows of a ROW- or PAGE-compressed rowset's page (spec 086): CD records, each value put in its uncompressed
 //! form by CdRow -- the scan's reading -- a PAGE page's symbols and prefixes through its compression information
 //! (header flag 0x80). Ghosts and stubs skipped, as the FixedVar path skips them; `offsets` the live records'
@@ -123,6 +171,9 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 			continue;  // a freed slot
 		}
 		ReadCdRecord(page.bytes.data(), PAGE_SIZE, slot_array, offset, what.c_str(), cd);
+		if (CdRoundTripChecked()) {	 // test-only (spec 090 PR 4c)
+			CheckCdRoundTrip(cd, ci.present ? &ci : nullptr, what.c_str());
+		}
 		auto next = std::upper_bound(offsets.begin(), offsets.end(), offset);
 		if (next != offsets.end() && static_cast<uint32_t>(offset) + cd.end > *next) {
 			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(offset) +
@@ -143,46 +194,22 @@ void CompressedPageRows(const Page &page, const RowsetLayout &layout, const std:
 // rowset's CD ones (CompressedPageRows).
 void PageRows(const Page &page, const RowsetLayout &layout, const std::function<void(const SystemRow &)> &row) {
 	const std::string what = layout.table + " page " + page.header.page_id.ToString();
-	if (page.bytes.size() != PAGE_SIZE) {
-		throw FormatError("backup: " + what + " holds " + std::to_string(page.bytes.size()) + " bytes, not a page's " +
-						  std::to_string(PAGE_SIZE));
-	}
-	if (static_cast<size_t>(page.header.slot_count) * 2 + PAGE_HEADER_SIZE > PAGE_SIZE) {
-		throw FormatError("backup: " + what + " has " + std::to_string(page.header.slot_count) +
-						  " slots, more than an 8 KB page holds");
-	}
-	std::vector<uint16_t> offsets;
-	offsets.reserve(page.header.slot_count);
-	for (uint16_t s = 0; s < page.header.slot_count; s++) {
-		const uint16_t offset = SlotOffset(page, s);
-		if (offset >= PAGE_HEADER_SIZE) {
-			offsets.push_back(offset);
+	const bool cd = layout.compression == 1 || layout.compression == 2;
+	const std::vector<uint16_t> by_slot = SlotOffsets(page, what, cd);
+	if (cd) {
+		std::vector<uint16_t> offsets;
+		for (uint16_t offset : by_slot) {
+			if (offset != 0) {
+				offsets.push_back(offset);
+			}
 		}
-	}
-	// Two slots at one record would hand it out twice (and a crafted page could alias every slot).
-	std::sort(offsets.begin(), offsets.end());
-	if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
-		throw FormatError("backup: " + what + " has two slots pointing to one record");
-	}
-	if (layout.compression == 1 || layout.compression == 2) {
+		std::sort(offsets.begin(), offsets.end());
 		CompressedPageRows(page, layout, offsets, what, row);
 		return;
 	}
-	// Records lie apart: a FixedVar record ends at or before the next record's start (its variable
-	// columns are bounded by the slot array alone otherwise, so one could take the next record's bytes
-	// as its own value; review of #549).
-	for (size_t i = 0; i + 1 < offsets.size(); i++) {
-		const RecordView record =
-			ReadRecord(page.bytes.data(), PAGE_SIZE, PAGE_SIZE - 2u * page.header.slot_count, offsets[i], what.c_str());
-		const uint32_t end = static_cast<uint32_t>(offsets[i]) + record.End();
-		if (record.End() != 0 && end > offsets[i + 1]) {
-			throw FormatError("backup: " + what + " has a record at offset " + std::to_string(offsets[i]) +
-							  " that runs past the next record's start (" + std::to_string(offsets[i + 1]) + ")");
-		}
-	}
 	SystemRow out;
 	for (uint16_t s = 0; s < page.header.slot_count; s++) {
-		if (SlotOffset(page, s) < PAGE_HEADER_SIZE) {
+		if (by_slot[s] == 0) {
 			continue;  // a freed slot
 		}
 		const RecordView record = ReadSlot(page.bytes.data(), PAGE_SIZE, page.header.slot_count, s, what.c_str());
@@ -199,10 +226,120 @@ void PageRows(const Page &page, const RowsetLayout &layout, const std::function<
 // The live level-0 data pages of `unit`'s IAM chain, each handed to `page_fn`; `table` names it.
 void ForEachDataPage(const PageStore &store, const SysAllocUnit &unit, const std::string &table,
 					 const std::function<void(const Page &)> &page_fn) {
+	const std::vector<PagePointer> pages = UnitPages(store, unit);
+	// Spec 097 D8: an extent read once (the chain lists an extent's pages together), its pages taken from it -- a
+	// container block decoded once, not per page --, the extents read side by side a window at a time (RunSideBySide:
+	// DuckDB's ASYNC pool; over a remote file each its own fetch, where they followed one another: the open's and a
+	// columnstore's metadata 0.2 s a page at 100 ms), then handed over in the chain's order. An extent's error is
+	// raised where its pages come, as the read one after another raised it.
+	struct Run {
+		uint16_t file;
+		uint32_t first;
+		size_t from;
+		size_t to;	// its pages in `pages`: [from, to)
+	};
+	std::vector<Run> runs;
+	for (size_t i = 0; i < pages.size(); i++) {
+		const uint32_t first = pages[i].page - pages[i].page % PAGES_PER_EXTENT;
+		if (runs.empty() || runs.back().file != pages[i].file || runs.back().first != first) {
+			runs.push_back(Run{pages[i].file, first, i, i + 1});
+		} else {
+			runs.back().to = i + 1;
+		}
+	}
+	// Spec 090 over recovered pages: a page the tail last laid out for no rows -- an index's interior page a split
+	// laid out (the oracle's ddl_window: a catalog table's) -- that recovery holds no state of is passed over, as a
+	// recovered table's scan passes it (RecoveredPages::rowless), and so is any of a catalog table read as copied
+	// (`as_copied`, as the copy's catalog is read). Any other page with no state and no copy of its own is refused:
+	// passed over, its rows would be missing from the final catalog (review of PR 2). A page that does not decrypt is
+	// no such page.
+	const RecoveredPages *recovered = store.Recovered();
+	if (recovered) {
+		auto u = recovered->Meta().unrecovered.find(unit.auid);
+		if (u != recovered->Meta().unrecovered.end()) {
+			throw FormatError("backup: the catalog table " + table + " could not be recovered (" + u->second +
+							  "): the final catalog would hold its rows as copied beside recovered ones");
+		}
+	}
+	const bool as_copied = recovered && recovered->Meta().as_copied.count(unit.auid);
+	// A FormatError, not a pending page's: the recovered pages do not change, so the recovery keeps it.
+	auto passed_over = [&](const PagePointer &at, const FormatError &e) {
+		if (!as_copied && !recovered->Meta().rowless.count(RecoveredPages::Key(at.file, at.page))) {
+			throw FormatError("backup: " + table + ": page " + at.ToString() +
+							  " holds rows of it that recovery has no state of (" + e.what() + ")");
+		}
+		return false;
+	};
+	auto read_in = [&](const ExtentCopy &extent, const PagePointer &at, Page &out) {
+		if (!recovered) {
+			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
+		}
+		try {
+			return ReadUnitDataPageIn(store, extent, unit, at, table, out);
+		} catch (UnreadablePageError &) {
+			throw;
+		} catch (PendingPageError &e) {
+			return passed_over(at, e);
+		} catch (ZeroCopyError &e) {
+			return passed_over(at, e);
+		}
+	};
+	constexpr size_t WINDOW = 32;  // extents: 2 MB of pages held at once
 	Page page;
-	for (const PagePointer &at : UnitPages(store, unit)) {
-		if (ReadUnitDataPage(store, unit, at, table, page)) {
-			page_fn(page);
+	for (size_t w = 0; w < runs.size(); w += WINDOW) {
+		const size_t n = std::min(WINDOW, runs.size() - w);
+		std::vector<ExtentCopy> copies(n);
+		std::vector<char> live(n, 0);
+		std::vector<std::exception_ptr> errors(n);
+		std::vector<std::function<void()>> jobs;
+		for (size_t k = 0; k < n; k++) {
+			jobs.push_back([&, k]() {
+				const Run &r = runs[w + k];
+				try {
+					live[k] = store.LoadExtent(r.file, pages[r.from].page, copies[k]) ? 1 : 0;
+				} catch (...) {
+					errors[k] = std::current_exception();
+				}
+			});
+		}
+		RunSideBySide(jobs);
+		for (size_t k = 0; k < n; k++) {
+			const Run &r = runs[w + k];
+			if (errors[k]) {
+				try {
+					std::rethrow_exception(errors[k]);
+				} catch (FormatError &e) {
+					e.AddContext(" (reading " + table + ")");
+					throw;
+				}
+			}
+			if (live[k]) {
+				for (size_t i = r.from; i < r.to; i++) {
+					if (read_in(copies[k], pages[i], page)) {
+						page_fn(page);
+					}
+				}
+				continue;
+			}
+			// Its first listed page not live: the rest of its pages one at a time, as before.
+			ExtentCopy extent;
+			bool have_extent = false;
+			for (size_t i = r.from + 1; i < r.to; i++) {
+				if (!have_extent) {
+					try {
+						if (!store.LoadExtent(pages[i].file, pages[i].page, extent)) {
+							continue;  // not live
+						}
+					} catch (FormatError &e) {
+						e.AddContext(" (reading " + table + ")");
+						throw;
+					}
+					have_extent = true;
+				}
+				if (read_in(extent, pages[i], page)) {
+					page_fn(page);
+				}
+			}
 		}
 	}
 }
@@ -294,6 +431,10 @@ uint16_t DecimalBytes(const PhysicalColumn &c, const std::string &table) {
 }
 
 }  // namespace
+
+std::vector<uint16_t> CheckedSlotOffsets(const Page &page, const std::string &what, bool cd_records) {
+	return SlotOffsets(page, what, cd_records);
+}
 
 uint16_t PhysicalColumn::FixedLength(const std::string &table) const {
 	const FixedWidth width = FixedWidthOf(xtype);
@@ -413,10 +554,186 @@ RowLocation ForwardedFrom(const RecordView &record, const std::string &table) {
 	return at;
 }
 
-ValueRef LocateValue(const RecordView &record, size_t var_count, const RowsetLayout &layout, size_t k) {
+void IndexSparse(RowsetLayout &layout) {
+	layout.sparse = false;
+	layout.var_null_bits.clear();
+	layout.sparse_hbcolids.clear();
+	for (const auto &c : layout.columns) {
+		layout.sparse = layout.sparse || c.Sparse();
+		if (c.Sparse()) {
+			layout.sparse_hbcolids.push_back(c.hbcolid);
+		}
+		if (c.offset < 0) {
+			const size_t i = static_cast<size_t>(-static_cast<int32_t>(c.offset)) - 1;
+			if (layout.var_null_bits.size() <= i) {
+				layout.var_null_bits.resize(i + 1, 0);
+			}
+			// The uniquifier is not stored when it is 0, whatever its null bit says (a uniquifier is 4 bytes, not
+			// complex: the vector's tag tells them apart).
+			layout.var_null_bits[i] = c.Uniquifier() ? 0 : c.null_bit;
+		}
+	}
+	std::sort(layout.sparse_hbcolids.begin(), layout.sparse_hbcolids.end());
+}
+
+namespace {
+
+constexpr uint16_t SPARSE_VECTOR_TAG = 0x0005;
+constexpr size_t SPARSE_VECTOR_HEADER = 4;	 // the tag, the count
+constexpr uint16_t ROOT_POINTER_BYTES = 16;	 // a pointer to a LOB root record (E21)
+
+// Variable index `i`'s regular column holds a value in `record`: its null bit says so (a column added after
+// the record, past its column count, holds none; a record without a null bitmap holds every column).
+bool VarHoldsValue(const RecordView &record, const RowsetLayout &layout, size_t i) {
+	const uint16_t bit = layout.var_null_bits[i];
+	if (bit == 0) {
+		return false;  // no column at this index
+	}
+	if (!record.HasNullBitmap()) {
+		return true;
+	}
+	return bit <= record.column_count && !record.IsNull(bit - 1);
+}
+
+uint16_t SparseU16(const uint8_t *data, size_t at) {
+	return static_cast<uint16_t>(data[at] | (data[at + 1] << 8));
+}
+
+}  // namespace
+
+SparseVector FindSparseVector(const RecordView &record, size_t var_count, const RowsetLayout &layout) {
+	SparseVector s;
+	if (!layout.sparse || var_count == 0) {
+		return s;
+	}
+	// The vector follows every regular variable column stored (E24: with r1 and r2 NULL it is variable column 0,
+	// with both set column 2), so it can only be the last one.
+	const size_t last = var_count - 1;
+	const uint16_t start = record.VarStart(last);
+	const uint16_t size = static_cast<uint16_t>(record.VarEnd(last) - start);
+	const uint8_t *data = record.data + start;
+	const bool tagged =
+		record.VarComplex(last) && size >= SPARSE_VECTOR_HEADER && SparseU16(data, 0) == SPARSE_VECTOR_TAG;
+	if (!tagged) {
+		if (last < layout.var_null_bits.size()) {
+			return s;  // a regular column's value or NULL, kept: no vector
+		}
+		throw FormatError("backup: the record of " + layout.table + " at offset " + std::to_string(record.offset) +
+						  " has a variable column past its table's that is not a sparse vector");
+	}
+	// Tagged, it is the vector whatever the null bitmap says of the regular column at its index: an empty value
+	// ('', N'', 0x) closing the regular ones is not stored, as a NULL is not, and the vector takes its index
+	// (review of #626, fixture sparse.sql; so does a uniquifier of 0). A regular column's complex form starts with
+	// kind 2 or 4 (E24); a 16-byte root pointer (text / ntext / image, and a MAX type or xml under `large value
+	// types out of row`, E21) with its blob id, whose low 16 bits were 0 in every value (E21). Where the bitmap
+	// says that column holds a value, the vector must also be whole by stricter checks -- every id a sparse
+	// column's of the layout, its last value ending at its end --, else, when it is a root pointer's 16 bytes, it
+	// is that column; any other size is a damaged vector, refused by name (review of #626: read as no vector, the
+	// row's sparse columns were NULL with nothing said).
+	const bool regular_here = last < layout.var_null_bits.size() && VarHoldsValue(record, layout, last);
+	const uint16_t count = SparseU16(data, 2);
+	const size_t values = SPARSE_VECTOR_HEADER + 4 * static_cast<size_t>(count);
+	std::string why;
+	if (count == 0 || values > size) {
+		why = "of " + std::to_string(count) + " columns in " + std::to_string(size) + " bytes";
+	}
+	size_t previous_end = values;
+	for (size_t i = 0; why.empty() && i < count; i++) {
+		if (i > 0 &&
+			SparseU16(data, SPARSE_VECTOR_HEADER + 2 * i) <= SparseU16(data, SPARSE_VECTOR_HEADER + 2 * (i - 1))) {
+			why = "whose column ids do not ascend";
+			break;
+		}
+		const size_t end = SparseU16(data, SPARSE_VECTOR_HEADER + 2 * (count + i)) & 0x7FFF;
+		if (end < previous_end || end > size) {
+			why = "whose value " + std::to_string(i) + " ends at " + std::to_string(end) + ", outside " +
+				  std::to_string(previous_end) + " to " + std::to_string(size);
+			break;
+		}
+		if (regular_here && !std::binary_search(layout.sparse_hbcolids.begin(), layout.sparse_hbcolids.end(),
+												static_cast<int32_t>(SparseU16(data, SPARSE_VECTOR_HEADER + 2 * i)))) {
+			why = "whose column id " + std::to_string(SparseU16(data, SPARSE_VECTOR_HEADER + 2 * i)) +
+				  " is no sparse column's";
+			break;
+		}
+		previous_end = end;
+	}
+	if (why.empty() && regular_here && previous_end != size) {
+		why = "whose values end at " + std::to_string(previous_end) + ", not at its end " + std::to_string(size);
+	}
+	if (!why.empty()) {
+		if (regular_here && size == ROOT_POINTER_BYTES) {
+			return s;
+		}
+		throw FormatError("backup: the record of " + layout.table + " at offset " + std::to_string(record.offset) +
+						  " has a sparse vector " + why);
+	}
+	s.data = data;
+	s.size = size;
+	s.count = count;
+	return s;
+}
+
+ValueRef SparseVector::Find(int32_t hbcolid) const {
+	ValueRef v;
+	if (!data || hbcolid < 0 || hbcolid > 0xFFFF) {
+		return v;
+	}
+	// The ids ascend (checked by FindSparseVector): a binary search.
+	size_t lo = 0;
+	size_t hi = count;
+	while (lo < hi) {
+		const size_t mid = (lo + hi) / 2;
+		const uint16_t id = SparseU16(data, SPARSE_VECTOR_HEADER + 2 * mid);
+		if (id == hbcolid) {
+			const size_t ends = SPARSE_VECTOR_HEADER + 2 * static_cast<size_t>(count);
+			const uint16_t raw = SparseU16(data, ends + 2 * mid);
+			const size_t start =
+				mid == 0 ? ends + 2 * static_cast<size_t>(count) : SparseU16(data, ends + 2 * (mid - 1)) & 0x7FFF;
+			v.state = (raw & 0x8000) ? ValueState::OffRow : ValueState::Inline;
+			v.data = data + start;
+			v.size = static_cast<uint32_t>((raw & 0x7FFF) - start);
+			return v;
+		}
+		if (id < hbcolid) {
+			lo = mid + 1;
+		} else {
+			hi = mid;
+		}
+	}
+	return v;
+}
+
+ValueRef LocateValue(const RecordView &record, size_t var_count, const SparseVector &sparse, const RowsetLayout &layout,
+					 size_t k) {
 	const PhysicalColumn &c = layout.columns[k];
 	ValueRef v;
 	if (c.Dropped()) {
+		return v;
+	}
+	if (c.Sparse()) {
+		// No null bit, no place of its own: the vector's entry of its hbcolid (E24), absent = NULL. An entry
+		// of a dropped column's hbcolid (DROP SPARSE, a dropped column) is never asked for.
+		v = sparse.Find(c.hbcolid);
+		// A type the reader does not know is read as its bytes, as at a variable index; a fixed one it knows has
+		// its whole width.
+		const bool fixed = KnownFixedXtype(c.xtype);
+		if (v.state == ValueState::OffRow && fixed) {
+			throw FormatError("backup: " + layout.table + "." + c.name + ", a sparse " + XtypeName(c.xtype) +
+							  ", is off row in the record at offset " + std::to_string(record.offset));
+		}
+		if (v.state == ValueState::Inline && fixed) {
+			// A fixed type's entry is its whole width (E24: a bit one byte, a char padded), which the stager's
+			// fixed arms copy without a test.
+			const uint16_t width = c.FixedLength(layout.table);
+			if (v.size != width) {
+				throw FormatError("backup: " + layout.table + "." + c.name + "'s sparse entry is " +
+								  std::to_string(v.size) + " bytes, where its type takes " + std::to_string(width));
+			}
+		}
+		if (v.state == ValueState::Inline) {
+			v.size = c.Unpadded(v.data, v.size);
+		}
 		return v;
 	}
 	if (record.HasNullBitmap() && c.null_bit > record.column_count) {
@@ -475,7 +792,7 @@ ValueRef LocateValue(const RecordView &record, size_t var_count, const RowsetLay
 }
 
 std::vector<SystemValue> DecodeRecord(const RecordView &record, const RowsetLayout &layout) {
-	return DecodeRow(RowRecord::Fixed(record, RowVarCount(record, layout.table)), layout);
+	return DecodeRow(RowRecord::Fixed(record, layout), layout);
 }
 
 std::vector<SystemValue> DecodeRow(const RowRecord &row, const RowsetLayout &layout) {
@@ -758,10 +1075,19 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 		c.status = r.status;
 		c.offset = r.offset;
 		c.null_bit = r.null_bit;
-		c.bit_position = r.bit_position;
+		// A sparse bit is a byte of its own in its entry (E24: bitpos 0 measured): no position to shift by.
+		c.bit_position = (r.status & 0x100) ? 0 : r.bit_position;
 		c.ordkey = r.ordkey;
-		if (!c.Dropped() && !c.Uniquifier()) {
+		// A columnstore's own rowsets (spec 088 task 6): a delete bitmap's (ownertype 2) columns are its
+		// (rowgroup, tuple), no column of the table; a delta store's (ownertype 3) rscolid 0 is its hidden key, its
+		// others the table's columns by colid -- a TOMBSTONE's kept as it was, a column dropped since not marked
+		// (measured: cs_basic's gone): unnamed, which no reader of the table's columns takes.
+		if (!c.Dropped() && !c.Uniquifier() && base.owner_type != 2) {
 			auto named = column_index_.find(std::make_pair(object_id, r.rscolid));
+			if (named == column_index_.end() && base.owner_type == 3) {
+				layout.columns.push_back(std::move(c));
+				continue;
+			}
 			if (named == column_index_.end()) {
 				throw FormatError("backup: " + name + "'s physical column " + std::to_string(r.rscolid) +
 								  " has no column in syscolpars");
@@ -773,20 +1099,195 @@ RowsetLayout BootstrapTables::LayoutOf(int32_t object_id, const SysRowset &base)
 	if (layout.columns.empty()) {
 		throw FormatError("backup: " + name + "'s base rowset has no column in sysrscols");
 	}
+	IndexSparse(layout);
 	return layout;
 }
 
-std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
-	const AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid);
-	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
-	// carries (review of #549), and the list is built once at its size.
-	if (pages.PageCount() > store.PageCapacity()) {
-		throw FormatError("backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
-						  std::to_string(pages.PageCount()) + " pages, more than the backup's " +
-						  std::to_string(store.PageCapacity()));
+//! The model's base tables the bootstrap warms by their object ids, as they are on 2019, 2022 and 2025 (sysseobjvalues,
+//! sysscalartypes, sysclsobjs), the ones every model reads: once an opened backup, where the model is built every
+//! statement.
+static const int32_t BOOTSTRAP_WARMED_IDS[] = {9, 50, 64};
+
+static bool WarmedWithBootstrap(int32_t object_id) {
+	for (const int32_t id : BOOTSTRAP_WARMED_IDS) {
+		if (id == object_id) {
+			return true;
+		}
 	}
-	std::vector<PagePointer> out(pages.single_pages.begin(), pages.single_pages.end());
-	out.reserve(static_cast<size_t>(pages.PageCount()));
+	return false;
+}
+
+//! `jobs` side by side, every error of theirs left to the reads that follow (RunSideBySide lets none escape a job).
+//! Each range a warm-up reads they read too -- but a wrong id's (WarmedWithBootstrap), which no read needs --, so an
+//! error that matters is raised there: a format error named by its table, an interrupt, an internal error, a failed
+//! fetch after the read's own retries. Raised here, a fetch that failed once would fail an open whose read of the
+//! range succeeds, or one that never reads it (the review of #725). Those that are no format error are reported
+//! (ReportWarmUpErrors: the DuckDB layer logs the first that is not I/O, which the reads may not meet again).
+static void RunWarmUp(std::vector<std::function<void()>> &jobs) {
+	std::mutex lock;
+	std::vector<std::exception_ptr> errors;
+	for (auto &job : jobs) {
+		std::function<void()> warm = std::move(job);
+		job = [warm, &lock, &errors]() {
+			try {
+				warm();
+			} catch (FormatError &) {
+				// The table's own read names it.
+			} catch (...) {
+				std::lock_guard<std::mutex> guard(lock);
+				errors.push_back(std::current_exception());
+			}
+		};
+	}
+	RunSideBySide(jobs);
+	ReportWarmUpErrors(errors);
+}
+
+//! The extents `pages` lie in, ascending, each once.
+static std::vector<ExtentId> ExtentsOf(const std::vector<PagePointer> &pages) {
+	std::vector<ExtentId> out;
+	out.reserve(pages.size());
+	for (const auto &p : pages) {
+		ExtentId e;
+		e.file = p.file;
+		e.extent = p.page / PAGES_PER_EXTENT;
+		out.push_back(e);
+	}
+	std::sort(out.begin(), out.end());
+	out.erase(std::unique(out.begin(), out.end()), out.end());
+	return out;
+}
+
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units, size_t max_extents) {
+	if (!WarmUpsPay()) {
+		return;	 // read one after another, or kept by nothing: the tables' own reads read them once
+	}
+	std::vector<std::vector<PagePointer>> pages(units.size());
+	std::vector<std::function<void()>> jobs;
+	// With the IAM chains, the extents of each unit's first and root pages (sysallocunits names them): a small table's
+	// pages, which its IAM page would name a round of fetches later.
+	std::set<std::pair<uint16_t, uint32_t>> named;
+	for (size_t i = 0; i < units.size(); i++) {
+		if (units[i]) {
+			jobs.push_back([&, i]() { pages[i] = UnitPages(store, *units[i]); });
+			for (const PagePointer *p : {&units[i]->first_page, &units[i]->root_page}) {
+				if (!p->IsNull() &&
+					named.insert(std::make_pair(p->file, p->page - p->page % PAGES_PER_EXTENT)).second) {
+					const PagePointer at = *p;
+					jobs.push_back([&store, at]() {
+						ExtentCopy copy;
+						store.LoadExtent(at.file, at.page, copy);
+					});
+				}
+			}
+		}
+	}
+	RunWarmUp(jobs);
+	// Spec 097 task 6: every extent the chains list, asked of the index -- spread over half the pass's cache blocks
+	// with what was read, the pass is swept, and what the chains list there is then placed and fetched. The second
+	// round below runs all the same (the review of #736): the extents in a pass no sweep read -- a stripe's other
+	// family under the half, a differential's full, a pass mapped by its headers -- are warmed as with none, and a
+	// swept pass's are decoded from the cache, or fetched side by side again where the cache let them go (a pass
+	// swept explicitly, larger than the cache).
+	std::vector<PagePointer> listed;
+	for (const auto &unit_pages : pages) {
+		listed.insert(listed.end(), unit_pages.begin(), unit_pages.end());
+	}
+	const std::vector<ExtentId> wanted = ExtentsOf(listed);
+	// Nothing escapes the sweeper but an interrupt (SweepSearchedPasses, PassSweeper's contract), which ends the open:
+	// were it caught here, the reads that follow, which ask for none, would read on one round trip at a time (the
+	// second review of #736).
+	if (!wanted.empty()) {
+		SweepWhenWanted(store.Index(), wanted);
+	}
+	// Each extent's pages the chains list, an extent once: LoadExtent reads one for a live page of it. The extents
+	// read with the chains are not read again.
+	std::map<std::pair<uint16_t, uint32_t>, std::vector<PagePointer>> extents;
+	for (const auto &unit_pages : pages) {
+		size_t taken = 0;
+		for (const auto &p : unit_pages) {
+			auto key = std::make_pair(p.file, p.page - p.page % PAGES_PER_EXTENT);
+			if (named.count(key)) {
+				continue;
+			}
+			auto it = extents.find(key);
+			if (it == extents.end()) {
+				if (taken == max_extents) {
+					continue;
+				}
+				taken++;
+				it = extents.emplace(key, std::vector<PagePointer>()).first;
+			}
+			it->second.push_back(p);
+		}
+	}
+	jobs.clear();
+	for (const auto &e : extents) {
+		const std::vector<PagePointer> *listed = &e.second;
+		jobs.push_back([&store, listed]() {
+			ExtentCopy copy;
+			for (const auto &p : *listed) {
+				if (store.LoadExtent(p.file, p.page, copy)) {
+					return;
+				}
+			}
+		});
+	}
+	RunWarmUp(jobs);
+}
+
+void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names) {
+	if (!WarmUpsPay()) {
+		return;	 // before the layouts are described for it
+	}
+	std::vector<const SysAllocUnit *> units;
+	for (const auto &name : names) {
+		const SysObject *object = tables.SystemObject(name);
+		if (!object || WarmedWithBootstrap(object->id)) {
+			continue;
+		}
+		try {
+			units.push_back(tables.FindInRowUnit(tables.BaseLayout(object->id).rowset_id));
+		} catch (FormatError &) {
+			// Its description is the table's own read's to refuse.
+		}
+	}
+	WarmUnits(store, units);
+}
+
+AuPages ReadUnitChain(const PageStore &store, const SysAllocUnit &unit) {
+	const RecoveredPages *recovered = store.Recovered();
+	AuPages pages = ReadIamChain(store, unit.first_iam, unit.auid, recovered != nullptr);
+	// An IAM page whose bits are all set lists 511,232 pages: no unit lists more pages than the backup
+	// carries (review of #549), and the list is built once at its size. Over recovered pages, its bits redone, a unit
+	// lists the extents the tail took too, each holding a page the tail laid out (the oracle lane's 2017 load_full:
+	// 50,576 pages listed, 44,800 carried by its one data pass).
+	const uint64_t capacity = store.PageCapacity() + (recovered ? 8 * recovered->Meta().owner.size() : 0);
+	if (pages.PageCount() > capacity) {
+		throw FormatError(
+			"backup: allocation unit " + std::to_string(unit.auid) + "'s IAM chain lists " +
+			std::to_string(pages.PageCount()) + " pages, more than the backup's " +
+			std::to_string(store.PageCapacity()) +
+			(recovered ? " and the tail's " + std::to_string(8 * recovered->Meta().owner.size()) : std::string()));
+	}
+	return pages;
+}
+
+uint64_t UnitPagesBound(const PageStore &store, const SysAllocUnit &unit, const AuPages &chain) {
+	const RecoveredPages *recovered = store.Recovered();
+	const std::vector<PagePointer> *formatted = recovered ? recovered->Formatted(unit.auid) : nullptr;
+	return chain.PageCount() + (formatted ? formatted->size() : 0);
+}
+
+std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit) {
+	return UnitPages(store, unit, ReadUnitChain(store, unit));
+}
+
+std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit, const AuPages &pages) {
+	const RecoveredPages *recovered = store.Recovered();
+	std::vector<PagePointer> out;
+	out.reserve(static_cast<size_t>(UnitPagesBound(store, unit, pages)));
+	out.insert(out.end(), pages.single_pages.begin(), pages.single_pages.end());
 	for (const auto &run : pages.extents) {
 		for (uint64_t e = run.first; e < static_cast<uint64_t>(run.first) + run.count; e++) {
 			for (uint32_t k = 0; k < 8; k++) {
@@ -797,7 +1298,59 @@ std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &u
 			}
 		}
 	}
+	if (!recovered) {
+		return out;
+	}
+	// Spec 090: an IAM page the tail laid out has no copy to redo its bits over (RecoveredPages::laid_out), so a
+	// recovered unit's pages are its chain's, up to such a page, with the pages the tail laid out for it, less those it
+	// freed (their PFS byte) or gave to another unit (the last FORMAT_PAGE's), in page order, each once. A unit made in
+	// the tail (a REBUILD, a table created) has all its pages laid out there.
+	const std::vector<PagePointer> *formatted = recovered->Formatted(unit.auid);
+	if (formatted) {
+		out.insert(out.end(), formatted->begin(), formatted->end());
+	}
+	auto gone = [recovered, &unit](const PagePointer &p) {
+		const uint64_t key = RecoveredPages::Key(p.file, p.page);
+		auto a = recovered->Meta().allocated.find(key);
+		if (a != recovered->Meta().allocated.end() && !a->second) {
+			return true;
+		}
+		auto o = recovered->Meta().owner.find(key);
+		return o != recovered->Meta().owner.end() && o->second != unit.auid;
+	};
+	out.erase(std::remove_if(out.begin(), out.end(), gone), out.end());
+	std::sort(out.begin(), out.end(), [](const PagePointer &x, const PagePointer &y) {
+		return x.file != y.file ? x.file < y.file : x.page < y.page;
+	});
+	out.erase(
+		std::unique(out.begin(), out.end(),
+					[](const PagePointer &x, const PagePointer &y) { return x.file == y.file && x.page == y.page; }),
+		out.end());
 	return out;
+}
+
+namespace {
+
+// ReadUnitDataPage's checks of page `out` of `unit`, read.
+bool IsUnitDataPage(const SysAllocUnit &unit, const std::string &table, const Page &out);
+
+}  // namespace
+
+bool ReadUnitDataPageIn(const PageStore &store, const ExtentCopy &extent, const SysAllocUnit &unit,
+						const PagePointer &at, const std::string &table, Page &out) {
+	if (at.file != extent.file) {
+		throw FormatError("backup: page " + at.ToString() + " read from an extent of file " +
+						  std::to_string(extent.file) + " (reading " + table + ")");
+	}
+	try {
+		if (!store.ReadIn(extent, at.page, out)) {
+			return false;  // in one of the unit's extents, and not in use
+		}
+	} catch (FormatError &e) {
+		e.AddContext(" (reading " + table + ")");
+		throw;
+	}
+	return IsUnitDataPage(unit, table, out);
 }
 
 bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const PagePointer &at, const std::string &table,
@@ -812,6 +1365,12 @@ bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const Pa
 		e.AddContext(" (reading " + table + ")");
 		throw;
 	}
+	return IsUnitDataPage(unit, table, out);
+}
+
+namespace {
+
+bool IsUnitDataPage(const SysAllocUnit &unit, const std::string &table, const Page &out) {
 	if (out.header.type != static_cast<uint8_t>(PageType::Data) || out.header.level != 0) {
 		return false;  // its IAM pages, a clustered index's upper levels
 	}
@@ -822,6 +1381,8 @@ bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const Pa
 	}
 	return true;
 }
+
+}  // namespace
 
 void ForEachPageRow(const Page &page, const RowsetLayout &layout, const std::function<void(const SystemRow &)> &row) {
 	if (layout.columns.size() > MAX_SYSTEM_TABLE_COLUMNS) {
@@ -996,6 +1557,27 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 			if (!chain.insert(std::make_pair(at.file, at.page)).second) {
 				throw FormatError("backup: the leaf chain of sysallocunits loops at page " + at.ToString());
 			}
+			if (store.Recovered() && chain.size() > 1) {
+				// Spec 090 over recovered pages: recovery redoes the rows, not the pages' links, so the chain past its
+				// first page may name a leaf the tail freed or gave away (review of #738): it ends there, and the rows
+				// are read by the IAM below.
+				try {
+					if (!store.Read(at.file, at.page, page) ||
+						page.header.type != static_cast<uint8_t>(PageType::Data) || page.header.level != 0 ||
+						page.header.AllocationUnit() != self_au) {
+						chain.erase(std::make_pair(at.file, at.page));
+						break;
+					}
+				} catch (FileChangedError &) {
+					throw;	// the file changed under the statement: no page's answer
+				} catch (FormatError &) {
+					chain.erase(std::make_pair(at.file, at.page));
+					break;
+				}
+				PageRows(page, l, add);
+				at = page.header.next;
+				continue;
+			}
 			store.ReadLive(at.file, at.page, page, "the leaf chain of sysallocunits");
 			if (page.header.type != static_cast<uint8_t>(PageType::Data) || page.header.level != 0) {
 				throw FormatError("backup: page " + at.ToString() +
@@ -1010,7 +1592,32 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 					"backup: page " + at.ToString() + " of the leaf chain of sysallocunits names allocation unit " +
 					std::to_string(page.header.AllocationUnit()) + ", its first page " + std::to_string(self_au));
 			}
+			const size_t before = out.allocation_units.size();
 			PageRows(page, l, add);
+			if (chain.size() == 1 && WarmUpsPay()) {
+				// Spec 097 task 6: its own row, on its first page (the units by id, its own among the first), names its
+				// IAM chain: where its extents lie spread over the file's cache blocks -- a catalog grown with its
+				// data: 266 pages of 20000 tables walked in 78 rounds of fetches, 17 of the open's 21 s at 100 ms --
+				// they are warmed side by side (WarmUnits, which may sweep the pass). Not where they lie together: the
+				// walk reads them in a few rounds, and searches side by side read up to two cache blocks more (measured
+				// on one whose catalog lies at the file's head: 4 MB, 0.6 s of a 2.8 s open over R2).
+				constexpr uint64_t SPREAD_REGIONS = 8;
+				for (size_t i = before; i < out.allocation_units.size(); i++) {
+					if (out.allocation_units[i].auid == self_au && !out.allocation_units[i].first_iam.IsNull()) {
+						const SysAllocUnit self = out.allocation_units[i];
+						bool spread = false;
+						try {
+							// Its IAM chain, read here rather than by the check below, which says what fails.
+							spread = store.Index().RegionsUnread(ExtentsOf(UnitPages(store, self))) >= SPREAD_REGIONS;
+						} catch (...) {
+						}
+						if (spread) {
+							WarmUnits(store, {&self}, std::numeric_limits<size_t>::max());
+						}
+						break;
+					}
+				}
+			}
 			at = page.header.next;
 		}
 		if (chain.empty()) {
@@ -1029,10 +1636,39 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 	}
 	{
 		std::set<std::pair<uint16_t, uint32_t>> by_iam;
+		std::vector<Page> iam_pages;
 		ForEachDataPage(store, *self, "sysallocunits", [&](const Page &page) {
 			by_iam.insert(std::make_pair(page.header.page_id.file, page.header.page_id.page));
+			if (store.Recovered()) {
+				iam_pages.push_back(page);
+			}
 		});
-		if (by_iam != chain) {
+		if (store.Recovered() && by_iam != chain) {
+			// Spec 090 PR 2, over recovered pages: the leaf chain is not redone (recovery redoes the rows, not the
+			// pages' links) -- a split in the tail laid out a leaf it does not reach, or it names one the tail freed
+			// (review of #738) --, so the rows are read by the IAM, as a recovered table's are; the boot page's first
+			// page among them.
+			if (!by_iam.count(std::make_pair(boot.first_sys_indexes.file, boot.first_sys_indexes.page))) {
+				throw FormatError("backup: the recovered IAM chain of sysallocunits does not list its first page " +
+								  boot.first_sys_indexes.ToString());
+			}
+			out.allocation_units.clear();
+			const RowsetLayout &l = BootstrapLayout("sysallocunits");
+			auto add = [&](const SystemRow &r) { AddBootstrapRow(out, "sysallocunits", r); };
+			for (const auto &page : iam_pages) {
+				PageRows(page, l, add);
+			}
+			out.BuildIndexes();
+			self = out.AllocationUnit(self_au);
+			if (!self) {
+				throw FormatError("backup: sysallocunits has no row for its own allocation unit " +
+								  std::to_string(self_au));
+			}
+			if (!(self->first_page == boot.first_sys_indexes)) {
+				throw FormatError("backup: sysallocunits' own recovered row names " + self->first_page.ToString() +
+								  " as its first page, the boot page " + boot.first_sys_indexes.ToString());
+			}
+		} else if (by_iam != chain) {
 			throw FormatError("backup: the IAM chain of sysallocunits lists " + std::to_string(by_iam.size()) +
 							  " level-0 data pages, its leaf chain " + std::to_string(chain.size()) +
 							  ", and the two sets differ");
@@ -1049,6 +1685,22 @@ BootstrapTables ReadBootstrapTablesThroughLiterals(const PageStore &store, const
 						 [&](const SystemRow &r) { AddBootstrapRow(out, name, r); });
 	};
 	read("sysrowsets", AU_SYSROWSETS);
+	// Spec 097 task 5: the other three warmed side by side, and with them the base tables every catalog model reads
+	// next -- sysseobjvalues, sysscalartypes, sysclsobjs, by their ids on 2019, 2022 and 2025 (BOOTSTRAP_WARMED_IDS),
+	// their units through sysrowsets: over a remote file one warm-up where the bootstrap's tables took one and the
+	// model's another, a table's extents read past the file's head. An id that is another table's warms what the model
+	// does not read (its IAM chain, at most WarmUnits' extents of it); the model finds its tables by name and warms
+	// those whose id is none of these (WarmSystemTables). The rowsets are looked through as read, not indexed: the
+	// index's checks ("listed twice") stay where they were, after the four (the review of #725); the units were
+	// indexed with sysallocunits.
+	std::vector<const SysAllocUnit *> warm = {out.AllocationUnit(AU_SYSSCHOBJS), out.AllocationUnit(AU_SYSCOLPARS),
+											  out.AllocationUnit(AU_SYSRSCOLS)};
+	for (const SysRowset &r : out.rowsets) {
+		if (r.index_id <= 1 && WarmedWithBootstrap(r.object_id)) {
+			warm.push_back(out.FindInRowUnit(r.rowset_id));
+		}
+	}
+	WarmUnits(store, warm);
 	read("sysschobjs", AU_SYSSCHOBJS);
 	read("syscolpars", AU_SYSCOLPARS);
 	read("sysrscols", AU_SYSRSCOLS);

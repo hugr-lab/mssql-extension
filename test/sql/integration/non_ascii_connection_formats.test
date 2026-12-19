@@ -22,8 +22,12 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_RUN
+
+require-env MSSQL_TEST_DB
+
 # ============================================================================
-# Bootstrap: ensure spec043_user_ru and spec043_user_braces exist (idempotent).
+# Bootstrap: ensure spec043_user_ru_{MSSQL_TEST_RUN} and spec043_user_braces_{MSSQL_TEST_RUN} exist (idempotent).
 # ============================================================================
 
 statement ok
@@ -31,9 +35,9 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS bootstrap_admin (TYPE mssql);
 
 statement ok
 SELECT mssql_exec('bootstrap_admin', '
-    IF SUSER_ID(''spec043_user_ru'') IS NULL
+    IF SUSER_ID(''spec043_user_ru_{MSSQL_TEST_RUN}'') IS NULL
     BEGIN
-        CREATE LOGIN [spec043_user_ru]
+        CREATE LOGIN [spec043_user_ru_{MSSQL_TEST_RUN}]
             WITH PASSWORD = N''Тест123!'',
             CHECK_POLICY = OFF,
             CHECK_EXPIRATION = OFF;
@@ -42,19 +46,19 @@ SELECT mssql_exec('bootstrap_admin', '
 
 statement ok
 SELECT mssql_exec('bootstrap_admin', '
-    IF DATABASE_PRINCIPAL_ID(''spec043_user_ru'') IS NULL
+    IF DATABASE_PRINCIPAL_ID(''spec043_user_ru_{MSSQL_TEST_RUN}'') IS NULL
     BEGIN
-        CREATE USER [spec043_user_ru] FOR LOGIN [spec043_user_ru];
-        EXEC sp_addrolemember ''db_datareader'', ''spec043_user_ru'';
+        CREATE USER [spec043_user_ru_{MSSQL_TEST_RUN}] FOR LOGIN [spec043_user_ru_{MSSQL_TEST_RUN}];
+        EXEC sp_addrolemember ''db_datareader'', ''spec043_user_ru_{MSSQL_TEST_RUN}'';
     END
 ');
 
 # Login with ADO.NET-{quoted}-style password containing both ';' and non-ASCII.
 statement ok
 SELECT mssql_exec('bootstrap_admin', '
-    IF SUSER_ID(''spec043_user_braces'') IS NULL
+    IF SUSER_ID(''spec043_user_braces_{MSSQL_TEST_RUN}'') IS NULL
     BEGIN
-        CREATE LOGIN [spec043_user_braces]
+        CREATE LOGIN [spec043_user_braces_{MSSQL_TEST_RUN}]
             WITH PASSWORD = N''Тест;123!'',
             CHECK_POLICY = OFF,
             CHECK_EXPIRATION = OFF;
@@ -63,10 +67,10 @@ SELECT mssql_exec('bootstrap_admin', '
 
 statement ok
 SELECT mssql_exec('bootstrap_admin', '
-    IF DATABASE_PRINCIPAL_ID(''spec043_user_braces'') IS NULL
+    IF DATABASE_PRINCIPAL_ID(''spec043_user_braces_{MSSQL_TEST_RUN}'') IS NULL
     BEGIN
-        CREATE USER [spec043_user_braces] FOR LOGIN [spec043_user_braces];
-        EXEC sp_addrolemember ''db_datareader'', ''spec043_user_braces'';
+        CREATE USER [spec043_user_braces_{MSSQL_TEST_RUN}] FOR LOGIN [spec043_user_braces_{MSSQL_TEST_RUN}];
+        EXEC sp_addrolemember ''db_datareader'', ''spec043_user_braces_{MSSQL_TEST_RUN}'';
     END
 ');
 
@@ -80,7 +84,7 @@ DETACH bootstrap_admin;
 # ============================================================================
 
 statement ok
-ATTACH 'mssql://spec043_user_ru:%D0%A2%D0%B5%D1%81%D1%82123%21@{MSSQL_TEST_HOST}:{MSSQL_TEST_PORT}/TestDB?encrypt=true&trustservercertificate=true' AS mssql_uri_tls (TYPE mssql);
+ATTACH 'mssql://spec043_user_ru_{MSSQL_TEST_RUN}:%D0%A2%D0%B5%D1%81%D1%82123%21@{MSSQL_TEST_HOST}:{MSSQL_TEST_PORT}/{MSSQL_TEST_DB}?encrypt=true&trustservercertificate=true' AS mssql_uri_tls (TYPE mssql);
 
 query I
 SELECT * FROM mssql_scan('mssql_uri_tls', 'SELECT 1 AS one');
@@ -91,7 +95,7 @@ statement ok
 DETACH mssql_uri_tls;
 
 statement ok
-ATTACH 'mssql://spec043_user_ru:%D0%A2%D0%B5%D1%81%D1%82123%21@{MSSQL_TEST_HOST}:{MSSQL_TEST_PORT}/TestDB?encrypt=false' AS mssql_uri_plain (TYPE mssql);
+ATTACH 'mssql://spec043_user_ru_{MSSQL_TEST_RUN}:%D0%A2%D0%B5%D1%81%D1%82123%21@{MSSQL_TEST_HOST}:{MSSQL_TEST_PORT}/{MSSQL_TEST_DB}?encrypt=false' AS mssql_uri_plain (TYPE mssql);
 
 query I
 SELECT * FROM mssql_scan('mssql_uri_plain', 'SELECT 1 AS one');
@@ -107,7 +111,7 @@ DETACH mssql_uri_plain;
 # ============================================================================
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=TestDB;User Id=spec043_user_ru;Password=Тест123!;Encrypt=true;TrustServerCertificate=true' AS mssql_ado_tls (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database={MSSQL_TEST_DB};User Id=spec043_user_ru_{MSSQL_TEST_RUN};Password=Тест123!;Encrypt=true;TrustServerCertificate=true' AS mssql_ado_tls (TYPE mssql);
 
 query I
 SELECT * FROM mssql_scan('mssql_ado_tls', 'SELECT 1 AS one');
@@ -118,7 +122,7 @@ statement ok
 DETACH mssql_ado_tls;
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=TestDB;User Id=spec043_user_ru;Password=Тест123!;Encrypt=false' AS mssql_ado_plain (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database={MSSQL_TEST_DB};User Id=spec043_user_ru_{MSSQL_TEST_RUN};Password=Тест123!;Encrypt=false' AS mssql_ado_plain (TYPE mssql);
 
 query I
 SELECT * FROM mssql_scan('mssql_ado_plain', 'SELECT 1 AS one');
@@ -137,8 +141,8 @@ CREATE OR REPLACE SECRET spec043_secret_ru (
     TYPE mssql,
     host '{MSSQL_TEST_HOST}',
     port {MSSQL_TEST_PORT},
-    database 'TestDB',
-    "user" 'spec043_user_ru',
+    database '{MSSQL_TEST_DB}',
+    "user" 'spec043_user_ru_{MSSQL_TEST_RUN}',
     password 'Тест123!',
     use_encrypt false
 );
@@ -164,7 +168,7 @@ DROP SECRET spec043_secret_ru;
 # ============================================================================
 
 statement ok
-ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database=TestDB;User Id=spec043_user_braces;Password={Тест;123!};Encrypt=false' AS mssql_braces (TYPE mssql);
+ATTACH 'Server={MSSQL_TEST_HOST},{MSSQL_TEST_PORT};Database={MSSQL_TEST_DB};User Id=spec043_user_braces_{MSSQL_TEST_RUN};Password={Тест;123!};Encrypt=false' AS mssql_braces (TYPE mssql);
 
 query I
 SELECT * FROM mssql_scan('mssql_braces', 'SELECT 1 AS one');

@@ -1,0 +1,117 @@
+# name: test/sql/catalog/filter_non_finite_float.test
+# description: a FLOAT / DOUBLE NaN or infinity in a filter is no value of SQL Server's float: the filter runs in DuckDB, on the scan's path and remote pushdown's
+# group: [catalog]
+# SQL Server's float holds neither, and no literal says one, so FormatSqlLiteral refuses it. Before the review of
+# #766 a filter with one failed the query ("cannot be rendered as a SQL literal"); now it is left to DuckDB, as
+# issue #447 leaves a date past 9999. DuckDB's answers: no stored value is NaN or infinite, NaN is the greatest.
+# Environment variables required:
+#   MSSQL_TESTDB_DSN
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS fnf (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('fnf', 'IF OBJECT_ID(''dbo.fnf_t'') IS NOT NULL DROP TABLE dbo.fnf_t; CREATE TABLE dbo.fnf_t (id int PRIMARY KEY, f float NOT NULL, r real NOT NULL); INSERT INTO dbo.fnf_t SELECT TOP (200) n, n + 0.5, n + 0.5 FROM (SELECT ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_objects) q;');
+
+statement ok
+SELECT mssql_invalidate_cache('fnf');
+
+# --- the scan's own filters ----------------------------------------------------
+
+statement ok
+SET mssql_remote_pushdown = false;
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f = 'NaN'::DOUBLE;
+----
+0
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f < 'NaN'::DOUBLE;
+----
+200
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f < 'Infinity'::DOUBLE AND f > '-Infinity'::DOUBLE;
+----
+200
+
+# 1e400 is DOUBLE's infinity.
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f < 1e400;
+----
+200
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f IN (1.5, 'NaN'::DOUBLE);
+----
+1
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f NOT IN (1.5, 'Infinity'::DOUBLE);
+----
+199
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE r = 'NaN'::FLOAT OR r > 'Infinity'::FLOAT;
+----
+0
+
+# A finite bound beside one: the column's filter is one, and DuckDB's whole (as #447's dates are).
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f > 100 AND f < 'Infinity'::DOUBLE;
+----
+101
+
+# --- remote pushdown -------------------------------------------------------------
+
+statement ok
+SET mssql_remote_pushdown = true;
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f = 'NaN'::DOUBLE;
+----
+0
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f = 'NaN';
+----
+0
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f < 'Infinity'::DOUBLE AND f > '-Infinity'::DOUBLE;
+----
+200
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f < 1e400;
+----
+200
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f IN (1.5, 'NaN'::DOUBLE);
+----
+1
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE f NOT IN (1.5, 'Infinity'::DOUBLE);
+----
+199
+
+query I
+SELECT count(*) FROM fnf.dbo.fnf_t WHERE r = 'NaN'::FLOAT OR r > 'Infinity'::FLOAT;
+----
+0
+
+statement ok
+RESET mssql_remote_pushdown;
+
+statement ok
+SELECT mssql_exec('fnf', 'DROP TABLE dbo.fnf_t;');
+
+statement ok
+DETACH fnf;

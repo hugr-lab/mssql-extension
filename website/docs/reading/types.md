@@ -133,7 +133,9 @@ one pushed to the server whole is not affected. To read the whole range, set
 ATTACH option, a secret parameter, `Datetime2_7_As=timestamp` in a connection string or
 `datetime2_7_as=timestamp` in a URI):
 the catalog then reads such a column as `TIMESTAMP`, the 100 ns digit truncated, as it reads
-`time(7)` and `datetimeoffset(7)`. Read at ATTACH, for the catalog's life. What changes with it:
+`time(7)` and `datetimeoffset(7)`. Read at ATTACH, for the catalog's life. A backup is read the same way
+(`datetime2_7_as` on `ATTACH … (TYPE mssql_backup)` or `datetime2_7_as :=` on a call; see
+[Backups](backups.md)). What changes with it:
 
 - A filter on the column decides as DuckDB does over the values it reads (`= c` matches every
   stored value from `c` to the next microsecond); against another column it runs in DuckDB.
@@ -172,8 +174,9 @@ The extension asks the server for its vector wire form at login (`mssql_vector_s
 bytes, which read exactly. A `vector(n, float16)` still arrives as JSON text, and so does every vector
 when the setting is off or the server does not grant the feature: the text is parsed on the client,
 exactly for float16 and to within one unit in the last place for float32 (the server prints 8
-significant digits, which do not name every float32). A `WARNING` in `duckdb_logs` says so when it
-happens to a float32 column.
+significant digits, which do not name every float32). A `WARNING` in `duckdb_logs` says so for every
+vector column read from text on a session without the feature, a float16 column included, though its
+text reads exactly; with the feature only a float16 column is text, and nothing is said.
 
 ```sql
 SELECT id, embedding FROM sqlserver.dbo.docs;             -- embedding: FLOAT[1536]
@@ -189,8 +192,40 @@ the column's type. COPY, a large `INSERT`, CTAS and a staged `UPDATE` / `MERGE` 
 float16 column's elements rounded to nearest even. A CTAS or a COPY that creates its table creates
 `vector(n)` from `FLOAT[n]`; a `DOUBLE[n]` is refused with the fix named (`::FLOAT[n]`), and so are a
 NULL element, a NaN or an infinity, and a float16 value that rounds past 65504 (65520 or more; a
-value below that is rounded to 65504). A filter on a vector column runs in
-DuckDB, and it is never a row key.
+value below that is rounded to 65504). A vector column is never a row key.
+
+**Filters on a distance.** On SQL Server 2025, a filter that compares a distance of a float32 `vector(n)`
+column with a constant (`<`, `<=`, `>`, `>=`, `BETWEEN`), such as `array_cosine_distance(embedding, q) < 0.3`,
+`array_distance`, `array_negative_inner_product` or `array_inner_product`, is sent to the server as
+`VECTOR_DISTANCE`, so only candidate rows travel. SQL Server computes distances in float32 too, but not bit for
+bit as DuckDB does, so the threshold it gets is widened by a proven bound and DuckDB applies the filter again
+to the rows that come back: the answer is DuckDB's. A row whose components are too large or too small for the
+server's float32 arithmetic to match DuckDB's (for a cosine at 1536 dimensions, a largest component outside about
+1e-9 to 2.7e7; for the other distances, above about 1e16), and a zero vector, are always passed to DuckDB to
+decide, without the server computing their distance. `=` and `<>` on a distance, a `vector(n, float16)` column,
+and a distance computed over `DOUBLE[n]` run in DuckDB. `SET mssql_vector_pushdown = false` makes DuckDB compute
+every distance. So does a catalog attached with `mssql_vector_support` off, or on a server that does not grant the
+feature: it reads a float32 vector as text, some elements one unit in the last place from the stored value, and the
+bound covers two computations over the same values only. The same holds for the nearest neighbours below.
+
+**Nearest neighbours and distances in the result.** A query that selects a distance of a float32 `vector(n)` column
+and a constant `FLOAT[n]` (or of two such columns of the table), or orders by one, such as
+`SELECT id, array_cosine_distance(embedding, q) AS d FROM db.dbo.docs ORDER BY d LIMIT 10`, is sent to SQL Server
+whole (remote pushdown, on by default): the server picks the k nearest rows (`TOP (k)` by `VECTOR_DISTANCE`) and
+returns their distances, so the other rows do not travel, nor the vectors but for the rows below. The rows come in the server's order with
+the server's distances, which can differ from DuckDB's in the last bits; which rows are the k nearest can differ
+from DuckDB's own answer only where two distances lie within float32 rounding of each other. A row whose components
+are too large for the server's float32 arithmetic (and, for a cosine, a zero vector or one whose components are too
+small) gets DuckDB's distance, computed from its vector, and comes after every row with a distance, in either
+direction, so it is not among the k unless fewer such rows remain; NULL rows come where the query puts them. The
+distance must be a result column or an `ORDER BY` key of its own: inside an expression (`1 - array_cosine_distance(…)`),
+a condition, `DISTINCT`, `GROUP BY` or a window, as a result column of a subquery, and with a prepared statement's
+`$1` as the vector, it is computed by DuckDB (a condition goes as the filter above); a subquery ordered by one, such
+as a kNN inside `IN (…)`, is sent as a query of its own.
+
+With remote pushdown off for the catalog (`remote_pushdown false`), `SET mssql_order_pushdown = true` makes
+`ORDER BY` a distance `LIMIT k` ask the server for the k nearest rows the same way, a prepared statement's vector
+included, and DuckDB then orders those k by its own distances.
 
 ### Legacy LOB Types
 
@@ -244,7 +279,42 @@ catalog and a raw `mssql_scan()` alike, so they compose with the DuckDB `spatial
   attached with `'geometry'`, or with `mssql_exec()`. A statement pushed to the server whole (an
   `INSERT … SELECT` between two tables of the catalog, say) copies the values there and is not refused.
 
-- A filter, an `ORDER BY` or a key on a spatial column runs in DuckDB, never on the server. `IS NULL` /
+- A filter that tests a spatial column against a constant shape -- `g && c`, `ST_Intersects(g, c)`,
+  `ST_Within`, `ST_Contains`, `ST_Covers`, `ST_CoveredBy`, `ST_Touches`, `ST_Overlaps`, `ST_Crosses`,
+  `ST_Equals`, either argument order, and `ST_DWithin(g, c, d)` -- sends the server a test of each row's
+  bounding box against the constant's (grown by `d` for `ST_DWithin`), so only the rows that can match
+  travel, and DuckDB applies the predicate to them: the answer is DuckDB's. A `geography` column is tested
+  in the plane, longitude / latitude, as DuckDB reads it. The server's own spatial methods and indexes are
+  not used. `SET mssql_spatial_pushdown = false` reads every row. `ST_Disjoint`, `NOT ST_Intersects(…)`, a
+  test between two columns and an empty constant run in DuckDB.
+- A join of a DuckDB table (or file) with a catalog table on such a predicate -- `ON ST_Intersects(t.g, x.g)`,
+  `ON t.g && x.g` -- sends SQL Server the bounding box of the DuckDB side's shapes, so only the catalog rows
+  that can match travel; the join decides as before. With the spatial extension its join provides the box;
+  without it, a join on `&&` gets it from the extension (`MSSQL_SPATIAL_JOIN_HINT` in EXPLAIN). A join that
+  keeps every catalog row (LEFT JOIN from the catalog table, ANTI) is not filtered.
+- In a query sent to the server whole (an aggregate, a join, a `DELETE`; remote pushdown, on by default) these
+  predicates, `ST_Disjoint` and a test between two spatial columns of one table are the server's own methods (`STIntersects` and
+  the others), so the answer is SQL Server's: the same as DuckDB's on shapes away from each other's boundaries,
+  possibly not on a boundary -- a point exactly on a line, a point within 1e-7 of a box's edge for `&&`,
+  coordinates of 1e-300, an invalid shape (which the server makes valid first), a curve inside a
+  `GEOMETRYCOLLECTION` (NULL in DuckDB). A `geography` is compared in the plane, as DuckDB reads it. `ST_Crosses` stays in DuckDB. `SET mssql_spatial_pushdown = false` keeps every
+  spatial predicate in DuckDB.
+  - Of the spatial functions, such a query sends `ST_IsEmpty` (as a value or a condition), `ST_X` / `ST_Y` as
+    values, and `ST_GeometryType(g) = 'POINT'` (`<>`, `IN`, `NOT IN` with its type names) as a condition. On a
+    shape that is not a point, `ST_X` / `ST_Y` are NULL there where DuckDB raises an error. `ST_NumPoints`,
+    `ST_Area` and `ST_Length` run in DuckDB. A `GEOMETRYCOLLECTION` holding a curve (NULL in DuckDB) is a
+    non-empty `GEOMETRYCOLLECTION` there.
+  - **A `DELETE` / `UPDATE` can touch rows the `SELECT` previewing it does not show.** `SELECT … WHERE g && box`
+    alone takes the scan path and gets DuckDB's answer; `DELETE … WHERE g && box` goes to the server whole and gets
+    its answer. On a boundary they can differ: `POINT (10.00000005 5)` is outside the box 0..10 for DuckDB's `&&`
+    and inside for the server's. Likewise with the functions: `DELETE … WHERE NOT ST_IsEmpty(g)` deletes a row
+    holding a `GEOMETRYCOLLECTION` with a curve, which the `SELECT` (NULL in DuckDB) does not return.
+    `SET mssql_spatial_pushdown = false` makes the `DELETE` DuckDB's too.
+  - A join on a spatial predicate -- between columns of two tables, `ON ST_Intersects(a.g, b.g)`, with an equality
+    beside it or not -- runs in DuckDB: the server would test it on every pair of rows, with no index. Two
+    columns of one table (or view) go to the server; through a subquery or CTE, or with a subquery's shape as
+    an operand, the test runs in DuckDB.
+- Any other filter, an `ORDER BY` or a key on a spatial column runs in DuckDB, never on the server. `IS NULL` /
   `IS NOT NULL` and `count(g)` go to the server, which answers by the real values: under `'geometry'` a
   curve is not NULL there, so `WHERE g IS NULL` (a `DELETE` too) leaves it alone, and `count(g)` counts it.
 - Under `'geometry'` DuckDB holds a curve as NULL, so anything DuckDB computes over the column sees NULL: an

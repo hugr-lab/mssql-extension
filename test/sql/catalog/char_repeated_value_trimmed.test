@@ -1,0 +1,53 @@
+# name: test/sql/catalog/char_repeated_value_trimmed.test
+# description: A char(n) column whose every row holds one value is read trimmed, as one of mixed values is (#653)
+# group: [catalog]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# A chunk of one repeated value is published as a CONSTANT vector from its first value, decoded alone; for a
+# UTF-8 char(n) (published as its bytes, no code page) that decode kept the padding the chunk's decode takes off,
+# so 'b' read 'b    ' once every row held it -- after an UPDATE of every row, or a table of one value. Found by
+# #633's property tests.
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS crv (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('crv', 'DROP TABLE IF EXISTS dbo.c653_ch; CREATE TABLE dbo.c653_ch (k int NOT NULL PRIMARY KEY,
+	c0 char(5) COLLATE Latin1_General_100_BIN2_UTF8 NULL, c1 char(5) COLLATE Latin1_General_100_BIN2 NULL);
+	INSERT INTO dbo.c653_ch VALUES (0, ''x'', ''x''), (1, NULL, NULL)');
+
+query ITI
+SELECT k, c0 || '|', length(c0) FROM crv.dbo.c653_ch ORDER BY k;
+----
+0	x|	1
+1	NULL	NULL
+
+# Every row 'b' (an UPDATE pushed whole): the column a chunk of one value.
+statement ok
+UPDATE crv.dbo.c653_ch SET c0 = 'b', c1 = 'b';
+
+query ITITI
+SELECT k, c0 || '|', length(c0), c1 || '|', length(c1) FROM crv.dbo.c653_ch ORDER BY k;
+----
+0	b|	1	b|	1
+1	b|	1	b|	1
+
+query I
+SELECT count(*) FROM crv.dbo.c653_ch WHERE c0 = 'b';
+----
+2
+
+# The raw scan reads it alike.
+query T
+SELECT DISTINCT c0 || '|' FROM mssql_scan('crv', 'SELECT c0 FROM dbo.c653_ch');
+----
+b|
+
+statement ok
+SELECT mssql_exec('crv', 'DROP TABLE dbo.c653_ch');

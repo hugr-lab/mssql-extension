@@ -1,4 +1,5 @@
 #include "dml/mssql_dml_config.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/main/client_context.hpp"
 
@@ -27,19 +28,9 @@ void MSSQLDMLConfig::Validate() const {
 
 MSSQLDMLConfig LoadDMLConfig(ClientContext &context) {
 	MSSQLDMLConfig config;
-	Value val;
-
-	if (context.TryGetCurrentSetting("mssql_dml_batch_size", val)) {
-		config.batch_size = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
-
-	if (context.TryGetCurrentSetting("mssql_dml_max_parameters", val)) {
-		config.max_parameters = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
-
-	if (context.TryGetCurrentSetting("mssql_dml_stage_threshold", val)) {
-		config.stage_threshold = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.batch_size = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_dml_batch_size"));
+	config.max_parameters = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_dml_max_parameters"));
+	config.stage_threshold = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_dml_stage_threshold"));
 
 	// Validate loaded config
 	config.Validate();

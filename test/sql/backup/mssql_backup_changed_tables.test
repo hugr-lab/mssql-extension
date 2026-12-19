@@ -1,0 +1,187 @@
+# name: test/sql/backup/mssql_backup_changed_tables.test
+# description: Spec 089 PR 1a (task 2): mssql_backup_changed_tables -- the tables with any change between two states of a backup history
+# group: [mssql]
+#
+# A table is listed when some page of it was written at or past the older state's watermark (or allocated or freed
+# between the states), or when it has schema_changes events: a superset of the tables mssql_backup_table_changes lists
+# rows of (spec 089 acceptance 4), checked here against the change listing itself, pair by pair, on the chain fixture
+# (test/data/backup/chain: see mssql_backup_chain_feed.test), the committed samples and lob_changes. A page written
+# with no row changed (a clustered table's pages a shrink moved, an open transaction's pages) lists its table too; the
+# change listing then finds nothing. No SQL Server is needed.
+#
+# The superset is checked against the change listing, which shares the watermark: an error of W in both would pass
+# here. The independent check is mssql_backup_chain_feed.test, and compare_feed.py in the oracle lane: the older state
+# recovered, less the deletions, plus the insertions, equals the newer state recovered, each of which compare_rows
+# checks against RESTORE (review of #811).
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+ATTACH 'test/data/backup/chain/*.bak' AS ch (TYPE mssql_backup, history true, recovery true)
+
+query I
+SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() OVER () rowid FROM (DESCRIBE SELECT * FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 2)))
+----
+[object_id, schema_name, name, type, is_ms_shipped, row_changes, schema_events, est_pages, status, reason]
+
+# The user tables listed for each pair of the chain's data versions (row_changes), with their events. 1-2: T0's load,
+# update and inserts, c01's changes -- t0_upd's changed pages the full's copies, in no differential: listed because
+# version 1's tail has records of it (its recovery undid them); 2-3: T1's commit, the rebuilds and the shrink (which moved pages of every table but quiet's
+# neighbours, clustered ones included), filler dropped; 3-4: c07's slots and tuple mover, T2's open pages; 4-5: T2's
+# rollback.
+statement ok
+CREATE MACRO listed(a, b) AS TABLE
+SELECT string_agg(name || CASE WHEN row_changes THEN '' ELSE '-' END || coalesce(' ' || array_to_string(schema_events, '+'), ''), ',' ORDER BY name) AS tables
+FROM mssql_backup_changed_tables('ch', start_version := a, end_version := b) WHERE NOT is_ms_shipped
+
+query TT
+SELECT '1-2', * FROM listed(1, 2) UNION ALL SELECT '2-3', * FROM listed(2, 3)
+UNION ALL SELECT '3-4', * FROM listed(3, 4) UNION ALL SELECT '4-5', * FROM listed(4, 5)
+UNION ALL SELECT '1-5', * FROM listed(1, 5)
+ORDER BY 1
+----
+1-2	control,h,h_load,k,lob_t,t0_upd
+1-5	cci,control,filler- table_dropped,h,h_load,h_rebuild,h_shrink,h_slots,k,lob_t,quiet,t0_upd
+2-3	cci,control,filler- table_dropped,h,h_load,h_rebuild,h_shrink,h_slots,k,lob_t,quiet,t0_upd
+3-4	cci,h_slots,k
+4-5	control,h_slots,k
+
+# Every table whose rows the change listing finds changed is listed, for every pair (consecutive or not).
+statement ok
+CREATE MACRO changes(t, a, b) AS TABLE
+SELECT count(*) AS n FROM mssql_backup_table_changes('ch', 'dbo', t, start_version := a, end_version := b)
+
+statement ok
+CREATE MACRO missed(a, b) AS TABLE
+SELECT count(*) AS n FROM (
+	SELECT 'control' AS t WHERE (FROM changes('control', a, b)) > 0 UNION ALL SELECT 'h' WHERE (FROM changes('h', a, b)) > 0
+	UNION ALL SELECT 'h_load' WHERE (FROM changes('h_load', a, b)) > 0 UNION ALL SELECT 'h_rebuild' WHERE (FROM changes('h_rebuild', a, b)) > 0
+	UNION ALL SELECT 'h_shrink' WHERE (FROM changes('h_shrink', a, b)) > 0 UNION ALL SELECT 'h_slots' WHERE (FROM changes('h_slots', a, b)) > 0
+	UNION ALL SELECT 'k' WHERE (FROM changes('k', a, b)) > 0 UNION ALL SELECT 'lob_t' WHERE (FROM changes('lob_t', a, b)) > 0
+	UNION ALL SELECT 'quiet' WHERE (FROM changes('quiet', a, b)) > 0 UNION ALL SELECT 't0_upd' WHERE (FROM changes('t0_upd', a, b)) > 0)
+WHERE t NOT IN (SELECT name FROM mssql_backup_changed_tables('ch', start_version := a, end_version := b) WHERE row_changes)
+
+query IIIIIIIIII
+SELECT (FROM missed(1, 2)), (FROM missed(1, 3)), (FROM missed(1, 4)), (FROM missed(1, 5)), (FROM missed(2, 3)),
+	(FROM missed(2, 4)), (FROM missed(2, 5)), (FROM missed(3, 4)), (FROM missed(3, 5)), (FROM missed(4, 5))
+----
+0	0	0	0	0	0	0	0	0	0
+
+# A table listed has pages to compare; one dropped has none.
+query II
+SELECT count(*) FILTER (WHERE row_changes AND est_pages = 0), count(*) FILTER (WHERE NOT row_changes AND est_pages <> 0)
+FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 5)
+----
+0	0
+
+# The attached catalog's own: ch.changed_tables().
+query I
+SELECT count(*) FROM ch.changed_tables(start_version := 1, end_version := 2) WHERE NOT is_ms_shipped
+----
+6
+
+# Recovery's verdict, by state: the user tables recovered; an internal table not recovered in either state.
+query TTT
+SELECT name, status, reason FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 5)
+WHERE name IN ('k', 'h_load', 'plan_persist_context_settings') ORDER BY name
+----
+h_load	recovered	NULL
+k	recovered	NULL
+plan_persist_context_settings	not_recovered	the newer state: restore mode does not recover an internal table; the older state: restore mode does not recover an internal table
+
+# Without recovery, no verdict; the copies' pages are compared past the older backup's tail start.
+query TTT
+SELECT count(*) > 0, count(status), count(reason) FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 5, recovery := false)
+----
+true	0	0
+
+# One state: nothing changed.
+query I
+SELECT count(*) FROM mssql_backup_changed_tables('ch', start_version := 3, end_version := 3)
+----
+0
+
+statement ok
+DETACH ch
+
+# The committed samples: the differential over its full changed items and events (mssql_backup_table_changes.test),
+# by versions or by diff :=, and the copy-only fulls hold the full's rows.
+statement ok
+ATTACH 'test/data/backup/*.bak' AS tc (TYPE mssql_backup, history true)
+
+query TT
+SELECT 'versions', string_agg(name, ',' ORDER BY name) FROM mssql_backup_changed_tables('tc', start_version := 1, end_version := 6) WHERE NOT is_ms_shipped AND row_changes
+UNION ALL
+SELECT 'diff', string_agg(name, ',' ORDER BY name) FROM mssql_backup_changed_tables('test/data/backup/full.bak', diff := 'test/data/backup/diff.bak') WHERE NOT is_ms_shipped AND row_changes
+ORDER BY 1
+----
+diff	events,items
+versions	events,items
+
+statement error
+SELECT count(*) FROM mssql_backup_changed_tables('test/data/backup/full.bak', diff := 'test/data/backup/diff.bak', start_version := 1)
+----
+diff := names its two states
+
+statement ok
+DETACH tc
+
+# Values stored off row changed in place (their LOB pages only), grown, a shrink, columns added and dropped: every table
+# whose rows changed listed, with its events.
+statement ok
+SET VARIABLE lc = ['test/data/backup/lob_changes/lob_changes_full.bak', 'test/data/backup/lob_changes/lob_changes_diff.bak', 'test/data/backup/lob_changes/lob_changes_shrink.bak']
+
+query TTT
+SELECT name, row_changes, schema_events FROM mssql_backup_changed_tables(getvariable('lc'), start_version := 1, end_version := 2) WHERE NOT is_ms_shipped ORDER BY name
+----
+defaults	true	NULL
+dropped	true	NULL
+evolved	true	[column_dropped, column_added, column_added]
+inroot	true	NULL
+inrow	true	NULL
+lobs	true	NULL
+overflow	true	NULL
+renamed	true	[column_dropped, column_added]
+small	true	NULL
+texts	true	NULL
+
+statement ok
+CREATE MACRO lc_changes(t, a, b) AS TABLE
+SELECT count(*) AS n FROM mssql_backup_table_changes(getvariable('lc'), 'dbo', t, start_version := a, end_version := b)
+
+statement ok
+CREATE MACRO lc_missed(a, b) AS TABLE
+SELECT count(*) AS n FROM (
+	SELECT 'defaults' AS t WHERE (FROM lc_changes('defaults', a, b)) > 0 UNION ALL SELECT 'dropped' WHERE (FROM lc_changes('dropped', a, b)) > 0
+	UNION ALL SELECT 'dropped_inrow' WHERE (FROM lc_changes('dropped_inrow', a, b)) > 0 UNION ALL SELECT 'inroot' WHERE (FROM lc_changes('inroot', a, b)) > 0
+	UNION ALL SELECT 'inrow' WHERE (FROM lc_changes('inrow', a, b)) > 0 UNION ALL SELECT 'lobs' WHERE (FROM lc_changes('lobs', a, b)) > 0
+	UNION ALL SELECT 'overflow' WHERE (FROM lc_changes('overflow', a, b)) > 0 UNION ALL SELECT 'small' WHERE (FROM lc_changes('small', a, b)) > 0
+	UNION ALL SELECT 'texts' WHERE (FROM lc_changes('texts', a, b)) > 0)
+WHERE t NOT IN (SELECT name FROM mssql_backup_changed_tables(getvariable('lc'), start_version := a, end_version := b) WHERE row_changes)
+
+query III
+SELECT (FROM lc_missed(1, 2)), (FROM lc_missed(1, 3)), (FROM lc_missed(2, 3))
+----
+0	0	0
+
+# Two fulls under recovery (undo_keys: a base, then a full across an open transaction): no differential over the
+# older full, and no transaction open at the older state, so its tail does not count (review of #811). Every table
+# the newer full's open transaction changed is listed (its tail holds records of each), each recovered in both
+# states; the change listing then finds no row, recovery undoing the transaction: a superset, not the exact set.
+statement ok
+ATTACH 'test/data/backup/undo_keys/*.bak' AS uk (TYPE mssql_backup, history true, recovery true)
+
+query III
+SELECT count(*), count(*) FILTER (WHERE row_changes), count(*) FILTER (WHERE status = 'recovered')
+FROM uk.changed_tables(start_version := 1, end_version := 2) WHERE NOT is_ms_shipped
+----
+23	23	23
+
+query II
+SELECT (SELECT count(*) FROM uk.table_changes('dbo', 'k_varchar', start_version := 1, end_version := 2)),
+	(SELECT count(*) FROM uk.table_changes('dbo', 'k_guid', start_version := 1, end_version := 2))
+----
+0	0

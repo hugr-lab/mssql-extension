@@ -1,0 +1,2 @@
+xml_full|xml_full.bak
+xml_diff|xml_diff.bak

@@ -6,6 +6,8 @@
 #include "codec/type_family.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "mssql_memory_hook.hpp"
+#include "mssql_reserved_bytes.hpp"
 #include "tds/encoding/type_converter.hpp"
 #include "tds/tds_connection.hpp"
 #include "tds/tds_token_parser.hpp"
@@ -87,6 +89,21 @@ public:
 	// Non-copyable, non-movable (manages connection)
 	MSSQLResultStream(const MSSQLResultStream &) = delete;
 	MSSQLResultStream &operator=(const MSSQLResultStream &) = delete;
+
+	//! Spec 099 D1: the stream's in-flight buffers -- the token parser's, the column staging -- reserved against
+	//! DuckDB's memory_limit through `buffers` before they grow, given back when the stream ends. D3: a chunk closes
+	//! on its staged bytes at `budget`'s share of one of DuckDB's `threads` (mssql::InFlightShare; `budget` the
+	//! statement's operator budget, D9), never past STAGING_CHUNK_PAYLOAD_BUDGET_BYTES.
+	//! Called on the client thread before Initialize; a stream never given one is not accounted.
+	void AccountMemory(BufferManager &buffers, uint64_t budget, idx_t threads);
+	//! The staged bytes a chunk closes at (AccountMemory's; the 32 MB ceiling when not accounted).
+	idx_t PayloadBudget() const {
+		return payload_budget_;
+	}
+	//! The least a chunk's payload budget falls to: a chunk holds a row whatever it is (D4 refuses one too large).
+	static constexpr idx_t MIN_PAYLOAD_BUDGET_BYTES = 256 * 1024;
+	//! A stream's reservation rounds up to this: many run at once (a query's scans), a few buffers each.
+	static constexpr uint64_t RESERVATION_STEP = 256 * 1024;
 
 	// Initialize the stream (send query, wait for COLMETADATA)
 	// Returns true if initialization succeeded
@@ -212,8 +229,55 @@ private:
 	// timeout_ms: socket receive timeout in milliseconds
 	bool ReadMoreData(int timeout_ms);
 
+	//! Initialize's part in one token: true once the stream has its columns (Streaming) or its final
+	//! DONE with none (Complete).
+	bool ConsumeInitialToken(tds::ParsedTokenType token);
+	//! The parser's COLMETADATA as the stream's columns: names, types, and the counters' per-column facts.
+	void AdoptColumnMetadata();
+	//! The parser's ERROR token, kept; a fatal one (severity >= 20) throws at once.
+	void NoteServerError();
+
+	// The parts of FillChunk, in the order it runs them.
+
+	//! False when there is nothing to read: the stream is over, or was cancelled (and is drained here).
+	bool ReadyToFill();
+	//! Whether this chunk takes the staged read path, which is then set up for it.
+	bool BeginStagedChunk(DataChunk &chunk);
+	//! FillChunk's phase times, in nanoseconds (measured only when timing_enabled_).
+	struct FillPhaseTimes {
+		uint64_t parse_ns = 0;
+		uint64_t read_ns = 0;
+		uint64_t process_ns = 0;
+	};
+	//! The token loop: rows into the chunk until it is full, the stream ends, or a read gives nothing
+	//! more. Returns the rows read.
+	idx_t ReadRows(DataChunk &chunk, bool staged, FillPhaseTimes &times);
+	//! Any token of the loop but a row. True when the chunk ends here.
+	bool ConsumeStreamToken(tds::ParsedTokenType token, idx_t row_count, uint64_t &read_time_ns);
+	//! A DONE token: throws on its error bit, ends the stream on a final one.
+	void ConsumeDone();
+	//! The parser has no whole token: read another packet. True when the chunk ends here -- the stream
+	//! is complete, or the read failed with rows already in the chunk (with none, it throws).
+	bool ReadForMoreRows(idx_t row_count, uint64_t &read_time_ns);
+	//! The stream Complete, its connection back to Idle.
+	void FinishStream();
+	[[noreturn]] void FailOnParseError();
+	//! A second COLMETADATA: the rest of the response is drained and the batch refused.
+	[[noreturn]] void RefuseSecondResultSet();
+	//! Publishes the staged chunk and notes what its columns call a warning for.
+	void FinishStagedChunk(DataChunk &chunk, idx_t row_count);
+	void NoteStagedColumn(idx_t c);
+
 	// Process parsed row into DataChunk
 	void ProcessRow(DataChunk &chunk, idx_t row_idx);
+	//! How many of the SQL columns ProcessRow fills.
+	idx_t ColumnsToFill(const DataChunk &chunk) const;
+	//! What a value ProcessRow converted calls a warning for: its spatial / sql_variant notes, a vector
+	//! read from its text. Called for the columns of those kinds only; the rest of ProcessRow's work per
+	//! value stays in its loop.
+	void NoteDecodeNotes(idx_t col_idx, const Vector &target_vector,
+						 const mssql::codec::variant::VariantColumnNotes *variant_notes,
+						 const mssql::codec::spatial::SpatialColumnNotes *spatial_notes);
 
 	// Staged read path (spec 055 T5). Resolve the output vector for each SQL
 	// column exactly once per chunk, applying the same target_vectors_ /
@@ -228,6 +292,10 @@ private:
 	// Drain remaining TDS tokens after detecting an error (e.g., multiple result sets)
 	// Similar to DrainAfterCancel but without sending ATTENTION signal
 	void DrainRemainingTokens();
+
+	//! The next token of a drain. False when the response cannot be parsed (the row reader threw): the
+	//! connection is then closed and the stream in Error, and the drain is over (issue #682).
+	bool DrainNextToken(tds::ParsedTokenType &token);
 
 	// Connection (shared with pool)
 	std::shared_ptr<tds::TdsConnection> connection_;
@@ -266,6 +334,30 @@ private:
 	std::atomic<bool> is_cancelled_;
 
 	// Parser
+	//! Spec 099 D1: the in-flight buffers' reservation (AccountMemory). Declared before the parser and the staging,
+	//! so it outlives them; freed on whatever thread ends the stream (the pool's counters only).
+	class InFlightMemory : public mssql::MemoryHook {
+	public:
+		InFlightMemory(BufferManager &buffers, std::string context_name)
+			: reserved_(buffers, "MSSQL: the rows of '" + context_name + "' in flight", RESERVATION_STEP),
+			  buffers_(buffers),
+			  context_name_(std::move(context_name)) {}
+		//! D4: past what the limit leaves, DuckDB's out of memory, worded for the user: a value is read whole.
+		void Grow(size_t bytes) override;
+		void Shrink(size_t bytes) override {
+			held_ -= std::min<uint64_t>(bytes, held_);
+			reserved_.Hold(held_);	// gives back only: never throws
+		}
+
+	private:
+		mssql::ReservedBytes reserved_;
+		BufferManager &buffers_;
+		std::string context_name_;
+		uint64_t held_ = 0;
+	};
+	std::unique_ptr<InFlightMemory> memory_;
+	//! The staged bytes past which a chunk closes (D3; AccountMemory).
+	idx_t payload_budget_ = mssql::codec::staging::STAGING_CHUNK_PAYLOAD_BUDGET_BYTES;
 	tds::TokenParser parser_;
 
 	// Column info (set after COLMETADATA)
@@ -306,6 +398,14 @@ private:
 	bool SpatialWarningPending(idx_t c) const;
 	//! Log the spatial WARNINGs not yet logged, one a column for each kind.
 	void SurfaceSpatialWarnings(ClientContext &context);
+	//! SurfaceWarnings' other parts, each once a column: datetime2 values read as NULL, a vector read
+	//! from its text, sql_variant values read as their bytes, code-page bytes handed over verbatim.
+	void SurfaceOutOfRangeWarnings(ClientContext &context);
+	void SurfaceVectorTextWarnings(ClientContext &context);
+	void SurfaceVariantWarnings(ClientContext &context);
+	void SurfaceCollationWarnings(ClientContext &context);
+	//! What SurfaceCollationWarnings tells the caller to do about it.
+	const char *VerbatimBytesFix() const;
 	bool is_catalog_scan_ = false;
 
 	// Statistics
@@ -355,6 +455,12 @@ private:
 		uint64_t fill_parse_ns = 0;	   // TDS token/row framing
 		uint64_t fill_read_ns = 0;	   // socket wait (server + network term)
 		uint64_t fill_process_ns = 0;  // per-value decode + chunk fill
+		// Spec 099 task 1: what the stream holds in flight, at its peak (checked once a chunk): the token parser's
+		// buffer, the staging arrays (neither seen by DuckDB's memory_limit), and the finished chunk's vectors
+		// with their string heaps (DuckDB's, accounted).
+		uint64_t peak_parser_bytes = 0;
+		uint64_t peak_staging_bytes = 0;
+		uint64_t peak_chunk_bytes = 0;
 	};
 
 	// Count one processed row into counters_ (called from ProcessRow when

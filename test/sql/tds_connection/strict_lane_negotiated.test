@@ -1,0 +1,56 @@
+# name: test/sql/tds_connection/strict_lane_negotiated.test
+# description: spec 098 -- on the strict lane, what a strict session negotiated: TLS 1.3, and a key exchange policy the server cannot meet refused
+# group: [tds_connection]
+
+# Only on the strict lane (MSSQL_TEST_STRICT=1: scripts/ci/integration_test.sh, a SQL Server 2025 with a
+# CA-signed certificate). pool_stats_tls.test checks the columns' shape on every lane; this pins their
+# values where they are known, so a regression that capped strict at TLS 1.2 fails here (review of #730).
+
+require mssql
+
+require-env MSSQL_TEST_STRICT 1
+
+require-env MSSQL_TEST_DSN
+
+statement ok
+ATTACH '{MSSQL_TEST_DSN}' AS sln (TYPE mssql);
+
+query I
+SELECT * FROM mssql_scan('sln', 'SELECT 7');
+----
+7
+
+# A strict session on SQL Server 2025 is TLS 1.3, with a named key exchange group.
+query II
+SELECT tls_version, length(tls_key_exchange) > 0 FROM mssql_pool_stats('sln');
+----
+TLSv1.3	true
+
+# And the server sees TDS 8.0 (the stats carry no TDS version: this is the server's own word).
+query I
+SELECT * FROM mssql_scan('sln', 'SELECT CONVERT(varchar(10), CAST(protocol_version AS varbinary(4)), 1) FROM sys.dm_exec_connections WHERE session_id = @@SPID');
+----
+0x08000000
+
+statement ok
+DETACH sln;
+
+# A group list is a rule too: the session is made on a group of the list.
+statement ok
+ATTACH '{MSSQL_TEST_DSN};TlsKeyExchange=secp384r1' AS sln_list (TYPE mssql);
+
+query I
+SELECT tls_key_exchange FROM mssql_pool_stats('sln_list');
+----
+secp384r1
+
+statement ok
+DETACH sln_list;
+
+# TlsKeyExchange=pq against this server, whose TLS library (the image's OpenSSL 3.0) has no ML-KEM: refused
+# with the policy's wording, before any credential is sent (review of #732: measured by hand only until now).
+# When the image's OpenSSL gains ML-KEM this ATTACH will succeed: then assert the group instead.
+statement error
+ATTACH '{MSSQL_TEST_DSN};TlsKeyExchange=pq' AS sln_pq (TYPE mssql);
+----
+TLS handshake failed under TlsKeyExchange=pq

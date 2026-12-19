@@ -24,6 +24,7 @@
 #include "tds/tds_types.hpp"
 
 #include <simdutf.h>
+#include "codec/string_heap.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -515,9 +516,11 @@ void DecodeChunkImpl(const staging::ColumnStaging &st, idx_t count, Vector &out)
 	// When the bound is at most 12 bytes EmptyString inlines its storage into
 	// this local. That stays correct: every value is then shorter than the inline
 	// threshold too, so each string_t below copies rather than retains a pointer.
-	string_t blob_slot = StringVector::EmptyString(out, Utf8UpperBound(units));
-	char *const blob = blob_slot.GetDataWriteable();
 	const char16_t *const src = reinterpret_cast<const char16_t *>(st.buffer.data());
+	// Spec 099 D2: past what memory_limit leaves, the units measured instead (TightUtf8Bound).
+	string_t blob_slot =
+		EmptyStringWithin(out, Utf8UpperBound(units), [src, units]() { return TightUtf8Bound(src, units); });
+	char *const blob = blob_slot.GetDataWriteable();
 
 	// The checked converter validates AND converts in the same pass and returns
 	// the byte count. That is what removes the length pass rather than merely

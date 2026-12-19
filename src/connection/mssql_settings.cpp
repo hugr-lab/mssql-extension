@@ -1,4 +1,5 @@
 #include "connection/mssql_settings.hpp"
+#include <cstdlib>
 #include "catalog/mssql_column_info.hpp"
 #include "copy/bcp_config.hpp"
 #include "dml/ctas/mssql_ctas_config.hpp"
@@ -8,21 +9,41 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
+#include "query/mssql_query_hints.hpp"
 
 namespace duckdb {
 
 //===----------------------------------------------------------------------===//
 // Setting Validators
 //===----------------------------------------------------------------------===//
+// Each lets a NULL through: MSSQLSettingValue reads it as the default, as after `RESET x`.
 
 static void ValidatePositive(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
 	auto val = parameter.GetValue<int64_t>();
 	if (val < 1) {
 		throw InvalidInputException("Value must be >= 1, got: %lld", val);
 	}
 }
 
+// mssql_maxdop: 0 (no hint) to the server's highest MAXDOP.
+static void ValidateMaxdop(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
+	auto val = parameter.GetValue<int64_t>();
+	if (val < 0 || val > mssql::MAX_MAXDOP) {
+		throw InvalidInputException("mssql_maxdop must be 0 (no hint) to %lld, got: %lld", (long long)mssql::MAX_MAXDOP,
+									(long long)val);
+	}
+}
+
 static void ValidateNonNegative(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
 	auto val = parameter.GetValue<int64_t>();
 	if (val < 0) {
 		throw InvalidInputException("Value must be >= 0, got: %lld", val);
@@ -46,14 +67,20 @@ static void ValidateBackupChangeHash(ClientContext &context, SetScope scope, Val
 }
 
 static void ValidateBackupFuzzy(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
 	const auto v = StringUtil::Lower(parameter.ToString());
-	if (!parameter.IsNull() && v != "warn" && v != "error" && v != "ignore") {
+	if (v != "warn" && v != "error" && v != "ignore") {
 		throw InvalidInputException("mssql_backup_fuzzy: '%s' is not 'warn', 'error' or 'ignore'",
 									parameter.ToString());
 	}
 }
 
 static void ValidateDmlPlatform(ClientContext &context, SetScope scope, Value &parameter) {
+	if (parameter.IsNull()) {
+		return;
+	}
 	const auto v = StringUtil::Lower(parameter.ToString());
 	if (!v.empty() && v != "sqlserver" && v != "fabric" && v != "synapse") {
 		throw InvalidInputException("mssql_test_dml_platform must be '', 'sqlserver', 'fabric' or 'synapse', got '%s'",
@@ -82,9 +109,10 @@ static void ValidateCollationName(ClientContext &context, SetScope scope, Value 
 //===----------------------------------------------------------------------===//
 
 void RegisterMSSQLSettings(ExtensionLoader &loader) {
-	auto &db = loader.GetDatabaseInstance();
-	auto &config = DBConfig::GetConfig(db);
+	RegisterMSSQLSettings(DBConfig::GetConfig(loader.GetDatabaseInstance()));
+}
 
+void RegisterMSSQLSettings(DBConfig &config) {
 	// mssql_connection_limit - Maximum connections per attached database context
 	config.AddExtensionOption("mssql_connection_limit", "Maximum connections per attached mssql database",
 							  LogicalType::BIGINT, Value::BIGINT(tds::DEFAULT_CONNECTION_LIMIT), ValidatePositive,
@@ -316,6 +344,34 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "Send pushed filter constants as sp_executesql parameters (one plan per shape)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
 
+	// mssql_join_filter_pushdown (spec 094 P0): the filters a join pushes into a catalog scan once its build side
+	// is known -- IN lists, min / max, a prefix range's bounds -- sent to the server as a superset of the rows the
+	// join matches (FilterEncoder::EncodeJoinFilters). Off sends only a join's plain comparison where the server
+	// decides it as DuckDB does (issue #758), as before.
+	config.AddExtensionOption("mssql_join_filter_pushdown",
+							  "Send the filters a join pushes into a catalog scan (IN lists, ranges) to SQL Server",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+
+	// mssql_vector_pushdown (spec 094 P1): a vector distance (array_distance, array_cosine_distance, the inner
+	// products) of a float32 vector(n) column goes to SQL Server 2025 as VECTOR_DISTANCE -- a condition as a
+	// superset DuckDB applies again (D0), with the guard of rows the server does not compute as DuckDB (X1c).
+	// Read per statement, when the scan's filters are pushed, and per rewrite by the remote-pushdown writer (P1b: a
+	// result column or an ORDER BY key of a statement pushed whole). Off: DuckDB computes every distance itself.
+	config.AddExtensionOption("mssql_vector_pushdown",
+							  "Push vector distances (array_distance, array_cosine_distance, inner products) of a "
+							  "float32 vector(n) column to SQL Server as VECTOR_DISTANCE",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+
+	// mssql_spatial_pushdown (spec 094 P2): a spatial predicate of a geometry / geography column and a constant
+	// (core `&&` / ST_Intersects_Extent, the spatial extension's ST_Intersects, ST_Within, ST_Contains, ST_Covers,
+	// ST_CoveredBy, ST_Touches, ST_Overlaps, ST_Crosses, ST_Equals, ST_DWithin) goes to the server as a superset
+	// DuckDB applies again (D0): the row's envelope against the constant's extent (D3, DQ-3 (a)). Read per
+	// statement, when the scan's filters are pushed. Off: DuckDB reads every row and decides alone.
+	config.AddExtensionOption("mssql_spatial_pushdown",
+							  "Push spatial predicates of a geometry / geography column and a constant to SQL "
+							  "Server, as the row's envelope against the constant's extent (DuckDB re-checks)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+
 	// mssql_pushdown_join_rows_threshold (spec 079 PR E1): a pushed join whose
 	// gain is not certain -- no aggregate / DISTINCT / LIMIT over it, a link
 	// that equates no unique key (many-to-many, CROSS) -- could send MORE rows
@@ -430,7 +486,7 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 
 	// Spec 080 D5: whether the remote-pushdown rewriter sends an UPDATE / DELETE
 	// it can render to the server as one statement (mssql_dml). Read per
-	// rewrite, unlike mssql_remote_pushdown (read at ATTACH): the switch for the
+	// rewrite, as mssql_remote_pushdown is: the switch for the
 	// DML half alone. Off, every UPDATE / DELETE takes the shipped path.
 	config.AddExtensionOption("mssql_dml_pushdown",
 							  "Send an UPDATE / DELETE the remote-pushdown rewriter can render to SQL Server as one "
@@ -612,15 +668,28 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 
 	// mssql_remote_pushdown - Spec 079: offer whole statements to DuckDB's
 	// remote-pushdown rewriter, which then runs what this catalog can render as
-	// one T-SQL statement on the server. Read once per catalog, at ATTACH: it
-	// fixes the catalog's answer to Supports(IS_REMOTE) and
-	// Supports(EXECUTE_QUERY_NODE) for its life -- DatabaseManager counts remote
-	// catalogs from IS_REMOTE at ATTACH and DETACH, so the answer must not change
-	// under it (spec 079 D6). On by default since PR E2.
+	// one T-SQL statement on the server. On by default since PR E2. Read per
+	// statement since D6's revision (owner, 2026-12-17): a SET in the session
+	// first, then the catalog's `remote_pushdown` ATTACH option, then SET GLOBAL
+	// (MSSQLCatalog::RemotePushdownOn) -- so every catalog answers
+	// Supports(IS_REMOTE / EXECUTE_QUERY_NODE), and the dry run declines. A plain
+	// SET is the session's (SetScope::SESSION).
 	config.AddExtensionOption("mssql_remote_pushdown",
-							  "Push whole SELECT statements to SQL Server through DuckDB's remote-pushdown rewriter; "
-							  "read at ATTACH (default: true)",
-							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::GLOBAL);
+							  "Push whole statements to SQL Server through DuckDB's remote-pushdown rewriter; per "
+							  "statement: this session's SET, else the remote_pushdown ATTACH option, else SET GLOBAL "
+							  "(default: true)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(true), nullptr, SetScope::SESSION);
+
+	// mssql_maxdop (owner, 2026-12-17; spec 094 X7): `OPTION (MAXDOP n)` on the
+	// statements the extension writes -- a catalog scan, a statement pushed
+	// whole, a staged UPDATE / DELETE / MERGE; never a user's own SQL
+	// (mssql_scan, mssql_exec) or a metadata query. 0: no hint. Per statement:
+	// a SET in the session, then the catalog's `maxdop` ATTACH option, then SET
+	// GLOBAL (MSSQLCatalog::Maxdop).
+	config.AddExtensionOption("mssql_maxdop",
+							  "OPTION (MAXDOP n) on the statements the extension writes (0: no hint); per statement: "
+							  "this session's SET, else the maxdop ATTACH option, else SET GLOBAL (default: 0)",
+							  LogicalType::BIGINT, Value::BIGINT(0), ValidateMaxdop, SetScope::SESSION);
 
 	// mssql_backup_cache - Spec 085 D9 (task 22): a backup file function keeps what it opened -- the
 	// headers, the page index, the allocation map, the bootstrap tables -- in the DuckDB instance's
@@ -631,6 +700,39 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 							  "next call on the same unchanged files, in the DuckDB instance's object cache "
 							  "(default: true)",
 							  LogicalType::BOOLEAN, Value::BOOLEAN(true));
+
+	// mssql_backup_sweep - Spec 097 task 6 (*Many tables*): a backup's searched data passes (a compressed container's,
+	// under the default layout) read whole as parallel ranges when it is opened, every block placed: for an importer
+	// reading every table. A call's backup only where the opened-file cache keeps it. Without it a remote pass is swept
+	// once its readers want half of its cache blocks. An ATTACH's sweep option wins, and the setting at the ATTACH
+	// holds for the attached backup.
+	config.AddExtensionOption("mssql_backup_sweep",
+							  "Read a backup's searched data passes whole as parallel ranges when a call opens it (one "
+							  "the opened-file cache keeps), every block placed: for reading every table (default: "
+							  "false; an ATTACH's sweep option wins)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(false));
+
+	// mssql_spatial_validate - Spec 093 T6 (DQ-51): the V (valid) bit of a geometry / geography value written to
+	// SQL Server is the write kernel's simple checks, as GDAL's driver sets it without GEOS; on, the spatial
+	// extension's ST_IsValid decides it too (refused while spatial is not loaded). The COPY / ATTACH option
+	// spatial_validate wins.
+	config.AddExtensionOption("mssql_spatial_validate",
+							  "Check each geometry / geography value written with the spatial extension's ST_IsValid "
+							  "(GEOS) for its valid flag; needs LOAD spatial (default false: simple checks)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	// mssql_backup_strict_layout - Spec 097 D2: a compressed or encrypted backup's container passes found by DQ-41's
+	// walk (from the chain's start or a seek index entry) instead of resync (D1, the default). Resync reads only the
+	// blocks a table's pages are in; a compressed block without encryption can carry row bytes verbatim, so a
+	// writer to the source database could plant headers a probe takes for real ones: an importer that does not
+	// trust the source's row data sets this. The call's strict_layout := wins, then an ATTACH's. Its default is true
+	// under MSSQL_TEST_BACKUP_STRICT_LAYOUT=1, the test matrix's knob: CI runs the backup tests under both layouts.
+	const char *strict_env = std::getenv("MSSQL_TEST_BACKUP_STRICT_LAYOUT");
+	const bool strict_default = strict_env && std::string(strict_env) == "1";
+	config.AddExtensionOption("mssql_backup_strict_layout",
+							  "Find a compressed or encrypted backup's blocks by walking its chain (reads every byte "
+							  "before a table's) instead of resync (default false: only the blocks a scan needs; "
+							  "true for a backup whose row data is not trusted)",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(strict_default));
 
 	// mssql_backup_fuzzy - Spec 085 D11 (task 27): what a backup function does with a table the backup's
 	// log tail says is not consistent (a transaction open at its end changed it, or one finished after
@@ -684,6 +786,73 @@ void RegisterMSSQLSettings(ExtensionLoader &loader) {
 }
 
 //===----------------------------------------------------------------------===//
+// Reading a setting
+//===----------------------------------------------------------------------===//
+
+// What a lookup found, in the setting's type; the registered default for nothing or a NULL. DuckDB stores
+// `SET x = NULL` as NULL, and a value given when the database is opened is stored unvalidated (cast to the
+// setting's type when the extension was already loaded, as given otherwise).
+static Value SettingOrDefault(const DBConfig &config, const char *name, bool found, const Value &value) {
+	ExtensionOption option;
+	if (!config.TryGetExtensionOption(name, option)) {
+		throw InternalException("MSSQL setting '%s' is not registered", name);
+	}
+	if (!found || value.IsNull()) {
+		return option.default_value;
+	}
+	if (value.type() == option.type) {
+		return value;
+	}
+	auto cast = value.DefaultTryCastAs(option.type);
+	if (!cast) {
+		throw InvalidInputException("MSSQL setting '%s' expects %s, got '%s'", name, option.type.ToString(),
+									value.ToString());
+	}
+	return *cast;
+}
+
+Value MSSQLSettingValue(ClientContext &context, const char *name) {
+	Value value;
+	const bool found = static_cast<bool>(context.TryGetCurrentSetting(name, value));
+	return SettingOrDefault(DBConfig::GetConfig(context), name, found, value);
+}
+
+bool MSSQLSettingBool(ClientContext &context, const char *name) {
+	return BooleanValue::Get(MSSQLSettingValue(context, name));
+}
+
+bool MSSQLSessionSetting(ClientContext &context, const char *name, Value &out) {
+	Value value;
+	auto lookup = context.TryGetCurrentSetting(name, value);
+	if (!lookup || lookup.GetScope() != SettingScope::LOCAL || value.IsNull()) {
+		return false;
+	}
+	out = SettingOrDefault(DBConfig::GetConfig(context), name, true, value);
+	return true;
+}
+
+Value MSSQLGlobalSetting(ClientContext &context, const char *name) {
+	auto &config = DBConfig::GetConfig(context);
+	Value value;
+	const bool found = static_cast<bool>(config.TryGetCurrentSetting(name, value));
+	return SettingOrDefault(config, name, found, value);
+}
+
+int64_t MSSQLSettingInt(ClientContext &context, const char *name) {
+	return BigIntValue::Get(MSSQLSettingValue(context, name));
+}
+
+string MSSQLSettingString(ClientContext &context, const char *name) {
+	return StringValue::Get(MSSQLSettingValue(context, name));
+}
+
+bool MSSQLSettingBool(const DBConfig &config, const char *name) {
+	Value value;
+	const bool found = static_cast<bool>(config.TryGetCurrentSetting(name, value));
+	return BooleanValue::Get(SettingOrDefault(config, name, found, value));
+}
+
+//===----------------------------------------------------------------------===//
 // Loading Configuration
 //===----------------------------------------------------------------------===//
 
@@ -697,153 +866,93 @@ bool LoadErrorOnDivisionByZero(ClientContext &context) {
 
 MSSQLPoolConfig LoadPoolConfig(ClientContext &context) {
 	MSSQLPoolConfig config;
-	Value val;
+	config.connection_limit = static_cast<size_t>(MSSQLSettingInt(context, "mssql_connection_limit"));
 
-	if (context.TryGetCurrentSetting("mssql_connection_limit", val)) {
-		config.connection_limit = static_cast<size_t>(val.GetValue<int64_t>());
-	}
+	config.connection_cache = MSSQLSettingBool(context, "mssql_connection_cache");
 
-	if (context.TryGetCurrentSetting("mssql_connection_cache", val)) {
-		config.connection_cache = val.GetValue<bool>();
-	}
+	config.connection_timeout = static_cast<int>(MSSQLSettingInt(context, "mssql_connection_timeout"));
 
-	if (context.TryGetCurrentSetting("mssql_connection_timeout", val)) {
-		config.connection_timeout = static_cast<int>(val.GetValue<int64_t>());
-	}
+	config.idle_timeout = static_cast<int>(MSSQLSettingInt(context, "mssql_idle_timeout"));
 
-	if (context.TryGetCurrentSetting("mssql_idle_timeout", val)) {
-		config.idle_timeout = static_cast<int>(val.GetValue<int64_t>());
-	}
+	config.min_connections = static_cast<size_t>(MSSQLSettingInt(context, "mssql_min_connections"));
 
-	if (context.TryGetCurrentSetting("mssql_min_connections", val)) {
-		config.min_connections = static_cast<size_t>(val.GetValue<int64_t>());
-	}
+	config.acquire_timeout = static_cast<int>(MSSQLSettingInt(context, "mssql_acquire_timeout"));
 
-	if (context.TryGetCurrentSetting("mssql_acquire_timeout", val)) {
-		config.acquire_timeout = static_cast<int>(val.GetValue<int64_t>());
-	}
+	config.query_timeout = static_cast<int>(MSSQLSettingInt(context, "mssql_query_timeout"));
 
-	if (context.TryGetCurrentSetting("mssql_query_timeout", val)) {
-		config.query_timeout = static_cast<int>(val.GetValue<int64_t>());
-	}
+	config.metadata_timeout = static_cast<int>(MSSQLSettingInt(context, "mssql_metadata_timeout"));
 
-	if (context.TryGetCurrentSetting("mssql_metadata_timeout", val)) {
-		config.metadata_timeout = static_cast<int>(val.GetValue<int64_t>());
-	}
+	config.login7_max_packet = MSSQLSettingInt(context, "mssql_login7_max_packet");
 
-	if (context.TryGetCurrentSetting("mssql_login7_max_packet", val)) {
-		config.login7_max_packet = val.GetValue<int64_t>();
-	}
+	config.tds_packet_size = MSSQLSettingInt(context, "mssql_tds_packet_size");
 
-	if (context.TryGetCurrentSetting("mssql_tds_packet_size", val)) {
-		config.tds_packet_size = val.GetValue<int64_t>();
-	}
+	config.utf8_support = MSSQLSettingBool(context, "mssql_utf8_support");
 
-	if (context.TryGetCurrentSetting("mssql_utf8_support", val)) {
-		config.utf8_support = val.GetValue<bool>();
-	}
-
-	if (context.TryGetCurrentSetting("mssql_vector_support", val)) {
-		config.vector_support = val.GetValue<bool>();
-	}
+	config.vector_support = MSSQLSettingBool(context, "mssql_vector_support");
 
 	return config;
 }
 
 int64_t LoadCatalogCacheTTL(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_catalog_cache_ttl", val)) {
-		return val.GetValue<int64_t>();
-	}
-	return 0;  // Default: manual refresh only
+	return MSSQLSettingInt(context, "mssql_catalog_cache_ttl");
 }
 
 int LoadQueryTimeout(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_query_timeout", val)) {
-		return static_cast<int>(val.GetValue<int64_t>());
-	}
-	return tds::DEFAULT_QUERY_TIMEOUT;	// Default: 30 seconds
+	return static_cast<int>(MSSQLSettingInt(context, "mssql_query_timeout"));
 }
 
 int64_t LoadTestFailMetadataAfterRows(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_test_fail_metadata_after_rows", val)) {
-		return val.GetValue<int64_t>();
-	}
-	return 0;
+	return MSSQLSettingInt(context, "mssql_test_fail_metadata_after_rows");
 }
 
 int64_t LoadPushdownJoinRowsThreshold(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_pushdown_join_rows_threshold", val) && !val.IsNull()) {
-		return val.GetValue<int64_t>();
-	}
-	return 1000000;
+	return MSSQLSettingInt(context, "mssql_pushdown_join_rows_threshold");
 }
 
 int64_t LoadPushdownMinRows(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_pushdown_min_rows", val) && !val.IsNull()) {
-		return val.GetValue<int64_t>();
-	}
-	return 0;
+	return MSSQLSettingInt(context, "mssql_pushdown_min_rows");
 }
 
 bool LoadScanParameterizeFilters(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_scan_parameterize_filters", val)) {
-		return val.GetValue<bool>();
-	}
-	return true;
+	return MSSQLSettingBool(context, "mssql_scan_parameterize_filters");
+}
+
+bool LoadJoinFilterPushdown(ClientContext &context) {
+	return MSSQLSettingBool(context, "mssql_join_filter_pushdown");
+}
+
+bool LoadVectorPushdown(ClientContext &context) {
+	return MSSQLSettingBool(context, "mssql_vector_pushdown");
+}
+
+bool LoadSpatialPushdown(ClientContext &context) {
+	return MSSQLSettingBool(context, "mssql_spatial_pushdown");
 }
 
 bool LoadDmlPushdown(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_dml_pushdown", val) && !val.IsNull()) {
-		return val.GetValue<bool>();
-	}
-	return true;
+	return MSSQLSettingBool(context, "mssql_dml_pushdown");
 }
 
 bool LoadTestForceIntersectJoinForm(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_test_force_intersect_join_form", val)) {
-		return val.GetValue<bool>();
-	}
-	return false;
+	return MSSQLSettingBool(context, "mssql_test_force_intersect_join_form");
 }
 
 int64_t LoadTestFailParseAfterTokens(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_test_fail_parse_after_tokens", val)) {
-		return val.GetValue<int64_t>();
-	}
-	return 0;
+	return MSSQLSettingInt(context, "mssql_test_fail_parse_after_tokens");
 }
 
 int LoadMetadataTimeout(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_metadata_timeout", val)) {
-		return static_cast<int>(val.GetValue<int64_t>());
-	}
-	return tds::DEFAULT_METADATA_TIMEOUT;  // Default: 300 seconds
+	return static_cast<int>(MSSQLSettingInt(context, "mssql_metadata_timeout"));
 }
 
 // Spec 047 (US2): timeout for the eager ATTACH-time credential round trip.
 // 0 ⇒ fall back to mssql_connection_timeout (the steady-state ceiling).
 int LoadAttachValidationTimeout(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_attach_validation_timeout", val)) {
-		auto seconds = static_cast<int>(val.GetValue<int64_t>());
-		if (seconds > 0) {
-			return seconds;
-		}
+	const auto seconds = static_cast<int>(MSSQLSettingInt(context, "mssql_attach_validation_timeout"));
+	if (seconds > 0) {
+		return seconds;
 	}
-	if (context.TryGetCurrentSetting("mssql_connection_timeout", val)) {
-		return static_cast<int>(val.GetValue<int64_t>());
-	}
-	return tds::DEFAULT_CONNECTION_TIMEOUT;
+	return static_cast<int>(MSSQLSettingInt(context, "mssql_connection_timeout"));
 }
 
 //===----------------------------------------------------------------------===//
@@ -851,35 +960,19 @@ int LoadAttachValidationTimeout(ClientContext &context) {
 //===----------------------------------------------------------------------===//
 
 bool LoadStatisticsEnabled(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_enable_statistics", val)) {
-		return val.GetValue<bool>();
-	}
-	return DEFAULT_STATISTICS_ENABLED;
+	return MSSQLSettingBool(context, "mssql_enable_statistics");
 }
 
 int64_t LoadStatisticsLevel(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_statistics_level", val)) {
-		return val.GetValue<int64_t>();
-	}
-	return DEFAULT_STATISTICS_LEVEL;
+	return MSSQLSettingInt(context, "mssql_statistics_level");
 }
 
 bool LoadStatisticsUseDBCC(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_statistics_use_dbcc", val)) {
-		return val.GetValue<bool>();
-	}
-	return DEFAULT_STATISTICS_USE_DBCC;
+	return MSSQLSettingBool(context, "mssql_statistics_use_dbcc");
 }
 
 int64_t LoadStatisticsCacheTTL(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_statistics_cache_ttl_seconds", val)) {
-		return val.GetValue<int64_t>();
-	}
-	return DEFAULT_STATISTICS_CACHE_TTL;
+	return MSSQLSettingInt(context, "mssql_statistics_cache_ttl_seconds");
 }
 
 MSSQLStatisticsConfig LoadStatisticsConfig(ClientContext &context) {
@@ -897,27 +990,15 @@ MSSQLStatisticsConfig LoadStatisticsConfig(ClientContext &context) {
 
 MSSQLInsertConfig LoadInsertConfig(ClientContext &context) {
 	MSSQLInsertConfig config;
-	Value val;
+	config.batch_size = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_batch_size"));
 
-	if (context.TryGetCurrentSetting("mssql_insert_batch_size", val)) {
-		config.batch_size = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.max_rows_per_statement = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_max_rows_per_statement"));
 
-	if (context.TryGetCurrentSetting("mssql_insert_max_rows_per_statement", val)) {
-		config.max_rows_per_statement = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.max_sql_bytes = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_max_sql_bytes"));
 
-	if (context.TryGetCurrentSetting("mssql_insert_max_sql_bytes", val)) {
-		config.max_sql_bytes = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.use_bcp = MSSQLSettingBool(context, "mssql_insert_use_bcp");
 
-	if (context.TryGetCurrentSetting("mssql_insert_use_bcp", val)) {
-		config.use_bcp = val.GetValue<bool>();
-	}
-
-	if (context.TryGetCurrentSetting("mssql_insert_bcp_threshold", val)) {
-		config.bcp_threshold = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.bcp_threshold = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_bcp_threshold"));
 
 	// Validate loaded config
 	config.Validate();
@@ -947,64 +1028,41 @@ CTASConfig CTASConfig::Load(ClientContext &context) {
 
 CTASConfig LoadCTASConfig(ClientContext &context) {
 	CTASConfig config;
-	Value val;
-
 	// Load drop_on_failure setting
-	if (context.TryGetCurrentSetting("mssql_ctas_drop_on_failure", val)) {
-		config.drop_on_failure = val.GetValue<bool>();
-	}
+	config.drop_on_failure = MSSQLSettingBool(context, "mssql_ctas_drop_on_failure");
 
 	// Load text_type setting
-	if (context.TryGetCurrentSetting("mssql_ctas_text_type", val)) {
-		config.text_type = CTASConfig::ParseTextType(val.ToString());
-	}
+	config.text_type = CTASConfig::ParseTextType(MSSQLSettingString(context, "mssql_ctas_text_type"));
 
 	// Load the UTF-8 collation for VARCHAR targets (issue #225)
-	if (context.TryGetCurrentSetting("mssql_utf8_collation", val)) {
-		config.utf8_collation = val.IsNull() ? string() : val.ToString();
-	}
+	config.utf8_collation = MSSQLSettingString(context, "mssql_utf8_collation");
 
 	// Spec 060 D9: shape of the table CTAS creates
 	config.table_options = MSSQLTableOptions::FromSettings(context);
 
 	// Spec 060 D9: default length for an unannotated VARCHAR column
-	if (context.TryGetCurrentSetting("mssql_default_string_length", val)) {
-		const int64_t raw = val.IsNull() ? 0 : val.GetValue<int64_t>();
-		config.default_string_length = raw <= 0 ? 0 : static_cast<int32_t>(std::min<int64_t>(raw, INT32_MAX));
-	}
+	const int64_t raw_length = MSSQLSettingInt(context, "mssql_default_string_length");
+	config.default_string_length = raw_length <= 0 ? 0 : static_cast<int32_t>(std::min<int64_t>(raw_length, INT32_MAX));
 
 	// Inherit INSERT settings for batch insert phase (when use_bcp = false)
-	if (context.TryGetCurrentSetting("mssql_insert_batch_size", val)) {
-		config.batch_size = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.batch_size = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_batch_size"));
 
-	if (context.TryGetCurrentSetting("mssql_insert_max_rows_per_statement", val)) {
-		config.max_rows_per_statement = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.max_rows_per_statement = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_max_rows_per_statement"));
 
-	if (context.TryGetCurrentSetting("mssql_insert_max_sql_bytes", val)) {
-		config.max_sql_bytes = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.max_sql_bytes = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_insert_max_sql_bytes"));
 
 	//===----------------------------------------------------------------------===//
 	// BCP Mode Settings (Spec 027)
 	//===----------------------------------------------------------------------===//
 
 	// Load use_bcp setting (default: true)
-	if (context.TryGetCurrentSetting("mssql_ctas_use_bcp", val)) {
-		config.use_bcp = val.GetValue<bool>();
-	}
+	config.use_bcp = MSSQLSettingBool(context, "mssql_ctas_use_bcp");
 
 	// Inherit BCP settings from COPY configuration
-	if (context.TryGetCurrentSetting("mssql_copy_flush_rows", val)) {
-		config.bcp_flush_rows = static_cast<idx_t>(val.GetValue<int64_t>());
-	}
+	config.bcp_flush_rows = static_cast<idx_t>(MSSQLSettingInt(context, "mssql_copy_flush_rows"));
 
-	if (context.TryGetCurrentSetting("mssql_copy_tablock", val)) {
-		// Tri-state — see BCPCopyConfig's peer in bcp_config.cpp. The success of
-		// this call says nothing about whether the user chose; the value does.
-		config.bcp_tablock_choice = MSSQLParseTablockChoice(val.IsNull() ? string() : val.ToString());
-	}
+	// Tri-state — see BCPCopyConfig's peer in bcp_config.cpp.
+	config.bcp_tablock_choice = MSSQLParseTablockChoice(MSSQLSettingString(context, "mssql_copy_tablock"));
 
 	return config;
 }
@@ -1016,11 +1074,7 @@ CTASConfig LoadCTASConfig(ClientContext &context) {
 //===----------------------------------------------------------------------===//
 
 bool LoadConvertVarcharMax(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_convert_varchar_max", val)) {
-		return val.GetValue<bool>();
-	}
-	return DEFAULT_CONVERT_VARCHAR_MAX;
+	return MSSQLSettingBool(context, "mssql_convert_varchar_max");
 }
 
 //===----------------------------------------------------------------------===//
@@ -1028,19 +1082,11 @@ bool LoadConvertVarcharMax(ClientContext &context) {
 //===----------------------------------------------------------------------===//
 
 bool LoadCTASUseBCP(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_ctas_use_bcp", val)) {
-		return val.GetValue<bool>();
-	}
-	return DEFAULT_CTAS_USE_BCP;
+	return MSSQLSettingBool(context, "mssql_ctas_use_bcp");
 }
 
 bool LoadExecInvalidateCache(ClientContext &context) {
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_exec_invalidate_cache", val)) {
-		return val.GetValue<bool>();
-	}
-	return false;  // Default: do NOT auto-invalidate; manual invalidation like postgres_execute (#151)
+	return MSSQLSettingBool(context, "mssql_exec_invalidate_cache");
 }
 
 void MSSQLRequireExternalAccess(ClientContext &context, const string &what, const string &reaches) {

@@ -14,7 +14,12 @@ project(${TARGET_NAME})
 # Note: Do NOT set CMAKE_CXX_STANDARD here - DuckDB's build system handles this.
 # Using CACHE FORCE would override DuckDB's settings and cause ODR issues.
 
-include_directories(src/include src/include/tds/tls src/include/catalog src/include/table_scan src/include/dml src/include/dml/insert src/include/dml/update src/include/dml/delete src/include/copy src/include/azure)
+# duckdb-ext-common (a submodule): its contracts directory alone on the include path, not the repository's root
+# (review of #692); a clone without the submodule fails here, by name, not at a missing header.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/duckdb-ext-common/contracts/secret_compute.hpp)
+  message(FATAL_ERROR "duckdb-ext-common is not checked out: git submodule update --init duckdb-ext-common")
+endif()
+include_directories(src/include src/include/tds/tls src/include/catalog src/include/table_scan src/include/dml src/include/dml/insert src/include/dml/update src/include/dml/delete src/include/copy src/include/azure duckdb-ext-common/contracts)
 
 # Get DuckDB commit hash for version tracking
 execute_process(
@@ -134,6 +139,7 @@ set(EXTENSION_SOURCES
     src/mssql_extension.cpp
     src/mssql_secret.cpp
     src/mssql_connection_error.cpp
+    src/mssql_reserved_bytes.cpp
     src/mssql_connection_info.cpp
     src/mssql_connection_string.cpp
     src/mssql_storage.cpp
@@ -169,7 +175,13 @@ set(EXTENSION_SOURCES
     src/codec/uuid_codec.cpp
     src/codec/variant/variant_envelope.cpp
     src/codec/variant/variant_codec.cpp
+    src/codec/json/json_binary.cpp
+    src/codec/json/json_codec.cpp
+    src/codec/xml/binxml.cpp
+    src/codec/xml/xml_codec.cpp
     src/codec/clr/ssclrt_wkb.cpp
+    src/codec/clr/ssclrt_write.cpp
+    src/codec/clr/spatial_validate.cpp
     src/codec/clr/spatial_codec.cpp
     src/codec/clr/hierarchyid.cpp
     src/codec/clr/hierarchyid_codec.cpp
@@ -182,9 +194,12 @@ set(EXTENSION_SOURCES
     src/backup/backup_bytes.cpp
     src/backup/backup_catalog_model.cpp
     src/backup/backup_changes_function.cpp
+    src/backup/backup_changed_tables_function.cpp
     src/backup/backup_cd_record.cpp
+    src/backup/backup_cd_writer.cpp
     src/backup/backup_collation.cpp
     src/backup/backup_container.cpp
+    src/backup/backup_crypto.cpp
     src/backup/backup_function_common.cpp
     src/backup/backup_type_forms.cpp
     src/backup/backup_history.cpp
@@ -192,18 +207,22 @@ set(EXTENSION_SOURCES
     src/backup/backup_lob.cpp
     src/backup/backup_lob_map.cpp
     src/backup/backup_info_function.cpp
+    src/backup/backup_key_secret.cpp
     src/backup/backup_mtf.cpp
     src/backup/backup_files.cpp
     src/backup/backup_fuzzy.cpp
     src/backup/backup_hash.cpp
     src/backup/backup_log_tail.cpp
+    src/backup/backup_log_map.cpp
     src/backup/backup_open_pass.cpp
     src/backup/backup_opened.cpp
+    src/backup/backup_page_spill.cpp
     src/backup/backup_page.cpp
     src/backup/backup_page_index.cpp
     src/backup/backup_pass_search.cpp
     src/backup/backup_ranges.cpp
     src/backup/backup_record.cpp
+    src/backup/backup_recovery.cpp
     src/backup/backup_record_stager.cpp
     src/backup/backup_reservation.cpp
     src/backup/backup_scan_function.cpp
@@ -217,6 +236,14 @@ set(EXTENSION_SOURCES
     src/backup/backup_tables_function.cpp
     src/backup/backup_transactions_function.cpp
     src/backup/backup_xpress.cpp
+    src/backup/columnstore/cs_catalog.cpp
+    src/backup/columnstore/cs_container.cpp
+    src/backup/columnstore/cs_dictionary.cpp
+    src/backup/columnstore/cs_segment.cpp
+    src/backup/columnstore/cs_values.cpp
+    src/backup/columnstore/cs_vld.cpp
+    src/backup/columnstore/cs_vectors.cpp
+    src/backup/columnstore/cs_rowgroup.cpp
     src/backup/backup_zstd.cpp
     src/catalog/backup/mssql_backup_catalog.cpp
     src/backup/backup_source.cpp
@@ -247,6 +274,7 @@ set(EXTENSION_SOURCES
     # TLS layer (OpenSSL)
     src/tds/tls/tds_tls_impl.cpp
     src/tds/tls/tds_tls_context.cpp
+    src/tds/tls/tls_ca_bundle.cpp
     # Query execution layer (DuckDB integration)
     src/query/mssql_query_executor.cpp
     src/query/mssql_result_stream.cpp
@@ -286,12 +314,17 @@ set(EXTENSION_SOURCES
     src/table_scan/table_scan_state.cpp
     src/table_scan/table_scan_execute.cpp
     src/table_scan/filter_encoder.cpp
+    src/table_scan/join_filter_encoder.cpp
+    src/table_scan/mssql_spatial_join_hint.cpp
     src/table_scan/function_mapping.cpp
     src/table_scan/table_scan.cpp
     src/table_scan/table_scan_pushdown.cpp
     src/table_scan/table_scan_serialize.cpp
     src/table_scan/mssql_optimizer.cpp
     src/pushdown/mssql_expression_vocabulary.cpp
+    src/pushdown/mssql_vector_distance.cpp
+    src/pushdown/mssql_year_range.cpp
+    src/pushdown/mssql_session_zone.cpp
     src/pushdown/mssql_node_writer.cpp
     src/pushdown/mssql_node_writer_aggregates.cpp
     src/pushdown/mssql_node_writer_from.cpp
@@ -302,6 +335,9 @@ set(EXTENSION_SOURCES
     src/pushdown/mssql_node_writer_setops.cpp
     src/pushdown/mssql_node_writer_subqueries.cpp
     src/pushdown/mssql_node_writer_values.cpp
+    src/pushdown/mssql_node_writer_vectors.cpp
+    src/pushdown/mssql_node_writer_dates.cpp
+    src/pushdown/mssql_node_writer_spatial.cpp
     src/pushdown/mssql_node_writer_windows.cpp
     src/pushdown/mssql_order_term.cpp
     src/pushdown/mssql_pushdown_resolution.cpp

@@ -1,0 +1,77 @@
+# name: test/sql/backup/mssql_backup_blocksize.test
+# description: Containers laid out in the backup's blocks (BLOCKSIZE; a BACKUP TO URL writes 64 KB ones): the block
+#              size is the media label's soft filemark block size, and the header, the SFMB, the chain and the tail
+#              follow it. test/data/backup/blocksize (test/backup/gen/blocksize.sql, SQL Server 2025): fulls at 4, 16
+#              and 64 KB, ZSTD and a stripe at 64 KB, a differential and a log at 64 KB. Every one reads the rows the
+#              4 KB one does. No SQL Server.
+# group: [sql]
+
+require mssql
+
+# The same rows at every block size and under ZSTD.
+query III
+SELECT (SELECT count(*) || '/' || sum(hash(id, v)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'heap')),
+	(SELECT count(*) || '/' || sum(hash(id, v, d)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'keyed')),
+	(SELECT count(*) || '/' || sum(hash(id, b)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'lobs'));
+----
+3000/27645212572364854300307	3000/27951051728396693914166	20/167557654229564975686
+
+query III
+SELECT (SELECT count(*) || '/' || sum(hash(id, v)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_16k.bak', 'dbo', 'heap')),
+	(SELECT count(*) || '/' || sum(hash(id, v, d)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_16k.bak', 'dbo', 'keyed')),
+	(SELECT count(*) || '/' || sum(hash(id, b)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_16k.bak', 'dbo', 'lobs'));
+----
+3000/27645212572364854300307	3000/27951051728396693914166	20/167557654229564975686
+
+query III
+SELECT (SELECT count(*) || '/' || sum(hash(id, v)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_64k.bak', 'dbo', 'heap')),
+	(SELECT count(*) || '/' || sum(hash(id, v, d)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_64k.bak', 'dbo', 'keyed')),
+	(SELECT count(*) || '/' || sum(hash(id, b)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_64k.bak', 'dbo', 'lobs'));
+----
+3000/27645212572364854300307	3000/27951051728396693914166	20/167557654229564975686
+
+query III
+SELECT (SELECT count(*) || '/' || sum(hash(id, v)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_zstd_64k.bak', 'dbo', 'heap')),
+	(SELECT count(*) || '/' || sum(hash(id, v, d)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_zstd_64k.bak', 'dbo', 'keyed')),
+	(SELECT count(*) || '/' || sum(hash(id, b)) FROM mssql_backup_scan('test/data/backup/blocksize/bs_zstd_64k.bak', 'dbo', 'lobs'));
+----
+3000/27645212572364854300307	3000/27951051728396693914166	20/167557654229564975686
+
+# Two families at 64 KB.
+query I
+SELECT count(*) || '/' || sum(hash(id, v, d)) FROM mssql_backup_scan(['test/data/backup/blocksize/bs_stripe_64k_1.bak',
+	'test/data/backup/blocksize/bs_stripe_64k_2.bak'], 'dbo', 'keyed');
+----
+3000/27951051728396693914166
+
+# A differential at 64 KB over the 4 KB full: 500 rows added, 300 changed.
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak', 'dbo', 'heap',
+		diff := 'test/data/backup/blocksize/bs_diff_64k.bak')),
+	(SELECT count(*) FILTER (WHERE v LIKE '%changed') FROM mssql_backup_scan('test/data/backup/blocksize/bs_full_4k.bak',
+		'dbo', 'keyed', diff := 'test/data/backup/blocksize/bs_diff_64k.bak'));
+----
+3500	300
+
+# A log backup at 64 KB: its header and its log.
+query II
+SELECT backup_type, compressed FROM mssql_backup_info('test/data/backup/blocksize/bs_log_64k.trn');
+----
+log	true
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transactions('test/data/backup/blocksize/bs_log_64k.trn');
+----
+true
+
+# Attached, in 64 KB blocks.
+statement ok
+ATTACH 'test/data/backup/blocksize/bs_full_64k.bak' AS b64 (TYPE mssql_backup);
+
+query I
+SELECT count(*) FROM b64.dbo.keyed;
+----
+3000
+
+statement ok
+DETACH b64;

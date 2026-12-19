@@ -1,11 +1,15 @@
 #include "backup/backup_catalog_model.hpp"
 
 #include "backup/backup_lob.hpp"
+#include "backup/backup_page.hpp"
 #include "backup/backup_sql_variant.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
+#include "tds/tds_types.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_map>
 
@@ -285,13 +289,16 @@ bool CheckStorageForm(const PhysicalColumn &physical, const CatalogColumn &c, bo
 		return false;
 	}
 	// A fixed char / nchar / binary is as wide as its declaration: a sysrscols width that disagrees
-	// with syscolpars' would read the neighbouring columns as its value (review of #552).
-	if (padded && physical.offset > 0 && physical.length != c.max_length) {
+	// with syscolpars' would read the neighbouring columns as its value (review of #552). A sparse column of a
+	// fixed type is checked too: its entry must have that width (LocateValue), so a disagreement found here
+	// refuses the table by name rather than its scan at the first value (review of #626).
+	const bool fixed_width = physical.offset > 0 || (physical.Sparse() && KnownFixedXtype(physical.xtype));
+	if (padded && fixed_width && physical.length != c.max_length) {
 		why = "column " + c.name + " is stored as " + std::to_string(physical.length) + " bytes, declared " +
 			  std::to_string(c.max_length);
 		return false;
 	}
-	if (physical.offset > 0) {
+	if (fixed_width) {
 		try {
 			(void)physical.FixedLength(table);
 		} catch (FormatError &e) {
@@ -334,6 +341,12 @@ bool CheckLiveColumn(const std::map<int32_t, const CatalogColumn *> &by_id, cons
 	if ((c.system_type_id == XTYPE_CHAR || c.system_type_id == XTYPE_BINARY) && c.is_nullable && !c.is_ansi_padded) {
 		physical.unpadded = true;
 	}
+	// Sparse by sysrscols (status 0x100) and by syscolpars alike, or a value would be looked for where it is not.
+	if (physical.Sparse() != c.is_sparse) {
+		why = "column " + c.name + " is " + (c.is_sparse ? "" : "not ") + "sparse in syscolpars, and " +
+			  (physical.Sparse() ? "" : "not ") + "sparse in sysrscols";
+		return false;
+	}
 	return CheckStorageForm(physical, c, cd, t.name, why);
 }
 
@@ -370,8 +383,11 @@ bool PartitionLayout(const BootstrapTables &tables, const AddedDefaults &default
 	// ROW compression (spec 086 PR 1, E22): every column a CD index, whatever its type (a decimal's precision
 	// without its 0x80: LayoutOf). PAGE compression's records are CD records too (spec 086 PR 2, E23).
 	const bool cd = rowset.compression == 1 || rowset.compression == 2;
+	// A columnstore's delta store (spec 088 task 6): its columns syscolpars does not name -- its hidden key, a column
+	// dropped since that its sysrscols did not mark -- are no column of the table, read by no one (LayoutOf).
+	auto own = [&rowset](const PhysicalColumn &physical) { return rowset.owner_type == 3 && physical.name.empty(); };
 	for (auto &physical : layout.columns) {
-		if (physical.Dropped() || physical.Uniquifier()) {
+		if (physical.Dropped() || physical.Uniquifier() || own(physical)) {
 			continue;
 		}
 		if (!CheckLiveColumn(by_id, t, cd, physical, why)) {
@@ -379,7 +395,7 @@ bool PartitionLayout(const BootstrapTables &tables, const AddedDefaults &default
 		}
 	}
 	for (auto &physical : layout.columns) {
-		if (physical.Dropped() || physical.Uniquifier() || !physical.HasDefaultStatus()) {
+		if (physical.Dropped() || physical.Uniquifier() || own(physical) || !physical.HasDefaultStatus()) {
 			continue;
 		}
 		if (!FillAddedDefault(defaults, by_id, layout, physical, why)) {
@@ -415,7 +431,9 @@ void DecideDecodable(const BootstrapTables &tables, const AddedDefaults &default
 		return;
 	}
 	if (t.shape == TableShape::Columnstore) {
-		t.reason = "a clustered columnstore index is not read (spec 088)";
+		// Spec 088: its rows are its rowgroups' (columnstore/cs_rowgroup) and its delta stores' (the rowstore
+		// scan): decodable unless its columnstore metadata or a delta store's layout fails (DescribeColumnstore).
+		t.decodable = true;
 		return;
 	}
 	for (const auto &p : t.partitions) {
@@ -425,8 +443,8 @@ void DecideDecodable(const BootstrapTables &tables, const AddedDefaults &default
 		}
 	}
 	std::map<int32_t, const CatalogColumn *> by_id;
-	// A sparse column (and the column set over them) is not readable, the narrowest refusal (D13): its
-	// value is in the row's sparse vector, a storage format of 086's; the table's other columns are.
+	// A sparse column has no place of its own (sysrscols offset 0, no null bit): its value is its entry in the
+	// row's sparse vector (spec 086 PR 3, E24), so its storage form is not checked here.
 	for (const auto &c : t.columns) {
 		by_id[c.column_id] = &c;
 	}
@@ -488,6 +506,18 @@ void ReadDataSpaces(const SystemTable &classes, PartitionCatalog &out) {
 			(scheme ? out.schemes : out.filegroups)[i] = classes.Text(r, name);
 		}
 	}
+}
+
+// Whether sysclsobjs lists a partition scheme, as ReadPartitionCatalog reads it (false where it cannot say): only then
+// are the partitioning tables read, so only then warmed.
+bool ListsPartitionScheme(const SystemTable &classes) {
+	PartitionCatalog probe;
+	try {
+		ReadDataSpaces(classes, probe);
+	} catch (FormatError &) {
+		return false;
+	}
+	return !probe.schemes.empty();
 }
 
 // Each partition function's parameter (systypedsubobjs class 30, subid 1).
@@ -590,6 +620,27 @@ void ReadBoundaryValues(const PageStore &store, const BootstrapTables &tables, P
 
 }  // namespace
 
+std::vector<std::string> ModelWarmTables(const SystemTable &classes, bool texts_needed, bool columnstore_needed) {
+	std::vector<std::string> warm;
+	if (texts_needed) {
+		warm.push_back("sysobjvalues");
+	}
+	if (columnstore_needed) {
+		warm.push_back("syscsrowgroups");
+	}
+	// The partitioning tables in the same round (the second review of #725: a round each, an IAM page and then its
+	// pages, where they were read unwarmed).
+	if (ListsPartitionScheme(classes)) {
+		if (!texts_needed) {
+			warm.push_back("sysobjvalues");
+		}
+		for (const char *name : {"systypedsubobjs", "syssingleobjrefs", "sysiscols"}) {
+			warm.push_back(name);
+		}
+	}
+	return warm;
+}
+
 PartitionCatalog ReadPartitionCatalog(const PageStore &store, const BootstrapTables &tables,
 									  const SystemTable &classes) {
 	PartitionCatalog out;
@@ -603,6 +654,8 @@ PartitionCatalog ReadPartitionCatalog(const PageStore &store, const BootstrapTab
 		out.data_spaces_read = true;
 		ReadPartitionColumns(store, tables, out);
 		ReadBoundaryValues(store, tables, out);
+	} catch (FileChangedError &) {
+		throw;	// not a reason the model keeps (an ATTACH keeps its model): the file changed under the read
 	} catch (FormatError &e) {
 		out.reason = "the partitioning tables: " + Reason(e.what());
 	}
@@ -927,12 +980,26 @@ bool ObjectValueFilter::Keep(int64_t valclass, int32_t object_id, int64_t sub_id
 }
 
 std::string SqlTypeText(const std::string &type_name, const std::string &system_type_name, uint8_t system_type_id,
-						int16_t max_length, uint8_t precision, uint8_t scale) {
+						int16_t max_length, uint8_t precision, uint8_t scale, int32_t user_type_id) {
 	if (type_name.empty()) {
 		// No sysscalartypes row of its own (the column reads by its system type): named by that.
-		return system_type_name.empty()
-				   ? std::string()
-				   : SqlTypeText(system_type_name, system_type_name, system_type_id, max_length, precision, scale);
+		return system_type_name.empty() ? std::string()
+										: SqlTypeText(system_type_name, system_type_name, system_type_id, max_length,
+													  precision, scale, user_type_id);
+	}
+	// Spec 093 T8d: a vector (varbinary underneath, utype 255) by its declaration, as SQL Server writes it --
+	// its dimensions from the length, its element type its scale (V4) -- so a changed vector(n) is a change.
+	std::string lower = type_name;
+	std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return std::tolower(ch); });
+	// Only the vector itself (review of #652): an alias type named vector over a varbinary is listed by its
+	// name, as every alias, and so is a declaration no vector has -- one the scan reads as its stored bytes.
+	if (system_type_id == 165 && user_type_id == static_cast<int32_t>(tds::VECTOR_USER_TYPE) && lower == "vector" &&
+		scale <= tds::VECTOR_ELEMENT_FLOAT16) {
+		const int element = tds::VectorElementBytes(scale);
+		const int values = static_cast<int>(max_length) - tds::VECTOR_HEADER_BYTES;
+		if (values > 0 && values % element == 0 && values / element <= tds::VectorMaxDimensions(scale)) {
+			return "vector(" + std::to_string(values / element) + (scale == 1 ? ", float16)" : ")");
+		}
 	}
 	if (system_type_name.empty() || type_name != system_type_name) {
 		return type_name;
@@ -1079,6 +1146,12 @@ private:
 	std::string SchemaOf(const SysObject &o, std::string &reason) const;
 	CatalogColumn DescribeColumn(const SysObject &o, const SysColumn &c);
 	void AddRowset(const SysRowset &r, CatalogTable &t, RowsetSummary &summary) const;
+	//! A clustered columnstore's rowgroups onto its partitions (spec 088), the base tables read at the first.
+	void DescribeColumnstore(CatalogTable &t);
+	//! Each OPEN / CLOSED rowgroup's delta store layout, by PartitionLayout (CatalogRowgroup::layout).
+	void DeltaStoreLayouts(CatalogTable &t);
+	//! A clustered columnstore's row count from its rowgroups (DescribeColumnstore).
+	void ColumnstoreRowCount(CatalogTable &t, const columnstore::ColumnstoreIndex &index) const;
 	CatalogTable Describe(const SysObject &o, const std::string &schema_name, const std::string &schema_reason);
 	CatalogView DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const;
 
@@ -1097,6 +1170,9 @@ private:
 	std::string texts_pending_;
 	PartitionCatalog partition_catalog_;
 	AddedDefaults defaults_;
+	//! syscsrowgroups, read when the first columnstore is described; a failure kept (every columnstore says it).
+	std::unique_ptr<columnstore::ColumnstoreMetadata> columnstore_;
+	std::string columnstore_error_;
 };
 
 void ModelBuilder::ReadSchemas(const SystemTable &classes) {
@@ -1280,7 +1356,152 @@ CatalogTable ModelBuilder::Describe(const SysObject &o, const std::string &schem
 	t.shape = summary.columnstore ? TableShape::Columnstore : summary.heap ? TableShape::Heap : TableShape::Clustered;
 	DescribePartitioning(partition_catalog_, type_names_, summary.heap ? 0 : 1, check_, t);
 	DecideDecodable(tables_, defaults_, summary.rowset_of, t);
+	if (t.shape == TableShape::Columnstore) {
+		DescribeColumnstore(t);
+		// What DescribeColumnstore could not describe (its metadata, a delta store's layout) is in the reason.
+		t.decodable = t.decodable && t.reason.empty();
+	}
 	return t;
+}
+
+void ModelBuilder::DescribeColumnstore(CatalogTable &t) {
+	// The listing's, not the read's: a columnstore the metadata cannot describe keeps its partitions, its reason
+	// saying why it has no rowgroups. A page's own error (pending, changed, zero-copy) is the read's: thrown on.
+	try {
+		if (!columnstore_ && columnstore_error_.empty()) {
+			columnstore_.reset(
+				new columnstore::ColumnstoreMetadata(columnstore::ColumnstoreMetadata::Read(store_, tables_, false)));
+		}
+		if (columnstore_) {
+			const columnstore::ColumnstoreIndex index =
+				columnstore_->IndexOf(tables_, t.object_id, t.schema_name + "." + t.name);
+			for (auto &p : t.partitions) {
+				for (const auto &ip : index.partitions) {
+					if (ip.partition_number != p.partition_number) {
+						continue;
+					}
+					for (const auto &g : ip.rowgroups) {
+						CatalogRowgroup r;
+						r.id = g.id;
+						r.state = static_cast<uint8_t>(g.status & 0xFF);
+						r.rows = g.row_count;
+						r.delta_store = g.delta_store;
+						p.rowgroups.push_back(r);
+					}
+					p.delete_bitmap = ip.delete_bitmap;
+				}
+			}
+			ColumnstoreRowCount(t, index);
+			DeltaStoreLayouts(t);
+			return;
+		}
+	} catch (PendingPageError &) {
+		throw;
+	} catch (FileChangedError &) {
+		throw;
+	} catch (ZeroCopyError &) {
+		throw;
+	} catch (FormatError &e) {
+		if (!columnstore_) {
+			columnstore_error_ = e.what();
+		} else {
+			t.reason += std::string(t.reason.empty() ? "" : "; ") + "its columnstore metadata: " + e.what();
+			return;
+		}
+	}
+	t.reason += std::string(t.reason.empty() ? "" : "; ") + "the columnstore metadata: " + columnstore_error_;
+}
+
+void ModelBuilder::ColumnstoreRowCount(CatalogTable &t, const columnstore::ColumnstoreIndex &index) const {
+	// Its rows (review of #705: the rowsets' counts summed every delta store, a REORGANIZE's tombstones included, and
+	// the rows its delete bitmap deletes -- 6037 for a table of 3006): its COMPRESSED rowgroups' rows less its delete
+	// bitmaps' tuples (their rowsets' rcrows), and its OPEN / CLOSED delta stores' rows. Unknown where one is.
+	std::unordered_map<uint64_t, int64_t> rcrows;
+	for (const SysRowset *r : tables_.RowsetsOf(t.object_id)) {
+		rcrows[r->rowset_id] = r->rows;
+	}
+	int64_t rows = 0;
+	bool known = true;
+	auto add = [&](int64_t n, int sign) {
+		if (n < 0 || n > (int64_t(1) << 50)) {
+			known = false;
+		} else {
+			rows += sign * n;
+		}
+	};
+	for (const auto &ip : index.partitions) {
+		for (const auto &g : ip.rowgroups) {
+			const auto state = g.State();
+			if (state == columnstore::RowgroupState::Compressed ||
+				((state == columnstore::RowgroupState::Open || state == columnstore::RowgroupState::Closed) &&
+				 g.delta_store != 0)) {
+				add(g.row_count, 1);
+			}
+		}
+		if (ip.delete_bitmap != 0) {
+			auto deleted = rcrows.find(ip.delete_bitmap);
+			add(deleted == rcrows.end() ? -1 : deleted->second, -1);
+		}
+	}
+	t.row_count_known = known && rows >= 0;
+	t.row_count = t.row_count_known ? rows : 0;
+}
+
+void ModelBuilder::DeltaStoreLayouts(CatalogTable &t) {
+	std::map<int32_t, const CatalogColumn *> by_id;
+	for (const auto &c : t.columns) {
+		by_id[c.column_id] = &c;
+	}
+	std::unordered_map<uint64_t, const SysRowset *> rowsets;
+	for (const SysRowset *r : tables_.RowsetsOf(t.object_id)) {
+		rowsets[r->rowset_id] = r;
+	}
+	for (auto &p : t.partitions) {
+		p.layout = CatalogRowgroup::NO_LAYOUT;	// its rowset is no rowstore: CatalogTable::Layout refuses it
+		for (auto &g : p.rowgroups) {
+			const auto state = static_cast<columnstore::RowgroupState>(g.state);
+			if (g.delta_store == 0 ||
+				(state != columnstore::RowgroupState::Open && state != columnstore::RowgroupState::Closed)) {
+				continue;
+			}
+			std::string why;
+			auto rowset = rowsets.find(g.delta_store);
+			RowsetLayout layout;
+			if (rowset == rowsets.end()) {
+				why = "its rowset " + std::to_string(g.delta_store) + " is not in sysrowsets";
+			} else if (PartitionLayout(tables_, defaults_, by_id, t, *rowset->second, layout, why)) {
+				layout.rowset_id = 0;  // shared, as a partition's
+				if (t.layouts.empty() || !SameLayout(t.layouts.back(), layout)) {
+					t.layouts.push_back(std::move(layout));
+				}
+				g.layout = t.layouts.size() - 1;
+				continue;
+			}
+			t.reason += std::string(t.reason.empty() ? "" : "; ") + "partition " + std::to_string(p.partition_number) +
+						" rowgroup " + std::to_string(g.id) + "'s delta store: " + why;
+		}
+		// Spec 090 PR 4: its delete bitmap's layout -- its own columns, (rowgroup, tuple), none of the table's -- as
+		// columnstore::DeleteBitmap reads it; what restore mode redoes and undoes its records by. One that cannot be
+		// had stays NO_LAYOUT and does not touch the table's reason: the scan reads the bitmap as it always has, and
+		// restore mode guards the unit (AddUnits names why).
+		auto rowset = p.delete_bitmap == 0 ? rowsets.end() : rowsets.find(p.delete_bitmap);
+		if (rowset == rowsets.end()) {
+			continue;
+		}
+		try {
+			RowsetLayout layout = tables_.LayoutOf(t.object_id, *rowset->second);
+			if (layout.columns.size() == 2) {
+				layout.table = t.schema_name + "." + t.name + "'s delete bitmap";
+				layout.rowset_id = 0;  // shared, as a partition's
+				if (t.layouts.empty() || !SameLayout(t.layouts.back(), layout)) {
+					t.layouts.push_back(std::move(layout));
+				}
+				p.delete_bitmap_layout = t.layouts.size() - 1;
+			}
+		} catch (FormatError &) {
+			// NO_LAYOUT: guarded by AddUnits
+		}
+	}
 }
 
 CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_name, std::string schema_reason) const {
@@ -1309,6 +1530,11 @@ CatalogView ModelBuilder::DescribeView(const SysObject &o, std::string schema_na
 }
 
 CatalogModel ModelBuilder::Build() {
+	// The base tables every model reads warmed side by side (spec 097 task 5) where the bootstrap did not warm them by
+	// their ids (a version whose ids differ); sysobjvalues and syscsrowgroups only where the scope has a use for them
+	// (below), and the partitioning tables (sysobjvalues among them: the boundary values) for a database with a
+	// partition scheme, whose ReadPartitionCatalog reads them whatever the scope.
+	WarmSystemTables(store_, tables_, {"sysclsobjs", "sysscalartypes", "sysseobjvalues"});
 	const SystemTable classes = ReadSystemTable(store_, tables_, "sysclsobjs");
 	ReadSchemas(classes);
 	ReadTypes();
@@ -1327,7 +1553,57 @@ CatalogModel ModelBuilder::Build() {
 			views.push_back(&o);
 		}
 	}
-	ReadTexts();
+	// The modules' texts (sysobjvalues) only where the scope has a use for them: a view's definition, a computed
+	// column's (spec 097 task 5: their pages often lie deep in the file, a search of their own -- 1.55 s of a 2.7 s
+	// open at 100 ms, for a database with neither).
+	bool texts_needed = false;
+	for (const SysObject *o : views) {
+		std::string reason;
+		if (scope_.WantsView(SchemaOf(*o, reason), o->name)) {
+			texts_needed = true;
+			break;
+		}
+	}
+	for (size_t i = 0; !texts_needed && i < table_objects.size(); i++) {
+		const SysObject *o = table_objects[i];
+		std::string reason;
+		if (!scope_.WantsTable(SchemaOf(*o, reason), o->name)) {
+			continue;
+		}
+		auto columns = columns_of_.find(o->id);
+		if (columns == columns_of_.end()) {
+			continue;
+		}
+		for (const SysColumn *c : columns->second) {
+			if (c->status & COLUMN_COMPUTED) {
+				texts_needed = true;
+				break;
+			}
+		}
+	}
+	// The columnstore metadata (syscsrowgroups) only where the scope describes a columnstore (its pages lie deep in
+	// the file too: a search of its own, 0.7 s of a views listing at 100 ms on a compressed container where it was
+	// warmed for every scope), warmed with the texts: one round where the two took one each.
+	bool columnstore_needed = false;
+	for (size_t i = 0; !columnstore_needed && i < table_objects.size() + views.size(); i++) {
+		const SysObject *o = i < table_objects.size() ? table_objects[i] : views[i - table_objects.size()];
+		std::string reason;
+		const std::string schema = SchemaOf(*o, reason);
+		if (i < table_objects.size() ? !scope_.WantsTable(schema, o->name) : !scope_.WantsView(schema, o->name)) {
+			continue;
+		}
+		for (const SysRowset *r : tables_.RowsetsOf(o->id)) {
+			// As AddRowset decides a table's shape: a heap's or clustered index's rowset in columnstore compression.
+			if (r->index_id <= 1 && r->compression >= 3 && tables_.FindInRowUnit(r->rowset_id)) {
+				columnstore_needed = true;
+				break;
+			}
+		}
+	}
+	WarmSystemTables(store_, tables_, ModelWarmTables(classes, texts_needed, columnstore_needed));
+	if (texts_needed) {
+		ReadTexts();
+	}
 	partition_catalog_ = ReadPartitionCatalog(store_, tables_, classes);
 	ReadDefaults();
 	for (const SysObject *o : table_objects) {

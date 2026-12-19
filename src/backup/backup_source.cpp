@@ -1,13 +1,20 @@
 #include "backup/backup_source.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/parallel/callback_async_task.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/external_file_cache/external_file_cache.hpp"
+
+#include "backup/backup_bytes.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <set>
 
 namespace duckdb {
@@ -102,19 +109,42 @@ vector<std::string> ByteSource::Expand(ClientContext &context, const vector<std:
 	return expanded;
 }
 
-unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths) {
+unique_ptr<ByteSource> ByteSource::OpenFiles(ClientContext &context, const vector<std::string> &paths,
+											 const std::function<bool(const std::string &path)> *removed,
+											 vector<std::string> *gone) {
 	const auto expanded = Expand(context, paths);
 	auto source = make_uniq<ByteSource>();
+	source->cache_ = &ExternalFileCache::Get(context);
+	source->db_ = context.db.get();
 	auto caching = CachingFileSystem::Get(context);
 	for (const auto &path : expanded) {
 		File file;
 		file.path = path;
-		file.handle = shared_ptr<CachingFileHandle>(
-			caching.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ).release());
+		try {
+			file.handle = shared_ptr<CachingFileHandle>(
+				caching.OpenFile(QueryContext(context), OpenFileInfo(path), FileFlags::FILE_FLAGS_READ).release());
+		} catch (std::exception &e) {
+			// Asked only when the open failed, and never of an interrupt: a file still there fails as it failed.
+			if (!removed || ErrorData(e).Type() == ExceptionType::INTERRUPT || !(*removed)(path)) {
+				throw;
+			}
+			gone->push_back(path);
+			continue;
+		}
 		file.size = file.handle->GetFileSize();
 		source->files_.push_back(std::move(file));
 	}
 	return source;
+}
+
+unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths) {
+	return OpenFiles(context, paths, nullptr, nullptr);
+}
+
+unique_ptr<ByteSource> ByteSource::Open(ClientContext &context, const vector<std::string> &paths,
+										const std::function<bool(const std::string &path)> &removed,
+										vector<std::string> &gone) {
+	return OpenFiles(context, paths, &removed, &gone);
 }
 
 const std::string &ByteSource::Path(size_t file) const {
@@ -140,6 +170,28 @@ bool ByteSource::IsRemote(size_t file) const {
 	return files_.at(file).handle->IsRemoteFile();
 }
 
+bool ByteSource::KeepsReads(ClientContext &context, size_t file) const {
+	const File &f = files_.at(file);
+	CachingFileHandle &handle = *f.handle;
+	if (!handle.IsRemoteFile()) {
+		return true;  // the OS's page cache: a mounted share's latency too, which a warm-up hides
+	}
+	auto &cache = ExternalFileCache::Get(context);
+	if (!cache.IsEnabled() || !cache.ShouldCacheFile(f.path) || handle.IsCacheReuseProhibited()) {
+		return false;
+	}
+	if (!handle.Validate()) {
+		return true;
+	}
+	// A validating handle opened its file when it was made: no request here.
+	auto file_handle = handle.GetFileHandle();
+	const auto until = file_handle->file_system.GetCacheValidUntil(*file_handle);
+	if (until) {
+		return Timestamp::GetCurrentTimestamp() < *until;
+	}
+	return !VersionTag(file).empty();
+}
+
 void ByteSource::Check(const ByteRange &range, const char *what) const {
 	if (range.family >= files_.size()) {
 		throw InternalException("backup: file %llu of %llu", (unsigned long long)range.family,
@@ -153,10 +205,31 @@ void ByteSource::Check(const ByteRange &range, const char *what) const {
 	}
 }
 
-FetchedRange ByteSource::Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range) {
+FetchedRange ByteSource::Fetch(CachingFileHandle &handle, const std::string &path, const ByteRange &range,
+							   uint64_t piece, bool aligned) {
 	FetchedRange fetched;
 	fetched.range_ = range;
 	if (range.length == 0) {
+		return fetched;
+	}
+	const bool split = piece > 0 && (aligned ? range.offset / piece != (range.offset + range.length - 1) / piece
+											 : range.length > piece);
+	if (split) {
+		// One request after another (the review of #733), into one contiguous copy, allocated by the buffer manager's
+		// allocator so it is counted, as a range across the cache's blocks already was.
+		fetched.copy_ = handle.GetBufferAllocator().Allocate(range.length);
+		for (uint64_t at = range.offset; at < range.offset + range.length;) {
+			const uint64_t step_end = aligned ? (at / piece + 1) * piece : at + piece;
+			const uint64_t end = std::min<uint64_t>(range.offset + range.length, step_end);
+			ByteRange part_range = range;
+			part_range.offset = at;
+			part_range.length = end - at;
+			FetchedRange part = Fetch(handle, path, part_range);
+			std::memcpy(fetched.copy_.get() + (at - range.offset), part.data_, part_range.length);
+			at = end;
+		}
+		fetched.data_ = fetched.copy_.get();
+		fetched.size_ = range.length;
 		return fetched;
 	}
 	fetched.group_ = handle.Read(range.length, range.offset);
@@ -188,7 +261,19 @@ FetchedRange ByteSource::Fetch(CachingFileHandle &handle, const std::string &pat
 
 FetchedRange ByteSource::Read(const ByteRange &range, const char *what) {
 	Check(range, what);
-	return Fetch(*files_[range.family].handle, files_[range.family].path, range);
+	const File &file = files_[range.family];
+	bool aligned = false;
+	const uint64_t piece = SerialPiece(file.path, aligned);
+	return Fetch(*file.handle, file.path, range, piece, aligned);
+}
+
+uint64_t ByteSource::SerialPiece(const std::string &path, bool &aligned) const {
+	if (!cache_ || !db_ || !(IsSerialSideBySide() || TaskScheduler::GetScheduler(*db_).NumberOfThreads() <= 1) ||
+		!cache_->ShouldCacheFile(path)) {
+		return 0;
+	}
+	aligned = cache_->IsEnabled();
+	return cache_->GetCacheMaxBlockSize(path);
 }
 
 vector<unique_ptr<AsyncTask>> ByteSource::FetchTasks(const shared_ptr<FetchBatch> &batch) {

@@ -1,0 +1,9 @@
+table_name|partition_number|column_name|dictionary_id|version|type|last_id|entry_count|on_disk_size
+----------|----------------|-----------|-------------|-------|----|-------|-----------|------------
+cs_addcol|1|d|1|1|1|3|1|60
+cs_addcol|1|n|1|1|1|2|0|56
+cs_addcol|1|s|1|1|3|4|1|118
+cs_addcol|1|u|1|-2147483647|3|3|0|92
+cs_pk|1|k|2|1|1|52|50|256
+cs_rand_each|1|b|1|-2147483647|3|10|7|337
+cs_rand_few|1|b|1|-2147483647|3|14|11|375

@@ -16,6 +16,18 @@ ifneq ($(wildcard $(VCPKG_TOOLCHAIN)),)
     EXT_FLAGS := -DCMAKE_TOOLCHAIN_FILE="$(VCPKG_TOOLCHAIN)" -DVCPKG_MANIFEST_DIR="$(PROJ_DIR)"
 endif
 
+# Spec 093 T6: `make MSSQL_TEST_SPATIAL=1` links the spatial extension in for test/sql/spatial (extension_config.cmake),
+# its GDAL / PROJ / GEOS through the vcpkg manifest merged with ours (extension-ci-tools: a configuration step writes
+# build/extension_configuration/vcpkg.json, each build's later -DVCPKG_MANIFEST_DIR; delete that directory when
+# switching). Opt-in: the distribution pipeline (community) runs this Makefile and extension_config.cmake on every
+# platform, and builds no spatial. Passed either way: CMake would keep an earlier ON in its cache.
+ifeq ($(MSSQL_TEST_SPATIAL),1)
+    EXT_FLAGS += -DMSSQL_TEST_SPATIAL=ON
+    USE_MERGED_VCPKG_MANIFEST := 1
+else
+    EXT_FLAGS += -DMSSQL_TEST_SPATIAL=OFF
+endif
+
 # Build a DuckDB release pin AS that release. DuckDB 2.0's CMake labels every
 # build v<X.Y>.0-dev<N> unless told otherwise, the release tag's commit
 # included. A -dev build looks for extensions under its source id, where DuckDB
@@ -35,7 +47,7 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # Custom targets (preserved from original Makefile)
 #
 
-.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden backup-oracle-build check-credential-logging leak-check help
+.PHONY: azure-test code-pages-generate code-pages-tables code-pages-check-wire test-code-page test-code-page-portable bench-code-page bench-backup-xpress bench-code-page-tiers bench-code-page-column test-cpp test-cpp-run test-transaction-pin test-dml-vehicle test-backup-computed-key test-dead-connection test-rowid-debug vcpkg-setup docker-up docker-down docker-status integration-test test-all test-debug test-simple-query test-multi-instance-pool-isolation test-issue-96-attach-loop test-spec047-us1 test-result-stream-registry-isolation test-spec047-us3 test-token-cache-isolation test-spec047-us-sec test-concurrent-reads bench-build test-column-staging test-skip-form-equivalence test-row-reader-values test-row-stager test-row-stager-framing test-index-kind test-load-policy test-dml-capabilities counters-test joern-cpg joern-scan joern-shell fuzz-encode-replay fuzz-backup-replay test-backup-golden test-backup-strict-layout test-backup-read-ahead backup-oracle-build check-credential-logging leak-check help
 
 # Bootstrap vcpkg if not present.
 # Spec 052 PR #127 CI fix: check for the toolchain file specifically, not just
@@ -121,6 +133,14 @@ MSSQL_TEST_DB ?= master
 MSSQL_TEST_DSN = Server=$(MSSQL_TEST_HOST),$(MSSQL_TEST_PORT);Database=$(MSSQL_TEST_DB);User Id=$(MSSQL_TEST_USER);Password=$(MSSQL_TEST_PASS);TrustServerCertificate=yes
 MSSQL_TEST_URI = mssql://$(MSSQL_TEST_USER):$(MSSQL_TEST_PASS)@$(MSSQL_TEST_HOST):$(MSSQL_TEST_PORT)/$(MSSQL_TEST_DB)?trustservercertificate=true
 MSSQL_TEST_DSN_TLS = mssql://$(MSSQL_TEST_USER):$(MSSQL_TEST_PASS)@$(MSSQL_TEST_HOST):$(MSSQL_TEST_PORT)/$(MSSQL_TEST_DB)?encrypt=true&trustservercertificate=true
+# Spec 098: the TLS options of a connection a .test file builds ITSELF (from MSSQL_TEST_HOST and its
+# neighbours: another database, another login, a secret), one spelling per form. A file writes
+# `...;{MSSQL_TEST_TLS_ADO}`, `...&{MSSQL_TEST_TLS_URI}` or `{MSSQL_TEST_TLS_SECRET},` where it used to
+# write TrustServerCertificate itself, so the strict lane (scripts/ci/integration_test.sh under
+# MSSQL_TEST_STRICT=1) can make those connections Encrypt=Strict too.
+MSSQL_TEST_TLS_ADO = TrustServerCertificate=yes
+MSSQL_TEST_TLS_URI = trustservercertificate=true
+MSSQL_TEST_TLS_SECRET = trust_server_certificate true
 # TestDB connection strings for catalog tests
 MSSQL_TESTDB_DSN = Server=$(MSSQL_TEST_HOST),$(MSSQL_TEST_PORT);Database=TestDB;User Id=$(MSSQL_TEST_USER);Password=$(MSSQL_TEST_PASS);TrustServerCertificate=yes
 MSSQL_TESTDB_URI = mssql://$(MSSQL_TEST_USER):$(MSSQL_TEST_PASS)@$(MSSQL_TEST_HOST):$(MSSQL_TEST_PORT)/TestDB?trustservercertificate=true
@@ -161,6 +181,18 @@ export MSSQL_TEST_CONNECTION_STRING
 # self-signed certificate (see the header of tls_connection.test), which is the
 # server `make docker-up` starts, so there is nothing left to opt into.
 export MSSQL_TEST_DSN_TLS
+export MSSQL_TEST_TLS_ADO
+export MSSQL_TEST_TLS_URI
+export MSSQL_TEST_TLS_SECRET
+# Issue #578: a run's id, part of its database's name (TestDB_<run>) and of the fixture databases and
+# logins its tests create (`{MSSQL_TEST_RUN}`), so two runs against one server never share one.
+# scripts/ci/test_db.sh makes the database, points every DSN above at it, and drops it after the run;
+# the targets that run the suite against a server go through it. Unset, test_db.sh draws one.
+# Exported only when set: an empty value satisfies `require-env`, and the files would name their databases
+# `i331t_`, one name for every run outside test_db.sh (review of the change).
+ifneq ($(strip $(MSSQL_TEST_RUN)),)
+export MSSQL_TEST_RUN
+endif
 
 # Integration tests - requires SQL Server running.
 # Local Docker lane only: nothing here talks to a cloud database. test/sql/azure
@@ -176,9 +208,9 @@ integration-test: release
 	@echo "  MSSQL_TEST_PORT=$(MSSQL_TEST_PORT)"
 	@echo "  MSSQL_TEST_USER=$(MSSQL_TEST_USER)"
 	@echo "  MSSQL_TEST_DB=$(MSSQL_TEST_DB)"
-	@echo "  MSSQL_TEST_DSN=$(MSSQL_TEST_DSN)"
-	@echo "  MSSQL_TEST_URI=$(MSSQL_TEST_URI)"
-	@echo "  MSSQL_TESTDB_DSN=$(MSSQL_TESTDB_DSN)"
+	@# No DSN here: these lines land in logs and transcripts, and a DSN carries the password (the URI
+	@# form as user:password@). The database is the run's own, TestDB_<run>, made by test_db.sh.
+	@echo "  database: TestDB_<run>, made and dropped by scripts/ci/test_db.sh"
 	@echo ""
 	@if [ "$$(docker compose -f $(DOCKER_COMPOSE) ps --format '{{.Health}}' sqlserver 2>/dev/null)" != "healthy" ]; then \
 		echo "WARNING: SQL Server container not detected. Run 'make docker-up' first."; \
@@ -207,7 +239,7 @@ integration-test: release
 	@# The CI integration lane builds its own selection with `find` rather than
 	@# going through this target, so scripts/ci/integration_test.sh carries the
 	@# same exclusion — otherwise the claim would hold for these two targets only.
-	@set -o pipefail; build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload 2>&1 | tee /tmp/mssql_integration.out
+	@set -o pipefail; scripts/ci/test_db.sh run build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload 2>&1 | tee /tmp/mssql_integration.out
 	@cases=$$(grep -oE '[0-9]+ test cases?' /tmp/mssql_integration.out | tail -1 | grep -oE '^[0-9]+'); \
 	if [ -z "$$cases" ]; then \
 		echo "integration-test: could not read a case count from the output — the suite did not report" >&2; exit 1; \
@@ -385,7 +417,7 @@ counters-test: release
 	@echo "Running SQL suite with MSSQL_COUNTERS=1..."
 	@echo "NOTE: SQL Server must be running (use 'make docker-up' first)"
 	@echo ""
-	MSSQL_COUNTERS=1 build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload
+	MSSQL_COUNTERS=1 scripts/ci/test_db.sh run build/release/test/unittest "test/sql/*" "~[azure]" "~[fabric]" --force-reload
 
 # Run all tests (unit + integration)
 test-all: release
@@ -394,14 +426,14 @@ test-all: release
 	@echo "Test environment:"
 	@echo "  MSSQL_TEST_HOST=$(MSSQL_TEST_HOST)"
 	@echo "  MSSQL_TEST_PORT=$(MSSQL_TEST_PORT)"
-	@echo "  MSSQL_TEST_DSN=$(MSSQL_TEST_DSN)"
+	@echo "  database: TestDB_<run>, made and dropped by scripts/ci/test_db.sh"
 	@echo ""
-	build/release/test/unittest "*mssql*" --force-reload
+	scripts/ci/test_db.sh run build/release/test/unittest "*mssql*" --force-reload
 
 # Debug test run
 test-debug: debug
 	@echo "Running tests (debug build)..."
-	build/debug/test/unittest "*mssql*" --force-reload
+	MSSQL_TEST_DUCKDB=build/debug/duckdb scripts/ci/test_db.sh run build/debug/test/unittest "*mssql*" --force-reload
 
 # C++ test sources (TDS layer + query layer - minimal, no DuckDB dependencies)
 # Build and run the C++ simple query test (needs SQL Server). Linked against the extension's
@@ -493,6 +525,7 @@ ROUTING_TEST_SOURCES := \
     src/tds/tds_socket.cpp \
     src/tds/tls/tds_tls_context.cpp \
     src/tds/tls/tds_tls_impl.cpp \
+    src/tds/tls/tls_ca_bundle.cpp \
     $(LOGIN7_TEST_SOURCES)
 
 test-login-routing-hops: debug
@@ -531,6 +564,25 @@ test-skip-form-equivalence: debug
 	    -o build/test/test_skip_form_equivalence
 	@echo ""
 	build/test/test_skip_form_equivalence
+
+# RowReader's per-value readers (review of #648): ReadValue / ReadValueNBC read a value in the bytes
+# the skip walks skip it in, for every TDS type, and the two row forms differ only where they should
+# (a 1-byte length of 0, a ROW's GUID). TDS-only: no libduckdb.
+test-row-reader-values: debug
+	@echo "Building RowReader value-reader unit test (review of #648)..."
+	@mkdir -p build/test
+	@if [ -z "$(LOGIN7_TEST_VCPKG_TRIPLET)" ]; then \
+		echo "ERROR: $(LOGIN7_TEST_VCPKG_INSTALLED) has no triplet subdir; run 'make debug' first." >&2; \
+		exit 1; \
+	fi
+	$(CXX) $(LOGIN7_TEST_FLAGS) $(LOGIN7_TEST_INCLUDES) \
+	    test/cpp/test_row_reader_values.cpp \
+	    src/tds/tds_row_reader.cpp src/tds/tds_column_metadata.cpp \
+	    src/tds/tds_types.cpp src/tds/tds_token_parser.cpp src/tds/encoding/utf16.cpp \
+	    $(LOGIN7_TEST_LIBS) \
+	    -o build/test/test_row_reader_values
+	@echo ""
+	build/test/test_row_reader_values
 
 # Spec 053 (#161): lazy GSSAPI/krb5 runtime loader unit test.
 # Pure in-memory — does NOT need SQL Server or a KDC. On Linux it links only
@@ -652,14 +704,26 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_ddl_translator.cpp \
     test/cpp/test_ctas_type_mapping.cpp \
     test/cpp/test_login_retry.cpp \
+    test/cpp/codec/test_type_converter_fallback.cpp \
     test/cpp/backup/test_backup_allocation.cpp \
     test/cpp/backup/test_backup_boot.cpp \
     test/cpp/backup/test_backup_bytes.cpp \
     test/cpp/backup/test_backup_cache.cpp \
+    test/cpp/backup/test_backup_unit_pages.cpp \
     test/cpp/backup/test_backup_catalog_model.cpp \
+    test/cpp/backup/test_backup_columnstore.cpp \
+    test/cpp/backup/test_backup_cs_segment.cpp \
+    test/cpp/backup/test_backup_cs_values.cpp \
+    test/cpp/backup/test_backup_cs_dictionary.cpp \
+    test/cpp/backup/test_backup_cs_strings.cpp \
+    test/cpp/backup/test_backup_cs_vld.cpp \
+    test/cpp/backup/test_backup_cs_rows.cpp \
     test/cpp/backup/test_backup_cd.cpp \
     test/cpp/backup/test_backup_page_ci.cpp \
+    test/cpp/backup/test_backup_cd_writer.cpp \
     test/cpp/backup/test_backup_container.cpp \
+    test/cpp/backup/test_backup_extent_reads.cpp \
+    test/cpp/backup/test_backup_crypto.cpp \
     test/cpp/backup/test_backup_hash.cpp \
     test/cpp/backup/test_backup_history.cpp \
     test/cpp/backup/test_backup_iam.cpp \
@@ -667,14 +731,19 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/backup/test_backup_lob.cpp \
     test/cpp/backup/test_backup_lob_map.cpp \
     test/cpp/backup/test_backup_log_tail.cpp \
+    test/cpp/backup/test_backup_log_version.cpp \
     test/cpp/backup/test_backup_info.cpp \
     test/cpp/backup/test_backup_mtf.cpp \
     test/cpp/backup/test_backup_open_pass.cpp \
+    test/cpp/backup/test_backup_warm_gate.cpp \
     test/cpp/backup/test_backup_page_index.cpp \
     test/cpp/backup/test_backup_pages.cpp \
     test/cpp/backup/test_backup_pass_search.cpp \
+    test/cpp/backup/test_backup_sweep.cpp \
     test/cpp/backup/test_backup_ranges.cpp \
     test/cpp/backup/test_backup_record.cpp \
+    test/cpp/backup/test_backup_recovery.cpp \
+    test/cpp/backup/test_backup_page_spill.cpp \
     test/cpp/backup/test_backup_record_stager.cpp \
     test/cpp/backup/test_backup_reservation.cpp \
     test/cpp/backup/test_backup_rows.cpp \
@@ -696,7 +765,9 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_write_column_ops.cpp \
     test/cpp/test_collation_metadata.cpp \
     test/cpp/test_tls_verification.cpp \
+    test/cpp/test_tls_ca_bundle.cpp \
     test/cpp/test_tds_socket.cpp \
+    test/cpp/test_encryption_decision.cpp \
     test/cpp/test_value_serializer.cpp \
     test/cpp/test_batch_builder.cpp \
     test/cpp/test_insert_executor.cpp \
@@ -707,13 +778,18 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/test_pool_creation_failure.cpp \
     test/cpp/test_ddl_detect.cpp \
     test/cpp/test_pool_prewarm.cpp \
+    test/cpp/test_result_stream_drain.cpp \
     test/cpp/test_pool_acquire_limit.cpp \
     test/cpp/test_token_parser_tokens.cpp \
+    test/cpp/test_token_parser_memory.cpp \
     test/cpp/test_udt_variant_wire.cpp \
+    test/cpp/test_column_metadata.cpp \
     test/cpp/test_column_names.cpp \
     test/cpp/test_sql_params.cpp \
+    test/cpp/test_vector_distance.cpp \
     test/cpp/test_sql_writer.cpp \
     test/cpp/test_merge_shape.cpp \
+    test/cpp/test_year_range.cpp \
     test/cpp/test_describe_cache.cpp \
     test/cpp/test_plp_reserve.cpp \
     test/cpp/test_function_fallibility.cpp \
@@ -729,8 +805,12 @@ STANDALONE_TEST_SOURCES := \
     test/cpp/codec/test_code_page.cpp \
     test/cpp/codec/test_variant_envelope.cpp \
     test/cpp/codec/test_ssclrt.cpp \
+    test/cpp/codec/test_ssclrt_write.cpp \
+    test/cpp/codec/test_spatial_validate.cpp \
     test/cpp/codec/test_hierarchyid.cpp \
     test/cpp/codec/test_vector_codec.cpp \
+    test/cpp/codec/test_json_binary.cpp \
+    test/cpp/codec/test_binxml.cpp \
     test/cpp/codec/test_vector_scatter.cpp \
     test/cpp/codec/test_variant_write.cpp
 
@@ -768,6 +848,18 @@ endif
 # subset, so tests added here did not gate a PR.
 test-cpp: release test-cpp-run
 
+# Each test is one compile and one static link against libduckdb_static, and they were built and run one
+# after another: 7.5 minutes of CI's build job for about 90 of them. They are independent, so they go
+# STANDALONE_TEST_JOBS at a time (the machine's cores, at most 8: a link holds the archive in memory);
+# each leaves its outcome in build/test/<name>.status and the results are reported in the list's order.
+# A test with no status (its shell was killed) counts as failed. STANDALONE_TEST_JOBS=1 is the old order.
+STANDALONE_TEST_JOBS ?= $(shell n=$$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4); [ "$$n" -gt 8 ] && n=8; echo $$n)
+
+# The tests load what they use themselves (LoadStaticExtension<MssqlExtension>), so they link no other extension's
+# archive and not the generated loader, which registers every extension the build links statically (DuckDB 2.0's
+# registry, in libduckdb_static, needs neither). With the spatial extension in the build (MSSQL_TEST_SPATIAL=ON,
+# ci.yml's build job) GNU ld took a member of spatial's archive for a symbol it happens to define, and its PROJ /
+# SQLite references were then unresolved -- spatial is an SQL test's business, never a C++ one's.
 test-cpp-run:
 	@echo "Building standalone C++ unit tests..."
 	@mkdir -p build/test
@@ -775,18 +867,27 @@ test-cpp-run:
 		echo "ERROR: build/release/extension/mssql/libmssql_extension.a missing; run 'make' first." >&2; \
 		exit 1; \
 	fi
-	@fail=0; \
-	libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
-	      $$(find build/release/extension build/release/third_party -name '*.a' 2>/dev/null | grep -v mssql | tr '\n' ' ') \
+	@libs="build/release/extension/mssql/libmssql_extension.a build/release/src/libduckdb_static.a \
+	      $$(find build/release/third_party -name '*.a' 2>/dev/null | tr '\n' ' ') \
 	      build/release/src/libduckdb_static.a \
 	      $(STANDALONE_TEST_VCPKG_LIB)/libssl.a $(STANDALONE_TEST_VCPKG_LIB)/libcrypto.a $(STANDALONE_TEST_VCPKG_LIB)/libsimdutf.a $(STANDALONE_TEST_VCPKG_LIB)/libzstd.a"; \
+	export libs; \
+	for f in $(STANDALONE_TEST_SOURCES); do rm -f build/test/$$(basename $$f .cpp).status; done; \
+	printf '%s\n' $(STANDALONE_TEST_SOURCES) | xargs -P $(STANDALONE_TEST_JOBS) -n 1 sh -c ' \
+		f=$$1; n=$$(basename $$f .cpp); \
+		if ! $(CXX) $(STANDALONE_TEST_FLAGS) $(STANDALONE_TEST_INCLUDES) $$f \
+		    $(STANDALONE_TEST_GROUP_START) $$libs $(STANDALONE_TEST_GROUP_END) $(STANDALONE_TEST_PLATFORM_LIBS) \
+		    -o build/test/$$n 2>build/test/$$n.log; then echo build >build/test/$$n.status; \
+		elif build/test/$$n >build/test/$$n.out 2>&1; then echo pass >build/test/$$n.status; \
+		else echo fail >build/test/$$n.status; fi' sh; \
+	fail=0; \
 	for f in $(STANDALONE_TEST_SOURCES); do \
 		n=$$(basename $$f .cpp); \
-		$(CXX) $(STANDALONE_TEST_FLAGS) $(STANDALONE_TEST_INCLUDES) $$f \
-		    $(STANDALONE_TEST_GROUP_START) $$libs $(STANDALONE_TEST_GROUP_END) $(STANDALONE_TEST_PLATFORM_LIBS) \
-		    -o build/test/$$n 2>build/test/$$n.log || { echo "  BUILD FAIL $$n:"; tail -20 build/test/$$n.log; fail=1; continue; }; \
-		if build/test/$$n >build/test/$$n.out 2>&1; then echo "  PASS $$n"; \
-		else echo "  FAIL $$n"; tail -5 build/test/$$n.out; fail=1; fi; \
+		case "$$(cat build/test/$$n.status 2>/dev/null)" in \
+			pass) echo "  PASS $$n";; \
+			build) echo "  BUILD FAIL $$n:"; tail -20 build/test/$$n.log; fail=1;; \
+			*) echo "  FAIL $$n"; tail -5 build/test/$$n.out 2>/dev/null; fail=1;; \
+		esac; \
 	done; \
 	exit $$fail
 
@@ -972,6 +1073,43 @@ BENCH_MAT_SOURCES := $(wildcard src/codec/*.cpp) $(wildcard src/codec/code_page/
     src/tds/encoding/datetime_encoding.cpp \
     src/tds/encoding/decimal_encoding.cpp \
     src/tds/encoding/guid_encoding.cpp
+
+# VARIANT writer microbenchmark (review of #628): EncodeToBcp per value over VARIANT vectors of one type each.
+# VARIANT_WRITE_SRC picks the variant_write.cpp it is built against (default the tree's), BENCH_VW_OUT the binary,
+# so two versions are compared by test/cpp/bench_variant_write_ab.sh (interleaved, the order alternating). The
+# explicit object wins over the archive's copy at link time. Linked against the RELEASE vcpkg libraries (the debug
+# simdutf would skew the string types), like bench-materialize; needs an existing release build.
+VARIANT_WRITE_SRC ?= src/codec/variant/variant_write.cpp
+BENCH_VW_OUT ?= build/test/bench_variant_write
+BENCH_VW_VCPKG_LIB := $(BENCH_UTF16_VCPKG_INSTALLED)/$(BENCH_UTF16_VCPKG_TRIPLET)/lib
+BENCH_VW_PLATFORM := -Wl,-rpath,$(CURDIR)/build/release/src
+ifeq ($(shell uname -s),Darwin)
+BENCH_VW_PLATFORM += -framework GSS -framework Security -framework CoreFoundation
+endif
+# Spec 093 T6: the spatial write's client cost on the bulk wire, geometry against varbinary(max), no server.
+bench-spatial-write:
+	@mkdir -p build/test
+	$(CXX) -std=c++17 -O3 -DNDEBUG -pthread -Wno-deprecated-declarations $(BENCH_UTF16_INCLUDES) \
+	    test/cpp/bench_spatial_write.cpp \
+	    build/release/extension/mssql/libmssql_extension.a \
+	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
+	    -o build/test/bench_spatial_write
+
+bench-variant-write:
+	@mkdir -p build/test
+	@if [ -z "$(BENCH_UTF16_VCPKG_TRIPLET)" ] || ! ls build/release/src/libduckdb* >/dev/null 2>&1; then \
+		echo "ERROR: no release build found; run 'make release' first." >&2; \
+		exit 1; \
+	fi
+	$(CXX) -std=c++17 -O3 -DNDEBUG -pthread -Wno-deprecated-declarations $(BENCH_UTF16_INCLUDES) \
+	    test/cpp/bench_variant_write.cpp $(VARIANT_WRITE_SRC) \
+	    build/release/extension/mssql/libmssql_extension.a \
+	    $(BENCH_VW_VCPKG_LIB)/libssl.a $(BENCH_VW_VCPKG_LIB)/libcrypto.a $(BENCH_VW_VCPKG_LIB)/libsimdutf.a \
+	    $(BENCH_VW_VCPKG_LIB)/libzstd.a \
+	    -L build/release/src -lduckdb -ldl $(BENCH_VW_PLATFORM) \
+	    -o $(BENCH_VW_OUT)
 
 # Deliberately NOT dependent on `release`: re-running the release configure
 # here would drop tpch from a `make bench-build` tree (the two targets share
@@ -1197,6 +1335,13 @@ SPEC047_TEST_RPATH := $(SANITIZER_PRELOAD) DYLD_LIBRARY_PATH=build/debug/src LD_
 # runs it against the debug tree the concurrency job already builds, linked with
 # the sanitizer runtime so the instrumented archive resolves.
 PIN_TEST_BUILD ?= debug
+# What a stress test builds before it links: the tree, unless SKIP_TEST_BUILD is set. CI's concurrency job builds the
+# tree once, in a step of its own, and runs each test with it set: a `make debug` per test step re-ran the configure,
+# after which ninja relinked the five loadable extensions on Linux every time (measured on main's run 48760295473:
+# 2.9 of each step's 3.3 minutes, the test itself seconds), so a runner twice as slow took the job past its two
+# hours (#768's run 48661685645). Unset, a test still builds what it needs, as before.
+TEST_BUILD_PREREQ = $(if $(SKIP_TEST_BUILD),,$(PIN_TEST_BUILD))
+DEBUG_BUILD_PREREQ = $(if $(SKIP_TEST_BUILD),,debug)
 # Recursively expanded (`=`, not `:=`) on purpose: the triplet is read off
 # build/<type>/vcpkg_installed with `ls`, and that directory exists only after
 # the `$(PIN_TEST_BUILD)` prerequisite has built the tree. A `:=` ran the `ls`
@@ -1231,7 +1376,7 @@ endif
 PIN_TEST_RPATH := DYLD_LIBRARY_PATH=build/$(PIN_TEST_BUILD)/src LD_LIBRARY_PATH=build/$(PIN_TEST_BUILD)/src \
     ASAN_OPTIONS="$$ASAN_OPTIONS:detect_odr_violation=0"
 
-test-transaction-pin: $(PIN_TEST_BUILD)
+test-transaction-pin: $(TEST_BUILD_PREREQ)
 	@echo "Building issue #356 transaction-pin contention test..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1247,7 +1392,7 @@ test-transaction-pin: $(PIN_TEST_BUILD)
 # result to its consumer) -- and issue #451's rollback of a dropped write. Built
 # like the transaction-pin test (the extension linked statically);
 # sqllogictest cannot submit without reading.
-test-dml-vehicle: $(PIN_TEST_BUILD)
+test-dml-vehicle: $(TEST_BUILD_PREREQ)
 	@echo "Building the mssql_dml vehicle test (spec 080)..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1258,11 +1403,22 @@ test-dml-vehicle: $(PIN_TEST_BUILD)
 	@echo "Running the mssql_dml vehicle test..."
 	$(PIN_TEST_RPATH) build/test/test_dml_vehicle
 
+# Spec 087 D11-D13: a backup read through a key its secret's storage computes (duckdb-ext-common's
+# secret_compute): a test provider registered for a test storage (testsvc). No SQL Server. Built like the
+# vehicle test.
+test-backup-computed-key: $(TEST_BUILD_PREREQ)
+	@mkdir -p build/test
+	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include -I duckdb-ext-common/contracts $(SPEC047_TEST_INCLUDES) \
+	    test/cpp/backup/test_backup_computed_key.cpp \
+	    $(PIN_TEST_LIBS) \
+	    -o build/test/test_backup_computed_key
+	$(PIN_TEST_RPATH) build/test/test_backup_computed_key
+
 # Issue #456: a pushed DML whose connection dies mid-statement fails within
 # seconds instead of spinning. The catalog is attached through a loopback TCP
 # proxy the test cuts while the server waits -- TLS and plain TCP. Built like the
 # vehicle test.
-test-dead-connection: $(PIN_TEST_BUILD)
+test-dead-connection: $(TEST_BUILD_PREREQ)
 	@echo "Building the dead-connection test (issue #456)..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1276,7 +1432,7 @@ test-dead-connection: $(PIN_TEST_BUILD)
 # Review of #539: a metadata load retrying on another session's lock (1222) at
 # mssql_metadata_timeout = 0 ends when the statement is interrupted. Built like the
 # dead-connection test; needs SQL Server.
-test-metadata-interrupt: $(PIN_TEST_BUILD)
+test-metadata-interrupt: $(TEST_BUILD_PREREQ)
 	@echo "Building the metadata interrupt test (review of #539)..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) -I src/include $(SPEC047_TEST_INCLUDES) \
@@ -1299,7 +1455,7 @@ ROWID_DEBUG_TESTS := test/sql/rowid/rowid_native_types.test test/sql/rowid/rowid
     test/sql/rowid/rowid_key_types.test test/sql/catalog/bulk_load_keys.test \
     test/sql/catalog/native_types_setting_change.test
 
-test-rowid-debug: debug
+test-rowid-debug: $(DEBUG_BUILD_PREREQ)
 	@echo "Running the self-contained rowid tests against the debug build (issue #369)..."
 	@for t in $(ROWID_DEBUG_TESTS); do \
 	    echo "  $$t"; \
@@ -1350,7 +1506,7 @@ test-spec047-us3: test-result-stream-registry-isolation
 # Concurrent reads stress test (dbt threads>=2 scenario reproduction).
 # Mixed mssql_scan + catalog-bound SELECT across N threads sharing a single
 # ATTACH; also scenario with N concurrent ATTACHes (different aliases).
-test-concurrent-reads: debug
+test-concurrent-reads: $(DEBUG_BUILD_PREREQ)
 	@echo "Building concurrent-reads stress test..."
 	@mkdir -p build/test
 	$(CXX) $(SPEC047_TEST_FLAGS) $(SPEC047_TEST_INCLUDES) \
@@ -1436,12 +1592,69 @@ fuzz-encode-replay: release
 # so no release build is needed. Discovery is fuzz/run.sh's; this is the regression run, and the
 # Linux leak-check lane replays the same corpora under ASan + LSan. The corpora are synthetic
 # (fuzz/gen_backup_seeds.cc): no backup of a server whose data is not ours (spec 085 T4).
+# OpenSSL for the backup harnesses (spec 087): a release build's vcpkg install when there is one, else
+# fuzz/build.sh asks pkg-config.
+FUZZ_OPENSSL_PREFIX ?= $(patsubst %/lib/libcrypto.a,%,$(firstword $(wildcard $(PROJ_DIR)build/release/vcpkg_installed/*/lib/libcrypto.a)))
 fuzz-backup-replay:
-	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt" \
+	REPLAY=1 SANITIZE=$(FUZZ_REPLAY_SANITIZE) OPENSSL_PREFIX="$(FUZZ_OPENSSL_PREFIX)" TARGETS="backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml" \
 	    $(PROJ_DIR)fuzz/build.sh
-	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt; do \
+	@for t in backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do \
 	    $(PROJ_DIR)fuzz/out/fuzz_$$t $(PROJ_DIR)fuzz/corpus/$$t || exit 1; \
 	done
+# Spec 097 task 3: the backup SQL tests with strict_layout the default (the chain walked), as CI runs them beside
+# the default run (resync). Selected by name through scripts/ci/run_sql_suite.sh, as the integration lane selects its
+# suite: the runner's names are compiled in with the build's prefix, so a path glob matched nothing in CI and the step
+# passed having run no test (issue #212; review of #694). Every file of test/sql/backup must be registered and run.
+# The lane differs from the default run by one environment variable only: it is checked to take effect first (review
+# of #699), or a renamed variable would make the lane a second default run, green.
+test-backup-strict-layout:
+	@test "$$(MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 build/release/duckdb -unsigned -csv -noheader \
+		-c "SELECT current_setting('mssql_backup_strict_layout')")" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 did not make mssql_backup_strict_layout's default true" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_STRICT_LAYOUT=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests under strict_layout"
+
+# Spec 097 task 4 part 2: the backup SQL tests through the scan's read-ahead (ScanReadAhead), which runs for a remote
+# file only: MSSQL_TEST_BACKUP_READ_AHEAD=1 counts a local file too. As the strict lane, the variable is checked to take
+# effect first -- a scan under it schedules read-ahead jobs (DuckDB's AsyncTaskSchedule log, READ_AHEAD) -- or a
+# renamed variable would make the lane a second default run, green.
+test-backup-read-ahead:
+	@test "$$(MSSQL_TEST_BACKUP_READ_AHEAD=1 build/release/duckdb -unsigned -csv -noheader -c "SET threads = 4; \
+		SET logging_storage = 'memory'; CALL enable_logging(level := 'debug'); \
+		SELECT count(*) FROM mssql_backup_scan('test/data/backup/full_xpress.bak', 'dbo', 'events'); \
+		SELECT count(*) > 0 FROM duckdb_logs WHERE type = 'AsyncTaskSchedule' AND message LIKE '%READ_AHEAD%';" \
+		| tail -1)" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_READ_AHEAD=1 did not make a scan of a local file read ahead" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_READ_AHEAD=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests through the read-ahead"
+
+# Spec 090 D11 step 1.5b: the backup SQL tests with every table's recovery by page (MSSQL_TEST_BACKUP_BY_PAGE=1), the
+# path a table takes only when its changed pages' states pass an eighth of memory_limit -- the committed samples'
+# tables never do. As the lanes above, the variable is checked to take effect first (a recovered scan logs that its
+# table was recovered by page), or a renamed variable would make the lane a second default run, green.
+test-backup-by-page:
+	@test "$$(MSSQL_TEST_BACKUP_BY_PAGE=1 build/release/duckdb -unsigned -csv -noheader -c "SET logging_storage = 'memory'; \
+		CALL enable_logging(level := 'debug'); \
+		SELECT count(*) FROM mssql_backup_scan('test/data/backup/tail_window/tail_window_full.bak', 'dbo', 'stale_update', \
+			recovery := true); \
+		SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%recovered by page%';" | tail -1)" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_BY_PAGE=1 did not recover a table by page" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_BY_PAGE=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests with every table recovered by page"
+
+# Spec 090 PR 4c: the backup SQL tests with every CD record the scan reads written back -- put in ROW form against its
+# page's compression information, encoded back by the PAGE encoder recovery renders pages with -- and compared with the
+# server's bytes (MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1). The committed fixtures' ROW and PAGE tables; the oracle lane does the
+# same on every version's. Checked to take effect first, as the lanes above (the scan logs the switch at its init).
+test-backup-cd-roundtrip:
+	@test "$$(MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 build/release/duckdb -unsigned -csv -noheader -c "SET logging_storage = 'memory'; \
+		CALL enable_logging(level := 'debug'); \
+		SELECT count(*) FROM mssql_backup_scan('test/data/backup/xml/xml_full.bak', 'dbo', 'x_page'); \
+		SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE '%MSSQL_TEST_BACKUP_CD_ROUNDTRIP%';" | tail -1)" = "true" || \
+		{ echo "MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 did not reach the scan" >&2; exit 1; }
+	MSSQL_TEST_BACKUP_CD_ROUNDTRIP=1 scripts/ci/run_sql_suite.sh build/release/test/unittest test/sql/backup \
+		$(words $(wildcard test/sql/backup/*.test)) "Backup SQL tests with every CD record written back"
+
 # Spec 085 acceptance 2 over the committed samples: mssql_backup_info against the golden RESTORE
 # HEADERONLY / LABELONLY / FILELISTONLY beside them, field by field (test/backup/compare_info.py).
 # Any release build; ci.yml's build job runs it on every pull request, and the oracle lane runs the
@@ -1450,12 +1663,25 @@ test-backup-golden:
 	@if [ ! -x build/release/duckdb ]; then echo "test-backup-golden: run 'make' first." >&2; exit 1; fi
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --expect-major 17 $(PROJ_DIR)test/data/backup
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/switch_in
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/columnstore
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/lob_changes
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/open_tail
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/history_break
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/bulk_logged
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/clr
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/clr_types
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/tail_window
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 60 $(PROJ_DIR)test/data/backup/ddl_window
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/variant
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/sparse
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/datetime2
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/vector
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/encryption
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/encryption/blocksize
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/json
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/xml
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/blocksize
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/chain
 # Spec 085 PR 2a: the release build the backup oracle lane tests with -- httpfs linked in
 # statically (test/backup/httpfs_extension_config.cmake, at the duckdb pin's own httpfs commit), so
 # the lane reads its backups from R2 through s3://. Like bench-build, a later plain `make`

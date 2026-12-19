@@ -1,0 +1,78 @@
+# name: test/sql/query/stale_view_shape.test
+# description: a view whose server-side metadata is stale is named by its column, both types and sp_refreshview (issue #554)
+# group: [query]
+# issue: 554
+# A view that is not schema-bound keeps, in sys.columns, the column types it had when it was created or last
+# refreshed. After `ALTER TABLE … ALTER COLUMN` on a table under it, the catalog (which reads sys.columns) declares
+# the old type while the server sends the new one. A statement pushed whole (mssql_scan_unsafe, the declared shape)
+# then fails; the message used to list both shapes whole and say only mssql_invalidate_cache(), which cannot help:
+# the stale metadata is the server's.
+# Environment variables required:
+#   MSSQL_TESTDB_DSN
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS sv (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('sv', 'IF OBJECT_ID(''dbo.sv_view'') IS NOT NULL DROP VIEW dbo.sv_view; IF OBJECT_ID(''dbo.sv_base'') IS NOT NULL DROP TABLE dbo.sv_base;');
+
+statement ok
+SELECT mssql_exec('sv', 'CREATE TABLE dbo.sv_base (id int NOT NULL PRIMARY KEY, ts datetime2(7) NULL); INSERT INTO dbo.sv_base VALUES (1, ''2026-01-02 03:04:05''), (2, NULL);');
+
+statement ok
+SELECT mssql_exec('sv', 'EXEC(''CREATE VIEW dbo.sv_view AS SELECT id, ts FROM dbo.sv_base'')');
+
+# The column under the view changes type; the view is not refreshed.
+statement ok
+SELECT mssql_exec('sv', 'ALTER TABLE dbo.sv_base ALTER COLUMN ts datetime NULL');
+
+statement ok
+SELECT mssql_invalidate_cache('sv');
+
+query T
+SELECT data_type FROM duckdb_columns() WHERE database_name = 'sv' AND table_name = 'sv_view' AND column_name = 'ts';
+----
+TIMESTAMP_NS
+
+# Pushed whole (ORDER BY … LIMIT): the column, its declared type, the server's, and sp_refreshview.
+statement error
+SELECT id, ts FROM sv.dbo.sv_view ORDER BY id LIMIT 5;
+----
+<REGEX>:.*column 2 "ts" is declared TIMESTAMP_NS, and the server sent datetime \(read as TIMESTAMP\).*sp_refreshview.*
+
+# Read through the catalog's own scan (an aggregate the rewriter does not take whole here): the same column,
+# the server's type by its name, and the same advice -- not "re-attach", which reads the same sys.columns.
+statement error
+SELECT ts, sum(id) FROM sv.dbo.sv_view GROUP BY ts ORDER BY ts LIMIT 5;
+----
+<REGEX>:.*column 'ts' is declared TIMESTAMP_NS in the catalog, and SQL Server sent datetime \(TDS type 0x6F\).*sp_refreshview.*
+
+# mssql_scan with column_types (what the rewriter passes for a statement it cannot type whole) checks at bind
+# against the server's describe: the column named, and the same advice.
+statement error
+SELECT * FROM mssql_scan('sv', 'SELECT id, ts FROM dbo.sv_view', column_types := ['', 'TIMESTAMP_NS']);
+----
+<REGEX>:.*mssql_scan: column 2 "ts" is described by the server as TIMESTAMP and cannot be read as TIMESTAMP_NS \(column_types\).*sp_refreshview.*
+
+# What the message says to do works.
+statement ok
+SELECT mssql_exec('sv', 'EXEC sp_refreshview ''dbo.sv_view''');
+
+statement ok
+SELECT mssql_invalidate_cache('sv');
+
+query IT
+SELECT id, ts FROM sv.dbo.sv_view ORDER BY id LIMIT 5;
+----
+1	2026-01-02 03:04:05
+2	NULL
+
+statement ok
+SELECT mssql_exec('sv', 'DROP VIEW dbo.sv_view; DROP TABLE dbo.sv_base;');
+
+statement ok
+DETACH sv;

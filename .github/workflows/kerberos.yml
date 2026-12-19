@@ -25,6 +25,14 @@ on:
       - 'test/kerberos/**'
       - 'test/sql/integrated_auth/**'
       - '.github/workflows/kerberos.yml'
+  # Spec 098 R1-c: the strict variant of the stack (docker-compose.strict.yml) runs once per merge and
+  # once per release, not on pull requests: it is a second build of the test client and a second stack,
+  # about 40 minutes (owner's call, review of #741). release.yml calls this workflow; a tag push is a
+  # `push` here, so the strict job runs there and the default one does not.
+  push:
+    branches:
+      - main
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
@@ -34,8 +42,85 @@ concurrency:
 jobs:
   kerberos-stack:
     name: Kerberos end-to-end (KDC + SQL Server)
+    # Pull requests (by the paths above) and manual runs. Pushes to main and releases run the strict job.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Show docker / compose versions
+        run: |
+          docker --version
+          docker compose version
+          docker buildx version
+
+      # Pre-build the heavy test-client image with the GitHub Actions cache
+      # backend. The deterministic layers (apt + simdutf-from-source) are
+      # reused across every PR run that doesn't touch them; the source COPY
+      # layer below them only invalidates when a tracked file changes.
+      # docker compose then picks up the local image tag without rebuilding.
+      - name: Build test-client image (cached)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: test/kerberos/test-client/Dockerfile
+          tags: kerberos-test-client:latest
+          load: true
+          cache-from: type=gha,scope=kerberos-testclient
+          cache-to: type=gha,scope=kerberos-testclient,mode=max
+
+      - name: Build and start Kerberos test stack
+        working-directory: test/kerberos
+        run: |
+          docker compose up -d --wait --wait-timeout 1800
+
+      - name: Show service status
+        if: always()
+        working-directory: test/kerberos
+        run: docker compose ps
+
+      - name: Run Kerberos integration tests
+        working-directory: test/kerberos
+        run: docker compose exec -T test-client /run-tests.sh
+
+      - name: Dump KDC logs on failure
+        if: failure()
+        working-directory: test/kerberos
+        run: docker compose logs kdc
+
+      - name: Dump SQL Server logs on failure
+        if: failure()
+        working-directory: test/kerberos
+        run: docker compose logs sql
+
+      - name: Dump test-client logs on failure
+        if: failure()
+        working-directory: test/kerberos
+        run: docker compose logs test-client
+
+      - name: Tear down
+        if: always()
+        working-directory: test/kerberos
+        run: docker compose down -v
+
+  # Spec 098 R1-c / R1-a: the same stack with SQL Server 2025, a CA-signed certificate on the server and on
+  # the gateway, and run-tests.sh's steps 7-9 (a Kerberos LOGIN7 inside a TLS-first session, directly and
+  # through the routing gateway). COMPOSE_FILE makes every `docker compose` below use both files. The
+  # default stack's steps 0-6 run here too, against 2025.
+  kerberos-strict-stack:
+    name: Kerberos under Encrypt=Strict (KDC + SQL Server 2025)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.strict.yml
     steps:
       - name: Checkout
         uses: actions/checkout@v7

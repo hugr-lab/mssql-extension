@@ -1,0 +1,12 @@
+.mode list
+ATTACH '@DSN@' AS x6 (TYPE mssql);
+SET mssql_order_pushdown = false;
+SET mssql_remote_pushdown = false;
+CREATE TABLE b3 AS SELECT * FROM (VALUES (17), (500000), (1999999)) t(k);
+CREATE TABLE b100s AS SELECT 19997 * i + 1 AS k FROM range(100) t(i);
+CREATE TABLE b100d AS SELECT 1000000 + i AS k FROM range(100) t(i);
+CREATE TABLE b5000d AS SELECT 1000000 + i AS k FROM range(5000) t(i);
+CREATE TABLE bstr AS SELECT '0100000' AS s;
+SELECT count(*) FROM x6.dbo.x6_big WHERE id = 1;
+.timer on
+@QUERY@

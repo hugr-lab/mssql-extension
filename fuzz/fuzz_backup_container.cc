@@ -36,6 +36,7 @@ static void Copy(const uint8_t *in, size_t n, uint8_t *out, size_t m) {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	MemoryAccess file("fuzz_comp.bak", data, size);
 	BlockDecoder decoder = Copy;
+	BlockDecoder prefix_decoder;
 	try {
 		if (!IsContainer(file)) {
 			return 0;
@@ -43,12 +44,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		auto header = ReadContainerHeader(file);
 		if (header.algorithm == CompressionAlgorithm::MsXpress) {
 			decoder = [](const uint8_t *in, size_t n, uint8_t *out, size_t m) { XpressHuffmanDecode(in, n, out, m); };
+			prefix_decoder = [](const uint8_t *in, size_t n, uint8_t *out, size_t m) {
+				XpressHuffmanDecodePrefix(in, n, out, m);
+			};
 		}
 	} catch (FormatError &) {
 		return 0;
 	}
+	uint32_t block_size = 4096;
 	try {
 		auto tape = ReadContainerTape(file, decoder);
+		try {
+			block_size = ContainerBlockSize(tape);
+		} catch (FormatError &) {
+		}
 		MemoryAccess label("label", tape.data(), tape.size());
 		BackupSetHeader set;
 		ReadMediaFields(label, WalkMtfTape(label), set);
@@ -60,11 +69,11 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			BlockChain chain;
 			std::vector<SeekEntry> seek;
 			if (located) {
-				if (!OpenChainFromTail(file, chain, seek)) {
+				if (!OpenChainFromTail(file, LocateFilemarks(file, block_size), chain, seek)) {
 					continue;
 				}
 			} else {
-				chain = WalkChain(file);
+				chain = WalkChain(file, LocateFilemarks(file, block_size));
 				seek = ReadSeekIndex(file, chain);
 			}
 			ContainerStream stream(file, chain, decoder);
@@ -75,8 +84,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				stream.ReadAt(stream.Size() - bytes.size(), bytes.data(), bytes.size());
 				g_sink += bytes[0];
 			}
+			// Spec 097 D3: blocks placed by arithmetic between the chain's checkpoints, on a stream with no decoder
+			// (the only one it places for), the run's first MiB read where it puts them.
+			{
+				ContainerStream stored(file, chain, BlockDecoder());
+				for (size_t i = 0; i + 1 < chain.checkpoints.size() && i < 4; i++) {
+					const uint64_t from = chain.checkpoints[i].logical + chain.checkpoints[i].output;
+					const uint64_t to = chain.checkpoints[i + 1].logical;
+					try {
+						if (from < to && stored.PlaceByStride(from, to)) {
+							std::vector<uint8_t> run(static_cast<size_t>(std::min<uint64_t>(to - from, 1 << 20)));
+							// Spec 097 task 4 part 2: the run's blocks read ahead first, as the scan's read-ahead does.
+							g_sink += stored.PrefetchPlaced(from, run.size()) ? 1 : 0;
+							stored.ReadAt(from, run.data(), run.size());
+							g_sink += run[0] + stored.PlacedReads();
+						}
+					} catch (FormatError &) {
+					}
+				}
+			}
 			try {
-				auto layout = WalkMtfDataSet(stream);
+				auto layout = WalkMtfDataSet(stream, block_size);
 				auto set = ReadBackupSet(stream, layout);
 				g_sink += set.files.size();
 				// The page index both ways (DQ-41): through the chain walked from known blocks
@@ -87,6 +115,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 				container.seek = &seek;
 				container.chain_end = chain.end;
 				container.decoder = decoder;
+				container.prefix_decoder = prefix_decoder;	// the search's prefix probes (spec 097 D8)
 				FamilyStream family;
 				family.stream = &stream;
 				family.layout = &layout;
@@ -101,6 +130,27 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 						for (uint32_t p = 0; p < 64; p += 5) {
 							try {
 								g_sink += index.ReadPage(1, p, page, true) ? page[1] : 0;
+							} catch (FormatError &) {
+							}
+						}
+						// Spec 097 D8 (review of #702): the extents in ascending order through one copy, as a scan
+						// reads them (the chain's next block under trust_layout, the fallback to the headers).
+						// Exercised for the sanitizers, not compared with ReadPage: a crafted file can place an extent
+						// twice where both placements fit the order, and the default accepts that (spec 085 §
+						// Security).
+						ExtentCopy extent;
+						PrefetchCursor ahead;
+						for (uint32_t first = 0; first < 64; first += 8) {
+							try {
+								// Spec 097 task 4 part 2: read ahead first, as the scan's read-ahead does (its own
+								// cursor along the chain's next blocks), then read.
+								index.PrefetchExtent(1, first, ahead);
+							} catch (FormatError &) {
+							}
+							try {
+								if (index.ReadExtent(1, first, extent, true)) {
+									g_sink += extent.units[1] + (extent.failed[0].empty() ? 0 : 1);
+								}
 							} catch (FormatError &) {
 							}
 						}

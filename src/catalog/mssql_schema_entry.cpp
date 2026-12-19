@@ -78,11 +78,15 @@ void MSSQLSchemaEntry::Scan(ClientContext &context, CatalogType type,
 		return;
 	}
 
-	// Scan all tables
-	tables_.Scan(context, callback);
+	// Scan all tables; a failure to read them named, or skipped (issue #752: MSSQLCatalog::ListGuarded)
+	GetMSSQLCatalog().ListGuarded(context, [&]() { tables_.Scan(context, callback); });
 }
 
 void MSSQLSchemaEntry::Scan(ClientContext &context, SchemaScanInfo &info) {
+	GetMSSQLCatalog().ListGuarded(context, [&]() { ScanUnguarded(context, info); });
+}
+
+void MSSQLSchemaEntry::ScanUnguarded(ClientContext &context, SchemaScanInfo &info) {
 	if (info.type != CatalogType::TABLE_ENTRY || !info.filter) {
 		SchemaCatalogEntry::Scan(context, info);
 		return;

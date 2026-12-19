@@ -4,6 +4,7 @@
 
 # Environment variables required:
 #   MSSQL_TESTDB_DSN, MSSQL_TESTDB_URI, MSSQL_TEST_HOST/PORT/USER/PASS
+#   MSSQL_TEST_RUN - the run's id (scripts/ci/test_db.sh): the plan-cache probe reads the run's database only
 #
 # A datetime2(7) column counts 100 ns ticks over 0001-9999. Read as TIMESTAMP_NS
 # (the default) every tick survives but a value outside 1677-2262 -- a temporal
@@ -31,6 +32,12 @@ require-env MSSQL_TEST_USER
 
 require-env MSSQL_TEST_PASS
 
+require-env MSSQL_TEST_TLS_SECRET
+
+require-env MSSQL_TEST_DB
+
+require-env MSSQL_TEST_RUN
+
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS dt27n (TYPE mssql);
 
@@ -57,6 +64,10 @@ SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27Big; CREATE TABLE dbo.D
 
 statement ok
 SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27Comp; CREATE TABLE dbo.Dt27Comp (k datetime2(7) NOT NULL, i int NOT NULL, v int NULL, PRIMARY KEY (k, i)); INSERT INTO dbo.Dt27Comp VALUES (''9999-12-31 23:59:59.9999999'', 1, 1), (''2026-01-01 10:00:00.1234567'', 2, 2)');
+
+# TIMESTAMP_NS's edges, a tick inside and outside each (#654)
+statement ok
+SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27Edge; CREATE TABLE dbo.Dt27Edge (id int PRIMARY KEY, d7 datetime2(7) NULL); INSERT INTO dbo.Dt27Edge VALUES (1, ''1677-09-20 23:59:59.9999999''), (2, ''1677-09-21 00:12:43.1452241''), (3, ''1677-09-21 00:12:43.1452242''), (4, ''1677-09-21 23:59:59.9999999''), (5, ''2262-04-11 23:47:16.8547758''), (6, ''2262-04-11 23:47:16.8547759'')');
 
 statement ok
 SELECT mssql_invalidate_cache('dt27n');
@@ -90,6 +101,28 @@ SELECT id, d7 FROM dt27n.dbo.Dt27 WHERE id IN (2, 5, 6) ORDER BY id;
 2	2026-01-01 10:00:00.1234561
 5	NULL
 6	NULL
+
+# TIMESTAMP_NS's edges, cut to the tick at both (#654: all of 1677-09-21 read NULL, its lower edge checked by whole
+# days); an aggregate and a filter on the server see the value read
+query IT
+SELECT id, d7::VARCHAR FROM dt27n.dbo.Dt27Edge ORDER BY id;
+----
+1	NULL
+2	NULL
+3	1677-09-21 00:12:43.1452242
+4	1677-09-21 23:59:59.9999999
+5	2262-04-11 23:47:16.8547758
+6	NULL
+
+query TT
+SELECT min(d7)::VARCHAR, max(d7)::VARCHAR FROM dt27n.dbo.Dt27Edge;
+----
+1677-09-21 00:12:43.1452242	2262-04-11 23:47:16.8547758
+
+query I
+SELECT id FROM dt27n.dbo.Dt27Edge WHERE d7 = TIMESTAMP_NS '1677-09-21 00:12:43.1452242';
+----
+3
 
 # TIMESTAMP: the whole range, the seventh digit dropped
 query IT
@@ -239,7 +272,7 @@ SELECT list(id ORDER BY id) FROM dt27cu.dbo.Dt27 WHERE d7 = TIMESTAMP '2026-01-0
 
 # the server compiled the rewritten statement (EXPLAIN does not show what a catalog scan pushes)
 query I
-SELECT n > 0 FROM mssql_scan('dt27cu', 'SELECT count(*) AS n FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE CHARINDEX(N''[d7] >= @p0 AND [d7] < @p1'', t.text) > 0 AND CHARINDEX(N''Dt27'', t.text) > 0');
+SELECT n > 0 FROM mssql_scan('dt27cu', 'SELECT count(*) AS n FROM sys.dm_exec_cached_plans p CROSS APPLY sys.dm_exec_sql_text(p.plan_handle) t WHERE CHARINDEX(N''[d7] >= @p0 AND [d7] < @p1'', t.text) > 0 AND CHARINDEX(N''Dt27'', t.text) > 0 AND t.dbid = DB_ID()');
 ----
 true
 
@@ -473,7 +506,7 @@ statement ok
 ATTACH '{MSSQL_TESTDB_URI}&datetime27as=timestamp' AS dt27uri (TYPE mssql);
 
 statement ok
-CREATE SECRET dt27_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', trust_server_certificate true, datetime2_7_as 'timestamp');
+CREATE SECRET dt27_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database '{MSSQL_TEST_DB}', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', {MSSQL_TEST_TLS_SECRET}, datetime2_7_as 'timestamp');
 
 statement ok
 ATTACH '' AS dt27sec (TYPE mssql, SECRET dt27_secret);
@@ -500,7 +533,7 @@ ATTACH '{MSSQL_TESTDB_DSN};Datetime2_7_As=micros' AS dt27bad (TYPE mssql);
 datetime2_7_as of the connection's secret, connection string or URI must be 'timestamp_ns'
 
 statement ok
-CREATE SECRET dt27_bad_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database 'TestDB', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', trust_server_certificate true, datetime2_7_as 'nanos');
+CREATE SECRET dt27_bad_secret (TYPE mssql, host '{MSSQL_TEST_HOST}', port {MSSQL_TEST_PORT}, database '{MSSQL_TEST_DB}', user '{MSSQL_TEST_USER}', password '{MSSQL_TEST_PASS}', {MSSQL_TEST_TLS_SECRET}, datetime2_7_as 'nanos');
 
 statement error
 ATTACH '' AS dt27bad (TYPE mssql, SECRET dt27_bad_secret);
@@ -536,7 +569,7 @@ DROP SECRET dt27_secret;
 # =============================================================================
 
 statement ok
-SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27; DROP TABLE IF EXISTS dbo.Dt27Key; DROP TABLE IF EXISTS dbo.Dt27Uq; DROP TABLE IF EXISTS dbo.Dt27Heap; DROP TABLE IF EXISTS dbo.Dt27Same; DROP TABLE IF EXISTS dbo.Dt27Null; DROP TABLE IF EXISTS dbo.Dt27Comp; DROP TABLE IF EXISTS dbo.Dt27Big');
+SELECT mssql_exec('dt27n', 'DROP TABLE IF EXISTS dbo.Dt27; DROP TABLE IF EXISTS dbo.Dt27Key; DROP TABLE IF EXISTS dbo.Dt27Uq; DROP TABLE IF EXISTS dbo.Dt27Heap; DROP TABLE IF EXISTS dbo.Dt27Same; DROP TABLE IF EXISTS dbo.Dt27Null; DROP TABLE IF EXISTS dbo.Dt27Comp; DROP TABLE IF EXISTS dbo.Dt27Big; DROP TABLE IF EXISTS dbo.Dt27Edge');
 
 statement ok
 DETACH dt27cu;

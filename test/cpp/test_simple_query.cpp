@@ -68,7 +68,10 @@ std::shared_ptr<TdsConnection> CreateConnection(const TestConfig &config, bool u
 		return nullptr;
 	}
 
-	if (!conn->Authenticate(config.user, config.pass, config.database, use_tls)) {
+	ConnectionSecurity security;
+	security.encrypt = use_tls ? EncryptMode::Mandatory : EncryptMode::Off;
+	conn->SetSecurity(security);
+	if (!conn->Authenticate(config.user, config.pass, config.database)) {
 		std::cerr << "Auth failed: " << conn->GetLastError() << std::endl;
 		return nullptr;
 	}

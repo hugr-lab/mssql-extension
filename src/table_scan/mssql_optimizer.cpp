@@ -10,10 +10,13 @@
 // We must look through these projections to find the underlying scan.
 
 #include "table_scan/mssql_optimizer.hpp"
+#include <algorithm>
 #include <map>
 #include <set>
 #include <unordered_set>
 #include "catalog/mssql_catalog.hpp"
+#include "codec/literal_format.hpp"
+#include "codec/sql_vector/vector_codec.hpp"
 #include "connection/mssql_settings.hpp"
 #include "copy/copy_function.hpp"
 #include "dml/insert/mssql_insert_config.hpp"
@@ -21,15 +24,19 @@
 #include "dml/merge/mssql_merge_rewrite.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/types/geometry.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_expression_get.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
@@ -42,9 +49,12 @@
 #include "mssql_functions.hpp"
 #include "mssql_storage.hpp"
 #include "pushdown/mssql_order_term.hpp"
+#include "pushdown/mssql_vector_distance.hpp"
 #include "query/mssql_identifier.hpp"
+#include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
 #include "table_scan/function_mapping.hpp"
+#include "table_scan/mssql_spatial_join_hint.hpp"
 
 // Debug logging controlled by MSSQL_DEBUG environment variable
 static int GetOptimizerDebugLevel() {
@@ -69,13 +79,9 @@ namespace duckdb {
 //------------------------------------------------------------------------------
 static bool IsOrderPushdownEnabled(ClientContext &context, const MSSQLCatalogScanBindData &bind_data) {
 	// Check global setting first
-	Value val;
-	if (context.TryGetCurrentSetting("mssql_order_pushdown", val)) {
-		bool enabled = val.GetValue<bool>();
-		if (enabled) {
-			MSSQL_OPT_DEBUG(1, "Order pushdown from global setting: true");
-			return true;
-		}
+	if (MSSQLSettingBool(context, "mssql_order_pushdown")) {
+		MSSQL_OPT_DEBUG(1, "Order pushdown from global setting: true");
+		return true;
 	}
 
 	// Check ATTACH option second (Spec 047: per-catalog ownership)
@@ -308,6 +314,7 @@ static idx_t ProcessOrderByNodes(const vector<BoundOrderByNode> &orders, const L
 								 string &out_order_clause) {
 	string order_clause;
 	idx_t pushed_count = 0;
+	vector<string> pushed_fragments;
 
 	for (idx_t i = 0; i < orders.size(); i++) {
 		auto &order = orders[i];
@@ -322,6 +329,17 @@ static idx_t ProcessOrderByNodes(const vector<BoundOrderByNode> &orders, const L
 			MSSQL_OPT_DEBUG(1, "  ORDER BY[%llu]: cannot push (unsupported expression)", (unsigned long long)i);
 			break;	// Stop at first non-pushable column (prefix only)
 		}
+
+		// Issue #637: a key already pushed cannot reorder anything -- its first
+		// occurrence decides, whatever the direction or NULL order of this one --
+		// and the server refuses a repeated ORDER BY item (169) where DuckDB
+		// takes it. Left out, it counts as pushed, so the sort can still go.
+		if (std::find(pushed_fragments.begin(), pushed_fragments.end(), fragment) != pushed_fragments.end()) {
+			pushed_count++;
+			MSSQL_OPT_DEBUG(1, "  ORDER BY[%llu]: %s already pushed", (unsigned long long)i, fragment.c_str());
+			continue;
+		}
+		pushed_fragments.push_back(fragment);
 
 		// Issue #362: the server's order must be DuckDB's. A key the server
 		// orders otherwise would come back in the server's order with DuckDB's
@@ -341,9 +359,13 @@ static idx_t ProcessOrderByNodes(const vector<BoundOrderByNode> &orders, const L
 		}
 		const bool is_nullable = column.is_nullable;
 
+		// The NULL test is on the key itself, as the remote-pushdown writer's:
+		// over the bare column two keys of one column (`year(d), month(d)`)
+		// each sent `CASE WHEN [d] IS NULL ...`, and the server refuses the
+		// repeated item (169, #637). For a column key it is the column.
 		string term;
-		if (!mssql::OrderTerm(fragment, mssql::QuoteIdentifier(source_column), order.type, order.null_order,
-							  is_nullable, limited, term)) {
+		if (!mssql::OrderTerm(fragment, pushed_fragments.back(), order.type, order.null_order, is_nullable, limited,
+							  term)) {
 			MSSQL_OPT_DEBUG(1, "  ORDER BY[%llu]: NULL placement of %s cannot be pushed here", (unsigned long long)i,
 							source_column.c_str());
 			break;
@@ -711,6 +733,170 @@ static void TryPushLimitOrderBy(ClientContext &context, unique_ptr<LogicalOperat
 //------------------------------------------------------------------------------
 // Pattern: LogicalTopN -> [Projection ->] LogicalGet (merged ORDER BY + LIMIT)
 //------------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+// Spec 094 P1 (D2, DQ-2): ORDER BY a vector distance ... LIMIT k
+//
+// The server picks the k rows by VECTOR_DISTANCE -- TOP (k) in its own order -- and DuckDB's TopN, kept above the
+// scan, orders those k by its own floats (DQ-2, owner: TopN kept for all three metrics; the two differ in their
+// last bits, DQ-1). A row the guard keeps from the server's arithmetic (X1c: 8115, a cosine of 1.0 / 0.0; a zero
+// vector, whose cosine is DuckDB's NaN) is ordered after every value in either direction, and NULL where the query puts
+// it (owner, 2026-12-10: the server's order, no UNION ALL -- such a row does not reach TOP (k)).
+//------------------------------------------------------------------------------
+
+//! The expression an ORDER BY node stands for: through the projection under the TopN when it names one of its
+//! outputs.
+static const Expression *ThroughProjection(const Expression &expr, const LogicalProjection *projection) {
+	if (!projection) {
+		return &expr;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+		const auto index = expr.Cast<BoundReferenceExpression>().Index();
+		return index < projection->expressions.size() ? projection->expressions[index].get() : nullptr;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		const auto &binding = expr.Cast<BoundColumnRefExpression>().Binding();
+		if (binding.table_index == projection->table_index) {
+			return binding.column_index < projection->expressions.size()
+					   ? projection->expressions[binding.column_index].get()
+					   : nullptr;
+		}
+	}
+	return &expr;
+}
+
+//! One argument of the distance key: a float32 vector(n) column of the scan, or a constant FLOAT[n] (a parameter of
+//! the scan's statement, numbered in the complex clause's set, or its literal).
+struct OrderDistanceOperand {
+	string sql;
+	bool is_column = false;
+	bool nullable = false;
+	mssql::VectorConstantFacts facts;
+};
+
+static string OrderParameter(MSSQLCatalogScanBindData &bind_data, bool parameterize, const string &declaration,
+							 const string &literal, const Value &value) {
+	if (parameterize && bind_data.complex_filter_params.params.size() < mssql::SqlParamSet::MAX_PARAMS) {
+		return "@" + bind_data.complex_filter_params.Add(declaration, literal, value);
+	}
+	return "CAST(" + literal + " AS " + declaration + ")";
+}
+
+static bool OrderDistanceOperandOf(const Expression &arg, idx_t dimensions, const LogicalGet &get,
+								   MSSQLCatalogScanBindData &bind_data, bool parameterize, OrderDistanceOperand &out) {
+	if (arg.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		const auto &value = arg.Cast<BoundConstantExpression>().GetValue();
+		if (!mssql::VectorConstantFactsOf(value, out.facts)) {
+			return false;
+		}
+		out.sql = OrderParameter(bind_data, parameterize, "vector(" + std::to_string(dimensions) + ")",
+								 mssql::codec::sql_vector::FormatLiteral(value, ""), value);
+		return true;
+	}
+	idx_t col_ids_index;
+	if (!ResolveColumnIndex(arg, get, col_ids_index)) {
+		return false;
+	}
+	const auto &col_id = get.GetColumnIds()[col_ids_index];
+	if (col_id.IsVirtualColumn()) {
+		return false;
+	}
+	const auto table_col_idx = col_id.GetPrimaryIndex();
+	if (table_col_idx >= bind_data.mssql_columns.size() || table_col_idx >= bind_data.all_column_names.size()) {
+		return false;
+	}
+	const auto &column = bind_data.mssql_columns[table_col_idx];
+	// A float32 vector(n) only (X1d).
+	if (StringUtil::Lower(column.sql_type_name) != "vector" || column.scale != 0) {
+		return false;
+	}
+	out.sql = mssql::QuoteIdentifier(bind_data.all_column_names[table_col_idx]);
+	out.is_column = true;
+	out.nullable = column.is_nullable;
+	return true;
+}
+
+//! The ORDER BY terms of a distance key, or false when it is not one the server can be given.
+static bool DistanceOrderTerms(ClientContext &context, const BoundOrderByNode &order, const LogicalGet &get,
+							   const LogicalProjection *projection, MSSQLCatalogScanBindData &bind_data,
+							   string &out_terms) {
+	const auto *expr = ThroughProjection(*order.expression, projection);
+	mssql::VectorDistanceCall call;
+	if (!expr || !mssql::MatchVectorDistanceCall(*expr, call) || !mssql::VectorDistancePushdown(context, bind_data)) {
+		return false;
+	}
+	const bool parameterize = LoadScanParameterizeFilters(context);
+	const auto mark = bind_data.complex_filter_params.params.size();
+	const auto refuse = [&](const char *why) {
+		bind_data.complex_filter_params.params.resize(mark);
+		MSSQL_OPT_DEBUG(1, "  ORDER BY distance: %s", why);
+		return false;
+	};
+	OrderDistanceOperand left;
+	OrderDistanceOperand right;
+	if (!OrderDistanceOperandOf(*call.left, call.dimensions, get, bind_data, parameterize, left) ||
+		!OrderDistanceOperandOf(*call.right, call.dimensions, get, bind_data, parameterize, right)) {
+		return refuse("an argument is neither a float32 vector column nor a constant FLOAT[n]");
+	}
+	if (!left.is_column && !right.is_column) {
+		return refuse("two constants");
+	}
+	const auto *q = !left.is_column ? &left.facts : !right.is_column ? &right.facts : nullptr;
+	mssql::VectorGuard guard;
+	if (!mssql::VectorGuardFor(call.metric, call.dimensions, q, guard)) {
+		return refuse("the constant lies outside the range the server computes as DuckDB");
+	}
+	const bool nullable = left.nullable || right.nullable;
+	OrderByNullType null_order = order.null_order;
+	if (null_order != OrderByNullType::NULLS_FIRST && null_order != OrderByNullType::NULLS_LAST) {
+		if (nullable) {
+			return refuse("a nullable key with no explicit NULL order");
+		}
+		null_order = OrderByNullType::NULLS_LAST;  // no NULL to place
+	}
+	const auto as_double = [&](double value) {
+		return OrderParameter(bind_data, parameterize, "float",
+							  mssql::codec::FormatSqlLiteral(Value::DOUBLE(value), LogicalType::DOUBLE,
+															 mssql::codec::LiteralContext::Filter),
+							  Value::DOUBLE(value));
+	};
+	const auto lo = guard.lo > 0 ? as_double(guard.lo) : string();
+	const auto hi = as_double(guard.hi);
+	const auto sql = mssql::BuildVectorDistanceSql(call.metric, call.negated, left.sql, left.is_column, right.sql,
+												   right.is_column, lo, hi);
+	out_terms = mssql::VectorDistanceOrderTerms(sql, order.type == OrderType::DESCENDING,
+												null_order == OrderByNullType::NULLS_FIRST);
+	return true;
+}
+
+//! A TopN led by a distance key: TOP (k) on the server, the TopN kept (DQ-2). The keys after it go as any other
+//! ORDER BY key does; one that cannot sends nothing.
+static void TryPushDistanceTopN(ClientContext &context, LogicalTopN &top_n, const MSSQLScanInfo &scan_info,
+								MSSQLCatalogScanBindData &bind_data) {
+	const auto mark = bind_data.complex_filter_params.params.size();
+	string distance_terms;
+	if (!DistanceOrderTerms(context, top_n.orders[0], *scan_info.get, scan_info.projection, bind_data,
+							distance_terms)) {
+		return;
+	}
+	string rest_clause;
+	if (top_n.orders.size() > 1) {
+		vector<BoundOrderByNode> rest;
+		for (idx_t i = 1; i < top_n.orders.size(); i++) {
+			rest.emplace_back(top_n.orders[i].type, top_n.orders[i].null_order, top_n.orders[i].expression->Copy());
+		}
+		if (ProcessOrderByNodes(rest, *scan_info.get, scan_info.projection, bind_data, true, rest_clause) !=
+			rest.size()) {
+			bind_data.complex_filter_params.params.resize(mark);
+			MSSQL_OPT_DEBUG(1, "  ORDER BY distance: a later key cannot be pushed -- nothing pushed");
+			return;
+		}
+	}
+	bind_data.order_by_clause = distance_terms + (rest_clause.empty() ? "" : ", " + rest_clause);
+	bind_data.top_n = static_cast<int64_t>(top_n.limit);
+	MSSQL_OPT_DEBUG(1, "Distance TOP %llu (DuckDB's TopN kept): ORDER BY %s", (unsigned long long)top_n.limit,
+					bind_data.order_by_clause.c_str());
+}
+
 static void TryPushTopN(ClientContext &context, unique_ptr<LogicalOperator> &plan) {
 	if (plan->type != LogicalOperatorType::LOGICAL_TOP_N) {
 		return;
@@ -747,6 +933,16 @@ static void TryPushTopN(ClientContext &context, unique_ptr<LogicalOperator> &pla
 	// server a sort.
 	if (ScanHasClientSideFilters(context, *scan_info.get, bind_data)) {
 		return;
+	}
+
+	// Spec 094 P1: a kNN -- TOP (k) by the server's distance, DuckDB's TopN kept.
+	if (!top_n.orders.empty()) {
+		const auto *first = ThroughProjection(*top_n.orders[0].expression, scan_info.projection);
+		mssql::VectorDistanceCall call;
+		if (first && mssql::MatchVectorDistanceCall(*first, call)) {
+			TryPushDistanceTopN(context, top_n, scan_info, bind_data);
+			return;
+		}
 	}
 
 	string order_clause;
@@ -1039,12 +1235,132 @@ static void RewriteMerges(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 	}
 }
 
+//! The binder's cast that drops a CRS (GEOMETRY(crs) to a bare GEOMETRY), and the type before it.
+static bool DropsCrs(const Expression &expr, LogicalType &source) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION || !BoundCastExpression::IsCast(expr)) {
+		return false;
+	}
+	const auto &target = expr.GetReturnType();
+	if (target.id() != LogicalTypeId::GEOMETRY || GeoType::HasCRS(target)) {
+		return false;
+	}
+	auto &cast = expr.Cast<BoundFunctionExpression>();
+	source = BoundCastExpression::SourceType(cast);
+	return source.id() == LogicalTypeId::GEOMETRY && GeoType::HasCRS(source) && !BoundCastExpression::IsTryCast(cast);
+}
+
+static void StripCast(unique_ptr<Expression> &expr) {
+	auto child = std::move(BoundCastExpression::ChildMutable(expr->Cast<BoundFunctionExpression>()));
+	expr = std::move(child);
+}
+
+//! How `expr` reads column `column` of `table`: 0 not at all, 1 as the whole expression, 2 inside another.
+static int ReadsColumn(Expression &expr, TableIndex table, idx_t column, bool top = true) {
+	int reads = 0;
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		auto &ref = expr.Cast<BoundColumnRefExpression>();
+		if (ref.Binding().table_index == table && ref.Binding().column_index.GetIndex() == column) {
+			reads = top && ref.Depth() == 0 ? 1 : 2;
+		}
+	}
+	ExpressionIterator::EnumerateChildren(
+		expr, [&](Expression &child) { reads = MaxValue(reads, ReadsColumn(child, table, column, false)); });
+	return reads;
+}
+
+//! A VALUES list's column whose every row the binder cast from one GEOMETRY(crs): the casts left out, the column
+//! typed by the CRS. False (nothing changed) otherwise.
+static bool KeepValuesCrs(LogicalExpressionGet &get, idx_t column, LogicalType &source) {
+	if (get.expressions.empty()) {
+		return false;
+	}
+	for (auto &row : get.expressions) {
+		LogicalType row_source;
+		if (column >= row.size() || !DropsCrs(*row[column], row_source) ||
+			(!source.IsValid() ? false : !(row_source == source))) {
+			return false;
+		}
+		source = row_source;
+	}
+	for (auto &row : get.expressions) {
+		StripCast(row[column]);
+	}
+	get.expr_types[column] = source;
+	return true;
+}
+
+//! Spec 093 T6 (D6 § Write): a written geometry takes the SRID of its source's CRS, which the binder's cast to
+//! the column's GEOMETRY drops -- and once the optimizer folds that cast into a constant (a VALUES list, a constant
+//! SET), the plan no longer shows it. So under an INSERT / UPDATE of a catalog table the projection feeding it (and
+//! a VALUES list under that projection) keeps the value before that cast, and every reference to it is retyped: the
+//! column's type carries the CRS through folding to the sink (`SourceSrid`), which reads the same string either
+//! way. Only a cast that drops a CRS; a geography column's GEOMETRY('OGC:CRS84') keeps its own.
+static void KeepSpatialCrsUnderDml(unique_ptr<LogicalOperator> &op) {
+	const bool insert = op->type == LogicalOperatorType::LOGICAL_INSERT &&
+						op->Cast<LogicalInsert>().table.ParentCatalog().GetCatalogType() == "mssql";
+	const bool update = op->type == LogicalOperatorType::LOGICAL_UPDATE &&
+						op->Cast<LogicalUpdate>().table.ParentCatalog().GetCatalogType() == "mssql";
+	if ((insert || update) && !op->children.empty() &&
+		op->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+		auto &projection = op->children[0]->Cast<LogicalProjection>();
+		optional_ptr<LogicalExpressionGet> values;
+		if (!projection.children.empty() &&
+			projection.children[0]->type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+			values = projection.children[0]->Cast<LogicalExpressionGet>();
+		}
+		bool changed = false;
+		for (idx_t j = 0; j < projection.expressions.size(); j++) {
+			auto &expr = projection.expressions[j];
+			LogicalType source;
+			bool kept = false;
+			if (DropsCrs(*expr, source)) {
+				StripCast(expr);
+				kept = true;
+			} else if (values && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				auto &ref = expr->Cast<BoundColumnRefExpression>();
+				const idx_t column = ref.Binding().column_index.GetIndex();
+				// Only a column the projection reads whole, once: anything over it was bound to the bare type.
+				int readers = 0;
+				bool whole = ref.Binding().table_index == values->table_index && ref.Depth() == 0;
+				for (auto &other : projection.expressions) {
+					const int reads = ReadsColumn(*other, values->table_index, column);
+					readers += reads != 0;
+					whole = whole && reads != 2;
+				}
+				if (whole && readers == 1 && KeepValuesCrs(*values, column, source)) {
+					ref.SetReturnType(source);
+					values->ResolveOperatorTypes();
+					kept = true;
+				}
+			}
+			changed = changed || kept;
+			if (kept && update) {
+				// The UPDATE reads the projection's columns by bare references, bound to the bare type.
+				for (auto &read : op->expressions) {
+					if (ReadsColumn(*read, projection.table_index, j) == 1) {
+						read->SetReturnType(source);
+					}
+				}
+			}
+		}
+		if (changed) {
+			projection.ResolveOperatorTypes();
+		}
+	}
+	for (auto &child : op->children) {
+		KeepSpatialCrsUnderDml(child);
+	}
+}
+
 void MSSQLOptimizer::PreOptimizeRoot(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	RewriteMerges(input, plan);
+	KeepSpatialCrsUnderDml(plan);
 }
 
 void MSSQLOptimizer::OptimizeRoot(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	Optimize(input, plan);
+	// Spec 094 P3: a spatial join's bounding-box hint, now that each join's sides are fixed.
+	mssql::InsertSpatialJoinHints(input, plan);
 	// Whole-plan property, so it runs once at the root rather than per node.
 	MaterializeSharedConnectionScans(input.context, *plan);
 }

@@ -22,6 +22,19 @@ void MSSQLBindAnchors::QueryEnd(ClientContext &context) {
 	table_anchors_.clear();
 	schema_anchors_.clear();
 	schemas_in_scan_ = optional_idx();
+	listing_failed_ = false;
+}
+
+bool MSSQLBindAnchors::MarkListingFailed() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	const bool first = !listing_failed_;
+	listing_failed_ = true;
+	return first;
+}
+
+bool MSSQLBindAnchors::ListingFailed() const {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return listing_failed_;
 }
 
 void MSSQLBindAnchors::SetSchemasInScan(idx_t count) {

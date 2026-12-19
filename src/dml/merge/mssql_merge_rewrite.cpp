@@ -1,4 +1,5 @@
 #include "dml/merge/mssql_merge_rewrite.hpp"
+#include "codec/clr/spatial_validate.hpp"
 
 #include <algorithm>
 
@@ -30,6 +31,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "pushdown/mssql_merge_shape.hpp"
 #include "query/mssql_identifier.hpp"
+#include "query/mssql_query_hints.hpp"
 #include "query/mssql_sql_params.hpp"
 #include "table_scan/filter_encoder.hpp"
 
@@ -207,6 +209,7 @@ private:
 	column_binding_set_t source_bindings_;
 	TableIndex src_index_;
 	vector<SrcColumn> src_;
+	shared_ptr<mssql::codec::spatial::SpatialValidator> spatial_validator_;
 
 	vector<column_t> no_ids_;
 	vector<string> no_names_;
@@ -457,6 +460,18 @@ void MergeRewriter::FoldOrStage(unique_ptr<Expression> &expr, MergeScope scope) 
 }
 
 void MergeRewriter::Stage(unique_ptr<Expression> &expr, optional_idx like_target) {
+	if (!like_target.IsValid() && BoundCastExpression::IsCast(*expr) &&
+		expr->GetReturnType().id() == LogicalTypeId::GEOMETRY) {
+		// Spec 093 T6: the binder's cast to the column's GEOMETRY drops the source's CRS, which the value's SRID
+		// is taken from (D6 § Write): #src takes the value before it, its type keeping the CRS.
+		auto &cast = expr->Cast<BoundFunctionExpression>();
+		const auto source = BoundCastExpression::SourceType(cast);
+		if (source.id() == LogicalTypeId::GEOMETRY && GeoType::HasCRS(source) &&
+			!BoundCastExpression::IsTryCast(cast)) {
+			auto child = std::move(BoundCastExpression::ChildMutable(cast));
+			expr = std::move(child);
+		}
+	}
 	const auto type = expr->GetReturnType();
 	auto same_target = [&](const optional_idx &other) {
 		return other.IsValid() == like_target.IsValid() &&
@@ -577,7 +592,8 @@ string MergeRewriter::ValueSql(const Expression &value, MergeScope scope, const 
 		}
 	}
 	Split(expr, scope);
-	const auto result = FilterEncoder::EncodeExpression(*expr, ctx_);
+	// #636: a value, so a condition assigned to a bit column is written as its bit (EncodeValue).
+	const auto result = FilterEncoder::EncodeValue(*expr, ctx_);
 	if (!result.supported) {
 		Refuse(what + " cannot be written in T-SQL: " + text);
 	}
@@ -716,6 +732,14 @@ void MergeRewriter::TypeSrcColumns(MSSQLStagedMergeTarget &target, string &selec
 				Refuse("a value of type " + column.type.ToString() + " cannot be staged in #src");
 			}
 			target.src_columns.push_back(std::move(metadata[0]));
+			if (target.src_columns.back().IsSpatial()) {
+				// Spec 093 T6: spatial_validate's validator (bound now: a missing spatial extension refuses the MERGE).
+				if (!spatial_validator_) {
+					spatial_validator_ =
+						mssql::codec::spatial::ValidatorFor(context_, catalog_.SpatialValidateOption());
+				}
+				target.src_columns.back().validator = spatial_validator_;
+			}
 		}
 		select_list += (n ? ", " : "") + item + " AS " + QuoteIdentifier(name);
 	}
@@ -752,6 +776,9 @@ unique_ptr<LogicalOperator> MergeRewriter::Rewrite() {
 	ctx_.resolver = resolver_.get();
 	ctx_.params = &params_;
 	ctx_.division_by_zero_errors = LoadErrorOnDivisionByZero(context_);
+	// A datetimeoffset's year on the target: bounds ICU computes in the session TimeZone (#515). The staged rewrite
+	// runs once, at planning: no second run to disagree with (a MERGE sent whole leaves them out, review of #812).
+	ctx_.client_context = &context_;
 	ctx_.widening_casts = true;
 
 	// The clauses T-SQL has a form for, in its order.
@@ -825,8 +852,9 @@ unique_ptr<LogicalOperator> MergeRewriter::Rewrite() {
 	const auto from = " FROM (SELECT 1 AS d) AS d LEFT JOIN " + qualified_table + " AS t ON 1 = 0 WHERE 1 = 0";
 	target.create_sql = "SELECT " + select_list + " INTO " + QuoteIdentifier(target.src_name) + from +
 						" UNION ALL SELECT " + select_list + from;
-	target.merge_sql = "MERGE " + qualified_table + " AS [t] USING " + QuoteIdentifier(target.src_name) +
-					   " AS [s] ON " + on_sql + clauses + ";";
+	target.merge_sql = mssql::WithMaxdop("MERGE " + qualified_table + " AS [t] USING " +
+											 QuoteIdentifier(target.src_name) + " AS [s] ON " + on_sql + clauses + ";",
+										 catalog_.Maxdop(context_));
 	target.merge_request =
 		params_.params.empty() ? tds::Request(target.merge_sql) : params_.ExecuteSqlRequest(target.merge_sql);
 	target.runs_on_empty_source = kept.count(MergeActionCondition::WHEN_NOT_MATCHED_BY_SOURCE) > 0;

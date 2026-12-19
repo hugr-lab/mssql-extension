@@ -37,6 +37,15 @@ tds::ColumnMetadata MetadataOf(const CatalogColumn &c, const TypeForms &forms) {
 		DescribeClrSystemType(c, forms, m);
 		return m;
 	}
+	if (c.system_type_id == XTYPE_SQL_VARIANT) {
+		DescribeSqlVariant(m);
+		return m;
+	}
+	std::string vector_why;
+	if (IsVectorColumn(c) && VectorDeclaration(c, vector_why) != 0) {
+		DescribeVector(c, m);
+		return m;
+	}
 	m.type_id = c.system_type_id;
 	if (c.system_type_id == XTYPE_BIT) {
 		m.type_id = tds::TDS_TYPE_BIT;
@@ -71,6 +80,36 @@ public:
 			begun = true;
 		}
 		std::memcpy(st.ExtendVar(static_cast<uint32_t>(size)), data, size);
+	}
+};
+
+// E5§3.5: a columnstore's (max) / json value inline, after this byte.
+constexpr uint8_t VALUE_PREFIX_INLINE = 0x21;
+
+// A delta store's (max) / json value stored off row (UseValuePrefix): its tree's first byte is the prefix 0x21,
+// checked and dropped, the rest handed to `inner`.
+class PrefixSink : public LobSink {
+public:
+	PrefixSink(LobSink &inner_p, const std::string &what_p) : inner(inner_p), what(what_p) {}
+	LobSink &inner;
+	const std::string &what;
+	bool seen = false;
+	void Data(const uint8_t *data, size_t size) override {
+		if (!seen && size > 0) {
+			if (data[0] != VALUE_PREFIX_INLINE) {
+				throw FormatError("backup: " + what + "'s value stored off row begins with byte " +
+								  std::to_string(data[0]) + ", not a columnstore value's prefix 0x21");
+			}
+			seen = true;
+			data++;
+			size--;
+		}
+		if (size > 0) {
+			inner.Data(data, size);
+		}
+	}
+	void Node(const LobNode &node) override {
+		inner.Node(node);
 	}
 };
 
@@ -279,8 +318,23 @@ RecordStager::Column RecordStager::ResolveColumn(const std::string &table, const
 		throw InvalidInputException("backup: %s: %s", col.name, reading.note);
 	}
 	type = reading.type;
-	col.meta = reading.raw ? RawMetadataOf(c) : MetadataOf(c, forms);
+	col.json = !reading.raw && IsJsonColumn(c);
+	col.xml = !reading.raw && IsXmlColumn(c);
+	col.max_column = c.max_length == -1 || IsJsonColumn(c);
+	if (col.json) {
+		// Spec 086 PR 6: its stored binary form, staged as bytes for the codec's Json kernel.
+		col.meta = RawMetadataOf(c);
+		col.meta.json_disk_form = true;
+	} else if (col.xml) {
+		// Spec 086 PR 4: its stored MS-BINXML form, staged as bytes for the codec's Xml kernel.
+		col.meta = RawMetadataOf(c);
+		col.meta.xml_disk_form = true;
+	} else {
+		col.meta = reading.raw ? RawMetadataOf(c) : MetadataOf(c, forms);
+	}
 	col.ops = codec::staging::ResolveColumnOps(col.meta, type);
+	col.counts_out_of_range = col.ops.kernel == FinalizeKernel::Datetime &&
+							  col.meta.type_id == tds::TDS_TYPE_DATETIME2 && type.id() == LogicalTypeId::TIMESTAMP_NS;
 	col.binary_kernel = col.ops.kernel == FinalizeKernel::Binary && col.meta.type_id != tds::TDS_TYPE_BIGCHAR;
 	col.utf16_kernel = col.ops.kernel == FinalizeKernel::String && col.meta.type_id != tds::TDS_TYPE_NCHAR;
 	col.code_page_kernel = col.ops.kernel == FinalizeKernel::CodePage && col.meta.code_page != nullptr &&
@@ -375,8 +429,15 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 		// fixed one of that width, and a default given for it the same width, so no value needs a test.
 		const uint32_t width = col.arm == StageArm::Bit ? 1u : col.ops.stride;
 		// A ROW-compressed rowset's values are put in that width as they are read (CdRow), whatever
-		// their CD index.
-		if (fixed_arm && layout.compression == 0 && (p.offset <= 0 || p.FixedLength(layout.table) != width)) {
+		// their CD index; a sparse column's entry is checked to be its type's width as it is located (LocateValue),
+		// which must be the arm's.
+		if (fixed_arm && layout.compression == 0 && p.Sparse() && p.FixedLength(layout.table) != width) {
+			throw FormatError("backup: " + col.name + " is a sparse column of " +
+							  std::to_string(p.FixedLength(layout.table)) + " bytes, where its type takes " +
+							  std::to_string(width) + " fixed bytes");
+		}
+		if (fixed_arm && layout.compression == 0 && !p.Sparse() &&
+			(p.offset <= 0 || p.FixedLength(layout.table) != width)) {
 			throw FormatError("backup: " + col.name + " is stored " +
 							  (p.offset <= 0 ? std::string("as a variable column")
 											 : std::to_string(p.FixedLength(layout.table)) + " bytes wide") +
@@ -392,17 +453,26 @@ void RecordStager::UseLayout(const RowsetLayout &layout) {
 		columns_[i].layout_index = places[i].first;
 		columns_[i].bit_position = places[i].second;
 	}
-	// The map's columns: every variable column of the rowset, projected or not (DQ-46), by catalog id.
+	// The map's columns: every variable column of the rowset, projected or not (DQ-46), by catalog id; a
+	// sparse one of any type not fixed too, whose entry can be off row (E24), as LocateValue reads it (review of
+	// #626: a type of neither list was left out).
 	map_columns_.clear();
 	for (size_t k = 0; k < layout.columns.size(); k++) {
 		const PhysicalColumn &p = layout.columns[k];
-		if (p.offset < 0 && !p.Dropped() && !p.Uniquifier()) {
+		const bool variable = p.offset < 0 || (p.Sparse() && !KnownFixedXtype(p.xtype));
+		if (variable && !p.Dropped() && !p.Uniquifier()) {
 			map_columns_.push_back(MapColumn{k, p.rscolid, table_ + "." + p.name});
 		}
 	}
 	std::sort(map_columns_.begin(), map_columns_.end(),
 			  [](const MapColumn &a, const MapColumn &b) { return a.column_id < b.column_id; });
 	layout_ = &layout;
+}
+
+void RecordStager::UseValuePrefix(bool on) {
+	for (auto &c : columns_) {
+		c.value_prefix = on && c.max_column;
+	}
 }
 
 void RecordStager::UseOffRow(const LobPageFetch *fetch, const LobUnits &units) {
@@ -422,11 +492,36 @@ const LobPageFetch &RecordStager::Fetch(const std::string &what) const {
 	return *fetch_;
 }
 
+void RecordStager::CollectOffRow(const RowRecord &row, std::vector<std::string> &pointers) const {
+	if (!layout_) {
+		return;
+	}
+	for (size_t i : var_columns_) {
+		const ValueRef v = row.Locate(*layout_, columns_[i].layout_index);
+		if (v.state == ValueState::OffRow) {
+			pointers.emplace_back(reinterpret_cast<const char *>(v.data), v.size);
+		}
+	}
+}
+
+void RecordStager::ReadValuesAhead(const std::vector<std::string> &pointers, const LobPageFetch &fetch) const {
+	ReadValuesLeavesAhead(pointers, fetch, units_, MAX_OFF_ROW_BYTES, leaves_ahead_);
+}
+
+const LobPageFetch &RecordStager::AssembleFetch(const std::string &what, const PreparedValue &p) {
+	const LobPageFetch &fetch = Fetch(what);
+	if (!leaves_ahead_.read || p.length < leaves_ahead_.min_bytes) {
+		return fetch;  // every value of a local scan, every small one: no copy of the fetch (review)
+	}
+	ahead_fetch_ = LeavesReadAhead(fetch, p.pointer, p.length, units_, MAX_OFF_ROW_BYTES, what, leaves_ahead_);
+	return ahead_fetch_;
+}
+
 OffRowNeed RecordStager::PrepareRow(const RecordView &record) {
 	if (!layout_) {
 		throw InternalException("backup: RecordStager::PrepareRow with no layout");
 	}
-	return PrepareRow(RowRecord::Fixed(record, RowVarCount(record, layout_->table)));
+	return PrepareRow(RowRecord::Fixed(record, *layout_));
 }
 
 template <class WALK>
@@ -438,7 +533,11 @@ bool RecordStager::UnlessPending(WALK &&walk) {
 		if (!pending_as_null_) {
 			throw PendingValueError(e.what(), e.store);
 		}
-		if (pending_values_++ == 0) {
+		if (dynamic_cast<UnreadablePageError *>(&e)) {
+			if (unreadable_values_++ == 0) {
+				first_unreadable_ = e.what();
+			}
+		} else if (pending_values_++ == 0) {
 			first_pending_ = e.what();
 		}
 		return false;
@@ -487,6 +586,28 @@ OffRowNeed RecordStager::PrepareRow(const RowRecord &row) {
 		if (p.is_null) {
 			continue;
 		}
+		if (c.value_prefix) {
+			// UseValuePrefix: the tree's first byte is the prefix, not the value's.
+			if (p.length == 0) {
+				throw FormatError("backup: " + c.name + "'s value stored off row is empty, with no columnstore prefix");
+			}
+			p.length--;
+			p.prefixed = true;
+		}
+		// A sql_variant longer than any (review of #631: a pointer to a long tree in a crafted record) is
+		// malformed, as SplitDiskVariant says of one in row: NULL and counted when staged, nothing read or
+		// reserved for it -- a value past the budget would otherwise be refused, and its row with it.
+		if (c.meta.variant_disk_form && p.length > tds::SQL_VARIANT_MAX_BYTES) {
+			p.oversized = true;
+			continue;
+		}
+		// So is a vector of another length than its declared shape's (spec 093 T8d): the kernel would answer
+		// WrongLength after the tree was walked and reserved for.
+		if (c.meta.IsVectorWire() &&
+			p.length != codec::sql_vector::ValueBytes(c.meta.VectorDimensions(), c.meta.vector_element_type)) {
+			p.oversized = true;
+			continue;
+		}
 		// A long value goes to its vector by the shortest way: its bytes (a BLOB, a UTF-8 text), or decoded
 		// block by block into room for its longest UTF-8 (3 bytes a UTF-16 unit or a code-page byte); a short
 		// one, and any other, is staged for its column's batch kernel.
@@ -523,7 +644,7 @@ std::string RecordStager::DescribePrepared() const {
 	std::string out;
 	for (size_t i : var_columns_) {
 		const PreparedValue &p = prepared_[i];
-		if (p.off_row && !p.is_null) {
+		if (p.off_row && !p.is_null && !p.oversized) {	// an oversized sql_variant: nothing reserved
 			out += (out.empty() ? "" : ", ") + columns_[i].name + " (" +
 				   StringUtil::BytesToHumanReadableString(p.length) + ")";
 		}
@@ -540,8 +661,11 @@ void RecordStager::AppendDirect(size_t column, Column &c, ColumnStaging &st, con
 								   c.name, StringUtil::BytesToHumanReadableString(p.length), e.what());
 	}
 	DirectSink sink(value.GetDataWriteable(), p.length, c.name);
-	if (!UnlessPending(
-			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, sink); })) {
+	PrefixSink prefix(sink, c.name);
+	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
+	if (!UnlessPending([&]() {
+			WalkLob(AssembleFetch(c.name, p), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk);
+		})) {
 		st.AppendNull();  // its room in the vector's heap stays unused
 		return;
 	}
@@ -573,8 +697,11 @@ void RecordStager::AppendStream(size_t column, Column &c, ColumnStaging &st, con
 	}
 	StreamSink sink(stream_block_, value.GetDataWriteable(), c.code_page_kernel ? c.meta.code_page : nullptr,
 					st.replaced_units);
-	if (!UnlessPending(
-			[&]() { WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, sink); })) {
+	PrefixSink prefix(sink, c.name);
+	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
+	if (!UnlessPending([&]() {
+			WalkLob(AssembleFetch(c.name, p), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, walk);
+		})) {
 		st.AppendNull();
 		return;
 	}
@@ -607,10 +734,13 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 		large_staged_ = true;
 	}
 	StagingSink sink(st);
+	PrefixSink prefix(sink, c.name);
+	LobSink &walk = p.prefixed ? static_cast<LobSink &>(prefix) : sink;
 	const idx_t staged_before = st.payload_used;
 	LobValue value;
 	if (!UnlessPending([&]() {
-			value = WalkLob(Fetch(c.name), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name, sink);
+			value = WalkLob(AssembleFetch(c.name, p), p.pointer, units_, LobWalk::Assemble, MAX_OFF_ROW_BYTES, c.name,
+							walk);
 		})) {
 		st.payload_used = staged_before;  // the fragments staged before the Pending page, given back
 		st.AppendNull();
@@ -619,6 +749,9 @@ void RecordStager::AppendOffRow(Column &c, ColumnStaging &st, const PreparedValu
 	if (value.is_null) {
 		st.AppendNull();
 		return;
+	}
+	if (p.prefixed) {
+		value.length = p.length;  // the tree's, less its prefix byte
 	}
 	if (!sink.begun) {
 		st.BeginVar();	// an empty value
@@ -702,6 +835,7 @@ void RecordStager::BeginChunk(const std::vector<Vector *> &targets) {
 		arena_.Column(i).BeginChunk(direct);
 	}
 	count_ = 0;
+	column_staged_.assign(columns_.size(), 0);
 	payload_bytes_ = 0;
 	staged_bytes_ = 0;
 	direct_values_.clear();
@@ -762,6 +896,134 @@ void RecordStager::AppendValue(Column &c, ColumnStaging &st, const ValueRef &v) 
 	}
 }
 
+uint32_t RecordStager::StageWidth(size_t column) const {
+	const Column &c = columns_.at(column);
+	switch (c.arm) {
+	case StageArm::Bit:
+		return 1;
+	case StageArm::Direct:
+	case StageArm::Fixed:
+	case StageArm::SwapHalves:
+		return c.ops.stride;
+	default:
+		return 0;
+	}
+}
+
+void RecordStager::StageColumn(size_t column, const uint8_t *values, const bool *nulls, idx_t count) {
+	if (!begun_ || column >= columns_.size() || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::StageColumn on a chunk that is %s", !begun_ ? "not begun"
+																						   : column >= columns_.size()
+																							   ? "of fewer columns"
+																							   : "full");
+	}
+	column_staged_.resize(columns_.size(), 0);
+	if (column_staged_[column] != 0) {
+		throw InternalException("backup: RecordStager::StageColumn: %s staged twice", columns_[column].name);
+	}
+	// The column holds exactly the chunk's committed rows: an Append that threw part-way left some columns a row
+	// ahead (spoiled), which no columnar round may hide.
+	if (arena_.Column(column).count != count_) {
+		throw InternalException(
+			"backup: RecordStager::StageColumn: %s holds %d rows of a chunk of %d (spoiled by an "
+			"error)",
+			columns_[column].name, static_cast<int>(arena_.Column(column).count), static_cast<int>(count_));
+	}
+	Column &c = columns_[column];
+	const uint32_t width = StageWidth(column);
+	if (width == 0) {
+		throw InternalException("backup: RecordStager::StageColumn: %s is not of a fixed width", c.name);
+	}
+	// Part of the chunk's rows until CommitColumns: a throw below leaves the chunk spoiled, never a row shifted.
+	spoiled_ = true;
+	ColumnStaging &st = arena_.Column(column);
+	ValueRef v;
+	v.state = ValueState::Default;	// a value of its own (the Bit arm reads its byte, not a record's bit)
+	v.size = width;
+	for (idx_t k = 0; k < count; k++) {
+		if (nulls[k]) {
+			st.AppendNull();
+		} else {
+			v.data = values + k * width;
+			AppendValue(c, st, v);
+		}
+	}
+	column_staged_[column] = count;
+}
+
+void RecordStager::StageColumnBytes(size_t column, const uint8_t *const *data, const uint32_t *sizes, const bool *nulls,
+									idx_t count) {
+	if (!begun_ || column >= columns_.size() || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::StageColumnBytes on a chunk that is %s",
+								!begun_						? "not begun"
+								: column >= columns_.size() ? "of fewer columns"
+															: "full");
+	}
+	column_staged_.resize(columns_.size(), 0);
+	if (column_staged_[column] != 0) {
+		throw InternalException("backup: RecordStager::StageColumnBytes: %s staged twice", columns_[column].name);
+	}
+	if (arena_.Column(column).count != count_) {
+		throw InternalException(
+			"backup: RecordStager::StageColumnBytes: %s holds %d rows of a chunk of %d (spoiled by "
+			"an error)",
+			columns_[column].name, static_cast<int>(arena_.Column(column).count), static_cast<int>(count_));
+	}
+	Column &c = columns_[column];
+	const uint32_t width = StageWidth(column);
+	// From the file, not the caller: a value no value of the column is is the file's error, named -- every value
+	// checked before any is staged, so a refused round leaves the column as it was and the caller can stage it
+	// again (its NULLs: spec 088 D5).
+	for (idx_t k = 0; k < count; k++) {
+		if (nulls[k]) {
+			continue;
+		}
+		if (width != 0 && sizes[k] != width) {
+			throw FormatError("backup: " + c.name + " is " + std::to_string(width) + " bytes wide, a value " +
+							  std::to_string(sizes[k]));
+		}
+		if (sizes[k] > codec::staging::MAX_STAGING_PAYLOAD_BYTES) {
+			throw FormatError("backup: " + c.name + " holds a value of " + std::to_string(sizes[k]) +
+							  " bytes, past the most a staging holds");
+		}
+		if (c.arm == StageArm::Utf16 && (sizes[k] & 1)) {
+			throw FormatError("backup: " + c.name + " holds " + std::to_string(sizes[k]) +
+							  " bytes, not a whole number of UTF-16 units");
+		}
+	}
+	spoiled_ = true;
+	ColumnStaging &st = arena_.Column(column);
+	ValueRef v;
+	v.state = ValueState::Default;	// a value of its own (the Bit arm reads its byte, not a record's bit)
+	for (idx_t k = 0; k < count; k++) {
+		if (nulls[k]) {
+			st.AppendNull();
+			continue;
+		}
+		v.data = data[k];
+		v.size = sizes[k];
+		AppendValue(c, st, v);
+	}
+	column_staged_[column] = count;
+}
+
+void RecordStager::CommitColumns(idx_t count) {
+	if (!begun_ || count_ + count > STANDARD_VECTOR_SIZE) {
+		throw InternalException("backup: RecordStager::CommitColumns on a chunk that is %s",
+								!begun_ ? "not begun" : "full");
+	}
+	column_staged_.resize(columns_.size(), 0);
+	for (size_t i = 0; i < columns_.size(); i++) {
+		if (column_staged_[i] != count || arena_.Column(i).count != count_ + count) {
+			throw InternalException("backup: RecordStager::CommitColumns(%d): %s was given %d values",
+									static_cast<int>(count), columns_[i].name, static_cast<int>(column_staged_[i]));
+		}
+		column_staged_[i] = 0;
+	}
+	count_ += count;
+	spoiled_ = false;
+}
+
 void RecordStager::MarkNeeded(std::vector<bool> &needed) const {
 	if (!layout_) {
 		throw InternalException("backup: RecordStager::MarkNeeded with no layout");
@@ -776,7 +1038,7 @@ void RecordStager::Append(const RecordView &record) {
 	if (!layout_) {
 		throw InternalException("backup: RecordStager::Append with no layout");
 	}
-	Append(RowRecord::Fixed(record, RowVarCount(record, layout_->table)));
+	Append(RowRecord::Fixed(record, *layout_));
 }
 
 void RecordStager::Append(const RowRecord &row) {
@@ -801,6 +1063,20 @@ void RecordStager::Append(const RowRecord &row) {
 			st.AppendNull();
 			break;
 		case ValueState::Inline:
+			if (c.value_prefix) {
+				// UseValuePrefix: the prefix, then the value.
+				if (v.size == 0 || v.data[0] != VALUE_PREFIX_INLINE) {
+					throw FormatError(
+						"backup: " + c.name + "'s value in the row " +
+						(v.size == 0 ? std::string("is empty") : "begins with byte " + std::to_string(v.data[0])) +
+						", not a columnstore value's prefix 0x21");
+				}
+				ValueRef value = v;
+				value.data++;
+				value.size--;
+				AppendValue(c, st, value);
+				break;
+			}
 			AppendValue(c, st, v);
 			break;
 		case ValueState::OffRow:
@@ -808,7 +1084,18 @@ void RecordStager::Append(const RowRecord &row) {
 				throw FormatError("backup: " + c.name +
 								  " is a fixed-width column whose value is marked as stored off row");
 			}
-			if (prepared_[i].direct) {
+			if (prepared_[i].oversized) {
+				if (c.meta.IsVectorWire()) {
+					if (c.vector_notes.malformed++ == 0) {
+						c.vector_notes.first_malformed = codec::sql_vector::VectorStatus::WrongLength;
+					}
+				} else if (c.variant_notes.malformed++ == 0) {
+					c.variant_notes.first_malformed = "a sql_variant value of " + std::to_string(prepared_[i].length) +
+													  " bytes stored off row, longer than any (" +
+													  std::to_string(tds::SQL_VARIANT_MAX_BYTES) + ")";
+				}
+				st.AppendNull();
+			} else if (prepared_[i].direct) {
 				AppendDirect(i, c, st, prepared_[i]);
 			} else if (prepared_[i].stream) {
 				AppendStream(i, c, st, prepared_[i]);
@@ -831,11 +1118,25 @@ void RecordStager::Append(const RowRecord &row) {
 	count_++;
 }
 
-std::vector<RecordStager::ClrNote> RecordStager::ClrNotes() const {
-	std::vector<ClrNote> notes;
+std::vector<RecordStager::TypeNote> RecordStager::TypeNotes() const {
+	std::vector<TypeNote> notes;
 	for (const auto &col : columns_) {
-		if (col.spatial_notes.not_geometry + col.spatial_notes.malformed + col.hierarchyid_notes.malformed > 0) {
-			notes.push_back(ClrNote{col.name, col.meta.udt_type_name, col.spatial_notes, col.hierarchyid_notes});
+		const auto &v = col.variant_notes;
+		if (col.spatial_notes.not_geometry + col.spatial_notes.malformed + col.hierarchyid_notes.malformed +
+				v.malformed + v.unknown_collation + v.invalid_utf8 + col.vector_notes.malformed + col.out_of_range +
+				col.json_notes.malformed + col.xml_notes.malformed >
+			0) {
+			const std::string type = col.meta.variant_disk_form ? "sql_variant"
+									 : col.meta.IsVectorWire()	? "vector"
+									 : col.counts_out_of_range	? "datetime2(7)"
+									 : col.json					? "json"
+									 : col.xml					? "xml"
+																: col.meta.udt_type_name;
+			TypeNote note{col.name, type, col.spatial_notes, col.hierarchyid_notes, v, col.vector_notes};
+			note.out_of_range = col.out_of_range;
+			note.json = col.json_notes;
+			note.xml = col.xml_notes;
+			notes.push_back(std::move(note));
 		}
 	}
 	return notes;
@@ -854,11 +1155,20 @@ void RecordStager::FinalizeChunk() {
 	begun_ = false;
 	for (size_t i = 0; i < columns_.size(); i++) {
 		const ColumnStaging &st = arena_.Column(i);
-		// A spatial or hierarchyid column's notes kept across chunks (spec 093 T8: a value the kernel cannot
-		// read is NULL, its row read); a sql_variant is still its stored bytes (T8b), so the kernel is never
-		// Variant.
+		// A spatial, hierarchyid, sql_variant or vector column's notes kept across chunks (spec 093 T8: a
+		// value the kernel cannot read is NULL, its row read).
 		codec::staging::FinalizeStagedColumn(columns_[i].ops.kernel, st, count_, columns_[i].meta, *targets_[i],
-											 nullptr, &columns_[i].spatial_notes, &columns_[i].hierarchyid_notes);
+											 &columns_[i].variant_notes, &columns_[i].spatial_notes,
+											 &columns_[i].hierarchyid_notes, &columns_[i].vector_notes,
+											 &columns_[i].json_notes, &columns_[i].xml_notes);
+		if (columns_[i].counts_out_of_range) {
+			// Spec 093 T8c, as RowStager counts D8's: the kernel's NULLs are in the mask before the staged
+			// validity is ANDed in, so its NULLs now are exactly the values that did not fit TIMESTAMP_NS.
+			const ValidityMask &kernel_nulls = FlatVector::Validity(*targets_[i]);
+			if (!kernel_nulls.CannotHaveNull()) {
+				columns_[i].out_of_range += count_ - kernel_nulls.CountValid(count_);
+			}
+		}
 		codec::staging::PublishStagedValidity(st, count_, *targets_[i]);
 	}
 	// The values written straight into their vectors, over their placeholders.
@@ -866,6 +1176,7 @@ void RecordStager::FinalizeChunk() {
 		FlatVector::GetDataMutable<string_t>(*targets_[d.column])[d.row] = d.value;
 	}
 	direct_values_.clear();
+
 	arena_.EndChunk();
 	// A value stored off row may have grown a column's buffer far past what its next chunk needs; what
 	// a task keeps between calls stays about one reservation (D17), so the excess goes now.

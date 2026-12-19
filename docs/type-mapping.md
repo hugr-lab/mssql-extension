@@ -211,15 +211,108 @@ scan refused them.
   - `'geometry'` (the default): the types above;
   - `'wkb'`: `BLOB`, the ISO WKB, the curves in their ISO forms (8 CircularString, 9 CompoundCurve, 10
     CurvePolygon) and FullGlobe as type 126, as `AsBinaryZM()` writes them;
-  - `'native'`: `BLOB`, the stored MS-SSCLRT bytes (they load back by `CAST(… AS geometry)`). An
-    `INSERT` or `UPDATE` of such a column through the catalog is refused by name: the write path sends
-    WKB, and these bytes are not WKB. An `INSERT … SELECT` pushed to the server whole copies the column
-    there, and is not affected.
-- Filters, ORDER BY and keys on a spatial column are never pushed to the server (it has no comparison of
-  them a filter could use); `IS NULL` / `IS NOT NULL` and `count(g)` are, in every `geometry_as`.
-- Writes are unchanged by T5 (spec 093 T6 takes the SRID from the CRS): the statement path sends
-  `STGeomFromWKB(0x…, 0)` (`geography`: 4326), which takes ISO Z / M (G7). The server refuses a NaN
-  point, so a POINT EMPTY read this way does not write back until T6.
+  - `'native'`: `BLOB`, the stored MS-SSCLRT bytes. Written back as they are, on every path (see the
+    write below): bytes read from the server carry its own flags; a BLOB made elsewhere is the writer's to
+    vouch for.
+- ORDER BY and keys on a spatial column are never pushed to the server; `IS NULL` / `IS NOT NULL` and
+  `count(g)` are, in every `geometry_as`. Under `geometry_as 'geometry'` (spec 094, `mssql_spatial_pushdown`):
+  - a filter on a spatial predicate with a constant goes with the scan as a bounding-box test DuckDB checks
+    again (P2a), and a join's box with the probe scan (P3);
+  - in a statement sent whole, the predicates are the server's methods (P2b; not `ST_Crosses`, not between two
+    tables), and of the functions (P4, X5) `ST_IsEmpty` maps, `ST_X` / `ST_Y` as values (NULL on a non-point,
+    where DuckDB raises; not in a condition, an UPDATE's SET or an INSERT … SELECT), `ST_GeometryType` only compared with its type names;
+    `ST_NumPoints`, `ST_Area` (the server refuses an invalid shape DuckDB answers for), `ST_Length` (a polygon's
+    perimeter there, 0 here) and `ST_SRID` (DuckDB reads none) do not. A curve / FullGlobe is NULL, as DuckDB
+    reads it; a curve inside a collection is not caught (recorded).
+
+#### Writing geometry / geography (spec 093 T6)
+
+A `GEOMETRY` (or a `BLOB` of WKB under `geometry_as 'wkb'`) is written as the bytes SQL Server stores,
+MS-SSCLRT, built on the client by a vectorized kernel (`src/codec/clr/ssclrt_write.cpp`), as GDAL's
+MSSQLSpatial driver builds them. The server converts nothing:
+
+| path | how the value travels |
+|---|---|
+| COPY, CTAS, an INSERT past `mssql_insert_bcp_threshold` | INSERT BULK straight into the target, the column declared `varbinary(max)` in the bulk metadata under the statement's declared `geometry` / `geography` (the server refuses the UDT itself there); parallel writers, TABLOCK and minimal logging as for any type |
+| a staged UPDATE / DELETE, a staged MERGE | the same bytes into `#stage` / `#src`, on the same wire |
+| INSERT … VALUES below the threshold, the UPDATE VALUES join | `CAST(0x<bytes> AS geometry)` (`geography`), until row DML moves to RPC parameters (#515) |
+| a DML pushed to the server whole | a constant as a `geometry` / `geography` RPC parameter; a column copied on the server |
+
+- **SRID**: SQL Server keeps one per value, DuckDB a CRS per column type. A `geography` target is 4326
+  (DuckDB's binder refuses another CRS for `GEOMETRY('OGC:CRS84')`). A `geometry` target takes the source's
+  CRS where the plan shows it: `EPSG:n` is n, `OGC:CRS84` 4326, `OGC:CRS83` 4269, `OGC:CRS27` 4267, else
+  the EPSG code DuckDB identifies; no CRS is 0. A CRS that names no EPSG code is refused by name before
+  anything is sent:
+
+  ```
+  MSSQL: column "g": the CRS ... names no SRID SQL Server stores; cast the value to GEOMETRY('EPSG:<srid>')
+  ```
+
+- **The valid flag (V)**: the server takes it as given on client bytes and never recomputes it. A value
+  marked valid that is not answers wrongly (a bowtie has area 0); one marked invalid fails every method
+  until `MakeValid()`. The kernel sets it by simple checks, as GDAL does without GEOS:
+  - a point or a multipoint: valid (a non-finite X / Y other than POINT EMPTY's NaN is refused by name);
+  - a line: invalid only when it has fewer than two points differing in X / Y (the server agrees on every
+    such line; its own rule runs on a snapped grid and is not reproduced);
+  - a polygon: a ring not closed in X / Y, or of fewer than four points, is **refused by name**; a ring with
+    fewer than three distinct points, or all collinear, makes it invalid; anything else is marked valid.
+    **A self-intersecting polygon (a bowtie, a hole outside its shell) is stored as valid and answers
+    wrongly on the server.** Run `ST_MakeValid` in DuckDB before the write, or set `spatial_validate`.
+- **`spatial_validate`** (the setting `mssql_spatial_validate`, default false; the ATTACH option
+  `spatial_validate` over it; COPY's `SPATIAL_VALIDATE` over both): the valid flag is also the `spatial`
+  extension's `ST_IsValid` (GEOS), once per chunk's column, on every path. Set while `spatial` is not
+  loaded, a write of a spatial column is refused before anything is sent:
+
+  ```
+  MSSQL: spatial_validate checks each geometry / geography value written with the spatial extension's
+  ST_IsValid, which is not loaded: INSTALL spatial; LOAD spatial -- or SET mssql_spatial_validate = false
+  (the ATTACH / COPY option spatial_validate likewise)
+  ```
+
+  A `BLOB` source (`geometry_as 'wkb'` / `'native'`) is not checked: `ST_IsValid` takes a `GEOMETRY`.
+- **`geography`**: every polygon is written as the smaller part of the sphere -- an exterior ring turned
+  counterclockwise, a hole clockwise, in longitude / latitude, as GDAL's `isClockwise` decides it (the turn
+  at the ring's lowest-rightmost vertex; its signed area where that turn is straight or the vertex repeats;
+  both exact) -- so a polygon larger than a hemisphere cannot be written, and the larger-than-a-hemisphere
+  flag is never set. A ring with no area keeps its direction. A ring across the antimeridian (an edge more
+  than 180 degrees of longitude long) is decided with each edge taken the short way round, as the server
+  draws it: `POLYGON ((179 0, -179 0, -179 1, 179 1, 179 0))` is the 24,619 km2 strip it reads as, not the
+  rest of the globe (#706). A ring round a pole once, or on a pole (a vertex on it, whose longitude means
+  nothing there, or an edge of exactly 180 degrees, which runs over the pole its latitudes lean to), is decided
+  on the sphere: the side of smaller area, from the great-circle edges as the server draws them --
+  `POLYGON ((0 80, 90 85, 180 80, -90 85, 0 80))` is the 1,251,381 km2 cap whichever way it runs, and
+  `POLYGON ((0 90, 0 -80, 120 -80, -120 -80, 0 90))` the third of the globe on its right. Such a ring is valid
+  though its points line up in longitude / latitude (`STIsValid` answers 1 for
+  `POLYGON ((0 80, 120 80, -120 80, 0 80))`); a ring round a pole more than once crosses itself and is not, nor is
+  a spike through a pole. A ring of about a hemisphere's area (one round the equator) may be written either way
+  round, and one of exactly a hemisphere's keeps the direction it was given; it is valid either way. A longitude
+  past a turn is taken the short way, as the server draws it (0 to 600 is the edge 0 to -120). The
+  larger-than-a-hemisphere flag is still never set: the server reads such a ring's bytes as it reads its own,
+  which carry the flag (`STEquals` 1).
+- **A limit, by decision:** a `geography` ring that neither crosses the antimeridian nor touches a pole is decided
+  in longitude / latitude, as GDAL decides it. Where a great-circle edge bulges toward the pole past the ring's
+  other vertices, that is the larger side, written silently. This is not a rare shape: at high latitudes a 60
+  degree edge is enough. `POLYGON ((0 60, 90 60, 45 65, 0 60))` is written as 99.86 % of the sphere, either way
+  round (the edge from `0 60` to `90 60` passes latitude 67.8 at its middle, north of `45 65`), and
+  `POLYGON ((0 0, 170 10, 85 30, 0 0))` as 490,881,194 km2. Deciding every ring on the sphere would cost about ten
+  times the orientation step. For such a polygon, build the value on the server, where the ring's direction is
+  taken as given (the left-hand rule): `geography::STGeomFromText(…)` through `mssql_exec`, with the text from
+  the spatial extension's `ST_AsText`.
+  An edge between antipodal points and a latitude beyond ±90 are refused by name (the server refuses them).
+- **POINT EMPTY** is written as the server stores it (a point shape with no figure), the value or a member.
+- **A value with no point carries no Z / M flag**, as the server stores the same WKB (`STGeomFromWKB` of a
+  `MULTILINESTRING ZM EMPTY` keeps none): `HasZ` / `HasM` answer 0, and the value reads back untagged
+  (`MULTILINESTRING EMPTY`), as one the server wrote does (#707).
+- **CTAS and COPY create `geometry`** from a `GEOMETRY` source of any CRS (a `geography` table is created
+  first by the user).
+- Bytes equal the server's own (`STGeomFromWKB`) for every value of the G1 corpus a `GEOMETRY` holds, but
+  three: a `geography` polygon larger than a hemisphere, an invalid `geography` line, and a valid `geography`
+  whose envelope the server finds larger than a hemisphere (a wide line, or a wide polygon that is still the
+  smaller part: `LINESTRING (10 10, 10 45, 170 10)`), all of which the server writes in version 2 -- the last
+  with its larger-than-a-hemisphere flag (0x20). The kernel writes version 1 without the flag, which the
+  server takes: the value equals the server's (`STEquals`, `STArea`, `STLength`, `STDistance`, the
+  relations, the set operations), but `EnvelopeCenter()` answers differently (the server's envelope
+  rule is not reproduced; #707).
 
 ### HIERARCHYID and user CLR types
 
@@ -254,6 +347,13 @@ reserved bytes), then a copy (float32) or a widening loop (float16) into the arr
 parsed locale-free (DuckDB's fast_float), exact for float16, within one ulp for float32 (V2: 8 digits
 do not identify every float32), which a `WARNING` says once per column of a statement on a connection
 without the feature. A raw scan types VECTORTYPE as FLOAT[n] and the text as VARCHAR (no n on the wire).
+
+**In a backup** (spec 093 T8d). A vector is stored as `varbinary`, xtype 165 and utype 255, with its element
+type in `scale` and its length `8 + n × element size`. Its bytes are the VECTORTYPE value's (measured V4), so the
+same code reads them into FLOAT[n]. A value that is no vector of the column's declared shape (a damaged page)
+is NULL with one `WARNING` per column, where a connection's is an error. A declaration no vector has stays its
+stored bytes (BLOB).
+
 Filters on a vector run in DuckDB, it is never a key, and a pushed SELECT does not carry one in its
 result (its wire form follows the session).
 

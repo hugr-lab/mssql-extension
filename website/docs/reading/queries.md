@@ -47,7 +47,10 @@ SELECT id, name FROM sqlserver.dbo.customers WHERE status = 'active';
 
 Supported filter operations for pushdown:
 
-- Equality and comparisons: `=`, `>`, `<`, `>=`, `<=`, `<>`
+- Equality and comparisons: `=`, `>`, `<`, `>=`, `<=`, `<>`. A constant SQL
+  Server cannot hold — `'infinity'` or a date past 9999, a `NaN` or an
+  infinity against a `float` / `real` — is not sent: the predicate is
+  evaluated by DuckDB
 - IN clause: `column IN (val1, val2, ...)`
 - NULL checks: `IS NULL`, `IS NOT NULL`
 - Conjunctions: `AND`, `OR`; `CASE`, `BETWEEN`
@@ -72,7 +75,42 @@ Supported filter operations for pushdown:
 - **Mapped functions** inside predicates:
   - dates: `year`, `month`, `day`, `hour`, `minute`, `second` — not over a
     `datetimeoffset`, whose date parts the server takes in the value's own
-    offset and DuckDB in the session time zone
+    offset and DuckDB in the session time zone (its year compared with
+    constants aside, below). A **year compared with
+    constants** (`year(d) = 2026`, `extract(year FROM d) >= 2020`,
+    `BETWEEN`, `IN`, `NOT IN`) is sent as a range on the column,
+    `d >= '2026-01-01' AND d < '2027-01-01'`, so an index on `d` is sought;
+    `YEAR(d) = 2026` reads every row. The bounds are midnight on 1 January in
+    the column's own type (`date`, `datetime`, `smalldatetime`,
+    `datetime2(n)`), where midnight is exact; a year the type cannot hold
+    (`datetime` before 1753) is sent as `YEAR(…)`. DuckDB already turns
+    `year(d) = c` into such a range itself for a `date`, `datetime`,
+    `smalldatetime` or `datetime2(4..6)` column; the extension adds
+    `extract(year …)` and `datetime2(0..3)` / `datetime2(7)`. A
+    `datetime2(7)` read as `TIMESTAMP_NS` (the default) is rounded to the
+    microsecond by DuckDB's `year`, `month` and `day`, so its year turns half
+    a microsecond before midnight, and the bounds follow it; its `month` and
+    `day` are evaluated by DuckDB, since the server would take them from the
+    unrounded value. `hour`, `minute`, `second` and `extract(…)` truncate in
+    DuckDB as on the server, and are pushed. A `datetimeoffset`'s **year
+    compared with constants** is sent as a range too, its bounds the instants
+    at which the year begins in the session time zone (`SET TimeZone`),
+    computed by DuckDB's ICU extension as DuckDB's own `year()` is:
+    `year(dto) = 2026` under `Europe/Berlin` is
+    `dto >= '2025-12-31 23:00 +00:00' AND dto < '2026-12-31 23:00 +00:00'`.
+    An `UPDATE`, `DELETE`, `MERGE` or `INSERT … SELECT` with such a condition
+    is not sent to the server whole; the range still goes: in the `UPDATE` /
+    `DELETE`'s table scan, in the `MERGE`'s own statement, in the `INSERT`'s
+    `SELECT` sent alone.
+    DuckDB evaluates it instead under a `Calendar` other than `gregorian`,
+    under `disable_timestamptz_casts`, and for a year whose start is not one
+    instant: where the zone's offset goes back within a day of it. Querying a
+    table with a `datetimeoffset` column loads ICU, as DuckDB does for a
+    `TIMESTAMP WITH TIME ZONE` function (a query sent whole loads it to write
+    the range); where it cannot be loaded, reading such a table is refused,
+    naming `icu`
+    ([#809](https://github.com/hugr-lab/mssql-extension/issues/809) would read
+    the column as a `TIMESTAMP` instead)
   - arithmetic: `+ - * %`, negation — over **exact numeric** operands whose
     result both sides compute identically. Left to DuckDB otherwise, so the
     answer is the one you would get without an attached server: a non-numeric
@@ -82,13 +120,21 @@ Supported filter operations for pushdown:
     overflows before the server would; a `decimal` result whose server
     precision passes 38 digits (the server rounds the scale, DuckDB keeps it
     exact); and `%` under `SET error_on_division_by_zero = false` (DuckDB
-    answers `NULL` for `x % 0`, the server raises 8134)
+    answers `NULL` for `x % 0`, the server raises 8134). A `money` / `smallmoney`
+    operand is sent as the `DECIMAL(19,4)` / `DECIMAL(10,4)` DuckDB reads it as:
+    the server's `money` arithmetic stays `money` and overflows where DuckDB's
+    decimal does not
   - substring matching: a simple `LIKE` or `GLOB` (which DuckDB rewrites into
     `prefix`/`suffix`/`contains`) translates to T-SQL `LIKE` with a constant
     pattern, including leading-wildcard forms. SQL Server evaluates it under
     the **column's collation**, exactly as it does `=`: on a case-insensitive
     collation (the installation default `SQL_Latin1_General_CP1_CI_AS`)
     `name LIKE '%abc%'` also returns `'ABC'`, where DuckDB alone would not.
+    A `char(n)` / `nchar(n)` column is matched as it is read, its padding
+    trimmed (`RTRIM(col) LIKE …`; the server would match the stored, padded
+    value), so such a filter no longer seeks an index by its prefix. A `LIKE`
+    over a value computed from such a column (a `CASE` over it) is evaluated
+    by DuckDB: the server's value keeps the padding there.
     `ILIKE` is not pushed: the server's `LOWER` does not fold case as DuckDB's
     `lower` does (`LOWER(N'ẞ')` stays `ẞ`), so DuckDB evaluates it
 - Rowid equality (expands to the primary-key columns)
@@ -110,7 +156,8 @@ return different rows than DuckDB does (issue #242):
   DuckDB's `/` is always floating (`5/2 = 2.5`).
 - `date_diff`, `date_add`, `date_part` — their date-part argument is a T-SQL
   keyword, not a string literal. Write `year(col)` instead; DuckDB rewrites
-  `date_part('year', col)` to it anyway, and that form does push.
+  `date_part('year', col)` (`extract(year FROM col)`) to it anyway, and that
+  form does push.
 - `dayofweek`, `week` — `@@DATEFIRST`-dependent / non-ISO week numbering.
 - `%` on a `FLOAT`/`REAL` column — the operator itself maps, but T-SQL's
   modulo rejects approximate-numeric operands.
@@ -124,6 +171,36 @@ return different rows than DuckDB does (issue #242):
 > different answer but a different set of rows modified — see
 > [String comparisons and collation](../writing/dml.md#collation).
 
+### Join Filters
+
+When a SQL Server table is joined with a table from elsewhere (a DuckDB
+table, a file, another database), DuckDB reads the other side first and
+pushes filters into the SQL Server scan: the keys it holds, or their range.
+The extension sends them to the server, so only rows the join can match come
+back:
+
+```sql
+-- the server returns the orders of these 3 customers, not the whole table
+SELECT o.* FROM sqlserver.dbo.orders o JOIN my_customers c ON o.customer_id = c.id;
+```
+
+- Up to 50 keys go as `IN (…)`; more, or consecutive integer keys, as
+  `>= lowest AND <= highest`.
+- A join filter is a hint: the join checks every row again, so the server may
+  return more rows than match, never fewer. Equality on a string follows the
+  column's collation (`'B'` also returns `'b'`), and the join drops the extra
+  rows. A range on a string (`o.code < c.code`) is sent in DuckDB's order, as
+  the value's UTF-8 bytes (SQL Server 2019 and later, Azure SQL, Fabric); it
+  cannot use an index.
+- A filter that keeps nearly every row can make the scan slower: a `WHERE`
+  makes SQL Server choose a parallel plan, which returns millions of rows more
+  slowly than a plain scan (measured up to 2x on 2M rows). An index on the key
+  column helps the server; `SET mssql_join_filter_pushdown = false` stops
+  sending join filters.
+- When both tables are in the same attached database, the whole join goes to
+  the server instead (see Remote Pushdown below), and no join filter is
+  involved.
+
 ### Remote Pushdown (whole statements)
 
 A SELECT that reads only one attached SQL Server database and has something
@@ -131,8 +208,9 @@ for the server to do — a join, an aggregate, `DISTINCT`, `ORDER BY` or `LIMIT`
 — is sent to the server **as one T-SQL statement**: the server joins,
 aggregates, sorts and filters, and only the result crosses the wire. A plain
 filter-and-columns SELECT stays on the table scan, which already sends its
-`WHERE`. On by default (`mssql_remote_pushdown`), read when the database is
-ATTACHed. `EXPLAIN` shows the T-SQL that is sent:
+`WHERE`. On by default (`mssql_remote_pushdown`), decided for every statement:
+this session's `SET`, else the database's ATTACH option `remote_pushdown`, else
+`SET GLOBAL`. `EXPLAIN` shows the T-SQL that is sent:
 
 ```sql
 EXPLAIN SELECT c.region, count(*) AS orders, sum(o.total) AS revenue
@@ -154,15 +232,46 @@ What goes to the server:
   frames; and `QUALIFY`;
 - subqueries in `FROM`, `IN` / `EXISTS` / scalar subqueries (correlated too),
   `WITH` (CTEs), and set operations nested in a subquery or a CTE (at a
-  statement's top level each side is pushed and DuckDB combines them).
+  statement's top level each side is pushed and DuckDB combines them);
+- date parts of a `date`, `datetime`, `smalldatetime` or `datetime2` column:
+  `year`, `month`, `day`, `hour`, `minute`, `second` (and `date_part` /
+  `extract` with one of them), as values `CAST(YEAR(d) AS bigint)` — DuckDB's
+  `BIGINT` —, and a year compared with constants as a range on the column, as
+  in a filter above (a `datetimeoffset`'s year compared with constants too, its
+  bounds the session time zone's). Not a `datetimeoffset`'s part as a value
+  (the session time zone's in DuckDB), of a `datetime2(7)` read as
+  `TIMESTAMP_NS` (DuckDB rounds its `year` /
+  `month` / `day`, and reads a value past 2262 as `NULL`), or a
+  time part of a `date` (the server refuses it). DuckDB's `hour` / `minute` /
+  `second` / `date_part` of a `datetime2(0..3)` value outside 1677–2262 raise
+  an error (they go through `TIMESTAMP_NS`); sent whole, the server answers
+  them.
 
 Anything without an exact T-SQL equivalent is left to DuckDB, and a
 statement that cannot go whole is split: each part that can is pushed on its
-own, and DuckDB does the rest. An `ORDER BY` the server cannot reproduce
-exactly — a string key without a `LIMIT`, a nullable key without a `LIMIT` —
-keeps the whole statement in DuckDB, aggregate included; `EXPLAIN` shows which
-path a statement took. The rows and the column types are DuckDB's either way,
-with the exceptions below.
+own, and DuckDB does the rest. `EXPLAIN` shows which path a statement took.
+The rows and the column types are DuckDB's either way, with the exceptions
+below.
+
+**ORDER BY.** An `ORDER BY` goes to the server wherever the server orders its
+keys as DuckDB does — numbers, dates, a nullable key (its `NULL`s placed by an
+extra key), a bounded UTF-8 `varchar` (as its bytes) — at the top and inside a
+subquery, a CTE or a set operation's member alike (there written
+`ORDER BY … OFFSET 0 ROWS`, which T-SQL requires). The server sorts even where
+nothing outside needs the order: a query asked for it. When a key is one the
+server orders differently (a string under its collation, a `uniqueidentifier`)
+and every key is a column of the result, the statement goes without its
+`ORDER BY`, and with it its `LIMIT` / `OFFSET`; DuckDB sorts the rows the
+server returns and cuts them. Nested, that subquery goes without its
+`ORDER BY` and the query around it runs in DuckDB. An `ORDER BY` on a column
+the result does not include keeps the statement in DuckDB, and so does one on
+a column whose value can differ on the server — a division or a
+floating-point aggregate, computed there or in a subquery it reads (see the
+other differences below) — and, on Azure Synapse (which has no `OFFSET`), an `OFFSET`
+or a nested `ORDER BY` without a `LIMIT`. A nested `ORDER BY` without a
+`LIMIT` orders the rows of its subquery and no more: neither T-SQL nor DuckDB
+promises that order outside it, so a query that needs its rows in order says
+so in its outermost `ORDER BY`.
 
 :::warning String equality is the server's — including GROUP BY, DISTINCT and joins
 
@@ -179,19 +288,23 @@ value, one partition:
 SELECT count(DISTINCT legacy) FROM sqlserver.dbo.t;   -- 2 pushed, 4 in DuckDB
 ```
 
-Orders stay DuckDB's: a string `ORDER BY` is pushed only for a bounded UTF-8
-`varchar`, compared as bytes, and only under a `LIMIT` (a window's `ORDER BY`
-takes such a key without one); `min` / `max` of a string is never pushed.
+Orders stay DuckDB's: a string `ORDER BY` is sent only for a bounded UTF-8
+`varchar`, compared as bytes, and DuckDB sorts every other string key (see
+ORDER BY above); `min` / `max` of a string is never pushed. A `GROUP BY` or
+`DISTINCT` on a string with an `ORDER BY` on it groups on the server too, as
+the same query without the `ORDER BY` does; a group's value is then the
+spelling the server picks among its members (`'a'` or `'A'`), and under a
+`LIMIT` which groups are kept can turn on that choice.
 
 Which path a statement takes can depend on table sizes
 (`mssql_pushdown_join_rows_threshold`, `mssql_pushdown_min_rows`), and so can
 these answers. To keep DuckDB's byte equality, attach with pushdown off —
 `ATTACH '…' AS db (TYPE mssql, remote_pushdown false)`, or
-`SET mssql_remote_pushdown = false;` before `ATTACH` for every database — or
+`SET mssql_remote_pushdown = false;` for the session's statements — or
 attach the same database a second time with it off for the statements that
 need it.
 
-Two more things change for a database attached with pushdown on: its schema
+Two more things hold for every attached database, also one attached with pushdown off: its schema
 `main`, when the server has no schema of that name, stands for the default
 schema — for reads **and DDL** (`DROP TABLE db.main.x` drops `dbo.x`) — and
 DuckDB skips its check for a name that could be either a catalog or a schema
@@ -202,7 +315,9 @@ The other differences: a **division by zero** in a computed column is `NULL`
 on the server where DuckDB returns `inf` / `NaN` (SQL Server's float has no
 infinity), and a floating-point `sum` / `avg` / `stddev` / `variance` can
 differ in its last bits (the two add in different orders). Neither is ever
-pushed inside a condition, an `ORDER BY` or a `DISTINCT`.
+pushed inside a condition, an `ORDER BY` or a `DISTINCT`, nor sorted by in
+DuckDB above the server's rows; a division is not pushed inside an aggregate
+either, also when a subquery computes it.
 
 Not pushed (they run in DuckDB): `SELECT * EXCLUDE / REPLACE / COLUMNS(…)`,
 `GROUP BY ALL` / `ROLLUP` / `CUBE`, `IGNORE NULLS`, `percent_rank` /

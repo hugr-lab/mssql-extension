@@ -59,6 +59,9 @@ constexpr uint8_t CD_TYPE_FORWARDED = 4;
 //! A forwarded record deleted under row versioning (E23: header 0x17): its column count (0), its back
 //! pointer and its version tag; no row (a ghost).
 constexpr uint8_t CD_TYPE_GHOST_FORWARDED = 5;
+//! An index record: the key element of a modify on a compressed clustered rowset (spec 090 PR 4b; E26's follow-up:
+//! header 0x19, the key's columns in key order, the uniquifier a column of them). Never a row of a page.
+constexpr uint8_t CD_TYPE_INDEX = 6;
 //! Header bit 1: a 14-byte version tag ends the record (row versioning: RCSI, snapshot isolation).
 constexpr uint8_t CD_VERSION_TAG = 0x02;
 constexpr size_t CD_VERSION_TAG_BYTES = 14;
@@ -102,6 +105,11 @@ struct CdRecord {
 //! page's anchor record is not (E23: one of 5 bytes).
 void ReadCdRecord(const uint8_t *page, size_t page_size, size_t slot_array, uint16_t offset, const char *what,
 				  CdRecord &out, bool padded = true);
+
+//! Spec 090 PR 4b: a CD record that is not on a page -- a record of a page under recovery, a row-log element -- read as
+//! ReadCdRecord reads one, its `size` bytes at `data` all it may hold (`out.offset` 0). `key_element`: a modify's key
+//! element (CD type 6, and only that type; not padded); a row record otherwise, of the types a page holds.
+void ReadCdBytes(const uint8_t *data, size_t size, const char *what, CdRecord &out, bool key_element = false);
 
 //! A PAGE-compressed page's compression-information record (E23), at offset 96: u8 flags (0x02 an anchor
 //! record, 0x04 a dictionary), u16 a modification count, then with a dictionary u16 its offset from the
@@ -195,14 +203,22 @@ private:
 struct RowRecord {
 	const uint8_t *data = nullptr;	// the record's first byte, in its page (which record it is)
 	const RecordView *fixed = nullptr;
-	size_t var_count = 0;  // the table's variable columns of a FixedVar record (RowVarCount)
+	//! The table's variable columns of a FixedVar record (RowVarCount), its sparse vector not counted: a
+	//! regular column at the vector's index is not stored (NULL, empty, or a uniquifier of 0).
+	size_t var_count = 0;
+	SparseVector sparse;  // a FixedVar record's sparse vector (FindSparseVector; spec 086 PR 3)
 	const CdRow *cd = nullptr;
 
-	static RowRecord Fixed(const RecordView &record, size_t var_count) {
+	//! A FixedVar record of `layout`: its variable columns (RowVarCount) and its sparse vector found once.
+	static RowRecord Fixed(const RecordView &record, const RowsetLayout &layout) {
 		RowRecord r;
 		r.data = record.data;
 		r.fixed = &record;
-		r.var_count = var_count;
+		r.var_count = RowVarCount(record, layout.table);
+		r.sparse = FindSparseVector(record, r.var_count, layout);
+		if (r.sparse.data) {
+			r.var_count--;
+		}
 		return r;
 	}
 	static RowRecord Compressed(const CdRecord &record, const CdRow &row) {
@@ -212,7 +228,7 @@ struct RowRecord {
 		return r;
 	}
 	ValueRef Locate(const RowsetLayout &layout, size_t k) const {
-		return cd ? cd->Value(k) : LocateValue(*fixed, var_count, layout, k);
+		return cd ? cd->Value(k) : LocateValue(*fixed, var_count, sparse, layout, k);
 	}
 };
 

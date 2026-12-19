@@ -7,7 +7,14 @@
 
 require mssql
 
+require icu
+
 require-env MSSQL_TESTDB_DSN
+
+# A TIMESTAMP WITH TIME ZONE prints in the session TimeZone (ICU, loaded with a datetimeoffset column): UTC here,
+# whatever the machine's zone.
+statement ok
+SET TimeZone = 'UTC';
 
 # Test 1: Attach database
 statement ok

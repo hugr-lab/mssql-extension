@@ -422,20 +422,26 @@ DELETE FROM sp.dbo.SpatialReadW WHERE id = 1 RETURNING id, g::VARCHAR;
 ----
 1	POINT ZM (1 2 3 4)
 
-# Under geometry_as 'native' the values are the stored bytes, which the write path (STGeomFromWKB) does not
-# take: an INSERT or UPDATE of such a column is refused by name, nothing sent.
-statement error
+# Under geometry_as 'native' the values are the stored bytes (spec 093 T6): written as they are, CAST to the
+# column's type on the statement path, so they come back byte for byte.
+statement ok
 INSERT INTO sp_nat.dbo.SpatialReadW (id, g) VALUES (5, unhex('00000000010C000000000000F03F0000000000000040'));
+
+query T
+SELECT * FROM mssql_scan('sp', 'SELECT CONVERT(varchar(100), CAST(g AS varbinary(max)), 2) FROM dbo.SpatialReadW WHERE id = 5');
 ----
-the catalog is attached with geometry_as 'native'
+00000000010C000000000000F03F0000000000000040
 
 statement ok
 SET mssql_dml_pushdown = false;
 
-statement error
-UPDATE sp_nat.dbo.SpatialReadW SET g = NULL WHERE id = 2;
+statement ok
+UPDATE sp_nat.dbo.SpatialReadW SET g = NULL WHERE id = 5;
+
+query I
+SELECT * FROM mssql_scan('sp', 'SELECT COUNT(*) FROM dbo.SpatialReadW WHERE id = 5 AND g IS NULL');
 ----
-the catalog is attached with geometry_as 'native'
+1
 
 statement ok
 RESET mssql_dml_pushdown;

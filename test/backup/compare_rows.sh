@@ -7,7 +7,8 @@
 # DIR is generate.sh's OUT for that version (sets.txt, the backups, <set>.filelistonly.txt); in the lane
 # it is downloaded from R2 first. The sets compared are the quiet full ones (QUIET below, those present):
 # the load fixture's backups taken under its workload are fuzzy, and their tables differ from a RESTORE
-# (which replays the tail) until spec 090 -- only load_base, taken before the workload, is compared. The
+# (which replays the tail) as copied -- only load_base, taken before the workload, is compared so; they are compared
+# read with recovery := true (spec 090's restore mode, RECOVERY below), and checked for D11's status (FUZZY). The
 # server's image is images.txt's for VERSION, by digest; its password is generated here and reaches
 # docker and DuckDB by environment variable, never a command line.
 set -euo pipefail
@@ -16,11 +17,43 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DIR="$(cd "${1:?usage: compare_rows.sh DIR}" && pwd)"
 : "${VERSION:?set VERSION (2017, 2019, 2022 or 2025)}"
 DUCKDB="${DUCKDB:-build/release/duckdb}"
-QUIET="${QUIET:-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress names_full diffs_full clr_types_full}"
+QUIET="${QUIET-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
 # mssql_backup_scan(full, diff := differential).
-OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over}"
+OVERLAYS="${OVERLAYS-diffs_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over}"
+# Sets and pairs of fixtures expected, a missing one a failure, as an overlay is (review of #712: a set that stopped
+# being made would have gone uncompared): the columnstore ones (spec 088) on every version -- below 2022 their scripts
+# rewritten by gen/before_2022.py (GENERATE_SERIES, a UTF-8 collation), task 8 --, vector (spec 093 T8d) and json
+# (spec 086 PR 6) on 2025's. Not added to a QUIET='' / OVERLAYS='' (nothing compared).
+QUIET_CS="${QUIET_CS-columnstore_full columnstore_more_full columnstore_rebuild_full}"
+QUIET_GATED="${QUIET_GATED-columnstore_gated_full}"  # 2022 and 2025: the version-gated columnstore cells (task 8)
+QUIET_2025="${QUIET_2025-vector_full json_full}"
+OVERLAYS_CS="${OVERLAYS_CS-columnstore_more_over columnstore_rebuild_over}"
+OVERLAYS_2025="${OVERLAYS_2025-vector_over json_over}"
+# Tables a quiet set must compare whole (set=schema.table,...): listed, not skipped, no column left out -- the
+# version-gated cells a fixture exists for fail if they become unreadable, not pass with the rest (the review of #793).
+# WHOLE_2025 adds 2025's.
+WHOLE="${WHOLE-columnstore_gated_full=dbo.cs_ordered}"
+WHOLE_2025="${WHOLE_2025-columnstore_gated_full=dbo.cs_json,dbo.cs_vector}"
+of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
+	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
+}
+QUIET_REQUIRED=""
+[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_CS}"; QUIET_REQUIRED="${QUIET_CS}"; }
+[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_CS}"
+if [ "${VERSION}" = 2022 ] || [ "${VERSION}" = 2025 ]; then
+	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_GATED}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_GATED}"; }
+fi
+if [ "${VERSION}" = 2025 ]; then
+	[ -z "${QUIET}" ] || { QUIET="${QUIET} ${QUIET_2025}"; QUIET_REQUIRED="${QUIET_REQUIRED} ${QUIET_2025}"; }
+	[ -z "${OVERLAYS}" ] || OVERLAYS="${OVERLAYS} ${OVERLAYS_2025}"
+fi
+# The quiet sets also compared with geometry_as 'native' on both sides (spec 093 T8).
+GEOMETRY_NATIVE="${GEOMETRY_NATIVE-clr_types_full}"
+# The quiet sets also compared with datetime2_7_as 'timestamp' on both sides (spec 093 T8c).
+DATETIME2_TIMESTAMP="${DATETIME2_TIMESTAMP-datetime2_full}"
+DATETIME2_TIMESTAMP_OVER="${DATETIME2_TIMESTAMP_OVER-datetime2_over}"  # and these pairs of overlays.txt
 IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/gen/images.txt")"
 [ -n "${IMAGE}" ] || { echo "ERROR: no image for VERSION=${VERSION} in images.txt" >&2; exit 1; }
 CONTAINER="${CONTAINER:-mssql-bak-rows}"
@@ -36,7 +69,12 @@ export MSSQL_SA_PASSWORD="${SA_PASSWORD}" SQLCMDPASSWORD="${SA_PASSWORD}"
 export MSSQL_ROWS_PASSWORD="${SA_PASSWORD}" MSSQL_ROWS_PORT="${PORT}" MSSQL_ROWS_DATABASE=cmp
 
 echo ">> starting ${IMAGE} as ${CONTAINER} on port ${PORT}"
-id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD -p "127.0.0.1:${PORT}:1433" "${IMAGE}")"
+# MSSQL_MEMORY_LIMIT_MB, when set, caps the server's memory, as gen/generate.sh's (a host whose Docker memory other
+# containers hold); unset, as in CI, the server's default.
+memory=()
+[ -z "${MSSQL_MEMORY_LIMIT_MB:-}" ] || memory=(-e MSSQL_MEMORY_LIMIT_MB)
+id="$(docker create --name "${CONTAINER}" -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD ${memory[@]+"${memory[@]}"} \
+	-p "127.0.0.1:${PORT}:1433" "${IMAGE}")"
 cleanup() { docker rm -f "${id}" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 docker start "${id}" >/dev/null
@@ -83,11 +121,41 @@ while IFS='|' read -r name files; do
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 		continue
 	fi
-	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" "${local_files}"; then
+	whole="$(of_set "${name}" "${WHOLE}")"
+	if [ "${VERSION}" = 2025 ]; then
+		more="$(of_set "${name}" "${WHOLE_2025}")"
+		whole="${whole}${whole:+${more:+,}}${more}"
+	fi
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --whole "${whole}" "${local_files}"; then
 		compared=$((compared + 1))
 	else
 		failed=$((failed + 1))
 	fi
+	# Spec 093 T8 (review of #621): the spatial columns compared again as their stored bytes on both sides, so
+	# a curve's or FullGlobe's bytes -- NULL on both under the default -- are the server's own, not only what
+	# the shared kernel makes of them.
+	case " ${GEOMETRY_NATIVE} " in
+	*" ${name} "*)
+		echo ">> ${name} (geometry_as 'native')"
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --geometry-as native "${local_files}"; then
+			compared=$((compared + 1))
+		else
+			failed=$((failed + 1))
+		fi
+		;;
+	esac
+	# Spec 093 T8c: datetime2(7) compared again as TIMESTAMP on both sides, so the values TIMESTAMP_NS cannot
+	# hold -- NULL on both under the default -- are the server's own.
+	case " ${DATETIME2_TIMESTAMP} " in
+	*" ${name} "*)
+		echo ">> ${name} (datetime2_7_as 'timestamp')"
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --datetime2-7-as timestamp "${local_files}"; then
+			compared=$((compared + 1))
+		else
+			failed=$((failed + 1))
+		fi
+		;;
+	esac
 	sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 done <"${DIR}/sets.txt"
@@ -109,6 +177,13 @@ stage_set() {
 		local_files="${local_files:+${local_files},}${DIR}/${f}"
 	done
 }
+# Every set QUIET_CS / QUIET_GATED / QUIET_2025 add must be there, as every pair: a fixture that failed to generate is a failure.
+for want in ${QUIET_REQUIRED}; do
+	if ! awk -F'|' -v n="${want}" '$1 == n { found = 1 } END { exit !found }' "${DIR}/sets.txt"; then
+		echo "ERROR: ${want} is not in ${DIR}/sets.txt (QUIET_CS / QUIET_GATED / QUIET_2025 expect it on ${VERSION})" >&2
+		failed=$((failed + 1))
+	fi
+done
 # Every pair asked for must be there: a diffs fixture that failed to generate is a failure, not a skip.
 for want in ${OVERLAYS}; do
 	if [ ! -f "${DIR}/overlays.txt" ] || ! awk -F'|' -v n="${want}" '$1 == n { found = 1 } END { exit !found }' "${DIR}/overlays.txt"; then
@@ -140,11 +215,27 @@ if [ -f "${DIR}/overlays.txt" ]; then
 			docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 			continue
 		fi
-		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --diff "${diff_files}" "${full_files}"; then
+		# Spec 088 acceptance 8 on every version (task 8's leftover): a pair with an events/<name>.events file gives those
+		# schema events between its two backups, besides its rows. Not under gen/, whose files key the lane's stored
+		# backups: a golden changed alone regenerates nothing.
+		events=()
+		[ ! -f "${HERE}/events/${name}.events" ] || events=(--events "${HERE}/events/${name}.events")
+		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" ${events[@]+"${events[@]}"} --diff "${diff_files}" "${full_files}"; then
 			compared=$((compared + 1))
 		else
 			failed=$((failed + 1))
 		fi
+		case " ${DATETIME2_TIMESTAMP_OVER} " in
+		*" ${name} "*)
+			echo ">> ${name} (datetime2_7_as 'timestamp')"
+			if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --datetime2-7-as timestamp --diff "${diff_files}" \
+				"${full_files}"; then
+				compared=$((compared + 1))
+			else
+				failed=$((failed + 1))
+			fi
+			;;
+		esac
 		sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
 		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 	done <"${DIR}/overlays.txt"
@@ -154,22 +245,18 @@ fi
 # overlays.txt among them (FUZZY_OVERLAYS), restored -- RESTORE recovers them: the tail redone, its open
 # transactions undone -- and compared with --fuzzy: each table's fuzzy_status against whether it differs.
 # Every one asked for must be there.
-# tail_window (changes at known points of the copy, review of #591) among them. Per set (set=schema.table,...):
-# FUZZY_FLAGGED_EQUAL the tables that may read stale while equal (an index rebuilt in the tail),
-# FUZZY_MUST_DIFFER those that must differ (changed after their copy: a run that missed its window fails).
+# tail_window (changes made while its backup copies, review of #591) among them, checked the same way: what
+# the copy caught is the server's timing, so no table is required to differ (its scenarios are checked on the
+# committed test/data/backup/tail_window). Per set (set=schema.table,...): FUZZY_FLAGGED_EQUAL the tables that
+# may read stale while equal (an index rebuilt in the tail).
 FUZZY="${FUZZY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full}"
 FUZZY_OVERLAYS="${FUZZY_OVERLAYS-fuzzy_over}"
 FUZZY_FLAGGED_EQUAL="${FUZZY_FLAGGED_EQUAL-tail_window_full=dbo.rebuilt}"
-FUZZY_MUST_DIFFER="${FUZZY_MUST_DIFFER-tail_window_full=dbo.stale_update,dbo.rollback_insert,dbo.rollback_delete,dbo.rollback_loaded,dbo.rollback_truncated,dbo.savepoint,dbo.parallel_open,dbo.open_truncated,dbo.open_grown,dbo.loaded,dbo.truncated,dbo.widened}"
-of_set() {	# $1 = set, $2 = a list of set=tables entries: the set's tables
-	printf '%s\n' $2 | awk -F= -v n="$1" '$1 == n { print $2 }'
-}
 fuzzy_compare() {	# $1 = what, then compare_rows.py's arguments
 	local what="$1"
 	shift
 	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --fuzzy \
-		--flagged-equal "$(of_set "${what}" "${FUZZY_FLAGGED_EQUAL}")" \
-		--must-differ "$(of_set "${what}" "${FUZZY_MUST_DIFFER}")" "$@"; then
+		--flagged-equal "$(of_set "${what}" "${FUZZY_FLAGGED_EQUAL}")" "$@"; then
 		compared=$((compared + 1))
 	else
 		echo "ERROR: ${what}: a fuzzy_status disagrees with the RESTORE" >&2
@@ -196,6 +283,93 @@ for name in ${FUZZY}; do
 		continue
 	fi
 	fuzzy_compare "${name}" "${local_files}"
+done
+# Spec 090 restore mode: the sets read with recovery := true, each table recovered equal to the RESTOREd one row for
+# row, _mssql_rid included (a table recovery names unrecoverable is said, not compared): the backups taken under
+# writes that every version's run generates, and ddl_window's DDL in the tail (spec 090 PR 2: every table in its final
+# schema, the set of tables the RESTORE's; not among FUZZY -- the copy's catalog is not the RESTORE's) (measured equal
+# on 2019, 2022 and 2025; 2017 is the lane's, its image does not start under emulation), and undo_keys' transaction
+# open on tables of every key form (spec 090 PR 4a: undo by key), and row_window's ROW-compressed tables changed in the
+# tail and by a transaction open at its end (spec 090 PR 4b: CD records redone, undone by their CD keys), and
+# page_window's PAGE-compressed ones (spec 090 PR 4c: the records held in ROW form, the pages rendered against their CIs,
+# a COMPRESSION_INFO and a split's PAGE-form moves among the tail's records).
+# open_tail_full (not generated by default) too when given.
+# RECOVERY_UNRECOVERABLE (set=schema.table,...): the tables a set's restore mode names unrecoverable, pinned -- any
+# other, or one of them recovered, fails the set (review of #724: no green lane comparing less). Since PR 2
+# tail_window's six DDL tables are recovered, as are ddl_window's; since PR 4 its PAGE-compressed page_altered too (a
+# column added in the tail, no row changed: its pages exact as copied, read in its final schema), and since PR 4c
+# page_rows_altered and page_rows_renamed2, whose rows the tail changed beside a column added and a rename (their PAGE
+# records redone; pinned unrecoverable before, review of #767). Spec 090 PR 4: columnstore_window's clustered
+# columnstore tables are recovered, cs_bitmap too, whose delete bitmap (PAGE-compressed, keyed by (rowgroup, tuple))
+# the tail changed (pinned unrecoverable until the PAGE redo), on every version: 2017's columnstore catalog
+# (syscsrowgroups, itself compressed) is recovered by pass 1 since the ROW / PAGE redo (2019 on until then). Spec 089
+# PR 1a: chain_c00_full, the chain fixture's base, taken while T0's TABLOCK load and inserts were open.
+RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full columnstore_window_full chain_c00_full}"
+RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-}"
+for name in ${RECOVERY}; do
+	if [ -z "$(set_files "${name}")" ]; then
+		echo "ERROR: ${name} is not in ${DIR}/sets.txt" >&2
+		failed=$((failed + 1))
+		continue
+	fi
+	echo ">> ${name} (recovery)"
+	stage_set "${name}"
+	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
+		"${DIR}/${name}.filelistonly.txt")"
+	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${from} WITH REPLACE, RECOVERY${moves}" 2>&1)"; then
+		echo "ERROR: RESTORE of ${name} failed:" >&2
+		echo "${restored}" | tail -5 >&2
+		failed=$((failed + 1))
+		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
+		continue
+	fi
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery \
+		--unrecoverable "$(of_set "${name}" "${RECOVERY_UNRECOVERABLE}")" "${local_files}"; then
+		compared=$((compared + 1))
+	else
+		failed=$((failed + 1))
+	fi
+	sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
+	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
+done
+# Spec 090 PR 3: restore mode over a full and its differential, against RESTORE of the pair (the full WITH
+# NORECOVERY, the differential WITH RECOVERY): the differentials taken under writes (fuzzy_over, load_over), one over
+# a full taken under them too (load_live_over: the full's own tail is not redone, its pages the differential's), the
+# one with a transaction open (open_tail_over, not generated by default) when given. RECOVERY_UNRECOVERABLE pins a pair's
+# tables as it pins a set's. Spec 089 PR 1a: the chain fixture's differentials over its base, two of them taken with a
+# transaction open (c03: T1, committed after; c09: T2, rolled back after) -- each state the change feed's check compares.
+RECOVERY_OVERLAYS="${RECOVERY_OVERLAYS-fuzzy_over load_over load_live_over chain_c03_over chain_c06_over chain_c09_over chain_c10_over}"
+for want in ${RECOVERY_OVERLAYS}; do
+	pair="$(awk -F'|' -v n="${want}" '$1 == n { print $2 "|" $3 }' "${DIR}/overlays.txt" 2>/dev/null || true)"
+	full="${pair%%|*}"
+	diff="${pair#*|}"
+	if [ -z "${pair}" ] || [ -z "$(set_files "${full}")" ] || [ -z "$(set_files "${diff}")" ]; then
+		echo "ERROR: ${want} is not a pair of ${DIR}/overlays.txt with both sets in sets.txt" >&2
+		failed=$((failed + 1))
+		continue
+	fi
+	echo ">> ${want} (${full} + ${diff}, recovery)"
+	stage_set "${full}"
+	full_from="${from}"
+	full_files="${local_files}"
+	stage_set "${diff}"
+	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
+		"${DIR}/${full}.filelistonly.txt")"
+	if ! restored="$(sql -Q "RESTORE DATABASE cmp FROM ${full_from} WITH REPLACE, NORECOVERY${moves}; RESTORE DATABASE cmp FROM ${from} WITH RECOVERY" 2>&1)"; then
+		echo "ERROR: RESTORE of ${want} failed:" >&2
+		echo "${restored}" | tail -5 >&2
+		failed=$((failed + 1))
+		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
+		continue
+	fi
+	if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery \
+		--unrecoverable "$(of_set "${want}" "${RECOVERY_UNRECOVERABLE}")" --diff "${local_files}" "${full_files}"; then
+		compared=$((compared + 1))
+	else
+		failed=$((failed + 1))
+	fi
+	sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
+	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 done
 for want in ${FUZZY_OVERLAYS}; do
 	pair="$(awk -F'|' -v n="${want}" '$1 == n { print $2 "|" $3 }' "${DIR}/overlays.txt" 2>/dev/null || true)"

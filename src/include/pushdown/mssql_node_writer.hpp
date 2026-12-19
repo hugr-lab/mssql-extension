@@ -16,11 +16,13 @@
 
 #include "catalog/mssql_column_info.hpp"
 #include "pushdown/mssql_sql_writer.hpp"
+#include "pushdown/mssql_year_range.hpp"
 #include "query/mssql_identifier.hpp"
 #include "query/mssql_sql_params.hpp"
 
 #include <deque>
 
+#include "duckdb/common/enums/date_part_specifier.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
 #include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -41,10 +43,14 @@
 #include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 
 namespace duckdb {
 namespace mssql {
+
+struct VectorDistanceSql;
+
 namespace node_writer {
 
 //! A SQL Server type whose values `=`, `<` … compare as DuckDB compares the
@@ -62,6 +68,43 @@ ComparableKind KindOf(const MSSQLColumnInfo &column);
 //! A builtin DuckDB type named by a cast target with no modifiers: what the
 //! rewriter's constant folding leaves for `DATE '2024-01-01'`.
 bool BuiltinTypeOf(const TypeExpression &type, LogicalTypeId &out);
+
+//! A constant geometry as the rewriter hands it over (it folds any constant GEOMETRY expression first): WKT text
+//! (`'POINT(1 2)'`), WKB (`X'…'`), `st_geomfromwkb(…)` of one, `CAST(… AS GEOMETRY[(crs)])`, `st_setcrs(…, 'crs')`,
+//! nested. `wkb` its bytes, `crs` the outermost CRS named (empty: none). False for anything else.
+bool ReadSpatialConstant(const ParsedExpression &expr, std::string &wkb, std::string &crs, std::string &why);
+
+//! Spec 094 P2b: a DuckDB name (lowercase) of a spatial predicate the writer sends as the server's method, or
+//! vetoes by name (ST_Crosses).
+bool IsSpatialPredicateName(const std::string &lower_name);
+
+//! Spec 094 P4: a DuckDB name (lowercase) of a spatial function the writer maps (ST_X / ST_Y, ST_IsEmpty,
+//! ST_GeometryType -- the last in a condition only), or vetoes by name (ST_NumPoints, ST_Area, ST_Length: X5).
+bool IsSpatialFunctionName(const std::string &lower_name);
+
+//! A call in DuckDB's own namespace: unqualified, or the rewriter's "system".main -- never a schema's function
+//! of the same name (`dbo.st_x(g)`, a server UDF the writer must not replace with a method).
+bool IsBuiltinCall(const FunctionExpression &fn);
+
+//! #515: a date-part call the writer maps -- year / month / day / hour / minute / second (`dayofmonth` too), or
+//! date_part / datepart with a constant part naming one -- and its argument. False for anything else, a call
+//! qualified by a schema included.
+bool DatePartCallOf(const FunctionExpression &fn, DatePartSpecifier &part, const ParsedExpression *&arg);
+
+//! #515: the argument of `year(x)` / `date_part('year', x)` / `extract(year FROM x)`; false for anything else.
+bool YearCallArgument(const ParsedExpression &expr, const ParsedExpression *&arg);
+
+//! #515: an integer literal (`2026`, `-5`).
+bool IntegerLiteralOf(const ParsedExpression &expr, int64_t &out);
+
+//! Spec 094 P2b: one operand of a spatial predicate -- a geometry / geography column (a geography in its planar
+//! form) or a constant shape (a geometry parameter).
+struct SpatialShape {
+	//! A column's own SQL (the shape as stored) or the constant's parameter / literal.
+	std::string sql;
+	bool is_column = false;
+	bool geography = false;
+};
 
 //! An operand of an expression the writer renders, with what its type rules
 //! need. A constant has no type of its own in the parsed tree -- the binder
@@ -92,6 +135,9 @@ struct Operand {
 	bool orderable = false;
 	//! Never NULL (COUNT): no NULL placement to emulate when ordered.
 	bool not_null = false;
+	//! A window function's value (WriteWindow): under DISTINCT an ORDER BY names it by its alias, since the server
+	//! does not take it written again for its select-list item (145, #710).
+	bool window = false;
 	//! The DuckDB type of the value as a result column, when the writer knows
 	//! it (an aggregate); INVALID leaves it to the server's describe.
 	LogicalType result_type;
@@ -109,6 +155,9 @@ struct Operand {
 	//! `t - 5`, error 8115). A decimal or a double DuckDB computes as the
 	//! server does.
 	bool moves_constant = false;
+	//! Spec 094 P1b: a vector distance (WriteVectorDistance), `sql` its value -- NULL outside the guard -- and this its
+	//! parts, for an ORDER BY key; `approximate` is set too (DQ-1).
+	std::shared_ptr<const VectorDistanceSql> distance;
 };
 
 struct OutputColumn {
@@ -265,13 +314,26 @@ private:
 	bool CheckDistinctOutputs();
 	bool WriteWhere(const SelectNode &node);
 	bool WriteGroupByHaving(const SelectNode &node, const std::string &group_sql);
-	//! ORDER BY, and OFFSET / FETCH when the node has an OFFSET (a LIMIT alone is the select's TOP).
-	bool WriteOrderAndPaging(const SelectModifiers &modifiers);
+	//! The node's ORDER BY into `order_sql`, or (the ORDER BY rule, a vehicle's own node under
+	//! SQLWriterOptions::sort_in_duckdb) none: a key the server orders otherwise leaves the whole ORDER BY and the
+	//! LIMIT / OFFSET to DuckDB (`sorted_here` false, WrittenQuery::sorted_in_duckdb), when every key is a result
+	//! column. Else as WriteOrder.
+	bool WriteOrderOrLeaveIt(const SelectModifiers &modifiers, std::string &order_sql, bool &sorted_here);
+	//! The ORDER BY rule: the 1-based position among the result columns of the column an ORDER BY key names -- a
+	//! position, a result column's name (DuckDB looks there first), or a table column read as a result column.
+	//! False for anything else (an expression); vetoes nothing.
+	bool ResultColumnPosition(const ParsedExpression &key, idx_t &position);
+	//! ORDER BY, and OFFSET / FETCH when the node has an OFFSET (a LIMIT alone is the select's TOP); `ORDER BY …
+	//! OFFSET 0 ROWS` in a nested node, where T-SQL takes an ORDER BY only with TOP / OFFSET (1033).
+	void WritePaging(const SelectModifiers &modifiers, const std::string &order_sql);
 	//! The CROSS links no key equality of WHERE bounds.
 	void CountUnboundedLinks(const SelectNode &node);
 	//! WrittenQuery::gain_uncertain, and its value_divergence and input sizes.
 	void NoteGain(bool limited);
 	void NoteResultFacts();
+	//! A result column whose value the server computes otherwise than DuckDB (a division's NULL for inf / NaN, a
+	//! floating-point aggregate's last bits), here or in the derived table it is carried out of.
+	bool OutputDiverges(const OutputColumn &output) const;
 
 	bool WriteSetOperation(const SetOperationNode &node);
 	//! WriteSetOperation's steps. The T-SQL keyword, spaces around it; a veto for BY NAME and for
@@ -313,6 +375,10 @@ private:
 	//! The FROM of the SQL Server form: the target as [r1], then the sources.
 	bool WriteDmlFrom(const TableRef &target, const std::vector<const TableRef *> &sources, std::string &sql);
 	//! A SET value: computed and typed as DuckDB writes it into the column.
+	//! Spec 093 T6: a constant into a geometry / geography column -- a WKT string, or one cast to GEOMETRY -- as
+	//! a parameter declared as the column's type (an RPC parameter of the UDT, the write kernel's bytes: no cast),
+	//! or, unparameterized, the kernel's bytes as CAST(0x... AS geometry).
+	bool WriteSpatialConstant(const ParsedExpression &expr, const MSSQLColumnInfo &column, std::string &sql);
 	bool WriteSetValue(const ParsedExpression &expr, idx_t column, std::string &sql);
 	//! The WHERE of an UPDATE / DELETE; empty when it has none.
 	bool WriteDmlWhere(const ParsedExpression *condition, std::string &sql);
@@ -383,15 +449,75 @@ private:
 	bool WriteStringAgg(const AggregateCall &call, const Operand &arg, const std::string &filter, Operand &out);
 	//! A window function (spec 079 PR E2): mssql_node_writer_windows.cpp.
 	bool WriteWindow(const WindowExpression &window, Operand &out);
+	//! WriteWindow's steps. Where a window may stand, and the forms the server has none of.
+	bool CheckWindow(const WindowExpression &window);
+	bool WritePartitionBy(const WindowExpression &window, std::string &partition);
+	//! A window's OVER clause as written (" OVER (...)"), and whether it has an ORDER BY and a frame.
+	struct WindowOver {
+		std::string sql;
+		bool ordered = false;
+		bool framed = false;
+	};
+	bool WriteOver(const WindowExpression &window, WindowOver &over);
+	//! By the function's kind: an aggregate OVER; ROW_NUMBER / RANK / DENSE_RANK / NTILE; LAG / LEAD /
+	//! FIRST_VALUE / LAST_VALUE.
+	bool WriteWindowAggregate(const WindowExpression &window, const WindowOver &over, Operand &out);
+	bool WriteRankingWindow(const WindowExpression &window, const WindowOver &over, Operand &out);
+	bool WriteValueWindow(const WindowExpression &window, const WindowOver &over, Operand &out);
 	bool WriteWindowFrame(const WindowExpression &window, std::string &sql);
+	bool WriteFrameBound(const WindowExpression &window, WindowBoundary boundary,
+						 const unique_ptr<ParsedExpression> &expr, bool &rows, std::string &text);
 	//! A node with QUALIFY (PR E2): `SELECT * FROM (<the node, its QUALIFY a
 	//! hidden bit column>) WHERE <it>` with the node's DISTINCT / ORDER BY /
 	//! LIMIT, which DuckDB applies after QUALIFY.
 	bool WriteQualified(const SelectNode &node);
+	//! Under QUALIFY the wrapper's ORDER BY takes a result column's name or position only.
+	bool CheckQualifyOrder(const SelectNode &node);
 	bool WriteQualifyColumn(const SelectNode &node);
 	bool WriteSelectList(const SelectNode &node);
 	//! One select-list item appended to `list`: a *, a column, an integer constant or a computed value.
 	bool WriteSelectItem(const ParsedExpression &item, std::string &list);
+	//! Spec 094 P1b (mssql_node_writer_vectors.cpp). Whether `expr` is a call of a DuckDB vector distance (a name
+	//! check: whether it can be pushed is WriteVectorDistance's).
+	static bool IsVectorDistance(const ParsedExpression &expr);
+	//! A distance of a float32 vector(n) column and a constant FLOAT[n] (or of two such columns): its value, NULL
+	//! outside the guard, which keeps the server's arithmetic where it is DuckDB's (D2). Only where nothing on the
+	//! server computes with it: a result column or an ORDER BY key of the statement's own node (DQ-1).
+	bool WriteVectorDistance(const FunctionExpression &fn, Operand &out);
+	//! One argument: a vector column of this node's FROM (its flat index in `column`), or a constant FLOAT[n] as a
+	//! vector(n) parameter (`column` INVALID, its facts in `facts`).
+	struct DistanceArgument {
+		std::string sql;
+		idx_t column = DConstants::INVALID_INDEX;
+		double max_abs = 0;
+		double norm2 = 0;
+	};
+	bool WriteDistanceArgument(const ParsedExpression &arg, idx_t &dimensions, DistanceArgument &out);
+	//! The FLOAT[n] value of a constant argument, in the form the rewriter leaves it (`CAST(array_value(CAST(0.5 AS
+	//! FLOAT), ...) AS FLOAT[n])`), each element cast to FLOAT as DuckDB casts it; false for any other form.
+	bool VectorConstantOf(const ParsedExpression &arg, idx_t &dimensions, Value &out);
+	//! A distance as a result column, and the hidden copies of its vectors for the rows outside the guard
+	//! (WrittenQuery::restored).
+	bool WriteDistanceItem(const FunctionExpression &fn, std::string &list);
+	//! The hidden columns' select-list items (`CASE WHEN NOT (<guard>) THEN <vector> END AS [name]`), appended after
+	//! the result columns, with their types and names.
+	struct HiddenVector {
+		std::string sql;
+		std::string name;
+		LogicalType type;
+		//! The vector's read alone (`<read> AS [name]`), and the distance result column it restores: the kNN form
+		//! below computes the CASE over the k rows only.
+		std::string read_sql;
+		std::string distance_output;
+	};
+	std::vector<HiddenVector> hidden_vectors_;
+	//! The distance result column the node's one ORDER BY key is (WriteOrderTerm), else empty.
+	std::string ordered_by_distance_;
+	//! A kNN -- TOP (k), its one ORDER BY key a distance result column -- whose hidden vectors are computed over the k
+	//! rows the server chose, not over every row (X8: the guard in their CASE was a third of its CPU):
+	//! `SELECT [x].…, CASE WHEN [x].[d] IS NULL THEN [x].[h] END FROM (SELECT TOP (k) …, <read> AS [h] …) AS [x]
+	//! ORDER BY <its classes over [x]>`. False (the statement untouched) for any other shape.
+	bool WriteKnnOverTop(const SelectModifiers &modifiers);
 	bool WriteStarItem(const StarExpression &star, std::string &list);
 	bool WriteConstantItem(const ParsedExpression &item, std::string &list);
 	bool WriteComputedItem(const ParsedExpression &item, const std::string &alias, std::string &list);
@@ -431,6 +557,75 @@ private:
 	//! Types `constant` from `peer` and renders it. An operand of arithmetic
 	//! keeps its type in literal form too (see the definition).
 	bool BindConstant(const Operand &peer, Operand &constant, bool arithmetic = false);
+	//! The steps of the functions above (mssql_node_writer_values.cpp). ConstantFor by the constant's
+	//! form: a typed literal (`DATE '2024-01-01'`), a string literal, a number.
+	bool TypedLiteralFor(const LogicalType &target, const std::string &peer_name, const ParsedExpression &expr,
+						 Value &out);
+	bool StringLiteralFor(ComparableKind kind, const LogicalType &target, const ParsedExpression &expr, Value &out);
+	bool NumericLiteralFor(ComparableKind kind, const LogicalType &target, const std::string &peer_name,
+						   const ParsedExpression &expr, Value &out);
+	//! WriteValue by the expression's class. A column reference: QUALIFY's select-list alias, a
+	//! correlated column of a node around this one, or a column of the node's own.
+	bool WriteColumnRef(const ColumnRefExpression &ref, Operand &out);
+	const OutputColumn *QualifyAliasOf(const ColumnRefExpression &ref) const;
+	bool WriteQualifyAlias(const OutputColumn &alias, Operand &out);
+	bool ResolveOwnOrOuter(const ColumnRefExpression &ref, idx_t &index, Operand &out, bool &found);
+	bool WriteTableColumn(idx_t index, Operand &out);
+	bool WriteOperands(const vector<unique_ptr<ParsedExpression>> &children, std::vector<Operand> &operands);
+	bool WriteCoalesceOrNullIf(const OperatorExpression &op, Operand &out);
+	bool WriteFunctionValue(const FunctionExpression &fn, Operand &out);
+	bool WriteAggregateCall(const FunctionExpression &fn, AggregateKind aggregate, Operand &out);
+	bool WriteNullIfFunction(const FunctionExpression &fn, Operand &out);
+	//! Unify: what a branch that is not a constant must be beside the peer, and the constants typed from it.
+	bool CheckBranch(const Operand &operand, const Operand &peer);
+	bool CheckStringBranch(const Operand &operand, const Operand &peer);
+	bool BindBranchConstants(std::vector<Operand> &operands, const Operand &peer, bool &typed_constant);
+	//! WriteArithmetic: `-x`, and `+ - * %` with a decimal result's type.
+	bool WriteNegation(const FunctionExpression &fn, const Operand &operand, Operand &out);
+	bool WriteBinaryArithmetic(const FunctionExpression &fn, Operand &left, Operand &right, Operand &out);
+	bool BindArithmeticConstant(const FunctionExpression &fn, Operand &left, Operand &right);
+	bool TypeDecimalSum(const Operand &left, const Operand &right, bool with_constant, Operand &out);
+	bool TypeDecimalProduct(const Operand &left, const Operand &right, bool with_constant, Operand &out);
+	//! WritePredicateImpl by the expression's class.
+	bool WriteConjunction(const ParsedExpression &expr, std::string &sql);
+	bool WriteFunctionPredicate(const FunctionExpression &fn, std::string &sql);
+	//! Spec 094 P2b: a spatial predicate as the server's method, SRID-blind, a geography planar, an invalid shape
+	//! made valid (mssql_node_writer_spatial.cpp).
+	bool WriteSpatialPredicate(const FunctionExpression &fn, std::string &sql);
+	bool WriteSpatialShape(const ParsedExpression &expr, SpatialShape &out);
+	//! Spec 094 P4 (D5, X5): ST_X / ST_Y (NULL where DuckDB raises on a non-point: recorded as a division's NULL is,
+	//! vetoed in a condition) and ST_IsEmpty as values of a geometry / geography column, a curve / FullGlobe NULL.
+	bool WriteSpatialFunction(const FunctionExpression &fn, Operand &out);
+	//! #515: a date part of a date / datetime / smalldatetime / datetime2 column as a value, BIGINT as DuckDB's:
+	//! `CAST(YEAR(x) AS bigint)`, MONTH / DAY, DATEPART(HOUR | MINUTE | SECOND, x) -- not of a date (9810), not of a
+	//! datetimeoffset (the session TimeZone's in DuckDB), not of a datetime2(7) read as TIMESTAMP_NS (#806)
+	//! (mssql_node_writer_dates.cpp).
+	bool WriteDatePart(const FunctionExpression &fn, Operand &out);
+	//! The column a date part takes, with its years; vetoes what WriteDatePart does not take. A datetimeoffset only
+	//! with `zone_context` (its years the session TimeZone's, mssql_session_zone): the range, not a value.
+	bool DatePartColumn(const ParsedExpression &arg, DatePartSpecifier part, Operand &column, YearColumn &years,
+						ClientContext *zone_context);
+	//! #515: the year of `arg` within the spans as a range on the column, its bounds declared as the column is
+	//! (midnight on 1 January, exact there; a datetimeoffset's the instants local midnight is in the session
+	//! TimeZone), so the server seeks an index on it. `written` false when no value of the column's type lies in the
+	//! spans, or a datetimeoffset's year has no single start: the caller writes the function form (vetoed for a
+	//! datetimeoffset). False: vetoed.
+	bool WriteYearSpans(const ParsedExpression &arg, const std::vector<YearSpan> &spans, std::string &sql,
+						bool &written);
+	//! A constant of a declaration the vocabulary does not choose (a year bound): `@pN` or `CAST(literal AS …)`.
+	std::string TypedParameter(const std::string &declaration, const Value &value);
+	//! ST_GeometryType(column) = / <> / IN / NOT IN type names, as a condition: the type from the stored value's WKB
+	//! (STGeometryType() refuses an invalid shape) -- POINT EMPTY by its stored first shape --, the names exactly the
+	//! spatial extension's labels (anything else not sent: DuckDB compares exactly, and answers it).
+	bool WriteGeometryTypeTest(const FunctionExpression &fn, const std::vector<const ParsedExpression *> &names,
+							   bool negated, std::string &sql);
+	//! The relation a spatial predicate's column operand belongs to: false for a column of a node around this one or a
+	//! subquery's result.
+	bool SpatialOperandRelation(const ParsedExpression &expr, idx_t &relation) const;
+	bool WriteOperatorPredicate(const OperatorExpression &op, std::string &sql);
+	bool WriteNot(const OperatorExpression &op, std::string &sql);
+	bool WriteIsNull(const OperatorExpression &op, std::string &sql);
+	bool WriteBitCondition(const ParsedExpression &expr, std::string &sql);
 	//! A column in WHERE / GROUP BY / an expression. One table: its bare
 	//! name. A join: qualified by the relation's own alias, `[r1].[c]`, which no
 	//! user alias or table name can shadow.
@@ -458,16 +653,62 @@ private:
 		return columns_[index];
 	}
 	bool WriteFrom(const TableRef &ref, std::string &sql);
+	//! The steps of FindColumn / ResolveColumn. FindRelation: the relation the
+	//! query names `name`, INVALID_INDEX for none. IsOutOfScope: a relation not
+	//! joined yet where an ON is written, or a SEMI / ANTI join's table outside
+	//! its own condition. IsMergeForbidden: the side a MERGE action's rows do
+	//! not have. ColumnAnswers: whether flat column `index` is one a reference
+	//! to `name` -- of `relation`, or INVALID_INDEX for an unqualified one --
+	//! can mean. VetoUnanswered words FindColumn's -1.
+	idx_t FindRelation(const std::string &name) const;
+	bool IsOutOfScope(idx_t relation) const;
+	bool IsMergeForbidden(idx_t relation) const;
+	bool FindUsingColumn(const std::string &name, idx_t &out) const;
+	bool ColumnAnswers(idx_t index, idx_t relation, const std::string &name) const;
+	int FindColumnIn(idx_t relation, const std::string &name, idx_t &out) const;
+	bool IsSelectAliasOrRowid(const ColumnRefExpression &ref) const;
+	bool VetoUnanswered(const ColumnRefExpression &ref);
+	//! The steps of CollectRelations, by what the FROM holds: a table (or the
+	//! CTE its name means, inlined as a derived table) and a join.
+	bool CheckRelationName(const std::string &name);
+	bool CollectBaseTable(const BaseTableRef &base, std::vector<idx_t> &members);
+	bool CollectTable(const BaseTableRef &base, std::vector<idx_t> &members);
+	bool IsEvaluatedPerRow(const NodeWriter *owner) const;
+	bool CollectCteReference(const BaseTableRef &base, CteEntry &cte, NodeWriter *owner, idx_t index,
+							 std::vector<idx_t> &members);
+	bool CheckJoinShape(const JoinRef &join);
+	bool AnySemi(const std::vector<idx_t> &members) const;
+	void MarkNullable(const std::vector<idx_t> &members);
+	bool CollectJoin(const JoinRef &join, std::vector<idx_t> &members);
+	//! The steps of CollectDerivedNode: the inner writer set up and run, then
+	//! its results as a relation and its columns.
+	void PrepareDerivedWriter(NodeWriter &inner, bool synthetic, NodeWriter *cte_owner, idx_t cte_index,
+							  bool per_row) const;
+	bool WriteDerivedBody(NodeWriter &inner, const QueryNode &node, bool synthetic) const;
+	static std::vector<std::string> GroupKeyNames(const NodeWriter &inner);
+	static std::vector<std::string> DerivedUniqueKey(const NodeWriter &inner);
+	void NoteDerivedFacts(const NodeWriter &inner, const WrittenQuery &inner_out);
+	static Relation DerivedRelation(const std::string &name, const NodeWriter &inner, const WrittenQuery &inner_out);
+	void AppendDerivedColumn(const NodeWriter &inner, const OutputColumn &output);
+	//! The steps of WriteFrom's join: its condition (USING or ON) and the gain
+	//! check's question, whether the link equates a unique key of one side.
+	bool WriteJoin(const JoinRef &join, std::string &sql);
+	bool WriteJoinCondition(const JoinRef &join, idx_t left_first, idx_t right_relation, std::string &condition);
+	bool WriteUsing(const JoinRef &join, idx_t left_first, idx_t right_relation, std::string &condition);
+	bool FindUsingSides(const std::string &name, idx_t left_first, idx_t right_relation, idx_t &left_column,
+						idx_t &right_column);
+	Operand ColumnOperand(idx_t index) const;
+	bool LinkIsBounded(idx_t left_first, idx_t right_relation) const;
 	//! The columns of `relation` that a `*` over the whole FROM lists: all, but
 	//! a USING column of the right side only once (on the left).
 	bool IsHiddenUsingColumn(idx_t index) const;
-	bool WriteOrder(const OrderModifier &order, bool limited, std::string &sql);
+	bool WriteOrder(const OrderModifier &order, std::string &sql);
 	//! WriteOrder's steps for one key. What it names: a table column (`index`), or a value (`computed`,
 	//! `index` INVALID) -- a result column by name or position, a column of the FROM, an expression.
 	bool ResolveOrderKey(const ParsedExpression &key, idx_t &index, Operand &computed);
 	//! Whether the key is a result column the server can name in an ORDER BY under DISTINCT.
 	bool IsNamedResultColumn(idx_t index, const Operand &computed) const;
-	bool WriteOrderTerm(const OrderByNode &node, idx_t index, const Operand &computed, bool limited, bool is_last_key,
+	bool WriteOrderTerm(const OrderByNode &node, idx_t index, const Operand &computed, bool is_last_key,
 						std::string &term);
 	//! A key's direction and NULL placement, the session's defaults filled in.
 	void OrderDirection(const OrderByNode &node, OrderType &type, OrderByNullType &null_order) const;
@@ -495,7 +736,8 @@ private:
 	//! Per flat column: a derived table's column, already read by its node.
 	std::vector<bool> already_read_;
 	//! Per flat column: a derived table's division or floating-point
-	//! aggregate -- a value, never a condition's operand outside its node.
+	//! aggregate -- a value, never a condition's or an aggregate's operand
+	//! outside its node (WriteTableColumn sets the operand's flags from it).
 	std::vector<bool> divergent_of_;
 	//! A USING column's name -> the column an unqualified reference to it
 	//! means: the left side's (USING in a RIGHT / FULL join is vetoed).
@@ -535,6 +777,10 @@ private:
 	bool correlated_ = false;
 	//! The node's LIMIT, -1 without one.
 	int64_t limit_ = -1;
+	//! Spec 094 P2b: the spatial predicates written, which number their derived tables' aliases.
+	idx_t spatial_predicates_ = 0;
+	//! Writing a MERGE (WriteMerge): a spatial predicate's subquery is refused there, as a parsed one is.
+	bool writing_merge_ = false;
 	//! The select list's aliases: a name matching one is DuckDB's alias
 	//! reference, never a correlated column.
 	std::vector<std::string> select_aliases_;

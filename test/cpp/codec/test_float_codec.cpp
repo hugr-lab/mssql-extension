@@ -140,6 +140,23 @@ void TestNanInfRejection() {
 		Value::DOUBLE(ninf_d), LogicalType::DOUBLE, LiteralContext::InsertValues));
 }
 
+// The values FormatSqlLiteral refuses are those ServerHoldsValue says the server cannot hold, so a filter with one
+// stays with DuckDB instead of failing the query (review of #766).
+void TestServerHoldsValue() {
+	std::cout << "Test: ServerHoldsValue -- a float's NaN / infinity is no value of the server's\n";
+	using duckdb::mssql::codec::ServerHoldsValue;
+	CHECK_EQ(ServerHoldsValue(Value::FLOAT(std::numeric_limits<float>::quiet_NaN())), false);
+	CHECK_EQ(ServerHoldsValue(Value::FLOAT(std::numeric_limits<float>::infinity())), false);
+	CHECK_EQ(ServerHoldsValue(Value::DOUBLE(std::numeric_limits<double>::quiet_NaN())), false);
+	CHECK_EQ(ServerHoldsValue(Value::DOUBLE(-std::numeric_limits<double>::infinity())), false);
+	CHECK_EQ(ServerHoldsValue(Value::FLOAT(std::numeric_limits<float>::max())), true);
+	CHECK_EQ(ServerHoldsValue(Value::DOUBLE(-std::numeric_limits<double>::max())), true);
+	CHECK_EQ(ServerHoldsValue(Value(LogicalType::DOUBLE)), true);  // NULL
+	// The temporal arm is datetime::ServerHoldsTemporal's (issue #447).
+	CHECK_EQ(ServerHoldsValue(Value::DATE(duckdb::date_t::infinity())), false);
+	CHECK_EQ(ServerHoldsValue(Value::INTEGER(5)), true);
+}
+
 void TestFormatDdlTypeName() {
 	std::cout << "Test: FormatDdlTypeName CreateTable == CtasCreateTable byte-identity\n";
 
@@ -224,6 +241,7 @@ int main() {
 	TestFormatSqlLiteralDoubleByteIdentity();
 	TestIntegerValuedFloatSuffix();
 	TestNanInfRejection();
+	TestServerHoldsValue();
 	TestFormatDdlTypeName();
 	TestEstimateLiteralSizeUpperBound();
 	TestNullLiteralViaDispatcher();

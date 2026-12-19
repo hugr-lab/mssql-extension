@@ -1,0 +1,159 @@
+
+=== A. versions
+   [('v2.0.1',)] [('08089b16dc',)]
+
+=== B. type changes (D5): ALTER COLUMN SET DATA TYPE on a table with rows in Parquet and inlined
+  -- inlining limit 0 (rows in Parquet)
+     ACCEPTED tinyint -> smallint                UTINYINT -> SMALLINT: before '200', after [(1, '200', 'SMALLINT'), (2, '200', 'SMALLINT')], at v2 [('200', 'UTINYINT')]
+     ACCEPTED tinyint -> int                     UTINYINT -> INTEGER: before '200', after [(1, '200', 'INTEGER'), (2, '200', 'INTEGER')], at v2 [('200', 'UTINYINT')]
+     ACCEPTED smallint -> int                    SMALLINT -> INTEGER: before '-300', after [(1, '-300', 'INTEGER'), (2, '-300', 'INTEGER')], at v2 [('-300', 'SMALLINT')]
+     ACCEPTED int -> bigint                      INTEGER -> BIGINT: before '-2000000000', after [(1, '-2000000000', 'BIGINT'), (2, '-2000000000', 'BIGINT')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> decimal(10,0)               INTEGER -> DECIMAL(10,0): before '-2000000000', after [(1, '-2000000000', 'DECIMAL(10,0)'), (2, '-2000000000', 'DECIMAL(10,0)')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> decimal(12,2)               INTEGER -> DECIMAL(12,2): before '-2000000000', after [(1, '-2000000000.00', 'DECIMAL(12,2)'), (2, '-2000000000.00', 'DECIMAL(12,2)')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> float(53)                   INTEGER -> DOUBLE: before '-2000000000', after [(1, '-2000000000.0', 'DOUBLE'), (2, '-2000000000.0', 'DOUBLE')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> real                        INTEGER -> FLOAT: before '16777217', after [(1, '16777216.0', 'FLOAT'), (2, '16777216.0', 'FLOAT')], at v2 [('16777217', 'INTEGER')]
+     ACCEPTED bigint -> decimal(19,0)            BIGINT -> DECIMAL(19,0): before '9000000000000000000', after [(1, '9000000000000000000', 'DECIMAL(19,0)'), (2, '9000000000000000000', 'DECIMAL(19,0)')], at v2 [('9000000000000000000', 'BIGINT')]
+     ACCEPTED bigint -> float(53)                BIGINT -> DOUBLE: before '9007199254740993', after [(1, '9007199254740992.0', 'DOUBLE'), (2, '9007199254740992.0', 'DOUBLE')], at v2 [('9007199254740993', 'BIGINT')]
+     ACCEPTED decimal(10,2) -> decimal(12,2)     DECIMAL(10,2) -> DECIMAL(12,2): before '12345678.91', after [(1, '12345678.91', 'DECIMAL(12,2)'), (2, '12345678.91', 'DECIMAL(12,2)')], at v2 [('12345678.91', 'DECIMAL(10,2)')]
+     ACCEPTED decimal(10,2) -> decimal(12,4)     DECIMAL(10,2) -> DECIMAL(12,4): before '12345678.91', after [(1, '12345678.9100', 'DECIMAL(12,4)'), (2, '12345678.9100', 'DECIMAL(12,4)')], at v2 [('12345678.91', 'DECIMAL(10,2)')]
+     refused  decimal(10,2) -> decimal(10,4)     DECIMAL(10,2) -> DECIMAL(10,4): Catalog Error: Cannot change type of column "c" from DECIMAL(10,2) to DECIMAL(10,4) - only widening type promotions are allowed
+     ACCEPTED decimal(18,2) -> decimal(19,2)     DECIMAL(18,2) -> DECIMAL(19,2): before '1234567890123456.78', after [(1, '1234567890123456.78', 'DECIMAL(19,2)'), (2, '1234567890123456.78', 'DECIMAL(19,2)')], at v2 [('1234567890123456.78', 'DECIMAL(18,2)')]
+     ACCEPTED decimal(18,2) -> decimal(38,2)     DECIMAL(18,2) -> DECIMAL(38,2): before '1234567890123456.78', after [(1, '1234567890123456.78', 'DECIMAL(38,2)'), (2, '1234567890123456.78', 'DECIMAL(38,2)')], at v2 [('1234567890123456.78', 'DECIMAL(18,2)')]
+     ACCEPTED decimal(4,0) -> decimal(9,0)       DECIMAL(4,0) -> DECIMAL(9,0): before '1234', after [(1, '1234', 'DECIMAL(9,0)'), (2, '1234', 'DECIMAL(9,0)')], at v2 [('1234', 'DECIMAL(4,0)')]
+     ACCEPTED smallmoney -> money                DECIMAL(10,4) -> DECIMAL(19,4): before '214748.3647', after [(1, '214748.3647', 'DECIMAL(19,4)'), (2, '214748.3647', 'DECIMAL(19,4)')], at v2 [('214748.3647', 'DECIMAL(10,4)')]
+     ACCEPTED decimal(10,2) -> float(53)         DECIMAL(10,2) -> DOUBLE: before '12345678.91', after [(1, '12345678.91', 'DOUBLE'), (2, '12345678.91', 'DOUBLE')], at v2 [('12345678.91', 'DECIMAL(10,2)')]
+     ACCEPTED real -> float(53)                  FLOAT -> DOUBLE: before '1.5', after [(1, '1.5', 'DOUBLE'), (2, '1.5', 'DOUBLE')], at v2 [('1.5', 'FLOAT')]
+     ACCEPTED bit -> int                         BOOLEAN -> INTEGER: before 'true', after [(1, '1', 'INTEGER'), (2, '1', 'INTEGER')], at v2 [('true', 'BOOLEAN')]
+     ACCEPTED bit -> tinyint                     BOOLEAN -> UTINYINT: before 'true', after [(1, '1', 'UTINYINT'), (2, '1', 'UTINYINT')], at v2 [('true', 'BOOLEAN')]
+     ACCEPTED date -> datetime2(6)               DATE -> TIMESTAMP: before '2024-02-29', after [(1, '2024-02-29 00:00:00', 'TIMESTAMP'), (2, '2024-02-29 00:00:00', 'TIMESTAMP')], at v2 [('2024-02-29', 'DATE')]
+     ACCEPTED datetime2(3) -> datetime2(7)       TIMESTAMP -> TIMESTAMP_NS: before '2024-02-29 12:34:56.789', after [(1, '2024-02-29 12:34:56.789', 'TIMESTAMP_NS'), (2, '2024-02-29 12:34:56.789', 'TIMESTAMP_NS')], at v2 [('2024-02-29 12:34:56.789', 'TIMESTAMP')]
+     ACCEPTED date -> datetime2(7)               DATE -> TIMESTAMP_NS: before '2024-02-29', after [(1, '2024-02-29 00:00:00', 'TIMESTAMP_NS'), (2, '2024-02-29 00:00:00', 'TIMESTAMP_NS')], at v2 [('2024-02-29', 'DATE')]
+     ACCEPTED datetime2 -> datetimeoffset        TIMESTAMP -> TIMESTAMPTZ: before '2024-02-29 12:34:56', after [(1, '2024-02-29 12:34:56+00', 'TIMESTAMP WITH TIME ZONE'), (2, '2024-02-29 12:34:56+00', 'TIMESTAMP WITH TIME ZONE')], at v2 [('2024-02-29 12:34:56', 'TIMESTAMP')]
+     ACCEPTED date -> datetimeoffset             DATE -> TIMESTAMPTZ: before '2024-02-29', after [(1, '2024-02-29 00:00:00+00', 'TIMESTAMP WITH TIME ZONE'), (2, '2024-02-29 00:00:00+00', 'TIMESTAMP WITH TIME ZONE')], at v2 [('2024-02-29', 'DATE')]
+     refused  datetime2(7) -> datetimeoffset     TIMESTAMP_NS -> TIMESTAMPTZ: Catalog Error: Cannot change type of column "c" from TIMESTAMP_NS to TIMESTAMP WITH TIME ZONE - only widening type promotions are allowed
+     refused  decimal(10,2) -> decimal(11,4)     DECIMAL(10,2) -> DECIMAL(11,4): Catalog Error: Cannot change type of column "c" from DECIMAL(10,2) to DECIMAL(11,4) - only widening type promotions are allowed
+     ACCEPTED time(3) -> time(7)  (same TIME)    TIME -> TIME: before '12:34:56.789', after [(1, '12:34:56.789', 'TIME'), (2, '12:34:56.789', 'TIME')], at v2 [('12:34:56.789', 'TIME')]
+     refused  int -> varchar                     INTEGER -> VARCHAR: Catalog Error: Cannot change type of column "c" from INTEGER to VARCHAR - only widening type promotions are allowed
+     refused  uniqueidentifier -> varchar        UUID -> VARCHAR: Catalog Error: Cannot change type of column "c" from UUID to VARCHAR - only widening type promotions are allowed
+     refused  varchar -> int                     VARCHAR -> INTEGER: Catalog Error: Cannot change type of column "c" from VARCHAR to INTEGER - only widening type promotions are allowed
+     refused  bigint -> int (narrowing)          BIGINT -> INTEGER: Catalog Error: Cannot change type of column "c" from BIGINT to INTEGER - only widening type promotions are allowed
+     refused  datetime2(7) -> datetime2(6)       TIMESTAMP_NS -> TIMESTAMP: Catalog Error: Cannot change type of column "c" from TIMESTAMP_NS to TIMESTAMP - only widening type promotions are allowed
+     refused  binary -> varchar                  BLOB -> VARCHAR: Catalog Error: Cannot change type of column "c" from BLOB to VARCHAR - only widening type promotions are allowed
+  -- inlining limit 100 (rows inlined)
+     ACCEPTED tinyint -> smallint                UTINYINT -> SMALLINT: before '200', after [(1, '200', 'SMALLINT'), (2, '200', 'SMALLINT')], at v2 [('200', 'UTINYINT')]
+     ACCEPTED tinyint -> int                     UTINYINT -> INTEGER: before '200', after [(1, '200', 'INTEGER'), (2, '200', 'INTEGER')], at v2 [('200', 'UTINYINT')]
+     ACCEPTED smallint -> int                    SMALLINT -> INTEGER: before '-300', after [(1, '-300', 'INTEGER'), (2, '-300', 'INTEGER')], at v2 [('-300', 'SMALLINT')]
+     ACCEPTED int -> bigint                      INTEGER -> BIGINT: before '-2000000000', after [(1, '-2000000000', 'BIGINT'), (2, '-2000000000', 'BIGINT')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> decimal(10,0)               INTEGER -> DECIMAL(10,0): before '-2000000000', after [(1, '-2000000000', 'DECIMAL(10,0)'), (2, '-2000000000', 'DECIMAL(10,0)')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> decimal(12,2)               INTEGER -> DECIMAL(12,2): before '-2000000000', after [(1, '-2000000000.00', 'DECIMAL(12,2)'), (2, '-2000000000.00', 'DECIMAL(12,2)')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> float(53)                   INTEGER -> DOUBLE: before '-2000000000', after [(1, '-2000000000.0', 'DOUBLE'), (2, '-2000000000.0', 'DOUBLE')], at v2 [('-2000000000', 'INTEGER')]
+     ACCEPTED int -> real                        INTEGER -> FLOAT: before '16777217', after [(1, '16777216.0', 'FLOAT'), (2, '16777216.0', 'FLOAT')], at v2 [('16777217', 'INTEGER')]
+     ACCEPTED bigint -> decimal(19,0)            BIGINT -> DECIMAL(19,0): before '9000000000000000000', after [(1, '9000000000000000000', 'DECIMAL(19,0)'), (2, '9000000000000000000', 'DECIMAL(19,0)')], at v2 [('9000000000000000000', 'BIGINT')]
+     ACCEPTED bigint -> float(53)                BIGINT -> DOUBLE: before '9007199254740993', after [(1, '9007199254740992.0', 'DOUBLE'), (2, '9007199254740992.0', 'DOUBLE')], at v2 [('9007199254740993', 'BIGINT')]
+     ACCEPTED decimal(10,2) -> decimal(12,2)     DECIMAL(10,2) -> DECIMAL(12,2): before '12345678.91', after [(1, '12345678.91', 'DECIMAL(12,2)'), (2, '12345678.91', 'DECIMAL(12,2)')], at v2 [('12345678.91', 'DECIMAL(10,2)')]
+     ACCEPTED decimal(10,2) -> decimal(12,4)     DECIMAL(10,2) -> DECIMAL(12,4): before '12345678.91', after [(1, '12345678.9100', 'DECIMAL(12,4)'), (2, '12345678.9100', 'DECIMAL(12,4)')], at v2 [('12345678.91', 'DECIMAL(10,2)')]
+     refused  decimal(10,2) -> decimal(10,4)     DECIMAL(10,2) -> DECIMAL(10,4): Catalog Error: Cannot change type of column "c" from DECIMAL(10,2) to DECIMAL(10,4) - only widening type promotions are allowed
+     ACCEPTED decimal(18,2) -> decimal(19,2)     DECIMAL(18,2) -> DECIMAL(19,2): before '1234567890123456.78', after [(1, '1234567890123456.78', 'DECIMAL(19,2)'), (2, '1234567890123456.78', 'DECIMAL(19,2)')], at v2 [('1234567890123456.78', 'DECIMAL(18,2)')]
+     ACCEPTED decimal(18,2) -> decimal(38,2)     DECIMAL(18,2) -> DECIMAL(38,2): before '1234567890123456.78', after [(1, '1234567890123456.78', 'DECIMAL(38,2)'), (2, '1234567890123456.78', 'DECIMAL(38,2)')], at v2 [('1234567890123456.78', 'DECIMAL(18,2)')]
+     ACCEPTED decimal(4,0) -> decimal(9,0)       DECIMAL(4,0) -> DECIMAL(9,0): before '1234', after [(1, '1234', 'DECIMAL(9,0)'), (2, '1234', 'DECIMAL(9,0)')], at v2 [('1234', 'DECIMAL(4,0)')]
+     ACCEPTED smallmoney -> money                DECIMAL(10,4) -> DECIMAL(19,4): before '214748.3647', after [(1, '214748.3647', 'DECIMAL(19,4)'), (2, '214748.3647', 'DECIMAL(19,4)')], at v2 [('214748.3647', 'DECIMAL(10,4)')]
+     ACCEPTED decimal(10,2) -> float(53)         DECIMAL(10,2) -> DOUBLE: before '12345678.91', after [(1, '12345678.91', 'DOUBLE'), (2, '12345678.91', 'DOUBLE')], at v2 [('12345678.91', 'DECIMAL(10,2)')]
+     ACCEPTED real -> float(53)                  FLOAT -> DOUBLE: before '1.5', after [(1, '1.5', 'DOUBLE'), (2, '1.5', 'DOUBLE')], at v2 [('1.5', 'FLOAT')]
+     ACCEPTED bit -> int                         BOOLEAN -> INTEGER: before 'true', after [(1, '1', 'INTEGER'), (2, '1', 'INTEGER')], at v2 [('true', 'BOOLEAN')]
+     ACCEPTED bit -> tinyint                     BOOLEAN -> UTINYINT: before 'true', after [(1, '1', 'UTINYINT'), (2, '1', 'UTINYINT')], at v2 [('true', 'BOOLEAN')]
+     ACCEPTED date -> datetime2(6)               DATE -> TIMESTAMP: before '2024-02-29', after [(1, '2024-02-29 00:00:00', 'TIMESTAMP'), (2, '2024-02-29 00:00:00', 'TIMESTAMP')], at v2 [('2024-02-29', 'DATE')]
+     ACCEPTED datetime2(3) -> datetime2(7)       TIMESTAMP -> TIMESTAMP_NS: before '2024-02-29 12:34:56.789', after [(1, '2024-02-29 12:34:56.789', 'TIMESTAMP_NS'), (2, '2024-02-29 12:34:56.789', 'TIMESTAMP_NS')], at v2 [('2024-02-29 12:34:56.789', 'TIMESTAMP')]
+     ACCEPTED date -> datetime2(7)               DATE -> TIMESTAMP_NS: before '2024-02-29', after [(1, '2024-02-29 00:00:00', 'TIMESTAMP_NS'), (2, '2024-02-29 00:00:00', 'TIMESTAMP_NS')], at v2 [('2024-02-29', 'DATE')]
+     ACCEPTED datetime2 -> datetimeoffset        TIMESTAMP -> TIMESTAMPTZ: before '2024-02-29 12:34:56', after [(1, '2024-02-29 12:34:56+00', 'TIMESTAMP WITH TIME ZONE'), (2, '2024-02-29 12:34:56+00', 'TIMESTAMP WITH TIME ZONE')], at v2 [('2024-02-29 12:34:56', 'TIMESTAMP')]
+     ACCEPTED date -> datetimeoffset             DATE -> TIMESTAMPTZ: before '2024-02-29', after [(1, '2024-02-29 00:00:00+00', 'TIMESTAMP WITH TIME ZONE'), (2, '2024-02-29 00:00:00+00', 'TIMESTAMP WITH TIME ZONE')], at v2 [('2024-02-29', 'DATE')]
+     refused  datetime2(7) -> datetimeoffset     TIMESTAMP_NS -> TIMESTAMPTZ: Catalog Error: Cannot change type of column "c" from TIMESTAMP_NS to TIMESTAMP WITH TIME ZONE - only widening type promotions are allowed
+     refused  decimal(10,2) -> decimal(11,4)     DECIMAL(10,2) -> DECIMAL(11,4): Catalog Error: Cannot change type of column "c" from DECIMAL(10,2) to DECIMAL(11,4) - only widening type promotions are allowed
+     ACCEPTED time(3) -> time(7)  (same TIME)    TIME -> TIME: before '12:34:56.789', after [(1, '12:34:56.789', 'TIME'), (2, '12:34:56.789', 'TIME')], at v2 [('12:34:56.789', 'TIME')]
+     refused  int -> varchar                     INTEGER -> VARCHAR: Catalog Error: Cannot change type of column "c" from INTEGER to VARCHAR - only widening type promotions are allowed
+     refused  uniqueidentifier -> varchar        UUID -> VARCHAR: Catalog Error: Cannot change type of column "c" from UUID to VARCHAR - only widening type promotions are allowed
+     refused  varchar -> int                     VARCHAR -> INTEGER: Catalog Error: Cannot change type of column "c" from VARCHAR to INTEGER - only widening type promotions are allowed
+     refused  bigint -> int (narrowing)          BIGINT -> INTEGER: Catalog Error: Cannot change type of column "c" from BIGINT to INTEGER - only widening type promotions are allowed
+     refused  datetime2(7) -> datetime2(6)       TIMESTAMP_NS -> TIMESTAMP: Catalog Error: Cannot change type of column "c" from TIMESTAMP_NS to TIMESTAMP - only widening type promotions are allowed
+     refused  binary -> varchar                  BLOB -> VARCHAR: Catalog Error: Cannot change type of column "c" from BLOB to VARCHAR - only widening type promotions are allowed
+
+=== C. D3's statements over inlined data, Parquet data, and both
+  inlined  files before step=0; one step == want: True; step snapshot [(3, {'inlined_insert': ['1'], 'inlined_delete': ['1']})]
+           reused key 3 next step: [(3, 'v3', True), (3, 'new3', False)]
+  parquet  files before step=1; one step == want: True; step snapshot [(3, {'tables_inserted_into': ['1'], 'tables_deleted_from': ['1']})]
+           reused key 3 next step: [(3, 'v3', True), (3, 'new3', False)]
+  mixed    files before step=1; one step == want: True; step snapshot [(4, {'inlined_insert': ['1'], 'inlined_delete': ['1']})]
+           reused key 3 next step: [(3, 'v3', True), (3, 'new3', False)]
+
+=== D. two transactions on one lake (D13)
+  inline=0    insert vs insert, same table                        : B committed; A committed  [2 snapshot(s)]
+  inline=0    delete vs insert, same table                        : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    delete vs delete, same table, other rows            : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    head vs head (two no-op steps)                      : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    head + t1 vs head + t2                              : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    applier step vs merge_adjacent_files                : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    applier step vs flush_inlined_data                  : B committed; A committed  [1 snapshot(s)]
+  inline=0    applier insert vs partition ALTER                   : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    applier insert vs COMMENT ON TABLE                  : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=0    applier insert vs table rename                      : B committed; A committed  [2 snapshot(s)]
+  inline=1000 insert vs insert, same table                        : B committed; A committed  [2 snapshot(s)]
+  inline=1000 delete vs insert, same table                        : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 delete vs delete, same table, other rows            : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 head vs head (two no-op steps)                      : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 head + t1 vs head + t2                              : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 applier step vs merge_adjacent_files                : B committed; A committed  [1 snapshot(s)]
+  inline=1000 applier step vs flush_inlined_data                  : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 applier insert vs partition ALTER                   : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 applier insert vs COMMENT ON TABLE                  : B committed; A refused (TransactionContext Error: Failed to commit: Failed to commit DuckLake transaction.)  [1 snapshot(s)]
+  inline=1000 applier insert vs table rename                      : B committed; A committed  [2 snapshot(s)]
+
+=== E. GEOMETRY('OGC:CRS84') through DuckLake (D6)
+  [ok]   inline=0: 
+       describe [('k', 'INTEGER'), ('g', 'GEOMETRY'), ('p', 'GEOMETRY')]
+       rows [(1, 'POINT (30 10)', 'GEOMETRY'), (2, 'POLYGON ((0 0, 1 0, 1 1, 0 0))', 'GEOMETRY')]
+       after re-attach [('k', 'INTEGER'), ('g', 'GEOMETRY'), ('p', 'GEOMETRY')]
+       rows [(1, 'POINT (30 10)', 'GEOMETRY'), (2, 'POLYGON ((0 0, 1 0, 1 1, 0 0))', 'GEOMETRY')]
+  [ok]   inline=1000: 
+       describe [('k', 'INTEGER'), ('g', 'GEOMETRY'), ('p', 'GEOMETRY')]
+       rows [(1, 'POINT (30 10)', 'GEOMETRY'), (2, 'POLYGON ((0 0, 1 0, 1 1, 0 0))', 'GEOMETRY')]
+       after re-attach [('k', 'INTEGER'), ('g', 'GEOMETRY'), ('p', 'GEOMETRY')]
+       rows [(1, 'POINT (30 10)', 'GEOMETRY'), (2, 'POLYGON ((0 0, 1 0, 1 1, 0 0))', 'GEOMETRY')]
+
+=== F. VARIANT and JSON round trips (D6)
+  [ok]   inline=0: 14 values, 2 refused, 0 differ; describe [('k', 'INTEGER'), ('v', 'VARIANT'), ('j', 'JSON')]
+       refused ('12345678901234567890123::HUGEINT', "Invalid Input Error: Type INT128 with value 12345678901234567890123 can't be cast because the value is out of ")
+       refused ('INTERVAL 3 DAY', "Invalid Input Error: Can't convert VARIANT of type 'INTERVAL' to Parquet VARIANT")
+  [ok]   inline=1000: 14 values, 2 refused, 0 differ; describe [('k', 'INTEGER'), ('v', 'VARIANT'), ('j', 'JSON')]
+       refused ('12345678901234567890123::HUGEINT', "Invalid Input Error: Type INT128 with value 12345678901234567890123 can't be cast because the value is out of ")
+       refused ('INTERVAL 3 DAY', "Invalid Input Error: Can't convert VARIANT of type 'INTERVAL' to Parquet VARIANT")
+
+=== G. an encrypted lake: D3's statements, then re-attach
+  [ok]   encrypted lake: rows [(10, 1, 'v4*')]; file trailers [b'PARE']
+
+=== H. ducklake_snapshots().changes for each kind of write (D13)
+  create             {'tables_created': ['main.t']}
+  insert inlined     {'inlined_insert': ['1']}
+  insert parquet     {'tables_inserted_into': ['1']}
+  delete inlined     {'inlined_delete': ['1']}
+  delete parquet     {'inlined_delete': ['1']}
+  update             {'inlined_insert': ['1'], 'inlined_delete': ['1']}
+  partition          {'tables_altered': ['1']}
+  sort               {'tables_altered': ['1']}
+  comment table      {'tables_altered': ['1']}
+  comment column     {'tables_altered': ['1']}
+  add column         {'tables_altered': ['1']}
+  rename column      {'tables_altered': ['1']}
+  type change        {'tables_altered': ['1']}
+  set not null       {'tables_altered': ['1']}
+  drop not null      {'tables_altered': ['1']}
+  set default        {'tables_altered': ['1']}
+  drop column        {'tables_altered': ['1']}
+  rename table       {'tables_created': ['main.t2']}
+  flush inlined      {'tables_deleted_from': ['1'], 'flushed_inlined': ['1']}
+  insert parquet 2   {'tables_inserted_into': ['1']}
+  merge adjacent     (no snapshot)
+  delete many        {'tables_deleted_from': ['1']}
+  rewrite deletes    {'rewrite_delete': ['1']}
+  set option         (no snapshot)
+  drop table         {'tables_dropped': ['1']}
+
+done

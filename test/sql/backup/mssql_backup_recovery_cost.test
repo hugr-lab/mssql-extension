@@ -1,0 +1,94 @@
+# name: test/sql/backup/mssql_backup_recovery_cost.test
+# description: Spec 090 restore mode's cost -- a listing recovers a table only when its status is asked for; a memory limit too small refused by name
+# group: [mssql]
+#
+# Review of #743. No SQL Server is needed.
+# - mssql_backup_tables(…, recovery := true) recovers each table to say fuzzy_status, and for no other column: a
+#   `SELECT table_name` lists the final catalog with no table recovered (each recovery logs at debug level).
+# - With temp_directory off nothing is evicted, so recovery's reservations meet memory_limit itself: the statement
+#   fails with DuckDB's Out of Memory error naming what passed it -- at 10 MB the catalog stage's recovery (the
+#   tail's summary below 9 MB) --, never a crash, and the backup's cache keeps no entry half made: the same scan, the
+#   limit raised, reads the table as RESTORE gives it (100 rows). The committed samples are too small for a limit to
+#   stop the table's own build, or redo by page's buckets, deterministically (a 1 MB window): that path is the same
+#   reservation, its mark cleared and its blocks freed with the spill when it throws (RecoveredTableOf's catch).
+
+require mssql
+
+statement ok
+SET VARIABLE tw = 'test/data/backup/tail_window/tail_window_full.bak';
+
+# First, on an instance that has opened nothing yet.
+statement ok
+SET temp_directory = '';
+
+statement ok
+SET memory_limit = '10MB';
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true);
+----
+<REGEX>:.*Out of Memory.*passes what DuckDB's memory_limit leaves.*
+
+statement ok
+SET memory_limit = '1GB';
+
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true);
+----
+100
+
+# Again, the backup open: the table recovered once more at its bind, as every statement does.
+query I
+SELECT count(*) FROM mssql_backup_scan(getvariable('tw'), 'dbo', 'stale_update', recovery := true);
+----
+100
+
+statement ok
+SET logging_storage = 'memory';
+
+statement ok
+CALL enable_logging(level := 'debug');
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_tables(getvariable('tw'), recovery := true);
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE 'mssql_backup: %recovered (%';
+----
+0
+
+query I
+SELECT count(*) FILTER (fuzzy_status = 'recovered') > 0 FROM mssql_backup_tables(getvariable('tw'), recovery := true);
+----
+true
+
+query I
+SELECT count(*) > 0 FROM duckdb_logs WHERE message LIKE 'mssql_backup: %recovered (%';
+----
+true
+
+statement ok
+CALL disable_logging();
+
+# Spec 090 D11 (2026-12-08): with no memory limit a table's fuzzy status has no page budget, and what judging it
+# holds is reserved as it grows -- the review's repro: a share of no limit was reserved, a scan with fuzzy := 'warn'
+# and a listing's fuzzy_status spun in its reservation. Each answers at once.
+statement ok
+SET memory_limit = '-1';
+
+query I
+SELECT count(*) FROM mssql_backup_scan('test/data/backup/open_tail/open_tail_full.bak', 'dbo', 'changed', fuzzy := 'warn');
+----
+100
+
+query I
+SELECT count(*) FILTER (fuzzy_status <> 'consistent') > 0 FROM mssql_backup_tables('test/data/backup/open_tail/open_tail_full.bak');
+----
+true
+
+query I
+SELECT count(*) > 0 FROM mssql_backup_transactions('test/data/backup/open_tail/open_tail_full.bak') t WHERE len(t.tables) > 0;
+----
+true

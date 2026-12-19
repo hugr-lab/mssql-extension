@@ -1,0 +1,16 @@
+chain_c00_full|chain_c00_full.bak
+chain_c00_log|chain_c00_log.trn
+chain_c01_log|chain_c01_log.trn
+chain_c02_log|chain_c02_log.trn
+chain_c03_diff|chain_c03_diff.bak
+chain_c03_log|chain_c03_log.trn
+chain_c04_log|chain_c04_log.trn
+chain_c05_log|chain_c05_log.trn
+chain_c06_diff|chain_c06_diff.bak
+chain_c06_log|chain_c06_log.trn
+chain_c07_log|chain_c07_log.trn
+chain_c08_log|chain_c08_log.trn
+chain_c09_diff|chain_c09_diff.bak
+chain_c09_log|chain_c09_log.trn
+chain_c10_diff|chain_c10_diff.bak
+chain_c10_log|chain_c10_log.trn

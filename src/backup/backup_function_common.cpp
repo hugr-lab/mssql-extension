@@ -5,10 +5,13 @@
 #include "backup/backup_files.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
+#include "codec/day_ticks.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "tds/encoding/datetime_encoding.hpp"
 #include "utf8proc_wrapper.hpp"
 
@@ -66,16 +69,158 @@ void AddDiffParameter(TableFunction &function) {
 FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const char *function) {
 	std::string text = given;
 	if (text.empty()) {
-		Value value;
-		if (context.TryGetCurrentSetting("mssql_backup_fuzzy", value) && !value.IsNull()) {
-			text = value.ToString();
-		}
+		text = MSSQLSettingString(context, "mssql_backup_fuzzy");
 	}
 	FuzzyMode mode = FuzzyMode::Warn;
 	if (!text.empty() && !ParseFuzzyMode(text, mode)) {
 		throw InvalidInputException("%s: fuzzy '%s' is not 'warn', 'error' or 'ignore'", function, text);
 	}
 	return mode;
+}
+
+void AddRecoveryParameter(TableFunction &function) {
+	function.GetSignature().AddKeywordOnly("recovery", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+}
+
+bool RecoveryParameterOf(ClientContext &context, const named_argument_map_t &named,
+						 const std::vector<std::string> &paths) {
+	auto it = named.find("recovery");
+	if (it != named.end() && !it->second.IsNull()) {
+		return it->second.GetValue<bool>();
+	}
+	return paths.size() == 1 && AttachedRecovery(context, paths.front());
+}
+
+void RequireRecoveryOfLogVersion(const OpenedCatalog &catalog, bool recovery, const std::string &function) {
+	if (!recovery && catalog.opened.backup->IsLogVersion()) {
+		throw InvalidInputException(
+			"%s: the version read is the state at the end of a log backup, read under recovery "
+			"only (recovery := false reads its base's pages, another time's)",
+			function);
+	}
+}
+
+std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
+													  const std::string &what) {
+	BindFiles bound(catalog.Binding());
+	// Built once per opened backup: the copy's whole model only for the build.
+	auto stage = catalog.opened.backup->RecoveredIfBuilt();
+	if (!stage) {
+		stage = StatementRecovered(context, catalog.opened, *WholeModel(catalog, what));
+	}
+	catalog.tables = stage->tables.get();
+	if (catalog.attached_final) {
+		catalog.model = catalog.attached_final;	 // its ATTACH's, filtered as its entries are
+	} else if (catalog.objects || catalog.wants_schema) {
+		// An attached backup's filters kept over the final catalog (an ATTACH without recovery, a call with it).
+		auto model = std::make_shared<CatalogModel>(*stage->model);
+		FilterModel(*model, catalog.objects, catalog.wants_schema);
+		catalog.model = std::move(model);
+	} else {
+		catalog.model = stage->model;
+	}
+	return stage;
+}
+
+RecoveryCoverage CoverageOf(const RecoveredBackup &stage, const RecoveredTable *own, const CatalogTable &t) {
+	RecoveryCoverage coverage;
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		auto u = stage.unrecoverable.find(unit);
+		const bool mine = own && own->unrecoverable.count(unit);
+		if (u != stage.unrecoverable.end() || mine) {
+			const std::string &why = mine ? own->unrecoverable.at(unit) : u->second;
+			coverage.unrecoverable = coverage.unrecoverable.empty() ? why : coverage.unrecoverable;
+			covered = false;
+			continue;
+		}
+		if (!KeepsFromRecovery(stage, unit)) {
+			continue;  // planned, or guarded with no record in the tail: exact as copied (spec 090 PR 4)
+		}
+		auto g = stage.guarded.find(unit);
+		if (g != stage.guarded.end()) {
+			coverage.not_recovered = coverage.not_recovered.empty() ? g->second : coverage.not_recovered;
+		}
+		covered = false;
+	}
+	if (!covered && coverage.unrecoverable.empty() && coverage.not_recovered.empty()) {
+		coverage.not_recovered = "restore mode does not recover an internal table";
+	}
+	return coverage;
+}
+
+const CatalogTable *FindByObject(const CatalogModel &model, int32_t id) {
+	for (const auto &t : model.tables) {
+		if (t.object_id == id) {
+			return &t;
+		}
+	}
+	for (const auto &t : model.indexed_views) {
+		if (t.object_id == id) {
+			return &t;
+		}
+	}
+	return nullptr;
+}
+
+void JudgeAsCopied(RecoveryCoverage &coverage, const CatalogTable *copied, const CatalogTable &final_table) {
+	if (coverage.Covered() || !coverage.unrecoverable.empty()) {
+		return;
+	}
+	if (!copied) {
+		coverage.unrecoverable = "it was made in the backup's log tail, and recovery does not recover it (" +
+								 coverage.not_recovered + "): the backup's copy holds none of it";
+	} else if (!SameDescription(*copied, final_table)) {
+		coverage.unrecoverable = coverage.not_recovered + "; the backup's log tail changed its schema";
+	} else {
+		return;
+	}
+	coverage.not_recovered.clear();
+}
+
+// Whether `a` and `b` describe a table alike for its scan: the same base units and columns (id, name, type, length,
+// precision, scale, collation, computed, sparse). The copy's and the final catalog's description of a table the tail
+// changed no catalog row of are.
+bool SameDescription(const CatalogTable &a, const CatalogTable &b) {
+	// The units as sets: their order is the catalog rows' as read, which a split of sysallocunits in the tail changes.
+	std::vector<uint64_t> units_a = BaseUnitsOf(a), units_b = BaseUnitsOf(b);
+	std::sort(units_a.begin(), units_a.end());
+	std::sort(units_b.begin(), units_b.end());
+	if (units_a != units_b || a.columns.size() != b.columns.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.columns.size(); i++) {
+		const CatalogColumn &x = a.columns[i], &y = b.columns[i];
+		if (x.column_id != y.column_id || x.name != y.name || x.system_type_id != y.system_type_id ||
+			x.user_type_id != y.user_type_id || x.max_length != y.max_length || x.precision != y.precision ||
+			x.scale != y.scale || x.collation_id != y.collation_id || x.is_computed != y.is_computed ||
+			x.is_persisted != y.is_persisted || x.is_sparse != y.is_sparse) {
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string RecoveryStatus(ClientContext &context, const OpenedForStatement &opened,
+						   const std::shared_ptr<const RecoveredBackup> &stage, const CatalogTable &t) {
+	// Honest: recovered (owner 2026-12-06); its verdict alone when the entry keeps it, no pages (step 1.5b).
+	const auto table = StatementRecoveredTable(context, opened, stage, t, false);
+	const RecoveryCoverage coverage = CoverageOf(*stage, table.get(), t);
+	if (!coverage.unrecoverable.empty()) {
+		return "unrecoverable";
+	}
+	return coverage.Covered() ? "recovered" : std::string();
+}
+
+bool RecoveryStatusIsSet(const RecoveredBackup &s, const CatalogTable &t) {
+	bool covered = true;
+	for (uint64_t unit : BaseUnitsOf(t)) {
+		if (s.unrecoverable.count(unit)) {
+			return true;
+		}
+		covered = covered && !KeepsFromRecovery(s, unit);
+	}
+	return covered;
 }
 
 void AddFuzzyParameter(TableFunction &function) {
@@ -97,31 +242,58 @@ std::string FuzzyParameterOf(const named_argument_map_t &named, const char *func
 
 TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail, const PageStore &pages,
 							   const std::vector<uint64_t> &units, const std::string &name, FuzzyMode mode,
-							   const char *function, FuzzinessMemo *memo) {
+							   const char *function, const UnitRecords &records, FuzzinessMemo *memo,
+							   const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return TableFuzziness();
 	}
-	const TableFuzziness fuzzy = memo ? memo->Of(tail, units, pages) : FuzzinessOf(tail, units, pages);
+	const uint64_t budget = OpenedBackup::ShowingPageBudget(context);
+	ReservedBytes memory(BufferManager::GetBufferManager(context), name + "'s fuzzy status");
+	const auto hold = OpenedBackup::ShowingHold(context, memory);
+	TableFuzziness fuzzy;
+	try {
+		fuzzy = memo ? memo->Of(tail, units, pages, records, budget, hold)
+					 : FuzzinessOf(tail, units, pages, records, budget, hold);
+	} catch (FileChangedError &e) {
+		// A file changed under the statement: no page of it answers after that, as everywhere in the reader (review
+		// of #755) -- an error, worded with the function's name, whatever the mode.
+		throw InvalidInputException("%s: %s: %s", function, name, e.what());
+	} catch (FormatError &e) {
+		// The status reads the tail again (its units' records through the map): what fails there is the tail's
+		// failure, worded as CheckStatementFuzzy words it (review of #748: it left with no function's name and failed
+		// a read under 'warn'). A file that changed under the statement is not: it is thrown above.
+		if (mode == FuzzyMode::Error) {
+			throw InvalidInputException(
+				"%s: %s: the backup's log tail is not read, so whether the table is consistent is unknown "
+				"(fuzzy := 'error'): %s",
+				function, name, e.what());
+		}
+		DUCKDB_LOG_WARNING(context, "%s: %s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
+						   name, e.what());
+		return TableFuzziness();
+	}
 	if (fuzzy.Consistent()) {
 		return fuzzy;
 	}
 	const std::string what = StringUtil::Format(
 		"%s is %s in this backup: %u transaction(s) open at its LastLSN changed it (their changes may show), "
 		"%u finished transaction(s) changed pages after their copy (those changes are missing); its rows are "
-		"each page's as the backup copied it",
-		name, fuzzy.Status(), fuzzy.open_transactions, fuzzy.stale_transactions);
+		"each page's as the backup copied it%s",
+		name, fuzzy.Status(), fuzzy.open_transactions, fuzzy.stale_transactions,
+		not_recovered.empty() ? std::string() : " (not recovered: " + not_recovered + ")");
 	if (mode == FuzzyMode::Error) {
 		throw InvalidInputException(
 			"%s: %s. Refused (fuzzy := 'error'); fuzzy := 'warn' reads it anyway, as SQL Server would before "
-			"recovery (spec 090 replays the tail)",
-			function, what);
+			"recovery%s",
+			function, what, not_recovered.empty() ? "; recovery := true reads it as RESTORE gives it" : "");
 	}
 	DUCKDB_LOG_WARNING(context, "%s: %s (fuzzy := 'error' refuses it)", function, what);
 	return fuzzy;
 }
 
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
-						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function) {
+						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
+						 const std::string &not_recovered) {
 	if (mode == FuzzyMode::Ignore) {
 		return;
 	}
@@ -129,6 +301,9 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	const FuzzySummary *tail = nullptr;
 	try {
 		tail = &StatementTail(context, catalog.opened);
+	} catch (FileChangedError &e) {
+		// A file changed under the statement is an error, never a status unknown (review of #755).
+		throw InvalidInputException("%s: %s: %s", function, given, e.what());
 	} catch (FormatError &e) {
 		// The status unknown: refused when the call asks for a consistent table, else said and read.
 		if (mode == FuzzyMode::Error) {
@@ -142,7 +317,8 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 	}
 	if (tail) {
 		CheckFuzzyUnits(context, *tail, *catalog.pages->store, units, name, mode, function,
-						&catalog.opened.backup->Fuzziness());
+						catalog.opened.backup->UnitRecordsOf(context), &catalog.opened.backup->Fuzziness(),
+						not_recovered);
 	}
 }
 
@@ -151,6 +327,8 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 	std::string why;
 	try {
 		tail = &StatementTail(context, opened);
+	} catch (FileChangedError &) {
+		throw;	// the file changed: that is the error, not the page's (review of #755)
 	} catch (FormatError &t) {
 		why = std::string("; the backup's log tail is not read: ") + t.what();
 	}
@@ -163,7 +341,7 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 	throw PendingPageError(
 		"backup: page " + e.page.ToString() +
 			" became live while the backup ran: its content is in the backup's log tail only (a fuzzy "
-			"backup), which is not replayed yet (no copy of its own -- a zero unit, a pad or none -- in a "
+			"backup), replayed only under recovery := true (no copy of its own -- a zero unit, a pad or none -- in a "
 			"backup of one data pass, the page formatted in its tail)",
 		e.store);
 }
@@ -381,9 +559,12 @@ Value VariantDatetime2(const SqlVariant &v, const std::string &what) {
 							  " is a datetimeoffset(7) with a 100 ns digit, which a TIMESTAMP_TZ cannot hold");
 		}
 	}
-	// TIMESTAMP_NS holds about 1677-2262 (int64 nanoseconds): a datetime2(7) value past it -- a
-	// 9999-12-31 sentinel, 0001-01-01 -- is refused by name (D13), where TYPE mssql's read gives NULL.
-	if (v.xtype == 42 && v.scale == 7 && (days > 106750 || days < -106751)) {
+	// TIMESTAMP_NS holds 1677-09-21 00:12:43.145224194 .. 2262-04-11 23:47:16.854775806 (int64 nanoseconds): a
+	// datetime2(7) value past it -- a 9999-12-31 sentinel, 0001-01-01 -- is refused by name (D13), where TYPE mssql's
+	// read gives NULL. The column read's check, cut to the tick (#654: whole days refused both edge days).
+	int64_t nanos = 0;
+	if (v.xtype == 42 && v.scale == 7 &&
+		!codec::DayTicksToFinite(days, units * 100, SECONDS_PER_DAY * 1000000000, nanos)) {
 		throw FormatError("backup: " + what +
 						  " is a datetime2(7) outside 1677-2262, which a TIMESTAMP_NS "
 						  "cannot hold");
@@ -401,7 +582,7 @@ Value VariantDatetime2(const SqlVariant &v, const std::string &what) {
 	if (v.scale <= 6) {
 		return Value::TIMESTAMP(timestamp_t(days * SECONDS_PER_DAY * 1000000 + micros_of_day));
 	}
-	return Value::TIMESTAMPNS(timestamp_ns_t(days * SECONDS_PER_DAY * 1000000000 + units * 100));
+	return Value::TIMESTAMPNS(timestamp_ns_t(nanos));
 }
 
 //! datetime and smalldatetime, both in record form.
@@ -511,14 +692,9 @@ Value SqlVariantValue(const SqlVariant &v, const std::string &what) {
 namespace {
 
 // Why column `c` (called `type` in a reason) is read as its stored bytes for what its type is, or "":
-// a type converted later with the TDS path's, one the reader does not know, or an xtype that is no
-// storage type.
+// a type the reader does not know, or an xtype that is no storage type.
 std::string RawByType(const CatalogColumn &c, const std::string &type) {
 	switch (c.system_type_id) {
-	case XTYPE_SQL_VARIANT:
-		return "sql_variant (its base type, properties and value) is converted later, with the TDS path's";
-	case XTYPE_XML:
-		return "xml (stored as binary XML) is converted to text later, with the TDS path's";
 	case XTYPE_CLR:
 		// A CLR system type is read by its kernel (TypeReading, before this); a user CLR type is opaque by
 		// design (spec 093 § Scope), its bytes on every path.
@@ -528,9 +704,6 @@ std::string RawByType(const CatalogColumn &c, const std::string &type) {
 	}
 	if (c.system_type_name.empty()) {
 		return type + " is a type the reader does not know";
-	}
-	if (c.system_type_name == "json" || c.system_type_name == "vector") {
-		return type + " is converted later, with the TDS path's";
 	}
 	// Only a storage type the record decoder knows is converted: the kernels are keyed by the TDS id the
 	// xtype is passed as, and an xtype that is no storage type (a TDS-only id -- INTN, BITN, the legacy
@@ -590,6 +763,23 @@ ColumnReading TypeReading(const CatalogColumn &c, const TypeForms &forms) {
 		r.type = ClrSystemTypeOf(c, forms);
 		return r;
 	}
+	// Spec 093 T8b: a sql_variant as TYPE mssql reads it, by T1's kernel (its disk form: DescribeSqlVariant).
+	if (c.system_type_id == XTYPE_SQL_VARIANT) {
+		r.type = LogicalType::VARIANT();
+		return r;
+	}
+	// Spec 086 PR 6: a json column's stored binary form decoded (backup_json): JSON, its server's text, as TYPE
+	// mssql reads the column (D7), or under json_as 'variant' a VARIANT.
+	if (IsJsonColumn(c)) {
+		r.type = forms.json_as == JsonAs::Variant ? LogicalType::VARIANT() : LogicalType::JSON();
+		return r;
+	}
+	// Spec 086 PR 4: an xml column's stored MS-BINXML form rendered (codec/xml): VARCHAR, its server's text, as TYPE
+	// mssql reads the column (CAST(x AS nvarchar(max))).
+	if (IsXmlColumn(c)) {
+		r.type = LogicalType::VARCHAR;
+		return r;
+	}
 	const std::string type = c.system_type_name.empty()
 								 ? (c.type_name.empty() ? "type " + std::to_string(c.user_type_id) : c.type_name)
 								 : c.system_type_name;
@@ -599,6 +789,17 @@ ColumnReading TypeReading(const CatalogColumn &c, const TypeForms &forms) {
 		r.note = "its stored bytes, not converted: " + why;
 		return r;
 	};
+	// Spec 093 T8d: a vector as TYPE mssql reads it, FLOAT[n], by T3's kernel over its stored bytes (the
+	// 0xF5 wire value's, V4: DescribeVector); a declaration no vector(n) has, its bytes.
+	if (IsVectorColumn(c)) {
+		std::string vector_why;
+		const uint16_t dimensions = VectorDeclaration(c, vector_why);
+		if (dimensions == 0) {
+			return raw(vector_why);
+		}
+		r.type = LogicalType::ARRAY(LogicalType::FLOAT, dimensions);
+		return r;
+	}
 	std::string why = RawByType(c, type);
 	if (why.empty()) {
 		why = RawByCodePage(c);
@@ -610,9 +811,10 @@ ColumnReading TypeReading(const CatalogColumn &c, const TypeForms &forms) {
 		return raw(why);
 	}
 	try {
-		// datetime2(7) as TIMESTAMP_NS until spec 093 T8 hooks mssql_datetime2_7_as into the backup scan.
+		// A datetime2(7) as the forms say (spec 093 T8c): TIMESTAMP_NS, a value outside 1677-2262 NULL with a
+		// WARNING (RecordStager's TypeNote), or TIMESTAMP, its 100 ns digit truncated -- TYPE mssql's D8.
 		r.type = MSSQLColumnInfo::MapSQLServerTypeToDuckDB(c.system_type_name, c.max_length, c.precision, c.scale,
-														   MSSQLDatetime2Read::Nanoseconds);
+														   forms.datetime2_read);
 	} catch (std::exception &e) {
 		return raw(type + " has no DuckDB type here (" + std::string(e.what()) + ")");
 	}
@@ -632,8 +834,11 @@ ColumnReading ReadingOf(const CatalogColumn &c, const TypeForms &forms) {
 	if (c.is_computed && !c.is_persisted) {
 		return not_readable("a computed column that is not persisted has no stored value");
 	}
-	if (c.is_sparse || c.is_column_set) {
-		return not_readable("a sparse column's value is in the row's sparse vector, read from spec 086");
+	// A sparse column is read from the row's sparse vector (spec 086 PR 3); the column set over them is not
+	// stored -- no physical column, no entry (E24) -- but computed from them, read like a computed column
+	// that is not persisted (owner, 2026-11-24): its columns are read one by one.
+	if (c.is_column_set) {
+		return not_readable("a column set is computed from the sparse columns, not stored; they are read one by one");
 	}
 	return r;
 }
@@ -644,11 +849,8 @@ ColumnState StateOf(const CatalogTable &t, const CatalogColumn &c, const TypeFor
 	auto join = [](const std::string &a, const std::string &b) { return a.empty() ? b : b.empty() ? a : a + "; " + b; };
 	// A value stored off row is read like one in row since spec 085 PR 3 (row-overflow, LOB trees,
 	// text pointers: backup_lob), so where a value lives says nothing about its state.
-	if (c.is_computed && !c.is_persisted) {
+	if ((c.is_computed && !c.is_persisted) || c.is_column_set) {
 		s.state = "not_stored";
-		s.reason = r.note;
-	} else if (c.is_sparse || c.is_column_set) {
-		s.state = "storage_format";
 		s.reason = r.note;
 	} else if (r.raw) {
 		s.state = "stored_bytes";

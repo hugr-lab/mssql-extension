@@ -30,8 +30,15 @@ FROM mssql_backup_info('/backups/sales_full.bak');
 
 - **Full, differential and log backups** (`.bak`, `.trn`), copy-only or not.
 - **Compressed backups**, `MS_XPRESS` (the default `WITH COMPRESSION`) and `ZSTD` (SQL Server 2025).
+- **Any `BLOCKSIZE` from 4 KB to 64 KB** (measured; smaller ones, which a Windows server on 512-byte-sector disks can
+  write, are read by the same rule but not measured): a `BACKUP … TO URL` (Azure Blob, S3) uses 64 KB blocks, a disk
+  backup the disk's sector size. `MAXTRANSFERSIZE`, `BUFFERCOUNT` and `MIRROR TO` copies
+  read alike.
 - **Striped backups** (`BACKUP … TO DISK = 'a.bak', DISK = 'b.bak'`): pass every file of the set,
   as a list or a glob, in any order.
+- **Encrypted backups** (`BACKUP … WITH ENCRYPTION`, AES 128 / 192 / 256 and `TRIPLE_DES_3KEY`) and
+  **backups of a TDE database**, compressed or not, with the certificate's key given as a secret: see
+  [Encrypted and TDE backups](#encrypted-and-tde-backups).
 
 ```sql
 -- A backup striped over two files
@@ -61,11 +68,13 @@ Each of these is refused by name, before any value is returned:
   family: `… is one family of a media set of 2: the families with FamilySequenceNumber 2 are
   missing (give every file of the set)`.
 - **Files of different backups**, or a compressed file mixed with an uncompressed one.
-- **An encrypted backup** (`WITH ENCRYPTION`). Decryption is planned for a later release.
+- **An encrypted or TDE backup whose key no secret holds**, for reading (see
+  [Encrypted and TDE backups](#encrypted-and-tde-backups)); `mssql_backup_info` describes it from what it
+  says in clear, and a history leaves it out with a WARNING.
 - **A file holding more than one backup set** (appended with `NOINIT`), even with `position = 1`;
   and any `position` other than `1`.
-- **A compressed format the reader does not know** (`QAT_DEFLATE`, or an encrypted `ZSTD`
-  backup): refused naming the container's flag word.
+- **A compressed format the reader does not know** (`QAT_DEFLATE`, an encrypted `ZSTD` backup of a TDE
+  database): refused naming the container's flag word.
 - **A database file of a type other than data or log** in the file list (FILESTREAM, full-text):
   refused naming the file id.
 - **A file, filegroup or partial backup**, and its differential (`BACKUP DATABASE … FILEGROUP = …`,
@@ -96,14 +105,143 @@ Each of these is refused by name, before any value is returned:
 | `database_creation_date`, `backup_start_date`, `backup_finish_date` | `TIMESTAMP` | the server's local time, as `RESTORE HEADERONLY` prints them |
 | `media_set_guid`, `family_count`, `family_sequence_number` | `UUID`, `INTEGER`, `INTEGER` | the media set; `family_sequence_number` only when one file is given |
 | `compressed`, `compression_algorithm` | `BOOLEAN`, `VARCHAR` | `MS_XPRESS` or `ZSTD`; NULL for an uncompressed backup |
-| `encrypted`, `encryptor_thumbprint` | `BOOLEAN`, `BLOB` | always false / NULL: an encrypted backup is refused |
+| `encrypted`, `encryptor_thumbprint` | `BOOLEAN`, `BLOB` | `BACKUP … WITH ENCRYPTION`, and the SHA-1 thumbprint of the certificate it was encrypted by (HEADERONLY's EncryptorThumbprint) |
+| `key_algorithm` | `VARCHAR` | the backup's key: `aes_128`, `aes_192`, `aes_256` or `triple_des_3key` (HEADERONLY's KeyAlgorithm); NULL without the key, which alone tells it |
+| `tde`, `tde_thumbprint` | `BOOLEAN`, `BLOB` | a backup of a TDE database, and the thumbprint of the certificate its database encryption key is wrapped by |
 | `has_backup_checksums` | `BOOLEAN` | `BACKUP … WITH CHECKSUM` |
 | `backup_size`, `compressed_size` | `BIGINT` | `BackupSize` / `CompressedBackupSize`; equal for an uncompressed backup; `compressed_size` NULL when the backup does not record it |
 | `page_count` | `BIGINT` | NULL for now |
 | `log_tail_bytes` | `BIGINT` | the bytes of log the backup carries |
-| `consistent`, `open_transactions`, `committed_after_checkpoint`, `rolled_back_after_checkpoint` | `BOOLEAN`, `INTEGER`, `INTEGER`, `INTEGER` | from the backup's log tail (see [A backup taken under writes](#a-backup-taken-under-writes)): no transaction open at the backup's end and none committed or rolled back after its checkpoint; the transactions open, and those committed / rolled back with a row change after the checkpoint (a rolled-back one makes `consistent` false: whether a page copy holds what it undid is the tables' `fuzzy_status`). NULL for a log backup, and with a WARNING when the tail cannot be read whole |
+| `consistent`, `open_transactions`, `committed_after_checkpoint`, `rolled_back_after_checkpoint` | `BOOLEAN`, `INTEGER`, `INTEGER`, `INTEGER` | from the backup's log tail (see [A backup taken under writes](#a-backup-taken-under-writes)): no transaction open at the backup's end and none committed or rolled back after its checkpoint; the transactions open, and those committed / rolled back with a row change after the checkpoint (or extents set after it by a transaction that changed rows: a rolled-back `TRUNCATE` gives its extents back so) (a rolled-back one makes `consistent` false: whether a page copy holds what it undid is the tables' `fuzzy_status`). NULL for a log backup, and with a WARNING when the tail cannot be read whole |
 | `recovery_model` | `VARCHAR` | `FULL`, `BULK_LOGGED` or `SIMPLE` |
-| `files` | `LIST(STRUCT(…))` | the database's files: `logical_name`, `physical_name`, `type` (`data` / `log`), `file_id`, `filegroup_id`, `filegroup_name`, `size_bytes`, `max_size_bytes`, `create_lsn`, `unique_id`, `backup_size_bytes` (NULL for now), `is_present` (FILELISTONLY's IsPresent: the file is in this backup) |
+| `files` | `LIST(STRUCT(…))` | the database's files: `logical_name`, `physical_name`, `type` (`data` / `log`), `file_id`, `filegroup_id`, `filegroup_name`, `size_bytes`, `max_size_bytes`, `create_lsn`, `unique_id`, `backup_size_bytes` (NULL for now), `is_present` (FILELISTONLY's IsPresent: the file is in this backup), `tde_thumbprint` (FILELISTONLY's TDEThumbprint: a TDE database's data files) |
+
+## Encrypted and TDE backups
+
+An encrypted backup and a backup of a TDE database are read with the private key of the certificate that
+protects them, exported from the server once:
+
+```sql
+-- on SQL Server
+BACKUP CERTIFICATE backup_cert TO FILE = '/keys/backup_cert.cer'
+    WITH PRIVATE KEY (FILE = '/keys/backup_cert.pvk', ENCRYPTION BY PASSWORD = '…');
+```
+
+The key reaches the reader only through a DuckDB secret of the type `mssql_backup_key`:
+
+```sql
+CREATE SECRET backup_key (
+    TYPE mssql_backup_key,
+    CERTIFICATE '/keys/backup_cert.cer',
+    PRIVATE_KEY '/keys/backup_cert.pvk',  -- a PVK; or a PFX (PKCS#12), a PEM, or a PKCS#8 DER private key
+    PASSWORD '…',
+    SCOPE '/backups/'                       -- the backups it is for: a path or URL prefix (end it with /)
+);
+SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'dbo', 'orders');
+```
+
+- **Checked when it is created**: the certificate and the key are read (through DuckDB's file system:
+  `s3://` too; or given as base64 with `certificate_data` / `private_key_data`), the key opened with the
+  password and matched to the certificate. A wrong password or another certificate's key fails at
+  `CREATE SECRET`, before any backup is touched. A PFX carries its certificate, so `certificate` may be
+  left out.
+- **Chosen per certificate**: for each certificate a file needs, among the `mssql_backup_key` secrets whose
+  scope matches the file's path and that hold that certificate (by its thumbprint), the one of the longest
+  scope. A file that needs two (a TDE database's backup `WITH ENCRYPTION`) can take each from a secret of
+  its own scope, and a secret holding another certificate never hides one at a shorter scope. A file none of
+  them holds the key of is refused by name — the thumbprint it needs, the secrets that match its path (`N
+  match, none holding it: …`), and the form of the secret that would read it — never decrypted with a secret
+  whose scope does not match.
+- **On every call**: a backup opened before is kept decrypted in DuckDB's cache, and an attached one by its
+  catalog, but each statement asks again that a secret of its scope holds the certificate's key, so a
+  `DROP SECRET` takes effect at the next statement.
+- **A scope is a prefix** of the path as written (`'/backups/'`, not `'/backups'`, which would also match
+  `/backups_old/`); a relative path and an absolute one are different prefixes.
+- The password and the key are redacted in `duckdb_secrets()`; the thumbprint is shown. A `PERSISTENT`
+  secret keeps them on disk, unencrypted, as DuckDB stores every persistent secret.
+
+### Keys kept in a secrets service
+
+A secret can live in a secrets service's storage instead (`CREATE SECRET … IN corp`), so that no certificate or
+key file sits beside DuckDB. [tresor](https://hugr-lab.com/docs/tresor/) serves such storages. Two forms, chosen
+by what the secret holds:
+
+- **The service unwraps the key** (the key never reaches DuckDB). The secret holds the certificates (one per
+  version of the key: `certificate`, or `certificates` as a list of base64 DER) and, as its `PRIVATE_KEY`, the
+  service's reference to the key, `'mint+unwrap://…'`. For each backup the reader sends the service the backup's wrapped
+  key and the certificate's thumbprint, and gets the unwrapped key back. A secret whose private key is a reference is refused in
+  DuckDB's own storages (memory, local file): only a service can compute it.
+- **A key in an EKM provider** (`BACKUP … WITH ENCRYPTION (… SERVER ASYMMETRIC KEY = k)`, or a TDE key encrypted
+  by one, with SQL Server Connector for Azure Key Vault) is read the first way, its key never leaving the vault.
+  It has no certificate: its secret holds `THUMBPRINTS ['<the key's thumbprint>']`, as
+  `SELECT name, thumbprint FROM sys.asymmetric_keys` gives it, and the service's reference to the vault key.
+- **The service delivers the key** and the reader unwraps it itself. The service keeps the certificate and its
+  private key in a store of its own (sealed there: a key a vault or KMS holds non-exportable can be used only the
+  first way), and serves them as the secret's `certificate`,
+  `private_key` (a PVK, PFX, PEM or PKCS#8 DER container, base64) and `password`. The key then reaches DuckDB's
+  memory while the backup is opened, and the secret is read from the service once a statement while its reads ask
+  for it. It is checked against the secret's certificate for the backup, so a key that is
+  not that certificate's, or one served without its certificate, is refused by name.
+
+The reader chooses as for any secret: among the secrets whose scope matches the path and that hold the backup's
+certificate, the one of the longest scope. A service's listing names its secrets without their params, so its
+secrets are read from it by name and judged by the certificates they hold (a caller who may read a secret may see
+it): scope by scope from the longest, and none once one holding the certificate is found.
+- **Kept while open.** The unwrapped key is kept while the backup is open (attached, or in the opened-file
+  cache). Every statement asks again that its secret is still listed, so a revoked grant stops the next
+  statement once the service's listing no longer shows it.
+- **One request per key.** A backup asks once for each key it needs: the backup's key, and a TDE database's
+  key when it has one. The families of a striped set, which carry the same wrapped key, ask once together.
+- **Which backups a service can serve** depends on the key's source. A SQL Server 2019 or 2022 backup is wrapped
+  under PKCS#1 v1.5 (2017 is not measured, and is expected to be the same) and a 2025 backup under RSA-OAEP, and a source that decrypts only one of the two serves
+  only those backups. The service's documentation says which.
+- How the service's answers read: a refusal (no grant, a login that is over) as a permission error, an outage as
+  an IO error worth trying again, a secret whose reference now computes nothing as an invalid input, and an
+  interrupt -- Ctrl-C while the service waits, on a pending login or a grant, as it lists its secrets, fetches one or
+  computes the key -- as DuckDB's interrupt. A refused input
+  and an answer that is no key read as one message, without the service's words. What tresor answers, and when, is
+  in [its reference for an extension](https://hugr-lab.com/docs/tresor/next/reference#for-an-extension) (tresor's
+  next release; its 0.2.0 answers a login that is over at the material fetch as a failure, read here as the one
+  "does not unwrap" message).
+
+Every form measured is read: `WITH ENCRYPTION` under any algorithm, uncompressed or compressed (`MS_XPRESS`,
+`ZSTD`); a TDE database's backup uncompressed (each page decrypted with its database encryption key) or
+compressed; a TDE database's backup `WITH ENCRYPTION` too, under `MS_XPRESS` (two keys: a secret for each
+certificate, at the same scope or each at its own; the same under `ZSTD` has not been seen and is refused by
+name); a database encryption key
+rotated to another certificate (the new certificate's secret reads it). The backup's key is unwrapped with
+RSA-OAEP / SHA-256 (`EncryptorType` `CERTIFICATE_OAEP_256`, SQL Server 2025) or PKCS#1 v1.5 (`CERTIFICATE`,
+2019 and 2022, a TDE database's key too), the latter only under OpenSSL's implicit rejection, so that a crafted
+backup learns nothing from the error. Measured on SQL Server 2019, 2022 and 2025; 2017 is not measured. A TDE
+page that carries a checksum is checked against it once decrypted: a page that does not verify (under another
+key, or damaged) is not read, with a WARNING, and the table's other pages are (`fuzzy := 'error'` refuses it);
+a value stored off row on it is NULL, with a WARNING of its own. A page of a database under `PAGE_VERIFY NONE`
+or `TORN_PAGE_DETECTION` has no checksum, so nothing verifies it.
+
+**Without the key**, `mssql_backup_info` still answers, with what the file says in clear: for an encrypted
+or a compressed TDE backup, `compressed`, `compression_algorithm`, `encrypted`, `encryptor_thumbprint`,
+`tde` and `tde_thumbprint`, every other column NULL, and a WARNING in `duckdb_logs` naming the certificate
+whose key would read the rest. Such a row has `backup_type` NULL, which a row read with its keys never has
+(and its `tde` is the container header's: NULL for a stored, uncompressed backup `WITH ENCRYPTION`, whose
+header names no database encryption key even for a TDE database, so it is not known without the key).
+An uncompressed TDE backup's headers are not encrypted, so it is described whole (`tde` true,
+`compression_algorithm` NULL) whether or not a secret holds its key; the row does not say which. Reading
+its data — `mssql_backup_scan`, `mssql_backup_catalog`, the listings, `ATTACH` — needs the key.
+
+**In a history** (`ATTACH … (history true)`, `mssql_backup_refresh`, `mssql_backup_snapshots` over files, and
+`version :=` / `as_of :=` over files), an encrypted file whose key no secret holds is left out, as a log
+backup is, and named in a WARNING in `duckdb_logs` once per query; the versions are those of the files that
+remain, so their numbers depend on which secrets exist. When no full backup is left because the fulls need a
+key, the error names the first one and its certificate. A refresh after `CREATE SECRET` takes them in.
+
+**A TDE database's log** is encrypted in its backup, and not decrypted yet: such a backup's tables report
+`fuzzy_status = 'unknown'` (read with a WARNING; `fuzzy := 'error'` refuses them), `mssql_backup_info`'s
+`consistent` is NULL, and `mssql_backup_transactions` / `mssql_backup_transaction_records` refuse it by name.
+
+A PFX protected by RC2 / RC4 (an old Windows export) is refused at `CREATE SECRET`: export it again with AES
+(`openssl pkcs12 -export -keypbe AES-256-CBC -certpbe AES-256-CBC`). A backup encrypted by an asymmetric key
+held in an EKM provider has no exportable key: only a secrets service that reaches the provider's vault reads it
+(see *Keys kept in a secrets service*).
 
 ## Tables and views
 
@@ -135,14 +273,15 @@ SELECT schema_name, view_name, definition FROM mssql_backup_views('/backups/sale
 | `parent_object_id` | `INTEGER` | an internal table's parent (a queue, the table of an XML index), else NULL |
 | `shape` | `VARCHAR` | `heap`, `clustered` or `columnstore` |
 | `compression` | `VARCHAR` | `none`, `row`, `page`, `columnstore`, `columnstore_archive` (`level n` for a level the reader does not name); `mixed` when partitions differ |
-| `partition_count`, `row_count` | `INTEGER`, `BIGINT` | the row count the catalog keeps (`sys.partitions.rows`); NULL when a partition's count is negative (an upgraded database can hold one until `DBCC UPDATEUSAGE`). For a clustered columnstore it includes the delta stores the tuple mover has not dropped yet, as SQL Server 2022 counts them (2025 does not); exact once columnstores are read |
+| `partition_count`, `row_count` | `INTEGER`, `BIGINT` | the row count the catalog keeps (`sys.partitions.rows`); NULL when a partition's count is negative (an upgraded database can hold one until `DBCC UPDATEUSAGE`). For a clustered columnstore it is its rowgroups' rows: the compressed rowgroups' less the rows their delete bitmaps delete, and the open and closed delta stores' (not the tombstones a REORGANIZE leaves until the tuple mover drops them, which `sys.partitions.rows` counts on SQL Server 2022) |
 | `created`, `modified` | `TIMESTAMP` | `sys.tables.create_date` / `modify_date` |
-| `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (a clustered columnstore, for now; ROW and PAGE compression are read) |
-| `fuzzy_status`, `open_transactions`, `stale_transactions` | `VARCHAR`, `INTEGER`, `INTEGER` | `consistent`, `stale`, `dirty` or `stale+dirty` (see [A backup taken under writes](#a-backup-taken-under-writes)); the transactions whose open changes the table's page copies hold, and those whose finished changes they lack |
-| `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, or for now `BLOB`, its stored bytes, for `sql_variant`, `xml`, `vector` and `json`, which a later release converts, and for a user CLR type), `decodable` (false only for a column the scan cannot read: a computed one not persisted, a sparse one), `reason` (why a column is not converted or not readable) |
+| `decodable`, `reason` | `BOOLEAN`, `VARCHAR` | whether `mssql_backup_scan` reads the table, and why not (ROW and PAGE compression and clustered columnstores are read) |
+| `fuzzy_status`, `open_transactions`, `stale_transactions` | `VARCHAR`, `INTEGER`, `INTEGER` | `consistent`, `stale`, `dirty` or `stale+dirty` (see [A backup taken under writes](#a-backup-taken-under-writes)); the transactions whose open changes the table's page copies hold, and those whose finished changes they lack. Under `recovery := true`: `recovered` or `unrecoverable`, `0`, `0` |
+| `raw_status` | `VARCHAR` | the table's status before recovery -- `fuzzy_status` without it --, so a recovered table still says whether the backup's log tail changed it after its copy |
+| `columns` | `LIST(STRUCT(…))` | `column_id`, `name`, `sql_type` (as T-SQL declares it, e.g. `nvarchar(40)`), `type_schema` (the schema of the column's type: `sys` for a system type, the one an alias or CLR type was created in), `system_type_id`, `max_length`, `precision`, `scale`, `collation`, `code_page`, `is_nullable`, `is_identity`, `is_computed`, `is_sparse`, `duckdb_type` (the type the scan returns: the one `TYPE mssql` reads the column as, with `mssql_catalog_native_types` off -- a plain `VARCHAR` for a string --, a `FLOAT[n]` for a `vector(n)`, or for now `BLOB`, its stored bytes, for `xml`, which a later release converts, and for a user CLR type), `decodable` (false only for a column the scan cannot read: a computed one not persisted, and a sparse table's column set, `COLUMN_SET FOR ALL_SPARSE_COLUMNS`, whose sparse columns are read one by one), `reason` (why a column is not converted or not readable) |
 | `allocation_units` | `LIST(STRUCT(…))` | the table's allocation units: `au_id`, `type` (`IN_ROW_DATA`, `LOB_DATA`, `ROW_OVERFLOW_DATA`), `rowset_id`, `index_id`, `partition_number`, `compression`, `filegroup_id`, `first_page`, `root_page`, `first_iam_page`, `live_pages` (NULL for now) |
 | `partitioning` | `STRUCT(…)` | for a partitioned table (NULL on a filegroup): `function_name`, `scheme_name`, `column_name`, `column_id`, `parameter_type`, `range_right`, `boundaries` (a list of `VARIANT`s in the parameter's type, in boundary order; a NULL boundary is a NULL element), `destinations` (the filegroup of each partition), `next_used`, and `reason` when the reader cannot give it exactly (the boundaries are then NULL, never a partial list; the destinations and `next_used` are still given when only a boundary's value could not be read). The table's rows are read either way |
-| `partitions` | `LIST(STRUCT(…))` | every partition: `partition_number`, `rows`, `compression`, `filegroup` |
+| `partitions` | `LIST(STRUCT(…))` | every partition: `partition_number`, `rows`, `compression`, `filegroup`, and a clustered columnstore's `rowgroups` (each `rowgroup_id`, `state` -- `invisible`, `open`, `closed`, `compressed`, `tombstone` --, `rows`, and `delta_store`, an open, closed or tombstone rowgroup's delta store rowset); empty for any other table |
 
 `mssql_backup_schemas(path)` lists the database's schemas as `sys.schemas` does (the system schemas
 and the roles' included): `schema_id`, `schema_name`, and the `table_count` and `view_count` of the
@@ -159,14 +298,12 @@ The states:
 | state | meaning |
 |---|---|
 | `converted` | read as `duckdb_type` |
-| `stored_bytes` | read as its stored bytes (`BLOB`): a type whose conversion comes later (`sql_variant`, `xml`, `vector`, `json`), and a user CLR type, opaque by design |
-| `not_stored` | a computed column that is not persisted: it has no stored value |
-| `storage_format` | a sparse column or a column set: its value is in the row's sparse vector, read in a later release |
+| `stored_bytes` | read as its stored bytes (`BLOB`): a `vector` declared as no vector is (its reason says how), and a user CLR type, opaque by design |
+| `not_stored` | a computed column that is not persisted, or a column set: it has no stored value (a column set's sparse columns are read one by one) |
 
 A value stored off row -- `text` / `ntext` / `image`, a MAX type's long value, a value pushed off a
 row past 8,060 bytes -- is read like one in row, so it has no state of its own. The `schema` and
-`table` arguments are matched as stored (a name that is not there lists nothing). A column's state is its own: a table that `mssql_backup_tables` says is not read (a
-columnstore, for now) keeps its columns' states and says so in each
+`table` arguments are matched as stored (a name that is not there lists nothing). A column's state is its own: a table that `mssql_backup_tables` says is not read keeps its columns' states and says so in each
 `reason`, so a query for what will not be read asks for both:
 
 ```sql
@@ -235,11 +372,28 @@ is NULL with one WARNING per column; `geometry_as := 'wkb'` (ISO WKB, the curves
 `'native'` (the stored bytes), on the call or as an ATTACH option, reads them, as `TYPE mssql`'s ATTACH
 option does. A value whose stored bytes cannot be read as its type (a damaged page) is NULL with one
 WARNING per column too, its row read; `mssql_backup_transaction_records` keeps such a row image as its
-bytes. A type whose conversion comes in a later release -- `sql_variant`, `xml`, `vector`,
-`json` -- and a user CLR type are returned as their stored bytes, a `BLOB`; no column is refused for
-its type. A column the scan cannot read -- a computed column that is not persisted (no
-stored value) or a sparse column -- is left out of `SELECT *`; a query that names it is refused,
-with the reason (`mssql_backup_tables.columns`).
+bytes. A `sql_variant` is a `VARIANT`, each value in its own base type, as `TYPE mssql` reads it (a
+string under a collation with no code page here, its bytes, with one WARNING per column). A `datetime2(7)`
+is a `TIMESTAMP_NS`, as `TYPE mssql` reads it by default: a value outside 1677–2262 (a temporal table's
+period end, 9999-12-31, say) is NULL with one WARNING per column, its row read; `datetime2_7_as :=
+'timestamp'`, on the call, as an ATTACH option or as the `mssql_datetime2_7_as` setting, reads the column
+as a `TIMESTAMP` over 0001–9999, the 100 ns digit truncated. A `vector(n)` of SQL Server 2025, float32 or float16, is read as a
+`FLOAT[n]`, as `TYPE mssql` reads it; a value that is no vector of the declared shape is NULL with one
+WARNING per column, its row read. A SQL Server 2025 `json` column is
+decoded from the binary form it is stored in: a `JSON` holding the server's own text (what
+`CAST(j AS nvarchar(max))` gives, as `TYPE mssql` reads the column), or under `json_as := 'variant'` (on
+the call or as an ATTACH option) a `VARIANT` -- the one DuckDB's `CAST(text AS JSON)::VARIANT` gives, an
+integer `UBIGINT` / `BIGINT`, any other number `DOUBLE`, its keys sorted (the document is rendered as text first, to
+check it, then built from the stored form); a value
+that is no json document is NULL with one WARNING per column. An `xml` column, typed or not, is rendered from
+the binary XML it is stored in to the text the server gives for `CAST(x AS nvarchar(max))`, a `VARCHAR` as
+`TYPE mssql` reads it: `<a/>` for an empty element, the server's escapes, a typed value in its canonical form
+(`1.5`, `1.0E300`, `2024-01-02T03:04:05Z`); a value in a form the reader has not seen measured is NULL with
+one WARNING per column. A user CLR type is returned as its stored bytes, a `BLOB`; no column is refused for
+its type. Sparse columns are read like the others, from the row's sparse vector. A column the scan
+cannot read -- a computed column that is not persisted, or a column set (neither has a stored value; a
+column set's sparse columns are read one by one) -- is left out of `SELECT *`; a query that names it is
+refused, with the reason (`mssql_backup_tables.columns`).
 
 Values stored off row are read like the others: `text` / `ntext` / `image`, a `varchar(max)` /
 `nvarchar(max)` / `varbinary(max)` / `xml` value too long for its row, and a value a row past 8,060
@@ -248,6 +402,15 @@ SQL Server stored it in and checked as it is: every piece holds at least the byt
 says it does, lies in the partition's own LOB or row-overflow pages, and is used once. A value is
 reserved before it is read, within half of `max_memory` (below); one of a mebibyte or more is copied
 or decoded straight into its result.
+Over object storage a value of three of DuckDB's cache blocks or more (6 MiB by default) has its pieces
+fetched side by side before it is assembled -- a page's `varchar(max)` / `nvarchar(max)` / `varbinary(max)`
+values together; a `text`, `ntext` or `image` value alone -- a window at a time (up to
+128 MiB, each thread's a share of a sixteenth of `memory_limit`), its tree read a level a round;
+a clustered columnstore's segments and dictionaries too. Not under `max_threads := 1`, DuckDB's `threads` at 1, for a
+local file, for a file whose reads DuckDB's file cache does not keep, or for a compressed or encrypted backup under
+`strict_layout` (its chain is walked from its start). Under `max_threads := 1` or `threads` at 1 a backup in object
+storage is read one request at a time: a read DuckDB would fetch as several of its cache blocks side by side is
+fetched a block at a time.
 
 An indexed view is read the same way: `mssql_backup_scan(path, schema, view)` returns the rows its
 unique clustered index stores (`_mssql_rid` its clustered key), the rows `SELECT … WITH (NOEXPAND)`
@@ -282,13 +445,23 @@ Four virtual columns, which `SELECT *` leaves out:
 A ROW- or PAGE-compressed table, or partition, is read like an uncompressed one: the same values, the
 same `_mssql_rid`; a PAGE page's values are rebuilt from its anchor record and dictionary, so a row reads
 alike on any page, and its changes between two backups (`mssql_backup_table_changes`) are compared by
-value, not by its compressed bytes -- a table rebuilt whole is no change. Refused by name, for now: a
-table with a clustered columnstore index
-(see `mssql_backup_tables.reason`); a column the scan cannot read, when it is named (above); a
+value, not by its compressed bytes -- a table rebuilt whole is no change. A table with a clustered columnstore index
+is read too (its compressed rowgroups column by column, its delta stores as rowstore, its delete bitmaps applied;
+`mssql_backup_table_changes` refuses it by name, for now), within `max_memory`: a rowgroup's segment of more than
+64 KiB is read a window at a time, a smaller one whole, and a dictionary its rowgroups share is decoded once.
+Each chunk reserves what the task's reader holds; between the scan's calls the reader keeps it, at most what its last
+chunk reserved, unreserved. Under `fuzzy := 'warn'` a segment's page that is pending in the backup's copy gives the
+rowgroup's rows before it and passes over the rest of the rowgroup. Refused by name: a column the scan
+cannot read, when it is named (above); a
 value stored off row that cannot fit in half of `max_memory` even with nothing else of the scan
 held, or in DuckDB's memory (named by its row's `_mssql_rid`, its page and slot, and its columns and
 sizes), or whose stored pieces do not form its tree. A backup taken under writes is read as its data pages hold it, which may differ
 from what `RESTORE` makes of it by replaying the log tail: each table says whether it does (next section).
+
+A query's filters skip a clustered columnstore's compressed rowgroups that cannot hold a row they pass: a filter on one
+column -- a comparison, a range, `IN` -- against each rowgroup's segment's minimum and maximum, for the numeric, date
+and time columns (not strings; `IS NULL` skips none). The filters are still applied to every row read, so the rows are the
+same; the rowgroups skipped are not read nor decoded (`duckdb_logs` says how many, at the INFO level).
 
 The oracle lane restores every fixture backup of SQL Server 2017 to 2025 and compares each table's
 rows with `mssql_backup_scan`'s, both ways, through `TYPE mssql`.
@@ -298,8 +471,8 @@ rows with `mssql_backup_scan`'s, both ways, through `TYPE mssql`.
 A backup of a database that was being written holds each page as it was when the backup copied it,
 written by transactions finished or not, and the log from its checkpoint to its end (its *tail*). `RESTORE … WITH RECOVERY`
 replays that log: it redoes what was committed after the pages were copied and undoes what was still
-open. This reader does not replay it (yet). It reads the tail and says, table by table, where its rows
-can differ from the restored database's:
+open. By default this reader does not replay it: it reads the tail and says, table by table, where its rows
+can differ from the restored database's (`recovery := true` replays it: [below](#reading-a-table-as-restore-gives-it)):
 
 - `dirty`: a transaction still open at the backup's end changed the table, and the copies of its
   pages hold that change (`RESTORE` undoes it);
@@ -334,7 +507,8 @@ What a function that reads a table's rows does with one that is not consistent i
 parameter, else the `fuzzy` option of `ATTACH … (TYPE mssql_backup)`, else the `mssql_backup_fuzzy`
 setting. `mssql_backup_scan` and an attached backup's tables take it; so do
 `mssql_backup_table_changes` / `_insertions` / `_deletions` (each of the two states' tables is checked
-against its own backup's tail) and `mssql_backup_catalog` (the base table it reads):
+against its own backup's tail; under `recovery` there is nothing to check: both states are what RESTORE gives)
+and `mssql_backup_catalog` (the base table it reads):
 
 | `fuzzy` | |
 |---|---|
@@ -357,15 +531,102 @@ A scan's WARNING is logged once each time the statement runs. The summary of the
 the next statement is given the same reason (unless the file changed under the read).
 
 A page the database took into use while the backup ran has no copy in the data the backup carries: its
-content is only in the backup's log tail, which the reader does not replay yet. Its table is never
+content is only in the backup's log tail, which a scan replays only under `recovery := true`. Its table is never
 `consistent`. Its other pages are read as for any table that is not -- what was committed when the
 backup began is in them -- and the page is passed over: with a WARNING naming it under `'warn'`,
 silently under `'ignore'`; `'error'` refuses the table by name. A value stored off row (a `varchar(max)`
 past the row, say) on such a page is read as NULL and its row read, with a WARNING of its own under
-`'warn'`. `RESTORE` holds its rows and values, and so will the reader once it replays the tail.
+`'warn'`. `RESTORE` holds its rows and values, and so does a scan with `recovery := true`.
 `mssql_backup_catalog` passes such a page over in the same way. The change listing does not, whatever
 `fuzzy` says: a row moved onto a page it skipped would read as deleted, so it refuses the table and
 names the page.
+
+### Reading a table as RESTORE gives it
+
+`recovery := true` (or the `recovery` option of `ATTACH … (TYPE mssql_backup)`) reads a full backup's tables as
+`RESTORE … WITH RECOVERY` gives them: the backup's own log tail is redone over its page copies -- every change made
+after a page was copied, by transactions committed, rolled back or still open -- and then the transactions still open
+at the backup's end are undone. A bulk load logged as page images, pages taken into use or freed while the backup ran,
+a rollback's undo and an open transaction's rows are all given as `RESTORE` gives them. A recovered table has no
+fuzzy status to act on: `fuzzy :=` applies only to a table recovery cannot make exact.
+
+```sql
+SELECT count(*) FROM mssql_backup_scan('/backups/busy.bak', 'dbo', 'orders', recovery := true, fuzzy := 'error');
+
+ATTACH '/backups/busy.bak' AS busy (TYPE mssql_backup, recovery true);
+SELECT count(*) FROM busy.dbo.orders;
+```
+
+The oracle lane compares every recovered table with a `RESTORE` of the same backup, row for row and with each heap
+row's `_mssql_rid` equal to its `%%physloc%%`: backups taken while three sessions committed, one transaction stayed
+open (a savepoint's changes rolled back inside it) and rows were bulk loaded, rolled back, truncated and rebuilt. A
+log tail that was not read whole -- one with no record at its checkpoint, or ending short of the backup's end -- is
+not recovered: the scan is refused, naming it.
+
+DDL made while the backup ran is recovered too: the catalog is recovered first, so every table is read in the schema
+`RESTORE` gives it -- a table created by a transaction the tail commits is there, one dropped is not, a renamed one has
+its new name, an `ALTER TABLE` its new columns (a `DESCRIBE` shows them), a `TRUNCATE`, an index rebuilt or a partition
+switched as they are at the backup's end; a DDL left open or rolled back is undone. The tail is then read at bind, once
+per opened backup. The listings (`mssql_backup_tables`, `_columns`, `_views`, `_schemas`) take `recovery :=` too and
+list that catalog (`fuzzy_status` is then `recovered` or `unrecoverable` for a table recovery covers), and
+`mssql_backup_schema_changes(path, recovery := true)` lists what the tail's committed DDL changed -- the backup's copy
+against what `RESTORE` gives:
+
+```sql
+SELECT change_type, schema_name, name, column_name, sql_type, old_sql_type
+FROM mssql_backup_schema_changes('/backups/busy.bak', recovery := true) WHERE NOT is_ms_shipped;
+```
+
+Over an attached backup's name (`bk.schema_changes()`, `bk.tables()`, `mssql_backup_scan('bk', …)`) every function
+takes the ATTACH's `recovery` unless its own `recovery :=` says otherwise.
+
+A table recovery cannot make exact is *unrecoverable*, with the reason, and the other tables are recovered; under
+`fuzzy := 'error'` a scan of it is refused by name, under `'warn'` it is read as the backup copied it -- in the schema
+the copy holds -- with a WARNING. That is a table:
+
+- whose catalog rows recovery cannot make exact (a catalog table's record it cannot apply, a layout it does not read);
+- that recovery does not cover (below) and whose schema the tail changed: as copied it is not what `RESTORE` gives;
+- where a transaction still open at the backup's end deleted a row whose ghost is gone -- or was taken by a row of
+  the same key in another case or with trailing spaces --, and the clustered key has a string or `sql_variant` column:
+  undo puts such a row back in the index's order, and a collation's order is not reproduced. Every other key form is
+  undone by its key -- variable-length, a non-unique index's uniquifier, nullable, descending, bit, and every fixed
+  type in the server's order;
+- whose tail holds what recovery cannot apply or undo exactly: an operation of unknown effect on its rows, a page
+  split under way at the backup's end, a record that does not fit its page, a changed page the backup holds no copy
+  of, a copied record that does not read, a PFS record outside its page's interval, or a change by a transaction with
+  no `BEGIN` in the tail and no end.
+
+Under `fuzzy := 'ignore'` an unrecoverable table is read as copied with no WARNING: `'ignore'` asks not to be told.
+
+`ATTACH … (TYPE mssql_backup, recovery true)` recovers the tail at the ATTACH, so a backup whose tail cannot be
+recovered at all (a differential, a log backup, a log that does not read) is refused there, with why; attached without
+`recovery` it is read as copied.
+
+A database with accelerated database recovery (ADR), `READ_COMMITTED_SNAPSHOT` or snapshot isolation on writes version
+tags into its rows; recovery of such a database has not been measured yet and is not refused: compare a table with a
+`RESTORE` before relying on it.
+
+A table recovery does not cover yet -- a PAGE-compressed table, a clustered columnstore whose delete bitmap the tail changed -- is read as the
+backup copied it, in the copy's schema (an attached backup's entry describes it so), which is exact when the tail did
+not change it: its status above decides, as without `recovery`, and a refusal under `fuzzy := 'error'` says why it was
+not recovered. The catalog's own tables are recovered first. One recovery cannot make exact is read as copied when it
+is one of those that say how a table is stored (the tables its changes touch are then unrecoverable, as above); any
+other refuses the whole recovery with why, where the final catalog reads it, rather than mix its copied rows into the
+catalog.
+
+A differential (`diff :=`, or a history's version that is one) is recovered as `RESTORE` of the pair gives it -- the
+full `WITH NORECOVERY`, the differential `WITH RECOVERY` --: the differential's own tail over the pages the pair
+holds, the transactions open at its end undone (the full's tail needs no redo: every page it changed is the
+differential's copy). A log backup holds no pages and is not recovered. The tail is read once per backup while the backup stays open (the opened-file cache or an
+`ATTACH`), and what is kept of it is where to read again, not copies of what the backup holds: the catalog is recovered
+first, at the first statement that binds under `recovery` or at the `ATTACH`, then each table alone, from its own log
+records, when a statement first binds it -- a table nobody reads is never recovered. An `ATTACH … (recovery true)`
+recovers at once only the tables whose schema the tail changed (to describe them as they are read); a listing under
+`recovery` (`mssql_backup_tables`, `bk.tables()`) recovers every table it lists, to say each one's status. What recovery holds
+counts against `memory_limit`.
+Under an `ATTACH … (recovery true)` the scans, the listings (`bk.tables()` and its `fuzzy_status`), `bk.schema_changes()`
+and the row change listing (`bk.table_changes()`, [below](#row-changes)) read the recovered catalog
+and pages; the log listing reads the backup's copies.
 
 ### The log a backup carries
 
@@ -386,9 +647,12 @@ FROM mssql_backup_transaction_records('/backups/busy.bak') WHERE transaction_sta
 `name` (`user_transaction`, `UPDATE`, a name given to `BEGIN TRANSACTION`), `status` (`open`,
 `committed`, `rolled back`, or `no begin`: in a data backup's tail the system's work, in a log backup also
 a transaction begun in an earlier log), `begin_lsn`, `end_lsn`, `records`,
-`row_operations`, `after_checkpoint` (a row changed after the backup's checkpoint), and `tables`, each
-with its `schema_name`, `table_name`, `index_id`, `allocation_unit`, the `pages` it changed and its
-`effect` (`dirty`, `stale`, or NULL when the page copies are what `RESTORE` gives).
+`row_operations`, `after_checkpoint` (a row changed after the backup's checkpoint, or extents set after it by a
+transaction that changed rows), and `tables`, each
+with its `schema_name`, `table_name`, `index_id`, `allocation_unit` and its `effect` (`dirty`, `stale`,
+or NULL when the page copies are what `RESTORE` gives). `tables` is worked out only when it is selected: the
+log is read again for it. The pages a transaction changed are in `mssql_backup_transaction_records`, one row per
+record.
 
 `mssql_backup_transaction_records` has one row per record: `lsn`, `previous_lsn` (the transaction's
 record before it), `operation` and `context` (`fn_dblog`'s names, `LOP_INSERT_ROWS`, `LCX_CLUSTERED`),
@@ -413,6 +677,15 @@ A transaction's state is known only at the log's end, so a listing that selects 
 reads the whole log before its first row; one that does not (and does not `SELECT *`) streams from the
 start, and `contents` is decoded only when selected.
 The oracle lane compares every record with `fn_dump_dblog` over the same files on SQL Server 2017-2025.
+
+Over object storage the log is read ahead of its parsing: two waves of up to 128 MiB each (a sixteenth of
+`memory_limit` at most), the next fetched while this one is parsed and held in DuckDB's external file cache until
+the reads pass it, whatever the log's length. It needs a remote file whose reads that cache keeps (on by default);
+with the cache off, DuckDB's `threads` at 1, or a scan's `max_threads := 1`, the log is read one chunk at a time. Measured on a 531 MB log
+backup behind 100 ms each way: its transactions listed in 4.8 s, 31.6 s before.
+The waves stay pinned while a consumer of `mssql_backup_transaction_records` is slow between its chunks: up to an
+eighth of `memory_limit` (under a limit below about 100 MiB, a few waves of 2 MiB), counted by DuckDB's buffer
+manager, beside the 4 MiB chunk the listing reserves itself.
 
 ## A differential over its full
 
@@ -473,7 +746,12 @@ It is always read-only, whatever the options say: `CREATE`, `INSERT`, `UPDATE`, 
 | `diff` | A differential backup to read over the attached full ([above](#a-differential-over-its-full)) |
 | `history`, `snapshot_version`, `snapshot_time` | A history of backups ([below](#a-history-of-backups)) |
 | `fuzzy` | What a scan of its tables -- and the change listing or `mssql_backup_catalog` over its name -- does with one that is not consistent: `'warn'`, `'error'` or `'ignore'` ([above](#a-backup-taken-under-writes)); unset, the `mssql_backup_fuzzy` setting |
+| `recovery` | Its tables read as `RESTORE … WITH RECOVERY` gives them, in the schema it gives them ([above](#reading-a-table-as-restore-gives-it)); every function over its name too (`mssql_backup_scan`, the listings, `schema_changes`, `table_changes`), unless the call's `recovery :=` says otherwise. A boolean (or a string that casts to one). Default false |
 | `geometry_as` | What its `geometry` / `geography` columns are read as: `'geometry'` (the default), `'wkb'` or `'native'`, as `TYPE mssql`'s option ([above](#rows)); a call's `geometry_as :=` wins over it |
+| `json_as` | What its `json` columns (SQL Server 2025) are read as: `'json'` (the default, the server's text) or `'variant'` ([above](#rows)); a call's `json_as :=` wins over it |
+| `strict_layout` | Find a compressed or encrypted backup's blocks by walking its chain rather than by resync ([below](#finding-blocks-in-a-compressed-backup)); unset, the `mssql_backup_strict_layout` setting at ATTACH. A call naming the attached backup cannot ask for the other layout, and one attached under the setting's false is refused once the setting is true |
+| `datetime2_7_as` | What its `datetime2(7)` columns are read as: `'timestamp_ns'` or `'timestamp'`, as `TYPE mssql`'s option ([above](#rows)); unset, the `mssql_datetime2_7_as` setting at ATTACH; a call's `datetime2_7_as :=` wins over it |
+| `sweep` | Read the backup's compressed data whole as parallel ranges when it is opened, every block placed: for reading every table ([below](#reading-every-table)); unset, the `mssql_backup_sweep` setting at ATTACH, for every version of a history |
 
 The filters work as `TYPE mssql`'s. An object is kept when it passes the filter -- it matches it, or
 no filter is given -- and does not match the exclusion, so an exclusion alone keeps everything else:
@@ -524,11 +802,24 @@ SELECT count(*) FROM b.dbo.orders AT (TIMESTAMP => TIMESTAMP '2026-11-17 15:30')
 ```
 
 Each full backup is a version, and so is each differential over a full among the files, numbered from
-1 in the order they finished (two in one second by their checkpoint LSN). `AT (VERSION => n)` reads
-the n-th; `AT (TIMESTAMP => t)` the last one finished at or before `t`, in whole seconds, compared with
-the backups' times as `RESTORE HEADERONLY` gives them: the server's local time, so a `TIMESTAMPTZ` is
-taken in the session's time zone, and the hour a clock is set back in is ambiguous. Two versions can be
-read in one query. A version this catalog does not have is an error, also when the catalog is only on
+1 in the order they finished (two in one second by their last LSN). So is each log backup reachable from
+one of them: its base is the nearest full or differential that ends at or before it, and from there the
+log backups run without a gap (each begins where the one before ends) up to it. Its state is the one
+`RESTORE … WITH NORECOVERY` of its base and each log backup of its path, `WITH RECOVERY` at the last,
+gives: the log of the path redone over the base's pages, one log across the files, and the transactions
+open at its end undone (see [Reading a table as RESTORE gives it](#reading-a-table-as-restore-gives-it)).
+So it is read under recovery only -- an attached history's `recovery true`, or over files a scan's or a
+listing's `recovery := true` --, and then the default version and `AT (TIMESTAMP => t)` reach it too (when
+the latest cannot be recovered, a TDE database's log, the default is the latest full or differential, with a
+WARNING); without recovery it is listed and refused by name, and they keep to the full and differential
+versions. A table recovery cannot make exact in it is refused by name, never read as its base's copy. A log backup taken under `BULK_LOGGED` carries
+the pages its minimally logged operations wrote (`SELECT … INTO`, `INSERT … WITH (TABLOCK)`), which its log
+has no record of: they are read from it, as a differential's pages are over its full. `AT (VERSION => n)` reads
+the n-th -- a place among the versions of the files listed now, not a name to keep (to name a state
+later keep its backups, as `snapshot_version` does: below); `AT (TIMESTAMP => t)` the last one finished
+at or before `t`, in whole seconds, compared with the backups' times as `RESTORE HEADERONLY` gives them:
+the server's local time, so a `TIMESTAMPTZ` is taken in the session's time zone, and the hour a clock is
+set back in is ambiguous. Two versions can be read in one query. A version this catalog does not have is an error, also when the catalog is only on
 the `search_path`. A version's catalog is built at its first read and kept while the history has the
 version (a refresh that no longer finds its files lets it go, once no transaction reading it is open);
 while the opened-file cache keeps it, the full a day's differentials lie over is indexed once for all of
@@ -542,19 +833,29 @@ each taking `version :=` or `as_of :=` (`FROM b.tables(version := 3)`). They are
 with no rows.
 
 `mssql_backup_snapshots('b')` -- or `b.snapshots()` -- lists the versions: `snapshot_id`,
-`snapshot_time` (the finish), `backup_type`, `is_copy_only`, `backup_start_date`, `checkpoint_lsn`, the
-backup set GUIDs, `recovery_fork_id`, `history_break` (another lineage than the version before -- another
+`snapshot_time` (the finish), `backup_type` (`full`, `differential`, `log`), `is_copy_only`, `backup_start_date`, the
+LSNs `first_lsn`, `last_lsn`, `checkpoint_lsn`, `database_backup_lsn` and `differential_base_lsn` (of the version's last
+backup: a differential's own, a log version's log backup), the backup set GUIDs, `recovery_fork_id`, `family_guid`,
+`history_break` (another lineage than the version before -- another
 recovery fork or another family GUID: the database restored or recreated between them), `is_default`, `database_name` and the files (`full_files`,
-`diff_files`). It takes files too, with no `ATTACH`, reading each one's header only.
+`diff_files` -- a log version's base -- and `log_files`, the log backups from the base to it). It takes
+files too, with no `ATTACH`, reading each one's header only.
 
 The `ATTACH` reads every file's header, one after another, and the default version's pages; nothing
-else until a version is read. Log backups are left out with a WARNING in `duckdb_logs`, as are a
-differential whose full is not among the files, a striped backup missing a file, a copy of a file
-beside it (the same backup, read once), and a file, filegroup or partial backup (it is no state of the
-whole database; the WARNING names its files). A backup left out because files of it are missing joins
-the history at the refresh that finds them. Files of two databases (another name and family GUID), a file that is not a
-backup, and one the reader refuses (encrypted, appended sets) refuse the whole `ATTACH`; a database
-recreated under its name is one history, with `history_break` where it was. A file that changed since
+else until a version is read. Left out with a WARNING in `duckdb_logs`: a log backup no base reaches
+(one before every full among the files, or past a gap in the log backups with no full or differential
+after the gap and before it; one across a restore's recovery fork point, and those after it until a full
+or differential taken after the restore is among the files), a differential whose full is
+not among the files, a striped backup missing a file, a copy of a file beside it (the same backup, read
+once), a file, filegroup or partial backup (it is no state of the whole database; the WARNING names its
+files), a file that is not a backup the reader reads (one still being written or copied in, appended
+sets), and a backup of another database than the history's. A backup left out because files of it are
+missing joins the history at the refresh that finds them, and so does an encrypted backup left out for
+want of its key once a secret holds it, and a file read again once it is whole; a file removed between
+the folder's listing and its read is simply not among the files. The history's database is its newest
+full backup's (another name and family GUID is another database), and a refresh keeps it while backups
+of it are among the files; a database recreated under its name is one history, with `history_break`
+where it was. Only when no full backup of it can be read is the whole `ATTACH` refused. A file that changed since
 the `ATTACH` is refused when its version is read, until a refresh reads it again. New backups are
 taken in by `CALL b.refresh()` (`mssql_backup_refresh('b')`): the glob is expanded again and the headers
 of the new or changed files read (a file whose server gives no ETag or modification time is read every
@@ -564,10 +865,11 @@ rewritten makes its version a new one. A version named by number or time (or the
 its end, through the catalog or a file function on its name alike: a refresh meanwhile reaches the next
 query, in a transaction or not. `snapshot_version` / `snapshot_time` choose
 a version by its backups, which it stays across a refresh (if its files are gone, the latest is read,
-with a WARNING). A version's number is its place among the files, so a backup added that
-finished earlier than others (a full found for a differential left out, say) moves the later ones, and
-an importer resuming by number would skip it; one resuming by the files it applied, or by time with a
-look for versions that arrived late, does not. The headers are read 64 files at a time.
+with a WARNING). A version's number is its place among the versions of the files listed now, so a
+backup added that finished earlier than others (a full found for a differential left out, say) moves
+the later ones, as do log backups among the files, which are versions in that order too; an importer
+resuming by number would skip it, and one resuming by the files it applied, or by time with a look for
+versions that arrived late, does not. The headers are read 64 files at a time.
 
 | ATTACH option | Description |
 |---|---|
@@ -607,7 +909,7 @@ FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sa
 | `table_created`, `table_dropped`, `table_renamed` | as they say |
 | `table_truncated` | `TRUNCATE` (the partition's pages all freed: its allocation starts anew, or not at all; a `DELETE` of every row or a shrink is no truncation), with the `partitions` concerned |
 | `partition_switched_out` | a partition's rows moved to another table that the newer state still has (a sliding window's `SWITCH OUT`), by its old partition number |
-| `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), or the database restored or recreated between the two states (`reason` says which) |
+| `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
 | `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability |
 | `view_created`, `view_dropped`, `view_renamed`, `view_definition_changed`, `view_indexed`, `view_unindexed` | with the old and new T-SQL, which the lake keeps though it cannot run it |
 
@@ -617,10 +919,44 @@ then the tables created, then the views. `start_version` / `end_version` take a 
 time; with neither, the default version against its full alone. One state gives no rows, not an error,
 so an importer can ask on every backup. An index rebuild, a partition `MERGE` or `SPLIT` and a switch to
 a table since dropped are no event: their pages are written anew, or their rows are gone, and the row
-changes see them. Partitions are matched by their data (rowset), not their number, which a `MERGE` or
-`SPLIT` moves. A table recreated under a new object id is a reload with no column events: compare its
+changes see them. A clustered columnstore's rebuild is the exception: its rows have no pages, they are
+keyed by their rowgroup in their rowset, so a `REBUILD` (of the index or of a partition) gives every row
+of the partitions it rebuilt a new key -- a `table_reload`. It is read from the rowsets: rows that left
+rowsets no table keeps and arrived in rowsets no table had. When they left and arrived under the same
+partition numbers, `partitions` names them (the newer state's numbers); when the numbers differ -- a
+`REBUILD` in the window of a `MERGE` or `SPLIT` that renumbered its partition, the index made anew on
+another scheme, a switch out beside a switch in -- `partitions` is NULL, the whole table. A partition
+switched out to a table since dropped and loaded again reads as a rebuild of it. Either way `partitions`
+is advisory: `mssql_backup_table_changes` reads any reload's newer state whole. A table made a clustered
+columnstore, or one no longer (with rows or without), is a `table_reload` of the whole table: every key
+changes form. A columnstore's internal rowsets (delta stores, the delete bitmap) are the table's own: a
+`REBUILD` gives no event of an internal table. `partitions` is NULL for every event that names none.
+Partitions are matched by their data (rowset), not their number, which a `MERGE` or `SPLIT` moves. A table recreated under a new object id is a reload with no column events: compare its
 columns to know whether the lake's table still fits. Not events: a column's collation, identity,
 computed definition or sparseness alone.
+
+### Which tables changed
+
+`mssql_backup_changed_tables` lists the tables that may have changed between the same two states, one row each, so an
+importer reads the row changes of those alone rather than of every table of a database:
+
+```sql
+FROM b.changed_tables(start_version := 41, end_version := 42, recovery := true) WHERE NOT is_ms_shipped;
+```
+
+Each row is the table (`object_id`, `schema_name`, `name`, `type`, `is_ms_shipped`), `row_changes` (some page of it
+was written between the two states, or allocated or freed), `schema_events` (its `schema_changes` events),
+`est_pages` (about how many pages it differs by: a reload's both states'; NULL, with why in `reason`, when its pages
+could not be listed) and, under `recovery := true`, `status` and
+`reason`: whether recovery makes it exact in each state it is read in (`recovered`, `unrecoverable`,
+`not_recovered`), and why. A table with neither row changes nor events is not listed. No row is decoded: the pages
+both states list are read for their headers only -- a differential's own when it lies over the older state's full --
+and a page that one state lists and the other does not counts too; under recovery so does a table the newer state's
+log tail holds records of, and one the older state's does when its recovery may have rewritten pages a later copy
+keeps otherwise (a transaction open at its end, or a differential over its full). `est_pages` counts those pages
+too. Under `recovery := true` the list is a superset of the tables whose rows differ between the two states as
+`RESTORE ... WITH RECOVERY` gives them. A page written with no row changed (one a shrink
+moved, one an open transaction changed) lists its table; `table_changes` then finds nothing in it.
 
 ### Row changes
 
@@ -640,10 +976,23 @@ A heap row forwarded to another page keeps its `_mssql_rid` (its place before it
 shrink or a rebuild moved has a new place, so it reads as a delete and an insert, as does a row deleted
 and inserted again. A clustered table's rows keep theirs wherever they move.
 
-Only what may have changed is read: the newer state's pages written since the older state's checkpoint
--- a differential's own pages, when it lies over the older state's full; every page's header otherwise
-(two fulls, or a full after a differential) -- each with its older version; and the older state's pages
-the table no longer has. On a page the two versions share, a record whose bytes lie unchanged at the
+Under `recovery := true` (else an attached backup's `recovery` option) both states are read as
+`RESTORE … WITH RECOVERY` leaves them ([above](#reading-a-table-as-restore-gives-it)): a transaction open at
+either backup's end is undone there, so neither its uncommitted rows nor the rows a backup copied before a
+change are listed, only what changed between the two restored databases. A transaction open at the older
+state and committed by the newer one is listed: the pages compared are those written since the older state's
+**watermark**, the lower of its LastLSN and the start of the oldest transaction its recovery undid, not since
+its checkpoint. A table that recovery cannot make exact in a state it is read in is refused by name, with the
+reason; `recovery := false` compares its copies as they are.
+
+```sql
+FROM mssql_backup_table_changes('b', 'dbo', 'orders', start_version := 41, end_version := 42, recovery := true);
+```
+
+Only what may have changed is read: the newer state's pages written since the older state's backup
+began (their LSN not below its FirstLSN or CheckpointLSN, whichever is lower) -- a differential's own pages,
+when it lies over the older state's full; every page's header otherwise (two fulls, or a full after a
+differential) -- each with its older version; and the older state's pages the table no longer has. On a page the two versions share, a record whose bytes lie unchanged at the
 same place is the same row, unchanged, and is passed over; the others are paired by `_mssql_rid` and
 compared as stored. A value stored off row changed in place rewrites only its LOB pages, not its row's
 page (measured on SQL Server 2022): when a table's LOB pages changed, its rows' value trees are walked
@@ -652,7 +1001,7 @@ compared by their digests. A created table, or one to reload (see `schema_change
 inserts. A column whose type changed takes the older rows' values through DuckDB's cast, not the
 server's conversion; a value the cast refuses is NULL, with a `WARNING` in `duckdb_logs`.
 
-The pages are read on DuckDB's threads, a unit of 64 at a time per task, as a scan reads them, and
+The pages are read on DuckDB's threads, a unit of pages at a time per task, as a scan cuts them, and
 each unit's changes are returned as it is done. A row that moved to another page (a page split, a
 shrink, an index rebuild moves every row) cannot be paired on its page: it is kept by its place and
 digests -- about a hundred bytes and its key, not the row -- in partitions by `_mssql_rid` that DuckDB
@@ -663,6 +1012,126 @@ the scan's is.
 The digests are XXH64 with the length by default: an accidental collision is out of reach, but bytes chosen to collide (by someone who writes to the source database and wants a change to
 go unseen) are not. `SET mssql_backup_change_hash = 'sha256'` makes them SHA-256, a few per cent slower
 on DuckDB's threads (about 15 % on one).
+
+## Finding blocks in a compressed backup
+
+A compressed or encrypted backup (`WITH COMPRESSION`, `WITH ENCRYPTION`, a TDE database's compressed backup) is a
+chain of blocks, each header followed by its payload, so the place of a block is known only from the one before it.
+By default a table's blocks are found by **resync**: a probe at any offset of the file takes the fourth of four
+block headers that follow one another, and a search over the probes finds the block holding an extent. The open
+reads the head of the file and the blocks of the catalog, and a scan reads the blocks of its own table. On object
+storage that is most of the gain: a table of 1M rows of a 150 MB backup (MS_XPRESS) scanned over R2 in 6.4 s and
+26 MB instead of 40 s and the whole file, its open 1.1 s against 1.2 s; an encrypted backup stored uncompressed
+scans in 17.5 s and 76 MB instead of 176 s and 694 MB, its open 2.3 s against 1.6 s (its catalog past the head of
+the file costs one more request). Medians of 3. On a local disk the walk can be the faster: a large table's scan of
+the same MS_XPRESS backup takes 1.0 s by resync against 0.2 s by the walk, which decodes each block once.
+
+`strict_layout` walks the chain from its start or from an entry of its seek index instead, so a table deep in the
+file reads every byte before it. Both read the same rows. Under `strict_layout` every page read through such a
+container is also checked against its checksum, where its header says it has one (`PAGE_VERIFY CHECKSUM`, the
+default; the GAM and DCM pages the open ranks a pass by are read before it and are not): a page that does not verify
+is not read, as a TDE page that does not decrypt is not -- its rows, or a value stored off row on it (NULL), with one
+WARNING a scan and the table's other pages read; `fuzzy := 'error'` refuses the read instead, naming the page. A page
+of the catalog the open needs fails the open, named. The check costs nothing measurable (a 10M-row table: 0.208 s
+against 0.209 s). An importer that must not lose rows sets `fuzzy := 'error'` with it: by default a damaged page's rows
+are passed over with the WARNING. The checksum is the page's own (an XOR of its words), so it does not catch every
+damage of a compressed block: a flipped literal that matches copy twice into the same alignment cancels out (1 of 80
+single-bit flips of a sample, review of #702). A plain backup's pages are read as the
+default reads them: they are the server's own copy, and `strict_layout` changes nothing else for such a backup. Where
+it is set:
+
+- Over files, a call's `strict_layout :=` wins, then the setting `mssql_backup_strict_layout`.
+- An attached backup's layout is fixed at its `ATTACH`, for every version of a history and every refresh: its
+  `strict_layout` option, else the setting at that moment. A call naming the attached backup with the other value
+  is refused by name. A backup attached while the setting was false is refused by name once the setting is true
+  (`DETACH` it and `ATTACH` it again), so a session that turns strict on is never read by resync behind its back;
+  one whose `ATTACH` said `strict_layout false` keeps its own choice, and one attached strict stays strict.
+
+The reason it exists: a block of a compressed backup that does not compress is stored as it is, and the row data
+of the database is in it verbatim. Someone who can write rows into the source database -- one large value that does
+not compress is enough -- could plant a chain of fake block headers there. A fake compressed block takes a few
+bytes, and what it decompresses to is a whole group of pages of the writer's choosing. A probe that lands inside
+that value takes the plant for real blocks, and nothing read after it tells: a forged page carries the page id and
+the allocation unit the reader looks for, and a page checksum is the forger's to compute. Such a page can stand in
+for another table's pages, or for the system tables' (the catalog) where they lie past the head of the file, which
+the open reads from its first block. A forged block found once is kept with the opened backup
+([below](#opening-a-backup-once)), so whether a later query meets it depends on what earlier searches found. This
+is a known risk of the default, accepted for the speed it buys. The walk never takes a planted header: it reaches a
+block only from the one before it. Encrypted blocks hold ciphertext that no row can forge, but the walk applies to
+them alike. An importer that does not trust the rows of the backup it reads sets `strict_layout`, for the session
+before its `ATTACH` and its calls, or per call:
+
+```sql
+-- the session: every call, and every ATTACH, after it
+SET mssql_backup_strict_layout = true;
+-- one call
+SELECT count(*) FROM mssql_backup_scan('s3://backups/sales_full.bak', 'dbo', 'orders', strict_layout := true);
+-- one attached backup
+ATTACH 's3://backups/sales_full.bak' AS sales (TYPE mssql_backup, strict_layout true);
+```
+
+### Reading every table
+
+A probe finds a block cheaply when a query wants a few tables. A reader of every table -- an import -- wants most of
+the file, and thousands of probes, each a request over object storage, cost more than reading the file once.
+**Sweeping** reads the data of a compressed backup whole, as ranges of 8 MiB fetched side by side, and places every
+block on the way, so no table needs a probe after it. (An encrypted backup's too; one stored without compression, in
+one file, has its blocks placed by arithmetic and needs none.)
+
+A backup is swept:
+
+- when a call opens it under `SET mssql_backup_sweep = true` and the opened-file cache keeps it
+  ([below](#opening-a-backup-once)): a backup opened anew by each call would be read whole by each;
+- when it is attached with `sweep true` (unset, the setting at `ATTACH`, for every version of a history);
+- by itself, when what its readers want covers half of the file's 2 MiB blocks (DuckDB's external file cache reads
+  a remote file in blocks of that size, `external_file_cache_remote_max_block_size`). At the open, that is the
+  catalog's pages: a database whose catalog grew with its data has its catalog spread over the whole file. Between
+  statements, it is what the statements before have read. At a scan, it is the table's own extents (its values
+  stored off row only where the query reads them): a table that holds half of a full backup's data or more
+  (counted by its extents, in a backup of one file) has the backup swept once the scan comes back for more than its
+  first units (a `LIMIT` or an `EXISTS` is done before), where the file's compressed data fits a quarter of
+  `memory_limit`, so the scan finds the rest in DuckDB's file cache while it decodes what it has. The sweep runs in the
+  background: a scan that ends early stops it at the next 128 MiB. Not a columnstore's scan, a restored model's or a
+  differential's. Sweeping then reads the rest. The bytes read stay within twice what was wanted, and the parallel ranges are
+  faster than the probes.
+
+The automatic sweep needs a remote file whose reads DuckDB keeps (its external file cache, on by default, and a file
+with an ETag or a modification time), and more than one thread. It is not tried where the file's groups outnumber
+what a search keeps (1/64 of `memory_limit`), and a striped set's family counts every table wanted as its own, so it
+is swept sooner. The setting and the option sweep a local file too, but not a remote file whose reads DuckDB does not
+keep (its external file cache off, or a file it does not cache, such as one with neither an ETag nor a modification
+time under the default validation): its data would be read whole and nothing kept. DuckDB's log says so once, as a
+WARNING (with logging on: turned on later, the next query says it). A backup the opened-file cache lets go (under a tight `memory_limit`) is swept again by the next
+call that opens it, from DuckDB's file cache while that still holds the file. A sweep holds at most an eighth of `memory_limit`
+at a time. One that fails is not tried again, and a query does not wait for another's. Under `strict_layout` the
+chain is walked from its start and nothing is swept. A plain backup's pages are found by arithmetic and need no
+sweep.
+
+Measured with a synthetic database of 20,000 tables (a 328 MB MS_XPRESS backup) in object storage behind 20 and
+100 ms each way. The four sizes of table:
+
+| share of tables | size | where they lie |
+|---|---|---|
+| 80% | one page | mixed extents |
+| 15% | up to six pages | mixed extents |
+| 4% | 1,000–10,000 rows | |
+| 1% | 10,000–70,000 rows | |
+
+| | 20 ms | 100 ms |
+|---|---|---|
+| Open, tables created between loads (the catalog spread over the file) | 5.8 → 2.1 s | 20.9 → 4.7 s |
+| Open, the same with `sweep` | 1.8 s | 2.6 s |
+| Every table read, the catalog at the head (one query per table) | 11.6 → 7.2 s | 37.4 → 19.9 s |
+| The same with `sweep`: the open, then every table | 1.8 + 2.0 s | 2.7 + 2.1 s |
+
+Each import read the file once (0.96–1.0× its bytes). Over R2 from a desk, a link bound by its bandwidth, the open
+of the spread catalog took 58 s instead of 77, and an import with `sweep` 61 s instead of 78. A table of 10 million
+rows that is nearly the whole of a 140 MB MS_XPRESS backup, scanned by itself: 3.55 → 2.02 s behind 100 ms each
+way, 1.49 → 1.22 s behind 20 ms, 1.00 → 0.93 s behind none; a `LIMIT 10` of it reads as before. An importer sets the option:
+
+```sql
+ATTACH 's3://backups/sales_full.bak' AS sales (TYPE mssql_backup, sweep true);
+```
 
 ## Opening a backup once
 
@@ -676,7 +1145,19 @@ whose modification time then reads as before -- set back with `touch -r`, or wit
 FAT, 1 s over HTTP without an ETag). It is taken for the cached one, and its pages are looked for where
 the old one had them. Turn the cache off for such files. What is kept
 is evicted under memory pressure, like DuckDB's other caches, and another DuckDB instance in the
-same process keeps its own. `SET mssql_backup_cache = false` opens the backup anew on every call.
+same process keeps its own. `SET mssql_backup_cache = false` opens the backup anew on every call. A backup
+opened under both layouts ([above](#finding-blocks-in-a-compressed-backup)) is kept once for each.
+
+Opening the files again costs a request on object storage: DuckDB's `httpfs` asks for a file's size and ETag (an HTTP
+`HEAD`) whenever a statement opens it. An importer that runs a query per table pays it per table: 46 ms a table at
+20 ms each way, 15 minutes for 20,000 tables. DuckDB's own setting keeps the answer for the instance:
+
+```sql
+SET enable_http_metadata_cache = true;
+```
+
+With it, 1000 tables read in 0.14 s instead of 46 s. A file replaced in place is then taken for the one read
+before until the instance ends, as for any file `httpfs` reads with this setting.
 
 ## Prepared statements
 

@@ -135,8 +135,18 @@ static void TestConcurrentLogins() {
 		--in_flight;
 		return LoggedIn();
 	});
+	{
+		duckdb::tds::TlsSessionInfo before;
+		Check(!pool.GetLastLoginTls(before), "a pool that has not logged in has no TLS record");
+	}
 	const size_t opened = pool.Prewarm(4);
 	Check(opened == 4, "concurrent: opened " + std::to_string(opened) + " of 4");
+	{
+		// Spec 098 D5: Prewarm records what its logins negotiated, by itself -- no Acquire has run on this pool.
+		// (pool_stats_tls.test cannot show it: ATTACH's validation goes through Acquire first. Review of #730.)
+		duckdb::tds::TlsSessionInfo after;
+		Check(pool.GetLastLoginTls(after), "Prewarm alone records the login's TLS for mssql_pool_stats");
+	}
 	// Concurrency is asserted by overlap, not by wall time: a loaded runner
 	// stretches the clock, never the overlap (review of #386).
 	Check(max_in_flight.load() == 4,

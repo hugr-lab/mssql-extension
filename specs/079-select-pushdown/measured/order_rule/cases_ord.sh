@@ -1,0 +1,22 @@
+# The ORDER BY rule: each query over the catalog and over a local copy (the same text, x6.dbo.x6_ord -> local_ord).
+cmp() { # query over T
+  local remote="${1//TBL/x6.dbo.x6_ord}"
+  local local_q="${1//TBL/local_ord}"
+  echo "SELECT 'mssql' AS src, list(r ORDER BY ordinal) AS rows FROM (SELECT row_number() OVER () AS ordinal, r FROM ($remote) r) UNION ALL SELECT 'local', list(r ORDER BY ordinal) FROM (SELECT row_number() OVER () AS ordinal, r FROM ($local_q) r);"
+}
+run_case "O1 aggregate over a derived table ordered by int" "" "$(cmp "SELECT count(*) AS n, sum(k) AS s FROM (SELECT id, k FROM TBL ORDER BY k) d")"
+run_case "O2 aggregate over a derived table ordered by nvarchar" "" "$(cmp "SELECT count(*) AS n, sum(k) AS s FROM (SELECT id, k, name FROM TBL ORDER BY name) d")"
+run_case "O3 CTE ordered by nvarchar, grouped outside" "" "$(cmp "WITH c AS (SELECT name FROM TBL ORDER BY name) SELECT name, count(*) AS n FROM c GROUP BY name ORDER BY name")"
+run_case "O4 GROUP BY nvarchar ORDER BY it" "" "$(cmp "SELECT name, count(*) AS n FROM TBL GROUP BY name ORDER BY name")"
+run_case "O5 the same with LIMIT 2" "" "$(cmp "SELECT name, count(*) AS n FROM TBL GROUP BY name ORDER BY name LIMIT 2")"
+run_case "O6 nullable int, no LIMIT (NULLS LAST)" "" "$(cmp "SELECT id, k FROM TBL ORDER BY k, id")"
+run_case "O7 UTF-8 varchar by bytes, no LIMIT" "" "$(cmp "SELECT id, u8 FROM TBL WHERE id > 0 ORDER BY u8, id")"
+run_case "O8 IN subquery with ORDER BY" "" "$(cmp "SELECT id FROM TBL WHERE k IN (SELECT k FROM TBL WHERE k > 2 ORDER BY k) ORDER BY id")"
+run_case "O9 ordered member of a UNION ALL in a derived table" "" "$(cmp "SELECT count(*) AS n, sum(id) AS s FROM (SELECT id FROM (SELECT id FROM TBL ORDER BY id) a UNION ALL SELECT id FROM TBL) u")"
+run_case "O10 mixed keys int + nvarchar" "" "$(cmp "SELECT name, k FROM TBL ORDER BY k, name")"
+run_case "O11 uuid key with LIMIT over an aggregate" "" "$(cmp "SELECT g, count(*) AS n FROM TBL GROUP BY g ORDER BY g LIMIT 2")"
+run_case "O12 a key not among the result columns" "" "$(cmp "SELECT count(*) AS n FROM TBL GROUP BY name ORDER BY name")"
+run_case "O13 by position, DESC" "" "$(cmp "SELECT name, count(*) AS n FROM TBL GROUP BY name ORDER BY 1 DESC")"
+run_case "O14 qualified key" "" "$(cmp "SELECT t.name, count(*) AS n FROM TBL t GROUP BY t.name ORDER BY t.name")"
+run_case "O15 DISTINCT nvarchar ORDER BY it" "" "$(cmp "SELECT DISTINCT name FROM TBL ORDER BY name")"
+run_case "O16 nvarchar ORDER BY with OFFSET" "" "$(cmp "SELECT name, count(*) AS n FROM TBL GROUP BY name ORDER BY name LIMIT 2 OFFSET 1")"

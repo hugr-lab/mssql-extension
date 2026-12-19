@@ -33,7 +33,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 	} catch (FormatError &) {
 	}
 	try {
-		auto layout = WalkMtfDataSet(file);
+		auto layout = WalkMtfDataSet(file, 4096);
 		g_sink += layout.blocks.size();
 	} catch (FormatError &) {
 	}

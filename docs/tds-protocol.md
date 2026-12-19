@@ -1,6 +1,6 @@
 # TDS Protocol Layer
 
-The TDS (Tabular Data Stream) protocol layer implements Microsoft's proprietary wire protocol for SQL Server communication. The implementation covers TDS 7.4 (SQL Server 2019+) and is located in `src/tds/` and `src/include/tds/`.
+The TDS (Tabular Data Stream) protocol layer implements Microsoft's proprietary wire protocol for SQL Server communication. The implementation covers TDS 7.4 (SQL Server 2012 and later), and TDS 8.0 under `Encrypt=Strict` (SQL Server 2022 and later, spec 098); it is located in `src/tds/` and `src/include/tds/`.
 
 ## TdsConnection State Machine
 
@@ -11,10 +11,15 @@ Disconnected
     │ Connect(host, port, timeout)
     ▼
 Authenticating
-    │ DoPrelogin() → DoLogin7()
-    │   ├─ PRELOGIN exchange
-    │   ├─ [Optional] TLS handshake via EnableTls()
+    │ EstablishSession() → DoLogin7()
+    │   Encrypt=true / false (TDS 7.4):
+    │   ├─ PRELOGIN exchange (in the clear)
+    │   ├─ TLS handshake via EnableTls(), inside PRELOGIN packets (not under Encrypt=false)
     │   └─ LOGIN7 exchange
+    │   Encrypt=Strict (TDS 8.0, spec 098):
+    │   ├─ TLS handshake via EnableTls() on the socket, before any TDS byte (ALPN tds/8.0)
+    │   ├─ PRELOGIN exchange, inside TLS
+    │   └─ LOGIN7 exchange (version 0x08000000)
     ▼
 Idle (ready for queries)
     │ ExecuteBatch(sql)
@@ -56,7 +61,9 @@ State transitions use `std::atomic<ConnectionState>` with acquire/release orderi
 
 ### TLS Support
 
-TLS is implemented via OpenSSL (through `TlsTdsContext` in `src/tds/tls/`). The TLS handshake uses custom BIO callbacks because SQL Server wraps the TLS handshake inside PRELOGIN packets.
+TLS is implemented via OpenSSL (through `TlsTdsContext` in `src/tds/tls/`). The TLS handshake uses custom BIO callbacks because under TDS 7.4 (`Encrypt=true`) SQL Server wraps the handshake inside PRELOGIN packets. Under TDS 8.0 (`Encrypt=Strict`) the handshake runs on the socket before any TDS byte, offering ALPN `tds/8.0`, and PRELOGIN follows inside TLS (`TlsFraming::Direct`); `TdsConnection::EstablishSession` is the one place that decides the order. What the handshake must meet comes from `tds::TlsOptions`: certificate verification and the expected name (spec 074), `ServerCertificate`'s pinned DER, and `TlsKeyExchange`'s groups, `required_groups` and TLS 1.3 minimum (spec 098), each checked before the handshake reports success, so no LOGIN7 follows a handshake that failed one.
+
+The server name sent in the handshake (SNI) is `HostNameInCertificate` when set, else the host connected to (after a routing hop, the routed host), and only when it is a DNS host name: an IP address, a `*` pattern or a name that is not plain ASCII is never sent (`SniHostName`, RFC 6066), and with no usable name there is no SNI.
 
 **TlsTdsContext** (`src/tds/tls/tds_tls_impl.cpp`):
 - `Initialize()` — create OpenSSL SSL_CTX
@@ -67,6 +74,11 @@ TLS is implemented via OpenSSL (through `TlsTdsContext` in `src/tds/tls/`). The 
 
 **TLS error codes** (`TlsErrorCode`):
 - `HANDSHAKE_FAILED`, `HANDSHAKE_TIMEOUT`, `SERVER_NO_ENCRYPT`, `TLS_NOT_AVAILABLE`
+- `CERT_VERIFY_FAILED`: the chain or the host name did not verify (spec 074)
+- `NO_ANSWER`, `CLOSED_BEFORE_ANSWER`: the server sent no byte of the handshake before the deadline, or closed first; under `Encrypt=Strict` each has a known cause, which `TdsSocket::EnableTls` words (spec 098)
+- `ALPN_MISMATCH`: the server selected an ALPN protocol that was not offered (spec 098)
+- `KEY_EXCHANGE_REFUSED`: the handshake agreed on a key exchange `TlsKeyExchange` does not allow (spec 098 D6)
+- `CERT_PIN_MISMATCH`: the server's certificate is not the one `ServerCertificate` names (spec 098 D3)
 
 ## TDS Packet Types
 
@@ -284,7 +296,7 @@ All three go through one driver, `TdsConnection::RunWithRoutingHops`
    mid-login is how timeouts happen;
 3. resets the per-hop state — packet id back to 1, TLS off, FEDAUTH echo off,
    routing fields cleared;
-4. reconnects (TLS SNI follows the *routed* hostname, not the original gateway)
+4. reconnects (the TLS SNI and the certificate name follow the *routed* hostname, not the original gateway, unless `HostNameInCertificate` is set, which then applies to every hop; an IP address is never sent as SNI)
    and repeats the full PRELOGIN + LOGIN7 handshake.
 
 Up to `MAX_ROUTING_HOPS` = 5 hops. Exceeding it aborts with an error naming both
@@ -297,14 +309,14 @@ routed host. See `Kerberos.md`.
 
 ### Endpoint Type Detection
 
-The extension detects Azure endpoint types for appropriate TLS behavior:
+The extension detects Azure endpoint types for Azure AD authentication and platform behaviour. TLS verification does not depend on the endpoint type: since spec 074 every server's certificate chain and host name are verified unless `TrustServerCertificate=true` (refused beside `Encrypt=Strict`) or `ServerCertificate` pins the certificate.
 
-| Endpoint Pattern | Type | TLS Hostname Verification |
-|-----------------|------|---------------------------|
-| `*.database.windows.net` | Azure SQL | Required |
-| `*.datawarehouse.fabric.microsoft.com` | Microsoft Fabric | Required |
-| `*.sql.azuresynapse.net` | Azure Synapse | Required |
-| Other | On-premises | Optional (self-signed allowed) |
+| Endpoint Pattern | Type |
+|-----------------|------|
+| `*.database.windows.net` | Azure SQL |
+| `*.datawarehouse.fabric.microsoft.com` | Microsoft Fabric |
+| `*.sql.azuresynapse.net` | Azure Synapse |
+| Other | On-premises |
 
 Detection via `IsAzureEndpoint()`, `IsFabricEndpoint()`, `IsSynapseEndpoint()` in `azure_fedauth.cpp`.
 
@@ -428,20 +440,29 @@ For `BEGIN_TRANS` (type 8): the 8-byte transaction descriptor is stored and incl
 
 `RowReader` (`src/tds/tds_row_reader.cpp`) extracts column values from ROW and NBCROW tokens.
 
-### Type-Specific Readers
+### Per-Value Readers
 
-| Method | Types Handled |
-|---|---|
-| `ReadFixedType` | TINYINT, BIT, SMALLINT, INT, BIGINT, REAL, FLOAT, MONEY, DATETIME |
-| `ReadNullableFixedType` | INTN, BITN, FLOATN, MONEYN, DATETIMEN |
-| `ReadVariableLengthType` | VARCHAR, NVARCHAR, VARBINARY (2-byte length prefix) |
-| `ReadDecimalType` | DECIMAL, NUMERIC (sign byte + magnitude) |
-| `ReadDateType` | DATE (3 bytes) |
-| `ReadTimeType` | TIME (3-5 bytes, scale-dependent) |
-| `ReadDateTime2Type` | DATETIME2 (variable time + 3-byte date) |
-| `ReadDateTimeOffsetType` | DATETIMEOFFSET (time + date + 2-byte offset) |
-| `ReadGuidType` | UNIQUEIDENTIFIER (16 bytes, mixed-endian) |
-| `ReadPLPType` | VARCHAR(MAX), NVARCHAR(MAX), VARBINARY(MAX) |
+`ReadValue` (a ROW's value) and `ReadValueNBC` (a value an NBCROW's bitmap says is present) look the
+column's type up in one framing table (`LegacyFramings`), which `SkipValue` reads too, and read the
+value by its framing:
+
+| Framing | Read by | Types |
+|---|---|---|
+| Fixed width | `ReadFixed` | TINYINT, BIT, SMALLINT, INT, BIGINT, REAL, FLOAT, MONEY, SMALLMONEY, DATETIME, SMALLDATETIME |
+| 1-byte length prefix | `ReadBytePrefixed` | INTN, BITN, FLOATN, MONEYN, DATETIMEN, DECIMAL, NUMERIC, DATE, TIME, DATETIME2, DATETIMEOFFSET, UNIQUEIDENTIFIER (in an NBCROW) |
+| 16 bytes after the prefix | `ReadGuidType` | UNIQUEIDENTIFIER in a ROW |
+| 2-byte length prefix | `ReadVariableLengthType` | CHAR, VARCHAR, NCHAR, NVARCHAR, BINARY, VARBINARY, VECTOR |
+| PLP chunk list | `ReadPLPType` | the MAX forms of those, XML, UDT |
+| 4-byte length | `ReadVariant` | SQL_VARIANT |
+
+A value in an NBCROW is framed as in a ROW, its length prefix included; the bitmap only leaves the NULL
+columns out. The two forms differ in one thing: a 1-byte length of 0 is NULL in a ROW and an empty
+value in an NBCROW. TEXT / NTEXT / IMAGE can be skipped and are not read by these readers (a catalog
+scan casts them on the server).
+
+The fast skip walk (`SkipByForm`, by `ResolveSkipForm`) states the framing a second time, on purpose:
+`test_skip_form_equivalence` holds it to `SkipValue`, and `test_row_reader_values` holds the readers
+to the skip walks.
 
 ### PLP Format (for MAX types)
 

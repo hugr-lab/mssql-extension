@@ -28,6 +28,7 @@
 #pragma once
 
 #include "backup/backup_boot.hpp"
+#include "backup/backup_iam.hpp"
 #include "backup/backup_page.hpp"
 #include "backup/backup_record.hpp"
 
@@ -89,9 +90,9 @@ struct PhysicalColumn {
 	uint8_t precision = 0;
 	uint8_t scale = 0;
 	uint32_t collation = 0;	 // a CollationId
-	uint32_t status = 0;	 // 0x2 dropped, 0x10 uniquifier, 0x80 NOT NULL, 0x200 has a default
-	int16_t offset = 0;		 // > 0 a fixed offset in the record, -n the n-th variable column
-	uint16_t null_bit = 0;	 // 1-based, in the null bitmap
+	uint32_t status = 0;	 // 0x2 dropped, 0x10 uniquifier, 0x80 NOT NULL, 0x100 sparse, 0x200 has a default
+	int16_t offset = 0;		 // > 0 a fixed offset in the record, -n the n-th variable column; 0 sparse
+	uint16_t null_bit = 0;	 // 1-based, in the null bitmap; 0 for a sparse column (E24)
 	uint8_t bit_position = 0;
 	int16_t ordkey = 0;	 // its place in the clustered index key, 1-based; 0 when not a key column
 	//! A nullable char / binary declared under ANSI_PADDING OFF (syscolpars.status lacks 0x2): read as
@@ -111,12 +112,18 @@ struct PhysicalColumn {
 	bool HasDefaultStatus() const {
 		return (status & 0x200) != 0;
 	}
+	//! A sparse column (spec 086 PR 3, E24): its value is the entry of its hbcolid in the record's sparse
+	//! vector, not in the fixed part or a variable column of its own.
+	bool Sparse() const {
+		return (status & 0x100) != 0;
+	}
 	//! `size` bytes of this column's value without the padding an `unpadded` column's server leaves out
-	//! (trailing spaces of a char, zero bytes of a binary); `size` as it is otherwise.
+	//! (trailing spaces of a char, zero bytes of a binary), one byte kept: the server reads '' and 0x as one
+	//! space / one zero byte (measured 2026-11-24, DATALENGTH 1, sparse or not); `size` as it is otherwise.
 	uint32_t Unpadded(const uint8_t *data, uint32_t size) const {
 		if (unpadded) {
 			const uint8_t pad = xtype == XTYPE_CHAR ? 0x20 : 0x00;
-			while (size > 0 && data[size - 1] == pad) {
+			while (size > 1 && data[size - 1] == pad) {
 				size--;
 			}
 		}
@@ -145,12 +152,23 @@ struct RowsetLayout {
 	//! -offset - 1; spec 086 PR 1).
 	uint8_t compression = 0;
 	std::vector<PhysicalColumn> columns;
+	//! Spec 086 PR 3 (E24), set by IndexSparse: a column of the layout is sparse, live or dropped, so a
+	//! record may end in a sparse vector; and the null bit of the column at each variable index (0 for the uniquifier,
+	//! none), which says whether a tagged column there could still be a regular column (FindSparseVector).
+	bool sparse = false;
+	std::vector<uint16_t> var_null_bits;
+	//! The hbcolids of its sparse columns, live or dropped, ascending.
+	std::vector<int32_t> sparse_hbcolids;
 
 	//! The column named `name`, or null.
 	const PhysicalColumn *Find(const std::string &name) const;
 	//! Its index in `columns`; a FormatError naming it when the layout has none.
 	size_t IndexOf(const std::string &name) const;
 };
+
+//! Sets `layout.sparse`, `layout.var_null_bits` and `layout.sparse_hbcolids` from its columns (LayoutOf's last step; a
+//! layout built by hand calls it when it has a sparse column).
+void IndexSparse(RowsetLayout &layout);
 
 //! One column's value in a decoded record.
 struct SystemValue {
@@ -191,15 +209,39 @@ struct RowLocation {
 };
 RowLocation ForwardedFrom(const RecordView &record, const std::string &table);
 
+//! A record's sparse vector (spec 086 PR 3, E24): u16 0x0005, u16 n, n ascending hbcolids, n ascending
+//! u16 end offsets from the vector's start (bit 15: the value is an off-row pointer), the values from
+//! 4 + 4n. An absent column is NULL; an entry of length 0 an empty value.
+struct SparseVector {
+	const uint8_t *data = nullptr;	// the vector's first byte, in its page; null for a record without one
+	uint16_t size = 0;
+	uint16_t count = 0;
+
+	//! The entry of `hbcolid`: Inline / OffRow, or Null when the vector has none.
+	ValueRef Find(int32_t hbcolid) const;
+};
+
+//! The sparse vector of `record`, whose table variable columns are `var_count` (RowVarCount): its last
+//! one, when `layout` has a sparse column and that column is complex and starts with 0x0005 (the vector follows
+//! the regular variable columns stored; trailing NULL and empty ones are left out before it), whatever the null
+//! bitmap says (review of #626). Past every regular column it must be one. Every part checked: a FormatError
+//! naming the table and the record's offset -- except where the bitmap says the regular column at that index
+//! holds a value: the vector must then also pass stricter checks (every id a sparse column's, the last value
+//! ending at its end), else it is that column when it has a LOB root pointer's 16 bytes, and
+//! a FormatError otherwise. None (data null) otherwise.
+SparseVector FindSparseVector(const RecordView &record, size_t var_count, const RowsetLayout &layout);
+
 //! Column `k` of `layout` in `record`, whose table variable columns are `var_count`
-//! (RowVarCount), by spec 085 § Rules, records, in its order: dropped -> Null; null bit past the
+//! (RowVarCount), by spec 085 § Rules, records, in its order: dropped -> Null; a sparse column -> its
+//! entry in `sparse` (FindSparseVector; spec 086 PR 3), Null without one; null bit past the
 //! record's column count -> Default when the layout gives one (a FormatError when the column has
 //! the default status and none was given, which would read NULL where the server reads the
 //! default; else Null); NULL bit -> Null; a fixed offset -> Inline, bounded by the fixed part (a bit
 //! column's whole byte; its bit is `bit_position`; an `unpadded` char / binary without its trailing
 //! spaces / zero bytes); a variable column -> Inline / OffRow, empty past
 //! the record's count. The uniquifier is a variable column like the others (empty = 0).
-ValueRef LocateValue(const RecordView &record, size_t var_count, const RowsetLayout &layout, size_t k);
+ValueRef LocateValue(const RecordView &record, size_t var_count, const SparseVector &sparse, const RowsetLayout &layout,
+					 size_t k);
 
 //! The record `record` through `layout`: one value per column (dropped and uniquifier columns NULL,
 //! a bit as one byte 0 / 1, LocateValue's rules and errors).
@@ -329,7 +371,9 @@ struct BootstrapTables {
 	//! columnstore: the model takes each partition's rowset with LayoutOf), a physical column syscolpars does not name,
 	//! or more physical columns than a null bit can number.
 	RowsetLayout BaseLayout(int32_t object_id) const;
-	//! The layout of rowset `rowset` of object `object_id` (BaseLayout's, for any rowset of it).
+	//! The layout of rowset `rowset` of object `object_id` (BaseLayout's, for any rowset of it). A columnstore's
+	//! delete bitmap's columns (ownertype 2) and a delta store's (ownertype 3) columns syscolpars does not name -- its
+	//! hidden key (rscolid 0), a TOMBSTONE's column dropped since -- are unnamed: no column of the table.
 	RowsetLayout LayoutOf(int32_t object_id, const SysRowset &rowset) const;
 	//! Every sysrowsets row of object `object_id`, in sysrowsets' order.
 	std::vector<const SysRowset *> RowsetsOf(int32_t object_id) const;
@@ -389,17 +433,50 @@ static constexpr size_t MAX_SYSTEM_TABLE_COLUMNS = 1024;
 //! MAX_SYSTEM_TABLE_COLUMNS columns is a FormatError (a damaged description).
 void ForEachRowsetRow(const PageStore &store, const SysAllocUnit &unit, const RowsetLayout &layout,
 					  const std::function<void(const SystemRow &)> &row);
+//! Spec 097 task 5: the system tables `units` (an open about to read them one after another) warmed in two rounds:
+//! their IAM chains with the extents of each unit's first and root pages, then the first WARM_EXTENTS other extents of
+//! each, read side by side (RunSideBySide) and dropped -- what stays is the file layer's cache, where the reads that
+//! follow find them (over a remote file two rounds of fetches where each table took its own, measured 0.22 s each at
+//! 100 ms). Only where that pays (WarmUpsPay: side by side, and a cache keeping the reads); else nothing is read. A
+//! null unit is skipped. Nothing fails here but an interrupt the sweep raises (below): every range read here the reads
+//! that follow read again (a wrong id's aside, which none needs), and an error is theirs to raise.
+//! Spec 097 task 6: between the rounds, the extents the chains list asked of the index (SweepWhenWanted): where they
+//! and what was read cover half a searched pass's cache blocks -- a catalog that grew with its data, spread over the
+//! file --, the pass is swept first; the second round runs all the same (the review of #736), for the extents in a
+//! pass no sweep read. `max_extents`: of each unit, the extents warmed (WARM_EXTENTS: ForEachDataPage's window; a
+//! table read along its leaf chain wants them all).
+static constexpr size_t WARM_EXTENTS = 32;
+void WarmUnits(const PageStore &store, const std::vector<const SysAllocUnit *> &units,
+			   size_t max_extents = WARM_EXTENTS);
+//! WarmUnits of the system base tables `names`: a name the database has no table of skipped, and one the bootstrap
+//! warmed already by its object id (once an opened backup; the model that calls this is built every statement).
+void WarmSystemTables(const PageStore &store, const BootstrapTables &tables, const std::vector<std::string> &names);
 //! The pages the IAM chain of `unit` lists, in chain order (its single pages, then every page of its
 //! extents): each may hold none of the unit's rows (not live, an IAM page, an upper index level).
 std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit);
+//! UnitPages' two halves, for a caller that reserves the list's memory before it is made (spec 089's
+//! mssql_backup_changed_tables, review of #811): the IAM chain of `unit`, its page count checked against what the
+//! backup carries and the tail laid out (a FormatError, nothing made); the most pages UnitPages lists from it; the
+//! list.
+AuPages ReadUnitChain(const PageStore &store, const SysAllocUnit &unit);
+uint64_t UnitPagesBound(const PageStore &store, const SysAllocUnit &unit, const AuPages &chain);
+std::vector<PagePointer> UnitPages(const PageStore &store, const SysAllocUnit &unit, const AuPages &chain);
 //! Page `at` into `out` when it is a live level-0 data page (false otherwise); one naming another unit
 //! than `unit` is a FormatError naming `table`, as is a page the store refuses.
 bool ReadUnitDataPage(const PageStore &store, const SysAllocUnit &unit, const PagePointer &at, const std::string &table,
 					  Page &out);
+//! ReadUnitDataPage of page `at` from `extent`, the copy of its extent read once (PageStore::LoadExtent, spec 097 D8).
+bool ReadUnitDataPageIn(const PageStore &store, const ExtentCopy &extent, const SysAllocUnit &unit,
+						const PagePointer &at, const std::string &table, Page &out);
 //! The records of types 0 and 1 of `page` through `layout`, each handed to `row` (ForEachRowsetRow's
 //! rules for one page: freed slots, ghosts, stubs and index records skipped; two slots at one record
 //! and a layout past MAX_SYSTEM_TABLE_COLUMNS refused).
 void ForEachPageRow(const Page &page, const RowsetLayout &layout, const std::function<void(const SystemRow &)> &row);
+//! The record offsets of `page`'s slots, by slot (0 for a freed one), checked as every reader of a page's records
+//! checks them: the page whole, its slot array within it, no two slots at one record, and -- for FixedVar records
+//! (`cd_records` false; a CD record's end is checked as it is read) -- no record running past the next one's start.
+//! A FormatError naming `what`.
+std::vector<uint16_t> CheckedSlotOffsets(const Page &page, const std::string &what, bool cd_records);
 //! ForEachRowsetRow's rows, kept.
 std::vector<SystemRow> ReadRowsetRows(const PageStore &store, const SysAllocUnit &unit, const RowsetLayout &layout);
 

@@ -51,7 +51,7 @@ EXECUTE_QUERY_NODE)`, said yes to every `SupportsPushdown` and logged every call
 | **the dry run's context** | the four `SupportsPushdown` overloads take **no `ClientContext`**; but the rewriter resolves every base table first through `Catalog::GetEntry(binder.context, …)`, i.e. our `MSSQLTableSet::GetEntry(context, …)` — on the **same thread**, before `SupportsPushdown(ref)`, in autocommit and inside a transaction (checked with `threads = 4`) | D1's column resolution reads the entries `GetEntry` resolved for this rewrite, recorded thread-locally — never a fresh lookup by name, which without a context would read the shared cache and miss the transaction's own layer (#380: a table the transaction created or altered) |
 | table functions | `range(3)` in the FROM is offered to `SupportsPushdown(ref)` | vetoed (D1 already says so) |
 | reference implementation | none in the DuckDB tree — only the base `Catalog` stubs | nothing to crib from |
-| `IS_REMOTE` side effects | `Catalog::CheckAmbiguousCatalogOrSchema` is skipped for a remote catalog (name resolution of `db.x`), and `DatabaseManager::GetRemoteCatalogCount() > 0` runs the rewriter on **every** statement in the process | D6 revised: `IS_REMOTE` follows the setting, read once at ATTACH |
+| `IS_REMOTE` side effects | `Catalog::CheckAmbiguousCatalogOrSchema` is skipped for a remote catalog (name resolution of `db.x`), and `DatabaseManager::GetRemoteCatalogCount() > 0` runs the rewriter on **every** statement in the process | D6 revised: `IS_REMOTE` follows the setting, read once at ATTACH; revised again 2026-12-17: a constant, see D6 |
 
 Premises that moved since the draft: `NOT IN` reaches the server since #367
 (AC-4 and D5's "NOT IN added" are done); #361 is merged (#368); #362 is still
@@ -118,7 +118,7 @@ The vocabulary, from § 9.2 — each row is a rendering the agreement suite
 | scalar functions | one exact form per name | starts from the scan's `function_mapping.hpp` (`lower`, `upper`, `trim`, `ltrim`, `rtrim`, `year` … `second`, `+ - * %`) keyed on **parsed** names — LIKE arrives as `~~` / `!~~` (ILIKE `~~*` vetoed), unary minus as `-` with one argument (its own entry beside the binary one); `negate`, `prefix` / `suffix` / `contains` are bound-tree names DuckDB's optimizer rules hand the scan's encoder and never reach the writer — grows one proven form at a time; vetoes as duckdb-mysql's and 061 § 4.5: `length` (`LEN` drops trailing spaces and counts UTF-16 units), `upper` / `lower` on non-ASCII (simple case mapping only — accepted as-is for the ASCII range: measured pushed today), `sqrt` / `ln` / `log` (server errors where DuckDB gives NaN), `power` / `exp` (overflow errors), `week` / `dayofweek` numbering |
 | GROUP BY + aggregates (forms revised in PR D, below) | positional and alias references **expanded** (T-SQL has neither: errors 164 / 207); `COUNT_BIG(*)` / `COUNT_BIG(x)` / `COUNT_BIG(DISTINCT x)`; `SUM(CAST(int AS bigint))`; `AVG(CAST(x AS float))`; `MIN` / `MAX` (`bit` → `CAST(b AS tinyint)`; strings under D4); `STRING_AGG(CAST(x AS nvarchar(max)), <literal>) WITHIN GROUP (ORDER BY …)`; `STDEV` / `STDEVP` / `VAR` / `VARP`; `agg(x) FILTER (WHERE c)` → `agg(CASE WHEN c THEN x END)`, `COUNT(*) FILTER (WHERE c)` → `COUNT_BIG(CASE WHEN c THEN 1 END)` | veto `first` / `any_value`, `arg_*`, `median` / `quantile` / `mode`, `approx_count_distinct` (a different estimator), `list` / `array_agg` / `histogram`, `bit_*`, `corr` / `covar_*` / `regr_*`, a non-literal `string_agg` separator, GROUP BY ALL / ROLLUP / CUBE / GROUPING SETS |
 | JOIN (revised in PR D, below: SEMI / ANTI as EXISTS, the USING and ON limits) | INNER / LEFT / RIGHT / FULL / CROSS with ON; USING expanded to ON | the ON condition is any expression the writer renders — non-equi, OR, functions, subqueries — nothing join-specific; veto NATURAL, SEMI / ANTI, ASOF, POSITIONAL, LATERAL |
-| ORDER BY | `ORDER BY`; NULL placement: SQL Server has no NULLS FIRST / LAST and sorts NULL lowest (ASC → first, DESC → last) while DuckDB's default is NULLS LAST for both, and `MSSQLOptimizer` **refuses** the mismatch today (`IsNullOrderCompatible`: NOT NULL column, or the requested placement already the server's — a bare `ORDER BY nullable_col` never pushes). The writer **emulates** it — `CASE WHEN x IS NULL THEN 1 ELSE 0 END, x` (0 / 1 by the requested placement) when the column is nullable and the placements differ — new work (W2), shared back into `MSSQLOptimizer` (W4) so both paths push the same shapes. In `MSSQLOptimizer` (PR A) only under a LIMIT: the leading CASE key defeats an index, so a plain ORDER BY is cheaper sorted by DuckDB; and a TOP N is not pushed while a non-optional filter stays client-side (it would be applied after the server's cut) | string keys under D4 only; an ORDER BY **inside** a subquery, derived table or CTE renders only with a LIMIT / OFFSET (`TOP` / `OFFSET-FETCH`) — without one it is vetoed: SQL Server rejects it (1033) and DuckDB promises no order there either. The dry run checks renderability per node; this positional rule is the node writer's, which knows its nesting |
+| ORDER BY | `ORDER BY`; NULL placement: SQL Server has no NULLS FIRST / LAST and sorts NULL lowest (ASC → first, DESC → last) while DuckDB's default is NULLS LAST for both, and `MSSQLOptimizer` **refuses** the mismatch today (`IsNullOrderCompatible`: NOT NULL column, or the requested placement already the server's — a bare `ORDER BY nullable_col` never pushes). The writer **emulates** it — `CASE WHEN x IS NULL THEN 1 ELSE 0 END, x` (0 / 1 by the requested placement) when the column is nullable and the placements differ — new work (W2), shared back into `MSSQLOptimizer` (W4) so both paths push the same shapes. In `MSSQLOptimizer` (PR A) only under a LIMIT: the leading CASE key defeats an index, so a plain ORDER BY is cheaper sorted by DuckDB; and a TOP N is not pushed while a non-optional filter stays client-side (it would be applied after the server's cut) | string keys under D4 only; an ORDER BY **inside** a subquery, derived table or CTE renders only with a LIMIT / OFFSET (`TOP` / `OFFSET-FETCH`) — without one it is vetoed: SQL Server rejects it (1033) and DuckDB promises no order there either. The dry run checks renderability per node; this positional rule is the node writer's, which knows its nesting. *Superseded by the ORDER BY rule (owner 2026-10-21, built 2026-12-09; `after-0.3.0.md`): a nested ORDER BY with no LIMIT is written `… OFFSET 0 ROWS` (vetoed only on Synapse, which has no OFFSET), and a key the server orders otherwise leaves a vehicle's own ORDER BY to DuckDB* |
 | LIMIT / OFFSET | `TOP n`; `OFFSET … FETCH` (`ORDER BY (SELECT NULL)` when there is no ORDER BY — both sides are arbitrary then) | |
 | DISTINCT, set operations | `DISTINCT`; UNION / UNION ALL / EXCEPT / INTERSECT | veto DISTINCT ON, `EXCEPT ALL` / `INTERSECT ALL`, UNION BY NAME |
 | CTEs, subqueries | `WITH`; scalar / EXISTS / IN / quantified (`= ANY`) subqueries, correlated included | veto recursive CTEs (spec 080 material: UNION ALL only, no RECURSIVE keyword) |
@@ -232,7 +232,11 @@ server's describe (`column_types` '').
   replace it).
 - *DISTINCT* as `SELECT DISTINCT`; under it an ORDER BY term must be the
   result column itself (145): no NULL-placing CASE, no varbinary key, no
-  column read through a CAST.
+  column read through a CAST. A window function's key is the result column's
+  alias, not its expression again: the server does not take one repeated for
+  its select-list item (#710). Another computed key (an aggregate) keeps its
+  expression, which the server matches and an alias might not name
+  unambiguously under the database's collation (209; review of #718).
 - *Joins.* Every relation of a join is aliased by the statement (`[r1]`,
   `[r2]`, ...) and every column qualified by it, so no user alias or table
   name shadows another. Left-deep INNER / LEFT / RIGHT / FULL / CROSS joins
@@ -611,6 +615,22 @@ No second binding: the writer types a constant from its peer as the binder
 would, and vetoes where it cannot know.
 
 ### D6 — setting and switches
+
+**Revised again 2026-12-17 (owner).** Read **per statement**, in the dry run (`MSSQLCatalog::RemotePushdownOn`
+in `WriteResolved`; the kept run cannot hand a DML back): this session's own `SET mssql_remote_pushdown`
+(a plain `SET` is the session's: `SetScope::SESSION`; a NULL is no SET), else the catalog's `remote_pushdown`
+ATTACH option, else `SET GLOBAL` -- "сессия - аттач - глобально", strictly: asked about DuckLake's metadata
+catalog (attached `remote_pushdown false`), the owner chose that a session's `SET … = true` turns it on there
+too. So every catalog answers `IS_REMOTE` and `EXECUTE_QUERY_NODE` (a constant, as the draft below wanted:
+`remote_catalog_count` stays consistent), and § 0.1's side effects -- the rewriter on every statement, the
+ambiguity check skipped, `main` as the default schema -- hold for every catalog. Why a session switch: whether a
+statement gains on the server depends on its indexes and the result's volume, which the extension cannot know
+(owner: no automatic rule); the docs recommend `SET mssql_remote_pushdown = false` to a user who finds a
+statement slower sent whole. `mssql_maxdop` (BIGINT, default 0) is read the same way (`MSSQLCatalog::Maxdop`,
+ATTACH option `maxdop`) and puts `OPTION (MAXDOP n)` on every statement the extension writes (the kept run here,
+the catalog scan, the staged UPDATE / DELETE / MERGE). Both are decided at planning: a prepared SELECT pushed whole
+keeps its `PREPARE`'s answer and hint (its vehicle registers no catalog read, so DuckDB does not bind it again);
+every other prepared statement is bound again at EXECUTE and follows the current values (measured, review of #801).
 
 **Revised 2026-09-23.** `mssql_remote_pushdown` (BOOLEAN) is read **once per
 catalog, at ATTACH**, and fixes that catalog's answer to **both** `IS_REMOTE`

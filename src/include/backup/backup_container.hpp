@@ -4,8 +4,9 @@
 // backup/backup_container.hpp
 //
 // Spec 085 task 4: the MSSQLBAK container SQL Server writes for a compressed (or encrypted)
-// backup. A 4 KB header ("MSSQLBAK", version, flags), a plain SFMB at 4 KB, then from 8 KB a
-// chain of blocks back to back -- a 28-byte header (kind, output size in 512-byte units, payload
+// backup, laid out in the backup's blocks (BLOCKSIZE, ContainerBlockSize: 4 KB on a disk of 4 KB sectors, 64 KB
+// for BACKUP TO URL). A header ("MSSQLBAK", version, flags) in the first block, a plain SFMB in the second, then
+// from the third a chain of blocks back to back -- a 28-byte header (kind, output size in 512-byte units, payload
 // length) and its payload -- whose outputs, concatenated, are the MTF data set (SSET .. MSLS) of
 // an uncompressed backup. After the chain a seek index names the blocks that start a few MTF
 // positions (the end of each data pass, the trailer): spec 085 § Rules (MSSQLBAK), task 4.
@@ -18,6 +19,7 @@
 
 #pragma once
 
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_mtf.hpp"
 
 #include <array>
@@ -45,6 +47,22 @@ struct ContainerHeader {
 	CompressionAlgorithm algorithm = CompressionAlgorithm::None;
 	//! An encrypted backup's encryptor thumbprint (20 bytes at 0x18, E4); zeros otherwise.
 	std::array<uint8_t, 20> encryptor_thumbprint{};
+	//! Spec 087: an encrypted backup's wrapped key (u32 length after the thumbprint, then the blob: the
+	//! certificate's modulus size, 384 for RSA-3072, E4); empty otherwise.
+	std::vector<uint8_t> wrapped_key;
+	//! Spec 087 E4c: a TDE database's compressed backup (flag bits 0x8 | 0x20): its blocks are encrypted under the
+	//! database's DEK, which the header keeps wrapped at 0x214 (u32 20, the TDE certificate's thumbprint, u32 the
+	//! wrapped length, the blob); the pages in its data set are in clear.
+	bool tde = false;
+	std::array<uint8_t, 20> tde_thumbprint{};
+	std::vector<uint8_t> wrapped_dek;
+};
+
+//! Spec 087: a container's content keys -- the backup's own (BACKUP ... WITH ENCRYPTION) and, for a TDE
+//! database's compressed backup (E4c), the DEK -- each null when the container has no such layer.
+struct ContainerKeys {
+	std::shared_ptr<const ContentKey> backup;
+	std::shared_ptr<const ContentKey> dek;
 };
 
 //! True when `file` starts with the container's magic (and so is not plain MTF).
@@ -55,13 +73,25 @@ ContainerHeader ReadContainerHeader(const RandomAccess &file);
 
 //! One block of the chain, as its 28-byte header describes it.
 struct ChainBlock {
-	uint8_t kind = 0;		// 0x21 compressed, 0x23 stored
+	uint8_t kind = 0;		// 0x21 compressed, 0x23 stored; encrypted (spec 087): 0x31, 0x33; TDE (E4c): 0x61, 0x71
 	uint64_t physical = 0;	// its header's file offset
-	uint32_t payload = 0;	// payload bytes after the header
+	uint32_t payload = 0;	// payload bytes after the header, on disk
+	uint32_t plain = 0;		// the payload's plaintext length (an encrypted block's ciphertext is longer)
 	uint32_t output = 0;	// decompressed bytes: unit × 512
 	uint64_t logical = 0;	// where its output starts in the data set
 	bool Stored() const {
-		return kind == 0x23;
+		return (kind & 0x0F) == 0x03;
+	}
+	//! Spec 087: its payload is ciphertext -- of the backup's key (bit 0x10), of a TDE database's DEK (bit 0x40,
+	//! E4c), or of both: the backup's layer outside. The IV of either is the header's [4:20].
+	bool Encrypted() const {
+		return (kind & 0x50) != 0;
+	}
+	bool BackupLayer() const {
+		return (kind & 0x10) != 0;
+	}
+	bool DekLayer() const {
+		return (kind & 0x40) != 0;
 	}
 };
 
@@ -76,13 +106,34 @@ struct BlockChain {
 	//! Every block's count after WalkChain; 0 for a chain located from its tail.
 	uint64_t block_count = 0;
 	uint64_t logical_size = 0;
+	//! Where the chain's first block is: one block after the head's SFMB (ContainerFilemarks; two blocks in, three
+	//! for an encrypted, stored container).
+	uint64_t start = 0;
 	uint64_t end = 0;
 };
 
-//! The chain of `file` from 8 KB, walked header by header (the payloads are skipped, not read).
-//! Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against
-//! the file and the 64 KB block limit.
-BlockChain WalkChain(const RandomAccess &file);
+//! The backup's block size, the container's layout unit (BLOCKSIZE: 4 KB on a disk of 4 KB sectors, 64 KB for
+//! BACKUP TO URL): the soft filemark block size of its TAPE (ReadContainerTape), × 512. Refused unless a power of 2
+//! from 512 to 65536, as BACKUP takes it.
+uint32_t ContainerBlockSize(const std::vector<uint8_t> &tape);
+
+//! Where a container's plain SFMBs are (MTF's soft filemarks, each a block long): the head's, the chain starting one
+//! block after it, and the tail's, the tail record just before it. Read from the file: its last block is the last
+//! SFMB, whose entries are the byte offsets of the two (measured on every kind -- compressed, encrypted, TDE -- at
+//! 4 to 64 KB; the head one block in, or two for an encrypted, stored container, whose media label is a block
+//! long). `tail` is 0 when the file has no last SFMB naming them (cut short); then the head is the first SFMB at a
+//! block boundary after the header.
+struct ContainerFilemarks {
+	uint32_t block_size = 0;
+	uint64_t head = 0;
+	uint64_t tail = 0;
+};
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size);
+
+//! The chain of `file`, one block after its head SFMB (`marks`), walked header by header (the payloads are skipped,
+//! not read). Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against the file
+//! and the 64 KB block limit.
+BlockChain WalkChain(const RandomAccess &file, const ContainerFilemarks &marks);
 
 //! One entry of the seek index after the chain: a block that starts at `logical`.
 struct SeekEntry {
@@ -98,7 +149,8 @@ struct SeekEntry {
 //! read that walks up to an entry checks it lands there (ContainerStream), the MTF walk of the data
 //! set reads a DBLK at each entry (the pass boundaries) and checks it, and a page read checks the
 //! page's header names it (D4).
-bool OpenChainFromTail(const RandomAccess &file, BlockChain &chain, std::vector<SeekEntry> &seek);
+bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks, BlockChain &chain,
+					   std::vector<SeekEntry> &seek);
 
 //! The block holding logical offset `logical`, found from its checkpoint by walking headers.
 ChainBlock FindBlock(const RandomAccess &file, const BlockChain &chain, uint64_t logical);
@@ -115,7 +167,10 @@ using BlockDecoder =
 //! The container's media label: the TAPE block (with its RAID stream: the media set, its family
 //! count and this file's number) that a compressed backup keeps in its header, as a chain block at
 //! 0x1E0 (E13 follow-up, 16 of 16 containers), decoded. Throws when it is not there.
-std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder);
+//! An encrypted container's (spec 087) is decrypted with `keys` first; a TDE database's compressed backup
+//! (`header.tde`, E4c) keeps its label at 0x438.
+std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder,
+									   const ContainerKeys &keys = ContainerKeys(), bool tde = false);
 
 //! The data set as a RandomAccess over the container: a read finds its blocks through the chain
 //! and decodes them (stored blocks are copied; compressed ones go to `decoder`, which may be
@@ -132,7 +187,9 @@ std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDeco
 //! each with its own buffer (task 7).
 class ContainerStream : public RandomAccess {
 public:
-	ContainerStream(const RandomAccess &file, BlockChain chain, BlockDecoder decoder);
+	//! `keys` (spec 087): an encrypted container's content keys, its blocks decrypted before they are decoded.
+	ContainerStream(const RandomAccess &file, BlockChain chain, BlockDecoder decoder,
+					ContainerKeys keys = ContainerKeys());
 
 	uint64_t Size() const override {
 		return chain_.logical_size;
@@ -145,9 +202,39 @@ public:
 	ChainBlock BlockOf(uint64_t logical) const {
 		return Locate(logical);
 	}
+	//! Spec 097 task 5: a file offset at or before the block whose output holds data-set offset `logical`, reading
+	//! nothing: the walk's frontier where its span is not walked past `logical`, else the mark before it (at most
+	//! MARK_BYTES of the file and a block before the block). It can be less than for a smaller `logical` asked
+	//! earlier, while the frontier was there (the walk moved on less than a mark since): ReadInOrder keeps the larger.
+	uint64_t FileAtOrBefore(uint64_t logical) const;
+	//! Spec 097 task 5: [from, to) of the data set read in order -- a log tail -- its blocks' bytes read ahead by the
+	//! file (its ReadInOrder), told where the chain's reads start as they move on (FileAtOrBefore); null where the file
+	//! reads nothing ahead.
+	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
 	//! The chain as the stream was made (its checkpoints bound the spans; nothing adds to them).
 	BlockChain Chain() const {
 		return chain_;
+	}
+	//! Spec 097 D3: the blocks from the one whose output starts at data-set offset `from` to the checkpoint whose
+	//! output starts at `to` (a seek index entry's block: a pass ends there, E13) placed by arithmetic -- block k at
+	//! the first's offset + k × its size -- where the sums prove them one size: a container with no compression
+	//! (every block stored, its payload no shorter than its output), the first block a full 64 KB, the span a
+	//! whole number of its size whose outputs reach `to` exactly. Then n stored blocks of at most that size and
+	//! output fill n of its sizes and outputs only when each is it. The sums prove it of stored blocks only: a block
+	//! of another kind in the span (one a container with no compression is not written with) is not excluded by
+	//! them, and a placed read inside one whose bytes parse as a header of the run's kind and lengths is served --
+	//! within D1's default trust in the layout, as a seek entry that lies is; strict_layout walks (the review of
+	//! #725). Each is still checked where it is read (its header the first's kind and lengths); one that is not stops
+	//! the arithmetic, and the chain is walked (Locate). False when the sums do not hold; `from` is located by the
+	//! walk (a pass's first block: the data set's head).
+	bool PlaceByStride(uint64_t from, uint64_t to) const;
+	//! Spec 097 task 4 part 2 (the scan's read-ahead): the blocks the arithmetic places (PlaceByStride) for data-set
+	//! bytes [logical, logical + count) read through the file, not decrypted or decoded, so ReadAt reads them from
+	//! the file layer's cache; false, the rest not read, at the first block no run places (the walk's to find).
+	bool PrefetchPlaced(uint64_t logical, uint64_t count) const;
+	//! The blocks read where the arithmetic put them (for the tests and the counters).
+	uint64_t PlacedReads() const {
+		return placed_reads_.load();
 	}
 	//! The marks kept, every span's (for the tests: what the reads walked, D4a's bound).
 	uint64_t MarkCount() const;
@@ -184,6 +271,19 @@ private:
 	static constexpr uint64_t NEAR_OUTPUT = 64 << 10;
 	//! `block` read and decoded; touches no member but the file and the decoder (no lock).
 	Shared Decode(const ChainBlock &block) const;
+	//! `block` decoded from its bytes (its header's, then its payload's).
+	Shared DecodeBytes(const ChainBlock &block, const uint8_t *bytes) const;
+	//! Spec 097 D3: blocks of one size, PlaceByStride's: `first` and the `count` blocks from it (it included).
+	struct StrideRun {
+		ChainBlock first;
+		uint64_t count = 0;
+		mutable std::atomic<bool> broken{false};
+	};
+	using RunList = std::vector<std::shared_ptr<const StrideRun>>;
+	//! The block of a run that holds data-set offset `logical`, where a run not broken holds it.
+	bool Placed(uint64_t logical, ChainBlock &block, const StrideRun *&run) const;
+	//! `block` (Placed's) read and decoded, its header checked to be the run's; null, the run broken, when it is not.
+	Shared DecodePlaced(const ChainBlock &block, const StrideRun &run) const;
 	//! `decoded` into the oldest slot, unless a reader kept the same block meanwhile; the lock is held.
 	void KeepLocked(Shared decoded) const;
 	//! The recent block holding data-set offset `logical`, or null; the lock is held.
@@ -206,6 +306,7 @@ private:
 	const RandomAccess &file_;
 	const BlockChain chain_;
 	BlockDecoder decoder_;
+	ContainerKeys keys_;
 	std::string name_;
 	//! This stream among every one made, so a thread's last block (ReadAt) is never another
 	//! stream's, even one at a reused address.
@@ -222,6 +323,12 @@ private:
 	static constexpr size_t RECENT_BLOCKS = 64;
 	mutable std::vector<Shared> recent_ = std::vector<Shared>(RECENT_BLOCKS);
 	mutable size_t next_slot_ = 0;
+	//! Spec 097 D3's runs, published whole: a reader loads the list with no lock; PlaceByStride makes a new one
+	//! under `runs_lock_`, keeping every list made until the stream goes (a reader may still hold an older one).
+	mutable std::atomic<const RunList *> runs_{nullptr};
+	mutable std::mutex runs_lock_;
+	mutable std::vector<std::unique_ptr<RunList>> run_lists_;
+	mutable std::atomic<uint64_t> placed_reads_{0};
 };
 
 }  // namespace backup

@@ -45,6 +45,10 @@ Test environment uses these variables (auto-exported by Makefile):
 - `MSSQL_TESTDB_DSN` — ADO.NET connection string for TestDB
 - `MSSQL_TEST_URI` / `MSSQL_TESTDB_URI` — URI connection strings
 - `MSSQL_TEST_DSN_TLS` — TLS URI (NOT exported by default, TLS tests skipped without it)
+- `MSSQL_TEST_TLS_ADO` / `MSSQL_TEST_TLS_URI` / `MSSQL_TEST_TLS_SECRET` — the TLS options of a connection a
+  test builds itself (spec 098): `TrustServerCertificate=yes` / `trustservercertificate=true` /
+  `trust_server_certificate true` normally, the `Encrypt=Strict` spellings on the strict lane. 13 files
+  gate on them and SKIP without them
 
 Test groups: `[sql]`, `[integration]`, `[mssql]`, `[dml]`, `[transaction]`
 
@@ -106,6 +110,7 @@ prompt: |
      set -a && source .env && set +a
      export MSSQL_TEST_DSN="Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=${MSSQL_TEST_DB};User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS}"
      export MSSQL_TESTDB_DSN="Server=${MSSQL_TEST_HOST},${MSSQL_TEST_PORT};Database=TestDB;User Id=${MSSQL_TEST_USER};Password=${MSSQL_TEST_PASS}"
+     export MSSQL_TEST_TLS_ADO="TrustServerCertificate=yes" MSSQL_TEST_TLS_URI="trustservercertificate=true" MSSQL_TEST_TLS_SECRET="trust_server_certificate true"
      build/release/test/unittest "[GROUP]" --force-reload
   Replace [GROUP] with: [sql], [integration], [mssql], [dml], or [transaction].
   For a single file: build/release/test/unittest "test/sql/path/to/file.test" --force-reload

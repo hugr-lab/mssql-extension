@@ -5,9 +5,11 @@ exist).
 
 The design and every owner decision are in `research/RESEARCH.md` (R§n). The evidence is in
 `research/research-*.md` and the experiments `research/experiments/E1`–`E7` (E7, partitioning, finished after
-the first draft and is integrated: 085's partition model, 089's ownership rule and maintenance
-evidence). The importer that consumes this work is mssql-ducklake; its draft specs are 022–024 in
-[hugr-lab/mssql-ducklake](https://github.com/hugr-lab/mssql-ducklake/tree/main/specs).
+the first draft and is integrated: 085's partition model, 089's ownership rule (dropped with the lake
+as base, DQ-52) and maintenance evidence). The importer that consumes this work was to be mssql-ducklake,
+whose draft specs are 022–024 in
+[hugr-lab/mssql-ducklake](https://github.com/hugr-lab/mssql-ducklake/tree/main/specs); since DQ-53 it is
+089's applier, in this extension, and those specs are superseded.
 The owner's decisions on both series' questions are in one list, [decisions.md](decisions.md)
 (DQ-nn; each one decided or accepted).
 
@@ -22,10 +24,10 @@ experiment ran on; **(unverified)** = inferred or never observed.
 | [086](../086-backup-row-formats-and-types/spec.md) | row formats and types | ROW and PAGE compression, sparse, `xml`, the 2025 `json` spike (`sql_variant`, spatial, `hierarchyid`, `vector`: spec 093, both paths, 2026-11-13) | 085 | 25 d, 5 wk + `json` spike 1–2 wk | medium (ROW / PAGE known only through DbReader's facts); high for `json` |
 | [087](../087-backup-encryption/spec.md) | encryption and TDE | the `mssql_backup_key` secret, selection by scope then thumbprint, encrypted containers, TDE pages | 085 | 16.5 d, 3–3.5 wk + E10 spike | low–medium; the TDE log tail is open |
 | [088](../088-backup-columnstore/spec.md) | columnstore | E5's decoder in C++: segments, dictionaries, VLD, rowgroups, delete bitmaps, delta stores, archive | 085 (+ CD integers from 086 PR 1) | 37.5 d, 6–9 wk | medium (version drift) |
-| [089](../089-backup-incremental-api/spec.md) | the incremental API | the chain check, changed and freed pages with each page's previous owner from the base IAM images, dead / gone / moved AUs (E7's ownership rule), allocation images, the catalog mirror, LOB fragment maps, lake-mode decoding of a lone differential, the Parquet export in DuckLake's layout | 085 | 41.5 d, 8 wk | medium |
-| [090](../090-backup-tail-recovery/spec.md) | tail recovery | redo and undo of a backup's own log tail, restore mode and lake mode, pending pages with the allocation-first rule, stale pages with variant 1, the allocation images of the recovered state | 085, 089 | 58.5 d, 10–12 wk | medium |
+| [089](../089-backup-incremental-api/spec.md) | the change feed and its applier | **revised 2026-12-17 (DQ-53)**: the change feed completed (row changes over recovered states, clustered columnstore changes, changed tables, indexes and keys, rid moves) and `mssql_backup_apply`, which writes it into a DuckLake, one snapshot per source version, with DQ-49's modes; Iceberg later. Was: the lake-mode reader and the Parquet export (41.5 d) | 085, 088, 090 | 68–71 d | medium |
+| [090](../090-backup-tail-recovery/spec.md) | tail recovery | redo and undo of a backup's own log tail, restore mode, and chain mode over log backups (planned, D12). Lake mode (pending pages with the allocation-first rule, stale pages with variant 1, the allocation images of the recovered state) was dropped by DQ-52 | 085 (089 until DQ-52) | 58.5 d, 10–12 wk | medium |
 
-**Total ≈ 264–266 working days since 2026-11-13, about 53 weeks for one developer (274.5–276.5, 55 weeks, before 086's shared types moved to spec 093); about 37 weeks with two** (085's
+**Total ≈ 264–266 working days since 2026-11-13 (with 089 at its old 41.5 d; revised to 63–66 d on 2026-12-17, DQ-53, to 66–69 d after its review on #802, and to 68–71 d after its second: ≈ 290.5–295.5 d in all), about 53 weeks for one developer (274.5–276.5, 55 weeks, before 086's shared types moved to spec 093); about 37 weeks with two** (085's
 84.5–86.5 days (79 before PR 2 was split in five, owner 2026-11-10), then track A's 89 days beside track B's 101, 089's docs day included; see below). The
 `json` decoder (086 PR 6, ~3 d, only if E9 passes), the spikes E9 and E10, and spec 091 (SQL Server
 code pages, generated tables and vectorized kernels), which 085 PR 2 needs, are outside the total;
@@ -36,7 +38,8 @@ which runs beside the series (31–41 d, both read paths); track B is about 90.5
 calendar. Building is decided per track: 085 with track A (085 → 089 PR 1 → 090; 84.5–86.5 + 89 working
 days) as one commitment, and 086, 087 and 088 each as its own call. After 089 PR 1 mssql-ducklake
 already imports quiet backups and refuses the rest by name, so stopping there leaves a working
-product.
+product. (Track A has been 085 → 090 restore mode → 089 since DQ-52 and DQ-53, § Order and
+dependencies.)
 
 ### Why this split (and where it departs from the suggested one)
 
@@ -48,27 +51,34 @@ The suggested split was kept, with these placements made explicit:
 - **Filter pushdown is out of 085's first cut.** DuckDB 2.0 makes a scan apply every filter it accepts
   (CLAUDE.md); 085 ships projection pushdown and measures filter pushdown with late materialisation
   before committing to it (088 revisits it for rowgroup elimination, where it pays most).
-- **`since_lsn` and `mssql_backup_changed_pages` are in 089, not 085.** They are only meaningful
-  together with the base state a lone differential needs (089 D4, D5), and 085 stays the restore-a-file
-  reader.
-- **The Parquet export is in 089**, as its second PR. The owner's "Parquet first" (R§6.2) needs a
-  parallel writer that keeps physical order, so that a page's rows sit in few files and DuckLake's
-  `DELETE` by `_mssql_page` reads few; only the reader can do that. The plain-SQL path works before
-  it, so the importer is not blocked.
+- **089 completes the change feed 085 PR 4c began** (DQ-52, DQ-53). It compares two versions read
+  from the files, both recovered (`table_changes` past W(P), `changed_tables`), and 085 stays the
+  restore-a-file reader. The first plan here (`since_lsn`, `mssql_backup_changed_pages` and the base
+  state a lone differential needs) was dropped with the lake as base.
+- **The Parquet export is deferred** (089 § Later versions). It was 089's second PR, for "Parquet first"
+  (R§6.2): a writer keeping physical order, so that DuckLake's `DELETE` by `_mssql_page` read few files.
+  The lake no longer has `_mssql_page`; 089's applier matches rows by key and loads through DuckLake's
+  own writer (089 D4, D11). The export comes back only if 089 task 13's measurement of the initial load
+  asks for it.
 - **NCCI reading is dropped from 088**: the scan reads a table's base rowset, which an NCCI duplicates.
 
 ## Order and dependencies
 
 ```mermaid
 flowchart LR
-  c085[085 core] --> c089a[089 PR 1: incremental scan path]
-  c089a --> c090[090 tail recovery]
+  c085[085 core] --> c090[090 restore mode]
+  c090 --> c089a[089 PR 1a-1c: change feed]
+  c089a --> c089b[089 PR 2: DuckLake applier]
+  c089a --> c089d[089 PR 1d: columnstore row changes]
+  c088 --> c089d
+  c090 --> c090c[090 chain mode]
+  c089a -.PR 1a: W, shared versions.-> c090c
+  c090c -.log backups as versions.-> c089b
   c085 --> c086a[086 PR 1-2: ROW, PAGE]
   c085 --> c087[087 encryption, TDE]
   c086a --> c088[088 columnstore]
   c085 --> c088
   c086a --> c086b[086 PR 3-6: types, json]
-  c089a --> c089b[089 PR 2: export]
   c086a -.ROW in recovery.-> c090
   c088 -.delta stores in recovery.-> c090
   c087 -.E10: TDE log.-> c090
@@ -81,26 +91,32 @@ collation → code page table; 085 maps the on-disk CollationId onto 091's table
 tables, the double-byte ones included (085 D7, task 13; moved from 086 D9 by the owner, 2026-11-11:
 a backup has no server to convert a varchar).
 
-**Track A (the lake's critical path): 085 → 089 PR 1 → 090.** After 089 PR 1, mssql-ducklake can import
-quiet backups and differentials exactly, refusing a file in which any imported table is not
-`consistent` (the owner's "no dirt" holds by refusal, 022 D11). After 090, it imports busy backups
-exactly. Every apply by LSN, a differential or a full applied incrementally, also waits on 085 task 3
-(PR 1) locating the recovery fork (`RecoveryForkID`, `FirstRecoveryForkID`, `ForkPointLSN`): until
-the fork id is read, 089's chain check refuses it, and a lake that recorded no fork takes a rebase on
-a full first (089 D7, 023 C1).
+**Track A (the lake's critical path): 085 → 090 restore mode → 089 PR 1 → 089 PR 2, with 090's chain mode
+beside 089** (DQ-52, DQ-53; it was 085 → 089 PR 1 → 090 before them). Once 089 PR 2 lands, the applier
+mirrors fulls and differentials exactly, every table recovered; a table recovery cannot cover follows the
+`unrecoverable` policy (the owner's "no dirt", 089 D2). Log backups join as versions with chain mode. A
+step across a recovery fork (a restore) is not a change set: the history reads the fork ids (085 task 3),
+and 089 D7 compares such a step by key.
 
-**Track B (coverage): 086 PR 1–2 (ROW, PAGE) → 087 → 088 → 086 PR 3–6 → 089 PR 2.** ROW and PAGE first
+**Track B (coverage): 086 PR 1–2 (ROW, PAGE) → 087 → 088 → 086 PR 3–6.** ROW and PAGE first
 because real databases use them widely and 088 needs the CD integer decoder; then encryption (small);
-then columnstore (required, owner); then the long tail of types; then the export.
+then columnstore (required, owner); then the long tail of types. (It ended with 089's export before
+DQ-53.)
 
-With one developer, interleave: 085, 089 PR 1, 086 PR 1–2, 090, 087, 088, 086 PR 3–6, 089 PR 2: 090
-before 088 (R§10.4; DQ-03, accepted). With two, the tracks run side by side.
+With one developer, interleave (before DQ-52): 085, 089 PR 1, 086 PR 1–2, 090, 087, 088, 086 PR 3–6, 089
+PR 2: 090 before 088 (R§10.4; DQ-03, accepted). With two, the tracks run side by side.
 
 **Revised by the owner, 2026-11-19: coverage first, the import last.** The DuckLake import (089, then 090)
 is built once the reader covers everything a backup holds, so it is not reworked for each format: 085
 (PR 5 last) → 086 PR 2–4 (PAGE, sparse, `xml`) → 087 (encryption, TDE) → 088 (columnstore), spec 093's
 types beside them → 089 → 090. The dependencies above still hold (088 needs 086 PR 1's CD integers, merged;
-090 needs 089).
+090 needed 089 until DQ-52, below).
+
+**Revised again, 2026-12-03 and 2026-12-17 (DQ-52, DQ-53).** The files are the base, so 090 no longer
+needs 089. 090's restore mode was built first (PR 1–4c, merged by 2026-12-17), and its chain mode comes
+next. 089 is now the change feed and its applier. Its PR 1 (the feed, as four PRs since the review of #802)
+and PR 2 (the DuckLake applier) do not wait for chain mode: on fulls and differentials the lake follows the differentials' cadence, and log
+backups join as versions when chain mode lands.
 
 Each PR merges before the next opens (no stacked PRs).
 
@@ -112,12 +128,16 @@ Each PR merges before the next opens (no stacked PRs).
 | 1: ROW / PAGE, sparse, `sql_variant`, xml, spatial, vector; overlay; locators; parallel scan | 5–6 wk, med | 7–8 wk + json spike | 086 | overlay / locators / parallel moved to 085; `hierarchyid` added (the double-byte code pages moved to 085 PR 2d); one oracle test per type |
 | 1b: encryption and TDE | 1–2 wk, low–med (E4) | 3–3.5 wk + E10 | 087 | the secret type, the selection rule, CI fixtures; the TDE log tail found open |
 | 1c: tail recovery | 9–12 wk, med (E3, E6) | 10–12 wk | 090 | about a week of it (the log reader) is in 085; guard extensions listed separately (ROW and PAGE 2–3, ADR / RCSI 3–4, DDL 1–2 wk) |
-| 2: mssql-ducklake import | 3–4 wk, med | not in this series (mssql-ducklake 022–024: 18.5–23.5 wk) | — | the reader side of it is 089 (8 wk), which §8 did not cost |
+| 2: mssql-ducklake import | 3–4 wk, med | 68–71 d, ≈ 14 wk | 089 | the importer is 089's applier, in this extension since DQ-53, with the change feed it needs (mssql-ducklake 022–024, 18.5–23.5 wk, superseded) |
 | 3: columnstore | 5–8 wk, med (E5) | 6–9 wk | 088 | E11 (columnstore in differentials) added, NCCI dropped |
-| 4: log backups | 3–6 mo, high | not in this series | — | — |
+| 4: log backups | 3–6 mo, high | 090's chain mode: spec 090 D12, ≈ 28–29 d with C5 and C6 (#808) | 090, 089 | log backups as versions of a history, recovered as one log (DQ-52); 089's applier takes them as it takes differentials. CDC stays out |
 | 5: QAT_DEFLATE, 2025 `json` | open | `json`: 086's spike; QAT: none | 086 | QAT_DEFLATE is refused by name |
 
 ## What mssql-ducklake consumes from each
+
+The rows of 085–088 and 090 are the plan of 2026-11, with the lake as base (`_mssql_page`, LOB maps,
+pending pages). Since DQ-52 and DQ-53 the importer is 089's applier, in this extension: its row says
+what it uses, and the lake holds no `_mssql_page` or `_mssql_lob`.
 
 | spec | functions and columns | what the importer does with them |
 |---|---|---|
@@ -125,7 +145,7 @@ Each PR merges before the next opens (no stacked PRs).
 | 086 | the same functions on compressed tables and the remaining types | real-world tables; `VARIANT` columns (not inlined); `FLOAT[n]` cast to `FLOAT[]` (DuckLake has no `ARRAY`) |
 | 087 | the `mssql_backup_key` secret; `needs_key`, thumbprints in `mssql_backup_info` | nothing of its own: secrets apply to the file functions; a TDE backup's status is `unknown` until E10, so the importer refuses it until then (no dirt) |
 | 088 | columnstore tables in the scan, a compressed row's rowgroup key in `_mssql_page`; rowgroups in `mssql_backup_tables`; ordered-CCI keys, for information | columnstore tables (no sort is proposed for an ordered CCI, DQ-25); rowgroups deleted by `_mssql_page`, delete-bitmap entries by `_mssql_page` and `_mssql_rid` (after E11) |
-| 089 | `mssql_backup_chain_check`; `mssql_backup_changed_pages` (`changed`, `freed`, `dead_au`, `gone_au`, `au_moved`, `dead_rowgroup`, each page with its `base_au_id`, base owner and `holds_rows`); `mssql_backup_allocation` (IAM images with their `au_id`); `mssql_backup_catalog(…, since_lsn)`; `base` on every 085 function; `mssql_backup_scan(…, since_lsn, base)`; the LOB fragment maps for differentials (the hybrid walk over 085's `_mssql_lob`, `base/lob.parquet`); `mssql_backup_export_plan` / `mssql_backup_export` (with `partition_by`, `order_by`, `target_file_size`, `parquet_options` from the lake, and `max_memory`, `max_threads`) | chain validation and the stored watermarks; DuckLake's own `DELETE … WHERE _mssql_page IN …` over 089's delete set (its kinds, `holds_rows`), each page in the table its base AU names, and by AU; SWITCH moves by E7's ownership rule, as a lake-side copy of the moved AU's base pages; the `__mssql_sys` mirror and the allocation images; the `base/` side files it writes before each apply; Parquet files registered in one commit |
+| 089 | revised (DQ-53): `mssql_backup_table_changes` / `_insertions` / `_deletions` over recovered states (`recovery :=`, past W(P)), with `rid_moves` / `_mssql_old_rid` and `_mssql_partition`; clustered columnstore row changes; `mssql_backup_changed_tables`; `mssql_backup_indexes` / `bk.indexes()` and the `table_key_changed` event; the LSNs and family GUID in `mssql_backup_snapshots`; the applier, `mssql_backup_apply` / `_apply_plan` / `_import_status`, `mssql_backup_lake_snapshot`, `mssql_backup_expire` | the importer itself, in this extension: one lake snapshot per source version, the schema changes as DDL by mode, rows matched by key (`_mssql_rid` on keyless tables only), DQ-49's modes and `keep_history`, reloads and breaks compared by key, the initial load through DuckLake's own writer. Was (the 2026-11-05 draft): the chain check, changed pages, allocation images, deletes by `_mssql_page`, the Parquet export |
 | 090 | `recovery`, `loaded_diff`, `reflected_lsn` on the scan, the export, `changed_pages` and `mssql_backup_allocation` (the recovered state's allocation images); `fuzzy_status` after recovery; `mssql_backup_pending_pages`; `changed_pages` kinds `pending_*`, `stale` (reasons `baseless`, `skipped_transaction`, `lob`); `base/pending.parquet` | exact full imports of busy databases; the pending images and stale page set kept between files; healing by the next file, checked by the importer |
 
 ## Test corpus strategy
@@ -210,7 +230,7 @@ open-pass and memory bounds.
 
 | id | question | spec | timebox | state |
 |---|---|---|---|---|
-| E7 | partitioning in a backup | 085 (the partition model), 089 (ownership rule, maintenance evidence), mssql-ducklake 022 / 023 | — | **done** (`research/experiments/E7-partitioning.md`), integrated |
+| E7 | partitioning in a backup | 085 (the partition model), 089 (ownership rule, dropped by DQ-52; maintenance evidence), mssql-ducklake 022 / 023 | — | **done** (`research/experiments/E7-partitioning.md`), integrated |
 | E9 | the 2025 `json` binary, decoded and gated against `CAST(j AS nvarchar(max))` | 086 | 1–2 wk | planned |
 | E10 | the log tail of a TDE backup | 087, 090 | 3–5 d | planned |
 | E12 | does a full backup's first pass carry exactly the GAM-allocated extents, in order (so the open reads the allocation pages, not every page) | 085 (D4a, task 7) | 1.5 d | **done** (`research/experiments/E12-gam-rank.md`): yes for one media family, 56 of 56 fulls; not per family on a striped set |
@@ -239,11 +259,11 @@ deduplicated list ordered by impact, with the blocking ones marked. This series'
 
 The consistency pass added DQ-05 (085 PR 3 carries the plain `_mssql_lob`, so a lake born before 089 has
 its LOB maps), DQ-06 (an unhealed stale page is a named error), DQ-07 (a columnstore table under load
-refuses the file), all accepted, and the shape questions of DQ-02. The owner's 2026-11-05 decision to
+refuses the file; superseded 2026-11-28: read the utmost, the importer judges), all accepted, and the shape questions of DQ-02. The owner's 2026-11-05 decision to
 follow DuckLake's rules for partitioning and file layout is recorded there as DQ-10 (decided).
 
 ## Not in this series
 
-Log backups and CDC (R§8 phase 4); QAT_DEFLATE; mssql-ducklake's import specs; changes to the live
-`TYPE mssql` catalog's type map; forensic recovery of deleted or pad data (the reader returns what
-RESTORE returns); writing backups.
+CDC (R§8 phase 4; its log backups are 090's chain mode since DQ-52); QAT_DEFLATE; mssql-ducklake's import
+specs (superseded by 089's applier, DQ-53); changes to the live `TYPE mssql` catalog's type map; forensic
+recovery of deleted or pad data (the reader returns what RESTORE returns); writing backups.

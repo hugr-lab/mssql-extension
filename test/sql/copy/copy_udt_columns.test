@@ -39,29 +39,32 @@ SELECT mssql_exec('udtc', 'CREATE TABLE dbo.UdtCopyTgt (id INT NOT NULL PRIMARY 
 statement ok
 SELECT mssql_invalidate_cache('udtc');
 
-# --- the bug: a source column named like the spatial column. It used to be
-# accepted, report success and land NULL.
-statement error
+# --- a source column named like the spatial column loads since spec 093 T6: a BLOB of WKB (or a GEOMETRY)
+# becomes the column's MS-SSCLRT, built on the client. (Before #353 it was accepted, reported success and landed
+# NULL; until T6 it was refused.)
+statement ok
 COPY (SELECT 1 AS id, '\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x40\x00\x00\x00\x00\x00\x00\x10\x40'::BLOB AS g, 7 AS n) TO 'mssql://udtc/dbo/UdtCopyTgt' (FORMAT 'bcp', CREATE_TABLE false);
-----
-the bulk-load wire cannot carry
 
-# --- the message names the column and the type, because the user has to know
-# which of their columns to remove.
+query IT
+SELECT * FROM mssql_scan('udtc', 'SELECT id, g.STAsText() FROM dbo.UdtCopyTgt');
+----
+1	POINT (3 4)
+
+# --- a hierarchyid column is still refused, and the message names the column and the type, because the user
+# has to know which of their columns to remove.
 statement error
-COPY (SELECT 1 AS id, '/1/' AS h, 7 AS n) TO 'mssql://udtc/dbo/UdtCopyTgt' (FORMAT 'bcp', CREATE_TABLE false);
+COPY (SELECT 10 AS id, '/1/' AS h, 7 AS n) TO 'mssql://udtc/dbo/UdtCopyTgt' (FORMAT 'bcp', CREATE_TABLE false);
 ----
 column 'h' of table '[dbo].[UdtCopyTgt]' has type hierarchyid
 
-# --- nothing landed from either attempt: the refusal is at init, before a row
-# is encoded. That is the whole point of refusing there rather than on the
-# chunk that first carries a value — past a flush boundary those earlier
-# batches are already committed, and a partial write is a poor answer to an
-# issue about losing data.
+# --- nothing landed from the refused attempt: the refusal is at init, before a row is encoded. That is the
+# whole point of refusing there rather than on the chunk that first carries a value -- past a flush boundary
+# those earlier batches are already committed, and a partial write is a poor answer to an issue about losing
+# data.
 query I
 SELECT count(*) FROM udtc.dbo.UdtCopyTgt;
 ----
-0
+1
 
 # --- and a source that omits the UDT columns still loads exactly as before,
 # with the server filling them.
@@ -69,7 +72,7 @@ statement ok
 COPY (SELECT 2 AS id, 8 AS n) TO 'mssql://udtc/dbo/UdtCopyTgt' (FORMAT 'bcp', CREATE_TABLE false);
 
 query III
-SELECT * FROM mssql_scan('udtc', 'SELECT id, n, CASE WHEN g IS NULL AND h IS NULL THEN 1 ELSE 0 END AS both_null FROM dbo.UdtCopyTgt');
+SELECT * FROM mssql_scan('udtc', 'SELECT id, n, CASE WHEN g IS NULL AND h IS NULL THEN 1 ELSE 0 END AS both_null FROM dbo.UdtCopyTgt WHERE id = 2');
 ----
 2	8	1
 
@@ -123,7 +126,7 @@ SELECT count(*) FROM udtc.dbo.UdtCopyTgt WHERE id > 100;
 # fix. It also has to survive the bare `catch (...)` around the metadata load,
 # which used to turn this into a fallback that let the server complain instead.
 statement error
-COPY (SELECT NULL AS g) TO 'mssql://udtc/dbo/UdtCopyTgt' (FORMAT 'bcp', CREATE_TABLE false);
+COPY (SELECT NULL AS h) TO 'mssql://udtc/dbo/UdtCopyTgt' (FORMAT 'bcp', CREATE_TABLE false);
 ----
 there is nothing to load
 

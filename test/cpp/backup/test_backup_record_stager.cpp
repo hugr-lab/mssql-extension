@@ -18,6 +18,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/string_codec.hpp"
+#include "connection/mssql_settings.hpp"
 #include "duckdb.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/time.hpp"
@@ -239,6 +240,7 @@ std::vector<uint8_t> Utf16(const std::string &ascii) {
 int main() {
 	std::cout << "test_backup_record_stager (spec 085 PR 2d, task 15)" << std::endl;
 	DuckDB db(nullptr);
+	RegisterMSSQLSettings(DBConfig::GetConfig(*db.instance));  // the reader reads mssql_backup_strict_layout
 	Connection con(db);
 
 	// The committed sample: every row of both tables against samples.sql's expressions.
@@ -514,23 +516,20 @@ int main() {
 		Check(two.size() == 1 && two.GetValue(1, 0) == Value::UTINYINT(200), "a projection without it reads the row");
 
 		// No refusal by type: a type still to be converted is its stored bytes; only what has no stored
-		// value (or keeps it in the sparse vector) is refused, by name.
+		// value (a computed column not persisted, a column set: spec 086 PR 3) is refused, by name.
 		CatalogTable refused = t;
 		refused.columns.push_back(Col(22, "computed", XTYPE_INT, "int", 4));
 		refused.columns.back().is_computed = true;
-		refused.columns.push_back(Col(23, "sp", XTYPE_INT, "int", 4));
-		refused.columns.back().is_sparse = true;
-		Check(
-			ErrorOf([&]() {
-				RecordStager(refused, {22}, TypeForms());
-			}).find("dbo.synthetic.computed: a computed column") != std::string::npos &&
-				ErrorOf([&]() { RecordStager(refused, {23}, TypeForms()); }).find("sparse vector") != std::string::npos,
-			"a computed column that is not persisted and a sparse column are not readable, by name");
+		refused.columns.push_back(Col(23, "cs", XTYPE_XML, "xml", -1));
+		refused.columns.back().is_column_set = true;
+		Check(ErrorOf([&]() {
+				  RecordStager(refused, {22}, TypeForms());
+			  }).find("dbo.synthetic.computed: a computed column") != std::string::npos &&
+				  ErrorOf([&]() { RecordStager(refused, {23}, TypeForms()); }).find("a column set is computed") !=
+					  std::string::npos,
+			  "a computed column that is not persisted and a column set are not readable, by name");
 		const std::vector<std::pair<CatalogColumn, std::string>> raws = {
-			{Col(30, "variant", XTYPE_SQL_VARIANT, "sql_variant", 8016), "sql_variant"},
-			{Col(31, "doc", XTYPE_XML, "xml", -1), "binary XML"},
 			{Col(32, "point", XTYPE_CLR, "", 9), "a user CLR type"},
-			{Col(34, "j", 244, "json", -1), "json"},
 			{Col(35, "mystery", 250, "", 16), "does not know"}};
 		bool all_raw = true;
 		for (const auto &rc : raws) {
@@ -538,7 +537,23 @@ int main() {
 			all_raw = all_raw && reading.readable && reading.raw && reading.type.id() == LogicalTypeId::BLOB &&
 					  reading.note.find(rc.second) != std::string::npos;
 		}
-		Check(all_raw, "sql_variant, xml, a user CLR type, json and an unknown type: their stored bytes, a BLOB");
+		Check(all_raw, "a user CLR type and an unknown type: their stored bytes, a BLOB");
+		// Spec 086 PR 4: xml rendered from its stored MS-BINXML form -- VARCHAR, its server's text.
+		const CatalogColumn x = Col(31, "doc", XTYPE_XML, "xml", -1);
+		Check(!ReadingOf(x, TypeForms()).raw && ReadingOf(x, TypeForms()).type.id() == LogicalTypeId::VARCHAR,
+			  "xml: VARCHAR, not its stored bytes");
+		// Spec 086 PR 6: json decoded from its stored binary form -- JSON (its server's text) or, under json_as
+		// 'variant', a VARIANT.
+		TypeForms as_variant;
+		as_variant.json_as = JsonAs::Variant;
+		const CatalogColumn j = Col(34, "j", 244, "json", -1);
+		Check(!ReadingOf(j, TypeForms()).raw && ReadingOf(j, TypeForms()).type == LogicalType::JSON() &&
+				  ReadingOf(j, as_variant).type.id() == LogicalTypeId::VARIANT,
+			  "json: JSON, or a VARIANT under json_as 'variant'");
+		const ColumnReading sql_variant =
+			ReadingOf(Col(30, "variant", XTYPE_SQL_VARIANT, "sql_variant", 8016), TypeForms());
+		Check(sql_variant.readable && !sql_variant.raw && sql_variant.type.id() == LogicalTypeId::VARIANT,
+			  "a sql_variant: a VARIANT (spec 093 T8b)");
 		// Spec 093 T8: the CLR system types read by the TDS path's kernels; geometry_as as TYPE mssql's.
 		TypeForms wkb;
 		wkb.geometry_as = tds::GeometryAs::Wkb;
@@ -557,23 +572,166 @@ int main() {
 			ReadingOf(odd_collation, TypeForms()).raw &&
 				ReadingOf(odd_collation, TypeForms()).note.find("newer than the code-page tables") != std::string::npos,
 			"a varchar of a collation newer than the tables: its stored bytes");
-		// A raw column through the stager: a sql_variant's bytes as stored, a BLOB.
+		// A sql_variant through the stager (spec 093 T8b): its disk form read by T1's kernel; a value that is no
+		// sql_variant (version 2) NULL, counted in the column's notes, its row read.
 		CatalogTable with_variant = t;
 		with_variant.columns.push_back(Col(37, "variant", XTYPE_SQL_VARIANT, "sql_variant", 8016));
 		RowsetLayout variant_layout = layout;
 		variant_layout.columns.push_back(Phys(37, XTYPE_SQL_VARIANT, -2, 19));
 		const std::vector<uint8_t> variant = {0x38, 0x01, 0x2a, 0x00, 0x00, 0x00};	// an int 42 in a sql_variant
-		const Page variant_page = PageOf({Record(fixed, 19, 0, {note, variant})});
+		const std::vector<uint8_t> broken = {0x38, 0x02, 0x2a, 0x00, 0x00, 0x00};	// version 2: no sql_variant
+		const Page variant_page = PageOf({Record(fixed, 19, 0, {note, variant}), Record(fixed, 19, 0, {note, broken})});
 		RecordStager variant_stager(with_variant, {37}, TypeForms());
 		variant_stager.UseLayout(variant_layout);
 		DataChunk variant_chunk;
 		variant_chunk.Initialize(Allocator::DefaultAllocator(), variant_stager.Types());
 		variant_stager.BeginChunk(variant_chunk);
-		variant_stager.Append(ReadSlot(variant_page.bytes.data(), PAGE_SIZE, 1, 0, "the test"));
+		variant_stager.Append(ReadSlot(variant_page.bytes.data(), PAGE_SIZE, 2, 0, "the test"));
+		variant_stager.Append(ReadSlot(variant_page.bytes.data(), PAGE_SIZE, 2, 1, "the test"));
 		variant_stager.FinalizeChunk(variant_chunk);
-		Check(variant_stager.Types()[0].id() == LogicalTypeId::BLOB &&
-				  variant_chunk.GetValue(0, 0).ToString() == "8\\x01*\\x00\\x00\\x00",
-			  "a sql_variant column reads as its stored bytes: " + variant_chunk.GetValue(0, 0).ToString());
+		const auto variant_notes = variant_stager.TypeNotes();
+		Check(variant_stager.Types()[0].id() == LogicalTypeId::VARIANT &&
+				  variant_chunk.GetValue(0, 0).ToString() == "42" && variant_chunk.GetValue(0, 1).IsNull() &&
+				  variant_notes.size() == 1 && variant_notes[0].type == "sql_variant" &&
+				  variant_notes[0].variant.malformed == 1 &&
+				  variant_notes[0].variant.first_malformed.find("version 2") != std::string::npos,
+			  "a sql_variant column reads as a VARIANT, a value that is none NULL and noted: " +
+				  variant_chunk.GetValue(0, 0).ToString());
+		// One stored off row and longer than any sql_variant (review of #631): NULL and noted, its fragment
+		// never read (the fetch would throw) and nothing reserved for it.
+		{
+			std::vector<uint8_t> long_variant = {0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+			Put(long_variant, 9000, 4);	 // the value's length
+			Put(long_variant, 78, 4);	 // its DATA fragment: page 78, file 1, slot 0
+			Put(long_variant, 1, 2);
+			Put(long_variant, 0, 2);
+			const Page long_page = PageOf({Record(fixed, 19, 0, {note, long_variant}, 2)});
+			LobPageFetch fetch = [&](const PagePointer &, Page &) {
+				throw FormatError("the long sql_variant's fragment was read");
+			};
+			LobUnits units;
+			units.row_overflow = static_cast<uint64_t>(9) << 16;
+			RecordStager reads(with_variant, {37}, TypeForms());
+			reads.UseLayout(variant_layout);
+			reads.UseOffRow(&fetch, units);
+			DataChunk one;
+			one.Initialize(Allocator::DefaultAllocator(), reads.Types());
+			const auto row = ReadSlot(long_page.bytes.data(), PAGE_SIZE, 1, 0, "the test");
+			reads.BeginChunk(one);
+			const OffRowNeed need = reads.PrepareRow(row);	// as the scan: prepared in its chunk, then appended
+			reads.Append(row);
+			reads.FinalizeChunk(one);
+			const auto notes = reads.TypeNotes();
+			Check(need.Total() == 0 && one.size() == 1 && one.GetValue(0, 0).IsNull() && notes.size() == 1 &&
+					  notes[0].variant.malformed == 1 &&
+					  notes[0].variant.first_malformed.find("9000 bytes stored off row, longer than any") !=
+						  std::string::npos,
+				  "a 9000-byte sql_variant off row: NULL and noted, nothing read or reserved");
+		}
+		// A vector through the stager (spec 093 T8d): xtype varbinary, utype 255, its element type its scale and its
+		// length 8 + n x element size (V4); its stored bytes the 0xF5 wire value's, read by T3's kernel. A value of
+		// another shape NULL, counted in the column's notes, its row read.
+		{
+			auto vector_col = [](int32_t id, uint8_t element, int16_t length) {
+				CatalogColumn c = Col(id, "emb", XTYPE_VARBINARY, "vector", length, 0, element);
+				c.system_type_name = "varbinary";
+				c.user_type_id = 255;
+				return c;
+			};
+			CatalogTable with_vector = t;
+			with_vector.columns.push_back(vector_col(38, 0, 20));  // vector(3)
+			with_vector.columns.push_back(vector_col(39, 1, 14));  // vector(3, float16)
+			Check(ReadingOf(with_vector.columns[with_vector.columns.size() - 2], TypeForms()).type ==
+						  LogicalType::ARRAY(LogicalType::FLOAT, 3) &&
+					  ReadingOf(with_vector.columns.back(), TypeForms()).type ==
+						  LogicalType::ARRAY(LogicalType::FLOAT, 3),
+				  "a float32 and a float16 vector(3): FLOAT[3]");
+			// A declaration no vector has: its stored bytes, why named; never refused.
+			const ColumnReading odd_element = ReadingOf(vector_col(40, 2, 20), TypeForms());
+			const ColumnReading odd_length = ReadingOf(vector_col(41, 0, 21), TypeForms());
+			const ColumnReading too_long = ReadingOf(vector_col(42, 0, 8004), TypeForms());
+			Check(odd_element.raw && odd_element.note.find("element type 2") != std::string::npos && odd_length.raw &&
+					  odd_length.note.find("21 bytes long") != std::string::npos && too_long.raw &&
+					  too_long.note.find("float32 vector(1..1998)") != std::string::npos &&
+					  !ReadingOf(vector_col(43, 1, 8000), TypeForms()).raw,
+				  "an element type 2, a length of no whole element, 1999 float32 dimensions: their bytes; 3996 "
+				  "float16: a vector");
+			// The type as it is listed (review of #652): `vector(n)` for the vector itself; an alias type that is
+			// only named vector (another user type id) by its name, as every alias; so a declaration no vector has.
+			Check(SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 20, 0, 0, 255) == "vector(3)" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 14, 0, 1, 255) == "vector(3, float16)" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 20, 0, 0, 257) == "vector" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 21, 0, 0, 255) == "vector" &&
+					  SqlTypeText("vector", "varbinary", XTYPE_VARBINARY, 8004, 0, 0, 255) == "vector",
+				  "a vector lists as vector(n); an alias named vector, and a length no vector has, by the name");
+			RowsetLayout vector_layout = layout;
+			vector_layout.columns.push_back(Phys(38, XTYPE_VARBINARY, -2, 19));
+			vector_layout.columns.push_back(Phys(39, XTYPE_VARBINARY, -3, 20));
+			// [1, 2, 3] as float32 and as float16 (V4's example), and a value whose header says 2 dimensions.
+			const std::vector<uint8_t> v32 = {0xa9, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+											  0x80, 0x3f, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40};
+			const std::vector<uint8_t> v16 = {0xa9, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00,
+											  0x00, 0x00, 0x3c, 0x00, 0x40, 0x00, 0x42};
+			std::vector<uint8_t> bad32 = v32;
+			bad32[2] = 0x02;
+			const Page vector_page =
+				PageOf({Record(fixed, 20, 0, {note, v32, v16}), Record(fixed, 20, 0, {note, bad32, v16})});
+			RecordStager vector_stager(with_vector, {38, 39}, TypeForms());
+			vector_stager.UseLayout(vector_layout);
+			DataChunk vector_chunk;
+			vector_chunk.Initialize(Allocator::DefaultAllocator(), vector_stager.Types());
+			vector_stager.BeginChunk(vector_chunk);
+			vector_stager.Append(ReadSlot(vector_page.bytes.data(), PAGE_SIZE, 2, 0, "the test"));
+			vector_stager.Append(ReadSlot(vector_page.bytes.data(), PAGE_SIZE, 2, 1, "the test"));
+			vector_stager.FinalizeChunk(vector_chunk);
+			const auto vector_notes = vector_stager.TypeNotes();
+			Check(vector_chunk.GetValue(0, 0).ToString() == "[1.0, 2.0, 3.0]" &&
+					  vector_chunk.GetValue(1, 0).ToString() == "[1.0, 2.0, 3.0]" &&
+					  vector_chunk.GetValue(0, 1).IsNull() &&
+					  vector_chunk.GetValue(1, 1).ToString() == "[1.0, 2.0, 3.0]" && vector_notes.size() == 1 &&
+					  vector_notes[0].type == "vector" && vector_notes[0].name == "dbo.synthetic.emb" &&
+					  vector_notes[0].vector.malformed == 1 && vector_notes[0].Unreadable() == 1,
+				  "vectors read as FLOAT[3], a value of another shape NULL and noted: " +
+					  vector_chunk.GetValue(0, 0).ToString() + " | " + vector_chunk.GetValue(1, 0).ToString() + " | " +
+					  vector_chunk.GetValue(0, 1).ToString() + " | " + vector_chunk.GetValue(1, 1).ToString() +
+					  " | notes " + std::to_string(vector_notes.size()) +
+					  (vector_notes.empty() ? std::string()
+											: " " + vector_notes[0].type + " " + vector_notes[0].name + " " +
+												  std::to_string(vector_notes[0].vector.malformed)));
+			// One stored off row at another length than its declared shape's (review of #652): NULL and noted
+			// as the vector kernel's WrongLength, not as a sql_variant's; its fragment never read (the fetch
+			// would throw) and nothing reserved for it.
+			{
+				std::vector<uint8_t> long_vector = {0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+				Put(long_vector, 9000, 4);	// the value's length: a vector(3) is 20 bytes
+				Put(long_vector, 78, 4);	// its DATA fragment: page 78, file 1, slot 0
+				Put(long_vector, 1, 2);
+				Put(long_vector, 0, 2);
+				const Page long_page = PageOf({Record(fixed, 20, 0, {note, long_vector, v16}, 2)});
+				LobPageFetch fetch = [&](const PagePointer &, Page &) {
+					throw FormatError("the long vector's fragment was read");
+				};
+				LobUnits units;
+				units.row_overflow = static_cast<uint64_t>(9) << 16;
+				RecordStager reads(with_vector, {38, 39}, TypeForms());
+				reads.UseLayout(vector_layout);
+				reads.UseOffRow(&fetch, units);
+				DataChunk one;
+				one.Initialize(Allocator::DefaultAllocator(), reads.Types());
+				const auto row = ReadSlot(long_page.bytes.data(), PAGE_SIZE, 1, 0, "the test");
+				reads.BeginChunk(one);
+				const OffRowNeed need = reads.PrepareRow(row);
+				reads.Append(row);
+				reads.FinalizeChunk(one);
+				const auto notes = reads.TypeNotes();
+				Check(need.Total() == 0 && one.size() == 1 && one.GetValue(0, 0).IsNull() &&
+						  one.GetValue(1, 0).ToString() == "[1.0, 2.0, 3.0]" && notes.size() == 1 &&
+						  notes[0].type == "vector" && notes[0].vector.malformed == 1 &&
+						  notes[0].vector.first_malformed == mssql::codec::sql_vector::VectorStatus::WrongLength &&
+						  notes[0].variant.malformed == 0,
+					  "a 9000-byte vector(3) off row: NULL and noted as a vector, nothing read or reserved");
+			}
+		}
 		Check(ErrorOf([&]() { RecordStager(t, {99}, TypeForms()); }).find("has no column 99") != std::string::npos,
 			  "a column the table does not have");
 		RowsetLayout wrong = layout;
@@ -695,6 +853,53 @@ int main() {
 			  }).find("dbo.more.n_odd holds 3 bytes, not a whole number of UTF-16 units") != std::string::npos,
 			  "an odd UTF-16 length is refused naming the column");
 	}
+	// Spec 093 T8c: a datetime2(7) outside TIMESTAMP_NS's range is NULL and counted for the scan's WARNING (as
+	// TYPE mssql's D8), a NULL is not counted; under datetime2_7_as 'timestamp' it is read, nothing counted.
+	{
+		CatalogTable t;
+		t.schema_name = "dbo";
+		t.name = "periods";
+		t.columns = {Col(1, "valid_to", XTYPE_DATETIME2, "datetime2", 8, 27, 7)};
+		RowsetLayout layout;
+		layout.table = "periods";
+		layout.rowset_id = 3;
+		layout.columns = {Phys(1, XTYPE_DATETIME2, 4, 1, 0, 0, 7)};
+		std::vector<uint8_t> inside;
+		Put(inside, 1234567, 5);  // 0.1234567 s
+		Put(inside, static_cast<uint64_t>(Days0001(2026, 1, 1)), 3);
+		std::vector<uint8_t> end_of_time;
+		Put(end_of_time, 863999999999ull, 5);  // 23:59:59.9999999
+		Put(end_of_time, static_cast<uint64_t>(Days0001(9999, 12, 31)), 3);
+		const Page page = PageOf({Record(inside, 1, 0, {}), Record(end_of_time, 1, 0, {}), Record(inside, 1, 1, {})});
+		auto read = [&](const TypeForms &forms, DataChunk &chunk) {
+			RecordStager stager(t, {1}, forms);
+			stager.UseLayout(layout);
+			chunk.Initialize(Allocator::DefaultAllocator(), stager.Types());
+			stager.BeginChunk(chunk);
+			for (uint16_t s = 0; s < 3; s++) {
+				stager.Append(ReadSlot(page.bytes.data(), PAGE_SIZE, 3, s, "the test"));
+			}
+			stager.FinalizeChunk(chunk);
+			return stager.TypeNotes();
+		};
+		DataChunk ns;
+		const auto ns_notes = read(TypeForms(), ns);
+		Check(ns.data[0].GetType().id() == LogicalTypeId::TIMESTAMP_NS &&
+				  ns.GetValue(0, 0).ToString() == "2026-01-01 00:00:00.1234567" && ns.GetValue(0, 1).IsNull() &&
+				  ns.GetValue(0, 2).IsNull() && ns_notes.size() == 1 && ns_notes[0].type == "datetime2(7)" &&
+				  ns_notes[0].out_of_range == 1 && ns_notes[0].Unreadable() == 0,
+			  "datetime2(7) as TIMESTAMP_NS: 9999-12-31 NULL and counted once, a NULL not counted");
+		TypeForms microseconds;
+		microseconds.datetime2_read = MSSQLDatetime2Read::Microseconds;
+		DataChunk us;
+		const auto us_notes = read(microseconds, us);
+		Check(us.data[0].GetType().id() == LogicalTypeId::TIMESTAMP &&
+				  us.GetValue(0, 0).ToString() == "2026-01-01 00:00:00.123456" &&
+				  us.GetValue(0, 1).ToString() == "9999-12-31 23:59:59.999999" && us.GetValue(0, 2).IsNull() &&
+				  us_notes.empty(),
+			  "datetime2_7_as 'timestamp': TIMESTAMP, 9999-12-31 read with its 100 ns digit truncated: " +
+				  us.GetValue(0, 1).ToString());
+	}
 
 	// The double-byte pages, decoded on the client like any other: a backup has no server to convert
 	// them (where the TDS path keeps the server's cast for them, only because it is faster there).
@@ -785,8 +990,8 @@ int main() {
 	}
 
 	// text / ntext / image are read since PR 3: in row with text in row on, behind a 16-byte pointer to a
-	// root record otherwise, a NULL root as NULL (E21). Types still to be converted are read as their
-	// bytes: an unknown fixed-width type at its offset, an xml.
+	// root record otherwise, a NULL root as NULL (E21). A type still to be converted is read as its
+	// bytes: an unknown fixed-width type at its offset; an xml is rendered (spec 086 PR 4).
 	{
 		const auto *latin = mssql::codec::code_page::FindCollationByName("Latin1_General_CI_AS", 20);
 		CatalogTable t;
@@ -910,18 +1115,18 @@ int main() {
 		}
 		RecordStager stager(t, {1, 4}, TypeForms());
 		stager.UseLayout(layout);
-		Check(stager.Types()[0].id() == LogicalTypeId::BLOB && stager.Types()[1].id() == LogicalTypeId::BLOB,
-			  "an unknown type and xml as BLOB");
+		Check(stager.Types()[0].id() == LogicalTypeId::BLOB && stager.Types()[1].id() == LogicalTypeId::VARCHAR,
+			  "an unknown type as BLOB, xml as VARCHAR (spec 086 PR 4)");
 		DataChunk chunk;
 		chunk.Initialize(Allocator::DefaultAllocator(), stager.Types());
 		stager.BeginChunk(chunk);
 		stager.Append(ReadSlot(page.bytes.data(), PAGE_SIZE, 1, 0, "the test"));
 		stager.FinalizeChunk(chunk);
-		Check(chunk.GetValue(0, 0).ToString() == "\\x01\\x02\\x03\\x04\\x05\\x06" &&
-				  StringValue::Get(chunk.GetValue(1, 0)).size() == 5,
-			  "an unknown fixed type's 6 bytes at its offset, xml's stored bytes");
+		Check(chunk.GetValue(0, 0).ToString() == "\\x01\\x02\\x03\\x04\\x05\\x06" && !chunk.GetValue(1, 0).IsNull() &&
+				  StringValue::Get(chunk.GetValue(1, 0)).empty(),
+			  "an unknown fixed type's 6 bytes at its offset; an xml of a header alone, the empty text");
 		Check(ReadingOf(t.columns[0], TypeForms()).note.find("does not know") != std::string::npos &&
-				  SqlTypeText("", "int", XTYPE_INT, 4, 10, 0) == "int",
+				  SqlTypeText("", "int", XTYPE_INT, 4, 10, 0, 0) == "int",
 			  "an unknown type says so; a type with no row of its own is named by its system type");
 		// The stager's own order: an Append before a BeginChunk, and vectors of another type, are refused.
 		RecordStager unbegun(t, {1}, TypeForms());

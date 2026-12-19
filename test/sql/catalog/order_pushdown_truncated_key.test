@@ -20,14 +20,11 @@ require mssql
 
 require-env MSSQL_TESTDB_DSN
 
-# `mssql_remote_pushdown` is read ONCE PER CATALOG, AT ATTACH: this SET must come
-# BEFORE the ATTACH or the rewriter takes these statements whole and the scan
+# The `remote_pushdown` ATTACH option off: else the rewriter takes these statements whole and the scan
 # path is never exercised (measured: it returned the server's order either way).
-statement ok
-SET mssql_remote_pushdown = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS optk (TYPE mssql, order_pushdown true);
+ATTACH '{MSSQL_TESTDB_DSN}' AS optk (TYPE mssql, order_pushdown true, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('optk', 'DROP TABLE IF EXISTS dbo.opc_trunc;
@@ -62,7 +59,7 @@ SELECT k FROM optk.dbo.opc_trunc ORDER BY t7, k LIMIT 1;
 # WINS over `SET mssql_order_pushdown`, so setting it false on `optk` would be a
 # no-op and this check would prove nothing (measured).
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS optplain (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS optplain (TYPE mssql, remote_pushdown false);
 
 query I
 SELECT k FROM optplain.dbo.opc_trunc ORDER BY t7, k;

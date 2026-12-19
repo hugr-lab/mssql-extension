@@ -311,6 +311,14 @@ WriteColumnOps ResolveWriteColumnOps(const LogicalType &source, const mssql::BCP
 	if (target.IsVector()) {
 		return ResolveVector(source, target, ops);
 	}
+	if (target.IsSpatial()) {
+		// Spec 093 T6: a GEOMETRY, or a BLOB of WKB / of stored bytes ('native'); any other source keeps the row
+		// path, which names it.
+		const auto id = source.id();
+		ops.arm = (id == LogicalTypeId::GEOMETRY || id == LogicalTypeId::BLOB) ? ScatterArm::Spatial
+																			   : ScatterArm::RowFallback;
+		return ops;
+	}
 	if (ops.kind != WireKind::Fixed) {
 		return ResolveVariable(source, target, ops);
 	}

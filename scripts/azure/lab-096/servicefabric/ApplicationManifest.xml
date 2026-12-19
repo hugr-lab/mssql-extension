@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Spec 096's lab: the probe as a Service Fabric application whose service runs with the lab's user-assigned identity
+     (Microsoft's managed cluster form: the identity named in Principals, bound to the service's own name). Its inputs are
+     application parameters, which lab.sh sets per run (an upgrade restarts the code package, which runs the probe). -->
+<ApplicationManifest ApplicationTypeName="LabProbeType" ApplicationTypeVersion="1.0.0" xmlns="http://schemas.microsoft.com/2011/01/fabric" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Parameters>
+    <Parameter Name="PROBE_URL" DefaultValue="" />
+    <Parameter Name="RESULT_URL" DefaultValue="" />
+    <Parameter Name="SQL_SERVER" DefaultValue="" />
+    <Parameter Name="SQL_DATABASE" DefaultValue="" />
+    <Parameter Name="UAMI_CLIENT_ID" DefaultValue="" />
+    <Parameter Name="EXT_URL" DefaultValue="" />
+    <Parameter Name="CLI_URL" DefaultValue="" />
+    <Parameter Name="SQL_URL" DefaultValue="" />
+    <Parameter Name="RUN" DefaultValue="" />
+  </Parameters>
+  <ServiceManifestImport>
+    <ServiceManifestRef ServiceManifestName="ProbePkg" ServiceManifestVersion="1.0.0" />
+    <EnvironmentOverrides CodePackageRef="Code">
+      <EnvironmentVariable Name="PROBE_URL" Value="[PROBE_URL]" />
+      <EnvironmentVariable Name="RESULT_URL" Value="[RESULT_URL]" />
+      <EnvironmentVariable Name="SQL_SERVER" Value="[SQL_SERVER]" />
+      <EnvironmentVariable Name="SQL_DATABASE" Value="[SQL_DATABASE]" />
+      <EnvironmentVariable Name="UAMI_CLIENT_ID" Value="[UAMI_CLIENT_ID]" />
+      <EnvironmentVariable Name="EXT_URL" Value="[EXT_URL]" />
+      <EnvironmentVariable Name="CLI_URL" Value="[CLI_URL]" />
+      <EnvironmentVariable Name="SQL_URL" Value="[SQL_URL]" />
+      <EnvironmentVariable Name="RUN" Value="[RUN]" />
+    </EnvironmentOverrides>
+    <Policies>
+      <IdentityBindingPolicy ServiceIdentityRef="ProbeIdentity" ApplicationIdentityRef="LabIdentity" />
+    </Policies>
+  </ServiceManifestImport>
+  <Principals>
+    <ManagedIdentities>
+      <ManagedIdentity Name="LabIdentity" />
+    </ManagedIdentities>
+  </Principals>
+</ApplicationManifest>

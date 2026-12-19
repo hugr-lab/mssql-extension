@@ -60,8 +60,10 @@ to (`hostname mismatch`).
 - The certificate is valid but you connect through a tunnel, an IP or an alias:
   add `HostNameInCertificate=<the name in the certificate>`
 - `unable to get local issuer certificate` on a minimal Linux image: install
-  `ca-certificates`, or point `SSL_CERT_FILE` at a bundle; a private CA goes
-  into the platform store or `SSL_CERT_FILE`
+  `ca-certificates` (the extension finds its bundle file in the usual places of
+  Debian, Ubuntu, Azure Linux, the RHEL family, openSUSE and Alpine), or point
+  `SSL_CERT_FILE` at a bundle; a private CA goes into the platform store or
+  `SSL_CERT_FILE`
 
 ### TLS Handshake Failed
 
@@ -75,6 +77,85 @@ Error: TLS handshake failed
 - Check TLS version compatibility (TLS 1.2+ required)
 - Set `MSSQL_DEBUG=1` for detailed TLS debugging output
 - Verify server hostname matches certificate
+
+### `Encrypt=Strict` fails before the handshake
+
+```text
+TLS handshake failed: the server did not answer a TLS handshake (...). Either the server is older than SQL Server 2022 and has no TDS 8.0 ..., or something on the network path dropped the handshake
+TLS handshake failed: the server closed the connection before a TLS handshake. Under Encrypt=Strict that means one of two things. ...
+```
+
+`Encrypt=Strict` starts TLS before any TDS byte, which only SQL Server 2022 and later understand, and only
+with a certificate configured on the server.
+
+- SQL Server 2017 / 2019: use `Encrypt=true`. They have no TDS 8.0.
+- No answer from a 2022 or later server: something between you and it (a firewall, a proxy that expects
+  TDS) dropped the TLS hello. Do not give up strict for that; fix the path.
+- SQL Server 2022 or later: configure a certificate (`network.tlscert` / `network.tlskey` on Linux, a
+  certificate in the computer's store on Windows). With only the certificate the server generates at
+  startup it closes strict connections and logs error 17821.
+- A certificate error under strict names `SSL_CERT_FILE`, `HostNameInCertificate` and `ServerCertificate`
+  as the ways out. `TrustServerCertificate=yes` is refused beside `Encrypt=Strict`.
+
+See [Strict encryption](../connection/index.md#strict-encryption-tds-80).
+
+### The server accepts only strict connections
+
+```text
+Failed to receive PRELOGIN response: Connection closed by server. If the server accepts only strict connections (TDS 8.0), use Encrypt=Strict
+```
+
+The server has Force Strict Encryption on and closes every TDS 7.x connection. Add `Encrypt=Strict`
+(`encrypt 'strict'` in a secret); the client must then trust the server's certificate.
+
+### `TlsKeyExchange` refuses the connection
+
+```text
+TLS handshake failed under TlsKeyExchange=pq: the server closed the connection before a TLS handshake. The server agreed to no post-quantum key exchange (allowed: ..., TLS 1.3 at least). ...
+```
+
+The server shares none of the key exchange groups the option allows. For `pq` its TLS library must have
+ML-KEM: OpenSSL 3.5 or later under SQL Server on Linux, the ML-KEM groups enabled in Schannel on Windows.
+
+- Try once without `TlsKeyExchange`. If that connects, the option was the cause. If it fails too, there is
+  another problem first (see the strict section above, or a certificate error): fix that one, then try
+  again with the option. The server may still lack the groups.
+- `SELECT tls_version, tls_key_exchange FROM mssql_pool_stats('db')` on a connection without the option
+  shows what the server agrees on.
+- Under `Encrypt=Strict` without the option, a connection that stays classical against a server that has
+  ML-KEM may be the client machine's OpenSSL configuration: RHEL 9's default crypto-policy offers no ML-KEM
+  group. `TlsKeyExchange=pq` offers them whatever the policy says.
+
+See [Post-quantum key exchange](../connection/index.md#post-quantum-key-exchange).
+
+### The server's certificate is not the one in `ServerCertificate`
+
+```text
+TLS handshake failed: the server's certificate is not the one in ServerCertificate (/path/server.pem): the server presented SHA-256 ..., the file holds SHA-256 .... If the server's certificate was replaced, put the new one in the file and ATTACH again ...
+```
+
+- The certificate was replaced on the server: put the new one in the file, then `DETACH` and `ATTACH`
+  again. The file is read once, at `ATTACH`.
+- Compare the fingerprints with `openssl x509 -in server.pem -noout -fingerprint -sha256` (less the colons).
+- If the server has no certificate configured, it makes a new one at every restart: configure one, then pin it.
+- `ServerCertificate must be an absolute path` and `holds N PEM blocks`: the option takes an absolute
+  path to a file with the server's own certificate alone (no CA, no chain, no private key).
+
+See [Pinning the server's certificate](../connection/index.md#pinning-the-servers-certificate).
+
+### A connection string that worked is refused after upgrading
+
+These are refused when the options are read, before anything is dialled. Each used to connect, in a way
+that was not what it said:
+
+| Message begins | Cause and fix |
+|---|---|
+| `Encrypt must be true, false or strict` | Any other `Encrypt` word (`on`, `off`, an empty value, a typo such as `Strct`) used to be read as `true`. Write `true`, `false` or `strict` (also `yes` / `no`, `1` / `0`, `mandatory`). |
+| `Encrypt=Optional is not supported` | The Microsoft drivers' `Optional` still encrypts the login; this extension's `false` sends no TLS at all. Choose `false`, `true` or `strict`. |
+| `Encrypt=Strict always verifies the server's certificate and cannot be combined with TrustServerCertificate=true` | Remove `TrustServerCertificate`. For a certificate issued for another name use `HostNameInCertificate`; for a private CA name it in `SSL_CERT_FILE`; for a certificate with no CA pin it with `ServerCertificate`. |
+| `TlsKeyExchange=pq needs Encrypt=Strict` | SQL Server answers `Encrypt=true` (TDS 7.4) with TLS 1.2, which has no post-quantum key exchange. Add `Encrypt=Strict`, or drop the option. |
+
+See [TLS/SSL Configuration](../connection/index.md#tlsssl-configuration).
 
 ### Type Conversion Error
 
@@ -238,21 +319,7 @@ The codec validates the input first and falls back to a slower scalar implementa
 
 ### Known Issues
 
-- Catalog scans auto-CAST server-specific types (`SQL_VARIANT`, `hierarchyid`, CLR UDTs) to `NVARCHAR(MAX)`, so three-part-name queries succeed; raw `mssql_scan()` needs an explicit CAST for such columns
-- **A `SQL_VARIANT` column loses data when read, without a warning** ([#354](https://github.com/hugr-lab/mssql-extension/issues/354)). The auto-CAST to `NVARCHAR(MAX)` uses conversion style 0: a `datetime2` / `datetime` / `date` / `time` value loses its seconds and fractions (`Sep 16 2026 10:11AM`), and a `varbinary` value arrives as its bytes read as UTF-16. No single style serves every base type a variant column can hold. Read such a column through `mssql_scan()` with a conversion per base type:
-
-  ```sql
-  SELECT * FROM mssql_scan('db', 'SELECT id,
-      CASE WHEN CAST(SQL_VARIANT_PROPERTY(v, ''BaseType'') AS sysname)
-                IN (''datetime2'', ''datetime'', ''smalldatetime'', ''date'', ''time'', ''datetimeoffset'')
-           THEN CONVERT(nvarchar(max), v, 126)
-           WHEN CAST(SQL_VARIANT_PROPERTY(v, ''BaseType'') AS sysname) IN (''binary'', ''varbinary'')
-           THEN CONVERT(nvarchar(max), CAST(v AS varbinary(max)), 1)
-           ELSE CAST(v AS nvarchar(max)) END AS v
-    FROM dbo.t');
-  ```
-
-  It returns `2026-09-16T10:11:12.1234567`, `10:11:12`, `0x0102`, `2026-09-16` where the auto-CAST lost them. Reading the column as DuckDB's own `VARIANT` is planned after 0.3.0.
+- Catalog scans read a user CLR type through a cast to `NVARCHAR(MAX)` (its `ToString()` text); `sql_variant`, `hierarchyid`, `geometry` and `geography` are decoded on the client (see [Reading / Types](../reading/types.md)). A raw `mssql_scan()` reads a user CLR type as a `BLOB` of its bytes
 - **A serverless Azure SQL database that is resuming** answers a login with error 40613 ("not available yet ... retry shortly") until it is up, typically 20 to 60 s. The extension tries the login again, as it does for 40197, 40143, 40501, 49918 and 42109 (a Synapse / Fabric pool warming up; not 42108, a paused pool, which nothing resumes while the login waits) ([#481](https://github.com/hugr-lab/mssql-extension/issues/481)): the pause starts at 1 s and doubles to 10 s, within `mssql_connection_timeout` (for the ATTACH, `mssql_attach_validation_timeout` when set), each attempt an INFO line in `duckdb_logs`, and Ctrl-C ends it. An extra parallel bulk-load writer makes one attempt; the connections `min_connections` opens at ATTACH retry but cannot be interrupted. The 30 s default can be short for a resume: raise the timeout (`SET mssql_connection_timeout = 90`) if the ATTACH still fails with `tried N time(s)`.
 - Under `client_transcode false`, raw `mssql_scan()` returns non-Unicode `CHAR`/`VARCHAR`/`TEXT` bytes in the column's code page without transcoding them; see [When code-page bytes reach you unconverted](#when-code-page-bytes-reach-you-unconverted)
 - The DuckDB UI cannot render a result with an `MSSQL_VARCHAR(n)` / `MSSQL_NVARCHAR(n)` column (`Expected field id 65535 but got 103`) — set `mssql_catalog_native_types = false` and invalidate the cache. See [DuckDB UI](#duckdb-ui-expected-field-id-65535-but-got-103)

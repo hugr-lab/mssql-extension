@@ -16,21 +16,14 @@ require mssql
 require-env MSSQL_TESTDB_DSN
 
 # The comparison catalog: pushdown off (on by default since PR E2).
-statement ok
-SET mssql_remote_pushdown = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rp_off (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS rp_off (TYPE mssql, remote_pushdown false);
 
-# Read at ATTACH (D6): rp_on answers the rewriter, rp_off never does.
-statement ok
-SET mssql_remote_pushdown = true;
+# The ATTACH option (D6; no session SET here): rp_on's statements go to the rewriter, rp_off's never do.
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rp_on (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rp_on (TYPE mssql, remote_pushdown true);
 
 # The fixture covers what the catalog scan reads through an expression: a
 # varchar under a non-UTF-8 collation holding non-ASCII (read as its NVARCHAR
@@ -293,14 +286,9 @@ statement ok
 USE memory;
 
 # The `default_schema` ATTACH option is where a two-part name resolves.
-statement ok
-SET mssql_remote_pushdown = true;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rp_ds (TYPE mssql, default_schema 'rp_s');
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rp_ds (TYPE mssql, default_schema 'rp_s', remote_pushdown true);
 
 query II
 EXPLAIN SELECT id FROM rp_ds.rp_t ORDER BY id LIMIT 5;
@@ -347,7 +335,8 @@ SELECT mssql_exec('rp_off', 'DROP TABLE rp_on.rp_t; DROP SCHEMA rp_on');
 statement ok
 SELECT mssql_invalidate_cache('rp_on');
 
-# A prepared statement is rewritten when it binds, and again on re-execution.
+# A prepared statement is rewritten when it binds; sent whole, it is not bound again at EXECUTE (its vehicle reads no
+# catalog table), so each run sends the statement of its PREPARE.
 statement ok
 PREPARE rp_q AS SELECT id FROM rp_on.dbo.rp_t WHERE id >= 2 ORDER BY id LIMIT 2;
 
@@ -570,13 +559,7 @@ statement ok
 SET mssql_utf8_support = false;
 
 statement ok
-SET mssql_remote_pushdown = true;
-
-statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rp_nu (TYPE mssql);
-
-statement ok
-SET mssql_remote_pushdown = false;
+ATTACH '{MSSQL_TESTDB_DSN}' AS rp_nu (TYPE mssql, remote_pushdown true);
 
 statement ok
 RESET mssql_utf8_support;
@@ -612,7 +595,7 @@ physical_plan	<REGEX>:.*COALESCE\(\[legacy\].*
 # Under client_transcode false it would be those bytes as they are (#224): left to the
 # scan, which reads it through its NVARCHAR cast.
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS rp_cast (TYPE mssql, client_transcode false);
+ATTACH '{MSSQL_TESTDB_DSN}' AS rp_cast (TYPE mssql, client_transcode false, remote_pushdown true);
 
 query II
 EXPLAIN SELECT id, coalesce(legacy, 'x') FROM rp_cast.dbo.rp_t ORDER BY id LIMIT 1;
@@ -943,11 +926,12 @@ SELECT id FROM rp_on.dbo.rp_t ORDER BY name LIMIT 2;
 2
 1
 
-# A NULL placement the server lacks, with no LIMIT to justify the CASE key.
+# A NULL placement the server lacks: the CASE key places them, with no LIMIT too (the ORDER BY rule, owner
+# 2026-10-21: the query asked for that order; the server's optimizer decides what it costs).
 query II
 EXPLAIN SELECT id FROM rp_on.dbo.rp_t ORDER BY n;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*SELECT \[id\] FROM \[dbo\]\.\[rp_t\] ORDER BY CASE WHEN \[rp_t\]\.\[n\] IS NULL THEN 1 ELSE 0 END, \[rp_t\]\.\[n\] ASC.*
 
 # rowid, a function, a constant the server would compare differently.
 query II
@@ -969,7 +953,7 @@ query I
 SELECT id FROM rp_on.dbo.rp_t WHERE amount = 1.505 ORDER BY id LIMIT 1;
 ----
 
-# The setting read at ATTACH: rp_off never pushes.
+# The ATTACH option off: rp_off never pushes.
 query II
 EXPLAIN SELECT id FROM rp_off.dbo.rp_t ORDER BY id LIMIT 1;
 ----
@@ -1081,7 +1065,7 @@ SELECT mssql_exec('rp_off', 'DROP TABLE dbo.rp_ins; DROP TABLE dbo.rp_ctas');
 statement error
 SELECT * FROM mssql_scan('rp_on', 'SELECT 1 AS a', column_types := ['DATE']);
 ----
-is described as INTEGER and cannot be read as DATE
+mssql_scan: column 1 "a" is described by the server as INTEGER and cannot be read as DATE (column_types)
 
 statement error
 SELECT * FROM mssql_scan('rp_on', 'SELECT 1 AS a', column_types := ['INTEGER', 'INTEGER']);

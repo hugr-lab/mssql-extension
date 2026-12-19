@@ -9,12 +9,21 @@
 #                 | backup_mtf | backup_container | backup_xpress | backup_page | backup_catalog
 #                 | backup_record | backup_lob   (spec 085; built here through TARGETS)
 #                 | backup_cd                    (spec 086 PR 1)
+#                 | backup_cs_segment            (spec 088 task 2)
+#                 | backup_cs_dictionary         (spec 088 task 4)
+#                 | backup_cs_vld                (spec 088 task 5)
+#                 | backup_cs_container          (spec 088 task 8)
 #                 | backup_log                   (spec 085 PR 5)
+#                 | backup_recovery              (spec 090 PR 1)
 #                 | backup_page_ci               (spec 086 PR 2)
+#                 | backup_pvk | backup_keyblob | backup_enc_chain   (spec 087)
 #                 | variant_envelope              (spec 093 T1; likewise)
 #                 | vector                        (spec 093 T3; likewise)
 #                 | hierarchyid                   (spec 093 T4; likewise)
 #                 | ssclrt                        (spec 093 T5; likewise)
+#                 | ssclrt_write                  (spec 093 T6; likewise)
+#                 | json_binary                   (spec 086 PR 6; likewise)
+#                 | binxml                        (spec 086 PR 4; likewise)
 #                 (default: browser_response)
 #     seconds   : per-core wall-clock budget (default: 0 = run until Ctrl-C)
 #     cores     : parallel instances (default: nproc, capped at 8)
@@ -29,10 +38,10 @@ CORES="${3:-$(( $(nproc) < 8 ? $(nproc) : 8 ))}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "${TARGET}" in
 	browser_response|tds_tokens|utf16|envchange_txn|login_response|code_page) ;;
-	backup_mtf|backup_container|backup_xpress|backup_page|backup_catalog|backup_record|backup_lob|backup_cd|backup_log|backup_page_ci|variant_envelope|vector|hierarchyid|ssclrt)
+	backup_mtf|backup_container|backup_xpress|backup_page|backup_catalog|backup_record|backup_lob|backup_cd|backup_log|backup_recovery|backup_page_ci|backup_pvk|backup_keyblob|backup_enc_chain|backup_cs_segment|backup_cs_dictionary|backup_cs_vld|backup_cs_container|variant_envelope|vector|hierarchyid|ssclrt|ssclrt_write|json_binary|binxml)
 		# Not in build.sh's default TARGETS (the per-PR budget is the TDS layer's): build this one.
 		export TARGETS="${TARGET}" ;;
-	*) echo "unknown target '${TARGET}' (browser_response|tds_tokens|utf16|envchange_txn|login_response|code_page|backup_*|variant_envelope|vector|hierarchyid|ssclrt)"; exit 2 ;;
+	*) echo "unknown target '${TARGET}' (browser_response|tds_tokens|utf16|envchange_txn|login_response|code_page|backup_*|variant_envelope|vector|hierarchyid|ssclrt|ssclrt_write|json_binary|binxml)"; exit 2 ;;
 esac
 BIN="fuzz_${TARGET}"
 # AFL++'s compiler wrappers print their banners on stdout, which build.sh's compile_objs captures as

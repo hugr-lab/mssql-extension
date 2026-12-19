@@ -27,9 +27,9 @@ there: a fuzzy backup may hold a row twice (a split torn by the backup, E3§3), 
 _mssql_lob are not. A table differs too when a column's system type is not the restored one's (an ALTER
 COLUMN in the tail: the values may compare equal across the two types). --flagged-equal names the tables
 (schema.table, comma-separated) that may read 'stale' while equal: the status's known price (an index
-rebuilt in the tail frees its old extents as a TRUNCATE does, backup_fuzzy). --must-differ names the tables
-that must differ from the restored ones: a fixture whose changes are made at known points of the copy
-(tail_window), so a run that missed its window fails rather than passing on equal tables.
+rebuilt in the tail frees its old extents as a TRUNCATE does, backup_fuzzy). Which tables differ is the
+server's timing (how far its copy was when a change was made: tail_window's holds do not decide it), so no
+table is required to differ: the scenarios are checked on the committed tail_window backup.
 """
 import argparse
 import json
@@ -52,7 +52,7 @@ def tsql_ident(s):
 
 
 class Session:
-    def __init__(self, binary, port, password, database):
+    def __init__(self, binary, port, password, database, geometry_as="", datetime2_7_as=""):
         self.binary = binary
         self.password = password
         dsn = (f"Server=localhost,{port};Database={database};User Id=sa;Password={password};"
@@ -60,7 +60,9 @@ class Session:
         # No log on the console: a WARNING (a curve read as NULL, spec 093 T8) would be printed into the JSON.
         self.preamble = (".output /dev/null\n"
                          "SET enable_logging = false;\n"
-                         f"ATTACH {sql_string(dsn)} AS srv (TYPE mssql, native_types false);\n"
+                         f"ATTACH {sql_string(dsn)} AS srv (TYPE mssql, native_types false"
+                         f"{', geometry_as ' + sql_string(geometry_as) if geometry_as else ''}"
+                         f"{', datetime2_7_as ' + sql_string(datetime2_7_as) if datetime2_7_as else ''});\n"
                          ".output\n")
 
     def mask(self, text):
@@ -84,6 +86,55 @@ def lsn_text(value):
     """fn_dblog's spelling of an LSN given as HEADERONLY's number."""
     n = int(value)
     return f"{n // 10**15:08X}:{(n // 10**5) % 10**10:08X}:{n % 10**5:04X}"
+
+
+BOUNDED = ("BOOLEAN", "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "FLOAT", "DOUBLE", "DECIMAL", "DATE",
+           "TIME", "TIMESTAMP")
+# The server's types read as one of BOUNDED: the integers, bit, real / float, decimal / numeric, money, the dates and
+# times (sys.types' system_type_id).
+BOUNDED_SERVER_TYPES = {48, 52, 56, 127, 104, 59, 62, 106, 108, 60, 122, 40, 41, 61, 58, 42, 43}
+COMPARISONS = ("=", "<", "<=", ">", ">=")
+
+
+def check_rowgroup_bounds(session, scan, columns, where):
+    """Spec 088 task 7c: a compressed rowgroup ruled out by its segment's min and max must hold no row the filter
+    passes, on every server's metadata. Each numeric, date and time column is filtered by every comparison at its own
+    min and max and at each compressed rowgroup's (the review of #763: a rowgroup whose metadata bound is narrower than
+    its values passed while the column's extreme lay in another rowgroup): the count through the scan (rowgroups ruled
+    out) against the same over the scan under a LIMIT (no filter reaches it, none ruled out). Two queries a column. A
+    compressed row's _mssql_rid is 0x02 ‖ u64 rowset ‖ u32 rowgroup ‖ u32 tuple (D3): its first 13 bytes name its
+    rowgroup. The failures, as lines."""
+    failures = []
+    for c in columns:
+        if not c["decodable"] or int(c["system_type_id"]) not in BOUNDED_SERVER_TYPES:
+            continue
+        name = ident(c["name"])
+        ok, b = session.query(
+            f"SELECT min({name})::VARCHAR AS lo, max({name})::VARCHAR AS hi, typeof(any_value({name})) AS t, "
+            f"(SELECT list(DISTINCT k) FROM (SELECT unnest([min({name}), max({name})])::VARCHAR AS k FROM {scan} "
+            f"WHERE starts_with(hex(_mssql_rid), '02') GROUP BY left(hex(_mssql_rid), 26))) AS rowgroups "
+            f"FROM {scan}")
+        if not ok:
+            failures.append(f"{where}: the bounds of {c['name']}: {b.splitlines()[0] if b else 'failed'}")
+            continue
+        t = str(b[0]["t"])
+        if b[0]["lo"] is None or not t.startswith(BOUNDED) or t.startswith("TIME WITH"):
+            continue
+        bounds = sorted({b[0]["lo"], b[0]["hi"]} | {k for k in (b[0]["rowgroups"] or []) if k is not None})
+        checks = [(bound, op) for bound in bounds for op in COMPARISONS]
+        keys = [f"{name} {op} CAST({sql_string(bound)} AS {t})" for bound, op in checks]
+        ok, e = session.query(
+            "SELECT [" + ", ".join(f"(SELECT count(*) FROM {scan} WHERE {k})" for k in keys) + "] AS ruled, "
+            "(SELECT [" + ", ".join(f"count(*) FILTER (WHERE {k})" for k in keys) + "] "
+            f"FROM (SELECT {name} FROM {scan} LIMIT 9223372036854775807)) AS every")
+        if not ok:
+            failures.append(f"{where}: rowgroups ruled out by {c['name']}: {e.splitlines()[0] if e else 'failed'}")
+            continue
+        for (bound, op), ruled, every in zip(checks, e[0]["ruled"], e[0]["every"]):
+            if ruled != every:
+                failures.append(f"{where}: rowgroups ruled out by {c['name']} {op} {bound}: {ruled} rows read, "
+                                f"{every} pass")
+    return failures
 
 
 def compare_log(session, args, paths):
@@ -166,17 +217,36 @@ def main():
     parser.add_argument("--diff", default="", help="a differential to lay over the backup: its stripes comma-separated")
     parser.add_argument("--log", default="",
                         help="compare the backup's log with fn_dump_dblog over these server paths (comma-separated)")
+    parser.add_argument("--geometry-as", default="",
+                        help="read geometry / geography as this on both sides (spec 093 T8: 'native' compares the "
+                             "stored bytes, the curves included, with the server's own)")
+    parser.add_argument("--datetime2-7-as", default="",
+                        help="read datetime2(7) as this on both sides (spec 093 T8c: 'timestamp' compares the values "
+                             "TIMESTAMP_NS cannot hold, NULL on both under the default)")
+    parser.add_argument("--unrecoverable", default="",
+                        help="under --recovery: the tables (schema.table, comma-separated) the set's restore mode is "
+                             "allowed to name unrecoverable; any other, or one of these recovered, fails (review of "
+                             "#724: the lane must not go green comparing less)")
+    parser.add_argument("--recovery", action="store_true",
+                        help="spec 090 restore mode: read with recovery := true, every table recovered equal to the "
+                             "RESTOREd one row for row (a table recovery names unrecoverable is reported, not compared)")
+    parser.add_argument("--whole", default="",
+                        help="tables (schema.table, comma-separated) the set must compare whole: listed, not skipped, "
+                             "no column left out -- a version-gated cell that became unreadable fails, not passes with "
+                             "the rest (the review of #793)")
+    parser.add_argument("--events", default="",
+                        help="with --diff: a file of the schema events mssql_backup_schema_changes must give between "
+                             "the full and the differential, one `change_type|name|partitions` a line of the objects "
+                             "not ms-shipped, ordered by name, a NULL name or partitions as NULL (spec 088 acceptance 8 "
+                             "on every version: task 8's leftover)")
     parser.add_argument("--fuzzy", action="store_true",
                         help="a backup taken under load: check each table's fuzzy_status against whether it differs")
     parser.add_argument("--flagged-equal", default="",
                         help="with --fuzzy: tables (schema.table, comma-separated) that may read 'stale' while equal")
-    parser.add_argument("--must-differ", default="",
-                        help="with --fuzzy: tables (schema.table, comma-separated) that must differ from the restored ones; "
-                             "one not compared (absent, not decodable) is a failure")
     args = parser.parse_args()
     try:
         session = Session(args.duckdb, os.environ["MSSQL_ROWS_PORT"], os.environ["MSSQL_ROWS_PASSWORD"],
-                          os.environ["MSSQL_ROWS_DATABASE"])
+                          os.environ["MSSQL_ROWS_DATABASE"], args.geometry_as, args.datetime2_7_as)
     except KeyError as e:
         sys.exit(f"compare_rows: set {e.args[0]}")
     files = [f for f in args.backup.split(",") if f]
@@ -186,29 +256,56 @@ def main():
     opts = (", diff := [" + ", ".join(sql_string(f) for f in diff) + "]") if diff else ""
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
+    if args.recovery:
+        scan_opts = opts + ", recovery := true, fuzzy := 'error'"
+    unrecoverable = []
+    if args.geometry_as:
+        scan_opts += f", geometry_as := {sql_string(args.geometry_as)}"
+    if args.datetime2_7_as:
+        scan_opts += f", datetime2_7_as := {sql_string(args.datetime2_7_as)}"
 
     if args.log:
         sys.exit(compare_log(session, args, paths))
 
     ok, tables = session.query(
         f"SELECT schema_name, table_name, shape, decodable, reason, fuzzy_status, open_transactions, stale_transactions, "
-        f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id}} "
+        f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id, "
+        f"'duckdb_type': c.duckdb_type}} "
         f"FOR c IN columns]) AS columns "
         # The user tables, which the RESTOREd database gives through TYPE mssql (a system or internal table is
         # read through the DAC only); compare_catalog.py reads every other table whole.
-        f"FROM mssql_backup_tables({paths}{opts}) WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
+        # Restore mode (spec 090 PR 2) lists the final catalog: a table created in the tail is there, one dropped not.
+        f"FROM mssql_backup_tables({paths}{opts}{', recovery := true' if args.recovery else ''}) "
+        f"WHERE type = 'U' AND NOT is_ms_shipped ORDER BY schema_name, table_name")
     if not ok:
         sys.exit(f"compare_rows: mssql_backup_tables failed on {args.backup}:\n{tables}")
 
     compared, failures, rows_total = 0, [], 0
+    if args.recovery:
+        # The final catalog's user tables are the RESTOREd database's, by name (a created, dropped or renamed one).
+        ok, server_tables = session.query(
+            "SELECT schema_name, table_name FROM mssql_scan('srv', 'SELECT SCHEMA_NAME(schema_id) AS schema_name, "
+            "name AS table_name FROM sys.tables WHERE is_ms_shipped = 0')")
+        if not ok:
+            failures.append(f"the RESTOREd database's tables: {server_tables}")
+        else:
+            ours = {(t["schema_name"], t["table_name"]) for t in tables}
+            theirs = {(t["schema_name"], t["table_name"]) for t in server_tables}
+            for s_, t_ in sorted(ours - theirs):
+                failures.append(f"{s_}.{t_}: in the recovered catalog, not in the RESTOREd database")
+            for s_, t_ in sorted(theirs - ours):
+                failures.append(f"{s_}.{t_}: in the RESTOREd database, not in the recovered catalog")
     statuses = {}
-    must_differ = [n for n in args.must_differ.split(",") if n]
-    checked = set()  # the --must-differ tables compared (review of #619: one absent or skipped passed silently)
+    whole = {t for t in args.whole.split(",") if t}
+    listed = set()
     for t in tables:
         schema, table = t["schema_name"], t["table_name"]
         where = f"{schema}.{table}"
+        listed.add(where)
         if t["decodable"] in (False, "false"):
             print(f"  skip {where}: {t['reason']}")
+            if where in whole:
+                failures.append(f"{where}: to be compared whole, and skipped: {t['reason']}")
             continue
         columns = json.loads(t["columns"]) if isinstance(t["columns"], str) else t["columns"]
         cols = [c["name"] for c in columns if c["decodable"] and c["reason"] is None]
@@ -220,7 +317,18 @@ def main():
             ok, result = session.query(f"SELECT {ident(unread[0])} FROM {scan_of} LIMIT 1")
             if ok or "is not read" not in str(result):
                 failures.append(f"{where}: naming {unread[0]}, which is not read, was not refused by name")
+        if args.recovery:
+            # A table restore mode does not cover is bound in the copy's schema, which DDL in the tail makes another
+            # than the listing's (the final catalog's): its refusal asked for first, by one row, before its columns.
+            probe = f"mssql_backup_scan({paths}, {sql_string(schema)}, {sql_string(table)}{scan_opts})"
+            ok, result = session.query(f"SELECT 1 AS one FROM {probe} LIMIT 1")
+            if not ok and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                unrecoverable.append(where)
+                print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                continue
         left_out = {c["name"]: c["reason"] for c in columns if not (c["decodable"] and c["reason"] is None)}
+        if where in whole and left_out:
+            failures.append(f"{where}: to be compared whole, and columns are left out ({left_out})")
         while True:
             if not cols:
                 failures.append(f"{where}: no column left to compare ({left_out})")
@@ -234,6 +342,12 @@ def main():
                 f"SELECT {select} FROM {scan})) AS only_server, (SELECT count(*) FROM {scan}) AS backup_rows, "
                 f"(SELECT count(*) FROM {server}) AS server_rows")
             if not ok:
+                # Restore mode names a table it cannot make exact (unrecoverable), or one it does not cover that is
+                # not consistent as copied (not recovered: a guarded table, D11's status refusing it).
+                if args.recovery and ("is unrecoverable" in str(result) or "(not recovered: " in str(result)):
+                    unrecoverable.append(where)
+                    print(f"  unrecoverable {where}: {str(result).splitlines()[0]}")
+                    break
                 failures.append(f"{where}: {result.splitlines()[0] if result else 'failed'}")
                 break
             r = result[0]
@@ -257,10 +371,6 @@ def main():
                 differs = differs or retyped
                 verdict = "ok"
                 allowed = where in [n for n in args.flagged_equal.split(",") if n]
-                checked.add(where)
-                if not differs and where in must_differ:
-                    failures.append(f"{where}: equal to the restored table, where its changes were made after its "
-                                    "copy: the fixture missed its window")
                 if differs and fuzzy == "consistent":
                     verdict = "MISSED"
                     failures.append(f"{where}: differs from the restored table ({only_backup} rows only in the backup, "
@@ -308,9 +418,43 @@ def main():
             readable = [c["name"] for c in columns if c["decodable"]]
             long_sql = (f"SELECT count(*) AS n FROM {tsql_ident(schema)}.{tsql_ident(table)} WHERE " +
                         " OR ".join(f"DATALENGTH({tsql_ident(c)}) > 8000" for c in readable)) if readable else None
-            ok, lob = session.query(f"SELECT count(*) AS n, count(_mssql_lob) AS maps FROM {scan}")
-            ok_long, long_rows = (session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(long_sql)})")
-                                  if long_sql else (True, [{"n": 0}]))
+            if t["shape"] == "columnstore":
+                # Spec 088 D3: a compressed row (_mssql_rid 0x02...) has no page and no map; a delta store's
+                # (0x03...) is a rowstore row, its off-row values mapped (review of #712). The server cannot say
+                # which rows are in a delta store, so a delta row's bound is its own values, equal to the server's
+                # above: one DATALENGTH puts past 8,000 bytes -- a binary's bytes, an n-string's characters past
+                # 4,000 (two bytes each at least), another string's past 8,000 (a byte each at least).
+                longs = []
+                for c in columns:
+                    if not c["decodable"]:
+                        continue
+                    kind, name = int(c["system_type_id"]), ident(c["name"])
+                    if kind in (34, 165, 173) and c.get("duckdb_type") == "BLOB":
+                        # Not a vector (system type 165 too, read as FLOAT[n]): it holds 7,992 bytes at most.
+                        longs.append(f"octet_length({name}) > 8000")
+                    elif kind in (99, 231, 239):
+                        longs.append(f"length({name}) > 4000")
+                    elif kind in (35, 167, 175):
+                        longs.append(f"length({name}) > 8000")
+                delta_long = " OR ".join(longs) or "false"
+                ok, lob = session.query(
+                    f"SELECT count(*) AS n, count(_mssql_lob) AS maps, "
+                    f"count(_mssql_lob) FILTER (WHERE starts_with(hex(_mssql_rid), '02')) AS compressed_maps, "
+                    f"count(*) FILTER (WHERE starts_with(hex(_mssql_rid), '03') AND ({delta_long})) AS delta_long "
+                    f"FROM {scan}")
+                ok_long, long_rows = ok, ([{"n": lob[0]["delta_long"]}] if ok else lob)
+                if ok and int(lob[0]["compressed_maps"]) > 0:
+                    status = "DIFF"
+                    failures.append(f"{where}: _mssql_lob in {lob[0]['compressed_maps']} compressed rows, which "
+                                    f"have none")
+                ruled_out = check_rowgroup_bounds(session, scan, columns, where)
+                if ruled_out:
+                    status = "DIFF"
+                    failures.extend(ruled_out)
+            else:
+                ok, lob = session.query(f"SELECT count(*) AS n, count(_mssql_lob) AS maps FROM {scan}")
+                ok_long, long_rows = (session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(long_sql)})")
+                                      if long_sql else (True, [{"n": 0}]))
             lob_note = ""
             if not ok or not ok_long:
                 status = "DIFF"
@@ -414,12 +558,35 @@ def main():
         else:
             print(f"  ok   {where}: equal, _mssql_rid included; each of {len(described)} columns alone too")
 
-    for name in must_differ if args.fuzzy else []:
-        if name not in checked:
-            failures.append(f"{name}: named by --must-differ but not compared (not in the listing, or not decodable)")
     if args.fuzzy:
         print(f"compare_rows: fuzzy_status of the tables compared: "
               f"{', '.join(f'{n} {k}' for k, n in sorted(statuses.items())) or 'none'}")
+    for w in sorted(whole - listed):
+        failures.append(f"{w}: to be compared whole, and not in the backup")
+    if args.events:
+        # The events are the reader's view of two catalogs, the same on every server version for the same script
+        # (measured on 2022 and 2025; 2017 and 2019 by this check): what the importer applies before the rows.
+        want = [line for line in open(args.events, encoding="utf-8").read().splitlines()
+                if line and not line.startswith("#")]
+        ok, events = session.query(
+            "SELECT change_type || '|' || coalesce(name, 'NULL') || '|' || coalesce(CAST(partitions AS VARCHAR), 'NULL') "
+            "AS e "
+            f"FROM mssql_backup_schema_changes({paths}{opts}) WHERE NOT is_ms_shipped ORDER BY name, change_type")
+        got = [e["e"] for e in events] if ok else None
+        if got != want:
+            failures.append(f"schema events: {events.splitlines()[0] if not ok and events else got}, expected {want} "
+                            f"({args.events})")
+        else:
+            print(f"  ok   schema events: {len(got)} as {args.events} lists")
+    if args.recovery:
+        print(f"compare_rows: recovered (restore mode); unrecoverable, not compared: "
+              f"{', '.join(unrecoverable) or 'none'}")
+        allowed = {t for t in args.unrecoverable.split(",") if t}
+        named = set(unrecoverable)
+        for t in sorted(named - allowed):
+            failures.append(f"{t}: unrecoverable, and the set's expected list does not name it")
+        for t in sorted(allowed - named):
+            failures.append(f"{t}: the set's expected list names it unrecoverable, and it was recovered (update the list)")
     print(f"compare_rows: {args.backup}: {compared} tables and indexed views, {rows_total} rows compared, "
           f"{len(failures)} failures")
     for f in failures:

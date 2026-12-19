@@ -60,7 +60,15 @@ FROM mssql_scan_params('sqlserver',
     '@ts datetime, @c varchar(8)');
 ```
 
-Derived declarations: `BOOLEAN` → `bit`, `TINYINT`/`SMALLINT` → `smallint`, `UTINYINT` → `tinyint`, `INTEGER` → `int`, `BIGINT` → `bigint`, `HUGEINT` → `decimal(38,0)`, `FLOAT` → `real`, `DOUBLE` → `float`, `DECIMAL(p,s)` → `decimal(p,s)`, `DATE` → `date`, `TIME` → `time(6)`, `TIMESTAMP` → `datetime2(6)` (`_S`/`_MS`/`_NS` → `datetime2(0/3/7)`), `TIMESTAMP WITH TIME ZONE` → `datetimeoffset(6)`, `BLOB` → `varbinary(max)`, `UUID` → `uniqueidentifier`, `VARCHAR` → `nvarchar(4000)` (or `nvarchar(max)` past 4000 bytes), `MSSQL_VARCHAR(n)` / `MSSQL_NVARCHAR(n)` → `varchar(n)` / `nvarchar(n)`. A bare `NULL` has no type — cast it (`NULL::INTEGER`); a LIST or STRUCT value cannot travel as a scalar parameter; a key must be a T-SQL identifier (letters, digits, `_`).
+Derived declarations: `BOOLEAN` → `bit`, `TINYINT`/`SMALLINT` → `smallint`, `UTINYINT` → `tinyint`, `INTEGER` → `int`, `BIGINT` → `bigint`, `HUGEINT` → `decimal(38,0)`, `FLOAT` → `real`, `DOUBLE` → `float`, `DECIMAL(p,s)` → `decimal(p,s)`, `DATE` → `date`, `TIME` → `time(6)`, `TIMESTAMP` → `datetime2(6)` (`_S`/`_MS`/`_NS` → `datetime2(0/3/7)`), `TIMESTAMP WITH TIME ZONE` → `datetimeoffset(6)`, `BLOB` → `varbinary(max)`, `UUID` → `uniqueidentifier`, `VARCHAR` → `nvarchar(4000)` (or `nvarchar(max)` past 4000 bytes), `MSSQL_VARCHAR(n)` / `MSSQL_NVARCHAR(n)` → `varchar(n)` / `nvarchar(n)`, `FLOAT[n]` → `vector(n)` (SQL Server 2025). A bare `NULL` has no type — cast it (`NULL::INTEGER`); a LIST, STRUCT or other array value cannot travel as a scalar parameter (a `DOUBLE[n]` is refused with `::FLOAT[n]` named); a key must be a T-SQL identifier (letters, digits, `_`).
+
+A `vector(n)` parameter keeps every float32 bit: it travels as the vector's bytes when the server granted the vector wire form at login (`mssql_vector_support`), and as its text otherwise, which the server converts exactly. A `vector(n, float16)` declaration gets the text, which the server rounds to float16:
+
+```sql
+FROM mssql_scan_params('sqlserver',
+    'SELECT TOP (5) id FROM dbo.docs ORDER BY VECTOR_DISTANCE(''cosine'', embedding, @q)',
+    {'q': [0.12, -0.5, 0.33]::FLOAT[3]});
+```
 
 ### mssql_scan_unsafe() / mssql_scan_params_unsafe()
 
@@ -97,7 +105,9 @@ FROM mssql_scan_params_unsafe('sqlserver',
 | `datetimeoffset` | `TIMESTAMP WITH TIME ZONE` |
 | `uniqueidentifier` | `UUID` |
 | `geometry` / `geography` | `GEOMETRY` / `GEOMETRY('OGC:CRS84')`, the column bare (decoded on the client); `BLOB` under the catalog's `geometry_as 'wkb'` / `'native'`; or `GEOMETRY` for a varbinary of WKB: `SELECT shape.STAsBinary() AS shape …` |
-| `sql_variant`, `hierarchyid`, other UDTs | not readable as such: cast them in the T-SQL (`CAST(v AS nvarchar(4000))`, `h.ToString()`) |
+| `sql_variant` | `VARIANT`, each value of its base type |
+| `hierarchyid` | `VARCHAR`, its `ToString()` text, decoded on the client |
+| a user CLR type | `BLOB`, its bytes; for its text, `CAST(c AS nvarchar(max))` or `c.ToString()` in the T-SQL |
 
 A type no SQL Server column is read as (`TINYINT`, a LIST, a STRUCT) is refused at bind. Casting each column in the T-SQL to the type you declare keeps the shape from drifting when a table changes. `EXPLAIN` shows `Shape: given (columns :=)`. The remote-pushdown rewriter uses these two for every pushed statement whose column types it knows.
 
@@ -172,6 +182,14 @@ SELECT * FROM mssql_pool_stats('sqlserver');
 | `creation_failures`     | BIGINT | Times the pool tried to open a connection and could not (issue #302) |
 | `last_create_error`     | VARCHAR | What the last failed attempt said; cleared by a creation success, never by a reuse |
 | `last_create_error_age_ms` | BIGINT | How long ago that error was recorded; NULL when there is none. A pool at its limit recovers by reuse, so the error can outlive the failure — the age is how you tell |
+| `tls_version`           | VARCHAR | TLS version the pool's most recent login negotiated (`TLSv1.2`, `TLSv1.3`); NULL under `Encrypt=false` and before the first login. These three columns are one sample, the last login recorded: a connection opened earlier keeps what it negotiated then. To require a key exchange of every connection, use `TlsKeyExchange` |
+| `tls_cipher`            | VARCHAR | Its cipher suite (OpenSSL's name); NULL as above |
+| `tls_key_exchange`      | VARCHAR | Its key exchange group (`x25519`, `X25519MLKEM768`; empty when the key exchange used none); NULL as above. A post-quantum group (`…MLKEM…`) is possible only under `Encrypt=Strict`, see [Post-quantum key exchange](../connection/index.md#post-quantum-key-exchange) |
+
+```sql
+-- Is this catalog's traffic TLS 1.3, and on a post-quantum key exchange?
+SELECT db, tls_version, tls_cipher, tls_key_exchange FROM mssql_pool_stats('db');
+```
 
 ### mssql_refresh_cache()
 
@@ -277,7 +295,7 @@ SELECT schema_name, table_count FROM mssql_backup_schemas('/backups/sales_full.b
 ### mssql_backup_columns()
 
 Every column of every table in a SQL Server full backup (those of schema `sys` included), one row each, with its state at a
-glance (`converted`, `stored_bytes`, `not_stored`, `storage_format`) and why;
+glance (`converted`, `stored_bytes`, `not_stored`) and why;
 optionally one schema's or one table's. See [Backup Files](../reading/backups.md#tables-and-views).
 
 **Signature:** `mssql_backup_columns(path VARCHAR | VARCHAR[] [, schema VARCHAR [, table VARCHAR]]) -> TABLE(schema_name VARCHAR, table_name VARCHAR, column_id INTEGER, column_name VARCHAR, sql_type VARCHAR, system_type VARCHAR, duckdb_type VARCHAR, state VARCHAR, reason VARCHAR)`
@@ -308,7 +326,7 @@ them, values stored off row included; virtual columns `_mssql_page`, `_mssql_rid
 and `_mssql_lob`. See
 [Backup Files](../reading/backups.md#rows).
 
-**Signature:** `mssql_backup_scan(path VARCHAR | VARCHAR[], schema VARCHAR, table VARCHAR [, max_threads := BIGINT, max_memory := VARCHAR]) -> TABLE(...)`
+**Signature:** `mssql_backup_scan(path VARCHAR | VARCHAR[], schema VARCHAR, table VARCHAR [, max_threads := BIGINT, max_memory := VARCHAR, diff := VARCHAR | VARCHAR[], fuzzy := VARCHAR, geometry_as := VARCHAR, datetime2_7_as := VARCHAR, json_as := VARCHAR]) -> TABLE(...)`
 
 ```sql
 SELECT * FROM mssql_backup_scan('/backups/sales_full.bak', 'sales', 'orders');

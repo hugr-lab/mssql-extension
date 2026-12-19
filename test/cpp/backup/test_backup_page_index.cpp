@@ -8,8 +8,11 @@
 // is not whole groups. Locally the index is checked on all 110 experiment backups: every page of
 // every pass is located at its latest copy.
 
+#include <algorithm>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -100,6 +103,37 @@ Bytes FileHeader(uint16_t file, uint32_t size) {
 	return b;
 }
 
+//! Spec 097 task 10: a side-by-side runner that runs its jobs one after another, keeping each run's size and, where a
+//! pass is watched, the reads each run made of each group, in order (`run_log`). `runs_at_marker`: the runs done when
+//! the pass first read `marker_group` outside a run (item 4: the chain's first later GAM, after the warm-up's runs).
+std::vector<size_t> counted_runs;
+const std::map<uint64_t, int> *watched_reads = nullptr;
+std::vector<std::map<uint64_t, int>> run_log;
+bool in_run = false;
+uint64_t marker_group = UINT64_MAX;
+size_t runs_at_marker = SIZE_MAX;
+uint64_t second_marker_group = UINT64_MAX;	// and the runs done when it first read this one outside a run
+size_t runs_at_second_marker = SIZE_MAX;
+void CountingRunner(std::vector<std::function<void()>> &jobs) {
+	counted_runs.push_back(jobs.size());
+	const std::map<uint64_t, int> before = watched_reads ? *watched_reads : std::map<uint64_t, int>();
+	in_run = true;
+	for (auto &job : jobs) {
+		job();
+	}
+	in_run = false;
+	run_log.emplace_back();
+	if (watched_reads) {
+		for (const auto &g : *watched_reads) {
+			auto was = before.find(g.first);
+			const int n = g.second - (was == before.end() ? 0 : was->second);
+			if (n > 0) {
+				run_log.back()[g.first] += n;
+			}
+		}
+	}
+}
+
 //! A GAM page body: bit e set (free) for every extent not in `allocated`.
 Bytes Gam(const std::vector<uint32_t> &allocated) {
 	Bytes b(8192, 0);
@@ -141,6 +175,8 @@ public:
 	std::vector<std::pair<std::pair<uint16_t, uint32_t>, const Bytes *>> bodies;
 	uint64_t throw_past = UINT64_MAX;  // a read past this offset fails
 	std::string name = "computed.bak";
+	mutable std::map<uint64_t, int> group_reads;  // the reads that touched each group (spec 097 task 10)
+	uint64_t fail_in_warm_up = UINT64_MAX;		  // a read of it in a run before the marker: an I/O error (task 10)
 
 	uint64_t Size() const override {
 		return 2 + (groups.size() + pad_groups) * 8 * 8192ull;
@@ -151,6 +187,22 @@ public:
 	void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
 		if (offset + count > throw_past) {
 			throw FormatError("computed pass: a read past the test's limit");
+		}
+		if (count > 0 && offset + count > 2) {
+			const uint64_t from = offset < 2 ? 0 : (offset - 2) / (8 * 8192ull);
+			const uint64_t to = (offset + count - 1 - 2) / (8 * 8192ull);
+			for (uint64_t g = from; g <= to; g++) {
+				group_reads[g]++;
+				if (!in_run && g == marker_group && runs_at_marker == SIZE_MAX) {
+					runs_at_marker = counted_runs.size();
+				}
+				if (!in_run && g == second_marker_group && runs_at_second_marker == SIZE_MAX) {
+					runs_at_second_marker = counted_runs.size();
+				}
+				if (in_run && runs_at_marker == SIZE_MAX && g == fail_in_warm_up) {
+					throw std::runtime_error("computed pass: an I/O error in the warm-up");
+				}
+			}
 		}
 		for (size_t i = 0; i < count;) {
 			const uint64_t at = offset + i;
@@ -194,6 +246,28 @@ private:
 			}
 		}
 		return page;
+	}
+};
+
+//! Spec 097 task 10: CountingRunner over `pass` while it lives, the runs before the pass first reads `marker` outside a
+//! run kept apart; the runner and the watch undone however the block is left.
+struct CountedRuns {
+	CountedRuns(const ComputedPass &pass, uint64_t marker) {
+		counted_runs.clear();
+		run_log.clear();
+		watched_reads = &pass.group_reads;
+		marker_group = marker;
+		runs_at_marker = SIZE_MAX;
+		second_marker_group = UINT64_MAX;
+		runs_at_second_marker = SIZE_MAX;
+		SetSideBySideRunner(&CountingRunner);
+	}
+	~CountedRuns() {
+		SetSideBySideRunner(nullptr);
+		watched_reads = nullptr;
+		marker_group = UINT64_MAX;
+		second_marker_group = UINT64_MAX;
+		in_run = false;
 	}
 };
 
@@ -626,6 +700,248 @@ int main() {
 		pass.throw_past = 2 + 30 * 8 * 8192ull;
 		Check(!BuildRankedPassMap(pass, 0, pass.Size(), refused),
 			  "a read that fails turns the rank path down, not the index");
+	}
+	{
+		// Spec 097 task 10, item 4: a file of four GAM intervals or more has its later GAMs read side by side ahead of
+		// the chain, in waves of probes each placed by every group the waves before it read; the chain, unchanged, then
+		// maps the file as the header scan does. Under four intervals, nothing ahead (no run).
+		struct Layout {
+			uint32_t intervals = 0;
+			std::vector<std::pair<uint32_t, uint32_t>> runs;  // allocated: [first, last) extents, beside each GAM's
+			uint32_t missing_gam = 0;						  // this interval's GAM not a GAM page
+			uint32_t dropped_extent = 0;					  // allocated, not copied
+			bool fail_first_probe = false;					  // an I/O error on the warm-up's first probe
+			bool scan = true;								  // also compared with the header scan's map
+			uint32_t free_one_in = 0;						  // every extent free whose hash says so (scattered)
+			uint64_t warm_bytes = 0;						  // BuildRankedPassMap's: the warm-up's window
+		};
+		struct Outcome {
+			bool ok = false;
+			bool same = false;
+			bool thrown = false;
+			size_t warm_runs = 0;		   // the runs before the chain's last later GAM
+			size_t runs_before_tenth = 0;  // the runs before the chain's tenth later GAM
+			uint64_t warm_reads = 0;	   // the reads in them
+			uint64_t widest_run = 0;	   // the most reads in one of them
+			std::vector<int> gam_reads;	   // each later GAM group's reads in them
+			bool every_gam_read = false;   // each later GAM group read in them
+		};
+		auto warm = [&](const Layout &l) {
+			Outcome o;
+			const uint32_t size = l.intervals * 511232 - 100;
+			const uint32_t extents_in_size = (size + 7) / 8;
+			std::vector<Bytes> gams(l.intervals);
+			std::vector<uint32_t> expected;
+			for (uint32_t k = 0; k < l.intervals; k++) {
+				std::vector<uint32_t> allocated;
+				for (uint32_t e = 0; e < 10; e++) {
+					allocated.push_back(e);	 // the interval's first extents, its GAM's among them
+				}
+				for (const auto &r : l.runs) {
+					for (uint32_t e = r.first; e < std::min(r.second, extents_in_size); e++) {
+						const bool free =
+							l.free_one_in != 0 && e % 63904 >= 10 && (e * 2654435761u) % l.free_one_in == 0;
+						if (e / 63904 == k && !free) {
+							allocated.push_back(e % 63904);
+						}
+					}
+				}
+				std::sort(allocated.begin(), allocated.end());
+				allocated.erase(std::unique(allocated.begin(), allocated.end()), allocated.end());
+				gams[k] = Gam(allocated);
+				for (uint32_t e : allocated) {
+					if (k * 63904 + e < extents_in_size) {
+						expected.push_back(k * 63904 + e);
+					}
+				}
+			}
+			for (uint32_t pfs = 8088; pfs < size; pfs += 8088) {
+				expected.push_back(pfs / 8);  // PFS pages' extents, copied though not GAM-allocated (E12)
+			}
+			std::sort(expected.begin(), expected.end());
+			expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+			Bytes header = FileHeader(1, size);
+			ComputedPass pass;
+			for (uint32_t e : expected) {
+				if (l.dropped_extent != 0 && e == l.dropped_extent) {
+					continue;  // allocated, not copied: every later GAM a group short of its rank
+				}
+				ExtentId x;
+				x.file = 1;
+				x.extent = e;
+				pass.groups.push_back(x);
+			}
+			pass.pad_groups = 2;
+			pass.bodies.push_back({{1, 0}, &header});
+			pass.bodies.push_back({{1, 2}, &gams[0]});
+			for (uint32_t k = 1; k < l.intervals; k++) {
+				if (k != l.missing_gam) {
+					pass.bodies.push_back({{1, k * 511232}, &gams[k]});
+				}
+			}
+			std::vector<uint64_t> gam_groups;
+			for (uint32_t k = 1; k < l.intervals; k++) {
+				const auto at = std::lower_bound(expected.begin(), expected.end(), k * 63904u);
+				gam_groups.push_back(static_cast<uint64_t>(at - expected.begin()));
+			}
+			if (l.fail_first_probe) {
+				// The first wave's first probe: interval 1's GAM where a packed file would hold it, or below the pass's
+				// end by the allocation extents past it (GamProbes' top).
+				uint64_t past = 0;
+				for (uint32_t e = 63904 + 1; e < extents_in_size; e++) {
+					past += e % 63904 == 0 || e % 1011 == 0 ? 1 : 0;
+				}
+				pass.fail_in_warm_up = std::min<uint64_t>(63904, pass.groups.size() + pass.pad_groups - 1 - past);
+			}
+			PassMap ranked;
+			uint64_t reads = 0;
+			{
+				// The chain's last GAM: every window of the warm-up runs before the chain reads it, CheckRanks after.
+				CountedRuns counting(pass, gam_groups.empty() ? UINT64_MAX : gam_groups.back());
+				second_marker_group = gam_groups.size() >= 10 ? gam_groups[9] : UINT64_MAX;
+				try {
+					o.ok = BuildRankedPassMap(pass, 0, pass.Size(), ranked, &reads, false, l.warm_bytes);
+				} catch (...) {
+					o.thrown = true;
+				}
+				o.warm_runs = std::min(runs_at_marker, counted_runs.size());
+				o.runs_before_tenth = std::min(runs_at_second_marker, counted_runs.size());
+				o.every_gam_read = !gam_groups.empty();
+				for (uint64_t g : gam_groups) {
+					int n = 0;
+					for (size_t r = 0; r < o.warm_runs; r++) {
+						auto at = run_log[r].find(g);
+						n += at == run_log[r].end() ? 0 : at->second;
+					}
+					o.gam_reads.push_back(n);
+					o.every_gam_read = o.every_gam_read && n >= 1;
+				}
+				for (size_t r = 0; r < o.warm_runs; r++) {
+					uint64_t in_run = 0;
+					for (const auto &g : run_log[r]) {
+						in_run += static_cast<uint64_t>(g.second);
+					}
+					o.warm_reads += in_run;
+					o.widest_run = std::max(o.widest_run, in_run);
+				}
+			}
+			if (o.thrown || l.missing_gam != 0 || l.dropped_extent != 0) {
+				o.same = !o.thrown && !o.ok;  // refused, as interval by interval refuses it
+				return o;
+			}
+			o.same = o.ok && ranked.ExtentCount() == expected.size();
+			PassMap scanned;
+			if (l.scan) {
+				scanned = BuildPassMap(pass, 0, pass.Size(), 0);
+				o.same = o.same && scanned.ExtentCount() == expected.size();
+			}
+			for (size_t i = 0; o.same && i < expected.size(); i++) {
+				ExtentId x;
+				x.file = 1;
+				x.extent = expected[i];
+				uint64_t a = 0;
+				uint64_t c = i;
+				o.same = ranked.Find(x, a) && a == i && (!l.scan || (scanned.Find(x, c) && c == i));
+			}
+			return o;
+		};
+		auto said = [](const Outcome &o) {
+			std::string all;
+			for (int n : o.gam_reads) {
+				all += std::to_string(n) + " ";
+			}
+			return "(" + all + "; " + std::to_string(o.warm_runs) + " waves, " + std::to_string(o.warm_reads) +
+				   " reads in them)";
+		};
+		// Each interval's first ten extents and a run that moves from interval to interval: a file grown ahead of its
+		// rows, its intervals nearly empty.
+		Layout sparse;
+		sparse.intervals = 11;
+		for (uint32_t k = 0; k < 11; k++) {
+			sparse.runs.push_back({k * 63904 + 500 + 37 * k, k * 63904 + 510 + 37 * k});
+		}
+		Outcome o = warm(sparse);
+		Check(
+			o.same && o.every_gam_read && o.warm_runs >= 1 && o.warm_runs <= 3 && o.warm_reads <= 7 * 10,
+			"eleven nearly empty intervals: the map the header scan finds, each later GAM read ahead of the chain, in "
+			"at most three waves of at most seven reads a GAM in all " +
+				said(o));
+		// Packed: every extent allocated -- each later GAM where its number puts it, read by the first wave.
+		Layout packed;
+		packed.intervals = 5;
+		packed.runs.push_back({0, 5 * 63904});
+		packed.scan = false;
+		o = warm(packed);
+		Check(o.same && o.every_gam_read && o.warm_runs == 1 && o.warm_reads == 4,
+			  "five packed intervals: the same map, the four later GAMs read by one wave of four reads " + said(o));
+		// Packed but for two holes (a table dropped, an index rebuilt elsewhere): every GAM after a hole moved down by
+		// it, found by the second wave between the first wave's groups.
+		Layout holes = packed;
+		holes.runs = {{0, 63904 + 10000}, {63904 + 13000, 3 * 63904 + 20000}, {3 * 63904 + 22000, 5 * 63904}};
+		o = warm(holes);
+		Check(
+			o.same && o.every_gam_read && o.warm_runs == 2,
+			"five intervals packed but for two holes: the same map, each later GAM read by the second wave " + said(o));
+		// Packed but for one extent in 50 free at random: no end of a range holds a GAM, the point between them does.
+		Layout scattered = packed;
+		scattered.intervals = 11;
+		scattered.runs = {{0, 11 * 63904}};
+		scattered.free_one_in = 50;
+		o = warm(scattered);
+		size_t read_ahead = 0;
+		for (int n : o.gam_reads) {
+			read_ahead += n >= 1 ? 1 : 0;
+		}
+		Check(o.same && o.warm_runs <= 3 && read_ahead >= 8,
+			  "eleven intervals packed but for one extent in 50 free at random: the same map, most later GAMs read "
+			  "ahead within three waves, between the groups read below and above them " +
+				  said(o));
+		// A window of ten GAMs (what the memory share holds of their reads): twenty later GAMs warmed ten at a time,
+		// the second window when the chain reaches it -- no wave reads more than three groups a GAM of its window.
+		Layout windowed = sparse;
+		windowed.intervals = 21;
+		windowed.runs.clear();
+		for (uint32_t k = 0; k < 21; k++) {
+			windowed.runs.push_back({k * 63904 + 500 + 37 * k, k * 63904 + 510 + 37 * k});
+		}
+		windowed.warm_bytes = 10 * 7 * 65536;
+		o = warm(windowed);
+		Check(o.same && o.every_gam_read && o.runs_before_tenth >= 1 && o.runs_before_tenth <= 3 &&
+				  o.warm_runs > o.runs_before_tenth && o.widest_run <= 3 * 10,
+			  "twenty-one intervals, a window of ten GAMs: the same map, each later GAM read ahead, the first window's "
+			  "waves before the chain's tenth GAM and the second's after it, no wave past three reads a GAM of its "
+			  "window " +
+				  said(o) + ", the widest " + std::to_string(o.widest_run) + ", " +
+				  std::to_string(o.runs_before_tenth) + " waves before the tenth");
+		Layout narrow = windowed;
+		narrow.warm_bytes = 8 * 7 * 65536;
+		o = warm(narrow);
+		Check(o.same && o.warm_runs == 0,
+			  "twenty-one intervals, a window of eight GAMs: too few to save the chain a round, nothing read ahead");
+		Layout few = sparse;
+		few.intervals = 3;
+		o = warm(few);
+		Check(o.same && o.warm_runs == 0 && o.gam_reads.size() == 2,
+			  "three intervals: the same map, interval by interval, nothing read ahead");
+		Layout missing = sparse;
+		missing.missing_gam = 3;
+		o = warm(missing);
+		Check(o.same && o.warm_runs >= 1,
+			  "eleven intervals, the fourth's GAM not a GAM page: read ahead, refused by the chain, nothing thrown");
+		Layout dropped = sparse;
+		dropped.dropped_extent = 2 * 63904 + 5;
+		o = warm(dropped);
+		Check(o.same,
+			  "eleven intervals, an allocated extent not copied (every later GAM a group short of its rank): "
+			  "refused as the chain refuses it, nothing thrown");
+		Layout failing = sparse;
+		failing.fail_first_probe = true;
+		o = warm(failing);
+		Check(
+			o.same && o.warm_runs == 1 && o.warm_reads == 1,
+			"eleven intervals, an I/O error on the first probe ahead of the chain: the wave's other reads skipped, no "
+			"wave after it, nothing thrown, the same map " +
+				said(o));
 	}
 	{
 		// DQ-41 revisited: a differential's pass 1 ranked from its own GAM and DCM pages -- the extents its

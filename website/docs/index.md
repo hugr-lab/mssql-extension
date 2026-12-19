@@ -41,7 +41,8 @@ SELECT * FROM mssql.dbo.SalesOrderHeader LIMIT 10;
 - Full DuckDB catalog integration with three-part naming and lazy metadata loading
 - Row identity (`rowid`) support for tables with primary keys
 - Connection pooling with configurable limits and automatic session reset
-- TLS with the server certificate verified by default; `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` mean what they mean in the Microsoft drivers
+- TLS with the server certificate verified by default; `Encrypt`, `TrustServerCertificate` and `HostNameInCertificate` follow the Microsoft drivers, with the differences [listed here](connection/index.md#tlsssl-configuration) (`Encrypt=false` sends no TLS at all; `Encrypt=Optional` and `TrustServerCertificate=true` beside `Encrypt=Strict` are refused)
+- TDS 8.0 strict encryption (`Encrypt=Strict`), certificate pinning (`ServerCertificate`) and a post-quantum key exchange policy (`TlsKeyExchange=pq`)
 - Full DML support: INSERT (with RETURNING), UPDATE, DELETE
 - CREATE TABLE AS SELECT (CTAS) with streaming and type mapping
 - High-performance COPY TO via TDS BulkLoadBCP protocol

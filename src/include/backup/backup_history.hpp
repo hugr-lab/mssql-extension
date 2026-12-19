@@ -6,11 +6,14 @@
 // Spec 085 task 24b (PR 4c-2, DQ-48): the history of a database's backups -- every file of a set read
 // for its header only, grouped into backups (a media set's families) and ordered into versions: each
 // full backup, and each differential over a full among them, a state of the database at its finish.
+// Spec 090 D12 (chain mode, C1): each log backup a version too, reached from its base (the nearest full
+// or differential at or before its end) through the log backups between them, continuous by LSN.
 // DuckDB-free.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
+#include "backup/backup_bytes.hpp"
 #include "backup/backup_set.hpp"
 
 #include <cstdint>
@@ -39,24 +42,33 @@ struct HistoryBackup {
 	BackupSetHeader set;					// its first family's
 };
 
-//! A state of the database: a full backup, or a differential over it.
+//! A state of the database: a full backup, or a differential over it, or (spec 090 D12) a log backup's end
+//! over its base -- a full, or a differential over it -- and the log backups from there to it.
 struct HistoryVersion {
 	uint64_t number = 0;  // 1..N, in the order of the states
-	size_t full = 0;	  // BackupHistory::backups
+	size_t full = 0;	  // BackupHistory::backups; a log version's base's
 	static constexpr size_t NONE = static_cast<size_t>(-1);
-	size_t diff = NONE;
+	size_t diff = NONE;	 // a log version's base's, when its base is a differential
+	//! A log version's path: the log backups from its base on, in LSN order, its own last (BackupHistory::
+	//! backups). The first holds the base's LastLSN; each next begins where the previous ends. Empty for a
+	//! full or a differential.
+	std::vector<size_t> logs;
 	//! The state's recovery fork, or its database (family GUID: recreated under its name), is not the
 	//! previous one's: the database was restored or recreated meanwhile, and the two compare only as a
 	//! reload (DQ-48). False for the first.
 	bool history_break = false;
 
+	//! A differential's state, or a log version's over a differential base.
 	bool IsDifferential() const {
 		return diff != NONE;
 	}
+	bool IsLog() const {
+		return !logs.empty();
+	}
 };
 
-//! A file the history leaves out, and why (a log backup, a differential whose full is not among the
-//! files, a striped backup missing a family).
+//! A file the history leaves out, and why (a log backup no base reaches, a differential whose full is not
+//! among the files, a striped backup missing a family, a backup of another database).
 struct HistorySkipped {
 	std::string path;
 	std::string reason;
@@ -65,25 +77,54 @@ struct HistorySkipped {
 struct BackupHistory {
 	//! Every file read, as it was read (a refresh reads again only the files that are new or changed).
 	std::vector<HistoryFamily> families;
+	//! The history's database: its newest full backup's when first read, kept by a refresh while any backup of
+	//! it is among the files (a file of another put beside them later does not take the history over).
+	Guid family_guid;
+	std::string database_name;
 	std::vector<HistoryBackup> backups;
 	std::vector<HistoryVersion> versions;
 	std::vector<HistorySkipped> skipped;
+	//! Spec 090 C2a (owner, 2026-12-18): log versions are read under recovery only -- their state is their path's
+	//! recovered -- so a history read for a reader under recovery (an ATTACH's recovery, a call's recovery := true)
+	//! reads them, and one read without lists them and refuses them by name, the default and AT (TIMESTAMP) choosing
+	//! among the full and differential versions (C1's).
+	bool logs_readable = false;
 
-	//! The backup a version's state ends with: its differential, else its full.
+	//! The backup a version's state ends with: its log backup, else its differential, else its full.
 	const HistoryBackup &Last(const HistoryVersion &version) const {
+		if (version.IsLog()) {
+			return backups[version.logs.back()];
+		}
 		return backups[version.IsDifferential() ? version.diff : version.full];
 	}
 	//! The version numbered `number`, or none.
 	const HistoryVersion *Version(uint64_t number) const;
-	//! The last version finished at or before `when`, or none.
+	//! Whether a version's state can be read: a log version's under recovery only (logs_readable).
+	bool Readable(const HistoryVersion &version) const {
+		return !version.IsLog() || logs_readable;
+	}
+	//! The version read when none is named: the last readable one.
+	const HistoryVersion &Latest() const;
+	//! The last readable version finished at or before `when`, or none.
 	const HistoryVersion *FinishedBy(const MtfDate &when) const;
 };
 
+//! The FormatError of a history that holds no full backup (BuildHistory): ReadBackupHistory tells it from
+//! its other refusals, so that files left out for want of a key are named as the cause (review of #670).
+class NoStateError : public FormatError {
+public:
+	explicit NoStateError(const std::string &message) : FormatError(message) {}
+};
+
 //! `families` (each file's header, any order) as a history: grouped by backup set, ordered by finish
-//! (then checkpoint LSN), numbered. A second file of one backup set and family (a copy) is left out. A
-//! FormatError naming the files when they are of two databases (another name and family GUID; one
-//! name with another family GUID is the database recreated: a break) or hold no full backup.
-BackupHistory BuildHistory(std::vector<HistoryFamily> families);
+//! (then LastLSN, then checkpoint LSN), numbered. A second file of one backup set and family (a copy) is
+//! left out. The history is one database's (`database_name`): a backup of another (another name and family
+//! GUID; one name with another family GUID is the database recreated, a break) is left out, named.
+//! A log backup is a version when a base reaches it (spec 090 D12): the full or differential with the
+//! highest LastLSN at or before its own, of its recovery fork and family, from which the log backups run
+//! without a hole -- a copy-only one is on no other's path. A NoStateError when they hold no full backup.
+//! `previous`: the history a refresh reads again, whose database it keeps.
+BackupHistory BuildHistory(std::vector<HistoryFamily> families, const BackupHistory *previous = nullptr);
 
 //! The order of two dates, year to second: negative, 0, positive.
 int CompareDates(const MtfDate &a, const MtfDate &b);

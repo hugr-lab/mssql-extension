@@ -40,7 +40,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-04 | minimum SQL Server version | 2017 | 085 PR 1 |
 | DQ-05 | phase-A lakes have no LOB maps | move the plain `_mssql_lob` output into 085 PR 3 | 022 phase A |
 | DQ-06 | a stale page the next file neither carries nor frees | a named error | 023 I4, 090 |
-| DQ-07 | a columnstore table whose loaded tail recovery cannot cover | refuse the file | 023 I5, 088, 090 |
+| DQ-07 | a columnstore table whose loaded tail recovery cannot cover | **superseded 2026-11-28**: no refusal; read and flag it like any table | 023 I5, 088, 090 |
 | DQ-08 | users' writes to imported tables | refuse the import by default | 023 |
 | DQ-09 | where pending page images (uncommitted rows) live | in the lake, `__mssql_sys.pending_pages` | 022 D11, 023 I4 |
 | DQ-10 | partition values, file layout and SWITCH in the lake | **decided** (owner, 2026-11-05): follow DuckLake's rules | — |
@@ -71,7 +71,7 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-35 | the helper naming family | keep as drafted | 022–024 |
 | DQ-36 | committed samples or a release asset | committed, ≤ 16 MB in all; **decided** (owner, 2026-11-10): three samples over 2 MB accepted (a plain full 4.4 MB, a plain stripe 2 × 2.2 MB: a database's system tables alone are ~3 MB), 12.9 MB in all, ~3 MB in git | — |
 | DQ-37 | `backup_<component>.cpp` source names | yes | 085 PR 1 |
-| DQ-41 | how a striped or compressed pass is indexed | **decided** (owner, 2026-11-09): searched, not read (E13: every pass ascending, a container's block = one extent group); samples kept; the header scan only for pass 2, a differential's pass and a pass whose order breaks -- **revisited** (owner, 2026-11-19: a large database's differential is not small, and over object storage its header scan read the whole file -- 8.3 s / 1.5 GB of 1.5 GB to open one): a differential's pass 1 carries exactly the extents its DCM marks that are allocated or hold an allocation page, within the file's size (measured on 15 differentials, 2022: plain, compressed, striped, of three files, of one filegroup, after a shrink, under load), so one plain family's is ranked from its own GAM and DCM pages as a full's is (0.4 s / 79 MB to open over S3), checked also where the database changed while the backup ran (owner: a differential under load is the usual case, not a rare one -- the extents its later passes copy again and the GAM / DCM bits that moved, each at its rank), a compressed one's too, through its container's stream (the chain walked from known blocks, only the groups read decoded: 1.5 s -> 0.03 s to open a 2.2 GB one), a striped one's families searched as a full's, the DCM set of its data files saying which extents they carry together (`StripedDcmBuilder`, checked by the families' group count, samples and the extents changed while the backup ran); a container is walked from known blocks by default (rows can forge a resync), resync search under `trust_layout := true` (085 D4a, task 7a) | — |
+| DQ-41 | how a striped or compressed pass is indexed | **decided** (owner, 2026-11-09): searched, not read (E13: every pass ascending, a container's block = one extent group); samples kept; the header scan only for pass 2, a differential's pass and a pass whose order breaks -- **revisited** (owner, 2026-11-19: a large database's differential is not small, and over object storage its header scan read the whole file -- 8.3 s / 1.5 GB of 1.5 GB to open one): a differential's pass 1 carries exactly the extents its DCM marks that are allocated or hold an allocation page, within the file's size (measured on 15 differentials, 2022: plain, compressed, striped, of three files, of one filegroup, after a shrink, under load), so one plain family's is ranked from its own GAM and DCM pages as a full's is (0.4 s / 79 MB to open over S3), checked also where the database changed while the backup ran (owner: a differential under load is the usual case, not a rare one -- the extents its later passes copy again and the GAM / DCM bits that moved, each at its rank), a compressed one's too, through its container's stream (the chain walked from known blocks, only the groups read decoded: 1.5 s -> 0.03 s to open a 2.2 GB one), a striped one's families searched as a full's, the DCM set of its data files saying which extents they carry together (`StripedDcmBuilder`, checked by the families' group count, samples and the extents changed while the backup ran); a container is walked from known blocks by default (rows can forge a resync), resync search under `trust_layout := true` (085 D4a, task 7a); **revisited again** (owner, 2026-11-29, spec 097): resync by default for every container, the chain walk opt-in (`strict_layout := true`) | — |
 | DQ-40 | which pages are a table's | **decided** (owner, 2026-11-09): its AU's IAM chain, walked at the table's first scan through the page store; the page header checked at read; a differential's own pages by their header AU; an ATTACH reads the headers, allocation and catalog pages only (085 D4, D4a) | — |
 | DQ-39 | what an opened backup keeps in memory | **decided** (owner, 2026-11-09): at most 0.4 MB resident per GB of backup (4 GB for 10 TB); extent bitmaps with ranks, block checkpoints, the catalog model resident; the AU index buffer-managed (replaced by DQ-40's IAM chain); page bytes not kept; a slow open is acceptable; a saved index later, as an option (085 D4a) | — |
 | DQ-38 | how the reader does I/O | **decided** (owner, 2026-11-09): coalesced ranges, fetched asynchronously and in parallel through DuckDB's I/O pool and `CachingFileSystem`, as the Parquet reader does (085 D3a) | — |
@@ -79,6 +79,9 @@ the specs it affects. **Blocking** means the named PR cannot open until the ques
 | DQ-48 | time travel over backups | **decided** (owner, 2026-11-17): a set of backups attaches as one catalog with a history; `AT (TIMESTAMP / VERSION)` picks a state; `mssql_backup_snapshots` | 085 PR 4c-2 |
 | DQ-49 | tables the lake accumulates while the source purges them | **decided** (owner, 2026-11-17): importer modes `mirror` / `accumulate` / `retain` per table; TRUNCATE and SWITCH OUT named as events, not a reload | 022–024, 085 PR 4c-3 |
 | DQ-50 | the T-SQL of procedures, functions and triggers from a backup | **follow-up** (owner, 2026-11-17): listed with their definitions as views are, their changes in `schema_changes`; together with issue #210 (TYPE mssql) | follow-up, #210 |
+| DQ-51 | how a geometry / geography value is written | **decided** (owner, 2026-11-30, spec 093 G4 / G8): MS-SSCLRT built on the client by a vectorized kernel on every path, polygons included, as GDAL's driver does -- the bulk wire as varbinary(max) (the server refuses the UDT in COLMETADATA), the statement path as `CAST(0x… AS geometry)` until #515's RPC parameters (a UDT parameter, no cast); V by simple checks, H 0, geography rings oriented to the smaller polygon; `spatial_validate` adds `spatial`'s GEOS `ST_IsValid`, refused while `spatial` is not loaded; the SRID from the plan's CRS, else 0 | 093 T6 |
+| DQ-52 | the import of a log chain: what is the base | **decided in principle** (owner, 2026-12-03): the importer keeps the chain from the last full to the last log backup; one lake snapshot per applied file; an import is the row changes between two chain points, both recovered from the files (090's restore mode over the chain); supersedes R§6.2's lake-as-base for the import and 089 / 090's lake modes; E25; open: the delete path, the retention handshake, pruning defaults | 089, 090, 022–024 |
+| DQ-53 | where the import lives, and what 089 becomes | **decided** (owner, 2026-12-17): 089 revised into the change feed (row changes over recovered states, columnstore changes, changed tables, indexes and keys, rid moves) and an applier, `mssql_backup_apply`, in this extension; DuckLake first, Iceberg (Unity, OneLake) later; rows matched by key in the lake; mssql-ducklake 022–025 superseded | 089, 090, 022–025 |
 
 ## The questions
 
@@ -232,6 +235,24 @@ segments), recovery cannot cover it until 090's columnstore guard extension exis
 dirt-free only if no open transaction touched the table and the tuple mover's state is not torn (a
 rowgroup compressed while its delta store still holds the rows would show them twice). Neither is
 measured (E5 §6.6), and the owner allows no dirt.
+
+**Superseded (owner, 2026-11-28; PR #680).** The owner's words: "прочитать максимально что можем прочитать из
+бекапа, включая те что под нагрузкой, а согласованность и правила импорта будут там". That is, read the
+utmost a backup holds, under load too; consistency and the rules of import belong to the importer, and that
+covers broken and partial backups as well. So:
+
+- the reader reads a columnstore table under load and reports it, D11's `dirty` / `stale`, as it does any
+  table;
+- 090 recovers what it covers of a CCI as of any table, with no columnstore-specific refusal: delta stores and
+  the delete bitmap are rowstore records, and the tuple mover's records are redone if the tail carries their
+  pages (088 task 9 measures it);
+- what stays uncovered falls under 090 D7's rule, the same for every table, and the importer's policy decides.
+  Since the same day (owner: "не отказывал во всем файле, возможно режим strict когда отказываем") that policy
+  never refuses the file by default. Its options are `unrecoverable := 'skip'` (default: the table is not
+  advanced by the file and is reported), `'as_read'` and `'strict'` (refuse the file).
+
+E11 measured what the recommendation lacked: a TOMBSTONE keeps its delta store, so the tuple mover's rows
+are in the backup twice until a REORGANIZE, and only the rowgroup state tells which to read.
 
 ### DQ-08 — What if users write to imported tables?
 
@@ -704,6 +725,17 @@ Pass 2 and a differential's pass stay header-scanned (small; a differential's yi
 **Affects** 085 D4a, stage 2, the block index (now samples), § Rules (MSSQLBAK), § Resources,
 acceptance 12, task 7a, § Risks.
 
+**Amended again (owner, 2026-11-29), spec 097 D1-D2:** resync is the default for every container, plain compressed
+included ("в основном сценарии этот риск не будет"); measured over R2, a table of 1M rows read 3.3-7x faster and
+with 6.3-9x fewer bytes. The chain walk is opt-in, `strict_layout := true` (ATTACH option, function parameter,
+setting `mssql_backup_strict_layout`), for a backup whose row data is not trusted; 085's documented `trust_layout`
+option is withdrawn in its favour. Encrypted and compressed-TDE blocks hold ciphertext (087 E4c, in #670, not yet on main), which row data
+cannot forge. Under the new default the header-scan fallback of a pass whose order breaks and `verify` still walk the
+chain.
+
+**Affects** (once spec 097 lands) 085 D4a, the option table (`trust_layout`), § Security ("Does not let row data
+steer the block chain"); 087 (its container forms, after #670); 088's scan (D7).
+
 ### DQ-42 — Does "no refusals after PR 3" cover storage formats? — **DECIDED** (owner, 2026-11-13)
 
 **DECIDED: types and off-row values only.** After 085 PR 3 every type in a backup reads, as its
@@ -988,6 +1020,86 @@ shows what changed in them as well as in the data.** A lake keeps the text thoug
 
 **Affects** a follow-up spec (with #210); 085 PR 4c-3 leaves room for the module events in
 `schema_changes`.
+
+### DQ-52 — The import of a log chain: what is the base? — **DECIDED IN PRINCIPLE** (owner, 2026-12-03)
+
+**DECIDED: the files are the base, not the lake.** The importer can rely on the chain from the last
+full to the last log backup being kept. Each applied file (full, differential or log backup) is one
+lake snapshot, holding what `RESTORE … WITH RECOVERY` gives at its end. An import is the row changes
+between the lake's chain point P and the new file's Q, both states recovered from the files: 090's
+restore mode, run over a chain of log backups. This supersedes R§6.2's "the lake is the base state,
+earlier files are never read" for the import. It retires 089's and 090's lake modes: stale and
+pending pages, base files, allocation images and the catalog mirror in the lake, LOBs rebuilt from
+the lake's bytes. A log backup no longer waits for phase 4 (R§8).
+
+- E25 (`research/experiments/E25-log-chain.md`):
+  - the log chain runs straight across a new full, and log backups are ordered by continuity, not by
+    CheckpointLSN;
+  - the page rule is exact between quiescent fulls and differentials;
+  - P's side must come from the files, because the lake's row locations go stale on every move
+    (22,000 rows of a rebuild, thousands from page splits);
+  - a transaction open at P moves P's watermark back to its first LSN;
+  - DDL is rows of the catalog's base tables;
+  - a BULK_LOGGED load's pages are only in the log backup's data section.
+- The design, the chain's cases (holes, a new full, a copy-only full, a history break), the lake side
+  (a snapshot per file, the imports table, pruning) and the spec changes:
+  `../090-backup-tail-recovery/files-as-base.md`.
+- **Open** (the owner's): the delete path in the lake (by key or `_mssql_rid`, not `_mssql_page`),
+  who keeps the old chain until the lake stands on a new full, pruning defaults, and points finer
+  than a file.
+
+**Affects** 089 (PR 1's lake-mode reader dropped; the chain check given a rule for log backups; the export re-cut), 090 (restore
+mode first, then chain mode; lake mode dropped), 085 (the backup kind from SCIN, E25 §6), mssql-ducklake
+022–024.
+
+### DQ-53 — Where does the import live, and what does 089 become? — **DECIDED** (owner, 2026-12-17)
+
+**DECIDED: 089 is revised into the change feed and its applier, and the applier lives in this
+extension.** DuckLake is the first target. Iceberg targets (Unity Catalog, OneLake) come in a later
+version.
+
+- **089 revised** ([spec](../089-backup-incremental-api/spec.md), 2026-12-17). Of the 2026-11-05 draft
+  the lake-mode reader is dropped (DQ-52 had cut it), the chain check function is folded into the
+  applier's first step, and the Parquet export is deferred until a measurement asks for it. In its
+  place:
+  - the reader completes the change feed of DQ-47 / DQ-48: row changes over recovered states, clustered
+    columnstore row changes, `mssql_backup_changed_tables`, `mssql_backup_indexes`, the
+    `table_key_changed` event, `rid_moves`;
+  - an applier, `mssql_backup_apply(source, target)`, writes it into an attached DuckLake through
+    DuckDB's own SQL, one DuckLake transaction per source version, with DQ-49's modes and a registry in
+    the lake.
+- **The applier lives in mssql-extension** (owner: "очень много чего завязано на сам ридер бекапов").
+  This supersedes the owner's note of 2026-11-11 that the import is mssql-ducklake's (recorded in
+  mssql-ducklake's `specs/025-frozen-history/spec.md`). mssql-ducklake 022–025 (PRs #56, #57) are
+  superseded. What they settled and still holds is carried into 089: 022 D5's partition proposal,
+  DQ-08, DQ-16, DQ-22, DQ-23, DQ-25–27, DQ-30–33.
+- **Rows are matched by key in the lake** (DQ-52's open point 1). The key is the unique clustered index,
+  else the primary key or a unique index, each with NOT NULL key columns whose DuckDB type holds their
+  values one to one. A keyless table keeps `_mssql_rid`, and a row whose rid changed reaches the lake
+  as an update linked to its old rid (089's `rid_moves`, a pairing by values the reader does not do
+  today). There is no `_mssql_page` or `_mssql_lob` in the lake.
+- **Retired with the lake-mode reader**: DQ-01, DQ-05, DQ-06, DQ-09, DQ-12, DQ-15 (a lake's diff base:
+  P is read from the files), DQ-17, DQ-21 (one CALL replaces the PRAGMAs), DQ-34 and DQ-35 (the old
+  helpers' run ids and names). DQ-18 and DQ-24 wait with the export. DQ-14 becomes 089 D7's reload by
+  key. DQ-28 lost its reason (DuckLake writes every file itself) and is revisited by a test.
+- **The first load and the history log** (owner, the same day): `initial_load` defaults to
+  `'per_table'` (each table its own commit, the first point reached over several snapshots, resumable
+  by table), and a per-table `keep_history` log (every row change, append-only) is in v1 beside DQ-49's
+  modes.
+- **Review of #802** (oluies, 2026-12-17; folded into 089 the same day). A delete an `accumulate` /
+  `retain` table keeps leaves the row archived (`_mssql_deleted_at`), out of every later match, and an
+  update whose key changed is applied as a delete and an insert (089 D3); both refine DQ-49, and the
+  owner confirmed both on 2026-12-18. A change to `mirror` deletes the archived rows; a TRUNCATE or
+  SWITCH OUT is applied before the rows, as DQ-49 says; an update that changes no value is dropped.
+  `rid_moves` pairs rows by their values before their rids. A key change at the source, and a table's
+  steps into and out of `as_read`, go through D7's comparison. `__history` logs both rows of an update
+  and needs no baseline. Every commit of the applier updates one registry row, so two appliers always
+  conflict. Retention keeps a snapshot any rule keeps, through `mssql_backup_expire`. 089 PR 1 splits
+  into four PRs with a feed check of its own.
+- **Open, the owner's** (089 § Open points): the pruning defaults, and closing mssql-ducklake #56 / #57.
+
+**Affects** 089 (rewritten), 090 (chain mode: a version's recovered state built once per apply step),
+085 / 088 (the change feed's additions, built under 089), mssql-ducklake 022–025 (superseded).
 
 ## Settled during the consistency pass (no question)
 

@@ -1,0 +1,203 @@
+# name: test/sql/backup/mssql_backup_table_changes_recovery.test
+# description: Spec 089 PR 1a (D2): mssql_backup_table_changes / _insertions / _deletions under recovery := true -- both states as RESTORE ... WITH RECOVERY leaves them, compared past the older one's watermark
+# group: [mssql]
+#
+# The committed restore-mode fixtures, each a pair of states whose RESTOREs hold the same rows:
+# - open_tail (test/backup/gen/open_tail.sql): a clean full (version 1), then a copy-only full (2) and a differential
+#   over the first full (3), both taken while one transaction held changes to dbo.changed and dbo.variant_rows open,
+#   which then rolled back;
+# - row_window / page_window (row_window.sql, page_window.sql): a full whose tail holds committed changes and a
+#   transaction open at its end on ROW- / PAGE-compressed tables of every key form and a heap, then a full taken once
+#   that transaction rolled back;
+# - undo_keys (undo_keys.sql): a full, then a copy-only full taken while one transaction held changes open on 22 key
+#   forms, rolled back after.
+# As the copies are read, each pair differs by the open transaction's changes (dirty) and the window's (stale); recovered,
+# the two states are equal and nothing is listed. A transaction open at the older state that commits before the newer
+# one -- what the older state's watermark is for -- is the chain fixture's (spec 089 task 1). No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+SET VARIABLE ot = ['test/data/backup/open_tail/open_tail_base.bak', 'test/data/backup/open_tail/open_tail_full.bak', 'test/data/backup/open_tail/open_tail_diff.bak']
+
+# As read, the open transaction's changes: ten updates, three deletes and three inserts in the copy-only full and in
+# the differential over the clean full.
+query TTI
+SELECT 'full', change_type, count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 2, fuzzy := 'ignore') GROUP BY ALL
+UNION ALL
+SELECT 'diff', change_type, count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 3, fuzzy := 'ignore') GROUP BY ALL
+ORDER BY ALL
+----
+diff	delete	3
+diff	insert	3
+diff	update_postimage	10
+diff	update_preimage	10
+full	delete	3
+full	insert	3
+full	update_postimage	10
+full	update_preimage	10
+
+# Recovered: the transaction undone in both, so no change between any two of the three.
+query TII
+SELECT 'changed', (SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 2, recovery := true)),
+	(SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 3, recovery := true))
+	+ (SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 2, end_version := 3, recovery := true))
+UNION ALL
+SELECT 'variant_rows', (SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'variant_rows', start_version := 1, end_version := 2, recovery := true)),
+	(SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'variant_rows', start_version := 1, end_version := 3, recovery := true))
+	+ (SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'variant_rows', start_version := 2, end_version := 3, recovery := true))
+ORDER BY 1
+----
+changed	0	0
+variant_rows	0	0
+
+# The insertions and the deletions alike, and a differential named by diff :=.
+query III
+SELECT (SELECT count(*) FROM mssql_backup_table_insertions(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 3, recovery := true)),
+	(SELECT count(*) FROM mssql_backup_table_deletions(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 3, recovery := true)),
+	(SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/open_tail/open_tail_base.bak', 'dbo', 'changed', diff := 'test/data/backup/open_tail/open_tail_diff.bak', recovery := true))
+----
+0	0	0
+
+# recovery := false is today's comparison of the copies.
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 3, recovery := false, fuzzy := 'ignore')
+----
+26
+
+# An attached history: the ATTACH's recovery is the default, of the functions named by the catalog's name and of its
+# own (tc.table_changes), and a call's recovery := wins.
+statement ok
+ATTACH 'test/data/backup/open_tail/*.bak' AS otr (TYPE mssql_backup, history true, recovery true)
+
+query IIII
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('otr', 'dbo', 'changed', start_version := 1, end_version := 3)),
+	(SELECT count(*) FROM otr.table_changes('dbo', 'changed', start_version := 1, end_version := 3)),
+	(SELECT count(*) FROM otr.table_changes('dbo', 'changed', start_version := 1, end_version := 3, recovery := false)),
+	(SELECT count(*) FROM otr.table_insertions('dbo', 'changed', start_version := 1, end_version := 2))
+----
+0	0	26	0
+
+statement ok
+DETACH otr
+
+# One state: no rows, its columns as the final catalog names them.
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 2, end_version := 2, recovery := true)
+----
+0
+
+query I
+SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() OVER () rowid FROM (DESCRIBE SELECT * FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 2, recovery := true)))
+----
+[change_type, id, v, note, _mssql_rid]
+
+# ROW-compressed tables of every key form, a heap with forwarded rows, page splits: dirty and stale as read, nothing
+# recovered.
+statement ok
+SET VARIABLE rw = ['test/data/backup/row_window/row_window_full.bak', 'test/data/backup/row_window/row_window_after.bak']
+
+statement ok
+CREATE MACRO rw_changes(t, rec) AS TABLE
+SELECT count(*) AS n FROM mssql_backup_table_changes(getvariable('rw'), 'dbo', t, start_version := 1, end_version := 2, recovery := rec, fuzzy := 'ignore')
+
+query TII
+SELECT 'r_c', (FROM rw_changes('r_c', false)), (FROM rw_changes('r_c', true))
+UNION ALL SELECT 'r_h', (FROM rw_changes('r_h', false)), (FROM rw_changes('r_h', true))
+UNION ALL SELECT 'r_split', (FROM rw_changes('r_split', false)), (FROM rw_changes('r_split', true))
+UNION ALL SELECT 'r_u', (FROM rw_changes('r_u', false)), (FROM rw_changes('r_u', true))
+UNION ALL SELECT 'r_vk', (FROM rw_changes('r_vk', false)), (FROM rw_changes('r_vk', true))
+UNION ALL SELECT 'k_guid', (FROM rw_changes('k_guid', false)), (FROM rw_changes('k_guid', true))
+UNION ALL SELECT 'k_nullable', (FROM rw_changes('k_nullable', false)), (FROM rw_changes('k_nullable', true))
+UNION ALL SELECT 'k_uniquifier_var', (FROM rw_changes('k_uniquifier_var', false)), (FROM rw_changes('k_uniquifier_var', true))
+ORDER BY 1
+----
+k_guid	24	0
+k_nullable	24	0
+k_uniquifier_var	24	0
+r_c	525	0
+r_h	280	0
+r_split	40	0
+r_u	15	0
+r_vk	127	0
+
+# PAGE-compressed: the same scripts.
+statement ok
+SET VARIABLE pw = ['test/data/backup/page_window/page_window_full.bak', 'test/data/backup/page_window/page_window_after.bak']
+
+statement ok
+CREATE MACRO pw_changes(t, rec) AS TABLE
+SELECT count(*) AS n FROM mssql_backup_table_changes(getvariable('pw'), 'dbo', t, start_version := 1, end_version := 2, recovery := rec, fuzzy := 'ignore')
+
+query TII
+SELECT 'r_c', (FROM pw_changes('r_c', false)), (FROM pw_changes('r_c', true))
+UNION ALL SELECT 'r_h', (FROM pw_changes('r_h', false)), (FROM pw_changes('r_h', true))
+UNION ALL SELECT 'r_split', (FROM pw_changes('r_split', false)), (FROM pw_changes('r_split', true))
+UNION ALL SELECT 'k_char', (FROM pw_changes('k_char', false)), (FROM pw_changes('k_char', true))
+ORDER BY 1
+----
+k_char	26	0
+r_c	2025	0
+r_h	680	0
+r_split	40	0
+
+# Undo by key on every key form: the copy-only full's transaction undone.
+statement ok
+SET VARIABLE uk = ['test/data/backup/undo_keys/undo_keys_base.bak', 'test/data/backup/undo_keys/undo_keys_full.bak']
+
+statement ok
+CREATE MACRO uk_changes(t, rec) AS TABLE
+SELECT count(*) AS n FROM mssql_backup_table_changes(getvariable('uk'), 'dbo', t, start_version := 1, end_version := 2, recovery := rec, fuzzy := 'ignore')
+
+query TII
+SELECT 'k_descending', (FROM uk_changes('k_descending', false)), (FROM uk_changes('k_descending', true))
+UNION ALL SELECT 'k_nvarchar_split', (FROM uk_changes('k_nvarchar_split', false)), (FROM uk_changes('k_nvarchar_split', true))
+UNION ALL SELECT 'k_uniquifier', (FROM uk_changes('k_uniquifier', false)), (FROM uk_changes('k_uniquifier', true))
+UNION ALL SELECT 'progress', (FROM uk_changes('progress', false)), (FROM uk_changes('progress', true))
+ORDER BY 1
+----
+k_descending	42	0
+k_nvarchar_split	90	0
+k_uniquifier	30	0
+progress	1	0
+
+# Backups with no transaction open and nothing changed in their tails (lob_changes: a compressed full, then a
+# differential and one after a shrink, both over it): recovered, each state is its copy, and the changes are the
+# copies' row for row -- values stored off row changed in place, grown, moved by the shrink, a table renamed.
+statement ok
+SET VARIABLE lc = ['test/data/backup/lob_changes/lob_changes_full.bak', 'test/data/backup/lob_changes/lob_changes_diff.bak', 'test/data/backup/lob_changes/lob_changes_shrink.bak']
+
+statement ok
+CREATE MACRO lc_same(t, a, b) AS TABLE
+SELECT (SELECT count(*) FROM mssql_backup_table_changes(getvariable('lc'), 'dbo', t, start_version := a, end_version := b, recovery := true)) AS n,
+	(SELECT count(*) FROM (FROM mssql_backup_table_changes(getvariable('lc'), 'dbo', t, start_version := a, end_version := b, recovery := false)
+		EXCEPT ALL FROM mssql_backup_table_changes(getvariable('lc'), 'dbo', t, start_version := a, end_version := b, recovery := true)))
+	+ (SELECT count(*) FROM (FROM mssql_backup_table_changes(getvariable('lc'), 'dbo', t, start_version := a, end_version := b, recovery := true)
+		EXCEPT ALL FROM mssql_backup_table_changes(getvariable('lc'), 'dbo', t, start_version := a, end_version := b, recovery := false))) AS differ
+
+query TII
+SELECT 'lobs', * FROM lc_same('lobs', 1, 2)
+UNION ALL SELECT 'inroot', * FROM lc_same('inroot', 1, 3)
+UNION ALL SELECT 'overflow', * FROM lc_same('overflow', 1, 3)
+UNION ALL SELECT 'renamed', * FROM lc_same('renamed', 1, 2)
+ORDER BY 1
+----
+inroot	8	0
+lobs	10	0
+overflow	8	0
+renamed	8	0
+
+# A table recovery does not cover in a state it is read in is refused by name under recovery := true (an internal table
+# here; a unit recovery could not make exact, D7, alike); recovery := false compares its copies.
+statement error
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'sys', 'db_ledger_blocks', start_version := 1, end_version := 2, recovery := true)
+----
+sys.db_ledger_blocks is not recovered in the newer state: restore mode does not recover an internal table
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'sys', 'db_ledger_blocks', start_version := 1, end_version := 2)
+----
+0

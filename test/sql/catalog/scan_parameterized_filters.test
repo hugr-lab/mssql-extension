@@ -21,11 +21,9 @@ require-env MSSQL_TESTDB_DSN
 
 # The table-scan path's own behaviour: remote pushdown (on by default since
 # spec 079 PR E2) would take these statements whole.
-statement ok
-SET mssql_remote_pushdown = false;
 
 statement ok
-ATTACH '{MSSQL_TESTDB_DSN}' AS pf76 (TYPE mssql);
+ATTACH '{MSSQL_TESTDB_DSN}' AS pf76 (TYPE mssql, remote_pushdown false);
 
 statement ok
 SELECT mssql_exec('pf76', 'IF OBJECT_ID(''dbo.pf76'') IS NOT NULL DROP TABLE dbo.pf76; CREATE TABLE dbo.pf76 (id int NOT NULL PRIMARY KEY, sid smallint NULL, big bigint NULL, flag bit NULL, v varchar(20) NULL, n nvarchar(10) NULL, ch char(4) NULL, d decimal(9,2) NULL, m money NULL, f float NULL, r real NULL, dt date NULL, ts datetime2(3) NULL, dto datetimeoffset(3) NULL, tm time(3) NULL, u uniqueidentifier NULL, b varbinary(8) NULL)');

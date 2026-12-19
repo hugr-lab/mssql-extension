@@ -9,12 +9,19 @@
 // Every malformed input must end in a FormatError; any sanitizer report, signal or other exception is
 // a real bug.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <functional>
+#include <string>
 #include <vector>
 
+#include "../test/cpp/backup/fuzzy_reference.hpp"
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_fuzzy.hpp"
+#include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
 #include "backup/backup_mtf.hpp"
 
@@ -67,6 +74,112 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 			checkpoint.vlf = 0x40;
 			const FuzzySummary summary = SummarizeLogTail(tail, first, last, checkpoint);
 			g_sink += summary.records + summary.transactions.size() + summary.units.size();
+		} catch (FormatError &) {
+		}
+		try {
+			// Spec 090 D11: the log map built by the same pass (no LSN bounds: none to check), and each unit's records
+			// read again through its spans -- as many as the pass counted, or the map lost or doubled one.
+			LogTailReader tail(file, layout, LogBlockHeaderBytes(15));
+			LogMap map;
+			(void)SummarizeLogTail(tail, Lsn(), Lsn(), Lsn(), std::function<void(uint64_t)>(), &map);
+			for (const auto &u : map.units) {
+				uint64_t again = 0;
+				ForEachUnitRecord(file, map, LogBlockHeaderBytes(15), u.first, [&](const LogRecord &) { again++; });
+				if (again != u.second.records) {
+					abort();
+				}
+			}
+			g_sink += map.records + map.transactions.size();
+		} catch (FormatError &) {
+		}
+		try {
+			// Spec 090 D11 (2026-12-08): the records' D11 status judged one by one (ShowingOf) as the changes made
+			// whole say (the summary's form until then), for copies at the records' own LSNs, pages not live and
+			// pages pending, at once and in passes; and the map's cursor over several units with the allocation
+			// records -- its spans joined, its sources merged by LSN -- giving each of them once, in log order (review
+			// of #743).
+			LogTailReader tail(file, layout, LogBlockHeaderBytes(15));
+			LogTailCursor cursor(tail);
+			std::deque<std::string> kept;
+			std::vector<LogRecord> records;
+			LogRecord r;
+			while (cursor.Next(r)) {
+				kept.emplace_back(reinterpret_cast<const char *>(r.bytes), r.length);
+				LogRecord copy = r;
+				copy.bytes = reinterpret_cast<const uint8_t *>(kept.back().data());
+				records.push_back(copy);
+			}
+			Lsn first, last, checkpoint;
+			last.vlf = 0xffffffffu;
+			checkpoint.vlf = 0x40;
+			if (!records.empty() && size % 3 == 0) {
+				// LastLSN at one of the records (review of #748: past every record, its cut was never fuzzed).
+				last = records[(size / 3) % records.size()].lsn;
+			}
+			const FuzzySummary summary = SummarizeLogRecords(records, first, last, checkpoint);
+			const auto pairs = fuzzy_reference::PairsOf(records, summary);
+			// The transactions' row operations as the reference counts them, and after_checkpoint wherever it says
+			// so (the summary's rule is wider since the review of #748, never narrower).
+			for (const auto &facts : fuzzy_reference::TransactionsOf(records, summary)) {
+				auto t = summary.transactions.find(facts.first);
+				if (t == summary.transactions.end() || t->second.row_operations != facts.second.row_operations ||
+					(facts.second.after_checkpoint && !t->second.after_checkpoint)) {
+					abort();
+				}
+			}
+			const RecordStream stream = [&records](const std::function<void(const LogRecord &)> &each) {
+				for (const auto &x : records) {
+					each(x);
+				}
+			};
+			for (uint64_t k = 0; k < 3 && !records.empty(); k++) {
+				const CopyLookup copies = [&](uint64_t page, Lsn &lsn) {
+					const uint64_t h = (page ^ (k * 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+					lsn = records[(h >> 8) % records.size()].lsn;
+					const uint64_t kind = (h >> 3) % 5;
+					return kind < 3 ? PageState::Present : kind == 3 ? PageState::NotLive : PageState::Pending;
+				};
+				const auto judged = ShowingOf(summary, nullptr, stream, copies, k == 2 ? 2 : 0, true);
+				const auto made_whole = fuzzy_reference::ShowingOfPairs(pairs, summary, copies);
+				if (!fuzzy_reference::ShowingDiffers(judged, made_whole, true).empty()) {
+					abort();
+				}
+			}
+			LogTailReader again(file, layout, LogBlockHeaderBytes(15));
+			LogMap map;
+			(void)SummarizeLogTail(again, Lsn(), Lsn(), Lsn(), std::function<void(uint64_t)>(), &map);
+			std::vector<uint64_t> units;
+			for (const auto &u : map.units) {
+				if (units.size() < 3) {
+					units.push_back(u.first);
+				}
+			}
+			bool ordered = true;
+			std::vector<Lsn> wanted;
+			for (size_t i = 0; i < records.size(); i++) {
+				const LogRecord &x = records[i];
+				ordered = ordered && (i == 0 || !(x.lsn <= records[i - 1].lsn));
+				// The map files a record of a page and a unit only (a BEGIN or a COMMIT is no unit's).
+				if (x.has_allocation_unit && x.has_page &&
+					(std::find(units.begin(), units.end(), x.allocation_unit) != units.end() ||
+					 IsAllocationRecord(x))) {
+					wanted.push_back(x.lsn);
+				}
+			}
+			if (ordered && !units.empty()) {
+				MapRecordCursor joined(file, map, LogBlockHeaderBytes(15), units, true);
+				std::vector<Lsn> got;
+				while (joined.Next(r)) {
+					got.push_back(r.lsn);
+				}
+				bool same = got.size() == wanted.size();
+				for (size_t i = 0; same && i < got.size(); i++) {
+					same = got[i] <= wanted[i] && wanted[i] <= got[i];
+				}
+				if (!same) {
+					abort();
+				}
+			}
 		} catch (FormatError &) {
 		}
 	}

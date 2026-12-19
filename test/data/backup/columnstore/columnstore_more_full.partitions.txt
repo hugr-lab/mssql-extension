@@ -1,0 +1,10 @@
+schema_name|table_name|partition_number|filegroup|rows|compression
+-----------|----------|----------------|---------|----|-----------
+dbo|cs_addcol|1|PRIMARY|6040|COLUMNSTORE
+dbo|cs_addcol_rows|1|PRIMARY|3040|NONE
+dbo|cs_pk|1|PRIMARY|5950|COLUMNSTORE
+dbo|cs_pk_rows|1|PRIMARY|2950|NONE
+dbo|cs_rand_each|1|PRIMARY|16|COLUMNSTORE
+dbo|cs_rand_each_rows|1|PRIMARY|8|NONE
+dbo|cs_rand_few|1|PRIMARY|24|COLUMNSTORE
+dbo|cs_rand_few_rows|1|PRIMARY|12|NONE

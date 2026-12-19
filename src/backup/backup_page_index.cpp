@@ -7,7 +7,11 @@
 #include "backup/backup_bytes.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -19,6 +23,16 @@ namespace backup {
 static constexpr uint64_t GROUP_BYTES = static_cast<uint64_t>(PAGE_SIZE) * PAGES_PER_EXTENT;
 static constexpr uint8_t PAGE_HEADER_VERSION = 1;
 static constexpr uint8_t PAGE_TYPE_PAD = 101;
+// Spec 087 (TDE): the 96-byte header every page keeps in clear; m_flagBits (u16 @4) bit 0x0800 marks a
+// page TDE encrypted (every page but the boot page and the file header, 376 of 376 pages of tde_small;
+// E4c); the checksum of the page as stored @60, of the page in clear @64 (E4c: a TDE database's
+// compressed backup holds its pages in clear, flag clear, that checksum @60 and zero @64).
+static constexpr size_t PAGE_CLEAR_HEADER = 96;
+static constexpr size_t PAGE_FLAG_BITS_HIGH = 5;
+static constexpr uint8_t PAGE_FLAG_ENCRYPTED_HIGH = 0x08;
+static constexpr size_t PAGE_CHECKSUM_AT = 60;
+static constexpr size_t PAGE_CLEAR_CHECKSUM_AT = 64;
+static constexpr uint8_t PAGE_FLAG_CHECKSUM_HIGH = 0x02;  // m_flagBits 0x0200: PAGE_VERIFY CHECKSUM's
 // The fields of a page header the map reads: version @0, m_type @1, m_pageId @32, m_fileId @36.
 static constexpr size_t HEADER_READ = 40;
 // Bits per directory entry: one count per 8 words (512 extents).
@@ -475,6 +489,15 @@ static constexpr uint32_t BOOT_PAGE = 9;
 // at most this many times.
 static constexpr uint32_t RANK_CHECKS_PER_FILE = 16;
 static constexpr uint32_t RANK_CHECK_STEPS = 8;
+//! Spec 097 task 10, item 4: from this many GAM intervals within a file's recorded Size (16 GB), its later GAMs are
+//! read side by side ahead of the chain (StartGamWarmUp) ...
+static constexpr uint64_t LOCATED_INTERVALS = 4;
+//! ... in at most this many waves of probes, each placed by what the waves before it read ...
+static constexpr uint32_t LOCATE_WAVES = 3;
+//! ... and one fewer for a window of up to this many GAMs, where the chain's reads in turn are few.
+static constexpr uint64_t FEW_INTERVALS = 9;
+//! The most groups a GAM's warm-up reads: one in the first wave, three in each after it (GamProbes).
+static constexpr uint64_t WARM_READS_PER_GAM = 1 + 3 * (LOCATE_WAVES - 1);
 static constexpr uint64_t NO_GROUP = ~uint64_t(0);	// RankedPassBuilder: no group kept
 
 namespace {
@@ -598,8 +621,9 @@ bool HoldsAllocationPage(const ExtentId &e) {
 //! step: NextInterval), then the groups its ranks name (CheckLastExtent, CheckRanks).
 class RankedPassBuilder {
 public:
-	static bool Build(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential) {
-		RankedPassBuilder builder(stream, result, reads, differential);
+	static bool Build(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential,
+					  uint64_t warm_window) {
+		RankedPassBuilder builder(stream, result, reads, differential, warm_window);
 		return builder.Run();
 	}
 
@@ -614,25 +638,41 @@ private:
 	//! What follows an interval: the file's next one, the file's end, or a pass the rule does not hold for.
 	enum class Step { NextInterval, EndOfFile, Refuse };
 
-	RankedPassBuilder(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential)
-		: stream_(stream), result_(result), reads_(reads), differential_(differential) {}
+	//! Spec 097 task 10, item 4: the GAM warm-up of the file being mapped (StartGamWarmUp, WarmGams).
+	struct GamWarmUp {
+		uint64_t intervals = 0;	 // the file's intervals within its recorded Size; 0: none warmed
+		uint64_t until = 0;		 // the intervals warmed: [1, until)
+		std::vector<std::pair<uint64_t, uint64_t>> points;	// the file's groups read: (extent, group), by extent
+		uint64_t end = 0;									// the lowest group read past the file, else the pass's end
+		bool end_read = false;
+	};
+
+	RankedPassBuilder(const RandomAccess &stream, PassMap &result, uint64_t &reads, bool differential,
+					  uint64_t warm_window)
+		: stream_(stream), result_(result), reads_(reads), differential_(differential), warm_window_(warm_window) {}
 
 	bool Run();
 	bool Read(uint64_t group, ReadGroup &out);
 	bool NextFileGroup();
 	bool StartFile(MappedFile &f) const;
 	bool MapIntervals(MappedFile &f, ExtentBitmap &bitmap);
+	void StartGamWarmUp(const MappedFile &f);
+	void WarmGams(const MappedFile &f, uint64_t chain_group = NO_GROUP);
+	bool GamProbes(const std::vector<std::pair<uint64_t, uint64_t>> &points, uint64_t end, bool end_read, uint32_t size,
+				   uint64_t wanted, bool first_wave, std::vector<uint64_t> &probes) const;
 	Step NextInterval(MappedFile &f, uint64_t extents, size_t allocated, uint32_t &interval);
 	bool IsNextInterval(uint16_t file, uint32_t next_extent, const uint8_t *gam, const uint8_t *dcm,
 						uint32_t &interval) const;
 	bool CheckLastExtent(uint16_t file, const ExtentBitmap &bitmap, uint64_t count);
-	bool CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count);
-	bool VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank);
+	bool CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) const;
+	bool VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank, uint64_t &reads) const;
 
 	const RandomAccess &stream_;
 	PassMap &result_;
 	uint64_t &reads_;
 	const bool differential_;
+	const uint64_t warm_window_;  // the GAMs a window of the warm-up: UINT64_MAX uncapped
+	GamWarmUp warm_;
 	ReadGroup g_;
 	uint64_t file_group_ = 0;  // the group of the current file's extent 0
 	uint16_t last_file_ = 0;
@@ -715,6 +755,194 @@ bool RankedPassBuilder::MapIntervals(MappedFile &f, ExtentBitmap &bitmap) {
 	}
 }
 
+//! Spec 097 task 10, item 4: the extents in [from, to) of a file of `size` pages that hold an allocation page, which a
+//! full copies whatever its GAM says (E12): an interval's first (its GAM, SGAM, DCM, BCM) and every PFS page's.
+static uint64_t AllocationExtents(uint64_t from, uint64_t to, uint64_t size) {
+	to = std::min<uint64_t>(to, (size + PAGES_PER_EXTENT - 1) / PAGES_PER_EXTENT);
+	if (to <= from) {
+		return 0;
+	}
+	// Multiples of m in [from, to), 0 included.
+	auto multiples = [&](uint64_t m, uint64_t lowest) {
+		const uint64_t a = std::max(from, lowest);
+		return a >= to ? 0 : (to - 1) / m - (a == 0 ? 0 : (a - 1) / m) + (a == 0 ? 1 : 0);
+	};
+	const uint64_t pfs_extents = PFS_INTERVAL / PAGES_PER_EXTENT;  // a PFS page every 8088 pages: extent 1011 k
+	const uint64_t both = GAM_INTERVAL_EXTENTS * pfs_extents;	   // coprime: the extents both count
+	return multiples(GAM_INTERVAL_EXTENTS, 0) + multiples(pfs_extents, 1) - multiples(both, 1);
+}
+
+//! The groups the next wave reads for the GAM group of extent `wanted` of a file of `size` pages (its group 0 at
+//! file_group_), from what the waves before it read: `points`, the file's groups read, as (extent, group) by extent,
+//! and `end`, the lowest group read past the file (a later file's, a pad; `end_read`), else the pass's end. A group an
+//! extent, and the extents that hold allocation pages always copied: between the nearest groups read below and above
+//! it, the target lies in a range their extents bound. Its top is where a stretch packed from the group below puts it
+//! (a dense file, or what lies after a hole), its bottom where a stretch packed up to the group above puts it (what
+//! lies before a hole) or, with no group above, an empty one past it (a file grown ahead of its rows); between them,
+//! where the share of the extents copied between the two groups puts it (free extents at random). A window's first
+//! wave (`first_wave`) reads the top only; a later one the bottom too, where a group above or the file's end has been
+//! read, and the point between, where a group above has. False when the target is read already, or the range is
+//! empty (a pass out of order: the chain says it).
+bool RankedPassBuilder::GamProbes(const std::vector<std::pair<uint64_t, uint64_t>> &points, uint64_t end, bool end_read,
+								  uint32_t size, uint64_t wanted, bool first_wave,
+								  std::vector<uint64_t> &probes) const {
+	auto above = std::upper_bound(points.begin(), points.end(), std::make_pair(wanted, UINT64_MAX));
+	uint64_t below_extent = 0;
+	uint64_t below_group = file_group_;
+	if (above != points.begin()) {
+		below_extent = std::prev(above)->first;
+		below_group = std::prev(above)->second;
+		if (below_extent == wanted) {
+			return false;
+		}
+	}
+	uint64_t lo = below_group + 1 + AllocationExtents(below_extent + 1, wanted, size);
+	uint64_t hi = below_group + (wanted - below_extent);
+	const bool above_read = above != points.end();
+	if (above_read) {
+		const uint64_t gap = above->first - wanted;
+		lo = std::max<uint64_t>(lo, above->second > gap ? above->second - gap : 0);
+		const uint64_t between = AllocationExtents(wanted + 1, above->first, size);
+		hi = std::min<uint64_t>(hi, above->second >= 1 + between ? above->second - 1 - between : 0);
+	}
+	const uint64_t past = AllocationExtents(wanted + 1, UINT64_MAX, size);
+	hi = std::min<uint64_t>(hi, end >= 1 + past ? end - 1 - past : 0);
+	hi = std::min<uint64_t>(hi, result_.groups_ - 1);
+	if (lo > hi) {
+		return false;
+	}
+	probes.push_back(hi);
+	if (first_wave) {
+		return true;  // a window's first wave: where a packed file holds it, one read a GAM (WARM_READS_PER_GAM)
+	}
+	if (lo != hi && (above_read || end_read)) {
+		probes.push_back(lo);
+	}
+	if (above_read) {
+		// Between the two, where the share of the extents copied between them puts it: free extents at random.
+		const uint64_t at =
+			below_group + (wanted - below_extent) * (above->second - below_group) / (above->first - below_extent);
+		const uint64_t middle = std::max(lo, std::min(hi, at));
+		if (middle != lo && middle != hi) {
+			probes.push_back(middle);
+		}
+	}
+	return true;
+}
+
+//! Spec 097 task 10, item 4: a full's file of LOCATED_INTERVALS or more within its recorded Size has its later
+//! intervals' GAM groups read side by side ahead of the chain, where the chain found each where the extents of the
+//! intervals before it put it -- a GET each, one after another: about a minute for a file of a terabyte at 100 ms.
+//! A warm-up (WarmUnits' way): what it reads is kept by the file layer's cache, where the chain, unchanged, reads it
+//! again; nothing is held here but where the groups read lie. In windows of at most `warm_window_` GAMs, what a share
+//! of the memory limit holds of their reads (BuildRankedPassMap): the first before the chain, each next one when the
+//! chain reaches it (NextInterval), from where the chain's rank puts its first GAM. Not for a differential (its DCM,
+//! its intervals left out), nor where reads side by side do not pay (WarmUpsPay: a serial scope, DuckDB's threads 1,
+//! reads nothing keeps), nor where a window would hold too few GAMs to save the chain a round.
+void RankedPassBuilder::StartGamWarmUp(const MappedFile &f) {
+	warm_ = GamWarmUp();
+	const uint64_t intervals = (static_cast<uint64_t>(f.size) + GAM_INTERVAL_PAGES - 1) / GAM_INTERVAL_PAGES;
+	if (differential_ || intervals < LOCATED_INTERVALS ||
+		intervals > (static_cast<uint64_t>(1) << 32) / GAM_INTERVAL_PAGES ||
+		warm_window_ < std::min<uint64_t>(intervals - 1, FEW_INTERVALS) || !WarmUpsPay()) {
+		return;
+	}
+	warm_.intervals = intervals;
+	warm_.until = 1;
+	warm_.end = result_.groups_;
+	WarmGams(f);
+}
+
+//! The next window's GAMs, in waves (RunSideBySide, a job a group): each wave reads, for every GAM of the window not
+//! read yet, the groups GamProbes places by every group read before it, whichever GAM's they were -- a probe that
+//! misses its own still narrows the others' (the owner's point, 2026-12-07). The first wave reads where a packed file
+//! holds each GAM; the next ones the ends of each range, which a stretch packed on either side of a hole (a table
+//! dropped, an index rebuilt) puts it at, and the point between where the stretch's share of copied extents does. At
+//! most LOCATE_WAVES waves (one fewer for a window of up to FEW_INTERVALS GAMs). It raises nothing: the chain reads
+//! every group again and meets what matters; an error that is no format error is handed to the DuckDB layer
+//! (ReportWarmUpErrors) and ends the warm-up of the file. `chain_group`: the group the chain reads next, the window's
+//! first GAM where its rank puts it, read by the first wave beside the others.
+void RankedPassBuilder::WarmGams(const MappedFile &f, uint64_t chain_group) {
+	const uint64_t from = warm_.until;
+	const uint64_t to = from + std::min<uint64_t>(warm_window_, warm_.intervals - from);
+	warm_.until = to;
+	const uint32_t waves = to - from > FEW_INTERVALS ? LOCATE_WAVES : LOCATE_WAVES - 1;
+	std::vector<uint64_t> wanted;
+	for (uint64_t i = from; i < to; i++) {
+		wanted.push_back(i * GAM_INTERVAL_EXTENTS);
+	}
+	for (uint32_t wave = 0; wave < waves && !wanted.empty(); wave++) {
+		std::vector<uint64_t> probes;
+		if (wave == 0 && chain_group != NO_GROUP) {
+			probes.push_back(chain_group);
+		}
+		std::vector<uint64_t> left;
+		for (uint64_t extent : wanted) {
+			if (GamProbes(warm_.points, warm_.end, warm_.end_read, f.size, extent, wave == 0, probes)) {
+				left.push_back(extent);
+			}
+		}
+		wanted.swap(left);
+		std::sort(probes.begin(), probes.end());
+		probes.erase(std::unique(probes.begin(), probes.end()), probes.end());
+		// What each probe read: 1 a group of the file (its extent in `extents`), 2 one past it, 3 neither, 0 not read.
+		std::vector<uint8_t> kinds(probes.size(), 0);
+		std::vector<uint64_t> extents(probes.size(), 0);
+		std::vector<std::exception_ptr> errors(probes.size());
+		std::atomic<bool> stop{false};
+		std::vector<std::function<void()>> jobs;
+		for (size_t p = 0; p < probes.size(); p++) {
+			jobs.push_back([&, p]() {
+				if (stop.load(std::memory_order_relaxed)) {
+					return;
+				}
+				DirectReads direct;	 // for the file layer's cache, not a window of this thread's
+				try {
+					ReadGroup g;
+					if (!ReadPassGroup(stream_, result_.units_offset, result_.groups_, probes[p], g)) {
+						return;
+					}
+					kinds[p] = 3;
+					if (g.has_extent && g.extent.file == f.file) {
+						kinds[p] = 1;
+						extents[p] = g.extent.extent;
+					} else if (g.is_pad || (g.has_extent && g.extent.file > f.file)) {
+						kinds[p] = 2;
+					}
+				} catch (FormatError &) {
+					// The chain reads it and says it.
+				} catch (...) {
+					errors[p] = std::current_exception();
+					stop = true;
+				}
+			});
+		}
+		RunSideBySide(jobs);
+		std::vector<std::exception_ptr> raised;
+		for (size_t p = 0; p < probes.size(); p++) {
+			if (errors[p]) {
+				raised.push_back(errors[p]);
+			}
+			if (kinds[p] != 0) {
+				reads_++;
+			}
+			if (kinds[p] == 1) {
+				warm_.points.emplace_back(extents[p], probes[p]);
+			} else if (kinds[p] == 2 && probes[p] < warm_.end) {
+				warm_.end = probes[p];
+				warm_.end_read = true;
+			}
+		}
+		std::sort(warm_.points.begin(), warm_.points.end());
+		warm_.points.erase(std::unique(warm_.points.begin(), warm_.points.end()), warm_.points.end());
+		if (!raised.empty()) {
+			ReportWarmUpErrors(raised);
+			warm_.intervals = 0;
+			return;
+		}
+	}
+}
+
 //! After interval `interval` (`allocated` extents its GAM marks, `extents` added for the file so
 //! far): reads the group the next interval's GAM would be and, when it is, takes its GAM (and DCM)
 //! into `f`. `interval` moves on past the intervals a differential left out.
@@ -732,6 +960,12 @@ RankedPassBuilder::Step RankedPassBuilder::NextInterval(MappedFile &f, uint64_t 
 	const uint32_t next_extent = static_cast<uint32_t>(next_base / PAGES_PER_EXTENT);
 	const uint64_t next_group = file_group_ + extents;
 	const bool recorded = next_base < f.size;
+	if (warm_.intervals != 0 && interval + 1 == warm_.until && warm_.until < warm_.intervals) {
+		// The chain at the end of the intervals warmed: the next window, from where its next GAM's rank puts it.
+		const std::pair<uint64_t, uint64_t> at(next_extent, next_group);
+		warm_.points.insert(std::upper_bound(warm_.points.begin(), warm_.points.end(), at), at);
+		WarmGams(f, next_group);
+	}
 	if (!Read(next_group, ahead_)) {
 		return recorded ? Step::Refuse : Step::EndOfFile;  // the pass ends: no interval past the recorded Size
 	}
@@ -790,8 +1024,12 @@ bool RankedPassBuilder::CheckLastExtent(uint16_t file, const ExtentBitmap &bitma
 	return !g_.is_pad && g_.has_extent && g_.extent.file == file && g_.extent.extent == last;
 }
 
-//! Check groups spread over the file: each names the extent its rank gives.
-bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) {
+//! Check groups spread over the file: each names the extent its rank gives. The checks are read side by side
+//! (RunSideBySide, spec 097 task 5: over a remote file each one a fetch, 16 of them in a row the most of a plain
+//! backup's open -- 3.3 s of 4.4 at 100 ms each way) and decided in order, as one after another would: the first
+//! that throws or fails decides.
+bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, uint64_t count) const {
+	std::vector<uint64_t> ranks;
 	for (uint32_t c = 1; c <= RANK_CHECKS_PER_FILE && c < count; c++) {
 		uint64_t rank = (count - 1) * c / RANK_CHECKS_PER_FILE;
 		// The last checkpoints start early enough to have all their steps: a file's last
@@ -799,7 +1037,30 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 		if (count > RANK_CHECK_STEPS) {
 			rank = std::min<uint64_t>(rank, count - RANK_CHECK_STEPS);
 		}
-		if (!VerifyRank(file, bitmap, count, rank)) {
+		ranks.push_back(rank);
+	}
+	std::vector<char> verified(ranks.size(), 0);
+	std::vector<uint64_t> reads(ranks.size(), 0);
+	std::vector<std::exception_ptr> errors(ranks.size());
+	std::vector<std::function<void()>> jobs;
+	for (size_t i = 0; i < ranks.size(); i++) {
+		jobs.push_back([&, i]() {
+			try {
+				verified[i] = VerifyRank(file, bitmap, count, ranks[i], reads[i]) ? 1 : 0;
+			} catch (...) {
+				errors[i] = std::current_exception();
+			}
+		});
+	}
+	RunSideBySide(jobs);
+	for (size_t i = 0; i < ranks.size(); i++) {
+		reads_ += reads[i];	 // every check was read, the ones after the deciding one too
+	}
+	for (size_t i = 0; i < ranks.size(); i++) {
+		if (errors[i]) {
+			std::rethrow_exception(errors[i]);
+		}
+		if (!verified[i]) {
 			return false;
 		}
 	}
@@ -808,18 +1069,22 @@ bool RankedPassBuilder::CheckRanks(uint16_t file, const ExtentBitmap &bitmap, ui
 
 //! One check, from `rank` on: the first group of its steps that holds an extent names the one its
 //! rank gives. A check that read only zero-unit groups proved nothing: the rule is not trusted
-//! (the pass is searched or mapped by its headers instead).
-bool RankedPassBuilder::VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank) {
+//! (the pass is searched or mapped by its headers instead). `reads` counts its groups read.
+bool RankedPassBuilder::VerifyRank(uint16_t file, const ExtentBitmap &bitmap, uint64_t count, uint64_t rank,
+								   uint64_t &reads) const {
+	ReadGroup g;
 	bool verified = false;
 	for (uint32_t step = 0; step < RANK_CHECK_STEPS && rank < count && !verified; step++, rank++) {
 		uint32_t expected = 0;
-		if (!bitmap.Select(rank, expected) || !Read(file_group_ + rank, g_)) {
+		if (!bitmap.Select(rank, expected) ||
+			!ReadPassGroup(stream_, result_.units_offset, result_.groups_, file_group_ + rank, g)) {
 			return false;
 		}
-		if (g_.is_pad || (g_.has_extent && (g_.extent.file != file || g_.extent.extent != expected))) {
+		reads++;
+		if (g.is_pad || (g.has_extent && (g.extent.file != file || g.extent.extent != expected))) {
 			return false;
 		}
-		verified = g_.has_extent;
+		verified = g.has_extent;
 	}
 	return verified;
 }
@@ -834,7 +1099,11 @@ bool RankedPassBuilder::Run() {
 		}
 		MappedFile f;
 		ExtentBitmap bitmap;
-		if (!StartFile(f) || !MapIntervals(f, bitmap)) {
+		if (!StartFile(f)) {
+			return false;
+		}
+		StartGamWarmUp(f);	// a file of many intervals: its GAMs read side by side, ahead of the chain (task 10)
+		if (!MapIntervals(f, bitmap)) {
 			return false;
 		}
 		bitmap.Seal();
@@ -853,7 +1122,7 @@ bool RankedPassBuilder::Run() {
 }
 
 bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, PassMap &map,
-						uint64_t *groups_read, bool differential) {
+						uint64_t *groups_read, bool differential, uint64_t warm_bytes, uint64_t block_bytes) {
 	if (length < 2 || offset > stream.Size() || length > stream.Size() - offset || (length - 2) % GROUP_BYTES != 0) {
 		return false;
 	}
@@ -864,7 +1133,9 @@ bool BuildRankedPassMap(const RandomAccess &stream, uint64_t offset, uint64_t le
 	uint64_t reads = 0;
 	bool ok = false;
 	try {
-		ok = RankedPassBuilder::Build(stream, result, reads, differential);
+		const uint64_t gam_bytes = WARM_READS_PER_GAM * std::max<uint64_t>(block_bytes, GROUP_BYTES);
+		ok = RankedPassBuilder::Build(stream, result, reads, differential,
+									  warm_bytes == 0 ? UINT64_MAX : warm_bytes / gam_bytes);
 	} catch (FormatError &) {
 		// Something read did not parse: the rule does not hold here; the header scan decides.
 		ok = false;
@@ -1442,6 +1713,7 @@ IndexedPass &IndexedPass::operator=(IndexedPass &&other) {
 	map = std::move(other.map);
 	search = std::move(other.search);
 	by_block = other.by_block;
+	carries_all = other.carries_all;
 	from_dcm = other.from_dcm;
 	dcm = std::move(other.dcm);
 	fell_back.store(other.fell_back.load());
@@ -1477,6 +1749,57 @@ bool PageIndex::FindIn(size_t i, const ExtentId &extent, uint64_t &position, boo
 		}
 	}
 	return pass.map.Find(extent, position);
+}
+
+std::vector<const IndexedPass *> PageIndex::SweepablePasses() const {
+	std::vector<const IndexedPass *> out;
+	for (const PageIndex *index = this; index; index = index->base_) {
+		for (const auto &pass : index->passes_) {
+			if (pass.Searched() && pass.by_block && !pass.search->Swept() && !pass.search->SweepGivenUp()) {
+				out.push_back(&pass);
+			}
+		}
+	}
+	return out;
+}
+
+bool PageIndex::SweepWanted(const IndexedPass &pass, const std::vector<ExtentId> &wanted) {
+	// Half (owner, 2026-12-04): the sweep reads the rest of the pass, so the bytes read stay within twice what was
+	// wanted, and an open or an import that wants most of the pass reads it as parallel ranges, not probe by probe. A
+	// pass of more groups than its samples can hold would be read whole and placed in part: not swept by itself.
+	constexpr double SWEEP_SHARE = 0.5;
+	if (pass.groups > pass.search->MaxSamples()) {
+		return false;
+	}
+	// The share counted two ways. Where the pass carries every allocated extent, by the extents themselves, a group
+	// each (`wanted`: allocated, each once): placed by interpolating between the samples by extent number, they miss
+	// where the file holds unallocated extents the pass does not carry -- a table of 89% of a pass's groups estimated
+	// in 48% of its cache blocks (spec 097 task 10, item 5). Not a differential's pass (what it carries is what its DCM
+	// marks) nor a stripe's family (a share of the extents).
+	if (pass.carries_all && pass.groups > 0 &&
+		static_cast<double>(wanted.size()) >= SWEEP_SHARE * static_cast<double>(pass.groups)) {
+		return true;
+	}
+	return pass.search->CoveredShare(wanted) >= SWEEP_SHARE;
+}
+
+uint64_t PageIndex::RegionsUnread(const std::vector<ExtentId> &wanted) const {
+	uint64_t regions = 0;
+	for (const IndexedPass *pass : SweepablePasses()) {
+		regions += pass->search->RegionsUnread(wanted);
+	}
+	return regions;
+}
+
+static std::atomic<PassSweeper> pass_sweeper{nullptr};
+
+void SetPassSweeper(PassSweeper sweeper) {
+	pass_sweeper.store(sweeper);
+}
+
+bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted) {
+	const PassSweeper sweeper = pass_sweeper.load();
+	return sweeper && sweeper(index, wanted);
 }
 
 void PageIndex::FallBack(size_t i) const {
@@ -1541,7 +1864,7 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 		PageLocation location;
 	};
 	static thread_local LastLocated last;
-	if (last.index == id_ && last.extent == extent) {
+	if (last.index == id_ && last.extent == extent && !BlockOfFallenPass(last.location)) {
 		location = last.location;  // its offset the extent's first page's
 		if (location.block == PageLocation::NO_BLOCK) {
 			location.offset += static_cast<uint64_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE;
@@ -1587,6 +1910,18 @@ bool PageIndex::LocateOnce(uint16_t file, uint32_t page, PageLocation &location)
 	return false;
 }
 
+bool PageIndex::BlockOfFallenPass(const PageLocation &location) const {
+	if (location.block == PageLocation::NO_BLOCK) {
+		return false;
+	}
+	for (const auto &pass : passes_) {
+		if (pass.number == location.pass && pass.family == location.family) {
+			return pass.fell_back.load(std::memory_order_acquire);
+		}
+	}
+	return false;
+}
+
 bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out, bool expected) const {
 	PageLocation at;
 	if (base_ && !LocateOnce(file, page, at)) {
@@ -1598,23 +1933,425 @@ bool PageIndex::ReadPage(uint16_t file, uint32_t page, std::vector<uint8_t> &out
 	out.resize(PAGE_SIZE);
 	if (at.block == PageLocation::NO_BLOCK) {
 		families_[at.family].stream->ReadAt(at.offset, out.data(), PAGE_SIZE);
+		// Spec 097 (owner, 2026-12-01): under strict_layout a page out of a container's data set -- our decoder's or
+		// decryption's output -- is checked; a plain family's bytes are the server's copy verbatim, read as the
+		// default reads them.
+		if (verify_checksums_ && families_[at.family].container) {
+			VerifyChecksum(out.data(), file, page, at.family);
+		}
+		DecryptPage(out.data(), file, page);
 		return true;
 	}
 	// A block a resync found (trust_layout): decode its group, take the page's unit.
+	std::vector<uint8_t> group;
+	size_t pass_index = 0;
+	if (!DecodeLocatedGroup(at, file, page - page % PAGES_PER_EXTENT, group, nullptr, pass_index)) {
+		return ReadPage(file, page, out, expected);	 // the pass mapped by its headers: located again from the map
+	}
+	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
+	DecryptPage(out.data(), file, page);
+	return true;
+}
+
+void PageIndex::VerifyChecksum(const uint8_t *page, uint16_t file, uint32_t id, uint32_t family) const {
+	// A zero unit, a pad (never read further, § Rules) and a page written with no checksum (PAGE_VERIFY NONE, or
+	// TORN_PAGE_DETECTION's flag 0x0100) have nothing to check. A TDE page's checksum @60 is of the page as stored.
+	if (page[0] != PAGE_HEADER_VERSION || page[1] == PAGE_TYPE_PAD ||
+		!(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_CHECKSUM_HIGH)) {
+		return;
+	}
+	uint32_t stored;
+	std::memcpy(&stored, page + PAGE_CHECKSUM_AT, 4);
+	const uint32_t computed = PageChecksum(page);
+	if (computed != stored) {
+		char numbers[64];
+		snprintf(numbers, sizeof(numbers), "0x%08X, its bytes' 0x%08X", stored, computed);
+		throw PageVerifyError("backup file \"" + families_[family].stream->Name() + "\": page " + std::to_string(file) +
+								  ":" + std::to_string(id) + " does not verify against its checksum (stored " +
+								  numbers +
+								  "): a damaged backup, or bytes that are not the page (strict_layout checks every "
+								  "page read through a compressed or encrypted container)",
+							  file, id);
+	}
+}
+
+namespace {
+
+//! How a unit of a decoded group counts, by ScanGroup's rule (review of #702: one rule for the header scan and the
+//! located groups): none (an all-zero unit, a pad), a page naming its place (version 1, or version 0 with bytes in it
+//! -- a page caught while it was formatted names its extent like a page), or a unit a group does not hold.
+enum class UnitKind { None, Page, Foreign };
+
+UnitKind KindOf(const uint8_t *unit) {
+	if (unit[0] == 0) {
+		for (size_t i = 1; i < PAGE_SIZE; i++) {
+			if (unit[i] != 0) {
+				return UnitKind::Page;
+			}
+		}
+		return UnitKind::None;
+	}
+	if (unit[0] != PAGE_HEADER_VERSION) {
+		return UnitKind::Foreign;
+	}
+	return unit[1] == PAGE_TYPE_PAD ? UnitKind::None : UnitKind::Page;
+}
+
+//! Whether page unit `unit` names place `k` of extent `first` of `file`.
+bool NamesPlace(const uint8_t *unit, uint16_t file, uint32_t first, uint32_t k) {
+	const uint32_t id = static_cast<uint32_t>(unit[32]) | static_cast<uint32_t>(unit[33]) << 8 |
+						static_cast<uint32_t>(unit[34]) << 16 | static_cast<uint32_t>(unit[35]) << 24;
+	const uint16_t id_file = static_cast<uint16_t>(unit[36] | unit[37] << 8);
+	return id == first + k && id_file == file;
+}
+
+//! Whether the decoded group `units` is extent `first` of `file`: every unit that is a page (KindOf) names it at its
+//! place, and none is a unit a group does not hold. False when none is a page (nothing to tell it by).
+bool GroupNames(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
+	bool named = false;
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		const UnitKind kind = KindOf(unit);
+		if (kind == UnitKind::Foreign || (kind == UnitKind::Page && !NamesPlace(unit, file, first, k))) {
+			return false;
+		}
+		named = named || kind == UnitKind::Page;
+	}
+	return named;
+}
+
+//! Whether the decoded group `units` contradicts its being extent `first` of `file`: a page of it (KindOf) names
+//! another place, or a unit is one a group does not hold. A group of no page (zero units, pads) contradicts nothing.
+bool GroupContradicts(const std::vector<uint8_t> &units, uint16_t file, uint32_t first) {
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		const uint8_t *unit = units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+		const UnitKind kind = KindOf(unit);
+		if (kind == UnitKind::Foreign || (kind == UnitKind::Page && !NamesPlace(unit, file, first, k))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+}  // namespace
+
+bool PageIndex::DecodeLocatedGroup(const PageLocation &at, uint16_t file, uint32_t first, std::vector<uint8_t> &units,
+								   uint64_t *next, size_t &pass_index) const {
 	const IndexedPass *pass = nullptr;
-	for (const auto &p : passes_) {
-		if (p.number == at.pass && p.family == at.family) {
-			pass = &p;
+	for (size_t i = 0; i < passes_.size(); i++) {
+		if (passes_[i].number == at.pass && passes_[i].family == at.family) {
+			pass = &passes_[i];
+			pass_index = i;
 		}
 	}
 	if (!pass || !pass->search || !pass->by_block) {
-		throw FormatError("backup: page " + std::to_string(file) + ":" + std::to_string(page) +
+		throw FormatError("backup: extent of page " + std::to_string(file) + ":" + std::to_string(first) +
 						  " located in a block of a pass that is not searched by block");
 	}
-	std::vector<uint8_t> group;
-	static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, group);
-	std::memcpy(out.data(), group.data() + static_cast<size_t>(page % PAGES_PER_EXTENT) * PAGE_SIZE, PAGE_SIZE);
+	// A block a resync placed by its first bytes (the prefix decoder; review of #702): its whole decode can refuse it,
+	// or its pages name another place. Either gives the pass up to its headers, as a probe meeting it did when probes
+	// decoded the block whole: the caller locates again, from the map.
+	bool usable = true;
+	try {
+		static_cast<const ContainerPassMedium &>(pass->search->Medium()).DecodeGroup(at.block, units, next);
+		usable =
+			units.size() == static_cast<size_t>(PAGES_PER_EXTENT) * PAGE_SIZE && !GroupContradicts(units, file, first);
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		usable = false;
+	}
+	if (!usable) {
+		FallBack(pass_index);
+	}
+	return usable;
+}
+
+bool PageIndex::ReadNextBlock(uint16_t file, uint32_t first, ExtentCopy &out) const {
+	// The block after the last one this copy read, tried before a search (spec 097 D8): a scan reads a table's
+	// extents in order, and a pass carries them in order, block after block where nothing lies between. Only where
+	// that block is the extent's latest copy for sure: the index's one family, and no later pass carrying the extent.
+	// Its group must name the extent; a block of another (a gap: other objects' extents between) or none answers
+	// false, and the search finds it (the block decoded once more then).
+	if (out.index != id_ || out.next_block == ExtentCopy::NO_NEXT || out.file != file || first <= out.first) {
+		return false;
+	}
+	ExtentId extent;
+	extent.file = file;
+	extent.extent = first / PAGES_PER_EXTENT;
+	if (!NextBlockMayHold(out.pass, extent)) {
+		return false;
+	}
+	const IndexedPass &pass = passes_[out.pass];
+	const auto &medium = static_cast<const ContainerPassMedium &>(pass.search->Medium());
+	if (out.next_block >= medium.End()) {
+		return false;
+	}
+	uint64_t next = ExtentCopy::NO_NEXT;
+	try {
+		// A block of another extent (a gap) is told by its first page's header, its 64 KB not decoded.
+		if (!medium.DecodeGroupNaming(out.next_block, extent, out.units, &next)) {
+			return false;
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return false;  // no 64 KB block there (a pass's boundary): the search decides
+	}
+	if (!GroupNames(out.units, file, first)) {
+		return false;
+	}
+	// Kept as a probe's sample is (review of #702): a block a planted chain leads to, or an extent the pass carries
+	// twice, does not fit the samples' order -- the pass is then mapped by its headers, and the search decides.
+	PassSample sample;
+	sample.position = out.next_block;
+	sample.next = next;
+	sample.extent = extent;
+	try {
+		pass.search->Place(sample);
+	} catch (OrderBroken &) {
+		FallBack(out.pass);
+		return false;
+	}
+	out.file = file;
+	out.first = first;
+	out.next_block = next;
+	out.by_next_block = true;
 	return true;
+}
+
+bool PageIndex::NextBlockMayHold(size_t p, const ExtentId &extent) const {
+	if (families_.size() != 1 || p >= passes_.size()) {
+		return false;
+	}
+	const IndexedPass &pass = passes_[p];
+	for (size_t j = p + 1; j < passes_.size(); j++) {
+		if (passes_[j].number <= pass.number) {
+			continue;
+		}
+		// A later pass holds the newer copy where it carries the extent. One mapped by its headers (a full's later
+		// passes) answers at once; a searched one would search: the search decides then.
+		if (passes_[j].Searched()) {
+			return false;
+		}
+		uint64_t position = 0;
+		bool by_block = false;
+		if (FindIn(j, extent, position, by_block)) {
+			return false;
+		}
+	}
+	return pass.Searched() && pass.by_block;
+}
+
+bool PageIndex::PrefetchNextBlock(uint16_t file, uint32_t first, PrefetchCursor &cursor) const {
+	if (cursor.index != id_ || cursor.next_block == ExtentCopy::NO_NEXT || cursor.file != file ||
+		first <= cursor.first) {
+		return false;
+	}
+	ExtentId extent;
+	extent.file = file;
+	extent.extent = first / PAGES_PER_EXTENT;
+	if (!NextBlockMayHold(cursor.pass, extent)) {
+		return false;
+	}
+	const auto &medium = static_cast<const ContainerPassMedium &>(passes_[cursor.pass].search->Medium());
+	if (cursor.next_block >= medium.End()) {
+		return false;
+	}
+	uint64_t next = ExtentCopy::NO_NEXT;
+	try {
+		if (!medium.PrefetchBlock(cursor.next_block, &extent, next)) {
+			return false;  // a gap's block, told by its first bytes: the search finds the extent
+		}
+	} catch (FileChangedError &) {
+		throw;
+	} catch (FormatError &) {
+		return false;  // no 64 KB block there (a pass's boundary): the search decides
+	}
+	// Not kept as a sample: its units are not read here. ReadExtent keeps it when its decode names the extent.
+	cursor.first = first;
+	cursor.next_block = next;
+	return true;
+}
+
+void PageIndex::PrefetchExtent(uint16_t file, uint32_t page, PrefetchCursor &cursor) const {
+	const uint32_t first = page - page % PAGES_PER_EXTENT;
+	if (PrefetchNextBlock(file, first, cursor)) {
+		return;
+	}
+	PageLocation at;
+	if (base_ && !LocateOnce(file, first, at)) {
+		base_->PrefetchExtent(file, first, cursor);	 // the base's copy, as ReadExtent reads it
+		return;
+	}
+	cursor.index = id_;
+	cursor.file = file;
+	cursor.first = first;
+	cursor.next_block = ExtentCopy::NO_NEXT;
+	if (!base_ && !Locate(file, first, at, false)) {
+		return;
+	}
+	if (at.block == PageLocation::NO_BLOCK) {
+		const uint64_t bytes = static_cast<uint64_t>(PAGES_PER_EXTENT) * PAGE_SIZE;
+		const ContainerFamily *container = families_[at.family].container;
+		if (!container) {
+			// A family file's 64 KB, as ReadExtent reads them.
+			std::vector<uint8_t> group(static_cast<size_t>(bytes));
+			families_[at.family].stream->ReadAt(at.offset, group.data(), group.size());
+		} else if (container->stream) {
+			// A container's data set: the blocks the arithmetic places (D3), not those its walk finds (it decodes).
+			container->stream->PrefetchPlaced(at.offset, bytes);
+		}
+		return;
+	}
+	for (size_t i = 0; i < passes_.size(); i++) {
+		const IndexedPass &pass = passes_[i];
+		if (pass.number != at.pass || pass.family != at.family || !pass.Searched() || !pass.by_block) {
+			continue;
+		}
+		uint64_t next = ExtentCopy::NO_NEXT;
+		static_cast<const ContainerPassMedium &>(pass.search->Medium()).PrefetchBlock(at.block, nullptr, next);
+		cursor.pass = i;
+		cursor.next_block = next;
+		return;
+	}
+}
+
+bool PageIndex::ReadExtent(uint16_t file, uint32_t page, ExtentCopy &out, bool expected) const {
+	const uint32_t first = page - page % PAGES_PER_EXTENT;
+	out.copied = false;	 // until its units are whole: a throw below leaves no extent taken for read
+	out.by_next_block = false;
+	if (ReadNextBlock(file, first, out)) {
+		DecryptUnits(out, false, 0);  // a block a resync found: never under strict_layout
+		out.copied = true;
+		return true;
+	}
+	PageLocation at;
+	if (base_ && !LocateOnce(file, first, at)) {
+		// The base's copy, the differential carrying none: `out` as it is, so the base takes the next extent of the
+		// chain it read the last from (review of #702: cleared here first, a scan of a differential took none).
+		return base_->ReadExtent(file, first, out, expected);
+	}
+	out.file = file;
+	out.first = first;
+	out.index = id_;
+	out.next_block = ExtentCopy::NO_NEXT;
+	if (!base_ && !Locate(file, first, at, expected)) {
+		return false;
+	}
+	out.units.resize(static_cast<size_t>(PAGES_PER_EXTENT) * PAGE_SIZE);
+	if (at.block == PageLocation::NO_BLOCK) {
+		// One read of the group's eight units (a family file's 64 KB, a container's data set through its chain).
+		families_[at.family].stream->ReadAt(at.offset, out.units.data(), out.units.size());
+	} else {
+		// A block a resync found: its group decoded once for every page of the extent (D8; ReadPage decodes it for
+		// the one page it reads).
+		size_t pass_index = 0;
+		uint64_t next = ExtentCopy::NO_NEXT;
+		if (!DecodeLocatedGroup(at, file, first, out.units, &next, pass_index)) {
+			out.next_block = ExtentCopy::NO_NEXT;
+			return ReadExtent(file, page, out, expected);  // the pass mapped by its headers: located again from the map
+		}
+		out.pass = pass_index;
+		out.next_block = next;
+	}
+	// Under strict_layout a container's units are checked as ReadPage checks a page read through it (the walked
+	// branch: a resync's block is never read under strict_layout); a plain family's are the server's bytes verbatim.
+	DecryptUnits(out, at.block == PageLocation::NO_BLOCK && verify_checksums_ && families_[at.family].container,
+				 at.family);
+	out.copied = true;
+	return true;
+}
+
+void PageIndex::DecryptUnits(ExtentCopy &out, bool verify, uint32_t family) const {
+	// Each unit decrypted as ReadPage decrypts its page; one that fails is said for that page alone, when it is read
+	// (a page that is not live never is, as ReadPage never decrypted one): a PageVerifyError as an unreadable page,
+	// any other (a page encrypted and no DEK found) as the FormatError it is.
+	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+		out.failed[k].clear();
+		out.unreadable[k] = false;
+		try {
+			uint8_t *unit = out.units.data() + static_cast<size_t>(k) * PAGE_SIZE;
+			if (verify) {
+				VerifyChecksum(unit, out.file, out.first + k, family);
+			}
+			DecryptPage(unit, out.file, out.first + k);
+		} catch (PageVerifyError &e) {
+			out.failed[k] = e.what();
+			out.unreadable[k] = true;
+		} catch (FormatError &e) {
+			out.failed[k] = e.what();
+		}
+	}
+}
+
+void PageIndex::DecryptPage(uint8_t *page, uint16_t file, uint32_t id) const {
+	// The 96-byte header stays in clear: version 1, its flag saying the rest is encrypted; a zero unit
+	// (version 0) is no page.
+	if (page[0] != PAGE_HEADER_VERSION || !(page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_ENCRYPTED_HIGH)) {
+		return;
+	}
+	if (!page_key_) {
+		// Review of 087: never ciphertext read as a page -- a TDE backup whose DEK the reader did not find (its
+		// SFIN and boot page in a layout it does not know, another version's) is refused by name.
+		const uint32_t id = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |
+							static_cast<uint32_t>(page[34]) << 16 | static_cast<uint32_t>(page[35]) << 24;
+		const uint32_t file = static_cast<uint32_t>(page[36]) | static_cast<uint32_t>(page[37]) << 8;
+		throw FormatError("page (" + std::to_string(file) + ":" + std::to_string(id) +
+						  ") is encrypted (TDE, its header's flag 0x0800) and the reader found no DEK for the "
+						  "backup: neither its data files' SFIN nor its boot page names one in a form it knows");
+	}
+	uint8_t iv[16] = {};
+	std::memcpy(iv, page + 32, 4);		// m_pageId's page number
+	std::memcpy(iv + 4, page + 36, 2);	// and its file id
+	DecryptCbc(*page_key_, iv, page + PAGE_CLEAR_HEADER, PAGE_SIZE - PAGE_CLEAR_HEADER);
+	// Then the header as the server writes a page it decrypted (E4c): so a page reads the same from either
+	// form of backup.
+	page[PAGE_FLAG_BITS_HIGH] &= static_cast<uint8_t>(~PAGE_FLAG_ENCRYPTED_HIGH);
+	std::memcpy(page + PAGE_CHECKSUM_AT, page + PAGE_CLEAR_CHECKSUM_AT, 4);
+	std::memset(page + PAGE_CLEAR_CHECKSUM_AT, 0, 4);
+	// CBC under no padding takes any key: a page under another DEK decrypts to bytes all the same. Its checksum
+	// tells (review of #670, D7: a wrong key is never garbage pages). A page with no checksum (PAGE_VERIFY NONE
+	// or TORN_PAGE_DETECTION) is taken as decrypted: nothing in it to check.
+	if (page[PAGE_FLAG_BITS_HIGH] & PAGE_FLAG_CHECKSUM_HIGH) {
+		const uint32_t stored = static_cast<uint32_t>(page[60]) | static_cast<uint32_t>(page[61]) << 8 |
+								static_cast<uint32_t>(page[62]) << 16 | static_cast<uint32_t>(page[63]) << 24;
+		if (PageChecksum(page) != stored) {
+			// Named as it was asked for: the header's own id is in the bytes that just failed (review of #670),
+			// added when it says otherwise.
+			const uint32_t claimed = static_cast<uint32_t>(page[32]) | static_cast<uint32_t>(page[33]) << 8 |
+									 static_cast<uint32_t>(page[34]) << 16 | static_cast<uint32_t>(page[35]) << 24;
+			const uint16_t claimed_file = static_cast<uint16_t>(page[36] | page[37] << 8);
+			const std::string claim =
+				claimed == id && claimed_file == file
+					? std::string()
+					: ", its header claiming (" + std::to_string(claimed_file) + ":" + std::to_string(claimed) + ")";
+			throw PageVerifyError("backup: page (" + std::to_string(file) + ":" + std::to_string(id) +
+									  ") is encrypted (TDE) and does not decrypt under the backup's DEK: its "
+									  "checksum is not the decrypted page's (a page under another DEK, or damaged)" +
+									  claim,
+								  file, id);
+		}
+	}
+}
+
+uint32_t PageChecksum(const uint8_t *page) {
+	uint32_t checksum = 0;
+	for (uint32_t sector = 0; sector < PAGE_SIZE / 512; sector++) {
+		const uint8_t *p = page + static_cast<size_t>(sector) * 512;
+		uint32_t overall = 0;
+		for (size_t word = 0; word < 128; word++) {
+			if (sector == 0 && word == PAGE_CHECKSUM_AT / 4) {
+				continue;  // the checksum's own word
+			}
+			const uint8_t *w = p + word * 4;
+			overall ^= static_cast<uint32_t>(w[0]) | static_cast<uint32_t>(w[1]) << 8 |
+					   static_cast<uint32_t>(w[2]) << 16 | static_cast<uint32_t>(w[3]) << 24;
+		}
+		const uint32_t r = 15 - sector;	 // 15 .. 0
+		checksum ^= r ? (overall << r) | (overall >> (32 - r)) : overall;
+	}
+	return checksum;
 }
 
 size_t PageIndex::MemoryBytes() const {
@@ -1670,7 +2407,8 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 	}
 	std::unique_ptr<PassMedium> medium;
 	try {
-		medium.reset(new ContainerPassMedium(*c.file, first.physical, end_physical, c.chain_end, c.decoder));
+		medium.reset(new ContainerPassMedium(*c.file, first.physical, end_physical, c.chain_end, c.decoder, c.keys,
+											 c.prefix_decoder));
 	} catch (FormatError &) {
 		// A seek entry that does not bound the pass's blocks: not E13's layout, walk the chain.
 		return std::unique_ptr<PassSearch>(new PassSearch(
@@ -1678,7 +2416,35 @@ static std::unique_ptr<PassSearch> SearchFor(const FamilyStream &family, const M
 			PassSearch::Strategy::Gallop));
 	}
 	by_block = true;
-	return std::unique_ptr<PassSearch>(new PassSearch(std::move(medium)));
+	std::unique_ptr<PassSearch> search(new PassSearch(std::move(medium)));
+	// Spec 097: the search primed with the pass's head -- an open's catalog pages, in the low extents, then need no
+	// probe (measured on R2: an open of 9 probes in a row, each a 2 MiB cache block, 4.5 s against the walk's 1.7 s;
+	// running them in parallel did not help, each a block of its own). The head runs to the end of the 2 MiB block
+	// the pass's start lies in (a remote file's cache block: the headers' read has fetched it; measured: a fixed
+	// 4 MiB head cost two GETs more than the walk's open, which reads only that block and the tail). A head out of
+	// order primes nothing (Prime): the search's own reads meet the break and give up there.
+	constexpr uint64_t CACHE_BLOCK = 2ULL << 20;
+	constexpr uint64_t HEAD_GROUPS = 64;
+	// At most 1024 groups (the database's first 64 MiB), each decoded here: in a pass that compresses well the 2 MiB
+	// hold thousands (review of PR 1, measured on SQL Server's own backups of a database of 20000 one-row tables and of
+	// one of 150000 pages of blanks: 2042-4659 groups, 17-73 ms of the open; 5-24 ms under the cap, the open no slower:
+	// a catalog page past it is found by a probe inside the cache block already fetched).
+	constexpr uint64_t HEAD_GROUPS_MAX = 1024;
+	const auto &container = static_cast<const ContainerPassMedium &>(search->Medium());
+	const uint64_t begin = container.Begin();
+	uint64_t head_end = (begin / CACHE_BLOCK + 1) * CACHE_BLOCK;
+	// At least 64 groups: a container stored without compression (64 KiB a block, an encrypted one) holds ~30 in
+	// the first 2 MiB, and its catalog lies past them (measured: 14 GETs of bisection against the walk's 3).
+	head_end = std::max(head_end, begin + HEAD_GROUPS * container.FirstBlockBytes());
+	// The window reads its last block whole, up to a block past its limit: kept inside the cache block.
+	const uint64_t span = head_end - begin > ContainerPassMedium::MAX_BLOCK_BYTES
+							  ? head_end - begin - ContainerPassMedium::MAX_BLOCK_BYTES
+							  : head_end - begin;
+	try {
+		search->Prime(span, HEAD_GROUPS_MAX);
+	} catch (OrderBroken &) {
+	}
+	return search;
 }
 
 //! The data stream of an MSDA block (MQDA, with bytes), or null when it has none: an encrypted one, or
@@ -1707,6 +2473,20 @@ static PassMap MapByHeaders(const PageIndexOptions &options, const RandomAccess 
 						  : BuildPassMap(stream, offset, length, number);
 }
 
+//! Spec 097 D3: a container's pass whose blocks the arithmetic places (ContainerStream::PlaceByStride: the stored
+//! blocks, 0x23 or 0x33, of a container with no compression -- SQL Server writes one only as an encrypted backup
+//! without compression, 0x33), its groups then read where they are with no search, as a plain family's: from the
+//! pass's units to the seek index entry at its end (E13). Not under strict_layout, whose reads walk the chain.
+static bool PlacedByStride(const FamilyStream &family_stream, const PassHeaderScan &bounds,
+						   const PageIndexOptions &options) {
+	const ContainerFamily *c = family_stream.container;
+	if (!c || !c->stream || !options.trust_layout || bounds.GroupCount() == 0) {
+		return false;
+	}
+	const uint64_t units = bounds.GroupOffset(0);
+	return c->stream->PlaceByStride(units, units + bounds.GroupCount() * GROUP_BYTES);
+}
+
 //! How `pass` finds its extents: ranked from its allocation pages, searched, or mapped by its headers.
 //! Returns whether it was ranked or is searched (false: mapped by its headers).
 static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &data, const PassHeaderScan &bounds,
@@ -1715,12 +2495,19 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 	const uint32_t number = pass.number;
 	const bool first_of_full = number == 0 && options.full_backup;
 	bool mapped = false;
-	if (first_of_full && single_family && !family_stream.container) {
-		// One plain family: its pass 1 from its allocation pages (E12); a rank that fails is
-		// searched instead.
-		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map);
+	if (options.by_headers) {
+		pass.map = MapByHeaders(options, stream, data.data_offset, data.length, number);
+		return false;
 	}
-	if (number == 0 && !options.full_backup && single_family) {
+	if (first_of_full && single_family && !options.encrypted_pages &&
+		(!family_stream.container || PlacedByStride(family_stream, bounds, options))) {
+		// One plain family, or a container whose blocks the arithmetic places (D3): its pass 1 from its allocation
+		// pages (E12); a rank that fails is searched instead.
+		mapped = BuildRankedPassMap(stream, data.data_offset, data.length, pass.map, nullptr, false, options.warm_bytes,
+									options.region_bytes);
+	}
+	if (number == 0 && !options.full_backup && single_family && !options.encrypted_pages) {
+		PlacedByStride(family_stream, bounds, options);	 // its groups' reads placed, not walked to (D3)
 		// A differential's pass 1, one family: from its own allocation and DCM pages, ranked as a full's
 		// (DQ-41 revisited: a large differential is not read through to map it; its "absent" as sure as the
 		// full's ranks, checked the same way); a rank that fails maps it by its headers. A compressed one's
@@ -1730,9 +2517,10 @@ static bool MapOrSearchPass(const FamilyStream &family_stream, const MtfStream &
 	}
 	if (!mapped && first_of_full) {
 		pass.search = SearchFor(family_stream, data, bounds, options.trust_layout, pass.by_block);
+		pass.carries_all = single_family;  // E12: a full's pass 1, every allocated extent; one family's alone
 		mapped = true;
 	}
-	if (number == 0 && !options.full_backup && !single_family) {
+	if (number == 0 && !options.full_backup && !single_family && !options.encrypted_pages) {
 		// A striped differential's pass 1: searched, its extents the families' DCM set (StripedDcmBuilder,
 		// once every family is added); mapped by its headers when the set does not hold.
 		pass.search = SearchFor(family_stream, data, bounds, options.trust_layout, pass.by_block);
@@ -1757,6 +2545,12 @@ static IndexedPass IndexPass(const FamilyStream &family_stream, uint32_t family,
 	pass.units_offset = bounds.GroupOffset(0);
 	pass.groups = bounds.GroupCount();
 	const bool mapped = MapOrSearchPass(family_stream, data, bounds, single_family, options, pass);
+	if (pass.search && options.search_samples) {
+		pass.search->SetMaxSamples(options.search_samples);
+	}
+	if (pass.search && options.region_bytes) {
+		pass.search->SetRegionBytes(options.region_bytes);
+	}
 	pass.from_dcm = number == 0 && !options.full_backup && mapped && pass.map.Ranked();
 	pass.map.number = number;
 	pass.map.family = family;
@@ -1820,13 +2614,15 @@ PageIndex BuildPageIndex(const std::vector<FamilyStream> &families, const PageIn
 	PageIndex index;
 	index.families_ = families;
 	index.mapper_ = options.mapper;
+	index.page_key_ = options.page_key;
+	index.verify_checksums_ = options.verify_checksums;
 	for (uint32_t f = 0; f < families.size(); f++) {
 		AddFamilyPasses(families[f], f, families.size() == 1, options, index.passes_);
 	}
 	// By pass number, so Locate meets the later pass first going backwards.
 	std::stable_sort(index.passes_.begin(), index.passes_.end(),
 					 [](const IndexedPass &a, const IndexedPass &b) { return a.number < b.number; });
-	if (!options.full_backup && families.size() > 1) {
+	if (!options.full_backup && families.size() > 1 && !options.encrypted_pages && !options.by_headers) {
 		bool built = false;
 		try {
 			built = StripedDcmBuilder::Build(index, options);

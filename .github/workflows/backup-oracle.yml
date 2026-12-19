@@ -270,6 +270,13 @@ jobs:
             ccache-backup-oracle-
       - name: Configure ccache
         run: |
+          # ccache 4 keeps its files under ~/.cache/ccache (~/Library/Caches/ccache on macOS) unless told
+          # otherwise, so the ~/.ccache this job caches never existed: actions/cache saved nothing ("Path
+          # Validation Error ... no cache is being saved") and every build was cold (measured: 8 hits of 971).
+          # Set before --set-config, which writes into the cache directory, and exported for the later steps.
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          echo "CCACHE_DIR=$CCACHE_DIR" >> "$GITHUB_ENV"
           ccache --set-config=max_size=2G
           ccache --set-config=compression=true
           ccache -z
@@ -387,9 +394,16 @@ jobs:
           MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
           MSSQL_R2_URL: ${{ secrets.MSSQL_R2_URL }}
           MSSQL_R2_BUCKET_NAME: ${{ vars.MSSQL_R2_BUCKET_NAME || secrets.MSSQL_R2_BUCKET_NAME }}
-          QUIET: full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress names_full diffs_full clr_types_full
-          # The full + differential pairs of overlays.txt (spec 085 PR 4c).
-          OVERLAYS: diffs_over diffs_over_xpress page_over
+          # The sets of every version; compare_rows.sh adds and requires the columnstore ones (QUIET_CS, every version
+          # since spec 088 task 8; QUIET_GATED, 2022 and 2025: the version-gated cells) and its version-only ones
+          # (QUIET_2025: vector and json; review of #712).
+          QUIET: full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full
+          # The full + differential pairs of overlays.txt (spec 085 PR 4c), and compare_rows.sh's OVERLAYS_CS / OVERLAYS_2025.
+          OVERLAYS: diffs_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over
+          # Spec 090 PR 4c: every CD record the scan reads is put in ROW form and written back -- a PAGE page's
+          # encoded against its compression information -- and compared with the server's bytes (the writer and the
+          # PAGE encoder recovery renders pages with), on every version.
+          MSSQL_TEST_BACKUP_CD_ROUNDTRIP: "1"
         run: |
           export AWS_ACCESS_KEY_ID="${MSSQL_R2_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${MSSQL_R2_ACCESS_SECRET_KEY}" \
                  AWS_DEFAULT_REGION=auto AWS_ENDPOINT_URL="${MSSQL_R2_URL%/}"
@@ -403,6 +417,13 @@ jobs:
           # families and the log backups included), so a list of its own here falls behind it.
           aws s3 cp --recursive --only-show-errors "${prefix}/${run}/" "${dir}/"
           VERSION=${{ matrix.version }} DUCKDB=cli/duckdb test/backup/compare_rows.sh "${dir}"
+      # Spec 089 PR 1a: the change feed over the chain fixture, DuckDB only, on the files the step above downloaded --
+      # for every pair of its data versions the older recovered state with the row changes applied equals the newer,
+      # and mssql_backup_changed_tables lists every table that changed; compare_rows.sh's RECOVERY / RECOVERY_OVERLAYS
+      # compare each recovered state with RESTORE.
+      - name: The change feed over the chain fixture (compare_feed.py)
+        if: ${{ !cancelled() }}
+        run: python3 -I test/backup/compare_feed.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"
 
   # Spec 085 task 25: the committed samples read through s3:// and https:// (an S3 server of the job's
   # own, RustFS on TLS, test/backup/compare_remote.sh) answer as the local files do. No R2, no secret.

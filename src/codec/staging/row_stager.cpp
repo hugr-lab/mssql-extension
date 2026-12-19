@@ -288,11 +288,16 @@ void FinalizeFallbackColumn(const ColumnStaging &st, idx_t count, const tds::Col
 		// Anything else would be writing one physical type into another. The
 		// pre-staging path dispatched on the TDS type here and corrupted the
 		// vector; naming the mismatch is strictly better.
+		// Issue #554: the server's type by its T-SQL name, and every cause: the catalog's entry stale (a table
+		// changed outside it), the server's own view metadata stale (a column under the view changed type; only
+		// sp_refreshview mends it, re-attaching reads the same sys.columns), or a view that casts the column.
 		throw InvalidInputException(
-			"MSSQL: column '%s' is declared %s in the catalog but SQL Server returned TDS type 0x%02X. This happens "
-			"when a VIEW casts a column and the cached catalog is stale. Re-attach the database, or use mssql_scan() "
-			"with an explicit CAST.",
-			col.name, out.GetType().ToString(), col.type_id);
+			"MSSQL: column '%s' is declared %s in the catalog, and SQL Server sent %s (TDS type 0x%02X). If a table "
+			"it reads was changed outside this catalog, call mssql_invalidate_cache(). If it is a view's, the "
+			"view's metadata on the server may be stale (a column of a table under it changed type): run EXEC "
+			"sp_refreshview '<schema>.<view>' on the server, then mssql_invalidate_cache(); a view that casts the "
+			"column is read with mssql_scan() and an explicit CAST.",
+			col.name, out.GetType().ToString(), col.GetSqlTypeName(), col.type_id);
 	}
 	for (idx_t row = 0; row < count; row++) {
 		if (!st.IsValid(row)) {
@@ -307,7 +312,9 @@ void FinalizeFallbackColumn(const ColumnStaging &st, idx_t count, const tds::Col
 void FinalizeStagedColumn(FinalizeKernel kernel, const ColumnStaging &st, idx_t count, const tds::ColumnMetadata &meta,
 						  Vector &out, variant::VariantColumnNotes *variant_notes,
 						  spatial::SpatialColumnNotes *spatial_notes,
-						  hierarchyid::HierarchyIdColumnNotes *hierarchyid_notes) {
+						  hierarchyid::HierarchyIdColumnNotes *hierarchyid_notes,
+						  sql_vector::VectorColumnNotes *vector_notes, json::JsonColumnNotes *json_notes,
+						  xml::XmlColumnNotes *xml_notes) {
 	switch (kernel) {
 	case FinalizeKernel::None:
 		break;
@@ -341,11 +348,17 @@ void FinalizeStagedColumn(FinalizeKernel kernel, const ColumnStaging &st, idx_t 
 	case FinalizeKernel::Spatial:
 		spatial::DecodeChunkFromStaging(st, count, meta, out, spatial_notes);
 		break;
+	case FinalizeKernel::Json:
+		json::DecodeChunkFromStaging(st, count, meta, out, json_notes);
+		break;
+	case FinalizeKernel::Xml:
+		xml::DecodeChunkFromStaging(st, count, meta, out, xml_notes);
+		break;
 	case FinalizeKernel::HierarchyId:
 		hierarchyid::DecodeChunkFromStaging(st, count, meta, out, hierarchyid_notes);
 		break;
 	case FinalizeKernel::Vector:
-		sql_vector::DecodeChunkFromStaging(st, count, meta, out);
+		sql_vector::DecodeChunkFromStaging(st, count, meta, out, vector_notes);
 		break;
 	}
 }
@@ -381,7 +394,9 @@ void RowStager::Configure(const std::vector<tds::ColumnMetadata> &metadata, cons
 	chunk_out_of_range_.assign(column_count, 0);
 	variant_notes_.assign(column_count, variant::VariantColumnNotes());
 	spatial_notes_.assign(column_count, spatial::SpatialColumnNotes());
-	unbounded_columns_.clear();
+	budgeted_columns_.clear();
+	std::vector<ColumnStaging *> bounded;
+	idx_t bounded_worst = 0;
 	arena_.Configure(column_count);
 	// Bind the staging addresses ONCE. They are stable for as long as the arena
 	// keeps this column count, which is exactly why it owns its columns through
@@ -415,21 +430,32 @@ void RowStager::Configure(const std::vector<tds::ColumnMetadata> &metadata, cons
 				}
 			}
 		}
+		// Counted twice: what the budget has to bound is the output, whose heap
+		// memory_limit accounts at 3 bytes per character (the kernels' one pass
+		// sizes at the bound). A code-page byte is a character where a UTF-16
+		// column stages two, so counted once a chunk would hold twice the
+		// characters and reserve twice the heap: measured, a 400 MB scan failed
+		// at memory_limit = 100MB where the server's NVARCHAR cast passes.
+		const idx_t weight = ops_[i].kernel == FinalizeKernel::CodePage ? 2 : 1;
 		if (ops_[i].arm >= AppendArm::PlpStageString && ops_[i].arm <= AppendArm::LobStageBinary) {
-			unbounded_columns_.push_back(staging_[i]);
-			// Counted twice: what the budget has to bound is the output, whose heap
-			// memory_limit accounts at 3 bytes per character (the kernels' one pass
-			// sizes at the bound). A code-page byte is a character where a UTF-16
-			// column stages two, so counted once a chunk would hold twice the
-			// characters and reserve twice the heap: measured, a 400 MB scan failed
-			// at memory_limit = 100MB where the server's NVARCHAR cast passes.
-			if (ops_[i].kernel == FinalizeKernel::CodePage) {
-				unbounded_columns_.push_back(staging_[i]);
-			}
+			budgeted_columns_.insert(budgeted_columns_.end(), weight, staging_[i]);
+		} else if (ops_[i].arm < AppendArm::Unsupported && ops_[i].kind == StagingKind::Var &&
+				   ops_[i].max_value_bytes > 0) {
+			// Spec 099 D3: a bounded column, counted once the bounded columns' worst cases reach the budget.
+			bounded_worst += static_cast<idx_t>(ops_[i].max_value_bytes) * STANDARD_VECTOR_SIZE * weight;
+			bounded.insert(bounded.end(), weight, staging_[i]);
 		}
 	}
-	has_unbounded_column_ = !unbounded_columns_.empty();
+	if (payload_budget_ > 0 && bounded_worst >= payload_budget_) {
+		budgeted_columns_.insert(budgeted_columns_.end(), bounded.begin(), bounded.end());
+	}
+	has_budgeted_column_ = !budgeted_columns_.empty();
+	arena_.Reconcile();	 // spec 099 D1: the columns' per-chunk arrays, a fixed column's payload; may refuse
 	configured_ = true;
+}
+
+idx_t RowStager::HeldBytes() const {
+	return arena_.HeldBytes();
 }
 
 void RowStager::BeginChunk(const std::vector<Vector *> &targets) {
@@ -716,9 +742,10 @@ void RowStager::FinalizeChunk(idx_t row_count) {
 		// Which kernel is a property of the column, resolved with the append arm
 		// after COLMETADATA, so this is one switch on one invariant value and the
 		// kernel's own loop carries no dispatch at all.
-		// A hierarchyid the server sent is refused if it cannot be read (no notes): its own values always can.
+		// A hierarchyid or vector the server sent is refused if it cannot be read (no notes): its own values
+		// always can.
 		FinalizeStagedColumn(ops_[c].kernel, st, row_count, meta, *targets_[c], &variant_notes_[c], &spatial_notes_[c],
-							 nullptr);
+							 nullptr, nullptr);
 		if (out_of_range_counted) {
 			const ValidityMask &kernel_nulls = FlatVector::Validity(*targets_[c]);
 			chunk_out_of_range_[c] = kernel_nulls.CannotHaveNull() ? 0 : row_count - kernel_nulls.CountValid(row_count);
@@ -736,6 +763,7 @@ void RowStager::FinalizeChunk(idx_t row_count) {
 		PublishStagedValidity(st, row_count, *targets_[c]);
 	}
 	arena_.EndChunk();
+	arena_.Reconcile();	 // spec 099 D1: a column the watermark shrank gives its bytes back
 }
 
 //! Is every value the same? Callers reach these only for an all-valid column, so
@@ -806,9 +834,11 @@ bool RowStager::TryEmitConstant(idx_t c, const ColumnStaging &st, const tds::Col
 		return false;
 	}
 	Vector &out = *targets_[c];
-	if (ops_[c].kernel == FinalizeKernel::Variant || ops_[c].kernel == FinalizeKernel::Vector) {
+	if (ops_[c].kernel == FinalizeKernel::Variant || ops_[c].kernel == FinalizeKernel::Vector ||
+		ops_[c].kernel == FinalizeKernel::Json || ops_[c].kernel == FinalizeKernel::Xml) {
 		// A VARIANT vector is lists and a blob, a FLOAT[n] an array: their kernels build them whole, NULLs
-		// included (spec 093 T1, T3).
+		// included (spec 093 T1, T3); a json column's kernel builds a JSON or a VARIANT (spec 086 PR 6), an xml
+		// column's renders each value and counts the malformed ones (spec 086 PR 4).
 		return false;
 	}
 
@@ -908,6 +938,8 @@ void RowStager::DecodeFirstValue(idx_t c, const ColumnStaging &st, const tds::Co
 		break;
 	case FinalizeKernel::Variant:  // never constant (TryEmitConstant)
 	case FinalizeKernel::Vector:
+	case FinalizeKernel::Json:
+	case FinalizeKernel::Xml:
 	case FinalizeKernel::None:
 	case FinalizeKernel::Text:
 		break;

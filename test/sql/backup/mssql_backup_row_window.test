@@ -1,0 +1,105 @@
+# name: test/sql/backup/mssql_backup_row_window.test
+# description: Spec 090 PR 4b: ROW-compressed tables recovered -- CD records redone in their stored form, undone by their CD keys (E26)
+# group: [mssql]
+#
+# test/data/backup/row_window (test/backup/gen/row_window.sql, SQL Server 2025; made by test/data/backup/generate.sh):
+# a full written into a FIFO held inside its last data pass, where row_window_hold.sql committed changes to ROW-compressed
+# tables -- updates of one and three columns and to NULL, ghosting deletes, a row inserted into its ghost's slot, a
+# rolled-back transaction, page splits, a heap's rows forwarded (a CD record of type 4, the row a stub of type 2), grown
+# again and shortened -- and row_window_open.sql's transaction, open past the backup's end, changed every table again:
+# updates, deletes, inserts and key updates on undo_keys' 22 key forms, split moves, forwarded rows. Then
+# row_window_after, a full taken once that transaction rolled back, nothing changed since: the RESTORE's rows
+# (compare_rows.sh RECOVERY checks them against the RESTORE itself). Before PR 4b every one of these tables was guarded
+# (ROW compression) and read as copied.
+
+require mssql
+
+statement ok
+SET VARIABLE copy = 'test/data/backup/row_window/row_window_full.bak'
+
+statement ok
+SET VARIABLE after = 'test/data/backup/row_window/row_window_after.bak'
+
+# A table recovered from the full against the full taken after: the rows (with _mssql_rid: a heap's physloc, a
+# clustered row's key) only the recovered table has, and those only the after-full has.
+statement ok
+CREATE MACRO row_diff(t) AS TABLE
+SELECT
+	(SELECT count(*) FROM (SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, recovery := true)
+		EXCEPT ALL SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('after'), 'dbo', t))) AS extra,
+	(SELECT count(*) FROM (SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('after'), 'dbo', t)
+		EXCEPT ALL SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, recovery := true))) AS missing
+
+# As copied, the full holds neither the window's committed changes nor the open transaction's undone: the rows redo and
+# undo give that the copy lacks.
+statement ok
+CREATE MACRO copy_lacks(t) AS TABLE
+SELECT count(*) AS lacks FROM (FROM mssql_backup_scan(getvariable('after'), 'dbo', t)
+	EXCEPT ALL FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, fuzzy := 'ignore'))
+
+# Every table ROW-compressed, and every one recovered: none guarded, none named unrecoverable.
+query III
+SELECT count(*), count(*) FILTER (WHERE compression = 'row'), count(*) FILTER (WHERE fuzzy_status = 'recovered')
+FROM mssql_backup_tables(getvariable('copy'), recovery := true) WHERE type = 'U' AND table_name <> 'filler'
+----
+26	26	26
+
+query IIII
+SELECT 'r_c', * FROM row_diff('r_c'), copy_lacks('r_c')
+UNION ALL SELECT 'r_vk', * FROM row_diff('r_vk'), copy_lacks('r_vk')
+UNION ALL SELECT 'r_u', * FROM row_diff('r_u'), copy_lacks('r_u')
+UNION ALL SELECT 'r_split', * FROM row_diff('r_split'), copy_lacks('r_split')
+UNION ALL SELECT 'r_h', * FROM row_diff('r_h'), copy_lacks('r_h')
+ORDER BY 1
+----
+r_c	0	0	302
+r_h	0	0	160
+r_split	0	0	40
+r_u	0	0	11
+r_vk	0	0	103
+
+query IIII
+SELECT 'k_binary', * FROM row_diff('k_binary'), copy_lacks('k_binary')
+UNION ALL SELECT 'k_bits', * FROM row_diff('k_bits'), copy_lacks('k_bits')
+UNION ALL SELECT 'k_char', * FROM row_diff('k_char'), copy_lacks('k_char')
+UNION ALL SELECT 'k_date', * FROM row_diff('k_date'), copy_lacks('k_date')
+UNION ALL SELECT 'k_datetime', * FROM row_diff('k_datetime'), copy_lacks('k_datetime')
+UNION ALL SELECT 'k_datetime2', * FROM row_diff('k_datetime2'), copy_lacks('k_datetime2')
+UNION ALL SELECT 'k_datetimeoffset', * FROM row_diff('k_datetimeoffset'), copy_lacks('k_datetimeoffset')
+UNION ALL SELECT 'k_decimal', * FROM row_diff('k_decimal'), copy_lacks('k_decimal')
+UNION ALL SELECT 'k_descending', * FROM row_diff('k_descending'), copy_lacks('k_descending')
+UNION ALL SELECT 'k_float', * FROM row_diff('k_float'), copy_lacks('k_float')
+UNION ALL SELECT 'k_guid', * FROM row_diff('k_guid'), copy_lacks('k_guid')
+UNION ALL SELECT 'k_hierarchyid', * FROM row_diff('k_hierarchyid'), copy_lacks('k_hierarchyid')
+UNION ALL SELECT 'k_mixed', * FROM row_diff('k_mixed'), copy_lacks('k_mixed')
+UNION ALL SELECT 'k_money', * FROM row_diff('k_money'), copy_lacks('k_money')
+UNION ALL SELECT 'k_nullable', * FROM row_diff('k_nullable'), copy_lacks('k_nullable')
+UNION ALL SELECT 'k_nvarchar', * FROM row_diff('k_nvarchar'), copy_lacks('k_nvarchar')
+UNION ALL SELECT 'k_smalldatetime', * FROM row_diff('k_smalldatetime'), copy_lacks('k_smalldatetime')
+UNION ALL SELECT 'k_time', * FROM row_diff('k_time'), copy_lacks('k_time')
+UNION ALL SELECT 'k_uniquifier_var', * FROM row_diff('k_uniquifier_var'), copy_lacks('k_uniquifier_var')
+UNION ALL SELECT 'k_varbinary', * FROM row_diff('k_varbinary'), copy_lacks('k_varbinary')
+UNION ALL SELECT 'k_varchar', * FROM row_diff('k_varchar'), copy_lacks('k_varchar')
+ORDER BY 1
+----
+k_binary	0	0	12
+k_bits	0	0	12
+k_char	0	0	13
+k_date	0	0	12
+k_datetime	0	0	12
+k_datetime2	0	0	12
+k_datetimeoffset	0	0	12
+k_decimal	0	0	12
+k_descending	0	0	12
+k_float	0	0	12
+k_guid	0	0	12
+k_hierarchyid	0	0	12
+k_mixed	0	0	12
+k_money	0	0	12
+k_nullable	0	0	12
+k_nvarchar	0	0	12
+k_smalldatetime	0	0	12
+k_time	0	0	12
+k_uniquifier_var	0	0	12
+k_varbinary	0	0	12
+k_varchar	0	0	13

@@ -112,7 +112,34 @@ build_harness() {  # $1=name $2=harness.cc ; remaining = library objects
 	[[ -n "${SIMDUTF_INC}" ]] && simd=("${SIMDUTF_OBJ}")
 	echo ">> linking ${name}"
 	"${CXX}" ${CXXFLAGS} ${INC} ${SIMDUTF_INC} \
-		"${HERE}/${hcc}" "$@" ${simd[@]+"${simd[@]}"} ${FUZZ_ENGINE} -o "${OUT}/${name}"
+		"${HERE}/${hcc}" "$@" ${simd[@]+"${simd[@]}"} ${LINK_LIBS} ${FUZZ_ENGINE} -o "${OUT}/${name}"
+}
+LINK_LIBS=""
+
+# --- OpenSSL (the backup reader's decryption, spec 087) ----------------------
+# libcrypto, not instrumented (it is fuzzed upstream): OPENSSL_PREFIX (an install with include/ and
+# lib/libcrypto.a -- the Makefile passes vcpkg's from a release build), else pkg-config's libcrypto (the CI
+# images install libssl-dev). Asked for only by the backup harnesses, whose container reader decrypts.
+ensure_openssl() {
+	[[ -n "${OPENSSL_READY:-}" ]] && return 0
+	if [[ -n "${OPENSSL_PREFIX:-}" ]]; then
+		[[ -f "${OPENSSL_PREFIX}/lib/libcrypto.a" ]] || {
+			echo "ERROR: OPENSSL_PREFIX=${OPENSSL_PREFIX} has no lib/libcrypto.a" >&2
+			exit 1
+		}
+		INC="${INC} -I${OPENSSL_PREFIX}/include"
+		LINK_LIBS="${LINK_LIBS} ${OPENSSL_PREFIX}/lib/libcrypto.a"
+		# A static libcrypto needs the thread library on Linux.
+		[[ "$(uname -s)" == "Linux" ]] && LINK_LIBS="${LINK_LIBS} -lpthread -ldl"
+	elif pkg-config --exists libcrypto 2>/dev/null; then
+		INC="${INC} $(pkg-config --cflags libcrypto)"
+		LINK_LIBS="${LINK_LIBS} $(pkg-config --libs libcrypto)"
+	else
+		echo "ERROR: the backup harnesses need OpenSSL's libcrypto (spec 087): install libssl-dev, or set" >&2
+		echo "       OPENSSL_PREFIX to an install holding include/ and lib/libcrypto.a." >&2
+		exit 1
+	fi
+	OPENSSL_READY=1
 }
 
 # TARGETS selects which harnesses to build (default: all). Lets CI / run.sh /
@@ -130,7 +157,7 @@ TARGETS="${TARGETS:-browser_response tds_tokens utf16 envchange_txn login_respon
 # whole space-separated words, so a stray separator or a typo would otherwise build fewer harnesses
 # than asked, green.
 TARGETS="$(printf '%s %s' "${TARGETS}" "${TARGETS_EXTRA:-}" | tr ',\n\r\t' '    ')"
-KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci variant_envelope vector hierarchyid ssclrt "
+KNOWN_TARGETS=" browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode row_stager backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml "
 for t in ${TARGETS}; do
 	if [[ "${KNOWN_TARGETS}" != *" ${t} "* ]]; then
 		echo "ERROR: unknown fuzz target '${t}' in TARGETS / TARGETS_EXTRA (known:${KNOWN_TARGETS})" >&2
@@ -189,6 +216,21 @@ if want variant_envelope; then
 	build_harness fuzz_variant_envelope fuzz_variant_envelope.cc ${VE_OBJS}
 fi
 
+if want backup_cs_segment; then
+	# Spec 088 task 2: a columnstore segment's RLE and bit-pack kernels (DuckDB-free).
+	CS_SEGMENT_OBJS="$(compile_objs backup_cs_segment "${REPO}/src/backup/columnstore/cs_segment.cpp" "${REPO}/src/backup/backup_bytes.cpp")"
+	build_harness fuzz_backup_cs_segment fuzz_backup_cs_segment.cc ${CS_SEGMENT_OBJS}
+fi
+if want backup_cs_dictionary; then
+	# Spec 088 task 4: a columnstore's string dictionaries -- plain and Huffman pages (DuckDB-free).
+	CS_DICTIONARY_OBJS="$(compile_objs backup_cs_dictionary "${REPO}/src/backup/columnstore/cs_dictionary.cpp" "${REPO}/src/backup/backup_bytes.cpp")"
+	build_harness fuzz_backup_cs_dictionary fuzz_backup_cs_dictionary.cc ${CS_DICTIONARY_OBJS}
+fi
+if want backup_cs_vld; then
+	# Spec 088 task 5: a columnstore segment of encoding 5 -- VLD pages, canonical ones (DuckDB-free).
+	CS_VLD_OBJS="$(compile_objs backup_cs_vld "${REPO}/src/backup/columnstore/cs_vld.cpp" "${REPO}/src/backup/columnstore/cs_values.cpp" "${REPO}/src/backup/backup_xpress.cpp" "${REPO}/src/backup/backup_bytes.cpp")"
+	build_harness fuzz_backup_cs_vld fuzz_backup_cs_vld.cc ${CS_VLD_OBJS}
+fi
 # 5b''. A geometry / geography value's MS-SSCLRT bytes as ISO WKB (spec 093 T5, D6): one source,
 #       DuckDB-free. Not a default target either; the weekly run fuzzes it through
 #       .clusterfuzzlite/extra_targets.
@@ -196,11 +238,28 @@ if want ssclrt; then
 	SSCLRT_OBJS="$(compile_objs ssclrt "${REPO}/src/codec/clr/ssclrt_wkb.cpp")"
 	build_harness fuzz_ssclrt fuzz_ssclrt.cc ${SSCLRT_OBJS}
 fi
+if want ssclrt_write; then
+	# Spec 093 T6: the write kernel, checked against the read kernel it must feed.
+	SSCLRT_WRITE_OBJS="$(compile_objs ssclrt_write "${REPO}/src/codec/clr/ssclrt_write.cpp" "${REPO}/src/codec/clr/ssclrt_wkb.cpp")"
+	build_harness fuzz_ssclrt_write fuzz_ssclrt_write.cc ${SSCLRT_WRITE_OBJS}
+fi
 # 5b'''. A hierarchyid's bit string as its ToString() text (spec 093 T4, D5): one source, DuckDB-free.
 #       Not a default target either; the weekly run fuzzes it through .clusterfuzzlite/extra_targets.
 if want hierarchyid; then
 	HID_OBJS="$(compile_objs hid "${REPO}/src/codec/clr/hierarchyid.cpp")"
 	build_harness fuzz_hierarchyid fuzz_hierarchyid.cc ${HID_OBJS}
+fi
+
+# 5b''''''. An xml value's stored MS-BINXML form as its server text (spec 086 PR 4): one source, DuckDB-free.
+if want binxml; then
+	BINXML_OBJS="$(compile_objs binxml "${REPO}/src/codec/xml/binxml.cpp")"
+	build_harness fuzz_binxml fuzz_binxml.cc ${BINXML_OBJS}
+fi
+
+# 5b'''''. SQL Server 2025's stored json value as its server text (spec 086 PR 6): one source, DuckDB-free.
+if want json_binary; then
+	JSON_OBJS="$(compile_objs json "${REPO}/src/codec/json/json_binary.cpp")"
+	build_harness fuzz_json_binary fuzz_json_binary.cc ${JSON_OBJS}
 fi
 # 5b''''. A SQL Server vector(n) value (spec 093 T3): its bytes and its JSON text, standalone like
 #       variant_envelope. The text parse is DuckDB's fast_float (namespace duckdb_fast_float), header-only:
@@ -243,6 +302,7 @@ BACKUP_SRCS=(
 	"${BACKUP}/backup_mtf.cpp"
 	"${BACKUP}/backup_set.cpp"
 	"${BACKUP}/backup_container.cpp"
+	"${BACKUP}/backup_crypto.cpp"
 	"${BACKUP}/backup_xpress.cpp"
 	"${BACKUP}/backup_page_index.cpp"
 	"${BACKUP}/backup_pass_search.cpp"
@@ -251,9 +311,11 @@ BACKUP_SRCS=(
 )
 # The catalog reader (PR 2b): pages, records, IAM chains, the boot page (its collation lookup takes
 # spec 091's generated tables), the system base tables, sql_variant, LOB trees, the model; and the CD
-# records (spec 086), which the system-table reader takes as the scan does (a compressed system table).
+# records (spec 086), which the system-table reader takes as the scan does (a compressed system table); and a
+# clustered columnstore's catalog (spec 088), which the model describes a CCI's rowgroups by.
 BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_cd_record.cpp"
+	"${BACKUP}/backup_cd_writer.cpp"
 	"${BACKUP}/backup_page.cpp"
 	"${BACKUP}/backup_boot.cpp"
 	"${BACKUP}/backup_collation.cpp"
@@ -263,21 +325,30 @@ BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_sql_variant.cpp"
 	"${BACKUP}/backup_lob.cpp"
 	"${BACKUP}/backup_catalog_model.cpp"
+	"${BACKUP}/columnstore/cs_catalog.cpp"
 )
 # Values stored off row (PR 3): the walker above and the `_mssql_lob` map.
 BACKUP_LOB_SRCS=("${BACKUP}/backup_lob_map.cpp")
 # The log tail (spec 085 PR 5): its blocks and records, and D11's summary of them.
-BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_fuzzy.cpp")
+BACKUP_LOG_SRCS=("${BACKUP}/backup_log_tail.cpp" "${BACKUP}/backup_log_map.cpp" "${BACKUP}/backup_fuzzy.cpp")
 BACKUP_OBJS=""
 if want backup_mtf || want backup_container || want backup_xpress || want backup_page || want backup_catalog ||
-	want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci; then
+	want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_recovery ||
+	want backup_page_ci || want backup_pvk || want backup_keyblob || want backup_enc_chain || want backup_cs_container; then
+	ensure_openssl
 	BACKUP_OBJS="$(compile_objs backup "${BACKUP_SRCS[@]}")"
 fi
 want backup_mtf && build_harness fuzz_backup_mtf fuzz_backup_mtf.cc ${BACKUP_OBJS}
 want backup_container && build_harness fuzz_backup_container fuzz_backup_container.cc ${BACKUP_OBJS}
 want backup_xpress && build_harness fuzz_backup_xpress fuzz_backup_xpress.cc ${BACKUP_OBJS}
 want backup_page && build_harness fuzz_backup_page fuzz_backup_page.cc ${BACKUP_OBJS}
-if want backup_catalog || want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci; then
+# Spec 087 (task 8): a PVK private key, a PLAINTEXTKEYBLOB, an encrypted container (backup encryption, a TDE
+# database's compressed backup).
+want backup_pvk && build_harness fuzz_backup_pvk fuzz_backup_pvk.cc ${BACKUP_OBJS}
+want backup_keyblob && build_harness fuzz_backup_keyblob fuzz_backup_keyblob.cc ${BACKUP_OBJS}
+want backup_enc_chain && build_harness fuzz_backup_enc_chain fuzz_backup_enc_chain.cc ${BACKUP_OBJS}
+if want backup_catalog || want backup_record || want backup_lob || want backup_cd || want backup_log || want backup_page_ci ||
+	want backup_cs_container || want backup_recovery; then
 	BACKUP_CATALOG_OBJS="$(compile_objs backup_catalog "${BACKUP_CATALOG_SRCS[@]}")"
 fi
 want backup_catalog && build_harness fuzz_backup_catalog fuzz_backup_catalog.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
@@ -288,14 +359,30 @@ if want backup_lob; then
 	BACKUP_LOB_OBJS="$(compile_objs backup_lob "${BACKUP_LOB_SRCS[@]}")"
 	build_harness fuzz_backup_lob fuzz_backup_lob.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOB_OBJS}
 fi
+# A columnstore blob's container (spec 088, the review of #705's B4): UnwrapBlob -- its frame table, MS-XCA or raw
+# frames -- and a segment's head read through a blob (ReadSegmentHead, the review of #750). cs_container.cpp's other
+# functions read pages and LOB trees: linked with the catalog's objects, and the segment's and VLD's for the head.
+if want backup_cs_container; then
+	CS_CONTAINER_OBJS="$(compile_objs backup_cs_container "${REPO}/src/backup/columnstore/cs_container.cpp" \
+		"${REPO}/src/backup/columnstore/cs_segment.cpp" "${REPO}/src/backup/columnstore/cs_vld.cpp" \
+		"${REPO}/src/backup/columnstore/cs_values.cpp")"
+	build_harness fuzz_backup_cs_container fuzz_backup_cs_container.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${CS_CONTAINER_OBJS}
+fi
 # ROW-compressed records (spec 086 PR 1): ReadCdRecord, CdRow::Read, DecodeCompressedUnicode, DecodeVardecimal.
 # (backup_cd_record.cpp is among the catalog's sources: the system-table reader takes CD records too.)
 want backup_cd && build_harness fuzz_backup_cd fuzz_backup_cd.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS}
 # The log tail (spec 085 PR 5): ParseLogBlock, RestoreSectorParity, RowLogElements, LogTailCursor,
 # SummarizeLogTail.
-if want backup_log; then
+if want backup_log || want backup_recovery; then
 	BACKUP_LOG_OBJS="$(compile_objs backup_log "${BACKUP_LOG_SRCS[@]}")"
-	build_harness fuzz_backup_log fuzz_backup_log.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOG_OBJS}
+fi
+want backup_log && build_harness fuzz_backup_log fuzz_backup_log.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOG_OBJS}
+# Spec 090's restore mode: RecoveredPage (FromCopy, Render, StoredRecordLength) and one row record redone or undone
+# over it (RedoRowRecord, UndoRowRecord).
+if want backup_recovery; then
+	BACKUP_RECOVERY_OBJS="$(compile_objs backup_recovery "${BACKUP}/backup_recovery.cpp")"
+	build_harness fuzz_backup_recovery fuzz_backup_recovery.cc ${BACKUP_OBJS} ${BACKUP_CATALOG_OBJS} ${BACKUP_LOG_OBJS} \
+		${BACKUP_RECOVERY_OBJS}
 fi
 
 # PAGE compression (spec 086 PR 2): ReadPageCompression, and CdRow::Read with a page's compression information.
@@ -415,8 +502,8 @@ fi
 
 # --- seed corpora + dictionary (OSS-Fuzz packages these next to the binary) ---
 for t in browser_response tds_tokens utf16 envchange_txn login_response code_page bcp_encode \
-	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_page_ci \
-	variant_envelope vector hierarchyid ssclrt; do
+	backup_mtf backup_container backup_xpress backup_page backup_catalog backup_record backup_lob backup_cd backup_log backup_recovery backup_page_ci \
+	backup_pvk backup_keyblob backup_enc_chain backup_cs_segment backup_cs_dictionary backup_cs_vld backup_cs_container variant_envelope vector hierarchyid ssclrt ssclrt_write json_binary binxml; do
 	# Only the corpora of the targets this build makes: OSS-Fuzz pairs a zip with its binary.
 	want "${t}" || continue
 	if [[ -d "${HERE}/corpus/${t}" ]]; then

@@ -171,6 +171,21 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     # could never fire. It has to be read inside the else.
     if run_attempt; then
         echo "DuckDB submodule checked out on attempt ${attempt}"
+        # duckdb-ext-common: header-only contracts (spec 087 D12: secret_compute.hpp), a small repository --
+        # fetched beside DuckDB by every job that builds the extension, which fails to compile without it.
+        ext_ok=0
+        for ext_attempt in 1 2 3; do
+            if git submodule update --init --depth 1 duckdb-ext-common; then
+                ext_ok=1
+                break
+            fi
+            echo "::warning::duckdb-ext-common submodule checkout failed (attempt ${ext_attempt}/3)"
+            sleep $((ext_attempt * 10))
+        done
+        if [ "$ext_ok" -ne 1 ]; then
+            echo "::error::duckdb-ext-common submodule checkout failed after 3 attempts"
+            exit 1
+        fi
         # A pin on a DuckDB release tag is built AS that release (see
         # duckdb_release_tag.sh): every later step of the job, cmake included,
         # sees OVERRIDE_GIT_DESCRIBE. Local tags only: the clone above is full

@@ -22,13 +22,45 @@ OUT="${HERE}" VERSION="${VERSION}" FIXTURES=samples "${HERE}/../../backup/gen/ge
 OUT="${HERE}/switch_in" VERSION="${VERSION}" FIXTURES=switch_in "${HERE}/../../backup/gen/generate.sh"
 # One transaction held open across a full and a differential (spec 085 PR 5: D11's status, the log functions).
 OUT="${HERE}/open_tail" VERSION="${VERSION}" FIXTURES=open_tail "${HERE}/../../backup/gen/generate.sh"
+# A transaction open across a full on tables of every clustered key form: undo by key (spec 090 PR 4a, E27).
+OUT="${HERE}/undo_keys" VERSION="${VERSION}" FIXTURES=undo_keys "${HERE}/../../backup/gen/generate.sh"
+# Log backups whose log holds bulk-logged changes: a data stream in a log backup (E25).
+OUT="${HERE}/bulk_logged" VERSION="${VERSION}" FIXTURES=bulk_logged "${HERE}/../../backup/gen/generate.sh"
 # A full restored over its database between two fulls: a history break (review of #612).
 OUT="${HERE}/history_break" VERSION="${VERSION}" FIXTURES=history_break "${HERE}/../../backup/gen/generate.sh"
 # CLR columns of every storage form: a Format.Native user type stored at a fixed offset as binary (spec 093).
 OUT="${HERE}/clr" VERSION="${VERSION}" FIXTURES=clr "${HERE}/../../backup/gen/generate.sh"
 # The CLR system types in every storage form, read by the TDS path's kernels (spec 093 T8).
 OUT="${HERE}/clr_types" VERSION="${VERSION}" FIXTURES=clr_types "${HERE}/../../backup/gen/generate.sh"
+# Sparse columns: the record's sparse vector, every type, ALTER ... ADD / DROP SPARSE, a column set (spec 086 PR 3).
+OUT="${HERE}/sparse" VERSION="${VERSION}" FIXTURES=sparse "${HERE}/../../backup/gen/generate.sh"
 # Changes at known points of a backup's copy, the backup written into a FIFO (review of #591: D11's status).
-OUT="${HERE}/tail_window" VERSION="${VERSION}" FIXTURES=tail_window "${HERE}/../../backup/gen/generate.sh"
+# Committed, so it must have caught its window (the lane's, regenerated, is compared as fuzzy whatever it
+# caught): generate.sh fails rather than write one that did not.
+OUT="${HERE}/tail_window" VERSION="${VERSION}" FIXTURES=tail_window TAIL_WINDOW_REQUIRED=1 \
+	"${HERE}/../../backup/gen/generate.sh"
+# sql_variant of every base type in every storage form, a full and a differential (spec 093 T8b).
+OUT="${HERE}/variant" VERSION="${VERSION}" FIXTURES=variant "${HERE}/../../backup/gen/generate.sh"
+# datetime2(7) at TIMESTAMP_NS's edges and datetime2's, a temporal table, a full and a differential (spec 093 T8c).
+OUT="${HERE}/datetime2" VERSION="${VERSION}" FIXTURES=datetime2 "${HERE}/../../backup/gen/generate.sh"
+# SQL Server 2025's vector, float32 and float16, in every storage form, a full and a differential (spec 093 T8d).
+OUT="${HERE}/vector" VERSION="${VERSION}" FIXTURES=vector "${HERE}/../../backup/gen/generate.sh"
+# Spec 087 task 9: an encrypted backup and a TDE database's backups (uncompressed, compressed, and encrypted
+# too), by test-only certificates committed with their keys (encryption_samples.sql names their password).
+OUT="${HERE}/encryption" VERSION="${VERSION}" FIXTURES=encryption_samples "${HERE}/../../backup/gen/generate.sh"
+# SQL Server 2025's json type: the E9 corpora in every storage form, changed in place, a full and a differential
+# (spec 086 PR 6).
+OUT="${HERE}/json" VERSION="${VERSION}" FIXTURES=json "${HERE}/../../backup/gen/generate.sh"
+# xml in its stored MS-BINXML form: untyped and typed (a schema collection), every storage form, changed in place, a
+# full and a differential (spec 086 PR 4).
+OUT="${HERE}/xml" VERSION="${VERSION}" FIXTURES=xml "${HERE}/../../backup/gen/generate.sh"
+# Clustered columnstore tables changed in a backup's tail, held as ddl_window's: restore mode recovers their delta
+# stores, a REORGANIZE's and a bulk load's segments, an open transaction's rows (spec 090 PR 4).
+OUT="${HERE}/columnstore_window" VERSION="${VERSION}" FIXTURES=columnstore_window "${HERE}/../../backup/gen/generate.sh"
+# ROW-compressed tables changed in a backup's tail and by a transaction open at its end (spec 090 PR 4b, E26).
+OUT="${HERE}/row_window" VERSION="${VERSION}" FIXTURES=row_window "${HERE}/../../backup/gen/generate.sh"
+# One database changed point by point under FULL recovery, a log backup at every point and a differential at some,
+# transactions open across points: the change feed's chain (spec 089 PR 1a; spec 090's chain mode reads its logs).
+OUT="${HERE}/chain" VERSION="${VERSION}" FIXTURES=chain "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

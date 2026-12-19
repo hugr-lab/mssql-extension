@@ -1,693 +1,890 @@
-# Spec 089: what an incremental importer needs from the reader
+# Spec 089: a backup chain into a lake -- the change feed and its applier
 
-Status: **draft**, 2026-11-05. Not started. Depends on spec 085; uses 086–088 where a table needs
-them. Series overview: `../README.md`. Markers and source abbreviations as in 085 (DuckLake as
-`DL/`, DuckDB as `DD/`); the owner's decisions as DQ-nn
-([decisions.md](../085-backup-reader-core/decisions.md)).
-This spec is the authority on the names and shapes mssql-ducklake consumes (its README says so);
-022 §D4 and 023 §D2 were reconciled with it.
+Status: **revised**, 2026-12-17 (owner, DQ-53). Not started. Replaces the draft of 2026-11-05 (the
+lake-mode reader and the Parquet export), which DQ-52 had already cut down; that draft is in git history
+(the parent of this revision) and § From the 2026-11-05 draft says what became of each part. Depends on
+085, 088 and 090 (restore mode built; chain mode planned there). Markers and source abbreviations as in
+085 (DuckLake as `DL/`, DuckDB as `DD/`); the owner's decisions as DQ-nn
+([decisions.md](../085-backup-reader-core/decisions.md)). Reviewed on #802 (oluies, 2026-12-17): its twelve
+findings are folded in, each marked "review of #802"; so are those of its second and third reviews (2026-12-18),
+marked "second review of #802" and "third review of #802".
 
-## Problem
+## Summary
 
-The owner's operating model (R§6.2): **the lake is the base state.** A full backup is imported once;
-every later file (a differential, a periodic new full, later a log backup) is applied on top of the
-lake **without reading the full backup or any earlier file**. E1 proved it in Python: 18 applied files
-and 3 fresh imports over 5 chains, every state equal to the server row for row, lakes reached by
-different routes byte-identical (E1 short answer). E2 (R1–R11) and E6 corrected and extended the
-rules.
+A SQL Server database is mirrored into a DuckLake from its backup files alone: a full, then its
+differentials and log backups, then the next full, and so on. Each applied file becomes one lake snapshot
+holding what `RESTORE … WITH RECOVERY` gives at that file's end. So the lake lags the source by one backup
+interval, and with log backups every 15 minutes it is a mirror at 15-minute steps. The lake follows the
+source's schema changes, and a table can keep rows the source purges.
 
-The importer is mssql-ducklake. The reader must give it everything those rules need while knowing
-nothing about the lake (research-ducklake-import §8: "mssql knows no lake"). This spec defines that
-contract: chain metadata, the changed and freed pages with each page's previous owner,
-allocation-page state, the catalog mirror, the LOB fragment maps, and a Parquet export. The recovery
-of a loaded file's log tail, and the pending and stale pages it produces, are spec 090; this spec
-leaves the hooks.
+The work splits in two:
 
-## What the importer needs (the rules, with their evidence)
+- **The change feed (the reader).** Between any two versions of an attached backup history, the reader
+  gives the schema changes, then each table's row changes. That is DQ-47 / DQ-48 / DQ-52, mostly built
+  (085 PR 4c, 090 restore mode). This spec adds what the feed still lacks for an importer: changes over
+  recovered states, clustered columnstore tables, a list of the tables that changed, each table's keys,
+  and rows that only moved.
+- **The applier (new).** `CALL mssql_backup_apply('src', 'lake')` applies the feed to an attached
+  DuckLake, one DuckLake transaction per source version, through DuckDB's own SQL (DDL, `DELETE`,
+  `MERGE`). It keeps its registry in the lake and handles per-table modes (`mirror`, `accumulate`,
+  `retain`, DQ-49), a history log of row versions, the initial load, reloads, retries and retention.
 
-| # | need | rule | evidence |
-|---|---|---|---|
-| 1 | refuse a wrong chain before anything else | a differential's `DifferentialBaseGUID` = the lake's base full; files ordered by **CheckpointLSN**, not FirstLSN; a non-COPY_ONLY full is the new base and must be applied before its differentials | E1 rule 1 (forcing D3 onto a lake that skipped F1 corrupted 3 tables); E6§3.4 (a transaction open across two files gives both the same FirstLSN) |
-| 2 | the changed pages | live pages with `m_lsn > W`, W = min(FirstLSN, CheckpointLSN) of the last applied file; never LastLSN | E1 rule 2; E3§7.5 (a fuzzy full's stale pages carry old LSNs; their newer versions in the next diff lie below the full's LastLSN) |
-| 3 | the freed pages | from PFS, GAM and `Size`, never from the DCM; a freed extent is never copied | E1 rule 3, §4.2 (TRUNCATE left 800 rows behind without it); E2 R1, R2 |
-| 4 | pages of dead allocation units | an AU of type 0 / owner 0 (deferred drop), or gone from the catalog | E2§1.2, R5; E7 s10: without this clause a deferred `TRUNCATE … WITH (PARTITIONS)` leaves all 9,000 rows in the lake (its pages are allocated and absent from the diff; only the AU row tells) |
-| 5 | rows from the right pages only | live (R3), level-0 data pages whose header AU is a table's IN_ROW AU; ghosts, stubs and freed slots skipped | E1 rule 4, §4.4; E2 R3, R4 |
-| 6 | delete by page in the table the base IAM image names, then insert | pages move between tables, so a page is deleted from the table of the AU that owned it in the previous file: freed or reallocated to another AU → its OLD AU's table only; changed inside its AU → that AU's table | E1 rule 5, §4.3; E2 R5 |
-| 7 | the catalog first, from a mirror | base tables with their own locators, updated by the same delete / insert; a differential lacks every unchanged catalog page | E1 rule 6, §4.8; R§6.2 point 5 |
-| 8 | LOBs | the in-row root and a fragment map with each value; a value not wholly in the file rebuilt from its nodes in the file plus the lake's old bytes by node RID; root byte-identical = unchanged; refuse when a node is in neither | E1§5 rule 8 (R§6.2 numbers it 7), §4.5 (reuse by `_mssql_rid` failed 10 of 21 steps); E2 R6, R8 |
-| 9 | allocation-page state | the lake keeps the latest image of every allocation page; its IAM images name the AU that owned each page in the previous file (need 6) | E2 R5 |
-| 10 | deletes by value | every row carries `_mssql_page`; the importer deletes with DuckLake's own `DELETE … WHERE _mssql_page IN (<the table's delete set>)` before the file's new files are registered, and keeps no page LSN or file position anywhere; the export writes in physical order, so a page's rows sit in few files, and the files' min/max on the hex `_mssql_page` prune a delete to them (§ Risks) | owner, 2026-11-05 (R§6.2 "Parquet first", "deletes by value"); research-ducklake-import §5 |
-| 11 | row identity | `_mssql_rid`, `_mssql_page` (085 D8) | R§5, E1§3 |
-| 12 | ownership after a SWITCH | after the mirror update, a lake row whose AU (columnstore: rowset) now resolves through `sysallocunits.ownerid` → `sysrowsets` to another (object, index) moves to that owner; a change of `numpart` alone means nothing. The key is the AU / rowset, not the table, and nothing is stored per row for it: a row's AU is its page's AU in the base IAM image (a SWITCH leaves IAMs unchanged; a delta-store row's too), a compressed columnstore row's rowset is in its rowgroup key (088 D3) | E7§5: with it all 15 differentials of E7 replay exactly; without it the 5 SWITCH variants leave the rows in the old table (after SWITCH + a one-row UPDATE only the 37 rows of the touched page move, 263 stay) |
+The applier lives in this extension (owner, 2026-12-17, DQ-53): almost everything it decides depends on
+the backup reader's model. It talks to the target only through DuckDB's catalog and SQL. DuckLake is the
+first target; Iceberg (Unity Catalog, OneLake) comes in a later version (§ Later versions).
+
+## The operating model
+
+What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
+
+- **The chain is kept** (DQ-52). Every file from the last full to the last log backup stays available.
+  The importer reads P's state from the files, never from the lake (E25 §3).
+- **A version per file** (DQ-48, extended to log backups by 090's chain mode). `ATTACH '<glob>' AS src
+  (TYPE mssql_backup, history true, recovery true)` orders the files into versions;
+  `mssql_backup_refresh('src')` takes in new ones.
+- **A change is between two versions, any two** (DQ-47): `mssql_backup_schema_changes(src,
+  start_version, end_version)`, then `mssql_backup_table_changes(src, schema, table, start_version,
+  end_version)`. A skipped version costs nothing and loses only rows that lived and died inside the step.
+  So **the target's cadence is its own**: every log backup, hourly, or one step to catch up after an
+  outage.
+- **One lake snapshot per applied version**: DDL first, then the rows, then the registry, in one DuckLake
+  transaction (files-as-base § The lake).
+- **Per-table modes** (DQ-49): `mirror` (the default), `accumulate` (deletes not applied), `retain`
+  (deletes older than a threshold not applied). A delete not applied leaves the row archived, out of
+  every later match (D3). TRUNCATE and SWITCH OUT are events, not reloads.
+- **No dirt in the lake** (R§4): the source is read under `recovery`. A table recovery cannot cover
+  follows the `unrecoverable` policy (owner, 2026-11-28: `skip` by default, `as_read`, `strict`).
+
+## What exists (main, d26675d2, 2026-12-17)
+
+| piece | state |
+|---|---|
+| history ATTACH, `mssql_backup_refresh`, `mssql_backup_snapshots`, `AT (VERSION / TIMESTAMP)` | built (085 PR 4c-2); versions are fulls and differentials. **Log backups are left out with a WARNING** (`LogHistorySkipped`, `backup_opened.cpp`). `snapshots` has the checkpoint LSN, the backup set and fork GUIDs, but no first / last LSN or family GUID |
+| `mssql_backup_schema_changes(start, end)`: table / column / view events, `table_reload`, `table_truncated`, `partition_switched_out` | built (085 PR 4c-3, 088 acceptance 8); `recovery :=` since 090 PR 2 |
+| `mssql_backup_table_changes` / `_insertions` / `_deletions(start, end)` | built (085 PR 4c-3): pages written since the older state's checkpoint (`old_checkpoint`), rows paired by `_mssql_rid` (`LoneRows` pairs a row that left its page by its rid). A heap row whose rid changed (a REBUILD, a shrink) is a delete and an insert (DQ-47). **No `recovery :=`**: it compares the copies as they are. **A clustered columnstore is refused by name** ("whose row changes are not listed yet (spec 088 D7)") |
+| restore mode: a full, a full + its differential, DDL in the tail, ROW / PAGE, delta stores, the tuple mover | built (090 PR 1–4c); `recovery` off by default until 090 is done |
+| log backups | read as records only (`mssql_backup_transactions` / `mssql_backup_transaction_records`); **chain mode** (redo across log backups, versions per `.trn`) is 090's, not started |
+| an importer | none. mssql-ducklake 022–024 (PR #56) and 025 (PR #57) were written for the lake-as-base model (deletes by `_mssql_page`, mirrors, allocation images, pending pages) and are superseded by DQ-52 and this spec |
+
+## What other specs plan (not repeated here)
+
+- **090 chain mode** (DQ-52, files-as-base § What changes): log backups as versions, their bulk-logged
+  extents as a page store, redo of every page kind (catalog, page images, allocation), the base selection
+  and the continuity check, the history holding log versions, W on every recovered state. Then `recovery`
+  on by default. Under way since 2026-12-18; its plan goes into spec 090, and its P → Q over redo comes
+  after this spec's PR 1a. This spec needs from it one more thing, stated in D2: within one call of the
+  applier, a version's recovered state is built once, not once per table.
+- **090's remaining guards**: ADR, RCSI and snapshot isolation (version tags), after the release. Until
+  then a database with them on is recovered as any other, its version tags unmeasured (090, said in the
+  user docs): no table is reported `unrecoverable` for them, so the applier's policy does not catch
+  them (§ Risks).
+- **087 E10**: the log tail under TDE (refused today).
+- **Partial / file / filegroup backups**: after 088 (owner, 2026-11-19); a history leaves them out.
+- **DQ-50**: modules (procedures, functions, triggers) and their events in `schema_changes`, with #210.
 
 ## Decisions
 
-- **D1 — the reader never names a lake object.** Lake state reaches it as **files the importer writes**
-  (`base :=`, D10) and scalar parameters (`since_lsn :=`); its outputs are rows and files. Reason:
-  mssql stays lake-agnostic (research-ducklake-import §8), the same reader serves any importer, and a
-  frozen input makes a retry deterministic.
+- **D1 — the reader gives a change feed; the applier owns the lake.** The reader never names a lake
+  object (the old D1, kept). Its outputs are the functions of § The change feed. The applier writes only
+  through DuckDB SQL against an attached catalog, so a target is a catalog type with a profile (D9).
 
-- **D2 — LSNs are `DECIMAL(25,0)`** in `RESTORE HEADERONLY`'s numeric form (`vlf × 10^15 + block ×
-  10^5 + slot`), comparable with `msdb.backupset`; `since_lsn` also accepts `'vlf:block:slot'`.
+- **D2 — the change feed is exact, recovered, and cached per step.** `table_changes` gets
+  `recovery :=` (else the source ATTACH's option) and compares two **recovered** states. Within one base
+  that is 090 restore mode on both sides; over log backups it is 090's chain mode, whose copy-on-write
+  redo gives P and Q at once (files-as-base § The import). The pages compared are those written past
+  **W(P)**, the lower of P's LastLSN and the first LSN of the oldest transaction open at P
+  (files-as-base, E25 §4), not P's checkpoint as today (`old_checkpoint`): a transaction undone in P
+  that commits later leaves its pages at LSNs below P's end. A transaction open at P whose BEGIN the
+  tail does not hold lowers W to the tail's start, `min(FirstLSN, CheckpointLSN)`. LastLSN is the next
+  record's LSN, so a page is compared when its LSN is W or more (PR 1a). W is a field of the recovered
+  version (`RecoveredBackup::watermark`), set here for fulls and differentials (task 1) and by 090's
+  chain mode for log versions. A recovered version is built once per apply step and shared by the
+  step's calls: `changed_tables`, `schema_changes` and every table's `table_changes`. A table that lags
+  behind the step moves from its own P (D8), recovered once per step too. The calls go through 090's
+  `OpenedBackup::Recovered` and `RecoveredTableOf`:
+  - the catalog stage is kept in the opened backup's cache under its estimate (085 D9; 090 D9's spill);
+  - a table's recovered pages are kept only while a statement holds them (090 D11 step 1.5b). So the
+    step holds a table's `RecoveredTable` while that table's own calls run, and `RecoveredTableOf`
+    finds the held one (`live_tables_`). The step holds one table at a time, released before the
+    next, so a large step does not keep every changed table's pages at once (task 1; agreed with
+    090's chain mode, whose copy-on-write P and Q hand out the same type).
 
-- **D3 — the changed set is `m_lsn > since_lsn` on live pages**, where the importer passes W (need 2).
-  Re-processing a page is idempotent (E1 rule 2). Spec 090 adds to it the pending images it applies
-  (kind `pending_applied`) and the pages formatted in the tail or rebuilt (`changed` rows with a
-  reason) (E6§3.1 step 5).
+  A table read as it is (`as_read`, below) compares the pages past P's `min(FirstLSN,
+  CheckpointLSN)`, as files-as-base keeps for copies read without recovery. A table unrecoverable in
+  either state is named in `changed_tables` (`status`, `reason`), and the applier's policy decides. Under `strict` the step is refused. Under `as_read` the table is applied from the
+  copies as they are, and the registry marks its lake state `as_read`. A diff between a recovered state
+  and one as read is not a change set, so both crossings compare by key (D7): the first `as_read` step
+  compares Q as read with the lake's recovered P, and the first step whose Q is recoverable compares
+  recovered Q with the lake's dirt, which heals it. In between the table moves by the feed without
+  recovery, P and Q as read. Only Q is judged for such a table (review of #802).
 
-- **D4 — liveness of a lone differential needs the lake's allocation images.** A differential carries
-  an allocation page only when it was written since the base full (R1; pass 2 always re-copies the
-  extents at pages 0 and 8 of file 1 and at page 0 of every other file, E2§6). E1 read an absent PFS page as "nothing in its interval was freed", which
-  is right for **deleting** (E1§4.2). It is not enough for **reading rows**: a page freed before the
-  base full, whose extent another page keeps in the differential, carries its last write's LSN, which
-  can exceed W when a long transaction pulled the previous file's FirstLSN early, and its PFS page may
-  be absent. Its stale rows would come back. So in lake mode the reader evaluates R3 per interval
-  with the file's allocation page when present, else the lake's latest image of it (unchanged since,
-  by R1), and refuses to read a differential alone without those images. This is E2 R5's reason to
-  keep them. The edge case is reasoned, not observed; a fixture constructs it (task 9).
+- **D3 — the applier's step is two statements per changed table, over a change set classified by
+  key.** The step's net change set is read once into a temporary table and classified (DQ-49, review
+  of #575):
+  - **A table with a key** (D4 (a), (b)): the feed's pairing is set aside. Its removed rows (deletes and
+    `update_preimage`s) and added rows (inserts and `update_postimage`s) are matched by D4's key: a key
+    on both sides is an **update** (a row deleted and inserted again, D3's limit below; a heap row the
+    server moved), a key removed only a **delete**, judged by the mode, a key added only an **insert**.
+    So an update whose key changed is a delete of the old key and an insert of the new one. The feed
+    pairs by rid, and in a heap a slot freed by a delete and filled by an insert in the same step pairs
+    the two rows as an update: kept as one, `accumulate` would overwrite the deleted row. Hence a real
+    `UPDATE … SET pk = …` leaves its old-key version archived in `accumulate` / `retain` (`__history`
+    logs both rows, D10), and a swap or a chain of keys inside one step comes out right in every mode
+    (review of #802).
+  - **A keyless table** (D4 (c)): the feed's pairs, under `rid_moves` (asked for on keyless tables
+    only), are the updates: a pair at one rid updates the lake row at that rid, a **move**
+    (`_mssql_old_rid` set, the values equal) the lake row at its old rid. A lone row is a delete,
+    judged by the mode, or an insert.
+  - **An update whose values are all equal** (every row of a keyed heap a REBUILD or a shrink moved,
+    removed and added again under its key) is dropped from the set: no statement touches its row, and
+    `__history` does not log it. A keyless move stays, for its new rid, and is not logged either (D10).
+  - **A TRUNCATE or a SWITCH OUT** (`table_truncated`, `partition_switched_out`) is applied first, as
+    DQ-49 says. The rows it removed come from the feed, which marks each with its cause, `truncate` or
+    `switch_out` (`_mssql_cause`, § The change feed), by the rule the two events use: a rowset the table
+    kept whose pages a TRUNCATE dropped, of the whole table or of some partitions (`WITH (PARTITIONS …)`;
+    the signal is the rowset's allocation, its IAM chain or its first page another, `Truncated` in
+    `backup_schema_changes.cpp`), and one another table holds in Q. The feed lists **every** row P had in
+    such a rowset as removed, whether or not Q lists the same page ids again: a reload in the same step
+    often gets the freed pages back, and a row of P on such a page must not pair, by rid or by key, with
+    the reload's row that took its place. Q's rows in a truncated rowset are listed as added, none paired
+    (third review of #802). Rowsets, not partition numbers: `table_truncated` numbers partitions in Q
+    and `partition_switched_out` in P, and a SPLIT or MERGE renumbers them. The marked rows are matched
+    to the live rows by key, or by `_mssql_rid` in a keyless table. The partition function is never
+    evaluated in the lake: DuckDB compares a string by its bytes, not under the column's collation, and
+    NULLs (in the leftmost partition, or with a NULL boundary under RANGE RIGHT), RANGE LEFT against
+    RIGHT and a SPLIT or MERGE in the same step would pick other rows, which `mirror` deletes for good
+    (second review of #802). Those rows are deleted in `mirror` and archived otherwise, logged once with
+    their cause (D10), and taken out of the set's removed side. Q's rows there are then inserts, so a
+    table truncated and loaded again with the same keys keeps its purged rows in `accumulate` /
+    `retain`. Two cases the feed does not tell apart:
+    - a row an update moved out of a partition before the partition was switched out in the same step
+      is marked with that partition's rows, so `accumulate` / `retain` archive its old version under the
+      switch, and its new version is an insert;
+    - a partition switched out to a table dropped in the same step (a sliding window's staging table)
+      raises no event: its rowset is no table's in Q, as a rebuilt or merged one's is not, so its rows
+      are plain deletes, archived with no cause, and a reload of their keys in the step is D3's limit.
 
-- **D5 — a differential's catalog = the mirror updated by the file.** The base mirror's rows not on a
-  changed or freed catalog page of the file, plus the rows of the file's changed live catalog pages,
-  decoded by 085's catalog reader into the model the scan uses. The importer applies the same rows to
-  its own mirror from `mssql_backup_catalog(…, since_lsn := W)`. The mirror set is E1§4.8's (the five
-  bootstrap tables, `sysseobjvalues`, `sysclsobjs`) plus `sysobjvalues`, `sysidxstats`, `sysiscols`,
-  the columnstore tables (088) and E7's partitioning tables (`systypedsubobjs`, `syssingleobjrefs`;
-  `sysclsobjs` classes 30 / 31 and `sysobjvalues` valclass 30 are already in) -- the importer's own
-  set, named here, not the reader's listing: since 085 § Security's revision (owner, 2026-11-21, and
-  2026-11-22) `mssql_backup_tables` lists every table of the database, each read whole. Of `sysobjvalues` the mirror
-  takes view definitions, partition boundaries (valclass 30), and computed-column and default
-  definitions, and of `syssingleobjrefs` classes 7, 8, 30 and 31 only; whether a lake keeps module
-  source or `sysowners` is the importer's decision, not the reader's.
-  E7 read the partition model of every maintenance state from full + diff overlays this way (0
-  mismatches over 15 states).
+    `mirror` ends right in both.
 
-- **D6 — LOBs travel with their map.** A virtual column `_mssql_lob BLOB` (opaque, serialized by this code with a leading format
-  byte — DQ-02, decided) holds, per entry: column id, root bytes, the nodes (file, page, slot, offset,
-  length, depth) and, where DQ-01's hybrid keeps them, the raw old bytes — one entry per off-row value of the
-  row (LOB root or row-overflow pointer), its nodes in DFS order as E1 stored them. (DQ-02 decided: bytes, not a typed MAP / LIST; DQ-01: the hybrid.) A value not wholly in the
-  file is resolved in this order:
-  1. its root is byte-identical to a base entry's root → the base value (E2 R8.2; this also covers a
-     REBUILD, whose LOB pages are not rewritten, E2 R6; E7 s11: REBUILD PARTITION too, 24 values);
-  2. otherwise the hybrid walk (E1§4.5): a node whose page is in the file is read from it (a node
-     keeps its page in binary inside the BLOB, and this code compares the decoded page with the
-     file's pages); an absent node is found **by node RID** in the base maps: a leaf yields its byte
-     range of the old value, an internal node is expanded through its old children, each again from
-     the file when present;
-  3. a node in neither → refused by name (table, `_mssql_rid`, column, node RID). Spec 090 instead
-     keeps the old value and its map when the missing node lies on a page its loaded-differential
-     recovery marks stale, and reports that page `stale` with reason `lob` (E6§6.8: dropping the map
-     lost 3 values for good); there is no parameter for it.
+  Then:
+  1. the deletes, by the mode: `DELETE FROM lake.t WHERE <key> IN (…)` for those it applies, and
+     `UPDATE lake.t SET _mssql_deleted_at = <Q's finish time> WHERE <key> IN (…)` for those it keeps;
+  2. `MERGE INTO lake.t USING <updates and inserts> ON <key> WHEN MATCHED THEN UPDATE … WHEN NOT MATCHED
+     THEN INSERT …`.
 
-  **The old value's bytes come from design C (DQ-01, accepted).** The splice in step 2 copies byte
-  ranges of the old **stored** form, so the old bytes must be reproduced exactly. The lake keeps the
-  text, plus the stored bytes (`raw`) wherever `text_exact` is false. `raw` is kept for `xml` /
-  `json` / CLR off-row values only once a fixture shows that a partial update can leave their
-  fragments out of a differential; until then a splice over one is refused by name, as in B. The
-  three designs weighed:
-  - **(A) store the bytes** — E1 rule 8: "Store LOB bytes (or a lossless mapping), not decoded text:
-    the splice re-encodes the old value", which is exact for cp1252 ASCII in E1 and not for code-page
-    bytes a decoder cannot map. Every off-row value is kept twice in the lake (text and bytes): roughly
-    double LOB storage (more for ASCII `nvarchar(max)`, whose UTF-16 bytes are twice its UTF-8 text).
-    Never refuses, covers `xml`, `json` and CLR values, and needs no re-encoder.
-  - **(B) re-encode, guarded per value** — the first draft: the old bytes are re-encoded from the lake's
-    typed value (UTF-16LE, the column's code page, UTF-8, or the bytes of a binary); `text_exact`
-    records at decode time whether that reproduces the stored bytes. A splice over a value whose
-    `text_exact` is false, or of a type whose stored form is not its DuckDB value (`xml` stored as
-    BINXML, `json`, CLR types), is refused by name unless step 1 applies; the table then needs a
-    rebase from a later full. No extra storage; values that do not round-trip — an unpaired surrogate
-    in `nvarchar(max)` (not representable in a valid UTF-8 `VARCHAR`), a code-page byte with no
-    mapping or a best-fit mapping that is not one-to-one, invalid UTF-8 under a UTF-8 collation —
-    block that table's incremental import at their next partial update; a re-encoder bug would be a
-    silent wrong splice, which the guard reduces to the values it checked.
-  - **(C) re-encode, bytes for the exceptions** — 022 D3's `raw BLOB`, chosen: the bytes are stored
-    only when `text_exact` would be false, and for `xml` / `json` / CLR off-row values as above.
-    Never refuses once those fixtures exist; storage grows with the exceptions; two code paths.
+  An update stays an update, so DuckLake keeps the row's `rowid` (row lineage) and its own
+  `table_changes` reports it as one (DQ-49). A keyless table (D4 (c)) matches on `_mssql_rid`, a move on
+  its `_mssql_old_rid`, and the `MERGE` sets the new rid. So a move is an update, never a delete, and an
+  `accumulate` table gets no duplicate.
 
-  `lob.parquet` (D10) carries the value as C keeps it: the text, plus `raw` where kept.
+  **Archived rows take no part in any match** (review of #802). An `accumulate` / `retain` table
+  carries `_mssql_deleted_at TIMESTAMP`, a column for users, unlike DQ-02's opaque ones: NULL in a live
+  row, else the finish time of the backup whose step kept a delete the source made. Every match of the
+  applier (both statements, D4's key check, D7) is restricted to `_mssql_deleted_at IS NULL`. Without
+  it, a key the source purged and later used again, or a heap slot it freed and later filled, would
+  match the archived row, and the `MERGE` would overwrite it. The source's current rows are `WHERE
+  _mssql_deleted_at IS NULL`. This refines DQ-49, which replaced "the lake's row of that key" in every
+  mode and did not consider a purged key used again. A `mirror` table has no such column: a mode change
+  to `accumulate` / `retain` adds it. One to `mirror` deletes the archived rows (`WHERE _mssql_deleted_at
+  IS NOT NULL`, logged as no change: the source changed nothing) and drops the column; the live rows
+  already equal the source, so no comparison is needed (review of #802).
 
-- **D7 — the chain check is a function, not importer code.** E1 showed a forced wrong-base apply
-  silently corrupts tables; the rule should exist once. `mssql_backup_chain_check` (§ Surface)
-  answers from the file's header fields alone. **The fork check fails closed**, in two cases (023 C1
-  cites this rule):
-  - (a) the file's fork id cannot be read (085 task 3 not done): every apply by LSN is refused, a
-    differential or a full applied incrementally alike. The way out is a full imported as a new base
-    (rebase, DQ-14), which takes no LSN from the lake's chain: a rebase lets fulls in, but
-    differentials stay refused until 085 reads the fork id;
-  - (b) the lake has no fork recorded but the file's can be read: the apply is refused, and a rebase
-    on a full records the fork.
+  **A limit of `accumulate` / `retain`: a row deleted and replaced inside one step reads as an
+  update**, and is overwritten instead of archived. Without the log records nothing tells the two apart:
+  - in a table with a key, a key deleted and inserted again in one step (a purge, then a reload of the
+    same ids before the next backup) is on both sides, so an update (second review of #802);
+  - in a keyless table, a heap slot freed by a delete and filled by an insert pairs the two rows by rid.
+    A row that moved (a REBUILD, a shrink, even onto a page freed in the same step) is paired by its
+    values first (`rid_moves`, § The change feed), so moves do not cause it; a row both moved and
+    changed in one step is a delete and an insert, which archives its old version.
 
-- **D8 — the evidence of deletes is one function.** `mssql_backup_changed_pages` returns the changed
-  pages, the freed runs, and the dead, gone and moved allocation units in one result, each page with
-  the AU that owned it in the previous file (`base_au_id`, from the base IAM images), that AU's
-  owner in the base mirror, and whether lake rows can be on it (`holds_rows`), and each dead, gone or
-  moved AU with its pages in the base IAM image. The importer deletes each page from the table the
-  base mirror names (need 6) and finds a SWITCH's rows (need 12), with no format knowledge of its own.
+  `keep_history` keeps the overwritten row as the update's preimage (D10). `accumulate` / `retain` on a
+  table not in `keep_history` gives a WARNING when configured, naming this and the ways out:
+  `keep_history`, and for a keyless table a unique key at the source. (Over log backups the records would
+  tell a delete and an insert from a modification; using them is not planned.)
 
-- **D9 — Parquet first: an export function in mssql, the commit in mssql-ducklake** (owner, R§6.2;
-  research-ducklake-import §4, §8). `mssql_backup_export` writes the data Parquet itself, in
-  parallel and in physical order unless a sort is passed; it registers nothing. mssql-ducklake turns the
-  returned rows into DuckLake files in one transaction. **The layout is DuckLake's (owner,
-  2026-11-05: follow DuckLake's rules, do not replicate SQL Server):** the files are split by the lake
-  table's DuckLake partition values and written in its DuckLake sort order and file size, all passed in
-  by the importer (§ Surface: `partition_by`, `order_by`, `target_file_size`); SQL Server partitions
-  are only work units. The partition value is computed with the expression DuckLake itself uses
-  (`DuckLakePartitionUtils::ApplyPartitionTransform`), bound in the importing session as for any
-  DuckLake writer and rendered to SQL by the importer. At the pin that expression computes an
-  `epoch_*` transform on a TIMESTAMPTZ's UTC instant and floors TIMESTAMP_NS / TIMESTAMP_TZ_NS to µs
-  (`DL/storage/ducklake_partition_data.cpp:224-255`), so no session setting changes it. The calendar
-  transforms (`year` / `month` / `day` / `hour`) are DuckDB's own functions (`:263-267`): on a
-  TIMESTAMPTZ they are ICU's and follow the session `TimeZone`, and on TIMESTAMP_NS they round to µs
-  (E7§3, measured with DuckDB's functions). The export never derives a partition value of its own.
-  Before the export exists, the v1 is still Parquet first, in plain SQL (R§6.2: "v1 can be plain
-  SQL"): `COPY (SELECT … FROM mssql_backup_scan(…)) TO '….parquet'`, registered with
-  `ducklake_add_data_files`, and DuckLake's own `DELETE … WHERE _mssql_page IN …` for the deletes, as
-  with the export (need 10). That registration gets the importer's bounded retry on a conflict at
-  commit, as its apply does (mssql-ducklake 022 D2.4, 023 D4). Not `INSERT` / `MERGE` into the lake
-  (owner, R§6.2; research-ducklake-import §4.3 rejects that option).
+  The value pairing has a tie of its own, which archives the wrong row rather than none: a row deleted
+  while another is updated to its values archives the other's old values (§ The change feed).
+  `keep_history` logs the same delete, so there only "as of" is right, as multisets.
 
-- **D10 — side inputs are Parquet files under one `base` prefix, read on a side connection.**
-  `base := '<run_path>/<BackupSetGUID>/<run>/base/'` (022 D9's run directory, outside the lake's
-  `DATA_PATH` so that DuckLake's orphan cleanup never sees it: by default its parent +
-  `mssql_backup_runs/<lake id>/`, set explicitly when `DATA_PATH` is a bucket root, whose parent is
-  undefined; any FileSystem path works) holds, by fixed names (each may be a set `name-*.parquet`):
+  The converse comes from comparison rules. SQL Server compares a string key ignoring trailing spaces,
+  and under an insensitive collation case, accents, kana type or width too, and a binary key with the
+  shorter value padded by zero bytes (`0x01 = 0x0100`); the lake matches bytes. So a key updated only in
+  those (`'abc'` → `'ABC'` under a CI collation, `'abc'` → `'abc '`, `0x01` → `0x0100`) is a delete of
+  the old form and an insert of the new one: `mirror` ends right, `accumulate` / `retain` archive the
+  old form, which the source never deleted, and `__history` logs a delete and an insert (second review
+  of #802).
 
-  | file | content | needed for |
-  |---|---|---|
-  | `catalog/<base_table>.parquet` | the mirror rows, as `mssql_backup_catalog` returns them, with `_mssql_page` and `_mssql_rid` | D5, gone AUs, `au_moved`, each base AU's owner (D8) |
-  | `allocation.parquet` | `(file_id, page_id, page_type, page_lsn, au_id, image)`, the latest image of every allocation page; `au_id` is the AU an IAM page tracks | D4, exact freed runs, each page's base AU (D8) |
-  | `lob.parquet` | `(object_id, _mssql_rid, column_id, root, nodes, text_exact, value, raw)` for every off-row value of every lake row the apply deletes (rows on changed, freed or dead-AU pages: R§6.2's "rows before"; this includes a REBUILD's old rows, whose pages are freed); `value` the text and `raw` the stored bytes where design C keeps them (DQ-01) | D6 |
-  | `pending.parquet` | spec 090: `mssql_backup_pending_pages`'s rows from the previous file | 090 |
+- **D4 — rows are matched by key, never by page.** The lake has no `_mssql_page` and no `_mssql_lob`
+  (DQ-52's open point 1, decided here). Per table, the first that applies:
+  - (a) the clustered index, when it is unique;
+  - (b) else the primary key, or a unique index or constraint that is not filtered or disabled;
+  - in both, only when every key column is NOT NULL (a unique index admits one NULL key, which
+    `MERGE … ON t.k = s.k` never matches) and its DuckDB type holds its values one to one. The rule is
+    the `TYPE mssql` path's `IsRoundTripExactForKey` (spec 077 W1, `catalog/mssql_rowid_key_choice.hpp`)
+    over the reader's types: a `time(7)` or `datetimeoffset(7)` key, or a `datetime2(7)` key read as
+    `TIMESTAMP`, truncates, and two source keys would collapse into one lake key. One case more than
+    that rule: a `datetime2(7)` key read as `TIMESTAMP_NS` is not exact either, since a value outside
+    1677–2262 reads NULL (093 D8) and a NULL key never matches (review of #802);
+  - (c) none of these: a keyless table. The lake table carries `_mssql_rid BLOB` (DQ-02's
+    serialisation: a clustered table's is `0x01 ‖` its stored key, so a clustered key that fails the
+    rule above still matches exactly), and the feed reports a row whose rid changed as an update
+    linked to its old rid (`rid_moves := true`, § The change feed; D3). A heap REBUILD moves every
+    row and a shrink the rows on its relocated pages, and the lake updates each of them once, with a WARNING naming the table. A
+    clustered columnstore with no usable unique B-tree key is keyless too: the tuple mover renumbers its
+    rows (088 D3), so a compressed delta store's rows are moves.
 
-  The stale page set is **not** an input: it stays lake state, and the importer checks its healing
-  against `mssql_backup_changed_pages` (023 D7). The reader opens a `Connection` on the same database
-  instance and reads them with `read_parquet` (the worker-connection precedent:
-  research-ducklake-import §8). Rejected: a SQL string run on a side connection (it reads committed
-  lake state, not the caller's transaction, and ties the reader to what the string names); a session
-  object filled by an aggregate (order-dependent, no precedent). Accepted as drafted (DQ-12); the
-  side connection is prototyped first (task 2).
+  A key change at the source (`table_key_changed`, § The change feed) re-picks the key, and that step
+  applies the table by D7's comparison, whatever the old and new kinds: the feed pairs by rid, and the
+  lake's rows were matched by the old key. D7 matches by the new key only when the table's live rows
+  hold it unique and with no NULL, which one query checks first (archived rows take no part, D3; a key
+  column added in the step is NULL in them); else it matches by values (review of #802).
 
-## Surface
+- **D5 — DDL follows DQ-49's rules, with DuckLake's real limits.** All of it runs in the step's
+  transaction, before the rows, in DQ-49's order: renames (through a temporary name for a swap), drops
+  (`mirror` only), adds, type changes. At the pin a type change is accepted when DuckDB's widest type of
+  the two is the new type (`TypePromotionIsAllowed` over `DefaultTryGetMaxLogicalTypeUnchecked`,
+  `DL/storage/ducklake_table_entry.cpp:956-967` at `dcf71031`, `:1008-1019` at `08089b16`, the same
+  rule). That is wider than DQ-49 assumed ("integer widening and float32 to float64 only"). Task 7
+  measured it, on rows in Parquet and inlined, older snapshots keeping the old type
+  ([measured/T7-ducklake.md](measured/T7-ducklake.md)):
+  - **accepted:**
+    - an integer to a wider integer, to a wide enough decimal, or to a float;
+    - a decimal whose integer digits and scale both do not shrink (past 18 digits too), or a decimal to
+      a float;
+    - `real` to `float`, and `bit` to an integer;
+    - `date` to `datetime2` or `datetimeoffset`;
+    - `datetime2(0-6)` to `datetime2(7)` or `datetimeoffset`;
+  - **refused:**
+    - a decimal change that loses integer digits (`decimal(10,2)` to `(10,4)` or `(11,4)`);
+    - a change to or from a string or binary;
+    - a narrowing;
+    - `datetime2(7)` to a lower scale or to `datetimeoffset`.
+
+  **A change into `datetimeoffset` is rewritten anyway.** DuckLake casts the old rows to `TIMESTAMPTZ`
+  when they are read, in the reader's `TimeZone`: one row read as three instants under UTC, New York
+  and Tokyo. SQL Server gives them the offset +00:00, so the rewrite's `UPDATE` casts them as UTC.
+  Which other SQL Server changes the rule covers is measured in task 10. The rest are rewritten as
+  DQ-49 says (rename to `c__old`, add, `UPDATE` with a cast, drop). In an `accumulate` / `retain`
+  table, a cast that does not hold for every kept row puts the new values in `<name>__v2`. Lake columns
+  are all nullable (DQ-23); SQL Server's nullability, default, identity and computed text go to the
+  registry. A table renamed in the lake by hand keeps its name (DQ-27). A table dropped at the source is
+  dropped in a `mirror` table (older snapshots keep it) and marked inactive otherwise.
+
+- **D6 — the lake's types are the reader's, through the DuckLake profile.** The reader's map (085 D6,
+  093), less what DuckLake cannot hold:
+  - `vector` → `LIST(FLOAT)`: DuckLake has no ARRAY (`DL/common/ducklake_types.cpp:19-52,74-80`);
+  - strings without a collation (DuckLake refuses collated VARCHAR, `:181-184`), the collation and code
+    page kept in the registry;
+  - no alias types but JSON (`:158-164`).
+
+  The source ATTACH's `datetime2_7_as`, `geometry_as` and `json_as` options decide the rest, as for any
+  reader of the backup. Task 7 measured two more limits
+  ([measured/T7-ducklake.md](measured/T7-ducklake.md)):
+  - **GEOMETRY loses its CRS.** DuckLake stores the type as `geometry`
+    (`DL/common/ducklake_types.cpp:202-203` at `08089b16`). So a `geography` column
+    (`GEOMETRY('OGC:CRS84')`) reads back as `GEOMETRY`, and `ST_CRS` returns NULL. The CRS goes to the
+    registry with the column, as a collation does, and the docs say so.
+  - **VARIANT holds what Parquet's VARIANT holds.** Measured on a column of mixed tags, as a sql_variant
+    column is, inlined and in Parquet: DuckLake refuses the whole write if one value is tagged
+    `TIMESTAMP_SEC`, `TIMESTAMP_MILIS`, `TIME_NANOS` or `TIMESTAMP_NANOS_TZ`, or is a `UINT64` of 2^63
+    or more. (A column of `TIMESTAMP_NANOS_TZ` alone is accepted, but a sql_variant column is never
+    one tag.) These tags come from:
+    - the reader, for a sql_variant's `datetime2(0)`, `datetime2(1-3)`, `time(7)` and
+      `datetimeoffset(7)` (`codec/variant/variant_envelope.cpp`, `EncodeInstant` / `EncodeTime`);
+    - `json_as := 'variant'`, for a JSON integer that is not negative (`codec/json/json_codec.cpp`,
+      `EmitDecimal`).
+
+    The profile retags them:
+    - the two timestamps as `TIMESTAMP_MICROS`, which is exact;
+    - `TIME_NANOS` and `TIMESTAMP_NANOS_TZ` as `TIME_MICROS` and `TIMESTAMP_MICROS_TZ`, dropping the
+      100 ns digit as the columns of those types are read;
+    - a `UINT64` of 2^63 or more as `DECIMAL(20,0)`, which is exact.
+
+    Once the rows are in Parquet, written there or flushed, DuckLake changes three tags but no value.
+    A `UINT8` (a sql_variant's `tinyint`, `variant_envelope.cpp:591-593`) comes back as an `INT16`, and a
+    `UINT64` as an `INT64`. A decimal keeps its scale but not its precision, which Parquet's VARIANT does
+    not carry: `decimal(9,2)` 3.25 comes back as `DECIMAL(3,2)`, `money` as `DECIMAL(38,4)`. Inlined
+    rows keep their tags until flushed. So the oracle lane compares a VARIANT by its value, not by its
+    tag. The reader's other tags, and JSON values, round-trip. A type the reader keeps as its stored
+  bytes is a BLOB column (owner: no refusals by type).
+
+- **D7 — reloads and breaks compare by key.** A `table_reload` (a new object id under the name, a SWITCH
+  IN, a columnstore REBUILD), a `history_break` (another recovery fork: a restore), a lost P (its files
+  gone), a key change (D4), and a table's steps into and out of `as_read` (D2) all go the same way. The
+  applier compares Q's rows with the lake table's live rows by key: `MERGE` from Q, updating only the
+  rows whose values differ (`WHEN MATCHED AND … IS DISTINCT FROM …`, still one UPDATE action), and in
+  `mirror` a `DELETE` of the keys Q lacks. A keyless table, or one whose live rows do not hold its new
+  key (D4), is matched by its
+  values, with `rid_moves`' pairing between the lake's live rows and Q's: a matched row takes Q's
+  `_mssql_rid` where it has one, Q's unmatched rows are inserted, and the lake's unmatched ones are
+  deleted in `mirror`. An `accumulate` / `retain` table never loses rows here (DQ-49): its unmatched
+  live rows are archived (D3).
+
+- **D8 — every table moves from its own applied version.** The registry records each table's
+  `applied_version` (by backup set, never by version number: those are renumbered, DQ-48). A step from P
+  to Q asks the feed for each table from its own P. So a table skipped as `unrecoverable` catches up at
+  the next step its recovery covers, or at the next full, and one applied `as_read` heals there by D7
+  (D2). The step's snapshot is still one per source version. This is also what a target without
+  multi-table commits needs (§ Later versions).
+
+  So one step can need several Ps: its own, and for each lagging table the version it was last applied
+  at (second review of #802). Each is a recovered version as the step's P is, built once per step and
+  shared by the tables that move from it (D2):
+  - a full or a differential: restore mode of its files (a differential with its full);
+  - a log version in Q's base: chain mode, which keeps that P's version of each page its redo writes up
+    to Q (090 D12's C3). Whether one redo pass keeps several Ps is chain mode's choice;
+  - a log version before a newer full: recovered as its own version, and Q's pages compared with it
+    past W(P) by their LSNs, as between two fulls (files-as-base).
+
+  The lagging tables are applied grouped by their P, so a P's recovered pages are held only while its
+  tables' calls run, as D2 holds the step's. A P whose files are gone is D7's lost P: the table is
+  compared by key.
+
+- **D9 — targets are profiles; DuckLake first.** The applier checks the target catalog's type. In this
+  spec: `ducklake`, including one whose metadata lives in SQL Server through mssql-ducklake. Any other
+  type is refused by name until its profile exists. A profile fixes:
+  - the types (D6);
+  - the commit metadata (DuckLake: `ducklake_set_commit_message(…, extra_info := <files-as-base JSON>)`);
+  - the table options at creation;
+  - the transaction rule (DuckLake: one per step).
+
+- **D10 — modes are per table, plus an optional history log (in v1, owner 2026-12-17).** The modes
+  are DQ-49's, with D3's archived rows. New: `keep_history` (a list of tables) also writes every row
+  change to an append-only `<table>__history` in the same lake schema:
+
+  | column | meaning |
+  |---|---|
+  | `_mssql_op` | `insert` / `update_preimage` / `update_postimage` / `delete` (DQ-47's names) |
+  | `_mssql_cause` | NULL, or the event behind a change: `truncate` / `switch_out` as the feed marks the rows (§ The change feed), `reload` for a table the step compares by D7 (a `table_reload`, a history break) |
+  | `_mssql_backup_set`, `_mssql_lsn`, `_mssql_time` | Q's backup set, LastLSN and finish time |
+  | the table's columns | the new values for `insert` / `update_postimage`, the old ones for `update_preimage` / `delete` |
+
+  It logs the source's changes as D3 classified them, whatever the mode. So it keeps a purged row
+  without judging whether a delete was a purge, and an update logs both rows, so the version it
+  replaced is kept too (review of #802). A move and an update whose values are all equal change no
+  value and are not logged (D3), so a REBUILD adds nothing; `_mssql_rid` is not a history column. A
+  TRUNCATE or a SWITCH OUT logs the live rows it removed, once, with its cause (D3).
+
+  No baseline is written, at the initial load or when `keep_history` is turned on later: every version
+  a row had since then is in the table or in its history. "As of" a time T is computed backwards from
+  the live rows, as multisets: `(live UNION ALL the update_preimage and delete rows after T) EXCEPT ALL
+  (the insert and update_postimage rows after T)`, over the lake columns no DDL since T dropped or
+  rewrote. A column a `mirror` table dropped, one a type change rewrote, and one whose older rows SQL
+  Server backfilled (DQ-49) hold other values in the live rows than in the history, so an "as of"
+  before that DDL leaves them out. A keyless table needs no row identity for it, and it reaches back to
+  the step that turned `keep_history` on. Documented views give "as of" and "every row
+  ever". The history's schema only grows (DQ-49's `accumulate` rules), and snapshot expiry never
+  touches it. Only rows that lived and died inside one step are lost, so a table with `accumulate`,
+  `retain` or `keep_history` under a step coarser than every version gets a WARNING at configuration.
+
+- **D11 — the initial load goes through the target's own writer.** For a table at its first version:
+  - `CREATE TABLE lake.s.t (…)`, with the profile's types and the proposed layout (D12);
+  - then `INSERT INTO lake.s.t SELECT … FROM src.s.t AT (VERSION => n)`. `AT` takes a version number
+    or a time (`ResolveVersion`), so the applier first maps Q's backup set to its number through
+    `mssql_backup_snapshots`, in the same statement's plan.
+
+  DuckLake writes the Parquet itself, in parallel within the statement. There is no export of our own
+  (the old PR 2) until a measurement shows the writer is the bottleneck (§ Later versions).
+  `initial_load` decides how a table not yet in the lake is loaded: at the first point, and later when
+  a pattern newly matches it. A table the source created inside the step (`table_created`) is part of
+  that version's change and loads in the step's transaction either way. `'atomic'` loads in the step's
+  one transaction. `'per_table'`, the default (owner, 2026-12-17), commits each table on its own before
+  the step's transaction: the step's backup set has role `loading` in `imports` until every table it
+  loads is in, each table's `applied_backup_set` is set by its own commit, and a run after a failure
+  resumes by table (D13; review of #802). It is the one exception to one snapshot per version: the
+  point is reached over several snapshots, and the registry names the one that completes it.
+
+- **D12 — layout is proposed once, at creation; DuckLake's afterwards** (DQ-10). The partition proposal
+  from SQL Server's partition function is mssql-ducklake 022 D5's (PR #56 at `7a1b80a`, carried over
+  whole): the finest `epoch_*` / identity transform that keeps every inner partition in one value,
+  coarsened below a quarter of the target file size. DuckLake computes the values. Sort: the clustered
+  rowstore key when every key column orders in DuckDB as on disk (DQ-25 (a)); since deletes are now by
+  key, that order also prunes them. Overrides `partitioning := MAP {…}` / `sorting := MAP {…}` win
+  (`bucket` allowed with a warning, DQ-26). Later changes are DuckLake's own ALTERs, and the applier
+  writes under whatever spec the table has.
+
+- **D13 — one applier at a time, idempotent, outside the caller's transaction.** The applier runs each
+  step on a side `Connection` of the same database instance, in its own transaction, because one CALL
+  applies many versions, each as its own snapshot, and a step's statements depend on what the source
+  says at that step. A PRAGMA's expansion is fixed before its first statement runs (022 D1 put BEGIN …
+  COMMIT inside it for one file). So `mssql_backup_apply` inside an explicit transaction
+  is refused by name. Retries:
+  - A step whose backup set is in the registry with a completed role (`snapshot`, `base_only`,
+    `skipped`) is passed over, so a retry after a commit that succeeded unseen is a no-op. One with role
+    `loading` resumes, passing over the tables already at it (D11).
+  - Two concurrent appliers conflict at COMMIT, and the loser re-reads the registry. That rests on one
+    invariant: every commit of the applier, even a step that changes no table, UPDATEs the registry's
+    one `head` row (in `config`: the last applied backup set and a commit counter). DuckLake lets two
+    transactions that only insert into one table both commit, but a delete from a table conflicts with
+    another's insert into it, and an UPDATE is both (`CheckForConflicts`,
+    `DL/storage/ducklake_transaction_state.cpp:228-371` at `08089b16`; review of #802). Task 7
+    measured it with rows in Parquet and inlined: two steps that each update `head` conflict, even
+    when neither changes a table. The loser's error says `Transaction conflict`.
+  - A DuckLake conflict is retried up to `conflict_retries` (default 3). Measured, a step conflicts
+    with:
+    - a concurrent `merge_adjacent_files` that rewrote a file the step deletes from;
+    - a flush of the inlined data of a table it deletes inlined rows from. The registry's `config`
+      is such a table while its `head` row is inlined, since every step updates that row;
+    - a partition or comment `ALTER` of a table it inserts into.
+
+    It does not conflict with a compaction of files it only inserts beside, nor with a table rename.
+  - Users' writes to imported tables are refused by default (DQ-08). They are detected from DuckLake's
+    snapshot log since the last step (`ducklake_snapshots()`' `changes`,
+    `DL/functions/ducklake_snapshots.cpp:95-136` at `08089b16`). A foreign write is another author's
+    snapshot that does one of these to a registered table:
+    - inserts into it or deletes from it (`tables_inserted_into`, `tables_deleted_from`,
+      `inlined_insert`, `inlined_delete`), with rows that `ducklake_table_changes` over that snapshot
+      lists;
+    - drops it (`tables_dropped`);
+    - alters its columns from what the applier wrote: names, types or nullability. A user's SET NOT
+      NULL would fail the applier's NULLs (DQ-23).
+
+    Task 7 showed why the row check is needed: a flush of inlined data also lists `tables_deleted_from`
+    (it writes inlined deletions out to delete files), and `ducklake_table_changes` over it is empty. Every
+    `ALTER`, a partition, sort or comment change included, is `tables_altered`, so the columns are
+    compared with the registry. Allowed, because they change no row:
+    - a partition, sort or comment change;
+    - a rename (DQ-27, logged as `tables_created`);
+    - an option change, which makes no snapshot;
+    - a compaction (`merge_adjacent`, `rewrite_delete`, `flushed_inlined`).
+
+    (DQ-08; review of #802.) `foreign_writes := 'ignore'` accepts and records the rest.
+
+## The change feed (reader side)
+
+Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_backup_schema_changes`,
+`mssql_backup_table_changes` / `_insertions` / `_deletions`, `AT (VERSION / TIMESTAMP)`. Added here:
+
+- **`mssql_backup_snapshots` gains `first_lsn`, `last_lsn`, `database_backup_lsn`,
+  `differential_base_lsn` and `family_guid`**, which the registry records per version (today they are
+  only in `mssql_backup_info`).
+- **`recovery :=` on `mssql_backup_table_changes` / `_insertions` / `_deletions`** (D2): both states
+  recovered. Under it, a table one recovery could not cover is an error naming the table and the reason.
+  The applier learns of it from `changed_tables` first.
+- **`mssql_backup_changed_tables(name | path, start_version, end_version [, recovery])`**: one row per
+  table that may have changed between the two states: a superset, never missing one.
+
+  | column | meaning |
+  |---|---|
+  | `object_id`, `schema_name`, `name`, `type` | the table |
+  | `row_changes` | BOOLEAN: its rows may have changed. Some page of it was written past W(P), or a LOB page under it (DQ-47's off-row rule); under `recovery`, also when a unit of it has records in either state's tail, since P's own recovery rewrites pages too (PR 1a) |
+  | `schema_events` | LIST: its `schema_changes` events |
+  | `est_pages` | the pages to compare; NULL, with the reason, when an IAM chain cannot be read |
+  | `status`, `reason` | the recovery's verdict on either side (D2) |
+
+  The changed pages come from what the feed already knows: the differential's own pages, the pages
+  090's redo wrote, or the page LSNs of a full against a full. So the applier calls `table_changes` only
+  for these tables, not for every table of a 10,000-table database. A table with neither row changes nor
+  events is not listed.
+- **`mssql_backup_indexes(name | path [, schema, table])`** and `bk.indexes()`: `sys.indexes` with
+  `sys.index_columns`, for D4's key pick:
+  - the index: `index_id`, `name`, `type` (heap / clustered / nonclustered / clustered columnstore /
+    nonclustered columnstore);
+  - its flags: `is_unique`, `is_primary_key`, `is_unique_constraint`, `has_filter`, `is_disabled`;
+  - `key_columns` (column id, name, descending), `included_columns`.
+
+  Read from `sysidxstats` and `sysiscols`. The catalog model reads neither for indexes today (only
+  `sysiscols` for a partitioning column, `backup_catalog_model.cpp`), though both are readable raw
+  through `mssql_backup_catalog`, so the model gains them. The attached catalog shows the same through
+  `bk.indexes()`, as `bk.snapshots()` does (owner: the catalog is the primary interface).
+- **`schema_changes` events `table_key_changed`**: the key D4 would pick in Q differs from P's, with the
+  old and new key columns.
+- **`rid_moves := true`** on `table_changes`: the changed rows are paired by their values first, then
+  the rest by `_mssql_rid`. So a row that moved (a heap row a REBUILD or a shrink moved, even onto a page
+  another row left in the same step; a CCI tuple the tuple mover renumbered) is one move, not an update
+  of the row that held its new rid before (review of #802). This is new: `LoneRows` pairs by rid alone
+  (`PairPartition`). A partitioning of the changed rows, lone or paired by rid, by a digest of their
+  values (`mssql_backup_change_hash`'s), spilled as `LoneRows`' is, pairs a digest's old and new rows in
+  rid order. A multiset tie (identical rows) pairs any old row with any new one, which is the same lake
+  state. An update whose new values equal a row deleted in the same step (A (x) deleted while B goes
+  from y to x) pairs as a move A → B and leaves B's old version, y, as the delete: the same lake state
+  in `mirror`, but in `accumulate` / `retain` the archive and `__history` name y, which the source never
+  deleted, instead of x. "As of" stays right as multisets (D3's limit; second review of #802). A pair at
+  two rids is reported as an `update_preimage` / `update_postimage` with equal values. Every row gets a
+  column `_mssql_old_rid` (NULL unless the row is the postimage of a move), which the applier matches on
+  (D3). Default false, DQ-47's behaviour.
+- **`_mssql_cause`** on `table_changes`' rows: `truncate` or `switch_out` on a removed row whose
+  rowset a TRUNCATE emptied or a SWITCH OUT took, by the rowset rule `schema_changes` reports
+  `table_truncated` and `partition_switched_out` by; else NULL. The collector knows each page's rowset.
+  Such a rowset is read whole on both sides, not page by page: every row P had in it is removed, every
+  row Q has in a truncated one added, and none of them paired, though a reload in the step may reuse the
+  freed page ids (third review of #802). The applier takes those events' rows by it (D3), never by
+  evaluating the partition function in the lake, and never by partition number, which a SPLIT or MERGE in
+  the step renumbers (second review of #802). Only these two values: `__history`'s `reload` is the
+  applier's (D10).
+- **Clustered columnstore row changes** (088 D7, the evidence measured on E11). Between two states the
+  changed rows are:
+  - the rows of rowgroups that appeared, disappeared or became TOMBSTONE;
+  - the delete-bitmap entries added or dropped;
+  - the delta stores' changes, read as rowstore changes.
+
+  Rows that only moved are paired: a tuple-mover compression, a REORGANIZE merge. They pair by a usable
+  unique B-tree key when the table has one (no change then), else by `rid_moves`' value pairing (a move
+  when `rid_moves` is on, else a delete and an insert). A REBUILD stays a `table_reload` (088 acceptance 8). The
+  B-tree row locator (`column_id` 65535, 088 A4) is not used as an identity until its meaning is
+  measured.
+- **By-value comparison where layouts differ** (files-as-base, 085's fixes). E25 §2 measured a REBUILD
+  after an `ALTER COLUMN` listing every row. Whether 086 PR 2's by-value form (`ValueForm`) now covers it
+  is checked first, and the comparison is fixed if not.
+
+## The applier (surface)
 
 ```sql
--- 1. the chain: refuse or proceed, and the values to record
-SELECT * FROM mssql_backup_chain_check('s3://bak/d5.bak',
-    base_backup_set_guid := '…', base_lsn := 52000000012340001,
-    last_backup_set_guid := '…', last_checkpoint_lsn := 52000000123450001,
-    family_guid := '…', recovery_fork_id := '…');
--- → ok, reason, kind ('full' | 'copy_only_full' | 'differential'), new_base_backup_set_guid,
---   new_base_lsn, since_lsn (W of this file, for the next one), reflected_lsn (its LastLSN, spec 090),
---   already_applied
+ATTACH 's3://bak/sales/*' AS src (TYPE mssql_backup, history true, recovery true);
+ATTACH 'ducklake:sales.ducklake' AS lake (DATA_PATH 's3://lake/sales/');
 
--- 2. delete and move evidence (D8)
-SELECT * FROM mssql_backup_changed_pages('s3://bak/d5.bak', since_lsn := 52000000098760001,
-                                         base := '<run>/base/');
+-- one step per new source version, each one lake snapshot; returns a row per applied version
+CALL mssql_backup_apply('src', 'lake',
+    tables       := ['dbo.*', 'sales.*'],                 -- fixed at the first call (registry)
+    modes        := MAP {'dbo.events': 'accumulate'},
+    retain       := MAP {'dbo.audit': {'column': 'created_at', 'older_than': INTERVAL 1 YEAR}},
+    keep_history := ['dbo.orders'],
+    step         := 'each',                               -- 'each' | 'latest' | INTERVAL '1 hour'
+    unrecoverable := 'skip');                             -- 'skip' | 'as_read' | 'strict'
 
--- 3. the mirror (D5) and the allocation images (need 9)
-SELECT *, _mssql_page, _mssql_rid FROM mssql_backup_catalog('s3://bak/d5.bak', 'syscolpars',
-                                     since_lsn := …, base := …);
-SELECT * FROM mssql_backup_allocation('s3://bak/d5.bak', since_lsn := …, base := …);
-
--- 4a. rows, v1: through the scan
-SELECT *, _mssql_rid, _mssql_page, _mssql_lob
-FROM mssql_backup_scan('s3://bak/d5.bak', 'dbo', 'orders', since_lsn := …, base := …);
-
--- 4b. rows, Parquet first: plan the units, export them (any process, any machine)
-SELECT * FROM mssql_backup_export_plan('s3://bak/d5.bak', since_lsn := …, base := …);
-SELECT * FROM mssql_backup_export('s3://bak/d5.bak', out := 's3://lake/data/',
-    units := [3, 4, 5], since_lsn := …, base := …,
-    partition_by := MAP {'dbo.orders':  -- epoch_month(order_date) of a TIMESTAMP, rendered (D9)
-                         'date_diff(''month'', DATE ''1970-01-01'', order_date)'},
-    order_by := MAP {'dbo.orders': 'id'},
-    target_file_size := '512MB', parquet_options := MAP {'compression': 'zstd'});
+SELECT * FROM mssql_backup_apply_plan('src', 'lake');    -- the statements the next steps would run
+SELECT * FROM mssql_backup_import_status('lake');        -- per table: applied version, mode, oldest file still needed
+SELECT * FROM mssql_backup_lake_snapshot('lake', TIMESTAMP '2026-12-17 10:00');  -- the snapshot for AT (VERSION => …)
 ```
 
-`base` (D10) is accepted by every function of 085 too (`mssql_backup_tables`, `_views`, `_catalog`,
-`_scan`), so a lone differential is listed and browsed with the catalog the scan uses (D5); 023 asks
-`mssql_backup_tables(diff, base := …)` for the file's table list. Spec 090 adds the recovery
-parameters `recovery`, `loaded_diff` and `reflected_lsn`, which recover with `base` (its
-`pending.parquet`), to the scan, `changed_pages`, `allocation`, `export_plan` and `export`.
+`mssql_backup_apply(source, target [, …])` options:
 
-**`mssql_backup_chain_check(path, base_backup_set_guid, base_lsn, last_backup_set_guid,
-last_checkpoint_lsn, family_guid, recovery_fork_id)`**: the lake's base full and its LSN (the
-`differential_base_lsn` a full reports as the base it establishes, E1§3), the last file it applied,
-that file's CheckpointLSN, and the database. With NULL arguments it answers for a fresh import (a full
-only). Rules, in order:
-1. A data backup (full or differential) of the database whose `dbi_familyGUID` = `family_guid`
-   (R§3), on the lake's recovery fork: the file's `recovery_fork_id` (HEADERONLY `RecoveryForkID`,
-   085) = the argument (023 C1), else refused naming both and the way out, a rebase on a new full
-   (DQ-14). The check fails closed (D7): for every apply by LSN, a differential or a full applied
-   incrementally, a file whose fork id cannot be read, or a lake that recorded none, is refused with
-   that reason, never applied unchecked. `first_recovery_fork_id` and `fork_point_lsn` go into the
-   refusal, to name the fork.
-2. `backup_set_guid = last_backup_set_guid` → `ok`, `already_applied` (a retry after a commit that
-   succeeded unseen, research-ducklake-import §9). This function sees only the last import; older
-   ones are the importer's check (023 C2).
-3. `checkpoint_lsn > last_checkpoint_lsn`, else refused ("not later than the last applied file").
-   CheckpointLSN, not FirstLSN: a transaction open across two files gives both the same FirstLSN
-   (E6§3.4).
-4. A differential: `differential_base_guid = base_backup_set_guid` and `differential_base_lsn =
-   base_lsn`, else refused naming both (R§3, E1 rule 1).
-5. A full, not COPY_ONLY: `new_base_backup_set_guid` and `new_base_lsn` are its own. A COPY_ONLY full:
-   the base is unchanged (it resets no DCM, E6§2).
-
-It returns `since_lsn = min(first_lsn, checkpoint_lsn)` and `reflected_lsn = last_lsn` of the file
-for the importer to record.
-
-**`mssql_backup_changed_pages(path [, schema, table], since_lsn, base [, expand])`**, one row per kind:
-
-| `kind` | rows | rule |
+| option | default | meaning |
 |---|---|---|
-| `changed` | one per live page of the file with `m_lsn > since_lsn`, every page type (data, index, LOB, catalog, allocation, IAM) | D3 |
-| `freed` | runs `(file_id, first_page, page_count)`, each within one base AU: with `base`, pages live by the base images and not live now (exact); without it, pages not live by the allocation pages the file carries (a superset, harmless for deletes) | need 3 |
-| `dead_au` | AUs of type 0 or owner 0 in the file's catalog: a deferred drop, or a big `TRUNCATE`, of a table or of a partition (E7 s10). With `base`, one row per run of the AU's pages in its base IAM image (its IAM is not in the file) | need 4 |
-| `gone_au` | AUs in the base mirror and absent from the file's catalog (needs `base`): a dropped table, a merged-away or rebuilt partition, a deferred drop completed (E7 s08, s10b, s11). One row per run of the AU's pages in its base IAM image | need 4 |
-| `au_moved` | (needs `base`) an AU, or for a columnstore a rowset, whose rowset's `(idmajor, idminor)` in the file's catalog differs from the base mirror's; AU and rowset ids are unchanged by a SWITCH. Its owner in the base mirror (`from_*`) and in the file (`object_id`, `index_id`, `partition_number`); one row per run of the AU's pages in its base IAM image (the moved rows are the lake rows on them). A columnstore's columnstore rowset: one row per COMPRESSED rowgroup of the base mirror, `page` = its `02` rowgroup key carrying the moved rowset id (088 D3); its delta-store and delete-bitmap rowsets move as AUs, one row per run of their base IAM pages in the `01` form (a delta-store row's `_mssql_page`; no lake row is on a delete-bitmap page). A SWITCH of a partition with an OPEN delta store is unmeasured (088 E11). **Not reported when only `numpart` changed**: that is SPLIT / MERGE renumbering (E7 s06: 670 rows renumbered with no page change), and the partition number is never stored with a row | need 12, E7§5 |
-| `dead_rowgroup` | (needs `base`; shape fixed after 088's E11) a columnstore rowgroup of the base mirror that is TOMBSTONE (merged, rebuilt or moved by the tuple mover) or gone in the file, with its `rowset_id`: a compressed rowgroup is one row, `page` = its `02` rowgroup key; a TOMBSTONE's delta store that still owns pages is one row per run of the delta-store AU's pages in its base IAM image, `page` in the `01` form | 088 D3, D7, 023 D9 |
+| `tables`, `schemas` | all user tables (`NOT is_ms_shipped`) | patterns, fixed at the first call; a table added later starts with an initial load at the next step |
+| `modes`, `retain`, `keep_history` | `mirror`, none, none | D10; stored in the registry; changed later by passing them again (`accumulate` → `mirror` deletes the archived rows, D3) |
+| `step` | `'each'` | the cadence (§ The operating model; step 1 below), with D10's WARNING |
+| `until` | the newest | the last version to apply (a backup set, or a time: the last file finished by then, since the lake steps by files) |
+| `refresh` | true | `mssql_backup_refresh(source)` first |
+| `unrecoverable` | `'skip'` | owner 2026-11-28; D2, D8 |
+| `initial_load` | `'per_table'` | D11 |
+| `partitioning`, `sorting` | proposed | D12 |
+| `conflict_retries`, `foreign_writes` | 3, `'refuse'` | D13 |
+| `retention` | none | the pruning policy (§ Retention), stored in the registry |
+| `dry_run` | false | returns the plan, applies nothing |
 
-Columns: `kind`, `file_id`, `first_page`, `page_count`, `page` (`VARCHAR`, the `_mssql_page` hex
-form of the first page, `01…`, or a columnstore rowgroup's `02…` key, 085 D8), `au_id`,
-`rowset_id`, `rowgroup_id`, `object_id`, `index_id`, `partition_number` (the file's owner),
-`base_au_id` (needs `base`: the AU whose base IAM
-image holds the page — an extent bit, or a mixed-extent single-page slot —, i.e. its owner in the
-previous file, by rule 10: only IAM pages on the AU's chain from its first IAM in the base mirror,
-only pages live in the base GAM / PFS, and a page two chains claim is a named error; NULL when no
-such chain holds it, so no lake row is on it; for the AU kinds, the AU itself), `holds_rows BOOLEAN`
-(NULL without `base`: true when lake rows can carry the page as `_mssql_page`, because its base AU is
-an `IN_ROW_DATA` AU of a heap or clustered index or a delta store's, or `page` is a rowgroup key;
-false for LOB, row-overflow, nonclustered-index and allocation pages), `from_object_id`, `from_index_id`,
-`from_partition_number` (the owner of `base_au_id` in the base mirror: the table a page is deleted
-from, need 6, which the importer maps to its lake table through its registry; for `au_moved`, the
-table the rows move from; `base_au_id` itself serves diagnostics and the SWITCH page lists),
-`schema_name`, `table_name`, `page_type`, `page_lsn`, `reason` (`past_size` / `extent_free` /
-`page_free` for `freed`). The optional `schema`, `table` keep a `changed` row when its current owner
-or its base owner (`from_*`) passes them, so a page reused out of an imported table into a
-filtered-out one still deletes its old rows; `freed` and the AU kinds are never filtered, because
-pages move between tables (need 6).
+It returns one row per applied version, with these columns:
+- the version, its backup set, its kind;
+- `snapshot_id`;
+- tables changed, rows inserted / updated / deleted, tables skipped with their reasons;
+- the duration.
 
-`expand := true` returns one row per page instead of runs (`page_count` 1, `page` set). The delete
-set of a lake table is
+A step:
+1. picks Q by `step` from the versions after the registry's last applied one. P and Q must lie on one
+   chain and fork, else D7. A hole in the log chain waits at the last continuous point, with a WARNING
+   naming it; a later differential or full closes it (files-as-base § The chain's cases);
+2. reads `changed_tables(P, Q)`, with each table's own P (D8);
+3. under `per_table`, loads the tables not yet in the lake, but those the source created in the step,
+   each in a commit of its own (D11);
+4. in the step's transaction: turns `schema_changes` into DDL (D5), with `CREATE TABLE` and the rows of
+   a table the source created (D11), and under `atomic` step 3's loads;
+5. runs D3's two statements per changed table, by mode, and appends to `__history` (D10);
+6. writes the registry (its `head` row, D13) and the commit message;
+7. commits; on a conflict it retries (D13).
 
-```sql
-SELECT page FROM mssql_backup_changed_pages(…, expand := true)
-WHERE kind IN ('changed', 'freed', 'dead_au', 'gone_au', 'dead_rowgroup', 'pending_applied')
-  AND holds_rows AND from_object_id = <its object id>
-```
+**The registry, `lake.__mssql_backup`** (the importer's own state; no `__mssql_sys` mirrors):
 
-`pending_applied` is spec 090's kind for an applied pending image: one row per page with the same
-owner columns, not also reported as `changed`. The set holds data pages only (`holds_rows`): pages
-of an `IN_ROW_DATA` AU of a heap or clustered index, delta-store pages and rowgroup keys. LOB and
-row-overflow pages reach their rows through the LOB map (D6), and index and allocation pages hold no
-lake rows. A SWITCH's moved pages are the `au_moved` rows with `holds_rows`; they go to the SWITCH
-copy (need 12), not to the delete set.
+| table | content |
+|---|---|
+| `imports` | one row per source file seen: kind, `is_copy_only`; backup set, family and fork GUIDs; first / last / checkpoint / database-backup LSNs; differential base; start and finish times; files; base (full, differential); transactions undone; role (`snapshot` / `base_only` / `waiting` / `skipped` / `loading`); `snapshot_id`; `expired` (files-as-base § The lake) |
+| `tables` | per source table: object id, source and lake names, mode and its parameters, `keep_history`, the key (D4), `applied_backup_set`, status (`live` / `dropped` / `inactive` / `loading`), whether its lake state is `as_read` (D2), the layout proposed and why |
+| `columns` | per column: SQL Server type text, length, collation, code page, nullability, default, computed text, identity seed and increment |
+| `views` | the views' T-SQL definitions per version (a lake cannot run them) |
+| `config` | the `head` row (D13), the `tables` patterns, the defaults, the retention policy |
 
-**`mssql_backup_allocation(path [, since_lsn, base])`**:
-`(file_id, page_id, page_type, page_lsn, au_id, image BLOB)` for every allocation page the file carries
-(file header, PFS, GAM, SGAM, DCM, BCM, IAM); `au_id` is the AU an IAM page tracks (its header), NULL
-for the other types. A few pages per 64 MB (E2 R5). Its lake-mode output (`since_lsn`, `base`) is the
-images the importer keeps, over the base's, as the next file's `base/allocation.parquet` (D10): an
-image it returns replaces the stored one; the stored image of a page the file shows freed, or carries
-as a non-allocation page, is dropped; a full replaces the whole set. Rule 10 does not rely on that: an
-image no AU's chain reaches attributes no page. After a recovered file (spec 090) it takes 090's
-parameters and returns the images of the recovered state, so that every page the lake holds rows of
-stays in the IAM chain of the AU whose table holds them.
+The commit's `extra_info` carries files-as-base's JSON (the file's kind, GUIDs, LSNs, times, files,
+base, transactions undone).
 
-It runs the **attribution check**, because it builds the images and knows which pages give the lake
-rows: every page whose rows `mssql_backup_scan` and `mssql_backup_export` return with the same
-arguments (the changed data pages; with 090 also those formatted in the tail or rebuilt, and the
-`pending_applied` ones; not a rowgroup key) must lie, live, on its header AU's IAM chain and on no
-other, in the images it returns over the base's (rule 10; a differential needs `base` for it, as for
-its rows, D4). Otherwise it refuses by name (table, page, AU), and the import then refuses the file:
-the next file could not attribute that page. So a missed delete is never silent on either path, rows
-from the scan (phase A) or from the export. A full's own images always pass; the check guards the
-recovered images (090).
+## Retention (PR 3)
 
-**`mssql_backup_scan(…, since_lsn, base)`** returns the rows of the changed pages only (need 5) and,
-with `base`, decodes a differential alone (D4, D5, D6). Without `since_lsn` on a differential with
-`base`, it returns every live row the file carries: the importer's choice for a verify mode (E1 rule
-10).
+Snapshot pruning by one policy, stored in the registry's `config` and set by `mssql_backup_apply`'s
+`retention := {…}` (files-as-base § The lake; review of #802):
+- `all_days` N: every snapshot of the last N days;
+- `daily_weeks` M: one a day for M weeks;
+- `full_months` K: each generation's full snapshot for K months; generations start at non-copy-only
+  fulls only (DQ-16);
+- `keep_snapshots` n: the last n import snapshots over all kept generations (DQ-30).
 
-**`mssql_backup_export_plan(path [, since_lsn, base, target_rows])`**: one row per unit: `unit`,
-`object_id`, `schema_name`, `table_name`, `partition_number`, `au_id`, `rowset_id`, `kind`
-(`heap_pages` / `key_range` / `rowgroups` / `changed_pages`), `first_page`, `last_page` or the key
-range bounds as text, `est_pages`, `est_rows`. Units are disjoint and each belongs to one rowset: heap
-units are ascending page ranges; clustered units are key ranges cut at level-1 index pages, read in
-leaf-chain order, so a unit's rows are in key order (research-ducklake-import §5); a SQL Server
-partition is its own set of units (research-ducklake-import §7), as a **work unit only** (the files
-follow the lake's layout, D9); columnstore units are rowgroups (088); with `since_lsn` a unit is a set
-of changed pages of one rowset.
+**A snapshot is kept if any rule keeps it**, since an expiry cannot be undone; with no rule set nothing
+expires. Other writers' snapshots are left alone unless `include_other` names them (DQ-32). The applier
+runs the policy after a step that applied a new non-copy-only full. By hand it is `CALL
+mssql_backup_expire('lake' [, dry_run, include_other])`, which defaults to `dry_run := true` (DQ-31)
+and returns each snapshot with the rule that keeps it, or none. The run is `ducklake_expire_snapshots`
+on the dropped ones, then `ducklake_cleanup_old_files`. It never compacts: compaction stays DuckLake's
+own, on the lake's schedule (DQ-33). The `imports` rows stay, marked `expired`. `__history` tables are
+never pruned.
 
-**`mssql_backup_export(path, out, units [, since_lsn, base, partition_by, order_by,
-target_file_size, parquet_options, naming, field_ids, max_memory, max_threads])`**: writes each unit's
-rows as Parquet through DuckDB's `parquet` copy function, as DuckLake writes its delete files
-(`ducklake_delete.cpp:54-135`), one writer per thread.
-- Columns: the table's columns plus `_mssql_rid`, `_mssql_page` and, for a table with off-row-capable
-  columns, `_mssql_lob` (opaque values, DQ-02: `_mssql_page` hex `VARCHAR`, the others `BLOB`). No
-  page LSN is written, in the rows or beside them: which pages changed is decided by the file (D3;
-  R§6.2 point 4).
-- Attribution check: the export repeats `mssql_backup_allocation`'s check on the pages it writes
-  rows from (not a rowgroup key): each must lie, live, on its header AU's IAM chain and on no other,
-  in the images `mssql_backup_allocation` returns for the same file and arguments, which the next
-  file's `base` will hold (rule 10). Otherwise the export refuses by name (table, page, AU), and the
-  import then refuses the file: the next file could not attribute that page, and a missed delete is
-  never silent.
-- `partition_by`: per table (`'schema.table'`), the SQL text the importer renders from the
-  expression DuckLake binds for the lake table's current spec (`ApplyPartitionTransform`, D9),
-  evaluated in the calling session (its `TimeZone` and `Calendar` matter only to a calendar
-  transform of a TIMESTAMPTZ). The value is computed for every row, whatever the transform, and a
-  file holds one value: one open file per (unit, partition value). A written file's value can be
-  checked from its min/max of the source column only where the spec is monotone in that column:
-  identity, `year`, `epoch_*`, and `month` / `day` / `hour` only beside every coarser calendar field
-  of the same column (a `day` beside only `month` wraps every year). `bucket`, and a calendar part
-  alone (`month(ts)` puts every January in one value), are checked per row: by the export's own
-  computation, and again by the importer's apply, which evaluates the bound transform over each
-  manifest file's partition column, a one-column scan that refuses any disagreeing row, so files from
-  external workers are verified too (022 D2.3). Absent: the table has no spec.
-- `order_by`: per table, the lake table's current DuckLake sort expressions. When they are the
-  clustered key in key order and every key column orders in DuckDB as on disk (`OrdersLikeDuckDB`),
-  the physical read order already satisfies them and nothing is sorted; otherwise each unit is sorted
-  (DuckDB's sort, spilling) before it is written, which scatters a page's rows over files (§ Risks).
-  Absent: physical order.
-- `target_file_size`, `parquet_options` (compression, row group size, Parquet version): the lake's own
-  settings, passed by the importer; files rotate at the size.
-- Memory (the cap is the reader's; 085 D17's split gives the writers a quarter of `max_memory`):
-  each open file buffers one row group, sized in bytes, not rows. With B = the lake's row group in
-  bytes (`parquet_options`' `row_group_size_bytes`, else its `row_group_size` rows × the table's
-  estimated row width), the export keeps at most F = max(1, ⌊`max_memory` / (4 · B)⌋) files open,
-  runs at most min(`max_threads`, F) units at once, and gives each writer a Parquet
-  `ROW_GROUP_SIZE_BYTES` ≤ `max_memory` / (4 · F), less one chunk: DuckDB's writer flushes a row
-  group at either bound, checked after each chunk it takes
-  (`DD/extension/parquet/parquet_extension.cpp:446-454`), and a chunk closes at the staging budget
-  (085 § Resources). A row wider than the estimate makes a smaller row group, never more memory; a
-  row that cannot fit even alone (a LOB value of up to 2^31 − 1 bytes) is refused by name (table,
-  `_mssql_rid`, column, length; 085 D17's rule). A writer's row group is reserved when its file
-  opens; a unit holds one open file per partition value it meets. `max_memory` and `max_threads`
-  default to DuckDB's `memory_limit` and `threads`, and a value above them is clamped to them, with a
-  WARNING. A unit that needs a file while F are open first closes its own least recently written one
-  (more, smaller files, never more memory), and one that holds none itself waits until another unit
-  closes one. The bound: the writers' buffers stay under their share, a quarter of `max_memory`,
-  whatever the partition spec and the rows' widths (acceptance 8). A sort (`order_by`) is DuckDB's:
-  buffer-managed, it spills, and it obeys `memory_limit` and the calling connection's
-  `operator_memory_limit`, which mssql-ducklake sets to `max_memory` / 2 on its side connections
-  (085 D17), not the writers' share.
-- `naming`: the file-name pattern; default `mssql-{backup_set_guid}-o{object_id}-p{partition}-u{unit}-{seq}.parquet`
-  (research-ducklake-import §4.3); 022 D4 passes its own, with a run id.
-- `field_ids`: write Parquet field ids (DQ-24).
+**The files still needed** (files-as-base open point 2): `mssql_backup_import_status` names, per table,
+the oldest file its P needs (its base and the log backups up to it). That is what the backup retention
+must keep. Past it, D7's comparison by key is the fallback.
 
-It returns one row per written file: `path`, `object_id`, `schema_name`, `table_name`,
-`partition_number` (the unit's SQL Server partition, informational), `partition_value`, `unit`,
-`au_id`, `rowset_id`, `row_count`, `file_size`, `column_statistics` (the shape of DuckLake's
-`WRITTEN_FILE_STATISTICS`, with min/max of `_mssql_page`, at most 26 characters, which a delete
-prunes by, § Risks).
+The defaults N, M, K are the owner's (files-as-base open point 3).
 
-Export guarantees: output in physical order emits a page's rows together, so a page is split only at
-a rotation or a partition-value change; nothing is registered anywhere; a retry with the same `units`
-and arguments rewrites the same files.
+## From the 2026-11-05 draft
 
-## Rules the reader applies in lake mode
+| draft part | fate |
+|---|---|
+| need 1 and old D7, the chain check (`mssql_backup_chain_check`) | folded into the applier's step 1 over the history's versions; continuity of log backups is 090 chain mode's |
+| needs 2–6, 9, 10, 12 (`since_lsn`, liveness from lake images, `changed_pages`, `allocation`, deletes by `_mssql_page`, ownership after a SWITCH) | dropped (DQ-52): P comes from the files, rows are matched by key (D4). A SWITCH IN is a `table_reload`, a SWITCH OUT an event |
+| need 7, D5 (the catalog first, from a mirror) | dropped: each state's catalog is read from its own files |
+| need 8, D6 (LOB hybrid walk, design C) | dropped: a value is read whole from Q's files; DQ-01 and DQ-05 have no subject left |
+| D10 (`base` side files, side connection to read them) | dropped; the side connection survives as the applier's (D13) |
+| need 11, 085 D8 (`_mssql_page`, `_mssql_lob` as lake columns) | not in the lake; `_mssql_rid` only on keyless tables (D4) |
+| D9's "not `INSERT` / `MERGE` into the lake" (R§6.2) | reversed, as DQ-49 already did: rows go in by `DELETE` + `MERGE` (D3) |
+| PR 2: `mssql_backup_export_plan` / `_export` | deferred until measured (D11; § Later versions). DQ-18 and DQ-24 wait with it |
+| task 9's reference importer | the applier itself, against RESTORE in the oracle lane (§ Testing) |
+| mssql-ducklake 022–025 (PRs #56, #57) | superseded. Carried over: 022 D5's partition proposal (D12), DQ-08, DQ-22, DQ-23, DQ-25–27, DQ-30–33. The DQ-49 modes and D10's history replace 025's freeze by `_mssql_page`. What mssql-ducklake hosts is a DuckLake catalog, nothing more |
 
-1. **Changed**: live ∧ `m_lsn > since_lsn` (D3).
-2. **Liveness**: per data file and per interval, the file's allocation page if present, else the
-   base image (D4); `Size` from the file's file header (always present: extent 0).
-3. **Freed**: `live(base) ∧ ¬live(now)`, as runs.
-4. **Catalog**: D5; a table in the file's catalog with no rowset change keeps the mirror's layout.
-5. **Rows**: 085's record rules over the D5 layout, per rowset; columns added since the record was
-   written read the `sysseobjvalues` default by **hbcolid** (E1§4.8).
-6. **LOBs**: D6.
-7. **What needs no rule** (E1 rule 11, E2§3, E7§5): REBUILD (a new rowset and IN_ROW / ROW_OVERFLOW
-   AUs; the old pages show as freed, the new ones as changed; the LOB_DATA AU is kept and its values
-   are found by root identity, D6 step 1), REBUILD PARTITION likewise; a small TRUNCATE (same AU,
-   pages freed); a big TRUNCATE (a new IN_ROW AU under the same rowset, the old one `dead_au`), per
-   table or per partition; SPLIT and MERGE of populated ranges (rows physically moved: changed and
-   freed pages); SHRINKFILE (`Size` shrinks; pages past it freed; a shrink renumbers every heap RID, a
-   clustered index keeps its slots, E2§2); a page reused by another table (changed; deleted from its
-   `base_au_id`'s table, inserted under its header AU's).
-8. **Heap RIDs** change on a heap REBUILD and a shrink (E1 rule 9): a consumer that tracks
-   `_mssql_rid` sees a delete and an insert. Documented; the lake does not care, it is page-based.
-9. **Ownership** (need 12, E7§5): `au_moved` compares, for every AU of the base mirror (every rowset
-   of a columnstore), its owning `(idmajor, idminor)` through `sysallocunits.ownerid` → `sysrowsets`
-   in the base mirror and in the file's catalog. The importer applies it after the page rule; rows
-   inserted from changed pages already carry their new owner (E7: catalog, then the page rule, then
-   ownership). The moved rows are the source table's rows on the AU's pages in the base IAM image
-   (columnstore: on the columnstore rowset's rowgroup keys, and on its delta stores' base IAM pages),
-   minus the changed pages, which the page rule handles.
-10. **Old owner**: a page's `base_au_id` is the AU whose base IAM image holds it, through the extent
-    bitmap of the IAM page covering its GAM interval or one of the IAM's single-page slots (E2 §
-    Layouts: IAM header record at 96, slots at +46, bitmap at 194). Only IAM pages on the AU's chain
-    count: from its first IAM (`sysallocunits.pgfirstiam` in the base mirror) through each image's
-    next pointer; an image no chain reaches (an IAM page since freed or reused, kept by mistake) is
-    ignored. Only pages live in the base GAM / PFS get an owner. A page two chains claim is a named
-    error. It names the owner of every page that held lake rows: on every allocated page the header AU
-    equals the AU the DMV reports from the IAMs (E2 R4: 10,473 pages, 0 mismatches), and the
-    attribution check (`mssql_backup_allocation`, repeated by the export) keeps every page the lake
-    gets rows of on its header AU's chain, and on no other, in the images the lake keeps.
+DQ-28 (refuse encrypted lakes) lost its reason: the export and `ducklake_add_data_files` were what could
+not encrypt, and DuckLake now writes every file itself. An encrypted DuckLake is accepted: task 7 ran
+D3's statements, a compaction and a re-attach on one, its files encrypted
+([measured/T7-ducklake.md](measured/T7-ducklake.md)).
 
-## Resources (085 D17)
+## Later versions
 
-Beyond the scan's (085 § Resources):
+- **Iceberg targets** (owner, 2026-12-17: after DuckLake). Checked against public documentation on
+  2026-12-17, not tried. DuckDB's iceberg extension (2.0 docs) writes through a REST catalog:
+  - CREATE / CTAS / INSERT / UPDATE / DELETE / MERGE INTO;
+  - ALTER TABLE: add, drop and rename column, column type, rename table, partitioning;
+  - merge-on-read only (positional deletes; deletion vectors in v3);
+  - no GEOGRAPHY.
+
+  What a profile must handle:
+  - **No multi-table atomic commit** is documented, and the REST catalogs differ. A step becomes one
+    commit per table, so D8's per-table `applied_backup_set` is the watermark. The registry maps each
+    source version to the snapshot each table got.
+  - **Merge-on-read** at a 15-minute cadence piles up delete files, and DuckDB compacts no Iceberg table.
+    The platform maintains them: Unity's managed tables get Databricks' optimisation. Hence a coarser
+    `step` for an Iceberg target than for the DuckLake beside it.
+  - **Types by format version**: `timestamp_ns` and VARIANT need v3; geography is not written.
+  - **Unity Catalog**: external writes to managed Iceberg tables through its Iceberg REST endpoint, with
+    vended credentials (`EXTERNAL USE SCHEMA`).
+  - **OneLake**: its table APIs announce Iceberg REST writes; the sources disagree between preview and
+    GA. Reported limits: CTAS failing, field ids that must start at 1. DuckDB against it is unverified,
+    so a live test comes first. The fallback is Iceberg in ADLS under another catalog, with a OneLake
+    shortcut (OneLake virtualises it as Delta).
+- **The Parquet export** (the old PR 2), if task 13's measurement shows DuckLake's writer limits the
+  initial load of a large database. It would be written then over versions, not `since_lsn`.
+- **Lake snapshots finer than a file.** The reader gets points inside a log backup with 090 D12's C5
+  (#808; owner, 2026-12-18): `AT (TIMESTAMP => t)` gives the state `RESTORE … WITH STOPAT = t` gives,
+  except inside a log backup with bulk-logged data (files-as-base open point 4). The applier still
+  steps by files: `until := <time>` and `mssql_backup_lake_snapshot` resolve a time to the last file
+  finished by it, and a snapshot per point inside a file is not planned (second review of #802).
+- **More than one source database per lake** (DQ-22): later, with a schema prefix.
+
+## Resources
 
 | component | grows with | home or bound |
 |---|---|---|
-| `mssql_backup_changed_pages`' output, the delete sets, the moved-page lists | changed pages | streamed, AU by AU in page order; the function holds no set of pages. The sets exist only as the importer's Parquet files and DuckDB tables (mssql-ducklake 023 D4, `delete_pages.parquet`) |
-| the base inputs (D10): the mirror rows, the allocation images, the LOB maps | the database's objects, its size (images: ~0.02 %, E2 R5), the LOB rows on deleted pages | read with `read_parquet` on the side connection into buffer-managed storage, the LOB maps indexed by node RID there; a large `lob.parquet` after a heavy LOB change spills (§ Risks). Rule 10's chain walk and the attribution check work over these images |
-| the export's writers | units, partition values | F open files and min(`max_threads`, F) running units, from `max_memory` / 4, each row group capped in bytes (§ Surface, `mssql_backup_export`) |
-| a sort under `order_by` | a unit's rows | DuckDB's sort, which spills; DuckDB's limits and the connection's `operator_memory_limit` (`max_memory` / 2 on the importer's side connections), not the writers' share |
-| the log's summary (085 D11, `FuzzySummary`: each transaction, and per unit and page each transaction's oldest and newest row change) | the distinct (page, transaction) pairs of the log read -- about 100 bytes each (an estimate, not measured): megabytes for a data backup's tail, up to hundreds for a log backup of many short transactions on many pages | today in memory, reserved with DuckDB in 4 MiB steps as it is read (085 PR 4, review of #591: `ReservedBytes`) and refused by name past `memory_limit`; the cursor beside it a fixed 4 MiB + 64 KiB window, nothing to spill. Spilling the summary is a follow-up (task 14) |
-
-## Partitioning (E7)
-
-What a differential carries for each partition-maintenance operation (E7§4), and the output that shows
-it. The general rules plus the ownership rule replay all 15 of E7's differentials exactly (E7§5):
-
-| operation | data pages in the diff | catalog change | shown by |
-|---|---|---|---|
-| SWITCH out, in, partition → partition, columnstore (s01, s02, s14, s12) | none | the two rowsets swap `idmajor` (and `numpart`); AU → rowset unchanged; page headers and IAMs unchanged | `au_moved` (a columnstore by rowset) |
-| SWITCH, then DML on the switched rows (s03, s13) | only the DML'd pages, under their unchanged AU (s13: 1 of 10) | as SWITCH, plus `rcrows` | `changed` + `au_moved` |
-| NEXT USED; SPLIT or MERGE of empty ranges (s04, s05, s07) | none | a destination row; a boundary added or removed; empty rowsets and AUs created or removed | catalog pages only |
-| SPLIT, populated, RANGE RIGHT (s06) | the moved rows on new pages of a new rowset; the old rowset's emptied pages freed | boundary ids renumbered; later rowsets `numpart + 1` | `changed`, `freed` (no `au_moved`: `numpart` only) |
-| MERGE, populated, RANGE RIGHT (s08) | the right partition's rows on new pages of the surviving left rowset; the dropped rowset's pages freed | its rowset and AUs removed; later rowsets `numpart − 1` | `changed`, `freed`, `gone_au` |
-| TRUNCATE … WITH (PARTITIONS), small (s09) | none; pages freed | same AU id, `pgfirst` / `pgroot` / `pgfirstiam` → 0, `rcrows` → 0 | `freed` |
-| TRUNCATE … WITH (PARTITIONS), big (s10, s10b) | none; pages still allocated, freed later | old AU type 0 / owner 0, a new empty in-row AU under the same rowset; later the old AU row is gone | `dead_au`, then `gone_au` + `freed` |
-| REBUILD PARTITION (s11) | every row on new pages | new rowsets and in-row AUs for that partition number; the LOB_DATA AU kept, `ownerid` → the new rowset | `changed`, `freed`, `gone_au`; LOB values by root (D6 step 1) |
-
-Recognising an operation by name is needed only for messages and logs, never for correctness (E7§5).
-The partition metadata (functions, schemes, boundaries) is 085's `partitioning` column; mssql-ducklake
-proposes a DuckLake spec from it once, when it creates the lake table, and nothing after that follows
-SQL Server (owner, 2026-11-05; 022 D5).
-
-Not covered by E7, so fixture-gated before it is trusted (E7§7): RANGE LEFT SPLIT / MERGE (which side
-gets the new or dropped rowset), an `ALL TO` scheme after a SPLIT, SWITCH … WITH TRUNCATE_TARGET, a
-partitioned CCI's SPLIT / MERGE (E11), several operations inside one differential (the page rule
-composes, E1; the ownership rule compares final owners only, E7§5).
-
-## Security and hardening
-
-- Base files are as untrusted as backups: their schemas are checked exactly (names, types, a
-  `format` key-value in the Parquet metadata written by the reader's own outputs and checked on
-  input); node maps must be well-formed trees (depths consistent, offsets and lengths cover the
-  parent's range, no cycles); allocation images must be 8 KB pages of an allocation type whose
-  header names the claimed page, and an IAM image's `au_id` the AU its header names; an IAM chain
-  that loops is a named error (rule 10); a mirror row on
-  a page the file also carries is ignored for that page (the file wins).
-- A base value larger than its map's total length, or a map whose leaves do not tile the value, is a
-  named error.
-- The export writes only under `out`, with names it generates; `units` out of range are refused.
-- Fuzz harness: `fuzz_backup_base_inputs` (node maps and allocation images through the validators;
-  the Parquet layer is DuckDB's).
-- Pads, ghosts and non-live pages stay out of every output (085 invariants), including allocation
-  images: those are allocation pages only.
+| a step's recovered Ps and Q | the pages the step's redo writes; one recovery per version (D2), and one per older P a lagging table needs (D8) | 090 D9's buffer-managed page states, cached under the opened backup's estimate, spilled past their budget |
+| a table's net change set (D3) | its changed rows | a DuckDB temporary table: buffer-managed, spills to `temp_directory` |
+| `rid_moves`' value pairing (heaps, CCI) | rows unpaired by rid | a second partitioning by value digest, spilled to `temp_directory` as `LoneRows`' partitions are |
+| the initial load | the table | DuckLake's writer under `memory_limit`; the scan's reservations (085 D17) |
+| the registry | files × tables | lake tables, small |
 
 ## Testing and acceptance
 
-**A reference importer for the tests** (`test/backup/ref_importer.sql`, not a product): plain SQL over
-this API into a DuckDB database standing in for the lake — the chain check, delete by page in the
-table the base IAM image names (`base_au_id`), insert from the scan, the mirror, the allocation
-images, the LOB base — E1's `lake.py` algorithm with need 6's delete. It is the oracle of the
-contract; mssql-ducklake owns the real importer.
-
-**Chains** (oracle lane, generated from E1's scripts `experiments/E1/sql/`): chain A F0 → D1 → D2 → F1
-(incremental) → D3 → D4 → D5 → F2 (incremental) → D6 → D7; A' with a no-change diff; B with D1
-skipped; C F1 fresh → D4 (D3 skipped); D F2 fresh → D6. At every step every table equals RESTORE of
-that chain (multiset, LOBs by SHA-256), locators included; lakes reached by different routes are
-identical, mirror included (E1§3). E2's cases are added as chains: DROP and TRUNCATE (small and
-deferred), SHRINKFILE, heap and clustered REBUILD, ALTER ADD / DROP / ALTER COLUMN, `.WRITE` at every
-shape of E2§5 (20 KB to 6 MB), a second data file, a striped differential. E7's maintenance steps
-are added as fifteen one-operation chains (`experiments/E7/sql/b00`–`b02`, `s01`–`s14`: a fresh full,
-one operation, a differential): every SWITCH variant, NEXT USED, SPLIT and MERGE (empty and populated),
-TRUNCATE PARTITIONS (small, deferred, and 30 s later), REBUILD PARTITION; the reference importer
-applies the ownership rule (need 12) and every table equals RESTORE as a multiset of (partition number
-from the rowset's current `numpart`, row), as E7's `e7lake.py` checked.
-
-**Counterfactuals become assertions on the reader's outputs** (E1§4): the TRUNCATE'd pages of D2 are
-in `freed`; a page that changed owner is `changed` in D2 with the truncated table's AU as
-`base_au_id`, and its old rows go through delete by page in that table; deleting every page from the
-table its `base_au_id` names gives the same lake as deleting it from every table, which E1 and E7
-replayed; `since_lsn` = LastLSN misses the stale pages of a fuzzy full (E3§7.5, a fixture from E3's workload);
-a `.WRITE` value resolved through D6 step 2 equals the server's, and reuse by `_mssql_rid` would not;
-the five SWITCH variants report `au_moved` for exactly the switched AUs (columnstore: rowsets), and
-the reference importer without the ownership rule fails them as E7§5 measured (560 rows left in
-`m_ci`; after SWITCH + one UPDATE, 263 rows behind); without `dead_au`, s10 keeps 9,000 truncated rows;
-SPLIT / MERGE renumbering reports no `au_moved`; a base image of an IAM page the file freed, left in
-`base`, attributes no page; `mssql_backup_allocation` over images that leave a page the lake gets
-rows of off its header AU's chain refuses by name, and so does an export over them.
-
-**D4's edge case**: a fixture that frees a page before a full while another page of its extent keeps
-changing, with a long transaction open across the full, then a differential whose PFS page for that
-interval is absent: the page's rows must not return, and without `base` the scan refuses.
-
-Version matrix: the chains on 2017 / 2019 / 2022 / 2025.
+- **The test build links DuckLake** at the tag the duckdb submodule's
+  `.github/config/extensions/ducklake.cmake` pins (`08089b16` at v2.0.1, with its patches): opt-in
+  `MSSQL_TEST_DUCKLAKE`, as `MSSQL_TEST_SPATIAL` is (owner, 2026-12-01: standard mechanisms). The lake's
+  metadata is a local DuckDB file, so the SQL tests need no server.
+- **The feed check (PR 1, before any applier)**: for each chain fixture and each pair of versions
+  P < Q, consecutive or not, the reader's recovered scan of P (its `_mssql_rid` included; equal to
+  RESTORE of P, restore mode's own check) with `table_changes(P, Q, recovery := true, rid_moves :=
+  true)` applied by rid (a move by `_mssql_old_rid`) equals RESTORE of Q by values, table by table
+  (`EXCEPT ALL` both ways), and `changed_tables` lists every table that differs. The chains cover a
+  transaction open at P that commits before Q (W(P)), a heap REBUILD, two in one step and a shrink
+  (moves), the tuple mover and a REORGANIZE (a CCI), and a heap slot freed and filled again. They are
+  points of one generator, `chain`, written in task 1 (review of #802). It runs in FULL recovery and
+  takes a BACKUP LOG at every point, so 090's chain mode reads the same fixture. A differential is taken
+  only at the points this spec compares, with runs of two or three log-only points between them, so
+  chain mode's paths over several log backups, and a transaction spanning two of them, are tested too
+  (090 D12).
+- **The oracle lane** applies each chain fixture and checks every step's lake against RESTORE of that
+  point (`EXCEPT ALL` both ways, LOBs by digest, as `compare_rows`). The chains are the fulls and
+  differentials of `load`, `schema_changes`, `history_break`, `columnstore_rebuild`, `lob_changes`,
+  `switch_in` and `chain` now, and `chain`'s log backups once 090's chain mode is in. `schema_changes`,
+  `history_break`, `lob_changes` and `switch_in` are not in `generate.sh`'s default `FIXTURES`, which
+  the lane uses, so task 13 adds them and checks their sets on every version (the lane's per-set
+  compares then run on them too). Measured on 2022 on 2026-12-18, one fixture per run: 10–17 s each with
+  the server's start, which the lane pays once; 45 MB together (second review of #802). A
+  route-independent check: applying every version and applying `step := 'latest'` leave equal mirror
+  tables.
+- **Modes**: a purge fixture (rows deleted by age, a TRUNCATE, a SWITCH OUT of the oldest partition):
+  - `accumulate` keeps every purged row, except those D3's limit overwrites;
+  - `retain` keeps the old ones and applies newer deletes;
+  - `__history` holds every change with its cause, and "as of" each earlier point equals RESTORE of
+    it;
+  - `mirror` equals RESTORE;
+  - a keyless heap purged and its freed slots filled by inserts, in a later version (the archived rows
+    kept, D3) and in the same one (D3's limit: the deleted row overwritten; in `__history` with
+    `keep_history`, the WARNING without it);
+  - a table with a key purged and the same keys inserted again with other values, in a later version
+    (the archived rows kept) and in the same one (D3's limit: an update; the old version in `__history`
+    with `keep_history`, the WARNING without it);
+  - a row deleted while another is updated to its values, in a keyless table (the tie: "as of" right);
+  - keys updated only in case under a CI collation and only in trailing zero bytes in a binary key
+    (`mirror` right; `accumulate` archives the old form, D3);
+  - a TRUNCATE and the same keys loaded again in one step (the purged rows kept, logged once, D3),
+    once on a small table whose reload is checked to reuse a freed page (third review of #802);
+  - a SWITCH OUT and a partition TRUNCATE taken by `_mssql_cause` (D3): a string partitioning column
+    under a CI collation, NULLs, RANGE LEFT and RIGHT, a SPLIT in the same step that renumbers the
+    partitions; and a partition switched out to a table dropped in the same step (plain deletes, D3);
+  - `accumulate` changed to `mirror`: no archived row left (D3).
+- **Schema evolution**: every DDL case of `schema_changes.sql` and `ddl_window`, in every mode. A type
+  change DuckLake promotes is not rewritten, except one into `datetimeoffset` (D5); a narrowing in
+  `accumulate` goes to `__v2`. With `keep_history`, "as of" before each DDL equals RESTORE over the
+  columns it keeps (D10).
+- **Keys**: a keyless heap REBUILT and shrunk (rid moves, D4 (c)), in `mirror` and in `accumulate`
+  (no duplicate); a key added and dropped (`table_key_changed`, a reload into and out of (c)); a unique
+  clustered index holding a NULL key and a `time(7)` key (both (c)); a CCI through the tuple mover, with
+  and without a unique B-tree key; an `UPDATE … SET pk = …` on a heap with a nonclustered primary key,
+  and a swap and a chain of keys in one step, in every mode (D3); a heap with a primary key REBUILT
+  (no row rewritten, nothing logged, D3); a key re-picked between two unique
+  indexes, with live rows that hold the new key and with live rows that do not (D7 by values); a
+  `datetime2(7)` key with a value past 2262 (not a key, D4).
+- **Failure**: a step killed before its COMMIT, then run again, gives the same lake; so does a
+  `per_table` first load killed between two tables. A concurrent `ducklake_merge_adjacent_files` is
+  retried. Two appliers at once: one applies, the other finds the step done, also when the step changes
+  no table (D13's `head` row). A foreign write is refused; a compaction and a partition ALTER between
+  steps are not foreign writes.
+- **Unrecoverable**: a table enters `as_read` with a transaction open at P that commits before Q, and
+  heals at its first recoverable step (both by D7); under `skip` it catches up there (D8).
+- **Version matrix**: 2017–2025, as the lane's other compares.
 
 Acceptance:
-1. Every chain step of every version equals RESTORE; route-independent lakes are identical.
-2. `mssql_backup_chain_check` refuses the wrong-base and out-of-order files of E1§3 and accepts E6's
-   overlapping D5 (same FirstLSN as F3, later CheckpointLSN).
-2a. E7's fifteen differentials replay exactly through the reference importer, ownership rule included.
-3. `DELETE … WHERE _mssql_page IN (…)` with each table's delete set (the `changed`, `freed`,
-   `dead_au`, `gone_au`, `dead_rowgroup` and, with 090, `pending_applied` pages with `holds_rows`
-   whose `from_object_id` is that table) removes exactly the lake rows the file no longer has there,
-   on every chain step, and the `au_moved` pages name exactly the rows a SWITCH moves (E7's five
-   variants).
-4. A differential alone without `base` is refused by name; with `base`, it decodes.
-5. Every D6 refusal names table, row, column and node.
-6. An export retried with the same units produces identical files (bytes, given the same writer
-   settings).
-7. With `partition_by`, every file's `partition_value` equals DuckLake's own value for each of its rows
-   (computed by the same expression in the same session); E7's `datetime2(7)` edge rows (b − 100 ns,
-   b − 500 ns) land in the file DuckLake would put them in, under an `epoch_*` spec (floored) and a
-   calendar one (rounded) alike, and a `datetimeoffset` table gets the same `epoch_*` values under
-   two session TimeZones.
-8. An export of a wide table under a spec with many values per unit, with a small `memory_limit`
-   and several `threads`: the writers' buffers stay under their share, a quarter of that limit
-   (DuckDB's memory accounting), and every row is written; only the file count grows. With a
-   `max_memory` below the limit, under a quarter of `max_memory`; a table whose LOB values are far
-   wider than its estimated row width stays under it too, in smaller row groups.
-9. The 20 GB full of 085 acceptance 13, exported and imported by the reference importer with
-   `memory_limit = '1GB'` and every thread, completes: the peak memory DuckDB accounts
-   (`duckdb_memory()`, the buffer manager's used bytes) stays under the limit, and every table equals
-   RESTORE. With `max_memory := '512MB', max_threads := 2` on the export likewise: the memory it
-   reserves (`duckdb_memory()`'s `EXTENSION` tag) stays under its half, 256 MB (085 D17), at most two
-   units at a time.
+1. PR 1: the feed check holds on every chain, on every version, with no applier.
+2. Every step of every chain, on every version, equals RESTORE in `mirror`.
+3. Each mode keeps exactly what its rule says on the purge fixture, D3's limit included.
+4. A step applies only the tables `changed_tables` lists, and none it does not list differs from RESTORE.
+5. A retried or concurrent apply leaves the lake equal to one applied once.
+6. One snapshot per applied version, except where D11's `per_table` loads a table first (the first
+   point, a table a pattern newly matches), its `extra_info` naming the file.
 
 ## Tasks
 
-**PR 1 — the incremental scan path (v1 importable)**
-1. LSN type and parsing; `since_lsn` on scan and catalog — 1.5 d
-2. Base inputs: side connection, `read_parquet`, schemas, validators — 3 d
-3. Lake-mode liveness with base allocation images; the catalog from mirror ⊕ file — 4 d
-4. `mssql_backup_changed_pages`: changed, freed runs, dead and gone AUs, `au_moved` (E7's
-   ownership comparison); each page's `base_au_id` from the base IAM chains (the walk from each AU's
-   first IAM, liveness in the base images, the double-claim refusal), `holds_rows`, the base pages of
-   every dead, gone and moved AU, `expand` — 6 d
-5. `mssql_backup_allocation`: lake mode, the attribution check (task 4's chain walk over the
-   returned images) — 1.5 d
-6. `_mssql_rid` of base tables; `mssql_backup_catalog` with `since_lsn` — 1 d
-7. The hybrid walk over 085's plain `_mssql_lob` (085 task 20, DQ-05), root identity, `text_exact`,
-   refusals — 4 d
-8. `mssql_backup_chain_check` — 1.5 d
-9. Reference importer, E1 / E2 chains and E7's fifteen maintenance chains in the oracle lane,
-   counterfactual assertions, D4's fixture, lake-vs-lake identity — 7 d
-10. `fuzz_backup_base_inputs` — 1 d
+**PR 1 — the change feed completed (reader)**, as four PRs, each with its part of the feed check
+(§ Testing; review of #802):
 
-**PR 2 — the export**
+- PR 1a, the recovered feed:
+  1. `recovery :=` on the three change functions; W(P) on a recovered full or differential
+     (`RecoveredBackup::watermark`, D2); the step's recovered version shared through 090's
+     `OpenedBackup::Recovered` / `RecoveredTableOf`; the statuses; the feed check in the oracle lane,
+     and the `chain` fixture — 8 d
+  2. `mssql_backup_changed_tables`; the new `mssql_backup_snapshots` columns — 4 d
+- PR 1b, the keys:
+  3. `mssql_backup_indexes`, `bk.indexes()` (the model reads `sysidxstats` / `sysiscols`), the
+     `table_key_changed` event — 4 d
+- PR 1c, the moves:
+  4. `rid_moves`: the pairing by values first, then by rid; `_mssql_old_rid`; `_mssql_cause`
+     (second review of #802) — 4.5 d
+  5. By-value comparison where layouts differ: check, fix if needed — 1–2 d
+- PR 1d, clustered columnstore:
+  6. Clustered columnstore row changes (rowgroups, delete bitmap, delta stores, pairing by key or
+     digest) — 8–10 d
 
-11. `mssql_backup_export_plan`: heap ranges, clustered key ranges from level-1 pages, partitions,
-    changed sets — 3 d
-12. `mssql_backup_export`: parallel Parquet writers, rotation, naming, statistics rows, retry
-    determinism; `partition_by` and `order_by` (the sort when physical order does not satisfy it),
-    `parquet_options`; the attribution check repeated on the written pages; the memory cap on open
-    files, running units and row-group bytes from `max_memory` / `max_threads` (085 D17's split), with
-    acceptance 8's and 9's tests — 7 d
+**PR 2 — the applier, DuckLake profile** (after PR 1a–1c; until PR 1d a clustered columnstore table
+is applied by D7's comparison at each step that lists it: correct, slower)
+
+7. First, the test build with DuckLake (`MSSQL_TEST_DUCKLAKE`). Its SQL tests carry task 7's checks
+   of what the design assumes of DuckLake (review of #802), run on 2026-12-18 against stock DuckDB
+   2.0.1 and DuckLake `08089b16` ([measured/T7-ducklake.md](measured/T7-ducklake.md)); they changed D5,
+   D6 and D13. The checks:
+   - D5's promotion rule;
+   - D3's statements over inlined data;
+   - D13's conflict rule and change kinds;
+   - GEOMETRY's CRS and VARIANT's tags (D6);
+   - an encrypted lake (DQ-28).
+
+   — 3 d
+8. The side connection (prototyped first), `mssql_backup_apply` / `_apply_plan` / `_import_status` /
+   `mssql_backup_lake_snapshot`, the registry and its `head` row, version selection and `step`,
+   retries, the refusals, foreign writes (D13) — 5 d
+9. DDL planner: events → DDL by mode (D5), the DuckLake profile's types (D6), the layout proposal (D12),
+   the registry's columns and views — 6 d
+10. Rows: the change set classified by key, equal updates dropped, TRUNCATE / SWITCH OUT first (by
+    `_mssql_cause`), DELETE / archive + MERGE by key or `_mssql_rid` / `_mssql_old_rid`,
+    `_mssql_deleted_at` (D3, D4), the modes and their changes, reloads, key changes and breaks (D7, by
+    key or by values), the `unrecoverable` policy, `as_read`'s healing and the lagging tables' own Ps
+    (D8, second review of #802); the promotion measurement of D5 — 8.5 d
+11. `keep_history` (D10) — 2 d
+12. Initial load (D11), both `initial_load` forms — 2 d
+13. The oracle lane over the chains, with the four chain fixtures `generate.sh` does not make by
+    default, checked on every version; the mode, evolution, key, failure and unrecoverable tests, the
+    purge fixture's cases of the second review of #802 among them; the initial-load measurement that
+    decides the export — 6 d
+
+**PR 3 — retention**
+
+14. The pruning policy, `mssql_backup_expire`, the files-still-needed report — 4 d
 
 **Across PRs**
 
-13. Docs (README, `DATAMODEL.md`: the incremental flow and its diagram, CLAUDE.md, CHANGELOG) — 1 d
+15. Docs: README, `DATAMODEL.md` (the import flow and its diagram), `CLAUDE_FUNCTIONS.md`, CLAUDE.md,
+    CHANGELOG — 2 d
 
-**Follow-ups (not in the total)**
+**Total ≈ 68–71 days** (PR 1 29.5–32.5 over four PRs, PR 2 32.5, PR 3 4, docs 2), on top of 090's chain
+mode (spec 090 D12: ≈ 28–29 d with C5 and C6, #808; files-as-base costed 22–24 d). PR 2 does not wait for chain mode: on fulls and differentials it
+mirrors at the differentials' cadence, and log backups join as versions when chain mode lands, with no
+change to the applier. For comparison, the 2026-11-05 draft costed 41.5 d here, and mssql-ducklake's 022–024 117 d (PR #56 at
+`7a1b80a`; 025 not costed).
 
-14. The log's summary spilled to disk (owner, 2026-11-22): a log backup's summary can pass `memory_limit`,
-    where it is refused by name today. It is needed whole and by key (a transaction's state is known at
-    the log's end; a table's status looks up pages), so spilling means a buffer-managed, partitioned form
-    keyed by unit and page (as `mssql_backup_table_changes` pairs its rows, `LoneRows` / `PlacedChanges`),
-    built together with the parallel log reading and undo / redo (this spec and 090) rather than before
-    them: the log is read by transaction and page there anyway — not costed
+## Open points (the owner's)
 
-**Total ≈ 41.5 days, 8 weeks** (PR 1 ≈ 30.5 days; PR 2 ≈ 10 days; docs 1 day; 37 before E7's
-ownership rule and the DuckLake layout parameters joined tasks 4, 9 and 12, 40 before the IAM chain
-walk and the attribution check joined tasks 4, 5 and 12, 41.5 before the export's memory cap joined
-task 12, 42 before a day of task 7, the plain `_mssql_lob` output, moved to 085 task 20, DQ-05, 41
-before `max_memory` / `max_threads` and acceptance 9 joined task 12).
-R§8 did not cost the reader's incremental API separately (phase 2's 3–4 weeks are mssql-ducklake's
-import).
+1. Pruning defaults N, M, K (PR 3).
+2. Whether mssql-ducklake's PRs #56 and #57 are closed with a pointer here.
+
+Decided (owner, 2026-12-17): `initial_load` defaults to `'per_table'` (D11); `keep_history` is in v1
+(D10). Decided (owner, 2026-12-18): D3's two refinements of DQ-49 (review of #802): a delete an
+`accumulate` / `retain` table keeps leaves the row archived (`_mssql_deleted_at`), out of every later
+match; and an update whose key changed is applied as a delete and an insert, so `accumulate` keeps the
+old-key version.
 
 ## Risks
 
-- **D4 rests on reasoning** about allocation pages absent from a differential; the fixture is the
-  check. If R1's "copied iff written since the base" fails for an allocation page, D4 still holds
-  because it uses the base image only when the file has none.
-- **Old LOB bytes** follow design C (D6; DQ-01, accepted). `raw` for `xml` / `json` / CLR off-row
-  values waits for a fixture that shows a partial update leaving their fragments out of a
-  differential; until then a splice over one is refused by name.
-- **Delete pruning: one check left.** DuckLake builds no file filter for a `BLOB` column
-  (`DL/storage/ducklake_metadata_manager.cpp:1764-1765`). mssql-ducklake measured it on 5 files, each
-  holding a distinct page range: a BLOB `=` / `IN` / `IN (SELECT …)` / `BETWEEN` read 5 of 5 files,
-  the same values as BIGINT 1 of 5, as hex VARCHAR 1 of 3; HUGEINT is not pruned at all. So
-  `_mssql_page` is hex `VARCHAR` (085 D8), and its min/max per file prunes a delete. Files written in
-  physical order (the default) hold contiguous pages, so a changed page touches few files. A lake
-  sort order (022 D5 / DuckLake `SET SORTED BY`; `order_by` not satisfied by physical order) scatters
-  a page's rows over many files and makes a delete scan more of them — a cost, never a wrong row;
-  the importer proposes no such sort (DQ-25, accepted), but a user may declare one. DuckLake runs the
-  file filter as string comparisons in the metadata database
-  (`DL/storage/ducklake_metadata_manager.cpp:1693-1745`). On a SQL Server catalog mssql-ducklake
-  stores every `VARCHAR` column, the min/max statistics columns included, under
-  `Latin1_General_100_BIN2_UTF8`, which compares by code point, so fixed-width uppercase hex orders
-  as bytes; its comment says this is what makes DuckLake's pushed min/max prune correctly (its
-  `src/include/mssql_metadata_manager.hpp:165-168`, `src/mssql_metadata_manager.cpp:161`,
-  `src/mssql_catalog_shape.cpp:833-847`), and a test keeps it. To verify (mssql-ducklake's 022 task
-  11, 023 D4 / task 6), after N differentials and after a `merge_adjacent_files`: a
-  `DELETE … WHERE _mssql_page IN (SELECT …)` prunes the VARCHAR column through DuckDB's dynamic join
-  filter, as measured for BIGINT (if not, the expansion passes the delete set as constants: an `IN`
-  list cut into chunks, with `BETWEEN` bounds per contiguous range).
+- **The side connection** inside a running statement has no precedent in this extension (DuckLake and
+  duckdb-iceberg use worker connections). Session settings are not inherited, so the applier passes the
+  `mssql_*` session values it needs. Prototyped first (task 8).
+- **Keyless tables are costly on moves**: a heap REBUILD, a shrink, or a CCI's tuple mover rewrites that
+  lake table's moved rows (D4 (c)). It is correct, named in a WARNING, and avoided by a unique key at the
+  source.
+- **`accumulate` / `retain` can lose a row deleted and replaced inside one step** (D3's limit): a key
+  deleted and inserted again, a heap slot an insert reuses. Named in a WARNING when configured;
+  `keep_history` keeps the row. A string key changed only in case or trailing spaces archives its old
+  spelling (D3).
+- **Value pairing** reads every row of the rowgroups that appeared and went; a REORGANIZE of a large
+  partition is a large step.
+- **Real-world coverage** rests on 090's guards. A TDE log tail is refused (087 E10), and its tables
+  fall under `unrecoverable` (090 D3, D7). A database with RCSI, ADR or snapshot isolation is not caught
+  at all: its version tags are unmeasured, and its tables are recovered and reported as recovered. Until
+  090's guards land, the applier can only say so: in the docs, and in a WARNING when it can see the
+  setting in the backup (to be located; 090 names a boot-page flag).
+- **DuckLake behaviours the applier rests on**, checked at `08089b16` in task 7
+  ([measured/T7-ducklake.md](measured/T7-ducklake.md)):
+  - the promotion rule (D5);
+  - the conflict rule and the snapshot log's change kinds (D13);
+  - `MERGE`, `DELETE` and `UPDATE` over inlined, Parquet and mixed rows. DuckLake's data inlining is
+    left at its default: the reason 022 D6 turned it off, deletes by page, is gone;
+  - VARIANT's tags and GEOMETRY's CRS (D6).
 
-  `_mssql_page` keeps its statistics: never in `skip_stats_columns`, and at 26 characters at most
-  under mssql-ducklake's `stats_length` (1024 by default, its spec 018).
-- **The side connection** inside a running query is a precedent in DuckLake and duckdb-iceberg, not
-  yet in this extension: prototype it first (task 2).
-- **Base files can be large** after a heavy LOB change (they carry every deleted row's LOB values);
-  they are read into buffer-managed storage and spill (§ Resources).
-- **Second GAM interval** (files over 4 GB) and **SHRINKFILE … EMPTYFILE** were not exercised
-  (E2§10).
-- **Columnstore** under a differential is unmeasured (088 E11); its units, the delete-bitmap
-  output (newly deleted tuples by rowgroup key and `_mssql_rid`) and the SWITCH of a partition with
-  an OPEN delta store wait for it.
-- **DuckLake compaction** and `CHECKPOINT` move rows between files; that changes nothing the
-  importer keeps, which refers to no file position, only the delete cost above when a compaction
-  re-sorts. A compaction committed during an import that merges or rewrites a file the import
-  deletes from makes the import's commit conflict. In autocommit `ducklake_mssql_backup_commit` runs
-  validate, DDL, DELETEs, the SWITCH copy and apply in one transaction on a side connection and, on a
-  conflict, retries them on the export's files up to N times (N = the importer's
-  `import.conflict_retries`, 3 by default; N+1 attempts); inside an explicit transaction the COMMIT
-  fails and a re-run resumes from the export (022 D1, 023 D11).
-- **The export's files wait unregistered** in the lake's `DATA_PATH` until the importer's commit.
-  DuckLake's orphan cleanup, which every `CHECKPOINT` runs (`DL/storage/ducklake_checkpoint.cpp:21-24`),
-  deletes unregistered files older than `delete_older_than` (2 days by default,
-  `DL/functions/ducklake_cleanup_files.cpp:56`). The importer warns when an export may outlive it and
-  refuses to register a file its manifest names that is gone (022 D9).
-- Decided ([decisions.md](../085-backup-reader-core/decisions.md)): old LOB bytes by design C (D6;
-  DQ-01); opaque service columns, `_mssql_lob` a `BLOB` and `_mssql_page` hex `VARCHAR` (DQ-02);
-  Parquet side files under `base`, read on a side connection (D10; DQ-12); the export in mssql (D9;
-  DQ-18).
+  Any of these may change with the pin, so the test build carries them as SQL tests (task 7) and runs
+  them on every bump.
 
 ## References
 
-- RESEARCH.md §5 (row identity), §6.2 (the import: one snapshot per file, Parquet first, deletes by
-  `_mssql_page`, the operating model, why a differential needs nothing but itself and the lake, what still
-  needs older bytes, prototype rules 1–8).
-- research-ducklake-import.md §4 (export then one commit), §5 (deletes by `_mssql_page`, the delete
-  set, physical order, the cost of a delete), §7
-  (partitioning), §8 (where things live, worker connections), §9 (pipelines, side state).
-- E1 short answer, §2 (lake layout), §3, §4.2–§4.5, §4.8, §5 rules 1–11.
-- E2 §0 R1–R11, §1–§5, §9.
-- E3 §7.5. E6 §3.1, §3.4, §6.5–§6.8.
-- E7 §3 (DuckDB's transform caveats, measured with DuckDB's own functions; DuckLake's `epoch_*`
-  differ, D9), §4 (each maintenance operation in a differential), §5 (the general rule, the
-  ownership rule, the lake replay), §7 (not covered).
-- 085 D4, D8, D9, D17; 088 D3, D7; 090 (pending pages, stale pages, recovery in lake mode).
+- DQ-47, DQ-48, DQ-49, DQ-52, DQ-53 ([decisions.md](../085-backup-reader-core/decisions.md));
+  [files-as-base.md](../090-backup-tail-recovery/files-as-base.md); E25
+  (`../085-backup-reader-core/research/experiments/E25-log-chain.md`).
+- 085 D6, D8, D9, D17; 088 D3, D7, A4, acceptance 8; 090 D3, D7, D9, D10, chain mode; spec 077 W1
+  (`IsRoundTripExactForKey`).
+- mssql-ducklake PR #56 (`7a1b80a`): 022 D3 (types), D5 (partitioning), D8 (provenance); PR #57: 025.
+- DuckLake at mssql-ducklake's pin `dcf71031`: `DL/storage/ducklake_merge_into.cpp`,
+  `DL/storage/ducklake_table_entry.cpp:956-967,1463-1506`, `DL/common/ducklake_types.cpp`,
+  `DL/functions/ducklake_set_commit_message.cpp`. At the test pin `08089b16`:
+  `DL/storage/ducklake_transaction_state.cpp:228-371` (conflicts),
+  `DL/functions/ducklake_snapshots.cpp:95-136` (change kinds), `DL/common/ducklake_types.cpp:202-203`;
+  task 7's checks ([measured/T7-ducklake.md](measured/T7-ducklake.md)).
+- Iceberg (checked 2026-12-17): duckdb.org/docs/2.0/core_extensions/iceberg/writing_to_iceberg;
+  duckdb.org/2026/05/29/new-iceberg-features; unitycatalog.io/docs/how-to/iceberg-rest;
+  learn.microsoft.com/en-us/fabric/onelake/table-apis/iceberg-table-apis-get-started.

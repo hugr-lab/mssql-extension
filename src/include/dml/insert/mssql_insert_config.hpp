@@ -5,6 +5,13 @@
 #include "duckdb/common/types.hpp"
 
 namespace duckdb {
+namespace mssql {
+namespace codec {
+namespace spatial {
+class SpatialValidator;
+}
+}  // namespace codec
+}  // namespace mssql
 
 //===----------------------------------------------------------------------===//
 // Default Values for INSERT Settings
@@ -134,6 +141,13 @@ struct MSSQLInsertColumn {
 	// Precision/scale for DECIMAL types
 	uint8_t precision;
 	uint8_t scale;
+
+	// Spec 093 T6: a geometry / geography column's SRID for every value (from the source's CRS; geography 4326),
+	// and whether its values are the server's stored bytes (geometry_as 'native'), sent as they are.
+	uint32_t srid = 0;
+	bool spatial_native = false;
+	//! spatial_validate (DQ-51): ST_IsValid ANDed into the value's V; null when off.
+	shared_ptr<mssql::codec::spatial::SpatialValidator> validator;
 
 	// Default constructor
 	MSSQLInsertColumn()

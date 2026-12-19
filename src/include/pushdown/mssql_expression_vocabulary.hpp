@@ -35,6 +35,11 @@ struct SqlParamSet;
 struct ExpressionEncodeResult {
 	std::string sql;  // T-SQL fragment (empty if not supported)
 	bool supported;	  // True if expression was fully encoded
+	//! Spec 094 D0: with `supported`, the condition holds for a superset of the rows DuckDB's does (a vector
+	//! distance against a widened threshold): sound only where DuckDB applies the expression again. Only AND
+	//! and OR pass it up; every other parent, and every caller that takes a result as exact, refuses it
+	//! (FilterEncoder::EncodeExpression, unless ExpressionEncodeContext::allow_superset).
+	bool superset = false;
 };
 
 //! A rendered operand, with what the atoms need to know about it.
@@ -78,6 +83,10 @@ public:
 	//! A BOOLEAN value is not a T-SQL predicate: `WHERE [b]` errors 4145,
 	//! `WHERE ([b] = 1)` is the condition. A condition is returned as is.
 	static std::string AsCondition(const SqlOperand &operand);
+	//! AsCondition's inverse (issue #636): a condition as the bit value DuckDB gives it, three-valued --
+	//! `CASE WHEN c THEN CAST(1 AS bit) WHEN NOT (c) THEN CAST(0 AS bit) END`, NULL where c is UNKNOWN. A
+	//! value is returned as is. Where a value is assigned (a staged MERGE's SET and INSERT values).
+	static std::string AsValue(const SqlOperand &operand);
 
 	//===--------------------------------------------------------------------===//
 	// Operators
@@ -116,8 +125,9 @@ public:
 	static bool IsTransparentCast(const LogicalType &source, const LogicalType &target);
 	//! The date-part extractors of the function table.
 	static bool IsDatePartFunction(const std::string &name);
-	//! A cast between naive-timestamp precisions, which a date part does not
-	//! see (spec 070 W1): strippable under a date-part function only.
+	//! A cast between naive-timestamp precisions to the same or a finer unit,
+	//! which a date part does not see (spec 070 W1): strippable under a
+	//! date-part function only. One to a coarser unit rounds (#515).
 	static bool IsNaiveTimestampCast(const LogicalType &source, const LogicalType &target);
 	//! The mapping for `name` applied to arguments of `arg_types`, or null with
 	//! the reason: unmapped, wrong arity, `%` on a non-integer (8117), a date
@@ -146,7 +156,14 @@ public:
 	//! case-insensitive one it matches case variants, as `=` does (spec 079 D4:
 	//! string sets are the server's). No case-insensitive form: the server's
 	//! LOWER is not DuckDB's lower (#392).
-	static std::string Like(const std::string &value, const std::string &pattern);
+	//! An operand of + - * as DuckDB computes with it: a money / smallmoney column (`sql_type_name`) cast to the
+	//! DECIMAL DuckDB has for it (`type`). The server's money arithmetic stays money, and a smallmoney sum overflowed
+	//! it (8115) where DuckDB's decimal sum did not (#653). Anything else as it is. FilterEncoder's: NodeWriter takes
+	//! no money operand (KindOf: None), and neither pushes a negation of one.
+	static std::string ArithmeticOperand(const std::string &sql, const LogicalType &type,
+										 const std::string &sql_type_name);
+	//! `blank_padded`: the value is a char(n) / nchar(n) column, matched with its padding trimmed (#653).
+	static std::string Like(const std::string &value, const std::string &pattern, bool blank_padded = false);
 	//! A DuckDB LIKE pattern as T-SQL reads it: `%` and `_` mean the same on
 	//! both sides and neither has a default escape, but `[` opens a character
 	//! class in T-SQL only, so it is taken literally as `[[]`.

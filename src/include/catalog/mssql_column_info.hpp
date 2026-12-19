@@ -153,6 +153,9 @@ struct MSSQLColumnInfo {
 	//! are not the values DuckDB orders (`ab` + TAB is stored `ab\t ` and sorts
 	//! before `ab  `). Not `varchar(max)`: a sort on an unbounded key.
 	bool OrdersLikeDuckDBAsBytes() const;
+	//! A fixed-length string, `char(n)` / `nchar(n)`: stored blank-padded to its length and read trimmed, so what the
+	//! server matches against it (LIKE) is the padded value, not the one DuckDB reads (#653).
+	bool IsBlankPadded() const;
 
 	// Map SQL Server type to DuckDB LogicalType
 	//! Spec 060: the type to REPORT for this column — MSSQL_VARCHAR(n) /

@@ -180,6 +180,8 @@ struct Options {
 	size_t msda_header = 60;
 	//! The MQDA stream's bytes, when not empty (else mqda_bytes of 0x5A).
 	Bytes mqda_content;
+	//! SCIN +87, msdb's type letter ('D', 'I', 'L', ...); 0 leaves the byte zero, an unknown letter.
+	uint8_t type_letter = 0;
 };
 
 inline Bytes BuildImage(const Options &o) {
@@ -246,6 +248,7 @@ inline Bytes BuildImage(const Options &o) {
 	}
 	PutGuid(scin, 200, 0x60);
 	PutGuid(scin, 224, 0x70);
+	scin[87] = o.type_letter;
 	scin[244] = 0x08;
 	PutLsn(scin, 260, 46, 100, 1);
 	{

@@ -1,16 +1,21 @@
 #include "catalog/mssql_catalog.hpp"
+#include "query/mssql_query_hints.hpp"
 
 #include "catalog/mssql_catalog_debug.hpp"
 #include "catalog/mssql_table_entry.hpp"
 #include "connection/mssql_settings.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/parser/expression/case_expression.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/result_modifier.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
@@ -101,7 +106,7 @@ MSSQLCatalog::PushdownTable MSSQLCatalog::ResolvePushdownTable(const BaseTableRe
 		}
 		auto entry = GetEntry(*context, CatalogType::TABLE_ENTRY, Identifier(schema), Identifier(name),
 							  OnEntryNotFound::RETURN_NULL);
-		if (!entry && startup_.remote_pushdown && schema == DEFAULT_SCHEMA) {
+		if (!entry && schema == DEFAULT_SCHEMA) {
 			entry = GetEntry(*context, CatalogType::TABLE_ENTRY, Identifier(default_schema_), Identifier(name),
 							 OnEntryNotFound::RETURN_NULL);
 		}
@@ -133,10 +138,37 @@ bool MSSQLCatalog::Supports(RemoteCapability capability) const {
 	switch (capability) {
 	case RemoteCapability::IS_REMOTE:
 	case RemoteCapability::EXECUTE_QUERY_NODE:
-		return startup_.remote_pushdown;
+		return true;
 	default:
 		return false;
 	}
+}
+
+bool MSSQLCatalog::RemotePushdownOn(ClientContext &context) const {
+	Value session;
+	if (MSSQLSessionSetting(context, "mssql_remote_pushdown", session)) {
+		return BooleanValue::Get(session);
+	}
+	if (startup_.remote_pushdown >= 0) {
+		return startup_.remote_pushdown == 1;
+	}
+	return BooleanValue::Get(MSSQLGlobalSetting(context, "mssql_remote_pushdown"));
+}
+
+int64_t MSSQLCatalog::Maxdop(ClientContext &context) const {
+	// Not measured on Fabric / Synapse, whose plans are their own: no hint there, whatever the session set -- a SET
+	// for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801).
+	if (GetDmlCapabilities().platform != mssql::DmlPlatform::SqlServer) {
+		return 0;
+	}
+	Value session;
+	if (MSSQLSessionSetting(context, "mssql_maxdop", session)) {
+		return BigIntValue::Get(session);
+	}
+	if (startup_.maxdop >= 0) {
+		return startup_.maxdop;
+	}
+	return BigIntValue::Get(MSSQLGlobalSetting(context, "mssql_maxdop"));
 }
 
 // Spec 079 D1: the expression overload is asked only about constructs that
@@ -247,11 +279,22 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 			types[i].push_back(column.Type());
 		}
 	}
+	// D6, revised 2026-12-17: whether this session's statements go at all -- its own SET, else the ATTACH option,
+	// else SET GLOBAL -- decided in the dry run only: the kept run cannot hand a DML back.
+	if (!context && !RemotePushdownOn(*resolved[0].context)) {
+		why =
+			"remote pushdown is off (this session's mssql_remote_pushdown, else the remote_pushdown ATTACH option, "
+			"else SET GLOBAL)";
+		return false;
+	}
 	// The session's settings are the context's: RemoteExecute's own, or, for
 	// the context-free hooks, the one that resolved the tables.
 	auto options = mssql::SQLWriterOptions::FromContext(*resolved[0].context);
+	options.context = resolved[0].context;
+	options.spatial_validate = SpatialValidateOption();
 	options.utf8_on_wire = UTF8SupportObserved() == Utf8Support::Granted;
 	options.client_transcode = ClientTranscode();
+	options.offset_fetch = !GetDmlCapabilities().IsSynapse();
 	if (dml) {
 		// Read per rewrite (D5; GLOBAL scope), in the dry run only: the kept run
 		// cannot hand a DML back, so a SET between the two must not turn an
@@ -262,7 +305,18 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		}
 		options.dml_from_join = GetDmlCapabilities().update_from_join;
 		options.merge = GetDmlCapabilities().merge;
+		// No datetimeoffset year bounds, which the kept run could compute otherwise
+		// (SQLWriterOptions::session_zone_dates).
+		options.session_zone_dates = false;
+	} else {
+		// The ORDER BY rule: a SELECT's own ORDER BY that the server would order otherwise is DuckDB's, above the
+		// vehicle (WrittenQuery::sorted_in_duckdb; VehicleNodeFor).
+		options.sort_in_duckdb = true;
+		// Spec 094 P1b: the scan's answer (mssql::VectorDistancePushdown) for a statement pushed whole.
+		options.vector_distances = LoadVectorPushdown(*resolved[0].context) && ReadsVectorBytes();
 	}
+	// Spec 094 P2b: a spatial predicate as the server's method, in a SELECT and a DML pushed whole alike.
+	options.spatial_predicates = LoadSpatialPushdown(*resolved[0].context);
 	mssql::SQLWriter writer(options, [&](const BaseTableRef &ref, mssql::WriterTable &table) {
 		for (idx_t i = 0; i < refs.size(); i++) {
 			if (refs[i] != &ref) {
@@ -295,10 +349,17 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		return false;
 	});
 	writer.SetWrittenUnqualified(WrittenUnqualified);
+	bool written;
 	if (node.type == QueryNodeType::INSERT_QUERY_NODE) {
-		return writer.WriteInsert(node, insert_target, out, why);
+		written = writer.WriteInsert(node, insert_target, out, why);
+	} else {
+		written = dml ? writer.WriteDml(node, out, why) : writer.Write(node, out, why);
 	}
-	return dml ? writer.WriteDml(node, out, why) : writer.Write(node, out, why);
+	if (written && context) {
+		// mssql_maxdop on the statement as sent (the kept run), each pushed part its own statement.
+		out.statement = mssql::WithMaxdop(out.statement, Maxdop(*context));
+	}
+	return written;
 }
 
 // The dry run (D1): renderability only. Whether the node gains anything over
@@ -309,6 +370,14 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 bool MSSQLCatalog::SupportsPushdown(const QueryNode &node) {
 	mssql::WrittenQuery written;
 	string why;
+	// D6: off for this session -- before any branch below answers yes without resolving a table of its own (a node
+	// naming only a CTE of an enclosing scope, review of #801). The context is the one that resolved this catalog's
+	// tables for the statement; WriteResolved checks again with the tables' own.
+	auto resolving = mssql::LastResolvingContext(*this);
+	if (resolving && !RemotePushdownOn(*resolving)) {
+		MSSQL_CATALOG_DEBUG_LOG(1, "SupportsPushdown(node %s): no: remote pushdown is off", node.ToString().c_str());
+		return false;
+	}
 	if (node.type == QueryNodeType::UPDATE_QUERY_NODE || node.type == QueryNodeType::DELETE_QUERY_NODE ||
 		node.type == QueryNodeType::INSERT_QUERY_NODE || node.type == QueryNodeType::MERGE_QUERY_NODE) {
 		// Spec 080 D1: whole, or the shipped path -- never in parts (a refused
@@ -356,6 +425,29 @@ bool MSSQLCatalog::SupportsPushdown(const QueryNode &node) {
 	return false;
 }
 
+// The node a pushed part is replaced by: `SELECT * FROM <vehicle>`, or (the
+// ORDER BY rule) with the ORDER BY the writer left to DuckDB, by result column
+// positions, and the node's LIMIT / OFFSET after it.
+static unique_ptr<QueryNode> VehicleNodeFor(unique_ptr<TableRef> vehicle, const QueryNode &node,
+											const mssql::WrittenQuery &written) {
+	auto select = SelectStarFrom(std::move(vehicle));
+	if (written.sorted_in_duckdb.empty()) {
+		return select;
+	}
+	auto order = make_uniq<OrderModifier>();
+	for (auto &key : written.sorted_in_duckdb) {
+		order->orders.emplace_back(key.type, key.null_order,
+								   make_uniq<ConstantExpression>(Literal::Integer(int64_t(key.position))));
+	}
+	select->modifiers.push_back(std::move(order));
+	for (auto &modifier : node.modifiers) {
+		if (modifier->type == ResultModifierType::LIMIT_MODIFIER) {
+			select->modifiers.push_back(modifier->Copy());
+		}
+	}
+	return select;
+}
+
 // A node that renders AND gains over the scan, written; else false. Never one
 // that names a CTE of an enclosing scope.
 bool MSSQLCatalog::WritePushablePart(const QueryNode &node, mssql::WrittenQuery &written,
@@ -366,6 +458,11 @@ bool MSSQLCatalog::WritePushablePart(const QueryNode &node, mssql::WrittenQuery 
 	if (!(node.type == QueryNodeType::SELECT_NODE || (nested && node.type == QueryNodeType::SET_OPERATION_NODE)) ||
 		!mssql::SQLWriter::PushesMoreThanScan(node, &WrittenUnqualifiedProbe()) ||
 		NamesScopeTable(const_cast<QueryNode &>(node), scope) || !WritePushdown(node, written, why, context)) {
+		return false;
+	}
+	if (!written.sorted_in_duckdb.empty() &&
+		!mssql::SQLWriter::PushesMoreThanScan(node, &WrittenUnqualifiedProbe(), false)) {
+		// The ORDER BY rule: DuckDB sorts either way, and what the server would run is a scan.
 		return false;
 	}
 	if (nested && written.value_divergence) {
@@ -432,7 +529,7 @@ void MSSQLCatalog::PushNestedParts(ClientContext &context, QueryNode &node, cons
 			const bool kept = keep && IsSetOperationChild(node, slot);
 			mssql::WrittenQuery written;
 			if (!kept && WritePushablePart(*slot, written, context, inner, true)) {
-				slot = SelectStarFrom(VehicleFor(written));
+				slot = VehicleNodeFor(VehicleFor(written), *slot, written);
 				return;
 			}
 			PushNestedParts(context, *slot, inner, kept);
@@ -459,8 +556,17 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 		}
 		return DmlVehicleFor(written);
 	}
-	if (WritePushablePart(*node, written, context, {}, false)) {
-		return VehicleFor(written);
+	// D6: off for this session -- the dry run should not have said yes, but nothing it left unchecked goes (review
+	// of #801): the node is handed back as itself, no part pushed. A DML cannot be (above: the dry run decided it).
+	const bool on = RemotePushdownOn(context);
+	if (on && WritePushablePart(*node, written, context, {}, false)) {
+		if (written.sorted_in_duckdb.empty()) {
+			return VehicleFor(written);
+		}
+		MSSQL_CATALOG_DEBUG_LOG(1, "RemoteExecute: pushed, sorted by DuckDB above it: %s", written.statement.c_str());
+		auto statement = make_uniq<SelectStatement>();
+		statement->node = VehicleNodeFor(VehicleFor(written), *node, written);
+		return make_uniq<SubqueryRef>(std::move(statement));
 	}
 	// The node as a whole does not go: it renders but gains nothing over the
 	// catalog scan, or it holds something the writer has no form for. It is
@@ -468,7 +574,9 @@ unique_ptr<TableRef> MSSQLCatalog::RemoteExecute(ClientContext &context, unique_
 	// path, which (unlike a pushed node) still takes the filters from ABOVE it
 	// (measured: an outer `id = 2` reaches the scan's WHERE through a UNION) --
 	// with every nested part that renders and gains pushed on its own.
-	PushNestedParts(context, *node, {});
+	if (on) {
+		PushNestedParts(context, *node, {});
+	}
 	RestoreTableNames(*node);
 	MSSQL_CATALOG_DEBUG_LOG(1, "RemoteExecute: handed back, parts pushed: %s", node->ToString().c_str());
 	auto statement = make_uniq<SelectStatement>();
@@ -532,18 +640,45 @@ unique_ptr<TableRef> MSSQLCatalog::VehicleFor(mssql::WrittenQuery &written) {
 	for (auto &type : written.cast_types) {
 		casts = casts || type.id() != LogicalTypeId::INVALID;
 	}
-	if (!casts) {
+	if (!casts && written.restored.empty()) {
 		return std::move(ref);
 	}
 	// A result column no wire type decodes into -- SUM over integers, HUGEINT
 	// in DuckDB, decimal(38,0) on the server -- is cast after the read, in a
 	// projection over the call: `SELECT c1, CAST(c2 AS HUGEINT) AS c2 FROM …`.
+	// Spec 094 P1b: a vector distance's rows outside the guard take DuckDB's value, computed there over the hidden
+	// copies of their vectors (`CASE WHEN h IS NOT NULL THEN <the query's call over h> ELSE d END`), which the
+	// projection then leaves out.
+	const idx_t visible =
+		written.visible_columns == DConstants::INVALID_INDEX ? written.column_names.size() : written.visible_columns;
 	auto select = make_uniq<SelectNode>();
-	for (idx_t i = 0; i < written.column_names.size(); i++) {
+	for (idx_t i = 0; i < visible; i++) {
 		const Identifier name(written.column_names[i]);
 		unique_ptr<ParsedExpression> column = make_uniq<ColumnRefExpression>(name);
 		if (written.cast_types[i].id() != LogicalTypeId::INVALID) {
 			column = make_uniq<CastExpression>(written.cast_types[i], std::move(column));
+		}
+		for (auto &restored : written.restored) {
+			if (restored.position != i) {
+				continue;
+			}
+			unique_ptr<ParsedExpression> held;
+			for (auto &hidden : restored.hidden) {
+				unique_ptr<ParsedExpression> test = make_uniq<OperatorExpression>(
+					ExpressionType::OPERATOR_IS_NOT_NULL, make_uniq<ColumnRefExpression>(Identifier(hidden)));
+				if (held) {
+					test = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(held),
+															std::move(test));
+				}
+				held = std::move(test);
+			}
+			auto restore = make_uniq<CaseExpression>();
+			CaseCheck check;
+			check.when_expr = std::move(held);
+			check.then_expr = restored.value->Copy();
+			restore->CaseChecksMutable().push_back(std::move(check));
+			restore->ElseMutable() = std::move(column);
+			column = std::move(restore);
 		}
 		column->SetAlias(name);
 		select->select_list.push_back(std::move(column));

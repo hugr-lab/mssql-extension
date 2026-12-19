@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +23,15 @@
 namespace duckdb {
 namespace mssql {
 namespace backup {
+
+//! Spec 097 task 5: a range of a stream read in order, start to end (a log tail), telling the layer below where its
+//! reads are about to be, so that layer reads ahead of them where that pays (RandomAccess::ReadInOrder).
+class InOrderReads {
+public:
+	virtual ~InOrderReads() {}
+	//! [offset, offset + count) of the stream is read next; offsets never go back.
+	virtual void Before(uint64_t offset, uint64_t count) = 0;
+};
 
 //! Positional reads of one file (or logical stream). DuckDB-free, so the parsers and their fuzz
 //! harnesses read memory; the extension adapts ByteSource to it.
@@ -33,6 +43,14 @@ public:
 	virtual void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const = 0;
 	//! The file's name, for errors.
 	virtual const std::string &Name() const = 0;
+	//! Spec 097 task 5: [from, to) of this stream is to be read in order, start to end. What the reader tells where it
+	//! reads, so the reads ahead of it are fetched while it parses; null (this default: memory, a test's access) where
+	//! nothing reads ahead. Lives no longer than the reads it serves.
+	virtual std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const {
+		(void)from;
+		(void)to;
+		return nullptr;
+	}
 };
 
 //! RandomAccess over bytes in memory (tests, fuzz harnesses, a decompressed header region).
@@ -104,7 +122,8 @@ MtfLayout WalkMtf(const RandomAccess &file);
 
 //! The blocks of a compressed container's logical stream: the MTF data set, SSET first and no
 //! TAPE or SFMB in it (an SFMB in it is refused). The same strict rules otherwise.
-MtfLayout WalkMtfDataSet(const RandomAccess &stream);
+//! `block_size` is the container's (ContainerBlockSize), its layout's soft filemark.
+MtfLayout WalkMtfDataSet(const RandomAccess &stream, uint32_t block_size);
 //! The TAPE block alone at the start of `tape`, its streams to its SPAD: a compressed container
 //! keeps it in its header, outside its data set (E13 follow-up, task 9).
 MtfLayout WalkMtfTape(const RandomAccess &tape);

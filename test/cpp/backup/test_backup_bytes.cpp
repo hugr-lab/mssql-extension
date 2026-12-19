@@ -5,6 +5,7 @@
 // SIZE_MAX would hit.
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -35,9 +36,79 @@ std::string ErrorOf(F f) {
 	return "";
 }
 
+int runner_calls = 0;
+
+void CountingRunner(std::vector<std::function<void()>> &jobs) {
+	runner_calls++;
+	for (auto &job : jobs) {
+		job();
+	}
+}
+
+// Spec 088 7b (review of #719): RunSideBySide hands its jobs to the registered runner, unless a SerialSideBySide on
+// this thread asks for them one after another (a call whose max_threads is 1); nested scopes keep the outer one's.
+void SideBySideChecks() {
+	SetSideBySideRunner(&CountingRunner);
+	std::vector<int> order;
+	std::vector<std::function<void()>> jobs;
+	for (int i = 0; i < 3; i++) {
+		jobs.push_back([&order, i]() { order.push_back(i); });
+	}
+	RunSideBySide(jobs);
+	Check(runner_calls == 1 && order.size() == 3, "jobs go to the registered runner");
+	order.clear();
+	{
+		SerialSideBySide serial(true);
+		RunSideBySide(jobs);
+		{
+			SerialSideBySide inner(false);	// an inner scope that does not ask keeps the outer one's
+			RunSideBySide(jobs);
+		}
+	}
+	Check(runner_calls == 1 && order == std::vector<int>({0, 1, 2, 0, 1, 2}),
+		  "under SerialSideBySide(true) the jobs run in order on this thread, nested scopes too");
+	RunSideBySide(jobs);
+	Check(runner_calls == 2, "the scope gone, the runner takes them again");
+	{
+		SerialSideBySide not_serial(false);
+		RunSideBySide(jobs);
+	}
+	Check(runner_calls == 3, "SerialSideBySide(false) changes nothing");
+	SetSideBySideRunner(nullptr);
+}
+
+bool gate_answer = false;
+int gate_calls = 0;
+
+bool CountingGate() {
+	gate_calls++;
+	return gate_answer;
+}
+
+// Spec 097 task 5 (review of #725): a warm-up runs with no gate (a DuckDB-free caller), as the gate answers where one
+// is set, and never under SerialSideBySide(true) -- the gate not even asked.
+void WarmUpChecks() {
+	Check(WarmUpsPay() && !IsSerialSideBySide(), "no gate: a warm-up runs");
+	SetWarmUpGate(&CountingGate);
+	gate_answer = false;
+	Check(!WarmUpsPay() && gate_calls == 1, "the gate's no");
+	gate_answer = true;
+	Check(WarmUpsPay() && gate_calls == 2, "the gate's yes");
+	{
+		SerialSideBySide serial(true);
+		Check(IsSerialSideBySide() && !WarmUpsPay() && gate_calls == 2,
+			  "under SerialSideBySide(true) no warm-up, the gate not asked");
+	}
+	Check(!IsSerialSideBySide() && WarmUpsPay() && gate_calls == 3, "the scope gone, the gate decides again");
+	SetWarmUpGate(nullptr);
+	Check(WarmUpsPay(), "the gate taken away: a warm-up runs");
+}
+
 }  // namespace
 
 int main() {
+	SideBySideChecks();
+	WarmUpChecks();
 	std::cout << "ByteReader (spec 085 task 1)" << std::endl;
 
 	const std::vector<uint8_t> bytes = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x88, 0xFF, 0xFE};
