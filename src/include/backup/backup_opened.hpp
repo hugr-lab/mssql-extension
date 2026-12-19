@@ -77,7 +77,8 @@ struct OpenedFamily {
 	//! The blocks of its backup set alone (spec 101 D2: WalkMtfSet, a container's set by LocateFilemarks).
 	MtfLayout layout;
 	BackupSetHeader set;
-	//! Spec 101: how many backup sets the file holds (NOINIT appends them); 1 when its last block lists none.
+	//! Spec 101: how many backup sets the file holds (NOINIT appends them). When its last block lists none, the sets
+	//! placed: a container's first, a plain file's whole ones (WalkMtfSet).
 	uint32_t sets = 1;
 	//! Whether `sets` is every set of the file: false when its last block lists no filemarks (cut short, or a set still
 	//! being appended) and sets past those read cannot be placed -- a container's past its first, a plain file's past

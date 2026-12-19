@@ -229,7 +229,9 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 	const Value no_int(LogicalType::INTEGER);
 	std::vector<Value> row;
 	row.push_back(Value::INTEGER(set.position));
-	row.push_back(Value::INTEGER(static_cast<int32_t>(first.sets)));
+	// NULL when the count is not known: no filemark list in the last block, and a set may follow those read (the
+	// re-review of #815).
+	row.push_back(first.sets_known ? Value::INTEGER(static_cast<int32_t>(first.sets)) : no_int);
 	row.push_back(Value(BackupTypeName(set)));
 	row.push_back(Value::BOOLEAN(set.is_copy_only));
 	row.push_back(GuidValue(set.backup_set_guid));

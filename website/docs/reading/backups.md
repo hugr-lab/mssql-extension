@@ -122,7 +122,9 @@ in the same file is left out of the history with a WARNING that names it by its 
 
 With no `position :=`, a file of several sets reads its first, as `RESTORE` reads `FILE = 1`, and a WARNING says how
 many the file holds, once per query; naming `position := 1` says that set is the one meant. `mssql_backup_info`'s
-`backup_sets` gives the count.
+`backup_sets` gives the count; it is NULL when the count is not known: the file's last block lists no filemarks (cut
+short, or a set still being appended) and a set may follow those read. The error for a `position` past them names
+how many were read.
 
 SQL Server keeps a file's sets alike: it refuses to append a compressed set to uncompressed media or the reverse,
 and any set to an encrypted media set.
@@ -134,7 +136,7 @@ and any set to an encrypted media set.
 | column | type | meaning |
 |---|---|---|
 | `position` | `INTEGER` | the backup set's position on the media (RESTORE's `FILE = n`) |
-| `backup_sets` | `INTEGER` | how many backup sets the files hold (`BACKUP … WITH NOINIT` appends them; RESTORE HEADERONLY lists each) |
+| `backup_sets` | `INTEGER` | how many backup sets the files hold (`BACKUP … WITH NOINIT` appends them; RESTORE HEADERONLY lists each); NULL when not known: the file's last block lists no filemarks and a set may follow those read |
 | `backup_type` | `VARCHAR` | `full`, `differential` or `log`; `file` / `file differential` for a file, filegroup or partial backup (one that leaves data files out: HEADERONLY's types 4 / 6, and 7 / 8 not told apart from them) |
 | `is_copy_only` | `BOOLEAN` | `BACKUP … WITH COPY_ONLY` |
 | `backup_set_guid` | `UUID` | the backup set's GUID |

@@ -155,6 +155,18 @@ Results:
   - (2) An unnamed position over a file of several sets: both a WARNING and `backup_sets` (owner, 2026-12-18; D1).
   - (3) A history's set count when set 1 does not read, and (4) locating the list once per file and reusing a grown
     file's sets on refresh: a separate PR after this one (owner, 2026-12-18).
+- **oluies's re-review of #815** (approved 2026-12-19; folded into the rebase onto C2a):
+  - A plain file of one whole set, cut while a second set's SSET block is not whole yet (the first NOINIT append):
+    its first set reads, as a file of several sets cut short does. It was refused as a whole, with the walk's error.
+  - `backup_sets` is NULL when the count is not known: the file's last block lists no filemarks and a set may follow
+    those read. It was the sets read, 1 for a container. A plain file of one set walked to its end with no closing
+    SFMB reads as before, its count known: a second set's SSET would follow a closing SFMB.
+  - A list counts as full only at +72, the measured start of its entries, so a crafted list starting at the block's
+    last entry cannot make every block a hop.
+  - `backup_sets` as `mssql_backup_info`'s second column, under `### Changed`.
+  - Tests: files cut inside the second set's SSET block (512 bytes into its 1 KB), before the third set's closing SFMB
+    and just after the fourth's SSET block (C++); a history and an ATTACH over cut files, made by the test from
+    `sets_plain.bak` (SQL).
 - **Refused by name:**
   - a position past the sets (naming their count) or below 1;
   - `position :=` / `diff_position :=` beside an attached backup's name; `diff_position` (or the ATTACH option)

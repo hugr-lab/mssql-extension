@@ -259,6 +259,7 @@ uint32_t DataSetNumber(const MtfBlock &sset) {
 static constexpr size_t SFMB_ROOM_AT = 52;
 static constexpr size_t SFMB_USED_AT = 56;
 static constexpr size_t SFMB_ENTRIES_AT = 60;
+static constexpr uint64_t SFMB_ENTRIES_MEASURED = 72;  // where the list starts, every SFMB of E1
 
 //! The filemarks the SFMB at `at` lists, ascending, into `marks`; `full` whether its list fills the block (its room is
 //! the block's whole capacity, `(block_bytes - entries_at) / 8`, as measured: 503 at 4 KB, and every entry is used).
@@ -291,8 +292,9 @@ static bool ReadFilemarkList(const RandomAccess &file, uint64_t at, uint32_t blo
 	for (size_t i = 0; i < marks.size(); i++) {
 		marks[marks.size() - 1 - i] = e.U64(8 * i);	 // the latest first: ascending once reversed
 	}
-	// The review of #815: a crafted SFMB claiming a room of 1 would count as full and make every block a hop.
-	full = used == room && room == (block_bytes - entries_at) / 8;
+	// The review of #815: a crafted SFMB claiming a room of 1 would count as full and make every block a hop; its
+	// re-review: so would one whose list starts at the block's last entry. Full as measured, the list at +72.
+	full = entries_at == SFMB_ENTRIES_MEASURED && used == room && room == (block_bytes - entries_at) / 8;
 	return true;
 }
 
@@ -400,8 +402,10 @@ MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets
 				head = true;
 			}
 		}
-		if (ssets.size() <= 1) {
-			// One set (or none): read as before, the file walked whole or refused with its walk's error.
+		if (ssets.size() <= 1 && (cut.empty() || ssets.empty() || marks / 2 < 1)) {
+			// One set (or none): read as before, the file walked whole or refused with its walk's error. A walk cut
+			// after the one set's closing SFMB is not that: a second set is being appended, its SSET not whole yet --
+			// the first set is read, as the sets of a file of several are (the re-review of #815).
 			if (!cut.empty()) {
 				throw FormatError(cut);
 			}
@@ -413,8 +417,8 @@ MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets
 			}
 			return whole;
 		}
-		// Several: a set is whole once its closing SFMB is reached, whether the walk then stopped at a block that did
-		// not read or at the end of a file cut at a block boundary.
+		// Several (or one, then a cut): a set is whole once its closing SFMB is reached, whether the walk then stopped
+		// at a block that did not read or at the end of a file cut at a block boundary.
 		const size_t complete = std::min(ssets.size(), marks / 2);
 		const bool every = cut.empty() && complete == ssets.size();
 		if (sets) {

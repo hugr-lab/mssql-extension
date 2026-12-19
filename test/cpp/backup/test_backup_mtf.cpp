@@ -398,6 +398,44 @@ int main() {
 			Check(ErrorOf([&] { WalkMtfSet(inside, 4); }).find("holds 3 whole backup sets, then is cut short") !=
 					  std::string::npos,
 				  "sets_plain cut inside its fourth set: position 4 refused by name");
+			// The re-review of #815: one whole set, then a second being appended whose SSET block is not whole yet (the
+			// first NOINIT append; its SSET is 1 KB, a 152-byte header and its SPAD, cut 512 bytes in): its first set
+			// reads, the file marked not whole, the second refused by name. The walk stops at the SSET, so the file
+			// shows one SSET and a cut -- the one-set path, which refused the file as a whole.
+			MemoryAccess one("sets_plain_one.bak", bytes.data(), static_cast<size_t>(bounds[0].close + mark + 512));
+			uint32_t one_sets = 0;
+			bool one_all = true;
+			const auto only = WalkMtfSet(one, 1, &one_sets, &one_all);
+			Check(one_sets == 1 && !one_all && ReadBackupSet(one, only).backup_name == "sets_plain_1",
+				  "sets_plain cut inside its second set's SSET: its first set reads, the file marked not whole");
+			Check(ErrorOf([&] { WalkMtfSet(one, 2); }).find("holds 1 whole backup set, then is cut short") !=
+					  std::string::npos,
+				  "sets_plain cut inside its second set's SSET: position 2 refused by name");
+			// Cut at block boundaries, the walk ending with no error: before the third set's closing SFMB (its data
+			// and ESET whole, the set not), and just after the fourth set's SSET block.
+			MemoryAccess unclosed("sets_plain_unclosed.bak", bytes.data(), static_cast<size_t>(bounds[2].close));
+			uint32_t unclosed_sets = 0;
+			bool unclosed_all = true;
+			const auto second_whole = WalkMtfSet(unclosed, 2, &unclosed_sets, &unclosed_all);
+			Check(unclosed_sets == 2 && !unclosed_all &&
+					  ReadBackupSet(unclosed, second_whole).backup_name == "sets_plain_2" &&
+					  ErrorOf([&] { WalkMtfSet(unclosed, 3); }).find("holds 2 whole backup sets, then is cut short") !=
+						  std::string::npos,
+				  "sets_plain cut before its third set's closing SFMB: two whole sets, the third refused by name");
+			const auto fourth = WalkMtfSet(file, 4);
+			Check(fourth.blocks.size() > 3 && fourth.blocks[2].type == "SSET",
+				  "sets_plain set 4: its SSET follows the head SFMB");
+			if (fourth.blocks.size() > 3) {
+				MemoryAccess after_sset("sets_plain_after_sset.bak", bytes.data(),
+										static_cast<size_t>(fourth.blocks[3].offset));
+				uint32_t after_sets = 0;
+				bool after_all = true;
+				WalkMtfSet(after_sset, 3, &after_sets, &after_all);
+				Check(after_sets == 3 && !after_all && ErrorOf([&] {
+														   WalkMtfSet(after_sset, 4);
+													   }).find("holds 3 whole backup sets") != std::string::npos,
+					  "sets_plain cut just after its fourth set's SSET block: three whole sets");
+			}
 			MemoryAccess first_cut("sets_plain_first.bak", bytes.data(), static_cast<size_t>(bounds[0].tail - mark));
 			Check(!ErrorOf([&] { ReadBackupSet(first_cut, WalkMtfSet(first_cut, 1)); }).empty(),
 				  "cut inside its first set: refused, as a file cut short was");

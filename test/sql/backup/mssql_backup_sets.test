@@ -235,3 +235,78 @@ query II
 SELECT count(*), count(*) FILTER (id > 200000) FROM sets_history.dbo.heap AT (VERSION => 5)
 ----
 2500	200
+
+# A plain file cut short (the re-review of #815): a set still being appended with NOINIT, so its last block lists no
+# filemarks. Made here from sets_plain.bak: its first set whole and the second's SSET block cut 512 bytes in (the
+# first append; the SSET block is 1 KB); its three sets whole and the fourth's data cut. The whole sets read, backup_sets is NULL (not known), and a
+# position past them is refused by name.
+statement ok
+COPY (SELECT content[1:4313600] FROM read_blob('test/data/backup/sets/sets_plain.bak')) TO '{TEST_DIR}/sets_one_cut.bak' (FORMAT blob);
+
+statement ok
+COPY (SELECT content[1:9592832] FROM read_blob('test/data/backup/sets/sets_plain.bak')) TO '{TEST_DIR}/sets_three_cut.bak' (FORMAT blob);
+
+query IIT
+SELECT position, backup_sets, backup_name FROM mssql_backup_info('{TEST_DIR}/sets_one_cut.bak')
+UNION ALL SELECT position, backup_sets, backup_name FROM mssql_backup_info('{TEST_DIR}/sets_three_cut.bak', position := 3)
+----
+1	NULL	sets_plain_1
+3	NULL	sets_plain_3
+
+query I
+SELECT (SELECT count(*) FROM mssql_backup_scan('{TEST_DIR}/sets_one_cut.bak', 'dbo', 'keyed', position := 1)) =
+	(SELECT count(*) FROM mssql_backup_scan('test/data/backup/sets/sets_plain.bak', 'dbo', 'keyed', position := 1))
+----
+true
+
+statement error
+SELECT * FROM mssql_backup_info('{TEST_DIR}/sets_one_cut.bak', position := 2)
+----
+holds 1 whole backup set, then is cut short (or a set is still being written): position 2 is not one of them
+
+statement error
+SELECT * FROM mssql_backup_info('{TEST_DIR}/sets_three_cut.bak', position := 4)
+----
+holds 3 whole backup sets, then is cut short (or a set is still being written): position 4 is not one of them
+
+# A history over a cut file: its whole sets, each a backup, and a WARNING naming the sets past them.
+statement ok
+SET enable_logging = true;
+
+statement ok
+SET logging_sink = 'memory';
+
+statement ok
+CALL truncate_duckdb_logs();
+
+query IITIT
+SELECT snapshot_id, full_position, backup_type, diff_position, log_positions::VARCHAR
+FROM mssql_backup_snapshots('{TEST_DIR}/sets_three_cut.bak') ORDER BY 1
+----
+1	1	full	NULL	NULL
+2	1	differential	2	NULL
+3	1	log	2	[3]
+
+query IITIT
+SELECT snapshot_id, full_position, backup_type, diff_position, log_positions::VARCHAR
+FROM mssql_backup_snapshots('{TEST_DIR}/sets_one_cut.bak') ORDER BY 1
+----
+1	1	full	NULL	NULL
+
+query II
+SELECT count(*) FILTER (message LIKE '%its backup sets past the first 3: its last block lists no filemarks%'),
+	count(*) FILTER (message LIKE '%its backup sets past the first 1: its last block lists no filemarks%')
+FROM (SELECT DISTINCT message FROM duckdb_logs)
+----
+1	1
+
+statement ok
+SET enable_logging = false;
+
+statement ok
+ATTACH '{TEST_DIR}/sets_three_cut.bak' AS cut_history (TYPE mssql_backup, history true)
+
+query II
+SELECT count(*), count(*) FILTER (id > 100000) FROM cut_history.dbo.heap AT (VERSION => 2)
+----
+2300	300
