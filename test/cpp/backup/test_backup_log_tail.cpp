@@ -1168,7 +1168,8 @@ int main() {
 		Check(slabs, "a whole read: three reads a family (11 units, 4 a slab), none past STRIPED_READ_SCRATCH");
 		bool same = whole == log;
 		for (uint64_t at = 0; same && at < log.size(); at += 99991) {
-			for (const uint64_t want : {uint64_t(1000), uint64_t(unit) + 17, 5 * uint64_t(unit) + 333, 4ull << 20}) {
+			for (const uint64_t want :
+				 {uint64_t(1000), uint64_t(unit) + 17, 5 * uint64_t(unit) + 333, uint64_t(4) << 20}) {
 				const size_t c = static_cast<size_t>(std::min<uint64_t>(want, log.size() - at));
 				std::vector<uint8_t> part(c);
 				striped.ReadAt(at, part.data(), c);
