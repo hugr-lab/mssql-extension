@@ -642,11 +642,11 @@ int main() {
 		const auto &v = history.versions.back();
 		LogSteps logs;
 		for (size_t step : v.logs) {
-			logs.push_back(history.backups[step].paths);
+			logs.push_back({history.backups[step].paths, history.backups[step].position});
 		}
 		auto open = [&]() {
 			return OpenAttachedBackup(own_context, "bl", history.backups[v.full].paths, nullptr, nullptr, {}, false,
-									  false, true, false, logs);
+									  false, true, false, history.backups[v.full].position, 1, logs);
 		};
 		auto first = open();
 		const OpenedBackup *top = first->backup.get();
@@ -678,13 +678,13 @@ int main() {
 		const auto &v = history.versions[7];
 		LogSteps logs;
 		for (size_t step : v.logs) {
-			logs.push_back(history.backups[step].paths);
+			logs.push_back({history.backups[step].paths, history.backups[step].position});
 		}
 		const auto &full_paths = history.backups[v.full].paths;
 		const auto &diff_paths = history.backups[v.diff].paths;
 		auto open = [&]() {
 			return OpenAttachedBackup(own_context, "ch", full_paths, nullptr, nullptr, diff_paths, false, false, true,
-									  false, logs);
+									  false, history.backups[v.full].position, history.backups[v.diff].position, logs);
 		};
 		auto first = open();
 		const OpenedBackup *top = first->backup.get();

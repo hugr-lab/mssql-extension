@@ -1822,6 +1822,14 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 						// A stage that does not read is passed over, never this version's error: the path reads it.
 						DUCKDB_LOG_DEBUG(context, "mssql_backup: the redo stage of \"%s\" is not read: %s", below_path,
 										 e.what());
+					} catch (OutOfMemoryException &e) {
+						// Nor is one whose evicted blocks cannot be pinned again, or read back from temp_directory
+						// (review of C2b): as a stage Save could not keep.
+						DUCKDB_LOG_DEBUG(context, "mssql_backup: the redo stage of \"%s\" is not read: %s", below_path,
+										 e.what());
+					} catch (IOException &e) {
+						DUCKDB_LOG_DEBUG(context, "mssql_backup: the redo stage of \"%s\" is not read: %s", below_path,
+										 e.what());
 					}
 					held -= carried.size() * 32;
 					if (!loaded) {
@@ -1831,7 +1839,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 					covered = i + 1;
 					DUCKDB_LOG_DEBUG(context,
 									 "mssql_backup: \"%s\" recovered over the redo stage of \"%s\" (%llu of its path's "
-									 "%llu files read)",
+									 "%llu backups read)",
 									 path, below_path, static_cast<unsigned long long>(chain.size() - covered),
 									 static_cast<unsigned long long>(chain.size()));
 					break;

@@ -425,7 +425,7 @@ log backups (R§8 phase 4 stays out).
       (owner, 2026-12-19); the entry holds only their list. No thread of its own: it is written and read on the
       statement's. A log version keeps its own; a data version keeps none (the first log version over it reads its
       tail, once). A version's pass 1 loads the nearest stage kept on its path below it (`Load`) and reads only the
-      files after that version (`RecoveryInput::Cursor`'s first file):
+      log backups after that version (`RecoveryInput::Cursor`'s first file; a backup set, spec 101):
       - each page's layout (owner, `laid_out_at`, rowless) is not in the stage: it is the loading version's merged
         map's, as a run through a map always takes it;
       - the held records, `unundoable_` and `unbegun_` of a transaction that ended since are dropped, and the units
@@ -438,8 +438,9 @@ log backups (R§8 phase 4 stays out).
       print of the plan heads it), when it holds state of a page a later log backup carries (that copy is where the
       whole path's redo goes on from, D1, and what the stage did over the older one -- a redo counted, a unit given
       up -- would stay: in practice none, pass 1's pages being the catalog's and the IAM pages, which no data section
-      carries), or when it does not read. A stage that cannot be kept (no memory, no room in `temp_directory`) is
-      not: the version recovers all the same (review of C2b).
+      carries), or when it does not read (a format error, or evicted blocks that cannot be pinned or read back). A
+      stage that cannot be kept (no memory, no room in `temp_directory`) is not: the version recovers all the same
+      (review of C2b).
       A pass split at any file equals the pass over the whole path (pass 1 and the rows' pass, on `chain`'s c00-c02
       -- T1 open across two log backups, undone -- and on `bulk_logged`), and every version of `chain` read in path
       order equals the same version built from its base, all 16 and their 11 tables, row for row with each row's
