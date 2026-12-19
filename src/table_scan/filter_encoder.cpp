@@ -797,6 +797,8 @@ FilterEncoderResult FilterEncoder::Encode(const TableFilterSet *filters, const s
 	ctx.mssql_columns = mssql_columns;
 	ctx.params = params;
 	ctx.division_by_zero_errors = division_by_zero_errors;
+	// #515: DuckDB's exact widening casts, as BuildEncodeContext (the dry run) writes them.
+	ctx.widening_casts = true;
 	std::vector<std::string> where_conditions;
 
 	// Virtual/special column identifiers start at 2^63

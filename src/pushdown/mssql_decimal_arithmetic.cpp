@@ -1,5 +1,8 @@
 #include "pushdown/mssql_decimal_arithmetic.hpp"
 
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+
 #include <algorithm>
 
 namespace duckdb {
@@ -50,8 +53,79 @@ std::string DecimalDeclaration(const LogicalType &type) {
 		   std::to_string(DecimalType::GetScale(type)) + ")";
 }
 
+namespace {
+
+//! The server's rules (measured, see the header): whether `*` / `+ -` over (w1, s1) and (w2, s2) keeps its scale.
+bool KeepsScale(bool product, int64_t w1, int64_t s1, int64_t w2, int64_t s2) {
+	if (product) {
+		// decimal(w1 + w2 + 1, s1 + s2); past 38 an integral part below 32 leaves 38 - integral < s1 + s2 digits of
+		// scale, one of 32 or more min(s1 + s2, 6) -- and past 38 with s1 + s2 <= 6 the integral part is 33 or more.
+		return w1 + w2 + 1 <= MAX_DIGITS || s1 + s2 <= 6;
+	}
+	// decimal(max(s) + max(w - s) + 1, max(s)); past 38 the scale is min(max(s), 38 - max(w - s)).
+	return std::max(s1, s2) + std::max(w1 - s1, w2 - s2) <= MAX_DIGITS;
+}
+
+}  // namespace
+
+bool ServerKeepsScale(const std::string &op, const LogicalType &left, const LogicalType &right) {
+	int64_t w1, s1, w2, s2;
+	if (!WidthAndScale(left, w1, s1) || !WidthAndScale(right, w2, s2)) {
+		return false;
+	}
+	return KeepsScale(op == "*", w1, s1, w2, s2);
+}
+
+bool NarrowestDecimalOf(const Value &value, LogicalType &out) {
+	if (value.IsNull()) {
+		return false;
+	}
+	hugeint_t units;
+	int64_t scale = 0;
+	switch (value.type().id()) {
+	case LogicalTypeId::DECIMAL:
+		scale = DecimalType::GetScale(value.type());
+		switch (value.type().InternalType()) {
+		case PhysicalType::INT16:
+			units = hugeint_t(value.GetValueUnsafe<int16_t>());
+			break;
+		case PhysicalType::INT32:
+			units = hugeint_t(value.GetValueUnsafe<int32_t>());
+			break;
+		case PhysicalType::INT64:
+			units = hugeint_t(value.GetValueUnsafe<int64_t>());
+			break;
+		default:
+			units = value.GetValueUnsafe<hugeint_t>();
+			break;
+		}
+		break;
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+		units = hugeint_t(value.GetValue<int64_t>());
+		break;
+	default:
+		return false;
+	}
+	if (units < hugeint_t(0)) {
+		units = -units;
+	}
+	while (scale > 0 && units % hugeint_t(10) == hugeint_t(0)) {
+		units /= hugeint_t(10);
+		scale--;
+	}
+	int64_t digits = 1;
+	for (hugeint_t rest = units; rest >= hugeint_t(10); rest /= hugeint_t(10)) {
+		digits++;
+	}
+	out = LogicalType::DECIMAL(static_cast<uint8_t>(std::max(digits, scale)), static_cast<uint8_t>(scale));
+	return true;
+}
+
 bool ExactArithmeticOf(const std::string &op, const LogicalType &left, const LogicalType &right, ExactArithmetic &out,
-					   std::string &why) {
+					   std::string &why, const LogicalType &left_digits, const LogicalType &right_digits) {
 	out = ExactArithmetic();
 	int64_t w1, s1, w2, s2;
 	if ((op != "+" && op != "-" && op != "*") || !WidthAndScale(left, w1, s1) || !WidthAndScale(right, w2, s2)) {
@@ -71,64 +145,73 @@ bool ExactArithmeticOf(const std::string &op, const LogicalType &left, const Log
 			why = "a product of " + left.ToString() + " and " + right.ToString() + " past 38 digits of scale";
 			return false;
 		}
-		if (w1 + w2 + 1 > MAX_DIGITS) {
-			why = "a product of " + left.ToString() + " and " + right.ToString() +
-				  " past 38 digits (the server rounds its scale)";
-			return false;
-		}
 		int64_t width = w1 + w2;
 		if (width > INT64_DIGITS && std::max(w1, w2) <= INT64_DIGITS && scale < INT64_DIGITS) {
 			width = INT64_DIGITS;
 		}
-		out.type = LogicalType::DECIMAL(static_cast<uint8_t>(width), static_cast<uint8_t>(scale));
-		out.cast = true;
+		out.type = LogicalType::DECIMAL(static_cast<uint8_t>(std::min(width, MAX_DIGITS)), static_cast<uint8_t>(scale));
 		out.declaration = DecimalDeclaration(out.type);
-		return true;
+		out.past_38 = w1 + w2 + 1 > MAX_DIGITS;
+		if (KeepsScale(true, w1, s1, w2, s2)) {
+			// Within 38 digits the server's is one digit wider (and DuckDB's maybe capped at 18): cast. Past them both
+			// are DECIMAL(38, s).
+			out.cast = w1 + w2 + 1 <= MAX_DIGITS;
+			return true;
+		}
+		// A constant's own digits, where that is what keeps the scale; the product then cast to DuckDB's type (its
+		// scale raised, exact; the same overflow).
+		const bool narrow1 = left_digits.id() == LogicalTypeId::DECIMAL;
+		const bool narrow2 = right_digits.id() == LogicalTypeId::DECIMAL;
+		int64_t nw1 = w1, ns1 = s1, nw2 = w2, ns2 = s2;
+		if (narrow1) {
+			WidthAndScale(left_digits, nw1, ns1);
+		}
+		if (narrow2) {
+			WidthAndScale(right_digits, nw2, ns2);
+		}
+		if ((narrow1 || narrow2) && KeepsScale(true, nw1, ns1, nw2, ns2)) {
+			out.left_operand = narrow1 ? left_digits : LogicalType();
+			out.right_operand = narrow2 ? right_digits : LogicalType();
+			out.cast = true;
+			return true;
+		}
+		why = "a product of " + left.ToString() + " and " + right.ToString() +
+			  " past 38 digits with more than 6 digits of scale (the server rounds it)";
+		return false;
 	}
 	const int64_t scale = std::max(s1, s2);
-	const int64_t width = std::max(scale + std::max(w1 - s1, w2 - s2), std::max(w1, w2)) + 1;
-	if (width > MAX_DIGITS) {
-		why = op + " of " + left.ToString() + " and " + right.ToString() +
-			  " past 38 digits (the server rounds its scale)";
-		return false;
+	const int64_t integral = std::max(w1 - s1, w2 - s2);
+	if (scale + integral + 1 <= MAX_DIGITS) {
+		out.type = LogicalType::DECIMAL(static_cast<uint8_t>(scale + integral + 1), static_cast<uint8_t>(scale));
+		return true;
 	}
-	out.type = LogicalType::DECIMAL(static_cast<uint8_t>(width), static_cast<uint8_t>(scale));
-	return true;
-}
-
-bool ExactComparisonOf(const LogicalType &left, const LogicalType &right, std::string &why) {
-	int64_t w1, s1, w2, s2;
-	if (!WidthAndScale(left, w1, s1) || !WidthAndScale(right, w2, s2)) {
-		why = "a comparison of " + left.ToString() + " and " + right.ToString();
-		return false;
-	}
-	if (std::max(s1, s2) + std::max(w1 - s1, w2 - s2) > MAX_DIGITS) {
-		why = "a comparison of " + left.ToString() + " and " + right.ToString() +
-			  " (DuckDB's common type passes 38 digits)";
-		return false;
+	out.type = LogicalType::DECIMAL(static_cast<uint8_t>(MAX_DIGITS), static_cast<uint8_t>(scale));
+	out.past_38 = true;
+	if (!KeepsScale(false, w1, s1, w2, s2)) {
+		// DuckDB casts both operands to its DECIMAL(38, s); given them so, the server keeps the scale.
+		out.left_operand = out.type;
+		out.right_operand = out.type;
 	}
 	return true;
 }
 
-bool ExactComparisonOf(const std::vector<LogicalType> &types, std::string &why) {
+std::string ExactComparisonCast(const std::vector<LogicalType> &types) {
 	int64_t max_scale = 0;
 	int64_t max_integral = 0;
 	bool differ = false;
 	for (const auto &type : types) {
 		int64_t width, scale;
 		if (!WidthAndScale(type, width, scale)) {
-			return true;
+			return std::string();
 		}
 		differ = differ || type != types[0];
 		max_scale = std::max(max_scale, scale);
 		max_integral = std::max(max_integral, width - scale);
 	}
-	if (differ && max_scale + max_integral > MAX_DIGITS) {
-		why = "values of " + std::to_string(types.size()) +
-			  " exact types compared (DuckDB's common type passes 38 digits)";
-		return false;
+	if (!differ || max_scale + max_integral <= MAX_DIGITS) {
+		return std::string();
 	}
-	return true;
+	return DecimalDeclaration(LogicalType::DECIMAL(static_cast<uint8_t>(MAX_DIGITS), static_cast<uint8_t>(max_scale)));
 }
 
 }  // namespace mssql

@@ -586,8 +586,44 @@ int main() {
 		"SELECT TOP (1) [id] FROM [dbo].[t] WHERE (([amount] + @p0) > @p1)");  // a decimal: DuckDB computes it too
 	ExpectSql("SELECT id + 1 FROM t LIMIT 1", "SELECT TOP (1) ([id] + CAST(1 AS int)) AS [(id + 1)] FROM [dbo].[t]",
 			  false);
-	ExpectVeto("SELECT wide + wide FROM t LIMIT 1");  // width 38: the server would round
-	ExpectVeto("SELECT mid * mid FROM t LIMIT 1");	  // p1 + p2 + 1 > 38: the server reduces the scale
+	// #515, past 38 digits: DECIMAL(38,10) on both sides while scale and integral part fit 38 digits...
+	ExpectSql("SELECT wide + wide FROM t LIMIT 1",
+			  "SELECT TOP (1) ([wide] + [wide]) AS [(wide + wide)] FROM [dbo].[t]");
+	// ... past that both operands cast to DuckDB's DECIMAL(38, s), as DuckDB casts them.
+	ExpectSql("SELECT wide + 123456789012345678901234567890.0 AS x FROM t LIMIT 1",
+			  "SELECT TOP (1) (CAST([wide] AS decimal(38,10)) + CAST(@p0 AS decimal(38,10))) AS [x] FROM [dbo].[t]");
+	ExpectVeto("SELECT mid * mid FROM t LIMIT 1");	// 8 digits of scale past 38: the server reduces it
+	// A product past 38 digits of at most 6 digits of scale: DECIMAL(38, s) on both sides, nothing cast...
+	ExpectSql("SELECT sum(amount) * 100.00 AS x FROM t LIMIT 1",
+			  "SELECT TOP (1) (SUM([amount]) * @p0) AS [x] FROM [dbo].[t]");
+	// ... and over a constant's own digits (0.0001000000 is DECIMAL(11,10)), the product cast to DuckDB's type.
+	ExpectSql(
+		"SELECT sum(amount) * 0.0001000000 AS x FROM t LIMIT 1",
+		"SELECT TOP (1) CAST((SUM([amount]) * CAST(@p0 AS decimal(4,4))) AS decimal(38,12)) AS [x] FROM [dbo].[t]");
+	// A comparison past 38 digits in DuckDB's DECIMAL(38, max(s)), the value not already of it cast to it (q11).
+	ExpectSql("SELECT id FROM t GROUP BY id HAVING sum(amount) > sum(amount) * 0.0001000000 LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] GROUP BY [id] HAVING (CAST(SUM([amount]) AS decimal(38,12)) > "
+			  "CAST((SUM([amount]) * CAST(@p0 AS decimal(4,4))) AS decimal(38,12)))");
+	ExpectVeto("SELECT wide * id FROM t LIMIT 1");	// 10 digits of scale past 38, no constant to narrow
+	// A constant's own digits of a smaller width: 12345678901234567890.000 (DECIMAL(23,3)) as decimal(20,0).
+	ExpectSql("SELECT mid * 12345678901234567890.000 AS x FROM t LIMIT 1",
+			  "SELECT TOP (1) CAST(([mid] * CAST(@p0 AS decimal(20,0))) AS decimal(38,7)) AS [x] FROM [dbo].[t]");
+	// IN / BETWEEN past 38 digits: one common type over every value, each value not already of it cast; a NULL item
+	// stays NULL.
+	ExpectSql("SELECT id FROM t GROUP BY id HAVING sum(amount) BETWEEN min(wide) AND max(wide) LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] GROUP BY [id] HAVING (CAST(SUM([amount]) AS decimal(38,10)) BETWEEN "
+			  "MIN([wide]) AND MAX([wide]))");
+	ExpectSql("SELECT id FROM t GROUP BY id HAVING sum(amount) IN (min(wide), max(wide), NULL) LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] GROUP BY [id] HAVING (CAST(SUM([amount]) AS decimal(38,10)) IN "
+			  "(MIN([wide]), MAX([wide]), NULL))");
+	// Past 38 digits where the writer cannot cast: an IN subquery (its column is the subquery's).
+	ExpectVeto("SELECT id FROM t WHERE wide IN (SELECT sum(amount) FROM t) LIMIT 1");
+	// An integer SUM is HUGEINT to DuckDB, decimal(38,0) on the server: no arithmetic over it (review of #515).
+	ExpectVeto("SELECT sum(id) + sum(id) AS x FROM t LIMIT 1");
+	ExpectVeto("SELECT sum(id) - 1 AS x FROM t LIMIT 1");
+	ExpectVeto("SELECT sum(id) * sum(id) AS x FROM t LIMIT 1");
+	// Past 38 digits a guessed type is not enough: DuckDB's COALESCE is wider, and so are its casts.
+	ExpectVeto("SELECT coalesce(amount, 1.000) + wide AS x FROM t LIMIT 1");
 	// #515: in DuckDB's type -- a product DuckDB caps at DECIMAL(18) cast to it, an int beside a decimal
 	// DECIMAL(10,0), 2.5 its own DECIMAL(2,1).
 	for (const auto &pushed : std::vector<std::pair<std::string, std::string>>{
@@ -1182,11 +1218,12 @@ int main() {
 			"CREATE TABLE t (id INTEGER, amount DECIMAL(10,2), wide DECIMAL(38,10), mid DECIMAL(19,4), tiny "
 			"UTINYINT, small DECIMAL(5,2))");
 		const std::vector<std::string> exprs{
-			"amount + 1",		 "amount + 3000000000",	 "amount + 2.50", "amount * 2",
-			"small * 0.05",		 "tiny + 2.5",			 "id + 2.0",	  "1 - amount",
-			"amount - -1",		 "tiny * small",		 "mid + 1",		  "small * 1000000",
-			"id * amount",		 "amount + id + 1",		 "tiny + 1",	  "id - 3000000000",
-			"small * small * 2", "0.0001000000 * amount"};
+			"amount + 1", "amount + 3000000000", "amount + 2.50", "amount * 2", "small * 0.05", "tiny + 2.5",
+			"id + 2.0", "1 - amount", "amount - -1", "tiny * small", "mid + 1", "small * 1000000", "id * amount",
+			"amount + id + 1", "tiny + 1", "id - 3000000000", "small * small * 2", "0.0001000000 * amount",
+			// Past 38 digits (#515): DuckDB's DECIMAL(38, s).
+			"wide + wide", "wide - id", "wide + 123456789012345678901234567890.0", "mid * 1234567890123456789.0",
+			"mid * 12345678901234567890.000", "mid * -12345678901234567890.000"};
 		int compared = 0;
 		for (const auto &expr : exprs) {
 			auto duck = con.Query("SELECT " + expr + " AS x FROM t");
@@ -1205,7 +1242,7 @@ int main() {
 				failures++;
 			}
 		}
-		if (compared < 14) {
+		if (compared < 20) {
 			std::cerr << "FAIL: only " << compared << " literal shapes written\n";
 			failures++;
 		}

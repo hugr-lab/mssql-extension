@@ -116,9 +116,10 @@ Supported filter operations for pushdown:
     answer is the one you would get without an attached server: a non-numeric
     operand (`date_col + 1` is a date in DuckDB, error 206 in T-SQL); `+ - *`
     on a `float`/`real` (SQL Server has no infinity, so it raises where DuckDB
-    returns `inf`); a `decimal` result whose server
-    precision passes 38 digits (the server rounds the scale, DuckDB keeps it
-    exact); and `%` under `SET error_on_division_by_zero = false` (DuckDB
+    returns `inf`); a `decimal` product past 38 digits with more than 6 digits
+    of scale (the server rounds the scale, DuckDB keeps it exact; at most 6,
+    a constant counted with its own digits, it is sent, and so are `+` / `-`
+    and comparisons past 38 digits, with DuckDB's casts of the operands); and `%` under `SET error_on_division_by_zero = false` (DuckDB
     answers `NULL` for `x % 0`, the server raises 8134). A `money` / `smallmoney`
     operand is sent as the `DECIMAL(19,4)` / `DECIMAL(10,4)` DuckDB reads it as:
     the server's `money` arithmetic stays `money` and overflows where DuckDB's
