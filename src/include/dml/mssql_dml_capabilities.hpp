@@ -8,11 +8,13 @@
 //
 // The platform comes from the host test (IsFabricEndpoint / IsSynapseEndpoint),
 // not from EngineEdition: Fabric Warehouse is commonly reported with
-// EngineEdition 11, the value Synapse serverless reports too. The one edition
-// that does decide is 6, Synapse dedicated only: a dedicated pool reached under
-// `*.database.windows.net` (a former SQL DW) or a private-link alias misses the
-// host test, and its keys are NOT ENFORCED. Otherwise EngineEdition and
-// ProductMajorVersion decide whether the server has IS NOT DISTINCT FROM.
+// EngineEdition 11, the value Synapse serverless reports too. Two editions do
+// decide where the host test places nothing: 6, Synapse dedicated only -- a
+// dedicated pool reached under `*.database.windows.net` (a former SQL DW) or a
+// private-link alias, its keys NOT ENFORCED -- and 11 under an alias, Fabric's
+// Warehouse or Synapse serverless, not told apart: Fabric's forms (a serverless
+// pool refuses DML on its own; owner, review of #818). Otherwise EngineEdition
+// and ProductMajorVersion decide whether the server has IS NOT DISTINCT FROM.
 
 #include "connection/mssql_server_edition.hpp"
 
@@ -23,7 +25,7 @@ namespace mssql {
 
 enum class DmlPlatform : uint8_t {
 	SqlServer,	//!< SQL Server 2019+, Azure SQL Database, Managed Instance
-	Fabric,		//!< Fabric Warehouse
+	Fabric,		//!< Fabric Warehouse, or EngineEdition 11 under an alias
 	Synapse		//!< Synapse dedicated or serverless (not told apart)
 };
 
@@ -62,8 +64,14 @@ struct DmlCapabilities {
 		// Azure SQL Database and Managed Instance have what SQL Server 2022 has, whatever version they report
 		// (mssql_server_edition.hpp: their numbers are not SQL Server's).
 		const bool azure_sql = edition == EngineEdition::SQL_DATABASE || edition == EngineEdition::MANAGED_INSTANCE;
+		// Under a host the host test does not place (an alias): a Synapse dedicated pool (6) is Synapse, and a server
+		// reporting 11 -- Fabric's Warehouse / SQL analytics endpoint or Synapse serverless, not told apart -- takes
+		// Fabric's forms (a Warehouse has no UPDATE / DELETE ... FROM ... JOIN, no OUTPUT); a serverless pool refuses
+		// DML on its own (owner, review of #818).
 		if (platform == DmlPlatform::SqlServer && edition == EngineEdition::SYNAPSE) {
 			platform = DmlPlatform::Synapse;
+		} else if (platform == DmlPlatform::SqlServer && edition == EngineEdition::SYNAPSE_SERVERLESS_OR_FABRIC) {
+			platform = DmlPlatform::Fabric;
 		}
 		DmlCapabilities caps;
 		caps.platform = platform;

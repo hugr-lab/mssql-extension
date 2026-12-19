@@ -70,6 +70,8 @@ static const char *SNAPSHOT_STATE_COLUMN =
 	", (SELECT CAST(snapshot_isolation_state AS INT) FROM sys.databases WHERE database_id = DB_ID()) "
 	"AS snapshot_isolation_state";
 
+static bool ReadServerPropertiesOnConnect(tds::TdsConnection &connection, MSSQLServerProperties &properties);
+
 //===----------------------------------------------------------------------===//
 // Constructor / Destructor
 //===----------------------------------------------------------------------===//
@@ -404,7 +406,8 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 		auto inner = std::make_shared<tds::ConnectionFactory>(std::move(factory));
 		auto timeout = connect_timeout_;
 		auto vector_seen = vector_support_seen_;
-		factory = [inner, timeout, vector_seen]() -> std::shared_ptr<tds::TdsConnection> {
+		auto properties = server_properties_;
+		factory = [inner, timeout, vector_seen, properties]() -> std::shared_ptr<tds::TdsConnection> {
 			std::shared_ptr<tds::TdsConnection> conn;
 			if (tds::ConnectionPool::InOptionalAcquire() || mssql::LoginRetryOffScope::Active()) {
 				// An extra bulk-load writer never waits for a connection, nor does a
@@ -425,6 +428,16 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 				} else {
 					int8_t unseen = -1;
 					vector_seen->compare_exchange_strong(unseen, 1, std::memory_order_relaxed);
+				}
+				// The server's EngineEdition, when the ATTACH did not read it (no connection, or its query failed):
+				// read once, on the first connection opened after it (owner, review of #818: no read at a statement,
+				// no retry). A connection the read broke is not handed out: the pool counts a failed creation.
+				if (properties->read_on_connect.exchange(false) && !properties->read.load() &&
+					!ReadServerPropertiesOnConnect(*conn, *properties)) {
+					conn->Close();
+					throw ConnectionException(
+						"MSSQL: the connection broke while reading "
+						"SERVERPROPERTY('EngineEdition') after the login");
 				}
 			}
 			return conn;
@@ -467,6 +480,8 @@ void MSSQLCatalog::Initialize(bool load_builtin) {
 
 	// Query database collation (needed for column metadata)
 	QueryDatabaseCollation();
+	// From here on a new connection reads EngineEdition while it is unread (MSSQLServerProperties).
+	server_properties_->read_on_connect = true;
 }
 
 void MSSQLCatalog::ValidateThroughPool() {
@@ -555,8 +570,8 @@ void MSSQLCatalog::QueryDatabaseCollation() {
 			collation.clear();
 			code_page = 0;
 			snapshot_isolation_state_ = -1;
-			engine_edition_ = -1;
-			product_major_version_ = -1;
+			server_properties_->engine_edition = -1;
+			server_properties_->product_major_version = -1;
 			bool properties_in_row = false;
 			// Positions: the plain query has 0-1, the D0 query adds 2-3, the
 			// snapshot column is 4. A query without a column leaves it unread.
@@ -566,8 +581,8 @@ void MSSQLCatalog::QueryDatabaseCollation() {
 						collation = values[0];
 					}
 					code_page = read_int(values, 1, 0);
-					engine_edition_ = read_int(values, 2, -1);
-					product_major_version_ = read_int(values, 3, -1);
+					server_properties_->engine_edition = read_int(values, 2, -1);
+					server_properties_->product_major_version = read_int(values, 3, -1);
 					snapshot_isolation_state_ = read_int(values, 4, -1);
 					// Read only when EngineEdition itself came back (review of the
 					// Fabric DML work: a NULL would never be read again).
@@ -575,7 +590,7 @@ void MSSQLCatalog::QueryDatabaseCollation() {
 					return true;  // one row; keep the stream drained
 				});
 			if (result.success && properties_in_row) {
-				server_properties_read_ = true;
+				server_properties_->read = true;
 			}
 			return result;
 		};
@@ -591,6 +606,12 @@ void MSSQLCatalog::QueryDatabaseCollation() {
 		}
 		if (!done) {
 			run(DATABASE_COLLATION_PLAIN_SQL);
+		}
+		if (startup_.skip_server_properties) {
+			// TEST ONLY (mssql_test_skip_server_properties): as if the query had not read them.
+			server_properties_->engine_edition = -1;
+			server_properties_->product_major_version = -1;
+			server_properties_->read = false;
 		}
 
 		if (!collation.empty()) {
@@ -1104,7 +1125,8 @@ mssql::DmlCapabilities MSSQLCatalog::GetDmlCapabilities() const {
 	} else if (connection_info_ && connection_info_->IsSynapseEndpoint()) {
 		platform = mssql::DmlPlatform::Synapse;
 	}
-	return mssql::DmlCapabilities::Resolve(platform, engine_edition_.load(), product_major_version_.load());
+	return mssql::DmlCapabilities::Resolve(platform, server_properties_->engine_edition.load(),
+										   server_properties_->product_major_version.load());
 }
 
 //! An integer column of a SimpleQuery row, or -1 (empty / NULL / malformed).
@@ -1120,7 +1142,8 @@ static int32_t ParseIntOrUnknown(const std::vector<std::string> &values, size_t 
 }
 
 //! EngineEdition and ProductMajorVersion on `connection`, -1 each when unread.
-static SimpleQueryResult ReadServerProperties(tds::TdsConnection &connection, int32_t &edition, int32_t &major) {
+static SimpleQueryResult ReadServerProperties(tds::TdsConnection &connection, int32_t &edition, int32_t &major,
+											  int timeout_ms = 30000) {
 	edition = -1;
 	major = -1;
 	return MSSQLSimpleQuery::ExecuteWithCallback(
@@ -1131,56 +1154,33 @@ static SimpleQueryResult ReadServerProperties(tds::TdsConnection &connection, in
 			edition = ParseIntOrUnknown(values, 0);
 			major = ParseIntOrUnknown(values, 1);
 			return true;
-		});
+		},
+		timeout_ms);
 }
 
-bool MSSQLCatalog::TryReadServerProperties() {
-	if (server_properties_read_.load()) {
-		return true;
-	}
-	if (!connection_pool_ || server_properties_refused_.load()) {
-		return false;
-	}
-	// Never waited for: a read in progress -- another scan's, or a DML's EnsureServerProperties, which waits for a
-	// pool connection under this mutex -- leaves this statement unread (review).
-	std::unique_lock<std::mutex> guard(server_properties_mutex_, std::try_to_lock);
-	if (!guard.owns_lock()) {
-		return false;
-	}
-	if (server_properties_read_.load()) {
-		return true;
-	}
-	auto connection = connection_pool_->TryAcquire();
-	if (!connection) {
-		return false;
-	}
+//! The factory's read (MSSQLServerProperties::read_on_connect): EngineEdition and ProductMajorVersion on a new
+//! connection, stored when EngineEdition came back, under a short deadline (SERVERPROPERTY answers at once).
+//! False when the connection is left unusable (a timeout, a lost socket): the factory then closes it. A server
+//! error or no EngineEdition leaves them unread and the connection as it was.
+static bool ReadServerPropertiesOnConnect(tds::TdsConnection &connection, MSSQLServerProperties &properties) {
+	constexpr int READ_TIMEOUT_MS = 5000;
 	int32_t edition = -1;
 	int32_t major = -1;
-	SimpleQueryResult result;
 	bool answered = false;
 	try {
-		result = ReadServerProperties(*connection, edition, major);
-		answered = true;
+		answered = ReadServerProperties(connection, edition, major, READ_TIMEOUT_MS).success && edition >= 0;
 	} catch (...) {
-		// A broken connection: the pool's Release discards it. Unread; the next statement asks again.
 	}
-	connection_pool_->Release(std::move(connection));
-	if (answered && result.success && edition >= 0) {
-		engine_edition_ = edition;
-		product_major_version_ = major;
-		server_properties_read_ = true;
-		return true;
+	if (answered) {
+		properties.engine_edition = edition;
+		properties.product_major_version = major;
+		properties.read = true;
 	}
-	// The server refused the query (an error of its own) or has no EngineEdition: it will answer the same next
-	// time, so it is not asked again. A timeout or a lost connection is asked again.
-	if (answered && (result.success || result.error_number != 0)) {
-		server_properties_refused_ = true;
-	}
-	return false;
+	return connection.IsAlive() && connection.GetState() == tds::ConnectionState::Idle;
 }
 
 void MSSQLCatalog::EnsureServerProperties(ClientContext &context, const char *verb) {
-	if (server_properties_read_.load()) {
+	if (server_properties_->read.load()) {
 		return;
 	}
 	// Only a server the host test (or the test emulation) did not place needs
@@ -1193,12 +1193,17 @@ void MSSQLCatalog::EnsureServerProperties(ClientContext &context, const char *ve
 	// Held across one pool acquire, and only while the properties are unread:
 	// other DML planning on this catalog waits for the one read.
 	std::lock_guard<std::mutex> guard(server_properties_mutex_);
-	if (server_properties_read_.load()) {
+	if (server_properties_->read.load()) {
 		return;
 	}
 	string error;
 	try {
 		auto connection = ConnectionProvider::GetConnection(context, *this);
+		if (server_properties_->read.load()) {
+			// Read by the factory, on the connection it just opened.
+			ConnectionProvider::ReleaseConnection(context, *this, std::move(connection));
+			return;
+		}
 		int32_t edition = -1;
 		int32_t major = -1;
 		SimpleQueryResult result;
@@ -1210,9 +1215,9 @@ void MSSQLCatalog::EnsureServerProperties(ClientContext &context, const char *ve
 		}
 		ConnectionProvider::ReleaseConnection(context, *this, std::move(connection));
 		if (result.success && edition >= 0) {
-			engine_edition_ = edition;
-			product_major_version_ = major;
-			server_properties_read_ = true;
+			server_properties_->engine_edition = edition;
+			server_properties_->product_major_version = major;
+			server_properties_->read = true;
 			return;
 		}
 		error = result.success ? "the server returned no EngineEdition" : result.error_message;

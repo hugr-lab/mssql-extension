@@ -1,8 +1,9 @@
 // test/cpp/test_query_hints.cpp
 //
 // Unit tests for query/mssql_query_hints.hpp: where `OPTION (MAXDOP n)` goes in a statement, and which servers take
-// it by SERVERPROPERTY('EngineEdition') -- the hint is documented for SQL Server, Azure SQL Database and Managed
-// Instance only; a wrong answer sends a hint Fabric / Synapse do not take, or drops one a SQL Server was asked for.
+// it by SERVERPROPERTY('EngineEdition') -- the hint is documented for SQL Server, Azure SQL Database, Managed Instance
+// and a SQL database in Fabric only; a wrong answer sends a hint Fabric's Warehouse / Synapse do not take, or drops one
+// a SQL Server was asked for.
 //
 // Header-only, no server. Also connection/mssql_server_edition.hpp, the editions and versions it decides by.
 
@@ -46,18 +47,19 @@ int main() {
 	}
 	CHECK(SQL_SERVER_2019 == 15 && SQL_SERVER_2022 == 16 && SQL_SERVER_2025 == 17, "SQL Server's major versions");
 
-	// SQL Server's editions, Azure SQL Database, Managed Instance: documented.
-	for (int edition : {1, 2, 3, 4, 5, 8}) {
+	// SQL Server's editions, Azure SQL Database, Managed Instance, a SQL database in Fabric: the Query hints page
+	// applies to them, with no subset of hints documented.
+	for (int edition : {1, 2, 3, 4, 5, 8, 12}) {
 		CHECK(MaxdopSupportOf(EngineEditionOf(edition)) == MaxdopSupport::TAKEN,
 			  "EngineEdition " << edition << " takes MAXDOP");
 	}
-	// Synapse (6), Fabric / Synapse serverless (11): a subset of hints without it. SQL Edge (9), a SQL database in
-	// Fabric (12), and editions not in SERVERPROPERTY's list (7, 10, a later one): not documented.
-	for (int edition : {0, 6, 7, 9, 10, 11, 12, 13}) {
+	// Synapse (6), Fabric's Warehouse / Synapse serverless (11): a subset of hints without it. SQL Edge (9), and
+	// editions not in SERVERPROPERTY's list (7, 10, a later one): not documented.
+	for (int edition : {0, 6, 7, 9, 10, 11, 13}) {
 		CHECK(MaxdopSupportOf(EngineEditionOf(edition)) == MaxdopSupport::NOT_TAKEN,
 			  "EngineEdition " << edition << " takes no MAXDOP");
 	}
-	CHECK(MaxdopSupportOf(EngineEdition::UNKNOWN) == MaxdopSupport::UNKNOWN, "an unread EngineEdition is unknown");
+	CHECK(MaxdopSupportOf(EngineEdition::UNKNOWN) == MaxdopSupport::NOT_TAKEN, "an unread EngineEdition takes none");
 
 	CHECK(EngineEditionName(EngineEdition::SYNAPSE_SERVERLESS_OR_FABRIC) ==
 			  "Azure Synapse serverless SQL pool or Microsoft Fabric (EngineEdition 11)",

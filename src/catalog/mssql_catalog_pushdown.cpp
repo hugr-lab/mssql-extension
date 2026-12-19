@@ -169,43 +169,32 @@ int64_t MSSQLCatalog::Maxdop(ClientContext &context) {
 	if (maxdop <= 0) {
 		return 0;
 	}
-	// Only where the hint is documented (mssql::MaxdopSupportOf): never on Fabric / Synapse, whatever the session
-	// set -- a SET for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801). The
-	// host test (or mssql_test_dml_platform) places those first; any other server by its EngineEdition, read at
-	// ATTACH or, when that read did not happen, here (TryReadServerProperties, until the server answers).
-	auto support = mssql::MaxdopSupport::NOT_TAKEN;
+	// Only where the hint is documented (mssql::MaxdopSupportOf): never on Fabric's Warehouse / Synapse, whatever the
+	// session set -- a SET for a SQL Server catalog must not reach a Fabric one attached beside it (review of #801).
+	// The host test (or mssql_test_dml_platform) places those first; any other server by its EngineEdition, read at
+	// ATTACH or on the first connection after it (MSSQLServerProperties). Not read, it takes no hint.
+	const auto edition = mssql::EngineEditionOf(server_properties_->engine_edition.load());
 	string server;
 	const auto platform = GetDmlCapabilities().platform;
 	if (platform == mssql::DmlPlatform::Fabric) {
-		server = "Microsoft Fabric";
+		// EngineEdition 11 under an alias takes Fabric's forms (DmlCapabilities::Resolve) and may be Synapse
+		// serverless: named as it reports.
+		server = PlatformFromEngineEdition() ? mssql::EngineEditionName(edition)
+											 : "a Microsoft Fabric Warehouse or SQL analytics endpoint";
 	} else if (platform == mssql::DmlPlatform::Synapse) {
 		server = "Azure Synapse";
+	} else if (mssql::MaxdopSupportOf(edition) == mssql::MaxdopSupport::TAKEN) {
+		return maxdop;
 	} else {
-		TryReadServerProperties();
-		const auto edition = mssql::EngineEditionOf(engine_edition_.load());
-		support = mssql::MaxdopSupportOf(edition);
 		server = mssql::EngineEditionName(edition);
 	}
-	if (support == mssql::MaxdopSupport::TAKEN) {
-		return maxdop;
-	}
-	// Once per catalog and reason, claimed only where the log takes it: a log turned on later still says it.
-	const uint8_t reason = support == mssql::MaxdopSupport::UNKNOWN ? 2 : 1;
+	// Once per catalog, claimed only where the log takes it: a log turned on later still says it.
 	if (Logger::Get(context).ShouldLog(DefaultLogType::NAME, LogLevel::LOG_WARNING) &&
-		!(maxdop_warnings_logged_.fetch_or(reason, std::memory_order_relaxed) & reason)) {
-		if (support == mssql::MaxdopSupport::UNKNOWN) {
-			DUCKDB_LOG_WARNING(context,
-							   "mssql %s: mssql_maxdop = %lld not sent: the server's SERVERPROPERTY('EngineEdition') "
-							   "could not be read, and OPTION (MAXDOP n) is documented for SQL Server, Azure SQL "
-							   "Database and Managed Instance only",
-							   GetName().GetIdentifierName(), static_cast<long long>(maxdop));
-		} else {
-			DUCKDB_LOG_WARNING(
-				context,
-				"mssql %s: mssql_maxdop = %lld not sent: OPTION (MAXDOP n) is documented for SQL Server, "
-				"Azure SQL Database and Managed Instance only, and this server is %s",
-				GetName().GetIdentifierName(), static_cast<long long>(maxdop), server);
-		}
+		!maxdop_warning_logged_.exchange(true, std::memory_order_relaxed)) {
+		DUCKDB_LOG_WARNING(context,
+						   "mssql %s: mssql_maxdop = %lld not sent: OPTION (MAXDOP n) is documented for SQL Server, "
+						   "Azure SQL Database, Managed Instance and a SQL database in Fabric only, and this is %s",
+						   GetName().GetIdentifierName(), static_cast<long long>(maxdop), server);
 	}
 	return 0;
 }

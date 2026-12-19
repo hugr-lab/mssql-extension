@@ -37,7 +37,8 @@ enum class EngineEdition : int32_t {
 	MANAGED_INSTANCE = 8,  //!< Azure SQL Managed Instance
 	SQL_EDGE = 9,		   //!< Azure SQL Edge
 	//! "Azure Synapse serverless SQL pool, or Microsoft Fabric" (Warehouse, SQL analytics endpoint): one value for
-	//! both, so it does not decide which -- the host test does (DmlCapabilities).
+	//! both, so it does not decide which -- the host test does; under a host it does not place (an alias) it takes
+	//! Fabric's DML forms, a serverless pool refusing DML on its own (DmlCapabilities::Resolve).
 	SYNAPSE_SERVERLESS_OR_FABRIC = 11,
 	FABRIC_SQL_DATABASE = 12,  //!< a SQL database in Microsoft Fabric
 };

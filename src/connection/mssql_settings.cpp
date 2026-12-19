@@ -235,6 +235,16 @@ void RegisterMSSQLSettings(DBConfig &config) {
 							  "'fabric', 'synapse'); read at ATTACH",
 							  LogicalType::VARCHAR, Value(""), ValidateDmlPlatform, SetScope::GLOBAL);
 
+	// mssql_test_skip_server_properties - TEST ONLY (review of #818). Read at
+	// ATTACH: the ATTACH query's EngineEdition / ProductMajorVersion are dropped,
+	// as when it had no connection, so the read on the first connection the pool
+	// opens after it (MSSQLServerProperties) runs against a SQL Server, which
+	// answers at ATTACH otherwise.
+	config.AddExtensionOption("mssql_test_skip_server_properties",
+							  "TEST ONLY: drop the EngineEdition / ProductMajorVersion an ATTACH reads, so the first "
+							  "connection after it reads them; read at ATTACH",
+							  LogicalType::BOOLEAN, Value::BOOLEAN(false), nullptr, SetScope::GLOBAL);
+
 	// mssql_test_force_intersect_join_form - TEST ONLY (spec 080 D3).
 	//
 	// A keyless (rung 3) UPDATE / DELETE matches its nullable columns with

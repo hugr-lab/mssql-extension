@@ -1,5 +1,5 @@
 # name: test/sql/catalog/maxdop.test
-# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET. Only on a server documented to take it (SQL Server, Azure SQL Database, Managed Instance, by EngineEdition): never on Fabric / Synapse, a WARNING once per catalog instead
+# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET. Only on a server documented to take it (SQL Server, Azure SQL Database, Managed Instance, a SQL database in Fabric, by EngineEdition): never on Fabric's Warehouse / Synapse, a WARNING once per catalog instead; an EngineEdition the ATTACH did not read is read once, on the first connection the pool opens after it (mssql_test_skip_server_properties), never at a statement
 # group: [catalog]
 
 require mssql
@@ -237,9 +237,9 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS md_str (TYPE mssql, maxdop '1');
 statement ok
 DETACH md_str;
 
-# --- Only where the hint is documented: SQL Server, Azure SQL Database, Managed Instance, by EngineEdition; never on
-# Fabric / Synapse (review of #801), whose OPTION clause takes a subset of hints without MAXDOP. A session SET for a
-# SQL Server catalog does not reach one attached beside it (Fabric and Synapse emulated: mssql_test_dml_platform at
+# --- Only where the hint is documented: SQL Server, Azure SQL Database, Managed Instance, a SQL database in Fabric,
+# by EngineEdition; never on Fabric's Warehouse / Synapse (review of #801), whose OPTION clause takes a subset of
+# hints without MAXDOP. A session SET for a SQL Server catalog does not reach one attached beside it (Fabric and Synapse emulated: mssql_test_dml_platform at
 # ATTACH), and a hint not sent is a WARNING, once per catalog. Scans, kept off the rewriter.
 statement ok
 SET mssql_test_dml_platform = 'fabric';
@@ -298,7 +298,7 @@ SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%');
 0
 
 query II
-SELECT count(*) FILTER (WHERE message LIKE '%mdf: mssql_maxdop = 2 not sent: OPTION (MAXDOP n) is documented for SQL Server, Azure SQL Database and Managed Instance only, and this server is Microsoft Fabric'), count(*) FILTER (WHERE message LIKE '%mds: mssql_maxdop = 2 not sent:%this server is Azure Synapse') FROM duckdb_logs WHERE log_level = 'WARNING';
+SELECT count(*) FILTER (WHERE message LIKE '%mdf: mssql_maxdop = 2 not sent: OPTION (MAXDOP n) is documented for SQL Server, Azure SQL Database, Managed Instance and a SQL database in Fabric only, and this is a Microsoft Fabric Warehouse or SQL analytics endpoint'), count(*) FILTER (WHERE message LIKE '%mds: mssql_maxdop = 2 not sent:%this is Azure Synapse') FROM duckdb_logs WHERE log_level = 'WARNING';
 ----
 1	1
 
@@ -357,9 +357,80 @@ SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%');
 0
 
 query III
-SELECT count(*) FILTER (WHERE message LIKE '%mdf2: mssql_maxdop = 2 not sent:%Microsoft Fabric'), count(*) FILTER (WHERE message LIKE '%mdf0:%'), count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mssql_maxdop%';
+SELECT count(*) FILTER (WHERE message LIKE '%mdf2: mssql_maxdop = 2 not sent:%Microsoft Fabric Warehouse or SQL analytics endpoint'), count(*) FILTER (WHERE message LIKE '%mdf0:%'), count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mssql_maxdop%';
 ----
 1	0	3
+
+# --- An ATTACH that read no EngineEdition (mssql_test_skip_server_properties: as when it had no connection) reads it on
+# the first connection the pool opens after it, and the hint goes; nothing reads it at a statement (owner, review of
+# #818). mdl: the ATTACH's connection not kept (mssql_connection_cache false), so the scan opens one. mdk: a pool of one
+# connection, the ATTACH's, so none is opened: no hint, and the WARNING.
+statement ok
+SET mssql_test_skip_server_properties = true;
+
+statement ok
+SET mssql_connection_cache = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mdl (TYPE mssql);
+
+statement ok
+RESET mssql_connection_cache;
+
+statement ok
+SET mssql_connection_limit = 1;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mdk (TYPE mssql);
+
+statement ok
+RESET mssql_connection_limit;
+
+statement ok
+RESET mssql_test_skip_server_properties;
+
+statement ok
+SET mssql_maxdop = 2;
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM mdl.dbo.md_t WHERE id > 90;
+----
+10
+
+query II
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP 2)'), (SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mdl: mssql_maxdop%');
+----
+1	0
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM mdk.dbo.md_t WHERE id > 91;
+----
+9
+
+query I
+SELECT count(*) FROM mdk.dbo.md_t WHERE id > 92;
+----
+8
+
+query II
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%'), (SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mdk: mssql_maxdop = 2 not sent: OPTION (MAXDOP n) is documented for SQL Server, Azure SQL Database, Managed Instance and a SQL database in Fabric only, and this is a server whose EngineEdition is unknown');
+----
+0	1
+
+statement ok
+RESET mssql_maxdop;
+
+statement ok
+DETACH mdl;
+
+statement ok
+DETACH mdk;
 
 statement ok
 SET enable_logging = false;

@@ -25,21 +25,20 @@ constexpr int64_t MAX_MAXDOP = 32767;
 //! Whether a server takes `OPTION (MAXDOP n)`, decided by its EngineEdition (connection/mssql_server_edition.hpp:
 //! never by its version).
 enum class MaxdopSupport : uint8_t {
-	TAKEN,		//!< the hint is documented for this server
-	NOT_TAKEN,	//!< it is not: no hint, a WARNING
-	UNKNOWN		//!< EngineEdition was not read
+	TAKEN,	   //!< the hint is documented for this server
+	NOT_TAKEN  //!< it is not, or EngineEdition was not read: no hint, a WARNING
 };
 
-//! Query hints, MAXDOP: "Applies to: SQL Server ... and Azure SQL Database"; the page applies to Managed Instance
-//! as well. Azure Synapse and Fabric (SYNAPSE_SERVERLESS_OR_FABRIC: Warehouse, SQL analytics endpoint) take a subset
-//! of hints that has no MAXDOP (OPTION clause; Query hints, Fabric). SQL Edge and a SQL database in Fabric are not
-//! named for it, and an edition SERVERPROPERTY's list does not have is not either.
+//! One rule: a server the Query hints page applies to, unless a subset of hints without MAXDOP is documented for it.
+//! MAXDOP's own section names SQL Server and Azure SQL Database; the page applies to Managed Instance and to a SQL
+//! database in Fabric as well (the Azure SQL Database engine: Configure MAXDOP gives its database-scoped MAXDOP, 8 by
+//! default, beside Azure SQL Database's; review of #818). Azure Synapse and Fabric's Warehouse / SQL analytics
+//! endpoint (SYNAPSE_SERVERLESS_OR_FABRIC) take a subset of hints that has no MAXDOP (OPTION clause; Query hints,
+//! Fabric Data Warehouse). SQL Edge is not named, and an edition SERVERPROPERTY's list does not have is not either,
+//! nor one not read.
 inline MaxdopSupport MaxdopSupportOf(EngineEdition edition) {
-	if (edition == EngineEdition::UNKNOWN) {
-		return MaxdopSupport::UNKNOWN;
-	}
 	if (IsSqlServerEdition(edition) || edition == EngineEdition::SQL_DATABASE ||
-		edition == EngineEdition::MANAGED_INSTANCE) {
+		edition == EngineEdition::MANAGED_INSTANCE || edition == EngineEdition::FABRIC_SQL_DATABASE) {
 		return MaxdopSupport::TAKEN;
 	}
 	return MaxdopSupport::NOT_TAKEN;
