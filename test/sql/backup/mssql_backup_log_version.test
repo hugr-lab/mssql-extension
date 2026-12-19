@@ -169,7 +169,7 @@ endloop
 # the versions read in path order then resume -- 3 over 2, 4 over 3, 8 over 7, 12 over 11, each path's second log
 # backup on -- and 2, 6, 7, 10, 11 and 14 (a path's first log backup) read from their base. Their rows: below.
 query II
-SELECT count(*), count(*) FILTER (WHERE message LIKE '%chain_c08_log.trn" recovered over the redo stage of "%chain_c07_log.trn" (1 of its path''s 3 files read)')
+SELECT count(*), count(*) FILTER (WHERE message LIKE '%chain_c08_log.trn" recovered over the redo stage of "%chain_c07_log.trn" (1 of its path''s 3 backups read)')
 FROM duckdb_logs
 WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%chain_c%recovered over the redo stage of%';
 ----
