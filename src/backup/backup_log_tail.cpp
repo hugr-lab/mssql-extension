@@ -215,7 +215,7 @@ bool ReadLogRange(const uint8_t *bytes, const std::string &where, LogRange &out)
 	range.unit = r.U32(56);
 	range.start = r.U64(60);
 	range.end = r.U64(68);
-	range.vlf_size = r.U32(96);
+	range.vlf_size = r.U64(96);
 	range.vlf_begin = r.U64(104);
 	const std::string vlf = "VLF " + std::to_string(range.vlf) + "'s log range";
 	if (range.unit == 0 || range.unit % SECTOR != 0) {
@@ -302,7 +302,8 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 		range.at = size_;
 		range.length = log.end - log.start;
 		range.units_at.assign(n, 0);
-		const uint64_t count = (range.length + log.unit - 1) / log.unit;
+		// Not (length + unit - 1) / unit: with a u64 VLF size a range can be near 2^64 long, and that wraps to no unit.
+		const uint64_t count = range.length / log.unit + (range.length % log.unit != 0);
 		for (size_t f = 0; f < n; f++) {
 			const std::string where = "backup file \"" + streams_[f]->Name() + "\"";
 			if (listed[f].size() != listed.front().size() || !same(listed[f][i].first, log)) {
@@ -313,7 +314,7 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 			const uint64_t share = count > f ? (count - f - 1) / n + 1 : 0;
 			const MtfStream *units = listed[f][i].second;
 			const uint64_t held = units ? units->length - 2 : 0;
-			if (held != share * log.unit) {
+			if (held % log.unit != 0 || held / log.unit != share) {
 				throw FormatError(where + ": VLF " + std::to_string(log.vlf) + "'s log stream holds " +
 								  std::to_string(held) + " bytes, not its " + std::to_string(share) + " units of " +
 								  std::to_string(log.unit) + " (a range of " + std::to_string(count) +
@@ -324,6 +325,10 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 			}
 		}
 		if (range.length) {	 // an empty range holds nothing to read
+			if (range.length > UINT64_MAX - size_) {
+				throw FormatError(first + ": VLF " + std::to_string(log.vlf) +
+								  "'s log range runs the set's log past 2^64 bytes");
+			}
 			size_ += range.length;
 			ranges_.push_back(std::move(range));
 		}

@@ -213,14 +213,15 @@ private:
 
 //! Spec 101 part 4 (E2): what an MSTL block says of the log its MQTL stream carries -- one VLF's range, the same block
 //! in every family of the set. u32 @56 the unit the range is cut into (64 KB), u64 @60 / @68 the range's start and end
-//! as offsets in the log file, u32 @92 the VLF's sequence number, u32 @96 its size, u64 @104 its offset in the log
-//! file (sys.dm_db_log_info's vlf_begin_offset). An MSTL of VLF 0 describes no log: not a range.
+//! as offsets in the log file, u32 @92 the VLF's sequence number, u64 @96 its size (a u64: a VLF of 4 831 772 672
+//! bytes, measured, has 1 in bytes 100..103), u64 @104 its offset in the log file (sys.dm_db_log_info's
+//! vlf_begin_offset). An MSTL of VLF 0 describes no log: not a range.
 struct LogRange {
 	uint32_t unit = 0;
 	uint64_t start = 0;
 	uint64_t end = 0;
 	uint32_t vlf = 0;
-	uint32_t vlf_size = 0;
+	uint64_t vlf_size = 0;
 	uint64_t vlf_begin = 0;
 };
 //! `bytes` (an MSTL block's first MSTL_HEADER_BYTES, what the walk keeps of it) as a log range into `out`: false for

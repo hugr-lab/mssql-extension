@@ -189,6 +189,7 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 		const auto &tape = f->tape;
 		MemoryAccess label(access.Name() + " (media label)", tape.data(), tape.size());
 		ReadMediaFields(label, WalkMtfTape(label), f->set);
+		RequireStripedIfStreamless(access.Name(), f->set);
 	}
 	for (const auto &block : f->layout.blocks) {
 		for (const auto &s : block.streams) {

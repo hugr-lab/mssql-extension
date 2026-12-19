@@ -312,7 +312,8 @@ Results:
   - a block in both families.
 
   Then `LogTailReader` over every family, with D11's positions naming the family. Signatures go to the 090 session
-  before they change.
+  before they change. *As built: D11's positions are offsets in the striped address space, and `LogRuns` /
+  `ReadLogBlockAt` did not change (§ Part 4 as built).*
 - **Part 5 -- a TDE database's log** (spec 087 D9, E10; after C2a). Decrypt the log blocks under the DEK the
   container's or the database's key unwraps, measured against fn_dump_dblog over a TDE database's full and log
   backups. Recovery and log versions then work for TDE databases as for any other.
@@ -341,8 +342,11 @@ sectors matched against the log file's (`sys.dm_db_log_info` gives each VLF's of
 against `fn_dump_dblog` over the same files.
 - **Each family carries one MSTL block per VLF of the log**, the same bytes in every family, then an MQTL stream. The
   MSTL's fields: u32 @56 the unit (65536 in every backup measured), u64 @60 / @68 the range's start and end as offsets in
-  the log file, u32 @92 the VLF's sequence number, u32 @96 its size, u64 @104 its offset in the log file. MSTL blocks of
-  VLF 0 (with no such range) describe the data files' ranges, not log. A set of one family has them too.
+  the log file, u32 @92 the VLF's sequence number, u64 @96 its size, u64 @104 its offset in the log file. MSTL blocks of
+  VLF 0 (with no such range) describe the data files' ranges, not log. A set of one family has them too. The size is
+  a u64 (roborev, job 3040, asked what bytes 100..103 hold): a log of 72 GiB in 16 VLFs of 4 831 772 672 bytes (4.5
+  GiB) has 1 in them, the u64 each VLF's distance to the next (`sys.dm_db_log_info`); the 56 MSTL blocks of a VLF in
+  the committed plain (not compressed) fixtures, of 16 MB at most, have 0 there.
 - **The range is cut into units of that size, dealt in turn from the first family**: unit j to family j mod N (by
   FamilySequenceNumber), its (j div N)-th unit in that family's MQTL stream for the range (after the stream's 2-byte
   lead-in, 0). Each VLF starts again at the first family. The range's last unit is padded with zeros to the unit; a family
@@ -422,6 +426,33 @@ against `fn_dump_dblog` over the same files.
   - (6) The comments say what the bound is: a piece a family at least, so many families under a small budget hold
     more than one file would.
   - Not done: (4) errors still name the striped address space's offset (above).
+- oluies's re-review of 40450908 and roborev's review (job 3040) (applied):
+  - The MSTL's VLF size is a u64 at 96 (`LogRange::vlf_size`; it was read as a u32). Measured on 2022: a database of a
+    72 GiB log, 16 VLFs of 4 831 772 672 bytes, whose MSTL blocks hold 1 in bytes 100..103. Read as a u32 the size was
+    536 805 376, and a log backup striped over two files whose range lies 638 MiB into VLF 42 was refused ("is not in
+    sectors within the VLF's 536805376 bytes"); now it reads, 4273 records, `fn_dump_dblog`'s count and bounds in either
+    order of the files. C++: the measured header with a range 600 MiB in, taken, and one past the VLF's end, refused.
+    Not a committed fixture: its database needs a 72 GiB log. With the size a u64 a crafted range can be near 2^64
+    bytes long, so the count of its units, the families' shares and the log's size are worked out so as not to wrap
+    (the fresh-context review); C++: a range of 2^64 - 512 bytes with no stream, refused.
+  - A striped differential, which the CHANGELOG, DATAMODEL and the docs named and nothing had checked. Measured on
+    2022: a differential striped over two files and one compressed over three, taken while a transaction of 400 inserts
+    and 40 updates stayed open (tails of 2586 and 2598 records over VLFs 42 and 43, every family holding units of
+    each): `fn_dump_dblog`'s count and bounds, in either order of the files, and restore mode over its base the
+    database's 410 rows after the rollback (the live database's, not a RESTORE's). Not a committed fixture: stripe_tail's would have to be generated again
+    (its tests' counts, the oracle lane's copies).
+  - "Encrypted" is two things. A container's encryption (`BACKUP … WITH ENCRYPTION`) is decoded below `StripedLog`,
+    which reads the families' decoded data sets (fixture `stripe_log_enc`). A TDE database's log is ciphertext in its
+    backup in both forms -- plain, and compressed, whose blocks the DEK decrypts and whose log blocks stay encrypted
+    (087 E4c) -- and is refused by `OpenedHeaders::TdeLogRefusal`, striped or not (part 5 reads it). Its streams say
+    nothing of it (encryption field 0, spec 087); an MQTL stream whose encryption field is not 0 (never seen) is
+    refused by name. And the 64 KB unit's being longer than a log block (60 KB) is only what keeps a family's reads in
+    order for the read-ahead: a smaller unit (none measured) would weaken the read-ahead, not what is read.
+  - The trailer's `L` is taken for a file with no stream only as a family of a striped set (oluies's nit): a file of a
+    media set of one family (or of no RAID stream) has nowhere else to keep its log, and is refused by name as before
+    the review (`RequireStripedIfStreamless`; a compressed container's family count is its header's, checked at the
+    open). C++: such a file of a set of one family refused.
+  - Spec 090's note on D11's positions says they are offsets in the striped address space.
 - The oracle lane: the fixture is generated on every version (run by default), its fulls compared under recovery with
   RESTORE (`compare_rows.sh` RECOVERY), every set's log with `fn_dump_dblog` (LOG_SETS). Run locally on 2022: six sets
   equal. On 2019 and 2025 (throwaway containers) the three striped sets equal `fn_dump_dblog` record for record and the

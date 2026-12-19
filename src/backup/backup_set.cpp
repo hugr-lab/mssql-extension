@@ -398,6 +398,17 @@ bool ReadSsetIdentity(const uint8_t *bytes, size_t size, Guid &guid, uint32_t &p
 	return true;
 }
 
+void RequireStripedIfStreamless(const std::string &file_name, const BackupSetHeader &set) {
+	// oluies's review of #821 (a nit): the trailer's L is taken for a file with no log stream because a striped log
+	// backup's later families can hold no unit of it; a set of one family has nowhere else to keep its log.
+	if (set.streamless && set.family_count < 2) {
+		throw FormatError("backup file \"" + file_name +
+						  "\" is a log backup (its trailer says L) with no log stream (MQTL), and not a family of a "
+						  "striped set (its media set's family count is " +
+						  std::to_string(set.family_count) + "): no file holds its log");
+	}
+}
+
 BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout) {
 	BackupSetHeader set;
 	set.soft_filemark_bytes = layout.soft_filemark_bytes;
@@ -472,6 +483,10 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 		throw FormatError("backup file \"" + file.Name() +
 						  "\" carries neither a data stream (MSDA) nor a log stream (MQTL), and its trailer does not "
 						  "say it is a log backup: not a data or log backup the reader knows");
+	}
+	set.streamless = !streams_tell;
+	if (layout.has_tape) {
+		RequireStripedIfStreamless(file.Name(), set);
 	}
 	// The files as the backup began: what FILELISTONLY lists. Their sizes are the start's; the
 	// trailer's are the end's, larger once a file grew while the backup ran (load fixture: 46080 pages

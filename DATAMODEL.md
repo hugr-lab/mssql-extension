@@ -1755,7 +1755,8 @@ flowchart BT
   nothing; a read of many units reads each family's units of a range a slab at a time (`STRIPED_READ_SCRATCH`, 512 KB,
   part of the cursor's reservation `LOG_CURSOR_BYTES`). A family with no unit of any range -- a quiet database's log
   backup striped over several files -- holds MSTL blocks and no MQTL stream; its trailer's SCIN letter says it is a log
-  backup's. Families that do not describe one log (their ranges differ, a stream not holding exactly its share of
+  backup's, which is taken only for a family of a striped set (`RequireStripedIfStreamless`: a set of one file keeps
+  its whole log in it). Families that do not describe one log (their ranges differ, a stream not holding exactly its share of
   units) are refused by name, at the first read of the log; the pages read as before.
 - **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads the log
   (`OpenedHeaders::LogTail()`, family 1's MQTL streams or a striped set's `StripedLog`) once (`LogTailReader` / `LogTailCursor`: 512-byte sectors put back, the slot array,

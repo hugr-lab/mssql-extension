@@ -258,6 +258,16 @@ int main() {
 		MemoryAccess unitless("unitless.trn", family.data(), family.size());
 		Check(ReadBackupSet(unitless, WalkMtf(unitless)).kind == BackupKind::Log,
 			  "a file with neither stream whose trailer says L: a log backup's family that holds no unit");
+		// oluies's review of #821 (a nit): taken only as a family of a striped set -- a set of one family keeps its
+		// whole log in its one file.
+		o.family_count = 1;
+		auto alone = BuildImage(o);
+		MemoryAccess lone("lone.trn", alone.data(), alone.size());
+		Check(ErrorOf([&]() { ReadBackupSet(lone, WalkMtf(lone)); })
+					  .find("\"lone.trn\" is a log backup (its trailer says L) with no log stream (MQTL), and not a "
+							"family of a striped set (its media set's family count is 1)") != std::string::npos,
+			  "a file with neither stream whose trailer says L, of a media set of one family: refused");
+		o.family_count = 2;
 		o.type_letter = 'D';
 		auto said_full = BuildImage(o);
 		MemoryAccess dataless("dataless.bak", said_full.data(), said_full.size());

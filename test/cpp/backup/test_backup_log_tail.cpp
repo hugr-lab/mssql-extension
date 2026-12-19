@@ -852,7 +852,7 @@ int main() {
 				put(b, block.offset + 60, v->start, 8);
 				put(b, block.offset + 68, v->end, 8);
 				put(b, block.offset + 92, v->seq, 4);
-				put(b, block.offset + 96, v->size, 4);
+				put(b, block.offset + 96, v->size, 8);
 				put(b, block.offset + 104, v->begin, 8);
 			}
 			if (units) {
@@ -1086,10 +1086,51 @@ int main() {
 				  (void)b;
 			  }).find("\"f1\": VLF 9's log stream holds 1024 bytes, not its 0 units") != std::string::npos,
 			  "a unit held of an empty range: refused");
+		// With the VLF's size a u64, a range can be near 2^64 bytes long: its units counted without wrapping to none.
+		Check(refusal([&](std::vector<std::vector<uint8_t>> &b, std::vector<MtfLayout> &l) {
+				  for (uint32_t f = 0; f < n; f++) {
+					  const size_t at = l[f].blocks[1].offset;
+					  put(b[f], at + 60, 0, 8);
+					  put(b[f], at + 68, UINT64_MAX - 511, 8);
+					  put(b[f], at + 96, UINT64_MAX, 8);
+					  put(b[f], at + 104, 0, 8);
+					  l[f].blocks[1].streams.clear();
+				  }
+			  }).find("\"f1\": VLF 7's log stream holds 0 bytes, not its 6004799503160662 units") != std::string::npos,
+			  "a range of 2^64 - 512 bytes in a VLF of 2^64 - 1 with no stream: refused, not a range of no unit");
 		Check(ErrorOf([&] { StripedLog none({}, {}); }).find("0 families and 0 layouts") != std::string::npos &&
 				  ErrorOf([&] { StripedLog odd(streams, {layout_of[0]}); }).find("3 families and 1 layouts") !=
 					  std::string::npos,
 			  "no families, or not a layout each: refused");
+	}
+	std::cout << "Spec 101 part 4: a VLF of 4 GiB or more (oluies's review of #821: the MSTL's size a u64)"
+			  << std::endl;
+	{
+		// As measured (2022): a log of 72 GiB in 16 VLFs, VLF 42 of 4 831 772 672 bytes at 8192 -- its size a u64 at
+		// 96, 1 in bytes 100..103. Read as a u32 it was 536 805 376, and a range 600 MiB into the VLF was refused.
+		uint8_t h[MSTL_HEADER_BYTES] = {};
+		auto put = [&](size_t at, uint64_t value, int bytes) {
+			for (int i = 0; i < bytes; i++) {
+				h[at + i] = static_cast<uint8_t>(value >> (8 * i));
+			}
+		};
+		const uint64_t size = 4831772672ull, begin = 8192, start = begin + (600ull << 20), end = start + (1ull << 20);
+		std::memcpy(h, "MSTL", 4);
+		put(56, 65536, 4);
+		put(60, start, 8);
+		put(68, end, 8);
+		put(92, 42, 4);
+		put(96, size, 8);
+		put(104, begin, 8);
+		LogRange range;
+		Check(h[100] == 1 && ReadLogRange(h, "wide", range) && range.vlf_size == size && range.vlf_begin == begin &&
+				  range.start == start && range.end == end,
+			  "a range 600 MiB into a VLF of 4 831 772 672 bytes: taken, the VLF's size read whole");
+		put(68, begin + size + 512, 8);
+		Check(ErrorOf([&] {
+				  ReadLogRange(h, "wide", range);
+			  }).find("is not in sectors within the VLF's 4831772672 bytes at 8192") != std::string::npos,
+			  "a range past the end of a VLF that wide: refused");
 	}
 	std::cout << "Spec 101 part 4: a striped log read a slab at a time (oluies's review of #821, (3))" << std::endl;
 	{
@@ -1121,7 +1162,7 @@ int main() {
 			put(60, start, 8);
 			put(68, end, 8);
 			put(92, 11, 4);
-			put(96, 8u << 20, 4);
+			put(96, 8u << 20, 8);
 			put(104, begin, 8);
 			block.header.assign(b.begin(), b.begin() + MSTL_HEADER_BYTES);
 			const uint64_t share = (count - f - 1) / n + 1;
