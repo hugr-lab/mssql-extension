@@ -785,6 +785,47 @@ int main() {
 		other->throws.clear();
 	}
 
+	std::cout << "[11] spec 101 part 5: a TDE database's log through the service's unwrap" << std::endl;
+	{
+		auto instance = Instance();
+		auto provider = Provided(*instance);
+		Connection conn(*instance);
+		const auto der = File(DIR + "sample_tde_cert.cer");
+		const std::string b64 =
+			Blob::ToBase64(string_t(reinterpret_cast<const char *>(der.data()), static_cast<uint32_t>(der.size())));
+		Check(Ok(conn, "CREATE PERSISTENT SECRET ck_tde_tail IN testsvc (TYPE mssql_backup_key, CERTIFICATES ['" + b64 +
+						   "'], PRIVATE_KEY 'mint+unwrap://key/tde', SCOPE 'test/data/backup/tde_tail/')"),
+			  "the TDE certificate's secret IN the service, scoped to tde_tail");
+		const std::string records =
+			"SELECT count(*) FROM mssql_backup_transaction_records('test/data/backup/tde_tail/tde_tail_log.trn')";
+		const int start = provider->calls;
+		const std::string log = Count(conn, records);
+		Check(log == "3879" && provider->calls == start + 1,
+			  "a log backup's log read (3879 records, fn_dump_dblog's): its DEK -- its VLFs' MSTL blocks and its SFIN "
+			  "name one wrapped key -- unwrapped by the service once: " +
+				  log);
+		{
+			std::lock_guard<std::mutex> guard(provider->lock);
+			const auto &last = provider->seen.back();
+			auto it = last.context.find("thumbprint");
+			Check(last.secret == "ck_tde_tail" && it != last.context.end() && it->second == tde_tp,
+				  "the request: ck_tde_tail, with the DEK's certificate");
+		}
+		const int once = provider->calls;
+		Check(Count(conn, records) == "3879" && provider->calls == once,
+			  "a second statement: the key kept with the opened backup (D13), nothing asked");
+		const std::string recovered =
+			Count(conn,
+				  "SELECT count(*) FROM mssql_backup_scan('test/data/backup/tde_tail/tde_tail_full.bak', 'dbo', "
+				  "'wide', recovery := true)");
+		Check(recovered == "210" && provider->calls == once + 1,
+			  "a full under recovery (210 rows): one request, its pages and its log under the one DEK (" +
+				  std::to_string(provider->calls - once) + " requests): " + recovered);
+		Check(Ok(conn, "DROP PERSISTENT SECRET ck_tde_tail FROM testsvc"), "the secret dropped");
+		Check(ErrorOf(conn, records).find("is a backup of a TDE database") != std::string::npos,
+			  "D4: the log refused by name, the kept key not reused");
+	}
+
 	std::cout << (failures ? "FAILED (" + std::to_string(failures) + " failure(s))" : "PASSED") << std::endl;
 	return failures ? 1 : 0;
 }

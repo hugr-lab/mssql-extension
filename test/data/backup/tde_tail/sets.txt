@@ -1,0 +1,4 @@
+tde_tail_base|tde_tail_base.bak
+tde_tail_full|tde_tail_full.bak
+tde_tail_x|tde_tail_x.bak
+tde_tail_log|tde_tail_log.trn

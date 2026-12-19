@@ -314,7 +314,7 @@ Results:
   Then `LogTailReader` over every family, with D11's positions naming the family. Signatures go to the 090 session
   before they change. *As built: D11's positions are offsets in the striped address space, and `LogRuns` /
   `ReadLogBlockAt` did not change (§ Part 4 as built).*
-- **Part 5 -- a TDE database's log** (spec 087 D9, E10; after C2a). Decrypt the log blocks under the DEK the
+- **Part 5 -- a TDE database's log** (*built 2026-12-19*: E3, § Part 5 as built) (spec 087 D9, E10; after C2a). Decrypt the log blocks under the DEK the
   container's or the database's key unwraps, measured against fn_dump_dblog over a TDE database's full and log
   backups. Recovery and log versions then work for TDE databases as for any other.
 
@@ -447,7 +447,9 @@ against `fn_dump_dblog` over the same files.
     (087 E4c) -- and is refused by `OpenedHeaders::TdeLogRefusal`, striped or not (part 5 reads it). Its streams say
     nothing of it (encryption field 0, spec 087); an MQTL stream whose encryption field is not 0 (never seen) is
     refused by name. And the 64 KB unit's being longer than a log block (60 KB) is only what keeps a family's reads in
-    order for the read-ahead: a smaller unit (none measured) would weaken the read-ahead, not what is read.
+    order for the read-ahead: a smaller unit (none measured) would weaken the read-ahead, not what is read. *Since
+    part 5: a TDE database's log is read under its DEK (`TdeLogRefusal` is gone), and a TDE database's compressed
+    backup names a unit of 4096 and deals its log by whole blocks (E3), read by its own rule (§ Part 5 as built).*
   - The trailer's `L` is taken for a file with no stream only as a family of a striped set (oluies's nit): a file of a
     media set of one family (or of no RAID stream) has nowhere else to keep its log, and is refused by name as before
     the review (`RequireStripedIfStreamless`; a compressed container's family count is its header's, checked at the
@@ -457,6 +459,113 @@ against `fn_dump_dblog` over the same files.
   RESTORE (`compare_rows.sh` RECOVERY), every set's log with `fn_dump_dblog` (LOG_SETS). Run locally on 2022: six sets
   equal. On 2019 and 2025 (throwaway containers) the three striped sets equal `fn_dump_dblog` record for record and the
   recovered table the database's; 2017's image does not start under emulation here -- the lane's.
+
+## E3 -- a TDE database's log (2026-12-19, SQL Server 2025 17.0.5035.5; 2022 16.0.4305.5 and 2019 15.0.4500.2 too)
+
+TDE databases under the committed TEST-ONLY sample certificate (imported into throwaway containers from its .cer and
+.pvk), backed up while a transaction was held open (the tde_tail fixture's workload); a database whose log turns TDE on
+midway (AES_128); AES_192. The DEK unwrapped from the backup (the boot page's FCBFileDEK, or an SFIN's), each log block
+tried against `fn_dump_dblog`'s records over the same files (a scratch probe on the reader's DuckDB-free crypto).
+- **A log block's header stays in clear**: its size, VLF and block id read as in a plain log. Its u16 flags (@8) are
+  **0x7** where a plain block's are 0x3: **0x4 marks it encrypted**. The flag is set per VLF, as
+  `sys.dm_db_log_info`'s `vlf_encryptor_thumbprint` is: a log turning TDE on has its earlier VLFs' blocks 0x3 and in
+  clear, the later ones' 0x7 (`mixed_log`: VLF 45 in clear, 46 and 47 encrypted).
+- **The sector parity is put back first, then the bytes are decrypted**: AES-CBC under the DEK over the bytes from the
+  header's end (72) to the last whole cipher block; the IV is the header's bytes 12-23 -- the VLF, the block id, the
+  u32 after them (1 in every block measured, plain or encrypted, 10158 blocks of a 2022 log) -- then four zeros. The
+  bytes past the last whole cipher block, and those the sector parity saves at the block's end, lie past the records.
+  The other order (decrypt, then parity) does not parse (24 of 37 blocks).
+- **The records then read as a plain log's**, every block: the TDE full's tail 2596 records, its log backup 2645, the
+  mixed log 2716 -- `fn_dump_dblog`'s, record for record (LSN, operation, context, transaction). The encryption scan
+  logs `LOP_ENCRYPT_PAGE` (0x15) and `LOP_FORMAT_PAGE` in context `LCX_ENCRYPT_UNALLOC_PAGE` (0x1F).
+- **A TDE database's compressed backup stores its log decrypted** (flags 0x3), the container encrypted under the DEK
+  (E4c). 087's "its log blocks fail their checks" (E4c) was the MQTL stream's tail: in a compressed backup each stream
+  holds a unit more than its range's, the bytes past the log what the buffer held before ("SPAD" and more), not zeros
+  -- so the reader, which ended a stream at a zero header, read on into them. The MSTL range (E2) ends the log.
+- **The DEK**: a log backup has no boot page; its file list's SFIN carries the DEK as the data backup's does (087 D10's
+  form: u32 20, the certificate's thumbprint, u32 the modulus' size, the wrapped key).
+- **Each encrypted VLF's MSTL block names its DEK** (E2's block, @132: u32 20, the certificate's thumbprint, u32 the
+  wrapped key's length, the wrapped key -- FCBFileDEK's form, the same bytes as the SFIN's in every backup measured on
+  2019, 2022 and 2025); a VLF in clear has zeros there. So each VLF's blocks decrypt under the DEK its MSTL names (a
+  DEK regenerated or re-wrapped along the log, not measured, would name its own), the database's (SFIN) for one naming
+  none.
+- **A TDE database's compressed backup names a unit of 4096 in its MSTL blocks** (65536 in every other backup, plain or
+  compressed). Striped, it deals its log **by whole blocks**, not by units: each family's stream holds whole blocks of
+  the VLF in log order (as the writers took them: 16, 128, 144 … in one, 136, 224 … in the other), then leftover bytes;
+  together they cover the range once. Put back so, a striped compressed TDE full and its log backup (5117 records)
+  equal `fn_dump_dblog`. An uncompressed striped TDE backup deals 64 KB units as E2 (its log backup 959 records,
+  equal).
+- **A block's first record is not always at the header's end** (27 of 16487 blocks of two 2022 logs at 128 or 136, two
+  at 64): no known-plaintext check of a decrypted block rests on it.
+- **Algorithms**: AES_128, AES_192 and AES_256 alike. TRIPLE_DES_3KEY is refused for a DEK by 2022 and 2025 (a syntax
+  error), so not measured; the reader takes its 8-byte block by the same rule (the IV's first 8 bytes).
+- 2017 is not measured (its image does not start under emulation here, and the oracle lane holds no key): its 48-byte
+  block header would put the encrypted bytes from 48 by the same rule.
+
+## Part 5 as built (2026-12-19)
+
+- `RandomAccess::UnsealLogBlock(block, size, header_bytes)` (default: nothing), called by `LogTailCursor` and
+  `ReadLogBlockAt` right after a block's sector parity is put back -- spec 090's functions keep their signatures -- and
+  then `RequireLogBlockInClear`: a block still marked 0x4 (72-byte headers, 2019 on) is refused by name, never its
+  ciphertext parsed (a backup naming no DEK, a database whose TDE is off now). `TdeLog` (backup_log_tail, DuckDB-free)
+  wraps the log's stream (a family's, or the `StripedLog`) and decrypts a marked block under its VLF's DEK
+  (`DecryptLogBlock`, E3's rule; the mark cleared); none for its VLF is a FormatError naming the block.
+- The MTF walk keeps an MSTL's block-specific part to its first stream (`MSTL_KEPT_BYTES`), so a VLF's range (E2) and
+  its DEK (`ReadLogDek`, E3) cost no read.
+- `OpenedHeaders`: `LogDeks()` (the first family's MSTL blocks, every family's the same), `EncryptedLog()` (a TDE
+  database's backup, or VLFs naming a DEK; asked once), `LogStream()` (the `TdeLog` for an encrypted log, its keys by
+  VLF and the database's for a VLF naming none), `HoldLogKeys` / `HeldLogKey` (by wrapped bytes), `TdeDek` (the
+  database's DEK: a compressed backup's container header, else an SFIN).
+- `OpenedBackup::RequireLogKey(context)`, once a statement (DuckDB's query number, unique within the database): each
+  distinct wrapped key its VLFs and its files name gets one key -- one a previous statement held, the container's
+  open selected or the pages' build unwrapped from the same bytes, its secret asked again (`RequireBackupKeySecret`:
+  087 D4, and D13 for a key a secret's storage unwrapped), else selected now (`SelectContentKey`, 087 D3, through an
+  `UnwrapCache`: unwrapped locally, or by the secret's storage -- tresor's `mint+unwrap://`, D11-D14 --, exactly as the
+  pages' DEK is). It is not published into the pages' `tde_dek_*`: `RequireKeysHeld` keeps to the pages, so a log
+  backup's header is described after its secret is dropped (review). `EnsureTables` takes a log key for the same
+  wrapped bytes, its secret asked again: one unwrap a wrapped key and entry, whichever reads first. Asked by `Fuzzy`
+  (before its lock and before its kept summary is served), `Recovered` (`RequirePathLogKeys`: every key of a log
+  version's path, before its lock and before a kept state is served -- spec 090 C2b's invariant), `RecoveryInputOf`
+  (every path element, before any stage), `UnitRecordsOf` / `TailRecordsOf` (at the call, not per unit), and the
+  transactions function. `TailOrWarn` takes `MissingBackupKey` as it takes a FormatError: `mssql_backup_info` without
+  the key gives the tail's columns NULL with a WARNING (087 D10).
+- `LogTailReader(stream, layout)`: a stream's log ends at its MSTL range where the range lies within it and less than
+  two 64 KB read units short of the stream's end (E2: the last unit padded; E3: a compressed TDE backup's unit more):
+  never whole blocks cut; else, or with no MSTL, at a zero header as before.
+- `StripedLog`: a range of 64 KB units is put back by E2's arithmetic; one of another unit (E3, 4096: a TDE database's
+  compressed backup) from its blocks' headers -- each family's stream walked block by block, the families' blocks
+  merged by id, required to cover the range once, block after block (`Range::blocks`), else refused by name.
+- Recovery (spec 090's `IsIgnoredOnRows`, agreed with its session): `LOP_ENCRYPT_PAGE` changes no row -- a log
+  version over a base taken before TDE, across the encryption scan, recovered equal to the database (the mixed
+  experiment's 400 rows; the fixture's 210). `mssql_backup_transaction_records` names 0x15 `LOP_ENCRYPT_PAGE` and
+  context 0x1F `LCX_ENCRYPT_UNALLOC_PAGE`.
+- Fixture `tde_tail` (generate.sh, not run by default: the lane holds no key; committed from 2025): the database backed
+  up in clear (`tde_tail_base`), TDE turned on (AES_256, the committed `sample_tde_cert`), a transaction held open
+  across a full, a compressed full and a log backup over the base. Its certificate and password beside it for
+  `compare_info --keys` (golden).
+- Tests: SQL (`mssql_backup_tde_tail.test`, three lanes): without the key the tail columns NULL and the records
+  refused; with it the records of the full, the compressed full and the log backup (`fn_dump_dblog`'s counts and
+  bounds, 348 ENCRYPT_PAGE), the transactions, D11's status, restore mode over both fulls (210 rows), the log version
+  across TDE (210) and its base (100); after `DROP SECRET` the records and a recovered state refused (D4), the log
+  backup's header still described. `mssql_backup_encryption.test`: the committed TDE samples' status `consistent`,
+  their records read, recovery reads them, without the key the records refused and the info's tail columns NULL. C++
+  (`test_backup_log_tail`): the log backup through `TdeLog` (3879 records, its VLF in clear and the encrypted ones,
+  VLFs 46-49 naming the SFIN's DEK), the full's tail (2582), no key and another key refused, no `TdeLog` refused by
+  name, an unmarked block left alone; a striped log dealt by whole blocks put back, a block missing or twice refused.
+  `test_backup_computed_key` [11]: the log read through a secret whose storage unwraps (`mint+unwrap://`, the test
+  provider standing for tresor): one request for the log backup, none for a second statement (D13), one for a full
+  under recovery (its pages and its log one DEK), refused after `DROP SECRET` (D4). Fuzz (`fuzz_backup_log`): a block
+  decrypted under a fixed key, then read. Golden: the fixture with its key.
+- Measured beyond the fixture, on 2019, 2022 and 2025: the fixture's four backups equal to `fn_dump_dblog` record for
+  record and recovered equal to the database; AES_128 (the mixed log) and AES_192 alike; striped, compressed and not
+  (2025).
+- The review (fresh context): no correctness bug in the decryption; fixed after it -- `mssql_backup_info` refused
+  after `DROP SECRET` once the log's key had been published with the pages' (now kept apart, asked once a statement);
+  the cut of a stream bounded; a block still marked refused; a striped compressed TDE set (measured: dealt by blocks);
+  the keys asked before a kept summary or recovered state is served, and outside the recovery lock; one unwrap a wrapped
+  key. Not measured, left as they are: FORMAT_PAGE in context 0x1F naming a live table's freed page (recovery would
+  refuse the table by name), a DEK regenerated along the log (each VLF's MSTL names its own: read so, not measured),
+  2017, 3DES (refused for a DEK by 2022 and 2025).
 
 ## Tasks
 
@@ -471,7 +580,7 @@ against `fn_dump_dblog` over the same files.
 3. Part 3: measure, then build (≈ 2-3 d). **Measured 2026-12-19**: not written on Linux (§ Part 3 measured); waits for a
    sample from Windows.
 4. Part 4, after C2a (≈ 1 w). **Built 2026-12-19** (E2, § Part 4 as built).
-5. Part 5, after C2a (estimate after E10 is read again).
+5. Part 5, after C2a (estimate after E10 is read again). **Built 2026-12-19** (E3, § Part 5 as built).
 
 ## References
 

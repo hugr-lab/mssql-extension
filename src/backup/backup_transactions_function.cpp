@@ -74,6 +74,7 @@ const CodeName OPERATION_NAMES[] = {
 	{0x12, "LOP_COUNT_DELTA"},
 	{0x13, "LOP_ROOT_CHANGE"},
 	{0x14, "LOP_COMPRESSION_INFO"},	 // met on 2017-2025 (page_window: a PAGE page's CI, spec 090 PR 4c)
+	{0x15, "LOP_ENCRYPT_PAGE"},		 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
 	{0x16, "LOP_INSYSXACT"},
 	{0x80, "LOP_BEGIN_XACT"},
 	{0x81, "LOP_COMMIT_XACT"},
@@ -115,9 +116,10 @@ const CodeName CONTEXT_NAMES[] = {
 	{0x14, "LCX_BOOT_PAGE"},  // met on 2025 (bulk_logged: fn_dump_dblog names it)
 	{0x17, "LCX_BOOT_PAGE_CKPT"},
 	{0x18, "LCX_DIFF_MAP"},
-	{0x19, "LCX_ML_MAP"},				// met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
-	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	// met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
-	{0x1d, "LCX_BULK_OPERATION_PAGE"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
+	{0x19, "LCX_ML_MAP"},				 // met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
+	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	 // met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
+	{0x1d, "LCX_BULK_OPERATION_PAGE"},	 // met on 2017, 2022, 2025 (tail_window: rollback_grown)
+	{0x1f, "LCX_ENCRYPT_UNALLOC_PAGE"},	 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
 };
 
 //! `code`'s name among `names`, or `prefix` and the code in hex (LOP_0x9B) for one not met.
@@ -629,10 +631,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			if (asked(RECORD_TRANSACTION_STATUS)) {
 				state->tail = &StatementTail(context, state->catalog ? state->catalog->opened : state->opened);
 			}
-			const std::string tde = state->headers->TdeLogRefusal();
-			if (!tde.empty()) {
-				throw FormatError(tde);	 // D9: no record of ciphertext listed
-			}
+			// Spec 101 part 5: a TDE database's log decrypted under its DEK (MissingBackupKey when no secret holds it).
+			(state->catalog ? state->catalog->opened : state->opened).backup->RequireLogKey(context);
 			state->cursor_memory.reset(new ReservedBytes(BufferManager::GetBufferManager(context),
 														 std::string(RECORDS) + ": the log's reader"));
 			if (data.filters.Any()) {

@@ -213,7 +213,10 @@ SQL Server source), structure only. **(2025)** throughout.
   (0x6603: 3DES-CBC, IV the header's `[4:12]`), every one measured by E4b. (Revised 2026-11-27: 3DES was
   refused while its layout was unknown.)
 
-- **D9 — TDE backups have an unknown fuzzy status until their log tail is readable.** The tail is
+- **D9 — TDE backups have an unknown fuzzy status until their log tail is readable.** *Resolved by spec 101 part 5
+  (2026-12-19, its E3): the log is decrypted under the DEK, its status read; unknown only without the DEK's secret.
+  E4c's "the log blocks fail their checks" in a compressed TDE backup was its stream's last unit padded with leftover
+  buffer bytes, not encryption: that log is stored decrypted (its blocks' flags 0x3).* The tail is
   expected to be encrypted per VLF (W§5). Until spike E10 reads it, a TDE backup reports
   `fuzzy_status = 'unknown'` for every table, which `fuzzy := 'error'` refuses and which spec 090's
   recovery refuses. Consequence for the lake (owner: no dirt): mssql-ducklake refuses a TDE backup

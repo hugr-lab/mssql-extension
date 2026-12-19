@@ -20,6 +20,7 @@
 
 #include "../test/cpp/backup/fuzzy_reference.hpp"
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_crypto.hpp"
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
@@ -47,6 +48,28 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		RestoreSectorParity(block.data(), block.size());
 		try {
 			ParseLogBlock(block.data(), block.size(), (data[0] & 1) ? 48 : 72, "fuzz", Visit);
+		} catch (FormatError &) {
+		}
+	}
+	// Spec 101 part 5: the block decrypted as a TDE database's (E3) under a fixed key, whatever its flags say, then
+	// read.
+	if (block_size >= 512 && block_size <= 0xffff) {
+		static const ContentKey key = [] {
+			ContentKey k;
+			k.algorithm = KeyAlgorithm::Aes256;
+			uint8_t bytes[32];
+			for (int i = 0; i < 32; i++) {
+				bytes[i] = static_cast<uint8_t>(i * 7 + 1);
+			}
+			k.key = SecretBytes(bytes, sizeof(bytes));
+			return k;
+		}();
+		std::vector<uint8_t> block(data, data + block_size);
+		RestoreSectorParity(block.data(), block.size());
+		const size_t header = (data[0] & 1) ? 48 : 72;
+		DecryptLogBlock(key, block.data(), block.size(), header);
+		try {
+			ParseLogBlock(block.data(), block.size(), header, "fuzz", Visit);
 		} catch (FormatError &) {
 		}
 	}
