@@ -624,6 +624,10 @@ int main() {
 	ExpectVeto("SELECT sum(id) * sum(id) AS x FROM t LIMIT 1");
 	// Past 38 digits a guessed type is not enough: DuckDB's COALESCE is wider, and so are its casts.
 	ExpectVeto("SELECT coalesce(amount, 1.000) + wide AS x FROM t LIMIT 1");
+	// A string literal beside an exact numeric: DuckDB computes in DOUBLE or refuses (review of #817).
+	ExpectVeto("SELECT amount + '0.1' AS x FROM t LIMIT 1");
+	ExpectVeto("SELECT id FROM t WHERE amount * '2' > 1 LIMIT 1");
+	ExpectVeto("SELECT id FROM t WHERE id + '5' > 1 LIMIT 1");
 	// #515: in DuckDB's type -- a product DuckDB caps at DECIMAL(18) cast to it, an int beside a decimal
 	// DECIMAL(10,0), 2.5 its own DECIMAL(2,1).
 	for (const auto &pushed : std::vector<std::pair<std::string, std::string>>{
