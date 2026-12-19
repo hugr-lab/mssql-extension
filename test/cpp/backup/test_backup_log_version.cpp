@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "backup/backup_boot.hpp"
+#include "backup/backup_collation.hpp"
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_log_map.hpp"
 #include "backup/backup_log_tail.hpp"
@@ -739,6 +741,50 @@ int main() {
 		Check(second->backup.get() == top && bottom2 == bottom && bottom2->Base().get() == full_entry &&
 				  cache.Get<OpenedBackup>(overlay_key).get() == bottom,
 			  "its overlay opened again: the cached chain taken over, the overlay the cache's again, the full shared");
+	}
+
+	{
+		std::cout << "The boot page's row redone (spec 090 C4, review of #824)" << std::endl;
+		// boot_change (SQL Server 2025): each version's recovered boot page holds what its trailer records -- the level
+		// 130 from version 2, the rename at 3 and its return at 5, the Cyrillic collation from 4 --, as the reader's
+		// check after recovery takes it (CheckBootAgainstSet).
+		auto history = ReadBackupHistory(context, {"test/data/backup/boot_change/*.[bt][ar][kn]"});
+		history.logs_readable = true;
+		Check(history.versions.size() == 5, "boot_change: five versions");
+		for (size_t i = 0; i < history.versions.size(); i++) {
+			const auto &v = history.versions[i];
+			LogSteps logs;
+			for (size_t step : v.logs) {
+				logs.push_back({history.backups[step].paths, history.backups[step].position});
+			}
+			std::shared_ptr<const RecoveredBackup> stage;
+			// A version refused is a failure named here, the later ones still checked.
+			std::string checked = ErrorOf([&]() {
+				auto attached =
+					OpenAttachedBackup(context, "bc", history.backups[v.full].paths, nullptr, nullptr, {}, false, false,
+									   true, false, history.backups[v.full].position, 1, logs);
+				stage = attached->backup->RecoveredIfBuilt();
+			});
+			Page page;
+			BootPage boot;
+			if (stage && checked.empty()) {
+				stage->store->ReadLive(1, 9, page, "the test");
+				boot = ReadBootPage(page);
+				checked = ErrorOf([&]() { CheckBootAgainstSet(boot, history.Last(v).set); });
+			}
+			const CollationRow *collation = CollationById(boot.collation_id);
+			const std::string level = std::to_string(boot.compatibility_level);
+			const std::string expected_name = i == 2 || i == 3 ? "bak_boot_renamed" : "bak_boot_change";
+			const bool level_ok =
+				i == 1 || i == 2 || i == 3 ? boot.compatibility_level == 130 : boot.compatibility_level != 130;
+			const bool collation_ok =
+				collation && std::string(collation->name) ==
+								 (i >= 3 ? "Cyrillic_General_100_CI_AS" : "SQL_Latin1_General_CP1_CI_AS");
+			Check(stage && checked.empty() && boot.database_name == expected_name && level_ok && collation_ok,
+				  "version " + std::to_string(i + 1) + ": its recovered boot page " + boot.database_name + ", level " +
+					  level + ", " + (collation ? collation->name : "?") +
+					  (checked.empty() ? std::string() : " -- " + checked));
+		}
 	}
 
 	if (failures) {

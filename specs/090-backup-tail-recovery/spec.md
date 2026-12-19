@@ -551,13 +551,19 @@ log backups (R§8 phase 4 stays out).
       collation 392 (four), SINGLE_USER a status bit at 36. Pass 1 plans the boot page as a heap's unit of one slot
       (PlanCatalogRecovery), its records -- whatever their context (`IsBootPageRecord`) -- read among the log map's
       allocation records (its unit's spans are the PFS pages', the whole log's) and redone as a heap's MODIFY_ROW, an
-      open transaction's undone from its before images; the final catalog reads the page as redone. For a log version
+      open transaction's undone from its before images; the final catalog reads the page as redone. Of the unit's
+      records only the boot page's row is planned (review of #824): a PFS, GAM, SGAM, map or file header record
+      naming 99 << 16 is no planned unit's, and a MODIFY_ROW on 1:9 naming another unit, or no slot, gives the boot
+      page up by name (not seen). For a log version
       the check moves there: the recovered boot page against the version's own trailer, a disagreement a FormatError
       naming the boot page's failure when redo had one. A data version keeps EnsureTables' check on its copy (a
-      field changed while a full ran is not measured). Checked by the `boot_change` fixture (a level, a name, a
-      collation, then the name and the level back, a log backup after each), its five versions equal to RESTORE on
-      2022 and 2025 and in the lane on every version (compare_rows.sh's RECOVERY_CHAIN, the first log versions the
-      lane compares).
+      field changed while a full ran is not measured; a follow-up: check the redone page for a data version when
+      recovery is asked for, review of #824). Checked by the `boot_change` fixture (a level, a name, a collation,
+      then the name and the level back, a log backup after each): the records and offsets measured on 2022 and 2025,
+      its five versions equal to RESTORE there, and compared in the oracle lane on 2017 - 2025 (compare_rows.sh's
+      RECOVERY_CHAIN, the first log versions the lane compares; equal on all four); each version's recovered boot
+      page holds its trailer's level, name and collation (test_backup_log_version). A rename is measured after a
+      level change, not alone.
     - `FILE_HDR_MODIFY` (the file's size): not redone. The size is a lower bound that the liveness rule does not
       stop at.
     - GAM / SGAM `SET_BITS`: not redone. Liveness takes a page's recovered PFS byte first (`PageStore::IsLive`),
