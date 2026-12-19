@@ -269,6 +269,19 @@ SELECT typeof(a), typeof(c), typeof(e), typeof(m), (SELECT list((id, a, c, e, m)
 ----
 SMALLINT	BIGINT	UTINYINT	INTEGER	true	true	true
 
+# `'5' % b`, the literal on the left beside a bigint, is BIGINT in DuckDB as on the server: sent, over the rows whose b
+# is not 0 (review of #817).
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE str_mod_on AS SELECT id, '5' % b AS m FROM dcw.dbo.dect WHERE id <> 4 ORDER BY id LIMIT 10;
+
+query III
+SELECT typeof(m), (SELECT list((id, m) ORDER BY id) FROM str_mod_on) IS NOT DISTINCT FROM (SELECT list((id, '5' % b) ORDER BY id) FROM dect_local WHERE id <> 4), dect_sent('%@p_ % [b])%') > 0 FROM str_mod_on LIMIT 1;
+----
+BIGINT	true	true
+
 # Past the type both overflow: tinyint 255 + 5 is the server's 8115, DuckDB's UINT8 overflow.
 statement error
 SELECT t + '5' FROM dcw.dbo.dect WHERE id = 1 ORDER BY id LIMIT 1;
@@ -528,5 +541,133 @@ SELECT dect_sent('%[i]%* @p_%');
 ----
 0
 
+# --- CASE / COALESCE over exact numerics of two types, or with a literal beside a decimal: in DuckDB's type of it
+# (LogicalType::TryGetMaxLogicalType over the branches, as its binder folds them), every branch sent in that type -- a
+# constant declared so, a column of another type cast to it. Values and types DuckDB's, as result columns, under a
+# product, in a condition.
 statement ok
-SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect; DROP TABLE IF EXISTS dbo.dect_ov; DROP TABLE IF EXISTS dbo.dect_huge; DROP TABLE IF EXISTS dbo.dect_strip');
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE case_on AS SELECT id, coalesce(w, 1) AS c1, coalesce(rate, 1) * amt AS c2, CASE WHEN id > 2 THEN i ELSE w END AS c3, coalesce(t, 2.5) AS c4, coalesce(b, 0.5) AS c5, CASE WHEN id > 3 THEN big ELSE b END AS c6, coalesce(s, 100000) AS c7, coalesce(w, '1.5') AS c8, CASE WHEN id > 1 THEN 1 ELSE w END AS c10 FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE case_local AS SELECT id, coalesce(w, 1) AS c1, coalesce(rate, 1) * amt AS c2, CASE WHEN id > 2 THEN i ELSE w END AS c3, coalesce(t, 2.5) AS c4, coalesce(b, 0.5) AS c5, CASE WHEN id > 3 THEN big ELSE b END AS c6, coalesce(s, 100000) AS c7, coalesce(w, '1.5') AS c8, CASE WHEN id > 1 THEN 1 ELSE w END AS c10 FROM dect_local ORDER BY id LIMIT 10;
+
+query I
+SELECT count(*) FROM (SELECT * FROM case_on EXCEPT SELECT * FROM case_local);
+----
+0
+
+query I
+SELECT count(*) FROM case_on;
+----
+6
+
+query I
+SELECT count(*) FROM (SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = 'case_on' EXCEPT SELECT column_name, data_type FROM duckdb_columns() WHERE table_name = 'case_local');
+----
+0
+
+query IIIIIIIII
+SELECT typeof(c1), typeof(c2), typeof(c3), typeof(c4), typeof(c5), typeof(c6), typeof(c7), typeof(c8), typeof(c10) FROM case_on LIMIT 1;
+----
+DECIMAL(12,2)	DECIMAL(31,11)	DECIMAL(12,2)	DECIMAL(4,1)	DECIMAL(20,1)	DECIMAL(38,2)	INTEGER	DECIMAL(5,2)	DECIMAL(12,2)
+
+query IIII
+SELECT dect_sent('%TOP%COALESCE(CAST([w] AS decimal(12,2)), @p_)%') > 0, dect_sent('%TOP%CAST((COALESCE(CAST([rate] AS decimal(19,9)), @p_) * [amt]) AS decimal(31,11))%') > 0, dect_sent('%TOP%THEN CAST([i] AS decimal(12,2)) ELSE CAST([w] AS decimal(12,2)) END%') > 0, dect_sent('%TOP%COALESCE(CAST([s] AS int), @p_)%') > 0;
+----
+true	true	true	true
+
+# The server's type is DuckDB's: what it reports for the value sent.
+query II
+SELECT * FROM mssql_scan('dcs', 'SELECT CAST(SQL_VARIANT_PROPERTY(COALESCE(CAST(w AS decimal(12,2)), CAST(1 AS decimal(12,2))), ''Precision'') AS int) AS p, CAST(SQL_VARIANT_PROPERTY(COALESCE(CAST(w AS decimal(12,2)), CAST(1 AS decimal(12,2))), ''Scale'') AS int) AS s FROM dbo.dect WHERE id = 1');
+----
+12	2
+
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE case_where_on AS SELECT id FROM dcw.dbo.dect WHERE coalesce(rate, 1) * amt > 100 AND CASE WHEN id > 2 THEN i ELSE w END < 1000 ORDER BY id LIMIT 10;
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM case_where_on), (SELECT list(id ORDER BY id) FROM case_where_on) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE coalesce(rate, 1) * amt > 100 AND CASE WHEN id > 2 THEN i ELSE w END < 1000);
+----
+[2]	true
+
+query I
+SELECT dect_sent('%TOP%WHERE%COALESCE(CAST([rate] AS decimal(19,9)), @p_)%') > 0;
+----
+true
+
+# Not an exact numeric of DuckDB's: a literal with an exponent (DOUBLE), one past BIGINT (HUGEINT) -- not sent.
+statement ok
+SELECT dect_free();
+
+query I
+SELECT (SELECT list((id, v) ORDER BY id) FROM (SELECT id, coalesce(i, 1e3) AS v FROM dcw.dbo.dect ORDER BY id LIMIT 10)) IS NOT DISTINCT FROM (SELECT list((id, coalesce(i, 1e3)) ORDER BY id) FROM dect_local);
+----
+true
+
+query I
+SELECT dect_sent('%COALESCE(%');
+----
+0
+
+# Past 38 digits DuckDB keeps the integral digits and cuts the scale (DECIMAL(38,9) for a DECIMAL(38,10) beside a
+# literal of 29 integral digits): the column cast to it, rounded half away from zero by both.
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect_case; CREATE TABLE dbo.dect_case (id int NOT NULL PRIMARY KEY, w decimal(5,2) NULL, h decimal(38,10) NULL); INSERT INTO dbo.dect_case VALUES (1, NULL, 0.0000000025), (2, 2.25, -0.0000000015), (3, NULL, 1.2500000005), (4, NULL, -1.2500000005), (5, NULL, NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('dcw');
+
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE cut_on AS SELECT id, coalesce(h, 12345678901234567890123456789.5) AS v FROM dcw.dbo.dect_case ORDER BY id LIMIT 10;
+
+query III
+SELECT id, v, typeof(v) FROM cut_on ORDER BY id;
+----
+1	0.000000003	DECIMAL(38,9)
+2	-0.000000002	DECIMAL(38,9)
+3	1.250000001	DECIMAL(38,9)
+4	-1.250000001	DECIMAL(38,9)
+5	12345678901234567890123456789.500000000	DECIMAL(38,9)
+
+query I
+SELECT (SELECT list((id, v) ORDER BY id) FROM cut_on) IS NOT DISTINCT FROM (SELECT list((id, coalesce(h, 12345678901234567890123456789.5)) ORDER BY id) FROM (SELECT * FROM dcs.dbo.dect_case));
+----
+true
+
+query I
+SELECT dect_sent('%TOP%COALESCE(CAST([h] AS decimal(38,9)), @p_)%') > 0;
+----
+true
+
+# SET from a COALESCE of the column's own type (a decimal literal of a smaller scale beside it): sent whole.
+
+query II
+EXPLAIN UPDATE dcw.dbo.dect_case SET w = coalesce(w, 1.5) WHERE id < 3;
+----
+physical_plan	<REGEX>:.*Mssql Dml.*
+
+query I
+UPDATE dcw.dbo.dect_case SET w = coalesce(w, 1.5) WHERE id < 3;
+----
+2
+
+query II
+SELECT id, w FROM dcs.dbo.dect_case ORDER BY id;
+----
+1	1.50
+2	2.25
+3	NULL
+4	NULL
+5	NULL
+
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect; DROP TABLE IF EXISTS dbo.dect_ov; DROP TABLE IF EXISTS dbo.dect_huge; DROP TABLE IF EXISTS dbo.dect_strip; DROP TABLE IF EXISTS dbo.dect_case');

@@ -622,8 +622,10 @@ int main() {
 	ExpectVeto("SELECT sum(id) + sum(id) AS x FROM t LIMIT 1");
 	ExpectVeto("SELECT sum(id) - 1 AS x FROM t LIMIT 1");
 	ExpectVeto("SELECT sum(id) * sum(id) AS x FROM t LIMIT 1");
-	// Past 38 digits a guessed type is not enough: DuckDB's COALESCE is wider, and so are its casts.
-	ExpectVeto("SELECT coalesce(amount, 1.000) + wide AS x FROM t LIMIT 1");
+	// Past 38 digits over a COALESCE: DuckDB's type of it, DECIMAL(11,3) (the literal's own DECIMAL(4,3) beside a
+	// DECIMAL(10,2)), whose sum with a DECIMAL(38,10) the server computes at DuckDB's scale.
+	ExpectSql("SELECT coalesce(amount, 1.000) + wide AS x FROM t LIMIT 1",
+			  "SELECT TOP (1) (COALESCE(CAST([amount] AS decimal(11,3)), @p0) + [wide]) AS [x] FROM [dbo].[t]");
 	// A string literal beside an exact numeric: DuckDB computes in DOUBLE or refuses (review of #817).
 	ExpectVeto("SELECT amount + '0.1' AS x FROM t LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE amount * '2' > 1 LIMIT 1");
@@ -656,10 +658,16 @@ int main() {
 	}
 	ExpectSql("SELECT id FROM t WHERE amount * amount > 1 LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST(([amount] * [amount]) AS decimal(18,4)) > @p0)");
-	// A product of a value whose type the writer only guesses (a COALESCE with a constant, which DuckDB widens) is not
-	// cast to a guessed width (review of #515); nor an IN list whose common type passes 38 digits.
-	ExpectVeto("SELECT id FROM t WHERE coalesce(small, 1) * amount > 1 LIMIT 1");
-	ExpectVeto("SELECT id FROM t WHERE (coalesce(small, 1) + small) * amount > 1 LIMIT 1");
+	// A product over a COALESCE with a constant: in DuckDB's type of it, DECIMAL(12,2) for a DECIMAL(5,2) beside an
+	// integer literal (review of #515: it used to be guessed, and vetoed).
+	ExpectSql(
+		"SELECT id FROM t WHERE coalesce(small, 1) * amount > 1 LIMIT 1",
+		"SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST((COALESCE(CAST([small] AS decimal(12,2)), @p0) * [amount]) "
+		"AS decimal(18,4)) > @p1)");
+	ExpectSql(
+		"SELECT id FROM t WHERE (coalesce(small, 1) + small) * amount > 1 LIMIT 1",
+		"SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST(((COALESCE(CAST([small] AS decimal(12,2)), @p0) + [small]) "
+		"* [amount]) AS decimal(18,4)) > @p1)");
 	ExpectVeto("SELECT name + 1 FROM t LIMIT 1");	 // not a number
 	ExpectVeto("SELECT amount % 2 FROM t LIMIT 1");	 // T-SQL % takes integers only (8117)
 	ExpectVeto("SELECT -code FROM t LIMIT 1");
@@ -712,11 +720,69 @@ int main() {
 	ExpectSql("SELECT id + 1 AS s FROM t LIMIT 1", "SELECT TOP (1) ([id] + CAST(1 AS int)) AS [s] FROM [dbo].[t]",
 			  /*parameterize=*/false);
 
-	// CASE, COALESCE, NULLIF: one type for every branch.
+	// CASE, COALESCE, NULLIF: one type for every branch. Over exact numerics a CASE / COALESCE is DuckDB's type of it
+	// (TryGetMaxLogicalType over its branches, folded as DuckDB's binder folds them), every branch sent in it.
 	ExpectSql("SELECT CASE WHEN id > 1 THEN id ELSE 0 END AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) CASE WHEN ([id] > @p0) THEN [id] ELSE @p1 END AS [c] FROM [dbo].[t]");
-	ExpectVeto("SELECT coalesce(amount, 0) AS c FROM t LIMIT 1");  // DECIMAL(12,2) in DuckDB
+	ExpectSql("SELECT coalesce(amount, 0) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE(CAST([amount] AS decimal(12,2)), @p0) AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT coalesce(amount, 0) AS c FROM t LIMIT 1", "@p0 decimal(12,2)");
+	{
+		// The result column is DuckDB's DECIMAL(12,2).
+		WrittenQuery out;
+		std::string why;
+		if (!Write("SELECT coalesce(amount, 0) AS c FROM t LIMIT 1", out, why) ||
+			out.column_types[0] != LogicalType::DECIMAL(12, 2)) {
+			std::cerr << "FAIL: coalesce(amount, 0) (" << why << ") " << out.statement << "\n";
+			failures++;
+		}
+	}
+	// A literal of the column's type or narrower keeps it: no cast; a string literal is cast to it as DuckDB casts it.
+	ExpectSql("SELECT coalesce(amount, 1.5) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE([amount], @p0) AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT coalesce(amount, '1.5') AS c FROM t LIMIT 1", "@p0 decimal(10,2)");
+	// An integer literal takes an integer column's type where it fits, else its own: BIGINT here.
+	ExpectSql("SELECT coalesce(id, 3000000000) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE(CAST([id] AS bigint), @p0) AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT coalesce(id, 3000000000) AS c FROM t LIMIT 1", "@p0 bigint");
+	ExpectSql("SELECT CASE WHEN id > 1 THEN 1 ELSE small END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([id] > @p0) THEN @p1 ELSE CAST([small] AS decimal(12,2)) END AS [c] FROM "
+			  "[dbo].[t]");
+	// The fold's order is DuckDB's (measured on 2.0.1): a CASE from its ELSE, a COALESCE from its first operand. An
+	// integer literal met first beside a NULL is INTEGER, which a tinyint met after it then takes; met after the
+	// tinyint, it takes the tinyint's UTINYINT.
+	ExpectSql(
+		"SELECT CASE WHEN flag THEN 1 WHEN id > 1 THEN tiny END AS c FROM t LIMIT 1",
+		"SELECT TOP (1) CASE WHEN ([flag] = 1) THEN @p1 WHEN ([id] > @p0) THEN CAST([tiny] AS int) ELSE NULL END AS "
+		"[c] FROM [dbo].[t]");
+	ExpectParams("SELECT CASE WHEN flag THEN 1 WHEN id > 1 THEN tiny END AS c FROM t LIMIT 1", "@p0 int, @p1 int");
+	ExpectSql("SELECT CASE WHEN flag THEN tiny ELSE 1 END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN [tiny] ELSE @p0 END AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT CASE WHEN flag THEN tiny ELSE 1 END AS c FROM t LIMIT 1", "@p0 tinyint");
+	ExpectSql("SELECT coalesce(NULL, 1, tiny) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE(NULL, @p0, CAST([tiny] AS int)) AS [c] FROM [dbo].[t]");
+	ExpectSql("SELECT coalesce(tiny, NULL, 1) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE([tiny], NULL, @p0) AS [c] FROM [dbo].[t]");
+	ExpectParams("SELECT coalesce(tiny, NULL, 1) AS c FROM t LIMIT 1", "@p0 tinyint");
+	// Unparameterized, a constant says its type itself.
+	ExpectSql(
+		"SELECT coalesce(amount, 0) AS c FROM t LIMIT 1",
+		"SELECT TOP (1) COALESCE(CAST([amount] AS decimal(12,2)), CAST(0.00 AS decimal(12,2))) AS [c] FROM [dbo].[t]",
+		false);
+	// Not an exact numeric of DuckDB's: a literal with an exponent (DOUBLE), one past BIGINT (HUGEINT).
+	ExpectVeto("SELECT coalesce(id, 1e3) AS c FROM t LIMIT 1");
+	// A COALESCE of one operand is that operand: T-SQL's takes two at least.
+	ExpectSql("SELECT coalesce(id) AS c FROM t LIMIT 1", "SELECT TOP (1) [id] AS [c] FROM [dbo].[t]");
+	ExpectVeto("SELECT coalesce(id, 9223372036854775808) AS c FROM t LIMIT 1");
+	// Past 38 digits DuckDB keeps the integral digits and cuts the scale, DECIMAL(38,9) here: the DECIMAL(38,10) column
+	// cast to it, rounded half away from zero on both sides.
+	ExpectSql("SELECT coalesce(wide, 12345678901234567890123456789.5) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE(CAST([wide] AS decimal(38,9)), @p0) AS [c] FROM [dbo].[t]");
 	ExpectSql("SELECT nullif(id, 0) AS c FROM t LIMIT 1", "SELECT TOP (1) NULLIF([id], @p0) AS [c] FROM [dbo].[t]");
+	// NULLIF is its first operand's type on both sides: a result column even beside a decimal. (On the 2.0 pin DuckDB's
+	// nullif is a macro its rewriter keeps local; this is the writer for a DuckDB that hands it over.)
+	ExpectSql("SELECT nullif(amount, 0) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) NULLIF([amount], @p0) AS [c] FROM [dbo].[t]");
 	ExpectSql("SELECT CASE WHEN flag THEN id END AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) CASE WHEN ([flag] = 1) THEN [id] ELSE NULL END AS [c] FROM [dbo].[t]");
 	ExpectSql("SELECT id FROM t WHERE flag LIMIT 1", "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([flag] = 1)");
@@ -741,15 +807,22 @@ int main() {
 	ExpectParams("SELECT coalesce(1, 3000000000) AS c FROM t LIMIT 1", "@p0 bigint, @p1 bigint");
 	ExpectVeto("SELECT coalesce(NULL, NULL) AS c FROM t LIMIT 1");
 	ExpectVeto("SELECT coalesce(1, 1.5) AS c FROM t LIMIT 1");
-	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");							   // an int is not a condition
-	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE amount END FROM t LIMIT 1");  // int and decimal
-	ExpectVeto("SELECT coalesce(name, code) FROM t LIMIT 1");					   // two collations
+	ExpectVeto("SELECT id FROM t WHERE id LIMIT 1");  // an int is not a condition
+	// An int and a decimal: DECIMAL(12,2), both cast to it.
+	ExpectSql("SELECT CASE WHEN id > 1 THEN id ELSE amount END AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) CASE WHEN ([id] > @p0) THEN CAST([id] AS decimal(12,2)) ELSE CAST([amount] AS "
+			  "decimal(12,2)) END AS [c] FROM [dbo].[t]");
+	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE ratio END FROM t LIMIT 1");  // an int and a float
+	ExpectVeto("SELECT coalesce(name, code) FROM t LIMIT 1");					  // two collations
 	// A code-page varchar in a computed value: transcoded by its wire collation (spec
 	// 092 D8); without that it would arrive as bytes.
 	ExpectSql("SELECT coalesce(legacy, 'x') FROM t LIMIT 1",
 			  "SELECT TOP (1) COALESCE([legacy], @p0) AS [COALESCE(legacy, 'x')] FROM [dbo].[t]");
 	ExpectServerCast("SELECT coalesce(legacy, 'x') FROM t LIMIT 1", "");
-	ExpectVeto("SELECT CASE WHEN id > 1 THEN id ELSE 2.0 END FROM t LIMIT 1");	// 2.0 widens DuckDB's type
+	// 2.0 widens DuckDB's type: DECIMAL(11,1).
+	ExpectSql(
+		"SELECT CASE WHEN id > 1 THEN id ELSE 2.0 END AS c FROM t LIMIT 1",
+		"SELECT TOP (1) CASE WHEN ([id] > @p0) THEN CAST([id] AS decimal(11,1)) ELSE @p1 END AS [c] FROM [dbo].[t]");
 	{
 		// #515: 2.0 is DuckDB's DECIMAL(2,1), declared so: id + 2.0 is DECIMAL(12,1) on both sides.
 		WrittenQuery out;
@@ -924,6 +997,10 @@ int main() {
 	ExpectVeto("SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t");
 	ExpectVeto("SELECT count(DISTINCT id) OVER () FROM t");
 	ExpectVeto("SELECT lag(id IGNORE NULLS) OVER (ORDER BY id) FROM t");
+	// A LAG / LEAD default is typed from the value, whose type the result is on both sides: beside a decimal too.
+	ExpectSql("SELECT lag(amount, 1, 0) OVER (ORDER BY id) AS l FROM t",
+			  "SELECT LAG([amount], 1, @p0) OVER (ORDER BY [id] ASC) AS [l] FROM [dbo].[t]");
+	ExpectParams("SELECT lag(amount, 1, 0) OVER (ORDER BY id) AS l FROM t", "@p0 decimal(10,2)");
 	ExpectServerCast("SELECT lag(legacy) OVER (ORDER BY id) FROM t", "");  // a code-page varchar value
 	ExpectVeto("SELECT row_number() OVER (ORDER BY legacy) FROM t");	   // its order is the collation's
 	ExpectSql("SELECT row_number() OVER (PARTITION BY ratio ORDER BY id) AS r FROM t",

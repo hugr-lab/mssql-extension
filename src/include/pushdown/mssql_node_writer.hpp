@@ -143,10 +143,8 @@ struct Operand {
 	LogicalType result_type;
 	//! `result_type` is not what the wire decodes into: cast after the read.
 	bool cast_result = false;
-	//! A decimal whose DuckDB type the writer cannot tell: a constant took
-	//! part, which DuckDB types by its own literal rules (`v + 700` is
-	//! DECIMAL(13,2) there, decimal(11,2) on the server). Fine in a condition,
-	//! not as a result column.
+	//! A decimal whose DuckDB type the writer cannot tell: a CASE / COALESCE over a value cast back after the read (an
+	//! integer SUM) with a constant beside it. Fine in a condition, not as a result column.
 	bool type_uncertain = false;
 	//! #515: a constant typed as its own literal (BindOwnTypedConstant), the narrowest DECIMAL holding it
 	//! (`0.0001000000` decimal(4,4)) -- what a product past 38 digits is computed over on the server; INVALID
@@ -173,6 +171,12 @@ struct OutputColumn {
 	//! A computed column's value.
 	Operand value;
 };
+
+//! What unifies its operands' types (NodeWriter::Unify). CASE and COALESCE take DuckDB's common type of them, folded
+//! from the ELSE for a CASE (bind_case_expression.cpp) and from the first operand for a COALESCE
+//! (ResolveCoalesceType); NULLIF and a LAG / LEAD default take the first operand's type. COALESCE and NULLIF consume a
+//! NULL (a division's NULL for inf would change their value).
+enum class UnifyForm { Case, Coalesce, NullIf, WindowDefault };
 
 //! The largest derived table / inlined CTE the writer renders.
 constexpr size_t MAX_DERIVED_SQL = 1 << 20;
@@ -549,9 +553,17 @@ private:
 	bool WriteDivide(const FunctionExpression &fn, Operand &out);
 	bool WriteCast(const CastExpression &cast, Operand &out);
 	bool WriteCase(const CaseExpression &expr, Operand &out);
-	//! COALESCE / NULLIF / CASE branches: one type for all, constants typed
-	//! from the first operand that has one, a NULL constant kept as NULL.
-	bool Unify(std::vector<Operand> &operands, Operand &result, bool consumes_null = false);
+	//! COALESCE / NULLIF / CASE branches, a LAG / LEAD default: one type for all, constants typed from the first
+	//! operand that has one, a NULL constant kept as NULL -- or, for a CASE / COALESCE over exact numerics,
+	//! UnifyExactNumerics.
+	bool Unify(std::vector<Operand> &operands, Operand &result, UnifyForm form);
+	//! #515: a CASE / COALESCE whose branches are exact numerics (columns, values, numeric and string literals, NULL)
+	//! in DuckDB's type of it -- LogicalType::TryGetMaxLogicalType over the branches' types, folded as DuckDB's binder
+	//! folds them, a literal typed as its GetExpressionReturnType types it (an integer one INTEGER_LITERAL, a string
+	//! one STRING_LITERAL) --, every branch sent in that type: a constant declared so, a value of another type cast to
+	//! it. So the server's CASE / COALESCE is of DuckDB's type. `applies` false, nothing vetoed, for any other
+	//! branches (a value cast back after the read, a typed or boolean literal, a non-numeric value).
+	bool UnifyExactNumerics(std::vector<Operand> &operands, Operand &result, UnifyForm form, bool &applies);
 	//! Two operands compared: a constant is typed from the other; two values
 	//! must have one type, and two strings one collation (else 468). Exact
 	//! numerics of two types compare as DuckDB does; past 38 digits only with

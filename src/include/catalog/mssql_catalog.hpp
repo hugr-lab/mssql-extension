@@ -704,8 +704,8 @@ private:
 	// Issue #225: -1 = not observed yet, 0 = declined, 1 = granted.
 	std::atomic<int8_t> utf8_support_acked_{-1};
 	std::atomic<bool> login_warning_logged_{false};	 // see ClaimLoginWarning()
-	//! Maxdop's WARNING (a server that does not take the hint), once per catalog.
-	std::atomic<bool> maxdop_warning_logged_{false};
+	//! Maxdop's WARNINGs, once per catalog for each reason (MaxdopWarning): a bit per reason logged.
+	std::atomic<uint8_t> maxdop_warnings_logged_{0};
 
 	//===----------------------------------------------------------------------===//
 	// Internal Methods

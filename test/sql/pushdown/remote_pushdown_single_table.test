@@ -819,12 +819,34 @@ SELECT coalesce(id / tiny, -1) FROM rp_on.dbo.rp_t WHERE id = 5 ORDER BY id LIMI
 ----
 inf
 
-# Vetoes: branches of two types, a narrowing cast.
+# Branches of two exact numeric types: in DuckDB's type of the CASE, DECIMAL(12,2), each cast to it (#515).
 query II
 EXPLAIN SELECT id, CASE WHEN n > 1 THEN n ELSE amount END FROM rp_on.dbo.rp_t ORDER BY id LIMIT 1;
 ----
-physical_plan	<REGEX>:.*MSSQL_CATALOG_SCAN.*
+physical_plan	<REGEX>:.*THEN CAST\(\[n\] AS decimal\(12,2\)\) ELSE CAST\(\[amount\] AS decimal\(12,2\)\) END.*
 
+query II
+SELECT id, CASE WHEN n > 1 THEN n ELSE amount END FROM rp_on.dbo.rp_t ORDER BY id LIMIT 5;
+----
+1	30.00
+2	2.00
+3	10.00
+4	20.00
+5	5.00
+
+# A COALESCE of one operand is that operand (T-SQL's takes two at least).
+query II
+EXPLAIN SELECT id, coalesce(n) FROM rp_on.dbo.rp_t ORDER BY id LIMIT 2;
+----
+physical_plan	<REGEX>:.*SELECT TOP \(2\) \[id\], \[n\] AS .*
+
+query II
+SELECT id, coalesce(n) FROM rp_on.dbo.rp_t ORDER BY id LIMIT 2;
+----
+1	30
+2	NULL
+
+# Veto: a narrowing cast.
 query II
 EXPLAIN SELECT id, CAST(n AS SMALLINT) FROM rp_on.dbo.rp_t ORDER BY id LIMIT 1;
 ----

@@ -191,7 +191,7 @@ bool NodeWriter::WriteComputedItem(const ParsedExpression &item, const std::stri
 	}
 	// A result column carries its type: a decimal whose DuckDB type the
 	// writer cannot tell would come back as the server's (fuzz of PR D:
-	// `v + 700` DECIMAL(11,2) pushed, DECIMAL(13,2) local).
+	// `v + 700` DECIMAL(11,2) pushed, DECIMAL(13,2) local, before #515).
 	if (value.type_uncertain ||
 		(value.type.id() == LogicalTypeId::INVALID && value.result_type.id() == LogicalTypeId::INVALID)) {
 		return Veto("a computed decimal whose DuckDB type differs from the server's");
