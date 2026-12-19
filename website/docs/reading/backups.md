@@ -121,7 +121,9 @@ in the same file is left out of the history with a WARNING that names it by its 
 that does not read; the file's other sets are read. That takes the filemark list a finished file ends with: in a file
 that has none (cut short, or a set still being appended), a set whose blocks do not read hides the sets after it, and
 those are read once a refresh finds the file whole. A refresh of a file appended to reads its new sets: a set read
-before is kept when the file still holds it where it was, checked by its backup set GUID.
+before is kept when the file still holds it where it was, checked by its backup set GUID. It is not opened again, so
+damage done to its headers since is not seen: a fresh ATTACH, which opens every set, can list fewer versions than a
+refreshed one.
 `position :=` does not go beside `version :=`: a history picks the sets.
 
 With no `position :=`, a file of several sets reads its first, as `RESTORE` reads `FILE = 1`, and a WARNING says how

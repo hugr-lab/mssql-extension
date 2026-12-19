@@ -203,7 +203,9 @@ Results:
 - **(3) A history's count of a file's sets is the file's.** It came from the first set's open, so a first set that
   did not read -- a damaged block -- left the count at 1 and the sets after it untried, and a history over that
   file alone found no full backup. The sets are located before any set is read (`LocateFamilySets`), and each set
-  that does not read is left out by its own name, the others read.
+  that does not read is left out by its own name, the others read. That takes the filemark list a finished file ends
+  with: a file with none (cut short, or a set still being appended) is walked from its start as far as its blocks
+  read, so there a set whose blocks do not read still hides the sets after it, until a refresh finds the file whole.
 - **(4) A file's sets are located once, and a refresh keeps what it read.**
   - `MtfFileSets` (`LocateMtfFileSets`): a plain file's TAPE and its list's bounds, or, with no list, its walk and
     its SSETs. `WalkMtfSet(file, sets, position)` walks set `position` from them; with no list each position walked
@@ -218,6 +220,14 @@ Results:
     when there is no list. For a container it is the chain's first block, decoded alone (`ReadChainHead`); its data
     set starts with its SSET. `ReadSsetIdentity` checks the block's type and its common header's checksum. A set
     whose SSET does not read or differs is opened.
+  - The trade-off: a kept set is checked by its SSET's identity alone (GUID, data set number, family), not opened
+    again, so damage done to it after its first read -- its VOLB, a container's last chain block, as the tests break
+    them -- is not looked for at the refresh: its headers are those read before, and only what a query reads of it
+    (its pages, its log) is read again. A first read opens every set, so a fresh ATTACH can list fewer versions than a
+    refreshed one. The striped-family test's "as a first read reads it" is about which family a file is, which the
+    identity does check.
+  - With no filemark list the refresh still walks the file whole before it compares any SSET: what it saves there is
+    the sets' opens, not the walk.
 - **Tests.**
   - C++: each set's SSET GUID from the list, from the walk and from a container's first chain block, equal to its
     opened header's. In a history: a file whose first set's SSET is broken reads sets 2-4 and names set 1. A file of
@@ -237,6 +247,15 @@ Results:
 - **Measured against the code before:** the history tests fail on main's `backup_opened.cpp`. The broken first set
   gives "no full backup among them can be read". The grown file is refused at its refresh, its first set opened
   again.
+- **oluies's review of #819 (applied):** a file with no filemark list, walked whole with one SSET, is set 1 only when
+  its SSET says so, as on every other path (`WalkMtfSet`'s `CheckSetNumber`; a C++ case: a file cut after set 1's
+  SSET, its number patched to 2, refused for position 1). `MtfChecksum` (backup_mtf.hpp) is the one MTF header
+  checksum: `ReadSsetIdentity` and a container's `IsSfmbHeader` use it, not copies of the loop. The no-filemark-list
+  caveat above is in the CHANGELOG, backups.md and `mssql_backup_info`'s row of CLAUDE_FUNCTIONS.md. A comment says
+  why the walked file's blocks are copied (the located sets serve every position of the file), and a test helper
+  puts its path in the SQL through `InLiteral`. roborev's review (job 3042) asked for this paragraph, the caveat in
+  (3), the trade-off in (4) and the CHANGELOG's qualification. Not done: batching the per-set SSET reads of a refresh
+  over remote files (one ranged read a kept set).
 
 ## Questions for the owner
 
