@@ -128,6 +128,9 @@ const std::string &SourceAccess::Name() const {
 PassMap BuildPassMapInRanges(ClientContext &context, ByteSource &source, size_t file, uint64_t offset, uint64_t length,
 							 uint32_t number, const PassScanOptions &options, uint64_t *ranges_read) {
 	PassHeaderScan scan(source.Path(file), source.FileSize(file), offset, length, number);
+	if (options.keep_pages) {
+		scan.KeepPages();
+	}
 	uint64_t range_groups = std::max<uint64_t>(1, options.range_bytes / GROUP_BYTES);
 	size_t in_flight = options.ranges_in_flight;
 	// One request at a time under max_threads 1 or DuckDB's threads 1 (the reviews of #725 and #733): a range, and
@@ -211,7 +214,7 @@ PassMapper RangedPassMapper(ClientContext &context, const PassScanOptions &optio
 	return [ctx, options](const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number) {
 		auto source = dynamic_cast<const SourceAccess *>(&stream);
 		if (!source) {
-			return BuildPassMap(stream, offset, length, number);
+			return BuildPassMap(stream, offset, length, number, options.keep_pages);
 		}
 		return BuildPassMapInRanges(*ctx, source->Source(), source->File(), offset, length, number, options);
 	};
