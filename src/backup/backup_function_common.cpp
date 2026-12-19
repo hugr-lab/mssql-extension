@@ -64,6 +64,8 @@ vector<std::string> DiffPathsOf(const named_argument_map_t &named, const char *f
 void AddDiffParameter(TableFunction &function) {
 	// VARCHAR or LIST(VARCHAR), as the path: one file, a glob, or a differential's stripes.
 	function.GetSignature().AddKeywordOnly("diff", LogicalType::ANY, Value());
+	// Spec 101 D3: which backup set of the differential's files.
+	function.GetSignature().AddKeywordOnly("diff_position", LogicalType::INTEGER, Value(LogicalType::INTEGER));
 }
 
 FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const char *function) {

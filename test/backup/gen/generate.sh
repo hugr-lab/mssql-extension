@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain sets sets_many"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -23,7 +23,10 @@
 # taken while three sessions commit and one transaction stays open; fuzzy_over pairs the last with the first);
 # bulk_logged.sql, log backups whose log holds bulk-logged changes, which carry the changed extents as a data stream
 # (E25: bl_full, bl_log_bulk_copy, bl_log_bulk, bl_log; committed under test/data/backup/bulk_logged, made by its
-# generate.sh);
+# generate.sh); sets.sql, files holding several backup sets, appended with NOINIT (spec 101 part 1: plain, compressed,
+# striped and, on 2025, ZSTD media, each set by its position -- positions.txt --, the pairs as sets_*_over; committed
+# under test/data/backup/sets, made by its generate.sh); sets_many.sql, 260 log backups in one file, more sets than its
+# last SFMB lists (sets 1, 9 and 260 compared; not committed);
 # open_tail.sql, one transaction held open across a full and a differential (PR 5: open_tail_base, _full,
 # _diff; not run by default; committed under test/data/backup/open_tail, made by its generate.sh); undo_keys.sql, tables
 # of every key form, then one transaction on each held open across a full (spec 090 PR 4a: undo_keys_base, _full; run by
@@ -121,7 +124,8 @@
 # still (<set>.tables.txt / .columns.txt / .views.txt: catalog_golden.sql, run by golden() below).
 #
 # Writes into OUT: the backups, <set>.headeronly.txt / .labelonly.txt / .filelistonly.txt, sets.txt
-# (one line per backup set: name|file[,file] -- what test/backup/compare_info.py reads) and
+# (one line per backup set: name|file[,file] -- what test/backup/compare_info.py reads), positions.txt (name|n: a set
+# read by its position in files of several, spec 101; its HEADERONLY / FILELISTONLY taken WITH FILE = n) and
 # server.txt (the server's version). What a version lacks is not generated: MS_XPRESS is asked for
 # by name from 2022 (before, plain WITH COMPRESSION, the same algorithm), ZSTD from 2025.
 #
@@ -133,7 +137,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain sets sets_many}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -281,6 +285,7 @@ scalar() {	# $1 = a query answering one value
 sets=()
 extras=()
 overlays=()	# name|full set|differential set: what compare_rows restores as a pair
+positions=()	# name|n: a set other than its files' first (spec 101: RESTORE's FILE = n), positions.txt
 for fixture in ${FIXTURES}; do
 	if [ "${fixture}" = large ]; then
 		# Its 4.4 GB data file beside the others' databases and backups is close to a runner's disk:
@@ -1208,6 +1213,35 @@ for fixture in ${FIXTURES}; do
 		fi
 		sets+=("bl_full|bl_full.bak" "bl_log_bulk_copy|bl_log_bulk_copy.trn" "bl_log_bulk|bl_log_bulk.trn" "bl_log|bl_log.trn")
 		;;
+	sets)
+		# Spec 101 part 1: files of several backup sets (NOINIT), each set its own entry by position; a file's sets
+		# share its files. The ZSTD file on 2025 only (sets.sql).
+		for n in 1 2 3 4; do
+			sets+=("sets_plain_${n}|sets_plain.bak")
+		done
+		for n in 1 2 3; do
+			sets+=("sets_comp_${n}|sets_comp.bak")
+		done
+		sets+=("sets_stripe_1|sets_stripe_1.bak,sets_stripe_2.bak" "sets_stripe_2|sets_stripe_1.bak,sets_stripe_2.bak")
+		# Every set of these files by its position, the first too: HEADERONLY of a file of several sets lists them all.
+		positions+=("sets_plain_1|1" "sets_plain_2|2" "sets_plain_3|3" "sets_plain_4|4" "sets_comp_1|1" "sets_comp_2|2"
+			"sets_comp_3|3" "sets_stripe_1|1" "sets_stripe_2|2")
+		overlays+=("sets_plain_over|sets_plain_1|sets_plain_2" "sets_comp_over|sets_comp_1|sets_comp_2"
+			"sets_stripe_over|sets_stripe_1|sets_stripe_2")
+		if [ "${major}" -ge 17 ]; then
+			sets+=("sets_zstd_1|sets_zstd.bak" "sets_zstd_2|sets_zstd.bak")
+			positions+=("sets_zstd_1|1" "sets_zstd_2|2")
+			overlays+=("sets_zstd_over|sets_zstd_1|sets_zstd_2")
+		fi
+		;;
+	sets_many)
+		# Spec 101 (review): more sets than the last SFMB has room to list (503 of 520 filemarks): the first and the ninth
+		# (its filemark before it only in the SFMB the list hops back to) and the last compared, by position.
+		for n in 1 9 260; do
+			sets+=("sets_many_${n}|sets_many.trn")
+			positions+=("sets_many_${n}|${n}")
+		done
+		;;
 	history_break)
 		# A full restored over its database between two fulls (review of #612): a new recovery fork.
 		sets+=("break_before|break_before.bak" "break_after|break_after.bak")
@@ -1307,11 +1341,23 @@ for entry in "${sets[@]}"; do
 		from="${from:+${from}, }DISK = '${DIR}/${f}'"
 		docker cp "${CONTAINER}:${DIR}/${f}" "${OUT}/${f}"
 	done
+	# Spec 101: a set past its files' first, by its position -- HEADERONLY and FILELISTONLY of that set alone
+	# (LABELONLY is the media's).
+	file_n=""
+	for p in "${positions[@]+"${positions[@]}"}"; do
+		[ "${p%%|*}" = "${name}" ] && file_n=" WITH FILE = ${p#*|}"
+	done
 	for kind in HEADERONLY LABELONLY FILELISTONLY; do
-		sql -Q "SET NOCOUNT ON; RESTORE ${kind} FROM ${from}" -s '|' -W \
+		with="${file_n}"
+		[ "${kind}" = LABELONLY ] && with=""
+		sql -Q "SET NOCOUNT ON; RESTORE ${kind} FROM ${from}${with}" -s '|' -W \
 			>"${OUT}/${name}.$(echo "${kind}" | tr '[:upper:]' '[:lower:]').txt"
 	done
 	echo "${entry}" >>"${OUT}/sets.txt"
+done
+: >"${OUT}/positions.txt"
+for entry in "${positions[@]+"${positions[@]}"}"; do
+	echo "${entry}" >>"${OUT}/positions.txt"
 done
 for f in "${extras[@]+"${extras[@]}"}"; do
 	docker cp "${CONTAINER}:${DIR}/${f}" "${OUT}/${f}"

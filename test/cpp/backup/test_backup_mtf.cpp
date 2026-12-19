@@ -5,8 +5,11 @@
 // header fields), the backup kind, the fork rule and the refusals run in CI with no sample file.
 // The offsets were located against HEADERONLY / FILELISTONLY on SQL Server 2025 (task 3).
 
+#include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -336,6 +339,189 @@ int main() {
 				  "\xEF\xBF\xBD"
 				  "A",
 			  "an unpaired surrogate becomes U+FFFD");
+	}
+
+	{
+		// Spec 101 part 1 (E1): a plain file of four sets (test/data/backup/sets, SQL Server 2025), every set placed
+		// from the filemark list of its last block and walked alone, as a file of that set would be.
+		std::ifstream in("test/data/backup/sets/sets_plain.bak", std::ios::binary);
+		const Bytes bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		if (bytes.empty()) {
+			Check(false, "sets_plain.bak: read (run from the repository's root)");
+		} else {
+			MemoryAccess file("sets_plain.bak", bytes.data(), bytes.size());
+			const auto tape = WalkMtfTape(file);
+			const uint32_t mark = tape.soft_filemark_bytes;
+			const auto bounds = LocateMtfSets(file, mark, {tape.blocks.front().end});
+			Check(bounds.size() == 4, "sets_plain: the last SFMB places 4 sets");
+			bool chained = !bounds.empty() && bounds.back().close == bytes.size() - mark;
+			for (size_t i = 0; i < bounds.size(); i++) {
+				chained = chained && bounds[i].before < bounds[i].tail && bounds[i].tail < bounds[i].close &&
+						  (i == 0 || bounds[i - 1].close == bounds[i].before);
+			}
+			Check(chained,
+				  "sets_plain: each set from the previous one's closing filemark, the last closed by the last block");
+			for (uint32_t p = 1; p <= bounds.size(); p++) {
+				uint32_t sets = 0;
+				const auto layout = WalkMtfSet(file, p, &sets);
+				const auto ssets = layout.FindAll("SSET");
+				Check(sets == 4 && ssets.size() == 1 && DataSetNumber(*ssets.front()) == p &&
+						  layout.blocks.size() > 3 && layout.blocks[0].type == "TAPE" &&
+						  layout.blocks[1].type == "SFMB" && layout.blocks[2].type == "SSET" &&
+						  layout.blocks.back().end == bounds[p - 1].close + mark,
+					  "sets_plain set " + std::to_string(p) +
+						  ": TAPE, the head SFMB, then its own blocks to its closing one");
+				const auto set = ReadBackupSet(file, layout);
+				Check(set.position == p && set.backup_name == "sets_plain_" + std::to_string(p),
+					  "sets_plain set " + std::to_string(p) + ": its own header");
+			}
+			Check(ErrorOf([&] { WalkMtfSet(file, 5); }).find("holds 4 backup sets: position 5") != std::string::npos,
+				  "sets_plain: a position past the sets is refused, naming their count");
+			Check(ErrorOf([&] { WalkMtfSet(file, 0); }).find("numbered from 1") != std::string::npos,
+				  "sets_plain: position 0 is refused");
+			// Cut at the end of its second set (a third being appended): its last block is the second set's closing
+			// SFMB, whose list names the two.
+			MemoryAccess cut("sets_plain_cut.bak", bytes.data(), static_cast<size_t>(bounds[1].close + mark));
+			uint32_t cut_sets = 0;
+			const auto second = WalkMtfSet(cut, 2, &cut_sets);
+			Check(cut_sets == 2 && DataSetNumber(*second.Find("SSET")) == 2 &&
+					  ReadBackupSet(cut, second).backup_name == "sets_plain_2",
+				  "sets_plain cut after its second set: the two sets before the cut read");
+			// Cut inside its fourth set (a set being appended, its last block no SFMB): walked as far as it reads, the
+			// three whole sets read, the fourth refused by name (the review of #815).
+			MemoryAccess inside("sets_plain_inside.bak", bytes.data(), static_cast<size_t>(bounds[3].tail - mark));
+			uint32_t inside_sets = 0;
+			bool all_sets = true;
+			const auto third_whole = WalkMtfSet(inside, 3, &inside_sets, &all_sets);
+			Check(inside_sets == 3 && !all_sets && ReadBackupSet(inside, third_whole).backup_name == "sets_plain_3",
+				  "sets_plain cut inside its fourth set: its three whole sets read, the file marked not whole");
+			Check(ErrorOf([&] { WalkMtfSet(inside, 4); }).find("holds 3 whole backup sets, then is cut short") !=
+					  std::string::npos,
+				  "sets_plain cut inside its fourth set: position 4 refused by name");
+			// The re-review of #815: one whole set, then a second being appended whose SSET block is not whole yet (the
+			// first NOINIT append; its SSET is 1 KB, a 152-byte header and its SPAD, cut 512 bytes in): its first set
+			// reads, the file marked not whole, the second refused by name. The walk stops at the SSET, so the file
+			// shows one SSET and a cut -- the one-set path, which refused the file as a whole.
+			MemoryAccess one("sets_plain_one.bak", bytes.data(), static_cast<size_t>(bounds[0].close + mark + 512));
+			uint32_t one_sets = 0;
+			bool one_all = true;
+			const auto only = WalkMtfSet(one, 1, &one_sets, &one_all);
+			Check(one_sets == 1 && !one_all && ReadBackupSet(one, only).backup_name == "sets_plain_1",
+				  "sets_plain cut inside its second set's SSET: its first set reads, the file marked not whole");
+			Check(ErrorOf([&] { WalkMtfSet(one, 2); }).find("holds 1 whole backup set, then is cut short") !=
+					  std::string::npos,
+				  "sets_plain cut inside its second set's SSET: position 2 refused by name");
+			// Cut at block boundaries, the walk ending with no error: before the third set's closing SFMB (its data
+			// and ESET whole, the set not), and just after the fourth set's SSET block.
+			MemoryAccess unclosed("sets_plain_unclosed.bak", bytes.data(), static_cast<size_t>(bounds[2].close));
+			uint32_t unclosed_sets = 0;
+			bool unclosed_all = true;
+			const auto second_whole = WalkMtfSet(unclosed, 2, &unclosed_sets, &unclosed_all);
+			Check(unclosed_sets == 2 && !unclosed_all &&
+					  ReadBackupSet(unclosed, second_whole).backup_name == "sets_plain_2" &&
+					  ErrorOf([&] { WalkMtfSet(unclosed, 3); }).find("holds 2 whole backup sets, then is cut short") !=
+						  std::string::npos,
+				  "sets_plain cut before its third set's closing SFMB: two whole sets, the third refused by name");
+			const auto fourth = WalkMtfSet(file, 4);
+			Check(fourth.blocks.size() > 3 && fourth.blocks[2].type == "SSET",
+				  "sets_plain set 4: its SSET follows the head SFMB");
+			if (fourth.blocks.size() > 3) {
+				MemoryAccess after_sset("sets_plain_after_sset.bak", bytes.data(),
+										static_cast<size_t>(fourth.blocks[3].offset));
+				uint32_t after_sets = 0;
+				bool after_all = true;
+				WalkMtfSet(after_sset, 3, &after_sets, &after_all);
+				Check(after_sets == 3 && !after_all && ErrorOf([&] {
+														   WalkMtfSet(after_sset, 4);
+													   }).find("holds 3 whole backup sets") != std::string::npos,
+					  "sets_plain cut just after its fourth set's SSET block: three whole sets");
+			}
+			MemoryAccess first_cut("sets_plain_first.bak", bytes.data(), static_cast<size_t>(bounds[0].tail - mark));
+			Check(!ErrorOf([&] { ReadBackupSet(first_cut, WalkMtfSet(first_cut, 1)); }).empty(),
+				  "cut inside its first set: refused, as a file cut short was");
+			// A list that does not ascend is no list: the file is walked whole, the set taken by its SSET.
+			Bytes swapped = bytes;
+			const size_t last = swapped.size() - mark;
+			uint32_t entries_at = 0;
+			std::memcpy(&entries_at, swapped.data() + last + 60, 4);
+			std::swap_ranges(swapped.begin() + last + entries_at, swapped.begin() + last + entries_at + 8,
+							 swapped.begin() + last + entries_at + 8);
+			MemoryAccess bad("sets_plain_swapped.bak", swapped.data(), swapped.size());
+			Check(LocateMtfSets(bad, mark, {tape.blocks.front().end}).empty(),
+				  "a filemark list out of order places nothing");
+			uint32_t walked = 0;
+			const auto third = WalkMtfSet(bad, 3, &walked);
+			Check(walked == 4 && DataSetNumber(*third.Find("SSET")) == 3 &&
+					  ReadBackupSet(bad, third).backup_name == "sets_plain_3",
+				  "with no list, the file walked whole and set 3 taken by its SSET");
+		}
+	}
+
+	{
+		// Spec 101 (review): an SFMB keeps the latest filemarks its block has room for (503 at 4 KB, E1: 260 log
+		// backups in one file), so a file of more sets lists its oldest ones in the SFMBs it keeps. A synthetic file
+		// in 512-byte blocks (55 entries an SFMB): 60 sets, two filemarks each, placed by following the oldest SFMB
+		// each list keeps back to the head (two hops).
+		constexpr uint32_t BLOCK = 512;
+		constexpr size_t ROOM = (BLOCK - 72) / 8;
+		constexpr size_t SETS = 60;
+		std::vector<uint64_t> marks{BLOCK};	 // the head SFMB, one block in
+		std::vector<uint64_t> sfmbs{BLOCK};
+		uint64_t at = 2 * BLOCK;
+		for (size_t k = 0; k < SETS; k++) {
+			at += BLOCK;  // the set's data, a block
+			marks.push_back(at);
+			at += 2 * BLOCK;  // its tail SFMB, then its ESET
+			marks.push_back(at);
+			at += BLOCK;
+		}
+		const uint64_t size = marks.back() + BLOCK;	 // the last set's closing SFMB is the file's last block
+		marks.pop_back();
+		Bytes image(static_cast<size_t>(size), 0);
+		auto sfmb = [&](uint64_t offset, size_t before) {  // an SFMB listing the latest ROOM of marks[0, before)
+			uint8_t *b = image.data() + offset;
+			std::memcpy(b, "SFMB", 4);
+			const size_t used = std::min(before, ROOM);
+			Put32(image, static_cast<size_t>(offset) + 52, static_cast<uint32_t>(ROOM));
+			Put32(image, static_cast<size_t>(offset) + 56, static_cast<uint32_t>(used));
+			Put32(image, static_cast<size_t>(offset) + 60, 72);
+			for (size_t i = 0; i < used; i++) {
+				const uint64_t v = marks[before - 1 - i];
+				std::memcpy(b + 72 + 8 * i, &v, 8);
+			}
+			uint16_t x = 0;
+			for (size_t i = 0; i < 50; i += 2) {
+				x ^= static_cast<uint16_t>(b[i] | (b[i + 1] << 8));
+			}
+			b[50] = static_cast<uint8_t>(x);
+			b[51] = static_cast<uint8_t>(x >> 8);
+		};
+		for (size_t i = 1; i < marks.size(); i++) {
+			sfmb(marks[i], i);
+		}
+		sfmb(size - BLOCK, marks.size());
+		MemoryAccess file("many_sets.bak", image.data(), image.size());
+		const auto sets = LocateMtfSets(file, BLOCK, {BLOCK});
+		bool placed = sets.size() == SETS;
+		for (size_t k = 0; placed && k < SETS; k++) {
+			placed = sets[k].before == marks[2 * k] && sets[k].tail == marks[2 * k + 1] &&
+					 sets[k].close == (k + 1 < SETS ? marks[2 * k + 2] : size - BLOCK);
+		}
+		Check(placed,
+			  "60 sets in 512-byte blocks: the full lists followed back to the head (two hops), every set placed");
+		// A list that does not reach the head and is not full lists no sets: the room claimed larger than used.
+		Bytes short_list = image;
+		Put32(short_list, static_cast<size_t>(size - BLOCK) + 52, static_cast<uint32_t>(ROOM + 1));
+		uint8_t *b = short_list.data() + (size - BLOCK);
+		uint16_t x = 0;
+		for (size_t i = 0; i < 50; i += 2) {
+			x ^= static_cast<uint16_t>(b[i] | (b[i + 1] << 8));
+		}
+		b[50] = static_cast<uint8_t>(x);
+		b[51] = static_cast<uint8_t>(x >> 8);
+		MemoryAccess short_file("short_list.bak", short_list.data(), short_list.size());
+		Check(LocateMtfSets(short_file, BLOCK, {BLOCK}).empty(),
+			  "a list short of the head that is not full places nothing (the file walked whole instead)");
 	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;

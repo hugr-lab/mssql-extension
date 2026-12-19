@@ -128,6 +128,34 @@ MtfLayout WalkMtfDataSet(const RandomAccess &stream, uint32_t block_size);
 //! keeps it in its header, outside its data set (E13 follow-up, task 9).
 MtfLayout WalkMtfTape(const RandomAccess &tape);
 
+//! Spec 101 D2 (E1): where a backup set of a file lies. Each set adds two filemarks, one after its data and one after
+//! its ESET, in plain media and containers alike: set k (from 1) starts one block after filemark 2k-2 (the head SFMB,
+//! for the first), its data ends at filemark 2k-1, and filemark 2k closes it (the file's last block, for the last).
+struct MtfSetBounds {
+	uint64_t before = 0;  // the filemark before the set: the head SFMB, or the previous set's closing one
+	uint64_t tail = 0;	  // the filemark after its data
+	uint64_t close = 0;	  // the filemark after its ESET: the set ends where this block ends
+};
+//! Every set of `file`, from the filemark list of its last block: an SFMB names every filemark before it (u32 its
+//! entries in use at +56, u32 where they start at +60, u64 offsets, the latest first). `block_bytes` is a filemark's
+//! length (a plain file's TAPE soft filemark, a container's block size); `heads` the offsets the form allows its first
+//! filemark at. Empty when the last block is no SFMB listing an even number of filemarks, ascending, at block
+//! boundaries below it, the first in `heads` (a file cut short, or still being written). Reads the last block only.
+std::vector<MtfSetBounds> LocateMtfSets(const RandomAccess &file, uint32_t block_bytes,
+										const std::vector<uint64_t> &heads);
+//! Spec 101 D2: the blocks of set `position` (from 1) of a family file: TAPE, the head SFMB, then the set's own, from
+//! its SSET to the end of its closing SFMB -- the layout a file of that set alone has, whatever sets stand before or
+//! after it; only the set is walked (LocateMtfSets). A file with no filemark list is walked from its start as far as
+//! its blocks read, and the set taken from it by its SSET: a set whose closing SFMB the walk did not reach (a file cut
+//! short, or a set still being written) is not one of its sets -- except a file's only set walked to the file's end,
+//! read as before (no set can follow a set not closed). `sets`, when given, is the file's count of (whole) sets;
+//! `all_sets` false when a set may follow them: the walk stopped at a block that did not read, or past a set not
+//! closed. A position past them, or an SSET whose data set number (u16 at +62) is not the position, is a FormatError
+//! naming the file.
+MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets = nullptr, bool *all_sets = nullptr);
+//! Spec 101: the data set number of the SSET block `sset` (u16 at +62: RESTORE HEADERONLY's Position).
+uint32_t DataSetNumber(const MtfBlock &sset);
+
 //! A stream's data, at most `max_bytes` of it (a FormatError when it is longer: a header stream
 //! the format keeps small, read whole).
 std::vector<uint8_t> ReadStreamData(const RandomAccess &file, const MtfStream &stream, size_t max_bytes);

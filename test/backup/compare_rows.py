@@ -143,8 +143,10 @@ def compare_log(session, args, paths):
     devices = ", ".join("'" + f.replace("'", "''") + "'" for f in server_files) + ", DEFAULT" * (64 - len(server_files))
     dblog = ("SELECT [Current LSN] AS lsn, Operation AS operation, Context AS context, [Transaction ID] AS xid, "
              "[Page ID] AS page, AllocUnitId AS au, [Transaction Name] AS name "
-             f"FROM fn_dump_dblog(NULL, NULL, 'DISK', 1, {devices})")
-    ok, info = session.query(f"SELECT backup_type, last_lsn FROM mssql_backup_info({paths})")
+             f"FROM fn_dump_dblog(NULL, NULL, 'DISK', {args.position}, {devices})")
+    # Spec 101: the set by its position in files of several -- fn_dump_dblog's fourth argument is RESTORE's FILE.
+    at = f", position := {args.position}" if args.position != 1 else ""
+    ok, info = session.query(f"SELECT backup_type, last_lsn FROM mssql_backup_info({paths}{at})")
     if not ok:
         print(f"compare_rows --log: mssql_backup_info failed on {args.backup}:\n{info}")
         return 1
@@ -156,7 +158,7 @@ def compare_log(session, args, paths):
     ok, ours = session.query(
         f"SELECT lsn::VARCHAR AS lsn, operation, context, transaction_id AS xid, page, allocation_unit AS au, "
         f"CASE WHEN operation = 'LOP_BEGIN_XACT' THEN contents.name::VARCHAR END AS name "
-        f"FROM mssql_backup_transaction_records({paths})")
+        f"FROM mssql_backup_transaction_records({paths}{at})")
     if not ok:
         print(f"compare_rows --log: mssql_backup_transaction_records failed on {args.backup}:\n{ours}")
         return 1
@@ -215,6 +217,10 @@ def main():
     parser.add_argument("--duckdb", required=True)
     parser.add_argument("--min-tables", type=int, default=1)
     parser.add_argument("--diff", default="", help="a differential to lay over the backup: its stripes comma-separated")
+    parser.add_argument("--position", type=int, default=1,
+                        help="spec 101: which backup set of the backup's files (RESTORE's FILE = n)")
+    parser.add_argument("--diff-position", type=int, default=1,
+                        help="spec 101: which backup set of the differential's files")
     parser.add_argument("--log", default="",
                         help="compare the backup's log with fn_dump_dblog over these server paths (comma-separated)")
     parser.add_argument("--geometry-as", default="",
@@ -254,6 +260,11 @@ def main():
     diff = [f for f in args.diff.split(",") if f]
     # Spec 085 PR 4c: every call reads the differential over the full (a named parameter, last).
     opts = (", diff := [" + ", ".join(sql_string(f) for f in diff) + "]") if diff else ""
+    # Spec 101: the sets of files of several (named parameters too, on every call).
+    if args.position != 1:
+        opts += f", position := {args.position}"
+    if diff and args.diff_position != 1:
+        opts += f", diff_position := {args.diff_position}"
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
     if args.recovery:

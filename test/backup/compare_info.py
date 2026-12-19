@@ -334,6 +334,22 @@ def read_sets(text, base):
     return sets
 
 
+def read_positions(text, base, sets):
+    """positions.txt's {name: n} (spec 101): a set read by its position in files of several; absent, every set is 1."""
+    names = {n for n, _ in sets}
+    positions = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        fields = line.split("|")
+        if len(fields) != 2 or not fields[1].isdigit() or int(fields[1]) < 1:
+            sys.exit(f"compare_info: {base}/positions.txt line {number}: {line!r} is not name|n")
+        if fields[0] not in names:
+            sys.exit(f"compare_info: {base}/positions.txt line {number}: {fields[0]!r} is not a set of sets.txt")
+        positions[fields[0]] = int(fields[1])
+    return positions
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("dir", help="a directory or an s3:// prefix holding sets.txt")
@@ -369,6 +385,7 @@ def main():
     if "sets.txt" not in texts:
         sys.exit(f"compare_info: no sets.txt in {base}")
     sets = read_sets(texts["sets.txt"], base)
+    positions = read_positions(texts.get("positions.txt", ""), base, sets)
 
     if args.expect_major is not None:
         # The sample sets of that version, in order; the other fixtures' sets may stand beside them.
@@ -394,6 +411,8 @@ def main():
     for name, file_list in sets:
         files = [f"{base}/{f}" for f in file_list]
         arg = "[" + ", ".join(sql_string(f) for f in files) + "]"
+        if name in positions:
+            arg += f", position := {positions[name]}"
         info = db.query(f"SELECT COLUMNS(* EXCLUDE (files))::VARCHAR FROM mssql_backup_info({arg})")
         file_rows = db.query("SELECT COLUMNS(*)::VARCHAR FROM (SELECT unnest(files, recursive := true) "
                              f"FROM mssql_backup_info({arg}))")
@@ -410,6 +429,10 @@ def main():
             returned_file_columns |= set(f)
         compare_set(c, name, files, info[0], file_rows, golden["headeronly"], golden["labelonly"],
                     golden["filelistonly"])
+        # Spec 101: how many sets the files hold -- 1 where positions.txt names none of theirs, else the highest
+        # position it names for the same files (the generator lists each file's last set).
+        expected_sets = max([positions[n] for n, f in sets if f == file_list and n in positions] or [1])
+        c.check(name, "backup_sets", column(info[0], "backup_sets", name, c.columns), str(expected_sets))
         # The backup's trailer and the server that made it (server.txt) agree: a check of the
         # reader's version field. That the server is the version asked for is --expect-major's.
         if "server.txt" in texts:

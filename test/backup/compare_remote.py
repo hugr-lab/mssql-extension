@@ -120,6 +120,19 @@ def read_sets(path):
     return sets
 
 
+def read_positions(path):
+    """positions.txt's {name: n} (spec 101: a set by its position in files of several); none, every set is 1."""
+    positions = {}
+    if os.path.isfile(path):
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    name, n = line.split("|", 1)
+                    positions[name] = int(n)
+    return positions
+
+
 def at(template, base):
     """`template` with {P} -- always inside a SQL string literal -- the directory `base`."""
     return template.replace("{P}", base.replace("'", "''"))
@@ -148,16 +161,19 @@ def statements(local):
                          if os.path.isfile(os.path.join(local, d, "sets.txt")))
     for sub in dirs:
         sets = read_sets(os.path.join(local, sub, "sets.txt"))
+        positions = read_positions(os.path.join(local, sub, "positions.txt"))
         fulls, diffs = [], []
         for name, files in sets:
             listed = "[" + ", ".join(sql_string("{P}/" + sub + f) for f in files) + "]"
-            out.append((f"info {sub}{name}", f"SELECT * FROM mssql_backup_info({listed})"))
-            info = db.query(at(f"SELECT backup_type FROM mssql_backup_info({listed})", local))
+            position = positions.get(name, 1)
+            at_set = f", position := {position}" if position != 1 else ""
+            out.append((f"info {sub}{name}", f"SELECT * FROM mssql_backup_info({listed}{at_set})"))
+            info = db.query(at(f"SELECT backup_type FROM mssql_backup_info({listed}{at_set})", local))
             kind = info[0]["backup_type"] if isinstance(info, list) and info else None
             if kind == "full":
-                fulls.append((name, listed))
+                fulls.append((name, listed, at_set))
             elif kind == "differential":
-                diffs.append((name, listed))
+                diffs.append((name, listed, f", diff_position := {position}" if position != 1 else ""))
             elif kind is None:
                 problems.append(f"info {sub}{name}: local: {info}")
         # A differential over each full of its database it can lie over (its base: the other fulls of the
@@ -166,14 +182,15 @@ def statements(local):
         for d in diffs:
             bases = 0
             for f in fulls:
-                probe = db.query(at(f"SELECT count(*) AS n FROM mssql_backup_tables({f[1]}, diff := {d[1]})", local))
+                probe = db.query(at(f"SELECT count(*) AS n FROM mssql_backup_tables({f[1]}{f[2]}, diff := {d[1]}{d[2]})",
+                                    local))
                 if isinstance(probe, list):
                     pairs.append((f, d))
                     bases += 1
             if bases == 0:
                 problems.append(f"{sub}{d[0]}: a differential over none of the fulls beside it")
-        for (fname, flisted), d in pairs:
-            over = f", diff := {d[1]}" if d else ""
+        for (fname, flisted, fset), d in pairs:
+            over = fset + (f", diff := {d[1]}{d[2]}" if d else "")
             label = fname + (f"+{d[0]}" if d else "")
             for listing in ("tables", "views", "columns", "schemas"):
                 out.append((f"{listing} {sub}{label}",

@@ -1,0 +1,278 @@
+# Spec 101: every correct backup reads -- the file forms refused today
+
+Status: **part 1 implemented**, 2026-12-18 (§ Part 1 as built); parts 2-5 are outlined, each to be measured first.
+Draft of 2026-12-18. The work was handed to the 097 session by the 090 session's owner while spec 090 does chain
+mode's C2a. The owner chose all five parts on 2026-12-18. Amends spec 085 (the `position` parameter, "What is
+refused"; marked there) and spec 090 D12's history. Markers as in 085.
+
+## Problem
+
+`website/docs/reading/backups.md` ("What is refused") lists the forms of a correct backup that the reader refuses
+by name. These are not damaged or partial backups. They are forms SQL Server writes in ordinary use:
+
+1. **A file holding several backup sets.** `BACKUP … WITH NOINIT`, the default for a file that exists, appends a
+   set; maintenance plans and many scripts do this. A plain file of more than one set is refused, even at
+   `position = 1`, and any `position` other than 1 is refused.
+   - A compressed file of several sets is **not** refused. It is read as its first set with no word of the others,
+     and a history over it has its first set only (E1). The docs say otherwise.
+2. **A database with FILESTREAM, full-text or In-Memory OLTP files** in its file list. The whole backup is
+   refused, naming the file id, though its disk-based tables are all there.
+3. **QAT_DEFLATE** (SQL Server 2022+, `COMPRESSION (ALGORITHM = QAT_DEFLATE)`). It needs no QAT hardware: software
+   mode works. It is refused, naming the container's flag word.
+4. **A striped set's log tail.** Its families split the tail in units that do not follow the log's blocks (spec 090
+   D11, *Storage forms*, measured 2026-12-06). Only the first family's streams are read, so a striped tail is
+   refused: no recovery and no fuzzy status.
+5. **A TDE database's log** (spec 087 D9, E10). Its blocks are encrypted under the DEK, so recovery and log
+   backups of a TDE database are refused.
+
+## E1 -- several sets in one file (2026-12-18, SQL Server 2022, 16.0.4305.5)
+
+Measured on a throwaway container (BLOCKSIZE 4 KB, the disk default). The sets were written with NOINIT in this
+order:
+- **Plain media:** full, differential, log, full, then a full of *another database*.
+- **Compressed media (MS_XPRESS):** full, differential, log.
+- **`COMPRESSION (ALGORITHM = MS_XPRESS)`:** full, differential.
+- **Striped media (two families):** full, differential.
+
+Results:
+- **The set's number.** RESTORE HEADERONLY's `Position` is the set's MTF data set number, u16 at +62 of its SSET.
+  The sets are numbered 1..n in file order.
+- **Plain media.** The file is TAPE, a head SFMB (block 1), then for each set: SSET … its streams, an SFMB, its ESET
+  blocks, an SFMB. Set *k*'s SSET is one block after filemark 2k-2 (the head's for k = 1), and its data ends at
+  filemark 2k-1.
+- **The filemark list.** Each SFMB lists every filemark before it, latest first: u32 *used* at +56, the entries
+  from +60's offset. The file's last block is an SFMB listing all of them, 2n of them for n sets. So one read of
+  the last block places every set.
+- **Containers.** A container has the header block, the head SFMB, then for each set its own whole container body:
+  - its chain, starting with a compressed block (0x21) one block after filemark 2k-2;
+  - its seek index and the 16-byte tail record (u16 1, u16 1, the entry count -- 3 for a data set, 1 for a log
+    set --, the distance);
+  - its tail SFMB (filemark 2k-1);
+  - its ESET in a block of its own (0x21);
+  - an SFMB.
+
+  Each set's body is laid out exactly as a container of one set. The media label is in the header block, one for
+  all sets. The last block lists every filemark, as in plain media.
+- **Striped media.** Every family holds every set in the same layout.
+- **What SQL Server refuses to append:**
+  - a compressed set to uncompressed media, and the reverse (3098: "the media was formatted with an incompatible
+    structure");
+  - any set to an encrypted media set, and an encrypted set to any media (3095). An encrypted media set holds one
+    set.
+
+  So a file's sets share their compression; only one encrypted set exists per file.
+- **Another database** can be appended to plain media.
+- **BackupSize** (HEADERONLY's, measured as the reader computes it): the media's head filemark is the first set's
+  alone. A plain set's is MSLS − SSET, plus one filemark for the first set (085's MSLS − filemark, its SSET two
+  filemarks in); a container set's is its MSLS offset in its own data set, plus one filemark for the first. A later
+  set computed as the first is one block too large (seen on every later set of every form).
+- **HEADERONLY / FILELISTONLY `WITH FILE = n`** list set *n* alone; without it HEADERONLY lists every set. LABELONLY
+  is the media's.
+- **A full list keeps the latest filemarks** (measured after the review, 2022: 260 log backups in one file). An SFMB
+  has room for 503 entries at 4 KB (u32 at +52, `(4096 − 72) / 8`); 260 sets make 520 filemarks, and the last SFMB
+  lists the latest 503, the head not among them. The oldest it keeps is an SFMB, which lists the ones before it.
+- **Today's reads:**
+  - A plain file of six sets is refused (`FindAll("SSET").size() > 1`).
+  - A container of three sets reads as its first set. `LocateFilemarks` expects the last SFMB to list two
+    filemarks (`used == 2`). With six it falls back to the head SFMB's walk, which stops at the first set's chain.
+  - A striped file of two sets is refused.
+
+## Decisions (part 1)
+
+- **D1 -- a backup is its files and a position.** `position` (INTEGER, default 1) names the n-th set of every
+  family file.
+  - It is a parameter of every function that takes backup files:
+    - `mssql_backup_info`, `_schemas`, `_tables`, `_views`, `_columns`, `_catalog`, `_scan`;
+    - `mssql_backup_transactions`, `_transaction_records`, `_schema_changes`, `_table_changes` over a path;
+    - `ATTACH … (TYPE mssql_backup, position n)`.
+  - Position 1 of a file of several sets reads its first set: no refusal. *Amended by oluies's review of #815, the
+    owner's (c), 2026-12-18:* with no `position :=` named, a file of several sets WARNs once per query (its count,
+    and that the first is read as RESTORE's FILE = 1 is), and `mssql_backup_info` gains `backup_sets`, the count.
+    An explicit `position := 1`, an ATTACH's `position` option and a history's versions do not WARN.
+  - A position past the last set is refused by name, naming how many sets the file holds. So is a position below 1.
+- **D2 -- the sets located from the filemark list.** One read of the file's last block, the SFMB naming every
+  filemark, places every set: set *k* runs from one block after filemark 2k-2 to filemark 2k-1. Only the set read
+  is walked, as one set's file is today. A container's set *k* is located and opened as a container of one set:
+  its chain from its tail record, DQ-41 / spec 097's resync, its seek index.
+  - **A full list** (its entries fill its room) that does not reach the head is followed back: the oldest SFMB it
+    keeps lists the ones before it, one block read per ~250 sets, until the head (the review of part 1; E1's 260
+    sets). A list short of the head that is not full is no list.
+  - **No list in the last block** (a file cut short, or one still being written), or a list that does not ascend,
+    lies off the block boundaries or past the last block: a plain file is walked from its start as far as its blocks
+    read, and set *k* taken by its *k*-th SSET once the walk reached its closing SFMB (two SFMBs a set after the
+    head's); a set cut short is not one of its sets, and a position in it is refused by name (oluies's review of
+    #815: a log backup being appended to a NOINIT `.trn` must not drop the whole file from a history). A container is
+    read at position 1 only, from its head as before, and a later position is refused by name. A history names the
+    sets it could not place in its WARNING and reads the file again on refresh. A file cut at a set's end (its last
+    block that set's closing SFMB) has a list, of the sets before the cut.
+  - The set found is checked: its SSET's data set number (u16 at +62) must be its position.
+- **D3 -- a differential in a file of several sets: both ways (owner, 2026-12-18; DQ-1 (c)).** `diff_position`
+  (INTEGER, default 1) stands beside `diff :=` wherever `diff :=` is taken: the scan, the listings and ATTACH. A
+  history (`ATTACH … (history true)`, `AT (VERSION => n)`) picks a base and its differential by itself, whichever
+  files and positions they are in.
+- **D4 -- the history takes each set as its own backup.**
+  - `HistoryFamily` and `HistoryBackup` gain the set's position, and one file can be several of the history's
+    backups.
+  - A set of another database is left out by today's rule (`a backup of another database`), named as `path
+    (position k)`.
+  - `mssql_backup_snapshots` gives each version's positions beside its files: `full_position`, `diff_position`,
+    `log_positions` (one beside each of `log_files`).
+  - The refresh reads a file again when its size or version tag changed. An appended set changes both, so the
+    refresh reads its sets again: all of them, since the last block moved.
+- **D5 -- the opened-file cache.** An opened backup's key is its files and its position. Two positions of one file
+  are two entries; they share DuckDB's file handles and its external file cache, nothing of ours.
+- **D6 -- nothing else changes.** A set's pages, log tail, recovery and columnstore are read as a file of one set's
+  are: every offset in a layout is absolute, and the set's layout holds only its own blocks.
+
+## Part 1 as built (2026-12-18)
+
+- **Where.**
+  - `backup_mtf`: `LocateMtfSets` (the last block's list), `WalkMtfSet` (TAPE, the head SFMB, then the set's own
+    blocks), `DataSetNumber`.
+  - `backup_container`: `LocateFilemarks(…, position)`, `ContainerFilemarks::sets`.
+  - `backup_opened`: `OpenedHeaders::position`, `OpenedFamily::sets`, `CacheKey(…, position)`; `BackupAt::position` /
+    `diff_position`, parsed by `BackupAtOf`; `ReadBackupHistory` opens every set of a file.
+  - `backup_history`: `HistoryFamily::position`, `HistoryBackup::position`, `BackupSetName`.
+  - The parameters: `AddLayoutParameter` adds `position`, `AddDiffParameter` adds `diff_position`. The change
+    listings carry them (`OpenTwoStates`), with `diff :=` only.
+  - ATTACH: the `position` and `diff_position` options, not beside `history`.
+  - Spec 090 C2a's log versions (rebased onto it, 2026-12-19): a `LogSteps` entry is a log backup's paths and its
+    position (`LogStep`), so `OpenLogOver` opens each step at its set (`ReadBackupHeaders`, `CacheKey`) and a log
+    version's path can run through one `.trn` that NOINIT appends every log backup to.
+  - `backup_set`: BackupSize by E1's rule.
+  - The two refusals that read "not supported yet" (`backup_opened`, `backup_page_index`) are gone.
+- **The review of part 1** (a fresh-context review, 2026-12-18; single-set files found to read as before):
+  - A full filemark list followed back (D2, measured on 260 sets: every position checked, 1, 2, 9, 250, 259 and 260,
+    against msdb's `backupset`); the fixture `sets_many` (260 log backups, not committed) in the lane.
+  - A container whose last block lists no filemarks: its later sets are named in the history's WARNING, not dropped
+    silently (`OpenedFamily::sets_known`, `ContainerFilemarks::listed`); a file not read whole is read again by a
+    refresh (`HistoryFamily::whole_file`).
+  - `position :=` / `diff_position :=` beside an attached backup's name, and `diff_position` with no `diff`, refused
+    by name (they were ignored); a log version's refusal names its set by position.
+- **oluies's review of #815:**
+  - (1) A plain file with no list read up to its last whole set (D2), as the docs said; it was walked whole and failed
+    at a set being appended.
+  - (5) A list counts as full only when it fills its block (room = `(block − 72) / 8`, every entry used), so a
+    crafted SFMB claiming a room of 1 cannot make every block a hop; the lists are joined once.
+  - (6) The CHANGELOG's fix under `### Fixed`.
+  - (2) An unnamed position over a file of several sets: both a WARNING and `backup_sets` (owner, 2026-12-18; D1).
+  - (3) A history's set count when set 1 does not read, and (4) locating the list once per file and reusing a grown
+    file's sets on refresh: a separate PR after this one (owner, 2026-12-18).
+- **oluies's re-review of #815** (approved 2026-12-19; folded into the rebase onto C2a):
+  - A plain file of one whole set, cut while a second set's SSET block is not whole yet (the first NOINIT append):
+    its first set reads, as a file of several sets cut short does. It was refused as a whole, with the walk's error.
+  - `backup_sets` is NULL when the count is not known: the file's last block lists no filemarks and a set may follow
+    those read. It was the sets read, 1 for a container. A plain file of one set walked to its end with no closing
+    SFMB reads as before, its count known: a second set's SSET would follow a closing SFMB.
+  - A list counts as full only at +72, the measured start of its entries, so a crafted list starting at the block's
+    last entry cannot make every block a hop.
+  - `backup_sets` as `mssql_backup_info`'s second column, under `### Changed`.
+  - Tests: files cut inside the second set's SSET block (512 bytes into its 1 KB), before the third set's closing SFMB
+    and just after the fourth's SSET block (C++); a history and an ATTACH over cut files, made by the test from
+    `sets_plain.bak` (SQL).
+- **Refused by name:**
+  - a position past the sets (naming their count) or below 1;
+  - `position :=` / `diff_position :=` beside an attached backup's name; `diff_position` (or the ATTACH option)
+    without `diff`;
+  - `position :=` / `diff_position :=` beside `version :=` / `as_of :=` or `start_version` / `end_version`;
+  - the ATTACH options beside `history`.
+- **Measured.**
+  - E1's 2022 files:
+    - every set's HEADERONLY fields;
+    - the rows of every set and pair (counts as the database had them).
+  - The fixture `sets`, generated on 2025 and committed:
+    - `compare_info.py`: 11 sets, 759 fields, 0 differences;
+    - `compare_rows.sh`: 20 sets equal to `RESTORE … WITH FILE = n`, 0 differences. These are the fulls (one of
+      another database, ZSTD among them), four full + differential pairs of one file, and every set's log against
+      `fn_dump_dblog(…, n, …)`: two log backups of 1,173 and 705 records.
+  - The SQL suite passes under both layouts and under read-ahead. The C++ suite (111 binaries) passes. The MTF and
+    container fuzz corpora replay.
+- **The lane.**
+  - `generate.sh`'s positions.txt, and `compare_info.py`, `compare_rows.sh` / `.py`, `compare_catalog.py` and
+    `compare_remote.py` read it.
+  - `compare_rows.sh`'s `QUIET_SETS` / `OVERLAYS_SETS` on every version, and `sets_zstd_*` on 2025.
+  - `sets_many` (260 log backups, not committed): sets 1, 9 (straddling the hop) and 260 by `compare_info.py` and
+    their logs by `compare_rows.sh`, measured on 2025: 207 fields, 0 differences; 71, 19 and 19 records equal to
+    `fn_dump_dblog`.
+  - The oracle lane runs it on 2017-2022 on the PR.
+
+## Questions for the owner
+
+- **DQ-1 -- a differential in the same file as its full: answered (c), both (owner, 2026-12-18).** The options
+  were (a) `diff_position := n` beside `diff :=`, (b) a history alone, (c) both. A history is the importer's way;
+  `diff_position` keeps the explicit pair the scan has today. D3.
+
+## Testing (part 1)
+
+- **Fixture `sets`** (generate.sh, every version):
+  - plain media: a full, a differential, a log, a full, and another database's full;
+  - compressed media: a full, a differential, a log;
+  - striped media: a full and a differential;
+  - 2022+: `ALGORITHM = MS_XPRESS`; 2025: ZSTD.
+
+  Committed from 2025 under test/data/backup/sets/, with RESTORE HEADERONLY of every file and FILELISTONLY of every
+  position as the golden.
+- **Oracle lane:**
+  - `compare_info.py` per position;
+  - `compare_rows.sh` restores a set with `RESTORE … WITH FILE = n`, and a full and its differential in one file
+    as a pair.
+- **C++ unit tests:**
+  - the filemark list: every set placed, each walked alone with its own header (plain), each chain located from
+    its tail as walked (container);
+  - a plain file cut at a set's end: the sets before the cut; a container cut short: its first set, a later one
+    refused;
+  - a list that does not ascend: walked whole, the set by its SSET;
+  - 60 synthetic sets in 512-byte blocks (55 entries an SFMB): the full lists followed back twice to the head; a list
+    short of the head that is not full places nothing;
+  - a position past the end, and 0.
+- **SQL tests:**
+  - every function at positions 1..n;
+  - the history over the fixture's files: each set a backup, the other database's set named and left out;
+  - ATTACH with `position`.
+
+## Parts 2-5 (outlines; each measured before it is specified)
+
+- **Part 2 -- FILESTREAM, full-text and In-Memory OLTP files.** Read the disk-based tables, and refuse by name
+  only the tables stored in those files: a table with a FILESTREAM column, and a memory-optimized table. First,
+  measure what the backup holds for each file type:
+  - its FILELISTONLY row and file id;
+  - whether its pages are in the data passes, or the file is carried as a file stream;
+  - how sysschobjs / sysrowsets mark the tables stored there.
+
+  Reading FILESTREAM values and memory-optimized tables is a later spec of its own.
+- **Part 3 -- QAT_DEFLATE.** Measure the container's flag word and a block's payload in software mode on 2022. If
+  the payload is deflate (raw or zlib), decode it with DuckDB's bundled miniz; otherwise specify what it is.
+  Fixture: every form of `compression_*` under QAT_DEFLATE beside MS_XPRESS.
+- **Part 4 -- a striped set's log tail** (after spec 090's C2a merges: it reads the log through `LogRuns` /
+  `ReadLogBlockAt`, which this part changes). First, the experiment against fn_dump_dblog over a striped set:
+  - how the families cut the tail;
+  - padding sectors;
+  - a block in both families.
+
+  Then `LogTailReader` over every family, with D11's positions naming the family. Signatures go to the 090 session
+  before they change.
+- **Part 5 -- a TDE database's log** (spec 087 D9, E10; after C2a). Decrypt the log blocks under the DEK the
+  container's or the database's key unwraps, measured against fn_dump_dblog over a TDE database's full and log
+  backups. Recovery and log versions then work for TDE databases as for any other.
+
+## Tasks
+
+1. Part 1 (≈ 4 d), **done 2026-12-18** (§ Part 1 as built):
+   - D2: the filemark list, set location for plain and container families, and a set's layout;
+   - D1: `position` everywhere;
+   - D4: the history;
+   - D5: the cache key;
+   - D3 per DQ-1;
+   - the `sets` fixture, the oracle lane's FILE = n, the tests, and the docs ("What is refused", the function rows).
+2. Part 2: measure, then specify and build step 1 (≈ 1-2 d).
+3. Part 3: measure, then build (≈ 2-3 d).
+4. Part 4, after C2a (≈ 1 w).
+5. Part 5, after C2a (estimate after E10 is read again).
+
+## References
+
+- website/docs/reading/backups.md, "What is refused".
+- Spec 085 (MTF, the SSET / SFMB / ESET blocks; `mssql_backup_info`'s `position`).
+- Spec 097 (DQ-41's chain, the resync, `LocateFilemarks`).
+- Spec 090 D11 (*Storage forms*: the striped tail), D12 (the history's log versions).
+- Spec 087 D9, E10 (the TDE log).

@@ -3,7 +3,8 @@
 // A .bak is untrusted input (spec 085 § Security). The bytes are a plain family file: the strict
 // MTF walk (descriptor blocks, checksums, streams to their SPAD), the backup set's header fields
 // (TAPE / SSET / VOLB / the trailer's SCIN, SFGI and SFIN records), and the TAPE-only walk a
-// compressed container's media label takes. Every malformed input must end in a FormatError;
+// compressed container's media label takes, and (spec 101) a set of a file of several, placed by the filemark
+// list of its last block. Every malformed input must end in a FormatError;
 // any sanitizer report, signal or other exception is a real bug.
 
 #include <cstddef>
@@ -36,6 +37,26 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		auto layout = WalkMtfDataSet(file, 4096);
 		g_sink += layout.blocks.size();
 	} catch (FormatError &) {
+	}
+	// Spec 101: a file of several backup sets -- the filemark list of its last block, read whatever it says, and a
+	// later set walked alone from it (the first and a second, the input's own count past them refused).
+	for (uint32_t position = 1; position <= 3; position++) {
+		try {
+			uint32_t sets = 0;
+			auto layout = WalkMtfSet(file, position, &sets);
+			auto set = ReadBackupSet(file, layout);
+			g_sink += sets + set.backup_size;
+		} catch (FormatError &) {
+		}
+	}
+	for (const uint32_t block : {512u, 4096u}) {
+		try {
+			const auto sets = LocateMtfSets(file, block, {block, 2 * static_cast<uint64_t>(block)});
+			for (const auto &b : sets) {
+				g_sink += b.before + b.tail + b.close;
+			}
+		} catch (FormatError &) {
+		}
 	}
 	return 0;
 }

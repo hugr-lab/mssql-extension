@@ -57,7 +57,11 @@ std::vector<Column> Columns() {
 			{"database_name", LogicalType::VARCHAR},
 			{"full_files", LogicalType::LIST(LogicalType::VARCHAR)},
 			{"diff_files", LogicalType::LIST(LogicalType::VARCHAR)},
-			{"log_files", LogicalType::LIST(LogicalType::VARCHAR)}};
+			{"log_files", LogicalType::LIST(LogicalType::VARCHAR)},
+			// Spec 101 D4: which backup set of its files each backup is (RESTORE's FILE = n), beside them.
+			{"full_position", LogicalType::INTEGER},
+			{"diff_position", LogicalType::INTEGER},
+			{"log_positions", LogicalType::LIST(LogicalType::INTEGER)}};
 }
 
 Value Timestamp(const MtfDate &d) {
@@ -147,17 +151,26 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		row.push_back(Files(full.paths));
 		row.push_back(v.IsDifferential() ? Files(history->backups[v.diff].paths)
 										 : Value(LogicalType::LIST(LogicalType::VARCHAR)));
+		vector<Value> log_positions;
 		if (v.IsLog()) {
 			// Its path's files in LSN order, a striped log backup's families side by side; its own last.
 			std::vector<std::string> paths;
 			for (const auto log : v.logs) {
 				const auto &files = history->backups[log].paths;
 				paths.insert(paths.end(), files.begin(), files.end());
+				for (size_t i = 0; i < files.size(); i++) {
+					log_positions.push_back(Value::INTEGER(static_cast<int32_t>(history->backups[log].position)));
+				}
 			}
 			row.push_back(Files(paths));
 		} else {
 			row.push_back(Value(LogicalType::LIST(LogicalType::VARCHAR)));
 		}
+		row.push_back(Value::INTEGER(static_cast<int32_t>(full.position)));
+		row.push_back(v.IsDifferential() ? Value::INTEGER(static_cast<int32_t>(history->backups[v.diff].position))
+										 : Value(LogicalType::INTEGER));
+		row.push_back(v.IsLog() ? Value::LIST(LogicalType::INTEGER, std::move(log_positions))
+								: Value(LogicalType::LIST(LogicalType::INTEGER)));
 		data->rows.push_back(std::move(row));
 	}
 	return std::move(data);

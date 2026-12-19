@@ -531,14 +531,8 @@ int main() {
 		encrypted.blocks.push_back(make_block(true, 1));
 		Check(ErrorOf([&]() { BuildPageIndex(f, encrypted); }).find("encrypted") != std::string::npos,
 			  "an encrypted data stream is refused (spec 087)");
-		MtfLayout appended;
-		MtfBlock sset;
-		sset.type = "SSET";
-		appended.blocks.push_back(sset);
-		appended.blocks.push_back(make_block(false, 1));
-		appended.blocks.push_back(sset);
-		Check(ErrorOf([&]() { BuildPageIndex(f, appended); }).find("more than one backup set") != std::string::npos,
-			  "a file of appended backup sets is refused by name");
+		// Spec 101: a file of several backup sets is no refusal here any more -- the layout handed in is one set's
+		// (WalkMtfSet), each set read by its position (test_backup_mtf, mssql_backup_sets.test).
 	}
 	{
 		// The rank path (E12): file 1 of 40 pages, GAM-allocated extents 0, 2, 4 (1 holds the boot

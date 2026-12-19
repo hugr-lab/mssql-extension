@@ -123,12 +123,20 @@ uint32_t ContainerBlockSize(const std::vector<uint8_t> &tape);
 //! 4 to 64 KB; the head one block in, or two for an encrypted, stored container, whose media label is a block
 //! long). `tail` is 0 when the file has no last SFMB naming them (cut short); then the head is the first SFMB at a
 //! block boundary after the header.
+//! Spec 101 D2 (E1): a container of several sets (NOINIT) holds each as a container body of its own -- its chain, seek
+//! index, tail record and tail SFMB, its ESET's block, an SFMB -- and its last SFMB lists every filemark
+//! (LocateMtfSets): set `position`'s `head` is the filemark before it (the previous set's closing SFMB, past the
+//! first), its `tail` the one after its data. `sets` is the file's count of sets, 1 with no list; a position past them,
+//! or past the first with no list, is a FormatError naming the file.
 struct ContainerFilemarks {
 	uint32_t block_size = 0;
 	uint64_t head = 0;
 	uint64_t tail = 0;
+	uint32_t sets = 1;
+	//! Whether `sets` is the last block's list's (else the file had none: only its first set is known).
+	bool listed = false;
 };
-ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size);
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position = 1);
 
 //! The chain of `file`, one block after its head SFMB (`marks`), walked header by header (the payloads are skipped,
 //! not read). Ends at the first header whose kind is neither 0x21 nor 0x23. Every length is checked against the file

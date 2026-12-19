@@ -58,9 +58,11 @@ struct TableChangesBindData : public TableFunctionData {
 	vector<std::string> paths, diff;
 	std::string schema, table;
 	Value start, end;
-	int8_t strict_layout = -1;	// spec 097 D2: strict_layout := as given
-	std::string fuzzy;			// D11: fuzzy := as given, else the ATTACH's option; "" = the setting
-	TypeForms forms;			// spec 093 T8: geometry_as := as given, else the ATTACH's option
+	int8_t strict_layout = -1;				   // spec 097 D2: strict_layout := as given
+	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3: position := / diff_position := as given
+	bool position_given = false, diff_position_given = false;
+	std::string fuzzy;	// D11: fuzzy := as given, else the ATTACH's option; "" = the setting
+	TypeForms forms;	// spec 093 T8: geometry_as := as given, else the ATTACH's option
 	//! Spec 089 D2: `recovery :=` as given, else the ATTACH's option: both states as RESTORE ... WITH RECOVERY leaves
 	//! them, compared past the older one's W; their catalog stages (OpenedBackup::Recovered), read at bind.
 	bool recovery = false;
@@ -84,6 +86,10 @@ struct TableChangesBindData : public TableFunctionData {
 		copy->start = start;
 		copy->end = end;
 		copy->strict_layout = strict_layout;
+		copy->position = position;
+		copy->diff_position = diff_position;
+		copy->position_given = position_given;
+		copy->diff_position_given = diff_position_given;
 		copy->fuzzy = fuzzy;
 		copy->forms = forms;
 		copy->recovery = recovery;
@@ -107,7 +113,8 @@ struct TableChangesBindData : public TableFunctionData {
 		};
 		return paths == other.paths && diff == other.diff && schema == other.schema && table == other.table &&
 			   same(start, other.start) && same(end, other.end) && strict_layout == other.strict_layout &&
-			   fuzzy == other.fuzzy && forms == other.forms && recovery == other.recovery && listing == other.listing;
+			   position == other.position && diff_position == other.diff_position && fuzzy == other.fuzzy &&
+			   forms == other.forms && recovery == other.recovery && listing == other.listing;
 	}
 	//! Every EXECUTE binds again: the files are read at bind.
 	bool SupportStatementCache() const override {

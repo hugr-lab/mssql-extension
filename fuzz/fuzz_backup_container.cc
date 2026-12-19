@@ -64,16 +64,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 		g_sink += set.family_count;
 	} catch (FormatError &) {
 	}
-	for (int located = 0; located < 2; located++) {
+	// Spec 101: a later set of a container of several too, placed by the last SFMB's filemark list.
+	for (int located = 0; located < 4; located++) {
 		try {
 			BlockChain chain;
 			std::vector<SeekEntry> seek;
-			if (located) {
-				if (!OpenChainFromTail(file, LocateFilemarks(file, block_size), chain, seek)) {
+			const uint32_t position = located < 2 ? 1 : 2;
+			if (located % 2) {
+				if (!OpenChainFromTail(file, LocateFilemarks(file, block_size, position), chain, seek)) {
 					continue;
 				}
 			} else {
-				chain = WalkChain(file, LocateFilemarks(file, block_size));
+				chain = WalkChain(file, LocateFilemarks(file, block_size, position));
 				seek = ReadSeekIndex(file, chain);
 			}
 			ContainerStream stream(file, chain, decoder);

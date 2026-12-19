@@ -47,8 +47,10 @@ constexpr size_t CHUNK_PAGES = 64;
 struct ChangedTablesBindData : public TableFunctionData {
 	vector<std::string> paths, diff;
 	Value start, end;
-	int8_t strict_layout = -1;	// spec 097 D2
-	bool recovery = false;		// the call's recovery :=, else an attached name's ATTACH option
+	int8_t strict_layout = -1;				   // spec 097 D2
+	uint32_t position = 1, diff_position = 1;  // spec 101 D1 / D3
+	bool position_given = false, diff_position_given = false;
+	bool recovery = false;	// the call's recovery :=, else an attached name's ATTACH option
 
 	unique_ptr<FunctionData> Copy() const override {
 		auto copy = make_uniq<ChangedTablesBindData>();
@@ -57,6 +59,10 @@ struct ChangedTablesBindData : public TableFunctionData {
 		copy->start = start;
 		copy->end = end;
 		copy->strict_layout = strict_layout;
+		copy->position = position;
+		copy->diff_position = diff_position;
+		copy->position_given = position_given;
+		copy->diff_position_given = diff_position_given;
 		copy->recovery = recovery;
 		return std::move(copy);
 	}
@@ -66,7 +72,8 @@ struct ChangedTablesBindData : public TableFunctionData {
 			return a.IsNull() == b.IsNull() && (a.IsNull() || (a.type() == b.type() && a == b));
 		};
 		return paths == other.paths && diff == other.diff && same(start, other.start) && same(end, other.end) &&
-			   strict_layout == other.strict_layout && recovery == other.recovery;
+			   strict_layout == other.strict_layout && position == other.position &&
+			   diff_position == other.diff_position && recovery == other.recovery;
 	}
 	//! Every EXECUTE binds again: the files, and a history's versions, are read at init.
 	bool SupportStatementCache() const override {
@@ -181,7 +188,12 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->recovery = RecoveryParameterOf(context, input.named_parameters,
 										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	data->diff = DiffPathsOf(input.named_parameters, FUNCTION);
-	data->strict_layout = BackupAtOf(input.named_parameters, FUNCTION).strict_layout;
+	const auto call = BackupAtOf(input.named_parameters, FUNCTION);
+	data->strict_layout = call.strict_layout;
+	data->position = call.position;
+	data->diff_position = call.diff_position;
+	data->position_given = call.position_given;
+	data->diff_position_given = call.diff_position_given;
 	for (const auto &kv : input.named_parameters) {
 		if (kv.first == "start_version") {
 			data->start = kv.second;
@@ -682,7 +694,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
 		state->states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									  data.start, data.end, FUNCTION, false, data.strict_layout);
+									  data.start, data.end, FUNCTION, false, data.strict_layout, data.position,
+									  data.diff_position, data.position_given, data.diff_position_given);
 		if (state->states.same) {
 			state->finished = true;	 // one state: no change
 			return std::move(state);

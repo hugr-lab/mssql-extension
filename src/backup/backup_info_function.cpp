@@ -56,6 +56,8 @@ LogicalType FileType() {
 std::vector<Column> Columns() {
 	const auto LSN = LogicalType::DECIMAL(25, 0);
 	return {{"position", LogicalType::INTEGER},
+			// Spec 101 (the review of #815): how many backup sets the files hold (NOINIT appends them).
+			{"backup_sets", LogicalType::INTEGER},
 			{"backup_type", LogicalType::VARCHAR},
 			{"is_copy_only", LogicalType::BOOLEAN},
 			{"backup_set_guid", LogicalType::UUID},
@@ -227,6 +229,9 @@ std::vector<Value> InfoRow(const OpenedHeaders &opened) {
 	const Value no_int(LogicalType::INTEGER);
 	std::vector<Value> row;
 	row.push_back(Value::INTEGER(set.position));
+	// NULL when the count is not known: no filemark list in the last block, and a set may follow those read (the
+	// re-review of #815).
+	row.push_back(first.sets_known ? Value::INTEGER(static_cast<int32_t>(first.sets)) : no_int);
 	row.push_back(Value(BackupTypeName(set)));
 	row.push_back(Value::BOOLEAN(set.is_copy_only));
 	row.push_back(GuidValue(set.backup_set_guid));
@@ -410,17 +415,6 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		if (kv.first == "reread") {
 			data->reread = !kv.second.IsNull() && kv.second.GetValue<bool>();
 		}
-		if (kv.first == "position") {
-			if (kv.second.IsNull()) {
-				throw InvalidInputException("mssql_backup_info: position is NULL (the first backup set is 1)");
-			}
-			if (kv.second.GetValue<int32_t>() != 1) {
-				throw InvalidInputException(
-					"mssql_backup_info: position %s: reading a backup set other than the first (an appended set) is "
-					"not supported yet",
-					kv.second.ToString());
-			}
-		}
 	}
 	for (const auto &column : Columns()) {
 		names.emplace_back(column.name);
@@ -530,7 +524,6 @@ void RegisterBackupInfoFunction(ExtensionLoader &loader) {
 	for (const auto &argument : arguments) {
 		TableFunction f("mssql_backup_info", {argument}, Execute, Bind, Init);
 		f.projection_pushdown = true;  // D11's columns cost the log tail's read (Init)
-		f.GetSignature().AddKeywordOnly("position", LogicalType::INTEGER, Value::INTEGER(1));
 		f.GetSignature().AddKeywordOnly("reread", LogicalType::BOOLEAN, Value::BOOLEAN(false));
 		AddVersionParameters(f);
 		set.AddFunction(f);

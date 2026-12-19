@@ -2589,11 +2589,6 @@ static void AddFamilyPasses(const FamilyStream &family_stream, uint32_t family, 
 	const RandomAccess &stream = *family_stream.stream;
 	const MtfLayout &layout = *family_stream.layout;
 	uint32_t number = 0;
-	if (layout.FindAll("SSET").size() > 1) {
-		throw FormatError("backup file \"" + stream.Name() +
-						  "\" holds more than one backup set (appended with NOINIT): reading a set by position is "
-						  "not supported yet");
-	}
 	for (const auto &block : layout.blocks) {
 		if (block.type != "MSDA") {
 			continue;

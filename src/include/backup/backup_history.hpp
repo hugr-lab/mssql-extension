@@ -24,22 +24,42 @@ namespace duckdb {
 namespace mssql {
 namespace backup {
 
-//! One family file as a history reads it: its path and its header.
+//! The name a history gives a backup set of a file: its path, and its position past the first (spec 101 D4).
+inline std::string BackupSetName(const std::string &path, uint32_t position) {
+	return position == 1 ? path : path + " (position " + std::to_string(position) + ")";
+}
+
+//! One family file as a history reads it -- one backup set of it (spec 101 D4: a file of several sets is as many) --:
+//! its path, the set's position and its header.
 struct HistoryFamily {
 	std::string path;
+	uint32_t position = 1;
 	//! The file as the history read it (ByteSource's size and version tag): a version opened later is
 	//! checked against it.
 	uint64_t size = 0;
 	std::string version_tag;
 	BackupSetHeader set;
+	//! Spec 101: every set of its file was read (a refresh keeps such a file while it is unchanged; one read in part --
+	//! a set that did not read, a container whose later sets are not known -- is read again).
+	bool whole_file = true;
+
+	std::string Name() const {
+		return BackupSetName(path, position);
+	}
 };
 
-//! One backup of the history: the families of one backup set, by family sequence number.
+//! One backup of the history: the families of one backup set, by family sequence number, and its position in them
+//! (spec 101 D4: the same in every family).
 struct HistoryBackup {
 	std::vector<std::string> paths;
+	uint32_t position = 1;
 	std::vector<uint64_t> sizes;			// of `paths`
 	std::vector<std::string> version_tags;	// of `paths`
 	BackupSetHeader set;					// its first family's
+
+	std::string Name() const {
+		return BackupSetName(paths.front(), position);
+	}
 };
 
 //! A state of the database: a full backup, or a differential over it, or (spec 090 D12) a log backup's end

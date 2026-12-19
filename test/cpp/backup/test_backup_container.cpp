@@ -1239,6 +1239,43 @@ int main() {
 			  "stride, a seek entry 512 bytes off: the outputs not a whole number of blocks, nothing placed");
 	}
 
+	{
+		// Spec 101 part 1 (E1): a container of three sets (test/data/backup/sets/sets_comp.bak, SQL Server 2025, 4 KB
+		// blocks) holds each as a container body of its own; its last SFMB lists every filemark, so set k's chain is
+		// located from its own tail record, one block after the filemark before it, as a container of that set alone.
+		std::ifstream in("test/data/backup/sets/sets_comp.bak", std::ios::binary);
+		const Bytes bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		if (bytes.empty()) {
+			Check(false, "sets_comp.bak: read (run from the repository's root)");
+		} else {
+			MemoryAccess f("sets_comp.bak", bytes.data(), bytes.size());
+			uint64_t previous_tail = 0;
+			for (uint32_t p = 1; p <= 3; p++) {
+				const auto marks = LocateFilemarks(f, 4096, p);
+				BlockChain located;
+				std::vector<SeekEntry> seek;
+				const bool found = OpenChainFromTail(f, marks, located, seek);
+				const auto walked = WalkChain(f, marks);
+				Check(marks.sets == 3 && marks.head > previous_tail && marks.tail > marks.head && found &&
+						  located.start == marks.head + 4096 && walked.start == located.start &&
+						  walked.logical_size == located.logical_size && walked.end <= marks.tail,
+					  "sets_comp set " + std::to_string(p) +
+						  ": its chain one block after the filemark before it, located from its tail as walked");
+				previous_tail = marks.tail;
+			}
+			Check(ErrorOf([&]() { LocateFilemarks(f, 4096, 4); }).find("holds 3 backup sets: position 4") !=
+					  std::string::npos,
+				  "sets_comp: a position past the sets is refused, naming their count");
+			// Cut short inside its last set (being written): no list, only the first set is read.
+			MemoryAccess cut("sets_comp_cut.bak", bytes.data(), bytes.size() - 3 * 4096);
+			const auto first = LocateFilemarks(cut, 4096, 1);
+			Check(first.sets == 1 && first.head == 4096 && first.tail == 0,
+				  "sets_comp cut short: its first set, from its head");
+			Check(ErrorOf([&]() { LocateFilemarks(cut, 4096, 2); }).find("no filemark list") != std::string::npos,
+				  "sets_comp cut short: a later set is refused by name");
+		}
+	}
+
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;
 }
