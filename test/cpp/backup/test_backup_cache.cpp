@@ -800,8 +800,8 @@ int main() {
 
 			auto fails = [&](const std::string &path, uint32_t position) {
 				return con
-					.Query("SELECT * FROM mssql_backup_info('" + path + "', position := " + std::to_string(position) +
-						   ")")
+					.Query("SELECT * FROM mssql_backup_info('" + InLiteral(path) +
+						   "', position := " + std::to_string(position) + ")")
 					->HasError();
 			};
 

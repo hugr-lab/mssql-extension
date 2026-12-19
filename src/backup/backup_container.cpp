@@ -252,11 +252,8 @@ static bool IsSfmbHeader(const uint8_t *h) {
 	if (std::memcmp(h, "SFMB", 4) != 0) {
 		return false;
 	}
-	uint16_t x = 0;
-	for (size_t i = 0; i < MTF_HEADER_CHECKSUM_AT; i += 2) {
-		x ^= static_cast<uint16_t>(h[i] | (h[i + 1] << 8));
-	}
-	return x == static_cast<uint16_t>(h[MTF_HEADER_CHECKSUM_AT] | (h[MTF_HEADER_CHECKSUM_AT + 1] << 8));
+	return MtfChecksum(h, MTF_HEADER_CHECKSUM_AT) ==
+		   static_cast<uint16_t>(h[MTF_HEADER_CHECKSUM_AT] | (h[MTF_HEADER_CHECKSUM_AT + 1] << 8));
 }
 
 static bool IsSfmb(const RandomAccess &file, uint64_t at) {

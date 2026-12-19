@@ -386,12 +386,8 @@ bool ReadSsetIdentity(const uint8_t *bytes, size_t size, Guid &guid, uint32_t &p
 	if (size < GUID_AT + 16 || std::memcmp(bytes, "SSET", 4) != 0) {
 		return false;
 	}
-	uint16_t sum = 0;
-	for (size_t i = 0; i < CHECKSUM_AT; i += 2) {
-		sum ^= static_cast<uint16_t>(bytes[i] | (bytes[i + 1] << 8));
-	}
 	ByteReader r(bytes, size, "an SSET block", 0);
-	if (sum != r.U16(CHECKSUM_AT)) {
+	if (MtfChecksum(bytes, CHECKSUM_AT) != r.U16(CHECKSUM_AT)) {
 		return false;
 	}
 	guid = ReadGuid(r, GUID_AT);

@@ -487,6 +487,25 @@ int main() {
 			MemoryAccess first_cut("sets_plain_first.bak", bytes.data(), static_cast<size_t>(bounds[0].tail - mark));
 			Check(!ErrorOf([&] { ReadBackupSet(first_cut, WalkMtfSet(first_cut, 1)); }).empty(),
 				  "cut inside its first set: refused, as a file cut short was");
+			{
+				// oluies's review of #819, (1): a file walked whole (no list, one SSET, the walk ending at a block
+				// boundary) is position 1 only if its SSET says set 1 -- checked as on every other path.
+				const auto first = WalkMtfSet(file, 1);
+				const auto *sset = first.Find("SSET");
+				const size_t after = first.blocks.size() > 3 ? static_cast<size_t>(first.blocks[3].offset) : 0;
+				Bytes alone(bytes.begin(), bytes.begin() + after);
+				MemoryAccess own("sets_plain_alone.bak", alone.data(), alone.size());
+				const bool reads = after > 0 && sset && LocateMtfFileSets(own).walked_whole &&
+								   DataSetNumber(*WalkMtfSet(own, 1).Find("SSET")) == 1;
+				Bytes renumbered = alone;
+				if (sset && sset->offset + 63 < renumbered.size()) {
+					renumbered[sset->offset + 62] = 2;	// the u16 data set number, outside the checksummed 50 bytes
+				}
+				MemoryAccess other("sets_plain_renumbered.bak", renumbered.data(), renumbered.size());
+				Check(reads &&
+						  ErrorOf([&] { WalkMtfSet(other, 1); }).find("its SSET says it is set 2") != std::string::npos,
+					  "a file walked whole whose one SSET says set 2: refused for position 1");
+			}
 			// A list that does not ascend is no list: the file is walked whole, the set taken by its SSET.
 			Bytes swapped = bytes;
 			const size_t last = swapped.size() - mark;

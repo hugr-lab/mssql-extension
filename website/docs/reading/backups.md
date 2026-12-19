@@ -118,7 +118,9 @@ A history (`mssql_backup_snapshots`, `ATTACH … (history true)`, `version :=`) 
 backup of its own and pairs fulls, differentials and log backups itself; `mssql_backup_snapshots` lists each
 version's positions beside its files (`full_position`, `diff_position`, `log_positions`). A set of another database
 in the same file is left out of the history with a WARNING that names it by its path and position, and so is a set
-that does not read; the file's other sets are read. A refresh of a file appended to reads its new sets: a set read
+that does not read; the file's other sets are read. That takes the filemark list a finished file ends with: in a file
+that has none (cut short, or a set still being appended), a set whose blocks do not read hides the sets after it, and
+those are read once a refresh finds the file whole. A refresh of a file appended to reads its new sets: a set read
 before is kept when the file still holds it where it was, checked by its backup set GUID.
 `position :=` does not go beside `version :=`: a history picks the sets.
 

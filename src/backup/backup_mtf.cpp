@@ -61,8 +61,7 @@ static std::string Where(const RandomAccess &file, uint64_t offset) {
 	return "backup file \"" + file.Name() + "\" at offset " + std::to_string(offset);
 }
 
-//! XOR of the 16-bit little-endian words of `bytes` (MTF's header checksum).
-static uint16_t Xor16(const uint8_t *bytes, size_t count) {
+uint16_t MtfChecksum(const uint8_t *bytes, size_t count) {
 	uint16_t sum = 0;
 	for (size_t i = 0; i + 1 < count; i += 2) {
 		sum ^= static_cast<uint16_t>(bytes[i] | (bytes[i + 1] << 8));
@@ -94,7 +93,7 @@ static MtfStream ReadStreamHeader(const RandomAccess &file, uint64_t offset, con
 	auto bytes = ReadExact(file, offset, STREAM_HEADER, "a stream header");
 	ByteReader r(bytes.data(), bytes.size(), "an MTF stream header", offset);
 	if (!IsTypeChar(bytes[0]) || !IsTypeChar(bytes[1]) || !IsTypeChar(bytes[2]) || !IsTypeChar(bytes[3]) ||
-		Xor16(bytes.data(), 20) != r.U16(20)) {
+		MtfChecksum(bytes.data(), 20) != r.U16(20)) {
 		throw FormatError(Where(file, offset) + ": no valid stream header in the " + block +
 						  " block (its checksum or its id does not match)");
 	}
@@ -120,7 +119,7 @@ static MtfBlock ReadBlockHeader(const RandomAccess &file, uint64_t offset, bool 
 	auto common = ReadExact(file, offset, DBLK_HEADER, "a descriptor block header");
 	ByteReader r(common.data(), common.size(), "an MTF descriptor block", offset);
 	if (!IsTypeChar(common[0]) || !IsTypeChar(common[1]) || !IsTypeChar(common[2]) || !IsTypeChar(common[3]) ||
-		Xor16(common.data(), 50) != r.U16(50)) {
+		MtfChecksum(common.data(), 50) != r.U16(50)) {
 		throw FormatError(Where(file, offset) + ": no valid descriptor block where the previous one ended" +
 						  (layout.blocks.empty() ? std::string(" (not an MTF backup file?)")
 												 : " (after " + layout.blocks.back().type + ")"));
@@ -270,7 +269,7 @@ static bool ReadFilemarkList(const RandomAccess &file, uint64_t at, uint32_t blo
 	std::vector<uint8_t> h(std::min<size_t>(block_bytes, 256));
 	file.ReadAt(at, h.data(), h.size());
 	ByteReader c(h.data(), h.size(), "an SFMB", at);
-	if (std::memcmp(h.data(), "SFMB", 4) != 0 || Xor16(h.data(), 50) != c.U16(50)) {
+	if (std::memcmp(h.data(), "SFMB", 4) != 0 || MtfChecksum(h.data(), 50) != c.U16(50)) {
 		return false;
 	}
 	const uint64_t room = c.U32(SFMB_ROOM_AT);
@@ -436,8 +435,15 @@ MtfLayout WalkMtfSet(const RandomAccess &file, const MtfFileSets &sets, uint32_t
 	CheckPosition(file, sets, position);
 	if (sets.bounds.empty()) {
 		if (sets.walked_whole) {
+			// The file's one set must be set 1 by its SSET too, as on every other path (oluies's review of #819, (1));
+			// a file with no SSET at all is left to ReadBackupSet, which names it.
+			if (!sets.ssets.empty()) {
+				CheckSetNumber(file, sets.walked, position);
+			}
 			return sets.walked;
 		}
+		// Copied, not moved as a lone walk could: `sets` is located once and serves every position of the file
+		// (ReadBackupHistory opens each of a file's positions from the one it located; oluies's review of #819, (6)).
 		const MtfLayout &whole = sets.walked;
 		MtfLayout set;
 		set.has_tape = whole.has_tape;

@@ -181,6 +181,10 @@ MtfLayout WalkMtfSet(const RandomAccess &file, uint32_t position, uint32_t *sets
 std::vector<uint8_t> SsetHeaderOf(const RandomAccess &file, const MtfFileSets &sets, uint32_t position);
 //! Spec 101: the data set number of the SSET block `sset` (u16 at +62: RESTORE HEADERONLY's Position).
 uint32_t DataSetNumber(const MtfBlock &sset);
+//! MTF's header checksum: the XOR of the 16-bit little-endian words of the first `count` bytes (a descriptor block's
+//! 50, a stream header's 20), compared with the u16 stored right after them. One function, so that a reader of an
+//! SSET's identity (ReadSsetIdentity) and the walk cannot disagree on it (oluies's review of #819, (5)).
+uint16_t MtfChecksum(const uint8_t *bytes, size_t count);
 
 //! A stream's data, at most `max_bytes` of it (a FormatError when it is longer: a header stream
 //! the format keeps small, read whole).
