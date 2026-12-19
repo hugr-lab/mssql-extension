@@ -3,6 +3,7 @@
 // with, since both the scan and the remote-pushdown writer now depend on it.
 
 #include "pushdown/mssql_expression_vocabulary.hpp"
+#include "pushdown/mssql_decimal_arithmetic.hpp"
 
 #include "catalog/mssql_code_page.hpp"
 #include "catalog/mssql_column_info.hpp"
@@ -723,6 +724,21 @@ bool ArithmeticOperandRefused(const std::string &name, const std::vector<Logical
 			why = name + " on " + type.ToString() + " not pushed (overflows on the server where DuckDB says inf)";
 			return true;
 		}
+		// An integer the server has no type of the same range for (DuckDB's widening casts reach the catalog scan's
+		// filters with them, #515): HUGEINT as decimal(38,0) overflows at 10^38, not 1.7e38; USMALLINT as int never
+		// below 0. tinyint is UTINYINT's range, smallint / int / bigint DuckDB's signed ones.
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::USMALLINT:
+		case LogicalTypeId::UINTEGER:
+		case LogicalTypeId::UBIGINT:
+		case LogicalTypeId::HUGEINT:
+		case LogicalTypeId::UHUGEINT:
+			why = name + " on " + type.ToString() + " not pushed (the server computes it in another range)";
+			return true;
+		default:
+			break;
+		}
 	}
 	return false;
 }
@@ -732,18 +748,13 @@ bool DecimalArithmeticRefused(const std::string &name, const std::vector<Logical
 	if (!BothDecimal(arg_types)) {
 		return false;
 	}
-	const auto w1 = DecimalType::GetWidth(arg_types[0]);
-	const auto w2 = DecimalType::GetWidth(arg_types[1]);
-	const auto s1 = DecimalType::GetScale(arg_types[0]);
-	const auto s2 = DecimalType::GetScale(arg_types[1]);
 	// A product DuckDB caps at DECIMAL(18, s1 + s2) -- overflowing where the server's decimal(w1 + w2 + 1, …) holds
 	// the value -- is sent cast to DuckDB's type by the caller (#515, mssql_decimal_arithmetic): the same overflow.
-	// Past 38 digits the server reduces the result's SCALE, rounding the
-	// value, where DuckDB keeps it exact: decimal(19,4) * decimal(19,4) is
-	// decimal(38,7) there, DECIMAL(38,8) here (measured, PR C); the server's
-	// precision is p1 + p2 + 1 for *, max(s) + max(p - s) + 1 for + and -.
-	const auto server_precision = name == "*" ? w1 + w2 + 1 : std::max(s1, s2) + std::max(w1 - s1, w2 - s2) + 1;
-	if (server_precision > 38) {
+	// Past 38 digits the server reduces the result's SCALE, rounding the value, where DuckDB keeps it: decimal(19,4) *
+	// decimal(19,4) is decimal(38,7) there, DECIMAL(38,8) here -- but not a product of at most 6 digits of scale, nor a
+	// sum whose scale and integral part fit 38 digits (ServerKeepsScale, the rules measured over every pair). The
+	// writer reaches here with the operands it casts (DuckDB's casts of `+ -`, a constant's own digits).
+	if (!mssql::ServerKeepsScale(name, arg_types[0], arg_types[1])) {
 		why = name + " of " + arg_types[0].ToString() + " and " + arg_types[1].ToString() +
 			  " not pushed (past 38 digits the server rounds the scale)";
 		return true;
