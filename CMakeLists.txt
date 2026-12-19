@@ -324,6 +324,7 @@ set(EXTENSION_SOURCES
     src/pushdown/mssql_expression_vocabulary.cpp
     src/pushdown/mssql_vector_distance.cpp
     src/pushdown/mssql_year_range.cpp
+    src/pushdown/mssql_session_zone.cpp
     src/pushdown/mssql_node_writer.cpp
     src/pushdown/mssql_node_writer_aggregates.cpp
     src/pushdown/mssql_node_writer_from.cpp

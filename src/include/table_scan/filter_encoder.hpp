@@ -129,6 +129,11 @@ struct ExpressionEncodeContext {
 	// ClientContext; set by BuildEncodeContext and inherited by children.
 	bool division_by_zero_errors = true;
 
+	// The query's context, where the caller has one (BuildEncodeContext's planner callbacks; inherited): a
+	// datetimeoffset's year is the session TimeZone's, its bounds ICU's in this context (mssql_session_zone).
+	// Without it such a year is not pushed.
+	ClientContext *client_context = nullptr;
+
 	// Spec 080 PR 4b: when set, what every column reference stands for (see
 	// ColumnResolver); column_ids / column_names / mssql_columns are not
 	// consulted for one. Inherited by children.
@@ -192,6 +197,7 @@ struct ExpressionEncodeContext {
 		ctx.mssql_columns = mssql_columns;
 		ctx.filter_column_info = filter_column_info;
 		ctx.division_by_zero_errors = division_by_zero_errors;
+		ctx.client_context = client_context;
 		ctx.resolver = resolver;
 		ctx.widening_casts = widening_casts;
 		ctx.vector_pushdown = vector_pushdown;

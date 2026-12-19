@@ -1,0 +1,42 @@
+# name: test/sql/pushdown/datetimeoffset_year_first_statement.test
+# description: #515 -- a session's first statement reads a datetimeoffset's year through the catalog scan: binding the table loads ICU (MSSQLTableEntry::GetScanFunction) before year() binds, and the scan's filter is a range with ICU's bounds (review of #812). The sibling datetimeoffset_year_pushdown.test starts with a statement sent whole.
+# group: [pushdown]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+require-env MSSQL_TEST_RUN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS dzf (TYPE mssql, remote_pushdown false);
+
+# The years 1600 - 9000 hold the same rows in every zone, whatever the machine's.
+statement ok
+SELECT mssql_exec('dzf', 'DROP TABLE IF EXISTS dbo.dtozf; CREATE TABLE dbo.dtozf (id int NOT NULL PRIMARY KEY, dto datetimeoffset(3) NULL); INSERT INTO dbo.dtozf VALUES (1, ''1500-06-01 00:00 +00:00''), (2, ''2026-01-01 00:00 +00:00''), (3, ''2026-06-15 12:00 +02:00''), (4, ''9999-12-31 23:59 +00:00''), (5, NULL)');
+
+statement ok
+CREATE OR REPLACE MACRO dtozf_sent(pattern) AS (SELECT count(*) FROM mssql_scan('dzf', 'SELECT CAST(t.text AS nvarchar(max)) AS t FROM sys.dm_exec_cached_plans cp CROSS APPLY sys.dm_exec_sql_text(cp.plan_handle) t WHERE t.text LIKE ''%dtozf%'' AND t.text NOT LIKE ''%dm[_]exec%'' AND t.dbid = DB_ID()') WHERE t LIKE pattern);
+
+query I
+SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'icu';
+----
+false
+
+query II
+SELECT count(*), sum(id) FROM dzf.dbo.dtozf WHERE year(dto) BETWEEN 1600 AND 9000;
+----
+2	5
+
+query I
+SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'icu';
+----
+true
+
+query I
+SELECT dtozf_sent('%[dto] >= @p_ AND [dto] < @p_%') > 0;
+----
+true
+
+statement ok
+SELECT mssql_exec('dzf', 'DROP TABLE IF EXISTS dbo.dtozf');

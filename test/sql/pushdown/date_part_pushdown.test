@@ -136,7 +136,7 @@ SELECT dpq_sent('%MONTH([d27])%');
 ----
 0
 
-# A datetimeoffset's year is the session TimeZone's in DuckDB: not sent.
+# A datetimeoffset's year is the session TimeZone's in DuckDB: a range with that zone's bounds (datetimeoffset_year_pushdown.test), never the server's YEAR().
 statement ok
 SELECT dpq_free();
 
@@ -145,10 +145,10 @@ SELECT (SELECT list(id ORDER BY id) FROM dp.dbo.dpq_t WHERE year(dto) = 2026) IS
 ----
 true
 
-query I
-SELECT dpq_sent('%[dto]%>=%') + dpq_sent('%YEAR([dto])%');
+query II
+SELECT dpq_sent('%[dto]%>=%') > 0, dpq_sent('%YEAR([dto])%');
 ----
-0
+true	0
 
 # Parameters off: the bounds are literals cast to the column's type.
 statement ok

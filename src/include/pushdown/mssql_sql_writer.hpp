@@ -161,6 +161,13 @@ struct SQLWriterOptions {
 	//! and the catalog's spatial_validate ATTACH option (-1 unset).
 	ClientContext *context = nullptr;  // the resolved tables' context, alive for the rewrite
 	int8_t spatial_validate = -1;
+	//! #515: a datetimeoffset's year bounds, which are the session's (its TimeZone, Calendar,
+	//! disable_timestamptz_casts, through ICU in `context`). Not in a DML sent whole: its kept run
+	//! writes it again and cannot hand it back, so a zone changed between the two runs (a concurrent
+	//! SET GLOBAL TimeZone) would fail the statement (review of #812). The shipped path sends the
+	//! range instead: an UPDATE / DELETE's scan (ComplexFilterPushdown), a staged MERGE's condition,
+	//! an INSERT's SELECT pushed alone.
+	bool session_zone_dates = true;
 	//! DuckDB's (deprecated) error_on_division_by_zero: false makes `x % 0`
 	//! NULL here where the server raises 8134, so `%` is then not pushed.
 	bool division_by_zero_errors = true;

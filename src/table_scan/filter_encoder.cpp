@@ -1742,10 +1742,11 @@ bool FilterEncoder::EncodeSpatialPredicate(const BoundFunctionExpression &expr, 
 
 namespace {
 
-//! `year(x)` (or `date_part('year', x)`) of a date / datetime / smalldatetime / datetime2 column of the scan: the
-//! column's expression -- DuckDB's precision cast over a datetime2 stripped, as for any date part -- and its years.
-//! DuckDB's own MonotonePreimageRule already turns `year(x) <op> c` into a range for a DATE / TIMESTAMP column; what
-//! reaches here is the rest: `extract(year …)`, and a datetime2 read as TIMESTAMP_MS / TIMESTAMP_NS.
+//! `year(x)` (or `date_part('year', x)`) of a date / datetime / smalldatetime / datetime2 / datetimeoffset column of
+//! the scan: the column's expression -- DuckDB's precision cast over a datetime2 stripped, as for any date part -- and
+//! its years. DuckDB's own MonotonePreimageRule already turns `year(x) <op> c` into a range for a DATE / TIMESTAMP
+//! column; what reaches here is the rest: `extract(year …)`, a datetime2 read as TIMESTAMP_MS / TIMESTAMP_NS, and a
+//! datetimeoffset (ICU's year, which the rule does not take).
 bool YearCallOf(const Expression &expr, const ExpressionEncodeContext &ctx, const Expression *&column_expr,
 				YearColumn &column) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -1784,7 +1785,9 @@ bool YearCallOf(const Expression &expr, const ExpressionEncodeContext &ctx, cons
 		arg = &cast_child;
 	}
 	const auto *info = ColumnRefInfo(*arg, ctx);
-	if (!info || !YearColumnOf(*info, column)) {
+	// A datetimeoffset's year (ICU's, over the TIMESTAMP WITH TIME ZONE itself) is the session TimeZone's: its bounds
+	// need the query's context.
+	if (!info || !YearColumnOf(*info, ctx.client_context, column)) {
 		return false;
 	}
 	if (!rounded) {

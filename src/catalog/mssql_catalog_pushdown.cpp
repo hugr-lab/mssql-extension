@@ -305,6 +305,9 @@ bool MSSQLCatalog::WriteResolved(const QueryNode &node, mssql::WrittenQuery &out
 		}
 		options.dml_from_join = GetDmlCapabilities().update_from_join;
 		options.merge = GetDmlCapabilities().merge;
+		// No datetimeoffset year bounds, which the kept run could compute otherwise
+		// (SQLWriterOptions::session_zone_dates).
+		options.session_zone_dates = false;
 	} else {
 		// The ORDER BY rule: a SELECT's own ORDER BY that the server would order otherwise is DuckDB's, above the
 		// vehicle (WrittenQuery::sorted_in_duckdb; VehicleNodeFor).
