@@ -324,6 +324,46 @@ RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetc
 							  const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
 							  const RecoveryContext *context = nullptr);
 
+//! Where a redo stage's bytes go (RecoveryRun::Save), in order; and where they come back from (Load): exactly `size`
+//! bytes into `out`, a FormatError past the end.
+typedef std::function<void(const uint8_t *bytes, size_t size)> StageSink;
+typedef std::function<void(uint8_t *out, size_t size)> StageSource;
+
+//! Spec 090 C2b (D12): a recovery through a log map (D11), stopped after its records -- before what it does at
+//! LastLSN: the checks, the undo of the transactions open there, the render. Between the two it is a log version's
+//! redo stage: the version keeps it (Save: its pages under recovery, the PFS bits, the pages laid out, the open
+//! transactions' held records, the state that runs on across files -- `tail_ci_`, the held moves), and the next
+//! version on its path resumes from it (Load), reading only its own log backups. RecoverRecords is Redo, then Finish.
+//! `fetch`, `plan`, `grow` and `map` are the caller's, held until Finish.
+class RecoveryRun {
+public:
+	RecoveryRun(const PageFetch &fetch, const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+				const LogMap &map);
+	~RecoveryRun();
+	RecoveryRun(const RecoveryRun &) = delete;
+	RecoveryRun &operator=(const RecoveryRun &) = delete;
+
+	//! The records `next` gives before `bounds.last` redone, as RecoverRecords redoes them.
+	void Redo(const LogRecordSource &next, const TailBounds &bounds);
+	//! The state as it stands, written to `sink` (a run that has not finished).
+	void Save(const StageSink &sink) const;
+	//! The state `source` gives (Save's, of an earlier version on the same path) taken as this run's, before its own
+	//! records, as the run over the whole path has it there: each page's layout and the transactions' outcomes are
+	//! this run's map's (the records an earlier undo would have needed of a transaction that ended since dropped, and
+	//! with them the moves and kept CIs noted for its units alone). False, the run spent, when the stage is not this
+	//! run's to resume from: another plan's, or one holding state of a page `carried` names (a log backup after it
+	//! carries a copy of the page, D1, which the whole path's run redoes from) -- the caller then resumes from a stage
+	//! further down, or reads the whole path in a new run. Only on a run that has redone nothing.
+	bool Load(const StageSource &source, const std::function<bool(uint64_t key)> &carried);
+	//! What is done at LastLSN, the state returned: the run is spent.
+	RecoveredState Finish(const TailBounds &bounds);
+
+	struct Impl;
+
+private:
+	std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

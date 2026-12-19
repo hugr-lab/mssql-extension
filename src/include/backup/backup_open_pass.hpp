@@ -81,6 +81,8 @@ struct PassScanOptions {
 	//! where the cache keeps its reads, up to the end of the block it starts in. A wave waits for its
 	//! slowest range; a sliding window is a later step.
 	size_t ranges_in_flight = 0;
+	//! The map keeps its pages' headers (PassMap::pages; spec 090 C2b, a log backup's data section).
+	bool keep_pages = false;
 };
 
 //! BuildPassMap's map of the pass whose MQDA data is `length` bytes at `offset` of family file

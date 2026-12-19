@@ -6,6 +6,7 @@
 // 2026-12-18), then bl_log (no data section).
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -88,6 +89,184 @@ struct LoggedFile {
 
 bool Before(const Lsn &a, const Lsn &b) {
 	return !(b <= a);
+}
+
+bool SameLsn(const Lsn &a, const Lsn &b) {
+	return a <= b && b <= a;
+}
+
+//! Two finished recoveries the same: verdicts, pages byte for byte, the PFS bits, the pages laid out, the counts.
+std::string Differs(const RecoveredState &a, const RecoveredState &b) {
+	if (a.unrecoverable != b.unrecoverable) {
+		return "unrecoverable: " + std::to_string(a.unrecoverable.size()) + " vs " +
+			   std::to_string(b.unrecoverable.size());
+	}
+	if (a.pages.size() != b.pages.size()) {
+		return "pages: " + std::to_string(a.pages.size()) + " vs " + std::to_string(b.pages.size());
+	}
+	std::vector<uint8_t> x, y;
+	for (const auto &p : a.pages) {
+		auto q = b.pages.find(p.first);
+		if (q == b.pages.end() || p.second.Render(x) != q->second.Render(y) || x != y) {
+			return "page " + p.second.id.ToString();
+		}
+	}
+	if (a.allocated != b.allocated) {
+		return "allocated";
+	}
+	if (a.formatted.size() != b.formatted.size()) {
+		return "formatted";
+	}
+	for (const auto &f : a.formatted) {
+		auto g = b.formatted.find(f.first);
+		if (g == b.formatted.end() || g->second.size() != f.second.size()) {
+			return "formatted of unit " + std::to_string(f.first);
+		}
+		// The pages themselves, in order (review of #820: a count alone passed a resumed run with other pages).
+		for (size_t i = 0; i < f.second.size(); i++) {
+			if (!(f.second[i] == g->second[i])) {
+				return "formatted of unit " + std::to_string(f.first) + ": page " + f.second[i].ToString() + " vs " +
+					   g->second[i].ToString();
+			}
+		}
+	}
+	if (a.owner != b.owner || a.rowless != b.rowless || a.laid_out_iam != b.laid_out_iam) {
+		return "owner / layouts / IAM pages laid out";
+	}
+	if (a.laid_out_at.size() != b.laid_out_at.size()) {
+		return "laid_out_at: " + std::to_string(a.laid_out_at.size()) + " vs " + std::to_string(b.laid_out_at.size());
+	}
+	for (const auto &l : a.laid_out_at) {
+		auto m = b.laid_out_at.find(l.first);
+		if (m == b.laid_out_at.end() || !SameLsn(l.second, m->second)) {
+			return "laid_out_at of page key " + std::to_string(l.first);
+		}
+	}
+	if (a.changed_guarded != b.changed_guarded) {
+		return "the guarded units changed";
+	}
+	if (a.redone != b.redone || a.undone != b.undone || a.open_transactions != b.open_transactions) {
+		return "counts: redone " + std::to_string(a.redone) + " vs " + std::to_string(b.redone) + ", undone " +
+			   std::to_string(a.undone) + " vs " + std::to_string(b.undone) + ", open " +
+			   std::to_string(a.open_transactions) + " vs " + std::to_string(b.open_transactions);
+	}
+	return std::string();
+}
+
+//! Spec 090 C2b: a path's recovery split at every log backup -- the earlier version's run saved (its redo stage),
+//! loaded into a run of the later version, the rest redone, finished -- gives what the run over the whole path gives:
+//! pass 1 (the catalog, the allocation) and the rows' pass, both through the files' maps. `stores`: each version's
+//! pages (its path's data sections up to it over its base's), the earlier version's run reading its own, as the
+//! reader's does; `carried`, per file, the pages its data section carries.
+void SplitChecks(const std::string &name, const std::vector<const LoggedFile *> &path,
+				 const std::vector<const PageStore *> &stores, const CatalogModel &model,
+				 const std::vector<std::set<uint64_t>> &carried) {
+	std::vector<ChainFile> files;
+	for (size_t i = 0; i < path.size(); i++) {
+		ChainFile c;
+		c.stream = &path[i]->Stream();
+		c.map = &path[i]->map;
+		c.header_bytes = path[i]->header_bytes;
+		c.from = i == 0 ? Lsn() : path[i - 1]->last;
+		c.until = path[i]->last;
+		files.push_back(c);
+	}
+	auto merged = [&](size_t upto) {
+		std::vector<const LogMap *> maps;
+		std::vector<Lsn> from;
+		for (size_t i = 0; i <= upto; i++) {
+			maps.push_back(&path[i]->map);
+			from.push_back(i == 0 ? Lsn() : path[i - 1]->last);
+		}
+		return MergeChainMaps(maps, from);
+	};
+	auto bounds_of = [&](size_t upto) {
+		TailBounds b;
+		b.first = path[0]->first;
+		b.checkpoint = path[0]->headers->Set().checkpoint_lsn;
+		b.last = path[upto]->last;
+		return b;
+	};
+	auto fetch_of = [&stores](size_t upto) {
+		const PageStore *store = stores[upto];
+		return PageFetch([store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+			return whatever_allocated ? store->FetchAsCopied(file, page, out) : store->Fetch(file, page, out);
+		});
+	};
+	const std::function<void(uint64_t)> grow;
+	const size_t last = path.size() - 1;
+	const LogMap whole_map = merged(last);
+	const TailBounds whole_bounds = bounds_of(last);
+	const RecoveryPlan plans[] = {PlanCatalogRecovery(model), PlanRecovery(model)};
+	const char *names[] = {"pass 1", "the rows' pass"};
+	for (int k = 0; k < 2; k++) {
+		const RecoveryPlan &plan = plans[k];
+		std::vector<uint64_t> units;
+		for (const auto &u : plan.units) {
+			units.push_back(u.first);
+		}
+		for (const auto &d : plan.defining) {
+			units.push_back(d.first);
+		}
+		for (const auto &g : plan.guarded) {
+			units.push_back(g.first);
+		}
+		auto redo = [&](RecoveryRun &run, size_t from_file, size_t upto, const TailBounds &bounds) {
+			std::vector<ChainFile> part(files.begin() + static_cast<std::ptrdiff_t>(from_file),
+										files.begin() + static_cast<std::ptrdiff_t>(upto + 1));
+			ChainRecordCursor cursor(part, units, true);
+			run.Redo([&cursor](LogRecord &r) { return cursor.Next(r); }, bounds);
+		};
+		const PageFetch fetch = fetch_of(last);
+		RecoveryRun whole(fetch, plan, grow, whole_map);
+		redo(whole, 0, last, whole_bounds);
+		const RecoveredState expected = whole.Finish(whole_bounds);
+		for (size_t split = 0; split < last; split++) {
+			// The earlier version (the path's files up to `split`; 0, its base alone, which keeps no stage in the
+			// reader but resumes the same), its stage saved before its own undo.
+			const LogMap early_map = merged(split);
+			const PageFetch early_fetch = fetch_of(split);
+			RecoveryRun early(early_fetch, plan, grow, early_map);
+			redo(early, 0, split, bounds_of(split));
+			std::vector<uint8_t> stage;
+			early.Save([&stage](const uint8_t *b, size_t n) { stage.insert(stage.end(), b, b + n); });
+			(void)early.Finish(bounds_of(split));  // its own version finished after: the stage is before it
+			RecoveryRun later(fetch, plan, grow, whole_map);
+			size_t at = 0;
+			const bool loaded = later.Load(
+				[&stage, &at](uint8_t *out, size_t n) {
+					if (at + n > stage.size()) {
+						throw FormatError("the stage read past its end");
+					}
+					std::memcpy(out, stage.data() + at, n);
+					at += n;
+				},
+				[&](uint64_t key) {
+					for (size_t i = split + 1; i <= last; i++) {
+						if (carried[i].count(key)) {
+							return true;
+						}
+					}
+					return false;
+				});
+			if (!loaded) {
+				// A page a later log backup carries holds state in it: not resumed from (the reader reads further
+				// down, or the whole path). Not the stage of a pass whose pages no data section carries.
+				Check(false, name + ", " + names[k] + ": the stage after file " + std::to_string(split) +
+								 " is resumed from (no page of it carried later)");
+				continue;
+			}
+			redo(later, split + 1, last, whole_bounds);
+			const RecoveredState got = later.Finish(whole_bounds);
+			const std::string differs = Differs(expected, got);
+			Check(differs.empty() && at == stage.size(),
+				  name + ", " + names[k] + ": resumed from the stage after file " + std::to_string(split) + " of " +
+					  std::to_string(last) + " as over the whole path (" + std::to_string(expected.pages.size()) +
+					  " pages, " + std::to_string(expected.undone) + " undone, " +
+					  std::to_string(expected.unrecoverable.size()) + " unrecoverable, the stage " +
+					  std::to_string(stage.size()) + " bytes" + (differs.empty() ? "" : "; differs: " + differs) + ")");
+		}
+	}
 }
 
 }  // namespace
@@ -349,6 +528,217 @@ int main() {
 			v.IsLog() && stage && !(last <= stage->watermark) && base_first <= stage->watermark,
 			"a transaction open at the version's end lowers its watermark to its BEGIN, over the path's merged map: " +
 				(stage ? stage->watermark.ToDecimal() : std::string("none")) + " < " + last.ToDecimal());
+	}
+
+	{
+		std::cout << "A redo stage: a version resumed from the one before it on its path (spec 090 C2b)" << std::endl;
+		// The chain fixture's versions 2-4 (089's): chain_c00_full, then chain_c00-c02_log. T0 open across the full,
+		// committed at c01; T1 begun after c01, open at c02's end (version 4 undoes it).
+		const std::string chain = "test/data/backup/chain/";
+		LoggedFile c0(context, chain + "chain_c00_full.bak");
+		LoggedFile c1(context, chain + "chain_c00_log.trn");
+		LoggedFile c2(context, chain + "chain_c01_log.trn");
+		LoggedFile c3(context, chain + "chain_c02_log.trn");
+		auto chain_pages = OpenBackupPages(context, *c0.headers);
+		Page boot;
+		chain_pages->store->ReadLive(1, 9, boot, "the test");
+		const BootstrapTables chain_tables = ReadBootstrapTables(*chain_pages->store, ReadBootPage(boot));
+		const CatalogModel chain_model = BuildCatalogModel(*chain_pages->store, chain_tables);
+		const PageStore *chain_store = chain_pages->store.get();
+		SplitChecks("chain c00-c02", {&c0, &c1, &c2, &c3}, {chain_store, chain_store, chain_store, chain_store},
+					chain_model, std::vector<std::set<uint64_t>>(4));
+		// On to c04's log backup (the full's path, read on past c03's differential): T1, open at c02's and c03's ends,
+		// commits in c04's -- a stage before it holds T1's records, which the later end drops, and with them what was
+		// noted for T1's units alone (the moves, the kept CIs).
+		LoggedFile c4(context, chain + "chain_c03_log.trn");
+		LoggedFile c5(context, chain + "chain_c04_log.trn");
+		SplitChecks("chain c00-c04", {&c0, &c1, &c2, &c3, &c4, &c5}, std::vector<const PageStore *>(6, chain_store),
+					chain_model, std::vector<std::set<uint64_t>>(6));
+		{
+			// A stage not this run's to resume from: one holding state of a page a later log backup carries (all,
+			// here), and one of another plan -- refused, the run spent; the reader then resumes from further down or
+			// reads the whole path.
+			const RecoveryPlan pass1 = PlanCatalogRecovery(chain_model), rows = PlanRecovery(chain_model);
+			const PageFetch fetch = [chain_store](uint16_t file, uint32_t page, Page &out, bool whatever_allocated) {
+				return whatever_allocated ? chain_store->FetchAsCopied(file, page, out)
+										  : chain_store->Fetch(file, page, out);
+			};
+			const LogMap early_map = MergeChainMaps({&c0.map, &c1.map}, {Lsn(), c0.last});
+			const LogMap later_map = MergeChainMaps({&c0.map, &c1.map, &c2.map}, {Lsn(), c0.last, c1.last});
+			std::vector<ChainFile> files;
+			for (const LoggedFile *f : {&c0, &c1}) {
+				ChainFile c;
+				c.stream = &f->Stream();
+				c.map = &f->map;
+				c.header_bytes = f->header_bytes;
+				c.from = f == &c0 ? Lsn() : c0.last;
+				c.until = f->last;
+				files.push_back(c);
+			}
+			std::vector<uint64_t> units;
+			for (const auto &u : pass1.units) {
+				units.push_back(u.first);
+			}
+			TailBounds bounds;
+			bounds.first = c0.first;
+			bounds.checkpoint = c0.headers->Set().checkpoint_lsn;
+			bounds.last = c1.last;
+			RecoveryRun early(fetch, pass1, nullptr, early_map);
+			ChainRecordCursor cursor(files, units, true);
+			early.Redo([&cursor](LogRecord &r) { return cursor.Next(r); }, bounds);
+			std::vector<uint8_t> stage;
+			early.Save([&stage](const uint8_t *b, size_t n) { stage.insert(stage.end(), b, b + n); });
+			auto source = [&stage](size_t &at) {
+				return StageSource([&stage, &at](uint8_t *out, size_t n) {
+					if (at + n > stage.size()) {
+						throw FormatError("the stage read past its end");
+					}
+					std::memcpy(out, stage.data() + at, n);
+					at += n;
+				});
+			};
+			size_t at = 0;
+			RecoveryRun all_carried(fetch, pass1, nullptr, later_map);
+			const bool loaded = all_carried.Load(source(at), [](uint64_t) { return true; });
+			const std::string spent = ErrorOf([&]() { all_carried.Redo([](LogRecord &) { return false; }, bounds); });
+			Check(!loaded && !spent.empty(),
+				  "a stage holding state of a page a later log backup carries is not resumed from, the run spent: " +
+					  spent);
+			at = 0;
+			RecoveryRun other_plan(fetch, rows, nullptr, later_map);
+			Check(!other_plan.Load(source(at), [](uint64_t) { return false; }),
+				  "nor is a stage of another plan (pass 1's into the rows' pass)");
+			at = 0;
+			RecoveryRun same(fetch, pass1, nullptr, later_map);
+			Check(same.Load(source(at), [](uint64_t) { return false; }) && at == stage.size(),
+				  "the same stage, its plan's, nothing carried: resumed, read whole");
+		}
+
+		// bulk_logged: bl_full, bl_log_bulk (its data section a layer of 119 pages), bl_log; the store is the version's
+		// layers. Resumed after bl_full, a page of the stage bl_log_bulk carries is dropped (D1: its copy is where redo
+		// goes on from).
+		LoggedFile b0(context, DIR + "bl_full.bak");
+		LoggedFile b1(context, DIR + "bl_log_bulk.trn");
+		LoggedFile b2(context, DIR + "bl_log.trn");
+		auto base = OpenBackupPages(context, *b0.headers);
+		OpenPagesOptions over;
+		over.base = &base->index;
+		over.log_extents = true;
+		auto layer = OpenBackupPages(context, *b1.headers, over);
+		OpenPagesOptions over_layer = over;
+		over_layer.base = &layer->index;
+		auto top = OpenBackupPages(context, *b2.headers, over_layer);
+		std::vector<std::set<uint64_t>> carried(3);
+		size_t noted = 0;
+		for (size_t p = 0; p < layer->index.PassCount(); p++) {
+			noted += layer->index.Pass(p).map.pages.size();
+		}
+		// As the reader builds it (review of #820): every page of every extent the data section maps, a zero unit's
+		// too.
+		ForEachMappedPage(layer->index, [&carried](uint16_t file, uint32_t page) {
+			carried[1].insert(RecoveredState::PageKey(file, page));
+		});
+		// Every slot of every mapped extent (review of #820): the 119 pages with headers among them, and the zero units
+		// and pads beside them -- eight a mapped extent.
+		uint64_t extents = 0;
+		bool headed = true;
+		for (size_t p = 0; p < layer->index.PassCount(); p++) {
+			extents += layer->index.Pass(p).map.ExtentCount();
+			for (const CarriedPage &c : layer->index.Pass(p).map.pages) {
+				headed = headed && carried[1].count(RecoveredState::PageKey(c.file, c.page));
+			}
+		}
+		Check(headed && carried[1].size() == 8 * extents && carried[1].size() > noted,
+			  "the carried set holds every page of every extent the data section maps: " +
+				  std::to_string(carried[1].size()) + " pages of " + std::to_string(extents) + " extents, " +
+				  std::to_string(noted) + " with headers");
+		Check(noted == 119, "the data section's pages keep their headers from its mapping (review of #814): " +
+								std::to_string(noted) + " of 119");
+		top->store->ReadLive(1, 9, boot, "the test");
+		const BootstrapTables bl_tables = ReadBootstrapTables(*top->store, ReadBootPage(boot));
+		const CatalogModel bl_model = BuildCatalogModel(*top->store, bl_tables);
+		SplitChecks("bulk_logged", {&b0, &b1, &b2}, {base->store.get(), layer->store.get(), top->store.get()}, bl_model,
+					carried);
+	}
+
+	{
+		// Spec 090 C2b (review of #814): a cached log entry built over another entry of the same files below -- its
+		// base evicted from the opened-file cache and opened again -- is taken over with its chain, not built again
+		// (which read its log again and kept a second chain). A DuckDB of its own: its cache holds this chain alone.
+		DuckDB own(nullptr);
+		RegisterMSSQLSettings(DBConfig::GetConfig(*own.instance));
+		Connection own_con(own);
+		auto &own_context = *own_con.context;
+		auto history = ReadBackupHistory(own_context, {DIR + "*.[bt][ar][kn]"});
+		history.logs_readable = true;
+		const auto &v = history.versions.back();
+		LogSteps logs;
+		for (size_t step : v.logs) {
+			logs.push_back({history.backups[step].paths, history.backups[step].position});
+		}
+		auto open = [&]() {
+			return OpenAttachedBackup(own_context, "bl", history.backups[v.full].paths, nullptr, nullptr, {}, false,
+									  false, true, false, history.backups[v.full].position, 1, logs);
+		};
+		auto first = open();
+		const OpenedBackup *top = first->backup.get();
+		const OpenedBackup *full_entry = top->Base()->Base().get();
+		const auto stage = top->RedoStage();
+		// The full's entry let go from the cache (its key: the full opened as a statement opens it), the log entries
+		// kept.
+		const std::string full_key = OpenBackup(own_context, history.backups[v.full].paths).cache_key;
+		auto &cache = ObjectCache::GetObjectCache(own_context);
+		Check(!full_key.empty() && cache.Get<OpenedBackup>(full_key).get() == full_entry,
+			  "the full's entry is cached under the key a statement opens it by");
+		cache.Delete(full_key);
+		auto second = open();
+		Check(
+			second->backup.get() == top && second->backup->Base()->Base().get() == full_entry &&
+				second->backup->RedoStage() == stage && stage,
+			"a log entry over a base opened again takes its cached chain over: the same entries, its redo stage kept");
+		Check(cache.Get<OpenedBackup>(full_key).get() == full_entry, "and the base taken over is the cache's again");
+	}
+	{
+		// The same over a differential (chain's version 8: c03's differential over c00's full, then c04's and c05's log
+		// backups): the overlay's entry let go, the log entries taken over with it, the full shared below.
+		DuckDB own(nullptr);
+		RegisterMSSQLSettings(DBConfig::GetConfig(*own.instance));
+		Connection own_con(own);
+		auto &own_context = *own_con.context;
+		auto history = ReadBackupHistory(own_context, {"test/data/backup/chain/chain_c*.[bt][ar][kn]"});
+		history.logs_readable = true;
+		const auto &v = history.versions[7];
+		LogSteps logs;
+		for (size_t step : v.logs) {
+			logs.push_back({history.backups[step].paths, history.backups[step].position});
+		}
+		const auto &full_paths = history.backups[v.full].paths;
+		const auto &diff_paths = history.backups[v.diff].paths;
+		auto open = [&]() {
+			return OpenAttachedBackup(own_context, "ch", full_paths, nullptr, nullptr, diff_paths, false, false, true,
+									  false, history.backups[v.full].position, history.backups[v.diff].position, logs);
+		};
+		auto first = open();
+		const OpenedBackup *top = first->backup.get();
+		const OpenedBackup *bottom = top;
+		while (bottom->IsLogVersion()) {
+			bottom = bottom->Base().get();
+		}
+		const OpenedBackup *full_entry = bottom->Base().get();
+		const std::string overlay_key = OpenBackup(own_context, full_paths, diff_paths).cache_key;
+		auto &cache = ObjectCache::GetObjectCache(own_context);
+		Check(v.IsLog() && v.IsDifferential() && logs.size() == 2 && !overlay_key.empty() &&
+				  cache.Get<OpenedBackup>(overlay_key).get() == bottom,
+			  "a log version over a differential: its overlay's entry cached under the key a statement opens it by");
+		cache.Delete(overlay_key);
+		auto second = open();
+		const OpenedBackup *bottom2 = second->backup.get();
+		while (bottom2->IsLogVersion()) {
+			bottom2 = bottom2->Base().get();
+		}
+		Check(second->backup.get() == top && bottom2 == bottom && bottom2->Base().get() == full_entry &&
+				  cache.Get<OpenedBackup>(overlay_key).get() == bottom,
+			  "its overlay opened again: the cached chain taken over, the overlay the cache's again, the full shared");
 	}
 
 	if (failures) {

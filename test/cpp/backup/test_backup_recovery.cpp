@@ -1780,6 +1780,144 @@ static void RecoveryChecks() {
 	}
 }
 
+// Spec 090 C2b (review of #820): a redo stage whose run gave a unit up on a page's copy, no state of the page made, is
+// not resumed from when a later log backup carries the page -- the whole path's run, over that copy, may not give it
+// up --; with nothing carried it is, the unit given up as before.
+static void StageFailedCopyChecks() {
+	std::cout << "Redo stages: a unit given up on a page's copy, with no state of the page" << std::endl;
+	RecoveryPlan plan;
+	plan.units[UNIT].table = "dbo.t";
+	// Page 100's copy is another unit's: UNIT's MODIFY_ROW on it gives UNIT up, and no state of the page is made.
+	RecoveredPage other = RecoveredPage::Formatted(PagePointer{100, 1}, OTHER_UNIT, 1, Lsn());
+	other.slots = {IntRow(1)};
+	const std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 100), CopyOf(other, 1)}};
+	const PageFetch fetch = [&copies](uint16_t file, uint32_t page, Page &out, bool) {
+		auto it = copies.find(RecoveredState::PageKey(file, page));
+		if (it == copies.end()) {
+			return PageState::NotLive;
+		}
+		out = it->second;
+		return PageState::Present;
+	};
+	BuiltTail tail;
+	tail.Add(5, Row(log_op::MODIFY_ROW, 0x01, 0, {Bytes(4, 0), Bytes(4, 1)}, 4, 4), 0);
+	size_t i = 0;
+	const LogRecordSource next = [&tail, &i](LogRecord &r) {
+		if (i == tail.records.size()) {
+			return false;
+		}
+		BuiltRecord &b = tail.records[i++];
+		r = b.record;
+		r.bytes = b.bytes.data();
+		r.length = static_cast<uint16_t>(b.bytes.size());
+		return true;
+	};
+	TailBounds bounds;
+	bounds.first = bounds.last = At(100000);
+	const LogMap map;
+	RecoveryRun early(fetch, plan, nullptr, map);
+	early.Redo(next, bounds);
+	std::vector<uint8_t> stage;
+	early.Save([&stage](const uint8_t *b, size_t n) { stage.insert(stage.end(), b, b + n); });
+	const RecoveredState alone = early.Finish(bounds);
+	Check(alone.unrecoverable.count(UNIT) && alone.pages.empty(),
+		  "a record on a page whose copy is another unit's gives its unit up, no state of the page kept");
+	auto source = [&stage](size_t &at) {
+		return StageSource([&stage, &at](uint8_t *out, size_t n) {
+			if (at + n > stage.size()) {
+				throw FormatError("the stage read past its end");
+			}
+			std::memcpy(out, stage.data() + at, n);
+			at += n;
+		});
+	};
+	const uint64_t key = RecoveredState::PageKey(1, 100);
+	size_t at = 0;
+	RecoveryRun carried(fetch, plan, nullptr, map);
+	Check(!carried.Load(source(at), [key](uint64_t k) { return k == key; }),
+		  "not resumed from when a later log backup carries the page the unit was given up on");
+	at = 0;
+	RecoveryRun resumed(fetch, plan, nullptr, map);
+	const bool loaded = resumed.Load(source(at), [](uint64_t) { return false; });
+	Check(loaded && at == stage.size() && resumed.Finish(bounds).unrecoverable.count(UNIT),
+		  "resumed from with nothing carried, the unit given up as the run before it gave it up");
+	// The page's liveness was read from PFS 1:1 and GAM / SGAM 1:2 / 1:3 (its copy fetched as live): a later log
+	// backup carrying one of them -- a BULK_LOGGED one carries its interval's -- changes what the whole path's run
+	// fetches; another page carried does not.
+	for (uint32_t allocation : {1u, 2u, 3u}) {
+		at = 0;
+		RecoveryRun over(fetch, plan, nullptr, map);
+		Check(!over.Load(source(at), [allocation](uint64_t k) { return k == RecoveredState::PageKey(1, allocation); }),
+			  "not resumed from when a later log backup carries allocation page 1:" + std::to_string(allocation) +
+				  ", which the stage's liveness was read from");
+	}
+	at = 0;
+	RecoveryRun unrelated(fetch, plan, nullptr, map);
+	Check(unrelated.Load(source(at), [](uint64_t k) { return k == RecoveredState::PageKey(1, 8100); }),
+		  "resumed from when a later log backup carries a page of another PFS interval");
+
+	// A copy that does not read (its slot count past a page): the unit given up, no state; and an IAM record on a page
+	// that is not an IAM page (pass 1): its unit given up, no state. Each page's key kept for Load.
+	auto refused = [&](const RecoveryPlan &p, const std::map<uint64_t, Page> &pages, BuiltTail &t, uint32_t page,
+					   const std::string &what) {
+		const PageFetch f = [&pages](uint16_t file, uint32_t id, Page &out, bool) {
+			auto it = pages.find(RecoveredState::PageKey(file, id));
+			if (it == pages.end()) {
+				return PageState::NotLive;
+			}
+			out = it->second;
+			return PageState::Present;
+		};
+		size_t n = 0;
+		const LogRecordSource records = [&t, &n](LogRecord &r) {
+			if (n == t.records.size()) {
+				return false;
+			}
+			BuiltRecord &b = t.records[n++];
+			r = b.record;
+			r.bytes = b.bytes.data();
+			r.length = static_cast<uint16_t>(b.bytes.size());
+			return true;
+		};
+		RecoveryRun run(f, p, nullptr, map);
+		run.Redo(records, bounds);
+		std::vector<uint8_t> saved;
+		run.Save([&saved](const uint8_t *b, size_t len) { saved.insert(saved.end(), b, b + len); });
+		const RecoveredState done = run.Finish(bounds);
+		size_t from = 0;
+		RecoveryRun again(f, p, nullptr, map);
+		const bool taken = again.Load(StageSource([&saved, &from](uint8_t *out, size_t len) {
+										  if (from + len > saved.size()) {
+											  throw FormatError("the stage read past its end");
+										  }
+										  std::memcpy(out, saved.data() + from, len);
+										  from += len;
+									  }),
+									  [page](uint64_t k) { return k == RecoveredState::PageKey(1, page); });
+		Check(done.unrecoverable.count(UNIT) && done.pages.empty() && !taken,
+			  what + ": its unit given up with no state, the stage not resumed from when the page is carried");
+	};
+	Page unreadable = CopyOf(DataPage({IntRow(1)}), 1);
+	unreadable.header.slot_count = 5000;
+	BuiltTail on_unreadable;
+	on_unreadable.Add(5, Row(log_op::MODIFY_ROW, 0x01, 0, {Bytes(4, 0), Bytes(4, 1)}, 4, 4), 0);
+	refused(plan, {{RecoveredState::PageKey(1, 100), unreadable}}, on_unreadable, 100, "a copy that does not read");
+	RecoveryPlan pass1;
+	pass1.allocation = true;
+	pass1.units[UNIT].table = "dbo.t";
+	BuiltRecord bits = Row(log_op::SET_BITS, 0x0a, 1, {});
+	bits.bytes.resize(std::max<size_t>(bits.bytes.size(), 56), 0);
+	Put16(bits.bytes, 48, 32);
+	Put16(bits.bytes, 50, 1);
+	Put16(bits.bytes, 52, 1);
+	bits.record.page = 200;
+	bits.record.fixed_length = 54;
+	BuiltTail on_data;
+	on_data.Add(5, std::move(bits), 0);
+	refused(pass1, {{RecoveredState::PageKey(1, 200), CopyOf(DataPage({IntRow(1)}), 1)}}, on_data, 200,
+			"an IAM record on a page that is not an IAM page");
+}
+
 // Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end
 // a transaction RESTORE rolls back, a FORMAT_PAGE there move a page's owner.
 static void MapBoundChecks() {
@@ -3100,6 +3238,7 @@ int main() {
 
 	RecordChecks();
 	RecoveryChecks();
+	StageFailedCopyChecks();
 	MapBoundChecks();
 	KeyChecks();
 	RowCompressionChecks();

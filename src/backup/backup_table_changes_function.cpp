@@ -240,8 +240,8 @@ void OpenChangesStates(ClientContext &context, TableChangesBindData &data) {
 	try {
 		data.states = OpenTwoStates(context, std::vector<std::string>(data.paths.begin(), data.paths.end()),
 									std::vector<std::string>(data.diff.begin(), data.diff.end()), data.start, data.end,
-									data.function, true, data.strict_layout, data.position, data.diff_position,
-									data.position_given, data.diff_position_given);
+									data.function, true, data.recovery, data.strict_layout, data.position,
+									data.diff_position, data.position_given, data.diff_position_given);
 		if (data.recovery) {
 			RecoverStates(context, data);
 		}

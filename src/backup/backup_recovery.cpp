@@ -94,6 +94,8 @@ bool IsIgnoredContext(uint8_t c) {
 constexpr size_t MAX_RECORD_BYTES = PAGE_SIZE - PAGE_HEADER_SIZE - 2;
 // The pages of a PFS interval.
 constexpr uint32_t PFS_INTERVAL_PAGES = 8088;
+// The pages of a GAM interval (its GAM page first, its SGAM page after it; pages 2 and 3 of the first).
+constexpr uint32_t GAM_INTERVAL_PAGES = 511232;
 
 bool Less(const Lsn &a, const Lsn &b) {
 	return !(b <= a);
@@ -202,6 +204,96 @@ struct HeldRecord {
 	}
 };
 
+// Spec 090 C2b: a redo stage's bytes (RecoveryRun::Save), handed to the sink a buffer at a time; read back in the same
+// order (Load). Values in the host's byte order: a stage is read back by the process that wrote it.
+class StageWriter {
+public:
+	explicit StageWriter(const StageSink &sink) : sink_(sink) {
+		buffer_.reserve(BUFFER);
+	}
+	void Raw(const void *data, size_t size) {
+		const uint8_t *p = static_cast<const uint8_t *>(data);
+		while (size) {
+			const size_t n = std::min(size, BUFFER - buffer_.size());
+			buffer_.insert(buffer_.end(), p, p + n);
+			p += n;
+			size -= n;
+			if (buffer_.size() == BUFFER) {
+				Flush();
+			}
+		}
+	}
+	template <class T>
+	void Put(T v) {
+		static_assert(std::is_arithmetic<T>::value, "a stage's value is a number");
+		Raw(&v, sizeof(v));
+	}
+	void Str(const std::string &v) {
+		Put<uint64_t>(v.size());
+		Raw(v.data(), v.size());
+	}
+	void PutLsn(const Lsn &v) {
+		Put(v.vlf);
+		Put(v.block);
+		Put(v.slot);
+	}
+	void Flush() {
+		if (!buffer_.empty()) {
+			sink_(buffer_.data(), buffer_.size());
+			buffer_.clear();
+		}
+	}
+
+private:
+	static constexpr size_t BUFFER = 64 << 10;
+	const StageSink &sink_;
+	std::vector<uint8_t> buffer_;
+};
+
+class StageReader {
+public:
+	explicit StageReader(const StageSource &source) : source_(source) {}
+	void Raw(void *out, size_t size) {
+		if (size) {
+			source_(static_cast<uint8_t *>(out), size);
+		}
+	}
+	template <class T>
+	T Get() {
+		static_assert(std::is_arithmetic<T>::value, "a stage's value is a number");
+		T v;
+		Raw(&v, sizeof(v));
+		return v;
+	}
+	// A count or a length: bounded, so a damaged stage fails by name rather than allocating without end.
+	uint64_t Count() {
+		const uint64_t n = Get<uint64_t>();
+		if (n > (uint64_t(1) << 40)) {
+			throw FormatError("backup: a redo stage that does not read (a count of " + std::to_string(n) + ")");
+		}
+		return n;
+	}
+	std::string Str() {
+		std::string v(static_cast<size_t>(Count()), '\0');
+		Raw(&v[0], v.size());
+		return v;
+	}
+	Lsn GetLsn() {
+		Lsn v;
+		v.vlf = Get<uint32_t>();
+		v.block = Get<uint32_t>();
+		v.slot = Get<uint16_t>();
+		return v;
+	}
+
+private:
+	const StageSource &source_;
+};
+
+// What a redo stage begins and ends with, and its form's version: a stage of another form is not read.
+constexpr uint32_t STAGE_MAGIC = 0x53324332;  // "2C2S"
+constexpr uint32_t STAGE_FORM = 2;
+
 class Recovery {
 	friend void backup::RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit);
 	friend void backup::UndoRowRecord(RecoveredPage &page, const LogRecord &r);
@@ -265,20 +357,24 @@ public:
 	}
 
 	RecoveredState Run(const LogRecordSource &next, const TailBounds &bounds) {
+		Redo(next, bounds);
+		return Finish(bounds);
+	}
+
+	// The records of `next` before `bounds.last` redone; what is done at LastLSN is Finish's. Spec 090 C2b: a log
+	// version's redo stage is the state between the two (Save, Load).
+	void Redo(const LogRecordSource &next, const TailBounds &bounds) {
 		LogRecord r;
 		uint64_t seen = 0;
-		Lsn reached;
-		uint16_t reached_block_size = 0;
-		bool saw_checkpoint = false;
 		while (next(r)) {
 			if (!Less(r.lsn, bounds.last)) {
 				break;	// what RESTORE stops at: the backup's LastLSN
 			}
-			reached = r.lsn;
+			reached_ = r.lsn;
 			failing_now_ = r.lsn;  // a unit given up now gives up its redo from here on (Skipped)
 			failing_from_ = &failing_now_;
-			reached_block_size = r.block_size;
-			saw_checkpoint = saw_checkpoint || (r.lsn <= bounds.checkpoint && bounds.checkpoint <= r.lsn);
+			reached_block_size_ = r.block_size;
+			saw_checkpoint_ = saw_checkpoint_ || (r.lsn <= bounds.checkpoint && bounds.checkpoint <= r.lsn);
 			if (r.op == ROOT_CHANGE && r.has_allocation_unit && r.has_page && r.has_slot && IsDataContext(r.context)) {
 				auto u = units_.find(r.allocation_unit);
 				if (u != units_.end() && !RootChangeAsModify(r, u->second)) {
@@ -350,18 +446,25 @@ public:
 				Grow();
 			}
 		}
+		failing_from_ = nullptr;
+	}
+
+	// What is done at LastLSN, after the records: the tail's checks, the split moves judged, the transactions open
+	// there undone, the pages rendered.
+	RecoveredState Finish(const TailBounds &bounds) {
 		failing_from_ = nullptr;  // what is given up from here on was given up after the heap's redo
+		const Lsn &reached = reached_;
 		// A tail not read whole would recover a state RESTORE never gives (a transaction committed past where it stops
 		// undone): refused, as SummarizeLogTail refuses it for D11's status (review of #591).
 		// Spec 090 D11: through a map, its own pass checked it (SummarizeLogTail).
 		if (!map_ && !bounds.checkpoint.IsZero() && bounds.first <= bounds.checkpoint &&
-			!(bounds.last <= bounds.checkpoint) && !saw_checkpoint) {
+			!(bounds.last <= bounds.checkpoint) && !saw_checkpoint_) {
 			throw FormatError("backup: the log tail (" + bounds.first.ToDecimal() + " to " + bounds.last.ToDecimal() +
 							  ") holds no record at its CheckpointLSN " + bounds.checkpoint.ToDecimal() +
 							  ": it is not read whole, so it is not recovered");
 		}
 		if (!map_ && !bounds.last.IsZero() && !(bounds.last <= bounds.first) &&
-			(reached.IsZero() || !TailReachesLast(reached, reached_block_size, bounds.last))) {
+			(reached.IsZero() || !TailReachesLast(reached, reached_block_size_, bounds.last))) {
 			throw FormatError("backup: the log tail (" + bounds.first.ToDecimal() + " to " + bounds.last.ToDecimal() +
 							  ") ends at " +
 							  (reached.IsZero() ? std::string("no record") : "the record " + reached.ToDecimal()) +
@@ -515,7 +618,440 @@ public:
 		return std::move(state_);
 	}
 
+	// Spec 090 C2b: the state after Redo, as a redo stage (RecoveryRun::Save). Each page's layout is not written: a
+	// run through a map takes it from its map (the constructor), and the run that loads the stage has its own.
+	void Save(const StageSink &sink) const {
+		StageWriter w(sink);
+		w.Put(STAGE_MAGIC);
+		w.Put(STAGE_FORM);
+		w.Put(PlanPrint());
+		w.Put<uint64_t>(state_.pages.size());
+		for (const auto &e : state_.pages) {
+			const RecoveredPage &p = e.second;
+			w.Put(e.first);
+			w.Put(p.id.page);
+			w.Put(p.id.file);
+			w.Raw(p.header.data(), p.header.size());
+			w.Put<uint64_t>(p.slots.size());
+			for (const auto &slot : p.slots) {
+				w.Str(slot);
+			}
+			w.PutLsn(p.lsn);
+			w.Put(p.allocation_unit);
+			w.Put<uint8_t>((p.formatted ? 1 : 0) | (p.cd ? 2 : 0) | (p.paged ? 4 : 0));
+			w.Str(p.ci);
+		}
+		w.Put<uint64_t>(state_.allocated.size());
+		for (const auto &e : state_.allocated) {
+			w.Put(e.first);
+			w.Put<uint8_t>(e.second ? 1 : 0);
+		}
+		w.Put<uint64_t>(state_.formatted.size());
+		for (const auto &e : state_.formatted) {
+			w.Put(e.first);
+			w.Put<uint64_t>(e.second.size());
+			for (const auto &p : e.second) {
+				w.Put(p.page);
+				w.Put(p.file);
+			}
+		}
+		SaveSet(w, state_.laid_out_iam);
+		SaveSet(w, state_.changed_guarded);
+		w.Put<uint64_t>(state_.unrecoverable.size());
+		for (const auto &e : state_.unrecoverable) {
+			w.Put(e.first);
+			w.Str(e.second);
+		}
+		w.Put(state_.redone);
+		w.Put(state_.undone);
+		w.Put<uint64_t>(state_.open_transactions);
+		SaveSet(w, judged_);
+		SaveSet(w, splits_);
+		SaveSet(w, begun_);
+		for (const auto *m : {&unundoable_, &unbegun_}) {
+			w.Put<uint64_t>(m->size());
+			for (const auto &t : *m) {
+				w.Put(t.first);
+				w.Put<uint64_t>(t.second.size());
+				for (const auto &u : t.second) {
+					w.Put(u.first);
+					w.PutLsn(u.second);
+				}
+			}
+		}
+		for (const auto *m : {&split_moves_, &held_}) {
+			w.Put<uint64_t>(m->size());
+			for (const auto &t : *m) {
+				w.Put(t.first);
+				w.Put<uint64_t>(t.second.size());
+				for (const auto &h : t.second) {
+					SaveHeld(w, h);
+				}
+			}
+		}
+		w.Put<uint64_t>(unbased_.size());
+		for (const auto &e : unbased_) {
+			w.Put(e.first);
+			w.Put(e.second);
+		}
+		w.Put<uint64_t>(moved_.size());
+		for (const auto &u : moved_) {
+			w.Put(u.first);
+			w.Put<uint64_t>(u.second.size());
+			for (const auto &k : u.second) {
+				w.Str(k.first);
+				w.Put<uint64_t>(k.second.size());
+				for (const auto &m : k.second) {
+					w.Put(m.page);
+					w.PutLsn(m.at);
+				}
+			}
+		}
+		w.Put<uint64_t>(tail_ci_.size());
+		for (const auto &e : tail_ci_) {
+			w.Put(e.first);
+			w.Str(e.second.ci);
+			w.Put(e.second.unit);
+			w.PutLsn(e.second.since);
+		}
+		SaveSet(w, copies_read_);
+		SaveSet(w, pfs_read_);
+		SaveSet(w, gam_read_);
+		w.Put<uint64_t>(failed_from_.size());
+		for (const auto &e : failed_from_) {
+			w.Put(e.first);
+			w.PutLsn(e.second);
+		}
+		w.Put(formatted_entries_);
+		w.PutLsn(reached_);
+		w.Put(reached_block_size_);
+		w.Put<uint8_t>(saw_checkpoint_ ? 1 : 0);
+		w.Put(STAGE_MAGIC);
+		w.Flush();
+	}
+
+	// Spec 090 C2b: a redo stage of an earlier version on this run's path taken as its state (RecoveryRun::Load),
+	// before any record of its own: the state a run over the whole path has there, under this run's map, whose end is
+	// later.
+	// - A transaction that ended since is no undo's: its held records dropped, its DELETE_SPLITs and its changes with
+	// no
+	//   BEGIN no failure. The units held for are those of the records kept, and a split's move and a page's kept CI
+	//   are kept from the first held record of their unit on: the whole path's run notes them from there (NoteMoves,
+	//   NoteTailCi), the earlier run from its own first, which a transaction ended since may have made earlier.
+	// - Each page's layout is this run's map's (the constructor's), never the stage's.
+	// False, the run spent, when the stage is not this run's to resume from: another plan's, or one holding state of a
+	// page `carried` names -- a log backup after it carries a copy of the page, as new as any state of it before (D1),
+	// which the whole path's run redoes from: what the stage did over the older copy (a redo counted, a unit given
+	// up) would not be undone by dropping its state. The caller then resumes from a stage further down, or reads the
+	// whole path.
+	bool Load(const StageSource &source, const std::function<bool(uint64_t)> &carried) {
+		if (!map_ || !state_.pages.empty() || state_.redone) {
+			throw std::logic_error("backup: a redo stage loaded into a run without a map, or one that has redone");
+		}
+		StageReader in(source);
+		if (in.Get<uint32_t>() != STAGE_MAGIC || in.Get<uint32_t>() != STAGE_FORM) {
+			throw FormatError("backup: a redo stage of another form");
+		}
+		if (in.Get<uint64_t>() != PlanPrint()) {
+			return false;
+		}
+		uint64_t entries = 0;
+		auto tick = [this, &entries]() {
+			if (++entries % 4096 == 0) {
+				Grow();	 // reserved as it is read, as Redo reserves as it grows
+			}
+		};
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t key = in.Get<uint64_t>();
+			RecoveredPage p;
+			p.id.page = in.Get<uint32_t>();
+			p.id.file = in.Get<uint16_t>();
+			in.Raw(p.header.data(), p.header.size());
+			p.slots.resize(static_cast<size_t>(in.Count()));
+			for (auto &slot : p.slots) {
+				slot = in.Str();
+			}
+			p.lsn = in.GetLsn();
+			p.allocation_unit = in.Get<uint64_t>();
+			const uint8_t flags = in.Get<uint8_t>();
+			p.formatted = (flags & 1) != 0;
+			p.cd = (flags & 2) != 0;
+			p.paged = (flags & 4) != 0;
+			p.ci = in.Str();
+			if (carried(key)) {
+				return false;
+			}
+			pages_bytes_ += p.MemoryBytes();
+			state_.pages[key] = std::move(p);
+			tick();
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t key = in.Get<uint64_t>();
+			state_.allocated[key] = in.Get<uint8_t>() != 0;
+			tick();
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			auto &pages = state_.formatted[in.Get<uint64_t>()];
+			pages.resize(static_cast<size_t>(in.Count()));
+			for (auto &p : pages) {
+				p.page = in.Get<uint32_t>();
+				p.file = in.Get<uint16_t>();
+			}
+			tick();
+		}
+		LoadSet(in, state_.laid_out_iam);
+		LoadSet(in, state_.changed_guarded);
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t unit = in.Get<uint64_t>();
+			state_.unrecoverable[unit] = in.Str();
+		}
+		state_.redone = in.Get<uint64_t>();
+		state_.undone = in.Get<uint64_t>();
+		state_.open_transactions = static_cast<size_t>(in.Get<uint64_t>());
+		LoadSet(in, judged_);
+		LoadSet(in, splits_);
+		LoadSet(in, begun_);
+		for (auto *m : {&unundoable_, &unbegun_}) {
+			for (uint64_t n = in.Count(); n; n--) {
+				auto &units = (*m)[in.Get<uint64_t>()];
+				for (uint64_t k = in.Count(); k; k--) {
+					const uint64_t unit = in.Get<uint64_t>();
+					units[unit] = in.GetLsn();
+				}
+			}
+		}
+		for (auto *m : {&split_moves_, &held_}) {
+			for (uint64_t n = in.Count(); n; n--) {
+				const uint64_t transaction = in.Get<uint64_t>();
+				// A transaction that ended since is no undo's (pruned below): its held records read past, never
+				// kept (review of #820).
+				std::vector<HeldRecord> *records =
+					m == &held_ && !BegunOpen(transaction) ? nullptr : &(*m)[transaction];
+				for (uint64_t k = in.Count(); k; k--) {
+					HeldRecord h = LoadHeld(in);
+					tick();
+					if (records) {
+						held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+						records->push_back(std::move(h));
+					}
+				}
+			}
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t key = in.Get<uint64_t>();
+			unbased_.emplace(key, in.Get<uint64_t>());
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			auto &keys = moved_[in.Get<uint64_t>()];
+			for (uint64_t k = in.Count(); k; k--) {
+				auto &pages = keys[in.Str()];
+				pages.resize(static_cast<size_t>(in.Count()));
+				for (auto &m : pages) {
+					m.page = in.Get<uint64_t>();
+					m.at = in.GetLsn();
+				}
+				tick();
+			}
+		}
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t key = in.Get<uint64_t>();
+			TailCi &e = tail_ci_[key];
+			e.ci = in.Str();
+			e.unit = in.Get<uint64_t>();
+			e.since = in.GetLsn();
+		}
+		LoadSet(in, copies_read_);
+		LoadSet(in, pfs_read_);
+		LoadSet(in, gam_read_);
+		for (uint64_t n = in.Count(); n; n--) {
+			const uint64_t unit = in.Get<uint64_t>();
+			failed_from_[unit] = in.GetLsn();
+		}
+		formatted_entries_ = in.Get<uint64_t>();
+		reached_ = in.GetLsn();
+		reached_block_size_ = in.Get<uint16_t>();
+		saw_checkpoint_ = in.Get<uint8_t>() != 0;
+		if (in.Get<uint32_t>() != STAGE_MAGIC) {
+			throw FormatError("backup: a redo stage that does not end where its form says");
+		}
+		for (const auto &u : unbased_) {
+			if (carried(u.first)) {
+				return false;
+			}
+		}
+		for (uint64_t key : state_.laid_out_iam) {
+			if (carried(key)) {
+				return false;
+			}
+		}
+		// A unit given up on a page's copy with no state of the page made (review of #820): the whole path's run,
+		// over the later copy, may not give it up.
+		for (uint64_t key : copies_read_) {
+			if (carried(key)) {
+				return false;
+			}
+		}
+		// A page's liveness the run took from its interval's PFS page, and its extent's from its GAM interval's GAM and
+		// SGAM pages (AllocationMap::IsLive): a later log backup carrying one of them (a BULK_LOGGED one carries its
+		// interval's) changes what the whole path's run fetches, where the stage keeps no key of the page (review of
+		// #820).
+		for (uint64_t k : pfs_read_) {
+			const uint32_t interval = static_cast<uint32_t>(k);
+			if (carried(RecoveredState::PageKey(static_cast<uint16_t>(k >> 32),
+												interval == 0 ? 1 : interval * PFS_INTERVAL_PAGES))) {
+				return false;
+			}
+		}
+		for (uint64_t k : gam_read_) {
+			const uint32_t gam = static_cast<uint32_t>(k) == 0 ? 2 : static_cast<uint32_t>(k) * GAM_INTERVAL_PAGES;
+			const uint16_t file = static_cast<uint16_t>(k >> 32);
+			if (carried(RecoveredState::PageKey(file, gam)) || carried(RecoveredState::PageKey(file, gam + 1))) {
+				return false;
+			}
+		}
+		// The later end: a transaction that ended since is no undo's.
+		for (auto it = held_.begin(); it != held_.end();) {
+			it = BegunOpen(it->first) ? std::next(it) : held_.erase(it);
+		}
+		for (auto it = unundoable_.begin(); it != unundoable_.end();) {
+			it = BegunOpen(it->first) ? std::next(it) : unundoable_.erase(it);
+		}
+		for (auto it = unbegun_.begin(); it != unbegun_.end();) {
+			it = Unbegun(it->first) ? std::next(it) : unbegun_.erase(it);
+		}
+		// The units held for, and from where: the whole path's run notes a unit's moves and kept CIs from its first
+		// held record on.
+		std::unordered_map<uint64_t, Lsn> held_from;
+		held_units_.clear();
+		held_bytes_ = 0;
+		for (const auto &t : held_) {
+			for (const auto &h : t.second) {
+				held_units_.insert(h.unit);
+				auto f = held_from.find(h.unit);
+				if (f == held_from.end() || Less(h.lsn, f->second)) {
+					held_from[h.unit] = h.lsn;
+				}
+			}
+			held_bytes_ += HeldBytes(t.second);
+		}
+		for (const auto &t : split_moves_) {
+			held_bytes_ += HeldBytes(t.second);
+		}
+		moved_bytes_ = 0;
+		for (auto u = moved_.begin(); u != moved_.end();) {
+			auto f = held_from.find(u->first);
+			if (f == held_from.end()) {
+				u = moved_.erase(u);
+				continue;
+			}
+			for (auto k = u->second.begin(); k != u->second.end();) {
+				auto &pages = k->second;
+				// In LSN order: the moves before the unit's first held record are a prefix.
+				size_t drop = 0;
+				while (drop < pages.size() && Less(pages[drop].at, f->second)) {
+					drop++;
+				}
+				pages.erase(pages.begin(), pages.begin() + static_cast<std::ptrdiff_t>(drop));
+				if (pages.empty()) {
+					k = u->second.erase(k);
+					continue;
+				}
+				moved_bytes_ += 96 + (k->first.size() > 15 ? k->first.size() : 0) + pages.size() * sizeof(MovedTo);
+				++k;
+			}
+			u = u->second.empty() ? moved_.erase(u) : std::next(u);
+		}
+		for (auto it = tail_ci_.begin(); it != tail_ci_.end();) {
+			auto f = held_from.find(it->second.unit);
+			if (f == held_from.end() || Less(it->second.since, f->second)) {
+				it = tail_ci_.erase(it);
+				continue;
+			}
+			moved_bytes_ += TAIL_CI_ENTRY_BYTES + it->second.ci.size();
+			++it;
+		}
+		moved_bytes_ += (copies_read_.size() + pfs_read_.size() + gam_read_.size()) * 32;  // as they are counted
+		Grow();
+		return true;
+	}
+
+	// What the plan holds, as a redo stage records it: a stage is loaded only by a run of the same plan (Load).
+	uint64_t PlanPrint() const {
+		uint64_t h = 1469598103934665603ull;  // FNV-1a
+		auto mix = [&h](uint64_t v) {
+			for (int i = 0; i < 8; i++) {
+				h ^= (v >> (8 * i)) & 0xff;
+				h *= 1099511628211ull;
+			}
+		};
+		mix(allocation_ ? 1 : 0);
+		for (const auto &u : units_) {
+			mix(u.first);
+			mix(static_cast<uint64_t>(u.second.kind) | (u.second.cd ? 0x100 : 0) | (u.second.paged ? 0x200 : 0));
+			mix(u.second.key.size());
+			mix(u.second.rowset_id);
+			mix(static_cast<uint32_t>(u.second.object_id));
+		}
+		mix(~0ull);
+		for (const auto &d : defining_) {
+			mix(d.first);
+			mix(static_cast<uint64_t>(d.second.id) | static_cast<uint64_t>(d.second.owner) << 8);
+			mix(static_cast<uint64_t>(d.second.ignored_from) | static_cast<uint64_t>(d.second.ignored_to) << 16 |
+				static_cast<uint64_t>(d.second.owner_at) << 32);
+		}
+		mix(~0ull);
+		for (const auto &g : guarded_) {
+			mix(g.first);
+		}
+		return h;
+	}
+
 private:
+	static void SaveSet(StageWriter &w, const std::unordered_set<uint64_t> &set) {
+		w.Put<uint64_t>(set.size());
+		for (uint64_t v : set) {
+			w.Put(v);
+		}
+	}
+	static void LoadSet(StageReader &in, std::unordered_set<uint64_t> &set) {
+		for (uint64_t n = in.Count(); n; n--) {
+			set.insert(in.Get<uint64_t>());
+		}
+	}
+	static void SaveHeld(StageWriter &w, const HeldRecord &h) {
+		w.PutLsn(h.lsn);
+		w.Put(h.transaction);
+		w.Put<uint8_t>(h.compensation ? 1 : 0);
+		w.PutLsn(h.undo_next);
+		w.Put(h.op);
+		w.Put(h.context);
+		w.Put(h.file);
+		w.Put(h.page);
+		w.Put(h.slot);
+		w.Put(h.unit);
+		w.Put(h.fixed_length);
+		w.Str(h.bytes);
+	}
+	static HeldRecord LoadHeld(StageReader &in) {
+		HeldRecord h;
+		h.lsn = in.GetLsn();
+		h.transaction = in.Get<uint64_t>();
+		h.compensation = in.Get<uint8_t>() != 0;
+		h.undo_next = in.GetLsn();
+		h.op = in.Get<uint8_t>();
+		h.context = in.Get<uint8_t>();
+		h.file = in.Get<uint16_t>();
+		h.page = in.Get<uint32_t>();
+		h.slot = in.Get<uint16_t>();
+		h.unit = in.Get<uint64_t>();
+		h.fixed_length = in.Get<uint16_t>();
+		h.bytes = in.Str();
+		if (h.bytes.size() > 0xffff) {
+			throw FormatError("backup: a redo stage's held record longer than a log record");
+		}
+		return h;
+	}
+
 	// ------------------------------------------------------------------ transactions
 	void Track(const LogRecord &r) {
 		if (r.transaction == 0) {
@@ -798,7 +1334,12 @@ private:
 	// or pad copy (a backup of one data pass: a page taken into use in the tail), one that does not decrypt or verify,
 	// one the index does not find -- which recovery takes as a page with no base, never as the end of the whole file's
 	// recovery (D7; review). A file changed under the read is not that.
-	PageState CopyOf(uint16_t file, uint32_t page, Page &out, bool whatever_allocated = false) const {
+	PageState CopyOf(uint16_t file, uint32_t page, Page &out, bool whatever_allocated = false) {
+		if (!whatever_allocated) {
+			// Spec 090 C2b: the allocation pages its liveness is read from, for a redo stage's Load.
+			NoteRead(pfs_read_, (static_cast<uint64_t>(file) << 32) | (page / PFS_INTERVAL_PAGES));
+			NoteRead(gam_read_, (static_cast<uint64_t>(file) << 32) | (page / GAM_INTERVAL_PAGES));
+		}
 		try {
 			return fetch_(file, page, out, whatever_allocated);
 		} catch (FileChangedError &) {
@@ -905,7 +1446,9 @@ private:
 		}
 		for (const auto &u : moved_) {
 			for (const auto &k : u.second) {
-				pages.insert(k.second.begin(), k.second.end());
+				for (const auto &m : k.second) {
+					pages.insert(m.page);
+				}
 			}
 		}
 		return pages;
@@ -1213,12 +1756,14 @@ private:
 			}
 			if (state == PageState::Present && r.op != log_op::FORMAT_PAGE) {
 				if (OtherUnits(copy.header.AllocationUnit(), r)) {
+					NoteCopyRead(key);
 					return;	 // no state made for a record that is not this page's
 				}
 				RecoveredPage base;
 				try {
 					base = RecoveredPage::FromCopy(copy, units_.at(unit).cd, units_.at(unit).paged);
 				} catch (FormatError &e) {
+					NoteCopyRead(key);	// decided from the copy, no state kept (review of #820)
 					if (r.op == MODIFY_HEADER) {
 						return;	 // no row changed: the page read as copied, as before C2a
 					}
@@ -1704,8 +2249,8 @@ private:
 	// laid out has no copy of its own: the chain stops before it (ReadIamChain), its unit's pages there laid out in
 	// the tail too.
 	void RedoIam(const LogRecord &r) {
+		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 		try {
-			const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 			if (state_.laid_out_iam.count(key)) {
 				return;	 // laid out in the tail after its copy: the chain stops before it
 			}
@@ -1738,6 +2283,23 @@ private:
 			state_.redone++;
 		} catch (FormatError &e) {
 			FailIam(r, e);
+			if (!state_.pages.count(key)) {
+				NoteCopyRead(key);	// its copy refused, no state made
+			}
+		}
+	}
+
+	// Spec 090 C2b (review of #820): a page whose copy decided something with no state of it kept -- a unit given up on
+	// a copy that does not read or an IAM record's page that is not one, a record passed over on a copy of another
+	// unit or a MODIFY_HEADER's copy that does not read, a split's moves read against the copy's CI. A redo stage
+	// holding one is not resumed from when a later log backup carries the page (Load): the whole path's run, over that
+	// copy, may decide otherwise.
+	void NoteCopyRead(uint64_t key) {
+		NoteRead(copies_read_, key);
+	}
+	void NoteRead(std::unordered_set<uint64_t> &set, uint64_t key) {
+		if (set.insert(key).second) {
+			moved_bytes_ += 32;
 		}
 	}
 
@@ -1913,7 +2475,7 @@ private:
 			return false;
 		}
 		for (auto k = it->second.rbegin(); k != it->second.rend(); ++k) {
-			if (*k != hint && FindOn(unit, u, *k, key, ghost, page, slot)) {
+			if (k->page != hint && FindOn(unit, u, k->page, key, ghost, page, slot)) {
 				return true;
 			}
 		}
@@ -1941,7 +2503,7 @@ private:
 		}
 		auto kept = tail_ci_.find(key);
 		if (kept != tail_ci_.end() && r.op != log_op::COMPRESSION_INFO) {
-			moved_bytes_ -= TAIL_CI_ENTRY_BYTES + kept->second.size();
+			moved_bytes_ -= TAIL_CI_ENTRY_BYTES + kept->second.ci.size();
 			tail_ci_.erase(kept);
 			kept = tail_ci_.end();
 		}
@@ -1955,6 +2517,7 @@ private:
 			return;
 		}
 		std::string ci;
+		bool keeps_alone = true;  // a Compress_Page only updates an entry kept (TailCi::since)
 		if (r.op == log_op::FORMAT_PAGE) {
 			if (!IsSplitTransaction(r.transaction)) {
 				return;	 // a load's or a rebuild's page: no split's move follows it
@@ -1974,13 +2537,18 @@ private:
 				return;	 // no move follows a Compress_Page of a page with none kept; another kind, redo names it
 			}
 			ci.assign(reinterpret_cast<const char *>(r.bytes + r.fixed_length + 4), size);
+			keeps_alone = kind == 3;
 		} else {
 			return;
 		}
-		std::string &entry = tail_ci_[key];
-		moved_bytes_ -= entry.size();
+		TailCi &entry = tail_ci_[key];
+		moved_bytes_ -= entry.ci.size();
 		moved_bytes_ += (has_kept ? 0 : TAIL_CI_ENTRY_BYTES) + ci.size();
-		entry = std::move(ci);
+		entry.ci = std::move(ci);
+		entry.unit = r.allocation_unit;
+		if (keeps_alone) {
+			entry.since = r.lsn;
+		}
 	}
 
 	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
@@ -2006,9 +2574,12 @@ private:
 				auto kept = tail_ci_.find(to);
 				Page copy;
 				std::string copied;
-				const std::string *ci = kept != tail_ci_.end() ? &kept->second : nullptr;
-				if (!ci && CopyOf(r.file, r.page, copy) == PageState::Present && CiOf(copy, copied)) {
-					ci = &copied;
+				const std::string *ci = kept != tail_ci_.end() ? &kept->second.ci : nullptr;
+				if (!ci) {
+					NoteCopyRead(to);  // the copy's CI reads the keys (review of #820)
+					if (CopyOf(r.file, r.page, copy) == PageState::Present && CiOf(copy, copied)) {
+						ci = &copied;
+					}
 				}
 				if (!ci) {
 					return;
@@ -2035,10 +2606,13 @@ private:
 			if (pages.empty()) {
 				moved_bytes_ += 96 + (key.size() > 15 ? key.size() : 0);  // the node, the key, the first entry
 			}
-			if (pages.empty() || pages.back() != to) {
-				pages.push_back(to);
-				moved_bytes_ += sizeof(uint64_t);
+			if (pages.empty() || pages.back().page != to) {
+				MovedTo m;
+				m.page = to;
+				pages.push_back(m);
+				moved_bytes_ += sizeof(MovedTo);
 			}
+			pages.back().at = r.lsn;  // the latest move there (a stage loaded later keeps it from that LSN on)
 		}
 	}
 
@@ -2157,7 +2731,10 @@ private:
 			const uint64_t was = p->MemoryBytes();
 			p->slots.insert(p->slots.begin() + static_cast<std::ptrdiff_t>(at), before);
 			Grew(*p, was);
-			moved_[h.unit][key].push_back(hint);  // where a later find of the key looks after its logged page
+			MovedTo m;	// where a later find of the key looks after its logged page
+			m.page = hint;
+			m.at = h.lsn;
+			moved_[h.unit][key].push_back(m);
 			break;
 		}
 		case log_op::MODIFY_ROW:
@@ -2226,8 +2803,13 @@ private:
 	std::unordered_map<uint64_t, std::vector<HeldRecord>> held_;
 	std::unordered_set<uint64_t> held_units_;  // the units an open transaction's record was held for (NoteMoves)
 	//! Where the tail's splits moved each planned clustered unit's rows (unit -> key -> pages, in LSN order): what undo
-	//! looks a row up in when it is not on its logged page (Find).
-	std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<uint64_t>>> moved_;
+	//! looks a row up in when it is not on its logged page (Find). Each with the LSN of its move (spec 090 C2b: a redo
+	//! stage loaded at a later end keeps the moves the whole path's run notes, Load).
+	struct MovedTo {
+		uint64_t page = 0;
+		Lsn at;
+	};
+	std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<MovedTo>>> moved_;
 	uint64_t pages_bytes_ = 0;
 	uint64_t formatted_entries_ = 0;
 	size_t allocated_at_grow_ = 0;
@@ -2249,13 +2831,33 @@ private:
 	// that gives it to the page's next other change (NoteTailCi), so NoteMoves notes their keys in ROW form. Counted in
 	// moved_bytes_, TAIL_CI_ENTRY_BYTES and the CI's an entry.
 	static constexpr uint64_t TAIL_CI_ENTRY_BYTES = 64;
-	std::unordered_map<uint64_t, std::string> tail_ci_;
+	//! A page's kept CI, the unit of the record that gave it and its LSN (spec 090 C2b, as moved_'s).
+	struct TailCi {
+		std::string ci;
+		uint64_t unit = 0;
+		//! The last record that kept it on its own -- a split's FORMAT_PAGE with a CI, a Copy_CompressionInfo (kind
+		//! 3) --, not a Compress_Page (kind 1), which only updates an entry kept: the whole path's run, whose held
+		//! units may start later, has it exactly when this is at or after its unit's first held record (Load's trim;
+		//! review of #820).
+		Lsn since;
+	};
+	std::unordered_map<uint64_t, TailCi> tail_ci_;
+	//! The pages whose copy the run decided from with no state of them made (NoteCopyRead); the PFS and GAM intervals
+	//! liveness was read from (CopyOf), by (file << 32) | interval.
+	std::unordered_set<uint64_t> copies_read_;
+	std::unordered_set<uint64_t> pfs_read_;
+	std::unordered_set<uint64_t> gam_read_;
 	//! Every page redo by page was done with -- handed, or dropped (another unit's, its unit given up, not fitting):
 	//! its state existed, as the heap's would at the end (the unbased judgment), and undo must not reach it.
 	std::unordered_set<uint64_t> handled_keys_;
 	std::vector<uint8_t> entry_;
 	std::vector<uint8_t> rendered_;
 	uint64_t bucket_bytes_ = 0;
+	// The last record read and whether the CheckpointLSN's was among them: a tail read without a map is checked whole
+	// at its end (Finish).
+	Lsn reached_;
+	uint16_t reached_block_size_ = 0;
+	bool saw_checkpoint_ = false;
 };
 
 }  // namespace
@@ -3218,6 +3820,64 @@ RecoveredState RecoverRecords(const LogRecordSource &next, const PageFetch &fetc
 	Recovery recovery(fetch, plan, grow, context ? context->map : nullptr, context ? context->allocated : nullptr,
 					  context ? context->spill : nullptr);
 	return recovery.Run(next, bounds);
+}
+
+struct RecoveryRun::Impl {
+	// The caller's fetch and grow kept here: a lambda handed as a std::function reference is a temporary.
+	Impl(const PageFetch &page_fetch, const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow_by,
+		 const LogMap &map)
+		: fetch(page_fetch), grow(grow_by), recovery(fetch, plan, grow, &map, nullptr, nullptr) {}
+	const PageFetch fetch;
+	const std::function<void(uint64_t)> grow;
+	Recovery recovery;
+	bool redone = false;
+	bool finished = false;
+};
+
+RecoveryRun::RecoveryRun(const PageFetch &fetch, const RecoveryPlan &plan, const std::function<void(uint64_t)> &grow,
+						 const LogMap &map)
+	: impl_(new Impl(fetch, plan, grow, map)) {}
+
+RecoveryRun::~RecoveryRun() = default;
+
+void RecoveryRun::Redo(const LogRecordSource &next, const TailBounds &bounds) {
+	if (impl_->finished) {
+		throw std::logic_error("backup: a recovery run redone after it finished, or after a stage it did not load");
+	}
+	impl_->redone = true;
+	impl_->recovery.Redo(next, bounds);
+}
+
+void RecoveryRun::Save(const StageSink &sink) const {
+	if (impl_->finished) {
+		throw std::logic_error("backup: a recovery run saved after it finished");
+	}
+	impl_->recovery.Save(sink);
+}
+
+bool RecoveryRun::Load(const StageSource &source, const std::function<bool(uint64_t key)> &carried) {
+	if (impl_->redone || impl_->finished) {
+		throw std::logic_error("backup: a redo stage loaded into a run that has redone");
+	}
+	impl_->redone = true;  // loaded or spent: no second stage
+	try {
+		if (impl_->recovery.Load(source, carried)) {
+			return true;
+		}
+	} catch (...) {
+		impl_->finished = true;
+		throw;
+	}
+	impl_->finished = true;
+	return false;
+}
+
+RecoveredState RecoveryRun::Finish(const TailBounds &bounds) {
+	if (impl_->finished) {
+		throw std::logic_error("backup: a recovery run finished twice");
+	}
+	impl_->finished = true;
+	return impl_->recovery.Finish(bounds);
 }
 
 RecoveredState RecoverTail(const PageStore &store, LogTailCursor &cursor, const TailBounds &bounds,

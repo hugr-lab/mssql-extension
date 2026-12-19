@@ -1883,7 +1883,17 @@ flowchart BT
   stream in LSN order (`ChainRecordCursor`, each record once across the overlap with the base's tail), the
   maps merged for the context (`MergeChainMaps`, with the carried pages taken as laid out -- `ChainMap`).
   Read under recovery only (`BackupHistory::logs_readable`); a table recovery cannot make exact in it is
-  refused by name, never read as its base's copy.
+  refused by name, never read as its base's copy. Each log version keeps a **redo stage** (C2b): pass 1's
+  state after its records and before its undo (`RecoveryRun::Save`: the catalog's and the IAM pages under
+  recovery, the PFS bits, the open transactions' held records, `tail_ci_`, the moves), serialized into
+  DuckDB's buffer-managed blocks (`SpilledBytes`, evicted to `temp_directory` under `memory_limit`; only
+  its block list on the heap). A version's pass 1 loads the nearest stage kept on its path below it
+  (`RecoveryRun::Load`: layouts and transaction outcomes from its own merged map, the records of
+  transactions that ended since dropped, and the moves and kept CIs noted for their units alone; a stage
+  of another plan, or holding state of a page a later log backup carries, is passed over for one further
+  down or the whole path) and reads only the files after it; a data version keeps none. A carried page's header fields are kept
+  from the pass's mapping (`PassMap::pages`), so `ChainMap` does not read the pages again, and a cached
+  log entry over another entry of the same files below adopts that chain (`AdoptChain`).
 
 - **An attached backup** (spec 085 PR 4b, `src/catalog/backup/`) is a second `StorageExtension`
   beside `TYPE mssql`, sharing none of layers 1-4: its catalog type is `mssql_backup`, so the
@@ -1921,6 +1931,7 @@ flowchart LR
   st -. "a differential" .-> ov["overlay OpenedBackup<br/>(base = the full's)"]
   ov --> full
   st -. "a log version (C2a)" .-> lv["log backup's OpenedBackup<br/>(base = the version before it)"]
+  lv -. "pass 1 resumes from (C2b)" .-> rs["redo stage of the version below<br/>(SpilledBytes: buffer-managed)"]
   lv -.-> ov
   lv -.-> full
   hist --> snap["mssql_backup_snapshots<br/>bk.snapshots()"]

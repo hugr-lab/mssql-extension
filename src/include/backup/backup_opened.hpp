@@ -34,8 +34,10 @@
 #include "duckdb/storage/object_cache.hpp"
 #include "mssql_reserved_bytes.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -271,9 +273,13 @@ struct RecoveryInput {
 	std::vector<const FuzzySummary *> summaries;
 
 	uint64_t ChangedPages(uint64_t unit) const;
-	//! The records of `units` (and, `allocation`, the allocation records) along the files.
-	std::unique_ptr<ChainRecordCursor> Cursor(std::vector<uint64_t> units, bool allocation) const {
-		return std::unique_ptr<ChainRecordCursor>(new ChainRecordCursor(files, std::move(units), allocation));
+	//! The records of `units` (and, `allocation`, the allocation records) along the files, from file `first_file` on
+	//! (spec 090 C2b: the files after the redo stage a log version resumes from).
+	std::unique_ptr<ChainRecordCursor> Cursor(std::vector<uint64_t> units, bool allocation,
+											  size_t first_file = 0) const {
+		std::vector<ChainFile> from(files.begin() + static_cast<std::ptrdiff_t>(std::min(first_file, files.size())),
+									files.end());
+		return std::unique_ptr<ChainRecordCursor>(new ChainRecordCursor(std::move(from), std::move(units), allocation));
 	}
 };
 
@@ -361,6 +367,10 @@ public:
 	//! read now when it is not (Fuzzy), through the statement's files bound to the thread; a TDE log is refused by
 	//! name.
 	RecoveryInput RecoveryInputOf(ClientContext &context) const;
+	//! Spec 090 C2b (D12): its redo stage -- a log version's pass 1 at its LastLSN before its undo (RecoveryRun::Save),
+	//! in DuckDB's buffer-managed blocks --, once its recovery built it; null otherwise. The next version on its path
+	//! resumes from it.
+	std::shared_ptr<const SpilledBytes> RedoStage() const;
 	//! Spec 087 D4: every key this entry has unwrapped -- its containers' (the backup's key, a compressed TDE
 	//! backup's DEK) and, once its pages are built, an uncompressed TDE backup's DEK -- still held by the secret
 	//! D3 selects, else refused by name. Asked by every statement that opens the entry (from the opened-file
@@ -494,6 +504,10 @@ private:
 	mutable std::shared_ptr<const RecoveredBackup> recovered_;
 	mutable std::string recovery_error_;
 	mutable std::unique_ptr<ReservedBytes> recovery_memory_;
+	//! Spec 090 C2b: a log version's redo stage (RedoStage), set with recovered_ (recovery_lock_). Its blocks are the
+	//! buffer manager's, which evicts them to temp_directory under memory_limit (owner, 2026-12-19); its index alone is
+	//! on the heap, counted in the entry's weight.
+	mutable std::shared_ptr<const SpilledBytes> redo_stage_;
 	//! Spec 090 C2a: a log version's path merged (ChainMap), built once and kept, its memory reserved with it.
 	const LogMap &ChainMap(ClientContext &context, const std::vector<const OpenedBackup *> &path) const;
 	mutable std::mutex chain_lock_;
