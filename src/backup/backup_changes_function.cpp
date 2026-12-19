@@ -173,8 +173,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
 		auto states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									data.start, data.end, FUNCTION, data.recovery, data.strict_layout, data.position,
-									data.diff_position, data.position_given, data.diff_position_given);
+									data.start, data.end, FUNCTION, data.recovery, data.recovery, data.strict_layout,
+									data.position, data.diff_position, data.position_given, data.diff_position_given);
 		// Spec 090 PR 2: the recovered states' stores, from which a view's definition is read.
 		std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 		std::shared_ptr<const CatalogModel> old_model;
@@ -294,7 +294,7 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 
 TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &paths,
 						const std::vector<std::string> &diff_paths, const Value &start_value, const Value &end_value,
-						const char *function, bool open_same, int8_t strict_layout, uint32_t position,
+						const char *function, bool open_same, bool recovery, int8_t strict_layout, uint32_t position,
 						uint32_t diff_position, bool position_given, bool diff_position_given) {
 	TwoStates states;
 	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
@@ -332,13 +332,23 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		// Spec 090 C2a (review of #814): a history read under recovery reaches log versions by default and by time,
 		// and the change listing between log versions is C3's. Until then a bound not named by its number -- unset,
 		// or a time -- is resolved among the full and differential versions, as before log versions were read; one
-		// named by its number that is a log version is refused by name (below).
-		BackupHistory data_only = *history;
-		data_only.logs_readable = false;
-		BackupHistory by_number = *history;	 // a log version named by its number is found, then refused (C3)
-		by_number.logs_readable = true;
+		// named by its number that is a log version is refused by name: under the call's recovery below (C3), without
+		// it by ResolveVersion, which says how to read it. The history is read as the call reads it (C2b, review of
+		// #814: a history over files is read with no recovery whatever the call's), copied only when that differs.
+		std::unique_ptr<BackupHistory> by_number, data_only;
+		auto as_read = [&history](bool readable, std::unique_ptr<BackupHistory> &copy) -> const BackupHistory & {
+			if (history->logs_readable == readable) {
+				return *history;
+			}
+			if (!copy) {
+				copy.reset(new BackupHistory(*history));
+				copy->logs_readable = readable;
+			}
+			return *copy;
+		};
 		auto resolve = [&](const BackupAt &at, const std::string &which) {
-			return ResolveVersion(at.unit == "version" ? by_number : data_only, &context, at, what + which);
+			const BackupHistory &h = at.unit == "version" ? as_read(recovery, by_number) : as_read(false, data_only);
+			return ResolveVersion(h, &context, at, what + which);
 		};
 		const BackupAt end_at = BoundOf(end_value);
 		// Unset: the default version, or -- a log version, the latest or one snapshot_version pinned -- the full or

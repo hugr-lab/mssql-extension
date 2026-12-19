@@ -79,6 +79,53 @@ private:
 	uint64_t block_size_ = 0;
 };
 
+//! Spec 090 C2b: a byte stream in DuckDB's buffer-managed blocks, which the buffer manager evicts to temp_directory
+//! under memory_limit (owner, 2026-12-19: a redo stage kept across statements is not held on the heap): appended from
+//! one thread, sealed, then read from its start by any (Reader: a block pinned at a time).
+class SpilledBytes {
+public:
+	explicit SpilledBytes(BufferManager &buffers);
+	SpilledBytes(const SpilledBytes &) = delete;
+	SpilledBytes &operator=(const SpilledBytes &) = delete;
+
+	void Append(const uint8_t *bytes, size_t size);
+	//! The block being filled let go: no Append after it.
+	void Seal();
+	uint64_t Size() const {
+		return size_;
+	}
+	//! The blocks' bytes (the buffer manager's, evictable).
+	uint64_t BlockBytes() const {
+		return blocks_.size() * block_size_;
+	}
+	//! The heap it holds beside the blocks.
+	uint64_t IndexBytes() const {
+		return sizeof(*this) + blocks_.capacity() * (sizeof(shared_ptr<BlockHandle>) + sizeof(uint32_t));
+	}
+
+	//! The bytes from the start, in order.
+	class Reader {
+	public:
+		explicit Reader(const SpilledBytes &bytes) : bytes_(bytes) {}
+		//! Exactly `size` bytes into `out`; a FormatError past the end.
+		void Read(uint8_t *out, size_t size);
+
+	private:
+		const SpilledBytes &bytes_;
+		size_t block_ = 0;
+		uint32_t at_ = 0;  // within the block
+		BufferHandle pinned_;
+	};
+
+private:
+	BufferManager &buffers_;
+	std::vector<shared_ptr<BlockHandle>> blocks_;
+	std::vector<uint32_t> used_;
+	BufferHandle filling_;
+	uint64_t block_size_ = 0;
+	uint64_t size_ = 0;
+};
+
 //! Spec 090 D11 step 1.5b: a table's recovery's spill (PageSpill) in DuckDB's buffer-managed memory: the records
 //! deferred by page in buckets -- each staged on the heap a little and appended to the buffer manager's blocks, read
 //! back once and let go --, and the recovered pages handed at the end (`Pages`), which the table keeps while a

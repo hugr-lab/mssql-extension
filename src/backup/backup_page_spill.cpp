@@ -146,6 +146,54 @@ std::shared_ptr<SpilledPages> RecoverySpill::Pages() {
 	return pages_;
 }
 
+SpilledBytes::SpilledBytes(BufferManager &buffers) : buffers_(buffers), block_size_(buffers.GetBlockSize()) {}
+
+void SpilledBytes::Append(const uint8_t *bytes, size_t size) {
+	while (size) {
+		if (!filling_.IsValid() || used_.back() == block_size_) {
+			// A new block of the buffer manager's size, pinned while filled; the one before let go (evictable, kept:
+			// can_destroy false).
+			filling_ = BufferHandle();
+			filling_ = buffers_.Allocate(MemoryTag::EXTENSION, block_size_, false);
+			blocks_.push_back(filling_.GetBlockHandle());
+			used_.push_back(0);
+		}
+		const size_t take = std::min<size_t>(size, block_size_ - used_.back());
+		std::memcpy(filling_.GetDataMutable() + used_.back(), bytes, take);
+		used_.back() += static_cast<uint32_t>(take);
+		bytes += take;
+		size -= take;
+		size_ += take;
+	}
+}
+
+void SpilledBytes::Seal() {
+	filling_ = BufferHandle();
+}
+
+void SpilledBytes::Reader::Read(uint8_t *out, size_t size) {
+	while (size) {
+		if (block_ >= bytes_.blocks_.size()) {
+			throw FormatError("backup: a spilled stream read past its end");
+		}
+		if (at_ == bytes_.used_[block_]) {
+			pinned_ = BufferHandle();
+			block_++;
+			at_ = 0;
+			continue;
+		}
+		if (!pinned_.IsValid()) {
+			shared_ptr<BlockHandle> handle = bytes_.blocks_[block_];  // a copy: Pin takes it by reference
+			pinned_ = bytes_.buffers_.Pin(handle);
+		}
+		const size_t take = std::min<size_t>(size, bytes_.used_[block_] - at_);
+		std::memcpy(out, pinned_.Ptr() + at_, take);
+		at_ += static_cast<uint32_t>(take);
+		out += take;
+		size -= take;
+	}
+}
+
 uint64_t SpilledPages::IndexBytes() const {
 	return sizeof(*this) + index_.size() * (sizeof(Place) + sizeof(uint64_t) + 32) +
 		   blocks_.capacity() * sizeof(shared_ptr<BlockHandle>);

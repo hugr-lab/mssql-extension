@@ -2,6 +2,7 @@
 #include "backup/backup_record.hpp"
 
 #include "backup/backup_container.hpp"
+#include "backup/backup_page.hpp"
 #include "backup/backup_pass_search.hpp"
 
 #include "backup/backup_bytes.hpp"
@@ -194,7 +195,7 @@ size_t PassMap::MemoryBytes() const {
 	for (const auto &b : bitmaps_) {
 		bytes += b.MemoryBytes();
 	}
-	return bytes;
+	return bytes + pages.capacity() * sizeof(CarriedPage);
 }
 
 static std::string WhereName(const std::string &name, uint64_t offset) {
@@ -330,7 +331,8 @@ private:
 // The extent a group's units name, checked unit by unit: a page sits at its own position of its
 // extent's group, every page of a group names one extent, a unit is a page (header version 1), a
 // pad page, or a zero unit.
-static void ScanGroup(const std::string &name, uint64_t group_at, const uint8_t *group_bytes, GroupHeader &out) {
+static void ScanGroup(const std::string &name, uint64_t group_at, const uint8_t *group_bytes, GroupHeader &out,
+					  std::vector<CarriedPage> *pages) {
 	out.found = false;
 	for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
 		const uint8_t *unit = group_bytes + static_cast<size_t>(k) * PAGE_SIZE;
@@ -369,6 +371,16 @@ static void ScanGroup(const std::string &name, uint64_t group_at, const uint8_t 
 		}
 		out.extent = e;
 		out.found = true;
+		if (pages && unit[0] == PAGE_HEADER_VERSION) {	// not a unit caught while it was formatted: no header yet
+			const PageHeader header = ReadPageHeader(unit);
+			CarriedPage c;
+			c.page = page;
+			c.file = file;
+			c.type = header.type;
+			c.unit = header.AllocationUnit();
+			c.lsn = header.lsn;
+			pages->push_back(c);
+		}
 	}
 }
 
@@ -400,10 +412,10 @@ uint64_t PassHeaderScan::GroupOffset(uint64_t group) const {
 }
 
 void PassHeaderScan::ScanGroups(const std::string &name, uint64_t at, const uint8_t *bytes, uint64_t groups,
-								std::vector<GroupHeader> &out) {
+								std::vector<GroupHeader> &out, std::vector<CarriedPage> *pages) {
 	out.resize(static_cast<size_t>(groups));
 	for (uint64_t g = 0; g < groups; g++) {
-		ScanGroup(name, at + g * GROUP_BYTES, bytes + g * GROUP_BYTES, out[static_cast<size_t>(g)]);
+		ScanGroup(name, at + g * GROUP_BYTES, bytes + g * GROUP_BYTES, out[static_cast<size_t>(g)], pages);
 	}
 }
 
@@ -439,8 +451,14 @@ void PassHeaderScan::Feed(uint64_t first_group, const uint8_t *bytes, uint64_t g
 		throw FormatError(WhereName(name_, offset_) + ": " + std::to_string(groups) + " groups fed past the pass's " +
 						  std::to_string(map_.groups_));
 	}
-	ScanGroups(name_, GroupOffset(first_group), bytes, groups, scratch_);
-	Add(first_group, scratch_);
+	const size_t had = map_.pages.size();
+	try {
+		ScanGroups(name_, GroupOffset(first_group), bytes, groups, scratch_, keep_pages_ ? &map_.pages : nullptr);
+		Add(first_group, scratch_);
+	} catch (...) {
+		map_.pages.resize(had);	 // the groups not taken leave no page behind
+		throw;
+	}
 }
 
 PassMap PassHeaderScan::Finish() {
@@ -453,8 +471,11 @@ PassMap PassHeaderScan::Finish() {
 	return std::move(map_);
 }
 
-PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number) {
+PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number, bool keep_pages) {
 	PassHeaderScan scan(stream.Name(), stream.Size(), offset, length, number);
+	if (keep_pages) {
+		scan.KeepPages();
+	}
 	// Reads of up to 16 groups (1 MiB), not one per header: the reader under it may be a container
 	// whose every read decodes, or a remote file. The DuckDB layer feeds the same scan from
 	// parallel ranges (D3a).

@@ -476,7 +476,7 @@ PassMapper BoundPassMapper(const PassScanOptions &options) {
 	return [options](const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number) {
 		auto bound = dynamic_cast<const BoundFile *>(&stream);
 		if (!bound) {
-			return BuildPassMap(stream, offset, length, number);
+			return BuildPassMap(stream, offset, length, number, options.keep_pages);
 		}
 		size_t file = 0;
 		const auto &files = bound->Files(file);
