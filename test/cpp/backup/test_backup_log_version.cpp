@@ -638,6 +638,20 @@ int main() {
 		ForEachMappedPage(layer->index, [&carried](uint16_t file, uint32_t page) {
 			carried[1].insert(RecoveredState::PageKey(file, page));
 		});
+		// Every slot of every mapped extent (review of #820): the 119 pages with headers among them, and the zero units
+		// and pads beside them -- eight a mapped extent.
+		uint64_t extents = 0;
+		bool headed = true;
+		for (size_t p = 0; p < layer->index.PassCount(); p++) {
+			extents += layer->index.Pass(p).map.ExtentCount();
+			for (const CarriedPage &c : layer->index.Pass(p).map.pages) {
+				headed = headed && carried[1].count(RecoveredState::PageKey(c.file, c.page));
+			}
+		}
+		Check(headed && carried[1].size() == 8 * extents && carried[1].size() > noted,
+			  "the carried set holds every page of every extent the data section maps: " +
+				  std::to_string(carried[1].size()) + " pages of " + std::to_string(extents) + " extents, " +
+				  std::to_string(noted) + " with headers");
 		Check(noted == 119, "the data section's pages keep their headers from its mapping (review of #814): " +
 								std::to_string(noted) + " of 119");
 		top->store->ReadLive(1, 9, boot, "the test");

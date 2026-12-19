@@ -175,6 +175,42 @@ WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%chain_c%recovered over
 ----
 4	1
 
+# Spec 090 C2b (review of #820): the rows of every version read in the session whose versions were just built over
+# their stages (4 of them), each from the entry built then -- no version's pass 1 runs again (no new build logged, over
+# a stage or from its base) --, compared below with each version built from its base alone.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%chain_c%recovered over the redo stage of%'),
+       count(*) FILTER (WHERE message LIKE '%chain_c%recovered from its base%')
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+----
+4	7
+
+statement ok
+CREATE TABLE builds_before AS SELECT count(*) AS n FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND (message LIKE '%chain_c%recovered over the redo stage of%'
+                                           OR message LIKE '%chain_c%recovered from its base%');
+
+statement ok
+CREATE TABLE warm_rows (v INTEGER, t VARCHAR, n BIGINT, x UBIGINT);
+
+foreach t cci control h h_load h_rebuild h_shrink h_slots k lob_t quiet t0_upd
+
+loop v 1 17
+
+statement ok
+INSERT INTO warm_rows SELECT {v}, '{t}', count(*), bit_xor(hash(x, x._mssql_rid)) FROM ch.dbo.{t} AS x AT (VERSION => {v});
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) - (SELECT n FROM builds_before) FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND (message LIKE '%chain_c%recovered over the redo stage of%'
+                                           OR message LIKE '%chain_c%recovered from its base%');
+----
+0
+
 # T1 (chain_t1.sql) changes k (clustered) and h (a heap) -- ten rows updated, three deleted, two inserted -- after c01,
 # stays open across c02's log backup and c03's differential, and commits in c04's log backup. Version 4 (c00's full,
 # then c00-c02's log backups): T1 open at its end, its records in c02's log backup, undone. Version 6 (c03's
@@ -249,29 +285,9 @@ log	0
 statement ok
 DETACH ch4
 
-# Spec 090 C2b: the versions the chain's ATTACH above built over their redo stages (the opened-file cache keeps them
-# for this ATTACH) give what each version built from its base alone gives (mssql_backup_cache off: nothing kept
-# between statements, no stage), row for row with each row's place.
-statement ok
-ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS warm (TYPE mssql_backup, history true, recovery true);
-
-statement ok
-CREATE TABLE warm_rows (v INTEGER, t VARCHAR, n BIGINT, x UBIGINT);
-
-foreach t cci control h h_load h_rebuild h_shrink h_slots k lob_t quiet t0_upd
-
-loop v 1 17
-
-statement ok
-INSERT INTO warm_rows SELECT {v}, '{t}', count(*), bit_xor(hash(x, x._mssql_rid)) FROM warm.dbo.{t} AS x AT (VERSION => {v});
-
-endloop
-
-endloop
-
-statement ok
-DETACH warm
-
+# Spec 090 C2b: the versions the chain's ATTACH above built over their redo stages, read there (warm_rows), give what
+# each version built from its base alone gives (mssql_backup_cache off: nothing kept between statements, no stage), row
+# for row with each row's place.
 statement ok
 SET mssql_backup_cache = false;
 

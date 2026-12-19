@@ -1763,11 +1763,11 @@ private:
 				try {
 					base = RecoveredPage::FromCopy(copy, units_.at(unit).cd, units_.at(unit).paged);
 				} catch (FormatError &e) {
+					NoteCopyRead(key);	// decided from the copy, no state kept (review of #820)
 					if (r.op == MODIFY_HEADER) {
 						return;	 // no row changed: the page read as copied, as before C2a
 					}
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + e.what());
-					NoteCopyRead(key);
 					return;
 				}
 				p = &state_.pages[key];
@@ -2289,9 +2289,11 @@ private:
 		}
 	}
 
-	// Spec 090 C2b (review of #820): a page whose copy made a unit be given up with no state of it kept -- a copy that
-	// does not read, one of another unit, an IAM record's page that is not one. A redo stage holding one is not resumed
-	// from when a later log backup carries the page (Load): the whole path's run, over that copy, may not give it up.
+	// Spec 090 C2b (review of #820): a page whose copy decided something with no state of it kept -- a unit given up on
+	// a copy that does not read or an IAM record's page that is not one, a record passed over on a copy of another
+	// unit or a MODIFY_HEADER's copy that does not read, a split's moves read against the copy's CI. A redo stage
+	// holding one is not resumed from when a later log backup carries the page (Load): the whole path's run, over that
+	// copy, may decide otherwise.
 	void NoteCopyRead(uint64_t key) {
 		NoteRead(copies_read_, key);
 	}

@@ -418,7 +418,12 @@ log backups (R§8 phase 4 stays out).
       keep nothing (they read the whole path at each statement).*
     - The stages are reserved (085 D17) and evictable, as the opened file's entries are; C6 drops them too. A
       version whose predecessor's redo stage is gone is built over the nearest redo stage kept on its path, else
-      from its base.
+      from its base. *Revised by C2b (as built, below; review of #820): a stage is not reserved against the heap but
+      lives in DuckDB's buffer-managed blocks, which the buffer manager evicts to `temp_directory` under
+      `memory_limit`; the version's entry holds only their list. It goes when its entry is let go -- out of the
+      opened-file cache (evicted, or dropped by C6's TTL check) and no later entry's base (a log entry holds the
+      version below it) --, and the next version on its path is then built over the nearest stage still kept below
+      it, else from its base. C6 drops nothing of a stage on its own.*
     - *As built (C2b).* The record loop and what is done at LastLSN are two steps (`RecoveryRun`: `Redo`, then
       `Finish`); the redo stage is the state between them, written out (`Save`) into DuckDB's buffer-managed blocks
       (`SpilledBytes`), which the buffer manager evicts to `temp_directory` under `memory_limit` -- not the heap
@@ -435,12 +440,26 @@ log backups (R§8 phase 4 stays out).
       - a unit given up stays given up, and so does everything else the loop gathers (the PFS bits, the pages laid
         out, the guarded units changed, the split moves).
       A stage is not resumed from -- the next one down is, or the whole path is read -- when it is another plan's (a
-      print of the plan heads it), when it holds state of a page a later log backup carries (that copy is where the
-      whole path's redo goes on from, D1, and what the stage did over the older one -- a redo counted, a unit given
-      up -- would stay: in practice none, pass 1's pages being the catalog's and the IAM pages, which no data section
-      carries), or when it does not read (a format error, or evicted blocks that cannot be pinned or read back). A
-      stage that cannot be kept (no memory, no room in `temp_directory`) is not: the version recovers all the same
-      (review of C2b).
+      print of the plan heads it), when it does not read (a format error, or evicted blocks that cannot be pinned or
+      read back), or when a later log backup carries a page whose copy decided something the stage keeps: that copy
+      is where the whole path's redo goes on from (D1), and what the stage did over the older one would stay. A page
+      is carried when a later data section maps its extent, whatever its unit there holds (a page, a pad, a zero unit:
+      every page of every mapped extent, review of #820). Decided from a copy (review of #820):
+      - state of the page (`pages`), a page with no base (`unbased_`), an IAM page laid out (`laid_out_iam`);
+      - a decision taken from the page's copy with no state of it kept (`copies_read_`): a unit given up on a copy that
+        does not read or on an IAM record's page that is not an IAM page, a record passed over on a copy of another
+        unit or a MODIFY_HEADER's copy that does not read, a split's PAGE-form moves read against the copy's CI;
+      - liveness: the PFS and GAM intervals the run fetched pages as live through (`pfs_read_`, `gam_read_`), refused
+        when a later log backup carries the interval's PFS, GAM or SGAM page.
+
+      A stage is passed over too when the set of carried pages cannot be built or reserved, and so is every stage
+      below it when the set was not built whole (each needs a superset): the whole path is read.
+
+      After a log backup of a BULK_LOGGED window -- whose data section carries its extents and its interval's
+      allocation pages (E25) -- a stage below it whose run fetched a page of that interval is therefore passed over,
+      and pass 1 reads the path from the base, or from a stage at or past that log backup. Its own and the later
+      versions' stages are resumed from as before. A stage that cannot be kept (no memory, no room in
+      `temp_directory`, the heap's `bad_alloc`) is not: the version recovers all the same (review of C2b).
       A pass split at any file equals the pass over the whole path (pass 1 and the rows' pass, on `chain`'s c00-c02
       -- T1 open across two log backups, undone -- and on `bulk_logged`), and every version of `chain` read in path
       order equals the same version built from its base, all 16 and their 11 tables, row for row with each row's

@@ -1802,6 +1802,7 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				std::unordered_set<uint64_t> carried;
 				size_t carried_from = chain.size();		  // the files whose pages `carried` holds: [carried_from, size)
 				const uint64_t CARRIED_ENTRY_BYTES = 48;  // a node of the set and its bucket
+				uint64_t carried_held = 0;	// the set's bytes in `held` while the search runs (Load's Grow counts them)
 				for (size_t i = chain.size() - 1; i-- > 1;) {
 					const auto below = chain[i]->RedoStage();
 					if (!below) {
@@ -1821,8 +1822,10 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 												  carried.insert(RecoveredState::PageKey(file, page));
 											  });
 						}
-						carried_whole = true;
-						memory->Hold(LOG_CURSOR_BYTES + held + carried.size() * CARRIED_ENTRY_BYTES);
+						held = held - carried_held + carried.size() * CARRIED_ENTRY_BYTES;
+						carried_held = carried.size() * CARRIED_ENTRY_BYTES;
+						memory->Hold(LOG_CURSOR_BYTES + held);
+						carried_whole = true;  // built and reserved
 						SpilledBytes::Reader reader(*below);
 						loaded = run->Load([&reader](uint8_t *out, size_t size) { reader.Read(out, size); },
 										   [&carried](uint64_t key) { return carried.count(key) != 0; });
@@ -1857,6 +1860,14 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 									 static_cast<unsigned long long>(chain.size()));
 					break;
 				}
+				// The search's carried set is let go at the block's end: out of `held`, its bytes no longer asked for
+				// by the next Grow (review of #820; a Hold here would drop the loaded state's reservation too).
+				held -= carried_held;
+				if (covered == 0) {
+					DUCKDB_LOG_DEBUG(context,
+									 "mssql_backup: \"%s\" recovered from its base (its path's %llu backups read)",
+									 path, static_cast<unsigned long long>(chain.size()));
+				}
 			}
 			{
 				const auto catalog_cursor = input.Cursor(catalog_units, true, covered);
@@ -1877,6 +1888,9 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 				} catch (OutOfMemoryException &e) {
 					DUCKDB_LOG_DEBUG(context, "mssql_backup: \"%s\": its redo stage is not kept: %s", path, e.what());
 				} catch (IOException &e) {
+					DUCKDB_LOG_DEBUG(context, "mssql_backup: \"%s\": its redo stage is not kept: %s", path, e.what());
+				} catch (std::bad_alloc &e) {
+					// The stage's writer allocates on the heap (review of #820).
 					DUCKDB_LOG_DEBUG(context, "mssql_backup: \"%s\": its redo stage is not kept: %s", path, e.what());
 				}
 			}
