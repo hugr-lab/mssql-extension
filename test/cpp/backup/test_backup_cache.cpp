@@ -8,10 +8,12 @@
 // statements on several connections read one cached backup at once.
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
@@ -720,6 +722,226 @@ int main() {
 		}
 		Check(named_error.find("removed.bak") != std::string::npos,
 			  "a history's file given by name and missing fails it, named");
+		std::filesystem::remove_all(dir);
+	}
+
+	{
+		// oluies's review of #815, on a file of several sets in a history (sets_plain.bak: 1 a full, 2 a differential,
+		// 3 a log backup of bak_sets, 4 another database's full). (3) The file's count of sets is its own, not its
+		// first set's open: a first set that does not read leaves the others read. (4) A refresh of a file grown by an
+		// appended set reads the new set: a set read before is kept when its SSET, where the file now places it,
+		// carries its GUID, and read again when it does not.
+		const auto dir = std::filesystem::temp_directory_path() /
+						 ("mssql_backup_sets_" + std::to_string(reinterpret_cast<uintptr_t>(&db)));
+		std::filesystem::remove_all(dir);
+		std::filesystem::create_directories(dir);
+		std::ifstream in(DIR + "sets/sets_plain.bak", std::ios::binary);
+		const std::vector<uint8_t> whole((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		MemoryAccess file("sets_plain.bak", whole.data(), whole.size());
+		const auto located = LocateMtfFileSets(file);
+		const auto first = WalkMtfSet(file, located, 1);
+		Check(located.count == 4 && first.blocks.size() > 3 && first.blocks[2].type == "SSET" &&
+				  first.blocks[3].type == "VOLB",
+			  "sets_plain: four sets, the first's SSET and VOLB placed");
+		if (located.count == 4 && first.blocks.size() > 3) {
+			const uint32_t mark = located.tape.soft_filemark_bytes;
+			const size_t sset_at = static_cast<size_t>(first.blocks[2].offset);
+			const size_t volb_at = static_cast<size_t>(first.blocks[3].offset);
+			auto write = [&](const std::string &name, std::vector<uint8_t> bytes) {
+				const auto path = dir / name;
+				const bool existed = std::filesystem::exists(path);
+				{
+					std::ofstream out(path, std::ios::binary | std::ios::trunc);
+					out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+				}
+				if (existed) {
+					// A new version tag (its time), as a file appended to or rewritten has.
+					std::filesystem::last_write_time(path,
+													 std::filesystem::last_write_time(path) + std::chrono::seconds(20));
+				}
+				return path.string();
+			};
+			auto prefix = [&](uint32_t sets) {
+				return std::vector<uint8_t>(
+					whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(located.bounds[sets - 1].close + mark));
+			};
+			auto family = [](const BackupHistory &history, uint32_t position) -> const HistoryFamily * {
+				for (const auto &f : history.families) {
+					if (f.position == position) {
+						return &f;
+					}
+				}
+				return nullptr;
+			};
+			auto skipped = [](const BackupHistory &history, const std::string &path) {
+				for (const auto &s : history.skipped) {
+					if (s.path == path) {
+						return s.reason;
+					}
+				}
+				return std::string();
+			};
+
+			// (3) The first set's SSET broken: the file's other sets are read, the first named.
+			auto bad = whole;
+			bad[sset_at] = 'X';
+			const auto bad_path = write("first_broken.bak", bad);
+			std::string bad_error;
+			BackupHistory bad_history;
+			try {
+				bad_history = ReadBackupHistory(context, {bad_path});
+			} catch (std::exception &e) {
+				bad_error = e.what();
+			}
+			Check(bad_error.empty() && !family(bad_history, 1) && family(bad_history, 2) && family(bad_history, 3) &&
+					  family(bad_history, 4) &&
+					  skipped(bad_history, bad_path).find("not read as a backup") != std::string::npos,
+				  "a file whose first set does not read: its sets 2-4 read, the first named (" + bad_error + ")");
+
+			auto fails = [&](const std::string &path, uint32_t position) {
+				return con
+					.Query("SELECT * FROM mssql_backup_info('" + InLiteral(path) +
+						   "', position := " + std::to_string(position) + ")")
+					->HasError();
+			};
+
+			// (4) Two sets read, then the file grown by a third: the first two kept by their GUIDs -- set 1 kept though
+			// its VOLB is broken now, which an open would refuse -- and the third read.
+			try {
+				const auto grow_path = write("grow.bak", prefix(2));
+				const auto two = ReadBackupHistory(context, {grow_path});
+				auto grown = prefix(3);
+				grown[volb_at] = 'X';
+				write("grow.bak", grown);
+				const auto three = ReadBackupHistory(context, {grow_path}, &two);
+				Check(two.families.size() == 2 && three.families.size() == 3 && family(three, 1) && family(three, 3) &&
+						  skipped(three, grow_path).empty() && family(three, 1)->size == grown.size() &&
+						  family(three, 1)->set.backup_set_guid.bytes == family(two, 1)->set.backup_set_guid.bytes &&
+						  family(three, 3)->set.backup_name == "sets_plain_3",
+					  "a file grown by a set: the sets read before kept by their GUIDs, at its new size; the new one "
+					  "read");
+				Check(fails(grow_path, 1), "the grown file's first set refuses an open (what the kept set proves)");
+
+				// A set whose SSET no longer carries the GUID read before (the file rewritten) is read again.
+				const auto one_path = write("one.bak", prefix(1));
+				const auto one = ReadBackupHistory(context, {one_path});
+				auto other = prefix(1);
+				other[sset_at + 100] ^= 0xFF;  // its GUID's first byte, outside the common header's checksum
+				write("one.bak", other);
+				const auto again = ReadBackupHistory(context, {one_path}, &one);
+				Check(family(one, 1) && family(again, 1) &&
+						  family(again, 1)->set.backup_set_guid.bytes != family(one, 1)->set.backup_set_guid.bytes &&
+						  family(again, 1)->set.backup_set_guid.bytes[0] ==
+							  static_cast<uint8_t>(family(one, 1)->set.backup_set_guid.bytes[0] ^ 0xFF),
+					  "a set whose SSET carries another GUID: read again");
+			} catch (std::exception &e) {
+				Check(false, std::string("a file grown by a set, or rewritten, refreshed: ") + e.what());
+			}
+
+			// The same with no filemark list: two sets read, then the file cut inside a fourth -- three whole sets, the
+			// first two kept from the walk's SSETs, the third read, the fourth named.
+			try {
+				const auto walk_path = write("walk.bak", prefix(2));
+				const auto walk_two = ReadBackupHistory(context, {walk_path});
+				write("walk.bak",
+					  std::vector<uint8_t>(whole.begin(),
+										   whole.begin() + static_cast<std::ptrdiff_t>(located.bounds[3].tail - mark)));
+				// The sets read before marked, so a set kept is told from one read again (no block of the walk can be
+				// broken: the walk would stop there).
+				auto marked = walk_two;
+				for (auto &f : marked.families) {
+					f.set.backup_name += " #kept";
+				}
+				const auto walk_three = ReadBackupHistory(context, {walk_path}, &marked);
+				Check(
+					walk_three.families.size() == 3 && family(walk_three, 1) && family(walk_three, 2) &&
+						family(walk_three, 3) && family(walk_three, 1)->set.backup_name == "sets_plain_1 #kept" &&
+						family(walk_three, 2)->set.backup_name == "sets_plain_2 #kept" &&
+						family(walk_three, 3)->set.backup_name == "sets_plain_3" &&
+						skipped(walk_three, walk_path).find("past the first 3") != std::string::npos,
+					"a file grown into one with no filemark list: the two sets read before kept from the walk's SSETs, "
+					"the third read, the fourth named");
+			} catch (std::exception &e) {
+				Check(false, std::string("a file grown into one with no filemark list, refreshed: ") + e.what());
+			}
+
+			// A compressed container (sets_comp.bak: 1 a full, 2 a differential, 3 a log backup): two sets read, then
+			// grown by the third, its first set's last chain block zeroed (an open of it refused) -- kept by its
+			// chain's first block.
+			try {
+				std::ifstream comp_in(DIR + "sets/sets_comp.bak", std::ios::binary);
+				const std::vector<uint8_t> comp((std::istreambuf_iterator<char>(comp_in)),
+												std::istreambuf_iterator<char>());
+				MemoryAccess comp_file("sets_comp.bak", comp.data(), comp.size());
+				const uint32_t block = 4096;  // sets_comp's block size
+				const auto comp_sets = LocateContainerSets(comp_file, block);
+				BlockChain chain;
+				std::vector<SeekEntry> seek;
+				Check(comp_sets.size() == 3 &&
+						  OpenChainFromTail(comp_file, LocateFilemarks(comp_file, block, comp_sets, 1), chain, seek),
+					  "sets_comp: three sets, the first's chain located");
+				if (comp_sets.size() == 3 && !chain.checkpoints.empty()) {
+					const auto last = FindBlock(comp_file, chain, chain.logical_size - 1);
+					const auto comp_path = write(
+						"grow_comp.bak",
+						std::vector<uint8_t>(comp.begin(),
+											 comp.begin() + static_cast<std::ptrdiff_t>(comp_sets[1].close + block)));
+					const auto comp_two = ReadBackupHistory(context, {comp_path});
+					auto comp_grown = comp;
+					std::fill(comp_grown.begin() + static_cast<std::ptrdiff_t>(last.physical + 28),
+							  comp_grown.begin() + static_cast<std::ptrdiff_t>(last.physical + 28 + last.payload), 0);
+					write("grow_comp.bak", comp_grown);
+					const auto comp_three = ReadBackupHistory(context, {comp_path}, &comp_two);
+					Check(comp_two.families.size() == 2 && comp_three.families.size() == 3 && family(comp_three, 1) &&
+							  family(comp_three, 3) && skipped(comp_three, comp_path).empty() &&
+							  family(comp_three, 1)->set.backup_set_guid.bytes ==
+								  family(comp_two, 1)->set.backup_set_guid.bytes &&
+							  family(comp_three, 3)->set.backup_name == "sets_comp_3",
+						  "a container grown by a set: the sets read before kept by their GUIDs; the new one read");
+					Check(fails(comp_path, 1), "the grown container's first set refuses an open");
+				}
+			} catch (std::exception &e) {
+				Check(false, std::string("a container grown by a set, refreshed: ") + e.what());
+			}
+
+			// A striped set's families share their SSET's GUID: a family file overwritten by its sibling is read again
+			// (its family is not the one read before), so the refresh says what a first read of the files says.
+			{
+				std::ifstream s1_in(DIR + "sets/sets_stripe_1.bak", std::ios::binary);
+				const std::vector<uint8_t> s1((std::istreambuf_iterator<char>(s1_in)),
+											  std::istreambuf_iterator<char>());
+				std::ifstream s2_in(DIR + "sets/sets_stripe_2.bak", std::ios::binary);
+				const std::vector<uint8_t> s2((std::istreambuf_iterator<char>(s2_in)),
+											  std::istreambuf_iterator<char>());
+				const auto s1_path = write("stripe_1.bak", s1);
+				const auto s2_path = write("stripe_2.bak", s2);
+				std::string first_error;
+				BackupHistory striped;
+				try {
+					striped = ReadBackupHistory(context, {s1_path, s2_path});
+				} catch (std::exception &e) {
+					first_error = e.what();
+				}
+				write("stripe_2.bak", s1);
+				std::string fresh_error, refreshed_error;
+				BackupHistory fresh, refreshed;
+				try {
+					fresh = ReadBackupHistory(context, {s1_path, s2_path});
+				} catch (std::exception &e) {
+					fresh_error = e.what();
+				}
+				try {
+					refreshed = ReadBackupHistory(context, {s1_path, s2_path}, &striped);
+				} catch (std::exception &e) {
+					refreshed_error = e.what();
+				}
+				Check(first_error.empty() && !striped.versions.empty() && refreshed_error == fresh_error &&
+						  refreshed.versions.size() == fresh.versions.size() &&
+						  refreshed.skipped.size() == fresh.skipped.size(),
+					  "a striped family overwritten by its sibling: refreshed as read afresh (" + first_error + " / " +
+						  fresh_error + " / " + refreshed_error + ")");
+			}
+		}
 		std::filesystem::remove_all(dir);
 	}
 

@@ -252,11 +252,8 @@ static bool IsSfmbHeader(const uint8_t *h) {
 	if (std::memcmp(h, "SFMB", 4) != 0) {
 		return false;
 	}
-	uint16_t x = 0;
-	for (size_t i = 0; i < MTF_HEADER_CHECKSUM_AT; i += 2) {
-		x ^= static_cast<uint16_t>(h[i] | (h[i + 1] << 8));
-	}
-	return x == static_cast<uint16_t>(h[MTF_HEADER_CHECKSUM_AT] | (h[MTF_HEADER_CHECKSUM_AT + 1] << 8));
+	return MtfChecksum(h, MTF_HEADER_CHECKSUM_AT) ==
+		   static_cast<uint16_t>(h[MTF_HEADER_CHECKSUM_AT] | (h[MTF_HEADER_CHECKSUM_AT + 1] << 8));
 }
 
 static bool IsSfmb(const RandomAccess &file, uint64_t at) {
@@ -268,15 +265,26 @@ static bool IsSfmb(const RandomAccess &file, uint64_t at) {
 	return IsSfmbHeader(h);
 }
 
+std::vector<MtfSetBounds> LocateContainerSets(const RandomAccess &file, uint32_t block_size) {
+	// The last block is the last SFMB, whose entries are every filemark before it: the head's, then two a set (spec
+	// 101 D2) -- the head one block in, or two (an encrypted, stored container's media label is a block long).
+	return LocateMtfSets(file, block_size, {block_size, 2 * static_cast<uint64_t>(block_size)});
+}
+
 ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, uint32_t position) {
+	if (position == 0) {
+		throw FormatError("backup file \"" + file.Name() + "\": position 0: backup sets are numbered from 1");
+	}
+	return LocateFilemarks(file, block_size, LocateContainerSets(file, block_size), position);
+}
+
+ContainerFilemarks LocateFilemarks(const RandomAccess &file, uint32_t block_size, const std::vector<MtfSetBounds> &sets,
+								   uint32_t position) {
 	ContainerFilemarks marks;
 	marks.block_size = block_size;
 	if (position == 0) {
 		throw FormatError("backup file \"" + file.Name() + "\": position 0: backup sets are numbered from 1");
 	}
-	// The last block is the last SFMB, whose entries are every filemark before it: the head's, then two a set (spec
-	// 101 D2) -- the head one block in, or two (an encrypted, stored container's media label is a block long).
-	const auto sets = LocateMtfSets(file, block_size, {block_size, 2 * static_cast<uint64_t>(block_size)});
 	if (!sets.empty()) {
 		marks.sets = static_cast<uint32_t>(sets.size());
 		if (position > sets.size()) {
@@ -475,6 +483,24 @@ static const uint8_t *Plaintext(const RandomAccess &file, const ChainBlock &bloc
 	return scratch.data();
 }
 
+//! The output of the block whose header `block` is (at most a block and an encryption's padding of payload), read,
+//! decrypted with `keys` and decoded; `what` names it in an error.
+static std::vector<uint8_t> DecodeBlock(const RandomAccess &file, const ChainBlock &block, const BlockDecoder &decoder,
+										const ContainerKeys &keys, const char *what) {
+	auto bytes = Read(file, block.physical, BLOCK_HEADER + block.payload, what);
+	std::vector<uint8_t> scratch;
+	const uint8_t *payload = Plaintext(file, block, bytes.data(), bytes.data() + BLOCK_HEADER, keys, scratch);
+	std::vector<uint8_t> out(block.output);
+	if (block.Stored()) {
+		std::memcpy(out.data(), payload, block.output);
+	} else if (!decoder) {
+		throw FormatError(Where(file, block.physical) + ": " + what + " is compressed, and no decoder for it");
+	} else {
+		decoder(payload, block.plain, out.data(), block.output);
+	}
+	return out;
+}
+
 std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDecoder &decoder, const ContainerKeys &keys,
 									   bool tde) {
 	const uint64_t label_at = tde ? TDE_TAPE_AT : HEADER_TAPE_AT;
@@ -486,21 +512,21 @@ std::vector<uint8_t> ReadContainerTape(const RandomAccess &file, const BlockDeco
 		throw FormatError(Where(file, label_at) +
 						  ": no block holding the media label where every compressed backup keeps it");
 	}
-	auto bytes = Read(file, label_at, BLOCK_HEADER + block.payload, "the media label block");
-	std::vector<uint8_t> scratch;
-	const uint8_t *payload = Plaintext(file, block, bytes.data(), bytes.data() + BLOCK_HEADER, keys, scratch);
-	std::vector<uint8_t> out(block.output);
-	if (block.Stored()) {
-		std::memcpy(out.data(), payload, block.output);
-	} else if (!decoder) {
-		throw FormatError(Where(file, label_at) + ": a compressed media label, and no decoder for it");
-	} else {
-		decoder(payload, block.plain, out.data(), block.output);
-	}
+	const auto out = DecodeBlock(file, block, decoder, keys, "the media label block");
 	if (out.size() < 4 || std::memcmp(out.data(), "TAPE", 4) != 0) {
 		throw FormatError(Where(file, label_at) + ": the media label block does not hold a TAPE block");
 	}
 	return out;
+}
+
+std::vector<uint8_t> ReadChainHead(const RandomAccess &file, const ContainerFilemarks &marks,
+								   const BlockDecoder &decoder, const ContainerKeys &keys) {
+	const uint64_t start = marks.head + marks.block_size;
+	ChainBlock block;
+	if (!ReadBlockHeader(file, start, 0, block) || block.payload > MAX_BLOCK + 16) {
+		throw FormatError(Where(file, start) + ": no chain block one block after the set's filemark");
+	}
+	return DecodeBlock(file, block, decoder, keys, "the chain's first block");
 }
 
 bool OpenChainFromTail(const RandomAccess &file, const ContainerFilemarks &marks, BlockChain &chain,

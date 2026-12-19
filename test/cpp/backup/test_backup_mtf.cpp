@@ -375,6 +375,38 @@ int main() {
 				Check(set.position == p && set.backup_name == "sets_plain_" + std::to_string(p),
 					  "sets_plain set " + std::to_string(p) + ": its own header");
 			}
+			// oluies's review of #815, (4): the sets located once, every set walked from them; each set's SSET read
+			// where the list places it carries the GUID its header gives -- what a refresh checks a set read before by.
+			const auto located = LocateMtfFileSets(file);
+			bool identified = located.count == 4 && located.all && located.bounds.size() == 4;
+			std::vector<Guid> guids;
+			for (uint32_t p = 1; identified && p <= located.count; p++) {
+				const auto sset = SsetHeaderOf(file, located, p);
+				const auto set = ReadBackupSet(file, WalkMtfSet(file, located, p));
+				Guid guid;
+				uint32_t number = 0;
+				identified = ReadSsetIdentity(sset.data(), sset.size(), guid, number) && number == p &&
+							 !guid.IsZero() && guid.bytes == set.backup_set_guid.bytes &&
+							 std::none_of(guids.begin(), guids.end(),
+										  [&](const Guid &other) { return other.bytes == guid.bytes; });
+				guids.push_back(guid);
+			}
+			Check(identified, "sets_plain: each set's SSET, read where the list places it, gives its own GUID");
+			Check(ErrorOf([&] { SsetHeaderOf(file, located, 5); }).find("holds 4 backup sets: position 5") !=
+					  std::string::npos,
+				  "sets_plain: no SSET read past the sets");
+			{
+				Bytes broken(bytes.begin(), bytes.begin() + 128);
+				Guid guid;
+				uint32_t number = 0;
+				const auto sset = SsetHeaderOf(file, located, 1);
+				Bytes bad_sum(sset.begin(), sset.end());
+				bad_sum[20] ^= 1;  // inside the common header's checksummed 50 bytes
+				Check(!ReadSsetIdentity(broken.data(), broken.size(), guid, number) &&
+						  !ReadSsetIdentity(bad_sum.data(), bad_sum.size(), guid, number) &&
+						  !ReadSsetIdentity(sset.data(), 100, guid, number),
+					  "no identity read from a TAPE, from an SSET whose checksum fails, or from one cut short");
+			}
 			Check(ErrorOf([&] { WalkMtfSet(file, 5); }).find("holds 4 backup sets: position 5") != std::string::npos,
 				  "sets_plain: a position past the sets is refused, naming their count");
 			Check(ErrorOf([&] { WalkMtfSet(file, 0); }).find("numbered from 1") != std::string::npos,
@@ -398,6 +430,22 @@ int main() {
 			Check(ErrorOf([&] { WalkMtfSet(inside, 4); }).find("holds 3 whole backup sets, then is cut short") !=
 					  std::string::npos,
 				  "sets_plain cut inside its fourth set: position 4 refused by name");
+			{
+				// With no list, each whole set's SSET is the walk's, the same GUID as the whole file's.
+				const auto walked = LocateMtfFileSets(inside);
+				bool same = guids.size() == 4 && walked.count == 3 && !walked.all && walked.bounds.empty();
+				for (uint32_t p = 1; same && p <= 3; p++) {
+					const auto sset = SsetHeaderOf(inside, walked, p);
+					Guid guid;
+					uint32_t number = 0;
+					same = ReadSsetIdentity(sset.data(), sset.size(), guid, number) && number == p &&
+						   guid.bytes == guids[p - 1].bytes;
+				}
+				Check(same && ErrorOf([&] {
+								  SsetHeaderOf(inside, walked, 4);
+							  }).find("holds 3 whole backup sets, then is cut short") != std::string::npos,
+					  "sets_plain cut inside its fourth set: the three whole sets' SSETs from the walk, their GUIDs");
+			}
 			// The re-review of #815: one whole set, then a second being appended whose SSET block is not whole yet (the
 			// first NOINIT append; its SSET is 1 KB, a 152-byte header and its SPAD, cut 512 bytes in): its first set
 			// reads, the file marked not whole, the second refused by name. The walk stops at the SSET, so the file
@@ -439,6 +487,25 @@ int main() {
 			MemoryAccess first_cut("sets_plain_first.bak", bytes.data(), static_cast<size_t>(bounds[0].tail - mark));
 			Check(!ErrorOf([&] { ReadBackupSet(first_cut, WalkMtfSet(first_cut, 1)); }).empty(),
 				  "cut inside its first set: refused, as a file cut short was");
+			{
+				// oluies's review of #819, (1): a file walked whole (no list, one SSET, the walk ending at a block
+				// boundary) is position 1 only if its SSET says set 1 -- checked as on every other path.
+				const auto first = WalkMtfSet(file, 1);
+				const auto *sset = first.Find("SSET");
+				const size_t after = first.blocks.size() > 3 ? static_cast<size_t>(first.blocks[3].offset) : 0;
+				Bytes alone(bytes.begin(), bytes.begin() + after);
+				MemoryAccess own("sets_plain_alone.bak", alone.data(), alone.size());
+				const bool reads = after > 0 && sset && LocateMtfFileSets(own).walked_whole &&
+								   DataSetNumber(*WalkMtfSet(own, 1).Find("SSET")) == 1;
+				Bytes renumbered = alone;
+				if (sset && sset->offset + 63 < renumbered.size()) {
+					renumbered[sset->offset + 62] = 2;	// the u16 data set number, outside the checksummed 50 bytes
+				}
+				MemoryAccess other("sets_plain_renumbered.bak", renumbered.data(), renumbered.size());
+				Check(reads &&
+						  ErrorOf([&] { WalkMtfSet(other, 1); }).find("its SSET says it is set 2") != std::string::npos,
+					  "a file walked whole whose one SSET says set 2: refused for position 1");
+			}
 			// A list that does not ascend is no list: the file is walked whole, the set taken by its SSET.
 			Bytes swapped = bytes;
 			const size_t last = swapped.size() - mark;

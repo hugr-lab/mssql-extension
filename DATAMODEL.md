@@ -2047,8 +2047,10 @@ flowchart LR
     open or the statement. The warm-up's second round runs after
     a sweep too: what lies in a pass no sweep read -- a stripe's other family, a differential's full, a pass mapped by
     its headers -- is warmed as with none.
-- **The media set is checked whole** (`OpenBackupHeaders`): one backup set per file (an appended
-  set is refused), one backup set GUID and one media set in every family, every
+- **The media set is checked whole** (`OpenBackupHeaders`): one backup set of each file, at the
+  call's `position` (spec 101: a file of several sets, appended with NOINIT, is located once -- the filemark list
+  of its last block, `MtfFileSets` / `LocateContainerSets`, `LocateFamilySets` -- and the set walked alone), one
+  backup set GUID and one media set in every family, every
   `FamilySequenceNumber` of `FamilyCount` present once (a missing one is named), and the trailer's
   `BackupSize` (SCIN +96, the set's) equal to the sum the families' layout gives. A container's
   data set has no TAPE block: its media label is the chain block at 0x1E0 (`ReadContainerTape`).
