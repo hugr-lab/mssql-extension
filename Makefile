@@ -1688,6 +1688,7 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 40 $(PROJ_DIR)test/data/backup/keys
 	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/keys
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/stripe_tail
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/stripe_log
 # Spec 085 PR 2a: the release build the backup oracle lane tests with -- httpfs linked in
 # statically (test/backup/httpfs_extension_config.cmake, at the duckdb pin's own httpfs commit), so
 # the lane reads its backups from R2 through s3://. Like bench-build, a later plain `make`

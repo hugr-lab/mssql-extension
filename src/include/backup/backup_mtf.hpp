@@ -52,8 +52,9 @@ public:
 		return nullptr;
 	}
 	//! Spec 101 part 4: ReadInOrder for one of `readers` streams read side by side in turn (a striped set's families,
-	//! its log dealt in units between them): what it reads ahead bounded to a `readers`-th of one stream's, so the set
-	//! holds no more ahead than one file would. This default ignores `readers`.
+	//! its log dealt in units between them): what it reads ahead bounded to a `readers`-th of one stream's, but never
+	//! less than what one read needs, so the set holds about what one file would (more where many readers share a small
+	//! bound). This default ignores `readers`.
 	virtual std::unique_ptr<InOrderReads> ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const {
 		(void)readers;
 		return ReadInOrder(from, to);

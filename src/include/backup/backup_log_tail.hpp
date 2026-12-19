@@ -161,9 +161,12 @@ bool ReadLogBlockAt(const RandomAccess &stream, const LogRuns &runs, size_t head
 bool ReadLogRecordAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, const Lsn &lsn,
 					 std::vector<uint8_t> &block, LogRecord &out);
 
+//! Spec 101 part 4: what a striped log's read holds beside its caller's bytes, at most: a family's units of the read
+//! are read into it a slab at a time and dealt out (StripedLog::ReadAt; oluies's review of #821, (3)).
+constexpr uint64_t STRIPED_READ_SCRATCH = 512ull << 10;
 //! What a cursor holds while it reads: the chunk it reads the stream by (4 MiB, a block never cut across
-//! two) and one block beside it, for the memory its caller reserves (D17).
-constexpr uint64_t LOG_CURSOR_BYTES = (4ull << 20) + (64ull << 10);
+//! two), one block beside it, and a striped log's scratch, for the memory its caller reserves (D17).
+constexpr uint64_t LOG_CURSOR_BYTES = (4ull << 20) + (64ull << 10) + STRIPED_READ_SCRATCH;
 
 //! The tail's records one at a time, in ForEach's order: what a table function returns a chunk of per
 //! call. Reads through the reader's stream as it goes (a chunk of 4 MiB at a time), telling it where before each

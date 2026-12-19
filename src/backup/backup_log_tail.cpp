@@ -363,28 +363,33 @@ void StripedLog::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
 		const uint64_t pos = offset - r.at;
 		const uint64_t take = std::min<uint64_t>(count, r.length - pos);
 		const uint64_t first = pos / unit, last = (pos + take - 1) / unit;
-		if (last - first < n) {
-			// A family holds one unit of it at most: each piece read where it lies.
-			for (uint64_t at = offset; at < offset + take;) {
-				const Piece piece = Locate(at, offset + take - at);
-				streams_[piece.family]->ReadAt(piece.at, dest + (at - offset), piece.length);
-				at += piece.length;
+		// A family's units of it lie one after another in its stream: read a slab of them at a time (a remote family
+		// not read ahead pays a request a slab, not one a unit), dealt out unit by unit. A slab is STRIPED_READ_SCRATCH
+		// at most, held within the cursor's reservation (LOG_CURSOR_BYTES); a unit longer than that is read alone,
+		// straight into place.
+		const uint64_t slab = std::max<uint64_t>(1, STRIPED_READ_SCRATCH / unit);
+		for (uint64_t f = 0; f < n; f++) {
+			const uint64_t j0 = first + (f + n - first % n) % n;  // its first unit at or after `first`
+			if (j0 > last) {
+				continue;
 			}
-		} else {
-			// A family's units of it lie one after another in its stream: one read a family, dealt out unit by unit
-			// (a remote family not read ahead pays a request a family, not one a unit).
-			for (uint64_t f = 0; f < n; f++) {
-				const uint64_t j0 = first + (f + n - first % n) % n;  // its first unit at or after `first`
-				const uint64_t j1 = last - (last % n + n - f) % n;	  // its last at or before `last`
-				const uint64_t from = j0 == first ? pos % unit : 0;
-				const uint64_t until = j1 == last ? (pos + take - 1) % unit + 1 : unit;
-				const uint64_t length = (j1 / n - j0 / n) * unit + until - from;
+			const uint64_t j1 = last - (last % n + n - f) % n;	// its last at or before `last`
+			for (uint64_t s0 = j0; s0 <= j1; s0 += slab * n) {
+				const uint64_t s1 = std::min(j1, s0 + (slab - 1) * n);	// the slab's last unit
+				const uint64_t from = s0 == first ? pos % unit : 0;
+				const uint64_t until = s1 == last ? (pos + take - 1) % unit + 1 : unit;
+				const uint64_t at = r.units_at[f] + (s0 / n) * unit + from;
+				if (s0 == s1) {
+					streams_[f]->ReadAt(at, dest + (s0 * unit + from - pos), static_cast<size_t>(until - from));
+					continue;
+				}
+				const uint64_t length = (s1 / n - s0 / n) * unit + until - from;
 				held.resize(static_cast<size_t>(length));
-				streams_[f]->ReadAt(r.units_at[f] + (j0 / n) * unit + from, held.data(), static_cast<size_t>(length));
-				for (uint64_t j = j0; j <= j1; j += n) {
+				streams_[f]->ReadAt(at, held.data(), static_cast<size_t>(length));
+				for (uint64_t j = s0; j <= s1; j += n) {
 					const uint64_t lo = j == first ? pos % unit : 0;
 					const uint64_t hi = j == last ? (pos + take - 1) % unit + 1 : unit;
-					std::memcpy(dest + (j * unit + lo - pos), held.data() + ((j / n - j0 / n) * unit + lo - from),
+					std::memcpy(dest + (j * unit + lo - pos), held.data() + ((j / n - s0 / n) * unit + lo - from),
 								static_cast<size_t>(hi - lo));
 				}
 			}
@@ -396,7 +401,8 @@ void StripedLog::ReadAt(uint64_t offset, uint8_t *dest, size_t count) const {
 }
 
 //! A striped log's reads ahead: each family's own, told the parts of the log its stream holds, in order, and given a
-//! share of one stream's bound (ReadInOrderAmong), so the set together reads no further ahead than one file would.
+//! share of one stream's bound (ReadInOrderAmong): the set together reads about as far ahead as one file would, but
+//! never less than a piece a family (so many families under a small budget hold more; oluies's review of #821, (6)).
 //! "In order" per family holds because a unit (64 KB) is longer than any log block (60 KB): the cursor's re-read of a
 //! block a chunk cut goes back within one unit, never into a family's earlier one.
 class StripedReadsAhead : public InOrderReads {
@@ -404,11 +410,25 @@ public:
 	StripedReadsAhead(const StripedLog &log, uint64_t from, uint64_t to) : log_(log), ahead_(log.streams_.size()) {
 		const size_t n = log.streams_.size();
 		std::vector<uint64_t> low(n, UINT64_MAX), high(n, 0);
-		for (uint64_t at = from; at < to;) {
-			const auto piece = log.Locate(at, to - at);
-			low[piece.family] = std::min(low[piece.family], piece.at);
-			high[piece.family] = std::max(high[piece.family], piece.at + piece.length);
-			at += piece.length;
+		// Each family's bounds from the unit layout, range by range: a step a range, not one a unit (oluies's review of
+		// #821, (2): a log of a TiB is 16M units).
+		for (size_t i = static_cast<size_t>(&log.RangeAt(from) - log.ranges_.data());
+			 i < log.ranges_.size() && log.ranges_[i].at < to; i++) {
+			const auto &r = log.ranges_[i];
+			const uint64_t unit = r.log.unit;
+			const uint64_t a = std::max(from, r.at) - r.at, b = std::min(to, r.at + r.length) - r.at;
+			const uint64_t first = a / unit, last = (b - 1) / unit;
+			for (size_t f = 0; f < n; f++) {
+				const uint64_t j0 = first + (f + n - first % n) % n;
+				if (j0 > last) {
+					continue;
+				}
+				const uint64_t j1 = last - (last % n + n - f) % n;
+				const uint64_t lo = r.units_at[f] + (j0 / n) * unit + (j0 == first ? a % unit : 0);
+				const uint64_t hi = r.units_at[f] + (j1 / n) * unit + (j1 == last ? (b - 1) % unit + 1 : unit);
+				low[f] = std::min(low[f], lo);
+				high[f] = std::max(high[f], hi);
+			}
 		}
 		uint32_t readers = 0;
 		for (size_t f = 0; f < n; f++) {

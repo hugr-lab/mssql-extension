@@ -9,6 +9,12 @@
 # 1 MB over three VLFs, is cut into 64 KB units dealt to the families in turn (E2): no family holds it whole. Recovered,
 # dbo.wide is the database's after the rollback, 210 rows. The record counts are fn_dump_dblog's over the same files,
 # record for record (LSN, operation, context, transaction). No SQL Server is needed.
+#
+# test/data/backup/stripe_log (test/backup/gen/stripe_log_short.sql and stripe_log_enc.sql, SQL Server 2022; oluies's
+# review of #821): a log backup over two files whose log, an insert, is one 64 KB unit a VLF at most -- its second file
+# holds the ranges' MSTL blocks and no log stream (E2) --, and log backups over two files WITH ENCRYPTION under the
+# committed test-only certificate sample_enc_cert, one as short, one with units in both files. Their records equal
+# fn_dump_dblog's over the same files, record for record, in either order of the files.
 
 require mssql
 
@@ -32,6 +38,19 @@ SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test
 	'test/data/backup/stripe_tail/stripe_tail_log_2.trn']);
 ----
 2677	43000000007200001	45000000112000001
+
+# The families in any order (oluies's review of #821, (5)): each is placed by its FamilySequenceNumber.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_log_2.trn',
+	'test/data/backup/stripe_tail/stripe_tail_log_1.trn']);
+----
+2677	43000000007200001	45000000112000001
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_x_3.bak',
+	'test/data/backup/stripe_tail/stripe_tail_x_1.bak', 'test/data/backup/stripe_tail/stripe_tail_x_2.bak']);
+----
+2662	43000000012800001	45000000112000001
 
 # The records in strictly increasing LSN order, as the cursor checks each block follows the one before it.
 query I
@@ -127,3 +146,76 @@ SELECT count(*) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tai
 	'dbo', 'static');
 ----
 100
+
+# --- a log backup too short to give every file a unit of its log (oluies's review of #821, (1)) ---
+
+# Its second file holds no log stream, only the ranges' MSTL blocks: its trailer says what it is, a log backup.
+query TII
+SELECT backup_type, backup_sets, family_count FROM mssql_backup_info(['test/data/backup/stripe_log/stripe_log_short_1.trn',
+	'test/data/backup/stripe_log/stripe_log_short_2.trn']);
+----
+log	1	2
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_short_1.trn',
+	'test/data/backup/stripe_log/stripe_log_short_2.trn']);
+----
+49	42000000044800001	42000000048000004
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_short_2.trn',
+	'test/data/backup/stripe_log/stripe_log_short_1.trn']);
+----
+49	42000000044800001	42000000048000004
+
+query III
+SELECT count(*), count(*) FILTER (WHERE status = 'committed'), sum(records)
+FROM mssql_backup_transactions(['test/data/backup/stripe_log/stripe_log_short_1.trn',
+	'test/data/backup/stripe_log/stripe_log_short_2.trn']);
+----
+3	3	11
+
+# --- encrypted striped log backups (oluies's review of #821, (5)): each family's container decrypted ---
+
+statement error
+SELECT count(*) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+no mssql_backup_key secret whose scope matches the path holds its key
+
+statement ok
+CREATE SECRET stripe_enc (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/stripe_log/sample_enc_cert.cer',
+	PRIVATE_KEY 'test/data/backup/stripe_log/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!');
+
+query TT
+SELECT backup_type, encrypted FROM mssql_backup_info(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+log	true
+
+# Units in both files.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+2887	42000000049600001	42000000345600052
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_2.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_1.trn']);
+----
+2887	42000000049600001	42000000345600052
+
+query III
+SELECT count(*), count(*) FILTER (WHERE status = 'committed'), sum(records)
+FROM mssql_backup_transactions(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+162	162	2850
+
+# Short: its second file's container holds no log stream.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_short_2.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_short_1.trn']);
+----
+110	42000000043200001	42000000048800001

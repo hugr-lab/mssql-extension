@@ -985,6 +985,33 @@ int main() {
 		Check(ordered && told_bytes == watched.Size(),
 			  "reads ahead: each family asked once for a third of one stream's, told its own parts in order, the log's "
 			  "bytes in all");
+		// Each family's bounds, computed range by range (oluies's review of #821, (2)), are exactly where its parts
+		// lie.
+		bool tight = true;
+		for (uint32_t f = 0; f < n; f++) {
+			uint64_t low = UINT64_MAX, high = 0;
+			for (const auto &t : told[f]->told) {
+				low = std::min(low, t.first);
+				high = std::max(high, t.first + t.second);
+			}
+			tight = tight && told[f]->asked[0] == std::make_pair(low, high);
+		}
+		auto partial = watched.ReadInOrder(5000, 15000);
+		for (uint32_t f = 0; f < n; f++) {
+			told[f]->told.clear();
+		}
+		partial->Before(5000, 10000);
+		for (uint32_t f = 0; f < n; f++) {
+			uint64_t low = UINT64_MAX, high = 0;
+			for (const auto &t : told[f]->told) {
+				low = std::min(low, t.first);
+				high = std::max(high, t.first + t.second);
+			}
+			tight = tight && told[f]->asked.size() == 2 && told[f]->asked[1] == std::make_pair(low, high);
+		}
+		Check(tight,
+			  "reads ahead: each family asked for exactly the span its parts lie in, of the whole log and of a "
+			  "part across both ranges");
 		// What does not describe one log is refused by name.
 		auto refusal =
 			[&](const std::function<void(std::vector<std::vector<uint8_t>> &, std::vector<MtfLayout> &)> &edit) {
@@ -1063,6 +1090,94 @@ int main() {
 				  ErrorOf([&] { StripedLog odd(streams, {layout_of[0]}); }).find("3 families and 1 layouts") !=
 					  std::string::npos,
 			  "no families, or not a layout each: refused");
+	}
+	std::cout << "Spec 101 part 4: a striped log read a slab at a time (oluies's review of #821, (3))" << std::endl;
+	{
+		// Units of 128 KB: a slab of STRIPED_READ_SCRATCH holds 4 of a family's units, so a family's 11 units of the
+		// range are read in 3 slabs; reads of every size and place give the log's bytes.
+		const uint32_t unit = 128u << 10, n = 2;
+		const uint64_t begin = 0x400000, start = begin + 8192, end = start + 21 * uint64_t(unit) + 5120;
+		auto byte_of = [](uint64_t at) { return static_cast<uint8_t>((at * 7 + at / 512 * 13 + at / 65536) & 0xff); };
+		std::vector<uint8_t> log;
+		for (uint64_t at = start; at < end; at++) {
+			log.push_back(byte_of(at));
+		}
+		const uint64_t count = (end - start + unit - 1) / unit;
+		std::vector<std::vector<uint8_t>> files(n);
+		std::vector<MtfLayout> layouts(n);
+		for (uint32_t f = 0; f < n; f++) {
+			auto &b = files[f];
+			MtfBlock block;
+			block.type = "MSTL";
+			block.offset = 0;
+			b.resize(1024, 0);
+			std::memcpy(b.data(), "MSTL", 4);
+			auto put = [&](size_t at, uint64_t value, int bytes) {
+				for (int i = 0; i < bytes; i++) {
+					b[at + i] = static_cast<uint8_t>(value >> (8 * i));
+				}
+			};
+			put(56, unit, 4);
+			put(60, start, 8);
+			put(68, end, 8);
+			put(92, 11, 4);
+			put(96, 8u << 20, 4);
+			put(104, begin, 8);
+			block.header.assign(b.begin(), b.begin() + MSTL_HEADER_BYTES);
+			const uint64_t share = (count - f - 1) / n + 1;
+			MtfStream units;
+			units.id = "MQTL";
+			units.data_offset = b.size();
+			units.length = 2 + share * unit;
+			b.resize(b.size() + units.length, 0);
+			for (uint64_t k = 0; k < share; k++) {
+				const uint64_t j = k * n + f;
+				for (uint64_t i = 0; i < unit && start + j * unit + i < end; i++) {
+					b[units.data_offset + 2 + k * unit + i] = byte_of(start + j * unit + i);
+				}
+			}
+			block.streams.push_back(units);
+			layouts[f].blocks.push_back(block);
+		}
+		MemoryAccess one("s1", files[0].data(), files[0].size()), two("s2", files[1].data(), files[1].size());
+		// Each family's reads counted: a whole read is three a family, none longer than the scratch.
+		struct Counted : public RandomAccess {
+			const RandomAccess &inner;
+			mutable std::vector<size_t> reads;
+			explicit Counted(const RandomAccess &inner_p) : inner(inner_p) {}
+			uint64_t Size() const override {
+				return inner.Size();
+			}
+			void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override {
+				reads.push_back(count);
+				inner.ReadAt(offset, dest, count);
+			}
+			const std::string &Name() const override {
+				return inner.Name();
+			}
+		};
+		Counted counted_one(one), counted_two(two);
+		StripedLog striped({&counted_one, &counted_two}, {&layouts[0], &layouts[1]});
+		std::vector<uint8_t> whole(log.size());
+		striped.ReadAt(0, whole.data(), whole.size());
+		bool slabs = true;
+		for (const Counted *c : {&counted_one, &counted_two}) {
+			slabs = slabs && c->reads.size() == 3 &&
+					*std::max_element(c->reads.begin(), c->reads.end()) <= STRIPED_READ_SCRATCH;
+		}
+		Check(slabs, "a whole read: three reads a family (11 units, 4 a slab), none past STRIPED_READ_SCRATCH");
+		bool same = whole == log;
+		for (uint64_t at = 0; same && at < log.size(); at += 99991) {
+			for (const uint64_t want : {uint64_t(1000), uint64_t(unit) + 17, 5 * uint64_t(unit) + 333, 4ull << 20}) {
+				const size_t c = static_cast<size_t>(std::min<uint64_t>(want, log.size() - at));
+				std::vector<uint8_t> part(c);
+				striped.ReadAt(at, part.data(), c);
+				same = same && std::equal(part.begin(), part.end(), log.begin() + at);
+			}
+		}
+		Check(striped.Size() == log.size() && STRIPED_READ_SCRATCH / unit == 4 && same,
+			  "a range of 22 units of 128 KB over two families read whole and in parts, a slab of 4 units at a time: "
+			  "the log's bytes");
 	}
 	std::cout << "Spec 101 part 4: the stripe_tail fixture, a tail no family holds whole" << std::endl;
 	{

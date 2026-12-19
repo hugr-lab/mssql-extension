@@ -346,7 +346,8 @@ against `fn_dump_dblog` over the same files.
 - **The range is cut into units of that size, dealt in turn from the first family**: unit j to family j mod N (by
   FamilySequenceNumber), its (j div N)-th unit in that family's MQTL stream for the range (after the stream's 2-byte
   lead-in, 0). Each VLF starts again at the first family. The range's last unit is padded with zeros to the unit; a family
-  with no unit of a range has its MSTL block and no MQTL stream (`d2_full`: a tail of one unit, the second family none).
+  with no unit of a range has its MSTL block and no MQTL stream (`d2_full`: a tail of one unit, the second family none;
+  `stripe_log_short`: a log backup of one unit a VLF, its second file with MSTL blocks and no stream at all).
   A unit does not follow block boundaries: a log block runs on in the next family. The "padding sectors" spec 090 D11
   noted (2026-12-06) are the log's own sectors of spaces (a char(2000) row's), matched where they were not; units are
   64 KB whatever `MAXTRANSFERSIZE` is.
@@ -370,7 +371,7 @@ against `fn_dump_dblog` over the same files.
   and deals them out (one request a family, not one a unit, where nothing reads ahead); `ReadInOrder` asks each
   family to read its own parts in order (`StripedReadsAhead`) with a share of one stream's bound
   (`RandomAccess::ReadInOrderAmong`: `BoundFile`'s waves a `readers`-th as long, at least a piece), so a striped log
-  holds no more ahead than one file would. Per family the reads never go back because a unit (64 KB) is longer than
+  holds about what one file would ahead -- more where many families share a small bound, a piece each at least. Per family the reads never go back because a unit (64 KB) is longer than
   any log block (60 KB). `LogTailReader(const StripedLog &, …)` takes its ranges as the spans. A read's errors name
   an offset in this address space (its name says so: "x_1.bak (the log of its 2 families, in log order)").
 - `OpenedHeaders::LogStream()` / `LogTail()`: the first family's stream and MQTL streams for a set of one family, as
@@ -397,6 +398,30 @@ against `fn_dump_dblog` over the same files.
   open transaction's updates too (the committed fixture has them all: 400 inserts, 40 updates). Not changed: errors
   name the striped address space's offset, not a family's file and offset -- the cursor and `ReadLogBlockAt` compose
   them, and mapping them is a change to spec 090's functions.
+- oluies's review of #821 (applied):
+  - (1) A log backup too short to give every family a unit of its log -- each VLF's range one 64 KB unit at most --
+    has families with MSTL blocks and no MQTL stream at all, and `ReadBackupSet` refused such a file ("neither a data
+    stream nor a log stream"), so every function refused the set. With neither stream the kind is now the trailer's
+    SCIN letter, and only `L` is taken (`BackupSetHeader::kind_recorded`). Measured on 2022: a full of a 386-page
+    database striped over 8 and over 64 files, plain and compressed, and a differential over 8 keep an MSDA block in
+    every file; a log backup over 8 files left 6 with no stream (67 records, `fn_dump_dblog`'s record for record in any
+    order of the files). Fixture `stripe_log_short` (2022, run by default; generate.sh checks its second file holds no
+    log stream): a log backup over two files, 49 records, its second file 45 KB with MSTL blocks and no stream; equal to
+    `fn_dump_dblog`'s record for record in either order.
+  - (2) `StripedReadsAhead` computes each family's bounds range by range from the unit layout, not by locating every
+    unit of [from, to) (a log of a TiB is 16M units of 64 KB); a C++ check that the bounds are exactly where the
+    family's parts lie.
+  - (3) `StripedLog::ReadAt` reads a family's units a slab at a time, `STRIPED_READ_SCRATCH` (512 KB, 8 units) at most,
+    now part of `LOG_CURSOR_BYTES` (the cursor's reservation, D17; reserved for a set of one family too, which never
+    uses it); a unit longer than a slab is read straight into place. A C++ case of 128 KB units: a family's 11 read in
+    three reads, none past the scratch.
+  - (5) The families passed in reverse order (SQL), and encrypted striped log backups: fixture `stripe_log_enc` (2022,
+    not run by default: the oracle lane holds no key), two log backups over two files WITH ENCRYPTION under the
+    committed `sample_enc_cert` -- one as short (110 records, the second file's container no log stream), one with
+    units in both files (2887) --, equal to `fn_dump_dblog`'s record for record.
+  - (6) The comments say what the bound is: a piece a family at least, so many families under a small budget hold
+    more than one file would.
+  - Not done: (4) errors still name the striped address space's offset (above).
 - The oracle lane: the fixture is generated on every version (run by default), its fulls compared under recovery with
   RESTORE (`compare_rows.sh` RECOVERY), every set's log with `fn_dump_dblog` (LOG_SETS). Run locally on 2022: six sets
   equal. On 2019 and 2025 (throwaway containers) the three striped sets equal `fn_dump_dblog` record for record and the

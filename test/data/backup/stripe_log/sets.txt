@@ -1,0 +1,3 @@
+stripe_log_short|stripe_log_short_1.trn,stripe_log_short_2.trn
+stripe_log_enc_short|stripe_log_enc_short_1.trn,stripe_log_enc_short_2.trn
+stripe_log_enc|stripe_log_enc_1.trn,stripe_log_enc_2.trn

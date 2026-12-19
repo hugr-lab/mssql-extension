@@ -1752,9 +1752,11 @@ flowchart BT
   MSTL blocks) for several -- and `LogTail()` the tail over it, so D11's summary, the log map's positions, restore
   mode's passes, a log version's chain and the record listing read the log the same way whatever the set's stripes.
   The walk keeps an MSTL's range with its header (`MtfBlock::header`, `MSTL_HEADER_BYTES`), so building it reads
-  nothing; a read of many units reads each family's units of a range at once. Families that do not describe one log
-  (their ranges differ, a stream not holding exactly its share of units) are refused by name, at the first read of
-  the log; the pages read as before.
+  nothing; a read of many units reads each family's units of a range a slab at a time (`STRIPED_READ_SCRATCH`, 512 KB,
+  part of the cursor's reservation `LOG_CURSOR_BYTES`). A family with no unit of any range -- a quiet database's log
+  backup striped over several files -- holds MSTL blocks and no MQTL stream; its trailer's SCIN letter says it is a log
+  backup's. Families that do not describe one log (their ranges differ, a stream not holding exactly its share of
+  units) are refused by name, at the first read of the log; the pages read as before.
 - **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads the log
   (`OpenedHeaders::LogTail()`, family 1's MQTL streams or a striped set's `StripedLog`) once (`LogTailReader` / `LogTailCursor`: 512-byte sectors put back, the slot array,
   each record's header; E3§6, checked against `fn_dump_dblog` record by record) into a `FuzzySummary`,
