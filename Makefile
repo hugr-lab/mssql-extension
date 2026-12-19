@@ -1688,6 +1688,8 @@ test-backup-golden:
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/sets
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 40 $(PROJ_DIR)test/data/backup/keys
 	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/keys
+	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/moves
+	python3 -I $(PROJ_DIR)test/backup/compare_catalog.py --duckdb build/release/duckdb --min-fields 1000 $(PROJ_DIR)test/data/backup/moves
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 $(PROJ_DIR)test/data/backup/stripe_tail
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/stripe_log
 	python3 -I $(PROJ_DIR)test/backup/compare_info.py --duckdb build/release/duckdb --min-fields 100 --keys $(PROJ_DIR)test/data/backup/tde_tail

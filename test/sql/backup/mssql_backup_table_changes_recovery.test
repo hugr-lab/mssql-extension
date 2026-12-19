@@ -93,7 +93,7 @@ SELECT count(*) FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'chang
 query I
 SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() OVER () rowid FROM (DESCRIBE SELECT * FROM mssql_backup_table_changes(getvariable('ot'), 'dbo', 'changed', start_version := 1, end_version := 2, recovery := true)))
 ----
-[change_type, id, v, note, _mssql_rid]
+[change_type, id, v, note, _mssql_rid, _mssql_old_rid, _mssql_cause]
 
 # ROW-compressed tables of every key form, a heap with forwarded rows, page splits: dirty and stale as read, nothing
 # recovered.

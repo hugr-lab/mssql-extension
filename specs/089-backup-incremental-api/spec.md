@@ -526,7 +526,12 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   deleted, instead of x. "As of" stays right as multisets (D3's limit; second review of #802). A pair at
   two rids is reported as an `update_preimage` / `update_postimage` with equal values. Every row gets a
   column `_mssql_old_rid` (NULL unless the row is the postimage of a move), which the applier matches on
-  (D3). Default false, DQ-47's behaviour.
+  (D3). Default false, DQ-47's behaviour. PR 1c: `_mssql_old_rid` and `_mssql_cause` are columns of every
+  listing, after `_mssql_rid`, `rid_moves` given or not (one schema whatever the options); the value digest is
+  the compared columns in column id order, each its id, bytes and length, an off-row value assembled into it,
+  so one value is one digest in row or off row and in any record form (measured on `moves.sql`: a heap
+  REBUILD, a shrink, a PAGE heap rebuilt, a heap rebuilt into ROW form, values off row and in row, a SPLIT's
+  rows -- every one a move).
 - **`_mssql_cause`** on `table_changes`' rows: `truncate` or `switch_out` on a removed row whose
   rowset a TRUNCATE emptied or a SWITCH OUT took, by the rowset rule `schema_changes` reports
   `table_truncated` and `partition_switched_out` by; else NULL. The collector knows each page's rowset.
@@ -535,7 +540,19 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   freed page ids (third review of #802). The applier takes those events' rows by it (D3), never by
   evaluating the partition function in the lake, and never by partition number, which a SPLIT or MERGE in
   the step renumbers (second review of #802). Only these two values: `__history`'s `reload` is the
-  applier's (D10).
+  applier's (D10). Measured in PR 1c (`moves.sql`, 2025):
+  - a SWITCH OUT trades the target's empty rowset into the partition it empties, which `schema_changes`
+    read as a partition switched in -- a `table_reload` of the whole table, so the cause could never apply.
+    A rowset switched in is a reload only when it may have held rows in its other table (PR 1c): its row
+    count, or any page of its units (sysrowsets' count is written lazily, so a copy can count 0 of a
+    rowset that holds rows); rows put in the empty one since are on pages written since, which the row
+    changes see;
+  - a small table TRUNCATEd and loaded again whose reload takes back the page it started on keeps its
+    unit's first page, its rowset and its row count; its first IAM page moves, but a shrink moves that too.
+    Nothing in the catalog tells it from rows deleted and inserted in place, so it is no `table_truncated`
+    and its rows pair by place: D3's limit (a row deleted and replaced inside one step reads as an update),
+    not a wrong mirror. Measured with the reload first in the step; after a shrink the reload went
+    elsewhere and the truncation was seen.
 - **Clustered columnstore row changes** (088 D7, the evidence measured on E11). Between two states the
   changed rows are:
   - the rows of rowgroups that appeared, disappeared or became TOMBSTONE;
@@ -549,7 +566,10 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   measured.
 - **By-value comparison where layouts differ** (files-as-base, 085's fixes). E25 §2 measured a REBUILD
   after an `ALTER COLUMN` listing every row. Whether 086 PR 2's by-value form (`ValueForm`) now covers it
-  is checked first, and the comparison is fixed if not.
+  is checked first, and the comparison is fixed if not. PR 1c: it did not (`moves.sql`'s `c_alter`, a
+  size-of-data `ALTER COLUMN` then a REBUILD, and `c_rowcomp`, rebuilt into ROW form: every row an
+  update with equal values); rows are now compared by value whenever the two states' rowsets lay records
+  out in more than one form (compression, or any physical column's place).
 
 ## The applier (surface)
 

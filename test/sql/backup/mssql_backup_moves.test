@@ -1,0 +1,261 @@
+# name: test/sql/backup/mssql_backup_moves.test
+# description: Spec 089 PR 1c: rows that move between two states (rid_moves, _mssql_old_rid) and rowsets read whole (_mssql_cause)
+# group: [mssql]
+#
+# The committed moves fixture (test/backup/gen/moves.sql, then moves_changes.sql and a differential): keyless heaps
+# rebuilt, shrunk, rebuilt into other record forms, identical rows exchanged, a row deleted while another takes its
+# values; tables TRUNCATEd and loaded again, partitions truncated and switched out, a SPLIT; a size-of-data ALTER COLUMN
+# rebuilt (task 5). The oracle lane compares both states with RESTORE and the feed over the pair (compare_feed.py) on
+# every version. No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+SET VARIABLE f = 'test/data/backup/moves/moves_full.bak'
+
+statement ok
+SET VARIABLE d = 'test/data/backup/moves/moves_diff.bak'
+
+# The two new columns, after _mssql_rid.
+query I
+SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() OVER () rowid FROM (DESCRIBE SELECT * FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'h_swap', diff := getvariable('d'))));
+----
+[change_type, a, b, _mssql_rid, _mssql_old_rid, _mssql_cause]
+
+# The schema events. A SWITCH OUT swaps the target's empty rowset into the partition it empties: p_part is no reload for
+# it (the rowset held no rows), p_out, given p_part's rows, is. p_part's truncated partition is 3 in the newer state
+# (2 before the SPLIT at 50); p_gone and filler dropped.
+query TTT
+SELECT change_type, name, partitions FROM mssql_backup_schema_changes(getvariable('f'), diff := getvariable('d')) ORDER BY ALL
+----
+partition_switched_out	p_out	[1]
+partition_switched_out	p_part	[3]
+table_dropped	NULL	NULL
+table_dropped	NULL	NULL
+table_reload	p_out	NULL
+table_truncated	p_part	[3]
+table_truncated	p_str	[1]
+table_truncated	t_nu	[1]
+table_truncated	t_trunc_ck	[1]
+
+# The changes of every table: their kinds (and causes), and how many are moves, without and with rid_moves.
+statement ok
+CREATE MACRO kinds(t, m) AS TABLE
+SELECT coalesce(string_agg(change_type || coalesce(':' || _mssql_cause, '') || '=' || n, ' '
+	ORDER BY change_type, _mssql_cause NULLS FIRST), '-') AS k, coalesce(sum(n) FILTER (WHERE has_old), 0) AS moves
+FROM (SELECT change_type, _mssql_cause, _mssql_old_rid IS NOT NULL AS has_old, count(*) AS n
+	FROM mssql_backup_table_changes(getvariable('f'), 'dbo', t, diff := getvariable('d'), rid_moves := m) GROUP BY ALL)
+
+# Without rid_moves (DQ-47's pairing by _mssql_rid): a moved heap row is a delete and an insert; the rows of a truncated
+# or switched-out rowset are deleted for it, a truncated one's newer rows inserted, none paired by key or place (p_part:
+# 100 truncated, 100 switched out, 100 switched out to p_gone, dropped -- plain deletes, as schema_changes reports none --,
+# 50 moved by the SPLIT); c_alter and c_rowcomp, rebuilt without a dropped column and into ROW form, compared by their
+# values (task 5: every row an update with equal values before).
+query TTI
+SELECT * FROM (
+SELECT 'c_alter' AS t, * FROM kinds('c_alter', false)
+UNION ALL SELECT 'c_rowcomp' AS t, * FROM kinds('c_rowcomp', false)
+UNION ALL SELECT 'h_lob' AS t, * FROM kinds('h_lob', false)
+UNION ALL SELECT 'h_page' AS t, * FROM kinds('h_page', false)
+UNION ALL SELECT 'h_quiet' AS t, * FROM kinds('h_quiet', false)
+UNION ALL SELECT 'h_rebuild' AS t, * FROM kinds('h_rebuild', false)
+UNION ALL SELECT 'h_row' AS t, * FROM kinds('h_row', false)
+UNION ALL SELECT 'h_shrink' AS t, * FROM kinds('h_shrink', false)
+UNION ALL SELECT 'h_swap' AS t, * FROM kinds('h_swap', false)
+UNION ALL SELECT 'h_tie' AS t, * FROM kinds('h_tie', false)
+UNION ALL SELECT 'p_out' AS t, * FROM kinds('p_out', false)
+UNION ALL SELECT 'p_part' AS t, * FROM kinds('p_part', false)
+UNION ALL SELECT 'p_str' AS t, * FROM kinds('p_str', false) UNION ALL SELECT 't_nu' AS t, * FROM kinds('t_nu', false)
+UNION ALL SELECT 't_trunc' AS t, * FROM kinds('t_trunc', false)
+UNION ALL SELECT 't_trunc_ck' AS t, * FROM kinds('t_trunc_ck', false)
+) ORDER BY t
+----
+c_alter	-	0
+c_rowcomp	-	0
+h_lob	delete=20 insert=20	0
+h_page	delete=500 insert=500	0
+h_quiet	update_postimage=10 update_preimage=10	0
+h_rebuild	delete=400 insert=400	0
+h_row	delete=300 insert=300	0
+h_shrink	delete=300 insert=300	0
+h_swap	delete=1 update_postimage=1 update_preimage=1	0
+h_tie	update_postimage=3 update_preimage=3	0
+p_out	insert=100	0
+p_part	delete=150 delete:switch_out=100 delete:truncate=100 insert=60	0
+p_str	delete:truncate=9	0
+t_nu	delete:truncate=40 insert=40	0
+t_trunc	-	0
+t_trunc_ck	delete:truncate=10 insert=10	0
+
+# With rid_moves: the rows that moved paired by their values -- a REBUILD (twice, a change between: the four rows changed
+# are a delete and an insert), a shrink, a PAGE heap rebuilt, a heap rebuilt into ROW form, values off row and in row,
+# the SPLIT's 50 -- each an update_preimage at its older rid and an update_postimage naming it. Identical rows exchanged
+# for rows of other values pair by place still (h_tie); the rowsets read whole are as without.
+query TTI
+SELECT * FROM (
+SELECT 'c_alter' AS t, * FROM kinds('c_alter', true)
+UNION ALL SELECT 'c_rowcomp' AS t, * FROM kinds('c_rowcomp', true)
+UNION ALL SELECT 'h_lob' AS t, * FROM kinds('h_lob', true)
+UNION ALL SELECT 'h_page' AS t, * FROM kinds('h_page', true)
+UNION ALL SELECT 'h_quiet' AS t, * FROM kinds('h_quiet', true)
+UNION ALL SELECT 'h_rebuild' AS t, * FROM kinds('h_rebuild', true)
+UNION ALL SELECT 'h_row' AS t, * FROM kinds('h_row', true)
+UNION ALL SELECT 'h_shrink' AS t, * FROM kinds('h_shrink', true)
+UNION ALL SELECT 'h_swap' AS t, * FROM kinds('h_swap', true)
+UNION ALL SELECT 'h_tie' AS t, * FROM kinds('h_tie', true) UNION ALL SELECT 'p_out' AS t, * FROM kinds('p_out', true)
+UNION ALL SELECT 'p_part' AS t, * FROM kinds('p_part', true)
+UNION ALL SELECT 'p_str' AS t, * FROM kinds('p_str', true) UNION ALL SELECT 't_nu' AS t, * FROM kinds('t_nu', true)
+UNION ALL SELECT 't_trunc' AS t, * FROM kinds('t_trunc', true)
+UNION ALL SELECT 't_trunc_ck' AS t, * FROM kinds('t_trunc_ck', true)
+) ORDER BY t
+----
+c_alter	-	0
+c_rowcomp	-	0
+h_lob	update_postimage=20 update_preimage=20	20
+h_page	update_postimage=500 update_preimage=500	500
+h_quiet	update_postimage=10 update_preimage=10	0
+h_rebuild	delete=4 insert=4 update_postimage=396 update_preimage=396	396
+h_row	update_postimage=300 update_preimage=300	300
+h_shrink	update_postimage=300 update_preimage=300	300
+h_swap	delete=1 update_postimage=1 update_preimage=1	1
+h_tie	update_postimage=3 update_preimage=3	0
+p_out	insert=100	0
+p_part	delete=100 delete:switch_out=100 delete:truncate=100 insert=10 update_postimage=50 update_preimage=50	50
+p_str	delete:truncate=9	0
+t_nu	delete:truncate=40 insert=40	0
+t_trunc	-	0
+t_trunc_ck	delete:truncate=10 insert=10	0
+
+# A row deleted while another is updated to its values (spec 089 § The change feed): by values first, a move of the
+# deleted row (10, 10) onto the other's place, whose old values (20, 20) are the delete; by place, a delete and an update.
+query TIIT
+SELECT change_type, a, b, _mssql_old_rid = (SELECT _mssql_rid FROM mssql_backup_scan(getvariable('f'), 'dbo', 'h_swap') WHERE a = 10)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'h_swap', diff := getvariable('d'), rid_moves := true) ORDER BY 1
+----
+delete	20	20	NULL
+update_postimage	10	10	true
+update_preimage	10	10	NULL
+
+query TII
+SELECT change_type, a, b FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'h_swap', diff := getvariable('d')) ORDER BY 1
+----
+delete	10	10
+update_postimage	10	10
+update_preimage	20	20
+
+# Every move: its postimage names the rid of a preimage of the same values, one of the older state's rows, and a rid the
+# row no longer has.
+statement ok
+CREATE MACRO move_check(t) AS TABLE
+WITH c AS (FROM mssql_backup_table_changes(getvariable('f'), 'dbo', t, diff := getvariable('d'), rid_moves := true)),
+	post AS (SELECT * EXCLUDE (change_type, _mssql_rid, _mssql_cause) FROM c WHERE _mssql_old_rid IS NOT NULL),
+	pre AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM c WHERE change_type = 'update_preimage'
+		AND _mssql_rid IN (SELECT _mssql_old_rid FROM c))
+SELECT (SELECT count(*) FROM post) AS moves,
+	(SELECT count(*) FROM (FROM post EXCEPT ALL FROM pre)) + (SELECT count(*) FROM (FROM pre EXCEPT ALL FROM post)) AS unequal,
+	(SELECT count(*) FROM c WHERE _mssql_old_rid IS NOT NULL
+		AND _mssql_old_rid NOT IN (SELECT _mssql_rid FROM mssql_backup_scan(getvariable('f'), 'dbo', t))) AS not_older,
+	(SELECT count(*) FROM c WHERE _mssql_old_rid = _mssql_rid) AS in_place,
+	(SELECT count(*) FROM c WHERE _mssql_old_rid IS NOT NULL AND change_type <> 'update_postimage') AS not_post
+
+query IIIII
+SELECT sum(moves), sum(unequal), sum(not_older), sum(in_place), sum(not_post) FROM (
+SELECT 'h_lob' AS t, * FROM move_check('h_lob') UNION ALL SELECT 'h_page' AS t, * FROM move_check('h_page')
+UNION ALL SELECT 'h_rebuild' AS t, * FROM move_check('h_rebuild')
+UNION ALL SELECT 'h_row' AS t, * FROM move_check('h_row')
+UNION ALL SELECT 'h_shrink' AS t, * FROM move_check('h_shrink')
+UNION ALL SELECT 'h_swap' AS t, * FROM move_check('h_swap')
+UNION ALL SELECT 'p_part' AS t, * FROM move_check('p_part')
+)
+----
+1567	0	0	0	0
+
+# The feed check (spec 089 § Testing) of every table both ways: the older state less the rows the deletions name by
+# _mssql_rid, plus the insertions, is the newer state row for row; no deletion names a row the older state lacks; a cause
+# only on a delete.
+statement ok
+CREATE MACRO feed(t, m) AS TABLE
+WITH p AS (SELECT *, _mssql_rid FROM mssql_backup_scan(getvariable('f'), 'dbo', t)),
+	q AS (SELECT *, _mssql_rid FROM mssql_backup_scan(getvariable('f'), 'dbo', t, diff := getvariable('d'))),
+	c AS (FROM mssql_backup_table_changes(getvariable('f'), 'dbo', t, diff := getvariable('d'), rid_moves := m)),
+	del AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM c WHERE change_type IN ('delete', 'update_preimage')),
+	ins AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM c WHERE change_type IN ('insert', 'update_postimage')),
+	applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) UNION ALL SELECT * FROM ins)
+SELECT (SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray,
+	(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied)) AS differ,
+	(SELECT count(*) FROM c WHERE _mssql_cause IS NOT NULL AND change_type <> 'delete') AS caused
+
+foreach m false true
+
+query III
+SELECT sum(stray), sum(differ), sum(caused) FROM (
+SELECT 'c_alter' AS t, * FROM feed('c_alter', {m}) UNION ALL SELECT 'c_rowcomp' AS t, * FROM feed('c_rowcomp', {m})
+UNION ALL SELECT 'h_lob' AS t, * FROM feed('h_lob', {m}) UNION ALL SELECT 'h_page' AS t, * FROM feed('h_page', {m})
+UNION ALL SELECT 'h_quiet' AS t, * FROM feed('h_quiet', {m})
+UNION ALL SELECT 'h_rebuild' AS t, * FROM feed('h_rebuild', {m})
+UNION ALL SELECT 'h_row' AS t, * FROM feed('h_row', {m})
+UNION ALL SELECT 'h_shrink' AS t, * FROM feed('h_shrink', {m})
+UNION ALL SELECT 'h_swap' AS t, * FROM feed('h_swap', {m}) UNION ALL SELECT 'h_tie' AS t, * FROM feed('h_tie', {m})
+UNION ALL SELECT 'p_out' AS t, * FROM feed('p_out', {m}) UNION ALL SELECT 'p_part' AS t, * FROM feed('p_part', {m})
+UNION ALL SELECT 'p_str' AS t, * FROM feed('p_str', {m}) UNION ALL SELECT 't_nu' AS t, * FROM feed('t_nu', {m})
+UNION ALL SELECT 't_trunc' AS t, * FROM feed('t_trunc', {m})
+UNION ALL SELECT 't_trunc_ck' AS t, * FROM feed('t_trunc_ck', {m})
+)
+----
+0	0	0
+
+endloop
+
+# A switched-out rowset's rows are deleted for it, every one: p_part's partition 3, 200-299; the truncated partition's
+# old rows (100-199) deleted for the TRUNCATE, its reload's (100-109) inserted, not paired with them.
+query TTIII
+SELECT change_type, _mssql_cause, count(*), min(id), max(id) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'p_part',
+	diff := getvariable('d')) WHERE _mssql_cause IS NOT NULL OR (change_type = 'insert' AND id BETWEEN 100 AND 199) GROUP BY ALL ORDER BY ALL
+----
+delete	switch_out	100	200	299
+delete	truncate	100	100	199
+insert	NULL	10	100	109
+
+# p_str's first partition (NULL to 'g', either case) truncated: its rows, NULLs among them, deleted for it.
+query TI
+SELECT list(s ORDER BY v), count(*) FILTER (WHERE s IS NULL) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'p_str', diff := getvariable('d')) WHERE _mssql_cause = 'truncate'
+----
+[a, B, c, D, e, F, g, NULL, NULL]	2
+
+# A limit measured here (spec 089 D3): t_trunc's TRUNCATE and its reload of the same rows took back the page it freed --
+# the unit's first page, as the IAM chain's start, the rowset and its row count: nothing in the catalog tells it from
+# rows deleted and inserted at their places, so no table_truncated, and the rows read by place are the same rows.
+query II
+SELECT (SELECT list(DISTINCT _mssql_page) FROM mssql_backup_scan(getvariable('f'), 'dbo', 't_trunc'))
+	= (SELECT list(DISTINCT _mssql_page) FROM mssql_backup_scan(getvariable('f'), 'dbo', 't_trunc', diff := getvariable('d'))),
+	(SELECT count(*) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 't_trunc', diff := getvariable('d'), rid_moves := true))
+----
+true	0
+
+# rid_moves := NULL is false; an attached backup's table_changes() takes it too.
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'h_shrink', diff := getvariable('d'), rid_moves := NULL)
+WHERE _mssql_old_rid IS NOT NULL
+----
+0
+
+statement ok
+ATTACH 'test/data/backup/moves/moves_*.bak' AS mv (TYPE mssql_backup, history true)
+
+query II
+SELECT count(*), count(_mssql_old_rid) FROM mv.table_changes('dbo', 'h_shrink', start_version := 1, end_version := 2, rid_moves := true)
+----
+600	300
+
+query I
+SELECT count(*) FROM mv.table_insertions('dbo', 'h_shrink', start_version := 1, end_version := 2, rid_moves := true) WHERE _mssql_old_rid IS NOT NULL
+----
+300
+
+query I
+SELECT count(*) FROM mv.table_deletions('dbo', 't_nu', start_version := 1, end_version := 2) WHERE _mssql_cause = 'truncate'
+----
+40

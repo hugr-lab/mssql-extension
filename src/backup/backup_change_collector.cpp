@@ -488,6 +488,23 @@ void ValueBytes(const SlotReader &reader, const ValueForm &columns, std::string 
 	}
 }
 
+//! How a rowset lays its records out: its compression, and per physical column what places its value in a record.
+//! Two layouts of one form hold one row in one record.
+std::string LayoutForm(const RowsetLayout &layout) {
+	std::string form(1, static_cast<char>(layout.compression));
+	for (const auto &c : layout.columns) {
+		AppendU32(form, static_cast<uint32_t>(c.rscolid));
+		AppendU32(form, c.status);
+		AppendU32(form,
+				  static_cast<uint32_t>(static_cast<uint16_t>(c.offset)) | (static_cast<uint32_t>(c.null_bit) << 16));
+		AppendU32(form, static_cast<uint32_t>(c.xtype) | (static_cast<uint32_t>(c.length) << 8));
+		form.push_back(static_cast<char>(c.precision));
+		form.push_back(static_cast<char>(c.scale));
+		form.push_back(static_cast<char>(c.bit_position));
+	}
+	return form;
+}
+
 //! The columns rows are compared by value in: `form`'s, else `check`'s lists, else every column.
 ValueForm ValueColumns(const ValueForm *form, const OffRowCheck *check) {
 	ValueForm columns;
@@ -499,6 +516,74 @@ ValueForm ValueColumns(const ValueForm *form, const OffRowCheck *check) {
 	}
 	return columns;
 }
+
+//! An off-row value's bytes into a row's digest as they are assembled, its length counted.
+class IntoHash : public LobSink {
+public:
+	explicit IntoHash(BytesHash &hash) : hash_(hash) {}
+	void Data(const uint8_t *data, size_t size) override {
+		hash_.Update(data, size);
+		length += size;
+	}
+	uint64_t length = 0;
+
+private:
+	BytesHash &hash_;
+};
+
+//! Spec 089 PR 1c: a row's values as rid_moves pairs them, whatever holds them -- the columns `columns` compares (as
+//! every comparison takes them: NULL none, nor the default of a column the older state did not have), in column id
+//! order, each its id, its bytes and then their length; a value stored off row assembled into it, so one value is one
+//! digest in row or off row; a bit its 0 or 1. A record's form (ROW, PAGE, none), its page and its place, the
+//! uniquifier and a dropped column's bytes do not enter it: the same values on any page, in any form, are one digest.
+class RowValues {
+public:
+	RowValues(const RowsetLayout &layout, const ValueForm &columns) : layout_(layout), columns_(columns) {
+		for (size_t k = 0; k < layout.columns.size(); k++) {
+			if (!layout.columns[k].Dropped() && !layout.columns[k].Uniquifier()) {
+				order_.push_back(k);
+			}
+		}
+		std::stable_sort(order_.begin(), order_.end(), [&layout](size_t a, size_t b) {
+			return layout.columns[a].rscolid < layout.columns[b].rscolid;
+		});
+	}
+
+	//! The digest of `row` (read by a reader of this layout), its off-row values read through `fetch` in `units`.
+	Digest Of(const RowRecord &row, const LobPageFetch &fetch, const LobUnits &units, BytesHash &hash) const {
+		for (size_t k : order_) {
+			const PhysicalColumn &c = layout_.columns[k];
+			const ValueRef v = row.Locate(layout_, k);
+			if (!HoldsComparedValue(columns_, c, v)) {
+				continue;
+			}
+			const int32_t id = c.rscolid;
+			hash.Update(&id, sizeof(id));
+			uint64_t length = 0;
+			if (v.state == ValueState::OffRow) {
+				const std::string what = layout_.table + "." + c.name;
+				IntoHash sink(hash);
+				WalkLob(fetch, ParseOffRowPointer(v.data, v.size, what), units, LobWalk::Assemble,
+						MAX_CHANGE_VALUE_BYTES, what, sink);
+				length = sink.length;
+			} else if (c.xtype == XTYPE_BIT && v.size >= 1) {
+				const uint8_t bit = BitIsSet(c, v) ? 1 : 0;
+				hash.Update(&bit, 1);
+				length = 1;
+			} else {
+				hash.Update(v.data, v.size);
+				length = v.size;
+			}
+			hash.Update(&length, sizeof(length));
+		}
+		return hash.Finish();
+	}
+
+private:
+	const RowsetLayout &layout_;
+	const ValueForm &columns_;
+	std::vector<size_t> order_;	 // the columns that may hold a value, by column id
+};
 
 //! Slot `slot`'s record offset on `page`.
 uint16_t SlotOffset(const Page &page, uint16_t slot) {
@@ -589,7 +674,9 @@ uint64_t PageKeyOf(uint16_t file, uint32_t page) {
 	return (static_cast<uint64_t>(file) << 32) | page;
 }
 
-PageOwners OwnersOf(const ChangeSide &side) {
+//! The pages of `side`'s partitions, but those `skip` marks (spec 089 PR 1c: the rowsets read whole) -- a page two
+//! partitions list refused first, whichever they are.
+PageOwners OwnersOf(const ChangeSide &side, const std::vector<bool> *skip = nullptr) {
 	PageOwners owners;
 	for (size_t i = 0; i < side.cursors.size(); i++) {
 		for (const auto &p : *side.cursors[i].pages) {
@@ -606,6 +693,11 @@ PageOwners OwnersOf(const ChangeSide &side) {
 							  std::to_string(owners[i].key & 0xFFFFFFFFu) + " of " + side.data.schema + "." +
 							  side.data.table + " is listed by two of its partitions' IAM chains");
 		}
+	}
+	if (skip) {
+		owners.erase(
+			std::remove_if(owners.begin(), owners.end(), [skip](const PageOwner &o) { return (*skip)[o.partition]; }),
+			owners.end());
 	}
 	return owners;
 }
@@ -661,7 +753,8 @@ void AddChange(std::vector<ChangeItem> &items, bool old_side, size_t partition, 
 }
 
 //! A row left unpaired on its page, as kept to pair across the table: where it lies (it is read again from
-//! there) and digests of what it holds, not its bytes.
+//! there) and digests of what it holds, not its bytes. Under rid_moves (spec 089 PR 1c) `record` is the digest of its
+//! values (RowValues), and the others are not kept.
 struct LoneRow {
 	ChangeItem item;
 	std::string rid;
@@ -688,13 +781,15 @@ public:
 	}
 };
 
-//! The rows left unpaired, every unit's, in partitions by a hash of _mssql_rid: DuckDB's own partitioned
-//! collections (its hash join's), in buffers DuckDB evicts to its temp_directory past memory_limit. The
+//! The rows left unpaired, every unit's, in partitions by a hash of _mssql_rid -- or, `by_value` (rid_moves, spec 089
+//! PR 1c), of the digest of their values (`record`), so one value's rows meet in one partition: DuckDB's own
+//! partitioned collections (its hash join's), in buffers DuckDB evicts to its temp_directory past memory_limit. The
 //! pairing takes one partition at a time.
 class LoneRows {
 public:
-	LoneRows(ClientContext &context, idx_t radix_bits, CollectMemory &memory)
+	LoneRows(ClientContext &context, idx_t radix_bits, CollectMemory &memory, bool by_value = false)
 		: radix_bits_(radix_bits),
+		  by_value_(by_value),
 		  data_(make_uniq<ReleasablePartitions>(context, Types(), radix_bits)),
 		  memory_(memory) {}
 
@@ -749,7 +844,8 @@ public:
 			auto *work = FlatVector::GetDataMutable<uint64_t>(chunk.data[11]);
 			for (idx_t k = 0; k < count; k++) {
 				const LoneRow &r = rows[from + k];
-				hash[k] = Hash(r.rid.data(), r.rid.size());
+				hash[k] = by_value_ ? Hash(reinterpret_cast<const char *>(r.record.bytes), sizeof(r.record.bytes))
+									: Hash(r.rid.data(), r.rid.size());
 				rid[k] = StringVector::AddStringOrBlob(chunk.data[1], r.rid);
 				old_side[k] = r.item.old_side;
 				partition[k] = r.item.partition;
@@ -859,6 +955,7 @@ private:
 	}
 
 	idx_t radix_bits_;
+	bool by_value_;
 	unique_ptr<ReleasablePartitions> data_;
 	CollectMemory &memory_;
 };
@@ -901,6 +998,9 @@ public:
 			auto *slot = FlatVector::GetDataMutable<uint16_t>(chunk_.data[5]);
 			auto *kind = FlatVector::GetDataMutable<uint8_t>(chunk_.data[6]);
 			auto *work = FlatVector::GetDataMutable<uint64_t>(chunk_.data[7]);
+			auto *cause = FlatVector::GetDataMutable<uint8_t>(chunk_.data[8]);
+			auto *old_rid = FlatVector::GetDataMutable<string_t>(chunk_.data[9]);
+			auto &old_rid_valid = FlatVector::ValidityMutable(chunk_.data[9]);
 			for (idx_t k = 0; k < count; k++) {
 				const ChangeItem &item = items[from + k];
 				// The partition is the hash's radix bits: a run of the work list each.
@@ -913,6 +1013,12 @@ public:
 				slot[k] = item.slot;
 				kind[k] = static_cast<uint8_t>(item.kind);
 				work[k] = item.work;
+				cause[k] = static_cast<uint8_t>(item.cause);
+				if (item.old_rid.empty()) {
+					old_rid_valid.SetInvalid(k);
+				} else {
+					old_rid[k] = StringVector::AddStringOrBlob(chunk_.data[9], item.old_rid);
+				}
 			}
 			chunk_.SetChildCardinality(count);
 			appending_->Append(*state_, chunk_);
@@ -955,7 +1061,12 @@ public:
 				}
 				continue;
 			}
-			const uint64_t more = chunk_.size() * sizeof(ChangeItem);
+			uint64_t more = chunk_.size() * sizeof(ChangeItem);
+			const auto *old_rid = FlatVector::GetData<string_t>(chunk_.data[9]);
+			const auto &old_rid_valid = FlatVector::Validity(chunk_.data[9]);
+			for (idx_t k = 0; k < chunk_.size(); k++) {
+				more += old_rid_valid.RowIsValid(k) ? old_rid[k].GetSize() : 0;
+			}
 			memory_.Add(more);
 			bytes += more;
 			const auto *old_side = FlatVector::GetData<bool>(chunk_.data[1]);
@@ -965,6 +1076,7 @@ public:
 			const auto *slot = FlatVector::GetData<uint16_t>(chunk_.data[5]);
 			const auto *kind = FlatVector::GetData<uint8_t>(chunk_.data[6]);
 			const auto *work = FlatVector::GetData<uint64_t>(chunk_.data[7]);
+			const auto *cause = FlatVector::GetData<uint8_t>(chunk_.data[8]);
 			for (idx_t k = 0; k < chunk_.size(); k++) {
 				ChangeItem item;
 				item.old_side = old_side[k];
@@ -974,7 +1086,11 @@ public:
 				item.slot = slot[k];
 				item.kind = static_cast<ChangeKind>(kind[k]);
 				item.work = work[k];
-				items.push_back(item);
+				item.cause = static_cast<ChangeCause>(cause[k]);
+				if (old_rid_valid.RowIsValid(k)) {
+					item.old_rid = old_rid[k].GetString();
+				}
+				items.push_back(std::move(item));
 			}
 		}
 		return !items.empty();
@@ -983,7 +1099,8 @@ public:
 private:
 	static vector<LogicalType> Types() {
 		return {LogicalType::HASH,	   LogicalType::BOOLEAN,   LogicalType::UBIGINT,  LogicalType::USMALLINT,
-				LogicalType::UINTEGER, LogicalType::USMALLINT, LogicalType::UTINYINT, LogicalType::UBIGINT};
+				LogicalType::UINTEGER, LogicalType::USMALLINT, LogicalType::UTINYINT, LogicalType::UBIGINT,
+				LogicalType::UTINYINT, LogicalType::BLOB};
 	}
 
 	idx_t radix_bits_;
@@ -1039,10 +1156,19 @@ struct CollectTask {
 
 namespace {
 
+//! What a page of the collection is read for.
+enum class WorkKind : uint8_t {
+	Compare,	// a newer state's page, with its older version
+	OldOnly,	// an older state's page the newer table no longer has (freed, moved by a shrink): its rows to pair
+	InsertAll,	// a newer state's page whose rows are all inserted (a table created or reloaded, a truncated rowset's)
+	DeleteAll,	// an older state's page of a rowset read whole (spec 089 PR 1c): its rows all deleted, `cause` why
+};
+
 //! A page of the collection: of the newer state's table, or one of the older state's the newer table no
-//! longer has (freed, moved by a shrink).
+//! longer has (freed, moved by a shrink), or of a rowset read whole.
 struct CollectWork {
-	bool old_only = false;
+	WorkKind kind = WorkKind::Compare;
+	ChangeCause cause = ChangeCause::None;
 	size_t partition = 0;
 	PagePointer page;
 };
@@ -1094,21 +1220,50 @@ public:
 		std::sort(older_columns_.begin(), older_columns_.end());
 		form_.newer_columns = &newer_columns_;
 		form_.older_columns = &older_columns_;
+		// Spec 089 task 5 (E25 2): by their values too when the two states lay their records out in more than one form
+		// -- a REBUILD drops a dropped column's bytes and may put the records in ROW form, an ALTER COLUMN rewrites
+		// them, the values the same (measured: every row of the rebuilt table an update with equal values, E25's t_ck2
+		// and moves.sql's c_alter / c_rowcomp).
+		std::set<std::string> layouts;
 		for (const ChangeSide *side : {&now, before}) {
 			for (const auto &cursor : side->cursors) {
 				const RowsetLayout &layout = *cursor.layout;
 				form_.by_value = form_.by_value || layout.compression == 2 || layout.sparse;
+				layouts.insert(LayoutForm(layout));
 			}
 		}
+		form_.by_value = form_.by_value || layouts.size() > 1;
 		watermark_ = data.states.old_watermark;
-		old_owners_ = OwnersOf(*before);
-		const PageOwners new_owners = OwnersOf(now);
+		// Spec 089 PR 1c (D3): a rowset a TRUNCATE emptied, or a SWITCH OUT took, is read whole -- its older rows
+		// deleted
+		// (`cause`), a truncated one's newer rows inserted --, none of them paired with another row: a reload may take
+		// the freed pages, so a row of one would pair by place with a row of the other. Its pages are left out of the
+		// owners the other pages pair against.
+		std::vector<bool> new_whole(now.cursors.size(), false), old_whole(before->cursors.size(), false);
+		std::vector<ChangeCause> old_cause(before->cursors.size(), ChangeCause::None);
+		for (size_t i = 0; i < now.cursors.size(); i++) {
+			new_whole[i] = data.truncated_rowsets.count(now.data.entry->partitions[i].rowset_id) > 0;
+		}
+		for (size_t i = 0; i < before->cursors.size(); i++) {
+			const uint64_t rowset = before->data.entry->partitions[i].rowset_id;
+			old_cause[i] = data.truncated_rowsets.count(rowset)		 ? ChangeCause::Truncate
+						   : data.switched_out_rowsets.count(rowset) ? ChangeCause::SwitchOut
+																	 : ChangeCause::None;
+			old_whole[i] = old_cause[i] != ChangeCause::None;
+		}
+		for (auto &w : work_) {
+			if (new_whole[w.partition]) {
+				w.kind = WorkKind::InsertAll;
+			}
+		}
+		old_owners_ = OwnersOf(*before, &old_whole);
+		const PageOwners new_owners = OwnersOf(now, &new_whole);
 		// Held for the call: the work list and the older state's owners (and, briefly, the newer's).
 		memory_.Add((old_owners_.size() + new_owners.size()) * sizeof(PageOwner));
 		for (const auto &o : old_owners_) {
 			if (!FindOwner(new_owners, static_cast<uint16_t>(o.key >> 32), static_cast<uint32_t>(o.key))) {
 				CollectWork w;
-				w.old_only = true;
+				w.kind = WorkKind::OldOnly;
 				w.partition = o.partition;
 				w.page.file = static_cast<uint16_t>(o.key >> 32);
 				w.page.page = static_cast<uint32_t>(o.key);
@@ -1116,6 +1271,19 @@ public:
 			}
 		}
 		memory_.Release(new_owners.size() * sizeof(PageOwner));
+		for (size_t i = 0; i < before->cursors.size(); i++) {
+			if (!old_whole[i]) {
+				continue;
+			}
+			for (const auto &p : *before->cursors[i].pages) {
+				CollectWork w;
+				w.kind = WorkKind::DeleteAll;
+				w.cause = old_cause[i];
+				w.partition = i;
+				w.page = p;
+				work_.push_back(w);
+			}
+		}
 		changed_lob_ = ChangedOffRowPages(
 			now, [this](const PagePointer &p) { return MayHaveChanged(p); }, watermark_);
 		memory_.Add(work_.size() * sizeof(CollectWork) + changed_lob_.size() * sizeof(uint64_t));
@@ -1133,7 +1301,13 @@ public:
 		while (bits < 10 && ((rows * 240) >> bits) > limit / 2) {
 			bits++;
 		}
-		lone_ = make_uniq<LoneRows>(context, bits, memory);
+		// Spec 089 PR 1c: under rid_moves every changed row is kept by the digest of its values, paired by it first;
+		// the rows it leaves are paired by _mssql_rid in partitions of their own.
+		rid_moves_ = data.rid_moves;
+		lone_ = make_uniq<LoneRows>(context, bits, memory, rid_moves_);
+		if (rid_moves_) {
+			by_rid_ = make_uniq<LoneRows>(context, bits, memory);
+		}
 		// A table with values stored off row compares the rows whose records differ by their values: the
 		// in-row ones, then the off-row ones' digests where those agree (a shrink moved the LOB pages).
 		for (const auto &c : now.cursors) {
@@ -1143,9 +1317,11 @@ public:
 
 	void Work(CollectTask &task, size_t index) {
 		const CollectWork &w = work_[index];
-		if (!before_) {
+		if (!before_ || w.kind == WorkKind::InsertAll) {
 			InsertAll(task, w);
-		} else if (w.old_only) {
+		} else if (w.kind == WorkKind::DeleteAll) {
+			DeleteAll(task, w);
+		} else if (w.kind == WorkKind::OldOnly) {
 			OldOnly(task, w);
 		} else {
 			Compare(task, w);
@@ -1197,11 +1373,11 @@ public:
 		return lone_ ? lone_->Partitions() : 0;
 	}
 
-	//! Rows that moved, once every unit is handed in, one partition at a time: one rid unpaired on both
-	//! sides is one row, changed or not.
-	std::vector<ChangeItem> PairPartition(idx_t partition) {
+	//! Rows that moved, once every unit is handed in, one partition of `from` at a time: one rid unpaired on both
+	//! sides is one row, changed or not -- or, under rid_moves (the rows the value pairing left), changed.
+	std::vector<ChangeItem> PairPartition(LoneRows &from, idx_t partition) {
 		uint64_t held = 0;
-		std::vector<LoneRow> rows = lone_->Take(partition, held);  // reserved by Take
+		std::vector<LoneRow> rows = from.Take(partition, held);	 // reserved by Take
 		std::vector<ChangeItem> items;
 		{
 			std::unordered_map<std::string, std::pair<int64_t, int64_t>> by_rid;  // old, new index into rows
@@ -1221,7 +1397,7 @@ public:
 				} else if (e.second.second < 0) {
 					items.push_back(rows[e.second.first].item);
 					items.back().kind = ChangeKind::Delete;
-				} else if (!SameLone(rows[e.second.first], rows[e.second.second])) {
+				} else if (rid_moves_ || !SameLone(rows[e.second.first], rows[e.second.second])) {
 					items.push_back(rows[e.second.first].item);
 					items.back().kind = ChangeKind::Preimage;
 					items.push_back(rows[e.second.second].item);
@@ -1233,10 +1409,85 @@ public:
 		return items;
 	}
 
+	//! Spec 089 PR 1c: one partition of the changed rows by the digest of their values (rid_moves), once every unit is
+	//! handed in. Within a value, a row both states hold at one _mssql_rid is none (its record rewritten, its values
+	//! the same); then the older rows and the newer ones left are paired in _mssql_rid order, each pair a move -- its
+	//! preimage, and its postimage with the older rid (a multiset tie, identical rows, pairs any with any: the same
+	//! rows). What no value pairs goes to `rest`, to pair by _mssql_rid; `held` what the partition holds until then.
+	std::vector<ChangeItem> PairByValue(idx_t partition, std::vector<LoneRow> &rest, uint64_t &held) {
+		std::vector<LoneRow> rows = lone_->Take(partition, held);  // reserved by Take
+		std::vector<size_t> order(rows.size());
+		for (size_t k = 0; k < order.size(); k++) {
+			order[k] = k;
+		}
+		std::sort(order.begin(), order.end(), [&rows](size_t a, size_t b) {
+			const int by_value = std::memcmp(rows[a].record.bytes, rows[b].record.bytes, sizeof(rows[a].record.bytes));
+			if (by_value != 0) {
+				return by_value < 0;
+			}
+			return std::tie(rows[a].item.old_side, rows[a].rid) < std::tie(rows[b].item.old_side, rows[b].rid);
+		});
+		std::vector<ChangeItem> items;
+		std::vector<size_t> older, newer, older_left, newer_left;
+		for (size_t from = 0; from < order.size();) {
+			size_t to = from;
+			while (to < order.size() && rows[order[to]].record == rows[order[from]].record) {
+				to++;
+			}
+			older.clear();
+			newer.clear();
+			for (size_t k = from; k < to; k++) {
+				(rows[order[k]].item.old_side ? older : newer).push_back(order[k]);	 // each in rid order
+			}
+			// One rid twice on one side is a copy at odds with itself, as PairPartition says (two of other values are
+			// in two values' groups: each is paired as its own row).
+			for (const auto *side : {&older, &newer}) {
+				for (size_t k = 1; k < side->size(); k++) {
+					if (rows[(*side)[k]].rid == rows[(*side)[k - 1]].rid) {
+						Duplicate(side == &older ? "two pages of the older state" : "two pages of the newer state");
+					}
+				}
+			}
+			// One rid on both sides: the same row, unchanged.
+			older_left.clear();
+			newer_left.clear();
+			size_t a = 0, b = 0;
+			while (a < older.size() || b < newer.size()) {
+				if (b == newer.size() || (a < older.size() && rows[older[a]].rid < rows[newer[b]].rid)) {
+					older_left.push_back(older[a++]);
+				} else if (a == older.size() || rows[newer[b]].rid < rows[older[a]].rid) {
+					newer_left.push_back(newer[b++]);
+				} else {
+					a++;
+					b++;
+				}
+			}
+			const size_t moves = std::min(older_left.size(), newer_left.size());
+			for (size_t k = 0; k < moves; k++) {
+				const LoneRow &was = rows[older_left[k]];
+				const LoneRow &now = rows[newer_left[k]];
+				items.push_back(was.item);
+				items.back().kind = ChangeKind::Preimage;
+				items.push_back(now.item);
+				items.back().kind = ChangeKind::Postimage;
+				items.back().old_rid = was.rid;
+			}
+			for (size_t k = moves; k < older_left.size(); k++) {
+				rest.push_back(std::move(rows[older_left[k]]));
+			}
+			for (size_t k = moves; k < newer_left.size(); k++) {
+				rest.push_back(std::move(rows[newer_left[k]]));
+			}
+			from = to;
+		}
+		return items;
+	}
+
 	//! Every partition of the rows left unpaired paired, into partitions by place (PlacedChanges), once every
 	//! unit is handed in: the pairing's task. Partitions enough that one is at most a 32nd of the operator budget
 	//! (an item a row at most: a moved row's two versions are one item or none), and no more than an eighth of
-	//! it holds the chunks of while they are added to (a block each).
+	//! it holds the chunks of while they are added to (a block each). Under rid_moves, by value first (PairByValue),
+	//! then what that leaves by _mssql_rid.
 	void PlaceAll(ClientContext &context) {
 		auto &buffers = BufferManager::GetBufferManager(context);
 		const uint64_t limit = mssql::OperatorBudget(context);	// spec 099 D9
@@ -1247,11 +1498,27 @@ public:
 			bits++;
 		}
 		placed_ = make_uniq<PlacedChanges>(context, bits, work_.size(), memory_);
-		for (idx_t i = 0; i < LonePartitions(); i++) {
+		if (rid_moves_) {
+			LoneRows::Appender appender;
+			std::vector<LoneRow> rest;
+			for (idx_t i = 0; i < LonePartitions(); i++) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				uint64_t held = 0;
+				placed_->Append(PairByValue(i, rest, held));
+				by_rid_->Add(appender, rest);
+				std::vector<LoneRow>().swap(rest);	// its storage too, before the reservation is given back
+				memory_.Release(held);
+			}
+			by_rid_->Finish(appender);
+		}
+		LoneRows *by_rid = rid_moves_ ? by_rid_.get() : lone_.get();  // none: no older state, nothing to pair
+		for (idx_t i = 0; by_rid && i < by_rid->Partitions(); i++) {
 			if (context.IsInterrupted()) {
 				throw InterruptException();
 			}
-			placed_->Append(PairPartition(i));
+			placed_->Append(PairPartition(*by_rid, i));
 		}
 		placed_->Finish();
 	}
@@ -1426,6 +1693,40 @@ private:
 		task.lone.push_back(std::move(r));
 	}
 
+	//! Spec 089 PR 1c: the rows of `page` (`side`'s partition `partition`) whose slots `slots` lists, kept unpaired by
+	//! the digest of their values (rid_moves: RowValues); `rows` (the page's, read) gives each its _mssql_rid.
+	void KeepDigested(CollectTask &task, bool old_side, size_t partition, const PagePointer &at, const Page &page,
+					  const std::vector<PageRow> &rows, std::vector<uint16_t> &slots) {
+		if (slots.empty()) {
+			return;
+		}
+		std::sort(slots.begin(), slots.end());
+		const ChangeSide &side = old_side ? *before_ : now_;
+		const PartitionCursor &cursor = side.cursors[partition];
+		const RowsetLayout &layout = *cursor.layout;
+		SlotReader reader(side.data, layout, page, std::vector<bool>(layout.columns.size(), true));
+		const RowValues values(layout, form_);
+		const LobPageFetch &fetch = old_side ? old_fetch_ : new_fetch_;
+		for (const auto &r : rows) {
+			if (!std::binary_search(slots.begin(), slots.end(), r.slot)) {
+				continue;
+			}
+			if (!reader.Read(r.slot, SlotOffset(page, r.slot))) {
+				throw FormatError("backup: page " + page.header.page_id.ToString() + " slot " + std::to_string(r.slot) +
+								  " of " + name_ + " is no longer a row on its second read");
+			}
+			LoneRow lone;
+			lone.item.old_side = old_side;
+			lone.item.partition = partition;
+			lone.item.page = at;
+			lone.item.slot = r.slot;
+			lone.item.work = task.work;
+			lone.rid = r.rid;
+			lone.record = values.Of(reader.row, fetch, cursor.off_row, task.hash);
+			task.lone.push_back(std::move(lone));
+		}
+	}
+
 	//! Whether a row's two versions are one: the same record, unless its value tree touches a changed LOB
 	//! page (then its values decide); a record that differs only in its off-row pointers decides by its
 	//! values too.
@@ -1453,6 +1754,19 @@ private:
 		}
 	}
 
+	//! Spec 089 PR 1c: an older page of a rowset read whole: its rows deleted, for `w.cause`.
+	void DeleteAll(CollectTask &task, const CollectWork &w) {
+		if (!ReadSidePage(*before_, w.partition, w.page, task.page)) {
+			return;
+		}
+		ReadPageRows(before_->data, before_->cursors[w.partition], task.page, task.old_rows, nullptr, -1, nullptr,
+					 &form_);
+		for (const auto &r : task.old_rows) {
+			AddChange(task.items, true, w.partition, w.page, r, ChangeKind::Delete);
+			task.items.back().cause = w.cause;
+		}
+	}
+
 	//! An older page the newer table no longer has: its rows, to pair across the table.
 	void OldOnly(CollectTask &task, const CollectWork &w) {
 		if (!ReadSidePage(*before_, w.partition, w.page, task.page)) {
@@ -1460,7 +1774,15 @@ private:
 		}
 		const OffRowCheck mask_only = MaskOnly(w.partition);
 		ReadPageRows(before_->data, before_->cursors[w.partition], task.page, task.old_rows,
-					 off_row_table_ ? &mask_only : nullptr, -1, nullptr, &form_);
+					 off_row_table_ && !rid_moves_ ? &mask_only : nullptr, -1, nullptr, &form_);
+		if (rid_moves_) {
+			std::vector<uint16_t> slots;
+			for (const auto &r : task.old_rows) {
+				slots.push_back(r.slot);
+			}
+			KeepDigested(task, true, w.partition, w.page, task.page, task.old_rows, slots);
+			return;
+		}
 		for (const auto &r : task.old_rows) {
 			KeepLone(task, true, w.partition, w.page, r);
 		}
@@ -1480,13 +1802,35 @@ private:
 		OffRowCheck check = NewCheck(w.partition);
 		check.node_pages = &task.node_pages;
 		ReadPageRows(now_.data, now_.cursors[w.partition], task.page, task.rows, &check, -1, nullptr, &form_);
+		std::vector<uint16_t> changed;
 		for (const auto &r : task.rows) {
 			if (!r.touches || HashesOf(true, owner->partition, w.page, r.slot) == r.hashes) {
+				continue;
+			}
+			if (rid_moves_) {
+				changed.push_back(r.slot);	// by value, as every changed row
 				continue;
 			}
 			AddChange(task.items, true, owner->partition, w.page, r, ChangeKind::Preimage);	 // the same record
 			AddChange(task.items, false, w.partition, w.page, r, ChangeKind::Postimage);
 		}
+		if (changed.empty()) {
+			return;
+		}
+		if (!ReadSidePage(*before_, owner->partition, w.page, task.old_page)) {
+			// No older version to digest (not a data page of the table there): updates in place, as without rid_moves.
+			for (const auto &r : task.rows) {
+				if (std::binary_search(changed.begin(), changed.end(), r.slot)) {
+					AddChange(task.items, true, owner->partition, w.page, r, ChangeKind::Preimage);
+					AddChange(task.items, false, w.partition, w.page, r, ChangeKind::Postimage);
+				}
+			}
+			return;
+		}
+		// The older version of the page: the same records, their values off row the older state's.
+		std::vector<uint16_t> old_changed = changed;
+		KeepDigested(task, true, owner->partition, w.page, task.old_page, task.rows, old_changed);
+		KeepDigested(task, false, w.partition, w.page, task.page, task.rows, changed);
 	}
 
 	void Compare(CollectTask &task, const CollectWork &w) {
@@ -1542,25 +1886,45 @@ private:
 			}
 		}
 		std::unordered_set<std::string> new_rids;
+		// Under rid_moves (spec 089 PR 1c) every changed row is paired by its values first, across the table: a row
+		// whose rid holds other values may be one that moved there.
+		std::vector<uint16_t> moved_new, moved_old;
 		for (const auto &r : task.rows) {
 			if (!new_rids.insert(r.rid).second) {
 				Duplicate("page " + p.ToString() + " of the newer state");
 			}
 			auto o = old_by_rid.find(r.rid);
 			if (o == old_by_rid.end()) {
-				KeepLone(task, false, i, p, r);
+				if (rid_moves_) {
+					moved_new.push_back(r.slot);
+				} else {
+					KeepLone(task, false, i, p, r);
+				}
 				continue;
 			}
 			// The same record may hold another value off row (its tree's pages rewritten, measured), and
 			// another record the same values (its pointers rewritten by a shrink).
 			if (!SameRow(*o->second, old_partition, p, r, i, p)) {
-				AddChange(task.items, true, old_partition, p, *o->second, ChangeKind::Preimage);
-				AddChange(task.items, false, i, p, r, ChangeKind::Postimage);
+				if (rid_moves_) {
+					moved_old.push_back(o->second->slot);
+					moved_new.push_back(r.slot);
+				} else {
+					AddChange(task.items, true, old_partition, p, *o->second, ChangeKind::Preimage);
+					AddChange(task.items, false, i, p, r, ChangeKind::Postimage);
+				}
 			}
 			old_by_rid.erase(o);
 		}
 		for (const auto &o : old_by_rid) {
-			KeepLone(task, true, old_partition, p, *o.second);
+			if (rid_moves_) {
+				moved_old.push_back(o.second->slot);
+			} else {
+				KeepLone(task, true, old_partition, p, *o.second);
+			}
+		}
+		if (rid_moves_) {
+			KeepDigested(task, false, i, p, task.page, task.rows, moved_new);
+			KeepDigested(task, true, old_partition, p, task.old_page, task.old_rows, moved_old);
 		}
 	}
 
@@ -1583,6 +1947,8 @@ private:
 	bool off_row_table_ = false;
 	std::vector<CollectWork> work_;
 	std::unique_ptr<LoneRows> lone_;
+	bool rid_moves_ = false;
+	std::unique_ptr<LoneRows> by_rid_;	// under rid_moves: the rows no value paired, by _mssql_rid
 	std::unique_ptr<PlacedChanges> placed_;
 	std::atomic<size_t> active_{0};
 	std::atomic<bool> paired_{false};

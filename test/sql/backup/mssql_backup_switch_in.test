@@ -47,14 +47,20 @@ SELECT count(*) FROM (SELECT id, v FROM sw_ex.dbo.facts EXCEPT ALL SELECT id, v 
 ----
 0
 
-# The schema changes: the switch seen from both tables; under the filters, what they keep.
+# The schema changes: the switch seen from both tables; under the filters, what they keep. staging took facts' empty
+# partition 3 in exchange, a rowset that held no rows: no reload of staging (spec 089 PR 1c), its rows switched out.
 query TTT
 SELECT change_type, name, partitions FROM mssql_backup_schema_changes('sw') ORDER BY ALL;
 ----
 partition_switched_out	facts	[3]
 partition_switched_out	staging	[1]
 table_reload	facts	NULL
-table_reload	staging	NULL
+
+# staging's rows: every one deleted for the SWITCH OUT that took them (_mssql_cause), none left.
+query TTIII
+SELECT change_type, _mssql_cause, count(*), min(id), max(id) FROM mssql_backup_table_changes('sw', 'dbo', 'staging') GROUP BY ALL;
+----
+delete	switch_out	700	2001	2700
 
 query TTT
 SELECT change_type, name, partitions FROM mssql_backup_schema_changes('sw_ex') ORDER BY ALL;

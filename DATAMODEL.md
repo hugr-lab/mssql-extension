@@ -1803,7 +1803,7 @@ flowchart BT
   state's `RecoveredBackup::watermark` (W: the lower of its LastLSN and the BEGIN of the oldest transaction its
   recovery undoes); `mssql_backup_changed_tables` names the tables to ask, from the pages' headers and the tables'
   page lists, no row decoded, and `TwoStates::written` (`WrittenPages`) is where spec 090's chain mode hands it the
-  pages a step's redo wrote. A table's indexes are read beside the model, not into it (spec 089 PR 1b:
+  pages a step's redo wrote. Under `rid_moves := true` (spec 089 PR 1c) the listing's collector keeps every changed row -- unpaired, or a rid pair that differs -- by a digest of its values (`RowValues`, the same in any record form, in row or off row), `LoneRows` partitioned by that digest: a value's older and newer rows pair as moves, what is left goes to a second `LoneRows` by `_mssql_rid`, both spilling as DuckDB's partitioned collections do; a rowset a TRUNCATE emptied or a SWITCH OUT took (`WholeRowsetsOf`) is read whole, its pages kept out of the owners others pair against. A table's indexes are read beside the model, not into it (spec 089 PR 1b:
   `ReadIndexCatalog`, `backup_indexes`, DuckDB-free): sysidxstats and sysiscols streamed, only the listed tables'
   rows kept, through the recovered stage's store under `recovery`, so a scan, which builds the model every
   statement, reads neither; `PickRowKey` is spec 089 D4's key -- the column set an import matches a table's rows by

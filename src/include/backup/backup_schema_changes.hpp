@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -101,6 +102,18 @@ std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const C
 										  const IndexCatalog *old_indexes = nullptr,
 										  const IndexCatalog *new_indexes = nullptr,
 										  const KeptKeys *kept_keys = nullptr);
+
+//! Spec 089 PR 1c (D3): a table's rowsets its change listing reads whole, by rowset id, by the rule CompareCatalogs
+//! reports table_truncated and partition_switched_out by -- a rowset both states hold whose units a TRUNCATE started
+//! anew (its older rows deleted, its newer ones inserted, none paired with another: a reload may take the freed pages),
+//! and one of the older state's that another table holds in the newer (a SWITCH OUT: its rows deleted). The owners from
+//! `old_whole` / `new_whole`, the states' whole models (a switch to a table an ATTACH's filters leave out is one too).
+struct WholeRowsets {
+	std::set<uint64_t> truncated;
+	std::set<uint64_t> switched_out;
+};
+WholeRowsets WholeRowsetsOf(const CatalogTable &old_table, const CatalogTable &new_table, const CatalogModel &old_whole,
+							const CatalogModel &new_whole);
 
 }  // namespace backup
 }  // namespace mssql

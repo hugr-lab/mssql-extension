@@ -271,6 +271,57 @@ int main() {
 			  "owners from every object's models: the target a reload, the source left out of the report");
 	}
 	{
+		// Spec 089 PR 1c: a SWITCH OUT trades rowsets -- the target's empty one into the partition emptied. A rowset
+		// that held no rows switched in, its count 0 and no page in its units, is no reload (rows put in it since are
+		// on pages written since); one that held rows is.
+		CatalogModel old_model, new_model;
+		auto source = Table(30, "dbo", "source", 300, {Column(1, "id", "int", 56, false)});
+		auto out = Table(31, "dbo", "out", 310, {Column(1, "id", "int", 56, false)});
+		out.partitions[0].rows = 0;
+		out.units[0].unit.first_iam = PagePointer();  // nothing was ever put in it
+		out.units[0].unit.first_page = PagePointer();
+		old_model.tables.push_back(source);
+		old_model.tables.push_back(out);
+		auto source_now = Table(30, "dbo", "source", 310, {Column(1, "id", "int", 56, false)});
+		source_now.partitions[0].rows = 0;
+		new_model.tables.push_back(source_now);
+		new_model.tables.push_back(Table(31, "dbo", "out", 300, {Column(1, "id", "int", 56, false)}));
+		// A table TRUNCATEd and loaded again (its unit's first page another), beside it.
+		auto emptied = Table(32, "dbo", "emptied", 320, {Column(1, "id", "int", 56, false)});
+		old_model.tables.push_back(emptied);
+		emptied.units[0].unit.first_page.page = 999;
+		new_model.tables.push_back(emptied);
+		const auto changes = CompareCatalogs(old_model, new_model, false, DEFINITION);
+		const std::vector<std::string> want = {"partition_switched_out:source", "table_reload:out",
+											   "partition_switched_out:out", "table_truncated:emptied"};
+		Check(
+			Types(changes) == want,
+			"a switch out: the source switched out, not a reload (the empty rowset it took held no rows); the target a "
+			"reload");
+		if (Types(changes) != want) {
+			Print(changes);
+		}
+		// The rowsets the change listing reads whole (WholeRowsetsOf): the source's switched out, the truncated one.
+		const auto source_whole = WholeRowsetsOf(old_model.tables[0], new_model.tables[0], old_model, new_model);
+		Check(source_whole.switched_out == std::set<uint64_t>({300}) && source_whole.truncated.empty(),
+			  "the source's rowset switched out, read whole");
+		const auto emptied_whole = WholeRowsetsOf(old_model.tables[2], new_model.tables[2], old_model, new_model);
+		Check(emptied_whole.truncated == std::set<uint64_t>({320}) && emptied_whole.switched_out.empty(),
+			  "the truncated rowset, read whole on both sides");
+		const auto out_whole = WholeRowsetsOf(old_model.tables[1], new_model.tables[1], old_model, new_model);
+		Check(out_whole.switched_out == std::set<uint64_t>({310}) && out_whole.truncated.empty(),
+			  "the target's empty rowset, switched out to the source");
+		// sysrowsets' count is written lazily: a target whose copy counts no row but whose unit lists pages may have
+		// held rows -- the source a reload, the safe side.
+		old_model.tables[1].units[0].unit.first_iam.file = 1;
+		old_model.tables[1].units[0].unit.first_iam.page = 77;
+		const std::vector<std::string> stale = {"table_reload:source", "partition_switched_out:source",
+												"table_reload:out", "partition_switched_out:out",
+												"table_truncated:emptied"};
+		Check(Types(CompareCatalogs(old_model, new_model, false, DEFINITION)) == stale,
+			  "a switched-in rowset whose count is 0 and whose unit lists pages: a reload");
+	}
+	{
 		// A sliding window: p1 switched out to archive, MERGE at the low end, SPLIT at the top -- the
 		// partitions renumbered, which by number read as false switches (review).
 		auto partitioned = [](int32_t id, std::vector<std::pair<int32_t, uint64_t>> parts) {
@@ -392,7 +443,8 @@ int main() {
 		old_model.tables.push_back(columnstore(44, "cs_two", {{1, 1501, 100}, {2, 1502, 100}, {3, 1503, 100}}));
 		new_model.tables.push_back(columnstore(44, "cs_two", {{1, 1511, 100}, {2, 1512, 100}, {3, 1503, 100}}));
 		// A switch in from a table the older state has, beside a REBUILD: one reload, the table's (a SWITCH trades
-		// rowsets, so each side is switched in and out, as 085 reports it).
+		// rowsets, so each side is switched in and out, as 085 reports it). The source took the target's partition 2 in
+		// exchange, of no rows but pages listed (its segments' unit): it may have held rows, a reload (spec 089 PR 1c).
 		old_model.tables.push_back(columnstore(45, "cs_in_rebuilt", {{1, 1601, 100}, {2, 1602, 0}}));
 		old_model.tables.push_back(columnstore(46, "cs_in_source", {{1, 1606, 100}}));
 		new_model.tables.push_back(columnstore(45, "cs_in_rebuilt", {{1, 1611, 100}, {2, 1606, 100}}));
