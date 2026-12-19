@@ -122,9 +122,25 @@ std::string Differs(const RecoveredState &a, const RecoveredState &b) {
 		if (g == b.formatted.end() || g->second.size() != f.second.size()) {
 			return "formatted of unit " + std::to_string(f.first);
 		}
+		// The pages themselves, in order (review of #820: a count alone passed a resumed run with other pages).
+		for (size_t i = 0; i < f.second.size(); i++) {
+			if (!(f.second[i] == g->second[i])) {
+				return "formatted of unit " + std::to_string(f.first) + ": page " + f.second[i].ToString() + " vs " +
+					   g->second[i].ToString();
+			}
+		}
 	}
 	if (a.owner != b.owner || a.rowless != b.rowless || a.laid_out_iam != b.laid_out_iam) {
 		return "owner / layouts / IAM pages laid out";
+	}
+	if (a.laid_out_at.size() != b.laid_out_at.size()) {
+		return "laid_out_at: " + std::to_string(a.laid_out_at.size()) + " vs " + std::to_string(b.laid_out_at.size());
+	}
+	for (const auto &l : a.laid_out_at) {
+		auto m = b.laid_out_at.find(l.first);
+		if (m == b.laid_out_at.end() || !SameLsn(l.second, m->second)) {
+			return "laid_out_at of page key " + std::to_string(l.first);
+		}
 	}
 	if (a.changed_guarded != b.changed_guarded) {
 		return "the guarded units changed";
@@ -615,11 +631,13 @@ int main() {
 		std::vector<std::set<uint64_t>> carried(3);
 		size_t noted = 0;
 		for (size_t p = 0; p < layer->index.PassCount(); p++) {
-			for (const CarriedPage &c : layer->index.Pass(p).map.pages) {
-				carried[1].insert(RecoveredState::PageKey(c.file, c.page));
-				noted++;
-			}
+			noted += layer->index.Pass(p).map.pages.size();
 		}
+		// As the reader builds it (review of #820): every page of every extent the data section maps, a zero unit's
+		// too.
+		ForEachMappedPage(layer->index, [&carried](uint16_t file, uint32_t page) {
+			carried[1].insert(RecoveredState::PageKey(file, page));
+		});
 		Check(noted == 119, "the data section's pages keep their headers from its mapping (review of #814): " +
 								std::to_string(noted) + " of 119");
 		top->store->ReadLive(1, 9, boot, "the test");

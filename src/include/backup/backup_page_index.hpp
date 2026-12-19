@@ -596,6 +596,11 @@ void SetPassSweeper(PassSweeper sweeper);
 //! -- the open's catalog tables --, or, with none, a statement opening an index read before. True when it swept.
 bool SweepWhenWanted(const PageIndex &index, const std::vector<ExtentId> &wanted);
 
+//! Spec 090 C2b (review of #820): every page of every extent `index`'s passes carry -- the eight of each extent,
+//! whatever its unit there holds (a page, a pad, a zero unit, a page caught while it was formatted) --, each once a
+//! pass: what a log backup's data section stands in for, and a resumed run must not hold state of (D1).
+void ForEachMappedPage(const PageIndex &index, const std::function<void(uint16_t file, uint32_t page)> &fn);
+
 //! Every data pass of every family (each MSDA block's MQDA stream), ordered by pass number: a full
 //! backup's pass 1 ranked or searched, as `options` and the families say; every other pass by its
 //! headers.

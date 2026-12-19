@@ -94,6 +94,8 @@ bool IsIgnoredContext(uint8_t c) {
 constexpr size_t MAX_RECORD_BYTES = PAGE_SIZE - PAGE_HEADER_SIZE - 2;
 // The pages of a PFS interval.
 constexpr uint32_t PFS_INTERVAL_PAGES = 8088;
+// The pages of a GAM interval (its GAM page first, its SGAM page after it; pages 2 and 3 of the first).
+constexpr uint32_t GAM_INTERVAL_PAGES = 511232;
 
 bool Less(const Lsn &a, const Lsn &b) {
 	return !(b <= a);
@@ -290,7 +292,7 @@ private:
 
 // What a redo stage begins and ends with, and its form's version: a stage of another form is not read.
 constexpr uint32_t STAGE_MAGIC = 0x53324332;  // "2C2S"
-constexpr uint32_t STAGE_FORM = 1;
+constexpr uint32_t STAGE_FORM = 2;
 
 class Recovery {
 	friend void backup::RedoRowRecord(RecoveredPage &page, const LogRecord &r, const RecoveryUnit &unit);
@@ -710,8 +712,11 @@ public:
 			w.Put(e.first);
 			w.Str(e.second.ci);
 			w.Put(e.second.unit);
-			w.PutLsn(e.second.at);
+			w.PutLsn(e.second.since);
 		}
+		SaveSet(w, copies_read_);
+		SaveSet(w, pfs_read_);
+		SaveSet(w, gam_read_);
 		w.Put<uint64_t>(failed_from_.size());
 		for (const auto &e : failed_from_) {
 			w.Put(e.first);
@@ -817,12 +822,18 @@ public:
 		}
 		for (auto *m : {&split_moves_, &held_}) {
 			for (uint64_t n = in.Count(); n; n--) {
-				auto &records = (*m)[in.Get<uint64_t>()];
-				records.resize(static_cast<size_t>(in.Count()));
-				for (auto &h : records) {
-					h = LoadHeld(in);
-					held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+				const uint64_t transaction = in.Get<uint64_t>();
+				// A transaction that ended since is no undo's (pruned below): its held records read past, never
+				// kept (review of #820).
+				std::vector<HeldRecord> *records =
+					m == &held_ && !BegunOpen(transaction) ? nullptr : &(*m)[transaction];
+				for (uint64_t k = in.Count(); k; k--) {
+					HeldRecord h = LoadHeld(in);
 					tick();
+					if (records) {
+						held_bytes_ += h.bytes.size() + sizeof(HeldRecord);
+						records->push_back(std::move(h));
+					}
 				}
 			}
 		}
@@ -847,8 +858,11 @@ public:
 			TailCi &e = tail_ci_[key];
 			e.ci = in.Str();
 			e.unit = in.Get<uint64_t>();
-			e.at = in.GetLsn();
+			e.since = in.GetLsn();
 		}
+		LoadSet(in, copies_read_);
+		LoadSet(in, pfs_read_);
+		LoadSet(in, gam_read_);
 		for (uint64_t n = in.Count(); n; n--) {
 			const uint64_t unit = in.Get<uint64_t>();
 			failed_from_[unit] = in.GetLsn();
@@ -867,6 +881,31 @@ public:
 		}
 		for (uint64_t key : state_.laid_out_iam) {
 			if (carried(key)) {
+				return false;
+			}
+		}
+		// A unit given up on a page's copy with no state of the page made (review of #820): the whole path's run,
+		// over the later copy, may not give it up.
+		for (uint64_t key : copies_read_) {
+			if (carried(key)) {
+				return false;
+			}
+		}
+		// A page's liveness the run took from its interval's PFS page, and its extent's from its GAM interval's GAM and
+		// SGAM pages (AllocationMap::IsLive): a later log backup carrying one of them (a BULK_LOGGED one carries its
+		// interval's) changes what the whole path's run fetches, where the stage keeps no key of the page (review of
+		// #820).
+		for (uint64_t k : pfs_read_) {
+			const uint32_t interval = static_cast<uint32_t>(k);
+			if (carried(RecoveredState::PageKey(static_cast<uint16_t>(k >> 32),
+												interval == 0 ? 1 : interval * PFS_INTERVAL_PAGES))) {
+				return false;
+			}
+		}
+		for (uint64_t k : gam_read_) {
+			const uint32_t gam = static_cast<uint32_t>(k) == 0 ? 2 : static_cast<uint32_t>(k) * GAM_INTERVAL_PAGES;
+			const uint16_t file = static_cast<uint16_t>(k >> 32);
+			if (carried(RecoveredState::PageKey(file, gam)) || carried(RecoveredState::PageKey(file, gam + 1))) {
 				return false;
 			}
 		}
@@ -924,13 +963,14 @@ public:
 		}
 		for (auto it = tail_ci_.begin(); it != tail_ci_.end();) {
 			auto f = held_from.find(it->second.unit);
-			if (f == held_from.end() || Less(it->second.at, f->second)) {
+			if (f == held_from.end() || Less(it->second.since, f->second)) {
 				it = tail_ci_.erase(it);
 				continue;
 			}
 			moved_bytes_ += TAIL_CI_ENTRY_BYTES + it->second.ci.size();
 			++it;
 		}
+		moved_bytes_ += (copies_read_.size() + pfs_read_.size() + gam_read_.size()) * 32;  // as they are counted
 		Grow();
 		return true;
 	}
@@ -1294,7 +1334,12 @@ private:
 	// or pad copy (a backup of one data pass: a page taken into use in the tail), one that does not decrypt or verify,
 	// one the index does not find -- which recovery takes as a page with no base, never as the end of the whole file's
 	// recovery (D7; review). A file changed under the read is not that.
-	PageState CopyOf(uint16_t file, uint32_t page, Page &out, bool whatever_allocated = false) const {
+	PageState CopyOf(uint16_t file, uint32_t page, Page &out, bool whatever_allocated = false) {
+		if (!whatever_allocated) {
+			// Spec 090 C2b: the allocation pages its liveness is read from, for a redo stage's Load.
+			NoteRead(pfs_read_, (static_cast<uint64_t>(file) << 32) | (page / PFS_INTERVAL_PAGES));
+			NoteRead(gam_read_, (static_cast<uint64_t>(file) << 32) | (page / GAM_INTERVAL_PAGES));
+		}
 		try {
 			return fetch_(file, page, out, whatever_allocated);
 		} catch (FileChangedError &) {
@@ -1711,6 +1756,7 @@ private:
 			}
 			if (state == PageState::Present && r.op != log_op::FORMAT_PAGE) {
 				if (OtherUnits(copy.header.AllocationUnit(), r)) {
+					NoteCopyRead(key);
 					return;	 // no state made for a record that is not this page's
 				}
 				RecoveredPage base;
@@ -1721,6 +1767,7 @@ private:
 						return;	 // no row changed: the page read as copied, as before C2a
 					}
 					Fail(unit, "redo of the " + OpName(r.op) + " at " + r.lsn.ToDecimal() + ": " + e.what());
+					NoteCopyRead(key);
 					return;
 				}
 				p = &state_.pages[key];
@@ -2202,8 +2249,8 @@ private:
 	// laid out has no copy of its own: the chain stops before it (ReadIamChain), its unit's pages there laid out in
 	// the tail too.
 	void RedoIam(const LogRecord &r) {
+		const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 		try {
-			const uint64_t key = RecoveredState::PageKey(r.file, r.page);
 			if (state_.laid_out_iam.count(key)) {
 				return;	 // laid out in the tail after its copy: the chain stops before it
 			}
@@ -2236,6 +2283,21 @@ private:
 			state_.redone++;
 		} catch (FormatError &e) {
 			FailIam(r, e);
+			if (!state_.pages.count(key)) {
+				NoteCopyRead(key);	// its copy refused, no state made
+			}
+		}
+	}
+
+	// Spec 090 C2b (review of #820): a page whose copy made a unit be given up with no state of it kept -- a copy that
+	// does not read, one of another unit, an IAM record's page that is not one. A redo stage holding one is not resumed
+	// from when a later log backup carries the page (Load): the whole path's run, over that copy, may not give it up.
+	void NoteCopyRead(uint64_t key) {
+		NoteRead(copies_read_, key);
+	}
+	void NoteRead(std::unordered_set<uint64_t> &set, uint64_t key) {
+		if (set.insert(key).second) {
+			moved_bytes_ += 32;
 		}
 	}
 
@@ -2453,6 +2515,7 @@ private:
 			return;
 		}
 		std::string ci;
+		bool keeps_alone = true;  // a Compress_Page only updates an entry kept (TailCi::since)
 		if (r.op == log_op::FORMAT_PAGE) {
 			if (!IsSplitTransaction(r.transaction)) {
 				return;	 // a load's or a rebuild's page: no split's move follows it
@@ -2472,6 +2535,7 @@ private:
 				return;	 // no move follows a Compress_Page of a page with none kept; another kind, redo names it
 			}
 			ci.assign(reinterpret_cast<const char *>(r.bytes + r.fixed_length + 4), size);
+			keeps_alone = kind == 3;
 		} else {
 			return;
 		}
@@ -2480,7 +2544,9 @@ private:
 		moved_bytes_ += (has_kept ? 0 : TAIL_CI_ENTRY_BYTES) + ci.size();
 		entry.ci = std::move(ci);
 		entry.unit = r.allocation_unit;
-		entry.at = r.lsn;
+		if (keeps_alone) {
+			entry.since = r.lsn;
+		}
 	}
 
 	// A split's INSERT_ROWS on a planned clustered unit: the keys of the rows it moves, and the page they move to.
@@ -2507,8 +2573,11 @@ private:
 				Page copy;
 				std::string copied;
 				const std::string *ci = kept != tail_ci_.end() ? &kept->second.ci : nullptr;
-				if (!ci && CopyOf(r.file, r.page, copy) == PageState::Present && CiOf(copy, copied)) {
-					ci = &copied;
+				if (!ci) {
+					NoteCopyRead(to);  // the copy's CI reads the keys (review of #820)
+					if (CopyOf(r.file, r.page, copy) == PageState::Present && CiOf(copy, copied)) {
+						ci = &copied;
+					}
 				}
 				if (!ci) {
 					return;
@@ -2764,9 +2833,18 @@ private:
 	struct TailCi {
 		std::string ci;
 		uint64_t unit = 0;
-		Lsn at;
+		//! The last record that kept it on its own -- a split's FORMAT_PAGE with a CI, a Copy_CompressionInfo (kind
+		//! 3) --, not a Compress_Page (kind 1), which only updates an entry kept: the whole path's run, whose held
+		//! units may start later, has it exactly when this is at or after its unit's first held record (Load's trim;
+		//! review of #820).
+		Lsn since;
 	};
 	std::unordered_map<uint64_t, TailCi> tail_ci_;
+	//! The pages whose copy the run decided from with no state of them made (NoteCopyRead); the PFS and GAM intervals
+	//! liveness was read from (CopyOf), by (file << 32) | interval.
+	std::unordered_set<uint64_t> copies_read_;
+	std::unordered_set<uint64_t> pfs_read_;
+	std::unordered_set<uint64_t> gam_read_;
 	//! Every page redo by page was done with -- handed, or dropped (another unit's, its unit given up, not fitting):
 	//! its state existed, as the heap's would at the end (the unbased judgment), and undo must not reach it.
 	std::unordered_set<uint64_t> handled_keys_;

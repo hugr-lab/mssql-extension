@@ -2671,6 +2671,16 @@ PageIndex BuildPageIndex(const RandomAccess &stream, const MtfLayout &layout, bo
 	return BuildPageIndex(std::vector<FamilyStream>{one}, options);
 }
 
+void ForEachMappedPage(const PageIndex &index, const std::function<void(uint16_t file, uint32_t page)> &fn) {
+	for (size_t p = 0; p < index.PassCount(); p++) {
+		index.Pass(p).map.ForEachExtent([&fn](const ExtentId &e) {
+			for (uint32_t k = 0; k < PAGES_PER_EXTENT; k++) {
+				fn(e.file, e.extent * PAGES_PER_EXTENT + k);
+			}
+		});
+	}
+}
+
 }  // namespace backup
 }  // namespace mssql
 }  // namespace duckdb

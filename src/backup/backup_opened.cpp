@@ -26,6 +26,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 
 namespace duckdb {
@@ -1794,27 +1795,34 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 			const std::vector<const OpenedBackup *> chain = PathOf(this);
 			size_t covered = 0;	 // the path's files the stage resumed from has read
 			if (IsLogVersion()) {
+				// The pages the log backups after a stage carry -- every page of every extent their data sections
+				// map, a zero unit's too (review of #820: a page there with no copy is one the whole path's run has no
+				// base for) --: a stage holding state of one is not resumed from (Load). Grown as the search goes down
+				// the path, each file's pages added once.
+				std::unordered_set<uint64_t> carried;
+				size_t carried_from = chain.size();		  // the files whose pages `carried` holds: [carried_from, size)
+				const uint64_t CARRIED_ENTRY_BYTES = 48;  // a node of the set and its bucket
 				for (size_t i = chain.size() - 1; i-- > 1;) {
 					const auto below = chain[i]->RedoStage();
 					if (!below) {
 						continue;
 					}
-					// The pages the log backups after it carry: a stage holding state of one is not resumed from
-					// (Load).
-					std::unordered_set<uint64_t> carried;
-					for (size_t k = i + 1; k < chain.size(); k++) {
-						const PageIndex &index = chain[k]->pages_->index;
-						for (size_t p = 0; p < index.PassCount(); p++) {
-							for (const CarriedPage &c : index.Pass(p).map.pages) {
-								carried.insert(RecoveredState::PageKey(c.file, c.page));
-							}
-						}
-					}
-					held += carried.size() * 32;
-					memory->Hold(LOG_CURSOR_BYTES + held);
 					const std::string below_path = chain[i]->headers_->Path(chain[i]->headers_->families.front()->file);
 					bool loaded = false;
+					bool carried_whole = true;
 					try {
+						// Inside the fallback (review of #820): a set that cannot be built or reserved for passes the
+						// stage over, as any stage that cannot be read -- and every stage below it, whose set holds
+						// more.
+						carried_whole = false;
+						for (; carried_from > i + 1; carried_from--) {
+							ForEachMappedPage(chain[carried_from - 1]->pages_->index,
+											  [&carried](uint16_t file, uint32_t page) {
+												  carried.insert(RecoveredState::PageKey(file, page));
+											  });
+						}
+						carried_whole = true;
+						memory->Hold(LOG_CURSOR_BYTES + held + carried.size() * CARRIED_ENTRY_BYTES);
 						SpilledBytes::Reader reader(*below);
 						loaded = run->Load([&reader](uint8_t *out, size_t size) { reader.Read(out, size); },
 										   [&carried](uint64_t key) { return carried.count(key) != 0; });
@@ -1830,10 +1838,15 @@ std::shared_ptr<const RecoveredBackup> OpenedBackup::Recovered(ClientContext &co
 					} catch (IOException &e) {
 						DUCKDB_LOG_DEBUG(context, "mssql_backup: the redo stage of \"%s\" is not read: %s", below_path,
 										 e.what());
+					} catch (std::bad_alloc &e) {
+						DUCKDB_LOG_DEBUG(context, "mssql_backup: the redo stage of \"%s\" is not read: %s", below_path,
+										 e.what());
 					}
-					held -= carried.size() * 32;
 					if (!loaded) {
 						run.reset(new RecoveryRun(fetch, catalog_plan, grow, map));
+						if (!carried_whole) {
+							break;	// its set not built whole: no stage below is checked against it; the whole path
+						}
 						continue;
 					}
 					covered = i + 1;
@@ -2849,9 +2862,13 @@ static void TakeStages(ClientContext &context, OpenedCatalog &catalog) {
 	if (!opened.cache_key.empty() && opened.backup->Reweigh()) {
 		PutInCache(ObjectCache::GetObjectCache(context), opened.cache_key, opened.backup);
 	}
-	// A differential's full: its stages were built through the overlay, and grow as its reads search it.
-	if (opened.base && !opened.base->cache_key.empty() && opened.base->backup->Reweigh()) {
-		PutInCache(ObjectCache::GetObjectCache(context), opened.base->cache_key, opened.base->backup);
+	// A differential's full: its stages were built through the overlay, and grow as its reads search it. Spec 090 C2b
+	// (review of #820): a log version's every level down to its base -- one built during this version's recovery (its
+	// index, its carried pages' headers) is reweighed here or never.
+	for (OpenedForStatement *level = opened.base.get(); level; level = level->base.get()) {
+		if (!level->cache_key.empty() && level->backup->Reweigh()) {
+			PutInCache(ObjectCache::GetObjectCache(context), level->cache_key, level->backup);
+		}
 	}
 	catalog.headers = &opened.backup->Headers();
 	catalog.pages = &opened.backup->Pages();
