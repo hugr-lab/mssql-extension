@@ -694,8 +694,8 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 	const std::vector<std::string> paths(data.paths.begin(), data.paths.end());
 	try {
 		state->states = OpenTwoStates(context, paths, std::vector<std::string>(data.diff.begin(), data.diff.end()),
-									  data.start, data.end, FUNCTION, false, data.strict_layout, data.position,
-									  data.diff_position, data.position_given, data.diff_position_given);
+									  data.start, data.end, FUNCTION, false, data.recovery, data.strict_layout,
+									  data.position, data.diff_position, data.position_given, data.diff_position_given);
 		if (state->states.same) {
 			state->finished = true;	 // one state: no change
 			return std::move(state);
