@@ -738,11 +738,13 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			new_indexes = ReadStateIndexes(*states.new_catalog, *state->new_store, *states.new_catalog->tables,
 										   "the newer state's");
 		}
+		// Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold.
+		const auto truncates = ReadLoggedTruncates(context, states, FUNCTION);
 		FindTables(*state, CompareCatalogs(states.old_catalog->Model(), states.new_catalog->Model(),
 										   states.history_break, none, states.old_whole.get(), states.new_whole.get(),
 										   states.history_break ? nullptr : &old_indexes,
 										   states.history_break ? nullptr : &new_indexes,
-										   data.has_keys ? &data.keys : nullptr, states.truncates.get()));
+										   data.has_keys ? &data.keys : nullptr, truncates.get()));
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FUNCTION, e.what());
 	}

@@ -5,8 +5,9 @@
 # The committed moves fixture (test/backup/gen/moves.sql under FULL recovery, then moves_changes.sql, a log backup and a
 # differential): keyless heaps rebuilt, shrunk, rebuilt into other record forms, identical rows exchanged, a row deleted
 # while another takes its values, a heap of 12,000 rows of three values rebuilt; tables TRUNCATEd and loaded again (one
-# whose reload takes back the page it freed, with other values), partitions truncated and switched out, a SPLIT and a
-# MERGE; a size-of-data ALTER COLUMN rebuilt (task 5). Two forms of the same two states: the full and diff := (no log
+# whose reload takes back the page it freed, with other values; one past 128 extents, a deferred drop), partitions
+# truncated and switched out, a SPLIT and a MERGE; a size-of-data ALTER COLUMN rebuilt (task 5); a heap's column widened
+# and the heap rebuilt. Two forms of the same two states: the full and diff := (no log
 # between them), and the history of the three files, versions 1 and 3, whose log backup (version 2) says which rowsets a
 # TRUNCATE emptied (review of #823). The oracle lane compares both states with RESTORE and the feed over the pair
 # (compare_feed.py) on every version. No SQL Server is needed.
@@ -41,16 +42,20 @@ SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() O
 # The schema events. A SWITCH OUT swaps the target's empty rowset into the partition it empties: p_part is no reload for
 # it (the rowset held no rows), p_out, given p_part's rows, is. p_part's truncated partition (2, then 3 after the SPLIT
 # at 50) is merged into the one below it, whose rowset the MERGE keeps: no rowset of it left, no event; p_gone and filler
-# dropped. Without the log t_trunc has none either: its reload took back the page the TRUNCATE freed (below).
+# dropped. Without the log t_trunc has none either: its reload took back the page the TRUNCATE freed (below). t_big's
+# TRUNCATE, past 128 extents, replaced its units (a deferred drop): seen without the log, and with it by the units alone
+# (its own transaction frees no extent; second review of #823).
 query TTT
 SELECT change_type, name, partitions FROM mssql_backup_schema_changes(getvariable('f'), diff := getvariable('d')) ORDER BY ALL
 ----
+column_type_changed	h_type	NULL
 partition_switched_out	p_out	[1]
 partition_switched_out	p_part	[3]
 table_dropped	NULL	NULL
 table_dropped	NULL	NULL
 table_reload	p_out	NULL
 table_truncated	p_str	[1]
+table_truncated	t_big	[1]
 table_truncated	t_nu	[1]
 table_truncated	t_trunc_ck	[1]
 
@@ -58,12 +63,14 @@ table_truncated	t_trunc_ck	[1]
 query TTT
 SELECT change_type, name, partitions FROM mssql_backup_schema_changes(getvariable('h'), start_version := 1, end_version := 3) ORDER BY ALL
 ----
+column_type_changed	h_type	NULL
 partition_switched_out	p_out	[1]
 partition_switched_out	p_part	[3]
 table_dropped	NULL	NULL
 table_dropped	NULL	NULL
 table_reload	p_out	NULL
 table_truncated	p_str	[1]
+table_truncated	t_big	[1]
 table_truncated	t_nu	[1]
 table_truncated	t_trunc	[1]
 table_truncated	t_trunc_ck	[1]
@@ -90,6 +97,7 @@ FROM (SELECT change_type, _mssql_cause, _mssql_old_rid IS NOT NULL AS has_old, c
 # plain deletes, as schema_changes reports none); c_alter and c_rowcomp, rebuilt without a dropped column and into ROW
 # form, compared by their values (task 5: every row an update with equal values before). t_trunc, its reload on the page
 # the TRUNCATE freed: updates by place, its units saying nothing of the TRUNCATE (spec 089 D3's limit, without a log).
+# h_type, its column widened and the heap rebuilt: deletes and inserts (with rid_moves too, below).
 query TTI
 SELECT * FROM (
 SELECT 'c_alter' AS t, * FROM kinds('c_alter', false)
@@ -103,9 +111,11 @@ UNION ALL SELECT 'h_row' AS t, * FROM kinds('h_row', false)
 UNION ALL SELECT 'h_shrink' AS t, * FROM kinds('h_shrink', false)
 UNION ALL SELECT 'h_swap' AS t, * FROM kinds('h_swap', false)
 UNION ALL SELECT 'h_tie' AS t, * FROM kinds('h_tie', false)
+UNION ALL SELECT 'h_type' AS t, * FROM kinds('h_type', false)
 UNION ALL SELECT 'p_out' AS t, * FROM kinds('p_out', false)
 UNION ALL SELECT 'p_part' AS t, * FROM kinds('p_part', false)
-UNION ALL SELECT 'p_str' AS t, * FROM kinds('p_str', false) UNION ALL SELECT 't_nu' AS t, * FROM kinds('t_nu', false)
+UNION ALL SELECT 'p_str' AS t, * FROM kinds('p_str', false) UNION ALL SELECT 't_big' AS t, * FROM kinds('t_big', false)
+UNION ALL SELECT 't_nu' AS t, * FROM kinds('t_nu', false)
 UNION ALL SELECT 't_trunc' AS t, * FROM kinds('t_trunc', false)
 UNION ALL SELECT 't_trunc_ck' AS t, * FROM kinds('t_trunc_ck', false)
 ) ORDER BY t
@@ -121,9 +131,11 @@ h_row	delete=300 insert=300	0
 h_shrink	delete=300 insert=300	0
 h_swap	delete=1 update_postimage=1 update_preimage=1	0
 h_tie	update_postimage=3 update_preimage=3	0
+h_type	delete=200 insert=200	0
 p_out	insert=100	0
 p_part	delete=250 delete:switch_out=100 insert=60	0
 p_str	delete:truncate=9	0
+t_big	delete:truncate=1200 insert=10	0
 t_nu	delete:truncate=40 insert=40	0
 t_trunc	update_postimage=10 update_preimage=10	0
 t_trunc_ck	delete:truncate=10 insert=10	0
@@ -134,7 +146,9 @@ t_trunc_ck	delete:truncate=10 insert=10	0
 # -- each an update_preimage at its older rid and an update_postimage naming it. Identical rows exchanged for rows of
 # other values pair by place still (h_tie); the rowsets read whole are as without. Without the log, p_part's 10 rows
 # loaded again after its partition's TRUNCATE pair by their values with 10 of the rows it emptied (its rowset merged
-# away, nothing in the units tells the truncate): moves the history form below reads as the truncate's.
+# away, nothing in the units tells the truncate): moves the history form below reads as the truncate's. h_type's rows,
+# their column widened, pair nothing by value: the digest is the stored bytes (4 of v's before, 8 after; D3's limit,
+# second review of #823).
 query TTI
 SELECT * FROM (
 SELECT 'c_alter' AS t, * FROM kinds('c_alter', true)
@@ -147,9 +161,11 @@ UNION ALL SELECT 'h_rebuild' AS t, * FROM kinds('h_rebuild', true)
 UNION ALL SELECT 'h_row' AS t, * FROM kinds('h_row', true)
 UNION ALL SELECT 'h_shrink' AS t, * FROM kinds('h_shrink', true)
 UNION ALL SELECT 'h_swap' AS t, * FROM kinds('h_swap', true)
-UNION ALL SELECT 'h_tie' AS t, * FROM kinds('h_tie', true) UNION ALL SELECT 'p_out' AS t, * FROM kinds('p_out', true)
+UNION ALL SELECT 'h_tie' AS t, * FROM kinds('h_tie', true) UNION ALL SELECT 'h_type' AS t, * FROM kinds('h_type', true)
+UNION ALL SELECT 'p_out' AS t, * FROM kinds('p_out', true)
 UNION ALL SELECT 'p_part' AS t, * FROM kinds('p_part', true)
-UNION ALL SELECT 'p_str' AS t, * FROM kinds('p_str', true) UNION ALL SELECT 't_nu' AS t, * FROM kinds('t_nu', true)
+UNION ALL SELECT 'p_str' AS t, * FROM kinds('p_str', true) UNION ALL SELECT 't_big' AS t, * FROM kinds('t_big', true)
+UNION ALL SELECT 't_nu' AS t, * FROM kinds('t_nu', true)
 UNION ALL SELECT 't_trunc' AS t, * FROM kinds('t_trunc', true)
 UNION ALL SELECT 't_trunc_ck' AS t, * FROM kinds('t_trunc_ck', true)
 ) ORDER BY t
@@ -165,9 +181,11 @@ h_row	update_postimage=300 update_preimage=300	300
 h_shrink	update_postimage=300 update_preimage=300	300
 h_swap	delete=1 update_postimage=1 update_preimage=1	1
 h_tie	update_postimage=3 update_preimage=3	0
+h_type	delete=200 insert=200	0
 p_out	insert=100	0
 p_part	delete=190 delete:switch_out=100 update_postimage=60 update_preimage=60	60
 p_str	delete:truncate=9	0
+t_big	delete:truncate=1200 insert=10	0
 t_nu	delete:truncate=40 insert=40	0
 t_trunc	update_postimage=10 update_preimage=10	0
 t_trunc_ck	delete:truncate=10 insert=10	0
@@ -175,7 +193,8 @@ t_trunc_ck	delete:truncate=10 insert=10	0
 # The same two states with the log between them (review of #823): t_trunc's TRUNCATE and p_part's are read from it --
 # their older rows deleted for it, the reloads' inserted, none paired by place or by value; the REBUILDs, the DROP and
 # the MERGE free extents too, but drop their rowsets, which no TRUNCATE does, and stay none (h_lob, h_page, h_rebuild,
-# h_row as above). The rest as without the log.
+# h_row as above): a REBUILD's catalog deletions name the rowset it drops, which alone is none (second review of #823).
+# t_big's TRUNCATE is its units' (replaced), its own transaction freeing no extent. The rest as without the log.
 query TTI
 SELECT * FROM (
 SELECT 'c_alter' AS t, * FROM hkinds('c_alter', true)
@@ -184,9 +203,11 @@ UNION ALL SELECT 'h_lob' AS t, * FROM hkinds('h_lob', true)
 UNION ALL SELECT 'h_page' AS t, * FROM hkinds('h_page', true)
 UNION ALL SELECT 'h_rebuild' AS t, * FROM hkinds('h_rebuild', true)
 UNION ALL SELECT 'h_row' AS t, * FROM hkinds('h_row', true)
+UNION ALL SELECT 'h_type' AS t, * FROM hkinds('h_type', true)
 UNION ALL SELECT 'p_part' AS t, * FROM hkinds('p_part', true)
 UNION ALL SELECT 'p_part false' AS t, * FROM hkinds('p_part', false)
 UNION ALL SELECT 'p_str' AS t, * FROM hkinds('p_str', true)
+UNION ALL SELECT 't_big' AS t, * FROM hkinds('t_big', true)
 UNION ALL SELECT 't_trunc' AS t, * FROM hkinds('t_trunc', true)
 UNION ALL SELECT 't_trunc false' AS t, * FROM hkinds('t_trunc', false)
 UNION ALL SELECT 't_trunc_ck' AS t, * FROM hkinds('t_trunc_ck', true)
@@ -198,9 +219,11 @@ h_lob	update_postimage=20 update_preimage=20	20
 h_page	update_postimage=500 update_preimage=500	500
 h_rebuild	delete=4 insert=4 update_postimage=396 update_preimage=396	396
 h_row	update_postimage=300 update_preimage=300	300
+h_type	delete=200 insert=200	0
 p_part	delete=100 delete:switch_out=100 delete:truncate=100 insert=10 update_postimage=50 update_preimage=50	50
 p_part false	delete=150 delete:switch_out=100 delete:truncate=100 insert=60	0
 p_str	delete:truncate=9	0
+t_big	delete:truncate=1200 insert=10	0
 t_trunc	delete:truncate=10 insert=10	0
 t_trunc false	delete:truncate=10 insert=10	0
 t_trunc_ck	delete:truncate=10 insert=10	0
@@ -313,8 +336,10 @@ UNION ALL SELECT 'h_rebuild' AS t, * FROM feed('h_rebuild', {m})
 UNION ALL SELECT 'h_row' AS t, * FROM feed('h_row', {m})
 UNION ALL SELECT 'h_shrink' AS t, * FROM feed('h_shrink', {m})
 UNION ALL SELECT 'h_swap' AS t, * FROM feed('h_swap', {m}) UNION ALL SELECT 'h_tie' AS t, * FROM feed('h_tie', {m})
+UNION ALL SELECT 'h_type' AS t, * FROM feed('h_type', {m})
 UNION ALL SELECT 'p_out' AS t, * FROM feed('p_out', {m}) UNION ALL SELECT 'p_part' AS t, * FROM feed('p_part', {m})
-UNION ALL SELECT 'p_str' AS t, * FROM feed('p_str', {m}) UNION ALL SELECT 't_nu' AS t, * FROM feed('t_nu', {m})
+UNION ALL SELECT 'p_str' AS t, * FROM feed('p_str', {m}) UNION ALL SELECT 't_big' AS t, * FROM feed('t_big', {m})
+UNION ALL SELECT 't_nu' AS t, * FROM feed('t_nu', {m})
 UNION ALL SELECT 't_trunc' AS t, * FROM feed('t_trunc', {m})
 UNION ALL SELECT 't_trunc_ck' AS t, * FROM feed('t_trunc_ck', {m})
 )
@@ -331,8 +356,10 @@ UNION ALL SELECT 'h_rebuild' AS t, * FROM hfeed('h_rebuild', {m})
 UNION ALL SELECT 'h_row' AS t, * FROM hfeed('h_row', {m})
 UNION ALL SELECT 'h_shrink' AS t, * FROM hfeed('h_shrink', {m})
 UNION ALL SELECT 'h_swap' AS t, * FROM hfeed('h_swap', {m}) UNION ALL SELECT 'h_tie' AS t, * FROM hfeed('h_tie', {m})
+UNION ALL SELECT 'h_type' AS t, * FROM hfeed('h_type', {m})
 UNION ALL SELECT 'p_out' AS t, * FROM hfeed('p_out', {m}) UNION ALL SELECT 'p_part' AS t, * FROM hfeed('p_part', {m})
-UNION ALL SELECT 'p_str' AS t, * FROM hfeed('p_str', {m}) UNION ALL SELECT 't_nu' AS t, * FROM hfeed('t_nu', {m})
+UNION ALL SELECT 'p_str' AS t, * FROM hfeed('p_str', {m}) UNION ALL SELECT 't_big' AS t, * FROM hfeed('t_big', {m})
+UNION ALL SELECT 't_nu' AS t, * FROM hfeed('t_nu', {m})
 UNION ALL SELECT 't_trunc' AS t, * FROM hfeed('t_trunc', {m})
 UNION ALL SELECT 't_trunc_ck' AS t, * FROM hfeed('t_trunc_ck', {m})
 )

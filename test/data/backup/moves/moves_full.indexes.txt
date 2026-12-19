@@ -12,10 +12,12 @@ dbo|h_row|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_shrink|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_swap|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_tie|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|h_type|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_gone|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_out|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_part|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_str|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|t_big|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|t_nu|1|cx_t_nu|1|0|0|0|0|0|0|1|NULL
 dbo|t_trunc|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|t_trunc_ck|1|pk_t_trunc_ck|1|1|1|0|0|0|0|1|NULL

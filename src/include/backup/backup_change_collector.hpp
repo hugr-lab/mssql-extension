@@ -13,6 +13,7 @@
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_scan_internal.hpp"
+#include "backup/backup_schema_changes.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -78,8 +79,6 @@ struct TableChangesBindData : public TableFunctionData {
 	std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
 	//! Spec 089 PR 1c: `rid_moves :=` -- the changed rows paired by their values first, then by _mssql_rid.
 	bool rid_moves = false;
-	//! Spec 089 PR 1c (D3): the rowsets read whole (WholeRowsetsOf), by rowset id.
-	std::set<uint64_t> truncated_rowsets, switched_out_rowsets;
 	ChangeListing listing = ChangeListing::All;
 	const char *function = CHANGES_FUNCTION;  // ChangesFunction(listing)
 	TwoStates states;
@@ -109,8 +108,6 @@ struct TableChangesBindData : public TableFunctionData {
 		copy->old_stage = old_stage;
 		copy->new_stage = new_stage;
 		copy->rid_moves = rid_moves;
-		copy->truncated_rowsets = truncated_rowsets;
-		copy->switched_out_rowsets = switched_out_rowsets;
 		copy->listing = listing;
 		copy->function = function;
 		copy->states = states;
@@ -201,8 +198,9 @@ struct CollectTask;
 //! (backup_change_collector.cpp).
 class ChangeCollector {
 public:
+	//! `whole`: spec 089 PR 1c (D3), the rowsets read whole (WholeRowsetsOf), by rowset id.
 	ChangeCollector(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now,
-					const ChangeSide *before, CollectMemory &memory, bool sha256);
+					const ChangeSide *before, const WholeRowsets &whole, CollectMemory &memory, bool sha256);
 	~ChangeCollector();
 	ChangeCollector(const ChangeCollector &) = delete;
 	ChangeCollector &operator=(const ChangeCollector &) = delete;

@@ -526,12 +526,20 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   deleted, instead of x. "As of" stays right as multisets (D3's limit; second review of #802). A pair at
   two rids is reported as an `update_preimage` / `update_postimage` with equal values. Every row gets a
   column `_mssql_old_rid` (NULL unless the row is the postimage of a move), which the applier matches on
-  (D3). Default false, DQ-47's behaviour. PR 1c: `_mssql_old_rid` and `_mssql_cause` are columns of every
-  listing, after `_mssql_rid`, `rid_moves` given or not (one schema whatever the options); the value digest is
+  (D3). Default false: no pairing by value. The rest of PR 1c changes every listing, `rid_moves` given or not
+  (second review of #823; CHANGELOG, `### Changed`): the two columns below; a rowset a TRUNCATE emptied or a SWITCH
+  OUT took read whole, its rows deleted with a cause and a truncated one's inserted, where they paired by key before
+  (`moves.sql`'s `t_trunc_ck`, `t_nu`); rows compared by value where the two states lay records out in more than one
+  form; the TRUNCATEs read from the logs between the states. PR 1c: `_mssql_old_rid` and `_mssql_cause` are columns of
+  every listing, after `_mssql_rid`, `rid_moves` given or not (one schema whatever the options), so a
+  `SELECT * EXCLUDE (change_type)` against a scan excludes them too; the value digest is
   the compared columns in column id order, each its id, bytes and length, an off-row value assembled into it,
   so one value is one digest in row or off row and in any record form (measured on `moves.sql`: a heap
   REBUILD, a shrink, a PAGE heap rebuilt, a heap rebuilt into ROW form, values off row and in row, a SPLIT's
-  rows -- every one a move).
+  rows -- every one a move). The digest is of the stored bytes, so it holds across record forms, not across a type:
+  a column widened (int to bigint, every record rewritten) and the heap rebuilt in one step pairs nothing by value,
+  each row a delete and an insert (second review of #823: `moves.sql`'s `h_type`; digesting each value in the newer
+  state's type would decode every changed row's values twice).
   Review of #823 (owner, 2026-12-19: the memory bounded by DuckDB's own spilling structures, nothing of a
   table held whole). The pairing by value is two passes:
   1. the changed rows go to DuckDB's radix partitions (spilled) by their (digest, rid), so a value's rows
@@ -572,8 +580,9 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
     Nothing in the catalog tells it from rows deleted and inserted in place, so it is no `table_truncated`
     and its rows pair by place: D3's limit (a row deleted and replaced inside one step reads as an update),
     not a wrong mirror. Measured with the reload first in the step; after a shrink the reload went
-    elsewhere and the truncation was seen. Whether it happens is the server's allocation: in the oracle lane
-    the same script's reload took the freed page on 2017 and 2019 and not on 2022 and 2025.
+    elsewhere and the truncation was seen. Whether it happens is the server's allocation, so a reload may take
+    the page: the committed 2025 fixture's did (the SQL test pins it), and in an earlier lane run of the script
+    the reload took it on 2017 and 2019 and not on 2022 and 2025.
   - Review of #823 (owner, 2026-12-19: through the log, now): where the history holds the log between the two
     states, the TRUNCATEs are read from it. Measured with fn_dblog on 2017, 2019, 2022 and 2025: a TRUNCATE
     logs in one transaction a `LOP_HOBT_DDL` ALTER_HOBT naming each rowset it empties (a 36-byte fixed part:
@@ -599,6 +608,37 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
     a TRUNCATE in one transaction with a REBUILD or a DROP is left to the units, one rolled back to a savepoint
     (its extents set again in compensation records) is none, and one transaction that runs an ALTER COLUMN and
     a DELETE freeing the same rowset's extents reads as a TRUNCATE -- the rowset read whole, the feed exact.
+  - Second review of #823 (owner, 2026-12-19, B: read always, made cheaper):
+    - A transaction begun before a backup's end with nothing of a TRUNCATE yet (an ETL transaction open across a
+      log backup, or across the older state's own backup) was refused for want of its BEGIN. A backup's scan now
+      keeps every transaction it began that is open at its LastLSN, and in the history form the older state's own
+      backup is read too (its tail holds the BEGIN of a transaction open at its end; commits still count in [older
+      LastLSN, newer LastLSN)); `diff :=` reads the differential's tail alone. A transaction put together from
+      several backups counts only where their records reach from its BEGIN to its end with no gap (a full's tail and
+      a later differential's leave one: a rollback or a REBUILD's deletion there is not read), and a backup that holds
+      it whole and finds it no TRUNCATE has the last word (an overlapping tail's part cannot make it one).
+    - Every listing between two states (`schema_changes`, `changed_tables`, `table_changes`) reads the logs between
+      them: one pass over their bytes, local or remote, once per backup while its entry is cached. A log that cannot
+      be read (one not whole) is kept in the cache with why, so it is not opened and read again by every listing (a
+      TDE log's refusal reads nothing); the logs are opened under the states' strict_layout, so an attached backup's
+      entries serve them; `table_changes` reads them at init, so a DESCRIBE reads none.
+    - A savepoint: a unit is given back when its last word in the transaction is a compensation record setting its
+      extents again, so `SAVE TRAN s; TRUNCATE t; ROLLBACK TRAN s; TRUNCATE t; COMMIT` is a TRUNCATE; across two logs
+      the latest log's word counts (they are merged in LastLSN order). A compensation record clearing an extent's bit
+      (an allocation rolled back) frees nothing. By unit, not by extent: a TRUNCATE followed in its transaction by a
+      DELETE freeing an extent of the same unit that a savepoint then rolls back reads as none, and a TRUNCATE rolled
+      back leaves its rowset's alteration, so a later DELETE freeing extents of that rowset reads as one (the rowset
+      read whole, the feed exact) -- matching each regained extent to its free would need an entry an extent.
+    - A REBUILD in the TRUNCATE's transaction: the deletions name the rowset they drop (sysrowsets' rowsetid at 4,
+      sysallocunits' ownerid at 13 and auid at 4 in the deleted row, measured on `moves.sql`'s log), so only that
+      rowset and its units are none and the transaction's other rowsets still are TRUNCATEs; a deletion whose row is
+      not read leaves the whole transaction to the units, as before. What the log keeps is a candidate: a REBUILD
+      frees extents of the units it builds too (measured: units of the newer state's catalog, or of neither), but its
+      rowsets are new ones, and a rowset is asked of the log only when both states have it or it is gone since.
+    - A TRUNCATE past 128 extents gives the rowset new units and frees the old ones by a deferred drop in
+      transactions of its own -- its own transaction holds the HOBT_DDLs and no IAM SET_BITS (measured on `moves.sql`'s
+      log, 2025) --: the units say it (Truncated: replaced), the log does not. `moves.sql`'s `t_big` (150 extents,
+      TRUNCATEd and loaded again) pins it in both forms on every version.
 - **Clustered columnstore row changes** (088 D7, the evidence measured on E11). Between two states the
   changed rows are:
   - the rows of rowgroups that appeared, disappeared or became TOMBSTONE;

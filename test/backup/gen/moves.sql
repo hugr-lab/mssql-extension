@@ -37,6 +37,12 @@ CREATE TABLE dbo.t_trunc (id int NOT NULL, v int NOT NULL);
 CREATE TABLE dbo.t_trunc_ck (id int NOT NULL CONSTRAINT pk_t_trunc_ck PRIMARY KEY CLUSTERED, v int NOT NULL);
 CREATE TABLE dbo.t_nu (k int NOT NULL, v int NOT NULL);
 CREATE CLUSTERED INDEX cx_t_nu ON dbo.t_nu (k);
+-- Second review of #823: a heap past 128 extents TRUNCATEd and loaded again -- its units replaced, the old ones freed by
+-- a deferred drop in transactions of their own, so the units say it and the log does not; and a heap whose column is
+-- widened (int to bigint, every record rewritten) and rebuilt in one step -- the value digest is the stored bytes, so
+-- no row pairs by value (D3's limit, documented).
+CREATE TABLE dbo.t_big (id int NOT NULL, pad varchar(7000) NOT NULL);
+CREATE TABLE dbo.h_type (id int NOT NULL, v int NOT NULL, w char(10) NOT NULL);
 -- Partitions: one TRUNCATEd and loaded again, one switched out to a table kept, one to a table dropped, then a SPLIT
 -- that renumbers them; a string partitioning column under the database's CI collation, RANGE LEFT, NULLs in its first
 -- partition.
@@ -84,6 +90,12 @@ WITH n AS (SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM 
 INSERT INTO dbo.t_trunc_ck SELECT i, i * 10 FROM n;
 WITH n AS (SELECT TOP (40) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
 INSERT INTO dbo.t_nu SELECT i % 5, i FROM n;
+-- One row a page: 1,200 pages, 150 extents.
+WITH n AS (SELECT TOP (1200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i
+		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT INTO dbo.t_big SELECT i, REPLICATE('b', 7000) FROM n;
+WITH n AS (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+INSERT INTO dbo.h_type SELECT i, i * 7, 'type ' + CAST(i % 10 AS varchar(2)) FROM n;
 WITH n AS (SELECT TOP (500) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i
 		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
 INSERT INTO dbo.p_part SELECT i, i * 2 FROM n;

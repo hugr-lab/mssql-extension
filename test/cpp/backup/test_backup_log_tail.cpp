@@ -21,6 +21,7 @@
 #include "backup/backup_crypto.hpp"
 #include "backup/backup_fuzzy.hpp"
 #include "backup/backup_log_tail.hpp"
+#include "backup/backup_log_truncates.hpp"
 #include "backup/backup_mtf.hpp"
 #include "backup/backup_set.hpp"
 #include "fuzzy_reference.hpp"
@@ -821,6 +822,30 @@ int main() {
 			stopped = std::string(e.what()) == "interrupted";
 		}
 		Check(stopped && seen == 1, "what the poll throws ends the read, as thrown");
+	}
+	{
+		// Spec 089 PR 1c (second review of #823): the moves fixture's log (moves_changes.sql, 2025). Every deletion of
+		// a row of sys.sysrowsets / sys.sysallocunits -- the REBUILDs', the DROPs', the MERGE's, the index rebuilds' --
+		// is read (the rowset and unit it drops: none left to the units whole). What Merge keeps are the transactions
+		// that altered a rowset and freed extents of a unit they did not drop: the five TRUNCATEs (t_trunc,
+		// t_trunc_ck, t_nu, p_part's partition, p_str's; not t_big's, past 128 extents, whose transaction frees no
+		// extent), and eight REBUILDs and index rebuilds, which free extents of the units they build (measured: those
+		// units are the newer state's, or neither state's) -- their rowsets new ones, which WholeRowsetsOf never asks
+		// of (it asks of a rowset both states have, or one gone since: the SQL test's causes).
+		std::cout << "moves_log.trn (its TRUNCATEs)" << std::endl;
+		const auto bytes = ReadAll(DIR + "moves/moves_log.trn");
+		MemoryAccess file("moves_log.trn", bytes.data(), bytes.size());
+		const auto layout = WalkMtf(file);
+		LogTailReader tail(file, layout, LogBlockHeaderBytes(16));
+		TruncateScanner scanner{Lsn()};
+		tail.ForEach([&](const LogRecord &r) { scanner.Add(r); });
+		const BackupTruncates found = scanner.Finish();
+		Check(found.catalog_deletions >= 20 && found.catalog_deletions_unread == 0,
+			  "every catalog deletion's rowset read (" + std::to_string(found.catalog_deletions) + ", " +
+				  std::to_string(found.catalog_deletions_unread) + " unread)");
+		const auto merged = LoggedTruncates::Merge({&found}, Lsn(), Lsn());
+		Check(merged.truncates.size() == 13,
+			  "its five TRUNCATEs and eight rebuilds (" + std::to_string(merged.truncates.size()) + ")");
 	}
 	std::cout << "Spec 101 part 4: a striped set's log, its families' units dealt back into log order" << std::endl;
 	{

@@ -209,17 +209,6 @@ void FindOldTable(TableChangesBindData &data) {
 	}
 	const bool reload = IsReload(data, old_model, data.states.new_catalog->Model());
 	data.all_inserts = reload;
-	if (!reload) {
-		// Spec 089 PR 1c (D3): the rowsets read whole, their owners in the whole models (a switch out to a table an
-		// ATTACH's filters leave out is one too), as schema_changes reports them.
-		const CatalogModel &old_whole = data.states.old_whole ? *data.states.old_whole : old_model;
-		const CatalogModel &new_whole =
-			data.states.new_whole ? *data.states.new_whole : data.states.new_catalog->Model();
-		const WholeRowsets whole =
-			WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole, data.states.truncates.get());
-		data.truncated_rowsets = whole.truncated;
-		data.switched_out_rowsets = whole.switched_out;
-	}
 	if (!reload && !data.old_table->decodable) {
 		throw InvalidInputException("%s: %s.%s is not read in the older state: %s", data.function, data.schema,
 									data.table, data.old_table->reason);
@@ -447,10 +436,22 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 			state->old_side =
 				make_uniq<ChangeSide>(MakeSide(data.states.old_catalog, *data.old_table, data.old_stage, old_own));
 		}
+		// Spec 089 PR 1c (D3): the rowsets read whole, their owners in the whole models (a switch out to a table an
+		// ATTACH's filters leave out is one too), as schema_changes reports them; the TRUNCATEs the logs between the
+		// states hold read here, not at bind (second review of #823: a DESCRIBE reads no log).
+		WholeRowsets whole;
+		if (old_read) {
+			const CatalogModel &old_whole =
+				data.states.old_whole ? *data.states.old_whole : data.states.old_catalog->Model();
+			const CatalogModel &new_whole =
+				data.states.new_whole ? *data.states.new_whole : data.states.new_catalog->Model();
+			const auto truncates = ReadLoggedTruncates(context, data.states, data.function);
+			whole = WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole, truncates.get());
+		}
 		state->memory = make_uniq<CollectMemory>(BufferManager::GetBufferManager(context), data.function);
 		const bool sha256 = StringUtil::CIEquals(MSSQLSettingString(context, "mssql_backup_change_hash"), "sha256");
-		state->collector =
-			make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), *state->memory, sha256);
+		state->collector = make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), whole,
+													  *state->memory, sha256);
 	} catch (FormatError &e) {
 		ThrowChangesError(context, data, e, state.get());
 	}

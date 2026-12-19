@@ -12,6 +12,7 @@ dbo|h_row|1|PRIMARY|300|NONE
 dbo|h_shrink|1|PRIMARY|300|NONE
 dbo|h_swap|1|PRIMARY|50|NONE
 dbo|h_tie|1|PRIMARY|60|NONE
+dbo|h_type|1|PRIMARY|200|NONE
 dbo|p_gone|1|PRIMARY|0|NONE
 dbo|p_out|1|PRIMARY|0|NONE
 dbo|p_part|1|PRIMARY|100|NONE
@@ -22,6 +23,7 @@ dbo|p_part|5|PRIMARY|100|NONE
 dbo|p_str|1|PRIMARY|9|NONE
 dbo|p_str|2|PRIMARY|9|NONE
 dbo|p_str|3|PRIMARY|10|NONE
+dbo|t_big|1|PRIMARY|1200|NONE
 dbo|t_nu|1|PRIMARY|40|NONE
 dbo|t_trunc|1|PRIMARY|10|NONE
 dbo|t_trunc_ck|1|PRIMARY|10|NONE

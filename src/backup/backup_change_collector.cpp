@@ -1244,7 +1244,9 @@ public:
 			return;
 		}
 		OperatorSinkFinalizeInput finalize{*sink_, interrupt};
+		CheckInterrupt();
 		sort_->Finalize(execution_.client, finalize);
+		CheckInterrupt();
 		source_ = sort_->GetGlobalSourceState(execution_.client, *sink_);
 		local_source_ = sort_->GetLocalSourceState(execution_, *source_);
 		chunk_.Reset();
@@ -1259,11 +1261,15 @@ public:
 			}
 			chunk_.Reset();
 			read_ = 0;
+			CheckInterrupt();
 			InterruptState interrupt;
 			OperatorSourceInput input{*source_, *local_source_, interrupt};
-			if (sort_->GetData(execution_, chunk_, input) == SourceResultType::FINISHED) {
-				finished_ = true;
+			const SourceResultType result = sort_->GetData(execution_, chunk_, input);
+			if (result == SourceResultType::BLOCKED) {
+				// Run outside a pipeline, nothing would wake it: never so at the pin (SortedRunMerger::GetData).
+				throw InternalException("mssql backup: the sort of the changed rows by value blocked");
 			}
+			finished_ = result == SourceResultType::FINISHED;
 		}
 		const idx_t k = read_++;
 		const string_t digest = FlatVector::GetData<string_t>(chunk_.data[0])[k];
@@ -1283,6 +1289,12 @@ private:
 	static vector<LogicalType> Types() {
 		return {LogicalType::BLOB,	   LogicalType::BLOB,	   LogicalType::UBIGINT, LogicalType::USMALLINT,
 				LogicalType::UINTEGER, LogicalType::USMALLINT, LogicalType::UBIGINT};
+	}
+
+	void CheckInterrupt() {
+		if (execution_.client.IsInterrupted()) {
+			throw InterruptException();
+		}
 	}
 
 	void Sink() {
@@ -1379,7 +1391,7 @@ struct CollectWork {
 class ChangeCollector::Impl {
 public:
 	Impl(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now, const ChangeSide *before,
-		 CollectMemory &memory, bool sha256)
+		 const WholeRowsets &whole, CollectMemory &memory, bool sha256)
 		: context_(context),
 		  data_(data),
 		  now_(now),
@@ -1430,13 +1442,13 @@ public:
 		std::vector<bool> new_whole(now.cursors.size(), false), old_whole(before->cursors.size(), false);
 		std::vector<ChangeCause> old_cause(before->cursors.size(), ChangeCause::None);
 		for (size_t i = 0; i < now.cursors.size(); i++) {
-			new_whole[i] = data.truncated_rowsets.count(now.data.entry->partitions[i].rowset_id) > 0;
+			new_whole[i] = whole.truncated.count(now.data.entry->partitions[i].rowset_id) > 0;
 		}
 		for (size_t i = 0; i < before->cursors.size(); i++) {
 			const uint64_t rowset = before->data.entry->partitions[i].rowset_id;
-			old_cause[i] = data.truncated_rowsets.count(rowset)		 ? ChangeCause::Truncate
-						   : data.switched_out_rowsets.count(rowset) ? ChangeCause::SwitchOut
-																	 : ChangeCause::None;
+			old_cause[i] = whole.truncated.count(rowset)	  ? ChangeCause::Truncate
+						   : whole.switched_out.count(rowset) ? ChangeCause::SwitchOut
+															  : ChangeCause::None;
 			old_whole[i] = old_cause[i] != ChangeCause::None;
 		}
 		// The work, read off the partitions' page lists as units claim it (review of #823: no entry a page): the newer
@@ -2196,8 +2208,9 @@ private:
 };
 
 ChangeCollector::ChangeCollector(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now,
-								 const ChangeSide *before, CollectMemory &memory, bool sha256)
-	: impl_(new Impl(context, data, now, before, memory, sha256)) {}
+								 const ChangeSide *before, const WholeRowsets &whole, CollectMemory &memory,
+								 bool sha256)
+	: impl_(new Impl(context, data, now, before, whole, memory, sha256)) {}
 ChangeCollector::~ChangeCollector() = default;
 
 size_t ChangeCollector::Units() const {

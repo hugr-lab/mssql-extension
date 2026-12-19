@@ -68,8 +68,8 @@
 # every index form sys.indexes lists and the keys spec 089 D4 picks, then keys_changes.sql's key changes and a
 # differential (spec 089 PR 1b: keys_full, keys_diff, paired as keys_over; its indexes compared with the server's
 # by compare_catalog.py; 2025's committed under test/data/backup/keys); moves.sql, rows that move between two states (heaps
-# rebuilt, shrunk, identical rows, a row deleted while another takes its values, values off row, PAGE and ROW forms) and
-# rowsets a TRUNCATE empties or a SWITCH OUT takes, then moves_changes.sql's changes, a log backup and a differential (spec
+# rebuilt, shrunk, identical rows, a row deleted while another takes its values, values off row, PAGE and ROW forms, a
+# column widened) and rowsets a TRUNCATE empties (one past 128 extents) or a SWITCH OUT takes, then moves_changes.sql's changes, a log backup and a differential (spec
 # 089 PR 1c: moves_full, moves_log -- the step's TRUNCATEs read from the log --, moves_diff, paired as moves_over; 2025's
 # committed under test/data/backup/moves); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential

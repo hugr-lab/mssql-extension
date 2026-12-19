@@ -1074,7 +1074,9 @@ while another is updated to its values pairs as a move of the deleted one, and t
 the delete. It costs more than the pairing by place: every changed row's values are decoded, its values
 stored off row read whole, and the rows kept by their values' digests before they are paired, in partitions
 and sorts DuckDB writes to its `temp_directory` past `memory_limit` (or `operator_memory_limit`), so a table
-of many identical rows rebuilt is paired without holding a value's rows. A table keyed by a unique clustered
+of many identical rows rebuilt is paired without holding a value's rows. The values are compared as their type stores
+them, so rows whose column was widened (`int` to `bigint`) and then moved by a `REBUILD` in the same step pair as
+deletes and inserts. A table keyed by a unique clustered
 index pays nothing for it: equal values there are one key, so no row moves to another, and its listing is the one
 without `rid_moves`:
 
@@ -1089,9 +1091,14 @@ them is paired with another row, though a reload may take the pages the `TRUNCAT
 switched out to a table since dropped is plain deletes. One case the catalog cannot tell: a small table
 truncated and loaded again whose reload takes back the very page it started on (its first page, its rowset
 and its row count all as before) reads as rows deleted and inserted in place -- no `table_truncated`, the
-rows paired by place (measured on SQL Server 2025) -- unless the history holds the log backups between the two
+rows paired by place. Whether a reload takes that page is the server's allocation; on the SQL Server 2025 test
+backups it did. This holds unless the history holds the log backups between the two
 states: the `TRUNCATE` is then read from the log, and the partition is read whole as any other truncated one.
-Each backup's log is read once for this (its records streamed, the result kept with the backup in the cache).
+Every listing between two versions (`schema_changes`, `changed_tables`, `table_changes`) reads those logs for
+this: one pass over their bytes, local or remote, each backup's log once while it stays in the cache -- what was
+found is kept with it, and so is a log that could not be read whole, with a warning in DuckDB's log (a TDE
+database's log is passed over with the warning before anything is read); a `DESCRIBE` reads none. A `TRUNCATE` of a table past 128 extents gives it new allocation units, which
+tell it without the log.
 
 Under `recovery := true` (else an attached backup's `recovery` option) both states are read as
 `RESTORE … WITH RECOVERY` leaves them ([above](#reading-a-table-as-restore-gives-it)): a transaction open at

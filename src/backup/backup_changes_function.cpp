@@ -279,10 +279,12 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				wants = attached->objects;
 			}
 		}
+		// Spec 089 PR 1c (review of #823): the TRUNCATEs the logs between the states hold.
+		const auto truncates = ReadLoggedTruncates(context, states, FUNCTION);
 		for (const auto &c : CompareCatalogs(
 				 *old_model, new_catalog->Model(), history_break, definition, states.old_whole.get(),
 				 states.new_whole.get(), history_break ? nullptr : &old_indexes, history_break ? nullptr : &new_indexes,
-				 data.has_keys ? &data.keys : nullptr, states.truncates.get())) {
+				 data.has_keys ? &data.keys : nullptr, truncates.get())) {
 			if (wants && !(*wants)(c.schema_name, c.name) &&
 				(c.old_name.empty() || !(*wants)(c.old_schema_name, c.old_name))) {
 				continue;
@@ -358,10 +360,12 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 }
 
 //! Spec 089 PR 1c (review of #823): one backup's TRUNCATEs (TruncateScanner), kept in the opened-file cache beside its
-//! entry: small, and its log is read once.
+//! entry: small, and its log is read once. One whose log could not be read is kept too, with why (second review of
+//! #823: it was opened and read again by every listing); the TDE log's refusal, which reads nothing, is not.
 class CachedTruncates : public ObjectCacheEntry {
 public:
 	explicit CachedTruncates(BackupTruncates truncates_p) : truncates(std::move(truncates_p)) {}
+	explicit CachedTruncates(std::string unread_p) : unread(std::move(unread_p)) {}
 	static string ObjectType() {
 		return "mssql_backup_truncates";
 	}
@@ -369,35 +373,42 @@ public:
 		return ObjectType();
 	}
 	optional_idx GetEstimatedCacheMemory() const override {
-		return optional_idx(truncates.MemoryBytes());
+		return optional_idx(truncates.MemoryBytes() + unread.size());
 	}
 	BackupTruncates truncates;
+	std::string unread;	 // why the log was not read; empty: read
 };
 
 //! The TRUNCATEs of the backup set at `position` of `paths` (TruncateScanner over its log: a log backup's whole, a data
 //! backup's tail), its records streamed through the statement's files, a cursor's blocks and what the scan holds
-//! reserved with DuckDB. A log that cannot be read (a TDE log, one not whole) is none, with a WARNING: the units then
-//! say what they can (Truncated).
+//! reserved with DuckDB; opened under `strict_layout`, the states' (one cache entry, the attached backup's). A log that
+//! cannot be read (a TDE log, one not whole) is none, with a WARNING: the units then say what they can (Truncated).
 shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vector<std::string> &paths,
-										uint32_t position, const char *function) {
+										uint32_t position, int8_t strict_layout, const char *function) {
 	BackupAt at;
 	at.position = position;
 	at.position_given = true;
+	at.strict_layout = strict_layout;
 	auto opened = OpenBackup(context, paths, std::vector<std::string>(), at);
 	auto &cache = ObjectCache::GetObjectCache(context);
 	const std::string key = opened.cache_key.empty() ? std::string() : "mssql_backup_truncates|" + opened.cache_key;
+	auto unread = [&](const std::string &why) {
+		DUCKDB_LOG_WARNING(context, "%s: the log of %s is not read for the TRUNCATEs between the states: %s", function,
+						   BackupSetName(paths.front(), position), why);
+		return shared_ptr<CachedTruncates>();
+	};
 	if (!key.empty()) {
 		auto hit = cache.Get<CachedTruncates>(key);
 		if (hit) {
-			return hit;
+			return hit->unread.empty() ? hit : unread(hit->unread);
 		}
 	}
 	const auto &headers = opened.backup->Headers();
+	const std::string tde = headers.TdeLogRefusal();
+	if (!tde.empty()) {
+		return unread(tde);
+	}
 	try {
-		const std::string tde = headers.TdeLogRefusal();
-		if (!tde.empty()) {
-			throw FormatError(tde);
-		}
 		BindFiles bound(opened.binding);
 		const auto &family = *headers.families.front();
 		ReservedBytes memory(BufferManager::GetBufferManager(context),
@@ -405,7 +416,7 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 		memory.Hold(LOG_CURSOR_BYTES);
 		LogTailReader reader(family.Stream(), family.layout, LogBlockHeaderBytes(headers.Set().software_major));
 		LogTailCursor cursor(reader);
-		TruncateScanner scanner(headers.Set().last_lsn);
+		TruncateScanner scanner(headers.Set().first_lsn, headers.Set().last_lsn);
 		LogRecord r;
 		uint64_t read = 0;
 		while (cursor.Next(r)) {
@@ -425,27 +436,11 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 	} catch (FileChangedError &) {
 		throw;
 	} catch (FormatError &e) {
-		DUCKDB_LOG_WARNING(context, "%s: the log of %s is not read for the TRUNCATEs between the states: %s", function,
-						   BackupSetName(paths.front(), position), e.what());
-		return nullptr;
-	}
-}
-
-//! The TRUNCATEs committed after `after` and by `upto` that the backups `sets` (paths and position) hold
-//! (LoggedTruncates::Merge).
-std::shared_ptr<const LoggedTruncates> LoggedTruncatesOf(
-	ClientContext &context, const std::vector<std::pair<std::vector<std::string>, uint32_t>> &sets, const Lsn &after,
-	const Lsn &upto, const char *function) {
-	std::vector<shared_ptr<CachedTruncates>> held;
-	std::vector<const BackupTruncates *> logs;
-	for (const auto &set : sets) {
-		auto found = TruncatesOf(context, set.first, set.second, function);
-		if (found) {
-			logs.push_back(&found->truncates);
-			held.push_back(std::move(found));
+		if (!key.empty()) {
+			cache.Put(key, make_shared_ptr<CachedTruncates>(std::string(e.what())));
 		}
+		return unread(e.what());
 	}
-	return std::make_shared<LoggedTruncates>(LoggedTruncates::Merge(logs, after, upto));
 }
 
 }  // namespace
@@ -456,9 +451,8 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 						uint32_t diff_position, bool position_given, bool diff_position_given) {
 	TwoStates states;
 	BackupAt layout;  // spec 097 D2: no version, the call's strict_layout := only
-	// Spec 089 PR 1c (review of #823): the backups whose logs the step's TRUNCATEs are read from.
-	std::vector<std::pair<std::vector<std::string>, uint32_t>> logged_sets;
 	layout.strict_layout = strict_layout;
+	states.logged_layout = strict_layout;
 	if (!diff_paths.empty()) {
 		// The full, and the full with the differential (spec 101: the sets the call names).
 		layout.position = position;
@@ -467,7 +461,12 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		states.old_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), {}, layout);
 		layout.diff_position = diff_position;
 		states.new_catalog = OpenBackupCatalog(context, paths, true, CatalogScope(), diff_paths, layout);
-		logged_sets.emplace_back(diff_paths, diff_position);
+		// Spec 089 PR 1c (review of #823): the differential's tail -- from the oldest transaction open at its start, so
+		// a commit there whose BEGIN is earlier is no TRUNCATE read here (LoggedTruncates::Merge).
+		TwoStates::LoggedSet set;
+		set.paths = diff_paths;
+		set.position = diff_position;
+		states.logged_sets.push_back(std::move(set));
 	} else {
 		if (position != 1 || diff_position != 1) {
 			throw BinderException(
@@ -488,6 +487,7 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			// opened for one state. The ATTACH's, the same for every version: asked of the catalog the name finds
 			// now, as HistoryOf found it; each version opened below is checked by its own layout too.
 			RequireLayout(context, paths.front(), strict, given, layout);
+			states.logged_layout = strict ? 1 : 0;	// its logs read through the attached backup's entries
 		}
 		const std::string what = std::string(function) + ": " + paths.front();
 		// Spec 090 C2a (review of #814): a history read under recovery reaches log versions by default and by time,
@@ -599,9 +599,10 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		}
 		states.old_catalog = open(start);
 		states.new_catalog = open(end);
-		// Every backup of the history whose records reach past the older state's LastLSN and begin before the newer
-		// state's: the log backups between them (and the one holding the newer state's end), the later data backups'
-		// tails. A gap in them leaves a TRUNCATE there to the units (Truncated).
+		// Every backup of the history whose records reach the older state's LastLSN and begin before the newer
+		// state's: the older state's own (second review of #823: its tail holds the BEGIN of a transaction open at its
+		// end, which a TRUNCATE after it may be part of), the log backups between them (and the one holding the newer
+		// state's end), the later data backups' tails. A gap in them leaves a TRUNCATE there to the units (Truncated).
 		// Of the newer state's database and recovery fork only (review of #823): a restore to a point leaves the
 		// abandoned fork's later logs over the same LSNs, their transaction ids again from the restore point.
 		const Lsn after = history->Last(history->versions[start - 1]).set.last_lsn;
@@ -612,10 +613,19 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				b.set.family_guid.bytes != upto_set.family_guid.bytes) {
 				continue;
 			}
-			if (!(b.set.last_lsn <= after) && !(upto <= b.set.first_lsn)) {
-				logged_sets.emplace_back(b.paths, b.position);
+			if (after <= b.set.last_lsn && !(upto <= b.set.first_lsn)) {
+				TwoStates::LoggedSet set;
+				set.paths = b.paths;
+				set.position = b.position;
+				set.last = b.set.last_lsn;
+				states.logged_sets.push_back(std::move(set));
 			}
 		}
+		// A unit's last word is the latest log's (LoggedTruncates::Merge).
+		std::stable_sort(states.logged_sets.begin(), states.logged_sets.end(),
+						 [](const TwoStates::LoggedSet &a, const TwoStates::LoggedSet &b) {
+							 return a.last <= b.last && !(b.last <= a.last);
+						 });
 	}
 	// What the older state holds as of, its copies read as they are (spec 089 D2): the start of its last backup's tail
 	// -- a page written since is not below it; and whether the newer state is a differential over the older state's own
@@ -629,11 +639,26 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 	const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
 	states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==
 												old_full.Headers().Set().backup_set_guid.bytes;
-	if (!states.history_break) {
-		states.truncates = LoggedTruncatesOf(context, logged_sets, old_backup.Headers().Set().last_lsn,
-											 new_backup.Headers().Set().last_lsn, function);
-	}
 	return states;
+}
+
+std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &context, const TwoStates &states,
+														   const char *function) {
+	if (states.same || states.history_break || !states.old_catalog || !states.new_catalog) {
+		return nullptr;
+	}
+	std::vector<shared_ptr<CachedTruncates>> held;
+	std::vector<const BackupTruncates *> logs;
+	for (const auto &set : states.logged_sets) {
+		auto found = TruncatesOf(context, set.paths, set.position, states.logged_layout, function);
+		if (found) {
+			logs.push_back(&found->truncates);
+			held.push_back(std::move(found));
+		}
+	}
+	return std::make_shared<LoggedTruncates>(
+		LoggedTruncates::Merge(logs, states.old_catalog->opened.backup->Headers().Set().last_lsn,
+							   states.new_catalog->opened.backup->Headers().Set().last_lsn));
 }
 
 void RegisterBackupChangesFunctions(ExtensionLoader &loader) {

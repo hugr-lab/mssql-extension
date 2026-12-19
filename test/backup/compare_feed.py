@@ -38,13 +38,15 @@ FIXTURES = (
     ("moves", "moves_*.[bt][ar]?", "h_rebuild", ("false", "true")),
 )
 
-# The moves fixture's rows deleted for a cause between its first and last data versions, by table (moves_changes.sql:
-# p_part's partition 2 truncated, then merged away, 3 switched out; p_str's first partition, t_nu, t_trunc -- its reload
-# on the page it freed -- and t_trunc_ck truncated).
+# The moves fixture's rows deleted for a cause between its first and last data versions, by table, and none in any other
+# table of the newer state (moves_changes.sql:
+# p_part's partition 2 truncated, then merged away, 3 switched out; p_str's first partition, t_big -- past 128 extents,
+# a deferred drop --, t_nu, t_trunc -- its reload maybe on the page it freed -- and t_trunc_ck truncated).
 MOVES_CAUSES = {
     ("p_part", "switch_out"): 100,
     ("p_part", "truncate"): 100,
     ("p_str", "truncate"): 9,
+    ("t_big", "truncate"): 1200,
     ("t_nu", "truncate"): 40,
     ("t_trunc", "truncate"): 10,
     ("t_trunc_ck", "truncate"): 10,
@@ -160,7 +162,15 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, failures):
     if prefix == "moves" and len(versions) >= 2:
         a, b = versions[0], versions[-1]
         counted = {}
-        for table in sorted({t for t, _ in MOVES_CAUSES}):
+        # Every table of the newer state, so a cause where none is due (a REBUILD, a MERGE read as a TRUNCATE on some
+        # version) fails too (second review of #823).
+        ok, rows = session.query(
+            f"SELECT table_name AS t FROM mssql_backup_tables('ch', version := {b}) WHERE type = 'U' AND "
+            "schema_name = 'dbo' AND shape <> 'columnstore' ORDER BY 1")
+        every = [r["t"] for r in rows] if ok else []
+        if not ok or "h_rebuild" not in every:
+            failures.append(f"moves {a}-{b}: the newer state's tables: {every if ok else rows}")
+        for table in every:
             ok, rows = session.query(
                 f"SELECT _mssql_cause AS cause, count(*) AS n FROM mssql_backup_table_deletions('ch', 'dbo', "
                 f"{sql_string(table)}, start_version := {a}, end_version := {b}) WHERE _mssql_cause IS NOT NULL "
