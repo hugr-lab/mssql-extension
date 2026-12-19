@@ -1,5 +1,5 @@
 # name: test/sql/catalog/maxdop.test
-# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET
+# description: mssql_maxdop (owner, 2026-12-17) -- OPTION (MAXDOP n) on the statements the extension writes: a catalog scan, a SELECT and a DML pushed whole, a staged UPDATE and a staged MERGE (before its `;`); never a user's own SQL (mssql_scan). Per statement: this session's SET, else the catalog's `maxdop` ATTACH option, else SET GLOBAL; 0 sends no hint; a NULL is no SET. Only on a server documented to take it (SQL Server, Azure SQL Database, Managed Instance, by EngineEdition): never on Fabric / Synapse, a WARNING once per catalog instead
 # group: [catalog]
 
 require mssql
@@ -237,13 +237,21 @@ ATTACH '{MSSQL_TESTDB_DSN}' AS md_str (TYPE mssql, maxdop '1');
 statement ok
 DETACH md_str;
 
-# --- Never on Fabric / Synapse (review of #801): a session SET for a SQL Server catalog does not reach one attached
-# beside it (Fabric emulated: mssql_test_dml_platform at ATTACH). Scans, kept off the rewriter.
+# --- Only where the hint is documented: SQL Server, Azure SQL Database, Managed Instance, by EngineEdition; never on
+# Fabric / Synapse (review of #801), whose OPTION clause takes a subset of hints without MAXDOP. A session SET for a
+# SQL Server catalog does not reach one attached beside it (Fabric and Synapse emulated: mssql_test_dml_platform at
+# ATTACH), and a hint not sent is a WARNING, once per catalog. Scans, kept off the rewriter.
 statement ok
 SET mssql_test_dml_platform = 'fabric';
 
 statement ok
 ATTACH '{MSSQL_TESTDB_DSN}' AS mdf (TYPE mssql);
+
+statement ok
+SET mssql_test_dml_platform = 'synapse';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mds (TYPE mssql);
 
 statement ok
 RESET mssql_test_dml_platform;
@@ -254,6 +262,18 @@ SET mssql_maxdop = 2;
 statement ok
 SET mssql_remote_pushdown = false;
 
+# A hint not sent while the log is off does not use the WARNING up: it is said once the log is on.
+query I
+SELECT count(*) FROM mdf.dbo.md_t WHERE id > 94;
+----
+6
+
+statement ok
+SET enable_logging = true;
+
+statement ok
+SET logging_level = 'WARNING';
+
 statement ok
 SELECT md_free();
 
@@ -263,10 +283,26 @@ SELECT count(*) FROM mdf.dbo.md_t WHERE id > 95;
 5
 
 query I
+SELECT count(*) FROM mdf.dbo.md_t WHERE id > 96;
+----
+4
+
+query I
+SELECT count(*) FROM mds.dbo.md_t WHERE id > 97;
+----
+3
+
+query I
 SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%');
 ----
 0
 
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%mdf: mssql_maxdop = 2 not sent: OPTION (MAXDOP n) is documented for SQL Server, Azure SQL Database and Managed Instance only, and this server is Microsoft Fabric'), count(*) FILTER (WHERE message LIKE '%mds: mssql_maxdop = 2 not sent:%this server is Azure Synapse') FROM duckdb_logs WHERE log_level = 'WARNING';
+----
+1	1
+
+# The shared server is SQL Server: the hint, and no WARNING.
 query I
 SELECT count(*) FROM md.dbo.md_t WHERE id > 95;
 ----
@@ -277,8 +313,68 @@ SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP 2)');
 ----
 1
 
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%md: mssql_maxdop%';
+----
+0
+
+# The catalog's own `maxdop` ATTACH option on Fabric: no hint either, and its WARNING. And 0 says nothing: a Fabric
+# catalog attached with no option, which has logged nothing yet, under the session's 0.
+statement ok
+SET mssql_test_dml_platform = 'fabric';
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mdf2 (TYPE mssql, maxdop 2);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS mdf0 (TYPE mssql);
+
+statement ok
+RESET mssql_test_dml_platform;
+
+statement ok
+RESET mssql_maxdop;
+
+statement ok
+SELECT md_free();
+
+query I
+SELECT count(*) FROM mdf2.dbo.md_t WHERE id > 98;
+----
+2
+
+statement ok
+SET mssql_maxdop = 0;
+
+query I
+SELECT count(*) FROM mdf0.dbo.md_t WHERE id > 99;
+----
+1
+
+query I
+SELECT md_sent('%FROM [dbo].[md_t] WHERE%OPTION (MAXDOP%');
+----
+0
+
+query III
+SELECT count(*) FILTER (WHERE message LIKE '%mdf2: mssql_maxdop = 2 not sent:%Microsoft Fabric'), count(*) FILTER (WHERE message LIKE '%mdf0:%'), count(*) FROM duckdb_logs WHERE log_level = 'WARNING' AND message LIKE '%mssql_maxdop%';
+----
+1	0	3
+
+statement ok
+SET enable_logging = false;
+
 statement ok
 DETACH mdf;
+
+statement ok
+DETACH mds;
+
+statement ok
+DETACH mdf2;
+
+statement ok
+DETACH mdf0;
 
 # --- mssql_remote_pushdown = false holds for every node, one naming only a CTE of an enclosing scope too: nothing goes
 # whole, the scans alone. A guard: the dry run now checks the setting before any branch (review of #801); the CTE's

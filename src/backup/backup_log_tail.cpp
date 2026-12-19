@@ -3,6 +3,7 @@
 #include "backup/backup_log_tail.hpp"
 
 #include "backup/backup_bytes.hpp"
+#include "connection/mssql_server_edition.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -95,9 +96,10 @@ void RestoreSectorParity(uint8_t *block, size_t size) {
 }
 
 size_t LogBlockHeaderBytes(uint8_t software_major) {
-	// SQL Server 2017 (major 14) and before: records from 48 on (measured in the oracle lane: record 1 of
+	// SQL Server 2017 and before: records from 48 on (measured in the oracle lane: record 1 of
 	// every block of a 2017 backup at 48, where 2019's and later are at 72).
-	return software_major != 0 && software_major < 15 ? SHORTEST_BLOCK_HEADER : LONGEST_BLOCK_HEADER;
+	return software_major != 0 && software_major < mssql::SQL_SERVER_2019 ? SHORTEST_BLOCK_HEADER
+																		  : LONGEST_BLOCK_HEADER;
 }
 
 void DecodeLogRecord(const uint8_t *r, uint16_t length, LogRecord &record) {
