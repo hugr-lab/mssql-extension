@@ -388,6 +388,13 @@ public:
 	//! they cannot be read, refuse rather than take the server for SQL Server.
 	void EnsureServerProperties(ClientContext &context, const char *verb);
 
+	//! The same read for mssql_maxdop, which must not fail a statement: on a pool connection TryAcquire hands
+	//! over (an idle one, or a new one while the pool is below its limit; never the transaction's pinned one,
+	//! which a scan of the same statement may be reading on, and never one waited for), and not while another
+	//! read holds the mutex. False when none could be had or the read failed -- the next call asks again -- or
+	//! when the server refused the query or has no EngineEdition, after which it is not asked again.
+	bool TryReadServerProperties();
+
 	//! Did this server grant the LOGIN7 UTF8SUPPORT feature (issue #225)?
 	//! Every connection in the pool asks for the same thing, so one observation
 	//! answers for all of them; it is taken from an already-logged-in pooled
@@ -512,9 +519,13 @@ public:
 	//! `SET mssql_remote_pushdown`, else the `remote_pushdown` ATTACH option, else SET GLOBAL.
 	bool RemotePushdownOn(ClientContext &context) const;
 	//! `OPTION (MAXDOP n)` for the statements this catalog writes, 0 for none (mssql::WithMaxdop): the session's
-	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Always 0 on Fabric / Synapse (not
-	//! measured there; a SET for a SQL Server catalog must not reach one attached beside it).
-	int64_t Maxdop(ClientContext &context) const;
+	//! own `SET mssql_maxdop`, else the `maxdop` ATTACH option, else SET GLOBAL. Only on a server documented to take
+	//! the hint (mssql::MaxdopSupportOf: SQL Server, Azure SQL Database, Managed Instance, by EngineEdition): never
+	//! on Fabric / Synapse, by the host test or EngineEdition -- a SET for a SQL Server catalog must not reach one
+	//! attached beside it. A server whose EngineEdition the ATTACH did not read is asked until it answers
+	//! (TryReadServerProperties). A hint not sent is a WARNING, once per catalog and reason, claimed only
+	//! where the log takes it (a log turned on later still says it).
+	int64_t Maxdop(ClientContext &context);
 	//! The rewriter's dry run (D1). RemoteExecute cannot decline, so every
 	//! refusal happens here. The base class answers `true` to all four, which
 	//! would hand the rewriter statements this catalog cannot render.
@@ -674,6 +685,9 @@ private:
 	// Issue #225: -1 = not observed yet, 0 = declined, 1 = granted.
 	std::atomic<int8_t> utf8_support_acked_{-1};
 	std::atomic<bool> login_warning_logged_{false};	 // see ClaimLoginWarning()
+	//! Maxdop's WARNINGs, one bit per reason: a server that does not take the hint, one whose EngineEdition is
+	//! unknown.
+	std::atomic<uint8_t> maxdop_warnings_logged_{0};
 
 	//===----------------------------------------------------------------------===//
 	// Internal Methods
@@ -736,6 +750,8 @@ private:
 	std::atomic<int32_t> product_major_version_{-1};
 	//! Whether the two were read (the ATTACH query, or EnsureServerProperties).
 	std::atomic<bool> server_properties_read_{false};
+	//! TryReadServerProperties found the server refusing the read: not asked again.
+	std::atomic<bool> server_properties_refused_{false};
 	std::mutex server_properties_mutex_;
 	string database_collation_;	 // Database default collation
 	string default_schema_;		 // Default schema: `default_schema` option, else "dbo"
