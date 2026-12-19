@@ -76,6 +76,35 @@ CatalogView View(int32_t id, const std::string &name, const std::string &modifie
 
 const ViewDefinition DEFINITION = [](bool, const CatalogView &v) { return v.definition.text; };
 
+// Spec 089 PR 1b: an index of table `object` keyed by `columns` (column ids, in key order).
+CatalogIndex Index(int32_t object, int32_t id, const std::string &name, uint8_t type, bool unique, bool pk,
+				   std::vector<int32_t> columns) {
+	CatalogIndex i;
+	i.object_id = object;
+	i.index_id = id;
+	i.name = name;
+	i.type = type;
+	i.is_unique = unique;
+	i.is_primary_key = pk;
+	int32_t ordinal = 1;
+	for (const auto c : columns) {
+		CatalogIndexColumn k;
+		k.column_id = c;
+		k.key_ordinal = ordinal++;
+		i.key_columns.push_back(k);
+	}
+	return i;
+}
+
+// A key's columns by name, in key order.
+std::vector<std::string> Names(const std::vector<SchemaChange::KeyColumn> &columns) {
+	std::vector<std::string> out;
+	for (const auto &c : columns) {
+		out.push_back(c.name);
+	}
+	return out;
+}
+
 std::vector<std::string> Types(const std::vector<SchemaChange> &changes) {
 	std::vector<std::string> out;
 	for (const auto &c : changes) {
@@ -500,6 +529,270 @@ int main() {
 		same.tables.push_back(Table(10, "dbo", "t", 100, {Column(1, "id", "int", 56, false)}));
 		same.views.push_back(View(40, "v", "m1", "SELECT 1"));
 		Check(CompareCatalogs(same, same, false, DEFINITION).empty(), "one state: no change");
+	}
+
+	std::cout << "the key an import matches rows by (spec 089 D4, PR 1b)" << std::endl;
+	{
+		// (a) the unique clustered index over a nonclustered primary key.
+		auto t = Table(
+			10, "dbo", "t", 100,
+			{Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false), Column(3, "c", "int", 56, false)});
+		std::vector<CatalogIndex> indexes = {Index(10, 1, "cx", 1, true, false, {1, 2}),
+											 Index(10, 2, "pk", 2, true, true, {3})};
+		auto key = PickRowKey(t, indexes);
+		Check(key.index_name == "cx" && key.kind == "clustered index" && key.columns == std::vector<int32_t>({1, 2}),
+			  "(a) the unique clustered index before the primary key");
+		indexes[0].is_unique = false;
+		key = PickRowKey(t, indexes);
+		Check(key.index_name == "pk" && key.kind == "primary key",
+			  "(b) the primary key when the clustered index is not unique");
+		indexes[1].is_disabled = true;
+		key = PickRowKey(t, indexes);
+		Check(!key.Found() && key.unusable.count(2) && key.unusable.at(2) == "it is disabled",
+			  "a disabled primary key: no key, and why");
+		// The rowid choice's order among unique indexes: the single identity column first, then the fewest columns.
+		auto u = Table(
+			20, "dbo", "u", 200,
+			{Column(1, "id", "int", 56, false), Column(2, "a", "int", 56, false), Column(3, "b", "int", 56, false)});
+		u.columns[0].is_identity = true;
+		std::vector<CatalogIndex> unique = {Index(20, 2, "ux_ab", 2, true, false, {2, 3}),
+											Index(20, 3, "ux_id", 2, true, false, {1})};
+		Check(PickRowKey(u, unique).index_name == "ux_id", "the identity column's unique index first");
+		// Not a candidate: a nullable key column, a computed column not persisted, a datetime2(7), a sql_variant.
+		auto n = Table(30, "dbo", "n", 300, {Column(1, "k", "int", 56, true)});
+		key = PickRowKey(n, {Index(30, 1, "cx", 1, true, false, {1})});
+		Check(!key.Found() && key.unusable.at(1).find("nullable") != std::string::npos, "a nullable key column");
+		auto computed =
+			Table(40, "dbo", "computed", 400, {Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false)});
+		computed.columns[1].is_computed = true;
+		key = PickRowKey(computed, {Index(40, 2, "ux_b", 2, true, false, {2})});
+		Check(!key.Found() && key.unusable.at(2).find("not stored") != std::string::npos,
+			  "a computed column that is not persisted");
+		computed.columns[1].is_persisted = true;
+		Check(PickRowKey(computed, {Index(40, 2, "ux_b", 2, true, false, {2})}).Found(), "a persisted one is stored");
+		auto dt = Table(50, "dbo", "dt", 500, {Column(1, "k", "datetime2", 42, false)});
+		dt.columns[0].scale = 7;
+		key = PickRowKey(dt, {Index(50, 1, "pk", 1, true, true, {1})});
+		Check(!key.Found() && key.unusable.at(1).find("datetime2(7)") != std::string::npos, "a datetime2(7) key");
+		dt.columns[0].scale = 3;
+		Check(PickRowKey(dt, {Index(50, 1, "pk", 1, true, true, {1})}).Found(), "a datetime2(3) key");
+		auto variant = Table(60, "dbo", "variant", 600, {Column(1, "k", "sql_variant", 98, false)});
+		Check(!PickRowKey(variant, {Index(60, 1, "pk", 1, true, true, {1})}).Found(), "a sql_variant key");
+		// The index's faults before the column's: a filtered index on a column the table does not hold, filtered;
+		// a key column missing before a nullable one.
+		auto filtered = Index(10, 3, "fx", 2, true, false, {7});
+		filtered.has_filter = true;
+		key = PickRowKey(t, {filtered});
+		Check(key.unusable.at(3).find("it is filtered") == 0, "a filtered index on a missing column: filtered");
+		key = PickRowKey(n, {Index(30, 2, "ux", 2, true, false, {1, 7})});
+		Check(key.unusable.at(2) == "its key column 7 is not among the table's columns",
+			  "a key column missing before a nullable one");
+		// A doubted table (its index rows twice in a fuzzy copy) picks none.
+		key = PickRowKey(t, {Index(10, 1, "cx", 1, true, false, {1, 2})}, "twice");
+		Check(!key.Found() && key.unusable.at(1) == "twice", "a doubted table's key not judged");
+		// The key kept (review of #816): ux_a made again under a higher id than ux_b, which D4 alone picks then.
+		auto two = Table(70, "dbo", "two", 700, {Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false)});
+		const std::vector<CatalogIndex> remade = {Index(70, 3, "ux_b", 2, true, false, {2}),
+												  Index(70, 4, "ux_a", 2, true, false, {1})};
+		Check(PickRowKey(two, remade).index_name == "ux_b", "D4 alone: the lower index id");
+		const std::vector<int32_t> on_a = {1};
+		Check(PickRowKey(two, remade, std::string(), &on_a).index_name == "ux_a", "the key kept on its columns");
+		const std::vector<int32_t> on_ab = {2, 1};
+		Check(PickRowKey(two, remade, std::string(), &on_ab).index_name == "ux_b",
+			  "a key no candidate is on exactly: D4's pick");
+		auto unusable = remade;
+		unusable[1].is_disabled = true;
+		Check(PickRowKey(two, unusable, std::string(), &on_a).index_name == "ux_b", "a kept key disabled: D4's pick");
+	}
+	{
+		// The key kept between two states (review of #816): with the importer's key given (keys :=), no event while a
+		// usable index of the newer state is on exactly its columns; without it, each state's D4 pick compared.
+		CatalogModel old_model;
+		old_model.tables.push_back(
+			Table(10, "dbo", "remade", 100, {Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false)}));
+		old_model.tables.push_back(
+			Table(20, "dbo", "clustered", 200, {Column(1, "id", "int", 56, false), Column(2, "a", "int", 56, false)}));
+		old_model.tables.push_back(
+			Table(30, "dbo", "given", 300, {Column(1, "a", "int", 56, false), Column(2, "b", "int", 56, false)}));
+		const CatalogModel new_model = old_model;
+		IndexCatalog old_indexes, new_indexes;
+		old_indexes.by_object[10] = {Index(10, 2, "ux_a", 2, true, false, {1}),
+									 Index(10, 3, "ux_b", 2, true, false, {2})};
+		new_indexes.by_object[10] = {Index(10, 3, "ux_b", 2, true, false, {2}),
+									 Index(10, 4, "ux_a", 2, true, false, {1})};
+		old_indexes.by_object[20] = {Index(20, 2, "pk", 2, true, true, {1})};
+		new_indexes.by_object[20] = {Index(20, 1, "cx", 1, true, false, {2}), Index(20, 2, "pk", 2, true, true, {1})};
+		// D4 picks ux_b in the older state (the lower id); the newer drops ux_a.
+		old_indexes.by_object[30] = {Index(30, 2, "ux_b", 2, true, false, {2}),
+									 Index(30, 3, "ux_a", 2, true, false, {1})};
+		new_indexes.by_object[30] = {Index(30, 2, "ux_b", 2, true, false, {2})};
+		auto changes =
+			CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes);
+		Check(Types(changes) == std::vector<std::string>({"table_key_changed:remade", "table_key_changed:clustered"}) &&
+				  changes[0].reason == "the key is the unique index ux_b, was the unique index ux_a",
+			  "no key given: each state's D4 pick, an index made again or a clustered one added an event");
+		KeptKeys kept;
+		kept[10] = {1};
+		kept[20] = {1};
+		changes = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes,
+								  &kept);
+		Check(changes.empty(), "the key given kept: an index made again, a unique clustered index added: no event");
+		if (!changes.empty()) {
+			Print(changes);
+		}
+		// The importer's key given: on a (the older state's D4 pick is b), which the newer state drops. The other
+		// tables given the keys they keep, so each case below is one table's event.
+		kept[30] = {1};
+		changes = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes,
+								  &kept);
+		Check(changes.size() == 1 && changes[0].name == "given" &&
+				  changes[0].reason == "the key is the unique index ux_b, was the unique index ux_a" &&
+				  Names(changes[0].old_key_columns) == std::vector<std::string>({"a"}) &&
+				  Names(changes[0].key_columns) == std::vector<std::string>({"b"}),
+			  "a given key the newer state no longer holds: the event, from it");
+		// A given key no index of the older state is on, listed in the order given; one with a column the table does
+		// not hold, which has no names; none given (the table matched by _mssql_rid) while the newer state has a key.
+		kept[30] = {2};
+		kept[10] = {2, 1};
+		changes = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes,
+								  &kept);
+		Check(changes.size() == 1 &&
+				  changes[0].reason == "the key is the unique index ux_b, was the key given for it" &&
+				  Names(changes[0].old_key_columns) == std::vector<std::string>({"b", "a"}),
+			  "a given key no index is on: the newer state's D4 pick, the given key in its order");
+		kept[10] = {99};
+		changes = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes,
+								  &kept);
+		Check(changes.size() == 1 && changes[0].old_key_columns.size() == 1 &&
+				  changes[0].old_key_columns[0].column_id == 99 && changes[0].old_key_columns[0].name.empty(),
+			  "a given key on a column the table does not hold: its id, no names");
+		kept[10] = {};
+		changes = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes,
+								  &kept);
+		Check(changes.size() == 1 && changes[0].reason == "the key is the unique index ux_b, was none, as given" &&
+				  changes[0].old_key_columns.empty(),
+			  "no key given (_mssql_rid) while the newer state has one: the event, until the importer re-keys");
+		// The older state doubted, the key given known; the newer state doubted: that side not judged.
+		kept[10] = {1};
+		kept[30] = {2};
+		auto doubted = old_indexes;
+		doubted.doubtful[30] = "twice";
+		changes =
+			CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &doubted, &new_indexes, &kept);
+		Check(changes.empty(), "the older state doubted, the key given still a key: no event");
+		kept[30] = {1};
+		changes =
+			CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &doubted, &new_indexes, &kept);
+		Check(changes.size() == 1 && changes[0].old_key_judged &&
+				  changes[0].reason == "the key is the unique index ux_b, was the key given for it",
+			  "the older state doubted, the key given gone: the event, judged");
+		auto new_doubted = new_indexes;
+		new_doubted.doubtful[30] = "twice";
+		kept[30] = {2};
+		changes = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_doubted,
+								  &kept);
+		Check(changes.size() == 1 && !changes[0].key_judged && changes[0].old_key_judged &&
+				  changes[0].reason == "the key is not judged (twice), was the unique index ux_b",
+			  "the newer state doubted, a key given: the event, that side not judged");
+		// A key column of another type, the key given: kept, still an event.
+		auto retyped = new_model;
+		retyped.tables[2].columns[1].type_name = retyped.tables[2].columns[1].system_type_name = "bigint";
+		retyped.tables[2].columns[1].system_type_id = 127;
+		changes =
+			CompareCatalogs(old_model, retyped, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes, &kept);
+		Check(Types(changes) == std::vector<std::string>({"column_type_changed:2", "table_key_changed:given"}) &&
+				  changes[1].reason.find("changed type, int to bigint") != std::string::npos,
+			  "a given key's column retyped: the event");
+	}
+	{
+		// Stepping through three states (the review's case): v1 keyed by pk [1]; v2 adds a unique clustered index on
+		// [2] (D4 picks it); v3 drops pk. A caller that follows the events, with no key given, moves to [2] at v2 and
+		// stays keyed; one that keeps [1] (keys :=) hears of it at v3.
+		CatalogModel model;
+		model.tables.push_back(
+			Table(10, "dbo", "t", 100, {Column(1, "id", "int", 56, false), Column(2, "a", "int", 56, false)}));
+		IndexCatalog v1, v2, v3;
+		v1.by_object[10] = {Index(10, 2, "pk", 2, true, true, {1})};
+		v2.by_object[10] = {Index(10, 1, "cx", 1, true, false, {2}), Index(10, 2, "pk", 2, true, true, {1})};
+		v3.by_object[10] = {Index(10, 1, "cx", 1, true, false, {2})};
+		auto first = CompareCatalogs(model, model, false, DEFINITION, nullptr, nullptr, &v1, &v2);
+		auto second = CompareCatalogs(model, model, false, DEFINITION, nullptr, nullptr, &v2, &v3);
+		Check(first.size() == 1 && Names(first[0].key_columns) == std::vector<std::string>({"a"}) && second.empty(),
+			  "no key given: the key moves at v2, none is lost at v3");
+		KeptKeys kept;
+		kept[10] = {1};
+		first = CompareCatalogs(model, model, false, DEFINITION, nullptr, nullptr, &v1, &v2, &kept);
+		second = CompareCatalogs(model, model, false, DEFINITION, nullptr, nullptr, &v2, &v3, &kept);
+		Check(first.empty() && second.size() == 1 &&
+				  second[0].reason == "the key is the clustered index cx, was the primary key pk",
+			  "the key given kept at v2, its loss at v3 an event");
+	}
+	{
+		// table_key_changed: a primary key added, one re-created on the same columns (none), a key column renamed
+		// (none), the clustered index dropped beside a primary key (re-picked), after the column events.
+		CatalogModel old_model, new_model;
+		old_model.tables.push_back(Table(10, "dbo", "add_pk", 100, {Column(1, "id", "int", 56, false)}));
+		old_model.tables.push_back(Table(20, "dbo", "same", 200, {Column(1, "id", "int", 56, false)}));
+		old_model.tables.push_back(Table(30, "dbo", "renamed", 300, {Column(1, "id", "int", 56, false)}));
+		old_model.tables.push_back(
+			Table(40, "dbo", "repick", 400, {Column(1, "a", "int", 56, false), Column(2, "c", "int", 56, false)}));
+		new_model = old_model;
+		new_model.tables[2].columns[0].name = "rid";
+		IndexCatalog old_indexes, new_indexes;
+		old_indexes.by_object[20] = {Index(20, 1, "pk_same", 1, true, true, {1})};
+		old_indexes.by_object[30] = {Index(30, 1, "pk_renamed", 1, true, true, {1})};
+		old_indexes.by_object[40] = {Index(40, 1, "cx", 1, true, false, {1}), Index(40, 2, "pk", 2, true, true, {2})};
+		new_indexes.by_object[10] = {Index(10, 2, "pk_add", 2, true, true, {1})};
+		new_indexes.by_object[20] = {Index(20, 2, "ux_same", 2, true, false, {1})};
+		new_indexes.by_object[30] = {Index(30, 1, "pk_renamed_2", 1, true, true, {1})};
+		new_indexes.by_object[40] = {Index(40, 2, "pk", 2, true, true, {2})};
+		const auto changes =
+			CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes);
+		const std::vector<std::string> want = {"table_key_changed:add_pk", "column_renamed:1",
+											   "table_key_changed:repick"};
+		Check(Types(changes) == want, "key changes by column set, after the column events");
+		if (Types(changes) != want) {
+			Print(changes);
+		}
+		if (changes.size() == want.size()) {
+			Check(changes[0].has_keys && Names(changes[0].key_columns) == std::vector<std::string>({"id"}) &&
+					  changes[0].key_columns[0].column_id == 1 && changes[0].key_columns[0].duckdb_name == "id" &&
+					  changes[0].old_key_columns.empty() &&
+					  changes[0].reason == "the key is the primary key pk_add, was none",
+				  "a key added: its columns, none before, the reason");
+			Check(Names(changes[2].key_columns) == std::vector<std::string>({"c"}) &&
+					  Names(changes[2].old_key_columns) == std::vector<std::string>({"a"}),
+				  "a key re-picked: the new and the old columns");
+		}
+		Check(CompareCatalogs(old_model, new_model, false, DEFINITION).size() == 1, "no indexes given: no key events");
+		// A key column of another type on the same columns; one state's index rows doubted (that side not judged);
+		// both doubted (nothing known: none).
+		auto retyped = new_model;
+		retyped.tables[1].columns[0].type_name = retyped.tables[1].columns[0].system_type_name = "bigint";
+		retyped.tables[1].columns[0].system_type_id = 127;
+		auto same_ids = new_indexes;
+		same_ids.by_object[20] = {Index(20, 1, "pk_same", 1, true, true, {1})};
+		auto keyed = CompareCatalogs(old_model, retyped, false, DEFINITION, nullptr, nullptr, &old_indexes, &same_ids);
+		bool found = false;
+		for (const auto &k : keyed) {
+			if (k.change_type == "table_key_changed" && k.name == "same") {
+				found = k.reason.find("changed type, int to bigint") != std::string::npos;
+			}
+		}
+		Check(found, "a key column of another type is a key change");
+		auto doubted = new_indexes;
+		doubted.doubtful[10] = "twice";
+		auto one = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &old_indexes, &doubted);
+		Check(!one.empty() && one[0].name == "add_pk" && !one[0].key_judged && one[0].old_key_judged &&
+				  one[0].reason == "the key is not judged (twice), was none",
+			  "one state doubted: the event, that side not judged");
+		auto both_old = old_indexes;
+		both_old.doubtful[10] = "twice";
+		auto both = CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, &both_old, &doubted);
+		Check(both.empty() || both[0].name != "add_pk", "both states doubted: none");
+		Check(CompareCatalogs(old_model, new_model, true, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes)
+					  .size() == 4,
+			  "across a history break every table reloads, no key events");
 	}
 
 	if (failures) {

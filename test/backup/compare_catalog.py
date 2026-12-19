@@ -243,6 +243,41 @@ SYSTEM_TYPE_NAMES = {
 USER_TABLE = "type = 'U' AND NOT is_ms_shipped"
 
 
+INDEX_TYPES = {"0": "heap", "1": "clustered", "2": "nonclustered", "3": "xml", "4": "spatial",
+               "5": "clustered columnstore", "6": "nonclustered columnstore", "7": "nonclustered hash"}
+
+
+def compare_indexes(c, db, name, arg, texts):
+    """mssql_backup_indexes (spec 089 PR 1b): every index of a user table as sys.indexes and sys.index_columns list
+    it -- type, flags, key columns in key order with their direction, included columns. A set generated before
+    the indexes golden existed has none."""
+    if f"{name}.indexes.txt" not in texts:
+        return
+    rows = db.query(
+        "SELECT schema_name, table_name, index_id::VARCHAR AS index_id, index_name, type, "
+        "is_unique::VARCHAR AS is_unique, is_primary_key::VARCHAR AS is_primary_key, "
+        "is_unique_constraint::VARCHAR AS is_unique_constraint, has_filter::VARCHAR AS has_filter, "
+        "is_disabled::VARCHAR AS is_disabled, is_hypothetical::VARCHAR AS is_hypothetical, "
+        "array_to_string(list_transform(key_columns, lambda k: k.column_id::VARCHAR || "
+        "CASE WHEN k.is_descending THEN ' desc' ELSE '' END), ',') AS key_columns, "
+        "array_to_string(list_transform(included_columns, lambda k: k.column_id::VARCHAR), ',') AS included_columns "
+        f"FROM mssql_backup_indexes({arg}) WHERE (schema_name, table_name) IN "
+        f"(SELECT schema_name, table_name FROM mssql_backup_tables({arg}) WHERE {USER_TABLE})")
+    ours = keyed(rows, "schema_name", "table_name", "index_id")
+    theirs = keyed(parse_golden(texts[f"{name}.indexes.txt"]), "schema_name", "table_name", "index_id")
+    compare_keys(c, f"{name}: indexes", ours, theirs)
+    for k in sorted(set(ours) & set(theirs), key=lambda k: (k[0], k[1], int(k[2]))):
+        o, t = ours[k], theirs[k]
+        where = f"{name}: {k[0]}.{k[1]} index {k[2]}"
+        c.check(where, "index_name", o["index_name"], t["index_name"])
+        c.check(where, "type", o["type"], INDEX_TYPES.get(t["type"], "type " + str(t["type"])))
+        for field in ("is_unique", "is_primary_key", "is_unique_constraint", "has_filter", "is_disabled",
+                      "is_hypothetical"):
+            c.check(where, field, flag(o[field]), t[field])
+        for field in ("key_columns", "included_columns"):
+            c.check(where, field, o[field] or None, t[field])
+
+
 def compare_set(c, db, name, arg, texts):
     tables = db.query("SELECT schema_name, table_name, object_id::VARCHAR AS object_id, shape, "
                       "partition_count::VARCHAR AS partition_count, row_count::VARCHAR AS row_count, "
@@ -332,6 +367,7 @@ def compare_set(c, db, name, arg, texts):
         c.check(where, "definition SHA-256", hashlib.sha256(utf16).hexdigest().upper(), t["definition_sha256"])
 
     compare_partitioning(c, db, name, arg, texts)
+    compare_indexes(c, db, name, arg, texts)
 
     # mssql_backup_schemas (PR 2d): every schema sys.schemas lists, by id, with the tables and views
     # counted against the listings above. A set generated before the schemas golden existed has none.
@@ -427,7 +463,7 @@ def main():
                 arg += f", position := {int(positions[name])}"
             kind = db.query(f"SELECT backup_type FROM mssql_backup_info({arg})")[0]["backup_type"]
             if kind == "full":
-                for function in ("mssql_backup_tables", "mssql_backup_views"):
+                for function in ("mssql_backup_tables", "mssql_backup_views", "mssql_backup_indexes"):
                     ok, out = db.try_query(f"SELECT count(*)::VARCHAR AS n FROM {function}({arg})")
                     # A refusal for a page of sysobjvalues / sysseobjvalues would be a regression: the
                     # model names those on the objects that need them.

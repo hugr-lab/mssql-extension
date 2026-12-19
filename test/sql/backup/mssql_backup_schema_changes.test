@@ -9,10 +9,11 @@
 
 require mssql
 
+# 25 columns: spec 089 PR 1b's key_columns and old_key_columns last (table_key_changed's).
 query I
 SELECT count(*) FROM (DESCRIBE SELECT * FROM mssql_backup_schema_changes('test/data/backup/full.bak', diff := 'test/data/backup/diff.bak'));
 ----
-23
+25
 
 query I
 SELECT count(*) FROM mssql_backup_schema_changes('test/data/backup/full.bak', diff := 'test/data/backup/diff.bak');

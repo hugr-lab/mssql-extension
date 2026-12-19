@@ -80,6 +80,37 @@ FuzzyMode FuzzyModeOf(ClientContext &context, const std::string &given, const ch
 	return mode;
 }
 
+void AddKeptKeysParameter(TableFunction &function) {
+	const auto type = LogicalType::MAP(LogicalType::INTEGER, LogicalType::LIST(LogicalType::INTEGER));
+	function.GetSignature().AddKeywordOnly("keys", type, Value(type));
+}
+
+bool KeptKeysOf(const named_argument_map_t &named, const char *function, KeptKeys &keys) {
+	auto it = named.find("keys");
+	if (it == named.end() || it->second.IsNull()) {
+		return false;
+	}
+	for (const auto &entry : MapValue::GetChildren(it->second)) {
+		const auto &pair = StructValue::GetChildren(entry);
+		if (pair[0].IsNull() || pair[1].IsNull()) {
+			continue;  // a NULL map key cannot be built; a NULL key list is no entry
+		}
+		std::vector<int32_t> ids;  // in key order, as given; a column named twice once
+		for (const auto &id : ListValue::GetChildren(pair[1])) {
+			if (id.IsNull() || id.GetValue<int32_t>() < 1) {
+				throw InvalidInputException(
+					"%s: keys := gives object %d a column id %s: a key is its columns' ids, from 1", function,
+					pair[0].GetValue<int32_t>(), id.ToString());
+			}
+			if (std::find(ids.begin(), ids.end(), id.GetValue<int32_t>()) == ids.end()) {
+				ids.push_back(id.GetValue<int32_t>());
+			}
+		}
+		keys[pair[0].GetValue<int32_t>()] = std::move(ids);
+	}
+	return true;
+}
+
 void AddRecoveryParameter(TableFunction &function) {
 	function.GetSignature().AddKeywordOnly("recovery", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 }

@@ -138,7 +138,8 @@ WHERE table_catalog = 'dw' AND table_name IN ('dropped', 'renamed', 'created', '
 statement ok
 DETACH dw
 
-# What the tail's committed DDL changed: the copy's catalog against the final one.
+# What the tail's committed DDL changed: the copy's catalog against the final one (the key spec 089 D4 picks among it:
+# cix_to_heap's clustered primary key dropped, table_key_changed).
 query II
 SELECT change_type, count(*) FROM mssql_backup_schema_changes(getvariable('dw'), recovery := true)
 GROUP BY 1 ORDER BY 1
@@ -150,5 +151,6 @@ column_type_changed	1
 partition_switched_out	3
 table_created	1
 table_dropped	1
+table_key_changed	1
 table_reload	3
 table_renamed	3

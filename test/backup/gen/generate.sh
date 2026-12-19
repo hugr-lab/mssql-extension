@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain sets sets_many"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged undo_keys row_window page_window chain sets sets_many keys"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -49,7 +49,10 @@
 # differential (spec 093 T8b: variant_full, variant_diff, paired as variant_over; 2025's committed under
 # test/data/backup/variant); datetime2.sql, datetime2(7) at TIMESTAMP_NS's edges and datetime2's in every
 # storage form, a temporal table, then datetime2_changes.sql's changes and a differential (spec 093 T8c:
-# datetime2_full, datetime2_diff, paired as datetime2_over; 2025's committed under test/data/backup/datetime2); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
+# datetime2_full, datetime2_diff, paired as datetime2_over; 2025's committed under test/data/backup/datetime2); keys.sql,
+# every index form sys.indexes lists and the keys spec 089 D4 picks, then keys_changes.sql's key changes and a
+# differential (spec 089 PR 1b: keys_full, keys_diff, paired as keys_over; its indexes compared with the server's
+# by compare_catalog.py; 2025's committed under test/data/backup/keys); vector.sql, SQL Server 2025's vector (float32 and float16, at their edges and
 # dimension limits) in every storage form and off row, then vector_changes.sql's changes and a differential
 # (spec 093 T8d: vector_full, vector_diff, paired as vector_over; skipped before 2025, which has no vector;
 # committed under test/data/backup/vector);
@@ -137,7 +140,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain sets sets_many}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged undo_keys row_window page_window chain sets sets_many keys}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -270,14 +273,14 @@ run_sql() {	# $1 = a script of /tmp/gen
 		-s '|' -W -i "/tmp/gen/$1"
 }
 # The server's own catalog of database $1 as set $2's backup holds it (run right after that backup,
-# nothing changed since): $2.tables.txt / .columns.txt / .views.txt / .modules.txt, through catalog_golden.sql's
+# nothing changed since): $2.tables.txt / .columns.txt / .views.txt / .modules.txt / .indexes.txt, through catalog_golden.sql's
 # :OUT. The path goes in whole, as ONE -v variable: in an :OUT path sqlcmd substitutes no variable
 # :setvar defines, and of -v variables only the first ("$(DIR)/$(SET).x" kept "$(SET)" literally;
 # measured, mssql-tools18 on 2022).
 golden() {	# $1 = database, $2 = set
 	sql -d "$1" -v OUTPREFIX="${DIR}/$2" -s '|' -W -i /tmp/gen/catalog_golden.sql
 	local kind
-	for kind in tables columns views modules partitioning boundaries partitions schemas; do extras+=("$2.${kind}.txt"); done
+	for kind in tables columns views modules partitioning boundaries partitions schemas indexes; do extras+=("$2.${kind}.txt"); done
 }
 scalar() {	# $1 = a query answering one value
 	sql -h -1 -W -Q "SET NOCOUNT ON; $1" | head -1 | tr -d ' \r'
@@ -661,6 +664,14 @@ for fixture in ${FIXTURES}; do
 		run_sql datetime2_changes.sql
 		sets+=("datetime2_full|datetime2_full.bak" "datetime2_diff|datetime2_diff.bak")
 		overlays+=("datetime2_over|datetime2_full|datetime2_diff")
+		;;
+	keys)
+		# Every index form and the keys spec 089 D4 picks (PR 1b), compressed; then keys_changes.sql's key changes and
+		# differential.
+		golden bak_keys keys_full
+		run_sql keys_changes.sql
+		sets+=("keys_full|keys_full.bak" "keys_diff|keys_diff.bak")
+		overlays+=("keys_over|keys_full|keys_diff")
 		;;
 	xml)
 		# xml in a backup (spec 086 PR 4, MS-BINXML), compressed; then xml_changes.sql's changes and differential.

@@ -1,0 +1,261 @@
+# name: test/sql/backup/mssql_backup_indexes.test
+# description: Spec 089 PR 1b (task 3): mssql_backup_indexes -- a table's indexes as sys.indexes and sys.index_columns give them, and the key spec 089 D4 picks
+# group: [mssql]
+#
+# Read from sysidxstats and sysiscols. The oracle lane compares every fixture's indexes with the server's catalog
+# (compare_catalog.py, catalog_golden.sql's indexes.txt); here the committed keys fixture (test/backup/gen/keys.sql:
+# every index form, then keys_changes.sql's key changes and a differential) and undo_keys (every clustered key
+# form). No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+# The key columns carry the name the scan reads each under (duckdb_name), beside the stored one.
+query TT
+SELECT key_columns[1].name, key_columns[1].duckdb_name FROM mssql_backup_indexes('test/data/backup/keys/keys_full.bak', 'dbo', 'f_heap_pk') WHERE index_id = 2
+----
+id	id
+
+query I
+SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() OVER () rowid FROM (DESCRIBE SELECT * FROM mssql_backup_indexes('test/data/backup/keys/keys_full.bak')))
+----
+[schema_name, table_name, object_id, index_id, index_name, type, is_unique, is_primary_key, is_unique_constraint, has_filter, is_disabled, is_hypothetical, key_columns, included_columns, is_row_key, row_key_reason]
+
+# Every index form: a heap's row, the B-tree indexes, a clustered and a nonclustered columnstore (their columns
+# listed as included, as sys.index_columns does), an xml index, a spatial index (its own index id range), a
+# hypothetical index; the flags; the key columns in key order, a descending one marked; the included columns by
+# index column id.
+query TITTTTTTTT
+SELECT table_name, index_id, coalesce(index_name, '-'), type,
+	(CASE WHEN is_unique THEN 'u' ELSE '' END) || (CASE WHEN is_primary_key THEN 'p' ELSE '' END) ||
+	(CASE WHEN is_unique_constraint THEN 'c' ELSE '' END) || (CASE WHEN has_filter THEN 'f' ELSE '' END) ||
+	(CASE WHEN is_disabled THEN 'd' ELSE '' END) || (CASE WHEN is_hypothetical THEN 'h' ELSE '' END) AS flags,
+	array_to_string(list_transform(key_columns, lambda k: k.name || CASE WHEN k.is_descending THEN ' desc' ELSE '' END), ','),
+	array_to_string(list_transform(included_columns, lambda k: k.name), ','),
+	CASE WHEN is_row_key THEN 'key' ELSE '' END, coalesce(row_key_reason, '-'), object_id > 0
+FROM mssql_backup_indexes('test/data/backup/keys/keys_full.bak') WHERE table_name LIKE 'f\_%' ESCAPE '\' ORDER BY 1, 2
+----
+f_cci	1	cci_f_cci	clustered columnstore	(empty)	(empty)	id,v	(empty)	-	true
+f_cci	2	ux_f_cci	nonclustered	u	id	(empty)	key	-	true
+f_clustered_over_pk	1	cx_f_clustered_over_pk	clustered	u	a,b desc	(empty)	key	-	true
+f_clustered_over_pk	2	pk_f_clustered_over_pk	nonclustered	up	c	(empty)	(empty)	-	true
+f_computed	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_computed	2	ux_f_computed	nonclustered	u	b	(empty)	(empty)	its key column 'b' is not stored (a computed column that is not persisted): the reader does not read it	true
+f_constraint	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_constraint	2	uq_f_constraint	nonclustered	uc	code	(empty)	key	-	true
+f_disabled	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_disabled	2	ux_f_disabled	nonclustered	ud	id	(empty)	(empty)	it is disabled	true
+f_filtered	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_filtered	2	ux_f_filtered	nonclustered	uf	id	(empty)	(empty)	it is filtered: rows outside its filter are not unique by it	true
+f_heap_pk	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_heap_pk	2	pk_f_heap_pk	nonclustered	up	id	(empty)	key	-	true
+f_hypothetical	1	pk_f_hypothetical	clustered	up	id	(empty)	key	-	true
+f_hypothetical	2	hx_f_hypothetical	nonclustered	h	v	(empty)	(empty)	-	true
+f_identity	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_identity	2	ux_f_identity_ab	nonclustered	u	a,b	(empty)	(empty)	-	true
+f_identity	3	ux_f_identity_id	nonclustered	u	id	(empty)	key	-	true
+f_ncci	1	pk_f_ncci	clustered	up	id	(empty)	key	-	true
+f_ncci	2	ncci_f_ncci	nonclustered columnstore	(empty)	(empty)	id,v	(empty)	-	true
+f_nullable	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_nullable	2	ux_f_nullable	nonclustered	u	id	(empty)	(empty)	its key column 'id' is nullable: a unique index admits one NULL key, which a match by key never finds	true
+f_persisted	0	-	heap	(empty)	(empty)	(empty)	(empty)	-	true
+f_persisted	2	ux_f_persisted	nonclustered	u	b	(empty)	key	-	true
+f_spatial	1	pk_f_spatial	clustered	up	id	(empty)	key	-	true
+f_spatial	384000	sx_f_spatial	spatial	(empty)	(empty)	(empty)	(empty)	-	true
+f_unique_over_nonunique	1	cx_f_unique_over_nonunique	clustered	(empty)	k	(empty)	(empty)	-	true
+f_unique_over_nonunique	2	ux_f_unique_over_nonunique	nonclustered	u	id	w,v	key	-	true
+f_variant	1	pk_f_variant	clustered	up	k	(empty)	(empty)	its key column 'k' has type sql_variant, whose value as read is not what the server compares	true
+f_xml	1	pk_f_xml	clustered	up	id	(empty)	key	-	true
+f_xml	256000	px_f_xml	xml	(empty)	(empty)	(empty)	(empty)	-	true
+
+# D4 over every clustered key form (undo_keys): a nullable key column, a datetime2(7) / time(7) /
+# datetimeoffset(7) key, a hierarchyid key are no key; a clustered index that is not unique is no candidate.
+query TTT
+SELECT table_name, is_row_key, coalesce(regexp_extract(row_key_reason, '(nullable|datetime2\(7\)|time\(7\)|datetimeoffset\(7\)|hierarchyid)'), '-')
+FROM mssql_backup_indexes('test/data/backup/undo_keys/undo_keys_full.bak') WHERE table_name LIKE 'k\_%' ESCAPE '\' ORDER BY 1
+----
+k_binary	true	-
+k_bits	true	-
+k_char	true	-
+k_date	true	-
+k_datetime	true	-
+k_datetime2	false	datetime2(7)
+k_datetimeoffset	false	datetimeoffset(7)
+k_decimal	true	-
+k_descending	false	nullable
+k_float	true	-
+k_guid	true	-
+k_hierarchyid	false	hierarchyid
+k_mixed	true	-
+k_money	true	-
+k_nullable	false	nullable
+k_nvarchar_split	true	-
+k_smalldatetime	true	-
+k_time	false	time(7)
+k_uniquifier	false	-
+k_uniquifier_var	false	-
+k_varbinary	true	-
+k_varchar	true	-
+
+# The key changes over a history (keys_changes.sql): the attached catalog's own, bk.indexes(), and the function over
+# the attached name with a schema and a table, at each version.
+statement ok
+ATTACH 'test/data/backup/keys/*.bak' AS kk (TYPE mssql_backup, history true)
+
+query ITT
+SELECT v, table_name, coalesce(string_agg(CASE WHEN is_row_key THEN index_name END, ','), '-')
+FROM (SELECT 1 AS v, * FROM kk.indexes(version := 1) UNION ALL SELECT 2, * FROM kk.indexes(version := 2))
+WHERE table_name LIKE 'c\_%' ESCAPE '\' GROUP BY ALL ORDER BY 2, 1
+----
+1	c_add_pk	-
+2	c_add_pk	pk_c_add_pk
+1	c_cluster	pk_c_cluster
+2	c_cluster	cx_c_cluster
+1	c_disable	ux_c_disable
+2	c_disable	-
+1	c_drop_pk	pk_c_drop_pk
+2	c_drop_pk	-
+1	c_given	ux_c_given_b
+2	c_given	ux_c_given_b
+1	c_not_null	-
+2	c_not_null	ux_c_not_null
+1	c_quiet	pk_c_quiet
+2	c_quiet	pk_c_quiet
+1	c_rename	pk_c_rename
+2	c_rename	pk_c_rename_2
+1	c_repick	cx_c_repick
+2	c_repick	pk_c_repick
+1	c_sticky	ux_c_sticky_a
+2	c_sticky	ux_c_sticky_b
+
+# The key changes as schema events (table_key_changed, after a table's column events): the key's columns in each
+# state, an empty list keyless, and which index each key is. A renamed key column, or a key re-created on the same
+# columns, is none; nor is an index that is no key (c_quiet). With no keys := given, each state's D4 pick: c_sticky
+# (its index on a made again under a higher id) and c_cluster (a unique clustered index added beside its primary
+# key) move, c_given (another unique index dropped) does not. changed_tables lists them among a table's events.
+query TTTTT
+SELECT change_type, name, list_transform(key_columns, lambda k: k.name), list_transform(old_key_columns, lambda k: k.name),
+	coalesce(reason, '-')
+FROM kk.schema_changes(start_version := 1, end_version := 2)
+WHERE NOT is_ms_shipped ORDER BY name, change_type
+----
+table_key_changed	c_add_pk	[id]	[]	the key is the primary key pk_c_add_pk, was none
+table_key_changed	c_cluster	[a]	[id]	the key is the clustered index cx_c_cluster, was the primary key pk_c_cluster
+table_key_changed	c_disable	[]	[id]	the key is none, was the unique index ux_c_disable
+table_key_changed	c_drop_pk	[]	[id]	the key is none, was the primary key pk_c_drop_pk
+column_nullability_changed	c_not_null	NULL	NULL	-
+table_key_changed	c_not_null	[id]	[]	the key is the unique index ux_c_not_null, was none
+column_renamed	c_rename	NULL	NULL	-
+table_key_changed	c_repick	[c]	[a]	the key is the primary key pk_c_repick, was the clustered index cx_c_repick
+table_key_changed	c_sticky	[b]	[a]	the key is the unique index ux_c_sticky_b, was the unique index ux_c_sticky_a
+
+# A key column as the lake addresses it: its id, its stored name, the name the scan reads it under.
+query TT
+SELECT key_columns, old_key_columns FROM kk.schema_changes(start_version := 1, end_version := 2) WHERE name = 'c_repick'
+----
+[{'column_id': 2, 'name': c, 'duckdb_name': c}]	[{'column_id': 1, 'name': a, 'duckdb_name': a}]
+
+query TT
+SELECT name, schema_events FROM kk.changed_tables(start_version := 1, end_version := 2)
+WHERE NOT is_ms_shipped AND list_contains(schema_events, 'table_key_changed') ORDER BY name
+----
+c_add_pk	[table_key_changed]
+c_cluster	[table_key_changed]
+c_disable	[table_key_changed]
+c_drop_pk	[table_key_changed]
+c_not_null	[column_nullability_changed, table_key_changed]
+c_repick	[table_key_changed]
+c_sticky	[table_key_changed]
+
+# keys := the key an importer matches a table by (review of #816), kept while a usable index of the newer state is
+# on exactly its columns: c_sticky's on a and c_cluster's on id, no event though D4 alone picks another there.
+statement ok
+SET VARIABLE kept = (SELECT map_from_entries(list((object_id, [1])))
+	FROM mssql_backup_tables('kk', version := 1) WHERE table_name IN ('c_sticky', 'c_cluster'))
+
+query T
+SELECT name FROM kk.schema_changes(start_version := 1, end_version := 2, keys := getvariable('kept'))
+WHERE change_type = 'table_key_changed' ORDER BY name
+----
+c_add_pk
+c_disable
+c_drop_pk
+c_not_null
+c_repick
+
+query I
+SELECT count(*) FROM kk.changed_tables(start_version := 1, end_version := 2, keys := getvariable('kept'))
+WHERE name IN ('c_sticky', 'c_cluster') AND list_contains(schema_events, 'table_key_changed')
+----
+0
+
+# The key given may be older than the older state's own pick: c_given matched by a (the older state's D4 pick is b).
+# The newer state drops the index on a: the event, from that key. Without it, none (b is a key in both). Kept by
+# keys := on b, none; a NULL entry is no entry; a column id below 1 refused.
+statement ok
+SET VARIABLE c_given = (SELECT object_id FROM mssql_backup_tables('kk', version := 1) WHERE table_name = 'c_given')
+
+query TTT
+SELECT list_transform(key_columns, lambda k: k.name), list_transform(old_key_columns, lambda k: k.name), reason
+FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [1]})
+WHERE change_type = 'table_key_changed' AND name = 'c_given'
+----
+[b]	[a]	the key is the unique index ux_c_given_b, was the unique index ux_c_given_a
+
+query T
+SELECT schema_events FROM kk.changed_tables(start_version := 1, end_version := 2,
+	keys := MAP {getvariable('c_given'): [1]}) WHERE name = 'c_given'
+----
+[table_key_changed]
+
+query I
+SELECT count(*) FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [2]})
+WHERE change_type = 'table_key_changed' AND name = 'c_given'
+----
+0
+
+query I
+SELECT count(*) FROM kk.schema_changes(start_version := 1, end_version := 2,
+	keys := MAP {getvariable('c_given'): NULL::INTEGER[]}) WHERE change_type = 'table_key_changed'
+----
+7
+
+statement error
+SELECT * FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [1, NULL]})
+----
+keys := gives object
+
+statement error
+SELECT * FROM kk.schema_changes(start_version := 1, end_version := 2, keys := MAP {getvariable('c_given'): [0]})
+----
+a key is its columns' ids, from 1
+
+query TT
+SELECT index_name, type FROM mssql_backup_indexes('kk', 'dbo', 'c_quiet', version := 2) ORDER BY index_id
+----
+pk_c_quiet	clustered
+ix_c_quiet	nonclustered
+
+query I
+SELECT count(*) FROM mssql_backup_indexes('kk', 'dbo', version := 2) WHERE schema_name <> 'dbo'
+----
+0
+
+statement error
+SELECT * FROM mssql_backup_indexes('kk', NULL)
+----
+mssql_backup_indexes: the schema is NULL
+
+# Under recovery the final catalog's indexes: a table made in the backup's log tail with its primary key, a heap the
+# tail gave a clustered index (not unique: no key), a table made in a transaction rolled back absent.
+query TTITT
+SELECT recovered, table_name, index_id, type, is_row_key FROM (
+	SELECT false AS recovered, * FROM mssql_backup_indexes('test/data/backup/ddl_window/ddl_window_full.bak')
+	UNION ALL SELECT true, * FROM mssql_backup_indexes('test/data/backup/ddl_window/ddl_window_full.bak', recovery := true))
+WHERE table_name IN ('created', 'heap_to_cix', 'rb_created') ORDER BY 1, 2, 3
+----
+false	heap_to_cix	0	heap	false
+true	created	1	clustered	true
+true	heap_to_cix	1	clustered	false

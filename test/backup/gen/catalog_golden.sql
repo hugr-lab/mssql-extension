@@ -2,7 +2,8 @@
 -- through sqlcmd's :OUT, one batch per file (sqlcmd runs a batch at its GO): <set>.tables.txt
 -- (shape, partitions, rows, dates), .columns.txt, .views.txt (definition length and SHA-256),
 -- .modules.txt (the sysobjvalues rows mssql_backup_catalog may serve), .partitioning.txt /
--- .boundaries.txt / .partitions.txt (spec 085 PR 2c), .schemas.txt (sys.schemas, PR 2d) --
+-- .boundaries.txt / .partitions.txt (spec 085 PR 2c), .schemas.txt (sys.schemas, PR 2d), .indexes.txt
+-- (sys.indexes and sys.index_columns, spec 089 PR 1b) --
 -- what test/backup/compare_catalog.py compares mssql_backup_tables / _views with. Run by
 -- generate.sh's golden() with -d <the database the backup was taken of> -v OUTPREFIX=<dir>/<the set>
 -- -s '|' -W, right after that backup, nothing changed since.
@@ -120,5 +121,19 @@ LEFT JOIN sys.data_spaces dfg ON dfg.data_space_id = dd.data_space_id
 LEFT JOIN sys.data_spaces ifg ON ifg.data_space_id = i.data_space_id AND ifg.type = 'FG'
 WHERE t.is_ms_shipped = 0
 ORDER BY s.name, t.name, p.partition_number;
+GO
+:OUT $(OUTPREFIX).indexes.txt
+-- Spec 089 PR 1b: every index of a user table (a heap's row included), its flags, its key columns by key ordinal
+-- (a descending one marked) and its included columns by index column id -- what mssql_backup_indexes lists.
+SELECT s.name AS schema_name, t.name AS table_name, i.index_id, i.name AS index_name, i.type, i.is_unique,
+	   i.is_primary_key, i.is_unique_constraint, i.has_filter, i.is_disabled, i.is_hypothetical,
+	   (SELECT STRING_AGG(CAST(ic.column_id AS varchar(10)) + CASE WHEN ic.is_descending_key = 1 THEN ' desc' ELSE '' END, ',')
+			   WITHIN GROUP (ORDER BY ic.key_ordinal)
+		FROM sys.index_columns ic WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0) AS key_columns,
+	   (SELECT STRING_AGG(CAST(ic.column_id AS varchar(10)), ',') WITHIN GROUP (ORDER BY ic.index_column_id)
+		FROM sys.index_columns ic WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1) AS included_columns
+FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE t.is_ms_shipped = 0
+ORDER BY s.name, t.name, i.index_id;
 GO
 :OUT stdout

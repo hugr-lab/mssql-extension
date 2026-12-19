@@ -355,9 +355,121 @@ void ReloadsUnderNewId(const TableIndex &old_tables, const TableIndex &new_table
 	}
 }
 
-//! A table both states hold: its rename, what happened to its partitions, its columns.
+//! Why `table`'s index rows in a state are not to be trusted (IndexCatalog::doubtful), or "".
+std::string DoubtOf(const CatalogTable &table, const IndexCatalog &indexes) {
+	auto doubt = indexes.doubtful.find(table.object_id);
+	return doubt == indexes.doubtful.end() ? std::string() : doubt->second;
+}
+
+//! A key as `reason` names it: "the primary key pk_x", "none", not judged with why, or -- `given` (keys :=), no
+//! usable index of the state on it -- "the key given for it" ("none, as given": the table matched by _mssql_rid).
+std::string KeyText(const RowKey &key, const std::string &doubt, bool given = false) {
+	if (!doubt.empty()) {
+		return "not judged (" + doubt + ")";
+	}
+	if (!key.Found()) {
+		return !given ? "none" : key.columns.empty() ? "none, as given" : "the key given for it";
+	}
+	return "the " + key.kind + " " + key.index_name;
+}
+
+//! `key`'s columns in `table`, in key order.
+std::vector<SchemaChange::KeyColumn> KeyColumns(const CatalogTable &table, const RowKey &key) {
+	std::vector<SchemaChange::KeyColumn> columns;
+	for (const int32_t id : key.columns) {
+		SchemaChange::KeyColumn k;
+		k.column_id = id;
+		for (const auto &c : table.columns) {
+			if (c.column_id == id) {
+				k.name = c.name;
+				k.duckdb_name = c.DuckDBName();
+				break;
+			}
+		}
+		columns.push_back(std::move(k));
+	}
+	return columns;
+}
+
+//! The column of id `id` in `table`, or null.
+const CatalogColumn *ColumnOf(const CatalogTable &table, int32_t id) {
+	for (const auto &c : table.columns) {
+		if (c.column_id == id) {
+			return &c;
+		}
+	}
+	return nullptr;
+}
+
+//! Spec 089 PR 1b: a table_key_changed when the table's key in the newer state is another set of columns (by column
+//! id: a renamed column is the same column, a key re-created on the same columns the same key), or the same columns,
+//! one of another type (a value the server converted -- binary(4) to binary(8), datetime to datetime2 -- need not
+//! equal the lake's). With `given` (the importer's key, keys :=; review of #816) the older side is that key, which
+//! the newer state keeps while a usable candidate is keyed on exactly its columns -- an index made again under
+//! another id, or another unique index added, moves no key --, else the newer state's D4 pick. Without it, each
+//! state's D4 pick: a caller that follows these events holds the pick of each state it reaches, so a key that goes
+//! is never missed between calls (a key kept without the importer's own would be: kept from v1 into v2, where D4
+//! picks another, it is gone at v3 with no event between v2 and v3). A state not judged (its index rows twice in a
+//! fuzzy copy) is an event with that side unknown; two are none: nothing is known of either key. A given key is
+//! known whatever the older state holds.
+void CompareKeys(const CatalogTable &old_table, const CatalogTable &new_table, const IndexCatalog &old_indexes,
+				 const IndexCatalog &new_indexes, const std::vector<int32_t> *given, std::vector<SchemaChange> &out) {
+	const std::string new_doubt = DoubtOf(new_table, new_indexes);
+	std::string old_doubt = DoubtOf(old_table, old_indexes);
+	auto sorted = [](std::vector<int32_t> ids) {
+		std::sort(ids.begin(), ids.end());
+		return ids;
+	};
+	RowKey old_key;
+	if (given) {
+		// The given key, named by the older state's index on exactly its columns when it has a usable one.
+		if (old_doubt.empty()) {
+			old_key = PickRowKey(old_table, old_indexes.Of(old_table.object_id), std::string(), given);
+		}
+		if (sorted(old_key.columns) != sorted(*given)) {
+			old_key = RowKey();
+			old_key.columns = *given;
+		}
+		old_doubt.clear();
+	} else {
+		if (!old_doubt.empty() && !new_doubt.empty()) {
+			return;
+		}
+		old_key = PickRowKey(old_table, old_indexes.Of(old_table.object_id), old_doubt);
+	}
+	const RowKey new_key = PickRowKey(new_table, new_indexes.Of(new_table.object_id), new_doubt, given);
+	const std::vector<int32_t> old_ids = sorted(old_key.columns), new_ids = sorted(new_key.columns);
+	std::string retyped;
+	if (old_doubt.empty() && new_doubt.empty() && old_ids == new_ids) {
+		for (const int32_t id : new_ids) {
+			const CatalogColumn *was = ColumnOf(old_table, id), *now = ColumnOf(new_table, id);
+			if (was && now && TypeOf(*was) != TypeOf(*now)) {
+				retyped = "; its key column " + now->name + " changed type, " + TypeOf(*was) + " to " + TypeOf(*now);
+				break;
+			}
+		}
+		if (retyped.empty()) {
+			return;
+		}
+	}
+	auto c = TableChange("table_key_changed", &new_table, &old_table);
+	c.has_keys = true;
+	c.key_judged = new_doubt.empty();
+	c.old_key_judged = old_doubt.empty();
+	c.key_columns = KeyColumns(new_table, new_key);
+	c.old_key_columns = KeyColumns(old_table, old_key);
+	std::string now = KeyText(new_key, new_doubt), was = KeyText(old_key, old_doubt, given != nullptr);
+	if (now == was && retyped.empty()) {
+		was += " on other columns";	 // a key column dropped and added again under its name: another column id
+	}
+	c.reason = "the key is " + now + ", was " + was + retyped;
+	out.push_back(std::move(c));
+}
+
+//! A table both states hold: its rename, what happened to its partitions, its columns, its key.
 void CompareKeptTable(const CatalogTable &old_table, const CatalogTable &new_table,
 					  const std::map<uint64_t, int32_t> &old_owners, const std::map<uint64_t, int32_t> &new_owners,
+					  const IndexCatalog *old_indexes, const IndexCatalog *new_indexes, const KeptKeys *kept_keys,
 					  std::vector<SchemaChange> &out) {
 	if (old_table.name != new_table.name || old_table.schema_name != new_table.schema_name) {
 		out.push_back(TableChange("table_renamed", &new_table, &old_table));
@@ -408,11 +520,22 @@ void CompareKeptTable(const CatalogTable &old_table, const CatalogTable &new_tab
 		out.push_back(std::move(c));
 	}
 	CompareColumns(old_table, new_table, out);
+	if (old_indexes && new_indexes) {
+		const std::vector<int32_t> *given = nullptr;
+		if (kept_keys) {
+			auto k = kept_keys->find(old_table.object_id);
+			if (k != kept_keys->end()) {
+				given = &k->second;
+			}
+		}
+		CompareKeys(old_table, new_table, *old_indexes, *new_indexes, given, out);
+	}
 }
 
 //! Tables by object id: reloads under a new id, drops, the kept ones, creations.
 void CompareTablesById(const TableIndex &old_tables, const TableIndex &new_tables,
 					   const std::map<uint64_t, int32_t> &old_owners, const std::map<uint64_t, int32_t> &new_owners,
+					   const IndexCatalog *old_indexes, const IndexCatalog *new_indexes, const KeptKeys *kept_keys,
 					   std::vector<SchemaChange> &out) {
 	std::set<int32_t> reloaded_old, reloaded_new;
 	ReloadsUnderNewId(old_tables, new_tables, reloaded_old, reloaded_new, out);
@@ -424,7 +547,7 @@ void CompareTablesById(const TableIndex &old_tables, const TableIndex &new_table
 	for (const auto &o : old_tables.by_id) {
 		auto n = new_tables.by_id.find(o.first);
 		if (n != new_tables.by_id.end()) {
-			CompareKeptTable(*o.second, *n->second, old_owners, new_owners, out);
+			CompareKeptTable(*o.second, *n->second, old_owners, new_owners, old_indexes, new_indexes, kept_keys, out);
 		}
 	}
 	for (const auto &n : new_tables.by_id) {
@@ -526,7 +649,9 @@ void CompareViews(const CatalogModel &old_model, const CatalogModel &new_model, 
 
 std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const CatalogModel &new_model,
 										  bool history_break, const ViewDefinition &definition,
-										  const CatalogModel *old_owners_model, const CatalogModel *new_owners_model) {
+										  const CatalogModel *old_owners_model, const CatalogModel *new_owners_model,
+										  const IndexCatalog *old_indexes, const IndexCatalog *new_indexes,
+										  const KeptKeys *kept_keys) {
 	std::vector<SchemaChange> out;
 	// Tables, by object id -- by name across a break, where object ids compare as nothing.
 	const TableIndex old_tables(old_model), new_tables(new_model);
@@ -535,7 +660,7 @@ std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const C
 	} else {
 		const auto old_owners = RowsetOwners(old_owners_model ? *old_owners_model : old_model);
 		const auto new_owners = RowsetOwners(new_owners_model ? *new_owners_model : new_model);
-		CompareTablesById(old_tables, new_tables, old_owners, new_owners, out);
+		CompareTablesById(old_tables, new_tables, old_owners, new_owners, old_indexes, new_indexes, kept_keys, out);
 	}
 	CompareViews(old_model, new_model, history_break, definition, out);
 	return out;
