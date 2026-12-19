@@ -16,6 +16,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_collation.hpp"
 #include "backup/backup_function_common.hpp"
+#include "backup/backup_indexes.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_sql_variant.hpp"
 #include "catalog/mssql_column_info.hpp"
@@ -177,6 +178,39 @@ std::vector<Column> ColumnColumns() {
 			{"type_schema", LogicalType::VARCHAR}, {"system_type", LogicalType::VARCHAR},
 			{"duckdb_type", LogicalType::VARCHAR}, {"state", LogicalType::VARCHAR},
 			{"reason", LogicalType::VARCHAR}};
+}
+
+// Spec 089 PR 1b: an index's key or included columns, each its column id and name (as stored; a key's direction).
+LogicalType IndexColumnListType(bool key) {
+	child_list_t<LogicalType> f;
+	f.emplace_back("column_id", LogicalType::INTEGER);
+	f.emplace_back("name", LogicalType::VARCHAR);
+	f.emplace_back("duckdb_name", LogicalType::VARCHAR);  // the name the scan reads it under (AssignDuckDBNames)
+	if (key) {
+		f.emplace_back("is_descending", LogicalType::BOOLEAN);
+	}
+	return LogicalType::LIST(LogicalType::STRUCT(std::move(f)));
+}
+
+std::vector<Column> IndexColumns() {
+	return {{"schema_name", LogicalType::VARCHAR},
+			{"table_name", LogicalType::VARCHAR},
+			{"object_id", LogicalType::INTEGER},
+			{"index_id", LogicalType::INTEGER},
+			{"index_name", LogicalType::VARCHAR},
+			{"type", LogicalType::VARCHAR},
+			{"is_unique", LogicalType::BOOLEAN},
+			{"is_primary_key", LogicalType::BOOLEAN},
+			{"is_unique_constraint", LogicalType::BOOLEAN},
+			{"has_filter", LogicalType::BOOLEAN},
+			{"is_disabled", LogicalType::BOOLEAN},
+			{"is_hypothetical", LogicalType::BOOLEAN},
+			{"key_columns", IndexColumnListType(true)},
+			{"included_columns", IndexColumnListType(false)},
+			// Spec 089 D4: the index whose key matches the table's rows in an import (one per table at most), and
+			// why a unique B-tree index cannot be that key.
+			{"is_row_key", LogicalType::BOOLEAN},
+			{"row_key_reason", LogicalType::VARCHAR}};
 }
 
 std::vector<Column> ViewColumns() {
@@ -516,7 +550,52 @@ std::vector<Value> ColumnRow(const CatalogTable &t, const CatalogColumn &c, cons
 			Value(reading.type.ToString()), Value(state.state), OptionalText(state.reason)};
 }
 
-enum class Listing : uint8_t { Tables, Views, Schemas, Columns };
+// mssql_backup_indexes (spec 089 PR 1b): one row per index or heap of a table, with D4's pick for the table.
+std::vector<Value> IndexRow(const CatalogTable &t, const CatalogIndex &index, const RowKey &key) {
+	auto column_of = [&t](int32_t id) -> const CatalogColumn * {
+		for (const auto &c : t.columns) {
+			if (c.column_id == id) {
+				return &c;
+			}
+		}
+		return nullptr;
+	};
+	auto columns = [&](const std::vector<CatalogIndexColumn> &list, bool keys) {
+		vector<Value> out;
+		for (const auto &c : list) {
+			const CatalogColumn *column = column_of(c.column_id);
+			child_list_t<Value> f;
+			f.emplace_back("column_id", Value::INTEGER(c.column_id));
+			f.emplace_back("name", column ? Value(column->name) : Value(LogicalType::VARCHAR));
+			f.emplace_back("duckdb_name", column ? Value(column->DuckDBName()) : Value(LogicalType::VARCHAR));
+			if (keys) {
+				f.emplace_back("is_descending", Value::BOOLEAN(c.is_descending));
+			}
+			out.push_back(Value::STRUCT(std::move(f)));
+		}
+		const LogicalType type = ListType::GetChildType(IndexColumnListType(keys));
+		return Value::LIST(type, std::move(out));
+	};
+	auto why = key.unusable.find(index.index_id);
+	return {Text(t.schema_name),
+			Text(t.name),
+			Value::INTEGER(t.object_id),
+			Value::INTEGER(index.index_id),
+			index.type == 0 ? Value(LogicalType::VARCHAR) : Value(index.name),
+			Value(IndexTypeName(index.type)),
+			Value::BOOLEAN(index.is_unique),
+			Value::BOOLEAN(index.is_primary_key),
+			Value::BOOLEAN(index.is_unique_constraint),
+			Value::BOOLEAN(index.has_filter),
+			Value::BOOLEAN(index.is_disabled),
+			Value::BOOLEAN(index.is_hypothetical),
+			columns(index.key_columns, true),
+			columns(index.included_columns, false),
+			Value::BOOLEAN(key.index_id == index.index_id),
+			why == key.unusable.end() ? Value(LogicalType::VARCHAR) : Value(why->second)};
+}
+
+enum class Listing : uint8_t { Tables, Views, Schemas, Columns, Indexes };
 
 struct CatalogListBindData : public TableFunctionData {
 	vector<std::string> paths;
@@ -578,6 +657,11 @@ struct CatalogListState : public GlobalTableFunctionState {
 	const FuzzySummary *fuzzy = nullptr;  // the backup's (its OpenedBackup holds it); none when not read
 	bool fuzzy_read = false;
 	std::vector<column_t> column_ids;  // the columns asked for (projection pushdown)
+	//! mssql_backup_indexes: the listed tables' indexes, read at init (through the recovered stage under recovery),
+	//! and the next index of table `next`.
+	IndexCatalog indexes;
+	size_t next_index = 0;
+	RowKey key;	 // D4's pick for table `next`, made at its first index row
 	//! mssql_backup_tables: whether a D11 status column is asked for (the log tail read, else not), and whether
 	//! fuzzy_status is under recovery (each table recovered, else not: review of #743).
 	bool wants_tail = true;
@@ -610,15 +694,30 @@ const char *FunctionName(Listing listing) {
 	return listing == Listing::Tables	 ? "mssql_backup_tables"
 		   : listing == Listing::Views	 ? "mssql_backup_views"
 		   : listing == Listing::Columns ? "mssql_backup_columns"
+		   : listing == Listing::Indexes ? "mssql_backup_indexes"
 										 : "mssql_backup_schemas";
 }
 
-//! A name argument of mssql_backup_columns (schema, table): a NULL is refused naming it.
-std::string NameArgument(const Value &value, const char *what) {
+//! A name argument of mssql_backup_columns / _indexes (schema, table): a NULL is refused naming it.
+std::string NameArgument(const Value &value, const char *function, const char *what) {
 	if (value.IsNull()) {
-		throw InvalidInputException("mssql_backup_columns: the %s is NULL (leave it out to list every %s)", what, what);
+		throw InvalidInputException("%s: the %s is NULL (leave it out to list every %s)", function, what, what);
 	}
 	return StringValue::Get(value);
+}
+
+//! The listing's columns.
+std::vector<Column> ListingColumns(Listing listing) {
+	return listing == Listing::Tables	 ? TableColumns()
+		   : listing == Listing::Views	 ? ViewColumns()
+		   : listing == Listing::Columns ? ColumnColumns()
+		   : listing == Listing::Indexes ? IndexColumns()
+										 : SchemaColumns();
+}
+
+//! Whether the listing takes a schema and a table after its path (mssql_backup_columns, mssql_backup_indexes).
+constexpr bool TakesNames(Listing listing) {
+	return listing == Listing::Columns || listing == Listing::Indexes;
 }
 
 template <Listing L>
@@ -639,16 +738,16 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 	data->recovery = RecoveryParameterOf(context, input.named_parameters,
 										 std::vector<std::string>(data->paths.begin(), data->paths.end()));
 	data->at.recovery = data->recovery ? 1 : 0;	 // spec 090 C2a: a log version under recovery only
-	if (L == Listing::Columns && input.inputs.size() > 1) {
+	if (TakesNames(L) && input.inputs.size() > 1) {
 		data->by_schema = true;
-		data->schema = NameArgument(input.inputs[1], "schema");
+		data->schema = NameArgument(input.inputs[1], FunctionName(L), "schema");
 	}
-	if (L == Listing::Columns && input.inputs.size() > 2) {
+	if (TakesNames(L) && input.inputs.size() > 2) {
 		data->by_table = true;
-		data->table = NameArgument(input.inputs[2], "table");
+		data->table = NameArgument(input.inputs[2], FunctionName(L), "table");
 	}
 	// What the listing describes: a table listing no view, a view listing no table; the arguments.
-	data->scope.no_views = L == Listing::Tables || L == Listing::Columns;
+	data->scope.no_views = L == Listing::Tables || L == Listing::Columns || L == Listing::Indexes;
 	data->scope.no_tables = L == Listing::Views;
 	if (data->by_schema) {
 		data->scope.by_schema = true;
@@ -658,10 +757,7 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
 		data->scope.by_table = true;
 		data->scope.tables = {data->table};
 	}
-	for (const auto &column : L == Listing::Tables	  ? TableColumns()
-							  : L == Listing::Views	  ? ViewColumns()
-							  : L == Listing::Columns ? ColumnColumns()
-													  : SchemaColumns()) {
+	for (const auto &column : ListingColumns(L)) {
 		names.emplace_back(column.name);
 		return_types.push_back(column.type);
 	}
@@ -761,10 +857,7 @@ template <Listing L>
 void PushdownNames(ClientContext &, LogicalGet &get, FunctionData *bind_data_p,
 				   vector<unique_ptr<Expression>> &filters) {
 	auto &data = bind_data_p->Cast<CatalogListBindData>();
-	const auto columns = L == Listing::Tables	 ? TableColumns()
-						 : L == Listing::Views	 ? ViewColumns()
-						 : L == Listing::Columns ? ColumnColumns()
-												 : SchemaColumns();
+	const auto columns = ListingColumns(L);
 	for (const auto &filter : filters) {
 		idx_t column = 0;
 		std::set<std::string> names;
@@ -827,6 +920,19 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			// Spec 090 PR 2 (D10): the final catalog's objects -- a table created in the tail listed, one dropped not.
 			state->stage = RecoverCatalog(context, *state->catalog, FunctionName(data.listing));
 		}
+		if (data.listing == Listing::Indexes) {
+			// The listed tables' indexes, the final catalog's under recovery (an index made or dropped in the tail).
+			BindFiles bound(state->catalog->Binding());
+			std::unordered_set<int32_t> objects;
+			for (const auto &t : state->catalog->Model().tables) {
+				if (data.Wants(t)) {
+					objects.insert(t.object_id);
+				}
+			}
+			state->indexes = state->stage
+								 ? ReadIndexCatalog(*state->stage->store, *state->stage->tables, &objects)
+								 : ReadIndexCatalog(*state->catalog->pages->store, *state->catalog->tables, &objects);
+		}
 	} catch (FormatError &e) {
 		throw InvalidInputException("%s: %s", FunctionName(data.listing), e.what());
 	}
@@ -869,6 +975,29 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 	auto &state = input.global_state->Cast<CatalogListState>();
 	BindFiles bound(state.catalog->Binding());	// a view's off-row definition is read here
 	const CatalogModel &model = state.catalog->Model();
+	if (data.listing == Listing::Indexes) {
+		idx_t count = 0;
+		while (state.next < model.tables.size() && count < STANDARD_VECTOR_SIZE) {
+			const CatalogTable &t = model.tables[state.next];
+			const auto &indexes = state.indexes.Of(t.object_id);
+			if (!data.Wants(t) || state.next_index >= indexes.size()) {
+				state.next++;
+				state.next_index = 0;
+				continue;
+			}
+			if (state.next_index == 0) {
+				// D4's pick, the table's indexes judged together, once per table (a doubted table's not judged).
+				auto doubt = state.indexes.doubtful.find(t.object_id);
+				state.key =
+					PickRowKey(t, indexes, doubt == state.indexes.doubtful.end() ? std::string() : doubt->second);
+			}
+			EmitRow(output, count, state.column_ids, IndexRow(t, indexes[state.next_index], state.key));
+			state.next_index++;
+			count++;
+		}
+		output.SetChildCardinality(count);
+		return;
+	}
 	if (data.listing == Listing::Columns) {
 		idx_t count = 0;
 		while (state.next < model.tables.size() && count < STANDARD_VECTOR_SIZE) {
@@ -973,7 +1102,7 @@ void Register(ExtensionLoader &loader, const char *description, std::vector<std:
 	};
 	for (const auto &argument : arguments) {
 		add({argument});
-		if (L == Listing::Columns) {
+		if (TakesNames(L)) {
 			// (path, schema) and (path, schema, table).
 			add({argument, LogicalType::VARCHAR});
 			add({argument, LogicalType::VARCHAR, LogicalType::VARCHAR});
@@ -1015,6 +1144,21 @@ void RegisterBackupTablesFunctions(ExtensionLoader &loader) {
 		{"SELECT table_name, column_name, state, reason FROM mssql_backup_columns('/backups/sales_full.bak') "
 		 "WHERE state <> 'converted'",
 		 "SELECT column_name, sql_type, duckdb_type FROM mssql_backup_columns('/backups/sales_full.bak', 'sales', "
+		 "'orders')"});
+	Register<Listing::Indexes>(
+		loader,
+		"Lists the indexes of every table in a SQL Server backup (.bak), the system and internal ones too, one row "
+		"each, as sys.indexes and sys.index_columns give them (a heap's row included): type, unique, primary key, "
+		"unique constraint, filtered, disabled, hypothetical, the key columns with their direction, the included "
+		"columns -- read from sysidxstats and sysiscols: the copy's, which a backup taken under DDL can hold stale "
+		"(mssql_backup_tables' fuzzy_status of them says so), or the final catalog's under recovery := true, the "
+		"reliable form. is_row_key marks the index whose key spec 089 D4 matches the table's rows by in an import "
+		"built at this version (a unique clustered index, else the primary key, else a unique index; every key "
+		"column NOT NULL and read one to one); row_key_reason says why a unique index cannot be it. Optionally one "
+		"schema's or one table's. The path is one file, a glob, or a list: every family of one media set.",
+		{"SELECT table_name, index_name, type, key_columns FROM mssql_backup_indexes('/backups/sales_full.bak')",
+		 "SELECT table_name, index_name FROM mssql_backup_indexes('/backups/sales_full.bak') WHERE is_row_key",
+		 "SELECT index_name, is_unique, row_key_reason FROM mssql_backup_indexes('/backups/sales_full.bak', 'sales', "
 		 "'orders')"});
 	Register<Listing::Schemas>(
 		loader,

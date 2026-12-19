@@ -355,6 +355,32 @@ SELECT table_name, column_name, state, reason
 FROM mssql_backup_columns('/backups/sales_full.bak') WHERE state <> 'converted' OR reason IS NOT NULL;
 ```
 
+`mssql_backup_indexes(path [, schema [, table]])` lists every index of every table, one row each, as
+`sys.indexes` and `sys.index_columns` give them (a heap's row included): `schema_name`, `table_name`,
+`object_id`, `index_id`, `index_name`, `type` (`heap`, `clustered`, `nonclustered`, `xml`, `spatial`,
+`clustered columnstore`, `nonclustered columnstore`, `nonclustered hash`), `is_unique`, `is_primary_key`,
+`is_unique_constraint`, `has_filter`, `is_disabled`, `is_hypothetical`, `key_columns` (each its `column_id`,
+`name`, `duckdb_name` -- the name the scan reads it under -- and `is_descending`, in key order) and
+`included_columns` (a columnstore's columns among them, as the server lists them). `is_row_key` marks the index whose key identifies the table's rows in an import (spec 089 D4): a unique
+clustered index, else the primary key, else the unique index the rowid choice of `TYPE mssql` orders first
+-- never a filtered, disabled or hypothetical one, nor one with a key column not stored (a computed column that is
+not persisted), nullable, or of a type read rounded (`time(7)`, `datetimeoffset(7)`, `datetime2(7)`) or unlike the
+server compares it (`sql_variant`, `hierarchyid`, a CLR type); `row_key_reason` says why a unique index is not
+it. A copy taken under writes can hold a table's index rows twice (a page split while it was read): that table's
+first rows are listed and its key not picked, with the reason. A table with no such index has
+no row key: an import matches its rows by `_mssql_rid`. `is_row_key` is the key an import built at this version
+picks; one built at an earlier version can keep its own key while it is still a usable key (`keys :=` of
+`table_key_changed` below). Under `recovery := true` the indexes are the final catalog's (an index made or dropped in the backup's
+log tail). Without it they are the copy's `sysidxstats` and `sysiscols`, which a backup taken while indexes were
+being changed can hold stale -- `mssql_backup_tables` reports their `fuzzy_status` --, so `recovery := true` is
+the reliable form. Over a history, `version :=` / `as_of :=` pick the state, and `b.indexes()` is the attached
+catalog's own:
+
+```sql
+SELECT table_name, index_name, key_columns
+FROM b.indexes() WHERE is_row_key;
+```
+
 A filter on `schema_name`, `table_name` or `view_name` -- `=` a name, `IN` a list, or an `OR` of
 those -- makes the listings (and `mssql_backup_columns`) describe only the objects it names: on a
 database of thousands of tables, `WHERE table_name = 'orders'` reads the system tables but builds
@@ -374,7 +400,8 @@ stores its rows), with its `shape`, `compression`, `row_count`, and `decodable` 
 The oracle lane compares both with the server's own catalog of the same database (`sys.tables`,
 `sys.columns`, `sys.sql_modules`): per table its id, shape, partitions, rows and dates, per column
 its name, type, length, precision, scale, collation and flags, per view its definition (length and
-SHA-256), on backups made by SQL Server 2017 to 2025.
+SHA-256), on backups made by SQL Server 2017 to 2025; and `mssql_backup_indexes` with `sys.indexes` and
+`sys.index_columns`, per index its name, type, flags, key and included columns.
 
 ### System and internal tables
 
@@ -957,11 +984,12 @@ FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sa
 | `partition_switched_out` | a partition's rows moved to another table that the newer state still has (a sliding window's `SWITCH OUT`), by its old partition number |
 | `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
 | `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability |
+| `table_key_changed` | the key an import matches the table's rows by (`mssql_backup_indexes`' `is_row_key`, spec 089 D4) is on other columns in the newer state, or one of its columns has another type (the values an import holds may no longer match). `keys := MAP {object_id: [column ids]}` (the older state's object ids) gives the key an importer already matches a table by: that key is kept while a usable unique index of the newer state is on exactly its columns, though another index would be picked first there (a unique index made again, one added, a unique clustered index added beside the primary key), and the event comes only when it is no longer a key -- the newer state's pick is then the new key; an empty list (a table matched by `_mssql_rid`) has the event while the newer state has a key. `key_columns` and `old_key_columns` list the key's columns in key order, each its `column_id`, `name` and `duckdb_name` (the name the scan reads it under) -- an empty list for a table with none, NULL for every other event and for a state whose index rows a copy taken under writes holds twice (its key not judged) -- and `reason` says which index each key is. A key re-created on the same columns, or a key column renamed, is none. A table reloaded (`table_reload`) re-picks its key anyway: one recreated under a new object id, or across a history break, has no key event |
 | `view_created`, `view_dropped`, `view_renamed`, `view_definition_changed`, `view_indexed`, `view_unindexed` | with the old and new T-SQL, which the lake keeps though it cannot run it |
 
 The rows come in the order an importer applies them: the tables' reloads and drops, then each kept
-table's rename, truncation, switch and columns (renames, drops, additions, type and nullability changes),
-then the tables created, then the views. `start_version` / `end_version` take a version's number or a
+table's rename, truncation, switch, columns (renames, drops, additions, type and nullability changes) and
+key change, then the tables created, then the views. `start_version` / `end_version` take a version's number or a
 time; with neither, the default version against its full alone. One state gives no rows, not an error,
 so an importer can ask on every backup. An index rebuild, a partition `MERGE` or `SPLIT` and a switch to
 a table since dropped are no event: their pages are written anew, or their rows are gone, and the row

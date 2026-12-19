@@ -397,9 +397,9 @@ jobs:
           # The sets of every version; compare_rows.sh adds and requires the columnstore ones (QUIET_CS, every version
           # since spec 088 task 8; QUIET_GATED, 2022 and 2025: the version-gated cells) and its version-only ones
           # (QUIET_2025: vector and json; review of #712).
-          QUIET: full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full
+          QUIET: full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full keys_full
           # The full + differential pairs of overlays.txt (spec 085 PR 4c), and compare_rows.sh's OVERLAYS_CS / OVERLAYS_2025.
-          OVERLAYS: diffs_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over
+          OVERLAYS: diffs_over diffs_over_xpress page_over sparse_over clr_types_over variant_over datetime2_over xml_over keys_over
           # Spec 090 PR 4c: every CD record the scan reads is put in ROW form and written back -- a PAGE page's
           # encoded against its compression information -- and compared with the server's bytes (the writer and the
           # PAGE encoder recovery renders pages with), on every version.

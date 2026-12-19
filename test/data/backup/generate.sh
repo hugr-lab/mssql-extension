@@ -62,5 +62,7 @@ OUT="${HERE}/row_window" VERSION="${VERSION}" FIXTURES=row_window "${HERE}/../..
 # One database changed point by point under FULL recovery, a log backup at every point and a differential at some,
 # transactions open across points: the change feed's chain (spec 089 PR 1a; spec 090's chain mode reads its logs).
 OUT="${HERE}/chain" VERSION="${VERSION}" FIXTURES=chain "${HERE}/../../backup/gen/generate.sh"
+# Every index form and the keys spec 089 D4 picks, a full and a differential that changes keys (spec 089 PR 1b).
+OUT="${HERE}/keys" VERSION="${VERSION}" FIXTURES=keys "${HERE}/../../backup/gen/generate.sh"
 # Values stored off row changed every way, then a shrink (spec 085 PR 4c-3, the LOB tail).
 OUT="${HERE}/lob_changes" VERSION="${VERSION}" FIXTURES=lob_changes exec "${HERE}/../../backup/gen/generate.sh"

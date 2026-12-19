@@ -219,7 +219,8 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
   (DQ-52's open point 1, decided here). Per table, the first that applies:
   - (a) the clustered index, when it is unique;
   - (b) else the primary key, or a unique index or constraint that is not filtered or disabled;
-  - in both, only when every key column is NOT NULL (a unique index admits one NULL key, which
+  - in both, only when every key column is stored (a computed column that is not persisted has no value the
+    reader reads: PR 1b), NOT NULL (a unique index admits one NULL key, which
     `MERGE … ON t.k = s.k` never matches) and its DuckDB type holds its values one to one. The rule is
     the `TYPE mssql` path's `IsRoundTripExactForKey` (spec 077 W1, `catalog/mssql_rowid_key_choice.hpp`)
     over the reader's types: a `time(7)` or `datetimeoffset(7)` key, or a `datetime2(7)` key read as
@@ -234,8 +235,22 @@ What DQ-47, DQ-48, DQ-49 and DQ-52 decided, and this spec builds on:
     clustered columnstore with no usable unique B-tree key is keyless too: the tuple mover renumbers its
     rows (088 D3), so a compressed delta store's rows are moves.
 
-  A key change at the source (`table_key_changed`, § The change feed) re-picks the key, and that step
-  applies the table by D7's comparison, whatever the old and new kinds: the feed pairs by rid, and the
+  The key is kept (review of #816, owner 2026-12-19: kept by the reader, from the key the applier gives): a
+  table keeps the key it is matched by while the newer state has a usable candidate on exactly its column
+  ids, though (a), (b) or the rowid order would rank another first there -- a unique index made again under another index id, one added on an
+  identity column, a unique clustered index added beside the primary key change nothing, and cost no D7
+  compare. The feed judges the key the applier gives (`keys :=`, from the registry: the lake's key can be
+  older than P, keyed before it and kept since). A table it does not give is compared by each state's own pick,
+  so a caller that follows the events holds each state's pick and never misses a key's loss (a key kept from
+  P's pick alone would: kept into Q where (a) picks another, then dropped at R, with no event between Q and R).
+  A lake built anew at Q picks Q's key, one carried forward may keep an older one that is still a key -- both
+  identify the same rows.
+
+  A key change at the source (`table_key_changed`, § The change feed: the key on other columns in Q -- the
+  key given no longer a key there --, or a key column of another type, whose values the lake's need not equal) re-picks the key -- Q's pick, the event's
+  `key_columns` --, and that step
+  applies the table by D7's comparison, whatever the old and new kinds; so does every `table_reload`, which
+  has no key event of its own (PR 1b): the feed pairs by rid, and the
   lake's rows were matched by the old key. D7 matches by the new key only when the table's live rows
   hold it unique and with no NULL, which one query checks first (archived rows take no part, D3; a key
   column added in the step is NULL in them); else it matches by values (review of #802).
@@ -479,17 +494,25 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   events is not listed.
 - **`mssql_backup_indexes(name | path [, schema, table])`** and `bk.indexes()`: `sys.indexes` with
   `sys.index_columns`, for D4's key pick:
-  - the index: `index_id`, `name`, `type` (heap / clustered / nonclustered / clustered columnstore /
-    nonclustered columnstore);
-  - its flags: `is_unique`, `is_primary_key`, `is_unique_constraint`, `has_filter`, `is_disabled`;
-  - `key_columns` (column id, name, descending), `included_columns`.
+  - the index: `index_id`, `index_name`, `type` (heap / clustered / nonclustered / xml / spatial /
+    clustered columnstore / nonclustered columnstore);
+  - its flags: `is_unique`, `is_primary_key`, `is_unique_constraint`, `has_filter`, `is_disabled`,
+    `is_hypothetical`;
+  - `key_columns` (column id, name, descending), `included_columns` (column id, name);
+  - D4's pick: `is_row_key`, and `row_key_reason` for a unique index that cannot be the key. The reader
+    picks the key, so the applier and `table_key_changed` share one rule (PR 1b, `PickRowKey`).
 
-  Read from `sysidxstats` and `sysiscols`. The catalog model reads neither for indexes today (only
-  `sysiscols` for a partitioning column, `backup_catalog_model.cpp`), though both are readable raw
-  through `mssql_backup_catalog`, so the model gains them. The attached catalog shows the same through
-  `bk.indexes()`, as `bk.snapshots()` does (owner: the catalog is the primary interface).
-- **`schema_changes` events `table_key_changed`**: the key D4 would pick in Q differs from P's, with the
-  old and new key columns.
+  Read from `sysidxstats` and `sysiscols` with the bits `sys.indexes` and `sys.index_columns` read
+  (their definitions). Not with the catalog model, which every scan builds, but when asked for
+  (`ReadIndexCatalog`, PR 1b): the model reads `sysiscols` only for a partitioning column
+  (`backup_catalog_model.cpp`). The attached catalog shows the same through `bk.indexes()`, as
+  `bk.snapshots()` does (owner: the catalog is the primary interface).
+- **`schema_changes` events `table_key_changed`**: the table's key is on other columns in Q, or one of its
+  columns changed type: the key `keys :=` gives (`MAP {object_id: [column ids]}`, the applier's) kept while a
+  usable candidate of Q is on exactly its columns (D4's kept key, review of #816), else each state's pick; with the old and new key
+  columns (PR 1b: `key_columns` / `old_key_columns`, each `column_id`, `name`, `duckdb_name`, compared as sets
+  of column ids, so a renamed key column or a key re-created on the same columns is none; `changed_tables`
+  takes `keys :=` too and lists it among a table's events).
 - **`rid_moves := true`** on `table_changes`: the changed rows are paired by their values first, then
   the rest by `_mssql_rid`. So a row that moved (a heap row a REBUILD or a shrink moved, even onto a page
   another row left in the same step; a CCI tuple the tuple mover renumbered) is one move, not an update
