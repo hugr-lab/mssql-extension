@@ -549,10 +549,10 @@ statement ok
 SELECT dect_free();
 
 statement ok
-CREATE OR REPLACE TEMP TABLE case_on AS SELECT id, coalesce(w, 1) AS c1, coalesce(rate, 1) * amt AS c2, CASE WHEN id > 2 THEN i ELSE w END AS c3, coalesce(t, 2.5) AS c4, coalesce(b, 0.5) AS c5, CASE WHEN id > 3 THEN big ELSE b END AS c6, coalesce(s, 100000) AS c7, coalesce(w, '1.5') AS c8, CASE WHEN id > 1 THEN 1 ELSE w END AS c10 FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+CREATE OR REPLACE TEMP TABLE case_on AS SELECT id, coalesce(w, 1) AS c1, coalesce(rate, 1) * amt AS c2, CASE WHEN id > 2 THEN i ELSE w END AS c3, coalesce(t, 2.5) AS c4, coalesce(b, 0.5) AS c5, CASE WHEN id > 3 THEN big ELSE b END AS c6, coalesce(s, 100000) AS c7, coalesce(w, '1.5') AS c8, CASE WHEN id > 1 THEN 1 ELSE w END AS c10, CASE WHEN id > 1 THEN 1 WHEN id > 0 THEN t END AS c11, coalesce(NULL, 1, t) AS c12, coalesce(big, 0.125) AS c13, coalesce(big, -0.125) AS c14 FROM dcw.dbo.dect ORDER BY id LIMIT 10;
 
 statement ok
-CREATE OR REPLACE TEMP TABLE case_local AS SELECT id, coalesce(w, 1) AS c1, coalesce(rate, 1) * amt AS c2, CASE WHEN id > 2 THEN i ELSE w END AS c3, coalesce(t, 2.5) AS c4, coalesce(b, 0.5) AS c5, CASE WHEN id > 3 THEN big ELSE b END AS c6, coalesce(s, 100000) AS c7, coalesce(w, '1.5') AS c8, CASE WHEN id > 1 THEN 1 ELSE w END AS c10 FROM dect_local ORDER BY id LIMIT 10;
+CREATE OR REPLACE TEMP TABLE case_local AS SELECT id, coalesce(w, 1) AS c1, coalesce(rate, 1) * amt AS c2, CASE WHEN id > 2 THEN i ELSE w END AS c3, coalesce(t, 2.5) AS c4, coalesce(b, 0.5) AS c5, CASE WHEN id > 3 THEN big ELSE b END AS c6, coalesce(s, 100000) AS c7, coalesce(w, '1.5') AS c8, CASE WHEN id > 1 THEN 1 ELSE w END AS c10, CASE WHEN id > 1 THEN 1 WHEN id > 0 THEN t END AS c11, coalesce(NULL, 1, t) AS c12, coalesce(big, 0.125) AS c13, coalesce(big, -0.125) AS c14 FROM dect_local ORDER BY id LIMIT 10;
 
 query I
 SELECT count(*) FROM (SELECT * FROM case_on EXCEPT SELECT * FROM case_local);
@@ -569,10 +569,24 @@ SELECT count(*) FROM (SELECT column_name, data_type FROM duckdb_columns() WHERE 
 ----
 0
 
-query IIIIIIIII
-SELECT typeof(c1), typeof(c2), typeof(c3), typeof(c4), typeof(c5), typeof(c6), typeof(c7), typeof(c8), typeof(c10) FROM case_on LIMIT 1;
+query IIIIIIIIIIIII
+SELECT typeof(c1), typeof(c2), typeof(c3), typeof(c4), typeof(c5), typeof(c6), typeof(c7), typeof(c8), typeof(c10), typeof(c11), typeof(c12), typeof(c13), typeof(c14) FROM case_on LIMIT 1;
 ----
-DECIMAL(12,2)	DECIMAL(31,11)	DECIMAL(12,2)	DECIMAL(4,1)	DECIMAL(20,1)	DECIMAL(38,2)	INTEGER	DECIMAL(5,2)	DECIMAL(12,2)
+DECIMAL(12,2)	DECIMAL(31,11)	DECIMAL(12,2)	DECIMAL(4,1)	DECIMAL(20,1)	DECIMAL(38,2)	INTEGER	DECIMAL(5,2)	DECIMAL(12,2)	INTEGER	INTEGER	DECIMAL(38,2)	DECIMAL(38,2)
+
+# The fold's order (a CASE from its ELSE, a COALESCE from its first operand): a NULL met first -- the CASE's missing
+# ELSE, COALESCE's leading NULL -- and an integer literal combine to INTEGER, which the tinyint then takes (on main
+# they were typed from the tinyint, UTINYINT; review of #825). A decimal literal past
+# DuckDB's scale is rounded into it, half away from zero: 0.125 and -0.125 are 0.13 and -0.13 where big is NULL.
+query IIII
+SELECT c11, c12, c13, c14 FROM case_on WHERE id = 6;
+----
+1	1	0.13	-0.13
+
+query I
+SELECT list(c11 ORDER BY id) FROM case_on;
+----
+[255, 1, 1, 1, 1, 1]
 
 query IIII
 SELECT dect_sent('%TOP%COALESCE(CAST([w] AS decimal(12,2)), @p_)%') > 0, dect_sent('%TOP%CAST((COALESCE(CAST([rate] AS decimal(19,9)), @p_) * [amt]) AS decimal(31,11))%') > 0, dect_sent('%TOP%THEN CAST([i] AS decimal(12,2)) ELSE CAST([w] AS decimal(12,2)) END%') > 0, dect_sent('%TOP%COALESCE(CAST([s] AS int), @p_)%') > 0;

@@ -690,21 +690,18 @@ bool NodeWriter::UnifyExactNumerics(std::vector<Operand> &operands, Operand &res
 			operand.constant = nullptr;
 			continue;
 		}
-		// The constant in DuckDB's type, as its binder casts it (a string as StringLiteralFor reads one), exactly.
+		// The constant in DuckDB's type, as its binder casts it -- a decimal past T's scale rounded half away from zero
+		// (`coalesce(d38_0, 0.5)` is 1 there; review of #825), a string as StringLiteralFor reads one --, sent so.
 		Value value;
 		if (literal.kind == LiteralKind::STRING) {
 			if (!StringLiteralFor(ComparableKind::ExactNumeric, type, *operand.constant, value)) {
 				return false;
 			}
 		} else {
-			const auto original = literal.ToValue();
-			auto cast_value = original.DefaultTryCastAs(type, nullptr, true);
+			auto cast_value = literal.ToValue().DefaultTryCastAs(type);
 			if (!cast_value) {
+				// An overflow in DuckDB's cast: the query stays DuckDB's.
 				return Veto("constant " + literal.text + " does not fit " + type.ToString());
-			}
-			auto back = cast_value->DefaultTryCastAs(original.type(), nullptr, true);
-			if (!back || !Value::NotDistinctFrom(*back, original)) {
-				return Veto("constant " + literal.text + " is not exact in " + type.ToString());
 			}
 			value = std::move(*cast_value);
 		}

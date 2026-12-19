@@ -748,9 +748,9 @@ int main() {
 	ExpectSql("SELECT CASE WHEN id > 1 THEN 1 ELSE small END AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) CASE WHEN ([id] > @p0) THEN @p1 ELSE CAST([small] AS decimal(12,2)) END AS [c] FROM "
 			  "[dbo].[t]");
-	// The fold's order is DuckDB's (measured on 2.0.1): a CASE from its ELSE, a COALESCE from its first operand. An
-	// integer literal met first beside a NULL is INTEGER, which a tinyint met after it then takes; met after the
-	// tinyint, it takes the tinyint's UTINYINT.
+	// The fold's order is DuckDB's (measured on 2.0.1): a CASE from its ELSE, a COALESCE from its first operand. A
+	// NULL met first and an integer literal combine to INTEGER, which a tinyint met after them then takes; an integer
+	// literal met with the tinyint alone takes its UTINYINT (`coalesce(1, tiny)` is UTINYINT too).
 	ExpectSql(
 		"SELECT CASE WHEN flag THEN 1 WHEN id > 1 THEN tiny END AS c FROM t LIMIT 1",
 		"SELECT TOP (1) CASE WHEN ([flag] = 1) THEN @p1 WHEN ([id] > @p0) THEN CAST([tiny] AS int) ELSE NULL END AS "
@@ -778,6 +778,10 @@ int main() {
 	// cast to it, rounded half away from zero on both sides.
 	ExpectSql("SELECT coalesce(wide, 12345678901234567890123456789.5) AS c FROM t LIMIT 1",
 			  "SELECT TOP (1) COALESCE(CAST([wide] AS decimal(38,9)), @p0) AS [c] FROM [dbo].[t]");
+	// A literal past T's scale is cast to T as DuckDB casts it, rounded half away from zero, and sent so (review of
+	// #825).
+	ExpectSql("SELECT coalesce(wide, 0.12345678905) AS c FROM t LIMIT 1",
+			  "SELECT TOP (1) COALESCE([wide], CAST(0.1234567891 AS decimal(38,10))) AS [c] FROM [dbo].[t]", false);
 	ExpectSql("SELECT nullif(id, 0) AS c FROM t LIMIT 1", "SELECT TOP (1) NULLIF([id], @p0) AS [c] FROM [dbo].[t]");
 	// NULLIF is its first operand's type on both sides: a result column even beside a decimal. (On the 2.0 pin DuckDB's
 	// nullif is a macro its rewriter keeps local; this is the writer for a DuckDB that hands it over.)
