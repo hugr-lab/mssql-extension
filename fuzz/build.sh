@@ -291,7 +291,8 @@ fi
 
 # 5c. The backup reader (spec 085): the MTF walk and header fields, the MSSQLBAK container (chain,
 #     tail, media label, data set, resync search), the MS_XPRESS decoder, and the page index with the
-#     allocation map. DuckDB-free like the TDS layer (D15), and without zstd (fuzzed upstream: the
+#     allocation map, and the pages (backup_page: the index notes a log backup's carried pages by their headers,
+#     spec 090 C2b). DuckDB-free like the TDS layer (D15), and without zstd (fuzzed upstream: the
 #     container harness hands ZSTD blocks to a copying decoder). Not in the default TARGETS, so the
 #     per-PR fuzzing budget stays the TDS layer's: `make fuzz-backup-replay` replays their corpora,
 #     scripts/ci/leak_check.sh runs them in the Linux leak-check lane, and the weekly UBSan
@@ -305,18 +306,18 @@ BACKUP_SRCS=(
 	"${BACKUP}/backup_crypto.cpp"
 	"${BACKUP}/backup_xpress.cpp"
 	"${BACKUP}/backup_page_index.cpp"
+	"${BACKUP}/backup_page.cpp"
 	"${BACKUP}/backup_pass_search.cpp"
 	"${BACKUP}/backup_allocation.cpp"
 	"${BACKUP}/backup_record.cpp"
 )
-# The catalog reader (PR 2b): pages, records, IAM chains, the boot page (its collation lookup takes
+# The catalog reader (PR 2b): records, IAM chains, the boot page (its collation lookup takes
 # spec 091's generated tables), the system base tables, sql_variant, LOB trees, the model; and the CD
 # records (spec 086), which the system-table reader takes as the scan does (a compressed system table); and a
 # clustered columnstore's catalog (spec 088), which the model describes a CCI's rowgroups by.
 BACKUP_CATALOG_SRCS=(
 	"${BACKUP}/backup_cd_record.cpp"
 	"${BACKUP}/backup_cd_writer.cpp"
-	"${BACKUP}/backup_page.cpp"
 	"${BACKUP}/backup_boot.cpp"
 	"${BACKUP}/backup_collation.cpp"
 	"${REPO}/src/codec/code_page/code_page_tables.cpp"
