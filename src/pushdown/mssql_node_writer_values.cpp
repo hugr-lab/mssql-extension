@@ -821,6 +821,17 @@ bool NodeWriter::BindArithmeticConstant(const FunctionExpression &fn, Operand &l
 	}
 	const bool modulo = fn.FunctionName().GetIdentifierName() == "%";
 	const auto bind = [&](const Operand &peer, Operand &constant) {
+		// A string literal beside an integer DuckDB binds as that integer (`i - '5'` is INTEGER), as BindConstant types
+		// it; beside a decimal it computes in DOUBLE (`d + '0.1'` is 0.15000000000000002 for 0.05) or refuses
+		// (`d * '2'`), and `i + '5'` is ambiguous with `+(INTEGER, DATE)`, a binder error -- where the server would
+		// compute exactly in the peer's type (review of #817; measured on 2.0.1).
+		if (peer.kind == ComparableKind::ExactNumeric &&
+			constant.constant->GetExpressionClass() == ExpressionClass::CONSTANT &&
+			constant.constant->Cast<ConstantExpression>().GetLiteral().kind == LiteralKind::STRING &&
+			(peer.type.id() == LogicalTypeId::DECIMAL || fn.FunctionName().GetIdentifierName() == "+")) {
+			return Veto("string constant " + constant.constant->ToString() + " in arithmetic beside " +
+						peer.type.ToString());
+		}
 		if (!modulo && TakesItsOwnType(peer, constant)) {
 			return BindOwnTypedConstant(constant);
 		}

@@ -168,6 +168,79 @@ SELECT dect_sent('%COUNT_BIG%CAST(([qty] * @p_) AS decimal(18,2)) > CAST(([p] * 
 ----
 true
 
+# A string literal beside a decimal: DuckDB computes in DOUBLE (`d + '0.1'` is 0.15000000000000002 for 0.05); beside an
+# integer `+` is a binder error (`+(INTEGER, DATE)` ties), `-` is the integer's own type -- the server would compute
+# the first two exactly in the column's type, so they are not sent (review of #817). Statements that go whole
+# (ORDER BY ... LIMIT, an aggregate), so the writer is asked.
+statement ok
+SELECT dect_free();
+
+statement ok
+CREATE OR REPLACE TEMP TABLE str_on AS SELECT id, d + '0.1' AS v FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+query II
+SELECT typeof(v), (SELECT list((id, v) ORDER BY id) FROM str_on) IS NOT DISTINCT FROM (SELECT list((id, d + '0.1') ORDER BY id) FROM dect_local) FROM str_on LIMIT 1;
+----
+DOUBLE	true
+
+query II
+SELECT (SELECT count(*) FROM dcw.dbo.dect WHERE d + '0.1' = 0.15), (SELECT count(*) FROM dect_local WHERE d + '0.1' = 0.15);
+----
+0	0
+
+query II
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE d + '0.1' = 0.15) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE d + '0.1' = 0.15), dect_sent('%[d] + %');
+----
+true	0
+
+statement error
+SELECT i + '5' FROM dcw.dbo.dect ORDER BY id LIMIT 1;
+----
+Binder Error
+
+statement error
+SELECT i + '5' FROM dect_local ORDER BY id LIMIT 1;
+----
+Binder Error
+
+# `i - '5'` is INTEGER in DuckDB as on the server: sent.
+statement ok
+CREATE OR REPLACE TEMP TABLE str_int_on AS SELECT id, i - '5' AS v FROM dcw.dbo.dect ORDER BY id LIMIT 10;
+
+query III
+SELECT typeof(v), (SELECT list((id, v) ORDER BY id) FROM str_int_on) IS NOT DISTINCT FROM (SELECT list((id, i - '5') ORDER BY id) FROM dect_local), dect_sent('%([i] - %') > 0 FROM str_int_on LIMIT 1;
+----
+INTEGER	true	true
+
+# The scan's filters: DuckDB widens a product's factors to its width when their internal types differ; the factors go
+# as they are only where the server computes them in DuckDB's type (a column, a product cast to it) and one stays a
+# decimal (review of #817). `(i + d) * r`: the sum is one digit wider on the server, whose product would pass 38 digits
+# and round 0.00000000001 to 0 -- not sent. `CAST(qty AS DECIMAL(18,0)) * price`: two integers multiply as int on the
+# server, overflowing at 2^31 where DuckDB's DECIMAL(18,0) does not -- the casts kept.
+statement ok
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect_strip; CREATE TABLE dbo.dect_strip (id int NOT NULL PRIMARY KEY, i int NOT NULL, d decimal(15,2) NOT NULL, r decimal(21,9) NOT NULL, qty int NOT NULL, price int NOT NULL); INSERT INTO dbo.dect_strip VALUES (1, 0, 0.01, 0.000000001, 50000, 50000), (2, 1, 1.00, 1.000000000, 10, 10), (3, 0, 0.00, 5.000000000, 1, 1)');
+
+statement ok
+SELECT mssql_invalidate_cache('dcs');
+
+statement ok
+CREATE OR REPLACE TEMP TABLE dect_strip_local AS SELECT * FROM dcs.dbo.dect_strip;
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect_strip WHERE (i + d) * r > 0) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_strip_local WHERE (i + d) * r > 0);
+----
+true
+
+query I
+SELECT list(id ORDER BY id) FROM dcs.dbo.dect_strip WHERE (i + d) * r > 0;
+----
+[1, 2]
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect_strip WHERE CAST(qty AS DECIMAL(18,0)) * price > 1000000) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_strip_local WHERE CAST(qty AS DECIMAL(18,0)) * price > 1000000);
+----
+true
+
 # --- An overflow is raised on both sides: 99999999.99 squared passes DuckDB's DECIMAL(18,4) (8115 on the server, the
 # product cast to it).
 statement error
@@ -342,10 +415,18 @@ SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE big + big > 1) IS NO
 ----
 true
 
-query II
-SELECT dect_sent('%CAST(([big] * CAST([w] AS decimal(38,2))) AS decimal(38,4))%') > 0, dect_sent('%([big] + [big])%') > 0;
+# DuckDB widens a product's factors to its result's width when their internal types differ (BIGINT * DECIMAL(10,9) as
+# DECIMAL(29,0) * DECIMAL(29,9)): sent as the factors are, where the server keeps the scale with them, the product
+# cast to DuckDB's type (review of #817; with the casts the server's product would pass 38 digits).
+query I
+SELECT (SELECT list(id ORDER BY id) FROM dcs.dbo.dect WHERE b * rate > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM dect_local WHERE b * rate > 1);
 ----
-true	true
+true
+
+query III
+SELECT dect_sent('%CAST(([big] * [w]) AS decimal(38,4))%') > 0, dect_sent('%([big] + [big])%') > 0, dect_sent('%CAST(([b] * [rate]) AS decimal(29,9))%') > 0;
+----
+true	true	true
 
 # DuckDB's widening casts of integers in the scan's filters: smallint + int in INTEGER, int = bigint in BIGINT.
 statement ok
@@ -382,4 +463,4 @@ SELECT dect_sent('%[i]%* @p_%');
 0
 
 statement ok
-SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect; DROP TABLE IF EXISTS dbo.dect_ov; DROP TABLE IF EXISTS dbo.dect_huge');
+SELECT mssql_exec('dcs', 'DROP TABLE IF EXISTS dbo.dect; DROP TABLE IF EXISTS dbo.dect_ov; DROP TABLE IF EXISTS dbo.dect_huge; DROP TABLE IF EXISTS dbo.dect_strip');

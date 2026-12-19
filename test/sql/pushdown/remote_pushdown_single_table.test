@@ -436,8 +436,12 @@ EXPLAIN SELECT id FROM rp_on.dbo.rp_t WHERE amount * amount > 1 ORDER BY id LIMI
 ----
 physical_plan	<REGEX>:.*CAST\(\(\[amount\] \* \[amount\]\) AS decimal\(18,4\)\).*
 
+# Against the rows read whole: rp_off's scan sends the same cast product in its filter (review of #817).
+statement ok
+CREATE OR REPLACE TEMP TABLE rp_local AS SELECT * FROM rp_off.dbo.rp_t;
+
 query I
-SELECT (SELECT list(id ORDER BY id) FROM rp_on.dbo.rp_t WHERE amount * amount > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM rp_off.dbo.rp_t WHERE amount * amount > 1);
+SELECT (SELECT list(id ORDER BY id) FROM rp_on.dbo.rp_t WHERE amount * amount > 1) IS NOT DISTINCT FROM (SELECT list(id ORDER BY id) FROM rp_local WHERE amount * amount > 1);
 ----
 true
 
