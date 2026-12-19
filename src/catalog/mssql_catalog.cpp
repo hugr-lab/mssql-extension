@@ -1119,6 +1119,66 @@ static int32_t ParseIntOrUnknown(const std::vector<std::string> &values, size_t 
 	}
 }
 
+//! EngineEdition and ProductMajorVersion on `connection`, -1 each when unread.
+static SimpleQueryResult ReadServerProperties(tds::TdsConnection &connection, int32_t &edition, int32_t &major) {
+	edition = -1;
+	major = -1;
+	return MSSQLSimpleQuery::ExecuteWithCallback(
+		connection,
+		"SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT) AS e, "
+		"TRY_CAST(CAST(SERVERPROPERTY('ProductMajorVersion') AS NVARCHAR(16)) AS INT) AS v",
+		[&](const std::vector<std::string> &values) {
+			edition = ParseIntOrUnknown(values, 0);
+			major = ParseIntOrUnknown(values, 1);
+			return true;
+		});
+}
+
+bool MSSQLCatalog::TryReadServerProperties() {
+	if (server_properties_read_.load()) {
+		return true;
+	}
+	if (!connection_pool_ || server_properties_refused_.load()) {
+		return false;
+	}
+	// Never waited for: a read in progress -- another scan's, or a DML's EnsureServerProperties, which waits for a
+	// pool connection under this mutex -- leaves this statement unread (review).
+	std::unique_lock<std::mutex> guard(server_properties_mutex_, std::try_to_lock);
+	if (!guard.owns_lock()) {
+		return false;
+	}
+	if (server_properties_read_.load()) {
+		return true;
+	}
+	auto connection = connection_pool_->TryAcquire();
+	if (!connection) {
+		return false;
+	}
+	int32_t edition = -1;
+	int32_t major = -1;
+	SimpleQueryResult result;
+	bool answered = false;
+	try {
+		result = ReadServerProperties(*connection, edition, major);
+		answered = true;
+	} catch (...) {
+		// A broken connection: the pool's Release discards it. Unread; the next statement asks again.
+	}
+	connection_pool_->Release(std::move(connection));
+	if (answered && result.success && edition >= 0) {
+		engine_edition_ = edition;
+		product_major_version_ = major;
+		server_properties_read_ = true;
+		return true;
+	}
+	// The server refused the query (an error of its own) or has no EngineEdition: it will answer the same next
+	// time, so it is not asked again. A timeout or a lost connection is asked again.
+	if (answered && (result.success || result.error_number != 0)) {
+		server_properties_refused_ = true;
+	}
+	return false;
+}
+
 void MSSQLCatalog::EnsureServerProperties(ClientContext &context, const char *verb) {
 	if (server_properties_read_.load()) {
 		return;
@@ -1143,15 +1203,7 @@ void MSSQLCatalog::EnsureServerProperties(ClientContext &context, const char *ve
 		int32_t major = -1;
 		SimpleQueryResult result;
 		try {
-			result = MSSQLSimpleQuery::ExecuteWithCallback(
-				*connection,
-				"SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT) AS e, "
-				"TRY_CAST(CAST(SERVERPROPERTY('ProductMajorVersion') AS NVARCHAR(16)) AS INT) AS v",
-				[&](const std::vector<std::string> &values) {
-					edition = ParseIntOrUnknown(values, 0);
-					major = ParseIntOrUnknown(values, 1);
-					return true;
-				});
+			result = ReadServerProperties(*connection, edition, major);
 		} catch (...) {
 			ConnectionProvider::ReleaseConnection(context, *this, std::move(connection));
 			throw;

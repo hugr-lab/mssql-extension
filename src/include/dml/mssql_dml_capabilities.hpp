@@ -14,6 +14,8 @@
 // host test, and its keys are NOT ENFORCED. Otherwise EngineEdition and
 // ProductMajorVersion decide whether the server has IS NOT DISTINCT FROM.
 
+#include "connection/mssql_server_edition.hpp"
+
 #include <cstdint>
 
 namespace duckdb {
@@ -56,7 +58,11 @@ struct DmlCapabilities {
 	//! unreadable. An unknown value takes the INTERSECT form: correct everywhere,
 	//! only slower on 2022+.
 	static DmlCapabilities Resolve(DmlPlatform platform, int32_t engine_edition, int32_t product_major_version) {
-		if (platform == DmlPlatform::SqlServer && engine_edition == 6) {
+		const auto edition = EngineEditionOf(engine_edition);
+		// Azure SQL Database and Managed Instance have what SQL Server 2022 has, whatever version they report
+		// (mssql_server_edition.hpp: their numbers are not SQL Server's).
+		const bool azure_sql = edition == EngineEdition::SQL_DATABASE || edition == EngineEdition::MANAGED_INSTANCE;
+		if (platform == DmlPlatform::SqlServer && edition == EngineEdition::SYNAPSE) {
 			platform = DmlPlatform::Synapse;
 		}
 		DmlCapabilities caps;
@@ -68,10 +74,8 @@ struct DmlCapabilities {
 			caps.merge = true;
 			caps.stage_bulk = true;
 			caps.keyless_dml = true;
-			// Azure SQL Database (5) and Managed Instance (8) report version 12
-			// while having the operator.
-			caps.null_safe_operator = product_major_version >= 16 || engine_edition == 5 || engine_edition == 8;
-			caps.utf8_collations = product_major_version >= 15 || engine_edition == 5 || engine_edition == 8;
+			caps.null_safe_operator = product_major_version >= SQL_SERVER_2022 || azure_sql;
+			caps.utf8_collations = product_major_version >= SQL_SERVER_2019 || azure_sql;
 			break;
 		case DmlPlatform::Fabric:
 			// Per Microsoft Learn (2026-10): MERGE is GA; the BCP API (INSERT
