@@ -411,10 +411,43 @@ log backups (R§8 phase 4 stays out).
       runs over another copy, which is its recovered stage. V's stages stay as they were. A transaction open at
       V+1's end may have begun several log backups back: its records are read back through the log maps of the
       files that hold them, from its first LSN on (the oldest such is W), as D11 reads records again at their LSN.
-      No copy of them is kept across versions (097, 2026-12-18).
+      No copy of them is kept across versions (097, 2026-12-18). *Revised by C2b (owner, 2026-12-19): pass 1's held
+      records -- the open transactions' catalog rows, PFS bytes and IAM bits -- are kept in the redo stage, those of
+      a transaction that ended since dropped as the next version loads it: the log maps are kept by unit, not by
+      transaction, so reading them back from W would read the files from W again at every version. A table's rows
+      keep nothing (they read the whole path at each statement).*
     - The stages are reserved (085 D17) and evictable, as the opened file's entries are; C6 drops them too. A
       version whose predecessor's redo stage is gone is built over the nearest redo stage kept on its path, else
       from its base.
+    - *As built (C2b).* The record loop and what is done at LastLSN are two steps (`RecoveryRun`: `Redo`, then
+      `Finish`); the redo stage is the state between them, written out (`Save`) into DuckDB's buffer-managed blocks
+      (`SpilledBytes`), which the buffer manager evicts to `temp_directory` under `memory_limit` -- not the heap
+      (owner, 2026-12-19); the entry holds only their list. No thread of its own: it is written and read on the
+      statement's. A log version keeps its own; a data version keeps none (the first log version over it reads its
+      tail, once). A version's pass 1 loads the nearest stage kept on its path below it (`Load`) and reads only the
+      files after that version (`RecoveryInput::Cursor`'s first file):
+      - each page's layout (owner, `laid_out_at`, rowless) is not in the stage: it is the loading version's merged
+        map's, as a run through a map always takes it;
+      - the held records, `unundoable_` and `unbegun_` of a transaction that ended since are dropped, and the units
+        held for are those of the records kept; a split's move and a page's kept CI, noted only for a unit an open
+        transaction holds, are kept from the unit's first held record on -- the earlier version's run noted them from
+        its own first, which a transaction that ended since can make earlier (each is written with its LSN);
+      - a unit given up stays given up, and so does everything else the loop gathers (the PFS bits, the pages laid
+        out, the guarded units changed, the split moves).
+      A stage is not resumed from -- the next one down is, or the whole path is read -- when it is another plan's (a
+      print of the plan heads it), when it holds state of a page a later log backup carries (that copy is where the
+      whole path's redo goes on from, D1, and what the stage did over the older one -- a redo counted, a unit given
+      up -- would stay: in practice none, pass 1's pages being the catalog's and the IAM pages, which no data section
+      carries), or when it does not read. A stage that cannot be kept (no memory, no room in `temp_directory`) is
+      not: the version recovers all the same (review of C2b).
+      A pass split at any file equals the pass over the whole path (pass 1 and the rows' pass, on `chain`'s c00-c02
+      -- T1 open across two log backups, undone -- and on `bulk_logged`), and every version of `chain` read in path
+      order equals the same version built from its base, all 16 and their 11 tables, row for row with each row's
+      place.
+    - A TDE database's stage holds plaintext (its catalog pages, its held records), and so may `temp_directory`, as
+      step 1.5b's pages and DuckDB's own spilled data do. The stage lives in the version's entry, reached only
+      through an open that asks every level of the chain for its keys (`RequireKeysHeld`, through `base_`), so a DEK
+      rotated along the path is asked for before the stage is used (097, 2026-12-19).
     - A table is recovered for each statement that reads it, as step 1.5b recovers one: over its copies (its base's,
       and the extent stores', below), its units' records along the whole path, read once in log order through each
       file's log map, then the transactions open at the version's end undone; its pages held while the statement
@@ -966,7 +999,13 @@ log backups (R§8 phase 4 stays out).
     - a log backup's extent page store;
     - redo and undo as passes 1-2 do today, with D12's 0x1d layout and type change and the boot page;
     - W.
-  - **C2b** (4-5 d): V+1 built over V's pass-1 stage within one base (D12), and the units that leave a plan.
+  - **C2b** (4-5 d): V+1 built over V's pass-1 stage within one base (D12), and the units that leave a plan. As
+    built (2026-12-19): the redo stage in buffer-managed blocks, the held records kept in it (D12's revision); the
+    units that leave a plan need nothing of their own -- pass 1's plan is the base's catalog along one base, a
+    table's plan its version's, and each page's layout the merged map's over every unit (the REBUILDs and the shrink
+    of `chain` read through stages as from their base); a log backup's carried pages' headers kept from their
+    mapping (`PassMap::pages`, the review of #814); a cached log entry adopts its cached chain (`AdoptChain`). The
+    boot page's row goes to C4, with the fixture that changes a field the reader reads.
   - **C4, the chain oracle lane** (4 d): it grows with C2.
     - One fixture generator, `chain`, in FULL recovery: a BACKUP LOG at every case point, a differential at some.
       Log versions then also sit several log backups past their base (C2b's paths).

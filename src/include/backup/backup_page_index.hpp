@@ -22,6 +22,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_container.hpp"
 #include "backup/backup_crypto.hpp"
+#include "backup/backup_lsn.hpp"
 #include "backup/backup_mtf.hpp"
 
 #include <atomic>
@@ -110,6 +111,17 @@ public:
 };
 
 //! One data pass and where its extents lie.
+//! Spec 090 C2b (review of #814): a page a pass mapped by its headers carries, as its header names it -- what a log
+//! backup's data section (BULK_LOGGED's extents) tells of its pages without reading them again: its type, its
+//! allocation unit, its LSN (m_lsn).
+struct CarriedPage {
+	uint32_t page = 0;
+	uint16_t file = 0;
+	uint8_t type = 0;
+	uint64_t unit = 0;
+	Lsn lsn;
+};
+
 class PassMap {
 public:
 	//! The group holding `extent`, or false when the pass does not carry it.
@@ -132,9 +144,12 @@ public:
 	uint32_t number = 0;
 	//! The media family (stripe) whose stream holds it.
 	uint32_t family = 0;
+	//! Its pages as their headers name them, in pass order (zero units and pads left out): kept only when its scan
+	//! was asked to (PassHeaderScan::KeepPages; a log backup's data section).
+	std::vector<CarriedPage> pages;
 
 private:
-	friend PassMap BuildPassMap(const RandomAccess &, uint64_t, uint64_t, uint32_t);
+	friend PassMap BuildPassMap(const RandomAccess &, uint64_t, uint64_t, uint32_t, bool);
 	friend bool BuildRankedPassMap(const RandomAccess &, uint64_t, uint64_t, PassMap &, uint64_t *, bool, uint64_t,
 								   uint64_t);
 	friend bool CheckDifferentialRanks(const RandomAccess &, const PassMap &, const std::vector<const PassMap *> &,
@@ -185,9 +200,14 @@ public:
 	}
 	//! Where group `group` starts in the stream.
 	uint64_t GroupOffset(uint64_t group) const;
-	//! The groups whose bytes (`groups` × 64 KB) start at stream offset `at`; `name` for errors.
+	//! The groups whose bytes (`groups` × 64 KB) start at stream offset `at`; `name` for errors. `pages`, when given,
+	//! gets each page's header (CarriedPage), in order.
 	static void ScanGroups(const std::string &name, uint64_t at, const uint8_t *bytes, uint64_t groups,
-						   std::vector<GroupHeader> &out);
+						   std::vector<GroupHeader> &out, std::vector<CarriedPage> *pages = nullptr);
+	//! The map keeps its pages' headers (PassMap::pages): spec 090 C2b, a log backup's data section.
+	void KeepPages() {
+		keep_pages_ = true;
+	}
 	//! Groups `first_group` … in order; anything else is a FormatError.
 	void Add(uint64_t first_group, const std::vector<GroupHeader> &groups);
 	void Feed(uint64_t first_group, const uint8_t *bytes, uint64_t groups);
@@ -200,12 +220,15 @@ private:
 	std::unique_ptr<PassMapBuilder> builder_;
 	uint64_t next_group_ = 0;
 	std::vector<GroupHeader> scratch_;
+	bool keep_pages_ = false;
 };
 
 //! The pass whose MQDA data is `length` bytes at `offset` of `stream`, mapped from its pages'
 //! headers: each group's extent from its first page (every page of a group must name that extent
 //! at its own position, else a FormatError). Ranked when the order allows, runs otherwise.
-PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number);
+//! `keep_pages`: the map keeps its pages' headers (PassMap::pages).
+PassMap BuildPassMap(const RandomAccess &stream, uint64_t offset, uint64_t length, uint32_t number,
+					 bool keep_pages = false);
 
 //! Pass 1 of a full backup on one media family, mapped from its allocation pages alone (E12): the
 //! pass is one group per extent of (GAM-allocated extents, plus the extents of the allocation pages
