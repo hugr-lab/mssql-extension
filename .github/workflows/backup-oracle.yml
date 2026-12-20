@@ -336,19 +336,22 @@ jobs:
           retention-days: 3
 
   test:
-    name: Compare (SQL Server ${{ matrix.version }})
+    name: Compare (SQL Server ${{ matrix.version }}, ${{ matrix.part }})
     needs: [key, generate, build]
     # Every version is compared whatever happened to the others' generate legs (skipped when all
     # were stored, or one version failing): a version with no DONE fails its own leg, by name.
     if: ${{ always() && needs.key.outputs.enabled == 'true' && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    # 2025's leg took 50-57 minutes in December 2026 (spec 090 C4a's RECOVERY_CHAIN, 089's moves fixture, chain's
-    # versions growing), against 60; as the generate legs, 90.
-    timeout-minutes: 90
+    # Each version's comparison in four parts, a job each: reads -- mssql_backup_info and the catalog through s3:// --;
+    # rows, log and chain -- compare_rows.sh's PARTS, each on a server of its own, with the change feed and the census of
+    # log record kinds in chain's. One leg doing all four took 49-68 minutes in December 2026 (#835 raised its limit to
+    # 90); in #834's run, 2025's parts took 22, 20, 14 and 14 minutes, and the longest, 2017's reads, 27.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         version: ${{ fromJSON(needs.key.outputs.versions) }}
+        part: [reads, rows, log, chain]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -358,6 +361,7 @@ jobs:
           name: backup-oracle-duckdb
           path: cli
       - name: mssql_backup_info against RESTORE, read through s3://
+        if: ${{ matrix.part == 'reads' }}
         env:
           MSSQL_R2_ACCESS_KEY: ${{ secrets.MSSQL_R2_ACCESS_KEY }}
           MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
@@ -378,7 +382,7 @@ jobs:
       # Spec 085 PR 2b: the sets with the server's own catalog beside them (catalog_golden.sql).
       - name: mssql_backup_tables / _views against the server's catalog, read through s3://
         # Reported whatever compare_info's answer was: the two compare different things.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'reads' }}
         env:
           MSSQL_R2_ACCESS_KEY: ${{ secrets.MSSQL_R2_ACCESS_KEY }}
           MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
@@ -389,8 +393,8 @@ jobs:
             "s3://${MSSQL_R2_BUCKET_NAME}/oracle/${{ needs.key.outputs.key }}/${{ matrix.version }}"
       # Spec 085 PR 2d: every quiet full set restored on a server of its version (images.txt's, by
       # digest) and its tables compared with mssql_backup_scan through TYPE mssql (compare_rows.sh).
-      - name: mssql_backup_scan against RESTORE + TYPE mssql
-        if: ${{ !cancelled() }}
+      - name: mssql_backup_scan against RESTORE + TYPE mssql (compare_rows.sh's ${{ matrix.part }})
+        if: ${{ !cancelled() && matrix.part != 'reads' }}
         env:
           MSSQL_R2_ACCESS_KEY: ${{ secrets.MSSQL_R2_ACCESS_KEY }}
           MSSQL_R2_ACCESS_SECRET_KEY: ${{ secrets.MSSQL_R2_ACCESS_SECRET_KEY }}
@@ -406,6 +410,8 @@ jobs:
           # encoded against its compression information -- and compared with the server's bytes (the writer and the
           # PAGE encoder recovery renders pages with), on every version.
           MSSQL_TEST_BACKUP_CD_ROUNDTRIP: "1"
+          # This job's part of compare_rows.sh: the lists of the other two are emptied, QUIET's and OVERLAYS' above too.
+          PARTS: ${{ matrix.part }}
         run: |
           export AWS_ACCESS_KEY_ID="${MSSQL_R2_ACCESS_KEY}" AWS_SECRET_ACCESS_KEY="${MSSQL_R2_ACCESS_SECRET_KEY}" \
                  AWS_DEFAULT_REGION=auto AWS_ENDPOINT_URL="${MSSQL_R2_URL%/}"
@@ -426,13 +432,13 @@ jobs:
       # changed; compare_rows.sh's RECOVERY / RECOVERY_OVERLAYS, OVERLAYS and RECOVERY_CHAIN compare each state with
       # RESTORE.
       - name: The change feed over the chain and moves fixtures (compare_feed.py)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'chain' }}
         run: python3 -I test/backup/compare_feed.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"
       # Spec 090 C4 (acceptance 9): every kind of log record this version's backups hold is one
       # test/backup/log_record_kinds.txt lists with what recovery does with it (D12's census, taken again on every
       # version; test_backup_recovery checks the list against the redo's own choice). A kind not listed fails here.
       - name: The log record kinds (census_log_kinds.py)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'chain' }}
         run: python3 -I test/backup/census_log_kinds.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"
 
   # Spec 085 task 25: the committed samples read through s3:// and https:// (an S3 server of the job's

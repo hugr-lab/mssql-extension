@@ -17,6 +17,20 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 DIR="$(cd "${1:?usage: compare_rows.sh DIR}" && pwd)"
 : "${VERSION:?set VERSION (2017, 2019, 2022 or 2025)}"
 DUCKDB="${DUCKDB:-build/release/duckdb}"
+# PARTS: what this run compares, any of rows (QUIET, OVERLAYS, FUZZY, RECOVERY and their overlays: the sets restored
+# and their tables read), log (LOG_SETS: every set's log against fn_dump_dblog) and chain (RECOVERY_CHAIN: every
+# version of a history); all three by default. A part left out empties its lists, whatever they were set to -- the
+# oracle lane runs each part as a job of its own, on a server of its own.
+PARTS="${PARTS-rows log chain}"
+[ -n "${PARTS//[[:space:]]/}" ] || { echo "ERROR: PARTS is empty: nothing to compare" >&2; exit 1; }
+for part in ${PARTS}; do
+	case "${part}" in rows | log | chain) ;; *) { echo "ERROR: PARTS: '${part}' is not rows, log or chain" >&2; exit 1; } ;; esac
+done
+case " ${PARTS} " in *" rows "*) ;; *)
+	QUIET="" OVERLAYS="" FUZZY="" FUZZY_OVERLAYS="" RECOVERY="" RECOVERY_OVERLAYS="" ;;
+esac
+case " ${PARTS} " in *" log "*) ;; *) LOG_SETS="" ;; esac
+case " ${PARTS} " in *" chain "*) ;; *) RECOVERY_CHAIN="" ;; esac
 QUIET="${QUIET-full catalog_full partition_full files_full files_removed large_xpress load_base rows_full dbcs_full lob_full lob_xpress cd_full cd_xpress page_full page_xpress sparse_full names_full diffs_full clr_types_full variant_full datetime2_full xml_full undo_keys_base row_window_after page_window_after keys_full moves_full}"
 # Spec 085 PR 4c: the full + differential pairs of overlays.txt (name|full set|differential set) compared
 # too: the full restored WITH NORECOVERY, the differential WITH RECOVERY, against
