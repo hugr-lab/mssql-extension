@@ -599,8 +599,8 @@ private:
 	//! float)`), all of them at once for IN / BETWEEN, whose pairs meet the operand one at a time; a wider one
 	//! vetoes. Nothing without a DOUBLE.
 	bool CastExactToDouble(const std::vector<Operand *> &operands, const std::string &what);
-	//! IN / BETWEEN with a DOUBLE among them and a string constant: vetoed, the pairs binding the string against an
-	//! exact operand first.
+	//! IN / BETWEEN with a DOUBLE among them and a string constant: vetoed unless the first operand (IN's value,
+	//! BETWEEN's input), which the pairs bind the string against, is that DOUBLE.
 	bool CheckStringConstantsBesideDouble(const std::vector<const Operand *> &operands, const std::string &what);
 	bool WriteIn(const OperatorExpression &op, std::string &sql);
 	bool WriteBetween(const BetweenExpression &between, std::string &sql);

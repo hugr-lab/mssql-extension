@@ -909,6 +909,17 @@ int main() {
 	// DOUBLE (review): not sent.
 	ExpectVeto("SELECT id FROM t WHERE amount IN (ratio, '2.554') LIMIT 1");
 	ExpectVeto("SELECT id FROM t WHERE amount BETWEEN '2.554' AND ratio LIMIT 1");
+	// Bound against the DOUBLE -- IN's value, BETWEEN's input -- it is cast to DOUBLE as DuckDB casts it (review of
+	// #828).
+	ExpectSql("SELECT id FROM t WHERE ratio IN ('1.5', '2') LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([ratio] IN (@p0, @p1))");
+	ExpectSql("SELECT id FROM t WHERE ratio BETWEEN '1' AND '2' LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([ratio] BETWEEN @p0 AND @p1)");
+	ExpectSql("SELECT id FROM t WHERE ratio IN (amount, '1.5') LIMIT 1",
+			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE ([ratio] IN (CAST([amount] AS float), @p0))");
+	ExpectSql("SELECT id FROM t GROUP BY id HAVING avg(id) IN ('1.5', '2')",
+			  "SELECT [id] FROM [dbo].[t] GROUP BY [id] HAVING ((CAST(SUM(CAST([id] AS decimal(38,0))) AS float) / "
+			  "CAST(COUNT_BIG([id]) AS float)) IN (@p0, @p1))");
 	// A numeric one is bound only where exact: sent, cast with the rest.
 	ExpectSql("SELECT id FROM t WHERE amount IN (ratio, 2.5) LIMIT 1",
 			  "SELECT TOP (1) [id] FROM [dbo].[t] WHERE (CAST([amount] AS float) IN ([ratio], CAST(@p0 AS float)))");
