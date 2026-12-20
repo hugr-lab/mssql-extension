@@ -1247,9 +1247,11 @@ bool NodeWriter::CheckStringConstantsBesideDouble(const std::vector<const Operan
 		any_double = any_double || IsDouble(*operand);
 		any_string = any_string || (operand->constant && IsStringLiteral(*operand->constant));
 	}
-	if (any_double && any_string) {
-		// The pairs bind a string constant against the exact operand, rounding it to its scale (`'2.554'` to 2.55 for a
-		// DECIMAL(10,2)) where DuckDB casts it to the common DOUBLE (review).
+	if (any_double && any_string && !IsDouble(*operands[0])) {
+		// DuckDB casts a string constant to the common type, DOUBLE once one is among them; the pairs bind it against
+		// the first operand (IN's value, BETWEEN's input). Against an exact one it would be rounded to its scale
+		// (`'2.554'` to 2.55 for a DECIMAL(10,2)); against the DOUBLE it is DuckDB's (`ratio IN ('1.5', '2')`, review
+		// of #828).
 		return Veto("a string constant beside a DOUBLE " + what);
 	}
 	return true;

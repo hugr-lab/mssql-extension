@@ -176,5 +176,30 @@ EXPLAIN SELECT id, r * 2.0 FROM rr_on.dbo.rr_g ORDER BY id LIMIT 3;
 ----
 physical_plan	<!REGEX>:.*\[r\] \*.*
 
+# A string constant bound against a float column -- IN's value, BETWEEN's input -- is cast to DOUBLE, as DuckDB casts
+# it: sent (review of #828). Bound against a decimal it would be rounded to its scale (`'33.334'` to 33.33, equal to
+# row 3's x), where DuckDB compares in DOUBLE: not sent.
+query II
+EXPLAIN SELECT id FROM rr_on.dbo.rr_g WHERE r IN ('1.5', '2') OR r BETWEEN '0.2' AND '0.3' ORDER BY id;
+----
+physical_plan	<REGEX>:.*\[r\] IN \(@p0, @p1\).*\[r\] BETWEEN @p2 AND @p3.*
+
+query I
+SELECT id FROM rr_on.dbo.rr_g WHERE r IN ('1.5', '2') OR r BETWEEN '0.2' AND '0.3' ORDER BY id;
+----
+2
+6
+9
+
+query II
+EXPLAIN SELECT id FROM rr_on.dbo.rr_g WHERE x IN (r, '33.334') ORDER BY id;
+----
+physical_plan	<!REGEX>:.*\[x\][^,]* IN \(.*
+
+query I
+SELECT count(*) FROM rr_on.dbo.rr_g WHERE x IN (r, '33.334');
+----
+0
+
 statement ok
 SELECT mssql_exec('rr_off', 'DROP TABLE IF EXISTS dbo.rr_d1, dbo.rr_d2, dbo.rr_f, dbo.rr_g, dbo.rr_s');
