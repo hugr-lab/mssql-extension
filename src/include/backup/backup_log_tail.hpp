@@ -64,6 +64,11 @@ bool IsRowOperation(uint8_t op);
 //! load fixture, they named the table's unit on pages that hold none of its rows.
 bool IsRowContext(uint8_t context);
 
+//! fn_dblog's name of a log record's operation (LOP_INSERT_ROWS) and context (LCX_HEAP), as
+//! mssql_backup_transaction_records lists them: the codes the reader has met, another by its code in hex (LOP_0x9B).
+std::string LogOperationName(uint8_t op);
+std::string LogContextName(uint8_t context);
+
 //! One log record's header.
 struct LogRecord {
 	//! (the block's VLF sequence, its block id, the record's place in the block's slot array from 1).

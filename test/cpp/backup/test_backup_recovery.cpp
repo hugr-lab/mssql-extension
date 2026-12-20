@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -1921,6 +1922,69 @@ static void StageFailedCopyChecks() {
 			"an IAM record on a page that is not an IAM page");
 }
 
+// Spec 090 C4 (acceptance 9): test/backup/log_record_kinds.txt -- every kind of log record the oracle lane meets, and
+// what recovery does with it -- is the redo's own choice (RecordKindOf), line by line; its names are the ones
+// mssql_backup_transaction_records lists (LogOperationName / LogContextName), each a code the reader knows.
+static void RecordKindChecks() {
+	std::cout << "The log record kinds the oracle lane meets, against the redo's choice" << std::endl;
+	std::ifstream in("test/backup/log_record_kinds.txt");
+	Check(in.good(), "test/backup/log_record_kinds.txt opens");
+	auto code_of = [](const std::string &name, std::string (*name_of)(uint8_t), int &code) {
+		for (int c = 0; c < 256; c++) {
+			if (name_of(static_cast<uint8_t>(c)) == name) {
+				code = c;
+				return true;
+			}
+		}
+		return false;
+	};
+	std::string line;
+	size_t lines = 0;
+	std::set<std::pair<int, std::string>> seen;
+	while (std::getline(in, line)) {
+		if (line.empty() || line[0] == '#') {
+			continue;
+		}
+		std::vector<std::string> parts;
+		size_t at = 0;
+		for (size_t bar; (bar = line.find('|', at)) != std::string::npos; at = bar + 1) {
+			parts.push_back(line.substr(at, bar - at));
+		}
+		parts.push_back(line.substr(at));
+		Check(parts.size() == 4, "operation|context|kind|why: " + line);
+		if (parts.size() != 4) {
+			continue;
+		}
+		const std::string boot_suffix = " on 1:9";
+		std::string context = parts[1];
+		const bool on_boot_page =
+			context.size() > boot_suffix.size() &&
+			context.compare(context.size() - boot_suffix.size(), boot_suffix.size(), boot_suffix) == 0;
+		if (on_boot_page) {
+			context.resize(context.size() - boot_suffix.size());
+		}
+		int op = -1;
+		int ctx = -1;
+		Check(code_of(parts[0], LogOperationName, op) && parts[0].find("0x") == std::string::npos,
+			  "an operation the reader names: " + parts[0]);
+		Check(code_of(context, LogContextName, ctx) && context.find("0x") == std::string::npos,
+			  "a context the reader names: " + parts[1]);
+		Check(seen.insert({op * 256 + ctx, on_boot_page ? "1:9" : ""}).second, "listed once: " + line);
+		LogRecord r;
+		r.op = static_cast<uint8_t>(op);
+		r.context = static_cast<uint8_t>(ctx);
+		r.has_page = true;
+		r.file = 1;
+		r.page = on_boot_page ? 9 : 100;
+		r.has_slot = true;
+		Check(RecordKindName(RecordKindOf(r)) == parts[2], "redo takes " + parts[0] + " in " + parts[1] + " as " +
+															   RecordKindName(RecordKindOf(r)) + ", the list says " +
+															   parts[2]);
+		lines++;
+	}
+	Check(lines >= 70, "the list holds the census's kinds (" + std::to_string(lines) + ")");
+}
+
 // Spec 090 C4 (review of #824): pass 1 redoes the boot page's row -- a MODIFY_ROW on 1:9 of BOOT_PAGE_UNIT, in any
 // context -- and nothing else of that unit (the allocation pages' records are no planned unit's); a record of the row
 // it cannot apply, or one on 1:9 naming another unit, gives the boot page up (its copy read, the check after recovery
@@ -3461,6 +3525,7 @@ int main() {
 	BootPageChecks();
 	RowCountChecks();
 	RowCountBaseStageChecks();
+	RecordKindChecks();
 	MapBoundChecks();
 	KeyChecks();
 	RowCompressionChecks();

@@ -602,6 +602,19 @@ log backups (R§8 phase 4 stays out).
       stop at.
     - GAM / SGAM `SET_BITS`: not redone. Liveness takes a page's recovered PFS byte first (`PageStore::IsLive`),
       and a unit's extents come through its IAM chain, which pass 1 redoes. The lane (C4) checks this.
+    - *As built (C4a, 2026-12-20):* the census is taken again on every version by the oracle lane
+      (`census_log_kinds.py` over every set of the version's fixtures) against `test/backup/log_record_kinds.txt`,
+      which lists each kind met -- operation, context, and the boot page's row apart (`on 1:9`) -- with what the
+      redo does with it: `RecordKindOf` (`backup_recovery.hpp`), the redo loop's one choice, which
+      `test_backup_recovery` checks line by line. A kind not listed fails the lane. 77 kinds on the committed
+      fixtures (2025). Two the census above did not list, both passed over:
+      - `MODIFY_ROW` in LCX_IAM: an IAM page's header row (slot 0, the single-page slots) or its bitmap (slot 1)
+        rewritten whole -- DBCC SHRINKFILE (`chain_c05`) and ALTER DATABASE COLLATE (`bc_log_collation`). Not
+        redone: a unit's pages there come from the pages the tail laid out and the PFS bytes; the versions after
+        both compare equal to RESTORE in the lane (2022, 2025 measured locally).
+      - `SET_BITS` in LCX_PFS: bit 3 of a PFS byte (the page holds ghost records; measured on `chain_c05`: u16 @48
+        the first bit counted from the record's start, every one `32 + 8n + 3`), not the allocated bit liveness
+        reads.
     - Interior and nonclustered pages: their FORMAT_PAGE is noted (owner, LSN, `rowless`), as passes 1-2 note it
       today; the page is not laid out, and its rows are not redone. The scan reads base rowsets' leaf pages.
     - DIFF_MAP and ML_MAP pages (contexts 0x18 and 0x19), `CLEAR_GAM_BITS` among their records: not read.
@@ -1092,6 +1105,20 @@ log backups (R§8 phase 4 stays out).
     1, the boot page checked after recovery for a log version, the `boot_change` fixture, and compare_rows.sh's
     RECOVERY_CHAIN (chains.txt; compare_rows.py `--version`), the lane's first comparison of log versions with
     RESTORE, which C4a widens to `chain` and `bulk_logged`.
+  - **C4a, the lane over `chain` and `bulk_logged`** (1.5 d; owner 2026-12-20, then C3, C4b, C5, C6): compare_rows.sh's
+    RECOVERY_CHAIN takes every history of `chains.txt` (`boot_change`, `chain`, `bulk_logged`; a line is every set of
+    one history) and restores each version along the path the reader gives it (`compare_chain.py paths`:
+    `mssql_backup_snapshots`' full, differential and log backups by position -- a version of `chain` past a
+    differential is that differential and the log backups after it), each step restored as the history says it is
+    (full, differential, log); the first log backup after a differential, if RESTORE finds it too early (4326, not
+    met on 2022 or 2025), is passed over and counted, 4326 anywhere else a failure; the history must have a version
+    per set. Each version is read cold (compare_rows.py, a DuckDB of its own) against RESTORE, then all of them in
+    order in one DuckDB (`compare_chain.py warm`): each version's tables and their statuses, and each recovered
+    table's rows -- their count and the sum of their hashes --, the cold read's, and every log version whose path
+    holds a log backup before its own built over that one's stage (C2b; its DEBUG log, so the check cannot pass with
+    the stages not taken). And D12's census on every version (above; a set whose log does not read fails it, but an
+    encrypted one with no key). On 2025 and 2022 locally: `boot_change`'s 5 versions, `chain`'s 16 and
+    `bulk_logged`'s 4 equal to RESTORE, the warm reads to the cold, 3 + 4 + 1 versions built over a stage.
   - **C4, the chain oracle lane** (4 d): it grows with C2.
     - One fixture generator, `chain`, in FULL recovery: a BACKUP LOG at every case point, a differential at some.
       Log versions then also sit several log backups past their base (C2b's paths).

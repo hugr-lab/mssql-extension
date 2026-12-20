@@ -37,6 +37,19 @@ constexpr size_t RECOVERED_HEADER_BYTES = 96;
 //! chain fixture), and the allocation pages' records too (PFS, GAM, SGAM, the differential map, the file header). Pass
 //! 1 plans it (PlanCatalogRecovery) for the boot page's row alone (IsBootPageRecord).
 constexpr uint64_t BOOT_PAGE_UNIT = 99ull << 16;
+//! Spec 090 C4 (D12's census): what the redo does with a record of a unit it recovers, by the record's operation and
+//! context (and its page: the boot page's). `Redone`: applied to its page (D2's row operations on the rows' contexts,
+//! D12's bulk operation page and page headers); `Pfs` / `Iam`: a PFS byte, an IAM page's bits, redone for every unit
+//! (allocation); `BootPage`: the boot page's row, redone as a heap's (IsBootPageRecord, when pass 1 plans it);
+//! `Refused`: an operation of unknown effect on the unit's rows, or a row operation in a context of unknown effect --
+//! its unit unrecoverable, by name (§ Guards); `Ignored`: passed over, nothing recovery reads a table's rows from (a
+//! transaction's, a checkpoint's, an index's interior, the allocation maps the liveness rule does not read, an IAM
+//! page's rows rewritten whole: a unit's pages come from those the tail laid out and the PFS bytes; D12's census).
+//! Redo's own choice (RecoveryRun::Redo), and test/backup/log_record_kinds.txt's for every kind the oracle lane meets.
+enum class RecordKind : uint8_t { Redone, Pfs, Iam, BootPage, Refused, Ignored };
+RecordKind RecordKindOf(const LogRecord &r);
+//! "redone", "pfs", "iam", "boot page", "refused", "ignored": log_record_kinds.txt's words.
+const char *RecordKindName(RecordKind kind);
 //! The most slots a page's slot array holds (two bytes each after the header): a record naming a slot past it is
 //! refused, so a damaged tail cannot make a page of 65,536 slots.
 constexpr size_t RECOVERED_MAX_SLOTS = (8192 - 96) / 2;

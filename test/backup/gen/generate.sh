@@ -149,8 +149,8 @@
 # Writes into OUT: the backups, <set>.headeronly.txt / .labelonly.txt / .filelistonly.txt, sets.txt
 # (one line per backup set: name|file[,file] -- what test/backup/compare_info.py reads), positions.txt (name|n: a set
 # read by its position in files of several, spec 101; its HEADERONLY / FILELISTONLY taken WITH FILE = n),
-# chains.txt (name|set,set,...: a full and the log backups after it in order, whose log versions compare_rows.sh's
-# RECOVERY_CHAIN restores one by one, spec 090 C4) and server.txt (the server's version). What a version lacks is not generated: MS_XPRESS is asked for
+# chains.txt (name|set,set,...: every set of one history -- a full, its differentials and log backups --, whose
+# versions compare_rows.sh's RECOVERY_CHAIN restores one by one along the reader's paths, spec 090 C4) and server.txt (the server's version). What a version lacks is not generated: MS_XPRESS is asked for
 # by name from 2022 (before, plain WITH COMPRESSION, the same algorithm), ZSTD from 2025.
 #
 # It starts a container of its own (CONTAINER, default mssql-bak-gen; refused if one of that name
@@ -310,7 +310,7 @@ sets=()
 extras=()
 overlays=()	# name|full set|differential set: what compare_rows restores as a pair
 positions=()	# name|n: a set other than its files' first (spec 101: RESTORE's FILE = n), positions.txt
-chains=()	# name|set,set,...: a full and its log backups in order, chains.txt (spec 090 C4)
+chains=()	# name|set,set,...: every set of one history, chains.txt (spec 090 C4)
 # Spec 101 parts 4 and 5: $2's transaction held open in the background ($1_open.sql: 400 rows inserted into dbo.wide and
 # 40 updated, then waiting), $1_backup.sql run while it waits, then the transaction let roll back; its program's output
 # to a log in /tmp, shown when it did not run.
@@ -545,15 +545,19 @@ for fixture in ${FIXTURES}; do
 			run_sql "chain_${point}.sql" || chain_failed "${point}"
 		done
 		sets+=("chain_c00_full|chain_c00_full.bak")
+		members="chain_c00_full"	# spec 090 C4: every set one history, its versions compared with RESTORE
 		for point in c00 c01 c02 c03 c04 c05 c06 c07 c08 c09 c10; do
 			case "${point}" in
 			c03 | c06 | c09 | c10)
 				sets+=("chain_${point}_diff|chain_${point}_diff.bak")
 				overlays+=("chain_${point}_over|chain_c00_full|chain_${point}_diff")
+				members="${members},chain_${point}_diff"
 				;;
 			esac
 			sets+=("chain_${point}_log|chain_${point}_log.trn")
+			members="${members},chain_${point}_log"
 		done
+		chains+=("chain|${members}")
 		;;
 	chain_open_ddl)
 		# Spec 090 (row counts, roborev job 3045 on #827): a transaction that changes sysrowsets (two REBUILDs, a
@@ -1290,6 +1294,7 @@ for fixture in ${FIXTURES}; do
 			exit 1
 		fi
 		sets+=("bl_full|bl_full.bak" "bl_log_bulk_copy|bl_log_bulk_copy.trn" "bl_log_bulk|bl_log_bulk.trn" "bl_log|bl_log.trn")
+		chains+=("bulk_logged|bl_full,bl_log_bulk_copy,bl_log_bulk,bl_log")	# spec 090 C4: a copy-only log beside the path
 		;;
 	boot_change)
 		# Spec 090 C4: log backups across ALTER DATABASE's changes of the boot page's fields. Each log backup's trailer
