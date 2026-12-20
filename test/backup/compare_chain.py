@@ -15,7 +15,9 @@ warm: every version of the files read twice -- each in a DuckDB of its own (cold
 of them in order in one DuckDB (warm: a log version whose path holds a log backup before its own built over that
 version's redo stage, spec 090 C2b) -- with recovery := true: each version's tables and their statuses, and each
 recovered table's rows (their count and the sum of their hashes), the same both ways, and every such log version
-built over a stage in the warm read (its DEBUG log). compare_rows.py compares the cold read with RESTORE. Exits 1
+built over a stage in the warm read (its DEBUG log, version by version; the path's log backups counted by their
+backup sets, a striped one's families one), but one whose own log backup carries pages (a minimally logged
+operation's extents), which may be built from its base. compare_rows.py compares the cold read with RESTORE. Exits 1
 on any difference or failure.
 """
 import argparse
@@ -161,16 +163,70 @@ def warm(args):
             sys.exit(f"compare_chain: version {k}, cold:\n{rows}")
         for r in (r[0] for r in rows):
             cold[(r["version"], r["s"], r["t"])] = (r["n"], r["h"])
-    # Warm: every version in order in one DuckDB -- listed (pass 1 built there), then its tables' rows; the log versions
-    # whose path holds a log backup before their own (built over that one's stage) counted from the DEBUG log.
-    ok, paths = run(args.duckdb, [f"SELECT snapshot_id, len(log_files) AS logs FROM mssql_backup_snapshots({listing}) "
+    # Warm: every version in order in one DuckDB -- listed (pass 1 built there), then its tables' rows. The log versions
+    # whose path holds a log backup before their own -- two log backups or more by their backup sets (a striped one's
+    # families are one) -- are built over that one's stage, but one whose own log backup carries pages: each such
+    # version's log backup named by the DEBUG log (review of #830: a total would let a version built twice hide one
+    # built from its base).
+    ok, paths = run(args.duckdb, [f"SELECT snapshot_id, log_files, log_positions FROM mssql_backup_snapshots({listing}) "
                                   "ORDER BY snapshot_id"])
     if not ok:
         sys.exit(f"compare_chain: the versions' paths:\n{paths}")
-    over_stage = sum(1 for v in paths[0] if (v["logs"] or 0) >= 2)
+    # Each version's log steps as backup sets: a striped log backup's families side by side at one position, read
+    # whole (one family alone does not read); a file of several sets by its positions. Each set's GUID, and whether it
+    # holds a minimally logged operation (SET_BITS in the bulk-changed map): such a log backup carries its extents and
+    # their interval's allocation pages, which a stage below it read as they were -- its version may be built from its
+    # base or a lower stage (OpenedBackup's carried-pages rule, review of #820), so it is not expected over the one
+    # before it (097's c12, 2026-12-20).
+    known = {}  # (files, position) -> (guid, carrying)
+
+    def set_of(files, position):
+        key = (tuple(files), position)
+        if key not in known:
+            listed = "[" + ", ".join(sql_string(f) for f in files) + "]"
+            ok, rows = run(args.duckdb, [
+                f"SELECT backup_set_guid::VARCHAR AS g FROM mssql_backup_info({listed}, position := {position})",
+                f"SELECT count(*) AS n FROM mssql_backup_transaction_records({listed}, position := {position}) "
+                "WHERE operation = 'LOP_SET_BITS' AND context = 'LCX_ML_MAP'"])
+            known[key] = (rows[0][0]["g"], rows[1][0]["n"] > 0) if ok and rows[0] else (None, False)
+        return known[key]
+
+    def sets_of(v):
+        """The version's log steps as (guid, carrying, first file) in path order, one per backup set."""
+        named = list(zip(v["log_files"] or [], v["log_positions"] or []))
+        out, i = [], 0
+        while i < len(named):
+            found = None
+            j = i + 1
+            while j <= len(named) and named[j - 1][1] == named[i][1]:
+                guid, carrying = set_of([f for f, _ in named[i:j]], named[i][1])
+                if guid:
+                    found = (guid, carrying, named[i][0])
+                    break
+                j += 1
+            if not found:
+                sys.exit(f"compare_chain: version {v['snapshot_id']}'s log backup at {named[i][0]} does not read as a "
+                         "backup set (no backup_set_guid)")
+            out.append(found)
+            i = j
+        return out
+
+    # A version's own log backup's first family (the name its build logs) -> the versions expected over a stage. By
+    # file name: log backups appended to one file at several positions would share it (the message names the file
+    # alone); no history of the lane holds such.
+    expected = {}
+    for v in paths[0]:
+        guids = []
+        for guid, carrying, first in sets_of(v):
+            if not guids or guids[-1][0] != guid:
+                guids.append((guid, carrying, first))
+        if len(guids) >= 2 and not guids[-1][1]:
+            name = os.path.basename(guids[-1][2])
+            expected[name] = expected.get(name, 0) + 1
     statements = [listing_of(listing, k) for k in versions] + digests_of(args.duckdb, listing, tables_of, versions)
-    statements.append("SELECT count(*) AS n FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' "
-                      "AND message LIKE '%recovered over the redo stage of%'")
+    statements.append("SELECT regexp_extract(message, '\"([^\"]*)\" recovered over the redo stage of', 1) AS f, "
+                      "count(*) AS n FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' "
+                      "AND message LIKE '%recovered over the redo stage of%' GROUP BY ALL")
     ok, results = run(args.duckdb, statements, logged=True)
     if not ok:
         sys.exit(f"compare_chain: the versions in order, warm:\n{results}")
@@ -184,10 +240,15 @@ def warm(args):
         if cold.get(key) != (r["n"], r["h"]):
             failures.append(f"version {key[0]} {key[1]}.{key[2]}: warm {r['n']} rows, cold "
                             f"{cold.get(key, ('none',))[0]} rows, or other rows")
-    resumed = results[-1][0]["n"]
-    if resumed < over_stage:
-        failures.append(f"{resumed} versions built over a redo stage in the warm read, of the {over_stage} whose path "
-                        "holds a log backup before their own (the warm read did not take the stages)")
+    built = {}
+    for r in results[-1]:
+        built[os.path.basename(r["f"])] = built.get(os.path.basename(r["f"]), 0) + r["n"]
+    for name, n in sorted(expected.items()):
+        if built.get(name, 0) < n:
+            failures.append(f"the version over {name} was not built over a redo stage in the warm read "
+                            f"({built.get(name, 0)} of {n})")
+    resumed = sum(min(built.get(name, 0), n) for name, n in expected.items())
+    over_stage = sum(expected.values())
     tables = sum(len(t) for t in tables_of.values())
     for f in failures:
         print(f"  DIFF {f}")

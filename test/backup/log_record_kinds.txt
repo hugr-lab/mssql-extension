@@ -68,12 +68,14 @@ LOP_INSERT_ROWS|LCX_INDEX_INTERIOR|ignored|an index's interior key
 LOP_DELETE_ROWS|LCX_INDEX_INTERIOR|ignored|an index's interior key
 LOP_MODIFY_ROW|LCX_INDEX_INTERIOR|ignored|an index's interior key
 LOP_DELETE_SPLIT|LCX_INDEX_LEAF|ignored|a nonclustered index's split
+LOP_DELETE_SPLIT|LCX_INDEX_INTERIOR|ignored|an index interior page's split (the oracle lane's load and fuzzy fixtures, 2017 - 2025)
 LOP_EXPUNGE_ROWS|LCX_INDEX_LEAF|ignored|a nonclustered index's ghost removed
 LOP_MODIFY_HEADER|LCX_INDEX_LEAF|ignored|a nonclustered index page's header
 LOP_MODIFY_HEADER|LCX_INDEX_INTERIOR|ignored|an index interior page's header
 LOP_INSYSXACT|LCX_INDEX_LEAF|ignored|a system transaction's marker
 LOP_INSYSXACT|LCX_INDEX_INTERIOR|ignored|a system transaction's marker
 LOP_INSYSXACT|LCX_UNLINKED_REORG_PAGE|ignored|DBCC SHRINKFILE's page moves (chain_c05; the moved page's own records come with it)
+LOP_MODIFY_ROW|LCX_SCHEMA_VERSION|ignored|a rowset's schema version on a page of its unit, no row of the table (D2's ignored contexts; the lane's load and fuzzy fixtures, 2017 - 2025)
 #
 # Allocation: a PFS byte and an IAM page's bits redone for every unit (liveness, a unit's extents); the rest not read.
 LOP_MODIFY_ROW|LCX_PFS|pfs|a page allocated or freed: its PFS byte (PageStore::IsLive)
@@ -95,3 +97,15 @@ LOP_FILE_HDR_MODIFY|LCX_FILE_HEADER|ignored|the file's size (D12: a lower bound 
 LOP_MODIFY_ROW|LCX_BOOT_PAGE on 1:9|boot page|an ALTER DATABASE's name, level or collation, a checkpoint's fields
 LOP_MODIFY_ROW|LCX_BOOT_PAGE_CKPT on 1:9|boot page|a checkpoint's LSNs (offsets 336, 500)
 LOP_MODIFY_ROW|LCX_OBJECT_ID on 1:9|boot page|the next object id (offset 736)
+#
+# TDE's encryption scan (spec 101 part 5; measured on tde_tail, 2025 -- not in the lane, whose fixtures hold no key).
+LOP_ENCRYPT_PAGE|LCX_HEAP|ignored|a data page written encrypted, its rows as they were -- tde_tail's tables are clustered: LCX_HEAP here by the page's type (IsIgnoredOnRows)
+LOP_ENCRYPT_PAGE|LCX_INDEX_LEAF|ignored|an index page written encrypted
+LOP_ENCRYPT_PAGE|LCX_INDEX_INTERIOR|ignored|an index interior page written encrypted
+LOP_ENCRYPT_PAGE|LCX_IAM|ignored|an IAM page written encrypted, its bits as they were
+LOP_ENCRYPT_PAGE|LCX_PFS|ignored|a PFS page written encrypted, its bytes as they were
+LOP_ENCRYPT_PAGE|LCX_GAM|ignored|a GAM page written encrypted
+LOP_ENCRYPT_PAGE|LCX_SGAM|ignored|an SGAM page written encrypted
+LOP_ENCRYPT_PAGE|LCX_DIFF_MAP|ignored|the differential map written encrypted
+LOP_ENCRYPT_PAGE|LCX_ML_MAP|ignored|the bulk-changed map written encrypted
+LOP_FORMAT_PAGE|LCX_ENCRYPT_UNALLOC_PAGE|refused|an unallocated page written encrypted: allocation unit 0, no table's (674 on tde_tail), so no planned unit's -- a planned unit's would be refused by name
