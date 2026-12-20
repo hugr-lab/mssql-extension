@@ -851,11 +851,12 @@ struct OpenedCatalog {
 //! through the statement's files. FormatError naming the backup otherwise.
 //! `with_model` false stops after the bootstrap tables (the model left empty): what a reader of the
 //! base tables needs. `scope`: the tables and views the model is built for (task 16e). An attached
-//! backup's is its own model, built at its ATTACH (`with_model` and `scope` do not apply).
+//! backup's is its own model, built at its ATTACH (`with_model` and `scope` do not apply). Spec 090 C3: `logs`, a log
+//! version's path after its full and differential, from a history the caller read (not with `at`'s version).
 std::unique_ptr<OpenedCatalog> OpenBackupCatalog(ClientContext &context, const std::vector<std::string> &paths,
 												 bool with_model = true, const CatalogScope &scope = CatalogScope(),
 												 const std::vector<std::string> &diff = std::vector<std::string>(),
-												 const BackupAt &at = BackupAt());
+												 const BackupAt &at = BackupAt(), const LogSteps &logs = LogSteps());
 //! The catalog of `attached` for one statement: its files opened again and checked, its model.
 std::unique_ptr<OpenedCatalog> OpenAttachedCatalog(ClientContext &context, const AttachedBackup &attached);
 //! Spec 097 D2: an attached backup -- `name` as the call names it -- whose layout is `strict` (`given`: its ATTACH

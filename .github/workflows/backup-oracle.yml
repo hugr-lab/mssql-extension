@@ -420,10 +420,11 @@ jobs:
           aws s3 cp --recursive --only-show-errors "${prefix}/${run}/" "${dir}/"
           VERSION=${{ matrix.version }} DUCKDB=cli/duckdb test/backup/compare_rows.sh "${dir}"
       # Spec 089 PR 1a / 1c: the change feed over the chain and moves fixtures, DuckDB only, on the files the step above
-      # downloaded -- for every pair of their data versions the older recovered state with the row changes applied (with
-      # rid_moves := true and without; every move a preimage of the same values) equals the newer, and
-      # mssql_backup_changed_tables lists every table that changed; compare_rows.sh's RECOVERY / RECOVERY_OVERLAYS and
-      # OVERLAYS compare each state with RESTORE.
+      # downloaded -- for every pair of their versions (chain's log versions too since spec 090 C3, and chain_fulls' and
+      # bulk_logged's) the older recovered state with the row changes applied (with rid_moves := true and without; every
+      # move a preimage of the same values) equals the newer, and mssql_backup_changed_tables lists every table that
+      # changed; compare_rows.sh's RECOVERY / RECOVERY_OVERLAYS, OVERLAYS and RECOVERY_CHAIN compare each state with
+      # RESTORE.
       - name: The change feed over the chain and moves fixtures (compare_feed.py)
         if: ${{ !cancelled() }}
         run: python3 -I test/backup/compare_feed.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"

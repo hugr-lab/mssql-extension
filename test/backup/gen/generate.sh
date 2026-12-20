@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -26,7 +26,10 @@
 # generate.sh); boot_change.sql, log backups across ALTER DATABASE's changes of the boot page's fields -- a
 # compatibility level, a name, a collation, then the name and the level back (spec 090 C4: bc_full, bc_log_level,
 # bc_log_name, bc_log_collation, bc_log_back, chained in chains.txt; committed under test/data/backup/boot_change, made by
-# its generate.sh); sets.sql, files holding several backup sets, appended with NOINIT (spec 101 part 1: plain, compressed,
+# its generate.sh); chain_fulls.sql + chain_fulls_t.sql + chain_fulls_f2.sql, a log chain across two fulls, a
+# transaction open across the second, a differential over it (spec 090 C3: cf_full1, cf_log1, cf_log2, cf_full2, cf_log3,
+# cf_diff2, cf_log4, chained in chains.txt; committed under test/data/backup/chain_fulls, made by its generate.sh);
+# sets.sql, files holding several backup sets, appended with NOINIT (spec 101 part 1: plain, compressed,
 # striped and, on 2025, ZSTD media, each set by its position -- positions.txt --, the pairs as sets_*_over; committed
 # under test/data/backup/sets, made by its generate.sh); sets_many.sql, 260 log backups in one file, more sets than its
 # last SFMB lists (sets 1, 9 and 260 compared; not committed);
@@ -167,7 +170,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1315,6 +1318,23 @@ for fixture in ${FIXTURES}; do
 		fi
 		sets+=("bl_full|bl_full.bak" "bl_log_bulk_copy|bl_log_bulk_copy.trn" "bl_log_bulk|bl_log_bulk.trn" "bl_log|bl_log.trn")
 		chains+=("bulk_logged|bl_full,bl_log_bulk_copy,bl_log_bulk,bl_log")	# spec 090 C4: a copy-only log beside the path
+		;;
+	chain_fulls)
+		# Spec 090 C3 (owner, 2026-12-20): a log chain across two fulls, T open across the second (chain_fulls.sql up
+		# to cf_log2, T in the background, chain_fulls_f2.sql from cf_full2 on; committed under test/data/backup/
+		# chain_fulls; run by default). T's output goes to /tmp, shown when a step failed.
+		cf_failed() {	# $1 = the step
+			echo "ERROR: the chain_fulls fixture failed at $1; T's log:" >&2
+			docker exec "${CONTAINER}" cat /tmp/chain_fulls_t.log >&2 || true
+			exit 1
+		}
+		run_sql chain_fulls.sql || cf_failed "its tables, cf_full1 to cf_log2"
+		docker exec -d -e SQLCMDPASSWORD "${CONTAINER}" sh -c '"$@" >/tmp/chain_fulls_t.log 2>&1' sh \
+			"${SQLCMD[@]}" -S localhost -U sa -b -i /tmp/gen/chain_fulls_t.sql
+		run_sql chain_fulls_f2.sql || cf_failed "cf_full2 to cf_log4"
+		sets+=("cf_full1|cf_full1.bak" "cf_log1|cf_log1.trn" "cf_log2|cf_log2.trn" "cf_full2|cf_full2.bak"
+			"cf_log3|cf_log3.trn" "cf_diff2|cf_diff2.bak" "cf_log4|cf_log4.trn")
+		chains+=("chain_fulls|cf_full1,cf_log1,cf_log2,cf_full2,cf_log3,cf_diff2,cf_log4")
 		;;
 	boot_change)
 		# Spec 090 C4: log backups across ALTER DATABASE's changes of the boot page's fields. Each log backup's trailer

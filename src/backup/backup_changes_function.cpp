@@ -12,18 +12,23 @@
 
 #include "backup/backup_files.hpp"
 #include "backup/backup_function_common.hpp"
+#include "backup/backup_key_secret.hpp"
 #include "backup/backup_log_truncates.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_schema_changes.hpp"
 #include "backup/backup_snapshots_function.hpp"
 #include "mssql_function_docs.hpp"
 
+#include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/object_cache.hpp"
 #include "mssql_reserved_bytes.hpp"
+
+#include <algorithm>
 
 namespace duckdb {
 namespace mssql {
@@ -222,6 +227,7 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 				old_stage = RecoverCatalog(context, *states.old_catalog, FUNCTION);
 				states.old_catalog->model = old_stage->model;
 				states.old_whole = old_stage->model;
+				states.old_watermark = old_stage->watermark;  // ReadLoggedTruncates' bound for a log version
 				old_index_store = old_stage->store.get();
 				old_index_tables = old_stage->tables.get();
 			}
@@ -486,6 +492,13 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		uint64_t default_version = 0;
 		bool attached = false;
 		const auto history = HistoryOf(context, paths, default_version, &attached);
+		if (recovery && !attached) {
+			// Spec 090 C3: files' history is read with no log version (HistoryOf); under the call's recovery its
+			// default is its latest version whatever its kind, as an attached history's with recovery is.
+			BackupHistory readable(*history);
+			readable.logs_readable = true;
+			default_version = readable.Latest().number;
+		}
 		bool strict = false;
 		bool given = false;
 		if (attached && AttachedLayout(context, paths.front(), strict, given)) {
@@ -496,12 +509,12 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			states.logged_layout = strict ? 1 : 0;	// its logs read through the attached backup's entries
 		}
 		const std::string what = std::string(function) + ": " + paths.front();
-		// Spec 090 C2a (review of #814): a history read under recovery reaches log versions by default and by time,
-		// and the change listing between log versions is C3's. Until then a bound not named by its number -- unset,
-		// or a time -- is resolved among the full and differential versions, as before log versions were read; one
-		// named by its number that is a log version is refused by name: under the call's recovery below (C3), without
-		// it by ResolveVersion, which says how to read it. The history is read as the call reads it (C2b, review of
-		// #814: a history over files is read with no recovery whatever the call's), copied only when that differs.
+		// Spec 090 C3: under the call's recovery a log version is a bound as any other -- named by its number, or the
+		// default (unset); without it a log version named by its number is refused by ResolveVersion, which says how
+		// to read it, and the default is the full or differential version before it. A time is resolved among the full
+		// and differential versions until C5 makes it a point in time. The history is read as the call reads it (C2b,
+		// review of #814: a history over files is read with no recovery whatever the call's), copied only when that
+		// differs.
 		std::unique_ptr<BackupHistory> by_number, data_only;
 		auto as_read = [&history](bool readable, std::unique_ptr<BackupHistory> &copy) -> const BackupHistory & {
 			if (history->logs_readable == readable) {
@@ -518,10 +531,10 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 			return ResolveVersion(h, &context, at, what + which);
 		};
 		const BackupAt end_at = BoundOf(end_value);
-		// Unset: the default version, or -- a log version, the latest or one snapshot_version pinned -- the full or
-		// differential version before it.
+		// Unset: the default version -- under recovery whatever it is (C3), else, when it is a log version (the latest
+		// or one snapshot_version pinned), the full or differential version before it.
 		uint64_t data_default = default_version;
-		while (data_default > 1 && history->versions[data_default - 1].IsLog()) {
+		while (!recovery && data_default > 1 && history->versions[data_default - 1].IsLog()) {
 			data_default--;
 		}
 		const uint64_t end = end_at.IsSet() ? resolve(end_at, ", end_version") : data_default;
@@ -538,16 +551,6 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				}
 			}
 		}
-		for (uint64_t bound : {start, end}) {
-			// Spec 090 C2a: a log version is readable under recovery (an ATTACH's recovery true), but the change
-			// listing between log versions is spec 090's C3 (P -> Q over redo), not built yet.
-			if (bound && history->versions[bound - 1].IsLog()) {
-				throw InvalidInputException(
-					"%s: version %llu is the state at the end of a log backup: changes between "
-					"log versions are not listed yet (spec 090 chain mode, C3)",
-					function, (unsigned long long)bound);
-			}
-		}
 		if (start > end) {
 			throw InvalidInputException("%s: start_version %llu is after end_version %llu", function,
 										(unsigned long long)start, (unsigned long long)end);
@@ -556,6 +559,34 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		states.end = Value::BIGINT(static_cast<int64_t>(end));
 		for (uint64_t v = start + 1; v <= end; v++) {
 			states.history_break = states.history_break || history->versions[v - 1].history_break;
+		}
+		// Spec 090 C3: a step to or from a log version, or across fulls, reads the pages it wrote from the history's
+		// log backups (FindStepWritten, once the older state's W is known), on the newer state's recovery fork.
+		if (recovery && start && start != end && !states.history_break) {
+			const auto &older = history->versions[start - 1];
+			const auto &newer = history->versions[end - 1];
+			states.by_logs = older.IsLog() || newer.IsLog() || older.full != newer.full;
+			if (states.by_logs) {
+				const size_t last = newer.IsLog()			 ? newer.logs.back()
+									: newer.IsDifferential() ? newer.diff
+															 : newer.full;
+				const Guid &fork = history->backups[last].set.recovery_fork_id;
+				for (const auto &b : history->backups) {
+					if (b.set.kind == BackupKind::Log && b.set.recovery_fork_id.bytes == fork.bytes) {
+						states.step_logs.push_back({b.paths, b.position, b.set.first_lsn, b.set.last_lsn,
+													b.set.backup_set_guid, b.set.has_bulk_logged_data});
+					}
+				}
+				// By first LSN, the longer of two that start together first (a copy-only log backup beside the one
+				// on the path is passed over then).
+				std::sort(states.step_logs.begin(), states.step_logs.end(),
+						  [](const TwoStates::StepLog &a, const TwoStates::StepLog &b) {
+							  if (!(a.first <= b.first && b.first <= a.first)) {
+								  return !(b.first <= a.first);
+							  }
+							  return !(a.last <= b.last);
+						  });
+			}
 		}
 		auto open = [&](uint64_t number) {
 			if (attached) {
@@ -589,8 +620,13 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 				diff = history->backups[v.diff].paths;
 				sets.diff_position = history->backups[v.diff].position;
 			}
+			// Spec 090 C3: a log version, its path's log backups after them (read under recovery only: resolved above).
+			LogSteps logs;
+			for (size_t step : v.logs) {
+				logs.push_back({history->backups[step].paths, history->backups[step].position});
+			}
 			std::shared_ptr<OpenedCatalog> catalog(
-				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets).release());
+				OpenBackupCatalog(context, full, true, CatalogScope(), diff, sets, logs).release());
 			CheckVersionFiles(*catalog->opened.backup, *history, v, "the backups \"" + paths.front() + "\"", false);
 			return catalog;
 		};
@@ -611,15 +647,30 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 		// state's end), the later data backups' tails. A gap in them leaves a TRUNCATE there to the units (Truncated).
 		// Of the newer state's database and recovery fork only (review of #823): a restore to a point leaves the
 		// abandoned fork's later logs over the same LSNs, their transaction ids again from the restore point.
-		const Lsn after = history->Last(history->versions[start - 1]).set.last_lsn;
+		// Spec 090 C3 (review): an older log version's transactions open at its end may have begun in an earlier
+		// backup of its path, whose records from its base's tail on hold the BEGIN of every one open at it
+		// (RecoveredBackup::watermark): its path's backups are taken too -- not another backup ending before its
+		// LastLSN (a copy-only log beside the path), which the path covers --, and ReadLoggedTruncates leaves out
+		// those ending before its W, known once it is recovered (logged_to_watermark).
+		const auto &older = history->versions[start - 1];
+		const Lsn after = history->Last(older).set.last_lsn;
+		std::vector<bool> on_path(history->backups.size(), false);
+		if (older.IsLog()) {
+			on_path[older.IsDifferential() ? older.diff : older.full] = true;
+			for (size_t step : older.logs) {
+				on_path[step] = true;
+			}
+		}
+		states.logged_to_watermark = older.IsLog();
 		const auto &upto_set = history->Last(history->versions[end - 1]).set;
 		const Lsn upto = upto_set.last_lsn;
-		for (const auto &b : history->backups) {
+		for (size_t i = 0; i < history->backups.size(); i++) {
+			const auto &b = history->backups[i];
 			if (b.set.recovery_fork_id.bytes != upto_set.recovery_fork_id.bytes ||
 				b.set.family_guid.bytes != upto_set.family_guid.bytes) {
 				continue;
 			}
-			if (after <= b.set.last_lsn && !(upto <= b.set.first_lsn)) {
+			if ((on_path[i] || after <= b.set.last_lsn) && !(upto <= b.set.first_lsn)) {
 				TwoStates::LoggedSet set;
 				set.paths = b.paths;
 				set.position = b.position;
@@ -638,13 +689,18 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 	// full.
 	const auto &old_backup = *states.old_catalog->opened.backup;
 	const auto &new_backup = *states.new_catalog->opened.backup;
-	// A log version at either bound is refused by name after resolution (above) until spec 090's C3 lists changes
-	// between log versions: its own W (RecoveredBackup::watermark, C2a) is where its state's changes start, not its
-	// backup's TailStart.
+	// Without recovery: the copies as read, from the start of the older state's last backup's tail. Under it the caller
+	// puts in the older state's recovered W (RecoveredBackup::watermark; a log version's over its path, C2a).
 	states.old_watermark = old_backup.Headers().Set().TailStart();
-	const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
-	states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==
-												old_full.Headers().Set().backup_set_guid.bytes;
+	states.new_last = new_backup.Headers().Set().last_lsn;
+	// Two data versions: whether the newer is a differential over the older's full (its own pages then the ones that
+	// may have changed). A log version's base is the version below it on its path, not a full: a step with one is
+	// read from the log backups (by_logs), else every page compared.
+	if (!old_backup.IsLogVersion() && !new_backup.IsLogVersion()) {
+		const auto &old_full = old_backup.Base() ? *old_backup.Base() : old_backup;
+		states.same_full = new_backup.Base() && new_backup.Base()->Headers().Set().backup_set_guid.bytes ==
+													old_full.Headers().Set().backup_set_guid.bytes;
+	}
 	return states;
 }
 
@@ -656,15 +712,176 @@ std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &contex
 	std::vector<shared_ptr<CachedTruncates>> held;
 	std::vector<const BackupTruncates *> logs;
 	for (const auto &set : states.logged_sets) {
+		if (states.logged_to_watermark && !(states.old_watermark <= set.last)) {
+			continue;  // ends before the older log version's W: no BEGIN of a transaction open at it (spec 090 C3)
+		}
 		auto found = TruncatesOf(context, set.paths, set.position, states.logged_layout, function);
 		if (found) {
 			logs.push_back(&found->truncates);
 			held.push_back(std::move(found));
 		}
 	}
+	DUCKDB_LOG_DEBUG(context, "%s: the TRUNCATEs between the states read from %llu backups' logs", function,
+					 (unsigned long long)held.size());
 	return std::make_shared<LoggedTruncates>(
 		LoggedTruncates::Merge(logs, states.old_catalog->opened.backup->Headers().Set().last_lsn,
 							   states.new_catalog->opened.backup->Headers().Set().last_lsn));
+}
+
+// Spec 090 C3: the contexts of records that write no page of the unit they name -- the allocation maps (GAM, SGAM, IAM,
+// PFS, the differential and bulk-changed maps), the boot page's, the file header's, diagnostics.
+static bool WritesNoPageOfItsUnit(uint8_t context) {
+	switch (context) {
+	case 0x07:	// LCX_DIAGNOSTICS
+	case 0x08:	// LCX_GAM
+	case 0x09:	// LCX_SGAM
+	case 0x0a:	// LCX_IAM
+	case 0x0b:	// LCX_PFS
+	case 0x0d:	// LCX_OBJECT_ID (the boot page's next object id)
+	case 0x11:	// LCX_FILE_HEADER
+	case 0x14:	// LCX_BOOT_PAGE
+	case 0x17:	// LCX_BOOT_PAGE_CKPT
+	case 0x18:	// LCX_DIFF_MAP
+	case 0x19:	// LCX_ML_MAP
+		return true;
+	default:
+		return false;
+	}
+}
+
+void FindStepWritten(ClientContext &context, TwoStates &states, const Lsn &watermark) {
+	if (!states.by_logs || states.written) {
+		return;
+	}
+	auto less = [](const Lsn &a, const Lsn &b) { return !(b <= a); };
+	// The log backups covering [W, the newer state's LastLSN), each starting where the ones before it reached; a hole
+	// (a log backup missing from the files) leaves the step's pages unknown.
+	std::vector<const TwoStates::StepLog *> chosen;
+	Lsn reached = watermark;
+	for (const auto &l : states.step_logs) {
+		if (!less(reached, states.new_last)) {
+			break;
+		}
+		if (!less(reached, l.last)) {
+			continue;  // ends where the range is already covered (a copy-only log backup beside the path, say)
+		}
+		if (less(reached, l.first)) {
+			break;	// a hole
+		}
+		chosen.push_back(&l);
+		reached = l.last;
+	}
+	if (less(reached, states.new_last)) {
+		DUCKDB_LOG_DEBUG(context,
+						 "mssql_backup: the step's pages not read from its log backups: none of them starts at LSN %s",
+						 reached.ToDecimal().c_str());
+		return;
+	}
+	for (const TwoStates::StepLog *l : chosen) {
+		if (l->bulk) {
+			// A minimally logged operation (BULK_LOGGED): its pages' images are in the log backup's data, written by
+			// no record (E25): the step's pages not known.
+			DUCKDB_LOG_DEBUG(context,
+							 "mssql_backup: the step's pages not read from its log backups: \"%s\" holds a minimally "
+							 "logged operation (HasBulkLoggedData)",
+							 l->paths.front().c_str());
+			return;
+		}
+	}
+	// Held by the bind data a prepared statement keeps: the instance's pool, not the connection's.
+	auto written = std::make_shared<WrittenPages>();
+	written->memory.reset(new ReservedBytes(BufferManager::GetBufferManager(*context.db),
+											"the pages a step between two versions wrote (spec 090 C3)"));
+	std::unordered_map<uint64_t, std::unordered_set<uint64_t>> unit_pages;	// by_unit's, each page once per unit
+	uint64_t bytes = 0;
+	bool bulk = false;
+	try {
+		for (const TwoStates::StepLog *l : chosen) {
+			BackupAt at;
+			at.strict_layout = states.logged_layout;  // the states' layout: an attached backup's, else the call's
+			at.position = l->position;
+			at.position_given = true;
+			OpenedForStatement opened = OpenBackup(context, l->paths, std::vector<std::string>(), at);
+			if (opened.backup->Headers().Set().backup_set_guid.bytes != l->set_guid.bytes) {
+				// Not the backup the history read (a file replaced since): the step's pages unknown.
+				DUCKDB_LOG_DEBUG(context,
+								 "mssql_backup: the step's pages not read from its log backups: \"%s\" is not the "
+								 "backup set the history read",
+								 l->paths.front().c_str());
+				return;
+			}
+			BindFiles bound(opened.binding);
+			opened.backup->TailRecordsOf(context)([&](const LogRecord &r) {
+				if (!r.has_page || less(r.lsn, watermark) || !less(r.lsn, states.new_last)) {
+					return;
+				}
+				if (r.context == 0x19 && r.op == 0x07) {
+					// LOP_SET_BITS in LCX_ML_MAP: a minimally logged operation marks its extents in the bulk-changed
+					// map (a log backup's HasBulkLoggedData, above, says it too); a log backup clearing the map
+					// (LOP_CLEAR_GAM_BITS) writes no page of a unit.
+					bulk = true;
+				}
+				// A write of a page of the unit it names -- its rows, an index's pages, a bulk operation's page --,
+				// not an allocation map's that names it, nor a system transaction's marker.
+				if (WritesNoPageOfItsUnit(r.context) || r.op == 0x16) {
+					return;
+				}
+				const uint64_t key = (static_cast<uint64_t>(r.file) << 32) | r.page;
+				if (written->pages.insert(key).second) {
+					bytes += 48;
+				}
+				if (r.has_allocation_unit && unit_pages[r.allocation_unit].insert(key).second) {
+					written->by_unit[r.allocation_unit].push_back(PagePointer{r.page, r.file});
+					bytes += 48;
+				}
+				if (bytes >= written->memory->Held() + (1u << 20)) {
+					written->memory->Hold(bytes);
+				}
+			});
+			if (bulk) {
+				DUCKDB_LOG_DEBUG(context,
+								 "mssql_backup: the step's pages not read from its log backups: \"%s\" holds a "
+								 "minimally logged operation",
+								 l->paths.front().c_str());
+				return;
+			}
+		}
+		written->memory->Hold(bytes);  // inside the try: an OutOfMemoryException here falls back too
+	} catch (FileChangedError &) {
+		throw;	// a file changed under the statement: no answer from it
+	} catch (FormatError &e) {
+		// A log backup on neither version's path that does not read: the step's pages unknown, every page compared.
+		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", e.what());
+		return;
+	} catch (MissingBackupKey &e) {
+		// An encrypted one with no key (a copy-only log backup under another certificate, say) -- one ending before
+		// the older state's LastLSN: one past it refuses the call anyway, its TRUNCATEs read by ReadLoggedTruncates
+		// (TruncatesOf).
+		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s", e.what());
+		return;
+	} catch (InterruptException &) {
+		throw;
+	} catch (std::exception &e) {
+		// A typed exception, or one a read-ahead fetch's ErrorData rethrew as a plain Exception of its type (as
+		// backup_files' sweep reads it).
+		ErrorData data(e);
+		const auto type = data.Type();
+		if (type == ExceptionType::INTERRUPT || context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		if (type != ExceptionType::IO && type != ExceptionType::HTTP && type != ExceptionType::OUT_OF_MEMORY) {
+			throw;
+		}
+		// One gone or out of reach since the history was listed (a local file, or s3:// / https://), or more pages
+		// than memory_limit leaves room for (review of C3): the versions themselves may read, every page compared.
+		DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages not read from its log backups: %s",
+						 data.RawMessage().c_str());
+		return;
+	}
+	DUCKDB_LOG_DEBUG(context, "mssql_backup: the step's pages from %llu log backups: %llu pages of %llu units",
+					 (unsigned long long)chosen.size(), (unsigned long long)written->pages.size(),
+					 (unsigned long long)written->by_unit.size());
+	states.written = std::move(written);
 }
 
 void RegisterBackupChangesFunctions(ExtensionLoader &loader) {

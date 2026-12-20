@@ -150,6 +150,9 @@ struct BackupSetHeader {
 	Guid parent_fork_id;
 	Guid family_guid;
 	RecoveryModel recovery_model = RecoveryModel::Full;
+	//! HEADERONLY's HasBulkLoggedData: a log backup whose data section holds the extents of a minimally logged
+	//! operation (E25), whatever the recovery model at its end (bulk_logged's bl_log_bulk: FULL). Spec 090 C3.
+	bool has_bulk_logged_data = false;
 	//! A differential's base; zero for any other backup.
 	Lsn differential_base_lsn;
 	Guid differential_base_guid;

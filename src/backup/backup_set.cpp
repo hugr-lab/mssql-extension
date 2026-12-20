@@ -308,6 +308,9 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			set.fork_point_lsn = ReadLsn(record, 172);
 			set.parent_fork_id = ReadGuid(record, 184);
 			set.family_guid = ReadGuid(record, 224);
+			// HEADERONLY's Flags at +8 (its low 16 bits; measured on every committed sample that has the record):
+			// 0x01 HasBulkLoggedData, 0x10 HasBackupChecksums.
+			set.has_bulk_logged_data = (record.U32(8) & 0x01) != 0;
 			const uint8_t model = record.U8(244);
 			set.recovery_model = (model & 0x08)	  ? RecoveryModel::Simple
 								 : (model & 0x04) ? RecoveryModel::BulkLogged

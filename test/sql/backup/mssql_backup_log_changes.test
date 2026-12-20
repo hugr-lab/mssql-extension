@@ -1,0 +1,397 @@
+# name: test/sql/backup/mssql_backup_log_changes.test
+# description: Spec 090 C3: the change listing between log versions and across fulls -- the older recovered state with the changes between the two applied equals the newer, the step's pages read from the log backups between them
+# group: [mssql]
+#
+# The check is mssql_backup_chain_feed.test's (spec 089 § Testing): version a recovered, its rows less those
+# table_deletions(a, b) names (by _mssql_rid) and with those table_insertions(a, b) gives, equals version b recovered,
+# row for row with _mssql_rid; every row table_deletions names is one of version a's; and changed_tables lists every
+# table whose rows changed. Each recovered state is compared with RESTORE by the oracle lane (compare_rows.sh's
+# RECOVERY_CHAIN, spec 090 C4a: chain, bulk_logged and chain_fulls), so the listing carries RESTORE of a to RESTORE of
+# b. A step to or from a log version, or across fulls, reads the pages it wrote from the history's log
+# backups between W(a) and b's LastLSN (FindStepWritten, its DEBUG log below); with a log backup missing there, or one
+# holding a minimally logged operation (BULK_LOGGED: its pages written by no record), every page of b past W(a) is
+# compared, as between two fulls before.
+# No SQL Server is needed.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+SET logging_storage = 'memory';
+
+statement ok
+CALL enable_logging(level := 'debug');
+
+statement ok
+CREATE MACRO feed_check(c, t, a, b) AS TABLE
+WITH p AS (SELECT *, _mssql_rid FROM mssql_backup_scan(c, 'dbo', t, version := a)),
+	q AS (SELECT *, _mssql_rid FROM mssql_backup_scan(c, 'dbo', t, version := b)),
+	del AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM mssql_backup_table_deletions(c, 'dbo', t, start_version := a, end_version := b)),
+	ins AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM mssql_backup_table_insertions(c, 'dbo', t, start_version := a, end_version := b)),
+	applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) UNION ALL SELECT * FROM ins)
+SELECT (SELECT count(*) FROM del) AS deleted, (SELECT count(*) FROM ins) AS inserted,
+	(SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)) AS stray,
+	(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied)) AS differ
+
+# ---- chain (test/data/backup/chain, 089's: c00's full, a log backup at every point, differentials at c03 / c06 / c09 /
+# c10 / c14; 097's columnstore points c11-c14, c12 a BULK_LOGGED window): 21 versions, 15 of them log versions. Each
+# step to the next version, and steps across a base: 4 (c02's log backup over the full) to 7 (c04's over c03's
+# differential) and to 12 (c08's over c06's), 3 to 12, 1 to 16, 1 to 21.
+statement ok
+ATTACH 'test/data/backup/chain/chain_c*.[bt][ar][kn]' AS ch (TYPE mssql_backup, history true, recovery true);
+
+
+statement ok
+CREATE MACRO chain_pairs(t) AS TABLE
+SELECT 1 AS a, 2 AS b, * FROM feed_check('ch', t, 1, 2) UNION ALL SELECT 2, 3, * FROM feed_check('ch', t, 2, 3)
+UNION ALL SELECT 3, 4, * FROM feed_check('ch', t, 3, 4) UNION ALL SELECT 4, 5, * FROM feed_check('ch', t, 4, 5)
+UNION ALL SELECT 5, 6, * FROM feed_check('ch', t, 5, 6) UNION ALL SELECT 6, 7, * FROM feed_check('ch', t, 6, 7)
+UNION ALL SELECT 7, 8, * FROM feed_check('ch', t, 7, 8) UNION ALL SELECT 8, 9, * FROM feed_check('ch', t, 8, 9)
+UNION ALL SELECT 9, 10, * FROM feed_check('ch', t, 9, 10) UNION ALL SELECT 10, 11, * FROM feed_check('ch', t, 10, 11)
+UNION ALL SELECT 11, 12, * FROM feed_check('ch', t, 11, 12) UNION ALL SELECT 12, 13, * FROM feed_check('ch', t, 12, 13)
+UNION ALL SELECT 13, 14, * FROM feed_check('ch', t, 13, 14) UNION ALL SELECT 14, 15, * FROM feed_check('ch', t, 14, 15)
+UNION ALL SELECT 15, 16, * FROM feed_check('ch', t, 15, 16) UNION ALL SELECT 4, 7, * FROM feed_check('ch', t, 4, 7)
+UNION ALL SELECT 4, 12, * FROM feed_check('ch', t, 4, 12) UNION ALL SELECT 3, 12, * FROM feed_check('ch', t, 3, 12)
+UNION ALL SELECT 1, 16, * FROM feed_check('ch', t, 1, 16) UNION ALL SELECT 16, 17, * FROM feed_check('ch', t, 16, 17)
+UNION ALL SELECT 17, 18, * FROM feed_check('ch', t, 17, 18) UNION ALL SELECT 18, 19, * FROM feed_check('ch', t, 18, 19)
+UNION ALL SELECT 19, 20, * FROM feed_check('ch', t, 19, 20) UNION ALL SELECT 20, 21, * FROM feed_check('ch', t, 20, 21)
+UNION ALL SELECT 1, 21, * FROM feed_check('ch', t, 1, 21)
+
+statement ok
+CREATE TABLE chain_results (t VARCHAR, a INTEGER, b INTEGER, deleted BIGINT, inserted BIGINT, stray BIGINT, differ BIGINT);
+
+# One query per table (a statement's change functions each hold their chunks' reservations, D17). cci, a clustered
+# columnstore, is refused by the change functions until spec 089 PR 1d.
+foreach t control h h_load h_rebuild h_shrink h_slots k lob_t quiet t0_upd
+
+statement ok
+INSERT INTO chain_results SELECT '{t}', * FROM chain_pairs('{t}');
+
+endloop
+
+query III
+SELECT count(*), sum(stray), sum(differ) FROM chain_results;
+----
+250	0	0
+
+# k: T0's inserts (open at the full, committed by c01), T1's updates, deletes and inserts (open across c02 and c03,
+# committed at c04), T2's (open at c09, rolled back by c10).
+query T
+SELECT string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM chain_results WHERE t = 'k';
+----
+1-2:0/0 1-16:51/65 1-21:51/65 2-3:39/54 3-4:0/0 3-12:13/12 4-5:0/0 4-7:13/12 4-12:13/12 5-6:0/0 6-7:13/12 7-8:0/0 8-9:0/0 9-10:0/0 10-11:0/0 11-12:0/0 12-13:0/0 13-14:0/0 14-15:0/0 15-16:0/0 16-17:0/0 17-18:0/0 18-19:0/0 19-20:0/0 20-21:0/0
+
+# Every table whose rows changed in a step is one changed_tables lists for it.
+statement ok
+CREATE TABLE before_chain AS SELECT count(*) FILTER (WHERE message LIKE '%the step''s pages from%') AS n_read,
+	count(*) FILTER (WHERE message LIKE '%not read from its log backups%') AS n_unread
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+
+statement ok
+CREATE TABLE chain_listed AS
+SELECT 1 AS a, 2 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 2) WHERE row_changes
+UNION ALL SELECT 2 AS a, 3 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 2, end_version := 3) WHERE row_changes
+UNION ALL SELECT 3 AS a, 4 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 3, end_version := 4) WHERE row_changes
+UNION ALL SELECT 4 AS a, 5 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 4, end_version := 5) WHERE row_changes
+UNION ALL SELECT 5 AS a, 6 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 5, end_version := 6) WHERE row_changes
+UNION ALL SELECT 6 AS a, 7 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 6, end_version := 7) WHERE row_changes
+UNION ALL SELECT 7 AS a, 8 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 7, end_version := 8) WHERE row_changes
+UNION ALL SELECT 8 AS a, 9 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 8, end_version := 9) WHERE row_changes
+UNION ALL SELECT 9 AS a, 10 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 9, end_version := 10) WHERE row_changes
+UNION ALL SELECT 10 AS a, 11 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 10, end_version := 11) WHERE row_changes
+UNION ALL SELECT 11 AS a, 12 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 11, end_version := 12) WHERE row_changes
+UNION ALL SELECT 12 AS a, 13 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 12, end_version := 13) WHERE row_changes
+UNION ALL SELECT 13 AS a, 14 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 13, end_version := 14) WHERE row_changes
+UNION ALL SELECT 14 AS a, 15 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 14, end_version := 15) WHERE row_changes
+UNION ALL SELECT 15 AS a, 16 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 15, end_version := 16) WHERE row_changes
+UNION ALL SELECT 4 AS a, 7 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 4, end_version := 7) WHERE row_changes
+UNION ALL SELECT 4 AS a, 12 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 4, end_version := 12) WHERE row_changes
+UNION ALL SELECT 3 AS a, 12 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 3, end_version := 12) WHERE row_changes
+UNION ALL SELECT 1 AS a, 16 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 16) WHERE row_changes
+UNION ALL SELECT 16 AS a, 17 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 16, end_version := 17) WHERE row_changes
+UNION ALL SELECT 17 AS a, 18 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 17, end_version := 18) WHERE row_changes
+UNION ALL SELECT 18 AS a, 19 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 18, end_version := 19) WHERE row_changes
+UNION ALL SELECT 19 AS a, 20 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 19, end_version := 20) WHERE row_changes
+UNION ALL SELECT 20 AS a, 21 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 20, end_version := 21) WHERE row_changes
+UNION ALL SELECT 1 AS a, 21 AS b, name FROM mssql_backup_changed_tables('ch', start_version := 1, end_version := 21) WHERE row_changes
+
+# Each of those 25 steps has a log version at one end, so each read its pages from the log backups -- one DEBUG
+# message per call (review of C3: a step off the log path passes the checks above) --, but the two over c12's log
+# backup (17 to 18, 1 to 21): its BULK_LOGGED window's load (HasBulkLoggedData) compares every page past W.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%the step''s pages from%') - (SELECT n_read FROM before_chain),
+	count(*) FILTER (WHERE message LIKE '%not read from its log backups%') - (SELECT n_unread FROM before_chain)
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+----
+23	2
+
+query I
+SELECT count(*) FROM chain_results r
+WHERE (deleted > 0 OR inserted > 0) AND NOT EXISTS (SELECT 1 FROM chain_listed l WHERE l.a = r.a AND l.b = r.b AND l.name = r.t);
+----
+0
+
+# The steps' pages read from the log backups between them, not every page of the newer state (4 to 12: c02's log
+# backup through c08's).
+query T
+SELECT count(*) > 0 FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%the step''s pages from 7 log backups%';
+----
+true
+
+# The TRUNCATEs between the states (spec 089 PR 1c) are read from the backups holding the BEGIN of every transaction
+# open at the older state -- a log version's path back to its W (review of C3), not a backup beside the path: T1, open
+# at 6 (c03's log backup over c03's differential), began in c02's log backup, which is not on 6's path, and its BEGIN is
+# in the differential's tail too, so 6 to 7 reads c03's differential and c03's and c04's log backups. 7 to 8 reads
+# c04's and c05's: no transaction is open at 7, so its path's c03 differential and c03 log backup end before its W.
+statement ok
+CREATE TABLE before_truncates AS SELECT count(*) FILTER (WHERE message LIKE '%read from 3 backups%') AS three,
+	count(*) FILTER (WHERE message LIKE '%read from 2 backups%') AS two
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%TRUNCATEs between the states%';
+
+query II
+SELECT (SELECT count(*) FROM mssql_backup_changed_tables('ch', start_version := 6, end_version := 7)),
+	(SELECT count(*) FROM mssql_backup_changed_tables('ch', start_version := 7, end_version := 8));
+----
+10	21
+
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%read from 3 backups%') - (SELECT three FROM before_truncates),
+	count(*) FILTER (WHERE message LIKE '%read from 2 backups%') - (SELECT two FROM before_truncates)
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%TRUNCATEs between the states%';
+----
+1	1
+
+statement ok
+DETACH ch
+
+# ---- chain_fulls (test/backup/gen/chain_fulls.sql, SQL Server 2025's): a log chain across two fulls, T open across the
+# second. Versions: 1 cf_full1, 2 cf_log1, 3 cf_log2, 4 cf_full2, 5 cf_log3, 6 cf_diff2, 7 cf_log4.
+statement ok
+ATTACH 'test/data/backup/chain_fulls/cf_*.[bt][ar][kn]' AS cf (TYPE mssql_backup, history true, recovery true);
+
+
+query ITT
+SELECT snapshot_id, backup_type, regexp_replace(full_files[1], '.*/', '') FROM cf.snapshots() ORDER BY 1;
+----
+1	full	cf_full1.bak
+2	log	cf_full1.bak
+3	log	cf_full1.bak
+4	full	cf_full2.bak
+5	log	cf_full2.bak
+6	differential	cf_full2.bak
+7	log	cf_full2.bak
+
+# T's rows: undone in cf_full2's state (open there), committed from cf_log3 on.
+query II
+SELECT (SELECT count(*) FROM cf.dbo.k AT (VERSION => 4) WHERE id > 5000), (SELECT count(*) FROM cf.dbo.k AT (VERSION => 5) WHERE id > 5000);
+----
+0	2
+
+statement ok
+CREATE MACRO fulls_pairs(t) AS TABLE
+SELECT 1 AS a, 2 AS b, * FROM feed_check('cf', t, 1, 2) UNION ALL SELECT 1, 3, * FROM feed_check('cf', t, 1, 3)
+UNION ALL SELECT 1, 4, * FROM feed_check('cf', t, 1, 4) UNION ALL SELECT 1, 5, * FROM feed_check('cf', t, 1, 5)
+UNION ALL SELECT 1, 6, * FROM feed_check('cf', t, 1, 6) UNION ALL SELECT 1, 7, * FROM feed_check('cf', t, 1, 7)
+UNION ALL SELECT 2, 3, * FROM feed_check('cf', t, 2, 3) UNION ALL SELECT 2, 4, * FROM feed_check('cf', t, 2, 4)
+UNION ALL SELECT 2, 5, * FROM feed_check('cf', t, 2, 5) UNION ALL SELECT 2, 6, * FROM feed_check('cf', t, 2, 6)
+UNION ALL SELECT 2, 7, * FROM feed_check('cf', t, 2, 7) UNION ALL SELECT 3, 4, * FROM feed_check('cf', t, 3, 4)
+UNION ALL SELECT 3, 5, * FROM feed_check('cf', t, 3, 5) UNION ALL SELECT 3, 6, * FROM feed_check('cf', t, 3, 6)
+UNION ALL SELECT 3, 7, * FROM feed_check('cf', t, 3, 7) UNION ALL SELECT 4, 5, * FROM feed_check('cf', t, 4, 5)
+UNION ALL SELECT 4, 6, * FROM feed_check('cf', t, 4, 6) UNION ALL SELECT 4, 7, * FROM feed_check('cf', t, 4, 7)
+UNION ALL SELECT 5, 6, * FROM feed_check('cf', t, 5, 6) UNION ALL SELECT 5, 7, * FROM feed_check('cf', t, 5, 7)
+UNION ALL SELECT 6, 7, * FROM feed_check('cf', t, 6, 7)
+
+statement ok
+CREATE TABLE fulls_results (t VARCHAR, a INTEGER, b INTEGER, deleted BIGINT, inserted BIGINT, stray BIGINT, differ BIGINT);
+
+foreach t control h k lob r tr
+
+statement ok
+INSERT INTO fulls_results SELECT '{t}', * FROM fulls_pairs('{t}');
+
+endloop
+
+query III
+SELECT count(*), sum(stray), sum(differ) FROM fulls_results;
+----
+126	0	0
+
+# k across the second full: T's ten updates and two inserts undone at 4 and committed at 5; the rows updated after it
+# (60-80) and deleted at cf_diff2 (400-420).
+query T
+SELECT string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM fulls_results WHERE t = 'k';
+----
+1-2:50/70 1-3:61/70 1-4:61/70 1-5:82/93 1-6:103/93 1-7:103/93 2-3:11/0 2-4:11/0 2-5:42/33 2-6:63/33 2-7:63/33 3-4:0/0 3-5:31/33 3-6:52/33 3-7:52/33 4-5:31/33 4-6:52/33 4-7:52/33 5-6:21/0 5-7:21/0 6-7:0/0
+
+statement ok
+CREATE TABLE before_fulls AS SELECT count(*) FILTER (WHERE message LIKE '%the step''s pages from%') AS n_read,
+	count(*) FILTER (WHERE message LIKE '%not read from its log backups%') AS n_unread
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+
+statement ok
+CREATE TABLE fulls_listed AS
+SELECT 1 AS a, 2 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 1, end_version := 2) WHERE row_changes
+UNION ALL SELECT 1 AS a, 3 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 1, end_version := 3) WHERE row_changes
+UNION ALL SELECT 1 AS a, 4 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 1, end_version := 4) WHERE row_changes
+UNION ALL SELECT 1 AS a, 5 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 1, end_version := 5) WHERE row_changes
+UNION ALL SELECT 1 AS a, 6 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 1, end_version := 6) WHERE row_changes
+UNION ALL SELECT 1 AS a, 7 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 1, end_version := 7) WHERE row_changes
+UNION ALL SELECT 2 AS a, 3 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 2, end_version := 3) WHERE row_changes
+UNION ALL SELECT 2 AS a, 4 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 2, end_version := 4) WHERE row_changes
+UNION ALL SELECT 2 AS a, 5 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 2, end_version := 5) WHERE row_changes
+UNION ALL SELECT 2 AS a, 6 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 2, end_version := 6) WHERE row_changes
+UNION ALL SELECT 2 AS a, 7 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 2, end_version := 7) WHERE row_changes
+UNION ALL SELECT 3 AS a, 4 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 3, end_version := 4) WHERE row_changes
+UNION ALL SELECT 3 AS a, 5 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 3, end_version := 5) WHERE row_changes
+UNION ALL SELECT 3 AS a, 6 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 3, end_version := 6) WHERE row_changes
+UNION ALL SELECT 3 AS a, 7 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 3, end_version := 7) WHERE row_changes
+UNION ALL SELECT 4 AS a, 5 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 4, end_version := 5) WHERE row_changes
+UNION ALL SELECT 4 AS a, 6 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 4, end_version := 6) WHERE row_changes
+UNION ALL SELECT 4 AS a, 7 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 4, end_version := 7) WHERE row_changes
+UNION ALL SELECT 5 AS a, 6 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 5, end_version := 6) WHERE row_changes
+UNION ALL SELECT 5 AS a, 7 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 5, end_version := 7) WHERE row_changes
+UNION ALL SELECT 6 AS a, 7 AS b, name FROM mssql_backup_changed_tables('cf', start_version := 6, end_version := 7) WHERE row_changes
+
+# 20 of those 21 steps have a log version at one end or cross the fulls (4 to 6, cf_full2 to its differential, is two
+# data versions of one full): each read its pages from the log backups, none fell back to every page.
+query II
+SELECT count(*) FILTER (WHERE message LIKE '%the step''s pages from%') - (SELECT n_read FROM before_fulls),
+	count(*) FILTER (WHERE message LIKE '%not read from its log backups%') - (SELECT n_unread FROM before_fulls)
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+----
+20	0
+
+query I
+SELECT count(*) FROM fulls_results r
+WHERE (deleted > 0 OR inserted > 0) AND NOT EXISTS (SELECT 1 FROM fulls_listed l WHERE l.a = r.a AND l.b = r.b AND l.name = r.t);
+----
+0
+
+# Across the fulls, from a version over the first (2: cf_log1) to one over the second (5: cf_log3): the step's pages
+# from cf_log2 -- on neither version's path -- and cf_log3.
+statement ok
+CREATE TABLE before_cross AS SELECT count(*) AS n, count(*) FILTER (WHERE message LIKE '%from 2 log backups%') AS two
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%the step''s pages from%';
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes('cf', 'dbo', 'k', start_version := 2, end_version := 5);
+----
+75
+
+query II
+SELECT count(*) - (SELECT n FROM before_cross), count(*) FILTER (WHERE message LIKE '%from 2 log backups%') - (SELECT two FROM before_cross)
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%the step''s pages from%';
+----
+1	1
+
+# A TRUNCATE across a full (cf_log4, after cf_diff2), tr's rows 1-10 loaded again with other values: told from the log
+# between the states (spec 089 PR 1c, ReadLoggedTruncates over the log backups and tails from the older state's own on),
+# so every row of the truncated rowset is deleted, its cause `truncate`, and every new one inserted -- from cf_log2 (3)
+# across cf_full2, and from cf_diff2 (6), a data version, to cf_log4 (7).
+query TTII
+SELECT change_type, _mssql_cause, count(*), sum(v) FROM mssql_backup_table_changes('cf', 'dbo', 'tr', start_version := 3, end_version := 7)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	truncate	500	125250
+insert	NULL	10	550
+
+query TTII
+SELECT change_type, _mssql_cause, count(*), sum(v) FROM mssql_backup_table_changes('cf', 'dbo', 'tr', start_version := 6, end_version := 7)
+GROUP BY ALL ORDER BY ALL;
+----
+delete	truncate	500	125250
+insert	NULL	10	550
+
+query T
+SELECT schema_events FROM mssql_backup_changed_tables('cf', start_version := 3, end_version := 7) WHERE name = 'tr';
+----
+[table_truncated]
+
+statement ok
+DETACH cf
+
+# ---- A log backup missing between the states (cf_log2, the files listed without it: versions 1 cf_full1, 2 cf_log1, 3
+# cf_full2, 4 cf_log3): the step's pages are not known from the logs, so every page of the newer state past the older
+# one's W is compared -- the same 75 changes as 2 to 5 above, with no step read from the logs.
+statement ok
+CREATE TABLE before_hole AS SELECT count(*) AS n FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%the step''s pages from%';
+
+query II
+SELECT (SELECT count(*) FROM mssql_backup_table_changes(['test/data/backup/chain_fulls/cf_full1.bak',
+		'test/data/backup/chain_fulls/cf_log1.trn', 'test/data/backup/chain_fulls/cf_full2.bak',
+		'test/data/backup/chain_fulls/cf_log3.trn'], 'dbo', 'k', start_version := 2, end_version := 4, recovery := true)),
+	(SELECT count(*) FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%the step''s pages from%')
+		- (SELECT n FROM before_hole);
+----
+75	0
+
+# ---- bulk_logged (test/data/backup/bulk_logged): 1 bl_full, 2 bl_log_bulk_copy (copy-only), 3 bl_log_bulk (a
+# minimally logged load and index build, its extents the log backup's data), 4 bl_log. A step over bl_log_bulk or its
+# copy is not read from the logs (HasBulkLoggedData: its loaded pages are written by no record): every page compared.
+statement ok
+ATTACH 'test/data/backup/bulk_logged/*.[bt][ar][kn]' AS bl (TYPE mssql_backup, history true, recovery true);
+
+statement ok
+CREATE TABLE before_bulk AS SELECT count(*) FILTER (WHERE message LIKE '%holds a minimally logged operation%') AS n,
+	count(*) FILTER (WHERE message LIKE '%the step''s pages from 1 log backups%') AS one
+FROM duckdb_logs WHERE type IS DISTINCT FROM 'QueryLog';
+
+statement ok
+CREATE MACRO bulk_pairs(t) AS TABLE
+SELECT 1 AS a, 2 AS b, * FROM feed_check('bl', t, 1, 2) UNION ALL SELECT 1, 3, * FROM feed_check('bl', t, 1, 3)
+UNION ALL SELECT 1, 4, * FROM feed_check('bl', t, 1, 4) UNION ALL SELECT 2, 3, * FROM feed_check('bl', t, 2, 3)
+UNION ALL SELECT 2, 4, * FROM feed_check('bl', t, 2, 4) UNION ALL SELECT 3, 4, * FROM feed_check('bl', t, 3, 4)
+
+statement ok
+CREATE TABLE bulk_results (t VARCHAR, a INTEGER, b INTEGER, deleted BIGINT, inserted BIGINT, stray BIGINT, differ BIGINT);
+
+foreach t base heap
+
+statement ok
+INSERT INTO bulk_results SELECT '{t}', * FROM bulk_pairs('{t}');
+
+endloop
+
+# loaded is made by the minimally logged load (in every version from 2 on).
+statement ok
+INSERT INTO bulk_results SELECT 'loaded', * FROM (SELECT 2 AS a, 3 AS b, * FROM feed_check('bl', 'loaded', 2, 3)
+	UNION ALL SELECT 2, 4, * FROM feed_check('bl', 'loaded', 2, 4) UNION ALL SELECT 3, 4, * FROM feed_check('bl', 'loaded', 3, 4));
+
+query IIIT
+SELECT count(*), sum(stray), sum(differ), string_agg(t || ' ' || a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY t, a, b)
+FROM bulk_results WHERE deleted > 0 OR inserted > 0 OR t = 'loaded';
+----
+11	0	0	base 1-2:200/200 base 1-3:200/200 base 1-4:457/457 base 2-4:285/285 base 3-4:285/285 heap 1-2:0/2500 heap 1-3:0/2500 heap 1-4:0/2500 loaded 2-3:0/0 loaded 2-4:0/0 loaded 3-4:0/0
+
+query T
+SELECT count(*) > (SELECT n FROM before_bulk) FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%holds a minimally logged operation%';
+----
+true
+
+# 3 to 4 is bl_log's alone, after the window: its log clears the bulk-changed map (LOP_CLEAR_GAM_BITS in LCX_ML_MAP)
+# and has no data section, so the step's pages are read from it (review of C3: not every page compared).
+query T
+SELECT count(*) > (SELECT one FROM before_bulk) FROM duckdb_logs
+WHERE type IS DISTINCT FROM 'QueryLog' AND message LIKE '%the step''s pages from 1 log backups%';
+----
+true
+
+# The files under the call's recovery, no end bound: their latest version (4, a log version), as the ATTACH's.
+query II
+SELECT (SELECT count(*) FROM mssql_backup_table_changes('test/data/backup/bulk_logged/*.[bt][ar][kn]', 'dbo', 'base',
+                                                        start_version := 1, recovery := true)),
+       (SELECT count(*) FROM mssql_backup_table_changes('bl', 'dbo', 'base', start_version := 1, end_version := 4));
+----
+914	914
+
+# One state, a log version: the schema changes its recovery makes over its copy, which is its base's catalog -- the
+# DDL along its path since the base (a data version's: its tail's).
+query TTT
+SELECT change_type, schema_name, name FROM mssql_backup_schema_changes('bl', start_version := 3, end_version := 3);
+----
+table_created	dbo	loaded

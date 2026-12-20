@@ -236,6 +236,7 @@ void RecoverStates(ClientContext &context, TableChangesBindData &data) {
 	data.old_stage = RecoverCatalog(context, *states.old_catalog, data.function);
 	states.old_whole = data.old_stage->model;
 	states.old_watermark = data.old_stage->watermark;
+	FindStepWritten(context, states, states.old_watermark);	 // spec 090 C3: a step with a log version, or across fulls
 }
 
 //! The two states opened, and the table found in each.

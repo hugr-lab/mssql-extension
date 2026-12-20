@@ -1785,6 +1785,15 @@ private:
 	//! transaction undone there, committed by the newer state: its pages the full's copies, which no differential
 	//! holds).
 	bool MayHaveChanged(const PagePointer &p, bool data_page = false) const {
+		if (data_.states.written) {
+			// Spec 090 C3: the pages the step's log backups write past the older state's W, a page either recovery
+			// rewrote or allocated that the other did not (a bulk load undone in one), and a page new to the table.
+			const uint64_t key = RecoveredPages::Key(p.file, p.page);
+			return data_.states.written->pages.count(key) || RecoveryHolds(now_.data, key) ||
+				   (before_ && RecoveryHolds(before_->data, key)) || AllocationRecovered(now_.data, key) ||
+				   (before_ && AllocationRecovered(before_->data, key)) ||
+				   (data_page && before_ && old_owners_.Find(p.file, p.page) < 0);
+		}
 		if (!data_.states.same_full) {
 			return true;
 		}
