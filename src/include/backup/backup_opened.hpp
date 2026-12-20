@@ -282,6 +282,14 @@ struct RecoveredBackup {
 	//! Spec 090 PR 4: those of them the tail holds no record of (none in its log map, an allocation record filed under
 	//! the unit included): exact as copied, they keep no table from being recovered (KeepsFromRecovery).
 	std::unordered_set<uint64_t> untouched;
+	//! Spec 090 (row counts): pass 1's -- by rowset, where the log last set its count (the final catalog's rcrows), and
+	//! the rows a LOP_HOBT_DELTA logged after it (RecoveredState::row_count_base, rows_logged). A recovered table's
+	//! count is its rowsets' rcrows, those rows, and its RecoveredTable::row_delta (RecoveredRowCount).
+	std::unordered_map<uint64_t, Lsn> row_count_base;
+	std::unordered_map<uint64_t, int64_t> rows_logged;
+	//! Whether pass 1 recovered sysrowsets, so the final catalog's rcrows are the counts these bases name: else the
+	//! catalog's count stands (RecoveredRowCount).
+	bool row_counts = false;
 	uint64_t redone = 0;
 	uint64_t undone = 0;
 	size_t open_transactions = 0;
@@ -341,6 +349,9 @@ struct RecoveredTable {
 	std::shared_ptr<const SpilledPages> spilled;
 	//! Its units recovery could not make exact, each with why (D7).
 	std::map<uint64_t, std::string> unrecoverable;
+	//! Spec 090 (row counts): by in-row unit, the rows its records inserted and deleted after its rowset's count was
+	//! last set, those undone taken back (RecoveredState::row_delta). Kept in a verdict too.
+	std::unordered_map<uint64_t, int64_t> row_delta;
 	std::unique_ptr<PageStore> store;
 	uint64_t redone = 0;
 	uint64_t undone = 0;

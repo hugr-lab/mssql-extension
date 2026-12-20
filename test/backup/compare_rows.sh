@@ -393,8 +393,9 @@ done
 # full and the log backups before the k-th WITH NORECOVERY, it WITH RECOVERY (k = 1 the full alone), read with
 # recovery := true over every file of the chain, version := k. boot_change: ALTER DATABASE's changes of the boot
 # page's fields between its log backups (a level, a name, a collation), each version's boot page redone and checked
-# against its own trailer. RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change}"
+# against its own trailer. chain_open_ddl: a transaction that REBUILDs and TRUNCATEs open across a log backup and
+# committed in the next (spec 090 row counts). RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain_open_ddl}"
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then

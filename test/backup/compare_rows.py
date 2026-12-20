@@ -285,6 +285,7 @@ def main():
 
     ok, tables = session.query(
         f"SELECT schema_name, table_name, shape, decodable, reason, fuzzy_status, open_transactions, stale_transactions, "
+        f"row_count, "
         f"to_json([{{'name': c.name, 'decodable': c.decodable, 'reason': c.reason, 'system_type_id': c.system_type_id, "
         f"'duckdb_type': c.duckdb_type}} "
         f"FOR c IN columns]) AS columns "
@@ -408,6 +409,17 @@ def main():
             if status != "ok":
                 failures.append(f"{where}: {only_backup} rows only in the backup, {only_server} only on the server, "
                                 f"{backup_rows} against {server_rows} rows")
+            if args.recovery and t["shape"] != "columnstore":
+                # Spec 090 (row counts): under recovery the listing's row_count is RESTORE's (sys.partitions), the
+                # count the log last set plus the rows changed after it -- not the catalog's as copied.
+                object_name = (tsql_ident(schema) + "." + tsql_ident(table)).replace("'", "''")
+                count_sql = ("SELECT CAST(COALESCE(SUM(row_count), 0) AS bigint) AS n FROM sys.dm_db_partition_stats "
+                             f"WHERE object_id = OBJECT_ID(N'{object_name}') AND index_id IN (0, 1)")
+                ok, counted = session.query(f"SELECT n FROM mssql_scan('srv', {sql_string(count_sql)})")
+                if not ok or t["row_count"] is None or int(counted[0]["n"]) != int(t["row_count"]):
+                    status = "DIFF"
+                    failures.append(f"{where}: row_count {t['row_count']} here, "
+                                    f"{counted[0]['n'] if ok else counted} on the server (sys.dm_db_partition_stats)")
             # _mssql_rid (D8): one per row; a heap row's is 0x00 ‖ its %%physloc%% (its original place:
             # the server answers a forwarded row's stub, E1§3).
             ok, rid = session.query(f"SELECT count(DISTINCT _mssql_rid) AS rids FROM {scan}")

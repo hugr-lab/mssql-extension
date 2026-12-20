@@ -1,0 +1,113 @@
+# name: test/sql/backup/mssql_backup_row_count.test
+# description: a table's row_count under recovery is RESTORE's -- the count the log last set, then the rows changed after it (spec 090)
+# group: [mssql]
+#
+# SQL Server keeps a rowset's row count in memory and writes it into its sysrowsets row (rcrows) at a checkpoint
+# (LOP_COUNT_DELTA: the count itself, not a delta, measured on 2019, 2022 and 2025); between checkpoints the log holds
+# the rows inserted and deleted, and a rebuild's or a TABLOCK load's rows as a LOP_HOBT_DELTA. RESTORE ... WITH
+# RECOVERY counts them so (sys.partitions); under recovery mssql_backup_tables' row_count is that count, without it
+# the catalog's as copied. Every version of the chain fixture, read over its redo stages, in
+# mssql_backup_log_version.test; each recovered table against RESTORE in the oracle lane (compare_rows.py --recovery).
+
+require mssql
+
+# The chain fixture's full: T0's TABLOCK load into h_load and its inserts into k open across it, undone. The copy's
+# count holds them (a checkpoint wrote it while T0 ran); recovery's takes them back.
+query TII
+SELECT r.table_name, r.row_count, c.row_count
+FROM mssql_backup_tables('test/data/backup/chain/chain_c00_full.bak', recovery := true) r
+JOIN mssql_backup_tables('test/data/backup/chain/chain_c00_full.bak') c USING (schema_name, table_name)
+WHERE r.table_name IN ('h_load', 'k', 't0_upd') ORDER BY 1;
+----
+h_load	0	1200
+k	1500	1505
+t0_upd	300	300
+
+query II
+SELECT (SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain/chain_c00_full.bak', 'dbo', 'h_load', recovery := true)),
+       (SELECT count(*) FROM mssql_backup_scan('test/data/backup/chain/chain_c00_full.bak', 'dbo', 'k', recovery := true));
+----
+0	1500
+
+# tail_window: a parallel insert left open at LastLSN (its count, 2000, written by a checkpoint while it ran: the
+# copy's, below) and a rollback of rows grown in the tail -- both undone, no rows.
+statement ok
+ATTACH 'test/data/backup/tail_window/tail_window_full.bak' AS tw (TYPE mssql_backup, recovery true);
+
+query TII
+SELECT table_name, row_count, CASE table_name WHEN 'parallel_open' THEN (SELECT count(*) FROM tw.dbo.parallel_open)
+                                              ELSE (SELECT count(*) FROM tw.dbo.rollback_grown) END
+FROM tw.tables() WHERE NOT is_ms_shipped AND table_name IN ('parallel_open', 'rollback_grown') ORDER BY 1;
+----
+parallel_open	0	0
+rollback_grown	0	0
+
+statement ok
+DETACH tw
+
+# Without recovery: the catalog's count as copied.
+query TI
+SELECT table_name, row_count FROM mssql_backup_tables('test/data/backup/tail_window/tail_window_full.bak')
+WHERE table_name = 'parallel_open';
+----
+parallel_open	2000
+
+# chain_open_ddl (roborev job 3045 on #827): 20 rows into tr after the full, then T REBUILDs r and the heap hr, inserts
+# 10 rows into tr and TRUNCATEs it (then inserts 50), open across cod_log1, committed in cod_log2, after which rows
+# change in each table; no automatic checkpoint between the full and cod_log2. Version 2 ends with T open: its changes
+# undone (tr: 800 + 20). Version 3, read over version 2's redo stage (pinned at 2, the ATTACH builds 2 from its base and
+# 3 goes on from it), decides again the bases T's sysrowsets records set, open when version 2 read them, as version 3
+# read from its base does: r 1000 + 7, hr 600 - 3, tr 50 + 5. (Measured on 2025: the server writes a rowset's count
+# outside any transaction just before T changes it and again when T commits, so the base version 2 kept is next to
+# the one it set aside and the counts agree with or without deciding it again -- this pins that they do.)
+statement ok
+SET logging_storage = 'memory';
+
+statement ok
+CALL enable_logging(level := 'debug');
+
+statement ok
+ATTACH 'test/data/backup/chain_open_ddl/cod_*.[bt][ar][kn]' AS cod2 (TYPE mssql_backup, history true, recovery true,
+                                                                   snapshot_version 2);
+
+query TII
+SELECT table_name, row_count, CASE table_name WHEN 'r' THEN (SELECT count(*) FROM cod2.dbo.r AT (VERSION => 2))
+                                              WHEN 'hr' THEN (SELECT count(*) FROM cod2.dbo.hr AT (VERSION => 2))
+                                              ELSE (SELECT count(*) FROM cod2.dbo.tr AT (VERSION => 2)) END
+FROM cod2.tables(version := 2) WHERE table_name IN ('r', 'hr', 'tr') ORDER BY 1;
+----
+hr	600	600
+r	1000	1000
+tr	820	820
+
+query TII
+SELECT table_name, row_count, CASE table_name WHEN 'r' THEN (SELECT count(*) FROM cod2.dbo.r AT (VERSION => 3))
+                                              WHEN 'hr' THEN (SELECT count(*) FROM cod2.dbo.hr AT (VERSION => 3))
+                                              ELSE (SELECT count(*) FROM cod2.dbo.tr AT (VERSION => 3)) END
+FROM cod2.tables(version := 3) WHERE table_name IN ('r', 'hr', 'tr') ORDER BY 1;
+----
+hr	597	597
+r	1007	1007
+tr	55	55
+
+query I
+SELECT count(*) FROM duckdb_logs
+WHERE message LIKE '%cod_log2.trn" recovered over the redo stage of "%cod_log1.trn"%';
+----
+1
+
+statement ok
+DETACH cod2
+
+statement ok
+ATTACH 'test/data/backup/chain_open_ddl/cod_*.[bt][ar][kn]' AS cod3 (TYPE mssql_backup, history true, recovery true);
+
+query TI
+SELECT table_name, row_count FROM cod3.tables(version := 3) WHERE table_name IN ('r', 'hr', 'tr') ORDER BY 1;
+----
+hr	597
+r	1007
+tr	55
+
+statement ok
+DETACH cod3

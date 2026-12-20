@@ -1792,7 +1792,11 @@ flowchart BT
   alone, `MapRecordCursor`), the final catalog then read over its pages (`RecoveredBackup::tables` / `model`: a table
   created, dropped, renamed or altered in the tail as RESTORE has it), and the plan `PlanRecovery` makes of that model
   kept (`RecoveredBackup::rows`): each user table is recovered alone, from its units' records, when a statement first
-  binds it (`RecoveredTableOf`). The scan binds against the final catalog under
+  binds it (`RecoveredTableOf`). A table's row count under recovery is RESTORE's (spec 090, row counts): pass 1
+  redoes the checkpoints' LOP_COUNT_DELTA into sysrowsets' rcrows and notes where the log last set each rowset's
+  count (`RecoveredBackup::row_count_base`, with the LOP_HOBT_DELTA rows after it), and the table's own recovery
+  counts the rows its records insert and delete after that (`RecoveredTable::row_delta`; `RecoveredRowCount`). The
+  scan binds against the final catalog under
   `recovery := true` (`RecoverCatalog`), as the listings, `schema_changes` and an ATTACH with `recovery` do. So does
   the row change listing (spec 089 PR 1a: `table_changes` / `_insertions` / `_deletions`), each state's table
   recovered alone at init and read through its recovered store, the pages compared those written at or past the older

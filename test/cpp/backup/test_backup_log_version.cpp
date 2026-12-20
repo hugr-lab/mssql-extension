@@ -97,7 +97,8 @@ bool SameLsn(const Lsn &a, const Lsn &b) {
 	return a <= b && b <= a;
 }
 
-//! Two finished recoveries the same: verdicts, pages byte for byte, the PFS bits, the pages laid out, the counts.
+//! Two finished recoveries the same: verdicts, pages byte for byte, the PFS bits, the pages laid out, the row counts'
+//! bases and logged rows, the counts.
 std::string Differs(const RecoveredState &a, const RecoveredState &b) {
 	if (a.unrecoverable != b.unrecoverable) {
 		return "unrecoverable: " + std::to_string(a.unrecoverable.size()) + " vs " +
@@ -146,6 +147,20 @@ std::string Differs(const RecoveredState &a, const RecoveredState &b) {
 	}
 	if (a.changed_guarded != b.changed_guarded) {
 		return "the guarded units changed";
+	}
+	// Spec 090 (row counts, review of #827): pass 1's bases and logged rows (the rows' pass keeps neither in a stage).
+	if (a.row_count_base.size() != b.row_count_base.size()) {
+		return "row_count_base: " + std::to_string(a.row_count_base.size()) + " vs " +
+			   std::to_string(b.row_count_base.size());
+	}
+	for (const auto &c : a.row_count_base) {
+		auto d = b.row_count_base.find(c.first);
+		if (d == b.row_count_base.end() || !SameLsn(c.second, d->second)) {
+			return "row_count_base of rowset " + std::to_string(c.first);
+		}
+	}
+	if (a.rows_logged != b.rows_logged) {
+		return "rows_logged";
 	}
 	if (a.redone != b.redone || a.undone != b.undone || a.open_transactions != b.open_transactions) {
 		return "counts: redone " + std::to_string(a.redone) + " vs " + std::to_string(b.redone) + ", undone " +

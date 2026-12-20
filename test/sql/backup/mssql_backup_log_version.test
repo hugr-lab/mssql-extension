@@ -120,6 +120,28 @@ SELECT (SELECT count(*) FROM mssql_backup_table_changes('bl', 'dbo', 'base', sta
 ----
 0	0
 
+# Spec 090 (row counts): each version's listed row_count is its rows -- the window's loads count as their
+# LOP_HOBT_DELTA rows, their pages logged as images.
+query TII
+SELECT table_name, row_count, CASE table_name WHEN 'base' THEN (SELECT count(*) FROM bl.dbo.base AT (VERSION => 2))
+                                              WHEN 'heap' THEN (SELECT count(*) FROM bl.dbo.heap AT (VERSION => 2))
+                                              ELSE (SELECT count(*) FROM bl.dbo.loaded AT (VERSION => 2)) END
+FROM bl.tables(version := 2) WHERE NOT is_ms_shipped ORDER BY 1;
+----
+base	2000	2000
+heap	2500	2500
+loaded	2500	2500
+
+query TII
+SELECT table_name, row_count, CASE table_name WHEN 'base' THEN (SELECT count(*) FROM bl.dbo.base AT (VERSION => 4))
+                                              WHEN 'heap' THEN (SELECT count(*) FROM bl.dbo.heap AT (VERSION => 4))
+                                              ELSE (SELECT count(*) FROM bl.dbo.loaded AT (VERSION => 4)) END
+FROM bl.tables(version := 4) WHERE NOT is_ms_shipped ORDER BY 1;
+----
+base	2000	2000
+heap	2500	2500
+loaded	2500	2500
+
 statement ok
 DETACH bl
 
@@ -210,6 +232,26 @@ WHERE type IS DISTINCT FROM 'QueryLog' AND (message LIKE '%chain_c%recovered ove
                                            OR message LIKE '%chain_c%recovered from its base%');
 ----
 0
+
+# Spec 090 (row counts): each version's listed row_count under recovery is its rows -- the count the log last set
+# (a checkpoint's COUNT_DELTA, redone) and the rows inserted and deleted after it, undone ones taken back (T0's TABLOCK
+# load undone at version 1, T1 at 4 and 6, T2 at 14) --, as RESTORE counts them (sys.partitions; the oracle lane
+# compares it), the versions read over their stages included. A clustered columnstore's is its rowgroups'.
+statement ok
+CREATE TABLE listed_rows (v INTEGER, t VARCHAR, row_count BIGINT);
+
+loop v 1 17
+
+statement ok
+INSERT INTO listed_rows SELECT {v}, table_name, row_count FROM ch.tables(version := {v})
+WHERE NOT is_ms_shipped AND shape <> 'columnstore';
+
+endloop
+
+query II
+SELECT count(*), count(*) FILTER (WHERE l.row_count IS DISTINCT FROM w.n) FROM listed_rows l JOIN warm_rows w USING (v, t);
+----
+160	0
 
 # T1 (chain_t1.sql) changes k (clustered) and h (a heap) -- ten rows updated, three deleted, two inserted -- after c01,
 # stays open across c02's log backup and c03's differential, and commits in c04's log backup. Version 4 (c00's full,

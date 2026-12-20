@@ -667,6 +667,9 @@ struct CatalogListState : public GlobalTableFunctionState {
 	bool wants_tail = true;
 	bool wants_status = true;
 	bool wants_counts = true;  // open_transactions / stale_transactions
+	//! Spec 090 (row counts): row_count asked for under recovery: each table recovered to count its rows
+	//! (RecoveredRowCount), as fuzzy_status recovers it.
+	bool wants_rows = true;
 };
 
 //! mssql_backup_tables' status under recovery (RecoveryStatus), worked out -- each table recovered -- only when what
@@ -941,12 +944,13 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		// Only the columns asked for cost what they cost: the D11 status columns the log tail's read, fuzzy_status
 		// under recovery each table's recovery (review of #743: a `SELECT table_name` recovered every table).
 		const std::vector<Column> columns = TableColumns();
-		state->wants_tail = state->wants_status = state->wants_counts = false;
+		state->wants_tail = state->wants_status = state->wants_counts = state->wants_rows = false;
 		for (column_t id : state->column_ids) {
 			if (id >= columns.size()) {
 				continue;
 			}
 			const std::string name = columns[id].name;
+			state->wants_rows = state->wants_rows || name == "row_count";
 			state->wants_status = state->wants_status || name == "fuzzy_status";
 			state->wants_counts = state->wants_counts || name == "open_transactions" || name == "stale_transactions";
 			state->wants_tail = state->wants_tail || name == "fuzzy_status" || name == "open_transactions" ||
@@ -1057,7 +1061,7 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				tail = state.fuzzy = nullptr;
 			}
 		}
-		const std::vector<Value> row =
+		std::vector<Value> row =
 			data.listing == Listing::Tables ? TableRow(model.tables[state.next], tail, *state.catalog->pages->store,
 													   state.catalog->opened.backup->Fuzziness(), records, page_budget,
 													   hold, data.forms, state.catalog->opened.backup->Headers().Tde(),
@@ -1067,6 +1071,23 @@ void ExecuteListing(ClientContext &context, TableFunctionInput &input, DataChunk
 				? ViewRow(state.stage ? *state.stage->store : *state.catalog->pages->store, model,
 						  model.views[state.next], state.off_row_bytes)
 				: SchemaRow(model, model.schemas[state.next]);
+		if (data.listing == Listing::Tables && state.stage && state.wants_rows) {
+			// Spec 090 (row counts): under recovery a recovered table's rows as RESTORE counts them.
+			static const idx_t ROW_COUNT = [] {
+				const auto columns = TableColumns();
+				for (idx_t i = 0; i < columns.size(); i++) {
+					if (std::string(columns[i].name) == "row_count") {
+						return i;
+					}
+				}
+				return static_cast<idx_t>(columns.size());
+			}();
+			int64_t rows = 0;
+			if (ROW_COUNT < row.size() &&
+				RecoveredRowCount(context, state.catalog->opened, state.stage, model.tables[state.next], rows)) {
+				row[ROW_COUNT] = Value::BIGINT(rows);
+			}
+		}
 		EmitRow(output, count, state.column_ids, row);
 		state.next++;
 		count++;

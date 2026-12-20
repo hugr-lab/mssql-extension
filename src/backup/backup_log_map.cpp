@@ -71,6 +71,11 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		t.last = r.lsn;
 		t.records++;
 	}
+	if (IsRowCountRecord(r)) {
+		// Spec 090 (row counts): pass 1 reads it among the allocation records, whatever its page fields say (its
+		// unit's spans keep it too, as they keep any record that names one).
+		map_.allocation.push_back(r.lsn);
+	}
 	if (!r.has_allocation_unit || !r.has_page) {
 		return;	 // a record of no page: no unit's to read again (BEGIN, COMMIT, a checkpoint's)
 	}
@@ -132,6 +137,10 @@ bool IsAllocationRecord(const LogRecord &r) {
 
 bool IsBootPageRecord(const LogRecord &r) {
 	return r.op == log_op::MODIFY_ROW && r.has_page && r.file == 1 && r.page == 9;
+}
+
+bool IsRowCountRecord(const LogRecord &r) {
+	return r.op == 0x8c;
 }
 
 //! One source of a MapRecordCursor: the records of its blocks it keeps, a block at a time.
