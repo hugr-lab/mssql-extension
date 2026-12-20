@@ -2,6 +2,7 @@
 #include "connection/mssql_settings.hpp"
 #include "query/mssql_identifier.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -84,7 +85,7 @@ void MSSQLTableOptions::ApplyWithClause(const case_insensitive_map_t<unique_ptr<
 			option_value = literal.ToValue().ToString();
 		} catch (const std::exception &e) {
 			throw InvalidInputException("MSSQL: table option '%s' has a value that cannot be converted: %s",
-										entry.first, e.what());
+										entry.first, ErrorData(e).RawMessage());
 		}
 		ApplyOption(entry.first, option_value);
 	}

@@ -1,0 +1,73 @@
+# name: test/sql/dml/dml_error_message.test
+# description: a server error in an UPDATE / DELETE batch reads as its message, not as DuckDB's serialized exception
+# group: [dml]
+
+# Environment variables required:
+#   MSSQL_TESTDB_DSN - Connection string to test database
+#
+# On DuckDB 2.0 what() of a DuckDB exception is its JSON envelope
+# ({"exception_type":"IO","exception_message":"..."}). The UPDATE executor put
+# what() of the batch's exception into its own error, so the envelope reached
+# the user inside the message (found by oluies's Ephyra run: a money value past
+# the type's range, UPDATE ... SET c0 = c0 + k).
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+# The shipped UPDATE / DELETE path (the rowid key, the VALUES join); a pushed
+# statement reports the server's error through mssql_dml.
+statement ok
+SET mssql_dml_pushdown = false;
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS em (TYPE mssql);
+
+statement ok
+SELECT mssql_exec('em', 'IF OBJECT_ID(''dbo.ErrMsgChild'') IS NOT NULL DROP TABLE dbo.ErrMsgChild;
+	IF OBJECT_ID(''dbo.ErrMsg'') IS NOT NULL DROP TABLE dbo.ErrMsg;
+	CREATE TABLE dbo.ErrMsg (id int NOT NULL PRIMARY KEY, c0 money NULL);
+	CREATE TABLE dbo.ErrMsgChild (id int NOT NULL PRIMARY KEY, parent int NOT NULL REFERENCES dbo.ErrMsg (id));
+	INSERT INTO dbo.ErrMsg VALUES (1, 922337203685477.5807), (2, 0);
+	INSERT INTO dbo.ErrMsgChild VALUES (10, 2);');
+
+statement ok
+SELECT mssql_refresh_cache('em');
+
+# c0 + 1 fits DuckDB's DECIMAL(19,4) and not the server's money: error 8115 in the batch.
+statement error
+UPDATE em.dbo.ErrMsg SET c0 = c0 + 1 WHERE id = 1;
+----
+<!REGEX>:.*exception_type.*
+
+statement error
+UPDATE em.dbo.ErrMsg SET c0 = c0 + 1 WHERE id = 1;
+----
+<REGEX>:.*UPDATE.*overflow.*money.*
+
+query II
+SELECT id, c0 FROM em.dbo.ErrMsg ORDER BY id;
+----
+1	922337203685477.5807
+2	0.0000
+
+# A row a foreign key refers to: error 547 in the batch. DELETE returns a
+# batch's server error as a status, not an exception, so it read plainly
+# before too; pinned here beside UPDATE.
+statement error
+DELETE FROM em.dbo.ErrMsg WHERE id = 2;
+----
+<!REGEX>:.*exception_type.*
+
+statement error
+DELETE FROM em.dbo.ErrMsg WHERE id = 2;
+----
+<REGEX>:.*DELETE.*REFERENCE constraint.*
+
+query I
+SELECT count(*) FROM em.dbo.ErrMsg;
+----
+2
+
+statement ok
+SELECT mssql_exec('em', 'DROP TABLE dbo.ErrMsgChild; DROP TABLE dbo.ErrMsg;');

@@ -11,6 +11,7 @@
 #include "azure/azure_device_code.hpp"
 #include "azure/azure_http.hpp"
 #include "azure/azure_secret_reader.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 
 #include <array>
@@ -393,17 +394,8 @@ TokenResult AcquireTokenWithAzureCLI(const AzureSecretInfo &info) {
 // ExtractErrorMessage - Extract plain message from DuckDB JSON exception
 //===----------------------------------------------------------------------===//
 static std::string ExtractErrorMessage(const std::exception &e) {
-	std::string error_str = e.what();
-	// DuckDB exceptions format as JSON via what() - extract the plain message
-	auto msg_pos = error_str.find("\"exception_message\":\"");
-	if (msg_pos != std::string::npos) {
-		auto start = msg_pos + 21;	// length of "\"exception_message\":\""
-		auto end = error_str.find("\"", start);
-		if (end != std::string::npos) {
-			return error_str.substr(start, end - start);
-		}
-	}
-	return error_str;
+	// what() of a DuckDB exception is its JSON envelope; ErrorData parses it and unescapes the message.
+	return ErrorData(e).RawMessage();
 }
 
 //===----------------------------------------------------------------------===//

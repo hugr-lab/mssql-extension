@@ -13,6 +13,7 @@
 #include "mssql_function_docs.hpp"
 #include "tds/auth/auth_strategy_factory.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
@@ -178,7 +179,8 @@ static void Krb5TestSecret(DataChunk &args, ExpressionState &state, Vector &resu
 		try {
 			info = MSSQLConnectionInfo::FromSecret(context, name);
 		} catch (const std::exception &e) {
-			return StringVector::AddString(result, std::string("MSSQL Kerberos auth test: ") + e.what());
+			return StringVector::AddString(result,
+										   std::string("MSSQL Kerberos auth test: ") + ErrorData(e).RawMessage());
 		}
 		if (info->auth_method != AuthMethod::KRB5) {
 			return StringVector::AddString(result, std::string("MSSQL Kerberos auth test: secret '") + name +

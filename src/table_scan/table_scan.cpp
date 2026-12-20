@@ -419,7 +419,8 @@ static void ArmClientFilter(ClientContext &context, const MSSQLCatalogScanBindDa
 		// A filter that cannot even build an expression cannot be
 		// applied anywhere — fail loudly instead of returning a
 		// superset of rows.
-		throw NotImplementedException("MSSQL scan: cannot apply pushed-down filter client-side: %s", e.what());
+		throw NotImplementedException("MSSQL scan: cannot apply pushed-down filter client-side: %s",
+									  ErrorData(e).RawMessage());
 	}
 }
 

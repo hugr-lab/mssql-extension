@@ -3,6 +3,7 @@
 #include "catalog/mssql_ddl_translator.hpp"
 #include "codec/target_string_type.hpp"
 #include "dml/ctas/mssql_physical_ctas.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
@@ -184,7 +185,7 @@ vector<CTASColumnDef> CTASPlanner::MapColumns(const LogicalCreateTable &op, cons
 			col_def.mssql_type = MSSQLDDLTranslator::MapLogicalTypeToCTAS(col_def.duckdb_type, config);
 		} catch (NotImplementedException &e) {
 			// Enhance error message with column name (FR-012)
-			throw NotImplementedException("CTAS failed for column '%s': %s", col_def.name, e.what());
+			throw NotImplementedException("CTAS failed for column '%s': %s", col_def.name, ErrorData(e).RawMessage());
 		}
 
 		// Nullability - assume nullable unless source is NOT NULL
