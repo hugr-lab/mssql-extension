@@ -67,6 +67,7 @@ LOP_INSERT_ROWS|LCX_INDEX_LEAF|ignored|a nonclustered index's key
 LOP_INSERT_ROWS|LCX_INDEX_INTERIOR|ignored|an index's interior key
 LOP_DELETE_ROWS|LCX_INDEX_INTERIOR|ignored|an index's interior key
 LOP_MODIFY_ROW|LCX_INDEX_INTERIOR|ignored|an index's interior key
+LOP_MODIFY_ROW|LCX_INDEX_LEAF|ignored|a nonclustered index's row changed in place (moves' k_add: its primary key, nonclustered beside its clustered columnstore; spec 089 PR 1d)
 LOP_DELETE_SPLIT|LCX_INDEX_LEAF|ignored|a nonclustered index's split
 LOP_DELETE_SPLIT|LCX_INDEX_INTERIOR|ignored|an index interior page's split (the oracle lane's load and fuzzy fixtures, 2017 - 2025)
 LOP_EXPUNGE_ROWS|LCX_INDEX_LEAF|ignored|a nonclustered index's ghost removed

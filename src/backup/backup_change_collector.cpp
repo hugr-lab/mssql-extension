@@ -20,6 +20,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "backup/columnstore/cs_rowgroup.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
@@ -789,8 +790,18 @@ std::vector<uint64_t> ChangedOffRowPages(const ChangeSide &now, const std::funct
 	std::vector<uint64_t> pages;				// PageKeyOf, sorted
 	const PageStore &store = now.data.Store();	// the recovered state's under recovery (spec 089 D2)
 	Page page;
+	// A clustered columnstore's: its delta stores' only (spec 089 PR 1d) -- its columnstore rowset's LOB unit holds its
+	// segments and dictionaries, which no row's value tree points into.
+	std::set<uint64_t> off_row;
+	for (const auto &c : now.cursors) {
+		off_row.insert(c.off_row.lob);
+		off_row.insert(c.off_row.row_overflow);
+	}
 	for (const auto &u : now.data.entry->units) {
 		if (u.unit.type != 2 && u.unit.type != 3) {
+			continue;
+		}
+		if (now.columnstore && !off_row.count(u.unit.auid)) {
 			continue;
 		}
 		for (const auto &p : UnitPages(store, u.unit)) {
@@ -906,7 +917,7 @@ public:
 			auto *partition = FlatVector::GetDataMutable<uint32_t>(chunk.data[3]);
 			auto *file = FlatVector::GetDataMutable<uint16_t>(chunk.data[4]);
 			auto *page = FlatVector::GetDataMutable<uint32_t>(chunk.data[5]);
-			auto *slot = FlatVector::GetDataMutable<uint16_t>(chunk.data[6]);
+			auto *slot = FlatVector::GetDataMutable<uint32_t>(chunk.data[6]);
 			auto *record = FlatVector::GetDataMutable<uhugeint_t>(chunk.data[7]);
 			auto *masked = FlatVector::GetDataMutable<uhugeint_t>(chunk.data[8]);
 			auto &masked_valid = FlatVector::ValidityMutable(chunk.data[8]);
@@ -979,7 +990,7 @@ public:
 			const auto *partition = FlatVector::GetData<uint32_t>(chunk.data[3]);
 			const auto *file = FlatVector::GetData<uint16_t>(chunk.data[4]);
 			const auto *page = FlatVector::GetData<uint32_t>(chunk.data[5]);
-			const auto *slot = FlatVector::GetData<uint16_t>(chunk.data[6]);
+			const auto *slot = FlatVector::GetData<uint32_t>(chunk.data[6]);
 			const auto *record = FlatVector::GetData<uhugeint_t>(chunk.data[7]);
 			const auto *masked = FlatVector::GetData<uhugeint_t>(chunk.data[8]);
 			const auto &masked_valid = FlatVector::Validity(chunk.data[8]);
@@ -1022,9 +1033,9 @@ public:
 
 private:
 	static vector<LogicalType> Types() {
-		return {LogicalType::HASH,		LogicalType::BLOB,	   LogicalType::BOOLEAN,   LogicalType::UINTEGER,
-				LogicalType::USMALLINT, LogicalType::UINTEGER, LogicalType::USMALLINT, LogicalType::UHUGEINT,
-				LogicalType::UHUGEINT,	LogicalType::BOOLEAN,  LogicalType::BLOB,	   LogicalType::UBIGINT};
+		return {LogicalType::HASH,		LogicalType::BLOB,	   LogicalType::BOOLEAN,  LogicalType::UINTEGER,
+				LogicalType::USMALLINT, LogicalType::UINTEGER, LogicalType::UINTEGER, LogicalType::UHUGEINT,
+				LogicalType::UHUGEINT,	LogicalType::BOOLEAN,  LogicalType::BLOB,	  LogicalType::UBIGINT};
 	}
 
 	idx_t radix_bits_;
@@ -1068,7 +1079,7 @@ public:
 			auto *partition = FlatVector::GetDataMutable<uint64_t>(chunk_.data[2]);
 			auto *file = FlatVector::GetDataMutable<uint16_t>(chunk_.data[3]);
 			auto *page = FlatVector::GetDataMutable<uint32_t>(chunk_.data[4]);
-			auto *slot = FlatVector::GetDataMutable<uint16_t>(chunk_.data[5]);
+			auto *slot = FlatVector::GetDataMutable<uint32_t>(chunk_.data[5]);
 			auto *kind = FlatVector::GetDataMutable<uint8_t>(chunk_.data[6]);
 			auto *work = FlatVector::GetDataMutable<uint64_t>(chunk_.data[7]);
 			auto *cause = FlatVector::GetDataMutable<uint8_t>(chunk_.data[8]);
@@ -1146,7 +1157,7 @@ public:
 			const auto *partition = FlatVector::GetData<uint64_t>(chunk_.data[2]);
 			const auto *file = FlatVector::GetData<uint16_t>(chunk_.data[3]);
 			const auto *page = FlatVector::GetData<uint32_t>(chunk_.data[4]);
-			const auto *slot = FlatVector::GetData<uint16_t>(chunk_.data[5]);
+			const auto *slot = FlatVector::GetData<uint32_t>(chunk_.data[5]);
 			const auto *kind = FlatVector::GetData<uint8_t>(chunk_.data[6]);
 			const auto *work = FlatVector::GetData<uint64_t>(chunk_.data[7]);
 			const auto *cause = FlatVector::GetData<uint8_t>(chunk_.data[8]);
@@ -1171,8 +1182,8 @@ public:
 
 private:
 	static vector<LogicalType> Types() {
-		return {LogicalType::HASH,	   LogicalType::BOOLEAN,   LogicalType::UBIGINT,  LogicalType::USMALLINT,
-				LogicalType::UINTEGER, LogicalType::USMALLINT, LogicalType::UTINYINT, LogicalType::UBIGINT,
+		return {LogicalType::HASH,	   LogicalType::BOOLEAN,  LogicalType::UBIGINT,	 LogicalType::USMALLINT,
+				LogicalType::UINTEGER, LogicalType::UINTEGER, LogicalType::UTINYINT, LogicalType::UBIGINT,
 				LogicalType::UTINYINT, LogicalType::BLOB};
 	}
 
@@ -1225,7 +1236,7 @@ public:
 		FlatVector::GetDataMutable<uint64_t>(chunk_.data[2])[k] = r.item.partition;
 		FlatVector::GetDataMutable<uint16_t>(chunk_.data[3])[k] = r.item.page.file;
 		FlatVector::GetDataMutable<uint32_t>(chunk_.data[4])[k] = r.item.page.page;
-		FlatVector::GetDataMutable<uint16_t>(chunk_.data[5])[k] = r.item.slot;
+		FlatVector::GetDataMutable<uint32_t>(chunk_.data[5])[k] = r.item.slot;
 		FlatVector::GetDataMutable<uint64_t>(chunk_.data[6])[k] = r.item.work;
 		chunk_.SetChildCardinality(k + 1);
 		if (chunk_.size() == STANDARD_VECTOR_SIZE) {
@@ -1280,15 +1291,15 @@ public:
 		out.item.partition = FlatVector::GetData<uint64_t>(chunk_.data[2])[k];
 		out.item.page.file = FlatVector::GetData<uint16_t>(chunk_.data[3])[k];
 		out.item.page.page = FlatVector::GetData<uint32_t>(chunk_.data[4])[k];
-		out.item.slot = FlatVector::GetData<uint16_t>(chunk_.data[5])[k];
+		out.item.slot = FlatVector::GetData<uint32_t>(chunk_.data[5])[k];
 		out.item.work = FlatVector::GetData<uint64_t>(chunk_.data[6])[k];
 		return true;
 	}
 
 private:
 	static vector<LogicalType> Types() {
-		return {LogicalType::BLOB,	   LogicalType::BLOB,	   LogicalType::UBIGINT, LogicalType::USMALLINT,
-				LogicalType::UINTEGER, LogicalType::USMALLINT, LogicalType::UBIGINT};
+		return {LogicalType::BLOB,	   LogicalType::BLOB,	  LogicalType::UBIGINT, LogicalType::USMALLINT,
+				LogicalType::UINTEGER, LogicalType::UINTEGER, LogicalType::UBIGINT};
 	}
 
 	void CheckInterrupt() {
@@ -1324,7 +1335,7 @@ private:
 
 }  // namespace
 
-ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
+ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
 					const std::shared_ptr<const RecoveredBackup> &stage,
 					const std::shared_ptr<const RecoveredTable> &table) {
 	ChangeSide side;
@@ -1338,6 +1349,10 @@ ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const Catalog
 		side.data.stage = stage;
 		side.data.table_recovery = table;
 		side.data.recovered = true;
+	}
+	if (entry.shape == TableShape::Columnstore) {
+		AddColumnstoreSide(context, side);	// spec 089 PR 1d
+		return side;
 	}
 	for (const auto &p : entry.partitions) {
 		side.cursors.push_back(BuildPartition(side.data, p));
@@ -1357,6 +1372,13 @@ struct CollectTask {
 	std::vector<PageRow> rows, old_rows;
 	std::vector<bool> old_same, new_same;
 	LobNodePages node_pages;
+	//! Spec 089 PR 1d: a columnstore's rows staged for their digests (ColumnstoreDigests), a side each, and the
+	//! digests' buffers.
+	std::unique_ptr<RecordStager> stagers[2];
+	DataChunk staged[2];
+	std::shared_ptr<ColumnstoreDigests::Scratch> digest_scratch;
+	std::vector<Digest> full;
+	std::vector<std::string> keys;
 };
 
 namespace {
@@ -1401,6 +1423,10 @@ public:
 		  name_(data.schema + "." + data.table),
 		  sha256_(sha256) {
 		new_fetch_ = FetchOf(new_store_);
+		if (now.columnstore) {
+			// Spec 089 PR 1d: a columnstore's compressed changes, a job a rowgroup (its delta stores are the cursors).
+			compressed_ = make_uniq<CompressedChanges>(context, now, before, whole);
+		}
 		if (!before) {
 			// Every page of the newer state's partitions, each row inserted.
 			for (size_t i = 0; i < now.cursors.size(); i++) {
@@ -1410,6 +1436,21 @@ public:
 		}
 		old_store_ = &before->data.Store();
 		old_fetch_ = FetchOf(*old_store_);
+		if (now.columnstore && before->columnstore) {
+			// Spec 089 PR 1d: a columnstore's moved rows (the tuple mover, a REORGANIZE merge) pair by D4's key when
+			// both states have the same one -- equal values no change --, else under rid_moves by their values; either
+			// by digests of their values as DuckDB holds them (ColumnstoreDigests).
+			const std::vector<int32_t> key = ColumnstoreKey(context);
+			if (!key.empty() || data.rid_moves) {
+				digests_ = make_uniq<ColumnstoreDigests>(data, key, sha256);
+				if (!key.empty() && !digests_->Keyed()) {
+					digests_.reset();  // a key column one state lacks
+					if (data.rid_moves) {
+						digests_ = make_uniq<ColumnstoreDigests>(data, std::vector<int32_t>(), sha256);
+					}
+				}
+			}
+		}
 		for (const auto &c : data.new_table->columns) {
 			newer_columns_.push_back(c.column_id);
 		}
@@ -1441,11 +1482,12 @@ public:
 		// owners the other pages pair against.
 		std::vector<bool> new_whole(now.cursors.size(), false), old_whole(before->cursors.size(), false);
 		std::vector<ChangeCause> old_cause(before->cursors.size(), ChangeCause::None);
+		// A cursor's partition's rowset: a columnstore's delta stores go with their partition (spec 089 PR 1d).
 		for (size_t i = 0; i < now.cursors.size(); i++) {
-			new_whole[i] = whole.truncated.count(now.data.entry->partitions[i].rowset_id) > 0;
+			new_whole[i] = whole.truncated.count(now.cursors[i].partition->rowset_id) > 0;
 		}
 		for (size_t i = 0; i < before->cursors.size(); i++) {
-			const uint64_t rowset = before->data.entry->partitions[i].rowset_id;
+			const uint64_t rowset = before->cursors[i].partition->rowset_id;
 			old_cause[i] = whole.truncated.count(rowset)	  ? ChangeCause::Truncate
 						   : whole.switched_out.count(rowset) ? ChangeCause::SwitchOut
 															  : ChangeCause::None;
@@ -1486,7 +1528,9 @@ public:
 		// Review of #823: where _mssql_rid is a unique key both states form alike, equal values are one rid -- no row
 		// moves to another, and the value pairing is skipped (its rows paired by _mssql_rid, as without rid_moves).
 		const std::string key_form = UniqueKeyForm(now.cursors);
-		rid_moves_ = data.rid_moves && (key_form.empty() || key_form != UniqueKeyForm(before->cursors));
+		rid_moves_ = now.columnstore
+						 ? digests_ && !digests_->Keyed()
+						 : data.rid_moves && (key_form.empty() || key_form != UniqueKeyForm(before->cursors));
 		lone_ = make_uniq<LoneRows>(context, bits, memory, rid_moves_);
 		if (rid_moves_) {
 			by_rid_ = make_uniq<LoneRows>(context, bits, memory);
@@ -1530,14 +1574,43 @@ public:
 	//! Pages a unit takes, as the scan's.
 	static constexpr size_t UNIT_PAGES = 64;
 
-	size_t Units() const {
+	//! The page units, then a unit a compressed rowgroup's job (spec 089 PR 1d).
+	size_t PageUnits() const {
 		return static_cast<size_t>((works_ + UNIT_PAGES - 1) / UNIT_PAGES);
+	}
+	size_t Units() const {
+		return PageUnits() + (compressed_ ? compressed_->Jobs().size() : 0);
+	}
+
+	const CompressedChanges *Compressed() const {
+		return compressed_.get();
 	}
 
 	//! The changes of one unit's pages into `task` (its items, its rows left unpaired).
 	void CollectUnit(CollectTask &task, size_t unit) {
 		if (sha256_) {
 			task.hash.UseSha256();
+		}
+		if (unit >= PageUnits()) {
+			// A compressed rowgroup's job: its tuples returned as its rowgroup is read (ChangeItem::WHOLE_JOB) -- or,
+			// to pair (spec 089 PR 1d: not a rowset read whole), each tuple digested and kept unpaired.
+			const size_t j = unit - PageUnits();
+			const CompressedJob &job = compressed_->Jobs()[j];
+			if (digests_ && !job.whole) {
+				DigestJob(task, j);
+				return;
+			}
+			ChangeItem item;
+			item.old_side = job.old_side;
+			item.partition = j;
+			item.page.file = ChangeItem::COMPRESSED_FILE;
+			item.page.page = static_cast<uint32_t>(job.rowgroup_id);
+			item.slot = ChangeItem::WHOLE_JOB;
+			item.kind = job.kind;
+			item.cause = job.cause;
+			item.work = works_ + j;
+			task.items.push_back(item);
+			return;
 		}
 		const uint64_t from = static_cast<uint64_t>(unit) * UNIT_PAGES;
 		for (uint64_t i = from; i < std::min<uint64_t>(works_, from + UNIT_PAGES); i++) {
@@ -1728,7 +1801,8 @@ public:
 			   (uint64_t(2) << bits) * buffers.GetBlockAllocSize() <= limit / 8) {
 			bits++;
 		}
-		placed_ = make_uniq<PlacedChanges>(context, bits, works_, memory_);
+		placed_ =
+			make_uniq<PlacedChanges>(context, bits, works_ + (compressed_ ? compressed_->Jobs().size() : 0), memory_);
 		if (rid_moves_) {
 			SortedRows older(context, true), newer(context, false);
 			for (idx_t i = 0; i < LonePartitions(); i++) {
@@ -1938,6 +2012,10 @@ private:
 			return;
 		}
 		std::sort(slots.begin(), slots.end());
+		if (digests_) {
+			KeepValued(task, old_side, partition, at, page, rows, slots);
+			return;
+		}
 		const ChangeSide &side = old_side ? *before_ : now_;
 		const PartitionCursor &cursor = side.cursors[partition];
 		const RowsetLayout &layout = *cursor.layout;
@@ -2012,7 +2090,7 @@ private:
 		const OffRowCheck mask_only = MaskOnly(w.partition);
 		ReadPageRows(before_->data, before_->cursors[w.partition], task.page, task.old_rows,
 					 off_row_table_ && !rid_moves_ ? &mask_only : nullptr, -1, nullptr, &form_);
-		if (rid_moves_) {
+		if (rid_moves_ || digests_) {
 			std::vector<uint16_t> slots;
 			for (const auto &r : task.old_rows) {
 				slots.push_back(r.slot);
@@ -2133,7 +2211,7 @@ private:
 			}
 			auto o = old_by_rid.find(r.rid);
 			if (o == old_by_rid.end()) {
-				if (rid_moves_) {
+				if (rid_moves_ || digests_) {
 					moved_new.push_back(r.slot);
 				} else {
 					KeepLone(task, false, i, p, r);
@@ -2154,15 +2232,207 @@ private:
 			old_by_rid.erase(o);
 		}
 		for (const auto &o : old_by_rid) {
-			if (rid_moves_) {
+			if (rid_moves_ || digests_) {
 				moved_old.push_back(o.second->slot);
 			} else {
 				KeepLone(task, true, old_partition, p, *o.second);
 			}
 		}
-		if (rid_moves_) {
+		if (rid_moves_ || digests_) {
 			KeepDigested(task, false, i, p, task.page, task.rows, moved_new);
 			KeepDigested(task, true, old_partition, p, task.old_page, task.old_rows, moved_old);
+		}
+	}
+
+	//! Spec 089 PR 1d: D4's key of a columnstore -- the same index columns in both states (PickRowKey over each state's
+	//! indexes) --, none when either state has none or they differ (a key change is the applier's D7 compare).
+	std::vector<int32_t> ColumnstoreKey(ClientContext &context) const {
+		auto pick = [&](const ChangeSide &side, const CatalogTable &table, const char *which) {
+			const IndexCatalog indexes =
+				ReadStateIndexes(*side.data.catalog, side.data.Store(), *side.data.catalog->tables, which);
+			auto doubt = indexes.doubtful.find(table.object_id);
+			return PickRowKey(table, indexes.Of(table.object_id),
+							  doubt == indexes.doubtful.end() ? std::string() : doubt->second);
+		};
+		const RowKey newer = pick(now_, *data_.new_table, "the newer state's");
+		const RowKey older = pick(*before_, *data_.old_table, "the older state's");
+		if (newer.index_id < 0 || older.index_id < 0 || newer.columns != older.columns) {
+			return std::vector<int32_t>();
+		}
+		return newer.columns;
+	}
+
+	//! Spec 089 PR 1d: rows `slots` of a columnstore's delta-store page (`side`'s cursor `partition`), staged as the
+	//! listing stages them and kept unpaired by the digests of their values (ColumnstoreDigests): keyed, by the key's
+	//! digest -- paired by it (PairPartition) --; else (rid_moves) by their _mssql_rid.
+	void KeepValued(CollectTask &task, bool old_side, size_t partition, const PagePointer &at, const Page &page,
+					const std::vector<PageRow> &rows, const std::vector<uint16_t> &slots) {
+		const ChangeSide &side = old_side ? *before_ : now_;
+		const PartitionCursor &cursor = side.cursors[partition];
+		const RowsetLayout &layout = *cursor.layout;
+		const int s = old_side ? 1 : 0;
+		if (!task.stagers[s]) {
+			task.stagers[s] = make_uniq<RecordStager>(old_side ? *data_.old_table : *data_.new_table,
+													  digests_->Columns(old_side), data_.forms);
+			task.staged[s].Initialize(Allocator::Get(context_), task.stagers[s]->Types());
+		}
+		if (!task.digest_scratch) {
+			task.digest_scratch = digests_->NewScratch(context_);
+		}
+		RecordStager &stager = *task.stagers[s];
+		stager.UseLayout(layout);
+		stager.UseValuePrefix(cursor.delta_store);
+		stager.UseOffRow(old_side ? &old_fetch_ : &new_fetch_, cursor.off_row);
+		std::vector<bool> needed;
+		stager.MarkNeeded(needed);
+		SlotReader reader(side.data, layout, page, needed);
+		std::vector<const PageRow *> pending;
+		uint64_t held = 0;
+		auto flush = [&]() {
+			if (pending.empty()) {
+				return;
+			}
+			const idx_t count = stager.Count();
+			stager.FinalizeChunk();
+			task.staged[s].SetChildCardinality(count);
+			digests_->Of(context_, *task.digest_scratch, old_side, task.staged[s], count, task.full, task.keys);
+			for (idx_t k = 0; k < count; k++) {
+				LoneRow lone;
+				lone.item.old_side = old_side;
+				lone.item.partition = partition;
+				lone.item.page = at;
+				lone.item.slot = pending[k]->slot;
+				lone.item.work = task.work;
+				lone.rid = digests_->Keyed() ? task.keys[k] : pending[k]->rid;
+				lone.record = task.full[k];
+				task.lone.push_back(std::move(lone));
+			}
+			pending.clear();
+			memory_.Release(held);
+			held = 0;
+		};
+		bool begun = false;
+		for (const auto &r : rows) {
+			if (!std::binary_search(slots.begin(), slots.end(), r.slot)) {
+				continue;
+			}
+			if (!reader.Read(r.slot, SlotOffset(page, r.slot))) {
+				throw FormatError("backup: page " + page.header.page_id.ToString() + " slot " + std::to_string(r.slot) +
+								  " of " + name_ + " is no longer a row on its second read");
+			}
+			if (begun && stager.Full()) {
+				flush();
+				begun = false;
+			}
+			if (!begun) {
+				task.staged[s].Reset();
+				stager.BeginChunk(task.staged[s]);
+				begun = true;
+			}
+			const OffRowNeed need = stager.PrepareRow(reader.row);
+			memory_.Add(need.Total());	// its values off row, while the chunk is digested
+			held += need.Total();
+			stager.Append(reader.row);
+			pending.push_back(&r);
+		}
+		if (begun) {
+			flush();
+		}
+	}
+
+	//! Spec 089 PR 1d: job `j`'s tuples (a compressed rowgroup's, not of a rowset read whole), its rowgroup read a
+	//! chunk at a time (RowgroupReader, the digests' columns), each it names digested and kept unpaired -- keyed, by
+	//! the key's digest; else (rid_moves) by its _mssql_rid --, handed to the unpaired rows' partitions a chunk at a
+	//! time (review of 1d: a rowgroup is up to a million rows). D17 as the scan's: its open, then each chunk, held
+	//! while it is used.
+	void DigestJob(CollectTask &task, size_t j) {
+		const CompressedJob &job = compressed_->Jobs()[j];
+		const ChangeSide &side = job.old_side ? *before_ : now_;
+		const auto &ip = side.columnstore->index.partitions[job.index_partition];
+		const auto &g = ip.rowgroups[job.rowgroup];
+		const CatalogTable &table = job.old_side ? *data_.old_table : *data_.new_table;
+		const std::vector<int32_t> &columns = digests_->Columns(job.old_side);
+		if (!task.digest_scratch) {
+			task.digest_scratch = digests_->NewScratch(context_);
+		}
+		const auto hbcolid = columnstore::HbColIds(*side.data.catalog->tables, table.object_id, ip.columnstore);
+		std::vector<int32_t> hbcolids;
+		for (int32_t id : columns) {
+			auto h = hbcolid.find(id);
+			if (h != hbcolid.end()) {
+				hbcolids.push_back(h->second);
+			}
+		}
+		struct Held {
+			CollectMemory &memory;
+			uint64_t bytes = 0;
+			void Hold(uint64_t more) {
+				memory.Release(bytes);
+				bytes = more;
+				memory.Add(bytes);
+			}
+			~Held() {
+				memory.Release(bytes);
+			}
+		} held{memory_};
+		held.Hold(columnstore::RowgroupReader::OpenBytes(ip, g, hbcolids));
+		columnstore::RowgroupReader reader(side.data.Store(), *side.data.catalog->tables, table, ip, g, columns,
+										   data_.forms, nullptr, columnstore::BlobPageFetch(),
+										   columnstore::BlobReadRunner(), LobLeavesAhead(), &primaries_);
+		DataChunk chunk, picked;
+		chunk.Initialize(Allocator::Get(context_), reader.Types());
+		picked.Initialize(Allocator::Get(context_), reader.Types());
+		CompressedChanges::ListCursor list(*compressed_, job);
+		uint32_t next = 0;
+		bool listed_left = list.Next(next);
+		SelectionVector sel(STANDARD_VECTOR_SIZE);
+		std::vector<uint32_t> tuples;
+		while (true) {
+			if (context_.IsInterrupted()) {
+				throw InterruptException();
+			}
+			held.Hold(reader.HeldBytes() + 2 * reader.PeekChunkBytes());
+			chunk.Reset();
+			const bool more = reader.Next(chunk);
+			idx_t count = 0;
+			tuples.clear();
+			for (idx_t r = 0; r < chunk.size(); r++) {
+				const uint32_t tuple = reader.Tuples()[r];
+				while (listed_left && next < tuple) {
+					listed_left = list.Next(next);
+				}
+				const bool listed = listed_left && next == tuple;
+				if (listed != job.except) {
+					sel.set_index(count++, r);
+					tuples.push_back(tuple);
+				}
+			}
+			if (count > 0) {
+				picked.Reset();
+				for (idx_t c = 0; c < chunk.ColumnCount(); c++) {
+					picked.data[c].Slice(chunk.data[c], sel, count);
+				}
+				picked.SetChildCardinality(count);
+				digests_->Of(context_, *task.digest_scratch, job.old_side, picked, count, task.full, task.keys);
+				for (idx_t k = 0; k < count; k++) {
+					LoneRow lone;
+					lone.item.old_side = job.old_side;
+					lone.item.partition = j;
+					lone.item.page.file = ChangeItem::COMPRESSED_FILE;
+					lone.item.page.page = static_cast<uint32_t>(job.rowgroup_id);
+					lone.item.slot = tuples[k];
+					lone.item.work = works_ + j;
+					lone.rid =
+						digests_->Keyed() ? task.keys[k] : CompressedRowId(job.columnstore, job.rowgroup_id, tuples[k]);
+					lone.record = task.full[k];
+					task.lone.push_back(std::move(lone));
+				}
+				lone_->Add(task.appender, task.lone);  // into the partitions, which spill
+				task.lone.clear();
+			}
+			if (!more) {
+				break;
+			}
 		}
 	}
 
@@ -2209,6 +2479,9 @@ private:
 		works_ += pages.size();
 	}
 	std::unique_ptr<LoneRows> lone_;
+	std::unique_ptr<CompressedChanges> compressed_;	 // a columnstore's (spec 089 PR 1d)
+	std::unique_ptr<ColumnstoreDigests> digests_;	 // a columnstore's, when its rows are paired (spec 089 PR 1d)
+	columnstore::PrimaryDictionaries primaries_;	 // a columnstore's shared primary dictionaries, its jobs' readers
 	bool rid_moves_ = false;
 	std::unique_ptr<LoneRows> by_rid_;	// under rid_moves: the rows no value paired, by _mssql_rid
 	std::unique_ptr<PlacedChanges> placed_;
@@ -2224,6 +2497,9 @@ ChangeCollector::~ChangeCollector() = default;
 
 size_t ChangeCollector::Units() const {
 	return impl_->Units();
+}
+const CompressedChanges *ChangeCollector::Compressed() const {
+	return impl_->Compressed();
 }
 std::shared_ptr<CollectTask> ChangeCollector::NewTask() const {
 	return std::make_shared<CollectTask>();

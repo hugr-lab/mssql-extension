@@ -621,8 +621,11 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
       them: one pass over their bytes, local or remote, once per backup while its entry is cached. A log that cannot
       be read (one not whole) is kept in the cache with why, so it is not opened and read again by every listing; a
       TDE database's log is read under its DEK (spec 101 part 5), and with no secret for it the listing is refused
-      by name and nothing is kept; the logs are opened under the states' strict_layout, so an attached backup's
-      entries serve them; `table_changes` reads them at init, so a DESCRIBE reads none.
+      by name and nothing is kept; a file the storage does not deliver (an I/O or HTTP error) fails the listing, as
+      a read of the states' files does -- an error, a transient one too, is never taken for a log with no TRUNCATE
+      (owner, review of #823: with a WARNING the feed would list a TRUNCATE the units cannot tell, its reload having
+      taken back the page it freed, as updates in place); the logs are opened under the states' strict_layout, so an
+      attached backup's entries serve them; `table_changes` reads them at init, so a DESCRIBE reads none.
     - A savepoint: a unit is given back when its last word in the transaction is a compensation record setting its
       extents again, so `SAVE TRAN s; TRUNCATE t; ROLLBACK TRAN s; TRUNCATE t; COMMIT` is a TRUNCATE; across two logs
       the latest log's word counts (they are merged in LastLSN order). A compensation record clearing an extent's bit
@@ -651,6 +654,72 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
   when `rid_moves` is on, else a delete and an insert). A REBUILD stays a `table_reload` (088 acceptance 8). The
   B-tree row locator (`column_id` 65535, 088 A4) is not used as an identity until its meaning is
   measured.
+  PR 1d's design (owner, 2026-12-20: built on DuckDB's memory and threads from the start, every structure that grows
+  with the rows one DuckDB spills):
+  - **The sides.** A CCI partition gives the collector its delta stores (OPEN and CLOSED rowgroups) as rowstore
+    rowsets (`BuildDeltaCursor`, keyed by the hidden column), compared page by page past the watermark as any rowstore
+    (Compare, OldOnly, InsertAll, DeleteAll, and 1c's whole-rowset reads by cause); its COMPRESSED rowgroups by id;
+    and its delete bitmap (ownertype 2, keyed by (rowgroup, tuple)).
+  - **Compressed rows** (D7: a rowgroup's rows never change). By rowset and rowgroup id: a rowgroup COMPRESSED in both
+    states changes by its bitmap entries -- one only the newer state has deletes the older tuple, one only the older
+    has makes the newer tuple live again --; one COMPRESSED in the older state only (gone, or TOMBSTONE) has its live
+    tuples deleted; one in the newer only its live tuples inserted. Both states' bitmaps are read whole, their pages as
+    units, and their entries go through DuckDB's `Sort` by (rowset, rowgroup, tuple, side), external past the operator
+    budget; one pass over the sorted runs gives each rowgroup its tuples, kept in a buffer-managed collection (no
+    entry held per tuple in memory). A seek into the bitmap's B-tree, so only the pages of the rowgroups in question
+    are read, is later work.
+  - **Their values** come from `RowgroupReader`, a rowgroup a unit claimed by DuckDB's threads and read a vector at a
+    time, its needed tuples sliced out: once for the pairing's digests, once more for the output. A rowgroup inserted
+    whole with nothing to pair is not listed tuple by tuple: the output streams it.
+  - **Pairing.** A CCI's rows are digested by their values as DuckDB holds them, the older state's cast to the newer
+    state's types first -- a delta-store row and the compressed tuple the tuple mover made of it are one digest,
+    whatever their stored forms (and a widened column's values too). With a usable unique B-tree key (D4) the rows pair
+    by the key's values first, always: equal values are no change (the tuple mover, a REORGANIZE merge), others an
+    update. Without one, `rid_moves` pairs them by their values (moves), else they are deletes and inserts. The
+    pairing is 1c's: radix partitions and `Sort`s, spilled.
+  - `_mssql_rid` / `_mssql_page` are the scan's (088 D3: `02` for a compressed tuple, `03` for a delta-store row); under
+    `recovery := true` both states' rowgroups, bitmaps and delta stores are their recovered ones (090 PR 4).
+  - As built (2026-12-20), measured on the committed fixtures: `columnstore_more`'s `cs_pk` (a nonclustered primary key
+    beside the CCI: compressed rows deleted and updated, 300 rows trickled, a REORGANIZE) lists 63 deletes, 300 inserts
+    and 50 updates -- the tuple mover's rows no change --, and each CCI's changes are its heap twin's by their values
+    (`cs_addcol`'s columns added after compression too; the heap pairs two trickled rows by place with rows deleted
+    from their slots, D3's limit, where the CCI gives a delete and an insert); `chain`'s keyless `cci` (c07: rows into
+    its delta store, deletes, the tuple mover) passes the feed check over every pair of versions, recovered, and under
+    `rid_moves` pairs its 2,994 moved rows as moves; `columnstore_rebuild`'s TRUNCATE gives its 1,000 compressed rows
+    with `truncate` and its reload from the delta store, a REORGANIZE's rows a delete and an insert each (moves under
+    `rid_moves`), a partition switched out to a table dropped plain deletes. The oracle lane checks `cci` on every
+    version (compare_feed.py) and each CCI of `columnstore_more` and `moves` against its twin.
+  - Review of 1d (a fresh agent's, 2026-12-20), folded in:
+    - A job's digested tuples go to the unpaired rows' partitions a chunk at a time (a rowgroup is up to a million
+      rows), its reader's memory held as the scan's (its open, then each chunk); the shared primary dictionaries
+      (`PrimaryDictionaries`) serve its readers and the output's.
+    - A column added in the step is in the digest, NULL in the older rows: an update of it is a change by the key (it
+      was lost); a moved row whose added column holds a default other than NULL reads as an update to the same values.
+    - Two rowgroups of one id in both states whose rows or segments' blobs differ are not one rowgroup: each read whole
+      (a TRUNCATE neither the units nor the log told, its reload compressed, would have listed nothing).
+    - The bitmaps' pages are read as the collector reads a state's (under recovery a rowless page holds none), a
+      columnstore's LOB unit is no value tree's (ChangedOffRowPages takes its delta stores' units only), and what a
+      rowgroup's reader could not read is said once (D5).
+    - `moves.sql` gained three columnstores beside heap twins: `k_add` (keyed: a column added and set on every tenth
+      row, every 97th row's v negated -- 547 updates by the key, the twin's), `k_trunc` (TRUNCATEd and compressed again:
+      3,000 deletes for it and 3,000 inserts, both forms), `n_merge` (keyless: a REORGANIZE merging four rowgroups after
+      two of three rows were deleted -- under `rid_moves` 1,333 moves and the twin's 2,667 deletes).
+    - Measured there: a columnstore's ADD COLUMN logs its rowset's HOBT_DDLs, then allocates and frees its LOB unit's
+      extents in the same transaction -- read as a TRUNCATE by 1c's rule. A unit allocated to before it frees anything
+      is no TRUNCATE's (a TRUNCATE frees first, its reload after); an INSERT then a TRUNCATE of one table in one
+      transaction is left to the units.
+    - The mapping index a clustered columnstore keeps beside B-tree indexes (ownertype 5) holds none of the rows the scan
+      reads: restore mode no longer guards it (its records in the tail made `k_add` unrecoverable), and a table's base
+      units (`BaseUnitsOf`, D11's and restore mode's coverage) leave it out -- but count every unit of a columnstore
+      its catalog does not describe, which restore mode guards whole.
+    - A second fresh review: a unit's first word over every part of a transaction decides, not each part's alone (a
+      TRUNCATE rolled back to a savepoint at one log's end, reloaded and truncated again in the next, was missed); every
+      free is kept beside the allocated-first units, and Merge takes the earliest part's word. The scanner holds each
+      unit's state for a lookup a record -- a bulk load allocates extents by the million, of thousands of
+      partitions' units.
+  - Second review of #823, point 1, for C3: with a log version as the older state, a transaction open across two or more
+    log backups before it has its BEGIN in none read; the merge must reach back a log backup at a time until it finds
+    the BEGIN or a data backup's tail. Today the older state is a full or a differential, whose tail holds it.
 - **By-value comparison where layouts differ** (files-as-base, 085's fixes). E25 §2 measured a REBUILD
   after an `ALTER COLUMN` listing every row. Whether 086 PR 2's by-value form (`ValueForm`) now covers it
   is checked first, and the comparison is fixed if not. PR 1c: it did not (`moves.sql`'s `c_alter`, a
@@ -916,7 +985,7 @@ Acceptance:
   5. By-value comparison where layouts differ: check, fix if needed — 1–2 d
 - PR 1d, clustered columnstore:
   6. Clustered columnstore row changes (rowgroups, delete bitmap, delta stores, pairing by key or
-     digest) — 8–10 d
+     digest) — 8–10 d (revised 2026-12-20 with the design above: 9–11 d)
 
 **PR 2 — the applier, DuckLake profile** (after PR 1a–1c; until PR 1d a clustered columnstore table
 is applied by D7's comparison at each step that lists it: correct, slower)

@@ -392,7 +392,10 @@ public:
 //! database's log is read under its DEK (spec 101 part 5): its key asked once a statement, a cached answer's too (087
 //! D4), and with no secret holding it the call is refused by name (MissingBackupKey), as by every reader of that log.
 //! A log that cannot be read otherwise (one not whole, one whose DEK the backup does not name) is none, with a WARNING:
-//! the units then say what they can (Truncated).
+//! the units then say what they can (Truncated). A file the storage does not deliver (an I/O or HTTP error: gone,
+//! refused, a timeout), at its open here or mid-read, fails the call, as any read of the states' files does: were it
+//! a WARNING, an error (a transient one too) would list a TRUNCATE the units cannot tell (its reload took back the
+//! page it freed) as updates in place (owner, review of #823).
 shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vector<std::string> &paths,
 										uint32_t position, int8_t strict_layout, const char *function) {
 	BackupAt at;

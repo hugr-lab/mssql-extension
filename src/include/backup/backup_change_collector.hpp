@@ -11,11 +11,14 @@
 #pragma once
 
 #include "backup/backup_changes_function.hpp"
+#include "backup/backup_hash.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_scan_internal.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "backup/columnstore/cs_catalog.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
@@ -42,12 +45,16 @@ enum class ChangeCause : uint8_t { None, Truncate, SwitchOut };
 enum class ChangeListing : uint8_t { All, Insertions, Deletions };
 
 //! A row to return: its state (the older or the newer), partition (of that state's table), place, and
-//! what it is.
+//! what it is. Spec 089 PR 1d: a clustered columnstore's compressed tuple is no page's -- `page.file` is
+//! COMPRESSED_FILE, `partition` the collector's rowgroup job (CompressedJob), `page.page` its rowgroup's id and `slot`
+//! its tuple, or WHOLE_JOB for every tuple the job names (returned as its rowgroup is read, none listed).
 struct ChangeItem {
+	static constexpr uint16_t COMPRESSED_FILE = 0xFFFF;
+	static constexpr uint32_t WHOLE_JOB = 0xFFFFFFFFu;
 	bool old_side = false;
 	size_t partition = 0;
 	PagePointer page;
-	uint16_t slot = 0;
+	uint32_t slot = 0;
 	ChangeKind kind = ChangeKind::Insert;
 	//! Its page's place among the collection's pages (ChangeCollector's work list, in page order): where a row
 	//! that moved is returned from once paired (PlacedChanges).
@@ -56,12 +63,34 @@ struct ChangeItem {
 	//! Spec 089 PR 1c: the postimage of a move (rid_moves := true, a row paired by its values with one of another
 	//! _mssql_rid): that row's _mssql_rid (_mssql_old_rid); empty for every other row.
 	std::string old_rid;
+
+	bool Compressed() const {
+		return page.file == COMPRESSED_FILE;
+	}
 };
 
-//! One state's side of the comparison: the table, read as the scan reads it (BuildPartition, RowId).
+//! Spec 089 PR 1d: a clustered columnstore state's columnstore, as its scan reads it (StatementColumnstore: the copy's,
+//! or the recovered stage's), its rowgroups, segments and dictionaries by partition.
+struct ColumnstoreSide {
+	std::shared_ptr<const columnstore::ColumnstoreMetadata> metadata;
+	columnstore::ColumnstoreIndex index;
+	//! By index partition: its delete bitmap's in-row unit, layout (two int columns, (rowgroup, tuple)) and pages; no
+	//! unit for a partition with no bitmap.
+	struct Bitmap {
+		const SysAllocUnit *unit = nullptr;
+		RowsetLayout layout;
+		std::shared_ptr<const std::vector<PagePointer>> pages;
+	};
+	std::vector<Bitmap> bitmaps;
+};
+
+//! One state's side of the comparison: the table, read as the scan reads it (BuildPartition, RowId). A clustered
+//! columnstore's cursors are its delta stores' (BuildDeltaCursor), its compressed rowgroups `columnstore`'s.
 struct ChangeSide {
 	ScanBindData data;
-	std::vector<PartitionCursor> cursors;  // by partition index of data.entry
+	std::vector<PartitionCursor>
+		cursors;  // a rowstore's by partition index of data.entry; a columnstore's delta stores
+	std::shared_ptr<const ColumnstoreSide> columnstore;
 };
 
 struct TableChangesBindData : public TableFunctionData {
@@ -185,10 +214,111 @@ private:
 
 //! One state's side of a table, read as the scan reads it: its partitions' cursors. Spec 089 D2: with `stage`, the
 //! table recovered (its pages read through `table`'s store, or the stage's when recovery plans none of its units and
-//! none keeps it from being recovered), as a recovered scan reads it.
-ChangeSide MakeSide(const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
+//! none keeps it from being recovered), as a recovered scan reads it. Spec 089 PR 1d: a clustered columnstore's delta
+//! stores (OPEN and CLOSED rowgroups) its cursors, its columnstore read as the scan reads it.
+ChangeSide MakeSide(ClientContext &context, const std::shared_ptr<OpenedCatalog> &catalog, const CatalogTable &entry,
 					const std::shared_ptr<const RecoveredBackup> &stage = nullptr,
 					const std::shared_ptr<const RecoveredTable> &table = nullptr);
+
+//! Spec 089 PR 1d: the delta stores (OPEN and CLOSED rowgroups) of clustered columnstore `side`'s table as its cursors,
+//! and its columnstore -- rowgroups, segments, dictionaries, delete bitmaps -- as its scan reads them.
+void AddColumnstoreSide(ClientContext &context, ChangeSide &side);
+
+//! Spec 089 PR 1d: a compressed rowgroup's tuples that changed between the states -- those listed, or every one but
+//! those listed (`except`: a rowgroup one state alone has, its bitmap's tuples the listed) -- deleted from the older
+//! state's rowgroup or inserted from the newer's.
+struct CompressedJob {
+	bool old_side = false;
+	size_t index_partition = 0;	 // in that side's ColumnstoreSide::index.partitions
+	size_t rowgroup = 0;		 // in that partition's rowgroups
+	uint64_t columnstore = 0;	 // its columnstore rowset (088 D3's _mssql_rid)
+	int32_t rowgroup_id = 0;
+	int64_t rows = 0;  // its rows (syscsrowgroups)
+	bool except = false;
+	//! Read whole and paired with no row (spec 089 PR 1c: a rowset a TRUNCATE emptied or a SWITCH OUT took, either
+	//! state's rows).
+	bool whole = false;
+	ChangeKind kind = ChangeKind::Insert;
+	ChangeCause cause = ChangeCause::None;
+	//! Its listed tuples, ascending: `count` rows of that side's list from `first_row`.
+	idx_t first_row = 0, count = 0;
+	//! The tuples it names: its rowgroup's rows less the listed, or the listed.
+	uint64_t Tuples() const {
+		const uint64_t all = static_cast<uint64_t>(std::max<int64_t>(0, rows));
+		return except ? all - std::min<uint64_t>(all, count) : count;
+	}
+};
+
+//! Spec 089 PR 1d: a clustered columnstore's compressed changes between two states (088 D7: a rowgroup's rows never
+//! change; its bitmap's entries do, and rowgroups appear and go), as jobs a rowgroup each. Built from both states'
+//! delete bitmaps, read whole -- their pages read side by side on DuckDB's ASYNC pool, their entries through DuckDB's
+//! Sort (external past the operator budget) by (columnstore rowset, rowgroup, tuple, state) -- and their rowgroups; the
+//! listed tuples kept in a buffer-managed collection a side (evicted past memory_limit), not in memory.
+class CompressedChanges {
+public:
+	//! `whole`: the rowsets read whole (spec 089 PR 1c: a TRUNCATE's, a SWITCH OUT's), their rowgroups' live tuples
+	//! all deleted (with the cause) or inserted, whatever the other state holds under their ids.
+	CompressedChanges(ClientContext &context, const ChangeSide &now, const ChangeSide *before,
+					  const WholeRowsets &whole);
+	~CompressedChanges();
+	const std::vector<CompressedJob> &Jobs() const {
+		return jobs_;
+	}
+	//! A job's listed tuples, read in order a chunk of the list at a time.
+	class ListCursor {
+	public:
+		ListCursor(const CompressedChanges &changes, const CompressedJob &job);
+		//! The next listed tuple; false past the last.
+		bool Next(uint32_t &tuple);
+
+	private:
+		const ColumnDataCollection &list_;
+		idx_t next_, end_;
+		idx_t loaded_ = DConstants::INVALID_INDEX;
+		DataChunk chunk_;
+	};
+	//! The bitmaps' entries read (both states'), for the tests.
+	uint64_t entries = 0;
+
+private:
+	std::vector<CompressedJob> jobs_;
+	unique_ptr<ColumnDataCollection> lists_[2];	 // the older side's jobs' listed tuples, the newer's
+};
+
+//! Spec 089 PR 1d: a clustered columnstore's changed rows digested by their values as DuckDB holds them, whatever
+//! stores them (a delta-store record, a compressed tuple): the newer state's stored columns, by column id, the older
+//! state's values cast to the newer state's types -- a column added in the step NULL in its rows (review of 1d: an
+//! update of an added column is a change; a moved row whose added column holds a default other than NULL reads as an
+//! update to the same values, which an applier applies as none) --, put in DuckDB's sort-key form and hashed
+//! (BytesHash), so the tuple mover's row is one digest in its delta store and in the rowgroup it went to. With `key`
+//! (D4's pick, the same columns in both states), the key's values digested apart, which the rows pair by.
+class ColumnstoreDigests {
+public:
+	ColumnstoreDigests(const TableChangesBindData &data, const std::vector<int32_t> &key, bool sha256);
+	//! The column ids a side's rows are staged or read with for a digest, in its order: the newer state's, and the
+	//! older state's (those of them it has).
+	const std::vector<int32_t> &Columns(bool old_side) const {
+		return old_side ? older_columns_ : columns_;
+	}
+	bool Keyed() const {
+		return !key_.empty();
+	}
+	//! A task's buffers.
+	struct Scratch;
+	std::shared_ptr<Scratch> NewScratch(ClientContext &context) const;
+	//! The digests of `values`' first `count` rows (a side's Columns(old_side), in that side's types): `full` each
+	//! row's, and when Keyed() `key` each row's key's (its 16 bytes).
+	void Of(ClientContext &context, Scratch &scratch, bool old_side, DataChunk &values, idx_t count,
+			std::vector<Digest> &full, std::vector<std::string> &key) const;
+
+private:
+	std::vector<int32_t> columns_;		  // the newer state's
+	std::vector<int32_t> older_columns_;  // those the older state has, in order
+	std::vector<idx_t> older_at_;		  // by place in columns_: its place in older_columns_, or INVALID_INDEX
+	std::vector<idx_t> key_;			  // places in columns_
+	vector<LogicalType> newer_types_, older_types_;
+	bool sha256_;
+};
 
 //! A task's buffers, reused unit to unit (backup_change_collector.cpp).
 struct CollectTask;
@@ -224,6 +354,9 @@ public:
 	//! The next list of the paired rows, held (`bytes`) until ReleaseItems; false when none is left.
 	bool TakePlaced(ClientContext &context, std::vector<ChangeItem> &items, uint64_t &bytes);
 	void ReleaseItems(uint64_t bytes);
+	//! Spec 089 PR 1d: a clustered columnstore's compressed changes (the jobs a compressed item's `partition` names);
+	//! none for a rowstore.
+	const CompressedChanges *Compressed() const;
 
 private:
 	class Impl;

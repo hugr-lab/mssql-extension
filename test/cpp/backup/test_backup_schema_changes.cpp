@@ -947,7 +947,7 @@ int main() {
 		Check(first.transactions.at(0x10).rowsets == std::vector<uint64_t>({rowset}) &&
 				  first.transactions.at(0x10).units == std::vector<uint64_t>({unit}),
 			  "its rowset as HOBT_DDL names it (index << 48 | object << 16 | partition), its unit as the IAM record's");
-		TruncateScanner two{Lsn()};
+		TruncateScanner two{last, Lsn()};  // the next log backup: from the first's LastLSN
 		two.Add(marker(2000, 1, 0x15, log_op::COMMIT_XACT));
 		const BackupTruncates second = two.Finish();
 		const auto merged = LoggedTruncates::Merge({&first, &second}, Lsn(), Lsn());
@@ -1030,7 +1030,7 @@ int main() {
 		const BackupTruncates begun_only = begins.Finish();
 		Check(begun_only.transactions.count(0x30) && begun_only.transactions.at(0x30).begun,
 			  "a transaction begun and open at LastLSN, no evidence yet: kept, its BEGIN read");
-		TruncateScanner ends{Lsn()};
+		TruncateScanner ends{last, Lsn()};
 		ends.Add(freed(2001, 1, 0x30, unit));
 		ends.Add(altered(2001, 2, 0x30, 0x8e));
 		ends.Add(marker(2001, 3, 0x30, log_op::COMMIT_XACT));
@@ -1063,7 +1063,7 @@ int main() {
 		open_free.Add(freed(32, 2, 0x32, unit));
 		open_free.Add(altered(32, 3, 0x32, 0x8e));
 		const BackupTruncates freed_first = open_free.Finish();
-		TruncateScanner given_back{Lsn()};
+		TruncateScanner given_back{last, Lsn()};
 		LogRecord regain_later = freed(2002, 1, 0x32, unit);
 		held.back()[52] = 1;
 		regain_later.flags = LogRecord::COMPENSATION;
@@ -1194,13 +1194,85 @@ int main() {
 		head_part.Add(freed(37, 2, 0x37, unit));
 		head_part.Add(altered(37, 3, 0x37, 0x8e));
 		const BackupTruncates head = head_part.Finish();
-		TruncateScanner commit_part{Lsn(), Lsn()};
+		TruncateScanner commit_part{tail_end, Lsn()};  // from where the first part's ends
 		commit_part.Add(marker(2004, 1, 0x37, log_op::COMMIT_XACT));
 		const BackupTruncates tail_part = commit_part.Finish();
 		Check(LoggedTruncates::Merge({&head, &tail_part}, Lsn(), Lsn()).truncates.size() == 1,
 			  "two parts alone (the rollback in neither) read as one");
 		Check(LoggedTruncates::Merge({&head, &seen_whole, &tail_part}, Lsn(), Lsn()).truncates.empty(),
 			  "with the log that holds it whole: none");
+
+		// Spec 089 PR 1d: a clustered columnstore's ADD COLUMN alters its rowset, then allocates and frees extents of
+		// its LOB unit (measured: HOBT_DDLs, 64 allocations, 63 frees); a TRUNCATE frees first. A unit allocated to
+		// before any free is none -- in one log, and across two (the allocation open at the first's end) --; a TRUNCATE
+		// and its reload in one transaction (frees, then allocations) is one.
+		auto allocated = [&](uint32_t block, uint16_t slot, uint64_t transaction, uint64_t of_unit) {
+			LogRecord r = freed(block, slot, transaction, of_unit);
+			held.back()[52] = 1;  // the value set: 1, an extent allocated
+			return r;
+		};
+		TruncateScanner add_column(last);
+		add_column.Add(marker(38, 1, 0x38, log_op::BEGIN_XACT));
+		add_column.Add(altered(38, 2, 0x38, 0x8e));
+		add_column.Add(allocated(38, 3, 0x38, unit));
+		add_column.Add(freed(38, 4, 0x38, unit));
+		add_column.Add(marker(38, 5, 0x38, log_op::COMMIT_XACT));
+		const BackupTruncates added = add_column.Finish();
+		Check(LoggedTruncates::Merge({&added}, Lsn(), Lsn()).truncates.empty(),
+			  "a rowset altered, its unit allocated to, then freed: none");
+		TruncateScanner first_part(last);
+		first_part.Add(marker(39, 1, 0x39, log_op::BEGIN_XACT));
+		first_part.Add(altered(39, 2, 0x39, 0x8e));
+		first_part.Add(allocated(39, 3, 0x39, unit));
+		const BackupTruncates allocated_first = first_part.Finish();
+		TruncateScanner second_part{last, Lsn()};
+		second_part.Add(freed(2005, 1, 0x39, unit));
+		second_part.Add(marker(2005, 2, 0x39, log_op::COMMIT_XACT));
+		const BackupTruncates freed_later = second_part.Finish();
+		Check(LoggedTruncates::Merge({&allocated_first, &freed_later}, Lsn(), Lsn()).truncates.empty(),
+			  "allocated in one log, freed in the next: none");
+		TruncateScanner etl_reload(last);
+		etl_reload.Add(marker(40, 1, 0x40, log_op::BEGIN_XACT));
+		etl_reload.Add(freed(40, 2, 0x40, unit));
+		etl_reload.Add(altered(40, 3, 0x40, 0x8e));
+		etl_reload.Add(allocated(40, 4, 0x40, unit));
+		etl_reload.Add(marker(40, 5, 0x40, log_op::COMMIT_XACT));
+		const BackupTruncates reloaded = etl_reload.Finish();
+		Check(LoggedTruncates::Merge({&reloaded}, Lsn(), Lsn()).truncates.size() == 1,
+			  "a TRUNCATE and its reload in one transaction: one");
+		// A unit's first word over the parts decides (review of PR 1d): a TRUNCATE rolled back to a savepoint at the
+		// first log's end, the table reloaded and truncated again in the next -- its allocation there no first word.
+		TruncateScanner rolled_part(last);
+		rolled_part.Add(marker(41, 1, 0x41, log_op::BEGIN_XACT));
+		rolled_part.Add(freed(41, 2, 0x41, unit));
+		rolled_part.Add(altered(41, 3, 0x41, 0x8e));
+		LogRecord set_again = freed(41, 4, 0x41, unit);
+		held.back()[52] = 1;
+		set_again.flags = LogRecord::COMPENSATION;
+		rolled_part.Add(set_again);
+		const BackupTruncates rolled_first = rolled_part.Finish();
+		TruncateScanner again_part{last, Lsn()};
+		again_part.Add(allocated(2006, 1, 0x41, unit));
+		again_part.Add(freed(2006, 2, 0x41, unit));
+		again_part.Add(marker(2006, 3, 0x41, log_op::COMMIT_XACT));
+		const BackupTruncates truncated_again = again_part.Finish();
+		Check(LoggedTruncates::Merge({&rolled_first, &truncated_again}, Lsn(), Lsn()).truncates.size() == 1,
+			  "rolled back in one log, reloaded and truncated again in the next: one");
+		// The same in one log: one.
+		TruncateScanner one_log(last);
+		one_log.Add(marker(42, 1, 0x42, log_op::BEGIN_XACT));
+		one_log.Add(freed(42, 2, 0x42, unit));
+		one_log.Add(altered(42, 3, 0x42, 0x8e));
+		LogRecord set_back = freed(42, 4, 0x42, unit);
+		held.back()[52] = 1;
+		set_back.flags = LogRecord::COMPENSATION;
+		one_log.Add(set_back);
+		one_log.Add(allocated(42, 5, 0x42, unit));
+		one_log.Add(freed(42, 6, 0x42, unit));
+		one_log.Add(marker(42, 7, 0x42, log_op::COMMIT_XACT));
+		const BackupTruncates again_one = one_log.Finish();
+		Check(LoggedTruncates::Merge({&again_one}, Lsn(), Lsn()).truncates.size() == 1,
+			  "rolled back, reloaded and truncated again in one log: one");
 	}
 
 	if (failures) {

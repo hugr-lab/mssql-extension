@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <set>
 
 namespace duckdb {
 namespace mssql {
@@ -919,9 +920,27 @@ size_t FuzzinessMemo::MemoryBytes() const {
 }
 
 std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table) {
+	// A clustered columnstore's rowsets the scan reads (spec 089 PR 1d): its columnstore rowsets, delta stores and
+	// delete bitmaps -- not the mapping index it keeps beside B-tree indexes (ownertype 5), which holds none of its
+	// rows. One its catalog does not describe (no rowgroups read) has every unit counted, as restore mode guards each.
+	const bool by_role = table.shape == TableShape::Columnstore && table.decodable;
+	std::set<uint64_t> read;
+	if (by_role) {
+		for (const auto &p : table.partitions) {
+			read.insert(p.rowset_id);
+			if (p.delete_bitmap != 0) {
+				read.insert(p.delete_bitmap);
+			}
+			for (const auto &g : p.rowgroups) {
+				if (g.delta_store != 0) {
+					read.insert(g.delta_store);
+				}
+			}
+		}
+	}
 	std::vector<uint64_t> units;
 	for (const auto &u : table.units) {
-		if (u.index_id <= 1) {
+		if (u.index_id <= 1 && (!by_role || read.count(u.unit.owner_id))) {
 			units.push_back(u.unit.auid);
 		}
 	}

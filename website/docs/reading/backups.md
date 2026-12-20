@@ -530,7 +530,7 @@ same `_mssql_rid`; a PAGE page's values are rebuilt from its anchor record and d
 alike on any page, and its changes between two backups (`mssql_backup_table_changes`) are compared by
 value, not by its compressed bytes -- a table rebuilt whole is no change. A table with a clustered columnstore index
 is read too (its compressed rowgroups column by column, its delta stores as rowstore, its delete bitmaps applied;
-`mssql_backup_table_changes` refuses it by name, for now), within `max_memory`: a rowgroup's segment of more than
+its row changes are listed too, [below](#a-clustered-columnstores-row-changes)), within `max_memory`: a rowgroup's segment of more than
 64 KiB is read a window at a time, a smaller one whole, and a dictionary its rowgroups share is decoded once.
 Each chunk reserves what the task's reader holds; between the scan's calls the reader keeps it, at most what its last
 chunk reserved, unreserved. Under `fuzzy := 'warn'` a segment's page that is pending in the backup's copy gives the
@@ -1064,6 +1064,28 @@ then `_mssql_old_rid` and `_mssql_cause` (below). A heap row forwarded to anothe
 reads as a delete and an insert, as does a row deleted and inserted again. A clustered table's rows keep
 theirs wherever they move.
 
+#### A clustered columnstore's row changes
+
+A table with a clustered columnstore index changes differently from a rowstore one: a compressed rowgroup's rows never
+change -- a deleted row is an entry of the partition's delete bitmap, an updated one such an entry and a new row in a
+delta store --, and the tuple mover (or a `REORGANIZE`) moves a delta store's rows into a new compressed rowgroup and
+merges rowgroups into new ones. So its row changes are read from what changed: the delete bitmaps' entries, the
+rowgroups that appeared or went (or became `TOMBSTONE`), and the delta stores' rows, compared as a rowstore's. A row of
+a compressed rowgroup has `_mssql_rid` `0x02` ‖ its rowset, rowgroup and tuple, a delta store's row `0x03` ‖ its
+rowset, rowgroup and hidden key, as the scan gives them.
+
+The rows the tuple mover or a `REORGANIZE` moved are paired. A table with a usable unique B-tree key (the key
+`mssql_backup_indexes` marks `is_row_key`, the same in both states) pairs its rows by that key, always: a row that
+only moved is no change, a row deleted and inserted with other values an update. A table with none pairs them under
+`rid_moves := true` by their values -- each a move whose `_mssql_old_rid` names its delta-store row --, else they are
+deletes and inserts. The values are compared as DuckDB holds them, the older state's cast to the newer state's
+types, whatever stores them. A `REBUILD` is a `table_reload`, a `TRUNCATE` (its rowgroups numbered again from 0)
+and a `SWITCH OUT` give their partition's rows with `_mssql_cause`, as a rowstore's.
+
+Both states' delete bitmaps are read whole for it, their entries sorted through DuckDB's sort (spilled to
+`temp_directory` past `memory_limit` / `operator_memory_limit`), and each changed rowgroup is read a vector at a time,
+twice when its rows are paired (for their digests, then for the rows); nothing of a table is held in memory.
+
 `rid_moves := true` pairs the changed rows by their values first, then by `_mssql_rid`, so a row that only
 moved -- a heap `REBUILD`, a shrink, a `SPLIT` moving a partition's rows -- is one change, not a delete and an
 insert: an `update_preimage` at its older place and an `update_postimage` at its newer, whose
@@ -1097,9 +1119,10 @@ states: the `TRUNCATE` is then read from the log, and the partition is read whol
 Every listing between two versions (`schema_changes`, `changed_tables`, `table_changes`) reads those logs for
 this: one pass over their bytes, local or remote, each backup's log once while it stays in the cache -- what was
 found is kept with it, and so is a log that could not be read whole, with a warning in DuckDB's log (a TDE
-database's log is read under its key, and without the secret for it the listing is refused); a `DESCRIBE` reads
-none. A `TRUNCATE` of a table past 128 extents gives it new allocation units, which
-tell it without the log.
+database's log is read under its key, and without the secret for it the listing is refused). A log file of the
+history that the storage then does not deliver -- gone, refused, a network error -- fails the listing, as a read
+of the backups' pages does, rather than the listing going on without its `TRUNCATE`s. A `DESCRIBE` reads none. A
+`TRUNCATE` of a table past 128 extents gives it new allocation units, which tell it without the log.
 
 Under `recovery := true` (else an attached backup's `recovery` option) both states are read as
 `RESTORE … WITH RECOVERY` leaves them ([above](#reading-a-table-as-restore-gives-it)): a transaction open at

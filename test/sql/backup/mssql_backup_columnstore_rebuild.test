@@ -82,12 +82,30 @@ cs_trunc	10	55
 cs_whole	3000	4501500
 cs_window	1000	2499500
 
-# The row changes: a columnstore's are not listed yet (D7), reload or not; a columnstore made a heap is a reload, so
-# its older state's columnstore is not read -- every row of the heap inserted.
-statement error
-SELECT * FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_part', diff := getvariable('d'));
+# The row changes (spec 089 PR 1d): a reload's every row inserted (cs_part's REBUILD of partition 2: the table's rows
+# all, as any reload); a TRUNCATE's older compressed rows deleted for it and the reload's rows inserted, from its delta
+# store (its rowgroup ids start again in the same rowset); a REORGANIZE's tuple mover, the delta store's rows in a
+# compressed rowgroup, a delete and an insert -- under rid_moves a move each (keyless: by their values); a partition
+# switched out to a table dropped in the same step, plain deletes (spec 089 PR 1c).
+query TTTTII
+SELECT t, change_type, coalesce(_mssql_cause, '-'), form, count(*), sum(id) FROM (
+	SELECT 'cs_part' t, change_type, _mssql_cause, _mssql_rid[1:1] form, id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_part', diff := getvariable('d'))
+	UNION ALL SELECT 'cs_reorg', change_type, _mssql_cause, _mssql_rid[1:1], id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_reorg', diff := getvariable('d'))
+	UNION ALL SELECT 'cs_reorg moves', change_type, _mssql_cause, _mssql_rid[1:1], id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_reorg', diff := getvariable('d'), rid_moves := true)
+	UNION ALL SELECT 'cs_trunc', change_type, _mssql_cause, _mssql_rid[1:1], id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_trunc', diff := getvariable('d'))
+	UNION ALL SELECT 'cs_window', change_type, _mssql_cause, _mssql_rid[1:1], id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_window', diff := getvariable('d'))
+) GROUP BY ALL ORDER BY ALL;
 ----
-whose row changes are not listed yet
+cs_part	insert	-	\x02	2999	4498500
+cs_reorg	delete	-	\x03	1000	500500
+cs_reorg	insert	-	\x02	1000	500500
+cs_reorg moves	update_postimage	-	\x02	1000	500500
+cs_reorg moves	update_preimage	-	\x03	1000	500500
+cs_trunc	delete	truncate	\x02	1000	500500
+cs_trunc	insert	-	\x03	10	55
+cs_window	delete	-	\x02	999	499500
+
+# A columnstore made a heap is a reload, so its older state's columnstore is not read -- every row of the heap inserted.
 
 query TII
 SELECT change_type, count(*), sum(id) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_to_heap', diff := getvariable('d'))

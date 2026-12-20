@@ -229,6 +229,7 @@ set(EXTENSION_SOURCES
     src/backup/backup_reservation.cpp
     src/backup/backup_scan_function.cpp
     src/backup/backup_change_collector.cpp
+    src/backup/backup_change_columnstore.cpp
     src/backup/backup_table_changes_function.cpp
     src/backup/backup_schema_changes.cpp
     src/backup/backup_set.cpp

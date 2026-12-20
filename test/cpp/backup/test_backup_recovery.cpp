@@ -20,6 +20,7 @@
 #include "backup/backup_boot.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_cd_record.hpp"
+#include "backup/backup_fuzzy.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_page_spill.hpp"
 #include "backup/backup_record.hpp"
@@ -1548,7 +1549,8 @@ static void RecoveryChecks() {
 		// Spec 090 PR 4: a clustered columnstore's units planned by their rowsets' roles -- its columnstore rowset's
 		// (in row and LOB) physically, an OPEN delta store's keyed by its hidden NOT NULL int, a TOMBSTONE's with no
 		// key (no layout: the scan reads none of its rows), its delete bitmap (PAGE) as a CD unit keyed by its own
-		// (rowgroup, tuple) --; a rowset of no role guarded, and a delete bitmap of no layout guarded for its records.
+		// (rowgroup, tuple) --; a rowset of no role neither (spec 089 PR 1d), and a delete bitmap of no layout guarded
+		// for its records.
 		{
 			CatalogModel model;
 			CatalogTable t;
@@ -1638,13 +1640,21 @@ static void RecoveryChecks() {
 			};
 			const std::string got = kind(0xA1) + " " + kind(0xA2) + " " + kind(0xA3) + " " + kind(0xA4) + " " +
 									kind(0xA5) + " " + kind(0xA6) + " " + kind(0xA7);
-			Check(got == "lob lob clustered/4+4s lob clustered clustered/1+4s/1+4s guarded",
+			Check(got == "lob lob clustered/4+4s lob clustered clustered/1+4s/1+4s none",
 				  "a columnstore's rowsets planned by role: " + got);
 			Check(plan.units.count(0xA6) && plan.units.at(0xA6).cd && plan.units.at(0xA6).paged &&
 					  plan.units.at(0xA6).layout && plan.units.at(0xA6).key_layout,
 				  "its delete bitmap a PAGE CD unit, with its layout and its key elements' (spec 090 PR 4c)");
-			Check(plan.guarded.at(0xA7).find("no role") != std::string::npos && plan.guarded_by_records.empty(),
-				  "a rowset of no role guarded, named, and not for its records alone: " + plan.guarded.at(0xA7));
+			// Spec 089 PR 1d: a rowset of no role -- the mapping index beside B-tree indexes (ownertype 5), which holds
+			// none of the rows the scan reads -- is neither planned nor guarded, as a nonclustered index's (D2).
+			Check(!plan.guarded.count(0xA7) && !plan.units.count(0xA7) && plan.guarded_by_records.empty(),
+				  "a rowset of no role neither planned nor guarded");
+			// Its base units -- what D11's status and restore mode's coverage are over -- are those planned: not the
+			// rowset of no role; and every unit of a columnstore its catalog does not describe, which restore mode
+			// guards.
+			const std::vector<uint64_t> base = BaseUnitsOf(model.tables.back());
+			Check(base.size() == 6 && std::find(base.begin(), base.end(), 0xA7) == base.end(),
+				  "its base units: its six of a role (" + std::to_string(base.size()) + ")");
 			// A delete bitmap whose layout could not be had: guarded for its records alone, exact as copied when the
 			// tail holds none of them.
 			model.tables.back().partitions.back().delete_bitmap_layout = CatalogRowgroup::NO_LAYOUT;
@@ -1659,6 +1669,8 @@ static void RecoveryChecks() {
 			model.tables.back().decodable = false;
 			model.tables.back().reason = "the columnstore metadata: syscsrowgroups could not be recovered";
 			const RecoveryPlan whole = PlanRecovery(model);
+			Check(BaseUnitsOf(model.tables.back()).size() == 7,
+				  "one its catalog does not describe: every unit its base");
 			Check(whole.units.empty() && whole.guarded.size() == 7 && whole.guarded_by_records.empty() &&
 					  whole.guarded.at(0xA3).find("does not describe") != std::string::npos,
 				  "a columnstore its catalog does not describe guarded whole: " + whole.guarded.at(0xA3));

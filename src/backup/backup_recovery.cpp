@@ -3799,7 +3799,9 @@ void AddUnits(const CatalogTable &t, RecoveryPlan &plan) {
 			continue;
 		}
 		if (t.shape == TableShape::Columnstore && !columnstore && !bitmap) {
-			guarded[auid] = name + ": a clustered columnstore's rowset of no role its catalog names";
+			// A rowset of no role its catalog names -- the mapping index a clustered columnstore keeps beside B-tree
+			// indexes (ownertype 5; spec 089 PR 1d, measured on moves.sql's k_add, its tail writing it) -- holds none
+			// of the rows the scan reads: not redone, as a nonclustered index's (D2).
 			continue;
 		}
 		if (!columnstore && u.compression >= 3) {
