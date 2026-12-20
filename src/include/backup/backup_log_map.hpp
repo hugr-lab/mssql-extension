@@ -69,6 +69,7 @@ struct LogMap {
 	std::unordered_map<uint64_t, LogFormat> formats;
 	//! The records of the allocation pages recovery redoes beside any unit's rows, in log order: a PFS byte (MODIFY_ROW
 	//! in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) and its layout (FORMAT_PAGE in context 0x0a).
+	//! Spec 090 C4: and the boot page's row (IsBootPageRecord), which pass 1 redoes too.
 	std::vector<Lsn> allocation;
 	//! By allocation unit (LogRecord::allocation_unit): the spans of blocks holding its records, in log order, and how
 	//! many records it has.
@@ -109,6 +110,11 @@ private:
 //! Whether `r` is one of the allocation pages' records recovery redoes beside any unit's rows (LogMap::allocation): a
 //! PFS byte (MODIFY_ROW in context 0x0b), an IAM page's bits (SET_BITS in context 0x0a) or its layout (FORMAT_PAGE).
 bool IsAllocationRecord(const LogRecord &r);
+//! Spec 090 C4 (D12): whether `r` changes the boot page's row -- a MODIFY_ROW on 1:9, of its one slot, in whatever
+//! context (measured: 0x14 LCX_BOOT_PAGE, an ALTER DATABASE's and a checkpoint's; 0x17 LCX_BOOT_PAGE_CKPT; 0x0d
+//! LCX_OBJECT_ID, the next object id). Among LogMap::allocation's records, so pass 1 reads them with the allocation
+//! records: the unit they name (BOOT_PAGE_UNIT) is the allocation pages' too, its spans the whole log's.
+bool IsBootPageRecord(const LogRecord &r);
 
 //! Whether `r` is the BEGIN_XACT of a page split's system transaction (its name SplitPage, UTF-16).
 bool IsSplitBegin(const LogRecord &r);

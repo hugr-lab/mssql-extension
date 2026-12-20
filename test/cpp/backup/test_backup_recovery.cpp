@@ -512,7 +512,9 @@ static void MapRecoveryChecks(ClientContext &context, const std::string &path) {
 		const RecoveredState a = RecoverTail(store, whole, bounds, plan, nullptr);
 		std::vector<uint64_t> units;
 		for (const auto &u : plan.units) {
-			units.push_back(u.first);
+			if (u.first != BOOT_PAGE_UNIT) {  // as OpenedBackup::Recovered: its records come among the allocation ones
+				units.push_back(u.first);
+			}
 		}
 		for (const auto &d : plan.defining) {
 			units.push_back(d.first);
@@ -1918,6 +1920,78 @@ static void StageFailedCopyChecks() {
 			"an IAM record on a page that is not an IAM page");
 }
 
+// Spec 090 C4 (review of #824): pass 1 redoes the boot page's row -- a MODIFY_ROW on 1:9 of BOOT_PAGE_UNIT, in any
+// context -- and nothing else of that unit (the allocation pages' records are no planned unit's); a record of the row
+// it cannot apply, or one on 1:9 naming another unit, gives the boot page up (its copy read, the check after recovery
+// naming why: OpenedBackup::Recovered).
+static void BootPageChecks() {
+	std::cout << "Recovery of a built tail: the boot page's row (pass 1)" << std::endl;
+	const RecoveryPlan plan = PlanCatalogRecovery(CatalogModel());
+	Check(plan.units.count(BOOT_PAGE_UNIT) == 1 && plan.units.size() == 1, "pass 1 plans the boot page's unit");
+	RecoveredPage boot = RecoveredPage::Formatted(PagePointer{9, 1}, BOOT_PAGE_UNIT, 13, Lsn());
+	std::string row(400, '\0');
+	row[2] = static_cast<char>(400 & 0xff);	 // statusA 0x00, its fixed part 400 bytes long
+	row[3] = static_cast<char>(400 >> 8);
+	row[314] = static_cast<char>(0xa0);	 // the level, 160
+	boot.slots = {row};
+	const std::map<uint64_t, Page> copies = {{RecoveredState::PageKey(1, 9), CopyOf(boot, 1)}};
+	auto boot_row = [](uint8_t context, uint16_t offset, uint8_t before, uint8_t after) {
+		BuiltRecord b = Row(log_op::MODIFY_ROW, context, 0, {Bytes(1, before), Bytes(1, after)}, offset, 1);
+		b.record.page = 9;
+		b.record.allocation_unit = BOOT_PAGE_UNIT;
+		return b;
+	};
+	auto byte_at = [](const RecoveredState &s, size_t at) {
+		auto it = s.pages.find(RecoveredState::PageKey(1, 9));
+		return it == s.pages.end() || it->second.slots.empty() || it->second.slots[0].size() <= at
+				   ? -1
+				   : static_cast<int>(static_cast<uint8_t>(it->second.slots[0][at]));
+	};
+	auto level = [&byte_at](const RecoveredState &s) { return byte_at(s, 314); };
+	BuiltTail tail;
+	tail.Add(3, boot_row(0x17, 336, 0, 1), 0);	// a checkpoint's (no transaction)
+	tail.Mark(4, log_op::BEGIN_XACT, 40);
+	tail.Add(5, boot_row(0x14, 314, 0xa0, 0x8c), 40);  // SET COMPATIBILITY_LEVEL = 140
+	tail.Mark(6, log_op::COMMIT_XACT, 40);
+	tail.Add(7, boot_row(0x0d, 336, 1, 2), 0);	// the next object id's context
+	// A record of the allocation pages' (the same unit): no planned unit's, nothing given up.
+	BuiltRecord header = Row(log_op::MODIFY_ROW, 0x11, 0, {Bytes(4, 0), Bytes(4, 1)}, 0, 4);
+	header.record.page = 0;
+	header.record.allocation_unit = BOOT_PAGE_UNIT;
+	tail.Add(8, std::move(header), 0);
+	const RecoveredState s = RecoverBuilt(tail, copies, plan);
+	Check(
+		level(s) == 0x8c && byte_at(s, 336) == 2 && s.unrecoverable.empty(),
+		"the boot page's row redone in every context (0x14 the level, 0x17 then 0x0d byte 336), the allocation pages' "
+		"record no planned unit's: level " +
+			std::to_string(level(s)) + ", byte 336 " + std::to_string(byte_at(s, 336)) +
+			(s.unrecoverable.empty() ? "" : " / " + s.unrecoverable.begin()->second));
+	BuiltTail past;
+	past.Add(3, boot_row(0x14, 1000, 0, 1), 0);	 // past its 400 bytes
+	const RecoveredState p = RecoverBuilt(past, copies, plan);
+	Check(p.unrecoverable.count(BOOT_PAGE_UNIT) && level(p) == -1,
+		  "a record of the row it cannot apply gives the boot page up, no state of it kept");
+	BuiltTail other;
+	BuiltRecord named = boot_row(0x14, 314, 0xa0, 0x8c);
+	named.record.allocation_unit = UNIT;
+	other.Add(3, std::move(named), 0);
+	RecoveryPlan with_unit = plan;	// the unit it names planned too: the record is still no unit's
+	with_unit.units[UNIT].table = "dbo.t";
+	const RecoveredState o = RecoverBuilt(other, copies, with_unit);
+	Check(o.unrecoverable.count(BOOT_PAGE_UNIT) &&
+			  o.unrecoverable.at(BOOT_PAGE_UNIT).find("naming allocation unit") != std::string::npos &&
+			  !o.unrecoverable.count(UNIT),
+		  "a record on 1:9 naming another unit gives the boot page up, by name, and not the unit it names");
+	BuiltTail slotless;
+	BuiltRecord no_slot = boot_row(0x14, 314, 0xa0, 0x8c);
+	no_slot.record.has_slot = false;
+	slotless.Add(3, std::move(no_slot), 0);
+	const RecoveredState n = RecoverBuilt(slotless, copies, plan);
+	Check(n.unrecoverable.count(BOOT_PAGE_UNIT) &&
+			  n.unrecoverable.at(BOOT_PAGE_UNIT).find("no slot") != std::string::npos,
+		  "a record on 1:9 with no slot gives the boot page up, by name");
+}
+
 // Review of #743: the log map takes nothing at or past LastLSN, as the fuzzy summary does -- a COMMIT there would end
 // a transaction RESTORE rolls back, a FORMAT_PAGE there move a page's owner.
 static void MapBoundChecks() {
@@ -3239,6 +3313,7 @@ int main() {
 	RecordChecks();
 	RecoveryChecks();
 	StageFailedCopyChecks();
+	BootPageChecks();
 	MapBoundChecks();
 	KeyChecks();
 	RowCompressionChecks();

@@ -373,9 +373,24 @@ public:
 			reached_ = r.lsn;
 			failing_now_ = r.lsn;  // a unit given up now gives up its redo from here on (Skipped)
 			failing_from_ = &failing_now_;
+			if (IsBootPageRecord(r) && units_.count(BOOT_PAGE_UNIT)) {
+				if (r.has_allocation_unit && r.allocation_unit == BOOT_PAGE_UNIT && r.has_slot) {
+					// Spec 090 C4 (D12): the boot page's row, its one slot, redone and undone as a heap's row is,
+					// whatever its context (an ALTER DATABASE's, a checkpoint's, the next object id's).
+					r.context = CONTEXT_HEAP;
+				} else {
+					// A record of 1:9 naming another unit, or no slot (not seen): the boot page is not redone, and the
+					// record is no unit's (Planned).
+					Fail(BOOT_PAGE_UNIT,
+						 "a MODIFY_ROW on the boot page at " + r.lsn.ToDecimal() + " naming " +
+							 (r.has_allocation_unit ? "allocation unit " + std::to_string(r.allocation_unit)
+													: std::string("no allocation unit")) +
+							 (r.has_slot ? std::string() : ", no slot"));
+				}
+			}
 			reached_block_size_ = r.block_size;
 			saw_checkpoint_ = saw_checkpoint_ || (r.lsn <= bounds.checkpoint && bounds.checkpoint <= r.lsn);
-			if (r.op == ROOT_CHANGE && r.has_allocation_unit && r.has_page && r.has_slot && IsDataContext(r.context)) {
+			if (r.op == ROOT_CHANGE && Planned(r) && r.has_page && r.has_slot && IsDataContext(r.context)) {
 				auto u = units_.find(r.allocation_unit);
 				if (u != units_.end() && !RootChangeAsModify(r, u->second)) {
 					Fail(r.allocation_unit, "a ROOT_CHANGE of a layout not known (at " + r.lsn.ToDecimal() + ")");
@@ -419,7 +434,7 @@ public:
 					NoteDefining(r, d->second);
 				}
 			}
-			const bool planned = r.has_allocation_unit && units_.count(r.allocation_unit);
+			const bool planned = Planned(r);
 			if (!planned && r.has_allocation_unit && IsRedone(r.op) && IsDataContext(r.context) &&
 				guarded_.count(r.allocation_unit)) {
 				state_.changed_guarded.insert(r.allocation_unit);
@@ -1052,6 +1067,22 @@ private:
 		return h;
 	}
 
+	// A record of a planned unit. The boot page's unit is the allocation pages' too (BOOT_PAGE_UNIT): of its records
+	// only the boot page's row is (review of #824) -- a PFS, GAM, map or file header record naming it is no planned
+	// unit's --, and a record on 1:9 that is not that row is no unit's (given up by name in Run).
+	bool Planned(const LogRecord &r) const {
+		if (!r.has_allocation_unit || !units_.count(r.allocation_unit)) {
+			return false;
+		}
+		if (!units_.count(BOOT_PAGE_UNIT)) {
+			return true;  // the rows' pass: the boot page is pass 1's
+		}
+		if (IsBootPageRecord(r)) {
+			return r.allocation_unit == BOOT_PAGE_UNIT && r.has_slot;
+		}
+		return r.allocation_unit != BOOT_PAGE_UNIT;
+	}
+
 	// ------------------------------------------------------------------ transactions
 	void Track(const LogRecord &r) {
 		if (r.transaction == 0) {
@@ -1098,15 +1129,12 @@ private:
 					split_moves_.erase(moves);
 				}
 			}
-			if (IsDataContext(r.context) && r.has_allocation_unit && units_.count(r.allocation_unit) &&
-				BegunOpen(r.transaction)) {
+			if (IsDataContext(r.context) && Planned(r) && BegunOpen(r.transaction)) {
 				unundoable_[r.transaction].emplace(r.allocation_unit, r.lsn);
 			}
-		} else if (IsUndone(r.op) && IsDataContext(r.context) && r.has_allocation_unit &&
-				   units_.count(r.allocation_unit) && Unbegun(r.transaction)) {
+		} else if (IsUndone(r.op) && IsDataContext(r.context) && Planned(r) && Unbegun(r.transaction)) {
 			unbegun_[r.transaction].emplace(r.allocation_unit, r.lsn);
-		} else if (((IsUndone(r.op) && IsDataContext(r.context) && r.has_slot && r.has_allocation_unit &&
-					 units_.count(r.allocation_unit)) ||
+		} else if (((IsUndone(r.op) && IsDataContext(r.context) && r.has_slot && Planned(r)) ||
 					(r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS) ||
 					(allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_slot)) &&
 				   r.has_page && BegunOpen(r.transaction)) {
@@ -1702,7 +1730,9 @@ private:
 	// A PFS record whose contents do not parse: the pages it stands for are not known, so the unit it names is not
 	// recovered (a unit recovery does not hold: nothing).
 	void FailPfs(const LogRecord &r, const FormatError &e) {
-		if (r.has_allocation_unit && units_.count(r.allocation_unit)) {
+		// Spec 090 C4: a PFS record names the boot page's unit (BOOT_PAGE_UNIT, the allocation pages'), whose row it
+		// does not change.
+		if (r.has_allocation_unit && r.allocation_unit != BOOT_PAGE_UNIT && units_.count(r.allocation_unit)) {
 			Fail(r.allocation_unit, "the PFS record at " + r.lsn.ToDecimal() + ": " + e.what());
 		}
 	}
@@ -3514,6 +3544,13 @@ RecoveryPlan PlanCatalogRecovery(const CatalogModel &model) {
 			AddUnits(t, plan);
 		}
 	}
+	// Spec 090 C4 (D12): the boot page's row, of one slot, a heap's: its MODIFY_ROWs redone at their offsets, an open
+	// transaction's undone from their before images, so an ALTER DATABASE's rename, level or collation is in the final
+	// catalog's boot page (measured: offsets 52 and 308 the name and its length, 314 the level, 392 the collation).
+	RecoveryUnit boot;
+	boot.kind = RecoveryUnit::Kind::Heap;
+	boot.table = "the boot page";
+	plan.units.emplace(BOOT_PAGE_UNIT, std::move(boot));
 	return plan;
 }
 

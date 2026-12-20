@@ -80,9 +80,9 @@ void LogMapBuilder::Add(const LogRecord &r) {
 		f.lsn = r.lsn;
 		f.rowless = r.context == 0x03 || r.context == 0x04 || r.context == 0x0a;
 	}
-	if (IsAllocationRecord(r)) {
+	if (IsAllocationRecord(r) || IsBootPageRecord(r)) {
 		map_.allocation.push_back(r.lsn);
-		if (r.transaction != 0) {
+		if (r.transaction != 0 && !IsBootPageRecord(r)) {
 			auto &units = map_.allocating[r.transaction];
 			if (std::find(units.begin(), units.end(), r.allocation_unit) == units.end()) {
 				units.push_back(r.allocation_unit);
@@ -128,6 +128,10 @@ bool Same(const Lsn &a, const Lsn &b) {
 bool IsAllocationRecord(const LogRecord &r) {
 	return (r.op == log_op::MODIFY_ROW && r.context == 0x0b) ||
 		   ((r.op == log_op::SET_BITS || r.op == log_op::FORMAT_PAGE) && r.context == 0x0a);
+}
+
+bool IsBootPageRecord(const LogRecord &r) {
+	return r.op == log_op::MODIFY_ROW && r.has_page && r.file == 1 && r.page == 9;
 }
 
 //! One source of a MapRecordCursor: the records of its blocks it keeps, a block at a time.

@@ -33,6 +33,10 @@ namespace mssql {
 namespace backup {
 
 constexpr size_t RECOVERED_HEADER_BYTES = 96;
+//! Spec 090 C4 (D12): the allocation unit the boot page's records name (object 99, index 0; measured on 2022 and on the
+//! chain fixture), and the allocation pages' records too (PFS, GAM, SGAM, the differential map, the file header). Pass
+//! 1 plans it (PlanCatalogRecovery) for the boot page's row alone (IsBootPageRecord).
+constexpr uint64_t BOOT_PAGE_UNIT = 99ull << 16;
 //! The most slots a page's slot array holds (two bytes each after the header): a record naming a slot past it is
 //! refused, so a damaged tail cannot make a page of 65,536 slots.
 constexpr size_t RECOVERED_MAX_SLOTS = (8192 - 96) / 2;
@@ -233,7 +237,9 @@ std::map<uint64_t, DefiningUnit> PlanDefining(const CatalogModel &model);
 //! alone from it, spec 090 D11).
 RecoveryPlan PlanRecovery(const CatalogModel &model);
 //! Pass 1 of restore mode (spec 090 PR 2, D10): the catalog -- every system base table `model` (the copy's) holds,
-//! keyed as a user table is -- and the IAM pages' bits, so the final catalog can be read over what it recovers.
+//! keyed as a user table is -- and the IAM pages' bits, so the final catalog can be read over what it recovers. Spec
+//! 090 C4: and the boot page's row, a heap's of one slot (BOOT_PAGE_UNIT): an ALTER DATABASE changes the name, the
+//! compatibility level, the collation the final catalog's boot page is checked by.
 RecoveryPlan PlanCatalogRecovery(const CatalogModel &model);
 
 //! Redo of one row record of a tail over the page under recovery `page` of `unit` (spec 090 D2), as RecoverTail

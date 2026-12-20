@@ -221,6 +221,9 @@ def main():
                         help="spec 101: which backup set of the backup's files (RESTORE's FILE = n)")
     parser.add_argument("--diff-position", type=int, default=1,
                         help="spec 101: which backup set of the differential's files")
+    parser.add_argument("--version", type=int, default=0,
+                        help="spec 090 C4: a version of the history the files make (version := n; its log versions "
+                             "with --recovery), the backup then every file of a chain, comma-separated")
     parser.add_argument("--log", default="",
                         help="compare the backup's log with fn_dump_dblog over these server paths (comma-separated)")
     parser.add_argument("--geometry-as", default="",
@@ -265,6 +268,8 @@ def main():
         opts += f", position := {args.position}"
     if diff and args.diff_position != 1:
         opts += f", diff_position := {args.diff_position}"
+    if args.version:
+        opts += f", version := {args.version}"
     # A table's status is checked from the listing; its scan reads it whatever the status (no WARNING in the output).
     scan_opts = opts + (", fuzzy := 'ignore'" if args.fuzzy else "")
     if args.recovery:
@@ -486,7 +491,9 @@ def main():
     # An indexed view's rows (task 16f): its unique clustered index, read as a clustered table's, against
     # the view through TYPE mssql (the same rows as WITH (NOEXPAND) in a backup at rest, typed as the
     # catalog types them); every column the scan returns, _mssql_rid one per row.
-    ok, views = session.query(f"SELECT schema_name, view_name, decodable, scan_reason FROM mssql_backup_views({paths}{opts}) "
+    # A log version (spec 090 C4) is read only recovered: its views too.
+    view_opts = opts + (", recovery := true" if args.recovery and args.version else "")
+    ok, views = session.query(f"SELECT schema_name, view_name, decodable, scan_reason FROM mssql_backup_views({paths}{view_opts}) "
                               "WHERE is_indexed ORDER BY schema_name, view_name")
     if not ok:
         sys.exit(f"compare_rows: mssql_backup_views failed on {args.backup}:\n{views}")

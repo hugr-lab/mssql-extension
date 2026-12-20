@@ -62,7 +62,7 @@ log backups (R§8 phase 4 stays out).
   eighth operation (opcode 0x14), `LOP_COMPRESSION_INFO` (no transaction, slot -1, a 52-byte fixed part): `Compress_Page` and
   `Copy_CompressionInfo` set the page's CI, `Reset_PageModCnt` changes nothing a reader reads.
   *Amended by D12* (chain mode): a bulk-operation page's layout (FORMAT_PAGE in context 0x1d) and a page's header
-  (MODIFY_HEADER, any offset, C2a), and the boot page's row (not yet), are redone too.
+  (MODIFY_HEADER, any offset, C2a), and the boot page's row (C4's first PR), are redone too.
 
 - **D3 — recovery is on by default** (once spec 090 is done, owner 2026-12-03; and only when the whole-file
   refusals -- a tail not read whole, a TDE log, a differential before PR 3 -- fall back per table to 085's page state
@@ -540,6 +540,30 @@ log backups (R§8 phase 4 stays out).
       right -- not in C2a: the boot page stays as copied until a fixture changes a read field (a rename, a
       compatibility level; with C4's), since a wrong redo there would fail every recovery. (E25 §5 lists boot-page
       updates among the records that change no table's page.)
+      *As built (C4's first PR, owner 2026-12-19, measured on 2022 and 2025):* until then every log version after an
+      ALTER DATABASE that changed a read field was refused: EnsureTables checked the base's boot page -- a log backup
+      carries no copy of 1:9 -- against the log backup's trailer, which records the name, level and collation at its
+      end ("the boot page and the backup set's trailer disagree", measured for SET COMPATIBILITY_LEVEL and COLLATE; a
+      rename meets the same check, its first field, not measured alone). The records: MODIFY_ROW on 1:9, slot 0, allocation unit 99 << 16 (`BOOT_PAGE_UNIT`, the
+      allocation pages' unit too), in contexts 0x14 LCX_BOOT_PAGE (an ALTER DATABASE's, in its transaction, and some
+      with none), 0x17 LCX_BOOT_PAGE_CKPT (a checkpoint's, offsets 336 and 500) and 0x0d LCX_OBJECT_ID (offset 736, the
+      next object id); a rename writes the name at 52 (its 256 bytes) and its length at 308, a level 314 (one byte), a
+      collation 392 (four), SINGLE_USER a status bit at 36. Pass 1 plans the boot page as a heap's unit of one slot
+      (PlanCatalogRecovery), its records -- whatever their context (`IsBootPageRecord`) -- read among the log map's
+      allocation records (its unit's spans are the PFS pages', the whole log's) and redone as a heap's MODIFY_ROW, an
+      open transaction's undone from its before images; the final catalog reads the page as redone. Of the unit's
+      records only the boot page's row is planned (review of #824): a PFS, GAM, SGAM, map or file header record
+      naming 99 << 16 is no planned unit's, and a MODIFY_ROW on 1:9 naming another unit, or no slot, gives the boot
+      page up by name (not seen). For a log version
+      the check moves there: the recovered boot page against the version's own trailer, a disagreement a FormatError
+      naming the boot page's failure when redo had one. A data version keeps EnsureTables' check on its copy (a
+      field changed while a full ran is not measured; a follow-up: check the redone page for a data version when
+      recovery is asked for, review of #824). Checked by the `boot_change` fixture (a level, a name, a collation,
+      then the name and the level back, a log backup after each): the records and offsets measured on 2022 and 2025,
+      its five versions equal to RESTORE there, and compared in the oracle lane on 2017 - 2025 (compare_rows.sh's
+      RECOVERY_CHAIN, the first log versions the lane compares; equal on all four); each version's recovered boot
+      page holds its trailer's level, name and collation (test_backup_log_version). A rename is measured after a
+      level change, not alone.
     - `FILE_HDR_MODIFY` (the file's size): not redone. The size is a lower bound that the liveness rule does not
       stop at.
     - GAM / SGAM `SET_BITS`: not redone. Liveness takes a page's recovered PFS byte first (`PageStore::IsLive`),
@@ -1030,6 +1054,10 @@ log backups (R§8 phase 4 stays out).
     of `chain` read through stages as from their base); a log backup's carried pages' headers kept from their
     mapping (`PassMap::pages`, the review of #814); a cached log entry adopts its cached chain (`AdoptChain`). The
     boot page's row goes to C4, with the fixture that changes a field the reader reads.
+  - **C4's first PR, the boot page** (1 d; owner 2026-12-19, ahead of C4a / C4b): D12's boot page row redone in pass
+    1, the boot page checked after recovery for a log version, the `boot_change` fixture, and compare_rows.sh's
+    RECOVERY_CHAIN (chains.txt; compare_rows.py `--version`), the lane's first comparison of log versions with
+    RESTORE, which C4a widens to `chain` and `bulk_logged`.
   - **C4, the chain oracle lane** (4 d): it grows with C2.
     - One fixture generator, `chain`, in FULL recovery: a BACKUP LOG at every case point, a differential at some.
       Log versions then also sit several log backups past their base (C2b's paths).
