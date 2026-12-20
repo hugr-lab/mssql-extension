@@ -163,10 +163,23 @@ bool NodeWriter::WriteSubqueryNode(const SubqueryExpression &subquery, NodeWrite
 	return true;
 }
 
+bool NodeWriter::AllowsCorrelatedAverage(const NodeWriter &inner) {
+	if (inner.correlated_ && inner.exact_average_) {
+		// The average's SUM and COUNT_BIG in a correlated subquery: SQL Server does not decorrelate a subquery of
+		// two aggregates as it does one of AVG (measured on TPC-H q17, SF1: 15 s on the server against 0.05 s with
+		// AVG, and 2 s left to DuckDB), so a condition on one stays with DuckDB.
+		return Veto("an average in a correlated subquery in a condition");
+	}
+	return true;
+}
+
 bool NodeWriter::SubqueryOperand(const NodeWriter &inner, const WrittenQuery &inner_out, const std::string &sql,
 								 Operand &out) {
 	auto &output = inner.Outputs()[0];
 	out = Operand();
+	if (predicate_depth_ > 0 && !AllowsCorrelatedAverage(inner)) {
+		return false;
+	}
 	if (output.column_index != DConstants::INVALID_INDEX) {
 		if (!output.plain_read) {
 			// Read through a CAST: not the column it compares as.
@@ -246,7 +259,7 @@ bool NodeWriter::WriteSubqueryCondition(const SubqueryExpression &subquery, std:
 	switch (subquery.GetSubqueryType()) {
 	case SubqueryType::EXISTS:
 	case SubqueryType::NOT_EXISTS: {
-		if (!WriteSubqueryNode(subquery, inner, 0)) {
+		if (!WriteSubqueryNode(subquery, inner, 0) || !AllowsCorrelatedAverage(inner)) {
 			return false;
 		}
 		out_.picks_rows = out_.picks_rows || inner_out.picks_rows;

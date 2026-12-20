@@ -1,0 +1,180 @@
+# name: test/sql/pushdown/remote_pushdown_tpch_rest.test
+# description: #515, TPC-H's last four: the join gain check over the join graph, in any FROM order (q08 / q09); a subquery's column aliases (q13); substring where the server counts characters as DuckDB does (q22); an average by DuckDB's own formula, equal bit for bit, so a condition, an ORDER BY and float arithmetic with bounds take it (q17 / q22), but not in a correlated subquery's condition, which SQL Server does not decorrelate. Every answer DuckDB's over the rows read whole (a catalog with pushdown off).
+# group: [pushdown]
+
+require mssql
+
+require-env MSSQL_TESTDB_DSN
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rr_off (TYPE mssql, remote_pushdown false);
+
+statement ok
+ATTACH '{MSSQL_TESTDB_DSN}' AS rr_on (TYPE mssql, remote_pushdown true);
+
+# A fact table and two dimensions joined to it by their keys; a group column and values for the averages; strings of
+# every kind substring meets.
+statement ok
+SELECT mssql_exec('rr_off', 'DROP TABLE IF EXISTS dbo.rr_d1, dbo.rr_d2, dbo.rr_f, dbo.rr_g, dbo.rr_s;
+	CREATE TABLE dbo.rr_d1 (id int NOT NULL PRIMARY KEY, name nvarchar(20) NULL);
+	CREATE TABLE dbo.rr_d2 (id int NOT NULL PRIMARY KEY, name nvarchar(20) NULL);
+	CREATE TABLE dbo.rr_f (id int NOT NULL PRIMARY KEY, d1_id int NOT NULL, d2_id int NOT NULL, other int NULL);
+	INSERT INTO dbo.rr_d1 VALUES (1, N''a''), (2, N''b''), (3, N''c'');
+	INSERT INTO dbo.rr_d2 VALUES (1, N''x''), (2, N''y'');
+	INSERT INTO dbo.rr_f VALUES (10, 1, 1, 7), (11, 1, 2, 7), (12, 2, 1, 8), (13, 3, 2, 8), (14, 3, 2, NULL);
+	CREATE TABLE dbo.rr_g (id int NOT NULL PRIMARY KEY, grp int NOT NULL, x decimal(15,2) NULL, i int NULL, r float NULL);
+	INSERT INTO dbo.rr_g VALUES (1, 1, 0.05, 1, 0.5), (2, 1, 0.10, 2, 1.5), (3, 1, 33.33, 5, 2.5), (4, 2, 1802.70, -7, 3.5),
+		(5, 2, 0.01, 3, NULL), (6, 2, -0.07, 4, 0.25), (7, 3, 21168.23, 9, 1.0), (8, 3, NULL, NULL, NULL), (9, 4, 1.00, 2, 2.0);
+	CREATE TABLE dbo.rr_s (id int NOT NULL PRIMARY KEY,
+		c char(6) COLLATE SQL_Latin1_General_CP1_CI_AS NULL,
+		u varchar(20) COLLATE Latin1_General_100_CI_AS_SC_UTF8 NULL,
+		n nvarchar(20) COLLATE Latin1_General_100_CI_AS_SC NULL,
+		m nvarchar(20) COLLATE Latin1_General_100_CI_AS NULL);
+	INSERT INTO dbo.rr_s VALUES (1, ''ab'', N''aé€😀b'' COLLATE Latin1_General_100_CI_AS_SC_UTF8, N''x😀yz'', N''x😀yz''),
+		(2, ''abcdef'', N''plain'', N''abc'', N''abc''), (3, ''a c'', N''😀😀😀'', N''😀'', N''😀''), (4, NULL, NULL, NULL, NULL)');
+
+statement ok
+SELECT mssql_invalidate_cache('rr_on');
+
+# --- The gain check over the join graph (TPC-H q08 / q09). With the threshold under every table's count each join of
+# uncertain gain stays with the scans. `FROM rr_d1, rr_d2, rr_f`: the first link, rr_d1 x rr_d2, has no equality, but from
+# rr_f each dimension is reached by its key -- the joins return no more rows than rr_f: sent whole.
+statement ok
+SET mssql_pushdown_join_rows_threshold = 2;
+
+query II
+EXPLAIN SELECT f.id, d1.name AS n1, d2.name AS n2 FROM rr_on.dbo.rr_d1 d1, rr_on.dbo.rr_d2 d2, rr_on.dbo.rr_f f WHERE d1.id = f.d1_id AND d2.id = f.d2_id ORDER BY f.id;
+----
+physical_plan	<REGEX>:.*CROSS JOIN \[dbo\]\.\[rr_d2\].*CROSS JOIN \[dbo\]\.\[rr_f\].*
+
+query ITT
+SELECT f.id, d1.name AS n1, d2.name AS n2 FROM rr_on.dbo.rr_d1 d1, rr_on.dbo.rr_d2 d2, rr_on.dbo.rr_f f WHERE d1.id = f.d1_id AND d2.id = f.d2_id ORDER BY f.id;
+----
+10	a	x
+11	a	y
+12	b	x
+13	c	y
+14	c	y
+
+# A many-to-many link (rr_f.other is no key) stays with the scans whatever the order.
+query II
+EXPLAIN SELECT a.id, b.id FROM rr_on.dbo.rr_d1 d1, rr_on.dbo.rr_f a, rr_on.dbo.rr_f b WHERE a.other = b.other AND d1.id = a.d1_id ORDER BY 1, 2;
+----
+physical_plan	<!REGEX>:.*CROSS JOIN \[dbo\]\.\[rr_f\].*
+
+statement ok
+RESET mssql_pushdown_join_rows_threshold;
+
+# --- A subquery's column aliases (TPC-H q13): T-SQL's derived column list.
+query II
+EXPLAIN SELECT c, count(*) AS n FROM (SELECT d1_id, count(*) FROM rr_on.dbo.rr_f GROUP BY d1_id) AS s(k, c) GROUP BY c ORDER BY c;
+----
+physical_plan	<REGEX>:.*AS \[r1\] \(\[k\], \[c\]\).*
+
+query II
+SELECT c, count(*) AS n FROM (SELECT d1_id, count(*) FROM rr_on.dbo.rr_f GROUP BY d1_id) AS s(k, c) GROUP BY c ORDER BY c;
+----
+1	1
+2	2
+
+# --- substring (TPC-H q22): a char(n) under a single-byte page (RTRIMmed: DuckDB reads it unpadded), a UTF-8 varchar,
+# an nvarchar under an _SC collation count characters as DuckDB does; two arguments take the rest.
+query II
+EXPLAIN SELECT id, substring(c, 2, 3), substring(u, 4, 2), substring(n, 2, 2), substring(c, 2) FROM rr_on.dbo.rr_s ORDER BY id LIMIT 10;
+----
+physical_plan	<REGEX>:.*SUBSTRING\(RTRIM\(\[c\]\), 2, 3\).*SUBSTRING\(\[u\], 4, 2\).*SUBSTRING\(\[n\], 2, 2\).*
+
+query I
+SELECT (SELECT list((id, a, b, c, d) ORDER BY id) FROM (SELECT id, substring(c, 2, 3) AS a, substring(u, 4, 2) AS b, substring(n, 2, 2) AS c, substring(c, 2) AS d FROM rr_on.dbo.rr_s ORDER BY id LIMIT 10)) IS NOT DISTINCT FROM (SELECT list((id, substring(c, 2, 3), substring(u, 4, 2), substring(n, 2, 2), substring(c, 2)) ORDER BY id) FROM rr_off.dbo.rr_s);
+----
+true
+
+query TTTT
+SELECT substring(c, 2, 3), substring(u, 4, 2), substring(n, 2, 2), substring(c, 2) FROM rr_on.dbo.rr_s WHERE id = 1 ORDER BY id LIMIT 1;
+----
+b	😀b	😀y	b
+
+# In a condition, and out of a derived table as a column of its collation, grouped as one.
+query II
+SELECT k, count(*) FROM (SELECT substring(c, 1, 1) AS k FROM rr_on.dbo.rr_s WHERE substring(c, 1, 2) IN ('ab', 'a ')) d GROUP BY k ORDER BY k;
+----
+a	3
+
+query II
+EXPLAIN SELECT k, count(*) FROM (SELECT substring(c, 1, 1) AS k FROM rr_on.dbo.rr_s WHERE substring(c, 1, 2) IN ('ab', 'a ')) d GROUP BY k ORDER BY k;
+----
+physical_plan	<REGEX>:.*GROUP BY \[r1\]\.\[k\].*
+
+# An nvarchar under a collation that is not _SC counts UTF-16 code units (it would cut the surrogate pair): not sent.
+query II
+EXPLAIN SELECT id, substring(m, 2, 2) FROM rr_on.dbo.rr_s ORDER BY id LIMIT 10;
+----
+physical_plan	<!REGEX>:.*SUBSTRING.*
+
+query T
+SELECT substring(m, 2, 2) FROM rr_on.dbo.rr_s WHERE id = 1 ORDER BY id LIMIT 1;
+----
+😀y
+
+# --- The average by DuckDB's formula: equal bit for bit, a decimal's and an integer's.
+query II
+EXPLAIN SELECT grp, avg(x), avg(i) FROM rr_on.dbo.rr_g GROUP BY grp ORDER BY grp;
+----
+physical_plan	<REGEX>:.*\(CAST\(SUM\(\[x\]\) \* 100 AS float\) / \(CAST\(COUNT_BIG\(\[x\]\) AS float\) \* 1E2\)\).*
+
+query I
+SELECT (SELECT list((grp, a, b) ORDER BY grp) FROM (SELECT grp, avg(x) AS a, avg(i) AS b FROM rr_on.dbo.rr_g GROUP BY grp ORDER BY grp)) IS NOT DISTINCT FROM (SELECT list((grp, a, b) ORDER BY grp) FROM (SELECT grp, avg(x) AS a, avg(i) AS b FROM rr_off.dbo.rr_g GROUP BY grp));
+----
+true
+
+# Exact, so a condition takes it: HAVING, a decimal / an integer against an uncorrelated subquery's average (cast to
+# float as DuckDB casts it), a product with a constant whose bounds rule an overflow out (q17's `0.2 * avg`).
+query II
+EXPLAIN SELECT grp FROM rr_on.dbo.rr_g GROUP BY grp HAVING avg(x) > 100 ORDER BY grp;
+----
+physical_plan	<REGEX>:.*HAVING.*COUNT_BIG.*
+
+query I
+SELECT grp FROM rr_on.dbo.rr_g GROUP BY grp HAVING avg(x) > 100 ORDER BY grp;
+----
+2
+3
+
+query II
+EXPLAIN SELECT id FROM rr_on.dbo.rr_g WHERE x > (SELECT 0.2 * avg(x) FROM rr_on.dbo.rr_g) AND i > (SELECT avg(i) FROM rr_on.dbo.rr_g) ORDER BY id;
+----
+physical_plan	<REGEX>:.*CAST\(\[r1\]\.\[x\] AS float\) > \(SELECT \(@p0 \* \(CAST\(SUM.*
+
+query I
+SELECT id FROM rr_on.dbo.rr_g WHERE x > (SELECT 0.2 * avg(x) FROM rr_on.dbo.rr_g) AND i > (SELECT avg(i) FROM rr_on.dbo.rr_g) ORDER BY id;
+----
+7
+
+query I
+SELECT (SELECT list(id ORDER BY id) FROM rr_off.dbo.rr_g WHERE x > (SELECT 0.2 * avg(x) FROM rr_off.dbo.rr_g) AND i > (SELECT avg(i) FROM rr_off.dbo.rr_g)) = [7];
+----
+true
+
+# A correlated subquery's average in a condition stays with DuckDB: SQL Server does not decorrelate its SUM and
+# COUNT_BIG (q17: 15 s against 2 s left to DuckDB, SF1).
+query II
+EXPLAIN SELECT id FROM rr_on.dbo.rr_g o WHERE x < (SELECT 0.5 * avg(x) FROM rr_on.dbo.rr_g g2 WHERE g2.grp = o.grp) ORDER BY id;
+----
+physical_plan	<!REGEX>:.*COUNT_BIG.*
+
+query I
+SELECT id FROM rr_on.dbo.rr_g o WHERE x < (SELECT 0.5 * avg(x) FROM rr_on.dbo.rr_g g2 WHERE g2.grp = o.grp) ORDER BY id;
+----
+1
+2
+5
+6
+
+# A float column has no bound: its arithmetic overflows to inf in DuckDB, 8115 on the server -- not sent.
+query II
+EXPLAIN SELECT id, r * 2.0 FROM rr_on.dbo.rr_g ORDER BY id LIMIT 3;
+----
+physical_plan	<!REGEX>:.*\[r\] \*.*
+
+statement ok
+SELECT mssql_exec('rr_off', 'DROP TABLE IF EXISTS dbo.rr_d1, dbo.rr_d2, dbo.rr_f, dbo.rr_g, dbo.rr_s');

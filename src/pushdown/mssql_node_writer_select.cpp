@@ -486,6 +486,20 @@ void NodeWriter::CountUnboundedLinks(const SelectNode &node) {
 			unbounded_links_++;
 		}
 	}
+	// The links judged one by one follow the FROM's order: `FROM part, supplier, lineitem` links supplier to part,
+	// which no equality joins, though each is joined to lineitem by its key (TPC-H q08 / q09). Over inner joins only,
+	// the order does not matter: with WHERE's equalities beside the ON ones, the joins cannot return more rows than
+	// one of their tables has if, from it, every other table is reached by its whole unique key (JoinTreeBounded).
+	if (unbounded_links_ > 0 && !outer_join_) {
+		if (node.where_clause) {
+			link_equalities_.clear();
+			CollectEqualities(*node.where_clause);
+			join_equalities_.insert(join_equalities_.end(), link_equalities_.begin(), link_equalities_.end());
+		}
+		if (JoinTreeBounded()) {
+			unbounded_links_ = 0;
+		}
+	}
 }
 
 void NodeWriter::NoteGain(bool limited) {

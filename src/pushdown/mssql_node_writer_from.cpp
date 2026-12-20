@@ -398,23 +398,22 @@ void NodeWriter::CollectEqualities(const ParsedExpression &condition) {
 	}
 }
 
-// Whether every column of `relation`'s unique key is equated, by this link,
-// with a column of the relations [other_first, other_last).
-bool NodeWriter::KeyCovered(idx_t relation, idx_t other_first, idx_t other_last) const {
+bool NodeWriter::KeyEquated(idx_t relation, const std::vector<std::pair<idx_t, idx_t>> &equalities,
+							const std::function<bool(idx_t)> &other_side) const {
 	auto &key = relations_[relation].table.unique_key;
 	if (key.empty()) {
 		return false;
 	}
 	for (auto &key_column : key) {
 		bool equated = false;
-		for (auto &pair : link_equalities_) {
+		for (auto &pair : equalities) {
 			for (auto side : {std::make_pair(pair.first, pair.second), std::make_pair(pair.second, pair.first)}) {
 				const auto rel = relation_of_[side.first];
 				const auto other = relation_of_[side.second];
 				// The key's names are the server's, compared as they are: `Id` is not `ID` in a
 				// case-sensitive database (issue #572).
-				equated = equated || (rel == relation && columns_[side.first].name == key_column &&
-									  other >= other_first && other < other_last);
+				equated = equated || (rel == relation && columns_[side.first].name == key_column && other != relation &&
+									  other_side(other));
 			}
 		}
 		if (!equated) {
@@ -422,6 +421,41 @@ bool NodeWriter::KeyCovered(idx_t relation, idx_t other_first, idx_t other_last)
 		}
 	}
 	return true;
+}
+
+// Whether every column of `relation`'s unique key is equated, by this link,
+// with a column of the relations [other_first, other_last).
+bool NodeWriter::KeyCovered(idx_t relation, idx_t other_first, idx_t other_last) const {
+	return KeyEquated(relation, link_equalities_,
+					  [&](idx_t other) { return other >= other_first && other < other_last; });
+}
+
+bool NodeWriter::JoinTreeBounded() const {
+	std::vector<idx_t> members;
+	for (idx_t r = 0; r < relations_.size(); r++) {
+		if (!relations_[r].semi) {
+			members.push_back(r);
+		}
+	}
+	for (auto root : members) {
+		std::vector<bool> reached(relations_.size(), false);
+		reached[root] = true;
+		idx_t count = 1;
+		for (bool grew = true; grew;) {
+			grew = false;
+			for (auto r : members) {
+				if (!reached[r] && KeyEquated(r, join_equalities_, [&](idx_t other) { return bool(reached[other]); })) {
+					reached[r] = true;
+					count++;
+					grew = true;
+				}
+			}
+		}
+		if (count == members.size()) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool NodeWriter::CoversEveryKey(const std::vector<idx_t> &columns) const {
@@ -471,12 +505,76 @@ bool NodeWriter::IsWrittenUnqualified(const BaseTableRef &ref) const {
 }
 
 bool NodeWriter::CollectDerived(const SubqueryRef &ref, std::vector<idx_t> &members) {
-	if (!ref.column_name_alias.empty()) {
-		return Veto("column aliases on a subquery");
+	const idx_t first_column = columns_.size();
+	if (!CollectDerivedNode(*ref.subquery->node, ref.alias.empty() ? "unnamed_subquery" : ref.alias.GetIdentifierName(),
+							&ref == synthetic_ref_, nullptr, 0, false, nullptr, members)) {
+		return false;
 	}
-	return CollectDerivedNode(*ref.subquery->node,
-							  ref.alias.empty() ? "unnamed_subquery" : ref.alias.GetIdentifierName(),
-							  &ref == synthetic_ref_, nullptr, 0, false, nullptr, members);
+	return ref.column_name_alias.empty() || AliasDerivedColumns(ref.column_name_alias, first_column);
+}
+
+bool NodeWriter::AliasDerivedColumns(const vector<Identifier> &aliases, idx_t first_column) {
+	auto &relation = relations_.back();
+	const idx_t count = columns_.size() - first_column;
+	if (aliases.size() > count) {
+		// DuckDB's binder error.
+		return Veto("more column aliases than the subquery has columns");
+	}
+	// DuckDB renames the first columns and keeps the others' names; T-SQL's list names every column.
+	std::vector<std::string> names;
+	for (idx_t i = 0; i < count; i++) {
+		names.push_back(i < aliases.size() ? aliases[i].GetIdentifierName() : columns_[first_column + i].name);
+		if (names.back().size() > 128) {
+			// T-SQL's 103: an identifier past 128 characters.
+			return Veto("a column alias past 128 characters");
+		}
+		if (i < aliases.size()) {
+			for (auto c : names.back()) {
+				if (static_cast<unsigned char>(c) >= 0x80) {
+					// The server may take two such names for one (`ss` and `ß`, `e` and `é` under an
+					// accent-insensitive collation, full-width letters): its 8156 (review).
+					return Veto("a column alias that is not ASCII");
+				}
+			}
+		}
+	}
+	// Two names the server takes for one -- case aside, trailing blanks aside, and (under an accent-insensitive
+	// collation) accents aside, which any non-ASCII character stands for here -- are its 8156 (review).
+	const auto loose = [](const std::string &name) {
+		std::string key;
+		for (auto c : StringUtil::Lower(name)) {
+			key += (static_cast<unsigned char>(c) < 0x80) ? c : '?';
+		}
+		while (!key.empty() && key.back() == ' ') {
+			key.pop_back();
+		}
+		return key;
+	};
+	for (idx_t i = 0; i < count; i++) {
+		for (idx_t j = 0; j < i; j++) {
+			if (loose(names[i]) == loose(names[j])) {
+				// T-SQL's 8156; a reference to either is ambiguous in DuckDB.
+				return Veto("two columns of the subquery " + relation.name + " named " + names[i]);
+			}
+		}
+	}
+	// Its key (GROUP BY columns, DISTINCT's) by the new names.
+	for (auto &key_column : relation.table.unique_key) {
+		for (idx_t i = 0; i < count; i++) {
+			if (columns_[first_column + i].name == key_column) {
+				key_column = names[i];
+				break;
+			}
+		}
+	}
+	relation.derived_columns = " (";
+	for (idx_t i = 0; i < count; i++) {
+		relation.derived_columns += (i ? ", " : "") + QuoteIdentifier(names[i]);
+		columns_[first_column + i].name = names[i];
+		columns_[first_column + i].duckdb_name = names[i];
+	}
+	relation.derived_columns += ")";
+	return true;
 }
 
 void NodeWriter::PrepareDerivedWriter(NodeWriter &inner, bool synthetic, NodeWriter *cte_owner, idx_t cte_index,
@@ -557,13 +655,16 @@ void NodeWriter::NoteDerivedFacts(const NodeWriter &inner, const WrittenQuery &i
 	// Its joins' gain is this node's to settle (review of E1: a many-to-many
 	// join wrapped in a derived table or a CTE skipped the check).
 	derived_uncertain_ = derived_uncertain_ || inner_out.gain_uncertain;
+	// An average inside a derived table or a CTE is this node's too, for a correlated subquery holding it.
+	exact_average_ = exact_average_ || inner.exact_average_;
 }
 
 void NodeWriter::AppendDerivedColumn(const NodeWriter &inner, const OutputColumn &output) {
 	const bool computed = output.column_index == DConstants::INVALID_INDEX;
 	const bool diverges = output.value.division || output.value.approximate;
-	if (!computed && output.plain_read) {
-		auto column = inner.FlatColumn(output.column_index);
+	if ((!computed && output.plain_read) || (computed && output.value.string_part && output.value.column)) {
+		// A column read as itself, or a part of a string column (a varchar of its collation and length).
+		auto column = computed ? *output.value.column : inner.FlatColumn(output.column_index);
 		column.name = output.name;	// the derived table's column, named by its output on both sides
 		column.duckdb_name = output.name;
 		columns_.push_back(std::move(column));
@@ -623,7 +724,7 @@ bool NodeWriter::WriteFrom(const TableRef &ref, std::string &sql) {
 	if (ref.type == TableReferenceType::SUBQUERY ||
 		(ref.type == TableReferenceType::BASE_TABLE && relations_[visible_].derived)) {
 		auto &relation = relations_[visible_++];
-		sql = "(" + relation.derived_sql + ") AS " + relation.sql;
+		sql = "(" + relation.derived_sql + ") AS " + relation.sql + relation.derived_columns;
 		return true;
 	}
 	if (ref.type == TableReferenceType::BASE_TABLE) {
@@ -752,6 +853,11 @@ bool NodeWriter::WriteJoin(const JoinRef &join, std::string &sql) {
 	// PK. A SEMI / ANTI link never sends more than its left side.
 	if (!semi && !LinkIsBounded(left_first, right_relation)) {
 		unbounded_links_++;
+	}
+	if (!semi && join.type != JoinType::INNER) {
+		outer_join_ = true;
+	} else if (!semi) {
+		join_equalities_.insert(join_equalities_.end(), link_equalities_.begin(), link_equalities_.end());
 	}
 	if (semi) {
 		// A SEMI join keeps each left row that has a match, once; an ANTI join

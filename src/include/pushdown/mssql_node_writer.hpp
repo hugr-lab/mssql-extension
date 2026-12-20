@@ -21,6 +21,8 @@
 #include "query/mssql_sql_params.hpp"
 
 #include <deque>
+#include <functional>
+#include <limits>
 
 #include "duckdb/common/enums/date_part_specifier.hpp"
 #include "duckdb/parser/expression/between_expression.hpp"
@@ -157,6 +159,14 @@ struct Operand {
 	//! `t - 5`, error 8115). A decimal or a double DuckDB computes as the
 	//! server does.
 	bool moves_constant = false;
+	//! A DOUBLE's bound on its magnitude, from its types (an avg of a DECIMAL(p, s) is under 10^(p - s)) or its value
+	//! (a constant); infinity when none is known (a float column). `+ - *` over DOUBLEs whose bounds rule an
+	//! overflow out compute alike on both sides (IEEE); an overflow is inf in DuckDB and error 8115 on the server.
+	double max_abs = std::numeric_limits<double>::infinity();
+	//! A part of a string column (WriteSubstring): `column` describes it -- a varchar / nvarchar of the column's
+	//! collation and length --, which a derived table carries out as a column's metadata, so it is grouped, compared
+	//! and ordered as one.
+	bool string_part = false;
 	//! Spec 094 P1b: a vector distance (WriteVectorDistance), `sql` its value -- NULL outside the guard -- and this its
 	//! parts, for an ORDER BY key; `approximate` is set too (DQ-1).
 	std::shared_ptr<const VectorDistanceSql> distance;
@@ -240,6 +250,8 @@ struct Relation {
 	//! back applied inside).
 	bool derived = false;
 	std::string derived_sql;
+	//! A subquery's column aliases (`AS s(a, b)`) as T-SQL's derived column list, ` ([a], [b])`; empty without them.
+	std::string derived_columns;
 	//! A derived table's total_input_rows / total_size_unknown.
 	idx_t total_rows = 0;
 	bool total_unknown = false;
@@ -551,6 +563,13 @@ private:
 	bool WriteValue(const ParsedExpression &expr, Operand &out);
 	bool WriteArithmetic(const FunctionExpression &fn, Operand &out);
 	bool WriteDivide(const FunctionExpression &fn, Operand &out);
+	//! `substring(col, start[, length])` / `substr` (TPC-H q22) as T-SQL's SUBSTRING: constant start >= 1 and length
+	//! >= 0, where DuckDB and the server agree (a negative start counts from the end in DuckDB only); a column whose
+	//! SUBSTRING counts characters as DuckDB counts them (code points): a char / varchar under a single-byte page the
+	//! client transcodes (a byte a character) or a UTF-8 one, an nchar / nvarchar under a supplementary-character
+	//! collation (`_SC`, version 140) -- under any other the server counts UTF-16 code units and cuts a surrogate pair
+	//! (measured on 2025). A char(n) / nchar(n) is RTRIMmed first: DuckDB reads it without its padding.
+	bool WriteSubstring(const FunctionExpression &fn, Operand &out);
 	bool WriteCast(const CastExpression &cast, Operand &out);
 	bool WriteCase(const CaseExpression &expr, Operand &out);
 	//! COALESCE / NULLIF / CASE branches, a LAG / LEAD default: one type for all, constants typed from the first
@@ -573,6 +592,16 @@ private:
 	//! #515: exact numerics compared in DuckDB's common type past 38 digits (ExactComparisonCast): each value not
 	//! already of it cast to it. Nothing within 38 digits, or for values of one type.
 	static void CastToComparisonType(const std::vector<Operand *> &operands);
+	//! Values compared where one is a DOUBLE (TPC-H q17 / q22: a decimal against an average): DuckDB compares all of
+	//! them in DOUBLE, its cast of an exact value correctly rounded where the value fits a double's 53 bits -- a
+	//! DECIMAL of up to 15 digits, an integer up to INTEGER --, as the server's conversion is (measured:
+	//! CAST(decimal AS float) equal to DuckDB's cast over 3120 values). Every exact one is cast so (`CAST(x AS
+	//! float)`), all of them at once for IN / BETWEEN, whose pairs meet the operand one at a time; a wider one
+	//! vetoes. Nothing without a DOUBLE.
+	bool CastExactToDouble(const std::vector<Operand *> &operands, const std::string &what);
+	//! IN / BETWEEN with a DOUBLE among them and a string constant: vetoed, the pairs binding the string against an
+	//! exact operand first.
+	bool CheckStringConstantsBesideDouble(const std::vector<const Operand *> &operands, const std::string &what);
 	bool WriteIn(const OperatorExpression &op, std::string &sql);
 	bool WriteBetween(const BetweenExpression &between, std::string &sql);
 	bool WriteLike(const FunctionExpression &fn, std::string &sql);
@@ -667,6 +696,9 @@ private:
 	//! list), then the join tree rendered with its conditions.
 	bool CollectRelations(const TableRef &ref, std::vector<idx_t> &members);
 	bool CollectDerived(const SubqueryRef &ref, std::vector<idx_t> &members);
+	//! A subquery's column aliases (`AS s(a, b)`, TPC-H q13): its first columns renamed as DuckDB renames them, the
+	//! others keeping their names, all of them in T-SQL's derived column list (Relation::derived_columns).
+	bool AliasDerivedColumns(const vector<Identifier> &aliases, idx_t first_column);
 	//! Read access to a written node's results, for the node around it.
 	const std::vector<OutputColumn> &Outputs() const {
 		return outputs_;
@@ -797,6 +829,9 @@ private:
 	bool merge_has_by_target_ = false;
 	//! It names a column of a node around it (set on every writer between).
 	bool correlated_ = false;
+	//! It wrote an average by DuckDB's formula (SUM and COUNT_BIG, WriteNumericAggregate): in a correlated subquery
+	//! that SQL Server does not decorrelate (SubqueryOperand).
+	bool exact_average_ = false;
 	//! The node's LIMIT, -1 without one.
 	int64_t limit_ = -1;
 	//! Spec 094 P2b: the spatial predicates written, which number their derived tables' aliases.
@@ -817,6 +852,9 @@ private:
 	//! A subquery's node written by a correlated writer: a SELECT, no ORDER BY
 	//! without LIMIT (1033); `columns` its result columns required (0: any).
 	bool WriteSubqueryNode(const SubqueryExpression &subquery, NodeWriter &inner, idx_t columns);
+	//! Not where `inner`, a correlated subquery, holds an average by DuckDB's formula (exact_average_): a veto, for a
+	//! condition on it.
+	bool AllowsCorrelatedAverage(const NodeWriter &inner);
 	//! A written subquery's single result as an operand of the node around it.
 	bool SubqueryOperand(const NodeWriter &inner, const WrittenQuery &inner_out, const std::string &sql, Operand &out);
 	//! Copies of the columns a subquery's result is, owned for its operand.
@@ -880,7 +918,19 @@ private:
 	//! Column pairs a link's condition equates (flat column indexes).
 	std::vector<std::pair<idx_t, idx_t>> link_equalities_;
 	void CollectEqualities(const ParsedExpression &condition);
+	//! Whether every column of `relation`'s unique key is equated, by one of `equalities`, with a column of a relation
+	//! `other_side` takes.
+	bool KeyEquated(idx_t relation, const std::vector<std::pair<idx_t, idx_t>> &equalities,
+					const std::function<bool(idx_t)> &other_side) const;
 	bool KeyCovered(idx_t relation, idx_t other_first, idx_t other_last) const;
+	//! The column pairs every inner link's condition and the WHERE equate, for JoinTreeBounded.
+	std::vector<std::pair<idx_t, idx_t>> join_equalities_;
+	//! A LEFT / RIGHT / FULL join in the node: its unmatched rows are no table's, so only the links one by one judge.
+	bool outer_join_ = false;
+	//! Whether the node's inner joins cannot return more rows than one of their tables has: from some table (the root),
+	//! every other one is reached by its whole unique key, equated with a column of a table already reached -- an FK
+	//! -> PK tree, in any FROM order. SEMI / ANTI relations are not counted (they never add rows).
+	bool JoinTreeBounded() const;
 	WrittenQuery &out_;
 	std::string &why_;
 	std::vector<OutputColumn> outputs_;

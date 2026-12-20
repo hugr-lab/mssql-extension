@@ -239,7 +239,8 @@ What goes to the server:
 - window functions: `row_number`, `rank`, `dense_rank`, `ntile`, `lag` /
   `lead`, `first_value` / `last_value`, aggregates `OVER (…)` with `ROWS`
   frames; and `QUALIFY`;
-- subqueries in `FROM`, `IN` / `EXISTS` / scalar subqueries (correlated too),
+- subqueries in `FROM` (their column aliases, `AS s(a, b)`, too), `IN` /
+  `EXISTS` / scalar subqueries (correlated too),
   `WITH` (CTEs), and set operations nested in a subquery or a CTE (at a
   statement's top level each side is pushed and DuckDB combines them);
 - date parts of a `date`, `datetime`, `smalldatetime` or `datetime2` column:
@@ -254,7 +255,15 @@ What goes to the server:
   time part of a `date` (the server refuses it). DuckDB's `hour` / `minute` /
   `second` / `date_part` of a `datetime2(0..3)` value outside 1677–2262 raise
   an error (they go through `TIMESTAMP_NS`); sent whole, the server answers
-  them.
+  them;
+- `substring` / `substr` with a constant start of 1 or more and, if given, a
+  constant length of 0 or more, over a column whose characters SQL Server
+  counts as DuckDB does: a `char` / `varchar` under a UTF-8 collation, or under
+  a single-byte code page with `mssql_client_transcode` on (the default); an
+  `nchar` / `nvarchar` under a supplementary-character collation (`_SC`,
+  version 140). Under any other the server counts UTF-16 code units and would
+  cut an emoji in two, so the call stays in DuckDB. A `char(n)` / `nchar(n)` is
+  trimmed first, as DuckDB reads it.
 
 Anything without an exact T-SQL equivalent is left to DuckDB, and a
 statement that cannot go whole is split: each part that can is pushed on its
@@ -326,7 +335,15 @@ infinity), and a floating-point `sum` / `avg` / `stddev` / `variance` can
 differ in its last bits (the two add in different orders). Neither is ever
 pushed inside a condition, an `ORDER BY` or a `DISTINCT`, nor sorted by in
 DuckDB above the server's rows; a division is not pushed inside an aggregate
-either, also when a subquery computes it.
+either, also when a subquery computes it. An `avg` of integers or of decimals
+of up to 18 digits is not one of them: it is sent as DuckDB computes it (the
+exact sum divided by the count, as doubles), equal to DuckDB's bit for bit, so
+a condition and an `ORDER BY` take it — but not where a correlated subquery
+computes it (SQL Server runs such a subquery row by row: TPC-H q17 took 15 s
+sent whole, 2 s in DuckDB), nor compared with a `bigint` or a decimal of more
+than 15 digits; those stay in DuckDB. Where DuckDB's `long double` is wider
+than a double (Linux, MinGW), its own result can rarely be one unit in the
+last place from the server's, as it already is from DuckDB on macOS or MSVC.
 
 Not pushed (they run in DuckDB): `SELECT * EXCLUDE / REPLACE / COLUMNS(…)`,
 `GROUP BY ALL` / `ROLLUP` / `CUBE`, `IGNORE NULLS`, `percent_rank` /
