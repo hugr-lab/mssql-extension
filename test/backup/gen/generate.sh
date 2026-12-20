@@ -7,7 +7,7 @@
 #   OUT=/tmp/bak IMAGE=mcr.microsoft.com/mssql/server:2022-latest test/backup/gen/generate.sh
 #   OUT=/tmp/bak FIXTURES=samples test/backup/gen/generate.sh  # samples.sql only (the committed set)
 #
-# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
+# FIXTURES (default "samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild bulk_logged boot_change chain_fulls undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves"; vector and json on 2025 only): samples.sql, the database of the
 # committed samples; catalog.sql, the catalog fixture (spec 085 PR 2b); partition.sql, E7's partitioning
 # database and more boundary types (PR 2c); files.sql, two data files and a second
 # filegroup, then (files_remove.sql) a file emptied and removed (multi-page IAM chains, E19); load.sql, backups taken
@@ -124,6 +124,11 @@
 # Copy_CompressionInfo, Compress_Page and Reset_PageModCnt in the tail, inside the open transaction too, a heap's rows
 # grown on pages with a CI and with none --; page_window_full compared in restore mode, page_window_after the RESTORE's
 # rows; every version; committed under test/data/backup/page_window;
+# xml_window.sql, a primary XML index REBUILT in a backup's tail (issue #813) -- held as row_window's: its nodes, an
+# internal table restore mode does not recover, given new units there (unrecoverable read as copied: JudgeAsCopied),
+# another's nodes changed by committed rows and by xml_window_open.sql's transaction, left open past the end, a third's
+# untouched; xml_window_full compared in restore mode, xml_window_after the RESTORE's rows; every version; committed
+# under test/data/backup/xml_window;
 # chain.sql, spec 089 PR 1a's chain fixture: one database under FULL recovery changed point by point (chain_c00 ...
 # chain_c14), a BACKUP LOG at every point and a differential over c00's full at c03, c06, c09, c10 and c14 --
 # transactions open across points (T0's TABLOCK load at the full, T1 committed after c03, T2 rolled back after c09, T3
@@ -170,7 +175,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 : "${OUT:?set OUT to the directory the backups go to}"
 VERSION="${VERSION:-2025}"
-FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls undo_keys row_window page_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
+FIXTURES="${FIXTURES:-samples catalog partition files load fuzzy lob large rows dbcs cd page sparse names diffs clr_types tail_window ddl_window columnstore_window variant datetime2 vector backup_options json xml columnstore columnstore_more columnstore_rebuild columnstore_gated bulk_logged boot_change chain_fulls undo_keys row_window page_window xml_window chain chain_open_ddl sets sets_many keys stripe_tail stripe_trunc stripe_log_short moves}"
 LARGE_ROWS="${LARGE_ROWS:-530000}"
 if [ -z "${IMAGE:-}" ]; then
 	IMAGE="$(awk -v v="${VERSION}" '$1 == v { print $2 }' "${HERE}/images.txt")"
@@ -1114,9 +1119,9 @@ for fixture in ${FIXTURES}; do
 		sql -Q "DBCC TRACEOFF (634, -1) WITH NO_INFOMSGS" >/dev/null	# columnstore_window.sql held the tuple mover
 		sets+=("columnstore_window_full|columnstore_window_full.bak")
 		;;
-	row_window | page_window)
-		# Spec 090 PR 4b: ROW-compressed tables (page_window, PR 4c: PAGE) changed in a backup's tail, made as
-		# columnstore_window's is -- the backup written into a FIFO this script reads, held inside its last data pass
+	row_window | page_window | xml_window)
+		# Spec 090 PR 4b: ROW-compressed tables (page_window, PR 4c: PAGE; xml_window, issue #813: a primary XML index
+		# REBUILT) changed in a backup's tail, made as columnstore_window's is -- the backup written into a FIFO this script reads, held inside its last data pass
 		# while ${fixture}_hold.sql commits its changes, and ${fixture}_open.sql's transaction, begun right after, open
 		# across the backup's end -- then ${fixture}_after, a full once that transaction rolled back (nothing changed
 		# since: the RESTORE's rows). Run by default: the oracle lane compares ${fixture}_full in restore mode

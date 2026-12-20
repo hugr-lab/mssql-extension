@@ -3432,13 +3432,14 @@ std::shared_ptr<AttachedBackup> OpenAttachedBackup(
 			for (const auto &c : whole->tables) {
 				copied.emplace(c.object_id, &c);
 			}
+			CopiedModel copy(whole);  // RecoveryStatus' JudgeAsCopied (#813): the copy's whole model, built above
 			for (const auto &t : model->tables) {
 				auto c = copied.find(t.object_id);
 				// Only where the copy's description is not the final one does the verdict change the entry: a table
 				// alike in both is described the same either way, and not recovered here (review: ATTACH recovered
 				// every table).
 				if (c != copied.end() && !SameDescription(*c->second, t) &&
-					RecoveryStatus(context, opened, stage, t) != "recovered") {
+					RecoveryStatus(context, opened, stage, t, copy) != "recovered") {
 					CatalogTable as_copied = *c->second;
 					as_copied.schema_name = t.schema_name;
 					as_copied.name = t.name;

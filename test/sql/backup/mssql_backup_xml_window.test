@@ -1,0 +1,166 @@
+# name: test/sql/backup/mssql_backup_xml_window.test
+# description: Issue #813: a table restore mode does not cover whose description the tail changed is unrecoverable in every listing, as the scan says
+# group: [mssql]
+#
+# test/data/backup/xml_window (test/backup/gen/xml_window.sql, SQL Server 2025; made by test/backup/gen/generate.sh): a
+# full written into a FIFO held inside its last data pass, where xml_window_hold.sql committed rows to x_rebuilt and
+# REBUILT its primary XML index, and changed x_changed's rows; xml_window_open.sql's transaction, open past the backup's
+# end, changed x_changed again. Then xml_window_after, a full taken once that transaction rolled back, nothing changed
+# since: the RESTORE's state. A primary XML index's nodes are an internal table (sys.xml_index_nodes_<object>_<index>,
+# type IT) restore mode does not recover: read as copied, D11's status deciding -- but x_rebuilt's were given new units
+# in the tail, so read as copied they are not what RESTORE gives (JudgeAsCopied). The scan and changed_tables said so;
+# mssql_backup_tables' fuzzy_status and the ATTACH (RecoveryStatus) gave D11's status (#813). The REBUILD's
+# LOP_ROOT_CHANGEs on sysallocunits carry fields 6-8, which pass 1 did not know: it gave sysallocunits up, and the final
+# catalog listed no unit of x_rebuilt's nodes -- covered for want of units, listed `recovered` while the scan refused it.
+
+require mssql
+
+statement ok
+SET VARIABLE copy = 'test/data/backup/xml_window/xml_window_full.bak'
+
+statement ok
+SET VARIABLE after = 'test/data/backup/xml_window/xml_window_after.bak'
+
+# The final catalog's tables: the user tables, and each XML index's nodes by its parent.
+statement ok
+CREATE MACRO xw_tables(recovery) AS TABLE
+SELECT coalesce(p.table_name || '.nodes', t.table_name) AS name, t.type, t.fuzzy_status, t.raw_status,
+	t.open_transactions, t.stale_transactions, len(t.allocation_units) AS units
+FROM mssql_backup_tables(getvariable('copy'), recovery := recovery) t
+LEFT JOIN mssql_backup_tables(getvariable('copy'), recovery := recovery) p ON t.parent_object_id = p.object_id
+WHERE t.type = 'U' OR t.table_name LIKE 'xml_index_nodes_%'
+
+# Restore mode: every user table recovered; x_rebuilt's nodes unrecoverable (the tail described them anew), x_changed's
+# read as copied with D11's status (rows changed, units kept), x_quiet's consistent.
+query TTTI
+SELECT name, type, fuzzy_status, units FROM xw_tables(true) ORDER BY name
+----
+filler	U	recovered	1
+x_changed	U	recovered	2
+x_changed.nodes	IT	stale	3
+x_quiet	U	recovered	2
+x_quiet.nodes	IT	consistent	3
+x_rebuilt	U	recovered	2
+x_rebuilt.nodes	IT	unrecoverable	3
+
+# Without recovery D11's status alone (raw_status is it under recovery too).
+query TTT
+SELECT name, fuzzy_status, raw_status FROM xw_tables(false) WHERE type = 'IT' ORDER BY name
+----
+x_changed.nodes	stale	stale
+x_quiet.nodes	consistent	consistent
+x_rebuilt.nodes	stale	stale
+
+# A status that is set (unrecoverable) leaves no transaction counts; the counts alone asked for go the same way
+# (RecoveryStatusIsSet, the status worked out where the stage does not decide it).
+query TII
+SELECT name, open_transactions, stale_transactions FROM xw_tables(true) WHERE name = 'x_rebuilt.nodes'
+----
+x_rebuilt.nodes	0	0
+
+query II
+SELECT open_transactions, stale_transactions FROM mssql_backup_tables(getvariable('copy'), recovery := true)
+WHERE table_name = 'xml_index_nodes_1221579390_256000'
+----
+0	0
+
+# Pass 1 recovered sysallocunits (the REBUILD's LOP_ROOT_CHANGE fields 6-8): the nodes' units in the final catalog are
+# the RESTORE's (the after-full's) -- their first, root and first IAM pages too, which those records set --, none of
+# the copy's.
+query T
+SELECT fuzzy_status FROM mssql_backup_tables(getvariable('copy'), recovery := true) WHERE table_name = 'sysallocunits'
+----
+recovered
+
+statement ok
+CREATE MACRO xw_units(path, recovery) AS TABLE
+SELECT u.au_id, u.first_page, u.root_page, u.first_iam_page
+FROM (SELECT unnest(allocation_units) AS u FROM mssql_backup_tables(path, recovery := recovery)
+	WHERE table_name = 'xml_index_nodes_1221579390_256000')
+
+query I
+SELECT count(*) FROM (FROM xw_units(getvariable('copy'), true) EXCEPT FROM xw_units(getvariable('after'), false))
+----
+0
+
+query I
+SELECT count(*) FROM (FROM xw_units(getvariable('after'), false) EXCEPT FROM xw_units(getvariable('copy'), true))
+----
+0
+
+query I
+SELECT count(*) FROM (
+	SELECT unnest(allocation_units).au_id FROM mssql_backup_tables(getvariable('copy'), recovery := true)
+	WHERE table_name = 'xml_index_nodes_1221579390_256000'
+	INTERSECT
+	SELECT unnest(allocation_units).au_id FROM mssql_backup_tables(getvariable('copy'))
+	WHERE table_name = 'xml_index_nodes_1221579390_256000')
+----
+0
+
+# The scan says the same of each: x_rebuilt's nodes unrecoverable, x_changed's not recovered and stale.
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('copy'), 'sys', 'xml_index_nodes_1221579390_256000', recovery := true,
+	fuzzy := 'error')
+----
+is unrecoverable: restore mode does not recover an internal table; the backup's log tail changed its schema
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(getvariable('copy'), 'sys', 'xml_index_nodes_1253579504_256000', recovery := true,
+	fuzzy := 'error')
+----
+(not recovered: restore mode does not recover an internal table)
+
+# The user tables recovered are the RESTORE's, row for row (_mssql_rid: the clustered key).
+statement ok
+CREATE MACRO row_diff(t) AS TABLE
+SELECT
+	(SELECT count(*) FROM (SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, recovery := true)
+		EXCEPT ALL SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('after'), 'dbo', t))) AS extra,
+	(SELECT count(*) FROM (SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('after'), 'dbo', t)
+		EXCEPT ALL SELECT _mssql_rid, * FROM mssql_backup_scan(getvariable('copy'), 'dbo', t, recovery := true))) AS missing
+
+query II
+FROM row_diff('x_rebuilt')
+----
+0	0
+
+query II
+FROM row_diff('x_changed')
+----
+0	0
+
+query II
+FROM row_diff('x_quiet')
+----
+0	0
+
+# changed_tables from the full to the after-full, each state recovered: x_rebuilt's nodes unrecoverable in the older
+# state, x_changed's read as copied in both.
+query TTT
+SELECT name, status, reason FROM mssql_backup_changed_tables([getvariable('copy'), getvariable('after')], recovery := true,
+	start_version := 1, end_version := 2)
+WHERE type = 'IT' ORDER BY name
+----
+xml_index_nodes_1221579390_256000	unrecoverable	the older state: restore mode does not recover an internal table; the backup's log tail changed its schema
+xml_index_nodes_1253579504_256000	not_recovered	the newer state: restore mode does not recover an internal table; the older state: restore mode does not recover an internal table
+
+# The ATTACH's statuses are the listing's; its entry of x_rebuilt's nodes is described as copied (its pages are read so,
+# with a WARNING under the default fuzzy).
+statement ok
+ATTACH 'test/data/backup/xml_window/xml_window_full.bak' AS xw (TYPE mssql_backup, recovery true)
+
+query TT
+SELECT table_name, fuzzy_status FROM mssql_backup_tables('xw') WHERE table_name LIKE 'xml_index_nodes_%' ORDER BY 1
+----
+xml_index_nodes_1221579390_256000	unrecoverable
+xml_index_nodes_1253579504_256000	stale
+xml_index_nodes_1285579618_256000	consistent
+
+query I
+SELECT count(*) FROM xw.sys.xml_index_nodes_1221579390_256000
+----
+2400
+
+statement ok
+DETACH xw

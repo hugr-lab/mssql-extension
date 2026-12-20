@@ -651,6 +651,9 @@ struct CatalogListBindData : public TableFunctionData {
 struct CatalogListState : public GlobalTableFunctionState {
 	std::unique_ptr<OpenedCatalog> catalog;
 	std::shared_ptr<const RecoveredBackup> stage;  // spec 090: recovery's, whose catalog `catalog` lists
+	//! Under recovery, the copy (RecoveryStatus' JudgeAsCopied, #813): a table one recovery does not cover found in
+	//! the call's model of it, its whole model built only for one not found there (renamed or made in the tail).
+	CopiedModel copy;
 	size_t next = 0;
 	size_t next_column = 0;				  // mssql_backup_columns: the next column of table `next`
 	uint64_t off_row_bytes = 0;			  // the views' off-row definitions read so far
@@ -675,12 +678,12 @@ struct CatalogListState : public GlobalTableFunctionState {
 //! mssql_backup_tables' status under recovery (RecoveryStatus), worked out -- each table recovered -- only when what
 //! it decides is asked for: fuzzy_status, or open / stale_transactions (0 under a status, D11's counts without one)
 //! where the stage alone does not decide whether there is one. Else a placeholder no column shows (review of #743).
-std::string ListedStatus(ClientContext &context, const CatalogListState &state, const CatalogTable &t) {
+std::string ListedStatus(ClientContext &context, CatalogListState &state, const CatalogTable &t) {
 	if (!state.stage) {
 		return std::string();
 	}
 	if (state.wants_status || (state.wants_counts && !RecoveryStatusIsSet(*state.stage, t))) {
-		return RecoveryStatus(context, state.catalog->opened, state.stage, t);
+		return RecoveryStatus(context, state.catalog->opened, state.stage, t, state.copy);
 	}
 	return "not asked";
 }
@@ -921,6 +924,9 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 		RequireRecoveryOfLogVersion(*state->catalog, data.recovery, FunctionName(data.listing));
 		if (data.recovery) {
 			// Spec 090 PR 2 (D10): the final catalog's objects -- a table created in the tail listed, one dropped not.
+			// The copy's tables and its model for the call's scope kept first, for a table one recovery does not cover
+			// (RecoveryStatus, #813).
+			state->copy.Set(state->catalog->pages->store.get(), state->catalog->tables, state->catalog->model);
 			state->stage = RecoverCatalog(context, *state->catalog, FunctionName(data.listing));
 		}
 		if (data.listing == Listing::Indexes) {
