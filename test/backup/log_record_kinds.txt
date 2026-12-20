@@ -1,0 +1,111 @@
+# Spec 090 C4 (D12's census, acceptance 9): every kind of log record the oracle lane's backups hold, and what recovery
+# does with one of a unit it recovers -- operation|context|kind|why. The kind is RecordKindOf's (backup_recovery.hpp),
+# checked line by line by test_backup_recovery (RecordKindChecks): redone (applied to its page), pfs / iam (a PFS byte,
+# an IAM page's bits, for every unit), boot page (1:9's row, as a heap's), refused (its unit unrecoverable, by name),
+# ignored (passed over: nothing recovery reads a table's rows from -- each line says why). census_log_kinds.py reads every set of a version's
+# fixtures (the lane, on 2017 - 2025) and fails on a kind not listed here: decide what recovery does with it, then add
+# it. A MODIFY_ROW on 1:9 is the boot page's whatever its context, written `<context> on 1:9`.
+# Measured on 2025 (the committed fixtures) and on the lane's versions.
+#
+# Transactions, checkpoints, locks: the transaction table's (Track), no page.
+LOP_BEGIN_XACT|LCX_NULL|ignored|a transaction's start (Track: its open / committed / rolled back state)
+LOP_COMMIT_XACT|LCX_NULL|ignored|a transaction's end (Track)
+LOP_ABORT_XACT|LCX_NULL|ignored|a rollback's end, its compensations redone as they come (Track)
+LOP_PREP_XACT|LCX_NULL|ignored|a transaction prepared to commit (no page)
+LOP_MARK_SAVEPOINT|LCX_NULL|ignored|SAVE TRANSACTION (its rollback is logged as compensations)
+LOP_LOCK_XACT|LCX_NULL|ignored|a lock taken (no page)
+LOP_MIGRATE_LOCKS|LCX_NULL|ignored|locks moved (no page)
+LOP_BEGIN_CKPT|LCX_NULL|ignored|a checkpoint's start (no page)
+LOP_END_CKPT|LCX_NULL|ignored|a checkpoint's end (no page)
+LOP_XACT_CKPT|LCX_NULL|ignored|a checkpoint's list of open transactions (no page)
+LOP_XACT_CKPT|LCX_BOOT_PAGE_CKPT|ignored|a checkpoint's list of open transactions (its boot page fields come as MODIFY_ROW on 1:9)
+LOP_BUF_WRITE|LCX_NULL|ignored|a buffer written (no page change)
+LOP_INVALIDATE_CACHE|LCX_NULL|ignored|DDL's metadata cache invalidated (no page)
+LOP_SHRINK_NOOP|LCX_NULL|ignored|a no-op record (no page change)
+LOP_SHRINK_NOOP|LCX_DIAGNOSTICS|ignored|a no-op record (no page change)
+LOP_HOBT_DDL|LCX_NULL|ignored|a rowset's DDL (no page: its catalog rows are their own records)
+LOP_HOBT_DELTA|LCX_NULL|ignored|a rowset's counters in memory (no page)
+LOP_CREATE_ALLOCCHAIN|LCX_NULL|ignored|an allocation chain made (no page: its IAM page is a FORMAT_PAGE in LCX_IAM)
+LOP_BULK_EXT_ALLOCATION|LCX_NULL|ignored|a bulk load's extents (no page: its pages are their own records)
+LOP_CSI_ROWGROUP|LCX_NULL|ignored|a columnstore rowgroup's state (no page: its catalog rows are their own records)
+#
+# A heap's, a clustered index's leaf, LOB fragments, a row ghosted: D2's row operations, redone.
+LOP_FORMAT_PAGE|LCX_HEAP|redone|a page laid out (a heap's, or a B-tree leaf's)
+LOP_FORMAT_PAGE|LCX_CLUSTERED|redone|a clustered index's leaf page laid out
+LOP_FORMAT_PAGE|LCX_TEXT_MIX|redone|a LOB page laid out
+LOP_FORMAT_PAGE|LCX_TEXT_TREE|redone|a LOB tree page laid out
+LOP_INSERT_ROWS|LCX_HEAP|redone|D2
+LOP_INSERT_ROWS|LCX_CLUSTERED|redone|D2
+LOP_INSERT_ROWS|LCX_TEXT_MIX|redone|D2
+LOP_INSERT_ROWS|LCX_TEXT_TREE|redone|D2
+LOP_DELETE_ROWS|LCX_HEAP|redone|D2
+LOP_DELETE_ROWS|LCX_CLUSTERED|redone|D2
+LOP_DELETE_ROWS|LCX_TEXT_MIX|redone|D2
+LOP_DELETE_ROWS|LCX_MARK_AS_GHOST|redone|D2: the row made a ghost
+LOP_MODIFY_ROW|LCX_HEAP|redone|D2
+LOP_MODIFY_ROW|LCX_CLUSTERED|redone|D2 (sysallocunits' ROOT_CHANGE comes as one: RootChangeAsModify)
+LOP_MODIFY_ROW|LCX_TEXT_MIX|redone|D2
+LOP_MODIFY_ROW|LCX_TEXT_TREE|redone|D2
+LOP_MODIFY_COLUMNS|LCX_HEAP|redone|D2
+LOP_MODIFY_COLUMNS|LCX_CLUSTERED|redone|D2
+LOP_DELETE_SPLIT|LCX_CLUSTERED|redone|D2: a split's rows moved off the page
+LOP_EXPUNGE_ROWS|LCX_CLUSTERED|redone|D2: a ghost removed
+LOP_COMPRESSION_INFO|LCX_CLUSTERED|redone|a PAGE page's compression information (spec 090 PR 4c)
+LOP_MODIFY_HEADER|LCX_HEAP|redone|D12 (C2a): a page header field at its offset (links, pminlen, type)
+LOP_FORMAT_PAGE|LCX_BULK_OPERATION_PAGE|redone|D12: a bulk operation's page laid out empty, its rows its unit's
+LOP_MODIFY_HEADER|LCX_BULK_OPERATION_PAGE|redone|D12: a bulk operation's page made a data or index page
+#
+# On a data page, changing no row (D2's ignored list, measured on 2019 - 2025).
+LOP_COUNT_DELTA|LCX_CLUSTERED|ignored|a rowset's counts in sysrowsets (no row of a user table)
+LOP_ROOT_CHANGE|LCX_CLUSTERED|ignored|a hobt's root in sysallocunits: applied as a MODIFY_ROW when pass 1 plans sysallocunits (RootChangeAsModify)
+LOP_INSYSXACT|LCX_CLUSTERED|ignored|a system transaction's marker (no row change)
+#
+# An index's interior and nonclustered leaf: not recovered (a table's rows are its heap's or clustered leaf's).
+LOP_FORMAT_PAGE|LCX_INDEX_LEAF|ignored|a nonclustered index's leaf (noted rowless)
+LOP_FORMAT_PAGE|LCX_INDEX_INTERIOR|ignored|an index's interior (noted rowless)
+LOP_INSERT_ROWS|LCX_INDEX_LEAF|ignored|a nonclustered index's key
+LOP_INSERT_ROWS|LCX_INDEX_INTERIOR|ignored|an index's interior key
+LOP_DELETE_ROWS|LCX_INDEX_INTERIOR|ignored|an index's interior key
+LOP_MODIFY_ROW|LCX_INDEX_INTERIOR|ignored|an index's interior key
+LOP_DELETE_SPLIT|LCX_INDEX_LEAF|ignored|a nonclustered index's split
+LOP_DELETE_SPLIT|LCX_INDEX_INTERIOR|ignored|an index interior page's split (the oracle lane's load and fuzzy fixtures, 2017 - 2025)
+LOP_EXPUNGE_ROWS|LCX_INDEX_LEAF|ignored|a nonclustered index's ghost removed
+LOP_MODIFY_HEADER|LCX_INDEX_LEAF|ignored|a nonclustered index page's header
+LOP_MODIFY_HEADER|LCX_INDEX_INTERIOR|ignored|an index interior page's header
+LOP_INSYSXACT|LCX_INDEX_LEAF|ignored|a system transaction's marker
+LOP_INSYSXACT|LCX_INDEX_INTERIOR|ignored|a system transaction's marker
+LOP_INSYSXACT|LCX_UNLINKED_REORG_PAGE|ignored|DBCC SHRINKFILE's page moves (chain_c05; the moved page's own records come with it)
+LOP_MODIFY_ROW|LCX_SCHEMA_VERSION|ignored|a rowset's schema version on a page of its unit, no row of the table (D2's ignored contexts; the lane's load and fuzzy fixtures, 2017 - 2025)
+#
+# Allocation: a PFS byte and an IAM page's bits redone for every unit (liveness, a unit's extents); the rest not read.
+LOP_MODIFY_ROW|LCX_PFS|pfs|a page allocated or freed: its PFS byte (PageStore::IsLive)
+LOP_SET_BITS|LCX_IAM|iam|an extent allocated to a unit or freed (its IAM page's bit)
+LOP_FORMAT_PAGE|LCX_IAM|ignored|an IAM page laid out (NoteLaidOutIam: its chain cut there)
+LOP_MODIFY_ROW|LCX_IAM|ignored|an IAM page's header row or bitmap rewritten whole (DBCC SHRINKFILE, chain_c05; ALTER DATABASE COLLATE, boot_change): not redone, compared with RESTORE in the lane
+LOP_SET_BITS|LCX_PFS|ignored|a PFS byte's ghost bit (bit 3, measured on chain_c05): not the allocated bit liveness reads
+LOP_SET_FREE_SPACE|LCX_PFS|ignored|a PFS byte's free space (not read)
+LOP_MODIFY_HEADER|LCX_PFS|ignored|a PFS page's header (not read)
+LOP_SET_BITS|LCX_GAM|ignored|a GAM bit: liveness reads the PFS byte, a unit's extents its IAM chain (D12)
+LOP_SET_BITS|LCX_SGAM|ignored|an SGAM bit (not read)
+LOP_SET_BITS|LCX_DIFF_MAP|ignored|the differential map (not read)
+LOP_SET_BITS|LCX_ML_MAP|ignored|the bulk-changed map (not read; a log backup's extents come with it)
+LOP_CLEAR_GAM_BITS|LCX_DIFF_MAP|ignored|the differential map cleared by a backup (not read)
+LOP_CLEAR_GAM_BITS|LCX_ML_MAP|ignored|the bulk-changed map cleared by a log backup (not read)
+LOP_FILE_HDR_MODIFY|LCX_FILE_HEADER|ignored|the file's size (D12: a lower bound liveness does not stop at)
+#
+# The boot page (1:9): its row redone as a heap's when pass 1 plans it (C4, #824).
+LOP_MODIFY_ROW|LCX_BOOT_PAGE on 1:9|boot page|an ALTER DATABASE's name, level or collation, a checkpoint's fields
+LOP_MODIFY_ROW|LCX_BOOT_PAGE_CKPT on 1:9|boot page|a checkpoint's LSNs (offsets 336, 500)
+LOP_MODIFY_ROW|LCX_OBJECT_ID on 1:9|boot page|the next object id (offset 736)
+#
+# TDE's encryption scan (spec 101 part 5; measured on tde_tail, 2025 -- not in the lane, whose fixtures hold no key).
+LOP_ENCRYPT_PAGE|LCX_HEAP|ignored|a data page written encrypted, its rows as they were -- tde_tail's tables are clustered: LCX_HEAP here by the page's type (IsIgnoredOnRows)
+LOP_ENCRYPT_PAGE|LCX_INDEX_LEAF|ignored|an index page written encrypted
+LOP_ENCRYPT_PAGE|LCX_INDEX_INTERIOR|ignored|an index interior page written encrypted
+LOP_ENCRYPT_PAGE|LCX_IAM|ignored|an IAM page written encrypted, its bits as they were
+LOP_ENCRYPT_PAGE|LCX_PFS|ignored|a PFS page written encrypted, its bytes as they were
+LOP_ENCRYPT_PAGE|LCX_GAM|ignored|a GAM page written encrypted
+LOP_ENCRYPT_PAGE|LCX_SGAM|ignored|an SGAM page written encrypted
+LOP_ENCRYPT_PAGE|LCX_DIFF_MAP|ignored|the differential map written encrypted
+LOP_ENCRYPT_PAGE|LCX_ML_MAP|ignored|the bulk-changed map written encrypted
+LOP_FORMAT_PAGE|LCX_ENCRYPT_UNALLOC_PAGE|refused|an unallocated page written encrypted: allocation unit 0, no table's (674 on tde_tail), so no planned unit's -- a planned unit's would be refused by name

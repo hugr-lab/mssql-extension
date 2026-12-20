@@ -49,102 +49,6 @@ namespace {
 const char *const TRANSACTIONS = "mssql_backup_transactions";
 const char *const RECORDS = "mssql_backup_transaction_records";
 
-//! fn_dblog's names of the operations and contexts the reader has met (checked against fn_dump_dblog on
-//! the committed samples and the load / fuzzy fixtures); another is spelled by its code.
-namespace {
-
-struct CodeName {
-	uint8_t code;
-	const char *name;
-};
-
-const CodeName OPERATION_NAMES[] = {
-	{0x01, "LOP_FORMAT_PAGE"},
-	{0x02, "LOP_INSERT_ROWS"},
-	{0x03, "LOP_DELETE_ROWS"},
-	{0x04, "LOP_MODIFY_ROW"},
-	{0x05, "LOP_MODIFY_HEADER"},
-	{0x06, "LOP_MODIFY_COLUMNS"},
-	{0x07, "LOP_SET_BITS"},
-	{0x0a, "LOP_SET_FREE_SPACE"},
-	{0x0b, "LOP_DELETE_SPLIT"},
-	{0x0d, "LOP_EXPUNGE_ROWS"},
-	{0x10, "LOP_FILE_HDR_MODIFY"},
-	{0x11, "LOP_CLEAR_GAM_BITS"},  // met on 2017 (fn_dump_dblog of log.trn)
-	{0x12, "LOP_COUNT_DELTA"},
-	{0x13, "LOP_ROOT_CHANGE"},
-	{0x14, "LOP_COMPRESSION_INFO"},	 // met on 2017-2025 (page_window: a PAGE page's CI, spec 090 PR 4c)
-	{0x15, "LOP_ENCRYPT_PAGE"},		 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
-	{0x16, "LOP_INSYSXACT"},
-	{0x80, "LOP_BEGIN_XACT"},
-	{0x81, "LOP_COMMIT_XACT"},
-	{0x82, "LOP_ABORT_XACT"},
-	{0x83, "LOP_PREP_XACT"},
-	{0x84, "LOP_MARK_SAVEPOINT"},  // met on 2025 (fixture tail_window: a SAVE TRANSACTION)
-	{0x89, "LOP_HOBT_DDL"},		   // met on 2025 (tail_window: an index rebuilt, a column altered)
-	{0x8c, "LOP_HOBT_DELTA"},
-	{0x8d, "LOP_LOCK_XACT"},
-	{0x8f, "LOP_MIGRATE_LOCKS"},
-	{0x96, "LOP_BEGIN_CKPT"},
-	{0x98, "LOP_XACT_CKPT"},
-	{0x99, "LOP_END_CKPT"},
-	{0x9a, "LOP_BUF_WRITE"},  // met on 2019 / 2022 (fn_dump_dblog of the load fixture's log)
-	{0xb0, "LOP_CREATE_ALLOCCHAIN"},
-	{0xd3, "LOP_SHRINK_NOOP"},			// met on 2017 - 2025 (backup_options: the first log backup of a new database)
-	{0xd6, "LOP_BULK_EXT_ALLOCATION"},	// met on 2017, 2022, 2025 (tail_window: rollback_grown)
-	{0xdd, "LOP_INVALIDATE_CACHE"},		// met on 2025 (tail_window: DDL)
-	{0xdf, "LOP_CSI_ROWGROUP"},			// met on 2019 - 2025 (columnstore_window: a rowgroup's state changed)
-};
-
-const CodeName CONTEXT_NAMES[] = {
-	{0x00, "LCX_NULL"},
-	{0x01, "LCX_HEAP"},
-	{0x02, "LCX_CLUSTERED"},
-	{0x03, "LCX_INDEX_LEAF"},
-	{0x04, "LCX_INDEX_INTERIOR"},
-	{0x05, "LCX_TEXT_MIX"},
-	{0x06, "LCX_TEXT_TREE"},
-	{0x07, "LCX_DIAGNOSTICS"},	// met on 2025 (bulk_logged: fn_dump_dblog names it)
-	{0x08, "LCX_GAM"},
-	{0x09, "LCX_SGAM"},	 // met on 2022 (fixture tail_window)
-	{0x0a, "LCX_IAM"},
-	{0x0b, "LCX_PFS"},
-	{0x0d, "LCX_OBJECT_ID"},  // met on 2025 (tail_window: an index rebuilt)
-	{0x11, "LCX_FILE_HEADER"},
-	{0x12, "LCX_SCHEMA_VERSION"},
-	{0x13, "LCX_MARK_AS_GHOST"},
-	{0x14, "LCX_BOOT_PAGE"},  // met on 2025 (bulk_logged: fn_dump_dblog names it)
-	{0x17, "LCX_BOOT_PAGE_CKPT"},
-	{0x18, "LCX_DIFF_MAP"},
-	{0x19, "LCX_ML_MAP"},				 // met on 2025 (bulk_logged: the bulk-changed map, fn_dump_dblog names it)
-	{0x1c, "LCX_UNLINKED_REORG_PAGE"},	 // met on 2017 - 2025 (chain_c05: DBCC SHRINKFILE's LOP_INSYSXACT records)
-	{0x1d, "LCX_BULK_OPERATION_PAGE"},	 // met on 2017, 2022, 2025 (tail_window: rollback_grown)
-	{0x1f, "LCX_ENCRYPT_UNALLOC_PAGE"},	 // spec 101 part 5: TDE's encryption scan (fn_dump_dblog names it, 2025)
-};
-
-//! `code`'s name among `names`, or `prefix` and the code in hex (LOP_0x9B) for one not met.
-template <size_t N>
-std::string NameOfCode(const CodeName (&names)[N], uint8_t code, const char *prefix) {
-	for (const CodeName &n : names) {
-		if (n.code == code) {
-			return n.name;
-		}
-	}
-	char buf[16];
-	snprintf(buf, sizeof(buf), "%s0x%02X", prefix, code);
-	return buf;
-}
-
-}  // namespace
-
-std::string OperationName(uint8_t op) {
-	return NameOfCode(OPERATION_NAMES, op, "LOP_");
-}
-
-std::string ContextName(uint8_t context) {
-	return NameOfCode(CONTEXT_NAMES, context, "LCX_");
-}
-
 Value OptionalLsn(const Lsn &lsn) {
 	return lsn.IsZero() ? Value(LogicalType::DECIMAL(25, 0)) : LsnValue(lsn);
 }
@@ -862,9 +766,9 @@ Value RecordValue(LogState &state, column_t id, const LogRecord &r, const FuzzyS
 	case 1:
 		return OptionalLsn(r.previous);
 	case 2:
-		return Value(OperationName(r.op));
+		return Value(LogOperationName(r.op));
 	case 3:
-		return Value(ContextName(r.context));
+		return Value(LogContextName(r.context));
 	case 4:
 		return r.transaction ? Value(TransactionIdText(r.transaction)) : Value(LogicalType::VARCHAR);
 	case RECORD_TRANSACTION_STATUS:

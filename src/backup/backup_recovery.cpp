@@ -97,6 +97,24 @@ bool IsIgnoredContext(uint8_t c) {
 		   c == 0x18 || c == 0x19 || c == 0x1d;
 }
 
+// RecordKindOf by the operation and context alone: a record not of the boot page's row.
+RecordKind RecordKindByContext(const LogRecord &r) {
+	if (r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS) {
+		return RecordKind::Pfs;
+	}
+	if (r.op == log_op::SET_BITS && r.context == CONTEXT_IAM) {
+		return RecordKind::Iam;
+	}
+	if (IsRedoneRecord(r)) {
+		return RecordKind::Redone;
+	}
+	if ((IsDataContext(r.context) && !IsRedone(r.op) && !IsIgnoredOnRows(r.op)) ||
+		(IsRedone(r.op) && !IsDataContext(r.context) && !IsIgnoredContext(r.context))) {
+		return RecordKind::Refused;
+	}
+	return RecordKind::Ignored;
+}
+
 // Longest record a page holds: the page less its header and one slot.
 constexpr size_t MAX_RECORD_BYTES = PAGE_SIZE - PAGE_HEADER_SIZE - 2;
 // The pages of a PFS interval.
@@ -500,23 +518,45 @@ public:
 				guarded_.count(r.allocation_unit)) {
 				state_.changed_guarded.insert(r.allocation_unit);
 			}
-			if (r.op == log_op::MODIFY_ROW && r.context == CONTEXT_PFS && r.has_page) {
-				RedoPfs(r);
-			} else if (allocation_ && r.op == log_op::SET_BITS && r.context == CONTEXT_IAM && r.has_page &&
-					   r.has_slot) {
-				RedoIam(r);
-			} else if (planned && IsRedoneRecord(r) && r.has_page && r.has_slot) {
-				if (spill_) {
-					Defer(r);
-				} else {
-					Redo(r);
+			// Spec 090 C4: one choice per record (RecordKindOf), log_record_kinds.txt's for every kind the lane meets.
+			// The boot page's row is a heap's once its context was made one above (pass 1 plans it); else it is taken
+			// by its context, as any record (no unit's, or refused where a unit of its names is planned: not seen).
+			RecordKind kind = RecordKindOf(r);
+			if (kind == RecordKind::BootPage && r.context != CONTEXT_HEAP) {
+				kind = RecordKindByContext(r);
+			}
+			switch (kind) {
+			case RecordKind::Pfs:
+				if (r.has_page) {
+					RedoPfs(r);
 				}
-			} else if (planned && IsDataContext(r.context) && !IsRedone(r.op) && !IsIgnoredOnRows(r.op)) {
-				Fail(r.allocation_unit,
-					 "an operation of unknown effect on its rows (" + OpName(r.op) + " at " + r.lsn.ToDecimal() + ")");
-			} else if (planned && IsRedone(r.op) && !IsDataContext(r.context) && !IsIgnoredContext(r.context)) {
-				Fail(r.allocation_unit, OpName(r.op) + " at " + r.lsn.ToDecimal() +
-											" in a context of unknown effect (" + std::to_string(r.context) + ")");
+				break;
+			case RecordKind::Iam:
+				if (allocation_ && r.has_page && r.has_slot) {
+					RedoIam(r);
+				}
+				break;
+			case RecordKind::BootPage:
+			case RecordKind::Redone:
+				if (planned && r.has_page && r.has_slot) {
+					if (spill_) {
+						Defer(r);
+					} else {
+						Redo(r);
+					}
+				}
+				break;
+			case RecordKind::Refused:
+				if (planned && IsDataContext(r.context)) {
+					Fail(r.allocation_unit, "an operation of unknown effect on its rows (" + OpName(r.op) + " at " +
+												r.lsn.ToDecimal() + ")");
+				} else if (planned) {
+					Fail(r.allocation_unit, OpName(r.op) + " at " + r.lsn.ToDecimal() +
+												" in a context of unknown effect (" + std::to_string(r.context) + ")");
+				}
+				break;
+			case RecordKind::Ignored:
+				break;
 			}
 			if (++seen % 1024 == 0) {
 				Grow();
@@ -3188,6 +3228,31 @@ private:
 };
 
 }  // namespace
+
+RecordKind RecordKindOf(const LogRecord &r) {
+	if (IsBootPageRecord(r)) {
+		return RecordKind::BootPage;  // 1:9's row, in whatever context (an ALTER DATABASE's, a checkpoint's)
+	}
+	return RecordKindByContext(r);
+}
+
+const char *RecordKindName(RecordKind kind) {
+	switch (kind) {
+	case RecordKind::Redone:
+		return "redone";
+	case RecordKind::Pfs:
+		return "pfs";
+	case RecordKind::Iam:
+		return "iam";
+	case RecordKind::BootPage:
+		return "boot page";
+	case RecordKind::Refused:
+		return "refused";
+	case RecordKind::Ignored:
+		return "ignored";
+	}
+	return "ignored";
+}
 
 namespace {
 

@@ -424,6 +424,12 @@ jobs:
       - name: The change feed over the chain fixture (compare_feed.py)
         if: ${{ !cancelled() }}
         run: python3 -I test/backup/compare_feed.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"
+      # Spec 090 C4 (acceptance 9): every kind of log record this version's backups hold is one
+      # test/backup/log_record_kinds.txt lists with what recovery does with it (D12's census, taken again on every
+      # version; test_backup_recovery checks the list against the redo's own choice). A kind not listed fails here.
+      - name: The log record kinds (census_log_kinds.py)
+        if: ${{ !cancelled() }}
+        run: python3 -I test/backup/census_log_kinds.py --duckdb cli/duckdb "${RUNNER_TEMP}/rows"
 
   # Spec 085 task 25: the committed samples read through s3:// and https:// (an S3 server of the job's
   # own, RustFS on TLS, test/backup/compare_remote.sh) answer as the local files do. No R2, no secret.

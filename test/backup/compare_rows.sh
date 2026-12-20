@@ -189,6 +189,15 @@ stage_set() {
 		local_files="${local_files:+${local_files},}${DIR}/${f}"
 	done
 }
+# A set stage_set copied: its RESTORE's FROM clause and its position (WITH FILE = n).
+staged_from() {
+	local clause="" f
+	IFS=, read -r -a parts <<<"$(set_files "$1")"
+	for f in "${parts[@]}"; do
+		clause="${clause:+${clause}, }DISK = '${BAK}/${f}'"
+	done
+	echo "${clause} WITH FILE = $(position_of "$1")"
+}
 # Every set QUIET_CS / QUIET_GATED / QUIET_2025 add must be there, as every pair: a fixture that failed to generate is a failure.
 for want in ${QUIET_REQUIRED}; do
 	if ! awk -F'|' -v n="${want}" '$1 == n { found = 1 } END { exit !found }' "${DIR}/sets.txt"; then
@@ -389,13 +398,19 @@ for want in ${RECOVERY_OVERLAYS}; do
 	sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 done
-# Spec 090 C4: log versions against RESTORE along their path -- chains.txt's (name|full,log,log,...): version k the
-# full and the log backups before the k-th WITH NORECOVERY, it WITH RECOVERY (k = 1 the full alone), read with
-# recovery := true over every file of the chain, version := k. boot_change: ALTER DATABASE's changes of the boot
-# page's fields between its log backups (a level, a name, a collation), each version's boot page redone and checked
-# against its own trailer. chain_open_ddl: a transaction that REBUILDs and TRUNCATEs open across a log backup and
-# committed in the next (spec 090 row counts). RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
-RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain_open_ddl}"
+# Spec 090 C4: a history's versions against RESTORE -- chains.txt's (name|set,set,...: every set of one history), each
+# version restored along the path the reader gives it (compare_chain.py paths: mssql_backup_snapshots' full, differential
+# and log backups by position), WITH NORECOVERY then RECOVERY, and read with recovery := true over every file of the
+# history, version := k (compare_rows.py); then every version read again in order in one DuckDB, a log version over the
+# stage of the one before it on its path (compare_chain.py warm: the same tables and rows as each read alone). The first
+# log backup after a differential, when its log ends where the differential does, is one RESTORE refuses as too early
+# (4326): it adds nothing, and is passed over (counted); anywhere else 4326 fails the version. boot_change: ALTER DATABASE's changes of the boot page's fields between its log backups, each version's
+# boot page redone and checked against its own trailer; chain: 089's points c00 - c10, logs, differentials and
+# transactions open across them; bulk_logged: a BULK_LOGGED window's log backups, a copy-only one beside the path;
+# chain_open_ddl: a transaction that REBUILDs and TRUNCATEs open across a log backup and committed in the next (spec 090
+# row counts).
+# RECOVERY_UNRECOVERABLE pins a version's tables as <chain>_<k>=schema.table,...
+RECOVERY_CHAIN="${RECOVERY_CHAIN-boot_change chain bulk_logged chain_open_ddl}"
 for want in ${RECOVERY_CHAIN}; do
 	chain="$(awk -F'|' -v n="${want}" '$1 == n { print $2 }' "${DIR}/chains.txt" 2>/dev/null || true)"
 	if [ -z "${chain}" ]; then
@@ -403,53 +418,72 @@ for want in ${RECOVERY_CHAIN}; do
 		failed=$((failed + 1))
 		continue
 	fi
+	if ! paths="$(python3 -I "${HERE}/compare_chain.py" paths --duckdb "${DUCKDB}" --dir "${DIR}" --members "${chain}")"; then
+		echo "ERROR: ${want}: its history's paths (above)" >&2
+		failed=$((failed + 1))
+		continue
+	fi
 	IFS=, read -r -a members <<<"${chain}"
-	froms=()
 	chain_files=""
-	missing=0
 	for m in "${members[@]}"; do
-		if [ -z "$(set_files "${m}")" ]; then
-			echo "ERROR: ${want}: ${m} is not in sets.txt" >&2
-			missing=1
-			break
-		fi
 		stage_set "${m}"
-		froms+=("${from} WITH FILE = $(position_of "${m}"),")
 		# Each file once (a file of several sets holds several members; the history reads them all).
 		IFS=, read -r -a parts <<<"${local_files}"
 		for f in "${parts[@]}"; do
 			case ",${chain_files}," in *",${f},"*) ;; *) chain_files="${chain_files:+${chain_files},}${f}" ;; esac
 		done
 	done
-	if [ "${missing}" = 1 ]; then
-		failed=$((failed + 1))
-		docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
-		continue
-	fi
 	moves="$(awk -F'|' 'NR > 2 && NF > 3 { printf ", MOVE N'\''%s'\'' TO N'\''/var/opt/mssql/data/cmp_%d.f'\''", $1, NR }' \
 		"${DIR}/${members[0]}.filelistonly.txt")"
-	for ((k = 1; k <= ${#members[@]}; k++)); do
-		echo ">> ${want} version ${k} (${members[k - 1]}, recovery)"
-		# froms[i]: "<FROM clause> WITH FILE = n," -- the set by its position (positions.txt), the options after it.
-		restore="RESTORE DATABASE cmp FROM ${froms[0]} REPLACE, $([ "${k}" = 1 ] && echo RECOVERY || echo NORECOVERY)${moves}"
-		for ((i = 1; i < k; i++)); do
-			restore="${restore}; RESTORE LOG cmp FROM ${froms[i]} $([ "${i}" = $((k - 1)) ] && echo RECOVERY || echo NORECOVERY)"
+	versions=0
+	too_early=0
+	while IFS='|' read -r k kind path; do
+		versions=$((versions + 1))
+		echo ">> ${want} version ${k} (${kind}: ${path}, recovery)"
+		IFS=, read -r -a steps <<<"${path}"	# set:full, set:diff, set:log
+		ok=1
+		previous=""
+		for ((i = 0; i < ${#steps[@]}; i++)); do
+			step="${steps[i]%:*}"
+			case "${steps[i]##*:}" in
+			full) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), REPLACE, NORECOVERY${moves}" ;;
+			diff) restore="RESTORE DATABASE cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
+			*) restore="RESTORE LOG cmp FROM $(staged_from "${step}"), NORECOVERY" ;;
+			esac
+			if ! restored="$(sql -Q "${restore}" 2>&1)"; then
+				if [ "${steps[i]##*:}" = log ] && [ "${previous}" = diff ] && grep -q "Msg 4326," <<<"${restored}"; then
+					echo "   ${step}: too early to apply after the differential (4326), passed over"
+					too_early=$((too_early + 1))
+					previous=log
+					continue
+				fi
+				echo "ERROR: RESTORE of ${want} version ${k} failed at ${step}:" >&2
+				echo "${restored}" | tail -5 >&2
+				ok=0
+				break
+			fi
+			previous="${steps[i]##*:}"
 		done
-		if ! restored="$(sql -Q "${restore}" 2>&1)"; then
-			echo "ERROR: RESTORE of ${want} version ${k} failed:" >&2
+		if [ "${ok}" = 1 ] && ! restored="$(sql -Q "RESTORE DATABASE cmp WITH RECOVERY" 2>&1)"; then
+			echo "ERROR: RESTORE of ${want} version ${k} failed WITH RECOVERY:" >&2
 			echo "${restored}" | tail -5 >&2
-			failed=$((failed + 1))
-			sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
-			continue
+			ok=0
 		fi
-		if python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --version "${k}" \
+		if [ "${ok}" = 1 ] && python3 -I "${HERE}/compare_rows.py" --duckdb "${DUCKDB}" --recovery --version "${k}" \
 			--unrecoverable "$(of_set "${want}_${k}" "${RECOVERY_UNRECOVERABLE}")" "${chain_files}"; then
 			compared=$((compared + 1))
 		else
 			failed=$((failed + 1))
 		fi
-		sql -Q "ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp" >/dev/null
-	done
+		sql -Q "IF DB_ID('cmp') IS NOT NULL BEGIN ALTER DATABASE cmp SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE cmp END" \
+			>/dev/null 2>&1 || sql -Q "IF DB_ID('cmp') IS NOT NULL DROP DATABASE cmp" >/dev/null 2>&1 || true
+	done <<<"${paths}"
+	echo ">> ${want}: ${versions} versions (${too_early} log backups too early after a differential), read again in order (warm)"
+	if python3 -I "${HERE}/compare_chain.py" warm --duckdb "${DUCKDB}" --versions "${versions}" "${chain_files}"; then
+		compared=$((compared + 1))
+	else
+		failed=$((failed + 1))
+	fi
 	docker exec -u 0 "${CONTAINER}" sh -c "rm -f '${BAK}'/*"
 done
 for want in ${FUZZY_OVERLAYS}; do
