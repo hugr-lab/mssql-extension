@@ -452,9 +452,19 @@ against `fn_dump_dblog` over the same files.
     backup names a unit of 4096 and deals its log by whole blocks (E3), read by its own rule (§ Part 5 as built).*
   - The trailer's `L` is taken for a file with no stream only as a family of a striped set (oluies's nit): a file of a
     media set of one family (or of no RAID stream) has nowhere else to keep its log, and is refused by name as before
-    the review (`RequireStripedIfStreamless`; a compressed container's family count is its header's, checked at the
-    open). C++: such a file of a set of one family refused.
+    the review (`RequireStripedIfStreamless`; a compressed container's family count is its header's, read after
+    `ReadBackupSet`). C++: such a file of a set of one family refused.
   - Spec 090's note on D11's positions says they are offsets in the striped address space.
+- oluies's re-review of cff64c5f (approved; its two nits applied in part 5's PR): the CHANGELOG names the oracle lane
+  before the cases measured by hand, so it does not read as covering them; and `RequireStripedIfStreamless` is asked in
+  one place, `OpenFamily`, once a plain file's or a container's media fields are read. A plain file's path is tested
+  both ways through `mssql_backup_info` (`test_backup_info`: two streamless families read as a log backup, the same
+  file of a set of one refused by name), beside the predicate's (`test_backup_mtf`); a container's acceptance by
+  `mssql_backup_stripe_tail.test`, whose `stripe_log_enc_short_2.trn` is a streamless container family (checked: the
+  call moved back into `ReadBackupSet`, before the container's label is read, finds a family count of 0, refuses it,
+  and the test fails). A container of a set of one family refused is not tested: it needs a container whose media
+  label is built by hand.
+  Still deferred: (4), errors naming the striped offset.
 - The oracle lane: the fixture is generated on every version (run by default), its fulls compared under recovery with
   RESTORE (`compare_rows.sh` RECOVERY), every set's log with `fn_dump_dblog` (LOG_SETS). Run locally on 2022: six sets
   equal. On 2019 and 2025 (throwaway containers) the three striped sets equal `fn_dump_dblog` record for record and the
@@ -534,7 +544,9 @@ tried against `fn_dump_dblog`'s records over the same files (a scratch probe on 
   never whole blocks cut; else, or with no MSTL, at a zero header as before.
 - `StripedLog`: a range of 64 KB units is put back by E2's arithmetic; one of another unit (E3, 4096: a TDE database's
   compressed backup) from its blocks' headers -- each family's stream walked block by block, the families' blocks
-  merged by id, required to cover the range once, block after block (`Range::blocks`), else refused by name.
+  merged by id, required to cover the range once, block after block (`Range::blocks`: a family's blocks that follow
+  one another in its stream as in the log kept as one run -- the review of the rebase, an entry a run, not a block),
+  else refused by name.
 - Recovery (spec 090's `IsIgnoredOnRows`, agreed with its session): `LOP_ENCRYPT_PAGE` changes no row -- a log
   version over a base taken before TDE, across the encryption scan, recovered equal to the database (the mixed
   experiment's 400 rows; the fixture's 210). `mssql_backup_transaction_records` names 0x15 `LOP_ENCRYPT_PAGE` and

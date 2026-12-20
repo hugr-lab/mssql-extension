@@ -201,8 +201,8 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 void ReadMediaFields(const RandomAccess &file, const MtfLayout &layout, BackupSetHeader &set);
 //! A streamless file (`set.streamless`) is taken only as a family of a striped set: one of a media set of one family
 //! (or of no RAID stream) holds the whole log, and with no log stream it has none of it -- a FormatError naming
-//! `file_name`. ReadBackupSet asks it of a plain file; a compressed container's family count is its header's, read
-//! after (OpenFamily asks it then).
+//! `file_name`. OpenFamily asks it once the family's media fields are read: a plain file's in ReadBackupSet, a
+//! compressed container's from its header after it.
 void RequireStripedIfStreamless(const std::string &file_name, const BackupSetHeader &set);
 
 }  // namespace backup

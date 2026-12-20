@@ -458,7 +458,14 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 				DealtBlock block = b.second;
 				block.at = covered;
 				covered += block.length;
-				range.blocks.push_back(block);
+				// A family's blocks that follow one another in its stream as in the log are one run: one entry kept,
+				// read at once, not one a block (a log of GBs is millions of blocks; E3's families hold runs of tens).
+				DealtBlock *last = range.blocks.empty() ? nullptr : &range.blocks.back();
+				if (last && last->family == block.family && last->source + last->length == block.source) {
+					last->length += block.length;
+				} else {
+					range.blocks.push_back(block);
+				}
 			}
 			if (!whole || covered != range.length) {
 				throw FormatError(first + ": VLF " + std::to_string(log.vlf) +

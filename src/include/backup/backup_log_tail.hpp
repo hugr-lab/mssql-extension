@@ -270,8 +270,8 @@ public:
 		//! Per family, where its MQTL stream's units start (past the 2-byte lead-in); unused for a family with none.
 		std::vector<uint64_t> units_at;
 		//! E3: a TDE database's compressed striped backup deals its log by whole blocks, not by units -- each family's
-		//! stream its blocks in log order, the families' together the range, none twice. Empty for a range dealt by
-		//! units (E2).
+		//! stream its blocks in log order, the families' together the range, none twice. An entry is a run of a
+		//! family's blocks that follow one another in its stream as in the log. Empty for a range dealt by units (E2).
 		std::vector<DealtBlock> blocks;
 	};
 	const std::vector<Range> &Ranges() const {

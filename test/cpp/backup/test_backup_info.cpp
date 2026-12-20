@@ -132,6 +132,32 @@ int main() {
 		  "a NULL path is refused by name");
 	Check(ErrorOf(con, "SELECT * FROM mssql_backup_info('" + dir + "/none_*.bak')").find("none_") != std::string::npos,
 		  "a glob that matches nothing names it");
+	// Spec 101 part 4 (oluies's re-review of #821): a file with neither stream whose trailer says L is taken as a
+	// family of a striped log backup, and refused as the one file of a set of one -- asked where every family is opened
+	// (OpenFamily). Plain files here; a streamless container family is mssql_backup_stripe_tail.test's
+	// stripe_log_enc_short_2.trn.
+	{
+		mtf_builder::Options s1;
+		s1.with_msda = false;
+		s1.with_log = false;
+		s1.type_letter = 'L';
+		mtf_builder::Options s2 = s1;
+		s2.family_sequence = 2;
+		mtf_builder::Options lone = s1;
+		lone.family_count = 1;
+		WriteFile(dir + "/streamless_1.trn", mtf_builder::BuildImage(s1));
+		WriteFile(dir + "/streamless_2.trn", mtf_builder::BuildImage(s2));
+		WriteFile(dir + "/lone_streamless.trn", mtf_builder::BuildImage(lone));
+		auto striped = con.Query("SELECT backup_type FROM mssql_backup_info('" + dir + "/streamless_*.trn')");
+		auto chunk = striped->HasError() ? nullptr : striped->Fetch();
+		Check(chunk && chunk->size() == 1 && chunk->GetValue(0, 0).ToString() == "log",
+			  "two families with neither stream, their trailers' L: a log backup" +
+				  (striped->HasError() ? " (" + striped->GetError() + ")" : std::string()));
+		Check(ErrorOf(con, "SELECT * FROM mssql_backup_info('" + dir + "/lone_streamless.trn')")
+					  .find("is a log backup (its trailer says L) with no log stream (MQTL), and not a family of a "
+							"striped set (its media set's family count is 1)") != std::string::npos,
+			  "the same file of a media set of one family: refused by name");
+	}
 
 	std::cout << (failures ? "FAILED: " + std::to_string(failures) + " check(s)" : "all checks passed") << std::endl;
 	return failures ? 1 : 0;

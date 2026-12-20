@@ -189,8 +189,11 @@ static std::unique_ptr<OpenedFamily> OpenFamily(const OpenedHeaders &headers, si
 		const auto &tape = f->tape;
 		MemoryAccess label(access.Name() + " (media label)", tape.data(), tape.size());
 		ReadMediaFields(label, WalkMtfTape(label), f->set);
-		RequireStripedIfStreamless(access.Name(), f->set);
 	}
+	// One place for a plain file and a container alike (oluies's re-review of cff64c5f): either kind's family count is
+	// known here -- a container's is its label's, read just above; asked before it, a streamless container family
+	// finds a count of 0 and is refused (stripe_log_enc_short_2.trn).
+	RequireStripedIfStreamless(access.Name(), f->set);
 	for (const auto &block : f->layout.blocks) {
 		for (const auto &s : block.streams) {
 			if ((s.id == "MQDA" || s.id == "MQTL") && (s.media_attributes & MEDIA_ATTRIBUTE_CHECKSUM)) {
