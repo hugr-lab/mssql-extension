@@ -19,6 +19,7 @@
 #include "backup/backup_record_stager.hpp"
 #include "backup/backup_reservation.hpp"
 #include "backup/backup_schema_changes.hpp"
+#include "backup/columnstore/cs_rowgroup.hpp"
 #include "connection/mssql_settings.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/radix_partitioning.hpp"
@@ -84,6 +85,11 @@ struct TableChangesState : public GlobalTableFunctionState {
 	std::atomic<size_t> next_unit{0};
 	idx_t max_threads = 1;
 	TypeWarnings type_warnings;	 // spec 093 T8
+	//! Spec 089 PR 1d: a columnstore's primary dictionaries its rowgroups' readers share (the scan's), and what they
+	//! could not read, each said once (D5, as the scan's SayRowgroupNotes).
+	columnstore::PrimaryDictionaries primaries;
+	std::mutex noted_lock;
+	std::set<std::string> noted;
 	//! D17, as the scan's: a chunk's staging reserved for the call that stages it, by side (the newer, the
 	//! older -- whose values are staged and then cast: twice), against half of memory_limit.
 	std::unique_ptr<ReservationGate> gate;
@@ -111,6 +117,16 @@ struct TableChangesLocal : public LocalTableFunctionState {
 	std::unique_ptr<RecordStager> new_stager, old_stager;
 	LobPageFetch new_fetch, old_fetch;
 	DataChunk old_values;  // the older state's columns, before their cast to the newer state's types
+	//! Spec 089 PR 1d: the compressed rowgroup job being returned (ChangeItem::WHOLE_JOB), its rowgroup read a chunk at
+	//! a time, its listed tuples beside it.
+	struct CompressedStream {
+		size_t job = DConstants::INVALID_INDEX;
+		std::unique_ptr<columnstore::RowgroupReader> reader;
+		DataChunk chunk;
+		std::unique_ptr<CompressedChanges::ListCursor> list;
+		bool listed = false;  // `next` holds the next listed tuple
+		uint32_t next = 0;
+	} compressed;
 };
 
 //! The call's arguments: the files, the table, the two versions.
@@ -167,14 +183,6 @@ void FindNewTable(TableChangesBindData &data) {
 		throw InvalidInputException("%s: %s.%s is not read: %s", data.function, data.schema, data.table,
 									data.new_table->reason);
 	}
-	if (data.new_table->shape == TableShape::Columnstore) {
-		// Spec 088 D7: a columnstore's changes are rowgroups that appeared, disappeared or became TOMBSTONE, delete
-		// bitmap entries and delta-store rows; not listed yet (mssql_backup_scan reads either state whole).
-		throw InvalidInputException(
-			"%s: %s.%s is a clustered columnstore, whose row changes are not listed yet "
-			"(spec 088 D7); mssql_backup_scan reads each state",
-			data.function, data.schema, data.table);
-	}
 }
 
 //! The older state's table: by object id (a rename is a rename), by name across a break.
@@ -212,12 +220,6 @@ void FindOldTable(TableChangesBindData &data) {
 	if (!reload && !data.old_table->decodable) {
 		throw InvalidInputException("%s: %s.%s is not read in the older state: %s", data.function, data.schema,
 									data.table, data.old_table->reason);
-	}
-	if (!reload && data.old_table->shape == TableShape::Columnstore) {
-		throw InvalidInputException(
-			"%s: %s.%s is a clustered columnstore in the older state, whose row changes are "
-			"not listed yet (spec 088 D7); mssql_backup_scan reads each state",
-			data.function, data.schema, data.table);
 	}
 }
 
@@ -432,10 +434,10 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 			}
 		}
 		state->new_side =
-			make_uniq<ChangeSide>(MakeSide(data.states.new_catalog, *data.new_table, data.new_stage, new_own));
+			make_uniq<ChangeSide>(MakeSide(context, data.states.new_catalog, *data.new_table, data.new_stage, new_own));
 		if (old_read) {
-			state->old_side =
-				make_uniq<ChangeSide>(MakeSide(data.states.old_catalog, *data.old_table, data.old_stage, old_own));
+			state->old_side = make_uniq<ChangeSide>(
+				MakeSide(context, data.states.old_catalog, *data.old_table, data.old_stage, old_own));
 		}
 		// Spec 089 PR 1c (D3): the rowsets read whole, their owners in the whole models (a switch out to a table an
 		// ATTACH's filters leave out is one too), as schema_changes reports them; the TRUNCATEs the logs between the
@@ -710,7 +712,8 @@ size_t ChunkEnd(const TableChangesLocal &local) {
 	size_t end = begin;
 	while (end < local.queue.size() && end - begin < STANDARD_VECTOR_SIZE &&
 		   local.queue[end].old_side == local.queue[begin].old_side &&
-		   local.queue[end].partition == local.queue[begin].partition) {
+		   local.queue[end].partition == local.queue[begin].partition &&
+		   local.queue[end].Compressed() == local.queue[begin].Compressed()) {
 		end++;
 	}
 	return end;
@@ -855,6 +858,7 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	RecordStager &stager = old_side ? *local.old_stager : *local.new_stager;
 	const RowsetLayout &layout = *cursor.layout;
 	stager.UseLayout(layout);
+	stager.UseValuePrefix(cursor.delta_store);	// a delta store's (max) values (spec 088), as the scan's
 	stager.UseOffRow(old_side ? &local.old_fetch : &local.new_fetch, cursor.off_row);
 	stager.BeginChunk(ChangeTargets(data, local, output, old_side));
 	ChangeRowReader reader(side, cursor, layout, NeededForChanges(stager, cursor));
@@ -885,6 +889,156 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	output.SetChildCardinality(count);
 }
 
+//! Spec 089 PR 1d: the next chunk of the compressed rowgroup job at the queue's position (ChangeItem::WHOLE_JOB): its
+//! rowgroup read a chunk at a time (RowgroupReader, every tuple), the tuples the job names kept -- the listed, or all
+//! but the listed -- and the job's item done once the rowgroup is read. D17 as the scan's: the reader's open and each
+//! chunk reserved for the call only.
+void StageCompressed(ClientContext &context, const TableChangesBindData &data, TableChangesState &global,
+					 TableChangesLocal &local, DataChunk &output) {
+	const ChangeItem &item = local.queue[local.pos];
+	const bool old_side = item.old_side;
+	const ChangeSide &side = old_side ? *global.old_side : *global.new_side;
+	const CompressedChanges &changes = *global.collector->Compressed();
+	const CompressedJob &job = changes.Jobs()[item.partition];
+	const auto &ip = side.columnstore->index.partitions[job.index_partition];
+	const auto &g = ip.rowgroups[job.rowgroup];
+	const CatalogTable &table = old_side ? *data.old_table : *data.new_table;
+	const std::vector<int32_t> &column_ids = old_side ? data.old_staged : data.columns.column_ids;
+	const uint64_t chunk_bytes = global.chunk_bytes[old_side ? 1 : 0];
+	auto &stream = local.compressed;
+	CallReservations held(*global.gate, [&context]() { return context.IsInterrupted(); });
+	if (stream.job != item.partition) {
+		const auto hbcolid = columnstore::HbColIds(*side.data.catalog->tables, table.object_id, ip.columnstore);
+		std::vector<int32_t> hbcolids;
+		for (int32_t id : column_ids) {
+			auto h = hbcolid.find(id);
+			if (h != hbcolid.end()) {
+				hbcolids.push_back(h->second);
+			}
+		}
+		const uint64_t open = columnstore::RowgroupReader::OpenBytes(ip, g, hbcolids);
+		held.Acquire(chunk_bytes + open, chunk_bytes + open);
+		stream.reader.reset(new columnstore::RowgroupReader(
+			side.data.Store(), *side.data.catalog->tables, table, ip, g, column_ids, data.forms, nullptr,
+			columnstore::BlobPageFetch(), columnstore::BlobReadRunner(), LobLeavesAhead(), &global.primaries));
+		stream.chunk.Destroy();
+		stream.chunk.Initialize(Allocator::Get(context), stream.reader->Types());
+		stream.list.reset(new CompressedChanges::ListCursor(changes, job));
+		stream.listed = stream.list->Next(stream.next);
+		stream.job = item.partition;
+		held.ReleaseAll();
+	}
+	columnstore::RowgroupReader &reader = *stream.reader;
+	// The job's tuples: every one it names (WHOLE_JOB), or the queue's items of it from here, one a tuple in tuple
+	// order (paired: spec 089 PR 1d), each its own kind and _mssql_old_rid.
+	const bool whole = item.slot == ChangeItem::WHOLE_JOB;
+	auto item_of_job = [&](size_t at) {
+		return at < local.queue.size() && local.queue[at].Compressed() && local.queue[at].old_side == old_side &&
+			   local.queue[at].partition == item.partition && local.queue[at].slot != ChangeItem::WHOLE_JOB;
+	};
+	SelectionVector sel(STANDARD_VECTOR_SIZE);
+	std::vector<const ChangeItem *> staged;
+	std::vector<uint32_t> picked;  // the rows' tuples
+	idx_t count = 0;
+	bool more = true, done = false;
+	while (count == 0 && more && !done) {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		held.ReleaseAll();
+		const uint64_t values = reader.PeekChunkBytes();
+		const uint64_t bytes = chunk_bytes + reader.HeldBytes() + 2 * values;
+		held.Acquire(bytes, bytes);
+		stream.chunk.Reset();
+		more = reader.Next(stream.chunk);
+		const auto &tuples = reader.Tuples();
+		for (idx_t r = 0; r < stream.chunk.size(); r++) {
+			const uint32_t tuple = tuples[r];
+			if (whole) {
+				while (stream.listed && stream.next < tuple) {
+					stream.listed = stream.list->Next(stream.next);
+				}
+				const bool listed = stream.listed && stream.next == tuple;
+				if (listed != job.except) {
+					sel.set_index(count++, r);
+					staged.push_back(&item);
+					picked.push_back(tuple);
+				}
+				continue;
+			}
+			if (!item_of_job(local.pos)) {
+				done = true;
+				break;
+			}
+			if (local.queue[local.pos].slot < tuple) {
+				throw FormatError("backup: rowgroup " + std::to_string(job.rowgroup_id) + " of " + data.schema + "." +
+								  data.table + " has no tuple " + std::to_string(local.queue[local.pos].slot) +
+								  " on its second read");
+			}
+			if (local.queue[local.pos].slot == tuple) {
+				sel.set_index(count++, r);
+				staged.push_back(&local.queue[local.pos]);
+				picked.push_back(tuple);
+				local.pos++;
+			}
+		}
+		done = done || (!whole && !item_of_job(local.pos));
+	}
+	global.type_warnings.Say(context, data.function, reader.TypeNotes());
+	for (const auto &n : reader.Notes()) {
+		bool first = false;
+		{
+			std::lock_guard<std::mutex> guard(global.noted_lock);
+			first = global.noted.insert(n.column.empty() ? "\x01" + n.text : n.column).second;
+		}
+		if (first) {
+			DUCKDB_LOG_WARNING(context, "%s: %s (%s)", data.function, n.text,
+							   n.column.empty() ? "further such cases of the table say nothing more"
+												: "further such cases of the column are NULL without another WARNING");
+		}
+	}
+	if (!whole && more && !done) {
+		done = !item_of_job(local.pos);
+	}
+	const bool closing = (whole && !more) || (!whole && (done || !more));
+	if (closing && !whole && !done && !more && item_of_job(local.pos)) {
+		throw FormatError("backup: rowgroup " + std::to_string(job.rowgroup_id) + " of " + data.schema + "." +
+						  data.table + " has no tuple " + std::to_string(local.queue[local.pos].slot) +
+						  " on its second read");
+	}
+	if (count > 0) {
+		std::vector<Vector *> targets = ChangeTargets(data, local, output, old_side);
+		for (idx_t c = 0; c < targets.size(); c++) {
+			targets[c]->Slice(stream.chunk.data[c], sel, count);
+		}
+		if (old_side) {
+			local.old_values.SetChildCardinality(count);
+			CastOldValues(context, data, local, output, count);
+		}
+	}
+	// 088 D3: a compressed row's _mssql_rid, 0x02 ‖ u64 columnstore rowset ‖ u32 rowgroup ‖ u32 tuple.
+	std::vector<std::string> rids;
+	for (idx_t r = 0; r < count; r++) {
+		rids.push_back(CompressedRowId(job.columnstore, job.rowgroup_id, picked[r]));
+	}
+	if (closing) {
+		// The rowgroup read, or the queue's items of it returned: the job's stream closed (its chunk kept: the output
+		// slices it until the next call).
+		stream.reader.reset();
+		stream.list.reset();
+		stream.job = DConstants::INVALID_INDEX;
+		if (whole) {
+			local.pos++;
+		}
+	}
+	if (count == 0) {
+		output.SetChildCardinality(0);
+		return;
+	}
+	WriteKindsAndRids(data, output, staged, rids, count);
+	output.SetChildCardinality(count);
+}
+
 void TableChangesExecute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	const auto &data = input.bind_data->Cast<TableChangesBindData>();
 	auto &global = input.global_state->Cast<TableChangesState>();
@@ -896,11 +1050,22 @@ void TableChangesExecute(ClientContext &context, TableFunctionInput &input, Data
 	try {
 		BindFiles bound_new(data.states.new_catalog->Binding());
 		BindFiles bound_old(data.states.old_catalog->Binding());
-		if (!NextChanges(context, data, global, local)) {
-			output.SetChildCardinality(0);
-			return;
+		// A compressed job may end with no row left to return (its tuples in a chunk read before): the next changes
+		// then.
+		while (true) {
+			if (!NextChanges(context, data, global, local)) {
+				output.SetChildCardinality(0);
+				return;
+			}
+			if (local.queue[local.pos].Compressed()) {
+				StageCompressed(context, data, global, local, output);
+			} else {
+				StageChanges(context, data, global, local, output);
+			}
+			if (output.size() > 0) {
+				return;
+			}
 		}
-		StageChanges(context, data, global, local, output);
 	} catch (FormatError &e) {
 		ThrowChangesError(context, data, e, &global);
 	} catch (ReservationInterrupted &) {

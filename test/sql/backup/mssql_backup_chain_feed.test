@@ -18,8 +18,8 @@
 # Each differential lies over c00's full. The check (spec 089 § Testing): version a recovered, its rows less those
 # table_deletions(a, b) names (by _mssql_rid) and with those table_insertions(a, b) gives, equals version b recovered,
 # row for row with _mssql_rid; and every row table_deletions names is one of version a's. The oracle lane compares each
-# recovered state with RESTORE on every version (compare_rows.sh's RECOVERY and RECOVERY_OVERLAYS). cci, a clustered columnstore, is refused by the change functions
-# until spec 089 PR 1d. No SQL Server is needed.
+# recovered state with RESTORE on every version (compare_rows.sh's RECOVERY and RECOVERY_OVERLAYS). cci, a clustered
+# columnstore, is checked alike since spec 089 PR 1d. No SQL Server is needed.
 
 require mssql
 
@@ -245,8 +245,16 @@ FROM mssql_backup_transaction_records('test/data/backup/chain/chain_c05_log.trn'
 ----
 22	0
 
-# The clustered columnstore is refused until spec 089 PR 1d.
-statement error
-SELECT count(*) FROM mssql_backup_table_changes('ch', 'dbo', 'cci', start_version := 1, end_version := 5)
+# Spec 089 PR 1d: the clustered columnstore. c07 (3-4) put 2,000 rows in its delta store, deleted every 500th row and
+# compressed every delta rowgroup (REORGANIZE COMPRESS_ALL, the tuple mover): its 3,000 older delta-store rows are
+# deleted (their _mssql_rid 0x03) and the 4,990 compressed tuples inserted (0x02); keyless, under rid_moves the 2,994
+# older rows the tuple mover compressed are each a move, its postimage a compressed tuple naming its delta-store rid.
+query IIT
+SELECT sum(stray), sum(differ), string_agg(a || '-' || b || ':' || deleted || '/' || inserted, ' ' ORDER BY a, b) FROM feed_pairs('cci')
 ----
-is a clustered columnstore, whose row changes are not listed yet
+0	0	1-2:0/0 1-3:0/0 1-4:3000/4990 1-5:3000/4990 1-6:3000/4990 2-3:0/0 2-4:3000/4990 2-5:3000/4990 2-6:3000/4990 3-4:3000/4990 3-5:3000/4990 3-6:3000/4990 4-5:0/0 4-6:0/0 5-6:0/0
+
+query IT
+SELECT sum(bad), string_agg(a || '-' || b || ':' || moves, ' ' ORDER BY a, b) FROM move_pairs('cci')
+----
+0	1-2:0 1-3:0 1-4:2994 1-5:2994 1-6:2994 2-3:0 2-4:2994 2-5:2994 2-6:2994 3-4:2994 3-5:2994 3-6:2994 4-5:0 4-6:0 5-6:0

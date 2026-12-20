@@ -1,0 +1,121 @@
+# name: test/sql/backup/mssql_backup_columnstore_changes.test
+# description: Spec 089 PR 1d: a clustered columnstore's row changes between a full and its differential, on test/data/backup/columnstore (2022)
+# group: [backup]
+#
+# test/backup/gen/columnstore_more_changes.sql (088 task 8, A5) changes two CCIs and their heap twins alike: cs_pk (a
+# nonclustered primary key beside the CCI) has compressed rows deleted (delete-bitmap entries) and updated (an entry and
+# a delta-store insert), 300 rows put in a delta store, then a REORGANIZE (COMPRESS_ALL: the delta store's rows into a
+# compressed rowgroup, the delta store a TOMBSTONE); cs_addcol has compressed rows deleted, a column added and a row
+# inserted. The change listing reads a CCI's compressed rows by its delete bitmaps and rowgroups (088 D7) and its delta
+# stores as rowstore; cs_pk's rows pair by its key (D4) -- the tuple mover's are no change, an update one of each --,
+# so each CCI's changes are its twin's, by their values. No SQL Server.
+
+require mssql
+
+statement ok
+SET memory_limit = '4GB'
+
+statement ok
+SET VARIABLE f = 'test/data/backup/columnstore/columnstore_more_full.bak';
+
+statement ok
+SET VARIABLE d = 'test/data/backup/columnstore/columnstore_more_diff.bak';
+
+# cs_pk: 63 rows deleted (62 of a compressed rowgroup, by the bitmap; one of a delta store), 50 updated (v 'diff': the
+# compressed or delta-store row deleted and its new version inserted, paired by the key), the 300 trickled rows inserted
+# -- compressed by the REORGANIZE, as the rows the delta store held before it, which are no change. _mssql_rid 0x02 a
+# compressed tuple's, 0x03 a delta-store row's (088 D3). rid_moves changes nothing for a keyed table.
+query TTIII
+SELECT change_type, _mssql_rid[1:1], count(*), sum(id), count(_mssql_old_rid)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_pk', diff := getvariable('d')) GROUP BY ALL ORDER BY ALL
+----
+delete	\x02	62	92620	0
+delete	\x03	1	2070	0
+insert	\x02	300	2145150	0
+update_postimage	\x02	50	75039	0
+update_preimage	\x02	49	73976	0
+update_preimage	\x03	1	1063	0
+
+query TTI
+SELECT change_type, _mssql_rid[1:1], count(*)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_pk', diff := getvariable('d'), rid_moves := true) GROUP BY ALL ORDER BY ALL
+----
+delete	\x02	62
+delete	\x03	1
+insert	\x02	300
+update_postimage	\x02	50
+update_preimage	\x02	49
+update_preimage	\x03	1
+
+# Each CCI's changes are its heap twin's by their values, a row deleted (a delete or a preimage) or inserted (an insert
+# or a postimage). (The heap pairs two of the trickled rows by place with the rows deleted from their slots, D3's limit:
+# its update is the CCI's delete and insert.)
+statement ok
+CREATE MACRO sides(t) AS TABLE
+SELECT change_type IN ('insert', 'update_postimage') AS inserted, * EXCLUDE (change_type, _mssql_rid, _mssql_old_rid)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', t, diff := getvariable('d'))
+
+query IIII
+SELECT (SELECT count(*) FROM (FROM sides('cs_pk') EXCEPT ALL FROM sides('cs_pk_rows'))),
+	(SELECT count(*) FROM (FROM sides('cs_pk_rows') EXCEPT ALL FROM sides('cs_pk'))),
+	(SELECT count(*) FROM (FROM sides('cs_addcol') EXCEPT ALL FROM sides('cs_addcol_rows'))),
+	(SELECT count(*) FROM (FROM sides('cs_addcol_rows') EXCEPT ALL FROM sides('cs_addcol')))
+----
+0	0	0	0
+
+# The feed check by the key: the older state's rows less those deleted, with those inserted, are the newer state's.
+query I
+WITH p AS (FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_pk')),
+	q AS (FROM mssql_backup_scan(getvariable('f'), 'dbo', 'cs_pk', diff := getvariable('d'))),
+	c AS (FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_pk', diff := getvariable('d'))),
+	applied AS (SELECT * FROM p WHERE id NOT IN (SELECT id FROM c WHERE change_type IN ('delete', 'update_preimage'))
+		UNION ALL SELECT * EXCLUDE (change_type, _mssql_rid, _mssql_old_rid, _mssql_cause) FROM c
+		WHERE change_type IN ('insert', 'update_postimage'))
+SELECT (SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied))
+----
+0
+
+# cs_addcol: the column added after compression (`late`, NOT NULL DEFAULT 7) is NULL in the older rows the listing
+# deletes, and the inserted row's own.
+query TTIII
+SELECT change_type, _mssql_rid[1:1], count(*), sum(id), sum(late)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_addcol', diff := getvariable('d')) GROUP BY ALL ORDER BY ALL
+----
+delete	\x02	231	346269	NULL
+delete	\x03	3	15066	NULL
+insert	\x03	1	9001	8
+
+# Under an operator budget far below the rows and DuckDB's sort made external (the bitmaps' entries; the unpaired rows'
+# partitions and the value pairing's sorts spill as 1c's do), the same changes.
+statement ok
+SET operator_memory_limit = '1MB'
+
+statement ok
+SET debug_force_external = true
+
+query TTII
+SELECT change_type, _mssql_rid[1:1], count(*), sum(id)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'cs_pk', diff := getvariable('d')) GROUP BY ALL ORDER BY ALL
+----
+delete	\x02	62	92620
+delete	\x03	1	2070
+insert	\x02	300	2145150
+update_postimage	\x02	50	75039
+update_preimage	\x02	49	73976
+update_preimage	\x03	1	1063
+
+statement ok
+RESET debug_force_external
+
+statement ok
+RESET operator_memory_limit
+
+# mssql_backup_changed_tables lists them, with their schema events.
+query TTT
+SELECT name, row_changes, schema_events FROM mssql_backup_changed_tables(getvariable('f'), diff := getvariable('d'))
+WHERE name LIKE 'cs_%' ORDER BY 1
+----
+cs_addcol	true	[column_added]
+cs_addcol_rows	true	[column_added]
+cs_pk	true	NULL
+cs_pk_rows	true	NULL

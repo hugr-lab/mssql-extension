@@ -56,6 +56,11 @@ struct BackupTruncates {
 		std::vector<uint64_t> undone;
 		std::vector<uint64_t> dropped;
 		std::vector<uint64_t> dropped_units;
+		//! Units whose first word here is an allocation (spec 089 PR 1d: a clustered columnstore's ADD COLUMN alters
+		//! its rowset, then allocates and frees its LOB unit's extents -- measured on the moves fixture's log, 2025 --,
+		//! where a TRUNCATE frees first): their frees, in `units` too, are none -- unless a part of the transaction an
+		//! earlier log holds spoke of the unit first (Merge decides by the first word over the parts).
+		std::vector<uint64_t> allocated;
 		bool drops = false;	 // it deletes a row of sys.sysrowsets or sys.sysallocunits not read here
 		bool begun = false;
 		bool committed = false;
@@ -106,10 +111,21 @@ private:
 
 	Lsn first_;
 	Lsn last_;
-	bool read_ = false;													   // a record read: first_read_ holds its LSN
-	Lsn first_read_;													   // the first record's
-	std::unordered_map<uint64_t, Lsn> begun_;							   // open, their BEGIN read (its LSN)
-	std::unordered_map<uint64_t, BackupTruncates::Transaction> evidence_;  // open, with evidence
+	bool read_ = false;						   // a record read: first_read_ holds its LSN
+	Lsn first_read_;						   // the first record's
+	std::unordered_map<uint64_t, Lsn> begun_;  // open, their BEGIN read (its LSN)
+	//! An open transaction's evidence, and each unit's state in it: its first word an allocation (FIRST_ALLOCATED),
+	//! in `units` (IN_UNITS) or in `undone` (IN_UNDONE) -- one lookup a record, not a search of its lists (a bulk load
+	//! allocates extents by the million, of thousands of partitions' units).
+	struct Open {
+		BackupTruncates::Transaction evidence;
+		std::unordered_map<uint64_t, uint8_t> words;
+	};
+	static constexpr uint8_t FIRST_ALLOCATED = 1;
+	static constexpr uint8_t IN_UNITS = 2;
+	static constexpr uint8_t IN_UNDONE = 4;
+	static constexpr uint64_t WORD_BYTES = 32;	   // a `words` entry, roughly
+	std::unordered_map<uint64_t, Open> evidence_;  // open, with evidence
 	BackupTruncates out_;
 	uint64_t bytes_ = 0;
 };

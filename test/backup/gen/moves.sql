@@ -3,8 +3,8 @@
 -- review of #823) and a differential (moves_over). mssql_backup_table_changes pairs
 -- a moved row by its values under rid_moves := true, and marks the rows of a rowset read whole by _mssql_cause. Run by
 -- default, so the oracle lane compares both states with RESTORE and the feed over the pair (compare_feed.py) on every
--- version; 2025's committed under test/data/backup/moves (made by its generate.sh). Compressed: small. Synthetic values
--- only (T4).
+-- version; 2025's committed under test/data/backup/moves (made by its generate.sh). Spec 089 PR 1d: clustered
+-- columnstores beside heap twins (k_add, k_trunc, n_merge). Compressed: small. Synthetic values only (T4).
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 GO
@@ -43,6 +43,16 @@ CREATE CLUSTERED INDEX cx_t_nu ON dbo.t_nu (k);
 -- no row pairs by value (D3's limit, documented).
 CREATE TABLE dbo.t_big (id int NOT NULL, pad varchar(7000) NOT NULL);
 CREATE TABLE dbo.h_type (id int NOT NULL, v int NOT NULL, w char(10) NOT NULL);
+-- Spec 089 PR 1d: clustered columnstores, each beside a heap twin given the same rows: one keyed by a nonclustered
+-- primary key, a column added in the step and updated; one TRUNCATEd and loaded again into a compressed rowgroup; one
+-- keyless whose four small rowgroups a REORGANIZE merges after most of their rows are deleted.
+CREATE TABLE dbo.k_add (id int NOT NULL CONSTRAINT pk_k_add PRIMARY KEY NONCLUSTERED, v int NOT NULL,
+	INDEX cci_k_add CLUSTERED COLUMNSTORE);
+CREATE TABLE dbo.k_add_rows (id int NOT NULL, v int NOT NULL);
+CREATE TABLE dbo.k_trunc (id int NOT NULL, v varchar(20) NOT NULL, INDEX cci_k_trunc CLUSTERED COLUMNSTORE);
+CREATE TABLE dbo.k_trunc_rows (id int NOT NULL, v varchar(20) NOT NULL);
+CREATE TABLE dbo.n_merge (id int NOT NULL, v int NOT NULL, INDEX cci_n_merge CLUSTERED COLUMNSTORE);
+CREATE TABLE dbo.n_merge_rows (id int NOT NULL, v int NOT NULL);
 -- Partitions: one TRUNCATEd and loaded again, one switched out to a table kept, one to a table dropped, then a SPLIT
 -- that renumbers them; a string partitioning column under the database's CI collation, RANGE LEFT, NULLs in its first
 -- partition.
@@ -96,6 +106,29 @@ WITH n AS (SELECT TOP (1200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i
 INSERT INTO dbo.t_big SELECT i, REPLICATE('b', 7000) FROM n;
 WITH n AS (SELECT TOP (200) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
 INSERT INTO dbo.h_type SELECT i, i * 7, 'type ' + CAST(i % 10 AS varchar(2)) FROM n;
+WITH n AS (SELECT TOP (5000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i
+		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT INTO dbo.k_add SELECT i, i * 3 FROM n OPTION (MAXDOP 1);
+INSERT INTO dbo.k_add_rows SELECT id, v FROM dbo.k_add;
+WITH n AS (SELECT TOP (3000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i
+		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT INTO dbo.k_trunc SELECT i, 'before ' + CAST(i AS varchar(10)) FROM n OPTION (MAXDOP 1);
+INSERT INTO dbo.k_trunc_rows SELECT id, v FROM dbo.k_trunc;
+GO
+ALTER INDEX cci_k_add ON dbo.k_add REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+ALTER INDEX cci_k_trunc ON dbo.k_trunc REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+GO
+-- Four compressed rowgroups of 1,000 rows each.
+DECLARE @k int = 0;
+WHILE @k < 4
+BEGIN
+	WITH n AS (SELECT TOP (1000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i
+			   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+	INSERT INTO dbo.n_merge SELECT @k * 1000 + i, (@k * 1000 + i) % 7 FROM n OPTION (MAXDOP 1);
+	ALTER INDEX cci_n_merge ON dbo.n_merge REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+	SET @k += 1;
+END;
+INSERT INTO dbo.n_merge_rows SELECT id, v FROM dbo.n_merge;
 WITH n AS (SELECT TOP (500) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS i
 		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
 INSERT INTO dbo.p_part SELECT i, i * 2 FROM n;

@@ -7,7 +7,7 @@ DIR holds generate.sh's output for one version (chain_c00_full.bak, chain_cNN_di
 cf_*, bulk_logged's bl_*, moves_full.bak, moves_log.trn and moves_diff.bak among others). Each fixture's backups, its log
 backups among them, are attached as one history under recovery -- so its log versions are versions too (spec 090 C3),
 and the moves fixture's log backup says what the step's TRUNCATEs emptied (review of #823). For every pair of its
-versions, consecutive or not, and every table both states have (a clustered columnstore excluded until spec 089 PR 1d),
+versions, consecutive or not, and every table both states have (a clustered columnstore too, since spec 089 PR 1d),
 the listing taken both ways, with rid_moves := true and without:
 - the older recovered state, less the rows the deletions (delete, update_preimage) name by _mssql_rid, plus the
   insertions (insert, update_postimage), equals the newer recovered state, row for row with _mssql_rid (EXCEPT ALL both
@@ -51,6 +51,8 @@ FIXTURES = (
 MOVES_CAUSES = {
     ("p_part", "switch_out"): 100,
     ("p_part", "truncate"): 100,
+    ("k_trunc", "truncate"): 3000,
+    ("k_trunc_rows", "truncate"): 3000,
     ("p_str", "truncate"): 9,
     ("t_big", "truncate"): 1200,
     ("t_nu", "truncate"): 40,
@@ -106,21 +108,22 @@ class Session:
         return True, rows
 
 
-def feed_check(table, a, b, rid_moves):
+def feed_check(table, a, b, rid_moves, columns):
     """The check of one table over one pair, as test/sql/backup/mssql_backup_chain_feed.test's and
-    mssql_backup_moves.test's macros."""
+    mssql_backup_moves.test's macros, on `columns` (those both states have: a column added in the step is the schema's
+    change for the older rows; spec 089 PR 1d)."""
     t = sql_string(table)
-    meta = "change_type, _mssql_old_rid, _mssql_cause"
-    return (f"WITH p AS (SELECT *, _mssql_rid FROM mssql_backup_scan('ch', 'dbo', {t}, version := {a})), "
-            f"q AS (SELECT *, _mssql_rid FROM mssql_backup_scan('ch', 'dbo', {t}, version := {b})), "
+    cols = ", ".join('"' + c.replace('"', '""') + '"' for c in columns) + ", _mssql_rid"
+    return (f"WITH p AS (SELECT {cols} FROM mssql_backup_scan('ch', 'dbo', {t}, version := {a})), "
+            f"q AS (SELECT {cols} FROM mssql_backup_scan('ch', 'dbo', {t}, version := {b})), "
             f"c AS (FROM mssql_backup_table_changes('ch', 'dbo', {t}, start_version := {a}, end_version := {b}, "
             f"rid_moves := {rid_moves})), "
-            f"del AS (SELECT * EXCLUDE ({meta}) FROM c WHERE change_type IN ('delete', 'update_preimage')), "
-            f"ins AS (SELECT * EXCLUDE ({meta}) FROM c WHERE change_type IN ('insert', 'update_postimage')), "
+            f"del AS (SELECT {cols} FROM c WHERE change_type IN ('delete', 'update_preimage')), "
+            f"ins AS (SELECT {cols} FROM c WHERE change_type IN ('insert', 'update_postimage')), "
             "applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) "
             "UNION ALL SELECT * FROM ins), "
-            "post AS (SELECT * EXCLUDE (change_type, _mssql_rid, _mssql_cause) FROM c WHERE _mssql_old_rid IS NOT NULL), "
-            "pre AS (SELECT * EXCLUDE (change_type, _mssql_old_rid, _mssql_cause) FROM c "
+            f"post AS (SELECT {cols.replace(', _mssql_rid', ', _mssql_old_rid')} FROM c WHERE _mssql_old_rid IS NOT NULL), "
+            f"pre AS (SELECT {cols} FROM c "
             "WHERE change_type = 'update_preimage' AND _mssql_rid IN (SELECT _mssql_old_rid FROM c)) "
             "SELECT (SELECT count(*) FROM del) AS deleted, (SELECT count(*) FROM ins) AS inserted, "
             "(SELECT count(*) FROM post) AS moves, "
@@ -150,8 +153,7 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
             ok, rows = session.query(
                 "SELECT a.table_name AS t FROM mssql_backup_tables('ch', version := " + str(a) + ") a "
                 "JOIN mssql_backup_tables('ch', version := " + str(b) + ") b USING (schema_name, table_name) "
-                "WHERE a.type = 'U' AND a.schema_name = 'dbo' AND a.shape <> 'columnstore' AND "
-                "b.shape <> 'columnstore' ORDER BY 1")
+                "WHERE a.type = 'U' AND a.schema_name = 'dbo' ORDER BY 1")
             if not ok:
                 failures.append(f"{prefix} {a}-{b}: the tables: {rows.splitlines()[0] if rows else 'failed'}")
                 continue
@@ -164,8 +166,24 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
             # and each runs again on its own, to name the one that fails.
             listing = (f"SELECT name FROM mssql_backup_changed_tables('ch', start_version := {a}, end_version := {b}) "
                        "WHERE row_changes")
-            checks = [(t, rid_moves) for t in tables for rid_moves in modes]
-            ok, results = session.query_many([listing] + [feed_check(t, a, b, m) for t, m in checks])
+            # The columns both states have, each table's, compared (spec 089 PR 1d: a column added in the step is the
+            # schema's change for the older rows), read in one process.
+            ok, shared = session.query_many([
+                f"SELECT column_name AS c FROM (DESCRIBE SELECT * FROM mssql_backup_scan('ch', 'dbo', {sql_string(t)}, "
+                f"version := {a})) WHERE column_name IN (SELECT column_name FROM (DESCRIBE SELECT * FROM "
+                f"mssql_backup_scan('ch', 'dbo', {sql_string(t)}, version := {b})))" for t in tables])
+            if not ok:
+                failures.append(f"{prefix} {a}-{b}: the tables' columns: {shared.splitlines()[0] if shared else 'failed'}")
+                continue
+            columns = {}
+            for t, rows in zip(tables, shared):
+                names = [r["c"] for r in rows if not r["c"].startswith("_mssql_")]
+                if names:
+                    columns[t] = names
+                else:
+                    failures.append(f"{prefix} {a}-{b} {t}: its columns: none shared")
+            checks = [(t, rid_moves) for t in tables if t in columns for rid_moves in modes]
+            ok, results = session.query_many([listing] + [feed_check(t, a, b, m, columns[t]) for t, m in checks])
             if not ok:
                 # A failure of its own whatever the checks alone give (one process holding the states between them).
                 failures.append(f"{prefix} {a}-{b}: the pair's checks in one process: "
@@ -184,7 +202,7 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
                 if results is not None:
                     ok, r = True, results[i + 1]
                 else:
-                    ok, r = session.query(feed_check(t, a, b, rid_moves))
+                    ok, r = session.query(feed_check(t, a, b, rid_moves, columns[t]))
                 if not ok:
                     failures.append(f"{what}: {r.splitlines()[0] if r else 'failed'}")
                     continue
@@ -208,7 +226,7 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
         # version) fails too (second review of #823).
         ok, rows = session.query(
             f"SELECT table_name AS t FROM mssql_backup_tables('ch', version := {b}) WHERE type = 'U' AND "
-            "schema_name = 'dbo' AND shape <> 'columnstore' ORDER BY 1")
+            "schema_name = 'dbo' ORDER BY 1")
         every = [r["t"] for r in rows] if ok else []
         if not ok or "h_rebuild" not in every:
             failures.append(f"moves {a}-{b}: the newer state's tables: {every if ok else rows}")
@@ -239,6 +257,44 @@ def check_fixture(binary, directory, prefix, files, anchor, modes, fewest, failu
     return pairs
 
 
+# Spec 089 PR 1d: a clustered columnstore's changes against its heap twin's, which columnstore_more_changes.sql changes
+# alike (088 task 8, A5) -- by their values, a row deleted (a delete or a preimage) or inserted (an insert or a
+# postimage): cs_pk's rows pair by its key (the tuple mover's no change), cs_addcol's columns added after compression.
+# moves.sql's columnstores likewise (k_add keyed, a column added and updated; k_trunc TRUNCATEd and compressed again),
+# their causes left to MOVES_CAUSES (a heap's reload may take back its page: no cause without the log).
+TWINS = (("columnstore_more", (("cs_pk", "cs_pk_rows"), ("cs_addcol", "cs_addcol_rows"))),
+         ("moves", (("k_add", "k_add_rows"), ("k_trunc", "k_trunc_rows"))))
+
+
+def check_twins(binary, directory, prefix, pairs, failures):
+    """A fixture's twins (its full and differential) into `failures`; the number compared, or None when there is no
+    such pair."""
+    full = os.path.join(directory, prefix + "_full.bak")
+    diff = os.path.join(directory, prefix + "_diff.bak")
+    if not (os.path.exists(full) and os.path.exists(diff)):
+        return None
+    session = Session(binary, directory, prefix + "_*.bak")
+    compared = 0
+    for cci, heap in pairs:
+        def sides(t):
+            return (f"SELECT change_type IN ('insert', 'update_postimage') AS inserted, "
+                    f"* EXCLUDE (change_type, _mssql_rid, _mssql_old_rid, _mssql_cause) FROM mssql_backup_table_changes("
+                    f"{sql_string(full)}, 'dbo', {sql_string(t)}, diff := {sql_string(diff)})")
+        ok, rows = session.query(f"SELECT (SELECT count(*) FROM ({sides(cci)})) AS n, "
+                                 f"(SELECT count(*) FROM ({sides(cci)} EXCEPT ALL {sides(heap)})) + "
+                                 f"(SELECT count(*) FROM ({sides(heap)} EXCEPT ALL {sides(cci)})) AS differ")
+        if not ok:
+            failures.append(f"{prefix} {cci}: {rows.splitlines()[0] if rows else 'failed'}")
+            continue
+        n, differ = int(rows[0]["n"]), int(rows[0]["differ"])
+        if differ or n == 0:
+            failures.append(f"{prefix} {cci}: {n} changes, {differ} differ from {heap}'s")
+        else:
+            print(f"  ok   {prefix} {cci}: {n} changes, its twin's")
+        compared += 1
+    return compared
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--duckdb", required=True)
@@ -254,6 +310,9 @@ def main():
         if compared == 0:
             failures.append(f"{prefix}: no pair compared")
         pairs += compared
+    for prefix, twins in TWINS:
+        if check_twins(args.duckdb, args.dir, prefix, twins, failures) is None:
+            failures.append(f"{prefix}: no pair in {args.dir} ({prefix}_full.bak, _diff.bak)")
     for f in failures:
         print(f"  FAIL {f}")
     print(f"compare_feed: {pairs} pairs, {len(failures)} failures ({args.dir})")

@@ -292,7 +292,9 @@ private:
 };
 
 //! A table's base rowsets' allocation units (index 0, a heap, or 1, its clustered index: in-row,
-//! row-overflow and LOB): what its scan reads, what its status is over.
+//! row-overflow and LOB): what its scan reads, what its status is over. A clustered columnstore's: its columnstore
+//! rowsets, delta stores and delete bitmaps, not the mapping index beside its B-tree indexes (spec 089 PR 1d); every
+//! unit of one its catalog does not describe.
 std::vector<uint64_t> BaseUnitsOf(const CatalogTable &table);
 //! FuzzinessOf over `table`'s BaseUnitsOf.
 TableFuzziness FuzzinessOf(const FuzzySummary &summary, const CatalogTable &table, const PageStore &pages,

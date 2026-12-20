@@ -81,6 +81,34 @@ TRUNCATE TABLE dbo.t_big;
 WITH n AS (SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
 INSERT INTO dbo.t_big SELECT i, REPLICATE('n', 100) FROM n;
 GO
+-- Spec 089 PR 1d: the clustered columnstores and their twins, alike. k_add: a nullable column added and set on every
+-- tenth row, every 97th row's v negated (each a bitmap entry and a delta-store row), then the delta store compressed:
+-- updates by the key. k_trunc: emptied and loaded with other values, compressed again (its rowgroup ids start again at
+-- 0). n_merge: two of every three rows deleted, then a REORGANIZE merging the rowgroups.
+ALTER TABLE dbo.k_add ADD late int NULL;
+ALTER TABLE dbo.k_add_rows ADD late int NULL;
+GO
+UPDATE dbo.k_add SET late = 8 WHERE id % 10 = 0;
+UPDATE dbo.k_add_rows SET late = 8 WHERE id % 10 = 0;
+UPDATE dbo.k_add SET v = -v WHERE id % 97 = 1;
+UPDATE dbo.k_add_rows SET v = -v WHERE id % 97 = 1;
+GO
+ALTER INDEX cci_k_add ON dbo.k_add REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+GO
+TRUNCATE TABLE dbo.k_trunc;
+TRUNCATE TABLE dbo.k_trunc_rows;
+WITH n AS (SELECT TOP (3000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i
+		   FROM sys.all_objects a CROSS JOIN sys.all_objects b)
+INSERT INTO dbo.k_trunc SELECT i, 'after ' + CAST(i AS varchar(10)) FROM n OPTION (MAXDOP 1);
+INSERT INTO dbo.k_trunc_rows SELECT id, v FROM dbo.k_trunc;
+GO
+ALTER INDEX cci_k_trunc ON dbo.k_trunc REORGANIZE WITH (COMPRESS_ALL_ROW_GROUPS = ON);
+GO
+DELETE FROM dbo.n_merge WHERE id % 3 <> 0;
+DELETE FROM dbo.n_merge_rows WHERE id % 3 <> 0;
+GO
+ALTER INDEX cci_n_merge ON dbo.n_merge REORGANIZE;
+GO
 -- Spec 089 task 5: the records rebuilt without the dropped column, and in ROW form.
 ALTER INDEX ALL ON dbo.c_alter REBUILD;
 ALTER INDEX ALL ON dbo.c_rowcomp REBUILD WITH (DATA_COMPRESSION = ROW);

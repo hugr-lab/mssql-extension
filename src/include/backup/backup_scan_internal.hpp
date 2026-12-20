@@ -203,6 +203,8 @@ PartitionCursor BuildDeltaCursor(const ScanBindData &data, const CatalogPartitio
 
 //! A row's _mssql_rid (D8).
 std::string RowId(const ScanBindData &data, const PartitionCursor &cursor, const RowRecord &row, const RowLocation &at);
+//! Spec 088 D3: a compressed tuple's _mssql_rid, 0x02 ‖ u64 columnstore rowset ‖ u32 rowgroup ‖ u32 tuple.
+std::string CompressedRowId(uint64_t columnstore, int32_t rowgroup, uint32_t tuple);
 
 //! mssql_backup_table_changes / _insertions / _deletions, on `paths` (a path or a list of them).
 void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<LogicalType> &paths);

@@ -107,11 +107,11 @@ SELECT (SELECT count(*) FROM cs_bk.dbo.cs_part), (SELECT count(*) FROM cs_bk.dbo
 statement ok
 DETACH cs_bk;
 
-# A columnstore's row changes are not listed yet (D7): refused by name.
-statement error
-SELECT * FROM mssql_backup_table_changes(getvariable('b'), 'dbo', 'cs_basic');
+# A columnstore's row changes are listed (spec 089 PR 1d); one state has none.
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('b'), 'dbo', 'cs_basic');
 ----
-is a clustered columnstore, whose row changes are not listed yet
+0
 
 # Spec 088 task 7's follow-up: a CCI read within a small max_memory (2MB) reads the rows it reads unbounded (the review of
 # #750). The fixture's segments are under 64 KiB, read whole; a streamed one's memory is measured by hand (spec 088).

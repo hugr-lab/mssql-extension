@@ -13,6 +13,13 @@ dbo|h_shrink|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_swap|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_tie|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|h_type|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|k_add|1|cci_k_add|5|0|0|0|0|0|0|NULL|1,2
+dbo|k_add|2|pk_k_add|2|1|1|0|0|0|0|1|NULL
+dbo|k_add_rows|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|k_trunc|1|cci_k_trunc|5|0|0|0|0|0|0|NULL|1,2
+dbo|k_trunc_rows|0|NULL|0|0|0|0|0|0|0|NULL|NULL
+dbo|n_merge|1|cci_n_merge|5|0|0|0|0|0|0|NULL|1,2
+dbo|n_merge_rows|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_gone|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_out|0|NULL|0|0|0|0|0|0|0|NULL|NULL
 dbo|p_part|0|NULL|0|0|0|0|0|0|0|NULL|NULL

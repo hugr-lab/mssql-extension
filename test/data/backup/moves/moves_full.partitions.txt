@@ -13,6 +13,12 @@ dbo|h_shrink|1|PRIMARY|300|NONE
 dbo|h_swap|1|PRIMARY|50|NONE
 dbo|h_tie|1|PRIMARY|60|NONE
 dbo|h_type|1|PRIMARY|200|NONE
+dbo|k_add|1|PRIMARY|5000|COLUMNSTORE
+dbo|k_add_rows|1|PRIMARY|5000|NONE
+dbo|k_trunc|1|PRIMARY|3000|COLUMNSTORE
+dbo|k_trunc_rows|1|PRIMARY|3000|NONE
+dbo|n_merge|1|PRIMARY|4000|COLUMNSTORE
+dbo|n_merge_rows|1|PRIMARY|4000|NONE
 dbo|p_gone|1|PRIMARY|0|NONE
 dbo|p_out|1|PRIMARY|0|NONE
 dbo|p_part|1|PRIMARY|100|NONE

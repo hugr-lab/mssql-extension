@@ -1894,6 +1894,16 @@ void PutU64(std::string &out, uint64_t v) {
 
 }  // namespace
 
+// Spec 088 D3: a compressed tuple's _mssql_rid, 0x02 ‖ u64 columnstore rowset ‖ u32 rowgroup ‖ u32 tuple.
+std::string CompressedRowId(uint64_t columnstore, int32_t rowgroup, uint32_t tuple) {
+	std::string rid;
+	rid.push_back('\x02');
+	PutU64(rid, columnstore);
+	PutU32(rid, static_cast<uint32_t>(rowgroup));
+	PutU32(rid, tuple);
+	return rid;
+}
+
 // _mssql_rid (D8): a heap row's place before it moved (its own, or a forwarded record's back pointer),
 // 0x00 ‖ u32 page ‖ u16 file ‖ u16 slot; a clustered row 0x01 ‖ per key column in ordkey order u16
 // length ‖ its stored bytes (0xFFFF for NULL; a bit as one byte 0 / 1) ‖ u32 uniquifier when the index
@@ -2595,14 +2605,8 @@ bool ReadRowgroupChunk(ClientContext &context, const ScanBindData &data, ScanGlo
 	if (global.rid_output != DConstants::INVALID_INDEX) {
 		Vector &v = output.data[global.rid_output];
 		auto *out = FlatVector::GetDataMutable<string_t>(v);
-		std::string rid;
 		for (idx_t r = 0; r < count; r++) {
-			rid.clear();
-			rid.push_back('\x02');
-			PutU64(rid, ip.columnstore);
-			PutU32(rid, static_cast<uint32_t>(g.id));
-			PutU32(rid, reader.Tuples()[r]);
-			out[r] = StringVector::AddStringOrBlob(v, rid);
+			out[r] = StringVector::AddStringOrBlob(v, CompressedRowId(ip.columnstore, g.id, reader.Tuples()[r]));
 		}
 	}
 	for (idx_t c : {global.lsn_output, global.lob_output}) {

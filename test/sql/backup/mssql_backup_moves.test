@@ -48,12 +48,16 @@ SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() O
 query TTT
 SELECT change_type, name, partitions FROM mssql_backup_schema_changes(getvariable('f'), diff := getvariable('d')) ORDER BY ALL
 ----
+column_added	k_add	NULL
+column_added	k_add_rows	NULL
 column_type_changed	h_type	NULL
 partition_switched_out	p_out	[1]
 partition_switched_out	p_part	[3]
 table_dropped	NULL	NULL
 table_dropped	NULL	NULL
 table_reload	p_out	NULL
+table_truncated	k_trunc	[1]
+table_truncated	k_trunc_rows	[1]
 table_truncated	p_str	[1]
 table_truncated	t_big	[1]
 table_truncated	t_nu	[1]
@@ -63,12 +67,16 @@ table_truncated	t_trunc_ck	[1]
 query TTT
 SELECT change_type, name, partitions FROM mssql_backup_schema_changes(getvariable('h'), start_version := 1, end_version := 3) ORDER BY ALL
 ----
+column_added	k_add	NULL
+column_added	k_add_rows	NULL
 column_type_changed	h_type	NULL
 partition_switched_out	p_out	[1]
 partition_switched_out	p_part	[3]
 table_dropped	NULL	NULL
 table_dropped	NULL	NULL
 table_reload	p_out	NULL
+table_truncated	k_trunc	[1]
+table_truncated	k_trunc_rows	[1]
 table_truncated	p_str	[1]
 table_truncated	t_big	[1]
 table_truncated	t_nu	[1]
@@ -439,6 +447,99 @@ query I
 SELECT count(*) FROM mv.table_deletions('dbo', 't_nu', start_version := 1, end_version := 2) WHERE _mssql_cause = 'truncate'
 ----
 40
+
+# Spec 089 PR 1d: the clustered columnstores, each against its heap twin, by their values (a row deleted -- a delete or
+# a preimage -- or inserted). k_add (keyed by a nonclustered primary key): a column added in the step and set on every
+# tenth row, every 97th row's v negated, the delta store compressed -- 547 updates by the key, the added column's
+# among them (the older rows NULL in it). k_trunc: TRUNCATEd and loaded again into a compressed rowgroup (its ids
+# again from 0), its rows deleted for the TRUNCATE and the reload's inserted, in both forms. n_merge (keyless): two of
+# every three rows deleted, then a REORGANIZE merging its four rowgroups -- every older tuple deleted and the merged
+# rowgroup's inserted, or under rid_moves the merged rows each a move and the deleted ones deletes, as the twin's.
+query TTTII
+SELECT t, change_type, coalesce(_mssql_cause, '-'), count(*), sum(id) FROM (
+	SELECT 'k_add' t, change_type, _mssql_cause, id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'k_add', diff := getvariable('d'))
+	UNION ALL SELECT 'k_trunc', change_type, _mssql_cause, id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'k_trunc', diff := getvariable('d'))
+	UNION ALL SELECT 'k_trunc history', change_type, _mssql_cause, id FROM mssql_backup_table_changes(getvariable('h'), 'dbo', 'k_trunc', start_version := 1, end_version := 3)
+	UNION ALL SELECT 'n_merge', change_type, _mssql_cause, id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'n_merge', diff := getvariable('d'))
+	UNION ALL SELECT 'n_merge moves', change_type, _mssql_cause, id FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'n_merge', diff := getvariable('d'), rid_moves := true)
+) GROUP BY ALL ORDER BY ALL
+----
+k_add	update_postimage	-	547	1368074
+k_add	update_preimage	-	547	1368074
+k_trunc	delete	truncate	3000	4501500
+k_trunc	insert	-	3000	4501500
+k_trunc history	delete	truncate	3000	4501500
+k_trunc history	insert	-	3000	4501500
+n_merge	delete	-	4000	8002000
+n_merge	insert	-	1333	2667333
+n_merge moves	delete	-	2667	5334667
+n_merge moves	update_postimage	-	1333	2667333
+n_merge moves	update_preimage	-	1333	2667333
+
+query I
+SELECT count(*) FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'k_add', diff := getvariable('d'))
+WHERE change_type = 'update_postimage' AND late = 8
+----
+500
+
+statement ok
+CREATE MACRO twin_sides(t) AS TABLE
+SELECT change_type IN ('insert', 'update_postimage') AS inserted, * EXCLUDE (change_type, _mssql_rid, _mssql_old_rid, _mssql_cause)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', t, diff := getvariable('d'))
+
+statement ok
+CREATE MACRO net_deleted(t, m) AS TABLE
+SELECT * EXCLUDE (change_type, _mssql_rid, _mssql_old_rid, _mssql_cause)
+FROM mssql_backup_table_changes(getvariable('f'), 'dbo', t, diff := getvariable('d'), rid_moves := m)
+WHERE change_type = 'delete'
+
+query III
+SELECT (SELECT count(*) FROM (FROM twin_sides('k_add') EXCEPT ALL FROM twin_sides('k_add_rows')))
+		+ (SELECT count(*) FROM (FROM twin_sides('k_add_rows') EXCEPT ALL FROM twin_sides('k_add'))),
+	(SELECT count(*) FROM (FROM twin_sides('k_trunc') EXCEPT ALL FROM twin_sides('k_trunc_rows')))
+		+ (SELECT count(*) FROM (FROM twin_sides('k_trunc_rows') EXCEPT ALL FROM twin_sides('k_trunc'))),
+	(SELECT count(*) FROM (FROM net_deleted('n_merge', true) EXCEPT ALL FROM net_deleted('n_merge_rows', false)))
+		+ (SELECT count(*) FROM (FROM net_deleted('n_merge_rows', false) EXCEPT ALL FROM net_deleted('n_merge', true)))
+----
+0	0	0
+
+# The feed check of the columnstores both ways (k_add on the columns both states have: its added column's values are
+# the schema's for the older rows).
+foreach m false true
+
+query III
+SELECT sum(stray), sum(differ), sum(caused) FROM (
+SELECT 'k_trunc' AS t, * FROM feed('k_trunc', {m}) UNION ALL SELECT 'n_merge' AS t, * FROM feed('n_merge', {m})
+UNION ALL SELECT 'k_trunc h' AS t, * FROM hfeed('k_trunc', {m}) UNION ALL SELECT 'n_merge h' AS t, * FROM hfeed('n_merge', {m})
+)
+----
+0	0	0
+
+query II
+WITH p AS (SELECT id, v, _mssql_rid FROM mssql_backup_scan(getvariable('f'), 'dbo', 'k_add')),
+	q AS (SELECT id, v, _mssql_rid FROM mssql_backup_scan(getvariable('f'), 'dbo', 'k_add', diff := getvariable('d'))),
+	c AS (FROM mssql_backup_table_changes(getvariable('f'), 'dbo', 'k_add', diff := getvariable('d'), rid_moves := {m})),
+	del AS (SELECT id, v, _mssql_rid FROM c WHERE change_type IN ('delete', 'update_preimage')),
+	ins AS (SELECT id, v, _mssql_rid FROM c WHERE change_type IN ('insert', 'update_postimage')),
+	applied AS (SELECT * FROM p WHERE _mssql_rid NOT IN (SELECT _mssql_rid FROM del) UNION ALL SELECT * FROM ins)
+SELECT (SELECT count(*) FROM (FROM del EXCEPT ALL FROM p)),
+	(SELECT count(*) FROM (FROM applied EXCEPT ALL FROM q)) + (SELECT count(*) FROM (FROM q EXCEPT ALL FROM applied))
+----
+0	0
+
+endloop
+
+# The log's version of k_add read under recovery (spec 089 PR 1d): its log writes the mapping index a clustered
+# columnstore keeps beside its nonclustered primary key, which restore mode guarded -- the table was not recovered.
+# Its rows are its heap twin's.
+query III
+SELECT (SELECT count(*) FROM (
+		SELECT id, v, late FROM mssql_backup_scan(getvariable('h'), 'dbo', 'k_add', version := 2, recovery := true)
+		EXCEPT ALL SELECT id, v, late FROM mssql_backup_scan(getvariable('h'), 'dbo', 'k_add_rows', version := 2, recovery := true))),
+	(SELECT count(*) FROM mssql_backup_scan(getvariable('h'), 'dbo', 'k_add', version := 2, recovery := true)),
+	(SELECT count(late) FROM mssql_backup_scan(getvariable('h'), 'dbo', 'k_add', version := 2, recovery := true))
+----
+0	5000	500
 
 # stripe_trunc (review of #823, roborev 3047): t_trunc's case with its log backup striped over two files, its log past
 # 64 KB dealt over both (spec 101 part 4). The TRUNCATE is read from the set's log as the other readers take it, not

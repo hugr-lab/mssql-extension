@@ -12,6 +12,7 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_fuzzy.hpp"
+#include "backup/backup_system_tables.hpp"
 
 #include <algorithm>
 #include <unordered_set>
@@ -29,12 +30,17 @@ constexpr uint32_t ALTER_HOBT = 2;
 //! AllocUnitId on 2017 to 2025).
 constexpr uint64_t SYSROWSETS_UNIT = 5ull << 16;
 constexpr uint64_t SYSALLOCUNITS_UNIT = 7ull << 16;
-//! Where a deleted row of each names its rowset: sysrowsets' rowsetid, sysallocunits' ownerid -- and sysallocunits'
-//! auid its unit (the catalog reader's offsets, backup_system_tables; measured on the moves fixture's log: a REBUILD's
+//! Where a deleted row of each names its rowset -- sysrowsets' rowsetid, sysallocunits' ownerid -- and sysallocunits'
+//! auid its unit: the catalog reader's own offsets (BootstrapLayout; measured on the moves fixture's log: a REBUILD's
 //! deletions name the rowset it drops and its units).
-constexpr size_t SYSROWSETS_ROWSET_AT = 4;
-constexpr size_t SYSALLOCUNITS_AUID_AT = 4;
-constexpr size_t SYSALLOCUNITS_OWNER_AT = 13;
+size_t OffsetOf(const char *table, const char *column) {
+	for (const auto &c : BootstrapLayout(table).columns) {
+		if (c.name == column) {
+			return static_cast<size_t>(c.offset);
+		}
+	}
+	throw FormatError(std::string("backup: the bootstrap table ") + table + " has no column " + column);
+}
 
 uint16_t U16At(const uint8_t *p) {
 	return static_cast<uint16_t>(p[0] | (p[1] << 8));
@@ -59,12 +65,18 @@ bool DroppedRow(const LogRecord &r, uint64_t &rowset, uint64_t &unit) {
 	} catch (FormatError &) {
 		return false;
 	}
-	const size_t at = r.allocation_unit == SYSROWSETS_UNIT ? SYSROWSETS_ROWSET_AT : SYSALLOCUNITS_OWNER_AT;
+	static const size_t ROWSET_AT = OffsetOf("sysrowsets", "rowsetid");
+	static const size_t OWNER_AT = OffsetOf("sysallocunits", "ownerid");
+	static const size_t AUID_AT = OffsetOf("sysallocunits", "auid");
+	const size_t at = r.allocation_unit == SYSROWSETS_UNIT ? ROWSET_AT : OWNER_AT;
 	if (elements.empty() || elements[0].length < at + 8 || (elements[0].data[0] & 0x0E) != 0) {
 		return false;
 	}
 	rowset = U64At(elements[0].data + at);
-	unit = r.allocation_unit == SYSALLOCUNITS_UNIT ? U64At(elements[0].data + SYSALLOCUNITS_AUID_AT) : 0;
+	if (r.allocation_unit == SYSALLOCUNITS_UNIT && elements[0].length < AUID_AT + 8) {
+		return false;
+	}
+	unit = r.allocation_unit == SYSALLOCUNITS_UNIT ? U64At(elements[0].data + AUID_AT) : 0;
 	return true;
 }
 
@@ -86,7 +98,7 @@ size_t BackupTruncates::MemoryBytes() const {
 	size_t bytes = sizeof(*this) + refused.size() * sizeof(uint64_t);
 	for (const auto &t : transactions) {
 		bytes += 96 + (t.second.rowsets.size() + t.second.units.size() + t.second.undone.size() +
-					   t.second.dropped.size() + t.second.dropped_units.size()) *
+					   t.second.dropped.size() + t.second.dropped_units.size() + t.second.allocated.size()) *
 						  sizeof(uint64_t);
 	}
 	return bytes;
@@ -139,14 +151,26 @@ void TruncateScanner::Add(const LogRecord &r) {
 					   (r.allocation_unit == SYSROWSETS_UNIT || r.allocation_unit == SYSALLOCUNITS_UNIT);
 	// Extents set again in compensation (a ROLLBACK TO a savepoint after a TRUNCATE): its free undone.
 	const bool regained = compensation && IsTailIamSet(r);
-	if (!altered && !freed && !drops && !regained) {
+	// Extents allocated (spec 089 PR 1d): a unit allocated to before it frees anything is no TRUNCATE's.
+	const bool allocates = !compensation && IsTailIamSet(r);
+	if (!altered && !freed && !drops && !regained && !allocates) {
 		return;
 	}
-	auto made = evidence_.emplace(r.transaction, BackupTruncates::Transaction());
+	auto made = evidence_.emplace(r.transaction, Open());
 	if (made.second) {
 		bytes_ += 96;
 	}
-	auto &t = made.first->second;
+	auto &t = made.first->second.evidence;
+	auto &words = made.first->second.words;
+	// A unit's state here, its first word kept (spec 089 PR 1d; one lookup a record: a bulk load allocates by the
+	// million).
+	auto word = [&](uint64_t u, uint8_t first) -> uint8_t & {
+		auto w = words.emplace(u, first);
+		if (w.second) {
+			bytes_ += WORD_BYTES;
+		}
+		return w.first->second;
+	};
 	uint64_t rowset = 0;
 	uint64_t unit = 0;
 	if (drops) {
@@ -161,14 +185,36 @@ void TruncateScanner::Add(const LogRecord &r) {
 			t.drops = true;
 		}
 	} else if (regained) {
-		RemoveId(t.units, r.allocation_unit);
-		AddId(t.undone, r.allocation_unit);
+		uint8_t &w = word(r.allocation_unit, 0);
+		if (w & IN_UNITS) {
+			RemoveId(t.units, r.allocation_unit);
+		}
+		if (!(w & IN_UNDONE)) {
+			t.undone.push_back(r.allocation_unit);
+			bytes_ += sizeof(uint64_t);
+		}
+		w = static_cast<uint8_t>((w & ~IN_UNITS) | IN_UNDONE);
+	} else if (allocates) {
+		auto w = words.emplace(r.allocation_unit, FIRST_ALLOCATED);
+		if (w.second) {
+			bytes_ += WORD_BYTES + sizeof(uint64_t);
+			t.allocated.push_back(r.allocation_unit);  // its first word here an allocation
+		}
 	} else if (altered) {
 		AddId(t.rowsets, (static_cast<uint64_t>(U16At(r.bytes + 28)) << 48) |
 							 (static_cast<uint64_t>(U32At(r.bytes + 24)) << 16) | U16At(r.bytes + 30));
 	} else {
-		RemoveId(t.undone, r.allocation_unit);
-		AddId(t.units, r.allocation_unit);
+		// Every free kept, an allocated-first unit's too: a part of the transaction an earlier log holds may have
+		// spoken of the unit first (Merge decides by the first word over every part).
+		uint8_t &w = word(r.allocation_unit, 0);
+		if (w & IN_UNDONE) {
+			RemoveId(t.undone, r.allocation_unit);
+		}
+		if (!(w & IN_UNITS)) {
+			t.units.push_back(r.allocation_unit);
+			bytes_ += sizeof(uint64_t);
+		}
+		w = static_cast<uint8_t>((w & ~IN_UNDONE) | IN_UNITS);
 	}
 }
 
@@ -182,13 +228,21 @@ void TruncateScanner::End(uint64_t transaction, const LogRecord &r) {
 		bytes_ -= 32;
 	}
 	BackupTruncates::Transaction t;
+	// The units it freed whose first word here is no allocation (spec 089 PR 1d).
+	std::vector<uint64_t> freed_first;
 	auto it = evidence_.find(transaction);
 	if (it != evidence_.end()) {
-		t = std::move(it->second);
+		t = std::move(it->second.evidence);
+		for (auto u : t.units) {
+			if (!(it->second.words[u] & FIRST_ALLOCATED)) {
+				freed_first.push_back(u);
+			}
+		}
+		bytes_ -= 96 + it->second.words.size() * WORD_BYTES +
+				  (t.rowsets.size() + t.units.size() + t.undone.size() + t.dropped.size() + t.dropped_units.size() +
+				   t.allocated.size()) *
+					  sizeof(uint64_t);
 		evidence_.erase(it);
-		bytes_ -=
-			96 + (t.rowsets.size() + t.units.size() + t.undone.size() + t.dropped.size() + t.dropped_units.size()) *
-					 sizeof(uint64_t);
 	}
 	t.begun = begun;
 	t.begin = begin;
@@ -202,7 +256,7 @@ void TruncateScanner::End(uint64_t transaction, const LogRecord &r) {
 			return std::find(dropped.begin(), dropped.end(), id) == dropped.end();
 		});
 	};
-	if (begun && !(t.committed && !t.drops && outside(t.rowsets, t.dropped) && outside(t.units, t.dropped_units))) {
+	if (begun && !(t.committed && !t.drops && outside(t.rowsets, t.dropped) && outside(freed_first, t.dropped_units))) {
 		// Held whole and no TRUNCATE: with evidence, its verdict kept, so another log's part of it (a data backup's
 		// tail over this log) cannot make it one (second review of #823).
 		if (t.drops || !t.rowsets.empty() || !t.units.empty() || !t.undone.empty() || !t.dropped.empty() ||
@@ -212,7 +266,8 @@ void TruncateScanner::End(uint64_t transaction, const LogRecord &r) {
 		}
 		return;
 	}
-	bytes_ += 96 + (t.rowsets.size() + t.units.size() + t.undone.size() + t.dropped.size() + t.dropped_units.size()) *
+	bytes_ += 96 + (t.rowsets.size() + t.units.size() + t.undone.size() + t.dropped.size() + t.dropped_units.size() +
+					t.allocated.size()) *
 					   sizeof(uint64_t);
 	out_.transactions[transaction] = std::move(t);
 }
@@ -222,12 +277,13 @@ BackupTruncates TruncateScanner::Finish() {
 	// (second review of #823: a TRUNCATE in a transaction begun before a backup's end, committed in a later log, was
 	// refused for want of its BEGIN). Bounded by the transactions open at LastLSN.
 	for (auto &e : evidence_) {
+		auto &t = e.second.evidence;
 		auto began = begun_.find(e.first);
-		e.second.begun = began != begun_.end();
-		if (e.second.begun) {
-			e.second.begin = began->second;
+		t.begun = began != begun_.end();
+		if (t.begun) {
+			t.begin = began->second;
 		}
-		out_.transactions[e.first] = std::move(e.second);
+		out_.transactions[e.first] = std::move(t);
 	}
 	for (const auto &b : begun_) {
 		if (!out_.transactions.count(b.first)) {
@@ -238,9 +294,10 @@ BackupTruncates TruncateScanner::Finish() {
 	}
 	evidence_.clear();
 	begun_.clear();
-	// The records read: from FirstLSN, or the first record read when that is lower; to LastLSN.
+	// The records read: from FirstLSN, or the first record read when that is lower or FirstLSN is not known (zero:
+	// no gap is assumed before a record not read; review of #823); to LastLSN.
 	out_.first = first_;
-	if (read_ && !first_.IsZero() && Before(first_read_, first_)) {
+	if (read_ && (first_.IsZero() || Before(first_read_, first_))) {
 		out_.first = first_read_;
 	}
 	out_.last = last_;
@@ -252,6 +309,7 @@ LoggedTruncates LoggedTruncates::Merge(const std::vector<const BackupTruncates *
 									   const Lsn &upto) {
 	struct Joined {
 		std::vector<uint64_t> rowsets, units, dropped, dropped_units;
+		std::unordered_map<uint64_t, bool> allocated_first;	 // a unit's first word over the parts: an allocation
 		bool drops = false;
 		bool begun = false;
 		bool committed = false;
@@ -306,11 +364,22 @@ LoggedTruncates LoggedTruncates::Merge(const std::vector<const BackupTruncates *
 			Union(j.rowsets, t.second.rowsets);
 			Union(j.dropped, t.second.dropped);
 			Union(j.dropped_units, t.second.dropped_units);
+			// A unit's first word over every part, the earliest part's that speaks of it (spec 089 PR 1d): an
+			// allocation there makes its frees none, in that part and the later ones.
+			for (auto id : t.second.allocated) {
+				j.allocated_first.emplace(id, true);
+			}
 			// A unit's last word: this log's, a later one than those before it.
 			for (auto id : t.second.undone) {
+				j.allocated_first.emplace(id, false);
 				remove(j.units, id);
 			}
-			Union(j.units, t.second.units);
+			for (auto id : t.second.units) {
+				if (!j.allocated_first.emplace(id, false).first->second &&
+					std::find(j.units.begin(), j.units.end(), id) == j.units.end()) {
+					j.units.push_back(id);
+				}
+			}
 			j.drops = j.drops || t.second.drops;
 			if (t.second.begun) {
 				j.begun = true;
