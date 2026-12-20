@@ -104,6 +104,11 @@ struct BackupSetHeader {
 	uint32_t sset_attributes = 0;
 	// From the SSET attributes and the streams first, then the trailer SCIN's type letter (ReadTrailer).
 	BackupKind kind = BackupKind::Full;
+	//! The trailer's SCIN gave a type letter ReadTrailer knows (it then set `kind`).
+	bool kind_recorded = false;
+	//! This file holds neither a data stream (MSDA) nor a log stream (MQTL): a family of a striped log backup too short
+	//! to give it a unit of its log (E2), its kind the trailer's L (RequireStripedIfStreamless).
+	bool streamless = false;
 	bool is_copy_only = false;
 	uint16_t position = 0;
 	std::string backup_name;
@@ -194,6 +199,11 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 //! The media fields (TAPE and its RAID stream) of `layout`'s TAPE block into `set`: a plain
 //! family's own, or a compressed container's from its header (WalkMtfTape over ReadContainerTape).
 void ReadMediaFields(const RandomAccess &file, const MtfLayout &layout, BackupSetHeader &set);
+//! A streamless file (`set.streamless`) is taken only as a family of a striped set: one of a media set of one family
+//! (or of no RAID stream) holds the whole log, and with no log stream it has none of it -- a FormatError naming
+//! `file_name`. ReadBackupSet asks it of a plain file; a compressed container's family count is its header's, read
+//! after (OpenFamily asks it then).
+void RequireStripedIfStreamless(const std::string &file_name, const BackupSetHeader &set);
 
 }  // namespace backup
 }  // namespace mssql

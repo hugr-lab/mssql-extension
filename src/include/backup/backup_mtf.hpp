@@ -51,6 +51,14 @@ public:
 		(void)to;
 		return nullptr;
 	}
+	//! Spec 101 part 4: ReadInOrder for one of `readers` streams read side by side in turn (a striped set's families,
+	//! its log dealt in units between them): what it reads ahead bounded to a `readers`-th of one stream's, but never
+	//! less than what one read needs, so the set holds about what one file would (more where many readers share a small
+	//! bound). This default ignores `readers`.
+	virtual std::unique_ptr<InOrderReads> ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const {
+		(void)readers;
+		return ReadInOrder(from, to);
+	}
 };
 
 //! RandomAccess over bytes in memory (tests, fuzz harnesses, a decompressed header region).
@@ -83,6 +91,10 @@ struct MtfStream {
 	uint64_t length = 0;
 };
 
+//! Spec 101 part 4 (E2): an MSTL block's bytes the walk keeps -- its common header and the log range it names (the
+//! VLF's at @92 .. @111). Its block-specific part is longer (596 bytes measured); the rest is not read.
+constexpr size_t MSTL_HEADER_BYTES = 112;
+
 struct MtfBlock {
 	std::string type;
 	uint64_t offset = 0;
@@ -91,7 +103,8 @@ struct MtfBlock {
 	uint8_t string_type = 0;
 	//! For TAPE, SSET and VOLB the block's bytes [offset, offset + first_event): the common header
 	//! and the block-specific part, where their strings live (tape addresses are block-relative).
-	//! Every other block keeps its 52-byte common header only.
+	//! An MSTL keeps its first MSTL_HEADER_BYTES (spec 101 part 4: the log range it describes, ReadLogRange), read
+	//! with its common header. Every other block keeps its 52-byte common header only.
 	std::vector<uint8_t> header;
 	std::vector<MtfStream> streams;
 	//! Where the next block starts.

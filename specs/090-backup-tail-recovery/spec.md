@@ -220,7 +220,11 @@ log backups (R§8 phase 4 stays out).
       NULL with a WARNING, `fuzzy := 'error'` and `recovery := true` refuse by name -- nothing silently wrong (a
       striped tail of three records, the committed fixtures', fits the first family). The layout is an experiment
       of its own, against `fn_dump_dblog` over the set (which blocks the server reads from where); D11's positions
-      name the family for it. Until then a striped set's tail stays refused.
+      name the family for it. Until then a striped set's tail stays refused. *Read since spec 101 part 4 (2026-12-19,
+      its E2): 64 KB units dealt in turn from the first family in each VLF, every family's MSTL blocks naming the VLFs'
+      ranges, the log put back by that rule (`StripedLog`); the 'padding sectors' above are the log's own. D11's
+      positions do not name the family: they are offsets in that striped address space (`OpenedHeaders::LogStream()`),
+      and `LogRuns`, `ReadLogBlockAt` and `MapRecordCursor` read it as they read one file's.*
     Acceptance adds an encrypted, compressed backup taken under the load fixture's workload (its full and its
     differential), equal to RESTORE; a striped one with the experiment above.
   - *Chain mode* (DQ-52) takes the same shape: a log map per log backup, a table's plan across the chain. Owner,

@@ -173,8 +173,10 @@ struct Options {
 	//! When non-zero, an MSCI block before MSLS whose MQCI holds the file as the backup began, at
 	//! this size (the trailer's is 16777216).
 	uint64_t msci_file_size = 0;
-	//! This file's FamilySequenceNumber in the RAID stream (the media set has two families).
+	//! This file's FamilySequenceNumber in the RAID stream.
 	uint16_t family_sequence = 1;
+	//! The media set's family count in the RAID stream.
+	uint16_t family_count = 2;
 	//! The MSDA block's header bytes (52 common + its specific part): a larger header moves the MQDA
 	//! data, which is how a seed puts the pass's units on a block boundary of a container.
 	size_t msda_header = 60;
@@ -186,13 +188,13 @@ struct Options {
 
 inline Bytes BuildImage(const Options &o) {
 	Bytes image;
-	// TAPE: soft filemark 8 × 512 = 4096 at +64; a RAID stream (media set, family count 2, seq 1).
+	// TAPE: soft filemark 8 × 512 = 4096 at +64; a RAID stream (media set, family count 2, seq 1 by default).
 	Bytes tape(96, 0);
 	Put32(tape, 52, 0xA010F2F3u);
 	Put16(tape, 64, o.soft_filemark_units);
 	Bytes raid(32, 0);
 	PutGuid(raid, 0, 0x10);
-	Put16(raid, 20, 2);
+	Put16(raid, 20, o.family_count);
 	Put16(raid, 22, 1);	 // as every sample has it: a u32 read of +20 would say 65538
 	Put16(raid, 24, o.family_sequence);
 	const size_t soft_filemark = static_cast<size_t>(o.soft_filemark_units) * 512;

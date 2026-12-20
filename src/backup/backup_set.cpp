@@ -273,14 +273,17 @@ static void ReadTrailer(const RandomAccess &file, const MtfBlock &block, BackupS
 			case 'F':
 			case 'P':
 				set.kind = BackupKind::Full;
+				set.kind_recorded = true;
 				break;
 			case 'I':
 			case 'G':
 			case 'Q':
 				set.kind = BackupKind::Differential;
+				set.kind_recorded = true;
 				break;
 			case 'L':
 				set.kind = BackupKind::Log;
+				set.kind_recorded = true;
 				break;
 			default:
 				break;
@@ -395,6 +398,17 @@ bool ReadSsetIdentity(const uint8_t *bytes, size_t size, Guid &guid, uint32_t &p
 	return true;
 }
 
+void RequireStripedIfStreamless(const std::string &file_name, const BackupSetHeader &set) {
+	// oluies's review of #821 (a nit): the trailer's L is taken for a file with no log stream because a striped log
+	// backup's later families can hold no unit of it; a set of one family has nowhere else to keep its log.
+	if (set.streamless && set.family_count < 2) {
+		throw FormatError("backup file \"" + file_name +
+						  "\" is a log backup (its trailer says L) with no log stream (MQTL), and not a family of a "
+						  "striped set (its media set's family count is " +
+						  std::to_string(set.family_count) + "): no file holds its log");
+	}
+}
+
 BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout) {
 	BackupSetHeader set;
 	set.soft_filemark_bytes = layout.soft_filemark_bytes;
@@ -415,6 +429,11 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 	for (const auto &block : layout.blocks) {
 		has_log_stream = has_log_stream || block.Stream("MQTL") != nullptr;
 	}
+	// Neither stream: a family of a striped log backup too short to give it a unit of its log holds the log's MSTL
+	// blocks and no MQTL stream (E2; oluies's review of #821, (1)). Its trailer's letter must then say it is a log
+	// backup: measured (2022), a full of a 386-page database striped over 8 and over 64 files, plain and compressed,
+	// and a differential over 8 keep an MSDA block in every file; a log backup over 8 left 6 files no stream.
+	bool streams_tell = true;
 	if (set.sset_attributes & 0x8) {
 		set.kind = BackupKind::Differential;
 	} else if (layout.Find("MSDA")) {
@@ -423,9 +442,7 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 		// No data stream, and a log stream: what a log backup is (its SSET carries 0x4 like a full).
 		set.kind = BackupKind::Log;
 	} else {
-		throw FormatError("backup file \"" + file.Name() +
-						  "\" carries neither a data stream (MSDA) nor a log stream (MQTL): not a data or log "
-						  "backup the reader knows");
+		streams_tell = false;
 	}
 	set.is_copy_only = (set.sset_attributes & 0x2) != 0;
 	set.position = s.U16(62);
@@ -462,6 +479,15 @@ BackupSetHeader ReadBackupSet(const RandomAccess &file, const MtfLayout &layout)
 		set.backup_size = msls.offset - sset.offset + (set.position == 1 ? layout.soft_filemark_bytes : 0);
 	}
 	ReadTrailer(file, msls, set);
+	if (!streams_tell && !(set.kind_recorded && set.kind == BackupKind::Log)) {
+		throw FormatError("backup file \"" + file.Name() +
+						  "\" carries neither a data stream (MSDA) nor a log stream (MQTL), and its trailer does not "
+						  "say it is a log backup: not a data or log backup the reader knows");
+	}
+	set.streamless = !streams_tell;
+	if (layout.has_tape) {
+		RequireStripedIfStreamless(file.Name(), set);
+	}
 	// The files as the backup began: what FILELISTONLY lists. Their sizes are the start's; the
 	// trailer's are the end's, larger once a file grew while the backup ran (load fixture: 46080 pages
 	// at the start, 47104 at the end, FILELISTONLY 46080).

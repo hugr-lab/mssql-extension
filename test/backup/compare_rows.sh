@@ -319,8 +319,10 @@ done
 # columnstore tables are recovered, cs_bitmap too, whose delete bitmap (PAGE-compressed, keyed by (rowgroup, tuple))
 # the tail changed (pinned unrecoverable until the PAGE redo), on every version: 2017's columnstore catalog
 # (syscsrowgroups, itself compressed) is recovered by pass 1 since the ROW / PAGE redo (2019 on until then). Spec 089
-# PR 1a: chain_c00_full, the chain fixture's base, taken while T0's TABLOCK load and inserts were open.
-RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full columnstore_window_full chain_c00_full}"
+# PR 1a: chain_c00_full, the chain fixture's base, taken while T0's TABLOCK load and inserts were open. Spec 101 part
+# 4: stripe_tail and stripe_tail_x, a tail the families of a striped set split (plain over two files, compressed over
+# three), a transaction open across them.
+RECOVERY="${RECOVERY-fuzzy_full fuzzy_xpress load_full load_xpress tail_window_full ddl_window_full undo_keys_full row_window_full page_window_full columnstore_window_full chain_c00_full stripe_tail stripe_tail_x}"
 RECOVERY_UNRECOVERABLE="${RECOVERY_UNRECOVERABLE-}"
 for name in ${RECOVERY}; do
 	if [ -z "$(set_files "${name}")" ]; then

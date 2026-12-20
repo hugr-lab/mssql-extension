@@ -764,6 +764,10 @@ private:
 }  // namespace
 
 std::unique_ptr<InOrderReads> ContainerStream::ReadInOrder(uint64_t from, uint64_t to) const {
+	return ReadInOrderAmong(from, to, 1);
+}
+
+std::unique_ptr<InOrderReads> ContainerStream::ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const {
 	if (from >= to || from >= chain_.logical_size) {
 		return nullptr;
 	}
@@ -773,7 +777,7 @@ std::unique_ptr<InOrderReads> ContainerStream::ReadInOrder(uint64_t from, uint64
 	// is the chain's end, but nothing past what it could hold is read ahead for it).
 	const uint64_t length = to - from;
 	const uint64_t stop = std::min(chain_.end, start + length + length / 16 + slack);
-	auto file = file_.ReadInOrder(start, stop);
+	auto file = file_.ReadInOrderAmong(start, stop, readers);
 	if (!file) {
 		return nullptr;
 	}

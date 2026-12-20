@@ -1,0 +1,221 @@
+# name: test/sql/backup/mssql_backup_stripe_tail.test
+# description: A striped set's log tail, read from every family (spec 101 part 4)
+# group: [mssql]
+#
+# test/data/backup/stripe_tail (test/backup/gen/stripe_tail.sql, SQL Server 2022): a transaction inserts 400 rows into
+# dbo.wide and updates 40, and stays open while 120 rows are inserted and 10 deleted by committed transactions, then a
+# full striped over two files (stripe_tail_1 / _2), a compressed full over three (stripe_tail_x_1 .. _3) and a log
+# backup over two (stripe_tail_log_1 / _2, over stripe_tail_base) are taken; it rolls back afterwards. Each tail, about
+# 1 MB over three VLFs, is cut into 64 KB units dealt to the families in turn (E2): no family holds it whole. Recovered,
+# dbo.wide is the database's after the rollback, 210 rows. The record counts are fn_dump_dblog's over the same files,
+# record for record (LSN, operation, context, transaction). No SQL Server is needed.
+#
+# test/data/backup/stripe_log (test/backup/gen/stripe_log_short.sql and stripe_log_enc.sql, SQL Server 2022; oluies's
+# review of #821): a log backup over two files whose log, an insert, is one 64 KB unit a VLF at most -- its second file
+# holds the ranges' MSTL blocks and no log stream (E2) --, and log backups over two files WITH ENCRYPTION under the
+# committed test-only certificate sample_enc_cert, one as short, one with units in both files. Their records equal
+# fn_dump_dblog's over the same files, record for record, in either order of the files.
+
+require mssql
+
+# --- the tail's records: every family's, in log order ---
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_1.bak',
+	'test/data/backup/stripe_tail/stripe_tail_2.bak']);
+----
+2650	43000000012800001	45000000104800001
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_x_1.bak',
+	'test/data/backup/stripe_tail/stripe_tail_x_2.bak', 'test/data/backup/stripe_tail/stripe_tail_x_3.bak']);
+----
+2662	43000000012800001	45000000112000001
+
+# A log backup's whole log, striped the same way.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_log_1.trn',
+	'test/data/backup/stripe_tail/stripe_tail_log_2.trn']);
+----
+2677	43000000007200001	45000000112000001
+
+# The families in any order (oluies's review of #821, (5)): each is placed by its FamilySequenceNumber.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_log_2.trn',
+	'test/data/backup/stripe_tail/stripe_tail_log_1.trn']);
+----
+2677	43000000007200001	45000000112000001
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_x_3.bak',
+	'test/data/backup/stripe_tail/stripe_tail_x_1.bak', 'test/data/backup/stripe_tail/stripe_tail_x_2.bak']);
+----
+2662	43000000012800001	45000000112000001
+
+# The records in strictly increasing LSN order, as the cursor checks each block follows the one before it.
+query I
+SELECT count(*) FROM (SELECT lsn, lag(lsn) OVER () AS before FROM mssql_backup_transaction_records(
+	['test/data/backup/stripe_tail/stripe_tail_1.bak', 'test/data/backup/stripe_tail/stripe_tail_2.bak'])) WHERE lsn <= before;
+----
+0
+
+# --- the transactions and D11's status ---
+
+query IIII
+SELECT count(*), count(*) FILTER (WHERE status = 'open'), count(*) FILTER (WHERE status = 'committed'), sum(records)
+FROM mssql_backup_transactions(['test/data/backup/stripe_tail/stripe_tail_1.bak', 'test/data/backup/stripe_tail/stripe_tail_2.bak']);
+----
+138	1	137	2510
+
+query TTII
+SELECT backup_type, consistent, open_transactions, committed_after_checkpoint
+FROM mssql_backup_info(['test/data/backup/stripe_tail/stripe_tail_x_1.bak', 'test/data/backup/stripe_tail/stripe_tail_x_2.bak',
+	'test/data/backup/stripe_tail/stripe_tail_x_3.bak']);
+----
+full	false	1	0
+
+query TTII
+SELECT table_name, fuzzy_status, open_transactions, stale_transactions
+FROM mssql_backup_tables(['test/data/backup/stripe_tail/stripe_tail_1.bak', 'test/data/backup/stripe_tail/stripe_tail_2.bak'])
+WHERE schema_name = 'dbo' ORDER BY table_name;
+----
+control	consistent	0	0
+static	consistent	0	0
+wide	dirty	1	0
+
+# --- restore mode: the tail redone, the open transaction undone ---
+
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tail_1.bak',
+	'test/data/backup/stripe_tail/stripe_tail_2.bak'], 'dbo', 'wide', recovery := true);
+----
+210	11355
+
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tail_x_1.bak',
+	'test/data/backup/stripe_tail/stripe_tail_x_2.bak', 'test/data/backup/stripe_tail/stripe_tail_x_3.bak'], 'dbo', 'wide',
+	recovery := true);
+----
+210	11355
+
+# Not recovered: the pages as the backup copied them, the open transaction's 400 rows in them.
+query II
+SELECT count(*), count(*) FILTER (WHERE id BETWEEN 1001 AND 1400) FROM mssql_backup_scan(
+	['test/data/backup/stripe_tail/stripe_tail_1.bak', 'test/data/backup/stripe_tail/stripe_tail_2.bak'], 'dbo', 'wide');
+----
+610	400
+
+statement error
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tail_1.bak',
+	'test/data/backup/stripe_tail/stripe_tail_2.bak'], 'dbo', 'wide', fuzzy := 'error');
+----
+dbo.wide is dirty in this backup: 1 transaction(s) open at its LastLSN
+
+# A log version over its base, its log backup striped: RESTORE LOG … WITH RECOVERY's state.
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tail_base.bak',
+	'test/data/backup/stripe_tail/stripe_tail_log_1.trn', 'test/data/backup/stripe_tail/stripe_tail_log_2.trn'], 'dbo', 'wide',
+	version := 2, recovery := true);
+----
+210	11355
+
+query II
+SELECT count(*), sum(n) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tail_base.bak',
+	'test/data/backup/stripe_tail/stripe_tail_log_1.trn', 'test/data/backup/stripe_tail/stripe_tail_log_2.trn'], 'dbo', 'wide',
+	version := 1);
+----
+100	5050
+
+# --- a family whose log ranges are not the first's: refused by name ---
+
+# The second family's first MSTL block (VLF 43's, at 2315264) with its range's start moved a sector on (u64 @60: byte
+# @61 0x20 -> 0x22), outside the block header's checksum: the families no longer describe one log.
+statement ok
+COPY (SELECT content[1:2315325] || '\x22'::BLOB || content[2315327:] FROM read_blob(
+	'test/data/backup/stripe_tail/stripe_tail_2.bak')) TO '{TEST_DIR}/stripe_tail_bad_2.bak' (FORMAT blob);
+
+statement error
+SELECT count(*) FROM mssql_backup_transaction_records(['test/data/backup/stripe_tail/stripe_tail_1.bak',
+	'{TEST_DIR}/stripe_tail_bad_2.bak']);
+----
+stripe_tail_bad_2.bak": its log ranges (MSTL blocks) are not those of
+
+# The pages read as before: only what reads the log meets it.
+query I
+SELECT count(*) FROM mssql_backup_scan(['test/data/backup/stripe_tail/stripe_tail_1.bak', '{TEST_DIR}/stripe_tail_bad_2.bak'],
+	'dbo', 'static');
+----
+100
+
+# --- a log backup too short to give every file a unit of its log (oluies's review of #821, (1)) ---
+
+# Its second file holds no log stream, only the ranges' MSTL blocks: its trailer says what it is, a log backup.
+query TII
+SELECT backup_type, backup_sets, family_count FROM mssql_backup_info(['test/data/backup/stripe_log/stripe_log_short_1.trn',
+	'test/data/backup/stripe_log/stripe_log_short_2.trn']);
+----
+log	1	2
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_short_1.trn',
+	'test/data/backup/stripe_log/stripe_log_short_2.trn']);
+----
+49	42000000044800001	42000000048000004
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_short_2.trn',
+	'test/data/backup/stripe_log/stripe_log_short_1.trn']);
+----
+49	42000000044800001	42000000048000004
+
+query III
+SELECT count(*), count(*) FILTER (WHERE status = 'committed'), sum(records)
+FROM mssql_backup_transactions(['test/data/backup/stripe_log/stripe_log_short_1.trn',
+	'test/data/backup/stripe_log/stripe_log_short_2.trn']);
+----
+3	3	11
+
+# --- encrypted striped log backups (oluies's review of #821, (5)): each family's container decrypted ---
+
+statement error
+SELECT count(*) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+no mssql_backup_key secret whose scope matches the path holds its key
+
+statement ok
+CREATE SECRET stripe_enc (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/stripe_log/sample_enc_cert.cer',
+	PRIVATE_KEY 'test/data/backup/stripe_log/sample_enc_cert.pvk', PASSWORD 'test-only sample key 087!');
+
+query TT
+SELECT backup_type, encrypted FROM mssql_backup_info(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+log	true
+
+# Units in both files.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+2887	42000000049600001	42000000345600052
+
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_2.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_1.trn']);
+----
+2887	42000000049600001	42000000345600052
+
+query III
+SELECT count(*), count(*) FILTER (WHERE status = 'committed'), sum(records)
+FROM mssql_backup_transactions(['test/data/backup/stripe_log/stripe_log_enc_1.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_2.trn']);
+----
+162	162	2850
+
+# Short: its second file's container holds no log stream.
+query III
+SELECT count(*), min(lsn), max(lsn) FROM mssql_backup_transaction_records(['test/data/backup/stripe_log/stripe_log_enc_short_2.trn',
+	'test/data/backup/stripe_log/stripe_log_enc_short_1.trn']);
+----
+110	42000000043200001	42000000048800001

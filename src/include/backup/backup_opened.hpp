@@ -132,6 +132,16 @@ struct OpenedHeaders {
 	//! certificate; empty for any other backup. Every reader of the log (the summary, the record listing)
 	//! refuses with it instead of parsing ciphertext.
 	std::string TdeLogRefusal() const;
+	//! Spec 101 part 4: the stream its log is read through, in log order -- the first family's for a set of one
+	//! family, the families' units dealt back (StripedLog, from their MSTL blocks, made at the first call) for a
+	//! striped one. What every reader of the log reads, and its log map's positions are offsets in.
+	const RandomAccess &LogStream() const;
+	//! The log tail over LogStream(): the first family's MQTL streams, or the striped log's ranges.
+	LogTailReader LogTail() const;
+
+private:
+	mutable std::mutex striped_lock_;
+	mutable std::unique_ptr<StripedLog> striped_;
 };
 
 //! Spec 087 D10: what a file of a backup says in clear, read without a key -- whether it is a container, and
@@ -376,16 +386,16 @@ public:
 	//! D3 selects, else refused by name. Asked by every statement that opens the entry (from the opened-file
 	//! cache, as an attached backup); its base is asked by the base's own open.
 	void RequireKeysHeld(ClientContext &context) const;
-	//! Stage 5 (D11, task 27): what the backup's log tail says, read now when it is not -- family 1's
-	//! MQTL streams (the tail is in that family only, E2§6), through the statement's files bound to the
-	//! thread -- and kept. Read outside the entry's locks; a second statement waits for the first's read in
-	//! 100 ms slices that ask `context` for an interrupt. A FormatError naming the backup when the tail is
-	//! not a log's, or not read whole: kept too and thrown again whenever asked (review of #591: each
-	//! statement read the whole tail again only to throw again; the files of an entry do not change). An
-	//! interrupt, or memory DuckDB cannot give, keeps nothing. Meaningful for a data backup (a log backup's
-	//! records are its whole content, not a tail). `built`: whether this call read it.
-	//! The summary's memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and
-	//! held by the entry (ReleaseReservations).
+	//! Stage 5 (D11, task 27): what the backup's log tail says, read now when it is not -- through
+	//! OpenedHeaders::LogTail(), a set of one family's MQTL streams or a striped set's families dealt back into log
+	//! order (spec 101 part 4, E2), through the statement's files bound to the thread -- and kept. Read outside the
+	//! entry's locks; a second statement waits for the first's read in 100 ms slices that ask `context` for an
+	//! interrupt. A FormatError naming the backup when the tail is not a log's, or not read whole: kept too and thrown
+	//! again whenever asked (review of #591: each statement read the whole tail again only to throw again; the files of
+	//! an entry do not change). An interrupt, or memory DuckDB cannot give, keeps nothing. Meaningful for a data backup
+	//! (a log backup's records are its whole content, not a tail). `built`: whether this call read it. The summary's
+	//! memory, and the cursor's while it reads, is reserved with DuckDB as it grows (D17) and held by the entry
+	//! (ReleaseReservations).
 	const FuzzySummary &Fuzzy(ClientContext &context, bool *built = nullptr) const;
 	//! Spec 090 D11: the tail's log map, built by Fuzzy's pass and kept with its summary (reserved with it).
 	const LogMap &TailMap(ClientContext &context) const;

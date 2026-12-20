@@ -121,7 +121,8 @@ std::vector<LogElement> RowLogElements(const LogRecord &record, const std::strin
 class LogTailReader;
 
 //! Spec 090 D11: a run of a tail's log blocks lying one after another -- block id k at `offset` + (k - `first`) x 512
-//! -- in the address space of the stream the tail is read through (a family's data set, or the file). Each MQTL stream
+//! -- in the address space of the stream the tail is read through (a family's data set, or the file; a striped set's
+//! StripedLog, spec 101 part 4). Each MQTL stream
 //! holds one VLF, its blocks contiguous (measured: 13 streams, 332 blocks), so a run is a stream's, or the part of one
 //! where its blocks follow one another; a record's position is then its LSN (LogRuns::Find).
 struct LogRun {
@@ -160,9 +161,12 @@ bool ReadLogBlockAt(const RandomAccess &stream, const LogRuns &runs, size_t head
 bool ReadLogRecordAt(const RandomAccess &stream, const LogRuns &runs, size_t header_bytes, const Lsn &lsn,
 					 std::vector<uint8_t> &block, LogRecord &out);
 
+//! Spec 101 part 4: what a striped log's read holds beside its caller's bytes, at most: a family's units of the read
+//! are read into it a slab at a time and dealt out (StripedLog::ReadAt; oluies's review of #821, (3)).
+constexpr uint64_t STRIPED_READ_SCRATCH = 512ull << 10;
 //! What a cursor holds while it reads: the chunk it reads the stream by (4 MiB, a block never cut across
-//! two) and one block beside it, for the memory its caller reserves (D17).
-constexpr uint64_t LOG_CURSOR_BYTES = (4ull << 20) + (64ull << 10);
+//! two), one block beside it, and a striped log's scratch, for the memory its caller reserves (D17).
+constexpr uint64_t LOG_CURSOR_BYTES = (4ull << 20) + (64ull << 10) + STRIPED_READ_SCRATCH;
 
 //! The tail's records one at a time, in ForEach's order: what a table function returns a chunk of per
 //! call. Reads through the reader's stream as it goes (a chunk of 4 MiB at a time), telling it where before each
@@ -207,12 +211,86 @@ private:
 	LogRuns runs_;
 };
 
-//! The log tail of one backup file: its MQTL streams' data (each less its 2-byte lead-in), in file
-//! order, as one sequence of log blocks. `stream` and `layout` are kept by reference.
+//! Spec 101 part 4 (E2): what an MSTL block says of the log its MQTL stream carries -- one VLF's range, the same block
+//! in every family of the set. u32 @56 the unit the range is cut into (64 KB), u64 @60 / @68 the range's start and end
+//! as offsets in the log file, u32 @92 the VLF's sequence number, u64 @96 its size (a u64: a VLF of 4 831 772 672
+//! bytes, measured, has 1 in bytes 100..103), u64 @104 its offset in the log file (sys.dm_db_log_info's
+//! vlf_begin_offset). An MSTL of VLF 0 describes no log: not a range.
+struct LogRange {
+	uint32_t unit = 0;
+	uint64_t start = 0;
+	uint64_t end = 0;
+	uint32_t vlf = 0;
+	uint64_t vlf_size = 0;
+	uint64_t vlf_begin = 0;
+};
+//! `bytes` (an MSTL block's first MSTL_HEADER_BYTES, what the walk keeps of it) as a log range into `out`: false for
+//! an MSTL of no log (VLF 0). A range that is not one -- ending before it starts, outside its VLF, not in sectors, a
+//! unit not a multiple of 512 -- is a FormatError naming `where`. An empty one is taken (OpenedHeaders' StripedLog
+//! passes over it).
+bool ReadLogRange(const uint8_t *bytes, const std::string &where, LogRange &out);
+
+//! Spec 101 part 4 (E2): a striped set's log in log order. Its families split each VLF's range into units (LogRange::
+//! unit, 64 KB) dealt in turn from the first family -- unit j to family j mod N, the (j div N)-th unit of that family's
+//! MQTL stream for the range, the range's last unit padded with zeros --, so the log is put back by arithmetic. Its
+//! address space is the ranges one after another, each a span of LogTailReader; a read is served by the families'
+//! streams, a family's units of it in one read. Every family must list the same ranges, and each range's stream must
+//! hold exactly its share of units (none of an empty range, which is passed over); anything else is a FormatError
+//! naming the family's file. `streams` (by family sequence number) are kept by reference; `layouts` are read once.
+//! A read's errors name the log's offsets in this address space (Name says so), not a family's.
+class StripedLog : public RandomAccess {
+public:
+	StripedLog(std::vector<const RandomAccess *> streams, std::vector<const MtfLayout *> layouts);
+
+	uint64_t Size() const override {
+		return size_;
+	}
+	void ReadAt(uint64_t offset, uint8_t *dest, size_t count) const override;
+	const std::string &Name() const override {
+		return name_;
+	}
+	//! The families' own reads ahead, each told the parts of [from, to) its stream holds, each a share of one stream's
+	//! bound (RandomAccess::ReadInOrderAmong).
+	std::unique_ptr<InOrderReads> ReadInOrder(uint64_t from, uint64_t to) const override;
+
+	struct Range {
+		LogRange log;
+		uint64_t at = 0;  // where it starts in this stream
+		uint64_t length = 0;
+		//! Per family, where its MQTL stream's units start (past the 2-byte lead-in); unused for a family with none.
+		std::vector<uint64_t> units_at;
+	};
+	const std::vector<Range> &Ranges() const {
+		return ranges_;
+	}
+
+private:
+	friend class StripedReadsAhead;
+	//! The piece of [offset, offset + count) the stream holds in one place: its family and offset there, its length.
+	struct Piece {
+		size_t family;
+		uint64_t at;
+		uint64_t length;
+	};
+	Piece Locate(uint64_t offset, uint64_t count) const;
+	//! The range holding `offset` (< Size()).
+	const Range &RangeAt(uint64_t offset) const;
+
+	std::vector<const RandomAccess *> streams_;
+	std::vector<Range> ranges_;
+	uint64_t size_ = 0;
+	std::string name_;
+};
+
+//! The log tail of a backup: its MQTL streams' data (each less its 2-byte lead-in), in file order, as one sequence of
+//! log blocks -- a set of one family's, or a striped set's StripedLog ranges (spec 101 part 4). `stream` and `layout`
+//! are kept by reference.
 class LogTailReader {
 public:
 	//! `block_header`: its blocks' header size, LogBlockHeaderBytes of the backup's SQL Server version.
 	LogTailReader(const RandomAccess &stream, const MtfLayout &layout, size_t block_header);
+	//! Spec 101 part 4: a striped set's tail, `log`'s ranges in order (kept by reference).
+	LogTailReader(const StripedLog &log, size_t block_header);
 
 	//! The tail's bytes.
 	uint64_t Bytes() const {

@@ -629,7 +629,6 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 			if (asked(RECORD_TRANSACTION_STATUS)) {
 				state->tail = &StatementTail(context, state->catalog ? state->catalog->opened : state->opened);
 			}
-			const auto &family = *state->headers->families.front();
 			const std::string tde = state->headers->TdeLogRefusal();
 			if (!tde.empty()) {
 				throw FormatError(tde);	 // D9: no record of ciphertext listed
@@ -662,14 +661,13 @@ unique_ptr<GlobalTableFunctionState> Init(ClientContext &context, TableFunctionI
 					}
 					state->cursor_memory->Hold(MapRecordCursor::MemoryBound(false));
 					state->units_cursor.reset(
-						new MapRecordCursor(family.Stream(), *map,
+						new MapRecordCursor(state->headers->LogStream(), *map,
 											LogBlockHeaderBytes(state->headers->Set().software_major), units, false));
 					return std::move(state);
 				}
 			}
 			state->cursor_memory->Hold(LOG_CURSOR_BYTES);
-			state->reader.reset(new LogTailReader(family.Stream(), family.layout,
-												  LogBlockHeaderBytes(state->headers->Set().software_major)));
+			state->reader.reset(new LogTailReader(state->headers->LogTail()));
 			state->cursor.reset(new LogTailCursor(*state->reader));
 			return std::move(state);
 		}

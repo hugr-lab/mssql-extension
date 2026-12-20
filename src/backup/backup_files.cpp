@@ -374,6 +374,10 @@ private:
 }  // namespace
 
 std::unique_ptr<InOrderReads> BoundFile::ReadInOrder(uint64_t from, uint64_t to) const {
+	return ReadInOrderAmong(from, to, 1);
+}
+
+std::unique_ptr<InOrderReads> BoundFile::ReadInOrderAmong(uint64_t from, uint64_t to, uint32_t readers) const {
 	size_t number = 0;
 	const auto &files = Files(number);
 	ClientContext &context = files.Context();
@@ -399,6 +403,10 @@ std::unique_ptr<InOrderReads> BoundFile::ReadInOrder(uint64_t from, uint64_t to)
 	// (spec 099 D9: memory_limit, or operator_memory_limit within it).
 	const uint64_t in_flight = std::min<uint64_t>(16, threads * 2);
 	uint64_t wave = std::min<uint64_t>(in_flight * PassScanOptions().range_bytes, mssql::OperatorBudget(context) / 16);
+	// Spec 101 part 4: a striped log's families read side by side share one stream's bound, but each keeps a piece at
+	// least: under a bound smaller than `readers` pieces the set holds up to readers x 2 pieces ahead, more than one
+	// file would (oluies's review of #821, (6)).
+	wave /= std::max<uint32_t>(readers, 1);
 	wave = std::max<uint64_t>(piece, wave / piece * piece);
 	return std::unique_ptr<InOrderReads>(new FileReadAhead(*this, context, from, to, piece, wave));
 }

@@ -1734,14 +1734,32 @@ flowchart BT
   of it start at, reading nothing (`ContainerStream::FileAtOrBefore`: the walk's frontier, or the mark before the
   block). A `BoundFile` keeps two waves ahead of the reads -- each up to 16 ranges of 8 MiB and at most a sixteenth of
   `memory_limit`, in pieces of the cache's block, fetched on DuckDB's ASYNC pool by a `TaskExecutor` and held in its
-  external file cache until the reads pass them -- so a tail of terabytes holds two waves. A read waits only for its
+  external file cache until the reads pass them -- so a tail of terabytes holds two waves (a striped log's families
+  share them: each family's waves a share of one stream's, `ReadInOrderAmong`, at least a piece each). A read waits only for its
   own pieces, in the cache (a block being fetched is waited for there, not fetched again); a wave going cancels the
   fetches not started; the cursor lets its waves go at the tail's end (or `StopReadingAhead`: restore mode's first
   pass, stopped at LastLSN). Only a remote file whose reads the cache keeps, not under a serial scope or DuckDB's
   threads 1.
   Every reader of the tail goes through the cursor: D11's summary, restore mode's two passes, the record listing.
-- **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads family
-  1's MQTL streams once (`LogTailReader` / `LogTailCursor`: 512-byte sectors put back, the slot array,
+- **A striped set's log** (spec 101 part 4, E2): its families split the log -- a data backup's tail, a log backup's
+  whole log -- in 64 KB units. Each family carries one MSTL block per VLF of the log, the same in every family (the
+  VLF's range in the log file, its unit), and an MQTL stream after it holding that family's units: unit j of a range
+  is family j mod N's, dealt again from the first family in each VLF, the range's last unit padded with zeros.
+  `StripedLog` (DuckDB-free, a `RandomAccess`) puts them back by that arithmetic: its address space is the ranges one
+  after another, a read served by the families' streams (a container's data set, decoded, as any read of it), its
+  reads ahead each family's own. `OpenedHeaders::LogStream()` is what every reader of the log reads -- the first
+  family's stream for a set of one family, the `StripedLog` (made at the first read of the log, from the families'
+  MSTL blocks) for several -- and `LogTail()` the tail over it, so D11's summary, the log map's positions, restore
+  mode's passes, a log version's chain and the record listing read the log the same way whatever the set's stripes.
+  The walk keeps an MSTL's range with its header (`MtfBlock::header`, `MSTL_HEADER_BYTES`), so building it reads
+  nothing; a read of many units reads each family's units of a range a slab at a time (`STRIPED_READ_SCRATCH`, 512 KB,
+  part of the cursor's reservation `LOG_CURSOR_BYTES`). A family with no unit of any range -- a quiet database's log
+  backup striped over several files -- holds MSTL blocks and no MQTL stream; its trailer's SCIN letter says it is a log
+  backup's, which is taken only for a family of a striped set (`RequireStripedIfStreamless`: a set of one file keeps
+  its whole log in it). Families that do not describe one log (their ranges differ, a stream not holding exactly its share of
+  units) are refused by name, at the first read of the log; the pages read as before.
+- **The log tail and D11's fuzzy status** (spec 085 PR 5, stage 5): `OpenedBackup::Fuzzy` reads the log
+  (`OpenedHeaders::LogTail()`, family 1's MQTL streams or a striped set's `StripedLog`) once (`LogTailReader` / `LogTailCursor`: 512-byte sectors put back, the slot array,
   each record's header; E3§6, checked against `fn_dump_dblog` record by record) into a `FuzzySummary`,
   kept with the opened backup and in its cache estimate (reserved with DuckDB in 4 MiB steps as it is
   read, `ReservedBytes`, until the cache's reservation counts it; a tail that fails its checks kept as
