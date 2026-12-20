@@ -124,7 +124,7 @@ MSSQLDMLResult MSSQLUpdateExecutor::Finalize() {
 		auto &catalog = Catalog::GetCatalog(context_, Identifier(target_.catalog_name));
 		stmt_conn_.Commit(context_, catalog.Cast<MSSQLCatalog>());
 	} catch (const std::exception &e) {
-		return MSSQLDMLResult::Failure(string("UPDATE failed: ") + e.what(), 0, batch_count_);
+		return MSSQLDMLResult::Failure(string("UPDATE failed: ") + MSSQLRawMessage(e), 0, batch_count_);
 	}
 
 	UPDATE_DEBUG(1, "Finalize: done, total_updated=%llu, batch_count=%llu", (unsigned long long)total_rows_updated_,
@@ -300,7 +300,7 @@ MSSQLDMLResult MSSQLUpdateExecutor::FlushBatch(idx_t row_cap) {
 	} catch (const InterruptException &) {
 		throw;	// Ctrl-C: the query is cancelled, not failed
 	} catch (const std::exception &e) {
-		return MSSQLDMLResult::Failure(e.what(), 0, batch_count_);
+		return MSSQLDMLResult::Failure(MSSQLRawMessage(e), 0, batch_count_);
 	}
 }
 

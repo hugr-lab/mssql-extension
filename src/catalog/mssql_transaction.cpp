@@ -2,6 +2,7 @@
 #include <cstring>
 #include "catalog/mssql_catalog.hpp"
 #include "connection/mssql_connection_provider.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "query/mssql_simple_query.hpp"
@@ -312,7 +313,7 @@ static string EndServerTransaction(MSSQLCatalog &catalog, MSSQLTransaction &txn,
 					server_refused = result.error_number != 0;
 				}
 			} catch (std::exception &ex) {
-				commit_error = ex.what();
+				commit_error = ErrorData(ex).RawMessage();
 			}
 		} else {
 			commit_error = string("the connection is ") + tds::ConnectionStateToString(pinned_conn->GetState());

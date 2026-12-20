@@ -34,6 +34,7 @@
 
 #include "tds/auth/auth_strategy_factory.hpp"
 #include "azure/azure_token.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "mssql_storage.hpp"
 #include "tds/auth/integrated_auth_strategy.hpp"
 
@@ -259,7 +260,7 @@ bool TryDeriveDefaultSpn(const std::string &host, uint16_t port, std::string &sp
 		spn = DeriveDefaultSpn(host, port);
 		return true;
 	} catch (const std::exception &e) {
-		error = e.what();
+		error = ErrorData(e).RawMessage();
 		return false;
 	}
 }

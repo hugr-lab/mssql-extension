@@ -119,7 +119,7 @@ MSSQLDMLResult MSSQLDeleteExecutor::Finalize() {
 		auto &catalog = Catalog::GetCatalog(context_, Identifier(target_.catalog_name));
 		stmt_conn_.Commit(context_, catalog.Cast<MSSQLCatalog>());
 	} catch (const std::exception &e) {
-		return MSSQLDMLResult::Failure(string("DELETE failed: ") + e.what(), 0, batch_count_);
+		return MSSQLDMLResult::Failure(string("DELETE failed: ") + MSSQLRawMessage(e), 0, batch_count_);
 	}
 
 	DELETE_DEBUG(1, "Finalize: done, total_deleted=%llu, batch_count=%llu", (unsigned long long)total_rows_deleted_,
@@ -177,7 +177,7 @@ MSSQLDMLResult MSSQLDeleteExecutor::ExecuteBatch(const MSSQLDMLBatch &batch) {
 		connection = stmt_conn_.Acquire(context_, mssql_catalog);
 	} catch (const std::exception &e) {
 		DELETE_DEBUG(1, "ExecuteBatch: failed to acquire connection");
-		return MSSQLDMLResult::Failure(string("DELETE execution failed: ") + e.what(), 0, batch_count_);
+		return MSSQLDMLResult::Failure(string("DELETE execution failed: ") + MSSQLRawMessage(e), 0, batch_count_);
 	}
 	auto pinned_lock = stmt_conn_.LockPinned(context_, mssql_catalog);
 	MSSQLStatementConnection::RequireIdle(*connection, "DELETE");

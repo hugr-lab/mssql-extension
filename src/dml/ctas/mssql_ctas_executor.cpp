@@ -9,6 +9,7 @@
 #include "copy/bulk_load_session.hpp"
 #include "copy/target_resolver.hpp"
 #include "dml/insert/mssql_insert_executor.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "mssql_counters.hpp"
 #include "query/mssql_simple_query.hpp"
@@ -260,7 +261,7 @@ void CTASExecutionState::ExecuteDrop(ClientContext &context) {
 	} catch (std::exception &e) {
 		// DROP failed - rethrow with context
 		throw InvalidInputException("CTAS OR REPLACE failed: could not drop existing table '%s': %s",
-									target.GetQualifiedName(), e.what());
+									target.GetQualifiedName(), ErrorData(e).RawMessage());
 	}
 }
 

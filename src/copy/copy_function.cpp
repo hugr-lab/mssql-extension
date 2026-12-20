@@ -14,6 +14,7 @@
 #include "copy/bcp_writer.hpp"
 #include "copy/target_resolver.hpp"
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/extension_type_info.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -997,7 +998,7 @@ void BCPCopySink(ExecutionContext &context, FunctionData &bind_data, GlobalFunct
 			// and the first message is the one that explains it.
 			std::lock_guard<std::mutex> error_lock(gdata.error_mutex);
 			if (gdata.error_message.empty()) {
-				gdata.error_message = e.what();
+				gdata.error_message = ErrorData(e).RawMessage();
 			}
 		}
 		gdata.has_error.store(true, std::memory_order_release);
@@ -1040,7 +1041,7 @@ void BCPCopyCombine(ExecutionContext &context, FunctionData &bind_data, GlobalFu
 			// and the first message is the one that explains it.
 			std::lock_guard<std::mutex> error_lock(gdata.error_mutex);
 			if (gdata.error_message.empty()) {
-				gdata.error_message = e.what();
+				gdata.error_message = ErrorData(e).RawMessage();
 			}
 		}
 		gdata.has_error.store(true, std::memory_order_release);
@@ -1246,7 +1247,7 @@ void BCPCopyFinalize(ClientContext &context, FunctionData &bind_data, GlobalFunc
 		}
 
 	} catch (std::exception &e) {
-		string error_msg = e.what();
+		string error_msg = ErrorData(e).RawMessage();
 		// Finish already released the connection; this only records the counters.
 		SnapshotWriterCounters(gdata);
 

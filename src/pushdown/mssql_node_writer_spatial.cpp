@@ -19,6 +19,7 @@
 #include "catalog/mssql_column_info.hpp"
 #include "codec/literal_format.hpp"
 #include "dml/insert/mssql_value_serializer.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/geometry.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -276,7 +277,7 @@ bool NodeWriter::WriteSpatialShape(const ParsedExpression &expr, SpatialShape &o
 			literal = MSSQLValueSerializer::SpatialLiteral(value, "geometry", 0, false, "constant");
 		} catch (std::exception &e) {
 			// A shape the write kernel refuses (a non-finite coordinate, say): DuckDB answers the statement.
-			return Veto("a constant shape the server cannot take: " + std::string(e.what()));
+			return Veto("a constant shape the server cannot take: " + ErrorData(e).RawMessage());
 		}
 		if (!options_.parameterize || params_->params.size() >= SqlParamSet::MAX_PARAMS) {
 			out.sql = literal;
