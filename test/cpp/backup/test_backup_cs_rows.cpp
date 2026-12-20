@@ -537,8 +537,8 @@ int main() {
 			calls++;
 			throw FormatError("backup: the test's primary does not decode");
 		};
-		const std::string first = ErrorOf([&]() { cache.Get(1, 2, 3, true, format); });
-		const std::string second = ErrorOf([&]() { cache.Get(1, 2, 3, true, format); });
+		const std::string first = ErrorOf([&]() { cache.Get(1, 2, 3, "p", true, format); });
+		const std::string second = ErrorOf([&]() { cache.Get(1, 2, 3, "p", true, format); });
 		Check(calls == 1 && first == second && first.find("does not decode") != std::string::npos,
 			  "a primary that does not decode: refused again with its error, read once (" + std::to_string(calls) +
 				  " builds) " + second);
@@ -549,7 +549,7 @@ int main() {
 			}
 			return std::make_shared<SharedPrimary>();
 		};
-		Check(cache.Holds(1, 2, 3, true), "a refused primary: held, so a rowgroup's prefetch does not read it");
+		Check(cache.Holds(1, 2, 3, "p", true), "a refused primary: held, so a rowgroup's prefetch does not read it");
 		// A pending page (a FormatError the scan's policy tells apart, and that may read next time): not kept, and
 		// rethrown as itself.
 		int pending = 0;
@@ -560,21 +560,37 @@ int main() {
 		bool pending_kind = true;
 		for (int i = 0; i < 2; i++) {
 			try {
-				cache.Get(1, 2, 5, true, page);
+				cache.Get(1, 2, 5, "p", true, page);
 				pending_kind = false;
 			} catch (PendingPageError &) {
 			} catch (...) {
 				pending_kind = false;
 			}
 		}
-		Check(pending == 2 && pending_kind && !cache.Holds(1, 2, 5, true),
+		Check(pending == 2 && pending_kind && !cache.Holds(1, 2, 5, "p", true),
 			  "a pending page: rethrown as one, built again by the next caller (" + std::to_string(pending) + ")");
-		const std::string failed = ErrorOf([&]() { cache.Get(1, 2, 4, true, io); });
+		const std::string failed = ErrorOf([&]() { cache.Get(1, 2, 4, "p", true, io); });
 		std::shared_ptr<const SharedPrimary> built;
-		const std::string retried = ErrorOf([&]() { built = cache.Get(1, 2, 4, true, io); });
+		const std::string retried = ErrorOf([&]() { built = cache.Get(1, 2, 4, "p", true, io); });
 		Check(!failed.empty() && retried.empty() && built && other == 2,
 			  "a primary whose read failed: built again by the next caller (" + std::to_string(other) + " builds) " +
 				  retried);
+
+		// A primary is known by its blob too (review of spec 089 PR 1d): one id in two blobs is two primaries, each
+		// shared by the readers of its blob, where an id alone would hand one blob's readers the other's.
+		PrimaryDictionaries blobs;
+		int builds = 0;
+		auto make = [&]() -> std::shared_ptr<SharedPrimary> {
+			builds++;
+			return std::make_shared<SharedPrimary>();
+		};
+		auto a = blobs.Get(1, 2, 3, "blob a", true, make);
+		auto a_again = blobs.Get(1, 2, 3, "blob a", true, make);
+		auto b = blobs.Get(1, 2, 3, "blob b", true, make);
+		Check(builds == 2 && a == a_again && a != b && blobs.Holds(1, 2, 3, "blob b", true) &&
+				  !blobs.Holds(1, 2, 3, "blob c", true),
+			  "one id in two blobs: two primaries, each shared by the readers of its blob (" + std::to_string(builds) +
+				  " builds)");
 	}
 
 	std::cout << "Rowgroup elimination (spec 088 task 7c): each column filtered at its bounds, the heap's rows"

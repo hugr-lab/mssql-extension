@@ -93,20 +93,23 @@ struct SharedPrimary {
 	uint64_t bytes = 0;
 };
 
-//! The primaries a statement's readers share (the scan's, one a scan): built by the first reader that needs one, kept
-//! while some reader holds it -- the rowgroups are claimed in partition order, so a partition's readers hold it while
-//! they run -- and built again only after none did.
+//! The primaries a statement's readers share (the scan's, one a scan; the change listing's, one a state): built by the
+//! first reader that needs one, kept while some reader holds it -- the rowgroups are claimed in partition order, so a
+//! partition's readers hold it while they run -- and built again only after none did. A primary is known by its blob
+//! (`data_ptr`, the dictionary row's) beside its rowset, column and id (review of spec 089 PR 1d: an id alone assumed
+//! one content).
 class PrimaryDictionaries {
 public:
-	//! The primary `id` of column `hbcolid` of columnstore rowset `rowset`, read as a string dictionary (`strings`, an
-	//! encoding 3 segment's) or a value one: held, or `build`'s (one builder at a time a primary). One whose build met
-	//! a FormatError is refused with it from then on, not read again; any other error (an I/O error, an interrupt, and
-	//! the FormatErrors a later read may not meet: a pending page, a zero copy, a changed file) builds nothing and the
-	//! next caller tries again.
-	std::shared_ptr<const SharedPrimary> Get(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings,
+	//! The primary `id` of column `hbcolid` of columnstore rowset `rowset`, stored in blob `data_ptr`, read as a string
+	//! dictionary (`strings`, an encoding 3 segment's) or a value one: held, or `build`'s (one builder at a time a
+	//! primary). One whose build met a FormatError is refused with it from then on, not read again; any other error
+	//! (an I/O error, an interrupt, and the FormatErrors a later read may not meet: a pending page, a zero copy, a
+	//! changed file) builds nothing and the next caller tries again.
+	std::shared_ptr<const SharedPrimary> Get(uint64_t rowset, int32_t hbcolid, int32_t id, const std::string &data_ptr,
+											 bool strings,
 											 const std::function<std::shared_ptr<SharedPrimary>()> &build);
 	//! Whether some reader holds it now.
-	bool Holds(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings);
+	bool Holds(uint64_t rowset, int32_t hbcolid, int32_t id, const std::string &data_ptr, bool strings);
 	//! Primaries built (decoded), for the tests.
 	std::atomic<uint64_t> builds{0};
 
@@ -116,9 +119,10 @@ private:
 		std::weak_ptr<const SharedPrimary> value;
 		std::string failed;	 // a FormatError a build met
 	};
-	std::shared_ptr<Slot> SlotOf(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings);
+	std::shared_ptr<Slot> SlotOf(uint64_t rowset, int32_t hbcolid, int32_t id, const std::string &data_ptr,
+								 bool strings);
 	std::mutex lock_;
-	std::map<std::tuple<uint64_t, int32_t, int32_t, bool>, std::shared_ptr<Slot>> slots_;
+	std::map<std::tuple<uint64_t, int32_t, int32_t, std::string, bool>, std::shared_ptr<Slot>> slots_;
 };
 
 class RowgroupReader {

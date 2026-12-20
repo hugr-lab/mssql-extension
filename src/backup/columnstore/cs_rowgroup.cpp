@@ -156,9 +156,9 @@ struct RowgroupReader::Column {
 };
 
 std::shared_ptr<PrimaryDictionaries::Slot> PrimaryDictionaries::SlotOf(uint64_t rowset, int32_t hbcolid, int32_t id,
-																	   bool strings) {
+																	   const std::string &data_ptr, bool strings) {
 	std::lock_guard<std::mutex> guard(lock_);
-	auto &slot = slots_[std::make_tuple(rowset, hbcolid, id, strings)];
+	auto &slot = slots_[std::make_tuple(rowset, hbcolid, id, data_ptr, strings)];
 	if (!slot) {
 		slot = std::make_shared<Slot>();
 	}
@@ -166,9 +166,9 @@ std::shared_ptr<PrimaryDictionaries::Slot> PrimaryDictionaries::SlotOf(uint64_t 
 }
 
 std::shared_ptr<const SharedPrimary> PrimaryDictionaries::Get(
-	uint64_t rowset, int32_t hbcolid, int32_t id, bool strings,
+	uint64_t rowset, int32_t hbcolid, int32_t id, const std::string &data_ptr, bool strings,
 	const std::function<std::shared_ptr<SharedPrimary>()> &build) {
-	const std::shared_ptr<Slot> slot = SlotOf(rowset, hbcolid, id, strings);
+	const std::shared_ptr<Slot> slot = SlotOf(rowset, hbcolid, id, data_ptr, strings);
 	std::lock_guard<std::mutex> guard(slot->lock);
 	if (!slot->failed.empty()) {
 		throw FormatError(slot->failed);  // refused once: not read again by every rowgroup after (the review of #750)
@@ -193,8 +193,9 @@ std::shared_ptr<const SharedPrimary> PrimaryDictionaries::Get(
 	return held;
 }
 
-bool PrimaryDictionaries::Holds(uint64_t rowset, int32_t hbcolid, int32_t id, bool strings) {
-	const std::shared_ptr<Slot> slot = SlotOf(rowset, hbcolid, id, strings);
+bool PrimaryDictionaries::Holds(uint64_t rowset, int32_t hbcolid, int32_t id, const std::string &data_ptr,
+								bool strings) {
+	const std::shared_ptr<Slot> slot = SlotOf(rowset, hbcolid, id, data_ptr, strings);
 	std::unique_lock<std::mutex> guard(slot->lock, std::try_to_lock);
 	// Being built: held once it is. Refused: Get throws its error, nothing to read for it.
 	return !guard.owns_lock() || !slot->value.expired() || !slot->failed.empty();
@@ -404,7 +405,7 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 			for (int32_t id : {s->primary_dictionary, s->secondary_dictionary}) {
 				const Dictionary *d = id >= 0 ? p.FindDictionary(s->hbcolid, id) : nullptr;
 				if (d && id == s->primary_dictionary && primaries_ &&
-					primaries_->Holds(p.columnstore, s->hbcolid, id, s->encoding == 3)) {
+					primaries_->Holds(p.columnstore, s->hbcolid, id, d->data_ptr, s->encoding == 3)) {
 					continue;  // a primary the statement's readers hold: not read again
 				}
 				if (d) {
@@ -551,27 +552,29 @@ RowgroupReader::RowgroupReader(const PageStore &store, const BootstrapTables &ta
 					if (!primaries_ || !primary_d) {
 						return false;
 					}
-					k.primary = primaries_->Get(p.columnstore, s->hbcolid, s->primary_dictionary, strings, [&]() {
-						auto shared = std::make_shared<SharedPrimary>();
-						const std::string blob =
-							read_blob(primary_d->data_ptr, primary_d->on_disk_size, primary_d->version,
-									  k.what + " dictionary " + std::to_string(s->primary_dictionary));
-						blobs_read++;
-						const auto *bytes = reinterpret_cast<const uint8_t *>(blob.data());
-						shared->last_id = primary_d->last_id;
-						if (strings) {
-							shared->strings.reset(new StringDictionary(bytes, blob.size(), uint64_t(1) << 31, k.what));
-							StringEntries alone(shared->strings.get(), nullptr, k.max_column, &store_, p.lob_unit,
-												k.what);
-							shared->column.reset(new DictionaryColumn(table_, col->column_id, forms, alone, true));
-						} else {
-							shared->values.reset(new ValueDictionary(bytes, blob.size(), k.what));
-							SegmentValues alone(*s, form, shared->values.get(), shared->last_id, nullptr, k.what);
-							shared->column.reset(new DictionaryColumn(table_, col->column_id, forms, alone));
-						}
-						shared->bytes = blob.size() + shared->column->DecodedBytes();
-						return shared;
-					});
+					k.primary = primaries_->Get(
+						p.columnstore, s->hbcolid, s->primary_dictionary, primary_d->data_ptr, strings, [&]() {
+							auto shared = std::make_shared<SharedPrimary>();
+							const std::string blob =
+								read_blob(primary_d->data_ptr, primary_d->on_disk_size, primary_d->version,
+										  k.what + " dictionary " + std::to_string(s->primary_dictionary));
+							blobs_read++;
+							const auto *bytes = reinterpret_cast<const uint8_t *>(blob.data());
+							shared->last_id = primary_d->last_id;
+							if (strings) {
+								shared->strings.reset(
+									new StringDictionary(bytes, blob.size(), uint64_t(1) << 31, k.what));
+								StringEntries alone(shared->strings.get(), nullptr, k.max_column, &store_, p.lob_unit,
+													k.what);
+								shared->column.reset(new DictionaryColumn(table_, col->column_id, forms, alone, true));
+							} else {
+								shared->values.reset(new ValueDictionary(bytes, blob.size(), k.what));
+								SegmentValues alone(*s, form, shared->values.get(), shared->last_id, nullptr, k.what);
+								shared->column.reset(new DictionaryColumn(table_, col->column_id, forms, alone));
+							}
+							shared->bytes = blob.size() + shared->column->DecodedBytes();
+							return shared;
+						});
 					held_bytes_ += k.primary->bytes;
 					return true;
 				};
