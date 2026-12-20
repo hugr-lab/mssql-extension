@@ -360,6 +360,8 @@ jobs:
         with:
           name: backup-oracle-duckdb
           path: cli
+      # An artifact keeps no file mode; every part runs the CLI.
+      - run: chmod +x cli/duckdb
       - name: mssql_backup_info against RESTORE, read through s3://
         if: ${{ matrix.part == 'reads' }}
         env:
@@ -376,7 +378,6 @@ jobs:
             2017) major=14 ;; 2019) major=15 ;; 2022) major=16 ;; 2025) major=17 ;;
             *) echo "::error::no major version known for SQL Server ${VERSION}: add it here"; exit 1 ;;
           esac
-          chmod +x cli/duckdb
           python3 -I test/backup/compare_info.py --duckdb cli/duckdb --require-done --expect-major "${major}" \
             "s3://${MSSQL_R2_BUCKET_NAME}/oracle/${{ needs.key.outputs.key }}/${VERSION}"
       # Spec 085 PR 2b: the sets with the server's own catalog beside them (catalog_golden.sql).
