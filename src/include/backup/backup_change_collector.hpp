@@ -13,6 +13,7 @@
 #include "backup/backup_changes_function.hpp"
 #include "backup/backup_opened.hpp"
 #include "backup/backup_scan_internal.hpp"
+#include "backup/backup_schema_changes.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -20,6 +21,7 @@
 
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,10 @@ namespace backup {
 constexpr const char *CHANGES_FUNCTION = "mssql_backup_table_changes";
 
 enum class ChangeKind : uint8_t { Insert, Delete, Preimage, Postimage };
+
+//! Spec 089 PR 1c (D3): why a row is removed, when its rowset is read whole -- a TRUNCATE emptied it, or a SWITCH OUT
+//! took it to another table (_mssql_cause); none for every other row.
+enum class ChangeCause : uint8_t { None, Truncate, SwitchOut };
 
 //! Which rows a call returns: every change, the rows an importer inserts (inserts and postimages), or
 //! those it deletes (deletes and preimages).
@@ -46,6 +52,10 @@ struct ChangeItem {
 	//! Its page's place among the collection's pages (ChangeCollector's work list, in page order): where a row
 	//! that moved is returned from once paired (PlacedChanges).
 	uint64_t work = 0;
+	ChangeCause cause = ChangeCause::None;
+	//! Spec 089 PR 1c: the postimage of a move (rid_moves := true, a row paired by its values with one of another
+	//! _mssql_rid): that row's _mssql_rid (_mssql_old_rid); empty for every other row.
+	std::string old_rid;
 };
 
 //! One state's side of the comparison: the table, read as the scan reads it (BuildPartition, RowId).
@@ -67,6 +77,8 @@ struct TableChangesBindData : public TableFunctionData {
 	//! them, compared past the older one's W; their catalog stages (OpenedBackup::Recovered), read at bind.
 	bool recovery = false;
 	std::shared_ptr<const RecoveredBackup> old_stage, new_stage;
+	//! Spec 089 PR 1c: `rid_moves :=` -- the changed rows paired by their values first, then by _mssql_rid.
+	bool rid_moves = false;
 	ChangeListing listing = ChangeListing::All;
 	const char *function = CHANGES_FUNCTION;  // ChangesFunction(listing)
 	TwoStates states;
@@ -95,6 +107,7 @@ struct TableChangesBindData : public TableFunctionData {
 		copy->recovery = recovery;
 		copy->old_stage = old_stage;
 		copy->new_stage = new_stage;
+		copy->rid_moves = rid_moves;
 		copy->listing = listing;
 		copy->function = function;
 		copy->states = states;
@@ -114,7 +127,8 @@ struct TableChangesBindData : public TableFunctionData {
 		return paths == other.paths && diff == other.diff && schema == other.schema && table == other.table &&
 			   same(start, other.start) && same(end, other.end) && strict_layout == other.strict_layout &&
 			   position == other.position && diff_position == other.diff_position && fuzzy == other.fuzzy &&
-			   forms == other.forms && recovery == other.recovery && listing == other.listing;
+			   forms == other.forms && recovery == other.recovery && rid_moves == other.rid_moves &&
+			   listing == other.listing;
 	}
 	//! Every EXECUTE binds again: the files are read at bind.
 	bool SupportStatementCache() const override {
@@ -184,8 +198,9 @@ struct CollectTask;
 //! (backup_change_collector.cpp).
 class ChangeCollector {
 public:
+	//! `whole`: spec 089 PR 1c (D3), the rowsets read whole (WholeRowsetsOf), by rowset id.
 	ChangeCollector(ClientContext &context, const TableChangesBindData &data, const ChangeSide &now,
-					const ChangeSide *before, CollectMemory &memory, bool sha256);
+					const ChangeSide *before, const WholeRowsets &whole, CollectMemory &memory, bool sha256);
 	~ChangeCollector();
 	ChangeCollector(const ChangeCollector &) = delete;
 	ChangeCollector &operator=(const ChangeCollector &) = delete;

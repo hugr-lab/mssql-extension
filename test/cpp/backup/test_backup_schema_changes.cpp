@@ -4,11 +4,15 @@
 // columns renamed, dropped, added, retyped and of another nullability, in DQ-49's order, and the views'
 // events with their definitions.
 
+#include <algorithm>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "backup/backup_bytes.hpp"
+#include "backup/backup_log_tail.hpp"
+#include "backup/backup_log_truncates.hpp"
 #include "backup/backup_schema_changes.hpp"
 
 using namespace duckdb::mssql::backup;
@@ -271,6 +275,57 @@ int main() {
 			  "owners from every object's models: the target a reload, the source left out of the report");
 	}
 	{
+		// Spec 089 PR 1c: a SWITCH OUT trades rowsets -- the target's empty one into the partition emptied. A rowset
+		// that held no rows switched in, its count 0 and no page in its units, is no reload (rows put in it since are
+		// on pages written since); one that held rows is.
+		CatalogModel old_model, new_model;
+		auto source = Table(30, "dbo", "source", 300, {Column(1, "id", "int", 56, false)});
+		auto out = Table(31, "dbo", "out", 310, {Column(1, "id", "int", 56, false)});
+		out.partitions[0].rows = 0;
+		out.units[0].unit.first_iam = PagePointer();  // nothing was ever put in it
+		out.units[0].unit.first_page = PagePointer();
+		old_model.tables.push_back(source);
+		old_model.tables.push_back(out);
+		auto source_now = Table(30, "dbo", "source", 310, {Column(1, "id", "int", 56, false)});
+		source_now.partitions[0].rows = 0;
+		new_model.tables.push_back(source_now);
+		new_model.tables.push_back(Table(31, "dbo", "out", 300, {Column(1, "id", "int", 56, false)}));
+		// A table TRUNCATEd and loaded again (its unit's first page another), beside it.
+		auto emptied = Table(32, "dbo", "emptied", 320, {Column(1, "id", "int", 56, false)});
+		old_model.tables.push_back(emptied);
+		emptied.units[0].unit.first_page.page = 999;
+		new_model.tables.push_back(emptied);
+		const auto changes = CompareCatalogs(old_model, new_model, false, DEFINITION);
+		const std::vector<std::string> want = {"partition_switched_out:source", "table_reload:out",
+											   "partition_switched_out:out", "table_truncated:emptied"};
+		Check(
+			Types(changes) == want,
+			"a switch out: the source switched out, not a reload (the empty rowset it took held no rows); the target a "
+			"reload");
+		if (Types(changes) != want) {
+			Print(changes);
+		}
+		// The rowsets the change listing reads whole (WholeRowsetsOf): the source's switched out, the truncated one.
+		const auto source_whole = WholeRowsetsOf(old_model.tables[0], new_model.tables[0], old_model, new_model);
+		Check(source_whole.switched_out == std::set<uint64_t>({300}) && source_whole.truncated.empty(),
+			  "the source's rowset switched out, read whole");
+		const auto emptied_whole = WholeRowsetsOf(old_model.tables[2], new_model.tables[2], old_model, new_model);
+		Check(emptied_whole.truncated == std::set<uint64_t>({320}) && emptied_whole.switched_out.empty(),
+			  "the truncated rowset, read whole on both sides");
+		const auto out_whole = WholeRowsetsOf(old_model.tables[1], new_model.tables[1], old_model, new_model);
+		Check(out_whole.switched_out == std::set<uint64_t>({310}) && out_whole.truncated.empty(),
+			  "the target's empty rowset, switched out to the source");
+		// sysrowsets' count is written lazily: a target whose copy counts no row but whose unit lists pages may have
+		// held rows -- the source a reload, the safe side.
+		old_model.tables[1].units[0].unit.first_iam.file = 1;
+		old_model.tables[1].units[0].unit.first_iam.page = 77;
+		const std::vector<std::string> stale = {"table_reload:source", "partition_switched_out:source",
+												"table_reload:out", "partition_switched_out:out",
+												"table_truncated:emptied"};
+		Check(Types(CompareCatalogs(old_model, new_model, false, DEFINITION)) == stale,
+			  "a switched-in rowset whose count is 0 and whose unit lists pages: a reload");
+	}
+	{
 		// A sliding window: p1 switched out to archive, MERGE at the low end, SPLIT at the top -- the
 		// partitions renumbered, which by number read as false switches (review).
 		auto partitioned = [](int32_t id, std::vector<std::pair<int32_t, uint64_t>> parts) {
@@ -392,7 +447,8 @@ int main() {
 		old_model.tables.push_back(columnstore(44, "cs_two", {{1, 1501, 100}, {2, 1502, 100}, {3, 1503, 100}}));
 		new_model.tables.push_back(columnstore(44, "cs_two", {{1, 1511, 100}, {2, 1512, 100}, {3, 1503, 100}}));
 		// A switch in from a table the older state has, beside a REBUILD: one reload, the table's (a SWITCH trades
-		// rowsets, so each side is switched in and out, as 085 reports it).
+		// rowsets, so each side is switched in and out, as 085 reports it). The source took the target's partition 2 in
+		// exchange, of no rows but pages listed (its segments' unit): it may have held rows, a reload (spec 089 PR 1c).
 		old_model.tables.push_back(columnstore(45, "cs_in_rebuilt", {{1, 1601, 100}, {2, 1602, 0}}));
 		old_model.tables.push_back(columnstore(46, "cs_in_source", {{1, 1606, 100}}));
 		new_model.tables.push_back(columnstore(45, "cs_in_rebuilt", {{1, 1611, 100}, {2, 1606, 100}}));
@@ -793,6 +849,358 @@ int main() {
 		Check(CompareCatalogs(old_model, new_model, true, DEFINITION, nullptr, nullptr, &old_indexes, &new_indexes)
 					  .size() == 4,
 			  "across a history break every table reloads, no key events");
+	}
+
+	{
+		// Spec 089 PR 1c (review of #823): the TRUNCATEs a log holds (TruncateScanner, LoggedTruncates) -- records laid
+		// out as measured with fn_dblog on 2017 to 2025.
+		std::vector<std::vector<uint8_t>> held;	 // the records' bytes, alive while scanned
+		auto record = [&held](uint32_t block, uint16_t slot, uint64_t transaction, uint8_t op, uint8_t context,
+							  uint16_t fixed) {
+			held.emplace_back(std::max<size_t>(fixed, 24), 0);
+			LogRecord r;
+			r.lsn.vlf = 1;
+			r.lsn.block = block;
+			r.lsn.slot = slot;
+			r.transaction = transaction;
+			r.op = op;
+			r.context = context;
+			r.fixed_length = fixed;
+			r.length = static_cast<uint16_t>(held.back().size());
+			r.bytes = held.back().data();
+			return r;
+		};
+		auto put32 = [](uint8_t *p, uint32_t v) {
+			for (int i = 0; i < 4; i++) {
+				p[i] = static_cast<uint8_t>(v >> (8 * i));
+			}
+		};
+		// LOP_HOBT_DDL ALTER_HOBT of rowset `index << 48 | object << 16 | part`.
+		auto altered = [&](uint32_t block, uint16_t slot, uint64_t transaction, uint32_t object) {
+			LogRecord r = record(block, slot, transaction, log_op::HOBT_DDL, 0, 36);
+			uint8_t *b = held.back().data();
+			put32(b + 24, object);
+			b[28] = 0x00;
+			b[29] = 0x01;  // index part 0x100
+			put32(b + 32, 2);
+			return r;
+		};
+		// A SET_BITS in an IAM context clearing an extent's bit (the value set, @52, 0) of unit `unit`.
+		auto freed = [&](uint32_t block, uint16_t slot, uint64_t transaction, uint64_t unit) {
+			LogRecord r = record(block, slot, transaction, log_op::SET_BITS, log_context::IAM, 54);
+			r.has_page = r.has_slot = true;
+			r.file = 1;
+			r.page = 263;
+			r.has_allocation_unit = true;
+			r.allocation_unit = unit;
+			return r;
+		};
+		auto marker = [&](uint32_t block, uint16_t slot, uint64_t transaction, uint8_t op) {
+			return record(block, slot, transaction, op, 0, 24);
+		};
+		const uint64_t rowset = (uint64_t(0x100) << 48) | (uint64_t(0x8e) << 16);
+		const uint64_t unit = 72057594053984256ULL;
+		Lsn last;
+		last.vlf = 1;
+		last.block = 1000;
+		TruncateScanner one(last);
+		// 0x10: a TRUNCATE (its extents freed, then its rowset altered), committed.
+		one.Add(marker(10, 1, 0x10, log_op::BEGIN_XACT));
+		one.Add(freed(10, 2, 0x10, unit));
+		one.Add(altered(10, 3, 0x10, 0x8e));
+		one.Add(altered(10, 4, 0x10, 0x8e));
+		one.Add(marker(10, 5, 0x10, log_op::COMMIT_XACT));
+		// 0x11: an ALTER COLUMN (the rowset altered alone); 0x12: a DELETE that frees extents (no HOBT_DDL); 0x13: a
+		// REBUILD (both, and the rowset's sysrowsets row deleted); 0x14: a TRUNCATE rolled back.
+		one.Add(marker(11, 1, 0x11, log_op::BEGIN_XACT));
+		one.Add(altered(11, 2, 0x11, 0x8f));
+		one.Add(marker(11, 3, 0x11, log_op::COMMIT_XACT));
+		one.Add(marker(12, 1, 0x12, log_op::BEGIN_XACT));
+		one.Add(freed(12, 2, 0x12, unit + 65536));
+		one.Add(marker(12, 3, 0x12, log_op::COMMIT_XACT));
+		one.Add(marker(13, 1, 0x13, log_op::BEGIN_XACT));
+		one.Add(freed(13, 2, 0x13, unit + 131072));
+		one.Add(altered(13, 3, 0x13, 0x90));
+		LogRecord dropped = record(13, 4, 0x13, log_op::DELETE_ROWS, 0, 48);
+		dropped.has_allocation_unit = true;
+		dropped.allocation_unit = 5ull << 16;  // sys.sysrowsets
+		one.Add(dropped);
+		one.Add(marker(13, 5, 0x13, log_op::COMMIT_XACT));
+		one.Add(marker(14, 1, 0x14, log_op::BEGIN_XACT));
+		one.Add(freed(14, 2, 0x14, unit + 196608));
+		one.Add(altered(14, 3, 0x14, 0x91));
+		one.Add(marker(14, 4, 0x14, log_op::ABORT_XACT));
+		// 0x15: a TRUNCATE open at LastLSN, its commit in the next log; 0x16: one committed past LastLSN (not the
+		// backup's).
+		one.Add(marker(15, 1, 0x15, log_op::BEGIN_XACT));
+		one.Add(freed(15, 2, 0x15, unit + 262144));
+		one.Add(altered(15, 3, 0x15, 0x92));
+		one.Add(marker(16, 1, 0x16, log_op::BEGIN_XACT));
+		one.Add(freed(16, 2, 0x16, unit + 327680));
+		one.Add(altered(16, 3, 0x16, 0x93));
+		one.Add(marker(1001, 1, 0x16, log_op::COMMIT_XACT));
+		const BackupTruncates first = one.Finish();
+		Check(first.transactions.size() == 3 && first.transactions.count(0x10) && first.transactions.count(0x15) &&
+				  first.transactions.count(0x16),
+			  "a log keeps a TRUNCATE committed with both kinds, and those open at its end; not an ALTER COLUMN, a "
+			  "DELETE, a REBUILD or one rolled back");
+		Check(first.transactions.at(0x10).rowsets == std::vector<uint64_t>({rowset}) &&
+				  first.transactions.at(0x10).units == std::vector<uint64_t>({unit}),
+			  "its rowset as HOBT_DDL names it (index << 48 | object << 16 | partition), its unit as the IAM record's");
+		TruncateScanner two{Lsn()};
+		two.Add(marker(2000, 1, 0x15, log_op::COMMIT_XACT));
+		const BackupTruncates second = two.Finish();
+		const auto merged = LoggedTruncates::Merge({&first, &second}, Lsn(), Lsn());
+		Check(merged.truncates.size() == 2, "merged: the TRUNCATE of one log, and the one its next log commits");
+		Lsn after;
+		after.vlf = 1;
+		after.block = 11;
+		Check(LoggedTruncates::Merge({&first, &second}, after, Lsn()).truncates.size() == 1,
+			  "one committed before the older state is not the step's");
+		CatalogTable table = Table(40, "dbo", "t", rowset, {Column(1, "id", "int", 56, false)});
+		table.units[0].unit.auid = unit;
+		Check(merged.Emptied(rowset, table), "the rowset whose unit it freed extents of, emptied");
+		table.units[0].unit.auid = unit + 1;
+		Check(!merged.Emptied(rowset, table), "not one whose units it did not free");
+		// WholeRowsetsOf and CompareCatalogs with the log's: a TRUNCATE whose reload took back its first page (the
+		// units as they were) read whole, and table_truncated.
+		CatalogModel old_model, new_model;
+		table.units[0].unit.auid = unit;
+		old_model.tables.push_back(table);
+		new_model.tables.push_back(table);
+		Check(WholeRowsetsOf(table, table, old_model, new_model).truncated.empty(),
+			  "without the log, the units say nothing of the TRUNCATE");
+		Check(WholeRowsetsOf(table, table, old_model, new_model, &merged).truncated == std::set<uint64_t>({rowset}),
+			  "with it, the rowset read whole");
+		Check(Types(CompareCatalogs(old_model, new_model, false, DEFINITION, nullptr, nullptr, nullptr, nullptr,
+									nullptr, &merged)) == std::vector<std::string>({"table_truncated:t"}),
+			  "and table_truncated");
+		// A rowset gone since (merged into another) that the log says a TRUNCATE emptied: read whole, no event.
+		CatalogModel merged_model;
+		CatalogTable moved = Table(40, "dbo", "t", rowset + 65536, {Column(1, "id", "int", 56, false)});
+		merged_model.tables.push_back(moved);
+		const auto gone = WholeRowsetsOf(table, moved, old_model, merged_model, &merged);
+		Check(gone.truncated == std::set<uint64_t>({rowset}), "a rowset gone that a TRUNCATE emptied, read whole");
+		// Review of #823: a sliding window -- the rowset switched out to a staging table, which is then truncated (the
+		// same rowset and units): its rows left by the switch, their cause switch_out.
+		CatalogTable staging = Table(41, "dbo", "staging", rowset, {Column(1, "id", "int", 56, false)});
+		staging.units[0].unit.auid = unit;
+		merged_model.tables.push_back(staging);
+		const auto switched = WholeRowsetsOf(table, moved, old_model, merged_model, &merged);
+		Check(switched.switched_out == std::set<uint64_t>({rowset}) && switched.truncated.empty(),
+			  "a rowset switched out, then truncated in its new table: switched out, not truncated");
+		// Review of #823: a transaction a log holds part of, no BEGIN in any log read (its start, and maybe the
+		// deletion that makes it a REBUILD, in a log not read): none.
+		TruncateScanner partial(last);
+		partial.Add(freed(20, 1, 0x20, unit));
+		partial.Add(altered(20, 2, 0x20, 0x8e));
+		partial.Add(marker(20, 3, 0x20, log_op::COMMIT_XACT));
+		const BackupTruncates part = partial.Finish();
+		Check(part.transactions.count(0x20) && LoggedTruncates::Merge({&part}, Lsn(), Lsn()).truncates.empty(),
+			  "a transaction no log read begins: none");
+		// A TRUNCATE rolled back to a savepoint, its transaction committed: the extents set again in compensation.
+		TruncateScanner savepoint(last);
+		savepoint.Add(marker(21, 1, 0x21, log_op::BEGIN_XACT));
+		savepoint.Add(freed(21, 2, 0x21, unit));
+		savepoint.Add(altered(21, 3, 0x21, 0x8e));
+		LogRecord regain = freed(21, 4, 0x21, unit);
+		held.back()[52] = 1;  // the value set: 1, an extent allocated again
+		regain.flags = LogRecord::COMPENSATION;
+		savepoint.Add(regain);
+		savepoint.Add(marker(21, 5, 0x21, log_op::COMMIT_XACT));
+		const BackupTruncates rolled = savepoint.Finish();
+		Check(LoggedTruncates::Merge({&rolled}, Lsn(), Lsn()).truncates.empty(),
+			  "a TRUNCATE rolled back to a savepoint: none");
+		// The step's bounds: a LastLSN is the record after its state's, so a commit at the older state's LastLSN is the
+		// step's and one at the newer state's is not.
+		Lsn commit;
+		commit.vlf = 1;
+		commit.block = 10;
+		commit.slot = 5;
+		Check(LoggedTruncates::Merge({&first}, commit, Lsn()).truncates.size() == 1,
+			  "a commit at the older state's LastLSN: the step's");
+		Check(LoggedTruncates::Merge({&first}, Lsn(), commit).truncates.empty(),
+			  "a commit at the newer state's LastLSN: not the step's");
+
+		// Second review of #823 (A): a transaction begun before a backup's end with nothing of a TRUNCATE yet, its
+		// TRUNCATE and commit in the next log -- an ETL transaction open across a log backup, or across the older
+		// state's own backup.
+		TruncateScanner begins(last);
+		begins.Add(marker(30, 1, 0x30, log_op::BEGIN_XACT));
+		const BackupTruncates begun_only = begins.Finish();
+		Check(begun_only.transactions.count(0x30) && begun_only.transactions.at(0x30).begun,
+			  "a transaction begun and open at LastLSN, no evidence yet: kept, its BEGIN read");
+		TruncateScanner ends{Lsn()};
+		ends.Add(freed(2001, 1, 0x30, unit));
+		ends.Add(altered(2001, 2, 0x30, 0x8e));
+		ends.Add(marker(2001, 3, 0x30, log_op::COMMIT_XACT));
+		const BackupTruncates ended = ends.Finish();
+		Check(LoggedTruncates::Merge({&begun_only, &ended}, Lsn(), Lsn()).truncates.size() == 1,
+			  "its TRUNCATE in the next log: the step's");
+		Check(LoggedTruncates::Merge({&ended}, Lsn(), Lsn()).truncates.empty(),
+			  "without the log holding its BEGIN: none");
+
+		// (C) A TRUNCATE rolled back to a savepoint, then a TRUNCATE again in the same transaction: the unit's last
+		// word is the second free.
+		TruncateScanner again(last);
+		again.Add(marker(31, 1, 0x31, log_op::BEGIN_XACT));
+		again.Add(freed(31, 2, 0x31, unit));
+		again.Add(altered(31, 3, 0x31, 0x8e));
+		LogRecord regained = freed(31, 4, 0x31, unit);
+		held.back()[52] = 1;
+		regained.flags = LogRecord::COMPENSATION;
+		again.Add(regained);
+		again.Add(freed(31, 5, 0x31, unit));
+		again.Add(altered(31, 6, 0x31, 0x8e));
+		again.Add(marker(31, 7, 0x31, log_op::COMMIT_XACT));
+		const BackupTruncates twice = again.Finish();
+		Check(LoggedTruncates::Merge({&twice}, Lsn(), Lsn()).truncates.size() == 1,
+			  "a TRUNCATE rolled back to a savepoint, then another: the second is one");
+		// Across two logs: freed in the first (open at its end), given back in the second, which commits: none; the
+		// logs in the order their LastLSNs come.
+		TruncateScanner open_free(last);
+		open_free.Add(marker(32, 1, 0x32, log_op::BEGIN_XACT));
+		open_free.Add(freed(32, 2, 0x32, unit));
+		open_free.Add(altered(32, 3, 0x32, 0x8e));
+		const BackupTruncates freed_first = open_free.Finish();
+		TruncateScanner given_back{Lsn()};
+		LogRecord regain_later = freed(2002, 1, 0x32, unit);
+		held.back()[52] = 1;
+		regain_later.flags = LogRecord::COMPENSATION;
+		given_back.Add(regain_later);
+		given_back.Add(marker(2002, 2, 0x32, log_op::COMMIT_XACT));
+		const BackupTruncates regain_second = given_back.Finish();
+		Check(LoggedTruncates::Merge({&freed_first, &regain_second}, Lsn(), Lsn()).truncates.empty(),
+			  "freed in one log, given back in the next: none");
+		// A compensation record clearing an extent's bit (an allocation rolled back to a savepoint) frees nothing.
+		TruncateScanner undone_allocation(last);
+		undone_allocation.Add(marker(33, 1, 0x33, log_op::BEGIN_XACT));
+		undone_allocation.Add(altered(33, 2, 0x33, 0x8e));
+		LogRecord cleared = freed(33, 3, 0x33, unit);
+		cleared.flags = LogRecord::COMPENSATION;
+		undone_allocation.Add(cleared);
+		undone_allocation.Add(marker(33, 4, 0x33, log_op::COMMIT_XACT));
+		const BackupTruncates allocation = undone_allocation.Finish();
+		Check(LoggedTruncates::Merge({&allocation}, Lsn(), Lsn()).truncates.empty(),
+			  "an ALTER COLUMN beside an allocation rolled back: none");
+
+		// (D) A REBUILD of one table and a TRUNCATE of another in one transaction: the rowset whose catalog rows it
+		// deletes is none, the other is one. A DELETE_ROWS as measured on the moves fixture's log: its row image
+		// element 0 (a primary record), sysrowsets' rowsetid at 4, sysallocunits' ownerid at 13.
+		auto deleted = [&](uint32_t block, uint16_t slot, uint64_t transaction, uint64_t catalog_unit,
+						   uint64_t dropped_rowset, uint64_t dropped_unit) {
+			const uint16_t fixed = 62;
+			const uint16_t row_length = catalog_unit == (5ull << 16) ? 57 : 73;
+			const size_t at = (fixed + 2 + 2 + 3) & ~size_t(3);
+			held.emplace_back(at + row_length, 0);
+			uint8_t *b = held.back().data();
+			b[fixed] = 1;  // one element
+			b[fixed + 2] = static_cast<uint8_t>(row_length);
+			uint8_t *row = b + at;
+			row[0] = 0x10;	// a primary record with a null bitmap
+			const size_t place = catalog_unit == (5ull << 16) ? 4 : 13;
+			for (int i = 0; i < 8; i++) {
+				row[place + i] = static_cast<uint8_t>(dropped_rowset >> (8 * i));
+				if (catalog_unit == (7ull << 16)) {
+					row[4 + i] = static_cast<uint8_t>(dropped_unit >> (8 * i));	 // sysallocunits' auid
+				}
+			}
+			LogRecord r;
+			r.lsn.vlf = 1;
+			r.lsn.block = block;
+			r.lsn.slot = slot;
+			r.transaction = transaction;
+			r.op = log_op::DELETE_ROWS;
+			r.fixed_length = fixed;
+			r.length = static_cast<uint16_t>(held.back().size());
+			r.bytes = b;
+			r.has_allocation_unit = true;
+			r.allocation_unit = catalog_unit;
+			return r;
+		};
+		const uint64_t rebuilt = (uint64_t(0x100) << 48) | (uint64_t(0x94) << 16);
+		TruncateScanner etl(last);
+		etl.Add(marker(34, 1, 0x34, log_op::BEGIN_XACT));
+		etl.Add(freed(34, 2, 0x34, unit + 393216));
+		etl.Add(altered(34, 3, 0x34, 0x94));
+		etl.Add(deleted(34, 4, 0x34, 5ull << 16, rebuilt, 0));
+		etl.Add(deleted(34, 5, 0x34, 7ull << 16, rebuilt, unit + 393216));
+		etl.Add(freed(34, 6, 0x34, unit));
+		etl.Add(altered(34, 7, 0x34, 0x8e));
+		etl.Add(marker(34, 8, 0x34, log_op::COMMIT_XACT));
+		// A REBUILD alone, its deletions read: none.
+		etl.Add(marker(35, 1, 0x35, log_op::BEGIN_XACT));
+		etl.Add(freed(35, 2, 0x35, unit + 393216));
+		etl.Add(altered(35, 3, 0x35, 0x94));
+		etl.Add(deleted(35, 4, 0x35, 7ull << 16, rebuilt, unit + 393216));
+		etl.Add(marker(35, 5, 0x35, log_op::COMMIT_XACT));
+		const BackupTruncates batch = etl.Finish();
+		Check(batch.transactions.count(0x34) && !batch.transactions.count(0x35),
+			  "a REBUILD and a TRUNCATE in one transaction kept; a REBUILD alone not");
+		const auto etl_merged = LoggedTruncates::Merge({&batch}, Lsn(), Lsn());
+		Check(etl_merged.truncates.size() == 1 && etl_merged.truncates[0].rowsets == std::vector<uint64_t>({rowset}) &&
+				  etl_merged.truncates[0].units == std::vector<uint64_t>({unit}),
+			  "its TRUNCATE's rowset and unit, not the rebuilt one's (the unit it drops)");
+		Check(etl_merged.Emptied(rowset, table), "the truncated table emptied");
+		CatalogTable rebuilt_table = Table(42, "dbo", "r", rebuilt, {Column(1, "id", "int", 56, false)});
+		rebuilt_table.units[0].unit.auid = unit + 393216;
+		Check(!etl_merged.Emptied(rebuilt, rebuilt_table), "the rebuilt one not");
+
+		// Second review of #823 (finding 1 of the agent review): parts of one transaction from logs that leave a gap
+		// between them -- a full's tail and a differential's that starts later, a log backup missing -- are not put
+		// together: what lies in the gap (a rollback to a savepoint, a REBUILD's deletion) is not read.
+		Lsn upto_gap;
+		upto_gap.vlf = 1;
+		upto_gap.block = 40;
+		TruncateScanner before_gap{Lsn(), upto_gap};
+		before_gap.Add(marker(36, 1, 0x36, log_op::BEGIN_XACT));
+		before_gap.Add(freed(36, 2, 0x36, unit));
+		before_gap.Add(altered(36, 3, 0x36, 0x8e));
+		const BackupTruncates gap_first = before_gap.Finish();
+		auto commit_from = [&](uint32_t from_block) {
+			Lsn from;
+			from.vlf = 1;
+			from.block = from_block;
+			TruncateScanner after_gap{from, Lsn()};
+			after_gap.Add(marker(2003, 1, 0x36, log_op::COMMIT_XACT));
+			return after_gap.Finish();
+		};
+		const BackupTruncates gapped = commit_from(50);
+		const BackupTruncates joined_on = commit_from(40);
+		Check(LoggedTruncates::Merge({&gap_first, &gapped}, Lsn(), Lsn()).truncates.empty(),
+			  "a transaction's parts across a gap in the logs read: none");
+		Check(LoggedTruncates::Merge({&gap_first, &joined_on}, Lsn(), Lsn()).truncates.size() == 1,
+			  "the same parts from logs that meet: one");
+		// A log holding the transaction whole -- its TRUNCATE rolled back to a savepoint -- refuses it; two other logs
+		// that each hold a part of it (a full's tail with its BEGIN and free, a later tail with its commit) do not
+		// make it one.
+		TruncateScanner whole_log{Lsn()};
+		whole_log.Add(marker(37, 1, 0x37, log_op::BEGIN_XACT));
+		whole_log.Add(freed(37, 2, 0x37, unit));
+		whole_log.Add(altered(37, 3, 0x37, 0x8e));
+		LogRecord rolled_back = freed(37, 4, 0x37, unit);
+		held.back()[52] = 1;
+		rolled_back.flags = LogRecord::COMPENSATION;
+		whole_log.Add(rolled_back);
+		whole_log.Add(marker(2004, 1, 0x37, log_op::COMMIT_XACT));
+		const BackupTruncates seen_whole = whole_log.Finish();
+		Check(std::find(seen_whole.refused.begin(), seen_whole.refused.end(), 0x37) != seen_whole.refused.end(),
+			  "a log holding it whole keeps its refusal");
+		Lsn tail_end;
+		tail_end.vlf = 1;
+		tail_end.block = 38;
+		TruncateScanner head_part{Lsn(), tail_end};
+		head_part.Add(marker(37, 1, 0x37, log_op::BEGIN_XACT));
+		head_part.Add(freed(37, 2, 0x37, unit));
+		head_part.Add(altered(37, 3, 0x37, 0x8e));
+		const BackupTruncates head = head_part.Finish();
+		TruncateScanner commit_part{Lsn(), Lsn()};
+		commit_part.Add(marker(2004, 1, 0x37, log_op::COMMIT_XACT));
+		const BackupTruncates tail_part = commit_part.Finish();
+		Check(LoggedTruncates::Merge({&head, &tail_part}, Lsn(), Lsn()).truncates.size() == 1,
+			  "two parts alone (the rollback in neither) read as one");
+		Check(LoggedTruncates::Merge({&head, &seen_whole, &tail_part}, Lsn(), Lsn()).truncates.empty(),
+			  "with the log that holds it whole: none");
 	}
 
 	if (failures) {

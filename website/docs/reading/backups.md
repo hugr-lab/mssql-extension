@@ -995,7 +995,7 @@ FROM mssql_backup_schema_changes('/backups/sales_full.bak', diff := '/backups/sa
 | `table_created`, `table_dropped`, `table_renamed` | as they say |
 | `table_truncated` | `TRUNCATE` (the partition's pages all freed: its allocation starts anew, or not at all; a `DELETE` of every row or a shrink is no truncation), with the `partitions` concerned |
 | `partition_switched_out` | a partition's rows moved to another table that the newer state still has (a sliding window's `SWITCH OUT`), by its old partition number |
-| `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table (its pages are not rewritten, so they cannot be told apart by their LSNs), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
+| `table_reload` | the table is to be read whole: recreated under a new object id, a partition switched in from another table where it held rows or pages (its pages are not rewritten, so they cannot be told apart by their LSNs; the empty partition a `SWITCH OUT` trades back to the table it empties is none: rows put in it since are on pages written since), a clustered columnstore rebuilt (its rows' keys hold their rowset, which a `REBUILD` replaces; `partitions` then names the rebuilt partitions by the newer state's numbers where it can tell them, NULL where it cannot), a table made a clustered columnstore or no longer one, or the database restored or recreated between the two states (`reason` says which) |
 | `column_added`, `column_dropped`, `column_renamed`, `column_type_changed`, `column_nullability_changed` | with the old and new name, type and nullability |
 | `table_key_changed` | the key an import matches the table's rows by (`mssql_backup_indexes`' `is_row_key`, spec 089 D4) is on other columns in the newer state, or one of its columns has another type (the values an import holds may no longer match). `keys := MAP {object_id: [column ids]}` (the older state's object ids) gives the key an importer already matches a table by: that key is kept while a usable unique index of the newer state is on exactly its columns, though another index would be picked first there (a unique index made again, one added, a unique clustered index added beside the primary key), and the event comes only when it is no longer a key -- the newer state's pick is then the new key; an empty list (a table matched by `_mssql_rid`) has the event while the newer state has a key. `key_columns` and `old_key_columns` list the key's columns in key order, each its `column_id`, `name` and `duckdb_name` (the name the scan reads it under) -- an empty list for a table with none, NULL for every other event and for a state whose index rows a copy taken under writes holds twice (its key not judged) -- and `reason` says which index each key is. A key re-created on the same columns, or a key column renamed, is none. A table reloaded (`table_reload`) re-picks its key anyway: one recreated under a new object id, or across a history break, has no key event |
 | `view_created`, `view_dropped`, `view_renamed`, `view_definition_changed`, `view_indexed`, `view_unindexed` | with the old and new T-SQL, which the lake keeps though it cannot run it |
@@ -1058,10 +1058,48 @@ FROM mssql_backup_table_deletions('b', 'dbo', 'orders', start_version := TIMESTA
 
 Each row is `change_type` (`insert`, `delete`, `update_preimage`, `update_postimage`), then the
 table's columns in the newer state's schema (a column the older state did not have is NULL in its rows,
-one it dropped is gone), then `_mssql_rid`: the row's key, a clustered table's key or a heap row's place.
-A heap row forwarded to another page keeps its `_mssql_rid` (its place before it moved); a heap row a
-shrink or a rebuild moved has a new place, so it reads as a delete and an insert, as does a row deleted
-and inserted again. A clustered table's rows keep theirs wherever they move.
+one it dropped is gone), then `_mssql_rid`: the row's key, a clustered table's key or a heap row's place;
+then `_mssql_old_rid` and `_mssql_cause` (below). A heap row forwarded to another page keeps its
+`_mssql_rid` (its place before it moved); a heap row a shrink or a rebuild moved has a new place, so it
+reads as a delete and an insert, as does a row deleted and inserted again. A clustered table's rows keep
+theirs wherever they move.
+
+`rid_moves := true` pairs the changed rows by their values first, then by `_mssql_rid`, so a row that only
+moved -- a heap `REBUILD`, a shrink, a `SPLIT` moving a partition's rows -- is one change, not a delete and an
+insert: an `update_preimage` at its older place and an `update_postimage` at its newer, whose
+`_mssql_old_rid` names the older (NULL on every other row). That is what a table with no key is matched by.
+The values are compared whatever holds them: in row or off row, compressed or not. A row both moved and
+changed is still a delete and an insert, and identical rows pair any with any (the same rows). A row deleted
+while another is updated to its values pairs as a move of the deleted one, and the other's old values are
+the delete. It costs more than the pairing by place: every changed row's values are decoded, its values
+stored off row read whole, and the rows kept by their values' digests before they are paired, in partitions
+and sorts DuckDB writes to its `temp_directory` past `memory_limit` (or `operator_memory_limit`), so a table
+of many identical rows rebuilt is paired without holding a value's rows. The values are compared as their type stores
+them, so rows whose column was widened (`int` to `bigint`) and then moved by a `REBUILD` in the same step pair as
+deletes and inserts. A table keyed by a unique clustered
+index pays nothing for it: equal values there are one key, so no row moves to another, and its listing is the one
+without `rid_moves`:
+
+```sql
+FROM b.table_changes('dbo', 'events_heap', start_version := 41, end_version := 42, rid_moves := true);
+```
+
+A partition a `TRUNCATE` emptied, or a `SWITCH OUT` took to another table (the rule `schema_changes` reports
+`table_truncated` and `partition_switched_out` by), is read whole: every row it had is a `delete` whose
+`_mssql_cause` is `truncate` or `switch_out`, every row a truncated one has since an `insert`, and none of
+them is paired with another row, though a reload may take the pages the `TRUNCATE` freed. A partition
+switched out to a table since dropped is plain deletes. One case the catalog cannot tell: a small table
+truncated and loaded again whose reload takes back the very page it started on (its first page, its rowset
+and its row count all as before) reads as rows deleted and inserted in place -- no `table_truncated`, the
+rows paired by place. Whether a reload takes that page is the server's allocation; on the SQL Server 2025 test
+backups it did. This holds unless the history holds the log backups between the two
+states: the `TRUNCATE` is then read from the log, and the partition is read whole as any other truncated one.
+Every listing between two versions (`schema_changes`, `changed_tables`, `table_changes`) reads those logs for
+this: one pass over their bytes, local or remote, each backup's log once while it stays in the cache -- what was
+found is kept with it, and so is a log that could not be read whole, with a warning in DuckDB's log (a TDE
+database's log is read under its key, and without the secret for it the listing is refused); a `DESCRIBE` reads
+none. A `TRUNCATE` of a table past 128 extents gives it new allocation units, which
+tell it without the log.
 
 Under `recovery := true` (else an attached backup's `recovery` option) both states are read as
 `RESTORE … WITH RECOVERY` leaves them ([above](#reading-a-table-as-restore-gives-it)): a transaction open at
@@ -1081,7 +1119,9 @@ began (their LSN not below its FirstLSN or CheckpointLSN, whichever is lower) --
 when it lies over the older state's full; every page's header otherwise (two fulls, or a full after a
 differential) -- each with its older version; and the older state's pages the table no longer has. On a page the two versions share, a record whose bytes lie unchanged at the
 same place is the same row, unchanged, and is passed over; the others are paired by `_mssql_rid` and
-compared as stored. A value stored off row changed in place rewrites only its LOB pages, not its row's
+compared as stored -- or by their values when the two states lay their records out differently (a `REBUILD`
+that drops a dropped column's bytes, `ROW` or `PAGE` compression, an `ALTER COLUMN`'s rewrite), so a rebuilt
+table's rows are not listed as updates of the same values. A value stored off row changed in place rewrites only its LOB pages, not its row's
 page (measured on SQL Server 2022): when a table's LOB pages changed, its rows' value trees are walked
 (their leaves not read) and a row whose tree touches a changed page has its two versions' values
 compared by their digests. A created table, or one to reload (see `schema_changes`), gives all its rows as

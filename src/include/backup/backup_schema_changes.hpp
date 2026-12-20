@@ -12,9 +12,11 @@
 
 #include "backup/backup_catalog_model.hpp"
 #include "backup/backup_indexes.hpp"
+#include "backup/backup_log_truncates.hpp"
 
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -94,13 +96,28 @@ using ViewDefinition = std::function<std::string(bool old_state, const CatalogVi
 //! index rows the copy holds twice is not judged: one such state is an event with that side unknown, both none --
 //! but the older state's key is known when `kept_keys` gives it. A table reloaded under a new object id, and every
 //! table across a history break, has no key event: a reload re-picks its key anyway.
+//! `logged` (spec 089 PR 1c, review of #823): the TRUNCATEs the logs between the states hold (LoggedTruncates); a
+//! rowset both states hold that one of them emptied is `table_truncated` whatever its units say (a reload that took
+//! back the first page the TRUNCATE freed leaves them as they were).
 std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const CatalogModel &new_model,
 										  bool history_break, const ViewDefinition &definition,
 										  const CatalogModel *old_owners = nullptr,
 										  const CatalogModel *new_owners = nullptr,
 										  const IndexCatalog *old_indexes = nullptr,
 										  const IndexCatalog *new_indexes = nullptr,
-										  const KeptKeys *kept_keys = nullptr);
+										  const KeptKeys *kept_keys = nullptr, const LoggedTruncates *logged = nullptr);
+
+//! Spec 089 PR 1c (D3): a table's rowsets its change listing reads whole, by rowset id, by the rule CompareCatalogs
+//! reports table_truncated and partition_switched_out by -- a rowset both states hold whose units a TRUNCATE started
+//! anew (its older rows deleted, its newer ones inserted, none paired with another: a reload may take the freed pages),
+//! and one of the older state's that another table holds in the newer (a SWITCH OUT: its rows deleted). The owners from
+//! `old_whole` / `new_whole`, the states' whole models (a switch to a table an ATTACH's filters leave out is one too).
+struct WholeRowsets {
+	std::set<uint64_t> truncated;
+	std::set<uint64_t> switched_out;
+};
+WholeRowsets WholeRowsetsOf(const CatalogTable &old_table, const CatalogTable &new_table, const CatalogModel &old_whole,
+							const CatalogModel &new_whole, const LoggedTruncates *logged = nullptr);
 
 }  // namespace backup
 }  // namespace mssql

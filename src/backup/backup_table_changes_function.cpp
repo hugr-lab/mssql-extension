@@ -141,6 +141,9 @@ void ReadChangesArguments(ClientContext &context, TableChangesBindData &data, Ta
 			data.start = kv.second;
 		} else if (kv.first == "end_version") {
 			data.end = kv.second;
+		} else if (kv.first == "rid_moves") {
+			// Spec 089 PR 1c; NULL (an attached catalog's table_changes() passes it unset) is false.
+			data.rid_moves = !kv.second.IsNull() && kv.second.GetValue<bool>();
 		}
 	}
 	if (!data.diff.empty() && (!data.start.IsNull() || !data.end.IsNull())) {
@@ -387,6 +390,11 @@ unique_ptr<FunctionData> TableChangesBind(ClientContext &context, TableFunctionB
 	}
 	names.emplace_back("_mssql_rid");
 	return_types.push_back(LogicalType::BLOB);
+	// Spec 089 PR 1c: a move's older rid (rid_moves), and why a row of a rowset read whole is removed.
+	names.emplace_back("_mssql_old_rid");
+	return_types.push_back(LogicalType::BLOB);
+	names.emplace_back("_mssql_cause");
+	return_types.push_back(LogicalType::VARCHAR);
 	return std::move(data);
 }
 
@@ -428,10 +436,22 @@ unique_ptr<GlobalTableFunctionState> TableChangesInit(ClientContext &context, Ta
 			state->old_side =
 				make_uniq<ChangeSide>(MakeSide(data.states.old_catalog, *data.old_table, data.old_stage, old_own));
 		}
+		// Spec 089 PR 1c (D3): the rowsets read whole, their owners in the whole models (a switch out to a table an
+		// ATTACH's filters leave out is one too), as schema_changes reports them; the TRUNCATEs the logs between the
+		// states hold read here, not at bind (second review of #823: a DESCRIBE reads no log).
+		WholeRowsets whole;
+		if (old_read) {
+			const CatalogModel &old_whole =
+				data.states.old_whole ? *data.states.old_whole : data.states.old_catalog->Model();
+			const CatalogModel &new_whole =
+				data.states.new_whole ? *data.states.new_whole : data.states.new_catalog->Model();
+			const auto truncates = ReadLoggedTruncates(context, data.states, data.function);
+			whole = WholeRowsetsOf(*data.old_table, *data.new_table, old_whole, new_whole, truncates.get());
+		}
 		state->memory = make_uniq<CollectMemory>(BufferManager::GetBufferManager(context), data.function);
 		const bool sha256 = StringUtil::CIEquals(MSSQLSettingString(context, "mssql_backup_change_hash"), "sha256");
-		state->collector =
-			make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), *state->memory, sha256);
+		state->collector = make_uniq<ChangeCollector>(context, data, *state->new_side, state->old_side.get(), whole,
+													  *state->memory, sha256);
 	} catch (FormatError &e) {
 		ThrowChangesError(context, data, e, state.get());
 	}
@@ -773,16 +793,48 @@ void CastOldValues(ClientContext &context, const TableChangesBindData &data, Tab
 	}
 }
 
-//! The chunk's change kinds (column 0) and _mssql_rid values (the last column).
-void WriteKindsAndRids(const TableChangesBindData &data, DataChunk &output, const std::vector<ChangeKind> &kinds,
-					   const std::vector<std::string> &rids, idx_t count) {
+//! The name _mssql_cause gives `cause`, or null for none.
+const char *CauseName(ChangeCause cause) {
+	switch (cause) {
+	case ChangeCause::Truncate:
+		return "truncate";
+	case ChangeCause::SwitchOut:
+		return "switch_out";
+	default:
+		return nullptr;
+	}
+}
+
+//! The chunk's change kinds (column 0), then after the table's columns its _mssql_rid, _mssql_old_rid and _mssql_cause
+//! values, from the items staged (`items`, in the chunk's order).
+void WriteKindsAndRids(const TableChangesBindData &data, DataChunk &output,
+					   const std::vector<const ChangeItem *> &items, const std::vector<std::string> &rids,
+					   idx_t count) {
 	Vector &kind_vector = output.data[0];
-	Vector &rid_vector = output.data[1 + data.columns.types.size()];
+	const idx_t rid_column = 1 + data.columns.types.size();
+	Vector &rid_vector = output.data[rid_column];
+	Vector &old_rid_vector = output.data[rid_column + 1];
+	Vector &cause_vector = output.data[rid_column + 2];
 	auto *kind_out = FlatVector::GetDataMutable<string_t>(kind_vector);
 	auto *rid_out = FlatVector::GetDataMutable<string_t>(rid_vector);
+	auto *old_rid_out = FlatVector::GetDataMutable<string_t>(old_rid_vector);
+	auto &old_rid_valid = FlatVector::ValidityMutable(old_rid_vector);
+	auto *cause_out = FlatVector::GetDataMutable<string_t>(cause_vector);
+	auto &cause_valid = FlatVector::ValidityMutable(cause_vector);
 	for (idx_t i = 0; i < count; i++) {
-		kind_out[i] = StringVector::AddString(kind_vector, ChangeName(kinds[i]));
+		kind_out[i] = StringVector::AddString(kind_vector, ChangeName(items[i]->kind));
 		rid_out[i] = StringVector::AddStringOrBlob(rid_vector, rids[i]);
+		if (items[i]->old_rid.empty()) {
+			old_rid_valid.SetInvalid(i);
+		} else {
+			old_rid_out[i] = StringVector::AddStringOrBlob(old_rid_vector, items[i]->old_rid);
+		}
+		const char *cause = CauseName(items[i]->cause);
+		if (cause) {
+			cause_out[i] = StringVector::AddString(cause_vector, cause);
+		} else {
+			cause_valid.SetInvalid(i);
+		}
 	}
 }
 
@@ -806,7 +858,7 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	stager.BeginChunk(ChangeTargets(data, local, output, old_side));
 	ChangeRowReader reader(side, cursor, layout, NeededForChanges(stager, cursor));
 	std::vector<std::string> rids;
-	std::vector<ChangeKind> kinds;
+	std::vector<const ChangeItem *> staged;
 	size_t i = begin;
 	for (; i < end && !stager.Full(); i++) {
 		const ChangeItem &item = local.queue[i];
@@ -819,7 +871,7 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 		}
 		stager.Append(row);
 		rids.push_back(RowId(side.data, cursor, row, at));
-		kinds.push_back(item.kind);
+		staged.push_back(&item);
 	}
 	local.pos = i;
 	const idx_t count = stager.Count();
@@ -828,7 +880,7 @@ void StageChanges(ClientContext &context, const TableChangesBindData &data, Tabl
 	if (old_side) {
 		CastOldValues(context, data, local, output, count);
 	}
-	WriteKindsAndRids(data, output, kinds, rids, count);
+	WriteKindsAndRids(data, output, staged, rids, count);
 	output.SetChildCardinality(count);
 }
 
@@ -879,6 +931,8 @@ TableFunction MakeTableChangesFunction(const char *name, const LogicalType &path
 	AddLayoutParameter(f);
 	AddFuzzyParameter(f);
 	AddRecoveryParameter(f);  // spec 089 D2
+	// Spec 089 PR 1c: the changed rows paired by their values first, then by _mssql_rid.
+	f.GetSignature().AddKeywordOnly("rid_moves", LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 	// Spec 093 T8 / T8c: as mssql_backup_scan's.
 	f.GetSignature().AddKeywordOnly("geometry_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 	f.GetSignature().AddKeywordOnly("datetime2_7_as", LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
@@ -898,11 +952,20 @@ void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<L
 		{"mssql_backup_table_changes", TableChangesAllBind,
 		 "The row changes of a table between two states of a SQL Server backup history, as DuckLake's "
 		 "table_changes names them: change_type insert, delete, update_preimage, update_postimage, then the "
-		 "table's columns in the newer state's schema and _mssql_rid (the row's key: a clustered table's key, a "
-		 "heap row's place). The newer state's pages written since the older state are read with their older "
-		 "versions (a differential's own pages when it lies over the older state's full), and the older state's "
-		 "pages the table no longer has; rows paired by _mssql_rid and compared as stored; when LOB pages changed, "
-		 "every row's value tree is walked too. A created or reloaded table: its rows inserted. The states as "
+		 "table's columns in the newer state's schema, _mssql_rid (the row's key: a clustered table's key, a "
+		 "heap row's place), _mssql_old_rid and _mssql_cause. The newer state's pages written since the older state "
+		 "are read with their older versions (a differential's own pages when it lies over the older state's full), "
+		 "and the older state's pages the table no longer has; rows paired by _mssql_rid and compared as stored (by "
+		 "their values when the two states lay records out differently: a REBUILD, ROW or PAGE compression); when LOB "
+		 "pages changed, every row's value tree is walked too. rid_moves := true pairs the changed rows by their "
+		 "values "
+		 "first, then by _mssql_rid: a row a REBUILD or a shrink moved is an update_preimage at its older rid and an "
+		 "update_postimage whose _mssql_old_rid names it; each value's rows streamed through DuckDB's sort, "
+		 "which spills past the operator budget. A rowset a TRUNCATE emptied or a SWITCH OUT took is read "
+		 "whole: its older rows deleted, _mssql_cause 'truncate' or 'switch_out', a truncated one's newer rows "
+		 "inserted, none paired with another row; where the history holds the log between the states, a TRUNCATE "
+		 "is read from it too (one whose reload took back the page it freed leaves the catalog as it was). A "
+		 "created or reloaded table: its rows inserted. The states as "
 		 "mssql_backup_schema_changes takes them. Under recovery := true (else an attached backup's ATTACH option) "
 		 "both states as RESTORE ... WITH RECOVERY leaves them, the pages written past the older one's watermark "
 		 "compared (the lower of its LastLSN and its oldest open transaction's BEGIN); a table recovery does not cover "
@@ -925,7 +988,9 @@ void RegisterBackupTableChangesFunctions(ExtensionLoader &loader, const vector<L
 			 {std::string("FROM ") + c.name +
 				  "('bk', 'dbo', 'orders', start_version := 41, end_version := 42, recovery := true)",
 			  std::string("FROM ") + c.name +
-				  "('/backups/sales_full.bak', 'dbo', 'orders', diff := '/backups/sales_diff.bak')"},
+				  "('/backups/sales_full.bak', 'dbo', 'orders', diff := '/backups/sales_diff.bak')",
+			  std::string("FROM ") + c.name +
+				  "('bk', 'dbo', 'events_heap', start_version := 41, end_version := 42, rid_moves := true)"},
 			 {"backup"}});
 	}
 }

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "backup/backup_indexes.hpp"
+#include "backup/backup_log_truncates.hpp"
 #include "backup/backup_opened.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -61,6 +62,19 @@ struct TwoStates {
 	std::shared_ptr<const CatalogModel> old_whole, new_whole;
 	//! The pages the step wrote, when the pair knows them (WrittenPages); none between data versions.
 	std::shared_ptr<const WrittenPages> written;
+	//! Spec 089 PR 1c (review of #823): the backups whose logs the TRUNCATEs between the states are read from
+	//! (ReadLoggedTruncates) -- a history's of the newer state's database and recovery fork whose LSNs reach the older
+	//! state's LastLSN and begin before the newer state's (the older state's own backup, whose tail holds the BEGIN of
+	//! a transaction open at its end; the log backups between them and the one holding the newer state's end; the later
+	//! data backups' tails), or diff :='s --, in the order their LastLSNs come; and the strict_layout they are opened
+	//! under, the one the states' backups were (an attached backup's, else the call's).
+	struct LoggedSet {
+		std::vector<std::string> paths;
+		uint32_t position = 1;
+		Lsn last;
+	};
+	std::vector<LoggedSet> logged_sets;
+	int8_t logged_layout = -1;
 };
 //! `open_same`: when the bounds are one state, open it (table_changes names its columns by it);
 //! schema_changes, which returns no rows then, opens nothing.
@@ -73,6 +87,13 @@ TwoStates OpenTwoStates(ClientContext &context, const std::vector<std::string> &
 						const char *function, bool open_same, bool recovery, int8_t strict_layout = -1,
 						uint32_t position = 1, uint32_t diff_position = 1, bool position_given = false,
 						bool diff_position_given = false);
+//! Spec 089 PR 1c (review of #823): the TRUNCATEs committed between the two states that `states.logged_sets` hold
+//! (LoggedTruncates), each backup's log streamed once (its records, a cursor's blocks and what the scan holds reserved
+//! with DuckDB) and its result kept beside its entry in the opened-file cache -- an unreadable log's too (a TDE log,
+//! one not whole: none, with a WARNING). None across a history break, nor for one state. At init, not at bind (second
+//! review of #823: a DESCRIBE reads no log).
+std::shared_ptr<const LoggedTruncates> ReadLoggedTruncates(ClientContext &context, const TwoStates &states,
+														   const char *function);
 
 }  // namespace backup
 }  // namespace mssql

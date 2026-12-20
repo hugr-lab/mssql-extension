@@ -48,12 +48,30 @@ SchemaChange TableChange(const std::string &type, const CatalogTable *now, const
 	return c;
 }
 
-//! Every rowset of a model's tables, and the object it belongs to.
-std::map<uint64_t, int32_t> RowsetOwners(const CatalogModel &model) {
-	std::map<uint64_t, int32_t> owners;
+//! A rowset's owner in one state: the object, and whether the rowset holds rows there.
+struct RowsetOwner {
+	int32_t object_id = 0;
+	bool holds_rows = false;
+};
+using RowsetOwnerMap = std::map<uint64_t, RowsetOwner>;
+
+bool HoldsRows(const CatalogTable &table, const CatalogPartition &p);
+
+//! Every rowset of a model's tables: the object it belongs to, and whether it may hold rows there -- its count
+//! (HoldsRows), or any page of its units: sysrowsets' count is written lazily, so a copy can say 0 of a rowset that
+//! holds rows; a rowset nothing was put in has no IAM chain and no first page (a SWITCH OUT's empty target).
+RowsetOwnerMap RowsetOwners(const CatalogModel &model) {
+	RowsetOwnerMap owners;
 	for (const auto &t : model.tables) {
 		for (const auto &p : t.partitions) {
-			owners[p.rowset_id] = t.object_id;
+			RowsetOwner &o = owners[p.rowset_id];
+			o.object_id = t.object_id;
+			o.holds_rows = HoldsRows(t, p);
+			for (const auto &u : t.units) {
+				if (u.unit.owner_id == p.rowset_id && (!u.unit.first_iam.IsNull() || !u.unit.first_page.IsNull())) {
+					o.holds_rows = true;
+				}
+			}
 		}
 	}
 	return owners;
@@ -98,17 +116,22 @@ bool Truncated(const CatalogTable &old_table, const CatalogTable &new_table, uin
 //! -- a MERGE or SPLIT renumbers partitions, a rowset is the partition's data (review: by number, a
 //! sliding window read as false switches):
 //! - a rowset kept that was truncated (Truncated: one of its units' IAM chain gone, or its first page
-//!   another): `truncated`;
-//! - a new rowset that was another table's in the old state: switched in, its pages unwritten since, so
-//!   their LSNs say nothing of the rows -- a reload;
+//!   another; or, spec 089 PR 1c, `logged` says a TRUNCATE between the states emptied it -- a reload that took back
+//!   the first page it freed leaves the units as they were): `truncated`;
+//! - a new rowset that was another table's in the old state and may have held rows there (RowsetOwners): switched
+//!   in, its pages unwritten since, so their LSNs say nothing of the rows -- a reload. One that held none there, no
+//!   count and no page, is not (spec 089 PR 1c): a SWITCH OUT swaps its target's empty rowset into the partition it
+//!   empties, and rows put in it since are on pages written since, which the row changes see;
 //! - an old rowset that is another table's now: switched out, reported by its old partition number;
 //! - a new rowset otherwise (a rebuild, a split, the empty partition a switch leaves), or an old one gone
 //!   (rebuilt, merged, or switched out to a table since dropped): written pages, which the row changes
-//!   see -- no event;
+//!   see -- no event; but one `logged` says a TRUNCATE emptied first is read whole by the row changes
+//!   (`truncated_rowsets`), its rows deleted for the truncate;
 //! - but a clustered columnstore's partition whose rows moved to a rowset no table had from one no table keeps:
 //!   `rebuilt` (Rebuilt).
 struct PartitionEvents {
 	std::vector<int32_t> truncated, switched_out, rebuilt;
+	std::set<uint64_t> truncated_rowsets, switched_out_rowsets;	 // the same, by rowset (WholeRowsetsOf)
 	bool rebuilt_whole = false;	   // rows moved between partitions of other numbers: the table's reload
 	std::string switched_in_from;  // a reload's reasons, empty when none
 };
@@ -154,8 +177,7 @@ bool ShapeChanged(const CatalogTable &old_table, const CatalogTable &new_table) 
 //! of it, which is what it needs.
 std::vector<int32_t> Rebuilt(const CatalogTable &old_table, const CatalogTable &new_table,
 							 const std::map<uint64_t, const CatalogPartition *> &new_by_rowset,
-							 const std::map<uint64_t, int32_t> &old_owners,
-							 const std::map<uint64_t, int32_t> &new_owners, bool &whole) {
+							 const RowsetOwnerMap &old_owners, const RowsetOwnerMap &new_owners, bool &whole) {
 	whole = false;
 	std::vector<int32_t> rebuilt;
 	if (old_table.shape != TableShape::Columnstore || new_table.shape != TableShape::Columnstore) {
@@ -185,8 +207,8 @@ std::vector<int32_t> Rebuilt(const CatalogTable &old_table, const CatalogTable &
 }
 
 PartitionEvents ComparePartitions(const CatalogTable &old_table, const CatalogTable &new_table,
-								  const std::map<uint64_t, int32_t> &old_owners,
-								  const std::map<uint64_t, int32_t> &new_owners) {
+								  const RowsetOwnerMap &old_owners, const RowsetOwnerMap &new_owners,
+								  const LoggedTruncates *logged) {
 	PartitionEvents events;
 	std::map<uint64_t, const CatalogPartition *> old_by_rowset, new_by_rowset;
 	for (const auto &p : old_table.partitions) {
@@ -199,18 +221,23 @@ PartitionEvents ComparePartitions(const CatalogTable &old_table, const CatalogTa
 		const auto &p = *n.second;
 		auto kept = old_by_rowset.find(n.first);
 		if (kept != old_by_rowset.end()) {
-			if (Truncated(old_table, new_table, n.first)) {
+			// Spec 089 PR 1c (review of #823): or the logs between the states say so -- a reload that took back the
+			// first page the TRUNCATE freed leaves the units as they were (but the first IAM page, which a shrink
+			// moves too).
+			if (Truncated(old_table, new_table, n.first) || (logged && logged->Emptied(n.first, old_table))) {
 				events.truncated.push_back(p.partition_number);
+				events.truncated_rowsets.insert(n.first);
 			}
 			continue;
 		}
 		auto was = old_owners.find(n.first);
-		if (was != old_owners.end() && was->second != new_table.object_id) {
+		if (was != old_owners.end() && was->second.object_id != new_table.object_id && was->second.holds_rows) {
 			if (!events.switched_in_from.empty()) {
 				events.switched_in_from += "; ";
 			}
 			events.switched_in_from += "partition " + std::to_string(p.partition_number) +
-									   " was switched in from another table (object " + std::to_string(was->second) +
+									   " was switched in from another table (object " +
+									   std::to_string(was->second.object_id) +
 									   "): its pages are unwritten since, so their LSNs say nothing of its rows";
 		}
 	}
@@ -219,8 +246,16 @@ PartitionEvents ComparePartitions(const CatalogTable &old_table, const CatalogTa
 			continue;
 		}
 		auto now = new_owners.find(o.first);
-		if (now != new_owners.end() && now->second != new_table.object_id) {
+		if (now != new_owners.end() && now->second.object_id != new_table.object_id) {
 			events.switched_out.push_back(o.second->partition_number);
+			events.switched_out_rowsets.insert(o.first);
+		}
+		// Spec 089 PR 1c (review of #823): a rowset gone otherwise (merged into another) that the logs between the
+		// states say a TRUNCATE emptied: its older rows are none of the newer ones -- read whole, deleted for the
+		// truncate (no event: no newer partition is it). One switched out keeps its cause: a sliding window truncates
+		// its staging table after the SWITCH, the same rowset and units, the rows already gone from this table.
+		else if (logged && logged->Emptied(o.first, old_table)) {
+			events.truncated_rowsets.insert(o.first);
 		}
 	}
 	events.rebuilt = Rebuilt(old_table, new_table, new_by_rowset, old_owners, new_owners, events.rebuilt_whole);
@@ -467,14 +502,14 @@ void CompareKeys(const CatalogTable &old_table, const CatalogTable &new_table, c
 }
 
 //! A table both states hold: its rename, what happened to its partitions, its columns, its key.
-void CompareKeptTable(const CatalogTable &old_table, const CatalogTable &new_table,
-					  const std::map<uint64_t, int32_t> &old_owners, const std::map<uint64_t, int32_t> &new_owners,
-					  const IndexCatalog *old_indexes, const IndexCatalog *new_indexes, const KeptKeys *kept_keys,
+void CompareKeptTable(const CatalogTable &old_table, const CatalogTable &new_table, const RowsetOwnerMap &old_owners,
+					  const RowsetOwnerMap &new_owners, const IndexCatalog *old_indexes,
+					  const IndexCatalog *new_indexes, const KeptKeys *kept_keys, const LoggedTruncates *logged,
 					  std::vector<SchemaChange> &out) {
 	if (old_table.name != new_table.name || old_table.schema_name != new_table.schema_name) {
 		out.push_back(TableChange("table_renamed", &new_table, &old_table));
 	}
-	const auto events = ComparePartitions(old_table, new_table, old_owners, new_owners);
+	const auto events = ComparePartitions(old_table, new_table, old_owners, new_owners, logged);
 	// One reload a table: of the whole table for a switch in, a change of shape or rows moved between partitions of
 	// other numbers, else of the partitions rebuilt (their numbers the newer state's).
 	std::string reload = events.switched_in_from;
@@ -533,9 +568,9 @@ void CompareKeptTable(const CatalogTable &old_table, const CatalogTable &new_tab
 }
 
 //! Tables by object id: reloads under a new id, drops, the kept ones, creations.
-void CompareTablesById(const TableIndex &old_tables, const TableIndex &new_tables,
-					   const std::map<uint64_t, int32_t> &old_owners, const std::map<uint64_t, int32_t> &new_owners,
-					   const IndexCatalog *old_indexes, const IndexCatalog *new_indexes, const KeptKeys *kept_keys,
+void CompareTablesById(const TableIndex &old_tables, const TableIndex &new_tables, const RowsetOwnerMap &old_owners,
+					   const RowsetOwnerMap &new_owners, const IndexCatalog *old_indexes,
+					   const IndexCatalog *new_indexes, const KeptKeys *kept_keys, const LoggedTruncates *logged,
 					   std::vector<SchemaChange> &out) {
 	std::set<int32_t> reloaded_old, reloaded_new;
 	ReloadsUnderNewId(old_tables, new_tables, reloaded_old, reloaded_new, out);
@@ -547,7 +582,8 @@ void CompareTablesById(const TableIndex &old_tables, const TableIndex &new_table
 	for (const auto &o : old_tables.by_id) {
 		auto n = new_tables.by_id.find(o.first);
 		if (n != new_tables.by_id.end()) {
-			CompareKeptTable(*o.second, *n->second, old_owners, new_owners, old_indexes, new_indexes, kept_keys, out);
+			CompareKeptTable(*o.second, *n->second, old_owners, new_owners, old_indexes, new_indexes, kept_keys, logged,
+							 out);
 		}
 	}
 	for (const auto &n : new_tables.by_id) {
@@ -651,7 +687,7 @@ std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const C
 										  bool history_break, const ViewDefinition &definition,
 										  const CatalogModel *old_owners_model, const CatalogModel *new_owners_model,
 										  const IndexCatalog *old_indexes, const IndexCatalog *new_indexes,
-										  const KeptKeys *kept_keys) {
+										  const KeptKeys *kept_keys, const LoggedTruncates *logged) {
 	std::vector<SchemaChange> out;
 	// Tables, by object id -- by name across a break, where object ids compare as nothing.
 	const TableIndex old_tables(old_model), new_tables(new_model);
@@ -660,10 +696,21 @@ std::vector<SchemaChange> CompareCatalogs(const CatalogModel &old_model, const C
 	} else {
 		const auto old_owners = RowsetOwners(old_owners_model ? *old_owners_model : old_model);
 		const auto new_owners = RowsetOwners(new_owners_model ? *new_owners_model : new_model);
-		CompareTablesById(old_tables, new_tables, old_owners, new_owners, old_indexes, new_indexes, kept_keys, out);
+		CompareTablesById(old_tables, new_tables, old_owners, new_owners, old_indexes, new_indexes, kept_keys, logged,
+						  out);
 	}
 	CompareViews(old_model, new_model, history_break, definition, out);
 	return out;
+}
+
+WholeRowsets WholeRowsetsOf(const CatalogTable &old_table, const CatalogTable &new_table, const CatalogModel &old_whole,
+							const CatalogModel &new_whole, const LoggedTruncates *logged) {
+	const auto events =
+		ComparePartitions(old_table, new_table, RowsetOwners(old_whole), RowsetOwners(new_whole), logged);
+	WholeRowsets whole;
+	whole.truncated = events.truncated_rowsets;
+	whole.switched_out = events.switched_out_rowsets;
+	return whole;
 }
 
 }  // namespace backup
