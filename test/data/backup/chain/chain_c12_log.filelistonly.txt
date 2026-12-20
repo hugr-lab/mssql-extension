@@ -1,0 +1,4 @@
+LogicalName|PhysicalName|Type|FileGroupName|Size|MaxSize|FileId|CreateLSN|DropLSN|UniqueId|ReadOnlyLSN|ReadWriteLSN|BackupSizeInBytes|SourceBlockSize|FileGroupId|LogGroupGUID|DifferentialBaseLSN|DifferentialBaseGUID|IsReadOnly|IsPresent|TDEThumbprint|SnapshotUrl
+-----------|------------|----|-------------|----|-------|------|---------|-------|--------|-----------|------------|-----------------|---------------|-----------|------------|-------------------|--------------------|----------|---------|-------------|-----------
+bak_chain|/var/opt/mssql/data/bak_chain.mdf|D|PRIMARY|72744960|35184372080640|1|0|0|AE278B4D-918A-41E3-8D94-7E679EE9EE5B|0|0|1114112|4096|1|NULL|45000000383200001|8D75D246-26C1-474C-A6B0-96F41FCA2582|0|1|NULL|NULL
+bak_chain_log|/var/opt/mssql/data/bak_chain_log.ldf|L|NULL|8388608|2199023255552|2|0|0|81016EE7-07AE-4959-9257-DA8051C89FDF|0|0|0|4096|0|NULL|0|00000000-0000-0000-0000-000000000000|0|1|NULL|NULL

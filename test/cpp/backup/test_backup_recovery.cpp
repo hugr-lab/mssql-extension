@@ -960,8 +960,10 @@ static void RecoveryChecks() {
 		RecoveredPage page = RecoveredPage::Formatted(PagePointer{100, 1}, SAU, 1, Lsn());
 		page.slots = {row};
 		const std::map<uint64_t, Page> copies = {{key, CopyOf(page, 1)}};
-		auto root_change = [&](uint32_t field, uint32_t new_page, uint32_t old_page) {
-			static const uint32_t OFFSETS[] = {33, 27, 39, 45};
+		// The field's offset as the server writes it (fields 3, 4 and 5 are 0, 1 and 2 again: measured on 2025, chain's
+		// c12), or `offset` when given.
+		auto root_change = [&](uint32_t field, uint32_t new_page, uint32_t old_page, uint32_t offset = 0) {
+			static const uint32_t OFFSETS[] = {33, 27, 39};
 			BuiltRecord b = Row(0x13, CLUSTERED, 0, {});
 			b.bytes.assign(96, 0);
 			auto put32 = [&](size_t at, uint32_t v) { std::memcpy(&b.bytes[at], &v, 4); };
@@ -972,7 +974,7 @@ static void RecoveryChecks() {
 			Put16(b.bytes, 76, new_page ? 1 : 0);
 			put32(80, old_page);
 			Put16(b.bytes, 84, old_page ? 1 : 0);
-			put32(88, OFFSETS[field]);
+			put32(88, offset ? offset : OFFSETS[field % 3]);
 			b.record.fixed_length = 96;
 			b.record.allocation_unit = SAU;
 			return b;
@@ -1002,13 +1004,35 @@ static void RecoveryChecks() {
 				  std::to_string(field(s, 39)) + " / " + std::to_string(field(s, 27)) + " / " +
 				  std::to_string(field(s, 33)) +
 				  (s.unrecoverable.empty() ? "" : " / " + s.unrecoverable.begin()->second));
-		BuiltTail unknown;
-		unknown.Mark(2, log_op::BEGIN_XACT, 43);
-		unknown.Add(3, root_change(3, 0x1, 0), 43);	 // a field not measured
-		unknown.Mark(4, log_op::COMMIT_XACT, 43);
-		const RecoveredState u = RecoverBuilt(unknown, copies, plan);
-		Check(u.unrecoverable.count(SAU) && u.unrecoverable.at(SAU).find("ROOT_CHANGE") != std::string::npos,
-			  "a ROOT_CHANGE of a layout not known makes sysallocunits unrecoverable");
+		// Fields 3, 4 and 5 (chain's c12: a clustered columnstore index made under BULK_LOGGED; a shrink moving a first
+		// IAM page): the same three fields of the row.
+		BuiltTail again;
+		again.Mark(2, log_op::BEGIN_XACT, 44);
+		again.Add(3, root_change(5, 0x2af, 0), 44);
+		again.Add(4, root_change(4, 0x200, 0), 44);
+		again.Add(5, root_change(3, 0x201, 0x228), 44);
+		again.Mark(6, log_op::COMMIT_XACT, 44);
+		const RecoveredState a = RecoverBuilt(again, copies, plan);
+		Check(field(a, 39) == 0x2af && field(a, 27) == 0x200 && field(a, 33) == 0x201 && a.unrecoverable.empty(),
+			  "ROOT_CHANGE fields 3, 4 and 5 redone as the root, first page and first IAM page: " +
+				  std::to_string(field(a, 39)) + " / " + std::to_string(field(a, 27)) + " / " +
+				  std::to_string(field(a, 33)) +
+				  (a.unrecoverable.empty() ? "" : " / " + a.unrecoverable.begin()->second));
+		// A field past 5, a field at another field's offset, a field at no field's offset: not measured.
+		const std::vector<std::pair<BuiltRecord, std::string>> unknowns = {
+			{root_change(6, 0x1, 0, 33), "field 6"},
+			{root_change(5, 0x1, 0, 33), "field 5 at the root's offset"},
+			{root_change(0, 0x1, 0, 45), "field 0 at offset 45"}};
+		for (const auto &unknown_record : unknowns) {
+			BuiltTail unknown;
+			unknown.Mark(2, log_op::BEGIN_XACT, 43);
+			unknown.Add(3, unknown_record.first, 43);
+			unknown.Mark(4, log_op::COMMIT_XACT, 43);
+			const RecoveredState u = RecoverBuilt(unknown, copies, plan);
+			Check(u.unrecoverable.count(SAU) && u.unrecoverable.at(SAU).find("ROOT_CHANGE") != std::string::npos,
+				  "a ROOT_CHANGE of a layout not known (" + unknown_record.second +
+					  ") makes sysallocunits unrecoverable");
+		}
 		RecoveryPlan other = plan;
 		other.units[SAU].table = "sys.sysrowsets";
 		const RecoveredState o = RecoverBuilt(tail, copies, other);

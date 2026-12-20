@@ -14,3 +14,8 @@ chain_c09_diff|chain_c09_diff.bak
 chain_c09_log|chain_c09_log.trn
 chain_c10_diff|chain_c10_diff.bak
 chain_c10_log|chain_c10_log.trn
+chain_c11_log|chain_c11_log.trn
+chain_c12_log|chain_c12_log.trn
+chain_c13_log|chain_c13_log.trn
+chain_c14_diff|chain_c14_diff.bak
+chain_c14_log|chain_c14_log.trn

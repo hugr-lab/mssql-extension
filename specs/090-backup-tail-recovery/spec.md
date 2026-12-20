@@ -1132,7 +1132,7 @@ log backups (R§8 phase 4 stays out).
     - One owner per case. 089's session writes the generator for its PR 1a, with its cases: a transaction open
       at P that commits before Q, a heap REBUILD, two in one step, a shrink, the tuple mover and a REORGANIZE,
       a slot freed and filled again. Its points take a BACKUP LOG too, so chain mode's lane reads the same cases.
-    - This session adds, from c11 (089's are c00-c10): a full mid-chain, a copy-only log backup, a BULK_LOGGED
+    - This session adds, from c15 (089's are c00-c10, 097's columnstore cases c11-c14): a full mid-chain, a copy-only log backup, a BULK_LOGGED
       window (the model switched for it, then back), a differential over the mid-chain full; a fork (log backups
       before and after a `RESTORE … WITH REPLACE` of that full, then a full of the new fork and a log backup after
       it: `history_break` holds no log backup); and a tail-log backup at the end, one with incomplete metadata if a
@@ -1152,11 +1152,41 @@ log backups (R§8 phase 4 stays out).
     version list kept per transaction, the S3 listing's size and ETag into the open, the head as the default.
   - **The columnstore part** (the 097 session, after C2a): a clustered columnstore's units across log backups --
     the tuple mover, delete bitmaps, delta stores. Its cases in `chain` (the tuple mover and a REORGANIZE are
-    089's, above):
-    - a delete bitmap made inside one log backup;
-    - a rowgroup compressed straight from a bulk load in a BULK_LOGGED log backup;
-    - a delta store open across a log backup;
-    - a transaction open at a log backup's end that deletes through a bitmap and commits in the next.
+    089's, above), points c11-c14 (097, 2026-12-20; each one's state on the server checked by its script, THROW
+    50014-50017, through `sys.dm_db_column_store_row_group_physical_stats`):
+    - c11 (L): a delete bitmap's first rows made inside one log backup -- `cci_bm` made and loaded straight into one
+      compressed rowgroup (102400 rows, MAXDOP 1), then its deletes from it and an update, a delete there and an
+      insert into a delta store made in the same log backup. Measured: the bitmap's rowset exists, empty, from the
+      index's creation (`sys.internal_partitions`), so "made" is its first rows and pages. The tables are made here,
+      not with 089's before c00, so that c00-c10 run 089's scripts as they were: a megabyte more before c05 changes
+      the file's layout, and with it what c05's shrink moves (measured: `cci_bm` moved, `h_shrink` and `quiet` not).
+      That set is not the same in every generation anyway -- the server's background work shapes the file's tail as
+      well as the scripts --, so 089's tests pin the committed generation's (agreed with 089);
+    - c12 (L): a rowgroup compressed straight from a bulk load in a BULK_LOGGED log backup -- `cci_bulk` made and
+      loaded, and a second compressed rowgroup bulk loaded into `cci_bm`; the log backup carries their extents;
+    - c13 (L): a transaction open at a log backup's end that deletes through a bitmap -- T3's deletes from both of
+      `cci_bm`'s compressed rowgroups and its changes of `cci_ds`'s delta store -- and commits before c14 (D);
+    - `cci_ds`: a delta store open across the four log backups, one OPEN rowgroup grown at every point.
+    - **Measured** (2025, compare_rows.sh's RECOVERY_CHAIN of C4a over the whole history, 21 versions): every
+      version's tables recovered and equal to RESTORE along the reader's path, the five overlays too; every set's
+      log equal to fn_dump_dblog; no record kind outside `test/backup/log_record_kinds.txt`. Nothing in the
+      columnstore's recovery needed changing: restore mode's units (`AddUnits`) and the state carried across files
+      (C2b) cover the four cases. The BULK_LOGGED log backup's extents read for the columnstore's LOB unit (the point
+      C2a's item 5 left open): c12's version reads `cci_bulk` and `cci_bm`'s new rowgroup from them.
+    - **Found**, outside the columnstore: a LOP_ROOT_CHANGE on sysallocunits with the field @48 3, 4 or 5 -- the same
+      three fields as 0, 1 and 2, at the same offsets @88 -- was "a layout not known" (RootChangeAsModify), and
+      sysallocunits went unrecovered in that log version and every one built over it: the delta store made at c11 had
+      no allocation unit in c12's and c13's versions, and `cci_bulk` no rowset. Seen for `CREATE CLUSTERED
+      COLUMNSTORE INDEX` under BULK_LOGGED (c12) and for a shrink moving a unit's first IAM page (c05, as the server's
+      timing has it: not in every generation). Taken as the field modulo 3, refused past 5 or where @88 is not that
+      field's offset.
+    - A race in 089's c07, found by regenerating the fixture: the ten rows its DELETE leaves in `cci`'s delta store
+      are ghosts until the server's background cleanup expunges them (ten LOP_EXPUNGE_ROWS of no transaction), after
+      c09's differential in one generation -- `cci` then listed as changed between c09 and c10. c07 now waits for
+      `sys.dm_db_index_physical_stats`' ghost count to reach 0 (agreed with 089).
+    - c12's version is built from its base, not over c11's redo stage: a BULK_LOGGED log backup carries its
+      interval's PFS and GAM pages, which the stage read (`RecoveryRun::Load`, the review of #820) -- the
+      expected cost, not a failure.
   - **With 089** (its change feed and applier):
     - A recovered version is `OpenedBackup::Recovered` (the stage, with W) and `RecoveredTableOf` (a table).
       Restore mode and chain mode are its two producers. 089's apply step holds a table's `RecoveredTable`

@@ -29,9 +29,11 @@ SELECT list(column_name ORDER BY rowid) FROM (SELECT column_name, row_number() O
 
 # The user tables listed for each pair of the chain's data versions (row_changes), with their events. 1-2: T0's load,
 # update and inserts, c01's changes -- t0_upd's changed pages the full's copies, in no differential: listed because
-# version 1's tail has records of it (its recovery undid them); 2-3: T1's commit, the rebuilds and the shrink (which moved pages of every table but quiet's
-# neighbours, clustered ones included), filler dropped; 3-4: c07's slots and tuple mover, T2's open pages; 4-5: T2's
-# rollback.
+# version 1's tail has records of it (its recovery undid them); 2-3: T1's commit, the rebuilds and the shrink, filler
+# dropped -- the shrink moves what lies in the file's tail, which the server's background work shapes as well as the
+# scripts (in the committed generation pages of every table but h_shrink's, clustered ones included), so a
+# regeneration re-pins these lists once `missed` below is 0; 3-4: c07's slots and tuple mover, T2's open pages; 4-5:
+# T2's rollback.
 statement ok
 CREATE MACRO listed(a, b) AS TABLE
 SELECT string_agg(name || CASE WHEN row_changes THEN '' ELSE '-' END || coalesce(' ' || array_to_string(schema_events, '+'), ''), ',' ORDER BY name) AS tables
@@ -44,8 +46,8 @@ UNION ALL SELECT '1-5', * FROM listed(1, 5)
 ORDER BY 1
 ----
 1-2	control,h,h_load,k,lob_t,t0_upd
-1-5	cci,control,filler- table_dropped,h,h_load,h_rebuild,h_shrink,h_slots,k,lob_t,quiet,t0_upd
-2-3	cci,control,filler- table_dropped,h,h_load,h_rebuild,h_shrink,h_slots,k,lob_t,quiet,t0_upd
+1-5	cci,control,filler- table_dropped,h,h_load,h_rebuild,h_slots,k,lob_t,quiet,t0_upd
+2-3	cci,control,filler- table_dropped,h,h_load,h_rebuild,h_slots,k,lob_t,quiet,t0_upd
 3-4	cci,h_slots,k
 4-5	control,h_slots,k
 
@@ -69,6 +71,18 @@ SELECT (FROM missed(1, 2)), (FROM missed(1, 3)), (FROM missed(1, 4)), (FROM miss
 	(FROM missed(2, 4)), (FROM missed(2, 5)), (FROM missed(3, 4)), (FROM missed(3, 5)), (FROM missed(4, 5))
 ----
 0	0	0	0	0	0	0	0	0	0
+
+# 6, c14's differential: the columnstore cases of spec 090's chain mode (097) made their tables after c10, each listed
+# as created; none of the tables above changed after c10, so none is listed and none is missed.
+query TT
+SELECT '5-6', * FROM listed(5, 6)
+----
+5-6	cci_bm table_created,cci_bulk table_created,cci_control table_created,cci_ds table_created
+
+query IIIII
+SELECT (FROM missed(1, 6)), (FROM missed(2, 6)), (FROM missed(3, 6)), (FROM missed(4, 6)), (FROM missed(5, 6))
+----
+0	0	0	0	0
 
 # A table listed has pages to compare; one dropped has none.
 query II
