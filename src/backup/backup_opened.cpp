@@ -716,12 +716,16 @@ void OpenedHeaders::HoldLogKeys(std::shared_ptr<const LogKeys> keys) const {
 	std::atomic_store(&log_keys_, std::move(keys));
 }
 
+std::shared_ptr<const OpenedHeaders::LogKeys> OpenedHeaders::HeldLogKeys() const {
+	return std::atomic_load(&log_keys_);
+}
+
 std::shared_ptr<const ContentKey> OpenedHeaders::HeldLogKey(const std::vector<uint8_t> &wrapped) const {
-	const auto keys = std::atomic_load(&log_keys_);
+	const auto keys = HeldLogKeys();
 	if (keys) {
 		for (const auto &k : keys->by_wrapped) {
-			if (k.first == wrapped) {
-				return k.second;
+			if (k.wrapped == wrapped) {
+				return k.key;
 			}
 		}
 	}
@@ -2390,6 +2394,8 @@ const FuzzySummary *TailOrWarn(ClientContext &context, const OpenedForStatement 
 		DUCKDB_LOG_WARNING(context, "%s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
 						   e.what());
 		return nullptr;
+	} catch (HeldKeyMovedError &) {
+		throw;	// D13: the secret to drop or the backup to open again, as for its pages
 	} catch (MissingBackupKey &e) {
 		// Spec 101 part 5: a TDE database's log is read under its DEK; with no secret holding it, the status is unknown
 		// and what the backup says in clear is still given (087 D10), as before E3.
@@ -2982,8 +2988,8 @@ void OpenedBackup::RequireLogKey(ClientContext &context) const {
 	// for it; D13: under the secret that unwrapped it) --, else selected now (087 D3).
 	auto key_of = [&](const Thumbprint &thumbprint, const std::vector<uint8_t> &wrapped) {
 		for (const auto &k : keys->by_wrapped) {
-			if (k.first == wrapped) {
-				return k.second;
+			if (k.wrapped == wrapped) {
+				return k.key;
 			}
 		}
 		std::shared_ptr<const ContentKey> key = headers.HeldLogKey(wrapped);
@@ -3000,7 +3006,11 @@ void OpenedBackup::RequireLogKey(ClientContext &context) const {
 		} else {
 			key = SelectContentKey(context, path, thumbprint, wrapped, what, &cache);
 		}
-		keys->by_wrapped.emplace_back(wrapped, key);
+		OpenedHeaders::HeldKey held;
+		held.wrapped = wrapped;
+		held.thumbprint = thumbprint;
+		held.key = key;
+		keys->by_wrapped.push_back(std::move(held));
 		return key;
 	};
 	for (const auto &d : deks) {
@@ -3038,6 +3048,23 @@ void OpenedBackup::RequireKeysHeld(ClientContext &context) const {
 	if (tde_dek_held_.load(std::memory_order_acquire)) {
 		RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), tde_dek_thumbprint_,
 							   "a backup of a TDE database, its DEK", tde_dek_key_.get());
+	}
+	// Spec 101 part 5: the log's keys a statement selected (RequireLogKey) are held as the pages' are, so a key moved
+	// (D13: unwrapped under a secret D3 no longer selects) is this check's too -- the entry of files opened by path
+	// dropped (KeysStillHeld), an attached backup refused -- or every later statement would meet it in RequireLogKey,
+	// with nothing to drop the entry (the final review of #829). A secret gone (D4) is not: a statement that reads no
+	// log uses none of these keys, and one that does is refused by name in RequireLogKey.
+	if (const auto log = headers.HeldLogKeys()) {
+		for (const auto &k : log->by_wrapped) {
+			try {
+				RequireBackupKeySecret(context, headers.Path(headers.families.front()->file), k.thumbprint,
+									   "a backup of a TDE database, its DEK", k.key.get());
+			} catch (HeldKeyMovedError &) {
+				throw;
+			} catch (MissingBackupKey &) {
+				// D4's refusal is the statement's that reads the log.
+			}
+		}
 	}
 }
 

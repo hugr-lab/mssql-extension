@@ -145,12 +145,19 @@ struct OpenedHeaders {
 	LogTailReader LogTail() const;
 	//! Spec 101 part 5: the DEKs LogStream()'s TdeLog decrypts with -- by VLF, the database's for a VLF naming none,
 	//! and by wrapped key -- as OpenedBackup::RequireLogKey selected them for the latest statement.
+	struct HeldKey {
+		std::vector<uint8_t> wrapped;
+		Thumbprint thumbprint;	// the certificate wrapping it: its secret asked again (OpenedBackup::RequireKeysHeld)
+		std::shared_ptr<const ContentKey> key;
+	};
 	struct LogKeys {
 		std::map<uint32_t, std::shared_ptr<const ContentKey>> by_vlf;
 		std::shared_ptr<const ContentKey> database;
-		std::vector<std::pair<std::vector<uint8_t>, std::shared_ptr<const ContentKey>>> by_wrapped;
+		std::vector<HeldKey> by_wrapped;
 	};
 	void HoldLogKeys(std::shared_ptr<const LogKeys> keys) const;
+	//! The keys the latest statement selected (HoldLogKeys), null when none did.
+	std::shared_ptr<const LogKeys> HeldLogKeys() const;
 	//! The key a previous statement selected for `wrapped`, null when none did.
 	std::shared_ptr<const ContentKey> HeldLogKey(const std::vector<uint8_t> &wrapped) const;
 	//! Whether its log may hold encrypted blocks: a TDE database's backup, or one whose VLFs name a DEK. Asked once.

@@ -3,10 +3,12 @@
 #include "backup/backup_bytes.hpp"
 #include "backup/backup_collation.hpp"
 #include "backup/backup_files.hpp"
+#include "backup/backup_key_secret.hpp"
 #include "catalog/mssql_column_info.hpp"
 #include "codec/code_page/code_page.hpp"
 #include "codec/day_ticks.hpp"
 #include "connection/mssql_settings.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/logging/logger.hpp"
@@ -136,6 +138,9 @@ void RequireRecoveryOfLogVersion(const OpenedCatalog &catalog, bool recovery, co
 std::shared_ptr<const RecoveredBackup> RecoverCatalog(ClientContext &context, OpenedCatalog &catalog,
 													  const std::string &what) {
 	BindFiles bound(catalog.Binding());
+	// Spec 101 part 5: a kept state is the log's decrypted, served only to a statement whose session holds its keys, as
+	// a build asks them (087 D4; the final review of #829).
+	catalog.opened.backup->RequirePathLogKeys(context);
 	// Built once per opened backup: the copy's whole model only for the build.
 	auto stage = catalog.opened.backup->RecoveredIfBuilt();
 	if (!stage) {
@@ -324,6 +329,19 @@ TableFuzziness CheckFuzzyUnits(ClientContext &context, const FuzzySummary &tail,
 	return fuzzy;
 }
 
+//! The status unknown, the tail not read for `why`: refused when the call asks for a consistent table, else said.
+static void TailNotRead(ClientContext &context, const std::string &given, FuzzyMode mode, const char *function,
+						const std::string &why) {
+	if (mode == FuzzyMode::Error) {
+		throw InvalidInputException(
+			"%s: %s: the backup's log tail is not read, so whether the table is consistent is "
+			"unknown (fuzzy := 'error'): %s",
+			function, given, why);
+	}
+	DUCKDB_LOG_WARNING(context, "%s: %s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
+					   given, why);
+}
+
 void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, const std::vector<uint64_t> &units,
 						 const std::string &name, const std::string &given, FuzzyMode mode, const char *function,
 						 const std::string &not_recovered) {
@@ -338,15 +356,14 @@ void CheckStatementFuzzy(ClientContext &context, const OpenedCatalog &catalog, c
 		// A file changed under the statement is an error, never a status unknown (review of #755).
 		throw InvalidInputException("%s: %s: %s", function, given, e.what());
 	} catch (FormatError &e) {
-		// The status unknown: refused when the call asks for a consistent table, else said and read.
-		if (mode == FuzzyMode::Error) {
-			throw InvalidInputException(
-				"%s: %s: the backup's log tail is not read, so whether the table is consistent is unknown "
-				"(fuzzy := 'error'): %s",
-				function, given, e.what());
-		}
-		DUCKDB_LOG_WARNING(context, "%s: %s: the backup's log tail is not read, its fuzzy status unknown: %s", function,
-						   given, e.what());
+		TailNotRead(context, given, mode, function, e.what());
+	} catch (HeldKeyMovedError &) {
+		throw;	// D13: the secret to drop or the backup to open again, as for its pages
+	} catch (MissingBackupKey &e) {
+		// Spec 101 part 5: a log whose VLFs name a DEK no secret holds -- a certificate rotated along it, its older
+		// VLFs naming the one before (not measured) -- is a tail not read, as any other (the final review of #829: a
+		// scan under 'warn' failed).
+		TailNotRead(context, given, mode, function, ErrorData(e).RawMessage());
 	}
 	if (tail) {
 		CheckFuzzyUnits(context, *tail, *catalog.pages->store, units, name, mode, function,
@@ -364,6 +381,10 @@ void ThrowPendingOrFormat(ClientContext &context, const OpenedForStatement &open
 		throw;	// the file changed: that is the error, not the page's (review of #755)
 	} catch (FormatError &t) {
 		why = std::string("; the backup's log tail is not read: ") + t.what();
+	} catch (HeldKeyMovedError &) {
+		throw;
+	} catch (MissingBackupKey &t) {
+		why = std::string("; the backup's log tail is not read: ") + ErrorData(t).RawMessage();
 	}
 	if (!tail || !FormattedInTail(*tail, e.page.file, e.page.page)) {
 		throw FormatError(std::string(e.what()) +

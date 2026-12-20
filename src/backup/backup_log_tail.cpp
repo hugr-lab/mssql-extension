@@ -425,22 +425,34 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 			// put back from their headers when together they cover the range once, block after block.
 			const uint32_t first_id = static_cast<uint32_t>((log.start - log.vlf_begin) / SECTOR);
 			const uint32_t last_id = static_cast<uint32_t>((log.end - log.vlf_begin) / SECTOR);
+			// A family's blocks that follow one another in the log as in its stream are one run, joined as they are
+			// read: an entry a run, not one a block, while the range is put together too (a VLF of GBs is millions of
+			// blocks; E3's families hold runs of tens) -- the final review of #829.
 			std::vector<std::pair<uint32_t, DealtBlock>> found;
 			for (size_t f = 0; f < n; f++) {
+				uint32_t next_id = first_id;  // in log order: each block past the one before it
 				for (uint64_t at = 0; at + 20 <= stream_bytes[f];) {
 					uint8_t head[20];
 					streams_[f]->ReadAt(range.units_at[f] + at, head, sizeof(head));
 					const uint16_t size = U16(head + 6);
 					const uint32_t id = U32(head + 16);
-					if (size == 0 || size % SECTOR != 0 || U32(head + 12) != log.vlf || id < first_id ||
-						id >= last_id || at + size > stream_bytes[f]) {
-						break;	// the family's blocks of this VLF end; what follows pads its stream
+					if (size == 0 || size % SECTOR != 0 || U32(head + 12) != log.vlf || id < next_id || id >= last_id ||
+						at + size > stream_bytes[f]) {
+						// The family's blocks of this VLF end; what follows pads its stream -- leftover buffer bytes,
+						// which may begin with an earlier block's header of this VLF: not past the one before it.
+						break;
 					}
-					DealtBlock block;
-					block.length = size;
-					block.family = f;
-					block.source = range.units_at[f] + at;
-					found.emplace_back(id, block);
+					auto *last = found.empty() || found.back().second.family != f ? nullptr : &found.back();
+					if (last && last->first + last->second.length / SECTOR == id) {
+						last->second.length += size;
+					} else {
+						DealtBlock block;
+						block.length = size;
+						block.family = f;
+						block.source = range.units_at[f] + at;
+						found.emplace_back(id, block);
+					}
+					next_id = id + size / SECTOR;
 					at += size;
 				}
 			}
@@ -458,8 +470,8 @@ StripedLog::StripedLog(std::vector<const RandomAccess *> streams, std::vector<co
 				DealtBlock block = b.second;
 				block.at = covered;
 				covered += block.length;
-				// A family's blocks that follow one another in its stream as in the log are one run: one entry kept,
-				// read at once, not one a block (a log of GBs is millions of blocks; E3's families hold runs of tens).
+				// Runs of one family adjacent in the log and in its stream (as read, joined above): one entry, read at
+				// once.
 				DealtBlock *last = range.blocks.empty() ? nullptr : &range.blocks.back();
 				if (last && last->family == block.family && last->source + last->length == block.source) {
 					last->length += block.length;

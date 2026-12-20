@@ -1248,6 +1248,7 @@ int main() {
 			size_t family;
 		};
 		const std::vector<Blk> blocks = {{16, 4, 0}, {20, 8, 1}, {28, 4, 1}, {32, 8, 0}};
+		bool stale = false;	 // the first family's leftover bytes begin with block 16's header (an earlier one's)
 		auto build = [&](const std::vector<Blk> &dealt, std::vector<std::vector<uint8_t>> &files,
 						 std::vector<MtfLayout> &layouts) {
 			files.assign(2, std::vector<uint8_t>());
@@ -1287,6 +1288,13 @@ int main() {
 					put(at + 12, 9, 4);
 					put(at + 16, k.id, 4);
 				}
+				if (stale && f == 0) {
+					const size_t at = b.size();
+					b.resize(at + 4 * 512u, 0x53);
+					put(at + 6, 4 * 512u, 2);
+					put(at + 12, 9, 4);
+					put(at + 16, 16, 4);
+				}
 				b.resize(b.size() + 4096, 0x53);  // leftover bytes, not zeros (E3)
 				s.length = b.size() - s.data_offset;
 				mstl.streams.push_back(s);
@@ -1320,13 +1328,25 @@ int main() {
 		}
 		Check(in_order, "the blocks of both families put back in log order (12 KB), the leftover bytes not read" +
 							(error.empty() ? std::string() : ": " + error));
+		// Leftover bytes that begin with an earlier block's header of the same VLF (a buffer reused within it): the
+		// family's padding, not a block -- a block is past the one before it in its stream (the final review of #829:
+		// taken as one, it was a duplicate and the range refused).
+		stale = true;
+		std::vector<uint8_t> padded;
+		const std::string stale_error = read(blocks, padded);
+		stale = false;
+		Check(stale_error.empty() && padded == out,
+			  "an earlier block's header in the leftover bytes: padding, the range read as without it" +
+				  (stale_error.empty() ? std::string() : ": " + stale_error));
 		std::vector<Blk> gap = blocks;
 		gap.erase(gap.begin() + 2);
 		Check(read(gap, out).find("is not its families' blocks once, block after block") != std::string::npos,
 			  "a block missing: refused by name");
+		// In log order in both streams (after it, the first family's would be its padding, as above).
 		std::vector<Blk> twice = blocks;
-		twice.push_back({28, 4, 0});
-		Check(!read(twice, out).empty(), "a block in both families: refused");
+		twice.insert(twice.begin() + 3, Blk{28, 4, 0});
+		Check(read(twice, out).find("is not its families' blocks once, block after block") != std::string::npos,
+			  "a block in both families: refused by name");
 		// Its reads ahead: each family asked for exactly the span its blocks of the window lie in (the bounds from the
 		// window's two ends, oluies's review of #821, (2)), a window cutting a block of each family's at either end.
 		struct Told : public RandomAccess {

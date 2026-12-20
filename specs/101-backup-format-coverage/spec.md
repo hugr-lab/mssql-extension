@@ -531,22 +531,29 @@ tried against `fn_dump_dblog`'s records over the same files (a scratch probe on 
   open selected or the pages' build unwrapped from the same bytes, its secret asked again (`RequireBackupKeySecret`:
   087 D4, and D13 for a key a secret's storage unwrapped), else selected now (`SelectContentKey`, 087 D3, through an
   `UnwrapCache`: unwrapped locally, or by the secret's storage -- tresor's `mint+unwrap://`, D11-D14 --, exactly as the
-  pages' DEK is). It is not published into the pages' `tde_dek_*`: `RequireKeysHeld` keeps to the pages, so a log
-  backup's header is described after its secret is dropped (review). `EnsureTables` takes a log key for the same
+  pages' DEK is). It is not published into the pages' `tde_dek_*`, and `RequireKeysHeld` asks the held log keys
+  (`HeldLogKeys`, each with its certificate's thumbprint) for a key moved only (D13: the entry of files opened by path
+  dropped, an attached backup refused): a secret dropped is `RequireLogKey`'s refusal, so a log backup's header is
+  described after its secret is dropped (review). `EnsureTables` takes a log key for the same
   wrapped bytes, its secret asked again: one unwrap a wrapped key and entry, whichever reads first. Asked by `Fuzzy`
   (before its lock and before its kept summary is served), `Recovered` (`RequirePathLogKeys`: every key of a log
   version's path, before its lock and before a kept state is served -- spec 090 C2b's invariant), `RecoveryInputOf`
   (every path element, before any stage), `UnitRecordsOf` / `TailRecordsOf` (at the call, not per unit), and the
-  transactions function. `TailOrWarn` takes `MissingBackupKey` as it takes a FormatError: `mssql_backup_info` without
-  the key gives the tail's columns NULL with a WARNING (087 D10).
+  transactions function, and by `RecoverCatalog` before it serves a kept recovered state (`RecoveredIfBuilt`).
+  `TailOrWarn`, `CheckStatementFuzzy` and `ThrowPendingOrFormat` take `MissingBackupKey` as they take a FormatError --
+  the tail not read, said or refused as the call's `fuzzy` asks -- but not `HeldKeyMovedError` (D13's error, as for
+  the pages): `mssql_backup_info` without the key gives the tail's columns NULL with a WARNING (087 D10).
 - `LogTailReader(stream, layout)`: a stream's log ends at its MSTL range where the range lies within it and less than
   two 64 KB read units short of the stream's end (E2: the last unit padded; E3: a compressed TDE backup's unit more):
   never whole blocks cut; else, or with no MSTL, at a zero header as before.
 - `StripedLog`: a range of 64 KB units is put back by E2's arithmetic; one of another unit (E3, 4096: a TDE database's
-  compressed backup) from its blocks' headers -- each family's stream walked block by block, the families' blocks
-  merged by id, required to cover the range once, block after block (`Range::blocks`: a family's blocks that follow
-  one another in its stream as in the log kept as one run -- the review of the rebase, an entry a run, not a block),
-  else refused by name.
+  compressed backup) from its blocks' headers -- each family's stream walked block by block, each block past the one
+  before it in its stream (what is not -- leftover buffer bytes, which may begin with an earlier block's header of the
+  VLF -- its padding), the families' blocks merged by id, required to cover the range once, block after block, else
+  refused by name. A family's blocks that follow one another in the log as in its stream are one run, joined as they
+  are read (`Range::blocks`: an entry a run, not a block -- the review of the rebase, then the final review of #829).
+  Its cost: the first read of the log reads every block header of every family under the striped lock -- a
+  compressed family's stream decompressed once for it, then again as the log is read --, with no interrupt check.
 - Recovery (spec 090's `IsIgnoredOnRows`, agreed with its session): `LOP_ENCRYPT_PAGE` changes no row -- a log
   version over a base taken before TDE, across the encryption scan, recovered equal to the database (the mixed
   experiment's 400 rows; the fixture's 210). `mssql_backup_transaction_records` names 0x15 `LOP_ENCRYPT_PAGE` and
@@ -578,6 +585,25 @@ tried against `fn_dump_dblog`'s records over the same files (a scratch probe on 
   key. Not measured, left as they are: FORMAT_PAGE in context 0x1F naming a live table's freed page (recovery would
   refuse the table by name), a DEK regenerated along the log (each VLF's MSTL names its own: read so, not measured),
   2017, 3DES (refused for a DEK by 2022 and 2025).
+- The final review of #829 (fresh context, on the PR; applied):
+  - A log's key held by the opened backup was not among `RequireKeysHeld`'s: once moved (D13: a secret of another
+    storage, holding no key, at a longer scope) every later statement met it in `RequireLogKey` or `EnsureTables`,
+    with nothing to drop the entry of files opened by path. The held log keys are now asked at the open, a moved one
+    only (`test_backup_computed_key` [11b]: a log backup's log refused through the lookalike, not "which the path no
+    longer selects"; failed before).
+  - `MissingBackupKey` passed `CheckStatementFuzzy` and `ThrowPendingOrFormat`, which took only a FormatError: a scan
+    under 'warn' of a backup whose pages need no key while its log's VLFs name a DEK no secret holds failed. Measured
+    on 2022 whether such a full exists: TDE turned off ends its decryption scan only once every transaction begun
+    under TDE has ended (state 5 while one is open, 1 once it rolled back), the DEK cannot be dropped before
+    (33105), and the VLF after `SET ENCRYPTION OFF` is in clear -- so a full or differential with no DEK named has its
+    tail in clear (`off_nodek`: read, 200 rows); one with its DEK still named needs its key for its pages (087). What
+    remains is a tail across a certificate rotated (its older VLFs naming a certificate no secret holds), not measured.
+  - `RecoverCatalog` served a kept recovered state with no key asked (`RecoveredIfBuilt`); it asks
+    `RequirePathLogKeys` first.
+  - `StripedLog`'s block mode: the runs joined as read, not after the sort; a block not past the one before it ends a
+    family's blocks (`test_backup_log_tail`: an earlier block's header at the start of the leftover bytes read as
+    padding -- refused before -- and a block twice, in log order in both streams, refused by name).
+  - Two comments that still said a TDE database's log is never read.
 
 ## Tasks
 
