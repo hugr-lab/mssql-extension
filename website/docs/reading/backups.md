@@ -1097,7 +1097,8 @@ states: the `TRUNCATE` is then read from the log, and the partition is read whol
 Every listing between two versions (`schema_changes`, `changed_tables`, `table_changes`) reads those logs for
 this: one pass over their bytes, local or remote, each backup's log once while it stays in the cache -- what was
 found is kept with it, and so is a log that could not be read whole, with a warning in DuckDB's log (a TDE
-database's log is passed over with the warning before anything is read); a `DESCRIBE` reads none. A `TRUNCATE` of a table past 128 extents gives it new allocation units, which
+database's log is read under its key, and without the secret for it the listing is refused); a `DESCRIBE` reads
+none. A `TRUNCATE` of a table past 128 extents gives it new allocation units, which
 tell it without the log.
 
 Under `recovery := true` (else an attached backup's `recovery` option) both states are read as

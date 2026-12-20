@@ -361,7 +361,8 @@ void Execute(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 
 //! Spec 089 PR 1c (review of #823): one backup's TRUNCATEs (TruncateScanner), kept in the opened-file cache beside its
 //! entry: small, and its log is read once. One whose log could not be read is kept too, with why (second review of
-//! #823: it was opened and read again by every listing); the TDE log's refusal, which reads nothing, is not.
+//! #823: it was opened and read again by every listing); a TDE database's log is not kept unread: with no secret for
+//! its DEK the call is refused by name (a secret may be added), one whose DEK the backup does not name reads nothing.
 class CachedTruncates : public ObjectCacheEntry {
 public:
 	explicit CachedTruncates(BackupTruncates truncates_p) : truncates(std::move(truncates_p)) {}
@@ -381,8 +382,11 @@ public:
 
 //! The TRUNCATEs of the backup set at `position` of `paths` (TruncateScanner over its log: a log backup's whole, a data
 //! backup's tail), its records streamed through the statement's files, a cursor's blocks and what the scan holds
-//! reserved with DuckDB; opened under `strict_layout`, the states' (one cache entry, the attached backup's). A log that
-//! cannot be read (a TDE log, one not whole) is none, with a WARNING: the units then say what they can (Truncated).
+//! reserved with DuckDB; opened under `strict_layout`, the states' (one cache entry, the attached backup's). A TDE
+//! database's log is read under its DEK (spec 101 part 5): its key asked once a statement, a cached answer's too (087
+//! D4), and with no secret holding it the call is refused by name (MissingBackupKey), as by every reader of that log.
+//! A log that cannot be read otherwise (one not whole, one whose DEK the backup does not name) is none, with a WARNING:
+//! the units then say what they can (Truncated).
 shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vector<std::string> &paths,
 										uint32_t position, int8_t strict_layout, const char *function) {
 	BackupAt at;
@@ -397,6 +401,11 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 						   BackupSetName(paths.front(), position), why);
 		return shared_ptr<CachedTruncates>();
 	};
+	try {
+		opened.backup->RequireLogKey(context);	// MissingBackupKey (HeldKeyMovedError among them) goes through
+	} catch (FormatError &e) {
+		return unread(e.what());  // a TDE log the backup names no DEK for
+	}
 	if (!key.empty()) {
 		auto hit = cache.Get<CachedTruncates>(key);
 		if (hit) {
@@ -404,10 +413,6 @@ shared_ptr<CachedTruncates> TruncatesOf(ClientContext &context, const std::vecto
 		}
 	}
 	const auto &headers = opened.backup->Headers();
-	const std::string tde = headers.TdeLogRefusal();
-	if (!tde.empty()) {
-		return unread(tde);
-	}
 	try {
 		BindFiles bound(opened.binding);
 		ReservedBytes memory(BufferManager::GetBufferManager(context),

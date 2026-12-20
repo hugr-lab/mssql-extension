@@ -619,8 +619,9 @@ Built today, kept: `mssql_backup_snapshots`, `mssql_backup_refresh`, `mssql_back
       it whole and finds it no TRUNCATE has the last word (an overlapping tail's part cannot make it one).
     - Every listing between two states (`schema_changes`, `changed_tables`, `table_changes`) reads the logs between
       them: one pass over their bytes, local or remote, once per backup while its entry is cached. A log that cannot
-      be read (one not whole) is kept in the cache with why, so it is not opened and read again by every listing (a
-      TDE log's refusal reads nothing); the logs are opened under the states' strict_layout, so an attached backup's
+      be read (one not whole) is kept in the cache with why, so it is not opened and read again by every listing; a
+      TDE database's log is read under its DEK (spec 101 part 5), and with no secret for it the listing is refused
+      by name and nothing is kept; the logs are opened under the states' strict_layout, so an attached backup's
       entries serve them; `table_changes` reads them at init, so a DESCRIBE reads none.
     - A savepoint: a unit is given back when its last word in the transaction is a compensation record setting its
       extents again, so `SAVE TRAN s; TRUNCATE t; ROLLBACK TRAN s; TRUNCATE t; COMMIT` is a TRUNCATE; across two logs

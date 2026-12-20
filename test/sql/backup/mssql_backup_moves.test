@@ -481,3 +481,39 @@ query I
 SELECT count(*) FROM duckdb_logs WHERE message LIKE '%is not read for the TRUNCATEs between the states%';
 ----
 0
+
+# A TDE database's log between two states (spec 101 part 5): tde_tail_base (taken before TDE) and tde_tail_full, with
+# the log backup between them -- its VLFs encrypted after the first -- and the full's encrypted tail. Their TRUNCATEs are
+# read under the DEK the secret unwraps, with no WARNING (every TDE log used to be passed over with one). Without the
+# secret the listing is refused by name: the states' pages need the same DEK, so the refusal may come from them first.
+statement ok
+SET VARIABLE tt = ['test/data/backup/tde_tail/tde_tail_base.bak', 'test/data/backup/tde_tail/tde_tail_full.bak',
+                   'test/data/backup/tde_tail/tde_tail_log.trn']
+
+statement ok
+CREATE SECRET moves_tde_key (TYPE mssql_backup_key, CERTIFICATE 'test/data/backup/tde_tail/sample_tde_cert.cer',
+    PRIVATE_KEY 'test/data/backup/tde_tail/sample_tde_cert.pvk', PASSWORD 'test-only sample key 087!',
+    SCOPE 'test/data/backup/tde_tail/');
+
+query TTI
+SELECT change_type, _mssql_cause, count(*)
+FROM mssql_backup_table_changes(getvariable('tt'), 'dbo', 'wide', start_version := 1, end_version := 2)
+GROUP BY ALL ORDER BY ALL
+----
+delete	NULL	10
+insert	NULL	520
+update_postimage	NULL	40
+update_preimage	NULL	40
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE message LIKE '%is not read for the TRUNCATEs between the states%';
+----
+0
+
+statement ok
+DROP SECRET moves_tde_key;
+
+statement error
+SELECT count(*) FROM mssql_backup_schema_changes(getvariable('tt'), start_version := 1, end_version := 2);
+----
+is a backup of a TDE database, its DEK encrypted by the certificate (or EKM asymmetric key) with thumbprint
